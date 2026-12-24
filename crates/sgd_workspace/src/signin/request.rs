@@ -72,6 +72,23 @@ pub struct PassphrasePrompt {
     pub key_path: PathBuf,
     /// A passphrase was given and the key still did not open.
     pub rejected: bool,
+    /// The key signs a commit: the passphrase is for this operation only.
+    pub signing: bool,
+}
+
+/// What the person's own ssh program asks, besides a host key and a passphrase.
+#[derive(Debug, Clone)]
+pub struct SshQuestionPrompt {
+    /// The server the remote's address names. Empty for a program that signs.
+    pub host: String,
+    pub port: u16,
+    /// The user and the host whose password ssh asks for, as ssh names them; None: any other question.
+    pub password: Option<(String, String)>,
+    /// The program's own words. A server can have written them.
+    pub text: String,
+    /// It was answered, and asked again.
+    pub rejected: bool,
+    pub token: EngineToken,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +151,7 @@ pub enum SignInRequest {
     /// Nothing to answer: the server moved the app elsewhere (shown as a notice with what to change).
     RedirectRefused(RedirectPrompt),
     Passphrase(PassphrasePrompt),
+    SshQuestion(SshQuestionPrompt),
     Credentials(CredentialsPrompt),
     WindowsAccount(WindowsAccountPrompt),
     Certificate(CertificatePrompt),
@@ -149,6 +167,7 @@ impl SignInRequest {
             SignInRequest::Credentials(p) => Some(&p.host),
             SignInRequest::WindowsAccount(p) => Some(&p.host),
             SignInRequest::Certificate(p) => Some(&p.host),
+            SignInRequest::SshQuestion(p) => (!p.host.is_empty()).then_some(p.host.as_str()),
             SignInRequest::Passphrase(_) => None,
         }
     }
@@ -158,7 +177,13 @@ impl SignInRequest {
 pub enum SignInAnswer {
     TrustHostKey,
     Passphrase(Secret),
-    Credentials { username: String, secret: Secret, save: bool },
+    /// The answer to a question of the ssh program.
+    SshAnswer(Secret),
+    Credentials {
+        username: String,
+        secret: Secret,
+        save: bool,
+    },
     ApproveWindowsAccount,
     TrustCertificate,
 }
@@ -169,6 +194,7 @@ impl fmt::Debug for SignInAnswer {
         f.write_str(match self {
             SignInAnswer::TrustHostKey => "SignInAnswer::TrustHostKey",
             SignInAnswer::Passphrase(_) => "SignInAnswer::Passphrase(..)",
+            SignInAnswer::SshAnswer(_) => "SignInAnswer::SshAnswer(..)",
             SignInAnswer::Credentials { .. } => "SignInAnswer::Credentials(..)",
             SignInAnswer::ApproveWindowsAccount => "SignInAnswer::ApproveWindowsAccount",
             SignInAnswer::TrustCertificate => "SignInAnswer::TrustCertificate",

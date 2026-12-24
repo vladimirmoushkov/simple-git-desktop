@@ -43,6 +43,29 @@ pub(crate) fn create_exclusive_with(path: &Path, create: impl Fn(&Path) -> io::R
     }
 }
 
+/// Writes the small file `path` so that nobody finds it empty or cut off, also when the process is killed or the disk is
+/// full: beside it, and then moved to its place. `flushed`: which one it is, when it may have to be flushed.
+pub(crate) fn write_whole(path: &Path, bytes: &[u8], flushed: Option<super::flush::Own>) -> io::Result<()> {
+    static NUMBER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let number = NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".sgd-{}-{number}", std::process::id()));
+    let temporary = path.with_file_name(name);
+    let written = create_exclusive(&temporary).and_then(|mut file| {
+        io::Write::write_all(&mut file, bytes)?;
+        flushed.map_or(Ok(()), |what| super::flush::file(&file, what))?;
+        crate::written::close(file, path)
+    });
+    written
+        .and_then(|()| {
+            super::index_txn::rename_with_retry(&temporary, path, std::time::Duration::from_millis(300))
+                .map_err(|error| io::Error::other(error.message().to_string()))
+        })
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&temporary);
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

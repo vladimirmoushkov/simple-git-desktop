@@ -1,4 +1,4 @@
-//! A fetch leaves a reference alone that already is what the remote has, as Git does (`fetch.c`, `update_local_ref`): it
+//! A fetch leaves a reference alone that already is what the remote has, as Git does: it
 //! takes no lock for it, so somebody else's lock is not in the way, writes nothing and adds nothing to its reflog. Each
 //! case is run by Git in one clone and by the engine in the other: the Fetch button beside `git fetch --atomic`, the fetch
 //! inside a pull beside `git fetch`, each with and without a `reference-transaction` hook (another way through the engine).
@@ -297,7 +297,7 @@ fn names_in_each_others_way_do_not_matter_while_they_do_not_change() {
     }
 }
 
-/// A `*` in the fetch refspec leaves out what is a symbolic reference here (`remote.c`, `ignore_symref_update`), also when
+/// A `*` in the fetch refspec leaves out what is a symbolic reference here as Git leaves it out, also when
 /// the remote's value is another one: a remote with a branch `HEAD` does not overwrite `refs/remotes/origin/HEAD`.
 #[test]
 fn a_symbolic_reference_is_left_out_of_a_fetch_by_pattern() {
@@ -375,4 +375,10 @@ fn a_reference_that_moves_between_the_plan_and_the_lock_is_noticed() {
             );
         }
     }
+}
+
+/// The same with SHA-256 names.
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
 }

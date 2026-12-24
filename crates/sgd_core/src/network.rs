@@ -9,6 +9,7 @@ use crate::Git;
 use crate::cancel::{Cancel, Cancelled, invalid_argument};
 use crate::model::{RemoteRewrite, RepositoryLocation};
 use crate::mutation::Mutation;
+use crate::network_ssh_address::Address;
 use crate::parse::lines;
 use crate::process::{full_path, git_error};
 use crate::progress::{Progress, TrackedOperation};
@@ -40,6 +41,16 @@ fn refuse_a_place_that_is_not_text(path: &Path) -> Result<()> {
 enum Flavour<'a> {
     Plain,
     Tracked(Option<&'a dyn Fn(Progress)>),
+}
+
+impl Flavour<'_> {
+    /// The same, with another receiver for the progress.
+    fn reporting<'b>(self, progress: Option<&'b dyn Fn(Progress)>) -> Flavour<'b> {
+        match self {
+            Flavour::Tracked(_) => Flavour::Tracked(progress),
+            Flavour::Plain => Flavour::Plain,
+        }
+    }
 }
 
 impl Git {
@@ -77,6 +88,22 @@ impl Git {
     }
 
     fn fetch_flavoured(
+        &self,
+        location: &RepositoryLocation,
+        flavour: Flavour,
+        cancel: &Cancel,
+        authentication: Option<&AuthenticationProfiles>,
+    ) -> Result<Vec<String>> {
+        let progress = match flavour {
+            Flavour::Tracked(progress) => progress,
+            Flavour::Plain => None,
+        };
+        crate::network_retry::repeating(cancel, progress, |progress| {
+            self.fetch_once(location, flavour.reporting(progress), cancel, authentication)
+        })
+    }
+
+    fn fetch_once(
         &self,
         location: &RepositoryLocation,
         flavour: Flavour,
@@ -139,6 +166,22 @@ impl Git {
     }
 
     fn pull_flavoured(
+        &self,
+        location: &RepositoryLocation,
+        flavour: Flavour,
+        cancel: &Cancel,
+        authentication: Option<&AuthenticationProfiles>,
+    ) -> Result<Vec<String>> {
+        let progress = match flavour {
+            Flavour::Tracked(progress) => progress,
+            Flavour::Plain => None,
+        };
+        crate::network_retry::repeating(cancel, progress, |progress| {
+            self.pull_once(location, flavour.reporting(progress), cancel, authentication)
+        })
+    }
+
+    fn pull_once(
         &self,
         location: &RepositoryLocation,
         flavour: Flavour,
@@ -220,6 +263,24 @@ impl Git {
         cancel: &Cancel,
         authentication: Option<&AuthenticationProfiles>,
     ) -> Result<()> {
+        let progress = match flavour {
+            Flavour::Tracked(progress) => progress,
+            Flavour::Plain => None,
+        };
+        crate::network_retry::repeating(cancel, progress, |progress| {
+            self.push_once(location, branch, first_remote, flavour.reporting(progress), cancel, authentication)
+        })
+    }
+
+    fn push_once(
+        &self,
+        location: &RepositoryLocation,
+        branch: &str,
+        first_remote: Option<&str>,
+        flavour: Flavour,
+        cancel: &Cancel,
+        authentication: Option<&AuthenticationProfiles>,
+    ) -> Result<()> {
         let (progress, lock_cancel) = match flavour {
             Flavour::Tracked(progress) => (progress, Some(cancel)),
             Flavour::Plain => (None, None),
@@ -282,32 +343,34 @@ impl Git {
         cancel: &Cancel,
         authentication: Option<&GitAuthentication>,
     ) -> Result<()> {
-        self.in_write_lock_with_progress(location, WriteKind::RewriteRemote, cancel, progress, None, || {
-            cancel.check()?;
-            if self.is_native() {
-                return self.native_rewrite_remote(location, rewrite, progress, cancel, authentication);
-            }
-            let directory = self.verify_remote_rewrite(location, rewrite)?;
-            cancel.check()?;
-            let args: Vec<String> = [
-                "push".to_string(),
-                "--progress".to_string(),
-                format!("--force-with-lease={}:{}", rewrite.remote_ref, rewrite.expected_remote_commit),
-                "--".to_string(),
-                rewrite.remote.clone(),
-                format!("{}:{}", rewrite.local_commit, rewrite.remote_ref),
-            ]
-            .into();
-            self.run_tracked_command(
-                location,
-                &directory,
-                &args,
-                TrackedOperation::Push,
-                progress,
-                Some(cancel),
-                authentication,
-                &[],
-            )
+        crate::network_retry::repeating(cancel, progress, |progress| {
+            self.in_write_lock_with_progress(location, WriteKind::RewriteRemote, cancel, progress, None, || {
+                cancel.check()?;
+                if self.is_native() {
+                    return self.native_rewrite_remote(location, rewrite, progress, cancel, authentication);
+                }
+                let directory = self.verify_remote_rewrite(location, rewrite)?;
+                cancel.check()?;
+                let args: Vec<String> = [
+                    "push".to_string(),
+                    "--progress".to_string(),
+                    format!("--force-with-lease={}:{}", rewrite.remote_ref, rewrite.expected_remote_commit),
+                    "--".to_string(),
+                    rewrite.remote.clone(),
+                    format!("{}:{}", rewrite.local_commit, rewrite.remote_ref),
+                ]
+                .into();
+                self.run_tracked_command(
+                    location,
+                    &directory,
+                    &args,
+                    TrackedOperation::Push,
+                    progress,
+                    Some(cancel),
+                    authentication,
+                    &[],
+                )
+            })
         })
     }
 
@@ -583,7 +646,7 @@ pub(crate) fn remote_page(value: &str) -> Option<String> {
     {
         let path = escape_path(&strip_git_suffix(&url.path));
         return Some(if url.scheme == "ssh" {
-            format!("https://{}{path}", url.host)
+            format!("https://{}{path}", ssh_server(value)?)
         } else {
             // `Uri` leaves the default port out.
             let port = url.port.filter(|port| Some(*port) != url.default_port());
@@ -593,6 +656,7 @@ pub(crate) fn remote_page(value: &str) -> Option<String> {
             }
         });
     }
+    ssh_server(value)?;
     let at = value.find('@')?;
     let colon = value[at + 1..].find(':')? + at + 1;
     if colon == value.len() - 1 || !is_host_name(&value[at + 1..colon]) {
@@ -601,6 +665,17 @@ pub(crate) fn remote_page(value: &str) -> Option<String> {
     let path = strip_git_suffix(&value[colon + 1..]);
     let path = if path.starts_with('/') { path } else { format!("/{path}") };
     Some(format!("https://{}{}", value[at + 1..colon].to_ascii_lowercase(), escape_path(&path)))
+}
+
+/// The server that a connection to this address goes to, as a web address has it.
+fn ssh_server(value: &str) -> Option<String> {
+    let address = Address::taken_apart(value).ok().filter(|_| crate::one_server::names_one_server(value));
+    let host = match &address {
+        Some(address) => address.user_and_host().1.to_ascii_lowercase(),
+        // (without a path)
+        None => Url::parse(value).filter(|_| crate::one_server::names_one_server(value))?.host,
+    };
+    Some(if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host })
 }
 
 /// C#: `StripGitSuffix`.
@@ -694,6 +769,10 @@ mod tests {
         assert_eq!(page("https://example.com:443/owner/repo/").as_deref(), Some("https://example.com/owner/repo"));
         assert_eq!(page("http://example.com:8080/owner/repo").as_deref(), Some("http://example.com:8080/owner/repo"));
         assert_eq!(page("https://example.com").as_deref(), Some("https://example.com/"));
+        assert_eq!(page("ssh://[git@example.com]:22/a").as_deref(), Some("https://example.com/a"));
+        assert_eq!(page("ssh://git@[::1]:22/a").as_deref(), Some("https://[::1]/a"));
+        assert_eq!(page("ssh://example.com").as_deref(), Some("https://example.com/"));
+        assert_eq!(page("example.com:a@example.org:b").as_deref(), None);
         assert_eq!(page("git@example.com:").as_deref(), None);
         assert_eq!(page("git@:owner/repo").as_deref(), None);
         assert_eq!(page("/srv/git/repo.git").as_deref(), None);

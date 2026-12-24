@@ -7,12 +7,7 @@
 use std::path::{Path, PathBuf};
 
 /// Files whose places are not moved behind `Format` yet. A file without any is taken off the list, or the test fails.
-const NOT_MOVED_YET: &[&str] = &[
-    "native_stash_apply.rs",
-    "native_write/integrate.rs",
-    "native_write/merge_compute.rs",
-    "native_write/pick.rs",
-];
+const NOT_MOVED_YET: &[&str] = &[];
 
 /// Calls that pick SHA-1 silently or name a format of git2's, and what to use.
 const CALLS: &[(&str, &str)] = &[
@@ -59,6 +54,41 @@ fn only_object_id_rs_knows_the_lengths_of_an_id() {
     }
     assert!(wrong.is_empty(), "the length of an object id outside object_id.rs:\n{}", wrong.join("\n"));
     assert!(waiting.is_empty(), "nothing left to move in these files, take them off the list: {waiting:?}");
+}
+
+/// libgit2's search paths are one set for the process: only `config_context.rs` sets them, and only the alignment with a
+/// command Git and its own test ask it to. (`ConfigContext::activate`, the engine's own way there, stops a unit test itself;
+/// a program below `tests` has a process of its own.)
+#[test]
+fn only_config_context_sets_the_search_paths_of_libgit2() {
+    const ASKING: &[&str] = &["sgd_core/src/native.rs", "sgd_core/src/native_mode_tests.rs"];
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(crates).unwrap() {
+        let source = entry.unwrap().path().join("src");
+        if source.is_dir() {
+            rust_files(&source, &mut files);
+        }
+    }
+    assert!(files.len() > 100, "the sources were not found in {}", crates.display());
+    let mut wrong = Vec::new();
+    let mut setting = 0;
+    for file in &files {
+        let name = file.strip_prefix(crates).unwrap().to_string_lossy().replace('\\', "/");
+        for (index, line) in std::fs::read_to_string(file).unwrap().lines().enumerate() {
+            let code = line.split("//").next().unwrap();
+            if !code.contains("set_search_path") {
+                continue;
+            }
+            setting += 1;
+            let asks = code.contains("config_context::set_search_paths(") && ASKING.contains(&name.as_str());
+            if name != "sgd_core/src/config_context.rs" && !asks {
+                wrong.push(format!("{name}:{}: {}", index + 1, line.trim()));
+            }
+        }
+    }
+    assert!(setting >= 4, "the calls were not found");
+    assert!(wrong.is_empty(), "libgit2's search paths are set outside config_context.rs:\n{}", wrong.join("\n"));
 }
 
 fn rust_files(folder: &Path, files: &mut Vec<PathBuf>) {

@@ -17,6 +17,7 @@
 #include "config_parse.h"
 #include "filebuf.h"
 #include "refdb.h"
+#include "repository.h"
 #include "regexp.h"
 #include "sysdir.h"
 #include "wildmatch.h"
@@ -28,6 +29,9 @@
 #define CONFIG_FILE_TYPE "file"
 
 typedef struct config_file {
+	/* Simple Git Desktop: a file read for the URLs of `hasconfig:` is
+	 * watched like an included one, also while it is not there */
+	bool watched, absent;
 	git_futils_filestamp stamp;
 	unsigned char checksum[GIT_HASH_SHA256_SIZE];
 	char *path;
@@ -50,16 +54,53 @@ typedef struct {
 	config_file file;
 } config_file_backend;
 
+/*
+ * Simple Git Desktop: what `includeIf "hasconfig:remote.*.url:"` needs. The
+ * first such condition of a read makes all configuration files be read once
+ * more for the remote URLs they set (`scanning`), and the list is kept for
+ * the rest of that read only, so that it is made again whenever the file is.
+ */
+typedef struct {
+	bool scanning;
+	unsigned int conditional; /* includeIf lines that lead to here */
+	bool scanned;
+	git_vector urls;
+	/* steps of pattern matching taken by all conditions of this read */
+	size_t steps;
+} config_hasconfig;
+
 typedef struct {
 	const git_repository *repo;
+	config_hasconfig *hasconfig;
 	config_file *file;
 	git_config_list *config_list;
 	git_config_level_t level;
 	unsigned int depth;
 } config_file_parse_data;
 
-static int config_file_read(git_config_list *config_list, const git_repository *repo, config_file *file, git_config_level_t level, int depth);
-static int config_file_read_buffer(git_config_list *config_list, const git_repository *repo, config_file *file, git_config_level_t level, int depth, const char *buf, size_t buflen);
+static int config_file_read(git_config_list *config_list, const git_repository *repo, config_file *file, git_config_level_t level, int depth, config_hasconfig *hasconfig);
+
+/*
+ * Simple Git Desktop: the patterns of all `includeIf` of one read together are
+ * matched for no longer. A
+ * condition given up includes nothing and leaves an entry
+ * `includeif.<condition>.sgdundecided` beside its file's, by which the
+ * application knows that it does not know what the file says.
+ */
+#define CONDITION_STEPS 20000000
+#define CONDITION_UNDECIDED 0x5347
+
+static int condition_match(int *matches, const char *pattern, const char *text, unsigned int flags, size_t *taken)
+{
+	size_t left = *taken < CONDITION_STEPS ? CONDITION_STEPS - *taken : 0;
+	int result = wildmatch_within(pattern, text, flags, &left);
+
+	*taken = CONDITION_STEPS - left;
+
+	*matches = result == WM_MATCH;
+	return result == WM_GIVEN_UP ? CONDITION_UNDECIDED : 0;
+}
+static int config_file_read_buffer(git_config_list *config_list, const git_repository *repo, config_file *file, git_config_level_t level, int depth, const char *buf, size_t buflen, config_hasconfig *hasconfig);
 static int config_file_write(config_file_backend *cfg, const char *orig_key, const char *key, const git_regexp *preg, const char *value);
 static char *escape_value(const char *ptr);
 
@@ -101,9 +142,20 @@ static void config_file_clear(config_file *file)
 	git__free(file->path);
 }
 
+static void config_hasconfig_dispose(config_hasconfig *hasconfig)
+{
+	git_vector_dispose_deep(&hasconfig->urls);
+}
+
+static bool config_file_readable(const char *path)
+{
+	return git_fs_path_exists(path) && p_access(path, R_OK) == 0;
+}
+
 static int config_file_open(git_config_backend *cfg, git_config_level_t level, const git_repository *repo)
 {
 	config_file_backend *b = GIT_CONTAINER_OF(cfg, config_file_backend, parent);
+	config_hasconfig hasconfig = { 0 };
 	int res;
 
 	b->level = level;
@@ -124,7 +176,10 @@ static int config_file_open(git_config_backend *cfg, git_config_level_t level, c
 	if (p_access(b->file.path, R_OK) < 0)
 		return GIT_ENOTFOUND;
 
-	if (res < 0 || (res = config_file_read(b->config_list, repo, &b->file, level, 0)) < 0) {
+	res = config_file_read(b->config_list, repo, &b->file, level, 0, &hasconfig);
+	config_hasconfig_dispose(&hasconfig);
+
+	if (res < 0) {
 		git_config_list_free(b->config_list);
 		b->config_list = NULL;
 	}
@@ -141,6 +196,15 @@ static int config_file_is_modified(int *modified, config_file *file)
 	int error = 0;
 
 	*modified = 0;
+
+	if (file->watched) {
+		if (config_file_readable(file->path) == file->absent) {
+			*modified = 1;
+			return 0;
+		}
+		if (file->absent)
+			return 0;
+	}
 
 	if (!git_futils_filestamp_check(&file->stamp, file->path))
 		goto check_includes;
@@ -208,18 +272,20 @@ static int config_file_refresh_from_buffer(git_config_backend *cfg, const char *
 {
 	config_file_backend *b = GIT_CONTAINER_OF(cfg, config_file_backend, parent);
 	git_config_list *config_list = NULL;
+	config_hasconfig hasconfig = { 0 };
 	int error;
 
 	config_file_clear_includes(b);
 
 	if ((error = git_config_list_new(&config_list)) < 0 ||
 	    (error = config_file_read_buffer(config_list, b->repo, &b->file,
-					     b->level, 0, buf, buflen)) < 0 ||
+					     b->level, 0, buf, buflen, &hasconfig)) < 0 ||
 	    (error = config_file_set_entries(cfg, config_list)) < 0)
 		goto out;
 
 	config_list = NULL;
 out:
+	config_hasconfig_dispose(&hasconfig);
 	git_config_list_free(config_list);
 	return error;
 }
@@ -228,6 +294,7 @@ static int config_file_refresh(git_config_backend *cfg)
 {
 	config_file_backend *b = GIT_CONTAINER_OF(cfg, config_file_backend, parent);
 	git_config_list *config_list = NULL;
+	config_hasconfig hasconfig = { 0 };
 	int error, modified;
 
 	if (cfg->readonly)
@@ -242,12 +309,13 @@ static int config_file_refresh(git_config_backend *cfg)
 	config_file_clear_includes(b);
 
 	if ((error = git_config_list_new(&config_list)) < 0 ||
-	    (error = config_file_read(config_list, b->repo, &b->file, b->level, 0)) < 0 ||
+	    (error = config_file_read(config_list, b->repo, &b->file, b->level, 0, &hasconfig)) < 0 ||
 	    (error = config_file_set_entries(cfg, config_list)) < 0)
 		goto out;
 
 	config_list = NULL;
 out:
+	config_hasconfig_dispose(&hasconfig);
 	git_config_list_free(config_list);
 
 	return (error == GIT_ENOTFOUND) ? 0 : error;
@@ -589,7 +657,8 @@ static int parse_include(config_file_parse_data *parse_data, const char *file)
 	include->path = git_str_detach(&path);
 
 	result = config_file_read(parse_data->config_list, parse_data->repo, include,
-				  parse_data->level, parse_data->depth+1);
+				  parse_data->level, parse_data->depth+1,
+				  parse_data->hasconfig);
 
 	if (result == GIT_ENOTFOUND) {
 		git_error_clear();
@@ -601,12 +670,14 @@ static int parse_include(config_file_parse_data *parse_data, const char *file)
 
 static int do_match_gitdir(
 	int *matches,
+	size_t *taken,
 	const git_repository *repo,
 	const char *cfg_file,
 	const char *condition,
 	bool case_insensitive)
 {
 	git_str pattern = GIT_STR_INIT, gitdir = GIT_STR_INIT;
+	const char *condition_end;
 	int error;
 
 	if (condition[0] == '.' && git_fs_path_is_dirsep(condition[1])) {
@@ -619,11 +690,26 @@ static int do_match_gitdir(
 	else
 		git_str_sets(&pattern, condition);
 
-	if (git_fs_path_is_dirsep(condition[strlen(condition) - 1]))
+	/* the pattern as it has become: an empty condition is "**" and a slash */
+	if (pattern.size && git_fs_path_is_dirsep(pattern.ptr[pattern.size - 1]))
 		git_str_puts(&pattern, "**");
 
 	if (git_str_oom(&pattern)) {
 		error = -1;
+		goto out;
+	}
+
+	/*
+	 * A last part "." meets the folder of a bare repository in Git or not by
+	 * the way Git was started there: not decided.
+	 */
+	condition_end = condition + strlen(condition);
+	if (!git_repository_workdir(repo) && condition_end > condition && condition_end[-1] == '.' &&
+	    (condition_end - 1 == condition || git_fs_path_is_dirsep(condition_end[-2]))) {
+		/* (not known yet while the repository is being opened: see open) */
+		((git_repository *) repo)->config_wants_workdir = 1;
+		*matches = 0;
+		error = CONDITION_UNDECIDED;
 		goto out;
 	}
 
@@ -633,8 +719,8 @@ static int do_match_gitdir(
 	if (git_fs_path_is_dirsep(gitdir.ptr[gitdir.size - 1]))
 		git_str_truncate(&gitdir, gitdir.size - 1);
 
-	*matches = wildmatch(pattern.ptr, gitdir.ptr,
-			     WM_PATHNAME | (case_insensitive ? WM_CASEFOLD : 0)) == WM_MATCH;
+	error = condition_match(matches, pattern.ptr, gitdir.ptr,
+				WM_PATHNAME | (case_insensitive ? WM_CASEFOLD : 0), taken);
 out:
 	git_str_dispose(&pattern);
 	git_str_dispose(&gitdir);
@@ -643,24 +729,27 @@ out:
 
 static int conditional_match_gitdir(
 	int *matches,
+	size_t *taken,
 	const git_repository *repo,
 	const char *cfg_file,
 	const char *value)
 {
-	return do_match_gitdir(matches, repo, cfg_file, value, false);
+	return do_match_gitdir(matches, taken, repo, cfg_file, value, false);
 }
 
 static int conditional_match_gitdir_i(
 	int *matches,
+	size_t *taken,
 	const git_repository *repo,
 	const char *cfg_file,
 	const char *value)
 {
-	return do_match_gitdir(matches, repo, cfg_file, value, true);
+	return do_match_gitdir(matches, taken, repo, cfg_file, value, true);
 }
 
 static int conditional_match_onbranch(
 	int *matches,
+	size_t *taken,
 	const git_repository *repo,
 	const char *cfg_file,
 	const char *condition)
@@ -708,7 +797,7 @@ static int conditional_match_onbranch(
 	    (error = git_str_puts(&buf, "**")) < 0)
 		goto out;
 
-	*matches = wildmatch(buf.ptr, reference.ptr, WM_PATHNAME) == WM_MATCH;
+	error = condition_match(matches, buf.ptr, reference.ptr, WM_PATHNAME, taken);
 
 out:
 	git_str_dispose(&reference);
@@ -720,22 +809,267 @@ out:
 
 }
 
+/*
+ * Simple Git Desktop: `worktree:` and `worktree/i:` compare the pattern with
+ * the real path of the working tree, without a slash at its end. What `./` or
+ * `~/` stands for is a real path too and is compared byte for byte, so that a
+ * folder with a `[` or a `*` in its name stays a name. A repository without a
+ * working tree matches nothing.
+ */
+static int do_match_worktree(
+	int *matches,
+	size_t *taken,
+	const git_repository *repo,
+	const char *cfg_file,
+	const char *condition,
+	bool case_insensitive)
+{
+	git_str folder = GIT_STR_INIT, literal = GIT_STR_INIT;
+	git_str pattern = GIT_STR_INIT, workdir = GIT_STR_INIT;
+	const char *rest = condition, *end;
+	int error = 0;
+
+	*matches = 0;
+
+	if (!git_repository_workdir(repo)) {
+		/* asked while the repository is being opened: see open */
+		((git_repository *) repo)->config_wants_workdir = 1;
+		return 0;
+	}
+
+	if (condition[0] == '.' && git_fs_path_is_dirsep(condition[1])) {
+		if ((error = git_fs_path_dirname_r(&folder, cfg_file)) < 0)
+			goto out;
+		/* (it returns a length; anything but 0 from here ends the
+		 * reading of the file that holds the condition) */
+		error = 0;
+		rest = condition + 2;
+	} else if (condition[0] == '~' &&
+		   (git_fs_path_is_dirsep(condition[1]) || !condition[1])) {
+		/* without a home folder nothing matches, as Git has it */
+		if (git_sysdir_expand_homedir_file(&folder, NULL) < 0) {
+			git_error_clear();
+			goto out;
+		}
+		rest = condition[1] ? condition + 2 : condition + 1;
+	}
+
+	if (folder.size) {
+		/* a folder that does not resolve is compared as it is written */
+		if (git_fs_path_prettify(&literal, folder.ptr, NULL) < 0) {
+			git_error_clear();
+			git_str_sets(&literal, folder.ptr);
+		}
+		while (literal.size > 1 && git_fs_path_is_dirsep(literal.ptr[literal.size - 1]))
+			git_str_truncate(&literal, literal.size - 1);
+		/* `~` alone is the home folder itself */
+		if (strcmp(condition, "~"))
+			git_str_putc(&literal, '/');
+		git_str_puts(&pattern, rest);
+	} else if (!git_fs_path_is_absolute(condition)) {
+		git_str_puts(&pattern, "**/");
+		git_str_puts(&pattern, condition);
+	} else {
+		git_str_puts(&pattern, condition);
+	}
+
+	/* a slash at the end of the whole stands for everything below */
+	end = pattern.size ? pattern.ptr + pattern.size - 1 :
+		literal.size ? literal.ptr + literal.size - 1 : NULL;
+	if (end && git_fs_path_is_dirsep(*end))
+		git_str_puts(&pattern, "**");
+
+	if (git_str_oom(&pattern) || git_str_oom(&literal)) {
+		error = -1;
+		goto out;
+	}
+
+	if (git_fs_path_prettify(&workdir, git_repository_workdir(repo), NULL) < 0) {
+		git_error_clear();
+		if ((error = git_str_sets(&workdir, git_repository_workdir(repo))) < 0)
+			goto out;
+	}
+	while (workdir.size > 1 && git_fs_path_is_dirsep(workdir.ptr[workdir.size - 1]))
+		git_str_truncate(&workdir, workdir.size - 1);
+
+	if (literal.size &&
+	    (workdir.size < literal.size ||
+	     (case_insensitive ?
+	      git__strncasecmp(workdir.ptr, literal.ptr, literal.size) :
+	      strncmp(workdir.ptr, literal.ptr, literal.size))))
+		goto out;
+
+	if (literal.size && !pattern.size)
+		*matches = workdir.size == literal.size;
+	else
+		error = condition_match(matches, git_str_cstr(&pattern), workdir.ptr + literal.size,
+					WM_PATHNAME | (case_insensitive ? WM_CASEFOLD : 0), taken);
+
+out:
+	git_str_dispose(&folder);
+	git_str_dispose(&literal);
+	git_str_dispose(&pattern);
+	git_str_dispose(&workdir);
+	return error;
+}
+
+static int conditional_match_worktree(
+	int *matches,
+	size_t *taken,
+	const git_repository *repo,
+	const char *cfg_file,
+	const char *value)
+{
+	return do_match_worktree(matches, taken, repo, cfg_file, value, false);
+}
+
+static int conditional_match_worktree_i(
+	int *matches,
+	size_t *taken,
+	const git_repository *repo,
+	const char *cfg_file,
+	const char *value)
+{
+	return do_match_worktree(matches, taken, repo, cfg_file, value, true);
+}
+
 static const struct {
 	const char *prefix;
-	int (*matches)(int *matches, const git_repository *repo, const char *cfg, const char *value);
+	int (*matches)(int *matches, size_t *taken, const git_repository *repo, const char *cfg, const char *value);
 } conditions[] = {
 	{ "gitdir:", conditional_match_gitdir },
 	{ "gitdir/i:", conditional_match_gitdir_i },
-	{ "onbranch:", conditional_match_onbranch }
+	{ "onbranch:", conditional_match_onbranch },
+	{ "worktree:", conditional_match_worktree },
+	{ "worktree/i:", conditional_match_worktree_i }
 };
+
+/* Simple Git Desktop: the remote URLs of every configuration file */
+static int config_hasconfig_scan(config_file_parse_data *parse_data)
+{
+	config_hasconfig scan = { 0 };
+	git_str paths[GIT_REPOSITORY_CONFIG_FILES] = { GIT_STR_INIT };
+	size_t i;
+	int error;
+
+	if (parse_data->hasconfig->scanned)
+		return 0;
+
+	scan.scanning = true;
+	scan.steps = parse_data->hasconfig->steps;
+
+	if ((error = git_repository__config_files(paths, parse_data->repo)) < 0)
+		goto out;
+
+	for (i = 0; i < GIT_REPOSITORY_CONFIG_FILES; i++) {
+		git_config_list *list = NULL;
+		config_file *node;
+
+		if (!paths[i].size)
+			continue;
+
+		node = git_array_alloc(parse_data->file->includes);
+		GIT_ERROR_CHECK_ALLOC(node);
+		memset(node, 0, sizeof(*node));
+		git_array_init(node->includes);
+		node->path = git_str_detach(&paths[i]);
+		node->watched = true;
+		node->absent = !config_file_readable(node->path);
+
+		if (node->absent)
+			continue;
+
+		if ((error = git_config_list_new(&list)) < 0)
+			goto out;
+
+		error = config_file_read(list, parse_data->repo, node,
+					 parse_data->level, 0, &scan);
+		git_config_list_free(list);
+
+		if (error < 0)
+			goto out;
+	}
+
+	git_vector_swap(&parse_data->hasconfig->urls, &scan.urls);
+	parse_data->hasconfig->scanned = true;
+
+out:
+	for (i = 0; i < GIT_REPOSITORY_CONFIG_FILES; i++)
+		git_str_dispose(&paths[i]);
+	parse_data->hasconfig->steps = scan.steps;
+	config_hasconfig_dispose(&scan);
+	return error;
+}
+
+/*
+ * Simple Git Desktop: what Git does not allow beside `hasconfig:`. The URL is
+ * not put into a message: it may hold a password.
+ */
+static int config_hasconfig_collect(
+	config_file_parse_data *parse_data,
+	const char *name,
+	const char *value)
+{
+	char *url;
+
+	if (git__prefixcmp(name, "remote.") || git__suffixcmp(name, ".url") ||
+	    strlen(name) <= strlen("remote.url"))
+		return 0;
+
+	if (parse_data->hasconfig->conditional) {
+		git_error_set(GIT_ERROR_CONFIG,
+			"'%s' is brought in by includeIf and sets %s, which Git does not allow beside includeIf \"hasconfig:\"",
+			parse_data->file->path, name);
+		return -1;
+	}
+
+	if (!value) {
+		git_error_set(GIT_ERROR_CONFIG, "'%s' sets %s without a value",
+			parse_data->file->path, name);
+		return -1;
+	}
+
+	url = git__strdup(value);
+	GIT_ERROR_CHECK_ALLOC(url);
+
+	return git_vector_insert(&parse_data->hasconfig->urls, url);
+}
+
+static int config_condition_undecided(config_file_parse_data *parse_data, const char *condition)
+{
+	git_str name = GIT_STR_INIT;
+	git_config_list_entry *entry;
+
+	if (git_str_printf(&name, "includeif.%s.sgdundecided", condition) < 0)
+		return -1;
+
+	entry = git__calloc(1, sizeof(git_config_list_entry));
+	GIT_ERROR_CHECK_ALLOC(entry);
+
+	entry->base.entry.name = git_str_detach(&name);
+	entry->base.entry.value = git__strdup("");
+	GIT_ERROR_CHECK_ALLOC(entry->base.entry.value);
+	entry->base.entry.backend_type = git_config_list_add_string(parse_data->config_list, CONFIG_FILE_TYPE);
+	GIT_ERROR_CHECK_ALLOC(entry->base.entry.backend_type);
+	entry->base.entry.origin_path = git_config_list_add_string(parse_data->config_list, parse_data->file->path);
+	GIT_ERROR_CHECK_ALLOC(entry->base.entry.origin_path);
+	entry->base.entry.level = parse_data->level;
+	entry->base.entry.include_depth = parse_data->depth;
+	entry->base.free = git_config_list_entry_free;
+	entry->config_list = parse_data->config_list;
+
+	return git_config_list_append(parse_data->config_list, entry);
+}
 
 static int parse_conditional_include(config_file_parse_data *parse_data, const char *section, const char *file)
 {
+	static const char hasconfig[] = "hasconfig:remote.*.url:";
+	int undecided = 0;
 	char *condition;
 	size_t section_len, i;
 	int error = 0, matches;
 
-	if (!parse_data->repo || !file)
+	if (!file)
 		return 0;
 
 	section_len = strlen(section);
@@ -752,20 +1086,49 @@ static int parse_conditional_include(config_file_parse_data *parse_data, const c
 
 	GIT_ERROR_CHECK_ALLOC(condition);
 
-	for (i = 0; i < ARRAY_SIZE(conditions); i++) {
+	matches = 0;
+
+	if (!git__prefixcmp(condition, hasconfig)) {
+		/* the pass for the URLs follows it whether it matches or not,
+		 * to see that the file sets none */
+		if (parse_data->hasconfig->scanning) {
+			matches = 1;
+		} else if ((error = config_hasconfig_scan(parse_data)) == 0) {
+			const char *url;
+
+			git_vector_foreach (&parse_data->hasconfig->urls, i, url) {
+				int one = 0;
+
+				if (condition_match(&one, condition + strlen(hasconfig),
+						    url, WM_PATHNAME, &parse_data->hasconfig->steps) == CONDITION_UNDECIDED)
+					undecided = 1;
+				matches |= one;
+			}
+		}
+	}
+
+	for (i = 0; parse_data->repo && i < ARRAY_SIZE(conditions); i++) {
 		if (git__prefixcmp(condition, conditions[i].prefix))
 			continue;
 
 		if ((error = conditions[i].matches(&matches,
+						   &parse_data->hasconfig->steps,
 						   parse_data->repo,
 						   parse_data->file->path,
 						   condition + strlen(conditions[i].prefix))) < 0)
-			break;
-
-		if (matches)
-			error = parse_include(parse_data, file);
+			matches = 0;
+		else if (error == CONDITION_UNDECIDED)
+			undecided = 1, matches = 0, error = 0;
 
 		break;
+	}
+
+	if (!error && matches) {
+		parse_data->hasconfig->conditional++;
+		error = parse_include(parse_data, file);
+		parse_data->hasconfig->conditional--;
+	} else if (!error && undecided) {
+		error = config_condition_undecided(parse_data, condition);
 	}
 
 	git__free(condition);
@@ -839,6 +1202,8 @@ static int read_on_variable(
 	else if (!git__prefixcmp(entry->base.entry.name, "includeif.") &&
 	         !git__suffixcmp(entry->base.entry.name, ".path"))
 		result = parse_conditional_include(parse_data, entry->base.entry.name, entry->base.entry.value);
+	else if (parse_data->hasconfig->scanning)
+		result = config_hasconfig_collect(parse_data, entry->base.entry.name, entry->base.entry.value);
 
 	return result;
 }
@@ -850,7 +1215,8 @@ static int config_file_read_buffer(
 	git_config_level_t level,
 	int depth,
 	const char *buf,
-	size_t buflen)
+	size_t buflen,
+	config_hasconfig *hasconfig)
 {
 	config_file_parse_data parse_data;
 	git_config_parser reader;
@@ -872,6 +1238,7 @@ static int config_file_read_buffer(
 	}
 
 	parse_data.repo = repo;
+	parse_data.hasconfig = hasconfig;
 	parse_data.file = file;
 	parse_data.config_list = config_list;
 	parse_data.level = level;
@@ -888,7 +1255,8 @@ static int config_file_read(
 	const git_repository *repo,
 	config_file *file,
 	git_config_level_t level,
-	int depth)
+	int depth,
+	config_hasconfig *hasconfig)
 {
 	git_str contents = GIT_STR_INIT;
 	struct stat st;
@@ -907,7 +1275,7 @@ static int config_file_read(
 		goto out;
 
 	if ((error = config_file_read_buffer(config_list, repo, file, level, depth,
-					     contents.ptr, contents.size)) < 0)
+					     contents.ptr, contents.size, hasconfig)) < 0)
 		goto out;
 
 out:

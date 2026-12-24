@@ -1,6 +1,6 @@
 # git2, patched
 
-This folder is the published crate **git2 0.22.0** with changes in six source files and one new one (and its lines in `src/lib.rs`), so that text from a server (or a file name in a checkout) that is not
+This folder is the published crate **git2 0.22.0** with changes in seven source files and one new one (and its lines in `src/lib.rs`), so that text from a server (or a file name in a checkout) that is not
 UTF-8 cannot panic, so that the SSH agent can be asked for one key, so that several references can be written at once in a reftable repository, and so that a merge can use Git's histogram diff. git2 turns the bytes a server sends (reference names, push refusal reasons, the host name of a
 certificate) into `&str` with `from_utf8(..).unwrap()` inside callbacks that libgit2 calls from its own threads (the
 Windows thread pool for WinHTTP). A panic there aborts the process. The changes:
@@ -29,6 +29,25 @@ Windows thread pool for WinHTTP). A panic there aborts the process. The changes:
 - `src/repo.rs`: `Repository::remote_exact` and `remote_anonymous_exact` (new) make a remote with an address that is final:
   `git_remote_create_with_opts` with `GIT_REMOTE_CREATE_SKIP_INSTEADOF`, so that no `url.<base>.insteadOf` rule is applied to
   it a second time. The three declarations they need are added to libgit2-sys's `lib.rs`; no C source changes for this.
+- `src/repo.rs`: `Repository::set_empty_object_format` (new) gives a repository without any object or reference another object
+  format, as libgit2's own clone does once it has connected; any other repository is refused. It calls libgit2's internal
+  `git_repository__set_objectformat`, whose declaration is added to libgit2-sys's `lib.rs`; no C source changes for this.
+
+- `src/remote.rs`: `Remote::connect_with` (new) connects with everything a transfer sets for its connection (redirects and
+  headers, which `connect_auth` leaves out), so that what the other side lists can be read and a push made over one
+  connection. It calls `git_remote_connect_ext`, whose declaration is added to libgit2-sys's `lib.rs`.
+
+- `src/repo.rs`: `Repository::graph_reachable_from_any` (new) asks whether a commit is reachable from any of several, as
+  Git asks for the tags of `push.followTags`; its declaration is added to libgit2-sys's `lib.rs`.
+
+- `src/lib.rs`: `is_gitmodules_on_ntfs` (new) asks libgit2 whether NTFS may take a name for `.gitmodules`; it calls
+  `git_path_is_gitfile`, whose declaration is added to libgit2-sys's `lib.rs` (`third_party/libgit2-sys/README.md`, section 42).
+
+- `src/config.rs`: `ConfigEntry::origin_path_bytes` (new) gives the file an entry was read from
+  (`git_config_entry.origin_path`), so that a refusal can name it. No C source changes for this.
+
+- `src/index.rs` and `src/repo.rs`: `Index::tree_cache` and `Index::set_tree_cache` (new) read and replace what an index
+  remembers of its trees, and `Repository::is_tree_entry_name` (new) says whether a tree may have an entry of a name; they call the functions that the patched libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 59).
 
 Everything else, the licences (`LICENSE-MIT`, `LICENSE-APACHE`) included, is as published. `.github`, `ci`, `.gitmodules`,
 `.gitignore`, `FUNDING.json`, `triagebot.toml`, `.cargo_vcs_info.json` and `Cargo.lock` were left out. The workspace

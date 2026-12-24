@@ -16,6 +16,9 @@
 #include "push.h"
 #include "remote.h"
 #include "proxy.h"
+#include "hashmap_oid.h"
+#include "oidarray.h"
+#include "pool.h"
 
 #include "git2/types.h"
 #include "git2/net.h"
@@ -42,6 +45,8 @@ typedef struct {
 	unsigned connected : 1,
 		have_refs : 1;
 	git_oid_t oid_type;
+	/* Simple Git Desktop: README.md, patch 38 */
+	git_array_oid_t shallow_roots;
 } transport_local;
 
 static void free_head(git_remote_head *head)
@@ -202,6 +207,8 @@ static int local_connect(
 	int error;
 	transport_local *t = (transport_local *)transport;
 	const char *path;
+	git_oid *roots = NULL;
+	size_t i, roots_len = 0;
 	git_str buf = GIT_STR_INIT;
 
 	if (t->connected)
@@ -234,6 +241,16 @@ static int local_connect(
 	t->oid_type = repo->oid_type;
 
 	if (store_refs(t) < 0)
+		return -1;
+
+	/* until something is downloaded: where the history begins there */
+	git_array_clear(t->shallow_roots);
+	error = git_repository__shallow_roots(&roots, &roots_len, repo);
+	for (i = 0; !error && i < roots_len; i++)
+		error = git_oidarray__add(&t->shallow_roots, &roots[i]);
+	git__free(roots);
+
+	if (error < 0)
 		return -1;
 
 	t->connected = 1;
@@ -325,8 +342,11 @@ static int local_shallow_roots(
 	git_oidarray *out,
 	git_transport *transport)
 {
-	GIT_UNUSED(out);
-	GIT_UNUSED(transport);
+	transport_local *t = (transport_local *)transport;
+
+	/* (the caller frees them) */
+	git_oidarray__from_array(out, &t->shallow_roots);
+	git_array_init(t->shallow_roots);
 
 	return 0;
 }
@@ -573,6 +593,256 @@ static int foreach_reference_cb(git_reference *reference, void *payload)
 	return error;
 }
 
+/*
+ * A fetch between two repositories of which one or both are shallow. The
+ * revision walk knows nothing of that: it takes every ancestor of what the
+ * receiver has for there, and does not say where the history begins.
+ */
+
+GIT_HASHSET_SETUP(oidset, const git_oid *, git_hashmap_oid_hashcode, git_oid_equal);
+
+typedef struct {
+	git_repository *from, *to;
+	git_packbuilder *pack;
+	git_pool pool;
+	/* the commits of the receiver, and the trees and blobs of those that
+	 * what is sent goes on from */
+	oidset has;
+	oidset has_objects;
+	oidset sent;
+	git_array_oid_t todo;
+} shallow_fetch;
+
+/* 1 when it is new in the set */
+static int shallow_add(shallow_fetch *f, oidset *set, const git_oid *id)
+{
+	git_oid *kept;
+
+	if (oidset_contains(set, id))
+		return 0;
+
+	kept = git_pool_malloc(&f->pool, 1);
+	GIT_ERROR_CHECK_ALLOC(kept);
+	git_oid_cpy(kept, id);
+
+	return oidset_add(set, kept) < 0 ? -1 : 1;
+}
+
+static int shallow_push(git_array_oid_t *todo, const git_oid *id)
+{
+	git_oid *next = git_array_alloc(*todo);
+	GIT_ERROR_CHECK_ALLOC(next);
+	git_oid_cpy(next, id);
+	return 0;
+}
+
+/* The tree and everything in it: into `has_objects`, or into the pack. */
+static int shallow_tree(shallow_fetch *f, const git_oid *id, bool send)
+{
+	git_repository *repo = send ? f->from : f->to;
+	git_tree *tree = NULL;
+	size_t i, count;
+	int error;
+
+	if (send && oidset_contains(&f->has_objects, id))
+		return 0;
+	if ((error = shallow_add(f, send ? &f->sent : &f->has_objects, id)) <= 0)
+		return error;
+	if ((error = git_tree_lookup(&tree, repo, id)) < 0 ||
+	    (send && (error = git_packbuilder_insert(f->pack, id, NULL)) < 0))
+		goto done;
+
+	for (i = 0, count = git_tree_entrycount(tree); i < count; i++) {
+		const git_tree_entry *entry = git_tree_entry_byindex(tree, i);
+		const git_oid *entry_id = git_tree_entry_id(entry);
+
+		switch (git_tree_entry_type(entry)) {
+		case GIT_OBJECT_TREE:
+			error = shallow_tree(f, entry_id, send);
+			break;
+		case GIT_OBJECT_BLOB:
+			if (!send)
+				error = shallow_add(f, &f->has_objects, entry_id);
+			else if (!oidset_contains(&f->has_objects, entry_id) &&
+			         (error = shallow_add(f, &f->sent, entry_id)) > 0)
+				error = git_packbuilder_insert(f->pack, entry_id,
+					git_tree_entry_name(entry));
+			break;
+		default: /* a submodule's commit is not here */
+			break;
+		}
+
+		if (error < 0)
+			goto done;
+	}
+
+	error = 0;
+
+done:
+	git_tree_free(tree);
+	return error;
+}
+
+/* The commit `id` leads to; a tag on the way is sent, too. */
+static int shallow_want(shallow_fetch *f, const git_oid *id)
+{
+	git_object *object = NULL, *target = NULL;
+	int error;
+
+	if ((error = git_object_lookup(&object, f->from, id, GIT_OBJECT_ANY)) < 0)
+		return error;
+
+	while (git_object_type(object) == GIT_OBJECT_TAG) {
+		if ((error = git_packbuilder_insert(f->pack, git_object_id(object), NULL)) < 0 ||
+		    (error = git_tag_target(&target, (git_tag *)object)) < 0)
+			goto done;
+		git_object_free(object);
+		object = target;
+	}
+
+	if (git_object_type(object) == GIT_OBJECT_COMMIT)
+		error = shallow_push(&f->todo, git_object_id(object));
+	else
+		error = git_packbuilder_insert_recur(f->pack, git_object_id(object), NULL);
+
+done:
+	git_object_free(object);
+	return error;
+}
+
+static int shallow_have(git_reference *reference, void *payload)
+{
+	shallow_fetch *f = payload;
+	git_object *object = NULL;
+	int error = 0;
+
+	/* (a reference that leads to no commit has nothing to go on from) */
+	if (git_reference_type(reference) == GIT_REFERENCE_DIRECT &&
+	    git_reference_peel(&object, reference, GIT_OBJECT_COMMIT) == 0)
+		error = shallow_push(&f->todo, git_object_id(object));
+	else
+		git_error_clear();
+
+	git_object_free(object);
+	git_reference_free(reference);
+	return error;
+}
+
+static int shallow_insert(
+	transport_local *t,
+	git_repository *repo,
+	git_packbuilder *pack,
+	const git_oid *from_roots,
+	size_t from_roots_len)
+{
+	shallow_fetch f = { t->repo, repo, pack };
+	const git_fetch_negotiation *wants = &t->owner->nego;
+	git_commit *commit = NULL;
+	git_oid *next, id;
+	unsigned int parent;
+	size_t i;
+	int error;
+
+	if ((error = git_pool_init(&f.pool, sizeof(git_oid))) < 0)
+		return error;
+
+	/* what the receiver has, as far as its own list goes */
+	if ((error = git_reference_foreach(repo, shallow_have, &f)) < 0)
+		goto done;
+
+	while ((next = git_array_pop(f.todo)) != NULL) {
+		git_oid_cpy(&id, next);
+
+		if ((error = shallow_add(&f, &f.has, &id)) < 0)
+			goto done;
+		if (!error)
+			continue;
+		/* (a damaged history is not the fetch's to judge) */
+		if (git_commit_lookup(&commit, repo, &id) < 0) {
+			git_error_clear();
+			continue;
+		}
+		for (parent = 0; parent < git_commit_parentcount(commit); parent++) {
+			if ((error = shallow_push(&f.todo, git_commit_parent_id(commit, parent))) < 0)
+				goto done;
+		}
+		git_commit_free(commit);
+		commit = NULL;
+	}
+
+	/* first the commits to send, so that what they go on from is known */
+	for (i = 0; i < wants->refs_len; i++) {
+		if (!wants->refs[i]->local &&
+		    (error = shallow_want(&f, &wants->refs[i]->oid)) < 0)
+			goto done;
+	}
+
+	for (i = 0; i < f.todo.size; i++) {
+		git_oid_cpy(&id, &f.todo.ptr[i]);
+
+		if (oidset_contains(&f.has, &id)) {
+			if ((error = git_commit_lookup(&commit, repo, &id)) < 0 ||
+			    (error = shallow_tree(&f, git_commit_tree_id(commit), false)) < 0)
+				goto done;
+		} else {
+			if ((error = shallow_add(&f, &f.sent, &id)) < 0)
+				goto done;
+			if (!error)
+				continue;
+			if ((error = git_packbuilder_insert(pack, &id, NULL)) < 0 ||
+			    (error = git_commit_lookup(&commit, t->repo, &id)) < 0)
+				goto done;
+			for (parent = 0; parent < git_commit_parentcount(commit); parent++) {
+				if ((error = shallow_push(&f.todo, git_commit_parent_id(commit, parent))) < 0)
+					goto done;
+			}
+		}
+		git_commit_free(commit);
+		commit = NULL;
+	}
+
+	for (i = 0; i < f.todo.size; i++) {
+		if (oidset_contains(&f.has, &f.todo.ptr[i]))
+			continue;
+		if ((error = git_commit_lookup(&commit, t->repo, &f.todo.ptr[i])) < 0 ||
+		    (error = shallow_tree(&f, git_commit_tree_id(commit), true)) < 0)
+			goto done;
+		git_commit_free(commit);
+		commit = NULL;
+	}
+
+	/*
+	 * Where the sender's history begins, the receiver's does now. Git takes
+	 * that over for a clone only; a fetch that needs it is rejected.
+	 */
+	for (i = 0; i < from_roots_len; i++) {
+		if (!oidset_contains(&f.sent, &from_roots[i]))
+			continue;
+
+		if (oidset_size(&f.has) > 0) {
+			git_error_set(GIT_ERROR_NET,
+				"the remote is a shallow repository, and its history "
+				"begins after what is here: shallow update not allowed");
+			error = GIT_ENOTSUPPORTED;
+			goto done;
+		}
+		git_oid_cpy(&id, &from_roots[i]);
+		if ((error = git_oidarray__add(&t->shallow_roots, &id)) < 0)
+			goto done;
+	}
+
+	error = 0;
+
+done:
+	git_commit_free(commit);
+	git_array_clear(f.todo);
+	oidset_dispose(&f.has);
+	oidset_dispose(&f.has_objects);
+	oidset_dispose(&f.sent);
+	git_pool_clear(&f.pool);
+	return error;
+}
+
 static int local_download_pack(
 		git_transport *transport,
 		git_repository *repo,
@@ -588,6 +858,18 @@ static int local_download_pack(
 	git_odb *odb = NULL;
 	git_str progress_info = GIT_STR_INIT;
 	foreach_data data = {0};
+	git_oid *from_roots = NULL, *to_roots = NULL;
+	size_t from_roots_len = 0, to_roots_len = 0;
+
+	/* the list the receiver has stays, whatever comes */
+	git_array_clear(t->shallow_roots);
+	if ((error = git_repository__shallow_roots(&from_roots, &from_roots_len, t->repo)) < 0 ||
+	    (error = git_repository__shallow_roots(&to_roots, &to_roots_len, repo)) < 0)
+		goto cleanup;
+	for (i = 0; i < to_roots_len; i++) {
+		if ((error = git_oidarray__add(&t->shallow_roots, &to_roots[i])) < 0)
+			goto cleanup;
+	}
 
 	if ((error = git_revwalk_new(&walk, t->repo)) < 0)
 		goto cleanup;
@@ -603,6 +885,12 @@ static int local_download_pack(
 	stats->indexed_objects = 0;
 	stats->received_objects = 0;
 	stats->received_bytes = 0;
+
+	if (from_roots_len || to_roots_len) {
+		if ((error = shallow_insert(t, repo, pack, from_roots, from_roots_len)) < 0)
+			goto cleanup;
+		goto counted;
+	}
 
 	git_vector_foreach(&t->refs, i, rhead) {
 		git_object *obj;
@@ -627,6 +915,7 @@ static int local_download_pack(
 	if ((error = git_packbuilder_insert_walk(pack, walk)))
 		goto cleanup;
 
+counted:
 	if (t->connect_opts.callbacks.sideband_progress) {
 		if ((error = git_str_printf(
 				&progress_info,
@@ -685,6 +974,8 @@ cleanup:
 	git_str_dispose(&progress_info);
 	git_packbuilder_free(pack);
 	git_revwalk_free(walk);
+	git__free(from_roots);
+	git__free(to_roots);
 	return error;
 }
 
@@ -729,6 +1020,8 @@ static void local_free(git_transport *transport)
 
 	/* Close the transport, if it's still open. */
 	local_close(transport);
+
+	git_array_clear(t->shallow_roots);
 
 	/* Free the transport */
 	git__free(t);

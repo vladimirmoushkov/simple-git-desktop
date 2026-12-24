@@ -45,8 +45,8 @@ use crate::settings::{ReleaseVersion, SettingsFeature, SettingsParts, SettingsSt
 use crate::threading::Clock;
 use crate::workflow::{
     ChangesActions, ChangesWorkflow, CherryPickActions, CherryPickBanner, CherryPickEvent, HistoryActions,
-    HistoryPlatform, HistoryWorkflow, MergeActions, StartupRead, StashActions, SubmoduleActions, WorkspaceController,
-    WorkspaceView,
+    HistoryPlatform, HistoryWorkflow, InterruptedMergeBanner, MergeActions, StartupRead, StashActions,
+    SubmoduleActions, WorkspaceController, WorkspaceView,
 };
 
 /// The Changes tab's tooltip in a bare repository.
@@ -101,6 +101,7 @@ pub struct ShellViewModel {
     history_actions: Entity<HistoryActions>,
     cherry_pick_actions: Entity<CherryPickActions>,
     merge_actions: Entity<MergeActions>,
+    interrupted_merge: Entity<InterruptedMergeBanner>,
     starting: bool,
     activation_refresh: Option<Task<()>>,
     was_deactivated: bool,
@@ -179,6 +180,11 @@ impl ShellViewModel {
                 (workspace.clone(), operations.clone(), commands.clone(), dialogs.clone());
             cx.new(|cx| MergeActions::new(workspace, operations, commands, dialogs, cx))
         };
+        let interrupted_merge = {
+            let (workspace, operations, dialogs, title) =
+                (workspace.clone(), operations.clone(), dialogs.clone(), title.clone());
+            cx.new(|cx| InterruptedMergeBanner::new(workspace, operations, dialogs, title, cx))
+        };
         let subscriptions = vec![
             cx.subscribe(&cherry_pick, |this, banner, event: &CherryPickEvent, cx| {
                 if let CherryPickEvent::ReadFailed(reason) = event {
@@ -226,6 +232,7 @@ impl ShellViewModel {
             history_actions,
             cherry_pick_actions,
             merge_actions,
+            interrupted_merge,
             starting: true,
             activation_refresh: None,
             was_deactivated: false,
@@ -242,6 +249,11 @@ impl ShellViewModel {
 
     pub fn history_actions(&self) -> &Entity<HistoryActions> {
         &self.history_actions
+    }
+
+    /// The banner of a merge that was interrupted, and what its buttons do.
+    pub fn interrupted_merge(&self) -> &Entity<InterruptedMergeBanner> {
+        &self.interrupted_merge
     }
 
     /// The Abort of a merge in progress.

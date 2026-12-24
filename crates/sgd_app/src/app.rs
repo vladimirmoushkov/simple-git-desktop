@@ -208,6 +208,10 @@ pub fn run() {
     // The first status read starts before GPUI and the window (C#: `StartupRead`).
     // One built-in engine for the whole app: the startup read, the controller and the session share it.
     let git = sgd_core::Git::native(Vec::new());
+    // The person's own ssh program asks its questions through this program (`main` answers it first of all).
+    if let Some(program) = question_helper(PackagedApp::is_packaged(), std::env::current_exe().ok()) {
+        git.set_ssh_question_helper(&program);
+    }
     let startup = repository.as_deref().map(|path| Arc::new(StartupRead::start(path, git.clone())));
     // The settings load meanwhile (C#: on a thread of its own; the store is not `Send` here, and the file is small).
     let mut settings = SettingsStore::new(location);
@@ -334,6 +338,25 @@ mod theme_tests {
         theme.update(cx, |theme, cx| theme.set_preference(ThemePreference::Dark, cx));
         cx.run_until_parked();
         assert!(!cx.update(|cx| Palette::get(cx).is_dark));
+    }
+}
+
+/// The program an ssh program may ask its questions through. The Store edition names none, so ssh is kept from asking there:
+/// nobody has tried yet whether ssh may start a program inside the package.
+fn question_helper(is_packaged: bool, this_program: Option<PathBuf>) -> Option<PathBuf> {
+    this_program.filter(|_| !is_packaged)
+}
+
+#[cfg(test)]
+mod question_helper_tests {
+    use super::{PathBuf, question_helper};
+
+    #[test]
+    fn the_store_edition_names_no_helper_for_the_questions_of_ssh() {
+        let program = PathBuf::from("app");
+        assert_eq!(question_helper(false, Some(program.clone())), Some(program.clone()));
+        assert_eq!(question_helper(true, Some(program)), None);
+        assert_eq!(question_helper(false, None), None);
     }
 }
 

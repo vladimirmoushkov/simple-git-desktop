@@ -93,8 +93,11 @@ typedef unsigned char uchar;
 #define ISUPPER(c) (ISASCII(c) && isupper(c))
 #define ISXDIGIT(c) (ISASCII(c) && isxdigit(c))
 
+/* one step taken; with none left the whole match is given up */
+#define STEP(steps) do { if (!*(steps)) return WM_ABORT_ALL; --*(steps); } while (0)
+
 /* Match pattern "p" against "text" */
-static int dowild(const uchar *p, const uchar *text, unsigned int flags)
+static int dowild(const uchar *p, const uchar *text, unsigned int flags, size_t *steps)
 {
 	uchar p_ch;
 	const uchar *pattern = p;
@@ -102,6 +105,7 @@ static int dowild(const uchar *p, const uchar *text, unsigned int flags)
 	for ( ; (p_ch = *p) != '\0'; text++, p++) {
 		int matched, match_slash, negated;
 		uchar t_ch, prev_ch;
+		STEP(steps);
 		if ((t_ch = *text) == '\0' && p_ch != '*')
 			return WM_ABORT_ALL;
 		if ((flags & WM_CASEFOLD) && ISUPPER(t_ch))
@@ -143,7 +147,7 @@ static int dowild(const uchar *p, const uchar *text, unsigned int flags)
 					 * both foo/bar and foo/a/bar.
 					 */
 					if (p[0] == '/' &&
-					    dowild(p + 1, text, flags) == WM_MATCH)
+					    dowild(p + 1, text, flags, steps) == WM_MATCH)
 						return WM_MATCH;
 					match_slash = 1;
 				} else /* WM_PATHNAME is set */
@@ -175,6 +179,7 @@ static int dowild(const uchar *p, const uchar *text, unsigned int flags)
 			while (1) {
 				if (t_ch == '\0')
 					break;
+				STEP(steps);
 				/*
 				 * Try to advance faster when an asterisk is
 				 * followed by a literal. We know in this case
@@ -193,12 +198,13 @@ static int dowild(const uchar *p, const uchar *text, unsigned int flags)
 							t_ch = tolower(t_ch);
 						if (t_ch == p_ch)
 							break;
+						STEP(steps);
 						text++;
 					}
 					if (t_ch != p_ch)
 						return WM_NOMATCH;
 				}
-				if ((matched = dowild(p, text, flags)) != WM_NOMATCH) {
+				if ((matched = dowild(p, text, flags, steps)) != WM_NOMATCH) {
 					if (!match_slash || matched != WM_ABORT_TO_STARSTAR)
 						return matched;
 				} else if (!match_slash && t_ch == '/')
@@ -316,5 +322,14 @@ static int dowild(const uchar *p, const uchar *text, unsigned int flags)
 /* Match the "pattern" against the "text" string. */
 int wildmatch(const char *pattern, const char *text, unsigned int flags)
 {
-	return dowild((const uchar*)pattern, (const uchar*)text, flags);
+	size_t steps = SIZE_MAX;
+
+	return dowild((const uchar*)pattern, (const uchar*)text, flags, &steps);
+}
+
+int wildmatch_within(const char *pattern, const char *text, unsigned int flags, size_t *steps)
+{
+	int result = dowild((const uchar*)pattern, (const uchar*)text, flags, steps);
+
+	return (result != WM_MATCH && !*steps) ? WM_GIVEN_UP : result;
 }

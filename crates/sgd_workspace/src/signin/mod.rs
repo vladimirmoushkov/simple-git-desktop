@@ -9,6 +9,7 @@
 //! | `adapter.rs` | The only file that calls the engine (`CoreEngine`). |
 //! | `dialogs.rs` | The dialogs' models. The views are `sgd_app::dialogs::signin_views`. |
 //! | `flow.rs` | `SignInFlow::run`: the operation, the dialog, the answer, the next attempt. |
+//! | `signing_question.rs` | The questions of a signing program, asked while the operation waits. |
 //!
 //! Secrets never leave a `Secret` (`crate::secret`): not in settings, logs, traces, errors, `Debug` output, tooltips or
 //! accessibility text.
@@ -18,12 +19,13 @@ pub mod dialogs;
 pub mod engine;
 pub mod flow;
 pub mod request;
+pub mod signing_question;
 #[cfg(test)]
 mod tests;
 
 pub use dialogs::{
     CertificateDialog, CredentialsDialog, GITHUB_TOKEN_PAGE, HostKeyChangedDialog, PassphraseDialog,
-    RedirectRefusedDialog, UnknownHostDialog, WindowsAccountDialog,
+    RedirectRefusedDialog, SshQuestionDialog, UnknownHostDialog, WindowsAccountDialog,
 };
 pub use engine::SignInEngine;
 #[cfg(any(test, feature = "test-support"))]
@@ -34,5 +36,5 @@ pub use flow::{CheckoutChanged, MAX_PROMPTS, SignInFlow};
 pub type SignInEngines = std::rc::Rc<dyn Fn(&sgd_core::Git) -> std::sync::Arc<dyn SignInEngine>>;
 pub use request::{
     CertificatePrompt, CredentialsPrompt, CredentialsReason, EngineToken, HostKeyChangedPrompt, PassphrasePrompt,
-    RedirectPrompt, SignInAnswer, SignInRequest, UnknownHostPrompt, WindowsAccountPrompt,
+    RedirectPrompt, SignInAnswer, SignInRequest, SshQuestionPrompt, UnknownHostPrompt, WindowsAccountPrompt,
 };

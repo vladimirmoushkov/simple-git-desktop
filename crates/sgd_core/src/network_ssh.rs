@@ -14,6 +14,7 @@
 //! the host: `ProxyJump`, `ProxyCommand`, `Match exec|canonical|final|tagged|localnetwork`, `CertificateFile`,
 //! `PKCS11Provider`, `SecurityKeyProvider`, `CanonicalizeHostname`, `IdentityAgent` (`none` or a socket other than
 //! `SSH_AUTH_SOCK`), `RevokedHostKeys` and `KnownHostsCommand`.
+//! `network_ssh_program` takes such a refusal as its reason to use the person's own ssh program, when there is one.
 
 use crate::network_error::refused;
 use anyhow::Result;
@@ -916,7 +917,8 @@ pub(crate) fn append_known_host(file: &Path, host: &str, port: u16, key_type: &s
     if !existing.is_empty() && !existing.ends_with(b"\n") {
         handle.write_all(b"\n")?;
     }
-    writeln!(handle, "{} {} {}", host_entry_name(host, port), key_type, STANDARD.encode(key))
+    writeln!(handle, "{} {} {}", host_entry_name(host, port), key_type, STANDARD.encode(key))?;
+    crate::written::close(handle, file)
 }
 
 #[cfg(test)]
@@ -1260,13 +1262,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    fn ssh_program() -> Option<PathBuf> {
-        let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path)
-            .flat_map(|dir| [dir.join("ssh.exe"), dir.join("ssh")])
-            .find(|candidate| candidate.is_file())
-    }
-
     /// `ssh -G -F <file> <host>` as a map from the lower-case keyword to its lines. Nothing but the given file is read
     /// (`-F` skips the system file) and nothing is connected to.
     fn ssh_g(ssh: &Path, file: &Path, destination: &str) -> HashMap<String, Vec<String>> {
@@ -1286,7 +1281,7 @@ mod tests {
     /// there is no `ssh` program. Only values the file sets explicitly are compared (the defaults depend on the machine).
     #[test]
     fn the_resolution_matches_ssh_dash_g() {
-        let Some(ssh) = ssh_program() else {
+        let Some(ssh) = crate::index_tests::common::no_ssh::real_ssh() else {
             println!("SKIPPED: no ssh program");
             return;
         };

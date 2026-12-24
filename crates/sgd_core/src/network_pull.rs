@@ -31,7 +31,7 @@ use anyhow::Result;
 use git2::{Oid, Repository, RepositoryState};
 
 const OP: &str = "pull";
-const HOOKS: [&str; 3] = ["reference-transaction", "post-merge", "post-index-change"];
+pub(crate) const HOOKS: [&str; 3] = ["reference-transaction", "post-merge", "post-index-change"];
 
 /// Git's words for a merge.
 const MERGE: Wording = Wording {
@@ -198,7 +198,8 @@ pub(crate) fn record_up_to_date(git: &Git, location: &RepositoryLocation, head: 
     let who: Ident = identity::reflog_committer(git, &repo.config()?, None)?;
     let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &HOOKS)?;
-    write_orig_head(&repo, &mut hooks, &who, head, cancel)
+    write_orig_head(&repo, &mut hooks, &who, head, cancel)?;
+    native_write::hooks::forget_auto_merge(repo.path(), native_write::format_of(&repo)?, &mut hooks, cancel)
 }
 
 /// Moves the branch, the index and the working folder. Returns the notices of files that could not be handled (named,
@@ -326,7 +327,7 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
     // those of the old commit: see `native_write::refresh`.
     let replaced = changes.iter().map(|change| change.path.as_str());
     if let Err(error) = native_write::refresh::refresh_index(&mut txn, git, OP, replaced) {
-        let cause = error.message();
+        let cause = crate::config_value::said(&error);
         return Err(stop(
             &mut hooks,
             git_error(
@@ -341,7 +342,7 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
             let error = if stopped.changed {
                 halfway(stopped.cause)
             } else {
-                git_error(format!("fatal: {}; nothing was changed", stopped.cause), 128)
+                git_error(format!("fatal: {}; no file was changed", stopped.cause), 128)
             };
             return Err(stop(&mut hooks, error));
         }
@@ -351,7 +352,10 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
     match txn.commit_if_changed() {
         Ok(_) => {}
         Err(error) => {
-            return Err(stop(&mut hooks, halfway(format!("the index could not be saved ({})", error.message()))));
+            return Err(stop(
+                &mut hooks,
+                halfway(format!("the index could not be saved ({})", crate::config_value::said(&error))),
+            ));
         }
     };
     worktree_writer::forget_record(&git_dir);
@@ -374,7 +378,7 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
         .map_err(|e| git_error(format!("fatal: cannot write the branch: {e}"), 128))
         .and_then(|()| lock.update(&repo, &Batch::new(OP, &who, &message).set(&branch_ref, m.target, Some(m.head))));
     if let Err(error) = moved_ok {
-        return Err(stop(&mut hooks, moved_to(error.to_string())));
+        return Err(stop(&mut hooks, moved_to(native_write::why(&error))));
     }
     drop(lock);
     finish(&mut hooks, "committed", &update_lines);

@@ -133,6 +133,10 @@ mod fake {
                     applied.kind = "passphrase";
                     applied.secret = Some(secret.expose().to_string());
                 }
+                SignInAnswer::SshAnswer(secret) => {
+                    applied.kind = "ssh-answer";
+                    applied.secret = Some(secret.expose().to_string());
+                }
                 SignInAnswer::Credentials { username, secret, save } => {
                     applied.kind = "credentials";
                     applied.username = Some(username);

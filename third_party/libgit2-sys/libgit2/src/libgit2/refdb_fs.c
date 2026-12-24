@@ -315,15 +315,16 @@ static uint32_t refdb_fs_get_direach_flags(refdb_fs_backend *backend)
 	return flags;
 }
 
-static bool refdb_fs_should_fsync(refdb_fs_backend *backend)
+/* The P_FSYNC_HOW bits for this kind of file (README.md, patch 34) */
+static int refdb_fs_fsync_how(refdb_fs_backend *backend, int kind)
 {
 	int t;
 
 	if ((!git_repository__configmap_lookup(&t, backend->repo, GIT_CONFIGMAP_FSYNCOBJECTFILES) && t) ||
 	     git_repository__fsync_gitdir)
-		return true;
+		return p_fsync_wanted(kind, P_FSYNC_HOW_LIBGIT2);
 
-	return false;
+	return p_fsync_wanted(kind, 0);
 }
 
 static int _dirent_loose_load(void *payload, git_str *full_path)
@@ -1261,10 +1262,9 @@ static int loose_lock(git_filebuf *file, refdb_fs_backend *backend, const char *
 		return error;
 
 	filebuf_flags = GIT_FILEBUF_CREATE_LEADING_DIRS;
-	if (refdb_fs_should_fsync(backend))
-		filebuf_flags |= GIT_FILEBUF_FSYNC;
-
 	error = git_filebuf_open(file, ref_path.ptr, filebuf_flags, GIT_REFS_FILE_MODE);
+	if (!error)
+		file->fsync_how = refdb_fs_fsync_how(backend, P_FSYNC_REFERENCE);
 
 	if (error == GIT_EDIRECTORY)
 		git_error_set(GIT_ERROR_REFERENCE, "cannot lock ref '%s', there are refs beneath that folder", name);
@@ -1517,12 +1517,10 @@ static int packed_write(refdb_fs_backend *backend)
 	if ((error = git_sortedcache_wlock(refcache)) < 0)
 		return error;
 
-	if (refdb_fs_should_fsync(backend))
-		open_flags = GIT_FILEBUF_FSYNC;
-
 	/* Open the file! */
 	if ((error = git_filebuf_open(&pack_file, git_sortedcache_path(refcache), open_flags, GIT_PACKEDREFS_FILE_MODE)) < 0)
 		goto fail;
+	pack_file.fsync_how = refdb_fs_fsync_how(backend, P_FSYNC_REFERENCE);
 
 	/* Packfiles have a header... apparently
 	 * This is in fact not required, but we might as well print it
@@ -1599,8 +1597,14 @@ cleanup:
 
 static int reflog_append(refdb_fs_backend *backend, const git_reference *ref, const git_oid *old, const git_oid *new, const git_signature *author, const char *message);
 
+/*
+ * Simple Git Desktop: `found` (may be NULL) gets what the reference is, when it
+ * is a direct one, and is cleared when there is none. It's left alone when it
+ * is symbolic (README.md, patch 29).
+ */
 static int cmp_old_ref(int *cmp, git_refdb_backend *backend, const char *name,
-	const git_oid *old_id, const char *old_target)
+	const git_oid *old_id, const char *old_target,
+	git_oid *found, bool *has_found)
 {
 	int error = 0;
 	git_reference *old_ref = NULL;
@@ -1611,9 +1615,18 @@ static int cmp_old_ref(int *cmp, git_refdb_backend *backend, const char *name,
 		return 0;
 
 	if ((error = refdb_fs_backend__lookup(&old_ref, backend, name)) < 0) {
+		if (error == GIT_ENOTFOUND && found) {
+			git_oid_clear(found, GIT_CONTAINER_OF(backend, refdb_fs_backend, parent)->oid_type);
+			*has_found = true;
+		}
 		if (error == GIT_ENOTFOUND && old_id && git_oid_is_zero(old_id))
 			return 0;
 		goto out;
+	}
+
+	if (found && old_ref->type == GIT_REFERENCE_DIRECT) {
+		git_oid_cpy(found, &old_ref->target.oid);
+		*has_found = true;
 	}
 
 	/* If the types don't match, there's no way the values do */
@@ -1718,8 +1731,10 @@ static int refdb_fs_backend__write_tail(
 	int error = 0, cmp = 0, should_write;
 	const char *new_target = NULL;
 	const git_oid *new_id = NULL;
+	git_oid was = GIT_OID_NONE;
+	bool has_was = false;
 
-	if ((error = cmp_old_ref(&cmp, _backend, ref->name, old_id, old_target)) < 0)
+	if ((error = cmp_old_ref(&cmp, _backend, ref->name, old_id, old_target, NULL, NULL)) < 0)
 		goto on_error;
 
 	if (cmp) {
@@ -1733,7 +1748,7 @@ static int refdb_fs_backend__write_tail(
 	else
 		new_id = &ref->target.oid;
 
-	error = cmp_old_ref(&cmp, _backend, ref->name, new_id, new_target);
+	error = cmp_old_ref(&cmp, _backend, ref->name, new_id, new_target, &was, &has_was);
 	if (error < 0 && error != GIT_ENOTFOUND)
 		goto on_error;
 
@@ -1751,7 +1766,9 @@ static int refdb_fs_backend__write_tail(
 			goto on_error;
 
 		if (should_write &&
-		    (error = reflog_append(backend, ref, NULL, NULL, who, message)) < 0)
+		    (error = reflog_append(backend, ref,
+			(has_was && ref->type == GIT_REFERENCE_DIRECT) ? &was : NULL,
+			NULL, who, message)) < 0)
 			goto on_error;
 
 		/* Simple Git Desktop: also when the branch has no log (README.md, patch 19) */
@@ -1871,7 +1888,7 @@ static int refdb_fs_backend__delete_tail(
 	int error = 0, cmp = 0;
 	bool packed_deleted = 0;
 
-	error = cmp_old_ref(&cmp, _backend, ref_name, old_id, old_target);
+	error = cmp_old_ref(&cmp, _backend, ref_name, old_id, old_target, NULL, NULL);
 	if (error < 0)
 		goto cleanup;
 
@@ -2452,7 +2469,7 @@ static int reflog_append(
 
 	open_flags = O_WRONLY | O_CREAT | O_APPEND;
 
-	if (refdb_fs_should_fsync(backend))
+	if (refdb_fs_fsync_how(backend, P_FSYNC_REFLOG))
 		open_flags |= O_FSYNC;
 
 	error = git_futils_writebuffer(&buf, git_str_cstr(&path), open_flags, GIT_REFLOG_FILE_MODE);

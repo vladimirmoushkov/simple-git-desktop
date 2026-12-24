@@ -38,8 +38,8 @@ impl Git {
                 if options.history == ReadRoute::Command {
                     "the read is set to the command-line route, which is turned off".to_string()
                 } else {
-                    "this history cannot be read yet (a replaced or grafted commit, a commit message in another \
-                     encoding, or a setting that changes what Git shows)"
+                    "this history cannot be read yet (a replaced or grafted commit, a commit that is missing, a commit \
+                     message in another encoding, or a setting that changes what Git shows)"
                         .to_string()
                 }
             })?;
@@ -130,8 +130,11 @@ impl Git {
         }
         self.used("commit_files", false);
         self.no_command_route("read the files of a commit", || {
-            "the comparison has renames that could pair either way, more candidates than the rename limit, or a setting \
-             (diff.orderFile, diff.relative, a submodule ignore rule) that is not reproduced yet"
+            native::other_objects_in(self, location)
+                .unwrap_or(
+                    "the comparison has renames that could pair either way, more candidates than the rename limit, or a \
+                     setting (diff.orderFile, diff.relative, a submodule ignore rule) that is not reproduced yet",
+                )
                 .to_string()
         })?;
         self.commit_files_command(location, &commit, parent.as_deref())

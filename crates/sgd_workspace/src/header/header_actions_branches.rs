@@ -5,11 +5,15 @@ use std::sync::Arc;
 
 use gpui::{AppContext as _, Context};
 use sgd_core::BranchReference;
+use sgd_core::merge_cancelled_before_commit;
 
 use super::header_actions::{CHECKOUT_CHANGED, HeaderActions, parts};
 use super::header_dialogs::NewBranchDialog;
 use crate::operations::OperationOptions;
 use crate::selectors::BranchItem;
+
+/// Short, to stand whole on the status row: the band below says how the merge is finished or aborted.
+const MERGE_CANCELLED: &str = "Merge cancelled before the commit.";
 
 fn names<'a>(branches: impl IntoIterator<Item = &'a BranchReference>) -> HashSet<String> {
     branches.into_iter().map(|branch| branch.name.clone()).collect()
@@ -115,9 +119,13 @@ impl HeaderActions {
     pub fn merge_branch(&mut self, item: Option<Arc<BranchItem>>, cx: &mut Context<Self>) {
         self.close_flyouts(cx);
         let Some(item) = item else { return };
+        self.merge_named(item.branch.name.clone(), cx);
+    }
+
+    /// The merge command for the branch `source`: its question, its checks and its write.
+    pub fn merge_named(&mut self, source: String, cx: &mut Context<Self>) {
         let Some(session) = self.session(cx) else { return };
         let (Some(current), Some(head)) = (session.status.branch.clone(), session.status.head.clone()) else { return };
-        let source = item.branch.name.clone();
         let confirmed = self.dialogs.update(cx, |dialogs, cx| {
             dialogs.confirm(
                 format!("Merge {source} into {current}?"),
@@ -151,9 +159,18 @@ impl HeaderActions {
                     Some(merged.clone()),
                     OperationOptions::UNCANCELLABLE_WRITE,
                     move |handle| {
+                        let row = handle.clone();
                         Self::with_progress(&*clock, handle, &subject, false, false, |progress, cancel| {
-                            *sink.lock().expect("the notes are not poisoned") =
-                                git.merge_branch_noticing(&location, &current, &head, &source, Some(progress), cancel)?;
+                            *sink.lock().expect("the notes are not poisoned") = git
+                                .merge_branch_noticing(&location, &current, &head, &source, Some(progress), cancel)
+                                .map_err(|error| match merge_cancelled_before_commit(&error) {
+                                    // the person asked for the stop: said as a notice, not as a failure
+                                    true => {
+                                        row.say_when_cancelled(MERGE_CANCELLED);
+                                        sgd_core::Cancelled.into()
+                                    }
+                                    false => error,
+                                })?;
                             Ok(())
                         })
                     },

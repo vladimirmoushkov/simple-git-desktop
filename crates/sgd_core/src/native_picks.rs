@@ -379,35 +379,6 @@ pub(crate) fn first_merge(config: &git2::Config, branch: &str) -> Option<String>
     merge_values(config, branch).into_iter().next()
 }
 
-/// The tracking reference of the local branch `head_ref` (`refs/heads/<name>`), as `git rev-parse @{upstream}` says:
-/// libgit2's answer, unless `branch.<name>.merge` has several values, of which Git uses the first.
-pub(crate) fn tracking_reference(
-    repo: &Repository,
-    config: &git2::Config,
-    head_ref: &str,
-) -> Result<String, git2::Error> {
-    let branch = head_ref.strip_prefix("refs/heads/");
-    let merges = branch.map(|branch| merge_values(config, branch)).unwrap_or_default();
-    if merges.len() < 2 {
-        let name = repo.branch_upstream_name(head_ref)?;
-        return Ok(name.as_str().unwrap_or_default().to_string());
-    }
-    let branch = branch.unwrap_or_default();
-    let merge = merges[0].clone();
-    let remote = config.get_string(&format!("branch.{branch}.remote"))?;
-    if remote == "." {
-        return Ok(merge);
-    }
-    let remote = repo.find_remote(&remote)?;
-    for spec in remote.refspecs() {
-        if spec.direction() == git2::Direction::Fetch && spec.src_matches(&merge) {
-            let name = spec.transform(&merge)?;
-            return Ok(name.as_str().unwrap_or_default().to_string());
-        }
-    }
-    Err(git2::Error::from_str("the remote has no fetch refspec for the branch"))
-}
-
 /// The upstream of `branch` as `for-each-ref` names it: `None` without one; the tracking reference is empty when no
 /// fetch refspec of the remote maps the branch it follows.
 pub(crate) fn upstream(
@@ -429,8 +400,9 @@ pub(crate) fn upstream(
     if remote == "." {
         return Ok(Some(crate::revisions::Upstream { tracking_ref: merge.clone(), remote, remote_ref: merge }));
     }
-    let reference = format!("refs/heads/{branch}");
-    let tracking_ref = tracking_reference(&repo, &config, &reference).unwrap_or_default();
+    let ids = crate::object_id::Format::of(&repo).or_decline("the object format cannot be read")?;
+    let followed = crate::native_write::remote_rules::Upstreams::of_one(&config, ids).of(branch);
+    let tracking_ref = followed.map_err(|why| Decline::new(why.to_string()))?.unwrap_or_default();
     Ok(Some(crate::revisions::Upstream { tracking_ref, remote, remote_ref: merge }))
 }
 

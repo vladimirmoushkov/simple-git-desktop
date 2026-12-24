@@ -7,16 +7,14 @@
 //! which for `GIT_CONFIG_GLOBAL` point at a generated include file. A file that does not exist is created, with its
 //! folder.
 //!
-//! libgit2 rewrites the changed entry in place and keeps the rest of the file as it is; Git does the same, so
-//! comments and unrelated sections survive. A value Git would quote is quoted (leading or trailing blanks, `#`, `;`,
-//! `"`, `\`, a newline: the oracle tests read each one back with Git).
+//! Only the setting itself is changed (`config_syntax`): comments and other sections stay as they are. A value Git would
+//! quote is quoted (the oracle tests read each one back with Git).
 
-use super::config_text::{ConfigEdit, count_of, unset_all};
+use super::config_text::{ConfigEdit, count_of, unset_all, value_in};
 use crate::Git;
 use crate::model::RepositoryLocation;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
-use git2::Config;
 use std::path::{Path, PathBuf};
 
 const OP: &str = "change the settings";
@@ -76,7 +74,6 @@ pub fn set_config(
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| git_error(format!("fatal: {e}"), 128))?;
             }
-            // (libgit2 alone would give a file that only its owner can read the usual mode)
             let held = ConfigEdit::begin_file(&path, OP)?;
             let edited = held.with(&[(key, value)])?;
             held.commit(&edited)?;
@@ -128,13 +125,5 @@ pub fn get_config(
     key: &str,
 ) -> Result<Option<String>> {
     let path = target(git, location, scope)?;
-    if !path.exists() {
-        return Ok(None);
-    }
-    let config = Config::open(&path).map_err(|e| super::fatal(&e))?;
-    match config.get_string(key) {
-        Ok(value) => Ok(Some(value)),
-        Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(None),
-        Err(e) => Err(super::fatal(&e)),
-    }
+    value_in(&path, key)
 }

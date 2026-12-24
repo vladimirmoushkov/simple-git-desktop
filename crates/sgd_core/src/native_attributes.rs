@@ -1,11 +1,12 @@
-//! Git's attributes, read the way Git reads them (attr.c), for the in-process routes (included from `native_patch.rs`).
+//! Git's attributes, read the way Git reads them, for the in-process routes (included from `native_patch.rs`).
 //!
 //! One matcher answers for every file, so a repository's `.gitattributes` and a user's attributes file are read by the
 //! same code. libgit2's lookup is not used: it does not parse quoted patterns, it applies lines Git ignores (a leading
 //! `!`, an invalid attribute name such as a trailing `# note`), it reads `<xdg>/git/attributes` even when
 //! `core.attributesFile` is set, and it forgets whether a line said `!name` ("unspecified on purpose") or nothing.
 //!
-//! What is reproduced (attr.c, dir.c `match_pathname`/`match_basename`, wildmatch.c):
+//! What is reproduced (the lines are read in `attribute_lines`, the patterns in `path_rule`; the twins are in
+//! `tests/native_patterns.rs` and `native_patch_recheck_tests.rs`):
 //!
 //! - The order of the files, lowest precedence first: the built-in `binary` macro, the system file, `core.attributesFile`
 //!   or else `<xdg>/git/attributes`, the `.gitattributes` files from the top of the checkout down to the file's folder,
@@ -29,31 +30,16 @@
 //! `git diff` is run with `--no-ext-diff --no-textconv`, so of everything a `.gitattributes` line can say, only a few
 //! names reach the text it prints: `diff` (`-diff` and the `binary` macro make the pair binary, `diff` set makes it text,
 //! `diff=<driver>` names a driver whose `binary` setting does the same and whose function patterns choose the text after
-//! `@@`), and, for a side Git reads from the working folder, the conversion names `native_convert` handles. Git applies
-//! `diff` only to regular files: a link or a submodule gets none.
+//! `@@`: `native_diff_drivers`), and, for a side Git reads from the working folder, the conversion names
+//! `native_convert` handles. Git applies `diff` only to regular files: a link or a submodule goes by the driver `default`.
 
+use crate::attribute_lines::AttributeLines;
 use crate::native::SMALL_WORKING_FILE_LIMIT;
+use crate::path_rule::Asked;
 use crate::process::Decline;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-
-/// What the attributes say about the text of one file's diff.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(super) struct DiffSetting {
-    /// `Some(true)`: Git prints "Binary files differ" whatever the content. `Some(false)`: Git diffs it as text whatever
-    /// the content. None: Git looks at the content.
-    pub binary: Option<bool>,
-    /// A diff driver (built in, or configured with function patterns) that chooses the text after `@@` in a hunk header.
-    /// The in-process text has the default one.
-    pub function_driver: Option<String>,
-}
-
-/// The `diff` names Git has patterns for (userdiff.c).
-const BUILT_IN_DRIVERS: [&str; 26] = [
-    "ada", "bash", "bibtex", "cpp", "csharp", "css", "dts", "elixir", "fortran", "fountain", "golang", "html", "ini",
-    "java", "kotlin", "markdown", "matlab", "objc", "pascal", "perl", "php", "python", "ruby", "rust", "scheme", "tex",
-];
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// What an attribute value says.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,7 +67,7 @@ pub(crate) enum IndexFallback {
     DeclineWhenNeeded,
 }
 
-/// Which copy of a `.gitattributes` Git reads first (attr.c `read_attr`, by the direction of the command).
+/// Which copy of a `.gitattributes` Git reads first, by the direction of the command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum ReadOrder {
     /// `GIT_ATTR_CHECKIN`: the working file, and the index's copy when there is none. What `git add`, `git commit`
@@ -227,499 +213,20 @@ fn home_directory() -> Option<PathBuf> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Parsing (attr.c `parse_attr_line`)
+// The files of one path, and what they settle
 
-const MAX_LINE_LENGTH: usize = 2048;
-
-fn is_blank(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
-}
-
-/// `[-A-Za-z0-9_.]+`, not starting with `-`.
-fn attr_name_valid(name: &[u8]) -> bool {
-    !name.is_empty()
-        && name[0] != b'-'
-        && name.iter().all(|c| *c == b'-' || *c == b'.' || *c == b'_' || c.is_ascii_alphanumeric())
-}
-
-fn is_glob_special(byte: u8) -> bool {
-    matches!(byte, b'*' | b'?' | b'[' | b'\\')
-}
-
-fn simple_length(text: &[u8]) -> usize {
-    text.iter().position(|c| is_glob_special(*c)).unwrap_or(text.len())
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct Pattern {
-    /// Without a leading `!` and a trailing `/`.
-    pub(crate) text: Vec<u8>,
-    pub(crate) no_dir: bool,
-    pub(crate) must_be_dir: bool,
-    pub(crate) no_wildcard_len: usize,
-    pub(crate) ends_with: bool,
-}
-
-impl Pattern {
-    /// The pattern of one line of a pattern file, without a leading `!` (dir.c `parse_path_pattern`); `native_ignore`
-    /// reads `.gitignore` files with the same matcher.
-    pub(crate) fn from_line(full: &[u8]) -> Pattern {
-        let must_be_dir = full.last() == Some(&b'/');
-        let text = if must_be_dir { &full[..full.len() - 1] } else { full };
-        let no_dir = !text.contains(&b'/');
-        let no_wildcard_len = simple_length(full).min(text.len());
-        let ends_with = full.first() == Some(&b'*') && simple_length(&full[1..]) == full.len() - 1;
-        Pattern { text: text.to_vec(), no_dir, must_be_dir, no_wildcard_len, ends_with }
-    }
-}
-
-#[derive(Debug, Clone)]
-enum RuleKind {
-    Pattern(Pattern),
-    Macro(String),
-}
-
-#[derive(Debug, Clone)]
-struct Rule {
-    kind: RuleKind,
-    /// In the order of the line; `Setting::Unspecified` is `!name`.
-    states: Vec<(String, Setting)>,
-}
-
-/// quote.c `unquote_c_style` of a string that starts with a quote: the text and what follows the closing quote. None
-/// for a string Git cannot unquote (it is then read as an unquoted word).
-fn unquote(quoted: &[u8]) -> Option<(Vec<u8>, &[u8])> {
-    let mut out = Vec::new();
-    let mut i = 1;
-    loop {
-        match *quoted.get(i)? {
-            b'"' => return Some((out, &quoted[i + 1..])),
-            b'\\' => {
-                i += 1;
-                let escaped = *quoted.get(i)?;
-                let byte = match escaped {
-                    b'a' => 7,
-                    b'b' => 8,
-                    b'f' => 12,
-                    b'n' => b'\n',
-                    b'r' => b'\r',
-                    b't' => b'\t',
-                    b'v' => 11,
-                    b'\\' | b'"' => escaped,
-                    b'0'..=b'3' => {
-                        let second = *quoted.get(i + 1)?;
-                        let third = *quoted.get(i + 2)?;
-                        if !(b'0'..=b'7').contains(&second) || !(b'0'..=b'7').contains(&third) {
-                            return None;
-                        }
-                        i += 2;
-                        ((escaped - b'0') << 6) | ((second - b'0') << 3) | (third - b'0')
-                    }
-                    _ => return None,
-                };
-                out.push(byte);
-                i += 1;
-            }
-            other => {
-                out.push(other);
-                i += 1;
-            }
-        }
-    }
-}
-
-/// The words after the pattern: None when one of them is not a valid attribute (Git then drops the whole line).
-fn parse_states(mut rest: &[u8]) -> Option<Vec<(String, Setting)>> {
-    let mut states = Vec::new();
-    while !rest.is_empty() {
-        let end = rest.iter().position(|c| is_blank(*c)).unwrap_or(rest.len());
-        // `strchr(cp, '=')` looks at the whole rest of the line; an `=` after this word is not this word's.
-        let equals = rest.iter().position(|c| *c == b'=').filter(|at| *at < end);
-        let name_end = equals.unwrap_or(end);
-        let (prefix, start) = match rest[0] {
-            b'-' => (Some(Setting::Unset), 1),
-            b'!' => (Some(Setting::Unspecified), 1),
-            _ => (None, 0),
-        };
-        if name_end < start {
-            return None;
-        }
-        let name = &rest[start..name_end];
-        if !attr_name_valid(name) || name.starts_with(b"builtin_") {
-            return None;
-        }
-        let setting = match (prefix, equals) {
-            (Some(setting), _) => setting,
-            (None, None) => Setting::Set,
-            (None, Some(at)) => Setting::Value(String::from_utf8_lossy(&rest[at + 1..end]).into_owned()),
-        };
-        states.push((String::from_utf8_lossy(name).into_owned(), setting));
-        let after = &rest[end..];
-        let blanks = after.iter().position(|c| !is_blank(*c)).unwrap_or(after.len());
-        rest = &after[blanks..];
-    }
-    Some(states)
-}
-
-fn parse_line(line: &[u8], macro_ok: bool) -> Option<Rule> {
-    let start = line.iter().position(|c| !is_blank(*c))?;
-    if line[start] == b'#' {
-        return None;
-    }
-    if line.len() >= MAX_LINE_LENGTH {
-        return None;
-    }
-    let word = &line[start..];
-    let plain = || {
-        let end = word.iter().position(|c| is_blank(*c)).unwrap_or(word.len());
-        (word[..end].to_vec(), &word[end..])
-    };
-    let (name, rest) = if word[0] == b'"' { unquote(word).unwrap_or_else(plain) } else { plain() };
-    let skip = rest.iter().position(|c| !is_blank(*c)).unwrap_or(rest.len());
-    let rest = &rest[skip..];
-    if name.len() > b"[attr]".len() && name.starts_with(b"[attr]") {
-        if !macro_ok {
-            return None;
-        }
-        let after = &name[b"[attr]".len()..];
-        let after = &after[after.iter().position(|c| !is_blank(*c)).unwrap_or(after.len())..];
-        let end = after.iter().position(|c| is_blank(*c)).unwrap_or(after.len());
-        if !attr_name_valid(&after[..end]) {
-            return None;
-        }
-        let states = parse_states(rest)?;
-        return Some(Rule { kind: RuleKind::Macro(String::from_utf8_lossy(&after[..end]).into_owned()), states });
-    }
-    let states = parse_states(rest)?;
-    let mut text = name.as_slice();
-    if text.first() == Some(&b'!') {
-        return None;
-    }
-    let must_be_dir = text.last() == Some(&b'/');
-    let full = text;
-    if must_be_dir {
-        text = &text[..text.len() - 1];
-    }
-    let no_dir = !text.contains(&b'/');
-    let no_wildcard_len = simple_length(full).min(text.len());
-    let ends_with = full.first() == Some(&b'*') && simple_length(&full[1..]) == full.len() - 1;
-    Some(Rule {
-        kind: RuleKind::Pattern(Pattern { text: text.to_vec(), no_dir, must_be_dir, no_wildcard_len, ends_with }),
-        states,
-    })
-}
-
-fn parse_file(bytes: &[u8], macro_ok: bool, source: &Path) -> Result<Vec<Rule>, Decline> {
+fn parse_file(bytes: &[u8], macro_ok: bool, fold: bool, source: &Path) -> Result<AttributeLines, Decline> {
     if bytes.contains(&0) {
         return Err(Decline::new(format!("{} has a NUL byte", source.display())));
     }
-    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(bytes);
-    Ok(bytes.split(|c| *c == b'\n').filter_map(|line| parse_line(line, macro_ok)).collect())
+    Ok(AttributeLines::read(bytes, macro_ok, fold))
 }
-
-// ---------------------------------------------------------------------------------------------------------------
-// Matching (dir.c, wildmatch.c)
-
-fn equal(a: &[u8], b: &[u8], fold: bool) -> bool {
-    if fold { a.eq_ignore_ascii_case(b) } else { a == b }
-}
-
-pub(crate) fn match_basename(basename: &[u8], pattern: &Pattern, fold: bool) -> bool {
-    let text = pattern.text.as_slice();
-    if pattern.no_wildcard_len == text.len() {
-        return text.len() == basename.len() && equal(text, basename, fold);
-    }
-    if pattern.ends_with {
-        let tail = text.len() - 1;
-        return tail <= basename.len() && equal(&text[1..], &basename[basename.len() - tail..], fold);
-    }
-    wildmatch(text, basename, false, fold)
-}
-
-pub(crate) fn match_pathname(path: &[u8], base: &[u8], pattern: &Pattern, fold: bool) -> bool {
-    let (mut text, mut prefix) = (pattern.text.as_slice(), pattern.no_wildcard_len);
-    if text.first() == Some(&b'/') {
-        text = &text[1..];
-        prefix = prefix.saturating_sub(1);
-    }
-    let base_length = base.len();
-    if path.len() < base_length + 1
-        || (base_length > 0 && path[base_length] != b'/')
-        || !equal(&path[..base_length], base, fold)
-    {
-        return false;
-    }
-    let name_length = if base_length > 0 { path.len() - base_length - 1 } else { path.len() };
-    let mut name = &path[path.len() - name_length..];
-    if prefix > 0 {
-        if prefix > name.len() || !equal(&text[..prefix], &name[..prefix], fold) {
-            return false;
-        }
-        text = &text[prefix..];
-        name = &name[prefix..];
-        if text.is_empty() && name.is_empty() {
-            return true;
-        }
-    }
-    wildmatch(text, name, true, fold)
-}
-
-/// attr.c `path_matches` for a path that names a file.
-fn rule_matches(pattern: &Pattern, path: &[u8], base: &[u8], fold: bool) -> bool {
-    if pattern.must_be_dir {
-        return false;
-    }
-    if pattern.no_dir {
-        let offset = path.iter().rposition(|c| *c == b'/').map_or(0, |at| at + 1);
-        return match_basename(&path[offset..], pattern, fold);
-    }
-    match_pathname(path, base, pattern, fold)
-}
-
-const WM_MATCH: i32 = 0;
-const WM_NOMATCH: i32 = 1;
-const WM_ABORT_ALL: i32 = -1;
-const WM_ABORT_TO_STARSTAR: i32 = -2;
-
-/// wildmatch.c: `*`, `?`, `[...]` (with `[:class:]`), `\` and, with `pathname`, `**` and slashes that only a slash
-/// matches.
-pub(crate) fn wildmatch(pattern: &[u8], text: &[u8], pathname: bool, fold: bool) -> bool {
-    dowild(pattern, 0, text, 0, pathname, fold) == WM_MATCH
-}
-
-fn class_matches(name: &[u8], t: u8, fold: bool) -> Option<bool> {
-    Some(match name {
-        b"alnum" => t.is_ascii_alphanumeric(),
-        b"alpha" => t.is_ascii_alphabetic(),
-        b"blank" => t == b' ' || t == b'\t',
-        b"cntrl" => t.is_ascii_control(),
-        b"digit" => t.is_ascii_digit(),
-        b"graph" => (33..=126).contains(&t),
-        b"lower" => t.is_ascii_lowercase(),
-        b"print" => (32..=126).contains(&t),
-        b"punct" => t.is_ascii_punctuation(),
-        b"space" => matches!(t, b' ' | b'\t' | b'\n' | b'\r'),
-        b"upper" => t.is_ascii_uppercase() || (fold && t.is_ascii_lowercase()),
-        b"xdigit" => t.is_ascii_hexdigit(),
-        _ => return None,
-    })
-}
-
-fn dowild(pat: &[u8], mut p: usize, text: &[u8], mut t: usize, pathname: bool, fold: bool) -> i32 {
-    let at = |s: &[u8], i: usize| s.get(i).copied().unwrap_or(0);
-    let origin = p;
-    loop {
-        let mut p_ch = at(pat, p);
-        if p_ch == 0 {
-            break;
-        }
-        let mut t_ch = at(text, t);
-        if t_ch == 0 && p_ch != b'*' {
-            return WM_ABORT_ALL;
-        }
-        if fold && t_ch.is_ascii_uppercase() {
-            t_ch = t_ch.to_ascii_lowercase();
-        }
-        if fold && p_ch.is_ascii_uppercase() {
-            p_ch = p_ch.to_ascii_lowercase();
-        }
-        match p_ch {
-            b'\\' => {
-                p += 1;
-                p_ch = at(pat, p);
-                if t_ch != p_ch {
-                    return WM_NOMATCH;
-                }
-            }
-            b'?' => {
-                if pathname && t_ch == b'/' {
-                    return WM_NOMATCH;
-                }
-            }
-            b'*' => {
-                p += 1;
-                let match_slash;
-                if at(pat, p) == b'*' {
-                    let before = p as isize - 2;
-                    p += 1;
-                    while at(pat, p) == b'*' {
-                        p += 1;
-                    }
-                    let at_start = before < origin as isize || at(pat, before as usize) == b'/';
-                    let next = at(pat, p);
-                    if at_start && (next == 0 || next == b'/' || (next == b'\\' && at(pat, p + 1) == b'/')) {
-                        // `foo/**/bar` matches `foo/bar`: try the rest with nothing taken by `**/`.
-                        if next == b'/' && dowild(pat, p + 1, text, t, pathname, fold) == WM_MATCH {
-                            return WM_MATCH;
-                        }
-                        match_slash = true;
-                    } else {
-                        match_slash = false;
-                    }
-                } else {
-                    match_slash = !pathname;
-                }
-                if at(pat, p) == 0 {
-                    if !match_slash && text.get(t..).is_some_and(|rest| rest.contains(&b'/')) {
-                        return WM_NOMATCH;
-                    }
-                    return WM_MATCH;
-                } else if !match_slash && at(pat, p) == b'/' {
-                    // One `*` followed by a slash matches up to the next slash; the loop below consumes the slash.
-                    let Some(slash) = text.get(t..).and_then(|rest| rest.iter().position(|c| *c == b'/')) else {
-                        return WM_NOMATCH;
-                    };
-                    t += slash;
-                } else {
-                    loop {
-                        if t_ch == 0 {
-                            break;
-                        }
-                        // Skip ahead to a literal that follows the star.
-                        if !is_glob_special(at(pat, p)) {
-                            let mut literal = at(pat, p);
-                            if fold && literal.is_ascii_uppercase() {
-                                literal = literal.to_ascii_lowercase();
-                            }
-                            loop {
-                                t_ch = at(text, t);
-                                if t_ch == 0 || !(match_slash || t_ch != b'/') {
-                                    break;
-                                }
-                                if fold && t_ch.is_ascii_uppercase() {
-                                    t_ch = t_ch.to_ascii_lowercase();
-                                }
-                                if t_ch == literal {
-                                    break;
-                                }
-                                t += 1;
-                            }
-                            if t_ch != literal {
-                                return WM_NOMATCH;
-                            }
-                        }
-                        let matched = dowild(pat, p, text, t, pathname, fold);
-                        if matched != WM_NOMATCH {
-                            if !match_slash || matched != WM_ABORT_TO_STARSTAR {
-                                return matched;
-                            }
-                        } else if !match_slash && t_ch == b'/' {
-                            return WM_ABORT_TO_STARSTAR;
-                        }
-                        t += 1;
-                        t_ch = at(text, t);
-                    }
-                    return WM_ABORT_ALL;
-                }
-            }
-            b'[' => {
-                p += 1;
-                p_ch = at(pat, p);
-                if p_ch == b'^' {
-                    p_ch = b'!';
-                }
-                let negated = p_ch == b'!';
-                if negated {
-                    p += 1;
-                    p_ch = at(pat, p);
-                }
-                let mut prev_ch = 0u8;
-                let mut matched = false;
-                loop {
-                    if p_ch == 0 {
-                        return WM_ABORT_ALL;
-                    }
-                    if p_ch == b'\\' {
-                        p += 1;
-                        p_ch = at(pat, p);
-                        if p_ch == 0 {
-                            return WM_ABORT_ALL;
-                        }
-                        if t_ch == p_ch {
-                            matched = true;
-                        }
-                    } else if p_ch == b'-' && prev_ch != 0 && at(pat, p + 1) != 0 && at(pat, p + 1) != b']' {
-                        p += 1;
-                        p_ch = at(pat, p);
-                        if p_ch == b'\\' {
-                            p += 1;
-                            p_ch = at(pat, p);
-                            if p_ch == 0 {
-                                return WM_ABORT_ALL;
-                            }
-                        }
-                        if t_ch <= p_ch && t_ch >= prev_ch {
-                            matched = true;
-                        } else if fold && t_ch.is_ascii_lowercase() {
-                            let upper = t_ch.to_ascii_uppercase();
-                            if upper <= p_ch && upper >= prev_ch {
-                                matched = true;
-                            }
-                        }
-                        p_ch = 0;
-                    } else if p_ch == b'[' && at(pat, p + 1) == b':' {
-                        let start = p + 2;
-                        p = start;
-                        loop {
-                            p_ch = at(pat, p);
-                            if p_ch == 0 || p_ch == b']' {
-                                break;
-                            }
-                            p += 1;
-                        }
-                        if p_ch == 0 {
-                            return WM_ABORT_ALL;
-                        }
-                        let length = p as isize - start as isize - 1;
-                        if length < 0 || at(pat, p - 1) != b':' {
-                            // No `:]`: an ordinary `[`.
-                            p = start - 2;
-                            p_ch = b'[';
-                            if t_ch == p_ch {
-                                matched = true;
-                            }
-                        } else {
-                            match class_matches(&pat[start..start + length as usize], t_ch, fold) {
-                                Some(true) => matched = true,
-                                Some(false) => {}
-                                None => return WM_ABORT_ALL,
-                            }
-                            p_ch = 0;
-                        }
-                    } else if t_ch == p_ch {
-                        matched = true;
-                    }
-                    prev_ch = p_ch;
-                    p += 1;
-                    p_ch = at(pat, p);
-                    if p_ch == b']' {
-                        break;
-                    }
-                }
-                if matched == negated || (pathname && t_ch == b'/') {
-                    return WM_NOMATCH;
-                }
-            }
-            _ => {
-                if t_ch != p_ch {
-                    return WM_NOMATCH;
-                }
-            }
-        }
-        t += 1;
-        p += 1;
-    }
-    if t < text.len() { WM_NOMATCH } else { WM_MATCH }
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// The stack of files for one path (attr.c `collect_some_attrs`)
 
 /// One file of the stack: its rules and the folder its patterns are relative to ("" for the top and for the files outside
 /// the checkout).
 struct Frame {
     base: String,
-    rules: Arc<Vec<Rule>>,
+    rules: Arc<AttributeLines>,
 }
 
 /// The settings of one path: every name some line settled (an explicit `!name` included).
@@ -762,65 +269,51 @@ impl Resolved {
     }
 }
 
-/// The built-in `[attr]binary -diff -merge -text`.
-fn builtin_rules() -> Arc<Vec<Rule>> {
-    Arc::new(vec![Rule {
-        kind: RuleKind::Macro("binary".into()),
-        states: vec![
-            ("diff".into(), Setting::Unset),
-            ("merge".into(), Setting::Unset),
-            ("text".into(), Setting::Unset),
-        ],
-    }])
+/// The macro Git has without any file.
+fn builtin_rules() -> Arc<AttributeLines> {
+    static BUILT_IN: OnceLock<Arc<AttributeLines>> = OnceLock::new();
+    BUILT_IN.get_or_init(|| Arc::new(AttributeLines::read(b"[attr]binary -diff -merge -text", true, false))).clone()
 }
 
-fn fill_one(
-    states: &[(String, Setting)],
-    macros: &HashMap<String, &Rule>,
-    values: &mut HashMap<String, Setting>,
-    depth: usize,
-) {
-    for (name, setting) in states.iter().rev() {
-        if values.contains_key(name) {
-            continue;
-        }
-        values.insert(name.clone(), setting.clone());
-        if *setting == Setting::Set
-            && depth < 64
-            && let Some(rule) = macros.get(name)
-        {
-            fill_one(&rule.states, macros, values, depth + 1);
-        }
-    }
-}
-
-/// The settings of `path` (a file, relative, with `/`) from `frames`, the highest precedence first.
-fn evaluate(frames: &[Frame], path: &str, ignore_case: bool) -> Resolved {
-    let mut macros: HashMap<String, &Rule> = HashMap::new();
-    for frame in frames {
-        for rule in frame.rules.iter().rev() {
-            if let RuleKind::Macro(name) = &rule.kind {
-                macros.entry(name.clone()).or_insert(rule);
-            }
-        }
-    }
+/// `frames`: the file that decides first comes first.
+fn evaluate(frames: &[Frame], path: &str) -> Resolved {
+    let asked = Asked::new(path.as_bytes(), path.ends_with('/'));
     let mut values = HashMap::new();
     for frame in frames {
-        for rule in frame.rules.iter().rev() {
-            if let RuleKind::Pattern(pattern) = &rule.kind
-                && rule_matches(pattern, path.as_bytes(), frame.base.as_bytes(), ignore_case)
-            {
-                fill_one(&rule.states, &macros, &mut values, 0);
-            }
+        let asked = asked.within(frame.base.as_bytes());
+        for states in frame.rules.matching(&asked) {
+            settle(states, frames, &mut values);
         }
     }
     Resolved { values }
 }
 
+/// Gives each name of a line its setting, unless a line that counts more did. The last word of a line counts most, so it
+/// is taken first; a macro stands for its own words at the place where it is named, before the words to its left. A
+/// macro that names itself, or two that name each other, end because a name is settled once.
+fn settle(states: &[(String, Setting)], frames: &[Frame], values: &mut HashMap<String, Setting>) {
+    let mut unfinished = vec![states.iter()];
+    while let Some(words) = unfinished.last_mut() {
+        let Some((name, setting)) = words.next_back() else {
+            unfinished.pop();
+            continue;
+        };
+        if values.contains_key(name) {
+            continue;
+        }
+        values.insert(name.clone(), setting.clone());
+        if *setting == Setting::Set
+            && let Some(meaning) = frames.iter().find_map(|frame| frame.rules.meaning(name))
+        {
+            unfinished.push(meaning.iter());
+        }
+    }
+}
+
 /// A reader of attributes for one checkout, with the parsed files kept for the next path.
 pub(crate) struct Attributes {
     sources: Sources,
-    cache: Mutex<HashMap<String, Arc<Vec<Rule>>>>,
+    cache: Mutex<HashMap<String, Arc<AttributeLines>>>,
     /// `.gitattributes` files whose working copy is not there to be read: `git checkout` unlinks a file before it
     /// asks for the attributes of it, so the index decides (see [`Attributes::with_unlinked`]).
     unlinked: Vec<String>,
@@ -854,6 +347,11 @@ impl Attributes {
         Ok(Attributes::new(Sources::new(config, system, xdg, info, worktree.to_path_buf(), IndexFallback::Use)?))
     }
 
+    /// The next path below `directory` reads its `.gitattributes` again.
+    pub fn forget(&self, directory: &str) {
+        self.cache.lock().expect("the attribute cache is not poisoned").remove(&format!("dir:{directory}"));
+    }
+
     #[allow(dead_code)]
     pub fn ignore_case(&self) -> bool {
         self.sources.ignore_case
@@ -864,25 +362,25 @@ impl Attributes {
         key: &str,
         source: &Path,
         load: impl FnOnce() -> Result<Option<(Vec<u8>, bool)>, Decline>,
-    ) -> Result<Arc<Vec<Rule>>, Decline> {
+    ) -> Result<Arc<AttributeLines>, Decline> {
         if let Some(rules) = self.cache.lock().expect("the attribute cache is not poisoned").get(key) {
             return Ok(rules.clone());
         }
         let rules = match load()? {
-            Some((bytes, macro_ok)) => Arc::new(parse_file(&bytes, macro_ok, source)?),
-            None => Arc::new(Vec::new()),
+            Some((bytes, macro_ok)) => Arc::new(parse_file(&bytes, macro_ok, self.sources.ignore_case, source)?),
+            None => Arc::new(AttributeLines::default()),
         };
         self.cache.lock().expect("the attribute cache is not poisoned").insert(key.to_string(), rules.clone());
         Ok(rules)
     }
 
-    fn outside_file(&self, key: &str, file: &Option<PathBuf>) -> Result<Option<Arc<Vec<Rule>>>, Decline> {
+    fn outside_file(&self, key: &str, file: &Option<PathBuf>) -> Result<Option<Arc<AttributeLines>>, Decline> {
         let Some(file) = file else { return Ok(None) };
         let rules = self.cached(key, file, || Ok(read_plain(file)?.map(|bytes| (bytes, true))))?;
         Ok(Some(rules))
     }
 
-    fn directory_file(&self, directory: &str, index: &dyn IndexBlobs) -> Result<Arc<Vec<Rule>>, Decline> {
+    fn directory_file(&self, directory: &str, index: &dyn IndexBlobs) -> Result<Arc<AttributeLines>, Decline> {
         let relative =
             if directory.is_empty() { ".gitattributes".to_string() } else { format!("{directory}/.gitattributes") };
         let file = self.sources.worktree.join(&relative);
@@ -949,7 +447,7 @@ impl Attributes {
             frames.push(Frame { base: String::new(), rules });
         }
         frames.push(Frame { base: String::new(), rules: builtin_rules() });
-        Ok(evaluate(&frames, path, self.sources.ignore_case))
+        Ok(evaluate(&frames, path))
     }
 }
 
@@ -993,44 +491,6 @@ fn read_checked(file: &Path) -> Result<Option<Vec<u8>>, Decline> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// What the in-process routes ask
-
-/// The `diff` setting of `path` (a path relative to the checkout, with `/`).
-pub(super) fn diff_setting(
-    attributes: &Attributes,
-    index: &dyn IndexBlobs,
-    config: &git2::Config,
-    path: &str,
-) -> Result<DiffSetting, Decline> {
-    let resolved = attributes.resolve(path, index)?;
-    resolve(config, resolved.get("diff"))
-}
-
-/// What a `diff` attribute value means for the text of a diff.
-fn resolve(config: &git2::Config, setting: Setting) -> Result<DiffSetting, Decline> {
-    let mut result = DiffSetting::default();
-    match setting {
-        Setting::Unspecified => {}
-        Setting::Set => result.binary = Some(false),
-        Setting::Unset => result.binary = Some(true),
-        Setting::Value(driver) => {
-            if config.get_entry(&format!("diff.{driver}.binary")).is_ok() {
-                match config.get_bool(&format!("diff.{driver}.binary")) {
-                    Ok(binary) => result.binary = Some(binary),
-                    Err(_) => return Err(Decline::new(format!("diff.{driver}.binary is not a boolean"))),
-                }
-            }
-            let configured =
-                ["xfuncname", "funcname"].iter().any(|name| config.get_entry(&format!("diff.{driver}.{name}")).is_ok());
-            if configured || BUILT_IN_DRIVERS.contains(&driver.as_str()) {
-                result.function_driver = Some(driver);
-            }
-        }
-    }
-    Ok(result)
-}
-
-// ---------------------------------------------------------------------------------------------------------------
 // Kept for the callers that read attribute files one at a time (the status read)
 
 /// `core.attributesFile` (when set) after the files the selected Git reads that libgit2 may not.
@@ -1071,10 +531,10 @@ pub(crate) fn file_settings(file: &Path, path: &str, ignore_case: bool) -> Resul
     const NAMES: [&str; 7] = ["diff", "text", "eol", "crlf", "filter", "ident", "working-tree-encoding"];
     let Some(bytes) = read_plain(file)? else { return Ok(Vec::new()) };
     let frames = [
-        Frame { base: String::new(), rules: Arc::new(parse_file(&bytes, true, file)?) },
+        Frame { base: String::new(), rules: Arc::new(parse_file(&bytes, true, ignore_case, file)?) },
         Frame { base: String::new(), rules: builtin_rules() },
     ];
-    let resolved = evaluate(&frames, path, ignore_case);
+    let resolved = evaluate(&frames, path);
     Ok(NAMES.iter().filter(|name| resolved.mentions(name)).map(|name| (name.to_string(), resolved.get(name))).collect())
 }
 

@@ -91,12 +91,13 @@ pub struct Wording {
     /// (`fatal: '<folder>' contains modified or untracked files, use --force to delete it`), as `git worktree remove`
     /// says it, not Git's lists of files.
     pub whole_folder: bool,
-    /// Which `.gitattributes` decides how a file is written. A branch switch reads the index's copy first (the one
-    /// the move builds: `GIT_ATTR_CHECKOUT`); `git checkout --ours|--theirs -- <path>` reads the working file's copy
-    /// first, as `git add` does (`false`: the switch's way, `true`: the working file's). The exception is a
-    /// `.gitattributes` file that is itself being written: Git has unlinked its working copy by then, so that one copy is
-    /// read as absent and the index decides; the other attribute files are still read working-file-first (see
-    /// `prove_move_with`).
+    /// Which copy of `.gitattributes` decides how a file is written. `false`, a branch switch: the index's (the one the
+    /// move builds) before the working file's, so an unstaged rule does not decide (test
+    /// `a_switch_writes_files_by_the_line_ending_rules_of_the_target_as_git_does`). `true`, taking a side of a
+    /// conflict: the working file's first, as `git add` reads it (test
+    /// `a_gitattributes_file_that_differs_between_the_worktree_and_the_index_is_read_as_git_reads_it`). There a
+    /// `.gitattributes` that is itself being written does not count its own working copy, and the index decides for it
+    /// (test `a_conflicted_gitattributes_is_written_by_the_index_copy_of_itself`); see `prove_move_with`.
     pub working_file_attributes_first: bool,
 }
 
@@ -252,6 +253,8 @@ enum Part {
     File,
 }
 
+// One value at a time, taken apart at once: a box would only add an allocation for each file.
+#[allow(clippy::large_enum_variant)]
 enum Look {
     /// Nothing there (or nothing below a part that is missing).
     Missing,
@@ -645,7 +648,7 @@ impl Entry {
         }
     }
 
-    /// `CE_VALID` (assume-unchanged) and skip-worktree: Git does not look at the file.
+    /// Marked assume-unchanged or skip-worktree: the file is judged by its stat data alone.
     fn not_looked_at(&self) -> bool {
         self.flags & 0x8000 != 0 || self.flags_extended & 0x4000 != 0
     }
@@ -663,8 +666,8 @@ enum Stat {
     /// The stat differs from the index's: the content decides (for an assume-unchanged or skip-worktree file, which Git
     /// judges by its stat alone, it is a change).
     Differs,
-    /// The stat is the index's but too new to trust (the file was written in the second the index was): the content
-    /// decides, for every file.
+    /// The stat is the index's as far as whole seconds tell, and cannot be trusted (the file was written in the second the
+    /// index was, or its times differ below a second): the content decides, for every file.
     Racy,
     /// The kind (or the executable bit) differs: changed.
     Changed,
@@ -709,14 +712,39 @@ fn stat_check(
     }
     let _ = filemode;
     let now = writer::stat_of(meta);
-    let nsec_equal = entry.mtime.1 == 0 || now.mtime.1 == 0 || entry.mtime.1 == now.mtime.1;
     let ino_equal = entry.ino == 0 || now.ino == 0 || entry.ino == now.ino;
-    if now.size == entry.size && now.mtime.0 == entry.mtime.0 && nsec_equal && now.ctime.0 == entry.ctime.0 && ino_equal
-    {
-        if (entry.mtime.0 as i64) < index_time { Stat::Same } else { Stat::Racy }
-    } else {
-        Stat::Differs
+    if now.size != entry.size || now.mtime.0 != entry.mtime.0 || now.ctime.0 != entry.ctime.0 || !ino_equal {
+        return Stat::Differs;
     }
+    // The seconds are the entry's. An edit can still be in the file: made within that second, with the old modification time
+    // set again (tests/native_same_second_edit.rs). Whatever does not speak against it makes the content decide.
+    let before_the_index = i64::from(entry.mtime.0.max(entry.ctime.0)) < index_time;
+    let same_times = now.mtime == entry.mtime && now.ctime == entry.ctime;
+    if before_the_index && same_times && change_time_vouches(path, meta) { Stat::Same } else { Stat::Racy }
+}
+
+/// Whether the equal times above mean an unchanged file: only when its change time is its modification time too. A write moves
+/// both together, and no program sets the change time back, so when they differ something was set or done after the last write,
+/// an edit perhaps. The change time of the index does not settle it: a clock of file times stands still for some milliseconds,
+/// or a whole second on some file systems (then nothing vouches), and the index has the creation time on Windows.
+#[cfg(unix)]
+fn change_time_vouches(_: &Path, meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.ctime_nsec() != 0 && (meta.ctime(), meta.ctime_nsec()) == (meta.mtime(), meta.mtime_nsec())
+}
+
+/// The same; the file has to be opened for its change time.
+#[cfg(windows)]
+fn change_time_vouches(path: &Path, meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const SECOND: u64 = 10_000_000; // (in the file system's 100 ns)
+    let modified = meta.last_write_time();
+    !modified.is_multiple_of(SECOND) && crate::native_lfs::change_stamp(path, meta) == Some(i128::from(modified))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn change_time_vouches(_: &Path, _: &std::fs::Metadata) -> bool {
+    false
 }
 
 /// Reads what a worker needs: the file's bytes as Git would put them in the repository, hashed.
@@ -731,6 +759,10 @@ pub(super) fn content_id(
 ) -> Result<Oid, String> {
     let ids = Format::of_id(entry.id);
     let full = workdir.join(path);
+    // (to open a pipe waits for whoever writes to it: `tests/native_special_files.rs`)
+    if std::fs::symlink_metadata(&full).is_ok_and(|meta| crate::native_ignore::is_special(&meta.file_type())) {
+        return Err(CHANGED_UNREAD.to_string());
+    }
     if entry.mode == SYMLINK {
         let bytes = match std::fs::read_link(&full) {
             Ok(target) if symlinks => link_bytes(&target),
@@ -743,10 +775,10 @@ pub(super) fn content_id(
     if let Err(error) = std::fs::File::open(&full)
         && error.kind() == std::io::ErrorKind::PermissionDenied
     {
-        return Err(READ_DENIED.to_string());
+        return Err(CHANGED_UNREAD.to_string());
     }
     // A file that nothing converts is hashed as it is read, in pieces: no memory for it, whatever its size.
-    if plan.crlf == crate::native_patch::convert::Crlf::Binary && !plan.ident {
+    if plan.is_identity() {
         return ids.hash_file(git2::ObjectType::Blob, &full).map_err(|e| e.message().to_string());
     }
     // A converted file is read whole; the large ones one at a time, so that eight workers never hold eight of them.
@@ -767,7 +799,7 @@ pub(super) fn content_id(
 
 /// The bytes the repository has for a link to `target`. A link made on Windows may be written with `\`, where the
 /// repository always has `/`; elsewhere the bytes are the target's own, `\` and bytes that are not text among them.
-fn link_bytes(target: &Path) -> Vec<u8> {
+pub(crate) fn link_bytes(target: &Path) -> Vec<u8> {
     #[cfg(unix)]
     {
         std::os::unix::ffi::OsStrExt::as_bytes(target.as_os_str()).to_vec()
@@ -778,8 +810,8 @@ fn link_bytes(target: &Path) -> Vec<u8> {
     }
 }
 
-/// What `content_id` answers for a file whose reading is denied.
-const READ_DENIED: &str = "reading is denied";
+/// What `content_id` answers for a file whose reading is denied, and for a pipe, a socket or a device.
+const CHANGED_UNREAD: &str = "it is not to be read";
 
 /// Held while a file over the writer's size limit is read into memory for the comparison.
 static LARGE_READS: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -803,6 +835,9 @@ fn disk_holds(workdir: &Path, path: &str, expected: &[u8], symlinks: bool, mode:
     }
     // compared as it is read: a large file is never held whole
     use std::io::Read;
+    if std::fs::symlink_metadata(&full).is_ok_and(|meta| crate::native_ignore::is_special(&meta.file_type())) {
+        return false;
+    }
     let Ok(mut file) = std::fs::File::open(&full) else { return false };
     if file.metadata().map_or(true, |meta| meta.len() != expected.len() as u64) {
         return false;
@@ -976,6 +1011,15 @@ pub(crate) fn prove_move_with(
         }
         Gate::Reach(staged)
     };
+    // An earlier try of this move that stopped halfway has removed the file at `path`: its record has what goes there, or
+    // below it, and it is what this move puts there too.
+    let taken_by_an_earlier_try = |path: &str| {
+        changes.iter().any(|other| {
+            let at_or_below =
+                other.path.strip_prefix(path).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+            at_or_below && other.new.is_some() && record.get(&other.path).copied() == other.new
+        })
+    };
     // the disk looked at ahead of the loop, by several threads, for a long list of paths
     let mut ahead = prelook(&gate, changes, workdir, settings.ignorecase, &stale);
 
@@ -1103,12 +1147,14 @@ pub(crate) fn prove_move_with(
             if change.old.is_some_and(|(_, mode)| mode != GITLINK)
                 && change.new.is_none()
                 && folders_arriving.contains(path)
+                && !taken_by_an_earlier_try(path)
             {
                 found.gone_swap.push(path.to_string());
             }
             // a file that is missing from the disk and changes kind (file, link): the old entry cannot be replaced
             if let (Some((_, was)), Some((_, will))) = (change.old, change.new)
                 && was & 0o170000 != will & 0o170000
+                && !taken_by_an_earlier_try(path)
             {
                 found.gone_swap.push(path.to_string());
             }
@@ -1118,7 +1164,7 @@ pub(crate) fn prove_move_with(
                     path: path.to_string(),
                     old: change.old,
                     new: change.new,
-                    seen: Seen { kind: Kind::Missing, len: 0, modified: None },
+                    seen: writer::MISSING,
                     plan: None,
                     already: false,
                     size: 0,
@@ -1327,8 +1373,9 @@ pub(crate) fn prove_move_with(
             settings.symlinks,
             index_time,
         );
-        // Git's checkout looks at an assume-unchanged or skip-worktree file by its stat alone (its flags are ignored for
-        // this, and the index refresh does not look at such files): a stat that differs is a change, whatever the content
+        // Marked assume-unchanged or skip-worktree: stat data that differ make it changed, whatever it holds, so the
+        // move is refused before it can write over the file, as `git checkout` refuses it (test
+        // `generated_assume_unchanged_and_skip_worktree_files_are_judged_like_git_does`)
         if entry.not_looked_at() && matches!(checked, Stat::Differs) { Stat::Changed } else { checked }
     });
     let mut hashed: Vec<(usize, Entry, Plan)> = Vec::new();
@@ -1338,7 +1385,7 @@ pub(crate) fn prove_move_with(
             Some(Stat::Changed) | None => found.modified.push(jobs[*at].path.clone()),
             Some(Stat::Differs | Stat::Racy) => {
                 let plan = if entry.mode == SYMLINK {
-                    Plan { crlf: crate::native_patch::convert::Crlf::Binary, ident: false }
+                    Plan::UNTOUCHED
                 } else {
                     let resolved =
                         leaving.resolve(&jobs[*at].path, now).map_err(|d| guards::undecided(operation, &d))?;
@@ -1370,7 +1417,7 @@ pub(crate) fn prove_move_with(
             Some(Ok(true)) => {}
             Some(Ok(false)) => found.modified.push(jobs[*at].path.clone()),
             // Git cannot compare it either, and calls it changed
-            Some(Err(reason)) if reason == READ_DENIED => found.modified.push(jobs[*at].path.clone()),
+            Some(Err(reason)) if reason == CHANGED_UNREAD => found.modified.push(jobs[*at].path.clone()),
             Some(Err(reason)) => {
                 found.shape.push(format!("{} (its state could not be read: {reason})", jobs[*at].path));
             }
@@ -1387,8 +1434,7 @@ pub(crate) fn prove_move_with(
         let ok = job.is_some_and(|job| {
             job.new.is_some_and(|(id, mode)| {
                 record.get(&path) == Some(&(id, mode)) && {
-                    let plan =
-                        job.plan.unwrap_or(Plan { crlf: crate::native_patch::convert::Crlf::Binary, ident: false });
+                    let plan = job.plan.unwrap_or(Plan::UNTOUCHED);
                     expected_bytes(repo, &converter, plan, id, mode)
                         .is_some_and(|bytes| disk_holds(workdir, &path, &bytes, settings.symlinks, mode))
                 }
@@ -1410,7 +1456,7 @@ pub(crate) fn prove_move_with(
     for at in maybe_done {
         let job = &jobs[at];
         let (id, mode) = job.new.expect("a target");
-        let plan = job.plan.unwrap_or(Plan { crlf: crate::native_patch::convert::Crlf::Binary, ident: false });
+        let plan = job.plan.unwrap_or(Plan::UNTOUCHED);
         let same = expected_bytes(repo, &converter, plan, id, mode)
             .is_some_and(|bytes| disk_holds(workdir, &job.path, &bytes, settings.symlinks, mode));
         if same {
@@ -1513,6 +1559,7 @@ pub(crate) fn prove_move_with(
         during: request.wording.during,
         root_identity: super::lock_owner::file_identity(workdir),
         first_checkout: false,
+        index_goes: false,
     }))
 }
 
@@ -1698,7 +1745,7 @@ pub(crate) fn prove_first_checkout(
             path: change.path.clone(),
             old: None,
             new: change.new,
-            seen: Seen { kind: Kind::Missing, len: 0, modified: None },
+            seen: writer::MISSING,
             plan,
             size,
             already: false,
@@ -1725,6 +1772,7 @@ pub(crate) fn prove_first_checkout(
         during,
         root_identity,
         first_checkout: true,
+        index_goes: false,
     });
     Ok(FirstCheckout { token, stored, undecided })
 }
@@ -1821,7 +1869,7 @@ fn refusal(operation: &str, wording: &Wording, workdir: &Path, found: Found) -> 
         let folder = workdir.to_string_lossy().replace('\\', "/");
         return git_error(
             format!(
-                "fatal: '{}' contains modified or untracked files, use --force to delete it",
+                "fatal: '{}' contains modified or untracked files, use --force to delete it\nNothing was deleted.",
                 folder.trim_end_matches('/')
             ),
             128,
@@ -1877,4 +1925,80 @@ fn refusal(operation: &str, wording: &Wording, workdir: &Path, found: Found) -> 
     }
     text.push_str("Aborting");
     git_error(text, 1)
+}
+
+#[cfg(test)]
+mod change_time_tests {
+    use super::*;
+
+    /// How many files of a checkout the guard would read, because their change time is not their modification time.
+    #[test]
+    fn how_often_the_change_time_is_another() {
+        crate::network_stage::in_own_process(
+            "native_write::worktree_guard::change_time_tests::how_often_the_change_time_is_another",
+            count_other_change_times,
+        );
+    }
+
+    fn count_other_change_times() {
+        use crate::index_tests::common::{self, Sandbox, run};
+        let sandbox = Sandbox::new("change_times");
+        let repo = sandbox.init("repo");
+        for n in 0..200 {
+            sandbox.write(&repo, &format!("f{n}.txt"), &format!("one {n}\n"));
+        }
+        sandbox.commit(&repo, "one");
+        run(&repo, &["switch", "--quiet", "-c", "other"]);
+        for n in 0..200 {
+            sandbox.write(&repo, &format!("f{n}.txt"), &format!("other {n}\n"));
+        }
+        sandbox.commit(&repo, "other");
+        let count = |what: &str| {
+            let differ = |n: &i32| {
+                let file = repo.join(format!("f{n}.txt"));
+                !change_time_vouches(&file, &std::fs::symlink_metadata(&file).unwrap())
+            };
+            println!("EVIDENCE|change time|{what}: {} of 200 differ", (0..200).filter(differ).count());
+        };
+        count("written by a program");
+        run(&repo, &["switch", "--quiet", "main"]);
+        count("checked out by Git");
+        let git = common::native([]);
+        let location = git.open(&repo).unwrap();
+        crate::native_write::switch_branch(&git, &location, "other", &crate::Cancel::new()).unwrap();
+        count("checked out by us");
+        for n in 0..200 {
+            std::fs::rename(repo.join(format!("f{n}.txt")), repo.join("other name")).unwrap();
+            std::fs::rename(repo.join("other name"), repo.join(format!("f{n}.txt"))).unwrap();
+        }
+        count("renamed and back");
+        run(&repo, &["switch", "--quiet", "main"]);
+        for n in 0..200 {
+            let file = repo.join(format!("f{n}.txt"));
+            let before = std::fs::metadata(&file).unwrap().permissions();
+            let mut other = before.clone();
+            other.set_readonly(true);
+            std::fs::set_permissions(&file, other).unwrap();
+            std::fs::set_permissions(&file, before).unwrap();
+        }
+        count("with another attribute");
+    }
+
+    #[test]
+    fn a_file_whose_modification_time_was_set_back_is_read() {
+        let folder = std::env::temp_dir().join(format!("simplegit-change-time-{}", crate::revisions::unique_name()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("f.txt");
+        std::fs::write(&file, "one").unwrap();
+        let fresh = std::fs::symlink_metadata(&file).unwrap();
+        let old = fresh.modified().unwrap();
+        println!("EVIDENCE|a file just written is trusted: {}", change_time_vouches(&file, &fresh));
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        std::fs::write(&file, "two").unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(old).unwrap();
+        let edited = std::fs::symlink_metadata(&file).unwrap();
+        assert_eq!((edited.len(), edited.modified().unwrap()), (fresh.len(), old), "fixture");
+        assert!(!change_time_vouches(&file, &edited));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }

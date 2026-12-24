@@ -136,7 +136,7 @@ static int write_add_refspec(git_repository *repo, const char *name, const char 
 
 cleanup:
 	git_str_dispose(&var);
-	return 0;
+	return error;
 }
 
 static int canonicalize_url(git_str *out, const char *in)

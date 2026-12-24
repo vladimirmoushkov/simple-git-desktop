@@ -175,3 +175,76 @@ fn d12_a_dangling_remote_head_does_not_refuse_the_unpublished_commits() {
     assert!(got.contains("second, not published") && !got.contains("first"), "{got}");
     assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
+
+/// Git stops with an error where a commit is missing. History ended there without a word, and the files of the commit above
+/// were all shown as added. An undo does not take that commit for the first one either.
+#[test]
+fn a_missing_parent_is_an_error_like_gits() {
+    let sandbox = Sandbox::new("missing_parent");
+    let repo = sandbox.init("repo");
+    for text in ["one\n", "two\n"] {
+        sandbox.write(&repo, "a.txt", text);
+        sandbox.commit(&repo, text.trim());
+    }
+    let id = |name: &str| run(&repo, &["rev-parse", name]).trim().to_string();
+    let (head, missing) = (id("HEAD"), id("HEAD~1"));
+    std::fs::remove_file(repo.join(".git/objects").join(&missing[..2]).join(&missing[2..])).unwrap();
+    let mut wrong = Vec::new();
+    for (who, git) in [("Git", oracle()), ("the engine", native())] {
+        let at = git.open(&repo).unwrap();
+        if let Ok(history) = git.history_page(&at, &head, 0, 50) {
+            wrong.push(format!("{who} shows a history: {history:?}"));
+        }
+        if let Ok(files) = git.commit_files(&at, &head, None) {
+            wrong.push(format!("{who} lists the files: {files:?}"));
+        }
+    }
+    let git = native();
+    let undone = git.undo_commit(&git.open(&repo).unwrap(), "main", &head);
+    let main = run(&repo, &["for-each-ref", "--format=%(objectname)", "refs/heads/main"]);
+    if undone.is_ok() || main.trim() != head {
+        wrong.push(format!("the undo: {undone:?}, main is at {main:?}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The boundary of a shallow clone names parents that are not there, and is no damage: History ends there and its files are
+/// shown as added, as with Git, in a linked worktree too. A grafted repository is still refused for its grafts, by the name
+/// of what is not followed and not as one with a missing commit.
+#[test]
+fn a_shallow_boundary_and_a_graft_are_no_damage() {
+    let sandbox = Sandbox::new("shallow_boundary");
+    let full = sandbox.init("full");
+    for number in 1..=4 {
+        sandbox.write(&full, "a.txt", &format!("{number}\n"));
+        sandbox.commit(&full, &format!("commit {number}"));
+    }
+    let address =
+        format!("file://{}{}", if cfg!(windows) { "/" } else { "" }, full.display().to_string().replace('\\', "/"));
+    for depth in 1..=2usize {
+        let name = format!("shallow{depth}");
+        run(&sandbox.root, &["clone", "--quiet", "--depth", &depth.to_string(), &address, &name]);
+        let shallow = sandbox.path(&[&name]);
+        let linked = sandbox.path(&[&format!("linked{depth}")]);
+        run(&shallow, &["worktree", "add", "--quiet", "--detach", linked.to_str().unwrap()]);
+        for checkout in [&shallow, &linked] {
+            let id = |name: &str| run(checkout, &["rev-parse", name]).trim().to_string();
+            let (head, boundary) = (id("HEAD"), id(if depth == 1 { "HEAD" } else { "HEAD~1" }));
+            let [theirs, ours] = [oracle(), native()].map(|git| {
+                let at = git.open(checkout).unwrap();
+                let history = git.history_page(&at, &head, 0, 50).unwrap();
+                (history.items, git.commit_files(&at, &boundary, None).unwrap())
+            });
+            assert_eq!(theirs, ours, "depth {depth}, {}", checkout.display());
+            assert_eq!(ours.0.len(), depth);
+            assert_eq!(ours.1[0].code, 'A');
+        }
+    }
+    let ids = run(&full, &["rev-list", "HEAD"]);
+    let ids: Vec<&str> = ids.lines().collect();
+    std::fs::write(full.join(".git/info/grafts"), format!("{} {}\n", ids[0], ids[2])).unwrap();
+    let git = native();
+    let error = git.history_page(&git.open(&full).unwrap(), "HEAD", 0, 50).expect_err("a graft");
+    assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
+    assert!(format!("{error:#}").contains("grafted"), "{error:#}");
+}

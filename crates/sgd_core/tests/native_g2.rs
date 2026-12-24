@@ -5,7 +5,7 @@
 //!
 //! One test per finding (the review's numbers in the names' comments): each was written so that it fails on the code
 //! the review looked at (`06599d1`) and passes on the fix.
-#![cfg(any(windows, target_os = "linux"))]
+#![cfg(any(windows, target_os = "linux", target_os = "macos"))]
 
 #[path = "native_transport/harness.rs"]
 mod harness;
@@ -30,7 +30,7 @@ macro_rules! gated {
 
 fn engine() -> Git {
     init();
-    Git::native(harness::engine_variables())
+    harness::git(harness::engine_variables())
 }
 
 /// Runs the engine's `body`: no process may start and no command-line Git may be tried meanwhile.
@@ -232,37 +232,58 @@ fn a_second_certificate_in_one_operation_is_refused_and_gets_no_credentials() {
 
 /// Finding 7. A request to cancel that arrives once the objects are on their way was not ignored: the remote's own
 /// messages (`remote: ...`, here from a post-receive hook) were answered with "stop", so a push the server had applied
-/// was reported as cancelled. Now the push completes and says so.
+/// was reported as cancelled. Now such a push completes and says so, or, when the cancel ended it on the way (a person need
+/// not wait for a server that takes long), says that it may have reached the server; it is never called just cancelled.
+/// Before the first bytes of the pack it is just that, and the server has nothing. (A small push over http is collected whole
+/// before any of it goes out, so a cancel before that is of this kind, too; `http.postBuffer = 1` sends it in pieces.)
 #[test]
 fn a_cancel_after_the_point_of_no_return_does_not_turn_a_finished_push_into_a_cancelled_one() {
     gated!();
     let scratch = Scratch::new("g2_cancel_push");
     let servers = &init().servers;
-    let bare = servers.http.bare("g2-cancel");
-    let seed = scratch.work("seed-cancel");
-    run_git(&seed, &["push", "--quiet", bare.to_str().unwrap(), "main"]);
-    // the server says something after it received the pack
-    std::fs::write(bare.join("hooks").join("post-receive"), "#!/bin/sh\necho stored >&2\nexit 0\n").unwrap();
-    let git = engine();
-    let target = scratch.path("clone");
-    let address = format!("http://127.0.0.1:{}/g2-cancel.git", servers.http.port);
-    let location = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None)).unwrap();
-    commit(&target, "pushed.txt", "p\n", "to push");
-    run_git(&target, &["branch", "--set-upstream-to=origin/main"]);
-
-    let cancel = Cancel::new();
-    let stop = cancel.clone();
-    let writing = std::cell::Cell::new(false);
-    let progress = |report: sgd_core::Progress| {
-        if report.phase == "Writing objects" {
-            writing.set(true);
-            stop.cancel();
+    for (sent, in_pieces) in [(false, false), (true, false), (true, true)] {
+        let name = format!("g2-cancel-{sent}-{in_pieces}");
+        let bare = servers.http.bare(&name);
+        let seed = scratch.work(&format!("seed-{sent}-{in_pieces}"));
+        run_git(&seed, &["push", "--quiet", bare.to_str().unwrap(), "main"]);
+        // the server says something after it received the pack
+        harness::write_hook(&bare, "post-receive", "#!/bin/sh\necho stored >&2\nexit 0\n");
+        let git = engine();
+        let target = scratch.path(&name);
+        let address = format!("http://127.0.0.1:{}/{name}.git", servers.http.port);
+        let location = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None)).unwrap();
+        let before = rev(&bare, "main");
+        commit(&target, "pushed.txt", "p\n", "to push");
+        run_git(&target, &["branch", "--set-upstream-to=origin/main"]);
+        if in_pieces {
+            run_git(&target, &["config", "http.postBuffer", "1"]);
         }
-    };
-    let result = no_launch(|| git.push_with_progress(&location, "main", None, Some(&progress), &cancel, None));
-    assert!(writing.get(), "the push never got to writing objects");
-    assert!(result.is_ok(), "the finished push was reported as: {:#}", result.unwrap_err());
-    assert_eq!(rev(&bare, "main"), rev(&target, "main"));
+
+        let cancel = Cancel::new();
+        let stop = cancel.clone();
+        let progress = |report: sgd_core::Progress| {
+            // (the first report comes before anything is sent and has no numbers)
+            if report.phase == "Writing objects" && report.total.is_some() == sent {
+                stop.cancel();
+            }
+        };
+        let result = no_launch(|| git.push_with_progress(&location, "main", None, Some(&progress), &cancel, None));
+        assert!(cancel.is_cancelled(), "the push never got there");
+        match result {
+            Ok(()) => assert!(sent && rev(&bare, "main") == rev(&target, "main")),
+            Err(error) if in_pieces => {
+                assert!(!sgd_core::is_cancelled(&error), "called just cancelled: {error:#}");
+                let end = sgd_core::push_unsure(&error).map(|unsure| &unsure.end);
+                assert_eq!(end, Some(&sgd_core::PushEnd::Cancelled), "{error:#}");
+            }
+            Err(error) => {
+                assert!(sgd_core::is_cancelled(&error), "{error:#}");
+                // (nor does it get there later)
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                assert_eq!(rev(&bare, "main"), before);
+            }
+        }
+    }
 }
 
 // ---- 10: a silent server -----------------------------------------------------------------------------------------------
@@ -317,6 +338,8 @@ fn a_request_that_is_never_answered_is_a_timeout_and_is_sent_once() {
         git.set_credential_store(Arc::new(FakeStore::default()));
         git.trust_certificate("127.0.0.1", server.port, &harness::der_of(&cert));
         git.set_network_timeouts(std::time::Duration::from_secs(5), std::time::Duration::from_secs(2));
+        // (the server could be counting: without this limit the wait has no end)
+        git.set_server_work_limit(Some(std::time::Duration::from_secs(2)));
         let location = git.open(&work).unwrap();
         let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
         let log = server.header_log();

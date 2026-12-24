@@ -102,6 +102,25 @@ pub(crate) fn member(id: u32) -> Member {
     Member { id, started: os::start_time(id).unwrap_or(0) }
 }
 
+/// The processes that `root` started, and those they started, without the programs named in `spared` (lower case) and
+/// what these started. None when `root` has ended.
+#[cfg(windows)]
+pub(crate) fn descendants_except(root: Member, spared: &[&str]) -> Vec<Member> {
+    os::descendants_except(root, spared).unwrap_or_default()
+}
+
+/// The process that started this one. (It may have ended: its number is known all the same.)
+#[cfg(windows)]
+pub(crate) fn parent(id: u32) -> Option<u32> {
+    os::parent(id)
+}
+
+/// Ends one process, if it is still the one that was seen.
+#[cfg(windows)]
+pub(crate) fn kill_one(member: Member) {
+    os::kill(member);
+}
+
 #[cfg(windows)]
 mod os {
     use super::Member;
@@ -147,8 +166,8 @@ mod os {
     /// FILETIME units are 100 ns; C# compares start times within a millisecond.
     const SAME_START: u64 = 10_000;
 
-    /// parent ID -> child IDs from a snapshot of the running processes.
-    fn children() -> Option<HashMap<u32, Vec<u32>>> {
+    /// parent ID -> child IDs from a snapshot of the running processes, without the programs named in `spared`.
+    fn children(spared: &[&str]) -> Option<HashMap<u32, Vec<u32>>> {
         // SAFETY: plain Win32 calls on a snapshot handle that is closed before returning; `entry` is a valid,
         // correctly sized `PROCESSENTRY32W`.
         unsafe {
@@ -161,7 +180,12 @@ mod os {
             entry.size = size_of::<ProcessEntry>() as u32;
             if Process32FirstW(snapshot, &mut entry) != 0 {
                 loop {
-                    map.entry(entry.parent_process_id).or_default().push(entry.process_id);
+                    let end = entry.exe_file.iter().position(|unit| *unit == 0).unwrap_or(entry.exe_file.len());
+                    let lower = |unit: &u16| u8::try_from(*unit).map_or(*unit, |unit| unit.to_ascii_lowercase().into());
+                    let is_named = |name: &&str| entry.exe_file[..end].iter().map(lower).eq(name.encode_utf16());
+                    if !spared.iter().any(is_named) {
+                        map.entry(entry.parent_process_id).or_default().push(entry.process_id);
+                    }
                     if Process32NextW(snapshot, &mut entry) == 0 {
                         break;
                     }
@@ -170,6 +194,10 @@ mod os {
             CloseHandle(snapshot);
             Some(map)
         }
+    }
+
+    pub fn parent(id: u32) -> Option<u32> {
+        children(&[])?.into_iter().find_map(|(parent, children)| children.contains(&id).then_some(parent))
     }
 
     pub fn start_time(id: u32) -> Option<u64> {
@@ -188,7 +216,11 @@ mod os {
 
     /// All descendants with their start times (C#: `Descendants`); empty when the root is gone.
     pub fn descendants(root: Member) -> Option<Vec<Member>> {
-        let children = children()?;
+        descendants_except(root, &[])
+    }
+
+    pub fn descendants_except(root: Member, spared: &[&str]) -> Option<Vec<Member>> {
+        let children = children(spared)?;
         let Some(root_start) = start_time(root.id) else { return Some(Vec::new()) };
         let mut result = Vec::new();
         let mut pending = VecDeque::from([root.id]);

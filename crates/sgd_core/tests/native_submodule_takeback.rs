@@ -41,6 +41,12 @@ fn append(file: &Path, text: &str) {
 
 /// Adds `libs` while `write` is the other program at `step`; the add fails at the locked index. Returns the error.
 fn failed_add(sup: &Path, address: &str, step: &'static str, write: impl Fn() + 'static) -> String {
+    let error = failed_add_beside(sup, address, step, write);
+    assert!(!sup.join("libs").exists() && !sup.join(".git/modules/libs").exists(), "{error}");
+    error
+}
+
+fn failed_add_beside(sup: &Path, address: &str, step: &'static str, write: impl Fn() + 'static) -> String {
     let (git, location) = (native(), location(sup));
     let seen = std::rc::Rc::new(std::cell::Cell::new(0));
     let count = seen.clone();
@@ -56,7 +62,6 @@ fn failed_add(sup: &Path, address: &str, step: &'static str, write: impl Fn() + 
     assert_eq!(seen.get(), 1, "{step} was not reached once: {result:?}");
     let error = format!("{:#}", result.expect_err("the index is locked"));
     assert!(error.contains("index.lock"), "{error}");
-    assert!(!sup.join("libs").exists() && !sup.join(".git/modules/libs").exists(), "{error}");
     error
 }
 
@@ -86,6 +91,58 @@ fn a_failed_add_of_a_submodule_keeps_what_was_saved_during_its_clone() {
             append(&files.1, THEIR_MODULE);
         });
         assert_eq!((text_of(&config), text_of(&module_file)), expected, "{modules}: {error}");
+    }
+}
+
+/// A file of the new submodule that somebody saves before the add fails is theirs: it stays and is named, with the
+/// repository that has what it was changed from. The files nobody touched go.
+#[test]
+fn a_failed_add_of_a_submodule_keeps_a_file_that_was_saved_in_it() {
+    type Save = fn(&Path);
+    let ways: [(&str, Save); 3] = [
+        ("written in place", |file| append(file, "mine\n")),
+        ("replaced, as editors do", |file| {
+            let beside = file.with_file_name("save.tmp");
+            std::fs::write(&beside, "a\nmine\n").unwrap();
+            std::fs::rename(&beside, file).unwrap();
+        }),
+        ("of the same size and time", |file| {
+            let time = std::fs::metadata(file).unwrap().modified().unwrap();
+            let beside = file.with_file_name("save.tmp");
+            std::fs::write(&beside, "c\n").unwrap();
+            std::fs::File::options().write(true).open(&beside).unwrap().set_modified(time).unwrap();
+            std::fs::rename(&beside, file).unwrap();
+        }),
+    ];
+    // (Windows tells no identity with the size and the times)
+    for (way, save) in ways.into_iter().take(if cfg!(unix) { 3 } else { 2 }) {
+        for step in ["submodule-add:placed", "submodule-add:undo"] {
+            let sandbox = Sandbox::new("takeback_add_saved");
+            let (sup, far) = superproject(&sandbox, true, "");
+            let far_folder = PathBuf::from(&far);
+            write(&far_folder, "sub/b.txt", "b\n");
+            write(&far_folder, "sub/deep/c.txt", "c\n");
+            git_ok(&far_folder, &["add", "."]);
+            git_dated_ok(&far_folder, T0 + 1, &["commit", "-q", "-m", "two"]);
+            let (config, modules) = (text_of(&sup.join(".git/config")), text_of(&sup.join(".gitmodules")));
+            let file = sup.join("libs/sub/b.txt");
+            let theirs = file.clone();
+            let error = failed_add_beside(&sup, &far, step, move || save(&theirs));
+            let expected = if way.starts_with("of the same") { "c\n" } else { "mine\n" };
+            assert!(text_of(&file).ends_with(expected), "{way}, {step}: {error}");
+            assert!(error.contains("changed after they were written"), "{way}, {step}: {error}");
+            assert!(error.replace('\\', "/").contains("libs/sub/b.txt"), "{way}, {step}: {error}");
+            assert!(error.replace('\\', "/").contains(".git/modules/libs"), "{way}, {step}: {error}");
+            for gone in ["libs/a.txt", "libs/sub/deep"] {
+                assert!(!sup.join(gone).exists(), "{way}, {step}: {gone} was left");
+                assert!(!error.replace('\\', "/").contains(gone), "{way}, {step}: {error}");
+            }
+            // the settings are taken back, and what the file was changed from is there
+            assert_eq!(text_of(&sup.join(".git/config")), config, "{way}, {step}");
+            assert_eq!(text_of(&sup.join(".gitmodules")), modules, "{way}, {step}");
+            assert_eq!(git_ok(&sup.join("libs"), &["show", "HEAD:sub/b.txt"]), "b\n", "{way}, {step}");
+            git_ok(&sup.join("libs"), &["fsck", "--strict"]);
+        }
     }
 }
 

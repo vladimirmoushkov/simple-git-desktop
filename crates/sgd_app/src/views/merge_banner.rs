@@ -15,7 +15,8 @@ use crate::views::redraw_on;
 use crate::views::sidebar_pane::{command_button, probed, text_node};
 
 const HEADLINE: &str = "Merge in progress";
-const STEPS: &str = "Resolve any conflicts, then commit.";
+const RESOLVE_STEPS: &str = "Resolve any conflicts, then commit.";
+const COMMIT_STEPS: &str = "Commit to finish the merge.";
 
 /// An entity the window shows between the status row and the body, uncached.
 pub struct MergeBannerView {
@@ -40,6 +41,8 @@ impl Render for MergeBannerView {
             // An empty div takes no room in the window's column.
             return div().into_any_element();
         }
+        let conflicted = self.workspace.read(cx).session().is_some_and(|session| session.status.may_have_conflicts());
+        let steps = if conflicted { RESOLVE_STEPS } else { COMMIT_STEPS };
         let palette = *Palette::get(cx);
         let abort =
             command_button("merge-abort", merge_commands::ABORT, "Abort…", ButtonKind::Danger, cx).focus(&self.abort);
@@ -68,7 +71,7 @@ impl Render for MergeBannerView {
                     .flex_wrap()
                     .gap_x(px(8.))
                     .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(HEADLINE))
-                    .child(div().text_color(palette.text_muted).child(text_node("merge-steps", STEPS))),
+                    .child(div().text_color(palette.text_muted).child(text_node("merge-steps", steps))),
             )
             .child(div().flex_none().ml(px(12.)).child(probed("merge:abort", abort)))
             .into_any_element()

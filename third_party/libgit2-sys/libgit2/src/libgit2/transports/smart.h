@@ -169,6 +169,12 @@ typedef struct {
 	git_vector common;
 	git_array_oid_t shallow_roots;
 	git_atomic32 cancelled;
+
+	/*
+	 * Simple Git Desktop: the server counts the objects of a fetch, or
+	 * checks a pack it was sent (README.md, patch 32).
+	 */
+	bool server_works;
 	packetsize_cb packetsize_cb;
 	void *packetsize_payload;
 	unsigned rpc : 1,

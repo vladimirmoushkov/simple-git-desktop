@@ -64,6 +64,41 @@ pub(crate) fn extension_in(own: &Result<git2::Config, git2::Error>, name: &str) 
     }
 }
 
+/// What is wrong when an included file says another format than the repository's own `config`. Git takes the format from no
+/// included file, but libgit2 does: it would read ids of the wrong length, or look for the references in the wrong place.
+/// (`tests/native_included_format.rs`)
+pub(crate) fn format_from_an_include(own: &git2::Config) -> Result<Option<String>, git2::Error> {
+    const NAMES: [&str; 3] = ["core.repositoryformatversion", "extensions.objectformat", "extensions.refstorage"];
+    // (no version is the version 0)
+    let mut read = [Some(b"0".to_vec()), None, None];
+    let mut meant = read.clone();
+    // (one pass over all entries: a pattern for each name made the open of a repository with many branches a third slower)
+    own.entries(None)?.for_each(|entry| {
+        let Some(at) = NAMES.iter().position(|name| name.as_bytes() == entry.name_bytes()) else { return };
+        let value = Some(if entry.has_value() { entry.value_bytes().to_vec() } else { Vec::new() });
+        if entry.include_depth() == 0 {
+            meant[at] = value.clone();
+        }
+        read[at] = value;
+    })?;
+    let Some(at) = (0..NAMES.len()).find(|&at| read[at] != meant[at]) else { return Ok(None) };
+    let mut files = Vec::new();
+    own.entries(Some("^include(if\\..*)?\\.path$"))?.for_each(|entry| {
+        if entry.has_value() {
+            files.push(String::from_utf8_lossy(entry.value_bytes()).into_owned());
+        }
+    })?;
+    Ok(Some(format!(
+        "{} is set in a file that the repository's config includes ({}). Git does not take this setting from an included \
+         file: remove the line there",
+        NAMES[at],
+        files.join(", ")
+    )))
+}
+
+/// Room for a raw id of any format.
+pub(crate) const LONGEST_RAW: usize = Format::Sha256.raw_len();
+
 impl Format {
     /// The repository's format. A kind that is not known here is an error, not SHA-1.
     pub fn of(repo: &Repository) -> Result<Format, git2::Error> {
@@ -263,6 +298,7 @@ impl IdSet {
         if raw.len() == Format::Sha1.raw_len() { self.sha1.contains(raw) } else { self.sha256.contains(raw) }
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.sha1.len() + self.sha256.len()
     }

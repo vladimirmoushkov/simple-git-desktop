@@ -79,7 +79,7 @@ pub(crate) fn own_writer() -> bool {
 fn tree_changes(repo: &Repository) -> Result<std::result::Result<Vec<Change>, String>> {
     let failed = |error: git2::Error| match native_write::duplicate_entries(&error) {
         Some(refusal) => git_error(refusal, 1),
-        None => git_error(format!("error: {}", error.message()), 1),
+        None => git_error(format!("error: {}", crate::config_value::said(&error)), 1),
     };
     let root = repo.head().and_then(|head| head.peel_to_tree()).map_err(failed)?;
     let mut changes = Vec::new();
@@ -177,7 +177,10 @@ fn write_files(
         return Err(git_error(text, 1));
     }
     let saved = |error: git2::Error| {
-        git_error(format!("error: the files were written, but not the index ({})", error.message()), 1)
+        git_error(
+            format!("error: the files were written, but not the index ({})", crate::config_value::said(&error)),
+            1,
+        )
     };
     txn.add_trusted(&applied.entries).map_err(saved)?;
     txn.mark_fresh(applied.written);
@@ -229,8 +232,8 @@ pub(crate) fn after_checkout(git: &Git, repo: &Repository) -> Vec<String> {
 fn examine(git: &Git, repo: &Repository) -> Result<Vec<String>, String> {
     // before this thread's handle or any helper's reads configuration (the helpers open their own)
     git.activate_search_paths().map_err(|decline| decline.to_string())?;
-    let mut config = repo.config().map_err(|error| error.message().to_string())?;
-    let snapshot = config.snapshot().map_err(|error| error.message().to_string())?;
+    let mut config = repo.config().map_err(|error| crate::config_value::said(&error))?;
+    let snapshot = config.snapshot().map_err(|error| crate::config_value::said(&error))?;
     let (converter, refused_settings) = match Converter::from_config(&snapshot) {
         Ok(converter) => (Some(converter), None),
         Err(reason) => (None, Some(reason)),
@@ -243,7 +246,7 @@ fn examine(git: &Git, repo: &Repository) -> Result<Vec<String>, String> {
         .with_order(ReadOrder::IndexThenFile);
     let attributes = Attributes::new(sources);
     let index_blobs = Git2Index(repo);
-    let mut index = repo.index().map_err(|error| error.message().to_string())?;
+    let mut index = repo.index().map_err(|error| crate::config_value::said(&error))?;
     let all: Vec<IndexEntry> = index.iter().filter(|entry| (entry.flags >> 12) & 3 == 0).collect();
     let entries: Vec<(String, git2::Oid, Stat)> = all
         .iter()
@@ -323,7 +326,7 @@ fn examine(git: &Git, repo: &Repository) -> Result<Vec<String>, String> {
         }
     }
     if rewritten {
-        index.write().map_err(|error| error.message().to_string())?;
+        index.write().map_err(|error| crate::config_value::said(&error))?;
     }
     let mut lines = Vec::new();
     lines.extend(collision_notice(&tree_paths(repo), &mut disk));
@@ -525,7 +528,7 @@ impl Disk {
         let parts: Vec<&str> = path.split('/').collect();
         let mut current = self.root.clone();
         for (at, part) in parts.iter().enumerate() {
-            if part.is_empty() || matches!(*part, "." | "..") || crate::submodule_clone::is_dot_git_variant(part) {
+            if part.is_empty() || matches!(*part, "." | "..") || path_rules::is_dot_git_anywhere(part) {
                 return Err("a name that Git never writes");
             }
             if !self.lists(&current, std::ffi::OsStr::new(part)) {
@@ -628,7 +631,7 @@ fn rewrite(file: &Path, written: &Stat, expected: &[u8]) -> Rewrite {
     }));
     match attempt {
         Ok(done) => {
-            if done.is_ok() {
+            if done.and(crate::written::close(handle, file)).is_ok() {
                 Rewrite::Done
             } else {
                 Rewrite::Failed

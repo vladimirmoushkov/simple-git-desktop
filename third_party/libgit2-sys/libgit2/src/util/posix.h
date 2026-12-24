@@ -148,6 +148,35 @@ extern int git__mmap_alignment(size_t *page_size);
  */
 extern size_t p_fsync__cnt;
 
+/*
+ * Simple Git Desktop (README.md, patch 34): which files are flushed to the
+ * disk, and how, is the application's to say, for each file. `wanted` gets
+ * the kind of file and answers with the P_FSYNC_HOW bits (0: not at all),
+ * `flush` flushes one open file. Without them libgit2 does what it always
+ * did.
+ */
+#define P_FSYNC_OBJECT    1 /* a loose object */
+#define P_FSYNC_PACK      2 /* a pack and its index */
+#define P_FSYNC_REFERENCE 3 /* a loose reference, packed-refs */
+#define P_FSYNC_REFLOG    4
+#define P_FSYNC_INDEX     5
+#define P_FSYNC_TABLE     6 /* a reftable, tables.list (patch 48) */
+
+#define P_FSYNC_HOW_FILE     (1 << 0) /* the file */
+#define P_FSYNC_HOW_FOLDER   (1 << 1) /* the folder it is renamed into */
+#define P_FSYNC_HOW_WRITEOUT (1 << 2) /* with FILE: only handed to the drive */
+#define P_FSYNC_HOW_LIBGIT2  (P_FSYNC_HOW_FILE | P_FSYNC_HOW_FOLDER)
+
+typedef int (*p_fsync_wanted_fn)(int kind);
+typedef int (*p_fsync_flush_fn)(intptr_t file, int how);
+
+GIT_EXTERN(void) p_fsync_set_policy(p_fsync_wanted_fn wanted, p_fsync_flush_fn flush);
+
+/* What the application says for this kind; `otherwise` when it says nothing. */
+extern int p_fsync_wanted(int kind, int otherwise);
+/* 0, or -1 with errno set. */
+extern int p_fsync_how(int fd, int how);
+
 /**
  * Platform-dependent methods
  */

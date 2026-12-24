@@ -13,6 +13,10 @@
 //! A file that is not exactly as the format says is not used (`None`): the caller walks the objects as before. Nothing
 //! here answers from a file it cannot account for.
 
+use crate::object_id::{Format, LONGEST_RAW};
+use git2::Oid;
+use std::cell::RefCell;
+use std::fs::File;
 use std::path::Path;
 
 /// How many reads were answered through a commit-graph in this process (for tests).
@@ -24,8 +28,71 @@ const LAST_EDGE: u32 = 0x8000_0000;
 /// A commit with more parents than this in a graph file is treated as corrupt.
 const MAX_PARENTS: usize = 1 << 16;
 
+/// A graph file up to this size is read and checked at once; of a larger one only the pages that are asked for are read, so a
+/// question about the newest commits costs the same in a long history. (Not mapped: a mapped file that another computer makes
+/// shorter ends the process.)
+const WHOLE: u64 = 256 * 1024;
+const PAGE: usize = 4096;
+
+enum Data {
+    Whole(Vec<u8>),
+    Pages { file: File, len: usize, pages: RefCell<Vec<Option<Box<[u8]>>>> },
+}
+
+impl Data {
+    fn len(&self) -> usize {
+        match self {
+            Data::Whole(data) => data.len(),
+            Data::Pages { len, .. } => *len,
+        }
+    }
+
+    /// Copies what is at `at`; None when the file does not have it (any more).
+    fn read(&self, at: usize, into: &mut [u8]) -> Option<()> {
+        let end = at.checked_add(into.len()).filter(|end| *end <= self.len())?;
+        let (file, len, pages) = match self {
+            Data::Whole(data) => {
+                into.copy_from_slice(&data[at..end]);
+                return Some(());
+            }
+            Data::Pages { file, len, pages } => (file, *len, pages),
+        };
+        let mut pages = pages.borrow_mut();
+        let mut done = 0;
+        while done < into.len() {
+            let (number, from) = ((at + done) / PAGE, (at + done) % PAGE);
+            let page = match &mut pages[number] {
+                Some(page) => page,
+                empty => {
+                    let mut page = vec![0; PAGE.min(len - number * PAGE)].into_boxed_slice();
+                    crate::pack_commits::read_at(file, &mut page, (number * PAGE) as u64).ok()?;
+                    empty.insert(page)
+                }
+            };
+            let part = (page.len() - from).min(into.len() - done);
+            into[done..done + part].copy_from_slice(&page[from..from + part]);
+            done += part;
+        }
+        Some(())
+    }
+
+    fn array<const N: usize>(&self, at: usize) -> Option<[u8; N]> {
+        let mut bytes = [0; N];
+        self.read(at, &mut bytes)?;
+        Some(bytes)
+    }
+
+    fn be32(&self, at: usize) -> Option<u32> {
+        Some(u32::from_be_bytes(self.array(at)?))
+    }
+
+    fn be64(&self, at: usize) -> Option<u64> {
+        Some(u64::from_be_bytes(self.array(at)?))
+    }
+}
+
 struct GraphFile {
-    data: Vec<u8>,
+    data: Data,
     count: u32,
     /// The position of this file's first commit in the whole chain.
     first: u32,
@@ -42,26 +109,19 @@ pub(crate) struct CommitGraph {
     hash_len: usize,
 }
 
-fn be32(data: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(data.get(at..at.checked_add(4)?)?.try_into().ok()?))
-}
-
-fn be64(data: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_be_bytes(data.get(at..at.checked_add(8)?)?.try_into().ok()?))
-}
-
 impl GraphFile {
     /// Checks the structure of one file; `bases` is the number of files before it in the chain.
-    fn parse(data: Vec<u8>, bases: u32, first: u32) -> Option<(GraphFile, usize)> {
-        if data.len() < 8 || &data[..4] != b"CGPH" || data[4] != 1 || u32::from(data[7]) != bases {
+    fn parse(data: Data, bases: u32, first: u32) -> Option<(GraphFile, usize)> {
+        let head: [u8; 8] = data.array(0)?;
+        if &head[..4] != b"CGPH" || head[4] != 1 || u32::from(head[7]) != bases {
             return None;
         }
-        let hash_len = match data[5] {
+        let hash_len = match head[5] {
             1 => 20,
             2 => 32,
             _ => return None,
         };
-        let chunks = usize::from(data[6]);
+        let chunks = usize::from(head[6]);
         let table = 8usize;
         let trailer = hash_len;
         if data.len() < table + (chunks + 1) * 12 + trailer {
@@ -73,8 +133,8 @@ impl GraphFile {
         let mut previous_id: Option<[u8; 4]> = None;
         for entry in 0..=chunks {
             let at = table + entry * 12;
-            let id: [u8; 4] = data[at..at + 4].try_into().ok()?;
-            let offset = usize::try_from(be64(&data, at + 4)?).ok()?;
+            let id: [u8; 4] = data.array(at)?;
+            let offset = usize::try_from(data.be64(at + 4)?).ok()?;
             if let Some(before) = previous_id {
                 // The offsets only grow, and each chunk lies inside the file before the checksum.
                 if offset < previous_offset || offset > end {
@@ -109,7 +169,7 @@ impl GraphFile {
         }
         let mut last = 0u32;
         for slot in 0..256 {
-            let value = be32(&data, fanout_at + slot * 4)?;
+            let value = data.be32(fanout_at + slot * 4)?;
             if value < last {
                 return None;
             }
@@ -124,10 +184,9 @@ impl GraphFile {
             return None;
         }
         // The names are strictly increasing, so a search can trust them.
-        for n in 1..count as usize {
-            let a = &data[names_at + (n - 1) * hash_len..names_at + n * hash_len];
-            let b = &data[names_at + n * hash_len..names_at + (n + 1) * hash_len];
-            if a >= b {
+        if let Data::Whole(data) = &data {
+            let names = &data[names_at..names_at + names_len];
+            if !names.chunks_exact(hash_len).is_sorted_by(|a, b| a < b) {
                 return None;
             }
         }
@@ -135,18 +194,20 @@ impl GraphFile {
         Some((file, hash_len))
     }
 
-    fn name(&self, local: u32, hash_len: usize) -> &[u8] {
-        &self.data[self.names + local as usize * hash_len..self.names + (local as usize + 1) * hash_len]
+    /// The name at `local`, in the first `hash_len` bytes.
+    fn name(&self, local: u32, hash_len: usize) -> Option<[u8; LONGEST_RAW]> {
+        let mut name = [0; LONGEST_RAW];
+        self.data.read(self.names + local as usize * hash_len, &mut name[..hash_len])?;
+        Some(name)
     }
 
-    fn find(&self, name: &[u8], hash_len: usize) -> Option<u32> {
-        let slot = *name.first()? as usize;
-        let low = if slot == 0 { 0 } else { be32(&self.data, self.fanout + (slot - 1) * 4)? };
-        let high = be32(&self.data, self.fanout + slot * 4)?;
-        let (mut low, mut high) = (low, high);
+    fn find(&self, wanted: &[u8], hash_len: usize) -> Option<u32> {
+        let slot = *wanted.first()? as usize;
+        let mut low = if slot == 0 { 0 } else { self.data.be32(self.fanout + (slot - 1) * 4)? };
+        let mut high = self.data.be32(self.fanout + slot * 4)?.min(self.count);
         while low < high {
             let middle = low + (high - low) / 2;
-            match self.name(middle, hash_len).cmp(name) {
+            match self.name(middle, hash_len)?[..hash_len].cmp(wanted) {
                 std::cmp::Ordering::Equal => return Some(self.first + middle),
                 std::cmp::Ordering::Less => low = middle + 1,
                 std::cmp::Ordering::Greater => high = middle,
@@ -154,6 +215,16 @@ impl GraphFile {
         }
         None
     }
+}
+
+fn read_file(path: &Path) -> Option<Data> {
+    let file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len <= WHOLE {
+        return std::fs::read(path).ok().map(Data::Whole);
+    }
+    let len = usize::try_from(len).ok()?;
+    Some(Data::Pages { file, len, pages: RefCell::new((0..len.div_ceil(PAGE)).map(|_| None).collect()) })
 }
 
 impl CommitGraph {
@@ -164,8 +235,8 @@ impl CommitGraph {
             return None;
         }
         let info = objects.join("info");
-        if let Ok(data) = std::fs::read(info.join("commit-graph")) {
-            return CommitGraph::from_files(vec![data]);
+        if let Some(data) = read_file(&info.join("commit-graph")) {
+            return CommitGraph::of(vec![data]);
         }
         let chain = std::fs::read_to_string(info.join("commit-graphs").join("commit-graph-chain")).ok()?;
         let mut files = Vec::new();
@@ -174,13 +245,18 @@ impl CommitGraph {
             if line.is_empty() || !line.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return None;
             }
-            files.push(std::fs::read(info.join("commit-graphs").join(format!("graph-{line}.graph"))).ok()?);
+            files.push(read_file(&info.join("commit-graphs").join(format!("graph-{line}.graph")))?);
         }
-        CommitGraph::from_files(files)
+        CommitGraph::of(files)
     }
 
     /// A graph made of the given file contents, oldest first.
+    #[cfg(test)]
     pub(crate) fn from_files(contents: Vec<Vec<u8>>) -> Option<CommitGraph> {
+        CommitGraph::of(contents.into_iter().map(Data::Whole).collect())
+    }
+
+    fn of(contents: Vec<Data>) -> Option<CommitGraph> {
         if contents.is_empty() {
             return None;
         }
@@ -222,10 +298,19 @@ impl CommitGraph {
     }
 
     /// The object name at a position.
-    #[cfg(test)]
-    pub(crate) fn name(&self, position: u32) -> Option<&[u8]> {
+    pub(crate) fn name(&self, position: u32) -> Option<Oid> {
         let file = self.file_of(position)?;
-        Some(file.name(position - file.first, self.hash_len))
+        let format = [Format::Sha1, Format::Sha256].into_iter().find(|format| format.raw_len() == self.hash_len)?;
+        format.id_of(&file.name(position - file.first, self.hash_len)?[..self.hash_len]).ok()
+    }
+
+    /// The generation of the commit at `position` (more than that of each of its parents; 0 when the file has none) and its
+    /// date in seconds.
+    pub(crate) fn generation(&self, position: u32) -> Option<(u32, u64)> {
+        let file = self.file_of(position)?;
+        let local = (position - file.first) as usize;
+        let word = file.data.be64(file.commits + local * (self.hash_len + 16) + self.hash_len + 8)?;
+        Some(((word >> 34) as u32, word & ((1 << 34) - 1)))
     }
 
     /// The positions of the parents of the commit at `position`, in order, into `out` (cleared first). None when the
@@ -236,8 +321,8 @@ impl CommitGraph {
         let file = self.file_of(position)?;
         let local = (position - file.first) as usize;
         let record = file.commits + local * (self.hash_len + 16) + self.hash_len;
-        let first = be32(&file.data, record)?;
-        let second = be32(&file.data, record + 4)?;
+        let first = file.data.be32(record)?;
+        let second = file.data.be32(record + 4)?;
         let check = |value: u32| (value < self.total).then_some(value);
         if first == NO_PARENT {
             return (second == NO_PARENT).then_some(());
@@ -256,7 +341,7 @@ impl CommitGraph {
             if at + 4 > length || out.len() > MAX_PARENTS {
                 return None;
             }
-            let value = be32(&file.data, edges + at)?;
+            let value = file.data.be32(edges + at)?;
             out.push(check(value & !LAST_EDGE)?);
             if value & LAST_EDGE != 0 {
                 return Some(());
@@ -350,7 +435,7 @@ mod tests {
         assert_eq!(parents, [1, 2]);
         graph.parents(4, &mut parents).unwrap();
         assert_eq!(parents, [0, 1, 2]);
-        assert_eq!(graph.name(4), Some(name(20, 5).as_slice()));
+        assert_eq!(graph.name(4), Format::Sha1.id_of(&name(20, 5)).ok());
     }
 
     /// The hash-version byte decides the name length: a hand-built SHA-256 graph reads like the SHA-1 one.
@@ -370,6 +455,36 @@ mod tests {
         assert!(CommitGraph::from_files(vec![bytes.clone()]).is_none());
         bytes[5] = 3;
         assert!(CommitGraph::from_files(vec![bytes]).is_none());
+    }
+
+    /// A file that is read page by page answers as one that is read at once, across the edges of the pages too.
+    #[test]
+    fn pages_say_what_the_whole_file_says() {
+        let commits: Vec<_> = (0..3_000u32)
+            .map(|n| {
+                let mut name = vec![0; 20];
+                name[..4].copy_from_slice(&(n * 1_400_000).to_be_bytes());
+                (name, if n == 0 { NO_PARENT } else { n - 1 }, if n > 9 { n / 2 } else { NO_PARENT })
+            })
+            .collect();
+        let bytes = build(20, 0, &commits, &[]);
+        let path = std::env::temp_dir().join(format!("sgd-graph-pages-{}", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let (file, len) = (File::open(&path).unwrap(), bytes.len());
+        let pages = RefCell::new((0..len.div_ceil(PAGE)).map(|_| None).collect());
+        let paged = CommitGraph::of(vec![Data::Pages { file, len, pages }]).expect("a graph");
+        std::fs::remove_file(&path).unwrap();
+        let whole = CommitGraph::from_files(vec![bytes]).expect("a graph");
+        let (mut one, mut two) = (Vec::new(), Vec::new());
+        for (n, (name, ..)) in commits.iter().enumerate() {
+            let n = n as u32;
+            assert_eq!((paged.find(name), whole.find(name)), (Some(n), Some(n)));
+            assert_eq!((paged.name(n), paged.generation(n)), (whole.name(n), Some((1, 100))));
+            paged.parents(n, &mut one).unwrap();
+            whole.parents(n, &mut two).unwrap();
+            assert_eq!(one, two);
+        }
+        assert_eq!(paged.find(&[7; 20]), None);
     }
 
     #[test]

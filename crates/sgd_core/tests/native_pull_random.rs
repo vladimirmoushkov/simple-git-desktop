@@ -780,3 +780,9 @@ fn the_fast_forward_equals_git_for_random_repositories_and_local_states() {
     assert!(declined * 4 <= cases, "the engine declined too many pulls Git made: {:#?}", tally.declined);
     assert!(tally.compared * 4 >= cases, "too few pulls were compared ({} of {cases})", tally.compared);
 }
+
+/// The same with SHA-256 names.
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
+}

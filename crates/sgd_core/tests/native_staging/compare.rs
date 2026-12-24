@@ -310,11 +310,14 @@ fn check_state(pair: &Pair, what: &str, light: bool) {
         assert_eq!(git_raw.has_extension("REUC"), native_raw.has_extension("REUC"), "{what}: resolve-undo differs");
     }
     assert_eq!(native_raw.checksum, crate::rawindex::Checksum::Valid, "{what}: the checksum is wrong");
-    assert_eq!(
-        git_try(&pair.git, &["write-tree"]).text(),
-        git_try(&pair.native, &["write-tree"]).text(),
-        "{what}: the trees differ"
-    );
+    // (without Git's warnings, which it repeats whenever it reads the patterns of a sparse checkout)
+    let tree = |dir: &Path| {
+        let out = git_try(dir, &["write-tree"]);
+        let errors: Vec<String> =
+            out.stderr.lines().filter(|line| !line.starts_with("warning: ")).map(String::from).collect();
+        (out.code, out.stdout, errors)
+    };
+    assert_eq!(tree(&pair.git), tree(&pair.native), "{what}: the trees differ");
     assert!(!git_dir(&pair.native).join("index.lock").exists(), "{what}: a lock was left behind");
     assert!(lock_files(&pair.native).is_empty(), "{what}: a lock file was left behind");
     assert!(

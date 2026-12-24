@@ -84,7 +84,17 @@ fn what_the_engine_declines() {
     // a shallow clone (made by Git, as another tool would)
     let source = base(&sb, "source", &[]);
     let shallow = sb.path("shallow");
-    git_ok(&sb.path(""), &["clone", "-q", "--depth", "1", &format!("file://{}", source.display().to_string().replace('\\', "/")), &shallow.display().to_string()]);
+    git_ok(
+        &sb.path(""),
+        &[
+            "clone",
+            "-q",
+            "--depth",
+            "1",
+            &format!("file://{}", source.display().to_string().replace('\\', "/")),
+            &shallow.display().to_string(),
+        ],
+    );
     reads("shallow", &shallow);
     // grafts
     let grafts = base(&sb, "grafts", &[]);

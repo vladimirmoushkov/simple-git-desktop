@@ -2,17 +2,18 @@
 //!
 //! Git runs a file whose `filter=lfs` through the clean filter before it compares it with the index, and the index holds
 //! a pointer (`version`, `oid sha256:<hex>`, `size <bytes>`). So a working file is unchanged when its SHA-256 and its size
-//! are the pointer's. That is safe for the status only, and only under these conditions (G2 review, answer 2): the path
-//! matches `filter=lfs` and that filter is configured and there is no `lfs.extension.*` (the caller decides this,
-//! `Conversion::Lfs`); the indexed blob is a canonical pointer (anything else is a file the clean filter would turn into
-//! a pointer, so it is modified); the size is compared first, then a streamed, cancellable SHA-256, cached by the file's
-//! path, size, modification time and change time (a write moves the change time, which no program can set back, where
-//! a same-size edit with the modification time restored kept the old digest); an empty file against a pointer is modified (the clean filter passes it through as
-//! an empty blob); a file that holds the indexed pointer's own text is unchanged, because the filter passes a pointer
-//! through (measured against git-lfs 3.0.2: a pointer committed as such). Where that text stands in place of the content
-//! Git says modified from the size in the index entry, before any filter: the caller asks that first (`native_stale`).
-//! Another pointer's text is modified; an empty file against the empty blob is unchanged. Staging and the diffs of an unstaged LFS file stay refused: they need the clean filter's output.
+//! are the pointer's. The question is always whether the clean filter would give the indexed blob again
+//! (`lfs::pointer::clean`), so a pointer's own text in the working folder is that text, an empty file is an empty blob,
+//! and any indexed blob that git-lfs would not write is modified. The caller decides that the path is an LFS file
+//! (`Conversion::Lfs`: `filter=lfs`, no other program named for it and no `lfs.extension.*`).
+//!
+//! The size is compared first, then a streamed, cancellable SHA-256, cached by the file's path, size, modification time
+//! and change time (a write moves the change time, which no program can set back, where a same-size edit with the
+//! modification time restored kept the old digest). A pointer's text that stands in place of the content is modified
+//! for Git by the size in the index entry, before any filter: the caller asks that first (`native_stale`).
+//! Staging stays refused: it has to store the content first.
 
+use crate::lfs::pointer;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Read;
@@ -29,54 +30,27 @@ pub(crate) enum Verdict {
     Modified,
 }
 
-/// A parsed canonical pointer.
-#[derive(Debug, PartialEq, Eq)]
-struct Pointer {
-    oid: String,
-    size: u64,
-}
-
-const VERSION: &str = "version https://git-lfs.github.com/spec/v1";
-/// A pointer is a few lines (about 130 bytes); a blob or file above this is not one.
-const POINTER_LIMIT: u64 = 1024;
 /// Most files whose digests are remembered.
 const CACHE_ENTRIES: usize = 4096;
-
-/// The canonical pointer `bytes` hold, or None (not text, other keys, another order, a changed spelling: Git LFS writes
-/// one form only, and an indexed blob in any other form is not what the clean filter would write).
-fn canonical_pointer(bytes: &[u8]) -> Option<Pointer> {
-    if bytes.len() as u64 > POINTER_LIMIT {
-        return None;
-    }
-    let text = std::str::from_utf8(bytes).ok()?;
-    let mut lines = text.split('\n');
-    if lines.next()? != VERSION {
-        return None;
-    }
-    let oid = lines.next()?.strip_prefix("oid sha256:")?;
-    let size = lines.next()?.strip_prefix("size ")?;
-    // id-lint: an LFS digest
-    if oid.len() != 64 || !oid.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-        return None;
-    }
-    let parsed: u64 = size.parse().ok()?;
-    let pointer = Pointer { oid: oid.to_string(), size: parsed };
-    (format!("{VERSION}\noid sha256:{}\nsize {}\n", pointer.oid, pointer.size) == text).then_some(pointer)
-}
 
 /// The time the file's metadata last changed (a write moves it, and no program can set it back): nanoseconds since
 /// the system's epoch. None where it cannot be read, and then nothing is cached.
 #[cfg(unix)]
-fn change_stamp(_file: &Path, metadata: &std::fs::Metadata) -> Option<i128> {
+pub(crate) fn change_stamp(_file: &Path, metadata: &std::fs::Metadata) -> Option<i128> {
     use std::os::unix::fs::MetadataExt;
     Some(i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec()))
 }
 
 #[cfg(windows)]
-fn change_stamp(file: &Path, _metadata: &std::fs::Metadata) -> Option<i128> {
+pub(crate) fn change_stamp(file: &Path, _metadata: &std::fs::Metadata) -> Option<i128> {
+    change_stamp_of(&std::fs::File::open(file).ok()?)
+}
+
+/// The same for a file that is open already.
+#[cfg(windows)]
+pub(crate) fn change_stamp_of(handle: &std::fs::File) -> Option<i128> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx};
-    let handle = std::fs::File::open(file).ok()?;
     // SAFETY: `info` is a plain struct of integers, and the call writes at most its size.
     let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
     let size = u32::try_from(std::mem::size_of::<FILE_BASIC_INFO>()).ok()?;
@@ -87,17 +61,17 @@ fn change_stamp(file: &Path, _metadata: &std::fs::Metadata) -> Option<i128> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn change_stamp(_file: &Path, _metadata: &std::fs::Metadata) -> Option<i128> {
+pub(crate) fn change_stamp(_file: &Path, _metadata: &std::fs::Metadata) -> Option<i128> {
     None
 }
 
 /// How much older than the moment of hashing the file's times must be for the digest to be remembered (Git's racy rule:
 /// a file written in the same clock tick as the stamp can be written again without the stamp moving; NTFS takes its times
 /// from a tick of about 15.6 ms, other file systems keep 1 or 2 s). 2 s is safe on every file system.
-const RACY_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const RACY_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether a change stamp (see `change_stamp`) is older than `started` by the margin.
-fn change_is_settled(changed: i128, started: SystemTime) -> bool {
+pub(crate) fn change_is_settled(changed: i128, started: SystemTime) -> bool {
     let Ok(since_epoch) = started.duration_since(SystemTime::UNIX_EPOCH) else { return false };
     let limit = i128::try_from(since_epoch.saturating_sub(RACY_MARGIN).as_nanos()).unwrap_or(0);
     #[cfg(windows)]
@@ -147,56 +121,59 @@ impl LfsCache {
         self.digests.lock().unwrap().len()
     }
 
-    /// Whether the working `file` is what the indexed LFS `blob` stands for. `stop` ends the hashing early (the answer
-    /// is then None); `key` names the file in the cache.
+    /// Whether the working `file` is what the indexed LFS `blob` stands for: whether the clean filter would give that
+    /// blob again. `stop` ends the hashing early (the answer is then None); `key` names the file in the cache.
     pub(crate) fn compare(&self, key: &str, file: &Path, blob: &[u8], stop: &dyn Fn() -> bool) -> Option<Verdict> {
+        let verdict = |same: bool| Some(if same { Verdict::Unchanged } else { Verdict::Modified });
+        let size = std::fs::metadata(file).ok()?.len();
+        if size < pointer::LIMIT as u64 {
+            return verdict(pointer::clean(std::fs::read(file).ok()?) == blob);
+        }
+        let Some(pointer) = pointer::decode(blob) else { return verdict(false) };
+        // (git-lfs writes one form only: an indexed pointer in any other is not what it would write)
+        if size != pointer.size || pointer::text(&pointer.oid, pointer.size).as_bytes() != blob {
+            return verdict(false);
+        }
+        verdict(self.digest(key, file, stop)?.0 == pointer.oid)
+    }
+
+    /// The SHA-256 and the size of `file`, from the cache where its stamps vouch for it. To show and to compare; never
+    /// the proof that a content is safe to replace. None when `stop` turned true or the file could not be read.
+    pub(crate) fn digest(&self, key: &str, file: &Path, stop: &dyn Fn() -> bool) -> Option<(String, u64)> {
         let metadata = std::fs::metadata(file).ok()?;
         let size = metadata.len();
-        if blob.is_empty() {
-            // The clean filter passes an empty file through as the empty blob.
-            return Some(if size == 0 { Verdict::Unchanged } else { Verdict::Modified });
-        }
-        let Some(pointer) = canonical_pointer(blob) else { return Some(Verdict::Modified) };
-        if size == 0 {
-            // `git lfs clean` passes an empty file through as an empty blob, never as a pointer.
-            return Some(Verdict::Modified);
-        }
-        if size == blob.len() as u64 && std::fs::read(file).ok()? == blob {
-            return Some(Verdict::Unchanged);
-        }
-        if size != pointer.size {
-            return Some(Verdict::Modified);
-        }
         let modified = metadata.modified().ok()?;
         let stamp = change_stamp(file, &metadata).map(|changed| (size, modified, changed));
-        let digest = match stamp.and_then(|stamp| self.get(key, stamp)) {
-            Some(digest) => digest,
-            None => {
-                let started = SystemTime::now();
-                let digest = sha256(file, stop)?;
-                // The file may have been written while it was read, or again within the same clock tick as its stamps
-                // (Git's racy rule): remember only what the stamps vouch for, that is, times older than the hashing
-                // by the margin.
-                if let Some(stamp) = stamp
-                    && modified.checked_add(RACY_MARGIN).is_some_and(|settled| settled <= started)
-                    && change_is_settled(stamp.2, started)
-                    && std::fs::metadata(file).ok().is_some_and(|after| {
-                        after.len() == size
-                            && after.modified().ok() == Some(modified)
-                            && change_stamp(file, &after) == Some(stamp.2)
-                    })
-                {
-                    self.put(key, stamp, digest.clone());
-                }
-                digest
-            }
-        };
-        Some(if digest == pointer.oid { Verdict::Unchanged } else { Verdict::Modified })
+        if let Some(digest) = stamp.and_then(|stamp| self.get(key, stamp)) {
+            return Some((digest, size));
+        }
+        let started = SystemTime::now();
+        let digest = sha256(file, stop)?;
+        // The file may have been written while it was read, or again within the same clock tick as its stamps
+        // (Git's racy rule): remember only what the stamps vouch for, that is, times older than the hashing
+        // by the margin.
+        if let Some(stamp) = stamp
+            && modified.checked_add(RACY_MARGIN).is_some_and(|settled| settled <= started)
+            && change_is_settled(stamp.2, started)
+            && std::fs::metadata(file).ok().is_some_and(|after| {
+                after.len() == size
+                    && after.modified().ok() == Some(modified)
+                    && change_stamp(file, &after) == Some(stamp.2)
+            })
+        {
+            self.put(key, stamp, digest.clone());
+        }
+        Some((digest, size))
     }
 }
 
+/// The name of a working file in the cache.
+pub(crate) fn key(directory: &Path, path: &str) -> String {
+    format!("{}|{path}", directory.display())
+}
+
 /// The SHA-256 of a file, read in chunks; None when `stop` turns true or the file cannot be read.
-fn sha256(file: &Path, stop: &dyn Fn() -> bool) -> Option<String> {
+pub(crate) fn sha256(file: &Path, stop: &dyn Fn() -> bool) -> Option<String> {
     let mut reader = std::fs::File::open(file).ok()?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 256 * 1024];
@@ -210,8 +187,7 @@ fn sha256(file: &Path, stop: &dyn Fn() -> bool) -> Option<String> {
         }
         hasher.update(&buffer[..read]);
     }
-    let digest = hasher.finalize();
-    Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    Some(pointer::hex(&hasher.finalize()))
 }
 
 #[cfg(test)]
@@ -219,8 +195,7 @@ mod tests {
     use super::*;
 
     fn pointer_text(content: &[u8]) -> String {
-        let digest: String = Sha256::digest(content).iter().map(|b| format!("{b:02x}")).collect();
-        format!("{VERSION}\noid sha256:{digest}\nsize {}\n", content.len())
+        pointer::text(&pointer::hex(&Sha256::digest(content)), content.len() as u64)
     }
 
     fn folder(name: &str) -> std::path::PathBuf {
@@ -228,17 +203,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         path
-    }
-
-    #[test]
-    fn only_the_canonical_form_is_a_pointer() {
-        let good = pointer_text(b"hello lfs");
-        assert!(canonical_pointer(good.as_bytes()).is_some());
-        assert!(canonical_pointer(good.replace("size 9", "size 09").as_bytes()).is_none());
-        assert!(canonical_pointer(good.trim_end().as_bytes()).is_none(), "the last newline is part of it");
-        assert!(canonical_pointer(good.to_uppercase().as_bytes()).is_none());
-        assert!(canonical_pointer(b"plain text\n").is_none());
-        assert!(canonical_pointer(format!("{good}ext-0-foo sha256:00\n").as_bytes()).is_none(), "extra keys");
     }
 
     #[test]

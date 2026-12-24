@@ -110,6 +110,23 @@ fn level_with_the_upstream_the_verb_is_fetch_and_pull_stays_in_the_menu() {
 fn an_operation_in_progress_resolves_in_a_terminal() {
     let mut value = status(0, 0);
     value.operation = Some("Merge in progress".into());
+    let clean = SyncRules::compute(Some(&value), true, Some(&origin()));
+    assert_eq!((clean.verb, clean.label.as_str()), (SyncVerb::Commit, "Commit"));
+    assert!(clean.tooltip.starts_with("Merge in progress. Commit to finish the merge"), "{}", clean.tooltip);
+    assert!(!clean.can_pull() && !clean.can_push() && !clean.can_rewrite());
+    value.changes.push(sgd_core::Change {
+        path: "a.txt".into(),
+        old_path: None,
+        index_code: 'U',
+        worktree_code: 'U',
+        is_untracked: false,
+        is_unmerged: true,
+        is_submodule: false,
+        changed_inside: false,
+        commit_moved: false,
+        head_object: None,
+        index_object: None,
+    });
     let state = SyncRules::compute(Some(&value), true, Some(&origin()));
     assert_eq!(state.verb, SyncVerb::Resolve);
     assert_eq!(state.counts, "");

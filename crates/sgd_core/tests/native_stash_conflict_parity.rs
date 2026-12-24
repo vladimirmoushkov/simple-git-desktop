@@ -3,10 +3,7 @@
 //! the built-in engine, in two copies of one disposable repository, and the whole Git folder and the working folder
 //! compared after each call (times masked).
 //!
-//! Every test here is `#[ignore]`d with the reason "not implemented natively yet": they change working files, so
-//! they wait for lane C's guard that proves nothing is lost before a file is overwritten or removed. They compile
-//! now and run with `cargo test -- --ignored` once `Git::stash`, `Git::apply_stash` and `Git::take_conflict_side`
-//! have a native route. A native call that ends in `Unsupported` is never counted as a pass.
+//! A native call that ends in `Unsupported` is never counted as a pass.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -18,8 +15,6 @@ mod support;
 use sgd_core::{Cancel, ConflictSide, Git, StashEntry};
 use std::path::{Path, PathBuf};
 use support::*;
-
-const NOT_YET: &str = "not implemented natively yet: waits for lane C's guard module";
 
 struct Sides {
     _sb: Sandbox,
@@ -160,7 +155,6 @@ fn changes() -> Vec<(&'static str, Setup, bool, Option<&'static str>)> {
 
 #[test]
 fn creating_a_stash_matches_the_command_route() {
-    let _ = NOT_YET;
     for (label, setup, untracked, message) in changes() {
         let s = sides("stash_create", &*setup);
         let (command, native_git) = (oracle(T0 + 600), native_dated(T0 + 600));
@@ -465,7 +459,7 @@ fn applying_a_stash_matches_the_command_route() {
                 git_ok(d, &["add", "a.txt"]);
             }),
             false,
-            Ends::NotYet,
+            Ends::Applied,
         ),
         (
             "an untracked file in the way of a new tracked file",
@@ -541,33 +535,237 @@ fn applying_a_stash_matches_the_command_route() {
     assert!(failures.is_empty(), "{} cases failed:\n{}", failures.len(), failures.join("\n=========\n"));
 }
 
-/// A merge with conflicts is refused by name, before anything changes: not applied halfway, the stash kept even with
-/// `drop` (a pop), and Git's own answer is a result with conflicts.
+type Case = (&'static str, bool, Setup, Setup);
+
+/// What a stash meets that conflicts: the changes stashed (with the untracked files or not), and what was committed since.
+fn conflicting() -> Vec<Case> {
+    let later = |d: &Path| {
+        git_ok(d, &["add", "-A"]);
+        git_dated_ok(d, T0 + 400, &["commit", "-q", "-m", "later"]);
+    };
+    let edit = move |path: &'static str, text: &'static str| {
+        b(move |d: &Path| {
+            write(d, path, text);
+            later(d);
+        })
+    };
+    let staged = |d: &Path, path: &str, text: &str| {
+        write(d, path, text);
+        git_ok(d, &["add", path]);
+    };
+    vec![
+        ("one line", false, b(|d| write(d, "a.txt", "one\nstash\nthree\n")), edit("a.txt", "one\nlater\nthree\n")),
+        ("whole file", false, b(|d| write(d, "a.txt", "stash\n")), edit("a.txt", "later\n")),
+        (
+            "with a change, a new file and a deletion that merge",
+            false,
+            b(move |d| {
+                write(d, "a.txt", "stash\n");
+                write(d, "sub/c.txt", "see more\n");
+                staged(d, "n/new.txt", "new\n");
+                git_ok(d, &["rm", "-q", "sp ace/d e.txt"]);
+            }),
+            edit("a.txt", "later\n"),
+        ),
+        (
+            "staged and changed again",
+            false,
+            b(move |d| {
+                staged(d, "a.txt", "staged\ntwo\nthree\n");
+                write(d, "a.txt", "stash\n");
+                staged(d, "b.txt", "BEE\n");
+            }),
+            edit("sub/c.txt", "later\n"),
+        ),
+        (
+            "staged elsewhere",
+            false,
+            b(move |d| {
+                staged(d, "b.txt", "BEE\n");
+                write(d, "a.txt", "stash\n");
+            }),
+            edit("a.txt", "later\n"),
+        ),
+        (
+            "a staged change that does not apply",
+            false,
+            b(move |d| {
+                staged(d, "b.txt", "BEE\n");
+                write(d, "a.txt", "stash\n");
+            }),
+            b(move |d| {
+                write(d, "a.txt", "later\n");
+                write(d, "b.txt", "BEE\n");
+                later(d);
+            }),
+        ),
+        (
+            "untracked files",
+            true,
+            b(|d| {
+                write(d, "a.txt", "stash\n");
+                write(d, "u.txt", "u\n");
+                write(d, "dir/v.txt", "v\n");
+            }),
+            edit("a.txt", "later\n"),
+        ),
+        (
+            "edited, deleted since",
+            false,
+            b(|d| write(d, "b.txt", "stash\n")),
+            b(move |d| {
+                std::fs::remove_file(d.join("b.txt")).unwrap();
+                later(d);
+            }),
+        ),
+        (
+            "deleted, edited since",
+            false,
+            b(|d| std::fs::remove_file(d.join("b.txt")).unwrap()),
+            edit("b.txt", "later\n"),
+        ),
+        ("added on both sides", false, b(move |d| staged(d, "n.txt", "stash\n")), edit("n.txt", "later\n")),
+        (
+            "two files, one in a folder with a space",
+            false,
+            b(|d| {
+                write(d, "sp ace/d e.txt", "stash\n");
+                write(d, "a.txt", "stash\n");
+            }),
+            b(move |d| {
+                write(d, "sp ace/d e.txt", "later\n");
+                write(d, "a.txt", "later\n");
+                later(d);
+            }),
+        ),
+        ("binary", false, b(|d| std::fs::write(d.join("b.txt"), b"s\0").unwrap()), edit("b.txt", "l\0")),
+        (
+            "line ends",
+            false,
+            b(|d| write(d, "a.txt", "one\r\nstash\r\nthree\r\n")),
+            b(move |d| {
+                write(d, ".gitattributes", "a.txt text eol=crlf\n");
+                write(d, "a.txt", "one\r\nlater\r\nthree\r\n");
+                later(d);
+            }),
+        ),
+        (
+            "an edit elsewhere that is not staged stays",
+            false,
+            b(|d| write(d, "a.txt", "stash\n")),
+            b(move |d| {
+                write(d, "a.txt", "later\n");
+                later(d);
+                write(d, "b.txt", "mine\n");
+                write(d, "mine.txt", "mine\n");
+            }),
+        ),
+        (
+            "a change elsewhere that is staged stays",
+            false,
+            b(|d| write(d, "a.txt", "stash\n")),
+            b(move |d| {
+                write(d, "a.txt", "later\n");
+                later(d);
+                staged(d, "b.txt", "mine\n");
+            }),
+        ),
+        (
+            "with what is staged and not committed",
+            false,
+            b(|d| write(d, "a.txt", "stash\n")),
+            b(move |d| staged(d, "a.txt", "mine\n")),
+        ),
+    ]
+}
+
+/// A stash that conflicts leaves what Git leaves: the markers and labels, the stages, what is staged besides, the untracked
+/// files, `AUTO_MERGE` and no merge in progress. It stays in the list, also for a pop.
 #[test]
-fn a_stash_that_conflicts_is_refused_by_name_and_changes_nothing() {
-    for drop in [false, true] {
-        let s = sides("stash_apply_conflict", &|d| {
-            stashed(d, &|d| write(d, "a.txt", "stash\n"), false);
-            write(d, "a.txt", "later\n");
-            git_dated_ok(d, T0 + 400, &["commit", "-q", "-am", "later"]);
-        });
-        let expected = oracle(T0 + 700)
-            .apply_stash(&location(&s.command), &first(&s.command), drop, &Cancel::new())
-            .expect("Git reports the conflict as a result");
-        assert_eq!(expected.conflicts, vec!["a.txt".to_string()], "Git's own answer");
-        assert!(!expected.dropped, "Git keeps the stash of a conflict");
-        let before = dump::dump(&s.native, &s.native_root);
-        let actual = native_dated(T0 + 700).apply_stash(&location(&s.native), &first(&s.native), drop, &Cancel::new());
-        let error = actual.expect_err("the built-in engine does not write conflicts yet");
-        let text = format!("{error:#}");
-        assert!(text.contains("can't apply this stash yet"), "{text}");
-        assert!(text.contains("a.txt"), "the conflict is named: {text}");
-        assert_eq!(
-            dump::dump(&s.native, &s.native_root),
-            before,
-            "the built-in engine changed something (drop {drop})"
-        );
-        assert_eq!(native().stashes(&location(&s.native)).unwrap().len(), 1, "the stash is kept");
+fn a_stash_that_conflicts_is_laid_out_as_the_command_route_does() {
+    let mut failures: Vec<String> = Vec::new();
+    let mut count = 0;
+    for style in ["", "diff3", "zdiff3"] {
+        for drop in [false, true] {
+            for (label, untracked, edit, since) in conflicting() {
+                let case = format!("{label}, {style:?}, drop {drop}");
+                count += 1;
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let s = sides("stash_apply_conflict", &|d| {
+                        if !style.is_empty() {
+                            git_ok(d, &["config", "merge.conflictStyle", style]);
+                        }
+                        stashed(d, &edit, untracked);
+                        since(d);
+                    });
+                    let expected = oracle(T0 + 700)
+                        .apply_stash(&location(&s.command), &first(&s.command), drop, &Cancel::new())
+                        .expect("Git reports the conflict as a result");
+                    assert_eq!(expected.has_conflicts(), label != "staged and changed again", "fixture");
+                    let engine = native_dated(T0 + 700);
+                    let actual = engine
+                        .apply_stash(&location(&s.native), &first(&s.native), drop, &Cancel::new())
+                        .unwrap_or_else(|error| panic!("{error:#}"));
+                    assert_eq!(actual, expected);
+                    same_state(&s, "after the conflict");
+                    if expected.has_conflicts() {
+                        assert!(!s.native.join(".git/MERGE_HEAD").exists());
+                        assert_eq!(native().stashes(&location(&s.native)).unwrap().len(), 1, "the stash is kept");
+                    }
+                }));
+                if let Err(payload) = run {
+                    let text = payload.downcast_ref::<String>().cloned();
+                    let text = text.or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()));
+                    failures.push(format!("[{case}] {}", text.unwrap_or_default()));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} of {count} failed:\n{}", failures.len(), failures.join("\n=========\n"));
+}
+
+/// With a conflict, too, an edit that is not saved is never written over, and what Git would do more is refused by name:
+/// nothing changes and the stash is kept.
+#[test]
+fn a_stash_that_conflicts_and_cannot_be_applied_changes_nothing() {
+    let cases: Vec<(&str, &str, Setup)> = vec![
+        ("an edit of the file", "would be overwritten by merge", b(|d| write(d, "a.txt", "mine\n"))),
+        (
+            "an edit of another file of the stash",
+            "would be overwritten by merge",
+            b(|d| write(d, "sub/c.txt", "mine\n")),
+        ),
+        ("an untracked file in the way", "already exists", b(|d| write(d, "u.txt", "mine\n"))),
+        (
+            "rerere",
+            "rerere.enabled",
+            b(|d| {
+                git_ok(d, &["config", "rerere.enabled", "true"]);
+            }),
+        ),
+        ("marker size", "conflict-marker-size", b(|d| write(d, ".git/info/attributes", "* conflict-marker-size=9\n"))),
+    ];
+    for (label, said, more) in cases {
+        for drop in [false, true] {
+            let s = sides("stash_conflict_refused", &|d| {
+                let edit = |d: &Path| {
+                    write(d, "a.txt", "stash\n");
+                    write(d, "sub/c.txt", "stash\n");
+                    write(d, "u.txt", "u\n");
+                };
+                stashed(d, &edit, true);
+                write(d, "a.txt", "later\n");
+                git_dated_ok(d, T0 + 400, &["commit", "-q", "-am", "later"]);
+                more(d);
+            });
+            let before = dump::dump(&s.native, &s.native_root);
+            let engine = native_dated(T0 + 700);
+            let error =
+                engine.apply_stash(&location(&s.native), &first(&s.native), drop, &Cancel::new()).expect_err(label);
+            let text = format!("{error:#}");
+            assert!(text.contains(said), "{label}: {text}");
+            assert_eq!(dump::dump(&s.native, &s.native_root), before, "{label}: something changed");
+        }
     }
 }
 
@@ -704,4 +902,9 @@ fn a_stop_during_an_apply_leaves_what_it_says_and_keeps_the_stash() {
         }
         assert_eq!(native().stashes(&location(&s.native)).unwrap().len(), 1, "{step}: the stash was dropped");
     }
+}
+
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
 }

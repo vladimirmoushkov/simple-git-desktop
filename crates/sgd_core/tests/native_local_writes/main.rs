@@ -38,7 +38,6 @@ mod g2fix2_failures;
 mod g2fix2_worktree;
 mod g2fix3_notes;
 mod g2fix3_writer;
-mod interrupted_rename;
 mod g2fix4;
 mod g2fix5;
 mod g2fix6;
@@ -50,8 +49,10 @@ mod h2b_created;
 mod held_locks;
 mod hooks;
 mod init;
-mod l1_twins;
+mod interrupted_merge;
+mod interrupted_rename;
 mod l19_setup_include;
+mod l1_twins;
 mod packed_bytes;
 mod r2_findings;
 mod seen_state;
@@ -60,3 +61,14 @@ mod t5d_merge;
 mod t5d_pick;
 mod t5d_rewrite;
 mod t5d_state;
+mod unfinished_file;
+
+/// The merges, cherry-picks and squashes (`native_sha256_writes` and `native_write_generated` have the other writes).
+#[test]
+fn with_sha256_names() {
+    // (the removal of a worktree is refused there)
+    common::these_with_sha256_names(
+        &["t5d_", "l1_twins::", "interrupted_merge::", "seen_state::", "g2fix10_detach::"],
+        &["removing_a_worktree_names"],
+    );
+}

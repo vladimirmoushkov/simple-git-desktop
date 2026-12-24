@@ -25,6 +25,9 @@ struct git_grafts {
 	/* File backing the graft. NULL if it's an in-memory graft */
 	char *path;
 	unsigned char path_checksum[GIT_HASH_SHA256_SIZE];
+
+	/* The file is `shallow`, which has rules of its own */
+	bool shallow;
 };
 
 int git_grafts_new(git_grafts **out, git_oid_t oid_type)
@@ -57,6 +60,7 @@ int git_grafts_open(
 
 	grafts->path = git__strdup(path);
 	GIT_ERROR_CHECK_ALLOC(grafts->path);
+	grafts->shallow = !git__suffixcmp(path, "/shallow");
 
 	if ((error = git_grafts_refresh(grafts)) < 0)
 		goto error;
@@ -139,43 +143,68 @@ cleanup:
 	return error;
 }
 
+/*
+ * Simple Git Desktop: the lines mean what they mean to Git. In `shallow` a line
+ * begins with an id, and what follows it does not matter. In `info/grafts` one
+ * space or tab stands between the ids, the first line for a commit counts, and
+ * comments, empty lines and bad ones do not.
+ * See third_party/libgit2-sys/README.md, patch 56.
+ */
 int git_grafts_parse(git_grafts *grafts, const char *buf, size_t len)
 {
 	git_array_oid_t parents = GIT_ARRAY_INIT;
-	git_parse_ctx parser;
-	int error;
+	size_t hexsize = git_oid_hexsize(grafts->oid_type), number = 0;
+	const char *line, *eol, *next, *at, *end = buf + len;
+	int error = 0;
 
 	git_grafts_clear(grafts);
 
-	if ((error = git_parse_ctx_init(&parser, buf, len)) < 0)
-		goto error;
+	for (line = buf; !error && line < end; line = next) {
+		git_oid oid, *parent;
+		bool good;
 
-	for (; parser.remain_len; git_parse_advance_line(&parser)) {
-		git_oid graft_oid;
+		number++;
+		eol = memchr(line, '\n', end - line);
+		next = eol ? eol + 1 : end;
+		eol = eol ? eol : end;
+		at = line + hexsize;
 
-		if ((error = git_parse_advance_oid(&graft_oid, &parser, grafts->oid_type)) < 0) {
-			git_error_set(GIT_ERROR_GRAFTS, "invalid graft OID at line %" PRIuZ, parser.line_num);
-			goto error;
+		if (!grafts->shallow) {
+			while (eol > line && git__isspace(eol[-1]))
+				eol--;
+			if (eol == line || *line == '#')
+				continue;
 		}
 
-		while (parser.line_len && git_parse_advance_expected(&parser, "\n", 1) != 0) {
-			git_oid *id = git_array_alloc(parents);
-			GIT_ERROR_CHECK_ALLOC(id);
+		good = (size_t)(eol - line) >= hexsize &&
+			!git_oid_from_prefix(&oid, line, hexsize, grafts->oid_type);
 
-			if ((error = git_parse_advance_expected(&parser, " ", 1)) < 0 ||
-			    (error = git_parse_advance_oid(id, &parser, grafts->oid_type)) < 0) {
-				git_error_set(GIT_ERROR_GRAFTS, "invalid parent OID at line %" PRIuZ, parser.line_num);
-				goto error;
-			}
+		if (grafts->shallow && !good) {
+			git_error_set(GIT_ERROR_GRAFTS, "line %" PRIuZ
+				" of %s does not begin with the id of a commit",
+				number, grafts->path);
+			error = -1;
+			break;
 		}
-
-		if ((error = git_grafts_add(grafts, &graft_oid, parents)) < 0)
-			goto error;
 
 		git_array_clear(parents);
+		while (!grafts->shallow && good && at < eol) {
+			good = git__isspace(*at) && (size_t)(eol - at) > hexsize;
+			if (good && (parent = git_array_alloc(parents)) == NULL)
+				error = -1;
+			good = good && !error && !git_oid_from_prefix(
+				parent, at + 1, hexsize, grafts->oid_type);
+			at += hexsize + 1;
+		}
+
+		if (good && !git_grafts_oidmap_contains(&grafts->commits, &oid))
+			error = git_grafts_add(grafts, &oid, parents);
 	}
 
-error:
+	/* (a file that was not taken is read again) */
+	if (error)
+		memset(grafts->path_checksum, 0, sizeof(grafts->path_checksum));
+
 	git_array_clear(parents);
 	return error;
 }

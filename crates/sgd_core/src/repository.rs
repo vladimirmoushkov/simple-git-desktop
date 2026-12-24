@@ -251,7 +251,8 @@ impl Git {
                 default_identity: default_identity.cloned(),
             };
             return self.in_write_lock_with_progress(location, WriteKind::Commit, cancel, progress, None, || {
-                crate::native_write::commit_as_seen(self, location, &request, seen, cancel).map(drop)
+                crate::native_write::commit::commit_with_progress(self, location, &request, seen, progress, cancel)
+                    .map(drop)
             });
         }
         let args: Vec<String> = ["commit".to_string(), "--message".to_string(), message.to_string()].into();
@@ -583,7 +584,7 @@ impl Git {
     ) -> Result<Option<Commit>> {
         ensure_object_id(tip)?;
         cancel.check()?;
-        if let Some(found) = crate::native::try_pending_tip(self, location, tip, local_only) {
+        if let Some(found) = crate::native::try_pending_tip(self, location, tip, local_only, cancel)? {
             self.used("pending_tip", true);
             return Ok(found);
         }
@@ -622,8 +623,13 @@ impl Git {
 
     /// `git rev-list --count <tip> --`. C#: `CountCommitsAsync`.
     pub fn count_commits(&self, location: &RepositoryLocation, tip: &str) -> Result<u64> {
+        self.count_commits_cancellable(location, tip, &Cancel::new())
+    }
+
+    /// `count_commits`, which ends with `Cancelled` when `cancel` says so.
+    pub fn count_commits_cancellable(&self, location: &RepositoryLocation, tip: &str, cancel: &Cancel) -> Result<u64> {
         ensure_object_id(tip)?;
-        if let Some(count) = crate::native::try_count_commits(self, location, tip) {
+        if let Some(count) = crate::native::try_count_commits(self, location, tip, cancel)? {
             self.used("count_commits", true);
             return Ok(count);
         }

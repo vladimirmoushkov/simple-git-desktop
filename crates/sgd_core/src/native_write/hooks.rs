@@ -14,6 +14,9 @@
 //! Windows, looked up only when an active hook exists, with no PATH or registry search. With an active hook and no `sh`, [`HookSet::ensure_runnable`] refuses *before* the
 //! caller writes anything.
 //!
+//! **Hooks of the configuration** (`hook.<name>.event`, `hook.<name>.command`; Git 2.56.1 runs them beside the files) are
+//! not run yet: [`HookSet::ensure_runnable`] refuses by the hook's name where one would run ([`Configured`]).
+//!
 //! Working folder, standard input, arguments and environment follow githooks(5) and what a real hook sees (the oracle
 //! tests dump both). Standard output goes where standard error does (Git's `stdout_to_stderr`); both are captured
 //! together and shown when the hook fails. Cancelling kills the hook's whole process tree: a Job object on Windows, the
@@ -25,6 +28,7 @@
 
 use crate::Cancel;
 use crate::Git;
+use crate::config_value::shown;
 use crate::object_id::Format;
 use crate::paths::from_bytes;
 use crate::process::{git_error, unsupported_error};
@@ -81,9 +85,120 @@ pub fn hook_failed(error: &anyhow::Error) -> Option<&HookFailed> {
     error.chain().find_map(|cause| cause.downcast_ref::<HookFailed>())
 }
 
+/// The events Git knows (githooks(5) of 2.56.1). None of them can be the name of a hook in the configuration.
+const EVENTS: [&str; 28] = [
+    "applypatch-msg",
+    "commit-msg",
+    "fsmonitor-watchman",
+    "p4-changelist",
+    "p4-post-changelist",
+    "p4-pre-submit",
+    "p4-prepare-changelist",
+    "post-applypatch",
+    "post-checkout",
+    "post-commit",
+    "post-index-change",
+    "post-merge",
+    "post-receive",
+    "post-rewrite",
+    "post-update",
+    "pre-applypatch",
+    "pre-auto-gc",
+    "pre-commit",
+    "pre-merge-commit",
+    "pre-push",
+    "pre-rebase",
+    "pre-receive",
+    "prepare-commit-msg",
+    "proc-receive",
+    "push-to-checkout",
+    "reference-transaction",
+    "sendemail-validate",
+    "update",
+];
+
+/// The settings `hook.<name>.*` of one name, from all levels of the configuration. The name of an event stands here too:
+/// its `enabled` is for all hooks of the configuration that the event would start.
+#[derive(Default)]
+struct Named {
+    name: Vec<u8>,
+    events: Vec<Vec<u8>>,
+    has_command: bool,
+    enabled: Option<bool>,
+}
+
+/// The hooks the configuration names, as Git 2.56.1 counts them (`tests/native_configured_hooks.rs` asks both).
+#[derive(Default)]
+pub(crate) struct Configured {
+    names: Vec<Named>,
+}
+
+impl Configured {
+    /// The error says which setting stops Git too: with it every command that looks for a hook, of whatever event, ends
+    /// with 128.
+    pub(crate) fn read(repo: &Repository) -> std::result::Result<Configured, String> {
+        let unreadable = |error: git2::Error| error.message().to_string();
+        let config = repo.config().map_err(unreadable)?;
+        let mut entries = config.entries(Some("^hook\\.")).map_err(unreadable)?;
+        let mut found = Configured::default();
+        while let Some(entry) = entries.next() {
+            let entry = entry.map_err(unreadable)?;
+            let setting = entry.name_bytes();
+            // (`hook.jobs` is of no hook. A name may have dots in it, and may be empty.)
+            let below = &setting["hook.".len()..];
+            let Some(dot) = below.iter().rposition(|byte| *byte == b'.') else { continue };
+            let (name, key) = (&below[..dot], &below[dot + 1..]);
+            if !entry.has_value() {
+                return Err(format!("{} is set without a value", shown(setting)));
+            }
+            let value = entry.value_bytes();
+            let at = found.names.iter().position(|named| named.name == name).unwrap_or_else(|| {
+                found.names.push(Named { name: name.to_vec(), ..Named::default() });
+                found.names.len() - 1
+            });
+            let named = &mut found.names[at];
+            match key {
+                // an empty one takes back those before it
+                b"event" if value.is_empty() => named.events.clear(),
+                b"event" if EVENTS.iter().any(|event| event.as_bytes() == name) => {
+                    return Err(format!("{} gives a hook the name of an event", shown(setting)));
+                }
+                b"event" => named.events.push(value.to_vec()),
+                // (an empty command is one: Git tries to run it, and fails)
+                b"command" => named.has_command = true,
+                // what is neither yes nor no changes nothing
+                b"enabled" => named.enabled = git2::Config::parse_bool(value).ok().or(named.enabled),
+                _ => {}
+            }
+        }
+        let without = |named: &&Named| !named.events.is_empty() && !named.has_command && named.enabled != Some(false);
+        if let Some(named) = found.names.iter().find(without) {
+            return Err(format!("{} is set, and {} is not", named.setting("event"), named.setting("command")));
+        }
+        Ok(found)
+    }
+
+    /// The name of a hook that Git would run for `event`, as its settings are called (`hook.<name>`).
+    pub(crate) fn for_event(&self, event: &str) -> Option<String> {
+        let off = |named: &Named| named.enabled == Some(false);
+        if self.names.iter().any(|named| named.name == event.as_bytes() && off(named)) {
+            return None;
+        }
+        let runs = |named: &&Named| !off(named) && named.events.iter().any(|one| one == event.as_bytes());
+        self.names.iter().find(runs).map(|named| shown(&[b"hook.", named.name.as_slice()].concat()))
+    }
+}
+
+impl Named {
+    fn setting(&self, key: &str) -> String {
+        shown(&[b"hook.", self.name.as_slice(), b".", key.as_bytes()].concat())
+    }
+}
+
 /// The hooks of one checkout.
 pub struct HookSet {
     directory: Option<PathBuf>,
+    configured: Configured,
     /// Where hooks run: the checkout's root.
     working: PathBuf,
     /// The checkout's own Git folder and the common one.
@@ -143,7 +258,8 @@ pub(crate) fn configured_folder(git: &Git, repo: &Repository) -> std::result::Re
 }
 
 impl HookSet {
-    /// The hooks Git would run. Refuses `operation` when `core.hooksPath` names a folder that cannot be told.
+    /// The hooks Git would run. Refuses `operation` when `core.hooksPath` names a folder that cannot be told, and when a
+    /// `hook.<name>` setting is one that stops Git.
     pub fn locate(git: &Git, repo: &Repository, operation: &str) -> Result<HookSet> {
         let working = repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf();
         let directory = configured_folder(git, repo).map_err(|reason| {
@@ -153,11 +269,20 @@ impl HookSet {
             )
         })?;
         let directory = Some(directory.unwrap_or_else(|| repo.commondir().join("hooks")));
+        let configured = Configured::read(repo).map_err(|reason| {
+            unsupported_error(
+                operation.to_string(),
+                format!(
+                    "{reason}, which stops Git too; nothing was changed. Correct that setting, or remove it, and try again"
+                ),
+            )
+        })?;
         let roots: Vec<PathBuf> = crate::config_context::git_for_windows_roots_in(&|name| git.variable(name));
         let mut environment: Vec<(String, String)> = git.instance_variables().to_vec();
         environment.retain(|(key, _)| !is_repository_variable(key));
         Ok(HookSet {
             directory,
+            configured,
             working,
             git_dir: repo.path().to_path_buf(),
             common_dir: repo.commondir().to_path_buf(),
@@ -169,12 +294,35 @@ impl HookSet {
         })
     }
 
+    /// No hooks at all, for a test of what a caller does with files.
+    #[cfg(test)]
+    pub(crate) fn none() -> HookSet {
+        HookSet {
+            directory: None,
+            configured: Configured::default(),
+            working: PathBuf::new(),
+            git_dir: PathBuf::new(),
+            common_dir: PathBuf::new(),
+            environment: Vec::new(),
+            added: Vec::new(),
+            shell: None,
+            shell_roots: Vec::new(),
+            omit_git_dir: false,
+        }
+    }
+
+    /// Hooks run in `folder`, and are looked for where they were: Git runs the `post-checkout` of one checkout in the worktree
+    /// it adds.
+    pub(crate) fn run_in(&mut self, folder: &Path) {
+        self.working = folder.to_path_buf();
+    }
+
     /// Hooks run without `GIT_DIR`, as the `post-checkout` hook of `git worktree add` does.
     pub fn omit_git_dir(&mut self) {
         self.omit_git_dir = true;
     }
 
-    /// The hook `name`, when it is active (on Windows also `name.exe`).
+    /// The file of the hook `name`, when it is active (on Windows also `name.exe`).
     pub fn find(&self, name: &str) -> Option<PathBuf> {
         let directory = self.directory.as_ref()?;
         let mut candidates = vec![directory.join(name)];
@@ -204,8 +352,9 @@ impl HookSet {
         self.added.push((key.to_string(), value.to_string()));
     }
 
+    /// Whether Git would run something for `name`: the file, or a hook of the configuration.
     pub fn is_active(&self, name: &str) -> bool {
-        self.find(name).is_some()
+        self.find(name).is_some() || self.configured.for_event(name).is_some()
     }
 
     /// The names of `candidates` that are active.
@@ -221,8 +370,21 @@ impl HookSet {
         self.shell.clone()
     }
 
-    /// Refuses, before the caller writes anything, when one of `names` is active and there is no `sh` to run it.
+    /// Refuses, before the caller writes anything, when one of `names` is active and cannot be run: the configuration
+    /// names a hook for it, or there is no `sh`.
     pub fn ensure_runnable(&mut self, operation: &str, names: &[&str]) -> Result<()> {
+        for event in names {
+            if let Some(hook) = self.configured.for_event(event) {
+                return Err(unsupported_error(
+                    operation.to_string(),
+                    format!(
+                        "{hook} in the Git configuration is a hook that Git would run ({event}), and hooks of the \
+                         configuration are not run here yet; nothing was changed. Do it with Git in a terminal, or set \
+                         {hook}.enabled to false to go on without the hook"
+                    ),
+                ));
+            }
+        }
         let active = self.active(names);
         if active.is_empty() || self.shell().is_some() {
             return Ok(());
@@ -258,6 +420,10 @@ impl HookSet {
         strength: Strength,
         cancel: &Cancel,
     ) -> Result<Option<HookRun>> {
+        // (`ensure_runnable` has refused before; a caller that did not ask for `name` must not pass over the hook)
+        if let Some(hook) = self.configured.for_event(name) {
+            return Err(unsupported_error("run a hook", format!("{hook} is set for {name} in the Git configuration")));
+        }
         let Some(hook) = self.find(name) else { return Ok(None) };
         cancel.check()?;
         let Some(shell) = self.shell() else {
@@ -270,21 +436,9 @@ impl HookSet {
         command.arg("-c").arg("exec \"$0\" \"$@\"").arg(with_slashes(&hook));
         command.args(arguments.iter().map(OsString::from));
         command.current_dir(&self.working);
-        for (key, _) in std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v))) {
-            if is_repository_variable(&key) {
-                command.env_remove(&key);
-            }
-        }
-        for (key, value) in &self.environment {
-            command.env(key, value);
-        }
-        // Git runs hooks from the top of the checkout and says so with an empty prefix.
-        command.env("GIT_PREFIX", "");
-        // In a linked worktree, and in a checkout whose `.git` is a file (a submodule), Git names the Git folder
-        // (not for the hook of `worktree add`, where it names none).
-        if (self.git_dir != self.common_dir || !self.working.join(".git").is_dir()) && !self.omit_git_dir {
-            // (`components` leaves the last separator out)
-            command.env("GIT_DIR", with_slashes(&self.git_dir.components().collect::<PathBuf>()));
+        repository_environment(&mut command, &self.environment, &self.working, &self.git_dir, &self.common_dir);
+        if self.omit_git_dir {
+            command.env_remove("GIT_DIR");
         }
         for (key, value) in &self.added {
             command.env(key, value);
@@ -308,8 +462,34 @@ impl HookSet {
     }
 }
 
+/// The environment Git gives a program it starts for the checkout `working` (a hook, a signing program): the application's
+/// own without the variables that name a repository, `instance`, and where the repository is.
+pub(super) fn repository_environment(
+    command: &mut Command,
+    instance: &[(String, String)],
+    working: &Path,
+    git_dir: &Path,
+    common_dir: &Path,
+) {
+    for (key, _) in std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v))) {
+        if is_repository_variable(&key) {
+            command.env_remove(&key);
+        }
+    }
+    for (key, value) in instance.iter().filter(|(key, _)| !is_repository_variable(key)) {
+        command.env(key, value);
+    }
+    // Git runs them from the top of the checkout and says so with an empty prefix.
+    command.env("GIT_PREFIX", "");
+    // In a linked worktree, and in a checkout whose `.git` is a file (a submodule), Git names the Git folder.
+    if git_dir != common_dir || !working.join(".git").is_dir() {
+        // (`components` leaves the last separator out)
+        command.env("GIT_DIR", with_slashes(&git_dir.components().collect::<PathBuf>()));
+    }
+}
+
 /// A path as Git writes it for a hook: with `/` on Windows, its own bytes elsewhere.
-fn with_slashes(path: &Path) -> OsString {
+pub(super) fn with_slashes(path: &Path) -> OsString {
     if cfg!(windows) { path.to_string_lossy().replace('\\', "/").into() } else { path.as_os_str().to_owned() }
 }
 
@@ -335,7 +515,7 @@ pub fn shell_available(git: &Git) -> bool {
     find_shell(&roots).is_some()
 }
 
-fn find_shell(roots: &[PathBuf]) -> Option<PathBuf> {
+pub(crate) fn find_shell(roots: &[PathBuf]) -> Option<PathBuf> {
     if !cfg!(windows) {
         let sh = PathBuf::from("/bin/sh");
         return sh.is_file().then_some(sh);
@@ -352,9 +532,36 @@ fn find_shell(roots: &[PathBuf]) -> Option<PathBuf> {
 
 // ---------------------------------------------------------------------------------------------------- processes
 
+/// What a program is started for: which of its processes go with it, on Windows. (On Unix the program leads a group of its
+/// own. A Cancel ends the group, and a daemon that detaches itself, as gpg-agent does, has left it.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// What a hook leaves running in the background goes on when the hook has ended, and when the application ends.
+    Hook,
+    /// The person's ssh: it and all it started end with the application. A connection that others share goes on after
+    /// [`leave_running`].
+    Transfer,
+    /// The signing program ends with the application. What it starts goes on: the agent it starts keeps the passphrase of
+    /// the person, for other programs too. A Cancel ends the rest of what it started, and never such an agent.
+    Signer,
+}
+
+/// The programs of GnuPG that serve every gpg of the person and that the first one starts.
+#[cfg(windows)]
+const AGENTS: [&str; 5] = ["gpg-agent.exe", "keyboxd.exe", "dirmngr.exe", "scdaemon.exe", "tpm2daemon.exe"];
+
+/// [`adopt_as`] a hook.
+pub(crate) fn adopt(child: &std::process::Child) -> Tree {
+    adopt_as(child, Kind::Hook)
+}
+
 /// What it takes to end everything a hook started.
 #[derive(Clone)]
-struct Tree {
+pub(crate) struct Tree {
+    #[cfg(windows)]
+    kind: Kind,
+    #[cfg(windows)]
+    root: crate::process_tree::Member,
     #[cfg(windows)]
     job: isize,
     #[cfg(unix)]
@@ -362,7 +569,7 @@ struct Tree {
 }
 
 #[cfg(windows)]
-mod os {
+pub(super) mod os {
     use super::*;
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
@@ -371,6 +578,7 @@ mod os {
     unsafe extern "system" {
         fn CreateJobObjectW(attributes: *mut core::ffi::c_void, name: *const u16) -> isize;
         fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+        fn SetInformationJobObject(job: isize, class: i32, limits: *const ExtendedLimits, length: u32) -> i32;
         fn TerminateJobObject(job: isize, exit_code: u32) -> i32;
         fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
     }
@@ -380,6 +588,29 @@ mod os {
         fn NtResumeProcess(process: isize) -> i32;
     }
 
+    /// `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`, with the basic limits and the counters written out.
+    #[repr(C)]
+    #[derive(Default)]
+    struct ExtendedLimits {
+        process_time: i64,
+        job_time: i64,
+        flags: u32,
+        smallest_working_set: usize,
+        largest_working_set: usize,
+        processes: u32,
+        affinity: usize,
+        priority: u32,
+        scheduling: u32,
+        counters: [u64; 6],
+        memory: [usize; 4],
+    }
+
+    const EXTENDED_LIMITS: i32 = 9;
+    /// What starts from a process of the job is not in it.
+    const SILENT_BREAKAWAY_OK: u32 = 0x1000;
+    /// The processes of the job end when its last handle is closed, also by the end of the application.
+    const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
 
@@ -387,22 +618,53 @@ mod os {
         command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
     }
 
-    /// Puts the (suspended) child into a new job and lets it run, so nothing it starts can escape the job.
-    pub fn adopt(child: &std::process::Child) -> Tree {
+    /// (No console, so no terminal to ask on.)
+    pub fn prepare_session(command: &mut Command) {
+        prepare(command);
+    }
+
+    fn limit(job: isize, flags: u32) -> bool {
+        let limits = ExtendedLimits { flags, ..Default::default() };
+        // SAFETY: `limits` is a whole structure of the class that is named, and lives through the call.
+        unsafe { SetInformationJobObject(job, EXTENDED_LIMITS, &limits, size_of::<ExtendedLimits>() as u32) != 0 }
+    }
+
+    /// Puts the (suspended) child into a new job, with the limits of its [`Kind`], and lets it run.
+    pub fn adopt_as(child: &std::process::Child, kind: Kind) -> Tree {
+        let root = crate::process_tree::member(child.id());
         let process = child.as_raw_handle() as isize;
         // SAFETY: plain kernel32 calls on handles this function owns or borrows for the duration of the call.
         unsafe {
             let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
             let mut assigned = false;
             if job != 0 {
+                match kind {
+                    Kind::Hook => {}
+                    Kind::Transfer => drop(limit(job, KILL_ON_JOB_CLOSE)),
+                    Kind::Signer => drop(limit(job, KILL_ON_JOB_CLOSE | SILENT_BREAKAWAY_OK)),
+                }
                 assigned = AssignProcessToJobObject(job, process) != 0;
             }
             NtResumeProcess(process);
-            Tree { job: if assigned { job } else { 0 } }
+            Tree { kind, root, job: if assigned { job } else { 0 } }
+        }
+    }
+
+    /// What runs now goes on when the job's handle is closed, also when the program itself has ended by then.
+    pub fn leave_running(tree: &Tree) {
+        if tree.job != 0 {
+            limit(tree.job, 0);
         }
     }
 
     pub fn kill(tree: &Tree, child_id: u32) {
+        if tree.kind == Kind::Signer {
+            // (what it started is not in the job)
+            let started = crate::process_tree::descendants_except(tree.root, &AGENTS);
+            crate::process_tree::kill_one(tree.root);
+            started.into_iter().for_each(crate::process_tree::kill_one);
+            return;
+        }
         // SAFETY: the job handle is closed only by `release`, after the last kill.
         unsafe {
             if tree.job != 0 {
@@ -423,21 +685,33 @@ mod os {
 }
 
 #[cfg(unix)]
-mod os {
+pub(super) mod os {
     use super::*;
     use std::os::unix::process::CommandExt;
 
     unsafe extern "C" {
         fn kill(pid: i32, signal: i32) -> i32;
+        fn setsid() -> i32;
     }
 
     pub fn prepare(command: &mut Command) {
         command.process_group(0);
     }
 
-    pub fn adopt(child: &std::process::Child) -> Tree {
+    /// A session of its own, and with it a group: the program has no terminal to ask on.
+    pub fn prepare_session(command: &mut Command) {
+        // SAFETY: `setsid` may be called between fork and exec, and nothing else is done there.
+        unsafe {
+            command.pre_exec(|| if setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+        }
+    }
+
+    pub fn adopt_as(child: &std::process::Child, _: Kind) -> Tree {
         Tree { group: child.id() as i32 }
     }
+
+    /// (Nothing ends with the program that has left its group.)
+    pub fn leave_running(_: &Tree) {}
 
     pub fn kill_tree(tree: &Tree, _child_id: u32) {
         // SAFETY: signals the process group this module created for the hook.
@@ -447,10 +721,15 @@ mod os {
     pub fn release(_: &Tree) {}
 }
 
+// (the person's ssh program, network_ssh_program.rs, is held and ended the same way)
 #[cfg(windows)]
-use os::kill as kill_it;
+pub(crate) use os::kill as kill_it;
 #[cfg(unix)]
-use os::kill_tree as kill_it;
+pub(crate) use os::kill_tree as kill_it;
+pub(crate) use os::leave_running;
+#[cfg(windows)]
+pub(crate) use os::prepare;
+pub(crate) use os::{adopt_as, release};
 
 fn spawn_and_wait(mut command: Command, stdin: Option<&[u8]>, cancel: &Cancel, name: &str) -> Result<HookRun> {
     os::prepare(&mut command);
@@ -462,7 +741,7 @@ fn spawn_and_wait(mut command: Command, stdin: Option<&[u8]>, cancel: &Cancel, n
     let mut child = command.spawn().map_err(|e| git_error(format!("fatal: cannot run the {name} hook: {e}"), 128))?;
     // `command` still owns copies of the write end: drop them so the reader sees the end of the output.
     drop(command);
-    let tree = os::adopt(&child);
+    let tree = adopt(&child);
     let child_id = child.id();
     let stopped = Arc::new(Mutex::new(false));
     let registration = {
@@ -609,6 +888,19 @@ impl RefTransaction {
         Ok(())
     }
 
+    /// [`prepare`](Self::prepare) for an update that ends in several places: the hook is told `aborted` unless the
+    /// caller says [`Announced::committed`], also when the write fails or panics.
+    pub(crate) fn announce<'a>(self, hooks: &'a mut HookSet, cancel: &Cancel) -> Result<Announced<'a>> {
+        self.prepare(hooks, cancel)?;
+        Ok(Announced { transaction: self, hooks, over: false })
+    }
+
+    /// [`announce`](Self::announce) for the deletion of a ref.
+    pub(crate) fn announce_deletion<'a>(self, hooks: &'a mut HookSet, cancel: &Cancel) -> Result<Announced<'a>> {
+        self.prepare_deletion(hooks, cancel)?;
+        Ok(Announced { transaction: self, hooks, over: false })
+    }
+
     /// `committed`: the update is done; what the hook says is returned, nothing fails.
     pub(crate) fn committed(&self, hooks: &mut HookSet) -> Option<HookRun> {
         self.run(hooks, "committed", &self.lines, Strength::Reports, &Cancel::new()).ok().flatten()
@@ -625,9 +917,158 @@ impl RefTransaction {
     }
 }
 
+/// A transaction the hook was told `prepared` of ([`RefTransaction::announce`]).
+pub(crate) struct Announced<'a> {
+    transaction: RefTransaction,
+    hooks: &'a mut HookSet,
+    over: bool,
+}
+
+impl Announced<'_> {
+    pub(crate) fn committed(mut self) {
+        self.over = true;
+        self.transaction.committed(self.hooks);
+    }
+}
+
+impl Drop for Announced<'_> {
+    fn drop(&mut self) {
+        if !self.over {
+            self.transaction.aborted(self.hooks);
+        }
+    }
+}
+
+/// `AUTO_MERGE` in the Git folder of the checkout taken away, as Git's merge and reset do: announced also when there is
+/// none, with zeros for both values.
+pub(crate) fn forget_auto_merge(git_dir: &Path, ids: Format, hooks: &mut HookSet, cancel: &Cancel) -> Result<()> {
+    let transaction = RefTransaction::new(super::commit::transaction_line(ids, None, None, "AUTO_MERGE"));
+    transaction.prepare_deletion(hooks, cancel)?;
+    match std::fs::remove_file(git_dir.join("AUTO_MERGE")) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            transaction.aborted(hooks);
+            Err(git_error(format!("fatal: cannot delete AUTO_MERGE: {error}"), 128))
+        }
+        _ => {
+            transaction.committed(hooks);
+            Ok(())
+        }
+    }
+}
+
+/// `post-index-change` after an index that is written: Cancel no longer applies, and what the hook answers changes nothing.
+/// `files`: the working files were changed with it (the hook's first argument).
+pub(crate) fn index_changed(hooks: &mut HookSet, files: bool) {
+    let arguments = [if files { "1" } else { "0" }.to_string(), "0".to_string()];
+    let _ = hooks.run("post-index-change", &arguments, None, &[], Strength::Reports, &Cancel::new());
+}
+
 /// Git's environment for a hook that sees an index: `GIT_INDEX_FILE` as an absolute path (Git passes the path it
 /// opened, relative to the working folder when it was started inside the checkout, absolute here), and for the
 /// commit flows `GIT_EDITOR=:` (no editor is ever started).
 pub fn index_environment(index: &Path) -> Vec<(String, String)> {
     vec![("GIT_INDEX_FILE".to_string(), index.to_string_lossy().replace('\\', "/"))]
+}
+
+/// Which processes are left, for each [`Kind`]: a program that has started another one, when the job is let go, when it is
+/// cancelled, and for a connection that is shared.
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::process_tree;
+    use std::time::Instant;
+
+    const CHILD: &str = "SGD_JOB_CHILD";
+    const STARTED: &str = "native_write::hooks::tests::the_program_that_starts_another";
+
+    /// Not a test of its own: the program. It starts `$SGD_JOB_CHILD`, writes down its number and waits.
+    #[test]
+    fn the_program_that_starts_another() {
+        let Some(program) = std::env::var_os(CHILD) else { return };
+        let mut other = Command::new(program)
+            .args(["-n", "100", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let note = PathBuf::from(std::env::var_os("SGD_JOB_NOTE").unwrap());
+        std::fs::write(note.with_extension("new"), other.id().to_le_bytes()).unwrap();
+        std::fs::rename(note.with_extension("new"), &note).unwrap();
+        let _ = other.wait();
+    }
+
+    fn within(limit: Duration, done: impl Fn() -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        done()
+    }
+
+    /// Whether the program and the one it started still run after `end`.
+    fn left(kind: Kind, other: &str, end: impl Fn(&Tree, u32)) -> (bool, bool) {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let folder = std::env::temp_dir().join(format!("sgd-job-{}-{number}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let ping = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("PING.EXE");
+        let program = folder.join(other);
+        std::fs::copy(ping, &program).unwrap();
+        let note = folder.join("started");
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", STARTED]).env(CHILD, &program).env("SGD_JOB_NOTE", &note);
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        os::prepare(&mut command);
+        let mut child = command.spawn().unwrap();
+        let tree = adopt_as(&child, kind);
+        assert!(within(Duration::from_secs(60), || note.exists()), "{kind:?}: it started nothing");
+        let started = process_tree::member(u32::from_le_bytes(std::fs::read(&note).unwrap().try_into().unwrap()));
+        assert_ne!(started.started, 0, "{kind:?}: the other one does not run");
+        end(&tree, child.id());
+        // (long enough for what is ended to be gone)
+        std::thread::sleep(Duration::from_secs(2));
+        let runs = (child.try_wait().unwrap().is_none(), process_tree::member(started.id) == started);
+        process_tree::kill_one(started);
+        let _ = child.kill();
+        let _ = child.wait();
+        within(Duration::from_secs(10), || std::fs::remove_dir_all(&folder).is_ok());
+        runs
+    }
+
+    #[test]
+    fn what_ends_with_the_application_depends_on_the_kind() {
+        let closed = |tree: &Tree, _| release(tree);
+        assert_eq!(left(Kind::Hook, "other.exe", closed), (true, true));
+        assert_eq!(left(Kind::Transfer, "other.exe", closed), (false, false));
+        assert_eq!(left(Kind::Signer, "gpg-agent.exe", closed), (false, true));
+        let shared = |tree: &Tree, _| {
+            leave_running(tree);
+            release(tree);
+        };
+        assert_eq!(left(Kind::Transfer, "other.exe", shared), (true, true));
+        // an ssh that has ended and left its shared connection in the background
+        let ended_alone = |tree: &Tree, id: u32| {
+            process_tree::kill_one(process_tree::member(id));
+            std::thread::sleep(Duration::from_millis(500));
+            leave_running(tree);
+            release(tree);
+        };
+        assert_eq!(left(Kind::Transfer, "other.exe", ended_alone), (false, true));
+    }
+
+    #[test]
+    fn a_cancel_ends_all_but_the_agent_of_a_signer() {
+        let cancelled = |tree: &Tree, id: u32| {
+            kill_it(tree, id);
+            release(tree);
+        };
+        assert_eq!(left(Kind::Hook, "other.exe", cancelled), (false, false));
+        assert_eq!(left(Kind::Transfer, "other.exe", cancelled), (false, false));
+        assert_eq!(left(Kind::Signer, "other.exe", cancelled), (false, false));
+        assert_eq!(left(Kind::Signer, "GPG-Agent.exe", cancelled), (false, true));
+    }
 }

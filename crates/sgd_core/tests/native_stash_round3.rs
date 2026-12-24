@@ -671,3 +671,8 @@ fn a_stash_a_custom_driver_would_merge_is_declined_and_changes_nothing() {
     let after = dump::dump(&s.native, &s.native_root);
     assert_eq!(before, after, "something changed");
 }
+
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
+}

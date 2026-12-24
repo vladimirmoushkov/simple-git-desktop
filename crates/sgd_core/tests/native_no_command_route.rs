@@ -160,12 +160,12 @@ fn a_patch_that_is_not_made_in_process_is_unsupported_with_its_reason() {
     renamed.old_path = Some("old.txt".into());
     let found = assert_declined(f.git.patch(&f.location, &renamed), &f.git, "renamed");
     assert!(found.requirement.contains("renamed"), "{found:?}");
-    // A file with an attribute that changes how Git reads it (a filter, as Git LFS sets).
-    std::fs::write(f.path.join(".gitattributes"), "*.lfs filter=lfs diff=lfs merge=lfs -text\n").unwrap();
-    std::fs::write(f.path.join("pointer.lfs"), "version https://git-lfs.github.com/spec/v1\n").unwrap();
-    let mut pointer = worktree_request(&f, DiffKind::Untracked);
-    pointer.path = "pointer.lfs".into();
-    let found = assert_declined(f.git.patch(&f.location, &pointer), &f.git, "an LFS-style file");
+    // A file with an attribute that changes how Git reads it (a filter of the person's own).
+    std::fs::write(f.path.join(".gitattributes"), "*.own filter=own -text\n").unwrap();
+    std::fs::write(f.path.join("notes.own"), "text\n").unwrap();
+    let mut filtered = worktree_request(&f, DiffKind::Untracked);
+    filtered.path = "notes.own".into();
+    let found = assert_declined(f.git.patch(&f.location, &filtered), &f.git, "a filtered file");
     assert!(found.requirement.contains("attribute"), "{found:?}");
     // The text of a side for colouring that the in-process read cannot give.
     // Control: the committed text of a.txt is read in-process.
@@ -193,12 +193,13 @@ fn an_inventory_the_engine_cannot_read_is_unsupported_with_its_reason() {
     let location = git.open(&f.path).expect("open");
     assert_eq!(git.read_inventory(&location, None).expect("with includes").branches.len(), 1);
     assert!(git.cli_attempts().is_empty());
-    // A `hasconfig:` include is not followed by the library the engine reads with: the open declines, with its reason.
-    run(&f.path, &["remote", "add", "origin", "https://git.example.com/team/work.git"]);
+    // A remote's URL in a file that an `includeIf` brings in, beside `hasconfig:`: Git stops, and so does the open.
     run(&f.path, &["config", "includeIf.hasconfig:remote.*.url:*://*.example.com/**.path", "extra.cfg"]);
+    std::fs::write(f.path.join(".git").join("extra.cfg"), "[remote \"other\"]\n\turl = https://x.example.org/y\n")
+        .unwrap();
     let git = native();
-    let error = git.open(&f.path).expect_err("hasconfig include");
-    assert!(format!("{error:#}").contains("hasconfig"), "{error:#}");
+    let error = git.open(&f.path).expect_err("a URL in an included file");
+    assert!(format!("{error:#}").contains("remote.other.url"), "{error:#}");
     assert!(git.cli_attempts().is_empty());
 }
 

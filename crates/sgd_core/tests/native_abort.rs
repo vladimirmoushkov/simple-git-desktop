@@ -12,12 +12,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use support::*;
 
-const STATE: [&str; 11] = [
+const STATE: [&str; 12] = [
     "ORIG_HEAD",
     "MERGE_HEAD",
     "MERGE_MODE",
     "MERGE_MSG",
     "MERGE_RR",
+    "MERGE_LABELS",
     "MERGE_AUTOSTASH",
     "AUTO_MERGE",
     "CHERRY_PICK_HEAD",
@@ -438,6 +439,38 @@ fn both_abort(what: &str, pair: &Pair) -> Vec<String> {
 }
 
 type Edit = fn(&Path);
+
+/// `MERGE_LABELS` (Git 2.98.0 keeps the names a merge used for its sides there; 2.56.1 writes none) goes wherever
+/// `MERGE_RR` goes: an abort, the commit of the merge, a switch. The file is put there by hand.
+#[test]
+fn the_labels_of_a_merge_go_with_its_other_files() {
+    type Ending = fn(&Path);
+    let endings: [(&str, Ending); 3] = [
+        ("abort", |d| {
+            let lost = count(d);
+            abort_merge(d, &lost).expect("abort");
+        }),
+        ("commit", |d| {
+            write(d, "a.txt", "resolved\n");
+            git_ok(d, &["add", "a.txt"]);
+            native_dated(T0 + 40).commit(&location(d), "merged", None, None, &Cancel::new()).expect("commit");
+        }),
+        ("switch", |d| {
+            git_ok(d, &["reset", "-q", "--hard"]);
+            write(&git_dir(d), "MERGE_LABELS", "HEAD\nside\n");
+            git_ok(d, &["branch", "-q", "next"]);
+            native_dated(T0 + 40).switch(&location(d), "next", None, &Cancel::new()).expect("switch");
+        }),
+    ];
+    for (what, end) in endings {
+        let sb = Sandbox::new("merge_labels");
+        let pair = stopped_merge(&sb, &[], |_| {});
+        let labels = git_dir(&pair.native).join("MERGE_LABELS");
+        write(&git_dir(&pair.native), "MERGE_LABELS", "HEAD\nside\n");
+        end(&pair.native);
+        assert!(!labels.exists(), "{what}: MERGE_LABELS stayed");
+    }
+}
 
 #[test]
 fn an_aborted_merge_is_gits() {
@@ -1020,4 +1053,9 @@ fn the_git_edition_refuses_both_by_name() {
         assert!(error.to_string().contains("only the built-in engine"), "{error:#}");
     }
     assert_eq!(whole(native), start);
+}
+
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
 }

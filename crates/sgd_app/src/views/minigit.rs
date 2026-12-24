@@ -27,6 +27,11 @@ use git2::{
 
 use super::test_support::common::try_delete;
 
+// (on Windows the stand-in is a copy of the program itself: right for a test program, not for the app's --selfcheck)
+#[cfg(any(test, unix))]
+#[path = "../../../sgd_core/tests/common/no_ssh.rs"]
+mod no_ssh;
+
 /// The private environment of this process.
 struct Environment {
     root: PathBuf,
@@ -64,6 +69,8 @@ fn environment() -> &'static Environment {
             std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
             std::env::set_var("GIT_TERMINAL_PROMPT", "0");
             std::env::set_var("GCM_INTERACTIVE", "never");
+            #[cfg(any(test, unix))]
+            no_ssh::guard(&root);
         }
         // libgit2 finds its configuration through process-wide search paths. The engine sets them, once, from these
         // variables (the system file left out by `GIT_CONFIG_NOSYSTEM`, the program-data folder never read, this
@@ -206,6 +213,8 @@ impl Drop for Sandbox {
             return;
         }
         try_delete(&self.root);
+        #[cfg(any(test, unix))]
+        no_ssh::check();
     }
 }
 

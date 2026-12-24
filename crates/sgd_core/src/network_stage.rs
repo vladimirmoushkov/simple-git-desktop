@@ -203,25 +203,30 @@ fn marker_state(marker: &Path, first_look: SystemTime) -> Option<MarkerState> {
     }
 }
 
+/// Set in the process that `in_own_process` starts.
+#[cfg(test)]
+pub(crate) const IN_OWN_PROCESS: &str = "SGD_TEST_IN_OWN_PROCESS";
+
 /// Runs `body` of the test `test` (its path below the crate: `module::tests::name`) in a process of its own with the
 /// private test environment. A clone makes the built-in engine claim libgit2's process-wide search paths from the
 /// environment, and no other test of the library may find them taken by another configuration (the parity tests of the
 /// command route align them to the installed Git): so a test that clones does it in a child process.
 #[cfg(test)]
 pub(crate) fn in_own_process(test: &str, body: impl FnOnce()) {
-    const CHILD: &str = "SGD_TEST_IN_OWN_PROCESS";
-    if std::env::var_os(CHILD).is_some() {
+    if std::env::var_os(IN_OWN_PROCESS).is_some() {
         crate::index_tests::common::git_executable();
         body();
         return;
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1")
+        .env(IN_OWN_PROCESS, "1")
         .output()
         .unwrap();
     let said = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success() && said.contains("running 1 test"), "{test} in its own process:\n{said}");
+    // (the first line stands behind the name of the test)
+    said.lines().filter_map(|line| line.split_once("EVIDENCE|")).for_each(|(_, line)| println!("EVIDENCE|{line}"));
 }
 
 #[cfg(test)]

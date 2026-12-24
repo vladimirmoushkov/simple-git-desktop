@@ -90,10 +90,11 @@ fn case(name: &str, on_server: impl Fn(&Sandbox, &Path), on_clone: impl Fn(&Path
     (worked, said, ours_said, format!("{a}\n---\n{b}"))
 }
 
-fn tail_matches(name: &str, git_said: &str, ours: &str) {
-    let ours = ours.replace("\r\n", "\n");
-    let ours = ours.trim();
-    assert!(git_said.ends_with(ours), "{name}: Git said\n{git_said}\nthe engine said\n{ours}");
+/// Git stopped for this reason, and the engine says so in its own words, without a command to type.
+fn says(name: &str, (git_said, git_reason): (&str, &str), (ours, our_reason): (&str, &str)) {
+    assert!(git_said.contains(git_reason), "{name}: Git said\n{git_said}");
+    assert!(ours.contains(our_reason), "{name}: the engine said\n{ours}");
+    assert!(!ours.contains("git ") && !ours.contains("hint:"), "{name}: the engine said\n{ours}");
 }
 
 fn same_state(name: &str, both: &str) {
@@ -114,8 +115,7 @@ fn up_to_date_is_not_an_error() {
 }
 
 #[test]
-fn a_diverged_branch_is_refused_in_git_s_words() {
-    common::require_git_at_least(2, 56); // the advice names `git config set` from 2.56
+fn a_diverged_branch_is_refused() {
     let sandbox_files = |sandbox: &Sandbox, server: &Path| commit_on(sandbox, server, "s.txt", "server two");
     let (worked, said, ours, both) = case("pull_diverged", sandbox_files, |clone| {
         std::fs::write(clone.join("l.txt"), "local\n").unwrap();
@@ -124,7 +124,7 @@ fn a_diverged_branch_is_refused_in_git_s_words() {
         run_with(&FIXED_DATES, clone, &["commit", "--quiet", "-m", "local"]);
     });
     assert!(!worked);
-    tail_matches("diverged", &said, &ours);
+    says("diverged", (&said, "Diverging branches"), (&ours, "merge or rebase in a terminal"));
     assert!(ours.contains("fatal: Not possible to fast-forward, aborting."), "{ours}");
     same_state("diverged", &both);
 }
@@ -139,7 +139,7 @@ fn a_branch_with_no_tracking_information_says_so() {
         },
     );
     assert!(!worked);
-    tail_matches("no tracking", &said, &ours);
+    says("no tracking", (&said, "no tracking information"), (&ours, "follows no branch of a remote"));
     same_state("no tracking", &both);
 }
 
@@ -153,7 +153,7 @@ fn a_merge_reference_the_server_does_not_have_is_named() {
         },
     );
     assert!(!worked);
-    tail_matches("missing ref", &said, &ours);
+    says("missing ref", (&said, "'refs/heads/nope'"), (&ours, "'refs/heads/nope'"));
     same_state("missing ref", &both);
 }
 
@@ -167,7 +167,7 @@ fn a_detached_head_is_not_a_branch() {
         },
     );
     assert!(!worked);
-    tail_matches("detached", &said, &ours);
+    says("detached", (&said, "not currently on a branch"), (&ours, "No branch is checked out"));
     same_state("detached", &both);
 }
 
@@ -183,7 +183,11 @@ fn several_merge_references_cannot_be_fast_forwarded() {
         },
     );
     assert!(!worked);
-    tail_matches("several", &said, &ours);
+    says(
+        "several",
+        (&said, "Cannot fast-forward to multiple branches."),
+        (&ours, "fatal: Cannot fast-forward to multiple branches."),
+    );
     same_state("several", &both);
 }
 
@@ -1184,4 +1188,10 @@ fn a_panic_while_orig_head_is_written_tells_the_hook_aborted() {
     assert!(orig_head(&pair.ours).is_none());
     no_leftovers("panic", &pair.ours);
     drop(pair.sandbox);
+}
+
+/// The same with SHA-256 names.
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
 }

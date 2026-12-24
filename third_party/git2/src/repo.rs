@@ -435,6 +435,14 @@ impl Repository {
         }
     }
 
+    /// Whether a tree that libgit2 makes for this repository may have an entry of this name (added by Simple Git Desktop).
+    pub fn is_tree_entry_name(&self, name: &[u8]) -> bool {
+        let Ok(name) = CString::new(name) else {
+            return false;
+        };
+        unsafe { raw::git_tree__is_entry_name(self.raw, name.as_ptr()) != 0 }
+    }
+
     /// Tests whether this repository is a bare repository or not.
     pub fn is_bare(&self) -> bool {
         unsafe { raw::git_repository_is_bare(self.raw) == 1 }
@@ -469,6 +477,34 @@ impl Repository {
     pub fn object_format(&self) -> ObjectFormat {
         let oid_type = unsafe { raw::git_repository_oid_type(self.raw()) };
         unsafe { Binding::from_raw(oid_type) }
+    }
+
+    /// Gives a repository without any object or reference another object format, in its configuration and in this handle:
+    /// a clone knows the format of its source only after it has connected. Any other repository is refused and stays as
+    /// it is (added by Simple Git Desktop).
+    pub fn set_empty_object_format(&self, format: ObjectFormat) -> Result<(), Error> {
+        if format == self.object_format() {
+            return Ok(());
+        }
+        // (libgit2 looks at the references only, and for SHA-1 it would do nothing and report success)
+        let mut has_objects = false;
+        let looked = self.odb()?.foreach(|_| {
+            has_objects = true;
+            false
+        });
+        if !has_objects {
+            looked?;
+        }
+        if has_objects || !self.is_empty()? || self.references()?.next().is_some() {
+            return Err(Error::from_str("cannot change the object format of a repository that is not empty"));
+        }
+        if format == ObjectFormat::Sha1 {
+            return Err(Error::from_str("cannot change the object format of a repository to SHA-1"));
+        }
+        unsafe {
+            try_call!(raw::git_repository__set_objectformat(self.raw, format.raw()));
+        }
+        Ok(())
     }
 
     /// Returns the path of the shared common directory for this repository.
@@ -2759,6 +2795,16 @@ impl Repository {
             ));
         }
         Ok((ahead as usize, behind as usize))
+    }
+
+    /// Whether `commit` is one of `descendants` or an ancestor of one of them (one walk down to where they meet).
+    pub fn graph_reachable_from_any(&self, commit: Oid, descendants: &[Oid]) -> Result<bool, Error> {
+        // (Oid is the library's own structure with nothing added)
+        let ids: Vec<raw::git_oid> = descendants.iter().map(|id| unsafe { *id.raw() }).collect();
+        unsafe {
+            let found = try_call!(raw::git_graph_reachable_from_any(self.raw(), commit.raw(), ids.as_ptr(), ids.len()));
+            Ok(found != 0)
+        }
     }
 
     /// Determine if a commit is the descendant of another commit

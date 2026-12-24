@@ -425,6 +425,9 @@ int git_smart__negotiate_fetch(
 	    (error = setup_shallow_roots(&t->shallow_roots, wants)) < 0)
 		return error;
 
+	/* Simple Git Desktop: from here the server counts, until the pack comes */
+	t->server_works = true;
+
 	if ((error = git_pkt_buffer_wants(wants, &t->caps, &data)) < 0)
 		return error;
 
@@ -633,6 +636,10 @@ static int no_sideband(
 			return GIT_EUSER;
 		}
 
+		/* Simple Git Desktop: the pack comes */
+		if (t->buffer.len > 0)
+			t->server_works = false;
+
 		if (writepack->append(writepack, t->buffer.data, t->buffer.len, stats) < 0)
 			return -1;
 
@@ -747,6 +754,10 @@ int git_smart__download_pack(
 				}
 			} else if (pkt->type == GIT_PKT_DATA) {
 				git_pkt_data *p = (git_pkt_data *) pkt;
+
+				/* (empty ones only say that the server is alive) */
+				if (p->len)
+					t->server_works = false;
 
 				if (p->len)
 					error = writepack->append(writepack, p->data, p->len, stats);
@@ -1257,8 +1268,15 @@ int git_smart__push(git_transport *transport, git_push *push)
 	 * we consider the pack to have been unpacked successfully */
 	if (!push->specs.length || !push->report_status)
 		push->unpack_ok = 1;
-	else if ((error = parse_report(t, push)) < 0)
-		goto done;
+	else {
+		/* Simple Git Desktop: the pack is out, and the server checks it */
+		t->server_works = true;
+		error = parse_report(t, push);
+		t->server_works = false;
+
+		if (error < 0)
+			goto done;
+	}
 
 	/* If progress is being reported write the final report */
 	if (cbs && cbs->push_transfer_progress) {

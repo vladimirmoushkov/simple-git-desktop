@@ -7,7 +7,7 @@ use std::sync::mpsc::Sender;
 /// Progress of a long Git operation (C#: `GitProgress`). `phase` is Git's own phase name ("Receiving objects",
 /// "Writing objects", "Updating files", ...; a "remote: " prefix marks the remote's phases, see `is_remote`) or one of
 /// this library's: [`Progress::WAITING`] (for another write to the same repository), [`Progress::CONNECTING`] (before
-/// Git reports anything), [`Progress::FINISHING`] (local updates after the transfer). `can_cancel` is false once the
+/// Git reports anything), [`Progress::FINISHING`] (local updates after the transfer), [`Progress::SIGNING`]. `can_cancel` is false once the
 /// operation has reached a step that must run to completion; the UI shows "Finishing..." instead of a Cancel button,
 /// and a cancellation request is ignored (the operation completes normally).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +26,9 @@ impl Progress {
     pub const WAITING: &'static str = "Waiting";
     pub const CONNECTING: &'static str = "Connecting";
     pub const FINISHING: &'static str = "Finishing";
+    /// The person's own signing program runs, and may be asking them something. It can be cancelled then, in an operation
+    /// that cannot be otherwise.
+    pub const SIGNING: &'static str = "Waiting for your signing program";
 
     /// A report with a phase only (C#: `new GitProgress(phase, null, null, null, canCancel)`).
     pub fn phase(phase: &str, can_cancel: bool) -> Progress {

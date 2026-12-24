@@ -15,7 +15,7 @@
 //! - What a write has already changed when it stops is said so ([`PartialWrite`](super::PartialWrite)), never
 //!   "nothing was changed".
 //!
-//! **Create** (`switch --create`): the branch at HEAD, `branch.autoSetupMerge=always` or `inherit` tracking, then HEAD
+//! **Create** (`switch --create`): the branch at HEAD, what it follows ([`new_branch`](super::new_branch)), then HEAD
 //! on it. On a repository with no commit yet only HEAD moves, as in Git.
 //!
 //! **Rename (owner decision 7)** never loses the branch: the new name is created first (create-only, with the old
@@ -44,11 +44,12 @@ use super::hooks::{HookSet, RefTransaction, Strength};
 use super::identity::{self, Ident};
 use super::index_txn::IndexTxn;
 use super::lock_owner::SwitchOwner;
+use super::new_branch::{self, Follows};
 use super::refs::{self, HeadState};
-use super::remote_rules::{self, Mapped};
+use super::remote_rules::{self, Mapped, Upstreams};
 use super::worktree_guard::{self, MoveRequest, Wording};
 use super::worktree_writer;
-use crate::config_value::{self, Choose};
+use crate::ancestry::leads_to;
 use crate::object_id::{Format, zero_beside};
 use crate::process::{git_error, unsupported_error};
 use crate::ref_store::{
@@ -97,7 +98,7 @@ fn symbolic_line(ids: Format, new_branch: &str) -> Vec<u8> {
 /// committed, a squash message, the recorded resolutions' pointer and the `AUTO_MERGE` tree. `ORIG_HEAD`, `FETCH_HEAD`
 /// and `COMMIT_EDITMSG` stay. A merge, cherry-pick or revert in progress has already stopped the move.
 pub(super) fn clear_branch_state(git_dir: &Path) {
-    for name in ["MERGE_MSG", "MERGE_MODE", "MERGE_RR", "SQUASH_MSG"] {
+    for name in ["MERGE_MSG", "MERGE_MODE", "MERGE_RR", "MERGE_LABELS", "SQUASH_MSG"] {
         let _ = std::fs::remove_file(git_dir.join(name));
     }
     remove_pseudo(git_dir, Pseudo::AutoMerge);
@@ -127,7 +128,8 @@ pub(super) fn leave_branch_state(git: &Git, repo: &Repository) -> Vec<String> {
         return Vec::new();
     }
     let Ok(who) = committer(git, repo) else { return Vec::new() };
-    let current = repo.find_reference("refs/stash").ok().and_then(|r| r.target());
+    // (a list that cannot be read is not an empty one)
+    let Ok(current) = crate::network_current::id_of(repo, "refs/stash") else { return Vec::new() };
     // as `git stash store`: with a log line whatever `core.logAllRefUpdates` says, and shared by all worktrees
     let Ok(who) = git2::Signature::now(&who.name, &who.email) else { return Vec::new() };
     if stash_log::store_entry(repo.commondir(), current, id, &log_identity(&who), "autostash").is_err() {
@@ -232,47 +234,6 @@ fn drop_ref_announcing(
 
 // ------------------------------------------------------------------------------------------------------ settings
 
-/// `branch.autoSetupMerge`: what `switch --create` writes as the new branch's upstream, from HEAD's branch. `always`
-/// tracks the current branch itself (remote `.`); `inherit` copies the current branch's upstream when it has one and
-/// otherwise does what `always` does. Nothing for any other value, or without a current branch. With
-/// `branch.autoSetupRebase` set, Git would also write `rebase`, which is refused by name.
-fn tracking_from_head(repo: &Repository, head: &HeadState) -> Result<Option<(String, String)>> {
-    let config = repo.config()?;
-    let mode = config.get_string("branch.autosetupmerge").unwrap_or_default().to_ascii_lowercase();
-    let HeadState::Branch { name: current, target: Some(_) } = head else { return Ok(None) };
-    let upstream = match mode.as_str() {
-        "always" => (".".to_string(), branch_ref(current)),
-        "inherit" => {
-            let value = |key: &str| {
-                config_value::text(&config, &format!("branch.{current}.{key}")).unsupported("create a branch")
-            };
-            let (remote, merge) = (value("remote")?, value("merge")?);
-            match (remote, merge) {
-                (Some(remote), Some(merge)) => (remote, merge),
-                // Git warns "asked to inherit tracking from '<branch>', but no remote is set" and sets nothing
-                _ => return Ok(None),
-            }
-        }
-        _ => return Ok(None),
-    };
-    refuse_auto_rebase(&config, "create a branch")?;
-    Ok(Some(upstream))
-}
-
-fn refuse_auto_rebase(config: &git2::Config, operation: &str) -> Result<()> {
-    if let Ok(value) = config.get_string("branch.autosetuprebase")
-        && !value.eq_ignore_ascii_case("never")
-    {
-        return Err(unsupported_error(
-            operation.to_string(),
-            format!(
-                "branch.autoSetupRebase is {value}, so Git would also set branch.<name>.rebase; that is not done yet"
-            ),
-        ));
-    }
-    Ok(())
-}
-
 // ------------------------------------------------------------------------------------------------------ create
 
 /// Takes back a branch this call made a moment ago (nothing else points at it): the ref and its reflog, and the
@@ -290,8 +251,9 @@ fn take_back_branch(
         remove_log(repo, &target);
     }
     // (settings that a branch of this name left before stay as they are)
-    written
-        .map_or_else(Vec::new, |written| written.take_back_settings(operation, ("branch", name), &["remote", "merge"]))
+    written.map_or_else(Vec::new, |written| {
+        written.take_back_settings(operation, ("branch", name), &config_text::Written::UPSTREAM)
+    })
 }
 
 /// Git's refusal of a branch name whose folder is a branch (`old/y` while `old` exists) or that is a folder of branches
@@ -321,8 +283,9 @@ pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
     cancel.check()?;
     validate(name)?;
     let repo = super::open_for_write(git, location, OP)?;
+    super::interrupted_merge::before_write(&repo, OP)?;
     guards::refuse_state_for_switch(&repo)?;
-    guards::refuse_valueless(&repo.config()?, OP, &["branch.autosetupmerge", "branch.autosetuprebase"])?;
+    guards::refuse_valueless(&repo.config()?, OP, &["branch.autosetuprebase"])?;
     if exists(&repo, name) {
         return Err(git_error(format!("fatal: a branch named '{name}' already exists"), 128));
     }
@@ -330,11 +293,15 @@ pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
     let head = HeadState::read(&repo)?;
     let who = committer(git, &repo)?;
     let mut hooks = HookSet::locate(git, &repo, OP)?;
-    hooks.ensure_runnable(OP, &BRANCH_HOOKS)?;
+    hooks.ensure_runnable(OP, &["reference-transaction", "post-checkout"])?;
     let Some(tip) = head.commit() else {
         return create_on_unborn_head(&repo, &mut hooks, &head, name, cancel);
     };
-    let tracking = tracking_from_head(&repo, &head)?;
+    let current = match &head {
+        HeadState::Branch { name, .. } => Some(branch_ref(name)),
+        _ => None,
+    };
+    let follows = new_branch::follows(&repo.config()?, super::format_of(&repo)?, name, current.as_deref(), OP)?;
     let target = branch_ref(name);
     let lock = HeadLock::take(&repo, OP)?;
     lock.verify(&head)?;
@@ -347,10 +314,10 @@ pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
     let undo = |written: &Option<config_text::Written>, error: anyhow::Error| {
         config_text::with_left(error, &take_back_branch(&repo, name, tip, written.as_ref(), OP))
     };
-    if let Some((remote, merge)) = &tracking {
+    if let Some(follows) = &follows {
         let set = super::failpoint("create:upstream")
             .map_err(|e| git_error(format!("fatal: cannot write config: {e}"), 128))
-            .and_then(|()| config_text::Written::upstream(&location.common_directory, OP, name, remote, merge));
+            .and_then(|()| config_text::Written::upstream(&location.common_directory, OP, name, follows));
         match set {
             Ok(set) => written = Some(set),
             Err(error) => return Err(undo(&written, error)),
@@ -413,10 +380,17 @@ fn create_on_unborn_head(
 
 // ------------------------------------------------------------------------------------------------------ delete
 
-fn upstream_of(repo: &Repository, name: &str) -> Option<Oid> {
-    let branch = repo.find_branch(name, git2::BranchType::Local).ok()?;
-    let upstream = branch.upstream().ok()?;
-    upstream.get().target()
+/// The commit of the branch's upstream; None where it has none, or that is gone.
+fn upstream_of(repo: &Repository, name: &str, operation: &str) -> Result<Option<Oid>> {
+    let config = repo.config()?;
+    let followed = Upstreams::of_one(&config, super::format_of(repo)?).of(name);
+    // (not "it has none": the branch would be compared with HEAD instead, and can be lost)
+    let followed = followed.map_err(|why| unsupported_error(operation, format!("{why}; nothing was changed")))?;
+    match followed {
+        // (nor when it cannot be read: Git compares with HEAD then, and deletes the branch)
+        Some(upstream) => crate::network_current::id_of(repo, &upstream),
+        None => Ok(None),
+    }
 }
 
 /// `git branch --delete -- <name>` (`force`: `-D`). The checks are Git's: not in use by any worktree, and merged into
@@ -443,9 +417,10 @@ pub fn delete_branch(
         return Err(branch_in_use_error(&uses, name, BranchVerb::Delete));
     }
     if !force {
-        let reference_tip = upstream_of(&repo, name).or_else(|| HeadState::read(&repo).ok().and_then(|h| h.commit()));
+        let reference_tip =
+            upstream_of(&repo, name, OP)?.or_else(|| HeadState::read(&repo).ok().and_then(|h| h.commit()));
         let merged = match reference_tip {
-            Some(base) => base == tip || repo.graph_descendant_of(base, tip).unwrap_or(false),
+            Some(base) => leads_to(&repo, base, tip, cancel)?,
             None => false,
         };
         if !merged {
@@ -785,7 +760,7 @@ fn rename_through_a_temporary_name<'r>(
                 let log = log_file(repo.commondir(), &old_ref);
                 log.parent()
                     .map_or(Ok(()), std::fs::create_dir_all)
-                    .and_then(|()| std::fs::write(&log, old_log))
+                    .and_then(|()| crate::written::write(&log, old_log))
                     .map_err(|e| e.to_string())
             });
         if back.is_ok() {
@@ -875,8 +850,8 @@ enum Target {
     Remote {
         id: Oid,
         tracking_ref: String,
-        /// The remote the new branch follows, and which branch of it.
-        upstream: Option<(String, String)>,
+        /// What the new branch is to follow.
+        follows: Option<Follows>,
     },
 }
 
@@ -914,8 +889,9 @@ fn resolve_target(repo: &Repository, name: &str) -> Result<Target> {
         return Err(invalid());
     }
     // whatever bytes a remote's name has, and wherever its rule writes the branch, it counts
+    let ids = super::format_of(repo)?;
     let mut candidates = Vec::new();
-    for mapped in remote_rules::tracking_refs_of(&config, &branch_ref(name), OP)? {
+    for mapped in remote_rules::tracking_refs_of(&config, ids, &branch_ref(name), OP)? {
         if let Some(id) = commit_at(repo, &mapped.reference)? {
             candidates.push((mapped, id));
         }
@@ -941,43 +917,8 @@ fn resolve_target(repo: &Repository, name: &str) -> Result<Target> {
     // (shown before anything else is looked at: no branch can be made to follow a name that is not text)
     found.remote_name(OP)?;
     let tracking_ref = found.reference_name(OP)?;
-    let upstream = upstream_of_guessed(&config, name, &tracking_ref, OP)?;
-    Ok(Target::Remote { id, tracking_ref, upstream })
-}
-
-/// What the branch `name` follows when a switch makes it from `tracking_ref`, by `branch.autoSetupMerge`: the remote's
-/// branch that the reference is, if one remote's rules say so. Nothing with `false`, and with `inherit`, since a tracking
-/// reference follows nothing itself; `simple` wants the same name on both sides.
-fn upstream_of_guessed(
-    config: &git2::Config,
-    name: &str,
-    tracking_ref: &str,
-    operation: &str,
-) -> Result<Option<(String, String)>> {
-    let mode = config_value::setting(config, "branch.autoSetupMerge").unsupported(operation)?;
-    let simple = match mode.as_ref().map(|mode| (mode, mode.value.as_deref())) {
-        Some((_, Some(b"inherit"))) => return Ok(None),
-        Some((_, Some(b"simple"))) => true,
-        None | Some((_, Some(b"always"))) => false,
-        Some((mode, _)) if mode.flag().unsupported(operation)? => false,
-        Some(_) => return Ok(None),
-    };
-    let mut sources = remote_rules::sources_of(config, tracking_ref, operation)?;
-    if sources.len() > 1 {
-        return Err(unsupported_error(
-            operation,
-            format!(
-                "more than one remote's fetch rules map {tracking_ref}, so what the new branch follows is not clear; \
-                 nothing was changed"
-            ),
-        ));
-    }
-    let Some(source) = sources.pop() else { return Ok(None) };
-    if simple && source.reference != branch_ref(name).as_bytes() {
-        return Ok(None);
-    }
-    refuse_auto_rebase(config, operation)?;
-    Ok(Some((source.remote_name(operation)?, source.reference_name(operation)?)))
+    let follows = new_branch::follows(&config, ids, name, Some(&tracking_ref), OP)?;
+    Ok(Target::Remote { id, tracking_ref, follows })
 }
 
 /// `git switch -- <name>`.
@@ -1042,6 +983,7 @@ pub fn switch_branch_with_progress(
     cancel.check()?;
     let repo = super::open_for_write(git, location, OP)?;
     guards::refuse_sparse_checkout(&repo, OP)?;
+    super::interrupted_merge::before_write(&repo, OP)?;
     guards::refuse_state_for_switch(&repo)?;
     guards::refuse_valueless(
         &repo.config()?,
@@ -1127,7 +1069,7 @@ pub fn switch_branch_with_progress(
     }
     let mut written = None;
     let mut made_branch = false;
-    if let Target::Remote { id, tracking_ref, upstream } = &target {
+    if let Target::Remote { id, tracking_ref, follows } = &target {
         let made = (|| -> Result<()> {
             super::failpoint("switch:branch-ref")
                 .map_err(|e| git_error(format!("fatal: cannot create a ref: {e}"), 128))?;
@@ -1136,8 +1078,8 @@ pub fn switch_branch_with_progress(
             made_branch = true;
             super::failpoint("switch:upstream")
                 .map_err(|e| git_error(format!("fatal: cannot write config: {e}"), 128))?;
-            if let Some((remote, merge)) = upstream {
-                written = Some(config_text::Written::upstream(&location.common_directory, OP, name, remote, merge)?);
+            if let Some(follows) = follows {
+                written = Some(config_text::Written::upstream(&location.common_directory, OP, name, follows)?);
             }
             Ok(())
         })();
@@ -1198,7 +1140,7 @@ pub fn switch_branch_with_progress(
             let error = if stopped.changed {
                 halfway(stopped.cause)
             } else {
-                git_error(format!("fatal: {}; nothing was changed", stopped.cause), 128)
+                git_error(format!("fatal: {}; no file was changed", stopped.cause), 128)
             };
             return Err(config_text::with_left(stop(&mut hooks, error), &left));
         }
@@ -1465,7 +1407,10 @@ impl KeptLog {
         }
         // beside the kept one, which stays until the whole text is in place
         let whole = self.path.with_extension("whole");
-        std::fs::write(&whole, [&self.text, &there[first..]].concat()).map_err(unwritten)?;
+        crate::written::write(&whole, [&self.text, &there[first..]].concat()).map_err(|error| {
+            let _ = std::fs::remove_file(&whole);
+            unwritten(error)
+        })?;
         super::index_txn::rename_with_retry(&whole, target, std::time::Duration::from_millis(300))
             .map_err(|error| super::fatal(&error))?;
         gone(&self.path).map(|()| None)

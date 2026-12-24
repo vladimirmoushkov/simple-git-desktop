@@ -58,12 +58,23 @@ impl std::fmt::Display for NeedsSignIn {
 
 impl std::error::Error for NeedsSignIn {}
 
+/// What a passphrase is asked for. One given for the one is never used for the other.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SshPurpose {
+    /// To connect to a server. The passphrase is kept in memory until the app closes.
+    #[default]
+    Connect,
+    /// To sign a commit or a tag. The passphrase is kept until the operation ends ([`crate::SigningPassphrases`]).
+    Sign,
+}
+
 /// The private key is protected by a passphrase the app does not have (or the one it has is wrong).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NeedsPassphrase {
     pub key_path: PathBuf,
     /// True when a passphrase was given and the key still did not open.
     pub rejected: bool,
+    pub purpose: SshPurpose,
 }
 
 impl std::fmt::Display for NeedsPassphrase {
@@ -88,7 +99,8 @@ pub struct UnknownHostKey {
     pub key_type: String,
     /// "SHA256:" and the unpadded base64 of the key's SHA-256, as OpenSSH shows it.
     pub fingerprint: String,
-    /// The key as it is written in a known_hosts line (the wire format).
+    /// The key as it is written in a known_hosts line (the wire format). Empty: the person's own ssh program asks, and
+    /// writes the key itself once [`crate::Git::trust_host_key`] lets the app say yes to exactly this question.
     pub key: Vec<u8>,
     /// The key types known_hosts already holds for this host (the server offers another one), if any.
     pub known_key_types: Vec<String>,
@@ -121,6 +133,51 @@ impl std::fmt::Display for UnknownHostKey {
 }
 
 impl std::error::Error for UnknownHostKey {}
+
+/// What the person's own ssh program asks, besides an unknown host key and a passphrase.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshQuestionKind {
+    /// The password of `user` on `host`, as ssh names them (a jump server is not the host of the address).
+    Password { user: String, host: String },
+    /// Anything else: a code, a PIN, a question the server words itself.
+    Other,
+}
+
+/// The person's own ssh program asked something the app has no answer to. The program was ended and nothing was sent. The
+/// answer goes to [`crate::Git::answer_ssh_question_with`], then the operation can be tried again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshQuestion {
+    /// The server the person's address names. The answer is for a connection to it only. Empty: nobody connects, a commit
+    /// is signed.
+    pub host: String,
+    pub port: u16,
+    pub kind: SshQuestionKind,
+    /// The program's words to show: no control characters, cut at a sensible length. A server can have worded them.
+    pub text: String,
+    /// The words as they were asked: the answer is for them only.
+    pub(crate) asked: String,
+    /// It was answered, and asked again.
+    pub rejected: bool,
+}
+
+impl std::fmt::Display for SshQuestion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let server = host_label(&self.host, self.port);
+        match &self.kind {
+            SshQuestionKind::Other if self.host.is_empty() => {
+                write!(f, "Your SSH program asks a question to sign: {}", self.text)
+            }
+            SshQuestionKind::Password { user, host } => {
+                write!(f, "Your SSH program asks for the password of {user}@{host} to connect to {server}.")
+            }
+            SshQuestionKind::Other => {
+                write!(f, "Your SSH program asks a question to connect to {server}: {}", self.text)
+            }
+        }
+    }
+}
+
+impl std::error::Error for SshQuestion {}
 
 /// The server's SSH host key differs from the one in known_hosts, or is marked `@revoked` there. The connection is
 /// refused and nothing is sent; the app never replaces a known key by itself.
@@ -234,6 +291,56 @@ impl std::fmt::Display for TimedOut {
 
 impl std::error::Error for TimedOut {}
 
+/// Why it is not known whether a push arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushEnd {
+    /// The person cancelled it.
+    Cancelled,
+    /// The server (host, port) stopped answering.
+    TimedOut(String, u16),
+    /// Anything else: what went wrong.
+    Interrupted(String),
+}
+
+/// A push that ended after the first part of its pack was sent and before the remote said how it went. The remote may have
+/// done what was asked, so this is neither [`TimedOut`] nor a cancelled operation, which both mean that nothing was changed.
+///
+/// The first line is all a status row shows; what follows the empty line is for the details.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushUnsure {
+    pub end: PushEnd,
+    /// The remote's address (no credentials) and the reference the push was for.
+    pub url: String,
+    pub destination: String,
+}
+
+impl std::fmt::Display for PushUnsure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (url, destination) = (&self.url, &self.destination);
+        match &self.end {
+            PushEnd::Cancelled => write!(f, "Push stopped; it may have reached the remote. Fetch to check.")?,
+            PushEnd::TimedOut(host, port) => {
+                write!(f, "{host}:{port} stopped answering; the push may have arrived. Fetch to check.")?;
+            }
+            PushEnd::Interrupted(reason) => {
+                let first = reason.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("no reason given");
+                write!(f, "Push interrupted; it may have arrived. Fetch to check. ({})", first.trim_end_matches('.'))?;
+            }
+        }
+        write!(
+            f,
+            "\n\nThe push may or may not have reached the remote: a part of it was sent, and the remote's answer did not \
+             arrive. Fetch to see where {destination} is now."
+        )?;
+        if let PushEnd::Interrupted(reason) = &self.end {
+            write!(f, "\n{}", reason.trim())?;
+        }
+        write!(f, "\nerror: failed to push some refs to '{url}'")
+    }
+}
+
+impl std::error::Error for PushUnsure {}
+
 /// The server answered with a redirect to another server (another host or port, or a downgrade from https). The
 /// engine never follows it: the saved sign-in, the Windows account and any trusted certificate belong to the server the
 /// person chose. Nothing was sent to the new address.
@@ -288,6 +395,11 @@ pub fn needs_sign_in(error: &anyhow::Error) -> Option<&NeedsSignIn> {
     find(error)
 }
 
+/// The [`PushUnsure`] inside `error`, if that is what it is.
+pub fn push_unsure(error: &anyhow::Error) -> Option<&PushUnsure> {
+    find(error)
+}
+
 /// The [`NeedsPassphrase`] inside `error`, if that is what it is.
 pub fn needs_passphrase(error: &anyhow::Error) -> Option<&NeedsPassphrase> {
     find(error)
@@ -295,6 +407,11 @@ pub fn needs_passphrase(error: &anyhow::Error) -> Option<&NeedsPassphrase> {
 
 /// The [`UnknownHostKey`] inside `error`, if that is what it is.
 pub fn unknown_host_key(error: &anyhow::Error) -> Option<&UnknownHostKey> {
+    find(error)
+}
+
+/// The [`SshQuestion`] inside `error`, if that is what it is.
+pub fn ssh_question(error: &anyhow::Error) -> Option<&SshQuestion> {
     find(error)
 }
 

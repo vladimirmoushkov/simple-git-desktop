@@ -3,7 +3,7 @@
 //! sign-in saved it before. Each case runs the operation as the sign-in flow does (the typed sign-in is a session
 //! credential), then asks for the save the way the flow does when the operation failed (`operation_succeeded` false).
 //! Same rules as `native_g2.rs`: gated by `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`, a fake store that is only memory.
-#![cfg(any(windows, target_os = "linux"))]
+#![cfg(any(windows, target_os = "linux", target_os = "macos"))]
 
 #[path = "native_transport/harness.rs"]
 mod harness;
@@ -48,7 +48,7 @@ impl CredentialStore for Memory {
 
 fn engine(store: &Arc<Memory>) -> Git {
     init();
-    let git = Git::native(harness::engine_variables());
+    let git = harness::git(harness::engine_variables());
     git.set_credential_store(store.clone());
     git
 }

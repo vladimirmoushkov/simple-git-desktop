@@ -673,7 +673,10 @@ static int winhttp_stream_connect(winhttp_stream *s)
 				WINHTTP_ADDREQ_FLAG_ADD |
 				(is_first_of_its_name(&t->owner->connect_opts.custom_headers, i) ?
 					WINHTTP_ADDREQ_FLAG_REPLACE : 0))) {
-				git_error_set(GIT_ERROR_OS, "failed to add a header to the request");
+				/* Simple Git Desktop: which one, and Windows' code; never what is in it */
+				DWORD code = GetLastError();
+				git_error_set(GIT_ERROR_OS, "failed to add header %u of http.extraHeader (Windows error %lu)",
+					(unsigned int)i + 1, code);
 				git__free(custom_header_wide);
 				/* Simple Git Desktop: it holds the header's length (see the proxy above) */
 				error = -1;

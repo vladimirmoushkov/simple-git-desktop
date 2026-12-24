@@ -41,6 +41,13 @@ const PATH: &str = "libs/one";
 /// (without Git's maintenance in the background, whose lock file would be in one listing of the files and not in the next)
 const SETTINGS: &str = "[protocol \"file\"]\n\tallow = always\n[maintenance]\n\tauto = false\n";
 
+/// Written once: a write empties the file first, and a Git of another test that reads it then would tidy its repository
+/// in the background.
+fn settings() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| std::fs::write(&environment().global, SETTINGS).unwrap());
+}
+
 fn copy(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
@@ -55,7 +62,7 @@ fn copy(from: &Path, to: &Path) {
 }
 
 fn twins(name: &str, before: impl Fn(&Path)) -> Twins {
-    std::fs::write(&environment().global, SETTINGS).unwrap();
+    settings();
     let sb = Sandbox::new(name);
     let (inner, one, seed) = (sb.path("inner"), sb.path("one"), sb.path("seed"));
     repository(&inner);
@@ -335,6 +342,117 @@ fn a_submodule_that_was_just_added_is_refused_whole() {
     refused(&t.ours, "just added", "it was just added", || remove(&native(), &t.ours, "fresh"));
 }
 
+/// Git was told not to look at these files (assume-unchanged, skip-worktree), so its status is silent about an edit in
+/// them, and `git submodule deinit`, `git rm` and `git worktree remove` delete it. Here it counts: the number that the person
+/// confirms is true.
+#[test]
+fn an_edit_that_git_was_told_not_to_look_at_counts_as_lost() {
+    for flag in ["--assume-unchanged", "--skip-worktree"] {
+        let t = twins(&format!("sub_remove{}", flag.replace('-', "_")), |d| {
+            let sub = d.join(PATH);
+            for (name, text) in
+                [("same.txt", "one\n"), ("touched.txt", "t\n"), ("gone.txt", "g\n"), ("crlf.txt", "a\nb\n")]
+            {
+                write(&sub, name, text);
+            }
+            write(&sub, ".gitattributes", "crlf.txt text eol=crlf\n");
+            git_ok(&sub, &["add", "-A"]);
+            git_dated_ok(&sub, T0 + 10, &["commit", "-q", "-m", "more"]);
+            std::fs::remove_file(sub.join("crlf.txt")).unwrap();
+            git_ok(&sub, &["checkout", "-q", "--", "crlf.txt"]);
+            git_ok(d, &["add", PATH]);
+            git_dated_ok(d, T0 + 11, &["commit", "-q", "-m", "more"]);
+        });
+        let (engine, at, sub) = (native(), location(&t.ours), t.ours.join(PATH));
+        let count = || engine.count_lost_with_submodule(&at, PATH).unwrap();
+        assert_eq!(count(), 0, "{flag}: the premise");
+        for d in [&t.git, &t.ours] {
+            let sub = d.join(PATH);
+            let files = ["update-index", flag, "o.txt", "same.txt", "touched.txt", "gone.txt", "crlf.txt"];
+            git_ok(&sub, &files);
+            git_ok(&sub.join("deep/inner"), &["update-index", flag, "i.txt"]);
+        }
+        // unchanged ones do not count, whatever their times and line ends say, and no file is lost with one that is gone
+        write(&sub, "touched.txt", "t\n");
+        write(&sub, "crlf.txt", "a\r\nb\r\n");
+        std::fs::remove_file(sub.join("gone.txt")).unwrap();
+        assert_eq!(count(), 0, "{flag}: nothing is edited");
+        for d in [&t.git, &t.ours] {
+            write(&d.join(PATH), "o.txt", "edited, longer\n");
+            write(&d.join(PATH), "same.txt", "two\n");
+            write(&d.join(PATH).join("deep/inner"), "i.txt", "edited\n");
+            assert_eq!(git_ok(&d.join(PATH), &["status", "--porcelain"]), "", "{flag}: Git does not see it");
+        }
+        assert_eq!(count(), 3, "{flag}: two of its own and one of the submodule inside");
+        // staged and edited once more: one file
+        git_ok(&sub, &["update-index", &flag.replacen("--", "--no-", 1), "o.txt"]);
+        git_ok(&sub, &["add", "o.txt"]);
+        git_ok(&sub, &["update-index", flag, "o.txt"]);
+        assert_eq!(count(), 3, "{flag}: a staged one is counted once");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(sub.join("touched.txt"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(count(), 4, "{flag}: the executable bit");
+            std::fs::set_permissions(sub.join("touched.txt"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let word = "3 files would be lost, not 0";
+        refused(&t.ours, flag, word, || engine.remove_submodule(&at, PATH, 0));
+        engine.remove_submodule(&at, PATH, 3).unwrap();
+        assert!(!sub.exists());
+        // Git lets them go without a word
+        git_ok(&t.git, &["rm", "-q", PATH]);
+        assert!(
+            !t.git.join(PATH).exists(),
+            "{flag}: Git has become careful, too: the note in ARCHITECTURE is out of date"
+        );
+    }
+}
+
+/// The same for files that a sparse checkout left out and that are there again, and for a submodule in the submodule that
+/// has the flag.
+#[test]
+fn what_is_there_beside_a_sparse_checkout_is_counted_by_its_content() {
+    let t = twins("sub_remove_flag_sparse", |_| {});
+    let (engine, at, sub) = (native(), location(&t.ours), t.ours.join(PATH));
+    let count = || engine.count_lost_with_submodule(&at, PATH).unwrap();
+    git_ok(&sub, &["update-index", "--skip-worktree", "deep/inner"]);
+    write(&sub.join("deep/inner"), "i.txt", "edited\n");
+    assert_eq!(count(), 1, "in a submodule with the flag");
+    write(&sub.join("deep/inner"), "i.txt", "inner\n");
+    assert_eq!(count(), 0);
+    // (Git leaves a file in place while the index has other times for it)
+    git_ok(&sub, &["update-index", "--refresh"]);
+    git_ok(&sub, &["sparse-checkout", "set", "--no-cone", "/.gitignore", "/.gitmodules", "/deep/"]);
+    assert!(!sub.join("o.txt").exists(), "the premise");
+    assert_eq!(count(), 0, "it is not there");
+    write(&sub, "o.txt", "one\n");
+    assert_eq!(count(), 0, "it is there as it was");
+    write(&sub, "o.txt", "two\n");
+    assert_eq!(count(), 1);
+}
+
+/// Adding and removing do not know the sparse rules yet: refused by name, with every byte as it was. `git sparse-checkout
+/// set` puts the setting into the worktree's own file. After `disable` both work, with `core.sparseCheckoutCone` still on too.
+#[test]
+fn in_a_sparse_checkout_adding_and_removing_are_refused() {
+    let t = twins("sub_remove_sparse", |_| {});
+    let inner = address(&t.sb.path("inner"));
+    let add = |path: &str| {
+        let git = native();
+        git.add_submodule(&location(&t.ours), &inner, path, None, None, &sgd_core::Cancel::new())
+    };
+    git_ok(&t.ours, &["sparse-checkout", "set", "--cone", "libs"]);
+    refused(&t.ours, "removing", "core.sparseCheckout", || native().remove_submodule(&location(&t.ours), PATH, 100));
+    refused(&t.ours, "adding inside", "core.sparseCheckout", || add("libs/fresh"));
+    refused(&t.ours, "adding outside", "core.sparseCheckout", || add("fresh"));
+
+    git_ok(&t.ours, &["sparse-checkout", "disable"]);
+    git_ok(&t.ours, &["config", "--worktree", "core.sparseCheckoutCone", "true"]);
+    remove(&native(), &t.ours, PATH).expect("removed");
+    add("fresh").expect("added");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_link_on_the_way_is_not_followed() {
@@ -427,7 +545,7 @@ fn a_git_folder_on_another_volume_changes_nothing_about_the_removal() {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    std::fs::write(&environment().global, SETTINGS).unwrap();
+    settings();
     let sb = Sandbox::new("sub_remove_volume");
     let place = std::env::var_os("SGD_OTHER_VOLUME").map(PathBuf::from);
     let place = place.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
@@ -519,4 +637,223 @@ fn a_git_folder_on_another_volume_changes_nothing_about_the_removal() {
     assert_eq!(git_ok(&work, &["ls-files", "--stage"]), staged);
     std::fs::remove_dir_all(&left[0]).unwrap();
     assert_lines(&state(&work, &git_dir), &right, "after the folder that was left is deleted");
+}
+
+/// The digest of "hello\n", and the pointer to it.
+const HELLO: &str = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03";
+
+fn hello_pointer() -> String {
+    format!("version https://git-lfs.github.com/spec/v1\noid sha256:{HELLO}\nsize 6\n")
+}
+
+/// A Git LFS file that nobody changed, whose content is in no store: Git and git-lfs call it clean, and it goes with the
+/// folder. It counts as lost. One that the submodule's repository has, or that is only its pointer, does not.
+#[test]
+fn the_only_copy_of_a_git_lfs_content_counts_as_lost() {
+    let t = twins("sub_remove_lfs", |_| {});
+    let (engine, at, sub) = (native(), location(&t.ours), t.ours.join(PATH));
+    let inner = sub.join("deep/inner");
+    let clean = format!("filter.lfs.clean=printf '{}'", hello_pointer().replace('\n', "\\n"));
+    for folder in [&inner, &sub] {
+        write(folder, ".gitattributes", "*.bin filter=lfs -text\n");
+        write(folder, "a.bin", &hello_pointer());
+        write(folder, "pointer.bin", &hello_pointer());
+        git_ok(folder, &["add", "."]);
+        git_dated_ok(folder, T0 + 10, &["commit", "-q", "-m", "large"]);
+        write(folder, "a.bin", "hello\n");
+        // (as git-lfs leaves the index: the entry has the size of the content)
+        git_ok(folder, &["-c", &clean, "add", "a.bin"]);
+    }
+    git_ok(&t.ours, &["add", "."]);
+    git_dated_ok(&t.ours, T0 + 11, &["commit", "-q", "-m", "large"]);
+    for folder in [&inner, &sub] {
+        git_ok(folder, &["config", "filter.lfs.clean", "git-lfs clean -- %f"]);
+        let changes = engine.status(&location(folder)).unwrap().changes;
+        assert!(changes.is_empty(), "the premise: nothing is changed: {changes:?}");
+    }
+    let count = || engine.count_lost_with_submodule(&at, PATH).unwrap();
+    assert_eq!(count(), 2, "the submodule's own and the one inside");
+    refused(&t.ours, "not confirmed", "2 files would be lost, not 0", || engine.remove_submodule(&at, PATH, 0));
+    let object = |folder: &Path| {
+        let git_dir = PathBuf::from(git_ok(folder, &["rev-parse", "--absolute-git-dir"]).trim());
+        git_dir.join("lfs/objects").join(&HELLO[..2]).join(&HELLO[2..4]).join(HELLO)
+    };
+    // the same size, another content: that is none
+    let own = object(&sub);
+    std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+    std::fs::write(&own, "hullo\n").unwrap();
+    assert_eq!(count(), 2);
+    std::fs::write(&own, "hello\n").unwrap();
+    assert_eq!(count(), 1);
+    // a changed one is counted once
+    write(&inner, "a.bin", "hallo\n");
+    assert_eq!(count(), 1);
+    write(&inner, "a.bin", "hello\n");
+    // another store, which is not looked into: it cannot be told
+    git_ok(&sub, &["config", "lfs.storage", "elsewhere"]);
+    let error = format!("{:#}", engine.count_lost_with_submodule(&at, PATH).expect_err("not known"));
+    assert!(error.contains("lfs.storage") && error.contains("a.bin"), "{error}");
+    refused(&t.ours, "another store", "lfs.storage", || engine.remove_submodule(&at, PATH, 100));
+    git_ok(&sub, &["config", "--unset", "lfs.storage"]);
+    engine.remove_submodule(&at, PATH, 1).unwrap();
+    assert!(!sub.exists());
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), "hello\n");
+}
+
+/// The rule that made the pointers can be gone while the files are still what it wrote: Git calls them unchanged, as it
+/// compares their stat only. They count all the same, wherever they stand among many files.
+#[test]
+fn an_only_copy_counts_without_its_rule_and_among_many_files() {
+    let t = twins("sub_remove_lfs_many", |_| {});
+    let sub = t.ours.join(PATH);
+    for file in 0..2_100 {
+        write(&sub, &format!("many/{file:04}.txt"), &format!("{file}\n"));
+    }
+    let clean = format!("filter.lfs.clean=printf '{}'", hello_pointer().replace('\n', "\\n"));
+    write(&sub, ".gitattributes", "*.bin filter=lfs -text\n");
+    for name in ["a.bin", "many/1050.bin", "z.bin"] {
+        write(&sub, name, "hello\n");
+        // (older than the index: Git would read it again otherwise)
+        let file = std::fs::File::options().write(true).open(sub.join(name)).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(T0 as u64)).unwrap();
+    }
+    git_ok(&sub, &["-c", &clean, "add", "."]);
+    git_dated_ok(&sub, T0 + 10, &["commit", "-q", "-m", "large"]);
+    git_ok(&sub, &["rm", "-q", ".gitattributes"]);
+    git_dated_ok(&sub, T0 + 11, &["commit", "-q", "-m", "no rule"]);
+    assert_eq!(git_ok(&sub, &["show", ":z.bin"]), hello_pointer(), "the premise");
+    assert_eq!(git_ok(&sub, &["status", "--porcelain"]), "", "the premise: Git calls them unchanged");
+    let lost = native().lost_with_submodule(&location(&t.ours), PATH).unwrap();
+    assert_eq!((lost.changed, lost.large), (0, ["a.bin", "many/1050.bin", "z.bin"].map(String::from).to_vec()));
+}
+
+/// The size in a pointer is that of the object, which an extension of git-lfs (or a person who writes a pointer by hand)
+/// makes another one than the file's. The file counts all the same, unless the store has the object whole. A file that is
+/// the pointer does not, also with other line ends.
+#[test]
+fn an_only_copy_counts_whatever_size_its_pointer_names() {
+    let t = twins("sub_remove_lfs_extension", |_| {});
+    let (engine, at, sub) = (native(), location(&t.ours), t.ours.join(PATH));
+    let object = b"what the extension made of it";
+    // (the digest of `object`)
+    let oid = "6a15fb2a2c52f47ab6e830f3661816e2102796a8829b6bb1f580ce7ff197b64b";
+    let extension = format!("version https://git-lfs.github.com/spec/v1\next-0-zip sha256:{HELLO}\n");
+    let extended = format!("{extension}oid sha256:{oid}\nsize {}\n", object.len());
+    let wrong = hello_pointer().replace("size 6", "size 7");
+    write(&sub, ".gitattributes", "*.bin filter=lfs -text\n*.crlf text eol=crlf\n");
+    for (name, content, pointer) in
+        [("extended.bin", "hello\n", &extended), ("wrong.bin", "hello\n", &wrong), ("p.crlf", "", &extended)]
+    {
+        let content = if content.is_empty() { pointer.replace('\n', "\r\n") } else { content.to_string() };
+        write(&sub, name, &content);
+        // (older than the index: Git would read it again otherwise)
+        let file = std::fs::File::options().write(true).open(sub.join(name)).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(T0 as u64)).unwrap();
+        let clean = format!("filter.lfs.clean=printf '{}'", pointer.replace('\n', "\\n"));
+        git_ok(&sub, &["-c", &clean, "add", ".gitattributes", name]);
+        assert_eq!(git_ok(&sub, &["show", &format!(":{name}")]), *pointer, "the premise");
+    }
+    git_dated_ok(&sub, T0 + 10, &["commit", "-q", "-m", "large"]);
+    git_ok(&sub, &["rm", "-q", ".gitattributes"]);
+    git_dated_ok(&sub, T0 + 11, &["commit", "-q", "-m", "no rule"]);
+    assert_eq!(git_ok(&sub, &["status", "--porcelain"]), "", "the premise: Git calls them unchanged");
+    let lost = || engine.lost_with_submodule(&at, PATH).unwrap().large;
+    assert_eq!(lost(), ["extended.bin", "wrong.bin"]);
+    refused(&t.ours, "not confirmed", "would be lost", || engine.remove_submodule(&at, PATH, 0));
+    let git_dir = PathBuf::from(git_ok(&sub, &["rev-parse", "--absolute-git-dir"]).trim());
+    let stored = git_dir.join("lfs/objects").join(&oid[..2]).join(&oid[2..4]).join(oid);
+    std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+    std::fs::write(&stored, &object[1..]).unwrap();
+    assert_eq!(lost(), ["extended.bin", "wrong.bin"], "an object that is cut off is none");
+    std::fs::write(&stored, object).unwrap();
+    assert_eq!(lost(), ["wrong.bin"]);
+}
+
+/// An LFS file with an extension cannot be compared here, and Git was told not to look at it: it is named, and counts once.
+#[test]
+fn a_file_that_is_named_as_lost_is_not_counted_as_unread_too() {
+    for flag in ["--assume-unchanged", "--skip-worktree"] {
+        let t = twins(&format!("sub_remove_lfs_once{}", flag.replace('-', "_")), |_| {});
+        let sub = t.ours.join(PATH);
+        let pointer = hello_pointer().replace("oid", &format!("ext-0-zip sha256:{}\noid", "1".repeat(64)));
+        let clean = format!("filter.lfs.clean=printf '{}'", pointer.replace('\n', "\\n"));
+        write(&sub, ".gitattributes", "*.bin filter=lfs -text\n");
+        write(&sub, "a.bin", "hello\n");
+        git_ok(&sub, &["-c", &clean, "add", "."]);
+        git_dated_ok(&sub, T0 + 10, &["commit", "-q", "-m", "large"]);
+        git_ok(&sub, &["config", "filter.lfs.clean", "git-lfs clean -- %f"]);
+        git_ok(&sub, &["config", "lfs.extension.zip.clean", "gzip -nc"]);
+        git_ok(&sub, &["config", "lfs.extension.zip.smudge", "gzip -dc"]);
+        git_ok(&sub, &["config", "lfs.extension.zip.priority", "0"]);
+        git_ok(&sub, &["update-index", flag, "a.bin"]);
+        let lost = || native().lost_with_submodule(&location(&t.ours), PATH).unwrap();
+        assert_eq!((lost().changed, lost().large), (0, vec!["a.bin".to_string()]), "{flag}");
+        write(&sub, "a.bin", "edited, longer\n");
+        assert_eq!(lost().count(), 1, "{flag}: edited");
+    }
+}
+
+/// An object of the store that is a link into the folder goes with the folder, and so does one of a store whose folder is
+/// such a link: the content counts. In a submodule inside it is the outer folder that goes. A link to another place is a
+/// store like any other.
+#[cfg(unix)]
+#[test]
+fn a_store_that_leads_into_the_folder_has_nothing() {
+    use std::os::unix::fs::symlink;
+    let t = twins("sub_remove_lfs_links", |_| {});
+    let sub = t.ours.join(PATH);
+    let inner = sub.join("deep/inner");
+    let clean = format!("filter.lfs.clean=printf '{}'", hello_pointer().replace('\n', "\\n"));
+    write(&inner, ".gitattributes", "*.bin filter=lfs -text\n");
+    write(&inner, "a.bin", "hello\n");
+    git_ok(&inner, &["-c", &clean, "add", "."]);
+    git_dated_ok(&inner, T0 + 10, &["commit", "-q", "-m", "large"]);
+    git_ok(&inner, &["config", "filter.lfs.clean", "git-lfs clean -- %f"]);
+    let git_dir = PathBuf::from(git_ok(&inner, &["rev-parse", "--absolute-git-dir"]).trim());
+    let store = git_dir.join("lfs/objects");
+    let name = format!("{}/{}/{HELLO}", &HELLO[..2], &HELLO[2..4]);
+    let lost = || native().lost_with_submodule(&location(&t.ours), PATH).unwrap().large;
+    let named = ["deep/inner/a.bin"];
+    assert_eq!(lost(), named, "no object");
+    let object = store.join(&name);
+    std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+    // (`kept.log`: ignored, so that it does not count itself)
+    write(&sub, "kept.log", "hello\n");
+    for goes in [inner.join("a.bin"), sub.join("kept.log")] {
+        symlink(&goes, &object).unwrap();
+        assert_eq!(lost(), named, "a linked object");
+        std::fs::remove_file(&object).unwrap();
+    }
+    std::fs::remove_dir_all(&store).unwrap();
+    let (inside, away) = (sub.join("store.log"), t.sb.path("store"));
+    for place in [&inside, &away] {
+        write(place, &name, "hello\n");
+        symlink(place, &store).unwrap();
+        if place == &inside {
+            assert_eq!(lost(), named, "a linked store");
+        } else {
+            assert_eq!(lost(), [""; 0], "a store at another place");
+        }
+        std::fs::remove_file(&store).unwrap();
+    }
+}
+
+/// The question names them.
+#[test]
+fn what_is_lost_is_named() {
+    let t = twins("sub_remove_lfs_named", |_| {});
+    let inner = t.ours.join(PATH).join("deep/inner");
+    write(&inner, ".gitattributes", "*.bin filter=lfs -text\n");
+    write(&inner, "a.bin", &hello_pointer());
+    git_ok(&inner, &["add", "."]);
+    git_dated_ok(&inner, T0 + 10, &["commit", "-q", "-m", "large"]);
+    write(&inner, "a.bin", "hello\n");
+    let clean = format!("filter.lfs.clean=printf '{}'", hello_pointer().replace('\n', "\\n"));
+    git_ok(&inner, &["-c", &clean, "add", "a.bin"]);
+    git_ok(&inner, &["config", "filter.lfs.clean", "git-lfs clean -- %f"]);
+    write(&inner, "i.txt", "edited\n");
+    let lost = native().lost_with_submodule(&location(&t.ours), PATH).unwrap();
+    assert_eq!(lost.large, ["deep/inner/a.bin"]);
+    // (`i.txt`, and the submodule that is at another commit)
+    assert_eq!((lost.changed, lost.count()), (2, 3));
 }

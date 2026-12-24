@@ -78,60 +78,18 @@ fn ntfs_same(name: &str, word: &str) -> bool {
     rest.chars().all(|c| c == '.' || c == ' ')
 }
 
-/// Git's `is_ntfs_dot_generic`, as written: `name` (the last part of a path) is `.<word>` followed by nothing but dots
-/// and spaces (or a `:` stream), or the short name `<first six letters of the word>~1` to `~4` followed likewise, or
-/// the fall-back short name NTFS makes when those are taken: a prefix of `fallback` (at most six characters, lower
-/// case), then `~` and digits, eight characters in all.
-fn ntfs_dot_generic(name: &str, word: &str, fallback: &str) -> bool {
-    let (name, word, fallback) = (name.as_bytes(), word.as_bytes(), fallback.as_bytes());
-    // after the name's own characters: only spaces and dots may follow, up to the end or a `:`
-    let tail = |mut at: usize| loop {
-        match name.get(at) {
-            None | Some(b':') => return true,
-            Some(b' ') | Some(b'.') => at += 1,
-            Some(_) => return false,
-        }
-    };
-    if name.first() == Some(&b'.') && name.len() > word.len() && name[1..=word.len()].eq_ignore_ascii_case(word) {
-        return tail(word.len() + 1);
-    }
-    if name.len() >= 8
-        && name[..6].eq_ignore_ascii_case(&word[..6])
-        && name[6] == b'~'
-        && (b'1'..=b'4').contains(&name[7])
-    {
-        return tail(8);
-    }
-    let (mut at, mut saw_tilde) = (0usize, false);
-    while at < 8 {
-        let Some(&c) = name.get(at) else { return false };
-        if saw_tilde {
-            if !c.is_ascii_digit() {
-                return false;
-            }
-        } else if c == b'~' {
-            at += 1;
-            match name.get(at) {
-                Some(d) if (b'1'..=b'9').contains(d) => saw_tilde = true,
-                _ => return false,
-            }
-        } else if at >= 6 || c & 0x80 != 0 || c.to_ascii_lowercase() != fallback[at] {
-            return false;
-        }
-        at += 1;
-    }
-    tail(at)
-}
-
 /// `name` is the 8.3 short name `<prefix>~<digit>` (what NTFS may answer to for a long name starting with it).
 fn ntfs_short(name: &str, prefix: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     let Some(rest) = lower.strip_prefix(prefix).and_then(|r| r.strip_prefix('~')) else { return false };
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    let after = &rest[digits.len()..];
-    !digits.is_empty()
-        && !digits.starts_with('0')
-        && (after.starts_with(':') || after.chars().all(|c| c == '.' || c == ' '))
+    !digits.is_empty() && !digits.starts_with('0') && ntfs_same(rest, &digits)
+}
+
+/// Whether `part` is Git's own folder on any system, whatever a repository's settings say.
+pub(crate) fn is_dot_git_anywhere(part: &str) -> bool {
+    let squeezed: String = part.chars().filter(|c| !hfs_ignorable(*c)).collect();
+    ntfs_same(&squeezed, ".git") || ntfs_same(&squeezed, "git~1")
 }
 
 fn is_dot_git(part: &str, protect: Protect) -> bool {
@@ -158,8 +116,8 @@ fn is_dot_gitmodules(part: &str, protect: Protect) -> bool {
         && (ntfs_same(part, ".gitmodules")
             || ntfs_short(part, "gitmod")
             || ntfs_short(part, "gi7eba")
-            // Git's own test, whole: this also names `gi7eb~12`, `gi7e~123` and `g~123456`
-            || ntfs_dot_generic(part, "gitmodules", "gi7eba"))
+            // (every short name NTFS may make of it: libgit2 knows them)
+            || git2::is_gitmodules_on_ntfs(part.as_bytes()))
     {
         return true;
     }
@@ -182,11 +140,20 @@ fn windows_cannot_hold(part: &str) -> Option<&'static str> {
     }
     // the device name is what comes before the first dot, without the spaces that end it ("aux .txt")
     let stem = part.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_lowercase();
+    // (Microsoft's "Naming Files, Paths, and Namespaces" counts three digits outside ASCII too)
+    let is_number = |rest: &str| {
+        let mut chars = rest.chars();
+        matches!((chars.next(), chars.next()), (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None))
+    };
     let reserved = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul" | "conin$" | "conout$")
-        || (stem.len() == 4
-            && (stem.starts_with("com") || stem.starts_with("lpt"))
-            && stem.as_bytes()[3].is_ascii_digit());
+        || stem.strip_prefix("com").or_else(|| stem.strip_prefix("lpt")).is_some_and(is_number);
     reserved.then_some("a reserved device name")
+}
+
+/// Whether `system` cannot hold a part of `path` as a file or folder of that name. The one answer for every name that comes
+/// from a server: files, references, and the folders of submodules.
+pub(crate) fn cannot_be_held(path: &str, system: System) -> bool {
+    system == System::Windows && path.split('/').any(|part| windows_cannot_hold(part).is_some())
 }
 
 /// Why `path` (a tree entry of `mode`) may not be written on `system` with its default settings; `None` when it may.
@@ -349,7 +316,7 @@ mod tests {
 
     #[test]
     fn the_fall_back_short_names_of_dot_gitmodules_are_refused_as_git_does() {
-        // Git's `is_ntfs_dot_generic` with the prefix `gi7eba`: a prefix of it, `~`, digits, eight characters in all
+        // the short names behind those: a prefix of `gi7eba`, `~`, digits, eight characters in all
         for bad in [
             "gi7eb~12",
             "gi7e~123",
@@ -374,13 +341,13 @@ mod tests {
                 "{fine:?} as a link is allowed"
             );
         }
-        // the port itself, with Git's own examples of what is not a name: the digit after `~` is 1 to 9, the prefix
-        // at most six characters
-        assert!(!ntfs_dot_generic("gi7eba~0", "gitmodules", "gi7eba"));
-        assert!(!ntfs_dot_generic("gi7ebax~1", "gitmodules", "gi7eba"));
-        assert!(ntfs_dot_generic("gi250a~1", "gitignore", "gi250a"));
-        assert!(ntfs_dot_generic("gi7d29~3", "gitattributes", "gi7d29"));
-        assert!(!ntfs_dot_generic("gitigno~1", "gitignore", "gi250a"));
+        // libgit2's answers alone
+        assert!(git2::is_gitmodules_on_ntfs(b"gi7eba~9"));
+        // (a name inside a longer text: only its own bytes count)
+        assert!(git2::is_gitmodules_on_ntfs(&b"gi7eba~9x"[..8]));
+        for name in ["gi7eba~0", "gi7ebax~1", "gi250a~1", "gi7d29~3", "gitigno~1", ""] {
+            assert!(!git2::is_gitmodules_on_ntfs(name.as_bytes()), "{name:?}");
+        }
     }
 
     #[test]
@@ -446,10 +413,13 @@ mod tests {
             "d/nul/x",
         ] {
             assert!(refused(bad, System::Windows), "{bad:?}");
+            assert!(cannot_be_held(bad, System::Windows), "{bad:?}");
+            assert!(!cannot_be_held(bad, System::Other), "{bad:?}");
             assert!(!refused(bad, System::Other) || bad.contains("\\"), "{bad:?} is a fine name elsewhere");
         }
         for fine in ["com", "com10", "auxx", "lpt", "console.txt"] {
             assert!(!refused(fine, System::Windows), "{fine:?}");
+            assert!(!cannot_be_held(fine, System::Windows), "{fine:?}");
         }
     }
 

@@ -388,3 +388,9 @@ fn the_first_checkout_holds_git_s_bytes_for_random_attributes_and_settings() {
     println!("RANDOM {clones} clone pairs, {} violations", violations.len());
     assert!(violations.is_empty(), "{} violations:\n{}", violations.len(), violations.join("\n"));
 }
+
+/// The same with SHA-256 names.
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
+}

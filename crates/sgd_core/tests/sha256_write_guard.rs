@@ -43,6 +43,7 @@ const NO_REPOSITORY: &[&str] = &[
     "sign_in_to_github",
     "forget_github_account",
     "set_network_timeouts",
+    "set_server_work_limit",
     "set_credential_store",
     "set_session_credential",
     "clear_session_credentials",
@@ -68,6 +69,11 @@ const NO_REPOSITORY: &[&str] = &[
     "set_speed_up",
     "is_missing_upstream",
     "stash_diff_request",
+    "answer_ssh_question_with",
+    "set_signing_passphrase",
+    "set_signing_question",
+    "set_ssh_question_helper",
+    "signing_passphrases",
 ];
 
 /// Starts a Git program, which the built-in engine has none of.
@@ -237,6 +243,21 @@ fn merging(scene: &Scene) {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
 }
 
+/// A merge of ours in `side` that died before `MERGE_HEAD` was there. Where the engine merges nothing, the start of a note.
+fn interrupted(scene: &Scene) {
+    let (git, side) = (common::native(dated()), &scene.fixture.side);
+    sgd_core::native_write::set_failpoint(Some(Box::new(|step| (step == "merge:index-saved").then_some(true))));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        git.merge_branch(&git.open(side).unwrap(), "side", &scene.id("side"), "main", None, &Cancel::new())
+    }));
+    sgd_core::native_write::set_failpoint(None);
+    let folder = run(side, &["rev-parse", "--absolute-git-dir"]);
+    let note = Path::new(folder.trim()).join("sgd-merging");
+    if !note.exists() {
+        std::fs::write(note, "sgd-merging 1\n").unwrap();
+    }
+}
+
 fn locked_side(scene: &Scene) {
     run(&scene.fixture.repo, &["worktree", "lock", &slashed(&scene.fixture.side)]);
 }
@@ -323,9 +344,23 @@ fn writes() -> Vec<Row> {
         row("undo_commit_with_placement", |git, on| {
             done(git.undo_commit_with_placement(&on.side, "side", &on.id("side")))
         }),
+        row("undo_commit_agreed", |git, on| done(git.undo_commit_agreed(&on.side, "side", &on.id("side"), None))),
         row("squash_commits", |git, on| {
             let commits = [on.id("side"), on.id("side~1")];
             git.squash_commits(&on.side, "side", &on.id("side"), &commits, "one commit", None)
+        }),
+        row("squash_commits_with", |git, on| {
+            let commits = [on.id("side"), on.id("side~1")];
+            git.squash_commits_with(
+                &on.side,
+                "side",
+                &on.id("side"),
+                &commits,
+                "one commit",
+                None,
+                None,
+                &Cancel::new(),
+            )
         }),
         row("cherry_pick", |git, on| {
             let commits = [on.id("feature/größe")];
@@ -352,6 +387,18 @@ fn writes() -> Vec<Row> {
             done(git.abort_cherry_pick_noticing(&on.stopped, None, &Cancel::new()))
         }),
         after(merging, "abort_merge", |git, on| done(git.abort_merge(&on.side, &[], None, &Cancel::new()))),
+        after(merging, "abort_merge_as_seen", |git, on| {
+            let seen = git.merge_to_abort(&on.side)?;
+            done(git.abort_merge_as_seen(&on.side, &seen, None, &Cancel::new()))
+        }),
+        after(interrupted, "finish_interrupted_merge", |git, on| {
+            let seen = git.interrupted_merge(&on.side)?.expect("no note");
+            git.finish_interrupted_merge(&on.side, &seen)
+        }),
+        after(interrupted, "forget_interrupted_merge", |git, on| {
+            let seen = git.interrupted_merge(&on.side)?.expect("no note");
+            git.forget_interrupted_merge(&on.side, &seen)
+        }),
         row("stash", |git, on| done(git.stash(&on.repo, Some("a stash"), true, &Cancel::new()))),
         row("apply_stash", |git, on| done(git.apply_stash(&on.side, &on.stash(0), false, &Cancel::new()))),
         row("drop_stash", |git, on| git.drop_stash(&on.repo, &on.stash(1), &Cancel::new())),
@@ -392,18 +439,18 @@ fn writes() -> Vec<Row> {
             git.save_remote(&on.repo, &remote, true)
         }),
         after(left_submodule, "initialize_submodules", |git, on| {
-            git.initialize_submodules(&on.repo, &on.library(), None, &Cancel::new())
+            done(git.initialize_submodules(&on.repo, &on.library(), None, &Cancel::new()))
         }),
         after(moved_submodule, "check_out_recorded_submodules", |git, on| {
-            git.check_out_recorded_submodules(&on.repo, &on.library(), None, &Cancel::new())
+            done(git.check_out_recorded_submodules(&on.repo, &on.library(), None, &Cancel::new()))
         }),
         after(Scene::with_submodule, "check_out_latest_submodule", |git, on| {
-            git.check_out_latest_submodule(&on.repo, "library", None, &Cancel::new())
+            done(git.check_out_latest_submodule(&on.repo, "library", None, &Cancel::new()))
         }),
         after(other_address, "sync_submodule_url", |git, on| git.sync_submodule_url(&on.repo, "library")),
         after(Scene::with_submodule, "add_submodule", |git, on| {
             let address = slashed(&on.fixture.sandbox.path(&["library"]));
-            git.add_submodule(&on.repo, &address, "second", None, None, &Cancel::new())
+            done(git.add_submodule(&on.repo, &address, "second", None, None, &Cancel::new()))
         }),
         after(Scene::with_submodule, "remove_submodule", |git, on| done(git.remove_submodule(&on.repo, "library", 0))),
         row("apply_speed_up", |git, on| done(git.apply_speed_up(&on.repo, &Cancel::new()))),
@@ -413,8 +460,51 @@ fn writes() -> Vec<Row> {
 }
 
 /// These work with SHA-256 names; that they do as Git does is shown in `native_sha256_writes`.
-const PROVEN_WITH_SHA256: &[&str] =
-    &["stage", "stage_cancellable", "unstage", "unstage_cancellable", "apply_lines", "commit", "commit_as_seen"];
+const PROVEN_WITH_SHA256: &[&str] = &[
+    "fetch",
+    "fetch_with_progress",
+    "fetch_noticing",
+    "pull",
+    "pull_with_progress",
+    "pull_noticing",
+    "push",
+    "push_with_progress",
+    "rewrite_remote",
+    "squash_commits",
+    "squash_commits_with",
+    "stage",
+    "stage_cancellable",
+    "unstage",
+    "unstage_cancellable",
+    "apply_lines",
+    "commit",
+    "commit_as_seen",
+    "undo_commit",
+    "undo_commit_agreed",
+    "undo_commit_with_placement",
+    "switch",
+    "switch_noticing",
+    "create_branch",
+    "delete_branch",
+    "stash",
+    "apply_stash",
+    "drop_stash",
+    "take_conflict_side",
+    "abort_merge",
+    "abort_merge_as_seen",
+    "merge_branch",
+    "merge_branch_noticing",
+    "finish_interrupted_merge",
+    "forget_interrupted_merge",
+    "cherry_pick",
+    "continue_cherry_pick",
+    "continue_cherry_pick_as_seen",
+    "skip_cherry_pick",
+    "skip_cherry_pick_as_seen",
+    "abort_cherry_pick",
+    "abort_cherry_pick_as_seen",
+    "abort_cherry_pick_noticing",
+];
 
 /// The built-in engine does not have these for any repository, so they cannot succeed with SHA-1.
 const NOT_IN_THE_ENGINE: &[&str] = &["apply_speed_up", "remove_speed_up"];
@@ -425,14 +515,24 @@ const REFUSED_FOR_EVERY_REPOSITORY: &[&str] = &["apply_speed_up", "remove_speed_
 fn reads() -> Vec<Row> {
     vec![
         row("open", |git, on| done(git.open(&on.fixture.repo))),
+        row("release_objects", |git, on| {
+            git.release_objects(&on.repo.common_directory.join("objects"));
+            Ok(())
+        }),
         row("close_repository", |git, on| {
             git.close_repository(&on.repo);
             Ok(())
         }),
         row("read_branch_details", |git, on| done(git.read_branch_details(&on.repo, &Cancel::new()))),
         row("read_cherry_pick_state", |git, on| done(git.read_cherry_pick_state(&on.stopped))),
+        row("staged_lost_with_pick", |git, on| {
+            let seen = gits().read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
+            done(git.staged_lost_with_pick(&on.stopped, &seen))
+        }),
         row("read_cherry_pick_for_show", |git, on| done(git.read_cherry_pick_for_show(&on.stopped))),
+        row("interrupted_merge", |git, on| done(git.interrupted_merge(&on.side))),
         row("read_merge_message", |git, on| done(git.read_merge_message(&on.stopped))),
+        row("merge_to_abort", |git, on| done(git.merge_to_abort(&on.side))),
         row("count_lost_with_merge", |git, on| done(git.count_lost_with_merge(&on.side))),
         row("list_missing_commits", |git, on| {
             done(git.list_missing_commits(&on.repo, Some(&on.id("main")), &on.id("side"), &Cancel::new()))
@@ -491,6 +591,9 @@ fn reads() -> Vec<Row> {
         }),
         row("read_pending_tip", |git, on| done(git.read_pending_tip(&on.repo, &on.id("main"), false, &Cancel::new()))),
         row("count_commits", |git, on| done(git.count_commits(&on.repo, &on.id("main")))),
+        row("count_commits_cancellable", |git, on| {
+            done(git.count_commits_cancellable(&on.repo, &on.id("main"), &Cancel::new()))
+        }),
         row("read_messages", |git, on| done(git.read_messages(&on.repo, &[on.id("main")], &Cancel::new()))),
         row("prepare_remote_rewrite", |git, on| {
             done(git.prepare_remote_rewrite(&on.repo, "main", &on.id("main"), &Cancel::new()))
@@ -525,20 +628,36 @@ fn reads() -> Vec<Row> {
         }),
         row("read_sync_tips", |git, on| done(git.read_sync_tips(&on.repo))),
         row("list_incoming_commits", |git, on| done(git.list_incoming_commits(&on.repo, 10))),
+        row("list_incoming_commits_cancellable", |git, on| {
+            done(git.list_incoming_commits_cancellable(&on.repo, 10, &Cancel::new()))
+        }),
         row("list_outgoing_commits", |git, on| done(git.list_outgoing_commits(&on.repo, 10))),
+        row("list_outgoing_commits_cancellable", |git, on| {
+            done(git.list_outgoing_commits_cancellable(&on.repo, 10, &Cancel::new()))
+        }),
         row("list_unpublished_commits", |git, on| done(git.list_unpublished_commits(&on.repo, 10))),
+        row("list_unpublished_commits_cancellable", |git, on| {
+            done(git.list_unpublished_commits_cancellable(&on.repo, 10, &Cancel::new()))
+        }),
         row("read_last_fetch_time", |_, on| {
             let _ = Git::read_last_fetch_time(&on.repo);
             Ok(())
         }),
+        row("is_on_upstream", |git, on| done(git.is_on_upstream(&on.repo, &on.id("main")))),
+        row("is_on_upstream_cancellable", |git, on| {
+            done(git.is_on_upstream_cancellable(&on.repo, &on.id("main"), &Cancel::new()))
+        }),
         row("list_unpushed_commits", |git, on| done(git.list_unpushed_commits(&on.repo, 10))),
+        row("list_unpushed_commits_cancellable", |git, on| {
+            done(git.list_unpushed_commits_cancellable(&on.repo, 10, &Cancel::new()))
+        }),
         row("check_remote", |git, on| git.check_remote(&on.repo, "origin", &Cancel::new(), None)),
     ]
 }
 
 /// The reads of submodules, in a repository that has one.
 fn submodule_reads() -> Vec<Row> {
-    let calls: [(&'static str, Call); 11] = [
+    let calls: [(&'static str, Call); 12] = [
         ("list_submodules", |git, on| {
             let _ = git.list_submodules(&on.repo);
             Ok(())
@@ -549,6 +668,7 @@ fn submodule_reads() -> Vec<Row> {
         }),
         ("read_submodule_declarations", |git, on| done(git.read_submodule_declarations(&on.repo, &Cancel::new()))),
         ("count_lost_with_submodule", |git, on| done(git.count_lost_with_submodule(&on.repo, "library"))),
+        ("lost_with_submodule", |git, on| done(git.lost_with_submodule(&on.repo, "library"))),
         ("count_changes_inside", |git, on| done(git.count_changes_inside(&submodule(on), 10, &Cancel::new()))),
         ("has_changes_inside", |git, on| done(git.has_changes_inside(&submodule(on), &Cancel::new()))),
         ("compare_submodule_commits", |git, on| {
@@ -790,10 +910,11 @@ fn a_repository_that_was_replaced_since_it_was_opened_is_refused() {
         let new = Scene::new(kind, "replaced_new");
         let git = common::native([]);
         let opened = git.open(&old.fixture.repo).unwrap();
+        let side = old.worktree(&old.fixture.side);
         std::fs::rename(&old.fixture.repo, old.fixture.sandbox.path(&["away"])).unwrap();
         std::fs::rename(&new.fixture.repo, &old.fixture.repo).unwrap();
         let taken = formats::snapshot(&old.fixture.sandbox.root);
-        let error = git.create_branch(&opened, "new").expect_err("the repository is another one");
+        let error = git.lock_worktree(&opened, &side, None).expect_err("the repository is another one");
         assert!(unsupported(&error).is_some_and(|refusal| refusal.requirement.contains(word)), "{error}");
         assert_eq!(differences(&old, &taken), Vec::<PathBuf>::new());
         if kind == Kind::FilesSha256 {
@@ -836,8 +957,9 @@ fn a_blocked_write_is_one_the_guard_refuses() {
     ] {
         let scene = Scene::new(kind, "blocked");
         let git = common::native([]);
-        assert_eq!(git.create_branch(&scene.repo, "new").is_err(), blocked.is_some());
-        assert_eq!(git.write_blocked(&scene.repo, sgd_core::WriteKind::CreateBranch), blocked);
+        let locked = git.lock_worktree(&scene.repo, &scene.worktree(&scene.fixture.side), None);
+        assert_eq!(locked.is_err(), blocked.is_some());
+        assert_eq!(git.write_blocked(&scene.repo, sgd_core::WriteKind::LockWorktree), blocked);
         let blocked = blocked.filter(|_| kind != Kind::FilesSha256);
         assert_eq!(git.stage(&scene.repo, &[change("src/code.txt", '.', 'M')]).is_err(), blocked.is_some());
         for write in [sgd_core::WriteKind::Stage, sgd_core::WriteKind::Unstage, sgd_core::WriteKind::Commit] {
@@ -897,7 +1019,7 @@ fn what_a_dead_write_left_stays_in_a_sha256_repository() {
             }
         }
         // these need nothing but the scene
-        let ready = ["switch", "create_branch", "delete_branch", "merge_branch", "stash", "fetch"];
+        let ready = ["add_worktree", "lock_worktree", "save_remote"];
         let rows: Vec<Row> = writes().into_iter().filter(|row| ready.contains(&row.name)).collect();
         assert_eq!(rows.len(), ready.len());
         for Row { name, call, .. } in rows {
@@ -1062,8 +1184,11 @@ fn dated() -> Vec<(String, String)> {
     ["GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"].map(|name| (name.to_string(), "1600200000 +0000".to_string())).to_vec()
 }
 
+/// Git without the system file, as the engine it is compared with (`common::native`): Git for Windows has `core.autocrlf` there.
 fn gits() -> Git {
-    let git = Git::with_environment(common::git_executable(), dated());
+    let mut variables = dated();
+    variables.push(("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()));
+    let git = Git::with_environment(common::git_executable(), variables);
     git.locations().confirmed();
     git
 }
@@ -1101,8 +1226,9 @@ const PROVEN_WITH_REPLACED: &[&str] = &[
     "turn_off_git_speed_ups",
 ];
 
-/// The command route of the tests has no Abort for a merge.
-const NOT_BY_COMMANDS: &[&str] = &["abort_merge"];
+/// The command route of the tests has no Abort for a merge, and makes no note of an interrupted one.
+const NOT_BY_COMMANDS: &[&str] =
+    &["abort_merge", "abort_merge_as_seen", "finish_interrupted_merge", "forget_interrupted_merge"];
 
 /// What differs between the write by the engine and by Git with `what` replaced. A refusal by name that changed nothing is
 /// no difference when `may_refuse`.
@@ -1212,13 +1338,16 @@ fn a_submodule_with_replaced_objects_is_left_alone() {
         "sync_submodule_url",
         "remove_submodule",
     ];
-    for name in names {
+    // the tree of the submodule's commit, or of one that only its remote has: a removal brings no object and works then
+    let cases = names.into_iter().flat_map(|name| [(name, true), (name, false)]);
+    for (name, is_here) in cases {
         let scene = Scene::new(Kind::FilesSha1, "inside");
         let row = writes().into_iter().find(|row| row.name == name).unwrap();
         (row.before)(&scene);
         let modules = scene.repo.common_directory.join("modules").join("library");
         let other = common::run_input(&scene.fixture.repo, "", &["mktree"]);
-        let tree = recorded(&scene.fixture.sandbox.path(&["library"]), &["rev-parse", "HEAD^{tree}"]);
+        let from = if is_here { scene.fixture.repo.join("library") } else { scene.fixture.sandbox.path(&["library"]) };
+        let tree = recorded(&from, &["rev-parse", "HEAD^{tree}"]);
         let folder = modules.join("refs").join("replace");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join(tree.trim()), other).unwrap();
@@ -1228,7 +1357,12 @@ fn a_submodule_with_replaced_objects_is_left_alone() {
             files.map(|(path, (time, bytes))| (path, bytes.is_some().then_some(time), bytes)).collect::<Vec<_>>()
         };
         let before = kept();
-        let error = (row.call)(&common::native([]), &scene).expect_err(name);
+        let done = (row.call)(&common::native([]), &scene);
+        if name == "remove_submodule" && !is_here {
+            done.unwrap_or_else(|error| panic!("{name}: {error:#}"));
+            continue;
+        }
+        let error = done.expect_err(name);
         assert!(format!("{error:#}").contains("replace"), "{name}: {error:#}");
         assert!(kept() == before, "{name}: something changed");
     }

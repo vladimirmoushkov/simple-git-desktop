@@ -111,6 +111,8 @@ pub struct TextInput {
     /// capacity, edited in place and overwritten when it is cleared or dropped. It paints one bullet per character,
     /// tells assistive technology and text services nothing, and copies nothing out.
     secret: Option<Secret>,
+    /// The person asked to see what they type in a secret field. It is painted then; everything else stays as above.
+    revealed: bool,
     placeholder: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -135,6 +137,7 @@ impl TextInput {
             focus_handle: cx.focus_handle(),
             content: "".into(),
             secret: None,
+            revealed: false,
             placeholder: placeholder.into(),
             selected_range: 0..0,
             selection_reversed: false,
@@ -153,6 +156,14 @@ impl TextInput {
     pub fn secret(mut self) -> Self {
         self.secret = Some(Secret::new());
         self
+    }
+
+    /// Shows or hides the text of a secret field.
+    pub fn set_revealed(&mut self, revealed: bool, cx: &mut Context<Self>) {
+        if self.revealed != revealed {
+            self.revealed = revealed;
+            cx.notify();
+        }
     }
 
     pub fn is_secret(&self) -> bool {
@@ -198,6 +209,7 @@ impl TextInput {
     /// The text painted: the content, or one bullet per user-perceived character in a secret field.
     fn displayed(&self) -> SharedString {
         match &self.secret {
+            Some(secret) if self.revealed => secret.expose().to_string().into(),
             Some(secret) if !secret.is_empty() => BULLET.repeat(secret.expose().graphemes(true).count()).into(),
             Some(_) => "".into(),
             None => self.content.clone(),
@@ -207,19 +219,21 @@ impl TextInput {
     /// Where `offset` (in the text) is in what is painted.
     fn displayed_offset(&self, offset: usize) -> usize {
         match &self.secret {
-            Some(secret) => secret.expose()[..offset.min(secret.len())].graphemes(true).count() * BULLET.len(),
-            None => offset,
+            Some(secret) if !self.revealed => {
+                secret.expose()[..offset.min(secret.len())].graphemes(true).count() * BULLET.len()
+            }
+            _ => offset,
         }
     }
 
     /// The reverse of `displayed_offset`: the text offset of a painted one.
     fn text_offset(&self, displayed: usize) -> usize {
         match &self.secret {
-            Some(secret) => {
+            Some(secret) if !self.revealed => {
                 let count = displayed / BULLET.len();
                 secret.expose().grapheme_indices(true).nth(count).map(|(index, _)| index).unwrap_or(secret.len())
             }
-            None => displayed,
+            _ => displayed,
         }
     }
 

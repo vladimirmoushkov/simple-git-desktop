@@ -173,7 +173,10 @@ impl Git {
         let raw = if self.is_native() {
             native_url = crate::native_picks::remote_url(self, location, name)
                 .map_err(|decline| crate::process::unsupported_error("read a remote", decline.to_string()))?
-                .ok_or_else(|| git_error(format!("error: No such remote '{name}'"), 1))?;
+                .ok_or_else(|| {
+                    let name = crate::config_value::shown_address(name);
+                    git_error(format!("error: No such remote '{name}'"), 1)
+                })?;
             native_url.as_str()
         } else {
             let result = self.run(location.command_directory(), &["config", "--null", "--get-all", &key])?;

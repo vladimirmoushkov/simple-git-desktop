@@ -239,7 +239,7 @@ fn a_retargeted_symbolic_link_shows_its_targets_without_a_newline_note_or_band()
     assert!(run(&repo, &["diff", &first, &second, "--", "link.txt"]).contains("\\ No newline at end of file"));
 
     for route in [ReadRoute::Auto, ReadRoute::Command] {
-        let git = common::git();
+        let git = common::command_git();
         git.set_read_options(ReadOptions { patch: route, ..ReadOptions::default() });
         let location = git.open(&repo).unwrap();
         let service = ComparisonService::default();
@@ -299,7 +299,7 @@ fn the_side_without_a_final_newline_is_tagged_where_git_marks_it() {
         assert_eq!(marked.contains(&'+'), after_tagged, "{file}");
 
         for route in [ReadRoute::Auto, ReadRoute::Command] {
-            let git = common::git();
+            let git = common::command_git();
             git.set_read_options(ReadOptions { patch: route, ..ReadOptions::default() });
             let location = git.open(&repo).unwrap();
             let document = ComparisonService::default()

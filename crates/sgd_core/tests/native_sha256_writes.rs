@@ -92,6 +92,10 @@ fn index_file(git_directory: &Path, id_bytes: usize) -> String {
 /// The tree Git makes from a copy of the index: it takes each folder the cache tree calls valid as it is.
 fn written_tree(checkout: &Path, git_directory: &Path) -> String {
     let copy = git_directory.join("index.copy");
+    // (what it writes goes elsewhere: Git writes the tree of an index without a valid cache tree, and not of one with it)
+    let objects = git_directory.join("objects.copy");
+    std::fs::create_dir_all(&objects).unwrap();
+    let store = run(checkout, &["rev-parse", "--path-format=absolute", "--git-path", "objects"]);
     if std::fs::copy(git_directory.join("index"), &copy).is_err() {
         return "no index".to_string();
     }
@@ -99,9 +103,12 @@ fn written_tree(checkout: &Path, git_directory: &Path) -> String {
         .current_dir(checkout)
         .args(["-c", "core.hooksPath=no-hooks", "write-tree"])
         .env("GIT_INDEX_FILE", &copy)
+        .env("GIT_OBJECT_DIRECTORY", &objects)
+        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", store.trim_end())
         .output()
         .expect("start git");
     std::fs::remove_file(&copy).unwrap();
+    std::fs::remove_dir_all(&objects).unwrap();
     String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned()
 }
 
@@ -232,7 +239,19 @@ impl Pair {
             let content = std::fs::read(place.git_directory.join(name)).unwrap_or_default();
             text.push_str(&format!("{name}: {}\n", content.escape_ascii()));
         }
-        text.push_str(&run(&checkout, &["cat-file", "--batch-all-objects", "--batch-check"]));
+        let objects = run(&checkout, &["cat-file", "--batch-all-objects", "--batch-check"]);
+        // to merge a stash the engine makes a commit of what is staged, which nothing names (with both formats)
+        let commits: Vec<&str> = objects
+            .lines()
+            .filter(|line| line.contains(" commit "))
+            .map(|line| line.split(' ').next().unwrap())
+            .collect();
+        let own = [&["rev-list", "--no-walk", "--author=^git stash <git@stash>"][..], &commits].concat();
+        let own = if commits.is_empty() { String::new() } else { run(&checkout, &own) };
+        for line in objects.lines().filter(|line| !own.lines().any(|id| line.starts_with(id))) {
+            text.push_str(line);
+            text.push('\n');
+        }
         let mut names: Vec<String> = formats::snapshot(&place.common_directory)
             .into_keys()
             .map(|path| path.strip_prefix(&place.common_directory).unwrap().to_string_lossy().replace('\\', "/"))
@@ -952,15 +971,17 @@ fn the_hooks_of_a_commit_are_called_as_by_git() {
     });
 }
 
-/// A setting that is on for signed commits is refused by name: never an unsigned commit.
+/// A commit that should be signed and cannot be is not made: never an unsigned commit. (Signed ones: `native_signing.rs`.)
 #[test]
-fn a_commit_that_should_be_signed_is_refused() {
+fn a_commit_that_should_be_signed_is_never_an_unsigned_one() {
     in_both_formats(|kind| {
         let fixture = formats::make(kind, "commit_signed");
         run(&fixture.repo, &["config", "commit.gpgSign", "true"]);
+        run(&fixture.repo, &["config", "gpg.program", "/no/such/gpg"]);
         let before = formats::snapshot(&fixture.sandbox.root);
         let error = engine_commit(&common::native(dated(100)), &fixture.repo, "signed").unwrap_err();
-        assert!(unsupported(&error).is_some_and(|r| r.requirement.contains("commit.gpgSign")), "{error:#}");
+        let said = format!("{error:#}");
+        assert!(said.contains("cannot run /no/such/gpg") && said.contains("failed to write commit object"), "{said}");
         assert_eq!(formats::snapshot(&fixture.sandbox.root), before, "{kind:?}: something changed");
         run(&fixture.repo, &["config", "commit.gpgSign", "false"]);
         engine_commit(&common::native(dated(100)), &fixture.repo, "not signed").unwrap();
@@ -1075,5 +1096,576 @@ fn a_commit_sees_what_git_did_in_between() {
         assert_eq!(run(&repo, &["log", "-1", "--format=%s", "HEAD@{1}"]), "with Git's file\n");
         formats::verify(&repo);
         fixture.neutral(&format!("{error:#}\n{}", formats::status(&repo)))
+    });
+}
+
+impl Pair {
+    /// Undoes the last commit of `branch`, which `expected` names in each side's own ids.
+    fn undo_from(&mut self, step: u64, what: &str, branch: &str, expected: &str) -> Result<UndoCommitResult, String> {
+        let undo = |git: &Git, checkout: &Path| {
+            let place = git.open(checkout).unwrap();
+            let expected = run(checkout, &["rev-parse", "--verify", expected]);
+            let done = git.undo_commit_with_placement(&place, branch, expected.trim());
+            done.map_err(|error| format!("{error:#}"))
+        };
+        let git = Git::with_environment(common::git_executable(), dated(step));
+        git.locations().confirmed();
+        let ours = undo(&common::native(dated(step)), &self.at(&self.ours));
+        if ours.is_ok() {
+            // The engine writes the tree of the index to compare it with the commit's (with both formats); Git compares
+            // without. Nothing names that tree, so Git's repository is given it too.
+            let checkout = self.at(&self.theirs);
+            let folder = git.open(&checkout).unwrap().git_directory;
+            let copy = folder.join("index.copy");
+            std::fs::copy(folder.join("index"), &copy).unwrap();
+            // (not with unmerged entries: there is no tree then, in the engine neither)
+            let _ = common::command()
+                .current_dir(&checkout)
+                .arg("write-tree")
+                .env("GIT_INDEX_FILE", &copy)
+                .output()
+                .expect("start git");
+            std::fs::remove_file(&copy).unwrap();
+        }
+        let theirs = undo(&git, &self.at(&self.theirs));
+        assert_eq!(
+            self.ours.neutral(&format!("{ours:?}")),
+            self.theirs.neutral(&format!("{theirs:?}")),
+            "{what}: the message, and where the changes are"
+        );
+        let orig_head = |fixture: &Fixture| {
+            let checkout = self.at(fixture);
+            let answer = formats::git_output(&checkout, 0, None, &["rev-parse", "--verify", "ORIG_HEAD"]);
+            String::from_utf8_lossy(&[answer.stdout, answer.stderr].concat()).into_owned()
+        };
+        assert_eq!(orig_head(&self.ours), orig_head(&self.theirs), "{what}: ORIG_HEAD");
+        self.compare(&format!("undo {what}"), ours.clone().map(drop), theirs.map(drop));
+        ours
+    }
+
+    fn undo(&mut self, step: u64, what: &str) -> UndoCommitResult {
+        self.undo_from(step, what, "main", "HEAD").unwrap()
+    }
+}
+
+#[test]
+fn a_commit_is_undone_as_by_git() {
+    in_both_formats(|kind| {
+        let mut pair = Pair::new(kind, "undo");
+        // `notes.txt` is staged: it stays, and the index is left as it is
+        assert!(pair.undo(100, "beside what is staged").staged);
+        pair.git(101, &["add", "--all"]);
+        pair.git(101, &["commit", "--quiet", "-m", "Größe\n\nTwo lines\nin the body"]);
+        let done = pair.undo(102, "with nothing staged");
+        assert!(!done.staged && done.message.contains("in the body"), "{done:?}");
+        // the engine commits what it undid, and undoes that
+        pair.stage("what was undone", &["notes.txt", "src/code.txt"]).unwrap();
+        pair.commit(103, "again", "again").unwrap();
+        pair.undo(104, "a commit of its own");
+        // a file that is new in the commit, with the setting for a part of `git add`
+        pair.write("later.txt", "later\n");
+        pair.git(105, &["add", "later.txt"]);
+        pair.git(105, &["commit", "--quiet", "-m", "a new file"]);
+        pair.write("next.txt", "next\n");
+        pair.git(105, &["add", "--intent-to-add", "next.txt"]);
+        pair.undo(106, "with a file that is only announced");
+        // in the references' packed form
+        pair.git(107, &["add", "later.txt"]);
+        pair.git(107, &["commit", "--quiet", "-m", "packed"]);
+        pair.git(107, &["pack-refs", "--all"]);
+        pair.undo(108, "a branch that is packed");
+        pair.finish(7)
+    });
+}
+
+#[test]
+fn the_first_commit_and_a_merge_are_undone_as_by_git() {
+    in_both_formats(|kind| {
+        let mut pair = Pair::new(kind, "undo_first");
+        pair.git(100, &["commit", "--quiet", "-m", "what is staged"]);
+        pair.git(100, &["reset", "--quiet", "--hard"]);
+        pair.git(101, &["merge", "--quiet", "--no-edit", "-X", "ours", "side"]);
+        pair.undo(102, "a merge");
+        pair.git(103, &["reset", "--quiet", "--hard"]);
+        for packed in [false, true] {
+            pair.git(104, &["checkout", "--quiet", "--orphan", if packed { "second" } else { "first" }]);
+            pair.git(104, &["commit", "--quiet", "-m", "the first of its branch"]);
+            if packed {
+                pair.git(104, &["pack-refs", "--all"]);
+            }
+            let branch = if packed { "second" } else { "first" };
+            pair.undo_from(105, "the first commit", branch, "HEAD").unwrap();
+            pair.git(106, &["add", "--all"]);
+            pair.commit(106, "the first commit again", "again").unwrap();
+        }
+        pair.finish(5)
+    });
+}
+
+#[test]
+fn an_undo_that_does_not_fit_is_refused_as_by_git() {
+    in_both_formats(|kind| {
+        let mut pair = Pair::new(kind, "undo_refused");
+        pair.undo_from(100, "another branch", "side", "HEAD").unwrap_err();
+        pair.undo_from(100, "a commit that is not the last", "main", "HEAD~1").unwrap_err();
+        pair.git(101, &["checkout", "--quiet", "--detach"]);
+        pair.undo_from(102, "without a branch", "main", "HEAD").unwrap_err();
+        pair.finish(3)
+    });
+}
+
+/// The hooks are told the ids in the length of the format, the missing one as zeros of that length.
+#[test]
+fn the_hooks_of_an_undo_are_called_as_by_git() {
+    in_both_formats(|kind| {
+        let mut pair = Pair::new(kind, "undo_hooks");
+        pair.git(100, &["commit", "--quiet", "-m", "one more"]);
+        pair.both(|checkout| {
+            for name in ["reference-transaction", "post-index-change", "post-checkout", "post-rewrite", "post-commit"] {
+                let hook = checkout.join(".git").join("hooks").join(name);
+                std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+                let said = format!("#!/bin/sh\n{{ echo \"{name} $*\"; [ {name} = reference-transaction ] && cat; }} >> .git/hook-ran\nexit 0\n");
+                common::write_hook(&hook, &said).unwrap();
+            }
+        });
+        pair.undo(101, "with hooks");
+        // (the order of the index's hook among the others is Git's own)
+        let ran = |fixture: &Fixture| {
+            let text = std::fs::read_to_string(fixture.repo.join(".git").join("hook-ran")).unwrap();
+            let mut lines: Vec<String> = text.lines().map(String::from).collect();
+            lines.sort();
+            lines
+        };
+        assert_eq!(ran(&pair.ours), ran(&pair.theirs), "{kind:?}");
+        assert!(ran(&pair.ours).len() > 6, "{kind:?}: {:#?}", ran(&pair.ours));
+        pair.finish(1)
+    });
+}
+
+/// An undo that fails or dies at each of its steps loses neither the commit nor what is staged, and can be made again.
+#[test]
+fn an_undo_that_stops_at_a_step_loses_nothing() {
+    in_both_formats(|kind| {
+        let mut said = String::new();
+        for step in ["index:locked", "undo:orig-head", "undo:branch", "undo:index", "index:written", "index:install"] {
+            for dies in [false, true] {
+                let what = format!("{step}, dies {dies}");
+                let fixture = formats::make(kind, "undo_stops");
+                let repo = &fixture.repo;
+                git_at(99, repo, &["commit", "--quiet", "-m", "to undo"]);
+                let git = common::native(dated(100));
+                let place = git.open(repo).unwrap();
+                let head = run(repo, &["rev-parse", "HEAD"]);
+                let reached = std::rc::Rc::new(std::cell::Cell::new(0));
+                let seen = reached.clone();
+                set_failpoint(Some(Box::new(move |name| {
+                    (name == step).then(|| {
+                        seen.set(seen.get() + 1);
+                        dies
+                    })
+                })));
+                let undo = || git.undo_commit_with_placement(&place, "main", head.trim());
+                let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(undo));
+                set_failpoint(None);
+                assert_eq!(reached.get(), 1, "{kind:?}: {step} was reached another number of times");
+                match attempt {
+                    Err(_) => assert!(dies, "{kind:?}, {what}: a panic"),
+                    Ok(result) => {
+                        said.push_str(&fixture.neutral(&format!("{what}: {:#}\n", result.expect_err(&what))));
+                        assert_eq!(run(repo, &["rev-parse", "HEAD"]), head, "{kind:?}, {what}: the branch is back");
+                    }
+                }
+                formats::verify(repo);
+                for name in ["index.lock", "HEAD.lock"] {
+                    let lock = place.git_directory.join(name);
+                    if lock.exists() {
+                        assert!(dies, "{kind:?}, {what}: {name} is left");
+                        std::fs::remove_file(lock).unwrap();
+                    }
+                }
+                // it died after the branch moved: the commit's changes are what is staged, as the undo leaves them
+                let moved = run(repo, &["rev-parse", "HEAD"]) != head;
+                assert!(dies || !moved, "{kind:?}, {what}");
+                if moved {
+                    assert_eq!(run(repo, &["rev-parse", "HEAD@{1}"]), head, "{kind:?}, {what}: the log has the commit");
+                } else {
+                    undo().unwrap_or_else(|error| panic!("{kind:?}, {what}: again: {error:#}"));
+                }
+                assert_eq!(run(repo, &["rev-parse", "ORIG_HEAD"]), head, "{kind:?}, {what}");
+                formats::verify(repo);
+                said.push_str(&fixture.neutral(&format!("{what}: moved {moved}\n{}", formats::status(repo))));
+            }
+        }
+        said
+    });
+}
+
+impl Pair {
+    fn done(
+        &mut self,
+        step: u64,
+        what: &str,
+        write: impl Fn(&Git, &RepositoryLocation) -> anyhow::Result<()>,
+    ) -> Outcome {
+        let run = |git: &Git, checkout: &Path| told(write(git, &git.open(checkout).unwrap()));
+        let git = Git::with_environment(common::git_executable(), dated(step));
+        git.locations().confirmed();
+        let ours = run(&common::native(dated(step)), &self.at(&self.ours));
+        let theirs = run(&git, &self.at(&self.theirs));
+        self.compare(what, ours.clone(), theirs);
+        let settings = |checkout: PathBuf| run_in(&checkout, &["config", "--local", "--list"]);
+        assert_eq!(settings(self.at(&self.ours)), settings(self.at(&self.theirs)), "{what}: the settings");
+        assert_eq!(files_of(&self.at(&self.ours)), files_of(&self.at(&self.theirs)), "{what}: the files");
+        ours
+    }
+
+    fn switch(&mut self, step: u64, name: &str) -> Outcome {
+        self.done(step, &format!("switch to {name}"), |git, place| git.switch(place, name, None, &Cancel::new()))
+    }
+
+    fn create(&mut self, step: u64, name: &str) -> Outcome {
+        self.done(step, &format!("create {name}"), |git, place| first_line(git.create_branch(place, name)))
+    }
+
+    fn delete(&mut self, step: u64, name: &str) -> Outcome {
+        self.done(step, &format!("delete {name}"), |git, place| first_line(git.delete_branch(place, name)))
+    }
+}
+
+fn run_in(checkout: &Path, args: &[&str]) -> String {
+    run(checkout, args)
+}
+
+/// The error without the advice below it: the engine gives none about Git's own commands, or in other words, with both
+/// formats.
+fn first_line(result: anyhow::Result<()>) -> anyhow::Result<()> {
+    result.map_err(|error| anyhow::anyhow!("{}", error.to_string().lines().next().unwrap().trim_end_matches('.')))
+}
+
+/// The files of the working folder, with their bytes.
+fn files_of(checkout: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    let git = checkout.join(".git");
+    let files = formats::snapshot(checkout).into_iter().filter(|(path, _)| !path.starts_with(&git));
+    files.map(|(path, (_, bytes))| (path.strip_prefix(checkout).unwrap().to_path_buf(), bytes)).collect()
+}
+
+#[test]
+fn branches_are_created_switched_and_deleted_as_by_git() {
+    in_both_formats(|kind| {
+        let mut pair = Pair::new(kind, "branches");
+        // what is changed and staged goes along
+        pair.create(100, "topic/new").unwrap();
+        pair.create(100, "topic/new").unwrap_err();
+        pair.create(100, "topic").unwrap_err();
+        pair.switch(101, "main").unwrap();
+        // it differs in a changed file, or is checked out elsewhere, or is not there
+        pair.switch(102, "side").unwrap_err();
+        pair.switch(102, "no such branch").unwrap_err();
+        pair.git(103, &["add", "--all"]);
+        pair.git(103, &["commit", "--quiet", "-m", "everything"]);
+        for name in ["feature/größe", "topic/new", "main", "main"] {
+            pair.switch(104, name).unwrap();
+        }
+        // with the references packed
+        pair.git(105, &["pack-refs", "--all"]);
+        pair.switch(106, "feature/größe").unwrap();
+        pair.create(107, "from here").unwrap_err();
+        pair.create(107, "from-here").unwrap();
+        pair.git(107, &["commit", "--quiet", "--allow-empty", "-m", "only here"]);
+        pair.delete(108, "topic/new").unwrap_err();
+        pair.switch(109, "main").unwrap();
+        pair.delete(110, "topic/new").unwrap();
+        // not merged, checked out here, checked out elsewhere, not there
+        pair.delete(111, "from-here").unwrap_err();
+        pair.delete(111, "main").unwrap_err();
+        pair.delete(111, "side").unwrap_err();
+        pair.delete(111, "topic/new").unwrap_err();
+        // from a commit that no branch names
+        pair.git(112, &["checkout", "--quiet", "--detach", "HEAD~1"]);
+        pair.create(113, "kept").unwrap();
+        pair.git(114, &["checkout", "--quiet", "--detach", "feature/größe"]);
+        pair.switch(115, "kept").unwrap();
+        pair.finish(22)
+    });
+}
+
+/// `git switch` makes a branch from a remote one of that name, and `--track`s it.
+#[test]
+fn a_branch_of_a_remote_is_switched_to_as_by_git() {
+    in_both_formats(|kind| {
+        let mut pair = Pair::new(kind, "branches_remote");
+        pair.both(|checkout| {
+            let tip = run(checkout, &["rev-parse", "feature/größe"]);
+            run(checkout, &["update-ref", "refs/remotes/origin/theirs", tip.trim()]);
+            run(checkout, &["reset", "--quiet", "--hard"]);
+        });
+        pair.switch(100, "theirs").unwrap();
+        pair.switch(101, "main").unwrap();
+        // it is merged into its upstream, not into main
+        pair.delete(102, "theirs").unwrap();
+        // without a commit yet
+        pair.git(103, &["checkout", "--quiet", "--orphan", "empty"]);
+        pair.create(104, "still-empty").unwrap();
+        pair.switch(105, "main").unwrap();
+        pair.finish(5)
+    });
+}
+
+/// Kinds of files that a switch writes and takes away: folders in the place of files, links, line ends, the executable bit.
+#[test]
+fn the_files_a_switch_writes_are_gits() {
+    in_both_formats(|kind| {
+        let mut pair = Pair::new(kind, "branches_files");
+        pair.git(100, &["reset", "--quiet", "--hard"]);
+        pair.both(|checkout| std::fs::remove_file(checkout.join("new file ü.txt")).unwrap());
+        pair.git(100, &["switch", "--quiet", "--create", "kinds"]);
+        pair.git(100, &["rm", "--quiet", "notes.txt"]);
+        pair.write("notes.txt/inside.txt", "a folder where a file was\n");
+        pair.write(".gitattributes", "*.crlf text eol=crlf\n*.id ident\n");
+        pair.write("ends.crlf", "one\r\ntwo\r\n");
+        pair.write("keyword.id", "$Id$\n");
+        pair.write("empty.txt", "");
+        pair.write("large.txt", &"a long line of text\n".repeat(20_000));
+        for number in 0..150 {
+            pair.write(&format!("many/{}/{number}.txt", number % 5), &format!("file {number}\n"));
+        }
+        pair.git(100, &["add", "--all"]);
+        pair.git(100, &["update-index", "--chmod=+x", "empty.txt"]);
+        #[cfg(unix)]
+        pair.both(|checkout| {
+            std::os::unix::fs::symlink("src/code.txt", checkout.join("link")).unwrap();
+            run(checkout, &["add", "link"]);
+        });
+        pair.git(101, &["commit", "--quiet", "-m", "kinds"]);
+        pair.git(101, &["reset", "--quiet", "--hard"]);
+        for name in ["main", "kinds", "main"] {
+            pair.switch(102, name).unwrap();
+        }
+        // a file that is not tracked is in the way
+        pair.write("ends.crlf", "mine\n");
+        pair.switch(103, "kinds").unwrap_err();
+        pair.finish(4)
+    });
+}
+
+/// The hooks are told the ids in the length of the format, the missing one as zeros of that length.
+#[test]
+fn the_hooks_of_a_switch_are_called_as_by_git() {
+    in_both_formats(|kind| {
+        let mut pair = Pair::new(kind, "branches_hooks");
+        pair.git(100, &["reset", "--quiet", "--hard"]);
+        pair.both(|checkout| {
+            for name in ["reference-transaction", "post-index-change", "post-checkout"] {
+                let hook = checkout.join(".git").join("hooks").join(name);
+                std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+                let said = format!(
+                    "#!/bin/sh\n{{ echo \"{name} $*\"; [ {name} = reference-transaction ] && cat; }} >> .git/hook-ran\nexit 0\n"
+                );
+                common::write_hook(&hook, &said).unwrap();
+            }
+        });
+        pair.create(101, "hooked").unwrap();
+        pair.switch(102, "feature/größe").unwrap();
+        pair.delete(103, "hooked").unwrap_err();
+        pair.switch(104, "main").unwrap();
+        pair.delete(105, "hooked").unwrap();
+        // (Git also announces that it takes AUTO_MERGE away, which is not there; and at a switch it announces the reference
+        // after the files and the index are written, the engine before: docs/ARCHITECTURE.md, "A switch asks")
+        let ran = |fixture: &Fixture| {
+            let text = std::fs::read_to_string(fixture.repo.join(".git").join("hook-ran")).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            let auto_merge = |at: usize| lines.get(at).is_some_and(|line| line.ends_with(" AUTO_MERGE"));
+            let kept = (0..lines.len()).filter(|&at| {
+                !auto_merge(at) && !(lines[at].starts_with("reference-transaction ") && auto_merge(at + 1))
+            });
+            let mut kept: Vec<String> = kept.map(|at| lines[at].to_string()).collect();
+            assert!(kept.len() > 20, "{kind:?}: {kept:#?}");
+            kept.sort();
+            kept
+        };
+        assert_eq!(ran(&pair.ours), ran(&pair.theirs), "{kind:?}");
+        pair.finish(5)
+    });
+}
+
+/// Each of the three that fails at one of its steps leaves the repository whole, and can be made again.
+#[test]
+fn a_branch_write_that_stops_at_a_step_can_be_made_again() {
+    type Call = fn(&Git, &RepositoryLocation) -> anyhow::Result<()>;
+    let create: Call = |git, place| git.create_branch(place, "made");
+    let switch: Call = |git, place| git.switch(place, "feature/größe", None, &Cancel::new());
+    let delete: Call = |git, place| git.delete_branch(place, "old");
+    in_both_formats(|kind| {
+        let mut said = String::new();
+        for (write, steps) in [
+            (create, &["create:ref", "create:head"][..]),
+            (switch, &["index:locked", "index:written", "index:install", "switch:head"]),
+            (delete, &["delete:config", "delete:ref"]),
+        ] {
+            for step in steps {
+                let fixture = formats::make(kind, "branches_stop");
+                let repo = &fixture.repo;
+                git_at(99, repo, &["reset", "--quiet", "--hard"]);
+                git_at(99, repo, &["branch", "old", "main~1"]);
+                git_at(99, repo, &["config", "branch.old.description", "an old one"]);
+                let git = common::native(dated(100));
+                let place = git.open(repo).unwrap();
+                let before = (formats::refs(repo), formats::index(repo), files_of(repo));
+                let reached = std::rc::Rc::new(std::cell::Cell::new(0));
+                let seen = reached.clone();
+                let stop = step.to_string();
+                set_failpoint(Some(Box::new(move |name| {
+                    (name == stop).then(|| {
+                        seen.set(seen.get() + 1);
+                        false
+                    })
+                })));
+                let attempt = write(&git, &place);
+                set_failpoint(None);
+                assert!(reached.get() > 0, "{kind:?}: {step} was not reached");
+                match attempt {
+                    Err(error) => said.push_str(&fixture.neutral(&format!("{step}: {error:#}\n"))),
+                    Ok(()) => said.push_str(&format!("{step}: done\n")),
+                }
+                formats::verify(repo);
+                let after = (formats::refs(repo), formats::index(repo), files_of(repo));
+                said.push_str(&format!(
+                    "{step}: as before: {}, {}, {}\n",
+                    before.0 == after.0,
+                    before.1 == after.1,
+                    before.2 == after.2
+                ));
+                for lock in ["index.lock", "HEAD.lock", "config.lock"] {
+                    assert!(!place.git_directory.join(lock).exists(), "{kind:?}, {step}: {lock} is left");
+                }
+                let again = write(&git, &place).map_err(|error| fixture.neutral(&format!("{error:#}")));
+                said.push_str(&format!("{step}, again: {again:?}\n{}", fixture.neutral(&formats::status(repo))));
+                formats::verify(repo);
+            }
+        }
+        said
+    });
+}
+
+impl Pair {
+    fn stash(&mut self, step: u64, message: Option<&str>, untracked: bool) -> Outcome {
+        let what = format!("stash {message:?}, untracked {untracked}");
+        self.done(step, &what, |git, place| git.stash(place, message, untracked, &Cancel::new()).map(drop))
+    }
+
+    fn apply_stash(&mut self, step: u64, index: usize, delete: bool) -> Outcome {
+        self.done(step, &format!("apply stash {index}, delete {delete}"), |git, place| {
+            let entry = git.stashes(place)?.remove(index);
+            git.apply_stash(place, &entry, delete, &Cancel::new()).map(drop)
+        })
+    }
+
+    fn drop_stash(&mut self, step: u64, index: usize) -> Outcome {
+        self.done(step, &format!("drop stash {index}"), |git, place| {
+            let entry = git.stashes(place)?.remove(index);
+            git.drop_stash(place, &entry, &Cancel::new())
+        })
+    }
+}
+
+#[test]
+fn stashes_are_made_applied_and_dropped_as_by_git() {
+    in_both_formats(|kind| {
+        let mut pair = Pair::new(kind, "stashes");
+        // staged, changed, deleted and new files are there, and two stashes
+        pair.stash(100, Some("größer"), false).unwrap();
+        pair.stash(101, None, true).unwrap();
+        pair.stash(102, Some("nothing"), true).unwrap();
+        pair.apply_stash(103, 1, false).unwrap();
+        // what is there now is in the way of the same again
+        pair.apply_stash(104, 1, false).unwrap_err();
+        pair.git(105, &["reset", "--quiet", "--hard"]);
+        pair.apply_stash(106, 0, true).unwrap();
+        pair.git(107, &["add", "--all"]);
+        pair.git(107, &["commit", "--quiet", "-m", "what came back"]);
+        pair.drop_stash(108, 1).unwrap();
+        pair.drop_stash(110, 0).unwrap();
+        pair.drop_stash(111, 0).unwrap();
+        // the last one is gone, and its reference with it
+        pair.write("src/code.txt", "changed again\n");
+        pair.stash(112, None, false).unwrap();
+        pair.apply_stash(113, 0, true).unwrap();
+        let said = pair.finish(11);
+        // one that is packed is refused, with both formats
+        let fixture = formats::make(kind, "stashes_packed");
+        git_at(100, &fixture.repo, &["pack-refs", "--all"]);
+        let git = common::native(dated(101));
+        let place = git.open(&fixture.repo).unwrap();
+        let entry = git.stashes(&place).unwrap().remove(0);
+        let before = (formats::refs(&fixture.repo), formats::reflogs(&fixture.repo));
+        let error = git.drop_stash(&place, &entry, &Cancel::new()).unwrap_err();
+        assert!(sgd_core::unsupported(&error).is_some_and(|why| why.requirement.contains("packed-refs")), "{error:#}");
+        assert_eq!((formats::refs(&fixture.repo), formats::reflogs(&fixture.repo)), before, "{kind:?}");
+        said
+    });
+}
+
+/// Where the file has changed since, the stash is merged into it. Git writes a conflict into the files; the engine refuses
+/// one by its name, changes nothing and keeps the stash, with both formats.
+#[test]
+fn a_stash_is_merged_as_by_git_with_a_conflict_too() {
+    in_both_formats(|kind| {
+        let mut pair = Pair::new(kind, "stashes_merged");
+        pair.git(100, &["reset", "--quiet", "--hard"]);
+        let text = |second: &str, last: &str| -> String {
+            (1..=20)
+                .map(|number| match number {
+                    2 => format!("{second}\n"),
+                    19 => format!("{last}\n"),
+                    _ => format!("line {number}\n"),
+                })
+                .collect()
+        };
+        pair.write("merged.txt", &text("two", "nineteen"));
+        pair.git(100, &["add", "merged.txt"]);
+        pair.git(100, &["commit", "--quiet", "-m", "base"]);
+        pair.write("merged.txt", &text("stashed", "nineteen"));
+        pair.stash(101, Some("to merge"), false).unwrap();
+        pair.write("merged.txt", &text("two", "committed"));
+        pair.git(102, &["commit", "--quiet", "--all", "-m", "elsewhere"]);
+        pair.apply_stash(103, 0, false).unwrap();
+        pair.git(104, &["reset", "--quiet", "--hard"]);
+        pair.write("merged.txt", &text("against it", "committed"));
+        pair.git(105, &["commit", "--quiet", "--all", "-m", "at the same place"]);
+        // the conflict is written into the files, and the stash stays, for a pop too
+        let stashes = git_at(105, &pair.ours.repo, &["stash", "list"]);
+        for (step, delete) in [(106, false), (108, true)] {
+            pair.apply_stash(step, 0, delete).unwrap();
+            for repo in [&pair.ours.repo, &pair.theirs.repo] {
+                assert_eq!(git_at(step, repo, &["ls-files", "--unmerged"]).lines().count(), 3, "{kind:?}");
+                assert_eq!(git_at(step, repo, &["stash", "list"]), stashes, "{kind:?}");
+            }
+            assert_eq!(files_of(&pair.ours.repo), files_of(&pair.theirs.repo), "{kind:?}");
+            pair.git(step + 1, &["reset", "--quiet", "--hard"]);
+        }
+        pair.finish(4)
+    });
+}
+
+/// The stash that `merge --autostash` keeps is a commit in no list; what brings it back is `git stash apply <commit>`.
+#[test]
+fn the_stash_of_a_merge_comes_back_as_by_git() {
+    in_both_formats(|kind| {
+        let mut pair = Pair::new(kind, "autostash");
+        let ids: Vec<String> = [&pair.ours, &pair.theirs]
+            .map(|fixture| {
+                let id = git_at(100, &fixture.repo, &["stash", "create"]);
+                git_at(101, &fixture.repo, &["reset", "--quiet", "--hard"]);
+                id.trim().to_string()
+            })
+            .to_vec();
+        assert_eq!(ids[0], ids[1], "{kind:?}");
+        let git = common::native(dated(102));
+        let place = git.open(&pair.ours.repo).unwrap();
+        let ours = told(sgd_core::native_write::apply_autostash(&git, &place, &ids[0]).map(drop));
+        git_at(102, &pair.theirs.repo, &["stash", "apply", "--quiet", &ids[1]]);
+        pair.compare("the stash of a merge", ours, Ok(()));
+        assert_eq!(files_of(&pair.ours.repo), files_of(&pair.theirs.repo), "{kind:?}");
+        pair.finish(1)
     });
 }

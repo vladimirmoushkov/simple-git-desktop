@@ -344,3 +344,8 @@ fn a_conflict_with_an_empty_file_keeps_its_labels() {
     }
     assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
 }
+
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
+}

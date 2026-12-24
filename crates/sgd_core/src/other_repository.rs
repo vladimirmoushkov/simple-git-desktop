@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 /// What the engine does not write yet in another repository, of what Git makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UnwrittenFormat {
+    /// Where the repository of the call has SHA-256 names.
+    Sha1,
     Sha256,
     References,
 }
@@ -30,6 +32,7 @@ impl UnwrittenFormat {
     /// The end of a sentence that starts with the repository's name.
     pub(crate) fn reason(self) -> &'static str {
         match self {
+            UnwrittenFormat::Sha1 => "uses SHA-1 object names, and this repository uses SHA-256 ones",
             UnwrittenFormat::Sha256 => "uses SHA-256 object names, which the built-in engine does not write yet",
             UnwrittenFormat::References => {
                 "keeps its references in a reftable (extensions.refStorage), which the built-in engine does not write yet"
@@ -57,11 +60,16 @@ impl NotOpened {
 
 /// The repository at `folder` (or at the Git folder `folder`), or why it is not one the engine works in.
 pub(crate) fn open(folder: &Path) -> Result<Repository, NotOpened> {
+    open_with(folder, Format::Sha1)
+}
+
+/// As [`open`], for a write that takes a repository with the object names `ids`: a push into a folder.
+pub(crate) fn open_with(folder: &Path, ids: Format) -> Result<Repository, NotOpened> {
     let repository = Repository::open(folder).map_err(|error| match refused_format(&error) {
         Some(format) => NotOpened::Format(format),
         None => NotOpened::Git(error),
     })?;
-    match special_format(&repository).map_err(NotOpened::Git)? {
+    match special_format(&repository, ids).map_err(NotOpened::Git)? {
         Some(format) => Err(NotOpened::Format(format)),
         None => Ok(repository),
     }
@@ -94,6 +102,11 @@ pub(crate) fn is_repository(folder: &Path) -> bool {
 /// `write_guard` to say.
 pub(crate) fn formats_of(repository: &Repository) -> Result<Formats, git2::Error> {
     let own = repository.config()?.open_level(git2::ConfigLevel::Local);
+    if let Ok(own) = &own
+        && let Some(wrong) = crate::object_id::format_from_an_include(own)?
+    {
+        return Err(git2::Error::from_str(&wrong));
+    }
     let ids = Format::of(repository)?;
     if Format::named_in(&own)? != ids {
         // (the engine asks the configuration again later, without libgit2)
@@ -102,23 +115,23 @@ pub(crate) fn formats_of(repository: &Repository) -> Result<Formats, git2::Error
     Ok(Formats { ids, tables: crate::ref_store::tables_named_in(&own)? })
 }
 
-/// What is not SHA-1 with references in files. Git takes the two extensions from the repository's own `config` only.
-fn special_format(repository: &Repository) -> Result<Option<UnwrittenFormat>, git2::Error> {
+/// What is not `ids` with references in files. Git takes the two extensions from the repository's own `config` only.
+fn special_format(repository: &Repository, ids: Format) -> Result<Option<UnwrittenFormat>, git2::Error> {
     let kept = formats_of(repository)?;
-    Ok(match (kept.ids, kept.tables) {
-        (Format::Sha256, _) => Some(UnwrittenFormat::Sha256),
-        (Format::Sha1, true) => Some(UnwrittenFormat::References),
-        (Format::Sha1, false) => None,
+    Ok(match kept.ids {
+        Format::Sha256 if ids != kept.ids => Some(UnwrittenFormat::Sha256),
+        Format::Sha1 if ids != kept.ids => Some(UnwrittenFormat::Sha1),
+        _ => kept.tables.then_some(UnwrittenFormat::References),
     })
 }
 
-/// The refusal of a clone, a fetch or a pull whose source has names of the other format. `source` is the format there.
-/// Git exchanges nothing between the two either. No address: it may hold a password.
+/// The refusal of a submodule's clone, a fetch or a pull whose source has names of the other format, `source`. Git exchanges
+/// nothing between the two either. No address: it may hold a password.
 fn source_of_the_other_format(source: Format) -> anyhow::Error {
     let words = match source {
         Format::Sha256 => {
-            "The remote repository uses SHA-256 object names. Simple Git Desktop can't clone it, and a repository with \
-             SHA-1 names can't fetch from it. Nothing was changed."
+            "The remote repository uses SHA-256 object names, and a repository with SHA-1 names can't fetch from it. \
+             Nothing was changed."
         }
         Format::Sha1 => {
             "The remote repository uses SHA-1 object names, and a repository with SHA-256 names can't fetch from it. \
@@ -165,15 +178,15 @@ fn other_format_in(error: &git2::Error, cancel: &Cancel) -> Option<Format> {
     Some(source)
 }
 
-/// Why a clone of the folder `source` is not started, or None: also when its format cannot be read, so that the clone
-/// itself says what is wrong.
+/// Why a submodule is not cloned from the folder `source` into a repository with SHA-1 names, or None: also when its format
+/// cannot be read, so that the clone itself says what is wrong.
 pub(crate) fn refused_source(source: &Path) -> Option<anyhow::Error> {
     (format_of_source(source)? == Format::Sha256).then(|| source_of_the_other_format(Format::Sha256))
 }
 
 /// The object format of the repository at `source` (a checkout, a linked worktree, a bare repository), from the `config`
 /// of its common folder, without opening it. None: there is no repository, or something cannot be read.
-fn format_of_source(source: &Path) -> Option<Format> {
+pub(crate) fn format_of_source(source: &Path) -> Option<Format> {
     // the path a file holds after `prefix`, from the folder `base`
     let path_in = |file: &Path, prefix: &[u8], base: &Path| -> Option<PathBuf> {
         let text = std::fs::read(file).ok()?;

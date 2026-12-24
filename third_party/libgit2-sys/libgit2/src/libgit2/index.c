@@ -13,6 +13,7 @@
 #include "str.h"
 #include "tree.h"
 #include "tree-cache.h"
+#include "buf.h"
 #include "hash.h"
 #include "iterator.h"
 #include "pathspec.h"
@@ -934,6 +935,41 @@ int git_index_write_tree_to(
 	GIT_ASSERT_ARG(repo);
 
 	return git_tree__write_index(oid, index, repo);
+}
+
+/*
+ * Simple Git Desktop: the content of the TREE extension as it is in memory
+ * (empty when there is none), and other content in its place (none when `len`
+ * is 0). Nothing checks what is put in against the entries: that is the
+ * caller's work. See third_party/libgit2-sys/README.md, patch 59.
+ */
+int git_index__tree_cache(git_buf *out, git_index *index)
+{
+	GIT_ASSERT_ARG(out);
+	GIT_ASSERT_ARG(index);
+
+	if (index->tree == NULL)
+		return 0;
+
+	GIT_BUF_WRAP_PRIVATE(out, git_tree_cache_write, index->tree);
+}
+
+int git_index__set_tree_cache(git_index *index, const char *buffer, size_t len)
+{
+	int error = 0;
+
+	GIT_ASSERT_ARG(index);
+
+	index->tree = NULL;
+	git_pool_clear(&index->tree_pool);
+
+	if (len > 0 && (error = git_tree_cache_read(&index->tree, buffer, len,
+			index->oid_type, &index->tree_pool)) < 0) {
+		index->tree = NULL;
+		git_pool_clear(&index->tree_pool);
+	}
+
+	return error;
 }
 
 size_t git_index_entrycount(const git_index *index)
@@ -4029,6 +4065,9 @@ int git_indexwriter_init(
 
 		return error;
 	}
+
+	/* Simple Git Desktop: README.md, patch 34 */
+	writer->file.fsync_how = p_fsync_wanted(P_FSYNC_INDEX, 0);
 
 	writer->should_write = 1;
 

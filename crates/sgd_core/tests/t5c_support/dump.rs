@@ -21,7 +21,13 @@ pub fn mask_times(line: &str) -> String {
     }
 }
 
+/// How long an id of this program's repositories is (see `common::again_with_sha256_names`).
+fn id_bytes() -> usize {
+    if std::env::var_os("GIT_DEFAULT_HASH").is_some_and(|name| name == "sha256") { 32 } else { 20 }
+}
+
 pub fn parse_index(bytes: &[u8]) -> String {
+    let id = id_bytes();
     if bytes.len() < 32 || &bytes[..4] != b"DIRC" {
         return format!("not an index ({} bytes)", bytes.len());
     }
@@ -32,12 +38,12 @@ pub fn parse_index(bytes: &[u8]) -> String {
     for _ in 0..count {
         let start = at;
         let (mode, size) = (be(at + 24), be(at + 36));
-        let sha: String = bytes[at + 40..at + 60].iter().map(|b| format!("{b:02x}")).collect();
-        let flags = u16::from_be_bytes(bytes[at + 60..at + 62].try_into().unwrap());
-        let mut path_at = at + 62;
+        let sha: String = bytes[at + 40..at + 40 + id].iter().map(|b| format!("{b:02x}")).collect();
+        let mut path_at = at + 42 + id;
+        let flags = u16::from_be_bytes(bytes[path_at - 2..path_at].try_into().unwrap());
         let mut extended = 0;
         if version >= 3 && flags & 0x4000 != 0 {
-            extended = u16::from_be_bytes(bytes[at + 62..at + 64].try_into().unwrap());
+            extended = u16::from_be_bytes(bytes[path_at..path_at + 2].try_into().unwrap());
             path_at += 2;
         }
         let end = bytes[path_at..].iter().position(|b| *b == 0).unwrap() + path_at;
@@ -46,7 +52,7 @@ pub fn parse_index(bytes: &[u8]) -> String {
         let length = if version >= 4 { end + 1 - start } else { (end + 1 - start).div_ceil(8) * 8 };
         at = start + length;
     }
-    let end = bytes.len() - 20;
+    let end = bytes.len() - id;
     while at + 8 <= end {
         let sig = String::from_utf8_lossy(&bytes[at..at + 4]).into_owned();
         let size = be(at + 4) as usize;

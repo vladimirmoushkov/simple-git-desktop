@@ -30,24 +30,35 @@
 //! - `similar files`: a file that could be the rename of more than one other file (not in a folder only one side changed,
 //!   which is not read: see [`both_sides`]; the same holds for the rename limit).
 //! - `rename meets change`: a rename, or a file a lot like the one it replaced, and the other side changed either end.
+//!   A file that each side moved to a place of its own, and one moved onto another file, are laid out ([`moved_names`]).
+//! - `moved files meet`: one of those with attributes of its own, a binary file that both sides changed, an empty file at the
+//!   new name while the moved one is in conflict (Git commits the markers), or an edit that Git would drop.
 //! - `kind change`: a path changed between file, link, folder and submodule, and the other side changed it too.
-//! - `mode change`: the mode of a file changed on one side and the other side moved the file.
+//! - `mode change`: the mode of a file changed on one side and the other side moved the file, or the file is binary and the
+//!   two sides did not leave it the same.
 //! - `many changes`: one side added and removed more paths than are looked at for renames, and the other side touched
 //!   one of them.
 //! - `submodule`: a submodule changed on both sides (Git may merge it by looking inside the submodule).
-//! - `criss-cross`: more than one merge base, and merging the bases conflicts. (The bases are merged by the same rules, at
-//!   every level: see [`merged_bases`]. What is refused there has its own reason. Bases of one date are merged in every
-//!   order, since Git's is not known: refused when that gives another tree.)
+//! - `criss-cross`: more than one merge base, and merging the bases conflicts in something else than the text of a file,
+//!   which goes on with its markers as in Git ([`conflicting_bases`]). (The bases are merged by the same rules, at
+//!   every level: see [`merged_bases`]. What is refused there has its own reason. Bases of one date are merged in the
+//!   order Git takes them; with a commit-graph, where that is not known, in every order: refused when that gives another
+//!   tree.)
 //! - `case`: core.ignorecase is on and two paths differ only in capitals, one of them a path the merge writes or a folder
 //!   of one. A merge built from the changed folders does not read what one side did in a folder of its own, so this is
 //!   asked for its result ([`case_clash`]), before anything is written. libgit2's merge follows `core.ignorecase` in its
 //!   own index, so it is refused before it, for a path either side changed. A clash that is in the checkout already is
 //!   merged, as Git merges it.
 
+mod moved_names;
+
 use super::checkout_guards::Change;
+use super::merge_state::Labels;
 use crate::native_patch::attributes::{Attributes, NoIndex, Setting};
 use anyhow::Result;
 use git2::{Delta, DiffFindOptions, DiffOptions, Index, MergeFileOptions, MergeOptions, Oid, Repository, Tree};
+use moved_names::Meetings;
+pub(super) use moved_names::settled;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Why a merge is not computed here.
@@ -106,6 +117,19 @@ pub struct MergedEntry {
     pub id: Oid,
 }
 
+/// A file that one side moved, and what the other did to it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Moved {
+    pub from: Vec<u8>,
+    pub to: Vec<u8>,
+    /// Our side moved it to `to`.
+    pub by_ours: bool,
+    /// Where the other side moved it.
+    pub other: Option<Vec<u8>>,
+    /// The other side deleted it.
+    pub deleted: bool,
+}
+
 pub struct Computed {
     /// libgit2's merged index, when libgit2 made the merge; `None` when it was built from the changed folders.
     pub index: Option<Index>,
@@ -117,10 +141,13 @@ pub struct Computed {
     pub conflicts: Vec<Vec<u8>>,
     /// The trees of our side, their side and the base: folders the merge left as one of them are not written again.
     pub known_trees: Vec<Oid>,
-    /// Regular files both sides changed, each to another content: Git says `Auto-merging <path>` for each (empty with several bases).
+    /// Regular files both sides changed, each to another content: Git says `Auto-merging <path>` for each.
     pub auto_merged: Vec<Vec<u8>>,
-    /// Some rename was lifted: the conflicts are laid out as Git's relocation does, and their messages are not worded.
-    pub relocated: bool,
+    /// The files that one side moved and the other changed, deleted or moved elsewhere: a conflict there names both names.
+    pub moves: Vec<Moved>,
+    /// The moved files that met another file, or were moved to two places: `entries` has their versions as the commits have
+    /// them, and [`moved_names::settled`] what Git leaves.
+    pub(super) meetings: Meetings,
     /// The merge was built from the folders the two sides changed ([`Route::Changed`]), not by libgit2's merge.
     pub from_changes: bool,
     /// The diff the contents were merged with: a conflict is laid out with the same one.
@@ -205,6 +232,14 @@ impl Computed {
         self.conflicts.is_empty()
     }
 
+    /// `entries` as Git leaves them when the two sides are called `ours` and `theirs`: a moved file that met another holds
+    /// its merged version, with those names at its markers.
+    pub fn laid_out(&self, repo: &Repository, ours: &str, theirs: &str) -> Result<Vec<MergedEntry>> {
+        let base = self.bases.first().copied();
+        let labels = Labels { ours: ours.to_string(), ..Labels::for_merge(theirs, base, self.bases.len() > 1, 7) };
+        Ok(settled(repo, self, &labels, super::merge_state::conflict_style(repo))?.entries.into_owned())
+    }
+
     /// Writes the tree of a clean merge. `Index::write_tree_to` checks that every blob exists, which costs a file
     /// lookup for each of the files of the tree when the objects are loose (seconds, with 10,000 files); the entries come
     /// from commits, so the objects are known to be there.
@@ -248,6 +283,18 @@ impl Computed {
         Ok(out)
     }
 }
+
+/// A result that holds a file and a folder of one name. It is found before anything is changed.
+#[derive(Debug)]
+pub struct BothNames(String);
+
+impl std::fmt::Display for BothNames {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the result would hold '{}' both as a file and as a folder, which Git never writes", self.0)
+    }
+}
+
+impl std::error::Error for BothNames {}
 
 /// The tree of `entries` (paths relative to it, sorted), each directory written once, bottom up. The object is built
 /// by hand: libgit2's tree builder looks each entry up in the object database, as `write_tree_to` does. `known` are
@@ -299,6 +346,13 @@ fn write_level(repo: &Repository, entries: &[(&[u8], u32, Oid)], known: &[Tree<'
             }
         }
     }
+    // Git writes no tree with a file and a folder of one name (`verify_cache`): it would hide one of them
+    let mut names: Vec<&[u8]> = level.iter().map(|(_, name, ..)| name.as_slice()).collect();
+    names.sort_unstable();
+    if let Some(pair) = names.windows(2).find(|pair| pair[0] == pair[1]) {
+        let name = String::from_utf8(pair[0].to_vec()).unwrap_or_else(|_| pair[0].escape_ascii().to_string());
+        return Err(anyhow::Error::new(BothNames(name)));
+    }
     level.sort_by(|a, b| a.0.cmp(&b.0));
     let mut bytes: Vec<u8> = Vec::new();
     for (_, name, mode, id) in &level {
@@ -307,7 +361,7 @@ fn write_level(repo: &Repository, entries: &[(&[u8], u32, Oid)], known: &[Tree<'
         bytes.push(0);
         bytes.extend_from_slice(id.as_bytes());
     }
-    let id = Oid::hash_object(git2::ObjectType::Tree, &bytes)?;
+    let id = crate::object_id::Format::of(repo)?.hash(git2::ObjectType::Tree, &bytes)?;
     if known.iter().any(|tree| tree.id() == id) {
         return Ok(id);
     }
@@ -329,8 +383,9 @@ pub enum Algorithm {
 }
 
 impl Algorithm {
-    /// What Git's merge, cherry-pick and stash apply take: `diff.algorithm`, else the histogram (`init_ui_merge_options`
-    /// in merge-ort.c). Git stops at any other value; it is refused by name here.
+    /// The diff that merges, cherry-picks and stash applies are made with: the one `diff.algorithm` names, else the
+    /// histogram (test `a_clean_merge_has_gits_text_where_the_algorithms_differ`). A name that is none of them is
+    /// refused, where `git merge` stops too (test `an_algorithm_git_does_not_know_is_declined_by_name`).
     pub fn of_merges(config: &git2::Config) -> std::result::Result<Algorithm, Refusal> {
         const KEY: &str = "diff.algorithm";
         let Ok(entry) = config.get_entry(KEY) else { return Ok(Algorithm::Histogram) };
@@ -1134,9 +1189,10 @@ fn canonical(mode: u32) -> bool {
     matches!(mode, 0o100644 | 0o100755 | 0o120000 | 0o160000)
 }
 
-/// Whether Git's `ort` opens every folder `side` changed instead of taking it whole (its `relevant_sources`): `side`
-/// deleted a file that may be the source of a rename that matters, because the other side changed or deleted that file
-/// too, or added a file to a folder `side` removed. It does so whatever `merge.renames` says.
+/// Whether the folders `side` changed are gone through entry by entry instead of being taken whole: `side` deleted a
+/// file that the other side changed or deleted too (one end of a move that may matter), or removed a folder the other
+/// side added a file to. This decides which old modes and empty folders stay in the merged tree, as `git merge` leaves
+/// them (test `old_modes_and_empty_folders_are_kept_or_cleaned_as_git_does`). `merge.renames` is not asked.
 fn opens_its_folders(side: &Side, other: &Side) -> bool {
     side.deleted.keys().any(|path| {
         other.modified.contains_key(path) || other.deleted.contains_key(path) || other.typechanged.contains(path)
@@ -1424,11 +1480,10 @@ fn side(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, detect: bool) -> Res
     if detect { with_renames(repo, base, tip, out) } else { Ok(out) }
 }
 
-/// The two sides of a merge of one base. With `whole`, a folder that only one side changed is not opened, as Git does
-/// not open it (merge-ort.c, `possible_trivial_merges`): the other side did nothing in it, so nothing in it can meet a
-/// change of the other side, and the merge takes the folder by its id. Only a move with one end elsewhere could make its
-/// content matter, so a side is read completely when, in the folders that were opened, it deleted anything, changed the
-/// kind of anything, or added a path the other side touched as well.
+/// The two sides of a merge of one base. With `whole`, a folder that only one side changed is not read: nothing in it
+/// can meet a change of the other side, and the merge takes it by its id. A move with one end elsewhere could make its
+/// content matter, so a side is read completely when, in the folders that were read, it deleted anything, changed the
+/// kind of anything, or added or deleted a path the other side touched as well.
 fn both_sides(
     repo: &Repository,
     [base, ours, theirs]: [&Tree<'_>; 3],
@@ -1744,7 +1799,7 @@ fn refuse_known_differences(
     mine: &Side,
     theirs: &Side,
     skip: &[&str],
-) -> std::result::Result<RenamePairs, Refusal> {
+) -> std::result::Result<(RenamePairs, Meetings), Refusal> {
     // whether either blob of a modified path has a NUL byte
     let binary = |side: &Side, path: &[u8]| {
         side.blobs.get(path).is_some_and(|(old, new)| {
@@ -1752,6 +1807,7 @@ fn refuse_known_differences(
         })
     };
     let mut lifted: RenamePairs = Vec::new();
+    let mut meetings = Meetings::default();
     for (a, b) in [(mine, theirs), (theirs, mine)] {
         if a.unpaired
             && let Some(path) = met_unpaired(a, b)
@@ -1770,7 +1826,8 @@ fn refuse_known_differences(
     if mine.ambiguous || theirs.ambiguous {
         gate!(skip, "similar files", "a moved file could come from more than one file");
     }
-    for (a, b, who) in [(mine, theirs, "this branch"), (theirs, mine, "the other branch")] {
+    for (a, b, by_ours) in [(mine, theirs, true), (theirs, mine, false)] {
+        let who = if by_ours { "this branch" } else { "the other branch" };
         // a rename (or a file that is a lot like the one it replaced) against anything done at either end of it
         for (src, dst) in &a.renames {
             if touched(b, src) || touched(b, dst) {
@@ -1797,6 +1854,9 @@ fn refuse_known_differences(
                 }
                 if reason == BOTH_RENAMED && renamed_alike(a, b, src, dst) {
                     // both moved the file: to one place, or each to a place of its own without touching the content
+                    continue;
+                }
+                if meetings.add(a, b, src, dst, by_ours) {
                     continue;
                 }
                 gate!(
@@ -1855,12 +1915,19 @@ fn refuse_known_differences(
         }
         // The mode of a file changed on one side and the other side moved it: Git carries the mode to the new name
         // (to both names, when both moved it), libgit2 does not; and a binary file whose mode changed on one side and
-        // whose content changed on the other is a conflict to libgit2. Every other meeting of a mode change with an
-        // edit, a deletion or the same mode change is merged the same way.
+        // whose content changed on the other is a conflict to libgit2 (not one both sides left with one content and one
+        // mode). Every other meeting of a mode change with an edit, a deletion or the same mode change is merged the
+        // same way.
         for (path, (old, new)) in &a.modified {
+            let alike = || {
+                let content = |side: &Side| side.blobs.get(path).map(|(_, id)| *id);
+                b.modified.get(path).is_some_and(|(_, mode)| mode == new)
+                    && content(a).is_some()
+                    && content(a) == content(b)
+            };
             if old != new
                 && (b.renames.iter().any(|(src, dst)| src == path || dst == path)
-                    || (touched(b, path) && (binary(a, path) || binary(b, path))))
+                    || (touched(b, path) && !alike() && (binary(a, path) || binary(b, path))))
             {
                 gate!(
                     skip,
@@ -1873,7 +1940,7 @@ fn refuse_known_differences(
             }
         }
     }
-    Ok(lifted)
+    Ok((lifted, meetings))
 }
 
 const SOURCE_EDITED: &str = "rename meets change: source edited";
@@ -2232,7 +2299,7 @@ pub fn compute(repo: &Repository, ours: Oid, theirs: Oid) -> Result<std::result:
 
 /// [`compute`] with the merge base given instead of found (`git merge-tree --write-tree --merge-base=<base>`): the same
 /// rules and the same refusals. A cherry-pick merges with the picked commit's parent as the base, a stash apply with
-/// the stash's first parent.
+/// the stash's first parent. Our side may be a tree, as a pick that commits nothing merges into the index.
 pub fn compute_with_base(
     repo: &Repository,
     base: Oid,
@@ -2278,16 +2345,20 @@ fn compute_inner(
         Some(base) => vec![base],
         None => merge_bases(repo, &[ours, theirs])?,
     };
-    let tree = |commit: Oid| -> Result<Tree<'_>> { Ok(repo.find_commit(commit)?.tree()?) };
+    let tree = |id: Oid| -> Result<Tree<'_>> { Ok(repo.find_object(id, None)?.peel_to_tree()?) };
     let base = match bases.as_slice() {
         [] => return Ok(refuse("unrelated", "the two histories have no commit in common")),
         [one] => tree(*one)?,
-        several => match merged_bases(repo, several, skip, route)? {
+        several => match merged_bases(repo, several, [&Tip::Commit(ours), &Tip::Commit(theirs)], 1, skip, route)? {
             Ok(tree) => tree,
             Err(refusal) => return Ok(Err(refusal)),
         },
     };
-    compute_trees(repo, bases, [&base, &tree(ours)?, &tree(theirs)?], skip, route)
+    let mut answer = compute_trees(repo, bases, [&base, &tree(ours)?, &tree(theirs)?], skip, route)?;
+    if let Ok(computed) = &mut answer {
+        computed.meetings.their_commit = Some(theirs);
+    }
+    Ok(answer)
 }
 
 /// The best common ancestors of the first commit and a merge of the others.
@@ -2299,16 +2370,19 @@ fn merge_bases(repo: &Repository, commits: &[Oid]) -> Result<Vec<Oid>> {
     }
 }
 
-/// The tree several merge bases are merged into before the two sides are merged with it (merge-ort.c,
-/// `merge_ort_internal`): the first two with their own merge base, the result with the third, and so on, where a merge base
-/// that is not one commit is made the same way. Each of these merges is held to every rule here. One that conflicts is
-/// refused: Git goes on with its own text for the conflict.
+/// The one tree several merge bases are merged into before the two sides are merged over it: the first two over their
+/// own merge base, that result with the third, and so on; a base that is not one commit is made the same way. Where the
+/// text of a file conflicts, the merge goes on with the markers in it; another conflict is refused (see
+/// [`conflicting_bases`]). `depth` counts the levels, from 1.
 ///
-/// Git takes the bases oldest first. In what order it takes those of one date depends on its walk (and on a commit-graph),
-/// so every order of them has to give the same tree.
+/// The bases are taken in the order [`orders_of_bases`] gives. Where it gives several, each must lead to the same tree,
+/// or the merge is refused: the order can show in the result, which has to be that of `git merge` (test
+/// `bases_of_one_date_are_merged_in_gits_order_or_refused`).
 fn merged_bases<'r>(
     repo: &'r Repository,
     bases: &[Oid],
+    tips: [&Tip; 2],
+    depth: u16,
     skip: &[&str],
     route: Route,
 ) -> Result<std::result::Result<Tree<'r>, Refusal>> {
@@ -2318,10 +2392,10 @@ fn merged_bases<'r>(
             format!("they were merged into each other before, in commits of the same second, and {detail}"),
         ))
     };
-    let Some(orders) = orders_of_bases(repo, bases)? else { return ordered("there are too many of those") };
+    let Some(orders) = orders_of_bases(repo, bases, tips)? else { return ordered("there are too many of those") };
     let mut found: Option<Tree<'r>> = None;
     for order in &orders {
-        let tree = match merged_in_order(repo, order, skip, route)? {
+        let tree = match merged_in_order(repo, order, depth, skip, route)? {
             Ok(tree) => tree,
             refused => return Ok(refused),
         };
@@ -2333,22 +2407,65 @@ fn merged_bases<'r>(
     found.map(Ok).ok_or_else(|| anyhow::anyhow!("no order of the merge bases"))
 }
 
-/// The orders in which Git may take `bases`: by commit date, oldest first (commit-reach.c sorts what it found at the end),
+/// The orders in which Git may take `bases`: by commit date, oldest first
+/// (`merge_bases_of_generated_histories_come_in_gits_order`),
 /// with those of one date in every order. `None` when that is more than [`MOST_ORDERS`]. A date Git may read in another
 /// way than libgit2 (none, or outside what a commit-graph holds) could be any.
-fn orders_of_bases(repo: &Repository, bases: &[Oid]) -> Result<Option<Vec<Vec<Oid>>>> {
+fn orders_of_bases(repo: &Repository, bases: &[Oid], tips: [&Tip; 2]) -> Result<Option<Vec<Vec<Oid>>>> {
     let mut dated: Vec<(i64, Oid)> = Vec::new();
     for id in bases {
         dated.push((repo.find_commit(*id)?.time().seconds(), *id));
     }
+    let dates: BTreeSet<i64> = dated.iter().map(|(date, _)| *date).collect();
+    if dates.len() < dated.len()
+        && dates.iter().all(|date| READABLE_DATES.contains(date))
+        && !has_commit_graph(repo)
+        && let Some(order) = super::base_order::oldest_first(repo, tips, bases)?
+    {
+        return Ok(Some(vec![order]));
+    }
     Ok(orders_by_date(dated))
+}
+
+/// See [`super::orders_of_merge_bases`].
+pub(super) fn orders_of_merge_bases(repo: &Repository, tips: [Oid; 2]) -> Result<Option<Vec<Vec<Oid>>>> {
+    let bases = merge_bases(repo, &tips)?;
+    orders_of_bases(repo, &bases, [&Tip::Commit(tips[0]), &Tip::Commit(tips[1])])
+}
+
+/// The commit dates Git and libgit2 read alike, and a commit-graph holds.
+const READABLE_DATES: std::ops::Range<i64> = 1..1 << 34;
+
+/// A commit whose merge bases are asked: one of the repository, or a stand-in for the merge of two bases, which has
+/// those two as parents, has no date and is not written to the repository.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum Tip {
+    Commit(Oid),
+    Merged(std::rc::Rc<[Tip; 2]>),
+}
+
+/// Whether a commit-graph is there that Git may read: in the repository or in one it borrows objects from.
+fn has_commit_graph(repo: &Repository) -> bool {
+    // (a value that says neither yes nor no is as if it were on)
+    let off = |config: git2::Config| matches!(crate::config_value::flag(&config, "core.commitgraph"), Ok(Some(false)));
+    if repo.config().is_ok_and(off) {
+        return false;
+    }
+    let objects = repo.commondir().join("objects");
+    let info = objects.join("info");
+    let there = |path: std::path::PathBuf| std::fs::symlink_metadata(path).is_ok();
+    // (a repository that borrows objects is not followed further)
+    there(info.join("commit-graph"))
+        || there(info.join("commit-graphs"))
+        || there(info.join("alternates"))
+        || std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES").is_some()
 }
 
 /// The most orders of merge bases that are tried: each one is a merge of all of them.
 const MOST_ORDERS: usize = 12;
 
 fn orders_by_date(mut dated: Vec<(i64, Oid)>) -> Option<Vec<Vec<Oid>>> {
-    if dated.iter().any(|(date, _)| !(1..1 << 34).contains(date)) {
+    if dated.iter().any(|(date, _)| !READABLE_DATES.contains(date)) {
         dated.iter_mut().for_each(|(date, _)| *date = 0);
     }
     dated.sort_by_key(|(date, _)| *date);
@@ -2377,13 +2494,16 @@ fn orders_by_date(mut dated: Vec<(i64, Oid)>) -> Option<Vec<Vec<Oid>>> {
 fn merged_in_order<'r>(
     repo: &'r Repository,
     order: &[Oid],
+    depth: u16,
     skip: &[&str],
     route: Route,
 ) -> Result<std::result::Result<Tree<'r>, Refusal>> {
     let tree = |commit: Oid| -> Result<Tree<'r>> { Ok(repo.find_commit(commit)?.tree()?) };
     let mut done = vec![order[0]];
+    let mut made = Tip::Commit(order[0]);
     let mut merged = tree(order[0])?;
     for next in &order[1..] {
+        let tip = Tip::Commit(*next);
         let below = merge_bases(repo, &[&[*next][..], &done].concat())?;
         let base = match below.as_slice() {
             [] => {
@@ -2393,20 +2513,24 @@ fn merged_in_order<'r>(
                 ));
             }
             [one] => tree(*one)?,
-            several => match merged_bases(repo, several, skip, route)? {
+            several => match merged_bases(repo, several, [&made, &tip], depth + 1, skip, route)? {
                 Ok(tree) => tree,
                 refused => return Ok(refused),
             },
         };
         let answer = compute_trees(repo, below, [&base, &merged, &tree(*next)?], skip, route)?;
-        let computed = match answer {
-            Ok(computed) if computed.is_clean() => computed,
-            Ok(_) => {
-                return Ok(refuse(
-                    "criss-cross: bases conflict",
-                    "they were merged into each other before, and those merges conflict",
-                ));
-            }
+        let made_tree = match answer {
+            Ok(computed) if computed.is_clean() => match computed.write_tree(repo) {
+                Ok(written) => written,
+                Err(error) if error.is::<BothNames>() => {
+                    return Ok(refuse("criss-cross: a file and a folder", format!("of the bases' own merge, {error}")));
+                }
+                Err(error) => return Err(error),
+            },
+            Ok(computed) => match conflicting_bases(repo, &computed, depth)? {
+                Ok(tree) => tree,
+                Err(refusal) => return Ok(Err(refusal)),
+            },
             Err(Refusal { reason, detail, advice }) => {
                 const BEFORE: &str = "they were merged into each other before, and in those merges";
                 let detail = match detail.starts_with(BEFORE) {
@@ -2416,10 +2540,70 @@ fn merged_in_order<'r>(
                 return Ok(Err(Refusal { reason, detail, advice }));
             }
         };
-        merged = repo.find_tree(computed.write_tree(repo)?)?;
+        merged = repo.find_tree(made_tree)?;
         done.push(*next);
+        made = Tip::Merged(std::rc::Rc::new([made, tip]));
     }
     Ok(Ok(merged))
+}
+
+/// The tree of a merge of two merge bases that conflicts, `depth` levels below the merge asked for: each conflicting file
+/// with its markers, which is what Git takes as the base above. Only where the text of regular files conflicts. Git has a
+/// rule of its own for each of the others (the version of the base below for a deleted, a binary or a replaced file, new
+/// names for a move): those are refused.
+fn conflicting_bases(repo: &Repository, computed: &Computed, depth: u16) -> Result<std::result::Result<Oid, Refusal>> {
+    let refused = |path: &[u8], what: &str| {
+        Ok(refuse(
+            "criss-cross: bases conflict",
+            format!("they were merged into each other before, and in those merges '{}' {what}", path_text(path)),
+        ))
+    };
+    let mut rules: Option<ContentRules<'_>> = None;
+    for path in &computed.conflicts {
+        if computed
+            .moves
+            .iter()
+            .any(|moved| moved.from == *path || moved.to == *path || moved.other.as_ref() == Some(path))
+            || computed.meetings.holds(path)
+        {
+            return refused(path, "was moved and conflicts");
+        }
+        let stages: Vec<&MergedEntry> = computed.entries.iter().filter(|entry| entry.path == *path).collect();
+        if !(stages.iter().any(|entry| entry.stage == 2) && stages.iter().any(|entry| entry.stage == 3)) {
+            return refused(path, "was deleted on one side and changed on the other");
+        }
+        if stages.iter().any(|entry| entry.stage == 0 || kind_of(entry.mode) != 0) {
+            return refused(path, "conflicts and is not a file on every side");
+        }
+        let way = match computed.way(path) {
+            Some(known) => Ok(known),
+            None => {
+                if rules.is_none() {
+                    rules = Some(ContentRules::read(repo)?);
+                }
+                rules.as_ref().map_or(Ok(BuiltIn::Text), |rules| rules.way(path))
+            }
+        };
+        match way {
+            Ok(BuiltIn::Binary) => return refused(path, "conflicts and is not merged as text"),
+            Ok(BuiltIn::Text | BuiltIn::Union) => {}
+            Err(why) => return refused(path, &format!("conflicts, and its attributes cannot be read: {why}")),
+        }
+        for stage in &stages {
+            if computed.text(repo, stage.id)?.contains(&0) {
+                return refused(path, "conflicts and is binary");
+            }
+        }
+        if std::str::from_utf8(path).is_err() {
+            return refused(path, "conflicts, and its name is not readable text");
+        }
+    }
+    if let (Some(path), Some(file)) = (computed.conflicts.first(), marker_size_attribute(repo, computed)) {
+        return refused(path, &format!("conflicts, and {file} sets conflict-marker-size, which is not followed here"));
+    }
+    let labels = Labels::for_bases(depth, computed.bases.first().copied(), computed.bases.len() > 1, 7);
+    let style = super::merge_state::conflict_style(repo);
+    Ok(Ok(super::integrate::worked_tree(repo, computed, &labels, style, "merge")?.tree))
 }
 
 /// The merge of two trees with the tree of their merge base; `bases` are the commits that one is made from.
@@ -2499,8 +2683,7 @@ fn compute_reading(
             return Ok(Some(Err(refusal)));
         }
     }
-    let auto_merged: Vec<Vec<u8>> =
-        if bases.len() > 1 { Vec::new() } else { edited_on_both_sides(&mine, &theirs_side).into_iter().collect() };
+    let mut auto_merged: Vec<Vec<u8>> = edited_on_both_sides(&mine, &theirs_side).into_iter().collect();
     let pairable = |side: &Side| !side.added.is_empty() && !side.deleted.is_empty();
     // libgit2 reads the files of a rename search even when no path was added and removed on the same side (the cost
     // grows with the files changed); with nothing to pair there are no renames to find
@@ -2550,10 +2733,13 @@ fn compute_reading(
     {
         return Ok(Some(Err(refusal)));
     }
-    let lifted = match refuse_known_differences(repo, &mine, &theirs_side, skip) {
+    let (lifted, mut meetings) = match refuse_known_differences(repo, &mine, &theirs_side, skip) {
         Ok(found) => found,
         Err(refusal) => return Ok(Some(Err(refusal))),
     };
+    if let Err(refusal) = meetings.check(repo, &attributes, drivers.default.as_deref()) {
+        return Ok(Some(Err(refusal)));
+    }
     if settings.renames && settings.directory_renames {
         if let Err(refusal) = refuse_directory_renames(repo, base_tree, &mine, our_tree, &theirs_side, skip) {
             return Ok(Some(Err(refusal)));
@@ -2598,7 +2784,8 @@ fn compute_reading(
                 conflicts,
                 known_trees,
                 auto_merged,
-                relocated: false,
+                moves: Vec::new(),
+                meetings: Meetings::default(),
                 from_changes: true,
                 algorithm: settings.algorithm,
                 texts,
@@ -2653,6 +2840,11 @@ fn compute_reading(
             "a file was moved on one side and edited on the other, and that conflict cannot be shown here",
         )));
     }
+    if !meetings.is_empty()
+        && let Err(refusal) = meetings.settle_in(repo, &mut index, settings.algorithm, &mut auto_merged)?
+    {
+        return Ok(Some(Err(refusal)));
+    }
     let entries = entries_of(&index);
     // libgit2 merges the targets of a link both sides changed as text, by the attributes too; Git never does, it is a conflict
     let renames: Vec<_> = mine.renames.iter().chain(&theirs_side.renames).collect();
@@ -2671,7 +2863,30 @@ fn compute_reading(
             format!("'{}' is a file on one side and a folder on the other", path_text(path)),
         )));
     }
-    let relocated = !lifted.is_empty();
+    // a file moved and edited on one side, and edited on the other, is merged by content at its new name
+    for (from, to, _) in lifted.iter().filter(|(_, _, deleted)| !deleted) {
+        for (mover, other) in [(&mine, &theirs_side), (&theirs_side, &mine)] {
+            if let (Some((_, old)), Some((_, moved)), Some((_, edited))) =
+                (mover.deleted.get(from), mover.added.get(to), other.blobs.get(from))
+                && moved != old
+                && edited != old
+                && moved != edited
+            {
+                auto_merged.push(to.clone());
+            }
+        }
+    }
+    let mut moves: Vec<Moved> = Vec::new();
+    for (from, to, deleted) in lifted {
+        moves.push(Moved { by_ours: mine.added.contains_key(&to), from, to, other: None, deleted });
+    }
+    // (one that both sides moved, each to a place of its own: the others are refused above)
+    for (from, to) in &mine.renames {
+        for (_, other) in theirs_side.renames.iter().filter(|(source, other)| source == from && other != to) {
+            let (from, to, other) = (from.clone(), to.clone(), Some(other.clone()));
+            moves.push(Moved { from, to, by_ours: true, other, deleted: false });
+        }
+    }
     Ok(Some(Ok(Computed {
         index: Some(index),
         bases: bases.to_vec(),
@@ -2679,7 +2894,8 @@ fn compute_reading(
         conflicts,
         known_trees,
         auto_merged,
-        relocated,
+        moves,
+        meetings,
         from_changes: false,
         algorithm: settings.algorithm,
         texts: BTreeMap::new(),
@@ -2915,6 +3131,22 @@ mod tests {
                 put(files, &format!("{path}/{}", NAMES[rng.below(NAMES.len() as u64) as usize]), entry);
             }
         }
+    }
+
+    #[test]
+    fn a_file_and_a_folder_of_one_name_are_never_one_tree() {
+        let folder = std::env::temp_dir().join(format!("sgd-both-names-{}", std::process::id()));
+        let repo = Repository::init_bare(&folder).unwrap();
+        let blob = repo.blob(b"x").unwrap();
+        // (`d/h.c` sorts between the two)
+        let paths: [&[u8]; 4] = [b"d/h", b"d/h.c", b"d/h/x", b"k"];
+        let entries: Vec<(&[u8], u32, Oid)> = paths.iter().map(|path| (*path, 0o100644, blob)).collect();
+        let error = write_level(&repo, &entries, &[]).expect_err("both names").to_string();
+        let fine = write_level(&repo, &entries[1..], &[]);
+        drop(repo);
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(error.contains("'h' both as a file and as a folder"), "{error}");
+        fine.unwrap();
     }
 
     fn write_tree(repo: &Repository, files: &Files) -> Oid {

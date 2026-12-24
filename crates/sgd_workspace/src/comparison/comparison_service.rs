@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 use anyhow::Result;
 use sgd_core::{DiffKind, DiffRequest, Git, RepositoryLocation};
@@ -17,23 +17,18 @@ use super::timings::{self, Field};
 use crate::caching::LruCache;
 use crate::syntax::{self, Tokens};
 
-/// C#: `FileStamp`.
+/// C#: `FileStamp`. The text is another one after every write, also within one tick of the clock.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FileStamp {
-    len: u64,
-    modified: Option<SystemTime>,
-    created: Option<SystemTime>,
+    state: String,
     readonly: bool,
 }
 
-fn stamp(path: &Path) -> Option<FileStamp> {
-    let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_file())?;
-    Some(FileStamp {
-        len: meta.len(),
-        modified: meta.modified().ok(),
-        created: meta.created().ok(),
-        readonly: meta.permissions().readonly(),
-    })
+/// `state` is what the engine says of the file's content.
+fn stamp(path: &Path, state: Option<String>) -> Option<FileStamp> {
+    let state = state?;
+    let readonly = std::fs::metadata(path).is_ok_and(|meta| meta.permissions().readonly());
+    Some(FileStamp { state, readonly })
 }
 
 /// Inputs that change whenever an uncommitted comparison could change. C#: `WorktreeStamp`.
@@ -106,15 +101,17 @@ impl ComparisonService {
     }
 
     pub fn read_stamp(checkout: &RepositoryLocation, request: &DiffRequest, head: Option<&str>) -> WorktreeStamp {
-        let index = stamp(&checkout.git_directory.join("index"));
+        let index = checkout.git_directory.join("index");
+        let index = stamp(&index, sgd_core::index_state(&index));
+        let of_file = |file: PathBuf| stamp(&file, sgd_core::file_state(&file));
         let head = head.map(str::to_string);
         if request.kind == DiffKind::Index {
             return WorktreeStamp { index, file: None, old_file: None, head };
         }
         WorktreeStamp {
             index,
-            file: stamp(&request.directory.join(&request.path)),
-            old_file: request.old_path.as_ref().and_then(|old| stamp(&request.directory.join(old))),
+            file: of_file(request.directory.join(&request.path)),
+            old_file: request.old_path.as_ref().and_then(|old| of_file(request.directory.join(old))),
             head,
         }
     }

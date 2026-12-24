@@ -24,6 +24,11 @@ Modes
   certflip    TLS; like certswap, but the certificate depends only on the connection: the first connection gets the first
               --cert/--key pair, every later one the next (the last stays). A client that sends again on a new connection
               after it accepted the first certificate meets the second one there.
+  stall       speaks to one point and then says nothing more, keeping the connection. --at connect: reads and sends
+              nothing; --at tls (with --cert/--key): after the TLS handshake; --at request: after the whole request;
+              --at middle (with --git): answers as `git http-backend` would until the middle of an answer (half of the
+              pack of a fetch or clone, half of the advertisement with --middle-of advertisement), and reads only the
+              start of a push's pack. Logs `STALL` when it stops.
   hang        answers the first request's headers and then stops sending the body (a stalled transfer).
 
 A request that carries the header `X-Sgd-Secret` is logged with ` secret=yes`.
@@ -33,10 +38,12 @@ Prints `READY <port>` once it listens. The log has one line per event:
 """
 import argparse
 import base64
+import gzip
 import struct
 import os
 import socket
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -233,6 +240,106 @@ def silent(listener):
         held.append(connection)
 
 
+def stall_here(what):
+    log(f"STALL {what}")
+    time.sleep(3600)
+
+
+def read_request(stream):
+    """The method, the path and the headers of the next request; None when the connection ended."""
+    line = stream.readline().decode("latin-1").split()
+    if len(line) < 2:
+        return None
+    headers = {}
+    while True:
+        header = stream.readline().decode("latin-1").strip()
+        if not header:
+            return line[0], line[1], headers
+        name, _, value = header.partition(":")
+        headers[name.lower()] = value.strip()
+
+
+def read_body(stream, headers):
+    if headers.get("transfer-encoding", "").lower() != "chunked":
+        return stream.read(int(headers.get("content-length", "0")))
+    body = b""
+    while True:
+        size = int(stream.readline().split(b";")[0], 16)
+        body += stream.read(size)
+        stream.readline()
+        if size == 0:
+            return body
+
+
+def serve_git(connection, stream):
+    """Smart HTTP over the repositories below --root, up to the middle."""
+    while True:
+        request = read_request(stream)
+        if request is None:
+            return
+        method, path, headers = request
+        path, _, query = path.partition("?")
+        service = query.split("service=git-")[-1] if method == "GET" else path.rsplit("/git-", 1)[-1]
+        repository = os.path.join(ARGS.root, path.lstrip("/").split("/")[0])
+        command = [ARGS.git, service, "--stateless-rpc"]
+        if method == "GET":
+            head = f"# service=git-{service}\n".encode()
+            body = subprocess.run(command + ["--advertise-refs", repository], capture_output=True, check=True).stdout
+            body = b"%04x" % (len(head) + 4) + head + b"0000" + body
+            kind = f"application/x-git-{service}-advertisement"
+        elif service == "receive-pack" and headers.get("content-length") == "4":
+            # the small request before a large push, which only asks whether it may
+            stream.read(4)
+            connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-git-receive-pack-result\r\n"
+                               b"Content-Length: 0\r\n\r\n")
+            continue
+        elif service == "receive-pack":
+            stream.read(1024)
+            stall_here("in the pack that is sent")
+        else:
+            sent = read_body(stream, headers)
+            if headers.get("content-encoding") == "gzip":
+                sent = gzip.decompress(sent)
+            body = subprocess.run(command + [repository], input=sent, capture_output=True, check=True).stdout
+            kind = f"application/x-git-{service}-result"
+        connection.sendall(
+            f"HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+        )
+        if ARGS.middle_of == "advertisement" or method == "POST":
+            connection.sendall(body[: len(body) // 2])
+            stall_here("in the middle of the answer")
+        connection.sendall(body)
+
+
+def stall_one(connection, context):
+    try:
+        if ARGS.at == "connect":
+            stall_here("after connect")
+        if context:
+            connection = context.wrap_socket(connection, server_side=True)
+        if ARGS.at == "tls":
+            stall_here("after the TLS handshake")
+        stream = connection.makefile("rb")
+        if ARGS.at == "request":
+            request = read_request(stream)
+            if request and request[0] == "POST":
+                read_body(stream, request[2])
+            stall_here("after the request")
+        serve_git(connection, stream)
+    except Exception as error:
+        log(f"END {error!r}")
+
+
+def stall(listener):
+    context = None
+    if ARGS.cert:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(ARGS.cert[0], ARGS.key[0])
+    while True:
+        connection, _ = listener.accept()
+        threading.Thread(target=stall_one, args=(connection, context), daemon=True).start()
+
+
 def main():
     global ARGS
     p = argparse.ArgumentParser()
@@ -244,6 +351,9 @@ def main():
     p.add_argument("--status", type=int, default=500)
     p.add_argument("--cert", action="append", default=[])
     p.add_argument("--key", action="append", default=[])
+    p.add_argument("--at", choices=["connect", "tls", "request", "middle"])
+    p.add_argument("--git")
+    p.add_argument("--middle-of", dest="middle_of", default="pack")
     ARGS = p.parse_args()
     watch_parent()
     if ARGS.mode == "silent":
@@ -252,6 +362,13 @@ def main():
         listener.listen(16)
         print(f"READY {listener.getsockname()[1]}", flush=True)
         silent(listener)
+        return
+    if ARGS.mode == "stall":
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(16)
+        print(f"READY {listener.getsockname()[1]}", flush=True)
+        stall(listener)
         return
     server = Server(("127.0.0.1", 0), Handler)
     if ARGS.mode in ("certswap", "certflip"):

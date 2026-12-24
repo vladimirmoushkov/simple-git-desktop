@@ -52,11 +52,22 @@ pub(super) enum Kind {
     Unreadable,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct Seen {
     pub kind: Kind,
     pub len: u64,
     pub modified: Option<SystemTime>,
+    /// The change time and the number of a file or link, which show an edit whose modification time was put back. None
+    /// where the look did not learn them (Windows: only an open file tells its change time).
+    pub stamp: Option<(i64, u64)>,
+}
+
+/// The kind, the size and the modification time. The stamp is asked apart ([`Worker::is_as_seen`]): it also moves without an
+/// edit, and then the content decides.
+impl PartialEq for Seen {
+    fn eq(&self, other: &Seen) -> bool {
+        (self.kind, self.len, self.modified) == (other.kind, other.len, other.modified)
+    }
 }
 
 /// Whether what `meta` describes is a link, a junction or any other reparse point. The metadata says it by itself (its
@@ -83,10 +94,27 @@ fn seen_of(meta: &std::fs::Metadata, path: &Path) -> Seen {
     } else {
         Kind::File
     };
-    Seen { kind, len: meta.len(), modified: meta.modified().ok() }
+    #[cfg(unix)]
+    let stamp = {
+        let number = std::os::unix::fs::MetadataExt::ino(meta);
+        crate::native_lfs::change_stamp(path, meta)
+            .filter(|_| kind != Kind::Dir)
+            .and_then(|time| Some((i64::try_from(time).ok()?, number)))
+    };
+    #[cfg(not(unix))]
+    let stamp = None;
+    Seen { kind, len: meta.len(), modified: meta.modified().ok(), stamp }
 }
 
-const MISSING: Seen = Seen { kind: Kind::Missing, len: 0, modified: None };
+/// The same for a file that is open: it tells its change time (the number stays out, the handle is the file).
+#[cfg(windows)]
+fn seen_open(file: &std::fs::File, meta: &std::fs::Metadata, path: &Path) -> Seen {
+    let seen = seen_of(meta, path);
+    let stamp = if seen.kind == Kind::Dir { None } else { crate::native_lfs::change_stamp_of(file) };
+    Seen { stamp: stamp.and_then(|time| Some((i64::try_from(time).ok()?, 0))), ..seen }
+}
+
+pub(super) const MISSING: Seen = Seen { kind: Kind::Missing, len: 0, modified: None, stamp: None };
 
 /// [`see`], and the metadata it was made from (None unless something is there that could be looked at).
 pub(super) fn see_with_metadata(path: &Path) -> (Seen, Option<std::fs::Metadata>) {
@@ -94,7 +122,7 @@ pub(super) fn see_with_metadata(path: &Path) -> (Seen, Option<std::fs::Metadata>
         Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
             (MISSING, None)
         }
-        Err(_) => (Seen { kind: Kind::Unreadable, len: 0, modified: None }, None),
+        Err(_) => (Seen { kind: Kind::Unreadable, ..MISSING }, None),
         Ok(meta) => (seen_of(&meta, path), Some(meta)),
     }
 }
@@ -161,7 +189,7 @@ pub(super) fn look_once(path: &Path, replacing: bool) -> Looked {
         match open_for_delete(path, READ_ATTRIBUTES) {
             Ok(file) => {
                 if let Ok(meta) = file.metadata() {
-                    let seen = seen_of(&meta, path);
+                    let seen = seen_open(&file, &meta, path);
                     let replace = if file_like(&seen) { Replace::Can } else { Replace::Ask };
                     return Looked { seen, meta: Some(meta), replace };
                 }
@@ -195,7 +223,7 @@ fn second_look(path: &Path) -> (Seen, Option<std::fs::Metadata>, Option<std::fs:
         match open_for_delete(path, READ_ATTRIBUTES | WRITE_ATTRIBUTES) {
             Ok(file) => {
                 if let Ok(meta) = file.metadata() {
-                    return (seen_of(&meta, path), Some(meta), Some(file));
+                    return (seen_open(&file, &meta, path), Some(meta), Some(file));
                 }
             }
             Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
@@ -496,6 +524,8 @@ pub(super) struct Prepared {
     /// something is there); no record is kept, since there is no second try; and the index entries, the files that
     /// failed and the names the disk cannot hold beside another go back to the caller (see [`Applied`]).
     pub first_checkout: bool,
+    /// The index goes with the working folder (see [`Token::without_the_index`]).
+    pub index_goes: bool,
 }
 
 impl Prepared {
@@ -530,6 +560,18 @@ impl Token {
     pub fn paths(&self) -> Vec<&str> {
         self.0.jobs.iter().map(|job| job.path.as_str()).collect()
     }
+
+    /// How many of the paths the proof saw on the disk as a file or a link.
+    pub(crate) fn files_seen(&self) -> usize {
+        self.0.jobs.iter().filter(|job| matches!(job.seen.kind, Kind::File | Kind::Link)).count()
+    }
+
+    /// The move leaves the entries of the files it removes in the index: a worktree is being removed, and its index goes
+    /// with its registration (taking 20,000 entries out one by one is work for nothing).
+    pub(crate) fn without_the_index(mut self) -> Token {
+        self.0.index_goes = true;
+        self
+    }
 }
 
 /// Why a move stopped halfway, with what is known.
@@ -550,9 +592,10 @@ pub struct Stopped {
 pub struct Applied {
     /// Files that could not be handled and were left as they are or as the old branch had them.
     pub notices: Vec<String>,
-    /// The paths of the files this move wrote and stat-ed itself, whose entries carry that stat: Git marks each of them
-    /// up to date when it writes the index (`checkout_entry` -> `update_ce_after_write`), so the write never reads them
-    /// again. Give them to [`IndexTxn::mark_fresh`](super::index_txn::IndexTxn::mark_fresh) before the commit.
+    /// The paths of the files this move wrote and stat-ed itself, whose entries carry that stat. Give them to
+    /// [`IndexTxn::mark_fresh`](super::index_txn::IndexTxn::mark_fresh) before the commit: else the write of the index
+    /// reads them again, and a file written with converted line ends gets size 0, which Git's index does not show (test
+    /// `the_files_a_switch_wrote_keep_their_size_in_the_index_like_git_does`).
     pub written: Vec<Vec<u8>>,
     /// The files, links and submodule folders this move created itself, in no particular order: a path is here only when
     /// the writer's own create (`create_new`, `create_dir`, or the rename of its temporary link) made it. A path whose
@@ -575,6 +618,8 @@ pub struct Applied {
 struct Made {
     files: Vec<PathBuf>,
     folders: Vec<PathBuf>,
+    /// For [`MadeList`] only: the files and links as this move left them.
+    left: Option<Vec<(PathBuf, Stat)>>,
 }
 
 impl Made {
@@ -586,8 +631,69 @@ impl Made {
         made.lock().unwrap_or_else(std::sync::PoisonError::into_inner).folders.push(path.to_path_buf());
     }
 
+    /// The file at `path` that this move made is gone again: whoever makes one there now made it himself.
+    fn undone(made: &Mutex<Made>, path: &Path) {
+        made.lock().unwrap_or_else(std::sync::PoisonError::into_inner).files.retain(|file| file != path);
+    }
+
+    /// Removes the folders this move made that hold nothing, the deepest first. For the end of a move in which a file
+    /// could not be written, when no worker needs a folder any more.
+    fn remove_empty_folders(made: &Mutex<Made>) {
+        let mut made = made.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        made.folders.sort_unstable_by_key(|folder| std::cmp::Reverse(folder.as_os_str().len()));
+        // (a folder with something in it is not removed, and never one through a link)
+        made.folders.retain(|folder| see(folder).kind != Kind::Dir || std::fs::remove_dir(folder).is_err());
+    }
+
+    /// The file or link at `path` is finished, or given up half-way: `meta` is what it is now.
+    fn left(made: &Mutex<Made>, path: &Path, meta: &std::fs::Metadata) {
+        if let Some(left) = &mut made.lock().unwrap_or_else(std::sync::PoisonError::into_inner).left {
+            left.push((path.to_path_buf(), stat_of(meta)));
+        }
+    }
+
     fn take(made: &Mutex<Made>) -> Made {
-        std::mem::take(&mut *made.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+        let mut made = made.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if made.left.is_some() {
+            // (somebody else reads the list too)
+            return Made { files: made.files.clone(), folders: made.folders.clone(), left: None };
+        }
+        std::mem::take(&mut *made)
+    }
+}
+
+/// What a move created, for a caller that takes it back when a later step fails ([`apply_recording`]). It is filled while
+/// the move runs, so it is right after a panic too.
+pub(crate) struct MadeList(Mutex<Made>);
+
+impl Default for MadeList {
+    fn default() -> MadeList {
+        MadeList(Mutex::new(Made { left: Some(Vec::new()), ..Made::default() }))
+    }
+}
+
+/// A file or link that a move made, and what it was like when the move was done with it. (Not known when the move ended
+/// without a word in the middle of it.)
+pub(crate) struct MadeFile {
+    pub path: PathBuf,
+    left: Option<Stat>,
+}
+
+impl MadeFile {
+    /// The file is still the one the move made, and nobody has written to it since: its size, its times and, where the
+    /// system tells it with them, its identity are the same.
+    pub(crate) fn is_untouched(&self) -> bool {
+        self.left.is_some() && std::fs::symlink_metadata(&self.path).ok().map(|meta| stat_of(&meta)) == self.left
+    }
+}
+
+impl MadeList {
+    /// The files and links, and the folders above them that the move made.
+    pub(crate) fn into_parts(self) -> (Vec<MadeFile>, Vec<PathBuf>) {
+        let Made { files, folders, left } = self.0.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut left: HashMap<PathBuf, Stat> = left.unwrap_or_default().into_iter().collect();
+        let file = |path: PathBuf| MadeFile { left: left.remove(&path), path };
+        (files.into_iter().map(file).collect(), folders)
     }
 }
 
@@ -943,10 +1049,11 @@ fn save_record(git_dir: &Path, jobs: &[&Job]) -> std::io::Result<()> {
         }
     }
     let temporary = git_dir.join(format!("{RECORD}.{}.tmp", std::process::id()));
-    std::fs::write(&temporary, text)?;
-    std::fs::rename(&temporary, git_dir.join(RECORD)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temporary);
-    })
+    crate::written::write(&temporary, text)
+        .and_then(|()| std::fs::rename(&temporary, git_dir.join(RECORD)))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&temporary);
+        })
 }
 
 /// A finished move needs no record.
@@ -1052,7 +1159,7 @@ fn written_size(prepared: &Prepared, job: &Job) -> u32 {
     if mode == SYMLINK {
         return blob.content().len() as u32;
     }
-    let plan = job.plan.unwrap_or(Plan { crlf: crate::native_patch::convert::Crlf::Binary, ident: false });
+    let plan = job.plan.unwrap_or(Plan::UNTOUCHED);
     prepared.converter.to_worktree(plan, blob.content(), id).len() as u32
 }
 
@@ -1365,6 +1472,34 @@ impl Worker<'_> {
         })
     }
 
+    /// Whether there is at `path` what the proof saw. A change time or a number that is another one may be an edit whose
+    /// modification time was put back, or no edit (another mode, a hard link more or less, one of this move's too): the
+    /// content is compared then, and what cannot be compared counts as changed.
+    fn is_as_seen(&self, now: &Seen, job: &Job, path: &Path) -> bool {
+        if now != &job.seen {
+            return false;
+        }
+        let (Some(then), Some(stamp)) = (job.seen.stamp, now.stamp) else { return true };
+        then == stamp || self.holds_what_was_proved(job, path) && second_look(path).0.stamp == Some(stamp)
+    }
+
+    /// Whether the file has the content the index has for it (or, already written, the target's).
+    fn holds_what_was_proved(&self, job: &Job, path: &Path) -> bool {
+        let Some((id, mode)) = (if job.already { job.new } else { job.old }) else { return false };
+        let Ok(repo) = Repository::open(&self.prepared.workdir) else { return false };
+        let Ok(blob) = repo.find_blob(id) else { return false };
+        if job.seen.kind == Kind::Link || mode == SYMLINK {
+            return std::fs::read_link(path)
+                .is_ok_and(|target| super::worktree_guard::link_bytes(&target) == blob.content());
+        }
+        if std::fs::symlink_metadata(path).is_ok_and(|meta| crate::native_ignore::is_special(&meta.file_type())) {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(path) else { return false };
+        let plan = job.plan.unwrap_or(Plan::UNTOUCHED);
+        bytes == blob.content() || bytes == *self.prepared.converter.to_worktree(plan, blob.content(), id)
+    }
+
     fn parent(&mut self, path: &str) -> Result<PathBuf, String> {
         if self.since_flush >= FOLDER_CACHE_FILES {
             self.checked.clear();
@@ -1429,7 +1564,7 @@ impl Worker<'_> {
         if now.kind == Kind::Missing {
             return Outcome::Removed;
         }
-        if now != job.seen {
+        if !self.is_as_seen(&now, job, &path) {
             return Outcome::Kept(format!("{} changed while {} and was left as it is", job.path, self.prepared.during));
         }
         let removed = match now.kind {
@@ -1455,7 +1590,7 @@ impl Worker<'_> {
         if job.already {
             // the content was compared in the proof: the file must still be the one the proof saw, or a save in between
             // would be recorded as unchanged
-            if see(&path) != job.seen {
+            if !self.is_as_seen(&see(&path), job, &path) {
                 return Outcome::Kept(format!(
                     "{} changed while {} and was left as it is; it shows as changed",
                     job.path, self.prepared.during
@@ -1480,7 +1615,7 @@ impl Worker<'_> {
             // removal. One that is not what the proof saw stays, and so does a folder
             if matches!(job.old, Some((_, old)) if old != GITLINK) {
                 let (now, meta, held) = second_look(&path);
-                if now != job.seen {
+                if !self.is_as_seen(&now, job, &path) {
                     return Outcome::Kept(format!(
                         "{} changed while {} and was left as it is; it shows as changed",
                         job.path, self.prepared.during
@@ -1534,7 +1669,7 @@ impl Worker<'_> {
         let temporary_meta = made;
         // the second look: the target is what the proof saw, or it stays
         let now = see(&path);
-        if now != job.seen {
+        if !self.is_as_seen(&now, job, &path) {
             // a folder that the proof saw (its files were removed, it may be gone or left empty) is not a change
             let folder_went = job.seen.kind == Kind::Dir && matches!(now.kind, Kind::Dir | Kind::Missing);
             if !folder_went {
@@ -1570,6 +1705,7 @@ impl Worker<'_> {
             Ok(after)
                 if after.len() == temporary_meta.len() && after.modified().ok() == temporary_meta.modified().ok() =>
             {
+                Made::left(self.made, &path, &after);
                 Outcome::Wrote(IndexEntry {
                     ctime: IndexTime::new(stat_of(&after).ctime.0, stat_of(&after).ctime.1),
                     ..entry
@@ -1608,6 +1744,7 @@ impl Worker<'_> {
         match made {
             Ok(meta) => {
                 Made::file(self.made, path);
+                Made::left(self.made, path, &meta);
                 Outcome::Wrote(entry_from(&job.path, SYMLINK, id, Some(&stat_of(&meta))))
             }
             Err(error) if disk_full(&error) => Outcome::Full(reason(&error)),
@@ -1621,7 +1758,8 @@ impl Worker<'_> {
     /// replaced) and written, and its stat is taken from the open handle. No temporary file and no rename.
     ///
     /// What is done first, while the old file is untouched: the blob is read and converted (a failure there changes
-    /// nothing). A disk that is full at the create or the write leaves the old file gone, as Git does, and says so.
+    /// nothing). A disk that is full at the create or the write leaves the old file gone, as Git does, and says so; what
+    /// was written of the new one goes again ([`Worker::take_back`]), so that the next try finds nothing in its way.
     fn write_in_place(&mut self, job: &Job, path: &Path, id: Oid, mode: u32) -> Outcome {
         if let Err(text) = self.repo() {
             return Outcome::Failed(format!("{} was not written ({text})", job.path));
@@ -1638,12 +1776,12 @@ impl Worker<'_> {
             Ok(blob) => blob,
             Err(error) => return Outcome::Failed(format!("{} was not written ({})", job.path, error.message())),
         };
-        let plan = job.plan.unwrap_or(Plan { crlf: crate::native_patch::convert::Crlf::Binary, ident: false });
+        let plan = job.plan.unwrap_or(Plan::UNTOUCHED);
         let content = self.prepared.converter.to_worktree(plan, blob.content(), id);
         // the second look: the target is what the proof saw, or it stays (the kind from the metadata's own attributes);
         // made on a handle that also deletes it, so what is deleted is what was looked at
         let (now, meta, held) = if self.prepared.first_checkout { (MISSING, None, None) } else { second_look(path) };
-        if now != job.seen {
+        if !self.is_as_seen(&now, job, path) {
             // a folder that the proof saw (its files were removed, it may be gone or left empty) is not a change
             let folder_went = job.seen.kind == Kind::Dir && matches!(now.kind, Kind::Dir | Kind::Missing);
             if !folder_went {
@@ -1694,25 +1832,85 @@ impl Worker<'_> {
                 return Outcome::Failed(format!("{} was not written ({}){gone_note}{shows}", job.path, reason(&error)));
             }
         };
-        if let Err(error) = std::io::Write::write_all(&mut file, &content) {
-            drop(file);
+        let mut result = fill(&mut file, job, &content);
+        // (the open handle's: by its name it could be somebody else's file)
+        let written = file.metadata();
+        // a file that could not be finished goes again, while it is open: its number cannot be given to another file
+        let mut taken_back = result.is_err().then(|| self.take_back(job, path, &content, written.as_ref().ok(), false));
+        let closed = crate::written::close(file, path);
+        if let (Ok(()), Err(error)) = (&result, closed) {
+            taken_back = Some(self.take_back(job, path, &content, written.as_ref().ok(), true));
+            result = Err(error);
+        }
+        if let (Ok(meta), None | Some(Err(_))) = (&written, &taken_back) {
+            Made::left(self.made, path, meta);
+        }
+        if let Err(error) = result {
+            let (still_there, shows) = match taken_back {
+                Some(Err(text)) => (text, shows),
+                _ if self.prepared.first_checkout => (String::new(), ""),
+                _ => (String::new(), "; it shows as deleted"),
+            };
             return if disk_full(&error) {
-                Outcome::Full(format!("{}{gone_note}", reason(&error)))
+                Outcome::Full(format!("{}{gone_note}{still_there}", reason(&error)))
             } else {
                 Outcome::Failed(format!(
-                    "{} was not written completely ({}){gone_note}{shows}",
+                    "{} was not written completely ({}){gone_note}{still_there}{shows}",
                     job.path,
                     reason(&error)
                 ))
             };
         }
-        let written = file.metadata();
-        drop(file);
         match written {
             Ok(meta) if meta.len() == content.len() as u64 => {
                 Outcome::Wrote(entry_from(&job.path, mode, id, Some(&stat_of(&meta))))
             }
             _ => Outcome::WroteUntrusted(entry_from(&job.path, mode, id, None)),
+        }
+    }
+
+    /// Removes the file at `path` that this very call created and could not finish: left there, it is an untracked file, or
+    /// a changed one, that stops the next try of the same operation (test
+    /// `a_move_whose_write_failed_goes_through_the_next_time`). `mine` is what its open handle said. A file that is not
+    /// that one any more, or that somebody else has written to, stays; its content tells also what was written between our
+    /// create and our write, which no time shows. The answer is the words for one that is left.
+    fn take_back(
+        &self,
+        job: &Job,
+        path: &Path,
+        content: &[u8],
+        mine: Option<&std::fs::Metadata>,
+        closing: bool,
+    ) -> Result<(), String> {
+        // (a test puts another program's file here)
+        let _ = super::failpoint_armed().then(|| super::failpoint(&format!("worktree:unfinished:{}", job.path)));
+        let theirs = || Some("another program has changed it".to_string());
+        let (first, read) = match (mine, see_with_metadata(path).1) {
+            (Some(mine), Some(meta)) if is_the_file_made(mine, &meta, closing) => {
+                (Some(meta), Some(holds_only_a_part_of(path, content)))
+            }
+            (_, meta) => (meta, None),
+        };
+        // the look that counts comes after the read, on the handle that deletes
+        let (now, meta, held) = second_look(path);
+        let why = match (&first, &meta, read) {
+            _ if now.kind == Kind::Missing => None,
+            (Some(first), Some(meta), Some(Ok(true))) if is_the_file_made(first, meta, false) => {
+                delete_seen(held, path, Some(meta)).err().map(|error| reason(&error))
+            }
+            (_, _, Some(Err(error))) => Some(format!("it could not be read: {}", reason(&error))),
+            (Some(_), Some(_), _) if mine.is_some() => theirs(),
+            _ => Some("it could not be looked at".to_string()),
+        };
+        match why {
+            None => {
+                Made::undone(self.made, path);
+                Ok(())
+            }
+            Some(why) => Err(format!(
+                "; the unfinished file {} is still there ({why}): look at it and delete it before you try again",
+                job.path
+            )),
         }
     }
 
@@ -1734,7 +1932,7 @@ impl Worker<'_> {
         if mode == SYMLINK {
             return make_link(blob.content(), temporary, symlinks, &root);
         }
-        let plan = job.plan.unwrap_or(Plan { crlf: crate::native_patch::convert::Crlf::Binary, ident: false });
+        let plan = job.plan.unwrap_or(Plan::UNTOUCHED);
         let content = converter.to_worktree(plan, blob.content(), id);
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -1743,11 +1941,20 @@ impl Worker<'_> {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(if mode & 0o100 != 0 { 0o777 } else { 0o666 });
         }
-        let mut file = super::lock_file::create_exclusive_with(temporary, |path| options.open(path))?;
-        std::io::Write::write_all(&mut file, &content)?;
-        drop(file);
+        let file = super::lock_file::create_exclusive_with(temporary, |path| options.open(path))?;
+        crate::written::finish(file, &content, temporary)?;
         std::fs::symlink_metadata(temporary)
     }
+}
+
+/// Writes `content` to the new `file`. (A test makes it fail as a full disk does, with a half of it written.)
+fn fill(file: &mut std::fs::File, job: &Job, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if super::failpoint_armed() && super::failpoint(&format!("worktree:write:{}", job.path)).is_err() {
+        file.write_all(&content[..content.len() / 2])?;
+        return Err(std::io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 }));
+    }
+    file.write_all(content)
 }
 
 /// What a link must be made as on Windows, which needs to know whether it points to a folder.
@@ -1893,13 +2100,48 @@ fn make_link(target_text: &[u8], temporary: &Path, symlinks: bool, root: &Path) 
             }
         }
     } else {
-        std::fs::write(temporary, target_text)?;
+        crate::written::write(temporary, target_text)?;
     }
     std::fs::symlink_metadata(temporary)
 }
 
 fn rel(workdir: &Path, path: &Path) -> String {
     path.strip_prefix(workdir).unwrap_or(path).to_string_lossy().replace('\\', "/")
+}
+
+/// Whether `now` is the file that `mine` was read from when this move had it open, and holds nothing of somebody else.
+/// `closing` says that its close failed: that may have cut the file off, and nothing but its identity and a size that did
+/// not grow can be asked.
+fn is_the_file_made(mine: &std::fs::Metadata, now: &std::fs::Metadata, closing: bool) -> bool {
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        (mine.dev(), mine.ino()) == (now.dev(), now.ino())
+    };
+    // (Windows tells the number of an open file only; its size and times below must be the same)
+    #[cfg(not(unix))]
+    let same = true;
+    // (the change time moves also when somebody puts the other times back after an edit)
+    #[cfg(unix)]
+    let untouched = {
+        use std::os::unix::fs::MetadataExt;
+        (mine.ctime(), mine.ctime_nsec()) == (now.ctime(), now.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let untouched = true;
+    let unchanged = untouched && now.len() == mine.len() && now.modified().ok() == mine.modified().ok();
+    now.is_file()
+        && same
+        && mine.created().ok() == now.created().ok()
+        && (unchanged || (cfg!(unix) && closing && now.len() <= mine.len()))
+}
+
+/// Whether the file at `path` holds the beginning of `content` and nothing else.
+fn holds_only_a_part_of(path: &Path, content: &[u8]) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut found = Vec::new();
+    std::fs::File::open(path)?.take(content.len() as u64 + 1).read_to_end(&mut found)?;
+    Ok(content.starts_with(&found))
 }
 
 /// Removes a folder that holds only empty folders; refuses (and changes only the empty ones) when a file is in it.
@@ -2121,6 +2363,20 @@ pub fn apply_with_progress(
     index: &mut Index,
     progress: Option<&dyn Fn(usize, usize)>,
 ) -> Result<Applied, Stopped> {
+    apply_into(token, index, progress, &Mutex::new(Made::default()))
+}
+
+/// [`apply`] that puts what it creates into `made` while it runs.
+pub(crate) fn apply_recording(token: Token, index: &mut Index, made: &MadeList) -> Result<Applied, Stopped> {
+    apply_into(token, index, None, &made.0)
+}
+
+fn apply_into(
+    token: Token,
+    index: &mut Index,
+    progress: Option<&dyn Fn(usize, usize)>,
+    made: &Mutex<Made>,
+) -> Result<Applied, Stopped> {
     let finished = AtomicUsize::new(0);
     let total = token.0.jobs.len();
     let last = AtomicUsize::new(usize::MAX);
@@ -2138,7 +2394,7 @@ pub fn apply_with_progress(
     // earlier try left stays, since its files are still there.
     let git_dir = token.0.git_dir.clone();
     let had_record = git_dir.join(RECORD).exists();
-    let result = apply_counting(token, index, &finished, &tick);
+    let result = apply_counting(token, index, &finished, &tick, made);
     if matches!(&result, Err(stopped) if !stopped.changed) && !had_record {
         forget_record(&git_dir);
     }
@@ -2150,12 +2406,12 @@ fn apply_counting(
     index: &mut Index,
     finished: &AtomicUsize,
     tick: &dyn Fn(),
+    made: &Mutex<Made>,
 ) -> Result<Applied, Stopped> {
     let prepared = token.0;
     let stop = AtomicBool::new(false);
-    let made = Mutex::new(Made::default());
     let stopped = |notices: Vec<String>, cause: String, changed: bool| {
-        let Made { files, folders } = Made::take(&made);
+        let Made { files, folders, .. } = Made::take(made);
         Stopped { notices, cause, changed, created: files, created_folders: folders }
     };
     let mut notices: Vec<String> = Vec::new();
@@ -2193,7 +2449,7 @@ fn apply_counting(
         prepared: &prepared,
         repo: None,
         finished,
-        made: &made,
+        made,
         since_root_look: 0,
         checked: HashSet::new(),
         since_flush: 0,
@@ -2262,7 +2518,8 @@ fn apply_counting(
             end = at;
         }
     }
-    folders.sort_by_key(|folder| std::cmp::Reverse(folder.len()));
+    // the deepest first, and each one once
+    folders.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     folders.dedup();
     for folder in folders {
         let full_path = prepared.workdir.join(&folder);
@@ -2335,7 +2592,7 @@ fn apply_counting(
         }
     }
     if !stop.load(Ordering::Relaxed) {
-        let order_repo = Repository::open(&prepared.workdir).ok();
+        let order_repo = (!links.is_empty()).then(|| Repository::open(&prepared.workdir).ok()).flatten();
         let ordered = order_links(order_repo.as_ref(), &links);
         // links are written in order on Windows
         if cfg!(windows) {
@@ -2385,6 +2642,9 @@ fn apply_counting(
         }
         done.push((job, Some(outcome)));
         tick();
+    }
+    if done.iter().any(|(_, answer)| matches!(answer, Some(Outcome::Full(_) | Outcome::Failed(_)))) {
+        Made::remove_empty_folders(made);
     }
     let mut entries: Vec<IndexEntry> = Vec::new();
     let mut written: Vec<Vec<u8>> = Vec::new();
@@ -2444,7 +2704,7 @@ fn apply_counting(
 
     injected("worktree:index", true, notices.clone())?;
     if prepared.first_checkout {
-        let Made { files, folders } = Made::take(&made);
+        let Made { files, folders, .. } = Made::take(made);
         return Ok(Applied { notices, written, created: files, created_folders: folders, entries, failed, clashed });
     }
     // 3. the index: removals first (the entries that had the skip-worktree flag are noted before they go)
@@ -2457,6 +2717,9 @@ fn apply_counting(
         .map(|job| (job.path.as_str(), ()))
         .collect();
     // the old entries stay until the removals below; a path that is both removed and written keeps nothing, so that a file and a folder of one name never meet in it
+    if prepared.index_goes {
+        dropped.clear();
+    }
     for path in &dropped {
         let _ = index.remove(Path::new(path), 0);
     }
@@ -2496,7 +2759,7 @@ fn apply_counting(
             ));
         }
     }
-    let Made { files, folders } = Made::take(&made);
+    let Made { files, folders, .. } = Made::take(made);
     Ok(Applied { notices, written, created: files, created_folders: folders, ..Applied::default() })
 }
 
@@ -2697,7 +2960,7 @@ mod tests {
             size: 1,
             already: false,
         };
-        let plan = |ident| Some(Plan { crlf: crate::native_patch::convert::Crlf::Binary, ident });
+        let plan = |ident| Some(Plan { ident, ..Plan::UNTOUCHED });
         assert!(same_file(&job(0o100644, plan(false)), &job(0o100644, plan(false))));
         assert!(!same_file(&job(0o100644, plan(false)), &job(0o100755, plan(false))));
         assert!(!same_file(&job(0o100644, plan(false)), &job(0o100644, plan(true))));

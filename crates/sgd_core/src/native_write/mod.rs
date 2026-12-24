@@ -24,30 +24,42 @@
 //! The functions are synchronous and block: call them from a worker, inside the repository's write lock.
 
 pub(crate) mod abort;
+mod base_order;
 pub mod branches;
 pub mod checkout_guards;
 pub mod commit;
+pub(crate) mod cone;
 pub mod config;
+mod config_syntax;
 pub mod config_text;
+mod core_fsync;
 pub(crate) mod declined;
+pub mod flush;
 pub mod guards;
 pub mod hooks;
 pub mod identity;
+pub(crate) mod index_tree;
 pub mod index_txn;
 pub mod init;
 pub mod integrate;
+pub mod interrupted_merge;
 pub mod leading_link;
 pub mod lock_file;
 pub mod lock_owner;
 pub mod merge_compute;
 pub mod merge_state;
+pub(crate) mod new_branch;
 pub mod path_removal;
 pub mod path_rules;
 pub mod pick;
 pub mod refresh;
 pub(crate) mod remote_rules;
 pub mod rewrite;
+pub mod signing;
+pub(crate) mod sparse;
+mod sparse_move;
 pub mod staging;
+pub(crate) mod stand;
 pub mod worktree_guard;
 pub mod worktree_writer;
 
@@ -62,7 +74,48 @@ pub use hooks::{HookFailed, HookRun, hook_failed};
 pub use init::{init, init_with_step};
 pub use integrate::{merge_branch, merge_branch_with_notices};
 pub use path_removal::{Removal, remove_untracked, remove_untracked_in};
-pub use rewrite::{squash_commits, undo_commit};
+pub use rewrite::{squash_commits, undo_commit, undo_commit_agreed};
+
+/// Whether each of `paths` is part of the checkout, for the comparison with `git sparse-checkout check-rules`.
+#[doc(hidden)]
+pub fn in_sparse_checkout(location: &RepositoryLocation, paths: &[&str]) -> Result<Vec<bool>> {
+    let repo = git2::Repository::open(&location.git_directory)?;
+    let rules = sparse::Rules::read(&repo, "test")?;
+    Ok(paths.iter().map(|path| rules.contains(path.as_bytes())).collect())
+}
+
+/// The parts of a repository that a value of `core.fsync` has flushed, for the comparison with Git.
+#[doc(hidden)]
+pub fn flushed_with(value: &str) -> Vec<&'static str> {
+    core_fsync::Wishes::of(value).names()
+}
+
+/// The words of a command line that no shell reads, for the comparison with Git; or why there are none, as Git says it.
+#[doc(hidden)]
+pub fn words_of_a_command(line: &str) -> std::result::Result<Vec<String>, &'static str> {
+    crate::command_words::split(line).map_err(|why| why.text())
+}
+
+/// The orders in which a merge takes the merge bases of two commits, for the comparison with `git merge-base --all`: one,
+/// or several when Git's is not known.
+#[doc(hidden)]
+pub fn orders_of_merge_bases(repo: &Repository, tips: [git2::Oid; 2]) -> Result<Option<Vec<Vec<git2::Oid>>>> {
+    merge_compute::orders_of_merge_bases(repo, tips)
+}
+
+/// What the end of a merge does with the stash of `--autostash`, for the comparison with `git stash apply <commit>`.
+#[doc(hidden)]
+pub fn apply_autostash(git: &Git, location: &RepositoryLocation, id: &str) -> Result<crate::model::StashApplyResult> {
+    crate::native_stash_apply::apply_commit(
+        git,
+        location,
+        id,
+        false,
+        crate::native_stash_apply::OnConflict::Refuse,
+        None,
+        &crate::cancel::Cancel::new(),
+    )
+}
 
 use crate::Git;
 use crate::model::RepositoryLocation;
@@ -70,65 +123,6 @@ use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::Repository;
-
-/// libgit2 does not flush what it writes to disk unless asked; Git does (objects, refs and the index). Asked once, for
-/// the process: `GIT_OPT_ENABLE_FSYNC_GITDIR` (option 19 of `git_libgit2_opt_t`; `git2` offers no wrapper). It makes
-/// every libgit2 write in this process wait for the disk, so a power loss cannot leave a ref that names an object
-/// that never reached it. The cost per commit is measured by `fsync_costs_what_the_evidence_says` in the tests.
-#[doc(hidden)]
-pub fn enable_flush_to_disk(enabled: bool) {
-    unsafe extern "C" {
-        fn git_libgit2_opts(option: std::ffi::c_int, ...) -> std::ffi::c_int;
-    }
-    const GIT_OPT_ENABLE_FSYNC_GITDIR: std::ffi::c_int = 19;
-    // make sure libgit2 is initialised before its settings are touched
-    let _ = git2::Config::new();
-    // SAFETY: a plain call of a variadic C function with the one `int` argument this option takes.
-    unsafe {
-        git_libgit2_opts(GIT_OPT_ENABLE_FSYNC_GITDIR, std::ffi::c_int::from(enabled));
-    }
-}
-
-/// While alive, the objects libgit2 writes are not flushed one by one (the setting `enable_flush_to_disk` makes is
-/// switched off, and back on when the last guard goes). Git's own default does not flush loose objects either
-/// (`core.fsync` is `committed,-loose-object`), and a flush per object costs about 10 ms: staging 5,000 files took
-/// 50 s with it. Used only for a bulk `stage`, before the index itself is written with the setting back on; a
-/// concurrent write in another thread of the process has the same relaxed rule meanwhile.
-pub(crate) struct ObjectsWithoutFlush;
-
-#[doc(hidden)]
-pub fn relaxed_for_tests() -> impl Drop {
-    ObjectsWithoutFlush::begin()
-}
-
-static RELAXED: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
-
-impl ObjectsWithoutFlush {
-    pub fn begin() -> Self {
-        flush_to_disk_once();
-        let mut count = RELAXED.lock().unwrap_or_else(|e| e.into_inner());
-        if *count == 0 {
-            enable_flush_to_disk(false);
-        }
-        *count += 1;
-        Self
-    }
-}
-
-impl Drop for ObjectsWithoutFlush {
-    fn drop(&mut self) {
-        let mut count = RELAXED.lock().unwrap_or_else(|e| e.into_inner());
-        *count -= 1;
-        if *count == 0 {
-            enable_flush_to_disk(true);
-        }
-    }
-}
-
-fn flush_to_disk_once() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| enable_flush_to_disk(true));
-}
 
 /// `folder` with every junction and link in it resolved, in the plain form (no `\\?\`), or as given when it cannot be.
 pub(crate) fn resolved_folder(folder: &std::path::Path) -> std::path::PathBuf {
@@ -184,7 +178,6 @@ pub(crate) fn open_for_write(git: &Git, location: &RepositoryLocation, operation
     if let Err(reason) = git.config_context().activate() {
         return Err(unsupported_error(operation.to_string(), reason.reason().to_string()));
     }
-    flush_to_disk_once();
     let Some(workdir) = location.worktree_path.as_ref() else {
         return Err(unsupported_error(operation.to_string(), "the repository has no working folder (it is bare)"));
     };
@@ -200,6 +193,7 @@ pub(crate) fn open_for_write(git: &Git, location: &RepositoryLocation, operation
     if let Some(decline) = crate::native::unreadable_include(&config) {
         return Err(unsupported_error(operation.to_string(), decline.reason().to_string()));
     }
+    flush::read(&config, operation)?;
     Ok(repo)
 }
 
@@ -214,7 +208,18 @@ pub(crate) fn fatal(error: &git2::Error) -> anyhow::Error {
     if let Some(refusal) = duplicate_entries(error) {
         return git_error(refusal, 128);
     }
+    if let Some(why) = refused_index(error) {
+        return git_error(format!("The built-in engine can't read the list of staged files: {why}."), 128);
+    }
     git_error(format!("fatal: {}", error.message()), 128)
+}
+
+/// What it means when libgit2 refuses to read an index for one of its entries, whichever it is (it says neither which nor
+/// why); `None` for any other error. Git reads an index with such a name, whatever `core.protectNTFS` says.
+pub(crate) fn refused_index(error: &git2::Error) -> Option<&'static str> {
+    (error.message() == "invalid data in index - invalid entry").then_some(
+        "the index is damaged, or a file in it has a name that can stand for Git's own folder, such as `git~1` or `.git `",
+    )
 }
 
 /// libgit2 (1.9.8 and later) refuses to read a tree that lists one name twice ("failed to parse tree: duplicate entries -
@@ -257,8 +262,11 @@ impl LockHeld {
 
     /// What to do about a lock that nobody holds any more.
     pub(crate) fn advice(&self) -> String {
-        let what = if self.lock.contains(" and ") { "those files" } else { "that file" };
-        format!("If no Git program is running, remove {what}.")
+        let (what, is) = if self.lock.contains(" and ") { ("those files", "they are") } else { ("that file", "it is") };
+        format!(
+            "If {is} still there after a minute, and no other window of this app, terminal or editor is working in this \
+             repository, a program that ended has left {what} behind: remove {what}."
+        )
     }
 }
 
@@ -266,9 +274,11 @@ impl std::fmt::Display for LockHeld {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Another program is using this repository, so the attempt to {} did not go ahead and nothing was changed ({}). \
+            "Another program is using this repository, so the attempt to {} did not go ahead and nothing was changed{} ({}). \
              Try again in a moment. {}",
             self.operation,
+            // (the fetch of a pull is done, and what it brought stays)
+            if self.operation == "pull" { " beyond the fetch" } else { "" },
             self.what(),
             self.advice()
         )
@@ -300,6 +310,28 @@ impl std::fmt::Display for PartialWrite {
 
 impl std::error::Error for PartialWrite {}
 
+/// The person cancelled a merge while its commit was not made yet: the merged files are in place and the merge is in
+/// progress. A [`PartialWrite`] still (`partial_write` finds it), and no failure to the one who asked for the stop.
+#[derive(Debug)]
+pub struct MergeCancelled(pub(crate) PartialWrite);
+
+impl std::fmt::Display for MergeCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for MergeCancelled {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Whether `error` is a merge that a Cancel stopped before its commit ([`MergeCancelled`]).
+pub fn merge_cancelled_before_commit(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<MergeCancelled>())
+}
+
 pub fn partial_write(error: &anyhow::Error) -> Option<&PartialWrite> {
     error.chain().find_map(|cause| cause.downcast_ref::<PartialWrite>())
 }
@@ -310,6 +342,24 @@ pub(crate) fn partial_error(operation: &str, detail: impl Into<String>) -> anyho
 
 pub(crate) fn lock_error(operation: &str, lock: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(LockHeld { operation: operation.to_string(), lock: lock.into() })
+}
+
+/// Refuses, before `operation` changes anything, when another program holds the lock of one of the state files `names`
+/// that it will write at its end. A lock taken later is told by [`why`] in the words of that write.
+pub(crate) fn state_files_free(git_dir: &std::path::Path, operation: &str, names: &[&str]) -> anyhow::Result<()> {
+    let held = names.iter().map(|name| format!("{name}.lock"));
+    match held.into_iter().find(|lock| std::fs::symlink_metadata(git_dir.join(lock)).is_ok()) {
+        Some(lock) => Err(lock_error(operation, lock)),
+        None => Ok(()),
+    }
+}
+
+/// The cause of a write that stopped after a change, for a longer message: a lock's own text says that nothing was changed.
+pub(crate) fn why(error: &anyhow::Error) -> String {
+    match lock_held(error) {
+        Some(held) => format!("another program is using this repository ({})", held.what()),
+        None => error.to_string().trim_end().trim_end_matches('.').to_string(),
+    }
 }
 
 /// What a failpoint hook answers for a step: `None` lets it run, `Some(false)` fails it, `Some(true)` dies there.

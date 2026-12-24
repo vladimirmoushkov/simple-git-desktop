@@ -129,7 +129,21 @@ struct git_http_client {
 	 */
 	unsigned reused : 1,
 	         answered : 1,
-	         was_closed : 1;
+	         was_closed : 1,
+	         is_1_1 : 1; /* the last answer was HTTP/1.1 */
+
+	/*
+	 * Simple Git Desktop: the request carries a push; `early_response` holds
+	 * an answer that came while it was being sent, with `kept_state` as the
+	 * state after it; nothing more of the request is to go out.
+	 */
+	unsigned is_push : 1,
+	         has_kept : 1,
+	         request_ended : 1;
+	http_client_state kept_state;
+
+	/* Simple Git Desktop: when the last byte came (git_time_monotonic) */
+	uint64_t last_read;
 
 	/* Temporary buffers to avoid extra mallocs */
 	git_str request_msg;
@@ -390,6 +404,7 @@ static int on_headers_complete(git_http_parser *parser)
 
 	ctx->response->status = git_http_parser_status_code(parser);
 	ctx->client->keepalive = git_http_parser_keep_alive(parser);
+	ctx->client->is_1_1 = git_http_parser_is_1_1(parser);
 
 	/* Prepare for authentication */
 	collect_authinfo(&ctx->response->server_auth_schemetypes,
@@ -458,7 +473,8 @@ GIT_INLINE(int) stream_write(
  */
 static void connection_failed(git_http_client *client, int error)
 {
-	if (client->reused && !client->answered && error != GIT_TIMEOUT)
+	if (client->reused && !client->answered &&
+	    error != GIT_TIMEOUT && error != GIT_EUSER)
 		client->was_closed = 1;
 }
 
@@ -1167,13 +1183,51 @@ done:
 	return error;
 }
 
-GIT_INLINE(void) close_stream(git_http_server *server)
+/*
+ * Simple Git Desktop: a connection that the other side has closed cannot be
+ * closed politely over TLS. That says nothing about the request, so the error
+ * that is set stays.
+ */
+static void close_stream(git_http_server *server)
 {
-	if (server->stream) {
-		git_stream_close(server->stream);
-		git_stream_free(server->stream);
-		server->stream = NULL;
-	}
+	git_error *failure = NULL;
+
+	if (!server->stream)
+		return;
+
+	if (git_error_save(&failure) < 0)
+		failure = NULL;
+
+	git_stream_close(server->stream);
+
+	/* (without an error before it, that of the close is the one there is) */
+	if (failure && failure->klass != GIT_ERROR_NONE)
+		git_error_restore(failure);
+
+	git_stream_free(server->stream);
+	server->stream = NULL;
+}
+
+/*
+ * Simple Git Desktop: may this request go on the connection of the one before?
+ * What is pushed may only when the list of references has just come on it, and
+ * a look at it shows neither its end nor anything waiting (README.md, patch 51).
+ */
+#define GIT_HTTP_PUSH_IDLE_MAX 1000 /* milliseconds */
+
+static bool may_reuse_connection(
+	git_http_client *client,
+	git_http_request *request)
+{
+	git_stream *stream = client->server.stream;
+
+	if (!request->new_connection)
+		return true;
+
+	return request->after_the_list && client->is_1_1 &&
+	       !client->read_buf.size &&
+	       git_time_monotonic() - client->last_read <= GIT_HTTP_PUSH_IDLE_MAX &&
+	       stream && stream->is_quiet && stream->is_quiet(stream);
 }
 
 static int http_client_connect(
@@ -1189,7 +1243,7 @@ static int http_client_connect(
 	/* We're connected to our destination server; no need to reconnect */
 	if (client->connected && client->keepalive &&
 	    (client->state == NONE || client->state == DONE) &&
-	    !request->new_connection) {
+	    may_reuse_connection(client, request)) {
 		client->reused = 1;
 		return 0;
 	}
@@ -1275,9 +1329,10 @@ GIT_INLINE(int) client_read(git_http_client *client)
 
 	read_len = git_stream_read(stream, buf, max_len);
 
-	if (read_len > 0)
+	if (read_len > 0) {
 		client->answered = 1;
-	else
+		client->last_read = git_time_monotonic();
+	} else
 		connection_failed(client, (int)read_len);
 
 	if (read_len >= 0) {
@@ -1427,6 +1482,8 @@ int git_http_client_send_request(
 		complete_response_body(client);
 
 	client->was_closed = 0;
+	client->is_push = request->is_push;
+	client->request_ended = 0;
 
 	/* If we're waiting for proxy auth, don't sending more requests. */
 	if (client->state == HAS_EARLY_RESPONSE)
@@ -1442,8 +1499,14 @@ int git_http_client_send_request(
 	}
 
 	if ((error = http_client_connect(client, request)) < 0 ||
-	    (error = generate_request(client, request)) < 0 ||
-	    (error = client_write_request(client)) < 0)
+	    (error = generate_request(client, request)) < 0)
+		goto done;
+
+	/* Simple Git Desktop: from here on the server may have got something */
+	if (client->is_push)
+		git_server_wait__tell(GIT_SERVER_WAIT_PUSH_SENDING);
+
+	if ((error = client_write_request(client)) < 0)
 		goto done;
 
 	client->state = SENT_REQUEST;
@@ -1495,6 +1558,73 @@ bool git_http_client_was_closed(git_http_client *client)
 	client->state = NONE;
 	git_str_clear(&client->read_buf);
 	return true;
+}
+
+/* Simple Git Desktop: the next request goes on a new connection */
+void git_http_client_drop_connection(git_http_client *client)
+{
+	client->was_closed = 0;
+	client->connected = 0;
+	client->proxy_connected = 0;
+	client->keepalive = 0;
+	client->has_kept = 0;
+	client->state = NONE;
+	git_str_clear(&client->read_buf);
+	git_http_response_dispose(&client->early_response);
+}
+
+/*
+ * Simple Git Desktop: is there an answer although the request is not out yet?
+ * One that refuses it ends the sending. A success does not: a server may send
+ * the head of its answer before it has read everything. It is kept for
+ * `git_http_client_read_response`, and ends the sending only when that has
+ * `failed`. Nothing is waited for, but for the rest of a head that has begun.
+ */
+bool git_http_client_was_answered(git_http_client *client, bool failed)
+{
+	git_stream *stream = client->server.stream;
+	git_error *failure = NULL;
+
+	if (failed && git_error_save(&failure) < 0)
+		return false;
+
+	while (client->state == SENDING_BODY && !client->has_kept &&
+	       (client->read_buf.size ||
+	        (stream && stream->has_answer && stream->has_answer(stream)))) {
+		git_http_response response = {0};
+		int error;
+
+		client->state = SENT_REQUEST;
+		error = git_http_client_read_response(&response, client);
+		client->kept_state = client->state;
+		client->state = SENDING_BODY;
+
+		if (error < 0) {
+			/* (the next write finds out what is wrong) */
+			git_http_response_dispose(&response);
+			git_error_clear();
+			break;
+		}
+
+		if (response.status < GIT_HTTP_STATUS_OK) {
+			/* "go on", which nobody asked for */
+			git_http_response_dispose(&response);
+			reset_parser(client);
+			continue;
+		}
+
+		git_http_response_dispose(&client->early_response);
+		memcpy(&client->early_response, &response, sizeof(git_http_response));
+		client->has_kept = 1;
+	}
+
+	if (failed)
+		git_error_restore(failure);
+
+	client->request_ended = client->has_kept &&
+		(failed || client->early_response.status >= 300);
+
+	return client->request_ended;
 }
 
 bool git_http_client_has_response(git_http_client *client)
@@ -1579,9 +1709,29 @@ int git_http_client_read_response(
 	GIT_ASSERT_ARG(response);
 	GIT_ASSERT_ARG(client);
 
-	if (client->state == SENDING_BODY) {
-		if ((error = complete_request(client)) < 0)
-			goto done;
+	if (client->state == SENDING_BODY && !client->request_ended) {
+		if ((error = complete_request(client)) < 0) {
+			client->state = SENDING_BODY;
+
+			if (!client->is_push ||
+			    !git_http_client_was_answered(client, true))
+				goto done;
+
+			git_error_clear();
+		} else if (client->is_push) {
+			/* Simple Git Desktop: now the server has it all, and checks it */
+			git_server_wait__tell(GIT_SERVER_WAIT_PUSH_SENT);
+			git_server_wait__tell(GIT_SERVER_WAIT_WORKS);
+		}
+	}
+
+	if (client->has_kept) {
+		git_http_response_dispose(response);
+		memcpy(response, &client->early_response, sizeof(git_http_response));
+		memset(&client->early_response, 0, sizeof(git_http_response));
+		client->state = client->kept_state;
+		client->has_kept = 0;
+		return 0;
 	}
 
 	if (client->state == HAS_EARLY_RESPONSE) {
@@ -1759,11 +1909,7 @@ void git_http_client_set_options(
 
 GIT_INLINE(void) http_server_close(git_http_server *server)
 {
-	if (server->stream) {
-		git_stream_close(server->stream);
-		git_stream_free(server->stream);
-		server->stream = NULL;
-	}
+	close_stream(server);
 
 	git_net_url_dispose(&server->url);
 
@@ -1791,6 +1937,7 @@ void git_http_client_free(git_http_client *client)
 
 	http_client_close(client);
 	git_str_dispose(&client->read_buf);
+	git_http_response_dispose(&client->early_response);
 	git__free(client);
 }
 

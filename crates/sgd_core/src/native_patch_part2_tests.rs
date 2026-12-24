@@ -193,41 +193,104 @@ fn a_function_line_that_is_not_utf8_is_cut_where_git_cuts_it() {
 }
 
 // @@section P5
-/// Git LFS: the staged changes and a commit compare the pointer files (two blobs, no filter runs); the working file goes
-/// through the `lfs` filter, which is not reproduced, and says so.
+/// The filter as `git lfs install` sets it up, for the Git the results are compared with.
+fn install_lfs(repo: &Repo) {
+    repo.config("filter.lfs.clean", "git-lfs clean -- %f");
+    repo.config("filter.lfs.smudge", "git-lfs smudge -- %f");
+    repo.config("filter.lfs.process", "git-lfs filter-process");
+    repo.config("filter.lfs.required", "true");
+}
+
+/// Git LFS: Git compares pointers, also for the working file, which its clean filter turns into one. The same without
+/// the program: every working file is judged against `git diff` through the real git-lfs.
 #[test]
-fn git_lfs_pointers_are_compared_and_the_working_file_is_declined() {
+fn git_lfs_files_are_compared_by_their_pointers() {
     let repo = Repo::new("lfs");
     repo.keep_line_endings();
-    let pointer = |oid: &str, size: u32| {
-        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {size}\n").into_bytes()
-    };
+    install_lfs(&repo);
+    let old = binary_bytes(50_000, 1);
     repo.write(".gitattributes", b"*.psd filter=lfs diff=lfs merge=lfs -text\n");
-    repo.write("art.psd", &pointer(&"a".repeat(64), 1000));
+    repo.write("art.psd", &old);
     repo.commit_all();
-    repo.write("art.psd", &pointer(&"b".repeat(64), 2048));
+    let pointer = repo.run(&["show", "HEAD:art.psd"]);
+    assert!(pointer.starts_with("version https://git-lfs.github.com/spec/v1\noid sha256:"), "{pointer}");
+    let request = repo.request(DiffKind::Worktree, "art.psd");
+    // The size of text that is just no pointer any more, and one below.
+    let padded = |length: usize| format!("{pointer}{}", "\n".repeat(length - pointer.len()));
+    let cases: [(&str, Vec<u8>, Expect); 9] = [
+        ("large", binary_bytes(3_000_000, 2), Expect::Match),
+        ("small", b"tiny".to_vec(), Expect::Match),
+        ("text of 1023 bytes", b"x".repeat(1023), Expect::Match),
+        ("text of 1024 bytes", b"x".repeat(1024), Expect::Match),
+        ("empty", Vec::new(), Expect::Match),
+        ("its own pointer", pointer.clone().into_bytes(), Expect::Same),
+        ("another pointer", pointer.replace("size 5", "size 6").into_bytes(), Expect::Match),
+        ("a pointer with blank lines, 1023 bytes", padded(1023).into_bytes(), Expect::Match),
+        ("a pointer with blank lines, 1024 bytes", padded(1024).into_bytes(), Expect::Match),
+    ];
+    for (label, content, expect) in cases {
+        repo.write("art.psd", &content);
+        unstaged(&repo, &format!("an LFS file: {label}"), &request, expect);
+    }
+    std::fs::remove_file(repo.root.join("art.psd")).unwrap();
+    unstaged(&repo, "an LFS file: deleted", &request, Expect::Match);
+    repo.write("new.psd", &binary_bytes(20_000, 3));
+    untracked(&repo, "a new LFS file", &repo.request(DiffKind::Untracked, "new.psd"), Expect::Match);
+    // Staged and committed: two pointers, as they are.
+    repo.write("art.psd", &binary_bytes(60_000, 4));
     repo.run(&["add", "art.psd"]);
-    staged(&repo, "an LFS pointer edited, staged", &repo.request(DiffKind::Index, "art.psd"), Expect::Match);
+    staged(&repo, "an LFS file, staged", &repo.request(DiffKind::Index, "art.psd"), Expect::Match);
     repo.run(&["commit", "--quiet", "-m", "new art"]);
-    let commit = repo.run(&["rev-parse", "HEAD"]).trim().to_string();
     let mut request = repo.request(DiffKind::Commit, "art.psd");
-    request.commit = Some(commit);
-    committed(&repo, "an LFS pointer edited, committed", &request, Expect::Match);
-    // The working file is converted by the filter: not reproduced, whatever its content.
-    repo.write("art.psd", &pointer(&"c".repeat(64), 4096));
-    unstaged(
-        &repo,
-        "an LFS file edited, unstaged",
-        &repo.request(DiffKind::Worktree, "art.psd"),
-        Expect::NotHandled(true),
-    );
-    let declined = try_small_working_patch(
-        &repo.git,
-        &repo.location(),
-        &repo.request(DiffKind::Worktree, "art.psd"),
-        &Purpose::display(&repo.git),
-    );
-    assert!(matches!(&declined, Err(Stop::Unsupported(reason)) if reason.contains("filter")), "{declined:?}");
+    request.commit = Some(repo.run(&["rev-parse", "HEAD"]).trim().to_string());
+    committed(&repo, "an LFS file, committed", &request, Expect::Match);
+}
+
+/// Without `-text` Git converts the line ends of what the clean filter made: of the pointer, not of the content.
+#[test]
+fn the_line_ends_of_an_lfs_pointer_are_converted_after_the_filter() {
+    let repo = Repo::new("lfs-text");
+    repo.config("core.safecrlf", "false");
+    repo.config("core.autocrlf", "true");
+    install_lfs(&repo);
+    repo.write(".gitattributes", b"*.dat filter=lfs\n*.txt filter=lfs text\n");
+    repo.write("a.dat", b"one\r\ntwo\r\n");
+    repo.write("a.txt", b"one\r\ntwo\r\n");
+    repo.commit_all();
+    let pointer = repo.run(&["show", "HEAD:a.dat"]);
+    assert!(pointer.ends_with("\nsize 10\n"), "the content is stored with its line ends: {pointer}");
+    for name in ["a.dat", "a.txt"] {
+        let request = repo.request(DiffKind::Worktree, name);
+        repo.write(name, b"one\r\ntwo\r\nthree\r\n");
+        unstaged(&repo, &format!("{name}: a line more"), &request, Expect::Match);
+        repo.write(name, &b"a longer text\r\n".repeat(500));
+        unstaged(&repo, &format!("{name}: much more"), &request, Expect::Match);
+        repo.write(name, pointer.replace('\n', "\r\n").replace("size 10", "size 11").as_bytes());
+        unstaged(&repo, &format!("{name}: a pointer with CRLF"), &request, Expect::Match);
+    }
+}
+
+/// `filter=lfs` counts where git-lfs was never installed (Git shows the raw file there), and a filter named `lfs` that
+/// is another program is declined.
+#[test]
+fn an_lfs_file_needs_no_installed_program_and_another_program_is_declined() {
+    let repo = Repo::new("lfs-not-installed");
+    repo.keep_line_endings();
+    let content = binary_bytes(5_000, 1);
+    let pointer = String::from_utf8(crate::lfs::pointer::clean(content.clone())).unwrap();
+    repo.write(".gitattributes", b"*.psd filter=lfs -text\n");
+    repo.write("art.psd", pointer.as_bytes());
+    repo.commit_all();
+    let request = repo.request(DiffKind::Worktree, "art.psd");
+    let ask = || try_small_working_patch(&repo.git, &repo.location(), &request, &Purpose::display(&repo.git));
+    repo.write("art.psd", &content);
+    assert!(ask().unwrap().is_empty(), "the content of the pointer is no change");
+    repo.write("art.psd", b"other");
+    let text = String::from_utf8(ask().unwrap()).unwrap();
+    assert!(text.contains("\n-size 5000\n+oid sha256:") && text.ends_with("\n+size 5\n"), "{text}");
+    repo.config("filter.lfs.clean", "own-program %f");
+    let declined = ask();
+    assert!(matches!(&declined, Err(Stop::Unsupported(reason)) if reason.contains("filter.lfs.clean")), "{declined:?}");
 }
 
 // @@section P6

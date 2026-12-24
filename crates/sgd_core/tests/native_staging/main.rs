@@ -15,6 +15,7 @@ mod rawindex;
 #[path = "../native_local_writes/support.rs"]
 mod support;
 
+mod attributes_gone;
 mod compare;
 mod g2fix;
 mod lines;
@@ -22,4 +23,5 @@ mod linked;
 mod racy;
 mod random;
 mod scenarios;
+mod sparse;
 mod timing;

@@ -6,8 +6,8 @@
 //!   component, with a number appended while the name is taken) holding `gitdir` (the working folder's `.git` file, as a
 //!   real path with `/`), `commondir` (`../..`), `HEAD`, `ORIG_HEAD`, `index` and `logs/HEAD`, and `<folder>/.git`
 //!   (`gitdir: <the admin folder>`). HEAD's reflog gets one line without a message and, for a branch, `reset: moving to
-//!   HEAD`. A new branch is made first (`branch: Created from <start>`), with `branch.<name>.remote` and `.merge` when
-//!   the start is a remote-tracking branch and `branch.autoSetupMerge` is not `false`.
+//!   HEAD`. A new branch is made first (`branch: Created from <start>`), with what it follows
+//!   (`native_write::new_branch`).
 //! - **lock** writes `locked` (the reason and a newline, or nothing); **unlock** removes it; both refuse the main
 //!   worktree, and a lock that is, or is not, there.
 //! - **move** renames the folder and rewrites `gitdir`; a destination that is an existing folder receives the worktree
@@ -16,7 +16,7 @@
 //! Before anything is created this refuses, by name, what it does not reproduce: a filter, `working-tree-encoding` or
 //! LFS path in the tree to check out, `core.sparseCheckout`, `extensions.worktreeConfig`,
 //! `worktree.useRelativePaths`, an active `reference-transaction` or `post-index-change` hook, a tag of the branch's
-//! name, a start point that needs tracking rules beyond the plain remote-tracking one. A failure at any step removes
+//! name. A failure at any step removes
 //! exactly what this call created (Git leaves the new branch behind when the folder is refused; this does not).
 //! `post-checkout` runs in the new folder as Git runs it (no `GIT_DIR`), and a failing one is reported after the
 //! worktree is complete, never rolled back.
@@ -30,7 +30,7 @@ use crate::native_write::guards::{self, BranchVerb, UsesOf, branch_in_use_error,
 use crate::native_write::hooks::{HookFailed, HookSet, Strength};
 use crate::native_write::identity::{self, Ident};
 use crate::native_write::index_txn::IndexTxn;
-use crate::native_write::remote_rules;
+use crate::native_write::new_branch::{self, Follows};
 use crate::object_id::{Format, zero_beside};
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
@@ -209,7 +209,7 @@ pub(crate) fn lock(git: &Git, location: &RepositoryLocation, worktree: &Worktree
         return Err(lock_error_text("is already locked", &arg, &existing));
     }
     let content = reason.map(|r| format!("{r}\n")).unwrap_or_default();
-    std::fs::write(found.admin.join("locked"), content).map_err(|e| io_fatal(&e))
+    crate::written::write(found.admin.join("locked"), content).map_err(|e| io_fatal(&e))
 }
 
 pub(crate) fn unlock(git: &Git, location: &RepositoryLocation, worktree: &Worktree) -> Result<()> {
@@ -301,14 +301,11 @@ pub(crate) fn relocate(
     std::fs::rename(&source, &target)
         .map_err(|e| git_error(format!("fatal: failed to move '{arg}' to '{target}': {}", clean_os(&e)), 128))?;
     let gitdir = found.admin.join("gitdir");
-    let before = std::fs::read(&gitdir).ok();
-    let written = std::fs::write(&gitdir, format!("{moved_to}/.git\n"));
+    let gitdir_text = format!("{moved_to}/.git\n");
+    let written = crate::native_write::lock_file::write_whole(&gitdir, gitdir_text.as_bytes(), None);
     if let Err(error) = written {
-        // put everything back: a half-moved worktree would be found by neither name
+        // (the file is as it was)
         let _ = std::fs::rename(&target, &source);
-        if let Some(before) = before {
-            let _ = std::fs::write(&gitdir, before);
-        }
         return Err(io_fatal(&error));
     }
     Ok(())
@@ -367,8 +364,8 @@ struct Start {
     id: Oid,
     /// The start point as typed, for the reflog.
     typed: String,
-    /// `refs/remotes/<remote>/...` when the start is one.
-    remote_ref: Option<String>,
+    /// The reference the start is; None for a commit that is written in another way.
+    reference: Option<String>,
 }
 
 /// Git's `sanitize_refname_component` for the folder's name.
@@ -452,7 +449,7 @@ impl Journal {
             }
         }
         if let Some((name, written)) = self.settings.take() {
-            notes.extend(written.take_back_settings(ADD, ("branch", &name), &["remote", "merge"]));
+            notes.extend(written.take_back_settings(ADD, ("branch", &name), &Written::UPSTREAM));
         }
         if let Some((full, id)) = self.branch.take() {
             if ctx.repo.find_reference(&full).ok().and_then(|r| r.target()) == Some(id) {
@@ -478,13 +475,7 @@ fn refuse_unreproduced(git: &Git, ctx: &Context, mut hooks: HookSet) -> Result<H
     guards::refuse_valueless(
         &config,
         ADD,
-        &[
-            "core.sparsecheckout",
-            "extensions.worktreeconfig",
-            "worktree.userelativepaths",
-            "branch.autosetupmerge",
-            "branch.autosetuprebase",
-        ],
+        &["core.sparsecheckout", "extensions.worktreeconfig", "worktree.userelativepaths", "branch.autosetuprebase"],
     )?;
     guards::refuse_sparse_checkout(&ctx.repo, ADD)?;
     for (key, name) in [
@@ -498,6 +489,13 @@ fn refuse_unreproduced(git: &Git, ctx: &Context, mut hooks: HookSet) -> Result<H
             ));
         }
     }
+    refuse_unreproduced_hooks(&mut hooks)?;
+    let _ = git;
+    Ok(hooks)
+}
+
+fn refuse_unreproduced_hooks(hooks: &mut HookSet) -> Result<()> {
+    hooks.ensure_runnable(ADD, &["post-checkout", "reference-transaction", "post-index-change"])?;
     for hook in ["reference-transaction", "post-index-change"] {
         if hooks.is_active(hook) {
             return Err(unsupported_error(
@@ -508,9 +506,7 @@ fn refuse_unreproduced(git: &Git, ctx: &Context, mut hooks: HookSet) -> Result<H
             ));
         }
     }
-    hooks.ensure_runnable(ADD, &["post-checkout"])?;
-    let _ = git;
-    Ok(hooks)
+    Ok(())
 }
 
 /// The start point's commit; Git's "invalid reference" when it names none.
@@ -518,28 +514,10 @@ fn resolve_start(repo: &Repository, typed: &str) -> Result<Start> {
     let invalid = || git_error(format!("fatal: invalid reference: {typed}"), 128);
     let (object, reference) = repo.revparse_ext(typed).map_err(|_| invalid())?;
     let commit = object.peel_to_commit().map_err(|_| invalid())?;
-    let remote_ref =
-        reference.and_then(|r| r.name().ok().map(str::to_string)).filter(|name| name.starts_with("refs/remotes/"));
-    Ok(Start { id: commit.id(), typed: typed.to_string(), remote_ref })
-}
-
-/// The remote a tracking branch belongs to and the branch of that remote it follows, by the remotes' fetch rules.
-fn tracking_for(repo: &Repository, tracking_ref: &str) -> Result<Option<(String, String)>> {
-    let config = repo.config().map_err(|e| crate::native_write::fatal(&e))?;
-    let mut matches = remote_rules::sources_of(&config, tracking_ref, ADD)?;
-    match matches.len() {
-        0 => Ok(None),
-        1 => {
-            let found = matches.remove(0);
-            Ok(Some((found.remote_name(ADD)?, found.reference_name(ADD)?)))
-        }
-        _ => Err(unsupported_error(
-            ADD,
-            format!(
-                "more than one remote's fetch rules map {tracking_ref}, so what the new branch follows is not clear; nothing was changed"
-            ),
-        )),
-    }
+    // (`two/side~0` is a commit; `HEAD` and `two` stand for the branch they lead to)
+    let reference = reference.filter(|_| !typed.contains(['~', '^', ':'])).and_then(|found| found.resolve().ok());
+    let reference = reference.and_then(|found| found.name().ok().map(str::to_string));
+    Ok(Start { id: commit.id(), typed: typed.to_string(), reference })
 }
 
 fn reflog_line(old: Oid, new: Oid, who: &Ident, message: Option<&str>) -> String {
@@ -598,8 +576,7 @@ pub(crate) fn add(
     let ctx = context(git, location, ADD)?;
     written_path(path, ADD)?;
     written_path(&ctx.common, ADD)?;
-    let hooks = refuse_unreproduced(git, &ctx, HookSet::locate(git, &ctx.repo, ADD)?)?;
-    let mut hooks = hooks;
+    let mut hooks = refuse_unreproduced(git, &ctx, HookSet::locate(git, &ctx.repo, ADD)?)?;
     let path_text = path.to_string_lossy().into_owned();
     let full_branch = format!("refs/heads/{branch}");
 
@@ -682,8 +659,11 @@ pub(crate) fn add(
     let tree = commit.tree().map_err(|e| crate::native_write::fatal(&e))?;
     let changes: Vec<Change> = checkout_guards::changes(&ctx.repo, None, &tree)?;
     refuse_conversions(&ctx.repo, git, &changes)?;
-    let tracking = match new_start.as_ref().and_then(|s| s.remote_ref.as_deref()) {
-        Some(tracking_ref) => tracking_setting(&ctx.repo, tracking_ref)?,
+    let follows = match &new_start {
+        Some(start) => {
+            let ids = Format::of(&ctx.repo).map_err(|e| crate::native_write::fatal(&e))?;
+            new_branch::follows(&ctx.repo.config()?, ids, branch, start.reference.as_deref(), ADD)?
+        }
         None => None,
     };
     let who = identity::reflog_committer(git, &ctx.repo.config()?, None)?;
@@ -706,7 +686,7 @@ pub(crate) fn add(
                 full_branch: &full_branch,
                 target,
                 new_start: new_start.as_ref(),
-                tracking: tracking.as_ref(),
+                follows: follows.as_ref(),
                 who: &who,
                 cancel,
             },
@@ -725,12 +705,20 @@ pub(crate) fn add(
             return Err(with_left(error, &journal.undo(&ctx)));
         }
     };
-    // post-checkout, in the new folder, as Git runs it
     let _ = admin;
-    let mut hook_set =
-        HookSet::locate(git, &Repository::open(&work).map_err(|e| crate::native_write::fatal(&e))?, ADD)?;
-    hook_set.omit_git_dir();
-    let run = hook_set.run(
+    // Git asks the configuration of the new worktree for the other two hooks (an `includeIf` can bring some that the
+    // checkout this came from has not): those take the worktree back, as they are refused above
+    let theirs = Repository::open(&work)
+        .map_err(|e| crate::native_write::fatal(&e))
+        .and_then(|repo| HookSet::locate(git, &repo, ADD))
+        .and_then(|mut hooks| refuse_unreproduced_hooks(&mut hooks));
+    if let Err(error) = theirs {
+        return Err(with_left(error, &journal.undo(&ctx)));
+    }
+    // post-checkout is the one of the checkout this came from, and runs in the new folder, as with Git
+    hooks.run_in(&work);
+    hooks.omit_git_dir();
+    let run = hooks.run(
         "post-checkout",
         &[zero_beside(target).to_string(), target.to_string(), "1".into()],
         None,
@@ -738,7 +726,6 @@ pub(crate) fn add(
         Strength::Reports,
         &Cancel::new(),
     );
-    let _ = &mut hooks;
     match run {
         Ok(Some(run)) if run.code != 0 => {
             Err(anyhow::Error::new(HookFailed { hook: "post-checkout".into(), code: run.code, output: run.output }))
@@ -773,34 +760,6 @@ fn refuse_conversions(repo: &Repository, git: &Git, changes: &[Change]) -> Resul
     crate::native_write::guards::refuse_filtered_switch(git, repo, &index, ADD, changes)
 }
 
-/// `branch.autoSetupMerge`: what the new branch follows when it starts at a remote-tracking branch.
-fn tracking_setting(repo: &Repository, tracking_ref: &str) -> Result<Option<(String, String)>> {
-    let config = repo.config()?;
-    match config.get_string("branch.autosetupmerge").ok().map(|v| v.to_ascii_lowercase()).as_deref() {
-        None | Some("true") | Some("yes") | Some("on") | Some("1") => {}
-        Some("false") | Some("no") | Some("off") | Some("0") => return Ok(None),
-        Some(other) => {
-            return Err(unsupported_error(
-                ADD,
-                format!("branch.autoSetupMerge is {other}, which is not reproduced yet; nothing was changed"),
-            ));
-        }
-    }
-    let found = tracking_for(repo, tracking_ref)?;
-    if found.is_some()
-        && let Ok(value) = config.get_string("branch.autosetuprebase")
-        && !value.eq_ignore_ascii_case("never")
-    {
-        return Err(unsupported_error(
-            ADD,
-            format!(
-                "branch.autoSetupRebase is {value}, so Git would also set branch.<name>.rebase; that is not done yet"
-            ),
-        ));
-    }
-    Ok(found)
-}
-
 struct BuildRequest<'a> {
     path: &'a Path,
     path_text: &'a str,
@@ -809,7 +768,7 @@ struct BuildRequest<'a> {
     full_branch: &'a str,
     target: Oid,
     new_start: Option<&'a Start>,
-    tracking: Option<&'a (String, String)>,
+    follows: Option<&'a Follows>,
     who: &'a Ident,
     cancel: &'a Cancel,
 }
@@ -835,7 +794,7 @@ fn step(name: &str) -> Result<()> {
 }
 
 fn write(path: &Path, text: &str) -> Result<()> {
-    std::fs::write(path, text).map_err(|e| io_fatal(&e))
+    crate::native_write::lock_file::write_whole(path, text.as_bytes(), None).map_err(|e| io_fatal(&e))
 }
 
 /// Everything that changes the disk; returns the admin folder and the working folder.
@@ -859,9 +818,9 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
             _ => crate::native_write::fatal(&e),
         })?;
         journal.branch = Some((full_branch.to_string(), start.id));
-        if let Some((remote, merge)) = request.tracking {
+        if let Some(follows) = request.follows {
             step("add:settings")?;
-            journal.settings = Some((branch.to_string(), Written::upstream(&ctx.common, ADD, branch, remote, merge)?));
+            journal.settings = Some((branch.to_string(), Written::upstream(&ctx.common, ADD, branch, follows)?));
         }
     }
     cancel.check()?;
@@ -920,12 +879,12 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
         options.force();
         txn.repo.checkout_tree(commit.as_object(), Some(&mut options)).map_err(|e| crate::native_write::fatal(&e))?;
     }
-    txn.index.write_tree().map_err(|e| crate::native_write::fatal(&e))?;
+    txn.write_tree().map_err(|e| crate::native_write::fatal(&e))?;
     txn.index.write().map_err(|e| crate::native_write::fatal(&e))?;
     // libgit2 lists the cache-tree's subfolders in tree order, Git by name length first: the locked copy is reordered
     // and read back (libgit2 keeps the order it reads), and only then does it replace the index
     if let Some(copy) = txn.index.path().map(Path::to_path_buf) {
-        crate::cache_tree::reorder(&copy, Format::of_id(target));
+        crate::cache_tree::reorder(&copy, Format::of_id(target)).map_err(|e| io_fatal(&e))?;
         txn.index.read(true).map_err(|e| crate::native_write::fatal(&e))?;
     }
     step("add:index")?;

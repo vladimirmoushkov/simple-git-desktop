@@ -7,7 +7,7 @@ use sgd_core::{Git, SaveOutcome, SignInReason};
 use super::engine::SignInEngine;
 use super::request::{
     CertificatePrompt, CredentialsPrompt, CredentialsReason, EngineToken, HostKeyChangedPrompt, PassphrasePrompt,
-    RedirectPrompt, SignInAnswer, SignInRequest, UnknownHostPrompt, WindowsAccountPrompt,
+    RedirectPrompt, SignInAnswer, SignInRequest, SshQuestionPrompt, UnknownHostPrompt, WindowsAccountPrompt,
 };
 
 /// The built-in engine of one `Git` (its sign-in state is shared by every clone of that value).
@@ -74,6 +74,20 @@ impl SignInEngine for CoreEngine {
             return Some(SignInRequest::Passphrase(PassphrasePrompt {
                 key_path: need.key_path.clone(),
                 rejected: need.rejected,
+                signing: need.purpose == sgd_core::SshPurpose::Sign,
+            }));
+        }
+        if let Some(question) = sgd_core::ssh_question(error) {
+            return Some(SignInRequest::SshQuestion(SshQuestionPrompt {
+                host: question.host.clone(),
+                port: question.port,
+                password: match &question.kind {
+                    sgd_core::SshQuestionKind::Password { user, host } => Some((user.clone(), host.clone())),
+                    sgd_core::SshQuestionKind::Other => None,
+                },
+                text: question.text.clone(),
+                rejected: question.rejected,
+                token: EngineToken::new(question.clone()),
             }));
         }
         if let Some(key) = sgd_core::unknown_host_key(error) {
@@ -135,7 +149,19 @@ impl SignInEngine for CoreEngine {
                 Ok(None)
             }
             (SignInRequest::Passphrase(prompt), SignInAnswer::Passphrase(secret)) => {
-                self.git.set_ssh_passphrase(&prompt.key_path, Some(secret.expose()));
+                if prompt.signing {
+                    self.git.set_signing_passphrase(&prompt.key_path, Some(secret.expose()));
+                } else {
+                    self.git.set_ssh_passphrase(&prompt.key_path, Some(secret.expose()));
+                }
+                Ok(None)
+            }
+            (SignInRequest::SshQuestion(prompt), SignInAnswer::SshAnswer(secret)) => {
+                let question = prompt
+                    .token
+                    .get::<sgd_core::SshQuestion>()
+                    .ok_or_else(|| anyhow::anyhow!("The question is no longer known."))?;
+                self.git.answer_ssh_question_with(question, secret.expose());
                 Ok(None)
             }
             (SignInRequest::Credentials(prompt), SignInAnswer::Credentials { username, secret, .. }) => {

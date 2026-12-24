@@ -864,11 +864,21 @@ static int filebuf_flags(loose_backend *backend)
 	int flags = GIT_FILEBUF_TEMPORARY |
 		(backend->options.compression_level << GIT_FILEBUF_DEFLATE_SHIFT);
 
-	if ((backend->options.flags & GIT_ODB_BACKEND_LOOSE_FSYNC) ||
-	    git_repository__fsync_gitdir)
-		flags |= GIT_FILEBUF_FSYNC;
-
 	return flags;
+}
+
+/* Simple Git Desktop: README.md, patch 34 */
+static int filebuf_open(git_filebuf *file, const char *path, loose_backend *backend)
+{
+	int libgit2 = (backend->options.flags & GIT_ODB_BACKEND_LOOSE_FSYNC) ||
+		git_repository__fsync_gitdir ? P_FSYNC_HOW_LIBGIT2 : 0;
+
+	if (git_filebuf_open(file, path, filebuf_flags(backend),
+			backend->options.file_mode) < 0)
+		return -1;
+
+	file->fsync_how = p_fsync_wanted(P_FSYNC_OBJECT, libgit2);
+	return 0;
 }
 
 static int loose_backend__writestream(git_odb_stream **stream_out, git_odb_backend *_backend, git_object_size_t length, git_object_t type)
@@ -900,8 +910,7 @@ static int loose_backend__writestream(git_odb_stream **stream_out, git_odb_backe
 	stream->stream.mode = GIT_STREAM_WRONLY;
 
 	if (git_str_joinpath(&tmp_path, backend->objects_dir, "tmp_object") < 0 ||
-		git_filebuf_open(&stream->fbuf, tmp_path.ptr, filebuf_flags(backend),
-			backend->options.file_mode) < 0 ||
+		filebuf_open(&stream->fbuf, tmp_path.ptr, backend) < 0 ||
 		stream->stream.write((git_odb_stream *)stream, hdr, hdrlen) < 0)
 	{
 		git_filebuf_cleanup(&stream->fbuf);
@@ -1122,8 +1131,7 @@ static int loose_backend__write(git_odb_backend *_backend, const git_oid *oid, c
 		goto cleanup;
 
 	if (git_str_joinpath(&final_path, backend->objects_dir, "tmp_object") < 0 ||
-		git_filebuf_open(&fbuf, final_path.ptr, filebuf_flags(backend),
-			backend->options.file_mode) < 0)
+		filebuf_open(&fbuf, final_path.ptr, backend) < 0)
 	{
 		error = -1;
 		goto cleanup;

@@ -1,0 +1,223 @@
+//! What a wait for a server asks the engine (libgit2 with patches 30 and 32, `third_party/libgit2-sys/README.md`): whether
+//! the person has cancelled, and how long the server may be silent now. libgit2 waits in slices of 50 ms, for a name, a
+//! connection, a TLS or SSH handshake, a sign-in, for room to send and for an answer, and asks after each.
+//!
+//! Silence is what a dead server does, so the read timeout counts, but for two moments in which a server has work that can
+//! take it minutes without a word: it counts the objects of a fetch before the first byte of the pack, and it checks a pack
+//! after its last byte came. Git waits then for as long as it takes, and so does the engine. That the other machine is gone
+//! is noticed by TCP's keepalive, and the person can cancel.
+//!
+//! A push over http tells here, too, what has become of its request (patch 54): nothing is out, it is being sent, all of it is
+//! out. Only from its first byte on can a push that ends badly have changed the remote.
+//!
+//! libgit2 asks on the thread that waits, which is the one that started the operation, so what it needs is kept per thread:
+//! an operation that is cancelled stops no other one.
+
+use crate::cancel::Cancel;
+use std::cell::RefCell;
+use std::ffi::c_int;
+use std::sync::Once;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const STOP: c_int = 0;
+const LIMIT: c_int = 1;
+const TALKS: c_int = 2;
+const WORKS: c_int = 3;
+const PUSH_NOTHING: c_int = 4;
+const PUSH_SENDING: c_int = 5;
+const PUSH_SENT: c_int = 6;
+const PUSH_KEEP: c_int = 7;
+
+/// What the server may have got of the request that carries a push.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PushRequest {
+    /// Nothing, or all that went out was refused for want of a sign-in.
+    Nothing,
+    Sending,
+    Sent,
+}
+
+unsafe extern "C" {
+    fn git_server_wait_set_callback(callback: Option<extern "C" fn(c_int, c_int) -> c_int>);
+}
+
+struct Waiting {
+    /// Which `Waits` it belongs to: they need not end in the order they began.
+    id: u64,
+    cancel: Cancel,
+    /// The server counts, or checks a pack.
+    works: bool,
+    /// How long it may do so in silence, in milliseconds (0: as long as it takes).
+    work_limit: c_int,
+    push: PushRequest,
+    /// How many bytes of a push are kept in memory to be sent again after a sign-in; None: libgit2's own limit.
+    push_keep: Option<c_int>,
+}
+
+thread_local! {
+    static WAITING: RefCell<Vec<Waiting>> = const { RefCell::new(Vec::new()) };
+}
+
+extern "C" fn answer(what: c_int, value: c_int) -> c_int {
+    // (never a panic into C: a thread that ends, or a list in use, leaves the usual limit)
+    WAITING
+        .try_with(|waiting| {
+            let Ok(mut waiting) = waiting.try_borrow_mut() else { return None };
+            let now = waiting.last_mut()?;
+            match what {
+                STOP => Some(c_int::from(now.cancel.is_cancelled())),
+                LIMIT => Some(if now.works { now.work_limit } else { value }),
+                TALKS | WORKS => {
+                    now.works = what == WORKS;
+                    Some(0)
+                }
+                PUSH_NOTHING | PUSH_SENDING | PUSH_SENT => {
+                    now.push = match what {
+                        PUSH_NOTHING => PushRequest::Nothing,
+                        PUSH_SENDING => PushRequest::Sending,
+                        _ => PushRequest::Sent,
+                    };
+                    Some(0)
+                }
+                PUSH_KEEP => Some(now.push_keep.unwrap_or(value)),
+                _ => Some(0),
+            }
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(if matches!(what, LIMIT | PUSH_KEEP) { value } else { 0 })
+}
+
+/// How long the server may be silent now, for a wait that is not libgit2's (the pipes of the person's own ssh program): the
+/// usual limit, or None while it works for as long as that takes.
+pub(crate) fn silence_allowed(usual: std::time::Duration) -> Option<std::time::Duration> {
+    let millis = c_int::try_from(usual.as_millis()).unwrap_or(c_int::MAX).max(1);
+    match answer(LIMIT, millis) {
+        0 => None,
+        now if now == millis => Some(usual),
+        now => Some(std::time::Duration::from_millis(now as u64)),
+    }
+}
+
+/// The waits of this thread belong to one operation until this is dropped.
+pub(crate) struct Waits {
+    id: u64,
+    // (it must be dropped by the thread that made it)
+    _here: std::marker::PhantomData<*const ()>,
+}
+
+pub(crate) fn begin(cancel: &Cancel, work_limit: Option<std::time::Duration>) -> Waits {
+    static CALLBACK: Once = Once::new();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // SAFETY: a plain function that lives as long as the process; it is set before the first connection of any thread,
+    // as every connection begins here.
+    CALLBACK.call_once(|| unsafe { git_server_wait_set_callback(Some(answer)) });
+    let work_limit = work_limit.map_or(0, |limit| limit.as_millis().clamp(1, c_int::MAX as u128) as c_int);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    WAITING.with(|waiting| {
+        waiting.borrow_mut().push(Waiting {
+            id,
+            cancel: cancel.clone(),
+            works: false,
+            work_limit,
+            push: PushRequest::Nothing,
+            push_keep: None,
+        });
+    });
+    Waits { id, _here: std::marker::PhantomData }
+}
+
+impl Waits {
+    fn with<T>(&self, use_it: impl FnOnce(&mut Waiting) -> T) -> Option<T> {
+        WAITING.with(|waiting| waiting.borrow_mut().iter_mut().find(|one| one.id == self.id).map(use_it))
+    }
+
+    pub(crate) fn push_request(&self) -> PushRequest {
+        self.with(|one| one.push).unwrap_or(PushRequest::Nothing)
+    }
+
+    /// Before a new connection.
+    pub(crate) fn nothing_is_pushed(&self) {
+        self.with(|one| one.push = PushRequest::Nothing);
+    }
+
+    pub(crate) fn keep_of_a_push(&self, bytes: Option<c_int>) {
+        self.with(|one| one.push_keep = bytes);
+    }
+}
+
+impl Drop for Waits {
+    fn drop(&mut self) {
+        let _ = WAITING.try_with(|waiting| waiting.borrow_mut().retain(|one| one.id != self.id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn silence_is_allowed_only_while_the_server_works_and_only_for_the_operation_that_waits() {
+        let cancel = Cancel::new();
+        assert_eq!((answer(LIMIT, 7), answer(STOP, 0)), (7, 0), "nobody waits");
+        let outer = begin(&cancel, None);
+        assert_eq!(answer(LIMIT, 7), 7, "connecting");
+        answer(WORKS, 0);
+        assert_eq!(answer(LIMIT, 7), 0, "as long as it takes");
+        {
+            let other = Cancel::new();
+            let _inner = begin(&other, Some(Duration::from_millis(30)));
+            assert_eq!(answer(LIMIT, 7), 7, "a connection of its own");
+            answer(WORKS, 0);
+            assert_eq!(answer(LIMIT, 7), 30);
+            cancel.cancel();
+            assert_eq!(answer(STOP, 0), 0, "the other operation was cancelled");
+        }
+        assert_eq!((answer(LIMIT, 7), answer(STOP, 0)), (0, 1));
+        let usual = Duration::from_millis(7);
+        assert_eq!(silence_allowed(usual), None, "the ssh program's pipes, the same");
+        answer(TALKS, 0);
+        assert_eq!(answer(LIMIT, 7), 7, "a new connection");
+        assert_eq!(silence_allowed(usual), Some(usual));
+        drop(outer);
+        assert_eq!((answer(LIMIT, 7), answer(STOP, 0)), (7, 0));
+    }
+
+    #[test]
+    fn what_became_of_a_push_is_known_for_the_operation_that_pushes() {
+        assert_eq!(answer(PUSH_KEEP, 9), 9, "nobody pushes");
+        answer(PUSH_SENT, 0);
+        let outer = begin(&Cancel::new(), None);
+        assert_eq!((outer.push_request(), answer(PUSH_KEEP, 9)), (PushRequest::Nothing, 9));
+        outer.keep_of_a_push(Some(0));
+        answer(PUSH_SENDING, 0);
+        let inner = begin(&Cancel::new(), None);
+        assert_eq!((inner.push_request(), answer(PUSH_KEEP, 9)), (PushRequest::Nothing, 9), "one of its own");
+        answer(PUSH_SENT, 0);
+        assert_eq!((outer.push_request(), inner.push_request()), (PushRequest::Sending, PushRequest::Sent));
+        drop(inner);
+        assert_eq!(answer(PUSH_KEEP, 9), 0);
+        answer(PUSH_NOTHING, 0);
+        assert_eq!(outer.push_request(), PushRequest::Nothing);
+    }
+
+    #[test]
+    fn a_cancel_stops_the_waits_of_its_own_operation_only() {
+        let (one, other) = (Cancel::new(), Cancel::new());
+        assert_eq!(answer(STOP, 0), 0, "nobody waits");
+        let first = begin(&one, None);
+        one.cancel();
+        assert_eq!(answer(STOP, 0), 1);
+        std::thread::spawn(|| assert_eq!(answer(STOP, 0), 0, "another thread")).join().unwrap();
+        let second = begin(&other, None);
+        assert_eq!(answer(STOP, 0), 0, "the operation inside goes on");
+        // (they need not end in the order they began)
+        drop(first);
+        assert_eq!(answer(STOP, 0), 0);
+        other.cancel();
+        assert_eq!(answer(STOP, 0), 1);
+        drop(second);
+        assert_eq!(answer(STOP, 0), 0);
+    }
+}

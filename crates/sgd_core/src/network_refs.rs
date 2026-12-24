@@ -2,10 +2,11 @@
 //! (`fetch.c` of Git: `get_ref_map`, `update_local_ref`, `prune_refs`), and the one atomic transaction that applies
 //! them. libgit2 only downloads the objects; this is the part that decides what the references become.
 
+use crate::ancestry::Forward;
 use crate::cancel::Cancel;
 use crate::config_value::{self, Choose};
 use crate::native_write::hooks::{HookSet, Strength};
-use crate::network_current::Current;
+use crate::network_current::{Current, found, id_of};
 use crate::object_id::{Format, zero_beside};
 use crate::ref_store::refs::Deletion;
 use crate::ref_store::remove_log;
@@ -151,10 +152,70 @@ pub(crate) fn without_peeled(heads: &[RemoteRef]) -> Vec<&RemoteRef> {
     heads.iter().filter(|head| !head.name.ends_with("^{}")).collect()
 }
 
-/// What the specs ask for, from the advertisement. `Err` names a reference the remote does not have (Git: "couldn't
-/// find remote ref"). `is_symbolic` tells whether a local reference is a symbolic one: a `*` never selects a remote
-/// reference for it (Git: `remote.c`, `ignore_symref_update`), so `refs/remotes/<name>/HEAD` stays what it is when the
-/// remote has a branch `HEAD`.
+/// The names to ask the server for beside negative rules, which libgit2 does not know: what the rules, `merges` and the tags
+/// select and no negative rule leaves out. A tag on a branch that is left out is asked for all the same, as Git does (all
+/// of it in `tests/native_tracking_behaviour.rs`, `compare_arrivals`). `is_here` tells whether an object is there, `has_ref`
+/// whether a local reference is. `None` where nothing is left out: the rules can be asked for as they are.
+pub(crate) fn names_to_ask(
+    specs: &[Spec],
+    heads: &[RemoteRef],
+    merges: &[&String],
+    tags: TagMode,
+    is_here: &dyn Fn(Oid) -> bool,
+    has_ref: &dyn Fn(&str) -> bool,
+) -> Option<Vec<String>> {
+    let left_out = |name: &str| specs.iter().any(|spec| spec.excludes(name));
+    let asked = |name: &str| selects(specs, merges, name) || (tags == TagMode::All && name.starts_with("refs/tags/"));
+    let visible = without_peeled(heads);
+    let (chosen, others): (Vec<&RemoteRef>, Vec<&RemoteRef>) = visible.into_iter().partition(|head| asked(&head.name));
+    if !chosen.iter().any(|head| left_out(&head.name)) {
+        return None;
+    }
+    let first = if tags == TagMode::Auto { first_tags(specs, heads, merges, is_here) } else { HashSet::new() };
+    let followed = others.into_iter().filter(|head| first.contains(head.name.as_str()) && !has_ref(&head.name));
+    let names = chosen.iter().copied().chain(followed).map(|head| &head.name);
+    let can_be_asked = |name: &&String| *name == "HEAD" || is_a_name(name);
+    Some(names.filter(|name| !left_out(name)).filter(can_be_asked).cloned().collect())
+}
+
+/// Whether a rule or `merges` names this reference, left out or not.
+fn selects(specs: &[Spec], merges: &[&String], name: &str) -> bool {
+    specs.iter().any(|spec| !spec.negative && spec.selects(name)) || merges.iter().any(|merge| *merge == name)
+}
+
+/// The tags that Git follows before anything is downloaded, and notes before the others: on what the rules and `merges` name,
+/// also where a negative rule leaves that out, and on what was here before (`is_here`). Not the ones that a negative rule
+/// leaves out itself.
+pub(crate) fn first_tags<'a>(
+    specs: &[Spec],
+    heads: &'a [RemoteRef],
+    merges: &[&String],
+    is_here: &dyn Fn(Oid) -> bool,
+) -> HashSet<&'a str> {
+    let visible = without_peeled(heads);
+    let tips: HashSet<Oid> =
+        visible.iter().filter(|head| selects(specs, merges, &head.name)).map(|head| head.oid).collect();
+    let peeled = targets_of_tags(heads);
+    visible
+        .into_iter()
+        .filter(|head| head.name.starts_with("refs/tags/"))
+        .filter(|head| !specs.iter().any(|spec| spec.excludes(&head.name)))
+        .filter(|head| {
+            let target = *peeled.get(head.name.as_str()).unwrap_or(&head.oid);
+            tips.contains(&target) || is_here(target)
+        })
+        .map(|head| head.name.as_str())
+        .collect()
+}
+
+/// The commit each annotated tag finally points at.
+fn targets_of_tags(heads: &[RemoteRef]) -> HashMap<&str, Oid> {
+    heads.iter().filter_map(|head| head.name.strip_suffix("^{}").map(|name| (name, head.oid))).collect()
+}
+
+/// What the specs ask for, from the advertisement. `Err` is what Git says of a reference the remote does not have. `is_symbolic` tells whether a local reference is a symbolic one: a `*` never selects a remote
+/// reference for it, as with Git (`tests/native_fetch_unchanged.rs`), so `refs/remotes/<name>/HEAD` stays what it is when
+/// the remote has a branch `HEAD`.
 pub(crate) fn plan(
     specs: &[Spec],
     heads: &[RemoteRef],
@@ -174,10 +235,14 @@ pub(crate) fn plan(
     for spec in specs.iter().filter(|spec| !spec.negative) {
         let mut matched = false;
         for head in &visible {
-            if spec.capture(&head.name).is_none() || left_out(&head.name) {
+            if spec.capture(&head.name).is_none() {
                 continue;
             }
+            // (a branch that a rule names and another leaves out is there all the same; one the remote lacks is an error)
             matched = true;
+            if left_out(&head.name) {
+                continue;
+            }
             let local = spec.local_name(&head.name);
             if spec.is_glob() && local.as_deref().is_some_and(is_symbolic) {
                 continue;
@@ -190,7 +255,7 @@ pub(crate) fn plan(
             }
         }
         if !matched && !spec.is_glob() {
-            return Err(spec.src.clone());
+            return Err(format!("couldn't find remote ref {}", spec.src));
         }
     }
     if tags == TagMode::All {
@@ -220,9 +285,7 @@ pub(crate) fn followed_tags(
     has_ref: &dyn Fn(&str) -> bool,
 ) -> Vec<Update> {
     let covered: HashSet<&str> = planned.updates.iter().map(|update| update.local.as_str()).collect();
-    // the commit an annotated tag finally points at
-    let peeled: HashMap<&str, Oid> =
-        heads.iter().filter_map(|head| head.name.strip_suffix("^{}").map(|name| (name, head.oid))).collect();
+    let peeled = targets_of_tags(heads);
     without_peeled(heads)
         .into_iter()
         .filter(|head| head.name.starts_with("refs/tags/"))
@@ -233,8 +296,14 @@ pub(crate) fn followed_tags(
 }
 
 /// The local references to delete (`--prune`): copies, by a refspec, of remote references the remote no longer has.
-/// `locals` are the symbolic-free reference names of the repository.
-pub(crate) fn stale(specs: &[Spec], heads: &[RemoteRef], locals: &[String]) -> Vec<String> {
+/// `locals` are the symbolic-free reference names of the repository. A reference that a pattern writes from a branch that is
+/// left out stays (`keeps`); beside a rule that only names the branch it goes, as if the remote had no such branch.
+pub(crate) fn stale(
+    specs: &[Spec],
+    heads: &[RemoteRef],
+    locals: &[String],
+    keeps: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
     let advertised: HashSet<&str> = without_peeled(heads).into_iter().map(|head| head.name.as_str()).collect();
     let mut stale = Vec::new();
     let mut seen = HashSet::new();
@@ -242,8 +311,9 @@ pub(crate) fn stale(specs: &[Spec], heads: &[RemoteRef], locals: &[String]) -> V
     for spec in specs.iter().filter(|spec| spec.dst.is_some()) {
         for local in locals {
             if let Some(source) = spec.remote_name(local)
-                && !advertised.contains(source.as_str())
-                && !negatives.iter().any(|negative| negative.excludes(&source))
+                && (!advertised.contains(source.as_str())
+                    || negatives.iter().any(|negative| negative.excludes(&source)))
+                && !keeps(local)
                 && seen.insert(local)
             {
                 stale.push(local.clone());
@@ -251,6 +321,24 @@ pub(crate) fn stale(specs: &[Spec], heads: &[RemoteRef], locals: &[String]) -> V
         }
     }
     stale
+}
+
+// (libgit2 does not ask when it writes through a transaction)
+pub(crate) use crate::ref_store::is_a_name;
+
+pub(crate) fn bad_name(name: &str) -> anyhow::Error {
+    crate::process::git_error(format!("error: refusing to update ref with bad name '{}'", name.escape_debug()), 1)
+}
+
+/// What Git says for those that are not; its transaction ends without a change then (`refs.c`,
+/// `transaction_refname_valid`).
+pub(crate) fn bad_names(updates: &[Update]) -> Option<anyhow::Error> {
+    let bad: Vec<String> = updates
+        .iter()
+        .filter(|update| !is_a_name(&update.local))
+        .map(|update| bad_name(&update.local).to_string())
+        .collect();
+    (!bad.is_empty()).then(|| crate::process::git_error(bad.join("\n"), 1))
 }
 
 /// How one reference changes.
@@ -269,18 +357,29 @@ pub(crate) enum Refusal {
     ClobbersTag,
 }
 
-pub(crate) fn classify(repo: &Repository, update: &Update, old: Option<Oid>) -> std::result::Result<Change, Refusal> {
-    let Some(old) = old else { return Ok(Change::New) };
+/// How `update` changes a reference that is `old` now. The error: `old` itself or a commit between the two cannot be
+/// read. Then nothing is written, also with a `+` or for a tag, as with Git (`native_missing_on_the_way`:
+/// `a_fetch_...`).
+pub(crate) fn classify(
+    forward: &mut Forward,
+    update: &Update,
+    old: Option<Oid>,
+) -> Result<std::result::Result<Change, Refusal>> {
+    let Some(old) = old else { return Ok(Ok(Change::New)) };
     if old == update.oid {
-        return Ok(Change::Unchanged);
+        return Ok(Ok(Change::Unchanged));
     }
-    if update.local.starts_with("refs/tags/") {
-        return if update.force { Ok(Change::Forced) } else { Err(Refusal::ClobbersTag) };
+    if !forward.is_here(old) {
+        return Err(crate::process::git_error(format!("error: {} does not point to a valid object!", update.local), 1));
     }
-    if repo.graph_descendant_of(update.oid, old).unwrap_or(false) {
-        return Ok(Change::FastForward);
-    }
-    if update.force { Ok(Change::Forced) } else { Err(Refusal::NonFastForward) }
+    let refusal = if update.local.starts_with("refs/tags/") {
+        Refusal::ClobbersTag
+    } else if forward.is_forward(old, update.oid)? {
+        return Ok(Ok(Change::FastForward));
+    } else {
+        Refusal::NonFastForward
+    };
+    Ok(if update.force { Ok(Change::Forced) } else { Err(refusal) })
 }
 
 /// The reflog text Git writes for a fetch. `label` is "fetch <remote>", or the `GIT_REFLOG_ACTION` of the command that
@@ -315,9 +414,9 @@ pub(crate) fn committer(repo: &Repository) -> std::result::Result<Signature<'sta
 /// refused by its name, as for a commit, never replaced by the next one.
 pub(crate) fn check_committer(git: &crate::Git, config: &git2::Config) -> Result<()> {
     use crate::native_write::identity::{Role, part};
-    let name = part(git, config, Role::Committer, "name")?;
-    let email = part(git, config, Role::Committer, "email")?;
-    if name.is_none() || email.is_none() {
+    let name = part(git, config, Role::Committer, "name")?.unwrap_or_default();
+    let email = part(git, config, Role::Committer, "email")?.unwrap_or_default();
+    if name.is_empty() || email.is_empty() {
         // the account is asked then (`account_ident`)
         for names in [ACCOUNT_NAMES, HOST_NAMES] {
             config_value::first_variable(git, names).refused()?;
@@ -385,12 +484,14 @@ fn windows_account_name(format: i32) -> Option<String> {
 
 /// The reflogs of a clone, as Git writes them: one entry, `message`, for each of `names` (HEAD, the branch, and
 /// `refs/remotes/origin/HEAD`), and none for the remote branches and the tags the clone's fetch made (its own, written
-/// while it ran, are dropped).
+/// while it ran, are dropped). `packed_head`: what `refs/remotes/origin/HEAD` was before it became the link, when the server has a
+/// branch called `HEAD`.
 pub(crate) fn write_clone_logs(
     repo: &Repository,
     message: &str,
     oid: Oid,
     names: &[String],
+    packed_head: Option<Oid>,
 ) -> std::result::Result<(), git2::Error> {
     let logs = repo.path().join("logs");
     if logs.symlink_metadata().is_ok() {
@@ -401,6 +502,15 @@ pub(crate) fn write_clone_logs(
         let mut log = repo.reflog(name)?;
         log.append(oid, &who, Some(message))?;
         log.write()?;
+        // (libgit2 takes the old value from the entry before)
+        if let Some(old) = packed_head.filter(|_| name == "refs/remotes/origin/HEAD") {
+            let failed = |error: std::io::Error| git2::Error::from_str(&error.to_string());
+            let path = logs.join(name);
+            let mut line = std::fs::read(&path).map_err(failed)?;
+            let old = old.to_string();
+            line[..old.len()].copy_from_slice(old.as_bytes());
+            crate::written::write(&path, line).map_err(failed)?;
+        }
     }
     Ok(())
 }
@@ -420,15 +530,29 @@ pub(crate) struct Applied {
 
 /// Sets and deletes references: all of them, or none (but see `unkept`). References whose names are no file names here, or
 /// that differ only in capitals from another one where the files do not, are written to `packed-refs` as Git's clone
-/// writes them (see `network_packed`); the others go through one libgit2 transaction.
+/// writes them (see `network_packed`); the others go through one libgit2 transaction. With `stop`, or one whose name is
+/// impossible, an atomic fetch ends before it begins; a plain one writes the others and fails then.
 pub(crate) fn apply(
     repo: &Repository,
     label: &str,
     updates: &[Update],
     deletes: &[String],
     partial: bool,
+    stop: Option<anyhow::Error>,
+    cancel: &Cancel,
 ) -> Result<Applied> {
     use crate::network_packed as packed;
+    let stop = stop.or_else(|| bad_names(updates));
+    if !partial && let Some(error) = stop {
+        return Err(error);
+    }
+    let sound: Vec<Update>;
+    let updates = if updates.iter().all(|update| is_a_name(&update.local)) {
+        updates
+    } else {
+        sound = updates.iter().filter(|update| is_a_name(&update.local)).cloned().collect();
+        &sound
+    };
     let common = repo.commondir().to_path_buf();
     let folds = packed::ignores_case(repo);
     // The names there are, by their folded form: what a new name could be confused with.
@@ -447,7 +571,7 @@ pub(crate) fn apply(
                 }
             }
         }
-        let text = std::fs::read(common.join("packed-refs")).unwrap_or_default();
+        let text = packed::read_file(&common)?.unwrap_or_default();
         for line in String::from_utf8_lossy(&text).lines() {
             if let Some((_, name)) = line.split_once(' ')
                 && !line.starts_with(['#', '^'])
@@ -479,8 +603,8 @@ pub(crate) fn apply(
     let (packed_only, loose): (Vec<String>, Vec<String>) = deletes.iter().cloned().partition(|name| {
         packed::is_not_a_file_name(name) || (confusable(name) && packed::loose_file(&common, name) != Some(true))
     });
-    let signature =
-        committer(repo).map_err(|error| crate::process::git_error(format!("fatal: {}", error.message()), 128))?;
+    let signature = committer(repo)
+        .map_err(|error| crate::process::git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
     let mut deletion = lock_pruned(repo, &loose, &packed_only)?;
     if partial && let Some(deletion) = deletion.take() {
         // a plain fetch prunes first, a transaction of its own: an old name that is in the way of a new one is gone
@@ -488,10 +612,18 @@ pub(crate) fn apply(
     }
     // A reference that is what the remote has takes no part, as in Git (`fetch.c`, `update_local_ref`: it returns before it
     // adds the update to the transaction): no lock, no write, no line in the reflog.
-    let current = Current::read(repo);
-    let changes = |update: &&Update| current.id(&update.local) != Some(update.oid);
-    by_libgit2.retain(changes);
-    by_file.retain(changes);
+    let current = Current::read(repo)?;
+    let mut unread = Ok(());
+    let mut changes = |update: &&Update| match current.id(&update.local) {
+        Ok(now) => now != Some(update.oid),
+        Err(error) => {
+            unread = Err(error);
+            false
+        }
+    };
+    by_libgit2.retain(&mut changes);
+    by_file.retain(&mut changes);
+    unread?;
     let mut transaction = repo.transaction().map_err(lock_error)?;
     let mut left_out = Vec::new();
     let mut locked: HashSet<&str> = HashSet::new();
@@ -501,22 +633,26 @@ pub(crate) fn apply(
             None => _ = locked.insert(&update.local),
         }
     }
+    locks_are_held()?;
     // Decided under the locks: what each of the others is now.
+    // (all locks are held, so for many of them one look at all references is as good as one at each)
+    let now = (locked.len() > 100).then(|| Current::read(repo)).transpose()?;
     let to_file: HashSet<&str> = by_file.iter().map(|update| update.local.as_str()).collect();
     let mut refused = Vec::new();
     let mut writes = Vec::new();
+    let mut forward = Forward::new(repo, cancel);
     for update in updates {
         let name = update.local.as_str();
         let old = if to_file.contains(name) {
-            packed::read_packed(&common, Format::of_id(update.oid), name)
+            packed::read_packed(&common, Format::of_id(update.oid), name)?
         } else if locked.contains(name) {
-            repo.refname_to_id(name).ok()
+            now.as_ref().map_or_else(|| id_of(repo, name), |now| now.id(name))?
         } else {
             continue;
         };
-        match classify(repo, update, old) {
+        match classify(&mut forward, update, old)? {
             Ok(Change::Unchanged) => {}
-            Ok(change) => writes.push((update, change)),
+            Ok(change) => writes.push((update, change, old)),
             Err(reason) => refused.push((update, reason)),
         }
     }
@@ -524,11 +660,12 @@ pub(crate) fn apply(
     if !partial && !refused.is_empty() {
         return Err(rejected(&refused, &[]));
     }
-    let rejected = (!refused.is_empty() || !left_out.is_empty()).then(|| rejected(&refused, &left_out));
-    let mut file_sets: Vec<(String, Oid)> = Vec::new();
-    for (update, change) in &writes {
+    let stopped = stop.is_some();
+    let rejected = and_rejected(stop, &refused, &left_out);
+    let mut file_sets: Vec<packed::Set> = Vec::new();
+    for (update, change, old) in &writes {
         if to_file.contains(update.local.as_str()) {
-            file_sets.push((update.local.clone(), update.oid));
+            file_sets.push((update.local.clone(), update.oid, *old));
             continue;
         }
         let message = reflog_message(label, &update.local, *change);
@@ -543,8 +680,8 @@ pub(crate) fn apply(
         count => format!("{}, and {} more", names[..8].join(", "), count - 8),
     };
     let written = || -> String {
-        let done = writes.iter().filter(|(update, _)| !to_file.contains(update.local.as_str()));
-        list(&done.map(|(update, _)| update.local.as_str()).collect::<Vec<_>>())
+        let done = writes.iter().filter(|(update, ..)| !to_file.contains(update.local.as_str()));
+        list(&done.map(|(update, ..)| update.local.as_str()).collect::<Vec<_>>())
     };
     if let Some(deletion) = deletion
         && let Err(error) = finish_pruned(repo, deletion)
@@ -565,12 +702,37 @@ pub(crate) fn apply(
                 "{error:#}\nThe references already written: {}.\nThe references not written (their names cannot be files on this \
                  system, so they are kept in packed-refs): {}.\nFetch again to finish.",
                 written(),
-                list(&file_sets.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>())
+                list(&file_sets.iter().map(|(name, ..)| name.as_str()).collect::<Vec<_>>())
             ),
             1,
         ));
     }
-    Ok(Applied { unkept, rejected, refused: !refused.is_empty() })
+    Ok(Applied { unkept, rejected, refused: stopped || !refused.is_empty() })
+}
+
+/// Writes the first references of a repository that has none, as Git's clone does (`REF_TRANSACTION_FLAG_INITIAL`): all of
+/// them at once in `packed-refs`, with no file and no reflog of their own. So every name can be kept, also one that is no file
+/// name here, that differs only in capitals from another, or that is a folder of another (`top` beside `top/ic`, which Git
+/// takes in a clone and nowhere else). `None`: this repository is not such a one, and [`apply`] has to
+/// write them.
+pub(crate) fn write_first(repo: &Repository, updates: &[Update]) -> Result<Option<Applied>> {
+    let none_yet = || repo.references().is_ok_and(|mut references| references.next().is_none());
+    if crate::ref_store::has_tables(repo.commondir()) || repo.commondir().join("packed-refs").exists() || !none_yet() {
+        return Ok(None);
+    }
+    for name in updates.iter().map(|update| update.local.as_str()) {
+        // (no file system and no libgit2 looks at the names here)
+        if !is_a_name(name) {
+            return Err(crate::process::git_error(
+                format!("fatal: cannot write the references: '{}' is not a valid name", name.escape_debug()),
+                128,
+            ));
+        }
+    }
+    let set: Vec<crate::network_packed::Set> =
+        updates.iter().map(|update| (update.local.clone(), update.oid, None)).collect();
+    crate::network_packed::update(repo, &set)?;
+    Ok(Some(Applied { unkept: Vec::new(), rejected: None, refused: false }))
 }
 
 /// The references a prune deletes, locked; `None` when there are none.
@@ -578,7 +740,9 @@ fn lock_pruned(repo: &Repository, loose: &[String], packed_only: &[String]) -> R
     if loose.is_empty() && packed_only.is_empty() {
         return Ok(None);
     }
-    Deletion::lock(repo.commondir(), loose, packed_only, "fetch").map(Some)
+    // (one no reference can have is in `packed-refs` only)
+    let (loose, odd): (Vec<String>, Vec<String>) = loose.iter().cloned().partition(|name| is_a_name(name));
+    Deletion::lock(repo.commondir(), &loose, &[packed_only, &odd].concat(), "fetch").map(Some)
 }
 
 /// Deletes them, their reflogs first, as Git does: a reference without its log is less harm than a log without its
@@ -599,6 +763,10 @@ fn lock(
     name: &str,
     leave_out: bool,
 ) -> Result<Option<String>> {
+    // (for every caller)
+    if !is_a_name(name) {
+        return Err(bad_name(name));
+    }
     let why = match current.in_the_way(name) {
         Some(other) => {
             format!("'{other}' exists; cannot create '{name}'\nhint: a stale branch may be in the way; try pruning.")
@@ -607,7 +775,7 @@ fn lock(
             Ok(()) => return Ok(None),
             // (reftables have one lock for all)
             Err(error) if error.code() == git2::ErrorCode::Locked && !current.has_tables() => {
-                error.message().to_string()
+                crate::config_value::said(&error)
             }
             Err(error) => return Err(lock_error(error)),
         },
@@ -638,21 +806,40 @@ fn rejected(refused: &[(&Update, Refusal)], left_out: &[String]) -> anyhow::Erro
     crate::process::git_error(text, 1)
 }
 
+/// What a plain fetch fails with after it wrote the others: `stop`, and what else was not updated.
+fn and_rejected(
+    stop: Option<anyhow::Error>,
+    refused: &[(&Update, Refusal)],
+    left_out: &[String],
+) -> Option<anyhow::Error> {
+    let others = (!refused.is_empty() || !left_out.is_empty()).then(|| rejected(refused, left_out));
+    match (stop, others) {
+        (Some(stop), Some(others)) => Some(crate::process::git_error(format!("{stop}\n{others}"), 1)),
+        (stop, others) => stop.or(others),
+    }
+}
+
 /// What Git says when a reference is no longer what it was when the fetch looked.
-fn moved(name: &str, now: Option<Oid>, expected: Option<Oid>) -> String {
+pub(crate) fn moved(name: &str, now: Option<Oid>, expected: Option<Oid>) -> String {
     let shown = |id: Option<Oid>| id.map(|id| id.to_string()).unwrap_or_default();
     let text = match now {
+        Some(_) if expected.is_none() => "reference already exists".to_string(),
         Some(_) => format!("is at {} but expected {}", shown(now), shown(expected)),
         None => format!("unable to resolve reference '{name}'"),
     };
     format!("error: cannot lock ref '{name}': {text}")
 }
 
+/// (a test changes here what the references are read from)
+fn locks_are_held() -> Result<()> {
+    crate::native_write::failpoint("fetch:locked").map_err(|e| crate::process::git_error(format!("fatal: {e}"), 128))
+}
+
 fn lock_error(error: git2::Error) -> anyhow::Error {
     crate::process::git_error(
         format!(
             "error: cannot update the references: {}\nhint: a stale branch may be in the way; try pruning.",
-            error.message()
+            crate::config_value::said(&error)
         ),
         1,
     )
@@ -755,6 +942,7 @@ pub(crate) fn apply_with_hooks(
     deletes: &[String],
     fetched_order: &[Option<&str>],
     batching: Batching,
+    bad: Option<anyhow::Error>,
     hooks: &mut HookSet,
     cancel: &Cancel,
 ) -> std::result::Result<Applied, Stopped> {
@@ -804,15 +992,18 @@ pub(crate) fn apply_with_hooks(
             ));
         }
     }
-    let signature = committer(repo)
-        .map_err(|error| stop(crate::process::git_error(format!("fatal: {}", error.message()), 128), 0))?;
+    let signature = committer(repo).map_err(|error| {
+        stop(crate::process::git_error(format!("fatal: {}", crate::config_value::said(&error)), 128), 0)
+    })?;
     // what each reference is now, and what would change
     let mut refused = Vec::new();
     let mut writes: Vec<(&Update, Change, Option<Oid>)> = Vec::new();
-    let current = Current::read(repo);
-    for update in updates {
-        let old = current.id(&update.local);
-        match classify(repo, update, old) {
+    let current = Current::read(repo).map_err(|error| stop(error, 0))?;
+    let bad = bad.or_else(|| bad_names(updates));
+    let mut forward = Forward::new(repo, cancel);
+    for update in updates.iter().filter(|update| is_a_name(&update.local)) {
+        let old = current.id(&update.local).map_err(|error| stop(error, 0))?;
+        match classify(&mut forward, update, old).map_err(|error| stop(error, 0))? {
             Ok(Change::Unchanged) => {}
             Ok(change) => writes.push((update, change, old)),
             Err(reason) => refused.push((update, reason)),
@@ -826,7 +1017,10 @@ pub(crate) fn apply_with_hooks(
     let zero = ids.zero_hex();
     let del: String = deletes.iter().map(|name| format!("{zero} {zero} {name}\n")).collect();
     let upd: String = order.iter().map(|&index| update_line(writes[index].2, writes[index].0)).collect();
-    let any_packed = deletes.iter().any(|name| packed::read_packed(&common, ids, name).is_some());
+    let mut any_packed = false;
+    for name in deletes {
+        any_packed |= packed::read_packed(&common, ids, name).map_err(|error| stop(error, 0))?.is_some();
+    }
     let has_deletes = !deletes.is_empty();
     // `FETCH_HEAD`: an atomic fetch that stops has written none of it, a plain one has all (but when the prune stops it)
     let kept = if batching == Batching::Atomic { 0 } else { all_entries };
@@ -839,7 +1033,7 @@ pub(crate) fn apply_with_hooks(
         let deletion = if with_deletes { lock_pruned(repo, deletes, &[])? } else { None };
         let mut transaction = repo.transaction().map_err(lock_error)?;
         // (a plain fetch has pruned since)
-        let now = (leave_out && has_deletes).then(|| Current::read(repo));
+        let now = (leave_out && has_deletes).then(|| Current::read(repo)).transpose()?;
         let mut left_out = Vec::new();
         let mut locked = Vec::new();
         for &index in &order {
@@ -848,15 +1042,15 @@ pub(crate) fn apply_with_hooks(
                 None => locked.push(index),
             }
         }
-        // The hook has seen what each reference was. Git compares it under the lock where it moves a branch (`fetch.c`,
-        // `update_local_ref`: `check_old`), and overwrites a tag or a reference that was not there.
+        // The hook has seen what each reference was, and that it must still be under the lock. (Git asks it only of a branch
+        // that it moves; a tag, or a branch that appeared since, it overwrites: tests/native_moved_before_the_lock.rs)
+        locks_are_held()?;
+        let seen = (locked.len() > 100).then(|| Current::read(repo)).transpose()?;
         let mut kept = Vec::new();
         for index in locked {
-            let (update, change, old) = &writes[index];
-            let checked =
-                !update.local.starts_with("refs/tags/") && matches!(change, Change::FastForward | Change::Forced);
-            let now = checked.then(|| repo.refname_to_id(&update.local).ok()).flatten();
-            if !checked || now == *old {
+            let (update, _, old) = &writes[index];
+            let now = seen.as_ref().map_or_else(|| id_of(repo, &update.local), |seen| seen.id(&update.local))?;
+            if now == *old {
                 kept.push(index);
             } else if leave_out {
                 left_out.push(moved(&update.local, now, *old));
@@ -873,16 +1067,16 @@ pub(crate) fn apply_with_hooks(
         deletion.map_or(Ok(()), |deletion| finish_pruned(repo, deletion))?;
         Ok(left_out)
     };
-    let mut rejected_error = None;
+    let (mut rejected_error, mut stopped) = (None, false);
     match batching {
         Batching::Atomic => {
             let all = format!("{del}{upd}");
-            if !refused.is_empty() {
+            if bad.is_some() || !refused.is_empty() {
                 // Git ends the transaction before it prepares it
                 if !all.is_empty() {
                     free(hooks, "aborted", &all);
                 }
-                return Err(stop(rejected(&refused, &[]), 0));
+                return Err(stop(bad.unwrap_or_else(|| rejected(&refused, &[])), 0));
             }
             let at = |error| stop(error, kept);
             gate(hooks, "preparing", &all, &[all.as_str()], cancel).map_err(at)?;
@@ -941,12 +1135,11 @@ pub(crate) fn apply_with_hooks(
             };
             // (Git names those it left out here, too)
             free(hooks, "committed", &upd);
-            if !refused.is_empty() || !left_out.is_empty() {
-                rejected_error = Some(rejected(&refused, &left_out));
-            }
+            stopped = bad.is_some();
+            rejected_error = and_rejected(bad, &refused, &left_out);
         }
     }
-    Ok(Applied { unkept: Vec::new(), rejected: rejected_error, refused: !refused.is_empty() })
+    Ok(Applied { unkept: Vec::new(), rejected: rejected_error, refused: stopped || !refused.is_empty() })
 }
 
 /// `remote.<name>.followRemoteHEAD` (else `fetch.followRemoteHEAD`): what a fetch does with `refs/remotes/<name>/HEAD`
@@ -981,15 +1174,19 @@ impl FollowHead {
             Some(text) if text.starts_with("warn-if-not-") => {
                 (FollowHead::Warn(Some(text["warn-if-not-".len()..].to_string())), None)
             }
-            Some(text) => {
-                (FollowHead::Create, Some(format!("warning: unrecognized followRemoteHEAD value '{text}' ignored")))
-            }
+            Some(text) => (
+                FollowHead::Create,
+                Some(format!(
+                    "warning: unrecognized followRemoteHEAD value '{}' ignored",
+                    crate::config_value::without_sign_in(text)
+                )),
+            ),
         }
     }
 }
 
-/// What `warn` says when `refs/remotes/<remote>/HEAD` is not where the remote's HEAD branch is: Git's hints (unless
-/// `advice.fetchRemoteHEADWarn` is off) and the sentence.
+/// What `warn` says when `refs/remotes/<remote>/HEAD` is not where the remote's HEAD branch is: the advice (unless
+/// `advice.fetchRemoteHEADWarn` is off) and the sentence (`native_fetch_differences`).
 fn head_differs_warning(
     repo: &Repository,
     remote: &str,
@@ -998,23 +1195,17 @@ fn head_differs_warning(
     advice: bool,
 ) -> String {
     let mut text = String::new();
+    let shown = crate::config_value::shown_address(remote);
     if advice {
         text.push_str(&format!(
-            "hint: Run 'git remote set-head {remote} {remote_branch}' to follow the change, or modify\n\
-             hint: either of the 'remote.{remote}.followRemoteHEAD' or 'fetch.followRemoteHEAD'\n\
-             hint: configuration variables to handle the situation differently.\n\
-             hint:\n\
-             hint: Using this specific setting\n\
-             hint:\n\
-             hint:     git config set remote.{remote}.followRemoteHEAD warn-if-not-{remote_branch}\n\
-             hint:\n\
-             hint: will suppress the warning until the remote changes HEAD to something else.\n\
-             hint: Disable this message with \"git config set advice.fetchRemoteHEADWarn false\"\n"
+            "The next line is about the branch that '{shown}' names as its default, and changes none of yours. It comes from \
+the setting remote.{shown}.followRemoteHEAD or fetch.followRemoteHEAD; with the value warn-if-not-{remote_branch} it stays away \
+until the default is another branch.\n"
         ));
     }
     let prefix = format!("refs/remotes/{remote}/");
     let local = match current {
-        Some(target) => format!("we have '{}' locally", target.strip_prefix(&prefix).unwrap_or(target)),
+        Some(target) => format!("here '{}' is noted for it", target.strip_prefix(&prefix).unwrap_or(target)),
         None => {
             let id = repo
                 .find_reference(&format!("refs/remotes/{remote}/HEAD"))
@@ -1022,10 +1213,10 @@ fn head_differs_warning(
                 .and_then(|reference| reference.target())
                 .map(|id| id.to_string())
                 .unwrap_or_default();
-            format!("we have a detached HEAD pointing to '{id}' locally")
+            format!("here a single commit is noted for it, {id}")
         }
     };
-    text.push_str(&format!("'HEAD' at '{remote}' is '{remote_branch}', but {local}."));
+    text.push_str(&format!("The default branch of '{shown}' is '{remote_branch}'; {local}."));
     text
 }
 
@@ -1074,8 +1265,7 @@ pub(crate) fn follow_remote_head(
     }
     let zero = crate::native_write::format_of(repo)?.zero_hex();
     let name = format!("refs/remotes/{remote}/HEAD");
-    let current =
-        repo.find_reference(&name).ok().map(|reference| reference.symbolic_target().ok().flatten().map(str::to_string));
+    let current = found(repo, &name)?.map(|reference| reference.symbolic_target().ok().flatten().map(str::to_string));
     if let FollowHead::Warn(quiet_for) = mode
         && let Some(now) = &current
         && now.as_deref() != Some(target)
@@ -1094,7 +1284,8 @@ pub(crate) fn follow_remote_head(
         return Ok(Some(head_differs_warning(repo, remote, remote_branch, now, advice)));
     }
     let needs = match mode {
-        FollowHead::Always => current.as_ref().is_none_or(|now| now.as_deref() != Some(target)),
+        // (also when it is right already: tests/native_fetch_hooks.rs)
+        FollowHead::Always => true,
         _ => current.is_none(),
     };
     let line = format!("{zero} ref:{target} {name}\n");
@@ -1108,10 +1299,10 @@ pub(crate) fn follow_remote_head(
         return Ok(None);
     }
     let old = repo.refname_to_id(&name).ok();
-    let written = repo
-        .reference_symbolic(&name, target, true, "fetch: the remote's HEAD")
-        .map(|_| ())
-        .map_err(|error| crate::process::git_error(format!("error: cannot update {name}: {}", error.message()), 1));
+    let written =
+        repo.reference_symbolic(&name, target, true, "fetch: the remote's HEAD").map(|_| ()).map_err(|error| {
+            crate::process::git_error(format!("error: cannot update {name}: {}", crate::config_value::said(&error)), 1)
+        });
     if written.is_ok() {
         log_followed_head(repo, &name, old);
     }
@@ -1177,7 +1368,7 @@ mod tests {
         );
         assert_eq!(
             plan(&specs(&["refs/heads/missing:refs/remotes/o/missing"]), &heads, TagMode::No, &|_| false),
-            Err("refs/heads/missing".to_string())
+            Err("couldn't find remote ref refs/heads/missing".to_string())
         );
         let head_only = plan(&specs(&["HEAD"]), &heads, TagMode::No, &|_| false).unwrap();
         assert!(head_only.updates.is_empty());
@@ -1198,7 +1389,11 @@ mod tests {
         // a copy of an excluded reference that the remote no longer shows is not pruned (nor is any reference that matches)
         let locals: Vec<String> =
             ["refs/remotes/origin/secret/gone", "refs/remotes/origin/gone"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(stale(&list, &[head("refs/heads/main", 1)], &locals), ["refs/remotes/origin/gone"]);
+        let texts =
+            ["+refs/heads/*:refs/remotes/origin/*", "^refs/heads/secret/*", "^refs/tags/hidden"].map(str::as_bytes);
+        let table = crate::native_write::remote_rules::Table::read(texts, Format::Sha1).unwrap();
+        let keeps = |name: &str| table.keeps(name.as_bytes());
+        assert_eq!(stale(&list, &[head("refs/heads/main", 1)], &locals, &keeps), ["refs/remotes/origin/gone"]);
     }
 
     #[test]
@@ -1229,7 +1424,7 @@ mod tests {
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
-        let found = stale(&specs(&["+refs/heads/*:refs/remotes/origin/*"]), &heads, &locals);
+        let found = stale(&specs(&["+refs/heads/*:refs/remotes/origin/*"]), &heads, &locals, &|_| false);
         assert_eq!(found, ["refs/remotes/origin/gone"]);
     }
 
@@ -1307,8 +1502,9 @@ mod tests {
             force: true,
             source: format!("refs/heads/{name}"),
         };
-        let error =
-            apply(&repo, "fetch origin", &[update("main"), update("a<b")], &[], false).err().expect("the lock is held");
+        let error = apply(&repo, "fetch origin", &[update("main"), update("a<b")], &[], false, None, &Cancel::new())
+            .err()
+            .expect("the lock is held");
         let said = format!("{error:#}");
         assert!(said.contains("packed-refs.lock"), "{said}");
         assert!(said.contains("already written: refs/remotes/origin/main"), "{said}");

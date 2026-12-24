@@ -4,18 +4,24 @@
 //! Git's own answer returns `None`, and the caller runs the command route instead.
 
 use crate::Git;
-use crate::commit_graph::CommitGraph;
+use crate::ancestry::{Ancestry, Range};
+use crate::cancel::{Cancel, Cancelled, StopWhen};
 use crate::model::*;
-use crate::native_renames::{Candidate, pair_renames};
+use crate::native_diff_drivers::{ContentRule, DiffDrivers};
+use crate::native_renames::{Candidate, Files, pair_renames};
+use crate::native_rows::Row;
+use crate::native_write::remote_rules::{Unclear, Upstreams};
 use crate::object_id::{Format, IdSet};
 use crate::parse::{InProgress, in_progress};
 use crate::paths::trim_separators;
 use crate::process::{Decline, OrDecline, full_path};
 use git2::{Delta, Oid, Repository, StatusOptions};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// How a read is performed (C#: `ReadRoute`).
@@ -82,6 +88,8 @@ pub(crate) struct Native {
     pub scans: crate::scan_gate::ScanGate,
     /// Digests of LFS files in the working folder (`native_lfs`).
     pub lfs: crate::native_lfs::LfsCache,
+    /// Working files that were read and found the same (`native_notes`).
+    pub notes: crate::native_notes::Notes,
     /// The last status of the checkouts read incrementally (`native_incremental`).
     pub statuses: crate::native_incremental::StatusCache,
 }
@@ -95,18 +103,24 @@ impl std::fmt::Debug for Native {
 impl Native {
     /// Closes the idle handles (C#: `NativeRepositoryPool.Release`).
     pub fn release_handles(&self) {
-        self.pool.idle.lock().unwrap().clear();
+        self.pool.release();
+    }
+
+    /// Closes the idle handles that read objects from this folder; one in use is closed when it is given back.
+    pub fn release_objects(&self, objects: &Path) {
+        self.pool.release_objects(objects);
     }
 
     pub fn new() -> Self {
         Native {
             routes: RouteSelector::new(100.0),
-            pool: Pool::default(),
+            pool: Pool::new(IDLE_LIFETIME),
             indexes: Default::default(),
             abbreviations: Default::default(),
             opened: AtomicUsize::new(0),
             scans: Default::default(),
             lfs: Default::default(),
+            notes: Default::default(),
             statuses: Default::default(),
         }
     }
@@ -382,23 +396,166 @@ pub(crate) fn align_search_paths(locations: &crate::locations::GitLocations) -> 
 // NativeRepositoryPool.cs
 
 const MAX_IDLE_PER_DIRECTORY: usize = 2;
+/// The watcher closes the handles of the checkout on screen as soon as Git touches its packs (`release_objects`). Without one
+/// (a network drive, a checkout that is not shown) an old pack is held for up to this long after the last read. Git for Windows
+/// deletes a pack it has replaced with a plain `unlink`, which fails while the file is mapped: by its source (`mingw_unlink`, not
+/// checked in a test) it tries again for about 70 ms, then asks "Should I try again?" in a terminal and otherwise leaves the old pack
+/// where it is. Nothing is lost by that; the next `git gc` deletes it. With 5 s instead, a refresh after a longer pause would open
+/// the handle again: 0.8 ms more with 50 files, 12 with 5,000 and 117 with 50,000 (`a_refresh_after_the_handles_were_closed`).
 const IDLE_LIFETIME: Duration = Duration::from_secs(30);
 
 struct Handle {
     repository: Repository,
     stamp: String,
     last_use: Instant,
+    /// The folders its objects come from: the repository's own, and the ones it borrows from.
+    objects: Vec<PathBuf>,
+}
+
+/// The object folder of the repository with this common folder and those its alternates name, and theirs.
+fn object_folders(common: &Path) -> Vec<PathBuf> {
+    let real = |folder: PathBuf| std::fs::canonicalize(&folder).unwrap_or(folder);
+    let mut folders = vec![real(common.join("objects"))];
+    let mut next = 0;
+    while let Some(folder) = folders.get(next).filter(|_| next < 32) {
+        let named = std::fs::read(folder.join("info").join("alternates")).unwrap_or_default();
+        let named: Vec<PathBuf> = named
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty() && !line.starts_with(b"#"))
+            .filter_map(crate::paths::from_bytes)
+            .map(|other| real(folder.join(other)))
+            .collect();
+        for other in named {
+            if !folders.contains(&other) {
+                folders.push(other);
+            }
+        }
+        next += 1;
+    }
+    folders
+}
+
+/// The idle handles. One that nobody uses for `lifetime` is closed without any call: it keeps the packs mapped, and on Windows
+/// Git cannot delete a file that is. (C#: the `_sweeper` of `NativeRepositoryPool`.)
+struct Pool {
+    kept: Arc<Kept>,
+    lifetime: Duration,
 }
 
 #[derive(Default)]
-struct Pool {
-    idle: Mutex<HashMap<String, Vec<Handle>>>,
+struct Kept {
+    state: Mutex<Idle>,
+    ended: Condvar,
+}
+
+#[derive(Default)]
+struct Idle {
+    handles: HashMap<String, Vec<Handle>>,
+    /// A thread waits for the next handle to grow too old. There is none while no handle is idle.
+    sweeping: bool,
+    /// When the handles on an object folder were last released: one that was in use then is closed when it is given back.
+    released: HashMap<PathBuf, Instant>,
+    /// The engine is gone: the thread ends.
+    ended: bool,
+}
+
+impl Pool {
+    fn new(lifetime: Duration) -> Pool {
+        Pool { kept: Arc::default(), lifetime }
+    }
+
+    fn release(&self) {
+        let handles = std::mem::take(&mut self.kept.state.lock().unwrap().handles);
+        drop(handles); // (without the lock: closing takes a while)
+    }
+
+    /// Closes the idle handles that read objects from this folder.
+    fn release_objects(&self, objects: &Path) {
+        let objects = std::fs::canonicalize(objects).unwrap_or_else(|_| objects.to_path_buf());
+        let mut idle = self.kept.state.lock().unwrap();
+        let mut closed = Vec::new();
+        for handles in idle.handles.values_mut() {
+            closed.extend(handles.extract_if(.., |handle| handle.objects.contains(&objects)));
+        }
+        if idle.released.len() >= 256 && !idle.released.contains_key(&objects) {
+            // (the oldest one: no read takes as long as 256 repositories take to be packed)
+            let oldest = idle.released.iter().min_by_key(|one| one.1).map(|one| one.0.clone());
+            oldest.map(|oldest| idle.released.remove(&oldest));
+        }
+        idle.released.insert(objects, Instant::now());
+        drop(idle);
+        drop(closed);
+    }
+
+    /// Takes back a handle that was in use since `taken`.
+    fn put(&self, key: String, handle: Handle, taken: Instant) {
+        let mut idle = self.kept.state.lock().unwrap();
+        if handle.objects.iter().any(|folder| idle.released.get(folder).is_some_and(|released| *released >= taken)) {
+            drop(idle);
+            return;
+        }
+        let handles = idle.handles.entry(key).or_default();
+        if handles.len() >= MAX_IDLE_PER_DIRECTORY {
+            drop(idle);
+            return;
+        }
+        handles.push(handle);
+        if !idle.sweeping {
+            let (kept, lifetime) = (self.kept.clone(), self.lifetime);
+            let started = std::thread::Builder::new().name("idle handles".into()).spawn(move || kept.sweep(lifetime));
+            // (no thread to be had: the next `open` looks for old handles too)
+            idle.sweeping = started.is_ok();
+        }
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        let mut idle = self.kept.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        idle.ended = true;
+        let handles = std::mem::take(&mut idle.handles);
+        drop(idle);
+        self.kept.ended.notify_all();
+        drop(handles);
+    }
+}
+
+impl Kept {
+    /// Closes each handle that has been idle for `lifetime`, until none is left.
+    fn sweep(&self, lifetime: Duration) {
+        let mut idle = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !idle.ended {
+            let old = idle.take_older_than(lifetime);
+            if !old.is_empty() {
+                drop(idle);
+                drop(old);
+                idle = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                continue;
+            }
+            let Some(oldest) = idle.handles.values().flatten().map(|handle| handle.last_use).min() else { break };
+            let wait = lifetime.saturating_sub(oldest.elapsed());
+            idle = self.ended.wait_timeout(idle, wait).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+        }
+        idle.sweeping = false;
+    }
+}
+
+impl Idle {
+    fn take_older_than(&mut self, lifetime: Duration) -> Vec<Handle> {
+        let mut old = Vec::new();
+        self.handles.retain(|_, handles| {
+            old.extend(handles.extract_if(.., |handle| handle.last_use.elapsed() >= lifetime));
+            !handles.is_empty()
+        });
+        old
+    }
 }
 
 pub(crate) struct Lease<'a> {
     pool: &'a Pool,
     key: String,
     handle: Option<Handle>,
+    taken: Instant,
 }
 
 impl Lease<'_> {
@@ -417,11 +574,7 @@ impl Drop for Lease<'_> {
     fn drop(&mut self) {
         if let Some(mut handle) = self.handle.take() {
             handle.last_use = Instant::now();
-            let mut idle = self.pool.idle.lock().unwrap();
-            let handles = idle.entry(self.key.clone()).or_default();
-            if handles.len() < MAX_IDLE_PER_DIRECTORY {
-                handles.push(handle);
-            }
+            self.pool.put(self.key.clone(), handle, self.taken);
         }
     }
 }
@@ -456,39 +609,29 @@ fn pool_stamp(git: &Git, location: &RepositoryLocation) -> String {
     files.iter().map(|f| file_stamp(f)).collect::<Vec<_>>().join("|")
 }
 
-pub(crate) fn file_stamp(path: &Path) -> String {
-    if let Some(content) = crate::ref_store::files::content_stamp(path) {
-        return content;
-    }
-    match std::fs::metadata(path) {
-        Ok(m) if m.is_file() => format!("{}:{:?}", m.len(), m.modified().ok()),
-        Ok(m) => format!("d:{:?}", m.modified().ok()),
-        Err(_) => "-".into(),
-    }
-}
+pub(crate) use crate::stamp::file_stamp_of as file_stamp;
 
 impl Native {
     /// Leases a handle for `directory` (a checkout or a Git directory). A handle is reused while the files whose
-    /// contents libgit2 caches for the life of a handle are unchanged; idle handles older than 30 s are closed.
+    /// contents libgit2 caches for the life of a handle are unchanged; idle handles older than 30 s are closed (`Pool`).
     pub(crate) fn open<'a>(&'a self, git: &Git, directory: &Path, location: &RepositoryLocation) -> Option<Lease<'a>> {
         git.activate_search_paths().ok()?;
         let key = full_path(directory).to_string_lossy().trim_end_matches(['\\', '/']).to_string();
         let stamp = pool_stamp(git, location);
         {
-            let mut idle = self.pool.idle.lock().unwrap();
-            for handles in idle.values_mut() {
-                handles.retain(|h| h.last_use.elapsed() < IDLE_LIFETIME);
-            }
-            if let Some(handles) = idle.get_mut(&key) {
+            let mut idle = self.pool.kept.state.lock().unwrap();
+            drop(idle.take_older_than(self.pool.lifetime));
+            if let Some(handles) = idle.handles.get_mut(&key) {
                 if let Some(position) = handles.iter().rposition(|h| h.stamp == stamp) {
                     let handle = handles.remove(position);
                     handles.retain(|h| h.stamp == stamp);
-                    return Some(Lease { pool: &self.pool, key, handle: Some(handle) });
+                    return Some(Lease { pool: &self.pool, key, handle: Some(handle), taken: Instant::now() });
                 }
                 handles.clear();
             }
         }
         self.opened.fetch_add(1, Ordering::Relaxed);
+        let taken = Instant::now();
         let repository = Repository::open(&key).ok()?;
         // A handle on a linked worktree must see the repository's own configuration; otherwise config-dependent
         // reads cannot be trusted (C#: libgit2 0.32 did not load it).
@@ -497,7 +640,9 @@ impl Native {
         {
             return None;
         }
-        Some(Lease { pool: &self.pool, key, handle: Some(Handle { repository, stamp, last_use: Instant::now() }) })
+        let objects = object_folders(repository.commondir());
+        let handle = Handle { repository, stamp, last_use: Instant::now(), objects };
+        Some(Lease { pool: &self.pool, key, handle: Some(handle), taken })
     }
 }
 
@@ -566,60 +711,43 @@ fn setup_setting_through_include(config: &git2::Config) -> Option<Decline> {
     None
 }
 
-/// Why a configuration cannot be trusted: libgit2 knows `includeIf` conditions `gitdir:`, `gitdir/i:` and
-/// `onbranch:` only. A `hasconfig:remote.*.url:` include is silently not followed, where Git follows it when one of
-/// the configured remote URLs matches its pattern, so a value it brings (a work e-mail address, a filter) would
-/// silently differ. An include whose pattern matches no remote URL brings nothing in Git either and is ignored here;
-/// one that matches, or that is not a form this evaluates, declines. Any scope counts: the scan reads the merged
-/// configuration.
-pub(crate) fn unreadable_include(config: &git2::Config) -> Option<Decline> {
-    if let Some(decline) = setup_setting_through_include(config) {
-        return Some(decline);
-    }
-    let declined = || {
-        Some(Decline::new(
-            "a configuration file has includeIf \"hasconfig:\" that applies here, which Simple Git Desktop does not follow yet",
-        ))
-    };
-    let mut patterns: Vec<String> = Vec::new();
-    {
-        let mut entries = config.entries(Some("^includeif\\.hasconfig:")).ok()?;
-        while let Some(entry) = entries.next() {
-            let Ok(entry) = entry else { return declined() };
-            let Ok(name) = entry.name() else { return declined() };
-            let Some(condition) = name
-                .get("includeif.".len()..)
-                .and_then(|rest| rest.strip_suffix(".path").or_else(|| rest.strip_suffix(".Path")))
-            else {
-                return declined();
-            };
-            let Some(pattern) = condition.strip_prefix("hasconfig:remote.*.url:") else { return declined() };
-            patterns.push(pattern.to_string());
-        }
-    }
-    if patterns.is_empty() {
-        return None;
-    }
-    let mut urls: Vec<Vec<u8>> = Vec::new();
-    {
-        let mut entries = config.entries(Some("^remote\\..*\\.url$")).ok()?;
-        while let Some(entry) = entries.next() {
-            let Ok(entry) = entry else { return declined() };
-            if entry.has_value() {
-                urls.push(entry.value_bytes().to_vec());
-            }
-        }
-    }
-    for pattern in &patterns {
-        for url in &urls {
-            // config.c `include_by_remote_url`: wildmatch with WM_PATHNAME (`*` stays inside a path part, and a
-            // `**/` between slashes may match no folder at all).
-            if crate::native_patch::attributes::wildmatch(pattern.as_bytes(), url, true, false) {
-                return declined();
-            }
-        }
+/// The first `includeIf` with a condition that is not followed here although a Git follows it: `hostname:` (Git 2.98.0;
+/// 2.56.1 ignores it) and `worktree:~name/` (another person's home folder), or one whose pattern libgit2 gave up matching
+/// (many stars beside a long text; Git goes on without an end). What it includes may name the author or the
+/// signing key, so no write is made ([`crate::write_guard`]); the repository still opens and reads. The reason names the
+/// file and the condition. A word no Git knows is passed over by Git too, and here.
+/// (`config_context.rs`, `include_if_hostname_stops_writes_and_leaves_reading`.)
+pub(crate) fn unfollowed_condition(config: &git2::Config) -> Option<String> {
+    let cannot_read = || Some("a configuration file cannot be read".to_string());
+    let wanted = "^includeif\\.((hostname:|worktree(/i)?:~[^/]).*\\.path|.*\\.sgdundecided)$";
+    let mut entries = config.entries(Some(wanted)).ok()?;
+    while let Some(entry) = entries.next() {
+        let Ok(entry) = entry else { return cannot_read() };
+        let name = String::from_utf8_lossy(entry.name_bytes());
+        // Only `path` includes anything.
+        let Some(rest) = name.strip_prefix("includeif.") else { continue };
+        let (condition, what) = match rest.strip_suffix(".sgdundecided") {
+            // An address pattern may hold a password: its words only.
+            Some(condition) if condition.starts_with("hasconfig:") => ("hasconfig:remote.*.url:…", "could not decide"),
+            Some(condition) => (condition, "could not decide"),
+            None => match rest.strip_suffix(".path") {
+                Some(condition) => (condition, "does not follow yet"),
+                None => continue,
+            },
+        };
+        let file = entry.origin_path_bytes().map_or_else(Default::default, String::from_utf8_lossy);
+        return Some(format!(
+            "the configuration file \"{file}\" has includeIf \"{condition}\", a condition that Simple Git Desktop {what}"
+        ));
     }
     None
+}
+
+/// Why a configuration cannot be trusted for any reading: a setting of the repository's setup that comes through an
+/// include. (The conditions of `includeIf` are libgit2's; those that are not followed stop writes only:
+/// [`unfollowed_condition`].)
+pub(crate) fn unreadable_include(config: &git2::Config) -> Option<Decline> {
+    setup_setting_through_include(config)
 }
 
 fn config_bool(config: &git2::Config, key: &str) -> Option<bool> {
@@ -631,7 +759,7 @@ fn config_bool(config: &git2::Config, key: &str) -> Option<bool> {
 enum Conversion {
     /// Nothing Git applies that libgit2 does not (`text`, `eol` and `crlf` are libgit2's too).
     None,
-    /// `filter=lfs` with the LFS filter configured and no extension: the file is compared with its pointer.
+    /// `filter=lfs`, installed or not, with no extension: the file is compared with its pointer.
     Lfs,
     /// A filter, `ident` or `working-tree-encoding` only Git applies: the file is not read, the reason says why.
     Other(String),
@@ -656,7 +784,8 @@ enum Verdict {
 
 /// What decides how the working files of a checkout are converted before Git compares them with the index.
 ///
-/// The attributes are read by lane B's matcher, which follows Git's attr.c (quoted patterns, a line starting with `!`
+/// The attributes are read by lane B's matcher as Git reads them (`native_patterns`: quoted patterns, a line
+/// starting with `!`
 /// or ending in a `# note`, macros, the order of the files): one `Attributes` per status read keeps the parsed files
 /// for the next path.
 struct ConversionRules<'a> {
@@ -667,6 +796,9 @@ struct ConversionRules<'a> {
     /// Digests of LFS files, and whether the scan was superseded.
     lfs: &'a crate::native_lfs::LfsCache,
     stop: &'a dyn Fn() -> bool,
+    /// The files that need not be read again, and when this scan began (before it looked at any file).
+    notes: &'a crate::native_notes::Notes,
+    begun: std::time::SystemTime,
 }
 
 /// The `.gitattributes` files the index holds, read from the index this scan already parsed (not from disk again).
@@ -705,6 +837,19 @@ impl crate::native_patch::attributes::IndexBlobs for ParsedIndex<'_> {
     }
 }
 
+/// The attribute files Git reads for the comparison of two commits of `location`.
+fn working_attributes(
+    git: &Git,
+    location: &RepositoryLocation,
+    config: &git2::Config,
+) -> Result<crate::native_patch::attributes::Attributes, Decline> {
+    use crate::native_patch::attributes::{Attributes, IndexFallback, Sources};
+    let places = git.standard_attribute_locations()?;
+    let worktree = location.worktree_path.clone().or_decline("the repository has no working folder")?;
+    let info = Some(location.common_directory.join("info").join("attributes"));
+    Sources::new(config, places.system, places.xdg, info, worktree, IndexFallback::Use).map(Attributes::new)
+}
+
 impl<'a> ConversionRules<'a> {
     fn new(
         repo: &'a Repository,
@@ -712,6 +857,7 @@ impl<'a> ConversionRules<'a> {
         locations: Result<AttributeLocations, Decline>,
         index: Option<&'a IndexFile>,
         lfs: &'a crate::native_lfs::LfsCache,
+        notes: &'a crate::native_notes::Notes,
         stop: &'a dyn Fn() -> bool,
     ) -> ConversionRules<'a> {
         use crate::native_patch::attributes::{Attributes, IndexFallback, Sources};
@@ -722,25 +868,33 @@ impl<'a> ConversionRules<'a> {
                 .map(Attributes::new)
                 .map_err(|decline| decline.to_string())
         });
-        ConversionRules { config, attributes, index: ParsedIndex { repo, index }, lfs, stop }
+        ConversionRules {
+            config,
+            attributes,
+            index: ParsedIndex { repo, index },
+            lfs,
+            stop,
+            notes,
+            begun: std::time::SystemTime::now(),
+        }
     }
 
     /// What a `filter` attribute means: None when Git runs no driver for it (it has no command for the way in, or a
     /// process, and is not required), else what the driver makes of the file.
     fn driver(&self, driver: &str) -> Option<Conversion> {
+        if driver == crate::lfs::settings::FILTER {
+            return Some(match crate::lfs::settings::foreign(self.config) {
+                None => Conversion::Lfs,
+                Some(reason) => Conversion::Other(reason),
+            });
+        }
         let configured = ["clean", "process", "required"]
             .iter()
             .any(|part| config_has(self.config, &format!("filter.{driver}.{part}")));
         if !configured {
             return None;
         }
-        let extensions =
-            self.config.entries(Some("^lfs\\.extension\\.")).is_ok_and(|mut entries| entries.next().is_some());
-        Some(if driver == "lfs" && !extensions {
-            Conversion::Lfs
-        } else {
-            Conversion::Other(format!("the filter \"{driver}\" converts it, which only Git applies"))
-        })
+        Some(Conversion::Other(format!("the filter \"{driver}\" converts it, which only Git applies")))
     }
 
     /// What Git does to the working file of a tracked `path` on its way to the index (for a file whose stat data no
@@ -761,8 +915,8 @@ impl<'a> ConversionRules<'a> {
                 _ => resolved = resolved.without("filter"),
             }
         }
-        if matches!(resolved.get("working-tree-encoding"), Setting::Value(_)) {
-            return Err("its working-tree-encoding converts it, which only Git applies".to_string());
+        if let Some(encoding) = crate::native_patch::convert::encoding_outside(&resolved) {
+            return Err(encoded(&encoding).to_string());
         }
         let converter = converter.as_ref().map_err(|reason| reason.clone())?;
         converter
@@ -784,10 +938,19 @@ impl<'a> ConversionRules<'a> {
         if resolved.get("ident") == Setting::Set {
             return Ok(Conversion::Other("its ident attribute rewrites it, which only Git applies".to_string()));
         }
-        if matches!(resolved.get("working-tree-encoding"), Setting::Value(_)) {
-            return Ok(Conversion::Other("its working-tree-encoding converts it, which only Git applies".to_string()));
+        if let Some(encoding) = crate::native_patch::convert::encoding_outside(&resolved) {
+            return Ok(Conversion::Other(encoded(&encoding).to_string()));
         }
         Ok(Conversion::None)
+    }
+}
+
+/// Why a file with this `working-tree-encoding` is not read; an empty one stands for the attribute without a value.
+fn encoded(encoding: &str) -> &'static str {
+    if encoding.is_empty() {
+        "its working-tree-encoding names no encoding, which stops Git too"
+    } else {
+        "its working-tree-encoding converts it, which only Git applies"
     }
 }
 
@@ -870,7 +1033,9 @@ pub(crate) fn read_status_stoppable(
     read_status_with(git, location, Rows::Workspace, stop)
 }
 
-/// The whole status, every untracked file on its own, what changed inside submodules included, and no renames.
+/// The whole status, every untracked file on its own, what changed inside submodules included, and no renames. Files that
+/// Git was told not to look at (assume-unchanged, skip-worktree) are looked at here, unlike in `git status`: this one is
+/// asked for what goes with a folder.
 pub(crate) fn whole_status(git: &Git, location: &RepositoryLocation) -> Result<RepositoryStatus, Decline> {
     read_status_with(git, location, Rows::Whole, &|| false)
 }
@@ -948,6 +1113,7 @@ fn read_status_from(
     let unborn_ok = git.is_native();
     // An unborn branch has no index until the first `git add`: that is an empty one.
     let index_missing = unborn_ok && !index_path.exists();
+    let begun = std::time::SystemTime::now();
     let stamp =
         if index_missing { None } else { Some(index_stamp(&index_path).or_decline("the index cannot be read")?) };
     let lock = PathBuf::from(format!("{}.lock", index_path.display()));
@@ -961,12 +1127,13 @@ fn read_status_from(
         None
     } else {
         let ids = git.format_at(git_directory).or_decline("the format of the object ids cannot be read")?;
-        let index = git.engine().indexes.read(&index_path, ids).or_decline("the index cannot be read")?;
+        let index = stamp.and_then(|stamp| git.engine().indexes.read_at(&index_path, ids, stamp));
+        if index.is_none() && index_stamp(&index_path) != stamp {
+            return Err(Decline::transient("the index changed while it was read"));
+        }
+        let index = index.or_decline("the index cannot be read")?;
         if index.has_extension("link") || index.has_extension("sdir") {
             return Err(Decline::new("the index is a split or sparse index"));
-        }
-        if Some(index_stamp(&index_path).or_decline("the index cannot be read")?) != stamp {
-            return Err(Decline::transient("the index changed while it was read"));
         }
         Some(index)
     };
@@ -984,9 +1151,7 @@ fn read_status_from(
     }
     // Git applies replace refs and grafts to every commit it reads (the ahead and behind counts, the tree it compares
     // the index with); libgit2 applies neither, so every row could be wrong.
-    if location.common_directory.join("info").join("grafts").exists()
-        || repo.references_glob("refs/replace/*").map(|mut found| found.next().is_some()).unwrap_or(true)
-    {
+    if location.common_directory.join("info").join("grafts").exists() || crate::ref_store::replaces_an_object(repo) {
         return Err(Decline::new(
             "the repository has replace refs or grafts, which libgit2 does not apply as Git does",
         ));
@@ -995,18 +1160,22 @@ fn read_status_from(
     let mut exceptions = IndexExceptions::default();
     // Which files are untracked and which are ignored is decided here, by Git's rules (`native_ignore`), not by libgit2's.
     let ignore =
-        crate::native_ignore::Ignore::new(&config, git.standard_ignore_file()?, &location.common_directory, directory)?;
+        crate::native_ignore::Ignore::new(&config, git.standard_ignore_file()?, &location.common_directory, directory)?
+            .with_left_out(repo, index.as_deref());
     let rules = ConversionRules::new(
         repo,
         &config,
         git.standard_attribute_locations(),
         index.as_deref(),
         &git.engine().lfs,
+        &git.engine().notes,
         stop,
     );
     match &index {
         Some(index) => {
-            let sparse = config_bool(&config, "core.sparsecheckout") == Some(true)
+            // (the whole status compares what is there beside a sparse checkout itself, below)
+            let sparse = rows != Rows::Whole
+                && config_bool(&config, "core.sparsecheckout") == Some(true)
                 && config_bool(&config, "sparse.expectfilesoutsideofpatterns") != Some(true);
             exceptions = index_exceptions(
                 index,
@@ -1023,7 +1192,8 @@ fn read_status_from(
             }
         }
     }
-    let BranchState { tip, branch, upstream: upstream_name, ahead, behind } = branch_state(repo, &config, unborn_ok)?;
+    let BranchState { tip, branch, upstream: upstream_name, ahead, behind, bad_rule } =
+        branch_state(repo, &config, unborn_ok, stop)?;
     // The workspace status leaves the submodules' content out where the command route does (what changed inside is read
     // apart, `Git::count_changes_inside`); inside a submodule (`Rows::Whole`) it is read.
     let leave_content = rows == Rows::Workspace && can_leave_submodule_content(git, location, &config);
@@ -1039,7 +1209,7 @@ fn read_status_from(
             location.common_directory.join("info").join("sparse-checkout"),
         ];
         incremental::Inputs {
-            index: if index_missing { None } else { incremental::index_identity(&index_path) },
+            index: stamp,
             tip,
             branch: branch.clone(),
             operation: before.operation.clone(),
@@ -1097,7 +1267,7 @@ fn read_status_from(
                 &rules,
                 &ignore,
                 Some(&scope),
-                Some(stale),
+                Some(crate::native_ignore::Walked { stale, ..Default::default() }),
                 &mut facts,
             )?
         }
@@ -1127,6 +1297,43 @@ fn read_status_from(
         (None, None) => None,
     };
     let incremental = scoped.is_some() && area.is_some();
+    // The whole folder: our own walk looks at every file, and libgit2 is asked only about what looked different.
+    let mut walked = None;
+    let scoped = match (scoped, index.as_deref()) {
+        (None, Some(index)) if rows != Rows::Tracked && !full_scan_only() => {
+            let (scope, found) = walk_for_all(repo, directory, index, &config, tip, &ignore, stop)?;
+            walked = Some(found);
+            match scope {
+                Some(scope) => {
+                    let before = exceptions.clone();
+                    let changes = collect_changes(
+                        repo,
+                        directory,
+                        Some(index),
+                        &config,
+                        tip,
+                        rows,
+                        leave_content,
+                        &mut exceptions,
+                        &rules,
+                        &ignore,
+                        Some(&scope),
+                        walked.take(),
+                        &mut facts,
+                    )?;
+                    if changes.is_none() {
+                        exceptions = before;
+                        facts = ScanFacts::default();
+                    }
+                    changes
+                }
+                None => None,
+            }
+        }
+        (scoped, _) => scoped,
+    };
+    #[cfg(test)]
+    FULL_SCANS.with(|scans| scans.set(scans.get() + usize::from(scoped.is_none())));
     let mut changes = match scoped {
         Some(changes) => changes,
         None => collect_changes(
@@ -1141,11 +1348,14 @@ fn read_status_from(
             &rules,
             &ignore,
             None,
-            None,
+            walked,
             &mut facts,
         )?
         .or_decline("the scan of the working folder answered nothing")?,
     };
+    if let (Rows::Whole, Some(index)) = (rows, index.as_deref()) {
+        add_unseen_edits(repo, directory, index, &config, &rules, &mut exceptions, &mut changes)?;
+    }
     let mut scanned_unread: Vec<UnreadPath> = exceptions.unread[unread_before..].to_vec();
     if let (true, Some((area, kept))) = (incremental, &area) {
         // the rows and unread paths outside the journal's paths are the kept status's
@@ -1184,9 +1394,10 @@ fn read_status_from(
         submodule_content: !leave_content,
         unread: unread_sorted(std::mem::take(&mut exceptions.unread)),
         refused: None,
-        notes: notes_sorted(std::mem::take(&mut exceptions.notes)),
+        notes: notes_sorted(std::mem::take(&mut exceptions.notes).into_iter().chain(bad_rule).collect()),
     };
-    let kept = inputs.map(|inputs| {
+    // (an index that cannot be told from the next one is no base for the next status)
+    let kept = inputs.filter(|_| stamp.is_none_or(|stamp| stamp.is_certain(begun))).map(|inputs| {
         let mut always = facts.always;
         always.extend(
             index.iter().flat_map(|index| index.entries.iter()).filter(|e| e.mode == 0o160000).map(|e| e.path.clone()),
@@ -1215,9 +1426,16 @@ struct BranchState {
     upstream: Option<String>,
     ahead: u32,
     behind: u32,
+    /// For the person: a fetch rule that is none, which is why no upstream is shown.
+    bad_rule: Option<String>,
 }
 
-fn branch_state(repo: &Repository, config: &git2::Config, unborn_ok: bool) -> Result<BranchState, Decline> {
+fn branch_state(
+    repo: &Repository,
+    config: &git2::Config,
+    unborn_ok: bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<BranchState, Decline> {
     // HEAD must exist (an unborn branch is Git's, except for the built-in engine), and a detached HEAD has no branch.
     let (tip, branch, head_name) = match repo.head() {
         Ok(head) => {
@@ -1238,24 +1456,43 @@ fn branch_state(repo: &Repository, config: &git2::Config, unborn_ok: bool) -> Re
         }
         Err(_) => return Err(Decline::new("HEAD does not point to a commit (an unborn branch)")),
     };
+    let mut bad_rule = None;
     let mut upstream_name = None;
     let (mut ahead, mut behind) = (0u32, 0u32);
     if let (Some(branch_name), Some(head_name)) = (&branch, &head_name)
         && config_has(config, &format!("branch.{branch_name}.merge"))
+        && let Some(full) = {
+            let ids = Format::of(repo).or_decline("the object format cannot be read")?;
+            match Upstreams::of_one(config, ids).of(head_name.strip_prefix("refs/heads/").unwrap_or(branch_name)) {
+                Ok(followed) => followed,
+                Err(Unclear::Rule { remote, rule }) => {
+                    bad_rule = Some(format!(
+                        "The upstream of {branch_name} can't be shown: a fetch rule of the remote {remote} can't be used \
+                         ({rule}). Git stops at it too. Correct it in the repository's configuration, or remove it."
+                    ));
+                    None
+                }
+                Err(why) => return Err(Decline::new(format!("the upstream branch name cannot be read ({why})"))),
+            }
+        }
     {
         // `# branch.upstream` names the tracking branch even when it is gone (and then there is no `# branch.ab`).
-        let full = crate::native_picks::tracking_reference(repo, config, head_name)
-            .or_decline("the upstream branch name cannot be read")?;
         let full = full.as_str();
         match repo.find_reference(full) {
             Ok(tracking) => {
                 let upstream_tip =
                     tracking.peel_to_commit().or_decline("the upstream branch does not point to a commit")?.id();
-                if let Some(tip) = tip {
+                if let Some(tip) = tip.filter(|tip| *tip != upstream_tip) {
                     // The same count as `rev-list --left-right --count`: commits on either side of the merge base.
-                    let (left, right) = repo
-                        .graph_ahead_behind(tip, upstream_tip)
-                        .or_decline("the branch and its upstream could not be compared")?;
+                    let stop = StopWhen(stop);
+                    let (left, right) = Ancestry::open(repo, &stop)
+                        .and_then(|mut walk| walk.apart(tip, upstream_tip))
+                        .map_err(|error| {
+                            if error.is::<Cancelled>() {
+                                return Decline::new(crate::scan_gate::SUPERSEDED);
+                            }
+                            Decline::new(format!("the branch and its upstream could not be compared: {error}"))
+                        })?;
                     ahead = u32::try_from(left).or_decline("the branch is too far ahead")?;
                     behind = u32::try_from(right).or_decline("the branch is too far behind")?;
                 }
@@ -1265,7 +1502,7 @@ fn branch_state(repo: &Repository, config: &git2::Config, unborn_ok: bool) -> Re
             Err(_) => return Err(Decline::new("the upstream branch cannot be read")),
         }
     }
-    Ok(BranchState { tip, branch, upstream: upstream_name, ahead, behind })
+    Ok(BranchState { tip, branch, upstream: upstream_name, ahead, behind, bad_rule })
 }
 
 /// What a refused status still gives: HEAD, the branch, the upstream and the operation, which need neither the index
@@ -1279,7 +1516,7 @@ pub(crate) fn read_status_basics(
     let lease = git.engine().open(git, directory, location).or_decline("the repository cannot be opened")?;
     let repo = lease.repository();
     let config = repo.config().or_decline("the configuration cannot be read")?;
-    let BranchState { tip, branch, upstream, ahead, behind } = branch_state(repo, &config, true)?;
+    let BranchState { tip, branch, upstream, ahead, behind, bad_rule } = branch_state(repo, &config, true, &|| false)?;
     // (an operation that is not known keeps the actions off, as one in progress does)
     let InProgress { operation, merge_heads } = in_progress(&location.git_directory)
         .unwrap_or_else(|error| InProgress { operation: Some(error.to_string()), merge_heads: Vec::new() });
@@ -1295,7 +1532,7 @@ pub(crate) fn read_status_basics(
         submodule_content: true,
         unread: Vec::new(),
         refused: Some(refusal),
-        notes: Vec::new(),
+        notes: bad_rule.into_iter().collect(),
     })
 }
 
@@ -1313,6 +1550,97 @@ fn stat_rules(config: &git2::Config, index: Option<&IndexFile>) -> crate::native
     }
 }
 
+/// How many working files were read to be compared, by every status of this process.
+#[cfg(test)]
+pub(crate) static FILES_READ: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// Only libgit2's own scan of the whole folder is used, as before `walk_for_all`: the tests compare both.
+    pub(crate) static FULL_SCAN_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many statuses of this thread needed that scan.
+    pub(crate) static FULL_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn full_scan_only() -> bool {
+    #[cfg(test)]
+    return FULL_SCAN_ONLY.get();
+    #[cfg(not(test))]
+    false
+}
+
+/// How many paths of a checkout libgit2 is asked about by name. One costs it more than in its scan of the whole folder, which
+/// then looks at every other file again: of 20,000 files 5,000 were cheaper by name and all of them were not, on a network disk
+/// 2,000 were much cheaper by name.
+fn ask_at_most(entries: usize) -> usize {
+    crate::native_stale::ASK_AT_MOST.max(entries / 2)
+}
+
+/// Walks the working folder once: the untracked files, and of every tracked file whether it looks as its index entry says.
+/// What is staged, gone, a link instead of a file or has another executable bit is known then (`native_rows`). With it the paths
+/// libgit2 is to be asked about: those of another kind than their entry, unmerged ones, submodules. None when only libgit2's own scan of the whole
+/// folder can answer: too many such paths, a name that is not text, a link that the walk read through.
+fn walk_for_all(
+    repo: &Repository,
+    directory: &Path,
+    index: &IndexFile,
+    config: &git2::Config,
+    tip: Option<Oid>,
+    ignore: &crate::native_ignore::Ignore,
+    stop: &dyn Fn() -> bool,
+) -> Result<(Option<crate::native_incremental::Scope>, crate::native_ignore::Walked), Decline> {
+    checkpoint(stop)?;
+    let fold = config_bool(config, "core.ignorecase").unwrap_or(false);
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
+    let tracked = crate::native_ignore::Tracked::new(Some(index), fold)
+        .with_stat(stat_rules(config, Some(index)))
+        .with_every_file(
+            config_bool(config, "core.filemode") != Some(false),
+            config_bool(config, "core.symlinks") != Some(false),
+        );
+    let staged = || crate::native_rows::staged(repo, tip);
+    let failed = || Err(Decline::new("the walk of the working folder failed"));
+    let walk = || ignore.walk(&tracked, threads);
+    let (walked, staged) = if index.entries.len() < FILES_FOR_A_THREAD {
+        // one after the other: a thread's start can take longer than both
+        let walked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(walk)).unwrap_or_else(|_| failed());
+        (walked, staged())
+    } else {
+        std::thread::scope(|scope| {
+            let walking = scope.spawn(walk);
+            let staged = staged();
+            (walking.join().unwrap_or_else(|_| failed()), staged)
+        })
+    };
+    let (mut walked, staged) = (walked?, staged?);
+    checkpoint(stop)?;
+    walked.every_file = true;
+    let staged_is_text = staged.is_some();
+    walked.known.staged = staged.unwrap_or_default();
+    let mut ask: std::collections::BTreeSet<String> = std::mem::take(&mut walked.ask).into_iter().collect();
+    ask.extend(walked.known.to_ask().cloned());
+    let composes = config_bool(config, "core.precomposeunicode").unwrap_or(false);
+    let mut folders = crate::native_rows::Folders::new(directory, fold, composes);
+    for entry in tracked.not_met() {
+        if entry.stage == 0 && entry.is_regular_file() && !entry.intent_to_add && folders.lack(&entry.path) {
+            walked.known.gone.push(entry.path.clone());
+            continue;
+        }
+        if entry.stage == 0 && entry.mode != 0o160000 {
+            walked.gone.push(entry.path.clone());
+        }
+        ask.insert(entry.path.clone());
+    }
+    let answers = staged_is_text
+        && ask.len() <= ask_at_most(index.entries.len())
+        && walked.through_links.is_empty()
+        && walked.unread.is_empty() // (what could not be read must not look deleted)
+        && !index.entries.iter().any(|entry| entry.invalid_text);
+    let ask: Vec<String> = ask.into_iter().collect();
+    let scope = answers.then(|| crate::native_incremental::Scope::new([], fold).with(&ask).with_exact(&ask, &[]));
+    Ok((scope, walked))
+}
+
 /// The records of `git status --porcelain=v2` for the checkout, from libgit2's status and the index.
 #[allow(clippy::too_many_arguments)]
 fn collect_changes(
@@ -1327,23 +1655,24 @@ fn collect_changes(
     rules: &ConversionRules<'_>,
     ignore: &crate::native_ignore::Ignore,
     area: Option<&crate::native_incremental::Scope>,
-    // the files of the working folder to read again, when they are known (`native_stale::look`): it is not walked then
-    looked_at: Option<Vec<crate::native_stale::Stale>>,
+    // what a look at the tracked files (`native_stale::look`) or a walk (`walk_for_all`) found: the folder is not walked again
+    looked_at: Option<crate::native_ignore::Walked>,
     facts: &mut ScanFacts,
 ) -> Result<Option<Vec<Change>>, Decline> {
     // `status.renames` falls back to `diff.renames`; true and "copies" detect, "copies" also copies, which are shown as
     // renames only, and the status says so.
     let renames = rows == Rows::Workspace
-        && match rename_setting(config, "status.renames").or_else(|| rename_setting(config, "diff.renames")) {
-            Some(RenameSetting::Copies) => {
-                exceptions.notes.push(
-                    "status.renames is \"copies\": copies of files are listed as new files, only renames are paired"
-                        .to_string(),
-                );
+        && match renames_wanted(config).map_err(|unusable| Decline::new(unusable.to_string()))? {
+            Renames::Paired { copies } => {
+                if copies {
+                    exceptions.notes.push(
+                        "status.renames is \"copies\": copies of files are listed as new files, only renames are paired"
+                            .to_string(),
+                    );
+                }
                 true
             }
-            Some(RenameSetting::Off) => false,
-            Some(RenameSetting::On) | None => true,
+            Renames::Apart => false,
         };
     let mut options = StatusOptions::new();
     // The untracked files are listed by `native_ignore`, by Git's rules: libgit2 drops a `!` rule it believes has no
@@ -1365,32 +1694,42 @@ fn collect_changes(
         options.disable_pathspec_match(true);
     }
     let nothing = area.is_some_and(|area| area.is_empty());
+    // (after a look or a walk the area is only what libgit2 is asked about)
+    let journal = area.filter(|_| looked_at.is_none());
     checkpoint(rules.stop)?;
     // Beside libgit2's walk (which compares the tracked files), the untracked files are listed by Git's rules.
     let fold = config_bool(config, "core.ignorecase").unwrap_or(false);
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
     // The walk also names the tracked files that no longer look as their entry says: Git reads those again.
     let stat = stat_rules(config, index);
-    let (statuses, walked) = if let Some(stale) = looked_at {
-        let walked = crate::native_ignore::Walked { stale, ..Default::default() };
+    let (statuses, walked) = if let Some(walked) = looked_at {
         ((!nothing).then(|| repo.statuses(Some(&mut options))), Ok(Some(walked)))
     } else if nothing {
         (None, Ok(Some(crate::native_ignore::Walked::default())))
     } else {
-        std::thread::scope(|scope| {
-            let walking = scope.spawn(|| {
-                let tracked = crate::native_ignore::Tracked::new(index, fold)
-                    .with_stat(stat)
-                    .without_untracked(rows == Rows::Tracked);
-                match area {
-                    Some(area) => ignore.walk_scoped(&tracked, threads, area.roots()),
-                    None => ignore.walk(&tracked, threads).map(Some),
-                }
-            });
+        let walk = || {
+            let tracked = crate::native_ignore::Tracked::new(index, fold)
+                .with_stat(stat)
+                .without_untracked(rows == Rows::Tracked);
+            match area {
+                Some(area) => ignore.walk_scoped(&tracked, threads, area.roots()),
+                None => ignore.walk(&tracked, threads).map(Some),
+            }
+        };
+        let failed = || Err(Decline::new("the walk of the working folder failed"));
+        if index.is_none_or(|index| index.entries.len() < FILES_FOR_A_THREAD) {
+            // one after the other: a thread's start can take longer than both
             let statuses = repo.statuses(Some(&mut options));
-            let walked = walking.join().unwrap_or_else(|_| Err(Decline::new("the walk of the working folder failed")));
+            let walked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(walk)).unwrap_or_else(|_| failed());
             (Some(statuses), walked)
-        })
+        } else {
+            std::thread::scope(|scope| {
+                let walking = scope.spawn(walk);
+                let statuses = repo.statuses(Some(&mut options));
+                let walked = walking.join().unwrap_or_else(|_| failed());
+                (Some(statuses), walked)
+            })
+        }
     };
     let statuses = match statuses {
         Some(statuses) => Some(statuses.map_err(|error| unread_status(repo, &error))?),
@@ -1403,10 +1742,25 @@ fn collect_changes(
         return Ok(None);
     }
     checkpoint(rules.stop)?;
+    if area.is_some() && !walked.gone.is_empty() {
+        // Our walk did not find these files, and libgit2 has to say the same. (One can be back by now, or be there under
+        // another spelling: then the full scan answers.)
+        let missing = git2::Status::WT_DELETED | git2::Status::WT_TYPECHANGE | git2::Status::CONFLICTED;
+        let said: HashSet<Vec<u8>> = statuses
+            .iter()
+            .flat_map(|statuses| statuses.iter())
+            .filter(|entry| entry.status().intersects(missing))
+            .map(|entry| entry.path_bytes().to_vec())
+            .collect();
+        if !walked.gone.iter().all(|path| said.contains(path.as_bytes())) {
+            return Ok(None);
+        }
+    }
     let verdicts = match index {
         Some(index) => {
             let stale = std::mem::take(&mut walked.stale);
-            stale_verdicts(repo, directory, index, config, rules, stale, exceptions, rows == Rows::Tracked)?
+            let whole = area.is_none() || walked.every_file;
+            stale_verdicts(repo, directory, index, config, rules, stale, exceptions, rows == Rows::Tracked, whole)?
         }
         None => HashMap::new(),
     };
@@ -1431,31 +1785,41 @@ fn collect_changes(
     let refused: HashSet<String> = exceptions.unread.iter().map(|unread| unread.path.clone()).collect();
     // tracked files that are there, below a junction in the place of a tracked folder (Git reads through it, libgit2 does not)
     let through: HashSet<String> = std::mem::take(&mut walked.through_links).into_iter().collect();
-    for (position, entry) in statuses.iter().flat_map(|statuses| statuses.iter()).enumerate() {
+    // (a scan of everything has all rows; its answer about a path is the one that counts)
+    let mut answered: Vec<Row> = area.map(|area| walked.known.rows(area)).unwrap_or_default();
+    let by_libgit2 = statuses.iter().flat_map(|statuses| statuses.iter());
+    answered.extend(by_libgit2.map(|entry| walked.known.corrected(Row::of(&entry))));
+    answered.extend(walked.known.not_answered(&answered));
+    if let Some(index) = index {
+        answered.extend(crate::native_rows::additions_left_out(index, repo, head_tree.as_ref(), &answered, journal)?);
+    }
+    for (position, row) in answered.iter().enumerate() {
         if position % 256 == 255 {
             checkpoint(rules.stop)?;
         }
-        if let (Ok(path), Some(delta)) = (entry.path(), entry.head_to_index()) {
+        let path = match &row.path {
+            Ok(path) => path.as_str(),
+            // A name that is not text: its file is named as unread, the others keep their rows.
+            Err(name) => {
+                if !refused.contains(name) {
+                    exceptions.unread.push(UnreadPath { path: name.clone(), reason: NOT_TEXT.to_string() });
+                }
+                continue;
+            }
+        };
+        if let Some(staged) = &row.staged {
             facts.staged.push(path.to_string());
-            if matches!(delta.status(), Delta::Added | Delta::Deleted) {
+            if matches!(staged.how, Delta::Added | Delta::Deleted) {
                 facts.always.push(path.to_string());
             }
         }
-        let Ok(path) = entry.path() else {
-            // A name that is not text: its file is named as unread, the others keep their rows.
-            let name = String::from_utf8_lossy(entry.path_bytes()).into_owned();
-            if !refused.contains(&name) {
-                exceptions.unread.push(UnreadPath { path: name, reason: NOT_TEXT.to_string() });
-            }
-            continue;
-        };
         if refused.contains(path) {
             continue;
         }
         if !verdicts.is_empty() {
             seen.insert(path.to_string());
         }
-        let mut state = entry.status();
+        let mut state = row.state;
         if through.contains(path) && state.intersects(git2::Status::WT_DELETED | git2::Status::WT_TYPECHANGE) {
             state &= !(git2::Status::WT_DELETED | git2::Status::WT_TYPECHANGE);
             if state.is_empty() {
@@ -1516,15 +1880,20 @@ fn collect_changes(
             changes.push(change);
             continue;
         }
-        let head_to_index = entry.head_to_index();
-        // A submodule is a gitlink in the index or in HEAD (the deltas' modes are not asked: git2 panics on modes it
-        // does not know).
+        // A submodule is a gitlink in the index or in HEAD, which can only differ where something is staged (the deltas'
+        // modes are not asked: git2 panics on modes it does not know).
+        let in_head = row.staged.as_ref().is_some_and(|staged| staged.how != Delta::Added);
         let gitlink = index.and_then(|index| index.find(path)).is_some_and(|entry| entry.mode == 0o160000)
             || head_tree
                 .as_ref()
+                .filter(|_| in_head)
                 .and_then(|tree| tree.get_path(Path::new(path)).ok())
                 .is_some_and(|entry| entry.filemode() == 0o160000);
-        if verdict.is_none() && state.intersects(git2::Status::WT_MODIFIED | git2::Status::WT_TYPECHANGE) {
+        // (with another executable bit or as another type it is changed, whatever its content)
+        if verdict.is_none()
+            && state.intersects(git2::Status::WT_MODIFIED | git2::Status::WT_TYPECHANGE)
+            && !walked.known.changed.contains_key(path)
+        {
             // Only a file libgit2 found different in the working folder can be converted differently by Git.
             match rules.of(path) {
                 Ok(Conversion::None) => {}
@@ -1567,21 +1936,21 @@ fn collect_changes(
             Some(change) => change,
             None => return Err(Decline::new("a change is a kind that is not described yet")),
         };
-        if let Some(delta) = &head_to_index
+        if let Some(staged) = &row.staged
             && !state.contains(git2::Status::CONFLICTED)
         {
-            match delta.status() {
+            match staged.how {
                 Delta::Added => targets.push((
                     changes.len(),
                     Candidate {
                         path: path.to_string(),
-                        id: delta.new_file().id(),
+                        id: staged.new,
                         mode: index.and_then(|index| index.find(path)).map_or(0, |entry| entry.mode),
                     },
                 )),
                 Delta::Deleted => sources.push((
                     changes.len(),
-                    Candidate { path: path.to_string(), id: delta.old_file().id(), mode: head_mode(&head_tree, path) },
+                    Candidate { path: path.to_string(), id: staged.old, mode: head_mode(&head_tree, path) },
                 )),
                 _ => {}
             }
@@ -1636,8 +2005,26 @@ fn collect_changes(
             .ok()
             .filter(|limit| *limit > 0)
             .map_or(STATUS_RENAME_LIMIT, |limit| limit as usize);
-        let mut read = blob_reader(repo);
-        for pair in pair_renames(&from, &to, limit, &mut read)? {
+        let drivers = OnceCell::new();
+        let unread = RefCell::new(None);
+        // (a rule that cannot be told costs no row: the content decides then, and the status says so)
+        let rule = |path: &str| {
+            let told =
+                rules.attributes.as_ref().map_err(|reason| Decline::new(reason.clone())).and_then(|attributes| {
+                    let resolved = attributes.resolve(path, &rules.index)?;
+                    drivers_once(&drivers, config)?.rule(&resolved.get("diff"))
+                });
+            told.or_else(|reason| {
+                unread.borrow_mut().get_or_insert_with(|| {
+                    format!("renames are paired without the diff attributes of the files: {path}: {reason}")
+                });
+                Ok(ContentRule::Look)
+            })
+        };
+        let blobs = RepositoryBlobs::new(repo, &rule, rules.stop);
+        let pairs = pair_renames(&from, &to, limit, &blobs)?;
+        exceptions.notes.extend(unread.take());
+        for pair in pairs {
             let (source_row, source) = &sources[pair.source];
             let (target_row, _) = &targets[pair.target];
             gone[*source_row] = true;
@@ -1648,11 +2035,20 @@ fn collect_changes(
             }
         }
     }
-    for (row, state) in submodules {
+    for (row, mut state) in submodules {
         if gone[row] {
             continue;
         }
         let path = changes[row].path.clone();
+        let not_there = git2::Status::WT_DELETED | git2::Status::WT_TYPECHANGE;
+        if state.intersects(not_there) && ignores_all_of_submodule(repo, config, index, &path) {
+            state.remove(not_there);
+            changes[row].worktree_code = '.';
+            if changes[row].index_code == '.' {
+                gone[row] = true;
+                continue;
+            }
+        }
         let mut change = std::mem::replace(&mut changes[row], plain_change(&path));
         let old_path = change.old_path.take();
         describe_submodule(
@@ -1686,8 +2082,87 @@ fn collect_changes(
     Ok(Some(changes))
 }
 
+/// The rows of the files that Git was told not to look at, that are there and are not what the index has. (A submodule with
+/// such a flag is not judged here.)
+fn add_unseen_edits(
+    repo: &Repository,
+    directory: &Path,
+    index: &IndexFile,
+    config: &git2::Config,
+    rules: &ConversionRules<'_>,
+    exceptions: &mut IndexExceptions,
+    changes: &mut Vec<Change>,
+) -> Result<(), Decline> {
+    let listed: HashSet<&str> = changes
+        .iter()
+        .map(|change| change.path.as_str())
+        .chain(exceptions.unread.iter().map(|unread| unread.path.as_str()))
+        .collect();
+    let mut edited: Vec<String> = Vec::new();
+    let mut unread: Vec<UnreadPath> = Vec::new();
+    let mut compared: Vec<crate::native_stale::Stale> = Vec::new();
+    for path in exceptions.unchecked.iter().filter(|path| !listed.contains(path.as_str())) {
+        let Some(entry) = index.find(path).filter(|entry| entry.mode != 0o160000) else { continue };
+        let full = directory.join(path);
+        let metadata = match std::fs::symlink_metadata(&full) {
+            Ok(metadata) => metadata,
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                continue;
+            }
+            Err(error) => {
+                unread.push(UnreadPath { path: path.clone(), reason: format!("it cannot be looked at ({error})") });
+                continue;
+            }
+        };
+        if metadata.is_dir() {
+            // (what is in it has rows of its own)
+            continue;
+        }
+        if metadata.is_file() && entry.is_regular_file() {
+            if executable_bit_changed(Some(index), directory, path, config_bool(config, "core.filemode")) {
+                edited.push(path.clone());
+            } else {
+                let resized = entry.stat.size != 0 && entry.stat.size != metadata.len() as u32;
+                compared.push(crate::native_stale::Stale { path: path.clone(), resized, seen: None });
+            }
+            continue;
+        }
+        // a link, or something in the place of one (with `core.symlinks` off a link is a file that holds its target)
+        let content = match std::fs::read_link(&full) {
+            Ok(target) if !entry.is_regular_file() => Some(crate::native_write::worktree_guard::link_bytes(&target)),
+            Err(_) if metadata.is_file() => std::fs::read(&full).ok(),
+            _ => None,
+        };
+        let id = index.oid(entry).map_err(|_| Decline::new("an id of the index cannot be read"))?;
+        let same = content.is_some_and(|content| {
+            Format::of_id(id).hash(git2::ObjectType::Blob, &content).is_ok_and(|found| found == id)
+        });
+        if !same {
+            edited.push(path.clone());
+        }
+    }
+    let nothing_left_out = IndexExceptions::default();
+    if !compared.is_empty() {
+        for (path, verdict) in
+            stale_verdicts(repo, directory, index, config, rules, compared, &nothing_left_out, false, false)?
+        {
+            match verdict {
+                Verdict::Modified => edited.push(path),
+                Verdict::Unread(reason) => unread.push(UnreadPath { path, reason }),
+                Verdict::Clean => {}
+            }
+        }
+    }
+    for path in edited {
+        changes.push(workspace_change(&path, git2::Status::WT_MODIFIED).or_decline("a change is not described")?);
+    }
+    exceptions.unread.extend(unread);
+    Ok(())
+}
+
 /// Git's answer for each tracked file whose stat data no longer fits its index entry (`native_stale`): a file of another
-/// size is modified without being read; any other is read, converted as `convert_to_git` does and hashed, and is modified
+/// size is modified without being read; any other is read, converted as Git converts it on the way in
+/// (`native_status_stale`) and hashed, and is modified
 /// when the id is not the entry's. Not given: an LFS file (compared with its pointer by its own rule), an entry Git does
 /// not look at, a file that vanished (libgit2's answer). Named, not guessed: what the shared converter does not do.
 ///
@@ -1702,17 +2177,56 @@ fn stale_verdicts(
     stale: Vec<crate::native_stale::Stale>,
     exceptions: &IndexExceptions,
     one_is_enough: bool,
+    whole: bool,
 ) -> Result<HashMap<String, Verdict>, Decline> {
-    use crate::native_patch::convert::{Converter, Crlf, SafeCrlf};
+    use crate::native_patch::convert::{Converter, SafeCrlf};
     if stale.is_empty() {
+        rules.notes.keep(directory, Default::default(), whole);
         return Ok(HashMap::new());
     }
+    let known = rules.notes.of(directory);
+    let notes = std::cell::RefCell::new(crate::native_notes::Checkout::new());
     // `git status` compares without the safecrlf check (it writes nothing).
     let converter = Converter::from_config(config).map(|mut converter| {
         converter.safecrlf = SafeCrlf::Off;
         converter
     });
     let mut verdicts = HashMap::new();
+    let mut waiting: Vec<Compared> = Vec::new();
+    // Compares the files with their entries; true when that is enough.
+    let compare = |files: Vec<Compared>, verdicts: &mut HashMap<String, Verdict>| -> Result<bool, Decline> {
+        checkpoint(rules.stop)?;
+        let hashes = hashes_of(directory, &converter, &files, rules.stop);
+        for (file, hashed) in files.into_iter().zip(hashes) {
+            checkpoint(rules.stop)?;
+            let full = directory.join(&file.path);
+            let hashed = hashed.unwrap_or_else(|| {
+                hash_of(&full, &converter, &file, &mut || match repo.find_blob(file.id) {
+                    Ok(blob) => Ok(Some(blob.content().to_vec())),
+                    Err(error) => Err(error.to_string()),
+                })
+            });
+            match hashed {
+                Ok(hash) => {
+                    if let (true, Some(seen)) = (hash == file.id, file.seen) {
+                        let note = crate::native_notes::Note { seen, id: file.id, plan: file.plan };
+                        notes.borrow_mut().insert(file.path.clone(), note);
+                    }
+                    verdicts.insert(file.path, if hash == file.id { Verdict::Clean } else { Verdict::Modified });
+                    if one_is_enough && hash != file.id {
+                        return Ok(true);
+                    }
+                }
+                // A file that went away or could not be opened: libgit2's answer stands (a deleted file is its row).
+                Err(_) if std::fs::symlink_metadata(&full).is_err() => {}
+                Err(reason) => {
+                    let reason = format!("it could not be compared with its entry ({reason})");
+                    verdicts.insert(file.path, Verdict::Unread(reason));
+                }
+            }
+        }
+        Ok(false)
+    };
     for (position, item) in stale.into_iter().enumerate() {
         if position % 64 == 63 {
             checkpoint(rules.stop)?;
@@ -1743,59 +2257,172 @@ fn stale_verdicts(
             }
         };
         let Ok(id) = index.oid(entry) else { continue };
-        let file = directory.join(&item.path);
-        let hashed = if plan.crlf == Crlf::Binary && !plan.ident {
-            // Nothing is converted: the file's own bytes.
-            Format::of_id(id).hash_file(git2::ObjectType::Blob, &file).map_err(|error| error.to_string())
-        } else {
-            match std::fs::metadata(&file) {
-                Ok(metadata) if metadata.len() > CONVERTED_FILE_LIMIT => {
-                    Err("it is converted and larger than the built-in engine reads".to_string())
-                }
-                Ok(_) => match std::fs::read(&file) {
-                    Ok(bytes) => {
-                        let mut blob = || match repo.find_blob(id) {
-                            Ok(blob) => Ok(Some(blob.content().to_vec())),
-                            Err(error) => Err(error.to_string()),
-                        };
-                        match converter.as_ref() {
-                            Ok(converter) => converter
-                                .to_git(plan, &item.path, bytes, &mut blob)
-                                .map_err(|stopped| match stopped {
-                                    crate::native_patch::convert::Stopped::Safecrlf(text)
-                                    | crate::native_patch::convert::Stopped::Cannot(text) => text,
-                                })
-                                .and_then(|converted| {
-                                    Format::of_id(id)
-                                        .hash(git2::ObjectType::Blob, &converted)
-                                        .map_err(|error| error.to_string())
-                                }),
-                            Err(reason) => Err(reason.clone()),
-                        }
-                    }
-                    Err(error) => Err(error.to_string()),
-                },
-                Err(error) => Err(error.to_string()),
-            }
-        };
-        match hashed {
-            Ok(hash) => {
-                verdicts.insert(item.path, if hash == id { Verdict::Clean } else { Verdict::Modified });
-                if one_is_enough && hash != id {
-                    break;
-                }
-            }
-            // A file that went away or could not be opened: libgit2's answer stands (a deleted file is its row).
-            Err(reason) if std::fs::symlink_metadata(&file).is_err() => {
-                let _ = reason;
-            }
-            Err(reason) => {
-                verdicts
-                    .insert(item.path, Verdict::Unread(format!("it could not be compared with its entry ({reason})")));
-            }
+        let seen = item.seen.and_then(|seen| seen.settled(&directory.join(&item.path), rules.begun));
+        if let (Some(seen), Some(note)) = (seen, known.get(&item.path))
+            && *note == (crate::native_notes::Note { seen, id, plan })
+        {
+            notes.borrow_mut().insert(item.path.clone(), *note);
+            verdicts.insert(item.path, Verdict::Clean);
+            continue;
+        }
+        waiting.push(Compared { path: item.path, id, plan, size: u64::from(entry.stat.size), seen });
+        // (all together otherwise, so that the threads are started once)
+        if one_is_enough && waiting.len() == TOGETHER && compare(std::mem::take(&mut waiting), &mut verdicts)? {
+            return Ok(verdicts);
         }
     }
+    let enough = compare(waiting, &mut verdicts)?;
+    rules.notes.keep(directory, notes.take(), whole && !enough);
     Ok(verdicts)
+}
+
+/// A file whose content is compared with its entry.
+struct Compared {
+    path: String,
+    id: Oid,
+    plan: crate::native_patch::convert::Plan,
+    /// The entry's size, which is the file's too (or 0, where Git left the size out).
+    size: u64,
+    /// What it looked like before, when a note can be made of it.
+    seen: Option<crate::native_notes::Seen>,
+}
+
+impl Compared {
+    /// Nothing is converted: the id is the one of the file's own bytes.
+    fn is_whole(&self) -> bool {
+        self.plan.is_identity()
+    }
+}
+
+/// So many files are hashed before the scan that needs only one modified file looks for it.
+const TOGETHER: usize = 1024;
+/// The calling thread hashes alone for so long, and by what it has done then the others are started: files in memory and
+/// files on a slow disk differ a hundredfold.
+const ALONE: Duration = Duration::from_millis(2);
+/// A thread is started for each of these that would be left to do: with less, starting it takes longer than it saves.
+const TIME_FOR_A_THREAD: Duration = Duration::from_millis(3);
+/// To open and read a file, in nanoseconds, and to hash a byte: only how the two compare matters. Measured by
+/// `reading_and_hashing_on_several_threads` (tests/native_reftable_costs.rs) on 1, 2, 4 and 8 threads, in ms, with the files
+/// in memory: 200 files of 5 KB 5.3, 2.7, 2.8, 2.9; 5,000 of them 136, 70, 52, 41; 200 files of 100 KB 71, 36, 18, 20. On a
+/// network folder, not in memory: 200 files of 5 KB 54, 29, 18, 13; 5,000 files of 5 bytes 2,209, 1,717, 530, 395. (A local
+/// disk was not measured.)
+const WORK_FOR_A_FILE: f64 = 10_000.0;
+const WORK_FOR_A_BYTE: f64 = 3.5;
+
+fn work_of(file: &Compared) -> f64 {
+    WORK_FOR_A_FILE + file.size as f64 * WORK_FOR_A_BYTE
+}
+
+/// How many threads hash the files that are left, when `done` of the work took so long.
+fn threads_to_hash(done: f64, took: Duration, left: f64, processors: usize) -> usize {
+    if done <= 0.0 {
+        return 1;
+    }
+    let time = took.as_secs_f64() * left / done;
+    // (`as` takes a number that is too big as the biggest)
+    ((time / TIME_FOR_A_THREAD.as_secs_f64()) as usize).clamp(1, processors.clamp(1, 8))
+}
+
+/// With fewer tracked files the walk is done after libgit2's, not beside it.
+const FILES_FOR_A_THREAD: usize = 500;
+/// A file that is converted is read whole. A bigger one is left to the calling thread, so that several of them are never
+/// in memory together. (A file that is not converted is hashed piece by piece.)
+const CONVERTED_BY_HELPERS: u64 = 1024 * 1024;
+
+/// The id each file has now. None for one that is left to the caller: a big one, or one whose conversion asks for the
+/// index's copy; all of them may be None once `stop` says so, which the caller asks again.
+fn hashes_of(
+    directory: &Path,
+    converter: &Result<crate::native_patch::convert::Converter, String>,
+    files: &[Compared],
+    stop: &dyn Fn() -> bool,
+) -> Vec<Option<Result<Oid, String>>> {
+    let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
+    hashes_by(directory, converter, files, stop, ALONE, &|done, took, left| {
+        let work = |files: &[Compared]| files.iter().map(work_of).sum::<f64>();
+        threads_to_hash(work(done), took, work(left), processors)
+    })
+}
+
+/// The files hashed by the calling thread alone, the time it took and the files that are left: how many threads hash those.
+type Threads<'a> = &'a dyn Fn(&[Compared], Duration, &[Compared]) -> usize;
+
+fn hashes_by(
+    directory: &Path,
+    converter: &Result<crate::native_patch::convert::Converter, String>,
+    files: &[Compared],
+    stop: &dyn Fn() -> bool,
+    alone: Duration,
+    threads: Threads<'_>,
+) -> Vec<Option<Result<Oid, String>>> {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let hashes: Vec<OnceLock<Result<Oid, String>>> = files.iter().map(|_| OnceLock::new()).collect();
+    let next = AtomicUsize::new(0);
+    let stopped = AtomicBool::new(false);
+    let begun = Instant::now();
+    // For so long, or to the end. Only the calling thread can ask `stop`; it tells the others.
+    let hash = |stop: Option<&dyn Fn() -> bool>, limit: Option<Duration>| {
+        while limit.is_none_or(|limit| begun.elapsed() < limit) {
+            if stop.is_some_and(|stop| stop()) {
+                stopped.store(true, Ordering::Relaxed);
+            }
+            if stopped.load(Ordering::Relaxed) {
+                return;
+            }
+            let place = next.fetch_add(1, Ordering::Relaxed);
+            let Some(file) = files.get(place) else { return };
+            let full = directory.join(&file.path);
+            if !file.is_whole() && !std::fs::metadata(&full).is_ok_and(|found| found.len() <= CONVERTED_BY_HELPERS) {
+                continue;
+            }
+            let mut asked = false;
+            let hashed = hash_of(&full, converter, file, &mut || {
+                asked = true;
+                Err("the index's copy is needed".to_string())
+            });
+            if !asked {
+                let _ = hashes[place].set(hashed);
+            }
+        }
+    };
+    hash(Some(stop), Some(alone));
+    let (done, left) = files.split_at(next.load(Ordering::Relaxed).min(files.len()));
+    if !left.is_empty() && !stopped.load(Ordering::Relaxed) {
+        let threads = threads(done, begun.elapsed(), left);
+        std::thread::scope(|scope| {
+            for _ in 1..threads {
+                scope.spawn(|| hash(None, None));
+            }
+            hash(Some(stop), None);
+        });
+    }
+    hashes.into_iter().map(OnceLock::into_inner).collect()
+}
+
+/// The id Git would give the file `full`; `blob` is the index's copy, which some conversions ask for.
+fn hash_of(
+    full: &Path,
+    converter: &Result<crate::native_patch::convert::Converter, String>,
+    file: &Compared,
+    blob: &mut dyn FnMut() -> Result<Option<Vec<u8>>, String>,
+) -> Result<Oid, String> {
+    use crate::native_patch::convert::Stopped;
+    #[cfg(test)]
+    FILES_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ids = Format::of_id(file.id);
+    if file.is_whole() {
+        return ids.hash_file(git2::ObjectType::Blob, full).map_err(|error| error.to_string());
+    }
+    if std::fs::metadata(full).map_err(|error| error.to_string())?.len() > CONVERTED_FILE_LIMIT {
+        return Err("it is converted and larger than the built-in engine reads".to_string());
+    }
+    let bytes = std::fs::read(full).map_err(|error| error.to_string())?;
+    let converter = converter.as_ref().map_err(|reason| reason.clone())?;
+    let converted = converter.to_git(file.plan, &file.path, bytes, blob).map_err(|stopped| match stopped {
+        Stopped::Safecrlf(text) | Stopped::Cannot(text) => text,
+    })?;
+    ids.hash(git2::ObjectType::Blob, &converted).map_err(|error| error.to_string())
 }
 
 /// Converted files above this are not read to be compared (the file is named instead).
@@ -1819,7 +2446,7 @@ fn lfs_verdict(
         return Some(crate::native_lfs::Verdict::Modified);
     }
     let content = repo.find_blob(id).ok()?.content().to_vec();
-    rules.lfs.compare(&format!("{}|{path}", directory.display()), &directory.join(path), &content, rules.stop)
+    rules.lfs.compare(&crate::native_lfs::key(directory, path), &directory.join(path), &content, rules.stop)
 }
 
 /// Whether the executable bit of the working file differs from the index entry's, which Git reports as a change when
@@ -1855,15 +2482,105 @@ fn head_mode(tree: &Option<git2::Tree<'_>>, path: &str) -> u32 {
 /// Git's rename limit for the status (`diff.renameLimit` sets it).
 const STATUS_RENAME_LIMIT: usize = 1000;
 
-/// The largest file read to look for a rename; Git reads any size, and a larger file is not worth the memory here.
-const RENAME_FILE_LIMIT: usize = 64 * 1024 * 1024;
+/// The blobs of a repository, for `pair_renames`.
+struct RepositoryBlobs<'a> {
+    repo: &'a Repository,
+    rule: &'a dyn Fn(&str) -> Result<ContentRule, Decline>,
+    stop: &'a dyn Fn() -> bool,
+    /// The first blob that could not be read, for a caller that names it.
+    unreadable: RefCell<Option<String>>,
+    /// The folder of the loose objects, with a separator at its end.
+    objects: OsString,
+    /// Small blobs that were read when only their size was asked for, and how many more bytes may be kept.
+    kept: RefCell<HashMap<Oid, git2::Blob<'a>>>,
+    room: Cell<usize>,
+}
 
-/// A reader of blobs for `pair_renames`.
-pub(crate) fn blob_reader(repo: &Repository) -> impl FnMut(Oid) -> Option<Vec<u8>> + '_ {
-    move |id| {
-        let blob = repo.find_blob(id).ok()?;
-        (blob.size() <= RENAME_FILE_LIMIT).then(|| blob.content().to_vec())
+/// A loose object whose file is no larger than this is read whole when its size is asked for: to open the file a second
+/// time for the content costs more than most small files take to compare.
+const SMALL_LOOSE_FILE: u64 = 64 << 10;
+
+/// How many bytes of small blobs are kept from the question for their size to the comparison.
+const KEPT_BLOBS: usize = 16 << 20;
+
+impl<'a> RepositoryBlobs<'a> {
+    fn new(
+        repo: &'a Repository,
+        rule: &'a dyn Fn(&str) -> Result<ContentRule, Decline>,
+        stop: &'a dyn Fn() -> bool,
+    ) -> RepositoryBlobs<'a> {
+        RepositoryBlobs {
+            repo,
+            rule,
+            stop,
+            unreadable: RefCell::default(),
+            objects: repo.commondir().join("objects").join("").into_os_string(),
+            kept: RefCell::default(),
+            room: Cell::new(KEPT_BLOBS),
+        }
     }
+
+    /// Whether `id` is a loose object in a small file. One in a pack is not (there the size alone is cheap), nor is one in
+    /// another repository's object folder.
+    fn is_small_and_loose(&self, id: Oid) -> bool {
+        let name = id.to_string();
+        let mut file = OsString::with_capacity(self.objects.len() + name.len() + 1);
+        for part in [self.objects.as_os_str(), name[..2].as_ref(), "/".as_ref(), name[2..].as_ref()] {
+            file.push(part);
+        }
+        std::fs::metadata(file).is_ok_and(|file| file.len() <= SMALL_LOOSE_FILE)
+    }
+
+    fn failed(&self, id: Oid, error: git2::Error) -> Decline {
+        let said = format!("the blob {id} could not be read: {}", error.message());
+        self.unreadable.borrow_mut().get_or_insert(said.clone());
+        Decline::new(said)
+    }
+}
+
+impl Files for RepositoryBlobs<'_> {
+    fn size(&self, id: Oid) -> Result<u64, Decline> {
+        if let Some(blob) = self.kept.borrow().get(&id) {
+            return Ok(blob.size() as u64);
+        }
+        if self.room.get() > 0 && self.is_small_and_loose(id) {
+            checkpoint(self.stop)?;
+            let blob = self.repo.find_blob(id).map_err(|error| self.failed(id, error))?;
+            let size = blob.size();
+            // (the first one that does not fit ends it, so that no more than one is read in vain)
+            let left = self.room.get().checked_sub(size);
+            self.room.set(left.unwrap_or(0));
+            if left.is_some() {
+                self.kept.borrow_mut().insert(id, blob);
+            }
+            return Ok(size as u64);
+        }
+        let header = self.repo.odb().and_then(|odb| odb.read_header(id));
+        header.map(|(size, _)| size as u64).map_err(|error| self.failed(id, error))
+    }
+
+    fn show(&self, id: Oid, look: &mut dyn FnMut(&[u8])) -> Result<(), Decline> {
+        checkpoint(self.stop)?;
+        if let Some(blob) = self.kept.borrow().get(&id) {
+            look(blob.content());
+            return Ok(());
+        }
+        look(self.repo.find_blob(id).map_err(|error| self.failed(id, error))?.content());
+        Ok(())
+    }
+
+    fn content_rule(&self, path: &str) -> Result<ContentRule, Decline> {
+        (self.rule)(path)
+    }
+}
+
+/// The diff drivers of `config`, read when the first file needs them.
+fn drivers_once<'a>(drivers: &'a OnceCell<DiffDrivers>, config: &git2::Config) -> Result<&'a DiffDrivers, Decline> {
+    if let Some(drivers) = drivers.get() {
+        return Ok(drivers);
+    }
+    let read = DiffDrivers::of(config)?;
+    Ok(drivers.get_or_init(|| read))
 }
 
 fn plain_change(path: &str) -> Change {
@@ -1882,29 +2599,54 @@ fn plain_change(path: &str) -> Change {
     }
 }
 
-enum RenameSetting {
-    On,
-    Off,
-    Copies,
+/// How the status shows a file that was moved in the index.
+enum Renames {
+    Paired { copies: bool },
+    Apart,
 }
 
-fn rename_setting(config: &git2::Config, key: &str) -> Option<RenameSetting> {
-    let entry = config.get_entry(key).ok()?;
-    // `[status] renames` with no value is a Boolean true (git2 panics when asked for a value that is not there).
-    if !entry.has_value() {
-        return Some(RenameSetting::On);
-    }
-    let value = std::str::from_utf8(entry.value_bytes()).ok()?.trim().to_ascii_lowercase();
-    Some(match value.as_str() {
-        "copy" | "copies" => RenameSetting::Copies,
-        _ => {
-            if config.get_bool(key).unwrap_or(true) {
-                RenameSetting::On
-            } else {
-                RenameSetting::Off
-            }
+/// `status.renames`, else `diff.renames`, else paired. The settings are a boolean or the word `copies` (or `copy`); any
+/// other word is refused by name, as in Git, and `diff.renames` is not looked at when the first one is there.
+fn renames_wanted(config: &git2::Config) -> crate::config_value::Read<Renames> {
+    for name in ["status.renames", "diff.renames"] {
+        let Some(setting) = crate::config_value::setting(config, name)? else { continue };
+        let word = setting.value.as_deref().unwrap_or_default();
+        if [&b"copies"[..], b"copy"].iter().any(|copies| word.eq_ignore_ascii_case(copies)) {
+            return Ok(Renames::Paired { copies: true });
         }
-    })
+        return Ok(if setting.flag()? { Renames::Paired { copies: false } } else { Renames::Apart });
+    }
+    Ok(Renames::Paired { copies: false })
+}
+
+/// Whether the settings leave out everything the working folder says about a submodule, also that its folder is gone or a file
+/// (what is staged is shown): its own rule in the configuration, else in `.gitmodules`, else `diff.ignoreSubmodules`.
+/// A submodule that `.gitmodules` does not declare has no rule of its own.
+fn ignores_all_of_submodule(repo: &Repository, config: &git2::Config, index: Option<&IndexFile>, path: &str) -> bool {
+    let is_all = |config: &git2::Config, key: &str| config.get_string(key).ok().map(|word| word == "all");
+    let general = || is_all(config, "diff.ignoresubmodules").unwrap_or(false);
+    let Some(file) = repo.workdir().map(|folder| folder.join(".gitmodules")) else { return general() };
+    let declared = file.exists().then(|| git2::Config::open(&file).ok()).flatten();
+    let name = match &declared {
+        Some(declared) => submodule_name(declared, path),
+        // (its name is mostly the path, when only the index has the declaration)
+        None => index.and_then(|index| index.find(".gitmodules")).map(|_| path.to_string()),
+    };
+    let Some(name) = name else { return general() };
+    let own = format!("submodule.{name}.ignore");
+    is_all(config, &own).or_else(|| is_all(declared.as_ref()?, &own)).unwrap_or_else(general)
+}
+
+/// The name `.gitmodules` gives the submodule at `path`.
+fn submodule_name(declared: &git2::Config, path: &str) -> Option<String> {
+    let mut entries = declared.entries(Some("^submodule\\..*\\.path$")).ok()?;
+    while let Some(entry) = entries.next() {
+        let Ok(entry) = entry else { continue };
+        if entry.has_value() && entry.value().is_ok_and(|value| value == path) {
+            return entry.name().ok()?.strip_prefix("submodule.")?.strip_suffix(".path").map(str::to_string);
+        }
+    }
+    None
 }
 
 /// The porcelain v2 fields of a submodule record: what changed inside it and the commits HEAD and the index record.
@@ -1940,7 +2682,8 @@ fn describe_submodule(
     change.commit_moved = found.contains(S::WD_MODIFIED);
     change.changed_inside =
         !leave_content && found.intersects(S::WD_INDEX_MODIFIED | S::WD_WD_MODIFIED | S::WD_UNTRACKED);
-    if leave_content && !change.commit_moved && !state.contains(git2::Status::WT_DELETED) {
+    let not_there = git2::Status::WT_DELETED | git2::Status::WT_TYPECHANGE;
+    if leave_content && !change.commit_moved && !state.intersects(not_there) {
         // libgit2 flags a dirty submodule as modified; with its content left out only a moved commit is a change
         change.worktree_code = '.';
     }
@@ -2048,7 +2791,8 @@ struct IndexExceptions {
     /// Left out of the changes and named in `RepositoryStatus::unread`.
     unread: Vec<UnreadPath>,
     /// Assume-unchanged and skip-worktree entries: Git trusts the index and does not compare their working files.
-    unchecked: HashSet<String>,
+    /// Shared: a sparse checkout can have a hundred thousand, and the exceptions are copied before each comparison.
+    unchecked: std::sync::Arc<HashSet<String>>,
     /// Where the answer differs from Git's on purpose (see `RepositoryStatus::notes`).
     notes: Vec<String>,
 }
@@ -2081,6 +2825,9 @@ fn index_exceptions(index: &IndexFile, ignore_case: bool, sparse_present: Option
             }
         }
     }
+    let mut folders = sparse_present.map(crate::native_stale::Folders::new);
+    let mut unchecked =
+        HashSet::with_capacity(index.entries.iter().filter(|entry| entry.assume_valid || entry.skip_worktree).count());
     for entry in &index.entries {
         let reason = if entry.invalid_text {
             Some(NOT_TEXT.to_string())
@@ -2098,6 +2845,7 @@ fn index_exceptions(index: &IndexFile, ignore_case: bool, sparse_present: Option
         if let Some(reason) = reason {
             found.unread.push(UnreadPath { path: entry.path.clone(), reason });
         } else if entry.skip_worktree
+            && folders.as_mut().is_some_and(|folders| folders.may_hold(&entry.path))
             && sparse_present.is_some_and(|folder| std::fs::symlink_metadata(folder.join(&entry.path)).is_ok())
         {
             // Git compares a file that is there like any other; libgit2 does not look at skip-worktree entries.
@@ -2106,9 +2854,10 @@ fn index_exceptions(index: &IndexFile, ignore_case: bool, sparse_present: Option
                 reason: "it is outside the sparse checkout but present in the working folder".to_string(),
             });
         } else if entry.assume_valid || entry.skip_worktree {
-            found.unchecked.insert(entry.path.clone());
+            unchecked.insert(entry.path.clone());
         }
     }
+    found.unchecked = unchecked.into();
     found
 }
 
@@ -2138,7 +2887,7 @@ pub(crate) fn can_read_objects(repo: &Repository, location: &RepositoryLocation,
     (at_git_directory || at_common)
         && (allow_shallow || !repo.is_shallow())
         && !location.common_directory.join("info").join("grafts").exists()
-        && repo.references_glob("refs/replace/*").map(|mut r| r.next().is_none()).unwrap_or(false)
+        && !crate::ref_store::replaces_an_object(repo)
 }
 
 /// How `%aI` prints UTC for this Git: `Some(true)` is `Z` (Git 2.46 and later), `Some(false)` is `+00:00` (before
@@ -2290,14 +3039,14 @@ fn commit_texts_shown(commit: &git2::Commit) -> Option<(String, String)> {
 pub(crate) fn walk_order(
     repo: &Repository,
     first: Oid,
-    within: Option<&dyn Within>,
+    within: Option<&IdSet>,
     skip: usize,
     wanted: usize,
     keep: Option<&dyn Fn(&str) -> bool>,
 ) -> Option<Vec<Oid>> {
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
-    if within.is_some_and(|set| !set.has(&first)) {
+    if within.is_some_and(|set| !set.contains(&first)) {
         return Some(Vec::new());
     }
     // Newest committer date first; among equal dates the one queued first.
@@ -2323,13 +3072,15 @@ pub(crate) fn walk_order(
             }
             matched += 1;
         }
-        for parent in current.parents() {
-            if within.is_some_and(|set| !set.has(&parent.id())) {
+        for id in current.parent_ids() {
+            if within.is_some_and(|set| !set.contains(&id)) {
                 continue;
             }
-            if seen.insert(parent.id()) {
+            if seen.insert(id) {
+                // (one that is missing is no end of the history: Git stops with an error. A shallow boundary has no parents)
+                let parent = repo.find_commit(id).ok()?;
                 sequence += 1;
-                queue.push((parent.committer().when().seconds(), Reverse(sequence), parent.id()));
+                queue.push((parent.committer().when().seconds(), Reverse(sequence), id));
             }
         }
     }
@@ -2392,205 +3143,66 @@ pub(crate) enum RangeExclude<'a> {
     Remotes,
 }
 
-/// A set of commits that `walk_order` can be limited to.
-pub(crate) trait Within {
-    fn has(&self, id: &Oid) -> bool;
-    fn size(&self) -> usize;
-}
-
-impl Within for IdSet {
-    fn has(&self, id: &Oid) -> bool {
-        self.contains(id)
-    }
-    fn size(&self) -> usize {
-        self.len()
-    }
-}
-
 /// The id written as `text`, in the length the repository has. None for anything else, a shorter id too.
 fn id_in(repo: &Repository, text: &str) -> Option<Oid> {
     Format::of(repo).ok()?.parse(text).ok()
 }
 
 /// The commits that every remote-tracking branch leads to (what `--remotes` names), as `git rev-list` takes them.
-fn remote_tips(repo: &Repository) -> Option<Vec<Oid>> {
+pub(crate) fn remote_tips(repo: &Repository) -> Option<Vec<Oid>> {
+    crate::ref_store::packed_order::check(repo.commondir()).ok()?;
     let mut tips = Vec::new();
-    for reference in repo.references_glob("refs/remotes/*").ok()? {
+    let mut seen = IdSet::new();
+    for (name, target) in crate::ref_store::branches_below(repo, &["refs/remotes/"])? {
         // Git's `--remotes` skips a reference that does not lead to an object: a symbolic `origin/HEAD` whose
         // branch is gone, a reference to a missing object.
-        let Ok(resolved) = reference.ok()?.resolve() else { continue };
-        let Some(target) = resolved.target() else { continue };
-        if repo.find_object(target, None).is_err() {
+        let target = match target {
+            Some(target) => target,
+            None => match repo.find_reference(&name).and_then(|reference| reference.resolve()) {
+                Ok(resolved) => resolved.target()?,
+                Err(_) => continue,
+            },
+        };
+        if !seen.insert(target) {
             continue;
         }
-        tips.push(resolved.peel_to_commit().ok()?.id());
+        let Ok(object) = repo.find_object(target, None) else { continue };
+        tips.push(object.peel_to_commit().ok()?.id());
     }
     Some(tips)
 }
 
-/// The commits of `include` that the excluded side does not contain, as `git rev-list` sees them.
-pub(crate) fn range_set(repo: &Repository, include: Oid, exclude: &RangeExclude) -> Option<IdSet> {
-    let mut walk = repo.revwalk().ok()?;
-    walk.push(include).ok()?;
-    match exclude {
-        RangeExclude::Commit(id) => walk.hide(id_in(repo, id)?).ok()?,
-        RangeExclude::Remotes => {
-            for tip in remote_tips(repo)? {
-                walk.hide(tip).ok()?;
-            }
-        }
-    }
-    let mut set = IdSet::new();
-    for id in walk {
-        set.insert(id.ok()?);
-    }
-    Some(set)
-}
-
-/// The commit-graph of the repository when Git would use it for these reads and it can be read here: `core.commitGraph`
-/// is not false, the repository is not shallow (Git ignores the graph there), nothing grafts or replaces a commit
-/// (`can_read_objects` has checked), and its names are as long as the repository's object ids.
-fn usable_graph(repo: &Repository, location: &RepositoryLocation) -> Option<CommitGraph> {
-    if repo.is_shallow() {
-        return None;
-    }
-    if let Ok(config) = repo.config()
-        && config.get_entry("core.commitgraph").is_ok()
-        && config.get_bool("core.commitgraph") != Ok(true)
-    {
-        return None;
-    }
-    let graph = CommitGraph::open(&location.common_directory.join("objects"))?;
-    (graph.hash_len() == Format::of(repo).ok()?.raw_len()).then_some(graph)
-}
-
-/// The commits reached from some starting commits, without the ones in `hidden`: a bit per graph commit, and the
-/// commits the graph does not have (newer than it) by name.
-struct Reached {
-    bits: Vec<u64>,
-    extra: IdSet,
-    count: usize,
-}
-
-impl Reached {
-    fn new(graph: &CommitGraph) -> Reached {
-        Reached { bits: vec![0; (graph.len() as usize).div_ceil(64)], extra: IdSet::new(), count: 0 }
-    }
-    fn has_position(&self, position: u32) -> bool {
-        self.bits[position as usize / 64] >> (position % 64) & 1 == 1
-    }
-    fn mark_position(&mut self, position: u32) -> bool {
-        let word = &mut self.bits[position as usize / 64];
-        let mask = 1u64 << (position % 64);
-        let fresh = *word & mask == 0;
-        *word |= mask;
-        fresh
+/// An answer about history. With the built-in engine a commit that cannot be read is the answer's error, which names it; a
+/// command Git is asked instead (None).
+fn answer<T>(git: &Git, found: anyhow::Result<T>) -> anyhow::Result<Option<T>> {
+    match found {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if git.is_native() || error.is::<Cancelled>() => Err(error),
+        Err(_) => Ok(None),
     }
 }
 
-enum Node {
-    Position(u32),
-    Name(Oid),
-}
-
-fn node_of(graph: &CommitGraph, id: Oid) -> Node {
-    match graph.find(id.as_bytes()) {
-        Some(position) => Node::Position(position),
-        None => Node::Name(id),
-    }
-}
-
-/// Every commit reachable from `starts` that is not in `hidden` (a commit in `hidden` is not entered, so neither are
-/// its ancestors: `hidden` holds whole ancestries). None where the graph or an object cannot be read.
-fn reach(graph: &CommitGraph, repo: &Repository, starts: &[Oid], hidden: Option<&Reached>) -> Option<Reached> {
-    let mut reached = Reached::new(graph);
-    let mut stack: Vec<Node> = Vec::new();
-    let mut parents: Vec<u32> = Vec::new();
-    let push = |reached: &mut Reached, stack: &mut Vec<Node>, node: Node| match node {
-        Node::Position(position) => {
-            if hidden.is_some_and(|h| h.has_position(position)) || !reached.mark_position(position) {
-                return;
-            }
-            reached.count += 1;
-            stack.push(Node::Position(position));
-        }
-        Node::Name(id) => {
-            if hidden.is_some_and(|h| h.extra.contains(&id)) || !reached.extra.insert(id) {
-                return;
-            }
-            reached.count += 1;
-            stack.push(Node::Name(id));
-        }
-    };
-    for start in starts {
-        push(&mut reached, &mut stack, node_of(graph, *start));
-    }
-    while let Some(node) = stack.pop() {
-        match node {
-            Node::Position(position) => {
-                graph.parents(position, &mut parents)?;
-                for parent in &parents {
-                    push(&mut reached, &mut stack, Node::Position(*parent));
-                }
-            }
-            Node::Name(id) => {
-                let commit = repo.find_commit(id).ok()?;
-                for parent in commit.parent_ids() {
-                    push(&mut reached, &mut stack, node_of(graph, parent));
-                }
-            }
-        }
-    }
-    Some(reached)
-}
-
-/// A range made through the commit-graph: the commits are bits, so a million of them take 125 KB.
-struct GraphRange {
-    graph: CommitGraph,
-    reached: Reached,
-}
-
-impl Within for GraphRange {
-    fn has(&self, id: &Oid) -> bool {
-        match self.graph.find(id.as_bytes()) {
-            Some(position) => self.reached.has_position(position),
-            None => self.reached.extra.contains(id),
-        }
-    }
-    fn size(&self) -> usize {
-        self.reached.count
-    }
-}
-
-/// `range_set` for a read that may use the commit-graph: the set of commits of `include` that `exclude` does not contain,
-/// through the graph where it can be used, else by walking objects.
-pub(crate) fn range_within(
+/// `git rev-list <include> --not <exclude>`: how many, and the first `limit` in Git's order.
+fn read_range(
     repo: &Repository,
-    location: &RepositoryLocation,
     include: Oid,
     exclude: &RangeExclude,
-) -> Option<Box<dyn Within>> {
-    if let Some(graph) = usable_graph(repo, location) {
-        let hidden_tips: Option<Vec<Oid>> = match exclude {
-            RangeExclude::Commit(id) => id_in(repo, id).map(|id| vec![id]),
-            RangeExclude::Remotes => remote_tips(repo),
-        };
-        if let Some(tips) = hidden_tips
-            && let Some(hidden) = reach(&graph, repo, &tips, None)
-            && let Some(reached) = reach(&graph, repo, &[include], Some(&hidden))
-        {
-            drop(hidden);
-            crate::commit_graph::USES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Some(Box::new(GraphRange { graph, reached }));
-        }
-        // The graph was not good for this read: the objects are walked.
-    }
-    Some(Box::new(range_set(repo, include, exclude)?))
+    limit: usize,
+    cancel: &Cancel,
+) -> Option<anyhow::Result<Range>> {
+    let others = match exclude {
+        RangeExclude::Commit(id) => vec![id_in(repo, id)?],
+        RangeExclude::Remotes => remote_tips(repo)?,
+    };
+    Some(Ancestry::open(repo, cancel).and_then(|mut walk| walk.range(include, &others, limit)))
 }
 
-/// A range this large was walked through a large part of the history, which leaves megabytes of cache and mapped packs in the
-/// handle: it is not pooled again.
-const DISCARD_RANGE_AT: usize = 20_000;
+/// A handle for a question about history that shows no commit's text. None where Git could answer differently.
+fn history_reader<'a>(git: &'a Git, location: &RepositoryLocation) -> Option<Lease<'a>> {
+    git.standard_attribute_files()?;
+    let lease = git.engine().open(git, &object_directory(location), location)?;
+    can_read_objects(lease.repository(), location, true).then_some(lease)
+}
 
 /// A range for the sync card: the first `limit` commits in log order, and the exact number of commits.
 pub(crate) fn try_read_range(
@@ -2599,20 +3211,19 @@ pub(crate) fn try_read_range(
     include: &str,
     exclude: RangeExclude,
     limit: usize,
-) -> Option<(Vec<Commit>, usize)> {
-    let (lease, zulu) = commit_reader(git, location)?;
+    cancel: &Cancel,
+) -> anyhow::Result<Option<(Vec<Commit>, usize)>> {
+    let Some((lease, zulu)) = commit_reader(git, location) else { return Ok(None) };
     let repo = lease.repository();
-    let first = id_in(repo, include)?;
-    repo.find_commit(first).ok()?;
-    let set = range_within(repo, location, first, &exclude)?;
-    let ids = walk_order(repo, first, Some(&*set), 0, limit + 1, None)?;
-    let commits: Vec<Commit> =
-        ids.into_iter().take(limit).map(|id| commit_record(repo, id, zulu)).collect::<Option<_>>()?;
-    let total = set.size();
-    if total >= DISCARD_RANGE_AT {
+    let Some(range) = id_in(repo, include).and_then(|first| read_range(repo, first, &exclude, limit, cancel)) else {
+        return Ok(None);
+    };
+    let Some(range) = answer(git, range)? else { return Ok(None) };
+    let commits: Option<Vec<Commit>> = range.ids.into_iter().map(|id| commit_record(repo, id, zulu)).collect();
+    if range.heavy {
         lease.discard();
     }
-    Some((commits, total))
+    Ok(commits.map(|commits| (commits, range.total)))
 }
 
 /// `git rev-list --max-count=<limit + 1> <upstream>..<head>`: the IDs, newest first.
@@ -2622,22 +3233,39 @@ pub(crate) fn try_range_ids(
     head: &str,
     upstream: &str,
     limit: usize,
-) -> Option<Vec<String>> {
-    git.standard_attribute_files()?;
-    let lease = git.engine().open(git, &object_directory(location), location)?;
+    cancel: &Cancel,
+) -> anyhow::Result<Option<Vec<String>>> {
+    let Some(lease) = history_reader(git, location) else { return Ok(None) };
     let repo = lease.repository();
-    if !can_read_objects(repo, location, true) {
-        return None;
-    }
-    let first = id_in(repo, head)?;
-    repo.find_commit(first).ok()?;
-    let set = range_within(repo, location, first, &RangeExclude::Commit(upstream))?;
-    let ids: Vec<String> =
-        walk_order(repo, first, Some(&*set), 0, limit + 1, None)?.into_iter().map(|id| id.to_string()).collect();
-    if set.size() >= DISCARD_RANGE_AT {
+    let exclude = RangeExclude::Commit(upstream);
+    let Some(range) = id_in(repo, head).and_then(|first| read_range(repo, first, &exclude, limit + 1, cancel)) else {
+        return Ok(None);
+    };
+    let Some(range) = answer(git, range)? else { return Ok(None) };
+    if range.heavy {
         lease.discard();
     }
-    Some(ids)
+    Ok(Some(range.ids.iter().map(Oid::to_string).collect()))
+}
+
+/// `git merge-base --is-ancestor <commit> <of>`; None where this read cannot answer.
+pub(crate) fn try_is_ancestor(
+    git: &Git,
+    location: &RepositoryLocation,
+    commit: &str,
+    of: &str,
+    cancel: &Cancel,
+) -> anyhow::Result<Option<bool>> {
+    let Some(lease) = history_reader(git, location) else { return Ok(None) };
+    let repo = lease.repository();
+    let (Some(commit), Some(of)) = (id_in(repo, commit), id_in(repo, of)) else { return Ok(None) };
+    let found = Ancestry::open(repo, cancel)
+        .and_then(|mut walk| walk.is_ancestor(commit, of).map(|found| (found, walk.is_heavy())));
+    let Some((found, heavy)) = answer(git, found)? else { return Ok(None) };
+    if heavy {
+        lease.discard();
+    }
+    Ok(Some(found))
 }
 
 /// `git log --max-count=1 <tip> [--not --remotes]`: Some(None) when no commit qualifies.
@@ -2646,51 +3274,46 @@ pub(crate) fn try_pending_tip(
     location: &RepositoryLocation,
     tip: &str,
     local_only: bool,
-) -> Option<Option<Commit>> {
-    let (lease, zulu) = commit_reader(git, location)?;
+    cancel: &Cancel,
+) -> anyhow::Result<Option<Option<Commit>>> {
+    let Some((lease, zulu)) = commit_reader(git, location) else { return Ok(None) };
     let repo = lease.repository();
-    let first = id_in(repo, tip)?;
-    repo.find_commit(first).ok()?;
-    let set = if local_only { Some(range_within(repo, location, first, &RangeExclude::Remotes)?) } else { None };
-    let ids = walk_order(repo, first, set.as_deref(), 0, 1, None)?;
-    let answer = match ids.first() {
-        Some(id) => Some(commit_record(repo, *id, zulu)?),
-        None => None,
+    let Some(first) = id_in(repo, tip) else { return Ok(None) };
+    let mut heavy = false;
+    let newest = if local_only {
+        let Some(range) = read_range(repo, first, &RangeExclude::Remotes, 1, cancel) else { return Ok(None) };
+        let Some(range) = answer(git, range)? else { return Ok(None) };
+        heavy = range.heavy;
+        range.ids.first().copied()
+    } else {
+        Some(first)
     };
-    if set.as_ref().is_some_and(|set| set.size() >= DISCARD_RANGE_AT) {
+    let answer = match newest {
+        Some(id) => commit_record(repo, id, zulu).map(Some),
+        None => Some(None),
+    };
+    if heavy {
         lease.discard();
     }
-    Some(answer)
+    Ok(answer)
 }
 
 /// `git rev-list --count <tip>`.
-pub(crate) fn try_count_commits(git: &Git, location: &RepositoryLocation, tip: &str) -> Option<u64> {
-    git.standard_attribute_files()?;
-    let lease = git.engine().open(git, &object_directory(location), location)?;
+pub(crate) fn try_count_commits(
+    git: &Git,
+    location: &RepositoryLocation,
+    tip: &str,
+    cancel: &Cancel,
+) -> anyhow::Result<Option<u64>> {
+    let Some(lease) = history_reader(git, location) else { return Ok(None) };
     let repo = lease.repository();
-    if !can_read_objects(repo, location, true) {
-        return None;
-    }
-    let first = id_in(repo, tip)?;
-    repo.find_commit(first).ok()?;
-    // Through the commit-graph the count needs no commit object and a bit per commit.
-    if let Some(graph) = usable_graph(repo, location)
-        && let Some(reached) = reach(&graph, repo, &[first], None)
-    {
-        crate::commit_graph::USES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return Some(reached.count as u64);
-    }
-    let mut walk = repo.revwalk().ok()?;
-    walk.push(first).ok()?;
-    let mut count = 0u64;
-    for id in walk {
-        id.ok()?;
-        count += 1;
-    }
-    if count >= DISCARD_RANGE_AT as u64 {
+    let Some(tip) = id_in(repo, tip) else { return Ok(None) };
+    let found = Ancestry::open(repo, cancel).and_then(|mut walk| walk.count(tip).map(|count| (count, walk.is_heavy())));
+    let Some((count, heavy)) = answer(git, found)? else { return Ok(None) };
+    if heavy {
         lease.discard();
     }
-    Some(count)
+    Ok(Some(count as u64))
 }
 
 /// The History search for a commit ID, in-process: what `git rev-parse --verify --quiet <search>^{commit}` followed by
@@ -2746,7 +3369,8 @@ const MAX_TREE_DEPTH: usize = 2048;
 /// The changed files between two trees (`before` None: an empty one), sorted by path, as libgit2's tree comparison with
 /// type changes lists them, but opening only the folders whose tree id differs: a commit that touches one file of a
 /// tree with a hundred thousand reads the trees on the way to it, not all of them. A name that is not text is shown with
-/// the replacement character, as it was before (`TreeDelta::text`). Modes are Git's canonical ones (`canon_mode`: a
+/// the replacement character, as it was before (`TreeDelta::text`). Modes are read as Git reads them
+/// (`a_mode_is_taken_as_git_takes_it`: a
 /// regular file is 100644 or 100755, whatever bits an old Git stored). The folders are walked with a list of pending
 /// pairs, not by recursion: a tree a thousand folders deep must not use the thread's stack (History runs on a pool thread
 /// with 1 MiB). Err is what could not be read, named.
@@ -2755,21 +3379,15 @@ pub(crate) fn tree_deltas(repo: &Repository, before: Option<Oid>, after: Oid) ->
     type Entries = BTreeMap<Vec<u8>, (Oid, u32)>;
     const TREE: u32 = 0o040_000;
     const KIND: u32 = 0o170_000;
-    /// Git's `canon_mode`.
-    fn canonical(mode: u32) -> u32 {
-        match mode & KIND {
-            0o100_000 => 0o100_000 | if mode & 0o100 != 0 { 0o755 } else { 0o644 },
-            0o120_000 => 0o120_000,
-            TREE => TREE,
-            _ => 0o160_000,
-        }
-    }
     fn entries(repo: &Repository, id: Option<Oid>) -> Result<Entries, String> {
         let mut out = Entries::new();
         let Some(id) = id else { return Ok(out) };
         let tree = repo.find_tree(id).map_err(|e| format!("the tree {id} could not be read: {}", e.message()))?;
         for entry in tree.iter() {
-            out.insert(entry.name_bytes().to_vec(), (entry.id(), canonical(entry.filemode_raw() as u32)));
+            out.insert(
+                entry.name_bytes().to_vec(),
+                (entry.id(), crate::file_mode::recorded(entry.filemode_raw() as u32)),
+            );
         }
         Ok(out)
     }
@@ -2842,6 +3460,16 @@ pub(crate) fn tree_deltas(repo: &Repository, before: Option<Oid>, after: Oid) ->
     Ok(out)
 }
 
+/// Why [`can_read_objects`] says no, where the person can do something about it.
+pub(crate) fn other_objects_in(git: &Git, location: &RepositoryLocation) -> Option<&'static str> {
+    if location.common_directory.join("info").join("grafts").exists() {
+        return Some("the repository has grafted commits (info/grafts), which are not reproduced yet");
+    }
+    let lease = git.engine().open(git, &object_directory(location), location)?;
+    crate::ref_store::replaces_an_object(lease.repository())
+        .then_some("the repository has replaced objects (git replace), which are not reproduced yet")
+}
+
 /// Files changed by a commit, as `git diff --name-status -z -M -l500` (or `diff-tree --root -r` for a root commit)
 /// lists them: a tree comparison with Git's rename detection (50 % similar, at most 500 candidates on a side),
 /// type changes, and a submodule's pointer as a modified file. None where Git's answer could differ: a rename pair
@@ -2875,7 +3503,11 @@ pub(crate) fn try_list_commit_files(
     let after = commit_of(commit)?;
     let before = match parent {
         Some(parent) => Some(commit_of(parent)?.tree_id()),
-        None => after.parents().next().map(|first_parent| first_parent.tree_id()),
+        // (a first parent that is missing is an error, as in Git: the commit is no root)
+        None => match after.parent_ids().next() {
+            Some(id) => Some(commit_of(&id.to_string())?.tree_id()),
+            None => None,
+        },
     };
     // Only the folders that differ are opened (as Git's own tree comparison does): the files of a large tree that the
     // commit did not touch are never read.
@@ -2901,17 +3533,21 @@ pub(crate) fn try_list_commit_files(
             sources.iter().map(|(_, c)| Candidate { path: c.path.clone(), id: c.id, mode: c.mode }).collect();
         let to: Vec<Candidate> =
             targets.iter().map(|(_, c)| Candidate { path: c.path.clone(), id: c.id, mode: c.mode }).collect();
-        // a blob that cannot be read is named; one that is too large is only left out of the pairing
-        let mut missing: Option<String> = None;
-        let mut read = |id: Oid| match repo.find_blob(id) {
-            Ok(blob) => (blob.size() <= RENAME_FILE_LIMIT).then(|| blob.content().to_vec()),
-            Err(error) => {
-                missing.get_or_insert_with(|| format!("the blob {id} could not be read: {}", error.message()));
-                None
+        // The attributes of the working folder count, as in Git, but not the ones that only the index has (the twin
+        // `where_the_attributes_are_read`).
+        let (drivers, attributes) = (OnceCell::new(), OnceCell::new());
+        let rule = |path: &str| {
+            if attributes.get().is_none() {
+                let _ = attributes.set(working_attributes(git, location, &config)?);
             }
+            let found = attributes.get().or_decline("the attributes were not read")?;
+            let resolved = found.resolve(path, &crate::native_patch::attributes::NoIndex)?;
+            drivers_once(&drivers, &config)?.rule(&resolved.get("diff"))
         };
-        let paired = pair_renames(&from, &to, 500, &mut read);
-        if let Some(message) = missing {
+        let blobs = RepositoryBlobs::new(repo, &rule, &|| false);
+        let paired = pair_renames(&from, &to, 500, &blobs);
+        // (a blob that cannot be read is named)
+        if let Some(message) = blobs.unreadable.into_inner() {
             return Err(message);
         }
         let Ok(pairs) = paired else { return declined };
@@ -2981,9 +3617,7 @@ pub(crate) fn try_resolve_commit(git: &Git, location: &RepositoryLocation, name:
     // A handle on the checkout (not the common folder): `HEAD` is the worktree's own.
     let lease = git.engine().open(git, location.command_directory(), location)?;
     let repo = lease.repository();
-    if location.common_directory.join("info").join("grafts").exists()
-        || repo.references_glob("refs/replace/*").map(|mut r| r.next().is_some()).unwrap_or(true)
-    {
+    if location.common_directory.join("info").join("grafts").exists() || crate::ref_store::replaces_an_object(repo) {
         return None;
     }
     match repo.revparse_single(&format!("{name}^{{commit}}")) {
@@ -3002,8 +3636,7 @@ pub(crate) fn reader_at<'a>(git: &'a Git, directory: &Path) -> Option<(Lease<'a>
 
 /// The commits of `include` that `exclude` does not contain, newest first, at most `limit`.
 pub(crate) fn range_walk(repo: &Repository, include: Oid, exclude: RangeExclude, limit: usize) -> Option<Vec<Oid>> {
-    let set = range_set(repo, include, &exclude)?;
-    walk_order(repo, include, Some(&set), 0, limit, None)
+    Some(read_range(repo, include, &exclude, limit, &Cancel::default())?.ok()?.ids)
 }
 
 /// `git rev-list --count HEAD --not --branches --tags --remotes`: None when HEAD names no commit.
@@ -3156,5 +3789,197 @@ mod format_tests {
         ] {
             assert_eq!(git_subject(message), subject, "{message:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod hashing_tests {
+    use super::*;
+
+    #[test]
+    fn as_many_threads_hash_as_the_time_left_is_worth() {
+        let threads = |left: f64, processors| threads_to_hash(1.0, Duration::from_millis(2), left, processors);
+        assert_eq!(threads(1.0, 8), 1, "2 ms are left");
+        assert_eq!(threads(3.0, 8), 2);
+        assert_eq!(threads(9.0, 8), 6);
+        assert_eq!(threads(1e30, 64), 8, "never more than eight");
+        assert_eq!((threads(1e30, 2), threads(1e30, 1)), (2, 1), "nor more than there are processors");
+        assert_eq!(threads_to_hash(0.0, Duration::from_millis(2), 1.0, 8), 1, "nothing is known");
+        // the same files on a slow disk
+        assert_eq!(threads_to_hash(1.0, Duration::from_millis(50), 1.0, 8), 8);
+    }
+
+    fn compared(path: String, content: &[u8]) -> Compared {
+        use crate::native_patch::convert::Plan;
+        let id = Format::Sha1.hash(git2::ObjectType::Blob, content).unwrap();
+        Compared { path, id, plan: Plan::UNTOUCHED, size: content.len() as u64, seen: None }
+    }
+
+    /// Each file has the id of its content, in its own place, whoever hashed it; one that is gone is an error, not a gap.
+    #[test]
+    fn one_thread_and_eight_give_the_same_ids() {
+        let root = std::env::temp_dir().join(format!("sgd-hashing-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut files = Vec::new();
+        for n in 0..400 {
+            let content = format!("{n}\n").repeat(n * 7 % 900);
+            files.push(compared(format!("f{n}"), content.as_bytes()));
+            if n % 50 != 49 {
+                std::fs::write(root.join(format!("f{n}")), content).unwrap();
+            }
+        }
+        for (alone, threads) in [(ALONE, 1), (Duration::ZERO, 1), (Duration::ZERO, 8), (Duration::MAX, 8)] {
+            let found =
+                hashes_by(&root, &Err("nothing is converted".into()), &files, &|| false, alone, &|_, _, _| threads);
+            assert_eq!(found.len(), files.len());
+            for (n, (file, found)) in files.iter().zip(found).enumerate() {
+                let found = found.unwrap_or_else(|| panic!("{threads} threads: {n} is missing"));
+                assert_eq!(found.ok(), (n % 50 != 49).then_some(file.id), "{threads} threads: {n}");
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Cancel ends all threads after the file each has in hand. (Each of these files takes a while.)
+    #[test]
+    fn a_stop_ends_every_thread_that_hashes() {
+        let root = std::env::temp_dir().join(format!("sgd-hashing-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let files: Vec<Compared> = (0..64).map(|n| compared(format!("f{n}"), b"")).collect();
+        for file in &files {
+            std::fs::File::create(root.join(&file.path)).unwrap().set_len(8 * 1024 * 1024).unwrap();
+        }
+        for (threads, before, at_most) in [(1, 0, 0), (1, 2, 2), (8, 0, 32), (8, 1, 40)] {
+            let asked = std::cell::Cell::new(0);
+            let stop = || {
+                asked.set(asked.get() + 1);
+                asked.get() > before
+            };
+            let converter = Err("nothing is converted".into());
+            let found = hashes_by(&root, &converter, &files, &stop, Duration::ZERO, &|_, _, _| threads);
+            let hashed = found.iter().flatten().count();
+            assert!(hashed <= at_most, "{threads} threads hashed {hashed} files after the stop");
+            assert_eq!(asked.get(), before + 1, "nothing goes on after the stop");
+        }
+        let never = |_: &[Compared], _: Duration, _: &[Compared]| panic!("a thread is started after the stop");
+        let found = hashes_by(&root, &Err(String::new()), &files, &|| true, ALONE, &never);
+        assert!(found.iter().all(Option::is_none));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    fn lease_of<'a>(pool: &'a Pool, folder: &Path) -> Lease<'a> {
+        let taken = Instant::now();
+        let repository = Repository::open(folder).unwrap();
+        let objects = object_folders(repository.commondir());
+        let handle = Handle { repository, stamp: String::new(), last_use: Instant::now(), objects };
+        Lease { pool, key: folder.to_string_lossy().into_owned(), handle: Some(handle), taken }
+    }
+
+    /// The handles of a repository, of its linked worktree and of one that borrows its objects are closed when its packs
+    /// change; one in use when it is given back, and a later one stays. Another repository's stays.
+    #[test]
+    fn the_handles_on_an_object_folder_are_released_together() {
+        let root = std::env::temp_dir().join(format!("sgd-released-handles-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (main, linked, borrower, other) =
+            (root.join("main"), root.join("linked"), root.join("borrower"), root.join("other"));
+        let repo = Repository::init(&main).unwrap();
+        let who = git2::Signature::new("A", "a@example.com", &git2::Time::new(1_600_000_000, 0)).unwrap();
+        let tree = repo.find_tree(repo.treebuilder(None).unwrap().write().unwrap()).unwrap();
+        repo.commit(Some("HEAD"), &who, &who, "one", &tree, &[]).unwrap();
+        repo.worktree("linked", &linked, None).unwrap();
+        for folder in [&borrower, &other] {
+            Repository::init(folder).unwrap();
+        }
+        let objects = main.join(".git").join("objects");
+        std::fs::write(borrower.join(".git/objects/info/alternates"), format!("{}\n", objects.display())).unwrap();
+        let pool = Pool::new(Duration::from_secs(3600));
+        let idle = || {
+            let state = pool.kept.state.lock().unwrap();
+            let mut names: Vec<String> = state
+                .handles
+                .iter()
+                .flat_map(|(key, handles)| handles.iter().map(|_| key.rsplit(['/', '\\']).next().unwrap().to_string()))
+                .collect();
+            names.sort();
+            names
+        };
+        for folder in [&main, &linked, &borrower, &other] {
+            drop(lease_of(&pool, folder));
+        }
+        assert_eq!(idle(), ["borrower", "linked", "main", "other"]);
+        let in_use = [lease_of(&pool, &linked), lease_of(&pool, &borrower), lease_of(&pool, &other)];
+        pool.release_objects(&objects);
+        assert_eq!(idle(), ["other"]);
+        drop(in_use);
+        assert_eq!(idle(), ["other", "other"], "a handle that was in use then is closed when it is given back");
+        drop(lease_of(&pool, &main));
+        assert_eq!(idle(), ["main", "other", "other"], "a later one stays");
+        drop(pool);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A handle nobody uses is closed by itself, with the pack it has mapped; one in use stays; the thread ends when no handle is
+    /// left, and with the engine.
+    #[test]
+    fn an_idle_handle_closes_without_another_call() {
+        let folder = std::env::temp_dir().join(format!("sgd-idle-handles-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = std::fs::canonicalize(&folder).unwrap();
+        let id = {
+            let repo = Repository::init(&folder).unwrap();
+            let who = git2::Signature::new("A", "a@example.com", &git2::Time::new(1_600_000_000, 0)).unwrap();
+            let tree = repo.find_tree(repo.treebuilder(None).unwrap().write().unwrap()).unwrap();
+            let id = repo.commit(Some("HEAD"), &who, &who, "packed", &tree, &[]).unwrap();
+            let mut pack = repo.packbuilder().unwrap();
+            pack.insert_commit(id).unwrap();
+            pack.write(&repo.path().join("objects").join("pack"), 0).unwrap();
+            let name = id.to_string();
+            std::fs::remove_file(repo.path().join("objects").join(&name[..2]).join(&name[2..])).unwrap();
+            id
+        };
+        // (only Linux tells what is mapped)
+        let mapped = || {
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+            maps.lines().any(|line| line.contains(folder.to_str().unwrap()) && line.contains("/objects/pack/"))
+        };
+        // (not `Native::open`: it takes libgit2's search paths, and the other tests of this program could not have theirs)
+        let lease = lease_of;
+        let pool = Pool::new(Duration::from_millis(400));
+        let kept = pool.kept.clone();
+        let handles = || kept.state.lock().unwrap().handles.values().flatten().count();
+        let until = |done: &dyn Fn() -> bool| {
+            let begun = Instant::now();
+            while !done() {
+                assert!(begun.elapsed() < Duration::from_secs(60), "it did not happen");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        for _ in 0..2 {
+            let lease = lease(&pool, &folder);
+            assert_eq!(lease.repository().find_commit(id).unwrap().message(), Ok("packed"));
+            assert!(!kept.state.lock().unwrap().sweeping, "no thread while no handle is idle");
+            std::thread::sleep(Duration::from_millis(900));
+            assert!(mapped() || cfg!(not(target_os = "linux")), "a handle in use stays open");
+            drop(lease);
+            until(&|| handles() == 0 && !mapped());
+            until(&|| !kept.state.lock().unwrap().sweeping);
+        }
+        // the engine's end (its pool's) closes a handle at once, and the thread does not wait for its age
+        let pool = Pool::new(Duration::from_secs(3600));
+        let kept = Arc::downgrade(&pool.kept);
+        let lease = lease(&pool, &folder);
+        lease.repository().find_commit(id).unwrap();
+        drop(lease);
+        assert!(mapped() || cfg!(not(target_os = "linux")));
+        drop(pool);
+        assert!(!mapped());
+        until(&|| kept.strong_count() == 0);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

@@ -4,10 +4,17 @@ use super::support::*;
 use git2::Repository;
 use sgd_core::native_write::merge_compute::{Algorithm, compute};
 use sgd_core::native_write::merge_state::{
-    Labels, MergeStop, Style, cherry_pick_message, conflicts_hint, merge_message, refuse_unreproduced_settings,
-    render_conflict, write_merge_stop,
+    Labels, MergeStop, Style, cherry_pick_message, conflicts_hint, merge_message, refuse_conflict_settings,
+    refuse_message_settings, refuse_settings_of_every_merge, render_conflict, write_merge_stop,
 };
 use std::path::Path;
+
+/// What a merge that conflicts asks for, one after the other.
+fn refuse_settings(repo: &Repository) -> anyhow::Result<()> {
+    refuse_settings_of_every_merge(repo, "merge", Some("main"))?;
+    refuse_message_settings(repo, "merge")?;
+    refuse_conflict_settings(repo, "merge")
+}
 
 fn setup(sb: &Sandbox, name: &str, base: &str, ours: &str, theirs: &str) -> std::path::PathBuf {
     let d = sb.path(name);
@@ -106,7 +113,7 @@ fn the_files_of_a_stopped_merge_match_git() {
     let theirs = repo.refname_to_id("refs/heads/feature").unwrap();
     let computed = compute(&repo, ours, theirs).unwrap().unwrap();
     let paths: Vec<String> = computed.conflicts.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect();
-    refuse_unreproduced_settings(&repo, "merge", Some("main")).unwrap();
+    refuse_settings(&repo).unwrap();
     let message = conflicts_hint(&merge_message("feature", Some("main")), &paths, b'#');
     write_merge_stop(&repo, &MergeStop { head: ours, merge_heads: vec![theirs], message, auto_merge: None }).unwrap();
     for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "ORIG_HEAD"] {
@@ -141,7 +148,8 @@ fn conflict_markers_and_labels_match_git() {
         let ours_id = repo.refname_to_id("refs/heads/main").unwrap();
         let _ = ours_id;
         let base_commit = git_ok(&d, &["merge-base", "main", "feature"]).trim().to_string();
-        let labels = Labels::for_merge("refs/heads/feature", git2::Oid::from_str(&base_commit).ok(), false, 7);
+        let base_id = repo.revparse_single(&base_commit).unwrap().id();
+        let labels = Labels::for_merge("refs/heads/feature", Some(base_id), false, 7);
         let style = sgd_core::native_write::merge_state::conflict_style(&repo);
         let rendered = render_conflict(
             &repo,
@@ -263,30 +271,28 @@ fn settings_that_change_the_texts_are_refused_by_name() {
     let sb = Sandbox::new("t5d_settings");
     let d = setup(&sb, "r", "a\nb\nc\n", "a\nM\nc\n", "a\nX\nc\n");
     let repo = Repository::open(&d).unwrap();
-    refuse_unreproduced_settings(&repo, "merge", Some("main")).expect("the defaults are accepted");
+    refuse_settings(&repo).expect("the defaults are accepted");
     for (key, value, named) in [
         ("rerere.enabled", "true", "rerere"),
-        ("merge.log", "20", "merge.log"),
         ("merge.suppressDest", "x*", "suppressDest"),
         ("merge.branchDesc", "true", "branchDesc"),
-        ("merge.autostash", "true", "autostash"),
         ("merge.verifySignatures", "true", "verifySignatures"),
-        ("commit.gpgsign", "true", "gpgSign"),
+        ("commit.gpgsign", "perhaps", "gpgSign"),
         ("branch.main.mergeoptions", "--no-ff", "mergeOptions"),
         ("merge.conflictStyle", "weird", "conflictStyle"),
     ] {
         git_ok(&d, &["config", key, value]);
         let repo = Repository::open(&d).unwrap();
-        let error = refuse_unreproduced_settings(&repo, "merge", Some("main")).unwrap_err();
+        let error = refuse_settings(&repo).unwrap_err();
         assert!(error.to_string().to_lowercase().contains(&named.to_lowercase()), "{key}: {error}");
         git_ok(&d, &["config", "--unset", key]);
     }
     // rerere false is fine, an rr-cache folder with no setting is not
     git_ok(&d, &["config", "rerere.enabled", "false"]);
-    refuse_unreproduced_settings(&Repository::open(&d).unwrap(), "merge", Some("main")).unwrap();
+    refuse_settings(&Repository::open(&d).unwrap()).unwrap();
     git_ok(&d, &["config", "--unset", "rerere.enabled"]);
     std::fs::create_dir_all(git_dir(&d).join("rr-cache")).unwrap();
-    let error = refuse_unreproduced_settings(&Repository::open(&d).unwrap(), "merge", Some("main")).unwrap_err();
+    let error = refuse_settings(&Repository::open(&d).unwrap()).unwrap_err();
     assert!(error.to_string().contains("rerere"), "{error}");
 }
 

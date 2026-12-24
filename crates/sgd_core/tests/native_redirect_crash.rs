@@ -3,13 +3,13 @@
 //! there. The third recheck (new finding 1) reproduced it for clone, fetch, push and Test connection, over http and
 //! https. The operations run in a child process of this test binary, so that a crash fails the test instead of ending
 //! the binary. Same rules as `native_g2.rs`: gated by `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`.
-#![cfg(any(windows, target_os = "linux"))]
+#![cfg(any(windows, target_os = "linux", target_os = "macos"))]
 
 #[path = "native_transport/harness.rs"]
 mod harness;
 
 use harness::{Scratch, init, run_git, serial};
-use sgd_core::{Cancel, Git};
+use sgd_core::Cancel;
 
 const CHILD: &str = "SGD_REDIRECT_CRASH_CHILD";
 
@@ -61,7 +61,7 @@ fn the_operations_behind_a_redirect_with_no_query() {
         ],
     );
     init();
-    let git = Git::native(harness::engine_variables());
+    let git = harness::git(harness::engine_variables());
     git.set_credential_store(std::sync::Arc::new(NoSignIns));
     git.trust_certificate("localhost", secure.port, &std::fs::read(&der).unwrap());
     for (name, address) in [
@@ -109,7 +109,7 @@ fn a_redirect_to_another_tail_is_refused_before_another_request_is_sent() {
     gated!();
     let scratch = Scratch::new("redirect_tail");
     init();
-    let git = Git::native(harness::engine_variables());
+    let git = harness::git(harness::engine_variables());
     git.set_credential_store(std::sync::Arc::new(NoSignIns));
     for (name, target) in [
         ("no query", "/a.git/info/refs".to_string()),

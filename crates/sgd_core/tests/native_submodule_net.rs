@@ -1,7 +1,7 @@
 //! A submodule that is not in the working folder yet, cloned over HTTP by the engine (T7b): the sign-in question, a saved
 //! sign-in, Cancel, the time limits, a folder that is not empty, and what a failed call leaves. Same rules as `native_g2.rs`:
 //! gated by `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`, no process started by the engine, a fake credential store.
-#![cfg(any(windows, target_os = "linux"))]
+#![cfg(any(windows, target_os = "linux", target_os = "macos"))]
 
 #[path = "native_transport/harness.rs"]
 mod harness;
@@ -50,7 +50,7 @@ impl CredentialStore for Store {
 
 fn engine() -> Git {
     init();
-    Git::native(harness::engine_variables())
+    harness::git(harness::engine_variables())
 }
 
 fn no_launch<T>(body: impl FnOnce() -> T) -> T {

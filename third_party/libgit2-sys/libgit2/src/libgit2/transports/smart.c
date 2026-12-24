@@ -12,10 +12,12 @@
 #include "refs.h"
 #include "refspec.h"
 #include "proxy.h"
+#include "streams/socket.h"
 
 int git_smart__recv(transport_smart *t)
 {
 	size_t bytes_read;
+	bool may_be_silent;
 	int ret;
 
 	GIT_ASSERT_ARG(t);
@@ -26,10 +28,23 @@ int git_smart__recv(transport_smart *t)
 		return -1;
 	}
 
+	/*
+	 * Simple Git Desktop: a server that works may be silent before it says
+	 * the next thing, but not in the middle of one (what is left in the
+	 * buffer is a part of a packet).
+	 */
+	may_be_silent = t->server_works && t->buffer.len == 0;
+
+	if (may_be_silent)
+		git_server_wait__tell(GIT_SERVER_WAIT_WORKS);
+
 	ret = t->current_stream->read(t->current_stream,
 		git_staticstr_offset(&t->buffer),
 		git_staticstr_remain(&t->buffer),
 		&bytes_read);
+
+	if (may_be_silent)
+		git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
 
 	if (ret < 0)
 		return ret;
@@ -140,6 +155,9 @@ static int git_smart__connect(
 	git_pkt_ref *first;
 	git_vector symrefs;
 	git_smart_service_t service;
+
+	/* Simple Git Desktop: README.md, patch 32 */
+	t->server_works = false;
 
 	if (git_smart__reset_stream(t, true) < 0)
 		return -1;

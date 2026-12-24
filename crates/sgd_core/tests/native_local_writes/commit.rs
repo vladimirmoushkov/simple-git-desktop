@@ -269,7 +269,7 @@ fn unmerged_files_are_refused_like_git() {
 #[test]
 fn unsupported_settings_are_refused_naming_the_setting_and_nothing_changes() {
     let cases: [(&str, &str, &str); 4] = [
-        ("commit.gpgSign", "true", "commit.gpgSign"),
+        ("commit.gpgSign", "perhaps", "commit.gpgSign"),
         ("i18n.commitEncoding", "ISO-8859-1", "i18n.commitEncoding"),
         ("commit.cleanup", "scissors", "commit.cleanup"),
         ("user.signingKey", "", ""),
@@ -393,6 +393,62 @@ fn nothing_staged_lists_what_git_lists() {
     check("a modified file only");
     pair.both(|d| std::fs::remove_file(d.join("tracked.txt")).unwrap());
     check("a deleted file");
+}
+
+/// White space, comments and the scissors line, in every mode: the commit and `COMMIT_EDITMSG` are Git's. A vertical tab
+/// or a form feed is no white space here, the comment text can have several bytes, and a scissors line cuts nothing off
+/// a message that is not edited.
+#[test]
+fn the_message_is_recorded_as_git_records_it() {
+    let messages = [
+        "one\n\u{b}\ntwo\u{c}\n\n\n\u{c}\nthree \t\r\n",
+        "after\n\n\u{b}\n \u{c} \n",
+        "subject\n\n# hash\n\n; semicolon\n\n\u{a7} paragraph\n // indented\n\n// slashes\n/ one\nend",
+        "subject\n# ------------------------ >8 ------------------------\nbelow\n",
+        "subject\n\u{a7} ------------------------ >8 ------------------------\nbelow\n",
+    ];
+    for (c, comment) in ["", "\u{a7}", "//", "x y", ";"].iter().enumerate() {
+        for cleanup in ["default", "whitespace", "strip", "verbatim"] {
+            let sb = Sandbox::new(&format!("commit_recorded_{cleanup}_{c}"));
+            let pair = Pair::new(&sb);
+            pair.both(|d| {
+                git_ok(d, &["config", "commit.cleanup", cleanup]);
+                if !comment.is_empty() {
+                    git_ok(d, &["config", "core.commentString", comment]);
+                }
+            });
+            for (i, message) in messages.iter().enumerate() {
+                let what = format!("{cleanup}, comment {comment:?}, message {i}");
+                stage_both(&pair, "m.txt", &format!("{i}\n"));
+                assert_commit_equal(&what, &pair, message, T0 + 500 + i as i64);
+                let left = |d: &std::path::Path| read(&git_dir(d), "COMMIT_EDITMSG");
+                assert_eq!(left(&pair.native), left(&pair.git), "{what}: the file Git leaves");
+            }
+        }
+    }
+}
+
+/// With `strip` a message of comments only is empty, whatever the comment text is; one of a form feed only is judged as
+/// Git judges it.
+#[test]
+fn a_message_with_nothing_left_is_refused_where_git_refuses_it() {
+    for (i, (comment, message)) in
+        [("//", "// only\n//\n"), ("\u{a7}", "\u{a7} only\n"), ("//", "\u{c}\n"), ("//", "\u{b}\n \n")]
+            .iter()
+            .enumerate()
+    {
+        let sb = Sandbox::new(&format!("commit_nothing_left_{i}"));
+        let pair = Pair::new(&sb);
+        pair.both(|d| {
+            git_ok(d, &["config", "commit.cleanup", "strip"]);
+            git_ok(d, &["config", "core.commentString", comment]);
+        });
+        stage_both(&pair, "m.txt", "m\n");
+        let (oracle, native) = commit_pair(&pair, message, T0 + 520);
+        assert_eq!(oracle.ok(), native.is_ok(), "{message:?}: git {}, native {native:?}", oracle.text());
+        // (the commit; the reflog has a subject that begins with a form feed without it, unlike Git's)
+        assert_eq!(head_id(&pair.git), head_id(&pair.native), "{message:?}");
+    }
 }
 
 /// Git writes the message to `COMMIT_EDITMSG` after its whitespace cleanup (and before the hooks), not as it was given;

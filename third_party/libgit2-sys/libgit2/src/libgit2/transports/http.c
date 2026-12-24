@@ -24,6 +24,11 @@ bool git_http__expect_continue = false;
 #include "httpclient.h"
 #include "git2/sys/credential.h"
 
+/* Simple Git Desktop: of a push (patch 54) */
+#define PUSH_KEEP     (1024 * 1024)      /* what may be sent again, usually */
+#define PUSH_KEEP_MAX (16 * 1024 * 1024) /* ... and at most */
+#define PUSH_PART     (64 * 1024)        /* between two looks for an answer */
+
 typedef enum {
 	HTTP_STATE_NONE = 0,
 	HTTP_STATE_SENDING_REQUEST,
@@ -46,6 +51,7 @@ typedef struct {
 	http_state state;
 	unsigned replay_count;
 	git_str body; /* Simple Git Desktop: of a POST that can be sent again */
+	size_t keep; /* Simple Git Desktop: how much of a push `body` may hold */
 } http_stream;
 
 typedef struct {
@@ -64,6 +70,9 @@ typedef struct {
 	http_server proxy;
 
 	git_http_client *http_client;
+
+	/* Simple Git Desktop: what the last request was for */
+	const http_service *last_service;
 } http_subtransport;
 
 static const http_service upload_pack_ls_service = {
@@ -268,7 +277,22 @@ static int handle_response(
 
 		return 0;
 	} else if (git_http_response_is_redirect(response)) {
-		git_error_set(GIT_ERROR_HTTP, "unexpected redirect");
+		/*
+		 * Simple Git Desktop: an answer to the request that carries the body is never followed. When it leads to
+		 * another server it is refused by its address, as the first request's redirect is and as WinHTTP's client does.
+		 */
+		git_net_url moved = GIT_NET_URL_INIT;
+
+		error = response->location ? git_net_url_dup(&moved, &transport->server.url) : 0;
+
+		if (!error && response->location)
+			error = git_net_url_apply_redirect(&moved, response->location, true, NULL);
+
+		git_net_url_dispose(&moved);
+
+		if (!error)
+			git_error_set(GIT_ERROR_HTTP, "unexpected redirect");
+
 		return -1;
 	}
 
@@ -407,10 +431,15 @@ static int generate_request(
 		 * Simple Git Desktop: what is pushed is sent once only. A
 		 * connection that was idle may be closed already, which shows
 		 * only after the request is on its way, so it gets a new one
-		 * (unless the sign-in belongs to the connection).
+		 * (unless the sign-in belongs to the connection, or the list
+		 * of references has only just come on it).
 		 */
 		request->new_connection = stream->service->chunked && !needs_probe(stream);
+		request->after_the_list = transport->last_service == &receive_pack_ls_service ||
+		                          transport->last_service == &receive_pack_service;
 	}
+
+	transport->last_service = stream->service;
 
 	return 0;
 }
@@ -587,8 +616,12 @@ again:
 		if ((error = generate_request(&url, &request, stream, len)) < 0 ||
 		    (error = git_http_client_send_request(
 			transport->http_client, &request)) < 0) {
-			/* Simple Git Desktop: once more, on a new connection */
-			if (git_http_client_was_closed(transport->http_client)) {
+			/*
+			 * Simple Git Desktop: once more, on a new connection
+			 * (never what is pushed)
+			 */
+			if (!stream->service->chunked &&
+			    git_http_client_was_closed(transport->http_client)) {
 				git_error_clear();
 				continue;
 			}
@@ -696,6 +729,284 @@ done:
 	return error;
 }
 
+/*
+ * Simple Git Desktop: what is pushed (README.md, patch 54). A server can be
+ * open for reading and ask for a sign-in only here. So a push is collected up
+ * to `keep` bytes; when that is all of it, it goes as one request, and the
+ * same bytes go again when the answer asks for a sign-in. For a larger one a
+ * request of 4 bytes settles the sign-in first, and the push goes out once.
+ */
+
+/* A question for a sign-in is answered (`again`); the rest is the result. */
+static int push_answer(
+	bool *again,
+	http_stream *stream,
+	git_http_response *response)
+{
+	bool complete;
+	int error = 0;
+
+	*again = true;
+
+	if (response->status == GIT_HTTP_STATUS_UNAUTHORIZED ||
+	    response->status == GIT_HTTP_STATUS_PROXY_AUTHENTICATION_REQUIRED) {
+		/* Whoever asks has taken nothing. */
+		git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
+
+		if (response->resend_credentials)
+			return 0;
+
+		if (response->status == GIT_HTTP_STATUS_UNAUTHORIZED)
+			error = handle_remote_auth(stream, response);
+		else
+			error = handle_proxy_auth(stream, response);
+
+		return error;
+	}
+
+	*again = false;
+
+	return handle_response(&complete, stream, response, false);
+}
+
+static int push_too_many(void)
+{
+	git_error_set(GIT_ERROR_HTTP, "too many redirects or authentication replays");
+	return GIT_ERROR; /* not GIT_EAUTH, because the exact cause is unclear */
+}
+
+/* The small request. It changes nothing, so it may go more than once. */
+static int push_ask(http_stream *stream)
+{
+	http_subtransport *transport = OWNING_SUBTRANSPORT(stream);
+	git_http_client *client = transport->http_client;
+	git_net_url url = GIT_NET_URL_INIT;
+	git_http_request request = {0};
+	git_http_response response = {0};
+	bool again = true;
+	int error = 0, tries;
+
+	git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
+
+	for (tries = 0; again && tries < GIT_HTTP_REPLAY_MAX; tries++) {
+		git_net_url_dispose(&url);
+		git_http_response_dispose(&response);
+
+		if ((error = generate_request(&url, &request, stream, 4)) < 0)
+			goto done;
+
+		request.chunked = 0;
+		request.content_length = 4;
+
+		if ((error = git_http_client_send_request(client, &request)) < 0 ||
+		    (error = git_http_client_send_body(client, "0000", 4)) < 0 ||
+		    (error = git_http_client_read_response(&response, client)) < 0) {
+			/* once more, on a new connection */
+			if (git_http_client_was_closed(client)) {
+				git_error_clear();
+				continue;
+			}
+
+			goto done;
+		}
+
+		/* The answer is read to its end, or its connection given up. */
+		if ((error = git_http_client_skip_body(client)) < 0) {
+			if (error == GIT_EUSER)
+				goto done;
+
+			git_error_clear();
+			git_http_client_drop_connection(client);
+			error = 0;
+		}
+
+		if (response.status == GIT_HTTP_STATUS_OK)
+			goto done;
+
+		if ((error = push_answer(&again, stream, &response)) < 0)
+			goto done;
+	}
+
+	error = push_too_many();
+
+done:
+	git_http_response_dispose(&response);
+	git_net_url_dispose(&url);
+	return error;
+}
+
+/* Sends a part, until an answer comes that ends the sending. */
+static int push_part(
+	bool *answered,
+	http_stream *stream,
+	const char *buffer,
+	size_t len)
+{
+	git_http_client *client = OWNING_SUBTRANSPORT(stream)->http_client;
+	int error;
+
+	*answered = false;
+
+	while (len) {
+		size_t part = min(len, PUSH_PART);
+
+		if ((*answered = git_http_client_was_answered(client, false)))
+			return 0;
+
+		if ((error = git_http_client_send_body(client, buffer, part)) < 0) {
+			/* why the server closed the connection may be there to read */
+			if (error == GIT_EUSER ||
+			    !(*answered = git_http_client_was_answered(client, true)))
+				return error;
+
+			git_error_clear();
+			return 0;
+		}
+
+		buffer += part;
+		len -= part;
+	}
+
+	return 0;
+}
+
+/*
+ * The request with the push, and what was collected of it: the `whole`, whose
+ * answer is read too, or the beginning. As long as `body` has everything that
+ * went out, it can go again when a sign-in is asked for.
+ */
+static int push_start(http_stream *stream, bool whole)
+{
+	http_subtransport *transport = OWNING_SUBTRANSPORT(stream);
+	git_http_client *client = transport->http_client;
+	git_net_url url = GIT_NET_URL_INIT;
+	git_http_request request = {0};
+	git_http_response response = {0};
+	bool again = true, answered;
+	int error = 0, tries;
+
+	for (tries = 0; again && tries < GIT_HTTP_REPLAY_MAX; tries++) {
+		git_net_url_dispose(&url);
+		git_http_response_dispose(&response);
+		git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
+
+		if ((error = generate_request(&url, &request, stream, stream->body.size)) < 0)
+			goto done;
+
+		request.chunked = !whole;
+		request.content_length = whole ? stream->body.size : 0;
+		request.is_push = 1;
+
+		if ((error = git_http_client_send_request(client, &request)) < 0)
+			goto done;
+
+		/* (the proxy may have a question before there is a tunnel) */
+		answered = git_http_client_has_response(client);
+
+		if (!answered) {
+			stream->state = HTTP_STATE_SENDING_REQUEST;
+
+			if ((error = push_part(&answered, stream, stream->body.ptr, stream->body.size)) < 0 ||
+			    (!whole && !answered))
+				goto done;
+		}
+
+		if ((error = git_http_client_read_response(&response, client)) < 0 ||
+		    (error = push_answer(&again, stream, &response)) < 0 ||
+		    !again)
+			goto done;
+
+		/*
+		 * A server that refuses a push may close the connection without
+		 * a word, and this must not be sent into that: a new one.
+		 */
+		git_http_client_drop_connection(client);
+		stream->state = HTTP_STATE_NONE;
+	}
+
+	error = push_too_many();
+
+done:
+	git_http_response_dispose(&response);
+	git_net_url_dispose(&url);
+	return error;
+}
+
+/* The answer to a request that can't go again. */
+static int push_end(http_stream *stream)
+{
+	git_http_client *client = OWNING_SUBTRANSPORT(stream)->http_client;
+	git_http_response response = {0};
+	bool complete;
+	int error;
+
+	if ((error = git_http_client_read_response(&response, client)) == 0)
+		error = handle_response(&complete, stream, &response, false);
+
+	git_http_response_dispose(&response);
+	return error;
+}
+
+static int push_stream_write(
+	git_smart_subtransport_stream *s,
+	const char *buffer,
+	size_t len)
+{
+	http_stream *stream = GIT_CONTAINER_OF(s, http_stream, parent);
+	bool answered;
+	int error;
+
+	if (stream->state == HTTP_STATE_NONE) {
+		if (len <= stream->keep && stream->body.size <= stream->keep - len)
+			return git_str_put(&stream->body, buffer, len);
+
+		if ((error = push_ask(stream)) < 0 ||
+		    (error = push_start(stream, false)) < 0)
+			return error;
+
+		git_str_dispose(&stream->body);
+	}
+
+	/* The server is done with it already: its report says how. */
+	if (stream->state == HTTP_STATE_RECEIVING_RESPONSE)
+		return 0;
+
+	if ((error = push_part(&answered, stream, buffer, len)) < 0)
+		return error;
+
+	return answered ? push_end(stream) : 0;
+}
+
+static int push_stream_read(
+	git_smart_subtransport_stream *s,
+	char *buffer,
+	size_t buffer_size,
+	size_t *out_len)
+{
+	http_stream *stream = GIT_CONTAINER_OF(s, http_stream, parent);
+	git_http_client *client = OWNING_SUBTRANSPORT(stream)->http_client;
+	int error = 0;
+
+	*out_len = 0;
+
+	if (stream->state == HTTP_STATE_NONE) {
+		if ((needs_probe(stream) && (error = push_ask(stream)) < 0) ||
+		    (error = push_start(stream, true)) < 0)
+			return error;
+	} else if (stream->state == HTTP_STATE_SENDING_REQUEST) {
+		git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
+
+		if ((error = push_end(stream)) < 0)
+			return error;
+	}
+
+	if ((error = git_http_client_read_body(client, buffer, buffer_size)) < 0)
+		return error;
+
+	*out_len = error;
+	return 0;
+}
+
 static void http_stream_free(git_smart_subtransport_stream *stream)
 {
 	http_stream *s = GIT_CONTAINER_OF(stream, http_stream, parent);
@@ -773,6 +1084,11 @@ static int http_action(
 
 	if (service->method == GIT_HTTP_METHOD_GET) {
 		stream->parent.read = http_stream_read;
+	} else if (service == &receive_pack_service) {
+		stream->parent.write = push_stream_write;
+		stream->parent.read = push_stream_read;
+		stream->keep = min(max(git_server_wait__ask(GIT_SERVER_WAIT_PUSH_KEEP, PUSH_KEEP), 0), PUSH_KEEP_MAX);
+		git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
 	} else {
 		stream->parent.write = http_stream_write;
 		stream->parent.read = http_stream_read_response;

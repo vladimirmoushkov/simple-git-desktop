@@ -294,6 +294,9 @@ mod system {
     }
 }
 
+/// A question of the ssh program: host and port of the connection, and its words.
+type SshAsked = (String, u16, String);
+
 /// The part of the per-instance state the engine reads (see `lib.rs`: `Inner::network`).
 #[derive(Default)]
 pub(crate) struct NetworkSettings {
@@ -307,12 +310,28 @@ pub(crate) struct NetworkSettings {
     /// the operation went on after it. Only such a sign-in is saved when the person asked to keep it.
     sent: Mutex<Vec<(String, StoredCredential, bool)>>,
     passphrases: Mutex<HashMap<PathBuf, String>>,
+    /// Those for signing, only while an operation holds its [`SigningPassphrases`].
+    signing: Mutex<HashMap<PathBuf, String>>,
+    /// How many hold them.
+    signing_holders: Mutex<usize>,
+    /// Answers to the ssh program's other questions: the server of the address, its port and the question as it was asked;
+    /// the answer and whether it is for one use.
+    ssh_answers: Mutex<HashMap<SshAsked, (String, bool)>>,
+    /// Host keys the person approved for the ssh program: host, port, key type, fingerprint, as ssh names them.
+    ssh_hosts: Mutex<BTreeSet<(String, u16, String, String)>>,
+    /// The program that answers ssh's questions: the app itself.
+    askpass_helper: Mutex<Option<PathBuf>>,
+    pub(crate) askpass_proof: crate::ssh_askpass::Proof,
+    /// Asks the person what a signing program wants to know.
+    signing_question: Mutex<Option<SigningQuestion>>,
     /// The server certificates the person decided to trust, each for one host and port only.
     trusted_certificates: Mutex<Vec<(String, u16, Vec<u8>)>>,
     /// The same decision restored from the settings of an earlier run: host, port and the certificate's fingerprint.
     trusted_fingerprints: Mutex<Vec<(String, u16, String)>>,
     /// (connect, read) in milliseconds; None is the default of [`DEFAULT_CONNECT_TIMEOUT`] and [`DEFAULT_READ_TIMEOUT`].
     timeouts: Mutex<Option<(u32, u32)>>,
+    /// See [`Git::set_server_work_limit`].
+    work_limit: Mutex<Option<std::time::Duration>>,
 }
 
 impl std::fmt::Debug for NetworkSettings {
@@ -360,6 +379,10 @@ pub fn origin_of(url: &str) -> Option<String> {
 
 /// The scheme-and-host part of an address, in Git Credential Manager's form, and the user name the address carries.
 pub(crate) fn service_of(url: &str) -> Option<(String, Option<String>)> {
+    // (no connection is made with such an address: `one_server::check`; no sign-in belongs to it either)
+    if !crate::one_server::names_one_server(url) {
+        return None;
+    }
     let parsed = crate::transport::Url::parse(url)?;
     if !matches!(parsed.scheme.as_str(), "http" | "https") {
         return None;
@@ -372,12 +395,76 @@ pub(crate) fn service_of(url: &str) -> Option<(String, Option<String>)> {
     Some((format!("{}://{host}", parsed.scheme), user))
 }
 
+/// Asks the person a question that keeps a commit from being signed: [`crate::NeedsPassphrase`], or a
+/// [`crate::SshQuestion`] (the PIN of a security key). Called on the operation's thread, which waits for it: it returns
+/// true when the answer was given to the `Git` ([`Git::set_signing_passphrase`], [`Git::answer_ssh_question_with`]) and
+/// the signing program is to start again, and false when there is no answer, which ends the operation as cancelled. It
+/// must return when the [`crate::Cancel`], the operation's, is cancelled.
+pub type SigningQuestion = Arc<dyn Fn(anyhow::Error, &crate::Cancel) -> bool + Send + Sync>;
+
+/// Ends what was given to sign with: when the last one is dropped, every passphrase for signing is overwritten and
+/// forgotten. (Continue of a cherry-pick holds one, and the commit it makes first another.)
+pub struct SigningPassphrases(Git);
+
+impl Drop for SigningPassphrases {
+    fn drop(&mut self) {
+        let mut holders = self.0.network().signing_holders.lock().unwrap();
+        *holders -= 1;
+        if *holders > 0 {
+            return;
+        }
+        for (_, passphrase) in self.0.network().signing.lock().unwrap().drain() {
+            passphrase.into_bytes().fill(0);
+        }
+    }
+}
+
 impl NetworkSettings {
     /// Whether the Windows account was approved for the server `url` names (scheme, host and port).
     pub(crate) fn is_approved(&self, url: &str) -> bool {
         service_of(url)
             .and_then(|(service, _)| normalize_origin(&service))
             .is_some_and(|origin| self.approved_hosts.lock().unwrap().contains(&origin))
+    }
+
+    pub(crate) fn signing_passphrase(&self, key: &Path) -> Option<String> {
+        self.signing.lock().unwrap().get(key).cloned()
+    }
+
+    pub(crate) fn signing_question(&self) -> Option<SigningQuestion> {
+        self.signing_question.lock().unwrap().clone()
+    }
+
+    pub(crate) fn askpass_helper(&self) -> Option<PathBuf> {
+        self.askpass_helper.lock().unwrap().clone()
+    }
+
+    pub(crate) fn is_ssh_host_approved(&self, host: &str, port: u16, key_type: &str, fingerprint: &str) -> bool {
+        let asked = (host.to_string(), port, key_type.to_string(), fingerprint.to_string());
+        self.ssh_hosts.lock().unwrap().contains(&asked)
+    }
+
+    pub(crate) fn approve_ssh_host(&self, key: &crate::UnknownHostKey) {
+        let approved = (key.host.clone(), key.port, key.key_type.clone(), key.fingerprint.clone());
+        self.ssh_hosts.lock().unwrap().insert(approved);
+    }
+
+    /// The person's answer to exactly this question; one for a single use is gone with it.
+    pub(crate) fn ssh_answer(&self, question: &crate::SshQuestion) -> Option<String> {
+        let mut all = self.ssh_answers.lock().unwrap();
+        let key = (question.host.clone(), question.port, question.asked.clone());
+        match all.get(&key) {
+            Some((_, true)) => all.remove(&key).map(|(answer, _)| answer),
+            found => found.map(|(answer, _)| answer.clone()),
+        }
+    }
+
+    pub(crate) fn forget_ssh_answer(&self, question: &crate::SshQuestion) {
+        self.forget_ssh_answer_to(&question.host, question.port, &question.asked);
+    }
+
+    pub(crate) fn forget_ssh_answer_to(&self, host: &str, port: u16, asked: &str) {
+        self.ssh_answers.lock().unwrap().remove(&(host.to_string(), port, asked.to_string()));
     }
 
     pub(crate) fn passphrase(&self, key: &Path) -> Option<String> {
@@ -551,7 +638,8 @@ pub enum SaveOutcome {
     NotAccepted,
 }
 
-/// How long a connection may take to be made, and how long a silent server is waited for (per wait, not in total).
+/// How long a connection may take to be made, and how long a silent server is waited for (per wait, not in total; not
+/// while it works, see [`Git::set_server_work_limit`]).
 pub const DEFAULT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 pub const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -562,6 +650,16 @@ impl Git {
     pub fn set_network_timeouts(&self, connect: std::time::Duration, read: std::time::Duration) {
         let millis = |duration: std::time::Duration| duration.as_millis().clamp(1, i32::MAX as u128) as u32;
         *self.network().timeouts.lock().unwrap() = Some((millis(connect), millis(read)));
+    }
+
+    /// Sets how long a server may be silent while it counts the objects of a fetch or checks a pack that was pushed (None,
+    /// the default: as long as it takes, as with Git; see `network_wait`).
+    pub fn set_server_work_limit(&self, limit: Option<std::time::Duration>) {
+        *self.network().work_limit.lock().unwrap() = limit;
+    }
+
+    pub(crate) fn server_work_limit(&self) -> Option<std::time::Duration> {
+        *self.network().work_limit.lock().unwrap()
     }
 
     /// Puts this `Git`'s timeouts in force for the operation that is starting.
@@ -577,6 +675,12 @@ impl Git {
             let _ = git2::opts::set_server_connect_timeout_in_milliseconds(connect as i32);
             let _ = git2::opts::set_server_timeout_in_milliseconds(read as i32);
         }
+    }
+
+    /// How long a server may say nothing.
+    pub(crate) fn network_read_timeout(&self) -> std::time::Duration {
+        let set = *self.network().timeouts.lock().unwrap();
+        set.map_or(DEFAULT_READ_TIMEOUT, |(_, read)| std::time::Duration::from_millis(read.into()))
     }
 
     pub(crate) fn network(&self) -> &NetworkSettings {
@@ -664,6 +768,44 @@ impl Git {
             Some(passphrase) => all.insert(key_path.to_path_buf(), passphrase.to_string()),
             None => all.remove(key_path),
         };
+    }
+
+    /// Gives the passphrase of a key that signs, after [`crate::NeedsPassphrase`] with that purpose; None forgets it. It
+    /// lives until the operation's [`SigningPassphrases`] is dropped.
+    pub fn set_signing_passphrase(&self, key_path: &Path, passphrase: Option<&str>) {
+        let mut all = self.network().signing.lock().unwrap();
+        if let Some(old) = all.remove(key_path) {
+            old.into_bytes().fill(0);
+        }
+        if let Some(passphrase) = passphrase {
+            all.insert(key_path.to_path_buf(), passphrase.to_string());
+        }
+    }
+
+    /// Held by an operation that signs, from before its first run until it has ended, the runs after a question included.
+    pub fn signing_passphrases(&self) -> SigningPassphrases {
+        *self.network().signing_holders.lock().unwrap() += 1;
+        SigningPassphrases(self.clone())
+    }
+
+    /// How the person is asked while a commit is being signed. Without it a signing program is kept from asking through the
+    /// app. (It is kept as long as this `Git`: it must not hold one itself.)
+    pub fn set_signing_question(&self, ask: SigningQuestion) {
+        *self.network().signing_question.lock().unwrap() = Some(ask);
+    }
+
+    /// The program that passes the questions of the person's ssh program on to this process (`SSH_ASKPASS`): one whose
+    /// `main` calls [`crate::answer_ssh_question`] first. Without one, or when it does not start, the ssh program is kept from asking.
+    pub fn set_ssh_question_helper(&self, program: &Path) {
+        *self.network().askpass_helper.lock().unwrap() = Some(program.to_path_buf());
+    }
+
+    /// Answers a question of the person's ssh program, for this `Git` only. A password is kept until the server refuses
+    /// it; any other answer is used once.
+    pub fn answer_ssh_question_with(&self, question: &crate::SshQuestion, answer: &str) {
+        let once = !matches!(question.kind, crate::SshQuestionKind::Password { .. });
+        let key = (question.host.clone(), question.port, question.asked.clone());
+        self.network().ssh_answers.lock().unwrap().insert(key, (answer.to_string(), once));
     }
 
     /// Trusts a server certificate (its DER bytes) that the system does not trust, after the person decided so. The

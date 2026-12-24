@@ -211,3 +211,126 @@ fn a_stash_apply_leaves_converted_files_clean_as_git_does() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A file the action changes, edited in the second the index was written in: the same size, and the time set back to the
+/// entry's. Git reads such a file (its entry is racily clean) and refuses; the edit stays, here as there. `hooked`: the
+/// edit is made in the engine's copy after the proof, before it takes the lock of the index, and has its own time (the look
+/// right before a file is replaced compares size and modification time, not the change time).
+fn racy_edit(what: &str, trust_ctime: bool, whole_seconds: bool, hooked: bool) {
+    let case = format!("{what}, core.trustctime {trust_ctime}, whole seconds {whole_seconds}, hooked {hooked}");
+    let sb = Sandbox::new("integrate_racy_edit");
+    let pair = Pair::empty(&sb);
+    let edit = |d: &Path, time: SystemTime| {
+        std::fs::write(d.join("f"), "mine\n").unwrap();
+        std::fs::File::options().write(true).open(d.join("f")).unwrap().set_modified(time).unwrap();
+    };
+    let seconds = |time: SystemTime| time.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+    pair.both(|d| {
+        git_ok(d, &["config", "core.trustctime", if trust_ctime { "true" } else { "false" }]);
+        write(d, "f", "base\n");
+        write(d, "keep", "keep\n");
+        commit(d, T0, "one");
+        git_ok(d, &["switch", "-q", "-c", "side"]);
+        write(d, "f", "side\n");
+        commit(d, T0 + 60, "side");
+        git_ok(d, &["switch", "-q", "main"]);
+        if what == "stash" {
+            write(d, "f", "side\n");
+            git_dated_ok(d, T0 + 90, &["stash", "push", "-q"]);
+        }
+        if matches!(what, "merge" | "pick") {
+            write(d, "main.txt", "main\n");
+            commit(d, T0 + 120, "main");
+        }
+        // (again when the clock went into another second between the entry and the edit)
+        let mut tries = 0;
+        loop {
+            let start = SystemTime::now();
+            let whole = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds(start));
+            let time = if whole_seconds { whole } else { whole + Duration::from_nanos(123_456_700) };
+            std::fs::remove_file(d.join("f")).unwrap();
+            write(d, "f", "base\n");
+            std::fs::File::options().write(true).open(d.join("f")).unwrap().set_modified(time).unwrap();
+            git_ok(d, &["update-index", "f"]);
+            let index = std::fs::File::options().write(true).open(d.join(".git/index")).unwrap();
+            index.set_modified(whole).unwrap();
+            if !(hooked && d == pair.native) {
+                edit(d, time);
+            }
+            if seconds(SystemTime::now()) == seconds(start) {
+                break;
+            }
+            tries += 1;
+            assert!(tries < 20, "fixture: {case}");
+        }
+    });
+    let time = T0 + 600;
+    let by_git = git_dated_try(
+        &pair.git,
+        time,
+        match what {
+            "merge" | "fast-forward" => &["merge", "-q", "--no-edit", "side"],
+            "pick" => &["cherry-pick", "side"],
+            "stash" => &["stash", "apply", "-q"],
+            _ => &["switch", "-q", "side"],
+        },
+    );
+    assert!(!by_git.ok(), "{case}: Git refuses");
+    assert_eq!(read(&pair.git, "f"), "mine\n", "{case}: and keeps the edit");
+    let git = native_dated(time);
+    let at = git.open(&pair.native).unwrap();
+    let cancel = sgd_core::Cancel::new();
+    if hooked {
+        let d = pair.native.clone();
+        sgd_core::native_write::index_txn::set_before_lock_hook(Some(Box::new(move || {
+            std::fs::write(d.join("f"), "mine\n").unwrap();
+        })));
+    }
+    let ours = match what {
+        "merge" | "fast-forward" => {
+            let head = head_id(&pair.native);
+            sgd_core::native_write::merge_branch(&git, &at, "main", &head, "side", None, &cancel).map(drop)
+        }
+        "pick" => {
+            let side = git_ok(&pair.native, &["rev-parse", "side"]).trim().to_string();
+            git.cherry_pick(&at, &[side], &sgd_core::CherryPickOptions::default(), None, &cancel).map(drop)
+        }
+        "stash" => {
+            let stash = git.stashes(&at).unwrap().remove(0);
+            git.apply_stash(&at, &stash, false, &cancel).map(drop)
+        }
+        _ => git.switch(&at, "side", None, &cancel).map(drop),
+    };
+    sgd_core::native_write::index_txn::set_before_lock_hook(None);
+    assert_eq!(read(&pair.native, "f"), "mine\n", "{case}: the edit stays: {ours:?}");
+    assert_eq!(
+        git_ok(&pair.native, &["diff", "--name-only", "HEAD", "--", "f"]),
+        "f\n",
+        "{case}: and shows as changed"
+    );
+    if !hooked {
+        assert!(ours.is_err(), "{case}: refused");
+        assert_eq!(head_id(&pair.git), head_id(&pair.native), "{case}");
+        let [by_git, ours] =
+            [&pair.git, &pair.native].map(|d| git_ok(d, &["status", "--porcelain", "--untracked-files=all"]));
+        assert_eq!(by_git, ours, "{case}: status");
+    }
+}
+
+#[test]
+fn an_edit_that_no_stat_shows_stops_whatever_would_replace_the_file() {
+    for what in ["merge", "fast-forward", "pick", "stash", "switch"] {
+        for (trust_ctime, whole_seconds) in [(true, true), (true, false), (false, true), (false, false)] {
+            racy_edit(what, trust_ctime, whole_seconds, false);
+        }
+    }
+}
+
+#[test]
+fn an_edit_of_the_same_size_made_after_the_proof_of_a_merge_is_not_written_over() {
+    for what in ["merge", "fast-forward"] {
+        for (trust_ctime, whole_seconds) in [(true, true), (true, false), (false, true), (false, false)] {
+            racy_edit(what, trust_ctime, whole_seconds, true);
+        }
+    }
+}

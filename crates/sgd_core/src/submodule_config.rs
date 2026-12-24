@@ -66,7 +66,7 @@ pub(crate) fn looks_like_command_line_option(value: &str) -> bool {
     value.starts_with('-')
 }
 
-fn is_dir_sep(c: char) -> bool {
+pub(crate) fn is_dir_sep(c: char) -> bool {
     c == '/' || (cfg!(windows) && c == '\\')
 }
 
@@ -116,62 +116,8 @@ pub(crate) fn url_is_local_not_ssh(url: &str) -> bool {
     }
 }
 
-fn is_absolute_path(path: &str) -> bool {
+pub(crate) fn is_absolute_path(path: &str) -> bool {
     path.starts_with('/') || (cfg!(windows) && (path.starts_with('\\') || has_dos_drive_prefix(path)))
-}
-
-fn chop_last_dir(remote: &mut String, is_relative: bool) -> Result<bool> {
-    if let Some(at) = remote.rfind(is_dir_sep) {
-        remote.truncate(at);
-        return Ok(false);
-    }
-    if let Some(at) = remote.rfind(':') {
-        remote.truncate(at);
-        return Ok(true);
-    }
-    if is_relative || remote == "." {
-        return Err(git_error(format!("fatal: cannot strip one component off url '{remote}'"), 128));
-    }
-    *remote = ".".to_string();
-    Ok(false)
-}
-
-/// Git's `relative_url(remote_url, url, up_path)`: `url` (which begins with `./` or `../`) taken relative to the
-/// address of the remote. `up_path` (`../../` for a path two folders deep) is put before a relative result.
-pub(crate) fn relative_url(remote_url: &str, url: &str, up_path: Option<&str>) -> Result<String> {
-    let mut remote = remote_url.to_string();
-    if remote.ends_with(is_dir_sep) {
-        remote.pop();
-    }
-    let is_relative = if !url_is_local_not_ssh(&remote) || is_absolute_path(&remote) {
-        false
-    } else {
-        if !starts_with_dot_slash(&remote) && !starts_with_dot_dot_slash(&remote) {
-            remote = format!("./{remote}");
-        }
-        true
-    };
-    let mut rest = url;
-    let mut colon_separated = false;
-    loop {
-        if starts_with_dot_dot_slash(rest) {
-            rest = &rest[3..];
-            colon_separated |= chop_last_dir(&mut remote, is_relative)?;
-        } else if starts_with_dot_slash(rest) {
-            rest = &rest[2..];
-        } else {
-            break;
-        }
-    }
-    let mut joined = format!("{remote}{}{rest}", if colon_separated { ":" } else { "/" });
-    if rest.ends_with('/') {
-        joined.pop();
-    }
-    let out = if starts_with_dot_slash(&joined) { joined[2..].to_string() } else { joined };
-    match up_path {
-        Some(up) if is_relative => Ok(format!("{up}{out}")),
-        _ => Ok(out),
-    }
 }
 
 /// `../` for every folder of `path` (Git's `get_up_path`).
@@ -287,7 +233,7 @@ impl Modules {
     /// from a file only, so the text goes to a file of its own in the temporary folder for the time of the read.
     pub(crate) fn read_text(text: &[u8]) -> Result<Modules> {
         let file = std::env::temp_dir().join(format!("sgd-gitmodules-{}", crate::revisions::unique_name()));
-        std::fs::write(&file, text)
+        crate::written::write(&file, text)
             .map_err(|error| git_error(format!("fatal: unable to read .gitmodules: {error}"), 128))?;
         let read = Modules::read(&file);
         let _ = std::fs::remove_file(&file);
@@ -338,11 +284,11 @@ mod tests {
             ("super", "../lib", "lib"),
         ];
         for (remote, url, expected) in cases {
-            assert_eq!(relative_url(remote, url, None).unwrap(), expected, "{remote} + {url}");
+            assert_eq!(crate::address_above::resolved(remote, url, None).unwrap(), expected, "{remote} + {url}");
         }
-        assert_eq!(relative_url("../a/super", "../lib", Some("../../")).unwrap(), "../../../a/lib");
-        assert_eq!(relative_url("/a/super", "../lib", Some("../../")).unwrap(), "/a/lib");
-        assert!(relative_url("super", "../../lib", None).is_err());
+        assert_eq!(crate::address_above::resolved("../a/super", "../lib", Some("../../")).unwrap(), "../../../a/lib");
+        assert_eq!(crate::address_above::resolved("/a/super", "../lib", Some("../../")).unwrap(), "/a/lib");
+        assert!(crate::address_above::resolved("super", "../../lib", None).is_err());
         assert_eq!(up_path("libs/web"), "../../");
         assert_eq!(up_path("web/"), "../");
     }

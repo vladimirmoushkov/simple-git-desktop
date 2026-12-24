@@ -12,10 +12,10 @@ use crate::support::*;
 use sgd_core::{Cancel, Change, DiffKind};
 use std::path::Path;
 
-struct Rng(u64);
+pub struct Rng(u64);
 
 impl Rng {
-    fn new(seed: u64, round: u64) -> Rng {
+    pub fn new(seed: u64, round: u64) -> Rng {
         let mut rng = Rng(seed ^ round.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         rng.next();
         rng
@@ -29,11 +29,11 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    fn below(&mut self, n: usize) -> usize {
+    pub fn below(&mut self, n: usize) -> usize {
         (self.next() % n.max(1) as u64) as usize
     }
 
-    fn chance(&mut self, percent: u64) -> bool {
+    pub fn chance(&mut self, percent: u64) -> bool {
         self.next() % 100 < percent
     }
 }
@@ -200,7 +200,7 @@ impl Drop for RoundLog {
 fn file_system_changes(rng: &mut Rng, rig: &Rig, base: &[(&str, Vec<u8>)], log: &mut RoundLog) -> Vec<Change> {
     const FOLDERS: [&str; 5] = ["d", "d/e", "x/y", "é", "x"];
     let mut named: Vec<String> = Vec::new();
-    // naming a skip-worktree file is refused by name by the engine (Git answers with its sparse-checkout hint)
+    // (naming a skip-worktree file, or a folder with nothing else in it, brings Git's sparse-checkout hint)
     let mut skipped: Vec<String> = Vec::new();
     let mut used: Vec<String> = Vec::new();
     for _ in 0..1 + rng.below(3) {
@@ -281,13 +281,8 @@ fn file_system_changes(rng: &mut Rng, rig: &Rig, base: &[(&str, Vec<u8>)], log: 
                     let _ = std::fs::remove_file(d.join(f));
                 });
                 skipped.push(f.to_string());
-                // (the folder is named only when something else is in it: when everything in it is outside the sparse
-                // checkout Git answers with a hint of its own and the engine refuses by name)
-                if let Some((folder, _)) = f.rsplit_once('/')
-                    && base.iter().any(|(n, _)| {
-                        *n != f && n.starts_with(&format!("{folder}/")) && !skipped.contains(&n.to_string())
-                    })
-                {
+                named.push(f.to_string());
+                if let Some((folder, _)) = f.rsplit_once('/') {
                     named.push(folder.to_string());
                 }
             }
@@ -306,7 +301,6 @@ fn file_system_changes(rng: &mut Rng, rig: &Rig, base: &[(&str, Vec<u8>)], log: 
             used.push(path.split('/').next().unwrap_or(path).to_lowercase());
         }
     }
-    named.retain(|p| !skipped.contains(p));
     named.sort();
     named.dedup();
     named.iter().map(|p| plain(p)).collect()

@@ -34,7 +34,16 @@
 #  define chmod(path, mode) p_chmod(path, mode)
 #endif
 
-#define fsync(fd) p_fsync(fd)
+/*
+ * Simple Git Desktop: the application says how a table and the list of tables
+ * are flushed. See third_party/libgit2-sys/README.md, patches 34 and 48.
+ */
+GIT_INLINE(int) reftable_flush(int fd)
+{
+	int how = p_fsync_wanted(P_FSYNC_TABLE, P_FSYNC_HOW_FILE);
+	return (how & P_FSYNC_HOW_FILE) ? p_fsync_how(fd, how) : 0;
+}
+#define fsync(fd) reftable_flush(fd)
 
 #define poll(fds, fds_len, timeout) p_poll(fds, fds_len, timeout)
 

@@ -1,6 +1,6 @@
 //! `git commit --message <message>` without a Git program.
 //!
-//! The order is Git's (`builtin/commit.c`), with what is observable kept and the rest left out:
+//! The order, chosen so that hooks see what they see under `git commit` (test `hooks_see_what_they_see_under_git`):
 //!
 //! 1. Before anything is written: the message is not blank; the settings that would make the commit differ from
 //!    Git's are refused (`guards`); the repository is not in a rebase, cherry-pick or revert; author and committer are
@@ -12,7 +12,9 @@
 //!    A tree equal to HEAD's, outside a merge, is "nothing to commit".
 //! 4. The message goes to `COMMIT_EDITMSG`; `prepare-commit-msg` (`message`) and `commit-msg` may rewrite it; it is
 //!    read back and cleaned up (`commit.cleanup`).
-//! 5. The commit object is written (author and committer from the environment or configuration, `GIT_*_DATE` honoured),
+//! 5. The commit is signed when `commit.gpgSign` is on (`signing`; no lock is held while the person's program runs, and
+//!    nothing is committed when what is staged, HEAD or the merge in progress changed meanwhile). The commit object is
+//!    written (author and committer from the environment or configuration, `GIT_*_DATE` honoured),
 //!    then the branch (or a detached HEAD) is moved to it *with the value it had as the expected one*: a competing
 //!    writer that moved it first makes this fail with nothing changed but an unreachable commit object. The reflog
 //!    message is Git's (`commit:`, `commit (initial):`, `commit (merge):`).
@@ -23,17 +25,21 @@
 //! Cancelling is honoured up to the ref update; afterwards the commit exists and is reported as made. There is no
 //! amend, no `--only` paths and no `-a` here: the app stages first and commits what is staged.
 
-use super::guards::{self, comment_char};
+use super::guards::{self, comment_text};
 use super::head::HeadLock;
 use super::hooks::{HookRun, HookSet, RefTransaction, Strength};
 use super::identity::{self, Ident, Role};
 use super::index_txn::IndexTxn;
 use super::refs::{HeadState, moved, subject};
+use super::signing::{self, NewCommit, Signer, Waiting};
+use crate::ancestry::leads_to;
 use crate::config_value::Choose as _;
+use crate::message_text::tidied;
 use crate::model::{Identity, RepositoryLocation, RepositoryStatus};
 use crate::object_id::Format;
 use crate::parse::{look_again, refuse_other_operation};
 use crate::process::git_error;
+use crate::progress::Progress;
 pub(crate) use crate::ref_store::ref_error;
 use crate::ref_store::{self, Batch, Pseudo, pseudo_bytes, pseudo_is_set, remove_pseudo};
 use crate::{Cancel, Git};
@@ -41,7 +47,6 @@ use anyhow::Result;
 use git2::{Oid, Repository};
 use std::io::Read as _;
 use std::path::Path;
-use std::time::Duration;
 
 #[derive(Debug, Clone, Default)]
 pub struct CommitRequest {
@@ -123,17 +128,26 @@ fn kept_message(repo: &Repository) -> Result<Vec<u8>> {
         .map_err(|e| git_error(format!("fatal: could not read MERGE_MSG: {}", super::path_removal::reason(&e)), 128))
 }
 
-/// `strbuf_stripspace`, with comment lines removed for `Strip`.
+/// The message as it is recorded: tidied unless it is taken `Verbatim`, for `Strip` without the lines that begin with the
+/// comment text. A scissors line is a line like any other. (tests: `the_message_is_recorded_as_git_records_it`)
 pub(super) fn cleaned(repo: &Repository, text: &str, mode: Cleanup) -> Result<String> {
-    match mode {
-        Cleanup::Verbatim => Ok(text.to_string()),
-        Cleanup::Whitespace => git2::message_prettify(text, None).map_err(|e| super::fatal(&e)),
-        Cleanup::Strip => {
-            let config = repo.config()?;
-            let comment = comment_char(&config).unwrap_or(b'#');
-            git2::message_prettify(text, Some(comment)).map_err(|e| super::fatal(&e))
-        }
+    if text.contains('\0') {
+        return Err(git_error("error: a NUL byte in commit log message not allowed.", 128));
     }
+    Ok(match mode {
+        Cleanup::Verbatim => text.to_string(),
+        Cleanup::Whitespace => tidied(text),
+        Cleanup::Strip => {
+            let comment = comment_text(&repo.config()?).unwrap_or_else(|| "#".to_string());
+            let kept: String = text.split_inclusive('\n').filter(|line| !line.starts_with(&comment)).collect();
+            tidied(&kept)
+        }
+    })
+}
+
+/// Whether a message is empty to Git: blanks, tabs and line ends only.
+fn holds_nothing(message: &str) -> bool {
+    message.trim_matches([' ', '\t', '\r', '\n']).is_empty()
 }
 
 pub(super) fn complete_line(text: &str) -> String {
@@ -153,9 +167,7 @@ fn editmsg_text(bytes: &[u8], mode: Cleanup) -> Vec<u8> {
     };
     match mode {
         Cleanup::Verbatim => complete_line(text),
-        Cleanup::Whitespace | Cleanup::Strip => {
-            git2::message_prettify(text, None).map_or_else(|_| complete_line(text), |cleaned| complete_line(&cleaned))
-        }
+        Cleanup::Whitespace | Cleanup::Strip => tidied(text),
     }
     .into_bytes()
 }
@@ -240,7 +252,7 @@ impl Git {
             .filter(|(index, line)| *index < from || !line.starts_with(&comment))
             .map(|(_, line)| *line)
             .collect();
-        let message = git2::message_prettify(&kept, None).map_err(|e| super::fatal(&e))?;
+        let message = tidied(&kept);
         let message = message.trim_end();
         Ok((!message.is_empty()).then(|| message.to_string()))
     }
@@ -264,9 +276,22 @@ pub fn commit_as_seen(
     seen: Option<&RepositoryStatus>,
     cancel: &Cancel,
 ) -> Result<CommitOutcome> {
+    commit_with_progress(git, location, request, seen, None, cancel)
+}
+
+/// As `commit_as_seen`; `progress` hears when the person's signing program is waited for.
+pub fn commit_with_progress(
+    git: &Git,
+    location: &RepositoryLocation,
+    request: &CommitRequest,
+    seen: Option<&RepositoryStatus>,
+    progress: Option<&dyn Fn(Progress)>,
+    cancel: &Cancel,
+) -> Result<CommitOutcome> {
     cancel.check()?;
     // 1. everything that can refuse, before a file is touched
     let repo = super::open_for_write(git, location, "commit")?;
+    super::interrupted_merge::before_write(&repo, "commit")?;
     guards::refuse_commit_settings(&repo, "commit")?;
     guards::refuse_state_for_commit(&repo)?;
     // Inside a cherry-pick: the picked commit's author, and without a message of the caller's the one Git kept
@@ -277,7 +302,7 @@ pub fn commit_as_seen(
         refuse_other_operation(repo.path(), seen)?;
         refuse_other_branch(&HeadState::read(&repo)?, seen)?;
     }
-    let from_merge_msg = request.message.trim().is_empty();
+    let from_merge_msg = holds_nothing(&request.message);
     if from_merge_msg && !(pick.is_some() && repo.path().join("MERGE_MSG").is_file()) {
         anyhow::bail!("A commit message is required.");
     }
@@ -301,7 +326,7 @@ pub fn commit_as_seen(
     };
     let mut hooks = HookSet::locate(git, &repo, "commit")?;
     hooks.ensure_runnable("commit", &ALL_HOOKS)?;
-    let workdir = location.worktree_path.clone().expect("checked by open_for_write");
+    let signer = Signer::from_config(git, &repo, "commit")?;
     let hook_environment = commit_environment(&repo);
     // Git exports the author (and, with an identity of the application, the committer) to every hook from
     // `pre-commit` on, whatever the environment held: the first `post-index-change` does not see them.
@@ -316,26 +341,34 @@ pub fn commit_as_seen(
     }
     let mut reported: Vec<HookRun> = Vec::new();
     drop(config);
-    let git_folder = super::resolved_folder(repo.path());
-    drop(repo);
 
     // 2. the index lock: tree objects, the cache tree, post-index-change
-    let rewritten = {
-        let mut txn = IndexTxn::begin_retry(&git_folder, "commit", Duration::from_millis(0))?;
+    let (rewritten, repo, made) = {
+        let mut txn = IndexTxn::begin_in(repo, "commit")?;
         if txn.index.has_conflicts() {
             return Err(unmerged());
         }
+        refresh_sparse(&mut txn, git)?;
+        // (flushed before the index names them, and before the first hook runs)
+        let batch = super::flush::batch(&txn.repo);
         // An intent-to-add path has no content yet: the cache tree Git stores must not hold it, so none is written.
-        if !has_intent_to_add(&txn.index) {
-            txn.index.write_tree().map_err(|e| super::fatal(&e))?;
-        }
+        let tree = match has_intent_to_add(&txn.index) {
+            true => None,
+            false => Some(txn.write_tree().map_err(|e| super::fatal(&e))?),
+        };
+        batch.finish()?;
+        let idle = txn.only_bits_cleared(false).map_err(|e| super::fatal(&e))?;
         // racily clean entries are compared with their files as `git add` would read them (line-end conversion included),
         // not as the bytes are: a converted file that did not change keeps its size, as in Git's index
-        super::staging::smudge_racy_entries(&mut txn, git, "commit").map_err(|e| super::fatal(&e))?;
-        txn.commit_if_changed().map_err(|e| super::fatal(&e))?
+        if !idle {
+            super::staging::smudge_racy_entries(&mut txn, git, "commit").map_err(|e| super::fatal(&e))?;
+        }
+        let (rewritten, repo, bytes) =
+            if idle { txn.into_handle().map(|repo| (false, repo, None)) } else { txn.commit_if_changed_in() }
+                .map_err(|e| super::fatal(&e))?;
+        (rewritten, repo, tree.zip(bytes))
     };
     cancel.check()?;
-    let repo = Repository::open(super::resolved_folder(&workdir)).map_err(|e| super::fatal(&e))?;
     if rewritten
         && let Some(run) =
             hooks.run("post-index-change", &["0".into(), "0".into()], None, &[], Strength::Reports, cancel)?
@@ -357,13 +390,21 @@ pub fn commit_as_seen(
         hooks.set_environment(key, value);
     }
     hooks.run("pre-commit", &[], None, &hook_environment, Strength::Aborts, cancel)?;
-    let tree_id = {
+    // (the file whose tree was made above need not be read again; a hook that stages leaves another one)
+    let index_file = repo.path().join("index");
+    let tree_id = if let Some((tree, _)) = made.filter(|(_, bytes)| super::index_txn::holds_exactly(&index_file, bytes))
+    {
+        tree
+    } else {
         let mut index = repo.index().map_err(|e| super::fatal(&e))?;
         index.read(true).map_err(|e| super::fatal(&e))?;
         if index.has_conflicts() {
             return Err(unmerged());
         }
-        tree_without_intent_to_add(&repo, &mut index)?
+        let batch = super::flush::batch(&repo);
+        let tree = tree_without_intent_to_add(&repo, &mut index)?;
+        batch.finish()?;
+        tree
     };
     // the text Git starts the message from: the caller's, or the one it kept (`MERGE_MSG`)
     let start_text = if from_merge_msg { kept_message(&repo)? } else { request.message.clone().into_bytes() };
@@ -375,7 +416,7 @@ pub fn commit_as_seen(
             HeadState::Detached(id) => format!("{}\n", detached_place(&repo, *id)),
         };
         // Git has written the message file by the time it finds that there is nothing to commit
-        let _ = std::fs::write(repo.path().join("COMMIT_EDITMSG"), editmsg_text(&start_text, mode));
+        let _ = crate::written::write(repo.path().join("COMMIT_EDITMSG"), editmsg_text(&start_text, mode));
         if let Some(picked) = &pick {
             return Err(git_error(
                 format!(
@@ -397,8 +438,13 @@ pub fn commit_as_seen(
     // 4. the message file and its hooks
     step("commit:message")?;
     let message_path = repo.path().join("COMMIT_EDITMSG");
-    std::fs::write(&message_path, editmsg_text(&start_text, mode))
+    crate::written::write(&message_path, editmsg_text(&start_text, mode))
         .map_err(|e| git_error(format!("fatal: could not write COMMIT_EDITMSG: {e}"), 128))?;
+    // (Git compares with HEAD's tree here, after the message file and before its hooks. The empty tree is known without
+    // being stored.)
+    if head_tree != empty_tree && repo.find_tree(head_tree).is_err() {
+        return Err(git_error("error: bad tree object HEAD", 128));
+    }
     let shown = git_path(&repo, "COMMIT_EDITMSG");
     hooks.run(
         "prepare-commit-msg",
@@ -412,7 +458,7 @@ pub fn commit_as_seen(
     let raw = std::fs::read(&message_path)
         .map_err(|e| git_error(format!("fatal: could not read COMMIT_EDITMSG: {e}"), 128))?;
     let message = cleaned(&repo, &text_as_recorded(&raw), mode)?;
-    if message.trim().is_empty() {
+    if holds_nothing(&message) {
         return Err(git_error("Aborting commit due to empty commit message.", 1));
     }
     cancel.check()?;
@@ -425,12 +471,22 @@ pub fn commit_as_seen(
     let mut parent_ids: Vec<Oid> = head_commit.iter().map(git2::Commit::id).collect();
     parent_ids.extend(&merge_heads);
     if !merge_heads.is_empty() && !is_no_ff(&repo)? {
-        parent_ids = reduced(&repo, &parent_ids)?;
+        parent_ids = reduced(&repo, &parent_ids, cancel)?;
     }
     let parents: Vec<git2::Commit> =
         parent_ids.iter().map(|id| repo.find_commit(*id)).collect::<Result<_, _>>().map_err(|e| super::fatal(&e))?;
     let parent_refs: Vec<&git2::Commit> = parents.iter().collect();
-    let new_id = repo.commit(None, &author, &committer, &message, &tree, &parent_refs).map_err(|e| super::fatal(&e))?;
+    let new = NewCommit {
+        author: &author,
+        author_is_told: true,
+        committer: &committer,
+        message: &message,
+        tree: &tree,
+        parents: &parent_refs,
+    };
+    let waiting = Waiting { progress, cancellable_after: true, cancel };
+    let new_id =
+        signing::create_commit(&repo, signer.as_ref(), &new, true, waiting).map_err(signing::fatal_if_not_signed)?;
     let label = if parents.is_empty() {
         "commit (initial)"
     } else if pick.is_some() {
@@ -485,7 +541,7 @@ pub fn commit_as_seen(
             let _ = std::fs::remove_dir_all(repo.path().join("sequencer"));
         }
     }
-    for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_RR"] {
+    for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_RR", "MERGE_LABELS"] {
         let _ = std::fs::remove_file(repo.path().join(name));
     }
     remove_pseudo(repo.path(), Pseudo::AutoMerge);
@@ -525,17 +581,35 @@ fn has_intent_to_add(index: &git2::Index) -> bool {
     index.iter().any(|entry| is_intent_to_add(&entry))
 }
 
+/// In a sparse checkout: compares every entry with its file, as Git does before each commit. Whether that renews one decides
+/// whether Git writes the index, and with it that files outside the checkout are there. (Elsewhere the entries are left as
+/// they are: it makes no difference that a status sees.)
+fn refresh_sparse(txn: &mut IndexTxn, git: &Git) -> Result<()> {
+    if super::sparse::is_on(&txn.repo, "commit")? {
+        super::refresh::refresh_index(txn, git, "commit", []).map_err(|e| super::fatal(&e))?;
+    }
+    Ok(())
+}
+
 /// The tree of the index as `git commit` commits it: a path added with `git add -N` is not part of it (the index
 /// holds it as the empty blob, which `write_tree` would commit as an empty file).
 pub(crate) fn tree_without_intent_to_add(repo: &Repository, index: &mut git2::Index) -> Result<Oid> {
     if !has_intent_to_add(index) {
-        return index.write_tree().map_err(|e| super::fatal(&e));
+        return super::index_tree::write(repo, index, false).map_err(|e| super::fatal(&e));
     }
     let mut clean = super::format_of(repo)?.new_index().map_err(|e| super::fatal(&e))?;
     for entry in index.iter().filter(|entry| !is_intent_to_add(entry)) {
         clean.add(&entry).map_err(|e| super::fatal(&e))?;
     }
     clean.write_tree_to(repo).map_err(|e| super::fatal(&e))
+}
+
+/// [`tree_without_intent_to_add`] of an index that is being edited.
+pub(super) fn tree_of(txn: &mut IndexTxn) -> Result<Oid> {
+    if has_intent_to_add(&txn.index) {
+        return tree_without_intent_to_add(&txn.repo, &mut txn.index);
+    }
+    txn.write_tree().map_err(|e| super::fatal(&e))
 }
 
 fn unmerged() -> anyhow::Error {
@@ -656,12 +730,12 @@ fn is_no_ff(repo: &Repository) -> Result<bool> {
 }
 
 /// `parents` without those that another one already contains, and each once, in their order (Git's `reduce_heads`).
-fn reduced(repo: &Repository, parents: &[Oid]) -> Result<Vec<Oid>> {
+fn reduced(repo: &Repository, parents: &[Oid], cancel: &Cancel) -> Result<Vec<Oid>> {
     let mut kept = Vec::new();
     for (at, id) in parents.iter().enumerate() {
         let mut needed = !parents[..at].contains(id);
         for other in parents.iter().filter(|other| *other != id) {
-            needed = needed && !repo.graph_descendant_of(*other, *id).map_err(|e| super::fatal(&e))?;
+            needed = needed && !leads_to(repo, *other, *id, cancel)?;
         }
         if needed {
             kept.push(*id);

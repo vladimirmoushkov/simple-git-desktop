@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use gpui::{AppContext as _, Context, Entity, EventEmitter, SharedString, Task};
-use sgd_core::{Cancel, Commit, DiffKind, DiffRequest, WriteKind};
+use sgd_core::{Cancel, CancelOnDrop, Commit, DiffKind, DiffRequest, WriteKind};
 
 use super::change_selection::group;
 use super::history_rules::offered;
@@ -676,12 +676,16 @@ impl HistoryWorkflow {
         self.unpushed_requested = Some(session.clone());
         let (git, location) = (session.git.clone(), session.location.clone());
         let session = session.clone();
+        // (a walk through a long history ends when the task is given up)
+        let cancel = Cancel::new();
+        let given_up = CancelOnDrop(cancel.clone());
         self.unpushed_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(crate::threading::guarded_read(async move {
-                    git.list_unpushed_commits(&location, sgd_core::UNPUSHED_COMMIT_LIMIT)
+                    git.list_unpushed_commits_cancellable(&location, sgd_core::UNPUSHED_COMMIT_LIMIT, &cancel)
                 }))
                 .await;
+            drop(given_up);
             // The first-parent marks stay on failure; the next refresh (a new session) asks again.
             let Ok(result) = result else { return };
             let ids: HashSet<String> = result.ids.iter().map(|id| id.to_lowercase()).collect();
@@ -1341,10 +1345,15 @@ impl HistoryWorkflow {
             return;
         }
         let (git, location, tip) = (session.git.clone(), session.location.clone(), tip.to_string());
+        let cancel = Cancel::new();
+        let given_up = CancelOnDrop(cancel.clone());
         self.count_task = Some(cx.spawn(async move |this, cx| {
             let count = cx
-                .background_spawn(crate::threading::guarded_read(async move { git.count_commits(&location, &tip) }))
+                .background_spawn(crate::threading::guarded_read(async move {
+                    git.count_commits_cancellable(&location, &tip, &cancel)
+                }))
                 .await;
+            drop(given_up);
             // The range shows without a total when the count fails.
             let Ok(count) = count else { return };
             crate::latency::draw_main_soon();

@@ -957,7 +957,8 @@ static int load_grafts(git_repository *repo)
 
 	git_str_clear(&path);
 
-	if ((error = git_str_joinpath(&path, repo->gitdir, "shallow")) < 0 ||
+	/* (one list for all worktrees) */
+	if ((error = git_str_joinpath(&path, repo->commondir, "shallow")) < 0 ||
 	    (error = git_grafts_open_or_refresh(&repo->shallow_grafts, path.ptr, repo->oid_type)) < 0)
 		goto error;
 
@@ -1221,6 +1222,12 @@ int git_repository_open_ext(
 		    ((error = load_config_data(repo, config)) < 0 ||
 		     (error = load_workdir(repo, config, &paths.workdir)) < 0))
 			goto cleanup;
+
+		/* Simple Git Desktop: `includeIf "worktree:"` was answered
+		 * before the working tree was known, so the files are read
+		 * again */
+		if (repo->config_wants_workdir && repo->workdir)
+			set_config(repo, NULL);
 	}
 
 	if ((error = repo_load_namespace(repo)) < 0)
@@ -1463,6 +1470,36 @@ GIT_INLINE(int) config_path_global(git_str *out, bool use_env)
 
 	git_config__find_global(out);
 	return 0;
+}
+
+int git_repository__config_files(
+	git_str paths[GIT_REPOSITORY_CONFIG_FILES],
+	const git_repository *repo)
+{
+	bool use_env = repo && repo->use_env;
+	git_config *local = NULL;
+	bool has_worktree = false;
+	int error;
+
+	if ((error = config_path_system(&paths[0], use_env)) < 0 ||
+	    (error = config_path_global(&paths[1], use_env)) < 0)
+		return error;
+
+	git_config__find_xdg(&paths[2]);
+	git_error_clear();
+
+	if (!repo)
+		return 0;
+
+	if ((error = git_repository__item_path(&paths[3], repo, GIT_REPOSITORY_ITEM_CONFIG)) < 0 ||
+	    (error = git_config_open_ondisk(&local, paths[3].ptr)) < 0)
+		return error == GIT_ENOTFOUND ? 0 : error;
+
+	if ((error = has_config_worktree(&has_worktree, local)) == 0 && has_worktree)
+		error = git_repository__item_path(&paths[4], repo, GIT_REPOSITORY_ITEM_WORKTREE_CONFIG);
+
+	git_config_free(local);
+	return error;
 }
 
 int git_repository_config__weakptr(git_config **out, git_repository *repo)
@@ -1987,8 +2024,28 @@ done:
 
 static int check_extensions(git_config *config, int version)
 {
-	if (version < 1)
-		return 0;
+	if (version < 1) {
+		/* Simple Git Desktop: Git 2.98 stops at this one setting in a
+		 * repository of version 0 too: its objects may be kept in
+		 * another way */
+		git_config_entry *entry = NULL;
+		int error = config ?
+			git_config_get_entry(&entry, config, "extensions.objectstorage") :
+			GIT_ENOTFOUND;
+
+		git_config_entry_free(entry);
+
+		if (error == GIT_ENOTFOUND) {
+			git_error_clear();
+			return 0;
+		}
+
+		if (!error)
+			git_error_set(GIT_ERROR_REPOSITORY,
+				"unsupported extension name extensions.objectstorage");
+
+		return -1;
+	}
 
 	return git_config_foreach_match(config, "^extensions\\.", check_valid_extension, NULL);
 }
@@ -3963,11 +4020,15 @@ int git_repository__shallow_roots_write(git_repository *repo, git_oidarray *root
 	filebuf_hash = git_filebuf_hash_flags(git_oid_algorithm(repo->oid_type));
 	GIT_ASSERT(filebuf_hash);
 
-	if ((error = git_str_joinpath(&path, repo->gitdir, "shallow")) < 0)
+	if ((error = git_str_joinpath(&path, repo->commondir, "shallow")) < 0)
 		goto on_error;
 
 	if ((error = git_filebuf_open(&file, git_str_cstr(&path), filebuf_hash, 0666)) < 0)
 		goto on_error;
+
+	/* on the disk before a reference names what it cuts off, as the pack is */
+	file.fsync_how = p_fsync_wanted(P_FSYNC_PACK,
+		git_repository__fsync_gitdir ? P_FSYNC_HOW_LIBGIT2 : 0);
 
 	for (i = 0; i < roots->count; i++) {
 		git_oid_tostr(oid_str, sizeof(oid_str), &roots->ids[i]);
@@ -3975,7 +4036,9 @@ int git_repository__shallow_roots_write(git_repository *repo, git_oidarray *root
 		git_filebuf_write(&file, "\n", 1);
 	}
 
-	git_filebuf_commit(&file);
+	/* (without the list the history looks damaged) */
+	if ((error = git_filebuf_commit(&file)) < 0)
+		goto on_error;
 
 	if ((error = load_grafts(repo)) < 0) {
 		error = -1;

@@ -583,6 +583,11 @@ impl<'cfg> ConfigEntry<'cfg> {
         ConfigLevel::from_raw(unsafe { (*self.raw).level })
     }
 
+    /// The file this entry was read from, as bytes; `None` for an entry that does not come from a file.
+    pub fn origin_path_bytes(&self) -> Option<&[u8]> {
+        unsafe { crate::opt_bytes(self, (*self.raw).origin_path) }
+    }
+
     /// Depth of includes where this variable was found
     pub fn include_depth(&self) -> u32 {
         unsafe { (*self.raw).include_depth as u32 }

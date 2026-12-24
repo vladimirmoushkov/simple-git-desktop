@@ -13,6 +13,34 @@
 
 size_t p_fsync__cnt = 0;
 
+/* Simple Git Desktop: README.md, patch 34 */
+static p_fsync_wanted_fn fsync_wanted = NULL;
+static p_fsync_flush_fn fsync_flush = NULL;
+
+void p_fsync_set_policy(p_fsync_wanted_fn wanted, p_fsync_flush_fn flush)
+{
+	fsync_flush = flush;
+	fsync_wanted = wanted;
+}
+
+int p_fsync_wanted(int kind, int otherwise)
+{
+	return fsync_wanted ? fsync_wanted(kind) : otherwise;
+}
+
+int p_fsync_how(int fd, int how)
+{
+	if (!fsync_flush)
+		return p_fsync(fd);
+
+	p_fsync__cnt++;
+#ifdef GIT_WIN32
+	return fsync_flush((intptr_t)_get_osfhandle(fd), how);
+#else
+	return fsync_flush((intptr_t)fd, how);
+#endif
+}
+
 #ifndef GIT_WIN32
 
 #ifdef NO_ADDRINFO

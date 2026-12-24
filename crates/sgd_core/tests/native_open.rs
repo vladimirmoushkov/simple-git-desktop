@@ -182,6 +182,61 @@ fn an_extension_libgit2_does_not_know_is_unsupported_not_guessed() {
     assert!(git.cli_attempts().is_empty());
 }
 
+/// `extensions.objectStorage` (Git 2.98.0) is refused by name in a repository of version 1 and of version 0, by the
+/// folder itself, a linked worktree and a submodule. With `SGD_GIT_NEWER=<a Git 2.98.0>` that Git writes the settings.
+#[test]
+fn an_object_storage_setting_is_refused_on_every_way_in() {
+    let newer = std::env::var_os("SGD_GIT_NEWER");
+    for version in ["1", "0"] {
+        let sandbox = Sandbox::new("open_object_storage");
+        let library = sandbox.init("library");
+        sandbox.write(&library, "l.txt", "l\n");
+        sandbox.commit(&library, "library");
+        let main = sandbox.init("main");
+        sandbox.write(&main, "a.txt", "one\n");
+        sandbox.commit(&main, "first");
+        let address = library.to_string_lossy().replace('\\', "/");
+        run(&main, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &address, "sub"]);
+        sandbox.commit(&main, "submodule");
+        let linked = sandbox.path(&["linked"]);
+        run(&main, &["worktree", "add", "-q", "-b", "other", &linked.to_string_lossy()]);
+
+        let set = |folder: &std::path::Path| {
+            for (key, value) in [("core.repositoryformatversion", version), ("extensions.objectStorage", "files")] {
+                match &newer {
+                    Some(git) => {
+                        let mut command = std::process::Command::new(git);
+                        command.arg("-C").arg(folder).args(["config", key, value]);
+                        assert!(command.status().expect("the newer Git").success(), "{key}");
+                    }
+                    None => {
+                        run(folder, &["config", key, value]);
+                    }
+                }
+            }
+        };
+        let submodule = main.join("sub");
+        set(&submodule);
+        let refused = |folder: &std::path::Path| {
+            let git = native();
+            let error = git.open(folder).map(drop).expect_err(version);
+            let found = unsupported(&error).unwrap_or_else(|| panic!("{version}: {error:#}"));
+            assert!(found.requirement.contains("extensions.objectstorage"), "{version}: {found:?}");
+            assert!(git.cli_attempts().is_empty());
+        };
+        refused(&submodule);
+        let git = native();
+        let location = git.open(&main).expect("the superproject is an ordinary repository");
+        match git.status(&location) {
+            Ok(status) => eprintln!("EVIDENCE version {version}: status of the superproject: {:?}", status.changes),
+            Err(error) => eprintln!("EVIDENCE version {version}: status of the superproject: {error:#}"),
+        }
+        set(&main);
+        refused(&main);
+        refused(&linked);
+    }
+}
+
 #[test]
 fn a_repository_with_sha256_object_names_opens() {
     let sandbox = Sandbox::new("open_sha256");

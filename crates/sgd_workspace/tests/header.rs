@@ -2,8 +2,8 @@
 //! `InstantDialogTests.cs` and the worktree case of `OperationErrorTests.cs`: the title bar's flows over real Git on
 //! disposable repositories, through the real shell view model and its commands, compared with the Git command line.
 //!
-//! The transport tests use only local bare repositories; the cancel tests use Git's `ext::` transport with a command
-//! that sleeps (no network, no credential helper). Nothing here reaches a real remote.
+//! The transport tests use only local bare repositories; the cancel tests use a server of this computer that never
+//! answers (no network, no credential helper). Nothing here reaches a real remote.
 //!
 //! Left out: the `Squash_*` cases of `InstantDialogTests` (History, not the header) and the settings-owned part of
 //! the removal test (`AuthorByRepository`; `RemoteAuthentications` is checked).
@@ -806,8 +806,13 @@ fn rewrite_pins_the_lease_to_the_last_fetch_and_a_stale_lease_is_rejected(cx: &m
     assert_eq!(cli(&origin, &["rev-parse", "main"]), local_tip);
 }
 
-/// The transport that never answers: Git waits until it is cancelled (a local command, no network).
-const SLEEPING_TRANSPORT: &str = "ext::sh -c sleep% 120";
+/// A server of ours that takes the connection and never answers: the operation waits until it is cancelled (this
+/// computer only). The connection waits in the listener's queue, so no thread is needed; it ends with the listener.
+fn silent_server() -> (std::net::TcpListener, String) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}/a.git", listener.local_addr().unwrap().port());
+    (listener, url)
+}
 
 /// The test executor runs a background task on the test thread, so a Git process that waits blocks the pump and the
 /// test cannot press Cancel from it. This cancels the next write that starts (`text_starts`), from a thread of its
@@ -840,9 +845,10 @@ fn cancel_next_write(
 
 #[gpui::test]
 fn cancelling_a_fetch_mid_transfer_leaves_the_repository_consistent(cx: &mut TestAppContext) {
+    let (_server, silent) = silent_server();
     let sandbox = Sandbox::new("cancel");
     let (_, clone) = published(&sandbox, "cancel");
-    cli(&clone, &["remote", "set-url", "origin", SLEEPING_TRANSPORT]);
+    cli(&clone, &["remote", "set-url", "origin", &silent]);
     let refs_before = cli(&clone, &["for-each-ref"]);
     let header = Header::opened(cx, &clone);
     let _cancel = cancel_next_write(cx, &header, "Fetching", 700);
@@ -874,9 +880,10 @@ fn lock_files(folder: &Path) -> Vec<PathBuf> {
 
 #[gpui::test]
 fn pull_can_be_cancelled_during_its_network_phase(cx: &mut TestAppContext) {
+    let (_server, silent) = silent_server();
     let sandbox = Sandbox::new("pullcancel");
     let (_, clone) = published(&sandbox, "pullcancel");
-    cli(&clone, &["remote", "set-url", "origin", SLEEPING_TRANSPORT]);
+    cli(&clone, &["remote", "set-url", "origin", &silent]);
     let tip = cli(&clone, &["rev-parse", "HEAD"]);
     let header = Header::opened(cx, &clone);
     let _cancel = cancel_next_write(cx, &header, "Pulling", 500);
@@ -888,6 +895,7 @@ fn pull_can_be_cancelled_during_its_network_phase(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn rewrite_can_be_cancelled_while_it_sends(cx: &mut TestAppContext) {
+    let (_server, silent) = silent_server();
     let sandbox = Sandbox::new("rewritecancel");
     let (origin, clone) = published(&sandbox, "rewritecancel");
     let other = clone_of(&sandbox, &origin, "rewritecancel-other");
@@ -896,7 +904,7 @@ fn rewrite_can_be_cancelled_while_it_sends(cx: &mut TestAppContext) {
     cli(&clone, &["fetch", "--quiet"]);
     commit(&sandbox, &clone, "l.txt", "l", "Local replacement");
     // The push goes to a transport that never answers; the lease and the checks are unchanged.
-    cli(&clone, &["remote", "set-url", "--push", "origin", SLEEPING_TRANSPORT]);
+    cli(&clone, &["remote", "set-url", "--push", "origin", &silent]);
     let remote_tip = cli(&origin, &["rev-parse", "main"]);
 
     let header = Header::opened(cx, &clone);
@@ -917,6 +925,7 @@ fn rewrite_can_be_cancelled_while_it_sends(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn clone_runs_in_the_dialog_opens_the_clone_and_a_cancelled_clone_leaves_nothing(cx: &mut TestAppContext) {
+    let (_server, silent) = silent_server();
     let sandbox = Sandbox::new("clones");
     let (origin, _) = published(&sandbox, "cloneme");
     let parent = sandbox.path(&["clones"]);
@@ -927,7 +936,7 @@ fn clone_runs_in_the_dialog_opens_the_clone_and_a_cancelled_clone_leaves_nothing
     assert!(header.execute(cx, ids::CLONE));
     let dialog = header.dialog::<CloneDialog>(cx);
     let (url, destination) = dialog.read_with(cx, |d, _| (d.url, d.destination));
-    header.set_text(cx, &dialog, url, SLEEPING_TRANSPORT);
+    header.set_text(cx, &dialog, url, &silent);
     header.set_text(cx, &dialog, destination, &text_of(&parent.join("slow")));
     let _cancel = cancel_next_write(cx, &header, "Cloning", 800);
     let any = header.current_dialog(cx).unwrap();
@@ -953,13 +962,14 @@ fn clone_runs_in_the_dialog_opens_the_clone_and_a_cancelled_clone_leaves_nothing
 
 #[gpui::test]
 fn cancelling_a_clone_preserves_a_destination_created_after_dialog_validation(cx: &mut TestAppContext) {
+    let (_server, silent) = silent_server();
     let sandbox = Sandbox::new("clone_preserves_destination");
     let destination = sandbox.path(&["copy"]);
     let header = Header::new(cx);
     assert!(header.execute(cx, ids::CLONE));
     let dialog = header.dialog::<CloneDialog>(cx);
     let (url, folder) = dialog.read_with(cx, |d, _| (d.url, d.destination));
-    header.set_text(cx, &dialog, url, SLEEPING_TRANSPORT);
+    header.set_text(cx, &dialog, url, &silent);
     header.set_text(cx, &dialog, folder, &text_of(&destination));
     // The operation starts after the dialog checked the path. Another client creates it before Git runs.
     let _cancel = cx.update(|cx| {
@@ -1596,7 +1606,8 @@ fn a_worktree_that_cannot_be_created_is_summarised_by_gits_fatal_line() {
     let main = init(&sandbox, "bad-worktree");
     let blocker = sibling(&main, "blocker");
     std::fs::write(&blocker, "a file, not a folder").unwrap();
-    let git = common::git();
+    // The command route, for Git's own lines; the built-in engine's follow below.
+    let git = common::command_git();
     let location = git.open(&main).expect("open the repository");
 
     let failure = git
@@ -1608,6 +1619,18 @@ fn a_worktree_that_cannot_be_created_is_summarised_by_gits_fatal_line() {
         format!("{failure:#}").lines().map(str::trim).find(|line| line.starts_with("fatal:")).map(String::from);
     assert_eq!(Some(error.summary.clone()), first_fatal);
     assert!(error.details.contains("Preparing worktree"), "{}", error.details);
+
+    // A known difference (docs/ARCHITECTURE.md): Git leaves the branch it made for the worktree; the app does not.
+    assert_eq!(run(&main, &["branch", "--list", "qa-wt2"]).trim(), "qa-wt2");
+    run(&main, &["branch", "--quiet", "-D", "qa-wt2"]);
+    let git = common::git();
+    let location = git.open(&main).expect("open the repository");
+    let failure = git
+        .add_worktree(&location, &blocker.join("wt"), "qa-wt2", Some("HEAD"), None, &Cancel::new())
+        .expect_err("the worktree cannot be created");
+    let error = OperationError::from_error(&failure, None);
+    assert!(error.summary.starts_with("fatal:"), "{}", error.summary);
+    assert_eq!(run(&main, &["branch", "--list", "qa-wt2"]), "");
 }
 
 // ---------------------------------------------------------------------------------------------- StashGitTests (switching)

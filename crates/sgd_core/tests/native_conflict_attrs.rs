@@ -410,3 +410,8 @@ fn a_taken_gitattributes_that_the_index_does_not_hold_is_written_without_rules()
         }
     }
 }
+
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
+}

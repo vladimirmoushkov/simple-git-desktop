@@ -5,14 +5,14 @@ use gpui::{AppContext as _, Context};
 use sgd_workspace::dialogs::{AnyDialog, ConfirmationDialog, MessageDialog};
 use sgd_workspace::header::{
     CloneDialog, DeleteWorktreeDialog, FolderPathDialog, LockWorktreeDialog, MoveWorktreeDialog, NewBranchDialog,
-    NewWorktreeDialog, PublishDialog, RewriteRemoteDialog, SwitchWithChangesDialog,
+    NewWorktreeDialog, PublishDialog, RewriteRemoteDialog, SavePathDialog, SwitchWithChangesDialog,
 };
 use sgd_workspace::settings::{
     GitHubAccountsDialog, IdentitiesDialog, IdentityFormDialog, RepositorySettingsDialog, SettingsDialog,
 };
 use sgd_workspace::signin::{
     CertificateDialog, CredentialsDialog, HostKeyChangedDialog, PassphraseDialog, RedirectRefusedDialog,
-    UnknownHostDialog, WindowsAccountDialog,
+    SshQuestionDialog, UnknownHostDialog, WindowsAccountDialog,
 };
 use sgd_workspace::workflow::{
     AbortMergeDialog, AddSubmoduleDialog, CherryPickDialog, CommitEditorDialog, SquashDialog, StashDialog,
@@ -28,7 +28,7 @@ use super::host::{DialogBody, DialogHost};
 use super::identities_view::IdentitiesView;
 use super::repository_settings_view::RepositorySettingsView;
 use super::settings_view::SettingsView;
-use super::signin_views::{self, CredentialsView, PassphraseView};
+use super::signin_views::{self, CredentialsView, PassphraseView, SshQuestionView};
 use super::squash_view::SquashView;
 use super::standard_views::{FnBody, confirmation, message_body, undo_commit};
 use crate::palette::Palette;
@@ -46,6 +46,7 @@ pub fn build_body(dialog: &AnyDialog, scroll: &gpui::ScrollHandle, cx: &mut Cont
         AddSubmoduleDialog,
         CloneDialog,
         FolderPathDialog,
+        SavePathDialog,
         NewWorktreeDialog,
         MoveWorktreeDialog,
         LockWorktreeDialog,
@@ -58,14 +59,15 @@ pub fn build_body(dialog: &AnyDialog, scroll: &gpui::ScrollHandle, cx: &mut Cont
     macro_rules! confirmations {
         ($($ty:ty),* $(,)?) => {$(
             if let Some(model) = dialog.downcast::<$ty>() {
-                let (message, target) = {
-                    let model = model.read(cx);
-                    (model.message.clone(), model.target.clone())
-                };
+                // (read as it is drawn: a question can fill in what it says while it is open)
+                let reader = model.clone();
                 let view = cx.new(|cx| {
                     FnBody::new(
                         &model,
-                        move |_, cx| confirmation(message.clone(), target.clone(), Palette::get(cx)),
+                        move |_, cx| {
+                            let model = reader.read(cx);
+                            confirmation(model.message.clone(), model.target.clone(), Palette::get(cx))
+                        },
                         cx,
                     )
                 });
@@ -148,6 +150,10 @@ pub fn build_body(dialog: &AnyDialog, scroll: &gpui::ScrollHandle, cx: &mut Cont
     if let Some(model) = dialog.downcast::<PassphraseDialog>() {
         let view = cx.new(|cx| PassphraseView::new(model, cx));
         return Some(DialogBody::new(view, |view: &PassphraseView, cx| view.first_focus(cx)));
+    }
+    if let Some(model) = dialog.downcast::<SshQuestionDialog>() {
+        let view = cx.new(|cx| SshQuestionView::new(model, cx));
+        return Some(DialogBody::new(view, |view: &SshQuestionView, cx| view.first_focus(cx)));
     }
     if let Some(model) = dialog.downcast::<CredentialsDialog>() {
         let view = cx.new(|cx| CredentialsView::new(model, cx));

@@ -103,7 +103,7 @@ fn remote(sandbox: &Sandbox, name: &str, entries: &[Entry]) -> PathBuf {
     run(&sandbox.root, &["init", "--quiet", "--bare", "--initial-branch=main", &text(&remote)]);
     let mut stream = b"commit refs/heads/main\ncommitter T <t@example.com> 1700000000 +0000\ndata 0\n".to_vec();
     for entry in entries {
-        let source = if entry.mode == "160000" { "1".repeat(40) } else { "inline".to_string() };
+        let source = if entry.mode == "160000" { "1".repeat(common::id_digits()) } else { "inline".to_string() };
         stream.extend(format!("M {} {source} ", entry.mode).into_bytes());
         stream.extend(quoted(&entry.path));
         stream.push(b'\n');
@@ -259,7 +259,7 @@ fn not_as_recorded(clone: &Path) -> (String, Vec<String>) {
     #[cfg(unix)]
     let stale = {
         use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
-        let index = git2::Index::open(&clone.join(".git").join("index")).unwrap();
+        let index = git2::Repository::open(clone).unwrap().index().unwrap();
         let files = index.iter().filter(|entry| entry.mode != 0o160000);
         let wrong = files.filter(|entry| {
             let Ok(meta) = std::fs::symlink_metadata(clone.join(std::ffi::OsStr::from_bytes(&entry.path))) else {
@@ -912,4 +912,10 @@ fn the_lock_of_a_killed_clone_is_removed_by_the_next_switch() {
     println!("the switch: {answer:?}");
     assert!(!format!("{answer:?}").contains("index.lock"), "{answer:?}");
     assert_eq!(leftovers(&ours), Vec::<String>::new());
+}
+
+/// The same with SHA-256 names.
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
 }

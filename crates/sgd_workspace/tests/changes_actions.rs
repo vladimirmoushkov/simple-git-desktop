@@ -257,9 +257,7 @@ fn conflicts_are_marked_block_the_commit_and_stage_as_resolved(cx: &mut TestAppC
     // The status row says what is in progress, as R32 did (PARITY §5).
     let status_row = app.shell.read_with(cx, |shell, _| shell.status().clone());
     assert!(pump(cx, |cx| {
-        status_row.read_with(cx, |status, _| {
-            status.idle_text().as_ref() == "Merge in progress. Resolve, then commit."
-        })
+        status_row.read_with(cx, |status, _| status.idle_text().as_ref() == "Merge in progress. Resolve, then commit.")
     }));
 
     sandbox.write(&repo, "shared.txt", "resolved\n");
@@ -565,6 +563,66 @@ fn the_unpushed_strip_leaves_once_the_commit_is_on_the_upstream(cx: &mut TestApp
         assert!(!composer.has_pending_commit());
         assert_eq!(composer.pending_caption(cx), "");
     });
+}
+
+/// Git's list of the commits to push can hold one the upstream has, where commit dates are out of order. The strip asks for the
+/// ancestor instead.
+#[gpui::test]
+fn the_unpushed_strip_is_not_shown_for_a_commit_the_upstream_has_whatever_its_date(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("stripdates");
+    let work = sandbox.repository("work", &[("a.txt", "a\n")]);
+    let dated = |when: u64, args: &[&str]| {
+        common::run_process(&work, None, &[("GIT_COMMITTER_DATE", &format!("@{when} +0000"))], args).trim().to_string()
+    };
+    dated(2_200_000_000, &["commit", "-q", "--amend", "--no-edit"]);
+    let head = run(&work, &["rev-parse", "HEAD"]).trim().to_string();
+    let mut tip = head.clone();
+    for number in 1..=10 {
+        tip = dated(1_000_000_000 + number, &["commit-tree", "HEAD^{tree}", "-p", &tip, "-m", "later"]);
+    }
+    let branch = run(&work, &["symbolic-ref", "--short", "HEAD"]).trim().to_string();
+    run(&work, &["update-ref", &format!("refs/remotes/origin/{branch}"), &tip]);
+    for (key, value) in [
+        ("remote.origin.url".to_string(), "nowhere".to_string()),
+        ("remote.origin.fetch".to_string(), "+refs/heads/*:refs/remotes/origin/*".to_string()),
+        (format!("branch.{branch}.remote"), "origin".to_string()),
+        (format!("branch.{branch}.merge"), format!("refs/heads/{branch}")),
+    ] {
+        run(&work, &["config", &key, &value]);
+    }
+    assert_eq!(run(&work, &["rev-list", "@{upstream}..HEAD"]).trim(), head);
+    let app = Harness::open(cx, &work);
+    app.when_idle(cx);
+    app.composer.update(cx, |composer, cx| {
+        composer.set_recent_commit(Some(head.clone()));
+        composer.update_pending(cx);
+    });
+    app.when_idle(cx);
+    app.composer.read_with(cx, |composer, cx| {
+        assert_eq!(composer.recent_commit(), Some(head.as_str()));
+        assert!(!composer.has_pending_commit(), "{}", composer.pending_caption(cx));
+        assert!(!composer.can_undo(cx));
+    });
+
+    // The other way round, with the commit not on the upstream: it is shown.
+    run(
+        &work,
+        &[
+            "update-ref",
+            &format!("refs/remotes/origin/{branch}"),
+            &dated(1, &["commit-tree", "HEAD^{tree}", "-m", "x"]),
+        ],
+    );
+    app.refresh(cx);
+    app.composer.update(cx, |composer, cx| composer.update_pending(cx));
+    assert!(pump(cx, |cx| app.composer.read_with(cx, |composer, _| composer.has_pending_commit())));
+
+    // The upstream moves and gets the commit, while the number of commits ahead is still what it was (no status is read here): the
+    // strip goes.
+    app.when_idle(cx);
+    run(&work, &["update-ref", &format!("refs/remotes/origin/{branch}"), &tip]);
+    app.composer.update(cx, |composer, cx| composer.update_pending(cx));
+    assert!(pump(cx, |cx| app.composer.read_with(cx, |composer, _| !composer.has_pending_commit())));
 }
 
 // C#: ChangesGitTests.The_undo_dialog_says_whether_the_message_comes_back_or_the_draft_stays.
@@ -892,15 +950,16 @@ fn nothing_staged_disables_the_commit_with_a_reason_in_process(cx: &mut TestAppC
     nothing_staged_disables_the_commit_with_a_reason_on(cx, true);
 }
 
-/// A repository that signs its commits: the built-in engine says so by name before it writes anything (an unsigned
-/// commit in its place would be wrong); the draft stays and nothing changed.
+/// A repository that signs its commits with a program that is not there: the built-in engine says so before it writes
+/// anything (an unsigned commit in its place would be wrong); the draft stays and nothing changed.
 #[gpui::test]
-fn signing_is_refused_by_name_before_anything_is_written(cx: &mut TestAppContext) {
+fn a_signing_program_that_is_not_there_is_named_before_anything_is_written(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("signing_native");
     let repo = sandbox.repository("signed", &[("a.txt", "a\n")]);
     sandbox.write(&repo, "a.txt", "a changed\n");
     run(&repo, &["add", "a.txt"]);
     run(&repo, &["config", "commit.gpgsign", "true"]);
+    run(&repo, &["config", "gpg.program", "/no/such/gpg"]);
     let before = head(&repo);
     let message_file = std::fs::read(repo.join(".git/COMMIT_EDITMSG")).ok();
     let (app, git) = Harness::open_native(cx, &repo);
@@ -909,8 +968,8 @@ fn signing_is_refused_by_name_before_anything_is_written(cx: &mut TestAppContext
     assert!(!commit(&app, cx));
     app.when_idle(cx);
     let error = app.operations.read_with(cx, |operations, _| operations.error().cloned()).expect("an error");
-    assert!(error.details.contains("commit.gpgSign"), "{}", error.details);
-    assert!(error.details.contains("signed commits are not available"), "{}", error.details);
+    assert!(error.details.contains("cannot run /no/such/gpg"), "{}", error.details);
+    assert!(error.details.contains("failed to write commit object"), "{}", error.details);
     assert_eq!(head(&repo), before);
     assert_eq!(status(&repo), pairs(&[("M ", "a.txt")]));
     assert_eq!(std::fs::read(repo.join(".git/COMMIT_EDITMSG")).ok(), message_file, "nothing was written");

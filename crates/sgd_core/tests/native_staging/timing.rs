@@ -188,7 +188,7 @@ fn profile_parts() {
         let odb = repo.odb().unwrap();
         let mut ids = Vec::new();
         time("A odb.write, cold, relaxed flush", &mut || {
-            let _relaxed = sgd_core::native_write::relaxed_for_tests();
+            let _relaxed = sgd_core::native_write::flush::nothing_for_tests();
             for n in &names {
                 let bytes = std::fs::read(dir.join(n)).unwrap();
                 ids.push(odb.write(git2::ObjectType::Blob, &bytes).unwrap());
@@ -207,7 +207,7 @@ fn profile_parts() {
         let repo = git2::Repository::open(&dir).unwrap();
         let mut index = repo.index().unwrap();
         time("B index.add_frombuffer, cold, relaxed flush", &mut || {
-            let _relaxed = sgd_core::native_write::relaxed_for_tests();
+            let _relaxed = sgd_core::native_write::flush::nothing_for_tests();
             for n in &names {
                 let bytes = std::fs::read(dir.join(n)).unwrap();
                 index.add_frombuffer(&entry_of(n, git2::Oid::ZERO_SHA1), &bytes).unwrap();

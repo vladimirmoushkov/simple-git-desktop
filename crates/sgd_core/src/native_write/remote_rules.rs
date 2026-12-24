@@ -1,8 +1,15 @@
 //! The fetch rules of the remotes as Git applies them to a branch, whatever bytes a remote's name has: a remote that
 //! libgit2 cannot open by its name still counts where a branch must belong to one remote only.
+//!
+//! What was run to know it: `artifacts/nogit/design/negative-rules-behaviour.md` (the ids n02, u3 … are its lines and those of
+//! `auto-setup-merge-behaviour.md`). A [`Table`] keeps what the settings say and answers one question at a time, because the
+//! same negative rule means another thing for a branch that is looked for, for a reference and for a prune.
 
-use crate::config_value::{Choose, settings};
+use crate::config_value::{Choose, Read, Setting, Unusable, Why, all, settings, shown, shown_address};
+use crate::object_id::Format;
+use crate::process::git_error;
 use anyhow::Result;
+use std::collections::HashMap;
 
 /// A remote and the reference its rules map another one to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,72 +42,272 @@ fn as_text(name: &[u8], what: &str, operation: &str) -> Result<String> {
     })
 }
 
-/// For each remote (in the order of the configuration) that maps the remote's branch `source` anywhere: where to.
-pub(crate) fn tracking_refs_of(config: &git2::Config, source: &str, operation: &str) -> Result<Vec<Mapped>> {
-    mapped(config, operation, source.as_bytes(), |from, to| (from, to))
+/// Where a name leads by the rules of one remote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Found {
+    At(Vec<u8>),
+    /// A negative rule takes the name out.
+    Withheld,
+    Nothing,
 }
 
-/// For each remote whose rules write the tracking reference `tracking`: the remote's branch it is.
-pub(crate) fn sources_of(config: &git2::Config, tracking: &str, operation: &str) -> Result<Vec<Mapped>> {
-    mapped(config, operation, tracking.as_bytes(), |from, to| (to, from))
+/// A value of `remote.<name>.fetch` that is no rule. Git stops wherever it reads the rules of that remote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NoRule(String);
+
+impl NoRule {
+    fn of(text: &[u8]) -> NoRule {
+        // (an address can have been pasted here: never its password, and nothing that moves a cursor)
+        let text = String::from_utf8_lossy(text);
+        let shown = crate::config_value::without_sign_in(&text);
+        NoRule(
+            shown.chars().flat_map(|c| if c.is_control() { c.escape_default().collect() } else { vec![c] }).collect(),
+        )
+    }
 }
 
-/// The fetch rules of one remote.
+impl std::fmt::Display for NoRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "invalid refspec '{}'", self.0)
+    }
+}
+
+impl From<NoRule> for anyhow::Error {
+    fn from(bad: NoRule) -> anyhow::Error {
+        git_error(format!("fatal: {bad}"), 128)
+    }
+}
+
+struct Rule {
+    from: Vec<u8>,
+    /// Empty: what is fetched is stored nowhere.
+    to: Vec<u8>,
+}
+
+impl Rule {
+    fn is_pattern(&self) -> bool {
+        self.from.contains(&b'*')
+    }
+}
+
+/// The fetch rules of one remote. It is made once and only asked afterwards. The sheet `negative-rules-behaviour` says what a
+/// negative rule takes out, and that depends on what is asked (`tests/native_tracking_behaviour.rs`).
 #[derive(Default)]
-struct Rules {
-    remote: Vec<u8>,
-    /// `from:to`; the second is None in a rule without it.
-    rules: Vec<(Vec<u8>, Option<Vec<u8>>)>,
-    /// `^from`: branches of the remote that are left out.
-    left_out: Vec<Vec<u8>>,
+pub(crate) struct Table {
+    rules: Vec<Rule>,
+    withheld: Vec<Vec<u8>>,
 }
 
-impl Rules {
-    /// Whether a negative rule takes `name` out. As Git finds it (`refspec_find_negative_match`): `name` is looked for where
-    /// the patterns write *to*, and what that gives is compared with the negative rules. A tracking reference is therefore
-    /// left out with its branch; a branch asked for by its own name is so only where a rule without a `*` names it.
-    fn leave_out(&self, name: &[u8]) -> bool {
-        let sources = self.rules.iter().filter_map(|(from, to)| match from.contains(&b'*') {
-            true => other_side(to.as_ref().unwrap_or(from), from, name),
-            false => (from == name).then(|| from.clone()),
-        });
-        sources.into_iter().any(|source| self.left_out.iter().any(|out| other_side(out, out, &source).is_some()))
-    }
-}
-
-/// What the first rule of each remote makes of `name`; `sides` puts the side `name` is looked for on first.
-fn mapped(
-    config: &git2::Config,
-    operation: &str,
-    name: &[u8],
-    sides: impl for<'r> Fn(&'r [u8], &'r [u8]) -> (&'r [u8], &'r [u8]),
-) -> Result<Vec<Mapped>> {
-    let mut remotes: Vec<Rules> = Vec::new();
-    for rule in settings(config, "remote", "fetch").unsupported(operation)? {
-        let Some(remote) = &rule.middle else { continue };
-        let at = remotes.iter().position(|rules| rules.remote == *remote).unwrap_or_else(|| {
-            remotes.push(Rules { remote: remote.clone(), ..Rules::default() });
-            remotes.len() - 1
-        });
-        let rule = rule.bytes().unsupported(operation)?;
-        if let Some(out) = rule.strip_prefix(b"^") {
-            remotes[at].left_out.push(out.to_vec());
-            continue;
+impl Table {
+    pub fn read<'a>(texts: impl IntoIterator<Item = &'a [u8]>, ids: Format) -> std::result::Result<Table, NoRule> {
+        let mut table = Table::default();
+        for text in texts {
+            let bad = || NoRule::of(text);
+            if let Some(name) = text.strip_prefix(b"^") {
+                let is_id = name.len() == ids.zero_hex().len() && name.iter().all(u8::is_ascii_hexdigit);
+                if is_id || !is_a_side(name) {
+                    return Err(bad());
+                }
+                table.withheld.push(name.to_vec());
+                continue;
+            }
+            let text = text.strip_prefix(b"+").unwrap_or(text);
+            let colon = text.iter().rposition(|byte| *byte == b':');
+            let (from, to) = colon.map_or((text, None), |at| (&text[..at], Some(&text[at + 1..])));
+            let side = |name: &[u8]| name.is_empty() || is_a_side(name);
+            let stars = |name: &[u8]| name.contains(&b'*');
+            if !side(from) || !to.is_none_or(side) || stars(from) != to.is_some_and(stars) {
+                return Err(bad());
+            }
+            table.rules.push(Rule { from: from.to_vec(), to: to.unwrap_or_default().to_vec() });
         }
-        let rule = rule.strip_prefix(b"+").unwrap_or(rule);
-        remotes[at].rules.push(match rule.iter().position(|byte| *byte == b':') {
-            Some(colon) => (rule[..colon].to_vec(), Some(rule[colon + 1..].to_vec())),
-            None => (rule.to_vec(), None),
-        });
+        Ok(table)
     }
-    let found = remotes.into_iter().filter(|remote| !remote.leave_out(name)).filter_map(|remote| {
-        let reference = remote.rules.iter().find_map(|(from, to)| {
-            let (asked, other) = sides(from, to.as_ref()?);
-            other_side(asked, other, name)
-        })?;
-        Some(Mapped { remote: remote.remote, reference })
-    });
-    Ok(found.collect())
+
+    fn withholds(&self, name: &[u8]) -> bool {
+        self.withheld.iter().any(|pattern| other_side(pattern, pattern, name).is_some())
+    }
+
+    /// Whether a negative rule holds its hand over `name`: a prune leaves the reference, and it's no copy of anything. It does
+    /// where a pattern writes the reference from a branch that is taken out (n02), and where a rule names it as a branch to
+    /// fetch and it's taken out itself, so a local branch under its server's name stays (s1). What a rule writes under
+    /// another name isn't covered: a prune deletes it (n09).
+    pub fn keeps(&self, name: &[u8]) -> bool {
+        if self.withholds(name) && self.rules.iter().any(|rule| rule.from == name) {
+            return true;
+        }
+        let patterns = self.rules.iter().filter(|rule| rule.is_pattern());
+        patterns.filter_map(|rule| other_side(&rule.to, &rule.from, name)).any(|source| self.withholds(&source))
+    }
+
+    /// The reference the remote's branch `source` is stored in. A negative rule counts where another rule names the branch
+    /// (n09), and where the branch's own name is one that a pattern writes, as in a mirror (n14): both are what `keeps` says.
+    /// Beside any other pattern the old reference is still found (n02).
+    pub fn stored(&self, source: &[u8]) -> Found {
+        if self.keeps(source) {
+            return Found::Withheld;
+        }
+        let place = self.rules.iter().find_map(|rule| other_side(&rule.from, &rule.to, source));
+        place.map_or(Found::Nothing, Found::At)
+    }
+
+    /// The remote's branch the reference `place` is a copy of: by the first rule that writes it (u3).
+    pub fn source(&self, place: &[u8]) -> Found {
+        if self.keeps(place) {
+            return Found::Withheld;
+        }
+        let source = self.rules.iter().find_map(|rule| other_side(&rule.to, &rule.from, place));
+        source.map_or(Found::Nothing, Found::At)
+    }
+}
+
+/// Whether one side of a rule can be this: a name as `git check-ref-format --allow-onelevel --refspec-pattern` takes it, which
+/// needn't begin with `refs/`, with one `*` at most.
+fn is_a_side(name: &[u8]) -> bool {
+    let odd = |byte: &u8| *byte <= b' ' || *byte == 0x7f || b"~^:?[\\".contains(byte);
+    let has = |two: &[u8]| name.windows(2).any(|pair| pair == two);
+    let part = |part: &[u8]| !part.is_empty() && !part.starts_with(b".") && !part.ends_with(b".lock");
+    !name.iter().any(odd)
+        && !has(b"..")
+        && !has(b"@{")
+        && !name.ends_with(b".")
+        && name.iter().filter(|byte| **byte == b'*').count() <= 1
+        && name.split(|byte| *byte == b'/').all(part)
+}
+
+/// Asks the rules of every remote, in the order of the configuration, and gives the ones that have an answer.
+fn ask(config: &git2::Config, ids: Format, operation: &str, question: impl Fn(&Table) -> Found) -> Result<Vec<Mapped>> {
+    let values = settings(config, "remote", "fetch").unsupported(operation)?;
+    let mut remotes: Vec<(&[u8], Vec<&[u8]>)> = Vec::new();
+    for value in &values {
+        let Some(name) = value.middle.as_deref() else { continue };
+        let text = value.bytes().unsupported(operation)?;
+        match remotes.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, texts)) => texts.push(text),
+            None => remotes.push((name, vec![text])),
+        }
+    }
+    let mut found = Vec::new();
+    for (name, texts) in remotes {
+        if let Found::At(reference) = question(&Table::read(texts, ids)?) {
+            found.push(Mapped { remote: name.to_vec(), reference });
+        }
+    }
+    Ok(found)
+}
+
+/// For each remote (in the order of the configuration) that stores its branch `source` anywhere: where.
+pub(crate) fn tracking_refs_of(
+    config: &git2::Config,
+    ids: Format,
+    source: &str,
+    operation: &str,
+) -> Result<Vec<Mapped>> {
+    ask(config, ids, operation, |table| table.stored(source.as_bytes()))
+}
+
+/// For each remote whose rules write the reference `place`: the remote's branch it is.
+pub(crate) fn sources_of(config: &git2::Config, ids: Format, place: &str, operation: &str) -> Result<Vec<Mapped>> {
+    ask(config, ids, operation, |table| table.source(place.as_bytes()))
+}
+
+/// Why it can't be said what a branch follows.
+#[derive(Debug, Clone)]
+pub(crate) enum Unclear {
+    /// A fetch rule of the remote it follows is none.
+    Rule {
+        remote: String,
+        rule: NoRule,
+    },
+    Setting(Unusable),
+}
+
+impl From<Unusable> for Unclear {
+    fn from(setting: Unusable) -> Unclear {
+        Unclear::Setting(setting)
+    }
+}
+
+impl std::fmt::Display for Unclear {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unclear::Rule { remote, rule } => write!(f, "fatal: {rule} (a fetch rule of the remote '{remote}')"),
+            Unclear::Setting(setting) => setting.fmt(f),
+        }
+    }
+}
+
+/// What the local branches follow. The rules of a remote are read once, for all branches that follow it.
+pub(crate) struct Upstreams<'c> {
+    config: &'c git2::Config,
+    ids: Format,
+    /// The settings of all branches, when all are going to be asked about: `remote`, and `merge`.
+    known: Option<[Vec<Setting>; 2]>,
+    tables: HashMap<Vec<u8>, std::result::Result<Table, Unclear>>,
+}
+
+impl<'c> Upstreams<'c> {
+    /// For a question or two.
+    pub fn of_one(config: &'c git2::Config, ids: Format) -> Upstreams<'c> {
+        Upstreams { config, ids, known: None, tables: HashMap::new() }
+    }
+
+    /// For the list of branches.
+    pub fn of_all(config: &'c git2::Config, ids: Format) -> std::result::Result<Upstreams<'c>, Unclear> {
+        // (stable: the values of one branch stay in the order Git reads them)
+        let sorted = |key| {
+            settings(config, "branch", key).map(|mut found| {
+                found.sort_by(|a, b| a.middle.cmp(&b.middle));
+                found
+            })
+        };
+        let known = Some([sorted("remote")?, sorted("merge")?]);
+        Ok(Upstreams { known, ..Upstreams::of_one(config, ids) })
+    }
+
+    fn values(&self, branch: &str, which: usize) -> std::result::Result<Vec<Setting>, Unclear> {
+        let Some(known) = &self.known else {
+            return Ok(all(self.config, &format!("branch.{branch}.{}", ["remote", "merge"][which]))?);
+        };
+        let name = |setting: &Setting| setting.middle.as_deref().unwrap_or_default().cmp(branch.as_bytes());
+        let from = known[which].partition_point(|setting| name(setting).is_lt());
+        Ok(known[which][from..].iter().take_while(|setting| name(setting).is_eq()).cloned().collect())
+    }
+
+    /// The reference `<branch>@{upstream}` stands for, whether or not it is there: by the last `remote` and the first `merge`.
+    /// None where Git has none: nothing is followed, there is no such remote, or no rule stores what is followed.
+    pub fn of(&mut self, branch: &str) -> std::result::Result<Option<String>, Unclear> {
+        let (remotes, merges) = (self.values(branch, 0)?, self.values(branch, 1)?);
+        let (Some(remote), Some(merge)) = (remotes.last(), merges.first()) else { return Ok(None) };
+        let (name, merge) = (remote.bytes()?, merge.text()?);
+        if name == b"." {
+            return Ok(Some(merge.to_string()));
+        }
+        if name.is_empty() {
+            return Ok(None);
+        }
+        let remote = remote.text()?;
+        if !self.tables.contains_key(name) {
+            self.tables.insert(name.to_vec(), read_table(self.config, self.ids, remote));
+        }
+        match &self.tables[name] {
+            Err(unclear) => Err(unclear.clone()),
+            Ok(table) => match table.stored(merge.as_bytes()) {
+                Found::At(reference) => String::from_utf8(reference).map(Some).map_err(|_| {
+                    let setting = format!("remote.{remote}.fetch");
+                    Unusable { setting: shown(setting.as_bytes()), why: Why::NotText }.into()
+                }),
+                Found::Withheld | Found::Nothing => Ok(None),
+            },
+        }
+    }
+}
+
+fn read_table(config: &git2::Config, ids: Format, remote: &str) -> std::result::Result<Table, Unclear> {
+    let rules = all(config, &format!("remote.{remote}.fetch"))?;
+    let texts = rules.iter().map(Setting::bytes).collect::<Read<Vec<&[u8]>>>()?;
+    let named = |rule| Unclear::Rule { remote: shown_address(remote).escape_debug().to_string(), rule };
+    Table::read(texts, ids).map_err(named)
 }
 
 /// `name` as the pattern `from` (with one `*`, or none) has it, written with the pattern `to`.
@@ -126,5 +333,50 @@ mod tests {
         assert_eq!(other_side(b"refs/heads/aba*ba", b"r/*", b"refs/heads/aba"), None);
         assert_eq!(other_side(b"refs/heads/m", b"r/m", b"refs/heads/m").unwrap(), b"r/m");
         assert_eq!(other_side(b"refs/heads/m", b"", b"refs/heads/m"), None);
+    }
+
+    /// Each line was run with Git 2.56.1 (`git rev-parse main@{upstream}` with that value beside a rule in order).
+    #[test]
+    fn what_is_no_rule() {
+        let read = |text: &str| Table::read([text.as_bytes()], Format::Sha1).map(|_| ());
+        let id = "1".repeat(40);
+        for rule in ["^HEAD", "^@", "^-x", "^side", "^*", "^+", "^+refs/heads/a", "+", ":", "", ":refs/remotes/two/x"] {
+            assert_eq!(read(rule), Ok(()), "{rule}");
+        }
+        for rule in [&format!("^{}", &id[1..]), &format!("^{}*", &id[1..]), &format!("^{}", "1".repeat(64)), &id] {
+            assert_eq!(read(rule), Ok(()), "{rule}");
+        }
+        let odd = ["a*b*", "side:", ":", "a..b", "a b", "side.lock", "refs/heads/", "/x", "^a", "~x", "", &id];
+        for rule in odd.map(|name| format!("^{name}")).iter().chain(&["A".repeat(40)].map(|id| format!("^{id}"))) {
+            assert!(read(rule).is_err(), "{rule}");
+        }
+        for rule in ["refs/heads/*", "refs/heads/*:x", "a*b*:c*d*", "refs/heads/a b:refs/x", "a/*:b/a..b*"] {
+            assert!(read(rule).is_err(), "{rule}");
+        }
+    }
+
+    #[test]
+    fn what_is_no_rule_is_shown_without_a_password() {
+        let shown = NoRule::of(b"^https://me:secret@host/a\x1b[1m\n").to_string();
+        assert!(!shown.contains("secret") && !shown.contains(char::is_control) && shown.contains("host/a"), "{shown}");
+    }
+
+    /// Lines that no twin has, run with Git 2.56.1.
+    #[test]
+    fn a_negative_rule_beside_other_patterns() {
+        let table = |rules: &[&str]| Table::read(rules.iter().map(|rule| rule.as_bytes()), Format::Sha1).unwrap();
+        let (all, side, place) = ("+refs/heads/*:refs/remotes/two/*", b"refs/heads/side", b"refs/remotes/two/side");
+        let at = |name: &[u8]| Found::At(name.to_vec());
+        for (rules, stored, source) in [
+            (vec!["+refs/heads/s*:refs/heads/s*", all, "^refs/heads/side"], Found::Withheld, Found::Withheld),
+            (vec!["+refs/heads/a/*:refs/heads/*", all, "^refs/heads/a/side"], Found::Withheld, at(side)),
+            (vec!["+refs/heads/a/*:refs/heads/*", all, "^refs/heads/side"], at(place), Found::Withheld),
+            (vec!["+refs/heads/other:refs/heads/side", all, "^refs/heads/other"], at(place), at(side)),
+            (vec![all, "+refs/heads/other:refs/remotes/two/side", "^refs/heads/other"], at(place), at(side)),
+            (vec!["+refs/heads/a/*:refs/remotes/two/*", all, "^refs/heads/a/side"], at(place), Found::Withheld),
+            (vec!["refs/heads/side", all], at(place), at(side)),
+        ] {
+            assert_eq!((table(&rules).stored(side), table(&rules).source(place)), (stored, source), "{rules:?}");
+        }
     }
 }

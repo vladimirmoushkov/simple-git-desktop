@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{App, Entity, Task, TestAppContext};
 use sgd_workspace::commands::{CommandRegistry, history_commands};
-use sgd_workspace::dialogs::DialogModel;
+use sgd_workspace::dialogs::{ConfirmationDialog, DialogDefault, DialogModel};
+use sgd_workspace::header::SavePathDialog;
 use sgd_workspace::platform::{
     ClipboardService, EditorLauncher, FileFilter, FilePicker, ShellLaunchError, ShellLauncher,
 };
@@ -99,6 +100,8 @@ impl EditorLauncher for FakeEditor {
 struct FakeFiles {
     answer: Option<String>,
     asked: RefCell<Vec<String>>,
+    /// The system has no save dialog.
+    unavailable: std::cell::Cell<bool>,
 }
 
 impl FilePicker for FakeFiles {
@@ -124,6 +127,9 @@ impl FilePicker for FakeFiles {
         filters: &[FileFilter],
         _: &mut App,
     ) -> Task<anyhow::Result<Option<String>>> {
+        if self.unavailable.get() {
+            return Task::ready(Err(anyhow::anyhow!("File dialogs are not available.")));
+        }
         self.asked.borrow_mut().push(format!(
             "{title} | {} | {} | {}",
             suggested.unwrap_or(""),
@@ -146,7 +152,11 @@ fn install(h: &Harness, cx: &mut TestAppContext, terminal: bool, answer: Option<
         clipboard: Rc::new(FakeClipboard::default()),
         shell: Arc::new(FakeShell { terminal, ..FakeShell::default() }),
         editor: Arc::new(FakeEditor::default()),
-        files: Rc::new(FakeFiles { answer: answer.map(|path| path.display().to_string()), asked: RefCell::default() }),
+        files: Rc::new(FakeFiles {
+            unavailable: Default::default(),
+            answer: answer.map(|path| path.display().to_string()),
+            asked: RefCell::default(),
+        }),
     };
     let platform = HistoryPlatform {
         clipboard: fakes.clipboard.clone(),
@@ -232,6 +242,58 @@ fn error_summary(h: &Harness, cx: &mut TestAppContext) -> Option<String> {
 
 fn lines(directory: &Path, args: &[&str]) -> Vec<String> {
     run(directory, args).lines().map(str::to_string).collect()
+}
+
+// ---------------------------------------------------------------------------------------------- published
+
+/// `linear` with the upstream `origin/main` at commit number `pushed`.
+fn pushed(sandbox: &Sandbox, name: &str, pushed: usize) -> PathBuf {
+    let (repo, ids) = linear(sandbox, name, 4);
+    run(&repo, &["remote", "add", "origin", "https://example.invalid/station.git"]);
+    run(&repo, &["update-ref", "refs/remotes/origin/main", &ids[pushed - 1]]);
+    run(&repo, &["branch", "--set-upstream-to=origin/main"]);
+    repo
+}
+
+fn cancel(h: &Harness, cx: &mut TestAppContext) {
+    let current = h.dialogs.read_with(cx, |dialogs, _| dialogs.current().cloned()).expect("a dialog is open");
+    cx.update(|cx| current.cancel(cx));
+    pump(cx, |cx| !h.is_dialog_open(cx));
+}
+
+fn subtitle_after_reading<D: DialogModel>(cx: &mut TestAppContext, dialog: &Entity<D>) -> String {
+    assert!(pump(cx, |cx| !dialog.read_with(cx, |dialog, _| dialog.dialog().is_loading())));
+    dialog.read_with(cx, |dialog, _| dialog.dialog().subtitle.clone().unwrap_or_default().to_string())
+}
+
+#[gpui::test]
+fn undo_and_squash_say_when_the_commits_are_already_on_the_remote(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("published");
+    for (up_to, undo, squash) in [
+        (4, "Already on origin: the next push must replace it.", "Already on origin: the next push must replace them."),
+        (3, "", "Some are already on origin: the next push must replace them."),
+        (2, "", ""),
+    ] {
+        let repo = pushed(&sandbox, &format!("repo{up_to}"), up_to);
+        let h = Harness::open(cx, &repo);
+        h.enter_history(cx);
+        select(&h, cx, &["commit 4", "commit 3"]);
+        assert!(execute(&h, cx, history_commands::SQUASH_COMMITS));
+        let dialog = h.wait_dialog::<SquashDialog>(cx);
+        let said = subtitle_after_reading(cx, &dialog);
+        assert!(
+            said.ends_with(&format!("Later commits are kept on top of it. {squash}").trim_end().to_string()),
+            "{said}"
+        );
+        cancel(&h, cx);
+
+        select(&h, cx, &["commit 4"]);
+        assert!(execute(&h, cx, history_commands::UNDO_COMMIT));
+        let dialog = h.wait_dialog::<UndoCommitDialog>(cx);
+        let said = subtitle_after_reading(cx, &dialog);
+        assert!(said.ends_with(&format!("the commit before it. {undo}").trim_end().to_string()), "{said}");
+        cancel(&h, cx);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------- squash
@@ -670,6 +732,62 @@ fn exporting_a_patch_saves_git_s_patch_and_opens_it(cx: &mut TestAppContext) {
     assert_eq!(fakes.editor.calls.lock().unwrap()[0].1, target.display().to_string());
 }
 
+/// Where there is no save dialog the path is typed, starting in the checkout, and a file that is there is replaced
+/// only after a question that names it.
+#[gpui::test]
+fn a_typed_patch_path_never_replaces_a_file_without_asking(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("export_typed");
+    let repo = sandbox.repository("repo", &[("a.txt", "one\n")]);
+    sandbox.write(&repo, "a.txt", "one\ntwo\n");
+    let h = Harness::open(cx, &repo);
+    let fakes = install(&h, cx, true, None);
+    fakes.files.unavailable.set(true);
+    let item = h.unstaged(cx, "a.txt");
+    h.changes.update(cx, |changes, cx| changes.select(Some(&item), cx));
+    assert!(pump(cx, |cx| can_execute(&h, cx, history_commands::EXPORT_PATCH)));
+    let dialogs = h.dialogs.clone();
+    let typed = |cx: &mut TestAppContext| {
+        assert!(execute(&h, cx, history_commands::EXPORT_PATCH));
+        assert!(pump(cx, |cx| dialogs.read_with(cx, |dialogs, _| dialogs.is_open())), "nothing was asked");
+        let dialog = dialogs.read_with(cx, |dialogs, _| dialogs.current().cloned()).unwrap();
+        (dialog.downcast::<SavePathDialog>().expect("the path is asked"), dialog)
+    };
+    let confirmation = |cx: &mut TestAppContext| {
+        let found = |cx: &mut TestAppContext| {
+            dialogs.read_with(cx, |dialogs, _| dialogs.current().and_then(|d| d.downcast::<ConfirmationDialog>()))
+        };
+        assert!(pump(cx, |cx| found(cx).is_some()), "it did not ask before replacing");
+        let dialog = dialogs.read_with(cx, |dialogs, _| dialogs.current().cloned()).unwrap();
+        (dialog.downcast::<ConfirmationDialog>().unwrap(), dialog)
+    };
+
+    let (model, dialog) = typed(cx);
+    let offered = model.read_with(cx, |model, _| model.path_text());
+    assert!(normalized(&offered).ends_with("/repo/a.txt.patch"), "{offered}");
+    cx.update(|cx| dialog.accept(cx));
+    wait_notice(&h, cx, "Saved a.txt.patch");
+    let target = repo.join("a.txt.patch");
+    assert!(std::fs::read_to_string(&target).unwrap().contains("+two"));
+
+    std::fs::write(&target, "mine\n").unwrap();
+    let (_, dialog) = typed(cx);
+    cx.update(|cx| dialog.accept(cx));
+    let (model, dialog) = confirmation(cx);
+    model.read_with(cx, |model, _| {
+        assert_eq!(model.dialog().title.as_ref(), "Replace a.txt.patch?");
+        assert_eq!(model.dialog().default_button(), DialogDefault::Cancel);
+    });
+    cx.update(|cx| dialog.cancel(cx));
+    common::drain(cx, 100);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "mine\n");
+
+    let (_, dialog) = typed(cx);
+    cx.update(|cx| dialog.accept(cx));
+    let (_, dialog) = confirmation(cx);
+    cx.update(|cx| dialog.accept(cx));
+    assert!(pump(cx, |_| std::fs::read_to_string(&target).unwrap().contains("+two")), "not replaced");
+}
+
 #[gpui::test]
 fn cancelling_the_save_dialog_exports_nothing(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("export_cancel");
@@ -755,6 +873,52 @@ fn medium_fixture_history_matches_the_command_line(cx: &mut TestAppContext) {
         shown.sort();
         assert_eq!(shown, files);
     }
+}
+
+/// A squash whose signing program waits for the person: Cancel ends it, and nothing was changed. (The test executor runs the
+/// squash on the test thread, so the token is cancelled from a thread of its own.)
+#[cfg(unix)]
+#[gpui::test]
+fn a_squash_that_waits_for_the_signing_program_is_cancelled(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("squash_signing");
+    let (repo, _) = linear(&sandbox, "repo", 4);
+    let signer = sandbox.write(&repo, ".git/signer", "#!/bin/sh\necho started > .git/started\nsleep 60\n");
+    std::fs::set_permissions(&signer, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    run(&repo, &["config", "commit.gpgsign", "true"]);
+    run(&repo, &["config", "gpg.program", &signer.to_string_lossy()]);
+    let before = head(&repo);
+    let (h, _git) = Harness::open_native(cx, &repo);
+    h.enter_history(cx);
+    select(&h, cx, &["commit 3", "commit 2"]);
+    assert!(execute(&h, cx, history_commands::SQUASH_COMMITS));
+    let dialog = h.wait_dialog::<SquashDialog>(cx);
+    assert!(pump(cx, |cx| !dialog.read_with(cx, |dialog, _| dialog.dialog().is_loading())));
+    let asked = Rc::new(std::cell::Cell::new(false));
+    let _subscription = cx.update(|cx| {
+        let (asked, marker) = (asked.clone(), repo.join(".git/started"));
+        cx.subscribe(&h.operations, move |tracker, _: &sgd_workspace::operations::OperationEvent, cx| {
+            let tracker = tracker.read(cx);
+            let Some(operation) = tracker.running().iter().find(|op| op.text().starts_with("Squashing")) else {
+                return;
+            };
+            if asked.replace(true) {
+                return;
+            }
+            let (token, marker) = (operation.cancel_token().clone(), marker.clone());
+            std::thread::spawn(move || {
+                let give_up = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while !marker.exists() && std::time::Instant::now() < give_up {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                token.cancel();
+            });
+        })
+    });
+    h.accept(cx);
+    wait_notice(&h, cx, "Squash cancelled. Nothing was changed.");
+    assert!(asked.get() && repo.join(".git/started").exists());
+    assert_eq!(head(&repo), before);
+    assert!(!repo.join(".git/HEAD.lock").exists());
 }
 
 // ---------------------------------------------------------------------------------------------- instant dialogs

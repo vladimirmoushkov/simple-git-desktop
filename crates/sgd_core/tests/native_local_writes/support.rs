@@ -25,7 +25,9 @@ pub fn environment() -> &'static Environment {
         let home = root.join("home");
         std::fs::create_dir_all(&home).unwrap();
         let global = home.join("global.gitconfig");
-        std::fs::write(&global, "").unwrap();
+        // (without this Git tidies the repository behind the test's back, long after its command has ended: it removed a
+        // file from .git/worktrees between two looks)
+        std::fs::write(&global, "[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n").unwrap();
         Environment { root, home, global }
     })
 }

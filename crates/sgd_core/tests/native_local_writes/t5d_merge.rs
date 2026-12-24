@@ -295,7 +295,7 @@ fn a_missing_branch_unrelated_histories_and_a_moved_head_are_refused_like_git() 
     }
     // a head that is not the one the caller saw
     let cancel = Cancel::new();
-    let stale = "0123456789012345678901234567890123456789";
+    let stale = &"0123456789".repeat(7)[..crate::common::id_digits()];
     let o = oracle(T0 + 300).merge_branch(&location(&pair.git), "main", stale, "side", None, &cancel).unwrap_err();
     let n = native_dated(T0 + 300).merge_branch(&pair.location(), "main", stale, "side", None, &cancel).unwrap_err();
     assert_eq!(o.to_string(), n.to_string());
@@ -623,6 +623,18 @@ fn the_cleanup_refusal_applies_only_where_a_message_is_cleaned() {
     same_text("a true merge with commit.cleanup=default", &pair, &o, &n);
 }
 
+/// What a hook adds to a merge's message is tidied as Git tidies it: a vertical tab or a form feed is no white space.
+#[test]
+fn a_hooks_vertical_tab_and_form_feed_stay_in_a_merges_message() {
+    let sb = Sandbox::new("t5dm_vertical_tab");
+    let pair = clean_merge_history(&sb);
+    install_hook(&pair, "commit-msg", "printf '\\n\\n\\n\\013\\nadded\\014\\n\\n\\014 \\t\\n\\n' >> \"$1\"");
+    let (o, n) = merge_both(&pair, "side", T0 + 300);
+    assert!(o.is_ok(), "{o:?}");
+    assert!(head_commit_text(&pair.git).contains("\u{b}\nadded\u{c}\n\n\u{c}\n"), "Git keeps them");
+    same_text("a merge whose hook adds a vertical tab", &pair, &o, &n);
+}
+
 // ---------------------------------------------------------------------------------------- L4 of the second recheck
 
 /// Git reads `commit.cleanup` before it looks at the branches, and takes only `default`, `whitespace`, `strip`,
@@ -774,6 +786,59 @@ impl Drop for Kept {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755));
         }
+    }
+}
+
+/// The objects of a merge that conflicts are written before a file or the index is touched: when they cannot be (as with
+/// a full disk), nothing has changed. Then every object the conflict's entries name is there.
+#[cfg(unix)]
+#[test]
+fn a_conflict_whose_objects_cannot_be_written_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("t5dm_objects_read_only");
+    let pair = history(
+        &sb,
+        |d| {
+            replace_line(d, "a.txt", "line 2", "side two");
+            commit_all(d, T0 + 100, "side work");
+        },
+        |d| {
+            replace_line(d, "a.txt", "line 2", "main two");
+            commit_all(d, T0 + 200, "main work");
+        },
+    );
+    let d = &pair.native;
+    let objects = git_dir(d).join("objects");
+    let rights = |mode: u32| {
+        let folders = std::fs::read_dir(&objects).unwrap().map(|entry| entry.unwrap().path());
+        for folder in folders.filter(|path| path.is_dir()).chain([objects.clone()]) {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    let state = || (std::fs::read(git_dir(d).join("index")).unwrap(), read(d, "a.txt"), head_id(d));
+    let before = state();
+    let merge = || {
+        let head = head_id(d);
+        native_dated(T0 + 300).merge_branch(&pair.location(), "main", &head, "side", None, &sgd_core::Cancel::new())
+    };
+    rights(0o555);
+    if std::fs::write(objects.join("probe"), "").is_ok() {
+        rights(0o755);
+        evidence("merge objects", "not run: a folder's rights stop nothing here");
+        return;
+    }
+    let stopped = merge();
+    rights(0o755);
+    let error = stopped.expect_err("nothing can be written").to_string();
+    assert!(!error.contains("CONFLICT"), "{error}");
+    assert!(state() == before, "nothing changed: {error}");
+    assert!(lock_files(d).is_empty(), "{:?}", lock_files(d));
+    let error = merge().expect_err("the conflict").to_string();
+    assert!(error.contains("CONFLICT (content): Merge conflict in a.txt"), "{error}");
+    let stages = git_ok(d, &["ls-files", "-u"]);
+    assert_eq!(stages.lines().count(), 3, "{stages}");
+    for line in stages.lines() {
+        git_ok(d, &["cat-file", "-e", line.split(' ').nth(1).unwrap()]);
     }
 }
 

@@ -531,10 +531,10 @@ impl RepositorySettingsDialog {
             let cancel = work.cancel.clone();
             let state = cx
                 .background_executor()
-                .spawn(async move {
+                .spawn(crate::threading::guarded(async move {
                     git.turn_off_git_speed_ups(&location, &cancel)?;
                     git.read_native_refresh(&location)
-                })
+                }))
                 .await?;
             this.update(cx, |dialog, cx| {
                 dialog.native_refresh = Some(state);
@@ -715,7 +715,9 @@ impl RepositorySettingsDialog {
                     let (git, repository, name, token, authentication) =
                         (git.clone(), repository.clone(), name.clone(), token.clone(), core_authentication.clone());
                     cx.background_executor()
-                        .spawn(async move { git.check_remote(&repository, &name, &token, authentication.as_ref()) })
+                        .spawn(crate::threading::guarded(async move {
+                            git.check_remote(&repository, &name, &token, authentication.as_ref())
+                        }))
                         .await
                 })
                 .await;
@@ -766,14 +768,16 @@ impl RepositorySettingsDialog {
             cx,
             async move |this, cx, _| {
                 let name = remote.name.clone();
-                let page =
-                    cx.background_executor().spawn(async move { git.get_remote_page_for(&repository, &name) }).await?;
+                let page = cx
+                    .background_executor()
+                    .spawn(crate::threading::guarded_read(async move { git.get_remote_page_for(&repository, &name) }))
+                    .await?;
                 let Some(page) = page else {
                     this.update(cx, |dialog, cx| dialog.set_status(Some("This remote has no website."), false, cx))?;
                     return Ok(None);
                 };
                 cx.background_executor()
-                    .spawn(async move { shell.open_uri(&page) })
+                    .spawn(crate::threading::caught_into(async move { shell.open_uri(&page) }))
                     .await
                     .map_err(anyhow::Error::new)?;
                 Ok(None)
@@ -817,7 +821,10 @@ impl RepositorySettingsDialog {
         self.account_task = cx.spawn(async move |this, cx| {
             let result = async {
                 let git = git.await?;
-                cx.background_executor().spawn(async move { git.list_github_accounts(&cancel) }).await.ok()
+                cx.background_executor()
+                    .spawn(crate::threading::guarded_read(async move { git.list_github_accounts(&cancel) }))
+                    .await
+                    .ok()
             }
             .await;
             let _ = this.update(cx, |dialog, cx| {
@@ -868,8 +875,10 @@ impl RepositorySettingsDialog {
                         let (checkout, main) = (entry.checkout_path.clone(), entry.main_path.clone());
                         let chosen = cx
                             .background_executor()
-                            .spawn(async move { if Path::new(&checkout).is_dir() { checkout } else { main } })
-                            .await;
+                            .spawn(crate::threading::caught(async move {
+                                if Path::new(&checkout).is_dir() { checkout } else { main }
+                            }))
+                            .await?;
                         this.update(cx, |dialog, cx| {
                             dialog.path = Some(chosen.clone());
                             dialog.state.subtitle = Some(chosen.clone().into());
@@ -882,7 +891,10 @@ impl RepositorySettingsDialog {
                     Some(session) => session.location,
                     None => {
                         let (opener, path) = (git.clone(), path.unwrap_or_default());
-                        cx.background_executor().spawn(async move { opener.open(Path::new(&path)) }).await?
+                        cx
+                            .background_executor()
+                            .spawn(crate::threading::guarded_read(async move { opener.open(Path::new(&path)) }))
+                            .await?
                     }
                 };
                 if !PathKeys::same(Some(&location.common_directory.to_string_lossy()), Some(&entry.common_directory)) {
@@ -895,7 +907,10 @@ impl RepositorySettingsDialog {
                 // Under the built-in engine: the drive and Git's own speed-ups, for Refresh from file changes.
                 if this.read_with(cx, |dialog, _| dialog.refresh_offered())? {
                     let (reader, place) = (git.clone(), location.clone());
-                    let state = cx.background_executor().spawn(async move { reader.read_native_refresh(&place) }).await;
+                    let state = cx
+                        .background_executor()
+                        .spawn(crate::threading::guarded_read(async move { reader.read_native_refresh(&place) }))
+                        .await;
                     this.update(cx, |dialog, cx| {
                         dialog.native_refresh = state.ok();
                         cx.notify();
@@ -904,7 +919,9 @@ impl RepositorySettingsDialog {
                 let (lister, place) = (git.clone(), location.clone());
                 let (names, unusable) = cx
                     .background_executor()
-                    .spawn(async move { lister.list_remotes(&place).and_then(|n| Ok((n, lister.unusable_remotes(&place)?))) })
+                    .spawn(crate::threading::guarded_read(async move {
+                        lister.list_remotes(&place).and_then(|n| Ok((n, lister.unusable_remotes(&place)?)))
+                    }))
                     .await?;
                 let preferred = names.iter().find(|name| name.as_str() == "origin").or_else(|| names.first()).cloned();
                 let (git_for_state, location_for_state) = (git.clone(), location.clone());
@@ -1268,7 +1285,10 @@ async fn read_remote_core(
         (dialog.remote_read, token)
     })?;
     let (reader, place, which) = (git, repository.clone(), name.clone());
-    let remote = cx.background_executor().spawn(async move { reader.get_remote(&place, &which) }).await?;
+    let remote = cx
+        .background_executor()
+        .spawn(crate::threading::guarded_read(async move { reader.get_remote(&place, &which) }))
+        .await?;
     if cancel.is_cancelled() || token.is_cancelled() {
         return Err(anyhow::Error::new(sgd_core::Cancelled));
     }
@@ -1359,7 +1379,9 @@ impl DialogModel for RepositorySettingsDialog {
             let updated = Remote { name: name.clone(), url, account };
             if remote.is_new || saved_remote.as_ref() != Some(&updated) {
                 let (writer, place, written, add) = (git, repository.clone(), updated.clone(), remote.is_new);
-                cx.background_executor().spawn(async move { writer.save_remote(&place, &written, add) }).await?;
+                cx.background_executor()
+                    .spawn(crate::threading::guarded(async move { writer.save_remote(&place, &written, add) }))
+                    .await?;
             }
             this.update(cx, |dialog, cx| {
                 let common = repository.common_directory.to_string_lossy().into_owned();

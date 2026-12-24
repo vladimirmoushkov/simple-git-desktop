@@ -27,6 +27,8 @@ pub struct GitOperationProgress {
     transfer: bool,
     finishing: AtomicBool,
     transferring: AtomicBool,
+    /// The row says that the signing program is waited for.
+    signing: AtomicBool,
 }
 
 impl GitOperationProgress {
@@ -54,6 +56,7 @@ impl GitOperationProgress {
             transfer,
             finishing: AtomicBool::new(false),
             transferring: AtomicBool::new(false),
+            signing: AtomicBool::new(false),
         }
     }
 
@@ -63,19 +66,30 @@ impl GitOperationProgress {
     }
 
     pub fn report(&self, value: Progress) {
+        if value.phase == Progress::SIGNING {
+            // Cancel is there while the program is waited for, also in an operation that has none otherwise
+            let text = format!("{}…", Progress::SIGNING);
+            self.finishing.store(false, Ordering::SeqCst);
+            self.signing.store(true, Ordering::SeqCst);
+            self.operation.wait_for_program(&text);
+            return self.mirror(&text);
+        }
+        let signed = self.signing.swap(false, Ordering::SeqCst);
         if !value.can_cancel && !self.finishing.swap(true, Ordering::SeqCst) {
             self.sign_in.stop();
             if self.transfer {
                 self.operation.enter_finishing(Some(Self::FINISHING_TEXT));
                 self.mirror(Self::FINISHING_TEXT);
             } else {
-                self.operation.enter_finishing(None);
+                self.operation.enter_finishing(signed.then(|| format!("{}…", self.subject)).as_deref());
             }
         }
         let text = match value.phase.as_str() {
             Progress::WAITING => Some(Self::WAITING_TEXT.to_string()),
             // Keep the operation's own text; the sign-in hint replaces it if nothing arrives.
             Progress::CONNECTING => return,
+            // the signing program has ended and the operation goes on
+            Progress::FINISHING if value.can_cancel && signed => Some(format!("{}…", self.subject)),
             Progress::FINISHING => (self.is_finishing() && self.transfer).then(|| Self::FINISHING_TEXT.to_string()),
             _ => {
                 if !self.transferring.swap(true, Ordering::SeqCst) {

@@ -239,6 +239,16 @@ impl TestHost {
     /// A disposable repository with a private Git configuration, opened as the shell's checkout. `None` when Git is
     /// not installed (the caller skips the test).
     pub fn open_checkout(&self, name: &str) -> Option<(Git, RepositoryLocation, PathBuf)> {
+        self.open_checkout_over(name, false)
+    }
+
+    /// `open_checkout` over the Git program, for the tests of Git's speed-ups: the built-in engine uses neither the
+    /// file monitor nor the untracked cache, so the app offers them on the command route only.
+    pub fn open_command_checkout(&self, name: &str) -> Option<(Git, RepositoryLocation, PathBuf)> {
+        self.open_checkout_over(name, true)
+    }
+
+    fn open_checkout_over(&self, name: &str, command: bool) -> Option<(Git, RepositoryLocation, PathBuf)> {
         let executable = test_git()?;
         let config = self.root.join("gitconfig");
         std::fs::write(
@@ -259,7 +269,16 @@ impl TestHost {
             init.env(key, value);
         }
         assert!(init.status().ok()?.success(), "git init failed");
-        let git = Git::with_environment(executable, variables);
+        // The engine under test reads the same identity from the repository: libgit2 holds the places of the global
+        // configuration once for the whole test process, so no test may name its own.
+        use std::io::Write as _;
+        let local = Path::new(&directory).join(".git").join("config");
+        let identity = "[user]\n\tname = Test\n\temail = test@example.invalid\n";
+        std::fs::OpenOptions::new().append(true).open(local).ok()?.write_all(identity.as_bytes()).ok()?;
+        let git = match command {
+            true => Git::with_environment(executable, variables),
+            false => Git::native(Vec::<(String, String)>::new()),
+        };
         let location = git.open(Path::new(&directory)).ok()?;
         *self.shell.checkout.borrow_mut() = Some(OpenCheckout {
             git: git.clone(),

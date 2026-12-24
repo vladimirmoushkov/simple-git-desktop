@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use gpui::{App, Entity, SharedString};
 
-use crate::commands::{CommandHandler, CommandRegistry, repository_commands, workspace_commands};
+use crate::commands::{CommandHandler, CommandRegistry, changes_commands, repository_commands, workspace_commands};
 use crate::header::{SyncRules, SyncState, SyncVerb};
 use crate::workflow::WorkspaceSession;
 
@@ -81,6 +81,7 @@ impl SyncViewModel {
             SyncVerb::Pull => Some(repository_commands::PULL),
             SyncVerb::Push | SyncVerb::Publish => Some(repository_commands::PUSH),
             SyncVerb::Resolve => Some(workspace_commands::OPEN_TERMINAL),
+            SyncVerb::Commit => Some(changes_commands::COMMIT),
             SyncVerb::Configure => Some(CONFIGURE_REMOTE),
             _ => None,
         }

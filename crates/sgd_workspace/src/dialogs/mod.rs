@@ -110,6 +110,15 @@ impl DialogState {
         }
     }
 
+    /// Adds a sentence found behind the open dialog after its subtitle; `None` adds nothing.
+    pub fn add_to_subtitle<T: 'static>(&mut self, sentence: Option<String>, cx: &mut Context<T>) {
+        if let Some(sentence) = sentence {
+            let subtitle = self.subtitle.take().unwrap_or_default();
+            self.subtitle = Some(format!("{subtitle} {sentence}").into());
+            cx.notify();
+        }
+    }
+
     pub fn has_subtitle(&self) -> bool {
         self.subtitle.as_ref().is_some_and(|s| !s.is_empty())
     }
@@ -273,7 +282,8 @@ pub trait DialogModel: EventEmitter<DialogEvent> + Sized + 'static {
 
 /// Cancelling may stop Git processes; that work runs on a worker, not the UI thread (C#: `OffUiCancellation`).
 pub(crate) fn cancel_off_ui<T>(token: Cancel, cx: &mut Context<T>) {
-    cx.background_spawn(async move { token.cancel() }).detach();
+    // (a panic in it has nobody to tell: the guard only keeps the app)
+    cx.background_spawn(crate::threading::caught(async move { token.cancel() })).detach();
 }
 
 fn close<D: DialogModel>(dialog: &mut D, accepted: bool, cx: &mut Context<D>) {

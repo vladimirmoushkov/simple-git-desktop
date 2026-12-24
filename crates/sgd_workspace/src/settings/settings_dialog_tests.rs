@@ -465,7 +465,7 @@ pub(super) fn entry_for(location: &sgd_core::RepositoryLocation, directory: &std
 #[gpui::test]
 async fn repository_settings_show_the_state_read_behind_and_apply_a_change_after_save(cx: &mut TestAppContext) {
     let mut host = TestHost::new(cx);
-    let Some((_, location, directory)) = host.open_checkout("tended") else { return };
+    let Some((_, location, directory)) = host.open_command_checkout("tended") else { return };
     let read = std::sync::Arc::new(FakeRead(std::sync::Mutex::new(Ok(off()))));
     host.host.speed_up_read = read.clone();
     let entry = entry_for(&location, &directory);
@@ -515,7 +515,7 @@ async fn repository_settings_show_the_state_read_behind_and_apply_a_change_after
 #[gpui::test]
 async fn repository_settings_explain_why_part_of_the_speed_up_cannot_run_or_could_not_be_read(cx: &mut TestAppContext) {
     let mut host = TestHost::new(cx);
-    let Some((_, location, directory)) = host.open_checkout("remote-drive") else { return };
+    let Some((_, location, directory)) = host.open_command_checkout("remote-drive") else { return };
     let network = GitSpeedUpState {
         file_monitor_supported: false,
         file_monitor_unavailable: Some("Git's file monitor does not run on a network drive.".into()),

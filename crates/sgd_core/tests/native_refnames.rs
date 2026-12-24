@@ -2,7 +2,7 @@
 //! capitals (`Main` and `main`), and what a clone that had to fall back to a plain fetch (a name that is not text) keeps:
 //! `refs/remotes/origin/HEAD`, every tag, and one download of the pack. Git keeps such references in `packed-refs`, and so
 //! does the engine. Same rules as `native_g2.rs`: gated by `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`.
-#![cfg(any(windows, target_os = "linux"))]
+#![cfg(any(windows, target_os = "linux", target_os = "macos"))]
 
 #[path = "native_transport/harness.rs"]
 mod harness;
@@ -23,7 +23,7 @@ macro_rules! gated {
 
 fn engine() -> Git {
     init();
-    Git::native(harness::engine_variables())
+    harness::git(harness::engine_variables())
 }
 
 fn no_launch<T>(body: impl FnOnce() -> T) -> T {

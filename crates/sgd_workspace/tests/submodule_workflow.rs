@@ -9,6 +9,8 @@
 //! detached: the test waits for the operation to end (`settle`) where C# awaited `Finish`.
 
 mod common;
+#[path = "../../sgd_core/tests/common/renaming_server.rs"]
+mod renaming;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -830,4 +832,25 @@ fn a_detached_checkout_with_commits_on_no_branch_names_them_before_it_moves(cx: 
     });
     harness.cancel(cx, &question);
     harness.settle(cx);
+}
+
+/// A server that offers a branch no reference can have the name of: the submodule is added, and the notice says what is left out.
+#[gpui::test]
+fn a_submodule_is_added_with_a_notice_about_a_name_that_was_left_out(cx: &mut TestAppContext) {
+    let fixture = fixture("sm-left-out");
+    let docs = fixture.sandbox.init("upstreams/docs");
+    commit(&fixture.sandbox, &docs, "README.md", "# docs\n", "Start docs");
+    run(&docs, &["branch", "bad-name"]);
+    let port = renaming::renaming_server(&docs, &[("refs/heads/bad-name", "refs/heads/bad~name")]);
+    let harness = Header::opened_with(cx, &fixture.root, Git::native(Vec::<(String, String)>::new()));
+    assert!(harness.execute(cx, ids::ADD));
+    let dialog = harness.dialog::<AddSubmoduleDialog>(cx);
+    let (url, path) = dialog.read_with(cx, |d, _| (d.url, d.path));
+    harness.set_text(cx, &dialog, url, &format!("git://127.0.0.1:{port}/docs"));
+    harness.set_text(cx, &dialog, path, "docs");
+    harness.accept(cx, &dialog);
+    harness.settle(cx);
+    assert_eq!(harness.error(cx), None);
+    let notice = harness.notice(cx).expect("a notice");
+    assert!(notice.starts_with("Added docs · commit to record it. ") && notice.contains("bad~name"), "{notice}");
 }

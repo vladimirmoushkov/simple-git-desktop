@@ -51,7 +51,8 @@ pub fn state_overlay(text: SharedString, palette: &Palette) -> Div {
         .justify_center()
         .text_size(px(12.))
         .text_color(palette.text_muted)
-        .child(text)
+        // (a flex item of its own, so that a long sentence wraps and is not cut at both sides)
+        .child(div().min_w(px(0.)).px(px(12.)).text_center().child(text))
 }
 
 /// `element` grows by `factor` from a zero basis (C#: a `*` row of a `Grid`).

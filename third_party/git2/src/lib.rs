@@ -775,6 +775,24 @@ mod treebuilder;
 mod version;
 mod worktree;
 
+/// Whether NTFS may take `name`, one part of a path, for `.gitmodules`: also with dots, blanks or a stream behind it, and as
+/// one of the short names NTFS makes (added by Simple Git Desktop).
+pub fn is_gitmodules_on_ntfs(name: &[u8]) -> bool {
+    // libgit2 reads the name up to its NUL byte, whatever the length says; no file has a name with a NUL inside. That, and an
+    // error (a negative answer), count as "yes", the careful side.
+    let Ok(terminated) = CString::new(name) else {
+        return true;
+    };
+    unsafe {
+        raw::git_path_is_gitfile(
+            terminated.as_ptr(),
+            name.len(),
+            raw::GIT_PATH_GITFILE_GITMODULES,
+            raw::GIT_PATH_FS_NTFS,
+        ) != 0
+    }
+}
+
 fn init() {
     static INIT: Once = Once::new();
 

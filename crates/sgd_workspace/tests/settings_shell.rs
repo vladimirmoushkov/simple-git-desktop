@@ -50,6 +50,8 @@ use common::{Sandbox, drain, git_executable, pump, run};
 #[derive(Default)]
 struct Launcher {
     calls: Mutex<Vec<String>>,
+    /// Opening a page panics.
+    panics: std::sync::atomic::AtomicBool,
 }
 
 impl Launcher {
@@ -77,6 +79,7 @@ impl ShellLauncher for Launcher {
         self.record(format!("file {path}"))
     }
     fn open_uri(&self, uri: &str) -> Result<(), ShellLaunchError> {
+        assert!(!self.panics.load(std::sync::atomic::Ordering::SeqCst), "the launcher broke");
         self.record(format!("uri {uri}"))
     }
 }
@@ -200,6 +203,12 @@ impl Rig {
     /// recorded.
     fn new(cx: &mut TestAppContext, configure: impl FnOnce(&mut AppSettings)) -> Rig {
         Self::with_git(cx, common::git(), configure)
+    }
+
+    /// Over the Git program, for the tests of Git's speed-ups (the file monitor and the untracked cache): the built-in
+    /// engine uses neither, so the app offers, applies and reports them on the command route only.
+    fn command(cx: &mut TestAppContext, configure: impl FnOnce(&mut AppSettings)) -> Rig {
+        Self::with_git(cx, common::command_git(), configure)
     }
 
     fn with_git(cx: &mut TestAppContext, git: Git, configure: impl FnOnce(&mut AppSettings)) -> Rig {
@@ -448,7 +457,7 @@ fn labels_and_hints_name_what_each_platform_turns_on() {
 
 #[gpui::test]
 fn the_clone_checkbox_is_ticked_by_default_and_follows_the_last_answer(cx: &mut TestAppContext) {
-    let rig = Rig::new(cx, |settings| settings.speed_up_git = None);
+    let rig = Rig::command(cx, |settings| settings.speed_up_git = None);
     rig.start(cx, None);
     let speed_up = rig.feature.speed_up().clone();
     assert!(speed_up.read_with(cx, |feature, cx| feature.default_choice(cx)));
@@ -474,7 +483,7 @@ fn add_existing_speeds_up_a_new_repository_with_undo_and_undo_turns_it_off_with_
     let sandbox = Sandbox::new("speed-real");
     let repo = repository(&sandbox, "added");
     let _stop = StopDaemon(repo.clone());
-    let rig = Rig::new(cx, |settings| settings.speed_up_git = None);
+    let rig = Rig::command(cx, |settings| settings.speed_up_git = None);
     // Core's own calls: the one test that turns the speed-ups on for real.
     rig.feature
         .speed_up()
@@ -535,7 +544,7 @@ fn initialize_speeds_up_the_new_repository_silently_with_undo(cx: &mut TestAppCo
     let sandbox = Sandbox::new("speed-init");
     let folder = sandbox.path(&["seedling"]);
     std::fs::create_dir_all(&folder).unwrap();
-    let rig = Rig::new(cx, |settings| settings.speed_up_git = None);
+    let rig = Rig::command(cx, |settings| settings.speed_up_git = None);
     rig.start(cx, None);
     rig.files.folders.borrow_mut().push_back(Some(text_of(&folder)));
     assert!(rig.execute(cx, repository_commands::INITIALIZE));
@@ -560,7 +569,7 @@ fn clone_speeds_up_when_ticked_without_undo_and_unticked_remembers_no(cx: &mut T
     let (origin, _) = published(&sandbox, "orchard");
     let parent = sandbox.path(&["clones"]);
     std::fs::create_dir_all(&parent).unwrap();
-    let rig = Rig::new(cx, |settings| settings.speed_up_git = None);
+    let rig = Rig::command(cx, |settings| settings.speed_up_git = None);
     rig.start(cx, None);
 
     assert!(rig.execute(cx, repository_commands::CLONE));
@@ -609,7 +618,7 @@ fn set_text<D: sgd_workspace::dialogs::FormModel>(
 fn repository_settings_open_once_apply_the_speed_up_and_remotes_need_a_checkout(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("repository-settings");
     let repo = repository(&sandbox, "tended");
-    let rig = Rig::new(cx, |_| {});
+    let rig = Rig::command(cx, |_| {});
     rig.start(cx, None);
     // "Add remote…" and Repository settings need a checkout.
     assert!(!rig.can_execute(cx, settings_commands::CONFIGURE_REMOTE));
@@ -656,6 +665,13 @@ fn repository_settings_read_a_remote_and_open_its_website_without_a_git_program(
     dialog.update(cx, |dialog, cx| dialog.select_remote(index, cx));
     assert!(pump(cx, |cx| dialog.read_with(cx, |dialog, _| !dialog.is_working())));
     assert!(pump(cx, |cx| dialog.read_with(cx, |dialog, _| dialog.url() == "https://git.example.com/team/remoted.git")));
+    // A panic in one of the dialog's jobs is an error in the dialog, and the app goes on.
+    rig.launcher.panics.store(true, std::sync::atomic::Ordering::SeqCst);
+    dialog.update(cx, |dialog, cx| dialog.open_website(cx));
+    assert!(pump(cx, |cx| dialog.read_with(cx, |dialog, _| dialog.status_is_error() && !dialog.is_working())));
+    let said = dialog.read_with(cx, |dialog, _| dialog.status().unwrap_or_default().to_string());
+    assert!(said.starts_with("An internal error stopped this"), "{said}");
+    rig.launcher.panics.store(false, std::sync::atomic::Ordering::SeqCst);
     dialog.update(cx, |dialog, cx| dialog.open_website(cx));
     assert!(
         pump(cx, |_| rig.launcher.calls().iter().any(|call| call.starts_with("uri "))),
@@ -964,10 +980,11 @@ fn copy_diagnostics_reports_counts_and_never_names_the_user_or_the_repository(cx
     run(&checkout, &["config", "user.name", "Mira Okafor"]);
     run(&checkout, &["config", "user.email", "mira.okafor@example.com"]);
     run(&checkout, &["switch", "--quiet", "-c", "feature/hidden-branch-name"]);
+    run(&checkout, &["config", "core.untrackedCache", "true"]);
     let linked = sandbox.path(&["orchard-secret-linked"]);
     run(&checkout, &["worktree", "add", "--quiet", "-b", "other-secret-branch", &text_of(&linked)]);
 
-    let rig = Rig::new(cx, |_| {});
+    let rig = Rig::with_git(cx, Git::native(Vec::new()), |_| {});
     rig.start(cx, None);
     rig.open(cx, &checkout);
     assert!(rig.execute(cx, settings_commands::COPY_DIAGNOSTICS));
@@ -980,7 +997,9 @@ fn copy_diagnostics_reports_counts_and_never_names_the_user_or_the_repository(cx
         text.contains("\nRepository: open\n  Worktrees: 2\n  Submodules (initialized): 0\n  Remotes: 1\n"),
         "{text}"
     );
-    assert!(text.contains("\n  core.untrackedCache: off\n"), "{text}");
+    // (what the built-in engine does, whatever the configuration says)
+    assert!(text.contains("\n  core.fsmonitor: off\n"), "{text}");
+    assert!(text.contains("\n  core.untrackedCache: off (on in the configuration, not used here)\n"), "{text}");
     assert_eq!(rig.notice(cx).as_deref(), Some("Diagnostics copied. Paste them into your bug report."));
 
     let lower = text.to_lowercase();
@@ -1125,7 +1144,7 @@ fn the_offer_asks_once_after_the_startup_open_and_counts_folders_that_exist(cx: 
     let first = repository(&sandbox, "first");
     let second = repository(&sandbox, "second");
     let gone = sandbox.path(&["gone"]);
-    let rig = Rig::new(cx, |settings| {
+    let rig = Rig::command(cx, |settings| {
         settings.speed_up_git_offered = false;
         settings.recent.extend([recent(&first), recent(&second), recent(&gone)]);
     });
@@ -1169,7 +1188,7 @@ fn the_offer_is_not_made_under_the_built_in_engine_and_keeps_its_one_time_flag(c
 
 #[gpui::test]
 fn an_empty_list_is_never_asked_about(cx: &mut TestAppContext) {
-    let rig = Rig::new(cx, |settings| settings.speed_up_git_offered = false);
+    let rig = Rig::command(cx, |settings| settings.speed_up_git_offered = false);
     rig.start(cx, None);
     assert!(pump(cx, |cx| rig.settings.read_with(cx, |s, _| s.current().speed_up_git_offered)));
     assert_eq!(rig.notice(cx), None);
@@ -1177,7 +1196,7 @@ fn an_empty_list_is_never_asked_about(cx: &mut TestAppContext) {
     // A repository opened during that first start is not counted either.
     let sandbox = Sandbox::new("offer-opened");
     let repo = repository(&sandbox, "opened");
-    let started = Rig::new(cx, |settings| settings.speed_up_git_offered = false);
+    let started = Rig::command(cx, |settings| settings.speed_up_git_offered = false);
     started.start(cx, Some(&repo));
     drain(cx, 300);
     assert!(started.current_settings(cx).speed_up_git_offered);
@@ -1194,7 +1213,7 @@ fn speed_up_goes_through_the_list_one_at_a_time_and_skips_missing_folders_and_ba
     let gone = sandbox.path(&["gone"]);
     let bare = sandbox.path(&["bare.git"]);
     run(&sandbox.root, &["init", "--bare", "--quiet", &text_of(&bare)]);
-    let rig = Rig::new(cx, |settings| {
+    let rig = Rig::command(cx, |settings| {
         settings.speed_up_git_offered = false;
         settings.recent.extend([
             recent(&first),
@@ -1225,7 +1244,7 @@ fn a_failed_repository_is_reported_with_details_and_the_others_still_run(cx: &mu
     let sandbox = Sandbox::new("offer-failed");
     let first = repository(&sandbox, "first");
     let second = repository(&sandbox, "second");
-    let rig = Rig::new(cx, |settings| {
+    let rig = Rig::command(cx, |settings| {
         settings.speed_up_git_offered = false;
         settings.recent.extend([recent(&first), recent(&second)]);
     });

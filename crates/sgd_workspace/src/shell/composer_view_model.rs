@@ -21,8 +21,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use futures::FutureExt as _;
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Subscription, Task};
-use sgd_core::{Cancel, ConfiguredAuthor, MERGE_IN_PROGRESS, WriteKind};
+use sgd_core::{Cancel, CancelOnDrop, ConfiguredAuthor, MERGE_IN_PROGRESS, WriteKind};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::operations::{OperationError, OperationEvent, OperationTracker};
@@ -88,7 +89,8 @@ pub enum ComposerEvent {
     IdentityPickerRequested,
 }
 
-type PendingKey = (String, String, bool, Option<String>, u32);
+/// The Git folder, HEAD, whether only a local commit is asked for, the upstream's name and its commit.
+type PendingKey = (String, String, bool, Option<String>, Option<String>);
 
 /// The message of a merge in progress, offered for one checkout.
 struct MergeOffer {
@@ -119,6 +121,8 @@ pub struct ComposerViewModel {
     choice: RepositoryIdentityChoice,
     pending: Option<Arc<CommitItem>>,
     pending_key: Option<PendingKey>,
+    /// Reads which commit the upstream is at.
+    pending_check: Option<Task<()>>,
     pending_generation: u64,
     pending_task: Option<Task<()>>,
     is_committing: bool,
@@ -209,7 +213,7 @@ impl ComposerViewModel {
                 let drafts = drafts.clone();
                 move |_, cx| {
                     let drafts = drafts.clone();
-                    cx.background_spawn(async move { drafts.flush() })
+                    cx.background_spawn(crate::threading::caught(async move { drafts.flush() }).map(drop))
                 }
             }),
         ];
@@ -232,6 +236,7 @@ impl ComposerViewModel {
             choice: RepositoryIdentityChoice::Automatic,
             pending: None,
             pending_key: None,
+            pending_check: None,
             pending_generation: 0,
             pending_task: None,
             is_committing: false,
@@ -395,7 +400,7 @@ impl ComposerViewModel {
                     Ok(Ok(())) => {
                         this.on_drafts_loaded(cx);
                         let drafts = this.drafts.clone();
-                        cx.background_spawn(async move { drafts.flush() }).detach();
+                        cx.background_spawn(crate::threading::caught(async move { drafts.flush() })).detach();
                     }
                     // still not readable (or a panic): said again, so the notice is not gone while the messages are
                     // still not saved
@@ -962,9 +967,8 @@ impl ComposerViewModel {
     }
 
     /// R32's eligibility: a branch with a HEAD and either no upstream, commits ahead of it, or this session's own commit
-    /// at HEAD. With an upstream the strip shows only while HEAD is in Core's exact unpushed set (the set History marks
-    /// with), so it leaves once the commit is on the upstream, after a push and a refresh (QA Linux D1). Identical
-    /// requests are not read again.
+    /// at HEAD. With an upstream the strip shows only while HEAD is no ancestor of it, so it leaves once the commit is on
+    /// the upstream, after a push and a refresh (QA Linux D1). Identical requests are not read again.
     pub fn update_pending(&mut self, cx: &mut Context<Self>) {
         let session = self.session(cx).cloned();
         let eligible = session.as_ref().and_then(|session| {
@@ -975,45 +979,82 @@ impl ComposerViewModel {
                 .then(|| (session.clone(), head.clone()))
         });
         let Some((session, head)) = eligible else {
-            self.pending_generation += 1;
-            self.pending_task = None;
-            self.pending_key = None;
-            self.set_pending(None, cx);
+            self.pending_check = None;
+            self.forget_pending(cx);
             return;
         };
         let status = &session.status;
         let local_only = status.upstream.is_none() && Some(&head) != self.recent_commit.as_ref();
         let tracked = status.upstream.is_some();
-        let key: PendingKey = (
+        let mut key: PendingKey = (
             session.location.git_directory.to_string_lossy().into_owned(),
             head.clone(),
             local_only,
             status.upstream.clone(),
-            status.ahead,
+            None,
         );
+        if self.pending_key.as_ref().is_some_and(|before| before.1 != head)
+            || self.pending.as_ref().is_some_and(|pending| pending.commit.id != head)
+        {
+            self.forget_pending(cx);
+        }
+        self.pending_check = None;
+        if !tracked {
+            self.read_pending(session, head, key, cx);
+            return;
+        }
+        // Whether the upstream has the commit can take seconds in a long history: asked again only when the upstream moved. (The
+        // number of commits ahead does not say that: it can be too high where commit dates are out of order.)
+        let (git, checkout) = (session.git.clone(), session.location.clone());
+        let read = cx.background_spawn(crate::threading::guarded_read(async move { git.read_sync_tips(&checkout) }));
+        self.pending_check = Some(cx.spawn(async move |this, cx| {
+            let tips = read.await;
+            this.update(cx, |this, cx| match tips {
+                Ok(tips) => {
+                    key.4 = tips.upstream;
+                    this.read_pending(session, head, key, cx);
+                }
+                Err(error) if sgd_core::is_cancelled(&error) => {}
+                Err(_) => this.forget_pending(cx),
+            })
+            .ok();
+        }));
+    }
+
+    fn forget_pending(&mut self, cx: &mut Context<Self>) {
+        self.pending_generation += 1;
+        self.pending_task = None;
+        self.pending_key = None;
+        self.set_pending(None, cx);
+    }
+
+    /// Reads the strip's commit, unless `key` says that it is read or being read.
+    fn read_pending(&mut self, session: Rc<WorkspaceSession>, head: String, key: PendingKey, cx: &mut Context<Self>) {
         if self.pending_key.as_ref() == Some(&key) {
             return;
         }
+        let (local_only, tracked) = (key.2, key.3.is_some());
         self.pending_key = Some(key);
-        if self.pending.as_ref().is_some_and(|pending| pending.commit.id != head) {
-            self.set_pending(None, cx);
-        }
         self.pending_generation += 1;
         let generation = self.pending_generation;
         let (git, checkout) = (session.git.clone(), session.location.clone());
         let directory = checkout.git_directory.to_string_lossy().into_owned();
         let read_head = head.clone();
+        // (a walk through a long history ends when the task is given up)
+        let cancel = Cancel::new();
+        let given_up = CancelOnDrop(cancel.clone());
         let read = cx.background_spawn(crate::threading::guarded_read(async move {
             if tracked {
-                let unpushed = git.list_unpushed_commits(&checkout, sgd_core::UNPUSHED_COMMIT_LIMIT)?;
-                if !unpushed.ids.iter().any(|id| id.eq_ignore_ascii_case(&read_head)) {
+                // (an error hides the strip: "Not pushed" is said only when that was read)
+                if git.is_on_upstream_cancellable(&checkout, &read_head, &cancel)? != Some(false) {
                     return anyhow::Ok(None);
                 }
             }
-            git.read_pending_tip(&checkout, &read_head, local_only, &Cancel::new())
+            git.read_pending_tip(&checkout, &read_head, local_only, &cancel)
         }));
         self.pending_task = Some(cx.spawn(async move |this, cx| {
             let result = read.await;
+            drop(given_up);
             crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {
                 if generation != this.pending_generation {
@@ -1097,10 +1138,8 @@ impl ComposerViewModel {
         cx.emit(ComposerEvent::DraftKeyChanged);
         let draft = key.as_deref().map(|key| self.drafts.get(key)).unwrap_or_default();
         self.set_message_from_draft(&draft, cx);
-        self.pending_generation += 1;
-        self.pending_task = None;
-        self.pending_key = None;
-        self.set_pending(None, cx);
+        self.pending_check = None;
+        self.forget_pending(cx);
         self.recent_commit = None;
         self.git_author = None;
         self.git_author_error = None;

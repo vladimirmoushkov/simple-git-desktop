@@ -18,11 +18,12 @@ use crate::cancel::Cancel;
 use crate::config_value::{self, Choose as _, Unusable};
 use crate::model::RepositoryLocation;
 use crate::native_write::config::{ConfigScope, set_config};
+use crate::native_write::hooks::HookSet;
 use crate::other_repository::{self, NotOpened};
 use crate::process::{full_path, git_error};
 use crate::progress::Progress;
 use crate::submodule_clone::{Created, Place};
-use crate::submodule_config::{Entry, Modules, Strategy, is_relative_url, relative_url, unsupported, up_path};
+use crate::submodule_config::{Entry, Modules, Strategy, is_relative_url, unsupported, up_path};
 use crate::submodules::submodule_path;
 use anyhow::Result;
 use git2::{Config, Oid, Repository};
@@ -39,15 +40,33 @@ struct Call<'a> {
     /// What the file writer could not do (a file that is left unwritten), named for the person: Git prints them and
     /// goes on, and so does the update; they are the update's last word.
     notices: std::cell::RefCell<Vec<String>>,
+    /// The names that the clones left out (no reference can have them): nothing of the update is missing for it.
+    left_out: std::cell::RefCell<Vec<String>>,
 }
 
 impl<'a> Call<'a> {
     fn new(progress: Option<&'a dyn Fn(Progress)>, cancel: &'a Cancel, init: bool) -> Call<'a> {
-        Call { progress, cancel, init, notices: std::cell::RefCell::new(Vec::new()) }
+        Call { progress, cancel, init, notices: Default::default(), left_out: Default::default() }
     }
 
     fn note(&self, notices: Vec<String>) {
         self.notices.borrow_mut().extend(notices);
+    }
+
+    /// The end of an update that ran through: the names left out, or the error that names the files not written.
+    fn finished(self) -> Result<Vec<String>> {
+        let (notices, left_out) = (self.notices.take(), self.left_out.take());
+        if notices.is_empty() {
+            return Ok(left_out);
+        }
+        Err(git_error(
+            format!(
+                "{}\nThe update is done, except for the files named above, which could not be written.{}",
+                notices.join("\n"),
+                left_out.iter().map(|line| format!("\n{line}")).collect::<String>()
+            ),
+            1,
+        ))
     }
 }
 
@@ -217,22 +236,12 @@ impl Git {
         init: bool,
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         cancel.check()?;
         let call = Call::new(progress, cancel, init);
         self.refuse_what_needs_files(location, paths, &call, Moving::No)?;
-        let result = self.update_in(location, paths, &call);
-        let notices = call.notices.take();
-        match result {
-            Ok(()) if !notices.is_empty() => Err(git_error(
-                format!(
-                    "{}\nThe update is done, except for the files named above, which could not be written.",
-                    notices.join("\n")
-                ),
-                1,
-            )),
-            other => other,
-        }
+        self.update_in(location, paths, &call)?;
+        call.finished()
     }
 
     /// `update --remote -- <path>`: fetches in the submodule and checks out the tip of the branch `.gitmodules` names for it
@@ -243,7 +252,7 @@ impl Git {
         path: &str,
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         cancel.check()?;
         let call = Call::new(progress, cancel, false);
         let path = submodule_path(path)?;
@@ -316,17 +325,7 @@ impl Git {
             drop(nested_repo);
             self.bring_to(&nested, &link.path, tip, &call)?;
         }
-        let notices = call.notices.take();
-        if notices.is_empty() {
-            return Ok(());
-        }
-        Err(git_error(
-            format!(
-                "{}\nThe update is done, except for the files named above, which could not be written.",
-                notices.join("\n")
-            ),
-            1,
-        ))
+        call.finished()
     }
 
     /// `sync --recursive -- <path>`.
@@ -535,7 +534,7 @@ impl Git {
                     .unwrap_or_default()
             }
         };
-        relative_url(&base, url, up)
+        crate::address_above::resolved(&base, url, up)
     }
 
     fn strategy_of(config: &Config, entry: &Entry) -> Result<Option<Strategy>> {
@@ -778,6 +777,7 @@ impl Git {
             match self.place_submodule(location, &place, call.progress, call.cancel, None, &mut created) {
                 Ok((folder, _)) => {
                     call.note(std::mem::take(&mut created.notices));
+                    call.left_out.borrow_mut().append(&mut created.left_out);
                     self.open_submodule(&folder)?
                 }
                 Err(error) => return Err(created.undo_after(error)),
@@ -795,6 +795,10 @@ impl Git {
             return Ok(());
         }
         let has_it = repo.find_commit(commit).is_ok();
+        // (before the fetch: what the checkout would refuse after it is refused with nothing fetched)
+        HookSet::locate(self, &repo, "update submodules")
+            .and_then(|mut hooks| hooks.ensure_runnable("update submodules", &crate::submodule_checkout::HOOKS))
+            .map_err(|error| unable_to_check_out(error, commit, path))?;
         drop(repo);
         if !has_it {
             let folder = nested.worktree_path.clone().unwrap_or_default();

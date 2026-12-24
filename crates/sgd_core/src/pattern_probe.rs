@@ -1,0 +1,49 @@
+//! The answers of the pattern rules on their own, for `tests/native_patterns.rs`: a twin asks thousands of patterns, and the
+//! public calls would read a whole checkout for each. Compiled for tests only (`command-git`).
+
+use crate::native_patch::attributes::{Attributes, IndexFallback, NoIndex, ReadOrder, Resolved, Setting, Sources};
+use crate::{Git, IgnoreAnswer, RepositoryLocation};
+use std::path::PathBuf;
+
+/// Where the attribute files are; `worktree` holds the `.gitattributes` files.
+#[derive(Debug, Clone, Default)]
+pub struct AttributeFiles {
+    pub worktree: PathBuf,
+    pub info: Option<PathBuf>,
+    pub global: Option<PathBuf>,
+    pub ignore_case: bool,
+}
+
+/// What `git check-attr -a` prints for each path: the names with `set`, `unset` or the value, sorted by name.
+pub fn attributes(files: &AttributeFiles, paths: &[&str]) -> Vec<Result<Vec<(String, String)>, String>> {
+    let reader = Attributes::new(Sources {
+        system: None,
+        global: files.global.clone(),
+        info: files.info.clone(),
+        worktree: files.worktree.clone(),
+        ignore_case: files.ignore_case,
+        fallback: IndexFallback::Use,
+        order: ReadOrder::FileThenIndex,
+    });
+    let shown = |resolved: Resolved| {
+        let text = |setting| match setting {
+            Setting::Set => "set".to_string(),
+            Setting::Unset => "unset".to_string(),
+            Setting::Unspecified => "unspecified".to_string(),
+            Setting::Value(value) => value,
+        };
+        resolved.all().into_iter().map(|(name, setting)| (name, text(setting))).collect()
+    };
+    paths.iter().map(|path| reader.resolve(path, &NoIndex).map(shown).map_err(|decline| decline.to_string())).collect()
+}
+
+/// [`Git::paths_ignored`] for paths that may not be text.
+pub fn ignored(git: &Git, location: &RepositoryLocation, paths: &[Vec<u8>]) -> Vec<IgnoreAnswer> {
+    git.paths_ignored_bytes(location, paths)
+}
+
+/// Whether each path is part of a sparse checkout whose pattern file (not in cone mode) holds `bytes`.
+pub fn sparse(bytes: &[u8], ignore_case: bool, paths: &[&[u8]]) -> Vec<bool> {
+    let lines = crate::ignore_lines::PatternLines::new(bytes, ignore_case);
+    paths.iter().map(|path| lines.contains(path)).collect()
+}

@@ -210,15 +210,15 @@ impl DialogModel for CloneDialog {
         let cancel = cancel.clone();
         Accepting::Wait(cx.spawn(async move |this, cx| {
             let problem = cx
-                .background_spawn(async move {
+                .background_spawn(crate::threading::caught(async move {
                     WorktreeRules::new_folder_problem(&destination).or_else(|| Self::parent_problem(&destination))
-                })
-                .await;
+                }))
+                .await?;
             if let Some(problem) = problem {
                 return Err(anyhow!(problem));
             }
             if let Some(check) = check
-                && let Some(problem) = cx.background_spawn(async move { check() }).await
+                && let Some(problem) = cx.background_spawn(crate::threading::caught(async move { check() })).await?
             {
                 return Err(anyhow!(problem));
             }
@@ -438,12 +438,12 @@ impl DialogModel for NewWorktreeDialog {
             return Accepting::Close;
         }
         let folder = self.folder_text();
-        Accepting::Wait(cx.background_spawn(async move {
+        Accepting::Wait(cx.background_spawn(crate::threading::guarded_read(async move {
             match WorktreeRules::new_folder_problem(&folder) {
                 Some(problem) => Err(anyhow!(problem)),
                 None => Ok(true),
             }
-        }))
+        })))
     }
 }
 
@@ -515,7 +515,11 @@ impl DialogModel for MoveWorktreeDialog {
         let input = self.form.text(self.target).to_string();
         let tree = self.tree.clone();
         Accepting::Wait(cx.spawn(async move |this, cx| {
-            let resolved = cx.background_spawn(async move { WorktreeRules::move_destination(&tree, &input) }).await;
+            let resolved = cx
+                .background_spawn(crate::threading::caught(
+                    async move { WorktreeRules::move_destination(&tree, &input) },
+                ))
+                .await?;
             match resolved {
                 Ok(destination) => {
                     this.update(cx, |dialog, _| dialog.destination = Some(destination))?;
@@ -641,16 +645,92 @@ impl DialogModel for FolderPathDialog {
 
     fn on_accepting(&mut self, _cancel: &Cancel, cx: &mut Context<Self>) -> Accepting {
         let path = self.path_text();
-        Accepting::Wait(cx.spawn(
-            async move |_, cx| match cx.background_spawn(async move { Self::problem(&path) }).await {
+        Accepting::Wait(cx.spawn(async move |_, cx| {
+            match cx.background_spawn(crate::threading::caught(async move { Self::problem(&path) })).await? {
                 Some(problem) => Err(anyhow!(problem)),
                 None => Ok(true),
-            },
-        ))
+            }
+        }))
     }
 }
 
 impl FormModel for FolderPathDialog {
+    fn form(&self) -> &Form {
+        &self.form
+    }
+
+    fn form_mut(&mut self) -> &mut Form {
+        &mut self.form
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ file by path
+
+/// "Export patch…" where the system has no save dialog: the file's path is typed. Whether a file is there already is
+/// the caller's to ask.
+pub struct SavePathDialog {
+    state: DialogState,
+    form: Form,
+    pub path: FieldId,
+}
+
+dialog_events!(SavePathDialog);
+
+impl SavePathDialog {
+    pub fn new(title: &str, primary: &str, suggested: &str) -> Self {
+        let mut state = DialogState::new(title);
+        state.subtitle = Some("File dialogs are not available here: type the file's path.".into());
+        state.primary_text = primary.to_string().into();
+        state.width = 560.0;
+        let mut form = Form::new();
+        let path = form.add(TextField::new("File").required().monospace());
+        form.set_text(path, suggested);
+        Self { state, form, path }
+    }
+
+    pub fn path_text(&self) -> String {
+        self.form.text(self.path).trim().to_string()
+    }
+
+    fn problem(path: &str) -> Option<&'static str> {
+        let path = Path::new(path);
+        if !path.is_absolute() {
+            Some("Enter the file's full path.")
+        } else if path.is_dir() || path.file_name().is_none() {
+            Some("This is a folder: add the file's name.")
+        } else if !path.parent().is_some_and(Path::is_dir) {
+            Some("There is no folder for this file.")
+        } else {
+            None
+        }
+    }
+}
+
+impl DialogModel for SavePathDialog {
+    fn dialog(&self) -> &DialogState {
+        &self.state
+    }
+
+    fn dialog_mut(&mut self) -> &mut DialogState {
+        &mut self.state
+    }
+
+    fn can_accept(&self, cx: &App) -> bool {
+        self.form_can_accept(cx)
+    }
+
+    fn on_accepting(&mut self, _cancel: &Cancel, cx: &mut Context<Self>) -> Accepting {
+        let path = self.path_text();
+        Accepting::Wait(cx.spawn(async move |_, cx| {
+            match cx.background_spawn(crate::threading::caught(async move { Self::problem(&path) })).await? {
+                Some(problem) => Err(anyhow!(problem)),
+                None => Ok(true),
+            }
+        }))
+    }
+}
+
+impl FormModel for SavePathDialog {
     fn form(&self) -> &Form {
         &self.form
     }

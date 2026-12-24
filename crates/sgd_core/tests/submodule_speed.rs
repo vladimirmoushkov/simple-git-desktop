@@ -153,14 +153,15 @@ impl Case for Submodule {
 
     fn ours(&mut self, _pair: usize) {
         let (git, location) = self.engine.as_ref().expect("prepared");
-        match self.kind {
+        let left_out = match self.kind {
             Kind::Init => git
                 .initialize_submodules(location, &["libs/lib".to_string()], None, &Cancel::new())
                 .expect("the initialization"),
             Kind::Add => git
                 .add_submodule(location, &self.library, "libs/extra", None, None, &Cancel::new())
                 .expect("the submodule"),
-        }
+        };
+        assert!(left_out.is_empty());
     }
 
     fn check(&mut self, _pair: usize) {

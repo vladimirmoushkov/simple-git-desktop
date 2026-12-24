@@ -867,7 +867,9 @@ impl TitleBarViewModel {
         };
         let branches = gesture(repository_commands::SHOW_BRANCHES);
         let branch_tooltip = match (&session.status.operation, &session.status.upstream) {
-            (Some(operation), _) => format!("{}.\n{}", operation_line(operation), session.branch_name),
+            (Some(operation), _) => {
+                format!("{}.\n{}", operation_line(operation, session.status.may_have_conflicts()), session.branch_name)
+            }
             (None, Some(upstream)) => {
                 format!("Choose or manage a branch ({branches})\n{} → {upstream}", session.branch_name)
             }

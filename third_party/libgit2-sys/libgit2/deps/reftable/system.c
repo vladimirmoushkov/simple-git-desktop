@@ -236,16 +236,61 @@ uint64_t reftable_time_ms(void)
 	return git_time_monotonic();
 }
 
+/*
+ * Simple Git Desktop: on Windows a file that is mapped cannot be deleted, and a
+ * handle is kept for a while here. Git merges tables after a write and tries
+ * once to delete the old ones, so each table that was mapped stayed behind.
+ * Now a table is read into memory there, as libgit2 does with packed-refs. A
+ * larger one than this is still mapped: a copy for each handle would cost more
+ * than a file that the next "git pack-refs" deletes.
+ * See third_party/libgit2-sys/README.md, patch 27.
+ */
+#ifdef GIT_WIN32
+# define REFTABLE_READ_UP_TO ((size_t)64 * 1024 * 1024)
+#else
+# define REFTABLE_READ_UP_TO ((size_t)0)
+#endif
+
+static int read_whole_table(struct reftable_mmap *out, int fd, size_t len)
+{
+	unsigned char *data = git__malloc(len);
+	size_t done = 0;
+
+	if (!data)
+		return REFTABLE_OUT_OF_MEMORY_ERROR;
+
+	while (done < len) {
+		ssize_t got = p_read(fd, data + done, len - done);
+
+		/* an error, or the file is shorter than its size said */
+		if (got <= 0) {
+			git__free(data);
+			return REFTABLE_IO_ERROR;
+		}
+		done += (size_t)got;
+	}
+
+	out->priv = NULL;
+	out->data = data;
+	out->size = len;
+	return 0;
+}
+
 int reftable_mmap(struct reftable_mmap *out, int fd, size_t len)
 {
 	git_map *mmap;
+
+	if (len > 0 && len <= REFTABLE_READ_UP_TO)
+		return read_whole_table(out, fd, len);
 
 	mmap = git__malloc(sizeof(*mmap));
 	if (!mmap)
 		return REFTABLE_OUT_OF_MEMORY_ERROR;
 
-	if (p_mmap(mmap, len, GIT_PROT_READ, GIT_MAP_PRIVATE, fd, 0) < 0)
+	if (p_mmap(mmap, len, GIT_PROT_READ, GIT_MAP_PRIVATE, fd, 0) < 0) {
+		git__free(mmap);
 		return REFTABLE_IO_ERROR;
+	}
 
 	out->priv = mmap;
 	out->data = mmap->data;
@@ -257,6 +302,12 @@ int reftable_mmap(struct reftable_mmap *out, int fd, size_t len)
 int reftable_munmap(struct reftable_mmap *mmap)
 {
 	git_map *map = mmap->priv;
+
+	if (!map) {
+		git__free(mmap->data);
+		memset(mmap, 0, sizeof(*mmap));
+		return 0;
+	}
 
 	if (p_munmap(map) < 0)
 		return REFTABLE_IO_ERROR;

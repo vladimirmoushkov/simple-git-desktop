@@ -3,6 +3,10 @@
 use sgd_app::cli;
 
 fn main() {
+    // Started by ssh to pass on its question: nothing else of the app runs (no settings, no window, no log).
+    if let Some(code) = sgd_core::answer_ssh_question() {
+        std::process::exit(code);
+    }
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     // `--version` and `--help` print and exit before GPUI starts. On Windows the release build has no console of its
     // own, so a run from a terminal attaches to the terminal's first (see `cli`).

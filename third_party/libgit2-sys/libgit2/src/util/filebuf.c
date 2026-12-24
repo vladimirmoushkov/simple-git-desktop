@@ -288,7 +288,7 @@ int git_filebuf_open_withsize(git_filebuf *file, const char *path, int flags, mo
 		file->do_not_buffer = true;
 
 	if (flags & GIT_FILEBUF_FSYNC)
-		file->do_fsync = true;
+		file->fsync_how = P_FSYNC_HOW_LIBGIT2;
 
 	file->buf_size = size;
 	file->buf_pos = 0;
@@ -382,6 +382,7 @@ int git_filebuf_open_withsize(git_filebuf *file, const char *path, int flags, mo
 			goto cleanup;
 
 		file->created_lock = true;
+		file->plain_rename = true;
 	}
 
 	return 0;
@@ -414,6 +415,7 @@ int git_filebuf_commit_at(git_filebuf *file, const char *path)
 	git__free(file->path_original);
 	file->path_original = git__strdup(path);
 	GIT_ERROR_CHECK_ALLOC(file->path_original);
+	file->plain_rename = false;
 
 	return git_filebuf_commit(file);
 }
@@ -432,7 +434,7 @@ int git_filebuf_commit(git_filebuf *file)
 
 	file->fd_is_open = false;
 
-	if (file->do_fsync && p_fsync(file->fd) < 0) {
+	if ((file->fsync_how & P_FSYNC_HOW_FILE) && p_fsync_how(file->fd, file->fsync_how) < 0) {
 		git_error_set(GIT_ERROR_OS, "failed to fsync '%s'", file->path_lock);
 		goto on_error;
 	}
@@ -444,12 +446,20 @@ int git_filebuf_commit(git_filebuf *file)
 
 	file->fd = -1;
 
+#ifdef GIT_WIN32
+	/* (p_rename is one rename here) */
 	if (p_rename(file->path_lock, file->path_original) < 0) {
+#else
+	/* Simple Git Desktop: README.md, patch 28 */
+	if ((file->plain_rename ?
+	     rename(file->path_lock, file->path_original) :
+	     p_rename(file->path_lock, file->path_original)) < 0) {
+#endif
 		git_error_set(GIT_ERROR_OS, "failed to rename lockfile to '%s'", file->path_original);
 		goto on_error;
 	}
 
-	if (file->do_fsync && git_futils_fsync_parent(file->path_original) < 0)
+	if ((file->fsync_how & P_FSYNC_HOW_FOLDER) && git_futils_fsync_parent(file->path_original) < 0)
 		goto on_error;
 
 	file->did_rename = true;

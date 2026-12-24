@@ -490,3 +490,9 @@ fn a_stash_apply_follows_a_merge_attribute() {
         }
     }
 }
+
+#[test]
+fn with_sha256_names() {
+    // (which attributes hold does not depend on the names, and these take longest)
+    common::again_with_sha256_names(&["renormalize_"]);
+}

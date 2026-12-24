@@ -156,6 +156,42 @@ fn a_pointer_committed_as_it_is_stays_clean_when_it_is_read_again() {
     assert!(got.changes.iter().any(|c| c.path == "assets/other.bin"), "{got:?}");
 }
 
+/// A pointer that was committed with CRLF, or with an extension's line, is what the clean filter gives again.
+#[test]
+fn a_pointer_in_an_unusual_form_stays_clean_when_it_is_read_again() {
+    let sandbox = Sandbox::new("lfs_unusual_pointer");
+    let path = lfs_repository(&sandbox);
+    let plain = String::from_utf8(pointer_of(&path, "assets/big.bin")).unwrap();
+    let extension = plain.replacen("oid ", &format!("ext-0-demo sha256:{}\noid ", "a".repeat(64)), 1);
+    sandbox.write(&path, "assets/other.bin", &plain.replace('\n', "\r\n"));
+    sandbox.write(&path, "assets/small.bin", &extension);
+    run(&path, &["add", "-A"]);
+    run(&path, &["commit", "--quiet", "-m", "unusual pointers"]);
+    for name in ["assets/other.bin", "assets/small.bin"] {
+        age(&path.join(name), 100);
+    }
+    let got = assert_same(&path, "pointers in unusual forms, read again");
+    assert!(got.changes.is_empty() && got.unread.is_empty(), "{got:?}");
+}
+
+/// Where git-lfs was never installed Git takes the file for changed (it compares the raw content). Here it is a Git LFS
+/// file all the same: the deliberate difference of docs/ARCHITECTURE.md.
+#[test]
+fn an_lfs_file_is_one_without_an_installed_git_lfs() {
+    let sandbox = Sandbox::new("lfs_not_installed");
+    let path = lfs_repository(&sandbox);
+    run(&path, &["config", "--remove-section", "filter.lfs"]);
+    sandbox.write_bytes(&path, "assets/big.bin", &big(1, 200_000));
+    sandbox.write_bytes(&path, "assets/small.bin", &big(9, 100));
+    age(&path.join("assets/big.bin"), 100);
+    let built_in = native();
+    let location = built_in.open(&path).expect("open");
+    let got = built_in.status(&location).expect("status");
+    let changed: Vec<&str> = got.changes.iter().map(|change| change.path.as_str()).collect();
+    assert_eq!(changed, ["assets/small.bin"], "{got:?}");
+    assert!(got.unread.is_empty(), "{got:?}");
+}
+
 /// An `lfs.extension.*` changes what the clean filter writes: those files are named, not compared.
 #[test]
 fn an_lfs_extension_refuses_the_lfs_files_only() {

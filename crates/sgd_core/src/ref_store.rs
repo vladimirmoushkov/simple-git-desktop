@@ -1,21 +1,26 @@
 //! Where the engine keeps its references: HEAD, the branches, `refs/stash`, the pseudo references and their logs. Whatever
 //! reads or writes them without libgit2's own functions belongs here, so that the reftable format can come in at one place.
-//! Today there is one backend, Git's files, and repositories with reftables are refused when they are opened
-//! (`native_open.rs`).
+//! Files are read and written; a reftable is read, and every write to one is refused (`write_guard`).
 
 mod batch;
 pub(crate) mod files;
 pub mod head;
+mod listing;
 mod logs;
+pub(crate) mod packed_order;
 pub mod refs;
 mod replaced;
 pub(crate) mod stash_log;
 
 pub(crate) use batch::{Batch, ref_error, update, update_ref};
-pub(crate) use logs::{StagedLog, log_file, log_identity, logs_head, record_reset_to_head, remove_log};
-pub(crate) use replaced::has_replaced;
+pub(crate) use listing::{branches_below, is_a_name};
+pub(crate) use logs::{
+    StagedLog, log_file, log_identity, logs_head, record_orig_head, record_reset_line, record_reset_to_head, remove_log,
+};
+pub(crate) use replaced::{has_replaced, replaces_an_object};
 
 // what the modules below reach as `super::..`
+use crate::native_write::flush::Own;
 use crate::native_write::{failpoint, fatal, identity, index_txn, lock_error, lock_file, merge_state};
 use crate::object_id::Format;
 use anyhow::Result;
@@ -143,5 +148,9 @@ pub(crate) fn remove_pseudo(git_dir: &Path, which: Pseudo) {
 
 /// Sets it to `id`, under a lock of its own.
 pub(crate) fn set_pseudo(git_dir: &Path, which: Pseudo, id: git2::Oid) -> Result<()> {
-    merge_state::write_file(&git_dir.join(which.name()), format!("{id}\n").as_bytes())
+    let own = match which {
+        Pseudo::OrigHead | Pseudo::AutoMerge => Own::PseudoReference,
+        _ => Own::PickHead,
+    };
+    merge_state::write_file(&git_dir.join(which.name()), format!("{id}\n").as_bytes(), Some(own))
 }

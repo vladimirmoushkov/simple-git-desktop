@@ -18,6 +18,8 @@ enum Oracle {
     Conflict {
         tree: String,
         stages: Vec<(u16, String, String, String)>,
+        /// The names Git was given for the two sides.
+        sides: [String; 2],
     },
     #[allow(dead_code)]
     Failed(i32, String),
@@ -68,7 +70,7 @@ fn run_oracle_with_base(dir: &Path, base: Option<&str>, ours: &str, theirs: &str
                 }
             }
             stages.sort_by(|a, b| (&a.3, a.0).cmp(&(&b.3, b.0)));
-            Oracle::Conflict { tree, stages }
+            Oracle::Conflict { tree, stages, sides: [ours.to_string(), theirs.to_string()] }
         }
         other => Oracle::Failed(other, String::from_utf8_lossy(&output.stderr).trim().to_string()),
     }
@@ -95,8 +97,8 @@ fn judge(oracle: &Oracle, dir: &Path, repo: &git2::Repository, computed: Compute
             }
             Ok("both merge cleanly to the same tree")
         }
-        Oracle::Conflict { tree, stages } => {
-            let engine_stages = stage_lines(&computed);
+        Oracle::Conflict { tree, stages, sides } => {
+            let engine_stages = stage_lines(repo, &computed, sides);
             if computed.is_clean() {
                 return Err("git reports conflicts, the engine merges cleanly".to_string());
             }
@@ -122,9 +124,16 @@ fn judge(oracle: &Oracle, dir: &Path, repo: &git2::Repository, computed: Compute
     }
 }
 
-fn stage_lines(computed: &Computed) -> Vec<(u16, String, String, String)> {
+/// The conflict stages. `sides` are the names Git was given for the two sides: they are at the markers in a moved file that
+/// met another.
+fn stage_lines(
+    repo: &git2::Repository,
+    computed: &Computed,
+    sides: &[String; 2],
+) -> Vec<(u16, String, String, String)> {
     let mut lines: Vec<(u16, String, String, String)> = computed
-        .entries
+        .laid_out(repo, &sides[0], &sides[1])
+        .unwrap()
         .iter()
         .filter(|e| e.stage != 0)
         .map(|e| (e.stage, mode_text(e.mode), e.id.to_string(), String::from_utf8_lossy(&e.path).into_owned()))
@@ -322,8 +331,8 @@ fn a_moved_folder_with_a_file_deleted_on_the_other_side_is_never_answered_wrongl
     }
 }
 
-/// A file moved on both sides: to one place, or each to a place of its own. Git carries an edit to both names and
-/// libgit2 does not, so a move with an edit is still refused.
+/// A file moved on both sides: to one place, or each to a place of its own, where an edit goes to both names. To one place
+/// with an edit is still refused.
 #[test]
 fn a_file_moved_on_both_sides_merges_like_git_unless_one_side_also_edited_it() {
     let edited = LINES.replace("zeta six", "zeta SIX");
@@ -339,7 +348,7 @@ fn a_file_moved_on_both_sides_merges_like_git_unless_one_side_also_edited_it() {
         ("same place, one edit", to("b.txt", LINES), to("b.txt", edited), Err(both)),
         ("same place, two edits", to("b.txt", edited), to("b.txt", other), Err(both)),
         ("own places", to("b.txt", LINES), to("c.txt", LINES), Ok("both report the same conflicts")),
-        ("own places, one edit", to("b.txt", LINES), to("c.txt", edited), Err(both)),
+        ("own places, one edit", to("b.txt", LINES), to("c.txt", edited), Ok("both report the same conflicts")),
     ] {
         for flip in [false, true] {
             let (o, t) = if flip { (&theirs, &ours) } else { (&ours, &theirs) };
@@ -393,8 +402,38 @@ fn a_mode_change_met_by_an_edit_a_delete_or_the_same_mode_change_merges_like_git
     }
 }
 
-/// A mode change that meets a move: Git carries the mode to the new name (to both, when both moved), libgit2 does not,
-/// so these are refused (the generator's rounds 389 and 486 of seed 8423).
+/// Both sides made the same mode change to a binary file, with the content left alone or changed alike: nothing is left to
+/// merge. With another content or another mode on one side it is refused, as Git and libgit2 part there.
+#[test]
+fn a_binary_file_both_sides_made_executable_alike_merges_like_git() {
+    let (old, new, other) = ("\0\u{1}\u{2}binary\0", "\0\u{1}\u{2}binary 2\0", "\0\u{1}\u{2}binary 3\0");
+    let base = [("a.bin", old), ("k.txt", "keep\n")];
+    let clean = Ok("both merge cleanly to the same tree");
+    let refused = Err("mode change");
+    for (name, ours, theirs, their_mode, expected) in [
+        ("untouched", old, old, true, clean),
+        ("changed alike", new, new, true, clean),
+        ("changed on one side", new, old, true, refused),
+        ("changed on both", new, other, true, refused),
+        ("one mode", new, new, false, refused),
+        ("one mode, one edit", old, new, false, refused),
+    ] {
+        for flip in [false, true] {
+            // (a content that is the base's is no change)
+            let text = |text: &'static str| if text == old { vec![] } else { vec![("a.bin", Some(text))] };
+            let their_exec: &[&str] = if their_mode { &["a.bin"] } else { &[] };
+            let ((o, oe), (t, te)) = match flip {
+                false => ((text(ours), &["a.bin"][..]), (text(theirs), their_exec)),
+                true => ((text(theirs), their_exec), (text(ours), &["a.bin"][..])),
+            };
+            let (_s, dir, o_id, t_id) = history_modes("binary_modes", &base, &o, &t, oe, te);
+            assert_eq!(answer(&dir, &o_id, &t_id), expected.map_err(str::to_string), "{name} (flipped {flip})");
+        }
+    }
+}
+
+/// A mode change that meets a move: Git carries the mode to the new name, libgit2 does not, so these are refused, but for a
+/// file that each side moved to a place of its own, where both names get the mode (the generator's rounds 389 and 486 of seed 8423).
 #[test]
 fn a_mode_change_that_meets_a_move_is_refused() {
     let edited = LINES.replace("zeta six", "zeta SIX");
@@ -438,7 +477,11 @@ fn a_mode_change_that_meets_a_move_is_refused() {
             let (_s, dir, o_id, t_id) =
                 history_modes(&format!("modemove_{}", name.replace(' ', "_")), &base, o, t, oe, te);
             let got = answer(&dir, &o_id, &t_id);
-            assert!(got.is_err(), "{name} (flipped {flip}) was answered: {got:?}");
+            if name == "own places" {
+                assert_eq!(got, Ok("both report the same conflicts"), "{name} (flipped {flip})");
+            } else {
+                assert!(got.is_err(), "{name} (flipped {flip}) was answered: {got:?}");
+            }
         }
     }
 }
@@ -664,7 +707,7 @@ fn show_the_stage_layouts_of_rename_conflicts() {
             println!("git    not a conflict");
         }
         match computed {
-            Ok(computed) => println!("engine {:?}", stage_lines(&computed)),
+            Ok(computed) => println!("engine {:?}", stage_lines(&repo, &computed, &[o.clone(), t.clone()])),
             Err(refusal) => println!("engine refused {}", refusal.reason),
         }
     }
@@ -756,7 +799,7 @@ fn show_the_layouts_of_kind_changes() {
                 Oracle::Failed(code, text) => format!("failed {code} {text}"),
             };
             let engine_text = match computed {
-                Ok(c) => format!("{:?}", stage_lines(&c)),
+                Ok(c) => format!("{:?}", stage_lines(&repo, &c, &[o.clone(), t.clone()])),
                 Err(r) => format!("refused {}", r.reason),
             };
             let same = git_text == engine_text;
@@ -859,10 +902,7 @@ fn measure_merge_speed(name: &str, sizes: &[usize], limit: Option<f64>, ignoreca
                 let start = Instant::now();
                 let repo = git2::Repository::open(&dir).unwrap();
                 let merging = Instant::now();
-                let computed =
-                    compute(&repo, git2::Oid::from_str(&tips[0]).unwrap(), git2::Oid::from_str(&tips[1]).unwrap())
-                        .unwrap()
-                        .expect("answered");
+                let computed = compute(&repo, common::oid(&tips[0]), common::oid(&tips[1])).unwrap().expect("answered");
                 merge_ms.push(merging.elapsed().as_secs_f64() * 1000.0);
                 let writing = Instant::now();
                 computed.write_tree(&repo).unwrap();
@@ -1018,7 +1058,9 @@ fn a_change_of_kind_with_the_same_id_is_no_content_of_one_side() {
 
 /// The whole merge (the computation, the guard, the checkout, the index and the commit) against `git merge`, in turns, with
 /// `core.ignorecase` off and on: 10,000 files, loose objects; 1,000 files changed on each side and no conflict, then 20 on
-/// each side and 0, 1, 10 and 50 conflicts. `SGD_SPEED_REPS`: the turns; `SGD_SPEED_PACK=1`: with the objects packed.
+/// each side and 0, 1, 10 and 50 conflicts. `SGD_SPEED_REPS`: the turns; `SGD_SPEED_PACK=1`: with the objects packed;
+/// `SGD_SPEED_REST=1`: in a checkout at rest, whose index is a second newer than its files (else the files that the last turn
+/// changed are racily clean in both).
 #[test]
 #[ignore = "a measurement, not a check"]
 fn whole_merge_speed_against_git_merge() {
@@ -1058,13 +1100,17 @@ fn measure_whole_merge(ignorecase: &str, changed: usize, conflicts: usize, reps:
     if packed {
         git_ok(&dir, &["gc", "-q", "--prune=now"]);
     }
+    let rest = std::env::var("SGD_SPEED_REST").is_ok();
     let mut times = [Vec::new(), Vec::new()];
     for turn in 0..2 * reps {
         let engine = (turn + turn / 2) % 2 == 1;
         git_ok(&dir, &["reset", "-q", "--hard", &main]);
         // (the index is older than the next change: no entry is racily clean in either)
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(std::time::Duration::from_millis(if rest { 1100 } else { 50 }));
         git_ok(&dir, &["update-index", "-q", "--refresh"]);
+        if rest {
+            git_ok(&dir, &["update-index", "--force-write-index"]);
+        }
         let start = std::time::Instant::now();
         let clean = if engine {
             merge_or_pick(&dir, &main, &side, false).is_ok()
@@ -1081,7 +1127,7 @@ fn measure_whole_merge(ignorecase: &str, changed: usize, conflicts: usize, reps:
     });
     let ratio = engine.0 / git.0;
     println!(
-        "SPEED|changed {changed}, conflicts {conflicts}, ignorecase {ignorecase}, packed {packed}|git merge {git:.1?} ms"
+        "SPEED|changed {changed}, conflicts {conflicts}, ignorecase {ignorecase}, packed {packed}, at rest {rest}|git merge {git:.1?} ms"
     );
     println!("SPEED|  engine {engine:.1?} ms (median, quarter, least of {reps})|{ratio:.2} times");
 }
@@ -1111,7 +1157,7 @@ fn a_merge_with_the_base_given_is_merged_like_merge_tree_with_merge_base() {
     let ours = git_ok(&dir, &["rev-parse", "HEAD"]).trim().to_string();
 
     let repo = git2::Repository::open(&dir).unwrap();
-    let id = |text: &str| git2::Oid::from_str(text).unwrap();
+    let id = |text: &str| common::oid(text);
     let oracle = run_oracle_with_base(&dir, Some(&parent), &ours, &picked);
     let computed = compute_with_base(&repo, id(&parent), id(&ours), id(&picked))
         .expect("no repository failure")
@@ -1145,7 +1191,7 @@ fn history_of_trees(
     let blobs: std::cell::RefCell<std::collections::HashMap<String, git2::Oid>> = Default::default();
     let entry = |text: &str| -> (u32, git2::Oid) {
         match text.strip_prefix('@') {
-            Some(hex) => (0o160000, git2::Oid::from_str(hex).unwrap()),
+            Some(hex) => (0o160000, common::oid(hex)),
             None => {
                 let id =
                     *blobs.borrow_mut().entry(text.to_string()).or_insert_with(|| repo.blob(text.as_bytes()).unwrap());
@@ -1205,6 +1251,9 @@ fn history_of_trees(
 /// With core.ignorecase on, a name that differs only in capitals from another one refuses a merge that would write it, or
 /// something in a folder of that name; a clash HEAD has already is merged as Git merges it. With it off nothing is refused
 /// for capitals. The merge as computed is Git's in every case: the refusal is the move's, before anything is changed.
+///
+/// On a disk that ignores capitals `false` is a wrong setting: the new name is there already, as another file or folder, and
+/// the move is refused for that, with nothing changed. What Git does with that setting there is not checked here.
 #[test]
 fn a_case_clash_refuses_only_when_the_merge_would_write_a_path_of_it() {
     // (path, text, or none for a deletion)
@@ -1223,6 +1272,11 @@ fn a_case_clash_refuses_only_when_the_merge_would_write_a_path_of_it() {
         ("old, one of it", clashing, vec![("n.txt", Some("n\n"))], vec![("A.txt", Some("changed\n"))], [true, false]),
         ("old, one goes", clashing, vec![("n.txt", Some("n\n"))], vec![("A.txt", None)], [false, false]),
     ];
+    let disk_ignores_capitals = {
+        let sandbox = Sandbox::new("case_probe");
+        write(&sandbox.root, "Probe", "x");
+        sandbox.path("pROBE").exists()
+    };
     for ignorecase in [true, false] {
         for (name, base, ours, theirs, refused) in &cases {
             for flip in [false, true] {
@@ -1232,19 +1286,21 @@ fn a_case_clash_refuses_only_when_the_merge_would_write_a_path_of_it() {
                     let (_sandbox, dir, o_id, t_id) = history_of_trees("case_clash", ignorecase, base, o, t);
                     assert_eq!(answer(&dir, &o_id, &t_id), Ok("both merge cleanly to the same tree"), "{case}");
                     // a checkout that has both names needs a disk that tells them apart
-                    if cfg!(not(target_os = "linux")) && (*base == clashing || flip || *name == "both new") {
+                    if disk_ignores_capitals && (*base == clashing || flip || *name == "both new") {
                         continue;
                     }
                     let Oracle::Clean(tree) = run_oracle(&dir, &o_id, &t_id) else { panic!("{case}: Git merges it") };
                     git_ok(&dir, &["checkout", "-q", "-f", "-B", "main", &o_id]);
                     git_ok(&dir, &["branch", "-q", "side", &t_id]);
                     let before = (snapshot(&dir), git_folder_files(&dir));
-                    match (merge_or_pick(&dir, &o_id, &t_id, pick), ignorecase && refused[usize::from(flip)]) {
+                    let clash = refused[usize::from(flip)];
+                    let reason = if ignorecase { "only in capitals" } else { "spelled differently from the name" };
+                    match (merge_or_pick(&dir, &o_id, &t_id, pick), clash && (ignorecase || disk_ignores_capitals)) {
                         (Err(error), true) => {
                             assert!(sgd_core::unsupported(&error).is_some(), "{case}: {error:#}");
                             let said = format!("{error:#}");
                             assert_eq!(support::merges::plain_words(&said), Ok(()), "{case}");
-                            assert!(said.contains("only in capitals"), "{case}: {said}");
+                            assert!(said.contains(reason), "{case}: {said}");
                             assert_eq!(before.1, git_folder_files(&dir), "{case}: a state file changed");
                             assert_eq!(before.0, snapshot(&dir), "{case}");
                         }
@@ -1340,7 +1396,7 @@ fn a_folder_only_one_side_changed_is_not_read() {
     let Oracle::Clean(expected) = run_oracle(&dir, &o, &t) else { panic!("Git merges it") };
     let merged = || -> Result<String, String> {
         let repo = git2::Repository::open(&dir).unwrap();
-        let id = |text: &str| git2::Oid::from_str(text).unwrap();
+        let id = |text: &str| common::oid(text);
         match compute(&repo, id(&o), id(&t)) {
             Ok(Ok(computed)) => Ok(computed.write_tree(&repo).unwrap().to_string()),
             Ok(Err(refusal)) => Err(refusal.to_string()),
@@ -1565,11 +1621,11 @@ fn the_merge_built_from_the_changed_folders_is_libgit2s_and_gits() {
         let shown = |computed: &Result<Computed, sgd_core::native_write::merge_compute::Refusal>| match computed {
             Err(refusal) => format!("refused: {}", refusal.reason),
             Ok(c) => format!(
-                "clean {} conflicts {:?} auto-merged {:?} relocated {} files {:?} tree {:?}",
+                "clean {} conflicts {:?} auto-merged {:?} moves {:?} files {:?} tree {:?}",
                 c.is_clean(),
                 c.conflicts,
                 c.auto_merged,
-                c.relocated,
+                c.moves,
                 c.files(&repo).unwrap(),
                 c.is_clean().then(|| c.write_tree(&repo).unwrap())
             ),
@@ -1635,7 +1691,7 @@ fn the_merge_built_from_the_changed_folders_is_libgit2s_and_gits() {
             None => run_oracle(&dir, &o.to_string(), &t.to_string()),
         };
         let from_changes = on.from_changes;
-        if !on.relocated {
+        {
             let base = given.map(|base| format!("--merge-base={base}"));
             let (o, t) = (o.to_string(), t.to_string());
             let mut args = vec!["merge-tree", "--write-tree", "--messages", "--name-only"];
@@ -1978,7 +2034,7 @@ fn old_modes_and_empty_folders_are_kept_or_cleaned_as_git_does() {
                     else {
                         panic!("{case}: git failed")
                     };
-                    let tree = repo.find_tree(git2::Oid::from_str(&tree).unwrap()).unwrap();
+                    let tree = repo.find_tree(common::oid(&tree)).unwrap();
                     let git = tree.get_name("dir").unwrap().id().to_string();
                     // the folder's tree in the merge's clean part (the conflicts are outside the folder)
                     let answer = |route: Route| {
@@ -2067,7 +2123,7 @@ fn a_driver_set_outside_the_commits_is_followed_as_before() {
                 set_config(&dir, "merge.default", default);
             }
             let repo = git2::Repository::open(&dir).unwrap();
-            let id = |text: &str| git2::Oid::from_str(text).unwrap();
+            let id = |text: &str| common::oid(text);
             let oracle = run_oracle(&dir, &o, &t);
             for route in [Route::Changed, Route::Whole] {
                 let computed = compute_by(&repo, None, id(&o), id(&t), route).unwrap().unwrap();
@@ -2099,7 +2155,7 @@ fn a_name_git_never_writes_in_a_folder_taken_whole_is_refused_before_anything_is
         let theirs =
             repo.commit(None, &who, &who, "unsafe", &repo.find_tree(tree).unwrap(), &[&base]).unwrap().to_string();
         git_ok(&dir, &["update-ref", "refs/heads/unsafe", &theirs]);
-        let computed = compute(&repo, repo.revparse_single(&o).unwrap().id(), git2::Oid::from_str(&theirs).unwrap());
+        let computed = compute(&repo, repo.revparse_single(&o).unwrap().id(), common::oid(&theirs));
         assert!(computed.unwrap().unwrap().from_changes, "{name}: the merge itself takes the folder whole");
         let config = std::fs::read(dir.join(".git/config")).unwrap();
         let cancel = sgd_core::Cancel::new();
@@ -2173,7 +2229,7 @@ fn folders_are_kept_whole_from_the_same_number_of_paths_as_git() {
                         panic!("{case}: git failed")
                     };
                     let folder = |tree: git2::Oid| repo.find_tree(tree).unwrap().get_name("dir").unwrap().id();
-                    let git = folder(git2::Oid::from_str(&tree).unwrap());
+                    let git = folder(common::oid(&tree));
                     let computed = compute_by(&repo, None, o, t, Route::Changed).unwrap().unwrap();
                     assert!(computed.from_changes, "{case}: the new route is taken");
                     let clean: Vec<(&[u8], u32, git2::Oid)> = computed
@@ -2258,7 +2314,7 @@ fn a_file_a_custom_driver_merges_is_refused_and_no_other() {
         };
         assert_eq!(asked, *refused, "{name}: whether Git asks the driver");
         let repo = git2::Repository::open(&dir).unwrap();
-        let id = |text: &str| git2::Oid::from_str(text).unwrap();
+        let id = |text: &str| common::oid(text);
         for route in [Route::Changed, Route::Whole] {
             match compute_by(&repo, None, id(&o), id(&t), route).unwrap() {
                 Err(refusal) if *refused && refusal.reason == "merge driver" => {}
@@ -2289,7 +2345,7 @@ fn a_default_driver_without_a_value_is_refused_where_git_fails() {
         std::fs::write(&config, text).unwrap();
         assert_eq!(matches!(run_oracle(&dir, &o, &t), Oracle::Failed(..)), refused, "{name}: Git");
         let repo = git2::Repository::open(&dir).unwrap();
-        let id = |text: &str| git2::Oid::from_str(text).unwrap();
+        let id = |text: &str| common::oid(text);
         let reason = compute(&repo, id(&o), id(&t)).unwrap().err().map(|refusal| refusal.reason);
         assert_eq!(reason, refused.then_some("merge driver"), "{name}");
     }
@@ -2389,4 +2445,9 @@ fn a_move_among_too_many_to_pair_is_answered_like_git_or_refused() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
 }

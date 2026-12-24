@@ -930,3 +930,28 @@ fn tab_reaches_the_header_buttons_refresh_expand_and_undo(cx: &mut TestAppContex
     wait_idle(&mut view);
     assert!(unstaged(&mut view).is_empty(), "+ did not stage all");
 }
+
+/// At the smallest window, under the merge's band: the conflict tools and the lists keep to their own room.
+#[sgd_selfcheck_macros::view_test]
+fn the_conflict_tools_are_not_drawn_over_the_lists_in_the_smallest_window(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_conflicts_short");
+    let checkout = conflict_checkout(&sandbox);
+    for n in 0..5 {
+        sandbox.write(&checkout, &format!("staged-{n}.txt"), "x\n");
+        common::run(&checkout, &["add", &format!("staged-{n}.txt")]);
+    }
+    let mut view = ViewHarness::open(cx, &checkout);
+    view.cx.simulate_resize(gpui::size(gpui::px(1040.), gpui::px(608.)));
+    view.settle();
+    view.settle();
+    let sections = view.bounds("changes:sections").expect("the lists");
+    let tools = view.bounds("conflict:use-ours").expect("the tools of the selected conflict");
+    assert!(sections.bottom() <= tools.top(), "{sections:?} {tools:?}");
+    for header in ["more:unstaged", "more:staged"] {
+        let header = view.bounds(header).unwrap_or_else(|| panic!("no {header}"));
+        assert!(header.bottom() <= sections.bottom(), "drawn over what is under the lists: {header:?} {sections:?}");
+    }
+    let open = view.bounds("conflict:open-in-editor").unwrap();
+    let resolve = view.bounds("conflict:mark-resolved").unwrap();
+    assert_eq!(open.top(), resolve.top(), "two that fit share a row");
+}

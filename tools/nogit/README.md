@@ -262,3 +262,20 @@ after the run; the script compares the file's SHA-256 before and after, and repo
 `done` event's `listsKept` is still true) as invalid. That is the only write to a fixture. `select-staged`
 (`crates/sgd_app/src/bench.rs`, `staged_select`) clicks the staged list's files in turn (`--set stagedClicks=N`, default 6);
 BUILD004's driver does not have it, so that series runs the candidate alone.
+
+## Random writes and stopped writes (`random/`)
+
+Two test tools for the writes of the engine (Linux; Git and, for the second, strace on `PATH`). Both drive the example
+`one_write` of `sgd_core` and work only in new repositories below the folder they are given:
+
+```bash
+cargo build -p sgd_core --profile dev-opt --locked --example one_write
+# random small repositories, each written by the engine and by Git: 500 seeds from 1 on, in one of eight areas
+python3 tools/nogit/random/compare_random.py <one_write> <scratch folder> near 500 1
+# one write, stopped at each of its steps by an error and by a kill; with --locks, while another program holds a lock
+python3 tools/nogit/random/stop_each_step.py <one_write> <scratch folder> --only merge,commit
+```
+
+A finding of the first is a line with `**`; the seeds that found something once always run again. The second prints what it
+finds, to be judged by a person: a message that is not true (`CLAIM`, `QUIET`), something lost (`LOST`), a repository that Git
+does not read (`BROKEN`), a file left behind (`LEFT`).

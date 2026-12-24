@@ -27,9 +27,8 @@ fn answers(git: &Git, checkout: &Path) -> Vec<String> {
     let location = git.open(checkout).expect("open");
     let tip = run(checkout, &["rev-parse", "HEAD"]).trim().to_string();
     let page = git.history_page(&location, &tip, 0, 50).unwrap_or_else(|e| panic!("history: {e:#}"));
-    let pending = git
-        .read_pending_tip(&location, &tip, true, &Cancel::new())
-        .unwrap_or_else(|e| panic!("pending tip: {e:#}"));
+    let pending =
+        git.read_pending_tip(&location, &tip, true, &Cancel::new()).unwrap_or_else(|e| panic!("pending tip: {e:#}"));
     vec![format!("{:?}", page.items), format!("{pending:?}")]
 }
 

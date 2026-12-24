@@ -121,3 +121,9 @@ fn the_hook_is_found_from_a_linked_worktree_and_through_a_relative_hooks_path_li
     run(&linked, &["push", "--quiet", "origin", "feature"]);
     assert!(relative.is_file(), "Git did not run the relative hook (the premise)");
 }
+
+/// The same with SHA-256 names.
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
+}

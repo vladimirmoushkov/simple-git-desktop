@@ -310,7 +310,8 @@ fn a_filtered_file_clears_its_picked_lines_and_says_why(cx: &mut TestAppContext)
     let repo = sandbox.repository("repo", &[(".gitattributes", "*.dat filter=demo\n"), ("a.dat", "one\n")]);
     run(&repo, &["config", "filter.demo.clean", "cat"]);
     sandbox.write(&repo, "a.dat", "one\ntwo\n");
-    let app = Harness::open(cx, &repo);
+    // The command route: the built-in engine runs no filter, so it shows no comparison of this file.
+    let app = Harness::open_with_command_git(cx, &repo);
     let doc = wait_shown(&app, cx, "a.dat", DiffKind::Worktree);
     let lines = lines(&app, cx);
     toggle(&app, cx, Layout::Split, 1, row_with(&doc, Layout::Split, 1, "two"));
@@ -580,7 +581,11 @@ fn a_commit_after_line_staging_takes_the_staged_lines_and_undo_works_like_git(cx
     assert!(undone.wait(cx), "Undo works without a Git program");
     app.when_idle(cx);
     assert_ne!(common::head(&repo), before, "the commit is undone");
-    assert_eq!(run(&repo, &["rev-parse", "HEAD^{tree}"]), run(&twin, &["rev-parse", "HEAD^{tree}"]), "HEAD's tree as Git's");
+    assert_eq!(
+        run(&repo, &["rev-parse", "HEAD^{tree}"]),
+        run(&twin, &["rev-parse", "HEAD^{tree}"]),
+        "HEAD's tree as Git's"
+    );
     assert_eq!(status(&repo), status(&twin), "the status as after `git reset --mixed`");
     assert_eq!(index_text(&repo, "f.txt"), index_text(&twin, "f.txt"), "the index as Git's");
     assert_eq!(std::fs::read_to_string(repo.join("f.txt")).unwrap(), FIVE_CHANGED);

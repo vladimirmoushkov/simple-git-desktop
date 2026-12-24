@@ -6,7 +6,7 @@
 mod common;
 
 use common::{Sandbox, run};
-use sgd_core::{Git, RepositoryStatus};
+use sgd_core::{Change, Git, RepositoryStatus};
 use std::path::{Path, PathBuf};
 
 fn native() -> Git {
@@ -93,7 +93,9 @@ fn staged_renames_pair_the_way_git_pairs_them() {
 
 #[test]
 fn rename_settings_are_followed() {
-    for (key, value) in [("status.renames", "false"), ("diff.renames", "false"), ("diff.renames", "true")] {
+    let values = ["false", "true", "", "NO", "On", "0", "0k", "0x0", "2", "1k"];
+    let settings = values.iter().flat_map(|value| [("status.renames", *value), ("diff.renames", *value)]);
+    for (key, value) in settings {
         let sandbox = Sandbox::new("w2_rename_settings");
         let path = repo(&sandbox, &[("a.txt", TEXT)]);
         run(&path, &["config", key, value]);
@@ -106,6 +108,18 @@ fn rename_settings_are_followed() {
     run(&path, &["mv", "a.txt", "b.txt"]);
     let got = assert_same(&path, "status.renames=copies with only a rename");
     assert!(got.notes.iter().any(|note| note.contains("copies")), "{:?}", got.notes);
+
+    // a word that is no boolean stops Git, and the engine names the setting; the second setting is not looked at when
+    // the first one is there
+    run(&path, &["config", "diff.renames", "maybe"]);
+    run(&path, &["config", "status.renames", "false"]);
+    assert_same(&path, "status.renames=false over diff.renames=maybe");
+    run(&path, &["config", "--unset", "status.renames"]);
+    let status = common::command().current_dir(&path).args(["status", "--porcelain"]).output().unwrap();
+    assert_eq!(status.status.code(), Some(128));
+    let built_in = native();
+    let refused = built_in.open(&path).and_then(|location| built_in.status(&location));
+    assert!(refused.unwrap_err().to_string().contains("diff.renames"));
 }
 
 fn conflict_repo(sandbox: &Sandbox) -> PathBuf {
@@ -332,6 +346,75 @@ fn submodule_ignore_rules_are_followed_or_declined() {
     run(&path, &["config", "--unset", "submodule.sub.ignore"]);
     run(&path, &["config", "diff.ignoreSubmodules", "all"]);
     assert_same(&path, "diff.ignoreSubmodules=all: both leave the row out");
+}
+
+/// With "all" Git does not even say that the folder of a submodule is gone, or a file. What is staged is shown, and Stage
+/// takes the submodule when it is named.
+#[test]
+fn a_submodule_ignored_altogether_can_be_gone() {
+    let sandbox = Sandbox::new("w2_submodule_gone");
+    let (path, _origin) = submodule_fixture(&sandbox);
+    let texts = [".git/config", ".gitmodules"].map(|file| std::fs::read_to_string(path.join(file)).unwrap());
+    let set = |general: &str, own: &str, shared: &str| {
+        let line = |section: &str, key: &str, rule: &str| match rule {
+            "" => String::new(),
+            _ => format!("[{section}]\n\t{key} = {rule}\n"),
+        };
+        let sub = r#"submodule "sub""#;
+        let rules = line("diff", "ignoreSubmodules", general) + &line(sub, "ignore", own);
+        std::fs::write(path.join(".git/config"), format!("{}{rules}", texts[0])).unwrap();
+        std::fs::write(path.join(".gitmodules"), format!("{}{}", texts[1], line(sub, "ignore", shared))).unwrap();
+    };
+    let mut gone: Option<Change> = None;
+    for in_place in ["", "a file"] {
+        std::fs::remove_dir_all(path.join("sub")).unwrap();
+        if !in_place.is_empty() {
+            sandbox.write(&path, "sub", in_place);
+        }
+        for general in ["", "none", "dirty", "all"] {
+            for own in ["", "none", "dirty", "all"] {
+                for shared in ["", "none", "all"] {
+                    set(general, own, shared);
+                    let what = format!("{in_place:?}: diff {general:?}, own {own:?}, .gitmodules {shared:?}");
+                    let status = assert_same(&path, &what);
+                    let most_specific = [own, shared, general].into_iter().find(|rule| !rule.is_empty());
+                    let listed = status.changes.iter().find(|change| change.path == "sub").cloned();
+                    assert_eq!(listed.is_some(), most_specific != Some("all"), "{what}");
+                    gone = gone.or(listed);
+                }
+            }
+        }
+        if in_place.is_empty() {
+            std::fs::create_dir(path.join("sub")).unwrap();
+        }
+    }
+    // not declared: its own rule does not apply, the general one does
+    std::fs::remove_file(path.join("sub")).unwrap();
+    set("", "all", "");
+    let declared = std::fs::read_to_string(path.join(".gitmodules")).unwrap();
+    std::fs::write(path.join(".gitmodules"), declared.replace("path = sub", "path = elsewhere")).unwrap();
+    let listed = |status: &RepositoryStatus| status.changes.iter().any(|change| change.path == "sub");
+    assert!(listed(&assert_same(&path, "its own rule")));
+    set("all", "", "");
+    std::fs::write(path.join(".gitmodules"), declared.replace("path = sub", "path = elsewhere")).unwrap();
+    assert!(!listed(&assert_same(&path, "the general rule")));
+    set("", "all", "");
+    let built_in = native();
+    let location = built_in.open(&path).unwrap();
+    // what is not listed is not staged with all the rest, and is not in the commit
+    sandbox.write(&path, "a.txt", "changed\n");
+    built_in.stage(&location, &built_in.status(&location).unwrap().changes).unwrap();
+    run(&path, &["config", "user.name", "Test"]);
+    run(&path, &["config", "user.email", "test@example.com"]);
+    built_in.commit(&location, "everything listed", None, None, &Default::default()).unwrap();
+    assert_eq!(run(&path, &["show", "--format=", "--name-only", "HEAD"]), "a.txt\n");
+    assert!(run(&path, &["ls-tree", "HEAD", "sub"]).starts_with("160000 commit "));
+    assert_same(&path, "after a commit of all that is listed");
+    // by its name it is
+    built_in.stage(&location, &[gone.unwrap()]).unwrap();
+    assert_eq!(run(&path, &["ls-files", "--", "sub"]), "");
+    let status = assert_same(&path, "its deletion is staged");
+    assert!(status.changes.iter().any(|change| change.path == "sub" && change.index_code == 'D'), "{status:?}");
 }
 
 #[test]

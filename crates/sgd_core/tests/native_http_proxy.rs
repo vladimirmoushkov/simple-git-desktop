@@ -7,7 +7,7 @@
 //!
 //! Gated by `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`, on 127.0.0.1 only, like `native_transport.rs`. Not on Windows: WinHTTP is
 //! another client, tested there by the proxy tests of `native_transport.rs`.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[path = "native_transport/harness.rs"]
 mod harness;
@@ -39,7 +39,7 @@ fn no_launch<T>(body: impl FnOnce() -> T) -> T {
 fn engine(more: &[(&str, &str)]) -> Git {
     let mut variables = harness::engine_variables();
     variables.extend(more.iter().map(|(name, value)| (name.to_string(), value.to_string())));
-    Git::native(variables)
+    harness::git(variables)
 }
 
 /// A request as the proxy got it.

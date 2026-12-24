@@ -2,6 +2,7 @@
 //! no libgit2 here.
 
 use crate::model::*;
+use crate::native_write::stand::Stand;
 use crate::process::{full_path, git_error};
 use crate::ref_store::{Pseudo, pseudo_is_set};
 use anyhow::Result;
@@ -269,7 +270,15 @@ pub(crate) fn look_again(what: &str) -> anyhow::Error {
 pub(crate) fn refuse_other_operation(git_directory: &Path, seen: &RepositoryStatus) -> Result<()> {
     let now = in_progress(git_directory)?;
     if now.operation == seen.operation && now.merge_heads == seen.merge_heads {
-        return Ok(());
+        // the same merge begun again after an abort, on another commit or branch
+        let moved = !now.merge_heads.is_empty() && {
+            let stand = Stand::head_of(git_directory);
+            (&stand.head, &stand.branch) != (&seen.head, &seen.branch)
+        };
+        return match moved {
+            true => Err(look_again("The merge in progress is not where it was when the changes were shown.")),
+            false => Ok(()),
+        };
     }
     let merging = |operation: &Option<String>| operation.as_deref() == Some(MERGE_IN_PROGRESS);
     Err(look_again(&match (merging(&seen.operation), merging(&now.operation), &now.operation, &seen.operation) {

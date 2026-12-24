@@ -433,7 +433,8 @@ fn staging_without_a_commit_says_so_on_the_button_and_stages_the_changes(cx: &mu
     let sandbox = Sandbox::new("cp_nocommit");
     let checkout = repository(&sandbox, "nocommit");
     let head = id(&checkout, "HEAD");
-    let h = Harness::open(cx, &checkout);
+    // The command route (the built-in engine is compared with Git itself in t5d_pick.rs).
+    let h = Harness::open_with_command_git(cx, &checkout);
     show_branch(&h, cx, "main", true);
     select(&h, cx, &["Add g.txt", "Log the sensor that timed out"]);
 
@@ -450,6 +451,71 @@ fn staging_without_a_commit_says_so_on_the_button_and_stages_the_changes(cx: &mu
     // Nothing new to show in History.
     assert!(h.operations.read_with(cx, |operations, _| operations.notice_actions().is_empty()));
     assert!(!banner_visible(&h, cx));
+}
+
+/// Git leaves no cherry-pick in progress then: the conflicts are said all the same, and Changes has them.
+#[gpui::test]
+fn one_commit_staged_without_committing_that_conflicts_is_said_to_have_stopped(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_nocommit_conflict");
+    let checkout = repository(&sandbox, "nocommit_conflict");
+    let head = id(&checkout, "HEAD");
+    let h = Harness::open(cx, &checkout);
+    show_branch(&h, cx, "main", true);
+    select(&h, cx, &["Retry sensor reads after a timeout"]);
+    let dialog = open_dialog(&h, cx);
+    dialog.update(cx, |dialog, cx| dialog.set_no_commit(true, cx));
+    accept_open(&h, cx);
+    wait_notice(&h, cx, "Cherry-pick stopped: 1 file has conflicts");
+    assert_eq!(id(&checkout, "HEAD"), head);
+    assert_eq!(status(&checkout), "UU f.txt");
+    assert!(!banner_visible(&h, cx));
+}
+
+/// Several commits without committing: the stop leaves no `CHERRY_PICK_HEAD`, and the band says what stopped it and what
+/// to do, not that the commit could not be started.
+#[gpui::test]
+fn a_conflict_of_a_pick_without_committing_says_so_and_how_to_go_on(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_nocommit_stop");
+    let checkout = repository(&sandbox, "nocommit_stop");
+    let h = Harness::open(cx, &checkout);
+    show_branch(&h, cx, "main", true);
+    select(&h, cx, &["Retry sensor reads after a timeout", "Add g.txt"]);
+    let dialog = open_dialog(&h, cx);
+    dialog.update(cx, |dialog, cx| dialog.set_no_commit(true, cx));
+    accept_open(&h, cx);
+    wait_notice(&h, cx, "Cherry-pick stopped: 1 file has conflicts");
+    let banner = banner(&h, cx);
+    assert!(pump(cx, |cx| banner.read_with(cx, |banner, _| banner.is_visible() && banner.conflicts().len() == 1)));
+    banner.read_with(cx, |banner, _| {
+        assert_eq!(banner.headline(), "Cherry-picking 1 of 2 stopped: 1 file has conflicts");
+        assert_eq!(
+            banner.explanation().as_deref(),
+            Some("Nothing is committed for you here: resolve the conflicts and commit, then Continue. Or skip this commit, or abort.")
+        );
+        assert!(!banner.skip_is_default());
+        assert_eq!(banner.continue_reason(), "Resolve and stage f.txt first");
+    });
+
+    // Resolved and staged: Git goes on only once it is committed.
+    std::fs::write(checkout.join("f.txt"), LINES).unwrap();
+    run(&checkout, &["add", "f.txt"]);
+    refresh_and_wait(&h, cx);
+    assert!(pump(cx, |cx| banner.read_with(cx, |banner, _| banner.conflicts().is_empty())));
+    banner.read_with(cx, |banner, _| {
+        assert_eq!(
+            banner.explanation().as_deref(),
+            Some("Nothing is committed for you here: commit the staged changes, then Continue.")
+        );
+        assert!(!banner.can_continue());
+        assert_eq!(banner.continue_reason(), "Commit or unstage the staged changes first");
+    });
+
+    run(&checkout, &["commit", "--quiet", "--allow-empty", "-m", "by hand"]);
+    refresh_and_wait(&h, cx);
+    assert!(pump(cx, |cx| banner.read_with(cx, |banner, _| banner.can_continue())));
+    assert!(execute(&h, cx, ids::CONTINUE));
+    assert!(pump(cx, |cx| !banner_visible(&h, cx)));
+    assert_eq!(status(&checkout), "A  g.txt");
 }
 
 #[gpui::test]

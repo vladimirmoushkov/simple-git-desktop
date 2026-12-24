@@ -22,15 +22,19 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{App, AppContext as _, ClipboardItem, Context, Entity, SharedString, Subscription, Task, WeakEntity};
+use gpui::{
+    App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, SharedString, Subscription, Task, WeakEntity,
+};
 use sgd_core::{Cancel, DiffRequest, Identity};
 
+use super::undo_commit_dialog::published_note;
 use super::{
     ChangesActions, ComparisonWorkflow, HistoryRules, HistoryWorkflow, SquashDialog, SquashPlan, StashWorkflow,
     UndoCommitDialog, WorkspaceController, WorkspaceEvent, WorkspaceSession, display, group,
 };
 use crate::commands::{CommandHandler, CommandRegistry, history_commands as ids};
 use crate::dialogs::{DialogModel, DialogService};
+use crate::header::SavePathDialog;
 use crate::operations::{OperationError, OperationOptions, OperationTracker};
 use crate::platform::{
     ClipboardService, EditorLauncher, FileFilter, FilePicker, PlatformServices, ShellLaunchError, ShellLauncher,
@@ -410,7 +414,10 @@ impl HistoryActions {
         let key = session.location.git_directory.to_string_lossy().into_owned();
         let keeps_draft = self.composer.read(cx).has_draft(&key);
         let dialog = cx.new(|_| UndoCommitDialog::new(commit.clone(), branch.clone(), None, keeps_draft));
-        let completion = self.dialogs.update(cx, |dialogs, cx| dialogs.show(dialog, cx));
+        let completion = self.dialogs.update(cx, |dialogs, cx| dialogs.show(dialog.clone(), cx));
+        let (git, location) = (session.git.clone(), session.location.clone());
+        let upstream = session.status.upstream.clone();
+        dialog.update(cx, |dialog, cx| dialog.read_published(git, location, upstream, cx));
         cx.spawn(async move |this, cx| {
             if !completion.await {
                 return;
@@ -476,13 +483,24 @@ impl HistoryActions {
         let (git, location) = (session.git.clone(), session.location.clone());
         let workspace = self.workspace.clone();
         let same_location = session.location.clone();
+        let upstream = session.status.upstream.clone();
+        let newest = plan.oldest_first.last().map(|commit| commit.id.clone()).unwrap_or_default();
         dialog.update(cx, |dialog, cx| {
             drop(dialog.load_behind(
                 "Loading the full messages…",
-                move |cancel: Cancel| async move { git.read_messages(&location, &message_ids, &cancel) },
-                move |dialog, messages, cx| {
+                move |cancel: Cancel| async move {
+                    let note = message_ids
+                        .first()
+                        .and_then(|oldest| published_note(&git, &location, upstream.as_deref(), oldest, &newest));
+                    Ok((note, git.read_messages(&location, &message_ids, &cancel)))
+                },
+                move |dialog, (note, messages), cx| {
                     if workspace.read(cx).session().is_some_and(|current| current.location == same_location) {
-                        dialog.messages_loaded(&messages, cx);
+                        dialog.note_published(note, cx);
+                        match messages {
+                            Ok(messages) => dialog.messages_loaded(&messages, cx),
+                            Err(_) => dialog.messages_failed(cx),
+                        }
                     }
                 },
                 |dialog, _error, cx| dialog.messages_failed(cx),
@@ -554,8 +572,22 @@ impl HistoryActions {
             Some(SharedString::from(format!("Squashed {count} commits"))),
             cx,
             move |handle| {
-                handle.enter_finishing(Some(&format!("Squashing {count} commits on {branch}…")));
-                async move { git.squash_commits(&location, &branch, &expected, &commit_ids, &message, author.as_ref()) }
+                let text = format!("Squashing {count} commits on {branch}…");
+                handle.enter_finishing(Some(&text));
+                handle.say_when_cancelled("Squash cancelled. Nothing was changed.");
+                async move {
+                    let (report, cancel) = (handle.signing_progress(&text), handle.cancel());
+                    git.squash_commits_with(
+                        &location,
+                        &branch,
+                        &expected,
+                        &commit_ids,
+                        &message,
+                        author.as_ref(),
+                        Some(&report),
+                        cancel,
+                    )
+                }
             },
         )
     }
@@ -677,13 +709,19 @@ impl HistoryActions {
             &filters,
             cx,
         );
+        let suggested = Path::new(&session.checkout_path()).join(format!("{name}.patch")).display().to_string();
         cx.spawn(async move |this, cx| {
-            let target = match picked.await {
-                Ok(Some(target)) => target,
+            // The system's save dialog asks itself before it names a file that is there; a typed path is asked about
+            // here.
+            let (target, replace) = match picked.await {
+                Ok(Some(target)) => (target, true),
                 Ok(None) => return,
                 Err(error) => {
-                    this.update(cx, |this, cx| this.report(&error.to_string(), "Export patch…", cx)).ok();
-                    return;
+                    log::warn!("the save dialog failed: {error:#}");
+                    match Self::type_patch_path(&this, &suggested, cx).await {
+                        Some(typed) => typed,
+                        None => return,
+                    }
                 }
             };
             let saved = this
@@ -703,7 +741,7 @@ impl HistoryActions {
                         cx,
                         move |handle| {
                             let cancel = handle.cancel().clone();
-                            async move { write_patch(&git, &location, &request, Path::new(&written), &cancel) }
+                            async move { write_patch(&git, &location, &request, Path::new(&written), replace, &cancel) }
                         },
                     )
                 })
@@ -713,6 +751,54 @@ impl HistoryActions {
                 this.update(cx, |this, cx| this.open_in_editor(PathBuf::from(&target), cx)).ok();
             }
         })
+    }
+
+    /// The patch's path as the person types it where there is no save dialog, and whether a file there may be
+    /// replaced: one that is there is named and asked about first.
+    async fn type_patch_path(this: &WeakEntity<Self>, suggested: &str, cx: &mut AsyncApp) -> Option<(String, bool)> {
+        let (dialog, shown) = this
+            .update(cx, |this, cx| {
+                let dialog = cx.new(|_| SavePathDialog::new("Export patch", "Save", suggested));
+                let shown = this.dialogs.update(cx, |dialogs, cx| dialogs.show(dialog.clone(), cx));
+                (dialog, shown)
+            })
+            .ok()?;
+        if !shown.await {
+            return None;
+        }
+        let target = dialog.read_with(cx, |dialog, _| dialog.path_text());
+        let looked = PathBuf::from(&target);
+        let there = cx
+            .background_spawn(crate::threading::caught(async move { std::fs::symlink_metadata(looked).is_ok() }))
+            .await;
+        let there = match there {
+            Ok(there) => there,
+            Err(error) => {
+                let shown = error.operation_error(Some("Export patch"));
+                this.update(cx, |this, cx| this.operations.update(cx, |tracker, cx| tracker.report_error(shown, cx)))
+                    .ok();
+                return None;
+            }
+        };
+        if !there {
+            return Some((target, false));
+        }
+        let confirmed = this
+            .update(cx, |this, cx| {
+                let name = Path::new(&target).file_name().map(|name| name.to_string_lossy().into_owned());
+                this.dialogs.update(cx, |dialogs, cx| {
+                    dialogs.confirm(
+                        format!("Replace {}?", name.unwrap_or_default()),
+                        "A file is there already. Its content will be lost.",
+                        Some(target.clone().into()),
+                        "Replace",
+                        true,
+                        cx,
+                    )
+                })
+            })
+            .ok()?;
+        confirmed.await.then_some((target, true))
     }
 
     // ------------------------------------------------------------------ attaching
@@ -1044,13 +1130,14 @@ fn file_reason(shared: &Shared, which: FileReason) -> Option<String> {
     )
 }
 
-/// Streams the patch into a temporary file next to `target`, then moves it over the target. The temporary file never
-/// outlives the call.
+/// Streams the patch into a temporary file next to `target`, then moves it over the target; without `replace` only
+/// when nothing is there. The temporary file never outlives the call.
 fn write_patch(
     git: &sgd_core::Git,
     location: &sgd_core::RepositoryLocation,
     request: &DiffRequest,
     target: &Path,
+    replace: bool,
     cancel: &Cancel,
 ) -> anyhow::Result<()> {
     use std::io::Write;
@@ -1068,13 +1155,40 @@ fn write_patch(
         git.export_patch(location, request, &mut output, Some(cancel))?;
         output.flush()?;
         drop(output);
-        std::fs::rename(&temporary, target)?;
+        move_into_place(&temporary, target, replace)?;
         Ok(())
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+/// Renames `temporary` to `target`; without `replace` only when nothing is there.
+fn move_into_place(temporary: &Path, target: &Path, replace: bool) -> std::io::Result<()> {
+    if replace {
+        return std::fs::rename(temporary, target);
+    }
+    // The name is taken first: a file that came meanwhile is not moved over.
+    let claim = std::fs::OpenOptions::new().write(true).create_new(true).open(target)?.metadata()?;
+    std::fs::rename(temporary, target).inspect_err(|_| {
+        // What is left of a move that failed is our empty file, unless something else has been put there since.
+        if std::fs::symlink_metadata(target).is_ok_and(|now| is_untouched(&claim, &now)) {
+            let _ = std::fs::remove_file(target);
+        }
+    })
+}
+
+/// Whether `now` is still the empty file `claim` was.
+fn is_untouched(claim: &std::fs::Metadata, now: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt as _;
+        (claim.dev(), claim.ino()) == (now.dev(), now.ino())
+    };
+    #[cfg(not(unix))]
+    let same = claim.created().ok() == now.created().ok();
+    same && now.is_file() && now.len() == 0 && claim.modified().ok() == now.modified().ok()
 }
 
 /// `Path.GetFullPath` without the file system: separators and `.` and `..` resolved.
@@ -1244,7 +1358,7 @@ mod tests {
     fn export(checkout: &Checkout, target: &Path, cancel: &Cancel) -> anyhow::Result<()> {
         let git = sgd_core::Git::native(Vec::new());
         let location = git.open(&checkout.repo())?;
-        write_patch(&git, &location, &request(&checkout.repo().display().to_string(), "a.txt"), target, cancel)
+        write_patch(&git, &location, &request(&checkout.repo().display().to_string(), "a.txt"), target, true, cancel)
     }
 
     #[test]
@@ -1257,6 +1371,35 @@ mod tests {
         assert!(written.starts_with("diff --git a/a.txt b/a.txt"), "{written}");
         assert!(written.contains("+two"));
         assert_eq!(checkout.names(), ["a.patch"], "only the target is left");
+    }
+
+    #[test]
+    fn a_patch_that_may_not_replace_leaves_a_file_that_is_there() {
+        let checkout = Checkout::new("kept", "one\n", "one\ntwo\n");
+        let git = sgd_core::Git::native(Vec::new());
+        let location = git.open(&checkout.repo()).expect("opened");
+        let comparison = request(&checkout.repo().display().to_string(), "a.txt");
+        let target = checkout.folder().join("a.patch");
+        std::fs::write(&target, "old patch\n").unwrap();
+        write_patch(&git, &location, &comparison, &target, false, &Cancel::new()).expect_err("replaced");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old patch\n");
+        assert_eq!(checkout.names(), ["a.patch"], "the temporary file is removed");
+        let fresh = checkout.folder().join("b.patch");
+        write_patch(&git, &location, &comparison, &fresh, false, &Cancel::new()).expect("written");
+        assert!(std::fs::read_to_string(&fresh).unwrap().contains("+two"));
+    }
+
+    #[test]
+    fn a_move_that_fails_leaves_no_empty_file_behind() {
+        let checkout = Checkout::new("move_failed", "one\n", "one\ntwo\n");
+        let target = checkout.folder().join("a.patch");
+        // (there is nothing to rename: the move fails after the name is taken)
+        let missing = checkout.folder().join("a.patch.tmp");
+        move_into_place(&missing, &target, false).expect_err("moved nothing");
+        assert!(checkout.names().is_empty(), "{:?}", checkout.names());
+        std::fs::write(&target, "old patch\n").unwrap();
+        move_into_place(&missing, &target, false).expect_err("moved over a file");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old patch\n");
     }
 
     #[test]
@@ -1285,8 +1428,8 @@ mod tests {
         let objects = checkout.repo().join(".git").join("objects");
         let moved = checkout.root.join("objects-moved");
         std::fs::rename(&objects, &moved).expect("objects moved away");
-        let first = write_patch(&git, &location, &missing, &target, &Cancel::new());
-        let second = write_patch(&git, &location, &missing, &fresh, &Cancel::new());
+        let first = write_patch(&git, &location, &missing, &target, true, &Cancel::new());
+        let second = write_patch(&git, &location, &missing, &fresh, true, &Cancel::new());
         std::fs::rename(&moved, &objects).expect("objects restored");
         first.expect_err("unreadable comparison");
         second.expect_err("unreadable comparison");

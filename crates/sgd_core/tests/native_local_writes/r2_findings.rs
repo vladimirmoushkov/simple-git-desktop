@@ -136,7 +136,8 @@ fn l2_staged_changed_and_untracked_files_are_three_lists_like_gits() {
     assert_eq!(snapshot(&pair.native), before, "nothing changed");
 }
 
-/// L5: `git worktree remove` of a folder with changes or untracked files says one sentence, whatever the change is.
+/// L5: `git worktree remove` of a folder with changes or untracked files says one sentence, whatever the change is;
+/// ours adds that nothing was deleted.
 #[test]
 fn l5_removing_a_worktree_with_local_changes_says_gits_sentence() {
     use sgd_core::native_write::checkout_guards::changes_for;
@@ -179,7 +180,7 @@ fn l5_removing_a_worktree_with_local_changes_says_gits_sentence() {
             let (_, tail) = rest.split_once("' ").expect("the quote ends");
             format!("{head}'<folder>' {tail}")
         };
-        assert_eq!(around(&error.to_string()), around(&oracle.stderr), "{what}");
+        assert_eq!(around(&error.to_string()), format!("{}\nNothing was deleted.", around(&oracle.stderr)), "{what}");
         assert!(error.to_string().contains("/r2_l5-"), "{what}: the folder is named");
     }
 }
@@ -226,8 +227,8 @@ fn l4_a_head_that_cannot_be_replaced_is_named_in_gits_words() {
     let sb = Sandbox::new("r2_l4");
     let pair = Pair::new(&sb);
     let admin = git_dir(&pair.native);
-    let target = git2::Oid::from_str(git_ok(&pair.native, &["rev-parse", "other"]).trim()).unwrap();
-    let old = git2::Oid::from_str(git_ok(&pair.native, &["rev-parse", "main"]).trim()).unwrap();
+    let target = crate::common::oid(git_ok(&pair.native, &["rev-parse", "other"]).trim());
+    let old = crate::common::oid(git_ok(&pair.native, &["rev-parse", "main"]).trim());
     let who = Ident { name: COMMITTER.0.to_string(), email: COMMITTER.1.to_string() };
     let before = std::fs::read(admin.join("HEAD")).unwrap();
     let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(admin.join("HEAD")).unwrap();

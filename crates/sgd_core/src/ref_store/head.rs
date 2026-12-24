@@ -7,6 +7,7 @@
 
 use super::identity::Ident;
 use super::refs::{HeadState, moved};
+use crate::native_write::flush;
 use crate::process::git_error;
 use anyhow::Result;
 use git2::{Oid, Repository};
@@ -103,7 +104,7 @@ impl HeadLock {
             .open(&self.lock)
             .map_err(|e| git_error(format!("fatal: cannot write HEAD.lock: {e}"), 128))?;
         std::io::Write::write_all(&mut file, text.as_bytes())
-            .and_then(|()| file.sync_all())
+            .and_then(|()| flush::file(&file, flush::Own::Head))
             .map_err(|e| git_error(format!("fatal: cannot write HEAD.lock: {e}"), 128))?;
         drop(file);
         super::index_txn::rename_with_retry(&self.lock, &self.head, Duration::from_millis(300)).map_err(|_| {

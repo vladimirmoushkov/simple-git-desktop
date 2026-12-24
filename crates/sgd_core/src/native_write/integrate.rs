@@ -12,17 +12,21 @@
 //! lifted (the messages of those are not worded here).
 
 use super::checkout_guards::{self, Change};
-use super::commit::{ALL_HOOKS, Cleanup, cleaned, complete_line, git_path};
+use super::commit::{Cleanup, cleaned, complete_line, git_path};
 use super::guards;
 use super::head::HeadLock;
-use super::hooks::{HookSet, Strength};
+use super::hooks::{HookSet, RefTransaction, Strength};
 use super::identity::{self, Ident, Role};
 use super::index_txn::IndexTxn;
+use super::interrupted_merge::{Pending, Plan};
 use super::merge_compute::{BuiltIn, Computed, MergedEntry, compute};
 use super::merge_state::{self, Labels, MergeStop, Style};
 use super::refs::{HeadState, subject};
+use super::signing::{self, ChangedMeanwhile, NewCommit, NotSigned, Signer, Waiting};
 use super::worktree_guard::{self, MoveRequest, Wording};
 use super::{rewrite, worktree_writer};
+use crate::ancestry::leads_to;
+use crate::config_value::{self, Choose as _};
 use crate::model::RepositoryLocation;
 use crate::process::{git_error, unsupported_error};
 use crate::progress::Progress;
@@ -47,9 +51,10 @@ fn io_failure(what: &str, error: &std::io::Error) -> anyhow::Error {
     git_error(format!("fatal: {what}: {error}"), 128)
 }
 
-/// Refuses what is not reproduced when a hook is active.
-pub(super) fn refuse_unreproduced_hooks(hooks: &mut HookSet, operation: &str) -> Result<()> {
-    hooks.ensure_runnable(operation, &ALL_HOOKS)?;
+/// Refuses what is not reproduced when a hook is active. `names`: the hooks `operation` runs.
+pub(super) fn refuse_unreproduced_hooks(hooks: &mut HookSet, operation: &str, names: &[&str]) -> Result<()> {
+    hooks.ensure_runnable(operation, names)?;
+    hooks.ensure_runnable(operation, &["reference-transaction"])?;
     if hooks.is_active("reference-transaction") {
         return Err(unsupported_error(
             operation.to_string(),
@@ -81,14 +86,16 @@ pub(super) fn stage_entry(entry: &MergedEntry) -> IndexEntry {
 /// The working folder's tree for a computed merge: the merged entries, and for each conflicted path what Git leaves in
 /// the working folder (the three versions with markers; the one version there is when a side deleted the file). The
 /// conflicted paths come back with the lines of Git's report.
-pub(super) struct Worked {
+pub(crate) struct Worked {
     pub tree: Oid,
     pub conflicted: Vec<String>,
     /// `Auto-merging` and `CONFLICT` lines, sorted by path.
     pub report: Vec<String>,
+    /// The stages of the conflicted paths.
+    pub stages: Vec<MergedEntry>,
 }
 
-pub(super) fn worked_tree(
+pub(crate) fn worked_tree(
     repo: &Repository,
     computed: &Computed,
     labels: &Labels,
@@ -97,37 +104,117 @@ pub(super) fn worked_tree(
 ) -> Result<Worked> {
     let mut entries: Vec<(Vec<u8>, u32, Oid)> = Vec::new();
     let mut conflicted: Vec<String> = Vec::new();
-    // a file's lines in Git's order: that it cannot be merged, `Auto-merging`, the conflict
-    const NOT_MERGED: u8 = 0;
-    const AUTO_MERGING: u8 = 1;
-    const CONFLICT: u8 = 2;
+    // a file's lines in Git's order: what became of its move, that it cannot be merged, `Auto-merging`, the conflict
+    const MOVE: u8 = 0;
+    const NOT_MERGED: u8 = 1;
+    const AUTO_MERGING: u8 = 2;
+    const CONFLICT: u8 = 3;
+    const CHANGED_TOO: u8 = 4;
+    let unnamed = labels;
     let mut report: Vec<(Vec<u8>, u8, String)> = Vec::new();
     let mut rules: Option<super::merge_compute::ContentRules<'_>> = None;
     let refuse = |what: String| unsupported_error(operation.to_string(), format!("{what}; nothing was changed"));
-    for path in &computed.auto_merged {
+    let settled = super::merge_compute::settled(repo, computed, labels, style)?;
+    report.extend(settled.first.into_iter().map(|(path, line)| (path, MOVE, line)));
+    report.extend(settled.only_there.into_iter().map(|(path, line)| (path, CHANGED_TOO, line)));
+    report.extend(settled.not_merged.into_iter().map(|(path, line)| (path, NOT_MERGED, line)));
+    for path in computed.auto_merged.iter().chain(&settled.auto_merged) {
         report.push((path.clone(), AUTO_MERGING, format!("Auto-merging {}", String::from_utf8_lossy(path))));
     }
     let mut marker_size_asked = false;
     let mut at = 0;
-    while at < computed.entries.len() {
-        let first = &computed.entries[at];
+    while at < settled.entries.len() {
+        let first = &settled.entries[at];
         if first.stage == 0 {
             entries.push((first.path.clone(), first.mode, first.id));
             at += 1;
             continue;
         }
         let mut end = at;
-        while end < computed.entries.len() && computed.entries[end].path == first.path {
+        while end < settled.entries.len() && settled.entries[end].path == first.path {
             end += 1;
         }
-        let stages = &computed.entries[at..end];
+        let stages = &settled.entries[at..end];
         at = end;
         let name = String::from_utf8_lossy(&first.path).into_owned();
-        if computed.relocated {
-            return Err(refuse(format!("'{name}' was moved and conflicts, and that conflict cannot be shown here")));
-        }
         let find = |stage: u16| stages.iter().find(|e| e.stage == stage);
         let (base, ours, theirs) = (find(1), find(2), find(3));
+        let moved = computed.moves.iter().find(|moved| {
+            moved.from == first.path || moved.to == first.path || moved.other.as_ref() == Some(&first.path)
+        });
+        if let Some(moved) = moved {
+            let names = [Some(&moved.from), Some(&moved.to), moved.other.as_ref()];
+            if names.into_iter().flatten().any(|name| std::str::from_utf8(name).is_err()) {
+                return Err(refuse(format!("'{name}' was moved and conflicts, and a name of it is not readable text")));
+            }
+        }
+        // a conflict of a moved file is told with both names, the old one for the side that did not move it
+        let labels = &match moved {
+            Some(moved) if moved.other.is_none() && moved.to == first.path => labels.with_names(moved),
+            _ => labels.clone(),
+        };
+        if let Some(moved) = moved
+            && let Some(other) = &moved.other
+        {
+            // moved to two places: the version of each side at its own name, and the old name is only in the index
+            match (base, ours, theirs) {
+                (Some(_), None, None) if first.path == moved.from => {
+                    let [from, to, other] = [&moved.from, &moved.to, other].map(|name| String::from_utf8_lossy(name));
+                    report.push((
+                        first.path.clone(),
+                        CONFLICT,
+                        format!(
+                            "CONFLICT (rename/rename): {from} renamed to {to} in {} and to {other} in {}.",
+                            labels.ours, labels.theirs
+                        ),
+                    ));
+                }
+                (None, Some(version), None) if first.path == moved.to => {
+                    entries.push((first.path.clone(), version.mode, version.id));
+                }
+                (None, None, Some(version)) if first.path == *other => {
+                    entries.push((first.path.clone(), version.mode, version.id));
+                }
+                _ => {
+                    return Err(refuse(format!("'{name}' was moved and conflicts in a way that cannot be shown here")));
+                }
+            }
+            conflicted.push(name);
+            continue;
+        }
+        if let Some(moved) = moved {
+            if first.path != moved.to {
+                return Err(refuse(format!("'{name}' was moved and conflicts in a way that cannot be shown here")));
+            }
+            if moved.deleted {
+                let (base, version, mover, other) = match (base, ours, theirs) {
+                    (Some(base), Some(version), None) if moved.by_ours => {
+                        (base, version, unnamed.ours.as_str(), unnamed.theirs.as_str())
+                    }
+                    (Some(base), None, Some(version)) if !moved.by_ours => {
+                        (base, version, unnamed.theirs.as_str(), unnamed.ours.as_str())
+                    }
+                    _ => {
+                        return Err(refuse(format!(
+                            "'{name}' was moved and conflicts in a way that cannot be shown here"
+                        )));
+                    }
+                };
+                let from = String::from_utf8_lossy(&moved.from);
+                let line =
+                    format!("CONFLICT (rename/delete): {from} renamed to {name} in {mover}, but deleted in {other}.");
+                report.push((first.path.clone(), CONFLICT, line));
+                if base.id != version.id {
+                    let line = format!(
+                        "CONFLICT (modify/delete): {name} deleted in {other} and modified in {mover}.  Version {mover} of {name} left in tree."
+                    );
+                    report.push((first.path.clone(), CHANGED_TOO, line));
+                }
+                entries.push((first.path.clone(), version.mode, version.id));
+                conflicted.push(name);
+                continue;
+            }
+        }
         let is_link = |entry: &MergedEntry| entry.mode & 0o170000 == 0o120000;
         let text = match (base, ours, theirs) {
             (_, Some(o), Some(t)) => {
@@ -209,13 +296,18 @@ pub(super) fn worked_tree(
             _ => return Err(refuse(format!("'{name}' conflicts in a way that cannot be shown here"))),
         };
         conflicted.push(name);
-        report.push((first.path.clone(), CONFLICT, text));
+        if !settled.given_way.contains(&first.path) {
+            report.push((first.path.clone(), CONFLICT, text));
+        }
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let list: Vec<(&[u8], u32, Oid)> = entries.iter().map(|(p, m, i)| (p.as_slice(), *m, *i)).collect();
-    let tree = computed.write_entries(repo, &list)?;
-    report.sort();
-    Ok(Worked { tree, conflicted, report: report.into_iter().map(|(_, _, line)| line).collect() })
+    let tree = computed.write_entries(repo, &list).map_err(|error| {
+        if error.is::<super::merge_compute::BothNames>() { refuse(error.to_string()) } else { error }
+    })?;
+    report.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    let stages = settled.entries.iter().filter(|entry| entry.stage != 0).cloned().collect();
+    Ok(Worked { tree, conflicted, report: report.into_iter().map(|(_, _, line)| line).collect(), stages })
 }
 
 /// What a move did.
@@ -256,6 +348,7 @@ pub(super) fn land(
     worked: Oid,
     stages: &[&MergedEntry],
     auto_merge: Option<Oid>,
+    note: Option<&mut Pending>,
     operation: &str,
     wording: Wording,
     progress: Option<&dyn Fn(Progress)>,
@@ -285,7 +378,7 @@ pub(super) fn land(
         return Err(unsupported_error(operation.to_string(), refusal.to_string()));
     }
     drop((from, to));
-    land_changes(git, location, repo, &changes, stages, auto_merge, operation, wording, progress, cancel)
+    land_changes(git, location, repo, &changes, stages, auto_merge, note, operation, wording, progress, cancel)
 }
 
 /// The index as a move that settles unmerged paths is to see it: each path of `adopt` (unmerged now) holds what the
@@ -312,6 +405,7 @@ pub(super) fn land_changes(
     changes: &[Change],
     stages: &[&MergedEntry],
     auto_merge: Option<Oid>,
+    mut note: Option<&mut Pending>,
     operation: &str,
     wording: Wording,
     progress: Option<&dyn Fn(Progress)>,
@@ -360,12 +454,18 @@ pub(super) fn land_changes(
     // with, as up to date from then on. A cherry-pick (and its abort) compares them when it writes the index, by the
     // attributes that are there then: a file whose line ends no rule explains any more shows as changed, in Git too.
     let compared_first = operation == "merge";
+    if compared_first {
+        txn.leaving(&token.paths());
+    }
     if compared_first && let Err(error) = super::staging::smudge_racy_entries(&mut txn, git, operation) {
         let cause = error.message();
         return Err(git_error(
             format!("fatal: the index could not be compared with the files ({cause}); nothing was changed"),
             128,
         ));
+    }
+    if let Some(note) = note.as_deref_mut() {
+        note.begin(&txn.repo, &txn.index)?;
     }
     let applied = match worktree_writer::apply_with_progress(
         token,
@@ -384,21 +484,35 @@ pub(super) fn land_changes(
                     ),
                 )
             } else {
-                git_error(format!("fatal: {}; nothing was changed", stopped.cause), 128)
+                git_error(format!("fatal: {}; no file was changed", stopped.cause), 128)
             });
         }
     };
     // the files the write made are up to date, as Git marks them (a converted one keeps its size)
     txn.mark_fresh(applied.written.iter().cloned());
-    set_stages(&mut txn.index, stages)?;
+    // (no look at the object of each stage: they are the merge's own, and Git does not ask for them either)
+    let paths = stage_paths(stages)?;
+    txn.without_repository(|index| set_stages(index, stages, &paths)).map_err(|e| super::fatal(&e))?;
     // `AUTO_MERGE` is there before the index is saved, as Git has it
     if let Some(tree) = auto_merge {
         write_state_file(&git_dir, "AUTO_MERGE", format!("{tree}\n").as_bytes())?;
     }
     let compared = if compared_first { Ok(()) } else { super::staging::smudge_racy_entries(&mut txn, git, operation) };
+    // what a merge that is stopped from here on is known by, until `MERGE_HEAD` is there
+    if let Some(note) = note.as_deref_mut()
+        && let Err(error) = note.write(&txn.repo, &txn.index)
+    {
+        return Err(super::partial_error(
+            operation,
+            format!("The files were written, but the index was not saved ({error}). Try again."),
+        ));
+    }
     let rewritten = match compared.and_then(|()| txn.commit_if_changed()) {
         Ok(rewritten) => rewritten,
         Err(error) => {
+            if let Some(note) = note {
+                note.done();
+            }
             return Err(super::partial_error(
                 operation,
                 format!("The files were written, but the index could not be saved ({}). Try again.", error.message()),
@@ -409,19 +523,20 @@ pub(super) fn land_changes(
     Ok(Landed { rewritten, notices: applied.notices })
 }
 
-/// The `AUTO_MERGE` a refused merge leaves is of Git's own `stash apply`, which brings back what it put aside before it
-/// tried (builtin/merge.c, `restore_state`). Where the branch's version of a changed file is not what `git add` makes of
-/// it (CRLF committed under a `text` rule), the file counts as changed again after Git's `reset --hard`, the stash cannot be
-/// applied over it, and there is no `AUTO_MERGE`. The same where the index makes another tree than HEAD's without a staged
-/// change, which is so for the modes of an early Git (100664; the index holds 100644): `stash apply --index` gives up on the
-/// empty patch, and Git has lost the person's change. What cannot be read here counts as brought back.
+/// Whether a merge refused for local changes leaves `AUTO_MERGE`, as `git merge` does. Two cases are recognised in
+/// which it leaves none: a changed file committed with CRLF under a rule that stores LF (test
+/// `a_file_committed_with_crlf_under_a_text_rule_leaves_no_auto_merge_when_it_stops_the_merge`), and an index that
+/// makes another tree than HEAD's with nothing staged, as with mode 100664 from an early Git, where `git merge` even
+/// loses the person's change (test
+/// `a_refused_merge_keeps_an_unstaged_change_that_git_loses_over_the_modes_of_an_early_git`). What cannot be read here
+/// counts as put back.
 fn git_brings_back_its_stash(git: &Git, repo: &Repository, operation: &str) -> bool {
-    use crate::native_patch::convert::{Converter, Crlf};
+    use crate::native_patch::convert::Converter;
     let stuck = || -> Result<bool> {
         let mut index = repo.index()?;
         // (Git writes the index as a tree for its stash too; the folders the index remembers are taken as they are)
         let head = repo.head()?.peel_to_tree()?;
-        if let Ok(staged) = index.write_tree()
+        if let Ok(staged) = super::index_tree::write(repo, &mut index, false)
             && staged != head.id()
             && staged_paths(repo, head.id())?.is_empty()
         {
@@ -440,7 +555,7 @@ fn git_brings_back_its_stash(git: &Git, repo: &Repository, operation: &str) -> b
             if blob.content().windows(2).any(|pair| pair == b"\r\n")
                 && let Ok(resolved) = rules.resolve(path, &view)
                 && let Ok(plan) = converter.plan(&resolved)
-                && matches!(plan.crlf, Crlf::TextInput | Crlf::TextToWindows)
+                && plan.lines.is_some_and(|lines| !lines.only_text)
             {
                 return Ok(true);
             }
@@ -450,27 +565,46 @@ fn git_brings_back_its_stash(git: &Git, repo: &Repository, operation: &str) -> b
     !stuck().unwrap_or(false)
 }
 
+/// The path of each stage, as this system names it.
+pub(crate) fn stage_paths(stages: &[&MergedEntry]) -> Result<Vec<std::path::PathBuf>> {
+    let path = |entry: &&MergedEntry| {
+        crate::paths::from_bytes(&entry.path).ok_or_else(|| {
+            git_error(
+                format!("fatal: {} is not a name a file can have here", String::from_utf8_lossy(&entry.path)),
+                128,
+            )
+        })
+    };
+    stages.iter().map(path).collect()
+}
+
 /// The conflicted paths hold stages 1 to 3 and no stage 0.
-fn set_stages(index: &mut Index, stages: &[&MergedEntry]) -> Result<()> {
+pub(crate) fn set_stages(
+    index: &mut Index,
+    stages: &[&MergedEntry],
+    paths: &[std::path::PathBuf],
+) -> std::result::Result<(), git2::Error> {
     let mut done: BTreeSet<&[u8]> = BTreeSet::new();
-    for entry in stages {
+    for (entry, path) in stages.iter().zip(paths) {
         if done.insert(&entry.path) {
-            let path = crate::paths::from_bytes(&entry.path).ok_or_else(|| {
-                git_error(
-                    format!("fatal: {} is not a name a file can have here", String::from_utf8_lossy(&entry.path)),
-                    128,
-                )
-            })?;
-            let _ = index.conflict_remove(&path);
-            let _ = index.remove(&path, 0);
+            let _ = index.conflict_remove(path);
+            let _ = index.remove(path, 0);
         }
-        index.add(&stage_entry(entry)).map_err(|e| super::fatal(&e))?;
+        index.add(&stage_entry(entry))?;
     }
     Ok(())
 }
 
-pub(super) fn write_state_file(git_dir: &std::path::Path, name: &str, bytes: &[u8]) -> Result<()> {
-    std::fs::write(git_dir.join(name), bytes).map_err(|e| io_failure(&format!("cannot write {name}"), &e))
+pub(crate) fn write_state_file(git_dir: &std::path::Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let failed = |e: std::io::Error| io_failure(&format!("cannot write {name}"), &e);
+    // An editor or a hook may hold this one open, and nothing depends on it: written in its place, as Git does.
+    if name == "COMMIT_EDITMSG" {
+        return crate::written::write(git_dir.join(name), bytes).map_err(failed);
+    }
+    // The others are never there empty or cut off, which Git reads as damage or as another state.
+    // (`MERGE_*` are not flushed here: `interrupted_merge` does it before it takes the note of a merge away)
+    let flushed = matches!(name, "ORIG_HEAD" | "AUTO_MERGE").then_some(super::flush::Own::PseudoReference);
+    super::lock_file::write_whole(&git_dir.join(name), bytes, flushed).map_err(failed)
 }
 
 /// The message a failed move gets when it is the merge's: `Merge with strategy ort failed.`, exit 2 as Git's.
@@ -520,7 +654,7 @@ pub fn merge_branch_with_notices(
         let file = repo.path().join("ORIG_HEAD");
         match old {
             Some(bytes) => {
-                let _ = std::fs::write(&file, bytes);
+                let _ = write_state_file(repo.path(), "ORIG_HEAD", &bytes);
             }
             None => {
                 let _ = std::fs::remove_file(&file);
@@ -545,10 +679,11 @@ fn merge_branch_run(
     crate::parse::ensure_object_id(expected_head)?;
     cancel.check()?;
     let repo = super::declined::before_any_change(super::open_for_write(git, location, OP))?;
-    let expected = Oid::from_str(expected_head).map_err(|e| super::fatal(&e))?;
+    let expected = super::format_of(&repo)?.parse(expected_head).map_err(|e| super::fatal(&e))?;
+    super::interrupted_merge::before_write(&repo, OP)?;
     rewrite::verify_checkout(&repo, branch, expected)?;
     guards::refuse_sparse_checkout(&repo, OP)?;
-    merge_state::refuse_unreproduced_settings(&repo, OP, Some(branch))?;
+    merge_state::refuse_settings_of_every_merge(&repo, OP, Some(branch))?;
     guards::refuse_valueless(&repo.config()?, OP, &["merge.ff", "commit.cleanup", "merge.stat", "merge.renamelimit"])?;
     // Git reads the cleanup mode first, whatever the merge turns out to be (a fast-forward and "Already up to date." too)
     super::commit::check_cleanup_value(&repo)?;
@@ -563,26 +698,35 @@ fn merge_branch_run(
         .and_then(|id| repo.find_commit(id).ok().map(|c| c.id()))
         .ok_or_else(|| git_error(format!("merge: {their_ref} - not something we can merge"), 1))?;
     let head_id = expected;
-    if theirs == head_id || repo.graph_descendant_of(head_id, theirs).map_err(|e| super::fatal(&e))? {
+    if leads_to(&repo, head_id, theirs, cancel)? {
         // "Already up to date.": Git still leaves ORIG_HEAD at HEAD
+        let mut hooks = HookSet::locate(git, &repo, OP)?;
+        hooks.ensure_runnable(OP, &["reference-transaction"])?;
+        let ids = super::format_of(&repo)?;
+        let line = super::commit::transaction_line(ids, None, Some(head_id), "ORIG_HEAD");
+        let told = RefTransaction::new(line).announce(&mut hooks, cancel)?;
         write_state_file(repo.path(), "ORIG_HEAD", format!("{head_id}\n").as_bytes())?;
+        told.committed();
+        super::hooks::forget_auto_merge(repo.path(), ids, &mut hooks, cancel)?;
         return Ok(Vec::new());
     }
+    refuse_autostash(&repo, head_id, OP)?;
     let mut hooks = HookSet::locate(git, &repo, OP)?;
-    hooks.ensure_runnable(OP, &HOOKS)?;
-    refuse_unreproduced_hooks(&mut hooks, OP)?;
+    refuse_unreproduced_hooks(&mut hooks, OP, &HOOKS)?;
     let config = repo.config()?;
     let who = identity::reflog_committer(git, &config, None)?;
     drop(config);
     let head_commit = repo.find_commit(head_id).map_err(|e| super::fatal(&e))?;
     let head_tree = head_commit.tree_id();
 
-    if repo.graph_descendant_of(theirs, head_id).map_err(|e| super::fatal(&e))? {
+    if leads_to(&repo, theirs, head_id, cancel)? {
         *saved = Some(std::fs::read(repo.path().join("ORIG_HEAD")).ok());
         return fast_forward(
             git, location, &repo, &mut hooks, branch, head_id, theirs, &their_ref, &who, progress, cancel,
         );
     }
+    merge_state::refuse_message_settings(&repo, OP)?;
+    let listed = merge_state::merged_commits_listed(&repo, OP)?;
     // the message of a merge commit is cleaned of white space only (what Git does without an editor, and what
     // `default` means then); `strip`, `scissors` and `verbatim` are not done here. A fast-forward and an up-to-date
     // branch make no message, so they are not asked
@@ -617,9 +761,7 @@ fn merge_branch_run(
             && let Ok(Ok(computed)) = compute(&repo, head_id, theirs)
         {
             let labels = Labels::for_merge(&their_ref, computed.bases.first().copied(), computed.bases.len() > 1, 7);
-            if (computed.bases.len() <= 1 || computed.is_clean())
-                && let Ok(worked) = worked_tree(&repo, &computed, &labels, merge_state::conflict_style(&repo), OP)
-            {
+            if let Ok(worked) = worked_tree(&repo, &computed, &labels, merge_state::conflict_style(&repo), OP) {
                 let _ = write_state_file(repo.path(), "AUTO_MERGE", format!("{}\n", worked.tree).as_bytes());
             }
         }
@@ -649,21 +791,42 @@ fn merge_branch_run(
         }
         Err(refusal) => return Err(unsupported_error(OP.to_string(), refusal.to_string())),
     };
+    if !computed.is_clean() {
+        merge_state::refuse_conflict_settings(&repo, OP)?;
+    }
     let style = merge_state::conflict_style(&repo);
     let several = computed.bases.len() > 1;
     let base_short = computed.bases.first().copied();
     let labels = Labels::for_merge(&their_ref, base_short, several, 7);
-    if !computed.is_clean() && several {
-        return Err(unsupported_error(
-            OP.to_string(),
-            "they were merged into each other before, and now they conflict; nothing was changed".to_string(),
-        ));
-    }
     let worked = worked_tree(&repo, &computed, &labels, style, OP)?;
-    let stages: Vec<&MergedEntry> = computed.entries.iter().filter(|e| e.stage != 0).collect();
+    let stages: Vec<&MergedEntry> = worked.stages.iter().collect();
     cancel.check()?;
+    if !computed.is_clean() {
+        // what records the conflict, asked for before a file is written
+        super::state_files_free(
+            repo.path(),
+            OP,
+            &["MERGE_HEAD", "MERGE_MODE", "MERGE_MSG", "ORIG_HEAD", "AUTO_MERGE"],
+        )?;
+    }
     let comment = merge_state::comment_character(&repo);
-    let message = merge_state::merge_message(&their_ref, Some(branch));
+    let message = merge_state::merge_message(&their_ref, Some(branch))
+        + &merge_state::merged_commits(&repo, OP, &their_ref, [head_id, theirs], listed)?;
+    let message =
+        if computed.is_clean() { message } else { merge_state::conflicts_hint(&message, &worked.conflicted, comment) };
+    // (a merge that stops at a conflict signs nothing: the commit that ends it does)
+    let signer = if computed.is_clean() { Signer::from_config(git, &repo, OP)? } else { None };
+    let mut note = Pending::new(
+        &repo,
+        Plan {
+            source: source.to_string(),
+            head: head_id,
+            theirs,
+            tree: worked.tree,
+            conflicted: worked.conflicted.clone(),
+            message: if computed.is_clean() { complete_line(&message).into() } else { message.clone().into_bytes() },
+        },
+    )?;
     let landed = land(
         git,
         location,
@@ -672,22 +835,25 @@ fn merge_branch_run(
         worked.tree,
         &stages,
         Some(worked.tree),
+        Some(&mut note),
         OP,
         MERGE_WORDING,
         progress,
         cancel,
     )
     .map_err(merge_failed)?;
+    let step = |name: &str| super::failpoint(name).map_err(|e| io_failure("the merge was stopped", &e));
+    step("merge:index-saved")?;
     if landed.rewritten {
         let _ = hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, cancel);
     }
     if !computed.is_clean() {
-        let with_hint = merge_state::conflicts_hint(&message, &worked.conflicted, comment);
-        merge_state::write_merge_stop(
+        let stopped = merge_state::write_merge_stop(
             &repo,
-            &MergeStop { head: head_id, merge_heads: vec![theirs], message: with_hint, auto_merge: Some(worked.tree) },
-        )
-        .map_err(|error| {
+            &MergeStop { head: head_id, merge_heads: vec![theirs], message, auto_merge: Some(worked.tree) },
+        );
+        note.settle(repo.path());
+        stopped.map_err(|error| {
             let error = staged_only(repo.path(), &error, "Resolve the conflicts and commit it, or abort it");
             with_notices(error, &landed.notices)
         })?;
@@ -695,11 +861,12 @@ fn merge_branch_run(
         lines.push("Automatic merge failed; fix conflicts and then commit the result.".to_string());
         return Err(with_notices(git_error(lines.join("\n"), 1), &landed.notices));
     }
-    finish_merge(
+    let finished = finish_merge(
         git,
         location,
         &repo,
         &mut hooks,
+        &mut note,
         branch,
         head_id,
         theirs,
@@ -708,10 +875,36 @@ fn merge_branch_run(
         worked.tree,
         &who,
         (&author, &committer),
+        signer.as_ref(),
+        progress,
         cancel,
-    )
-    .map_err(|error| with_notices(error, &landed.notices))?;
+    );
+    note.settle(repo.path());
+    finished.map_err(|error| with_notices(error, &landed.notices))?;
     Ok(landed.notices)
+}
+
+/// `merge.autostash`, where there is something to put aside: a change of a tracked file, staged or not. Without one Git
+/// makes no stash and merges as ever.
+fn refuse_autostash(repo: &Repository, head: Oid, operation: &str) -> Result<()> {
+    if config_value::flag(&repo.config()?, "merge.autostash").unsupported(operation)? != Some(true) {
+        return Ok(());
+    }
+    let head_tree = repo.find_commit(head).map_err(|e| super::fatal(&e))?.tree_id();
+    let mut options = git2::DiffOptions::new();
+    options.ignore_submodules(true);
+    let index = repo.index().map_err(|e| super::fatal(&e))?;
+    if staged_paths(repo, head_tree)?.is_empty() {
+        let diff = repo.diff_index_to_workdir(Some(&index), Some(&mut options)).map_err(|e| super::fatal(&e))?;
+        if diff.deltas().len() == 0 {
+            return Ok(());
+        }
+    }
+    Err(unsupported_error(
+        operation.to_string(),
+        "merge.autostash is on, and there are changes that Git would put aside and bring back; nothing was changed"
+            .to_string(),
+    ))
 }
 
 /// The paths where the index differs from `head_tree`.
@@ -758,7 +951,8 @@ fn fast_forward(
     // ORIG_HEAD is there before the files are looked at, and stays when the move is refused
     write_state_file(&git_dir, "ORIG_HEAD", format!("{head_id}\n").as_bytes())?;
     // "Updating a..b" is Git's standard output; what a refusal says is its standard error alone
-    let landed = land(git, location, repo, head_tree, target_tree, &[], None, OP, MERGE_WORDING, progress, cancel)?;
+    let landed =
+        land(git, location, repo, head_tree, target_tree, &[], None, None, OP, MERGE_WORDING, progress, cancel)?;
     if landed.rewritten {
         let _ = hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, cancel);
     }
@@ -791,18 +985,47 @@ fn staged_only(git_dir: &std::path::Path, error: &anyhow::Error, next: &str) -> 
         None if crate::is_cancelled(error) => ("It was cancelled".to_string(), String::new()),
         None => (error.to_string().trim_end_matches('.').to_string(), String::new()),
     };
+    let detail = staged_text(git_dir, &why, &advice, next);
+    if crate::is_cancelled(error) && git_dir.join("MERGE_HEAD").exists() {
+        let partial = super::PartialWrite { operation: "merge".to_string(), detail };
+        return anyhow::Error::new(super::MergeCancelled(partial));
+    }
+    super::partial_error("merge", detail)
+}
+
+fn staged_text(git_dir: &std::path::Path, why: &str, advice: &str, next: &str) -> String {
     let state = if std::fs::metadata(git_dir.join("MERGE_HEAD")).is_ok_and(|meta| meta.len() > 0) {
         format!("The merged files are in place and the merge is in progress. {next}.")
+    } else if git_dir.join(super::interrupted_merge::NOTE).exists() {
+        "The merged files are in place, but the merge could not be recorded as in progress: a commit made now would not \
+         join the two branches. Put right what stands in the way, then continue the interrupted merge."
+            .to_string()
     } else {
         "The merged files are in place, but the merge could not be recorded as in progress: a commit made now would not \
          join the two branches. Discard the changes and merge again."
             .to_string()
     };
-    super::partial_error("merge", format!("{why}. {state} {advice}").trim_end())
+    format!("{why}. {state} {advice}").trim_end().to_string()
+}
+
+/// The merge commit was to be signed and is not made.
+fn not_committed(git_dir: &std::path::Path, error: &anyhow::Error) -> anyhow::Error {
+    if let Some(not_signed) = error.downcast_ref::<NotSigned>() {
+        let why = not_signed.advice.as_deref().unwrap_or("The commit could not be signed, so it was not made.");
+        let text = staged_text(git_dir, why.trim_end_matches('.'), "", "Commit it to sign it again, or abort it");
+        let said = not_signed.said.trim_end();
+        return super::partial_error("merge", format!("{text}\n\n{said}\nfatal: failed to write commit object"));
+    }
+    if let Some(changed) = error.downcast_ref::<ChangedMeanwhile>()
+        && !git_dir.join("MERGE_HEAD").exists()
+    {
+        return super::partial_error("merge", format!("{changed} The merge was not committed. Look at the changes."));
+    }
+    staged_only(git_dir, error, "Commit it, or abort it")
 }
 
 fn clear_merge_files(git_dir: &std::path::Path) {
-    for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_RR", "AUTO_MERGE"] {
+    for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_RR", "MERGE_LABELS", "AUTO_MERGE"] {
         let _ = std::fs::remove_file(git_dir.join(name));
     }
 }
@@ -833,6 +1056,7 @@ fn finish_merge(
     _location: &RepositoryLocation,
     repo: &Repository,
     hooks: &mut HookSet,
+    note: &mut Pending,
     branch: &str,
     head_id: Oid,
     theirs: Oid,
@@ -841,6 +1065,8 @@ fn finish_merge(
     tree_id: Oid,
     who: &Ident,
     (author, committer): (&git2::Signature<'_>, &git2::Signature<'_>),
+    signer: Option<&Signer>,
+    progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
 ) -> Result<()> {
     let git_dir = repo.path().to_path_buf();
@@ -866,10 +1092,15 @@ fn finish_merge(
     };
     let hooked = (|| -> Result<String> {
         hooks.run("pre-merge-commit", &[], None, &environment, Strength::Aborts, cancel)?;
+        let step = |name: &str| super::failpoint(name).map_err(|e| io_failure("the merge was stopped", &e));
+        step("merge:hooked")?;
         write_state_file(&git_dir, "MERGE_HEAD", format!("{theirs}\n").as_bytes())?;
+        step("merge:head")?;
         write_state_file(&git_dir, "MERGE_MODE", b"")?;
+        step("merge:mode")?;
         // the hooks are handed the message as Git has it before it adds the last line feed
         write_state_file(&git_dir, "MERGE_MSG", message.trim_end_matches('\n').as_bytes())?;
+        step("merge:recorded")?;
         hooks.run(
             "prepare-commit-msg",
             &[shown.clone(), "merge".into()],
@@ -904,9 +1135,19 @@ fn finish_merge(
         repo.find_commit(head_id).map_err(|e| super::fatal(&e))?,
         repo.find_commit(theirs).map_err(|e| super::fatal(&e))?,
     ];
-    let new_id = repo
-        .commit(None, author, committer, &text, &tree, &[&parents[0], &parents[1]])
-        .map_err(|e| super::fatal(&e))?;
+    // while the program waits, `MERGE_HEAD` and the rest are there and the note is too: whatever ends the application, the
+    // merge is in progress. Nothing is locked.
+    let new = NewCommit {
+        author,
+        author_is_told: false,
+        committer,
+        message: &text,
+        tree: &tree,
+        parents: &[&parents[0], &parents[1]],
+    };
+    let new_id =
+        signing::create_commit(repo, signer, &new, true, Waiting { progress, cancellable_after: false, cancel })
+            .map_err(|error| if signer.is_some() { not_committed(&git_dir, &error) } else { error })?;
     let reflog = format!("merge {their_ref}: Merge made by the 'ort' strategy.");
     let moved = move_branch(repo, branch, head_id, new_id, who, &reflog);
     if let Err(error) = moved {
@@ -916,6 +1157,7 @@ fn finish_merge(
             "the merged files are staged and the merge is in progress. Commit it, or abort it",
         ));
     }
+    note.done();
     let _ = subject(&text);
     let _ = hooks.run("post-merge", &["0".into()], None, &[], Strength::Reports, &Cancel::new());
     clear_merge_files(&git_dir);

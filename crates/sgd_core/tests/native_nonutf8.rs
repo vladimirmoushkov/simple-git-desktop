@@ -3,7 +3,7 @@
 //! app. `third_party/git2` no longer panics. The fixture server is Git's own `http-backend` with same-length byte
 //! substitutions in every response (`http_backend_server.py --rewrite-hex`), so every length field stays right.
 //! Same rules as `native_g2.rs`: gated by `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`, every engine call under `no_launch`.
-#![cfg(any(windows, target_os = "linux"))]
+#![cfg(any(windows, target_os = "linux", target_os = "macos"))]
 
 #[path = "native_transport/harness.rs"]
 mod harness;
@@ -24,7 +24,7 @@ macro_rules! gated {
 
 fn engine() -> Git {
     init();
-    Git::native(harness::engine_variables())
+    harness::git(harness::engine_variables())
 }
 
 fn no_launch<T>(body: impl FnOnce() -> T) -> T {

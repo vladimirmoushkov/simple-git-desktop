@@ -69,7 +69,7 @@ const CONTENTS: [&[u8]; 26] = [
 
 const NAMES: [&str; 3] = ["f.txt", "a b.txt", "g.dat"];
 
-const ATTRIBUTES: [&str; 22] = [
+const ATTRIBUTES: [&str; 28] = [
     "",
     "* text=auto\n",
     "*.txt text\n",
@@ -92,6 +92,12 @@ const ATTRIBUTES: [&str; 22] = [
     "* text=auto ident\n",
     "g.dat text eol=crlf\n*.txt -text\n",
     "* -text\n*.txt text=auto\n",
+    "* text=other\n",
+    "* text=other crlf\n",
+    "* text=AUTO\n",
+    "* crlf=auto\n",
+    "* crlf=other\n",
+    "* ident=other\n",
 ];
 
 struct Case {
@@ -248,6 +254,26 @@ fn a_filter_or_an_encoding_is_named_and_not_converted() {
     let plan = |path: &str| converter.plan(&matcher.resolve(path, &NoIndex).unwrap());
     assert_eq!(plan("c00/f.txt"), Err(Unconverted { attribute: "filter", value: "lfs".to_string() }));
     assert_eq!(plan("c00/g.dat"), Err(Unconverted { attribute: "working-tree-encoding", value: "utf-16".to_string() }));
+    // Git goes on, or stops, for each form of the attribute: in both directions, and in a comparison
+    for (form, stops) in [
+        ("working-tree-encoding", true),
+        ("-working-tree-encoding", false),
+        ("!working-tree-encoding", false),
+        ("working-tree-encoding=", false),
+    ] {
+        std::fs::write(case.root.join(".gitattributes"), format!("*.txt {form}\n")).unwrap();
+        let output = common::command()
+            .current_dir(&case.root)
+            .args(["hash-object", "--path", "c00/f.txt", ".gitattributes"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), !stops, "{form}: {output:?}");
+        let matcher =
+            Attributes::new(Sources::new(&snapshot, None, None, None, case.root.clone(), IndexFallback::Use).unwrap());
+        let resolved = matcher.resolve("c00/f.txt", &NoIndex).unwrap();
+        assert_eq!(converter.plan(&resolved).is_err(), stops, "{form}");
+        assert_eq!(action_for(&matcher, &NoIndex, &snapshot, "c00/f.txt").is_err(), stops, "{form}");
+    }
 }
 
 /// `core.safecrlf=true` gives the sentence Git gives, or none, for each content and rule.
@@ -326,4 +352,337 @@ fn an_unreadable_attribute_file_is_named_as_the_reason() {
     assert!(reason(&case).contains("is larger than 64 KiB"), "{}", reason(&case));
     std::fs::write(case.root.join(".gitattributes"), "*.txt ident\n").unwrap();
     assert!(reason(&case).contains("`ident` attribute applies to c00/f.txt"), "{}", reason(&case));
+}
+
+/// Pieces that decide something, put together by a fixed sequence of numbers.
+fn generated(count: usize) -> Vec<Vec<u8>> {
+    const PIECES: [&[u8]; 34] = [
+        b"a",
+        b"word ",
+        b"\n",
+        b"\n",
+        b"\r\n",
+        b"\r\n",
+        b"\r",
+        b"\r\r\n",
+        b"\0",
+        b"\x01",
+        b"\x08",
+        b"\x0b",
+        b"\x0c",
+        b"\x1a",
+        b"\x1b",
+        b"\x7f",
+        b"\x80",
+        b"\xff",
+        b"\t",
+        b" ",
+        b"$",
+        b"$Id$",
+        b"$Id",
+        b"$Id:",
+        b"$Id: ",
+        b"$Id: a $",
+        b"$Id: a b $",
+        b"$Id: a\tb $",
+        b"$Id:a b$",
+        b"$Id: a\rb$",
+        b"$Id: a\n",
+        b"Id$",
+        b"$$Id$$",
+        b"$Id: 0123456789012345678901234567890123456789 $",
+    ];
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 20) as usize % below
+    };
+    let mut all: Vec<Vec<u8>> = (0..count)
+        .map(|_| {
+            // most of them from a few kinds of pieces only: with all kinds together nearly everything looks binary
+            let kinds: Vec<usize> = (0..1 + next(5)).map(|_| next(PIECES.len())).collect();
+            (0..next(14)).flat_map(|_| PIECES[kinds[next(kinds.len())]].to_vec()).collect()
+        })
+        .collect();
+    // one control character for so many others: where Git begins to take it for text; and the sign for "end of file"
+    for bad in 1..4usize {
+        for others in [bad * 128 - 2, bad * 128 - 1, bad * 128, bad * 128 + 1] {
+            for (start, tail) in [("\r\n", ""), ("\n", ""), ("\r\n", "\x1a"), ("\n", "\x1a\x1a"), ("\r\n\n", "\x1a\n")]
+            {
+                all.push(
+                    [start.as_bytes(), "\x01".repeat(bad).as_bytes(), "x".repeat(others).as_bytes(), tail.as_bytes()]
+                        .concat(),
+                );
+            }
+        }
+    }
+    // what decides comes late, around the sizes of a machine's words, pages and buffers
+    for size in [
+        1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 256, 257, 4095, 4096, 4097, 8192, 65535, 65536, 65537,
+        300_000,
+    ] {
+        for tail in ["\r\n", "\r", "\n", "\0", "\rx", "\r\n\0", "$Id: x $", "$Id: x y $\r\n", "$Id$\n"] {
+            for start in ["", "\n", "\r\n"] {
+                all.push([start.as_bytes(), "x".repeat(size).as_bytes(), tail.as_bytes()].concat());
+            }
+        }
+    }
+    // every short sequence of what decides about `$Id$`, all in one file with lines between them that end what is unfinished
+    let parts: [&[u8]; 10] = [b"$Id", b"$Id:", b"$Id$", b"$", b" ", b"a", b"\n", b"I", b"$Id: a b $", b"$Id:x$"];
+    let mut packed = Vec::new();
+    for number in 0..10_000usize {
+        for digit in [number / 1000, number / 100 % 10, number / 10 % 10, number % 10] {
+            packed.extend_from_slice(parts[digit]);
+        }
+        packed.extend_from_slice(b"\n#####\n");
+    }
+    all.push(packed);
+    // every byte value beside a line end
+    for byte in 0..=255u8 {
+        all.push(vec![b'\r', b'\n', byte]);
+        all.push(vec![b'\n', byte, b'z']);
+    }
+    all
+}
+
+/// Generated contents in both directions, and where `core.safecrlf` speaks: against `git add` (which stores and warns for all
+/// files of one run, by the rule by which it stops at one) and `git checkout-index`, with and without a copy in the index.
+#[test]
+fn generated_contents_are_converted_as_git_converts_them() {
+    let contents = generated(1500);
+    let sandbox = common::Sandbox::new("convert_generated");
+    let root = sandbox.path(&["repo"]);
+    std::fs::create_dir_all(root.join("raw")).unwrap();
+    run_git(&root, &["init", "--quiet", "--initial-branch=main"], None);
+    let names: Vec<String> = (0..contents.len()).map(|n| format!("f{n:05}")).collect();
+    for (name, content) in names.iter().zip(&contents) {
+        std::fs::write(root.join("raw").join(name), content).unwrap();
+    }
+    let listing: String = names.iter().map(|name| format!("raw/{name}\n")).collect();
+    let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+    let raw = text(run_git(&root, &["hash-object", "-w", "--no-filters", "--stdin-paths"], Some(listing.as_bytes())));
+    let raw: Vec<Oid> = raw.lines().map(|id| Oid::from_str(id).unwrap()).collect();
+    let repo = git2::Repository::open(&root).unwrap();
+    let (mut compared, mut warned, mut changed) = (0usize, 0usize, 0usize);
+    let rules = [
+        ("false", "* text=auto\n"),
+        ("true", "\n"),
+        ("input", "* ident\n"),
+        ("false", "* text ident\n"),
+        ("false", "* text eol=crlf ident\n"),
+        ("true", "* text=auto eol=lf\n"),
+        ("false", "* text=auto eol=crlf ident\n"),
+        ("true", "* ident\n"),
+        ("false", "* -text ident\n"),
+    ];
+    for (autocrlf, attributes) in rules {
+        let mut local = repo.config().unwrap().open_level(git2::ConfigLevel::Local).unwrap();
+        local.set_str("core.autocrlf", autocrlf).unwrap();
+        local.set_str("core.safecrlf", "warn").unwrap();
+        std::fs::write(root.join(".gitattributes"), attributes).unwrap();
+        let snapshot = repo.config().unwrap().snapshot().unwrap();
+        let mut converter = Converter::from_config(&snapshot).unwrap();
+        converter.safecrlf = SafeCrlf::Die;
+        let sources = Sources::new(&snapshot, None, None, None, root.clone(), IndexFallback::Use).unwrap();
+        let plan = converter.plan(&Attributes::new(sources).resolve("in/f", &NoIndex).unwrap()).unwrap();
+        // the index's copy: none, or the contents of the next file
+        for with_copy in [false, true] {
+            let label = format!("core.autocrlf={autocrlf} attributes {attributes:?} copy in the index {with_copy}");
+            run_git(&root, &["read-tree", "--empty"], None);
+            let _ = std::fs::remove_dir_all(root.join("in"));
+            std::fs::create_dir(root.join("in")).unwrap();
+            for (name, content) in names.iter().zip(&contents) {
+                std::fs::write(root.join("in").join(name), content).unwrap();
+            }
+            let copy = |at: usize| (at + 1) % contents.len();
+            if with_copy {
+                let entries: String = names
+                    .iter()
+                    .enumerate()
+                    .map(|(at, name)| format!("100644 {}\tin/{name}\n", raw[copy(at)]))
+                    .collect();
+                run_git(&root, &["update-index", "--index-info"], Some(entries.as_bytes()));
+            }
+            let added = common::command().current_dir(&root).args(["add", "in"]).env("LC_ALL", "C").output().unwrap();
+            assert!(added.status.success(), "{label}");
+            let warnings = String::from_utf8(added.stderr).unwrap();
+            let mut said = std::collections::HashMap::new();
+            for line in warnings.lines() {
+                let (_, rest) = line.split_once("working copy of 'in/").expect("a warning for a file");
+                let (name, what) = rest.split_once("', ").unwrap();
+                said.insert(name.to_string(), what.split(" the next").next().unwrap().replace(" will ", " would "));
+            }
+            let stored = text(run_git(&root, &["ls-files", "-s", "in"], None));
+            let stored: Vec<Oid> =
+                stored.lines().map(|line| Oid::from_str(line.split(' ').nth(1).unwrap()).unwrap()).collect();
+            assert_eq!(stored.len(), contents.len());
+            for (at, content) in contents.iter().enumerate() {
+                let shown = String::from_utf8_lossy(&content[..content.len().min(90)]).into_owned();
+                let path = format!("in/{}", names[at]);
+                let mut index = || Ok(with_copy.then(|| contents[copy(at)].clone()));
+                let sentence = match converter.to_git(plan, &path, content.clone(), &mut index) {
+                    Err(Stopped::Safecrlf(sentence)) => Some(sentence),
+                    Ok(_) => None,
+                    Err(other) => panic!("{label}: {other:?}"),
+                };
+                let expected = said.get(&names[at]).map(|what| format!("{what} in {path}"));
+                assert_eq!(sentence, expected, "{label}: file {at} {shown:?}");
+                warned += usize::from(sentence.is_some());
+                let ours = converter.without_safecrlf().to_git(plan, &path, content.clone(), &mut index).unwrap();
+                changed += usize::from(ours != *content);
+                let id = Oid::hash_object(git2::ObjectType::Blob, &ours).unwrap();
+                assert_eq!(id, stored[at], "{label}: file {at} into the repository {shown:?}");
+                compared += 1;
+            }
+        }
+        // out to the working folder
+        run_git(&root, &["read-tree", "--empty"], None);
+        let entries: String = names.iter().zip(&raw).map(|(name, id)| format!("100644 {id}\tin/{name}\n")).collect();
+        run_git(&root, &["update-index", "--index-info"], Some(entries.as_bytes()));
+        let _ = std::fs::remove_dir_all(root.join("in"));
+        run_git(&root, &["checkout-index", "--all"], None);
+        for (at, content) in contents.iter().enumerate() {
+            let git = std::fs::read(root.join("in").join(&names[at])).unwrap();
+            let ours = converter.to_worktree(plan, content, raw[at]);
+            changed += usize::from(ours.as_ref() != content.as_slice());
+            assert!(
+                ours.as_ref() == git.as_slice(),
+                "core.autocrlf={autocrlf} attributes {attributes:?}: file {at} out to the working folder {:?}",
+                String::from_utf8_lossy(&content[..content.len().min(90)])
+            );
+            compared += 1;
+        }
+    }
+    eprintln!(
+        "CONVERT GENERATED: {compared} conversions equal to Git's, {changed} changed the content, {warned} warnings"
+    );
+    assert!(changed > 5000 && warned > 2000, "{changed} {warned}");
+}
+
+/// Every word that `text`, `crlf` and `eol` can have here, with each other and with every setting, in both directions; on the
+/// way in also over a copy in the index that has CRLF. A system with another line end is asked for by hand: it does what
+/// Git does with that end in `core.eol`.
+#[test]
+fn every_combination_of_rules_is_converted_as_git_converts_it() {
+    const WORDS: [&str; 6] = ["", "NAME", "-NAME", "NAME=auto", "NAME=input", "NAME=other"];
+    const ENDS: [&str; 5] = ["", "eol=lf", "eol=crlf", "eol=other", "-eol"];
+    const CONTENTS: [&[u8]; 6] = [b"a\nb\n", b"a\r\nb\r\n", b"a\r\nb\n", b"a\rb\r\nc\n", b"a\0\r\nb\n", b"a"];
+
+    let sandbox = common::Sandbox::new("convert_rules");
+    let root = sandbox.path(&["repo"]);
+    std::fs::create_dir_all(&root).expect("create the repository folder");
+    run_git(&root, &["init", "--quiet", "--initial-branch=main"], None);
+    let (mut names, mut lines) = (Vec::new(), String::new());
+    for text in WORDS {
+        for crlf in WORDS {
+            for eol in ENDS {
+                let rule = format!("{} {} {eol}", text.replace("NAME", "text"), crlf.replace("NAME", "crlf"));
+                let stem = format!("r{:03}", names.len() / CONTENTS.len());
+                lines += &format!("{stem}-* {rule}\n");
+                for (number, content) in CONTENTS.iter().enumerate() {
+                    let name = format!("{stem}-{number}");
+                    std::fs::write(root.join(&name), content).expect("write a file");
+                    names.push((name, rule.clone(), *content));
+                }
+            }
+        }
+    }
+    std::fs::write(root.join(".gitattributes"), lines).expect("write attributes");
+    let listing: String = names.iter().map(|(name, ..)| format!("{name}\n")).collect();
+    let text_of = |bytes: Vec<u8>| String::from_utf8(bytes).expect("ids");
+    let raw =
+        text_of(run_git(&root, &["hash-object", "-w", "--no-filters", "--stdin-paths"], Some(listing.as_bytes())));
+    let requests: String = names.iter().zip(raw.lines()).map(|((name, ..), id)| format!("{id} {name}\n")).collect();
+    let copy: &[u8] = b"old\r\n";
+    let copy_id = text_of(run_git(&root, &["hash-object", "-w", "--no-filters", "--stdin"], Some(copy)));
+    let copies: String = names.iter().map(|(name, ..)| format!("100644 {}\t{name}\n", copy_id.trim())).collect();
+
+    let repo = git2::Repository::open(&root).expect("open");
+    let mut differences = Vec::new();
+    let mut compared = 0;
+    for autocrlf in ["false", "true", "input"] {
+        for (eol, native) in [
+            (Some("lf"), End::CrLf),
+            (Some("crlf"), End::Lf),
+            // the system's own end: Git gets it by name
+            (None, End::Lf),
+            (None, End::CrLf),
+            // a word that says nothing, asked of this system's Git as it stands
+            (Some("banana"), if cfg!(windows) { End::CrLf } else { End::Lf }),
+        ] {
+            let setting = eol.unwrap_or(if native == End::CrLf { "crlf" } else { "lf" });
+            let mut local = repo.config().expect("config").open_level(git2::ConfigLevel::Local).expect("local");
+            local.set_str("core.autocrlf", autocrlf).expect("set");
+            local.set_str("core.safecrlf", "false").expect("set");
+            match eol {
+                Some(value) => local.set_str("core.eol", value).expect("set"),
+                None => local.remove("core.eol").unwrap_or_default(),
+            }
+            drop(local);
+            let snapshot = repo.config().and_then(|mut config| config.snapshot()).expect("snapshot");
+            let converter = Converter::on_a_system_with(native, &snapshot).expect("settings");
+            let sources = Sources::new(&snapshot, None, None, None, root.clone(), IndexFallback::Use).expect("sources");
+            let matcher = Attributes::new(sources);
+            let plans: Vec<Plan> = names
+                .iter()
+                .map(|(name, ..)| {
+                    converter.plan(&matcher.resolve(name, &NoIndex).expect("attributes")).expect("a plan")
+                })
+                .collect();
+            let label = format!("core.autocrlf={autocrlf} core.eol={eol:?} on a system with {native:?}");
+            let core_eol = format!("core.eol={setting}");
+
+            for with_copy in [false, true] {
+                let _ = std::fs::remove_file(root.join(".git/index"));
+                if with_copy {
+                    run_git(&root, &["update-index", "--index-info"], Some(copies.as_bytes()));
+                }
+                run_git(&root, &["-c", &core_eol, "add", "--", "r*"], None);
+                let stored = text_of(run_git(&root, &["ls-files", "--stage", "--", "r*"], None));
+                assert_eq!(stored.lines().count(), names.len());
+                for ((line, (name, rule, content)), plan) in stored.lines().zip(&names).zip(&plans) {
+                    let ours = converter
+                        .to_git(*plan, name, content.to_vec(), &mut || Ok(with_copy.then(|| copy.to_vec())))
+                        .expect("converted");
+                    let id = Oid::hash_object(git2::ObjectType::Blob, &ours).expect("hash").to_string();
+                    assert!(line.ends_with(&format!("\t{name}")), "{line}");
+                    compared += 1;
+                    if line.split(' ').nth(1) != Some(id.as_str()) {
+                        differences
+                            .push(format!("{label}, copy {with_copy}: `{rule}` {content:?} in: we say {ours:?}"));
+                    }
+                }
+            }
+
+            let output =
+                run_git(&root, &["-c", &core_eol, "cat-file", "--batch", "--filters"], Some(requests.as_bytes()));
+            let mut rest: &[u8] = &output;
+            for (((_, rule, content), plan), id) in names.iter().zip(&plans).zip(raw.lines()) {
+                let id = Oid::from_str(id).expect("an id");
+                let ours = converter.to_worktree(*plan, content, id);
+                let start = rest.iter().position(|byte| *byte == b'\n').expect("a header") + 1;
+                // (the header states the size before the conversion, so the wanted text is looked for instead)
+                let same = rest[start..].strip_prefix(ours.as_ref()).and_then(|rest| rest.strip_prefix(b"\n"));
+                compared += 1;
+                let next = rest[start..].windows(7).position(|part| part.ends_with(b" blob ") || part.is_empty());
+                match same.filter(|rest| rest.is_empty() || rest[40..].starts_with(b" blob ")) {
+                    Some(behind) => rest = behind,
+                    None => {
+                        differences.push(format!("{label}: `{rule}` {content:?} out: we say {ours:?}"));
+                        let Some(next) = next else { break };
+                        rest = &rest[start + next + 1 - 40..];
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(compared, 3 * 5 * 3 * 6 * 6 * 5 * CONTENTS.len());
+    assert!(
+        differences.is_empty(),
+        "{} differences:\n{}",
+        differences.len(),
+        differences[..differences.len().min(40)].join("\n")
+    );
 }

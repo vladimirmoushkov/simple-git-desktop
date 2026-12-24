@@ -230,3 +230,195 @@ fn tab_reaches_the_band_s_buttons_and_the_conflict_tools(cx: &mut TestAppContext
     assert!(view.wait_until(|_, cx| registry.read(cx).can_execute(ids::CONTINUE, cx)));
     assert!(banner.read_with(&view.cx, |banner, _| banner.is_visible()));
 }
+
+/// Cancel while a hook of a cherry-pick runs: the pick stays in progress, the band comes, and it is said.
+#[sgd_selfcheck_macros::view_test]
+fn a_cherry_pick_cancelled_in_a_hook_shows_its_band_and_says_so(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_cancel_hook");
+    let checkout = repository(&sandbox, "found");
+    let hook = sandbox.write(&checkout, ".git/hooks/prepare-commit-msg", "#!/bin/sh\n: > .git/started\nsleep 20\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _ = hook;
+
+    let mut view = ViewHarness::open(cx, &checkout);
+    let history = view.read(|workspace, cx| workspace.shell().read(cx).workspace().read(cx).history().clone());
+    view.click("tab:history");
+    let main = |cx: &gpui::App| history.read(cx).branches().iter().find(|branch| branch.name == "main").cloned();
+    assert!(view.wait_until(|_, cx| main(cx).is_some()), "the branches were not read");
+    let target = view.cx.update(|_, cx| main(cx)).unwrap();
+    history.update(&mut view.cx, |history, cx| history.select_branch(&target, cx));
+    assert!(view.wait_until(|_, cx| history.read(cx).commits().iter().any(|row| row.subject == "Add g.txt")));
+    view.settle();
+    let row = history.read_with(&view.cx, |history, _| {
+        history.commits().iter().find(|row| row.subject == "Add g.txt").cloned().unwrap()
+    });
+    history.update(&mut view.cx, |history, cx| history.set_selection(vec![row.clone()], Some(row), cx));
+    assert!(view.wait_until(|_, cx| history.read(cx).cherry_pick().allowed), "the pick is not allowed");
+    assert!(view.command(ids::START));
+    let dialogs = view.shell.read_with(&view.cx, |shell, _| shell.dialogs().clone());
+    assert!(view.wait_until(|_, cx| dialogs.read(cx).is_open()), "no dialog");
+    let dialog: AnyDialog = dialogs.read_with(&view.cx, |dialogs, _| dialogs.current().cloned()).unwrap();
+    let operations = view.shell.read_with(&view.cx, |shell, _| shell.operations().clone());
+    let (found, _cancel) = view.cancel_write_when(checkout.join(".git/started"));
+    view.cx.update(|_, cx| dialog.accept(cx));
+    assert!(view.wait_until(|_, cx| operations.read(cx).has_error()), "nothing is said");
+    assert!(found.get(), "no write was seen");
+    assert!(checkout.join(".git/started").exists(), "the hook did not run");
+    let banner = view.read(|workspace, cx| workspace.shell().read(cx).cherry_pick().clone());
+    assert!(view.wait_until(|_, cx| banner.read(cx).is_visible()), "the banner did not appear");
+    view.settle();
+    assert!(checkout.join(".git/CHERRY_PICK_HEAD").exists());
+    let said = operations.read_with(&view.cx, |tracker, _| tracker.error().map(|error| error.details.clone()));
+    let said = said.expect("the sentence did not stay");
+    assert!(said.contains("It was cancelled. The picked changes are in the files and staged"), "{said}");
+}
+
+/// A file in conflict edited since the banner read the state: Skip is refused and nothing is thrown away; the banner reads
+/// again, so the next press works.
+#[sgd_selfcheck_macros::view_test]
+fn skip_after_an_edit_is_refused_once_and_works_when_pressed_again(cx: &mut TestAppContext) {
+    let (_sandbox, checkout, _tip) = stopped("cp_skip_edited");
+    let (mut view, banner) = open(cx, &checkout);
+    let operations = view.shell.read_with(&view.cx, |shell, _| shell.operations().clone());
+    let work = banner.read_with(&view.cx, |banner, _| banner.state().and_then(|state| state.work.clone()));
+    std::fs::write(checkout.join("f.txt"), "half resolved\n").unwrap();
+    view.click("cherry-pick:skip");
+    assert!(view.wait_until(|_, cx| operations.read(cx).has_error()), "Skip was not refused");
+    assert!(checkout.join(".git/CHERRY_PICK_HEAD").exists());
+    assert_eq!(std::fs::read_to_string(checkout.join("f.txt")).unwrap(), "half resolved\n");
+    assert!(
+        view.wait_until(|_, cx| banner.read(cx).state().is_some_and(|state| state.work != work)),
+        "the banner did not read again"
+    );
+    view.settle();
+    let said = operations.read_with(&view.cx, |tracker, _| tracker.error().map(|error| error.details.clone()));
+    assert!(said.as_deref().is_some_and(|said| said.contains("not where it was")), "{said:?}");
+    view.click("cherry-pick:skip");
+    assert!(view.wait_until(|_, cx| !banner.read(cx).is_visible()), "the second Skip did not work");
+    assert!(!checkout.join(".git/CHERRY_PICK_HEAD").exists());
+}
+
+/// The Abort question is about what is there when it opens, not about what the banner read before.
+#[sgd_selfcheck_macros::view_test]
+fn abort_asks_about_the_state_read_as_the_question_opens(cx: &mut TestAppContext) {
+    let (_sandbox, checkout, tip) = stopped("cp_abort_edited");
+    let (mut view, banner) = open(cx, &checkout);
+    std::fs::write(checkout.join("f.txt"), "half resolved\n").unwrap();
+    view.click("cherry-pick:abort");
+    let dialogs = view.shell.read_with(&view.cx, |shell, _| shell.dialogs().clone());
+    assert!(view.wait_until(|_, cx| dialogs.read(cx).is_open()), "Abort did not ask");
+    let dialog = dialogs.read_with(&view.cx, |dialogs, _| dialogs.current().cloned()).unwrap();
+    let ready = dialog.clone();
+    assert!(view.wait_until(|_, cx| ready.can_accept(cx)), "the state was not read");
+    view.cx.update(|_, cx| dialog.accept(cx));
+    assert!(view.wait_until(|_, cx| !banner.read(cx).is_visible()), "the abort did not happen");
+    assert_eq!(run(&checkout, &["rev-parse", "HEAD"]).trim(), tip);
+}
+
+/// The state is read again behind the Abort question: what that read says is what the question shows.
+#[sgd_selfcheck_macros::view_test]
+fn abort_shows_what_was_read_behind_the_question(cx: &mut TestAppContext) {
+    let (_sandbox, checkout, _) = stopped("cp_abort_drawn");
+    let (mut view, _banner) = open(cx, &checkout);
+    let todo = checkout.join(".git").join("sequencer");
+    std::fs::create_dir_all(&todo).unwrap();
+    std::fs::write(todo.join("todo"), "not a line of a todo list\n").unwrap();
+    view.click("cherry-pick:abort");
+    let dialogs = view.shell.read_with(&view.cx, |shell, _| shell.dialogs().clone());
+    assert!(view.wait_until(|_, cx| dialogs.read(cx).is_open()), "Abort did not ask");
+    let dialog = dialogs.read_with(&view.cx, |dialogs, _| dialogs.current().cloned()).unwrap();
+    let ready = dialog.clone();
+    assert!(view.wait_until(|_, cx| ready.can_accept(cx)), "the state was not read");
+    view.settle();
+    let message =
+        dialog.downcast::<ConfirmationDialog>().unwrap().read_with(&view.cx, |dialog, _| dialog.message.to_string());
+    assert!(message.contains("what it applied"), "the read says nothing new: {message}");
+    let shown = A11yTree::of(&mut view.cx).outline();
+    assert!(shown.contains(&message), "{shown}");
+}
+
+/// `stopped`, with `staged` more files staged by hand meanwhile.
+fn staged_and_stopped(name: &str, staged: usize) -> (Sandbox, PathBuf) {
+    let (sandbox, checkout, _) = stopped(name);
+    for n in 1..=staged {
+        std::fs::write(checkout.join(format!("file-{n}.txt")), "x\n").unwrap();
+        run(&checkout, &["add", &format!("file-{n}.txt")]);
+    }
+    (sandbox, checkout)
+}
+
+fn question(view: &mut ViewHarness, button: &str) -> (AnyDialog, Entity<ConfirmationDialog>) {
+    view.click(button);
+    let dialogs = view.shell.read_with(&view.cx, |shell, _| shell.dialogs().clone());
+    assert!(view.wait_until(|_, cx| dialogs.read(cx).is_open()), "{button} did not ask");
+    let dialog = dialogs.read_with(&view.cx, |dialogs, _| dialogs.current().cloned()).unwrap();
+    let ready = dialog.clone();
+    assert!(view.wait_until(|_, cx| ready.can_accept(cx)), "the list was not read");
+    let confirmation = dialog.downcast::<ConfirmationDialog>().expect("a confirmation");
+    (dialog, confirmation)
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn skip_names_the_staged_files_that_would_be_lost(cx: &mut TestAppContext) {
+    let (_sandbox, checkout) = staged_and_stopped("cp_skip_lost", 7);
+    let (mut view, _banner) = open(cx, &checkout);
+    let (dialog, confirmation) = question(&mut view, "cherry-pick:skip");
+    confirmation.read_with(&view.cx, |dialog, _| {
+        assert_eq!(dialog.dialog().title.as_ref(), "Skip this commit?");
+        assert_eq!(dialog.dialog().default_button(), DialogDefault::Cancel);
+        assert!(dialog.message.contains("can't be brought back"), "{}", dialog.message);
+        assert_eq!(
+            dialog.target.as_deref(),
+            Some("file-1.txt\nfile-2.txt\nfile-3.txt\nfile-4.txt\nfile-5.txt\nand 2 more")
+        );
+    });
+    // Cancel loses nothing.
+    view.cx.update(|_, cx| dialog.cancel(cx));
+    view.settle();
+    assert!(checkout.join(".git/CHERRY_PICK_HEAD").exists());
+    assert!(checkout.join("file-7.txt").exists());
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn abort_names_the_staged_files_that_would_be_lost(cx: &mut TestAppContext) {
+    let (_sandbox, checkout) = staged_and_stopped("cp_abort_lost", 1);
+    let (mut view, banner) = open(cx, &checkout);
+    let (dialog, confirmation) = question(&mut view, "cherry-pick:abort");
+    confirmation.read_with(&view.cx, |dialog, _| {
+        assert!(dialog.message.ends_with("They can't be brought back by the app."), "{}", dialog.message);
+        assert_eq!(dialog.target.as_deref(), Some("file-1.txt"));
+    });
+    // What was read behind the dialog is what it shows, not only what its model holds.
+    view.settle();
+    let shown = A11yTree::of(&mut view.cx).outline();
+    assert!(shown.contains("They can't be brought back by the app."), "{shown}");
+    view.cx.update(|_, cx| dialog.accept(cx));
+    assert!(view.wait_until(|_, cx| !banner.read(cx).is_visible()), "the abort did not happen");
+}
+
+/// Something staged while the question is open: nothing is done, and the question comes again with it.
+#[sgd_selfcheck_macros::view_test]
+fn a_list_that_grew_while_the_question_was_open_is_asked_about_again(cx: &mut TestAppContext) {
+    for button in ["cherry-pick:skip", "cherry-pick:abort"] {
+        let (_sandbox, checkout) = staged_and_stopped("cp_lost_grew", 1);
+        let (mut view, _banner) = open(cx, &checkout);
+        let (dialog, _) = question(&mut view, button);
+        std::fs::write(checkout.join("late.txt"), "late\n").unwrap();
+        run(&checkout, &["add", "late.txt"]);
+        view.cx.update(|_, cx| dialog.accept(cx));
+        let dialogs = view.shell.read_with(&view.cx, |shell, _| shell.dialogs().clone());
+        let named = |cx: &gpui::App| {
+            let current = dialogs.read(cx).current().cloned()?;
+            current.downcast::<ConfirmationDialog>()?.read(cx).target.clone()
+        };
+        assert!(
+            view.wait_until(|_, cx| named(cx).is_some_and(|files| files.contains("late.txt"))),
+            "{button}: not asked again"
+        );
+        assert!(checkout.join(".git/CHERRY_PICK_HEAD").exists(), "{button} went through");
+    }
+}

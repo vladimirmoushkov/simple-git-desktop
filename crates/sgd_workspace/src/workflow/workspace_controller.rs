@@ -272,6 +272,10 @@ impl WorkspaceController {
             cx.new(|cx| StashWorkflow::new(operations, changes, comparisons, cx))
         };
         let watch = CheckoutWatch::new(watcher);
+        watch.on_packs_change({
+            let git = git.clone();
+            move |objects| git.release_objects(objects)
+        });
         let submodule_scan = cx.new(|_| {
             let mut scan = SubmoduleScan::new();
             scan.set_watch(watch.clone());
@@ -1060,6 +1064,13 @@ pub fn unknown_reason(status: &RepositoryStatus) -> Option<String> {
     Some(format!("{}{more} could not be read ({}), so it may hold changes", first.path, first.reason))
 }
 
+/// What the Changes lists say in place of "No changes" when there is nothing to list and files were left out.
+pub(crate) fn unread_empty(status: &RepositoryStatus) -> Option<String> {
+    let count = status.unread.len();
+    let files = if count == 1 { "file" } else { "files" };
+    unread_notice(status).filter(|_| count > 0).map(|notice| format!("{count} {files} could not be read. {notice}"))
+}
+
 /// What the status row says about the status: the files it left out (D5, D2: the first one with its reason and how many
 /// more), and where it answered differently from Git on purpose (`status.renames=copies`, a submodule ignore rule).
 pub fn unread_notice(status: &RepositoryStatus) -> Option<String> {
@@ -1162,5 +1173,9 @@ mod unknown_state_tests {
         let reason = super::unknown_reason(&unread).expect("unread files are unknown state");
         assert!(reason.starts_with("big.bin and 1 more file could not be read (a filter converts it)"), "{reason}");
         assert!(!reason.contains("Check it with Git"), "{reason}");
+        // The Changes lists with nothing to list do not say "No changes" then.
+        assert_eq!(super::unread_empty(&clean), None);
+        let empty = super::unread_empty(&unread).expect("files could not be read");
+        assert!(empty.starts_with("2 files could not be read. Changes to big.bin and 1 more file are not"), "{empty}");
     }
 }

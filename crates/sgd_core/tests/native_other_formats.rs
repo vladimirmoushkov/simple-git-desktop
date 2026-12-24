@@ -357,12 +357,21 @@ fn a_submodule_of_another_format_is_refused_before_the_first_write() {
         let second = &both[1..];
         type Call<'a> = Box<dyn Fn() -> anyhow::Result<()> + 'a>;
         let calls: [(&str, Call<'_>); 6] = [
-            ("check out recorded", Box::new(|| git.check_out_recorded_submodules(&location, second, None, &none))),
+            (
+                "check out recorded",
+                Box::new(|| git.check_out_recorded_submodules(&location, second, None, &none).map(drop)),
+            ),
             // the first one would move: it must not
-            ("check out recorded, all", Box::new(|| git.check_out_recorded_submodules(&location, &[], None, &none))),
-            ("check out latest", Box::new(|| git.check_out_latest_submodule(&location, &both[1], None, &none))),
-            ("initialize", Box::new(|| git.initialize_submodules(&location, second, None, &none))),
-            ("initialize both", Box::new(|| git.initialize_submodules(&location, &both, None, &none))),
+            (
+                "check out recorded, all",
+                Box::new(|| git.check_out_recorded_submodules(&location, &[], None, &none).map(drop)),
+            ),
+            (
+                "check out latest",
+                Box::new(|| git.check_out_latest_submodule(&location, &both[1], None, &none).map(drop)),
+            ),
+            ("initialize", Box::new(|| git.initialize_submodules(&location, second, None, &none).map(drop))),
+            ("initialize both", Box::new(|| git.initialize_submodules(&location, &both, None, &none).map(drop))),
             ("sync", Box::new(|| git.sync_submodule_url(&location, &both[1]))),
         ];
         for (what, call) in &calls {
@@ -413,10 +422,11 @@ fn a_push_into_a_folder_of_another_format_is_refused_by_name() {
     }
 }
 
-/// A SHA-256 repository as a source: nothing of it reaches a SHA-1 repository. (libgit2 itself refuses; the words are not
-/// checked. A reftable source is read: `what_is_taken_from_a_reftable_folder_is_gits`.)
+/// A SHA-256 repository as a source: nothing of it reaches a SHA-1 repository, and a clone of it is a SHA-256 repository,
+/// as Git's is. (libgit2 itself refuses the fetch; the words are not checked. A reftable source is read:
+/// `what_is_taken_from_a_reftable_folder_is_gits`.)
 #[test]
-fn nothing_is_taken_from_a_sha256_folder() {
+fn a_sha1_repository_takes_nothing_from_a_sha256_folder_and_a_clone_of_it_is_gits() {
     let git = engine();
     let sandbox = Sandbox::new("source_sha256");
     let source = sandbox.path(&["source"]);
@@ -431,10 +441,20 @@ fn nothing_is_taken_from_a_sha256_folder() {
     assert!(fetched.is_err(), "a fetch between formats");
     assert_eq!(objects, run(&checkout, &["cat-file", "--batch-all-objects", "--batch-check"]));
     assert_eq!(run(&checkout, &["for-each-ref", "refs/remotes"]), "");
-    let clone = sandbox.path(&["clone"]);
-    let cloned = git.clone_repository(&source.to_string_lossy(), &clone, &Cancel::new(), None);
-    assert!(cloned.is_err(), "a clone of a SHA-256 repository");
-    assert!(!clone.exists(), "the folder of the failed clone is still there");
+    let (theirs, ours) = (sandbox.path(&["theirs"]), sandbox.path(&["ours"]));
+    run(&sandbox.root, &["clone", "--quiet", &source.to_string_lossy(), &theirs.to_string_lossy()]);
+    git.clone_repository(&source.to_string_lossy(), &ours, &Cancel::new(), None).unwrap();
+    let state = |checkout: &Path| {
+        [
+            run(checkout, &["rev-parse", "--show-object-format"]),
+            run(checkout, &["for-each-ref", "--format=%(refname) %(objectname) %(symref)"]),
+            run(checkout, &["rev-parse", "HEAD"]),
+            run(checkout, &["status", "--porcelain=v2", "--branch"]),
+            run(checkout, &["fsck", "--strict"]),
+        ]
+    };
+    assert_eq!(state(&ours), state(&theirs));
+    assert_eq!(state(&ours)[0].trim(), "sha256");
 }
 
 /// A repository with a reftable as a source: a clone and a fetch take from it what Git's take, for a branch, a detached

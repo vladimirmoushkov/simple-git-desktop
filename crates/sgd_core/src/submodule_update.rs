@@ -22,14 +22,15 @@ fn strings(items: &[&str]) -> Vec<String> {
 
 impl Git {
     /// `git submodule update --init --recursive -- <paths>`: registers the submodules, clones them and checks out the
-    /// commits the superproject records (and their own submodules). C#: `InitializeSubmodulesAsync`.
+    /// commits the superproject records (and their own submodules). The answer is what the person should
+    /// know afterwards: the names that a clone left out because no reference can have them. C#: `InitializeSubmodulesAsync`.
     pub fn initialize_submodules(
         &self,
         checkout: &RepositoryLocation,
         paths: &[String],
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         if paths.is_empty() {
             return Err(invalid_argument("Choose a submodule to initialize."));
         }
@@ -39,7 +40,7 @@ impl Git {
             if self.is_native() {
                 return self.native_update_submodules(checkout, paths, true, progress, cancel);
             }
-            self.run_tracked(checkout, &require_worktree(checkout)?, &args, progress, cancel)
+            self.run_tracked(checkout, &require_worktree(checkout)?, &args, progress, cancel).map(|()| Vec::new())
         })
     }
 
@@ -52,7 +53,7 @@ impl Git {
         paths: &[String],
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let mut args = strings(&["submodule", "update", "--recursive", "--progress", "--"]);
         args.extend(paths.iter().cloned());
         self.in_write_lock_with_progress(
@@ -65,7 +66,7 @@ impl Git {
                 if self.is_native() {
                     return self.native_update_submodules(checkout, paths, false, progress, cancel);
                 }
-                self.run_tracked(checkout, &require_worktree(checkout)?, &args, progress, cancel)
+                self.run_tracked(checkout, &require_worktree(checkout)?, &args, progress, cancel).map(|()| Vec::new())
             },
         )
     }
@@ -79,13 +80,13 @@ impl Git {
         path: &str,
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let args = strings(&["submodule", "update", "--remote", "--progress", "--", path]);
         self.in_write_lock_with_progress(checkout, WriteKind::CheckOutLatestSubmodule, cancel, progress, None, || {
             if self.is_native() {
                 return self.native_update_remote(checkout, path, progress, cancel);
             }
-            self.run_tracked(checkout, &require_worktree(checkout)?, &args, progress, cancel)
+            self.run_tracked(checkout, &require_worktree(checkout)?, &args, progress, cancel).map(|()| Vec::new())
         })
     }
 
@@ -119,7 +120,7 @@ impl Git {
         branch: Option<&str>,
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         if url.trim().is_empty() {
             return Err(invalid_argument(
                 "The value cannot be an empty string or composed entirely of whitespace. (Parameter 'url')",
@@ -166,7 +167,7 @@ impl Git {
                         -1,
                     ))
                 }
-                other => other,
+                other => other.map(|()| Vec::new()),
             }
         })
     }

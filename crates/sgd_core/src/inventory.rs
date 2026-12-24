@@ -8,7 +8,7 @@ use crate::object_id::Format;
 use crate::parse::lines;
 use crate::process::full_path;
 use anyhow::Result;
-use git2::{Config, Reference, ReferenceType, Repository};
+use git2::{Config, ReferenceType, Repository};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -48,6 +48,7 @@ impl Git {
         {
             return Ok(RepositoryInventory { stamp, ..previous.clone() });
         }
+        crate::ref_store::packed_order::check(&location.common_directory)?;
         if self.read_options().inventory != ReadRoute::Command
             && let Some(native) = self.try_read_inventory(location, &stamp)
         {
@@ -114,15 +115,11 @@ impl Git {
             }
         }
         let mut branches: Vec<(Vec<u8>, BranchReference)> = Vec::new();
-        for reference in repo.references().ok()? {
-            let reference = reference.ok()?;
-            let name = reference.name().ok()?;
-            let Some(short) = name.strip_prefix("refs/heads/") else { continue };
-            if reference.kind() != Some(ReferenceType::Direct) || reference.target().is_none() {
+        for (name, target) in crate::ref_store::branches_below(repo, &["refs/heads/"])? {
+            let name = name.as_str();
+            let short = name.strip_prefix("refs/heads/")?;
+            if target.is_none() {
                 continue; // a symbolic branch: that entry only is left out
-            }
-            if !Reference::is_valid_name(name) {
-                return None;
             }
             branches.push((
                 name.as_bytes().to_vec(),
@@ -182,9 +179,8 @@ impl Git {
             }
         }
         let mut found: Vec<(Vec<u8>, BranchTip)> = Vec::new();
-        for reference in repo.references().ok()? {
-            let reference = reference.ok()?;
-            let name = reference.name().ok()?;
+        for (name, target) in crate::ref_store::branches_below(repo, &["refs/heads/", "refs/remotes/"])? {
+            let name = name.as_str();
             let (short, is_remote) = if let Some(short) = name.strip_prefix("refs/remotes/") {
                 (short, true)
             } else if let Some(short) = name.strip_prefix("refs/heads/") {
@@ -192,13 +188,8 @@ impl Git {
             } else {
                 continue;
             };
-            if !Reference::is_valid_name(name) {
-                return None;
-            }
-            if reference.kind() != Some(ReferenceType::Direct) {
-                continue; // origin/HEAD and other symbolic references; a symbolic branch is left out the same way
-            }
-            let tip = reference.target()?;
+            // origin/HEAD and other symbolic references; a symbolic branch is left out the same way
+            let Some(tip) = target else { continue };
             found.push((
                 name.as_bytes().to_vec(),
                 BranchTip {

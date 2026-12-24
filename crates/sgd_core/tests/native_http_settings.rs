@@ -73,7 +73,7 @@ fn requests(server: &Server) -> Vec<String> {
 fn engine(more: &[(&str, &str)]) -> Git {
     let mut variables = harness::engine_variables();
     variables.extend(more.iter().map(|(name, value)| (name.to_string(), value.to_string())));
-    Git::native(variables)
+    harness::git(variables)
 }
 
 #[test]
@@ -207,7 +207,8 @@ impl CredentialStore for Saved {
 }
 
 /// An `Authorization` header the person set is what the server gets, also after it refused it: Git sends no saved sign-in in
-/// its place or beside it. Failures say which header it was, never what is in it.
+/// its place or beside it. Failures say which header it was, never what is in it. For two headers of this name an `EVIDENCE|` line
+/// says what arrived and what the engine said: whether WinHTTP sends both is only known from a run on Windows.
 #[test]
 fn an_authorization_header_of_the_settings_is_sent_alone() {
     gated!();
@@ -248,12 +249,22 @@ fn an_authorization_header_of_the_settings_is_sent_alone() {
                 said = format!("{:#}", git.fetch(&git.open(&work).unwrap(), &Cancel::new(), None).unwrap_err());
             }
             let requests = seen.lock().unwrap().clone();
-            assert!(!requests.is_empty(), "case {index}: nothing reached the server ({side})");
             let got: Vec<Vec<&str>> = requests.iter().map(|request| request.iter().map(shown).collect()).collect();
+            let secret = ["made-up", "saved", "in-the-address"].iter().any(|secret| said.contains(secret));
+            if side == "ours" && expected.len() > 1 {
+                let said = if secret { "(not shown: it holds a secret)" } else { said.trim() };
+                let (system, said) = (std::env::consts::OS, said.replace(['\r', '\n'], " "));
+                let line = format!("EVIDENCE|two Authorization headers|{system}|case {index}|got {got:?}|{said}\n");
+                // (`println!` is kept for failed tests only; see `harness::enabled`)
+                let _ = std::io::stderr().write_all(line.as_bytes());
+            }
+            if got.is_empty() {
+                failures.push(format!("case {index}: nothing reached the server ({side})"));
+            }
             if got.iter().any(|request| request != expected) {
                 failures.push(format!("case {index}, {side}: {got:?} in place of {expected:?} each time"));
             }
-            assert!(!["made-up", "saved", "in-the-address"].iter().any(|secret| said.contains(secret)), "case {index}");
+            assert!(!secret, "case {index}");
             if side == "ours" && status == refusal && !said.contains("http.extraHeader") {
                 failures.push(format!("case {index}: the message does not name the setting: {said}"));
             }
@@ -325,10 +336,14 @@ fn an_authorization_header_never_goes_to_another_server() {
     let settings = "[http]\nextraHeader = Authorization: Bearer made-up\n";
     let get = |place: &str, with_it: bool| (format!("GET {place}/a.git/info/refs"), with_it);
     let post = |place: &str, with_it: bool| (format!("POST {place}/a.git/git-upload-pack"), with_it);
-    for (index, (moved, same_server)) in [("GET", false), ("POST", false), ("GET", true)].into_iter().enumerate() {
+    for (index, (moved, same_server)) in
+        [("GET", false), ("POST", false), ("GET", true), ("POST", true)].into_iter().enumerate()
+    {
         for side in ["git", "fetch", "clone"] {
             let (other, other_asked) = repository_server(None);
-            let to = if same_server { "/".to_string() } else { format!("http://127.0.0.1:{other}") };
+            // (the sign-in in the new address is for the engine's refusal: it must not show it)
+            let sign_in = if side == "git" { "" } else { "alice:hidden@" };
+            let to = if same_server { "/".to_string() } else { format!("http://{sign_in}127.0.0.1:{other}") };
             let (port, asked) = repository_server(Some((moved, to)));
             let address = format!("http://127.0.0.1:{port}/a.git");
             let work = repository(&scratch, &format!("{side}-{index}"), &address, settings);
@@ -369,13 +384,18 @@ fn an_authorization_header_never_goes_to_another_server() {
                     assert_eq!(there, [], "{case}");
                 }
             }
-            if let Some(error) = error.filter(|_| !same_server) {
+            let (error, ends_here) = if same_server { (None, error) } else { (error, None) };
+            if let Some(error) = error {
                 // (only the first request may be sent on at all: any other redirect ends the operation)
                 match redirect_refused(&error) {
-                    Some(refused) => assert!(moved == "GET" && refused.to.contains(&other.to_string()), "{case}"),
-                    None => assert!(moved == "POST" && format!("{error:#}").contains("unexpected redirect"), "{case}"),
+                    Some(refused) => assert!(refused.to.contains(&other.to_string()), "{case}"),
+                    None => panic!("{case}: not refused by the address"),
                 }
-                assert!(!format!("{error:#} {error:?}").contains("made-up"), "{case}: the header is shown");
+                let said = format!("{error:#} {error:?}");
+                assert!(!said.contains("made-up") && !said.contains("hidden"), "{case}: a secret is shown");
+            } else if let Some(error) = ends_here {
+                assert!(redirect_refused(&error).is_none(), "{case}");
+                assert!(moved != "POST" || format!("{error:#}").contains("unexpected redirect"), "{case}");
             }
         }
     }

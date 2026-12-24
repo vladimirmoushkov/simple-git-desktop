@@ -13,10 +13,10 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(feature = "command-git")]
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 #[cfg(feature = "command-git")]
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub use crate::errors::{Busy, GitError, Unsupported, busy, unsupported};
@@ -586,10 +586,7 @@ impl GitProcess {
                 attempts.push(operation.clone());
             }
         }
-        Err(unsupported_error(
-            format!("do \"{operation}\""),
-            "that part of Git is not built into Simple Git Desktop",
-        ))
+        Err(unsupported_error(format!("do \"{operation}\""), "that part of Git is not built into Simple Git Desktop"))
     }
 
     /// Starts the selected Git program (tests and tooling only: the `command-git` feature).

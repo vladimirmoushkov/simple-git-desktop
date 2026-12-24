@@ -29,7 +29,10 @@ fn damage(git_folder: &Path) {
     for entry in std::fs::read_dir(git_folder.join("reftable")).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|extension| extension == "ref") {
-            std::fs::write(&path, "no table\n").unwrap();
+            // (another file in its place: the old one can be open)
+            let other = path.with_extension("damaged");
+            std::fs::write(&other, "no table\n").unwrap();
+            std::fs::rename(&other, &path).unwrap();
             damaged += 1;
         }
     }
@@ -602,10 +605,17 @@ fn reads_are_right_while_git_replaces_the_tables() {
         found.branches.iter().map(|branch| branch.name.clone()).collect()
     };
     let expected = names(&common::native([]).read_inventory(&at, None).unwrap());
-    let (stop, rounds) = (AtomicBool::new(false), AtomicUsize::new(0));
+    // The reads go on until Git has written this many lists, however slow the computer is.
+    const LISTS: usize = 50;
+    let (stop, rounds, lists) = (AtomicBool::new(false), AtomicUsize::new(0), AtomicUsize::new(0));
+    let begun = std::time::Instant::now();
     let reader = |fresh: bool| {
         let kept = common::native([]);
-        for round in 0..150 {
+        for round in 0.. {
+            if round >= 150 && lists.load(Ordering::Relaxed) > LISTS {
+                break;
+            }
+            assert!(begun.elapsed().as_secs() < 300, "Git wrote {} lists in 5 minutes", lists.load(Ordering::Relaxed));
             let new = common::native([]);
             let git = if fresh { &new } else { &kept };
             let opened = git.open(&fixture.repo).unwrap_or_else(|error| panic!("open, {round}: {error:#}"));
@@ -620,7 +630,7 @@ fn reads_are_right_while_git_replaces_the_tables() {
             rounds.fetch_add(1, Ordering::Relaxed);
         }
     };
-    let lists = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         // one Git, a transaction (and mostly a merging of tables) for each move
         let writer = scope.spawn(|| {
             let mut child = common::command()
@@ -637,21 +647,68 @@ fn reads_are_right_while_git_replaces_the_tables() {
                 turn += 1;
                 writeln!(input, "start\nupdate refs/heads/moving {}\nprepare\ncommit", ids[turn % 2]).unwrap();
                 seen.insert(std::fs::read(at.git_directory.join("reftable").join("tables.list")).unwrap());
+                lists.store(seen.len(), Ordering::Relaxed);
             }
             drop(input);
             assert!(child.wait().unwrap().success());
-            seen.len()
         });
         let reader = &reader;
         let readers = [true, false].map(|fresh| scope.spawn(move || reader(fresh)));
         let results = readers.map(|reader| reader.join());
         stop.store(true, Ordering::Relaxed);
-        let lists = writer.join().unwrap();
+        writer.join().unwrap();
         for result in results {
             result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         }
-        lists
     });
-    println!("{} rounds, at least {lists} lists of tables", rounds.load(Ordering::Relaxed));
-    assert!(lists > 50, "Git did not write beside the reads: {lists}");
+    println!("{} rounds, at least {} lists of tables", rounds.load(Ordering::Relaxed), lists.load(Ordering::Relaxed));
+}
+
+/// An engine that stays open after a read holds nothing that keeps Git from deleting the tables it has merged.
+#[test]
+fn git_leaves_no_old_table_beside_an_open_engine() {
+    for kind in [Kind::ReftableSha1, Kind::ReftableSha256] {
+        let fixture = formats::make(kind, "open_engine");
+        let (git, at) = (common::native([]), location(&fixture.repo));
+        let folder = at.common_directory.join("reftable");
+        let read = || {
+            git.read_inventory(&at, None).unwrap();
+            git.status(&at).unwrap();
+            assert!(!git.history_page(&at, "main", 0, 5).unwrap().items.is_empty());
+            assert_eq!(git.stashes(&at).unwrap().len(), 2);
+        };
+        let by_git = |args: &[&str]| {
+            let answer = formats::git_output(&fixture.repo, 99, None, args);
+            assert!(answer.status.success(), "{kind:?} {args:?}: {answer:?}");
+            assert_eq!(String::from_utf8_lossy(&answer.stderr), "", "{kind:?} {args:?}");
+        };
+        let compare = |after: &str| {
+            let list = std::fs::read_to_string(folder.join("tables.list")).unwrap();
+            let mut named: Vec<String> = list.lines().map(str::to_string).collect();
+            let mut there: Vec<String> = std::fs::read_dir(&folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name != "tables.list")
+                .collect();
+            named.sort();
+            there.sort();
+            assert_eq!(there, named, "{kind:?}, after {after}: the files and the list");
+            named
+        };
+        let mut lists = std::collections::BTreeSet::new();
+        for round in 0..12 {
+            read();
+            by_git(&["update-ref", &format!("refs/heads/round-{round}"), "main"]);
+            lists.insert(compare("update-ref"));
+        }
+        assert!(lists.len() > 10, "Git replaced no tables: {lists:?}");
+        for args in [&["pack-refs", "--all"][..], &["gc", "--quiet"]] {
+            read();
+            by_git(&["update-ref", "refs/heads/moving", "main"]);
+            read();
+            by_git(args);
+            compare(args[0]);
+        }
+        read();
+    }
 }

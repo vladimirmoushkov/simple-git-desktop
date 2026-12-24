@@ -24,21 +24,24 @@ pub(crate) struct IndexEntry {
     pub intent_to_add: bool,
     /// The name is not valid UTF-8: `path` holds it with U+FFFD for the bytes that are not text.
     pub invalid_text: bool,
-    /// What the file looked like when the entry was written (`struct stat_data`): the seconds of the change and
+    /// What the file looked like when the entry was written (`struct stat_data`): the change and
     /// modification times, the size (modulo 2^32), and the numbers Git also compares on Unix.
     pub stat: StatData,
 }
 
 /// An index can have a million entries: a field more must not go unnoticed.
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<IndexEntry>() == 88);
+const _: () = assert!(size_of::<IndexEntry>() == 96);
 
-/// The stat fields of an index entry, as Git keeps them (seconds only: Git's default compares no nanoseconds).
+/// The stat fields of an index entry, as Git keeps them.
 #[derive(Clone, Copy, Default)]
 #[cfg_attr(not(unix), allow(dead_code))] // dev, ino, uid and gid are compared on Unix only
 pub(crate) struct StatData {
     pub ctime: u32,
     pub mtime: u32,
+    /// The parts below a second, which every writer of an index stores and libgit2 compares.
+    pub ctime_nanos: u32,
+    pub mtime_nanos: u32,
     pub dev: u32,
     pub ino: u32,
     pub uid: u32,
@@ -193,13 +196,61 @@ pub(crate) fn read_index_header(path: &Path) -> Option<(u32, usize)> {
     ((2..=4).contains(&version) && count <= i32::MAX as u32).then_some((version, count as usize))
 }
 
-pub(crate) fn index_stamp(path: &Path) -> Option<(u64, SystemTime)> {
-    let metadata = std::fs::metadata(path).ok()?;
-    Some((metadata.len(), metadata.modified().ok()?))
+/// What one state of the index file is told from another by. Length and write time are not enough: two writes within one tick of
+/// the file system's clock have the same time, and staging one file and unstaging another leaves the same length. The checksum
+/// at the end of the file is another one after every write, but `index.skipHash` leaves zeros there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IndexStamp {
+    length: u64,
+    modified: SystemTime,
+    /// See `native_lfs::change_stamp`.
+    changed: Option<i128>,
+    /// On Unix the file's number: whoever writes an index puts a new file in the place of the old one.
+    number: u64,
+    /// The last bytes, which hold the checksum of either object format.
+    end: [u8; IndexStamp::END],
+}
+
+impl IndexStamp {
+    const END: usize = 32;
+
+    /// Whether the file ends with a checksum. (The shorter one has 20 bytes.)
+    pub fn has_checksum(&self) -> bool {
+        self.end[IndexStamp::END - 20..].iter().any(|byte| *byte != 0)
+    }
+
+    /// Whether no later state of the file can have this stamp, when what it holds is read at `begun` or later. Without a checksum
+    /// the file has to be older than `begun` by more than a tick of any clock: a write after the reading then moves the times.
+    pub fn is_certain(&self, begun: SystemTime) -> bool {
+        use crate::native_lfs::{RACY_MARGIN, change_is_settled};
+        self.has_checksum()
+            || self.modified.checked_add(RACY_MARGIN).is_some_and(|settled| settled <= begun)
+                && self.changed.is_none_or(|changed| change_is_settled(changed, begun))
+    }
+}
+
+/// One opening of the file and one read of its last bytes. None when it is not there or cannot be read.
+pub(crate) fn index_stamp(path: &Path) -> Option<IndexStamp> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    let length = metadata.len();
+    let mut end = [0u8; IndexStamp::END];
+    let there = length.min(IndexStamp::END as u64) as usize;
+    file.seek(SeekFrom::Start(length - there as u64)).ok()?;
+    file.read_exact(&mut end[IndexStamp::END - there..]).ok()?;
+    #[cfg(unix)]
+    let (changed, number) =
+        (crate::native_lfs::change_stamp(path, &metadata), std::os::unix::fs::MetadataExt::ino(&metadata));
+    #[cfg(windows)]
+    let (changed, number) = (crate::native_lfs::change_stamp_of(&file), 0);
+    #[cfg(not(any(unix, windows)))]
+    let (changed, number) = (None, 0);
+    Some(IndexStamp { length, modified: metadata.modified().ok()?, changed, number, end })
 }
 
 /// Git's "offset" varint (varint.c): big-endian groups of seven bits with an implicit +1 per continuation.
-fn read_offset_varint(data: &[u8], offset: &mut usize) -> Option<u64> {
+pub(crate) fn read_offset_varint(data: &[u8], offset: &mut usize) -> Option<u64> {
     let mut value = (*data.get(*offset)? & 0x7F) as u64;
     loop {
         let byte = *data.get(*offset)?;
@@ -262,6 +313,8 @@ fn parse<const ID: usize>(data: &[u8], ids: Format) -> Option<IndexFile> {
         let stat = StatData {
             ctime: word(offset),
             mtime: word(offset + 8),
+            ctime_nanos: word(offset + 4),
+            mtime_nanos: word(offset + 12),
             dev: word(offset + 16),
             ino: word(offset + 20),
             uid: word(offset + 28),
@@ -333,17 +386,20 @@ fn parse<const ID: usize>(data: &[u8], ids: Format) -> Option<IndexFile> {
     (offset == end).then_some(IndexFile { version, ids, entries, id_tails, extensions, timestamp: 0 })
 }
 
-type Stamp = (u64, SystemTime);
-
-/// Parsed indexes by path, reused while the file's length and write time are unchanged (C#: `IndexCache`).
+/// Parsed indexes by path, reused while the file is the same (`index_stamp`; C#: `IndexCache`).
 #[derive(Default)]
 pub(crate) struct IndexCache {
-    entries: Mutex<HashMap<PathBuf, (Stamp, Arc<IndexFile>)>>,
+    entries: Mutex<HashMap<PathBuf, (IndexStamp, Arc<IndexFile>)>>,
 }
 
 impl IndexCache {
     pub fn read(&self, path: &Path, ids: Format) -> Option<Arc<IndexFile>> {
-        let stamp = index_stamp(path)?;
+        self.read_at(path, ids, index_stamp(path)?)
+    }
+
+    /// The same for a file whose stamp was taken just now. None when the file is not that one any more.
+    pub fn read_at(&self, path: &Path, ids: Format, stamp: IndexStamp) -> Option<Arc<IndexFile>> {
+        let begun = SystemTime::now();
         if let Some((cached, index)) = self.entries.lock().unwrap().get(path)
             && *cached == stamp
             && index.ids == ids
@@ -354,6 +410,9 @@ impl IndexCache {
         // The stamp must not have moved while parsing (read_index checks the file too).
         if index_stamp(path)? != stamp {
             return None;
+        }
+        if !stamp.is_certain(begun) {
+            return Some(index);
         }
         let mut entries = self.entries.lock().unwrap();
         if entries.len() >= 4 {

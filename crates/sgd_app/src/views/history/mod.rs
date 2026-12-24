@@ -74,6 +74,8 @@ pub struct HistoryTab {
     files_focus: FocusHandle,
     /// The pager's two buttons and "Copy commit ID", each a tab stop.
     stops: [FocusHandle; 3],
+    /// The selection bar's button and its ×.
+    selection_stops: [FocusHandle; 2],
     /// The row a Shift-click extends from (the last plain or Ctrl-click).
     anchor: Option<usize>,
     /// The user changed the selection in the list: it is on screen already, so it is not scrolled to.
@@ -95,7 +97,10 @@ impl HistoryTab {
             cx.new(|cx| TextInput::new("Search commits by ID or message", cx).label("Search commits").tab_stop(true));
         let file_filter = cx.new(|cx| TextInput::new("Filter changed files", cx).label("Filter changed files"));
         let branch_picker = cx.new(|cx| {
-            Dropdown::new("branch-picker-box", "History of", cx).searchable("Find a branch").list_fits_rows()
+            Dropdown::new("branch-picker-box", "History of", cx)
+                .searchable("Find a branch")
+                .list_fits_rows()
+                .opens_on_enter()
         });
         let parent_picker = cx.new(|cx| Dropdown::new("parent-picker-box", "Compare with parent", cx));
         let commit_menu = cx.new(|cx| CommandMenu::new("Commit actions", cx));
@@ -198,6 +203,7 @@ impl HistoryTab {
             focus,
             files_focus: cx.focus_handle(),
             stops: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            selection_stops: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             anchor: None,
             suppress_scroll: false,
             last_shown,
@@ -335,7 +341,7 @@ impl Render for HistoryTab {
 
         let search = search::search_box(&self.search, history, &palette, window, cx);
         let legend = search::marks_legend(history, &palette);
-        let selection_bar = self.selection_bar(history, &palette, cx);
+        let selection_bar = self.selection_bar(history, &palette, window, cx);
 
         let commit_list = uniform_list(
             "commits",

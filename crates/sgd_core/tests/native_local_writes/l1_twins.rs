@@ -109,7 +109,7 @@ fn commit(branch: &str, parent: &str, second: Option<&str>, entries: &[Entry], o
     }
     for entry in entries {
         if let Submodule(path) = entry {
-            text.push_str(&format!("M 160000 {} {path}\n", "1".repeat(40)));
+            text.push_str(&format!("M 160000 {} {path}\n", "1".repeat(super::common::id_digits())));
         }
     }
     text.push('\n');

@@ -8,7 +8,7 @@ Every request line is appended to --log, so a spike can tell whether a client us
 With --auth basic:USER:PASSWORD or --auth negotiate every request without the right Proxy-Authorization is answered 407
 (Basic, or the Negotiate and NTLM challenges of a corporate proxy), and the log gets an `AUTH <scheme>` line for every
 request that carries one (the scheme only, never the value), so a test can tell what a client sent on its own.
-With --cert and --key it speaks TLS itself (an https proxy). With --log-heads every request head goes to `<log>.heads`, one
+With --open-list it asks only for the sign-in of a push. With --cert and --key it speaks TLS itself (an https proxy). With --log-heads every request head goes to `<log>.heads`, one
 JSON list a line: the number of the connection, then the lines as they came (with the sign-in: test values only). With
 --keep-alive a connection stays open after a forwarded request and after a 407; with --close-silently it is closed, and the
 answer does not say so. --map-port FROM:TO sends a fictional name's port
@@ -170,7 +170,8 @@ def handle_one(conn, number, data):
     if ARGS.log_heads:
         with LOCK, open(ARGS.log + ".heads", "a", encoding="utf-8") as f:
             f.write(json.dumps([str(number), *head.split("\r\n")]) + "\n")
-    if ARGS.auth and not authorised(head):
+    asks = ARGS.auth and not (ARGS.open_list and not (first.startswith("POST ") and "/git-receive-pack " in first))
+    if asks and not authorised(head):
         challenge = (
             ["Proxy-Authenticate: Basic realm=\"test\""]
             if ARGS.auth.startswith("basic:")
@@ -263,6 +264,7 @@ def main():
     p.add_argument("--cert")
     p.add_argument("--key")
     p.add_argument("--log-heads", action="store_true")
+    p.add_argument("--open-list", action="store_true")
     p.add_argument("--keep-alive", action="store_true")
     p.add_argument("--close-silently", action="store_true")
     ARGS = p.parse_args()

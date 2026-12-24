@@ -147,6 +147,21 @@ struct git_stream {
 
 	/** Free the stream. */
 	git_stream_free_cb free;
+
+	/**
+	 * Simple Git Desktop: 1 when the connection is open and nothing waits to
+	 * be read, as far as can be seen without waiting; 0 otherwise. Can be
+	 * NULL: then nobody can tell.
+	 */
+	int GIT_CALLBACK(is_quiet)(git_stream *stream);
+
+	/**
+	 * Simple Git Desktop: 1 when bytes of an answer can be read without
+	 * waiting; 0 when there are none, also when the connection has ended
+	 * or what waits is no part of an answer (a TLS session ticket). NULL
+	 * when the stream cannot tell.
+	 */
+	int GIT_CALLBACK(has_answer)(git_stream *stream);
 };
 
 typedef struct {

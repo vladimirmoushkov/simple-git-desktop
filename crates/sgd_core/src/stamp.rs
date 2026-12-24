@@ -1,14 +1,20 @@
 //! File system fingerprints of a repository: port of `GitRepositoryStamp.cs` (`StampReader`) and `FileStamps` from
-//! `NativeRepositoryPool.cs`. Sizes and write times only, no content and no Git process (about one directory listing
-//! of `refs` plus a dozen file stats).
+//! `NativeRepositoryPool.cs`. Sizes and times, and the content only of what was written just now; no Git process (about one
+//! directory listing of `refs` plus a dozen file stats).
 
 use crate::Git;
 use crate::model::{RepositoryLocation, RepositoryStamp};
 use crate::native::same_path;
+use crate::native_lfs::RACY_MARGIN;
 use crate::process::full_path;
 use crate::ref_store::files as ref_files;
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::fs::Metadata;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// 100-nanosecond ticks since the Unix epoch (C# uses ticks since 0001; only equality matters).
 fn ticks(time: std::io::Result<std::time::SystemTime>) -> i64 {
@@ -18,20 +24,169 @@ fn ticks(time: std::io::Result<std::time::SystemTime>) -> i64 {
     }
 }
 
-/// C#: `FileStamps.Of`: "length:ticks" for a file, "d:ticks" for a folder, "-" when missing, "?" when unreadable.
-/// (For a list of reference tables its content: `ref_store::files::content_stamp`.)
+/// C#: `FileStamps.Of`: "length:ticks" for a file, "d:ticks" for a folder, "-" when missing, "?" when unreadable. Here also the
+/// file's change time and number on Unix, and the content where [`YOUNG`] says so. (For a list of reference tables its content:
+/// `ref_store::files::content_stamp`.)
 pub(crate) fn file_stamp_of(path: &Path) -> String {
     if let Some(content) = ref_files::content_stamp(path) {
         return content;
     }
+    let begun = SystemTime::now();
     match std::fs::metadata(path) {
-        Ok(m) if m.is_file() => format!("{}:{}", m.len(), ticks(m.modified())),
-        Ok(m) => format!("d:{}", ticks(m.modified())),
+        Ok(metadata) => Look::at(path, &metadata, begun, &mut 1).text(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.kind() == std::io::ErrorKind::NotADirectory => {
             "-".into()
         }
         Err(_) => "?".into(),
     }
+}
+
+/// The same for the index of a checkout, whose checksum spares the reading of it.
+pub(crate) fn index_stamp_of(path: &Path) -> String {
+    match crate::index::index_stamp(path).filter(|stamp| stamp.has_checksum()) {
+        Some(stamp) => format!("{stamp:?}"),
+        None => file_stamp_of(path),
+    }
+}
+
+/// What a file or folder looked like.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Look {
+    is_folder: bool,
+    length: i64,
+    modified: i64,
+    /// On Unix the change time and the file's number. (Elsewhere the file would have to be opened for them: there a write that
+    /// sets the time back is not seen.)
+    changed: (i64, i64),
+    number: i64,
+    /// See [`YOUNG`].
+    content: Option<u64>,
+}
+
+impl Look {
+    /// `metadata` was read at `begun` or later. `reads`: how many files may still be read.
+    fn at(path: &Path, metadata: &Metadata, begun: SystemTime, reads: &mut usize) -> Look {
+        #[cfg(unix)]
+        let (changed, number) = {
+            use std::os::unix::fs::MetadataExt;
+            ((metadata.ctime(), metadata.ctime_nsec()), metadata.ino() as i64)
+        };
+        #[cfg(not(unix))]
+        let (changed, number) = ((0, 0), 0);
+        let look = Look {
+            is_folder: metadata.is_dir(),
+            length: if metadata.is_dir() { 0 } else { metadata.len() as i64 },
+            modified: ticks(metadata.modified()),
+            changed,
+            number,
+            content: None,
+        };
+        Look { content: content_when_young(path, metadata, look, begun, reads), ..look }
+    }
+
+    fn text(&self) -> String {
+        let length = if self.is_folder { "d".to_string() } else { self.length.to_string() };
+        let mut text = format!("{length}:{}:{}:{}:{}", self.modified, self.changed.0, self.changed.1, self.number);
+        if let Some(content) = self.content {
+            text += &format!(":{content:x}");
+        }
+        text
+    }
+}
+
+/// Files that were looked at right after their last write. They can be written again without another length or time (two writes
+/// within one tick of the file system's clock; a reference always has the same length), so their content is in the stamp. It
+/// stays there when the file has grown old, or the stamp would change once more without a change of the file.
+static YOUNG: Mutex<Option<HashMap<PathBuf, Read>>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
+struct Read {
+    look: Look,
+    /// None: it was not read, and is not later either (the stamp would change).
+    content: Option<u64>,
+    /// The file was old enough when the content was read.
+    is_old: bool,
+}
+
+/// A larger file is told by the rest alone. Nobody writes so much twice in a tick, and the app looks at `packed-refs`, which can
+/// have many megabytes, right after each fetch.
+const READ_LIMIT: u64 = 1024 * 1024;
+
+/// So many files of one folder tree are read. A fetch can write thousands of references, and the app looks right after it; the
+/// others are told by the rest alone (a reference is written as a new file, so on Unix its number changes too).
+const READS_IN_A_TREE: usize = 100;
+
+fn content_when_young(
+    path: &Path,
+    metadata: &Metadata,
+    look: Look,
+    begun: SystemTime,
+    reads: &mut usize,
+) -> Option<u64> {
+    let young = || YOUNG.lock().unwrap_or_else(PoisonError::into_inner);
+    let is_old = is_settled(metadata, begun);
+    let known = young().as_ref().and_then(|seen| seen.get(path).copied()).filter(|read| read.look == look);
+    match known {
+        None if is_old => return None,
+        Some(Read { content, is_old: was_old, .. }) if was_old || content.is_none() => return content,
+        _ => {}
+    }
+    // (what was read once is read again, whatever `reads` says: at most as many as before)
+    let content = if known.is_some() || *reads > 0 { content_digest(path, metadata) } else { None };
+    *reads = reads.saturating_sub(1);
+    let mut young = young();
+    let seen = young.get_or_insert_default();
+    if seen.len() >= 16 * 1024 {
+        seen.clear();
+    }
+    seen.insert(path.to_path_buf(), Read { look, content, is_old });
+    content
+}
+
+/// Whether a write after `begun` gives the file another time than it has. A time with a fraction of a second is from a clock that
+/// ticks every few milliseconds (every 16 on Windows); one of whole seconds can be from a disk that keeps no more.
+fn is_settled(metadata: &Metadata, begun: SystemTime) -> bool {
+    const FINE_TICK: Duration = Duration::from_millis(100);
+    let settled = |time: SystemTime| {
+        let is_whole = time.duration_since(UNIX_EPOCH).is_ok_and(|since| since.subsec_nanos() == 0);
+        time.checked_add(if is_whole { RACY_MARGIN } else { FINE_TICK }).is_some_and(|settled| settled <= begun)
+    };
+    #[cfg(unix)]
+    let changed = {
+        use std::os::unix::fs::MetadataExt;
+        let time = Duration::new(metadata.ctime().max(0) as u64, metadata.ctime_nsec() as u32);
+        UNIX_EPOCH.checked_add(time)
+    };
+    #[cfg(not(unix))]
+    let changed: Option<SystemTime> = None;
+    metadata.modified().is_ok_and(settled) && changed.is_none_or(settled)
+}
+
+/// Of a file its bytes, of a folder the names in it.
+fn content_digest(path: &Path, metadata: &Metadata) -> Option<u64> {
+    let mut digest = DefaultHasher::new();
+    if metadata.is_dir() {
+        let mut names: Vec<_> = std::fs::read_dir(path).ok()?.flatten().map(|entry| entry.file_name()).collect();
+        names.sort();
+        names.hash(&mut digest);
+    } else if metadata.is_file() && metadata.len() <= READ_LIMIT {
+        std::fs::read(path).ok()?.hash(&mut digest);
+    } else {
+        return None;
+    }
+    Some(digest.finish())
+}
+
+/// For the caches outside this crate: a text that is another one when the file at `path` was written. None when there is none.
+#[doc(hidden)]
+pub fn file_state(path: &Path) -> Option<String> {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()).then(|| file_stamp_of(path))
+}
+
+/// The same for the index of a checkout.
+#[doc(hidden)]
+pub fn index_state(path: &Path) -> Option<String> {
+    path.is_file().then(|| index_stamp_of(path))
 }
 
 /// 64-bit FNV-1a over UTF-16 code units and numbers (C#: `StampReader.Fnv`).
@@ -54,9 +209,12 @@ impl Fnv {
         self
     }
 
-    fn add_number(&mut self, number: i64) -> &mut Fnv {
-        for shift in (0..64).step_by(16) {
-            self.mix((number >> shift) as u16);
+    fn add_look(&mut self, look: &Look) -> &mut Fnv {
+        let content = look.content.map_or(0, |content| content as i64);
+        for number in [look.length, look.modified, look.changed.0, look.changed.1, look.number, content] {
+            for shift in (0..64).step_by(16) {
+                self.mix((number >> shift) as u16);
+            }
         }
         self
     }
@@ -128,7 +286,7 @@ pub(crate) fn read_stamp(location: &RepositoryLocation, shared_config_files: &[P
     let mut head = Fnv::new();
     add_head(&mut head, git);
     let mut index = Fnv::new();
-    index.add(&file_stamp_of(&git.join("index")));
+    index.add(&index_stamp_of(&git.join("index")));
     RepositoryStamp {
         head: head.value(),
         index: index.value(),
@@ -150,24 +308,31 @@ fn add_tree(hash: &mut Fnv, root: &Path) {
         hash.add("-");
         return;
     }
-    let mut entries: Vec<(String, i64, i64)> = Vec::new();
-    collect_files(root, root, &mut entries);
+    let mut entries: Vec<(String, Look)> = Vec::new();
+    let mut reads = READS_IN_A_TREE;
+    collect_files(root, root, SystemTime::now(), &mut reads, &mut entries);
     entries.sort_by(|left, right| left.0.cmp(&right.0));
-    for (name, length, time) in entries {
-        hash.add(&name).add_number(length).add_number(time);
+    for (name, look) in entries {
+        hash.add(&name).add_look(&look);
     }
 }
 
-fn collect_files(root: &Path, directory: &Path, entries: &mut Vec<(String, i64, i64)>) {
+fn collect_files(
+    root: &Path,
+    directory: &Path,
+    begun: SystemTime,
+    reads: &mut usize,
+    entries: &mut Vec<(String, Look)>,
+) {
     let Ok(read) = std::fs::read_dir(directory) else { return };
     for entry in read.flatten() {
         let path = entry.path();
         let Ok(metadata) = std::fs::metadata(&path) else { continue };
         if metadata.is_dir() {
-            collect_files(root, &path, entries);
+            collect_files(root, &path, begun, reads, entries);
         } else {
             let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
-            entries.push((relative, metadata.len() as i64, ticks(metadata.modified())));
+            entries.push((relative, Look::at(&path, &metadata, begun, reads)));
         }
     }
 }
@@ -253,5 +418,84 @@ mod tests {
         assert_eq!(include_value(r#""dir\\a.cfg""#).as_deref(), Some(r"dir\a.cfg"));
         assert_eq!(include_value(r#""unfinished"#), None);
         assert_eq!(include_value(r#""escaped end\""#), None);
+    }
+
+    /// Two writes of one length within a tick of the clock, as they come and with the time set back.
+    #[test]
+    fn every_write_gives_another_stamp_and_age_gives_none() {
+        let folder = std::env::temp_dir().join(format!("sgd-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("ref");
+        let mut before = String::new();
+        for round in 0..400 {
+            std::fs::write(&file, format!("{round:04}")).unwrap();
+            let stamp = file_stamp_of(&file);
+            assert_ne!(stamp, before, "round {round}");
+            assert_eq!(stamp, file_stamp_of(&file), "round {round}: nothing was written");
+            before = stamp;
+        }
+        let old = SystemTime::now() - std::time::Duration::from_secs(5000);
+        let set = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(old).unwrap();
+            file_stamp_of(&file)
+        };
+        #[cfg(unix)]
+        assert_ne!(set("one"), set("two"));
+        let young = set("two");
+        std::thread::sleep(RACY_MARGIN + std::time::Duration::from_millis(100));
+        assert_eq!(file_stamp_of(&file), young, "it has only grown old");
+        assert_eq!(file_stamp_of(&file), young);
+        // a folder: another name in it
+        let mut before = file_stamp_of(&folder);
+        for round in 0..100 {
+            std::fs::rename(
+                folder.join(if round == 0 { "ref".into() } else { format!("{}", round - 1) }),
+                folder.join(format!("{round}")),
+            )
+            .unwrap();
+            let stamp = file_stamp_of(&folder);
+            assert_ne!(stamp, before, "round {round}");
+            before = stamp;
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// More young references than are read: each write through a lock file still gives another stamp, and age gives none.
+    #[test]
+    fn a_tree_with_many_young_references_tells_every_write_too() {
+        let folder = std::env::temp_dir().join(format!("sgd-stamp-tree-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let write = |name: usize, text: &str| {
+            let lock = folder.join(format!("{name:04}.lock"));
+            std::fs::write(&lock, text).unwrap();
+            std::fs::rename(&lock, folder.join(format!("{name:04}"))).unwrap();
+        };
+        let stamp = || {
+            let mut hash = Fnv::new();
+            add_tree(&mut hash, &folder);
+            hash.value()
+        };
+        let many = READS_IN_A_TREE * 3;
+        (0..many).for_each(|name| write(name, "0000"));
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut before = stamp();
+        #[cfg(unix)]
+        for round in 1..=many {
+            write(round % many, &format!("{round:04}"));
+            let now = stamp();
+            assert_ne!(now, before, "round {round}");
+            before = now;
+        }
+        for _ in 0..8 {
+            assert_eq!(stamp(), before, "nothing was written");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        // one of whole seconds stays young longer
+        std::thread::sleep(RACY_MARGIN);
+        assert_eq!(stamp(), before, "they have only grown old");
+        write(7, "last");
+        assert_ne!(stamp(), before);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

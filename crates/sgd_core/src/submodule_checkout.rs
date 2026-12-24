@@ -34,13 +34,13 @@ const GITLINK: u32 = 0o160000;
 
 /// `git checkout -q <commit>` words its refusals as a branch switch does.
 const CHECKOUT: Wording = Wording { during: "the submodule was being updated", ..Wording::SWITCH };
-const HOOKS: [&str; 3] = ["reference-transaction", "post-checkout", "post-index-change"];
+pub(crate) const HOOKS: [&str; 3] = ["reference-transaction", "post-checkout", "post-index-change"];
 
-/// What was written, for the undo of a call that fails later: the files and the folders above them (relative to the
-/// working folder, `/`).
+/// What was written, for the undo of a call that fails later.
 #[derive(Default)]
 pub(crate) struct Written {
-    pub files: Vec<PathBuf>,
+    /// The files, and the folders above them.
+    pub made: worktree_writer::MadeList,
     /// The empty folders of the submodules inside the new one (a gitlink is a folder, never a file).
     pub folders: Vec<PathBuf>,
     /// The files are there and the index has them: a later failure (HEAD, a hook) takes nothing back.
@@ -48,18 +48,10 @@ pub(crate) struct Written {
 }
 
 impl Written {
-    /// The paths `changes` creates in `workdir`.
+    /// The submodules that `changes` creates in `workdir`.
     fn record(&mut self, workdir: &Path, changes: &[Change]) {
-        for change in changes {
-            if let Some((_, mode)) = change.new {
-                let path = workdir.join(&change.path);
-                if mode == GITLINK {
-                    self.folders.push(path);
-                } else {
-                    self.files.push(path);
-                }
-            }
-        }
+        let submodules = changes.iter().filter(|change| change.new.is_some_and(|(_, mode)| mode == GITLINK));
+        self.folders.extend(submodules.map(|change| workdir.join(&change.path)));
     }
 }
 
@@ -88,8 +80,8 @@ fn changes_between(repo: &Repository, from: Option<Oid>, to: Oid) -> Result<Vec<
 }
 
 /// The files of the commit HEAD names, into the working folder of `location` that is empty, whose repository has no
-/// index: Git's initial checkout. `written` receives every path the move can create once the proof has passed and before the first is
-/// written (a refusal before that records nothing), so that the caller can take them back if a later step fails.
+/// index: Git's initial checkout. `written` receives what the move creates (nothing when the proof refuses it), so that
+/// the caller can take it back if a later step fails.
 pub(crate) fn write_new_files(
     git: &Git,
     location: &RepositoryLocation,
@@ -116,7 +108,7 @@ pub(crate) fn write_new_files(
     // took back files the engine had not written (G3 H2).
     written.record(&workdir, &changes);
     let git_dir = repo.path().to_path_buf();
-    let applied = worktree_writer::apply(token, &mut txn.index).map_err(|stopped| {
+    let applied = worktree_writer::apply_recording(token, &mut txn.index, &written.made).map_err(|stopped| {
         if stopped.changed {
             native_write::partial_error(
                 OP,
@@ -126,7 +118,7 @@ pub(crate) fn write_new_files(
                 ),
             )
         } else {
-            git_error(format!("fatal: {}; nothing was changed", stopped.cause), 128)
+            git_error(format!("fatal: {}; no file was changed", stopped.cause), 128)
         }
     })?;
     txn.commit_if_changed().map_err(|error| {
@@ -147,7 +139,7 @@ pub(crate) fn write_new_files(
 ///
 /// With `emptied`, it is `git checkout -q -f <target>` in a folder that was emptied and connected again to the repository
 /// it had (`git submodule deinit` keeps that, with its index, in which the caller found nothing staged): every file is
-/// written, also when HEAD is at `target` already. `emptied` receives what the move can create, as in [`write_new_files`].
+/// written, also when HEAD is at `target` already. `emptied` receives what the move creates, as in [`write_new_files`].
 pub(crate) fn check_out_detached(
     git: &Git,
     location: &RepositoryLocation,
@@ -159,6 +151,7 @@ pub(crate) fn check_out_detached(
     let repo = native_write::open_for_write(git, location, OP)?;
     guards::refuse_sparse_checkout(&repo, OP)?;
     refuse_state(&repo)?;
+    native_write::interrupted_merge::before_write(&repo, OP)?;
     let head = HeadState::read(&repo)?;
     let from = head.commit();
     if from == Some(target) && emptied.is_none() {
@@ -256,13 +249,17 @@ pub(crate) fn check_out_detached(
             let text = format!("fatal: the index could not be compared with the files ({cause}); nothing was changed");
             return Err(stop(&mut hooks, git_error(text, 128)));
         }
-        let applied = match worktree_writer::apply(token, &mut txn.index) {
+        let applied = match &emptied {
+            Some(written) => worktree_writer::apply_recording(token, &mut txn.index, &written.made),
+            None => worktree_writer::apply(token, &mut txn.index),
+        };
+        let applied = match applied {
             Ok(applied) => applied,
             Err(stopped) => {
                 let error = if stopped.changed {
                     halfway(stopped.cause)
                 } else {
-                    git_error(format!("fatal: {}; nothing was changed", stopped.cause), 128)
+                    git_error(format!("fatal: {}; no file was changed", stopped.cause), 128)
                 };
                 return Err(stop(&mut hooks, error));
             }

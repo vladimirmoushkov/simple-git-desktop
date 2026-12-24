@@ -1,0 +1,715 @@
+//! The status by our own walk (`native::walk_for_all`) beside libgit2's scan of the whole folder, which it replaced: the same
+//! answer to the byte, on random checkouts. And beside Git's status. (`tests/native_status_random.rs`
+//! compares the status after each of many steps with Git's.)
+//!
+//! `SGD_SEEDS=2000` runs that many checkouts (from `SGD_FIRST_SEED`, else 0), `SGD_SEED=17` only that one and prints both answers.
+
+use crate::index_tests::common::{self, Sandbox, run, run_input};
+use crate::native::{FULL_SCAN_ONLY, FULL_SCANS, read_status_stoppable};
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((mixed ^ (mixed >> 31)) % limit as u64) as usize
+    }
+    fn one_in(&mut self, n: usize) -> bool {
+        self.below(n) == 0
+    }
+    fn pick<'a>(&mut self, from: &'a [String]) -> &'a str {
+        &from[self.below(from.len())]
+    }
+}
+
+const FOLDERS: [&str; 9] = ["", "a/", "a/b/", "a/b/c/", "ign/", "ign/in/", "lib/", "größe/", "x y/"];
+
+/// Answers of one checkout: libgit2's scan and the walk, or why there is none. One difference is left out: a file whose
+/// attributes cannot be read is named as unread by the scan, and with another executable bit or type it is changed to the walk,
+/// as it is to Git.
+fn both(repo: &Path) -> (String, String, usize) {
+    let git = common::native([]);
+    let location = git.open(repo).unwrap();
+    let read = |old: bool| {
+        FULL_SCAN_ONLY.set(old);
+        let answer = read_status_stoppable(&git, &location, &|| false);
+        FULL_SCAN_ONLY.set(false);
+        answer.map_err(|decline| format!("refused: {decline}"))
+    };
+    let mut old = read(true);
+    let before = FULL_SCANS.get();
+    let mut new = read(false);
+    let scans = FULL_SCANS.get() - before;
+    if let (Ok(old), Ok(new)) = (&mut old, &mut new) {
+        old.unread.retain(|unread| {
+            let path = &unread.path;
+            let row =
+                new.changes.iter().position(|change| change.path == *path && matches!(change.worktree_code, 'M' | 'T'));
+            let Some(row) = row.filter(|_| !new.unread.iter().any(|unread| unread.path == *path)) else { return true };
+            let git = run(repo, &["diff-files", "--", path]);
+            // (":100644 100755 ...")
+            let mut modes = git.trim_start_matches(':').split(' ');
+            let other = modes.next() != modes.next();
+            if other {
+                new.changes.remove(row);
+            }
+            !other
+        });
+    }
+    let shown = |answer| match answer {
+        Ok(status) => format!("{status:#?}"),
+        Err(reason) => reason,
+    };
+    (shown(old), shown(new), scans)
+}
+
+/// Makes the checkout of this seed and returns what was done to it.
+fn make(sandbox: &Sandbox, repo: &Path, random: &mut Random) -> Vec<String> {
+    let mut done = Vec::new();
+    for (key, value, share) in [
+        ("core.trustctime", "false", 5),
+        ("core.checkstat", "minimal", 5),
+        ("core.filemode", "false", 5),
+        ("core.ignorecase", "true", 5),
+        ("core.symlinks", "false", 8),
+        ("core.autocrlf", "input", 6),
+        ("status.renames", "false", 6),
+        ("core.untrackedcache", "true", 8),
+    ] {
+        if random.one_in(share) {
+            run(repo, &["config", key, value]);
+            done.push(format!("{key}={value}"));
+        }
+    }
+    let mut files: Vec<String> = Vec::new();
+    for n in 0..5 + random.below(30) {
+        let path =
+            format!("{}f{n}{}", FOLDERS[random.below(FOLDERS.len())], [".txt", ".log", ".bin", ""][random.below(4)]);
+        sandbox.write(repo, &path, &format!("{n}\n").repeat(random.below(5)));
+        files.push(path);
+    }
+    if random.one_in(2) {
+        sandbox.write(repo, ".gitignore", "*.log\nign/\n!keep.log\n");
+        files.push(".gitignore".into());
+    }
+    if random.one_in(3) {
+        sandbox.write(repo, ".gitattributes", "*.txt text\n*.bin -text\n");
+        files.push(".gitattributes".into());
+    }
+    #[cfg(unix)]
+    if random.one_in(2) {
+        std::fs::create_dir_all(repo.join("a")).unwrap();
+        std::os::unix::fs::symlink("f0", repo.join("a/link")).unwrap();
+        files.push("a/link".into());
+    }
+    run(repo, &["add", "-A", "-f"]);
+    run(repo, &["commit", "--quiet", "-m", "one"]);
+    if random.one_in(4) {
+        let inner = repo.join("sub");
+        std::fs::create_dir_all(&inner).unwrap();
+        run(&inner, &["init", "--quiet", "--initial-branch=main"]);
+        sandbox.write(&inner, "in.txt", "in\n");
+        sandbox.commit(&inner, "inner");
+        run(repo, &["add", "sub"]);
+        run(repo, &["commit", "--quiet", "-m", "sub"]);
+        done.push("submodule".into());
+        match random.below(4) {
+            0 => drop(sandbox.write(&inner, "in.txt", "IN\n")),
+            1 => drop(sandbox.commit(&inner, "moved on")),
+            2 => std::fs::remove_dir_all(&inner).unwrap(),
+            _ => {}
+        }
+    }
+    if random.one_in(8) {
+        run(repo, &["sparse-checkout", "set", "--no-cone", "/*", "!/lib/", "!/a/b/"]);
+        done.push("sparse".into());
+    }
+    // the index a while ago (nothing is racy), or as the machine left it
+    let settled = random.one_in(2);
+    if settled {
+        let whole = random.one_in(2);
+        let past = SystemTime::now() - Duration::from_secs(5000);
+        let past = if whole {
+            let since = past.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+            SystemTime::UNIX_EPOCH + Duration::from_secs(since)
+        } else {
+            past
+        };
+        for path in &files {
+            let file = repo.join(path);
+            if file.symlink_metadata().is_ok_and(|found| found.is_file()) {
+                std::fs::File::options().write(true).open(file).unwrap().set_modified(past).unwrap();
+            }
+        }
+        let _ = common::command().current_dir(repo).args(["update-index", "-q", "--refresh"]).output().unwrap();
+        done.push(format!("settled, whole seconds {whole}"));
+    }
+    for _ in 0..random.below(9) {
+        let path = random.pick(&files).to_string();
+        let file = repo.join(&path);
+        let there = file.symlink_metadata().ok();
+        let is_file = there.as_ref().is_some_and(|found| found.is_file());
+        let what = random.below(25);
+        match what {
+            0 if is_file => {
+                // the same size, and mostly the same second
+                let old = std::fs::read(&file).unwrap();
+                let time = there.unwrap().modified().unwrap();
+                std::fs::write(&file, vec![b'x'; old.len()]).unwrap();
+                let shift = Duration::from_nanos([0, 1, 1_000_000_000][random.below(3)]);
+                std::fs::File::options().write(true).open(&file).unwrap().set_modified(time + shift).unwrap();
+            }
+            1 if is_file => std::fs::write(&file, "another size, longer than all\n").unwrap(),
+            2 if is_file => {
+                // touched
+                std::fs::File::options().write(true).open(&file).unwrap().set_modified(SystemTime::now()).unwrap();
+            }
+            3 | 4 => drop(std::fs::remove_file(&file)),
+            5 => drop(std::fs::remove_dir_all(repo.join("a/b"))),
+            6 if is_file => {
+                std::fs::remove_file(&file).unwrap();
+                std::fs::create_dir(&file).unwrap();
+                if random.one_in(2) {
+                    std::fs::write(file.join("inside.txt"), "in\n").unwrap();
+                }
+            }
+            #[cfg(unix)]
+            7 if is_file => {
+                std::fs::remove_file(&file).unwrap();
+                std::os::unix::fs::symlink(["f1", "/", "nowhere"][random.below(3)], &file).unwrap();
+            }
+            #[cfg(unix)]
+            // (Git itself waits without end when a rule file is a FIFO)
+            8 if is_file && !path.starts_with(".git") => {
+                std::fs::remove_file(&file).unwrap();
+                assert!(std::process::Command::new("mkfifo").arg(&file).status().unwrap().success());
+            }
+            #[cfg(unix)]
+            9 if is_file => {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(
+                    &file,
+                    std::fs::Permissions::from_mode([0o755, 0o644, 0o654][random.below(3)]),
+                )
+                .unwrap();
+            }
+            #[cfg(unix)]
+            10 if repo.join("a").symlink_metadata().is_ok_and(|found| found.is_dir()) => {
+                // a folder replaced by a link to where it went, or by a file
+                std::fs::rename(repo.join("a"), repo.join("moved")).unwrap();
+                match random.one_in(2) {
+                    true => std::os::unix::fs::symlink("moved", repo.join("a")).unwrap(),
+                    false => std::fs::write(repo.join("a"), "a file now\n").unwrap(),
+                }
+            }
+            // (`a` can be a file or a link by now)
+            11 if repo.join("a").symlink_metadata().is_ok_and(|found| found.is_dir()) => {
+                drop(sandbox.write(repo, &format!("{}new{}", FOLDERS[random.below(9)], random.below(9)), "new\n"))
+            }
+            12 => {
+                sandbox.write(repo, &format!("staged{}.txt", random.below(9)), "staged\n");
+                let _ = common::command().current_dir(repo).args(["add", "."]).output().unwrap();
+            }
+            13 => {
+                let _ = common::command().current_dir(repo).args(["rm", "-q", "--cached", "--", &path]).output();
+            }
+            14..=16 => {
+                let flag = ["--assume-unchanged", "--skip-worktree", "--chmod=+x"][what - 14];
+                let _ = common::command().current_dir(repo).args(["update-index", flag, "--", &path]).output();
+            }
+            17 => {
+                sandbox.write(repo, "intent.txt", "intent\n");
+                let _ = common::command().current_dir(repo).args(["add", "-N", "intent.txt"]).output();
+            }
+            18 => {
+                // unmerged, with some of the stages
+                let id = run_input(repo, "stage\n", &["hash-object", "-w", "--stdin"]);
+                let mut lines = format!("0 {} 0\t{path}\n", "0".repeat(id.trim().len()));
+                for stage in 1..=3 {
+                    if !random.one_in(3) {
+                        lines += &format!("100644 {} {stage}\t{path}\n", id.trim());
+                    }
+                }
+                run_input(repo, &lines, &["update-index", "--index-info"]);
+            }
+            19 => {
+                let nested = repo.join(["a/nested", "nested", "lib"][random.below(3)]);
+                if std::fs::create_dir_all(&nested).is_ok() && !nested.join(".git").exists() {
+                    run(&nested, &["init", "--quiet"]);
+                }
+            }
+            20 if is_file => {
+                // another spelling of the name
+                let name = file.file_name().unwrap().to_str().unwrap().to_uppercase();
+                std::fs::rename(&file, file.with_file_name(name)).unwrap();
+            }
+            21 => {
+                let _ = common::command().current_dir(repo).args(["update-index", "--force-untracked-cache"]).output();
+            }
+            22 if is_file => {
+                let to = format!("{}renamed{}", FOLDERS[random.below(9)], random.below(9));
+                std::fs::create_dir_all(repo.join(&to).parent().unwrap()).ok();
+                let _ = common::command().current_dir(repo).args(["mv", "-k", "--", &path, &to]).output();
+            }
+            23 if is_file => {
+                // a second tracked name that differs only in capitals
+                let name = file.file_name().unwrap().to_str().unwrap().to_uppercase();
+                let other = file.with_file_name(name);
+                if std::fs::write(&other, "other\n").is_ok() {
+                    let add = ["-c", "core.ignorecase=false", "add", "-f", "--"];
+                    let _ = common::command().current_dir(repo).args(add).arg(&other).output();
+                }
+            }
+            _ => drop(std::fs::remove_dir_all(repo.join("lib"))),
+        }
+        done.push(format!("{what} {path}"));
+    }
+    if random.one_in(3) {
+        // the index as old as a file: Git reads the file again
+        let index = repo.join(".git/index");
+        let time = files.iter().filter_map(|path| repo.join(path).symlink_metadata().ok()?.modified().ok()).max();
+        if let Some(time) = time {
+            std::fs::File::options().write(true).open(index).unwrap().set_modified(time).unwrap();
+            done.push("racy".into());
+        }
+    }
+    #[cfg(unix)]
+    if random.one_in(12) && repo.join("lib").symlink_metadata().is_ok_and(|found| found.is_dir()) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(repo.join("lib"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        done.push("lib cannot be read".into());
+    }
+    done
+}
+
+#[test]
+fn the_walk_and_libgit2s_scan_give_the_same_status() {
+    crate::network_stage::in_own_process("native_walk_tests::the_walk_and_libgit2s_scan_give_the_same_status", || {
+        let number = |name: &str| std::env::var(name).ok().and_then(|text| text.parse::<u64>().ok());
+        let one = number("SGD_SEED");
+        let first = number("SGD_FIRST_SEED").unwrap_or(0);
+        let seeds = one.map_or_else(|| first..first + number("SGD_SEEDS").unwrap_or(120), |seed| seed..seed + 1);
+        let count = seeds.end - seeds.start;
+        let (mut wrong, mut full, mut refused, mut rows) = (Vec::new(), 0, 0, 0);
+        for seed in seeds {
+            let sandbox = Sandbox::new("walk_status");
+            let repo = sandbox.init("repo");
+            let done = make(&sandbox, &repo, &mut Random(seed));
+            let (old, new, scans) = both(&repo);
+            full += scans;
+            refused += usize::from(old.starts_with("refused"));
+            rows += old.matches("Change {").count();
+            if one.is_some() {
+                println!("{done:#?}\nold {old}\nnew {new}\n{}", run(&repo, &["status", "--porcelain=v2"]));
+            }
+            #[cfg(unix)]
+            if repo.join("lib").symlink_metadata().is_ok_and(|found| found.is_dir()) {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(repo.join("lib"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            if old != new {
+                println!("DIFFERENT|{seed}|{done:?}\n{}", difference(&old, &new));
+                wrong.push(format!("seed {seed}: {done:?}\n{}", difference(&old, &new)));
+            }
+        }
+        println!("EVIDENCE|{count} checkouts, {rows} rows, {full} scanned by libgit2 after all, {refused} refused");
+        assert!(wrong.is_empty(), "{} of {count}:\n{}", wrong.len(), wrong[..wrong.len().min(8)].join("\n"));
+        assert!(one.is_some() || (rows as u64 > count && (full as u64) < count / 2), "the walk is hardly used");
+    });
+}
+
+/// A folder of its own in the checkout, before `make`: files that are converted, and in some checkouts more files than
+/// libgit2 is asked about one by one.
+fn make_before(sandbox: &Sandbox, repo: &Path, random: &mut Random) -> usize {
+    sandbox.write(repo, "more/.gitattributes", "*.id ident\n*.crlf text eol=crlf\n*.lf text eol=lf\n");
+    for n in 0..6 {
+        sandbox.write(repo, &format!("more/{n}.id"), &format!("$Id$\n{n}\n"));
+        sandbox.write(repo, &format!("more/{n}.crlf"), &format!("one\r\n{n}\r\n"));
+        sandbox.write(repo, &format!("more/{n}.lf"), &format!("one\n{n}\n"));
+    }
+    let many = if random.one_in(12) { 1100 } else { 0 };
+    for n in 0..many {
+        sandbox.write(repo, &format!("many/{}/f{n}", n % 7), &format!("{n}\n"));
+    }
+    many
+}
+
+/// Changes to these files after `make`, and the settings about submodules.
+fn make_after(repo: &Path, random: &mut Random, many: usize) -> Vec<String> {
+    let mut done = Vec::new();
+    for _ in 0..random.below(4) {
+        let n = random.below(6);
+        let (name, texts) = match random.below(3) {
+            0 => ("id", [format!("$Id: other $\n{n}\n"), format!("$Id$\n{n}\n"), "$Id$\nnew\n".to_string()]),
+            1 => ("crlf", [format!("one\n{n}\n"), format!("one\r\n{n}\n"), "one\r\nnew\r\n".to_string()]),
+            _ => ("lf", [format!("one\r\n{n}\r\n"), format!("one\n{n}\n"), "one\nnew\n".to_string()]),
+        };
+        let text = &texts[random.below(3)];
+        let file = repo.join(format!("more/{n}.{name}"));
+        if file.is_file() {
+            std::fs::write(&file, text).unwrap();
+            done.push(format!("more/{n}.{name} is {text:?}"));
+        }
+    }
+    let file = |n: usize| repo.join(format!("many/{}/f{n}", n % 7));
+    if many > 0 {
+        let what = random.below(8);
+        done.push(format!("{many} files: {what}"));
+        let git = |args: &[&str]| drop(common::command().current_dir(repo).args(args).output().unwrap());
+        for n in 0..many {
+            match what {
+                0 => std::fs::remove_file(file(n)).unwrap(),
+                1 | 2 | 5 => std::fs::write(file(n), format!("changed {n}\n")).unwrap(),
+                #[cfg(unix)]
+                7 => {
+                    std::fs::remove_file(file(n)).unwrap();
+                    std::os::unix::fs::symlink("nowhere", file(n)).unwrap();
+                }
+                #[cfg(unix)]
+                3 | 4 => {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(file(n), std::fs::Permissions::from_mode(0o755)).unwrap();
+                    if what == 4 && n % 2 == 0 {
+                        std::fs::write(file(n), format!("changed {n}\n")).unwrap();
+                    }
+                }
+                _ => {}
+            }
+        }
+        match what {
+            2 | 5 => git(&["add", "many"]),
+            6 => git(&["mv", "-k", "many", "moved_many"]),
+            _ => {}
+        }
+        if what == 5 {
+            // staged, and then something else in the folder
+            for n in (0..many).step_by(3) {
+                std::fs::remove_file(file(n)).unwrap();
+                std::fs::write(file(n + 1), "changed again\n").unwrap();
+            }
+        }
+    }
+    if random.one_in(4) {
+        let value = ["all", "dirty", "untracked", "none"][random.below(4)];
+        let key = ["submodule.sub.ignore", "diff.ignoreSubmodules"][random.below(2)];
+        run(repo, &["config", key, value]);
+        done.push(format!("{key}={value}"));
+    }
+    done
+}
+
+/// The rows by their path. A path that is named as unread has none in either answer; the reasons are ours alone.
+fn rows_beside(
+    status: &crate::RepositoryStatus,
+    unread: &BTreeSet<&str>,
+    other: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let is_unread = |path: &str| {
+        unread.contains(path) || unread.contains(path.trim_end_matches('/')) || other.contains(&path.to_lowercase())
+    };
+    let changes = status.changes.iter();
+    changes
+        .filter(|change| !is_unread(&change.path) && !change.old_path.as_deref().is_some_and(is_unread))
+        .map(|change| format!("{change:?}"))
+        .collect()
+}
+
+/// The same checkouts as above and more, against Git itself. Not compared is a file that was written again in the second it was
+/// staged in, to the same size and with its old time (Git compares whole seconds and misses it). And a deleted file with the
+/// content that an unmerged one has now, or nearly: Git pairs the two as a rename and then does not say that the file is deleted
+/// (it has no row, or only the staged half of one). To us it is deleted, as it is to `git status --no-renames`.
+#[test]
+fn the_walk_and_git_give_the_same_status() {
+    crate::network_stage::in_own_process("native_walk_tests::the_walk_and_git_give_the_same_status", || {
+        let number = |name: &str| std::env::var(name).ok().and_then(|text| text.parse::<u64>().ok());
+        let one = number("SGD_SEED");
+        let first = number("SGD_FIRST_SEED").unwrap_or(0);
+        let seeds = one.map_or_else(|| first..first + number("SGD_SEEDS").unwrap_or(120), |seed| seed..seed + 1);
+        let count = seeds.end - seeds.start;
+        let (mut wrong, mut full, mut refused, mut seen, mut left_out) = (Vec::new(), 0, 0, 0, 0);
+        for seed in seeds {
+            let sandbox = Sandbox::new("walk_status_git");
+            let repo = sandbox.init("repo");
+            let mut random = Random(seed ^ 0x6769_7400);
+            let many = make_before(&sandbox, &repo, &mut random);
+            let mut done = make(&sandbox, &repo, &mut random);
+            done.extend(make_after(&repo, &mut random, many));
+            let ours = common::native([]);
+            let location = ours.open(&repo).unwrap();
+            let before = FULL_SCANS.get();
+            let ours = read_status_stoppable(&ours, &location, &|| false);
+            full += FULL_SCANS.get() - before;
+            // (Git last: it may write the index anew)
+            let oracle = common::git();
+            let theirs = oracle.status_command(&oracle.open(&repo).unwrap());
+            #[cfg(unix)]
+            if repo.join("lib").symlink_metadata().is_ok_and(|found| found.is_dir()) {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(repo.join("lib"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let (ours, theirs) = match (ours, theirs) {
+                (Ok(ours), Ok(theirs)) => (ours, theirs),
+                (Err(_), _) => {
+                    refused += 1;
+                    continue;
+                }
+                (Ok(_), Err(error)) => panic!("seed {seed}: {done:?}: Git has no answer: {error:#}"),
+            };
+            let unread: BTreeSet<&str> = ours.unread.iter().map(|unread| unread.path.as_str()).collect();
+            left_out += unread.len();
+            let mut other: BTreeSet<String> = BTreeSet::new();
+            // (a staged deletion that Git pairs with a file we name as unread)
+            other.extend(
+                theirs
+                    .changes
+                    .iter()
+                    .filter(|change| unread.contains(change.path.as_str()))
+                    .filter_map(|change| Some(change.old_path.as_ref()?.to_lowercase())),
+            );
+            let (mut mine, mut gits) = (rows_beside(&ours, &unread, &other), rows_beside(&theirs, &unread, &other));
+            seen += gits.len();
+            // `make` writes "0 <path>" for such a file
+            let same_second: BTreeSet<&str> = done.iter().filter_map(|step| step.strip_prefix("0 ")).collect();
+            for change in &ours.changes {
+                let row = format!("{change:?}");
+                if same_second.contains(change.path.as_str()) && change.worktree_code == 'M' && !gits.contains(&row) {
+                    mine.remove(&row);
+                }
+            }
+            if theirs.changes.iter().any(|change| change.is_unmerged) {
+                // the deleted files that Git pairs with an unmerged one: "U<likeness>" and the deleted file's path
+                let pairs = run(&repo, &["diff-files", "--name-status", "-M", "-z"]);
+                let pairs: Vec<&str> = pairs.split('\0').collect();
+                let is_paired = |path: &str| {
+                    let likeness = |status: &str| status.strip_prefix('U').is_some_and(|rest| !rest.is_empty());
+                    pairs.as_chunks::<2>().0.iter().any(|[status, of]| likeness(status) && *of == path)
+                };
+                let apart = run(&repo, &["status", "--no-renames", "--porcelain=v2", "--untracked-files=all", "-z"]);
+                let is_deleted = |staged: char, path: &str| {
+                    let (start, end) = (format!("1 {staged}D "), format!(" {path}"));
+                    apart.split('\0').any(|row| row.starts_with(&start) && row.ends_with(&end))
+                };
+                for change in ours.changes.iter().filter(|change| change.worktree_code == 'D') {
+                    let row = format!("{change:?}");
+                    if gits.contains(&row) || !is_paired(&change.path) || !is_deleted(change.index_code, &change.path) {
+                        continue;
+                    }
+                    // what is staged about the file has to be in Git's answer all the same
+                    let staged = format!("{:?}", crate::Change { worktree_code: '.', ..change.clone() });
+                    if change.index_code == '.' || gits.remove(&staged) {
+                        mine.remove(&row);
+                    }
+                }
+            }
+            if one.is_some() {
+                println!("{done:#?}\nours {ours:#?}\nGit {theirs:#?}");
+            }
+            if mine != gits {
+                let only = |one: &BTreeSet<String>, other: &BTreeSet<String>| {
+                    one.difference(other).take(3).cloned().collect::<Vec<_>>().join("\n    ")
+                };
+                wrong.push(format!(
+                    "seed {seed}: {done:?}\n  only ours:\n    {}\n  only Git's:\n    {}",
+                    only(&mine, &gits),
+                    only(&gits, &mine)
+                ));
+            }
+        }
+        println!(
+            "EVIDENCE|{count} checkouts, {seen} rows of Git, {full} scanned by libgit2 after all, {refused} refused, \
+             {left_out} files named as unread"
+        );
+        assert!(wrong.is_empty(), "{} of {count}:\n{}", wrong.len(), wrong[..wrong.len().min(60)].join("\n"));
+        assert!(one.is_some() || (seen as u64 > count && refused as u64 * 4 < count), "too little was compared");
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_device_and_a_pipe_are_told_from_files() {
+    let is_special =
+        |path: &Path| crate::native_ignore::is_special(&std::fs::symlink_metadata(path).unwrap().file_type());
+    let folder = std::env::temp_dir().join(format!("sgd-special-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("file"), "").unwrap();
+    std::os::unix::fs::symlink("/dev/null", folder.join("link")).unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(folder.join("s")).unwrap();
+    assert!(is_special(Path::new("/dev/null")) && is_special(&folder.join("s")));
+    assert!(![folder.clone(), folder.join("file"), folder.join("link")].iter().any(|path| is_special(path)));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The lines only one of the two has.
+fn difference(old: &str, new: &str) -> String {
+    let (left, right): (BTreeSet<&str>, BTreeSet<&str>) = (old.lines().collect(), new.lines().collect());
+    let only = |one: &BTreeSet<&str>, other: &BTreeSet<&str>| {
+        one.difference(other).map(|line| line.trim()).take(12).collect::<Vec<_>>().join(" | ")
+    };
+    format!("  only libgit2's scan: {}\n  only the walk: {}", only(&left, &right), only(&right, &left))
+}
+
+/// A checkout of `count` files whose index has times on a whole second (as one written without the parts below it).
+fn whole_seconds(sandbox: &Sandbox, count: usize) -> (std::path::PathBuf, SystemTime) {
+    let repo = sandbox.init("repo");
+    run(&repo, &["config", "core.trustctime", "false"]); // (the change time has its own nanoseconds)
+    let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for n in 0..count {
+        let file = sandbox.write(&repo, &format!("f{n}.txt"), &format!("{n:04}\n"));
+        std::fs::File::options().write(true).open(file).unwrap().set_modified(past).unwrap();
+    }
+    run(&repo, &["add", "."]);
+    run(&repo, &["commit", "--quiet", "-m", "one"]);
+    (repo, past)
+}
+
+fn write_at(file: &Path, content: &str, time: SystemTime) {
+    std::fs::write(file, content).unwrap();
+    std::fs::File::options().write(true).open(file).unwrap().set_modified(time).unwrap();
+}
+
+/// The paths with a row, by libgit2's scan and by the walk (which are the same).
+fn rows(repo: &Path) -> Vec<String> {
+    let git = common::native([]);
+    let location = git.open(repo).unwrap();
+    let read = || read_status_stoppable(&git, &location, &|| false).unwrap();
+    FULL_SCAN_ONLY.set(true);
+    let old = read();
+    FULL_SCAN_ONLY.set(false);
+    let new = read();
+    assert_eq!(format!("{old:#?}"), format!("{new:#?}"));
+    assert!(new.unread.is_empty(), "{:?}", new.unread);
+    new.changes.iter().map(|change| change.path.clone()).collect()
+}
+
+/// Git compares whole seconds and shows nothing here; libgit2, and we, read the file.
+#[test]
+fn a_file_written_again_in_the_same_second_to_the_same_size_is_modified() {
+    crate::network_stage::in_own_process(
+        "native_walk_tests::a_file_written_again_in_the_same_second_to_the_same_size_is_modified",
+        || {
+            let sandbox = Sandbox::new("same_second");
+            for nanos in [0, 300] {
+                // (with 0 the index has a time on a whole second, which is not "unknown")
+                let repo = sandbox.init(&format!("repo{nanos}"));
+                run(&repo, &["config", "core.trustctime", "false"]);
+                let time = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, nanos);
+                write_at(&repo.join("a.txt"), "one\n", time);
+                write_at(&repo.join("b.txt"), "one\n", time);
+                run(&repo, &["add", "."]);
+                run(&repo, &["commit", "--quiet", "-m", "one"]);
+                assert!(rows(&repo).is_empty());
+                let later = time + Duration::from_nanos(500);
+                write_at(&repo.join("a.txt"), "two\n", later);
+                write_at(&repo.join("b.txt"), "one\n", later);
+                // (Git first: it writes the index anew when it has read a file)
+                let git = run(&repo, &["--no-optional-locks", "status", "--porcelain=v2"]);
+                assert_eq!(rows(&repo), ["a.txt"], "{nanos}: a.txt has other content, b.txt only another time");
+                assert_eq!(git, "", "{nanos}: Git compares the parts below a second now, and this difference is gone");
+            }
+        },
+    );
+}
+
+#[test]
+fn a_file_that_was_read_and_is_the_same_is_not_read_again() {
+    use crate::native::FILES_READ;
+    use std::sync::atomic::Ordering::Relaxed;
+    crate::network_stage::in_own_process(
+        "native_walk_tests::a_file_that_was_read_and_is_the_same_is_not_read_again",
+        || {
+            let sandbox = Sandbox::new("read_once");
+            let (repo, past) = whole_seconds(&sandbox, 40);
+            let time = past + Duration::from_millis(7);
+            for n in 0..40 {
+                write_at(&repo.join(format!("f{n}.txt")), &format!("{n:04}\n"), time);
+            }
+            let git = common::native([]);
+            let location = git.open(&repo).unwrap();
+            let status = || {
+                let before = FILES_READ.load(Relaxed);
+                let status = read_status_stoppable(&git, &location, &|| false).unwrap();
+                let rows: Vec<String> = status.changes.iter().map(|change| change.path.clone()).collect();
+                (FILES_READ.load(Relaxed) - before, rows)
+            };
+            let none = Vec::<String>::new();
+            // the change times are of this moment: a write in the same clock tick would not show, so nothing is kept
+            assert_eq!(status(), (40, none.clone()));
+            assert_eq!(status(), (40, none.clone()), "written less than two seconds ago");
+            std::thread::sleep(Duration::from_millis(2300));
+            assert_eq!(status(), (40, none.clone()));
+            assert_eq!(status(), (0, none.clone()), "read and found the same");
+
+            write_at(&repo.join("f1.txt"), "beef\n", time);
+            write_at(&repo.join("f2.txt"), "0002\n", time);
+            assert_eq!(status(), (2, vec!["f1.txt".to_string()]), "written again, with the old time and size");
+            assert_eq!(status(), (2, vec!["f1.txt".to_string()]));
+
+            // another conversion is another question
+            write_at(&repo.join(".gitattributes"), "f3.txt text\n", time);
+            let (read, rows) = status();
+            assert_eq!((read, rows), (3, vec!["f1.txt".to_string(), ".gitattributes".to_string()]));
+            // and so is another entry: the same file, staged with other content
+            let id = run_input(&repo, "else\n", &["hash-object", "-w", "--stdin"]);
+            let seen = run(&repo, &["ls-files", "--debug", "f4.txt"]);
+            assert!(seen.contains("size: 5"), "{seen}");
+            run(&repo, &["update-index", "--cacheinfo", &format!("100644,{},f4.txt", id.trim())]);
+            let (_, rows) = status();
+            assert_eq!(rows, ["f1.txt", "f4.txt", ".gitattributes"]);
+        },
+    );
+}
+
+/// The answer may be of before or of after a change, but never says two things of one file.
+#[test]
+fn files_that_come_and_go_during_the_walk_have_one_row_at_most() {
+    crate::network_stage::in_own_process(
+        "native_walk_tests::files_that_come_and_go_during_the_walk_have_one_row_at_most",
+        || {
+            let sandbox = Sandbox::new("come_and_go");
+            let (repo, _) = whole_seconds(&sandbox, 600);
+            let git = common::native([]);
+            let location = git.open(&repo).unwrap();
+            let done = std::sync::atomic::AtomicBool::new(false);
+            let (mut answers, mut gone) = (0, 0);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let mut n = 0;
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        let file = repo.join(format!("f{}.txt", n % 7 * 80));
+                        let away = repo.join(format!("away{}", n % 7));
+                        let _ = std::fs::rename(&file, &away);
+                        let _ = std::fs::rename(&away, &file);
+                        n += 1;
+                    }
+                });
+                for _ in 0..150 {
+                    let Ok(status) = read_status_stoppable(&git, &location, &|| false) else { continue };
+                    answers += 1;
+                    let paths: Vec<&str> = status.changes.iter().map(|change| change.path.as_str()).collect();
+                    let once: BTreeSet<&str> = paths.iter().copied().collect();
+                    if once.len() != paths.len() {
+                        done.store(true, std::sync::atomic::Ordering::Relaxed);
+                        panic!("two rows for one file: {paths:?}");
+                    }
+                    // (a file that never moves is always there)
+                    let moved =
+                        |path: &str| path.starts_with("away") || (0..7).any(|n| path == format!("f{}.txt", n * 80));
+                    if let Some(path) = paths.iter().find(|path| !moved(path)) {
+                        done.store(true, std::sync::atomic::Ordering::Relaxed);
+                        panic!("{path} never changed");
+                    }
+                    gone += usize::from(!paths.is_empty());
+                }
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            assert!(answers > 100, "{answers} answers");
+            println!("EVIDENCE|{answers} answers, {gone} with rows");
+        },
+    );
+}

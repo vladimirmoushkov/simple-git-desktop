@@ -645,8 +645,8 @@ fn a_remote_with_several_addresses_fetches_from_the_first_and_refuses_to_push() 
 }
 
 #[test]
-fn a_remote_helper_address_and_an_ssh_program_are_refused_by_name() {
-    let sandbox = Sandbox::new("a_remote_helper_address_and_an_ssh_program_are_refused_by_name");
+fn a_remote_helper_address_is_refused_by_name() {
+    let sandbox = Sandbox::new("a_remote_helper_address_is_refused_by_name");
     let (remote, _) = remote_with_history(&sandbox);
     let (_, engine) = twins(&sandbox, &remote);
     let git = native();
@@ -655,9 +655,10 @@ fn a_remote_helper_address_and_an_ssh_program_are_refused_by_name() {
     let error = git.fetch(&location, &Cancel::new(), None).unwrap_err();
     assert!(network_refused(&error).is_some_and(|refusal| refusal.setting == "remote helper"), "{error}");
     run(&engine, &["remote", "set-url", "origin", "git@example.invalid:owner/repo.git"]);
-    run(&engine, &["config", "core.sshCommand", "ssh -v"]);
+    run(&engine, &["config", "core.sshCommand", "false"]);
     let error = git.fetch(&location, &Cancel::new(), None).unwrap_err();
-    assert!(network_refused(&error).is_some_and(|refusal| refusal.setting == "core.sshCommand"), "{error}");
+    // (the program is started, and says nothing: native_ssh_program.rs has the rest)
+    assert!(error.to_string().starts_with("fatal: Could not read from remote repository."), "{error}");
     run(&engine, &["config", "--unset", "core.sshCommand"]);
     run(&engine, &["remote", "set-url", "origin", "https://example.invalid/repo.git"]);
     run(&engine, &["config", "http.sslVerify", "false"]);

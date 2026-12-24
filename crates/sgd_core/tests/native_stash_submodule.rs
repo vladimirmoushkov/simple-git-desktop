@@ -489,3 +489,8 @@ fn a_submodule_that_was_added_or_removed_is_not_stashed_and_nothing_changes() {
         assert_eq!(state(&s.native), untouched, "{label}: the refusal changed something");
     });
 }
+
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
+}

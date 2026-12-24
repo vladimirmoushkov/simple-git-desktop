@@ -7,8 +7,8 @@ mod common;
 mod support;
 
 use sgd_core::Cancel;
-use sgd_core::native_write::worktree_guard::{prelook_runs, set_prelook_at};
 use sgd_core::native_write::switch_branch_with_notices;
+use sgd_core::native_write::worktree_guard::{prelook_runs, set_prelook_at};
 use std::path::Path;
 use support::*;
 

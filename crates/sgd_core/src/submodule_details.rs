@@ -4,9 +4,10 @@
 //! Port of `GitRepository.SubmoduleDetails.cs`.
 
 use crate::Git;
+use crate::ancestry::Ancestry;
 use crate::cancel::Cancel;
 use crate::model::*;
-use crate::native::{self, RangeExclude};
+use crate::native;
 use crate::object_id::Format;
 use crate::parse::{ensure_object_id, is_object_id, lines};
 use crate::process::{RunOptions, full_path};
@@ -295,21 +296,16 @@ impl Git {
             return Some(Ok(empty(known(from_id, has_from)?, known(to_id, has_to)?, !has_from, !has_to)));
         }
         // `rev-list --left-right --count from...to`: the commits only `from` has are behind, only `to` has ahead.
-        let (ahead, behind) = repo.graph_ahead_behind(to_id, from_id).ok()?;
+        let mut walk = Ancestry::open(repo, cancel).ok()?;
+        let (ahead, behind) = walk.apart(to_id, from_id).ok()?;
         let commits = |ids: Vec<Oid>| ids.into_iter().map(record).collect::<Option<Vec<Commit>>>();
-        let ahead_commits = if ahead > 0 {
-            commits(native::range_walk(repo, to_id, RangeExclude::Commit(from), limit)?)?
-        } else {
-            Vec::new()
-        };
-        let behind_commits = if behind > 0 {
-            commits(native::range_walk(repo, from_id, RangeExclude::Commit(to), limit)?)?
-        } else {
-            Vec::new()
-        };
+        let ahead_commits =
+            if ahead > 0 { commits(walk.range(to_id, &[from_id], limit).ok()?.ids)? } else { Vec::new() };
+        let behind_commits =
+            if behind > 0 { commits(walk.range(from_id, &[to_id], limit).ok()?.ids)? } else { Vec::new() };
         // Asked only when `to` has commits of its own: no remote-tracking branch containing it is an empty range.
         let to_on_remote =
-            if ahead > 0 { Some(native::range_walk(repo, to_id, RangeExclude::Remotes, 1)?.is_empty()) } else { None };
+            if ahead > 0 { Some(walk.range(to_id, &native::remote_tips(repo)?, 1).ok()?.total == 0) } else { None };
         if cancel.check().is_err() {
             return Some(Err(anyhow::Error::new(cancel.check().unwrap_err())));
         }
@@ -348,9 +344,10 @@ impl Git {
             if repo.find_commit(from_id).is_err() || repo.find_commit(to_id).is_err() {
                 return Ok(None);
             }
-            if let Ok((ahead, behind)) = repo.graph_ahead_behind(to_id, from_id) {
-                return Ok(Some((ahead, behind)));
+            if let Ok(apart) = Ancestry::open(repo, cancel).and_then(|mut walk| walk.apart(to_id, from_id)) {
+                return Ok(Some(apart));
             }
+            cancel.check()?;
         }
         self.no_command_route("compare the commits of a submodule", || {
             "the commits could not be read here".to_string()

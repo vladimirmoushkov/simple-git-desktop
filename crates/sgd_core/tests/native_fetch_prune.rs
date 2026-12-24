@@ -320,3 +320,9 @@ fn the_wait_for_packed_refs_is_the_one_that_is_set() {
         assert_eq!(outcome.is_ok(), works, "{setting:?}: {outcome:?}");
     }
 }
+
+/// The same with SHA-256 names.
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
+}

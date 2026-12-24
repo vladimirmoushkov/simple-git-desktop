@@ -9,10 +9,14 @@
 //! a small checkout, the first History commits, the commit's file list), under the same conditions, and falls back
 //! to the command route whenever a condition fails. `ReadOptions` forces one route (the `dump` example does).
 
+mod address_above;
+mod ancestry;
+mod attribute_lines;
 mod branch_details;
 mod cache_tree;
 mod cancel;
 mod cherry_pick;
+mod command_words;
 mod commit_graph;
 mod comparison;
 mod config_context;
@@ -20,25 +24,34 @@ mod config_value;
 mod conflicts;
 mod credentials;
 mod errors;
+mod file_mode;
 mod history;
 mod history_search;
+mod hunk_name;
+mod names_above;
+mod ignore_lines;
 mod index;
 mod inventory;
 pub mod layout;
+mod lfs;
 mod line_staging;
 pub mod locations;
+mod message_text;
 mod model;
 mod mutation;
 mod native;
 mod native_conflict_side;
+mod native_diff_drivers;
 mod native_ignore;
 mod native_incremental;
 mod native_lfs;
+mod native_notes;
 mod native_open;
 mod native_patch;
 mod native_picks;
 mod native_remote_config;
 mod native_renames;
+mod native_rows;
 mod native_stale;
 mod native_stash_apply;
 mod native_stash_push;
@@ -56,18 +69,31 @@ mod network_packed;
 mod network_policy;
 mod network_pull;
 mod network_refs;
+mod network_retry;
 mod network_ssh;
+mod network_ssh_address;
+mod network_ssh_choice;
+mod network_ssh_program;
 mod network_stage;
+mod network_wait;
 mod object_id;
+mod one_server;
 pub mod operations;
 mod other_repository;
+mod pack_commits;
 mod parse;
 mod patchformat;
+mod path_rule;
 mod paths;
+#[cfg(feature = "command-git")]
+#[doc(hidden)]
+pub mod pattern_probe;
 mod process;
 mod process_tree;
+mod program_lookup;
 mod progress;
 mod reads;
+mod recorded_text;
 mod ref_store;
 mod repository;
 mod revisions;
@@ -76,6 +102,7 @@ mod scan_gate;
 mod settings;
 mod source_text;
 mod speed_up;
+mod ssh_askpass;
 mod stamp;
 mod startup;
 mod stash;
@@ -91,14 +118,18 @@ mod submodule_update;
 mod submodules;
 mod sync_commits;
 mod tracked;
+mod trailer_block;
 mod transport;
 mod unpushed;
 mod write_guard;
+mod written;
 
 #[cfg(test)]
 mod index_tests;
 #[cfg(test)]
 mod native_mode_tests;
+#[cfg(test)]
+mod native_walk_tests;
 #[cfg(test)]
 mod route_selector_tests;
 /// Lets the unit tests share the integration tests' harness, which names this crate `sgd_core`.
@@ -106,7 +137,7 @@ mod route_selector_tests;
 extern crate self as sgd_core;
 
 pub use branch_details::{BranchDetails, BranchTracking};
-pub use cancel::{Cancel, Cancelled, InvalidArgument, Linked, Registration, is_cancelled};
+pub use cancel::{Cancel, CancelOnDrop, Cancelled, InvalidArgument, Linked, Registration, is_cancelled};
 pub use cherry_pick::{CHERRY_PICK_IN_PROGRESS, MISSING_COMMITS_LIMIT};
 #[cfg(test)]
 pub(crate) use comparison::display_arguments;
@@ -122,20 +153,35 @@ pub use parse::MERGE_IN_PROGRESS;
 pub fn commit_graph_uses_for_tests() -> usize {
     commit_graph::USES.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+/// How many commits a walk took out of packs by itself, without libgit2, in this process (for tests).
+#[doc(hidden)]
+pub fn pack_commits_read_for_tests() -> usize {
+    pack_commits::READ.load(std::sync::atomic::Ordering::Relaxed)
+}
 pub use native_ignore::IgnoreAnswer;
 pub use native_incremental::WatchJournal;
-pub use network_auth::{
-    CredentialStore, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, SaveOutcome, StoredCredential,
-    SystemCredentialStore, normalize_origin, origin_of,
+pub use native_write::abort::MergeToAbort;
+pub use native_write::interrupted_merge::{
+    InterruptedMerge, InterruptedMergeChanged, InterruptedMergeState, interrupted_merge_changed,
 };
+pub use native_write::merge_cancelled_before_commit;
+pub use native_write::rewrite::{UndoLeavesOut, undo_leaves_out};
+pub use network_auth::{
+    CredentialStore, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, SaveOutcome, SigningPassphrases, SigningQuestion,
+    StoredCredential, SystemCredentialStore, normalize_origin, origin_of,
+};
+#[doc(hidden)]
+pub use network_ssh_address::arguments_for_ssh;
 #[doc(hidden)]
 pub use network_clone_files::{
     set_clone_own_writer_for_tests, set_clone_rewrite_panic_for_tests, set_clone_worker_panic_for_tests,
 };
 pub use network_error::{
-    CertificateChanged, HostKeyChanged, NeedsPassphrase, NeedsSignIn, NetworkRefused, RedirectRefused, SignInReason,
-    TimedOut, UnknownHostKey, UntrustedCertificate, certificate_changed, host_key_changed, needs_passphrase,
-    needs_sign_in, network_refused, redirect_refused, timed_out, unknown_host_key, untrusted_certificate,
+    CertificateChanged, HostKeyChanged, NeedsPassphrase, NeedsSignIn, NetworkRefused, PushEnd, PushUnsure,
+    RedirectRefused, SignInReason, SshPurpose, SshQuestion, SshQuestionKind, TimedOut, UnknownHostKey,
+    UntrustedCertificate, certificate_changed, host_key_changed, needs_passphrase, needs_sign_in, network_refused,
+    push_unsure, redirect_refused, ssh_question, timed_out, unknown_host_key, untrusted_certificate,
 };
 pub use process::{Busy, GitError, GitResult, RunOptions, Unsupported, busy, observer, unsupported};
 pub use progress::Progress;
@@ -143,9 +189,13 @@ pub use reads::status_arguments;
 pub use revisions::{MAXIMUM_REWRITE_DIVERGENCE, is_small_remote_rewrite};
 pub use settings::looks_like_commit_id;
 pub use speed_up::{FILE_MONITOR_MINIMUM_VERSION, PathTest, SPEED_UP_WRITE, SpeedUpPlatform, parse_git_build};
+pub use ssh_askpass::answer_ssh_question;
 pub use startup::{StartupRead, StartupResult, start_read};
+#[doc(hidden)]
+pub use stamp::{file_state, index_state};
 pub use stash::STASH_LIST_CHANGED;
 pub use submodule_details::parse_declarations;
+pub use submodule_remove::LostWithSubmodule;
 pub use submodules::{SUBMODULE_STATUS_ARGUMENTS, submodule_path};
 pub use sync_commits::SYNC_COMMIT_LIMIT;
 pub use transport::{
@@ -153,7 +203,8 @@ pub use transport::{
 };
 pub use unpushed::UNPUSHED_COMMIT_LIMIT;
 pub use write_guard::{
-    NOT_YET_WITH_GRAFTS, NOT_YET_WITH_REPLACED, NOT_YET_WITH_SHA256, READ_ONLY_REFTABLE, WriteKind,
+    NOT_YET_WITH_CONDITION, NOT_YET_WITH_GRAFTS, NOT_YET_WITH_REPLACED, NOT_YET_WITH_SHA256, PACKED_REFS_NOT_IN_ORDER,
+    READ_ONLY_REFTABLE, WriteKind,
 };
 
 use anyhow::Result;
@@ -247,6 +298,7 @@ impl Git {
     /// environment (`HOME`, `GIT_CONFIG_GLOBAL`, ... as `with_environment` takes them; the process's follow). A read
     /// the engine cannot do yet fails with `Unsupported` and is recorded (`cli_attempts`).
     pub fn native(variables: impl IntoIterator<Item = (String, String)>) -> Git {
+        native_write::flush::start();
         Git::build(GitProcess::native(variables.into_iter().collect()))
     }
 
@@ -338,6 +390,13 @@ impl Git {
     /// repack on Windows). Later reads reopen what they need.
     pub fn close_repository(&self, _location: &RepositoryLocation) {
         self.inner.native.release_handles();
+    }
+
+    /// Git is about to replace packs in this object folder (`objects` of a repository): the handles that nobody uses are
+    /// closed now, one in use when its read ends, for each checkout that reads objects from there. On Windows Git cannot
+    /// delete a pack that is mapped. The next read opens what it needs.
+    pub fn release_objects(&self, objects: &std::path::Path) {
+        self.inner.native.release_objects(objects);
     }
 
     /// A variable as Git will see it: this instance's environment first, then the process's (C#: `Variable`).

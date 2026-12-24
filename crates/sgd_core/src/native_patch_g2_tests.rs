@@ -198,6 +198,91 @@ fn diff_set_and_driver_binary_settings() {
     );
 }
 
+/// Every form of the `diff` attribute with every form of `diff.<name>.binary`, and the drivers a file goes by that names
+/// none (`default`): the patch of a text, of a content with a NUL, and of a link and a submodule, which go by `default` alone.
+#[test]
+fn the_driver_of_a_file_decides_what_its_patch_shows() {
+    use Expect::{FunctionText, Match};
+    let shown_as_text = Expect::NotHandled(true);
+    const PATTERNS: &[(&str, &str)] = &[("diff.default.xfuncname", "^(al.*)")];
+    // the attribute, the settings, and what is expected of a text and of a content with a NUL
+    type Case = (&'static str, &'static [(&'static str, &'static str)], Expect, Expect);
+    let cases: &[Case] = &[
+        ("diff=foo", &[("diff.foo.binary", "auto")], Match, Match),
+        ("diff=foo", &[("diff.foo.binary", "Auto")], Match, Match),
+        ("diff=foo", &[("diff.foo.binary", "")], Match, shown_as_text),
+        ("diff=foo", &[("diff.foo.binary", "2")], Match, Match),
+        ("diff=foo", &[("diff.Foo.binary", "true")], Match, Match),
+        ("diff=", &[], Match, Match),
+        ("text", &[("diff.default.binary", "true")], Match, Match),
+        ("text", &[("diff.default.binary", "false")], Match, shown_as_text),
+        ("!diff", &[("diff.default.binary", "true")], Match, Match),
+        ("diff=", &[("diff.default.binary", "true")], Match, Match),
+        ("diff=foo", &[("diff.default.binary", "true")], Match, Match),
+        ("diff=default", &[("diff.default.binary", "true")], Match, Match),
+        ("diff", &[("diff.default.binary", "true")], Match, shown_as_text),
+        ("-diff", &[("diff.default.binary", "false")], Match, Match),
+        ("diff=foo", &[("diff.default.binary", "true"), ("diff.foo.other", "1")], Match, Match),
+        ("diff=foo", &[("diff.default.binary", "true"), ("diff.foo.binary", "auto")], Match, Match),
+        ("diff=cpp", &[("diff.default.binary", "true")], FunctionText, Match),
+        ("diff=swift", &[("diff.default.binary", "true")], FunctionText, Match),
+        ("diff=r", &[("diff.default.binary", "true")], FunctionText, Match),
+        ("text", PATTERNS, FunctionText, Match),
+        ("diff=foo", PATTERNS, FunctionText, Match),
+        ("diff", PATTERNS, Match, shown_as_text),
+        ("diff=foo", &[("diff.default.xfuncname", "^(al.*)"), ("diff.foo.binary", "auto")], Match, Match),
+    ];
+    let mut wrong = Vec::new();
+    for (number, (attribute, settings, text, nul)) in cases.iter().enumerate() {
+        let repo = Repo::new(&format!("patch-drivers-{number}"));
+        repo.keep_line_endings();
+        repo.write(".gitattributes", format!("* {attribute}\n").as_bytes());
+        for (key, value) in *settings {
+            repo.config(key, value);
+        }
+        let before = "alpha\nxhere\n .\n .\n .\n .\nold\n";
+        let after = before.replace("old", "new");
+        let named = format!("'{attribute}' {settings:?}");
+        let mut judged = |what: &str, check: &dyn Fn()| {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)).is_err() {
+                wrong.push(format!("{named}: {what}"));
+            }
+        };
+        judged("a text", &|| {
+            through_every_route(&repo, &named, "a.txt", before.as_bytes(), after.as_bytes(), *text);
+        });
+        judged("a content with a NUL", &|| {
+            through_every_route(&repo, &named, "b.dat", b"one\0two\n", b"one\0TWO\n", *nul);
+        });
+        judged("a link", &|| {
+            repo.stage_symlink("link", "one");
+            repo.run(&["commit", "--quiet", "-m", "a link"]);
+            repo.stage_symlink("link", "two");
+            staged(&repo, &named, &repo.request(DiffKind::Index, "link"), Match);
+        });
+        judged("a submodule", &|| {
+            let point_to = |digit: &str| {
+                repo.run(&["update-index", "--add", "--cacheinfo", &format!("160000,{},module", digit.repeat(40))]);
+            };
+            point_to("1");
+            repo.run(&["commit", "--quiet", "-m", "a submodule"]);
+            point_to("2");
+            staged(&repo, &named, &repo.request(DiffKind::Index, "module"), Match);
+        });
+        judged("an export", &|| {
+            repo.write("a.txt", before.as_bytes());
+            repo.run(&["add", "a.txt"]);
+            let request = repo.request(DiffKind::Index, "a.txt");
+            let made = try_export_patch(&repo.git, &repo.location(), &request);
+            match text {
+                FunctionText => assert!(matches!(&made, Err(Stop::Unsupported(why)) if why.contains("diff driver"))),
+                _ => assert_eq!(made.expect("an export"), repo.command_route(&request)),
+            }
+        });
+    }
+    assert!(wrong.is_empty(), "{} differ from Git:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// Nested `.gitattributes` and `info/attributes` apply to their own paths only.
 #[test]
 fn nested_and_info_attributes_apply_to_their_own_paths() {
@@ -446,10 +531,5 @@ fn per_file_and_per_diff_settings_are_applied() {
     staged(&repo, "core.abbrev=9, staged", &repo.request(DiffKind::Index, "t.txt"), Expect::Match);
     // A file larger than core.bigFileThreshold is binary to Git: the pair is printed as binary here too.
     repo.config("core.bigFileThreshold", "10");
-    staged(
-        &repo,
-        "core.bigFileThreshold below the file",
-        &repo.request(DiffKind::Index, "t.txt"),
-        Expect::Match,
-    );
+    staged(&repo, "core.bigFileThreshold below the file", &repo.request(DiffKind::Index, "t.txt"), Expect::Match);
 }

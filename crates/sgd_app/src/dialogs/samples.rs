@@ -19,7 +19,8 @@ use sgd_workspace::shell::ShellViewModel;
 use sgd_workspace::signin::{
     CertificateDialog, CertificatePrompt, CredentialsDialog, CredentialsPrompt, CredentialsReason, EngineToken,
     HostKeyChangedDialog, HostKeyChangedPrompt, PassphraseDialog, PassphrasePrompt, RedirectPrompt,
-    RedirectRefusedDialog, UnknownHostDialog, UnknownHostPrompt, WindowsAccountDialog, WindowsAccountPrompt,
+    RedirectRefusedDialog, SshQuestionDialog, SshQuestionPrompt, UnknownHostDialog, UnknownHostPrompt,
+    WindowsAccountDialog, WindowsAccountPrompt,
 };
 use sgd_workspace::workflow::{
     CherryPickDialog, CherryPickPlan, CommitEditorDialog, SquashDialog, SquashPlan, StashDialog, UndoCommitDialog,
@@ -52,6 +53,9 @@ pub const NAMES: &[&str] = &[
     "signin-credentials-rejected",
     "signin-credentials-long",
     "signin-passphrase",
+    "signin-passphrase-signing",
+    "signin-ssh-password-jump",
+    "signin-ssh-question",
     "signin-unknown-host",
     "signin-host-key-changed",
     "signin-windows-account",
@@ -261,6 +265,31 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
         "signin-passphrase" => over!(PassphraseDialog::new(PassphrasePrompt {
             key_path: PathBuf::from("C:/Users/example/.ssh/id_ed25519_orchard_planner_deploy_key"),
             rejected: false,
+            signing: false,
+        })),
+        "signin-passphrase-signing" => over!(PassphraseDialog::new(PassphrasePrompt {
+            key_path: PathBuf::from("C:/Users/example/.ssh/id_ed25519_signing"),
+            rejected: true,
+            signing: true,
+        })),
+        "signin-ssh-password-jump" => over!(SshQuestionDialog::new(SshQuestionPrompt {
+            host: "git.example.com".into(),
+            port: 2222,
+            password: Some(("alexandra".into(), "jump.engineering.example.com".into())),
+            text: String::new(),
+            rejected: false,
+            token: EngineToken::none(),
+        })),
+        "signin-ssh-question" => over!(SshQuestionDialog::new(SshQuestionPrompt {
+            host: "git.internal.engineering.orchard-planner.example.com".into(),
+            port: 22,
+            password: None,
+            text:
+                "(git@git.internal.engineering.orchard-planner.example.com) Enter the six digits your phone shows, or \
+                   press 1 for a call:\nVerification code:"
+                    .into(),
+            rejected: true,
+            token: EngineToken::none(),
         })),
         "signin-unknown-host" => over!(UnknownHostDialog::new(UnknownHostPrompt {
             host: "git.example.com".into(),

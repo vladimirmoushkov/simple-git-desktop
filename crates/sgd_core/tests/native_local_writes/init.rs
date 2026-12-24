@@ -142,3 +142,68 @@ fn local_config_is_written_and_read_back_by_git() {
     assert!(sgd_core::native_write::lock_held(&error).is_some(), "{error}");
     assert!(lock.exists(), "somebody else's lock must stay");
 }
+
+/// A new repository has SHA-1 names and its references in files. Where Git would make another one, none is made and the
+/// reason is said; a value that Git does not know stops the engine as it stops Git; an existing repository is opened.
+#[test]
+fn a_format_that_cannot_be_created_is_refused_by_name() {
+    let variables: [(&str, &str, bool); 8] = [
+        ("GIT_DEFAULT_HASH", "sha1", true),
+        ("GIT_DEFAULT_HASH", "sha256", false),
+        ("GIT_DEFAULT_HASH", "SHA256", false),
+        ("GIT_DEFAULT_HASH", "", false),
+        ("GIT_DEFAULT_REF_FORMAT", "files", true),
+        ("GIT_DEFAULT_REF_FORMAT", "reftable", false),
+        ("GIT_DEFAULT_REF_FORMAT", "zz", false),
+        ("GIT_DEFAULT_REF_FORMAT", "", false),
+    ];
+    for (name, value, is_made) in variables {
+        let label = format!("{name}={value}");
+        let sb = Sandbox::new("init_formats");
+        let (g, n, old) = (sb.path("g"), sb.path("n"), sb.path("old"));
+        git_ok(&sb.root, &["init", "-q", "--object-format=sha1", "--ref-format=files", "--", old.to_str().unwrap()]);
+        let engine = native_with(&[(name, value)]);
+        let ours = init(&engine, &n, "main");
+        assert_eq!(ours.is_ok(), is_made, "{label}: {ours:?}");
+        assert_eq!(n.exists(), is_made, "{label}: a folder was left or is missing");
+        let mut command = crate::common::command();
+        command.current_dir(&sb.root).env(name, value);
+        let git = command.args(["init", "-q", "--initial-branch=main", "--"]).arg(&g).output().unwrap();
+        let said = String::from_utf8_lossy(&git.stderr).trim().to_string();
+        match (&ours, git.status.success()) {
+            (Ok(_), true) => assert_eq!(config_list(&g), config_list(&n), "{label}"),
+            (Err(error), true) => {
+                let asked = sgd_core::unsupported(error).unwrap_or_else(|| panic!("{label}: {error:#}"));
+                assert!(asked.requirement.contains(name), "{label}: {asked:?}");
+                assert!(
+                    config_list(&g).iter().any(|line| line.starts_with("extensions.")),
+                    "{label}: Git makes the same"
+                );
+            }
+            (Err(error), false) => assert_eq!(error.to_string().trim(), said, "{label}"),
+            (Ok(_), false) => panic!("{label}: Git refuses: {said}"),
+        }
+        // a clone has the object format of its source; the variable only has to name one
+        let (g, n) = (sb.path("g-copy"), sb.path("n-copy"));
+        let mut command = crate::common::command();
+        command.current_dir(&sb.root).env(name, value).args(["clone", "--quiet"]).args([&old, &g]);
+        let git = command.output().unwrap();
+        let said = String::from_utf8_lossy(&git.stderr).trim().to_string();
+        let ours = engine.clone_repository(old.to_str().unwrap(), &n, &sgd_core::Cancel::new(), None);
+        assert_eq!(n.exists(), ours.is_ok(), "{label}: a clone's folder was left or is missing");
+        match (&ours, git.status.success()) {
+            (Ok(_), true) => assert_eq!(config_list(&g), config_list(&n), "{label}: a clone"),
+            (Err(error), true) => {
+                let asked = sgd_core::unsupported(error).unwrap_or_else(|| panic!("{label}, a clone: {error:#}"));
+                assert!(asked.requirement.contains(name), "{label}, a clone: {asked:?}");
+                assert!(config_list(&g).iter().any(|line| line == "extensions.refstorage=reftable"), "{label}");
+            }
+            (Err(error), false) => assert_eq!(error.to_string().trim(), said, "{label}: a clone"),
+            (Ok(_), false) => panic!("{label}: Git refuses the clone: {said}"),
+        }
+        // one that is there already is opened, unless the variable says nothing Git knows
+        let again =
+            crate::common::command().current_dir(&sb.root).env(name, value).arg("init").arg(&old).output().unwrap();
+        assert_eq!(init(&engine, &old, "main").is_ok(), again.status.success(), "{label}: again");
+    }
+}

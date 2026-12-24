@@ -86,14 +86,18 @@ fn fill(bare: &Path, references: usize) {
         )
         .unwrap();
     }
-    for number in 0..references {
-        let kind = if number % 2 == 0 { "heads" } else { "tags" };
-        write!(input, "reset refs/{kind}/topic/{number:06}\nfrom :{}\n\n", number % 500 + 1).unwrap();
-    }
+    add_references(&mut input, references);
     import.stdin.take().unwrap().write_all(&input).unwrap();
     assert!(import.wait().unwrap().success());
     run_git(bare, &["pack-refs", "--all"]);
     run_git(bare, &["repack", "-adq"]);
+}
+
+fn add_references(input: &mut Vec<u8>, references: usize) {
+    for number in 0..references {
+        let kind = if number % 2 == 0 { "heads" } else { "tags" };
+        write!(input, "reset refs/{kind}/topic/{number:06}\nfrom :{}\n\n", number % 500 + 1).unwrap();
+    }
 }
 
 #[test]
@@ -183,6 +187,62 @@ fn a_fetch_with_nothing_new_and_a_push_of_one_commit_with_many_references() {
     for (folder, name) in [(&theirs, "theirs"), (&ours, "ours")] {
         assert_eq!(run_git(folder, &["rev-parse", name]), run_git(&bare, &["rev-parse", name]), "{name} arrived");
     }
+}
+
+/// The first fetch of `SGD_COST_REFS` new references (half branches, half tags) into a clone that has `main` only and every
+/// commit. Each round has new copies of that clone.
+#[test]
+#[ignore = "a measurement"]
+fn a_fetch_of_many_new_references() {
+    assert!(harness::enabled(), "set {} = 1", harness::GATE);
+    let _serial = serial();
+    let (references, rounds) = (number("SGD_COST_REFS", 20_000), number("SGD_COST_ROUNDS", 31));
+    let scratch = Scratch::new("network_costs_new");
+    let server = &init().servers.http;
+    let bare = server.bare("new");
+    fill(&bare, 0);
+    let address = format!("http://127.0.0.1:{}/new.git", server.port);
+    let small = scratch.path("small");
+    run_git(&scratch.dir, &["clone", "--quiet", &address, small.to_str().unwrap()]);
+    let commits = run_git(&bare, &["rev-list", "--reverse", "main"]);
+    let commits: Vec<&str> = commits.lines().collect();
+    let mut text = String::new();
+    for number in 0..references {
+        let kind = if number % 2 == 0 { "heads" } else { "tags" };
+        text.push_str(&format!("create refs/{kind}/topic/{number:06} {}\n", commits[number % commits.len()]));
+    }
+    let mut update = oracle_command(&bare).args(["update-ref", "--stdin"]).stdin(Stdio::piped()).spawn().unwrap();
+    update.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+    assert!(update.wait().unwrap().success());
+    run_git(&bare, &["pack-refs", "--all"]);
+    let (theirs, ours) = (scratch.path("theirs"), scratch.path("ours"));
+    let engine = Git::native(engine_variables());
+    turns(
+        &format!("fetch of {references} new references"),
+        rounds,
+        &mut || {
+            for folder in [&theirs, &ours] {
+                let _ = std::fs::remove_dir_all(folder);
+                let copied = std::process::Command::new("cp").arg("-a").arg(&small).arg(folder).status().unwrap();
+                assert!(copied.success());
+            }
+        },
+        &mut [
+            (
+                "Git",
+                Box::new(|| {
+                    timed(|| git(&theirs, &["-c", "maintenance.auto=false", "fetch", "--quiet", "--atomic", "origin"]))
+                }),
+            ),
+            (
+                "the engine",
+                Box::new(|| timed(|| engine.fetch(&engine.open(&ours).unwrap(), &Cancel::new(), None).unwrap())),
+            ),
+        ],
+    );
+    let listed = |folder: &Path| run_git(folder, &["for-each-ref", "refs/remotes", "refs/tags"]);
+    assert_eq!(listed(&theirs).lines().count(), references + 2);
+    assert!(listed(&theirs) == listed(&ours), "both have the same references");
 }
 
 /// A fetch of 0, 1 and 1,000 changed branches (at most every branch there is) and a pull with nothing new, among 200 and

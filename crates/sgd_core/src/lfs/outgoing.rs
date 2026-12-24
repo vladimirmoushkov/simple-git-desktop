@@ -1,0 +1,249 @@
+//! The Git LFS files of the commits a push sends.
+//!
+//! Git sends the pointers; the content goes to the server only through a `pre-push` hook that calls git-lfs. Where there is
+//! none (a clone has none until git-lfs's filter runs in it), a push publishes pointers to content that nobody else may
+//! be able to get. So the push looks itself, and refuses (see [`super::hook`]).
+//!
+//! What counts is what git-lfs's hook looks at: every blob of the new commits that is a pointer, whatever the attributes
+//! say, also one that a later commit of the same push removes. New are the commits that no remote-tracking branch of the
+//! remote has and that the remote's own old value does not have. A pointer that is anywhere in that older history was
+//! published before and does not count.
+
+use super::hook::Missing;
+use super::pointer::{self, Pointer};
+use crate::Cancel;
+use anyhow::Result;
+use git2::{ErrorCode, ObjectType, Oid, Repository};
+use std::collections::HashSet;
+
+/// Files named in a message.
+const NAMED: usize = 3;
+
+/// A pointer among the new objects, with the first path it was found at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Outgoing {
+    pub path: String,
+    pub blob: Oid,
+    pub pointer: Pointer,
+}
+
+/// The refusal of a push with pointers whose content nothing uploads, or None: it holds none. `target` is the remote and
+/// the branch. The server may have the content already: only it could tell, so the text does not say that it is missing.
+pub(crate) fn refusal(found: &[Outgoing], why: Missing, target: &str) -> Option<anyhow::Error> {
+    let mut paths: Vec<&str> = found.iter().map(|file| file.path.as_str()).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    if paths.is_empty() {
+        return None;
+    }
+    let more = paths.len().saturating_sub(NAMED);
+    let named = paths.iter().take(NAMED).copied().collect::<Vec<_>>().join(", ");
+    let named = if more > 0 { format!("{named} and {more} more") } else { named };
+    let files = if paths.len() == 1 { "1 file" } else { &format!("{} files", paths.len()) };
+    let why = match why {
+        Missing::NoHook => "This repository has no pre-push hook, which is what uploads LFS files",
+        Missing::NotExecutable => {
+            "Your pre-push hook is not executable, so Git ignores it and LFS files are not uploaded"
+        }
+        Missing::OtherHook => "Your pre-push hook doesn't seem to upload LFS files",
+        Missing::NoProgram => "Your pre-push hook uploads no LFS files, because git-lfs was not found",
+    };
+    Some(crate::network_error::refused(
+        "Git LFS",
+        format!(
+            "The commits to push hold Git LFS pointers for {files} ({named}). {why}, and Simple Git Desktop can't upload \
+             them yet or see whether the server has them. So nothing was pushed. To go on, run “git lfs push {target}” \
+             and then “git push {target}” in a terminal."
+        ),
+    ))
+}
+
+/// The pointers among the objects that are new to `remote`. `updates` are the old and the new value of each reference
+/// pushed (zero: none).
+pub(crate) fn pointers(
+    repo: &Repository,
+    remote: &str,
+    updates: &[(Oid, Oid)],
+    cancel: &Cancel,
+) -> Result<Vec<Outgoing>> {
+    let failed = |error: git2::Error| {
+        crate::process::git_error(
+            format!(
+                "error: the files of the commits to push could not be read ({}); nothing was pushed",
+                error.message()
+            ),
+            1,
+        )
+    };
+    let mut search = Search { repo, cancel, trees: HashSet::new(), blobs: HashSet::new(), found: Vec::new() };
+    let mut walk = repo.revwalk().map_err(failed)?;
+    let mut any = false;
+    for (_, new) in updates.iter().filter(|(old, new)| !new.is_zero() && old != new) {
+        let object = repo.find_object(*new, None).map_err(failed)?;
+        if let Ok(commit) = object.peel_to_commit() {
+            walk.push(commit.id()).map_err(failed)?;
+            any = true;
+        } else if let Ok(tree) = object.peel_to_tree() {
+            // (a tag of a tree: no history to compare with)
+            search.tree(tree.id(), &[], &mut Vec::new())?;
+        }
+    }
+    if any {
+        walk.hide_glob(&format!("refs/remotes/{remote}/*")).map_err(failed)?;
+        // (the remote's old value may be a commit this repository does not have)
+        for (old, _) in updates.iter().filter(|(old, _)| !old.is_zero()) {
+            if repo.find_commit(*old).is_ok() {
+                walk.hide(*old).map_err(failed)?;
+            }
+        }
+    }
+    for id in walk {
+        cancel.check()?;
+        let commit = repo.find_commit(id.map_err(failed)?).map_err(failed)?;
+        // (the parent of a shallow clone's last commit is not there: all its files count then)
+        let mut trees = Vec::new();
+        for parent in commit.parent_ids() {
+            match repo.find_commit(parent) {
+                Ok(parent) => trees.push(parent.tree_id()),
+                Err(error) if error.code() == ErrorCode::NotFound => {}
+                Err(error) => return Err(failed(error)),
+            }
+        }
+        search.tree(commit.tree_id(), &trees, &mut Vec::new())?;
+    }
+    let mut found = search.found;
+    if found.is_empty() {
+        return Ok(found);
+    }
+    // A pointer that only moved to another path, or came back, is in the history the remote has.
+    let wanted = found.iter().map(|file| file.blob).collect();
+    let mut known = Known { repo, cancel, trees: HashSet::new(), wanted };
+    known.history(remote, updates)?;
+    found.retain(|file| known.wanted.contains(&file.blob));
+    Ok(found)
+}
+
+const TREE: i32 = 0o040000;
+
+fn is_file(mode: i32) -> bool {
+    mode & 0o170000 == 0o100000
+}
+
+struct Search<'a> {
+    repo: &'a Repository,
+    cancel: &'a Cancel,
+    trees: HashSet<Oid>,
+    blobs: HashSet<Oid>,
+    found: Vec<Outgoing>,
+}
+
+impl<'a> Search<'a> {
+    /// Looks at what `id` has and none of `parents` has at the same path.
+    fn tree(&mut self, id: Oid, parents: &[Oid], path: &mut Vec<u8>) -> Result<()> {
+        if parents.contains(&id) || !self.trees.insert(id) {
+            return Ok(());
+        }
+        self.cancel.check()?;
+        let Some(tree) = self.read(id)? else { return Ok(()) };
+        let mut before = Vec::with_capacity(parents.len());
+        for parent in parents {
+            before.extend(self.read(*parent)?);
+        }
+        let length = path.len();
+        for entry in &tree {
+            let same_name = || before.iter().filter_map(|tree| tree.get_name_bytes(entry.name_bytes()));
+            if entry.filemode() == TREE {
+                let folders: Vec<Oid> = same_name().filter(|old| old.filemode() == TREE).map(|old| old.id()).collect();
+                path.extend_from_slice(entry.name_bytes());
+                path.push(b'/');
+                self.tree(entry.id(), &folders, path)?;
+                path.truncate(length);
+            } else if is_file(entry.filemode())
+                && !same_name().any(|old| old.id() == entry.id())
+                && self.blobs.insert(entry.id())
+                && let Some(pointer) = self.pointer(entry.id())?
+            {
+                let path = [path.as_slice(), entry.name_bytes()].concat();
+                let path = String::from_utf8_lossy(&path).into_owned();
+                self.found.push(Outgoing { path, blob: entry.id(), pointer });
+            }
+        }
+        Ok(())
+    }
+
+    fn read(&self, id: Oid) -> Result<Option<git2::Tree<'a>>> {
+        optional(self.repo.find_tree(id))
+    }
+
+    fn pointer(&self, id: Oid) -> Result<Option<Pointer>> {
+        // (the size alone settles it for nearly every file)
+        let header = optional(self.repo.odb().and_then(|odb| odb.read_header(id)))?;
+        if header.is_none_or(|(size, kind)| kind != ObjectType::Blob || size >= pointer::LIMIT) {
+            return Ok(None);
+        }
+        Ok(optional(self.repo.find_blob(id))?.and_then(|blob| pointer::decode(blob.content())))
+    }
+}
+
+/// An object that is not there cannot be sent either (a partial clone's server has it): the push itself decides about it.
+fn optional<T>(read: Result<T, git2::Error>) -> Result<Option<T>> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.code() == ErrorCode::NotFound => Ok(None),
+        Err(error) => Err(crate::process::git_error(
+            format!(
+                "error: the files of the commits to push could not be read ({}); nothing was pushed",
+                error.message()
+            ),
+            1,
+        )),
+    }
+}
+
+/// Takes the blobs found in what the remote has off `wanted`. What cannot be read (a partial or shallow history) counts
+/// as not there: the push is refused then, never let through.
+struct Known<'a> {
+    repo: &'a Repository,
+    cancel: &'a Cancel,
+    trees: HashSet<Oid>,
+    wanted: HashSet<Oid>,
+}
+
+impl Known<'_> {
+    /// Looks through the commits of the remote-tracking branches and of the remote's old values, until all are found.
+    fn history(&mut self, remote: &str, updates: &[(Oid, Oid)]) -> Result<()> {
+        let Ok(mut walk) = self.repo.revwalk() else { return Ok(()) };
+        // (a remote without a tracking branch matches nothing, which is no error)
+        let _ = walk.push_glob(&format!("refs/remotes/{remote}/*"));
+        for (old, _) in updates.iter().filter(|(old, _)| !old.is_zero()) {
+            let _ = walk.push(*old);
+        }
+        for id in walk {
+            self.cancel.check()?;
+            let Ok(id) = id else { return Ok(()) };
+            if let Ok(commit) = self.repo.find_commit(id) {
+                self.tree(commit.tree_id())?;
+            }
+            if self.wanted.is_empty() {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn tree(&mut self, id: Oid) -> Result<()> {
+        if self.wanted.is_empty() || !self.trees.insert(id) {
+            return Ok(());
+        }
+        self.cancel.check()?;
+        let Ok(tree) = self.repo.find_tree(id) else { return Ok(()) };
+        for entry in &tree {
+            if entry.filemode() == TREE {
+                self.tree(entry.id())?;
+            } else {
+                self.wanted.remove(&entry.id());
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,433 @@
+//! The tree of an index, computed from its entries.
+//!
+//! An index remembers the ids of its folders' trees (its `TREE` extension, read by `cache_tree`). Nothing in the file proves
+//! them: another program or a damaged file can leave ids of an older state, and whoever takes them commits old content
+//! without a word, as Git does (`tests/native_wrong_tree_cache.rs`). So the remembered ids are proved before one of them is
+//! used: each valid node is made again from its own files and from the remembered ids of its subfolders, and must have the
+//! same id and count. When all pass, all are right, from the innermost folder outwards. The nodes can be looked at in any
+//! order, so several threads do it. If one fails, nothing that was remembered counts.
+
+use crate::cache_tree::{MAX_DEPTH, Node, parse};
+use crate::file_mode;
+use crate::object_id::Format;
+use git2::{Error, Index, ObjectType, Odb, Oid, Repository};
+
+const LINK: u32 = 0o120000;
+const GITLINK: u32 = 0o160000;
+const INTENT_TO_ADD: u16 = 1 << 13;
+/// Fewer entries than this are proved by one thread: at 20,000 four took longer on a busy computer, at 100,000 less.
+const ONE_THREAD: usize = 30_000;
+
+struct Entry {
+    path: Vec<u8>,
+    mode: u32,
+    id: Oid,
+    stage: u16,
+    /// Added with `git add -N`: it is in no tree that Git makes, so its folders are not remembered.
+    later: bool,
+}
+
+/// Why there is no answer from here.
+enum Stop {
+    /// Entries that no tree can hold, an object that is missing, or folders deeper than [`MAX_DEPTH`]: libgit2 makes the
+    /// tree or says what it is, as it always did.
+    NotATree,
+    Failed(Error),
+}
+
+impl From<Error> for Stop {
+    fn from(error: Error) -> Stop {
+        Stop::Failed(error)
+    }
+}
+
+/// Writes the trees of `index` that the object store lacks and returns the id of the whole one. What the index remembers of
+/// its trees is right afterwards, whatever it was. With conflicts it is libgit2's error. `proved`: it is known to be right
+/// already.
+pub(crate) fn write(repo: &Repository, index: &mut Index, proved: bool) -> Result<Oid, Error> {
+    let entries = entries_of(index);
+    let remembered = index.tree_cache()?;
+    let ids = Format::of(repo)?;
+    let odb = repo.odb()?;
+    let mut node = whole(&remembered, ids);
+    if !proved
+        && let Some(root) = &node
+        && !are_right(&entries, root, ids, &odb)?
+    {
+        node = None;
+    }
+    let mut walk = Walk { repo, ids, odb: &odb, fits: true, depth: 0 };
+    match walk.folder(b"", &entries, 0, node.as_ref()) {
+        Ok(made) => {
+            if !walk.fits {
+                index.set_tree_cache(&made.node)?;
+            }
+            Ok(made.id)
+        }
+        Err(Stop::NotATree) => {
+            index.set_tree_cache(&[])?;
+            index.write_tree_to(repo)
+        }
+        Err(Stop::Failed(error)) => Err(error),
+    }
+}
+
+/// Makes `index` forget its trees when one of them is not what the entries give. For a write of the index that makes no
+/// tree: Git would commit from a wrong one afterwards.
+pub(crate) fn forget_if_wrong(repo: &Repository, index: &mut Index) -> Result<(), Error> {
+    let remembered = index.tree_cache()?;
+    if remembered.is_empty() {
+        return Ok(());
+    }
+    let ids = Format::of(repo)?;
+    let right = match whole(&remembered, ids) {
+        Some(root) => !root.has_valid() || are_right(&entries_of(index), &root, ids, &repo.odb()?)?,
+        None => false,
+    };
+    if right { Ok(()) } else { index.set_tree_cache(&[]) }
+}
+
+/// The entries in the order of the file (an index in memory can be sorted without regard to case).
+fn entries_of(index: &Index) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = index
+        .iter()
+        .map(|entry| Entry {
+            mode: entry.mode,
+            id: entry.id,
+            stage: (entry.flags >> 12) & 3,
+            later: entry.flags_extended & INTENT_TO_ADD != 0,
+            path: entry.path,
+        })
+        .collect();
+    if !entries.is_sorted_by(|a, b| a.path <= b.path) {
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+    entries
+}
+
+fn whole(remembered: &[u8], ids: Format) -> Option<Node<'_>> {
+    let mut at = 0;
+    let mut root = parse(remembered, &mut at, ids.raw_len()).filter(|_| at == remembered.len())?;
+    root.sort_as_trees();
+    Some(root)
+}
+
+/// How many of `entries`, the first of which is below `folder` (with its slash), are below it.
+fn count_below(entries: &[Entry], folder: &[u8]) -> usize {
+    entries.partition_point(|entry| entry.path.starts_with(folder))
+}
+
+/// A tree object's content.
+struct Tree {
+    text: Vec<u8>,
+    folders: usize,
+    /// Whether none of its own files was added with `git add -N`.
+    complete: bool,
+}
+
+/// The tree of `entries`, all below one folder whose path (with its slash) takes `cut` bytes. `may_stand` says whether a
+/// name may be in it, and `id_of` gives the id of a
+/// subfolder: its name, how many came before it, its entries, and what its path takes.
+fn tree<'e>(
+    entries: &'e [Entry],
+    cut: usize,
+    may_stand: impl Fn(&[u8]) -> bool,
+    mut id_of: impl FnMut(&'e [u8], usize, &'e [Entry], usize) -> Result<Oid, Stop>,
+) -> Result<Tree, Stop> {
+    let mut tree = Tree { text: Vec::with_capacity(entries.len().min(1 << 12) * 48), folders: 0, complete: true };
+    let mut at = 0;
+    while let Some(entry) = entries.get(at) {
+        let rest = &entry.path[cut..];
+        let (mode, name, id) = match rest.iter().position(|byte| *byte == b'/') {
+            None => {
+                let twice = entries.get(at + 1).is_some_and(|next| next.path == entry.path);
+                if entry.stage != 0 || twice || rest.is_empty() || entry.id.is_zero() {
+                    return Err(Stop::NotATree);
+                }
+                let mode: &[u8] = match entry.mode {
+                    0o100644 => b"100644 ",
+                    0o100755 => b"100755 ",
+                    LINK => b"120000 ",
+                    GITLINK => b"160000 ",
+                    _ => return Err(Stop::NotATree),
+                };
+                tree.complete &= !entry.later;
+                at += 1;
+                (mode, rest, entry.id)
+            }
+            Some(slash) => {
+                let (folder, name) = (&entry.path[..cut + slash + 1], &rest[..slash]);
+                let file = &folder[..folder.len() - 1];
+                if name.is_empty() || entries[..at].binary_search_by(|other| other.path.as_slice().cmp(file)).is_ok() {
+                    return Err(Stop::NotATree);
+                }
+                let end = at + count_below(&entries[at..], folder);
+                let id = id_of(name, tree.folders, &entries[at..end], folder.len())?;
+                tree.folders += 1;
+                at = end;
+                (&b"40000 "[..], name, id)
+            }
+        };
+        if !may_stand(name) {
+            return Err(Stop::NotATree);
+        }
+        tree.text.extend_from_slice(mode);
+        tree.text.extend_from_slice(name);
+        tree.text.push(0);
+        tree.text.extend_from_slice(id.as_bytes());
+    }
+    Ok(tree)
+}
+
+/// A valid node and the entries below its folder, whose path (with its slash) takes `cut` bytes.
+struct Claim<'a> {
+    node: &'a Node<'a>,
+    entries: &'a [Entry],
+    cut: usize,
+}
+
+/// Whether every valid node in `root` is what the entries give.
+fn are_right(entries: &[Entry], root: &Node, ids: Format, odb: &Odb) -> Result<bool, Error> {
+    let mut claims = Vec::new();
+    if !claims_of(root, entries, 0, &mut claims) {
+        return Ok(false);
+    }
+    let threads = match entries.len() {
+        ..ONE_THREAD => 1,
+        _ => std::thread::available_parallelism().map_or(1, |count| count.get().min(4)),
+    };
+    // (the nodes come in the order of their paths, and a folder and those in it take about the same time each)
+    let share = claims.len().div_ceil(threads).max(1);
+    let answers: Vec<Result<Option<Vec<_>>, Error>> = std::thread::scope(|scope| {
+        let mut shares = claims.chunks(share);
+        let own = shares.next();
+        let others: Vec<_> = shares.map(|claims| scope.spawn(move || other_ids(claims, ids))).collect();
+        let own = own.map(|claims| other_ids(claims, ids));
+        let others = others.into_iter().map(|thread| {
+            thread
+                .join()
+                .unwrap_or_else(|_| Err(Error::from_str("a thread that compared the index's trees ended early")))
+        });
+        own.into_iter().chain(others).collect()
+    });
+    for answer in answers {
+        let Some(others) = answer? else { return Ok(false) };
+        for (node, text) in others {
+            if !has_early_modes(odb, ids, node.id, &text)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Collects the valid nodes in and below `node`. `false`: one of them is for a folder that has no entries, or for another
+/// number of them.
+fn claims_of<'a>(node: &'a Node<'a>, entries: &'a [Entry], cut: usize, claims: &mut Vec<Claim<'a>>) -> bool {
+    if node.entries >= 0 {
+        if node.entries != entries.len() as i64 {
+            return false;
+        }
+        claims.push(Claim { node, entries, cut });
+    }
+    let Some(first) = entries.first() else { return !node.children.iter().any(Node::has_valid) };
+    let above = &first.path[..cut];
+    node.children.iter().all(|child| {
+        let folder = [above, child.name, b"/"].concat();
+        let from = entries.partition_point(|entry| entry.path < folder);
+        let below = &entries[from..from + count_below(&entries[from..], &folder)];
+        if below.is_empty() { !child.has_valid() } else { claims_of(child, below, folder.len(), claims) }
+    })
+}
+
+/// A node, and the tree that the entries give for it when that has another id.
+type Other<'a> = (&'a Node<'a>, Vec<u8>);
+
+/// Of `claims`, those whose tree has another id than the node says, with that tree. `None`: one of them is no tree.
+fn other_ids<'a>(claims: &[Claim<'a>], ids: Format) -> Result<Option<Vec<Other<'a>>>, Error> {
+    let mut others = Vec::new();
+    for claim in claims {
+        // (whether a name may stand in a tree is asked where one is made: this one was made already)
+        let made = tree(
+            claim.entries,
+            claim.cut,
+            |_| true,
+            |name, place, _, _| {
+                let child = claim.node.child(name, place).filter(|child| child.entries >= 0);
+                Ok(ids.id_of(child.ok_or(Stop::NotATree)?.id)?)
+            },
+        );
+        let made = match made {
+            Ok(made) => made,
+            Err(Stop::NotATree) => return Ok(None),
+            Err(Stop::Failed(error)) => return Err(error),
+        };
+        if !made.complete || made.folders != claim.node.children.len() {
+            return Ok(None);
+        }
+        if ids.hash(ObjectType::Tree, &made.text)?.as_bytes() != claim.node.id {
+            others.push((claim.node, made.text));
+        }
+    }
+    Ok(Some(others))
+}
+
+/// Whether the tree `id` holds what `text` does but for the modes of an early Git: such a tree says 100664 where the index
+/// says 100644, and Git goes on with it as long as nothing below it changes.
+fn has_early_modes(odb: &Odb, ids: Format, id: &[u8], text: &[u8]) -> Result<bool, Error> {
+    let Ok(tree) = odb.read(ids.id_of(id)?) else { return Ok(false) };
+    Ok(tree.kind() == ObjectType::Tree && same_but_for_modes(tree.data(), text, id.len()))
+}
+
+/// Whether two trees have the same names with the same objects, of the same kinds.
+fn same_but_for_modes(mut a: &[u8], mut b: &[u8], id_len: usize) -> bool {
+    fn next<'t>(rest: &mut &'t [u8], id_len: usize) -> Option<(u32, &'t [u8])> {
+        let space = rest.iter().position(|byte| *byte == b' ')?;
+        let mode = u32::from_str_radix(std::str::from_utf8(&rest[..space]).ok()?, 8).ok()?;
+        let name = space + 1;
+        let end = name + rest[name..].iter().position(|byte| *byte == 0)? + 1 + id_len;
+        let name_and_id = rest.get(name..end)?;
+        *rest = &rest[end..];
+        Some((file_mode::recorded(mode), name_and_id))
+    }
+    while !a.is_empty() && !b.is_empty() {
+        match (next(&mut a, id_len), next(&mut b, id_len)) {
+            (Some(one), Some(other)) if one == other => {}
+            _ => return false,
+        }
+    }
+    a.is_empty() && b.is_empty()
+}
+
+/// Makes the trees that the index does not remember, and those that the store lacks.
+struct Walk<'a> {
+    repo: &'a Repository,
+    ids: Format,
+    odb: &'a Odb<'a>,
+    /// Whether the index remembers exactly what the entries give.
+    fits: bool,
+    /// How many folders the one being made is in.
+    depth: usize,
+}
+
+struct Made {
+    id: Oid,
+    /// Whether every entry below it is in it.
+    complete: bool,
+    /// The folder as the extension holds it, with those below it.
+    node: Vec<u8>,
+}
+
+impl Walk<'_> {
+    /// The tree of `entries`, as in [`tree`]. `node` is what the index remembers of it, and is right.
+    fn folder(&mut self, name: &[u8], entries: &[Entry], cut: usize, node: Option<&Node>) -> Result<Made, Stop> {
+        if self.depth > MAX_DEPTH {
+            return Err(Stop::NotATree);
+        }
+        let remembered = node.filter(|node| node.entries >= 0);
+        if let Some(node) = remembered
+            && self.are_stored(node)?
+        {
+            let mut out = Vec::new();
+            node.write(&mut out);
+            return Ok(Made { id: self.ids.id_of(node.id)?, complete: true, node: out });
+        }
+        self.depth += 1;
+        let (mut below, mut complete) = (Vec::new(), true);
+        let repo = self.repo;
+        let made = tree(
+            entries,
+            cut,
+            |name| repo.is_tree_entry_name(name),
+            |name, place, entries, cut| {
+                let made = self.folder(name, entries, cut, node.and_then(|node| node.child(name, place)))?;
+                complete &= made.complete;
+                below.extend_from_slice(&made.node);
+                Ok(made.id)
+            },
+        )?;
+        self.depth -= 1;
+        complete &= made.complete;
+        let id = self.ids.hash(ObjectType::Tree, &made.text)?;
+        let right = remembered.is_some_and(|node| node.id == id.as_bytes());
+        self.fits &= right == complete && node.is_some_and(|node| node.children.len() == made.folders);
+        // (as Git: a file whose object is missing ends the write where its folder's tree is made, and is not looked at
+        // where the tree is known; a submodule's commit is never looked at)
+        let there = self.odb.exists(id);
+        if !(right && there) {
+            let mut files = entries.iter().filter(|entry| !entry.path[cut..].contains(&b'/') && entry.mode != GITLINK);
+            if !files.all(|entry| self.odb.read_header(entry.id).is_ok_and(|(_, kind)| kind == ObjectType::Blob)) {
+                return Err(Stop::NotATree);
+            }
+        }
+        if !there {
+            self.odb.write(ObjectType::Tree, &made.text)?;
+        }
+        let mut node = [name, b"\0"].concat();
+        let count = if complete { entries.len() as i64 } else { -1 };
+        node.extend_from_slice(format!("{count} {}\n", made.folders).as_bytes());
+        if complete {
+            node.extend_from_slice(id.as_bytes());
+        }
+        node.extend_from_slice(&below);
+        Ok(Made { id, complete, node })
+    }
+
+    fn are_stored(&self, node: &Node) -> Result<bool, Error> {
+        if !self.odb.exists(self.ids.id_of(node.id)?) {
+            return Ok(false);
+        }
+        for child in &node.children {
+            if !self.are_stored(child)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deep folders are libgit2's work, with the same answer.
+    #[test]
+    fn deep_folders_give_the_tree_that_libgit2_makes() {
+        let folder = std::env::temp_dir().join(format!("simplegit-deep-index-{}", crate::revisions::unique_name()));
+        let repo = Repository::init(&folder).unwrap();
+        let ids = Format::of(&repo).unwrap();
+        let blob = repo.blob(b"text\n").unwrap();
+        // (a path of 10,000 bytes is no path on Windows)
+        for depth in [MAX_DEPTH - 1, MAX_DEPTH, MAX_DEPTH + 1, 1_500, if cfg!(windows) { 1_500 } else { 5_000 }] {
+            let index = || {
+                let mut index = ids.new_index().unwrap();
+                for path in [[&b"a/".repeat(depth)[..], b"f"].concat(), b"z".to_vec()] {
+                    let time = git2::IndexTime::new(0, 0);
+                    let entry = git2::IndexEntry {
+                        ctime: time,
+                        mtime: time,
+                        dev: 0,
+                        ino: 0,
+                        mode: 0o100644,
+                        uid: 0,
+                        gid: 0,
+                        file_size: 0,
+                        id: blob,
+                        flags: 0,
+                        flags_extended: 0,
+                        path,
+                    };
+                    index.add(&entry).unwrap();
+                }
+                index
+            };
+            let (mut ours, mut theirs) = (index(), index());
+            let right = theirs.write_tree_to(&repo).unwrap();
+            assert_eq!(write(&repo, &mut ours, false).unwrap(), right, "{depth} folders");
+            forget_if_wrong(&repo, &mut ours).unwrap();
+            assert_eq!(write(&repo, &mut ours, false).unwrap(), right, "{depth} folders, remembered");
+        }
+        drop(repo);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}

@@ -8,14 +8,17 @@ use crate::cancel::{Cancel, Cancelled};
 use crate::config_value::{self, Choose, Read};
 use crate::network_auth::{NetworkSettings, StoredCredential};
 use crate::network_error::{
-    CertificateChanged, HostKeyChanged, NeedsPassphrase, NeedsSignIn, RedirectRefused, SignInReason, TimedOut,
-    UnknownHostKey, UntrustedCertificate, refused,
+    CertificateChanged, HostKeyChanged, NeedsPassphrase, NeedsSignIn, RedirectRefused, SignInReason, SshPurpose,
+    TimedOut, UnknownHostKey, UntrustedCertificate, refused,
 };
 use crate::network_policy::{RemoteSettings, check_remote, is_http, is_ssh};
 use crate::network_ssh::{
     Context, DiskFiles, HostKeyCheck, SshSettings, Strict, certificate_next_to, check_host_key, fingerprint,
     is_security_key, key_needs_passphrase, key_type_of, read_known_hosts, resolve, system_ssh_directory,
 };
+use crate::network_ssh_address::Address;
+use crate::network_ssh_choice;
+use crate::network_ssh_program::{self, Program};
 use crate::process::git_error;
 use crate::transport::{GitAuthentication, GitAuthenticationKind, Url};
 use anyhow::Result;
@@ -71,6 +74,47 @@ enum SshMethod {
 /// with only `x.pub` beside it) whose private half the agent holds: then the agent's key with that public half.
 /// A configured key comes before the agent's other keys, the default ones after them; `IdentitiesOnly` leaves the rest of
 /// the agent out.
+fn ssh_methods(profile: Option<&GitAuthentication>, ssh: Option<&SshSettings>, home: Option<&Path>) -> Vec<SshMethod> {
+    let key_of = |path: &Path| {
+        let mut public = path.as_os_str().to_os_string();
+        public.push(".pub");
+        let public = PathBuf::from(public);
+        SshMethod::Key { private: path.to_path_buf(), public: public.is_file().then_some(public) }
+    };
+    match profile.map(|profile| (profile.kind, &profile.key_path)) {
+        Some((GitAuthenticationKind::OpenSshKey, key)) => key.iter().map(|path| key_of(Path::new(path))).collect(),
+        Some((GitAuthenticationKind::OpenSshAgent | GitAuthenticationKind::Pageant, _)) => vec![SshMethod::Agent],
+        _ => default_ssh_methods(ssh, home),
+    }
+}
+
+/// Why libssh2 cannot sign in with this key as OpenSSH would, and the words for libgit2: a security key, or a key with a
+/// certificate beside it.
+fn only_openssh_can_use(private: &Path) -> Option<(anyhow::Error, &'static str)> {
+    if is_security_key(private) {
+        let refusal = refused(
+            "IdentityFile (security key)",
+            format!(
+                "The key {} is a security key (FIDO), which needs OpenSSH, and no ssh program was found. Install OpenSSH, or \
+                 use another key for this host.",
+                private.display()
+            ),
+        );
+        return Some((refusal, "a security key cannot be used"));
+    }
+    let certificate = certificate_next_to(private)?;
+    let refusal = refused(
+        "CertificateFile",
+        format!(
+            "OpenSSH would offer the certificate {} with the key {}; Simple Git Desktop cannot offer it without an ssh \
+             program, and none was found. Install OpenSSH, rename or remove the certificate, or use another key.",
+            certificate.display(),
+            private.display()
+        ),
+    );
+    Some((refusal, "a certificate cannot be used"))
+}
+
 fn default_ssh_methods(ssh: Option<&SshSettings>, home: Option<&Path>) -> Vec<SshMethod> {
     let key_of = |path: &Path| {
         let mut public = path.as_os_str().to_os_string();
@@ -267,8 +311,14 @@ struct LinkState {
     current_url: RefCell<Option<String>>,
     /// The user name the address carries, if it names one (libgit2 gives it to every credentials callback).
     address_user: RefCell<Option<String>>,
-    /// A push has sent its pack: from here every failure may have reached the remote.
+    /// A push was given to the transport: from here every failure may have reached the remote, unless the transport knows
+    /// better (`Link::is_pack_sent`).
     pack_sent: Cell<bool>,
+    /// A part of a pack was.
+    pack_written: Cell<bool>,
+    /// (Windows) A sign-in was asked for after that. The server has refused the push, and WinHTTP's client repeats the request
+    /// with the sign-in and without the pack, so whatever it says then, the remote was not changed.
+    refused_after_pack: Cell<bool>,
 }
 
 /// What one connection to a remote needs.
@@ -284,9 +334,13 @@ pub(crate) struct Link<'a> {
     port: u16,
     ssh: Option<SshSettings>,
     ssh_user: Option<String>,
+    /// The person's own ssh program makes the connection, not libssh2.
+    program: Option<std::sync::Arc<Program>>,
     home: Option<PathBuf>,
     profile: Option<&'a GitAuthentication>,
     state: LinkState,
+    /// The waits for the server on this thread ask for this operation.
+    waits: crate::network_wait::Waits,
 }
 
 /// The pieces of an SSH address.
@@ -299,30 +353,53 @@ struct SshAddress {
     scp: bool,
 }
 
-fn parse_ssh_address(url: &str) -> Option<SshAddress> {
-    if let Some(parsed) = Url::parse(url) {
-        let user = (!parsed.user_info.is_empty()).then(|| parsed.user_info.split(':').next().unwrap_or("").to_string());
-        let path =
-            if parsed.query.is_empty() { parsed.path.clone() } else { format!("{}?{}", parsed.path, parsed.query) };
-        return Some(SshAddress { user, host: parsed.host, port: parsed.port, path, scp: false });
-    }
-    let (user, rest) = match url.split_once('@') {
-        Some((user, rest)) if !user.contains(['/', ':']) => (Some(user.to_string()), rest),
-        _ => (None, url),
+/// `Address` alone says which server it is, for the settings, the questions and both ways of connecting.
+fn parse_ssh_address(url: &str) -> Result<SshAddress> {
+    let address = Address::read_for_the_built_in(url)?;
+    let (user, host) = address.user_and_host();
+    let scp = !url.contains("://");
+    // (the path as it was typed, where the slash it begins with was typed as one)
+    let ends_with_a_slash = |url: &str| {
+        let server = url.split('/').nth(2).unwrap_or_default().to_ascii_lowercase();
+        !server.contains("%2f") && !server.contains(['?', '#'])
     };
-    let (host, path) = rest.split_once(':')?;
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    Some(SshAddress { user, host: host.to_string(), port: None, path: path.to_string(), scp: true })
+    let path = match Url::parse(url).filter(|_| ends_with_a_slash(url)) {
+        Some(parsed) if parsed.query.is_empty() => parsed.path,
+        Some(parsed) => format!("{}?{}", parsed.path, parsed.query),
+        None => {
+            let path = String::from_utf8(address.path.clone())
+                .map_err(|_| refused("remote URL", "its path is not valid text"))?;
+            match scp {
+                true => path,
+                // (it is read as an address again)
+                false => format!("{}{}", if path.starts_with('/') { "" } else { "/" }, path.replace('%', "%25")),
+            }
+        }
+    };
+    Ok(SshAddress {
+        user: user.filter(|user| !user.is_empty()).map(str::to_string),
+        host: if scp { host.to_string() } else { host.to_ascii_lowercase() },
+        port: address.port.as_ref().and_then(|port| port.trim_start().parse().ok()),
+        path,
+        scp,
+    })
 }
 
 /// The address with `ssh_config` applied: another host name, a user, a port.
-fn rewrite_ssh_url(address: &SshAddress, settings: &SshSettings) -> String {
+/// Fails when libgit2 could read another server in it, or none.
+fn rewrite_ssh_url(address: &SshAddress, settings: &SshSettings) -> Result<String> {
     let host = settings.host_name.clone().unwrap_or_else(|| address.host.clone());
     let user = address.user.clone().or_else(|| settings.user.clone());
     let port = address.port.or(settings.port);
-    let user_part = user.map(|user| format!("{user}@")).unwrap_or_default();
-    let host_part = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host };
-    match (address.scp, port.filter(|port| *port != 22)) {
+    let host_part = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.clone() };
+    let is_short = address.scp && port.is_none_or(|port| port == 22);
+    // (libgit2 decodes the user of ssh://, and takes the one of the short kind as it stands)
+    let user_part = match &user {
+        Some(user) if is_short => format!("{user}@"),
+        Some(user) => format!("{}@", encoded_user(user)),
+        None => String::new(),
+    };
+    let made = match (address.scp, port.filter(|port| *port != 22)) {
         (true, None) => format!("{user_part}{host_part}:{}", address.path),
         (true, Some(port)) => {
             // `ssh://` has no relative paths: `~/` is the form libgit2 turns back into a home-relative one
@@ -334,22 +411,41 @@ fn rewrite_ssh_url(address: &SshAddress, settings: &SshSettings) -> String {
             let port_part = port.map(|port| format!(":{port}")).unwrap_or_default();
             format!("ssh://{user_part}{host_part}{port_part}{}", address.path)
         }
-    }
+    };
+    crate::one_server::check_built_in(&made, user.as_deref(), &host, port.unwrap_or(22))?;
+    Ok(made)
 }
 
-/// The address without a password (Git writes that form to FETCH_HEAD and shows it in messages).
-pub(crate) fn anonymize_url(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
-    let (authority, tail) = match rest.find('/') {
-        Some(slash) => (&rest[..slash], &rest[slash..]),
-        None => (rest, ""),
+/// Everything that could mean something in an address as `%40`.
+fn encoded_user(user: &str) -> String {
+    let encoded = |c: u8| match c.is_ascii_alphanumeric() || b"-._~".contains(&c) {
+        true => char::from(c).to_string(),
+        false => format!("%{c:02X}"),
     };
-    match authority.rfind('@') {
-        Some(at) if authority[..at].contains(':') || scheme.starts_with("http") => {
-            format!("{scheme}://{}{tail}", &authority[at + 1..])
-        }
-        _ => url.to_string(),
+    user.bytes().map(encoded).collect()
+}
+
+/// The address without the user name and the password, as Git writes it to FETCH_HEAD and a clone's log and shows it in messages:
+/// of an address with a scheme, and of `user@host:path`. A folder stays as it is. (The test
+/// `passwords_are_left_out_of_displayed_addresses` has what Git wrote for each kind.) Everything up to the last `@` of the
+/// server's part goes: Git leaves what follows the first one, which can be the end of a password. For ssh the server is the one
+/// that `Address` finds.
+pub(crate) fn anonymize_url(url: &str) -> String {
+    if let Some(shown) = Address::without_the_user(url) {
+        return shown;
     }
+    let (scheme, rest) = match url.find("://") {
+        Some(at) => url.split_at(at + 3),
+        None => ("", url),
+    };
+    let slash = rest.find('/').unwrap_or(rest.len());
+    let Some(user) = rest[..slash].rfind('@') else { return url.to_string() };
+    let shown = &rest[user + 1..];
+    // (without a scheme an address has its colon before the first slash; anything else is a folder)
+    if scheme.is_empty() && !rest[user + 1..slash].contains(':') {
+        return url.to_string();
+    }
+    format!("{scheme}{shown}")
 }
 
 impl<'a> Link<'a> {
@@ -364,25 +460,26 @@ impl<'a> Link<'a> {
     ) -> Result<Link<'a>> {
         let settings = check_remote(git, config, url)?;
         git.apply_network_timeouts();
+        let waits = crate::network_wait::begin(cancel, git.server_work_limit());
         let home = home_directory(git);
         let mut link = Link {
             git,
             cancel,
             settings,
-            display_url: anonymize_url(url),
+            display_url: crate::config_value::shown_address(&anonymize_url(url)),
             connect_url: url.to_string(),
             host: String::new(),
             port: 0,
             ssh: None,
             ssh_user: None,
+            program: None,
             home,
             profile,
             state: LinkState::default(),
+            waits,
         };
-        if is_ssh(url)
-            && crate::network_policy::local_path(url).is_none()
-            && let Some(address) = parse_ssh_address(url)
-        {
+        if is_ssh(url) && crate::network_policy::local_path(url).is_none() {
+            let address = parse_ssh_address(url)?;
             let files = DiskFiles;
             // (a name that is not text stands in the context as one no rule means, and is refused where it is needed)
             let local =
@@ -397,8 +494,36 @@ impl<'a> Link<'a> {
                     .map(|folder| folder.join("ssh_config")),
                 files: &files,
             };
-            let resolved = resolve(&context)?;
-            link.connect_url = rewrite_ssh_url(&address, &resolved);
+            let (resolved, needs_openssh) = match resolve(&context) {
+                Ok(resolved) => (resolved, None),
+                Err(error) if crate::network_error::network_refused(&error).is_some() => {
+                    (SshSettings::default(), Some(error))
+                }
+                Err(error) => return Err(error),
+            };
+            // (without an `ssh` the other keys are still tried, and this one is refused when its turn comes)
+            let needs_openssh = needs_openssh.or_else(|| {
+                let methods = ssh_methods(link.profile, Some(&resolved), link.home.as_deref());
+                let key = |method: &SshMethod| match method {
+                    SshMethod::Key { private, .. } => only_openssh_can_use(private),
+                    _ => None,
+                };
+                let (refusal, _) = methods.iter().find_map(key)?;
+                network_ssh_program::is_installed(git).then_some(refusal)
+            });
+            if let Some(choice) = network_ssh_choice::choose(git, config, link.profile, needs_openssh)? {
+                // (ssh reads its own settings: it gets the address as it is written)
+                let program = Program::new(git, choice, url, &address.host, cancel)?;
+                link.connect_url = program.connect_url();
+                link.host = address.host;
+                link.port = address.port.unwrap_or(22);
+                link.program = Some(program);
+                if let Some(profile) = link.profile {
+                    link.check_profile(profile, url)?;
+                }
+                return Ok(link);
+            }
+            link.connect_url = rewrite_ssh_url(&address, &resolved)?;
             link.host = resolved.host_name.clone().unwrap_or_else(|| address.host.clone());
             link.port = address.port.or(resolved.port).unwrap_or(22);
             link.ssh_user = match address.user.or_else(|| resolved.user.clone()) {
@@ -439,6 +564,18 @@ impl<'a> Link<'a> {
         Ok(())
     }
 
+    /// The folder an ssh program starts in: the top of the worktree, or the repository when it is bare.
+    pub(crate) fn start_in(&self, repo: &git2::Repository) {
+        if let Some(program) = &self.program {
+            program.start_in(repo.workdir().unwrap_or_else(|| repo.path()));
+        }
+    }
+
+    /// The person's ssh program ended with an error although everything was transferred: its words, for the message.
+    pub(crate) fn ended_badly(&self) -> Option<String> {
+        self.program.as_ref().and_then(|program| program.ended_badly())
+    }
+
     /// Starts the counting of tries again: a new connection asks for its own sign-in.
     pub(crate) fn new_connection(&self) {
         self.state.http_tries.set(0);
@@ -452,13 +589,43 @@ impl<'a> Link<'a> {
         *self.state.last_key.borrow_mut() = None;
         *self.state.error.borrow_mut() = None;
         self.state.pack_sent.set(false);
+        self.state.pack_written.set(false);
+        self.state.refused_after_pack.set(false);
+        self.waits.nothing_is_pushed();
     }
 
-    /// A push has sent (or is sending) its pack: what it has to say from here on is "may have reached the remote".
+    /// A push that does something without a pack, or with the first bytes of one, goes to the transport now.
     pub(crate) fn mark_pack_sent(&self) {
         self.state.pack_sent.set(true);
-        // the pack goes out only after the server accepted the request that asked for the push
-        self.confirm_sent();
+    }
+
+    /// The transport has taken a part of the pack.
+    pub(crate) fn mark_pack_written(&self) {
+        self.state.pack_sent.set(true);
+        self.state.pack_written.set(true);
+    }
+
+    /// How much of a push over http may stay in memory, to be sent again after a sign-in.
+    pub(crate) fn keep_of_a_push(&self, config: &Config) -> Result<()> {
+        if self.is_http() {
+            self.waits.keep_of_a_push(crate::network_policy::push_kept_in_memory(config, &self.connect_url)?);
+        }
+        Ok(())
+    }
+
+    fn is_http(&self) -> bool {
+        crate::transport::Url::parse(&self.connect_url)
+            .is_some_and(|url| matches!(url.scheme.as_str(), "http" | "https"))
+    }
+
+    /// The transport was given the push (it may still have it all: `is_pack_sent`).
+    pub(crate) fn is_push_given(&self) -> bool {
+        self.state.pack_sent.get()
+    }
+
+    /// See `LinkState::refused_after_pack`.
+    pub(crate) fn is_refused_after_pack(&self) -> bool {
+        self.state.refused_after_pack.get()
     }
 
     /// The server answered with a success after it was given a sign-in (data came back, or the push goes on).
@@ -467,8 +634,14 @@ impl<'a> Link<'a> {
         self.network().confirm_sent(&url);
     }
 
+    /// Whether the remote may have got something of the push. libgit2's own http client says so itself, from the first byte of
+    /// the request that carries the push, and takes it back when that was refused for want of a sign-in. Of the others only
+    /// what they were given is known.
     pub(crate) fn is_pack_sent(&self) -> bool {
-        self.state.pack_sent.get()
+        if cfg!(not(windows)) && self.is_http() {
+            return self.waits.push_request() != crate::network_wait::PushRequest::Nothing;
+        }
+        self.state.pack_sent.get() && !self.is_refused_after_pack()
     }
 
     pub(crate) fn is_ssh(&self) -> bool {
@@ -531,22 +704,7 @@ impl<'a> Link<'a> {
 
     /// The methods to try for SSH, in order.
     fn ssh_methods(&self) -> Vec<SshMethod> {
-        let key_of = |path: &Path| {
-            let mut public = path.as_os_str().to_os_string();
-            public.push(".pub");
-            let public = PathBuf::from(public);
-            SshMethod::Key { private: path.to_path_buf(), public: public.is_file().then_some(public) }
-        };
-        if let Some(profile) = self.profile {
-            match profile.kind {
-                GitAuthenticationKind::OpenSshKey => {
-                    return profile.key_path.iter().map(|path| key_of(Path::new(path))).collect();
-                }
-                GitAuthenticationKind::OpenSshAgent | GitAuthenticationKind::Pageant => return vec![SshMethod::Agent],
-                _ => {}
-            }
-        }
-        default_ssh_methods(self.ssh.as_ref(), self.home.as_deref())
+        ssh_methods(self.profile, self.ssh.as_ref(), self.home.as_deref())
     }
 
     /// Whether the sign-in sent last (and refused) is one the system's store holds.
@@ -570,6 +728,9 @@ impl<'a> Link<'a> {
                 ),
                 "the Authorization header of http.extraHeader was refused",
             ));
+        }
+        if cfg!(windows) && self.state.pack_written.get() {
+            self.state.refused_after_pack.set(true);
         }
         let tries = self.state.http_tries.get();
         self.state.http_tries.set(tries + 1);
@@ -699,36 +860,16 @@ impl<'a> Link<'a> {
                     if self.state.agent_keys_refused.borrow().contains(&private) {
                         continue;
                     }
-                    if is_security_key(&private) {
-                        return Err(self.fail(
-                            refused(
-                                "IdentityFile (security key)",
-                                format!(
-                                    "The key {} is a security key (FIDO), which needs OpenSSH's provider; Simple Git \
-                                     Desktop cannot sign with it. Use another key for this host.",
-                                    private.display()
-                                ),
-                            ),
-                            "a security key cannot be used",
-                        ));
-                    }
-                    if let Some(certificate) = certificate_next_to(&private) {
-                        return Err(self.fail(
-                            refused(
-                                "CertificateFile",
-                                format!(
-                                    "OpenSSH would offer the certificate {} with the key {}; Simple Git Desktop does not \
-                                     offer certificates. Rename or remove the certificate, or use another key.",
-                                    certificate.display(),
-                                    private.display()
-                                ),
-                            ),
-                            "a certificate cannot be used",
-                        ));
+                    if let Some((refusal, message)) = only_openssh_can_use(&private) {
+                        return Err(self.fail(refusal, message));
                     }
                     let passphrase = self.network().passphrase(&private);
                     if passphrase.is_none() && key_needs_passphrase(&private) {
-                        let needs = NeedsPassphrase { key_path: private.clone(), rejected: false };
+                        let needs = NeedsPassphrase {
+                            key_path: private.clone(),
+                            rejected: false,
+                            purpose: SshPurpose::Connect,
+                        };
                         *self.state.needs_passphrase.borrow_mut() = Some(needs.clone());
                         // The agent may hold this very key: it is tried before the person is asked. Nothing else is tried
                         // after this key (going on with other keys would sign in as another identity than the one asked
@@ -899,7 +1040,7 @@ impl<'a> Link<'a> {
             Some(crate::network_policy::proxy::proxy_for(self.git, config, &self.connect_url, remote)?);
         // (all settings for the address, user name included, are read by now) libgit2 answers a refusal with the sign-in in
         // the address by itself; beside the person's own header Git sends none
-        if self.has_own_authorization() {
+        if self.has_own_authorization() && !self.is_ssh() {
             self.connect_url = anonymize_url(&self.connect_url);
         }
         Ok(())
@@ -946,9 +1087,18 @@ impl<'a> Link<'a> {
         if self.cancel.is_cancelled() {
             return anyhow::Error::new(Cancelled);
         }
+        if let Some(theirs) = self.program.as_ref().and_then(|program| program.explain()) {
+            return theirs;
+        }
         // The code decides. Where libgit2 has none, its own words do, and only as a whole message or at its start: the rest
         // of a message can be an address, a redirect's target or what a server said, and any of them may hold "401".
         let message = error.message().to_string();
+        // (an SSH server's words are its own, whatever they look like)
+        if error.class() == git2::ErrorClass::Http
+            && let Some(limited) = self.settings.retries.error_of(&message, &self.display_url)
+        {
+            return limited;
+        }
         let ssh = libssh2_words(&error);
         let net = error.class() == git2::ErrorClass::Net;
         // libgit2 gives a code for a timeout of its own sockets and of WinHTTP (patched, see third_party), but not when it
@@ -997,10 +1147,10 @@ impl<'a> Link<'a> {
         let ssh_says = |words: &str| ssh.as_ref().is_some_and(|(_, said)| said.contains(words));
         if ssh_says("wrong passphrase") || ssh_says("unable to extract public key") {
             if let Some((path, true)) = self.state.last_key.borrow().clone() {
-                return NeedsPassphrase { key_path: path, rejected: true }.into();
+                return NeedsPassphrase { key_path: path, rejected: true, purpose: SshPurpose::Connect }.into();
             }
             if let Some((path, false)) = self.state.last_key.borrow().clone() {
-                return NeedsPassphrase { key_path: path, rejected: false }.into();
+                return NeedsPassphrase { key_path: path, rejected: false, purpose: SshPurpose::Connect }.into();
             }
         }
         if ssh_says("unable to exchange encryption keys") {
@@ -1023,9 +1173,10 @@ impl<'a> Link<'a> {
         if error.code() == git2::ErrorCode::Certificate && message.starts_with("the certificate of the proxy ") {
             return git_error(
                 format!(
-                    "fatal: unable to access '{}': {message}. Nothing was sent. An exception can't be made for a proxy: add \
+                    "fatal: unable to access '{}': {}. Nothing was sent. An exception can't be made for a proxy: add \
                      its certificate authority to the ones your system trusts.",
-                    self.display_url
+                    self.display_url,
+                    crate::config_value::said(&error)
                 ),
                 128,
             );
@@ -1057,7 +1208,7 @@ impl<'a> Link<'a> {
         // The proxy's own question (407). Its sign-in stands in the proxy's address; the server's is not asked for, and is
         // never sent to the proxy.
         let http = error.class() == git2::ErrorClass::Http;
-        // (http.c, patched, see third_party: on Windows it is WinHTTP that knows them)
+        // (libgit2's http.c, patched, see third_party: on Windows it is WinHTTP that knows them)
         if http && message == "proxy requires a Windows or Kerberos sign-in that we do not support" {
             return refused(
                 "proxy",
@@ -1102,8 +1253,8 @@ impl<'a> Link<'a> {
                 128,
             );
         }
-        // http.c gives the code with every refusal. winhttp.c loses it when a request can't be set up, and when no sign-in was
-        // found. The replays are counted for redirects too: they are about a sign-in only when one was asked for.
+        // libgit2's http.c gives the code with every refusal. Its winhttp.c loses it when a request can't be set up, and when no
+        // sign-in was found. The replays are counted for redirects too: they are about a sign-in only when one was asked for.
         let refused_without_a_code = match message.as_str() {
             "request failed with status code: 401" | "invalid authentication scheme" => http,
             "too many redirects or authentication replays" => http && self.state.http_tries.get() != 0,
@@ -1142,7 +1293,9 @@ impl<'a> Link<'a> {
             }
             return git_error(format!("Permission denied: {} did not accept the sign-in ({message}).", self.host), 128);
         }
-        git_error(format!("fatal: unable to access '{}': {message}", self.display_url), 128)
+        // (over SSH they are the server's own words)
+        let words = if error.class() == git2::ErrorClass::Ssh { message } else { crate::config_value::said(&error) };
+        git_error(format!("fatal: unable to access '{}': {words}", self.display_url), 128)
     }
 
     fn known_key_types(&self) -> Vec<String> {
@@ -1175,6 +1328,29 @@ fn libssh2_words(error: &GitError) -> Option<(&'static str, String)> {
     })
 }
 
+/// What to say when the answer to the request with a push, or to the small one before it, was a redirect. The answer was read, so
+/// more is known than that the push may have arrived; what the server did with it is not said. Git does not follow it either
+/// (exit code 1, `HTTP 301`).
+pub(crate) fn redirect_of_a_push(error: &GitError) -> Option<String> {
+    let message = error.message();
+    let known =
+        redirect_refused_in(message).map(|redirect| crate::config_value::shown_address(&anonymize_url(&redirect.to)));
+    if known.is_none() && message != "unexpected redirect" {
+        return None;
+    }
+    let (place, advice) = match &known {
+        Some(to) => {
+            let to = to.strip_suffix("/git-receive-pack").unwrap_or(to);
+            (to, format!(" If you trust {to}, change the remote's address to it."))
+        }
+        None => ("another address", String::new()),
+    };
+    Some(format!(
+        "The server sent the push to {place} and did not report taking it. Simple Git Desktop does not follow that, and nothing \
+         was sent there.{advice}"
+    ))
+}
+
 /// The `cannot redirect from '<from>' to '<to>'` of `git_net_url_apply_redirect` (libgit2, see third_party).
 fn redirect_refused_in(message: &str) -> Option<RedirectRefused> {
     let rest = message.strip_prefix("cannot redirect from '")?;
@@ -1202,6 +1378,10 @@ impl Git {
                 std::io::ErrorKind::PermissionDenied,
                 "StrictHostKeyChecking yes: the key has to be added to known_hosts by the person",
             ));
+        }
+        if key.key.is_empty() {
+            self.network().approve_ssh_host(key); // the ssh program writes the file when the app says yes
+            return Ok(());
         }
         let name = key.alias.as_deref().unwrap_or(&key.host);
         // an alias is written as it is, without a port (as OpenSSH looks it up)
@@ -1241,15 +1421,57 @@ mod tests {
             ..Default::default()
         };
         let scp = parse_ssh_address("alias:owner/repo.git").unwrap();
-        assert_eq!(rewrite_ssh_url(&scp, &settings), "ssh://deploy@real.example.com:2222/~/owner/repo.git");
+        assert_eq!(rewrite_ssh_url(&scp, &settings).unwrap(), "ssh://deploy@real.example.com:2222/~/owner/repo.git");
         let scp_user = parse_ssh_address("me@alias:/srv/repo.git").unwrap();
-        assert_eq!(rewrite_ssh_url(&scp_user, &settings), "ssh://me@real.example.com:2222/srv/repo.git");
+        assert_eq!(rewrite_ssh_url(&scp_user, &settings).unwrap(), "ssh://me@real.example.com:2222/srv/repo.git");
         let url = parse_ssh_address("ssh://alias/owner/repo.git").unwrap();
-        assert_eq!(rewrite_ssh_url(&url, &settings), "ssh://deploy@real.example.com:2222/owner/repo.git");
+        assert_eq!(rewrite_ssh_url(&url, &settings).unwrap(), "ssh://deploy@real.example.com:2222/owner/repo.git");
         let none = SshSettings::default();
-        assert_eq!(rewrite_ssh_url(&scp, &none), "alias:owner/repo.git");
+        assert_eq!(rewrite_ssh_url(&scp, &none).unwrap(), "alias:owner/repo.git");
         let url_port = parse_ssh_address("ssh://git@h:2200/x").unwrap();
-        assert_eq!(rewrite_ssh_url(&url_port, &settings), "ssh://git@real.example.com:2200/x");
+        assert_eq!(rewrite_ssh_url(&url_port, &settings).unwrap(), "ssh://git@real.example.com:2200/x");
+    }
+
+    /// The server is the one `Address` finds, and libgit2 gets it in a form that has one reading.
+    #[test]
+    fn the_built_in_ssh_connection_gets_a_plain_address() {
+        let none = SshSettings::default();
+        let made = |url: &str| parse_ssh_address(url).and_then(|address| rewrite_ssh_url(&address, &none));
+        for (url, expected) in [
+            ("ssh://h%2etest/a", "ssh://h.test/a"),
+            ("ssh://[h.test]/a", "ssh://h.test/a"),
+            ("ssh://[h.test:2222]/a", "ssh://h.test:2222/a"),
+            ("ssh://[u@h.test]:2222/a", "ssh://u@h.test:2222/a"),
+            ("[u@h.test:2222]:a", "ssh://u@h.test:2222/~/a"),
+            ("[u@::1]:a", "u@[::1]:a"),
+            ("ssh://u@[::1]/a", "ssh://u@[::1]/a"),
+            ("ssh://u:s3cret@h.test:2222/a", "ssh://u@h.test:2222/a"),
+            ("ssh://u:s3cret@[::1]:2222/a", "ssh://u@[::1]:2222/a"),
+            ("ssh://u%40corp@h.test/a", "ssh://u%40corp@h.test/a"),
+            ("ssh://CORP%5Cu@h.test/a", "ssh://CORP%5Cu@h.test/a"),
+            ("ssh://x#@h.test/a", "ssh://x%23@h.test/a"),
+            ("ssh://h.test:+22/a", "ssh://h.test/a"),
+            ("ssh://h.test%2fb/a", "ssh://h.test/b/a"),
+            ("u@h.test:a b", "u@h.test:a b"),
+        ] {
+            assert_eq!(made(url).unwrap(), expected, "{url}");
+        }
+        for url in [
+            "ssh://h.test:99999/a",
+            "ssh://h.test:-1/a",
+            "ssh://h.test:22x/a",
+            "ssh://[fe80::1%25eth0]/a",
+            "ssh://h.test%23x/a",
+            "h!x:a",
+            "a@b@h.test:a",
+        ] {
+            let said = made(url).unwrap_err().to_string();
+            assert!(said.contains("core.sshCommand") && !said.contains("h.test"), "{url}: {said}");
+        }
+        for url in ["ssh://-h/a", "-h:a", "ssh://-u:s3cret@h.test/a", "h.test:-a", "ssh://h.test"] {
+            let said = made(url).unwrap_err().to_string();
+            assert!(!said.contains("s3cret") && !said.contains("core.sshCommand"), "{url}: {said}");
+        }
     }
 
     fn key_home(name: &str, keys: &[&str]) -> PathBuf {
@@ -1593,7 +1815,7 @@ mod tests {
                     let error = link.map_error(git2::Error::new(code, class, &message));
                     assert_eq!(
                         format!("{error:#}"),
-                        format!("fatal: unable to access '{url}': {message}"),
+                        format!("fatal: unable to access '{}': {message}", url.replacen("git@", "", 1)),
                         "{class:?}"
                     );
                 }
@@ -1601,7 +1823,7 @@ mod tests {
         }
     }
 
-    /// The refusals themselves, with the codes and words of http.c, winhttp.c and ssh_libssh2.c.
+    /// The refusals themselves, with the codes and words of libgit2's http.c, winhttp.c and ssh_libssh2.c.
     #[test]
     fn a_refused_sign_in_is_still_known() {
         use git2::ErrorClass::{Http, Net, Ssh};
@@ -1857,7 +2079,31 @@ mod tests {
     fn passwords_are_left_out_of_displayed_addresses() {
         assert_eq!(anonymize_url("https://user:secret@example.com/r.git"), "https://example.com/r.git");
         assert_eq!(anonymize_url("https://user@example.com/r.git"), "https://example.com/r.git");
-        assert_eq!(anonymize_url("ssh://git@example.com/r.git"), "ssh://git@example.com/r.git");
-        assert_eq!(anonymize_url("git@example.com:r.git"), "git@example.com:r.git");
+        // what Git 2.56.1 writes to FETCH_HEAD for each
+        for (address, shown) in [
+            ("ssh://git@example.com/r.git", "ssh://example.com/r.git"),
+            ("ssh://git:secret@example.com:22/r.git", "ssh://example.com:22/r.git"),
+            ("git@example.com:r.git", "example.com:r.git"),
+            ("git@example.com:/a/r.git", "example.com:/a/r.git"),
+            ("git@[::1]:/a/r.git", "[::1]:/a/r.git"),
+            ("ssh://git@[::1]/a/r.git", "ssh://[::1]/a/r.git"),
+            ("file://x@y/a/r.git", "file://y/a/r.git"),
+            ("example.com:r.git", "example.com:r.git"),
+            ("https://example.com/a@b/r.git", "https://example.com/a@b/r.git"),
+            ("/a/b@c:d/r.git", "/a/b@c:d/r.git"),
+            ("../a@b", "../a@b"),
+            ("a@b", "a@b"),
+            // (Git leaves half of the bracket, and an encoded user)
+            ("ssh://[git@example.com]:22/a", "ssh://[example.com]:22/a"),
+            ("[git@example.com:22]:a", "[example.com:22]:a"),
+            ("ssh://git:secret%40example.com/a", "ssh://example.com/a"),
+            ("a@b@example.com:r.git", "example.com:r.git"),
+            // (no server for ssh here, but it can be a password)
+            ("git:secret@example.com:r.git", "example.com:r.git"),
+        ] {
+            assert_eq!(anonymize_url(address), shown);
+        }
+        // (not as Git, which shows `ss@example.com`)
+        assert_eq!(anonymize_url("https://user:secret@pa@ss@example.com/r.git"), "https://example.com/r.git");
     }
 }

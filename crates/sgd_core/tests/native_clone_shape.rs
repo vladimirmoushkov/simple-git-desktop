@@ -149,3 +149,139 @@ fn a_server_head_that_names_no_branch_is_guessed_as_git_with_protocol_0_guesses(
         );
     }
 }
+
+/// Everything of a clone that says what its references are: the files and folders below `refs` and `logs`, `packed-refs`,
+/// `HEAD` and the other files at the top, byte for byte; of a reflog line all but who wrote it and when.
+fn references(clone: &Path) -> Vec<(String, String)> {
+    fn walk(base: &Path, at: &Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(at).into_iter().flatten().flatten() {
+            let (path, name) = (entry.path(), text(entry.path().strip_prefix(base).unwrap()));
+            if path.is_dir() {
+                out.push((format!("{name}/"), String::new()));
+                walk(base, &path, out);
+            } else if !name.starts_with("logs/") {
+                out.push((name, String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned()));
+            }
+        }
+    }
+    let git = clone.join(".git");
+    let mut out = Vec::new();
+    for folder in ["refs", "logs"] {
+        walk(&git, &git.join(folder), &mut out);
+    }
+    for entry in std::fs::read_dir(&git).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // (the index holds times, the settings have tests of their own, a description is only in a template)
+        if entry.path().is_file() && !["index", "config", "description"].contains(&name.as_str()) {
+            out.push((name, String::from_utf8_lossy(&std::fs::read(entry.path()).unwrap()).into_owned()));
+        }
+    }
+    out.extend(reflogs(clone).into_iter().map(|line| ("log".to_string(), line)));
+    out.sort();
+    out
+}
+
+/// A clone leaves its references as Git's does: the remote's branches and the tags in `packed-refs` only, with the line of
+/// what a tag leads to, and as files the branch that is checked out, `HEAD` and `refs/remotes/origin/HEAD`.
+#[test]
+fn the_references_of_a_clone_are_gits_byte_for_byte() {
+    type Change = fn(&Sandbox, &Path);
+    let cases: [(&str, Change); 7] = [
+        ("few", |_, _| {}),
+        ("every_kind", |sandbox, server| {
+            run(server, &["tag", "light"]);
+            run(server, &["tag", "-a", "v1-again", "-m", "a tag of a tag", "v1"]);
+            run(server, &["tag", "tree", "HEAD^{tree}"]);
+            run(server, &["tag", "file", "HEAD:a.txt"]);
+            run(server, &["tag", "-a", "of-a-tree", "-m", "m", "HEAD^{tree}"]);
+            // a branch at a tag object cannot be made by `git branch`; a reference elsewhere is not cloned
+            run(server, &["update-ref", "refs/notes/x", "HEAD"]);
+            for name in ["a/b/c", "a-b", "a.b", "HEAD", "caf\u{e9}", "v1"] {
+                run(server, &["update-ref", &format!("refs/heads/{name}"), "HEAD"]);
+            }
+            sandbox.write(server, "a.txt", "b\n");
+            sandbox.commit(server, "two");
+        }),
+        ("many", |_, server| {
+            let id = run(server, &["rev-parse", "HEAD"]);
+            let tag = run(server, &["rev-parse", "v1"]);
+            let line = |n: usize| match n % 3 {
+                0 => format!("create refs/heads/many/{n} {}\n", id.trim()),
+                1 => format!("create refs/tags/t{n} {}\n", id.trim()),
+                _ => format!("create refs/tags/annotated/{n} {}\n", tag.trim()),
+            };
+            common::run_input(server, &(0..3000).map(line).collect::<String>(), &["update-ref", "--stdin"]);
+        }),
+        // (the branch at the same commit is taken for the remote's, as Git does with this protocol)
+        ("detached_at_a_branch", |_, server| _ = run(server, &["checkout", "--quiet", "--detach"])),
+        ("detached_alone", |sandbox, server| {
+            run(server, &["checkout", "--quiet", "--detach"]);
+            sandbox.write(server, "a.txt", "alone\n");
+            sandbox.commit(server, "alone");
+        }),
+        ("another_default", |_, server| _ = run(server, &["symbolic-ref", "HEAD", "refs/heads/topic"])),
+        ("head_of_no_branch", |_, server| _ = run(server, &["symbolic-ref", "HEAD", "refs/heads/gone"])),
+    ];
+    let mut failures = Vec::new();
+    for (name, change) in cases {
+        let sandbox = Sandbox::new(&format!("clone_bytes_{name}"));
+        let server = serve(&sandbox);
+        change(&sandbox, &server);
+        let (oracle, ours) = (sandbox.path(&["oracle"]), sandbox.path(&["ours"]));
+        // (the engine speaks this version of the protocol)
+        let git = ["-c", "protocol.version=0", "clone", "--quiet", "--no-hardlinks", &text(&server), &text(&oracle)];
+        run_with(&NO_SYSTEM, &sandbox.root, &git);
+        native().clone_repository(&text(&server), &ours, &Cancel::new(), None).unwrap();
+        let (theirs, mine) = (references(&oracle), references(&ours));
+        if !matches!(name, "head_of_no_branch" | "detached_alone") {
+            assert!(theirs.iter().any(|(file, _)| file == "packed-refs"), "{name}: Git packs them");
+        }
+        for (one, other, who) in [(&theirs, &mine, "Git"), (&mine, &theirs, "the engine")] {
+            for (file, what) in one.iter().filter(|entry| !other.contains(entry)).take(6) {
+                failures.push(format!("{name}: only {who} has {file}: {}", what.chars().take(300).collect::<String>()));
+            }
+        }
+        run_with(&NO_SYSTEM, &ours, &["fsck", "--strict"]);
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Branches whose names differ only in capitals, where the files do not tell them apart (said by the setting here): each
+/// is kept in `packed-refs`, as by Git.
+#[test]
+fn a_clone_keeps_names_that_differ_only_in_capitals() {
+    let sandbox = Sandbox::new("clone_capitals");
+    let server = serve(&sandbox);
+    let mut text_of_refs = String::new();
+    for name in ["Topic", "TOPIC", "dir/x", "DIR/y"] {
+        text_of_refs.push_str(&format!("create refs/heads/{name} {}", run(&server, &["rev-parse", "HEAD"])));
+        text_of_refs = text_of_refs.trim_end().to_string() + "\n";
+    }
+    if cfg!(any(windows, target_os = "macos")) {
+        // (the server cannot hold them as files either)
+        run(&server, &["pack-refs", "--all"]);
+        let id = run(&server, &["rev-parse", "HEAD"]).trim().to_string();
+        let packed = server.join(".git/packed-refs");
+        let mut lines: Vec<String> = std::fs::read_to_string(&packed).unwrap().lines().map(String::from).collect();
+        let at = lines.iter().position(|line| line.ends_with(" refs/heads/main")).unwrap();
+        for name in ["TOPIC", "Topic", "DIR/y", "dir/x"] {
+            lines.insert(at, format!("{id} refs/heads/{name}"));
+        }
+        lines[at..at + 5].sort_by(|a, b| a[41..].cmp(&b[41..]));
+        std::fs::write(&packed, lines.join("\n") + "\n").unwrap();
+    } else {
+        common::run_input(&server, &text_of_refs, &["update-ref", "--stdin"]);
+    }
+    let (oracle, ours) = both(&sandbox, &server, "capitals");
+    assert_eq!(references(&oracle), references(&ours));
+    let packed = std::fs::read_to_string(ours.join(".git/packed-refs")).unwrap();
+    for name in ["Topic", "TOPIC", "topic", "dir/x", "DIR/y"] {
+        assert!(packed.contains(&format!(" refs/remotes/origin/{name}\n")), "{name}: {packed}");
+    }
+}
+
+/// The same with SHA-256 names.
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
+}

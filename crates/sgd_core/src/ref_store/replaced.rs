@@ -4,6 +4,8 @@
 //! This is asked before every write, so it does not go through all the references: only the folder `refs/replace` and that
 //! part of `packed-refs` are looked at.
 
+use crate::object_id::Format;
+use git2::{ObjectType, OdbLookupFlags, Repository};
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Result, Seek, SeekFrom};
 use std::path::Path;
@@ -11,9 +13,8 @@ use std::path::Path;
 const NAMES: &[u8] = b"refs/replace/";
 
 /// Whether the repository with this common folder has a replaced object. What cannot be read is an error, never "none": a
-/// caller goes on only after `Ok(false)`. That is so for a reftable too, which has no lookup by prefix here yet.
-/// Only `write_guard` asks this so far, which refuses every write to a reftable anyway. A read must not stop for that error:
-/// the reads keep their own question until the tables can be looked through here.
+/// caller goes on only after `Ok(false)`. That is so for a reftable too, which only an open repository can look through
+/// ([`replaces_an_object`]); `write_guard`, which asks before one is opened, refuses every write to a reftable anyway.
 ///
 /// `GIT_REPLACE_REF_BASE` names other references; `config_context` refuses to read or write while it is set.
 pub(crate) fn has_replaced(common: &Path) -> Result<bool> {
@@ -22,6 +23,46 @@ pub(crate) fn has_replaced(common: &Path) -> Result<bool> {
     }
     // `git pack-refs` writes the packed line before it deletes the file, so a reference that moves is seen in one of them
     Ok(has_file(&common.join("refs").join("replace"))? || is_packed(&common.join("packed-refs"))?)
+}
+
+/// More entries than this are not looked up: the repository counts as one with replaced objects.
+const MOST_LOOKED_UP: usize = 1000;
+
+/// Whether an object that this repository has is replaced, so that libgit2 and Git would read it differently; also `true`
+/// when it cannot be told. For reads: entries for objects that are not here (`refs/replace/*` fetched from a repository with
+/// more history) change nothing that is read by the names recorded here. An object that is missing *and* asked for is an
+/// error in libgit2, where Git shows its replacement.
+pub(crate) fn replaces_an_object(repo: &Repository) -> bool {
+    // The common case. (libgit2 goes to the place of a prefix in a table, and through all the references when they are in
+    // files; where this fails, it is asked too.)
+    if matches!(has_replaced(repo.commondir()), Ok(false)) {
+        return false;
+    }
+    let look = || -> std::result::Result<bool, git2::Error> {
+        let mut known = None;
+        for (count, reference) in repo.references_glob("refs/replace/*")?.enumerate() {
+            let reference = reference?;
+            if count >= MOST_LOOKED_UP {
+                return Ok(true);
+            }
+            if known.is_none() {
+                let ids = Format::of(repo)?;
+                let odb = repo.odb()?;
+                // once, for a pack that came after the handle was opened; not again for each object that is missing
+                odb.refresh()?;
+                // (Git knows the empty tree and the empty file without having them)
+                known = Some((ids, odb, [ids.hash(ObjectType::Tree, b"")?, ids.hash(ObjectType::Blob, b"")?]));
+            }
+            let (ids, odb, empty) = known.as_ref().expect("set above");
+            let name = reference.name_bytes().strip_prefix(NAMES).and_then(|name| std::str::from_utf8(name).ok());
+            let Some(id) = name.and_then(|name| ids.parse(name).ok()) else { return Ok(true) };
+            if empty.contains(&id) || odb.exists_ext(id, OdbLookupFlags::NO_REFRESH) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    look().unwrap_or(true)
 }
 
 /// `Ok(None)` when there is nothing of that name.

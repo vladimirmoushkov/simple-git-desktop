@@ -496,9 +496,13 @@ tests and the 20 slowest programs, also when its test step was cut off.
 
 Two more parts of the workflow guard the network engine and the rule that the app starts no Git program. The gated
 network programs (`NETWORK` in `test-parts.py`) run against the fixture servers
-(`SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`, one test at a time; the Windows-only tests skip themselves elsewhere). The
+(`SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`, one test at a time; the Windows-only tests skip themselves elsewhere; the two
+Cancel programs run so on Linux and macOS only, for now), on all three systems. The harness counts the processes a test
+starts (a job object on Windows, `/proc` on Linux, a `kqueue` watching for forks on macOS), and its engines have no
+saved sign-ins of their own, so no store of the system is read. macOS also clones once more with the engine's own writer.
+The
 `tripwire` job (Linux) puts a `git` that records every call and fails first on `PATH`, sets no `SIMPLE_GIT_DESKTOP_*`
-override for the app, runs all tests and the `shell` and `history` self-checks, and fails when the tripwire was called once. The
+override for the app, runs all tests (the network ones with the fixture servers) and the `shell` and `history` self-checks, and fails when the tripwire was called once. The
 tests that use Git as the oracle, and the self-check fixtures, get the real Git by its full path in
 `SIMPLE_GIT_DESKTOP_TEST_GIT`, a variable of the tests only. A test therefore never starts `git` by name, nor does a hook
 script it writes (`common::git_in_sh`). Neither job could be run when it was written (no actionlint

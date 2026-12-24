@@ -20,7 +20,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use sgd_core::RepositoryLocation;
 
@@ -124,9 +124,32 @@ pub struct CheckoutWatch {
     journal: Mutex<Journal>,
     /// Where the last status's journal ended (`journal_for_status`).
     status_position: Mutex<u64>,
+    /// Told the object folder whose packs Git replaces or is about to.
+    packs_change: OnceLock<PacksChange>,
+}
+
+type PacksChange = Box<dyn Fn(&Path) + Send + Sync>;
+
+/// The object folder whose packs a change of `path` announces: a file of `objects/pack` or `objects/info` (the commit graph,
+/// the lock of a new list), or the lock of `git gc` and `git maintenance`. Also for the repositories below `modules`.
+fn packs_changed_by(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    if name.starts_with("gc.pid") {
+        return Some(path.parent()?.join("objects"));
+    }
+    path.ancestors().take(3).find_map(|folder| {
+        let (last, parent) = (folder.file_name()?, folder.parent()?);
+        let announced = last == "pack" || last == "info" || last == "maintenance.lock";
+        (announced && parent.file_name()? == "objects").then(|| parent.to_path_buf())
+    })
 }
 
 impl CheckoutWatch {
+    /// Calls `told` with the object folder whenever its packs change or `git gc` starts, on the watcher's thread.
+    pub fn on_packs_change(&self, told: impl Fn(&Path) + Send + Sync + 'static) {
+        let _ = self.packs_change.set(Box::new(told));
+    }
+
     pub fn new(watcher: Option<Arc<dyn FileWatcher>>) -> Arc<Self> {
         Arc::new(CheckoutWatch {
             watcher,
@@ -136,6 +159,7 @@ impl CheckoutWatch {
             generation: AtomicU64::new(0),
             journal: Mutex::new(Journal::default()),
             status_position: Mutex::new(0),
+            packs_change: OnceLock::new(),
         })
     }
 
@@ -345,6 +369,12 @@ impl CheckoutWatch {
         if tests::PANIC_ON_EVENT.load(Ordering::SeqCst) {
             panic!("a test makes the handling of an event fail");
         }
+        if !root.working_tree
+            && let Some(told) = self.packs_change.get()
+            && let Some(objects) = path.and_then(|path| packs_changed_by(Path::new(path)))
+        {
+            told(&objects);
+        }
         if let Some(path) = path
             && root.ignores(path)
         {
@@ -475,6 +505,43 @@ pub(crate) mod tests {
         assert!(!watch.is_watching(&location), "a failed watch is still claimed to be complete");
         assert!(watch.sequence_under(&root).is_none());
         assert!(watch.sequence() > before, "the failure counts as a change");
+    }
+
+    /// What announces that packs are replaced is told, though it does not count as a change of the checkout.
+    #[test]
+    fn a_change_of_packs_is_told_and_does_not_count() {
+        let fake = Arc::new(Fake::default());
+        let root = std::env::temp_dir().join("sgd-watch-packs").join("repo");
+        let (watch, location) = started(&fake, &root);
+        let told = Arc::new(Mutex::new(Vec::new()));
+        watch.on_packs_change({
+            let told = told.clone();
+            move |objects| told.lock().unwrap().push(objects.to_path_buf())
+        });
+        let git = location.common_directory.clone();
+        let event = |path: PathBuf| {
+            (fake.callbacks.lock().unwrap()[1])(Some(&path));
+            std::mem::take(&mut *told.lock().unwrap())
+        };
+        let before = watch.sequence();
+        let objects = git.join("objects");
+        for path in
+            ["pack", "pack/pack-1.idx", "pack/multi-pack-index.lock", "info/commit-graph.lock", "maintenance.lock"]
+        {
+            assert_eq!(event(objects.join(path)), std::slice::from_ref(&objects), "{path}");
+        }
+        for path in ["12/3456", "objects", "tmp_obj_1"] {
+            assert!(event(objects.join(path)).is_empty(), "{path}");
+        }
+        assert_eq!(watch.sequence(), before, "no change of the checkout");
+        assert_eq!(event(git.join("gc.pid.lock")), [objects]);
+        let inner = git.join("modules").join("library").join("objects");
+        assert_eq!(event(inner.join("pack").join("pack-2.pack")), [inner]);
+        for path in ["refs/heads/pack", "info/exclude", "HEAD"] {
+            assert!(event(git.join(path)).is_empty(), "{path}");
+        }
+        (fake.callbacks.lock().unwrap()[0])(Some(&root.join("objects").join("pack").join("a")));
+        assert!(told.lock().unwrap().is_empty(), "a folder of the working tree");
     }
 
     fn started(fake: &Arc<Fake>, root: &Path) -> (Arc<CheckoutWatch>, RepositoryLocation) {

@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Task, WeakEntity};
-use sgd_core::{MERGE_IN_PROGRESS, Progress, WriteKind};
+use sgd_core::{MERGE_IN_PROGRESS, MergeToAbort, Progress, WriteKind};
 
 use super::{WorkspaceController, WorkspaceSession};
 use crate::commands::{CommandHandler, CommandRegistry, merge_commands as ids};
@@ -15,6 +15,10 @@ use crate::settings::PathKeys;
 
 /// How the engine starts its refusal when there is more to lose than the person agreed to (`abort.rs`).
 const MORE_WOULD_BE_LOST: &str = "error: more would be lost than you confirmed";
+/// And its refusal when the merge is no longer the one that was counted.
+const NOT_AS_SHOWN: &str = "error: the merge in progress is not as it was when it was shown";
+const MORE_TO_LOSE: &str = "There is more to lose than before. Nothing was changed.";
+const CHANGED_SINCE: &str = "The merge changed since it was shown. Nothing was changed.";
 const COUNTING: &str = "Counting what would be lost…";
 
 /// What aborting would lose, as far as it is known.
@@ -31,6 +35,8 @@ pub enum MergeLoss {
 pub struct AbortMergeDialog {
     state: DialogState,
     loss: MergeLoss,
+    /// The merge as it was counted: the abort is of this one or of nothing.
+    seen: Option<MergeToAbort>,
 }
 
 impl AbortMergeDialog {
@@ -39,7 +45,7 @@ impl AbortMergeDialog {
         state.primary_text = "Abort merge".into();
         state.destructive = true;
         state.width = 520.0;
-        Self { state, loss: MergeLoss::Counting }
+        Self { state, loss: MergeLoss::Counting, seen: None }
     }
 
     pub fn loss(&self) -> &MergeLoss {
@@ -101,8 +107,8 @@ impl DialogModel for AbortMergeDialog {
 /// How the write ended once the tracker is done with it.
 enum Outcome {
     Aborted(Vec<String>),
-    /// Refused, nothing changed: there is more to lose than was shown.
-    MoreToLose,
+    /// Refused, nothing changed: the question is asked again, and says why.
+    AskAgain(&'static str),
 }
 
 /// The "Abort…" of a merge in progress.
@@ -148,23 +154,24 @@ impl MergeActions {
         if Self::abort_blocked(self.workspace.read(cx)).is_some() || self.operations.read(cx).is_writing() {
             return Task::ready(());
         }
-        self.ask(session, false, cx)
+        self.ask(session, None, cx)
     }
 
-    /// `again`: the last abort was refused because there was more to lose than shown.
-    fn ask(&mut self, session: Rc<WorkspaceSession>, again: bool, cx: &mut Context<Self>) -> Task<()> {
+    /// `again`: why the last abort was refused.
+    fn ask(&mut self, session: Rc<WorkspaceSession>, again: Option<&'static str>, cx: &mut Context<Self>) -> Task<()> {
         let dialog = cx.new(|_| AbortMergeDialog::new());
         dialog.update(cx, |dialog, cx| {
-            if again {
-                dialog.state.error = Some("There is more to lose than before. Nothing was changed.".into());
+            if let Some(why) = again {
+                dialog.state.error = Some(why.into());
             }
             let (git, location) = (session.git.clone(), session.location.clone());
             let _handled = dialog.load_behind(
                 // (the message says it is counting; no second line of it in the footer)
                 "",
-                move |_| async move { git.count_lost_with_merge(&location) },
-                |dialog, paths, cx| {
-                    let paths = paths.into_iter().map(SharedString::from).collect();
+                move |_| async move { git.merge_to_abort(&location) },
+                |dialog, seen, cx| {
+                    let paths = seen.lost.iter().cloned().map(SharedString::from).collect();
+                    dialog.seen = Some(seen);
                     dialog.set_loss(MergeLoss::Counted(paths), cx);
                 },
                 |dialog, error, cx| {
@@ -179,9 +186,8 @@ impl MergeActions {
             if !shown.await {
                 return;
             }
-            let confirmed: Vec<String> =
-                dialog.read_with(cx, |dialog, _| dialog.paths().iter().map(|path| path.to_string()).collect());
-            let Ok(Some(run)) = this.update(cx, |this, cx| this.run(&session, confirmed, cx)) else { return };
+            let Some(seen) = dialog.read_with(cx, |dialog, _| dialog.seen.clone()) else { return };
+            let Ok(Some(run)) = this.update(cx, |this, cx| this.run(&session, seen, cx)) else { return };
             let outcome = run.await;
             let next = this.update(cx, |this, cx| {
                 this.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx));
@@ -194,7 +200,7 @@ impl MergeActions {
                         this.operations.update(cx, |tracker, cx| tracker.show_notice(Some(notice), Vec::new(), cx));
                         None
                     }
-                    Some(Outcome::MoreToLose) => Some(this.ask(session, true, cx)),
+                    Some(Outcome::AskAgain(why)) => Some(this.ask(session, Some(why), cx)),
                     _ => None,
                 }
             });
@@ -208,7 +214,7 @@ impl MergeActions {
     fn run(
         &mut self,
         asked: &WorkspaceSession,
-        confirmed: Vec<String>,
+        seen: MergeToAbort,
         cx: &mut Context<Self>,
     ) -> Option<Task<Option<Outcome>>> {
         let workspace = self.workspace.read(cx);
@@ -230,16 +236,19 @@ impl MergeActions {
             &self.operations,
             text,
             OperationOptions::UNCANCELLABLE_WRITE,
-            // (no success text of the tracker's: a refusal for more to lose also ends the operation well)
+            // (no success text of the tracker's: a refusal that asks again also ends the operation well)
             None,
             cx,
             move |handle| async move {
                 let progress =
                     GitOperationProgress::new(&*clock, handle.clone(), text.trim_end_matches('…'), true, false, None);
                 let report = |value: Progress| progress.report(value);
-                match git.abort_merge(&location, &confirmed, Some(&report), handle.cancel()) {
+                match git.abort_merge_as_seen(&location, &seen, Some(&report), handle.cancel()) {
                     Ok(notes) => Ok(Outcome::Aborted(notes)),
-                    Err(error) if error.to_string().starts_with(MORE_WOULD_BE_LOST) => Ok(Outcome::MoreToLose),
+                    Err(error) if error.to_string().starts_with(MORE_WOULD_BE_LOST) => {
+                        Ok(Outcome::AskAgain(MORE_TO_LOSE))
+                    }
+                    Err(error) if error.to_string().starts_with(NOT_AS_SHOWN) => Ok(Outcome::AskAgain(CHANGED_SINCE)),
                     Err(error) => Err(error),
                 }
             },

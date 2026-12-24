@@ -78,7 +78,7 @@ fn credentials_prompt(url: &str, username: Option<&str>, reason: CredentialsReas
 }
 
 fn passphrase(rejected: bool) -> SignInRequest {
-    SignInRequest::Passphrase(PassphrasePrompt { key_path: PathBuf::from("id_work"), rejected })
+    SignInRequest::Passphrase(PassphrasePrompt { key_path: PathBuf::from("id_work"), rejected, signing: false })
 }
 
 fn fail(request: SignInRequest) -> anyhow::Result<u32> {
@@ -538,6 +538,76 @@ async fn cancelling_a_dialog_overwrites_its_secret(cx: &mut TestAppContext) {
     assert!(model.update(cx, |dialog, _| dialog.take_secret()).is_empty());
 }
 
+fn ssh_question(password: Option<(&str, &str)>, text: &str, rejected: bool) -> SshQuestionPrompt {
+    SshQuestionPrompt {
+        host: "git.example.com".into(),
+        port: 2222,
+        password: password.map(|(user, host)| (user.to_string(), host.to_string())),
+        text: text.to_string(),
+        rejected,
+        token: EngineToken::none(),
+    }
+}
+
+#[gpui::test]
+async fn a_question_of_the_ssh_program_is_answered_and_the_operation_runs_again(cx: &mut TestAppContext) {
+    let h = harness(cx, true);
+    let task = h.start(
+        cx,
+        || true,
+        |n| match n {
+            0 | 1 => fail(SignInRequest::SshQuestion(ssh_question(None, "(git@git.example.com) Code:", n == 1))),
+            _ => Ok(5),
+        },
+    );
+    for (answer, refused) in [("111", false), ("222", true)] {
+        let dialog = h.current(cx);
+        let model = dialog.downcast::<SshQuestionDialog>().unwrap();
+        model.update(cx, |dialog, cx| {
+            assert_eq!(dialog.problem().is_some(), refused);
+            assert!(!dialog.is_shown() && !dialog.can_accept(cx), "nothing is filled in or shown by itself");
+            dialog.set_secret(Secret::from_text(answer));
+            assert!(dialog.can_accept(cx));
+        });
+        cx.update(|cx| dialog.accept(cx));
+    }
+    assert_eq!(task.await.unwrap(), 5);
+    let applied: Vec<_> = h.engine.applied().into_iter().map(|a| (a.kind, a.secret.unwrap())).collect();
+    assert_eq!(applied, [("ssh-answer", "111".to_string()), ("ssh-answer", "222".to_string())]);
+    assert!(h.engine.saved().is_empty());
+}
+
+#[test]
+fn what_a_question_of_the_ssh_program_says() {
+    let dialog = |password, text: &str| SshQuestionDialog::new(ssh_question(password, text, false));
+    let words = |dialog: &SshQuestionDialog| {
+        let state = dialog.dialog();
+        (state.title.to_string(), state.subtitle.clone().map(|text| text.to_string()), dialog.headline())
+    };
+    let own = dialog(Some(("git", "git.example.com")), "git@git.example.com's password:");
+    let headline = |host: &str| format!("Your SSH program asks for the password of git@{host}.");
+    assert_eq!(words(&own), ("Sign in to git.example.com".into(), None, headline("git.example.com")));
+    assert_eq!((own.quoted(), own.can_show()), (None, false));
+    // a jump server is named as ssh names it, with the server the person asked for
+    let jump = dialog(Some(("git", "jump.example.com")), "");
+    let target = Some("To connect to git.example.com:2222".to_string());
+    assert_eq!(words(&jump), ("Sign in to jump.example.com".into(), target, headline("jump.example.com")));
+    // any other text stands apart and is named as the program's
+    let mut other = dialog(None, &"line\n".repeat(100));
+    let expected = ("Question from SSH".into(), Some("git.example.com:2222".into()), "Your SSH program asks:".into());
+    assert_eq!(words(&other), expected);
+    assert_eq!(other.quoted().unwrap().lines().count(), 13);
+    assert_eq!(other.origin_note(), Some("This text comes from your SSH program or the server."));
+    other.set_shown(true);
+    assert!(other.is_shown());
+    let signing = |signing| {
+        let dialog = PassphraseDialog::new(PassphrasePrompt { key_path: "id".into(), rejected: false, signing });
+        (dialog.dialog().title.to_string(), dialog.memory_note().contains("this operation only"))
+    };
+    assert_eq!(signing(true), ("Unlock your signing key".to_string(), true));
+    assert_eq!(signing(false), ("Key passphrase".to_string(), false));
+}
+
 /// Nothing a log, a trace, an error or a `{:?}` can print holds the secret.
 #[gpui::test]
 async fn no_secret_in_anything_that_can_be_printed(cx: &mut TestAppContext) {
@@ -555,6 +625,7 @@ async fn no_secret_in_anything_that_can_be_printed(cx: &mut TestAppContext) {
         SignInAnswer::Credentials { username: "ada".into(), secret: Secret::from_text(PASSWORD), save: true }
     ));
     printed.push(format!("{:?}", SignInAnswer::Passphrase(Secret::from_text(PASSWORD))));
+    printed.push(format!("{:?}", SignInAnswer::SshAnswer(Secret::from_text(PASSWORD))));
     printed.push(format!("{:?}", Secret::from_text(PASSWORD)));
     printed.push(format!("{:?}", credentials(CredentialsReason::Rejected)));
     cx.update(|cx| dialog.accept(cx));
@@ -938,4 +1009,84 @@ async fn the_flow_tells_which_certificate_a_new_one_replaces(cx: &mut TestAppCon
         assert_eq!(store.current().trusted_servers[0].fingerprint, "SHA256:new");
     });
     let _ = std::fs::remove_dir_all(&root);
+}
+
+// ---- the questions of a signing program ----
+
+/// The engine's side: one question from a worker, which waits for the answer.
+fn ask_from_a_worker(
+    ask: &sgd_core::SigningQuestion,
+    rejected: bool,
+    cancel: &Cancel,
+) -> std::thread::JoinHandle<bool> {
+    let (ask, cancel) = (ask.clone(), cancel.clone());
+    let prompt = PassphrasePrompt { key_path: PathBuf::from("id_sign"), rejected, signing: true };
+    std::thread::spawn(move || ask(anyhow::Error::new(FakeRequest(SignInRequest::Passphrase(prompt))), &cancel))
+}
+
+fn wait_until(cx: &mut TestAppContext, what: &str, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("waited for {what}");
+}
+
+/// The worker waits while the person is asked and goes on with the answer. Cancel in the dialog cancels the operation, a
+/// Cancel elsewhere closes the dialog, and without a window nobody waits.
+#[gpui::test]
+async fn a_signing_program_is_answered_while_the_operation_waits(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let h = harness(cx, false);
+    let (ask, questions) = super::signing_question::channel();
+    let window = Rc::new(Cell::new(true));
+    let task = {
+        let (dialogs, flow, window) = (h.dialogs.clone(), h.flow.clone(), window.clone());
+        cx.spawn(async move |mut cx| {
+            let flow = move |_: &mut gpui::AsyncApp| window.get().then(|| flow.clone());
+            super::signing_question::answer(questions, dialogs, flow, &mut cx).await;
+        })
+    };
+    let open = |cx: &mut TestAppContext| {
+        wait_until(cx, "the dialog", |cx| h.is_open(cx));
+        h.current(cx)
+    };
+    // a wrong passphrase, then another: each is an answer, and the second dialog says that the first was wrong
+    for (rejected, text) in [(false, "first"), (true, "second")] {
+        let worker = ask_from_a_worker(&ask, rejected, &h.cancel);
+        let dialog = open(cx);
+        let model = dialog.downcast::<PassphraseDialog>().expect("the passphrase dialog");
+        assert_eq!(model.read_with(cx, |dialog, _| dialog.problem().is_some()), rejected);
+        assert!(!worker.is_finished());
+        model.update(cx, |dialog, _| dialog.set_secret(Secret::from_text(text)));
+        cx.update(|cx| dialog.accept(cx));
+        wait_until(cx, "the worker", |_| worker.is_finished());
+        assert!(worker.join().unwrap());
+        assert_eq!(h.engine.applied().last().unwrap().secret.as_deref(), Some(text));
+    }
+    // Cancel in the dialog
+    let worker = ask_from_a_worker(&ask, false, &h.cancel);
+    let dialog = open(cx);
+    cx.update(|cx| dialog.cancel(cx));
+    wait_until(cx, "the worker", |_| worker.is_finished());
+    assert!(!worker.join().unwrap() && h.cancel.is_cancelled());
+    // Cancel in the status row
+    let cancel = Cancel::new();
+    let worker = ask_from_a_worker(&ask, false, &cancel);
+    open(cx);
+    cancel.cancel();
+    wait_until(cx, "the dialog to close", |cx| !h.is_open(cx));
+    wait_until(cx, "the worker", |_| worker.is_finished());
+    assert!(!worker.join().unwrap());
+    // the window is gone
+    window.set(false);
+    let worker = ask_from_a_worker(&ask, false, &Cancel::new());
+    wait_until(cx, "the worker", |_| worker.is_finished());
+    assert!(!worker.join().unwrap());
+    task.await;
+    assert!(!ask_from_a_worker(&ask, false, &Cancel::new()).join().unwrap());
+    assert_eq!(h.engine.applied().len(), 2, "nothing was applied after a Cancel");
 }

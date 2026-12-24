@@ -83,18 +83,18 @@ fn a_setting_without_a_value_is_refused_by_name_and_never_crashes_a_write() {
         assert!(error.to_string().contains(&format!("{section}.{variable}").to_ascii_lowercase()), "{error}");
         assert_eq!(plain(&pair.native), before, "{section}.{variable}");
     }
-    for (section, variable) in [("branch", "autoSetupMerge"), ("branch", "autoSetupRebase")] {
-        let sb = Sandbox::new("g2_f10_create_valueless");
-        let pair = Pair::new(&sb);
-        let path = git_dir(&pair.native).join("config");
-        let mut text = std::fs::read_to_string(&path).unwrap();
-        text.push_str(&format!("[{section}]\n\t{variable}\n"));
-        std::fs::write(&path, text).unwrap();
-        let before = plain(&pair.native);
-        let error = create_branch(&native(), &pair.location(), "fresh", &Cancel::new()).expect_err(variable);
-        assert!(sgd_core::unsupported(&error).is_some(), "{variable}: {error}");
-        assert_eq!(plain(&pair.native), before);
-    }
+    // (`branch.autoSetupMerge` without a value is true, in Git too: `native_tracking_behaviour`, a02)
+    let (section, variable) = ("branch", "autoSetupRebase");
+    let sb = Sandbox::new("g2_f10_create_valueless");
+    let pair = Pair::new(&sb);
+    let path = git_dir(&pair.native).join("config");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str(&format!("[{section}]\n\t{variable}\n"));
+    std::fs::write(&path, text).unwrap();
+    let before = plain(&pair.native);
+    let error = create_branch(&native(), &pair.location(), "fresh", &Cancel::new()).expect_err(variable);
+    assert!(sgd_core::unsupported(&error).is_some(), "{variable}: {error}");
+    assert_eq!(plain(&pair.native), before);
     for (section, variable) in [("checkout", "guess"), ("checkout", "defaultRemote")] {
         let sb = Sandbox::new("g2_f10_switch_valueless");
         let pair = Pair::new(&sb);

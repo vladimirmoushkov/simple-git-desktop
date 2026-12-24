@@ -203,7 +203,7 @@ impl HeaderActions {
     }
 
     /// Push, or Publish for a branch without an upstream: choose the remote (origin or the first one), push and track
-    /// it. Cancellable until every object is sent (then the remote decides: "Finishing…"). With no remote it goes to
+    /// it. Cancellable to the end: once a part was sent the message says that it may have arrived. With no remote it goes to
     /// "Add remote…" instead of pointing to a terminal (inconsistency 21).
     pub fn push(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session(cx) else { return };

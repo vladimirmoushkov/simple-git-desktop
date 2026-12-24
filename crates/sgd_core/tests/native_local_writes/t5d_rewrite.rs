@@ -272,9 +272,13 @@ fn the_reference_hook_is_told_of_a_second_undo_as_by_git() {
         more_commits(d, 3);
         let folder = git_dir(d).join("hooks");
         std::fs::create_dir_all(&folder).unwrap();
+        // (where Git cannot be asked for its folder, nothing is written at all)
+        let git = crate::common::git_in_sh();
         crate::common::write_hook(
             folder.join("reference-transaction"),
-            "#!/bin/sh\n{ echo \"== $1\"; cat; } >> \"$(git rev-parse --git-dir)/told\"\n",
+            format!(
+                "#!/bin/sh\nfolder=$({git} rev-parse --git-dir) || exit 1\n{{ echo \"== $1\"; cat; }} >> \"$folder/told\"\n"
+            ),
         )
         .unwrap();
     });
@@ -461,12 +465,13 @@ fn rev(d: &Path, name: &str) -> String {
 }
 
 #[test]
-fn squash_refuses_signing_by_name_and_changes_nothing() {
+fn a_squash_that_cannot_be_signed_changes_nothing() {
     let sb = Sandbox::new("t5d_squash_sign");
     let pair = Pair::new(&sb);
     pair.both(|d| {
         more_commits(d, 3);
         git_ok(d, &["config", "commit.gpgsign", "true"]);
+        git_ok(d, &["config", "gpg.program", "/no/such/gpg"]);
     });
     let before = snapshot(&pair.native);
     let selection = ids(&pair.native, "HEAD~2..HEAD");
@@ -481,7 +486,7 @@ fn squash_refuses_signing_by_name_and_changes_nothing() {
         &Cancel::new(),
     )
     .unwrap_err();
-    assert!(sgd_core::unsupported(&error).is_some() || error.to_string().contains("gpgSign"), "{error}");
+    assert!(error.to_string().contains("cannot run /no/such/gpg"), "{error}");
     assert_eq!(before, snapshot(&pair.native));
 }
 

@@ -3,6 +3,7 @@
 //! delete); `force` is never used for an update. A mismatch is a [`LockHeld`](crate::native_write::LockHeld)-free, plain error
 //! "the branch moved", so a competing writer that won is never overwritten.
 
+use crate::native_write::flush;
 use crate::object_id::Format;
 use crate::process::git_error;
 use anyhow::Result;
@@ -62,14 +63,12 @@ impl HeadState {
     }
 }
 
-/// The text after `commit: ` in a reflog entry: the first line of the message (Git does not join the lines of the
-/// first paragraph here, unlike `%s`; runs of whitespace, tabs included, become one space; the oracle tests compare it).
+/// The text after `commit: ` in a reflog entry: the first line of the message as it is recorded, also when that line is empty.
+/// Blanks, tabs and carriage returns at its ends go, and a run of them inside is one blank; a vertical tab, a form feed and the
+/// spaces of Unicode stay (tests/native_reflog_subject.rs has Git's answers).
 pub fn subject(message: &str) -> String {
-    message
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-        .unwrap_or_default()
+    let first = message.split('\n').next().unwrap_or_default();
+    first.split([' ', '\t', '\r']).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 /// Whether the file system of `folder` treats `HEAD` and `hEAd` as one name.
@@ -157,7 +156,9 @@ fn stage_packed(common: &Path, text: &[u8]) -> Result<RemoveOnDrop> {
     let path = common.join("packed-refs.new");
     let mut file = super::lock_file::create_exclusive(&path).map_err(failed)?;
     let new = RemoveOnDrop(path);
-    std::io::Write::write_all(&mut file, text).and_then(|()| file.sync_all()).map_err(failed)?;
+    std::io::Write::write_all(&mut file, text)
+        .and_then(|()| flush::file(&file, flush::Own::PackedRefs))
+        .map_err(failed)?;
     Ok(new)
 }
 
@@ -272,7 +273,9 @@ fn lock_ref(common: &Path, full: &str, operation: &str) -> Result<RemoveOnDrop> 
 fn take_packed(common: &Path, operation: &str) -> Result<(RemoveOnDrop, Vec<u8>)> {
     super::failpoint("delete-ref:packed-lock").map_err(|e| git_error(format!("fatal: packed-refs.lock: {e}"), 128))?;
     let lock = lock_packed(common, operation)?;
-    let packed = read_if_there(&common.join("packed-refs"), "packed-refs", "delete-ref:read-packed")?;
+    let path = common.join("packed-refs");
+    let packed = read_if_there(&path, "packed-refs", "delete-ref:read-packed")?;
+    super::packed_order::refuse(packed.as_deref().unwrap_or_default(), &path)?;
     Ok((lock, packed.unwrap_or_default()))
 }
 
@@ -336,10 +339,11 @@ mod tests {
     use super::subject;
 
     #[test]
-    fn subjects_are_the_first_paragraph_on_one_line() {
+    fn subjects_are_the_first_line() {
         assert_eq!(subject("one\n\nbody"), "one");
         assert_eq!(subject("one\ntwo\n\nbody"), "one");
-        assert_eq!(subject("\n  padded  \n"), "padded");
+        assert_eq!(subject("  padded  \n"), "padded");
+        assert_eq!(subject("\nsecond\n"), "");
         assert_eq!(subject("tab\tseparated  \t\n"), "tab separated");
     }
 }

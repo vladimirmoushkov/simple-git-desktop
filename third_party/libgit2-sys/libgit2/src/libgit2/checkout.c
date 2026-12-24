@@ -1609,7 +1609,13 @@ static int checkout_stream_close(git_writestream *s)
 	GIT_ASSERT_ARG(stream->open);
 
 	stream->open = 0;
-	return p_close(stream->fd);
+
+	if (p_close(stream->fd) < 0) {
+		git_error_set(GIT_ERROR_OS, "could not write to '%s'", stream->path);
+		return -1;
+	}
+
+	return 0;
 }
 
 static void checkout_stream_free(git_writestream *s)

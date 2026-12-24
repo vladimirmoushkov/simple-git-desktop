@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use gpui::{AppContext as _, Context, Entity, SharedString, Subscription, Task, WeakEntity};
-use sgd_core::{Cancel, Change, Git, Identity, Progress, RepositoryLocation, UndoCommitResult, WriteKind};
+use sgd_core::{Cancel, Change, Git, Identity, RepositoryLocation, UndoCommitResult, WriteKind};
 
 use super::line_staging::WriteSelection;
 use super::{
@@ -35,7 +35,7 @@ use super::{
 };
 use crate::commands::{CommandHandler, CommandRegistry, changes_commands};
 use crate::dialogs::DialogService;
-use crate::operations::{OperationOptions, OperationTracker};
+use crate::operations::{OperationHandle, OperationOptions, OperationTracker};
 use crate::settings::PathKeys;
 use crate::shell::{ComposerEvent, ComposerViewModel};
 
@@ -300,11 +300,12 @@ impl ChangesActions {
             &session,
             text,
             cancellable,
-            move |git, location, cancel| {
+            move |git, location, handle| {
+                let cancel = handle.cancel();
                 if staging {
-                    git.stage_cancellable(&location, &changes, &cancel)
+                    git.stage_cancellable(&location, &changes, cancel)
                 } else {
-                    git.unstage_cancellable(&location, &changes, &cancel)
+                    git.unstage_cancellable(&location, &changes, cancel)
                 }
             },
             Some(select),
@@ -352,10 +353,10 @@ impl ChangesActions {
             &session,
             "Committing…".to_string(),
             cancellable,
-            move |git, location, cancel| {
+            move |git, location, handle| {
                 // Core's tracked commit: a stopped Git's lock files are reported.
-                let cancel = if cancellable { cancel } else { Cancel::new() };
-                let report = |_: Progress| {};
+                let cancel = if cancellable { handle.cancel().clone() } else { Cancel::new() };
+                let report = handle.signing_progress("Committing…");
                 git.commit_as_seen(&location, &write_message, identity.as_ref(), &seen, Some(&report), &cancel)?;
                 git.resolve_tip(&location)
             },
@@ -418,7 +419,10 @@ impl ChangesActions {
                 keeps_draft,
             )
         });
-        let completion = self.dialogs.update(cx, |dialogs, cx| dialogs.show(dialog, cx));
+        let completion = self.dialogs.update(cx, |dialogs, cx| dialogs.show(dialog.clone(), cx));
+        let (git, location) = (session.git.clone(), session.location.clone());
+        let upstream = session.status.upstream.clone();
+        dialog.update(cx, |dialog, cx| dialog.read_published(git, location, upstream, cx));
         cx.spawn(async move |this, cx| {
             let confirmed = completion.await;
             let next = this
@@ -521,7 +525,7 @@ impl ChangesActions {
         session: &Rc<WorkspaceSession>,
         text: String,
         cancellable: bool,
-        work: impl FnOnce(Git, RepositoryLocation, sgd_core::Cancel) -> anyhow::Result<T> + Send + 'static,
+        work: impl FnOnce(Git, RepositoryLocation, OperationHandle) -> anyhow::Result<T> + Send + 'static,
         select_after: Option<AfterWrite>,
         cx: &mut Context<Self>,
     ) -> Task<Option<T>> {
@@ -532,8 +536,7 @@ impl ChangesActions {
             if !cancellable {
                 handle.enter_finishing(None);
             }
-            let cancel = handle.cancel().clone();
-            async move { work(git, location, cancel) }
+            async move { work(git, location, handle) }
         });
         cx.spawn(async move |this, cx| {
             let result = run.await;

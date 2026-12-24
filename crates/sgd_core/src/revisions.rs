@@ -59,9 +59,22 @@ impl Git {
         branch: &str,
         expected_head: &str,
     ) -> Result<UndoCommitResult> {
+        self.undo_commit_agreed(location, branch, expected_head, None)
+    }
+
+    /// [`Git::undo_commit_with_placement`] in a sparse checkout, where an undo can leave files of the commit out of the next
+    /// one. It then ends with [`UndoLeavesOut`](crate::UndoLeavesOut) and nothing changed; `agreed` is the one the person
+    /// was shown and said yes to. When other files are left out by then, it asks again.
+    pub fn undo_commit_agreed(
+        &self,
+        location: &RepositoryLocation,
+        branch: &str,
+        expected_head: &str,
+        agreed: Option<&crate::UndoLeavesOut>,
+    ) -> Result<UndoCommitResult> {
         if self.is_native() {
             return self.in_write_lock(location, WriteKind::UndoCommit, &Cancel::new(), None, || {
-                crate::native_write::undo_commit(self, location, branch, expected_head, &Cancel::new())
+                crate::native_write::undo_commit_agreed(self, location, branch, expected_head, agreed, &Cancel::new())
             });
         }
         self.in_write_lock(location, WriteKind::UndoCommit, &Cancel::new(), None, || {
@@ -230,6 +243,23 @@ impl Git {
         message: &str,
         identity: Option<&Identity>,
     ) -> Result<()> {
+        self.squash_commits_with(location, branch, expected_head, commits, message, identity, None, &Cancel::new())
+    }
+
+    /// As `squash_commits`. While `progress` says that the person's signing program is waited for, `cancel` ends it and
+    /// nothing is changed. (A Git program's squash cannot be stopped.)
+    #[allow(clippy::too_many_arguments)]
+    pub fn squash_commits_with(
+        &self,
+        location: &RepositoryLocation,
+        branch: &str,
+        expected_head: &str,
+        commits: &[String],
+        message: &str,
+        identity: Option<&Identity>,
+        progress: Option<&dyn Fn(crate::Progress)>,
+        cancel: &Cancel,
+    ) -> Result<()> {
         if commits.len() < 2 {
             anyhow::bail!("Select at least two commits.");
         }
@@ -242,7 +272,7 @@ impl Git {
         if self.is_native() {
             return self
                 .in_write_lock(location, WriteKind::Squash, &Cancel::new(), None, || {
-                    crate::native_write::squash_commits(
+                    crate::native_write::rewrite::squash_with_progress(
                         self,
                         location,
                         branch,
@@ -250,7 +280,8 @@ impl Git {
                         commits,
                         message,
                         identity,
-                        &Cancel::new(),
+                        progress,
+                        cancel,
                     )
                 })
                 .map(|_| ());

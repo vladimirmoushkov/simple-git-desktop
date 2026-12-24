@@ -3,7 +3,7 @@
 //! Author: `GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`, then `author.name`/`author.email`, then `user.name`/`user.email`, then
 //! (email only) the `EMAIL` variable. Committer: the same with `committer.*` and `GIT_COMMITTER_*`. The app's chosen
 //! identity (the commit composer's picker) travels like the CLI route sent it, as all four `GIT_*` variables, so it
-//! wins over every configuration. Names and emails are trimmed of Git's "crud" and lose `<`, `>` and newlines. A
+//! wins over every configuration. What is kept of a name or an address is in `recorded_text`. A
 //! missing name or email is an error, never a guess from the account name (Git guesses; the app must not publish a
 //! guess): `user.useConfigOnly` makes no difference here. Git records bytes; a name, address or date that is not UTF-8 text
 //! cannot be passed on by this engine (a signature and a reflog entry take text) and is refused by the name of its setting.
@@ -15,19 +15,10 @@
 use crate::Git;
 use crate::model::Identity;
 use crate::process::git_error;
+use crate::recorded_text;
 pub(crate) use crate::ref_store::update_ref;
 use anyhow::Result;
 use git2::{Config, Signature, Time};
-
-/// What Git removes at both ends of a name or email (`strbuf_addstr_without_crud`).
-fn crud(c: char) -> bool {
-    c.is_ascii() && (c as u8 <= 32 || matches!(c, ',' | ':' | ';' | '<' | '>' | '"' | '\\' | '\''))
-}
-
-/// Git's `strbuf_addstr_without_crud` plus the removal of `<`, `>` and newlines inside.
-pub(crate) fn clean(text: &str) -> String {
-    text.trim_matches(crud).chars().filter(|c| !matches!(c, '<' | '>' | '\n')).collect()
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ident {
@@ -47,6 +38,10 @@ impl Role {
             Role::Author => "author",
             Role::Committer => "committer",
         }
+    }
+
+    fn shown(self) -> &'static str {
+        if self == Role::Author { "Author" } else { "Committer" }
     }
 
     fn variable(self, part: &str) -> String {
@@ -81,55 +76,81 @@ fn setting(config: &Config, key: &str) -> Result<Option<String>> {
     }
 }
 
-/// The `part` ("name" or "email") of the identity for `role`: the first of the variables and settings Git asks that
-/// says something.
+/// The `part` ("name" or "email") for `role` as Git would record it, from the first place that says something. An empty
+/// variable and an empty `user.*` say something (nobody else is asked, so nobody else is named); an empty `author.*`,
+/// `committer.*` or `EMAIL` does not.
 pub(crate) fn part(git: &Git, config: &Config, role: Role, part: &str) -> Result<Option<String>> {
-    if let Some(value) = variable(git, &role.variable(&part.to_ascii_uppercase()))? {
-        return Ok(Some(value));
-    }
-    for key in [format!("{}.{part}", role.prefix()), format!("user.{part}")] {
-        if let Some(value) = setting(config, &key)? {
-            return Ok(Some(value));
-        }
-    }
-    if part == "email" { variable(git, "EMAIL") } else { Ok(None) }
-}
-
-/// The identity for `role`, or Git's "Author identity unknown" error (exit 128).
-pub(crate) fn resolve(git: &Git, config: &Config, default_identity: Option<&Identity>, role: Role) -> Result<Ident> {
-    let (name, email) = match default_identity.filter(|i| i.is_complete()) {
-        Some(identity) => (Some(identity.name.clone()), Some(identity.email.clone())),
-        None => (part(git, config, role, "name")?, part(git, config, role, "email")?),
+    let named = role.variable(&part.to_ascii_uppercase());
+    let found = if git.variable_os(&named).is_some() {
+        Some(variable(git, &named)?.unwrap_or_default())
+    } else if let Some(own) = setting(config, &format!("{}.{part}", role.prefix()))?.filter(|own| !own.is_empty()) {
+        Some(own)
+    } else if let Some(user) = setting(config, &format!("user.{part}"))? {
+        Some(user)
+    } else if part == "email" {
+        variable(git, "EMAIL")?
+    } else {
+        None
     };
-    let name = name.map(|v| clean(&v)).filter(|v| !v.is_empty());
-    let email = email.map(|v| clean(&v)).filter(|v| !v.is_empty());
-    match (name, email) {
-        (Some(name), Some(email)) => Ok(Ident { name, email }),
-        (name, email) => Err(git_error(
-            format!(
-                "Author identity unknown\n\n*** Please tell me who you are.\n\nSet user.name and user.email in the \
-                 repository settings (missing: {}).\n\nfatal: unable to auto-detect {}",
-                match (&name, &email) {
-                    (None, None) => "name and email",
-                    (None, _) => "name",
-                    _ => "email",
-                },
-                if email.is_none() { "email address" } else { "name" }
-            ),
-            128,
-        )),
-    }
+    Ok(found.map(|text| recorded_text::person(&text)))
 }
 
-/// The committer for a ref update's reflog: with no identity at all libgit2's own placeholder is used
-/// (Git would guess one from the account; the app never publishes a guess). The caller resolves this *before* it
-/// changes anything, so a missing identity never leaves a half-done switch. One that is there and cannot be recorded is
-/// refused by its name.
-pub(crate) fn reflog_committer(git: &Git, config: &Config, default_identity: Option<&Identity>) -> Result<Ident> {
-    match resolve(git, config, default_identity, Role::Committer) {
-        Err(error) if crate::process::unsupported(&error).is_some() => Err(error),
-        found => Ok(found.unwrap_or(Ident { name: "unknown".to_string(), email: "unknown@unknown".to_string() })),
+/// The name and the e-mail for `role`, each None where nothing gives one. An empty one is refused: a name by Git itself;
+/// an e-mail Git records as `<>`, which a signature of libgit2 cannot hold, and another one would be a wrong record.
+pub(crate) fn parts(git: &Git, config: &Config, role: Role) -> Result<(Option<String>, Option<String>)> {
+    let (name, email) = (part(git, config, role, "name")?, part(git, config, role, "email")?);
+    // (said like a missing identity, so that a cherry-pick stops for it at the same place)
+    let empty = |what: String| Err(git_error(format!("{} identity unknown\n\n{what}", role.shown()), 128));
+    if name.as_deref() == Some("") {
+        return empty(format!("fatal: empty ident name (for <{}>) not allowed", email.unwrap_or_default()));
     }
+    if email.as_deref() == Some("") {
+        return empty("The e-mail address is set and empty, which is not recorded here.".to_string());
+    }
+    Ok((name, email))
+}
+
+/// The identity for `role`, or an error that says what is missing (exit 128, as Git).
+pub(crate) fn resolve(git: &Git, config: &Config, default_identity: Option<&Identity>, role: Role) -> Result<Ident> {
+    let chosen = default_identity.filter(|identity| identity.is_complete());
+    let (name, email) = match chosen {
+        Some(identity) => {
+            let given = |text: &str| Some(recorded_text::person(text)).filter(|text| !text.is_empty());
+            (given(&identity.name), given(&identity.email))
+        }
+        None => parts(git, config, role)?,
+    };
+    let missing = match (name, email) {
+        (Some(name), Some(email)) => return Ok(Ident { name, email }),
+        (None, None) => ("name and email", "email address"),
+        (None, Some(_)) => ("name", "name"),
+        (Some(_), None) => ("email", "email address"),
+    };
+    Err(git_error(
+        format!(
+            "{} identity unknown\n\n*** Please tell me who you are.\n\nSet user.name and user.email in the repository \
+             settings (missing: {}).\n\nfatal: unable to auto-detect {}",
+            role.shown(),
+            missing.0,
+            missing.1
+        ),
+        128,
+    ))
+}
+
+/// The committer for the reflog of a ref update. Where a name or an address is missing or empty it is libgit2's own
+/// placeholder (Git guesses one from the account; the app never publishes a guess), so a switch or a fetch does not stop
+/// for it. The caller resolves this *before* it changes anything: a value that is there and is not text is refused by its
+/// name, and must not leave a half-done switch.
+pub(crate) fn reflog_committer(git: &Git, config: &Config, default_identity: Option<&Identity>) -> Result<Ident> {
+    let given = match default_identity.filter(|identity| identity.is_complete()) {
+        Some(identity) => (Some(recorded_text::person(&identity.name)), Some(recorded_text::person(&identity.email))),
+        None => (part(git, config, Role::Committer, "name")?, part(git, config, Role::Committer, "email")?),
+    };
+    Ok(match given {
+        (Some(name), Some(email)) if !name.is_empty() && !email.is_empty() => Ident { name, email },
+        _ => Ident { name: "unknown".to_string(), email: "unknown@unknown".to_string() },
+    })
 }
 
 /// A moment in Git's raw form: seconds since the epoch and the offset in minutes.
@@ -233,16 +254,6 @@ pub(crate) fn signature(git: &Git, role: Role, ident: &Ident) -> Result<Signatur
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn crud_is_trimmed_like_git() {
-        assert_eq!(clean("  Ada Lovelace, "), "Ada Lovelace");
-        // Git keeps a dot: "John Smith Jr." is a name
-        assert_eq!(clean("John Smith Jr."), "John Smith Jr.");
-        assert_eq!(clean(" .Ada. "), ".Ada.");
-        assert_eq!(clean("<ada@example.com>"), "ada@example.com");
-        assert_eq!(clean("A<d>a\nB"), "AdaB");
-    }
 
     #[test]
     fn dates_are_read_in_the_raw_and_iso_forms() {

@@ -2,6 +2,8 @@
 
 use crate::compare::*;
 use crate::support::*;
+use sgd_core::Cancel;
+use sgd_core::native_write::switch_branch;
 use std::path::Path;
 
 fn rm(dir: &Path, name: &str) {
@@ -556,7 +558,8 @@ fn assume_unchanged_and_skip_worktree() {
         git_ok(d, &["update-index", "--skip-worktree", "a.txt"]);
         write(d, "a.txt", "a edited\n");
     });
-    rig.refused("skip-worktree", true, &["a.txt"], "skip-worktree");
+    let outcome = rig.stage("skip-worktree", &["a.txt"]);
+    assert!(matches!(&outcome, Outcome::Git { code: 1, .. }), "{outcome:?}");
 }
 
 #[test]
@@ -573,6 +576,76 @@ fn files_with_a_filter_or_an_encoding_are_refused_by_name() {
     // one filtered file among others: nothing at all is staged
     rig.refused("filtered among others", true, &["plain.txt", "x.big"], "x.big");
     done(rig.stage("a plain file beside them", &["plain.txt"]));
+}
+
+/// The setting stands in the file as a person writes it: a word Git does not know, none, or an empty one is passed over, and
+/// the files have the system's own line end.
+#[test]
+fn a_line_end_setting_that_git_passes_over_stops_nothing() {
+    for (name, line) in [("word", "eol = banana"), ("none", "eol"), ("empty", "eol = \"\""), ("crlf", "eol = CRLF")] {
+        let rig = Rig::based(&format!("sc_eol_{name}"));
+        rig.both(|d| {
+            write(d, ".gitattributes", "* text\n");
+            git_ok(d, &["add", "."]);
+            git_dated_ok(d, T0 + 500, &["commit", "-q", "-m", "rules"]);
+            git_ok(d, &["switch", "-q", "-c", "further"]);
+            write(d, "new.txt", "one\ntwo\n");
+            git_ok(d, &["add", "."]);
+            git_dated_ok(d, T0 + 600, &["commit", "-q", "-m", "a new file"]);
+            git_ok(d, &["switch", "-q", "main"]);
+            let config = git_dir(d).join("config");
+            let text = std::fs::read_to_string(&config).unwrap();
+            std::fs::write(&config, format!("{text}[core]\n\t{line}\n")).unwrap();
+            write(d, "a.txt", "a edited\r\nwith CRLF\r\n");
+        });
+        done(rig.stage(line, &["a.txt"]));
+        rig.both(|d| {
+            git_dated_ok(d, T0 + 700, &["commit", "-q", "-m", "a.txt"]);
+        });
+        git_ok(&rig.pair.git, &["switch", "-q", "further"]);
+        switch_branch(&rig.native, &location(&rig.pair.native), "further", &Cancel::new())
+            .unwrap_or_else(|error| panic!("{line}: {error:#}"));
+        assert_same_state(&rig.pair, line);
+    }
+}
+
+/// `working-tree-encoding` without a value stops Git, for the file in the working folder and for the one it would write; an
+/// empty value, `-` and `!` ask for nothing.
+#[test]
+fn an_encoding_without_a_value_stops_and_an_empty_one_does_not() {
+    let rig = Rig::based("sc_encoding");
+    let rules = "*.set working-tree-encoding\n*.empty working-tree-encoding=\n*.unset -working-tree-encoding\n\
+                 *.none !working-tree-encoding\n";
+    rig.both(|d| {
+        git_ok(d, &["switch", "-q", "-c", "further"]);
+        write(d, "y.set", "stored\n");
+        git_ok(d, &["add", "."]);
+        // (Git may read a file again that was staged a moment ago, and would stop at it)
+        rm(d, "y.set");
+        write(d, ".gitattributes", rules);
+        git_ok(d, &["add", ".gitattributes"]);
+        git_dated_ok(d, T0 + 500, &["commit", "-q", "-m", "a file with the attribute"]);
+        git_ok(d, &["switch", "-q", "-f", "main"]);
+        write(d, ".gitattributes", rules);
+        for name in ["x.set", "x.empty", "x.unset", "x.none"] {
+            write(d, name, "text\n");
+        }
+    });
+    done(rig.stage("nothing to convert", &["x.empty", "x.unset", "x.none"]));
+    let (git, _) = rig.run_stage(&rig.changes(&["x.set"]));
+    assert!(matches!(&git, Outcome::Git { code: 128, .. }), "{git:?}");
+    rig.refused("no encoding", true, &["x.set"], "names no encoding");
+
+    rig.both(|d| {
+        rm(d, ".gitattributes");
+    });
+    let by_git = git_try(&rig.pair.git, &["switch", "-q", "further"]);
+    assert_eq!(by_git.code, 128, "{}", by_git.text());
+    let before = state(&rig.pair.native);
+    let error = switch_branch(&rig.native, &location(&rig.pair.native), "further", &Cancel::new())
+        .expect_err("the switch would write y.set");
+    assert!(format!("{error:#}").contains("working-tree-encoding"), "{error:#}");
+    assert_eq!(before, state(&rig.pair.native), "a refusal changed the repository");
 }
 
 #[test]
@@ -594,7 +667,8 @@ fn the_post_index_change_hook_runs_as_after_git_add() {
     rig.both(|d| {
         let hooks = git_dir(d).join("hooks");
         std::fs::create_dir_all(&hooks).unwrap();
-        crate::common::write_hook(hooks.join("post-index-change"), "#!/bin/sh\necho \"$1 $2\" >> .git/hook-ran\n").unwrap();
+        crate::common::write_hook(hooks.join("post-index-change"), "#!/bin/sh\necho \"$1 $2\" >> .git/hook-ran\n")
+            .unwrap();
         write(d, "a.txt", "a edited\n");
         // Ten seconds old, so that the entry is never racily clean, whatever the load: Git re-adds a racy entry (and
         // runs the hook again) where the engine finds nothing to do (see the test below).
@@ -628,7 +702,8 @@ fn staging_a_racily_clean_entry_again_runs_gits_hook_once_more() {
     rig.both(|d| {
         let hooks = git_dir(d).join("hooks");
         std::fs::create_dir_all(&hooks).unwrap();
-        crate::common::write_hook(hooks.join("post-index-change"), "#!/bin/sh\necho \"$1 $2\" >> .git/hook-ran\n").unwrap();
+        crate::common::write_hook(hooks.join("post-index-change"), "#!/bin/sh\necho \"$1 $2\" >> .git/hook-ran\n")
+            .unwrap();
         write(d, "a.txt", "a edited\n");
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
         std::fs::File::options().write(true).open(d.join("a.txt")).unwrap().set_modified(later).unwrap();

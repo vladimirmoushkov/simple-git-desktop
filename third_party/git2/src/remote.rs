@@ -244,6 +244,42 @@ impl<'repo> Remote<'repo> {
         })
     }
 
+    /// `connect_auth` with all that a transfer sets for a connection: the redirects that are followed and headers of the
+    /// caller's own. A push on the connected remote keeps the connection and takes the push's options.
+    pub fn connect_with<'connection, 'cb>(
+        &'connection mut self,
+        dir: Direction,
+        cb: RemoteCallbacks<'cb>,
+        proxy_options: ProxyOptions<'cb>,
+        follow_redirects: RemoteRedirect,
+        custom_headers: &[&str],
+    ) -> Result<RemoteConnection<'repo, 'connection, 'cb>, Error> {
+        let cb = Box::new(cb);
+        let headers =
+            custom_headers.iter().map(|&header| CString::new(header)).collect::<Result<Vec<_>, _>>()?;
+        let mut header_pointers: Vec<*const c_char> = headers.iter().map(|header| header.as_ptr()).collect();
+        unsafe {
+            // (libgit2 copies the structure and the headers; the callbacks' payload stays in the connection)
+            let options = raw::git_remote_connect_options {
+                version: 1,
+                callbacks: cb.raw(),
+                proxy_opts: proxy_options.raw(),
+                follow_redirects: follow_redirects.raw(),
+                custom_headers: git_strarray {
+                    count: header_pointers.len(),
+                    strings: header_pointers.as_mut_ptr() as *mut _,
+                },
+            };
+            try_call!(raw::git_remote_connect_ext(self.raw, dir, &options));
+        }
+
+        Ok(RemoteConnection {
+            _callbacks: cb,
+            _proxy: proxy_options,
+            remote: self,
+        })
+    }
+
     /// Check whether the remote is connected
     pub fn connected(&mut self) -> bool {
         unsafe { raw::git_remote_connected(self.raw) == 1 }

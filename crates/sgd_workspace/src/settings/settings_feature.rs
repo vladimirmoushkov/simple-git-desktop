@@ -283,9 +283,21 @@ impl SettingsFeature {
                         limited(cx, job).await.and_then(Result::ok).flatten()
                     };
                     let (mut file_monitor, mut untracked_cache) = (None, None);
-                    // The Speed up Git state is read with Git's own commands: the built-in engine has no reading of it
-                    // yet, so the report leaves both lines out instead of asking for a Git program (wave 2).
-                    if !location.is_bare && !git.is_native() {
+                    // The built-in engine uses neither of Git's speed-ups: both are off for it, also where the
+                    // repository's configuration turns them on for a Git program.
+                    if !location.is_bare && git.is_native() {
+                        let (git, location) = (git.clone(), location.clone());
+                        let job = cx.background_spawn(crate::threading::caught(async move {
+                            git.read_native_refresh(&location).ok()
+                        }));
+                        if let Some(state) = limited(cx, job).await.and_then(Result::ok).flatten() {
+                            let off = |set: bool| {
+                                if set { "off (on in the configuration, not used here)" } else { "off" }.to_string()
+                            };
+                            file_monitor = Some(off(state.git_file_monitor));
+                            untracked_cache = Some(off(state.git_untracked_cache));
+                        }
+                    } else if !location.is_bare {
                         let cancel = Cancel::new();
                         let (git, location, read, cancel_read) =
                             (git.clone(), location.clone(), speed_up_read.clone(), cancel.clone());

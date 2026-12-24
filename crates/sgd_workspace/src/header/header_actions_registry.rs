@@ -79,9 +79,19 @@ impl HeaderActions {
     fn initialize_folder(&mut self, folder: String, cx: &mut Context<Self>) {
         let path = std::path::absolute(&folder).unwrap_or_else(|_| PathBuf::from(&folder));
         let probe = path.join(".git");
-        let existing = cx.background_spawn(async move { probe.exists() });
+        let existing = cx.background_spawn(crate::threading::caught(async move { probe.exists() }));
         cx.spawn(async move |this, cx| {
-            let existing = existing.await;
+            let existing = match existing.await {
+                Ok(existing) => existing,
+                Err(error) => {
+                    let shown = error.operation_error(Some("Opening the folder"));
+                    this.update(cx, |this, cx| {
+                        this.operations.update(cx, |tracker, cx| tracker.report_error(shown, cx));
+                    })
+                    .ok();
+                    return;
+                }
+            };
             let path_text = path.to_string_lossy().into_owned();
             if existing {
                 this.update(cx, |this, cx| this.open_after_add(&path_text, None, SpeedUpAfterOpen::Silent, cx)).ok();
@@ -288,7 +298,7 @@ impl HeaderActions {
                     operation_cancel.clone(),
                 );
                 cx.background_executor()
-                    .spawn(async move {
+                    .spawn(crate::threading::guarded(async move {
                         let mirror: crate::settings::Mirror = Arc::new(move |shown: &str| {
                             *phase.lock().expect("the phase is not poisoned") = Some(shown.to_string())
                         });
@@ -327,7 +337,7 @@ impl HeaderActions {
                             _ => None,
                         };
                         anyhow::Ok((remote, notes))
-                    })
+                    }))
                     .await
             });
             let result = work.await;

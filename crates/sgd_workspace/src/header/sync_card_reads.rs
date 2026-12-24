@@ -98,16 +98,20 @@ impl SyncCardReads {
         let limit = SyncCardRules::ROW_LIMIT;
         let (outgoing, incoming) = std::thread::scope(|scope| {
             let outgoing = scope.spawn(|| {
-                range(Side::Outgoing, SyncCardNeeds::OUTGOING, &|| git.list_outgoing_commits(location, limit))
+                range(Side::Outgoing, SyncCardNeeds::OUTGOING, &|| {
+                    git.list_outgoing_commits_cancellable(location, limit, cancel)
+                })
             });
-            let incoming =
-                range(Side::Incoming, SyncCardNeeds::INCOMING, &|| git.list_incoming_commits(location, limit));
+            let incoming = range(Side::Incoming, SyncCardNeeds::INCOMING, &|| {
+                git.list_incoming_commits_cancellable(location, limit, cancel)
+            });
             (outgoing.join().expect("the outgoing read does not panic"), incoming)
         });
         let outgoing = outgoing?;
         let incoming = incoming?;
-        let unpublished =
-            range(Side::Unpublished, SyncCardNeeds::UNPUBLISHED, &|| git.list_unpublished_commits(location, limit))?;
+        let unpublished = range(Side::Unpublished, SyncCardNeeds::UNPUBLISHED, &|| {
+            git.list_unpublished_commits_cancellable(location, limit, cancel)
+        })?;
         let mut fetched: Option<DateTime<Utc>> = None;
         if needs.has(SyncCardNeeds::FETCH) {
             cancel.check()?;

@@ -1246,3 +1246,8 @@ fn a_generated_switch_loses_nothing_and_matches_git() {
         assert!(failures.is_empty(), "{} violations; the first:\n{}", failures.len(), failures[0]);
     }
 }
+
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
+}

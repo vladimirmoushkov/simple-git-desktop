@@ -1,19 +1,19 @@
 //! Git's patch text around hunks computed by libgit2 (ports of `GitPatchFormat.cs` and `GitAbbreviation.cs`).
 //!
 //! libgit2's xdiff produces the same hunks as Git's. Git and libgit2 differ in two places that this module
-//! reproduces from Git's source: the "index" line abbreviations (diff.c, object-name.c) and the hunk header function
-//! context (xemit.c: the line is cut to 80 bytes first, then trailing white space is removed; libgit2 trims first).
+//! reproduces: the "index" line abbreviations (diff.c, object-name.c) and the name in a hunk header (`hunk_name`; Git
+//! cuts the line to 80 bytes and then takes the blanks off its end, libgit2 does it the other way round).
 //! Paths that Git writes in quotes are quoted here the same way (`quote_c_style`).
 
+use crate::names_above::NamesAbove;
 use crate::object_id::{Format, MAX_RAW_LEN};
 use crate::process::{Decline, full_path};
+use crate::stamp::file_stamp_of;
 use git2::Oid;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-
-const FUNCTION_LINE_BYTES: usize = 80;
 
 /// C#: `GitPatchFormat.NeedsQuoting`.
 pub(crate) fn needs_quoting(path: &str) -> bool {
@@ -141,40 +141,6 @@ fn parse_hunk(line: &[u8]) -> Option<Hunk<'_>> {
     Some(Hunk { range, old_start, old_count })
 }
 
-/// The records of `content`: each line with its line feed.
-fn records(content: &[u8]) -> Vec<(usize, usize)> {
-    let mut records = Vec::new();
-    let mut start = 0;
-    while start < content.len() {
-        let end = match content[start..].iter().position(|b| *b == b'\n') {
-            Some(newline) => start + newline + 1,
-            None => content.len(),
-        };
-        records.push((start, end));
-        start = end;
-    }
-    records
-}
-
-/// xemit.c/xdiff def_ff: a line starting with a letter, '_' or '$'; at most 80 bytes; trailing white space removed.
-fn function_text(line: &[u8]) -> Option<Vec<u8>> {
-    if line.is_empty() || !(line[0].is_ascii_alphabetic() || line[0] == b'_' || line[0] == b'$') {
-        return None;
-    }
-    let mut length = line.len().min(FUNCTION_LINE_BYTES);
-    while length > 0 && matches!(line[length - 1], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
-        length -= 1;
-    }
-    // Git then keeps the longest valid UTF-8 prefix: a sequence cut by the 80-byte limit, and any invalid byte with
-    // what follows it, are dropped (measured on Git 2.4x: `n \xC3(` gives `n `, `n \xC3\xA9\x82` gives `n \xC3\xA9`).
-    // The white space before the cut stays.
-    length = match std::str::from_utf8(&line[..length]) {
-        Ok(_) => length,
-        Err(error) => error.valid_up_to(),
-    };
-    Some(line[..length].to_vec())
-}
-
 /// Replaces libgit2's header with `header` and every hunk header's function context with Git's, computed from the old
 /// side. The content is bytes: whatever the two sides hold is carried through as it is. None when the text does not
 /// have the expected shape (C#: `GitPatchFormat.Rebuild`).
@@ -184,11 +150,9 @@ pub(crate) fn rebuild(libgit2_patch: &[u8], header: &str, old_content: &[u8]) ->
     } else {
         libgit2_patch.windows(4).position(|window| window == b"\n@@ ")? + 1
     };
-    let records = records(old_content);
+    let mut names = NamesAbove::new(old_content);
     let mut result = Vec::with_capacity(libgit2_patch.len() + 64);
     result.extend_from_slice(header.as_bytes());
-    let mut previous_start: i64 = -1;
-    let mut function: Vec<u8> = Vec::new();
     let mut position = first;
     while position < libgit2_patch.len() {
         let end = libgit2_patch[position..].iter().position(|byte| *byte == b'\n').map(|i| position + i);
@@ -196,22 +160,12 @@ pub(crate) fn rebuild(libgit2_patch: &[u8], header: &str, old_content: &[u8]) ->
         let line = &libgit2_patch[position..line_end];
         if line.starts_with(b"@@ ") {
             let hunk = parse_hunk(line)?;
-            // xemit.c: s1 is the hunk's first old line (0-based); search from s1 - 1 back to the previous hunk's s1 - 1.
-            let start = if hunk.old_count != 0 { hunk.old_start - 1 } else { hunk.old_start };
-            let mut candidate = start - 1;
-            while candidate > previous_start && candidate >= 0 && (candidate as usize) < records.len() {
-                let (from, to) = records[candidate as usize];
-                if let Some(found) = function_text(&old_content[from..to]) {
-                    function = found;
-                    break;
-                }
-                candidate -= 1;
-            }
-            previous_start = start - 1;
+            // (without a line of the old file the hunk stands behind the line it names)
+            let name = names.above(hunk.old_start + i64::from(hunk.old_count == 0));
             result.extend_from_slice(hunk.range);
-            if !function.is_empty() {
+            if !name.is_empty() {
                 result.push(b' ');
-                result.extend_from_slice(&function);
+                result.extend_from_slice(name);
             }
             result.push(b'\n');
         } else {
@@ -247,14 +201,6 @@ fn minimum_length(approximate_count: i64) -> usize {
     FALLBACK_LENGTH.max(((msb + 1 + 1) / 2) as usize)
 }
 
-fn stamp(path: &Path) -> String {
-    match std::fs::metadata(path) {
-        Ok(m) if m.is_file() => format!("{}:{:?}", m.len(), m.modified().ok()),
-        Ok(m) => format!("d:{:?}", m.modified().ok()),
-        Err(_) => "-".into(),
-    }
-}
-
 impl AbbreviationCache {
     /// `inspect`, reused while the pack directory and the alternates file are unchanged.
     #[allow(dead_code)] // for a caller that does not need the doubling flag
@@ -267,7 +213,11 @@ impl AbbreviationCache {
     /// ours plus the packs the index covers. A caller that must print Git's text byte for byte cannot tell.
     pub fn cached_with_doubling(&self, common_directory: &Path, ids: Format) -> (AbbreviationInfo, bool) {
         let objects = common_directory.join("objects");
-        let current = format!("{}|{}", stamp(&objects.join("pack")), stamp(&objects.join("info").join("alternates")));
+        let current = format!(
+            "{}|{}",
+            file_stamp_of(&objects.join("pack")),
+            file_stamp_of(&objects.join("info").join("alternates"))
+        );
         let key = common_directory.to_string_lossy().to_string();
         let mut entries = self.entries.lock().unwrap();
         if let Some((cached_stamp, value, doubling)) = entries.get(&key)
@@ -495,4 +445,20 @@ pub(crate) fn abbreviate(common_directory: &Path, packs: &[PathBuf], id: Oid, mi
     }
     id.truncate(needed);
     Some(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As `git diff -U0` shows it: a hunk that only adds lines stands behind the line it names.
+    #[test]
+    fn a_hunk_without_context_shows_the_line_before_it() {
+        let patch = b"diff --git a/f b/f\nindex 1..2 100644\n--- a/f\n+++ b/f\n\
+            @@ -1,0 +2 @@\n+new\n@@ -3,0 +5 @@\n+new\n@@ -5 +8 @@\n-three\n+new\n";
+        let rebuilt = rebuild(patch, "h\n", b"one\n .\ntwo\n .\nthree\n").unwrap();
+        let text = String::from_utf8(rebuilt).unwrap();
+        let hunks: Vec<&str> = text.lines().filter(|line| line.starts_with("@@")).collect();
+        assert_eq!(hunks, ["@@ -1,0 +2 @@ one", "@@ -3,0 +5 @@ two", "@@ -5 +8 @@ two"]);
+    }
 }

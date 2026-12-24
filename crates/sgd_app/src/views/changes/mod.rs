@@ -72,6 +72,9 @@ impl Render for SplitGhost {
 const SPLITTER: f32 = 7.;
 /// A section never gets less than this (C#: the rows' `MinHeight` while both show).
 const SECTION_MIN: f32 = 80.;
+/// Under this height of the pane (the minimum window, above all with a band over it) the conflict tools stand two to a
+/// row, to leave the lists their room.
+const SHORT_PANE: f32 = 600.;
 
 pub struct ChangesTab {
     shell: Entity<ShellViewModel>,
@@ -92,6 +95,7 @@ pub struct ChangesTab {
     user_share: Option<f32>,
     /// The sections' height as of the last frame, to choose their shares (C#: `UpdateSections`).
     sections_height: f32,
+    short_pane: bool,
     focus_watched: bool,
     /// The row under the pointer: its action shows.
     hovered: Option<(ChangeSection, usize)>,
@@ -163,6 +167,7 @@ impl ChangesTab {
             composer,
             user_share: None,
             sections_height: 0.,
+            short_pane: false,
             focus_watched: false,
             hovered: None,
             _subscriptions: subscriptions,
@@ -401,9 +406,17 @@ impl Render for ChangesTab {
             let this = cx.entity();
             cx.defer(move |cx| this.update(cx, |_, cx| cx.notify()));
         }
+        let short = UiBounds::of(cx).get("changes:pane").map_or(0., |bounds| f32::from(bounds.size.height));
+        let short = short > 0. && short < SHORT_PANE;
+        if short != self.short_pane {
+            self.short_pane = short;
+            let this = cx.entity();
+            cx.defer(move |cx| this.update(cx, |_, cx| cx.notify()));
+        }
         let both = has_unstaged && has_staged;
         let share = if both { self.shares(unstaged_count, staged_count) } else { 1. };
-        let min = if both { SECTION_MIN } else { 0. };
+        // Never more than half the room there is: a section that asks for more would be drawn over what is under it.
+        let min = if both { SECTION_MIN.min(((self.sections_height - SPLITTER) / 2.).max(0.)) } else { 0. };
         let unstaged_section =
             has_unstaged.then(|| self.render_section(ChangeSection::Unstaged, share, min, &palette, window, cx));
         let staged_section = has_staged.then(|| {
@@ -430,14 +443,17 @@ impl Render for ChangesTab {
             cx.entity_id(),
             div()
                 .size_full()
+                .relative()
                 .flex()
                 .flex_col()
+                .child(corner_probe("changes:pane"))
                 .child(
                     div()
                         .id("changes-sections")
                         .relative()
                         .flex_1()
                         .min_h(px(0.))
+                        .overflow_hidden()
                         .flex()
                         .flex_col()
                         .child(corner_probe("changes:sections"))
@@ -463,6 +479,8 @@ impl Render for ChangesTab {
                     &self.changes,
                     &self.cherry_pick,
                     &self.conflict_stops,
+                    short,
+                    window,
                     &palette,
                     cx,
                 ))

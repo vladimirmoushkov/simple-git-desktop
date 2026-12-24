@@ -252,3 +252,8 @@ fn a_file_held_open_by_another_program_is_not_replaced() {
             .is_ok()
     );
 }
+
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
+}

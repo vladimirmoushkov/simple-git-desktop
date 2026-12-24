@@ -51,7 +51,15 @@ struct git_filebuf {
 	bool created_lock;
 	bool did_rename;
 	bool do_not_buffer;
-	bool do_fsync;
+	/* Simple Git Desktop: P_FSYNC_HOW bits (README.md, patch 34) */
+	int fsync_how;
+	/*
+	 * Simple Git Desktop: put a lock file in place with one rename, as Git
+	 * does, not with a link and an unlink (README.md, patch 28). A file
+	 * that's committed at another name (an object, a pack's index) keeps
+	 * p_rename.
+	 */
+	bool plain_rename;
 	int last_error;
 };
 

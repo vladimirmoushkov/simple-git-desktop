@@ -1,0 +1,343 @@
+//! A push never publishes Git LFS pointers that nothing uploads the content for: where no `pre-push` hook calls git-lfs,
+//! the engine looks at what it is about to send and refuses. (Git itself sends the pointers without a word: the first
+//! test shows it.) No git-lfs is started by a push here: where a hook calls it, a stand-in `git` records the call.
+
+mod common;
+
+use common::{Sandbox, run};
+use sgd_core::Git;
+use std::path::{Path, PathBuf};
+
+const HOOK: &str = "#!/bin/sh\ncommand -v git-lfs >/dev/null 2>&1 || { echo >&2 \"\\nThis repository is configured for Git LFS but 'git-lfs' was not found on your path. If you no longer wish to use Git LFS, remove this hook by deleting .git/hooks/pre-push.\\n\"; exit 2; }\ngit lfs pre-push \"$@\"\n";
+const LENIENT_HOOK: &str = "#!/bin/sh\ncommand -v git-lfs >/dev/null 2>&1 || { echo >&2 \"\\nThis repository has been set up with Git LFS but Git LFS is not installed.\\n\"; exit 0; }\ngit lfs pre-push \"$@\"\n";
+
+fn pointer(digit: &str) -> String {
+    format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 5000\n", digit.repeat(64))
+}
+
+struct Case {
+    sandbox: Sandbox,
+    remote: PathBuf,
+    seed: PathBuf,
+}
+
+/// A repository whose one commit, without LFS files, is on its remote.
+fn case(name: &str) -> Case {
+    let sandbox = Sandbox::new(name);
+    let remote = sandbox.path(&["remote.git"]);
+    run(&sandbox.root, &["init", "--quiet", "--bare", "--initial-branch=main", remote.to_str().unwrap()]);
+    let seed = sandbox.init("seed");
+    sandbox.write(&seed, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
+    sandbox.write(&seed, "a.txt", "a\n");
+    sandbox.commit(&seed, "one");
+    run(&seed, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    run(&seed, &["push", "--quiet", "--set-upstream", "origin", "main"]);
+    Case { sandbox, remote, seed }
+}
+
+impl Case {
+    fn commit(&self, name: &str, content: &str) -> String {
+        self.sandbox.write(&self.seed, name, content);
+        self.sandbox.commit(&self.seed, name)
+    }
+
+    fn there(&self) -> String {
+        run(&self.remote, &["rev-parse", "main"]).trim().to_string()
+    }
+
+    fn push(&self, git: &Git) -> anyhow::Result<()> {
+        git.push(&git.open(&self.seed).unwrap(), "main", None, None)
+    }
+
+    /// The push is refused, names `names`, and the remote is as it was.
+    fn assert_refused(&self, git: &Git, names: &str) {
+        let before = self.there();
+        let error = self.push(git).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("Git LFS") && text.contains(names) && text.contains("nothing was pushed"), "{text}");
+        assert_eq!(self.there(), before, "the remote moved");
+        assert_eq!(run(&self.seed, &["rev-parse", "origin/main"]).trim(), before);
+    }
+
+    fn assert_pushed(&self, git: &Git) {
+        self.push(git).unwrap();
+        assert_eq!(self.there(), run(&self.seed, &["rev-parse", "main"]).trim());
+    }
+}
+
+fn engine() -> Git {
+    common::native(Vec::new())
+}
+
+#[test]
+fn a_new_pointer_is_not_pushed_without_git_lfs_hook() {
+    let case = case("lfs_push_new");
+    let git = engine();
+    case.commit("b.txt", "no LFS file\n");
+    case.assert_pushed(&git);
+    case.commit("art/big.bin", &pointer("a"));
+    case.assert_refused(&git, "1 file (art/big.bin)");
+    // whatever the attributes say: git-lfs's hook looks at every pointer
+    for name in ["1.txt", "2.txt", "3.txt"] {
+        case.commit(name, &pointer(&name[..1]));
+    }
+    case.assert_refused(&git, "4 files (1.txt, 2.txt, 3.txt and 1 more)");
+    // the premise: Git pushes them and says nothing
+    run(&case.seed, &["push", "--quiet", "origin", "main"]);
+    assert_eq!(case.there(), run(&case.seed, &["rev-parse", "main"]).trim());
+    // what the remote has is not looked at again, also at another path
+    run(&case.seed, &["mv", "art/big.bin", "moved.bin"]);
+    case.sandbox.commit(&case.seed, "moved");
+    case.assert_pushed(&git);
+}
+
+#[test]
+fn a_pointer_that_only_an_older_commit_holds_or_a_merge_brings_counts() {
+    let case = case("lfs_push_history");
+    let git = engine();
+    case.commit("big.bin", &pointer("a"));
+    run(&case.seed, &["rm", "--quiet", "big.bin"]);
+    case.sandbox.commit(&case.seed, "removed again");
+    case.assert_refused(&git, "big.bin");
+    run(&case.seed, &["reset", "--quiet", "--hard", "origin/main"]);
+    run(&case.seed, &["switch", "--quiet", "-c", "side"]);
+    case.commit("side.bin", &pointer("b"));
+    run(&case.seed, &["switch", "--quiet", "main"]);
+    case.commit("c.txt", "c\n");
+    run(&case.seed, &["merge", "--quiet", "--no-edit", "side"]);
+    case.assert_refused(&git, "1 file (side.bin)");
+    // an empty LFS file, a file that only looks like a pointer and the real content are none
+    run(&case.seed, &["reset", "--quiet", "--hard", "origin/main"]);
+    case.commit("empty.bin", "");
+    case.commit("near.txt", &pointer("a").replace("size", "length"));
+    case.commit("raw.txt", &pointer("a").repeat(20));
+    case.assert_pushed(&git);
+}
+
+#[test]
+fn a_branch_that_is_published_is_looked_at_too() {
+    let case = case("lfs_push_publish");
+    let git = engine();
+    run(&case.seed, &["switch", "--quiet", "-c", "feature"]);
+    case.commit("big.bin", &pointer("a"));
+    let location = git.open(&case.seed).unwrap();
+    let error = git.push(&location, "feature", Some("origin"), None).unwrap_err();
+    assert!(format!("{error:#}").contains("big.bin"), "{error:#}");
+    assert_eq!(run(&case.remote, &["for-each-ref", "--format=%(refname)"]).trim(), "refs/heads/main");
+    let config = std::fs::read_to_string(case.seed.join(".git").join("config")).unwrap();
+    assert!(!config.contains("feature"), "no upstream was saved: {config}");
+}
+
+/// Programs named `git` and `git-lfs` that write down what they are asked, and the engine whose hooks find them.
+fn with_stand_ins(case: &Case, names: &[&str]) -> (Git, PathBuf) {
+    with_stand_ins_before(case, names, None)
+}
+
+/// The same with the programs of `path` behind them.
+fn with_stand_ins_before(case: &Case, names: &[&str], path: Option<std::ffi::OsString>) -> (Git, PathBuf) {
+    let folder = case.sandbox.path(&["programs"]);
+    std::fs::create_dir_all(&folder).unwrap();
+    let record = case.sandbox.path(&["record.txt"]);
+    let shown = record.to_string_lossy().replace('\\', "/");
+    for name in names {
+        let program = folder.join(name);
+        common::write_hook(&program, format!("#!/bin/sh\necho \"$*\" >> '{shown}'\n")).unwrap();
+    }
+    let rest = path.iter().flat_map(std::env::split_paths);
+    let path = std::env::join_paths(std::iter::once(folder).chain(rest)).unwrap();
+    (common::native(vec![("PATH".to_string(), path.into_string().unwrap())]), record)
+}
+
+fn install(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    common::write_hook(path, text).unwrap();
+}
+
+#[test]
+fn git_lfs_own_hook_does_its_work_as_before() {
+    let case = case("lfs_push_hook");
+    let (git, record) = with_stand_ins(&case, &["git", "git-lfs"]);
+    if !sgd_core::native_write::hooks::shell_available(&git) {
+        println!("SKIPPED: no sh");
+        return;
+    }
+    install(&case.seed.join(".git").join("hooks").join("pre-push"), HOOK);
+    case.commit("big.bin", &pointer("a"));
+    case.assert_pushed(&git);
+    let seen = std::fs::read_to_string(&record).unwrap();
+    assert!(seen.starts_with("lfs pre-push origin "), "{seen}");
+    // through core.hooksPath
+    std::fs::remove_file(case.seed.join(".git").join("hooks").join("pre-push")).unwrap();
+    install(&case.seed.join(".husky").join("pre-push"), HOOK);
+    case.commit("second.bin", &pointer("b"));
+    case.assert_refused(&git, "second.bin");
+    run(&case.seed, &["config", "core.hooksPath", ".husky"]);
+    case.assert_pushed(&git);
+}
+
+/// The text that the installed git-lfs writes itself, not one kept here.
+#[test]
+fn the_hook_that_git_lfs_writes_is_run() {
+    let case = case("lfs_push_installed");
+    let (git, record) = with_stand_ins(&case, &["git", "git-lfs"]);
+    if !sgd_core::native_write::hooks::shell_available(&git) {
+        println!("SKIPPED: no sh");
+        return;
+    }
+    run(&case.seed, &["lfs", "install", "--local"]);
+    let hook = case.seed.join(".git").join("hooks").join("pre-push");
+    assert!(std::fs::read_to_string(&hook).unwrap().contains("git lfs pre-push"));
+    case.commit("big.bin", &pointer("a"));
+    case.assert_pushed(&git);
+    assert!(std::fs::read_to_string(&record).unwrap().contains("lfs pre-push origin "));
+}
+
+#[test]
+fn a_hook_of_ones_own_that_calls_git_lfs_is_run_and_its_exit_code_decides() {
+    let case = case("lfs_push_own_hook");
+    let (git, record) =
+        with_stand_ins_before(&case, &["git", "git-lfs", "lefthook", "pre-commit"], std::env::var_os("PATH"));
+    if !sgd_core::native_write::hooks::shell_available(&git) {
+        println!("SKIPPED: no sh");
+        return;
+    }
+    let hook = case.seed.join(".git").join("hooks").join("pre-push");
+    // (the last two are the shape of later versions' own hook)
+    for (at, text) in [
+        "#!/bin/sh\ntrue && git lfs pre-push \"$@\"\n",
+        "#!/bin/sh\n# checks\ntrue\nexec git-lfs pre-push \"$@\"\n",
+        &HOOK.replace(".git/hooks/pre-push", "the 'pre-push' file in the hooks directory"),
+        &HOOK.replace("echo >&2", "printf >&2 \"%s\""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let _ = std::fs::remove_file(&record);
+        install(&hook, text);
+        case.commit(&format!("own{at}.bin"), &pointer(&at.to_string()));
+        case.assert_pushed(&git);
+        assert!(std::fs::read_to_string(&record).unwrap().contains("pre-push origin "), "{text}");
+    }
+    // one level down
+    let checkout = |name: &str| case.seed.join(name);
+    let beside = |name: &str| case.seed.join(".git").join("hooks").join(name);
+    let call = "#!/bin/sh\ngit lfs pre-push \"$@\"\n";
+    let runner = "#!/bin/sh\nfor file in \"$(dirname \"$0\")\"/pre-push.d/*; do \"$file\" \"$@\" || exit 1; done\n";
+    for (at, text, below, content) in [
+        ("4", runner, beside("pre-push.d/10-lfs"), call),
+        ("5", "#!/bin/sh\nsh scripts/push.sh \"$@\"\n", checkout("scripts/push.sh"), call),
+        (
+            "6",
+            "#!/bin/sh\nlefthook run pre-push \"$@\"\n",
+            checkout("lefthook.yml"),
+            "pre-push:\n  commands:\n    lfs:\n      run: git lfs pre-push {1} {2}\n",
+        ),
+        (
+            "7",
+            "#!/bin/sh\npre-commit run\n",
+            checkout(".pre-commit-config.yaml"),
+            "repos:\n- hooks:\n  - entry: git lfs pre-push\n",
+        ),
+    ] {
+        install(&hook, text);
+        case.commit(&format!("below{at}.bin"), &pointer(at));
+        case.assert_refused(&git, &format!("below{at}.bin"));
+        install(&below, content);
+        case.assert_pushed(&git);
+        std::fs::remove_file(&below).unwrap();
+    }
+    // husky: `core.hooksPath` names the folder of its own files, which start the one above
+    run(&case.seed, &["config", "core.hooksPath", ".husky/_"]);
+    install(&checkout(".husky/_/pre-push"), "#!/bin/sh\n. \"$(dirname \"$0\")/h\"\n");
+    install(&checkout(".husky/_/h"), "sh -e \"$(dirname \"$(dirname \"$0\")\")/$(basename \"$0\")\" \"$@\"\n");
+    install(&checkout(".husky/pre-push"), "npm test\n");
+    case.commit("husky.bin", &pointer("8"));
+    case.assert_refused(&git, "husky.bin");
+    install(&checkout(".husky/pre-push"), "git lfs pre-push \"$@\"\n");
+    case.assert_pushed(&git);
+    run(&case.seed, &["config", "--unset", "core.hooksPath"]);
+    // the upload fails: so does the push
+    install(&hook, "#!/bin/sh\ngit lfs pre-push \"$@\"\nexit 3\n");
+    case.commit("last.bin", &pointer("9"));
+    let before = case.there();
+    assert!(case.push(&git).is_err());
+    assert_eq!(case.there(), before);
+}
+
+#[test]
+fn a_hook_that_uploads_nothing_does_not_count() {
+    let case = case("lfs_push_other_hook");
+    // (no git-lfs: the older text of its hook lets such a push through)
+    let (git, record) = with_stand_ins(&case, &["git"]);
+    if !sgd_core::native_write::hooks::shell_available(&git) {
+        println!("SKIPPED: no sh");
+        return;
+    }
+    let refused = |why: &str| {
+        case.assert_refused(&git, "big.bin");
+        let text = format!("{:#}", case.push(&git).unwrap_err());
+        assert!(text.contains(why) && text.contains("git lfs push origin main"), "{text}");
+    };
+    let hook = case.seed.join(".git").join("hooks").join("pre-push");
+    case.commit("big.bin", &pointer("a"));
+    refused("has no pre-push hook");
+    for other in ["#!/bin/sh\nexit 0\n", "#!/bin/sh\n# git lfs pre-push \"$@\"\necho no git lfs here\n"] {
+        install(&hook, other);
+        refused("doesn't seem to upload LFS files");
+    }
+    install(&hook, LENIENT_HOOK);
+    refused("git-lfs was not found");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        install(&hook, HOOK);
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).unwrap();
+        refused("is not executable");
+    }
+    assert!(!record.exists(), "a hook ran although the push was refused");
+    // with the program found, the older text uploads
+    #[cfg(unix)]
+    {
+        let (git, record) = with_stand_ins(&case, &["git", "git-lfs"]);
+        install(&hook, LENIENT_HOOK);
+        case.assert_pushed(&git);
+        assert!(std::fs::read_to_string(&record).unwrap().starts_with("lfs pre-push origin "));
+    }
+}
+
+#[test]
+fn a_pointer_that_comes_back_from_the_history_the_remote_has_is_pushed() {
+    let case = case("lfs_push_again");
+    let git = engine();
+    case.commit("art/big.bin", &pointer("a"));
+    run(&case.seed, &["push", "--quiet", "origin", "main"]);
+    run(&case.seed, &["rm", "--quiet", "art/big.bin"]);
+    case.sandbox.commit(&case.seed, "removed");
+    case.commit("c.txt", "c\n");
+    run(&case.seed, &["push", "--quiet", "origin", "main"]);
+    // a clone without that history cannot know
+    let shallow = case.sandbox.path(&["shallow"]);
+    let address = format!("file://{}", case.remote.to_string_lossy());
+    run(&case.sandbox.root, &["clone", "--quiet", "--depth", "1", &address, shallow.to_str().unwrap()]);
+    // back at another path, next to one that is new
+    case.commit("again.bin", &pointer("a"));
+    case.commit("new.bin", &pointer("b"));
+    case.assert_refused(&git, "1 file (new.bin)");
+    run(&case.seed, &["reset", "--quiet", "--hard", "HEAD~1"]);
+    case.assert_pushed(&git);
+
+    #[cfg(unix)]
+    {
+        run(&shallow, &["switch", "--quiet", "-c", "side"]);
+        case.sandbox.write(&shallow, "again.bin", &pointer("a"));
+        case.sandbox.commit(&shallow, "again");
+        let error = git.push(&git.open(&shallow).unwrap(), "side", Some("origin"), None).unwrap_err();
+        assert!(format!("{error:#}").contains("again.bin"), "{error:#}");
+    }
+}
+
+/// The same with SHA-256 names.
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
+}

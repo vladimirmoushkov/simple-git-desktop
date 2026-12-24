@@ -1,0 +1,1302 @@
+//! What a new branch follows, and what a negative fetch rule (`^refs/heads/side`) leaves out: at a switch, for a new branch
+//! at HEAD, for a new worktree, in the upstream that is shown, in a fetch and in a prune.
+//!
+//! The ids (n02, m4, a10, u3, r1 …) are the lines of `artifacts/nogit/design/negative-rules-behaviour.md` and
+//! `auto-setup-merge-behaviour.md`. Each test holds Git to the recorded line first, and then the engine to Git.
+
+#[path = "common/mod.rs"]
+mod common;
+#[path = "native_local_writes/support.rs"]
+mod support;
+
+use sgd_core::{Cancel, Git};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use support::*;
+
+/// The server (`main`, `side`, `secret-1`, `other`) and a repository with its commits, HEAD on `main`, and no settings.
+/// Every case works on copies.
+struct Bench {
+    sandbox: Sandbox,
+    base: PathBuf,
+    side: String,
+    copies: std::cell::Cell<usize>,
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        match entry.file_type().unwrap().is_dir() {
+            true => copy_tree(&entry.path(), &target),
+            false => drop(std::fs::copy(entry.path(), target).unwrap()),
+        }
+    }
+}
+
+impl Bench {
+    fn new(name: &str) -> Bench {
+        let sandbox = Sandbox::new(name);
+        let (server, base) = (sandbox.path("server"), sandbox.path("base"));
+        for folder in [&server, &base] {
+            std::fs::create_dir_all(folder).unwrap();
+            git_ok(folder, &["init", "-q", "--initial-branch=main"]);
+        }
+        write(&server, "a.txt", "a\n");
+        git_ok(&server, &["add", "."]);
+        git_dated_ok(&server, T0, &["commit", "-q", "-m", "one"]);
+        git_ok(&server, &["switch", "-q", "-c", "side"]);
+        write(&server, "a.txt", "b\n");
+        git_dated_ok(&server, T0, &["commit", "-q", "-a", "-m", "two"]);
+        git_ok(&server, &["branch", "secret-1"]);
+        git_ok(&server, &["branch", "other"]);
+        git_ok(&server, &["switch", "-q", "main"]);
+        git_ok(&base, &["fetch", "-q", "../server", "side"]);
+        let side = git_ok(&base, &["rev-parse", "FETCH_HEAD"]).trim().to_string();
+        git_ok(&base, &["reset", "-q", "--hard", &format!("{side}~1")]);
+        std::fs::remove_file(base.join(".git/FETCH_HEAD")).unwrap();
+        Bench { sandbox, base, side, copies: Default::default() }
+    }
+
+    /// Two copies in the same state, for Git and for the engine: the references `refs` at the server's `side`, and `config`
+    /// at the end of the settings.
+    fn pair(&self, refs: &[&str], config: &str) -> [PathBuf; 2] {
+        self.copies.set(self.copies.get() + 1);
+        ["git", "native"].map(|who| {
+            let folder = self.sandbox.path(&format!("{who}-{}", self.copies.get()));
+            copy_tree(&self.base, &folder);
+            for reference in refs {
+                write(&folder.join(".git"), reference, &format!("{}\n", self.side));
+            }
+            let settings = read(&folder, ".git/config") + config;
+            std::fs::write(folder.join(".git/config"), settings).unwrap();
+            folder
+        })
+    }
+}
+
+fn remote(name: &str, rules: &[&str]) -> String {
+    let rules: String = rules.iter().map(|rule| format!("\tfetch = {rule}\n")).collect();
+    format!("[remote \"{name}\"]\n\turl = ../server\n{rules}")
+}
+
+fn setup_merge(mode: &str) -> String {
+    format!("[branch]\n\tautoSetupMerge{mode}\n")
+}
+
+#[derive(Clone, Copy)]
+enum Act {
+    /// `git switch side`
+    Switch,
+    /// `git switch -c new`
+    Create,
+    /// `git worktree add -b <branch> <folder> <start>`
+    Worktree(&'static str, &'static str),
+}
+use Act::*;
+
+/// What was recorded for a new branch.
+#[derive(Clone, Copy)]
+enum Record {
+    /// Made, and follows this branch of this remote.
+    Follows(&'static str, &'static str),
+    /// The same, with `branch.<name>.rebase` set to true.
+    Rebases(&'static str, &'static str),
+    /// Made, and neither `branch.<name>.remote` nor `.merge` was written.
+    Nothing,
+    /// Refused with this in the message, and no branch was made.
+    Refused(&'static str),
+}
+use Record::*;
+
+const SIDE: Record = Follows("refs/heads/side", "two");
+
+/// The settings, HEAD and the branches. (Read from the files: with a setting that it can't read, Git lists no branches.)
+fn state(folder: &Path) -> [String; 3] {
+    fn branches(folder: &Path, name: &str, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(folder).unwrap().flatten() {
+            let name = format!("{name}/{}", entry.file_name().to_string_lossy());
+            match entry.file_type().unwrap().is_dir() {
+                true => branches(&entry.path(), &name, found),
+                false => found.push(format!("{name} {}", std::fs::read_to_string(entry.path()).unwrap())),
+            }
+        }
+    }
+    let mut found = Vec::new();
+    branches(&folder.join(".git/refs/heads"), "refs/heads", &mut found);
+    found.sort();
+    [read(folder, ".git/config"), read(folder, ".git/HEAD"), found.concat()]
+}
+
+fn followed(folder: &Path, branch: &str) -> [String; 3] {
+    ["merge", "remote", "rebase"].map(|key| {
+        let key = format!("branch.{branch}.{key}");
+        git_try(folder, &["config", "--file", ".git/config", "--get", &key]).stdout.trim().to_string()
+    })
+}
+
+/// Differences between the engine and Git, all of a test together.
+#[derive(Default)]
+struct Differences(Vec<String>);
+
+impl Differences {
+    fn add(&mut self, case: &str, what: impl std::fmt::Display) {
+        self.0.push(format!("{case}: {what}"));
+    }
+
+    fn none(self) {
+        assert!(self.0.is_empty(), "{} differ from Git:\n{}", self.0.len(), self.0.join("\n"));
+    }
+
+    /// One new branch, by Git and by the engine.
+    fn branch(&mut self, bench: &Bench, case: &str, refs: &[&str], config: &str, act: Act, record: Record) {
+        let [theirs, ours] = bench.pair(refs, config);
+        let before = state(&ours);
+        let beside = |folder: &Path| folder.with_extension("worktree");
+        let (name, out) = match act {
+            Switch => ("side", git_try(&theirs, &["switch", "side"])),
+            Create => ("new", git_try(&theirs, &["switch", "-c", "new"])),
+            Worktree(name, start) => {
+                (name, git_try(&theirs, &["worktree", "add", "-b", name, beside(&theirs).to_str().unwrap(), start]))
+            }
+        };
+        let recorded = match record {
+            Follows(merge, remote) => Some([merge, remote, ""]),
+            Rebases(merge, remote) => Some([merge, remote, "true"]),
+            Nothing => Some(["", "", ""]),
+            Refused(words) => {
+                assert!(!out.ok() && out.text().contains(words), "{case}: Git: {}", out.text());
+                assert_eq!(state(&theirs), before, "{case}: Git");
+                None
+            }
+        };
+        if let Some(recorded) = recorded {
+            assert!(out.ok(), "{case}: Git: {}", out.text());
+            assert_eq!(followed(&theirs, name), recorded, "{case}: Git");
+        }
+
+        let (git, at, cancel) = (native(), location(&ours), Cancel::new());
+        let result = match act {
+            Switch => git.switch(&at, "side", None, &cancel),
+            Create => git.create_branch(&at, "new"),
+            Worktree(name, start) => git.add_worktree(&at, &beside(&ours), name, Some(start), None, &cancel),
+        };
+        match (result, record) {
+            (Ok(()), Refused(words)) => self.add(case, format!("done, where Git says {words:?}")),
+            (Err(error), Refused(words)) => {
+                let error = format!("{error:#}");
+                if !error.to_lowercase().contains(&words.to_lowercase()) {
+                    self.add(case, format!("refused, but not with {words:?}: {error}"));
+                }
+                if state(&ours) != before || beside(&ours).exists() {
+                    self.add(case, "refused, and something changed");
+                }
+            }
+            (Err(error), _) => self.add(case, format!("refused, where Git does it: {error:#}")),
+            (Ok(()), _) => {
+                if state(&ours) != state(&theirs) {
+                    let (ours, theirs) = (followed(&ours, name), followed(&theirs, name));
+                    self.add(case, format!("follows {ours:?}, in Git {theirs:?}"));
+                }
+            }
+        }
+    }
+}
+
+const ALL: &str = "+refs/heads/*:refs/remotes/two/*";
+const OWN: &str = "+refs/heads/side:refs/remotes/two/side";
+const OUT: &str = "^refs/heads/side";
+const ID: &str = "^1111111111111111111111111111111111111111";
+const OLD: [&str; 3] = ["refs/remotes/two/side", "refs/remotes/two/moved", "refs/remotes/two/x/side"];
+
+const N01: &[&str] = &[ALL];
+const N02: &[&str] = &[ALL, OUT];
+const N03: &[&str] = &[OUT, ALL];
+const N04: &[&str] = &[ALL, "^refs/heads/s*"];
+const N05: &[&str] = &[ALL, "^refs/heads/*"];
+const N06: &[&str] = &[ALL, "^refs/heads/other"];
+const N07: &[&str] = &[ALL, "^side"];
+const N08: &[&str] = &[ALL, "^refs/remotes/two/side"];
+const N09: &[&str] = &[OWN, OUT];
+const N10: &[&str] = &[OWN, "^refs/heads/s*"];
+const N11: &[&str] = &[ALL, OWN, OUT];
+const N12: &[&str] = &["+refs/heads/side:refs/remotes/two/moved", OUT];
+const N13: &[&str] = &["+refs/heads/*:refs/remotes/two/x/*", OUT];
+const N14: &[&str] = &["+refs/heads/*:refs/heads/*", OUT];
+const N15: &[&str] = &["refs/heads/side", ALL, OUT];
+const N16: &[&str] = &[ALL, "^refs/heads/s*e"];
+const N17: &[&str] = &[OUT];
+const N18: &[&str] = &[ALL, "^refs/heads/side:refs/remotes/two/side"];
+const N19: &[&str] = &[ALL, "^+refs/heads/side"];
+const N20: &[&str] = &[ALL, "^"];
+const N21: &[&str] = &[ALL, ID];
+
+const UNKNOWN: Record = Refused("invalid reference: side");
+
+#[test]
+fn a_switch_beside_a_negative_rule() {
+    let bench = Bench::new("tracking_switch");
+    let mut differences = Differences::default();
+    for (case, rules, record) in [
+        ("n01", N01, SIDE),
+        ("n02", N02, Nothing),
+        ("n03", N03, Nothing),
+        ("n04", N04, Nothing),
+        ("n05", N05, Nothing),
+        ("n06", N06, SIDE),
+        ("n07", N07, SIDE),
+        ("n08", N08, SIDE),
+        ("n09", N09, UNKNOWN),
+        ("n10", N10, UNKNOWN),
+        ("n11", N11, UNKNOWN),
+        ("n12", N12, UNKNOWN),
+        ("n13", N13, Nothing),
+        ("n14", N14, UNKNOWN),
+        ("n15", N15, UNKNOWN),
+        ("n16", N16, Nothing),
+        ("n17", N17, UNKNOWN),
+        ("n19", N19, SIDE),
+    ] {
+        differences.branch(&bench, case, &OLD, &remote("two", rules), Switch, record);
+    }
+    differences.none();
+}
+
+/// The sheet has no column for this: rule 4 of its list, and what Git did here.
+#[test]
+fn a_new_worktree_beside_a_negative_rule() {
+    let bench = Bench::new("tracking_worktree");
+    let mut differences = Differences::default();
+    for (case, rules, record) in [
+        ("n01", N01, SIDE),
+        ("n02", N02, Nothing),
+        ("n03", N03, Nothing),
+        ("n04", N04, Nothing),
+        ("n05", N05, Nothing),
+        ("n06", N06, SIDE),
+        ("n07", N07, SIDE),
+        ("n08", N08, SIDE),
+        ("n09", N09, SIDE),
+        ("n10", N10, SIDE),
+        ("n11", N11, Nothing),
+        ("n12", N12, Nothing),
+        ("n13", N13, Nothing),
+        ("n14", N14, Nothing),
+        ("n15", N15, Nothing),
+        ("n16", N16, Nothing),
+        ("n17", N17, Nothing),
+        ("n19", N19, SIDE),
+    ] {
+        differences.branch(&bench, case, &OLD, &remote("two", rules), Worktree("new", "two/side"), record);
+    }
+    differences.none();
+}
+
+/// n18, n20, n21: with such a rule no command runs that reads the rules.
+#[test]
+fn a_negative_rule_that_is_no_rule_stops_a_new_branch() {
+    let bench = Bench::new("tracking_no_rule");
+    let mut differences = Differences::default();
+    for (case, rules) in [("n18", N18), ("n20", N20), ("n21", N21)] {
+        let record = Refused(rules[1]);
+        differences.branch(&bench, &format!("{case}, switch"), &OLD, &remote("two", rules), Switch, record);
+        let act = Worktree("new", "two/side");
+        differences.branch(&bench, &format!("{case}, worktree"), &OLD, &remote("two", rules), act, record);
+    }
+    differences.none();
+}
+
+#[test]
+fn a_negative_rule_of_one_of_two_remotes() {
+    let bench = Bench::new("tracking_two_remotes");
+    let mut differences = Differences::default();
+    let place = "+refs/heads/*:refs/remotes/origin/*";
+    let (origin, origin_out) = (remote("origin", &[place]), remote("origin", &[place, OUT]));
+    let apart: &[&str] = &["refs/remotes/origin/side", "refs/remotes/two/side"];
+    let (one, two) = (Follows("refs/heads/side", "origin"), Refused("'side' matched multiple (2)"));
+    let prefers = "[checkout]\n\tdefaultRemote = two\n";
+    let worktree = Worktree("new", "origin/side");
+    for (case, refs, config, switch, new) in [
+        ("m1", apart, origin.clone() + &remote("two", N02), two, Some(one)),
+        ("m2", apart, origin.clone() + &remote("two", N11), one, Some(one)),
+        ("m3", apart, origin.clone() + &remote("two", N11) + prefers, one, Some(one)),
+        ("m4", &apart[..1], origin.clone() + &remote("two", &[place, OUT]), two, Some(one)),
+        // (Git leaves a branch behind when it refuses this new worktree; the engine refuses before: native_odd_remotes)
+        ("m5", &apart[..1], origin + &remote("two", &[place]), two, None),
+        ("m6", &apart[..1], origin_out + &remote("two", &[place, OUT]), two, Some(Nothing)),
+    ] {
+        differences.branch(&bench, &format!("{case}, switch"), refs, &config, Switch, switch);
+        if let Some(new) = new {
+            differences.branch(&bench, &format!("{case}, worktree"), refs, &config, worktree, new);
+        }
+    }
+    differences.none();
+}
+
+/// The upstream of `main`, which follows `side` of `two`, in the three places that show it: beside the branch that is checked
+/// out, in the list of branches, and as the commit a sync compares with.
+fn compare_upstreams(bench: &Bench, cases: &[(&str, &[&str], &str)]) {
+    let mut differences = Differences::default();
+    let follows = "[branch \"main\"]\n\tremote = two\n\tmerge = refs/heads/side\n";
+    for &(case, rules, record) in cases {
+        let [theirs, ours] = bench.pair(&OLD, &(remote("two", rules) + follows));
+        let asked = git_try(&theirs, &["rev-parse", "--abbrev-ref", "main@{upstream}"]);
+        assert_eq!((asked.ok(), asked.stdout.trim()), (!record.is_empty(), record), "{case}: {}", asked.text());
+        let status = git_ok(&theirs, &["status", "--porcelain=v2", "--branch"]);
+        let line = status.lines().find_map(|line| line.strip_prefix("# branch.upstream ")).unwrap_or_default();
+        assert_eq!(line, record, "{case}: git status");
+        let listed = git_ok(&theirs, &["for-each-ref", "--format=%(upstream:short)", "refs/heads/main"]);
+        assert_eq!(listed.trim(), record, "{case}: git for-each-ref");
+
+        let (git, at) = (native(), location(&ours));
+        let shown = git.status(&at).map(|status| (status.upstream.unwrap_or_default(), status.behind));
+        match shown {
+            Ok(shown) if shown == (record.to_string(), u32::from(!record.is_empty())) => (),
+            shown => differences.add(case, format!("beside the branch {shown:?}, in Git {record:?}")),
+        }
+        let details = git.read_branch_details(&at, &Cancel::new()).unwrap();
+        let listed = details.tracking.get("main").map(|tracking| tracking.upstream.as_str()).unwrap_or_default();
+        if listed != record {
+            differences.add(case, format!("in the list {listed:?}, in Git {record:?}"));
+        }
+        let tip = git.read_sync_tips(&at).map(|tips| tips.upstream);
+        match tip {
+            Ok(tip) if tip == (!record.is_empty()).then(|| bench.side.clone()) => (),
+            tip => differences.add(case, format!("for a sync {tip:?}, in Git {record:?}")),
+        }
+    }
+    differences.none();
+}
+
+#[test]
+fn the_upstream_shown_beside_a_negative_rule_for_another_branch() {
+    let bench = Bench::new("tracking_upstream");
+    compare_upstreams(
+        &bench,
+        &[
+            ("n01", N01, "two/side"),
+            ("n06", N06, "two/side"),
+            ("n07", N07, "two/side"),
+            ("n08", N08, "two/side"),
+            ("n19", N19, "two/side"),
+        ],
+    );
+}
+
+#[test]
+fn the_upstream_shown_beside_a_negative_rule_for_the_followed_branch() {
+    let bench = Bench::new("tracking_upstream_left_out");
+    compare_upstreams(
+        &bench,
+        &[
+            ("n02", N02, "two/side"),
+            ("n03", N03, "two/side"),
+            ("n04", N04, "two/side"),
+            ("n05", N05, "two/side"),
+            ("n09", N09, ""),
+            ("n10", N10, ""),
+            ("n11", N11, ""),
+            ("n12", N12, ""),
+            ("n13", N13, "two/x/side"),
+            ("n14", N14, ""),
+            ("n15", N15, ""),
+            ("n16", N16, "two/side"),
+            ("n17", N17, ""),
+        ],
+    );
+}
+
+/// n18, n20, n21: Git stops here. The app may show the rest, but no upstream as if the rules were in order.
+#[test]
+fn no_upstream_is_shown_beside_a_negative_rule_that_is_no_rule() {
+    let bench = Bench::new("tracking_upstream_no_rule");
+    let mut differences = Differences::default();
+    let follows = "[branch \"main\"]\n\tremote = two\n\tmerge = refs/heads/side\n";
+    for (case, rules) in [("n18", N18), ("n20", N20), ("n21", N21)] {
+        let [theirs, ours] = bench.pair(&OLD, &(remote("two", rules) + follows));
+        for asked in [
+            git_try(&theirs, &["rev-parse", "--abbrev-ref", "main@{upstream}"]),
+            git_try(&theirs, &["status", "--porcelain=v2", "--branch"]),
+        ] {
+            assert!(asked.text().contains(&format!("fatal: invalid refspec '{}'", rules[1])), "{}", asked.text());
+        }
+        let (git, at) = (native(), location(&ours));
+        if let Ok(Some(shown)) = git.status(&at).map(|status| status.upstream) {
+            differences.add(case, format!("beside the branch {shown:?}"));
+        }
+        if let Some(listed) = git.read_branch_details(&at, &Cancel::new()).unwrap().tracking.get("main") {
+            differences.add(case, format!("in the list {:?}", listed.upstream));
+        }
+        if let Ok(Some(tip)) = git.read_sync_tips(&at).map(|tips| tips.upstream) {
+            differences.add(case, format!("for a sync {tip:?}"));
+        }
+    }
+    differences.none();
+}
+
+/// The status shows everything else, and says which rule it is; an address in it loses its password.
+#[test]
+fn a_status_names_the_rule_that_is_no_rule() {
+    let bench = Bench::new("tracking_status_names_the_rule");
+    let follows = "[branch \"main\"]\n\tremote = two\n\tmerge = refs/heads/side\n";
+    for (rule, shown) in [("^", "'^'"), ("^https://me:secret@host.invalid/a", "host.invalid/a")] {
+        let [_, ours] = bench.pair(&OLD, &(remote("two", &[ALL, rule]) + follows));
+        write(&ours, "new.txt", "new\n");
+        let status = native().status(&location(&ours)).unwrap();
+        assert_eq!((status.branch.as_deref(), status.upstream, status.refused), (Some("main"), None, None));
+        assert!(status.changes.iter().any(|change| change.path == "new.txt"), "{:?}", status.changes);
+        let notes = status.notes.join("\n");
+        assert!(notes.contains(shown) && notes.contains("two") && !notes.contains("secret"), "{notes}");
+    }
+}
+
+/// It can't be said then whether the branch is merged into its upstream: it stays, as with Git.
+#[test]
+fn a_branch_beside_a_rule_that_is_no_rule_is_not_deleted() {
+    let bench = Bench::new("tracking_delete");
+    let follows = "[branch \"local\"]\n\tremote = two\n\tmerge = refs/heads/side\n";
+    let [theirs, ours] = bench.pair(&STARTS, &(remote("two", &[ALL, "^"]) + follows));
+    let before = state(&ours);
+    let out = git_try(&theirs, &["branch", "-d", "local"]);
+    assert!(!out.ok() && out.text().contains("invalid refspec '^'"), "{}", out.text());
+    let error = native().delete_branch(&location(&ours), "local").unwrap_err();
+    assert!(error.to_string().contains("invalid refspec '^'"), "{error:#}");
+    assert_eq!((state(&theirs), state(&ours)), (before.clone(), before));
+}
+
+/// An upstream that cannot be read is not "no upstream": Git compares the branch with HEAD then and deletes it, here it stays.
+#[test]
+fn a_branch_whose_upstream_cannot_be_read_is_not_deleted() {
+    let bench = Bench::new("tracking_delete_unreadable");
+    let follows = "[branch \"local\"]\n\tremote = two\n\tmerge = refs/heads/side\n";
+    for damage in ["", "junk\n"] {
+        let [_, ours] = bench.pair(&["refs/heads/local"], &(remote("two", &[ALL]) + follows));
+        git_ok(&ours, &["reset", "-q", "--hard", &bench.side]);
+        write(&ours, ".git/refs/remotes/two/side", damage);
+        let before = state(&ours);
+        let error = native().delete_branch(&location(&ours), "local").unwrap_err();
+        assert!(format!("{error:#}").contains("refs/remotes/two/side"), "{error:#}");
+        assert_eq!(state(&ours), before);
+    }
+}
+
+/// `merge` without `remote`, a remote that is not there, and a `merge` that no rule takes: Git names no upstream and shows the
+/// rest.
+#[test]
+fn a_followed_branch_that_no_rule_stores_is_no_upstream() {
+    let bench = Bench::new("tracking_no_upstream");
+    let mut differences = Differences::default();
+    for (case, settings) in [
+        ("no remote", "\tmerge = refs/heads/side\n"),
+        ("remote gone", "\tremote = gone\n\tmerge = refs/heads/side\n"),
+        ("short name", "\tremote = two\n\tmerge = side\n"),
+        ("a tag", "\tremote = two\n\tmerge = refs/tags/v1\n"),
+    ] {
+        let [theirs, ours] = bench.pair(&OLD, &(remote("two", N01) + "[branch \"main\"]\n" + settings));
+        let status = git_ok(&theirs, &["status", "--porcelain=v2", "--branch"]);
+        assert!(!status.contains("branch.upstream"), "{case}: {status}");
+        match native().status(&location(&ours)) {
+            Ok(status) if status.upstream.is_none() && status.refused.is_none() && status.notes.is_empty() => (),
+            shown => differences.add(case, format!("{shown:?}")),
+        }
+    }
+    differences.none();
+}
+
+/// The references that are not local branches, without `refs/remotes/`.
+fn tracked(folder: &Path) -> Vec<String> {
+    let all = git_ok(folder, &["for-each-ref", "--format=%(refname)", "refs/remotes"]);
+    all.lines().map(|name| name.trim_start_matches("refs/remotes/").to_string()).collect()
+}
+
+/// All references with what they hold, and what the fetch noted for a merge.
+fn fetched(folder: &Path) -> [String; 2] {
+    let format = "--format=%(refname) %(symref) %(objectname)";
+    [git_ok(folder, &["for-each-ref", format]), read(folder, ".git/FETCH_HEAD")]
+}
+
+fn fetch(git: &Git, folder: &Path) -> Result<(), String> {
+    git.fetch(&location(folder), &Cancel::new(), None).map_err(|error| format!("{error:#}"))
+}
+
+const FETCHES: &str = "[branch \"main\"]\n\tremote = two\n\tmerge = refs/heads/main\n";
+
+fn compare_fetches(bench: &Bench, cases: &[(&str, &[&str], &str)]) {
+    let mut differences = Differences::default();
+    for &(case, rules, record) in cases {
+        let [theirs, ours] = bench.pair(&[], &(remote("two", rules) + FETCHES));
+        git_ok(&theirs, &["fetch", "-q"]);
+        assert_eq!(tracked(&theirs).join(" "), record, "{case}: Git");
+        match fetch(&native(), &ours) {
+            Err(error) => differences.add(case, format!("refused, where Git does it: {error}")),
+            Ok(()) if fetched(&ours) != fetched(&theirs) => {
+                differences.add(case, format!("{:#?}\nin Git {:#?}", fetched(&ours), fetched(&theirs)));
+            }
+            Ok(()) => (),
+        }
+    }
+    differences.none();
+}
+
+#[test]
+fn a_fetch_beside_a_negative_rule() {
+    let bench = Bench::new("tracking_fetch_beside_a_negative_rule");
+    compare_fetches(
+        &bench,
+        &[
+            ("n01", N01, "two/HEAD two/main two/other two/secret-1 two/side"),
+            ("n02", N02, "two/HEAD two/main two/other two/secret-1"),
+            ("n03", N03, "two/HEAD two/main two/other two/secret-1"),
+            ("n04", N04, "two/HEAD two/main two/other"),
+            ("n05", N05, ""),
+            ("n06", N06, "two/HEAD two/main two/secret-1 two/side"),
+            ("n07", N07, "two/HEAD two/main two/other two/secret-1 two/side"),
+            ("n08", N08, "two/HEAD two/main two/other two/secret-1 two/side"),
+            ("n16", N16, "two/HEAD two/main two/other two/secret-1"),
+            ("n17", N17, ""),
+            ("n19", N19, "two/HEAD two/main two/other two/secret-1 two/side"),
+        ],
+    );
+}
+
+#[test]
+fn a_fetch_beside_a_negative_rule_and_one_that_names_the_branch() {
+    let bench = Bench::new("tracking_fetch_beside_a_negative_rule_and_one_that_names_the_branch");
+    compare_fetches(
+        &bench,
+        &[
+            ("n09", N09, ""),
+            ("n10", N10, ""),
+            ("n11", N11, "two/HEAD two/main two/other two/secret-1"),
+            ("n12", N12, ""),
+            ("n15", N15, "two/HEAD two/main two/other two/secret-1"),
+        ],
+    );
+}
+
+#[test]
+fn a_fetch_into_a_folder_below_the_remote_s_writes_no_head() {
+    let bench = Bench::new("tracking_fetch_into_a_folder_below_the_remote_s_writes_no_head");
+    compare_fetches(
+        &bench,
+        &[
+            ("n13", N13, "two/x/main two/x/other two/x/secret-1"),
+            (
+                "no negative rule",
+                &["+refs/heads/*:refs/remotes/two/x/*"],
+                "two/x/main two/x/other two/x/secret-1 two/x/side",
+            ),
+        ],
+    );
+}
+
+/// Whether `refs/remotes/two/HEAD` is written: when a rule or the followed branch asks for the server's HEAD branch and `refs/remotes/two/main` is
+/// there, whoever wrote it.
+#[test]
+fn the_head_of_a_remote_leads_to_a_reference_that_is_there() {
+    let bench = Bench::new("tracking_head");
+    let mut differences = Differences::default();
+    let main = "refs/remotes/two/main";
+    for (case, rules, old, written) in [
+        ("another folder", &["+refs/heads/*:refs/remotes/x/*"][..], None, false),
+        ("below, with an old main", &["+refs/heads/*:refs/remotes/two/x/*"], Some(main), true),
+        ("another name", &["+refs/heads/main:refs/remotes/two/moved"], None, false),
+        ("another name, with an old main", &["+refs/heads/main:refs/remotes/two/moved"], Some(main), true),
+        ("another branch", &["+refs/heads/side:refs/remotes/two/side"], Some(main), false),
+        ("another branch, main followed", &["+refs/heads/side:refs/remotes/two/side"], Some(main), true),
+        ("left out", &[ALL, "^refs/heads/main"], None, false),
+        ("left out, with an old main", &[ALL, "^refs/heads/main"], Some(main), true),
+        ("another branch as main", &["+refs/heads/other:refs/remotes/two/main"], None, false),
+    ] {
+        let refs: Vec<&str> = old.into_iter().collect();
+        let follows = if case.ends_with("followed") { FETCHES } else { "[branch \"main\"]\n\tremote = two\n" };
+        let [theirs, ours] = bench.pair(&refs, &(remote("two", rules) + follows));
+        git_ok(&theirs, &["fetch", "-q"]);
+        assert_eq!(tracked(&theirs).contains(&"two/HEAD".to_string()), written, "{case}: Git");
+        match fetch(&native(), &ours) {
+            Err(error) => differences.add(case, format!("refused: {error}")),
+            Ok(()) if fetched(&ours)[0] != fetched(&theirs)[0] => {
+                differences.add(case, format!("{:#?}\nin Git {:#?}", fetched(&ours)[0], fetched(&theirs)[0]));
+            }
+            Ok(()) => (),
+        }
+    }
+    differences.none();
+}
+
+fn compare_prunes(bench: &Bench, cases: &[(&str, &[&str], &str)]) {
+    let mut differences = Differences::default();
+    let refs = [OLD.as_slice(), &["refs/remotes/two/gone"]].concat();
+    for &(case, rules, record) in cases {
+        let [theirs, ours] = bench.pair(&refs, &(remote("two", rules) + "\tprune = true\n" + FETCHES));
+        let before = tracked(&theirs);
+        git_ok(&theirs, &["fetch", "-q"]);
+        let deleted = |folder: &Path| {
+            let after = tracked(folder);
+            before.iter().filter(|name| !after.contains(name)).cloned().collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(deleted(&theirs), record, "{case}: Git");
+        match fetch(&native(), &ours) {
+            Err(error) => differences.add(case, format!("refused, where Git does it: {error}")),
+            Ok(()) if deleted(&ours) != record => {
+                differences.add(case, format!("deleted {:?}, Git {record:?}", deleted(&ours)));
+            }
+            Ok(()) if fetched(&ours) != fetched(&theirs) => {
+                differences.add(case, format!("{:#?}\nin Git {:#?}", fetched(&ours), fetched(&theirs)));
+            }
+            Ok(()) => (),
+        }
+    }
+    differences.none();
+}
+
+#[test]
+fn a_prune_beside_a_negative_rule() {
+    let bench = Bench::new("tracking_prune_beside_a_negative_rule");
+    let others = "two/gone two/moved two/x/side";
+    compare_prunes(
+        &bench,
+        &[
+            ("n01", N01, others),
+            ("n02", N02, others),
+            ("n03", N03, others),
+            ("n04", N04, others),
+            ("n05", N05, ""),
+            ("n06", N06, others),
+            ("n07", N07, others),
+            ("n08", N08, others),
+            ("n16", N16, others),
+            ("n17", N17, ""),
+            ("n19", N19, others),
+        ],
+    );
+}
+
+#[test]
+fn a_prune_beside_a_negative_rule_and_one_that_names_the_branch() {
+    let bench = Bench::new("tracking_prune_beside_a_negative_rule_and_one_that_names_the_branch");
+    let others = "two/gone two/moved two/x/side";
+    compare_prunes(
+        &bench,
+        &[
+            ("n09", N09, "two/side"),
+            ("n10", N10, "two/side"),
+            ("n11", N11, others),
+            ("n12", N12, "two/moved"),
+            ("n15", N15, others),
+        ],
+    );
+}
+
+#[test]
+fn a_prune_into_a_folder_below_the_remote_s_writes_no_head() {
+    let bench = Bench::new("tracking_prune_into_a_folder_below_the_remote_s_writes_no_head");
+    compare_prunes(&bench, &[("n13", N13, "")]);
+}
+
+const SAME: &str = "+refs/heads/side:refs/heads/side";
+const LOCAL: [&str; 5] =
+    ["refs/heads/side", "refs/heads/copy", "refs/heads/s1", "refs/heads/gone", "refs/remotes/two/side"];
+
+/// A negative rule keeps a prune from a local branch that has the name another rule fetches, wherever that rule writes, and
+/// from what a pattern writes from a branch that is left out. The local branches a prune deletes, by the rules.
+#[test]
+fn a_prune_leaves_the_local_branches_that_git_leaves() {
+    let bench = Bench::new("tracking_prune_local");
+    let mut differences = Differences::default();
+    let to_copy = "+refs/heads/side:refs/heads/copy";
+    let below = "+refs/heads/s*:refs/heads/s*";
+    let across = "+refs/heads/copy/*:refs/heads/s*";
+    for (case, rules, record) in [
+        ("s1", &[SAME, OUT][..], ""),
+        ("s2", &[SAME, "^refs/heads/s*"], ""),
+        ("s3", &[OUT, SAME], ""),
+        ("s4", &[SAME, "^refs/heads/copy"], ""),
+        ("s5", &[below, OUT], "refs/heads/s1"),
+        ("s6", &[below, "^refs/heads/s*"], ""),
+        ("s7", &[below], "refs/heads/s1"),
+        ("s8", &["+refs/heads/*:refs/heads/*", "^refs/heads/*"], ""),
+        ("s9", &[to_copy, OUT], "refs/heads/copy"),
+        ("s10", &[to_copy, "^refs/heads/copy", OUT], "refs/heads/copy"),
+        ("s11", &[across, OUT], "refs/heads/s1 refs/heads/side"),
+        ("s12", &[across, to_copy, OUT], "refs/heads/copy refs/heads/s1"),
+        ("s13", &[across, OWN, OUT], "refs/heads/s1 refs/remotes/two/side"),
+        ("s14", &[across], "refs/heads/s1 refs/heads/side"),
+    ] {
+        for beside in [false, true] {
+            let config = remote("two", rules) + "\tprune = true\n[branch \"main\"]\n\tremote = two\n";
+            let folders = bench.pair(&LOCAL, &config);
+            if beside {
+                for folder in &folders {
+                    let place = folder.with_extension("beside");
+                    git_ok(folder, &["worktree", "add", "-q", place.to_str().unwrap(), "side"]);
+                }
+            }
+            let [theirs, ours] = folders;
+            let names = |folder: &Path| -> Vec<String> {
+                git_ok(folder, &["for-each-ref", "--format=%(refname)"]).lines().map(String::from).collect()
+            };
+            let before = names(&theirs);
+            let out = git_try(&theirs, &["fetch", "-q"]);
+            let deleted = |folder: &Path| {
+                let after = names(folder);
+                before.iter().filter(|name| !after.contains(name)).cloned().collect::<Vec<_>>().join(" ")
+            };
+            // (a branch that is checked out beside: some of these fetches would write it, and are refused)
+            if out.ok() {
+                assert_eq!(deleted(&theirs), record, "{case}, checked out beside {beside}: Git");
+            }
+            let done = fetch(&native(), &ours);
+            if done.is_ok() != out.ok() {
+                differences.add(case, format!("beside {beside}: {done:?}, in Git {}", out.text()));
+            }
+            if deleted(&ours) != deleted(&theirs) {
+                differences.add(case, format!("deleted {:?}, Git {:?}", deleted(&ours), deleted(&theirs)));
+            }
+        }
+    }
+    differences.none();
+}
+
+/// No fetch, and nothing is written or deleted.
+fn compare_stopped_fetches(bench: &Bench, cases: &[(&str, &[&str], &str)]) {
+    let mut differences = Differences::default();
+    for &(case, rules, words) in cases {
+        for prune in ["", "\tprune = true\n"] {
+            let [theirs, ours] = bench.pair(&OLD, &(remote("two", rules) + prune + FETCHES));
+            let before = fetched(&ours)[0].clone();
+            let out = git_try(&theirs, &["fetch", "-q"]);
+            assert!(!out.ok() && out.text().contains(words), "{case}: Git: {}", out.text());
+            assert_eq!(fetched(&theirs)[0], before, "{case}: Git");
+            match fetch(&native(), &ours) {
+                Ok(()) => differences.add(case, format!("done, where Git says {:?}", out.text())),
+                Err(error) if !error.contains(words) => differences.add(case, format!("does not name it: {error}")),
+                Err(_) => (),
+            }
+            if fetched(&ours)[0] != before {
+                differences.add(case, "something changed");
+            }
+        }
+    }
+    differences.none();
+}
+
+/// n14: a mirror writes to the branch that is checked out.
+#[test]
+fn a_mirror_beside_a_negative_rule_is_not_fetched() {
+    compare_stopped_fetches(&Bench::new("tracking_fetch_mirror"), &[("n14", N14, "refs/heads/main")]);
+}
+
+#[test]
+fn a_negative_rule_that_is_no_rule_stops_a_fetch() {
+    let bench = Bench::new("tracking_fetch_stops");
+    compare_stopped_fetches(&bench, &[("n18", N18, N18[1]), ("n20", N20, N20[1]), ("n21", N21, N21[1])]);
+}
+
+/// A server of its own on 127.0.0.1, for the repositories below a folder. It ends with the value.
+struct Served {
+    process: Child,
+    port: u16,
+    log: PathBuf,
+}
+
+impl Served {
+    fn new(root: &Path) -> Served {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native_transport/http_backend_server.py");
+        let python = std::env::var("SGD_TEST_PYTHON")
+            .unwrap_or_else(|_| if cfg!(windows) { "python".into() } else { "python3".into() });
+        let log = root.join("requests.log");
+        let mut process = Command::new(python)
+            .arg("-I")
+            .arg(script)
+            .arg("--git")
+            .arg(common::git_executable())
+            .arg("--root")
+            .arg(root)
+            .arg("--log")
+            .arg(&log)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the HTTP server (needs Python 3)");
+        let mut line = String::new();
+        BufReader::new(process.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let port = line.trim().strip_prefix("READY ").and_then(|port| port.parse().ok()).expect("the port");
+        Served { process, port, log }
+    }
+
+    fn address(&self) -> String {
+        format!("http://127.0.0.1:{}/server/.git", self.port)
+    }
+
+    /// How often the list of references and how often objects were asked for, so far.
+    fn requests(&self) -> [usize; 2] {
+        let log = std::fs::read_to_string(&self.log).unwrap_or_default();
+        ["GET ", "POST "].map(|method| log.lines().filter(|line| line.starts_with(method)).count())
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// The names of all objects that are there.
+fn objects(folder: &Path) -> Vec<String> {
+    let all = git_ok(folder, &["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"]);
+    all.lines().map(String::from).collect()
+}
+
+/// The server's HEAD leads to `big`, which has objects that are nowhere else, a tag at its tip, and before it a plain and an
+/// annotated one.
+fn with_a_big_branch(name: &str) -> Bench {
+    let bench = Bench::new(name);
+    let server = bench.sandbox.path("server");
+    git_ok(&server, &["switch", "-q", "-c", "big"]);
+    for tag in ["before-big", "on-big"] {
+        for number in 0..20 {
+            write(&server, &format!("{tag}-{number}.txt"), &format!("{tag} {number}\n"));
+        }
+        git_ok(&server, &["add", "."]);
+        git_dated_ok(&server, T0, &["commit", "-q", "-m", tag]);
+        git_ok(&server, &["tag", tag]);
+    }
+    git_dated_ok(&server, T0, &["tag", "-a", "-m", "noted", "noted", "before-big"]);
+    git_ok(&server, &["tag", "on-side", "side"]);
+    bench
+}
+
+const BIG: &str = "refs/heads/big";
+const NOT_BIG: &str = "^refs/heads/big";
+
+/// What arrives from `address` beside a negative rule, down to the objects.
+fn compare_arrivals(bench: &Bench, address: &str) {
+    let mut differences = Differences::default();
+    let mut empty = 0;
+    let noted = git_ok(&bench.sandbox.path("server"), &["rev-parse", "noted"]).trim().to_string();
+    for rules in [
+        &[BIG, NOT_BIG][..],
+        &[BIG, "^refs/heads/*"],
+        &["HEAD", "^HEAD"],
+        &["^refs/heads/*"],
+        &[NOT_BIG],
+        &["+refs/heads/big:refs/remotes/two/big", NOT_BIG],
+        &[ALL, NOT_BIG],
+        &[ALL, "^refs/heads/*"],
+        &[ALL, "^refs/heads/b*", "^refs/tags/on-big"],
+        &[ALL, NOT_BIG, "^refs/tags/*"],
+        &[ALL, "^refs/tags/on-side"],
+        &[ALL, "^refs/heads/gone"],
+        &[BIG, "+refs/heads/main:refs/remotes/two/main", NOT_BIG],
+        &[BIG],
+        &[ALL],
+    ] {
+        for tags in ["", "\ttagOpt = --tags\n", "\ttagOpt = --no-tags\n"] {
+            for merge in ["", "\tmerge = refs/heads/big\n", "\tmerge = refs/heads/main\n"] {
+                let case = format!("{rules:?} {tags:?} {merge:?}");
+                let config = format!("{}{tags}[branch \"main\"]\n\tremote = two\n{merge}", remote("two", rules));
+                let folders = bench.pair(&[], &config);
+                for folder in &folders {
+                    git_ok(folder, &["config", "remote.two.url", address]);
+                }
+                let [theirs, ours] = folders;
+                let before = objects(&ours).len();
+                git_ok(&theirs, &["fetch", "-q"]);
+                if let Err(error) = fetch(&native(), &ours) {
+                    differences.add(&case, format!("refused, where Git does it: {error}"));
+                    continue;
+                }
+                let shown = |folder: &Path| {
+                    let [references, noted] = fetched(folder);
+                    // (which one is for a merge when no branch is followed is not this test's subject)
+                    let noted = if merge.is_empty() { noted.replace("\tnot-for-merge\t", "\t\t") } else { noted };
+                    [references, noted]
+                };
+                if shown(&ours) != shown(&theirs) {
+                    differences.add(&case, format!("{:#?}\nin Git {:#?}", shown(&ours), shown(&theirs)));
+                }
+                let [new, git] = [&ours, &theirs].map(|folder| objects(folder).len() - before);
+                empty += usize::from(git == 0);
+                // (libgit2 always lets the server add the annotated tags of what it sends; where no tag is followed that is
+                // one object which nothing leads to)
+                let follows = !tags.contains("no-tags") && rules.iter().any(|rule| rule.contains(':'));
+                let theirs = objects(&theirs);
+                let extra = |id: &String| !follows && *id == noted && !theirs.contains(id);
+                if objects(&ours).into_iter().filter(|id| !extra(id)).collect::<Vec<_>>() != theirs {
+                    differences.add(&case, format!("{new} new objects, in Git {git}"));
+                }
+            }
+        }
+    }
+    assert!(empty > 30, "only {empty} of the cases bring nothing");
+    differences.none();
+}
+
+#[test]
+fn a_fetch_over_http_brings_what_git_s_brings_beside_a_negative_rule() {
+    let bench = with_a_big_branch("tracking_objects_http");
+    let served = Served::new(&bench.sandbox.root);
+    compare_arrivals(&bench, &served.address());
+}
+
+/// The list of references is asked for once, however the objects are chosen, and nothing where nothing is wanted.
+#[test]
+fn a_fetch_beside_a_negative_rule_connects_once() {
+    let bench = with_a_big_branch("tracking_connections");
+    let served = Served::new(&bench.sandbox.root);
+    for (rules, lists, objects) in [
+        (&[ALL][..], 1, 1),
+        (&[ALL, OUT, "^refs/tags/*"], 1, 1),
+        // (the other branches are there already)
+        (&[ALL, NOT_BIG, "^refs/tags/*"], 1, 0),
+        (&[ALL, "^refs/heads/*", "^refs/tags/*"], 1, 0),
+        (&[NOT_BIG], 1, 0),
+        (&[ALL, NOT_BIG], 1, 1),
+    ] {
+        let [_, ours] = bench.pair(&[], &(remote("two", rules) + FETCHES));
+        git_ok(&ours, &["config", "remote.two.url", &served.address()]);
+        let before = served.requests();
+        fetch(&native(), &ours).unwrap();
+        let after = served.requests();
+        assert_eq!([after[0] - before[0], after[1] - before[1]], [lists, objects], "{rules:?}");
+        // (nothing is new the second time)
+        fetch(&native(), &ours).unwrap();
+        assert_eq!(served.requests()[0] - after[0], 1, "{rules:?}, again");
+    }
+    // an annotated tag on a commit that is there: without a negative rule it takes a connection of its own
+    for (number, (rules, lists)) in [(&[ALL][..], 2), (&[ALL, NOT_BIG], 1)].into_iter().enumerate() {
+        let [_, ours] = bench.pair(&[], &(remote("two", rules) + FETCHES));
+        git_ok(&ours, &["config", "remote.two.url", &served.address()]);
+        fetch(&native(), &ours).unwrap();
+        let late = format!("late-{number}");
+        git_dated_ok(&bench.sandbox.path("server"), T0, &["tag", "-a", "-m", "late", &late, "before-big"]);
+        let before = served.requests();
+        fetch(&native(), &ours).unwrap();
+        let after = served.requests();
+        assert_eq!([after[0] - before[0], after[1] - before[1]], [lists, 1], "{rules:?}, a later tag");
+        git_ok(&ours, &["cat-file", "-e", &format!("{late}^{{tag}}")]);
+    }
+}
+
+/// Before anything is changed, and without the password an address among the rules may have.
+#[test]
+fn a_rule_that_is_no_rule_stops_a_pull() {
+    let bench = Bench::new("tracking_pull_stops");
+    let rules = [ALL, "^https://me:secret@host.invalid/a"];
+    let [theirs, ours] = bench.pair(&["refs/remotes/two/main"], &(remote("two", &rules) + FETCHES));
+    let look = |folder: &Path| (state(folder), fetched(folder), snapshot(folder), objects(folder));
+    let before = look(&ours);
+    let out = git_try(&theirs, &["pull", "-q", "--ff-only"]);
+    assert!(!out.ok() && out.text().contains("invalid refspec"), "{}", out.text());
+    let error = format!("{:#}", native().pull(&location(&ours), None).unwrap_err());
+    assert!(error.contains("invalid refspec") && error.contains("host.invalid/a"), "{error}");
+    assert!(!error.contains("secret"), "{error}");
+    assert_eq!(look(&ours), before);
+}
+
+const STARTS: [&str; 5] =
+    ["refs/remotes/two/main", "refs/remotes/two/side", "refs/heads/local", "refs/remotes/stray/side", "refs/tags/v1"];
+
+/// `branch.autoSetupMerge` and the starting points that a new worktree can have in the app: a branch of a remote, a local
+/// branch, HEAD, and a reference below `refs/remotes/` that no rule writes.
+fn compare_worktrees(bench: &Bench, cases: &[(&str, Option<&str>)], of_a_remote: bool) {
+    let mut differences = Differences::default();
+    let two = remote("two", N01);
+    let local = "[branch \"local\"]\n\tremote = two\n\tmerge = refs/heads/side\n";
+    for &(case, mode) in cases {
+        let config = two.clone() + &mode.map(setup_merge).unwrap_or_default();
+        let always = case == "a10";
+        let on = matches!(case, "a01" | "a02" | "a04" | "a05" | "a06" | "a10");
+        let when = |yes: bool, record: Record| if yes { record } else { Nothing };
+        for (branch, start, more, record) in [
+            ("new", "two/side", "", when(on, SIDE)),
+            ("side", "two/side", "", when(on || case == "a11", SIDE)),
+            ("new", "local", "", when(always, Follows("refs/heads/local", "."))),
+            ("new", "local", local, if case == "a12" { SIDE } else { when(always, Follows("refs/heads/local", ".")) }),
+            ("new", "HEAD", "", when(always, Follows("refs/heads/main", "."))),
+            ("new", "main", "", when(always, Follows("refs/heads/main", "."))),
+            ("new", "stray/side", "", Nothing),
+        ] {
+            if of_a_remote != start.contains('/') {
+                continue;
+            }
+            let what =
+                format!("{case}, {branch} from {start}{}", if more.is_empty() { "" } else { " (it follows two)" });
+            let config = config.clone() + more;
+            differences.branch(bench, &what, &STARTS, &config, Worktree(branch, start), record);
+        }
+    }
+    differences.none();
+}
+
+const LIKE_TRUE_OR_FALSE: [(&str, Option<&str>); 7] = [
+    ("a01", None),
+    ("a04", Some(" = true")),
+    ("a05", Some(" = yes")),
+    ("a06", Some(" = 1")),
+    ("a07", Some(" = false")),
+    ("a08", Some(" = no")),
+    ("a09", Some(" = 0")),
+];
+const NO_VALUE: (&str, Option<&str>) = ("a02", Some(""));
+const EMPTY: (&str, Option<&str>) = ("a03", Some(" ="));
+const ALWAYS: (&str, Option<&str>) = ("a10", Some(" = always"));
+const SIMPLE: (&str, Option<&str>) = ("a11", Some(" = simple"));
+const INHERIT: (&str, Option<&str>) = ("a12", Some(" = inherit"));
+
+#[test]
+fn a_new_worktree_honours_auto_setup_merge() {
+    let bench = Bench::new("tracking_merge_worktree");
+    compare_worktrees(&bench, &LIKE_TRUE_OR_FALSE, true);
+    compare_worktrees(&bench, &LIKE_TRUE_OR_FALSE, false);
+    compare_worktrees(&bench, &[EMPTY, SIMPLE], false);
+}
+
+#[test]
+fn a_new_worktree_from_a_remote_s_branch_honours_every_auto_setup_merge() {
+    let bench = Bench::new("tracking_merge_worktree_remote");
+    compare_worktrees(&bench, &[EMPTY, ALWAYS, SIMPLE, INHERIT], true);
+}
+
+#[test]
+fn a_new_worktree_from_a_local_branch_honours_every_auto_setup_merge() {
+    let bench = Bench::new("tracking_merge_worktree_local");
+    compare_worktrees(&bench, &[ALWAYS, INHERIT], false);
+}
+
+#[test]
+fn a_new_worktree_takes_auto_setup_merge_without_a_value_as_true() {
+    let bench = Bench::new("tracking_merge_worktree_no_value");
+    compare_worktrees(&bench, &[NO_VALUE], true);
+    compare_worktrees(&bench, &[NO_VALUE], false);
+}
+
+/// a13: the words count in lower case only, and any other word stops the command.
+fn compare_unknown_words(bench: &Bench, acts: &[(&str, Act)]) {
+    let mut differences = Differences::default();
+    for word in ["ALWAYS", "Simple", "Inherit", "perhaps"] {
+        let config = remote("two", N01) + &setup_merge(&format!(" = {word}"));
+        for &(what, act) in acts {
+            let record = Refused(Box::leak(format!("bad boolean config value '{word}'").into_boxed_str()));
+            differences.branch(bench, &format!("a13, {word}, {what}"), &STARTS, &config, act, record);
+        }
+    }
+    differences.none();
+}
+
+#[test]
+fn a_word_auto_setup_merge_does_not_know_stops_a_switch() {
+    compare_unknown_words(&Bench::new("tracking_merge_word"), &[("switch", Switch)]);
+}
+
+#[test]
+fn a_word_auto_setup_merge_does_not_know_stops_a_new_branch() {
+    let bench = Bench::new("tracking_merge_word_new");
+    let acts = [
+        ("create", Create),
+        ("two/side", Worktree("new", "two/side")),
+        ("local", Worktree("new", "local")),
+        ("HEAD", Worktree("new", "HEAD")),
+        ("stray/side", Worktree("new", "stray/side")),
+    ];
+    compare_unknown_words(&bench, &acts);
+}
+
+/// The settings of a switch and of a new branch at HEAD that have no twin elsewhere.
+#[test]
+fn a_new_branch_honours_every_value_of_auto_setup_merge() {
+    let bench = Bench::new("tracking_merge_create");
+    let mut differences = Differences::default();
+    let two = remote("two", N01);
+    for (case, mode) in [("a05", " = yes"), ("a06", " = 1"), ("a08", " = no")] {
+        let record = if case == "a08" { Nothing } else { SIDE };
+        differences.branch(&bench, case, &STARTS, &(two.clone() + &setup_merge(mode)), Switch, record);
+    }
+    differences.branch(&bench, "a01, create", &STARTS, &two, Create, Nothing);
+    for mode in ["", " =", " = true", " = yes", " = 1", " = false", " = no", " = 0", " = simple"] {
+        let what = format!("create{mode}");
+        differences.branch(&bench, &what, &STARTS, &(two.clone() + &setup_merge(mode)), Create, Nothing);
+    }
+    differences.none();
+}
+
+#[derive(Clone, Copy)]
+enum Group {
+    /// A switch and a new worktree, without a setting.
+    NotSet,
+    /// A new worktree from a reference below `refs/heads/`, without a setting.
+    BelowHeads,
+    /// A new worktree with `always`, and with `simple`.
+    AlwaysAndSimple,
+}
+use Group::*;
+
+/// u1 to u9: which branch of which remote belongs to the reference, and what `simple` compares the new name with.
+fn compare_rules(bench: &Bench, group: Group) {
+    let mut differences = Differences::default();
+    let x = "+refs/heads/*:refs/remotes/x/*";
+    let place = "refs/remotes/x/side";
+    let other = Follows("refs/heads/other", "two");
+    let (pull, tag) = (Follows("refs/pull/side", "two"), Follows("refs/tags/side", "two"));
+    let without_rules = "[remote \"one\"]\n\turl = ../server\n".to_string();
+    // the reference, its short name, a switch, a new worktree, and with `simple` one whose branch is named `side`
+    for (case, config, reference, start, switch, new, simple) in [
+        ("u2", remote("two", &[x, "+refs/heads/side:refs/remotes/x/side"]), place, "x/side", SIDE, SIDE, SIDE),
+        (
+            "u3",
+            remote("two", &["+refs/heads/other:refs/remotes/x/side", "+refs/heads/side:refs/remotes/x/side"]),
+            place,
+            "x/side",
+            other,
+            other,
+            Nothing,
+        ),
+        (
+            "u4",
+            remote("two", &["+refs/heads/side:refs/remotes/x/renamed"]),
+            "refs/remotes/x/renamed",
+            "x/renamed",
+            SIDE,
+            SIDE,
+            SIDE,
+        ),
+        ("u5", remote("two", &["+refs/heads/*:refs/heads/two/*"]), "refs/heads/two/side", "two/side", SIDE, SIDE, SIDE),
+        (
+            "u6",
+            remote("two", &["+refs/heads/main:refs/remotes/two/main"]),
+            "refs/remotes/two/side",
+            "two/side",
+            UNKNOWN,
+            Nothing,
+            Nothing,
+        ),
+        ("u7", without_rules + &remote("two", &[x]), place, "x/side", SIDE, SIDE, SIDE),
+        ("u8", remote("two", &["+refs/pull/*:refs/remotes/x/*"]), place, "x/side", UNKNOWN, pull, Nothing),
+        ("u9", remote("two", &["+refs/tags/*:refs/remotes/x/*"]), place, "x/side", UNKNOWN, tag, Nothing),
+    ] {
+        let refs = [reference];
+        let with = |mode: &str| config.clone() + &setup_merge(mode);
+        let below_heads = reference.starts_with("refs/heads/");
+        match group {
+            NotSet => {
+                differences.branch(bench, &format!("{case}, switch"), &refs, &config, Switch, switch);
+                if !below_heads {
+                    differences.branch(
+                        bench,
+                        &format!("{case}, worktree"),
+                        &refs,
+                        &config,
+                        Worktree("new", start),
+                        new,
+                    );
+                }
+            }
+            BelowHeads if below_heads => {
+                differences.branch(bench, &format!("{case}, worktree"), &refs, &config, Worktree("new", start), new);
+            }
+            BelowHeads => (),
+            AlwaysAndSimple => {
+                let (always, same_name) = (with(" = always"), with(" = simple"));
+                differences.branch(bench, &format!("{case}, always"), &refs, &always, Worktree("new", start), new);
+                let act = Worktree("side", start);
+                differences.branch(bench, &format!("{case}, simple"), &refs, &same_name, act, simple);
+            }
+        }
+    }
+    differences.none();
+}
+
+#[test]
+fn a_new_branch_follows_the_rule_that_writes_the_reference() {
+    compare_rules(&Bench::new("tracking_rules"), NotSet);
+}
+
+#[test]
+fn a_new_worktree_follows_a_rule_that_writes_below_refs_heads() {
+    compare_rules(&Bench::new("tracking_rules_heads"), BelowHeads);
+}
+
+#[test]
+fn a_new_worktree_compares_with_the_rule_that_writes_the_reference() {
+    compare_rules(&Bench::new("tracking_rules_modes"), AlwaysAndSimple);
+}
+
+#[test]
+fn a_switch_is_refused_where_two_remotes_write_one_reference() {
+    let bench = Bench::new("tracking_rules_two");
+    let mut differences = Differences::default();
+    let x = "+refs/heads/*:refs/remotes/x/*";
+    let both = remote("one", &[x]) + &remote("two", &[x]);
+    let record = Refused("'side' matched multiple (2)");
+    differences.branch(&bench, "u1, switch", &["refs/remotes/x/side"], &both, Switch, record);
+    differences.none();
+}
+
+/// A branch that follows two branches, also with leftover settings of the new branch's name, and a branch that a mirror's rule
+/// writes. (With `autoSetupRebase` Git refuses the first and leaves the branch behind; the engine refuses before.)
+#[test]
+fn a_new_branch_inherits_every_branch_that_is_followed() {
+    let bench = Bench::new("tracking_inherits_two");
+    let mut differences = Differences::default();
+    let two = "\tremote = two\n\tmerge = refs/heads/side\n\tmerge = refs/heads/other\n";
+    let settings =
+        remote("two", N01) + &setup_merge(" = inherit") + &format!("[branch \"local\"]\n{two}[branch \"main\"]\n{two}");
+    let leftover = "[branch \"new\"]\n\tremote = old\n\tmerge = refs/heads/old\n";
+    for (what, more) in [("two", ""), ("two, and a leftover", leftover)] {
+        let settings = settings.clone() + more;
+        // (`git config --get` shows the last value; the whole settings are compared with Git's)
+        let record = Follows("refs/heads/other", "two");
+        differences.branch(&bench, &format!("{what}, worktree"), &STARTS, &settings, Worktree("new", "local"), record);
+        differences.branch(&bench, &format!("{what}, create"), &STARTS, &settings, Create, record);
+    }
+    let mirror = remote("two", &["+refs/heads/*:refs/heads/*"]);
+    differences.branch(&bench, "mirror", &STARTS, &mirror, Create, Follows("refs/heads/main", "two"));
+    let out = remote("two", &["+refs/heads/*:refs/heads/*", "^refs/heads/main"]);
+    differences.branch(&bench, "mirror, left out", &STARTS, &out, Create, Nothing);
+    differences.none();
+}
+
+/// r1 to r5: `branch.autoSetupRebase` writes `branch.<name>.rebase` beside what the new branch follows.
+fn compare_rebases(bench: &Bench, known: bool) {
+    let mut differences = Differences::default();
+    let bad = Refused("branch.autosetuprebase");
+    let (local, main) = ("refs/heads/local", "refs/heads/main");
+    let side = Rebases("refs/heads/side", "two");
+    for (case, word, of_a_remote, from_local, from_head) in [
+        ("r1", "always", side, Rebases(local, "."), Rebases(main, ".")),
+        ("r2", "remote", side, Follows(local, "."), Follows(main, ".")),
+        ("r3", "local", SIDE, Rebases(local, "."), Rebases(main, ".")),
+        ("r4", "never", SIDE, Follows(local, "."), Follows(main, ".")),
+        ("r5", "perhaps", bad, bad, bad),
+    ] {
+        let config = remote("two", N01) + &format!("[branch]\n\tautoSetupRebase = {word}\n");
+        let always = config.clone() + "\tautoSetupMerge = always\n";
+        for (what, config, act, record) in [
+            ("switch", &config, Switch, of_a_remote),
+            ("worktree", &config, Worktree("new", "two/side"), of_a_remote),
+            ("worktree from local", &always, Worktree("new", "local"), from_local),
+            ("create", &always, Create, from_head),
+        ] {
+            let differs = what == "worktree from local" || matches!(case, "r1" | "r2" | "r3");
+            if differs != known {
+                continue;
+            }
+            differences.branch(bench, &format!("{case}, {what}"), &STARTS, config, act, record);
+        }
+    }
+    differences.none();
+}
+
+#[test]
+fn a_new_branch_honours_auto_setup_rebase() {
+    compare_rebases(&Bench::new("tracking_rebase"), false);
+}
+
+#[test]
+fn a_new_branch_is_set_to_rebase() {
+    compare_rebases(&Bench::new("tracking_rebase_set"), true);
+}

@@ -8,7 +8,7 @@
 mod harness;
 
 use harness::{Scratch, Server, run_git, serial};
-use sgd_core::{Cancel, Git, untrusted_certificate};
+use sgd_core::{Cancel, untrusted_certificate};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Barrier;
@@ -32,13 +32,13 @@ fn first_child_runner() {
     let at = PathBuf::from(std::env::var("SGD_FIRST_AT").unwrap());
     if what == "open" {
         let start = Instant::now();
-        let git = Git::native(Vec::new());
+        let git = harness::git(Vec::new());
         git.open(&at).unwrap();
         println!("\nOPENED {}", start.elapsed().as_secs_f64() * 1000.0);
         return;
     }
     let url = std::env::var("SGD_FIRST_URL").unwrap();
-    let git = Git::native(Vec::new());
+    let git = harness::git(Vec::new());
     if let Ok(authority) = std::env::var("SGD_FIRST_AUTHORITY") {
         // a repository is open; only then the file with the authorities gets its content
         git.open(&at.join("fetching")).unwrap();

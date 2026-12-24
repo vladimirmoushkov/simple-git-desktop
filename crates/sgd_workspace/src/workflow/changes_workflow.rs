@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use gpui::{AppContext as _, Context, Entity, EventEmitter};
 use sgd_core::{Change, DiffKind, DiffRequest, RepositoryLocation, RepositoryStatus};
 
+use super::workspace_controller::unread_empty;
 use super::{ChangeSection, ChangeSelection, ComparisonWorkflow, FileItem, SubmodulesWorkflow, WorkspaceSession};
 use crate::comparison::ComparisonService;
 use crate::shell::ViewState;
@@ -313,7 +314,10 @@ impl ChangesWorkflow {
             // list is not there instead of saying the checkout has no changes.
             self.list_state.update(cx, |state, cx| state.show_error(reason, None, None, cx));
         } else if self.count() == 0 {
-            self.list_state.update(cx, |state, cx| state.show_empty("No changes in this checkout", None, None, cx));
+            // "No changes" must not be said of files the status could not read.
+            let unread = self.session.as_ref().and_then(|session| unread_empty(&session.status));
+            let text = unread.unwrap_or_else(|| "No changes in this checkout".to_string());
+            self.list_state.update(cx, |state, cx| state.show_empty(text, None, None, cx));
         } else {
             self.list_state.update(cx, |state, cx| state.show_content(cx));
         }

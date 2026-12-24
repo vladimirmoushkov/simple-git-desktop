@@ -162,3 +162,9 @@ fn check_remote_stops_when_cancelled_first() {
     let error = git.check_remote(&location, "origin", &cancel, None).unwrap_err();
     assert!(is_cancelled(&error));
 }
+
+/// The same with SHA-256 names.
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
+}

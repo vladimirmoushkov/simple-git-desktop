@@ -61,9 +61,10 @@ GIT_INLINE(int) git_stream__write_full(git_stream *st, const char *data, size_t 
 
 	while (total_written < len) {
 		ssize_t written = git_stream_write(st, data + total_written, len - total_written, flags);
-		/* Simple Git Desktop: a timeout stays one */
+		/* Simple Git Desktop: a timeout stays one, a cancel too */
 		if (written <= 0)
-			return written == GIT_TIMEOUT ? GIT_TIMEOUT : -1;
+			return (written == GIT_TIMEOUT || written == GIT_EUSER) ?
+				(int)written : -1;
 
 		total_written += written;
 	}

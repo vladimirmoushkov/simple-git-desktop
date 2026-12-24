@@ -22,7 +22,7 @@ pub use git_operation_progress::GitOperationProgress;
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Task, Window};
-use sgd_core::{Cancel, Linked};
+use sgd_core::{Cancel, Linked, Progress};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -166,6 +166,8 @@ pub struct Operation {
     text: SharedString,
     progress: Option<f64>,
     state: OperationState,
+    /// It waits for a program of the person's, which Cancel ends whatever the options say.
+    waits: bool,
     cancel: Cancel,
     shared: Arc<Shared>,
     _link: Option<Linked>,
@@ -207,7 +209,7 @@ impl Operation {
 
     /// Cancel is offered right now (not while finishing, not after Cancel was pressed).
     pub fn can_cancel(&self) -> bool {
-        self.options.can_cancel && self.state == OperationState::Running
+        (self.options.can_cancel || self.waits) && self.state == OperationState::Running
     }
 
     pub fn cancel_token(&self) -> &Cancel {
@@ -237,12 +239,15 @@ struct Pending {
     progress: Option<Option<f64>>,
     /// `Some(text)` enters the finishing phase.
     finishing: Option<Option<SharedString>>,
+    /// The person's program is waited for, with this text. Of this and `finishing` the later one is kept.
+    waiting: Option<SharedString>,
     posted: bool,
 }
 
 struct Shared {
     id: OperationId,
     pending: Mutex<Pending>,
+    cancelled_notice: Mutex<Option<SharedString>>,
     wake: UnboundedSender<OperationId>,
 }
 
@@ -296,7 +301,45 @@ impl OperationHandle {
 
     /// The operation reached a phase that must finish (for example "Finishing commit…"): Cancel is withdrawn.
     pub fn enter_finishing(&self, text: Option<&str>) {
-        self.shared.post(|pending| pending.finishing = Some(text.map(|t| SharedString::from(t.to_string()))));
+        self.shared.post(|pending| {
+            pending.finishing = Some(text.map(|t| SharedString::from(t.to_string())));
+            pending.waiting = None;
+        });
+    }
+
+    /// The operation waits for a program of the person's: Cancel is offered until `enter_finishing`, also in an operation
+    /// that does not offer it otherwise.
+    pub fn wait_for_program(&self, text: &str) {
+        self.shared.post(|pending| {
+            pending.waiting = Some(SharedString::from(text.to_string()));
+            pending.finishing = None;
+            pending.text = None;
+            // what was counted before is done: a full bar beside the wait would look like the end
+            pending.progress = Some(None);
+        });
+    }
+
+    /// What the status row says after a Cancel, in place of "Cancelled".
+    pub fn say_when_cancelled(&self, notice: &str) {
+        *self.shared.cancelled_notice.lock().unwrap() = Some(SharedString::from(notice.to_string()));
+    }
+
+    /// The `progress` argument for a write that may sign commits: while the signing program is waited for, the status row
+    /// says so and offers Cancel. Before and after, the operation is as it was, with `text`.
+    pub fn signing_progress(&self, text: &str) -> impl Fn(Progress) + Send + 'static {
+        let (handle, text) = (self.clone(), text.to_string());
+        let waited = std::sync::atomic::AtomicBool::new(false);
+        move |progress| {
+            if progress.phase == Progress::SIGNING {
+                waited.store(true, std::sync::atomic::Ordering::SeqCst);
+                handle.wait_for_program(&format!("{}…", Progress::SIGNING));
+            } else if waited.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                match progress.can_cancel {
+                    true => handle.report(Some(&text), None),
+                    false => handle.enter_finishing(Some(&text)),
+                }
+            }
+        }
     }
 }
 
@@ -453,7 +496,12 @@ impl OperationTracker {
             }
             None => (Cancel::new(), None),
         };
-        let shared = Arc::new(Shared { id, pending: Mutex::new(Pending::default()), wake: self.wake.clone() });
+        let shared = Arc::new(Shared {
+            id,
+            pending: Mutex::new(Pending::default()),
+            cancelled_notice: Mutex::new(None),
+            wake: self.wake.clone(),
+        });
         let operation = Operation {
             id,
             options,
@@ -461,6 +509,7 @@ impl OperationTracker {
             text: text.into(),
             progress: None,
             state: OperationState::Running,
+            waits: false,
             cancel: cancel.clone(),
             shared: shared.clone(),
             _link: link,
@@ -499,6 +548,7 @@ impl OperationTracker {
                 return;
             }
             operation.state = OperationState::Finishing;
+            operation.waits = false;
             if let Some(text) = text {
                 operation.text = text;
             }
@@ -514,6 +564,14 @@ impl OperationTracker {
             };
             if let Some(text) = pending.finishing {
                 self.apply_finishing(*id, text);
+            }
+            if let Some(text) = pending.waiting {
+                let operation = &mut self.running[index];
+                if matches!(operation.state, OperationState::Running | OperationState::Finishing) {
+                    operation.state = OperationState::Running;
+                    operation.waits = true;
+                    operation.text = text;
+                }
             }
             self.running[index].apply(pending.text, pending.progress);
         }
@@ -543,9 +601,10 @@ impl OperationTracker {
         self.fail(id, OperationError::from_error(error, text.as_deref()), cx);
     }
 
-    /// Ends the operation as cancelled (the status row reads "Cancelled").
+    /// Ends the operation as cancelled (the status row reads "Cancelled", or what `say_when_cancelled` gave).
     pub fn cancelled(&mut self, id: OperationId, cx: &mut Context<Self>) {
-        self.end(id, OperationState::Cancelled, Some("Cancelled".into()), None, Vec::new(), cx);
+        let notice = self.get(id).and_then(|operation| operation.shared.cancelled_notice.lock().unwrap().clone());
+        self.end(id, OperationState::Cancelled, notice.or(Some("Cancelled".into())), None, Vec::new(), cx);
     }
 
     /// Ends the operation by the outcome of its work (C#: `RunAsync`'s handlers): completed with `completed_notice`;

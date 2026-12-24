@@ -19,6 +19,7 @@ mod history_actions;
 mod history_dialogs;
 mod history_rules;
 mod history_workflow;
+mod interrupted_merge;
 mod items;
 mod line_staging;
 mod merge_actions;
@@ -55,6 +56,7 @@ pub use history_rules::{Eligibility, HistoryRules, SquashPlan};
 pub use history_workflow::{
     HistoryBranch, HistoryEvent, HistoryPage, HistoryPageKey, HistoryWorkflow, PAGE_SIZE, ParentChoice,
 };
+pub use interrupted_merge::{InterruptedMergeAction, InterruptedMergeBanner, interrupted_merge_text};
 pub use items::{CommitItem, FileItem, FileStatusKind};
 pub use line_staging::{
     LineAction, LineStaging, LineStagingEvent, StagedLines, action_for, band_rows, hunk_of, hunk_rows, line_id, pick_of,

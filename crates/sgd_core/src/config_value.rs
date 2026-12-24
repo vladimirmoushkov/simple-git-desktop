@@ -20,6 +20,8 @@ pub(crate) enum Why {
     NoValue,
     NotText,
     NotBoolean(String),
+    /// The value, and what is wrong with it.
+    NotNumber(String, &'static str),
     /// libgit2's reason.
     Unreadable(String),
 }
@@ -41,6 +43,9 @@ impl std::fmt::Display for Unusable {
             Why::NoValue => write!(f, "fatal: missing value for '{name}'"),
             Why::NotText => write!(f, "The value of {name} can't be read: it is not UTF-8 text"),
             Why::NotBoolean(value) => write!(f, "fatal: bad boolean config value '{value}' for '{name}'"),
+            Why::NotNumber(value, wrong) => {
+                write!(f, "fatal: bad numeric config value '{value}' for '{name}': {wrong}")
+            }
             Why::Unreadable(reason) => write!(f, "fatal: the configuration can't be read ({name}): {reason}"),
         }
     }
@@ -117,6 +122,11 @@ impl Setting {
         let text = self.text()?;
         boolean(text).ok_or_else(|| self.unusable(Why::NotBoolean(text.to_string())))
     }
+
+    pub(crate) fn number(&self) -> Read<i32> {
+        let text = self.text()?;
+        number(text).map_err(|wrong| self.unusable(Why::NotNumber(text.to_string(), wrong)))
+    }
 }
 
 /// The section, the part between the first and the last dot, and the key.
@@ -137,28 +147,41 @@ pub(crate) fn shown(name: &[u8]) -> String {
     format!("{}.{}.{}", text(section), shown_address(&text(middle)), text(key))
 }
 
-/// An address for a message: without its password.
+/// An address, or what stands where one can stand (a remote's name, a rule), for a message: without its password. The user
+/// of an ssh address stays: the person has to find it.
 pub(crate) fn shown_address(address: &str) -> String {
-    let shown = crate::network_conn::anonymize_url(address);
-    match shown.split_once("://") {
-        Some((_, rest)) if rest.rsplit_once('@').is_some_and(|(sign_in, _)| sign_in.contains(':')) => {
-            without_sign_in(&shown)
-        }
-        _ => shown,
+    let Some((scheme, rest)) = address.split_once("://") else {
+        // (`user:password@host`, also with a path behind it. Not `C:/a@b`, and not `host:team/a@b`)
+        let server = address.find('/').unwrap_or(address.len());
+        let end = address[..server]
+            .rfind('@')
+            .filter(|end| address[..*end].split_once(':').is_some_and(|(_, password)| !password.starts_with('\\')));
+        return address[end.map_or(0, |end| end + 1)..].to_string();
+    };
+    let shown =
+        if scheme.starts_with("http") { crate::network_conn::anonymize_url(address) } else { address.to_string() };
+    if rest.rsplit_once('@').is_some_and(|(sign_in, _)| sign_in.contains(':')) {
+        return without_sign_in(&shown);
     }
+    shown
 }
 
 /// `text` without anything between the first `://` and the last `@` after it.
-fn without_sign_in(text: &str) -> String {
+pub(crate) fn without_sign_in(text: &str) -> String {
     match text.split_once("://").map(|(before, rest)| (before, rest.rsplit_once('@'))) {
         Some((before, Some((_, after)))) => format!("{before}://{after}"),
         _ => text.to_string(),
     }
 }
 
+/// libgit2's own words, which can have an address in them (a rule, a remote's name, a file), without its sign-in.
+pub(crate) fn said(error: &git2::Error) -> String {
+    without_sign_in(error.message())
+}
+
 /// libgit2's reason can have the name of a setting in it, as it is written.
 fn unreadable(name: &str, error: git2::Error) -> Unusable {
-    Unusable { setting: shown(name.as_bytes()), why: Why::Unreadable(without_sign_in(error.message())) }
+    Unusable { setting: shown(name.as_bytes()), why: Why::Unreadable(said(&error)) }
 }
 
 /// The setting `name` that counts (the last one), or None when it is not set. The name is reported as the caller wrote it.
@@ -234,6 +257,26 @@ pub(crate) fn settings(config: &Config, section: &str, key: &str) -> Read<Vec<Se
     Ok(found)
 }
 
+/// A setting as (the part in the middle of its name, the key, the setting).
+pub(crate) type Below = (Vec<u8>, Vec<u8>, Setting);
+
+/// Every `<section>.<anything>.<key>`, in the order Git reads them.
+pub(crate) fn settings_below(config: &Config, section: &str) -> Read<Vec<Below>> {
+    let mut found = Vec::new();
+    let mut entries = config.entries(None).map_err(|error| unreadable(section, error))?;
+    while let Some(entry) = entries.next() {
+        let entry = entry.map_err(|error| unreadable(section, error))?;
+        if let (its_section, Some(middle), key) = parts(entry.name_bytes())
+            && its_section.eq_ignore_ascii_case(section.as_bytes())
+        {
+            let (middle, key) = (middle.to_vec(), key.to_vec());
+            let name = shown(entry.name_bytes());
+            found.push((middle, key, Setting { name, ..Setting::of(entry) }));
+        }
+    }
+    Ok(found)
+}
+
 /// A variable of the environment (`Git::variable` says "not set" for one that is not text). An empty one is set.
 pub(crate) fn variable(git: &Git, name: &str) -> Read<Option<String>> {
     match git.variable_os(name).map(std::ffi::OsString::into_string) {
@@ -257,13 +300,20 @@ pub(crate) fn boolean(text: &str) -> Option<bool> {
         "" | "false" | "no" | "off" => return Some(false),
         _ => {}
     }
+    number(text).ok().map(|number| number != 0)
+}
+
+/// A number as Git reads it from its configuration: decimal, `0x` or `0`, with `k`, `m` or `g`. The error is Git's word for it.
+fn number(text: &str) -> Result<i32, &'static str> {
+    const NONE: &str = "invalid unit";
+    const LARGE: &str = "out of range";
     let text = text.trim_ascii_start();
-    let (negative, digits) = match text.as_bytes().first()? {
+    let (negative, digits) = match text.as_bytes().first().ok_or(NONE)? {
         b'-' => (true, &text[1..]),
         b'+' => (false, &text[1..]),
         _ => (false, text),
     };
-    let (digits, unit) = match digits.char_indices().last()? {
+    let (digits, unit) = match digits.char_indices().last().ok_or(NONE)? {
         (at, 'k' | 'K') => (&digits[..at], 1i64 << 10),
         (at, 'm' | 'M') => (&digits[..at], 1 << 20),
         (at, 'g' | 'G') => (&digits[..at], 1 << 30),
@@ -274,11 +324,12 @@ pub(crate) fn boolean(text: &str) -> Option<bool> {
         None if digits.len() > 1 && digits.starts_with('0') => (&digits[1..], 8),
         None => (digits, 10),
     };
-    if !digits.starts_with(|c: char| c.is_digit(radix)) {
-        return None;
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return Err(NONE);
     }
-    let number = i64::from_str_radix(digits, radix).ok()?.checked_mul(if negative { -unit } else { unit })?;
-    i32::try_from(number).ok().map(|number| number != 0)
+    let number = i64::from_str_radix(digits, radix).ok();
+    let number = number.and_then(|number| number.checked_mul(if negative { -unit } else { unit }));
+    number.and_then(|number| i32::try_from(number).ok()).ok_or(LARGE)
 }
 
 #[cfg(test)]
@@ -368,6 +419,23 @@ mod tests {
         });
         assert_eq!(shown(b"url.ssh://git@host:22/a.insteadOf"), "url.ssh://git@host:22/a.insteadOf");
         assert_eq!(shown(b"url.a.insteadOf"), "url.a.insteadOf");
+        for (address, seen) in [
+            ("me:secret@host:a/b", "host:a/b"),
+            ("me:secret@host/a/b", "host/a/b"),
+            ("me:se@cret@host:a", "host:a"),
+            ("file://me:secret@host/a", "file://host/a"),
+            ("ssh://me:secret@host/a", "ssh://host/a"),
+            ("x::https://me:secret@host/a", "x::https://host/a"),
+            ("ssh://git@host/a", "ssh://git@host/a"),
+            ("git@host:a", "git@host:a"),
+            ("host:team/a@b", "host:team/a@b"),
+            ("C:/a@b/c", "C:/a@b/c"),
+            ("C:\\a@b\\c", "C:\\a@b\\c"),
+            ("/a:b@c/d", "/a:b@c/d"),
+            ("origin", "origin"),
+        ] {
+            assert_eq!(shown_address(address), seen);
+        }
     }
 
     #[test]
@@ -375,5 +443,33 @@ mod tests {
         let error = Unusable { setting: "a.b".to_string(), why: Why::NotText }.unsupported("commit");
         assert!(crate::process::unsupported(&error).is_some());
         assert!(error.to_string().contains("a.b"), "{error}");
+    }
+
+    /// Every answer is that of Git 2.56.1 for `http.maxRetries`.
+    #[test]
+    fn a_number_is_read_as_git_reads_it() {
+        for (text, expected) in [
+            ("3", Ok(3)),
+            (" +3", Ok(3)),
+            ("-1", Ok(-1)),
+            ("010", Ok(8)),
+            ("-0x2", Ok(-2)),
+            ("1k", Ok(1024)),
+            ("2147483647", Ok(i32::MAX)),
+            ("2147483648", Err("out of range")),
+            ("-2147483649", Err("out of range")),
+            ("99999999999999999999", Err("out of range")),
+            ("", Err("invalid unit")),
+            ("-", Err("invalid unit")),
+            ("k", Err("invalid unit")),
+            ("0x", Err("invalid unit")),
+            ("08", Err("invalid unit")),
+            ("2 ", Err("invalid unit")),
+            ("1kk", Err("invalid unit")),
+            ("2.5", Err("invalid unit")),
+            ("true", Err("invalid unit")),
+        ] {
+            assert_eq!(number(text), expected, "{text:?}");
+        }
     }
 }

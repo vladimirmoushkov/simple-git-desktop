@@ -1,5 +1,5 @@
-//! Where the engine's network operations go: `url.<base>.insteadOf` and `pushInsteadOf` as Git applies them (`remote.c`,
-//! `alias_all_urls`). Twins against the command Git on local bare repositories: the test looks at which one received a
+//! Where the engine's network operations go: `url.<base>.insteadOf` and `pushInsteadOf` as Git applies them
+//! (`git help config`). Twins against the command Git on local bare repositories: the test looks at which one received a
 //! push (or was fetched from) and that the others are unchanged. Every address is a folder on this disk.
 
 mod common;
@@ -426,4 +426,10 @@ fn the_prepared_rewrite_names_the_address_git_names() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The same with SHA-256 names.
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
 }

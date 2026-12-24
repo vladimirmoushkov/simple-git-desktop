@@ -722,3 +722,73 @@ fn tab_reaches_copy_commit_id(cx: &mut TestAppContext) {
     let copied = view.cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
     assert_eq!(copied.len(), 40, "{copied:?}");
 }
+
+/// Everything the mouse reaches Tab reaches: the selection bar's button and its ×.
+#[sgd_selfcheck_macros::view_test]
+fn tab_reaches_the_selection_bar_and_clearing_returns_to_the_commits(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_selection_tab");
+    let dir = fixture(&sandbox);
+    let mut view = open_history(cx, &dir);
+    view.click("commit:0");
+    click_with(&mut view, "commit:1", Modifiers { shift: true, ..Modifiers::default() });
+    view.settle();
+    let tab_to = |view: &mut ViewHarness, name: &str| {
+        (0..30).any(|_| {
+            view.press("tab");
+            focused_name(view).is_some_and(|(_, focused)| focused.starts_with(name))
+        })
+    };
+    assert!(tab_to(&mut view, "Squash"), "Tab did not reach the bar's button");
+    view.press("tab");
+    assert_eq!(focused_name(&mut view).map(|(_, name)| name).as_deref(), Some("Clear the selection"));
+    view.press("enter");
+    view.settle();
+    assert_eq!(selected_subjects(&mut view).len(), 1);
+    assert!(view.bounds("selection:clear").is_none(), "the bar is gone");
+    assert!(focus_in_lists(&mut view), "{:?}", focused_name(&mut view));
+}
+
+/// Enter opens the "History of" list, as it opens the header's selectors.
+#[sgd_selfcheck_macros::view_test]
+fn enter_opens_the_branch_picker(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_picker_enter");
+    let dir = fixture(&sandbox);
+    let mut view = open_history(cx, &dir);
+    let reached = (0..30).any(|_| {
+        view.press("tab");
+        focused_name(&mut view).is_some_and(|(_, name)| name == "History of")
+    });
+    assert!(reached, "Tab did not reach History of: {:?}", focused_name(&mut view));
+    let expanded = |view: &mut ViewHarness| A11yTree::of(&mut view.cx).focused().and_then(|node| node.expanded);
+    assert_eq!(expanded(&mut view), Some(false));
+    view.press("enter");
+    view.settle();
+    assert_eq!(expanded(&mut view), Some(true), "Enter did not open it");
+    view.press("enter");
+    view.settle();
+    assert_eq!(expanded(&mut view), Some(false), "Enter did not choose and close it");
+}
+
+/// A name too long for the list is cut, and resting the pointer on its row shows the whole of it.
+#[sgd_selfcheck_macros::view_test]
+fn a_long_branch_name_in_history_of_has_a_tooltip(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_long_branch");
+    let dir = fixture(&sandbox);
+    common::run(&dir, &["branch", &format!("zz/{}", "long-name-".repeat(11))]);
+    let mut view = open_history(cx, &dir);
+    let reached = (0..30).any(|_| {
+        view.press("tab");
+        focused_name(&mut view).is_some_and(|(_, name)| name == "History of")
+    });
+    assert!(reached);
+    view.press("enter");
+    view.settle();
+    let popup = view.bounds("dropdown:popup").expect("the list is open");
+    // The rows are 32 px high; the long name sorts last.
+    let row = gpui::point(popup.left() + gpui::px(60.), popup.bottom() - gpui::px(20.));
+    view.cx.simulate_mouse_move(row, None, gpui::Modifiers::none());
+    view.cx.executor().advance_clock(std::time::Duration::from_millis(700));
+    view.cx.run_until_parked();
+    view.settle();
+    assert!(view.bounds("tooltip:text").is_some(), "no tooltip on the long name");
+}

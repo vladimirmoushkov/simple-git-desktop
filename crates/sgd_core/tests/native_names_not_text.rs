@@ -241,8 +241,7 @@ fn a_worktree_that_holds_names_that_are_not_text_is_removed_as_by_git() {
 
 // ------------------------------------------------------------------------------------------------------ what is read
 
-/// An `includeIf "hasconfig:"` whose pattern takes a byte for a byte: Git reads the included file, and the engine, which
-/// does not follow it, says so instead of working without it.
+/// An `includeIf "hasconfig:"` whose pattern takes a byte for a byte: Git reads the included file, and so does the engine.
 #[test]
 fn an_include_by_a_remote_that_is_not_text_is_not_passed_over() {
     let sb = Sandbox::new("not_text_include");
@@ -254,8 +253,10 @@ fn an_include_by_a_remote_that_is_not_text_is_not_passed_over() {
     config.extend_from_slice(b"[includeIf \"hasconfig:remote.*.url:/srv/caf?\"]\n\tpath = more\n");
     std::fs::write(d.join(".git/config"), config).unwrap();
     assert_eq!(git_ok(&d, &["config", "user.email"]).trim(), "included@example.com");
-    let error = native().open(&d).expect_err("the include counts");
-    assert!(error.to_string().contains("hasconfig"), "{error:#}");
+    let git = native();
+    let location = git.open(&d).expect("open");
+    let author = git.configured_author(Some(&location)).expect("author");
+    assert_eq!(author.identity.email, "included@example.com");
 }
 
 /// A sequence that stopped without `CHERRY_PICK_HEAD`: the subjects in its list are the commits' own bytes.

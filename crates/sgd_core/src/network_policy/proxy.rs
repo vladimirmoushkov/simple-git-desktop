@@ -675,9 +675,15 @@ mod tests {
 
     #[test]
     fn an_address_pattern_fits_as_git_fits_it() {
-        let fits = |pattern: &str, url: &str| {
-            let target = Address::parse(url.as_bytes(), false).unwrap();
-            Address::parse(pattern.as_bytes(), true).and_then(|pattern| pattern.closeness(&target))
+        // Those of the settings, by the address of each ("" for the one without an address), that count for `url`.
+        let counting = |patterns: &[&str], url: &str| -> Vec<String> {
+            let setting = |pattern: &&str| Setting {
+                name: String::new(),
+                middle: (!pattern.is_empty()).then(|| pattern.as_bytes().to_vec()),
+                value: None,
+            };
+            let counting = fitting(patterns.iter().map(setting).collect(), url).into_iter();
+            counting.map(|setting| String::from_utf8(setting.middle.unwrap_or_default()).unwrap()).collect()
         };
         for (pattern, url) in [
             ("https://example.com", "https://example.com/a/b.git"),
@@ -690,7 +696,7 @@ mod tests {
             ("https://*.example.com", "https://git.example.com/a"),
             ("https://[::1]:8443", "https://[::1]:8443/a"),
         ] {
-            assert!(fits(pattern, url).is_some(), "{pattern} {url}");
+            assert_eq!(counting(&[pattern], url), [pattern], "{pattern} {url}");
         }
         for (pattern, url) in [
             ("http://example.com", "https://example.com/a"),
@@ -706,14 +712,17 @@ mod tests {
             ("example.com", "https://example.com/"),
             ("https://", "https://example.com/"),
         ] {
-            // (a target that is no address fits nothing)
-            let fitted = Address::parse(url.as_bytes(), false).is_some().then(|| fits(pattern, url)).flatten();
-            assert!(fitted.is_none(), "{pattern} {url}");
+            assert!(counting(&[pattern], url).is_empty(), "{pattern} {url}");
         }
-        let of = |pattern: &str| fits(pattern, "https://ann@git.example.com/a/b").unwrap();
-        assert!(of("https://git.example.com") > of("https://*.example.com/a"), "the host counts before the path");
-        assert!(of("https://git.example.com/a") > of("https://ann@git.example.com"), "the path before the user");
-        assert!(of("https://ann@git.example.com") > of("https://git.example.com"));
-        assert!(of("https://*.example.com") > Closeness::default());
+        for (closer, other, why) in [
+            ("https://git.example.com", "https://*.example.com/a", "the host counts before the path"),
+            ("https://git.example.com/a", "https://ann@git.example.com", "the path before the user"),
+            ("https://ann@git.example.com", "https://git.example.com", "a user before none"),
+            ("https://*.example.com", "", "an address before none"),
+        ] {
+            let url = "https://ann@git.example.com/a/b";
+            assert_eq!(counting(&[closer, other], url), [closer], "{why}");
+            assert_eq!(counting(&[other, closer], url), [other, closer], "{why}");
+        }
     }
 }

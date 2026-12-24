@@ -47,6 +47,7 @@ fn a_setting_that_is_not_utf8_is_refused_by_name_and_nothing_is_sent() {
     let mut run = |setting: &str, scheme: &str, variable: Option<&str>, text: &[u8]| {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command.args(["--exact", "unreadable_child", "--nocapture"]).env(CHILD, setting).env("SGD_SCHEME", scheme);
+        command.env(common::no_ssh::KEEP_VARIABLES, "1");
         command.env("SGD_CONFIG_HEX", text.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
         if let Some(name) = variable {
             command.env(name, OsStr::from_bytes(value));

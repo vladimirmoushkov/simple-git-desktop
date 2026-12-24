@@ -19,6 +19,7 @@ use crate::config_value::shown_address;
 use crate::model::RepositoryLocation;
 use crate::native_ignore::IgnoreAnswer;
 use crate::native_write::config_text::Written;
+use crate::native_write::hooks::{HookSet, index_changed};
 use crate::native_write::index_txn::IndexTxn;
 use crate::process::git_error;
 use crate::progress::Progress;
@@ -36,7 +37,7 @@ fn fatal(error: &git2::Error) -> anyhow::Error {
 }
 
 impl Git {
-    /// The native `add_submodule`; the caller holds the write lock.
+    /// The native `add_submodule`; the caller holds the write lock. The answer: what the clone left out.
     pub(crate) fn native_add_submodule(
         &self,
         checkout: &RepositoryLocation,
@@ -45,15 +46,17 @@ impl Git {
         branch: Option<&str>,
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         cancel.check()?;
         let worktree = checkout
             .worktree_path
             .clone()
             .ok_or_else(|| git_error("fatal: this operation must be run in a work tree", 128))?;
         let repo = self.open_for_submodules(checkout)?;
+        crate::native_write::sparse::refuse(&repo, OP)?;
         let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
         Self::refuse_active_pathspecs(&config)?;
+        crate::native_write::interrupted_merge::before_write(&repo, OP)?;
         // 1. the address
         let realrepo = if starts_with_dot_dot_slash(url) || starts_with_dot_slash(url) {
             Self::resolve_relative(checkout, &repo, &config, url, None, &mut Vec::new())?
@@ -87,9 +90,8 @@ impl Git {
             Some(IgnoreAnswer::Ignored) => {
                 return Err(git_error(
                     format!(
-                        "The following paths are ignored by one of your .gitignore files:\n{relative}\nhint: Use -f if \
-                         you really want to add them.\nhint: Turn this message off by running\nhint: \"git config \
-                         advice.addIgnoredFile false\""
+                        "'{relative}' is ignored by a rule in a .gitignore file, so the submodule would be left out of every list of changes. \
+Choose another folder, or change that rule and add the submodule again."
                     ),
                     1,
                 ));
@@ -134,10 +136,9 @@ impl Git {
                 .unwrap_or_default();
             return Err(git_error(
                 format!(
-                    "fatal: A git directory for '{name}' is found locally with remote(s):\n{}\nIf you want to reuse this \
-                     local git directory instead of cloning again from\n  {}\nuse the '--force' option. If the \
-                     local git directory is not the correct repo\nor you are unsure what this means choose another name \
-                     with the '--name' option.",
+                    "fatal: A repository for a submodule named '{name}' is here already, kept from an earlier one, with the \
+remotes:\n{}\nThe new one would come from\n  {}\nThe app does not guess whether they are the same. Choose another folder for the new \
+submodule; the kept repository is in .git/modules.",
                     remotes.join("\n"),
                     shown_address(&realrepo)
                 ),
@@ -159,6 +160,8 @@ impl Git {
         }
         cancel.check()?;
         let own_config = checkout.common_directory.join("config");
+        let mut hooks = HookSet::locate(self, &repo, OP)?;
+        hooks.ensure_runnable(OP, &["post-index-change"])?;
         // 3. the repository and its files
         let mut created = Created::default();
         let place = Place { name, path: relative, url: &realrepo, recorded: None, branch };
@@ -197,7 +200,10 @@ impl Git {
             txn.commit().map_err(|error| fatal(&error))
         })();
         match outcome {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                index_changed(&mut hooks, false);
+                Ok(created.left_out)
+            }
             Err(error) => {
                 // back to what was there: the two settings, `.gitmodules`, and the folders and files this call made
                 let mut left = Vec::new();

@@ -5,6 +5,8 @@
 //! `common::git()` or `Sandbox::new(..)`, which set up the environment first.
 #![allow(dead_code)]
 
+pub mod no_ssh;
+
 use sgd_core::Git;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -79,6 +81,7 @@ fn environment() -> &'static Environment {
             ] {
                 std::env::remove_var(name);
             }
+            no_ssh::guard(&root);
         }
         let git = match std::env::var_os("SIMPLE_GIT_DESKTOP_TEST_GIT").filter(|v| !v.is_empty()) {
             Some(chosen) => PathBuf::from(chosen),
@@ -137,6 +140,37 @@ pub fn command() -> Command {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env_remove("GIT_CONFIG_GLOBAL");
     command
+}
+
+/// Runs this test program once more with every new repository in the SHA-256 format (`GIT_DEFAULT_HASH`), without the tests
+/// of `skip` (parts of their names): writes that are refused with such names. The test that calls it is called
+/// `with_sha256_names`.
+pub fn again_with_sha256_names(skip: &[&str]) {
+    these_with_sha256_names(&[], skip);
+}
+
+/// As [`again_with_sha256_names`], only the tests with one of `names` in their name (all without any).
+pub fn these_with_sha256_names(names: &[&str], skip: &[&str]) {
+    let mut program = Command::new(std::env::current_exe().expect("this program"));
+    program.env("GIT_DEFAULT_HASH", "sha256").args(names);
+    for name in ["with_sha256_names"].iter().chain(skip) {
+        program.args(["--skip", name]);
+    }
+    let output = program.output().expect("start this program again");
+    let said = String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned();
+    assert!(output.status.success(), "{said}");
+    assert!(said.contains("test result: ok.") && !said.contains(" ok. 0 passed"), "nothing ran:\n{said}");
+}
+
+/// How many digits the ids of this program's new repositories have (see [`again_with_sha256_names`]).
+pub fn id_digits() -> usize {
+    if std::env::var_os("GIT_DEFAULT_HASH").is_some_and(|name| name == "sha256") { 64 } else { 40 }
+}
+
+/// The id written as `text`, of either format.
+pub fn oid(text: &str) -> git2::Oid {
+    let format = if text.trim().len() == 64 { git2::ObjectFormat::Sha256 } else { git2::ObjectFormat::Sha1 };
+    git2::Oid::from_str_ext(text.trim(), format).expect("an object id")
 }
 
 /// Puts the environment in place (the private HOME and XDG_CONFIG_HOME) without starting anything. The crate's own unit
@@ -311,6 +345,7 @@ impl Sandbox {
 impl Drop for Sandbox {
     fn drop(&mut self) {
         try_delete(&self.root);
+        no_ssh::check();
     }
 }
 

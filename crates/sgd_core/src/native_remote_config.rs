@@ -35,8 +35,10 @@ pub(crate) fn save_remote(git: &Git, location: &RepositoryLocation, name: &str, 
     if let Err(reason) = git.config_context().activate() {
         return Err(unsupported_error(OPERATION, reason.reason().to_string()));
     }
+    // (an address can have been typed for the name)
+    let shown = crate::config_value::shown_address(name);
     if add && !valid_remote_name(name) {
-        return Err(git_error(format!("fatal: '{name}' is not a valid remote name"), 128));
+        return Err(git_error(format!("fatal: '{shown}' is not a valid remote name"), 128));
     }
     if url.chars().any(|c| c.is_control() && c != '\t' && c != '\n') {
         return Err(unsupported_error(OPERATION, "the address holds a control character"));
@@ -50,16 +52,16 @@ pub(crate) fn save_remote(git: &Git, location: &RepositoryLocation, name: &str, 
         if common.join(legacy).join(name).exists() {
             return Err(unsupported_error(
                 OPERATION,
-                format!("a remote named {name} is also defined in the legacy `{legacy}` folder"),
+                format!("a remote named {shown} is also defined in the legacy `{legacy}` folder"),
             ));
         }
     }
     let configured = configured_in_repository(git, location, name)?;
     if add && configured {
-        return Err(git_error(format!("error: remote {name} already exists."), 3));
+        return Err(git_error(format!("error: remote {shown} already exists."), 3));
     }
     if !add && !configured {
-        return Err(git_error(format!("error: No such remote '{name}'"), 2));
+        return Err(git_error(format!("error: No such remote '{shown}'"), 2));
     }
     let mut failure = None;
     let written = edit_config(common, OPERATION, |text| match edit(text, name, url, add) {
@@ -84,7 +86,7 @@ pub(crate) fn save_remote(git: &Git, location: &RepositoryLocation, name: &str, 
 fn configured_in_repository(git: &Git, location: &RepositoryLocation, name: &str) -> Result<bool> {
     git.standard_attribute_files_reason().map_err(|decline| unsupported_error(OPERATION, decline.to_string()))?;
     let repo = Repository::open(location.command_directory())
-        .map_err(|e| git_error(format!("fatal: {}", e.message()), 128))?;
+        .map_err(|e| git_error(format!("fatal: {}", crate::config_value::said(&e)), 128))?;
     let config =
         repo.config().map_err(|e| unsupported_error(OPERATION, format!("the configuration cannot be read ({e})")))?;
     if let Some(decline) = crate::native::unreadable_include(&config) {
@@ -133,15 +135,13 @@ fn set_value(text: &str, name: &str, key: &str, value: &str, append: bool) -> Re
     let parsed = parse(text, name)?;
     let wanted: Vec<&Entry> = parsed.matching.iter().filter(|entry| entry.key == key).collect();
     let line = format!("\t{key} = {}\n", written_value(value));
+    let shown = crate::config_value::shown(format!("remote.{name}.{key}").as_bytes());
     if wanted.len() > 1 && !append {
-        return Err(git_error(
-            format!("warning: remote.{name}.{key} has multiple values\nfatal: could not set 'remote.{name}.{key}'"),
-            128,
-        ));
+        return Err(git_error(format!("warning: {shown} has multiple values\nfatal: could not set '{shown}'"), 128));
     }
     if let Some(entry) = wanted.first().filter(|_| !append) {
         if !entry.has_value {
-            return Err(unsupported_error(OPERATION, format!("remote.{name}.{key} has no value in the config file")));
+            return Err(unsupported_error(OPERATION, format!("{shown} has no value in the config file")));
         }
         let mut out = String::with_capacity(text.len() + line.len() + 1);
         if let Some(header_end) = entry.header_end {
@@ -150,7 +150,7 @@ fn set_value(text: &str, name: &str, key: &str, value: &str, append: bool) -> Re
             if text[entry.line_start..entry.line_end].contains(['#', ';', '\r']) {
                 return Err(unsupported_error(
                     OPERATION,
-                    format!("remote.{name}.{key} is written on its section's header line, with more on that line"),
+                    format!("{shown} is written on its section's header line, with more on that line"),
                 ));
             }
             out.push_str(&text[..header_end]);

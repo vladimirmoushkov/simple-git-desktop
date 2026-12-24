@@ -128,7 +128,8 @@ fn watch(mut command: Command) -> (f64, f64, f64, f64, String) {
     }
     let took = start.elapsed().as_secs_f64();
     let output = output.join().unwrap();
-    assert!(child.wait().unwrap().success());
+    // (1: "no" of `merge-base --is-ancestor`)
+    assert!(matches!(child.wait().unwrap().code(), Some(0 | 1)));
     let mb = |kb: u64| kb as f64 / 1024.0;
     (mb(private), mb(files), mb(both), took, String::from_utf8_lossy(&output).into_owned())
 }
@@ -146,7 +147,7 @@ fn measure() {
         entries.filter(|e| e.path().extension().is_some_and(|x| x == ending)).map(|e| e.metadata().unwrap().len()).sum()
     };
     println!("EVIDENCE|{commits} commits, packs {} MB, their indexes {} MB", size("pack") >> 20, size("idx") >> 20);
-    let questions: [(&str, &str, &[&str]); 7] = [
+    let questions: [(&str, &str, &[&str]); 11] = [
         ("nothing", "near", &["rev-parse", "HEAD"]),
         ("count", "near", &["rev-list", "--count", "HEAD"]),
         ("status", "near", &["rev-list", "--count", "--left-right", "HEAD...origin/near"]),
@@ -154,6 +155,11 @@ fn measure() {
         ("unpushed", "near", &["rev-list", "--max-count=2001", "origin/near..HEAD"]),
         ("unpushed", "old", &["rev-list", "--max-count=2001", "origin/old..HEAD"]),
         ("outgoing", "old", &["rev-list", "--count", "origin/old..HEAD"]),
+        // (5 aside, half the history ahead, half the history behind)
+        ("pushed", "near", &["merge-base", "--is-ancestor", "HEAD", "origin/near"]),
+        ("pushed", "old", &["merge-base", "--is-ancestor", "HEAD", "origin/old"]),
+        ("behind", "near", &["merge-base", "--is-ancestor", "origin/old", "origin/near"]),
+        ("published", "near", &["rev-list", "--max-count=1", "HEAD", "--not", "--remotes"]),
     ];
     // `SGD_COUNT_ONLY=unpushed-old,outgoing-old`: those questions only
     let only = std::env::var("SGD_COUNT_ONLY").unwrap_or_default();
@@ -206,6 +212,19 @@ fn answer() {
             format!("{} {}", found.ids.len(), found.truncated)
         }
         "outgoing" => git.list_outgoing_commits(&location, 200).unwrap().count.to_string(),
+        "pushed" => {
+            let head = git.read_sync_tips(&location).unwrap().head.unwrap();
+            format!("{:?}", git.is_on_upstream(&location, &head).unwrap())
+        }
+        "behind" => {
+            let old = std::fs::read_to_string(folder().join(".git/refs/remotes/origin/old")).unwrap();
+            format!("{:?}", git.is_on_upstream(&location, old.trim()).unwrap())
+        }
+        "published" => {
+            let head = git.read_sync_tips(&location).unwrap().head.unwrap();
+            let pending = git.read_pending_tip(&location, &head, true, &sgd_core::Cancel::new()).unwrap();
+            format!("{}", pending.is_none())
+        }
         other => panic!("{other}"),
     };
     println!("ANSWER {said} (in {:.2} s)", start.elapsed().as_secs_f64());

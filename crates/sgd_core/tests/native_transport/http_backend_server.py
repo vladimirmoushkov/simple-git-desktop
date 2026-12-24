@@ -10,14 +10,31 @@ so the Git processes it starts are not counted against the code under test.
 Prints `READY <port>` on standard output once it listens. Basic authentication is required for every request when
 --user is given (a 401 with `WWW-Authenticate: Basic` otherwise). With --tls-cert it speaks TLS (the tests use a
 self-signed certificate). Every request is appended to --log as `METHOD PATH STATUS AUTH` where AUTH is `auth` or
-`anon`, so a test can count the round trips and see which ones carried credentials. With --hang-post a POST is
+`anon`, so a test can count the round trips and see which ones carried credentials; `.connections`
+has a line for each connection. With --hang-post a POST is
 read and never answered. With --close-silently every connection is
-closed after its answer (TLS too, without the alert that ends it), and no answer says so.
+closed after its answer (TLS too, without the alert that ends it), and no answer says so. `.served` has a line
+`PORT METHOD` for each request, PORT being the client's: which requests came on one connection.
+
+What a server may do with the connection a list of references went out on (native_push_connection.rs): --idle-ms closes it
+when no request follows for so long (0: at once), --say-close and --http-1-0 say in the answer that it is not to be used
+again or what an older server says, --stray writes bytes nobody asked for. --drop-push gives a push to Git and closes the
+connection without an answer; --open-list asks for the sign-in only when objects are sent or asked for.
+--reset WHEN ends every connection with a reset: once it is there, after a request, or after a 403 to it.
+
+How a push may be refused (native_push_connection/sign_in.rs): --push-status STATUS after it was read; --refuse-unread STATUS
+before its body is read, and the connection is closed (401: only without a sign-in); --refuse-in-pack STATUS the same after
+100 KB of a push in chunks. --slow-push SECONDS waits before the answer. --answer-first sends "go on" and the head of a
+success before it reads a push in chunks. `.pushes` has a line `PORT SIZE AUTH STATUS SHA1` for each request with a push, SIZE
+being its length or `chunked`, SHA1 that of its body.
 """
 import argparse
 import base64
+import hashlib
 import os
 import re
+import socket
+import struct
 import time
 import ssl
 import subprocess
@@ -45,16 +62,26 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):  # silence the default access log
         pass
 
+    def setup(self):
+        super().setup()
+        if ARGS.reset:
+            # the end of the connection is a reset, and not the end TLS has
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        log(f"from port {self.client_address[1]}", ".connections")
+
     def _body(self):
         if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
-            data = b""
+            # (joined once at the end: a pack comes in very many small chunks, and adding each one to the bytes before it
+            # copies them all every time, which took most of the time of a large push)
+            pieces = []
             while True:
                 size = int(self.rfile.readline().strip().split(b";")[0], 16)
                 if size == 0:
                     while self.rfile.readline().strip():
                         pass
-                    return data
-                data += self.rfile.read(size)
+                    self.chunks = len(pieces)
+                    return b"".join(pieces)
+                pieces.append(self.rfile.read(size))
                 self.rfile.read(2)
         length = int(self.headers.get("Content-Length") or 0)
         data = self.rfile.read(length) if length else b""
@@ -74,10 +101,55 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return user == ARGS.user and password == ARGS.password
 
+    def handle(self):
+        if ARGS.reset != "connection":
+            super().handle()
+
+    def _push(self, status, body=None):
+        """Writes a request with a push down."""
+        chunked = self.headers.get("Transfer-Encoding", "").lower() == "chunked"
+        size = "chunked" if chunked else self.headers.get("Content-Length", "none")
+        digest = "unread" if body is None else hashlib.sha1(body).hexdigest()
+        log(f"{self.client_address[1]} {size} {self._signed()} {status} {digest}", ".pushes")
+
+    def _signed(self):
+        return "auth" if self.headers.get("Authorization") else "anon"
+
+    def _refuse(self, status):
+        self._push(status)
+        self.send_response(status)
+        if status == 401:
+            self.send_header("WWW-Authenticate", 'Basic realm="sgd test"')
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
     def _handle(self):
-        if ARGS.close_silently:
+        self.begun, self.chunks = time.monotonic(), 0
+        self.connection.settimeout(None)
+        log(f"{self.client_address[1]} {self.command}", ".served")
+        if ARGS.close_silently or ARGS.reset:
             self.close_connection = True
+        if ARGS.reset == "request":
+            return
+        if ARGS.reset == "answer":
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         parts = urlsplit(self.path)
+        push = self.command == "POST" and parts.path.endswith("/git-receive-pack")
+        chunked = self.headers.get("Transfer-Encoding", "").lower() == "chunked"
+        if push and ARGS.refuse_unread and not (ARGS.refuse_unread == 401 and self._authorized()):
+            return self._refuse(ARGS.refuse_unread)
+        if push and ARGS.refuse_in_pack and chunked:
+            self.rfile.read(100_000)
+            return self._refuse(ARGS.refuse_in_pack)
+        if push and ARGS.answer_first and chunked:
+            self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nConnection: close\r\n"
+                             b"Content-Type: application/x-git-receive-pack-result\r\n"
+                             b"Transfer-Encoding: chunked\r\n\r\n")
         if ARGS.redirect_from and parts.path.startswith(ARGS.redirect_from):
             target = ARGS.redirect_to + parts.path[len(ARGS.redirect_from):] + ("?" + parts.query if parts.query else "")
             if ARGS.redirect_host:
@@ -87,7 +159,9 @@ class Handler(BaseHTTPRequestHandler):
                     name = "localhost" if origin == "self-localhost" else "127.0.0.1"
                     origin = f"{'https' if ARGS.tls_cert else 'http'}://{name}:{self.server.server_address[1]}"
                 target = origin + target
-            self._body()
+            body = self._body()
+            if push:
+                self._push(301, body)
             self.send_response(301)
             self.send_header("Location", target)
             self.send_header("Content-Length", "0")
@@ -107,15 +181,26 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "POST" and parts.path.endswith("/git-upload-pack"):
             # what the client says it has, one request a line
             log(" ".join(have.decode() for have in re.findall(rb"have ([0-9a-f]{40,64})\n", body)), ".haves")
+        if push and ARGS.slow_push:
+            time.sleep(ARGS.slow_push)
         if ARGS.hang_post and self.command == "POST":
             time.sleep(3600)
         authed = "auth" if self.headers.get("Authorization") else "anon"
-        if not self._authorized():
+        if not self._authorized() and not (ARGS.open_list and self.command == "GET"):
+            log(f"{self.command} {self.path} 401 {authed}")
+            if push:
+                self._push(401, body)
             self.send_response(401)
             self.send_header("WWW-Authenticate", 'Basic realm="sgd test"')
             self.send_header("Content-Length", "0")
             self.end_headers()
-            log(f"{self.command} {self.path} 401 {authed}")
+            return
+        if ARGS.push_status and parts.path.endswith("/git-receive-pack"):
+            if push:
+                self._push(ARGS.push_status, body)
+            self.send_response(ARGS.push_status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
             return
         env = {
             "PATH": os.environ.get("PATH", ""),
@@ -139,9 +224,19 @@ class Handler(BaseHTTPRequestHandler):
             env["HTTP_CONTENT_ENCODING"] = self.headers["Content-Encoding"]
         if self.headers.get("Git-Protocol"):
             env["HTTP_GIT_PROTOCOL"] = self.headers["Git-Protocol"]
+        # (the harness's own global settings, as the other servers have them)
+        if os.environ.get("GIT_CONFIG_GLOBAL"):
+            env["GIT_CONFIG_GLOBAL"] = os.environ["GIT_CONFIG_GLOBAL"]
         if not env["REMOTE_USER"]:
             del env["REMOTE_USER"]
+        asked = time.monotonic()
         result = subprocess.run([ARGS.git, "http-backend"], input=body, env=env, capture_output=True)
+        if self.command == "POST":
+            log(f"{parts.path} body={len(body)} chunks={self.chunks} received in {asked - self.begun:.3f} s, "
+                f"answered by Git in {time.monotonic() - asked:.3f} s", ".uploads")
+        if ARGS.drop_push and parts.path.endswith("/git-receive-pack"):
+            self.close_connection = True
+            return
         out = result.stdout
         for sep in (b"\r\n\r\n", b"\n\n"):
             if sep in out:
@@ -160,14 +255,35 @@ class Handler(BaseHTTPRequestHandler):
         for before, after in REWRITES:
             # same length, so no length field of the Git protocol changes (R3: text from a server that is not UTF-8)
             payload = payload.replace(before, after)
+        # (before the answer: a client that has it may read the log at once)
+        log(f"{self.command} {parts.path} {status} {authed}")
+        if push:
+            self._push(status, body)
+            if ARGS.answer_first and chunked:
+                self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(payload), payload))
+                self.close_connection = True
+                return
         self.send_response(status)
         for name, value in headers:
             self.send_header(name, value)
         self.send_header("Content-Length", str(len(payload)))
+        if ARGS.say_close:
+            self.send_header("Connection", "close")
+        if ARGS.http_1_0:
+            self.send_header("Connection", "keep-alive")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(payload)
-        log(f"{self.command} {parts.path} {status} {authed}")
+        if ARGS.http_1_0:
+            self.close_connection = False
+        if ARGS.stray and self.command == "GET":
+            time.sleep(0.05)
+            self.wfile.write(b"stray")
+        if ARGS.idle_ms is not None and self.command == "GET":
+            if ARGS.idle_ms == 0:
+                self.close_connection = True
+            else:
+                self.connection.settimeout(ARGS.idle_ms / 1000)
 
     do_GET = do_POST = do_HEAD = _handle
 
@@ -195,6 +311,15 @@ def main():
     p.add_argument("--log")
     p.add_argument("--close-silently", action="store_true")
     p.add_argument("--hang-post", action="store_true")
+    p.add_argument("--idle-ms", type=int)
+    p.add_argument("--push-status", type=int, help="the answer to every request that carries a push")
+    for name in ("--say-close", "--http-1-0", "--stray", "--drop-push", "--open-list"):
+        p.add_argument(name, action="store_true")
+    p.add_argument("--reset", choices=["connection", "request", "answer"])
+    p.add_argument("--refuse-unread", type=int)
+    p.add_argument("--refuse-in-pack", type=int)
+    p.add_argument("--slow-push", type=float)
+    p.add_argument("--answer-first", action="store_true")
     p.add_argument("--redirect-from")
     p.add_argument("--redirect-to")
     p.add_argument("--redirect-host", help="absolute origin for the Location header, e.g. http://127.0.0.1:1234")
@@ -206,6 +331,8 @@ def main():
         before, after = bytes.fromhex(before), bytes.fromhex(after)
         assert len(before) == len(after), "--rewrite-hex needs the same length"
         REWRITES.append((before, after))
+    if ARGS.http_1_0:
+        Handler.protocol_version = "HTTP/1.0"
     watch_parent()
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True

@@ -11,12 +11,13 @@
 //! - "Show" selects the commits through `HistoryWorkflow::show_commits`, `WorkspaceController::set_view` (or `enter`
 //!   when History is showing) and `select_pending`, in the order C#'s `ShowCommits` does them.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::{App, AppContext as _, Context, Entity, SharedString, Subscription, Task, WeakEntity};
 use sgd_core::{
-    Cancel, CherryPickOptions, CherryPickResult, CherryPickStop, ConflictSide, GitError, Progress, StashPushResult,
-    WriteKind,
+    Cancel, CherryPickOptions, CherryPickResult, CherryPickState, CherryPickStop, ConflictSide, Git, GitError,
+    Progress, RepositoryLocation, StashPushResult, WriteKind,
 };
 
 use super::{
@@ -37,6 +38,43 @@ enum Outcome {
     },
     /// Git refused before applying anything: changes would be overwritten.
     Refused(String),
+}
+
+/// What a question is about: the cherry-pick as it was read and the staged files it named.
+type Asked = (CherryPickState, Vec<String>);
+
+/// How many of the staged files a question names; the rest are counted.
+const NAMED: usize = 5;
+
+/// What is said above the files whose staged changes Skip or Abort throws away.
+const STAGED_LOST: &str = "The staged changes of these files are removed too. They can't be brought back by the app.";
+
+/// The files a question names, one a line.
+fn lost_files(files: &[String]) -> String {
+    let mut lines: Vec<String> = files.iter().take(NAMED).cloned().collect();
+    if files.len() > NAMED {
+        lines.push(format!("and {} more", group(files.len() - NAMED)));
+    }
+    lines.join("\n")
+}
+
+/// Whether the write was refused because more has been staged than the question named: it is asked again then.
+fn lost_more(git: &Git, location: &RepositoryLocation, seen: &CherryPickState, named: &[String]) -> bool {
+    staged_lost(git, location).is_ok_and(|now| {
+        now.is_some_and(|(now, files)| same_pick(&now, seen) && files.iter().any(|file| !named.contains(file)))
+    })
+}
+
+/// The cherry-pick as it is now and the staged files that Skip or Abort would throw away with it.
+fn staged_lost(git: &Git, location: &RepositoryLocation) -> anyhow::Result<Option<(CherryPickState, Vec<String>)>> {
+    let Some(state) = git.read_cherry_pick_state(location)? else { return Ok(None) };
+    let files = git.staged_lost_with_pick(location, &state)?;
+    Ok(Some((state, files)))
+}
+
+/// Whether the two differ at most in what is staged and in conflict: the same cherry-pick at the same commit.
+fn same_pick(a: &CherryPickState, b: &CherryPickState) -> bool {
+    CherryPickState { work: None, ..a.clone() } == CherryPickState { work: None, ..b.clone() }
 }
 
 /// C#: `CherryPickActions`.
@@ -452,11 +490,90 @@ impl CherryPickActions {
     // ------------------------------------------------------------------ continue, skip, abort
 
     pub fn step(&mut self, skip: bool, cx: &mut Context<Self>) -> Task<()> {
+        if skip {
+            return self.skip(cx);
+        }
+        let Some(session) = self.workspace.read(cx).session().cloned() else { return Task::ready(()) };
+        let banner = self.banner.read(cx);
+        let Some(seen) = banner.state().cloned().filter(|_| banner.is_visible()) else { return Task::ready(()) };
+        self.go_on(session, seen, None, cx)
+    }
+
+    /// Skip asks only when staged changes would go with the commit: what they are is read first.
+    fn skip(&mut self, cx: &mut Context<Self>) -> Task<()> {
         let Some(session) = self.workspace.read(cx).session().cloned() else { return Task::ready(()) };
         let banner = self.banner.read(cx);
         // What was on the screen at the click: a cherry-pick that stands elsewhere now is left alone.
         let Some(seen) = banner.state().cloned().filter(|_| banner.is_visible()) else { return Task::ready(()) };
-        let target = banner.target();
+        let (git, location) = (session.git.clone(), session.location.clone());
+        let read = OperationTracker::run(
+            &self.operations,
+            "Reading what is staged…",
+            OperationOptions::READ,
+            None,
+            cx,
+            move |_| async move { staged_lost(&git, &location) },
+        );
+        cx.spawn(async move |this, cx| {
+            let Some(loaded) = read.await else { return };
+            // Another cherry-pick than the one on the screen is not asked about: the step refuses it.
+            let (seen, files) = match loaded {
+                Some((now, files)) if !files.is_empty() && same_pick(&now, &seen) => (now, files),
+                _ => (seen, Vec::new()),
+            };
+            let shown = (!files.is_empty()).then(|| {
+                this.update(cx, |this, cx| {
+                    let files = Some(SharedString::from(lost_files(&files)));
+                    this.dialogs.update(cx, |dialogs, cx| {
+                        dialogs.confirm("Skip this commit?", STAGED_LOST, files, "Skip commit", true, cx)
+                    })
+                })
+            });
+            match shown {
+                Some(Ok(shown)) => {
+                    if !shown.await {
+                        return;
+                    }
+                }
+                Some(Err(_)) => return,
+                None => {}
+            }
+            let run = this
+                .update(cx, |this, cx| {
+                    let current = this.current_checkout(&session, cx)?;
+                    Some(this.go_on(current, seen, Some(files), cx))
+                })
+                .ok()
+                .flatten();
+            if let Some(run) = run {
+                run.await;
+            }
+        })
+    }
+
+    /// After a dialog: the session of the same checkout with nothing writing; says why not.
+    fn current_checkout(&self, before: &WorkspaceSession, cx: &mut Context<Self>) -> Option<Rc<WorkspaceSession>> {
+        let current = self.workspace.read(cx).session().cloned();
+        let same = current
+            .as_ref()
+            .is_some_and(|current| PathKeys::same(Some(&current.checkout_path()), Some(&before.checkout_path())));
+        let current = current.filter(|_| same && !self.operations.read(cx).is_writing());
+        if current.is_none() {
+            self.show_notice(CHECKOUT_CHANGED.to_string(), Vec::new(), cx);
+        }
+        current
+    }
+
+    /// Continue, or with `lost` (the files the question named, if it was asked) Skip.
+    fn go_on(
+        &mut self,
+        session: Rc<WorkspaceSession>,
+        seen: CherryPickState,
+        lost: Option<Vec<String>>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let skip = lost.is_some();
+        let target = self.banner.read(cx).target();
         let no_commit = seen.no_commit;
         let text = if skip { "Skipping the commit…" } else { "Continuing the cherry-pick…" };
         let (git, location) = (session.git.clone(), session.location.clone());
@@ -471,48 +588,98 @@ impl CherryPickActions {
                 let progress =
                     GitOperationProgress::new(&*clock, handle.clone(), text.trim_end_matches('…'), true, false, None);
                 let report = |value: Progress| progress.report(value);
-                if skip {
-                    git.skip_cherry_pick_as_seen(&location, &seen, Some(&report), handle.cancel())
-                } else {
-                    git.continue_cherry_pick_as_seen(&location, &seen, Some(&report), handle.cancel())
+                let Some(named) = lost else {
+                    return git
+                        .continue_cherry_pick_as_seen(&location, &seen, Some(&report), handle.cancel())
+                        .map(Some);
+                };
+                match git.skip_cherry_pick_as_seen(&location, &seen, Some(&report), handle.cancel()) {
+                    Err(_) if lost_more(&git, &location, &seen, &named) => Ok(None),
+                    result => result.map(Some),
                 }
             },
         );
         cx.spawn(async move |this, cx| {
             let result = run.await;
-            this.update(cx, |this, cx| {
-                this.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx));
-                if let Some(result) = result {
-                    this.report(&result, &target, no_commit, None, cx);
-                }
-            })
-            .ok();
+            let again = this
+                .update(cx, |this, cx| {
+                    this.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx));
+                    match result {
+                        Some(Some(result)) => this.report(&result, &target, no_commit, None, cx),
+                        // More is staged than the question named: it is asked again, with the list as it is now.
+                        Some(None) if skip => return Some(this.skip(cx)),
+                        _ => {}
+                    }
+                    None
+                })
+                .ok()
+                .flatten();
+            if let Some(again) = again {
+                again.await;
+            }
         })
     }
 
     pub fn abort(&mut self, cx: &mut Context<Self>) -> Task<()> {
         let Some(session) = self.workspace.read(cx).session().cloned() else { return Task::ready(()) };
         let banner = self.banner.read(cx);
-        // What the question is about: a cherry-pick begun while it stayed open is not thrown away.
-        let Some(seen) = banner.state().cloned().filter(|_| banner.is_visible()) else { return Task::ready(()) };
+        if banner.state().is_none() || !banner.is_visible() {
+            return Task::ready(());
+        }
         let message = banner.abort_message();
         let confirm =
             cx.new(|_| ConfirmationDialog::new("Abort the cherry-pick?", message, None, "Abort cherry-pick", true));
+        // What the question is about is read as it opens, not what the banner read earlier: the abort is of that or of
+        // nothing. The action waits for it.
+        let seen: Rc<RefCell<Option<Asked>>> = Rc::default();
+        let (read, gone) = (seen.clone(), self.banner.clone());
+        confirm.update(cx, |dialog, cx| {
+            dialog.waiting = true;
+            let (git, location) = (session.git.clone(), session.location.clone());
+            let _handled = dialog.load_behind(
+                "",
+                move |_| async move {
+                    let Some(state) = git.read_cherry_pick_for_show(&location)? else { return Ok(None) };
+                    // (a state that cannot be read has nothing to compare with: its abort asks as it always did)
+                    let lost = match state.unread {
+                        Some(_) => Vec::new(),
+                        None => git.staged_lost_with_pick(&location, &state)?,
+                    };
+                    Ok(Some((state, lost)))
+                },
+                move |dialog, loaded, cx| {
+                    match loaded {
+                        Some((state, lost)) => {
+                            let message = gone.read(cx).abort_message_for(Some(&state));
+                            dialog.message = if lost.is_empty() {
+                                message.into()
+                            } else {
+                                dialog.target = Some(lost_files(&lost).into());
+                                format!("{message} {STAGED_LOST}").into()
+                            };
+                            dialog.waiting = false;
+                            *read.borrow_mut() = Some((state, lost));
+                        }
+                        None => dialog.message = "No cherry-pick is in progress any more.".into(),
+                    }
+                    cx.notify();
+                },
+                |dialog, error, cx| {
+                    dialog.message = OperationError::from_error(&error, None).summary.into();
+                    cx.notify();
+                },
+                cx,
+            );
+        });
         let shown = self.dialogs.update(cx, |dialogs, cx| dialogs.show(confirm, cx));
         cx.spawn(async move |this, cx| {
             if !shown.await {
                 return;
             }
+            let Some((seen, named)) = seen.borrow_mut().take() else { return };
             let run = this
                 .update(cx, |this, cx| {
-                    let current = this.workspace.read(cx).session().cloned();
-                    let same = current.as_ref().is_some_and(|current| {
-                        PathKeys::same(Some(&current.checkout_path()), Some(&session.checkout_path()))
-                    });
-                    let Some(current) = current.filter(|_| same && !this.operations.read(cx).is_writing()) else {
-                        this.show_notice(CHECKOUT_CHANGED.to_string(), Vec::new(), cx);
-                        return None;
-                    };
+                    let current = this.current_checkout(&session, cx)?;
                     let notice =
                         format!("Cherry-pick aborted · {} is back where it was", this.banner.read(cx).target());
                     let (git, location) = (current.git.clone(), current.location.clone());
@@ -520,24 +687,38 @@ impl CherryPickActions {
                         &this.operations,
                         "Aborting the cherry-pick…",
                         OperationOptions::UNCANCELLABLE_WRITE,
-                        Some(SharedString::from(notice)),
+                        None,
                         cx,
                         move |handle| async move {
-                            git.abort_cherry_pick_as_seen(&location, &seen, None, handle.cancel())
+                            match git.abort_cherry_pick_as_seen(&location, &seen, None, handle.cancel()) {
+                                Err(_) if lost_more(&git, &location, &seen, &named) => Ok(None),
+                                result => result.map(|notes| Some((notes, notice))),
+                            }
                         },
                     ))
                 })
                 .ok()
                 .flatten();
             if let Some(run) = run {
-                let notes = run.await.unwrap_or_default();
-                this.update(cx, |this, cx| {
-                    this.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx));
-                    if !notes.is_empty() {
-                        this.show_notice(noted("Cherry-pick aborted", &notes), Vec::new(), cx);
-                    }
-                })
-                .ok();
+                let done = run.await;
+                let again = this
+                    .update(cx, |this, cx| {
+                        this.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx));
+                        match done {
+                            Some(Some((notes, notice))) => {
+                                let text = if notes.is_empty() { notice } else { noted("Cherry-pick aborted", &notes) };
+                                this.show_notice(text, Vec::new(), cx);
+                            }
+                            Some(None) => return Some(this.abort(cx)),
+                            None => {}
+                        }
+                        None
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(again) = again {
+                    again.await;
+                }
             }
         })
     }

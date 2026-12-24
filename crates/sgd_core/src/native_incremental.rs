@@ -158,8 +158,8 @@ fn root_of(path: &str, fold: bool) -> Option<String> {
 /// can change its rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Inputs {
-    /// The index file's size, modification time and last 32 bytes (its checksum, whatever the object format).
-    pub index: Option<(u64, std::time::SystemTime, Vec<u8>)>,
+    /// None without an index file.
+    pub index: Option<crate::index::IndexStamp>,
     pub tip: Option<git2::Oid>,
     pub branch: Option<String>,
     pub operation: Option<String>,
@@ -169,18 +169,6 @@ pub(crate) struct Inputs {
     /// The attribute files outside the checkout, `config.worktree` and the `info/sparse-checkout` files.
     pub files: u64,
     pub leave_content: bool,
-}
-
-/// The index file's identity for `Inputs::index`.
-pub(crate) fn index_identity(path: &Path) -> Option<(u64, std::time::SystemTime, Vec<u8>)> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    let length = metadata.len();
-    let mut tail = vec![0u8; length.min(32) as usize];
-    file.seek(SeekFrom::Start(length - tail.len() as u64)).ok()?;
-    file.read_exact(&mut tail).ok()?;
-    Some((length, metadata.modified().ok()?, tail))
 }
 
 /// A digest of every configuration entry, with its level.

@@ -1,0 +1,264 @@
+//! Whether the `pre-push` hook uploads the content of the Git LFS pointers a push sends.
+//!
+//! A push that works with Git has to work here, so a hook that calls git-lfs runs as Git runs it and its exit code
+//! decides. Only where nobody would upload the content does the push refuse: there is no hook, Git ignores it (it is not
+//! executable), or neither it nor what it starts names git-lfs. This is a guess from the text of the hook. It goes when
+//! the engine uploads the content itself and asks the server.
+
+use crate::Git;
+use crate::native_write::hooks::{HookSet, configured_folder};
+use git2::Repository;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+/// Why nothing uploads the content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Missing {
+    NoHook,
+    NotExecutable,
+    /// The hook does not call git-lfs, as far as can be seen.
+    OtherHook,
+    /// The hook lets a push through where git-lfs is not installed, and it is not.
+    NoProgram,
+}
+
+/// How much of a file is looked at.
+const READ_LIMIT: u64 = 256 * 1024;
+
+/// Files that tell a hook manager what to run: the word that names the manager in the hook, and its files in the
+/// checkout's root.
+const MANAGERS: [(&str, &[&str]); 3] = [
+    (
+        "husky",
+        &[
+            ".husky/pre-push",
+            "package.json",
+            ".huskyrc",
+            ".huskyrc.json",
+            ".huskyrc.js",
+            ".huskyrc.yml",
+            ".huskyrc.yaml",
+        ],
+    ),
+    (
+        "lefthook",
+        &[
+            "lefthook.yml",
+            "lefthook.yaml",
+            "lefthook.toml",
+            "lefthook.json",
+            ".lefthook.yml",
+            ".lefthook.yaml",
+            ".lefthook.toml",
+            ".lefthook.json",
+            "lefthook-local.yml",
+            "lefthook-local.yaml",
+        ],
+    ),
+    ("pre-commit", &[".pre-commit-config.yaml"]),
+];
+
+/// None: the `pre-push` hook Git would run (`core.hooksPath` included) calls git-lfs, itself or one level down.
+pub(crate) fn missing(git: &Git, repo: &Repository, hooks: &HookSet) -> Option<Missing> {
+    let Some(hook) = hooks.find("pre-push") else {
+        let folder = configured_folder(git, repo).ok().flatten().unwrap_or_else(|| repo.commondir().join("hooks"));
+        let ignored = cfg!(unix) && folder.join("pre-push").is_file();
+        return Some(if ignored { Missing::NotExecutable } else { Missing::NoHook });
+    };
+    let text = head(&hook);
+    if calls_lfs(&text) {
+        return (gives_up_quietly(&text) && !program_found(git)).then_some(Missing::NoProgram);
+    }
+    let found = started_by(&hook, &text, hooks.working_directory()).iter().any(|file| calls_lfs(&head(file)));
+    (!found).then_some(Missing::OtherHook)
+}
+
+/// The first part of a file; empty when it cannot be read (then it names nothing).
+fn head(file: &Path) -> Vec<u8> {
+    let mut text = Vec::new();
+    // (a pipe or a device is not opened: it could wait for ever)
+    if file.is_file()
+        && let Ok(file) = std::fs::File::open(file)
+    {
+        let _ = file.take(READ_LIMIT).read_to_end(&mut text);
+    }
+    text
+}
+
+/// The files a hook starts that can be told from its text.
+fn started_by(hook: &Path, text: &[u8], checkout: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if let Some(folder) = hook.parent() {
+        // a runner of all files of a folder, and the hook that pre-commit found and kept
+        if let Ok(entries) = std::fs::read_dir(folder.join("pre-push.d")) {
+            files.extend(entries.flatten().map(|entry| entry.path()));
+        }
+        files.push(folder.join("pre-push.legacy"));
+        // husky: `core.hooksPath` is `.husky/_`, whose files start the one of the same name above
+        if folder.file_name().is_some_and(|name| name == "_") {
+            files.extend(folder.parent().map(|above| above.join("pre-push")));
+        }
+        for name in paths_in(text) {
+            files.push(checkout.join(name));
+            files.push(folder.join(name));
+        }
+    }
+    for (manager, names) in MANAGERS {
+        if text.windows(manager.len()).any(|part| part == manager.as_bytes()) {
+            files.extend(names.iter().map(|name| checkout.join(name)));
+        }
+    }
+    files
+}
+
+/// The paths in a script: `scripts/push.sh`, and `push.sh` of `"$(dirname "$0")/push.sh"`.
+fn paths_in(text: &[u8]) -> Vec<&str> {
+    code_lines(text)
+        .flat_map(|line| line.split(|b| b.is_ascii_whitespace() || b"\"'`;|&(){}<>=".contains(b)))
+        .filter(|word| word.contains(&b'/'))
+        .filter_map(|word| std::str::from_utf8(word).ok())
+        .map(|word| word.trim_start_matches('/'))
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// The lines that are not a comment.
+fn code_lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    text.split(|b| *b == b'\n')
+        .map(<[u8]>::trim_ascii)
+        .filter(|line| !line.starts_with(b"#") && !line.starts_with(b"//"))
+}
+
+/// Whether a line names git-lfs other than to look for it or to print something.
+fn calls_lfs(text: &[u8]) -> bool {
+    code_lines(text).any(|line| commands(line).into_iter().any(|command| names_lfs(command) && !only_asks(command)))
+}
+
+/// The commands of a line: cut at `;`, `|`, `&`, braces and parentheses outside quotes, and at a comment.
+fn commands(line: &[u8]) -> Vec<&[u8]> {
+    let (mut found, mut start, mut quote, mut escaped) = (Vec::new(), 0, None, false);
+    for (at, &byte) in line.iter().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' && quote != Some(b'\'') {
+            escaped = true;
+        } else if let Some(open) = quote {
+            if byte == open {
+                quote = None;
+            }
+        } else if byte == b'"' || byte == b'\'' {
+            quote = Some(byte);
+        } else if byte == b'#' && at > 0 && line[at - 1].is_ascii_whitespace() {
+            found.push(&line[start..at]);
+            return found;
+        } else if byte == b'&'
+            && (matches!(at.checked_sub(1).map(|before| line[before]), Some(b'>' | b'<'))
+                || line.get(at + 1) == Some(&b'>'))
+        {
+            // a redirection: `>&2`, `&>file`
+        } else if b";|&(){}".contains(&byte) {
+            found.push(&line[start..at]);
+            start = at + 1;
+        }
+    }
+    found.push(&line[start..]);
+    found
+}
+
+/// `lfs` as a word of its own: `git lfs`, `git-lfs`, `"lfs"`, not `.lfsconfig` or `skip_lfs`.
+fn names_lfs(command: &[u8]) -> bool {
+    let word = |byte: Option<&u8>| byte.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    (0..command.len().saturating_sub(2)).any(|at| {
+        command[at..at + 3].eq_ignore_ascii_case(b"lfs")
+            && !word(at.checked_sub(1).and_then(|before| command.get(before)))
+            && !word(command.get(at + 3))
+    })
+}
+
+/// `command -v git-lfs`, `echo "... Git LFS ..."` and the like.
+fn only_asks(command: &[u8]) -> bool {
+    let mut words = command
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|word| !word.is_empty())
+        .skip_while(|word| [&b"if"[..], b"then", b"else", b"elif", b"do", b"while", b"until", b"!"].contains(word));
+    match words.next() {
+        Some(b"command") => words.next().is_some_and(|option| option.eq_ignore_ascii_case(b"-v")),
+        Some(first) => {
+            [&b"which"[..], b"type", b"hash", b"echo", b"printf", b"print", b"[", b"[[", b"test"].contains(&first)
+        }
+        None => false,
+    }
+}
+
+/// An old text of git-lfs's own hook: `command -v git-lfs ... || { ...; exit 0; }` lets the push through without the
+/// program.
+fn gives_up_quietly(text: &[u8]) -> bool {
+    code_lines(text).any(|line| {
+        line.starts_with(b"command -v git-lfs ")
+            && commands(line).into_iter().any(|command| command.trim_ascii() == b"exit 0")
+    })
+}
+
+fn program_found(git: &Git) -> bool {
+    let name = if cfg!(windows) { "git-lfs.exe" } else { "git-lfs" };
+    git.variable_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|folder| folder.is_absolute() && is_program(&folder.join(name)))
+    })
+}
+
+fn is_program(file: &Path) -> bool {
+    std::fs::metadata(file).is_ok_and(|found| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            found.is_file() && found.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        found.is_file()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_that_calls_git_lfs_is_told_from_one_that_only_names_it() {
+        for calls in [
+            "git lfs pre-push \"$@\"",
+            "  exec git-lfs pre-push \"$@\"",
+            "npm test && git lfs pre-push \"$@\" || exit 1",
+            "if command -v git-lfs >/dev/null; then git lfs pre-push \"$@\"; fi",
+            "command git lfs pre-push \"$@\"",
+            "\"/c/Program Files/Git LFS/git-lfs.exe\" pre-push \"$@\"",
+            "subprocess.call([\"git\", \"lfs\", \"pre-push\"])",
+            "      run: git lfs pre-push {1} {2}",
+            "\"pre-push\": \"npm test && git lfs pre-push\"",
+        ] {
+            assert!(calls_lfs(format!("#!/bin/sh\n{calls}\n").as_bytes()), "{calls}");
+        }
+        for not in [
+            "# git lfs pre-push \"$@\"",
+            "npm test # not git lfs pre-push",
+            "command -v git-lfs >/dev/null 2>&1 || { echo >&2 \"Git LFS (git-lfs) is missing; see git lfs\"; exit 2; }",
+            "if ! which git-lfs; then exit 1; fi",
+            "test -f .lfsconfig",
+            "cat .lfsconfig",
+            "skip_lfs: true",
+            "",
+        ] {
+            assert!(!calls_lfs(format!("#!/bin/sh\n{not}\n").as_bytes()), "{not}");
+        }
+    }
+
+    #[test]
+    fn the_paths_a_script_names_are_found() {
+        let text =
+            b"#!/bin/sh\n. \"$(dirname \"$0\")/_/husky.sh\"\nsh scripts/push.sh \"$@\"\n# other/file\n\"${0%/*}/h\"\n";
+        let found = paths_in(text);
+        for wanted in ["_/husky.sh", "scripts/push.sh", "h"] {
+            assert!(found.contains(&wanted), "{wanted}: {found:?}");
+        }
+        assert!(!found.contains(&"other/file"));
+    }
+}

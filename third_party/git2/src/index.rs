@@ -8,6 +8,7 @@ use libc::{c_char, c_int, c_uint, c_void, size_t};
 
 use crate::util::{self, path_to_repo_path, Binding};
 use crate::IntoCString;
+use crate::Buf;
 use crate::ObjectFormat;
 use crate::{panic, raw, Error, IndexAddOption, IndexTime, Oid, Repository, Tree};
 
@@ -638,6 +639,29 @@ impl Index {
     pub fn write(&mut self) -> Result<(), Error> {
         unsafe {
             try_call!(raw::git_index_write(self.raw));
+        }
+        Ok(())
+    }
+
+    /// What the index remembers of its trees: the content of its `TREE` extension, empty when there is none (added by
+    /// Simple Git Desktop).
+    pub fn tree_cache(&self) -> Result<Vec<u8>, Error> {
+        let buf = Buf::new();
+        unsafe {
+            try_call!(raw::git_index__tree_cache(buf.raw(), self.raw));
+        }
+        Ok(buf.to_vec())
+    }
+
+    /// Puts `content` in its place; an empty one makes the index forget its trees. It is not compared with the entries
+    /// (added by Simple Git Desktop).
+    pub fn set_tree_cache(&mut self, content: &[u8]) -> Result<(), Error> {
+        unsafe {
+            try_call!(raw::git_index__set_tree_cache(
+                self.raw,
+                content.as_ptr() as *const c_char,
+                content.len() as size_t
+            ));
         }
         Ok(())
     }

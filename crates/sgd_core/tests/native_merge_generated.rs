@@ -155,7 +155,7 @@ fn folders(tree: &Tree) -> BTreeSet<String> {
 fn random_node(rng: &mut Rng) -> Node {
     match rng.below(20) {
         0 => Node::Link(rng.pick(&["a.txt", "d/a.txt", "missing"]).to_string()),
-        1 => Node::Gitlink(format!("{:040x}", rng.next() as u128 * 0x1_0000_0001)),
+        1 => Node::Gitlink(format!("{:01$x}", rng.next() as u128 * 0x1_0000_0001, common::id_digits())),
         2 => Node::Blob { bytes: vec![0, 1, 2, rng.below(250) as u8, 0, 7, 9], exec: false },
         _ => {
             let lines = 4 + rng.below(9);
@@ -263,7 +263,10 @@ fn mutate(rng: &mut Rng, tree: &mut Tree, log: &mut Vec<String>) {
                     log.push(format!("retarget {key}"));
                 }
                 Some(Node::Gitlink(_)) => {
-                    tree.insert(key.clone(), Node::Gitlink(format!("{:040x}", rng.next() as u128 * 0x3_0000_0001)));
+                    tree.insert(
+                        key.clone(),
+                        Node::Gitlink(format!("{:01$x}", rng.next() as u128 * 0x3_0000_0001, common::id_digits())),
+                    );
                     log.push(format!("move submodule {key}"));
                 }
                 None => {}
@@ -631,7 +634,12 @@ fn fast_import(dir: &Path, specs: &[Spec]) -> Vec<String> {
 
 enum Oracle {
     Clean(String),
-    Conflict { tree: String, stages: Vec<(u16, String, String, String)> },
+    /// `sides`: the names Git was given for the two sides.
+    Conflict {
+        tree: String,
+        stages: Vec<(u16, String, String, String)>,
+        sides: [String; 2],
+    },
     Failed(i32, String),
 }
 
@@ -681,7 +689,7 @@ fn run_oracle_with_base(dir: &Path, base: Option<&str>, ours: &str, theirs: &str
                 }
             }
             stages.sort_by(|a, b| (&a.3, a.0).cmp(&(&b.3, b.0)));
-            Oracle::Conflict { tree, stages }
+            Oracle::Conflict { tree, stages, sides: [ours.to_string(), theirs.to_string()] }
         }
         other => Oracle::Failed(other, String::from_utf8_lossy(&output.stderr).trim().to_string()),
     }
@@ -863,7 +871,7 @@ fn round(seed: u64, number: usize, verbose: bool, profile: &str) -> (Vec<String>
     }
     let oracle = run_oracle(&dir, &ours, &theirs);
     let repo = git2::Repository::open(&dir).unwrap();
-    let engine = compute(&repo, git2::Oid::from_str(&ours).unwrap(), git2::Oid::from_str(&theirs).unwrap());
+    let engine = compute(&repo, common::oid(&ours), common::oid(&theirs));
     let git_kind = match &oracle {
         Oracle::Clean(_) => "git merges cleanly",
         Oracle::Conflict { .. } => "git reports conflicts",
@@ -878,12 +886,7 @@ fn round(seed: u64, number: usize, verbose: bool, profile: &str) -> (Vec<String>
             keys.push(format!("{git_kind}, engine refuses: {}", refusal.reason));
             // the measurement: what would lifting this one rule give, by Git's own answer
             if std::env::var("SGD_GEN_EXPLORE").is_ok() && !matches!(oracle, Oracle::Failed(..)) {
-                let lifted = compute_without(
-                    &repo,
-                    git2::Oid::from_str(&ours).unwrap(),
-                    git2::Oid::from_str(&theirs).unwrap(),
-                    &[refusal.reason],
-                );
+                let lifted = compute_without(&repo, common::oid(&ours), common::oid(&theirs), &[refusal.reason]);
                 let key = match lifted {
                     Err(error) => format!("lifting fails: {error:#}"),
                     Ok(Err(still)) => format!("still refused by {}", still.reason),
@@ -919,12 +922,7 @@ fn round(seed: u64, number: usize, verbose: bool, profile: &str) -> (Vec<String>
         if parent.ok() {
             let parent = parent.stdout.trim().to_string();
             let oracle = run_oracle_with_base(&dir, Some(&parent), &ours, &theirs);
-            let engine = compute_with_base(
-                &repo,
-                git2::Oid::from_str(&parent).unwrap(),
-                git2::Oid::from_str(&ours).unwrap(),
-                git2::Oid::from_str(&theirs).unwrap(),
-            );
+            let engine = compute_with_base(&repo, common::oid(&parent), common::oid(&ours), common::oid(&theirs));
             let say = |what: String| {
                 format!("round {number} (seed {seed}) with the base given: {what}\n    {}", description.join("\n    "))
             };
@@ -1350,8 +1348,8 @@ fn judge(oracle: &Oracle, dir: &Path, repo: &git2::Repository, computed: Compute
             }
             Ok("both merge cleanly to the same tree")
         }
-        Oracle::Conflict { tree, stages } => {
-            let engine_stages = stage_lines(&computed);
+        Oracle::Conflict { tree, stages, sides } => {
+            let engine_stages = stage_lines(repo, &computed, sides);
             if computed.is_clean() {
                 return Err("git reports conflicts, the engine merges cleanly".to_string());
             }
@@ -1379,9 +1377,16 @@ fn judge(oracle: &Oracle, dir: &Path, repo: &git2::Repository, computed: Compute
     }
 }
 
-fn stage_lines(computed: &Computed) -> Vec<(u16, String, String, String)> {
+/// The conflict stages. `sides` are the names Git was given for the two sides: they are at the markers in a moved file that
+/// met another.
+fn stage_lines(
+    repo: &git2::Repository,
+    computed: &Computed,
+    sides: &[String; 2],
+) -> Vec<(u16, String, String, String)> {
     let mut lines: Vec<(u16, String, String, String)> = computed
-        .entries
+        .laid_out(repo, &sides[0], &sides[1])
+        .unwrap()
         .iter()
         .filter(|e| e.stage != 0)
         .map(|e| (e.stage, mode_text(e.mode), e.id.to_string(), String::from_utf8_lossy(&e.path).into_owned()))
@@ -1493,4 +1498,9 @@ fn compare_generated(profile: &str) {
     } else {
         assert!(totals.violations.is_empty(), "{} violations; seed {seed}", totals.violations.len());
     }
+}
+
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
 }

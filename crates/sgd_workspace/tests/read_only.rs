@@ -16,7 +16,8 @@ use gpui::{Entity, TestAppContext};
 use sgd_core::{Git, NOT_YET_WITH_SHA256, READ_ONLY_REFTABLE};
 use sgd_workspace::commands::{
     CommandRegistry, changes_commands as changes, cherry_pick_commands as pick, history_commands as history,
-    repository_commands as repository, stash_commands as stash, submodule_commands as submodule,
+    merge_commands as merge, repository_commands as repository, stash_commands as stash,
+    submodule_commands as submodule,
 };
 use sgd_workspace::dialogs::DialogModel;
 use sgd_workspace::dialogs::form::edit;
@@ -53,6 +54,7 @@ const WRITES: &[&str] = &[
     pick::USE_OURS,
     pick::USE_THEIRS,
     pick::MARK_RESOLVED,
+    merge::ABORT,
     stash::STASH,
     stash::APPLY,
     stash::APPLY_AND_DELETE,
@@ -82,7 +84,9 @@ const WRITES: &[&str] = &[
     submodule::REMOVE,
 ];
 
-/// The writes that are offered with SHA-256 names too: staging and unstaging files and lines, and committing.
+/// The writes that are offered with SHA-256 names too: staging and unstaging files and lines, committing, undoing and
+/// squashing commits, creating, switching and deleting branches, making, applying and deleting stashes, taking a side of a
+/// conflict, merging, cherry-picking, and fetching, pulling and pushing.
 const PROVEN: &[&str] = &[
     changes::STAGE_ALL,
     changes::UNSTAGE_ALL,
@@ -97,8 +101,31 @@ const PROVEN: &[&str] = &[
     changes::STAGE_HUNK,
     changes::UNSTAGE_HUNK,
     changes::COMMIT,
+    changes::UNDO_LAST_COMMIT,
+    history::UNDO_COMMIT,
+    history::SQUASH_COMMITS,
     pick::MARK_RESOLVED,
     submodule::STAGE_POINTER,
+    repository::SYNC_PRIMARY,
+    repository::FETCH,
+    repository::PULL,
+    repository::PUSH,
+    repository::REWRITE_REMOTE,
+    repository::SWITCH_BRANCH,
+    repository::NEW_BRANCH,
+    repository::DELETE_BRANCH,
+    stash::STASH,
+    stash::APPLY,
+    stash::APPLY_AND_DELETE,
+    stash::DELETE,
+    pick::USE_OURS,
+    pick::USE_THEIRS,
+    repository::MERGE_BRANCH,
+    pick::START,
+    pick::CONTINUE,
+    pick::SKIP,
+    pick::ABORT,
+    merge::ABORT,
 ];
 
 struct NoPicker;
@@ -517,7 +544,8 @@ fn every_other_write_is_disabled_with_the_reason(cx: &mut TestAppContext, other:
     }
     for id in WRITES {
         let elsewhere = [
-            // a stopped cherry-pick has its own test
+            // a stopped cherry-pick and a stopped merge have their own test
+            merge::ABORT,
             pick::CONTINUE,
             pick::SKIP,
             pick::ABORT,
@@ -540,21 +568,31 @@ fn every_other_write_is_disabled_with_the_reason(cx: &mut TestAppContext, other:
     let sha1: BTreeSet<&str> = sides[0].1.values().flatten().copied().collect();
     assert!(sha1.contains(repository::DELETE_BRANCH) && sha1.contains(repository::MOVE_WORKTREE), "{sha1:?}");
     let offered: Vec<_> = sides[1].1.iter().filter(|(_, can)| !can.is_empty()).collect();
-    // a branch that is checked out in another worktree is opened there: no write
-    assert_eq!(offered, [(&"branch side".to_string(), &BTreeSet::from([repository::SWITCH_BRANCH]))]);
+    // what is proven of what SHA-1 has there; a branch that is checked out in another worktree is opened there: no write
+    let proven = |(row, can): (&String, &BTreeSet<&'static str>)| {
+        let kept: BTreeSet<&str> = can
+            .iter()
+            .copied()
+            .filter(|id| other.1.contains(id) || (row == "branch side" && *id == repository::SWITCH_BRANCH))
+            .collect();
+        (!kept.is_empty()).then(|| (row.clone(), kept))
+    };
+    let expected: Vec<_> = sides[0].1.iter().filter_map(proven).collect();
+    assert!(expected.iter().any(|(row, _)| row == "branch side"), "{expected:?}");
+    assert_eq!(offered.into_iter().map(|(row, can)| (row.clone(), can.clone())).collect::<Vec<_>>(), expected);
 }
 
 #[gpui::test]
-fn a_stopped_cherry_pick_and_a_branch_behind_offer_the_same_or_nothing_with_sha256(cx: &mut TestAppContext) {
-    a_stopped_cherry_pick_and_a_branch_behind_offer_the_same_or_nothing(cx, SHA256);
+fn a_stopped_operation_and_a_branch_behind_offer_the_same_or_nothing_with_sha256(cx: &mut TestAppContext) {
+    a_stopped_operation_and_a_branch_behind_offer_the_same_or_nothing(cx, SHA256);
 }
 
 #[gpui::test]
-fn a_stopped_cherry_pick_and_a_branch_behind_offer_nothing_with_a_reftable(cx: &mut TestAppContext) {
-    a_stopped_cherry_pick_and_a_branch_behind_offer_the_same_or_nothing(cx, REFTABLE);
+fn a_stopped_operation_and_a_branch_behind_offer_nothing_with_a_reftable(cx: &mut TestAppContext) {
+    a_stopped_operation_and_a_branch_behind_offer_the_same_or_nothing(cx, REFTABLE);
 }
 
-fn a_stopped_cherry_pick_and_a_branch_behind_offer_the_same_or_nothing(cx: &mut TestAppContext, other: Format) {
+fn a_stopped_operation_and_a_branch_behind_offer_the_same_or_nothing(cx: &mut TestAppContext, other: Format) {
     let mut sides = Vec::new();
     for format in ["sha1", other.0] {
         let sandbox = Sandbox::new("read_only_stopped");
@@ -591,10 +629,15 @@ fn a_stopped_cherry_pick_and_a_branch_behind_offer_the_same_or_nothing(cx: &mut 
         app.harness.refresh(cx);
         app.settle(cx);
         states.push(app.states(cx));
+        run(&path, &["cherry-pick", "--abort"]);
+        run(&path, &["-c", "alias.stop=!git merge picked || true", "stop"]);
+        app.harness.refresh(cx);
+        app.select_conflict(cx);
+        states.push(app.states(cx));
         sides.push(states);
     }
     let (mut wrong, mut offered) = (Vec::new(), BTreeSet::new());
-    for (index, name) in ["behind", "different", "conflict", "resolved"].iter().enumerate() {
+    for (index, name) in ["behind", "different", "conflict", "resolved", "a stopped merge"].iter().enumerate() {
         offered.extend(compare(name, other, &sides[0][index], &sides[1][index], &mut wrong));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -605,6 +648,7 @@ fn a_stopped_cherry_pick_and_a_branch_behind_offer_the_same_or_nothing(cx: &mut 
         pick::USE_OURS,
         pick::USE_THEIRS,
         pick::MARK_RESOLVED,
+        merge::ABORT,
         repository::PULL,
         repository::REWRITE_REMOTE,
     ] {
@@ -622,7 +666,7 @@ impl App {
     }
 }
 
-/// Stage a part of a file and take it back, stage all, unstage all, stage again and commit, by the commands: the same in both formats.
+/// Stage a part of a file and take it back, stage all, unstage all, stage again, commit, undo and commit again, by the commands: the same in both formats.
 #[gpui::test]
 fn files_are_staged_and_committed_in_a_sha256_repository(cx: &mut TestAppContext) {
     let mut sides = Vec::new();
@@ -657,18 +701,28 @@ fn files_are_staged_and_committed_in_a_sha256_repository(cx: &mut TestAppContext
         app.settle(cx);
         assert_eq!(status(&path), [], "{format}");
         assert_eq!(app.harness.message(cx), "");
-        // the commit just made: the button beside it and its command say that it can't be undone here
+        // the commit just made is undone from the button beside it, and made again
         let (enabled, reason) = app.states(cx)[changes::UNDO_LAST_COMMIT].clone();
-        assert_eq!(enabled, format == "sha1", "{reason}");
+        assert!(enabled, "{format}: {reason}");
         let shown = app.harness.composer.read_with(cx, |composer, cx| {
             assert!(composer.has_pending_commit());
             composer.undo_tooltip(cx)
         });
-        if enabled {
-            assert!(shown.starts_with("Undo “From the app”."), "{shown}");
-        } else {
-            assert_eq!((reason.as_str(), shown.as_str()), (NOT_YET_WITH_SHA256, NOT_YET_WITH_SHA256));
-        }
+        assert!(shown.starts_with("Undo “From the app”."), "{shown}");
+        assert!(app.execute(cx, changes::UNDO_LAST_COMMIT), "{format}: no undo");
+        assert!(pump(cx, |cx| app.harness.is_dialog_open(cx)), "{format}: it is asked first");
+        app.harness.accept(cx);
+        assert!(pump(cx, |cx| !app.harness.message(cx).is_empty()), "{format}: the message is back");
+        app.settle(cx);
+        assert_eq!(app.harness.message(cx), "From the app", "{format}");
+        assert_eq!(run(&path, &["log", "-1", "--format=%s"]).trim(), "Second", "{format}");
+        seen.push((app.harness.staged_paths(cx), app.harness.unstaged_paths(cx)));
+        assert_eq!(seen.last().unwrap().1.len(), 4, "{format}: {seen:?}");
+        assert!(app.execute(cx, changes::STAGE_ALL), "{format}: nothing to stage");
+        app.settle(cx);
+        assert!(app.execute(cx, changes::COMMIT), "{format}: no second commit");
+        app.settle(cx);
+        assert_eq!(status(&path), [], "{format}");
         run(&path, &["fsck", "--strict"]);
         assert_eq!(run(&path, &["log", "-1", "--format=%s"]).trim(), "From the app");
         assert_eq!(run(&path, &["rev-parse", "HEAD"]).trim().len(), if format == "sha1" { 40 } else { 64 });
@@ -705,7 +759,7 @@ fn a_superproject_and_its_submodule_follow_their_own_formats(cx: &mut TestAppCon
 
         let app = App::opened(cx, &path);
         let blocked = |app: &App, cx: &mut TestAppContext| {
-            let (enabled, reason) = app.states(cx)[repository::NEW_BRANCH].clone();
+            let (enabled, reason) = app.states(cx)[repository::NEW_WORKTREE].clone();
             assert_eq!(enabled, reason != NOT_YET_WITH_SHA256, "{reason}");
             !enabled
         };
@@ -718,9 +772,9 @@ fn a_superproject_and_its_submodule_follow_their_own_formats(cx: &mut TestAppCon
     }
 }
 
-/// Added to the list like any other; cloning one is refused in the dialog, and no folder is made.
+/// Added to the list like any other; the clone dialog makes a copy with SHA-256 names and opens it.
 #[gpui::test]
-fn a_sha256_repository_is_listed_and_a_clone_of_it_is_refused(cx: &mut TestAppContext) {
+fn a_sha256_repository_is_listed_and_cloned(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("read_only_clone");
     let source = sandbox.path(&["source"]);
     init(&source, "sha256", false);
@@ -740,9 +794,12 @@ fn a_sha256_repository_is_listed_and_a_clone_of_it_is_refused(cx: &mut TestAppCo
         edit(dialog, cx, |form| form.set_text(destination, text_of(&copy).as_str()));
     });
     app.harness.accept(cx);
-    assert!(pump(cx, |cx| dialog.read_with(cx, |d, _| d.dialog().has_error() && !d.dialog().is_busy())));
-    let error = dialog.read_with(cx, |d, _| d.dialog().error.clone().unwrap());
-    assert!(error.contains("The remote repository uses SHA-256 object names"), "{error}");
-    assert!(!copy.exists());
-    assert_eq!(std::fs::read_dir(&sandbox.root).unwrap().count(), 1, "something was left beside the source");
+    let is_listed = |cx: &mut TestAppContext| {
+        let recent = app.harness.settings.read_with(cx, |settings, _| settings.current().recent.clone());
+        recent.iter().any(|entry| Path::new(&entry.main_path) == copy)
+    };
+    assert!(pump(cx, is_listed), "{:?}", dialog.read_with(cx, |d, _| d.dialog().error.clone()));
+    assert_eq!(run(&copy, &["rev-parse", "--show-object-format"]).trim(), "sha256");
+    assert_eq!(run(&copy, &["rev-parse", "HEAD"]), run(&source, &["rev-parse", "HEAD"]));
+    assert_eq!(std::fs::read_dir(&sandbox.root).unwrap().count(), 2, "something was left beside the two");
 }

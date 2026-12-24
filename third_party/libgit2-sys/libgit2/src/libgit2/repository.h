@@ -157,7 +157,10 @@ struct git_repository {
 
 	unsigned use_env:1,
 	         is_bare:1,
-	         is_worktree:1;
+	         is_worktree:1,
+	         /* Simple Git Desktop: a condition asked for the working tree
+	          * before it was known (config_file.c) */
+	         config_wants_workdir:1;
 	git_oid_t oid_type;
 	git_refdb_t refdb_type;
 
@@ -281,5 +284,12 @@ void git_repository__free_extensions(void);
 int git_repository__set_objectformat(
 	git_repository *repo,
 	git_oid_t oid_type);
+
+/* Simple Git Desktop: the files that the configuration of `repo` is read from
+ * (none of its own where `repo` is NULL); an empty one is not there */
+#define GIT_REPOSITORY_CONFIG_FILES 5
+int git_repository__config_files(
+	git_str paths[GIT_REPOSITORY_CONFIG_FILES],
+	const git_repository *repo);
 
 #endif

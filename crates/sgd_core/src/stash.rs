@@ -88,7 +88,7 @@ impl Git {
         if common.join("info").join("grafts").is_file() {
             return Err(refuse("the repository has grafted commits".into()));
         }
-        if repo.references_glob("refs/replace/*").map_err(why)?.next().transpose().map_err(why)?.is_some() {
+        if crate::ref_store::replaces_an_object(repo) {
             return Err(refuse("the repository has replaced commits".into()));
         }
         // Git walks the log of an existing refs/stash only
@@ -125,11 +125,12 @@ impl Git {
         if self.standard_attribute_files().is_none()
             || crate::ref_store::has_tables(common)
             || common.join("info").join("grafts").is_file()
-            || replace.is_dir() && std::fs::read_dir(&replace).is_ok_and(|mut entries| entries.next().is_some())
-            || packed_has(|line| line.contains(" refs/replace/"))
         {
             return None;
         }
+        let has_replacements = replace.is_dir()
+            && std::fs::read_dir(&replace).is_ok_and(|mut entries| entries.next().is_some())
+            || packed_has(|line| line.contains(" refs/replace/"));
         if !log.is_file() {
             return Some(String::new());
         }
@@ -141,6 +142,9 @@ impl Git {
         let entries: Vec<&str> = text.split('\n').filter(|line| !line.is_empty()).collect();
         let lease = self.engine().open(self, location.command_directory(), location)?;
         let repo = lease.repository();
+        if has_replacements && crate::ref_store::replaces_an_object(repo) {
+            return None;
+        }
         let ids = Format::of(repo).ok()?;
         let mut output = String::new();
         for line in entries.iter().rev() {
@@ -242,7 +246,7 @@ impl Git {
                 // With conflicts Git does not restore the index ("Index was not unstashed").
                 return Ok(StashApplyResult { index_restored: !staged, conflicts, dropped: false });
             }
-            let dropped = drop && self.drop_if_current(&directory, stash)?;
+            let dropped = drop && self.drop_if_current(&directory, stash, cancel)?;
             Ok(StashApplyResult { index_restored: index_restored || !staged, conflicts: Vec::new(), dropped })
         })
     }
@@ -252,7 +256,7 @@ impl Git {
         ensure_object_id(&stash.id)?;
         self.in_write_lock(location, WriteKind::DropStash, cancel, None, || {
             let directory = require_worktree(location)?;
-            if !self.drop_if_current(&directory, stash)? {
+            if !self.drop_if_current(&directory, stash, cancel)? {
                 return Err(git_error(STASH_LIST_CHANGED, 1));
             }
             Ok(())
@@ -260,10 +264,10 @@ impl Git {
     }
 
     /// Check the exact snapshot used for verification. A separate earlier lookup can already be stale.
-    fn drop_if_current(&self, directory: &Path, stash: &StashEntry) -> Result<bool> {
+    fn drop_if_current(&self, directory: &Path, stash: &StashEntry, cancel: &Cancel) -> Result<bool> {
         if self.is_native() {
             let location = self.open(directory)?;
-            return crate::ref_store::stash_log::drop_entry(self, &location, stash.index, &stash.id);
+            return crate::ref_store::stash_log::drop_entry(self, &location, stash.index, &stash.id, cancel);
         }
         let Some(expected) = remaining_stashes(self.stash_id_list(directory)?, stash.index, &stash.id) else {
             return Ok(false);

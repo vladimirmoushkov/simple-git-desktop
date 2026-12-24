@@ -3,7 +3,8 @@
 use super::support::*;
 use sgd_core::Cancel;
 use sgd_core::native_write::index_txn::IndexTxn;
-use sgd_core::native_write::{CommitRequest, commit, lock_held, switch_branch};
+use sgd_core::native_write::lock_owner::set_volume_allows_recovery;
+use sgd_core::native_write::{CommitRequest, commit, lock_held, set_failpoint, switch_branch};
 use std::time::{Duration, Instant};
 
 fn staged(pair: &Pair) {
@@ -114,6 +115,90 @@ fn stale_work_copies_are_swept_and_fresh_ones_kept() {
     drop(IndexTxn::begin(&pair.native, "test").unwrap());
     assert!(!old.exists(), "a stale copy must be swept");
     assert!(fresh.exists(), "a fresh one may belong to a running write");
+}
+
+/// Run by the next test in a process of its own: a stage that ends at the named step without any clean-up. Without the
+/// variables it does nothing.
+#[test]
+fn child_stage_that_ends_halfway() {
+    let (Ok(repo), Ok(step)) = (std::env::var("SGD_TEST_CHILD_REPO"), std::env::var("SGD_TEST_CHILD_STEP")) else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(repo);
+    set_failpoint(Some(Box::new(move |name| {
+        if name == step {
+            std::process::exit(77);
+        }
+        None
+    })));
+    let git = native();
+    let changes = git.status(&location(&dir)).unwrap().changes;
+    let _ = git.stage(&location(&dir), &changes);
+}
+
+/// A process that ends in the middle of a stage: the index is the old one, whole; `index.lock` stays, as after a killed
+/// `git add`, and both programs name it; once it is removed both go on, and what else was left goes when it is safe.
+#[test]
+fn a_stage_that_ends_halfway_leaves_the_old_index_and_a_lock_that_is_named() {
+    for step in ["index:locked", "index:written", "index:install"] {
+        let sb = Sandbox::new("conc_ended");
+        let pair = Pair::new(&sb);
+        write(&pair.native, "one.txt", "one\n");
+        write(&pair.native, "two.txt", "two\n");
+        let before = index_bytes(&pair.native);
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["concurrency::child_stage_that_ends_halfway", "--exact", "--nocapture", "--test-threads=1"])
+            .env("SGD_TEST_CHILD_REPO", &pair.native)
+            .env("SGD_TEST_CHILD_STEP", step)
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(77), "{step}: {}", String::from_utf8_lossy(&child.stdout));
+        assert_eq!(index_bytes(&pair.native), before, "{step}");
+        let lock = git_dir(&pair.native).join("index.lock");
+        assert!(lock.exists(), "{step}");
+        let left = lock_files(&pair.native);
+        assert!(left.iter().all(|name| name == "index.lock" || name.starts_with("index.sgd-")), "{step}: {left:?}");
+        let copies = || lock_files(&pair.native).len();
+        // Git reads the repository, and neither program writes
+        git_ok(&pair.native, &["fsck", "--strict"]);
+        let out = git_try(&pair.native, &["add", "-A"]);
+        assert!(!out.ok() && out.text().contains("index.lock"), "{step}: {}", out.text());
+        let git = native();
+        let changes = git.status(&pair.location()).unwrap().changes;
+        assert_eq!(changes.len(), 2, "{step}: {changes:?}");
+        let error = git.stage(&pair.location(), &changes).expect_err("held").to_string();
+        for part in ["index.lock", "no other window of this app, terminal or editor", "remove that file"] {
+            assert!(error.contains(part), "{step}: {part} in {error}");
+        }
+        // the advice followed: both go on. (At the last step the private copy has become the lock.) The private copy is too new to go, then the volume does not allow the question
+        std::fs::remove_file(&lock).unwrap();
+        let left = copies();
+        assert_eq!(left, usize::from(step == "index:written"), "{step}");
+        drop(IndexTxn::begin(&pair.native, "test").unwrap());
+        assert_eq!(copies(), left, "{step}: a new one stays");
+        for name in lock_files(&pair.native) {
+            let file = std::fs::OpenOptions::new().write(true).open(git_dir(&pair.native).join(name)).unwrap();
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(120)).unwrap();
+        }
+        set_volume_allows_recovery(Some(false));
+        drop(IndexTxn::begin(&pair.native, "test").unwrap());
+        assert_eq!(copies(), left, "{step}: it cannot be told whether its process ended");
+        set_volume_allows_recovery(Some(true));
+        // one of a process that runs (this one) stays, and so does a file that only looks like it
+        let ours = git_dir(&pair.native).join(format!("index.sgd-{}-900", std::process::id()));
+        let other = git_dir(&pair.native).join("index.sgd-notes");
+        for path in [&ours, &other] {
+            std::fs::write(path, "x").unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(120)).unwrap();
+        }
+        git.stage(&pair.location(), &changes).unwrap();
+        set_volume_allows_recovery(None);
+        assert!(ours.exists() && other.exists(), "{step}");
+        assert_eq!(copies(), 2, "{step}: {:?}", lock_files(&pair.native));
+        assert_eq!(git_ok(&pair.native, &["diff", "--cached", "--name-only"]), "one.txt\ntwo.txt\n", "{step}");
+        git_ok(&pair.native, &["fsck", "--strict"]);
+    }
 }
 
 #[test]

@@ -438,6 +438,84 @@ mod git_operation_progress {
         assert_eq!(percent(cx), None);
     }
 
+    /// A cherry-pick can be cancelled all the time; while the signing program is waited for the row says so.
+    #[gpui::test]
+    fn the_signing_program_is_named_while_it_is_waited_for(cx: &mut TestAppContext) {
+        let clock = ManualClock::new();
+        let tracker = new_tracker(cx);
+        let operation = start(&tracker, "Cherry-picking 2 commits…", OperationOptions::WRITE, cx);
+        let subject = "Cherry-picking 2 commits";
+        let progress = GitOperationProgress::new(clock.as_ref(), operation.clone(), subject, true, false, None);
+        for _ in 0..2 {
+            progress.report(phase(Progress::SIGNING, None, true, false));
+            settle(cx);
+            assert_eq!(text(&tracker, &operation, cx), "Waiting for your signing program…");
+            assert!(read(&tracker, cx, |t| t.get(operation.id()).unwrap().can_cancel()));
+            progress.report(phase(Progress::FINISHING, None, true, false));
+            settle(cx);
+            assert_eq!(text(&tracker, &operation, cx), "Cherry-picking 2 commits…");
+            assert!(read(&tracker, cx, |t| t.get(operation.id()).unwrap().can_cancel()));
+        }
+    }
+
+    /// A merge has no Cancel but while the signing program is waited for.
+    #[gpui::test]
+    fn a_merge_offers_cancel_only_while_it_is_signed(cx: &mut TestAppContext) {
+        let clock = ManualClock::new();
+        let tracker = new_tracker(cx);
+        let operation = start(&tracker, "Merging side…", OperationOptions::UNCANCELLABLE_WRITE, cx);
+        let progress = GitOperationProgress::new(clock.as_ref(), operation.clone(), "Merging side", false, false, None);
+        let can_cancel = |cx: &mut TestAppContext| read(&tracker, cx, |t| t.get(operation.id()).unwrap().can_cancel());
+        progress.report(phase("Updating files", Some(100), false, false));
+        settle(cx);
+        assert!(!can_cancel(cx));
+        progress.report(phase(Progress::SIGNING, None, true, false));
+        settle(cx);
+        assert_eq!(text(&tracker, &operation, cx), "Waiting for your signing program…");
+        assert_eq!(read(&tracker, cx, |t| t.get(operation.id()).unwrap().progress()), None, "no bar beside the wait");
+        assert!(can_cancel(cx));
+        progress.report(phase(Progress::FINISHING, None, false, false));
+        settle(cx);
+        assert_eq!(text(&tracker, &operation, cx), "Merging side…");
+        assert!(!can_cancel(cx));
+    }
+
+    /// A push can be cancelled to its end. What may have arrived is a failure to read, not "Cancelled", and the row's one line
+    /// says it without its second half contradicting the first.
+    #[gpui::test]
+    fn a_push_keeps_cancel_and_says_when_it_may_have_arrived(cx: &mut TestAppContext) {
+        use sgd_core::{PushEnd, PushUnsure};
+        for (end, line) in [
+            (PushEnd::Cancelled, "Push stopped; it may have reached the remote. Fetch to check."),
+            (
+                PushEnd::TimedOut("github.com".into(), 443),
+                "github.com:443 stopped answering; the push may have arrived. Fetch to check.",
+            ),
+            (
+                PushEnd::Interrupted("\nfatal: the connection was lost.\nerror: more".into()),
+                "Push interrupted; it may have arrived. Fetch to check. (fatal: the connection was lost)",
+            ),
+        ] {
+            let clock = ManualClock::new();
+            let tracker = new_tracker(cx);
+            let operation = start(&tracker, "Pushing main…", OperationOptions::WRITE, cx);
+            let progress =
+                GitOperationProgress::new(clock.as_ref(), operation.clone(), "Pushing main", true, true, None);
+            progress.report(phase("Writing objects", Some(100), true, false));
+            settle(cx);
+            assert_eq!(text(&tracker, &operation, cx), "Pushing main · Writing objects");
+            tracker.update(cx, |tracker, cx| assert!(tracker.cancel(cx), "Cancel is offered"));
+            let unsure =
+                PushUnsure { end, url: "https://github.com/a/b".into(), destination: "refs/heads/main".into() };
+            let result: anyhow::Result<()> = Err(unsure.into());
+            tracker.update(cx, |tracker, cx| tracker.finish(operation.id(), &result, None, cx));
+            let error = read(&tracker, cx, |t| t.error().cloned()).expect("shown as a failure");
+            assert_eq!(error.summary, line);
+            assert!(error.details.contains("may or may not have reached the remote"), "{}", error.details);
+            assert!(!error.details.contains("Nothing was changed"), "{}", error.details);
+        }
+    }
+
     #[gpui::test]
     fn a_local_write_keeps_its_text_and_adds_the_phase(cx: &mut TestAppContext) {
         let clock = ManualClock::new();
@@ -498,4 +576,59 @@ fn a_panic_in_a_write_is_a_failure_and_the_next_write_runs(cx: &mut TestAppConte
     });
     cx.run_until_parked();
     assert_eq!(next.now_or_never(), Some(Some(1)));
+}
+
+/// A write that offers no Cancel does so while the person's signing program is waited for, and only then.
+#[gpui::test]
+fn cancel_is_offered_while_the_signing_program_is_waited_for(cx: &mut TestAppContext) {
+    use sgd_core::Progress;
+    let tracker = new_tracker(cx);
+    let squash = start(&tracker, "Squashing 2 commits…", OperationOptions::UNCANCELLABLE_WRITE, cx);
+    squash.enter_finishing(Some("Squashing 2 commits on main…"));
+    squash.say_when_cancelled("Squash cancelled. Nothing was changed.");
+    let report = squash.signing_progress("Squashing 2 commits on main…");
+    let shown = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        read(&tracker, cx, |t| {
+            let operation = t.get(squash.id()).unwrap();
+            (operation.text().to_string(), operation.can_cancel())
+        })
+    };
+    let working = ("Squashing 2 commits on main…".to_string(), false);
+    let waiting = ("Waiting for your signing program…".to_string(), true);
+    // what is not about signing changes nothing
+    report(Progress::phase(Progress::WAITING, true));
+    assert_eq!(shown(cx), working);
+    for _ in 0..2 {
+        report(Progress::phase(Progress::SIGNING, true));
+        assert_eq!(shown(cx), waiting);
+        report(Progress::phase(Progress::FINISHING, false));
+        assert_eq!(shown(cx), working);
+        assert!(!tracker.update(cx, |t, cx| t.cancel(cx)));
+    }
+    // both before the window is drawn: the later one counts
+    report(Progress::phase(Progress::SIGNING, true));
+    report(Progress::phase(Progress::FINISHING, false));
+    assert_eq!(shown(cx), working);
+    report(Progress::phase(Progress::SIGNING, true));
+    assert_eq!(shown(cx), waiting);
+    assert!(tracker.update(cx, |t, cx| t.cancel(cx)));
+    assert!(squash.is_cancelled());
+    assert_eq!(shown(cx), ("Cancelling…".to_string(), false));
+    tracker.update(cx, |t, cx| t.cancelled(squash.id(), cx));
+    let notice = read(&tracker, cx, |t| t.notice().map(|n| n.to_string()));
+    assert_eq!(notice.as_deref(), Some("Squash cancelled. Nothing was changed."));
+
+    // a commit offers Cancel all the time
+    let commit = start(&tracker, "Committing…", OperationOptions::WRITE, cx);
+    let report = commit.signing_progress("Committing…");
+    report(Progress::phase(Progress::SIGNING, true));
+    cx.run_until_parked();
+    assert_eq!(read(&tracker, cx, |t| t.get(commit.id()).unwrap().text().to_string()), waiting.0);
+    report(Progress::phase(Progress::FINISHING, true));
+    cx.run_until_parked();
+    read(&tracker, cx, |t| {
+        let operation = t.get(commit.id()).unwrap();
+        assert_eq!((operation.text().as_ref(), operation.can_cancel()), ("Committing…", true));
+    });
 }

@@ -43,8 +43,8 @@ struct git_indexer {
 		pack_committed :1,
 		have_stream :1,
 		have_delta :1,
-		do_fsync :1,
 		do_verify :1;
+	int fsync_how; /* Simple Git Desktop: README.md, patch 34 */
 	git_oid_t oid_type;
 	struct git_pack_header hdr;
 	struct git_pack_file *pack;
@@ -196,8 +196,8 @@ static int indexer_new(
 
 	idx->do_verify = opts.verify;
 
-	if (git_repository__fsync_gitdir)
-		idx->do_fsync = 1;
+	idx->fsync_how = p_fsync_wanted(P_FSYNC_PACK,
+		git_repository__fsync_gitdir ? P_FSYNC_HOW_LIBGIT2 : 0);
 
 	error = git_str_joinpath(&path, prefix, suff);
 	if (error < 0)
@@ -253,7 +253,7 @@ int git_indexer_new(
 
 void git_indexer__set_fsync(git_indexer *idx, int do_fsync)
 {
-	idx->do_fsync = !!do_fsync;
+	idx->fsync_how = p_fsync_wanted(P_FSYNC_PACK, do_fsync ? P_FSYNC_HOW_LIBGIT2 : 0);
 }
 
 /* Try to store the delta so we can try to resolve it later */
@@ -1324,10 +1324,9 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
 	if (git_str_oom(&filename))
 		return -1;
 
-	if (git_filebuf_open(&index_file, filename.ptr,
-		filebuf_hash | (idx->do_fsync ? GIT_FILEBUF_FSYNC : 0),
-		idx->mode) < 0)
+	if (git_filebuf_open(&index_file, filename.ptr, filebuf_hash, idx->mode) < 0)
 		goto on_error;
+	index_file.fsync_how = idx->fsync_how;
 
 	/* Write out the header */
 	hdr.idx_signature = htonl(PACK_IDX_SIGNATURE);
@@ -1410,7 +1409,8 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
 	}
 #endif
 
-	if (idx->do_fsync && p_fsync(idx->pack->mwf.fd) < 0) {
+	if ((idx->fsync_how & P_FSYNC_HOW_FILE) &&
+	    p_fsync_how(idx->pack->mwf.fd, idx->fsync_how) < 0) {
 		git_error_set(GIT_ERROR_OS, "failed to fsync packfile");
 		goto on_error;
 	}
@@ -1431,7 +1431,7 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
 		goto on_error;
 
 	/* And fsync the parent directory if we're asked to. */
-	if (idx->do_fsync &&
+	if ((idx->fsync_how & P_FSYNC_HOW_FOLDER) &&
 		git_futils_fsync_parent(git_str_cstr(&filename)) < 0)
 		goto on_error;
 

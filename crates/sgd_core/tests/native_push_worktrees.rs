@@ -221,3 +221,9 @@ fn a_push_for_which_git_pushes_the_submodules_is_refused_by_name() {
         }
     }
 }
+
+/// The same with SHA-256 names.
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
+}

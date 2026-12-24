@@ -89,6 +89,15 @@ int git_futils_creat_locked(const char *path, const mode_t mode)
 
 int git_futils_creat_locked_withpath(const char *path, const mode_t dirmode, const mode_t mode)
 {
+	/*
+	 * Simple Git Desktop: the folder is nearly always there, so look at it
+	 * only when the file can't be made (README.md, patch 29).
+	 */
+	int fd = git_futils_creat_locked(path, mode);
+
+	if (fd >= 0 || fd == GIT_ELOCKED)
+		return fd;
+
 	if (git_futils_mkpath2file(path, dirmode) < 0)
 		return -1;
 
@@ -944,7 +953,12 @@ static int cp_by_fd(int ifd, int ofd, bool close_fd_when_done)
 
 	if (close_fd_when_done) {
 		p_close(ifd);
-		p_close(ofd);
+
+		/* (on a network disk "no space" can come from here first) */
+		if (p_close(ofd) < 0 && !error) {
+			git_error_set(GIT_ERROR_OS, "close error while copying file");
+			error = -1;
+		}
 	}
 
 	return error;
@@ -952,7 +966,7 @@ static int cp_by_fd(int ifd, int ofd, bool close_fd_when_done)
 
 int git_futils_cp(const char *from, const char *to, mode_t filemode)
 {
-	int ifd, ofd;
+	int ifd, ofd, error;
 
 	if ((ifd = git_futils_open_ro(from)) < 0)
 		return ifd;
@@ -962,7 +976,11 @@ int git_futils_cp(const char *from, const char *to, mode_t filemode)
 		return git_fs_path_set_error(errno, to, "open for writing");
 	}
 
-	return cp_by_fd(ifd, ofd, true);
+	/* (a local clone tries again after an error, and keeps what is there) */
+	if ((error = cp_by_fd(ifd, ofd, true)) < 0)
+		p_unlink(to);
+
+	return error;
 }
 
 int git_futils_touch(const char *path, time_t *when)

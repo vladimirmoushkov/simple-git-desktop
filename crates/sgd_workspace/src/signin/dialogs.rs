@@ -6,7 +6,7 @@ use gpui::{EventEmitter, SharedString};
 
 use super::request::{
     CertificatePrompt, CredentialsPrompt, CredentialsReason, HostKeyChangedPrompt, PassphrasePrompt, RedirectPrompt,
-    UnknownHostPrompt, WindowsAccountPrompt,
+    SshQuestionPrompt, UnknownHostPrompt, WindowsAccountPrompt,
 };
 use crate::dialogs::{DialogEvent, DialogModel, DialogState};
 use crate::platform::OsFamily;
@@ -197,7 +197,8 @@ pub struct PassphraseDialog {
 
 impl PassphraseDialog {
     pub fn new(prompt: PassphrasePrompt) -> Self {
-        let mut state = DialogState::new("Key passphrase");
+        let title = if prompt.signing { "Unlock your signing key" } else { "Key passphrase" };
+        let mut state = DialogState::new(title);
         state.primary_text = "Unlock key".into();
         Self { state, prompt, secret: Secret::new() }
     }
@@ -206,12 +207,19 @@ impl PassphraseDialog {
         self.prompt.key_path.display().to_string()
     }
 
+    pub fn is_for_signing(&self) -> bool {
+        self.prompt.signing
+    }
+
     /// Shown after a refusal.
     pub fn problem(&self) -> Option<&'static str> {
         self.prompt.rejected.then_some("That passphrase did not open the key. Try again.")
     }
 
     pub fn memory_note(&self) -> &'static str {
+        if self.prompt.signing {
+            return "The passphrase is used for this operation only and is never saved. To be asked less often, load the key into your SSH agent.";
+        }
         "The passphrase is kept in memory until the app closes. It is never saved."
     }
 
@@ -228,6 +236,132 @@ impl PassphraseDialog {
 impl EventEmitter<DialogEvent> for PassphraseDialog {}
 
 impl DialogModel for PassphraseDialog {
+    fn dialog(&self) -> &DialogState {
+        &self.state
+    }
+
+    fn dialog_mut(&mut self) -> &mut DialogState {
+        &mut self.state
+    }
+
+    fn can_accept(&self, _cx: &gpui::App) -> bool {
+        !self.state.is_busy() && !self.secret.is_empty()
+    }
+
+    fn on_closed(&mut self, accepted: bool, _cx: &mut gpui::Context<Self>) {
+        if !accepted {
+            self.secret.clear();
+        }
+    }
+}
+
+/// A question of the person's own ssh program: a password, or anything else (a code, a PIN). The program's words can come
+/// from the server, so they stand apart from the app's own and are named as what they are.
+pub struct SshQuestionDialog {
+    state: DialogState,
+    prompt: SshQuestionPrompt,
+    secret: Secret,
+    is_shown: bool,
+}
+
+/// The most lines of the program's words that are shown.
+const MOST_QUESTION_LINES: usize = 12;
+
+impl SshQuestionDialog {
+    pub fn new(prompt: SshQuestionPrompt) -> Self {
+        let mut state = match &prompt.password {
+            Some((_, host)) => DialogState::new(format!("Sign in to {host}")),
+            None => DialogState::new("Question from SSH"),
+        };
+        state.primary_text = if prompt.password.is_some() { "Sign in".into() } else { "Send answer".into() };
+        // (the server of the person's address; for a password only when ssh asks for another one, a jump server)
+        let is_other = prompt.password.as_ref().is_none_or(|(_, host)| !host.eq_ignore_ascii_case(&prompt.host));
+        state.subtitle = (is_other && !prompt.host.is_empty()).then(|| {
+            let target = server(&prompt.host, prompt.port);
+            if prompt.password.is_some() { format!("To connect to {target}").into() } else { target.into() }
+        });
+        Self { state, prompt, secret: Secret::new(), is_shown: false }
+    }
+
+    /// Asked by a signing program: there is no server.
+    pub fn is_for_signing(&self) -> bool {
+        self.prompt.host.is_empty()
+    }
+
+    pub fn headline(&self) -> String {
+        match &self.prompt.password {
+            Some((user, host)) => format!("Your SSH program asks for the password of {user}@{host}."),
+            None => "Your SSH program asks:".to_string(),
+        }
+    }
+
+    /// The program's own words, for a block of their own.
+    pub fn quoted(&self) -> Option<String> {
+        if self.prompt.password.is_some() {
+            return None;
+        }
+        let mut lines: Vec<&str> = self.prompt.text.lines().take(MOST_QUESTION_LINES + 1).collect();
+        if lines.len() > MOST_QUESTION_LINES {
+            lines[MOST_QUESTION_LINES] = "...";
+        }
+        Some(lines.join("\n"))
+    }
+
+    pub fn origin_note(&self) -> Option<&'static str> {
+        self.prompt.password.is_none().then_some(if self.is_for_signing() {
+            "This text comes from your signing program."
+        } else {
+            "This text comes from your SSH program or the server."
+        })
+    }
+
+    pub fn answer_label(&self) -> &'static str {
+        if self.prompt.password.is_some() { "Password" } else { "Answer" }
+    }
+
+    /// Shown after a refusal.
+    pub fn problem(&self) -> Option<&'static str> {
+        self.prompt.rejected.then_some(if self.prompt.password.is_some() {
+            "That password was not accepted. Try again."
+        } else {
+            "That answer was not accepted. Try again."
+        })
+    }
+
+    pub fn memory_note(&self) -> &'static str {
+        if self.prompt.password.is_some() {
+            "The password is kept in memory until the app closes. It is never saved."
+        } else {
+            "The answer is used once and is not saved."
+        }
+    }
+
+    /// An answer that is no password can be looked at while it is typed.
+    pub fn can_show(&self) -> bool {
+        self.prompt.password.is_none()
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.is_shown
+    }
+
+    pub fn set_shown(&mut self, shown: bool) {
+        self.is_shown = shown && self.can_show();
+    }
+
+    pub fn set_secret(&mut self, secret: Secret) {
+        self.secret = secret;
+    }
+
+    /// The answer, once the dialog was accepted.
+    pub fn take_secret(&mut self) -> Secret {
+        std::mem::take(&mut self.secret)
+    }
+}
+
+impl EventEmitter<DialogEvent> for SshQuestionDialog {}
+
+impl DialogModel for SshQuestionDialog {
     fn dialog(&self) -> &DialogState {
         &self.state
     }

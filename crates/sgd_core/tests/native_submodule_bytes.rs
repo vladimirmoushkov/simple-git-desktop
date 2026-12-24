@@ -209,7 +209,12 @@ mod paths {
     }
 
     /// `run` is refused with a word about `what`, and nothing is different afterwards.
-    fn assert_refused(dir: &Path, label: &str, what: &str, run: impl Fn(&Git) -> anyhow::Result<()>) {
+    fn assert_refused<T: std::fmt::Debug>(
+        dir: &Path,
+        label: &str,
+        what: &str,
+        run: impl Fn(&Git) -> anyhow::Result<T>,
+    ) {
         let before = state(dir);
         let outcome = run(&native());
         assert_eq!(state(dir), before, "{label}: something changed ({outcome:?})");

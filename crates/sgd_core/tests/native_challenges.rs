@@ -612,8 +612,10 @@ fn basic_beside_a_windows_sign_in_is_used() {
 const SIDES: [(&str, bool); 3] = [("", false), ("ann:typed@", false), ("ann:typed@", true)];
 
 /// The server or proxy closes the connection and does not say so: after each answer, or when the next request has arrived.
-/// Nothing of an answer came, so Git (libcurl) asks again on a new connection. So does the engine; what it pushes is never sent
-/// twice, as it goes on a connection of its own.
+/// Nothing of an answer came, so Git (libcurl) asks again on a new connection. So does the engine; but what it pushes is never
+/// sent twice. A push may go out on the connection its list has just come on (native_push_connection), and when that one is
+/// closed as the push arrives, nobody can know whether the server took it. Git sends the push again there. The engine has sent
+/// it once, the server got it at most once, and the person is told that it may have arrived: a known difference from Git.
 #[test]
 fn a_connection_closed_without_a_word_is_opened_again_as_in_git() {
     let sandbox = Sandbox::new("closed");
@@ -644,16 +646,26 @@ fn a_connection_closed_without_a_word_is_opened_again_as_in_git() {
             assert!(at_once || theirs.iter().any(|asked| asked.nth > 1), "{what}: Git kept no connection: {theirs:?}");
 
             let git = common::native(Vec::new());
-            if let Err(error) = pair.fetch(&git).and_then(|()| pair.push(&git)) {
-                failed.push(format!("{what}: {error:#}: {:?}", server.take()));
-                continue;
-            }
+            let pushed = match pair.fetch(&git).map(|()| pair.push(&git)) {
+                Ok(pushed) => pushed,
+                Err(error) => {
+                    failed.push(format!("{what}: {error:#}: {:?}", server.take()));
+                    continue;
+                }
+            };
             let asked = server.take();
             assert!(at_once || asked.iter().any(|asked| asked.nth > 1), "{what}: no connection was kept: {asked:?}");
             let pushes: Vec<&Asked> = asked.iter().filter(is_push).collect();
-            let alone = |push: &Asked| asked.iter().filter(|other| other.connection == push.connection).count() == 1;
-            if pushes.len() != 1 || !alone(pushes[0]) {
-                failed.push(format!("{what}: not one push on a connection of its own: {asked:?}"));
+            // (closed at once, the end can come too late to be seen, and the push does not arrive at all)
+            let kept = |push: &Asked| asked.iter().any(|o| o.connection == push.connection && o.nth < push.nth);
+            let right = match (&pushed, &pushes[..]) {
+                (Ok(()), [push]) => push.served,
+                (Err(error), [push]) => !push.served && kept(push) && sgd_core::push_unsure(error).is_some(),
+                (Err(_), []) => at_once,
+                _ => false,
+            };
+            if !right {
+                failed.push(format!("{what}: {pushed:?}: {asked:?}"));
             }
         }
     }

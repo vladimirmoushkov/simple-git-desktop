@@ -425,6 +425,30 @@ fn follow_remote_head_warn_announces_what_git_announces() {
     }
 }
 
+/// `always` writes the link in every fetch, and announces it, also when it is right already.
+#[test]
+fn follow_remote_head_always_announces_the_link_in_every_fetch_as_git_does() {
+    for (label, before) in [("right", "refs/remotes/origin/main"), ("elsewhere", "refs/remotes/origin/topic")] {
+        both(
+            &format!("fh_follow_always_{label}"),
+            |_| false,
+            |name| {
+                case(
+                    name,
+                    with_topic,
+                    |_, _| {},
+                    |clone| {
+                        run(clone, &["symbolic-ref", "refs/remotes/origin/HEAD", before]);
+                        run(clone, &["config", "remote.origin.followRemoteHEAD", "always"]);
+                    },
+                    moves,
+                    &[],
+                )
+            },
+        );
+    }
+}
+
 #[test]
 fn a_committed_hook_that_exits_non_zero_changes_nothing() {
     both(
@@ -648,4 +672,10 @@ fn a_tag_as_the_upstream_is_announced_after_the_branches_in_a_pull_as_in_git() {
         assert_eq!(fetched(oracle), fetched(ours), "the hook calls differ (refuse {refuse:?})");
         assert_eq!(fetch_head(&c.oracle), fetch_head(&c.ours), "FETCH_HEAD differs (refuse {refuse:?})");
     }
+}
+
+/// The same with SHA-256 names.
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
 }

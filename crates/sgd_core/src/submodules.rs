@@ -4,10 +4,10 @@
 
 use crate::Git;
 use crate::cancel::Cancel;
-use crate::index::{index_stamp, read_index};
+use crate::index::{IndexStamp, index_stamp, read_index};
 use crate::model::{RepositoryLocation, SubmoduleCheckout};
 use crate::process::{StreamOptions, full_path};
-use crate::stamp::{file_stamp_of, includes};
+use crate::stamp::{file_stamp_of, includes, index_stamp_of};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -26,7 +26,7 @@ pub const SUBMODULE_STATUS_ARGUMENTS: [&str; 4] = ["status", "--porcelain=v2", "
 pub(crate) type Gitlink = (String, String);
 
 /// The last indexes' gitlinks, by index path, length and write time (no parsed index is kept). C#: `_gitlinks`.
-pub(crate) type GitlinkCache = Mutex<HashMap<PathBuf, (u64, SystemTime, Arc<Vec<Gitlink>>)>>;
+pub(crate) type GitlinkCache = Mutex<HashMap<PathBuf, (IndexStamp, Arc<Vec<Gitlink>>)>>;
 
 /// The bytes of a small file without the blanks around them; `None` on any I/O error. They can be a path or the name of
 /// a reference, which need not be UTF-8. C#: `File.ReadAllText(..).Trim()`.
@@ -80,9 +80,10 @@ impl Git {
 
     /// The index's gitlinks (path and recorded commit), in the index's order. C#: `Gitlinks`.
     pub(crate) fn gitlinks(&self, index_path: &Path) -> Option<Arc<Vec<Gitlink>>> {
+        let begun = SystemTime::now();
         let stamp = index_stamp(index_path)?;
-        if let Some((length, time, links)) = self.inner.state.gitlinks.lock().unwrap().get(index_path)
-            && (*length, *time) == stamp
+        if let Some((cached, links)) = self.inner.state.gitlinks.lock().unwrap().get(index_path)
+            && *cached == stamp
         {
             return Some(links.clone());
         }
@@ -98,12 +99,12 @@ impl Git {
             .collect();
         let links = Arc::new(links?);
         // Cached only when the file did not move while it was read.
-        if index_stamp(index_path) == Some(stamp) {
+        if stamp.is_certain(begun) && index_stamp(index_path) == Some(stamp) {
             let mut cache = self.inner.state.gitlinks.lock().unwrap();
             if cache.len() >= 16 {
                 cache.clear();
             }
-            cache.insert(index_path.to_path_buf(), (stamp.0, stamp.1, links.clone()));
+            cache.insert(index_path.to_path_buf(), (stamp, links.clone()));
         }
         Some(links)
     }
@@ -210,11 +211,7 @@ pub(crate) fn submodule_git_directory(directory: &Path) -> Option<PathBuf> {
 /// reftable the list of its tables, which every reference is in.
 /// C#: `SubmoduleStamp`.
 pub(crate) fn submodule_stamp(git_directory: &Path) -> String {
-    let mut files: Vec<PathBuf> = vec![
-        git_directory.join("index"),
-        git_directory.join("packed-refs"),
-        git_directory.join("info").join("exclude"),
-    ];
+    let mut files: Vec<PathBuf> = vec![git_directory.join("packed-refs"), git_directory.join("info").join("exclude")];
     files.extend(crate::ref_store::files::head_stamp_files(git_directory));
     match crate::ref_store::head_bytes(git_directory) {
         Ok(bytes) => {
@@ -228,7 +225,8 @@ pub(crate) fn submodule_stamp(git_directory: &Path) -> String {
         Err(_) => files.push(PathBuf::from("?")),
     }
     // C#: `FileStamps.Combine`.
-    files.iter().map(|file| format!("{}|", file_stamp_of(file))).collect()
+    let index = index_stamp_of(&git_directory.join("index"));
+    std::iter::once(index).chain(files.iter().map(|file| file_stamp_of(file))).map(|stamp| stamp + "|").collect()
 }
 
 /// Git's boolean reading of an environment variable's value (set, and not 0, false, no or off). C#: `IsTrue`.

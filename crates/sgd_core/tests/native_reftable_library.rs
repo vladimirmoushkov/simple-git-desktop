@@ -472,9 +472,9 @@ fn a_second_look_at_head_lets_go_of_the_tables_that_git_replaced() {
     assert!(stale.is_empty(), "{stale:?}");
 }
 
-/// A store that could not be read again was lost with its tables still open. Windows shows it: a file that is mapped
-/// somewhere cannot be cut to nothing.
-#[cfg(windows)]
+/// A store that could not be read again was lost with its tables still open. Linux shows what is mapped. (On Windows the
+/// tables are read into memory, patch 27.)
+#[cfg(target_os = "linux")]
 #[test]
 fn a_store_that_cannot_be_read_again_is_closed() {
     let sandbox = Sandbox::new("reftable_leak");
@@ -483,13 +483,13 @@ fn a_store_that_cannot_be_read_again_is_closed() {
     let list = std::fs::read_to_string(store.join("tables.list")).unwrap();
     let handle = Repository::open(&repo).unwrap();
     handle.head().unwrap();
+    let mapped = || std::fs::read_to_string("/proc/self/maps").unwrap().contains(store.to_str().unwrap());
+    assert!(mapped(), "the tables are mapped while the handle is open");
     // the tables it has open are still listed, beside one that does not exist
     std::fs::write(store.join("tables.list"), format!("{list}0x000000000099-0x000000000099-00000000.ref\n")).unwrap();
     assert!(handle.head().is_err());
     drop(handle);
-    for table in list.lines() {
-        std::fs::File::create(store.join(table)).unwrap_or_else(|e| panic!("{table} is still open: {e}"));
-    }
+    assert!(!mapped(), "a table is still open");
 }
 
 // ------------------------------------------------------------------------------- patch 10: the indices of a written log

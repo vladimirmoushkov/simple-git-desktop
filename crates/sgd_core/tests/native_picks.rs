@@ -458,3 +458,8 @@ fn n5_the_first_merge_value_names_the_upstream() {
     let got = describe(&built_in.status(&built_in.open(&path).unwrap()).unwrap());
     assert_eq!(want, got, "a value from an included file");
 }
+
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
+}

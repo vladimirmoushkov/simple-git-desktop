@@ -175,3 +175,9 @@ fn paths_that_collide_in_capitals_are_named() {
         assert!(all.contains("a/victim.txt"), "{all}");
     }
 }
+
+/// The same with SHA-256 names.
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
+}

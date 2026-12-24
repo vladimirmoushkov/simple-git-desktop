@@ -481,11 +481,10 @@ impl SwitchOwner {
         sweep_litter(git_dir);
         for _ in 0..2 {
             match super::lock_file::create_exclusive(&path) {
-                Ok(mut file) => {
-                    let wrote =
-                        std::io::Write::write_all(&mut file, mine.text().as_bytes()).and_then(|()| file.sync_all());
-                    drop(file);
-                    if let Err(error) = wrote {
+                Ok(file) => {
+                    // (not flushed: what a power cut leaves of a switch is its locks, which no program can tell from a
+                    // running one's by an owner file that was cut off)
+                    if let Err(error) = crate::written::finish(file, mine.text().as_bytes(), &path) {
                         let _ = std::fs::remove_file(&path);
                         return Err(crate::process::git_error(format!("fatal: cannot write {OWNER}: {error}"), 128));
                     }
@@ -557,16 +556,17 @@ impl SwitchOwner {
 
     fn save(&self) -> std::io::Result<()> {
         let temporary = self.git_dir.join(format!("{OWNER}.{}.new", std::process::id()));
-        std::fs::write(&temporary, self.owner.text())?;
-        std::fs::rename(&temporary, &self.path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&temporary);
-        })
+        crate::written::write(&temporary, self.owner.text())
+            .and_then(|()| std::fs::rename(&temporary, &self.path))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&temporary);
+            })
     }
 
     /// `HEAD.lock` was just made by this switch: the nonce goes into it and its identity into the owner file.
     pub(crate) fn locked_head(&mut self, lock: &Path) -> Result<()> {
-        let wrote = std::fs::OpenOptions::new().write(true).open(lock).and_then(|mut file| {
-            std::io::Write::write_all(&mut file, format!("sgd-nonce {}\n", self.owner.nonce).as_bytes())
+        let wrote = std::fs::OpenOptions::new().write(true).open(lock).and_then(|file| {
+            crate::written::finish(file, format!("sgd-nonce {}\n", self.owner.nonce).as_bytes(), lock)
         });
         if let Err(error) = wrote {
             return Err(crate::process::git_error(format!("fatal: cannot write HEAD.lock: {error}"), 128));

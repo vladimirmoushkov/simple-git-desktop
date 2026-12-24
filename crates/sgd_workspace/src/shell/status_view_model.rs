@@ -190,7 +190,11 @@ impl StatusViewModel {
             (Some(notice), _) => notice.clone(),
             (None, Some(session)) => match &session.status.operation {
                 Some(operation) if operation != CHERRY_PICK_IN_PROGRESS => match operation.as_str() {
-                    MERGE_IN_PROGRESS => format!("{}.", operation_line(operation)),
+                    MERGE_IN_PROGRESS if session.status.may_have_conflicts() => {
+                        format!("{}.", operation_line(operation, true))
+                    }
+                    // (the band says that a merge is in progress; the row has room for this much)
+                    MERGE_IN_PROGRESS => "Commit to finish the merge.".to_string(),
                     _ => format!("{operation}. Continue in Terminal."),
                 }
                 .into(),

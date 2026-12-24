@@ -265,6 +265,20 @@ fn other_states_show_one_line_in_the_tooltip_words() {
     assert_eq!(line(build(&detached, None, None, false, false, false)).as_deref(), Some("Bare repository"));
     let mut merging = status(1, 1);
     merging.operation = Some("Merge in progress".into());
+    assert_eq!(line(simple(&merging, None)).as_deref(), Some("Merge in progress. Commit to finish the merge"));
+    merging.changes.push(sgd_core::Change {
+        path: "a.txt".into(),
+        old_path: None,
+        index_code: 'U',
+        worktree_code: 'U',
+        is_untracked: false,
+        is_unmerged: true,
+        is_submodule: false,
+        changed_inside: false,
+        commit_moved: false,
+        head_object: None,
+        index_object: None,
+    });
     assert_eq!(line(simple(&merging, None)).as_deref(), Some("Merge in progress. Resolve, then commit"));
     let mut empty = unpublished(status(0, 0));
     empty.head = None;

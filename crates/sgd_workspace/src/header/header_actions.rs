@@ -44,7 +44,7 @@ use crate::platform::{FilePicker, OsFamily};
 use crate::selectors::{BranchItem, RepositoryItem, WorktreeItem};
 use crate::settings::{PathKeys, SettingsStore};
 use crate::shell::{SyncCell, TitleBarViewModel, TitleSelectors};
-use crate::signin::{CheckoutChanged, SignInEngines, SignInFlow, adapter};
+use crate::signin::{CheckoutChanged, SignInEngines, SignInFlow, adapter, signing_question};
 use crate::threading::{Clock, guarded};
 use crate::workflow::{WorkspaceController, WorkspaceEvent, WorkspaceSession};
 
@@ -341,6 +341,7 @@ impl HeaderActions {
 
     /// Registers the command handlers (C#: `AttachRegistry`, `AttachWorktrees`, `AttachBranches`, `AttachSync`).
     pub fn attach(&self, cx: &mut Context<Self>) {
+        self.answer_signing_questions(cx);
         let this = cx.weak_entity();
         let gates = self.gates.clone();
         type Run = fn(&mut HeaderActions, &mut Context<HeaderActions>);
@@ -538,6 +539,20 @@ impl HeaderActions {
     /// The sign-in flow of one operation on `git`.
     pub(super) fn sign_in_flow(&self, git: &Git) -> Rc<SignInFlow> {
         Rc::new(SignInFlow::new((self.sign_in_engine)(git), self.dialogs.clone(), Some(self.settings.clone()), self.os))
+    }
+
+    /// The engine asks here for the passphrase of a signing key, whichever operation makes the commit.
+    fn answer_signing_questions(&self, cx: &mut Context<Self>) {
+        let (ask, questions) = signing_question::channel();
+        self.workspace.read(cx).git().set_signing_question(ask);
+        let dialogs = self.dialogs.clone();
+        cx.spawn(async move |this, cx| {
+            let flow = |cx: &mut AsyncApp| {
+                this.read_with(cx, |this, cx| this.sign_in_flow(&this.workspace.read(cx).git())).ok()
+            };
+            signing_question::answer(questions, dialogs, flow, cx).await;
+        })
+        .detach();
     }
 
     /// As `run_write` for an operation that talks to a remote: when the network engine asks a question (an unknown

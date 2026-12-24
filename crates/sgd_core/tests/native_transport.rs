@@ -14,14 +14,15 @@
 //! Git); without it every test prints a skip and returns. Run it on its own:
 //! `cargo test -p sgd_core --test native_transport`.
 //!
-//! Windows and Linux: the launch counter of the harness is a job object on Windows and reads `/proc` on Linux (macOS has
-//! none yet). The SSH tests need paramiko, and the ones with an SSH agent are for Windows (the test agent speaks over a
+//! The launch counter of the harness is a job object on Windows, reads `/proc` on Linux and watches for forks on macOS
+//! (`harness.rs`). The SSH tests need paramiko, and the ones with an SSH agent are for Windows (the test agent speaks over a
 //! named pipe).
-#![cfg(any(windows, target_os = "linux"))]
+#![cfg(any(windows, target_os = "linux", target_os = "macos"))]
 
 #[path = "native_transport/harness.rs"]
 mod harness;
 
+use base64::Engine as _;
 use harness::{PASSPHRASE, PASSWORD, Scratch, USER, commit, commit_bulk, count_launches, init, run_git, serial};
 use sgd_core::{
     Cancel, CredentialStore, Git, GitAuthentication, GitAuthenticationKind, Progress, RemoteRewrite, SignInReason,
@@ -44,7 +45,7 @@ macro_rules! gated {
 
 fn engine() -> Git {
     init();
-    Git::native(harness::engine_variables())
+    harness::git(harness::engine_variables())
 }
 
 /// Runs the engine's `body`: no process may start and no command-line Git may be tried meanwhile.
@@ -125,6 +126,19 @@ fn authorised_requests(server: &harness::Server) -> usize {
 
 // ---- HTTP ---------------------------------------------------------------------------------------------------------
 
+/// The counter is not trusted unseen: a program that has ended by the time it is read is counted, and nothing is not.
+#[test]
+fn the_launch_counter_sees_a_start() {
+    gated!();
+    let git = &init().git;
+    let ((), started) = count_launches(|| {
+        let status = std::process::Command::new(git).arg("--version").stdout(std::process::Stdio::null()).status();
+        assert!(status.unwrap().success());
+    });
+    assert!(started > 0, "the counter did not see a program that was started");
+    assert_eq!(count_launches(|| ()).1, 0, "the counter counts without a start");
+}
+
 #[test]
 fn http_clone_fetch_and_push_start_no_process_and_match_git() {
     gated!();
@@ -174,6 +188,107 @@ fn http_clone_fetch_and_push_start_no_process_and_match_git() {
     let error = no_launch(|| git.push(&location, "feature", None, None)).unwrap_err();
     assert!(error.to_string().contains("non-fast-forward"), "{error}");
     assert_eq!(refs(&bare), before);
+}
+
+/// The requests that ask what a repository holds (the header log has no query: count around a push only).
+fn listings(server: &harness::Server, name: &str) -> usize {
+    let start = format!("GET /{name}.git/info/refs ");
+    server.header_log().iter().filter(|line| line.starts_with(&start)).count()
+}
+
+/// The list the tags are chosen from is read on the connection the push then uses, with all that a push sends: here a
+/// sign-in that is only a header of the person's own.
+#[test]
+fn http_push_with_follow_tags_asks_for_the_list_once_with_the_persons_headers() {
+    gated!();
+    let scratch = Scratch::new("http_follow_tags");
+    let servers = &init().servers;
+    let (bare, _) = seeded(&servers.http_auth, &scratch, "follow");
+    let address = url(&servers.http_auth, "http", "127.0.0.1", "follow");
+    let git = engine();
+    let service = format!("http://127.0.0.1:{}", servers.http_auth.port);
+    git.set_credential_store(FakeStore::with(&service, USER, PASSWORD));
+    let clone = scratch.path("clone");
+    let location = no_launch(|| git.clone_repository(&address, &clone, &Cancel::new(), None)).unwrap();
+    // no saved sign-in from here on
+    let git = engine();
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{USER}:{PASSWORD}"));
+    run_git(&clone, &["config", "http.extraHeader", &format!("Authorization: Basic {basic}")]);
+    run_git(&clone, &["config", "push.followTags", "true"]);
+    commit(&clone, "f.txt", "f\n", "followed");
+    run_git(&clone, &["tag", "-a", "-m", "followed", "followed"]);
+    run_git(&clone, &["tag", "light"]);
+    let before = listings(&servers.http_auth, "follow");
+    no_launch(|| git.push(&location, "main", None, None)).unwrap();
+    assert_eq!(listings(&servers.http_auth, "follow") - before, 1);
+    assert_eq!(rev(&bare, "main"), rev(&clone, "main"));
+    assert_eq!(rev(&bare, "refs/tags/followed"), rev(&clone, "refs/tags/followed"));
+    assert!(!refs(&bare).contains("refs/tags/light"));
+}
+
+/// A server that takes a part of a push: the remote-tracking branch moves as Git moves it, and the error says what went.
+#[test]
+fn http_a_push_the_server_takes_only_partly_is_left_and_told_as_it_is() {
+    gated!();
+    let scratch = Scratch::new("http_follow_tags_partly");
+    let servers = &init().servers;
+    for (refused, said) in [("refs/tags/*", "main was pushed."), ("refs/heads/*", "1 tag was pushed: followed.")] {
+        let side = |name: &str| {
+            let name = format!("{name}-{}", refused.split('/').nth(1).unwrap());
+            let (bare, _) = seeded(&servers.http, &scratch, &name);
+            let work = scratch.path(&name);
+            run_git(&scratch.dir, &["clone", "--quiet", &url(&servers.http, "http", "127.0.0.1", &name), &name]);
+            run_git(&work, &["config", "push.followTags", "true"]);
+            commit(&work, "f.txt", "f\n", "followed");
+            run_git(&work, &["tag", "-a", "-m", "followed", "followed"]);
+            harness::write_hook(&bare, "update", &format!("#!/bin/sh\ncase \"$1\" in {refused}) exit 1 ;; esac\n"));
+            (bare, work)
+        };
+        let (their_bare, theirs) = side("theirs");
+        let (our_bare, ours) = side("ours");
+        let output = harness::oracle_command(&theirs).args(["push", "origin", "main"]).output().unwrap();
+        assert!(!output.status.success(), "{refused}: Git's push succeeded");
+        let git = engine();
+        let location = git.open(&ours).unwrap();
+        let error = no_launch(|| git.push(&location, "main", None, None)).unwrap_err();
+        assert!(format!("{error:#}").contains(said), "{refused}: {error:#}");
+        let state = |bare: &Path, work: &Path| {
+            (
+                rev(bare, "main") == rev(work, "main"),
+                rev(work, "refs/remotes/origin/main") == rev(work, "main"),
+                refs(bare).contains("refs/tags/followed"),
+            )
+        };
+        assert_eq!(state(&our_bare, &ours), state(&their_bare, &theirs), "{refused}");
+    }
+}
+
+/// Over SSH too: one start of receive-pack for the list and the push.
+#[test]
+fn ssh_push_with_follow_tags_runs_receive_pack_once() {
+    gated!();
+    if !reset_ssh() {
+        return;
+    }
+    let scratch = Scratch::new("ssh_follow_tags");
+    let server = &init().servers.ssh_ed25519;
+    let (bare, _) = seeded(server, &scratch, "follow");
+    let address = ssh_address(server, "follow");
+    let keys = &init().servers.keys;
+    let profile = key_profile(&keys.ed25519);
+    let git = engine();
+    let target = scratch.path("clone");
+    let error = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), Some(&profile))).unwrap_err();
+    git.trust_host_key(unknown_host_key(&error).unwrap()).unwrap();
+    let location = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), Some(&profile))).unwrap();
+    run_git(&target, &["config", "push.followTags", "true"]);
+    commit(&target, "s.txt", "s\n", "over ssh");
+    run_git(&target, &["tag", "-a", "-m", "followed", "followed"]);
+    let runs = || server.log_lines().iter().filter(|line| line.starts_with("exec git-receive-pack")).count();
+    let before = runs();
+    no_launch(|| git.push(&location, "main", None, Some(&profiles(&keys.ed25519)))).unwrap();
+    assert_eq!(runs() - before, 1);
+    assert_eq!(rev(&bare, "refs/tags/followed"), rev(&target, "refs/tags/followed"));
 }
 
 #[test]
@@ -328,7 +443,7 @@ fn test_connection_reads_the_references_with_the_engine_and_sends_nothing_else()
 
     // nothing was written: no reference, no remote, no pack, and the server's repository is as it was
     assert_eq!(state(&work), before_state);
-    assert_eq!(rev(&bare, "main").len(), 40);
+    assert_eq!(rev(&bare, "main").len(), harness::id_digits());
 }
 
 #[test]
@@ -625,7 +740,7 @@ fn behind_a_proxy(scratch: &Scratch, more: &[(&str, &str)]) -> (Git, String, Pat
     let (_, _) = seeded(&servers.https_auth, scratch, "a");
     let mut variables = harness::engine_variables();
     variables.extend(more.iter().map(|(name, value)| (name.to_string(), value.to_string())));
-    let git = Git::native(variables);
+    let git = harness::git(variables);
     let port = servers.https_auth.port;
     let certificate = harness::der_of(&init().root.join("tls").join("cert.pem"));
     for host in ["git.example.test", "127.0.0.1"] {
@@ -722,7 +837,7 @@ fn a_redirect_between_http_and_https_does_not_pass_the_proxy_by() {
     run_git(&work, &["remote", "add", "origin", &format!("https://127.0.0.1:{}/a.git", secure.port)]);
     let mut variables = harness::engine_variables();
     variables.push(("all_proxy".to_string(), at.clone()));
-    let git = Git::native(variables);
+    let git = harness::git(variables);
     git.trust_certificate("127.0.0.1", secure.port, &std::fs::read(&der).unwrap());
     let location = git.open(&work).unwrap();
     let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
@@ -744,7 +859,7 @@ fn a_redirect_between_http_and_https_does_not_pass_the_proxy_by() {
     run_git(&work, &["remote", "set-url", "origin", &format!("http://127.0.0.1:{}/a.git", first.port)]);
     let mut variables = harness::engine_variables();
     variables.push(("https_proxy".to_string(), at));
-    let git = Git::native(variables);
+    let git = harness::git(variables);
     git.trust_certificate("127.0.0.1", secure.port, &std::fs::read(&der).unwrap());
     let (at_https, at_proxy) = (requests(&secure), requests(&proxy));
     let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
@@ -967,7 +1082,7 @@ fn ssh_with_a_key_the_server_does_not_know_fails_after_a_bounded_number_of_tries
 }
 
 #[test]
-fn ssh_config_settings_that_run_programs_are_refused_before_connecting() {
+fn without_an_ssh_program_ssh_config_settings_that_need_one_are_refused_before_connecting() {
     gated!();
     if !reset_ssh() {
         return;
@@ -980,15 +1095,19 @@ fn ssh_config_settings_that_run_programs_are_refused_before_connecting() {
     let profile = key_profile(&servers.keys.ed25519);
     let git = engine();
     let connections = servers.ssh_ed25519.log_lines().len();
+    // (with one, it makes the connection: native_ssh_program.rs)
+    let empty = init().root.join("empty").display().to_string();
+    let without_ssh = Git::native(harness::engine_variables().into_iter().chain([("PATH".to_string(), empty)]));
     for (text, name) in [
         ("Host *\n  ProxyCommand nc %h %p\n", "ProxyCommand"),
         ("Host *\n  ProxyJump bastion.example.test\n", "ProxyJump"),
         ("Match exec \"true\"\n  User x\n", "Match exec"),
     ] {
         std::fs::write(ssh_config(), text).unwrap();
-        let error =
-            no_launch(|| git.clone_repository(&address, &scratch.path("clone"), &Cancel::new(), Some(&profile)))
-                .unwrap_err();
+        let error = no_launch(|| {
+            without_ssh.clone_repository(&address, &scratch.path("clone"), &Cancel::new(), Some(&profile))
+        })
+        .unwrap_err();
         let refusal = network_refused(&error).unwrap_or_else(|| panic!("{name}: not refused: {error:#}"));
         assert!(
             refusal.setting.to_ascii_lowercase().contains(&name.to_ascii_lowercase()),
@@ -1268,4 +1387,11 @@ fn a_key_file_whose_key_is_not_in_the_agent_goes_on_without_a_message() {
     let error = result.unwrap_err();
     assert!(needs_passphrase(&error).is_some(), "{error:#}");
     assert!(offered.is_empty(), "{offered:?}");
+}
+
+/// The same with SHA-256 names, over https and ssh.
+#[test]
+fn with_sha256_names() {
+    gated!();
+    harness::again_with_sha256_names(&[]);
 }

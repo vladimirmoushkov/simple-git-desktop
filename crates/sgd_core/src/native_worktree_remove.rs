@@ -30,6 +30,7 @@
 //! removed again.
 
 use crate::Git;
+use crate::lfs::only_here;
 use crate::model::{RepositoryLocation, Worktree};
 use crate::native_ignore::IgnoreAnswer;
 use crate::native_worktrees::{
@@ -37,12 +38,13 @@ use crate::native_worktrees::{
 };
 use crate::native_write::checkout_guards::Change;
 use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move};
-use crate::native_write::worktree_writer;
+use crate::native_write::worktree_writer::{self, Token};
 use crate::native_write::{self, failpoint, partial_error};
 use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::{ObjectType, Oid, Repository, TreeWalkMode, TreeWalkResult};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 const REMOVE: &str = "remove a worktree";
@@ -74,7 +76,7 @@ fn see(path: &Path) -> Kind {
             Kind::Missing
         }
         Err(_) => Kind::Unreadable,
-        Ok(meta) if meta.file_type().is_symlink() || crate::native::is_reparse_point(path) => Kind::Link,
+        Ok(meta) if worktree_writer::is_link(&meta, path) => Kind::Link,
         Ok(meta) if meta.is_dir() => Kind::Dir,
         Ok(_) => Kind::File,
     }
@@ -140,6 +142,17 @@ pub(crate) fn remove(git: &Git, location: &RepositoryLocation, worktree: &Worktr
                      this engine does not; nothing was changed",
                     found.path
                 ),
+            ));
+        }
+        // (what makes the checkout unclean too is said with Git's words and these)
+        if force == 0
+            && let Some(merge) = native_write::interrupted_merge::at_stake_in(&folder)
+        {
+            return Err(git_error(
+                format!(
+                    "fatal: '{arg}' has an interrupted merge, which would be lost, use --force to delete it\n{merge}"
+                ),
+                128,
             ));
         }
         if force == 0 {
@@ -228,7 +241,9 @@ fn refuse_unclean(git: &Git, folder: &Path, arg: &str) -> Result<()> {
     }
     if !status.changes.is_empty() {
         return Err(git_error(
-            format!("fatal: '{arg}' contains modified or untracked files, use --force to delete it"),
+            format!(
+                "fatal: '{arg}' contains modified or untracked files, use --force to delete it\nNothing was deleted."
+            ),
             128,
         ));
     }
@@ -409,21 +424,20 @@ fn is_ignored_link(git: &Git, opened: &RepositoryLocation, folder: &Path, path: 
 }
 
 /// Whether the cheap look is enough to say that nothing of the person's is in the tracked files: the proof of the move
-/// has passed (every file that is there holds what the index says, the index holds what HEAD has), every committed file
-/// is there as a file or a link, and the index has exactly HEAD's paths, all merged and none intent-to-add. Anything
-/// else (a missing file, a sparse checkout, a submodule folder, a staged new file) is left to the status, whose words
-/// are Git's.
-fn tracked_files_are_whole(index: &git2::Index, changes: &[Change], folder: &Path) -> bool {
-    if index.len() != changes.len() {
+/// has passed (every file that is there holds what the index says, the index holds what HEAD has), its own look at the
+/// disk found every committed file there as a file or a link, and the index has exactly HEAD's paths, all merged and
+/// none intent-to-add. Anything else (a missing file, a sparse checkout, a submodule folder, a staged new file) is left
+/// to the status, whose words are Git's. The writer looks at each file once more before it deletes it.
+fn tracked_files_are_whole(token: &Token, index: &git2::Index, changes: &[Change]) -> bool {
+    if index.len() != changes.len() || token.files_seen() != changes.len() {
         return false;
     }
     let wanted: std::collections::HashSet<&str> = changes.iter().map(|change| change.path.as_str()).collect();
-    let in_order = index.iter().all(|entry| {
+    index.iter().all(|entry| {
         entry.flags & 0x3000 == 0
             && entry.flags_extended & 0x2000 == 0
             && std::str::from_utf8(&entry.path).is_ok_and(|path| wanted.contains(path))
-    });
-    in_order && changes.iter().all(|change| matches!(see(&folder.join(&change.path)), Kind::File | Kind::Link))
+    })
 }
 
 /// The guard's refusal of a file that holds something else than the index says (as opposed to a failure to read): its
@@ -447,8 +461,22 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
     // Git's check is `git status --porcelain`. The proof reads every tracked file already, so the status (which reads
     // them all once more) is asked only when the cheap look at the proof's result does not settle it, and when the
     // proof refuses, so that the person reads Git's words for it.
-    let proof = prove_move(&request, &repo, &index);
-    if !trusted && !(proof.is_ok() && tracked_files_are_whole(&index, &changes, &resolved)) {
+    // What else is in the folder is looked for at the same time (it only reads). The tracked names are those of the index
+    // that is proved; what the plan found is looked at again right before it is deleted.
+    let fold = repo.config().ok().and_then(|config| config.get_bool("core.ignorecase").ok()).unwrap_or(false);
+    let tracked: Vec<Vec<u8>> = index.iter().map(|entry| entry.path).collect();
+    let plan_it = || plan_leftovers(git, &opened, &resolved, &tracked, fold);
+    let (plan, (proof, pointers)) = std::thread::scope(|scope| {
+        let planning = std::thread::Builder::new().spawn_scoped(scope, plan_it);
+        let done = only_here::beside(&resolved, || prove_move(&request, &repo, &index));
+        let plan = match planning {
+            Ok(planning) => planning.join().unwrap_or_else(|_| Err(nothing_changed("the look at the folder stopped"))),
+            // (no thread to be had)
+            Err(_) => plan_it(),
+        };
+        (plan, done)
+    });
+    if !trusted && !proof.as_ref().is_ok_and(|token| tracked_files_are_whole(token, &index, &changes)) {
         refuse_unclean(git, folder, arg)?;
     }
     let token = match proof {
@@ -457,22 +485,36 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
         // so the person reads Git's words for it, and Git's exit code
         Err(error) if trusted && is_changes_refusal(&error) => {
             return Err(git_error(
-                format!("fatal: '{arg}' contains modified or untracked files, use --force to delete it"),
+                format!(
+                    "fatal: '{arg}' contains modified or untracked files, use --force to delete it\nNothing was deleted."
+                ),
                 128,
             ));
         }
         Err(error) => return Err(error),
     };
+    // (Git lets them go: they are unchanged)
+    let told = |why: String| unsupported_error(REMOVE.to_string(), format!("{why}; nothing was changed"));
+    let only = pointers
+        .and_then(|pointers| only_here::only_here(&opened, &resolved, &resolved, pointers, &HashSet::new()))
+        .map_err(told)?;
+    if let Some(first) = only.first() {
+        return Err(told(format!(
+            "the content of {} is only in this folder, not in the repository's Git LFS store ({first})",
+            if only.len() == 1 { "1 Git LFS file".to_string() } else { format!("{} Git LFS files", only.len()) }
+        )));
+    }
     step("worktree-remove:guarded", false)?;
     // what is in the folder besides the tracked files, told apart before any file goes (the rules to ignore it are
     // tracked files themselves): ignored things are deleted first, anything else is not ours to delete
-    let fold = repo.config().ok().and_then(|config| config.get_bool("core.ignorecase").ok()).unwrap_or(false);
-    let plan = plan_leftovers(git, &opened, &resolved, &index, fold)?;
+    let plan = plan?;
     if !plan.untracked.is_empty() {
         // Git's words (nothing was deleted yet); the first of the files is in the log for whoever needs it
         log::debug!("worktree removal refused, not ignored: {}", list(&plan.untracked));
         return Err(git_error(
-            format!("fatal: '{arg}' contains modified or untracked files, use --force to delete it"),
+            format!(
+                "fatal: '{arg}' contains modified or untracked files, use --force to delete it\nNothing was deleted."
+            ),
             128,
         ));
     }
@@ -488,9 +530,11 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
             "the folder of the worktree was replaced by another one while it was being looked at",
         ));
     }
+    refuse_changed_leftovers(git, &opened, &resolved, &plan.ignored)?;
+    let ignored: Vec<PathBuf> = plan.ignored.into_iter().map(|(path, _)| path).collect();
     // through the writer's removal of untracked paths: the folder that holds each one is looked at again right before
     // the delete, a link goes as a link, and what is held or changed is named and kept
-    let removal = native_write::remove_untracked_in(&resolved, &plan.ignored, Some(&identity.0));
+    let removal = native_write::remove_untracked_in(&resolved, &ignored, Some(&identity.0));
     if !removal.notices.is_empty() {
         let already = if removal.removed.is_empty() {
             String::new()
@@ -516,7 +560,7 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
             nothing_changed(cause)
         }
     })?;
-    std::fs::write(admin.join(MARKER), state).map_err(|e| {
+    crate::written::write(admin.join(MARKER), state).map_err(|e| {
         let cause = clean_os(&e);
         if ignored_gone {
             partial_error(REMOVAL, format!("{cause}; the ignored files are gone, the rest is untouched"))
@@ -531,7 +575,7 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
             nothing_changed("the folder of the worktree was replaced by another one while it was being removed")
         });
     }
-    let applied = worktree_writer::apply(token, &mut index).map_err(|stopped| {
+    let applied = worktree_writer::apply(token.without_the_index(), &mut index).map_err(|stopped| {
         if stopped.changed {
             partial_error(
                 REMOVAL,
@@ -564,13 +608,17 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
             ),
         ));
     }
-    // the index is not saved: the registration goes with it
+    // (the index was left as it was: it goes with the registration)
     drop((index, repo));
     step("worktree-remove:files-gone", true)?;
     // the folders that are empty now, the deepest first
     let mut visited = plan.visited;
     visited.sort_by_key(|dir| std::cmp::Reverse(dir.as_os_str().len()));
     for dir in visited.iter().filter(|dir| !dir.as_os_str().is_empty()) {
+        // (the writer took away most of them with their last file)
+        if see(&resolved.join(dir)) == Kind::Missing {
+            continue;
+        }
         // the folder of the worktree is still the one the removal began with: nothing is deleted through a link that
         // took its place
         if !is_same_folder(&resolved, &identity) {
@@ -625,7 +673,7 @@ fn list(paths: &[String]) -> String {
 /// What the folder holds besides the tracked files.
 struct Leftovers {
     /// Ignored files and folders (top-most, never a folder that holds a tracked file): deleted with the worktree.
-    ignored: Vec<PathBuf>,
+    ignored: Vec<(PathBuf, Kind)>,
     /// Not tracked and not ignored (or not decidable), as shown: the person's, never deleted.
     untracked: Vec<String>,
     /// The folders looked into.
@@ -643,12 +691,60 @@ fn either(first: IgnoreAnswer, second: IgnoreAnswer) -> IgnoreAnswer {
     }
 }
 
-/// The names are bytes, as Git has them: a name that is not text is a file like any other.
+/// The second look at what the plan would delete as ignored, right before the delete: each path must still be the kind of
+/// thing it was (a file that became a folder may hold anything) and still be ignored by the rules as they are now. One
+/// that is gone is no reason to stop.
+fn refuse_changed_leftovers(
+    git: &Git,
+    opened: &RepositoryLocation,
+    folder: &Path,
+    ignored: &[(PathBuf, Kind)],
+) -> Result<()> {
+    if ignored.is_empty() {
+        return Ok(());
+    }
+    let mut there: Vec<(&Path, Kind)> = Vec::new();
+    let mut asked: Vec<Vec<u8>> = Vec::new();
+    for (path, planned) in ignored {
+        let now = see(&folder.join(path));
+        if now == Kind::Missing {
+            continue;
+        }
+        if now != *planned {
+            return Err(nothing_changed(format!(
+                "'{}' was replaced by something else while the worktree was being looked at",
+                path.display()
+            )));
+        }
+        let Some(name) = crate::paths::name_bytes(path.as_os_str()) else {
+            return Err(nothing_changed(format!("'{}' is not a path here", path.display())));
+        };
+        // as the plan asks: a folder as a folder, a link as a file and as a folder
+        let as_folder = [name.as_slice(), b"/"].concat();
+        asked.push(if now == Kind::Dir { as_folder.clone() } else { name });
+        asked.push(as_folder);
+        there.push((path, now));
+    }
+    let answers = git.paths_ignored_bytes(opened, &asked);
+    for ((path, kind), answer) in there.iter().zip(answers.chunks(2)) {
+        let still = answer[0] == IgnoreAnswer::Ignored || (*kind == Kind::Link && answer[1] == IgnoreAnswer::Ignored);
+        if !still {
+            return Err(nothing_changed(format!(
+                "'{}' is not ignored any more: a rule changed while the worktree was being looked at",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The names are bytes, as Git has them: a name that is not text is a file like any other. `tracked`: the paths of the
+/// index that is proved.
 fn plan_leftovers(
     git: &Git,
     opened: &RepositoryLocation,
     folder: &Path,
-    index: &git2::Index,
+    tracked: &[Vec<u8>],
     fold: bool,
 ) -> Result<Leftovers> {
     // with `core.ignorecase` a name on the disk that differs from the index's only in capitals is that file
@@ -657,11 +753,11 @@ fn plan_leftovers(
     // the folders that hold a tracked file: an ignored one among them is not deleted whole (the writer takes its
     // committed files out, after they are proven) but looked into
     let mut holding: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-    for entry in index.iter() {
-        for (at, _) in entry.path.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
-            holding.insert(folded(&entry.path[..at]));
+    for path in tracked {
+        for (at, _) in path.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
+            holding.insert(folded(&path[..at]));
         }
-        files.insert(folded(&entry.path));
+        files.insert(folded(path));
     }
     let shown = |path: &[u8]| String::from_utf8_lossy(path).into_owned();
     let unreadable = |dir: &[u8], error: &std::io::Error| {
@@ -688,9 +784,14 @@ fn plan_leftovers(
                     continue;
                 };
                 let relative = if dir.is_empty() { name } else { [dir.as_slice(), &name].join(&b'/') };
+                let tracked = files.contains(&folded(&relative));
+                // tracked: the writer's (for a plain file the listing itself says that it is no folder)
+                if tracked && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                    continue;
+                }
                 let kind = see(&at.join(entry.file_name()));
-                if files.contains(&folded(&relative)) && kind != Kind::Dir {
-                    continue; // tracked: the writer's
+                if tracked && kind != Kind::Dir {
+                    continue;
                 }
                 children.push((relative, kind));
             }
@@ -718,7 +819,7 @@ fn plan_leftovers(
         for ((path, kind), answer) in children.into_iter().zip(answers) {
             match answer {
                 IgnoreAnswer::Ignored if kind == Kind::Dir && holding.contains(&folded(&path)) => level.push(path),
-                IgnoreAnswer::Ignored => plan.ignored.push(path_of(&path)?),
+                IgnoreAnswer::Ignored => plan.ignored.push((path_of(&path)?, kind)),
                 IgnoreAnswer::CannotTell(reason) if kind == Kind::Link => {
                     return Err(unsupported_error(
                         REMOVE,

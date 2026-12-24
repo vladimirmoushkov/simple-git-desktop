@@ -332,6 +332,71 @@ fn core_safecrlf_true_does_not_change_the_patch() {
     assert!(!lines.is_empty());
 }
 
+/// The older `crlf` attribute, which counts where `text` says nothing, and a word for `text` that Git does not know: the edited
+/// file is compared as Git stores it.
+#[test]
+fn a_diff_follows_the_older_crlf_attribute_and_passes_over_unknown_words() {
+    let world = world("native_older_attribute", |sandbox, path| {
+        sandbox.write(
+            path,
+            ".gitattributes",
+            "a.txt crlf\nb.txt -crlf\nc.txt crlf=input\nd.txt crlf=auto\ne.txt text=other\nf.txt text=other crlf\n\
+             g.txt -crlf eol=lf\nh.txt -text crlf\n",
+        );
+        for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+            sandbox.write(path, &format!("{name}.txt"), "one\ntwo\n");
+        }
+        sandbox.commit(path, "base");
+        for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+            sandbox.write_bytes(path, &format!("{name}.txt"), b"one\r\ntwo\r\nthree\r\n");
+        }
+    });
+    for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        let request = request(&world, &format!("{name}.txt"), DiffKind::Worktree);
+        assert!(!same(&world, name, &request).is_empty());
+    }
+}
+
+/// A `core.eol` that Git passes over, and `working-tree-encoding` in each form: only the one without a value is refused, which
+/// stops Git, too.
+#[test]
+fn a_diff_goes_on_where_git_does_and_names_an_encoding_without_a_value() {
+    for (number, line) in ["eol = banana", "eol", "eol = \"\""].into_iter().enumerate() {
+        let world = world(&format!("native_eol_word_{number}"), |sandbox, path| {
+            sandbox.write(path, ".gitattributes", "* text\n");
+            sandbox.write(path, "a.txt", "one\ntwo\n");
+            sandbox.commit(path, "base");
+            sandbox.write_bytes(path, "a.txt", b"one\r\ntwo\r\nthree\r\n");
+            let config = path.join(".git").join("config");
+            let text = std::fs::read_to_string(&config).unwrap();
+            std::fs::write(&config, format!("{text}[core]\n\t{line}\n")).unwrap();
+        });
+        assert!(!same(&world, line, &request(&world, "a.txt", DiffKind::Worktree)).is_empty());
+    }
+    let world = world("native_encoding_forms", |sandbox, path| {
+        sandbox.write(
+            path,
+            ".gitattributes",
+            "a.txt working-tree-encoding=\nb.txt -working-tree-encoding\nc.txt !working-tree-encoding\n\
+             d.txt working-tree-encoding\n",
+        );
+        for name in ["a", "b", "c"] {
+            sandbox.write(path, &format!("{name}.txt"), "one\n");
+        }
+        sandbox.commit(path, "base");
+        for name in ["a", "b", "c", "d"] {
+            sandbox.write(path, &format!("{name}.txt"), "one\ntwo\n");
+        }
+    });
+    for name in ["a", "b", "c"] {
+        assert!(!same(&world, name, &request(&world, &format!("{name}.txt"), DiffKind::Worktree)).is_empty());
+    }
+    let request = request(&world, "d.txt", DiffKind::Untracked);
+    world.command.patch(&world.location, &request).expect_err("Git stops");
+    let error = world.native.patch(&world.location, &request).expect_err("refused");
+    assert!(format!("{error:#}").contains("names no encoding"), "{error:#}");
+}
+
 /// The user's `diff.suppressBlankEmpty=true` is part of an exported patch (the file a user sends on): the built-in
 /// engine writes what Git writes, and the displayed patch does not depend on it.
 #[test]
@@ -471,7 +536,14 @@ fn names_git_quotes_are_read_without_git() {
             let id = run_input(path, text, &["hash-object", "-w", "--stdin"]).trim().to_string();
             run(
                 path,
-                &["-c", "core.protectNTFS=false", "update-index", "--add", "--cacheinfo", &format!("{mode},{id},{index_path}")],
+                &[
+                    "-c",
+                    "core.protectNTFS=false",
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("{mode},{id},{index_path}"),
+                ],
             );
         };
         let first = [("a quote mark", "say \"hi\".txt")];
@@ -530,9 +602,14 @@ fn large_text_files_and_the_big_file_threshold_are_git_s() {
     );
     // above 1 KiB every side is "big": Git prints the pairs as binary
     same(&world, "a big file's commit (binary by threshold)", &commit_request(&world, "big.txt", &tip, Some(&parent)));
-    same(&world, "a big file in the working folder (binary by threshold)", &request(&world, "big.txt", DiffKind::Worktree));
+    same(
+        &world,
+        "a big file in the working folder (binary by threshold)",
+        &request(&world, "big.txt", DiffKind::Worktree),
+    );
     run(&world.path, &["config", "--unset", "core.bigFileThreshold"]);
-    let lines = same(&world, "a text file of several MiB, commit", &commit_request(&world, "big.txt", &tip, Some(&parent)));
+    let lines =
+        same(&world, "a text file of several MiB, commit", &commit_request(&world, "big.txt", &tip, Some(&parent)));
     assert!(lines.len() > 5, "no rows");
     same(&world, "a text file of several MiB, working folder", &request(&world, "big.txt", DiffKind::Worktree));
 }

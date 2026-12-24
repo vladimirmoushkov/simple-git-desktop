@@ -9,6 +9,8 @@ use gpui::{Entity, Role, TestAppContext};
 use sgd_workspace::dialogs::{AnyDialog, ConfirmationDialog};
 use sgd_workspace::workflow::SubmodulesWorkflow;
 
+use sgd_workspace::commands::{CommandRegistry, submodule_commands};
+
 use crate::controls::a11y::testing::A11yTree;
 use crate::views::test_support::{Sandbox, ViewHarness, common::run};
 
@@ -408,4 +410,28 @@ fn tab_reaches_the_header_buttons_of_the_submodules_list(cx: &mut TestAppContext
     assert_eq!(view.ringed(&buttons), Some("submodules-back"));
     view.press("enter");
     assert!(view.wait_until(|_, cx| !list.read(cx).is_open()), "Enter on Back closes the list");
+}
+
+// The count of what is lost is read behind the question: the question shows it.
+#[sgd_selfcheck_macros::view_test]
+fn remove_shows_how_many_changed_files_go_with_the_submodule(cx: &mut TestAppContext) {
+    let (_fixture, mut view, list) = open(cx, "sm_remove_drawn");
+    open_list(&mut view, &list);
+    let api = paths(&mut view, &list).iter().position(|path| path == "libs/api").unwrap();
+    let row = view.bounds(&format!("submodule:{api}")).unwrap();
+    view.click_at(row.origin.x.as_f32() + 40., row.origin.y.as_f32() + 10.);
+    assert_eq!(selected(&mut view, &list).as_deref(), Some("libs/api"));
+    let commands = view.shell.read_with(&view.cx, |shell, _| shell.commands().clone());
+    view.cx.update(|window, cx| assert!(CommandRegistry::execute(&commands, submodule_commands::REMOVE, window, cx)));
+    let dialogs = view.shell.read_with(&view.cx, |shell, _| shell.dialogs().clone());
+    assert!(view.wait_until(|_, cx| dialogs.read(cx).is_open()), "Remove did not ask");
+    let dialog = dialogs.read_with(&view.cx, |dialogs, _| dialogs.current().cloned()).unwrap();
+    let ready = dialog.clone();
+    assert!(view.wait_until(|_, cx| ready.can_accept(cx)), "nothing was counted");
+    view.settle();
+    let message =
+        dialog.downcast::<ConfirmationDialog>().unwrap().read_with(&view.cx, |dialog, _| dialog.message.to_string());
+    assert!(message.contains("2 changed files inside"), "{message}");
+    let shown = A11yTree::of(&mut view.cx).outline();
+    assert!(shown.contains(&message), "{shown}");
 }

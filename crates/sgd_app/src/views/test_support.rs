@@ -20,6 +20,7 @@
 //! }
 //! ```
 
+use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -252,6 +253,35 @@ impl ViewHarness {
     pub fn press(&mut self, keystrokes: &str) {
         self.cx.simulate_keystrokes(keystrokes);
         self.cx.run_until_parked();
+    }
+
+    /// Cancels the next write once `marker` exists, through its token, whether or not the status row offers Cancel for
+    /// it. A thread of its own does it: the test executor runs the write on the test's thread, which then waits in a
+    /// hook.
+    pub fn cancel_write_when(&mut self, marker: std::path::PathBuf) -> (Rc<Cell<bool>>, gpui::Subscription) {
+        let operations = self.shell.read_with(&self.cx, |shell, _| shell.operations().clone());
+        let found = Rc::new(Cell::new(false));
+        let seen = found.clone();
+        let subscription = self.cx.update(|_, cx| {
+            cx.observe(&operations, move |operations, cx| {
+                let write = operations.read(cx).running().iter().find(|op| op.options().exclusive);
+                if let Some(write) = write
+                    && !seen.replace(true)
+                {
+                    let (cancel, marker) = (write.cancel_token().clone(), marker.clone());
+                    std::thread::spawn(move || {
+                        for _ in 0..1500 {
+                            if marker.exists() {
+                                cancel.cancel();
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                    });
+                }
+            })
+        });
+        (found, subscription)
     }
 
     /// Runs the command `id` as its button or gesture would; false when it could not execute.

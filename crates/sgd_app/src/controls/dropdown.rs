@@ -24,9 +24,12 @@ use gpui::{
 use sgd_workspace::selectors::SelectorFilter;
 
 use super::a11y::{A11y, AccessibleExt as _, LiveSetting};
-use crate::kit::{ic, icon};
+use crate::kit::{ic, icon, middle_text, tip};
 use crate::palette::Palette;
 use crate::text_input::{TextInput, TextInputEvent, field_frame};
+
+/// The longest name that no list's width cuts: a longer one has a tooltip.
+const WHOLE_UP_TO: usize = 24;
 
 actions!(sg_dropdown, [Open, Next, Previous, Pick, Close]);
 
@@ -39,6 +42,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", Next, Some("SgDropdown")),
         KeyBinding::new("up", Previous, Some("SgDropdown")),
         KeyBinding::new("enter", Pick, Some("SgDropdown && DropdownOpen")),
+        // Only where asked for: in a dialog Enter is the default button.
+        KeyBinding::new("enter", Open, Some("SgDropdown && DropdownEnter && !DropdownOpen")),
         // In a filter field a space is text (several words narrow the list).
         KeyBinding::new("space", Pick, Some("SgDropdown && DropdownOpen && !DropdownSearch")),
         KeyBinding::new("escape", Close, Some("SgDropdown && DropdownOpen")),
@@ -95,6 +100,7 @@ pub enum DropdownEvent {
 }
 
 pub struct Dropdown {
+    open_on_enter: bool,
     fit_rows: bool,
     id: ElementId,
     label: SharedString,
@@ -129,6 +135,7 @@ impl Dropdown {
     /// `label` is the accessible name (the field's label).
     pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
+            open_on_enter: false,
             fit_rows: false,
             id: id.into(),
             label: label.into(),
@@ -152,6 +159,12 @@ impl Dropdown {
     /// for a box that is only as wide as what it shows.
     pub fn list_fits_rows(mut self) -> Self {
         self.fit_rows = true;
+        self
+    }
+
+    /// Enter opens the closed list too, as it opens the header's selectors. Not for a picker in a dialog.
+    pub fn opens_on_enter(mut self) -> Self {
+        self.open_on_enter = true;
         self
     }
 
@@ -391,6 +404,7 @@ impl Render for Dropdown {
         let context = match (self.open, searching) {
             (true, true) => "SgDropdown DropdownOpen DropdownSearch",
             (true, false) => "SgDropdown DropdownOpen",
+            _ if self.open_on_enter => "SgDropdown DropdownEnter",
             _ => "SgDropdown",
         };
         let count = self.shown.len();
@@ -431,7 +445,9 @@ impl Render for Dropdown {
                     .children(
                         item.icon.map(|path| div().flex_none().mr(px(6.)).child(icon(path, 13., palette.text_muted))),
                     )
-                    .child(div().min_w(px(0.)).truncate().child(item.label.clone()))
+                    // A long name keeps both ends; the tooltip has it whole.
+                    .child(div().min_w(px(0.)).flex().child(middle_text(item.label.clone(), palette.text)))
+                    .when(item.label.chars().count() > WHOLE_UP_TO, |d| d.tooltip(tip(item.label.clone())))
                     // The name gives way; the short note after it stays whole.
                     .children(item.detail.clone().map(|detail| {
                         div().flex_none().ml(px(8.)).text_size(px(12.)).text_color(palette.text_muted).child(detail)
@@ -531,8 +547,9 @@ impl Render for Dropdown {
                     .text_size(px(13.))
                     .text_color(fg)
                     .when(enabled, |d| d.cursor_pointer())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if !this.enabled {
+                    .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                        // With Enter bound, the click that the key makes on its release would close the list again.
+                        if !this.enabled || (this.open_on_enter && matches!(event, gpui::ClickEvent::Keyboard(_))) {
                             return;
                         }
                         window.focus(&this.focus, cx);
@@ -545,7 +562,7 @@ impl Render for Dropdown {
                     .children(
                         label_icon.map(|path| div().flex_none().mr(px(-2.)).child(icon(path, 13., palette.text_muted))),
                     )
-                    .child(div().truncate().child(label))
+                    .child(div().min_w(px(0.)).flex().child(middle_text(label.clone(), fg)))
                     .children(label_detail.map(|detail| {
                         div()
                             .flex_1()

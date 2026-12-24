@@ -7,8 +7,11 @@
 //! that file before it removes the loose ones. What this module does not understand (a link among the folders, a
 //! `packed-refs` that is not as Git writes it, reftables) makes it ask libgit2 for every name.
 
+use crate::network_packed as packed;
 use crate::object_id::Format;
+use crate::process::git_error;
 use crate::ref_store::has_tables;
+use anyhow::Result;
 use git2::{Oid, ReferenceType, Repository};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -30,19 +33,29 @@ struct Listed {
 }
 
 impl<'a> Current<'a> {
-    pub fn read(repo: &'a Repository) -> Current<'a> {
-        Current { repo, listed: list(repo) }
+    /// An error when `packed-refs` is there and cannot be read: "no such reference" would let a branch be overwritten that
+    /// must not be.
+    pub fn read(repo: &'a Repository) -> Result<Current<'a>> {
+        Ok(Current { repo, listed: list(repo)? })
     }
 
     pub fn has_tables(&self) -> bool {
         has_tables(self.repo.commondir())
     }
 
-    /// The object the reference `name` leads to; `None` when there is no such reference, or none that can be read.
-    pub fn id(&self, name: &str) -> Option<Oid> {
+    /// A loose reference with a name that no reference can have. Git fetches nothing while there is one, and names it. A file or
+    /// folder that begins with a dot or ends with `.lock` is none of its references. (`tests/native_offered_names.rs`)
+    pub fn impossible(&self) -> Option<&str> {
+        let ignored = |name: &str| name.split('/').any(|part| part.starts_with('.') || part.ends_with(".lock"));
+        let mut names = self.listed.iter().flat_map(|listed| &listed.loose).map(String::as_str);
+        names.find(|name| !git2::Reference::is_valid_name(name) && !ignored(name))
+    }
+
+    /// The object the reference `name` leads to; `None` when there is no such reference. One that cannot be read is an error.
+    pub fn id(&self, name: &str) -> Result<Option<Oid>> {
         match &self.listed {
-            Some(listed) if listed.has_no_file(name) => listed.packed.get(name).copied(),
-            _ => self.repo.refname_to_id(name).ok(),
+            Some(listed) if listed.has_no_file(name) => Ok(listed.packed.get(name).copied()),
+            _ => id_of(self.repo, name),
         }
     }
 
@@ -55,8 +68,8 @@ impl<'a> Current<'a> {
     }
 
     /// What keeps a reference `name` from being written: a reference with the name of one of its folders, or, for a new one,
-    /// references in a folder of its name. Git looks for them in `packed-refs` as well (`refs_verify_refnames_available`),
-    /// where no file is in the way. (Reftables: their own writer looks.)
+    /// references in a folder of its name. Git is stopped by those in `packed-refs` as well,
+    /// where no file is in the way (`tests/native_fetch_unchanged.rs`). (Reftables: their own writer looks.)
     pub fn in_the_way(&self, name: &str) -> Option<String> {
         if self.has_tables() {
             return None;
@@ -65,7 +78,7 @@ impl<'a> Current<'a> {
         if above.is_some() {
             return above.map(str::to_string);
         }
-        let below = self.id(name).is_none()
+        let below = matches!(self.id(name), Ok(None))
             && match &self.listed {
                 Some(listed) => {
                     let name = if listed.folds { name.to_lowercase() } else { name.to_string() };
@@ -120,20 +133,55 @@ impl Listed {
     }
 }
 
-fn list(repo: &Repository) -> Option<Listed> {
+/// The reference `name`, asked of libgit2; `None` only when there is none. One that is there and cannot be read is an error, as
+/// for Git, whose fetch ends there: its file is empty, has no id or cannot be opened, or `packed-refs` cannot be read.
+/// (`tests/native_unreadable_references.rs`)
+pub(crate) fn found<'r>(repo: &'r Repository, name: &str) -> Result<Option<git2::Reference<'r>>> {
+    asked(repo, name, || repo.find_reference(name))
+}
+
+/// What the reference `name` leads to, read as [`found`] does.
+pub(crate) fn id_of(repo: &Repository, name: &str) -> Result<Option<Oid>> {
+    asked(repo, name, || repo.refname_to_id(name))
+}
+
+fn asked<T>(repo: &Repository, name: &str, ask: impl Fn() -> std::result::Result<T, git2::Error>) -> Result<Option<T>> {
+    let common = repo.commondir();
+    let file = common.join(name);
+    let mut answer = ask();
+    if answer.is_err() && !has_tables(common) {
+        // (waits for a program that holds one of the files for a moment, as Windows allows; then once more)
+        packed::can_be_read(common)?;
+        if !file.is_dir() && packed::patiently(|| std::fs::read(&file)).is_ok() {
+            answer = ask();
+        }
+    }
+    match answer {
+        Ok(answer) => Ok(Some(answer)),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),
+        // (a folder is no reference)
+        Err(_) if file.is_dir() => Ok(None),
+        Err(error) => Err(git_error(
+            format!("fatal: the reference {name} cannot be read: {}", crate::config_value::said(&error)),
+            128,
+        )),
+    }
+}
+
+/// `None`: libgit2 has to be asked.
+fn list(repo: &Repository) -> Result<Option<Listed>> {
     let common = repo.commondir();
     if has_tables(common) {
-        return None;
+        return Ok(None);
     }
     let folds = crate::network_packed::ignores_case(repo) || cfg!(any(windows, target_os = "macos"));
     let mut loose = HashSet::new();
-    walk(&common.join("refs"), "refs", folds, &mut loose)?;
-    let packed = match std::fs::read(common.join("packed-refs")) {
-        Ok(bytes) => packed(&bytes, Format::of(repo).ok()?)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
-        Err(_) => return None,
-    };
-    Some(Listed { folds, loose, packed, folders: OnceCell::new() })
+    if walk(&common.join("refs"), "refs", folds, &mut loose).is_none() {
+        return Ok(None);
+    }
+    let bytes = packed::read_file(common)?.unwrap_or_default();
+    let packed = Format::of(repo).ok().and_then(|ids| packed_ids(&bytes, ids));
+    Ok(packed.map(|packed| Listed { folds, loose, packed, folders: OnceCell::new() }))
 }
 
 /// Adds the names of the files below `folder`. `None` when something is there that is neither a folder nor a file.
@@ -161,7 +209,7 @@ fn walk(folder: &Path, prefix: &str, folds: bool, loose: &mut HashSet<String>) -
 }
 
 /// The references in the text of `packed-refs`. `None` when a line is not as Git writes it.
-fn packed(bytes: &[u8], ids: Format) -> Option<HashMap<String, Oid>> {
+fn packed_ids(bytes: &[u8], ids: Format) -> Option<HashMap<String, Oid>> {
     let mut found = HashMap::with_capacity(bytes.len() / (ids.hex_len() + 24));
     if !bytes.is_empty() && !bytes.ends_with(b"\n") {
         return None;
@@ -234,15 +282,16 @@ mod tests {
         let same = |what: &str, listed: bool| {
             // (another handle: libgit2 keeps `packed-refs` in memory)
             let repo = Repository::open(&root).unwrap();
-            let current = Current::read(&repo);
+            let current = Current::read(&repo).unwrap();
             assert_eq!(current.listed.is_some(), listed, "{what}");
             for name in names {
-                assert_eq!(current.id(name), repo.refname_to_id(name).ok(), "{what}: {name}");
+                assert_eq!(current.id(name).ok().flatten(), repo.refname_to_id(name).ok(), "{what}: {name}");
+                assert_eq!(current.id(name).is_err(), name == "refs/remotes/o/broken", "{what}: {name}");
                 assert_eq!(current.has(name), repo.find_reference(name).is_ok(), "{what}: {name}");
                 let symbolic = ["refs/remotes/o/HEAD", "refs/remotes/o/nowhere", "HEAD"].contains(&name);
                 assert_eq!(current.is_symbolic(name), symbolic, "{what}: {name}");
             }
-            current.id("refs/remotes/o/packed")
+            current.id("refs/remotes/o/packed").unwrap()
         };
         assert_eq!(same("no packed-refs", true), None);
         std::fs::write(common.join("packed-refs"), &text).unwrap();
@@ -256,7 +305,7 @@ mod tests {
         {
             std::os::unix::fs::symlink(common.join("refs/remotes/o"), common.join("refs/remotes/link")).unwrap();
             assert_eq!(same("a link among the folders", false), Some(a));
-            assert_eq!(Current::read(&repo).id("refs/remotes/link/loose"), Some(b));
+            assert_eq!(Current::read(&repo).unwrap().id("refs/remotes/link/loose").unwrap(), Some(b));
         }
         let _ = std::fs::remove_dir_all(&root);
     }

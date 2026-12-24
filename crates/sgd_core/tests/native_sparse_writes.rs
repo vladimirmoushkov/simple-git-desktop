@@ -1,0 +1,2176 @@
+//! Merge, cherry-pick, stash, undo, worktree add and submodules in a sparse checkout, against Git, and what is left of
+//! switching (submodules, a move that was interrupted): the same actions in two copies of a disposable repository, and after
+//! each one the entries with their skip-worktree bits, the files, HEAD, the references and the status are compared. What Git
+//! does in these cases is written down in `artifacts/nogit/design/sparse-*-behaviour.md`; the switch itself is in
+//! `native_sparse_switch.rs`.
+//!
+//! - **Git loses a person's file:** the engine has to refuse, name the file and change nothing. Giving up a merge is the
+//!   exception: it has to name the file beforehand (`merge_to_abort`) and then does as Git.
+//! - **Git's undo leaves files out of the next commit:** the engine names them and asks first (`undo_that_asks`).
+//! - **A conflict outside is marked as resolved and its file is not there:** the engine has to say that it would be recorded as
+//!   deleted and ask first (`deletion_that_asks`).
+//! - **Git refuses or fails:** the engine has to end with an error too, with nothing changed or with what Git leaves.
+//!
+//! The `..._can_be_met` tests run without our engine: Git stands in for it. Submodule updates, the squash and the undo work
+//! already. The others wait for the code (`refuse_sparse_checkout`) and are ignored until then; each group goes with its own step. The generated ones read
+//! `SPARSE_WRITES_SEED` and `SPARSE_WRITES_ROUNDS`.
+#![cfg(unix)]
+
+#[path = "common/mod.rs"]
+mod common;
+#[path = "native_write/rawindex.rs"]
+#[allow(dead_code)]
+mod rawindex;
+#[path = "native_local_writes/support.rs"]
+mod support;
+
+use rawindex::RawIndex;
+use sgd_core::{Cancel, Change, CherryPickOptions, ConflictSide, UndoLeavesOut, undo_leaves_out};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use support::*;
+
+const CONE: &str = "/*\n!/*/\n/in/\n";
+/// [`CONE`] and the folder that it leaves out.
+const WIDE: &str = "/*\n!/*/\n/in/\n/out/\n";
+/// [`CONE`] without `in/deep`.
+const NARROW: &str = "/*\n!/*/\n/in/\n!/in/*/\n";
+/// A person's text.
+const MINE: &str = "mine\n";
+/// Every step has its own time, so that the commits of both copies are the same.
+const START: i64 = T0 + 1000;
+
+#[derive(Clone, Debug)]
+enum Act {
+    Switch(&'static str),
+    Merge(&'static str),
+    AbortMerge,
+    Pick(&'static str),
+    AbortPick,
+    SkipPick,
+    ContinuePick,
+    Take(&'static str, ConflictSide),
+    Stage(&'static str),
+    /// The person marks this conflict as resolved, by what is on the disk.
+    Resolve(&'static str),
+    /// The same in one call with an ordinary file outside: the conflict is recorded, the other file is refused.
+    ResolveWith(&'static str, &'static str),
+    Commit,
+    /// With untracked files, or without.
+    Stash(bool),
+    Apply,
+    Undo,
+    /// A worktree beside the checkout: with a new branch at HEAD (None), or of this branch.
+    AddWorktree(Option<&'static str>),
+    /// `git submodule update`, with `--init` for the named ones.
+    Submodules(&'static [&'static str]),
+    LatestSubmodule(&'static str),
+    /// What a person does, in both copies; the words are for the printed run.
+    #[allow(dead_code)]
+    By(&'static str, fn(&Path)),
+}
+use Act::*;
+
+impl Act {
+    /// Whether Git stopped at a conflict, its work done. Every other failure is a refusal: exit code 1 alone does not tell,
+    /// a fast-forward that is refused has it too.
+    fn stopped(&self, d: &Path, git: &Out) -> bool {
+        matches!(self, Merge(_) | Pick(_) | SkipPick | ContinuePick | Apply)
+            && git.code == 1
+            && !git_ok(d, &["ls-files", "--unmerged"]).is_empty()
+    }
+}
+
+struct Case {
+    name: &'static str,
+    setup: fn(&Path),
+    runs: Vec<Vec<Act>>,
+    /// The files of a person that Git loses, one for each run in which it does.
+    lost: Vec<&'static str>,
+}
+
+fn case(name: &'static str, setup: fn(&Path), runs: Vec<Vec<Act>>) -> Case {
+    Case { name, setup, runs, lost: Vec::new() }
+}
+
+fn loses(files: &[&'static str], mut case: Case) -> Case {
+    case.lost = files.to_vec();
+    case
+}
+
+/// The same actions by a merge and by a cherry-pick.
+fn both(branch: &'static str) -> Vec<Vec<Act>> {
+    vec![vec![Merge(branch)], vec![Pick(branch)]]
+}
+
+/// [`both`], each given up afterwards.
+fn given_up(branch: &'static str) -> Vec<Vec<Act>> {
+    vec![vec![Merge(branch), AbortMerge], vec![Pick(branch), AbortPick]]
+}
+
+// ---- the repositories ------------------------------------------------------------------------------------------------
+
+/// The copy of Git and ours, each in a folder of its own, so that what stands beside a checkout has the same name in both.
+fn empty_pair(sb: &Sandbox) -> Pair {
+    let pair = Pair { git: sb.path("git").join("r"), native: sb.path("native").join("r") };
+    pair.both(|d| {
+        std::fs::create_dir_all(d).unwrap();
+        git_ok(d, &["init", "-q", "--initial-branch=main"]);
+        git_ok(d, &["config", "user.name", COMMITTER.0]);
+        git_ok(d, &["config", "user.email", COMMITTER.1]);
+        git_ok(d, &["config", "core.autocrlf", "false"]);
+    });
+    pair
+}
+
+fn beside(d: &Path, name: &str) -> PathBuf {
+    d.parent().unwrap().join(name)
+}
+
+fn remove(d: &Path, name: &str) {
+    let path = d.join(name);
+    if path.is_dir() && !path.is_symlink() {
+        std::fs::remove_dir_all(path).unwrap();
+    } else {
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+fn commit_all(d: &Path, message: &str, time: i64) {
+    git_ok(d, &["add", "-A", "--sparse"]);
+    git_dated_ok(d, time, &["commit", "-q", "--allow-empty", "-m", message]);
+}
+
+fn branch(d: &Path, name: &str, from: &str, change: &dyn Fn()) {
+    git_ok(d, &["switch", "-q", "-c", name, from]);
+    change();
+    commit_all(d, name, T0 + 60);
+    git_ok(d, &["switch", "-q", "main"]);
+}
+
+fn patterns(d: &Path, cone: bool, text: &str) {
+    git_ok(d, &["config", "core.sparseCheckoutCone", if cone { "true" } else { "false" }]);
+    std::fs::write(git_dir(d).join("info/sparse-checkout"), text).unwrap();
+}
+
+fn sparse(d: &Path) {
+    git_ok(d, &["config", "core.sparseCheckout", "true"]);
+    std::fs::create_dir_all(git_dir(d).join("info")).unwrap();
+    patterns(d, true, CONE);
+    git_ok(d, &["read-tree", "-mu", "HEAD"]);
+}
+
+fn base_files(d: &Path) {
+    for (name, text) in [
+        ("top.txt", "top\n"),
+        ("in/a.txt", "a\n"),
+        ("in/deep/b.txt", "b\n"),
+        ("out/c.txt", "c\n"),
+        ("out/d.txt", "d\n"),
+        ("out/deep/e.txt", "e\n"),
+    ] {
+        write(d, name, text);
+    }
+}
+
+/// `plain` of the merges, `many` of the moves.
+fn many_changes(d: &Path) {
+    write(d, "in/a.txt", "a2\n");
+    write(d, "out/c.txt", "c2\n");
+    write(d, "in/new.txt", "new\n");
+    write(d, "out/new.txt", "new\n");
+    remove(d, "out/d.txt");
+}
+
+const OURS: &str = "ours\n2\n3\n4\n5\n";
+
+fn merge_base(d: &Path) {
+    base_files(d);
+    write(d, "in/m.txt", "1\n2\n3\n4\n5\n");
+    write(d, "out/m.txt", "1\n2\n3\n4\n5\n");
+    commit_all(d, "start", T0);
+    git_ok(d, &["branch", "start"]);
+    write(d, "in/m.txt", OURS);
+    write(d, "out/m.txt", OURS);
+    write(d, "out/both.txt", "ours\n");
+    commit_all(d, "ours", T0 + 30);
+    let theirs = |name: &str| write(d, name, "theirs\n2\n3\n4\n5\n");
+    branch(d, "plain", "start", &|| many_changes(d));
+    branch(d, "content", "start", &|| {
+        write(d, "in/m.txt", "1\n2\n3\n4\ntheirs\n");
+        write(d, "out/m.txt", "1\n2\n3\n4\ntheirs\n");
+    });
+    branch(d, "outside", "start", &|| {
+        theirs("out/m.txt");
+        write(d, "in/a.txt", "a2\n");
+    });
+    branch(d, "inside", "start", &|| {
+        theirs("in/m.txt");
+        write(d, "out/c.txt", "c2\n");
+    });
+    branch(d, "deleted", "start", &|| remove(d, "out/m.txt"));
+    branch(d, "added", "start", &|| write(d, "out/both.txt", "theirs\n"));
+    branch(d, "movedin", "start", &|| std::fs::rename(d.join("out/m.txt"), d.join("in/r.txt")).unwrap());
+    branch(d, "movedout", "start", &|| std::fs::rename(d.join("in/m.txt"), d.join("out/r.txt")).unwrap());
+}
+
+fn plain_base(d: &Path) {
+    base_files(d);
+    commit_all(d, "base", T0);
+    branch(d, "many", "main", &|| {
+        many_changes(d);
+        remove(d, "in/deep/b.txt");
+        write(d, "z.txt", "z\n");
+    });
+}
+
+fn undo_base(d: &Path) {
+    base_files(d);
+    commit_all(d, "one", T0);
+    many_changes(d);
+    remove(d, "in/deep/b.txt");
+    commit_all(d, "two", T0 + 30);
+}
+
+/// The commits `lib 1` and `lib 2` of the submodules' repository, which both copies share.
+fn library(d: &Path) -> (PathBuf, [String; 2]) {
+    let lib = d.parent().unwrap().parent().unwrap().join("lib");
+    if !lib.exists() {
+        std::fs::create_dir_all(&lib).unwrap();
+        git_ok(&lib, &["init", "-q", "--initial-branch=main"]);
+        for n in [1, 2] {
+            write(&lib, "f.txt", &format!("lib {n}\n"));
+            commit_all(&lib, &format!("lib {n}"), T0 + n);
+        }
+    }
+    let id = |spec: &str| git_ok(&lib, &["rev-parse", spec]).trim().to_string();
+    let ids = [id("main~1"), id("main")];
+    (lib, ids)
+}
+
+const SUBS: [&str; 2] = ["in/sub", "out/sub"];
+
+fn record(d: &Path, id: &str, paths: &[&str]) {
+    for path in paths {
+        git_ok(d, &["update-index", "--add", "--cacheinfo", &format!("160000,{id},{path}")]);
+    }
+}
+
+fn submodule_base(d: &Path) {
+    allow_file_protocol();
+    let (lib, [one, two]) = library(d);
+    base_files(d);
+    for path in SUBS {
+        git_ok(d, &["submodule", "--quiet", "add", lib.to_str().unwrap(), path]);
+        git_ok(&d.join(path), &["checkout", "-q", &one]);
+    }
+    commit_all(d, "base", T0);
+    let made = |name: &str, change: &dyn Fn()| {
+        git_ok(d, &["switch", "-q", "-c", name, "main"]);
+        change();
+        git_dated_ok(d, T0 + 60, &["commit", "-q", "--allow-empty", "-m", name]);
+        git_ok(d, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        git_ok(d, &["reset", "-q"]);
+    };
+    made("same", &|| ());
+    made("moved", &|| record(d, &two, &SUBS));
+    made("added", &|| record(d, &one, &["in/sub2", "out/sub2"]));
+    made("removed", &|| drop(git_ok(d, &["rm", "-q", "--cached", "in/sub", "out/sub"])));
+    made("replaced", &|| {
+        git_ok(d, &["rm", "-q", "--cached", "in/sub", "out/sub"]);
+        let blob = git_ok(d, &["rev-parse", "main:top.txt"]);
+        for path in SUBS {
+            git_ok(d, &["update-index", "--add", "--cacheinfo", &format!("100644,{},{path}", blob.trim())]);
+        }
+    });
+}
+
+/// Git reads this for the clone of a submodule from the global configuration, which only this program's repositories use.
+fn allow_file_protocol() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| std::fs::write(&environment().global, "[protocol \"file\"]\n\tallow = always\n").unwrap());
+}
+
+// ---- what a person did -------------------------------------------------------------------------------------------------
+
+fn mine(d: &Path, names: &[&str]) {
+    names.iter().for_each(|name| write(d, name, MINE));
+}
+
+fn ignore(d: &Path, line: &str) {
+    std::fs::write(git_dir(d).join("info/exclude"), format!("{line}\n")).unwrap();
+}
+
+fn expect_files(d: &Path) {
+    git_ok(d, &["config", "sparse.expectFilesOutsideOfPatterns", "true"]);
+}
+
+fn link_out(d: &Path, files: &[&str]) {
+    let away = beside(d, "away");
+    std::fs::create_dir_all(&away).unwrap();
+    mine(&away, files);
+    std::os::unix::fs::symlink("../away", d.join("out")).unwrap();
+}
+
+fn stage_text(d: &Path, name: &str) {
+    write(d, name, "staged\n");
+    git_ok(d, &["add", "--sparse", name]);
+}
+
+fn staged_only(d: &Path, name: &str) {
+    stage_text(d, name);
+    remove(d, name);
+}
+
+/// A commit that changes `name`; a file outside is taken away again.
+fn later(d: &Path, name: &str) {
+    write(d, name, "later\n");
+    git_ok(d, &["add", "--sparse", name]);
+    git_dated_ok(d, T0 + 90, &["commit", "-q", "-m", "later"]);
+    if name.starts_with("out/") {
+        remove(d, name);
+        git_ok(d, &["update-index", "--skip-worktree", name]);
+    }
+}
+
+fn no_patterns(d: &Path) {
+    std::fs::remove_file(git_dir(d).join("info/sparse-checkout")).unwrap();
+}
+
+// ---- the cases -----------------------------------------------------------------------------------------------------------
+
+fn merge_cases() -> Vec<Case> {
+    let mut all = vec![
+        case("plain", sparse, both("plain")),
+        case("content", sparse, both("content")),
+        case("conflict outside", sparse, given_up("outside")),
+        case("conflict outside, the pick is skipped", sparse, vec![vec![Pick("outside"), SkipPick]]),
+        case("conflict inside", sparse, given_up("inside")),
+        case(
+            "conflict inside, resolved by a side",
+            sparse,
+            vec![
+                vec![Merge("inside"), Take("in/m.txt", ConflictSide::Theirs), Commit],
+                vec![Merge("inside"), Take("in/m.txt", ConflictSide::Ours), Commit],
+                vec![Pick("inside"), Take("in/m.txt", ConflictSide::Theirs), ContinuePick],
+            ],
+        ),
+        case(
+            "conflict outside, resolved by a side",
+            sparse,
+            vec![
+                vec![Merge("outside"), Take("out/m.txt", ConflictSide::Theirs), Commit],
+                vec![Merge("outside"), Take("out/m.txt", ConflictSide::Ours), Commit],
+                vec![Pick("outside"), Take("out/m.txt", ConflictSide::Theirs), ContinuePick],
+                vec![Merge("added"), Take("out/both.txt", ConflictSide::Theirs), Commit],
+            ],
+        ),
+        case(
+            "conflict inside, resolved by hand",
+            sparse,
+            vec![
+                vec![Merge("inside"), By("resolve", |d| write(d, "in/m.txt", "resolved\n")), Stage("in/m.txt"), Commit],
+                vec![
+                    Pick("inside"),
+                    By("resolve", |d| write(d, "in/m.txt", "resolved\n")),
+                    Stage("in/m.txt"),
+                    ContinuePick,
+                ],
+            ],
+        ),
+        case("deleted there, changed here, outside", sparse, given_up("deleted")),
+        case("added on both sides, outside", sparse, given_up("added")),
+        case("moved in", sparse, both("movedin")),
+        case("moved out", sparse, both("movedout")),
+        case(
+            "the file in conflict is there again, edited",
+            |d| (sparse(d), mine(d, &["out/m.txt"])).1,
+            both("outside"),
+        ),
+        case("a merged file is there again, edited", |d| (sparse(d), mine(d, &["out/m.txt"])).1, both("content")),
+        case("a merged file is there again, clean", |d| (sparse(d), write(d, "out/m.txt", OURS)).1, both("content")),
+        case("an unconcerned file is there again, edited", |d| (sparse(d), mine(d, &["out/m.txt"])).1, both("plain")),
+        case("the same with a conflict inside", |d| (sparse(d), mine(d, &["out/m.txt"])).1, given_up("inside")),
+        case("a file that changes is there again, edited", |d| (sparse(d), mine(d, &["out/c.txt"])).1, both("plain")),
+        case("a file that goes is there again, edited", |d| (sparse(d), mine(d, &["out/d.txt"])).1, both("plain")),
+        case(
+            "an unconcerned file is there again, clean",
+            |d| (sparse(d), write(d, "out/deep/e.txt", "e\n")).1,
+            both("plain"),
+        ),
+        case(
+            "the same with a conflict outside",
+            |d| (sparse(d), write(d, "out/deep/e.txt", "e\n")).1,
+            given_up("outside"),
+        ),
+        case("untracked where a new file comes, outside", |d| (sparse(d), mine(d, &["out/new.txt"])).1, both("plain")),
+        loses(
+            &["in/new.txt"; 2],
+            case(
+                "untracked where a new file comes, inside",
+                |d| (sparse(d), mine(d, &["in/new.txt"])).1,
+                both("plain"),
+            ),
+        ),
+        loses(
+            &["in/new.txt/own.txt"; 2],
+            case("an untracked folder there", |d| (sparse(d), mine(d, &["in/new.txt/own.txt"])).1, both("plain")),
+        ),
+        loses(
+            &["in/r.txt"; 2],
+            case("untracked where a moved file comes in", |d| (sparse(d), mine(d, &["in/r.txt"])).1, both("movedin")),
+        ),
+        case("untracked where a moved file goes out", |d| (sparse(d), mine(d, &["out/r.txt"])).1, both("movedout")),
+        case("untracked beside left-out files", |d| (sparse(d), mine(d, &["out/own.txt"])).1, given_up("outside")),
+        case(
+            "a link for the folder outside, a file behind it",
+            |d| (sparse(d), link_out(d, &["m.txt", "own.txt"])).1,
+            vec![vec![Merge("outside")], vec![Pick("outside")], vec![Merge("plain")], vec![Pick("plain")]],
+        ),
+        case("a link to an empty folder", |d| (sparse(d), link_out(d, &[])).1, both("plain")),
+        loses(
+            &["out"; 2],
+            case("the same with a conflict outside", |d| (sparse(d), link_out(d, &[])).1, both("outside")),
+        ),
+        case("patterns now hold the folder outside", |d| (sparse(d), patterns(d, true, WIDE)).1, both("plain")),
+        case("the same with a conflict there", |d| (sparse(d), patterns(d, true, WIDE)).1, both("outside")),
+        case(
+            "the same, an edited file there",
+            |d| {
+                sparse(d);
+                patterns(d, true, WIDE);
+                mine(d, &["out/deep/e.txt"]);
+            },
+            both("plain"),
+        ),
+        case("patterns no longer hold in/deep", |d| (sparse(d), patterns(d, true, NARROW)).1, both("plain")),
+        case("the same with a conflict", |d| (sparse(d), patterns(d, true, NARROW)).1, both("inside")),
+        case(
+            "the same, an edited file there",
+            |d| {
+                sparse(d);
+                patterns(d, true, NARROW);
+                mine(d, &["in/deep/b.txt"]);
+            },
+            both("plain"),
+        ),
+        loses(
+            &["out/m.txt"; 2],
+            case(
+                "files expected outside, the one in conflict is edited",
+                |d| {
+                    sparse(d);
+                    expect_files(d);
+                    mine(d, &["out/m.txt"]);
+                },
+                both("outside"),
+            ),
+        ),
+        case(
+            "files expected outside, a merged one is edited",
+            |d| {
+                sparse(d);
+                expect_files(d);
+                mine(d, &["out/m.txt"]);
+            },
+            both("content"),
+        ),
+        case(
+            "files expected outside, an unconcerned one is edited",
+            |d| {
+                sparse(d);
+                expect_files(d);
+                mine(d, &["out/deep/e.txt"]);
+            },
+            [both("plain"), given_up("outside")].concat(),
+        ),
+        case("a staged change outside without its file", |d| (sparse(d), staged_only(d, "out/c.txt")).1, both("plain")),
+        case(
+            "a left-out file is written during a conflict",
+            sparse,
+            vec![
+                vec![Merge("inside"), By("edit", |d| mine(d, &["out/c.txt"])), AbortMerge],
+                vec![Merge("inside"), By("edit", |d| mine(d, &["out/deep/e.txt"])), AbortMerge],
+                vec![Pick("inside"), By("edit", |d| mine(d, &["out/c.txt"])), AbortPick],
+                vec![Pick("inside"), By("edit", |d| mine(d, &["out/deep/e.txt"])), AbortPick],
+            ],
+        ),
+        loses(
+            &["out/m.txt"],
+            case(
+                "the file in conflict outside is edited, then the merge is given up",
+                sparse,
+                vec![vec![Merge("outside"), By("edit", |d| mine(d, &["out/m.txt"])), AbortMerge]],
+            ),
+        ),
+        case("no pattern file", |d| (sparse(d), no_patterns(d)).1, [both("plain"), both("outside")].concat()),
+    ];
+    all.push(case(
+        "ignored where a new file comes, inside",
+        |d| {
+            sparse(d);
+            mine(d, &["in/new.txt"]);
+            ignore(d, "new.txt");
+        },
+        both("plain"),
+    ));
+    all
+}
+
+fn stash_cases() -> Vec<Case> {
+    let there_and_back = || vec![vec![Stash(false), Apply]];
+    let with_untracked = || vec![vec![Stash(true), Apply]];
+    vec![
+        case(
+            "a file inside is edited",
+            |d| (sparse(d), mine(d, &["in/a.txt"])).1,
+            vec![
+                vec![Stash(false), Apply],
+                vec![Stash(false), By("commit inside", |d| later(d, "in/a.txt")), Apply],
+                vec![Stash(false), By("commit outside", |d| later(d, "out/c.txt")), Apply],
+            ],
+        ),
+        case(
+            "staged and edited",
+            |d| {
+                sparse(d);
+                stage_text(d, "in/a.txt");
+                mine(d, &["in/a.txt"]);
+            },
+            there_and_back(),
+        ),
+        case(
+            "a left-out file is there again, edited",
+            |d| (sparse(d), mine(d, &["out/c.txt"])).1,
+            vec![
+                vec![Stash(false), Apply],
+                vec![Stash(false), By("commit it", |d| later(d, "out/c.txt")), Apply],
+                vec![Stash(false), By("another edit", |d| write(d, "out/c.txt", "other\n")), Apply],
+                vec![Stash(false), By("the old text", |d| write(d, "out/c.txt", "c\n")), Apply],
+            ],
+        ),
+        case(
+            "the same and one inside",
+            |d| (sparse(d), mine(d, &["out/c.txt", "in/a.txt"])).1,
+            vec![
+                vec![Stash(false), Apply],
+                vec![Stash(false), By("another edit", |d| write(d, "in/a.txt", "other\n")), Apply],
+                vec![Stash(false), By("an unconcerned file", |d| write(d, "out/deep/e.txt", "other\n")), Apply],
+            ],
+        ),
+        case(
+            "a left-out file is there again, clean",
+            |d| {
+                sparse(d);
+                write(d, "out/c.txt", "c\n");
+                mine(d, &["in/a.txt"]);
+            },
+            there_and_back(),
+        ),
+        case(
+            "untracked files on both sides",
+            |d| (sparse(d), mine(d, &["out/own.txt", "in/own.txt"])).1,
+            vec![
+                vec![Stash(true), Apply],
+                vec![Stash(true), By("one is there again", |d| write(d, "out/own.txt", "other\n")), Apply],
+            ],
+        ),
+        case(
+            "an ignored file outside",
+            |d| {
+                sparse(d);
+                mine(d, &["out/own.txt", "out/x.log", "in/x.log"]);
+                ignore(d, "*.log");
+            },
+            with_untracked(),
+        ),
+        case(
+            "an untracked file outside stays",
+            |d| (sparse(d), mine(d, &["out/own.txt", "in/a.txt"])).1,
+            [there_and_back(), with_untracked()].concat(),
+        ),
+        case("staged outside without its file", |d| (sparse(d), staged_only(d, "out/c.txt")).1, there_and_back()),
+        case("staged outside with its file", |d| (sparse(d), stage_text(d, "out/c.txt")).1, there_and_back()),
+        case(
+            "staged outside with the bit",
+            |d| {
+                sparse(d);
+                staged_only(d, "out/c.txt");
+                git_ok(d, &["update-index", "--skip-worktree", "out/c.txt"]);
+            },
+            there_and_back(),
+        ),
+        case("a new file staged outside", |d| (sparse(d), stage_text(d, "out/new.txt")).1, there_and_back()),
+        case(
+            "a deletion staged outside",
+            |d| {
+                sparse(d);
+                git_ok(d, &["rm", "-q", "--cached", "--sparse", "out/c.txt"]);
+            },
+            there_and_back(),
+        ),
+        case("a file inside is deleted", |d| (sparse(d), remove(d, "in/a.txt")).1, there_and_back()),
+        case(
+            "files expected outside",
+            |d| {
+                sparse(d);
+                expect_files(d);
+                mine(d, &["out/c.txt", "in/a.txt"]);
+            },
+            there_and_back(),
+        ),
+        loses(
+            &["in/a.txt"],
+            case(
+                "files expected outside, a file inside has the bit and is edited",
+                |d| {
+                    sparse(d);
+                    expect_files(d);
+                    git_ok(d, &["update-index", "--skip-worktree", "in/a.txt"]);
+                    mine(d, &["in/a.txt", "top.txt"]);
+                },
+                vec![vec![Stash(false)]],
+            ),
+        ),
+        case(
+            "patterns now hold the folder outside",
+            |d| {
+                sparse(d);
+                patterns(d, true, WIDE);
+                mine(d, &["in/a.txt"]);
+            },
+            there_and_back(),
+        ),
+        case(
+            "patterns no longer hold in/deep, edited there",
+            |d| {
+                sparse(d);
+                patterns(d, true, NARROW);
+                mine(d, &["in/deep/b.txt"]);
+            },
+            there_and_back(),
+        ),
+        case(
+            "patterns no longer hold in/deep, edited elsewhere",
+            |d| {
+                sparse(d);
+                patterns(d, true, NARROW);
+                mine(d, &["in/a.txt"]);
+            },
+            there_and_back(),
+        ),
+        case(
+            "the stash is older than the sparse checkout",
+            |d| {
+                mine(d, &["in/a.txt", "out/c.txt", "out/own.txt"]);
+                git_dated_ok(d, T0 + 80, &["stash", "push", "-q", "--include-untracked"]);
+                sparse(d);
+            },
+            vec![
+                vec![Apply],
+                vec![By("an edit in the way", |d| write(d, "out/c.txt", "other\n")), Apply],
+                vec![By("an untracked file in the way", |d| write(d, "out/own.txt", "other\n")), Apply],
+                vec![By("commit outside", |d| later(d, "out/c.txt")), Apply],
+                vec![By("commit inside", |d| later(d, "in/a.txt")), Apply],
+            ],
+        ),
+        case(
+            "the same with a staged deletion and a staged new file",
+            |d| {
+                remove(d, "out/c.txt");
+                mine(d, &["out/new.txt"]);
+                git_ok(d, &["add", "-A"]);
+                git_dated_ok(d, T0 + 80, &["stash", "push", "-q"]);
+                sparse(d);
+            },
+            vec![vec![Apply], vec![By("untracked there", |d| write(d, "out/new.txt", "other\n")), Apply]],
+        ),
+        case(
+            "a link for the folder outside",
+            |d| {
+                sparse(d);
+                link_out(d, &["c.txt", "own.txt"]);
+                mine(d, &["in/a.txt"]);
+            },
+            vec![vec![Stash(false)], vec![Stash(true)]],
+        ),
+        case(
+            "a link to an empty folder",
+            |d| {
+                sparse(d);
+                link_out(d, &[]);
+                mine(d, &["in/a.txt"]);
+            },
+            [there_and_back(), with_untracked()].concat(),
+        ),
+        loses(
+            &["out"],
+            case(
+                "a link comes before the apply",
+                |d| (sparse(d), mine(d, &["out/c.txt"])).1,
+                vec![vec![Stash(false), By("a link", |d| link_out(d, &[])), Apply]],
+            ),
+        ),
+        case(
+            "no pattern file",
+            |d| {
+                sparse(d);
+                no_patterns(d);
+                mine(d, &["out/c.txt", "in/a.txt"]);
+            },
+            there_and_back(),
+        ),
+    ]
+}
+
+fn undo_cases() -> Vec<Case> {
+    let undo = || vec![vec![Undo]];
+    vec![
+        case("nothing special", sparse, undo()),
+        case("a changed file outside is there again, edited", |d| (sparse(d), mine(d, &["out/c.txt"])).1, undo()),
+        case("a changed file outside is there again, clean", |d| (sparse(d), write(d, "out/c.txt", "c2\n")).1, undo()),
+        case("an unconcerned file is there again, edited", |d| (sparse(d), mine(d, &["out/deep/e.txt"])).1, undo()),
+        case("an unconcerned file is there again, clean", |d| (sparse(d), write(d, "out/deep/e.txt", "e\n")).1, undo()),
+        case("untracked where a file comes back", |d| (sparse(d), mine(d, &["out/d.txt"])).1, undo()),
+        // (a link that hides a name of a left-out file: `an_undo_refuses_a_link_that_hides_a_left_out_file`)
+        case("a link to an empty folder for the folder outside", |d| (sparse(d), link_out(d, &[])).1, undo()),
+        case("patterns now hold the folder outside", |d| (sparse(d), patterns(d, true, WIDE)).1, undo()),
+        case("patterns no longer hold in/deep", |d| (sparse(d), patterns(d, true, NARROW)).1, undo()),
+        case("no pattern file", |d| (sparse(d), no_patterns(d)).1, undo()),
+        case(
+            "a file inside has the bit",
+            |d| {
+                sparse(d);
+                git_ok(d, &["update-index", "--skip-worktree", "in/a.txt"]);
+                remove(d, "in/a.txt");
+            },
+            undo(),
+        ),
+        case(
+            "files expected outside, a changed one is edited",
+            |d| {
+                sparse(d);
+                expect_files(d);
+                mine(d, &["out/c.txt"]);
+            },
+            undo(),
+        ),
+    ]
+}
+
+/// A conflict outside the patterns that the person marks as resolved: an explicit wish, so it ends as `git add --sparse`
+/// does, where plain `git add` refuses the path. An ordinary file outside stays refused. Git makes the conflict in both
+/// copies, so these wait for nothing but the staging itself.
+fn resolved_cases() -> Vec<Case> {
+    fn stop_at(d: &Path, branch: &str) {
+        let merge = git_dated_try(d, START, &["merge", "--no-edit", &format!("refs/heads/{branch}")]);
+        assert_eq!(merge.code, 1, "{}", merge.text());
+    }
+    fn clean(d: &Path) {
+        sparse(d);
+        write(d, "out/m.txt", OURS);
+    }
+    let conflict = || By("Git merges `outside`", |d| stop_at(d, "outside"));
+    let deleted = || By("Git merges `deleted`", |d| stop_at(d, "deleted"));
+    let left_without = || By("Git leaves no file", |d| assert!(gone(d, "out/m.txt")));
+    let edit = || By("resolve", |d| write(d, "out/m.txt", "resolved\n"));
+    let remove = || By("delete", |d| std::fs::remove_file(d.join("out/m.txt")).unwrap());
+    let done = || Resolve("out/m.txt");
+    vec![
+        case("resolved by hand", sparse, vec![vec![conflict(), edit(), done(), Commit]]),
+        case("left with its marks", sparse, vec![vec![conflict(), done(), Commit]]),
+        case("kept, deleted there", sparse, vec![vec![deleted(), done(), Commit]]),
+        case(
+            "Git left no file, the person wrote one",
+            clean,
+            vec![vec![conflict(), left_without(), edit(), done(), Commit]],
+        ),
+        case(
+            "resolved by deleting the file",
+            sparse,
+            vec![vec![conflict(), remove(), done(), Commit], vec![deleted(), remove(), done(), Commit]],
+        ),
+        case(
+            "Git left no file, and nobody deleted one",
+            clean,
+            vec![vec![conflict(), left_without(), done(), Commit], vec![deleted(), left_without(), done(), Commit]],
+        ),
+        case(
+            "ordinary files outside are not staged with it, nor by themselves",
+            sparse,
+            ["out/c.txt", "out/own.txt"]
+                .into_iter()
+                .map(|file| {
+                    let others = By("edit others", |d| mine(d, &["out/c.txt", "out/own.txt"]));
+                    vec![conflict(), edit(), others, done(), Stage(file)]
+                })
+                .collect(),
+        ),
+        case(
+            "in one call with an ordinary file outside: edited or untracked",
+            sparse,
+            ["out/c.txt", "out/own.txt"]
+                .into_iter()
+                .flat_map(|file| {
+                    let others = || By("edit others", |d| mine(d, &["out/c.txt", "out/own.txt"]));
+                    let call = || ResolveWith("out/m.txt", file);
+                    [vec![conflict(), edit(), others(), call()], vec![conflict(), remove(), others(), call()]]
+                })
+                .collect(),
+        ),
+        case(
+            "a link in the place of the folder, with and without the name behind it, and one that leads nowhere",
+            sparse,
+            [
+                By("link", |d| (std::fs::remove_dir_all(d.join("out")).unwrap(), link_out(d, &["m.txt"])).1),
+                By("link", |d| (std::fs::remove_dir_all(d.join("out")).unwrap(), link_out(d, &["other.txt"])).1),
+                By("dead link", |d| {
+                    std::fs::remove_dir_all(d.join("out")).unwrap();
+                    std::os::unix::fs::symlink("nowhere", d.join("out")).unwrap();
+                }),
+            ]
+            .into_iter()
+            .map(|link| vec![conflict(), link, done()])
+            .collect(),
+        ),
+    ]
+}
+
+/// The settings where `git sparse-checkout set` puts them.
+fn own_settings(d: &Path, text: &str, cone: &str) {
+    sparse(d);
+    for key in ["core.sparseCheckout", "core.sparseCheckoutCone"] {
+        git_ok(d, &["config", "--unset", key]);
+    }
+    git_ok(d, &["config", "extensions.worktreeConfig", "true"]);
+    git_ok(d, &["config", "--worktree", "core.sparseCheckout", "true"]);
+    git_ok(d, &["config", "--worktree", "core.sparseCheckoutCone", cone]);
+    std::fs::write(git_dir(d).join("info/sparse-checkout"), text).unwrap();
+}
+
+fn worktree_cases() -> Vec<Case> {
+    let add = || vec![vec![AddWorktree(None)], vec![AddWorktree(Some("many"))]];
+    vec![
+        case("settings in config", sparse, add()),
+        case("settings in config.worktree", |d| own_settings(d, CONE, "true"), add()),
+        case(
+            "config.worktree holds more",
+            |d| {
+                own_settings(d, CONE, "true");
+                git_ok(d, &["config", "--worktree", "user.nickname", "x"]);
+                git_ok(d, &["config", "--worktree", "core.worktree", "../"]);
+            },
+            add(),
+        ),
+        case("not cone patterns", |d| own_settings(d, "/top.txt\n/out/deep/\n", "false"), add()),
+        case("no pattern file", |d| (sparse(d), no_patterns(d)).1, add()),
+        case("empty pattern file, cone", |d| (sparse(d), patterns(d, true, "")).1, add()),
+        case("empty pattern file, not cone", |d| (sparse(d), patterns(d, false, "")).1, add()),
+        case("patterns changed since", |d| (sparse(d), patterns(d, true, WIDE)).1, add()),
+        case(
+            "off, with a pattern file",
+            |d| {
+                sparse(d);
+                git_ok(d, &["config", "core.sparseCheckout", "false"]);
+            },
+            add(),
+        ),
+        case(
+            "edited and untracked files here",
+            |d| (sparse(d), mine(d, &["out/c.txt", "in/a.txt", "out/own.txt"])).1,
+            add(),
+        ),
+        case("the folder is there and empty", |d| (sparse(d), std::fs::create_dir(beside(d, "wt")).unwrap()).1, add()),
+        case("the folder holds a file", |d| (sparse(d), mine(&beside(d, "wt"), &["own.txt"])).1, add()),
+    ]
+}
+
+/// `in/sub` is an empty folder, `out/sub` is not there; both were checked out once.
+fn not_checked_out(d: &Path) {
+    sparse(d);
+    for path in SUBS {
+        let _ = std::fs::remove_dir_all(d.join(path));
+    }
+    std::fs::create_dir_all(d.join("in/sub")).unwrap();
+}
+
+/// The same, but neither was ever checked out.
+fn never_checked_out(d: &Path) {
+    not_checked_out(d);
+    for path in SUBS {
+        let _ = git_try(d, &["config", "--remove-section", &format!("submodule.{path}")]);
+        std::fs::remove_dir_all(git_dir(d).join("modules").join(path)).unwrap();
+    }
+}
+
+fn move_sub(d: &Path, path: &str) {
+    let two = library(d).1[1].clone();
+    git_ok(&d.join(path), &["checkout", "-q", &two]);
+}
+
+fn submodule_cases() -> Vec<Case> {
+    let one = |path: &'static [&'static str]| vec![Submodules(path)];
+    vec![
+        case(
+            "never checked out",
+            never_checked_out,
+            vec![one(&["in/sub"]), one(&["out/sub"]), one(&["in/sub", "out/sub"])],
+        ),
+        case(
+            "a person's file in the folder",
+            |d| (never_checked_out(d), mine(d, &["out/sub/own.txt"])).1,
+            vec![one(&["out/sub"])],
+        ),
+        case(
+            "a person's file in its place",
+            |d| (never_checked_out(d), mine(d, &["out/sub"])).1,
+            vec![one(&["out/sub"])],
+        ),
+        case("checked out once", not_checked_out, vec![one(&["out/sub"]), one(&[])]),
+        case("both there", sparse, vec![one(&[]), vec![LatestSubmodule("out/sub")], vec![LatestSubmodule("in/sub")]]),
+        case(
+            "another commit is recorded",
+            |d| {
+                sparse(d);
+                record(d, &library(d).1[1], &SUBS);
+            },
+            vec![one(&[]), one(&["out/sub"])],
+        ),
+        case(
+            "the same, edited inside",
+            |d| {
+                sparse(d);
+                record(d, &library(d).1[1], &SUBS);
+                mine(d, &["out/sub/f.txt"]);
+            },
+            vec![one(&["out/sub"])],
+        ),
+        case(
+            "moved by hand, outside",
+            |d| (sparse(d), move_sub(d, "out/sub")).1,
+            vec![one(&[]), vec![Stage("out/sub")]],
+        ),
+        case("moved by hand, inside", |d| (sparse(d), move_sub(d, "in/sub")).1, vec![vec![Stage("in/sub")]]),
+    ]
+}
+
+/// `.gitmodules` is outside the patterns and not on the disk: Git reads it from the index.
+fn left_out_gitmodules() -> Vec<Case> {
+    vec![case(
+        ".gitmodules is left out too",
+        |d| {
+            never_checked_out(d);
+            patterns(d, false, "/in/\n");
+            git_ok(d, &["read-tree", "-mu", "HEAD"]);
+        },
+        vec![vec![Submodules(&["in/sub"])], vec![Submodules(&["out/sub"])]],
+    )]
+}
+
+fn switch_with_submodules() -> Vec<Case> {
+    let to = |names: &[&'static str]| names.iter().map(|name| vec![Switch(name)]).collect::<Vec<_>>();
+    vec![
+        case("both checked out", sparse, to(&["same", "moved", "added", "removed", "replaced"])),
+        case(
+            "edited inside",
+            |d| (sparse(d), mine(d, &["in/sub/f.txt", "out/sub/f.txt"])).1,
+            to(&["same", "moved", "removed"]),
+        ),
+        loses(
+            &["in/sub/f.txt"],
+            case(
+                "edited inside, and a file comes there",
+                |d| (sparse(d), mine(d, &["in/sub/f.txt"])).1,
+                to(&["replaced"]),
+            ),
+        ),
+        loses(
+            &["in/sub/own.txt"],
+            case(
+                "untracked inside, and a file comes there",
+                |d| (sparse(d), mine(d, &["in/sub/own.txt"])).1,
+                to(&["replaced"]),
+            ),
+        ),
+        case("moved by hand", |d| (sparse(d), move_sub(d, "out/sub")).1, to(&["same", "moved", "removed"])),
+        case("not checked out", not_checked_out, to(&["same", "moved", "added", "removed", "replaced"])),
+        case(
+            "a person's folder where one comes",
+            |d| (not_checked_out(d), mine(d, &["in/sub2/own.txt", "out/sub2/own.txt"])).1,
+            to(&["added"]),
+        ),
+        loses(
+            &["in/sub2"],
+            case(
+                "a person's file where one comes",
+                |d| (not_checked_out(d), mine(d, &["in/sub2", "out/sub2"])).1,
+                to(&["added"]),
+            ),
+        ),
+        case(
+            "patterns now hold the folder outside",
+            |d| (not_checked_out(d), patterns(d, true, WIDE)).1,
+            to(&["same", "moved"]),
+        ),
+        case(
+            "patterns no longer hold the folders inside",
+            |d| (sparse(d), patterns(d, true, NARROW)).1,
+            to(&["same", "moved"]),
+        ),
+    ]
+}
+
+/// Git's own switch to `many`, killed while it writes the last file, and the lock taken away afterwards.
+fn killed(d: &Path) {
+    std::fs::write(git_dir(d).join("info/attributes"), "z.txt filter=stop\n").unwrap();
+    git_ok(d, &["config", "filter.stop.smudge", "kill -9 $PPID; cat"]);
+    assert_eq!(git_dated_try(d, T0 + 200, &["switch", "many"]).code, -1, "Git was not killed");
+    std::fs::remove_file(git_dir(d).join("index.lock")).unwrap();
+    std::fs::remove_file(git_dir(d).join("info/attributes")).unwrap();
+    git_ok(d, &["config", "--remove-section", "filter.stop"]);
+    assert!(d.join("in/new.txt").exists() && !d.join("z.txt").exists(), "Git was killed at another place");
+}
+
+fn interrupted_moves() -> Vec<Case> {
+    let again = || vec![vec![Switch("many")], vec![Merge("many")]];
+    vec![
+        case("a switch was killed", |d| (sparse(d), killed(d)).1, again()),
+        case(
+            "a switch was killed, an edited file outside",
+            |d| {
+                sparse(d);
+                mine(d, &["out/deep/e.txt"]);
+                killed(d);
+            },
+            again(),
+        ),
+        case(
+            "a switch was killed that removed a clean file outside",
+            |d| {
+                sparse(d);
+                write(d, "out/d.txt", "d\n");
+                killed(d);
+            },
+            again(),
+        ),
+        case(
+            "a switch was killed, an untracked file outside",
+            |d| {
+                sparse(d);
+                mine(d, &["out/new.txt"]);
+                killed(d);
+            },
+            again(),
+        ),
+        case(
+            "a switch was killed, patterns now hold the folder outside",
+            |d| {
+                sparse(d);
+                patterns(d, true, WIDE);
+                killed(d);
+            },
+            again(),
+        ),
+        case(
+            "the index is locked",
+            |d| (sparse(d), std::fs::write(git_dir(d).join("index.lock"), "").unwrap()).1,
+            again(),
+        ),
+    ]
+}
+
+/// `index.sparse`: Git keeps a folder outside as one entry in the index file. [`state`] reads the file itself, so the twins
+/// see whether it is collapsed.
+fn collapsed(d: &Path) {
+    sparse(d);
+    git_ok(d, &["config", "index.sparse", "true"]);
+    git_ok(d, &["sparse-checkout", "reapply", "--sparse-index"]);
+    let entries = index_of(&git_dir(d));
+    assert!(entries.contains("040000 ") && !entries.contains("out/c.txt"), "the index is not collapsed\n{entries}");
+}
+
+fn sparse_index_cases() -> Vec<Case> {
+    let inside = || vec![Merge("inside"), Take("in/m.txt", ConflictSide::Theirs), Commit];
+    vec![
+        case(
+            "collapsed",
+            collapsed,
+            vec![
+                vec![Switch("plain")],
+                vec![Merge("plain")],
+                vec![Pick("plain")],
+                vec![Merge("inside"), AbortMerge],
+                inside(),
+                vec![Merge("outside"), AbortMerge],
+                vec![Pick("outside"), AbortPick],
+                vec![Undo],
+                vec![AddWorktree(None)],
+            ],
+        ),
+        case(
+            "a file inside is edited",
+            |d| (collapsed(d), mine(d, &["in/a.txt"])).1,
+            vec![vec![Stage("in/a.txt"), Commit], vec![Stash(false), Apply]],
+        ),
+        case(
+            "a left-out file is there again, edited",
+            |d| (collapsed(d), mine(d, &["out/c.txt"])).1,
+            vec![vec![Switch("plain")], vec![Merge("inside")], vec![Stash(false), Apply]],
+        ),
+        case(
+            "a left-out file is there again, clean",
+            |d| (collapsed(d), write(d, "out/deep/e.txt", "e\n")).1,
+            vec![vec![Switch("plain")], vec![Merge("plain")]],
+        ),
+        loses(
+            &["in/new.txt"; 3],
+            case(
+                "untracked where a new file comes, inside",
+                |d| (collapsed(d), mine(d, &["in/new.txt"])).1,
+                vec![vec![Switch("plain")], vec![Merge("plain")], vec![Pick("plain")]],
+            ),
+        ),
+        case(
+            "the index is full, the setting came later",
+            |d| (sparse(d), drop(git_ok(d, &["config", "index.sparse", "true"]))).1,
+            vec![vec![Switch("plain")], vec![Merge("plain")]],
+        ),
+        case(
+            "collapsed, the setting is off now",
+            |d| (collapsed(d), drop(git_ok(d, &["config", "index.sparse", "false"]))).1,
+            vec![vec![Switch("plain")], vec![Merge("plain")]],
+        ),
+        case(
+            "collapsed, no longer cone patterns",
+            |d| (collapsed(d), patterns(d, false, "/top.txt\n/in/\n")).1,
+            vec![vec![Switch("plain")], vec![Merge("plain")]],
+        ),
+    ]
+}
+
+// ---- what is compared -----------------------------------------------------------------------------------------------------
+
+/// The files, links not followed: files with their text, links with their target, empty folders.
+fn disk(d: &Path) -> BTreeMap<String, String> {
+    fn walk(base: &Path, at: &Path, before: &str, out: &mut BTreeMap<String, String>) {
+        let name = |path: &Path| format!("{before}{}", path.strip_prefix(base).unwrap().to_str().unwrap());
+        let mut empty = true;
+        for entry in std::fs::read_dir(at).unwrap_or_else(|e| panic!("{}: {e}", at.display())).map(Result::unwrap) {
+            empty = false;
+            let (path, kind) = (entry.path(), entry.file_type().unwrap());
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            if kind.is_symlink() {
+                out.insert(name(&path), format!("link to {}", std::fs::read_link(&path).unwrap().display()));
+            } else if kind.is_dir() {
+                walk(base, &path, before, out);
+            } else {
+                out.insert(name(&path), format!("{:?}", String::from_utf8_lossy(&std::fs::read(&path).unwrap())));
+            }
+        }
+        if empty {
+            out.insert(name(at) + "/", "empty folder".into());
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(d, d, "", &mut out);
+    for name in ["away", "wt"] {
+        let folder = beside(d, name);
+        if folder.exists() {
+            walk(&folder, &folder, &format!("({name}) "), &mut out);
+        }
+    }
+    out
+}
+
+fn index_of(git_dir: &Path) -> String {
+    RawIndex::read(&git_dir.join("index")).expect("a readable index").logical().join("\n")
+}
+
+/// What a command leaves. The entries come from the index file itself: every Git command that reads the index hides a bit it
+/// would take off. `empty`: with the empty folders.
+fn state(d: &Path, empty: bool) -> String {
+    let own = git_dir(d);
+    let files: Vec<String> = disk(d)
+        .iter()
+        .filter(|(_, text)| empty || *text != "empty folder")
+        .map(|(name, text)| format!("{name} = {text}"))
+        .collect();
+    let mut out = format!(
+        "HEAD {}\n{}-- index\n{}\n-- files\n{}\n-- status\n{}",
+        read(&own, "HEAD").trim(),
+        git_ok(d, &["for-each-ref", "--format=%(refname) %(objectname)"]),
+        index_of(&own),
+        files.join("\n"),
+        git_ok(d, &["status", "--porcelain", "--untracked-files=all"]),
+    );
+    for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "index.lock"] {
+        if own.join(name).exists() {
+            out.push_str(&format!("-- {name} is there\n"));
+        }
+    }
+    for path in SUBS.into_iter().chain(["in/sub2", "out/sub2"]).filter(|path| d.join(path).join(".git").exists()) {
+        out.push_str(&format!("-- {path} stands at {}", git_ok(&d.join(path), &["rev-parse", "HEAD"])));
+    }
+    let tree = beside(d, "wt");
+    if tree.join(".git").exists() {
+        let own = own.join("worktrees/wt");
+        out.push_str(&format!("-- the new worktree: {}\n{}\n", read(&own, "HEAD").trim(), index_of(&own)));
+        out.push_str(&git_ok(&tree, &["status", "--porcelain", "--untracked-files=all"]));
+        for name in ["info/sparse-checkout", "config.worktree"] {
+            out.push_str(&format!("-- its {name}: {:?}\n", std::fs::read_to_string(own.join(name)).ok()));
+        }
+    }
+    out
+}
+
+/// A person's files and links as [`disk`] has them. Not the ignored ones: Git replaces those in a full checkout too.
+fn personal(d: &Path) -> BTreeMap<String, String> {
+    let ignored = git_ok(d, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard"]);
+    disk(d)
+        .into_iter()
+        .filter(|(_, text)| *text == format!("{MINE:?}") || text.starts_with("link to"))
+        .filter(|(name, _)| !ignored.split('\0').any(|path| path == name))
+        .collect()
+}
+
+/// The first of these files that is gone and in no stash.
+fn first_lost(before: &BTreeMap<String, String>, d: &Path) -> Option<String> {
+    let now = disk(d);
+    let stashed = |name: &str, text: &str| {
+        ["", "^2", "^3"].iter().any(|parent| {
+            let blob = git_try(d, &["cat-file", "-p", &format!("refs/stash{parent}:{name}")]);
+            blob.ok() && (format!("{:?}", blob.stdout) == *text || format!("link to {}", blob.stdout) == *text)
+        })
+    };
+    before
+        .iter()
+        .find(|(name, text)| now.get(*name) != Some(*text) && !stashed(name, text))
+        .map(|(name, _)| name.clone())
+}
+
+// ---- who does it -----------------------------------------------------------------------------------------------------------
+
+fn git_act(d: &Path, act: &Act, time: i64) -> Out {
+    let git = |args: &[&str]| git_dated_try(d, time, args);
+    let wt = beside(d, "wt");
+    let wt = wt.to_str().unwrap();
+    match act {
+        Switch(branch) => git(&["switch", branch]),
+        Merge(branch) => git(&["merge", "--ff", "--no-edit", &format!("refs/heads/{branch}")]),
+        AbortMerge => git(&["merge", "--abort"]),
+        Pick(branch) => git(&["cherry-pick", branch]),
+        AbortPick => git(&["cherry-pick", "--abort"]),
+        SkipPick => git(&["cherry-pick", "--skip"]),
+        ContinuePick => {
+            let mut variables = dated(time);
+            variables.push(("GIT_EDITOR".into(), "true".into()));
+            git_try_env(d, &variables, &["cherry-pick", "--continue"])
+        }
+        Take(path, side) => {
+            let side = if *side == ConflictSide::Ours { "--ours" } else { "--theirs" };
+            let first = git(&["checkout", side, "--", path]);
+            // (the person chose a side: it is resolved outside the patterns too, where `git add` asks for `--sparse`)
+            if first.ok() { git(&["add", "-A", "--sparse", "--", path]) } else { first }
+        }
+        Stage(path) => git(&["add", "-A", "--", path]),
+        // (`git add --sparse` fails for a file that is gone: cases 36, 38 and 41 of the sheet)
+        // (with a link above it the engine refuses, as `git add --sparse` does; `git rm` would record the deletion: 45, 46)
+        Resolve(path) if gone(d, path) && link_above(d, path).is_none() => {
+            git(&["rm", "--cached", "--sparse", "--", path])
+        }
+        Resolve(path) => git(&["add", "-A", "--sparse", "--", path]),
+        // (no single command of Git does it)
+        ResolveWith(path, other) => {
+            let first = git_act(d, &Resolve(path), time);
+            if first.ok() { git(&["add", "-A", "--", other]) } else { first }
+        }
+        Commit => git(&["commit", "-q", "-m", "resolved"]),
+        Stash(true) => git(&["stash", "push", "--include-untracked"]),
+        Stash(false) => git(&["stash", "push"]),
+        Apply => git(&["stash", "apply", "--index", "stash@{0}"]),
+        Undo => {
+            let first = git(&["read-tree", "--reset", "HEAD~1"]);
+            if first.ok() { git(&["update-ref", "refs/heads/main", "HEAD~1"]) } else { first }
+        }
+        AddWorktree(None) => git(&["worktree", "add", "-b", "fresh", "--", wt, "HEAD"]),
+        AddWorktree(Some(branch)) => git(&["worktree", "add", "--", wt, branch]),
+        Submodules([]) => git(&["submodule", "update", "--recursive"]),
+        Submodules(paths) => git(&[&["submodule", "update", "--init", "--recursive", "--"], *paths].concat()),
+        LatestSubmodule(path) => git(&["submodule", "update", "--remote", "--", path]),
+        By(_, change) => {
+            change(d);
+            Out { code: 0, stdout: String::new(), stderr: String::new() }
+        }
+    }
+}
+
+/// How the copy that is not Git's is changed: by [`engine`], or by [`stand_in`]. `lost`: the file Git loses. The answer is what
+/// was refused, or what giving up a merge says it will lose.
+type Mover = fn(&Path, &Act, i64, Option<&str>) -> Result<Vec<String>, String>;
+
+fn engine(d: &Path, act: &Act, time: i64, _: Option<&str>) -> Result<Vec<String>, String> {
+    let (git, at, cancel) = (native_dated(time), location(d), Cancel::new());
+    let head = || head_id(d);
+    let on = read(&git_dir(d), "HEAD").trim().trim_start_matches("ref: refs/heads/").to_string();
+    let options = CherryPickOptions { record_origin: false, ..Default::default() };
+    let nothing_left_out = |names: Vec<String>| assert!(names.is_empty(), "names left out: {names:?}");
+    let done: anyhow::Result<()> = match act {
+        Switch(branch) => git.switch(&at, branch, None, &cancel),
+        Merge(branch) => git.merge_branch(&at, &on, &head(), branch, None, &cancel),
+        AbortMerge => {
+            return git
+                .merge_to_abort(&at)
+                .and_then(|seen| git.abort_merge_as_seen(&at, &seen, None, &cancel).map(|_| seen.lost))
+                .map_err(|error| format!("{error:#}"));
+        }
+        Pick(branch) => {
+            let id = git_ok(d, &["rev-parse", branch]).trim().to_string();
+            git.cherry_pick(&at, &[id], &options, None, &cancel).map(drop)
+        }
+        AbortPick => git.abort_cherry_pick(&at, None, &cancel),
+        SkipPick => git.skip_cherry_pick(&at, None, &cancel).map(drop),
+        ContinuePick => git.continue_cherry_pick(&at, None, &cancel).map(drop),
+        Take(path, side) => git.take_conflict_side(&at, path, *side, &cancel),
+        Resolve(path) if gone(d, path) && link_above(d, path).is_none() => {
+            return deletion_that_asks(&git, d, path, &[path]);
+        }
+        ResolveWith(path, other) if gone(d, path) => return deletion_that_asks(&git, d, path, &[path, other]),
+        ResolveWith(path, other) => return stage_named(&git, d, &[path, other]),
+        Stage(path) | Resolve(path) => {
+            let status = git.status(&at).map_err(|error| format!("{error:#}"))?;
+            let files: Vec<Change> = status.changes.into_iter().filter(|change| change.path == *path).collect();
+            git.stage_cancellable(&at, &files, &cancel)
+        }
+        Commit => {
+            let request = sgd_core::native_write::CommitRequest { message: "resolved".into(), default_identity: None };
+            sgd_core::native_write::commit(&git, &at, &request, &cancel).map(drop)
+        }
+        Stash(untracked) => git.stash(&at, None, *untracked, &cancel).map(drop),
+        Apply => git.stashes(&at).and_then(|list| git.apply_stash(&at, &list[0], false, &cancel)).map(drop),
+        Undo => return undo_that_asks(&git, d),
+        AddWorktree(None) => git.add_worktree(&at, &beside(d, "wt"), "fresh", Some("HEAD"), None, &cancel),
+        AddWorktree(Some(branch)) => git.add_worktree(&at, &beside(d, "wt"), branch, None, None, &cancel),
+        Submodules([]) => git.check_out_recorded_submodules(&at, &[], None, &cancel).map(nothing_left_out),
+        Submodules(paths) => {
+            let paths: Vec<String> = paths.iter().map(|path| path.to_string()).collect();
+            git.initialize_submodules(&at, &paths, None, &cancel).map(nothing_left_out)
+        }
+        LatestSubmodule(path) => git.check_out_latest_submodule(&at, path, None, &cancel).map(nothing_left_out),
+        By(_, change) => {
+            change(d);
+            Ok(())
+        }
+    };
+    done.map(|()| Vec::new()).map_err(|error| format!("{error:#}"))
+}
+
+fn gone(d: &Path, path: &str) -> bool {
+    d.join(path).symlink_metadata().is_err()
+}
+
+/// The nearest link among the folders above `path`.
+fn link_above(d: &Path, path: &str) -> Option<String> {
+    let above = Path::new(path).ancestors().skip(1).filter(|folder| !folder.as_os_str().is_empty());
+    above.filter(|folder| d.join(folder).is_symlink()).map(|folder| folder.to_str().unwrap().to_string()).next()
+}
+
+/// One call that stages these files, in this order.
+fn stage_named(git: &sgd_core::Git, d: &Path, paths: &[&str]) -> Result<Vec<String>, String> {
+    let status = git.status(&location(d)).map_err(|error| format!("{error:#}"))?;
+    let files: Vec<Change> = paths
+        .iter()
+        .flat_map(|path| status.changes.iter().filter(move |change| change.path == **path).cloned())
+        .collect();
+    assert_eq!(files.len(), paths.len(), "the status does not show each of {paths:?}");
+    let done = git.stage_cancellable(&location(d), &files, &Cancel::new());
+    done.map(|()| Vec::new()).map_err(|error| format!("{error:#}"))
+}
+
+/// A conflict outside whose file is not there: the person deleted it, or Git left the conflict without a file. Index and
+/// disk are the same in both ("Whose doing it is" in the sheet), so the engine says first, with nothing changed (no other
+/// file of the call is recorded either), that the file would be recorded as deleted; after the person's yes it does as
+/// `git rm --cached --sparse`.
+fn deletion_that_asks(git: &sgd_core::Git, d: &Path, path: &str, call: &[&str]) -> Result<Vec<String>, String> {
+    let before = state(d, true);
+    let Err(said) = stage_named(git, d, call) else { panic!("{path} is recorded as deleted without a question") };
+    if said.contains("core.sparseCheckout is on") {
+        return Err(said);
+    }
+    assert!(before == state(d, true), "the question came after a change");
+    assert!(names(&said, path) && said.contains("deleted"), "the question does not say that {path} goes: {said}");
+    deletion_after_a_yes(git, d, call)
+}
+
+/// The call that says the person has agreed. It does not exist yet: whoever writes it puts it here, and until then this asks
+/// a second time, which fails the twin.
+fn deletion_after_a_yes(git: &sgd_core::Git, d: &Path, call: &[&str]) -> Result<Vec<String>, String> {
+    stage_named(git, d, call)
+}
+
+/// What is wrong with a refusal that has to say or do more than others. `as_git`: both copies are the same afterwards.
+fn refusal_fault(d: &Path, act: &Act, said: &str, unchanged: bool, as_git: bool) -> Option<String> {
+    match act {
+        ResolveWith(path, _) if !as_git => Some(format!("{path} is not recorded as Git does it: {said}")),
+        ResolveWith(path, other) if !(names(said, path) && names(said, other)) => {
+            Some(format!("what is recorded ({path}) and what is not ({other}) are not both named: {said}"))
+        }
+        Resolve(path) => {
+            let link = link_above(d, path)?;
+            let named = names(&said.replace(path, ""), &link) && said.contains("link");
+            (!unchanged || !named)
+                .then(|| format!("the refusal has to name the link {link} and change nothing: {said}"))
+        }
+        _ => None,
+    }
+}
+
+/// The files of the last commit that an undo leaves out of the next commit: outside the patterns, or not on the disk with
+/// the bit.
+fn left_out_by_undo(d: &Path) -> Vec<String> {
+    use std::io::Write;
+    let changed = git_ok(d, &["diff", "--name-only", "--no-renames", "-z", "HEAD~1", "HEAD"]);
+    let mut ask = common::command();
+    ask.current_dir(d).args(["sparse-checkout", "check-rules", "-z"]);
+    ask.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    let mut ask = ask.spawn().unwrap();
+    ask.stdin.take().unwrap().write_all(changed.as_bytes()).unwrap_or_default();
+    let answer = ask.wait_with_output().unwrap();
+    // without a pattern file it fails, and every path counts as inside
+    let inside = answer.status.success().then(|| String::from_utf8(answer.stdout).unwrap());
+    let entries = RawIndex::read(&git_dir(d).join("index")).unwrap().entries;
+    let hidden =
+        |path: &str| entries.iter().any(|entry| entry.path == path && entry.skip_worktree) && !d.join(path).exists();
+    let outside = |path: &str| inside.as_ref().is_some_and(|inside| !inside.split('\0').any(|name| name == path));
+    changed.split('\0').filter(|path| !path.is_empty() && (outside(path) || hidden(path))).map(str::to_string).collect()
+}
+
+/// An undo that would leave files out of the next commit is refused first, with nothing changed and every one of them named;
+/// after the person's yes it does as Git.
+fn undo_that_asks(git: &sgd_core::Git, d: &Path) -> Result<Vec<String>, String> {
+    let (at, head, files) = (location(d), head_id(d), left_out_by_undo(d));
+    let before = state(d, true);
+    let first = git.undo_commit(&at, "main", &head);
+    let (asked, said) = match first {
+        Err(error) if !files.is_empty() => match undo_leaves_out(&error) {
+            Some(asked) => (asked.clone(), format!("{error:#}")),
+            None => return Err(format!("{error:#}")),
+        },
+        Ok(_) if !files.is_empty() => panic!("undone without a question, although it leaves out {files:?}"),
+        other => return other.map(|_| Vec::new()).map_err(|error| format!("{error:#}")),
+    };
+    assert_eq!(asked.files, files, "what the question lists");
+    assert!(before == state(d, true), "the question came after a change");
+    for file in &files {
+        assert!(names(&said, file), "the question does not name {file}: {said}");
+    }
+    undo_after_a_yes(git, d, &head, &asked)
+}
+
+/// The call that says the person has agreed to what the question listed.
+fn undo_after_a_yes(git: &sgd_core::Git, d: &Path, head: &str, asked: &UndoLeavesOut) -> Result<Vec<String>, String> {
+    let undone = git.undo_commit_agreed(&location(d), "main", head, Some(asked));
+    undone.map(|_| Vec::new()).map_err(|error| format!("{error:#}"))
+}
+
+/// What the engine has to do, done by Git: it shows that the comparisons can be met. Never a proof about the engine.
+fn stand_in(d: &Path, act: &Act, time: i64, lost: Option<&str>) -> Result<Vec<String>, String> {
+    if let (Some(file), false) = (lost, matches!(act, AbortMerge)) {
+        return Err(format!("'{file}' would be lost"));
+    }
+    let link = if let Resolve(path) = act { link_above(d, path) } else { None };
+    let done = git_act(d, act, time);
+    match (act, link) {
+        // (Git's words name only the second file, and not the link)
+        (ResolveWith(path, _), _) if !done.ok() => return Err(format!("'{path}' is recorded\n{}", done.text())),
+        (_, Some(link)) if !done.ok() => return Err(format!("'{link}' is a link\n{}", done.text())),
+        _ => {}
+    }
+    if done.ok() { Ok(lost.map(str::to_string).into_iter().collect()) } else { Err(done.text()) }
+}
+
+/// Whether `text` names this path, and not only a word that holds the same letters.
+fn names(text: &str, path: &str) -> bool {
+    text.match_indices(path).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + path.len()..].chars().next();
+        let quoted = before.is_some_and(|c| "'\"`\t".contains(c));
+        !before.is_some_and(|c| c.is_alphanumeric() || c == '/')
+            && !after.is_some_and(|c| c.is_alphanumeric() || c == '-')
+            // `in` and `out` are words too: a folder has to be quoted or to end in a slash
+            && (path.contains(['/', '.']) || quoted || after == Some('/'))
+    })
+}
+
+#[derive(Debug, PartialEq)]
+enum End {
+    AsGit,
+    /// What Git said, and what we said.
+    BothRefuse(String, String),
+    /// Git loses this file.
+    Kept(String),
+}
+
+/// Does `act` in both copies and compares.
+fn compare(pair: &Pair, mover: Mover, act: &Act, time: i64) -> Result<End, String> {
+    let before = [false, true].map(|empty| state(&pair.native, empty));
+    let own = personal(&pair.git);
+    let git = git_act(&pair.git, act, time);
+    let lost = if matches!(act, By(..)) { None } else { first_lost(&own, &pair.git) };
+    let ours = mover(&pair.native, act, time, lost.as_deref());
+    let after = [false, true].map(|empty| state(&pair.native, empty));
+    let unchanged = before[0] == after[0];
+    let changed = || format!("-- before\n{}\n-- after\n{}", before[0], after[0]);
+    if let Some(file) = lost.filter(|_| !matches!(act, AbortMerge)) {
+        let Err(said) = ours else { return Err(format!("Git loses {file}; we did not refuse")) };
+        // a folder that has to go may be named in the place of the file in it
+        let folder = file.rsplit_once('/').map(|(folder, _)| folder).filter(|_| file.ends_with("/own.txt"));
+        return if !unchanged {
+            Err(format!("refused, but something changed\n{}", changed()))
+        } else if !names(&said, &file) && !folder.is_some_and(|folder| names(&said, folder)) {
+            Err(format!("the refusal does not name {file}: {said}"))
+        } else {
+            Ok(End::Kept(file))
+        };
+    }
+    let want = [false, true].map(|empty| state(&pair.git, empty));
+    if !git.ok() && !act.stopped(&pair.git, &git) {
+        let fault = |said: &String| refusal_fault(&pair.native, act, said, unchanged, want[1] == after[1]);
+        if let Some(fault) = ours.as_ref().err().and_then(fault) {
+            return Err(fault);
+        }
+        return match ours {
+            Ok(_) => Err(format!("Git refuses, we did not: {}", git.text())),
+            Err(said) if said.contains("core.sparseCheckout is on") || said.contains("not built into") => {
+                Err(format!("refused as a whole: {said}"))
+            }
+            Err(said) if unchanged || want[0] == after[0] => Ok(End::BothRefuse(git.text(), said)),
+            Err(_) => Err(format!("refused, but something changed\n{}", changed())),
+        };
+    }
+    if let (AbortMerge, Some(file), Ok(told)) = (act, first_lost(&own, &pair.git), &ours)
+        && !told.contains(&file)
+    {
+        return Err(format!("giving up the merge loses {file}, which was not said: {told:?}"));
+    }
+    if want[1] != after[1] {
+        return Err(format!("Git ({}): {}\n{}\n-- ours: {ours:?}\n{}", git.code, git.text(), want[1], after[1]));
+    }
+    Ok(End::AsGit)
+}
+
+fn run(cases: Vec<Case>, base: fn(&Path), mover: Mover, at_least: usize) {
+    let (mut wrong, mut runs) = (Vec::new(), 0);
+    for case in cases {
+        let mut lost = Vec::new();
+        for acts in &case.runs {
+            let sb = Sandbox::new("sparse-writes");
+            let pair = empty_pair(&sb);
+            pair.both(base);
+            pair.both(case.setup);
+            runs += 1;
+            for (n, act) in acts.iter().enumerate() {
+                if matches!(act, AbortMerge) {
+                    lost.extend(edited_in_conflict(&pair.git));
+                }
+                match compare(&pair, mover, act, START + n as i64) {
+                    Ok(End::AsGit) => {}
+                    Ok(End::BothRefuse(git, ours)) => {
+                        println!(
+                            "both refuse: {} {acts:?}, at {act:?}\n  Git: {}\n  we: {}",
+                            case.name,
+                            git.trim(),
+                            ours.trim()
+                        );
+                        break; // (the two copies need not be alike)
+                    }
+                    Ok(End::Kept(file)) => {
+                        lost.push(file);
+                        break;
+                    }
+                    Err(error) => {
+                        wrong.push(format!("== {} {acts:?}, at {act:?}\n{error}", case.name));
+                        break;
+                    }
+                }
+            }
+        }
+        if wrong.is_empty() && lost != case.lost {
+            wrong.push(format!("== {}: Git loses {lost:?}, the case says {:?}", case.name, case.lost));
+        }
+    }
+    println!("{runs} runs");
+    assert!(runs >= at_least, "only {runs} runs");
+    assert!(wrong.is_empty(), "{} of {runs} runs differ\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The files in conflict that hold a person's text: giving up the merge takes them away.
+fn edited_in_conflict(d: &Path) -> Vec<String> {
+    let unmerged = git_ok(d, &["diff", "--name-only", "--diff-filter=U"]);
+    unmerged.lines().filter(|name| read(d, name) == MINE).map(str::to_string).collect()
+}
+
+macro_rules! twins {
+    ($(($cases:ident, $base:ident, $least:expr, $met:ident, $ours:ident $(, $waits:literal)? $(,)?)),+ $(,)?) => {$(
+        #[test]
+        fn $met() {
+            run($cases(), $base, stand_in, $least);
+        }
+
+        #[test]
+        $(#[ignore = $waits])?
+        fn $ours() {
+            run($cases(), $base, engine, $least);
+        }
+    )+};
+}
+
+twins![
+    (
+        merge_cases,
+        merge_base,
+        80,
+        merges_can_be_met,
+        a_merge_or_a_pick_ends_as_gits_or_loses_nothing,
+        "waits for merge and cherry-pick in a sparse checkout"
+    ),
+    (
+        resolved_cases,
+        merge_base,
+        17,
+        resolved_conflicts_can_be_met,
+        a_conflict_outside_marked_as_resolved_ends_as_gits_with_sparse,
+        "waits for resolving a conflict outside a sparse checkout"
+    ),
+    (
+        stash_cases,
+        plain_base,
+        35,
+        stashes_can_be_met,
+        a_stash_ends_as_gits_or_loses_nothing,
+        "waits for the stash in a sparse checkout"
+    ),
+    (undo_cases, undo_base, 12, undos_can_be_met, an_undo_ends_as_gits),
+    (
+        worktree_cases,
+        plain_base,
+        24,
+        worktrees_can_be_met,
+        a_new_worktree_is_as_gits,
+        "waits for worktree add in a sparse checkout"
+    ),
+    (
+        sparse_index_cases,
+        merge_base,
+        23,
+        a_sparse_index_can_be_met,
+        a_sparse_index_ends_as_gits_or_loses_nothing,
+        "waits for the sparse index"
+    ),
+    (
+        left_out_gitmodules,
+        submodule_base,
+        2,
+        left_out_gitmodules_can_be_met,
+        a_left_out_gitmodules_is_read_from_the_index,
+        "waits for .gitmodules read from the index when it is not on the disk"
+    ),
+    (
+        switch_with_submodules,
+        submodule_base,
+        20,
+        switches_with_submodules_can_be_met,
+        a_switch_with_submodules_ends_as_gits_or_loses_nothing,
+        "waits for switch in a sparse checkout"
+    ),
+    (
+        interrupted_moves,
+        plain_base,
+        12,
+        interrupted_moves_can_be_met,
+        a_move_after_an_interrupted_one_ends_as_gits,
+        "waits for switch in a sparse checkout"
+    ),
+];
+
+/// This works already: the update itself writes nothing of the outer repository's sparse checkout.
+#[test]
+fn a_submodule_update_ends_as_gits() {
+    run(submodule_cases(), submodule_base, engine, 16);
+}
+
+/// A squash makes a commit and moves the branch; the index and every file stay as they are, whatever is there.
+#[test]
+fn a_squash_leaves_the_index_and_every_file() {
+    let sb = Sandbox::new("sparse-squash");
+    let pair = empty_pair(&sb);
+    let d = &pair.native;
+    undo_base(d);
+    write(d, "out/c.txt", "c3\n");
+    commit_all(d, "three", T0 + 40);
+    sparse(d);
+    mine(d, &["out/deep/e.txt", "out/own.txt", "in/own.txt"]);
+    let (index, files, tree) = (index_of(&git_dir(d)), disk(d), git_ok(d, &["rev-parse", "HEAD^{tree}"]));
+    let ids: Vec<String> = git_ok(d, &["rev-list", "-2", "HEAD"]).lines().map(str::to_string).collect();
+    native_dated(START).squash_commits(&location(d), "main", &ids[0], &ids, "both\n", None).expect("squash");
+    assert_eq!((index, files), (index_of(&git_dir(d)), disk(d)));
+    assert_eq!(tree, git_ok(d, &["rev-parse", "HEAD^{tree}"]));
+    assert_eq!(git_ok(d, &["rev-list", "--count", "HEAD"]).trim(), "2");
+}
+
+/// The comparisons see what they are for: a lost file, a bit that is gone, a file outside that was written, and a refusal
+/// that changed something.
+#[test]
+fn the_comparisons_see_a_fault() {
+    let plain: Mover = |d, act, time, _| {
+        git_act(d, act, time);
+        Ok(Vec::new())
+    };
+    let no_bit: Mover = |d, act, time, _| {
+        git_act(d, act, time);
+        git_ok(d, &["-c", "core.sparseCheckout=false", "update-index", "--no-skip-worktree", "out/c.txt"]);
+        Ok(Vec::new())
+    };
+    let written: Mover = |d, act, time, _| {
+        git_act(d, act, time);
+        write(d, "out/c.txt", "c2\n");
+        Ok(Vec::new())
+    };
+    let half: Mover = |d, _, _, lost| {
+        write(d, "in/a.txt", "a2\n");
+        Err(format!("'{}' is in the way", lost.unwrap_or("in/a.txt")))
+    };
+    let silent: Mover = |_, _, _, _| Err("something is in the way".into());
+    let in_the_way: fn(&Path) = |d| (sparse(d), mine(d, &["in/new.txt"])).1;
+    type Fault = (&'static str, fn(&Path), Mover, &'static str);
+    let faults: [Fault; 5] = [
+        ("a file is lost", in_the_way, plain, "we did not refuse"),
+        ("the refusal names nothing", in_the_way, silent, "does not name in/new.txt"),
+        ("the refusal comes too late", in_the_way, half, "something changed"),
+        ("a bit is gone", sparse, no_bit, "-- ours"),
+        ("a file outside is written", sparse, written, "-- ours"),
+    ];
+    for (what, setup, mover, answer) in faults {
+        let sb = Sandbox::new("sparse-writes-faults");
+        let pair = empty_pair(&sb);
+        pair.both(merge_base);
+        pair.both(setup);
+        let seen = compare(&pair, mover, &Merge("plain"), START);
+        assert!(seen.as_ref().is_err_and(|said| said.contains(answer)), "{what}: {seen:?}");
+    }
+}
+
+/// The same for a call that is partly done, and for a link in the place of the folder.
+#[test]
+fn the_comparisons_see_a_wrong_refusal() {
+    let nothing_done: Mover = |_, _, _, _| Err("'out/m.txt' and 'out/c.txt' are outside".into());
+    let both_recorded: Mover = |d, _, time, _| {
+        git_dated_try(d, time, &["add", "-A", "--sparse", "--", "out/m.txt", "out/c.txt"]);
+        Err("'out/m.txt' is recorded, 'out/c.txt' is not".into())
+    };
+    let half_said: Mover = |d, act, time, _| Err(git_act(d, act, time).text());
+    let deleted: Mover = |d, _, time, _| {
+        git_dated_try(d, time, &["rm", "--cached", "--sparse", "--", "out/m.txt"]);
+        Err("'out' is a link".into())
+    };
+    let call = || ResolveWith("out/m.txt", "out/c.txt");
+    let edited: fn(&Path) = |d| {
+        write(d, "out/m.txt", "resolved\n");
+        mine(d, &["out/c.txt"]);
+    };
+    let linked: fn(&Path) = |d| (std::fs::remove_dir_all(d.join("out")).unwrap(), link_out(d, &[])).1;
+    type Fault = (&'static str, Act, fn(&Path), Mover, &'static str);
+    let faults: [Fault; 5] = [
+        ("nothing is recorded", call(), edited, nothing_done, "is not recorded as Git does it"),
+        ("both are recorded", call(), edited, both_recorded, "is not recorded as Git does it"),
+        ("only one is named", call(), edited, half_said, "are not both named"),
+        ("the link is not named", Resolve("out/m.txt"), linked, half_said, "has to name the link"),
+        ("the deletion is recorded", Resolve("out/m.txt"), linked, deleted, "has to name the link"),
+    ];
+    for (what, act, setup, mover, answer) in faults {
+        let sb = Sandbox::new("sparse-writes-refusals");
+        let pair = empty_pair(&sb);
+        pair.both(merge_base);
+        pair.both(sparse);
+        pair.both(|d| assert_eq!(git_dated_try(d, START, &["merge", "--no-edit", "refs/heads/outside"]).code, 1));
+        pair.both(setup);
+        let seen = compare(&pair, mover, &act, START);
+        assert!(seen.as_ref().is_err_and(|said| said.contains(answer)), "{what}: {seen:?}");
+    }
+}
+
+/// Why an undo has to ask: with Git, the next commit of everything lacks exactly the files that [`left_out_by_undo`] tells
+/// beforehand, and nothing says so.
+#[test]
+fn after_gits_undo_the_next_commit_lacks_what_the_question_names() {
+    let outside = ["out/c.txt", "out/d.txt", "out/new.txt"];
+    let hidden: fn(&Path) = |d| {
+        sparse(d);
+        git_ok(d, &["update-index", "--skip-worktree", "in/a.txt"]);
+        remove(d, "in/a.txt");
+    };
+    type Setup = (&'static str, fn(&Path), Vec<&'static str>);
+    let setups: [Setup; 5] = [
+        ("full checkout", |_| (), vec![]),
+        ("sparse checkout", sparse, outside.to_vec()),
+        ("without in/deep", |d| (sparse(d), patterns(d, true, NARROW)).1, [&["in/deep/b.txt"], &outside[..]].concat()),
+        ("a file inside has the bit", hidden, [&["in/a.txt"], &outside[..]].concat()),
+        // every path counts as inside, so the file that came back is seen as deleted and staged so
+        ("no pattern file", |d| (sparse(d), no_patterns(d)).1, vec!["out/c.txt", "out/new.txt"]),
+    ];
+    for (what, setup, files) in setups {
+        let sb = Sandbox::new("sparse-undo-question");
+        let d = &empty_pair(&sb).git;
+        undo_base(d);
+        setup(d);
+        let (undone, told) = (head_id(d), left_out_by_undo(d));
+        assert!(git_act(d, &Undo, START).ok());
+        git_ok(d, &["add", "-A"]);
+        git_dated_ok(d, START + 1, &["commit", "-q", "--allow-empty", "-m", "again"]);
+        let lacks = git_ok(d, &["diff", "--name-only", "--no-renames", &undone, "HEAD"]);
+        assert_eq!(
+            (lacks.lines().collect::<Vec<_>>(), told),
+            (files.clone(), files.iter().map(|f| f.to_string()).collect()),
+            "{what}"
+        );
+    }
+}
+
+/// A file outside that is on the disk is in the question too: after the undo the status shows its change, but it cannot be
+/// staged, so the next commit lacks it like the others. The same with Git and with the engine.
+#[test]
+fn after_an_undo_a_file_outside_that_is_on_the_disk_is_shown_but_not_staged() {
+    let sb = Sandbox::new("sparse-undo-present");
+    let pair = empty_pair(&sb);
+    for d in [&pair.git, &pair.native] {
+        undo_base(d);
+        let kept = ["out/c.txt", "out/new.txt"].map(|path| (path, read(d, path)));
+        sparse(d);
+        for (path, content) in kept {
+            write(d, path, &content);
+        }
+    }
+    let (git, d) = (native_dated(START), &pair.native);
+    let (at, head) = (location(d), head_id(d));
+    let asked = undo_leaves_out(&git.undo_commit(&at, "main", &head).unwrap_err()).unwrap().clone();
+    assert_eq!(asked.files, ["out/c.txt", "out/d.txt", "out/new.txt"]);
+    git.undo_commit_agreed(&at, "main", &head, Some(&asked)).unwrap();
+    assert!(git_act(&pair.git, &Undo, START).ok());
+    assert!(state(&pair.git, true) == state(d, true), "the undo does not end as Git's");
+    for path in ["out/c.txt", "out/new.txt"] {
+        let files: Vec<Change> = git.status(&at).unwrap().changes.into_iter().filter(|c| c.path == path).collect();
+        assert_eq!(files.len(), 1, "the status does not show {path}");
+        let before = state(d, true);
+        let said = format!("{:#}", git.stage_cancellable(&at, &files, &Cancel::new()).unwrap_err());
+        assert!(names(&said, path), "{said}");
+        assert!(before == state(d, true), "{path} was refused, but something changed");
+        let by_git = common::command().current_dir(&pair.git).args(["add", "--", path]).output().unwrap();
+        assert_eq!(by_git.status.code(), Some(1), "Git stages {path}");
+    }
+    assert!(state(&pair.git, true) == state(d, true), "after the stages");
+}
+
+/// Undo case 8 of the sheet. Git follows the link, takes `out/c.txt` for a file that is there again and shows it as deleted
+/// after the undo. Here no link is followed, so the result could not be Git's: refused, with the link and the file named.
+#[test]
+fn an_undo_refuses_a_link_that_hides_a_left_out_file() {
+    let sb = Sandbox::new("sparse-undo-link");
+    let pair = empty_pair(&sb);
+    pair.both(|d| {
+        undo_base(d);
+        sparse(d);
+        link_out(d, &["c.txt"]);
+    });
+    assert!(git_act(&pair.git, &Undo, START).ok());
+    let status = git_ok(&pair.git, &["status", "--porcelain"]);
+    assert!(status.contains(" D out/c.txt"), "Git followed the link: {status}");
+
+    let d = &pair.native;
+    let before = state(d, true);
+    let said = native_dated(START).undo_commit(&location(d), "main", &head_id(d)).unwrap_err().to_string();
+    assert!(names(&said, "out") && names(&said, "out/c.txt"), "{said}");
+    assert!(before == state(d, true), "refused, but something changed");
+}
+
+/// The first commit of a branch: every file outside would be missing from the next one.
+#[test]
+fn an_undo_of_the_first_commit_asks_too() {
+    let sb = Sandbox::new("sparse-undo-first");
+    let d = &empty_pair(&sb).native;
+    base_files(d);
+    commit_all(d, "one", T0);
+    sparse(d);
+    let (git, at, head) = (native_dated(START), location(d), head_id(d));
+    let asked = undo_leaves_out(&git.undo_commit(&at, "main", &head).unwrap_err()).unwrap().clone();
+    assert_eq!(asked.files, ["out/c.txt", "out/d.txt", "out/deep/e.txt"]);
+    git.undo_commit_agreed(&at, "main", &head, Some(&asked)).unwrap();
+    assert_eq!(git_ok(d, &["ls-files"]), "");
+    assert_eq!(read(d, "in/a.txt"), "a\n");
+}
+
+/// What is staged stays in an undo, and with it what the commit did outside: nothing is left out and nothing is asked.
+#[test]
+fn an_undo_that_keeps_staged_work_does_not_ask() {
+    let sb = Sandbox::new("sparse-undo-staged");
+    let d = &empty_pair(&sb).native;
+    undo_base(d);
+    sparse(d);
+    let undone = head_id(d);
+    write(d, "in/a.txt", "staged\n");
+    git_ok(d, &["add", "in/a.txt"]);
+    let entries = index_of(&git_dir(d));
+    let result = native_dated(START).undo_commit_with_placement(&location(d), "main", &undone).unwrap();
+    assert!(result.staged);
+    assert_eq!(index_of(&git_dir(d)), entries);
+    git_dated_ok(d, START + 1, &["commit", "-q", "-m", "again"]);
+    assert_eq!(git_ok(d, &["diff", "--name-only", &undone, "HEAD"]), "in/a.txt\n");
+}
+
+/// A yes is for the files that were shown: when another one is left out by then, the undo asks again.
+#[test]
+fn a_yes_to_other_files_is_no_yes() {
+    let sb = Sandbox::new("sparse-undo-other-yes");
+    let d = &empty_pair(&sb).native;
+    undo_base(d);
+    sparse(d);
+    let (git, at, head) = (native_dated(START), location(d), head_id(d));
+    let asked = undo_leaves_out(&git.undo_commit(&at, "main", &head).unwrap_err()).unwrap().clone();
+    patterns(d, true, NARROW);
+    let before = state(d, true);
+    let again =
+        undo_leaves_out(&git.undo_commit_agreed(&at, "main", &head, Some(&asked)).unwrap_err()).unwrap().clone();
+    assert_eq!(again.files, ["in/deep/b.txt", "out/c.txt", "out/d.txt", "out/new.txt"]);
+    assert!(before == state(d, true), "asked again, but something changed");
+}
+
+/// An undo that fails or dies at any of its steps: every file is as it was, the index file is the old one or Git's new one,
+/// the branch at the commit or before it, and the commit stays within reach.
+#[test]
+fn an_undo_that_stops_halfway_loses_nothing() {
+    use sgd_core::native_write::{set_failpoint, undo_commit_agreed};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let sb = Sandbox::new("sparse-undo-stops");
+    let whole = &empty_pair(&sb).git;
+    undo_base(whole);
+    sparse(whole);
+    let (old, files, tip) = (index_of(&git_dir(whole)), disk(whole), head_id(whole));
+    let parent = git_ok(whole, &["rev-parse", "HEAD~1"]).trim().to_string();
+    assert!(git_act(whole, &Undo, START).ok());
+    let new = index_of(&git_dir(whole));
+    assert_ne!(old, new);
+    for step in ["index:locked", "undo:orig-head", "undo:branch", "undo:index", "index:written", "index:install"] {
+        for dies in [false, true] {
+            let what = format!("{step}, dies: {dies}");
+            let sb = Sandbox::new("sparse-undo-stops-at");
+            let d = &empty_pair(&sb).native;
+            undo_base(d);
+            sparse(d);
+            assert_eq!(head_id(d), tip, "the same commits");
+            let agreed = UndoLeavesOut { files: left_out_by_undo(d) };
+            let (git, at) = (native_dated(START), location(d));
+            let hit = std::rc::Rc::new(std::cell::Cell::new(false));
+            let seen = hit.clone();
+            set_failpoint(Some(Box::new(move |name| {
+                (name == step).then(|| {
+                    seen.set(true);
+                    dies
+                })
+            })));
+            let done = catch_unwind(AssertUnwindSafe(|| {
+                undo_commit_agreed(&git, &at, "main", &tip, Some(&agreed), &Cancel::new())
+            }));
+            set_failpoint(None);
+            assert!(hit.get(), "{what}: the step was not reached");
+            assert!(if dies { done.is_err() } else { matches!(done, Ok(Err(_))) }, "{what}");
+            let (now, index) = (head_id(d), index_of(&git_dir(d)));
+            assert_eq!(disk(d), files, "{what}: a file changed");
+            assert!(git_try(d, &["cat-file", "-e", &format!("{tip}:out/c.txt")]).ok(), "{what}");
+            if dies {
+                assert!(index == old && (now == tip || now == parent), "{what}: {now}\n{index}");
+                ["HEAD.lock", "index.lock", "ORIG_HEAD.lock", "refs/heads/main.lock"]
+                    .iter()
+                    .for_each(|lock| drop(std::fs::remove_file(git_dir(d).join(lock))));
+            } else {
+                assert!(index == old && now == tip, "{what}: it was not taken back\n{index}");
+                assert_eq!(lock_files(d), Vec::<String>::new(), "{what}");
+            }
+            if now == parent {
+                // the whole commit is staged, what it did outside included: committing it loses nothing
+                git_dated_ok(d, START + 1, &["commit", "-q", "-m", "again"]);
+                assert_eq!(git_ok(d, &["diff", "--name-only", &tip, "HEAD"]), "", "{what}");
+            } else {
+                undo_commit_agreed(&git, &at, "main", &tip, Some(&agreed), &Cancel::new())
+                    .unwrap_or_else(|error| panic!("{what}: a second undo: {error:#}"));
+                assert_eq!(index_of(&git_dir(d)), new, "{what}: after a second undo");
+            }
+        }
+    }
+}
+
+// ---- generated ------------------------------------------------------------------------------------------------------------
+
+/// splitmix64, so that a round can be repeated from the two numbers printed with it.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) % n as u64) as usize
+    }
+    fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+}
+
+const NAMES: [&str; 10] = ["t", "a/x", "a/y", "a/b/x", "a/b/c/x", "b/x", "b/c/x", "b/c/y", "c", "c d/x"];
+const FOLDERS: [&str; 6] = ["a", "a/b", "a/b/c", "b", "b/c", "c d"];
+
+/// Cone patterns as `git sparse-checkout set --cone` writes them for one folder, or a few ordinary lines.
+fn generated_patterns(rng: &mut Rng) -> (bool, String) {
+    if rng.chance(60) {
+        let folder = FOLDERS[rng.below(FOLDERS.len())];
+        let parts: Vec<&str> = folder.split('/').collect();
+        let above: String =
+            (1..parts.len()).map(|n| parts[..n].join("/")).map(|f| format!("/{f}/\n!/{f}/*/\n")).collect();
+        return (true, format!("/*\n!/*/\n{above}/{folder}/\n"));
+    }
+    let lines = (0..1 + rng.below(4)).map(|_| {
+        let not = if rng.chance(30) { "!" } else { "" };
+        match rng.below(4) {
+            0 => format!("{not}/{}\n", NAMES[rng.below(NAMES.len())]),
+            1 => format!("{not}/{}/\n", FOLDERS[rng.below(FOLDERS.len())]),
+            2 => format!("{not}x\n"),
+            _ => "/*\n".to_string(),
+        }
+    });
+    (false, lines.collect())
+}
+
+/// Six lines, two of which can differ: so that both sides of a merge can change a file with and without a conflict.
+fn generated_text(rng: &mut Rng) -> String {
+    format!("{}\n-\n-\n-\n-\n{}\n", rng.below(3), rng.below(3))
+}
+
+fn put(d: &Path, name: &str, text: &str) {
+    let path = d.join(name);
+    if std::fs::create_dir_all(path.parent().unwrap()).is_ok() && !path.is_dir() {
+        std::fs::write(path, text).unwrap();
+    }
+}
+
+fn generated(mover: Mover, group: &str, rounds: u64) {
+    let number = |name: &str, default: u64| match std::env::var(name) {
+        Ok(text) => text.parse().unwrap_or_else(|_| panic!("{name} is not a number: {text}")),
+        Err(_) => default,
+    };
+    let seed = number("SPARSE_WRITES_SEED", 20_261_223);
+    let rounds = number("SPARSE_WRITES_ROUNDS", rounds);
+    let (mut as_git, mut refused, mut kept) = (0, 0, 0);
+    for round in 0..rounds {
+        let rng = &mut Rng(seed ^ (round + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let sb = Sandbox::new("sparse-writes-generated");
+        let pair = empty_pair(&sb);
+        // `main` and `b1` both begin at the first tree
+        let mut trees: Vec<Vec<(&str, String)>> = Vec::new();
+        for n in 0..4 {
+            let tree = NAMES.iter().filter_map(|name| match trees.first() {
+                Some(first) if rng.chance(65) => first.iter().find(|(known, _)| known == name).cloned(),
+                _ => (n == 0 || rng.chance(75)).then(|| (*name, generated_text(rng))),
+            });
+            let tree = tree.collect();
+            trees.push(tree);
+        }
+        let first = generated_patterns(rng);
+        pair.both(|d| {
+            let make = |n: usize| {
+                NAMES.iter().for_each(|name| drop(std::fs::remove_file(d.join(name))));
+                trees[n].iter().for_each(|(name, text)| put(d, name, text));
+                commit_all(d, &format!("tree {n}"), T0 + n as i64);
+            };
+            make(0);
+            git_ok(d, &["switch", "-q", "-c", "b1"]);
+            make(1);
+            git_ok(d, &["switch", "-q", "main"]);
+            make(2);
+            make(3);
+            git_ok(d, &["config", "core.sparseCheckout", "true"]);
+            std::fs::create_dir_all(git_dir(d).join("info")).unwrap();
+            patterns(d, first.0, &first.1);
+            git_ok(d, &["read-tree", "-mu", "HEAD"]);
+        });
+        let mut log = vec![format!("patterns {first:?}")];
+        let mut next: Vec<Act> = Vec::new();
+        for step in 0..5 {
+            if rng.chance(20) && next.is_empty() {
+                let new = generated_patterns(rng);
+                log.push(format!("patterns {new:?}"));
+                pair.both(|d| patterns(d, new.0, &new.1));
+            }
+            for _ in 0..rng.below(3) {
+                let name = NAMES[rng.below(NAMES.len())];
+                let text = if rng.chance(50) { MINE.to_string() } else { generated_text(rng) };
+                log.push(format!("write {name} {text:?}"));
+                pair.both(|d| put(d, name, &text));
+            }
+            let act = next.pop().unwrap_or_else(|| match group {
+                "merge" if rng.chance(50) => Merge("b1"),
+                "merge" => Pick("b1"),
+                "stash"
+                    if git_try(&pair.git, &["rev-parse", "-q", "--verify", "refs/stash"]).ok() && rng.chance(60) =>
+                {
+                    Apply
+                }
+                "stash" => Stash(rng.chance(50)),
+                _ => Undo,
+            });
+            log.push(format!("{act:?}"));
+            match compare(&pair, mover, &act, START + step) {
+                Err(error) => {
+                    panic!("SPARSE_WRITES_SEED={seed}, round {round}, step {step}\n{}\n{error}", log.join("\n"))
+                }
+                Ok(End::AsGit) => as_git += 1,
+                Ok(End::BothRefuse(..)) => refused += 1,
+                Ok(End::Kept(_)) => kept += 1,
+            }
+            if state(&pair.git, true) != state(&pair.native, true) || (group == "undo" && matches!(act, Undo)) {
+                break; // the two copies are no longer alike, or there is nothing more to undo
+            }
+            if git_dir(&pair.git).join("MERGE_HEAD").exists() {
+                next.push(AbortMerge);
+            } else if git_dir(&pair.git).join("CHERRY_PICK_HEAD").exists() {
+                next.push(AbortPick);
+            } else if !git_ok(&pair.git, &["ls-files", "--unmerged"]).is_empty() {
+                break; // a stash that stopped at a conflict: nothing is done on top of that
+            }
+        }
+    }
+    println!(
+        "{group}, seed {seed}: {rounds} rounds, {as_git} as Git, {refused} refused by both, {kept} refused to keep a file"
+    );
+    assert!(as_git > 0 && (group == "undo" || refused > 0) && (group != "merge" || kept > 0), "a kind did not occur");
+}
+
+#[test]
+fn generated_writes_can_be_met() {
+    ["merge", "stash", "undo"].iter().for_each(|group| generated(stand_in, group, 20));
+}
+
+#[test]
+#[ignore = "waits for merge and cherry-pick in a sparse checkout"]
+fn generated_merges_end_as_gits_or_lose_nothing() {
+    generated(engine, "merge", 60);
+}
+
+#[test]
+#[ignore = "waits for the stash in a sparse checkout"]
+fn generated_stashes_end_as_gits_or_lose_nothing() {
+    generated(engine, "stash", 60);
+}
+
+#[test]
+fn generated_undos_end_as_gits() {
+    generated(engine, "undo", 60);
+}

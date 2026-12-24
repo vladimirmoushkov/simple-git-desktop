@@ -147,6 +147,10 @@ impl CherryPickBanner {
             .unwrap_or_default()
     }
 
+    fn has_no_pick_head(&self) -> bool {
+        self.is_paused() || self.picks_without_committing()
+    }
+
     fn has_staged(&self) -> bool {
         self.session.as_ref().is_some_and(|session| session.status.changes.iter().any(|change| change.is_staged()))
     }
@@ -160,7 +164,13 @@ impl CherryPickBanner {
 
     /// Git stopped before it could start the current commit (no `CHERRY_PICK_HEAD`).
     pub fn is_paused(&self) -> bool {
-        self.state.as_ref().is_some_and(|state| state.pick_head.is_none() && state.unread.is_none())
+        self.state.as_ref().is_some_and(|state| state.pick_head.is_none() && state.unread.is_none() && !state.no_commit)
+    }
+
+    /// A sequence that commits nothing itself ("without committing"): Git leaves no `CHERRY_PICK_HEAD` when it stops,
+    /// and goes on only when nothing is staged.
+    fn picks_without_committing(&self) -> bool {
+        self.state.as_ref().is_some_and(|state| state.no_commit && state.pick_head.is_none() && state.unread.is_none())
     }
 
     /// Why nothing but Abort is offered: the cherry-pick's details cannot be shown.
@@ -189,7 +199,7 @@ impl CherryPickBanner {
             && self.unread_reason().is_none()
             && self.conflicts().is_empty()
             && !self.is_empty()
-            && !(self.is_paused() && self.has_staged())
+            && !(self.has_no_pick_head() && self.has_staged())
     }
 
     /// Why Continue is disabled (its tooltip): "Resolve and stage SensorClient.cs first".
@@ -207,7 +217,7 @@ impl CherryPickBanner {
             format!("Resolve and stage the {} files with conflicts first", group(conflicts.len()))
         } else if self.is_empty() {
             format!("Nothing to commit: {} already has this change. Skip this commit instead", self.target())
-        } else if self.is_paused() && self.has_staged() {
+        } else if self.has_no_pick_head() && self.has_staged() {
             "Commit or unstage the staged changes first".to_string()
         } else {
             String::new()
@@ -289,6 +299,13 @@ impl CherryPickBanner {
                 "Nothing is left to commit: {} already has this change, so the copy would be empty. Skip it to go on.",
                 self.target()
             ))
+        } else if self.picks_without_committing() && !self.conflicts().is_empty() {
+            Some(
+                "Nothing is committed for you here: resolve the conflicts and commit, then Continue. Or skip this commit, or abort."
+                    .to_string(),
+            )
+        } else if self.picks_without_committing() && self.has_staged() {
+            Some("Nothing is committed for you here: commit the staged changes, then Continue.".to_string())
         } else if self.is_paused() {
             Some(
                 "This commit could not be started (a merge commit needs a parent, or local changes were in the way). Skip it, or abort."
@@ -356,7 +373,12 @@ impl CherryPickBanner {
 
     /// What the Abort confirmation says the branch returns to.
     pub fn abort_message(&self) -> String {
-        match &self.state {
+        self.abort_message_for(self.state.as_ref())
+    }
+
+    /// The same for a state that was read after the banner's.
+    pub(crate) fn abort_message_for(&self, state: Option<&CherryPickState>) -> String {
+        match state {
             Some(state) if state.unread.is_some() => format!(
                 "This returns {} to where it was before the cherry-pick: what it applied and any conflict resolution are removed.",
                 self.target()

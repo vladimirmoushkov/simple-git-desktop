@@ -3,7 +3,7 @@
 use super::g2_common::*;
 use super::support::*;
 use sgd_core::Cancel;
-use sgd_core::native_write::{CommitRequest, commit, enable_flush_to_disk};
+use sgd_core::native_write::{CommitRequest, commit};
 
 fn native_commit(pair: &Pair, message: &str, time: i64) -> anyhow::Result<sgd_core::native_write::CommitOutcome> {
     let request = CommitRequest { message: message.into(), default_identity: None };
@@ -103,7 +103,7 @@ fn the_flush_to_disk_timing_costs_what_the_evidence_says() {
     let mut results: Vec<(&str, Vec<f64>)> = Vec::new();
     // alternate off and on so that a drifting machine load hits both the same way; only the native commit is timed
     for (label, on) in [("warm-up", true), ("off", false), ("on", true), ("off", false), ("on", true)] {
-        enable_flush_to_disk(on);
+        let _off = (!on).then(sgd_core::native_write::flush::nothing_for_tests);
         let mut times = Vec::new();
         for n in 0..rounds {
             write(&pair.native, "f.txt", &format!("{label} {n} {}\n", results.len()));
@@ -114,7 +114,6 @@ fn the_flush_to_disk_timing_costs_what_the_evidence_says() {
         }
         results.push((label, times));
     }
-    enable_flush_to_disk(true);
     let median = |label: &str| -> f64 {
         let mut all: Vec<f64> =
             results.iter().filter(|(l, _)| *l == label).flat_map(|(_, t)| t.iter().copied()).collect();

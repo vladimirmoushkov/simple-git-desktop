@@ -17,6 +17,7 @@
 #include "util.h"
 #include "revwalk.h"
 #include "commit_list.h"
+#include "streams/socket.h"
 
 #include "git2/pack.h"
 #include "git2/commit.h"
@@ -326,6 +327,10 @@ static int write_object(
 	int error;
 
 	oid_size = git_oid_size(pb->oid_type);
+
+	/* Simple Git Desktop: and the writing, whoever takes the pack */
+	if ((error = git_server_wait__check(0, 0)) < 0)
+		return error;
 
 	/*
 	 * If we have a delta base, let's use the delta to save space.
@@ -1033,6 +1038,10 @@ static int find_deltas(git_packbuilder *pb, git_pobject **list,
 			if (!m->object)
 				break;
 
+			/* Simple Git Desktop: and the search for deltas */
+			if ((error = git_server_wait__check(0, 0)) < 0)
+				goto on_error;
+
 			if (try_delta(pb, n, m, max_depth, &mem_usage, &ret) < 0)
 				goto on_error;
 			if (ret < 0)
@@ -1604,6 +1613,10 @@ static int retrieve_object(struct walk_object **out, git_packbuilder *pb, const 
 {
 	struct walk_object *obj;
 	int error;
+
+	/* Simple Git Desktop: a cancel ends the counting, too (each object comes by here) */
+	if ((error = git_server_wait__check(0, 0)) < 0)
+		return error;
 
 	error = git_packbuilder_walk_objectmap_get(&obj, &pb->walk_objects, id);
 

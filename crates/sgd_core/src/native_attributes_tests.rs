@@ -4,9 +4,9 @@
 use super::*;
 
 fn resolve_text(text: &str, path: &str, ignore_case: bool) -> Resolved {
-    let rules = Arc::new(parse_file(text.as_bytes(), true, Path::new("test")).expect("parse"));
+    let rules = Arc::new(parse_file(text.as_bytes(), true, ignore_case, Path::new("test")).expect("parse"));
     let frames = [Frame { base: String::new(), rules }, Frame { base: String::new(), rules: builtin_rules() }];
-    evaluate(&frames, path, ignore_case)
+    evaluate(&frames, path)
 }
 
 #[test]
@@ -27,7 +27,7 @@ fn quoted_patterns_are_unquoted_and_bad_lines_are_dropped() {
 #[test]
 fn unspecified_on_purpose_is_not_the_same_as_not_mentioned() {
     let frames = |upper: &str, lower: &str| {
-        let parse = |text: &str| Arc::new(parse_file(text.as_bytes(), true, Path::new("test")).expect("parse"));
+        let parse = |text: &str| Arc::new(parse_file(text.as_bytes(), true, false, Path::new("test")).expect("parse"));
         [
             Frame { base: String::new(), rules: parse(upper) },
             Frame { base: String::new(), rules: parse(lower) },
@@ -35,11 +35,11 @@ fn unspecified_on_purpose_is_not_the_same_as_not_mentioned() {
         ]
     };
     // A higher file that says `!diff` stops the lower file's `diff`.
-    let resolved = evaluate(&frames("*.png !diff\n", "*.png diff\n"), "a.png", false);
+    let resolved = evaluate(&frames("*.png !diff\n", "*.png diff\n"), "a.png");
     assert_eq!(resolved.get("diff"), Setting::Unspecified);
     assert!(resolved.mentions("diff"));
     // A higher file that says nothing does not.
-    let resolved = evaluate(&frames("*.jpg !diff\n", "*.png diff\n"), "a.png", false);
+    let resolved = evaluate(&frames("*.jpg !diff\n", "*.png diff\n"), "a.png");
     assert_eq!(resolved.get("diff"), Setting::Set);
 }
 
@@ -58,7 +58,7 @@ fn macros_expand_where_they_are_set_and_never_override_a_settled_name() {
     // A later line settles the name first (the last line wins), so the macro of an earlier line cannot override it.
     assert_eq!(resolve_text("*.bin binary\n*.bin diff\n", "a.bin", false).get("diff"), Setting::Set);
     // Macros are not accepted in nested files.
-    let nested = parse_file(b"[attr]mine -diff\n", false, Path::new("nested")).expect("parse");
+    let nested = parse_file(b"[attr]mine -diff\n", false, false, Path::new("nested")).expect("parse");
     assert!(nested.is_empty());
 }
 
@@ -89,10 +89,10 @@ fn patterns_match_as_gitattributes_say() {
 #[test]
 fn an_overlong_line_and_a_byte_order_mark() {
     let long = format!("{} diff\n", "a".repeat(2100));
-    assert!(parse_file(long.as_bytes(), true, Path::new("t")).expect("parse").is_empty());
+    assert!(parse_file(long.as_bytes(), true, false, Path::new("t")).expect("parse").is_empty());
     let with_mark = b"\xEF\xBB\xBF*.txt diff\n";
-    assert_eq!(parse_file(with_mark, true, Path::new("t")).expect("parse").len(), 1);
-    assert!(parse_file(b"*.txt diff\0\n", true, Path::new("t")).is_err());
+    assert!(!parse_file(with_mark, true, false, Path::new("t")).expect("parse").is_empty());
+    assert!(parse_file(b"*.txt diff\0\n", true, false, Path::new("t")).is_err());
 }
 
 #[test]

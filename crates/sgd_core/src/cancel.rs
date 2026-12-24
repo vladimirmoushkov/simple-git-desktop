@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 type Callback = Box<dyn FnOnce() + Send>;
+type OnTouch = Arc<dyn Fn(bool) + Send + Sync>;
 
 /// A cancellation token. Cloning shares it; `cancel` runs every registered callback once, on the calling thread.
 #[derive(Clone, Default)]
@@ -18,6 +19,7 @@ struct Inner {
     cancelled: AtomicBool,
     next: AtomicU64,
     callbacks: Mutex<Vec<(u64, Callback)>>,
+    on_touch: Mutex<Option<OnTouch>>,
 }
 
 impl Cancel {
@@ -38,6 +40,20 @@ impl Cancel {
 
     pub fn is_cancelled(&self) -> bool {
         self.0.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Who is told when the operation begins to wait for a touch of the person's security key (`true`) and when it no
+    /// longer does. Called on any thread. (The token goes with the operation to whoever waits, so it carries this too.)
+    pub fn on_touch(&self, listener: Option<Arc<dyn Fn(bool) + Send + Sync>>) {
+        *self.0.on_touch.lock().unwrap() = listener;
+    }
+
+    /// Tells the listener of [`Cancel::on_touch`].
+    pub fn waits_for_touch(&self, waits: bool) {
+        let listener = self.0.on_touch.lock().unwrap().clone();
+        if let Some(listener) = listener {
+            listener(waits);
+        }
     }
 
     /// `Err(Cancelled)` once cancelled (C#: `ThrowIfCancellationRequested`).
@@ -112,6 +128,35 @@ impl std::ops::Deref for Linked {
     type Target = Cancel;
     fn deref(&self) -> &Cancel {
         &self.token
+    }
+}
+
+/// Says when long work is no longer wanted: a [`Cancel`], or what the owner of a scan has instead of one.
+pub(crate) trait Stop {
+    fn is_stopped(&self) -> bool;
+}
+
+impl Stop for Cancel {
+    fn is_stopped(&self) -> bool {
+        self.is_cancelled()
+    }
+}
+
+/// A question that says "stop".
+pub(crate) struct StopWhen<'a>(pub &'a dyn Fn() -> bool);
+
+impl Stop for StopWhen<'_> {
+    fn is_stopped(&self) -> bool {
+        (self.0)()
+    }
+}
+
+/// Cancels when it is dropped. A task that is given up drops what it holds, so the read it started ends, too.
+pub struct CancelOnDrop(pub Cancel);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 

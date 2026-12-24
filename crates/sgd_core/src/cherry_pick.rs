@@ -9,6 +9,7 @@ use crate::Git;
 use crate::cancel::{Cancel, Cancelled, invalid_argument};
 use crate::model::*;
 use crate::native_write::declined;
+use crate::native_write::stand::Stand;
 use crate::parse::{ensure_object_id, is_object_id, lines, operation};
 use crate::process::{GitResult, RunOptions, StreamOptions, git_error, safe_error};
 use crate::progress::{Progress, TrackedOperation};
@@ -133,6 +134,21 @@ impl Git {
         self.sequencer_step(location, WriteKind::SkipCherryPick, "--skip", Some(seen), progress, cancel)
     }
 
+    /// The staged files that Skip and Abort of the cherry-pick `seen` throw away, sorted, for the question before them: they
+    /// can't be brought back by the app. Not among them are the files in conflict, and what the stopped commit itself staged.
+    /// Of a cherry-pick that commits nothing it is every staged file. An error when the cherry-pick stands elsewhere than
+    /// `seen`; [`Git::skip_cherry_pick_as_seen`] and [`Git::abort_cherry_pick_as_seen`] refuse, too, when anything was staged
+    /// since. Empty in the Git edition.
+    pub fn staged_lost_with_pick(&self, location: &RepositoryLocation, seen: &CherryPickState) -> Result<Vec<String>> {
+        if !self.is_native() {
+            return Ok(Vec::new());
+        }
+        let lost = crate::native_write::pick::staged_lost(self, location)?;
+        // (after the look: what was staged meanwhile is not what was seen)
+        refuse_other_pick(&location.git_directory, Some(seen), true)?;
+        Ok(lost)
+    }
+
     /// `git cherry-pick --abort`: returns the branch, the index and the working tree to where they were.
     pub fn abort_cherry_pick(
         &self,
@@ -174,7 +190,7 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<Vec<String>> {
         self.in_write_lock_with_progress(location, WriteKind::AbortCherryPick, cancel, progress, None, || {
-            refuse_other_pick(&location.git_directory, seen)?;
+            refuse_other_pick(&location.git_directory, seen, true)?;
             if self.is_native() {
                 require_worktree(location)?;
                 return crate::native_write::pick::abort_cherry_pick(self, location, progress, cancel);
@@ -198,7 +214,7 @@ impl Git {
     ) -> Result<CherryPickResult> {
         self.in_write_lock_with_progress(location, write, cancel, progress, None, || {
             let directory = require_worktree(location)?;
-            refuse_other_pick(&location.git_directory, seen)?;
+            refuse_other_pick(&location.git_directory, seen, step == "--skip")?;
             if self.is_native() {
                 let result = if step == "--skip" {
                     crate::native_write::pick::skip_cherry_pick(self, location, progress, cancel)
@@ -317,6 +333,7 @@ impl Git {
             return Ok(None);
         }
         let Some(files) = sequencer_files(&location.git_directory)? else { return Ok(None) };
+        let stand = Stand::read(&location.git_directory);
         let directory = location.command_directory();
         let current_id = files.pick_head.clone().or_else(|| files.todo.first().map(|step| step.id.clone()));
         let mut current: Option<Commit> = None;
@@ -377,6 +394,9 @@ impl Git {
             record_origin: record,
             mainline,
             no_commit,
+            head: stand.head,
+            branch: stand.branch,
+            work: stand.work,
             unread: None,
         }))
     }
@@ -398,6 +418,7 @@ impl Git {
             (None, Err(error)) => format!("{error:#}"),
             (None, read) => return read,
         };
+        let stand = Stand::read(&location.git_directory);
         Ok(Some(CherryPickState {
             pick_head: None,
             current: None,
@@ -407,6 +428,9 @@ impl Git {
             record_origin: false,
             mainline: None,
             no_commit: false,
+            head: stand.head,
+            branch: stand.branch,
+            work: stand.work,
             unread: Some(reason),
         }))
     }
@@ -473,6 +497,7 @@ impl Git {
     /// Local and remote-tracking branches with their tips (`git for-each-ref`), locals first, each sorted by name
     /// (C#: `ListBranchTipsAsync`).
     pub fn list_branch_tips(&self, location: &RepositoryLocation) -> Result<Vec<BranchTip>> {
+        crate::ref_store::packed_order::check(&location.common_directory)?;
         if self.is_native() {
             if let Some(tips) = self.try_branch_tips(location) {
                 return Ok(tips);
@@ -609,18 +634,31 @@ impl SequencerFiles {
 }
 
 /// Refuses to go on with, or to take back, another cherry-pick than the one `seen` shows: its commit would be made, or its
-/// resolution thrown away, unseen. One that has ended is the step's own refusal, and of one that could not be read
-/// nothing is known to compare.
-fn refuse_other_pick(git_directory: &Path, seen: Option<&CherryPickState>) -> Result<()> {
-    let Some(seen) = seen.filter(|seen| seen.unread.is_none()) else { return Ok(()) };
-    match sequencer_files(git_directory)? {
-        Some(files) if !files.is(seen) => Err(git_error(
+/// resolution thrown away, unseen. One that has ended is the step's own refusal, and of one that could not be read only
+/// HEAD and the work are compared. `throws_away`: the step loses the resolution, so that must be the one seen too
+/// (before Continue it is the person's to change).
+fn refuse_other_pick(git_directory: &Path, seen: Option<&CherryPickState>, throws_away: bool) -> Result<()> {
+    let Some(seen) = seen else { return Ok(()) };
+    let same_files = match seen.unread {
+        Some(_) => true,
+        None => match sequencer_files(git_directory)? {
+            None => return Ok(()),
+            Some(files) => files.is(seen),
+        },
+    };
+    match same_files && stands_as(git_directory, seen, throws_away) {
+        false => Err(git_error(
             "The cherry-pick in progress is not where it was when it was shown. Nothing was changed. Refresh, look at the \
              changes, and try again.",
             1,
         )),
-        _ => Ok(()),
+        true => Ok(()),
     }
+}
+
+fn stands_as(git_directory: &Path, seen: &CherryPickState, throws_away: bool) -> bool {
+    let now = Stand::read(git_directory);
+    now.head == seen.head && now.branch == seen.branch && (!throws_away || now.work == seen.work)
 }
 
 /// Reads `CHERRY_PICK_HEAD` and the sequencer folder of `git_directory` (per worktree). None when no cherry-pick is in

@@ -36,6 +36,7 @@ typedef struct {
 	const char *cmd;
 	git_net_url url;
 	unsigned sent_command : 1;
+	bool given_up;
 } ssh_stream;
 
 typedef struct {
@@ -55,6 +56,29 @@ static void ssh_error(LIBSSH2_SESSION *session, const char *errmsg)
 	libssh2_session_last_error(session, &ssherr, NULL, 0);
 
 	git_error_set(GIT_ERROR_SSH, "%s: %s", errmsg, ssherr);
+}
+
+/*
+ * Simple Git Desktop: `rc` is what a call of libssh2 returned. When it only gave
+ * up waiting (it waits for one slice, see `_git_ssh_session_create`), the same
+ * call goes on where it stopped, as after LIBSSH2_ERROR_EAGAIN. 0 to call again,
+ * GIT_EUSER or GIT_TIMEOUT when the wait is over, 1 for any other result.
+ * See README.md, patch 30.
+ */
+static int wait_again(LIBSSH2_SESSION *session, ssize_t rc, uint64_t start)
+{
+	int error;
+
+	if (rc != LIBSSH2_ERROR_TIMEOUT || !git_server_wait__asks())
+		return 1;
+
+	error = git_server_wait__check(git_time_monotonic() - start,
+		git_socket_stream__timeout);
+
+	if (error == GIT_TIMEOUT)
+		ssh_error(session, "SSH server did not answer: timed out");
+
+	return error;
 }
 
 /*
@@ -89,14 +113,24 @@ static int gen_proto(git_str *request, const char *cmd, git_net_url *url)
 
 static int send_command(ssh_stream *s)
 {
-	int error;
+	uint64_t start = git_time_monotonic();
+	int error, stop = 0;
 	git_str request = GIT_STR_INIT;
 
 	error = gen_proto(&request, s->cmd, &s->url);
 	if (error < 0)
 		goto cleanup;
 
-	error = libssh2_channel_exec(s->channel, request.ptr);
+	do {
+		error = libssh2_channel_exec(s->channel, request.ptr);
+	} while (error < LIBSSH2_ERROR_NONE &&
+		 (stop = wait_again(s->session, error, start)) == 0);
+
+	if (stop < 0) {
+		error = stop;
+		goto cleanup;
+	}
+
 	if (error < LIBSSH2_ERROR_NONE) {
 		ssh_error(s->session, "SSH could not execute request");
 		goto cleanup;
@@ -116,14 +150,29 @@ static int ssh_stream_read(
 	size_t *bytes_read)
 {
 	ssh_stream *s = GIT_CONTAINER_OF(stream, ssh_stream, parent);
+	uint64_t start;
+	int error = 0;
 	ssize_t rc;
 
 	*bytes_read = 0;
 
-	if (!s->sent_command && send_command(s) < 0)
-		return -1;
+	/* Simple Git Desktop: a transfer that never has to wait is asked, too */
+	if (git_server_wait__check(0, 0) < 0)
+		return GIT_EUSER;
 
-	if ((rc = libssh2_channel_read(s->channel, buffer, buf_size)) < LIBSSH2_ERROR_NONE) {
+	if (!s->sent_command && (error = send_command(s)) < 0)
+		return (error == GIT_TIMEOUT || error == GIT_EUSER) ? error : -1;
+
+	start = git_time_monotonic();
+
+	do {
+		rc = libssh2_channel_read(s->channel, buffer, buf_size);
+	} while (rc < LIBSSH2_ERROR_NONE && (error = wait_again(s->session, rc, start)) == 0);
+
+	if (rc < LIBSSH2_ERROR_NONE) {
+		if (error < 0)
+			return error;
+
 		ssh_error(s->session, "SSH could not read data");
 		return -1;
 	}
@@ -134,10 +183,18 @@ static int ssh_stream_read(
 	 * stderr.
 	 */
 	if (rc == 0) {
-		if ((rc = libssh2_channel_read_stderr(s->channel, buffer, buf_size)) > 0) {
+		do {
+			rc = libssh2_channel_read_stderr(s->channel, buffer, buf_size);
+		} while (rc < LIBSSH2_ERROR_NONE &&
+			 (error = wait_again(s->session, rc, start)) == 0);
+
+		if (rc > 0) {
 			git_error_set(GIT_ERROR_SSH, "%*s", (int)rc, buffer);
 			return GIT_EEOF;
 		} else if (rc < LIBSSH2_ERROR_NONE) {
+			if (error < 0)
+				return error;
+
 			ssh_error(s->session, "SSH could not read stderr");
 			return -1;
 		}
@@ -148,33 +205,82 @@ static int ssh_stream_read(
 	return 0;
 }
 
+static int ssh_stream_write_all(ssh_stream *s, const char *buffer, size_t len)
+{
+	size_t off = 0;
+	ssize_t ret = 0;
+	uint64_t start;
+	int error = 0;
+
+	/* Simple Git Desktop: a transfer that never has to wait is asked, too */
+	if (git_server_wait__check(0, 0) < 0)
+		return GIT_EUSER;
+
+	if (!s->sent_command && (error = send_command(s)) < 0)
+		return (error == GIT_TIMEOUT || error == GIT_EUSER) ? error : -1;
+
+	start = git_time_monotonic();
+
+	do {
+		ret = libssh2_channel_write(s->channel, buffer + off, len - off);
+
+		if (ret < 0 && (error = wait_again(s->session, ret, start)) == 0) {
+			ret = 0;
+			continue;
+		}
+
+		if (ret < 0)
+			break;
+
+		/* nothing taken: as long a silence as any other */
+		if (ret == 0 && len > 0) {
+			if ((error = git_server_wait__check(
+					git_time_monotonic() - start,
+					git_socket_stream__timeout)) < 0) {
+				if (error == GIT_TIMEOUT)
+					git_error_set(GIT_ERROR_SSH,
+						"SSH server took no more data: timed out");
+				return error;
+			}
+			continue;
+		}
+
+		off += ret;
+		start = git_time_monotonic();
+
+	} while (off < len);
+
+	if (ret < 0) {
+		if (error < 0)
+			return error;
+
+		ssh_error(s->session, "SSH could not write data");
+		return -1;
+	}
+
+	return 0;
+}
+
 static int ssh_stream_write(
 	git_smart_subtransport_stream *stream,
 	const char *buffer,
 	size_t len)
 {
 	ssh_stream *s = GIT_CONTAINER_OF(stream, ssh_stream, parent);
-	size_t off = 0;
-	ssize_t ret = 0;
+	int error;
 
-	if (!s->sent_command && send_command(s) < 0)
+	/*
+	 * Simple Git Desktop: git_smart__close says goodbye with one more
+	 * packet. After a write that was given up it would wait as long again
+	 * (and libssh2 would go on with the packet it was at, not with this
+	 * one). The error that was reported stays.
+	 */
+	if (s->given_up)
 		return -1;
 
-	do {
-		ret = libssh2_channel_write(s->channel, buffer + off, len - off);
-		if (ret < 0)
-			break;
-
-		off += ret;
-
-	} while (off < len);
-
-	if (ret < 0) {
-		ssh_error(s->session, "SSH could not write data");
-		return -1;
-	}
-
-	return 0;
+	error = ssh_stream_write_all(s, buffer, len);
+	s->given_up = (error == GIT_TIMEOUT || error == GIT_EUSER);
+	return error;
 }
 
 static void ssh_stream_free(git_smart_subtransport_stream *stream)
@@ -187,6 +293,10 @@ static void ssh_stream_free(git_smart_subtransport_stream *stream)
 
 	t = OWNING_SUBTRANSPORT(s);
 	t->current_stream = NULL;
+
+	/* Simple Git Desktop: after a cancel nobody waits for a goodbye */
+	if (s->session && git_server_wait__check(0, 0) == GIT_EUSER)
+		libssh2_session_set_timeout(s->session, 1);
 
 	if (s->channel) {
 		libssh2_channel_close(s->channel);
@@ -234,7 +344,8 @@ static int ssh_stream_alloc(
 }
 
 static int ssh_agent_auth(LIBSSH2_SESSION *session, git_credential_ssh_key *c) {
-	int rc = LIBSSH2_ERROR_NONE;
+	uint64_t start = git_time_monotonic();
+	int rc = LIBSSH2_ERROR_NONE, stop;
 
 	struct libssh2_agent_publickey *curr, *prev = NULL;
 	/* Simple Git Desktop: with a public key in the credential only the agent key with the same blob is offered */
@@ -311,10 +422,16 @@ static int ssh_agent_auth(LIBSSH2_SESSION *session, git_credential_ssh_key *c) {
 		}
 
 		matched = 1;
-		rc = libssh2_agent_userauth(agent, c->username, curr);
+		do {
+			rc = libssh2_agent_userauth(agent, c->username, curr);
+		} while ((stop = wait_again(session, rc, start)) == 0);
 
 		if (rc == 0)
 			break;
+
+		/* the caller asks once more, and gets the same answer */
+		if (stop < 0)
+			goto shutdown;
 
 		prev = curr;
 	}
@@ -335,7 +452,8 @@ static int _git_ssh_authenticate_session(
 	LIBSSH2_SESSION *session,
 	git_credential *cred)
 {
-	int rc;
+	uint64_t start = git_time_monotonic();
+	int rc, error = 1;
 
 	do {
 		git_error_clear();
@@ -408,7 +526,11 @@ static int _git_ssh_authenticate_session(
 		default:
 			rc = LIBSSH2_ERROR_AUTHENTICATION_FAILED;
 		}
-	} while (LIBSSH2_ERROR_EAGAIN == rc);
+	} while (LIBSSH2_ERROR_EAGAIN == rc ||
+		 (error = wait_again(session, rc, start)) == 0);
+
+	if (error < 0)
+		return error;
 
 	if (rc == LIBSSH2_ERROR_PASSWORD_EXPIRED ||
 		rc == LIBSSH2_ERROR_AUTHENTICATION_FAILED ||
@@ -579,7 +701,8 @@ static int _git_ssh_session_create(
 	LIBSSH2_SESSION *s;
 	LIBSSH2_KNOWNHOSTS *known_hosts;
 	git_str prefs = GIT_STR_INIT;
-	int rc = 0;
+	uint64_t start;
+	int rc = 0, error = -1;
 
 	GIT_ASSERT_ARG(session);
 	GIT_ASSERT_ARG(hosts);
@@ -590,7 +713,10 @@ static int _git_ssh_session_create(
 		return -1;
 	}
 
-	if (git_socket_stream__timeout > 0) {
+	/* Simple Git Desktop: `wait_again` decides after each slice */
+	if (git_server_wait__asks()) {
+		libssh2_session_set_timeout(s, GIT_SERVER_WAIT_SLICE);
+	} else if (git_socket_stream__timeout > 0) {
 		libssh2_session_set_timeout(s, git_socket_stream__timeout);
 	}
 
@@ -612,9 +738,17 @@ static int _git_ssh_session_create(
 	}
 	git_str_dispose(&prefs);
 
+	start = git_time_monotonic();
+
 	do {
 		rc = libssh2_session_handshake(s, socket->s);
-	} while (LIBSSH2_ERROR_EAGAIN == rc);
+	} while (LIBSSH2_ERROR_EAGAIN == rc ||
+		 (error = wait_again(s, rc, start)) == 0);
+
+	if (error < 0)
+		goto on_error;
+
+	error = -1;
 
 	if (rc != LIBSSH2_ERROR_NONE) {
 		ssh_error(s, "failed to start SSH session");
@@ -631,7 +765,7 @@ static int _git_ssh_session_create(
 on_error:
 	libssh2_knownhost_free(known_hosts);
 	libssh2_session_free(s);
-	return -1;
+	return error;
 }
 
 
@@ -819,7 +953,8 @@ static int _git_ssh_setup_conn(
 	const char *cmd,
 	git_smart_subtransport_stream **stream)
 {
-	int auth_methods, error = 0, port;
+	int auth_methods, error = 0, stop = 1, port;
+	uint64_t start;
 	ssh_stream *s;
 	git_credential *cred = NULL;
 	LIBSSH2_SESSION *session=NULL;
@@ -924,7 +1059,18 @@ static int _git_ssh_setup_conn(
 	if (error < 0)
 		goto done;
 
-	channel = libssh2_channel_open_session(session);
+	start = git_time_monotonic();
+
+	do {
+		channel = libssh2_channel_open_session(session);
+	} while (!channel && (stop = wait_again(session,
+			libssh2_session_last_errno(session), start)) == 0);
+
+	if (!channel && stop < 0) {
+		error = stop;
+		goto done;
+	}
+
 	if (!channel) {
 		error = -1;
 		ssh_error(session, "Failed to open SSH channel");
@@ -1061,11 +1207,19 @@ static void _ssh_free(git_smart_subtransport *subtransport)
 static int list_auth_methods(int *out, LIBSSH2_SESSION *session, const char *username)
 {
 	const char *list, *ptr;
+	uint64_t start = git_time_monotonic();
+	int stop = 1;
 
 	*out = 0;
 
-	list = libssh2_userauth_list(session, username,
+	do {
+		list = libssh2_userauth_list(session, username,
 			(unsigned int)strlen(username));
+	} while (list == NULL && (stop = wait_again(session,
+			libssh2_session_last_errno(session), start)) == 0);
+
+	if (list == NULL && stop < 0)
+		return stop;
 
 	/* either error, or the remote accepts NONE auth, which is bizarre, let's punt */
 	if (list == NULL && !libssh2_userauth_authenticated(session)) {

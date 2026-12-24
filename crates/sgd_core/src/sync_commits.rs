@@ -2,9 +2,10 @@
 //! a pull brings and a push sends, and when the repository last fetched.
 
 use crate::Git;
-use crate::cancel::invalid_argument;
+use crate::cancel::{Cancel, invalid_argument};
 use crate::model::*;
 use crate::native::{RangeExclude, ReadRoute};
+use crate::native_write::remote_rules::{Unclear, Upstreams};
 use anyhow::Result;
 use std::path::Path;
 use std::time::SystemTime;
@@ -65,11 +66,16 @@ impl Git {
         if location.worktree_path.is_none() || repo.head_detached().ok()? {
             return Some(GitSyncTips { head: Some(tip), upstream: None });
         }
-        let upstream = match git2::Branch::wrap(head).upstream() {
-            Ok(branch) => branch.get().peel_to_commit().ok().map(|commit| commit.id().to_string()),
-            Err(error) if error.code() == git2::ErrorCode::NotFound => None,
-            Err(_) => return None,
+        let config = repo.config().ok()?;
+        let ids = crate::object_id::Format::of(repo).ok()?;
+        let followed = match Upstreams::of_one(&config, ids).of(head.shorthand().ok()?) {
+            Ok(followed) => followed,
+            // (the status names the rule)
+            Err(Unclear::Rule { .. }) => None,
+            Err(Unclear::Setting(_)) => return None,
         };
+        let commit = followed.and_then(|name| repo.find_reference(&name).ok()?.peel_to_commit().ok());
+        let upstream = commit.map(|commit| commit.id().to_string());
         Some(GitSyncTips { head: Some(tip), upstream })
     }
 
@@ -78,6 +84,16 @@ impl Git {
     /// names, so a cache keyed by them never holds a range read for other tips. Empty when HEAD is unborn or detached or
     /// the branch has no upstream (or its ref is gone).
     pub fn list_incoming_commits(&self, location: &RepositoryLocation, limit: usize) -> Result<GitCommitRange> {
+        self.list_incoming_commits_cancellable(location, limit, &Cancel::new())
+    }
+
+    /// `list_incoming_commits`, which ends with `Cancelled` when `cancel` says so.
+    pub fn list_incoming_commits_cancellable(
+        &self,
+        location: &RepositoryLocation,
+        limit: usize,
+        cancel: &Cancel,
+    ) -> Result<GitCommitRange> {
         check_limit(limit)?;
         let tips = self.read_sync_tips(location)?;
         let (Some(head), Some(upstream)) = (tips.head.clone(), tips.upstream.clone()) else {
@@ -90,12 +106,23 @@ impl Git {
             (&upstream, RangeExclude::Commit(&head)),
             &[format!("{head}..{upstream}")],
             limit,
+            cancel,
         )
     }
 
     /// What a push sends: commits on HEAD that its upstream does not contain (`git log @{upstream}..HEAD`, the set
     /// `list_unpushed_commits` lists by ID), with subject, author and date. Same rules as `list_incoming_commits`.
     pub fn list_outgoing_commits(&self, location: &RepositoryLocation, limit: usize) -> Result<GitCommitRange> {
+        self.list_outgoing_commits_cancellable(location, limit, &Cancel::new())
+    }
+
+    /// `list_outgoing_commits`, which ends with `Cancelled` when `cancel` says so.
+    pub fn list_outgoing_commits_cancellable(
+        &self,
+        location: &RepositoryLocation,
+        limit: usize,
+        cancel: &Cancel,
+    ) -> Result<GitCommitRange> {
         check_limit(limit)?;
         let tips = self.read_sync_tips(location)?;
         let (Some(head), Some(upstream)) = (tips.head.clone(), tips.upstream.clone()) else {
@@ -108,6 +135,7 @@ impl Git {
             (&head, RangeExclude::Commit(&upstream)),
             &[format!("{upstream}..{head}")],
             limit,
+            cancel,
         )
     }
 
@@ -115,6 +143,16 @@ impl Git {
     /// remote-tracking branch contains (`git log HEAD --not --remotes`, the rule of the composer's "Not published"
     /// strip). Empty when HEAD is unborn. `upstream` is None.
     pub fn list_unpublished_commits(&self, location: &RepositoryLocation, limit: usize) -> Result<GitCommitRange> {
+        self.list_unpublished_commits_cancellable(location, limit, &Cancel::new())
+    }
+
+    /// `list_unpublished_commits`, which ends with `Cancelled` when `cancel` says so.
+    pub fn list_unpublished_commits_cancellable(
+        &self,
+        location: &RepositoryLocation,
+        limit: usize,
+        cancel: &Cancel,
+    ) -> Result<GitCommitRange> {
         check_limit(limit)?;
         let tips = self.read_sync_tips(location)?;
         let Some(head) = tips.head else { return Ok(GitCommitRange::default()) };
@@ -125,11 +163,13 @@ impl Git {
             (&head, RangeExclude::Remotes),
             &[head.clone(), "--not".to_string(), "--remotes".to_string()],
             limit,
+            cancel,
         )
     }
 
     /// One `git log` for up to `limit` commits of the range, and a `git rev-list --count` only when the range holds
     /// more (so the usual short range costs one process).
+    #[allow(clippy::too_many_arguments)]
     fn read_range(
         &self,
         location: &RepositoryLocation,
@@ -138,9 +178,12 @@ impl Git {
         (include, exclude): (&str, RangeExclude),
         range: &[String],
         limit: usize,
+        cancel: &Cancel,
     ) -> Result<GitCommitRange> {
         if self.read_options().sync_tips != ReadRoute::Command {
-            if let Some((commits, count)) = crate::native::try_read_range(self, location, include, exclude, limit) {
+            if let Some((commits, count)) =
+                crate::native::try_read_range(self, location, include, exclude, limit, cancel)?
+            {
                 self.used("sync_range", true);
                 return Ok(GitCommitRange {
                     head: Some(head.to_string()),

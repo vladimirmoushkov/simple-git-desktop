@@ -249,6 +249,7 @@ typedef struct {
 	SSL *ssl;
 	git_cert_x509 cert_info;
 	int io_error; /* Simple Git Desktop: what `io` failed with last */
+	bool no_wait; /* Simple Git Desktop: read only what is there */
 } openssl_stream;
 
 static int bio_create(BIO *b)
@@ -272,7 +273,16 @@ static int bio_destroy(BIO *b)
 static int bio_read(BIO *b, char *buf, int len)
 {
 	openssl_stream *st = (openssl_stream *) BIO_get_data(b);
-	int ret = (int) git_stream_read(st->io, buf, len);
+	int ret;
+
+	BIO_clear_retry_flags(b);
+
+	if (st->no_wait && (!st->io->has_answer || !st->io->has_answer(st->io))) {
+		BIO_set_retry_read(b);
+		return -1;
+	}
+
+	ret = (int) git_stream_read(st->io, buf, len);
 
 	if (ret < 0)
 		st->io_error = ret;
@@ -645,8 +655,8 @@ cleanup:
  */
 static int openssl_failed(openssl_stream *st, int ret)
 {
-	if (st->io_error == GIT_TIMEOUT)
-		return GIT_TIMEOUT;
+	if (st->io_error == GIT_TIMEOUT || st->io_error == GIT_EUSER)
+		return st->io_error;
 
 	return ssl_set_error(st->ssl, ret);
 }
@@ -770,6 +780,50 @@ static int openssl_close(git_stream *stream)
 	return st->owned ? git_stream_close(st->io) : 0;
 }
 
+#ifndef GIT_HTTPS_OPENSSL_DYNAMIC
+/*
+ * Simple Git Desktop: any waiting byte counts, also one that is no answer (a
+ * session ticket, the alert that ends the connection).
+ */
+static int openssl_is_quiet(git_stream *stream)
+{
+	openssl_stream *st = (openssl_stream *) stream;
+
+	return st->connected &&
+	       !SSL_has_pending(st->ssl) &&
+	       !SSL_get_shutdown(st->ssl) &&
+	       st->io->is_quiet && st->io->is_quiet(st->io);
+}
+
+/* Simple Git Desktop: takes in what has come, and waits for nothing */
+static int openssl_has_answer(git_stream *stream)
+{
+	openssl_stream *st = (openssl_stream *) stream;
+	char byte;
+	int ret;
+
+	if (!st->connected || (SSL_get_shutdown(st->ssl) & SSL_RECEIVED_SHUTDOWN))
+		return 0;
+
+	if (SSL_pending(st->ssl) > 0)
+		return 1;
+
+	if (openssl_is_quiet(stream))
+		return 0;
+
+	st->no_wait = 1;
+	ret = SSL_peek(st->ssl, &byte, 1);
+	st->no_wait = 0;
+
+	/* (what went wrong is found again by the next read or write) */
+	ERR_clear_error();
+	st->io_error = 0;
+	git_error_clear();
+
+	return ret > 0;
+}
+#endif
+
 static void openssl_free(git_stream *stream)
 {
 	openssl_stream *st = (openssl_stream *) stream;
@@ -821,6 +875,10 @@ static int openssl_stream_wrap(
 	st->parent.write = openssl_write;
 	st->parent.close = openssl_close;
 	st->parent.free = openssl_free;
+#ifndef GIT_HTTPS_OPENSSL_DYNAMIC
+	st->parent.is_quiet = openssl_is_quiet;
+	st->parent.has_answer = openssl_has_answer;
+#endif
 
 	*out = (git_stream *) st;
 	return 0;

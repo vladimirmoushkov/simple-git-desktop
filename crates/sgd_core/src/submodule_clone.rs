@@ -8,6 +8,8 @@ use crate::Git;
 use crate::cancel::Cancel;
 use crate::model::RepositoryLocation;
 use crate::native_write::config_text::Written;
+use crate::native_write::path_rules::{System, cannot_be_held, is_dot_git_anywhere};
+use crate::native_write::worktree_writer::MadeFile;
 use crate::network_native::CloneOptions;
 use crate::process::{full_path, git_error, unsupported_error};
 use crate::progress::Progress;
@@ -21,12 +23,16 @@ use std::path::{Path, PathBuf};
 #[derive(Default)]
 pub(crate) struct Created {
     files: Vec<PathBuf>,
+    /// The files of the first checkout. One that somebody has written to since is theirs.
+    checked_out: Vec<MadeFile>,
     dirs: Vec<PathBuf>,
     /// Folders this call moved into place whole: everything in them is ours, also what was written there afterwards (the
     /// repository's index, its logs).
     trees: Vec<PathBuf>,
     /// What the file writer could not do in the new submodule's first checkout (a file left unwritten), named.
     pub(crate) notices: Vec<String>,
+    /// The names of the server that no reference can have, which the clone left out: it is whole without them.
+    pub(crate) left_out: Vec<String>,
 }
 
 /// `remove_file` removes a read-only file by itself (Windows 10 and later). The attribute is never cleared first: the file
@@ -88,7 +94,7 @@ impl Created {
 
     /// Removes, newest first, the files this call wrote and then the folders it made that are empty. Returns what is
     /// still there (a file that is not ours, or a folder that something else was put into).
-    pub(crate) fn undo(self) -> Vec<String> {
+    pub(crate) fn undo(self) -> Left {
         let mut left = BTreeSet::new();
         // A path this call recorded can have a link above it by now (a file system that folds capitals lets a link replace
         // a folder): nothing is removed through one, it is named instead.
@@ -107,6 +113,34 @@ impl Created {
             }
             false
         };
+        // The files of the checkout first: one that was changed since they were written is somebody's work. What it was
+        // changed from is in the submodule's repository, so that stays too, and the `.git` file that leads there.
+        let mut changed = BTreeSet::new();
+        for file in self.checked_out.iter().rev() {
+            let path = &file.path;
+            let there = path.symlink_metadata().is_ok();
+            if through_a_link(path) {
+                left.insert(path.display().to_string());
+            } else if there && !file.is_untouched() {
+                changed.insert(path.display().to_string());
+            } else if there
+                && let Err(error) = remove_file_anyway(path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                left.insert(path.display().to_string());
+            }
+        }
+        if !changed.is_empty() {
+            let of_the_repository = |dir: &PathBuf| self.trees.iter().any(|tree| dir.starts_with(tree));
+            let mut dirs: Vec<&PathBuf> = self.dirs.iter().filter(|dir| !of_the_repository(dir)).collect();
+            dirs.sort();
+            for dir in dirs.into_iter().rev().filter(|dir| !through_a_link(dir)) {
+                // (one that holds something stays)
+                let _ = std::fs::remove_dir(dir);
+            }
+            left.extend(self.trees.iter().map(|tree| tree.display().to_string()));
+            return Left { changed: changed.into_iter().collect(), others: left.into_iter().collect() };
+        }
         for file in self.files.iter().rev() {
             if through_a_link(file) {
                 left.insert(file.display().to_string());
@@ -139,20 +173,38 @@ impl Created {
                 left.insert(dir.display().to_string());
             }
         }
-        left.into_iter().collect()
+        Left { changed: Vec::new(), others: left.into_iter().collect() }
     }
 
     /// `undo`, with the leftovers added to `error` (they are the person's to look at).
     pub(crate) fn undo_after(self, error: anyhow::Error) -> anyhow::Error {
-        let left = self.undo();
-        if left.is_empty() || crate::cancel::is_cancelled(&error) {
+        let Left { changed, others } = self.undo();
+        let mut text = Vec::new();
+        if !changed.is_empty() {
+            text.push(format!(
+                "But these files of the new submodule were changed after they were written, so they were left in place, and \
+                 the submodule's repository with them. Copy what you need to another place before you retry.\n\n{}",
+                changed.join("\n")
+            ));
+        } else if crate::cancel::is_cancelled(&error) {
             return error;
         }
-        git_error(
-            format!("{error}\n\nThese paths were left in place. Review them before retrying.\n\n{}", left.join("\n")),
-            -1,
-        )
+        if !others.is_empty() {
+            text.push(format!("These paths were left in place. Review them before retrying.\n\n{}", others.join("\n")));
+        }
+        if text.is_empty() {
+            return error;
+        }
+        git_error(format!("{error}\n\n{}", text.join("\n\n")), -1)
     }
+}
+
+/// What an undo left in place.
+pub(crate) struct Left {
+    /// Files of the checkout that somebody has changed since.
+    pub(crate) changed: Vec<String>,
+    /// What could not be removed, or is not this call's.
+    pub(crate) others: Vec<String>,
 }
 
 /// `target` as seen from the folder `base`, with `/`: Git's `relative_path`. Another drive keeps the absolute path.
@@ -189,24 +241,14 @@ fn linked(path: &str) -> anyhow::Error {
     git_error(format!("fatal: expected submodule path '{path}' not to be a symbolic link"), 128)
 }
 
-/// A path component Git never lets a checkout create: `.git` in any spelling the system treats alike.
-pub(crate) fn is_dot_git_variant(component: &str) -> bool {
-    // HFS+ ignores some code points in names: `.g\u{200c}it` is `.git` there
-    let ignorable =
-        |c: char| matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}');
-    let stripped: String = component.chars().filter(|c| !ignorable(*c)).collect();
-    let folded = stripped.to_ascii_lowercase();
-    let trimmed = folded.trim_end_matches(['.', ' ']);
-    trimmed == ".git" || trimmed == "git~1" || trimmed.starts_with(".git:") || trimmed.starts_with("git~1:")
-}
-
 /// Checks a submodule path from the index before it becomes a folder: no `.git` component, no `..`, nothing rooted,
 /// nothing a link in the way, and the folder itself new or empty. Returns the folder.
 pub(crate) fn checked_folder(worktree: &Path, path: &str) -> Result<PathBuf> {
     if path.is_empty()
         || path.starts_with('/')
         || path.contains(['\\', ':', '\0'])
-        || path.split('/').any(|part| matches!(part, "" | "." | "..") || is_dot_git_variant(part))
+        || path.split('/').any(|part| matches!(part, "" | "." | "..") || is_dot_git_anywhere(part))
+        || cannot_be_held(path, System::here())
     {
         return Err(git_error(format!("fatal: refusing to use the submodule path '{path}'"), 128));
     }
@@ -256,7 +298,10 @@ fn not_empty(folder: &Path) -> anyhow::Error {
 /// Git's `validate_submodule_git_dir`: the repository of a submodule must not be inside the repository of another one
 /// (CVE-2024-32002, the name `a/modules/b` while `a` exists), and nothing on the way may be a link.
 pub(crate) fn checked_git_dir(common: &Path, name: &str) -> Result<PathBuf> {
-    if !crate::submodule_config::name_is_a_safe_folder(name) || name.split(['/', '\\']).any(is_dot_git_variant) {
+    if !crate::submodule_config::name_is_a_safe_folder(name)
+        || name.split(['/', '\\']).any(is_dot_git_anywhere)
+        || cannot_be_held(&name.replace('\\', "/"), System::here())
+    {
         return Err(git_error(format!("fatal: refusing to use the submodule name '{name}'"), 128));
     }
     let modules = common.join("modules");
@@ -356,12 +401,13 @@ impl Git {
                     }
                 };
                 stage_dir = Some(stage.clone());
-                self.clone_to_stage(
+                let left_out = self.clone_to_stage(
                     place.url,
                     worktree,
                     &stage,
-                    &CloneOptions { progress, cancel, profile, from_user: Some(false) },
+                    &CloneOptions { progress, cancel, profile, from_user: Some(false), follow_format: false },
                 )?;
+                created.left_out.extend(left_out.into_iter().map(|line| format!("{}: {line}", place.path)));
                 // a clone takes the format of its source: one the engine does not write is not put into this repository
                 let repo = crate::other_repository::open(&stage).map_err(|error| {
                     error.into_error("clone a submodule", &format!("the repository for '{}'", place.path))
@@ -389,15 +435,13 @@ impl Git {
             let worktree_setting = relative_path(&folder, &gitdir);
             let pointer = folder.join(".git");
             let text = format!("gitdir: {}\n", relative_path(&gitdir, &folder));
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&pointer)
+            // (whole or not there: Git takes an empty one for damage, in the repository around it too)
+            if pointer.symlink_metadata().is_ok() {
+                return Err(git_error(format!("fatal: '{}' was created meanwhile", pointer.display()), 128));
+            }
+            crate::native_write::lock_file::write_whole(&pointer, text.as_bytes(), None)
                 .map_err(|error| io("could not write the .git file", error))?;
             created.file(pointer);
-            std::io::Write::write_all(&mut file, text.as_bytes())
-                .map_err(|error| io("could not write the .git file", error))?;
-            drop(file);
             // (a folder that was there before can have a configuration only its owner reads; it keeps its mode)
             Written::write(&gitdir.join("config"), "update submodules", |_| {
                 Ok(vec![("core.worktree", worktree_setting.as_str())])
@@ -427,10 +471,11 @@ impl Git {
                         .map_err(|error| crate::submodule_native::unable_to_check_out(error, recorded, place.path));
                 }
                 repo.set_head_detached(recorded)
-                    .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+                    .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
             } else if let Some(branch) = place.branch {
                 // `git checkout -B <branch> origin/<branch>`: the branch starts where the remote's does and follows it
-                let fatal = |error: git2::Error| git_error(format!("fatal: {}", error.message()), 128);
+                let fatal =
+                    |error: git2::Error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128);
                 let Ok(tip) = repo.refname_to_id(&format!("refs/remotes/origin/{branch}")) else {
                     return Err(git_error(
                         format!(
@@ -497,7 +542,11 @@ impl Git {
                     ))
                 });
         if written.kept {
-            *created = Created { notices: std::mem::take(&mut created.notices), ..Created::default() };
+            *created = Created {
+                notices: std::mem::take(&mut created.notices),
+                left_out: std::mem::take(&mut created.left_out),
+                ..Created::default()
+            };
             return result.map(|notices| created.notices.extend(notices));
         }
         // recorded before the result is looked at: a move that stopped halfway has written some of them
@@ -511,10 +560,10 @@ impl Git {
                 at = parent.parent();
             }
         };
-        for path in written.files {
-            note_dirs(&path, created);
-            created.files.push(path);
-        }
+        let (files, folders) = written.made.into_parts();
+        created.dirs.extend(folders);
+        // (the folder of a submodule in it is a folder, below)
+        created.checked_out.extend(files.into_iter().filter(|file| !written.folders.contains(&file.path)));
         // the empty folders of the submodules inside it: folders, not files
         for path in written.folders {
             note_dirs(&path, created);
@@ -630,7 +679,7 @@ mod tests {
         assert!(status.status.success(), "{status:?}");
         let left = created.undo();
         assert!(outside.join("victim.txt").is_file(), "a file outside was removed through the link");
-        assert!(!left.is_empty(), "the path left alone is named");
+        assert!(!left.others.is_empty(), "the path left alone is named");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -660,10 +709,10 @@ mod tests {
     #[test]
     fn dot_git_in_any_spelling_is_refused() {
         for refused in [".git", ".GIT", ".git.", ".git ", "git~1", "GIT~1", ".git::$INDEX_ALLOCATION"] {
-            assert!(is_dot_git_variant(refused), "{refused}");
+            assert!(is_dot_git_anywhere(refused), "{refused}");
         }
         for fine in [".gitignore", ".github", "git", "gitx", "a.git"] {
-            assert!(!is_dot_git_variant(fine), "{fine}");
+            assert!(!is_dot_git_anywhere(fine), "{fine}");
         }
     }
 }

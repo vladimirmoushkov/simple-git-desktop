@@ -2571,6 +2571,23 @@ git_enum! {
     }
 }
 
+// Simple Git Desktop: git2/sys/path.h; see README.md, section 42.
+git_enum! {
+    pub enum git_path_gitfile {
+        GIT_PATH_GITFILE_GITIGNORE,
+        GIT_PATH_GITFILE_GITMODULES,
+        GIT_PATH_GITFILE_GITATTRIBUTES,
+    }
+}
+
+git_enum! {
+    pub enum git_path_fs {
+        GIT_PATH_FS_GENERIC,
+        GIT_PATH_FS_NTFS,
+        GIT_PATH_FS_HFS,
+    }
+}
+
 extern "C" {
     // threads
     pub fn git_libgit2_init() -> c_int;
@@ -2650,6 +2667,11 @@ extern "C" {
     pub fn git_repository_set_index(repo: *mut git_repository, index: *mut git_index) -> c_int;
 
     pub fn git_repository_oid_type(repo: *mut git_repository) -> git_oid_t;
+    // Simple Git Desktop: libgit2's own clone uses it (repository.h); see README.md, section 39.
+    pub fn git_repository__set_objectformat(
+        repo: *mut git_repository,
+        oid_type: git_oid_t,
+    ) -> c_int;
 
     pub fn git_repository_message(buf: *mut git_buf, repo: *mut git_repository) -> c_int;
 
@@ -2822,6 +2844,11 @@ extern "C" {
         callbacks: *const git_remote_callbacks,
         proxy_opts: *const git_proxy_options,
         custom_headers: *const git_strarray,
+    ) -> c_int;
+    pub fn git_remote_connect_ext(
+        remote: *mut git_remote,
+        dir: git_direction,
+        opts: *const git_remote_connect_options,
     ) -> c_int;
     pub fn git_remote_connect_options_dispose(opts: *mut git_remote_connect_options);
     pub fn git_remote_connected(remote: *const git_remote) -> c_int;
@@ -3719,6 +3746,14 @@ extern "C" {
     ) -> c_int;
     pub fn git_index_write(index: *mut git_index) -> c_int;
     pub fn git_index_write_tree(out: *mut git_oid, index: *mut git_index) -> c_int;
+    // Simple Git Desktop: defined in tree.c and index.c; see README.md, section 59.
+    pub fn git_tree__is_entry_name(repo: *mut git_repository, filename: *const c_char) -> c_int;
+    pub fn git_index__tree_cache(out: *mut git_buf, index: *mut git_index) -> c_int;
+    pub fn git_index__set_tree_cache(
+        index: *mut git_index,
+        buffer: *const c_char,
+        len: size_t,
+    ) -> c_int;
     pub fn git_index_write_tree_to(
         out: *mut git_oid,
         index: *mut git_index,
@@ -4465,6 +4500,12 @@ extern "C" {
         upstream: *const git_oid,
     ) -> c_int;
 
+    pub fn git_graph_reachable_from_any(
+        repo: *mut git_repository,
+        commit: *const git_oid,
+        descendant_array: *const git_oid,
+        length: size_t,
+    ) -> c_int;
     pub fn git_graph_descendant_of(
         repo: *mut git_repository,
         commit: *const git_oid,
@@ -4985,6 +5026,13 @@ extern "C" {
     pub fn git_libgit2_version(major: *mut c_int, minor: *mut c_int, rev: *mut c_int) -> c_int;
     pub fn git_libgit2_features() -> c_int;
     pub fn git_libgit2_opts(option: c_int, ...) -> c_int;
+    // Simple Git Desktop: declared in git2/sys/path.h; see README.md, section 42.
+    pub fn git_path_is_gitfile(
+        path: *const c_char,
+        pathlen: size_t,
+        gitfile: git_path_gitfile,
+        fs: git_path_fs,
+    ) -> c_int;
 
     // Worktrees
     pub fn git_worktree_list(out: *mut git_strarray, repo: *mut git_repository) -> c_int;

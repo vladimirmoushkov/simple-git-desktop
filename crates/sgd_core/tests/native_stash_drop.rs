@@ -145,7 +145,7 @@ fn a_lock_somebody_else_holds_is_reported_and_left_alone() {
 }
 
 #[test]
-fn a_stash_in_packed_refs_or_a_reference_transaction_hook_is_refused_by_name() {
+fn a_stash_in_packed_refs_is_refused_by_name() {
     let s = sides("stash_refused", 2);
     git_ok(&s.native, &["pack-refs", "--all"]);
     let entry = entries(&s)[0].clone();
@@ -153,14 +153,9 @@ fn a_stash_in_packed_refs_or_a_reference_transaction_hook_is_refused_by_name() {
     let error = native().drop_stash(&location(&s.native), &entry, &Cancel::new()).unwrap_err();
     assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
     assert_eq!(before, dump::dump(&s.native, &s.native_root));
-    let hooks = git_dir(&s.native).join("hooks");
-    std::fs::create_dir_all(&hooks).unwrap();
-    crate::common::write_hook(hooks.join("reference-transaction"), "#!/bin/sh\nexit 0\n").unwrap();
-    let s2 = sides("stash_refused_hook", 2);
-    let hooks = git_dir(&s2.native).join("hooks");
-    std::fs::create_dir_all(&hooks).unwrap();
-    crate::common::write_hook(hooks.join("reference-transaction"), "#!/bin/sh\nexit 0\n").unwrap();
-    let entry = entries(&s2)[0].clone();
-    let error = native().drop_stash(&location(&s2.native), &entry, &Cancel::new()).unwrap_err();
-    assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
+}
+
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
 }

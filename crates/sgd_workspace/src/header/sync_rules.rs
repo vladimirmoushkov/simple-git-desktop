@@ -29,6 +29,8 @@ pub enum SyncVerb {
     Publish,
     /// An operation is in progress or the branch has diverged: open a terminal.
     Resolve,
+    /// A merge is in progress and no file is in conflict: the commit finishes it.
+    Commit,
     /// No remote: "Add remote…".
     Configure,
 }
@@ -140,21 +142,24 @@ impl SyncRules {
 
         // Pull only when the upstream has commits this branch lacks; a branch level with its upstream (at the last
         // fetch) offers Fetch, which is what can bring something new (correction 4).
-        let verb = if requires_resolution {
-            SyncVerb::Resolve
-        } else if !known {
-            SyncVerb::Pending
-        } else if !has_remote {
-            SyncVerb::Configure
-        } else if can_push {
-            SyncVerb::Push
-        } else if can_pull && status.behind > 0 {
-            SyncVerb::Pull
-        } else if is_worktree && status.branch.is_some() && status.head.is_some() && status.upstream.is_none() {
-            SyncVerb::Publish
-        } else {
-            SyncVerb::Fetch
-        };
+        let verb =
+            if is_worktree && status.operation.as_deref() == Some(MERGE_IN_PROGRESS) && !status.may_have_conflicts() {
+                SyncVerb::Commit
+            } else if requires_resolution {
+                SyncVerb::Resolve
+            } else if !known {
+                SyncVerb::Pending
+            } else if !has_remote {
+                SyncVerb::Configure
+            } else if can_push {
+                SyncVerb::Push
+            } else if can_pull && status.behind > 0 {
+                SyncVerb::Pull
+            } else if is_worktree && status.branch.is_some() && status.head.is_some() && status.upstream.is_none() {
+                SyncVerb::Publish
+            } else {
+                SyncVerb::Fetch
+            };
 
         let counts = if status.operation.is_some() {
             String::new()
@@ -193,10 +198,11 @@ impl SyncRules {
                 "Resolve".to_string(),
                 "IconTerminal",
                 match &status.operation {
-                    Some(operation) => operation_line(operation),
+                    Some(operation) => operation_line(operation, status.may_have_conflicts()),
                     None => format!("This branch and {upstream} have diverged. Resolve it in a terminal"),
                 },
             ),
+            SyncVerb::Commit => ("Commit".to_string(), "IconCheck", operation_line(MERGE_IN_PROGRESS, false)),
             SyncVerb::Configure => {
                 ("Add remote…".to_string(), "IconGlobe", "Add a remote to publish this repository".to_string())
             }
@@ -363,10 +369,11 @@ pub(crate) fn n0(value: impl Into<i64>) -> String {
 }
 
 /// What a person is told to do about an operation in progress. A merge is finished with Commit and a cherry-pick in
-/// its band, both in the app; the others are not.
-pub(crate) fn operation_line(operation: &str) -> String {
+/// its band, both in the app; the others are not. `conflicted`: `RepositoryStatus::may_have_conflicts`.
+pub(crate) fn operation_line(operation: &str, conflicted: bool) -> String {
     match operation {
-        MERGE_IN_PROGRESS => format!("{operation}. Resolve, then commit"),
+        MERGE_IN_PROGRESS if conflicted => format!("{operation}. Resolve, then commit"),
+        MERGE_IN_PROGRESS => format!("{operation}. Commit to finish the merge"),
         CHERRY_PICK_IN_PROGRESS => format!("{operation}. Continue or abort it below the header"),
         _ => format!("{operation}. Continue in a terminal"),
     }

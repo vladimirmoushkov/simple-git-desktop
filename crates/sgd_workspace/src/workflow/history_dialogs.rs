@@ -90,6 +90,11 @@ impl SquashDialog {
         self.message != self.filled
     }
 
+    /// Says under the title that the commits are on the remote (`published_note`).
+    pub(super) fn note_published(&mut self, note: Option<String>, cx: &mut Context<Self>) {
+        self.state.add_to_subtitle(note, cx);
+    }
+
     /// The full messages arrived behind the open dialog: they replace the subjects unless the user has edited the
     /// field; then the user's text stays and the footer says the messages loaded.
     pub fn messages_loaded(&mut self, messages_oldest_first: &[String], cx: &mut Context<Self>) {

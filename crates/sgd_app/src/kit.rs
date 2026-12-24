@@ -74,7 +74,9 @@ impl Render for TextTip {
             return div().into_any_element();
         }
         let palette = Palette::get(cx);
+        // (a tooltip is not inside the window's root element, so it does not inherit its font)
         div()
+            .font_family(UI_FONT)
             .px(px(8.))
             .py(px(5.))
             .rounded(px(6.))
@@ -290,12 +292,43 @@ pub enum Trim {
     Prefix(usize),
     /// "/home/al…/orchard": cut in the middle, but the last folder stays whole as long as it fits at all.
     Path,
+    /// The first and the last so many characters stay; the cut is in the middle of what is between.
+    Within(usize, usize),
 }
 
 /// The characters of the last folder of a path, with the separator before it.
 fn last_part(chars: &[char]) -> usize {
     let end = chars.len() - chars.iter().rev().take_while(|c| matches!(c, '/' | '\\')).count();
     chars[..end].iter().rposition(|c| matches!(c, '/' | '\\')).map_or(0, |start| chars.len() - start)
+}
+
+/// `chars` with `keep` of them left around one "…" (of the part between the kept ends for [`Trim::Within`]).
+fn shortened(chars: &[char], keep: usize, trim: Trim) -> String {
+    if let Trim::Within(head, tail) = trim {
+        let (first, rest) = chars.split_at(head.min(chars.len()));
+        let (name, last) = rest.split_at(rest.len().saturating_sub(tail));
+        let mut s: String = first.iter().collect();
+        s.push_str(&shortened(name, keep.min(name.len()), Trim::Middle));
+        s.extend(last);
+        return s;
+    }
+    if trim == Trim::Start {
+        let mut s = String::from("…");
+        s.extend(&chars[chars.len() - keep..]);
+        return s;
+    }
+    let (head, tail) = match trim {
+        Trim::Prefix(prefix) if keep > prefix => (prefix, keep - prefix),
+        Trim::Path => {
+            let tail = keep.div_ceil(2).max(last_part(chars)).min(keep);
+            (keep - tail, tail)
+        }
+        _ => (keep / 2, keep.div_ceil(2)),
+    };
+    let mut s: String = chars[..head].iter().collect();
+    s.push('…');
+    s.extend(&chars[chars.len() - tail..]);
+    s
 }
 
 /// `text` cut so that it fits `width`.
@@ -313,27 +346,12 @@ fn middle_trim(
         return full;
     }
     let chars: Vec<char> = text.chars().collect();
-    // Keep `keep` characters, split between both ends.
-    let build = |keep: usize| -> String {
-        if trim == Trim::Start {
-            let mut s = String::from("…");
-            s.extend(chars[chars.len() - keep..].iter());
-            return s;
-        }
-        let (head, tail) = match trim {
-            Trim::Prefix(prefix) if keep > prefix => (prefix, keep - prefix),
-            Trim::Path => {
-                let tail = keep.div_ceil(2).max(last_part(&chars)).min(keep);
-                (keep - tail, tail)
-            }
-            _ => (keep / 2, keep.div_ceil(2)),
-        };
-        let mut s: String = chars[..head].iter().collect();
-        s.push('…');
-        s.extend(chars[chars.len() - tail..].iter());
-        s
+    let build = |keep: usize| shortened(&chars, keep, trim);
+    let most = match trim {
+        Trim::Within(head, tail) => chars.len().saturating_sub(head + tail),
+        _ => chars.len(),
     };
-    let (mut lo, mut hi) = (0usize, chars.len());
+    let (mut lo, mut hi) = (0usize, most);
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
         if shape(window, &build(mid), font_size, font, color).width <= width {
@@ -353,13 +371,27 @@ pub struct MiddleText {
     font_size: f32,
     weight: gpui::FontWeight,
     trim: Trim,
+    family: &'static str,
 }
 
 pub fn middle_text(text: impl Into<SharedString>, color: Hsla) -> MiddleText {
-    MiddleText { text: text.into(), color, font_size: 13., weight: gpui::FontWeight::NORMAL, trim: Trim::Middle }
+    MiddleText {
+        text: text.into(),
+        color,
+        font_size: 13.,
+        weight: gpui::FontWeight::NORMAL,
+        trim: Trim::Middle,
+        family: UI_FONT,
+    }
 }
 
 impl MiddleText {
+    /// Keep the first `head` and the last `tail` characters whole and cut only between them, as a button's words around
+    /// a long name.
+    pub fn keep_around(mut self, head: usize, tail: usize) -> Self {
+        self.trim = Trim::Within(head, tail);
+        self
+    }
     /// Trim at the start instead of the middle ("…\dev\orchard"), for paths.
     pub fn trim_start(mut self) -> Self {
         self.trim = Trim::Start;
@@ -375,6 +407,10 @@ impl MiddleText {
         self.trim = Trim::Path;
         self
     }
+    pub fn family(mut self, family: &'static str) -> Self {
+        self.family = family;
+        self
+    }
     pub fn size(mut self, px_size: f32) -> Self {
         self.font_size = px_size;
         self
@@ -384,7 +420,7 @@ impl MiddleText {
         self
     }
     fn font(&self) -> gpui::Font {
-        let mut font = gpui::font(UI_FONT);
+        let mut font = gpui::font(self.family);
         font.weight = self.weight;
         font
     }
@@ -580,5 +616,18 @@ mod path_trim_tests {
         assert_eq!(part("/home/alex/dev/orchard/"), "/orchard/".len());
         assert_eq!(part(r"C:\dev\orchard"), r"\orchard".len());
         assert_eq!(part("orchard"), 0);
+    }
+}
+
+#[cfg(test)]
+mod shortened_tests {
+    use super::{Trim, shortened};
+
+    #[test]
+    fn the_cut_stays_between_the_kept_ends() {
+        let chars: Vec<char> = "Use feature/long-name's version".chars().collect();
+        let tail = "'s version".len();
+        assert_eq!(shortened(&chars, 6, Trim::Within(4, tail)), "Use fea…ame's version");
+        assert_eq!(shortened(&chars, 0, Trim::Within(4, tail)), "Use …'s version");
     }
 }

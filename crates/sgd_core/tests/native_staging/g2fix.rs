@@ -341,8 +341,11 @@ fn the_ignored_files_hint_follows_the_advice_setting() {
 fn a_cancel_during_the_post_index_change_hook_reports_success() {
     let rig = Rig::based("g2_cancel_hook");
     let dir = rig.pair.native.clone();
-    crate::common::write_hook(dir.join(".git/hooks/post-index-change"), "#!/bin/sh\ntouch .git/hook-started\nsleep 3\n")
-        .unwrap();
+    crate::common::write_hook(
+        dir.join(".git/hooks/post-index-change"),
+        "#!/bin/sh\ntouch .git/hook-started\nsleep 3\n",
+    )
+    .unwrap();
     write(&dir, "n.txt", "new\n");
     let cancel = sgd_core::Cancel::new();
     let watcher = {

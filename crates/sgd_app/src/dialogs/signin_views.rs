@@ -17,7 +17,7 @@ use gpui::{
 use sgd_workspace::dialogs::{DialogActions, DialogModel as _};
 use sgd_workspace::signin::{
     CertificateDialog, CredentialsDialog, GITHUB_TOKEN_PAGE, HostKeyChangedDialog, PassphraseDialog,
-    RedirectRefusedDialog, UnknownHostDialog, WindowsAccountDialog,
+    RedirectRefusedDialog, SshQuestionDialog, UnknownHostDialog, WindowsAccountDialog,
 };
 
 use super::standard_views::target_box;
@@ -223,6 +223,86 @@ impl Render for PassphraseView {
                     .child(text_field(&self.input, false, window, cx))
                     .children(problem.map(|text| hint_line(text, true, false, &palette))),
             )
+            .child(muted("memory", note, &palette))
+    }
+}
+
+/// A question of the person's own ssh program. Its words stand in a box of their own, never as the app's.
+pub struct SshQuestionView {
+    dialog: Entity<SshQuestionDialog>,
+    input: Entity<TextInput>,
+    show: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SshQuestionView {
+    pub fn new(dialog: Entity<SshQuestionDialog>, cx: &mut Context<Self>) -> Self {
+        let label = dialog.read(cx).answer_label();
+        let input = secret_input(label, label, cx);
+        let subscriptions = vec![
+            cx.subscribe(&input, |this, input, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Changed => {
+                    let secret = input.read(cx).take_secret();
+                    this.dialog.update(cx, |dialog, cx| {
+                        dialog.set_secret(secret);
+                        cx.notify();
+                    });
+                }
+                TextInputEvent::Confirm => this.dialog.activate_default(cx),
+                TextInputEvent::Cancel => DialogActions::cancel(&this.dialog, cx),
+            }),
+            cx.observe(&dialog, |this, dialog, cx| {
+                let (closed, shown) = (dialog.read(cx).dialog().is_closed(), dialog.read(cx).is_shown());
+                this.input.update(cx, |input, cx| {
+                    input.set_revealed(shown, cx);
+                    if closed {
+                        input.clear_secret(cx);
+                    }
+                });
+                cx.notify();
+            }),
+        ];
+        Self { dialog, input, show: cx.focus_handle().tab_stop(true), _subscriptions: subscriptions }
+    }
+
+    pub fn first_focus(&self, cx: &App) -> Option<FocusHandle> {
+        Some(self.input.read(cx).focus_handle_ref().clone())
+    }
+}
+
+impl Render for SshQuestionView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = *Palette::get(cx);
+        let dialog = self.dialog.read(cx);
+        let (headline, quoted, origin, label) =
+            (dialog.headline(), dialog.quoted(), dialog.origin_note(), dialog.answer_label());
+        let (problem, note) = (dialog.problem(), dialog.memory_note());
+        let shown = dialog.can_show().then(|| dialog.is_shown());
+        let focus = self.input.read(cx).focus_handle(cx);
+        let toggle = self.dialog.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(paragraph("headline", headline, &palette))
+            .children(quoted.map(|text| target_box(text, &palette)))
+            .children(origin.map(|text| muted("origin", text, &palette)))
+            .child(
+                div()
+                    .child(target_label(if label == "Answer" { "_Answer" } else { "_Password" }, focus, true))
+                    .child(text_field(&self.input, false, window, cx))
+                    .children(problem.map(|text| hint_line(text, true, false, &palette))),
+            )
+            .children(shown.map(|shown| {
+                CheckBox::new("ssh-show-answer", "Show the answer", shown).focus(&self.show).on_toggle(
+                    move |checked, _, cx| {
+                        toggle.update(cx, |dialog, cx| {
+                            dialog.set_shown(checked);
+                            cx.notify();
+                        });
+                    },
+                )
+            }))
             .child(muted("memory", note, &palette))
     }
 }

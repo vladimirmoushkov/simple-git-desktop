@@ -19,6 +19,7 @@
 
 use crate::Git;
 use crate::cancel::Cancel;
+use crate::file_mode;
 use crate::model::{ConflictSide, RepositoryLocation};
 use crate::native_patch::attributes::ReadOrder;
 use crate::native_patch::convert::{Converter, Stopped};
@@ -63,6 +64,7 @@ pub(crate) fn take(
 ) -> Result<()> {
     cancel.check()?;
     let repo = native_write::open_for_write(git, location, OP)?;
+    native_write::interrupted_merge::before_write(&repo, OP)?;
     crate::native_write::guards::refuse_sparse_checkout(&repo, OP)?;
     let workdir = native_write::resolved_folder(location.worktree_path.as_deref().expect("checked by open_for_write"));
     drop(repo);
@@ -122,6 +124,15 @@ pub(crate) fn take(
             return Err(unsupported_error(
                 OP,
                 format!("{path} is a folder on the disk, which this engine does not replace; nothing was changed"),
+            ));
+        }
+        Ok(meta) if crate::native_ignore::is_special(&meta.file_type()) => {
+            return Err(unsupported_error(
+                OP,
+                format!(
+                    "{path} is a pipe, a socket or a device on the disk, which this engine does not replace; nothing was \
+                     changed"
+                ),
             ));
         }
         Ok(meta) => {
@@ -201,7 +212,7 @@ pub(crate) fn take(
                 _ => txn.stage(path).map_err(|e| e.message().to_string())?,
             }
             if let Some(mut entry) = txn.index.get_path(Path::new(path), 0) {
-                let wanted = mode_like_git(&txn.repo, reference_mode, entry.mode);
+                let wanted = file_mode::staged(txn.settings, reference_mode, entry.mode);
                 if wanted != entry.mode {
                     entry.mode = wanted;
                     txn.index.add(&entry).map_err(|e| e.message().to_string())?;
@@ -228,25 +239,6 @@ pub(crate) fn take(
     Ok(())
 }
 
-/// Git's `ce_mode_from_stat` for a regular file: with `core.symlinks` off it stays a link where the entry it replaces is
-/// one, and with `core.filemode` off it takes the entry's mode (100644 where there is none).
-fn mode_like_git(repo: &git2::Repository, reference: Option<u32>, from_disk: u32) -> u32 {
-    use crate::native_write::index_txn::Settings;
-    const LINK: u32 = 0o120000;
-    let regular = |mode: u32| mode == 0o100644 || mode == 0o100755;
-    let settings = Settings::read(repo);
-    if !settings.symlinks && regular(from_disk) && reference == Some(LINK) {
-        return LINK;
-    }
-    if !settings.filemode && regular(from_disk) {
-        return match reference {
-            Some(mode) if regular(mode) => mode,
-            _ => 0o100644,
-        };
-    }
-    from_disk
-}
-
 /// What `git add` records for a working file: its bytes through the shared converter (line ends, `ident`), with the
 /// attributes and the "index copy that has a CRLF" read as Git reads them, from the conflicted index as it was when the
 /// side was asked for (stage 0, else stage 2: the copy of "ours"). libgit2's own `add_path` reads stage 0 only.
@@ -255,8 +247,8 @@ struct Cleaner<'a> {
     conflicted: &'a Index,
     converter: Converter,
     check: FilterCheck,
-    /// The same where the working copy of the path taken is read as absent: used for the copy that `git checkout`
-    /// replaces, when that is a `.gitattributes` (Git unlinks it before it reads the attributes).
+    /// The same with the working copy of the path taken read as absent, where that path is a `.gitattributes`: the copy
+    /// that is about to be replaced then does not set the rules it is read by itself, the index's copy does.
     before_checkout: Option<FilterCheck>,
 }
 
@@ -283,8 +275,8 @@ impl<'a> Cleaner<'a> {
         self.blob_by(&self.check, path, bytes)
     }
 
-    /// The blob of the working file `path` that the checkout replaces: where that is a `.gitattributes`, its own
-    /// copy is not read for its attributes (Git unlinks it first).
+    /// The blob of the working file `path` that the checkout replaces. Where that is a `.gitattributes`, its attributes
+    /// are not read from itself (test `a_conflicted_gitattributes_is_written_by_the_index_copy_of_itself`).
     fn blob_before_checkout(&self, path: &str, bytes: Vec<u8>) -> Result<Oid> {
         self.blob_by(self.before_checkout.as_ref().unwrap_or(&self.check), path, bytes)
     }

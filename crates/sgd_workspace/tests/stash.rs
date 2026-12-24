@@ -462,7 +462,8 @@ fn a_conflict_keeps_the_stash_and_selects_the_conflicted_file(cx: &mut TestAppCo
     let main = repository(&sandbox, "conflict");
     write(&sandbox, &main, "README.md", "# committed meanwhile\n");
     sandbox.commit(&main, "Edit the readme");
-    let app = Harness::open(cx, &main);
+    // The command route: the built-in engine refuses to apply a stash that conflicts (by name, nothing changed).
+    let app = Harness::open_with_command_git(cx, &main);
     wait_stashes(&app, cx, 2);
     open_stash(&app, cx, 0);
     assert!(apply(&app, cx, true));

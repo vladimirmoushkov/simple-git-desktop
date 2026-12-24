@@ -2,8 +2,9 @@
 //! `GitRepository.Unpushed.cs`.
 
 use crate::Git;
+use crate::cancel::Cancel;
 use crate::model::*;
-use crate::parse::lines;
+use crate::parse::{ensure_object_id, lines};
 use anyhow::Result;
 use std::sync::Arc;
 
@@ -11,11 +12,55 @@ use std::sync::Arc;
 pub const UNPUSHED_COMMIT_LIMIT: usize = 2000;
 
 impl Git {
+    /// Whether the upstream of the checked-out branch contains `commit` (a full object ID): `git merge-base --is-ancestor
+    /// <commit> @{upstream}`. `None` when there is no upstream to ask; an error when a commit on the way cannot be read, and
+    /// then nothing is known.
+    pub fn is_on_upstream(&self, location: &RepositoryLocation, commit: &str) -> Result<Option<bool>> {
+        self.is_on_upstream_cancellable(location, commit, &Cancel::new())
+    }
+
+    /// `is_on_upstream`, which ends with `Cancelled` when `cancel` says so.
+    pub fn is_on_upstream_cancellable(
+        &self,
+        location: &RepositoryLocation,
+        commit: &str,
+        cancel: &Cancel,
+    ) -> Result<Option<bool>> {
+        ensure_object_id(commit)?;
+        let Some(upstream) = self.read_sync_tips(location)?.upstream else { return Ok(None) };
+        if self.read_options().sync_tips != crate::native::ReadRoute::Command
+            && let Some(found) = crate::native::try_is_ancestor(self, location, commit, &upstream, cancel)?
+        {
+            self.used("is_on_upstream", true);
+            return Ok(Some(found));
+        }
+        self.used("is_on_upstream", false);
+        self.no_command_route("see whether the upstream has a commit", || {
+            "the commits could not be read here (one is missing, damaged, replaced or grafted, or the repository could not be \
+             read)"
+                .to_string()
+        })?;
+        let arguments = ["merge-base", "--is-ancestor", commit, &upstream];
+        let result = self.run(location.command_directory(), &arguments)?;
+        result.ensure_success(&[1])?;
+        Ok(Some(result.exit_code == 0))
+    }
+
     /// IDs reachable from HEAD and not from its upstream (`git rev-list --max-count=limit @{upstream}..HEAD`),
     /// including commits that arrived through merges. One Git process; the answer is reused (the same `Arc`) while
     /// HEAD, references and configuration are unchanged (`read_repository_stamp`). Empty when HEAD is unborn or
     /// detached, or the branch has no upstream (or its upstream ref is missing). C#: `ListUnpushedCommitsAsync`.
     pub fn list_unpushed_commits(&self, location: &RepositoryLocation, limit: usize) -> Result<Arc<UnpushedCommits>> {
+        self.list_unpushed_commits_cancellable(location, limit, &Cancel::new())
+    }
+
+    /// `list_unpushed_commits`, which ends with `Cancelled` when `cancel` says so.
+    pub fn list_unpushed_commits_cancellable(
+        &self,
+        location: &RepositoryLocation,
+        limit: usize,
+        cancel: &Cancel,
+    ) -> Result<Arc<UnpushedCommits>> {
         if limit == 0 {
             anyhow::bail!("The limit must be greater than zero.");
         }
@@ -33,7 +78,7 @@ impl Git {
         }
 
         if self.read_options().sync_tips != crate::native::ReadRoute::Command
-            && let Some(commits) = self.try_list_unpushed_native(location, limit)
+            && let Some(commits) = self.try_list_unpushed_native(location, limit, cancel)?
         {
             self.used("unpushed", true);
             let commits = Arc::new(commits);
@@ -66,13 +111,22 @@ impl Git {
 
     /// `list_unpushed_commits` in-process: HEAD's upstream from the configuration (as `rev-parse @{upstream}`), then
     /// the commits of HEAD the upstream does not contain, newest first. None where this read cannot answer.
-    fn try_list_unpushed_native(&self, location: &RepositoryLocation, limit: usize) -> Option<UnpushedCommits> {
-        let tips = self.try_read_sync_tips(location)?;
-        let (Some(head), Some(upstream)) = (tips.head, tips.upstream) else { return Some(UnpushedCommits::default()) };
-        let mut ids = crate::native::try_range_ids(self, location, &head, &upstream, limit)?;
-        let truncated = ids.len() > limit;
-        ids.truncate(limit);
-        Some(UnpushedCommits { ids, truncated })
+    fn try_list_unpushed_native(
+        &self,
+        location: &RepositoryLocation,
+        limit: usize,
+        cancel: &Cancel,
+    ) -> Result<Option<UnpushedCommits>> {
+        let Some(tips) = self.try_read_sync_tips(location) else { return Ok(None) };
+        let (Some(head), Some(upstream)) = (tips.head, tips.upstream) else {
+            return Ok(Some(UnpushedCommits::default()));
+        };
+        let ids = crate::native::try_range_ids(self, location, &head, &upstream, limit, cancel)?;
+        Ok(ids.map(|mut ids| {
+            let truncated = ids.len() > limit;
+            ids.truncate(limit);
+            UnpushedCommits { ids, truncated }
+        }))
     }
 
     /// Git's answers (`LC_ALL=C`) when there is nothing to compare against: older Git (2.39) gives them with exit

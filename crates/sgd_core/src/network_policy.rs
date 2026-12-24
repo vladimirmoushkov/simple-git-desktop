@@ -1,11 +1,11 @@
 //! What the built-in network engine refuses before it connects, and why. libgit2's transports ignore, or cannot honour,
 //! several settings Git reads. Ignoring one silently would change what the person asked for (a pinned CA, a client
-//! certificate, a verification switch, an SSH command), so each is refused with a message that names the setting.
+//! certificate, a verification switch), so each is refused with a message that names the setting. The settings that name an
+//! SSH program are followed (`network_ssh_program`).
 //!
 //! Refused: `http.sslVerify=false` (and `GIT_SSL_NO_VERIFY`), client certificates (`http.sslCert`, `http.sslKey`),
 //! `http.sslCAInfo` and `http.sslCAPath` on Windows and macOS (WinHTTP and SecureTransport read the system store only),
-//! `core.sshCommand` and `GIT_SSH_COMMAND` (they name a program this engine never starts), custom remote helpers
-//! (`ext::`, `name::address`), and a push to a local repository that has a working tree, hooks or `receive.*`
+//! custom remote helpers (`ext::`, `name::address`), and a push to a local repository that has a working tree, hooks or `receive.*`
 //! settings (libgit2's local push runs none of them), or to a branch one of its worktrees has checked out. The proxy is in `proxy`.
 
 pub(crate) mod proxy;
@@ -13,8 +13,10 @@ pub(crate) mod proxy;
 use crate::Git;
 use crate::config_value::{self, Choose, Setting, Unusable, Why};
 use crate::native_write::guards::{UsesOf, used_branches};
-use crate::native_write::hooks::configured_folder;
+use crate::native_write::hooks::{Configured, configured_folder};
 use crate::network_error::refused;
+pub(crate) use crate::network_ssh_address::is_ssh;
+use crate::object_id::Format;
 use crate::other_repository::NotOpened;
 use crate::process::git_error;
 use anyhow::Result;
@@ -29,16 +31,28 @@ pub(crate) struct RemoteSettings {
     pub proxy: Option<proxy::ProxyChoice>,
     /// `http.extraHeader` lines, in order.
     pub extra_headers: Vec<String>,
+    /// How often the first question is asked again when the server limits requests.
+    pub retries: crate::network_retry::Retries,
 }
 
 fn unreadable_configuration(error: git2::Error) -> anyhow::Error {
-    git_error(format!("fatal: the configuration can't be read: {}", error.message()), 128)
+    git_error(format!("fatal: the configuration can't be read: {}", crate::config_value::said(&error)), 128)
 }
 
 /// The values of `http.<key>` that Git takes for `url`, in order: of the plain `http.<key>` and the `http.<url>.<key>` that
 /// fit it, each one that fits at least as closely as those before it. The last one counts.
 fn http_settings(config: &Config, url: &str, key: &str) -> Result<Vec<Setting>> {
     Ok(proxy::fitting(config_value::settings(config, "http", key).refused()?, url))
+}
+
+/// `http.postBuffer`: how many bytes of a push are kept in memory and go out as one request, so that they can go again when the
+/// server asks for a sign-in only then. A larger push asks with a small request first, and 0 or less means always. At most
+/// 16 MiB, whatever the setting says. None: it is not set, or is no number (Git refuses that; here the usual limit counts).
+pub(crate) fn push_kept_in_memory(config: &Config, url: &str) -> Result<Option<i32>> {
+    const MOST: i64 = 16 * 1024 * 1024;
+    let set = http_settings(config, url, "postBuffer")?.pop();
+    let number = set.and_then(|found| found.text().ok().and_then(|text| Config::parse_i64(text).ok()));
+    Ok(number.map(|bytes| bytes.clamp(0, MOST) as i32))
 }
 
 /// Whether `name` (lower case, as libgit2 reports it) is a setting the engine reads as text: Git refuses such a setting
@@ -107,6 +121,8 @@ pub(crate) fn check_protocol_allowed_as(git: &Git, config: &Config, url: &str, f
     if is_remote_helper(url) {
         return Ok(());
     }
+    // (first of all: the scheme is read from the address, and the message shows it)
+    crate::one_server::check(url)?;
     let name = protocol_name(url);
     let specific = format!("protocol.{name}.allow");
     let mut configured = config_value::text(config, &specific).refused()?.map(|value| (specific.clone(), value));
@@ -137,7 +153,10 @@ pub(crate) fn check_protocol_allowed_as(git: &Git, config: &Config, url: &str, f
         unknown => {
             return Err(refused(
                 setting.clone(),
-                format!("fatal: unknown value for config '{setting}': {unknown}. Git knows always, never and user."),
+                format!(
+                    "fatal: unknown value for config '{setting}': {}. Git knows always, never and user.",
+                    config_value::without_sign_in(unknown)
+                ),
             ));
         }
     };
@@ -183,16 +202,32 @@ pub(crate) fn check_transfer_settings(config: &Config, push: bool, fetching: boo
         ));
     }
     if push {
-        if config_value::flag(config, "push.followTags").refused()? == Some(true) {
-            return Err(refused(
-                "push.followTags",
-                "This repository sets push.followTags, which sends the annotated tags that point into what is pushed. \
-                 Simple Git Desktop does not do that yet. Turn it off, or push the tags by name.",
-            ));
-        }
+        // (a word Git does not know is an error before anything is contacted)
+        config_value::flag(config, "push.followTags").refused()?;
         submodule_recurse_counts(config)?;
     }
     Ok(())
+}
+
+/// `remote.<name>.uploadpack` and `receivepack` name another program for the remote's side. Git starts it through ssh, or on
+/// this computer for a local folder; over HTTP it only warns. The engine always asks for the usual one, so another is refused.
+/// (Shown by `another_program_for_the_remote_side_is_refused_where_git_starts_it`.)
+pub(crate) fn check_remote_side_program(config: &Config, name: &str, url: &str, push: bool) -> Result<()> {
+    if is_http(url) {
+        return Ok(());
+    }
+    let (key, usual) = if push { ("receivepack", "git-receive-pack") } else { ("uploadpack", "git-upload-pack") };
+    let setting = format!("remote.{name}.{key}");
+    match config_value::bytes(config, &setting).refused()? {
+        Some(program) if program != usual.as_bytes() => Err(refused(
+            setting.clone(),
+            format!(
+                "This repository sets {setting}, another program for the remote's side of the connection. Simple Git \
+                 Desktop does not start it. Remove the setting to use {usual}."
+            ),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Whether `submodule.recurse` makes Git push the submodules first (`on-demand`). It and `push.recurseSubmodules` are one
@@ -212,7 +247,10 @@ pub(crate) fn submodule_recurse_counts(config: &Config) -> Result<bool> {
         } else if matches!(value, "check" | "on-demand" | "only") {
             counts = Some(setting);
         } else {
-            return Err(refused(PUSH, format!("fatal: bad push.recursesubmodules argument: {value}")));
+            return Err(refused(
+                PUSH,
+                format!("fatal: bad push.recursesubmodules argument: {}", config_value::without_sign_in(value)),
+            ));
         }
     }
     match counts {
@@ -240,41 +278,36 @@ fn is_remote_helper(url: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
-pub(crate) fn is_ssh(url: &str) -> bool {
-    if let Some(parsed) = crate::transport::Url::parse(url) {
-        return parsed.scheme == "ssh" || parsed.scheme == "git+ssh" || parsed.scheme == "ssh+git";
-    }
-    if url.contains("://") {
-        return false;
-    }
-    // scp-like: user@host:path (a colon before any slash, and not a drive letter)
-    match (url.find(':'), url.find(['/', '\\'])) {
-        (Some(colon), slash) => colon > 1 && slash.is_none_or(|slash| colon < slash),
-        _ => false,
-    }
-}
-
 pub(crate) fn is_http(url: &str) -> bool {
     crate::transport::Url::parse(url).is_some_and(|parsed| matches!(parsed.scheme.as_str(), "http" | "https"))
+}
+
+/// The refusal of an address with nothing where the host belongs.
+pub(crate) fn no_host(url: &str) -> anyhow::Error {
+    git_error(
+        format!(
+            "fatal: The address {} has no host name. Enter an address such as https://example.com/owner/repo.git.",
+            crate::network_conn::anonymize_url(url)
+        ),
+        128,
+    )
 }
 
 /// Checks the settings that apply to a connection to `url` and returns what can be honoured.
 pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<RemoteSettings> {
     if crate::transport::address_has_no_host(url) {
-        return Err(git_error(
-            format!(
-                "fatal: The address {} has no host name. Enter an address such as https://example.com/owner/repo.git.",
-                crate::network_conn::anonymize_url(url)
-            ),
-            128,
-        ));
+        return Err(no_host(url));
     }
     if is_remote_helper(url) {
         return Err(refused(
             "remote helper",
-            format!("The address {url} needs a remote helper program, which Simple Git Desktop does not start."),
+            format!(
+                "The address {} needs a remote helper program, which Simple Git Desktop does not start.",
+                config_value::shown_address(url)
+            ),
         ));
     }
+    crate::one_server::check(url)?;
     let mut settings = RemoteSettings::default();
     if is_http(url) {
         let mut verify = true;
@@ -345,6 +378,7 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
                 ),
             ));
         }
+        settings.retries = crate::network_retry::Retries::read(git, |key| http_settings(config, url, key))?;
         // (an empty one empties the list before it)
         let mut headers: Vec<Setting> = Vec::new();
         for found in http_settings(config, url, "extraHeader")? {
@@ -355,28 +389,6 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
         }
         for found in &headers {
             settings.extra_headers.extend(extra_header(found.text().refused()?)?.map(String::from));
-        }
-    }
-    if is_ssh(url) {
-        if let Some(command) = config_value::text(config, "core.sshCommand").refused()?
-            && !command.trim().is_empty()
-        {
-            return Err(refused(
-                "core.sshCommand",
-                "This repository sets core.sshCommand, which names an SSH program. Simple Git Desktop connects with \
-                 its own SSH and never starts one. Remove the setting, or put the options in your ssh_config.",
-            ));
-        }
-        for name in ["GIT_SSH_COMMAND", "GIT_SSH"] {
-            if env_set(git, name) {
-                return Err(refused(
-                    name,
-                    format!(
-                        "The environment variable {name} names an SSH program. Simple Git Desktop connects with its \
-                         own SSH and never starts one. Unset it to continue."
-                    ),
-                ));
-            }
         }
     }
     Ok(settings)
@@ -469,18 +481,19 @@ const SERVER_HOOKS: [&str; 8] = [
 /// A push into a local repository is made by libgit2 itself: no `receive-pack` runs, so no hook runs and no `receive.*`
 /// setting is read. Bare repositories are fine, and so are their linked worktrees; anything that would have changed the
 /// outcome is refused.
-pub(crate) fn check_local_push_target(git: &Git, path: &Path) -> Result<LocalTarget> {
-    let name = path.display();
-    let target = crate::other_repository::open(path).map_err(|error| match error {
+pub(crate) fn check_local_push_target(git: &Git, path: &Path, name: &str, ids: Format) -> Result<LocalTarget> {
+    let target = crate::other_repository::open_with(path, ids).map_err(|error| match error {
         NotOpened::Format(format) => refused("local push", format!("The repository {name} {}.", format.reason())),
         NotOpened::Git(error) => {
-            crate::process::git_error(format!("The repository {name} could not be opened: {}.", error.message()), 128)
+            // (libgit2 names the folder as it is on the disk)
+            let why = config_value::said(&error).replace(&path.display().to_string(), name);
+            crate::process::git_error(format!("The repository {name} could not be opened: {why}."), 128)
         }
     })?;
     // libgit2 pushes into bare repositories only. A linked worktree is none, but the repository it belongs to can be one.
     let common = match target.is_worktree() {
         true => Some(
-            crate::other_repository::open(target.commondir())
+            crate::other_repository::open_with(target.commondir(), ids)
                 .map_err(|error| error.into_error("push", &format!("the repository of the worktree {name}")))?,
         ),
         false => None,
@@ -538,6 +551,20 @@ pub(crate) fn check_local_push_target(git: &Git, path: &Path) -> Result<LocalTar
                 format!("hooks/{hook}"),
                 format!(
                     "{name} has a {hook} hook, which Simple Git Desktop does not run on a push, so the push is refused."
+                ),
+            ));
+        }
+    }
+    let configured = Configured::read(&target).map_err(|reason| {
+        refused("hook", format!("{reason} in {name}, so it is not known whether a push runs a hook. Nothing was sent."))
+    })?;
+    for hook in SERVER_HOOKS {
+        if let Some(setting) = configured.for_event(hook) {
+            return Err(refused(
+                setting.clone(),
+                format!(
+                    "{setting} in the Git configuration is a {hook} hook, which Git would run in {name} and Simple Git \
+                     Desktop does not run on a push, so the push is refused."
                 ),
             ));
         }
@@ -696,7 +723,7 @@ mod tests {
         );
         assert_eq!(refused_by("[transfer]\n\tfsckObjects = true\n[fetch]\n\tfsckObjects = false\n", false, true), None);
         assert_eq!(refused_by("[transfer]\n\tfsckObjects = true\n", true, false), None, "a push does not fetch");
-        assert_eq!(refused_by("[push]\n\tfollowTags = true\n", true, false).as_deref(), Some("push.followTags"));
+        assert_eq!(refused_by("[push]\n\tfollowTags = true\n", true, false), None);
         assert_eq!(refused_by("[push]\n\tfollowTags = true\n", false, true), None);
         assert_eq!(
             refused_by("[push]\n\trecurseSubmodules = on-demand\n", true, false).as_deref(),

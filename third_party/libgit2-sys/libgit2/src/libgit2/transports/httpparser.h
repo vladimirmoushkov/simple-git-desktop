@@ -54,6 +54,7 @@ size_t git_http_parser_execute(
 
 # define git_http_parser_status_code(parser) parser->parser.status_code
 # define git_http_parser_keep_alive(parser) http_should_keep_alive(&parser->parser)
+# define git_http_parser_is_1_1(parser) (parser->parser.http_major == 1 && parser->parser.http_minor >= 1)
 # define git_http_parser_pause(parser) (http_parser_pause(&parser->parser, 1), 0)
 # define git_http_parser_resume(parser) http_parser_pause(&parser->parser, 0)
 # define git_http_parser_remain_after_pause(parser) 1
@@ -86,6 +87,7 @@ size_t git_http_parser_execute(
 
 # define git_http_parser_status_code(parser) parser->status_code
 # define git_http_parser_keep_alive(parser) llhttp_should_keep_alive(parser)
+# define git_http_parser_is_1_1(parser) (parser->http_major == 1 && parser->http_minor >= 1)
 # define git_http_parser_pause(parser) (llhttp_pause(parser), GIT_HTTP_PARSER_PAUSED)
 # define git_http_parser_resume(parser) llhttp_resume(parser)
 # define git_http_parser_remain_after_pause(parser) 0

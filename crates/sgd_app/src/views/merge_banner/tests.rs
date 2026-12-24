@@ -248,3 +248,90 @@ fn a_dialog_takes_the_tooltip_of_what_is_behind_it(cx: &mut TestAppContext) {
     view.cx.simulate_mouse_move(gpui::point(button.x - gpui::px(1.), button.y), None, gpui::Modifiers::none());
     assert!(shown(&mut view), "no tooltip after the dialog");
 }
+
+/// A merge cancelled while its hook runs stays in progress. The band comes without a refresh by hand, Git's message is
+/// in the box, and the status row says so in a notice: the person asked for the stop, so it is no error. The status row offers no Cancel for a merge,
+/// so the token is cancelled directly: this is how the engine's answer is shown.
+#[sgd_selfcheck_macros::view_test]
+fn a_merge_cancelled_in_a_hook_shows_the_merge_and_says_what_to_do(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("merge_cancel_hook");
+    let checkout = sandbox.repository("found", &[("f.txt", "base\n")]);
+    run(&checkout, &["branch", "side"]);
+    sandbox.write(&checkout, "mine.txt", "mine\n");
+    sandbox.commit(&checkout, "Mine");
+    run(&checkout, &["switch", "--quiet", "side"]);
+    sandbox.write(&checkout, "theirs.txt", "theirs\n");
+    sandbox.commit(&checkout, "Theirs");
+    run(&checkout, &["switch", "--quiet", "main"]);
+    let hook = sandbox.write(&checkout, ".git/hooks/pre-merge-commit", "#!/bin/sh\n: > .git/started\nsleep 20\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _ = hook;
+
+    let mut view = ViewHarness::open(cx, &checkout);
+    let operations = view.shell.read_with(&view.cx, |shell, _| shell.operations().clone());
+    let dialogs = view.shell.read_with(&view.cx, |shell, _| shell.dialogs().clone());
+    let (found, _cancel) = view.cancel_write_when(checkout.join(".git/started"));
+    // The branch flyout with the keyboard: find the branch, Tab to its Merge button.
+    view.press(&format!("{}-shift-b", primary()));
+    view.settle();
+    view.cx.simulate_input("side");
+    view.settle();
+    view.press("tab");
+    view.press("enter");
+    assert!(view.wait_until(|_, cx| dialogs.read(cx).is_open()), "Merge did not ask");
+    let dialog = dialogs.read_with(&view.cx, |dialogs, _| dialogs.current().cloned()).unwrap();
+    view.cx.update(|_, cx| dialog.accept(cx));
+    assert!(view.wait_until(|_, cx| operations.read(cx).notice().is_some()), "nothing is said");
+    assert!(found.get() && checkout.join(".git/started").exists(), "the hook did not run");
+    assert!(
+        view.wait_until(|_, cx| cx.try_global::<UiBounds>().is_some_and(|probes| probes.get("merge:abort").is_some())),
+        "the band did not appear"
+    );
+    assert!(merging(&checkout));
+    let composer = view.shell.read_with(&view.cx, |shell, _| shell.composer().clone());
+    assert!(
+        common::pump(&mut view.cx, move |cx| {
+            composer.read_with(cx, |composer, _| composer.message().starts_with("Merge branch "))
+        }),
+        "Git's message is not offered"
+    );
+    view.settle();
+    let said = operations.read_with(&view.cx, |tracker, _| tracker.notice().cloned());
+    let said = said.expect("the sentence did not stay");
+    assert_eq!(said.as_ref(), "Merge cancelled before the commit.");
+    assert!(operations.read_with(&view.cx, |tracker, _| !tracker.has_error()), "a Cancel is no failure");
+}
+
+/// Another resolution staged while the question was open: nothing is aborted, the question is asked again and says why.
+#[sgd_selfcheck_macros::view_test]
+fn abort_of_a_merge_resolved_otherwise_meanwhile_asks_again(cx: &mut TestAppContext) {
+    let (_sandbox, checkout) = stopped("merge_abort_changed", 0);
+    resolve(&checkout, 0);
+    let mut view = open(cx, &checkout);
+    view.click("merge:abort");
+    let (model, dialog) = counted(&mut view);
+    std::fs::write(checkout.join("f.txt"), "resolved otherwise\n").unwrap();
+    run(&checkout, &["add", "f.txt"]);
+    view.cx.update(|_, cx| dialog.accept(cx));
+    let dialogs = view.shell.read_with(&view.cx, |shell, _| shell.dialogs().clone());
+    let first = model.entity_id();
+    assert!(
+        view.wait_until(|_, cx| {
+            let current = dialogs.read(cx).current().and_then(|dialog| dialog.downcast::<AbortMergeDialog>());
+            current.is_some_and(|model| model.entity_id() != first)
+        }),
+        "it did not ask again"
+    );
+    assert!(merging(&checkout));
+    assert_eq!(std::fs::read_to_string(checkout.join("f.txt")).unwrap(), "resolved otherwise\n");
+    let (model, dialog) = counted(&mut view);
+    model.read_with(&view.cx, |model, _| {
+        assert_eq!(model.dialog().error.as_deref(), Some("The merge changed since it was shown. Nothing was changed."));
+    });
+    view.cx.update(|_, cx| dialog.accept(cx));
+    assert!(view.wait_until(|_, _| !merging(&checkout)), "the merge was not aborted");
+}

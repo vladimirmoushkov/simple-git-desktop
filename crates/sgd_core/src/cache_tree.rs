@@ -3,15 +3,62 @@
 use crate::object_id::Format;
 use std::path::Path;
 
-struct Node<'a> {
-    name: &'a [u8],
+pub(crate) struct Node<'a> {
+    pub name: &'a [u8],
     counts: &'a [u8],
+    /// How many index entries are below the folder; negative when the node is not valid.
+    pub entries: i64,
     /// The tree's id; none when the counts say the node is not valid.
-    id: &'a [u8],
-    children: Vec<Node<'a>>,
+    pub id: &'a [u8],
+    pub children: Vec<Node<'a>>,
 }
 
-fn parse<'a>(bytes: &'a [u8], at: &mut usize, id_len: usize) -> Option<Node<'a>> {
+impl Node<'_> {
+    /// Puts the subfolders in the order of the index's entries and of tree objects, in which a folder's name ends with `/`.
+    pub fn sort_as_trees(&mut self) {
+        self.children.sort_by(|a, b| as_folder(a.name).cmp(as_folder(b.name)));
+        self.children.iter_mut().for_each(Node::sort_as_trees);
+    }
+
+    /// The subfolder `name`, which is most often the one at `place`. Only after [`Node::sort_as_trees`].
+    pub fn child(&self, name: &[u8], place: usize) -> Option<&Node<'_>> {
+        let there = self.children.get(place).filter(|child| child.name == name);
+        there.or_else(|| {
+            let found = self.children.binary_search_by(|child| as_folder(child.name).cmp(as_folder(name)));
+            found.ok().map(|at| &self.children[at])
+        })
+    }
+
+    /// Whether a node in it, or it, is valid.
+    pub fn has_valid(&self) -> bool {
+        self.entries >= 0 || self.children.iter().any(Node::has_valid)
+    }
+
+    /// Writes it as the extension holds it.
+    pub fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(self.name);
+        out.push(0);
+        out.extend_from_slice(self.counts);
+        out.push(b'\n');
+        out.extend_from_slice(self.id);
+        self.children.iter().for_each(|child| child.write(out));
+    }
+}
+
+fn as_folder(name: &[u8]) -> impl Iterator<Item = &u8> {
+    name.iter().chain(b"/")
+}
+
+/// Deeper folders than this are neither read here nor made by `native_write::index_tree`: libgit2 makes their trees. An ordinary
+/// path has no room for many more.
+pub(crate) const MAX_DEPTH: usize = 500;
+
+/// The folder at `at`, with those in it. `None`: it cannot be read, or is deeper than [`MAX_DEPTH`].
+pub(crate) fn parse<'a>(bytes: &'a [u8], at: &mut usize, id_len: usize) -> Option<Node<'a>> {
+    parse_below(bytes, at, id_len, MAX_DEPTH)
+}
+
+fn parse_below<'a>(bytes: &'a [u8], at: &mut usize, id_len: usize, depth: usize) -> Option<Node<'a>> {
     let nul = bytes.get(*at..)?.iter().position(|b| *b == 0)? + *at;
     let name = &bytes[*at..nul];
     let newline = bytes.get(nul + 1..)?.iter().position(|b| *b == b'\n')? + nul + 1;
@@ -23,32 +70,27 @@ fn parse<'a>(bytes: &'a [u8], at: &mut usize, id_len: usize) -> Option<Node<'a>>
     *at += id.len();
     let mut children = Vec::new();
     for _ in 0..subtrees {
-        children.push(parse(bytes, at, id_len)?);
+        children.push(parse_below(bytes, at, id_len, depth.checked_sub(1)?)?);
     }
-    Some(Node { name, counts, id, children })
+    Some(Node { name, counts, entries, id, children })
 }
 
-fn write(node: &mut Node, out: &mut Vec<u8>) {
-    out.extend_from_slice(node.name);
-    out.push(0);
-    out.extend_from_slice(node.counts);
-    out.push(b'\n');
-    out.extend_from_slice(node.id);
+fn sort_as_git(node: &mut Node) {
     node.children.sort_by_key(|child| (child.name.len(), child.name));
-    for child in &mut node.children {
-        write(child, out);
-    }
+    node.children.iter_mut().for_each(sort_as_git);
 }
 
 /// Puts the subfolders of the index's cache-tree extension (TREE) in the order Git writes them (`subtree_name_cmp`:
 /// the shorter name first, then by bytes; libgit2 keeps the order of the tree objects) and renews the checksum, so
 /// that the new worktree's index is the file `git worktree add` leaves. Anything it does not understand leaves the
-/// file as libgit2 wrote it: the cache-tree is an optimisation, never read for its answers.
-pub(crate) fn reorder(index: &Path, ids: Format) {
-    let Ok(mut bytes) = std::fs::read(index) else { return };
+/// file as libgit2 wrote it: the cache-tree is an optimisation, and nobody here believes it (`native_write::index_tree`). `index` is the locked private
+/// copy; after an error it may be cut off, and must not become the index.
+pub(crate) fn reorder(index: &Path, ids: Format) -> std::io::Result<()> {
+    let mut bytes = std::fs::read(index)?;
     if reorder_bytes(&mut bytes, ids).is_some() {
-        let _ = std::fs::write(index, &bytes);
+        crate::written::write(index, &bytes)?;
     }
+    Ok(())
 }
 
 fn reorder_bytes(bytes: &mut [u8], ids: Format) -> Option<()> {
@@ -65,7 +107,8 @@ fn reorder_bytes(bytes: &mut [u8], ids: Format) -> Option<()> {
         return None;
     }
     let mut out = Vec::with_capacity(end - start - 8);
-    write(&mut root, &mut out);
+    sort_as_git(&mut root);
+    root.write(&mut out);
     if out.len() != end - start - 8 {
         return None;
     }

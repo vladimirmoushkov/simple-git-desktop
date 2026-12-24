@@ -17,20 +17,11 @@ fn flag(config: &Config, key: &str) -> bool {
     config.get_bool(key).unwrap_or(false)
 }
 
-/// The first setting that makes a commit differ from Git's, with the reason, or None. Owner decision 6: signing,
-/// a commit encoding other than UTF-8, `commit.cleanup=scissors`, and (with `commit.cleanup=strip`, the only mode in
-/// which the comment character matters for a message given on the command line) a comment character that is `auto`
-/// or longer than one ASCII character. A signing setting that is on, or that cannot be read as a boolean (Git stops
-/// the commit for it), is refused: it must never produce an unsigned commit.
+/// `commit.gpgSign` that cannot be read as a boolean (Git stops for it) is refused, so that an operation never produces
+/// an unsigned commit that was to be signed. Then [`unsupported_text_setting`].
 pub fn unsupported_commit_setting(config: &Config) -> Option<(String, String)> {
     match config.get_bool("commit.gpgsign") {
-        Ok(true) => {
-            return Some((
-                "commit.gpgSign".into(),
-                "commit.gpgSign is on, and signed commits are not available yet (the commit would be unsigned)".into(),
-            ));
-        }
-        Ok(false) => {}
+        Ok(_) => {}
         Err(error) if error.code() == ErrorCode::NotFound => {}
         Err(error) => {
             return Some((
@@ -43,6 +34,13 @@ pub fn unsupported_commit_setting(config: &Config) -> Option<(String, String)> {
             ));
         }
     }
+    unsupported_text_setting(config)
+}
+
+/// The first setting that makes a commit's text differ from Git's, with the reason, or None. Owner decision 6: a commit
+/// encoding other than UTF-8, `commit.cleanup=scissors`, and (with `commit.cleanup=strip`, the only mode in which the
+/// comment character matters for a message given on the command line) a comment character that is `auto`.
+pub(super) fn unsupported_text_setting(config: &Config) -> Option<(String, String)> {
     let encoding = config.get_entry("i18n.commitencoding").ok().filter(|entry| entry.has_value());
     if let Some(encoding) = encoding.map(|entry| String::from_utf8_lossy(entry.value_bytes()).into_owned())
         && !encoding.eq_ignore_ascii_case("utf-8")
@@ -59,14 +57,13 @@ pub fn unsupported_commit_setting(config: &Config) -> Option<(String, String)> {
     }
     if cleanup.as_deref() == Some("strip")
         && let Ok(Some(setting)) = comment_setting(config)
-        && setting.text().ok().and_then(comment_char_of).is_none()
+        && comment_text(config).is_none()
     {
         let value = setting.text().map_or_else(|_| "not UTF-8 text".to_string(), |value| format!("{value:?}"));
         return Some((
             setting.name.clone(),
             format!(
-                "{} is {value}; with commit.cleanup=strip only a single ASCII character can be used for the commit \
-                 message",
+                "{} is {value}, which cannot tell the comments of a commit message (commit.cleanup is strip)",
                 setting.name
             ),
         ));
@@ -74,7 +71,7 @@ pub fn unsupported_commit_setting(config: &Config) -> Option<(String, String)> {
     None
 }
 
-/// The one byte libgit2's `message_prettify` can strip lines by.
+/// The comment character when it is one ASCII character.
 pub(crate) fn comment_char_of(setting: &str) -> Option<u8> {
     match setting.as_bytes() {
         [byte] if byte.is_ascii() && !byte.is_ascii_whitespace() => Some(*byte),
@@ -97,10 +94,23 @@ pub(crate) fn comment_char(config: &Config) -> Option<u8> {
     }
 }
 
+/// The text a comment line of `config` begins with (`#` unless set), of any length. `None` for `auto`, which Git chooses by
+/// the message, and for what Git refuses (nothing, or a line end in it).
+pub(crate) fn comment_text(config: &Config) -> Option<String> {
+    match comment_setting(config) {
+        Ok(Some(setting)) => setting
+            .text()
+            .ok()
+            .filter(|text| !text.is_empty() && !text.contains('\n') && !text.eq_ignore_ascii_case("auto"))
+            .map(str::to_string),
+        Ok(None) => Some("#".to_string()),
+        Err(_) => None,
+    }
+}
+
 /// A setting that is present without a value (`[core]` then `commentChar` on a line of its own) is a Git error for a
-/// string variable, and libgit2 hands the value over as an empty string or, for its regular-expression calls
-/// (`remove_multivar`, `set_multivar`), dereferences the missing value and crashes the process. The engine never
-/// calls those, and refuses by name when one of the settings it reads is in that state.
+/// string variable, while libgit2 hands the value over as an empty string. The engine refuses by name when one of the
+/// settings it reads is in that state, and doesn't call `remove_multivar` and `set_multivar`.
 pub fn refuse_valueless(config: &Config, operation: &str, keys: &[&str]) -> Result<()> {
     let Ok(mut entries) = config.entries(None) else { return Ok(()) };
     while let Some(Ok(entry)) = entries.next() {
@@ -124,10 +134,11 @@ pub fn refuse_valueless(config: &Config, operation: &str, keys: &[&str]) -> Resu
 pub const COMMIT_STRING_SETTINGS: [&str; 6] =
     ["commit.cleanup", "core.commentchar", "core.commentstring", "i18n.commitencoding", "user.name", "user.email"];
 
+/// Signing is not asked here: `signing::Signer` answers for it.
 pub fn refuse_commit_settings(repo: &Repository, operation: &str) -> Result<()> {
     let config = repo.config()?;
     refuse_valueless(&config, operation, &COMMIT_STRING_SETTINGS)?;
-    match unsupported_commit_setting(&config) {
+    match unsupported_text_setting(&config) {
         Some((_, reason)) => Err(unsupported_error(operation.to_string(), reason)),
         None => Ok(()),
     }
@@ -460,11 +471,6 @@ pub enum BranchVerb {
     Rename,
 }
 
-/// The attribute names whose value Git turns into a conversion this engine does not apply: a `filter` driver (Git LFS
-/// is the common case) and a `working-tree-encoding`. libgit2 writes such a file as it is in the repository, where Git
-/// converts it.
-const CONVERSION_ATTRIBUTES: [&str; 2] = ["filter", "working-tree-encoding"];
-
 /// Turns what the attribute reader could not answer into the refusal of the operation (never into "no filter").
 pub(crate) fn undecided(operation: &str, decline: &Decline) -> anyhow::Error {
     unsupported_error(
@@ -513,7 +519,6 @@ impl FilterCheck {
         Ok(FilterCheck { attributes: Attributes::new(sources) })
     }
 
-    /// Whether Git would convert `path` (a `filter` or a `working-tree-encoding` with a value).
     /// The settings of `path`, read in this reader's direction.
     pub(crate) fn resolve(
         &self,
@@ -523,9 +528,12 @@ impl FilterCheck {
         self.attributes.resolve(path, index)
     }
 
+    /// Whether Git would convert `path` in a way this engine does not apply: with a `filter` driver (Git LFS is the common case)
+    /// or a `working-tree-encoding`. libgit2 writes such a file as it is in the repository.
     fn names_conversion(&self, path: &str, index: &dyn IndexBlobs) -> Result<bool, Decline> {
         let resolved = self.attributes.resolve(path, index)?;
-        Ok(CONVERSION_ATTRIBUTES.iter().any(|name| matches!(resolved.get(name), Setting::Value(_))))
+        Ok(matches!(resolved.get("filter"), Setting::Value(_))
+            || crate::native_patch::convert::encoding_outside(&resolved).is_some())
     }
 
     fn named<'a>(

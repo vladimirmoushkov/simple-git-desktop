@@ -4,10 +4,37 @@
 //! the default: Enter and the initial focus are on Cancel (R32's default). The composer's strip and History's "Undo
 //! commit" share it.
 
-use gpui::{EventEmitter, SharedString};
-use sgd_core::Commit;
+use gpui::{Context, EventEmitter, SharedString};
+use sgd_core::{Commit, Git, RepositoryLocation};
 
 use crate::dialogs::{DialogEvent, DialogModel, DialogState};
+
+/// What Undo and Squash add to their question when the commits they replace are on the remote: the next push would have
+/// to replace them there, over what others may have built on them. `oldest` and `newest` are the replaced commits (the
+/// same one for Undo). `None` when they are not there, and when nothing is known: no upstream on a remote, or an error.
+pub(super) fn published_note(
+    git: &Git,
+    location: &RepositoryLocation,
+    upstream: Option<&str>,
+    oldest: &str,
+    newest: &str,
+) -> Option<String> {
+    let upstream = upstream?;
+    // An upstream that is a branch of this repository has no remote to push to.
+    let remote = git
+        .list_remotes(location)
+        .ok()?
+        .into_iter()
+        .filter(|remote| upstream.strip_prefix(remote.as_str()).is_some_and(|rest| rest.starts_with('/')))
+        .max_by_key(String::len)?;
+    if git.is_on_upstream(location, oldest).ok()? != Some(true) {
+        return None;
+    }
+    let what = if oldest == newest { "it" } else { "them" };
+    let all = oldest == newest || git.is_on_upstream(location, newest).ok()? == Some(true);
+    let which = if all { "Already" } else { "Some are already" };
+    Some(format!("{which} on {remote}: the next push must replace {what}."))
+}
 
 /// C#: `UndoCommitDialog`.
 pub struct UndoCommitDialog {
@@ -30,6 +57,24 @@ impl UndoCommitDialog {
         state.primary_text = "Undo commit".into();
         state.destructive = true;
         Self { state, commit, branch, explanation, keeps_draft }
+    }
+
+    /// Asks behind the open dialog whether the commit is on the remote, and says so under the title if it is.
+    pub(super) fn read_published(
+        &mut self,
+        git: Git,
+        location: RepositoryLocation,
+        upstream: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let commit = self.commit.id.clone();
+        drop(self.load_behind(
+            "",
+            move |_| async move { Ok(published_note(&git, &location, upstream.as_deref(), &commit, &commit)) },
+            |dialog, note, cx| dialog.state.add_to_subtitle(note, cx),
+            |_, _, _| {},
+            cx,
+        ));
     }
 
     /// "1f970a32  Fix the parser" (two spaces).

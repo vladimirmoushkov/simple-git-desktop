@@ -125,6 +125,13 @@ pub struct UnreadPath {
     pub reason: String,
 }
 
+impl RepositoryStatus {
+    /// A file is left in conflict, or the changes could not be read, so that nobody knows.
+    pub fn may_have_conflicts(&self) -> bool {
+        self.refused.is_some() || self.changes.iter().any(|change| change.is_unmerged)
+    }
+}
+
 impl Default for RepositoryStatus {
     fn default() -> Self {
         RepositoryStatus {
@@ -369,6 +376,12 @@ pub struct CherryPickState {
     pub record_origin: bool,
     pub mainline: Option<u32>,
     pub no_commit: bool,
+    /// HEAD's commit and its branch (None when detached), read with the state files. The files of a single pick are the
+    /// same when it is aborted and picked again elsewhere.
+    pub head: Option<String>,
+    pub branch: Option<String>,
+    /// Stands for what is staged and for the files in conflict as they were read: what Skip and Abort throw away.
+    pub work: Option<String>,
     /// Why the details cannot be read ("sequencer/todo cannot be read (...)"): a cherry-pick is in progress, and
     /// nothing else here says anything. Only `read_cherry_pick_for_show` sets it.
     pub unread: Option<String>,
@@ -406,8 +419,10 @@ pub struct CherryPickResult {
 }
 
 impl CherryPickResult {
+    /// Nothing is left to do. (One commit picked without committing leaves no cherry-pick in progress at a conflict, but a
+    /// stop.)
     pub fn completed(&self) -> bool {
-        self.state.is_none()
+        self.state.is_none() && self.stop.is_none()
     }
 
     pub(crate) fn done(message: String, created: Vec<String>) -> CherryPickResult {

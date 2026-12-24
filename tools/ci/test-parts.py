@@ -28,8 +28,23 @@ PROFILE = ["--locked", "--profile", "dev-opt"]
 NETWORK = {
     "native_transport", "native_g2", "native_recheck", "native_nonutf8",
     "native_redirect_crash", "native_savesignin", "native_submodule_net", "native_refnames", "native_http_proxy",
-    "native_http_settings",
+    "native_http_settings", "native_http_retries", "native_first_https", "native_shallow",
+    "native_slow_server",
+    "native_push_connection",  # (builds empty on Windows)
+    "native_ssh_questions_windows",  # (builds empty elsewhere)
+    "native_ssh_behaviour", "native_ssh_program",  # (both build empty on Windows: their stand-ins are sh scripts)
 }
+# Cancel against a server that says nothing, and a server at work. Not yet on Windows: http and https go through WinHTTP
+# there. Until then Windows runs these without the variable, and they test nothing on it; `check` says so every time.
+NOT_ON_WINDOWS = {"native_silent_server", "native_cancel_waits", "native_server_at_work"}
+if os.name != "nt":
+    NETWORK |= NOT_ON_WINDOWS
+# Ask for the variable too, but hold measurements only, every test of them `#[ignore]`: run by hand.
+MEASUREMENTS = {
+    "https_transfer_speed", "native_clone_bench", "native_clone_routes", "native_network_costs", "native_pull_bench",
+}
+# What a test program says when it asks for that variable.
+GATED = re.compile(r"gated!\(|(?:harness|https_server)::enabled\(")
 
 # Seconds on the Windows runner, for the programs that take long, to make shares of about the same length. A program
 # that is not here counts as DEFAULT_SECONDS. Wrong figures cost time only: no program is left out by them.
@@ -88,6 +103,15 @@ def members(part, everything):
     return shares[int(match[1]) - 1]
 
 
+def asks_for_the_fixture_servers(name):
+    tests = os.path.join(os.path.dirname(__file__), "..", "..", "crates", CORE, "tests")
+    for path in (os.path.join(tests, f"{name}.rs"), os.path.join(tests, name, "main.rs")):
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as text:
+                return GATED.search(text.read()) is not None
+    return False
+
+
 def check(workflow):
     everything = units()
     systems = {}
@@ -97,6 +121,12 @@ def check(workflow):
     if not systems:
         sys.exit(f"test-parts: no `{{ os: ..., part: ... }}` entry in {workflow}")
     bad = False
+    for package, kind, name in everything:
+        if package == CORE and kind == "test" and name not in NETWORK | NOT_ON_WINDOWS | MEASUREMENTS:
+            if asks_for_the_fixture_servers(name):
+                bad = True
+                print(f"{name}: its tests return at once without SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1, and it is in no "
+                      "list of test-parts.py: add it to NETWORK")
     for os_name, parts in sorted(systems.items()):
         tested = [p for p in parts if p != "lint"]
         count = {u: 0 for u in everything}
@@ -108,6 +138,8 @@ def check(workflow):
                 bad = True
                 print(f"{os_name}: {' '.join(unit)} is in {times} parts")
         print(f"{os_name}: {len(everything)} programs in {len(tested)} part(s): {', '.join(tested)}")
+        if os_name.startswith("windows"):
+            print(f"{os_name}: NOT YET run with the fixture servers: {', '.join(sorted(NOT_ON_WINDOWS))}")
     sys.exit(1 if bad else 0)
 
 
@@ -145,10 +177,14 @@ def invocations(part, group):
     return calls, mine
 
 
+# What a test writes when it returns at once because SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS is not set.
+NOT_RUN = r"NOT RUN: (\S+) \(network tests are off\)"
+
+
 def run(part, log_path, group):
     calls, mine = invocations(part, group)
     start = time.monotonic()
-    failed = []
+    failed, not_run = [], []
     with open(log_path, "wb") as log:
         def keep(line):
             log.write(b"%.1f " % (time.monotonic() - start) + line)
@@ -163,7 +199,10 @@ def run(part, log_path, group):
             # one pipe for both streams keeps cargo's "Running" lines in front of what the program prints
             child = subprocess.Popen(["cargo", *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      env={**os.environ, **extra})
+            network_on = {**os.environ, **extra}.get("SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS") == "1"
             for line in child.stdout:
+                if network_on and (gated := re.search(NOT_RUN.encode(), line)):
+                    not_run.append(gated[1].decode(errors="replace"))
                 sys.stdout.buffer.write(line)
                 sys.stdout.flush()
                 keep(line)
@@ -171,12 +210,14 @@ def run(part, log_path, group):
                 failed.append(what)
                 keep(f"#failed {what}\n".encode())
         keep(b"#end\n")
+    if not_run:
+        failed.append(f"{len(not_run)} tests said NOT RUN with the network tests on, such as {not_run[0]}")
     if failed:
         sys.exit(f"test-parts: failed: {', '.join(failed)}")
 
 
 def report(log_path):
-    programs, failed, slow_tests, errors = [], [], [], []
+    programs, failed, slow_tests, errors, not_run = [], [], [], [], []
     plan, ended, call = "", False, ""
     # A runner reads the two streams apart, so a result can follow the next program's "Running" line: the programs
     # without a result wait in the order they started.
@@ -187,6 +228,9 @@ def report(log_path):
             stamp, _, line = raw.rstrip("\r\n").partition(" ")
             last = float(stamp)
             line = re.sub(r"\x1b\[[0-9;]*m", "", line)
+            # a test that returned at once because a variable is not set; its "test ... ok" counts it as passed
+            if gated := re.search(NOT_RUN, line):
+                not_run.append(gated[1])
             if line.startswith("#plan "):
                 plan = line[6:]
             elif line.startswith("#call "):
@@ -221,6 +265,10 @@ def report(log_path):
             out.append(f"No result from {program['name']} ({program['call']}) after {program['seconds']:.0f} s")
             if waiting and program is waiting[0] and slow_tests:
                 out.extend(f"  was running: {name}" for name in slow_tests)
+    out.append(f"Not run, though counted as passed by cargo: {len(not_run)}")
+    out.extend(f"  {name}" for name in sorted(not_run)[:40])
+    if len(not_run) > 40:
+        out.append(f"  and {len(not_run) - 40} more")
     out.append(f"Failed tests: {len(failed)}")
     out.extend(f"  {name}" for name in failed)
     out.extend(errors[:20])

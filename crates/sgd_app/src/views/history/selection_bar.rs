@@ -2,14 +2,14 @@
 //! branch's history) and Clear the selection. Port of `SquashBar` in `Views/HistoryView.axaml`. The button explains in
 //! its tooltip why a squash or cherry-pick is not possible (the command's disabled reason).
 
-use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px};
+use gpui::{Context, IntoElement, ParentElement, Styled, Window, div, prelude::*, px};
 use sgd_workspace::commands::{cherry_pick_commands, history_commands};
 use sgd_workspace::workflow::HistoryWorkflow;
 
 use super::HistoryTab;
 use crate::comparison::icons;
 use crate::controls::a11y::{A11y, AccessibleExt as _};
-use crate::controls::{Button, ButtonKind};
+use crate::controls::{Button, ButtonKind, focus_stop};
 use crate::dialogs::command_button;
 use crate::kit::{ic, icon_button, tip};
 use crate::palette::Palette;
@@ -20,6 +20,7 @@ impl HistoryTab {
         &self,
         history: &HistoryWorkflow,
         palette: &Palette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         if !history.show_squash_bar() {
@@ -33,6 +34,7 @@ impl HistoryTab {
         };
         let button: Button = command_button(("selection-action", 0usize), command_id, &label, cx)
             .kind(ButtonKind::Primary)
+            .focus(&self.selection_stops[0])
             .content(
                 div()
                     .flex()
@@ -68,8 +70,8 @@ impl HistoryTab {
                         .child(crate::controls::a11y::text("selection-text", history.selection_text())),
                 )
                 .child(button)
-                .child(
-                    icon_button(
+                .child({
+                    let clear = icon_button(
                         "clear-selection",
                         ic::CLOSE,
                         12.,
@@ -84,8 +86,15 @@ impl HistoryTab {
                     .child(crate::kit::probe("selection:clear"))
                     .a11y(A11y::button("Clear the selection"))
                     .tooltip(tip("Clear the selection"))
-                    .on_click(cx.listener(|this, _, _, cx| this.clear_selection(cx))),
-                ),
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_selection(cx)));
+                    // By the keyboard the bar goes with the control that had it: the list takes the keyboard back.
+                    let (tab, list) = (cx.entity().downgrade(), self.focus.clone());
+                    let press = move |window: &mut Window, cx: &mut gpui::App| {
+                        window.focus(&list, cx);
+                        tab.update(cx, |this, cx| this.clear_selection(cx)).ok();
+                    };
+                    focus_stop(clear, &self.selection_stops[1], true, press, window, cx)
+                }),
         )
     }
 

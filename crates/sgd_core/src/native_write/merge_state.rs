@@ -7,13 +7,17 @@
 //! texts are what that leaves, which is why the merge message names the source as `refs/heads/<source>` and the conflict
 //! marker names it the same way. The tests compare each text with the real command's.
 //!
-//! [`refuse_unreproduced_settings`] names every setting that would change one of these texts or make Git do more than
-//! is reproduced (rerere, `merge.log`, `merge.suppressDest`, branch descriptions, signing, autostash, ...).
+//! The `refuse_*_settings` name every setting that would change one of these texts or make Git do more than is reproduced
+//! (rerere, `merge.suppressDest`, branch descriptions, ...), each where Git comes to it.
 
+use super::flush::{self, Own};
 use super::guards;
 use super::merge_compute::Algorithm;
+use crate::config_value::{self, Choose as _};
+use crate::message_text::tidied;
 use crate::process::{git_error, unsupported_error};
 use crate::ref_store::{Pseudo, set_pseudo};
+use crate::trailer_block::ends_in_trailers;
 use anyhow::Result;
 use git2::{Oid, Repository};
 use std::path::Path;
@@ -26,74 +30,89 @@ fn is_true(value: &str) -> bool {
     matches!(value, "true" | "yes" | "on" | "1")
 }
 
-/// Refuses, by name and before anything is written, every setting that changes what `git merge` or `git cherry-pick`
-/// writes and is not reproduced here.
-pub fn refuse_unreproduced_settings(repo: &Repository, operation: &str, current_branch: Option<&str>) -> Result<()> {
+/// Refuses, by name and before anything is written, a setting that changes what `git cherry-pick` writes and is not
+/// reproduced here. (The `merge.*` settings of messages and `merge.autostash` are for `git merge` alone. What matters at a
+/// conflict is asked for there: [`refuse_conflict_settings`].)
+pub fn refuse_pick_settings(repo: &Repository, operation: &str) -> Result<()> {
     let config = repo.config()?;
-    guards::refuse_valueless(
-        &config,
-        operation,
-        &[
-            "merge.log",
-            "merge.suppressdest",
-            "merge.branchdesc",
-            "merge.conflictstyle",
-            "rerere.enabled",
-            "core.commentchar",
-        ],
-    )?;
-    let refused = |what: String| Err(unsupported_error(operation.to_string(), format!("{what}; nothing was changed")));
-    // rerere: on when asked for, or when its folder is there and nothing says otherwise
-    match setting(&config, "rerere.enabled") {
-        Some(value) if is_true(&value) => {
-            return refused("rerere.enabled is on, and Git would reuse recorded resolutions".into());
-        }
-        Some(_) => {}
-        None => {
-            if repo.commondir().join("rr-cache").is_dir() {
-                return refused("the repository has an rr-cache folder, so Git would use rerere".into());
-            }
-        }
+    guards::refuse_valueless(&config, operation, &["merge.conflictstyle", "core.commentchar"])?;
+    refuse_conflict_style(&config, operation)?;
+    if guards::comment_char(&config).is_none() {
+        return Err(refused(operation, "core.commentChar is not a single character".into()));
     }
-    if setting(&config, "rerere.autoupdate").is_some_and(|v| is_true(&v)) {
-        return refused("rerere.autoupdate is on".to_string());
-    }
-    if let Some(value) = setting(&config, "merge.log")
-        && value != "false"
-        && value != "no"
-        && value != "off"
-        && value != "0"
-    {
-        return refused(format!("merge.log is {value}, which adds a list of commits to the merge message"));
-    }
-    if config.get_string("merge.suppressdest").is_ok() {
-        return refused("merge.suppressDest is set".into());
-    }
-    if setting(&config, "merge.branchdesc").is_some_and(|v| is_true(&v)) {
-        return refused("merge.branchDesc is on, which adds branch descriptions to the merge message".into());
-    }
-    for key in ["merge.verifysignatures", "merge.autostash", "merge.signoff"] {
-        if setting(&config, key).is_some_and(|v| is_true(&v)) {
-            return refused(format!("{key} is on"));
-        }
-    }
-    if let Some(style) = setting(&config, "merge.conflictstyle")
-        && !matches!(style.as_str(), "merge" | "diff3" | "zdiff3")
-    {
-        return refused(format!("merge.conflictStyle is {style}"));
+    Ok(())
+}
+
+fn refused(operation: &str, what: String) -> anyhow::Error {
+    unsupported_error(operation.to_string(), format!("{what}; nothing was changed"))
+}
+
+/// Refuses, by name and before anything is written, every setting that changes what `git merge` writes and is not reproduced
+/// here: this part Git reads before it knows what the merge will be. A fast-forward makes no message and has no conflict, so
+/// the other two are asked for where Git comes to them.
+pub fn refuse_settings_of_every_merge(repo: &Repository, operation: &str, current_branch: Option<&str>) -> Result<()> {
+    let config = repo.config()?;
+    guards::refuse_valueless(&config, operation, &["merge.conflictstyle", "core.commentchar"])?;
+    refuse_conflict_style(&config, operation)?;
+    if setting(&config, "merge.verifysignatures").is_some_and(|v| is_true(&v)) {
+        return Err(refused(operation, "merge.verifysignatures is on".to_string()));
     }
     if let Some(branch) = current_branch
-        && config.get_string(&format!("branch.{branch}.mergeoptions")).is_ok()
+        && config_value::setting(&config, &format!("branch.{branch}.mergeOptions")).unsupported(operation)?.is_some()
     {
-        return refused(format!("branch.{branch}.mergeOptions is set"));
+        return Err(refused(operation, format!("branch.{branch}.mergeOptions is set")));
+    }
+    Ok(())
+}
+
+fn refuse_conflict_style(config: &git2::Config, operation: &str) -> Result<()> {
+    match setting(config, "merge.conflictstyle") {
+        Some(style) if !matches!(style.as_str(), "merge" | "diff3" | "zdiff3") => {
+            Err(refused(operation, format!("merge.conflictStyle is {style}")))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The part for a merge that makes a commit: what is in its message, and its signature.
+pub fn refuse_message_settings(repo: &Repository, operation: &str) -> Result<()> {
+    let config = repo.config()?;
+    guards::refuse_valueless(&config, operation, &["merge.suppressdest", "merge.branchdesc"])?;
+    if config_value::setting(&config, "merge.suppressDest").unsupported(operation)?.is_some() {
+        return Err(refused(operation, "merge.suppressDest is set".into()));
+    }
+    if setting(&config, "merge.branchdesc").is_some_and(|v| is_true(&v)) {
+        let why = "merge.branchDesc is on, which adds branch descriptions to the merge message";
+        return Err(refused(operation, why.into()));
     }
     if let Some((_, reason)) = guards::unsupported_commit_setting(&config)
         && reason.contains("gpgSign")
     {
-        return refused(reason);
+        return Err(refused(operation, reason));
     }
     if guards::comment_char(&config).is_none() {
-        return refused("core.commentChar is not a single character".into());
+        return Err(refused(operation, "core.commentChar is not a single character".into()));
+    }
+    Ok(())
+}
+
+/// The part for a merge that conflicts, a stash apply's too: how a conflict is laid out, and `rerere`, which records it
+/// and may resolve it. Git does nothing of that for a merge without a conflict.
+pub fn refuse_conflict_settings(repo: &Repository, operation: &str) -> Result<()> {
+    let config = repo.config()?;
+    guards::refuse_valueless(&config, operation, &["merge.conflictstyle", "rerere.enabled"])?;
+    refuse_conflict_style(&config, operation)?;
+    // on when asked for, or when its folder is there and nothing says otherwise
+    match setting(&config, "rerere.enabled") {
+        Some(value) if is_true(&value) => {
+            let why = "rerere.enabled is on, and Git would reuse recorded resolutions";
+            return Err(refused(operation, why.into()));
+        }
+        None if repo.commondir().join("rr-cache").is_dir() => {
+            let why = "the repository has an rr-cache folder, so Git would use rerere";
+            return Err(refused(operation, why.into()));
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -114,6 +133,63 @@ pub fn merge_message(source: &str, current_branch: Option<&str>) -> String {
     }
 }
 
+/// How many commits `merge.log`, or its older name `merge.summary`, puts into the message of a merge (fmt-merge-msg.c,
+/// `fmt_merge_msg_config`): the last one that is set counts, `true` means 20.
+pub fn merged_commits_listed(repo: &Repository, operation: &str) -> Result<usize> {
+    let config = repo.config()?;
+    let mut listed = 0;
+    for setting in config_value::any_of(&config, &["merge.log", "merge.summary"]).unsupported(operation)? {
+        let value = if setting.value.is_none() { "true" } else { setting.text().unsupported(operation)? };
+        listed = match value.to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" => 20,
+            "false" | "no" | "off" | "" => 0,
+            _ => match git2::Config::parse_i32(value).ok().and_then(|number| usize::try_from(number).ok()) {
+                Some(number) => number,
+                None => {
+                    let why = format!("{} is {value}, which is not a number of commits", setting.name);
+                    return Err(refused(operation, why));
+                }
+            },
+        };
+    }
+    Ok(listed)
+}
+
+/// The list `merge.log` adds below the title (fmt-merge-msg.c, `shortlog`): the subjects of the commits the merge brings,
+/// newest first and without the merges among them, `limit` of them at most.
+pub fn merged_commits(
+    repo: &Repository,
+    operation: &str,
+    source: &str,
+    [head, theirs]: [Oid; 2],
+    limit: usize,
+) -> Result<String> {
+    if limit == 0 {
+        return Ok(String::new());
+    }
+    let mut walk = repo.revwalk()?;
+    // (no sorting: with commits hidden the walk is Git's, newest first and, for one date, in the order they were found)
+    walk.push(theirs)?;
+    walk.hide(head)?;
+    let (mut lines, mut count) = (String::new(), 0);
+    for id in walk {
+        let commit = repo.find_commit(id?)?;
+        if commit.parent_count() > 1 {
+            continue;
+        }
+        count += 1;
+        if count <= limit {
+            let text = super::commit::picked_message(&commit, operation)?;
+            let subject = crate::native::git_subject(&text).trim_start().to_string();
+            let subject = if subject.is_empty() { commit.id().to_string() } else { subject };
+            lines.push_str(&format!("  {subject}\n"));
+        }
+    }
+    let more = count > limit;
+    let number = if more { format!(" ({count} commits)") } else { String::new() };
+    Ok(format!("\n* {source}:{number}\n{lines}{}", if more { "  ...\n" } else { "" }))
+}
+
 /// The hint Git appends to the message of a stopped merge or pick: a blank line, `Conflicts:` and each path, all
 /// commented out.
 pub fn conflicts_hint(message: &str, paths: &[String], comment: u8) -> String {
@@ -132,100 +208,6 @@ pub fn conflicts_hint(message: &str, paths: &[String], comment: u8) -> String {
 
 // ------------------------------------------------------------------------------------------------------ -x line
 
-fn next_line_start(text: &str, at: usize) -> usize {
-    text[at..].find('\n').map_or(text.len(), |n| at + n + 1)
-}
-
-fn find_separator(line: &str) -> Option<usize> {
-    let mut whitespace = false;
-    for (at, c) in line.char_indices() {
-        if c == ':' {
-            return Some(at);
-        }
-        if !whitespace && (c.is_ascii_alphanumeric() || c == '-') {
-            continue;
-        }
-        if at != 0 && (c == ' ' || c == '\t') {
-            whitespace = true;
-            continue;
-        }
-        break;
-    }
-    None
-}
-
-/// Whether the message ends in a block of trailers (`has_conforming_footer`, a port of `find_trailer_block_start`).
-pub fn has_trailer_block(message: &str, comment: u8) -> bool {
-    let comment = comment as char;
-    let buf = message;
-    // the first paragraph is the title
-    let mut end_of_title = buf.len();
-    let mut at = 0;
-    while at < buf.len() {
-        let line = &buf[at..next_line_start(buf, at)];
-        if !line.starts_with(comment) && line.trim().is_empty() {
-            end_of_title = at;
-            break;
-        }
-        at = next_line_start(buf, at);
-    }
-    if end_of_title == buf.len() {
-        return false;
-    }
-    // the lines, last first
-    let starts: Vec<usize> = {
-        let mut v = Vec::new();
-        let mut at = 0;
-        while at < buf.len() {
-            v.push(at);
-            at = next_line_start(buf, at);
-        }
-        v
-    };
-    let mut only_spaces = true;
-    let (mut recognized, mut trailer_lines, mut non_trailer_lines, mut continuation) = (false, 0usize, 0usize, 0usize);
-    for &start in starts.iter().rev() {
-        if start < end_of_title {
-            break;
-        }
-        let line = &buf[start..next_line_start(buf, start)];
-        if line.starts_with(comment) {
-            non_trailer_lines += continuation;
-            continuation = 0;
-            continue;
-        }
-        if line.trim().is_empty() {
-            if only_spaces {
-                continue;
-            }
-            non_trailer_lines += continuation;
-            if recognized && trailer_lines * 3 >= non_trailer_lines {
-                return true;
-            }
-            return trailer_lines > 0 && non_trailer_lines == 0;
-        }
-        only_spaces = false;
-        if line.starts_with("Signed-off-by: ") || line.starts_with("(cherry picked from commit ") {
-            trailer_lines += 1;
-            continuation = 0;
-            recognized = true;
-            continue;
-        }
-        match find_separator(line) {
-            Some(at) if at >= 1 && !line.starts_with(char::is_whitespace) => {
-                trailer_lines += 1;
-                continuation = 0;
-            }
-            _ if line.starts_with(char::is_whitespace) => continuation += 1,
-            _ => {
-                non_trailer_lines += 1 + continuation;
-                continuation = 0;
-            }
-        }
-    }
-    false
-}
-
 /// The message of a cherry-pick with `-x`: the picked commit's message, a blank line unless it already ends in
 /// trailers, and `(cherry picked from commit <id>)`.
 pub fn cherry_pick_message(original: &str, id: &str, record_origin: bool, comment: u8) -> String {
@@ -238,35 +220,14 @@ pub fn cherry_pick_message(original: &str, id: &str, record_origin: bool, commen
         let blank_at_end = text.len() - kept > 1;
         text.truncate(kept);
         text.push('\n');
-        let conforming = !blank_at_end && has_trailer_block(&text, comment);
+        let conforming = !blank_at_end && ends_in_trailers(&text, comment);
         if !conforming {
             text.push('\n');
         }
         text.push_str(&format!("(cherry picked from commit {id})\n"));
     }
-    // the commit that is made cleans the message up as `git stripspace` does: no trailing white space on a line, no
-    // run of empty lines, none at the start or the end
-    whitespace_cleanup(&text)
-}
-
-/// `git stripspace` without removing comments (`--cleanup=whitespace`).
-pub fn whitespace_cleanup(message: &str) -> String {
-    let mut out = String::new();
-    let mut blank_run = false;
-    for line in message.split('\n') {
-        let line = line.trim_end();
-        if line.is_empty() {
-            blank_run = !out.is_empty();
-            continue;
-        }
-        if blank_run {
-            out.push('\n');
-            blank_run = false;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
+    // (as the commit that is made records it)
+    tidied(&text)
 }
 
 // ------------------------------------------------------------------------------------------------------- markers
@@ -279,7 +240,7 @@ pub enum Style {
     Zdiff3,
 }
 
-/// `merge.conflictStyle`, which `refuse_unreproduced_settings` has checked.
+/// `merge.conflictStyle`, which `refuse_conflict_settings` has checked.
 pub fn conflict_style(repo: &Repository) -> Style {
     match repo.config().ok().and_then(|c| setting(&c, "merge.conflictstyle")).as_deref() {
         Some("diff3") => Style::Diff3,
@@ -294,6 +255,8 @@ pub struct Labels {
     pub ours: String,
     pub theirs: String,
     pub base: String,
+    /// By how much the markers are longer than Git's usual seven.
+    pub longer: u16,
 }
 
 impl Labels {
@@ -305,14 +268,45 @@ impl Labels {
         } else {
             base.map(|b| b.to_string()[..short].to_string()).unwrap_or_default()
         };
-        Labels { ours: "HEAD".into(), theirs: source.to_string(), base }
+        Labels { ours: "HEAD".into(), theirs: source.to_string(), base, longer: 0 }
+    }
+
+    /// The labels for the merge of two merge bases, `depth` levels below the merge the person asked for: the markers
+    /// are two longer for each level, so that they can be told from those of the merge above (test
+    /// `bases_whose_text_conflicts_go_on_with_gits_markers`).
+    pub fn for_bases(depth: u16, base: Option<Oid>, several_bases: bool, short: usize) -> Labels {
+        Labels {
+            ours: "Temporary merge branch 1".into(),
+            longer: 2 * depth,
+            ..Labels::for_merge("Temporary merge branch 2", base, several_bases, short)
+        }
+    }
+
+    /// The labels of a stash that conflicts, as `git stash apply` writes them into the markers (test
+    /// `a_stash_that_conflicts_is_laid_out_as_the_command_route_does`). `unmoved`: the index is what the stash was made
+    /// on.
+    pub fn for_stash(unmoved: bool) -> Labels {
+        let ours = if unmoved { "Version stash was based on" } else { "Updated upstream" };
+        Labels { ours: ours.into(), theirs: "Stashed changes".into(), base: "Stash base".into(), longer: 0 }
+    }
+
+    /// The labels of a file that one side moved: each version's label carries the name the file has in it.
+    pub fn with_names(&self, moved: &super::merge_compute::Moved) -> Labels {
+        let [from, to] = [&moved.from, &moved.to].map(|name| String::from_utf8_lossy(name));
+        let (ours, theirs) = if moved.by_ours { (&to, &from) } else { (&from, &to) };
+        Labels {
+            ours: format!("{}:{ours}", self.ours),
+            theirs: format!("{}:{theirs}", self.theirs),
+            base: format!("{}:{from}", self.base),
+            longer: self.longer,
+        }
     }
 
     /// `git cherry-pick`: `HEAD`, and `<abbreviated id> (<subject>)` for the picked commit and for its parent.
     pub fn for_pick(picked: &git2::Commit<'_>, short: usize) -> Labels {
         let theirs = format!("{} ({})", &picked.id().to_string()[..short], picked_subject(picked));
         let base = if picked.parent_count() == 0 { "empty tree".to_string() } else { format!("parent of {theirs}") };
-        Labels { ours: "HEAD".into(), theirs, base }
+        Labels { ours: "HEAD".into(), theirs, base, longer: 0 }
     }
 }
 
@@ -353,14 +347,22 @@ pub(super) fn render_texts(
     union: bool,
     algorithm: Algorithm,
 ) -> Result<Vec<u8>> {
-    let mut options = algorithm.file_options();
+    let mut options = options_of(labels, style, algorithm)?;
     if union {
         options.favor(git2::FileFavor::Union);
     }
+    let result = merge_texts(texts, [0o100644; 3], &mut options).map_err(|e| super::fatal(&e))?;
+    Ok(result.content().to_vec())
+}
+
+/// How conflicts are written: the names at the markers, their length and the style.
+pub(super) fn options_of(labels: &Labels, style: Style, algorithm: Algorithm) -> Result<git2::MergeFileOptions> {
+    let mut options = algorithm.file_options();
     let label = |e: git2::Error| super::fatal(&e);
     options.ancestor_label(&labels.base).map_err(label)?;
     options.our_label(&labels.ours).map_err(label)?;
     options.their_label(&labels.theirs).map_err(label)?;
+    options.marker_size(7 + labels.longer);
     match style {
         Style::Merge => {}
         Style::Diff3 => {
@@ -370,8 +372,7 @@ pub(super) fn render_texts(
             options.style_zdiff3(true);
         }
     }
-    let result = merge_texts(texts, [0o100644; 3], &mut options).map_err(|e| super::fatal(&e))?;
-    Ok(result.content().to_vec())
+    Ok(options)
 }
 
 /// libgit2's merge of three texts, of files with these modes (base, our side, their side).
@@ -391,7 +392,8 @@ pub(super) fn merge_texts(
 
 // ------------------------------------------------------------------------------------------------- state files
 
-pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Writes a state file. `flushed`: which one it is, when it may have to be flushed.
+pub(crate) fn write_file(path: &Path, bytes: &[u8], flushed: Option<Own>) -> Result<()> {
     let lock = path.with_extension("lock");
     let io = |e: std::io::Error| git_error(format!("fatal: cannot write {}: {e}", path.display()), 128);
     {
@@ -402,11 +404,18 @@ pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
                 io(e)
             }
         })?;
-        std::io::Write::write_all(&mut file, bytes).and_then(|()| file.sync_all()).map_err(io)?;
+        std::io::Write::write_all(&mut file, bytes)
+            .and_then(|()| flushed.map_or(Ok(()), |what| flush::file(&file, what)))
+            .and_then(|()| crate::written::close(file, path))
+            .map_err(|error| {
+                // (a lock that stays would stop every later write, Git's too)
+                let _ = std::fs::remove_file(&lock);
+                io(error)
+            })?;
     }
     super::index_txn::rename_with_retry(&lock, path, std::time::Duration::from_millis(300)).map_err(|e| {
         let _ = std::fs::remove_file(&lock);
-        super::fatal(&e)
+        git_error(format!("fatal: cannot write {}: {}", path.display(), e.message()), 128)
     })
 }
 
@@ -419,14 +428,19 @@ pub struct MergeStop {
     pub auto_merge: Option<Oid>,
 }
 
-/// `ORIG_HEAD`, `MERGE_HEAD`, `MERGE_MODE` (empty: neither `--no-ff` nor `--ff-only`), `MERGE_MSG` and `AUTO_MERGE`.
+/// `ORIG_HEAD`, `MERGE_HEAD`, `MERGE_MODE` (empty: neither `--no-ff` nor `--ff-only`), `MERGE_MSG` and `AUTO_MERGE`. The
+/// `MERGE_*` are not flushed here: `interrupted_merge` does it once, before it takes the note of the merge away.
 pub fn write_merge_stop(repo: &Repository, stop: &MergeStop) -> Result<()> {
     let git = repo.path();
     // `MERGE_HEAD` first: a stop after it is a merge in progress, whose commit joins both branches
     let heads: String = stop.merge_heads.iter().map(|id| format!("{id}\n")).collect();
-    write_file(&git.join("MERGE_HEAD"), heads.as_bytes())?;
-    write_file(&git.join("MERGE_MODE"), b"")?;
-    write_file(&git.join("MERGE_MSG"), stop.message.as_bytes())?;
+    let step = |name: &str| super::failpoint(name).map_err(|e| git_error(format!("fatal: {e}"), 128));
+    write_file(&git.join("MERGE_HEAD"), heads.as_bytes(), None)?;
+    step("merge:head")?;
+    write_file(&git.join("MERGE_MODE"), b"", None)?;
+    step("merge:mode")?;
+    write_file(&git.join("MERGE_MSG"), stop.message.as_bytes(), None)?;
+    step("merge:recorded")?;
     set_pseudo(git, Pseudo::OrigHead, stop.head)?;
     if let Some(tree) = stop.auto_merge {
         set_pseudo(git, Pseudo::AutoMerge, tree)?;
@@ -434,11 +448,14 @@ pub fn write_merge_stop(repo: &Repository, stop: &MergeStop) -> Result<()> {
     Ok(())
 }
 
-/// What a cherry-pick that stops on conflicts leaves: `CHERRY_PICK_HEAD`, `MERGE_MSG` and `AUTO_MERGE`.
-pub fn write_pick_stop(repo: &Repository, picked: Oid, message: &str, auto_merge: Option<Oid>) -> Result<()> {
+/// What a cherry-pick that stops on conflicts leaves: `CHERRY_PICK_HEAD` (none when it commits nothing), `MERGE_MSG` and
+/// `AUTO_MERGE`.
+pub fn write_pick_stop(repo: &Repository, picked: Option<Oid>, message: &str, auto_merge: Option<Oid>) -> Result<()> {
     let git = repo.path();
-    set_pseudo(git, Pseudo::CherryPickHead, picked)?;
-    write_file(&git.join("MERGE_MSG"), message.as_bytes())?;
+    if let Some(picked) = picked {
+        set_pseudo(git, Pseudo::CherryPickHead, picked)?;
+    }
+    write_file(&git.join("MERGE_MSG"), message.as_bytes(), None)?;
     if let Some(tree) = auto_merge {
         set_pseudo(git, Pseudo::AutoMerge, tree)?;
     }

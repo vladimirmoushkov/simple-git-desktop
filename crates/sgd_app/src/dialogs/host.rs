@@ -916,4 +916,77 @@ mod tests {
         f.cx.run_until_parked();
         assert_eq!(result.get(), Some(false), "Enter on the initial focus does not trust the server");
     }
+
+    fn ssh_question(password: Option<(&str, &str)>) -> sgd_workspace::signin::SshQuestionDialog {
+        sgd_workspace::signin::SshQuestionDialog::new(sgd_workspace::signin::SshQuestionPrompt {
+            host: "git.example.com".into(),
+            port: 22,
+            password: password.map(|(user, host)| (user.to_string(), host.to_string())),
+            text: "Verification code:".into(),
+            rejected: false,
+            token: sgd_workspace::signin::EngineToken::none(),
+        })
+    }
+
+    #[sgd_selfcheck_macros::view_test]
+    fn a_question_of_the_ssh_program_stands_apart_and_its_answer_is_hidden_until_asked(cx: &mut TestAppContext) {
+        let mut f = fixture(cx);
+        let (dialog, completion) = show_signin(&mut f, || ssh_question(None));
+        let result = done(f.cx, completion);
+        f.cx.simulate_keystrokes("enter");
+        f.cx.run_until_parked();
+        assert_eq!(result.get(), None, "Enter with no answer does nothing");
+        f.cx.simulate_input("246810");
+        let tree = A11yTree::of(f.cx);
+        let window = tree.expect(Role::Dialog, "Question from SSH");
+        let inside: Vec<String> = tree.descendants(window).iter().map(|node| node.name().to_string()).collect();
+        for text in [
+            "Your SSH program asks:",
+            "Verification code:",
+            "This text comes from your SSH program or the server.",
+            "The answer is used once and is not saved.",
+        ] {
+            assert!(inside.iter().any(|name| name == text), "{text} is missing in {inside:?}");
+        }
+        assert_eq!(tree.expect(Role::PasswordInput, "Answer").value, None);
+        tree.expect(Role::Button, "Send answer");
+        tree.expect(Role::CheckBox, "Show the answer");
+        assert!(tree.unnamed_controls().is_empty(), "unnamed controls in\n{}", tree.outline());
+        dialog.update(f.cx, |dialog, cx| {
+            assert!(!dialog.is_shown());
+            dialog.set_shown(true);
+            cx.notify();
+        });
+        f.cx.run_until_parked();
+        // Shown on the screen, still nothing for text services; typing goes on where it was.
+        let json = f.cx.update(|window, _| window.debug_a11y_tree_json()).unwrap();
+        assert!(!json.contains("246810"));
+        f.cx.simulate_input("9");
+        f.cx.simulate_keystrokes("enter");
+        f.cx.run_until_parked();
+        assert_eq!(result.get(), Some(true));
+        assert_eq!(dialog.update(f.cx, |dialog, _| dialog.take_secret()).expose(), "2468109");
+    }
+
+    #[sgd_selfcheck_macros::view_test]
+    fn a_password_for_a_jump_server_names_both_servers_and_cannot_be_shown(cx: &mut TestAppContext) {
+        let mut f = fixture(cx);
+        let (_, completion) = show_signin(&mut f, || ssh_question(Some(("ada", "jump.example.com"))));
+        let result = done(f.cx, completion);
+        let tree = A11yTree::of(f.cx);
+        let window = tree.expect(Role::Dialog, "Sign in to jump.example.com");
+        let inside: Vec<String> = tree.descendants(window).iter().map(|node| node.name().to_string()).collect();
+        for text in [
+            "Your SSH program asks for the password of ada@jump.example.com.",
+            "The password is kept in memory until the app closes. It is never saved.",
+        ] {
+            assert!(inside.iter().any(|name| name == text), "{text} is missing in {inside:?}");
+        }
+        assert!(inside.iter().any(|name| name.contains("git.example.com")), "the target is missing in {inside:?}");
+        assert!(!tree.outline().contains("Show the answer"));
+        f.cx.simulate_input("secret");
+        f.cx.simulate_keystrokes("escape");
+        f.cx.run_until_parked();
+        assert_eq!(result.get(), Some(false));
+    }
 }

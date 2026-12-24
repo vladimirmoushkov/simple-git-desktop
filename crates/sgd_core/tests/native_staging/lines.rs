@@ -122,6 +122,14 @@ impl Rig {
 
     pub fn lines_with(&self, what: &str, path: &str, kind: DiffKind, pick: &LinePick) -> Outcome {
         let before = worktree_files(&self.pair.native);
+        let (git, native) = self.run_lines(path, kind, pick);
+        assert_eq!(git, native, "{what}: the two routes ended differently");
+        assert_eq!(before, worktree_files(&self.pair.native), "{what}: a working file changed");
+        assert_same_state(&self.pair, what);
+        git
+    }
+
+    pub fn run_lines(&self, path: &str, kind: DiffKind, pick: &LinePick) -> (Outcome, Outcome) {
         let git =
             outcome(self.oracle.apply_lines(&location(&self.pair.git), &request(&self.pair.git, path, kind), pick));
         let native = outcome(self.native.apply_lines(
@@ -129,10 +137,7 @@ impl Rig {
             &request(&self.pair.native, path, kind),
             pick,
         ));
-        assert_eq!(git, native, "{what}: the two routes ended differently");
-        assert_eq!(before, worktree_files(&self.pair.native), "{what}: a working file changed");
-        assert_same_state(&self.pair, what);
-        git
+        (git, native)
     }
 }
 

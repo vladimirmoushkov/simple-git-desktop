@@ -19,19 +19,37 @@
 //! another repository inside the folder (Git deletes it with its commits).
 
 use crate::Git;
+use crate::lfs::only_here;
 use crate::model::RepositoryLocation;
 use crate::native_write::config_text::{ConfigEdit, remove_sections, unset_all};
 use crate::native_write::index_txn::IndexTxn;
 use crate::native_write::path_removal::remove_untracked_in;
+use crate::native_write::path_rules::is_dot_git_anywhere;
 use crate::native_write::{failpoint, fatal};
 use crate::process::{git_error, unsupported_error};
-use crate::submodule_clone::is_dot_git_variant;
 use crate::submodule_config::Modules;
 use crate::submodules::submodule_git_directory;
 use anyhow::Result;
 use git2::Status;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+
+/// What goes for good with a submodule's folder, and those of the submodules inside it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LostWithSubmodule {
+    /// The edited, staged, deleted and untracked files, also edited ones that Git was told not to look at
+    /// (assume-unchanged, skip-worktree). Ignored files are not counted.
+    pub changed: usize,
+    /// The unchanged files of Git LFS whose content is nowhere else: the submodule's repository, which stays, does not
+    /// have it. Paths from the submodule's folder.
+    pub large: Vec<String>,
+}
+
+impl LostWithSubmodule {
+    pub fn count(&self) -> usize {
+        self.changed + self.large.len()
+    }
+}
 
 const OP: &str = "remove a submodule";
 const GITLINK: u32 = 0o160000;
@@ -166,7 +184,7 @@ fn refuse_foreign_repositories(folder: &Path, repository: Option<&Path>, path: &
             if is_link(entry, meta) {
                 continue;
             }
-            if !entry.file_name().is_some_and(|name| is_dot_git_variant(&name.to_string_lossy())) {
+            if !entry.file_name().is_some_and(|name| is_dot_git_anywhere(&name.to_string_lossy())) {
                 if meta.is_dir() {
                     folders.push(entry.clone());
                 }
@@ -208,40 +226,58 @@ fn left_aside(places: &[&Path]) -> Vec<String> {
 }
 
 impl Git {
-    /// What removing the submodule at `path` would lose for good: each edited, staged, deleted or untracked file in its
-    /// folder, and in the submodules inside it. Ignored files are not counted. An error when it cannot be told.
+    /// How many files [`Git::lost_with_submodule`] names.
     pub fn count_lost_with_submodule(&self, checkout: &RepositoryLocation, path: &str) -> Result<usize> {
-        let relative = crate::submodules::submodule_path(path)?;
-        let worktree = checkout.worktree_path.clone().unwrap_or_default();
-        self.lost_in(&worktree.join(relative))
+        Ok(self.lost_with_submodule(checkout, path)?.count())
     }
 
-    fn lost_in(&self, folder: &Path) -> Result<usize> {
+    /// What removing the submodule at `path` would lose for good. An error when it cannot be told.
+    pub fn lost_with_submodule(&self, checkout: &RepositoryLocation, path: &str) -> Result<LostWithSubmodule> {
+        let relative = crate::submodules::submodule_path(path)?;
+        let worktree = checkout.worktree_path.clone().unwrap_or_default();
+        let folder = worktree.join(relative);
+        self.lost_in(&folder, &folder)
+    }
+
+    /// The part of `folder`, which is `goes` or a submodule somewhere in it.
+    fn lost_in(&self, folder: &Path, goes: &Path) -> Result<LostWithSubmodule> {
+        let changed = |changed| LostWithSubmodule { changed, large: Vec::new() };
         match folder.symlink_metadata() {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(changed(0)),
             Err(error) => return Err(cannot_look(folder, &error)),
-            Ok(meta) if !meta.is_dir() || is_link(folder, &meta) => return Ok(1),
+            Ok(meta) if !meta.is_dir() || is_link(folder, &meta) => return Ok(changed(1)),
             Ok(_) => {}
         }
         if folder.join(".git").symlink_metadata().is_err() {
             // not checked out: Git deletes what is in the folder all the same
-            return files_in(folder);
+            return files_in(folder).map(changed);
         }
         let unread =
             |why: String| refused(format!("what changed inside {} cannot be counted ({why})", folder.display()));
         let location = self.open(folder).map_err(|error| unread(format!("{error:#}")))?;
-        let status =
-            crate::native::whole_status(self, &location).map_err(|decline| unread(decline.reason().to_string()))?;
+        let (status, pointers) = only_here::beside(folder, || crate::native::whole_status(self, &location));
+        let status = status.map_err(|decline| unread(decline.reason().to_string()))?;
         // (a submodule in it that only changed inside is counted by its own files below)
         let own = status.changes.iter().filter(|change| !change.is_submodule || change.commit_moved).count();
-        let mut count = own + status.unread.len();
-        let links = self
-            .gitlinks(&location.git_directory.join("index"))
-            .ok_or_else(|| unread("its index cannot be read".to_string()))?;
-        for (path, _) in links.iter() {
-            count += self.lost_in(&folder.join(path))?;
+        let mut lost = changed(own);
+        let listed = status.changes.iter().map(|change| change.path.as_str()).collect();
+        lost.large = pointers
+            .and_then(|pointers| only_here::only_here(&location, folder, goes, pointers, &listed))
+            .map_err(unread)?;
+        // (a file that cannot be read may be named already; each counts once)
+        lost.changed += status.unread.iter().filter(|unread| !lost.large.contains(&unread.path)).count();
+        // (also one that Git was told not to look at; what is not there counts nothing)
+        let index = location.git_directory.join("index");
+        let index = self.format_at(&location.git_directory).and_then(|ids| crate::index::read_index(&index, ids));
+        let index = index.ok_or_else(|| unread("its index cannot be read".to_string()))?;
+        for path in
+            index.entries.iter().filter(|entry| entry.mode == GITLINK && entry.stage == 0).map(|entry| &entry.path)
+        {
+            let inside = self.lost_in(&folder.join(path), goes)?;
+            lost.changed += inside.changed;
+            lost.large.extend(inside.large.into_iter().map(|file| format!("{path}/{file}")));
         }
-        Ok(count)
+        Ok(lost)
     }
 
     /// The native `remove_submodule`; the caller holds the write lock. `confirmed`: what the person was told is lost
@@ -260,7 +296,10 @@ impl Git {
         let folder = worktree.join(path);
         let git_directory = crate::native_write::resolved_folder(&checkout.git_directory);
         // 1. what refuses, with every lock held
-        self.open_for_submodules(checkout)?;
+        let repo = self.open_for_submodules(checkout)?;
+        crate::native_write::sparse::refuse(&repo, OP)?;
+        crate::native_write::interrupted_merge::before_write(&repo, OP)?;
+        drop(repo);
         let mut txn = IndexTxn::begin(&worktree, OP)?;
         let entry = txn.index.get_path(Path::new(path), 0).filter(|entry| {
             // (with `core.ignorecase` the look finds other capitals too)
@@ -312,11 +351,11 @@ impl Git {
         let mut notes = left_aside(&[&git_directory, folder.parent().unwrap_or(&worktree)]);
         if there {
             refuse_foreign_repositories(&folder, repository.as_deref(), path)?;
-            let lost = self.lost_in(&folder)?;
+            let lost = self.lost_in(&folder, &folder)?.count();
             if lost > confirmed {
                 return Err(git_error(
                     format!(
-                        "error: the submodule '{path}' has changed since you confirmed: {lost} changed files would be \
+                        "error: the submodule '{path}' has changed since you confirmed: {lost} files would be \
                          lost, not {confirmed}. Nothing was changed; look at them and remove it again."
                     ),
                     1,

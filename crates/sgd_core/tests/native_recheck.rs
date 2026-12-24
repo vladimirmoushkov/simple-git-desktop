@@ -6,7 +6,7 @@
 //! owner's credentials, SSH setup or certificate store.
 //!
 //! Each test was written to fail on the code the recheck looked at (`2bd99b4`) and to pass on the fix.
-#![cfg(any(windows, target_os = "linux"))]
+#![cfg(any(windows, target_os = "linux", target_os = "macos"))]
 
 #[path = "native_transport/harness.rs"]
 mod harness;
@@ -32,7 +32,7 @@ macro_rules! gated {
 
 fn engine() -> Git {
     init();
-    Git::native(harness::engine_variables())
+    harness::git(harness::engine_variables())
 }
 
 fn no_launch<T>(body: impl FnOnce() -> T) -> T {
@@ -80,7 +80,7 @@ fn requests(server: &harness::Server) -> Vec<String> {
 fn isolated_engine() -> Git {
     let empty = std::env::temp_dir().join(format!("simplegit-redirect-empty-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
-    Git::native(vec![
+    harness::git(vec![
         ("ProgramFiles".to_string(), empty.display().to_string()),
         ("LOCALAPPDATA".to_string(), empty.display().to_string()),
     ])
@@ -226,10 +226,18 @@ fn a_timeout_after_the_pack_was_sent_says_the_push_may_have_reached_the_server()
     run_git(&target, &["branch", "--set-upstream-to=origin/main"]);
 
     git.set_network_timeouts(std::time::Duration::from_secs(5), std::time::Duration::from_secs(3));
+    // (a server that checks a pack is given all the time it takes, unless a limit is set)
+    git.set_server_work_limit(Some(std::time::Duration::from_secs(3)));
     let error = no_launch(|| git.push(&location, "main", None, None)).unwrap_err();
     let text = format!("{error:#}");
     assert!(text.contains("may or may not have reached the remote") && text.contains("Fetch"), "{text}");
     assert!(timed_out(&error).is_none(), "a typed timeout says nothing was changed: {text}");
+    let end = sgd_core::PushEnd::TimedOut("127.0.0.1".into(), servers.http.port);
+    assert_eq!(sgd_core::push_unsure(&error).map(|unsure| &unsure.end), Some(&end), "{text}");
+    let first =
+        format!("127.0.0.1:{} stopped answering; the push may have arrived. Fetch to check.", servers.http.port);
+    assert_eq!(text.lines().next(), Some(first.as_str()));
+    assert!(!text.contains("Nothing was changed"), "{text}");
 }
 
 // ---- the Windows account -----------------------------------------------------------------------------------------
@@ -270,4 +278,11 @@ fn no_negotiate_message_leaves_before_the_server_is_approved_and_the_approval_na
     // (libgit2 is built without Kerberos and NTLM outside Windows, so there is no account to offer there)
     let offered = requests(&server).iter().any(|line| line.ends_with("auth=Negotiate"));
     assert_eq!(offered, cfg!(windows), "{:?}", requests(&server));
+}
+
+/// The same with SHA-256 names.
+#[test]
+fn with_sha256_names() {
+    gated!();
+    harness::again_with_sha256_names(&[]);
 }

@@ -8,13 +8,17 @@
 //! somebody else holds them). The caller names the entry by position **and** commit; a list in which that position
 //! holds another commit is a "no", with nothing touched.
 //!
-//! Refused by name, before any file changes: a `refs/stash` that is in `packed-refs`, the reftable format, an active
-//! `reference-transaction` hook (Git announces the update; this does not).
+//! Refused by name, before any file changes: a `refs/stash` that is in `packed-refs`, and the reftable format.
+//!
+//! The `reference-transaction` hook hears of the last entry only, whose drop deletes the reference; Git tells it nothing of
+//! the others. When the hook refuses, both files stay (Git has emptied the reflog by then, and the entry is lost).
 
 use super::refs::{lock_packed, read_if_there};
 use crate::Git;
+use crate::cancel::Cancel;
 use crate::model::RepositoryLocation;
-use crate::native_write::hooks::HookSet;
+use crate::native_write::flush;
+use crate::native_write::hooks::{HookSet, RefTransaction};
 use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
@@ -55,7 +59,7 @@ impl Held {
             .open(&self.lock)
             .map_err(|e| git_error(format!("fatal: cannot write {}: {e}", self.lock.display()), 128))?;
         std::io::Write::write_all(&mut file, content.as_bytes())
-            .and_then(|()| file.sync_all())
+            .and_then(|()| flush::file(&file, flush::Own::StashLog))
             .map_err(|e| git_error(format!("fatal: cannot write {}: {e}", self.lock.display()), 128))?;
         drop(file);
         crate::native_write::index_txn::rename_with_retry(&self.lock, target, std::time::Duration::from_millis(300))
@@ -71,25 +75,6 @@ impl Drop for Held {
             let _ = std::fs::remove_file(&self.lock);
         }
     }
-}
-
-/// Git's `copy_reflog_msg`: runs of white space (space, tab, line breaks) become one space, and the ends are trimmed. A
-/// message pasted with a line break never reaches the list as one.
-pub(crate) fn reflog_message(message: &str) -> String {
-    let mut out = String::with_capacity(message.len());
-    let mut was_space = true;
-    for c in message.chars() {
-        let space = matches!(c, ' ' | '\t' | '\n' | '\r');
-        if was_space && space {
-            continue;
-        }
-        was_space = space;
-        out.push(if space { ' ' } else { c });
-    }
-    while out.ends_with([' ', '\t', '\n', '\r']) {
-        out.pop();
-    }
-    out
 }
 
 /// The reflog's lines, oldest first, each `(old, new, whole line without its end)`.
@@ -178,7 +163,7 @@ fn add_entry(
     }
     let old = current.unwrap_or_else(|| ids.zero_hex().to_string());
     let mut text: String = lines.iter().map(|(_, _, line)| format!("{line}\n")).collect();
-    text.push_str(&format!("{old} {new} {who}\t{}\n", reflog_message(message)));
+    text.push_str(&format!("{old} {new} {who}\t{}\n", crate::recorded_text::reason(message)));
     log_lock.replace(&log, &text)?;
     ref_lock.replace(&reference, &format!("{new}\n"))?;
     Ok(())
@@ -195,7 +180,13 @@ fn refuse_packed(common: &Path, step: &str) -> Result<()> {
 
 /// Drops the entry at `index` (0 is the newest) when it is the commit `id`; false when the list holds another commit
 /// there (nothing is changed then).
-pub(crate) fn drop_entry(git: &Git, location: &RepositoryLocation, index: usize, id: &str) -> Result<bool> {
+pub(crate) fn drop_entry(
+    git: &Git,
+    location: &RepositoryLocation,
+    index: usize,
+    id: &str,
+    cancel: &Cancel,
+) -> Result<bool> {
     let common = &location.common_directory;
     if super::has_tables(common) {
         return Err(unsupported_error(OP, "the repository uses the reftable format"));
@@ -204,19 +195,20 @@ pub(crate) fn drop_entry(git: &Git, location: &RepositoryLocation, index: usize,
     if let Err(reason) = git.config_context().activate() {
         return Err(unsupported_error(OP, reason.reason().to_string()));
     }
-    if let Ok(repo) = git2::Repository::open(location.command_directory())
-        && HookSet::locate(git, &repo, OP)?.is_active("reference-transaction")
-    {
-        return Err(unsupported_error(
-            OP,
-            "the reference-transaction hook is active, and Git would announce this update to it",
-        ));
-    }
-    drop_line(common, git.format_for(location)?, index, id)
+    let folder = location.command_directory();
+    let repo = super::failpoint("stash:open")
+        .map_err(|e| e.to_string())
+        .and_then(|()| git2::Repository::open(folder).map_err(|e| e.message().to_string()))
+        .map_err(|e| {
+            git_error(format!("fatal: cannot open the repository {}: {e}; nothing was changed", folder.display()), 128)
+        })?;
+    let mut hooks = HookSet::locate(git, &repo, OP)?;
+    hooks.ensure_runnable(OP, &["reference-transaction"])?;
+    drop_line(common, git.format_for(location)?, index, id, &mut hooks, cancel)
 }
 
 /// The files of [`drop_entry`], after its checks.
-fn drop_line(common: &Path, ids: Format, index: usize, id: &str) -> Result<bool> {
+fn drop_line(common: &Path, ids: Format, index: usize, id: &str, hooks: &mut HookSet, cancel: &Cancel) -> Result<bool> {
     let reference = common.join("refs").join("stash");
     let log = common.join("logs").join("refs").join("stash");
     let mut ref_lock = Held::take(&reference, "refs/stash")?;
@@ -248,10 +240,16 @@ fn drop_line(common: &Path, ids: Format, index: usize, id: &str) -> Result<bool>
         // held until the file is gone, as in `delete_ref`: a `git gc` must not pack the reference meanwhile
         let _packed_lock = lock_packed(common, OP)?;
         refuse_packed(common, "stash:read-packed-again")?;
+        let old = ids.parse(id).map_err(|e| crate::native_write::fatal(&e))?;
+        let told = RefTransaction::deletion(old, "refs/stash").announce_deletion(hooks, cancel)?;
         super::failpoint("stash:remove-ref")
             .and_then(|()| std::fs::remove_file(&reference))
             .map_err(|e| git_error(format!("fatal: cannot delete refs/stash: {e}"), 128))?;
-        std::fs::remove_file(&log).map_err(|e| git_error(format!("fatal: cannot delete the stash list: {e}"), 128))?;
+        // the reference is gone, whatever becomes of its log
+        told.committed();
+        super::failpoint("stash:remove-log")
+            .and_then(|()| std::fs::remove_file(&log))
+            .map_err(|e| git_error(format!("fatal: cannot delete the stash list: {e}"), 128))?;
         return Ok(true);
     }
     log_lock.replace(&log, &kept)?;
@@ -318,12 +316,13 @@ mod tests {
             let all = [line(zero, made[0], 0), line(&first, made[1], 1), line(&made[1].to_string(), made[2], 2)];
             assert_eq!(std::fs::read_to_string(&log).unwrap(), all.concat());
 
-            assert!(!drop_line(folder.path(), ids, 1, &first).unwrap(), "another stash is there");
-            assert!(drop_line(folder.path(), ids, 1, &made[1].to_string()).unwrap());
+            let (none, go_on) = (&mut HookSet::none(), Cancel::new());
+            assert!(!drop_line(folder.path(), ids, 1, &first, none, &go_on).unwrap(), "another stash is there");
+            assert!(drop_line(folder.path(), ids, 1, &made[1].to_string(), none, &go_on).unwrap());
             let kept = [line(zero, made[0], 0), line(&first, made[2], 2)];
             assert_eq!(std::fs::read_to_string(&log).unwrap(), kept.concat());
             assert_eq!(std::fs::read_to_string(&reference).unwrap(), format!("{}\n", made[2]));
-            assert!(drop_line(folder.path(), ids, 1, &first).unwrap());
+            assert!(drop_line(folder.path(), ids, 1, &first, none, &go_on).unwrap());
             assert_eq!(std::fs::read_to_string(&log).unwrap(), line(zero, made[2], 2));
         }
     }

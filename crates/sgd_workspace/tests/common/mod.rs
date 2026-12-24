@@ -3,7 +3,7 @@
 //! `HistoryTestSupport.cs`.
 //!
 //! Each file in `tests/` is its own test binary; use this module with `mod common;`. Start every test with
-//! `Sandbox::new(..)` or `common::git()`, which set up the private Git configuration first.
+//! `Sandbox::new(..)`, `common::git()` or `common::command_git()`, which set up the private Git configuration first.
 //!
 //! The view models run in a `gpui::TestAppContext`: its background tasks run on the test thread when the test pumps
 //! (`pump`), and its timers fire only when the test clock advances, which `pump` does too.
@@ -38,7 +38,7 @@ struct Environment {
 /// user's configuration.
 ///
 /// This is the only place a test may change the process environment (docs/RUST.md, "Tests"). It runs once, before
-/// any test of the binary starts Git: every test enters through `git()`, `Sandbox::new` or `Harness::open`, which
+/// any test of the binary starts Git: every test enters through `git()`, `command_git()`, `Sandbox::new` or `Harness::open`, which
 /// wait for it.
 fn environment() -> &'static Environment {
     static ENVIRONMENT: OnceLock<Environment> = OnceLock::new();
@@ -69,6 +69,7 @@ fn environment() -> &'static Environment {
             std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
             std::env::set_var("GIT_TERMINAL_PROMPT", "0");
             std::env::set_var("GCM_INTERACTIVE", "never");
+            no_ssh::guard(&root);
         }
         let git = match std::env::var_os("SIMPLE_GIT_DESKTOP_TEST_GIT").filter(|v| !v.is_empty()) {
             Some(chosen) => PathBuf::from(chosen),
@@ -121,8 +122,16 @@ pub fn git_executable() -> PathBuf {
     environment().git.clone()
 }
 
-/// A Core instance for the test's Git.
+/// The app's engine: the built-in one (`Git::native`), which never starts a Git program. A test sets up and checks on
+/// disk with `run` and its relatives, which start the Git command line as the test's own tool.
 pub fn git() -> Git {
+    environment();
+    Git::native(Vec::<(String, String)>::new())
+}
+
+/// A Git that runs the Git program (`sgd_core`'s `command-git` feature), which no shipped build does: only for the
+/// tests that are about that route, such as the comparisons of the two.
+pub fn command_git() -> Git {
     let git = Git::with_executable(environment().git.clone());
     // Where this Git reads its configuration is known before the first read, so the in-process routes are allowed at
     // once on every system (C#: `ConfirmLocationsAsync`).
@@ -225,11 +234,17 @@ impl Sandbox {
 impl Drop for Sandbox {
     fn drop(&mut self) {
         try_delete(&self.root);
+        no_ssh::check();
     }
 }
 
 pub fn head(directory: &Path) -> String {
     run(directory, &["rev-parse", "HEAD"]).trim().to_string()
+}
+
+/// The test's Git, for what `run` cannot do (a server that goes on).
+pub fn command() -> Command {
+    Command::new(&environment().git)
 }
 
 /// Runs the test's Git in `directory` and returns its output; panics with Git's error when it fails.
@@ -246,9 +261,9 @@ pub fn run_input(directory: &Path, input: &str, args: &[&str]) -> String {
     run_process(directory, Some(input), &[], args)
 }
 
-fn run_process(directory: &Path, input: Option<&str>, variables: &[(&str, &str)], args: &[&str]) -> String {
+pub fn run_process(directory: &Path, input: Option<&str>, variables: &[(&str, &str)], args: &[&str]) -> String {
     use std::io::Write;
-    let mut command = Command::new(&environment().git);
+    let mut command = command();
     command.current_dir(directory).args(["-c", "core.quotepath=false"]).args(args).env("LC_ALL", "C");
     for (name, value) in variables {
         command.env(name, value);
@@ -279,6 +294,9 @@ fn run_process(directory: &Path, input: Option<&str>, variables: &[(&str, &str)]
     String::from_utf8(output.stdout).expect("git's output is UTF-8")
 }
 
+#[path = "../../../sgd_core/tests/common/no_ssh.rs"]
+pub mod no_ssh;
+
 #[path = "pump.rs"]
 mod pump_support;
 pub use pump_support::{drain, pump, try_delete};
@@ -306,7 +324,12 @@ impl Harness {
 
     /// Opens `checkout` and waits until it is open and the reads after it have settled.
     pub fn open_with(cx: &mut TestAppContext, checkout: &Path, watcher: Option<Arc<dyn FileWatcher>>) -> Harness {
-        Self::open_in(cx, checkout, watcher, Rc::new(Sandbox::new("settings")), |_| {})
+        Self::open_in(cx, git(), checkout, watcher, Rc::new(Sandbox::new("settings")), |_| {})
+    }
+
+    /// `open` over `command_git`, only for the tests that are about the command route.
+    pub fn open_with_command_git(cx: &mut TestAppContext, checkout: &Path) -> Harness {
+        Self::open_in(cx, command_git(), checkout, None, Rc::new(Sandbox::new("settings")), |_| {})
     }
 
     /// As `open`, with `configure` applied to the loaded settings first (C#: `ChangesHarness.OpenAsync`'s `configure`).
@@ -315,11 +338,10 @@ impl Harness {
         checkout: &Path,
         configure: impl FnOnce(&mut AppSettings),
     ) -> Harness {
-        Self::open_in(cx, checkout, None, Rc::new(Sandbox::new("settings")), configure)
+        Self::open_in(cx, git(), checkout, None, Rc::new(Sandbox::new("settings")), configure)
     }
 
-    /// As `open`, over the built-in Git engine: no Git program is ever started (`git.cli_attempts()` lists what the
-    /// engine could not do and refused). The harness's own checks read the checkout with the Git CLI as the oracle.
+    /// `open`, with the engine handed back: `git.cli_attempts()` lists what it could not do and refused.
     pub fn open_native(cx: &mut TestAppContext, checkout: &Path) -> (Harness, Git) {
         Self::open_native_configured(cx, checkout, |_| {})
     }
@@ -330,48 +352,34 @@ impl Harness {
         checkout: &Path,
         configure: impl FnOnce(&mut AppSettings),
     ) -> (Harness, Git) {
-        Self::open_native_in(cx, checkout, None, configure)
+        let git = git();
+        let folder = Rc::new(Sandbox::new("settings"));
+        (Self::open_in(cx, git.clone(), checkout, None, folder, configure), git)
     }
 
     /// `open_native` with the file watcher given.
     pub fn open_native_with(cx: &mut TestAppContext, checkout: &Path, watcher: Arc<dyn FileWatcher>) -> (Harness, Git) {
-        Self::open_native_in(cx, checkout, Some(watcher), |_| {})
-    }
-
-    fn open_native_in(
-        cx: &mut TestAppContext,
-        checkout: &Path,
-        watcher: Option<Arc<dyn FileWatcher>>,
-        configure: impl FnOnce(&mut AppSettings),
-    ) -> (Harness, Git) {
+        let git = git();
         let folder = Rc::new(Sandbox::new("settings"));
-        let git = Git::native(Vec::<(String, String)>::new());
-        let harness = Self::start(cx, git.clone(), Some(checkout), watcher, folder, configure);
-        let opened = pump(cx, |cx| {
-            harness.controller.read_with(cx, |c, _| !c.is_opening())
-                || harness.operations.read_with(cx, |o, _| o.has_error())
-        });
-        assert!(opened, "the checkout did not open");
-        assert!(harness.controller.read_with(cx, |c, _| c.has_session()), "the checkout did not open");
-        harness.when_idle(cx);
-        (harness, git)
+        (Self::open_in(cx, git.clone(), checkout, Some(watcher), folder, |_| {}), git)
     }
 
     /// A new shell over the settings folder of an earlier one: a restart (drafts and choices are read from it).
     pub fn restart(&self, cx: &mut TestAppContext, checkout: &Path) -> Harness {
         self.composer.read_with(cx, |composer, _| composer.drafts().flush());
         self.settings.read_with(cx, |settings, _| settings.flush());
-        Self::open_in(cx, checkout, None, self.settings_folder.clone(), |_| {})
+        Self::open_in(cx, git(), checkout, None, self.settings_folder.clone(), |_| {})
     }
 
     fn open_in(
         cx: &mut TestAppContext,
+        git: Git,
         checkout: &Path,
         watcher: Option<Arc<dyn FileWatcher>>,
         settings_folder: Rc<Sandbox>,
         configure: impl FnOnce(&mut AppSettings),
     ) -> Harness {
-        let harness = Self::start(cx, git(), Some(checkout), watcher, settings_folder, configure);
+        let harness = Self::start(cx, git, Some(checkout), watcher, settings_folder, configure);
         let opened = pump(cx, |cx| {
             harness.controller.read_with(cx, |c, _| !c.is_opening())
                 || harness.operations.read_with(cx, |o, _| o.has_error())

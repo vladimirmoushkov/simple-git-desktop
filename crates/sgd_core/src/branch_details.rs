@@ -8,8 +8,11 @@
 //! upstream details (`BranchDetails::default`).
 
 use crate::Git;
-use crate::cancel::Cancel;
+use crate::ancestry::Ancestry;
+use crate::cancel::{Cancel, Cancelled};
 use crate::model::RepositoryLocation;
+use crate::native_write::remote_rules::Upstreams;
+use crate::object_id::Format;
 use anyhow::Result;
 use git2::{BranchType, Repository};
 use std::collections::HashMap;
@@ -46,11 +49,20 @@ impl Git {
             return Err(crate::process::unsupported_error("read the branches", reason.reason().to_string()));
         }
         let Ok(repository) = Repository::open(&location.git_directory) else { return Ok(BranchDetails::default()) };
+        crate::ref_store::packed_order::check(repository.commondir())?;
         let mut details = BranchDetails::default();
         let Ok(branches) = repository.branches(None) else { return Ok(details) };
+        // (one for all: branches share most of their history)
+        let mut walk = Ancestry::open(&repository, cancel).ok();
+        let config = repository.config().and_then(|mut config| config.snapshot()).ok();
+        let ids = Format::of(&repository).ok();
+        let mut upstreams = config.as_ref().zip(ids).and_then(|(config, ids)| Upstreams::of_all(config, ids).ok());
         for branch in branches {
             cancel.check()?;
             let Ok((branch, kind)) = branch else { continue };
+            if !branch.get().name().is_ok_and(crate::ref_store::is_a_name) {
+                continue; // (the branch list has no such name either)
+            }
             let Ok(name) = branch.name() else { continue };
             let name = name.to_string();
             if kind == BranchType::Remote {
@@ -61,17 +73,21 @@ impl Git {
             }
             let Ok(reference_name) = branch.get().name() else { continue };
             // The configured upstream, even when its remote-tracking ref is gone (then there are no counts).
-            let Ok(upstream_ref) = repository.branch_upstream_name(reference_name) else { continue };
-            let Ok(upstream_ref) = upstream_ref.as_str() else { continue };
+            let Some(local) = reference_name.strip_prefix("refs/heads/") else { continue };
+            let Some(Ok(Some(upstream_ref))) = upstreams.as_mut().map(|upstreams| upstreams.of(local)) else {
+                continue;
+            };
+            let upstream_ref = upstream_ref.as_str();
             // (an upstream can be a local branch)
             let short = upstream_ref.strip_prefix("refs/remotes/").or_else(|| upstream_ref.strip_prefix("refs/heads/"));
             let upstream = short.unwrap_or(upstream_ref).to_string();
             let tip = branch.get().peel_to_commit().ok().map(|commit| commit.id());
             let upstream_tip = repository.find_reference(upstream_ref).ok().and_then(|r| r.peel_to_commit().ok());
             let (ahead, behind) = match (tip, upstream_tip) {
-                (Some(tip), Some(upstream_tip)) => match repository.graph_ahead_behind(tip, upstream_tip.id()) {
-                    Ok((ahead, behind)) => (Some(ahead as i64), Some(behind as i64)),
-                    Err(_) => (None, None),
+                (Some(tip), Some(upstream_tip)) => match walk.as_mut().map(|walk| walk.apart(tip, upstream_tip.id())) {
+                    Some(Ok((ahead, behind))) => (Some(ahead as i64), Some(behind as i64)),
+                    Some(Err(error)) if error.is::<Cancelled>() => return Err(error),
+                    _ => (None, None),
                 },
                 _ => (None, None),
             };

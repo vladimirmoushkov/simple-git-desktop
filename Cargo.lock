@@ -5254,6 +5254,7 @@ version = "1.0.0-rc.1.build.4"
 dependencies = [
  "anyhow",
  "base64",
+ "flate2",
  "git2",
  "hmac",
  "icu_normalizer",

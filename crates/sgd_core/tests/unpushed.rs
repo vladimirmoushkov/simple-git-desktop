@@ -146,3 +146,9 @@ fn the_missing_upstream_messages_are_recognised() {
     assert!(Git::is_missing_upstream("fatal: bad revision '@{upstream}..HEAD'"));
     assert!(!Git::is_missing_upstream("fatal: not a git repository"));
 }
+
+/// The same with SHA-256 names.
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
+}

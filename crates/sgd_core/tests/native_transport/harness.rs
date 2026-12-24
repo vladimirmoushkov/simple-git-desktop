@@ -9,7 +9,14 @@
 //! count holds what the engine started and nothing else. Tests are serialised with
 //! `serial()`, so a counted closure never overlaps the harness's own Git calls. On Linux the counter looks at the
 //! children of this process: the living ones, and the page faults the system adds up for those that ended
-//! (`count_launches`). Elsewhere it is not implemented, and the tests that need it fail instead of passing silently.
+//! (`count_launches`). On macOS the system tells through a `kqueue` of every `fork` and `posix_spawn` of this process
+//! (`NOTE_FORK`): nothing is sampled, so one that ends at once is seen too, but several count as one. A grandchild needs
+//! a child, so it cannot be missed. On other systems the counter is not implemented, and the tests that need it fail
+//! instead of passing silently. Everywhere `Git::cli_attempts_total` is checked beside it.
+//!
+//! An engine of these tests is made with `harness::git`: its saved sign-ins are an empty store, so that no test reads
+//! Windows Credential Manager, the macOS Keychain or a password store of the desktop. A test that wants a sign-in sets
+//! its own fake store.
 //!
 //! The SSH servers need paramiko. Without it they do not start, and a test that uses one fails with those words: it did
 //! not run, and does not count as passed (leave it out with `--skip ssh`).
@@ -21,6 +28,9 @@
 //! with `serial()`, and gated.
 #![allow(dead_code)]
 
+#[path = "../common/no_ssh.rs"]
+pub mod no_ssh;
+
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -30,9 +40,22 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 /// The environment variable that turns the transport tests on.
 pub const GATE: &str = "SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS";
 
-/// True when the owner or CI asked for the transport tests (they need Python 3, OpenSSH, openssl and Git).
+/// True when the owner or CI asked for the transport tests (they need Python 3, OpenSSH, openssl and Git). When not, the
+/// test is about to return without having tested anything, and this says so in a line that `tools/ci/test-parts.py`
+/// counts. It is written to the error stream itself: the test runner keeps what `println!` writes for failed tests only.
 pub fn enabled() -> bool {
-    std::env::var(GATE).is_ok_and(|v| v == "1")
+    let on = std::env::var(GATE).is_ok_and(|v| v == "1");
+    if !on {
+        use std::io::Write;
+        // the file's name is the program's, with cargo's hash after the last `-`
+        let file = std::env::current_exe().ok().and_then(|path| Some(path.file_stem()?.to_str()?.to_string()));
+        let program = file.as_deref().and_then(|name| name.rsplit_once('-')).map_or("?", |(name, _)| name);
+        let test = std::thread::current();
+        let line = format!("NOT RUN: {program}::{} (network tests are off)\n", test.name().unwrap_or("?"));
+        // one write, so that lines of tests that run side by side are not mixed
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }
+    on
 }
 
 pub const USER: &str = "alice";
@@ -267,6 +290,22 @@ pub fn backend(name: &str, extra: &[&str]) -> Server {
     start(&init.python, &script, &root, &args)
 }
 
+/// An SSH server like `ssh_ed25519` (its host key and accounts) with extra arguments (for example `--stall-at`), serving its
+/// own repositories under a folder of this run named `name`.
+pub fn ssh_backend(name: &str, extra: &[&str]) -> Server {
+    let init = init();
+    // (it stops here on a machine without paramiko)
+    let _ = init.servers.ssh_ed25519.port;
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("native_transport").join("ssh_server.py");
+    let root = init.root.join("backends").join(name);
+    remove_all(&root);
+    let (git, host_key) = (init.server_git.display().to_string(), init.root.join("host-ed25519").display().to_string());
+    let authorized = format!("{}.pub", init.servers.keys.ed25519.display());
+    let mut args = vec!["--git", &git, "--host-key", &host_key, "--authorized", &authorized];
+    args.extend_from_slice(extra);
+    start(&init.python, &script, &root, &args)
+}
+
 /// A new test CA and a server certificate signed by it, in a folder of this run: (certificate, key, the certificate in
 /// DER form).
 pub fn certificate(folder: &str) -> (PathBuf, PathBuf, PathBuf) {
@@ -323,6 +362,26 @@ pub fn serial() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The engine under test: the built-in one with these variables, and no saved sign-ins (never the system's store).
+pub fn git(variables: impl IntoIterator<Item = (String, String)>) -> sgd_core::Git {
+    let git = sgd_core::Git::native(variables);
+    git.set_credential_store(std::sync::Arc::new(NoStoredSignIns));
+    git
+}
+
+#[derive(Debug)]
+struct NoStoredSignIns;
+
+impl sgd_core::CredentialStore for NoStoredSignIns {
+    fn find(&self, _service: &str) -> Result<Option<sgd_core::StoredCredential>, String> {
+        Ok(None)
+    }
+
+    fn list(&self, _prefix: &str) -> Result<Vec<(String, sgd_core::StoredCredential)>, String> {
+        Ok(Vec::new())
+    }
+}
+
 /// The environment the engine under test gets: no Git for Windows installation to read a system file from (its places,
 /// `%ProgramFiles%` and `%LOCALAPPDATA%`, are an empty folder), like the oracle's `GIT_CONFIG_NOSYSTEM`.
 pub fn engine_variables() -> Vec<(String, String)> {
@@ -354,7 +413,7 @@ pub fn init() -> &'static Init {
             std::env::set_var("GIT_CONFIG_GLOBAL", home.join(".gitconfig"));
             // Nothing of the owner's SSH setup can be used by accident.
             std::env::remove_var("SSH_AUTH_SOCK");
-            std::env::remove_var("SSH_ASKPASS");
+            no_ssh::guard(&root);
         }
         // libssh2 (C) reads SSH_AUTH_SOCK from the C runtime's copy of the environment, which `set_var` does not change:
         // point it at a pipe that does not exist, so that no test reaches the owner's agent (the default pipe).
@@ -379,7 +438,7 @@ pub fn init() -> &'static Init {
             .expect("a Git executable is needed as the test oracle");
         let ssh_keygen =
             find_program(&["ssh-keygen.exe", "ssh-keygen"]).expect("ssh-keygen is needed to make test keys");
-        let ssh = find_program(&["ssh.exe", "ssh"]);
+        let ssh = no_ssh::real_ssh();
         let python = std::env::var("SGD_TEST_PYTHON")
             .unwrap_or_else(|_| if cfg!(windows) { "python".into() } else { "python3".into() });
 
@@ -487,7 +546,7 @@ pub fn init() -> &'static Init {
             assert_eq!(launched, after, "the launch counter counts what the harness's launcher starts");
         }
         // The same control: one that ended and was waited for, and one that still runs.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let version =
                 || Command::new(&git).arg("--version").stdout(Stdio::null()).spawn().expect("run git --version");
@@ -606,9 +665,17 @@ fn make_certificate(root: &Path, folder: &str) -> (PathBuf, PathBuf) {
         "subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n",
     )
     .unwrap();
+    fs::write(
+        dir.join("ca.cnf"),
+        "[req]\ndistinguished_name=name\nx509_extensions=ca\n[name]\n[ca]\nbasicConstraints=critical,CA:TRUE\n\
+         subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n",
+    )
+    .unwrap();
     run(
         &[
             os("req"),
+            os("-config"),
+            os("ca.cnf"),
             os("-x509"),
             os("-newkey"),
             os("rsa:2048"),
@@ -617,8 +684,6 @@ fn make_certificate(root: &Path, folder: &str) -> (PathBuf, PathBuf) {
             os("2"),
             os("-subj"),
             os("/CN=sgd-test-ca"),
-            os("-addext"),
-            os("basicConstraints=critical,CA:TRUE"),
             os("-keyout"),
             os("ca.key"),
             os("-out"),
@@ -875,6 +940,7 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         remove_all(&self.dir);
+        no_ssh::check();
     }
 }
 
@@ -978,9 +1044,92 @@ pub fn count_launches<T>(body: impl FnOnce() -> T) -> (T, u32) {
     (value, after.difference(&before).count() as u32 + u32::from(ended_after != ended_before))
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+/// Runs `body` and returns 1 when this process started a child meanwhile (`fork`, `vfork` or `posix_spawn`), and 0 when
+/// it started none. The system reports one event for however many starts there were.
+#[cfg(target_os = "macos")]
+pub fn count_launches<T>(body: impl FnOnce() -> T) -> (T, u32) {
+    let watch = forks::Watch::new();
+    let value = body();
+    (value, u32::from(watch.fired()))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn count_launches<T>(_body: impl FnOnce() -> T) -> (T, u32) {
-    panic!("the launch counter is implemented for Windows and Linux only so far")
+    panic!("the launch counter is implemented for Windows, Linux and macOS only")
+}
+
+/// `sys/event.h`: a queue that watches this process for `NOTE_FORK`.
+#[cfg(target_os = "macos")]
+mod forks {
+    use std::ffi::c_void;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    #[repr(C)]
+    struct Event {
+        ident: usize,
+        filter: i16,
+        flags: u16,
+        fflags: u32,
+        data: isize,
+        udata: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct Timespec {
+        seconds: isize,
+        nanoseconds: isize,
+    }
+
+    const EVFILT_PROC: i16 = -5;
+    const EV_ADD: u16 = 0x0001;
+    const EV_CLEAR: u16 = 0x0020;
+    const NOTE_FORK: u32 = 0x4000_0000;
+
+    unsafe extern "C" {
+        fn kqueue() -> i32;
+        fn kevent(
+            queue: i32,
+            changes: *const Event,
+            count: i32,
+            events: *mut Event,
+            space: i32,
+            timeout: *const Timespec,
+        ) -> i32;
+    }
+
+    pub struct Watch(OwnedFd);
+
+    impl Watch {
+        pub fn new() -> Watch {
+            // SAFETY: no arguments; the descriptor is owned from here.
+            let queue = unsafe { kqueue() };
+            assert!(queue >= 0, "kqueue: {}", std::io::Error::last_os_error());
+            // SAFETY: `queue` is an open descriptor nothing else owns.
+            let queue = unsafe { OwnedFd::from_raw_fd(queue) };
+            let watch = Event {
+                ident: std::process::id() as usize,
+                filter: EVFILT_PROC,
+                flags: EV_ADD | EV_CLEAR,
+                fflags: NOTE_FORK,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            // SAFETY: one change is read, no event is written.
+            let added = unsafe { kevent(queue.as_raw_fd(), &watch, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+            assert_eq!(added, 0, "watch this process: {}", std::io::Error::last_os_error());
+            Watch(queue)
+        }
+
+        /// Whether a child was started since `new`. Does not wait.
+        pub fn fired(&self) -> bool {
+            let mut event = Event { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() };
+            let now = Timespec { seconds: 0, nanoseconds: 0 };
+            // SAFETY: room for one event, which `event` is.
+            let got = unsafe { kevent(self.0.as_raw_fd(), std::ptr::null(), 0, &mut event, 1, &now) };
+            assert!(got >= 0, "read the queue: {}", std::io::Error::last_os_error());
+            got == 1 && event.fflags & NOTE_FORK != 0
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1068,4 +1217,23 @@ fn server_git_for(oracle: &Path) -> PathBuf {
         }
     }
     oracle.to_path_buf()
+}
+
+/// Runs this test program once more in repositories with SHA-256 names, on servers with such repositories; without the tests
+/// named in `skip`.
+pub fn again_with_sha256_names(skip: &[&str]) {
+    let mut program = std::process::Command::new(std::env::current_exe().unwrap());
+    program.env("GIT_DEFAULT_HASH", "sha256").args(["--skip", "with_sha256_names"]);
+    for name in skip {
+        program.args(["--skip", name]);
+    }
+    let output = program.output().unwrap();
+    let said = String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned();
+    assert!(output.status.success(), "{said}");
+    assert!(said.contains("test result: ok.") && !said.contains(" ok. 0 passed"), "nothing ran:\n{said}");
+}
+
+/// How many digits the ids of this program's new repositories have.
+pub fn id_digits() -> usize {
+    if std::env::var_os("GIT_DEFAULT_HASH").is_some_and(|name| name == "sha256") { 64 } else { 40 }
 }

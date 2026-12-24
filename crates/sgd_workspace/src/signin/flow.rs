@@ -24,7 +24,7 @@ use sgd_core::{Cancel, is_cancelled};
 
 use super::dialogs::{
     CertificateDialog, CredentialsDialog, HostKeyChangedDialog, PassphraseDialog, RedirectRefusedDialog,
-    UnknownHostDialog, WindowsAccountDialog,
+    SshQuestionDialog, UnknownHostDialog, WindowsAccountDialog,
 };
 use super::engine::SignInEngine;
 use super::request::{CredentialsPrompt, SignInAnswer, SignInRequest};
@@ -146,7 +146,9 @@ impl SignInFlow {
                         to_save = save.then(|| (prompt.url.clone(), username.clone()));
                     }
                     let (engine, applied_request) = (self.engine.clone(), request.clone());
-                    let applied = cx.background_executor().spawn(async move { engine.apply(&applied_request, answer) });
+                    let applied = cx
+                        .background_executor()
+                        .spawn(crate::threading::guarded(async move { engine.apply(&applied_request, answer) }));
                     if let Some(warning) = applied.await? {
                         self.warnings.borrow_mut().push(warning);
                     }
@@ -165,7 +167,7 @@ impl SignInFlow {
         let engine = self.engine.clone();
         let saved = cx
             .background_executor()
-            .spawn(async move { engine.save_accepted(&url, &username, operation_succeeded) })
+            .spawn(crate::threading::guarded(async move { engine.save_accepted(&url, &username, operation_succeeded) }))
             .await;
         match saved {
             Ok(None) => {}
@@ -254,6 +256,13 @@ impl SignInFlow {
                     return Asked::Dismissed;
                 }
                 Asked::Answer(SignInAnswer::Passphrase(dialog.update(cx, |dialog, _| dialog.take_secret())))
+            }
+            SignInRequest::SshQuestion(prompt) => {
+                let dialog = cx.new(|_| SshQuestionDialog::new(prompt.clone()));
+                if !show(&dialogs, &dialog, cx).await {
+                    return Asked::Dismissed;
+                }
+                Asked::Answer(SignInAnswer::SshAnswer(dialog.update(cx, |dialog, _| dialog.take_secret())))
             }
             SignInRequest::Credentials(prompt) => self.ask_credentials(prompt, cx).await,
             SignInRequest::WindowsAccount(prompt) => {

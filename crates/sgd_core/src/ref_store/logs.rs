@@ -1,6 +1,7 @@
 //! The files of the reflogs that a deleted or a renamed branch leaves or takes along.
 
 use super::refs;
+use crate::native_write::flush;
 use crate::process::git_error;
 use anyhow::Result;
 use git2::{Oid, Repository, Signature};
@@ -46,8 +47,10 @@ impl StagedLog {
             |e: std::io::Error| git_error(format!("fatal: cannot write the reflog: {e}; nothing was changed"), 128);
         super::failpoint("rename:stage-log").map_err(io)?;
         std::fs::create_dir_all(&folder).map_err(io)?;
-        std::fs::write(&path, text).map_err(io)?;
-        Ok(StagedLog { path, keep: false })
+        // (made first: it removes a file that is cut off)
+        let staged = StagedLog { path, keep: false };
+        crate::written::write(&staged.path, text).map_err(io)?;
+        Ok(staged)
     }
 
     /// Moves it to `final_path`, replacing what is there.
@@ -80,7 +83,27 @@ pub(crate) fn record_reset_to_head(
     setting: &Option<String>,
     committer: &Signature<'_>,
 ) {
-    let _ = std::fs::write(git_directory.join(super::Pseudo::OrigHead.name()), format!("{head_id}\n"));
+    record_orig_head(git_directory, head_id);
+    record_reset_line(git_directory, head_id, on_branch, setting, committer);
+}
+
+/// The first half of [`record_reset_to_head`]: ORIG_HEAD.
+pub(crate) fn record_orig_head(git_directory: &Path, head_id: Oid) {
+    let _ = crate::native_write::lock_file::write_whole(
+        &git_directory.join(super::Pseudo::OrigHead.name()),
+        format!("{head_id}\n").as_bytes(),
+        Some(flush::Own::PseudoReference),
+    );
+}
+
+/// The second half of [`record_reset_to_head`]: the line of HEAD's reflog.
+pub(crate) fn record_reset_line(
+    git_directory: &Path,
+    head_id: Oid,
+    on_branch: bool,
+    setting: &Option<String>,
+    committer: &Signature<'_>,
+) {
     let log = git_directory.join("logs").join("HEAD");
     if !on_branch || !(log.is_file() || logs_head(setting)) {
         return;

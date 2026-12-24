@@ -1,19 +1,22 @@
-//! Git's `refresh_index`: before a move of the working files, every index entry is compared with its file.
+//! The index refresh before a move of the working files: the index entries are compared with their files.
 //!
-//! `git switch`, a fast-forward, a merge and `git stash push` begin with it. An entry whose file is found clean, **by the
-//! attributes and settings of that moment**, counts as up to date from then on: the write of the index does not look at it
-//! again, and if only its stat data were old (a file that was touched or copied back) they are renewed. Without it, files
-//! nobody changed show as modified after a move that takes away the rule (`eol=crlf`, `ident`) they were written by.
+//! A switch, a fast-forward, a merge and a stash push begin with it. An entry whose file is found clean, **by the
+//! attributes and settings of that moment**, counts as up to date from then on: the write of the index does not compare
+//! it by content again, and if only its stat data were old (a file that was touched or copied back) they are renewed.
+//! Without this, files nobody changed show as modified after a move that takes away the rule (`eol=crlf`, `ident`) they
+//! were written by. `git switch`, `git pull` and `git stash push` leave them clean too (tests/native_refresh.rs:
+//! `a_switch_refreshes_the_index_as_git_does`, `a_pull_refreshes_the_index_as_git_does`,
+//! `a_stash_that_takes_a_rule_away_leaves_the_files_clean_as_git_does`).
 //!
-//! - An entry is looked at with one `lstat` (several threads, as Git's `preload_index`), and its file is read only when the
-//!   stat data differ and the size does not tell, or when the entry is racily clean.
-//! - Assume-unchanged and skip-worktree entries are taken as they are; an intent-to-add entry, a submodule and an
-//!   unmerged path are left as they are. `core.trustctime`, `core.checkstat`, `core.filemode` and `core.symlinks` are
-//!   Git's. `core.fsmonitor` is not asked: every file is looked at.
+//! - An entry is looked at with one `lstat` (several threads share them), and its file is read only when the stat data
+//!   differ and the size does not tell, or when the entry is racily clean.
+//! - Assume-unchanged, skip-worktree and intent-to-add entries, submodules and unmerged paths are left as they are.
+//!   `core.trustctime`, `core.checkstat`, `core.filemode` and `core.symlinks` are honoured. `core.fsmonitor` is not
+//!   asked: every file is looked at.
 //! - A file that cannot be proved clean is never made so: it is read between two looks that must agree to the
 //!   nanosecond, and a file young enough to be changed again within the second its entry names is looked at once more
-//!   when the index is written (Git does not do the last one). Where a filter or an encoding would have to run, the
-//!   entry keeps its old stat data, and a racily clean one gets size 0, which only makes later reads look at the file.
+//!   when the index is written. Where a filter or an encoding would have to run, the entry keeps its old stat data, and
+//!   a racily clean one gets size 0, which only makes later reads look at the file.
 
 use super::guards::IndexView;
 use super::index_txn::{IndexTxn, file_is_executable, stat_entry, stat_settings};
@@ -22,7 +25,7 @@ use super::staging::ConversionNames;
 use super::worktree_guard::content_id;
 use super::worktree_writer::{Stat, parallel_chunked, parallel_with, stat_of};
 use crate::Git;
-use crate::native_patch::convert::{Crlf, Plan};
+use crate::native_patch::convert::Plan;
 use crate::object_id::Format;
 use git2::{Error, IndexEntry, ObjectType, Oid, Repository};
 use std::collections::{HashMap, HashSet};
@@ -46,7 +49,8 @@ pub struct Refreshed {
     pub renewed: usize,
 }
 
-/// How stat data are compared (`match_stat_data`), and what the platform knows of a file.
+/// What deciding by stat data needs: the settings that say which of them count, and the time of the index that was
+/// read.
 struct Rules {
     trust_ctime: bool,
     check_stat: bool,
@@ -65,7 +69,8 @@ enum Look {
 }
 
 impl Rules {
-    /// `ie_match_stat` and the part of `ie_modified` that needs no content.
+    /// Whether the file is the entry's or not, as far as that can be said without reading it, or that it has to be
+    /// read.
     fn look(&self, entry: &IndexEntry, meta: &std::fs::Metadata) -> Look {
         let kind = if entry.mode & 0o170000 == LINK {
             meta.file_type().is_symlink() || (!self.symlinks && meta.is_file())
@@ -102,6 +107,23 @@ fn is_empty_blob(id: Oid) -> bool {
     Format::of_id(id).hash(ObjectType::Blob, b"").is_ok_and(|empty| empty == id)
 }
 
+fn rules_of(txn: &IndexTxn) -> Rules {
+    let (trust_ctime, check_stat) = stat_settings(&txn.repo);
+    Rules {
+        trust_ctime,
+        check_stat,
+        filemode: txn.settings.filemode,
+        symlinks: txn.settings.symlinks,
+        index_seconds: txn.index_seconds().unwrap_or(0),
+    }
+}
+
+/// Whether the stat data alone show that the file is the entry's. A racily clean one counts as not, so that staging
+/// reads it again instead of passing over an edit.
+pub(super) fn is_settled(txn: &IndexTxn, entry: &IndexEntry, meta: &std::fs::Metadata) -> bool {
+    matches!(rules_of(txn).look(entry, meta), Look::Clean)
+}
+
 /// Compares every entry of the transaction's index with its file, as Git does before it moves files. To be called under
 /// the index lock, before the first file is written and while the attribute files are still the old ones.
 ///
@@ -114,17 +136,20 @@ pub fn refresh_index<'p>(
     operation: &str,
     replaced: impl IntoIterator<Item = &'p str>,
 ) -> Result<Refreshed, Error> {
+    let replaced: HashSet<&[u8]> = replaced.into_iter().map(str::as_bytes).collect();
+    refresh_where(txn, git, operation, |path| !replaced.contains(path))
+}
+
+/// [`refresh_index`] for the entries `asked` names. The write of the index looks at the others itself.
+pub(super) fn refresh_where(
+    txn: &mut IndexTxn,
+    git: &Git,
+    operation: &str,
+    asked: impl Fn(&[u8]) -> bool,
+) -> Result<Refreshed, Error> {
     let mut done = Refreshed::default();
     let Some(workdir) = txn.repo.workdir().map(Path::to_path_buf) else { return Ok(done) };
-    let (trust_ctime, check_stat) = stat_settings(&txn.repo);
-    let rules = Rules {
-        trust_ctime,
-        check_stat,
-        filemode: txn.settings.filemode,
-        symlinks: txn.settings.symlinks,
-        index_seconds: txn.index_seconds().unwrap_or(0),
-    };
-    let replaced: HashSet<&[u8]> = replaced.into_iter().map(str::as_bytes).collect();
+    let rules = rules_of(txn);
     // the entries the write of the index has to look at itself
     let mut unsure: HashSet<Vec<u8>> = HashSet::new();
     let mut entries: Vec<IndexEntry> = Vec::new();
@@ -136,7 +161,7 @@ pub fn refresh_index<'p>(
         {
             continue;
         }
-        if replaced.contains(entry.path.as_slice()) || std::str::from_utf8(&entry.path).is_err() {
+        if !asked(&entry.path) || std::str::from_utf8(&entry.path).is_err() {
             unsure.insert(entry.path);
         } else {
             entries.push(entry);
@@ -183,7 +208,7 @@ pub fn refresh_index<'p>(
             Some(Look::Clean) => {}
             Some(Look::Read { stat, racy }) => {
                 let plan = if entry.mode & 0o170000 == LINK {
-                    Some(Plan { crlf: Crlf::Binary, ident: false })
+                    Some(Plan::UNTOUCHED)
                 } else {
                     let names = names.get_or_init(|| ConversionNames::new(git, &txn.repo, operation).ok());
                     names.as_ref().and_then(|names| {
@@ -239,7 +264,7 @@ pub fn refresh_index<'p>(
                         done.renewed += 1;
                     }
                 }
-                // its stat data are the file's and its content is not: `ce_smudge_racily_clean_entry`
+                // the stat data are the file's and the content is not: size 0, so that later reads look at the content
                 Some(false) if racy => renewed.push(smudged(entry)),
                 Some(false) | None => {
                     unsure.insert(entry.path);

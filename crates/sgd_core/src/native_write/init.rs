@@ -3,15 +3,17 @@
 //! libgit2 lays out the repository (HEAD, config with `core.*` probed for this file system, the object and ref
 //! folders, `description`, `info/exclude`) from its own built-in template unless a template folder is configured
 //! (`init.templateDir`, which libgit2 reads from the global configuration). Git's sample hooks are not created. A path
-//! that is already a repository is opened as it is (Git's "Reinitialized"). A failure removes only what this call
+//! that is already a repository is opened as it is (Git's "Reinitialized"). A new one has SHA-1 object names and its
+//! references in files: where the environment or a setting asks Git for others, none is made, by name. A failure removes only what this call
 //! created: the folder when it did not exist and is empty, `.git` when it did not exist before; nothing else is ever
 //! deleted.
 
 use crate::Git;
+use crate::config_value::{self, Choose};
 use crate::model::RepositoryLocation;
 use crate::process::{full_path, git_error, unsupported_error};
 use anyhow::Result;
-use git2::{Repository, RepositoryInitOptions};
+use git2::{Config, Repository, RepositoryInitOptions};
 use std::path::Path;
 
 /// Creates (or reopens) the repository at `directory` with `initial_branch` as its first branch.
@@ -47,6 +49,64 @@ fn missing_folders(path: &Path) -> Vec<std::path::PathBuf> {
     missing
 }
 
+/// What the repository is that [`check_formats`] is asked about.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Made {
+    /// It exists: only a variable that names no format stops Git.
+    Already,
+    New,
+    /// Its object format is the one of the source, whatever the settings say.
+    ByClone,
+}
+
+/// Refuses where Git would give a new repository another format than the ones made here: `GIT_DEFAULT_HASH` before
+/// `init.defaultObjectFormat`, `GIT_DEFAULT_REF_FORMAT` before `init.defaultRefFormat` before `feature.experimental`. Git
+/// stops at a variable that names no format and passes over such a setting. `op` is the operation in a refusal.
+pub(crate) fn check_formats(git: &Git, op: &str, made: Made) -> Result<()> {
+    let refuse = |what: &str| unsupported_error(op, format!("{what}; no repository was created"));
+    let formats = [
+        // id-lint: the names of a setting and its values
+        ("GIT_DEFAULT_HASH", "init.defaultObjectFormat", "hash algorithm", ["sha1", "sha256"], "SHA-256 object names"),
+        (
+            "GIT_DEFAULT_REF_FORMAT",
+            "init.defaultRefFormat",
+            "ref storage format",
+            ["files", "reftable"],
+            "the reftable format",
+        ),
+    ];
+    let config = Config::open_default().map_err(|e| super::fatal(&e))?;
+    for (variable, setting, kind, [usual, other], asked) in formats {
+        let is_references = usual == "files";
+        let counts = made == Made::New || (made == Made::ByClone && is_references);
+        if let Some(value) = git.variable_os(variable) {
+            if value != usual && value != other {
+                return Err(git_error(format!("fatal: unknown {kind} '{}'", value.to_string_lossy()), 128));
+            }
+            if value == other && counts {
+                return Err(refuse(&format!("{variable} asks for {asked}, which cannot be created yet")));
+            }
+            continue;
+        }
+        if made == Made::Already {
+            continue;
+        }
+        let value = config_value::text(&config, setting).unsupported(op)?.unwrap_or_default();
+        if value == other && counts {
+            return Err(refuse(&format!("{setting} asks for {asked}, which cannot be created yet")));
+        }
+        if is_references && value != usual {
+            // (Git does not turn the reftable off again at a later line that says no)
+            for entry in config_value::all(&config, "feature.experimental").unsupported(op)? {
+                if entry.flag().unsupported(op)? {
+                    return Err(refuse(&format!("feature.experimental asks for {asked}, which cannot be created yet")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `init`, with `after_create` run once the repository exists and before it is opened: a step that can fail, so the
 /// cleanup of everything the call made is exercised by a test (any error after the creation takes the same road).
 fn init_with(
@@ -66,6 +126,7 @@ fn init_with(
         return Err(git_error(format!("fatal: cannot mkdir {}: File exists", path.display()), 128));
     }
     let existing = path.join(".git").exists();
+    check_formats(git, "create a repository", if existing { Made::Already } else { Made::New })?;
     let made_folders = missing_folders(&path);
     let result = (|| -> Result<RepositoryLocation> {
         std::fs::create_dir_all(&path)

@@ -63,6 +63,15 @@ static int valid_entry_name(git_repository *repo, const char *filename)
 		GIT_FS_PATH_REJECT_TRAVERSAL | GIT_PATH_REJECT_DOT_GIT | GIT_FS_PATH_REJECT_SLASH);
 }
 
+/*
+ * Simple Git Desktop: whether a tree that is made here may have an entry of
+ * this name. See third_party/libgit2-sys/README.md, patch 59.
+ */
+int git_tree__is_entry_name(git_repository *repo, const char *filename)
+{
+	return valid_entry_name(repo, filename);
+}
+
 static int entry_sort_cmp(const void *a, const void *b)
 {
 	const git_tree_entry *e1 = (const git_tree_entry *)a;
@@ -606,6 +615,22 @@ static int append_entry(
 	return 0;
 }
 
+/* As Git (cache-tree.c, verify_cache): a tree cannot hold a file and a folder of one name */
+static int check_file_and_folder(
+	git_treebuilder *bld,
+	const char *dirname,
+	const char *name)
+{
+	const char *slash = *dirname ? "/" : "";
+
+	if (git_treebuilder_get(bld, name) == NULL)
+		return 0;
+
+	git_error_set(GIT_ERROR_INDEX, "You have both %s%s%s and %s%s%s/",
+		dirname, slash, name, dirname, slash, name);
+	return -1;
+}
+
 static int write_tree(
 	git_oid *oid,
 	git_repository *repo,
@@ -686,12 +711,14 @@ static int write_tree(
 				last_comp = subdir;
 			}
 
-			error = append_entry(bld, last_comp, &sub_oid, S_IFDIR, true);
+			if ((error = check_file_and_folder(bld, dirname, last_comp)) == 0)
+				error = append_entry(bld, last_comp, &sub_oid, S_IFDIR, true);
 			git__free(subdir);
 			if (error < 0)
 				goto on_error;
 		} else {
-			error = append_entry(bld, filename, &entry->id, entry->mode, true);
+			if ((error = check_file_and_folder(bld, dirname, filename)) == 0)
+				error = append_entry(bld, filename, &entry->id, entry->mode, true);
 			if (error < 0)
 				goto on_error;
 		}

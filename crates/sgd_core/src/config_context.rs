@@ -341,6 +341,13 @@ impl ConfigContext {
     /// Sets libgit2's process-wide search paths from this context, once. The same paths again are fine; other paths
     /// are refused. Call before the first libgit2 handle reads configuration.
     pub(crate) fn activate(&self) -> Result<(), Decline> {
+        // Whichever unit test came first would decide for all of them.
+        #[cfg(test)]
+        assert!(
+            std::env::var_os(crate::network_stage::IN_OWN_PROCESS).is_some(),
+            "a unit test must not claim libgit2's search paths, which all tests of this program share: \
+             use `network_stage::in_own_process`, or a program of its own below `tests`"
+        );
         if let Some(blocked) = &self.blocked {
             return Err(blocked.clone());
         }
@@ -464,13 +471,13 @@ fn include_directory(kind: &str, target: &Path, file_name: &str) -> std::io::Res
     let file = folder.join(file_name);
     if std::fs::read_to_string(&file).ok().as_deref() != Some(content.as_str()) {
         std::fs::create_dir_all(&folder)?;
-        std::fs::write(&file, content)?;
+        crate::written::write(&file, content)?;
     }
     Ok(folder)
 }
 
 /// `HOME`; on Windows then `HOMEDRIVE` + `HOMEPATH` (when that folder exists), then `USERPROFILE`, as Git for Windows.
-fn home_directory(variable: Variables<'_>) -> Option<PathBuf> {
+pub(crate) fn home_directory(variable: Variables<'_>) -> Option<PathBuf> {
     if let Some(home) = non_empty(variable("HOME")) {
         return Some(PathBuf::from(home));
     }

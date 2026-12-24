@@ -332,6 +332,65 @@ fn d9_a_junction_in_an_ignored_folder_name_is_not_listed() {
 
 /// D9: a file under an ignored folder is ignored whatever a later `!` pattern says about its name, even where the
 /// folder holds a tracked file.
+/// libgit2 does not name a staged new file with this mark, in its status or in a comparison of the index with a tree.
+#[test]
+fn a_staged_new_file_that_is_marked_assume_unchanged_is_listed() {
+    let sandbox = Sandbox::new("marked_new");
+    let repo = repo(&sandbox, &[("a.txt", "a\n"), ("d/b.txt", "b\n"), ("d/c.txt", "c\n")]);
+    run(&repo, &["update-index", "--assume-unchanged", "a.txt", "d/b.txt"]);
+    assert_same(&repo, "nothing is staged");
+    for path in ["new.txt", "d/new.txt", "e/new.txt", "d/e/new.txt"] {
+        sandbox.write(&repo, path, path);
+        run(&repo, &["add", path]);
+        run(&repo, &["update-index", "--assume-unchanged", path]);
+    }
+    let status = assert_same(&repo, "four new ones");
+    assert_eq!(status.changes.len(), 4, "{status:?}");
+    sandbox.write(&repo, "e/new.txt", "changed, and nobody looks\n");
+    run(&repo, &["mv", "d/b.txt", "moved.txt"]);
+    assert_same(&repo, "a marked file moved");
+    run(&repo, &["config", "status.renames", "false"]);
+    assert_same(&repo, "the same as two rows");
+    run(&repo, &["checkout", "-q", "--orphan", "empty"]);
+    assert_same(&repo, "no commit yet");
+}
+
+/// Git pairs a deleted file with an unmerged one that has the same content in the folder, and has no row for the deleted one
+/// then: a deletion nobody sees. To us it is deleted (a known difference).
+#[test]
+fn a_deleted_file_with_the_content_of_an_unmerged_one_keeps_its_row() {
+    let sandbox = Sandbox::new("deleted_beside_unmerged");
+    let repo = repo(&sandbox, &[("kept.txt", "the same words\n"), ("open.txt", "one\n"), ("other.txt", "two\n")]);
+    let id = blob(&repo, "theirs\n");
+    let gone = "0".repeat(id.len());
+    let stages = format!("0 {gone} 0\topen.txt\n100644 {id} 3\topen.txt\n");
+    common::run_input(&repo, &stages, &["update-index", "--index-info"]);
+    std::fs::remove_file(repo.join("kept.txt")).unwrap();
+    std::fs::remove_file(repo.join("other.txt")).unwrap();
+    assert_same(&repo, "no content is the same");
+    sandbox.write(&repo, "open.txt", "the same words\n");
+    let paths = |status: &RepositoryStatus| status.changes.iter().map(|change| change.path.clone()).collect::<Vec<_>>();
+    let git = common::git();
+    let theirs = git.status_command(&git.open(&repo).unwrap()).unwrap();
+    assert_eq!(paths(&theirs), ["other.txt", "open.txt"]);
+    let git = native();
+    let ours = git.status(&git.open(&repo).unwrap()).unwrap();
+    assert_eq!(paths(&ours), ["kept.txt", "other.txt", "open.txt"]);
+
+    // with something staged about it, Git has that half of the row
+    let kept = blob(&repo, "the same words\n");
+    run(&repo, &["update-index", "--cacheinfo", &format!("100755,{kept},kept.txt")]);
+    let kept = |status: &RepositoryStatus| {
+        let row = status.changes.iter().find(|change| change.path == "kept.txt").expect("a row");
+        (row.index_code, row.worktree_code)
+    };
+    let git = common::git();
+    assert_eq!(kept(&git.status_command(&git.open(&repo).unwrap()).unwrap()), ('M', '.'));
+    assert!(run(&repo, &["status", "--no-renames", "--porcelain"]).contains("MD kept.txt"));
+    let git = native();
+    assert_eq!(kept(&git.status(&git.open(&repo).unwrap()).unwrap()), ('M', 'D'));
+}
+
 #[test]
 fn d9_a_negated_pattern_does_not_unignore_the_files_of_an_ignored_folder() {
     let sandbox = Sandbox::new("g2_d9_negation");
@@ -692,4 +751,35 @@ fn run_file_allowed(directory: &Path, args: &[&str]) -> String {
     let mut full = vec!["-c", "protocol.file.allow=always"];
     full.extend_from_slice(args);
     run(directory, &full)
+}
+
+/// A checkout copied from a disk that does not tell capitals apart: the setting says so, this disk does. Git looks for each
+/// file under the name in the index and nowhere else.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_file_under_another_spelling_is_deleted_where_the_disk_tells_capitals_apart() {
+    let sandbox = Sandbox::new("other_spelling");
+    let files = [("One", "1\n"), ("Two", "2\n"), ("Lib/Three", "3\n"), ("Lib/Deep/Four", "4\n"), ("five", "5\n")];
+    let repo = repo(&sandbox, &files);
+    run(&repo, &["config", "core.ignorecase", "true"]);
+    assert_same(&repo, "nothing changed");
+    let rename = |from: &str, to: &str| std::fs::rename(repo.join(from), repo.join(to)).unwrap();
+    rename("One", "ONE");
+    let status = assert_same(&repo, "a renamed file");
+    assert_eq!(status.changes.iter().map(|change| change.path.as_str()).collect::<Vec<_>>(), ["One"]);
+    rename("Two", "TWO");
+    sandbox.write(&repo, "TWO", "changed\n");
+    rename("Lib", "LIB");
+    sandbox.write(&repo, "LIB/new", "new\n");
+    sandbox.write(&repo, "LIB/Deep/new", "new\n");
+    sandbox.write(&repo, "neu", "new\n");
+    assert_same(&repo, "a renamed folder too");
+    sandbox.write(&repo, "Lib/Three", "3\n");
+    assert_same(&repo, "both folders");
+    sandbox.write(&repo, "Two", "2\n");
+    sandbox.write(&repo, "FIVE", "another file\n");
+    assert_same(&repo, "both files");
+    std::fs::remove_file(repo.join("five")).unwrap();
+    run(&repo, &["add", "One"]);
+    assert_same(&repo, "one of them staged");
 }

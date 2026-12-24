@@ -4,7 +4,7 @@
 //! `MERGE_MSG`, `AUTO_MERGE`, the `sequencer/` folder) and the commits' bytes must be the same.
 
 use super::support::*;
-use sgd_core::native_write::{CommitRequest, commit as native_commit};
+use sgd_core::native_write::{CommitRequest, commit as native_commit, set_failpoint};
 use sgd_core::{Cancel, CherryPickOptions, CherryPickResult, Git, Identity};
 use std::path::Path;
 
@@ -322,6 +322,215 @@ fn no_commit_leaves_the_change_staged() {
     same("no_commit", &pair, &o, &n, false);
 }
 
+/// The answer is that of Git itself: whether it stopped, what it says, and what it leaves.
+fn as_git(what: &str, pair: &Pair, by_git: &Out, native: &Answer) {
+    let (completed, said) = match native {
+        // (what the app adds is on lines of its own at the end)
+        Ok(result) => {
+            let added = result.notices.iter().map(|notice| format!("\n{notice}")).collect::<String>();
+            (result.completed(), result.message.strip_suffix(&added).unwrap_or(&result.message).to_string())
+        }
+        Err(error) => (false, error.to_string()),
+    };
+    assert_eq!(completed, by_git.ok(), "{what}: {native:?}, Git: {}", by_git.text());
+    // (the app says in its own words that there is nothing to go on with)
+    if !completed && said != "No cherry-pick is in progress." {
+        let words = format!(
+            "{}
+{}",
+            by_git.stderr.trim_end(),
+            by_git.stdout.trim_end()
+        );
+        assert_eq!(said.trim(), words.trim(), "{what}");
+    }
+    assert_eq!(history_text(&pair.git), history_text(&pair.native), "{what}: the commits differ");
+    assert_same(what, pair);
+    assert_eq!(state_files(&pair.git), state_files(&pair.native), "{what}: the state files differ");
+}
+
+/// Without committing, each commit goes into the index and the files on top of what is staged, for one commit also what was
+/// staged before; a conflict stops it, with a sequence (several commits) or without any cherry-pick in progress (one). What
+/// Continue, Skip and Abort do then is Git's too: Continue wants the resolved files committed, and Skip and Abort take the
+/// commits before out again. They take everything out that is staged, which is why several commits are refused on top of
+/// staged changes.
+#[test]
+fn several_commits_without_committing_are_staged_one_after_the_other() {
+    // (`clean` first: "add c", "edit b"; "edit a" conflicts)
+    for (what, ids) in [
+        ("one", &["side~1"][..]),
+        ("clean", &["side~1", "side"]),
+        ("one that conflicts", &["side~2"]),
+        ("the first conflicts", &["side~2", "side~1", "side"]),
+        ("the middle conflicts", &["side~1", "side~2", "side"]),
+        ("the last conflicts", &["side~1", "side", "side~2"]),
+        ("one twice", &["side~1", "side~1", "side"]),
+    ] {
+        for origin in [false, true] {
+            for before in [
+                "nothing",
+                "staged elsewhere",
+                "staged in the same file",
+                "edited in the way",
+                "edited elsewhere",
+                "added with -N",
+                "signing is on",
+            ] {
+                // (every order of picks from a clean start; what is there before and `-x` with three of them)
+                let chosen = ["one that conflicts", "clean", "the middle conflicts"].contains(&what);
+                if (origin && before != "nothing") || ((origin || before != "nothing") && !chosen) {
+                    continue;
+                }
+                for then in ["continue", "commit and continue", "skip", "abort"] {
+                    let sb = Sandbox::new("t5dp_no_commit_many");
+                    let pair = history(&sb, true);
+                    pair.both(|d| match before {
+                        "nothing" => {}
+                        "staged elsewhere" => {
+                            write(d, "mine.txt", "mine\n");
+                            git_ok(d, &["add", "mine.txt"]);
+                        }
+                        "staged in the same file" => {
+                            replace_line(d, "a.txt", "line 7", "staged seven");
+                            git_ok(d, &["add", "a.txt"]);
+                        }
+                        "signing is on" => drop(git_ok(d, &["config", "commit.gpgSign", "true"])),
+                        "edited elsewhere" => {
+                            write(d, "mine.txt", "mine\n");
+                            git_ok(d, &["add", "mine.txt"]);
+                            git_dated_ok(d, T0 + 250, &["commit", "-q", "-m", "mine"]);
+                            write(d, "mine.txt", "mine, edited\n");
+                        }
+                        "added with -N" => {
+                            write(d, "later.txt", "later\n");
+                            git_ok(d, &["add", "-N", "later.txt"]);
+                        }
+                        _ => write(d, "b.txt", "an edit\n"),
+                    });
+                    let options = CherryPickOptions { record_origin: origin, no_commit: true, mainline: None };
+                    let case = format!("{what}, -x {origin}, {before}, {then}");
+                    // Git itself is asked, not the command route: that takes "no commit was made" for "nothing was done", and
+                    // quits the sequence of a stop
+                    let mut args = vec!["cherry-pick", "--no-commit"];
+                    args.extend(origin.then_some("-x"));
+                    args.extend(ids);
+                    let several = ids.len() > 1;
+                    let ids: Vec<String> =
+                        ids.iter().map(|name| git_ok(&pair.native, &["rev-parse", name]).trim().to_string()).collect();
+                    let n = native_dated(T0 + 300).cherry_pick(&pair.location(), &ids, &options, None, &Cancel::new());
+                    // (Git takes these, and Skip and Abort throw the staged changes away, or cannot finish over a file that was
+                    // added with -N)
+                    let refused = match before {
+                        "added with -N" => Some("later.txt was added with `git add -N`"),
+                        _ => before.starts_with("staged").then_some("there are staged changes"),
+                    };
+                    if let Some(why) = refused.filter(|_| several) {
+                        let error = n.expect_err(&case).to_string();
+                        assert!(error.contains(why), "{case}: {error}");
+                        assert_same(&case, &pair);
+                        assert_eq!(state_files(&pair.git), state_files(&pair.native), "{case}");
+                        continue;
+                    }
+                    let by_git = git_dated_try(&pair.git, T0 + 300, &args);
+                    as_git(&case, &pair, &by_git, &n);
+                    let stopped = !by_git.ok();
+                    if then == "commit and continue" && stopped {
+                        pair.both(|d| {
+                            resolve_one(d);
+                            git_ok(d, &["add", "-A"]);
+                            let by_hand =
+                                ["-c", "commit.gpgSign=false", "commit", "-q", "--allow-empty", "-m", "by hand"];
+                            git_dated_ok(d, T0 + 350, &by_hand);
+                        });
+                    }
+                    let case = format!("{case}: after it");
+                    if then == "abort" {
+                        let (o, n) = abort_both(&pair, T0 + 400);
+                        same(&case, &pair, &o.map(|()| ok_result()), &n.map(|()| ok_result()), true);
+                        if before == "edited elsewhere" {
+                            assert_eq!(read(&pair.git, "mine.txt"), "mine, edited\n", "{case}: Git keeps it");
+                        }
+                        continue;
+                    }
+                    let engine = native_dated(T0 + 400);
+                    let (step, n) = match then {
+                        "skip" => ("--skip", engine.skip_cherry_pick(&pair.location(), None, &Cancel::new())),
+                        _ => ("--continue", engine.continue_cherry_pick(&pair.location(), None, &Cancel::new())),
+                    };
+                    as_git(&case, &pair, &git_dated_try(&pair.git, T0 + 400, &["cherry-pick", step]), &n);
+                    if before == "edited elsewhere" && then == "skip" {
+                        assert_eq!(read(&pair.git, "mine.txt"), "mine, edited\n", "{case}: Git keeps it");
+                    }
+                    if what == "the middle conflicts" && then == "skip" && before == "nothing" {
+                        // the first commit's file is gone, the third commit's change is staged, and that is said
+                        assert_eq!(git_ok(&pair.git, &["diff", "--cached", "--name-only"]), "b.txt\n", "{case}");
+                        let notices = n.unwrap().notices;
+                        assert!(notices.iter().any(|notice| notice.contains("are gone too")), "{case}: {notices:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The question before Skip and Abort names what is staged and goes with them. What is staged after the question is not lost:
+/// both refuse then. Git loses it without a word.
+#[test]
+fn what_skip_and_abort_throw_away_is_named_and_what_is_staged_later_is_kept() {
+    for (no_commit, ids, before, after) in [
+        // (what the stopped commit staged itself is in that commit)
+        (false, &["side"][..], &[][..], &["mine.txt", "staged.txt"][..]),
+        (true, &["side~1", "side~2", "side"][..], &["c.txt"], &["c.txt", "mine.txt", "staged.txt"]),
+    ] {
+        for what in ["skip", "abort"] {
+            let sb = Sandbox::new("t5dp_lost");
+            let pair = if no_commit { history(&sb, true) } else { history_to_stop(&sb) };
+            pair.both(|d| {
+                write(d, "mine.txt", "mine\n");
+                git_ok(d, &["add", "mine.txt"]);
+                git_dated_ok(d, T0 + 250, &["commit", "-q", "-m", "mine"]);
+            });
+            let native = native_dated(T0 + 300);
+            let options = CherryPickOptions { record_origin: false, no_commit, mainline: None };
+            let by_git = git_dated_try(
+                &pair.git,
+                T0 + 300,
+                &[&["cherry-pick"][..], if no_commit { &["-n"][..] } else { &[] }, ids].concat(),
+            );
+            assert!(!by_git.ok(), "fixture: {}", by_git.text());
+            let ids: Vec<String> =
+                ids.iter().map(|name| git_ok(&pair.native, &["rev-parse", name]).trim().to_string()).collect();
+            let stopped = native.cherry_pick(&pair.location(), &ids, &options, None, &Cancel::new()).unwrap();
+            assert!(!stopped.completed(), "{stopped:?}");
+            let state = || native.read_cherry_pick_state(&pair.location()).unwrap().expect("a stopped pick");
+            let seen = state();
+            assert_eq!(native.staged_lost_with_pick(&pair.location(), &seen).unwrap(), before, "{what}");
+            pair.both(|d| {
+                write(d, "mine.txt", "mine, changed\n");
+                write(d, "staged.txt", "staged\n");
+                git_ok(d, &["add", "mine.txt", "staged.txt"]);
+            });
+            // the answer to the question from before
+            let there = snapshot(&pair.native);
+            let step = |seen: &sgd_core::CherryPickState| match what {
+                "skip" => native.skip_cherry_pick_as_seen(&pair.location(), seen, None, &Cancel::new()).map(|_| ()),
+                _ => native.abort_cherry_pick_as_seen(&pair.location(), seen, None, &Cancel::new()).map(|_| ()),
+            };
+            let error = step(&seen).unwrap_err().to_string();
+            assert!(error.contains("not where it was when it was shown"), "{error}");
+            native.staged_lost_with_pick(&pair.location(), &seen).unwrap_err();
+            assert_eq!(snapshot(&pair.native), there, "{what}");
+            // asked again, with the longer list
+            let seen = state();
+            assert_eq!(native.staged_lost_with_pick(&pair.location(), &seen).unwrap(), after, "{what}");
+            step(&seen).unwrap();
+            git_dated_try(&pair.git, T0 + 300, &["cherry-pick", &format!("--{what}")]);
+            assert_same(what, &pair);
+            assert_eq!(read(&pair.git, "mine.txt"), "mine\n", "Git takes the staged change away: {what}");
+            assert!(!pair.git.join("staged.txt").exists(), "Git takes the staged file away: {what}");
+        }
+    }
+}
+
 #[test]
 fn a_merge_commit_needs_its_mainline() {
     let sb = Sandbox::new("t5dp_mainline");
@@ -497,7 +706,7 @@ fn a_declined_pick_changes_nothing_and_says_what_to_do() {
         (&["odd"], options(false), "an author that cannot be read as windows-1252"),
         (&["side~1", "island"], options(true), "is the first commit of its history"),
         (&["side~1", "joined"], options(true), "is a merge commit"),
-        (&["side~1", "side"], uncommitted, "without committing"),
+        (&["side~1", "island"], uncommitted, "is the first commit of its history"),
         (&["island"], options(true), "is the first commit of its history"),
     ];
     for (names, options, why) in cases {
@@ -571,6 +780,16 @@ fn resolve_one(d: &Path) {
 /// `base` has `a.txt` and `x.txt`; `side` edits `a.txt`, deletes `x.txt` and edits `b.txt`; `main` edits `a.txt` too. A
 /// pick of `side` stops on the conflict in `a.txt`, with `x.txt` removed and `b.txt` changed cleanly.
 fn history_with_removal(sb: &Sandbox) -> Pair {
+    let pair = history_to_stop(sb);
+    let (o, n) = pick_both(&pair, &["side"], &options(true), T0 + 300);
+    assert!(matches!(&o, Ok(r) if !r.completed()), "git must stop: {o:?}");
+    same("stopped", &pair, &o, &n, false);
+    pair.both(|d| write(d, "a.txt", "half of my own resolution\n"));
+    pair
+}
+
+/// The branches of [`history_with_removal`], with nothing picked yet.
+fn history_to_stop(sb: &Sandbox) -> Pair {
     let pair = Pair::empty(sb);
     pair.both(|d| {
         let lines: String = (1..=8).map(|n| format!("line {n}\n")).collect();
@@ -589,10 +808,6 @@ fn history_with_removal(sb: &Sandbox) -> Pair {
         git_ok(d, &["add", "-A"]);
         git_dated_ok(d, T0 + 200, &["commit", "-q", "-m", "main work"]);
     });
-    let (o, n) = pick_both(&pair, &["side"], &options(true), T0 + 300);
-    assert!(matches!(&o, Ok(r) if !r.completed()), "git must stop: {o:?}");
-    same("stopped", &pair, &o, &n, false);
-    pair.both(|d| write(d, "a.txt", "half of my own resolution\n"));
     pair
 }
 
@@ -776,6 +991,56 @@ fn a_pick_refused_after_a_commit_is_a_stop_with_the_rest_to_do_like_the_command_
     let (o, n) = step_both(&pair, "continue", T0 + 400);
     assert!(matches!(&o, Ok(r) if r.stop == Some(sgd_core::CherryPickStop::Other)), "git stops: {o:?}");
     same("continue, refused at the next pick", &pair, &o, &n, false);
+}
+
+/// Skip after a refused pick asks `sequencer/abort-safety` whether something was committed since, and an abort does too. A
+/// file that is there and holds no id is no answer: Git stops, and so does the engine, instead of taking HEAD for moved.
+/// Without the file HEAD counts as moved, and of a longer text Git reads the first digits.
+#[test]
+fn what_abort_safety_holds_decides_a_skip_and_an_abort_like_git() {
+    const FOLDER: &str = "a folder";
+    for what in ["skip", "abort"] {
+        for case in ["missing", "", "zz\n", "0123456789abcdef\n", "longer", "one digit less", FOLDER] {
+            let label = format!("{what}, {case:?}");
+            let sb = Sandbox::new("t5dp_abort_safety");
+            let pair = history(&sb, false);
+            pair.both(|d| write(d, "c.txt", "my own c\n"));
+            let (o, n) = pick_both(&pair, &["side", "side~1"], &options(true), T0 + 300);
+            same("refused at the second pick", &pair, &o, &n, false);
+            pair.both(|d| {
+                let file = git_dir(d).join("sequencer/abort-safety");
+                let id = std::fs::read_to_string(&file).unwrap().trim().to_string();
+                assert_eq!(id.len(), crate::common::id_digits());
+                std::fs::remove_file(&file).unwrap();
+                match case {
+                    "missing" => {}
+                    FOLDER => std::fs::create_dir(&file).unwrap(),
+                    "longer" => std::fs::write(&file, format!("{id}{}\n", "0".repeat(24))).unwrap(),
+                    "one digit less" => std::fs::write(&file, format!("{}\n", &id[1..])).unwrap(),
+                    text => std::fs::write(&file, text).unwrap(),
+                }
+            });
+            let before = (snapshot(&pair.native), state_files(&pair.native));
+            let is_unreadable = !matches!(case, "missing" | "longer");
+            let (o, n) = match what {
+                "skip" => step_both(&pair, "skip", T0 + 400),
+                _ => {
+                    let (o, n) = abort_both(&pair, T0 + 400);
+                    (o.map(|()| ok_result()), n.map(|()| ok_result()))
+                }
+            };
+            if is_unreadable {
+                assert!(o.is_err(), "{label}: {o:?}");
+                let said = n.expect_err(&label).to_string();
+                assert!(said.contains("sequencer/abort-safety"), "{label}: {said}");
+                assert_eq!((snapshot(&pair.native), state_files(&pair.native)), before, "{label}: something changed");
+                assert_same(&label, &pair);
+            } else {
+                assert_eq!(o.is_ok(), what == "abort" || case == "longer", "{label}: {o:?}");
+                same(&label, &pair, &o, &n, false);
+            }
+        }
+    }
 }
 
 #[test]
@@ -1682,9 +1947,7 @@ fn an_option_that_is_not_done_here_stops_continue_and_skip_by_name() {
         ("--cleanup=verbatim", "--cleanup=verbatim"),
         ("--rerere-autoupdate", "--rerere-autoupdate"),
         ("--no-rerere-autoupdate", "--no-rerere-autoupdate"),
-        // (written into the file: Git would ask for a key, and commits nothing with `-n`)
-        ("gpg-sign = ABCD", "--gpg-sign"),
-        ("no-commit = true", "--no-commit"),
+        // (`gpg-sign` is followed: native_signing.rs)
         ("colour = red", "sequencer/opts"),
         ("signoff", "sequencer/opts"),
         ("signoff = perhaps", "sequencer/opts"),
@@ -1716,6 +1979,23 @@ fn an_option_that_is_not_done_here_stops_continue_and_skip_by_name() {
         let (o, n) = abort_both(&pair, T0 + 500);
         assert!(o.is_ok(), "{arg}: {o:?}");
         same(arg, &pair, &o.map(|()| ok_result()), &n.map(|()| ok_result()), false);
+    }
+}
+
+/// `no-commit` in the options of a pick that stopped with a commit in hand (Git writes one or the other): the resolved one
+/// is committed or skipped, the others are staged.
+#[test]
+fn no_commit_written_into_a_stopped_pick_is_followed_for_the_rest() {
+    for what in ["continue", "skip"] {
+        let sb = Sandbox::new("t5dp_opts_no_commit");
+        let pair = history(&sb, true);
+        started_by_git(&pair, &["side~2", "side~1", "side"]);
+        pair.both(|d| {
+            std::fs::write(git_dir(d).join("sequencer/opts"), "[options]\n\tno-commit = true\n").unwrap();
+        });
+        resolve(&pair);
+        let (o, n) = step_both(&pair, what, T0 + 400);
+        same(what, &pair, &o, &n, true);
     }
 }
 
@@ -1842,4 +2122,121 @@ fn a_lock_met_after_the_files_are_written_is_not_called_nothing_changed() {
         }
     }
     assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Without committing, a message that can't be written comes after the changes are staged. The person is told what is staged
+/// and what to do: of several commits the list is there, as Git leaves it, for Abort and for the rest; one commit went on
+/// top of what was staged before, so to discard it is not the advice.
+#[test]
+fn a_staged_pick_whose_message_cannot_be_written_says_what_is_there() {
+    // (what is picked, whether something is staged before, what follows)
+    for (ids, before, then) in [
+        (&["side~1"][..], true, ""),
+        (&["side~2"][..], true, ""),
+        (&["side~1", "side"][..], false, "abort"),
+        (&["side~1", "side"][..], false, "commit and continue"),
+        (&["side~2", "side"][..], false, "abort"),
+        (&["side~1", "side"][..], false, "no list"),
+    ] {
+        let case = format!("{ids:?} {then}");
+        let sb = Sandbox::new("t5dp_no_message");
+        let pair = history(&sb, true);
+        pair.both(|d| {
+            if before {
+                write(d, "mine.txt", "mine\n");
+                git_ok(d, &["add", "mine.txt"]);
+            }
+            // a folder in the place of the file
+            write(&git_dir(d), "MERGE_MSG/x", "x");
+        });
+        let args = [&["cherry-pick", "--no-commit"][..], ids].concat();
+        let by_git = git_dated_try(&pair.git, T0 + 300, &args);
+        assert!(!by_git.ok() && by_git.text().contains("MERGE_MSG"), "{case}: {}", by_git.text());
+        let commits: Vec<String> =
+            ids.iter().map(|name| git_ok(&pair.native, &["rev-parse", name]).trim().to_string()).collect();
+        let engine = native_dated(T0 + 300);
+        let how = CherryPickOptions { record_origin: false, no_commit: true, mainline: None };
+        if then == "no list" {
+            set_failpoint(Some(Box::new(|step| (step == "pick:sequencer-todo").then_some(false))));
+        }
+        let error = engine.cherry_pick(&pair.location(), &commits, &how, None, &Cancel::new());
+        set_failpoint(None);
+        let error = error.expect_err(&case).to_string();
+        assert!(
+            error.contains("in the files and staged") && error.contains("cannot write ") && error.contains("MERGE_MSG"),
+            "{case}: {error}"
+        );
+        assert!(!error.contains("othing was changed"), "{case}: {error}");
+        assert_same(&case, &pair);
+        let list = |d: &Path| std::fs::read_to_string(git_dir(d).join("sequencer/todo")).ok();
+        if then == "no list" {
+            assert!(
+                error.contains("do not show as a cherry-pick") && error.contains("then pick the rest (1)"),
+                "{error}"
+            );
+            assert!(!git_dir(&pair.native).join("sequencer").exists());
+            continue;
+        }
+        assert_eq!(list(&pair.native), list(&pair.git), "{case}: the list is Git's");
+        if ids.len() == 1 {
+            assert!(error.contains("would take the earlier staged changes too"), "{case}: {error}");
+            assert_eq!(read(&pair.native, "mine.txt"), "mine\n");
+            continue;
+        }
+        assert!(error.contains("Abort goes back to where the picking began"), "{case}: {error}");
+        pair.both(|d| std::fs::remove_dir_all(git_dir(d).join("MERGE_MSG")).unwrap());
+        if then == "abort" {
+            let (o, n) = abort_both(&pair, T0 + 400);
+            same(&case, &pair, &o.map(|()| ok_result()), &n.map(|()| ok_result()), true);
+            assert_eq!(git_ok(&pair.native, &["status", "--porcelain"]), "", "{case}");
+        } else {
+            pair.both(|d| drop(git_dated_ok(d, T0 + 350, &["commit", "-q", "-m", "by hand"])));
+            let n = engine.continue_cherry_pick(&pair.location(), None, &Cancel::new());
+            git_dated_ok(&pair.git, T0 + 300, &["cherry-pick", "--continue"]);
+            assert!(n.unwrap().completed(), "{case}");
+            assert_same(&case, &pair);
+            assert_eq!(git_ok(&pair.native, &["diff", "--cached", "--name-only"]), "b.txt\n", "{case}");
+        }
+    }
+}
+
+/// The list of a stopped sequence never stands without its options: Continue would commit what was only to be staged.
+#[test]
+fn a_list_of_picks_is_never_there_without_its_options() {
+    for step in ["pick:sequencer-opts", "pick:sequencer-head", "pick:sequencer-todo", "pick:sequencer-abort-safety"] {
+        let sb = Sandbox::new("t5dp_list_killed");
+        let pair = history(&sb, true);
+        let commits: Vec<String> = ["side~2", "side"]
+            .iter()
+            .map(|name| git_ok(&pair.native, &["rev-parse", name]).trim().to_string())
+            .collect();
+        let how = CherryPickOptions { record_origin: false, no_commit: true, mainline: None };
+        set_failpoint(Some(Box::new(move |name| (name == step).then_some(true))));
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(native_dated(T0 + 300).cherry_pick(&pair.location(), &commits, &how, None, &Cancel::new()));
+        }));
+        set_failpoint(None);
+        assert!(died.is_err(), "{step}: the step is not there any more");
+        let folder = git_dir(&pair.native).join("sequencer");
+        let options = std::fs::read_to_string(folder.join("opts")).unwrap_or_default();
+        assert!(!folder.join("todo").exists() || options.contains("no-commit = true"), "{step}: {options:?}");
+    }
+}
+
+/// What a hook adds to a picked commit's message is tidied as Git tidies it: a vertical tab or a form feed is no white
+/// space.
+#[test]
+fn a_hooks_vertical_tab_and_form_feed_stay_in_a_picked_message() {
+    let sb = Sandbox::new("t5dp_vertical_tab");
+    let pair = history(&sb, false);
+    pair.both(|d| {
+        let folder = git_dir(d).join("hooks");
+        std::fs::create_dir_all(&folder).unwrap();
+        let body = "#!/bin/sh\nprintf '\\n\\n\\n\\013\\nadded\\014\\n\\n\\014 \\t\\n\\n' >> \"$1\"\n";
+        crate::common::write_hook(folder.join("prepare-commit-msg"), body).unwrap();
+    });
+    let (o, n) = pick_both(&pair, &["side"], &options(true), T0 + 300);
+    assert!(o.is_ok(), "{o:?}");
+    assert!(history_text(&pair.git).contains('\u{b}'), "Git keeps it");
+    same("a pick whose hook adds a vertical tab", &pair, &o, &n, true);
 }

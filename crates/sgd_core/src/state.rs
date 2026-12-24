@@ -213,6 +213,7 @@ impl Git {
         let _held = Held { state, key, gate, holder: holder.is_some() };
         self.check_write_again(location, write)?;
         self.release_readers(location);
+        let _flushes = crate::native_write::flush::enter();
         action()
     }
 

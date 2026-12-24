@@ -238,7 +238,7 @@ Not ported:
 
 ## AuthenticationSimulationTests (Workspace tests, `AuthenticationSimulationTests.cs`)
 
-Not ported any more: they drove a command Git with a fake `ssh` or `plink` and a `GIT_SSH_COMMAND`. The built-in engine runs no SSH client program; its modes are tested in `settings/authentication_tests.rs`, the sign-in flow in `signin/tests.rs`.
+Not ported any more: they drove a command Git with a fake `ssh` or `plink` and a `GIT_SSH_COMMAND`. The built-in engine starts an SSH client program only where the settings need one, which `sgd_core/tests/native_ssh_program.rs` tests beside Git; its modes are tested in `settings/authentication_tests.rs`, the sign-in flow in `signin/tests.rs`.
 
 ## AuthenticationTests (Workspace tests, `AuthenticationTests.cs`)
 

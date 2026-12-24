@@ -14,10 +14,10 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use gpui::{App, AppContext as _, Context, Entity, SharedString, Subscription, Task, WeakEntity};
-use sgd_core::{Cancel, Git, Progress, RepositoryLocation, SubmoduleEntry, WriteKind};
+use sgd_core::{Cancel, Git, LostWithSubmodule, Progress, RepositoryLocation, SubmoduleEntry, WriteKind};
 
 use super::submodule_dialogs::AddSubmoduleDialog;
 use super::submodules_workflow::short;
@@ -638,7 +638,7 @@ impl SubmoduleActions {
             format!("Syncing the URL of {name}…"),
             format!("Syncing the URL of {name}"),
             false,
-            move |git, location, _, _| git.sync_submodule_url(location, &path),
+            move |git, location, _, _| git.sync_submodule_url(location, &path).map(|()| Vec::new()),
             format!("{name}'s URL now matches .gitmodules"),
             cx,
         )
@@ -731,13 +731,16 @@ impl SubmoduleActions {
         let agreed = Rc::new(Cell::new(0));
         dialog.update(cx, |dialog, cx| {
             let (git, location, path) = (session.git.clone(), session.location.clone(), entry.path.clone());
-            let told = agreed.clone();
+            let (told, inside) = (agreed.clone(), entry.path.clone());
             let _handled = dialog.load_behind(
                 "Counting what changed inside…",
-                move |_| async move { git.count_lost_with_submodule(&location, &path) },
+                move |_| async move { git.lost_with_submodule(&location, &path) },
                 move |dialog, lost, cx| {
-                    told.set(lost);
-                    dialog.message = removal_message(&lost_files(lost), ignored).into();
+                    told.set(lost.count());
+                    if !lost.large.is_empty() {
+                        dialog.target = Some(SharedString::from(large_files(&inside, &lost.large)));
+                    }
+                    dialog.message = removal_message(&lost_files(&lost), ignored).into();
                     dialog.waiting = false;
                     cx.notify();
                 },
@@ -757,8 +760,7 @@ impl SubmoduleActions {
             if !(completion.await && this.update(cx, |this, cx| this.can_still_write(&session, cx)).unwrap_or(false)) {
                 return false;
             }
-            let notes = Arc::new(Mutex::new(Vec::new()));
-            let (left, agreed) = (notes.clone(), agreed.get());
+            let agreed = agreed.get();
             let Ok(write) = this.update(cx, |this, cx| {
                 let (work_path, notice) = (path.clone(), format!("Removed {path} · commit to record it"));
                 this.write(
@@ -766,23 +768,14 @@ impl SubmoduleActions {
                     format!("Removing {path}…"),
                     format!("Removing {path}"),
                     false,
-                    move |git, _, _, _| {
-                        *left.lock().unwrap() = git.remove_submodule(&location, &work_path, agreed)?;
-                        Ok(())
-                    },
+                    move |git, _, _, _| git.remove_submodule(&location, &work_path, agreed),
                     notice,
                     cx,
                 )
             }) else {
                 return false;
             };
-            let removed = write.await;
-            let notes = std::mem::take(&mut *notes.lock().unwrap());
-            if removed && !notes.is_empty() {
-                let notice = format!("Removed {path} · commit to record it. {}", notes.join(" "));
-                this.update(cx, |this, cx| this.show_notice(notice, cx)).ok();
-            }
-            removed
+            write.await
         })
     }
 
@@ -815,7 +808,8 @@ impl SubmoduleActions {
 
     /// One exclusive write with Git's progress in the status row and, for a transfer (`may_prompt`), Cancel while data
     /// moves (Core says when the write must finish); then a background refresh (after a failure too: a stopped update
-    /// may have moved some submodules). A local write (Sync URL, Remove) has nothing to cancel once it runs.
+    /// may have moved some submodules). A local write (Sync URL, Remove) has nothing to cancel once it runs. What `work`
+    /// answers is said after `notice`: the write is done, and the person should know it.
     #[allow(clippy::too_many_arguments)]
     fn write(
         &mut self,
@@ -823,7 +817,7 @@ impl SubmoduleActions {
         text: String,
         subject: String,
         may_prompt: bool,
-        work: impl FnOnce(&Git, &RepositoryLocation, Option<&dyn Fn(Progress)>, &Cancel) -> anyhow::Result<()>
+        work: impl FnOnce(&Git, &RepositoryLocation, Option<&dyn Fn(Progress)>, &Cancel) -> anyhow::Result<Vec<String>>
         + Send
         + 'static,
         notice: String,
@@ -837,7 +831,7 @@ impl SubmoduleActions {
             &self.operations,
             text,
             options,
-            Some(SharedString::from(notice)),
+            Some(SharedString::from(notice.clone())),
             cx,
             move |handle| {
                 if !may_prompt {
@@ -851,8 +845,12 @@ impl SubmoduleActions {
             },
         );
         cx.spawn(async move |this, cx| {
-            let ok = run.await.is_some();
+            let notes = run.await;
+            let ok = notes.is_some();
             this.update(cx, |this, cx| {
+                if let Some(notes) = notes.filter(|notes| !notes.is_empty()) {
+                    this.show_notice(format!("{notice}. {}", notes.join(" ")), cx);
+                }
                 if this.same_checkout(&session, cx) {
                     this.handles.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx));
                 }
@@ -873,13 +871,31 @@ fn removal_message(lost: &str, ignored: bool) -> String {
     )
 }
 
-fn lost_files(lost: usize) -> String {
-    match lost {
+fn lost_files(lost: &LostWithSubmodule) -> String {
+    let changed = match lost.changed {
         0 => String::new(),
         1 => "Its 1 changed file inside is discarded.".to_string(),
-        _ => format!("Its {} changed files inside are discarded.", group(lost)),
-    }
+        many => format!("Its {} changed files inside are discarded.", group(many)),
+    };
+    let large = match lost.large.len() {
+        0 => return changed,
+        1 => "The content of the Git LFS file below is only in this folder and is lost.".to_string(),
+        many => format!("The content of the {} Git LFS files below is only in this folder and is lost.", group(many)),
+    };
+    if changed.is_empty() { large } else { format!("{changed} {large}") }
 }
+
+/// The LFS files whose content goes, for the question's box: one a line, with the submodule's folder.
+fn large_files(submodule: &str, files: &[String]) -> String {
+    let mut lines: Vec<String> = files.iter().take(NAMED_LARGE).map(|file| format!("{submodule}/{file}")).collect();
+    if files.len() > NAMED_LARGE {
+        lines.push(format!("and {} more", group(files.len() - NAMED_LARGE)));
+    }
+    lines.join("\n")
+}
+
+/// How many of the LFS files the question names, as many as Skip does.
+const NAMED_LARGE: usize = 5;
 
 /// The checkout is at the commit the superproject records (an unknown HEAD is not).
 fn at_recorded(entry: &SubmoduleEntry) -> bool {
@@ -1104,5 +1120,28 @@ impl Handles {
     /// A detached checkout away from the recorded commit whose commits on no branch were not counted yet.
     fn unknown_risk(&self, entry: &SubmoduleEntry, cx: &App) -> bool {
         entry.branch.is_none() && entry.head.is_some() && !at_recorded(entry) && self.unreferenced(entry, cx).is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_question_names_the_large_files_that_are_nowhere_else() {
+        let said = |changed: usize, large: &[&str]| {
+            lost_files(&LostWithSubmodule { changed, large: large.iter().map(|path| path.to_string()).collect() })
+        };
+        assert_eq!(said(0, &[]), "");
+        assert_eq!(said(2, &[]), "Its 2 changed files inside are discarded.");
+        assert_eq!(said(0, &["a.bin"]), "The content of the Git LFS file below is only in this folder and is lost.");
+        assert_eq!(
+            said(1, &["a", "b", "c", "d"]),
+            "Its 1 changed file inside is discarded. The content of the 4 Git LFS files below is only in this folder \
+             and is lost."
+        );
+        let files: Vec<String> = (1..=7).map(|number| format!("{number}.bin")).collect();
+        assert_eq!(large_files("lib", &files[..2]), "lib/1.bin\nlib/2.bin");
+        assert_eq!(large_files("lib", &files), "lib/1.bin\nlib/2.bin\nlib/3.bin\nlib/4.bin\nlib/5.bin\nand 2 more");
     }
 }

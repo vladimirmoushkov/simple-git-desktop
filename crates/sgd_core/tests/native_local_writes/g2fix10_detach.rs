@@ -9,7 +9,7 @@ fn who() -> Ident {
 }
 
 fn oid(text: &str) -> git2::Oid {
-    git2::Oid::from_str(text.trim()).unwrap()
+    crate::common::oid(text.trim())
 }
 
 fn head_log(admin: &std::path::Path) -> Vec<String> {

@@ -8,6 +8,7 @@ use crate::index::IndexFile;
 use crate::index::index_stamp;
 use crate::model::*;
 use crate::native::*;
+use crate::native_diff_drivers::{ContentRule, DiffDrivers};
 use crate::object_id::{Format, zero_beside};
 use crate::patchformat as format;
 use crate::process::{Decline, full_path};
@@ -68,9 +69,7 @@ impl<T> OrStop<T> for Option<T> {
 /// What the system said about a file it would not read. A sharing or lock violation is another program holding it
 /// (`Busy`, a retry can pass); anything else (permission denied, a damaged disk) is what it is.
 fn io_stop(path: &Path, error: &std::io::Error) -> Stop {
-    let held = matches!(error.raw_os_error(), Some(32) | Some(33)) && cfg!(windows)
-        || matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::ResourceBusy);
-    if held {
+    if held_by_another(error) {
         let name =
             path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
         Stop::Busy(format!("{name} is in use by another program ({error})"))
@@ -79,11 +78,17 @@ fn io_stop(path: &Path, error: &std::io::Error) -> Stop {
     }
 }
 
+/// Whether another program holds the file, so that a retry can pass.
+pub(crate) fn held_by_another(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(32) | Some(33)) && cfg!(windows)
+        || matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::ResourceBusy)
+}
+
 /// How long a read waits for a file another program holds, between its tries. A real-time antivirus scan or an editor's
 /// save holds a just-written file for a moment: measured on this machine (Windows Defender on, 400 files written and
 /// opened at once), the longest hold was 113 ms and the 99th percentile 79 ms on a busy machine. The pauses grow, so
 /// a short hold costs a short wait and a file that stays held answers `Busy` after one second in all.
-const BUSY_PAUSES_MS: [u64; 5] = [40, 80, 160, 320, 400];
+pub(crate) const BUSY_PAUSES_MS: [u64; 5] = [40, 80, 160, 320, 400];
 
 /// `route`, again after a growing pause while it answers `Busy` (at most five more times, one second in all).
 pub(crate) fn with_retries<T>(mut route: impl FnMut() -> Route<T>) -> Route<T> {
@@ -119,20 +124,20 @@ fn plain_config_problem(config: &git2::Config) -> Option<&'static str> {
 }
 
 /// `core.abbrev`: the shortest abbreviation Git prints (the object ids are still lengthened until they are unique).
-/// Ok(None): automatic. Err: a value Git would reject.
-fn abbrev_setting(config: &git2::Config, ids: Format) -> Route<Option<usize>> {
+/// Ok(None): automatic. Err: a value Git would reject. An empty value and `no`, `false`, `off` are the whole id, and so is
+/// a number beyond its length.
+pub(crate) fn abbrev_setting(config: &git2::Config, ids: Format) -> Route<Option<usize>> {
     let Ok(entry) = config.get_entry("core.abbrev") else { return Ok(None) };
     let value = if entry.has_value() { std::str::from_utf8(entry.value_bytes()).ok() } else { None };
     match value {
         Some(value) if value.eq_ignore_ascii_case("auto") => Ok(None),
-        Some(value) if ["no", "false", "off", "0"].iter().any(|word| value.eq_ignore_ascii_case(word)) => {
+        Some(value) if ["", "no", "false", "off"].iter().any(|word| value.eq_ignore_ascii_case(word)) => {
             Ok(Some(ids.hex_len()))
         }
         Some(value) => match config.get_i32("core.abbrev") {
-            Ok(length) if (4..=ids.hex_len() as i32).contains(&length) => Ok(Some(length as usize)),
+            Ok(length) if length >= 4 => Ok(Some((length as usize).min(ids.hex_len()))),
             _ => unsupported(format!(
-                "core.abbrev has a value ({value}) that is not a number from 4 to {}, \"no\" or \"auto\"",
-                ids.hex_len()
+                "core.abbrev has a value ({value}) that is not a number of at least 4, \"no\" or \"auto\""
             )),
         },
         None => unsupported("core.abbrev has no value or a value that is not text"),
@@ -221,12 +226,12 @@ fn pair_abbreviations(
 
 /// A pair with a side above the byte limit (only the first bytes of it are held): shown only as "Binary files differ",
 /// when Git's own test (or the diff attribute) says so; a large text file is not shown in-process.
-fn classify_large_sides(old: &[u8], new: &[u8], limit: u64, forced: Option<bool>) -> Route<bool> {
-    if forced == Some(true) {
+fn classify_large_sides(old: &[u8], new: &[u8], limit: u64, rule: ContentRule) -> Route<bool> {
+    if rule == ContentRule::Binary {
         return Ok(true);
     }
     if git_treats_as_binary(old) || git_treats_as_binary(new) {
-        if forced == Some(false) {
+        if rule == ContentRule::Text {
             return unsupported("the file's diff attribute makes Git show content with a NUL byte as text");
         }
         return Ok(true);
@@ -236,17 +241,17 @@ fn classify_large_sides(old: &[u8], new: &[u8], limit: u64, forced: Option<bool>
 
 /// What the two sides of a pair are, for the body of the header: text that the preview parser splits like Git's output,
 /// or binary by Git's test, or too odd to vouch for (None).
-fn classify_sides(old: &[u8], new: &[u8], limit: u64, forced: Option<bool>) -> Route<bool> {
+fn classify_sides(old: &[u8], new: &[u8], limit: u64, rule: ContentRule) -> Route<bool> {
     if old.len() as u64 > limit || new.len() as u64 > limit {
         return unsupported(format!("a side is larger than {} KiB", limit / 1024));
     }
     // `-diff`, the `binary` macro and a driver with `binary` set: Git prints "Binary files differ" whatever the content.
-    if forced == Some(true) {
+    if rule == ContentRule::Binary {
         return Ok(true);
     }
     if git_treats_as_binary(old) || git_treats_as_binary(new) {
         // `diff` set (or a driver with `binary = false`) makes Git print binary-looking content as text.
-        if forced == Some(false) {
+        if rule == ContentRule::Text {
             return unsupported("the file's diff attribute makes Git show content with a NUL byte as text");
         }
         return Ok(true);
@@ -444,15 +449,18 @@ fn render_pair(
     let new_bytes = new.map_or(empty, |side| side.bytes.as_slice());
     let threshold = prepared.big_file_threshold.unwrap_or(DEFAULT_BIG_FILE_THRESHOLD);
     let over_threshold = old.is_some_and(|side| side.size > threshold) || new.is_some_and(|side| side.size > threshold);
-    // Git applies the `diff` attribute (the driver) to regular files only: a link and a submodule get the default.
+    // Git applies the `diff` attribute to regular files only: a link and a submodule go by the driver `default`.
     let regular = |side: &Side| matches!(side.mode, 0o100644 | 0o100755);
     let attributes_apply = old.is_none_or(regular) && new.is_none_or(regular);
-    let mut setting = if attributes_apply { prepared.diff_setting(path)? } else { attributes::DiffSetting::default() };
+    let attribute = if attributes_apply { prepared.diff_attribute(path)? } else { attributes::Setting::Unspecified };
+    let drivers = prepared.drivers()?;
+    let (rule, function_driver) = (drivers.rule(&attribute)?, drivers.function_driver(&attribute));
     if let Some((from, _)) = rename
         && attributes_apply
     {
         // Git decides per side by its own path: two names with different settings are not reproduced.
-        if prepared.diff_setting(from)? != setting {
+        let old = prepared.diff_attribute(from)?;
+        if drivers.rule(&old)? != rule || drivers.function_driver(&old) != function_driver {
             return unsupported("the old and the new name have different diff attributes");
         }
     }
@@ -461,25 +469,26 @@ fn render_pair(
             "the repository has a multi-pack index, and the length of the object ids Git prints depends on how many packs it has opened",
         );
     }
-    if setting.function_driver.is_some() && prepared.export {
+    if let Some(driver) = &function_driver
+        && prepared.export
+    {
         return unsupported(format!(
-            "the diff driver {:?} chooses the text after @@ in the hunk headers, and an export must be Git's own text",
-            setting.function_driver.take().unwrap_or_default()
+            "the diff driver {driver:?} chooses the text after @@ in the hunk headers, and an export must be Git's own text"
         ));
     }
     let large = old.is_some_and(Side::is_large) || new.is_some_and(Side::is_large);
     let binary = if over_threshold {
         // Git prints a pair with a side above core.bigFileThreshold as binary, unless the `diff` attribute says text
-        if setting.binary == Some(false) {
+        if rule == ContentRule::Text {
             return unsupported(
                 "a side is larger than core.bigFileThreshold and the diff attribute makes Git show it as text",
             );
         }
         true
     } else if large {
-        classify_large_sides(old_bytes, new_bytes, limit, setting.binary)?
+        classify_large_sides(old_bytes, new_bytes, limit, rule)?
     } else {
-        classify_sides(old_bytes, new_bytes, limit, setting.binary)?
+        classify_sides(old_bytes, new_bytes, limit, rule)?
     };
     let same_object = matches!((old, new), (Some(old), Some(new)) if old.id == new.id);
     let (old_name, new_name) =
@@ -572,8 +581,23 @@ fn render_rename(
     let score = if old.id == new.id {
         similarity::MAX_SCORE
     } else if regular(old) && regular(new) && !old.bytes.is_empty() && !new.bytes.is_empty() {
-        classify_sides(&old.bytes, &new.bytes, prepared.limit, None)?;
-        similarity::score(&old.bytes, &new.bytes)
+        // Each side goes by the attributes of its own name.
+        let refusal = std::cell::RefCell::new(None);
+        let rule = |path: &str| {
+            let told = prepared.diff_attribute(path).and_then(|attribute| prepared.drivers()?.rule(&attribute));
+            told.unwrap_or_else(|reason| {
+                *refusal.borrow_mut() = Some(reason);
+                ContentRule::Look
+            })
+        };
+        let score = similarity::score(
+            similarity::Content { bytes: &old.bytes, rule: &|| rule(old_path) },
+            similarity::Content { bytes: &new.bytes, rule: &|| rule(&request.path) },
+        );
+        if let Some(reason) = refusal.into_inner() {
+            return Err(reason.into());
+        }
+        score
     } else {
         0
     };
@@ -611,13 +635,16 @@ fn request_file_path(path: &str) -> Option<()> {
 struct Prepared<'a> {
     lease: Lease<'a>,
     config: git2::Config,
+    drivers: std::cell::OnceCell<DiffDrivers>,
     ids: Format,
     abbreviation: (usize, std::sync::Arc<Vec<PathBuf>>),
     index: std::sync::Arc<IndexFile>,
     limit: u64,
+    worktree: &'a Path,
+    lfs: &'a crate::native_lfs::LfsCache,
     file: PathBuf,
     index_path: PathBuf,
-    index_before: Option<(u64, std::time::SystemTime)>,
+    index_before: Option<crate::index::IndexStamp>,
     export: bool,
     /// `core.bigFileThreshold`: Git prints a side larger than this as binary.
     big_file_threshold: Option<u64>,
@@ -669,13 +696,22 @@ impl Prepared<'_> {
         IndexAccess { index: &self.index, repo: self.repo() }
     }
 
-    /// What the attributes say about the diff of `path` (a regular file: Git gives a link or a submodule none).
-    fn diff_setting(&self, path: &str) -> Route<attributes::DiffSetting> {
-        Ok(attributes::diff_setting(&self.attributes, &self.index_access(), &self.config, path)?)
+    /// The `diff` attribute of `path` (a regular file: it does not count for a link or a submodule).
+    fn diff_attribute(&self, path: &str) -> Result<attributes::Setting, Decline> {
+        Ok(self.attributes.resolve(path, &self.index_access())?.get("diff"))
+    }
+
+    /// The diff drivers of the configuration, read once for a request.
+    fn drivers(&self) -> Result<&DiffDrivers, Decline> {
+        if let Some(read) = self.drivers.get() {
+            return Ok(read);
+        }
+        let read = DiffDrivers::of(&self.config)?;
+        Ok(self.drivers.get_or_init(|| read))
     }
 
     /// The conversion Git applies to `path` on its way in (`native_convert`).
-    fn conversion(&self, path: &str) -> Route<convert::Action> {
+    fn conversion(&self, path: &str) -> Route<convert::Inward> {
         Ok(convert::action_for(&self.attributes, &self.index_access(), &self.config, path)?)
     }
 
@@ -689,27 +725,14 @@ impl Prepared<'_> {
     }
 
     /// `bytes` as Git stores them (`native_convert`).
-    fn convert(&self, path: &str, bytes: Vec<u8>) -> Route<Vec<u8>> {
-        let action = self.conversion(path)?;
-        if action == convert::Action::Verbatim {
-            return Ok(bytes);
-        }
+    fn convert(&self, path: &str, lines: Option<convert::LineEnds>, bytes: Vec<u8>) -> Route<Vec<u8>> {
         // `core.safecrlf=true` makes `git add` die where a round trip would change the file, but `git diff` only warns
         // (on stderr) and prints the patch: the value does not matter here unless Git would reject it.
-        if !convert::safecrlf_is_valid(&self.config) {
+        if lines.is_some() && !convert::safecrlf_is_valid(&self.config) {
             return unsupported("core.safecrlf has a value Git would reject");
         }
-        let index_has_cr = if action == convert::Action::Auto && bytes.contains(&b'\r') {
-            convert::index_blob_has_cr(&self.index, self.repo(), path, self.limit)
-                .or_stop("the index's copy of the file could not be read to see whether it has carriage returns")?
-        } else {
-            false
-        };
-        let converted = match convert::to_git(action, &bytes, index_has_cr) {
-            std::borrow::Cow::Owned(converted) => Some(converted),
-            std::borrow::Cow::Borrowed(_) => None,
-        };
-        Ok(converted.unwrap_or(bytes))
+        convert::to_git(lines, bytes, || convert::copy_has_crlf(&self.index, self.repo(), path, self.limit))
+            .or_stop("the index's copy of the file could not be read to see whether it has carriage returns")
     }
 }
 
@@ -721,14 +744,27 @@ impl Prepared<'_> {
         match working {
             Working::Missing => Ok(None),
             Working::File { bytes, executable } => {
-                let bytes = self.convert(path, bytes)?;
+                let convert::Inward { lfs, lines } = self.conversion(path)?;
+                let bytes = if lfs { crate::lfs::pointer::clean(bytes) } else { bytes };
+                let bytes = self.convert(path, lines, bytes)?;
                 Ok(Some(Side::new(mode_of(executable), hash_blob(self.ids, &bytes)?, bytes)))
             }
             Working::Large { prefix, size, modified, executable } => {
-                let action = self.conversion(path)?;
+                let convert::Inward { lfs, lines } = self.conversion(path)?;
+                if lfs {
+                    let digest = self.lfs.digest(&crate::native_lfs::key(self.worktree, path), &self.file, &|| false);
+                    let Some((oid, hashed)) = digest else {
+                        return Err(Stop::Failed("the working file could not be read".to_string()));
+                    };
+                    let after = std::fs::metadata(&self.file).map_err(|error| io_stop(&self.file, &error))?;
+                    if hashed != size || after.len() != size || after.modified().ok() != modified {
+                        return busy(format!("{} changed while it was read", self.file.display()));
+                    }
+                    let bytes = self.convert(path, lines, crate::lfs::pointer::text(&oid, size).into_bytes())?;
+                    return Ok(Some(Side::new(mode_of(executable), hash_blob(self.ids, &bytes)?, bytes)));
+                }
                 // Git leaves the bytes alone for `-text`, and for `text=auto` (and `core.autocrlf`) on content with a NUL.
-                let verbatim = action == convert::Action::Verbatim
-                    || (action == convert::Action::Auto && git_treats_as_binary(&prefix));
+                let verbatim = lines.is_none_or(|lines| lines.only_text && git_treats_as_binary(&prefix));
                 if !verbatim {
                     return unsupported(format!(
                         "the working file is larger than {} KiB and Git would convert it on the way in",
@@ -760,17 +796,14 @@ fn objects_problem(repo: &Repository, location: &RepositoryLocation) -> Option<S
     if location.common_directory.join("info").join("grafts").exists() {
         return Some("the repository has a grafts file".into());
     }
-    match repo.references_glob("refs/replace/*") {
-        Ok(mut references) => references.next().is_some().then(|| "the repository has replacement refs".to_string()),
-        Err(error) => Some(format!("the replacement refs could not be listed ({error})")),
-    }
+    crate::ref_store::replaces_an_object(repo).then(|| "the repository has replacement refs".to_string())
 }
 
 /// The request's checkout, and its handle, configuration, index and abbreviation inputs, when every guard that all the
 /// file-pair routes share holds.
 fn prepare<'a>(
     git: &'a Git,
-    location: &RepositoryLocation,
+    location: &'a RepositoryLocation,
     request: &DiffRequest,
     purpose: &Purpose,
     objects_only: bool,
@@ -824,6 +857,9 @@ fn prepare<'a>(
         && same_path(repo.path(), &location.git_directory))
     {
         return unsupported("the repository was opened at another folder than the one the request is about");
+    } else if crate::ref_store::replaces_an_object(repo) {
+        // (the staged file, or HEAD's, can be the replaced one)
+        return unsupported("the repository has replacement refs");
     }
     if let Some(problem) = plain_config_problem(&config) {
         return unsupported(problem);
@@ -866,10 +902,13 @@ fn prepare<'a>(
         abbreviation,
         index,
         limit,
+        worktree,
+        lfs: &git.engine().lfs,
         file,
         index_path,
         index_before,
         export: purpose.export,
+        drivers: std::cell::OnceCell::new(),
         big_file_threshold,
         attributes,
         abbreviation_uncertain,
@@ -890,7 +929,9 @@ fn read_working_of(prepared: &Prepared<'_>, request: &DiffRequest) -> Route<Work
     if crate::native_write::leading_link::leading_link(&request.directory, &request.path).is_some() {
         return Ok(Working::Missing);
     }
-    read_working(&prepared.file, prepared.limit)
+    // (the content of a Git LFS file is hashed, not shown: only text short enough for a pointer is read)
+    let lfs = matches!(prepared.conversion(&request.path), Ok(convert::Inward { lfs: true, .. }));
+    read_working(&prepared.file, if lfs { crate::lfs::pointer::LIMIT as u64 - 1 } else { prepared.limit })
 }
 
 fn read_working(file: &Path, limit: u64) -> Route<Working> {
@@ -946,14 +987,15 @@ fn read_working(file: &Path, limit: u64) -> Route<Working> {
     Ok(Working::File { bytes, executable })
 }
 
-/// Git's `canon_mode` and `ce_mode_from_stat` look at the owner's execute bit only (`S_IXUSR`): a file that only its
-/// group or others can execute is 100644.
+/// Git looks at the owner's execute bit only (`a_mode_is_taken_as_git_takes_it`): a file that only its group or others
+/// can execute is 100644.
 #[cfg(any(unix, test))]
 fn owner_executable(mode: u32) -> bool {
     mode & 0o100 != 0
 }
 
-/// The mode Git gives a working file that has an index entry (`ce_mode_from_stat`): the file system's with
+/// The mode Git gives a working file that has an index entry (`a_mode_is_taken_as_git_takes_it`):
+/// the file system's with
 /// `core.filemode`, else the entry's own. On Windows Git has no execute bit to read, so a regular file is 100644
 /// whatever `core.filemode` says.
 fn working_mode(config: &git2::Config, entry_mode: Option<u32>, executable: bool) -> u32 {
@@ -994,7 +1036,9 @@ pub(crate) fn try_small_working_patch(
     let prepared = prepare(git, location, request, purpose, false)?;
     let repo = prepared.repo();
     let entry = prepared.index.find(&request.path).or_stop("the file is not in the index")?;
-    if entry.assume_valid || entry.skip_worktree {
+    // (Git takes the bit off a file outside the sparse checkout that is there)
+    let left_out = entry.skip_worktree && !crate::native_write::sparse::is_present(repo, &request.path);
+    if entry.assume_valid || left_out {
         return unsupported("the file is marked assume-unchanged or skip-worktree");
     }
     if entry.intent_to_add {

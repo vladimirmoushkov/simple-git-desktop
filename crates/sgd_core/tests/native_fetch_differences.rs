@@ -210,7 +210,6 @@ fn settings_the_engine_does_not_honour_are_refused_by_name_before_anything_chang
         ("protocol.allow", "never", "push"),
         ("fetch.fsckObjects", "true", "fetch"),
         ("transfer.fsckObjects", "true", "fetch"),
-        ("push.followTags", "true", "push"),
         ("push.recurseSubmodules", "on-demand", "push"),
     ] {
         run(&work, &["config", key, value]);
@@ -331,13 +330,13 @@ fn a_merge_setting_without_a_value_stops_the_fetch_like_git() {
 /// N11: `remote.<name>.followRemoteHEAD` and `fetch.followRemoteHEAD` (Git 2.56): `warn` and `warn-if-not-<branch>` say
 /// so when the remote's HEAD branch differs from the local `refs/remotes/<name>/HEAD` (and create it when it is missing),
 /// the keywords are exact (anything else is "unrecognized ... ignored", then the default), and the remote's own setting
-/// beats the `fetch.` one. The words and the result are Git's.
+/// beats the `fetch.` one. Whether something is said, and about which branches, and the result are Git's; the words are ours.
 #[test]
 fn follow_remote_head_warn_and_the_fetch_wide_setting_are_git_s() {
     // (remote setting, fetch-wide setting, advice.fetchRemoteHEADWarn, where origin/HEAD points before: None = missing,
     // Some("feature") a branch, Some("#") a detached id)
     type Case = (Option<&'static str>, Option<&'static str>, Option<&'static str>, Option<&'static str>);
-    let cases: [Case; 13] = [
+    let cases: [Case; 14] = [
         (Some("warn"), None, None, Some("feature")),
         (Some("warn"), None, Some("false"), Some("feature")),
         (Some("warn"), None, None, Some("main")),
@@ -348,6 +347,8 @@ fn follow_remote_head_warn_and_the_fetch_wide_setting_are_git_s() {
         (Some("warn-if-not-other"), None, None, Some("feature")),
         (None, Some("warn"), None, Some("feature")),
         (None, Some("always"), None, Some("feature")),
+        // (Git writes the link again, and a line in its log)
+        (Some("always"), None, None, Some("main")),
         (Some("never"), Some("always"), None, Some("feature")),
         (Some("WARN"), None, None, Some("feature")),
         (Some("bogus"), None, None, Some("feature")),
@@ -392,23 +393,34 @@ fn follow_remote_head_warn_and_the_fetch_wide_setting_are_git_s() {
             .output()
             .expect("run Git");
         assert!(output.status.success(), "case {index}: Git failed");
-        let words = |text: &str| -> Vec<String> {
-            text.replace("\r\n", "\n")
-                .lines()
-                .filter(|line| {
-                    line.starts_with("hint:")
-                        || line.starts_with("'HEAD' at")
-                        || line.starts_with("warning: unrecognized")
-                })
-                .map(str::to_string)
-                .collect()
+        // what is said: the branch of the remote and the one noted here, whether it is explained, and unknown values
+        let words = |text: &str, sentence: &str, explained: &str| -> (Vec<String>, bool, Vec<String>) {
+            let text = text.replace("\r\n", "\n");
+            let quoted = |line: &str| -> Vec<String> {
+                let names = line.split('\'').skip(1).step_by(2).filter(|name| *name != "HEAD" && !name.is_empty());
+                names.map(str::to_string).collect()
+            };
+            let mut names: Vec<String> = text.lines().filter(|line| line.contains(sentence)).flat_map(quoted).collect();
+            names.sort();
+            let unknown = text.lines().filter(|line| line.starts_with("warning: unrecognized"));
+            (names, text.contains(explained), unknown.map(str::to_string).collect())
         };
         // the hints and the unrecognized-value warning go to standard error, the sentence to standard output
-        let theirs =
-            words(&format!("{}\n{}", String::from_utf8_lossy(&output.stderr), String::from_utf8_lossy(&output.stdout)));
+        let said = format!("{}\n{}", String::from_utf8_lossy(&output.stderr), String::from_utf8_lossy(&output.stdout));
+        let mut theirs = words(&said, "'HEAD' at", "hint: Run");
+        if let Some(id) = said.split_once("pointing to '").and_then(|(_, rest)| rest.split_once('\'')) {
+            theirs.0.retain(|name| name != id.0); // (compared below)
+        }
         let location = git.open(&work).unwrap();
         let notices = git.fetch_noticing(&location, None, &Cancel::new(), None).unwrap();
-        let ours = words(&notices.join("\n"));
+        let notices = notices.join("\n");
+        let ours = words(&notices, "The default branch of", "followRemoteHEAD; with the value warn-if-not-");
+        assert_eq!(
+            said.contains("a detached HEAD"),
+            notices.contains("a single commit is noted"),
+            "case {index}: {notices}"
+        );
+        assert!(!notices.contains("git "), "case {index}: {notices}");
         let head = |copy: &Path| {
             let link = ["for-each-ref", "--format=%(refname) %(symref) %(objectname)", "refs/remotes/origin/HEAD"];
             // (what the fetches wrote in the reflog, without the times)
@@ -423,4 +435,10 @@ fn follow_remote_head_warn_and_the_fetch_wide_setting_are_git_s() {
         assert_eq!(theirs, ours, "case {index} ({remote:?}, {wide:?}, {advice:?}, {before:?}): the words");
         assert_eq!(head(&twin), head(&work), "case {index} ({remote:?}, {wide:?}, {advice:?}, {before:?}): the link");
     }
+}
+
+/// The same with SHA-256 names.
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
 }

@@ -218,6 +218,26 @@ fn initialize_matches_git_for_a_submodule_with_a_submodule_of_its_own() {
         .expect("the engine initializes the submodule");
     assert_twins(&oracle, &ours);
     assert!(ours.join("libs/lib/deep/inner/inner.txt").is_file(), "the nested submodule is checked out");
+    // the references of each clone: packed, with the same files beside them and the same logs
+    let files = |copy: &Path, name: &str| {
+        let git = copy.join(".git/modules").join(name);
+        let mut found = vec![std::fs::read_to_string(git.join("packed-refs")).unwrap_or("no packed-refs".into())];
+        let mut stack = vec![git.join("refs"), git.join("logs")];
+        while let Some(folder) = stack.pop() {
+            for entry in std::fs::read_dir(folder).unwrap().flatten() {
+                found.push(text(entry.path().strip_prefix(&git).unwrap()));
+                if entry.path().is_dir() {
+                    stack.push(entry.path());
+                }
+            }
+        }
+        found[1..].sort();
+        found
+    };
+    for name in ["libs/lib", "libs/lib/modules/deep/inner"] {
+        assert!(files(&oracle, name)[0].contains("refs/remotes/origin/"), "Git packs them");
+        assert_eq!(files(&oracle, name), files(&ours, name), "{name}");
+    }
 }
 
 // ---- sync: the same bytes as Git ------------------------------------------------------------------------------------
@@ -448,7 +468,7 @@ fn add_refuses_an_ignored_path_and_a_folder_that_is_not_empty() {
         "../inner",
         "libs/extra",
         |copy| std::fs::write(copy.join(".gitignore"), "libs/extra/\n").unwrap(),
-        "ignored by one of your .gitignore files",
+        "is ignored by a rule in a .gitignore file",
     );
     refused_add(
         "sm_add_r4",

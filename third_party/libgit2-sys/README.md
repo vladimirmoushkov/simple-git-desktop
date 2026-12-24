@@ -1,9 +1,9 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in thirty-two files
+This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in fifty-two files
 (`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `transports/httpclient.c`, `transports/httpclient.h`, `stream.h`, `streams/openssl.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`, `index.c`,
-`deps/reftable/reftable-system.h`, `deps/reftable/reftable-stack.h`, `deps/reftable/stack.c`, `deps/reftable/system.c`, `refdb.c`, `refdb.h`, `refdb_fs.c`, `transaction.c`, `refdb_reftable.c`,
-`include/git2/sys/refdb_backend.h`, `merge_file.c`, `include/git2/merge.h`, `revwalk.c`, `util/win32/posix_w32.c`, `streams/socket.c`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
+`deps/reftable/reftable-system.h`, `deps/reftable/reftable-stack.h`, `deps/reftable/stack.c`, `deps/reftable/system.c`, `deps/reftable/writer.c`, `refdb.c`, `refdb.h`, `refdb_fs.c`, `transaction.c`, `refdb_reftable.c`,
+`include/git2/sys/refdb_backend.h`, `merge_file.c`, `include/git2/merge.h`, `revwalk.c`, `util/win32/posix_w32.c`, `streams/socket.c`, `streams/socket.h`, `include/git2/sys/stream.h`, `transports/httpparser.h`, `util/filebuf.c`, `util/filebuf.h`, `fetch.c`, `util/futils.c`, `util/posix.h`, `util/posix.c`, `odb_loose.c`, `indexer.c`, `pack-objects.c`, `tree.c`, `transports/local.c`, `checkout.c`, `remote.c`, `transports/smart.h`, `transports/smart.c`, `transports/smart_protocol.c`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (821 files),
 plus this README; the `.crate` file's SHA-256 (`0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750`)
 is the `checksum` crates.io's API gives for that version. Patches 1 to 6 were written against 0.18.8+1.9.7; they apply
@@ -3036,7 +3036,8 @@ Test: `cargo test -p sgd_core --test native_reftable_library` (`tables_whose_lis
   connection, after a part of an answer, or by a timeout is reported as before, and so is one of a CONNECT (curl does not
   repeat it either).
 - **What is pushed goes on a new connection** (`new_connection`), and is never sent twice. curl sends a push again when the
-  connection was closed, although it cannot know whether the server took it. The price is one more connection for each push.
+  connection was closed, although it cannot know whether the server took it. The price was one more connection for each push;
+  patch 51 lets it go out on the connection the list of references has just come on, and it is still sent once only.
 - **Another server or another scheme** (a redirect) never reuses a tunnel, and a request without a proxy never the proxy of
   the one before (`setup_hosts`, `http_client_connect`). The sign-in at the proxy is kept while the proxy is the same: its
   address's sign-in is offered once only, so a second 407 would end the operation.
@@ -4877,13 +4878,5141 @@ process, alone and six at once. What it saves: `the_first_repository_a_process_o
  #if !defined(GIT_HTTPS_OPENSSL_LEGACY) && !defined(GIT_HTTPS_OPENSSL_DYNAMIC)
 ```
 
+### 27. deps/reftable/system.c (a table that is open can be deleted)
+
+libgit2 maps every table of a reftable store, and the app keeps a handle for a while. On Windows a file that is mapped cannot be
+deleted. Git merges tables after a write and tries once to delete the old ones (it is built with
+`MINGW_DONT_HANDLE_IN_USE_ERROR` for that: no pauses, no question), so it was not held up, but each table a handle of the app had
+mapped stayed behind, until a `git pack-refs` or `git gc` found it unmapped. Now a table is read into memory on Windows and its file
+closed, as libgit2 does with `packed-refs`. A file that is shorter than its size said is an error. A table of more than 64 MB is
+still mapped: a copy for each handle would cost more than the file that stays. On other systems nothing changes, except that a
+mapping that fails no longer leaks a few bytes.
+
+(24 and 26 are on other branches.)
+
+Test: `cargo test -p sgd_core --test native_reftable_reads` (`git_leaves_no_old_table_beside_an_open_engine`). Only a run on Windows
+can fail without the patch.
+
+```diff
+--- a/libgit2/deps/reftable/system.c
++++ b/libgit2/deps/reftable/system.c
+@@ -236,16 +236,61 @@ uint64_t reftable_time_ms(void)
+ 	return git_time_monotonic();
+ }
+ 
++/*
++ * Simple Git Desktop: on Windows a file that is mapped cannot be deleted, and a
++ * handle is kept for a while here. Git merges tables after a write and tries
++ * once to delete the old ones, so each table that was mapped stayed behind.
++ * Now a table is read into memory there, as libgit2 does with packed-refs. A
++ * larger one than this is still mapped: a copy for each handle would cost more
++ * than a file that the next "git pack-refs" deletes.
++ * See third_party/libgit2-sys/README.md, patch 27.
++ */
++#ifdef GIT_WIN32
++# define REFTABLE_READ_UP_TO ((size_t)64 * 1024 * 1024)
++#else
++# define REFTABLE_READ_UP_TO ((size_t)0)
++#endif
++
++static int read_whole_table(struct reftable_mmap *out, int fd, size_t len)
++{
++	unsigned char *data = git__malloc(len);
++	size_t done = 0;
++
++	if (!data)
++		return REFTABLE_OUT_OF_MEMORY_ERROR;
++
++	while (done < len) {
++		ssize_t got = p_read(fd, data + done, len - done);
++
++		/* an error, or the file is shorter than its size said */
++		if (got <= 0) {
++			git__free(data);
++			return REFTABLE_IO_ERROR;
++		}
++		done += (size_t)got;
++	}
++
++	out->priv = NULL;
++	out->data = data;
++	out->size = len;
++	return 0;
++}
++
+ int reftable_mmap(struct reftable_mmap *out, int fd, size_t len)
+ {
+ 	git_map *mmap;
+ 
++	if (len > 0 && len <= REFTABLE_READ_UP_TO)
++		return read_whole_table(out, fd, len);
++
+ 	mmap = git__malloc(sizeof(*mmap));
+ 	if (!mmap)
+ 		return REFTABLE_OUT_OF_MEMORY_ERROR;
+ 
+-	if (p_mmap(mmap, len, GIT_PROT_READ, GIT_MAP_PRIVATE, fd, 0) < 0)
++	if (p_mmap(mmap, len, GIT_PROT_READ, GIT_MAP_PRIVATE, fd, 0) < 0) {
++		git__free(mmap);
+ 		return REFTABLE_IO_ERROR;
++	}
+ 
+ 	out->priv = mmap;
+ 	out->data = mmap->data;
+@@ -258,6 +303,12 @@ int reftable_munmap(struct reftable_mmap *mmap)
+ {
+ 	git_map *map = mmap->priv;
+ 
++	if (!map) {
++		git__free(mmap->data);
++		memset(mmap, 0, sizeof(*mmap));
++		return 0;
++	}
++
+ 	if (p_munmap(map) < 0)
+ 		return REFTABLE_IO_ERROR;
+ 	git__free(map);
+
+### 28. util/filebuf.c and filebuf.h (a lock file becomes its file in one step)
+
+libgit2 put a finished lock file in place with a link and then removed the lock's name (`p_rename` in `util/posix.c`; when the
+link fails, because the file is there or the file system has no links, it renames). A process that ended between the two left the new file and its lock, and every
+later change of that file was refused as locked. Git renames every lock file (`rename_tempfile`), and so does this now: references,
+`HEAD`, `packed-refs`, the configuration, the index. A file that is committed at another name than it was opened for (a loose
+object, a pack's index) keeps `p_rename`, and so does a pack. Windows is unchanged: `p_rename` is one rename there. It is also one
+call less for each new reference (on a network folder 0.29 instead of 0.53 ms).
+
+Test: `cargo test -p sgd_core --test native_replaced_files` (`a_lock_never_stays_beside_the_file_it_became`: Linux on x86-64, the
+process is ended at that system call).
+
+```diff
+--- a/libgit2/src/util/filebuf.c
++++ b/libgit2/src/util/filebuf.c
+@@ -382,6 +382,7 @@ int git_filebuf_open_withsize(git_filebuf *file, const char *path, int flags, mo
+ 			goto cleanup;
+ 
+ 		file->created_lock = true;
++		file->plain_rename = true;
+ 	}
+ 
+ 	return 0;
+@@ -414,6 +415,7 @@ int git_filebuf_commit_at(git_filebuf *file, const char *path)
+ 	git__free(file->path_original);
+ 	file->path_original = git__strdup(path);
+ 	GIT_ERROR_CHECK_ALLOC(file->path_original);
++	file->plain_rename = false;
+ 
+ 	return git_filebuf_commit(file);
+ }
+@@ -444,7 +446,15 @@ int git_filebuf_commit(git_filebuf *file)
+ 
+ 	file->fd = -1;
+ 
++#ifdef GIT_WIN32
++	/* (p_rename is one rename here) */
+ 	if (p_rename(file->path_lock, file->path_original) < 0) {
++#else
++	/* Simple Git Desktop: README.md, patch 28 */
++	if ((file->plain_rename ?
++	     rename(file->path_lock, file->path_original) :
++	     p_rename(file->path_lock, file->path_original)) < 0) {
++#endif
+ 		git_error_set(GIT_ERROR_OS, "failed to rename lockfile to '%s'", file->path_original);
+ 		goto on_error;
+ 	}
+--- a/libgit2/src/util/filebuf.h
++++ b/libgit2/src/util/filebuf.h
+@@ -52,6 +52,13 @@ struct git_filebuf {
+ 	bool did_rename;
+ 	bool do_not_buffer;
+ 	bool do_fsync;
++	/*
++	 * Simple Git Desktop: put a lock file in place with one rename, as Git
++	 * does, not with a link and an unlink (README.md, patch 28). A file
++	 * that's committed at another name (an object, a pack's index) keeps
++	 * p_rename.
++	 */
++	bool plain_rename;
+ 	int last_error;
+ };
+ 
+```
+
+### 29. fetch.c, refdb_fs.c and util/futils.c (many new references)
+
+Three things upstream did once for every reference of a fetch:
+
+- `mark_local` looked for each object a remote reference names, and for every one that is missing it read the folder of the packs
+  again. Now only the first missing one does.
+- `refdb_fs_backend__write_tail` read the old value of a reference to see whether it changes, and `reflog_append` read it once more. It is handed over now.
+- `git_futils_creat_locked_withpath` looked at the folder of a lock before it made the lock. Now it does so only when the lock cannot be made.
+
+What is written is the same. Tests: `native_clone_shape`, `native_fetch_differences`; what it saves:
+`native_network_costs` (`a_fetch_of_many_new_references`).
+
+```diff
+--- a/libgit2/src/libgit2/fetch.c
++++ b/libgit2/src/libgit2/fetch.c
+@@ -54,6 +54,7 @@ static int mark_local(git_remote *remote)
+ 	git_remote_head *head;
+ 	git_odb *odb;
+ 	size_t i;
++	bool refreshed = false;
+ 
+ 	if (git_repository_odb__weakptr(&odb, remote->repo) < 0)
+ 		return -1;
+@@ -63,11 +64,20 @@ static int mark_local(git_remote *remote)
+ 		   However if we are unshallowing or changing history
+ 		   depth, we need to ask for it even though the head
+ 		   exists locally. */
++		/*
++		 * Simple Git Desktop: the first object that is missing makes
++		 * the object store look for new packs, as before. The others
++		 * do not look again: upstream read the folder of the packs
++		 * once for every reference a clone or a fetch is new to.
++		 */
+ 		if (remote->nego.depth == GIT_FETCH_DEPTH_FULL &&
+-		    git_odb_exists(odb, &head->oid))
++		    git_odb_exists_ext(odb, &head->oid,
++			refreshed ? GIT_ODB_LOOKUP_NO_REFRESH : 0)) {
+ 			head->local = 1;
+-		else
++		} else {
+ 			remote->need_pack = 1;
++			refreshed = true;
++		}
+ 	}
+ 
+ 	return 0;
+--- a/libgit2/src/libgit2/refdb_fs.c
++++ b/libgit2/src/libgit2/refdb_fs.c
+@@ -1599,8 +1599,14 @@ cleanup:
+ 
+ static int reflog_append(refdb_fs_backend *backend, const git_reference *ref, const git_oid *old, const git_oid *new, const git_signature *author, const char *message);
+ 
++/*
++ * Simple Git Desktop: `found` (may be NULL) gets what the reference is, when it
++ * is a direct one, and is cleared when there is none. It's left alone when it
++ * is symbolic (README.md, patch 29).
++ */
+ static int cmp_old_ref(int *cmp, git_refdb_backend *backend, const char *name,
+-	const git_oid *old_id, const char *old_target)
++	const git_oid *old_id, const char *old_target,
++	git_oid *found, bool *has_found)
+ {
+ 	int error = 0;
+ 	git_reference *old_ref = NULL;
+@@ -1611,11 +1617,20 @@ static int cmp_old_ref(int *cmp, git_refdb_backend *backend, const char *name,
+ 		return 0;
+ 
+ 	if ((error = refdb_fs_backend__lookup(&old_ref, backend, name)) < 0) {
++		if (error == GIT_ENOTFOUND && found) {
++			git_oid_clear(found, GIT_CONTAINER_OF(backend, refdb_fs_backend, parent)->oid_type);
++			*has_found = true;
++		}
+ 		if (error == GIT_ENOTFOUND && old_id && git_oid_is_zero(old_id))
+ 			return 0;
+ 		goto out;
+ 	}
+ 
++	if (found && old_ref->type == GIT_REFERENCE_DIRECT) {
++		git_oid_cpy(found, &old_ref->target.oid);
++		*has_found = true;
++	}
++
+ 	/* If the types don't match, there's no way the values do */
+ 	if (old_id && old_ref->type != GIT_REFERENCE_DIRECT) {
+ 		*cmp = -1;
+@@ -1718,8 +1733,10 @@ static int refdb_fs_backend__write_tail(
+ 	int error = 0, cmp = 0, should_write;
+ 	const char *new_target = NULL;
+ 	const git_oid *new_id = NULL;
++	git_oid was = GIT_OID_NONE;
++	bool has_was = false;
+ 
+-	if ((error = cmp_old_ref(&cmp, _backend, ref->name, old_id, old_target)) < 0)
++	if ((error = cmp_old_ref(&cmp, _backend, ref->name, old_id, old_target, NULL, NULL)) < 0)
+ 		goto on_error;
+ 
+ 	if (cmp) {
+@@ -1733,7 +1750,7 @@ static int refdb_fs_backend__write_tail(
+ 	else
+ 		new_id = &ref->target.oid;
+ 
+-	error = cmp_old_ref(&cmp, _backend, ref->name, new_id, new_target);
++	error = cmp_old_ref(&cmp, _backend, ref->name, new_id, new_target, &was, &has_was);
+ 	if (error < 0 && error != GIT_ENOTFOUND)
+ 		goto on_error;
+ 
+@@ -1751,7 +1768,9 @@ static int refdb_fs_backend__write_tail(
+ 			goto on_error;
+ 
+ 		if (should_write &&
+-		    (error = reflog_append(backend, ref, NULL, NULL, who, message)) < 0)
++		    (error = reflog_append(backend, ref,
++			(has_was && ref->type == GIT_REFERENCE_DIRECT) ? &was : NULL,
++			NULL, who, message)) < 0)
+ 			goto on_error;
+ 
+ 		/* Simple Git Desktop: also when the branch has no log (README.md, patch 19) */
+@@ -1871,7 +1890,7 @@ static int refdb_fs_backend__delete_tail(
+ 	int error = 0, cmp = 0;
+ 	bool packed_deleted = 0;
+ 
+-	error = cmp_old_ref(&cmp, _backend, ref_name, old_id, old_target);
++	error = cmp_old_ref(&cmp, _backend, ref_name, old_id, old_target, NULL, NULL);
+ 	if (error < 0)
+ 		goto cleanup;
+ 
+--- a/libgit2/src/util/futils.c
++++ b/libgit2/src/util/futils.c
+@@ -89,6 +89,15 @@ int git_futils_creat_locked(const char *path, const mode_t mode)
+ 
+ int git_futils_creat_locked_withpath(const char *path, const mode_t dirmode, const mode_t mode)
+ {
++	/*
++	 * Simple Git Desktop: the folder is nearly always there, so look at it
++	 * only when the file can't be made (README.md, patch 29).
++	 */
++	int fd = git_futils_creat_locked(path, mode);
++
++	if (fd >= 0 || fd == GIT_ELOCKED)
++		return fd;
++
+ 	if (git_futils_mkpath2file(path, dirmode) < 0)
+ 		return -1;
+ 
+```
+
+### 30. streams/socket.c and socket.h, stream.h, streams/openssl.c, transports/httpclient.c and ssh_libssh2.c (Cancel ends a wait)
+
+libgit2 asks its caller only when something has arrived. With a server that says nothing a person's Cancel had no effect until
+the read timeout, two minutes. A process that waits for a server now asks a callback of the application
+(`git_server_wait_set_callback`, one function for the process) before each read and write and after every 50 ms of waiting. It
+is asked on the thread that waits, so the application knows which operation is meant and stops no other. A wait it ends fails
+with `GIT_EUSER`, which TLS and HTTP pass on; it is no connection that the other side closed, so patch 14 does not send the
+request again. The limits stay as they were.
+
+- A name is looked up in a thread of its own, as nothing ends `getaddrinfo`. Who cancels leaves it behind; it frees what it
+  has when it is done. An address in numbers needs none.
+- TLS needs nothing of its own: OpenSSL reads and writes through the same socket.
+- libssh2 waits by itself. It gets 50 ms as its timeout, and the call it gave up is made again, as after
+  `LIBSSH2_ERROR_EAGAIN`; the limit is counted here. This holds for the handshake, the sign-in, the channel and the transfer.
+  What libssh2 says to an SSH agent is not covered.
+- Without a callback everything waits as before. WinHTTP (http and https on Windows) is not covered.
+
+Tests: `cargo test -p sgd_core --test native_cancel_waits --test native_silent_server`, with
+`SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`.
+
+```diff
+--- a/libgit2/src/libgit2/stream.h
++++ b/libgit2/src/libgit2/stream.h
+@@ -61,9 +61,10 @@ GIT_INLINE(int) git_stream__write_full(git_stream *st, const char *data, size_t
+ 
+ 	while (total_written < len) {
+ 		ssize_t written = git_stream_write(st, data + total_written, len - total_written, flags);
+-		/* Simple Git Desktop: a timeout stays one */
++		/* Simple Git Desktop: a timeout stays one, a cancel too */
+ 		if (written <= 0)
+-			return written == GIT_TIMEOUT ? GIT_TIMEOUT : -1;
++			return (written == GIT_TIMEOUT || written == GIT_EUSER) ?
++				(int)written : -1;
+ 
+ 		total_written += written;
+ 	}
+--- a/libgit2/src/libgit2/streams/openssl.c
++++ b/libgit2/src/libgit2/streams/openssl.c
+@@ -645,8 +645,8 @@ cleanup:
+  */
+ static int openssl_failed(openssl_stream *st, int ret)
+ {
+-	if (st->io_error == GIT_TIMEOUT)
+-		return GIT_TIMEOUT;
++	if (st->io_error == GIT_TIMEOUT || st->io_error == GIT_EUSER)
++		return st->io_error;
+ 
+ 	return ssl_set_error(st->ssl, ret);
+ }
+--- a/libgit2/src/libgit2/streams/socket.c
++++ b/libgit2/src/libgit2/streams/socket.c
+@@ -35,6 +35,30 @@
+ int git_socket_stream__connect_timeout = 0;
+ int git_socket_stream__timeout = 0;
+ 
++/* Simple Git Desktop: see socket.h, and README.md, patch 30 */
++static git_server_wait_cb server_wait_callback;
++
++void git_server_wait_set_callback(git_server_wait_cb callback)
++{
++	server_wait_callback = callback;
++}
++
++bool git_server_wait__asks(void)
++{
++	return server_wait_callback != NULL;
++}
++
++int git_server_wait__check(uint64_t waited, int limit)
++{
++	if (server_wait_callback &&
++	    server_wait_callback(GIT_SERVER_WAIT_STOP, 0)) {
++		git_error_set(GIT_ERROR_NET, "the wait for the server was cancelled");
++		return GIT_EUSER;
++	}
++
++	return (limit > 0 && waited >= (uint64_t)limit) ? GIT_TIMEOUT : 0;
++}
++
+ #ifdef GIT_WIN32
+ static void net_set_error(const char *str)
+ {
+@@ -137,8 +161,9 @@ static int connect_with_timeout(
+ 	socklen_t address_len,
+ 	int timeout)
+ {
++	uint64_t start = git_time_monotonic();
+ 	struct pollfd fd;
+-	int error;
++	int error, stop = 0;
+ 
+ 	if (timeout && (error = set_nonblocking(socket)) < 0)
+ 		return error;
+@@ -152,10 +177,19 @@ static int connect_with_timeout(
+ 	fd.events = POLLOUT;
+ 	fd.revents = 0;
+ 
+-	error = p_poll(&fd, 1, timeout);
++	/* Simple Git Desktop: in slices, as in `wait_for_socket` */
++	do {
++		int slice = git_server_wait__asks() ? GIT_SERVER_WAIT_SLICE : timeout;
++
++		if (timeout > 0 && slice > timeout)
++			slice = timeout;
++
++		error = p_poll(&fd, 1, slice);
++	} while (error == 0 && (stop = git_server_wait__check(
++			git_time_monotonic() - start, timeout)) == 0);
+ 
+ 	if (error == 0) {
+-		return GIT_TIMEOUT;
++		return stop;
+ 	} else if (error != 1) {
+ 		return -1;
+ 	} else if ((fd.revents & (POLLPRI | POLLHUP | POLLERR))) {
+@@ -170,19 +204,132 @@ static int connect_with_timeout(
+ 	return 0;
+ }
+ 
++/*
++ * Simple Git Desktop: a name lookup can take the system many seconds, and
++ * nothing ends it. It gets a thread of its own, which is left to itself when
++ * the wait is cancelled; whoever of the two is done last frees what they share.
++ */
++typedef struct {
++	git_thread thread;
++	git_atomic32 done, owners;
++	char *host, *port;
++	struct addrinfo hints, *info;
++	int error;
++} name_lookup;
++
++static void name_lookup_release(name_lookup *lookup)
++{
++	if (git_atomic32_dec(&lookup->owners) > 0)
++		return;
++
++	if (lookup->info)
++		p_freeaddrinfo(lookup->info);
++
++	git__free(lookup->host);
++	git__free(lookup->port);
++	git__free(lookup);
++}
++
++static void *name_lookup_run(void *payload)
++{
++	name_lookup *lookup = payload;
++
++	lookup->error = p_getaddrinfo(lookup->host, lookup->port,
++		&lookup->hints, &lookup->info);
++
++	git_atomic32_set(&lookup->done, 1);
++	name_lookup_release(lookup);
++	return NULL;
++}
++
++static void name_lookup_pause(int milliseconds)
++{
++#ifdef GIT_WIN32
++	Sleep(milliseconds);
++#else
++	struct timeval pause = { 0, milliseconds * 1000 };
++	select(0, NULL, NULL, NULL, &pause);
++#endif
++}
++
++/* As p_getaddrinfo; or GIT_EUSER in `stop`. */
++static int look_up(
++	struct addrinfo **info,
++	int *stop,
++	const char *host,
++	const char *port,
++	struct addrinfo *hints)
++{
++	struct addrinfo numeric = *hints;
++	uint64_t start = git_time_monotonic();
++	name_lookup *lookup;
++	int error;
++
++	*stop = 0;
++
++	/* An address in numbers needs no lookup. */
++	numeric.ai_flags |= AI_NUMERICHOST;
++
++	if (!git_server_wait__asks() ||
++	    p_getaddrinfo(host, port, &numeric, info) == 0 ||
++	    (lookup = git__calloc(1, sizeof(name_lookup))) == NULL)
++		return *info ? 0 : p_getaddrinfo(host, port, hints, info);
++
++	lookup->hints = *hints;
++	lookup->host = git__strdup(host);
++	lookup->port = git__strdup(port);
++	git_atomic32_set(&lookup->owners, 2);
++
++	if (!lookup->host || !lookup->port ||
++	    git_thread_create(&lookup->thread, name_lookup_run, lookup) != 0) {
++		git_atomic32_set(&lookup->owners, 1);
++		name_lookup_release(lookup);
++		return p_getaddrinfo(host, port, hints, info);
++	}
++
++	/* nobody waits for its end */
++#ifdef GIT_WIN32
++	CloseHandle(lookup->thread.thread);
++#else
++	pthread_detach(lookup->thread.thread);
++#endif
++
++	while (!git_atomic32_get(&lookup->done)) {
++		uint64_t waited = git_time_monotonic() - start;
++
++		if ((*stop = git_server_wait__check(waited, 0)) != 0) {
++			name_lookup_release(lookup);
++			return 0;
++		}
++
++		name_lookup_pause(waited < 50 ? 1 : 10);
++	}
++
++	error = lookup->error;
++	*info = lookup->info;
++	lookup->info = NULL;
++	name_lookup_release(lookup);
++	return error;
++}
++
+ static int socket_connect(git_stream *stream)
+ {
+ 	git_socket_stream *st = (git_socket_stream *) stream;
+ 	GIT_SOCKET s = INVALID_SOCKET;
+ 	struct addrinfo *info = NULL, *p;
+ 	struct addrinfo hints;
+-	int error;
++	int error, stop;
+ 
+ 	memset(&hints, 0x0, sizeof(struct addrinfo));
+ 	hints.ai_socktype = SOCK_STREAM;
+ 	hints.ai_family = AF_UNSPEC;
+ 
+-	if ((error = p_getaddrinfo(st->host, st->port, &hints, &info)) != 0) {
++	error = look_up(&info, &stop, st->host, st->port, &hints);
++
++	if (stop)
++		return stop;
++
++	if (error != 0) {
+ 		git_error_set(GIT_ERROR_NET,
+ 			   "failed to resolve address for %s: %s",
+ 			   st->host, p_gai_strerror(error));
+@@ -246,12 +393,15 @@ static int socket_connect(git_stream *stream)
+ 		close_socket(s);
+ 		s = INVALID_SOCKET;
+ 
+-		if (error == GIT_TIMEOUT)
++		if (error == GIT_TIMEOUT || error == GIT_EUSER)
+ 			break;
+ 	}
+ 
+ 	/* Oops, we couldn't connect to any address */
+ 	if (s == INVALID_SOCKET) {
++		if (error == GIT_EUSER)
++			goto done;
++
+ 		if (error == GIT_TIMEOUT)
+ 			git_error_set(GIT_ERROR_NET, "failed to connect to %s: Operation timed out", st->host);
+ 		else
+@@ -272,6 +422,36 @@ done:
+ 	return error;
+ }
+ 
++/*
++ * Simple Git Desktop: waits until the socket is ready for `events`: 1 when it
++ * is, GIT_TIMEOUT or GIT_EUSER when the wait is over, -1 for a failure. The
++ * wait is cut in slices, so that whoever waits can stop it.
++ */
++static int wait_for_socket(git_socket_stream *st, short events)
++{
++	uint64_t start = git_time_monotonic();
++	int limit = st->parent.timeout, slice, error;
++	struct pollfd fd;
++
++	while (true) {
++		slice = git_server_wait__asks() ? GIT_SERVER_WAIT_SLICE : limit;
++
++		if (limit > 0 && slice > limit)
++			slice = limit;
++
++		fd.fd = st->s;
++		fd.events = events;
++		fd.revents = 0;
++
++		if ((error = p_poll(&fd, 1, slice)) != 0)
++			return error;
++
++		if ((error = git_server_wait__check(
++				git_time_monotonic() - start, limit)) < 0)
++			return error;
++	}
++}
++
+ static ssize_t socket_write(
+ 	git_stream *stream,
+ 	const char *data,
+@@ -279,28 +459,29 @@ static ssize_t socket_write(
+ 	int flags)
+ {
+ 	git_socket_stream *st = (git_socket_stream *) stream;
+-	struct pollfd fd;
+ 	ssize_t ret;
+ 
+ 	GIT_ASSERT(flags == 0);
+ 	GIT_UNUSED(flags);
+ 
++	/* Simple Git Desktop: a transfer that never has to wait is asked, too */
++	if (git_server_wait__check(0, 0) < 0)
++		return GIT_EUSER;
++
+ 	ret = p_send(st->s, data, len, 0);
+ 
+ 	if (st->parent.timeout && ret < 0 &&
+ 	    (errno == EAGAIN || errno != EWOULDBLOCK)) {
+-		fd.fd = st->s;
+-		fd.events = POLLOUT;
+-		fd.revents = 0;
+-
+-		ret = p_poll(&fd, 1, st->parent.timeout);
++		ret = wait_for_socket(st, POLLOUT);
+ 
+ 		if (ret == 1) {
+ 			ret = p_send(st->s, data, len, 0);
+-		} else if (ret == 0) {
++		} else if (ret == GIT_TIMEOUT) {
+ 			git_error_set(GIT_ERROR_NET,
+ 				"could not write to socket: timed out");
+ 			return GIT_TIMEOUT;
++		} else if (ret == GIT_EUSER) {
++			return GIT_EUSER;
+ 		}
+ 	}
+ 
+@@ -318,25 +499,26 @@ static ssize_t socket_read(
+ 	size_t len)
+ {
+ 	git_socket_stream *st = (git_socket_stream *) stream;
+-	struct pollfd fd;
+ 	ssize_t ret;
+ 
++	/* Simple Git Desktop: a transfer that never has to wait is asked, too */
++	if (git_server_wait__check(0, 0) < 0)
++		return GIT_EUSER;
++
+ 	ret = p_recv(st->s, data, len, 0);
+ 
+ 	if (st->parent.timeout && ret < 0 &&
+ 	    (errno == EAGAIN || errno != EWOULDBLOCK)) {
+-		fd.fd = st->s;
+-		fd.events = POLLIN;
+-		fd.revents = 0;
+-
+-		ret = p_poll(&fd, 1, st->parent.timeout);
++		ret = wait_for_socket(st, POLLIN);
+ 
+ 		if (ret == 1) {
+ 			ret = p_recv(st->s, data, len, 0);
+-		} else if (ret == 0) {
++		} else if (ret == GIT_TIMEOUT) {
+ 			git_error_set(GIT_ERROR_NET,
+ 				"could not read from socket: timed out");
+ 			return GIT_TIMEOUT;
++		} else if (ret == GIT_EUSER) {
++			return GIT_EUSER;
+ 		}
+ 	}
+ 
+--- a/libgit2/src/libgit2/streams/socket.h
++++ b/libgit2/src/libgit2/streams/socket.h
+@@ -22,4 +22,29 @@ extern int git_socket_stream_new(git_stream **out, const char *host, const char
+ 
+ extern int git_socket_stream_global_init(void);
+ 
++/*
++ * Simple Git Desktop: who waits for a server is asked about it, on the thread
++ * that waits (README.md, patch 30).
++ */
++enum {
++	/* May the wait go on? Not 0: no, it ends with GIT_EUSER. */
++	GIT_SERVER_WAIT_STOP = 0
++};
++
++typedef int (*git_server_wait_cb)(int what, int value);
++
++/* For the whole process, set once before any connection. */
++GIT_EXTERN(void) git_server_wait_set_callback(git_server_wait_cb callback);
++
++/* How long one wait lasts at most (milliseconds) before it is asked again. */
++#define GIT_SERVER_WAIT_SLICE 50
++
++extern bool git_server_wait__asks(void);
++
++/*
++ * After `waited` milliseconds of silence: 0 to go on, GIT_EUSER or GIT_TIMEOUT
++ * to stop. (`limit` 0: none.)
++ */
++extern int git_server_wait__check(uint64_t waited, int limit);
++
+ #endif
+--- a/libgit2/src/libgit2/transports/httpclient.c
++++ b/libgit2/src/libgit2/transports/httpclient.c
+@@ -458,7 +458,8 @@ GIT_INLINE(int) stream_write(
+  */
+ static void connection_failed(git_http_client *client, int error)
+ {
+-	if (client->reused && !client->answered && error != GIT_TIMEOUT)
++	if (client->reused && !client->answered &&
++	    error != GIT_TIMEOUT && error != GIT_EUSER)
+ 		client->was_closed = 1;
+ }
+ 
+--- a/libgit2/src/libgit2/transports/ssh_libssh2.c
++++ b/libgit2/src/libgit2/transports/ssh_libssh2.c
+@@ -57,6 +57,29 @@ static void ssh_error(LIBSSH2_SESSION *session, const char *errmsg)
+ 	git_error_set(GIT_ERROR_SSH, "%s: %s", errmsg, ssherr);
+ }
+ 
++/*
++ * Simple Git Desktop: `rc` is what a call of libssh2 returned. When it only gave
++ * up waiting (it waits for one slice, see `_git_ssh_session_create`), the same
++ * call goes on where it stopped, as after LIBSSH2_ERROR_EAGAIN. 0 to call again,
++ * GIT_EUSER or GIT_TIMEOUT when the wait is over, 1 for any other result.
++ * See README.md, patch 30.
++ */
++static int wait_again(LIBSSH2_SESSION *session, ssize_t rc, uint64_t start)
++{
++	int error;
++
++	if (rc != LIBSSH2_ERROR_TIMEOUT || !git_server_wait__asks())
++		return 1;
++
++	error = git_server_wait__check(git_time_monotonic() - start,
++		git_socket_stream__timeout);
++
++	if (error == GIT_TIMEOUT)
++		ssh_error(session, "SSH server did not answer: timed out");
++
++	return error;
++}
++
+ /*
+  * Create a git protocol request.
+  *
+@@ -89,14 +112,24 @@ static int gen_proto(git_str *request, const char *cmd, git_net_url *url)
+ 
+ static int send_command(ssh_stream *s)
+ {
+-	int error;
++	uint64_t start = git_time_monotonic();
++	int error, stop = 0;
+ 	git_str request = GIT_STR_INIT;
+ 
+ 	error = gen_proto(&request, s->cmd, &s->url);
+ 	if (error < 0)
+ 		goto cleanup;
+ 
+-	error = libssh2_channel_exec(s->channel, request.ptr);
++	do {
++		error = libssh2_channel_exec(s->channel, request.ptr);
++	} while (error < LIBSSH2_ERROR_NONE &&
++		 (stop = wait_again(s->session, error, start)) == 0);
++
++	if (stop < 0) {
++		error = stop;
++		goto cleanup;
++	}
++
+ 	if (error < LIBSSH2_ERROR_NONE) {
+ 		ssh_error(s->session, "SSH could not execute request");
+ 		goto cleanup;
+@@ -116,14 +149,29 @@ static int ssh_stream_read(
+ 	size_t *bytes_read)
+ {
+ 	ssh_stream *s = GIT_CONTAINER_OF(stream, ssh_stream, parent);
++	uint64_t start;
++	int error = 0;
+ 	ssize_t rc;
+ 
+ 	*bytes_read = 0;
+ 
+-	if (!s->sent_command && send_command(s) < 0)
+-		return -1;
++	/* Simple Git Desktop: a transfer that never has to wait is asked, too */
++	if (git_server_wait__check(0, 0) < 0)
++		return GIT_EUSER;
++
++	if (!s->sent_command && (error = send_command(s)) < 0)
++		return (error == GIT_TIMEOUT || error == GIT_EUSER) ? error : -1;
++
++	start = git_time_monotonic();
++
++	do {
++		rc = libssh2_channel_read(s->channel, buffer, buf_size);
++	} while (rc < LIBSSH2_ERROR_NONE && (error = wait_again(s->session, rc, start)) == 0);
++
++	if (rc < LIBSSH2_ERROR_NONE) {
++		if (error < 0)
++			return error;
+ 
+-	if ((rc = libssh2_channel_read(s->channel, buffer, buf_size)) < LIBSSH2_ERROR_NONE) {
+ 		ssh_error(s->session, "SSH could not read data");
+ 		return -1;
+ 	}
+@@ -134,10 +182,18 @@ static int ssh_stream_read(
+ 	 * stderr.
+ 	 */
+ 	if (rc == 0) {
+-		if ((rc = libssh2_channel_read_stderr(s->channel, buffer, buf_size)) > 0) {
++		do {
++			rc = libssh2_channel_read_stderr(s->channel, buffer, buf_size);
++		} while (rc < LIBSSH2_ERROR_NONE &&
++			 (error = wait_again(s->session, rc, start)) == 0);
++
++		if (rc > 0) {
+ 			git_error_set(GIT_ERROR_SSH, "%*s", (int)rc, buffer);
+ 			return GIT_EEOF;
+ 		} else if (rc < LIBSSH2_ERROR_NONE) {
++			if (error < 0)
++				return error;
++
+ 			ssh_error(s->session, "SSH could not read stderr");
+ 			return -1;
+ 		}
+@@ -156,20 +212,38 @@ static int ssh_stream_write(
+ 	ssh_stream *s = GIT_CONTAINER_OF(stream, ssh_stream, parent);
+ 	size_t off = 0;
+ 	ssize_t ret = 0;
++	uint64_t start;
++	int error = 0;
+ 
+-	if (!s->sent_command && send_command(s) < 0)
+-		return -1;
++	/* Simple Git Desktop: a transfer that never has to wait is asked, too */
++	if (git_server_wait__check(0, 0) < 0)
++		return GIT_EUSER;
++
++	if (!s->sent_command && (error = send_command(s)) < 0)
++		return (error == GIT_TIMEOUT || error == GIT_EUSER) ? error : -1;
++
++	start = git_time_monotonic();
+ 
+ 	do {
+ 		ret = libssh2_channel_write(s->channel, buffer + off, len - off);
++
++		if (ret < 0 && (error = wait_again(s->session, ret, start)) == 0) {
++			ret = 0;
++			continue;
++		}
++
+ 		if (ret < 0)
+ 			break;
+ 
+ 		off += ret;
++		start = git_time_monotonic();
+ 
+ 	} while (off < len);
+ 
+ 	if (ret < 0) {
++		if (error < 0)
++			return error;
++
+ 		ssh_error(s->session, "SSH could not write data");
+ 		return -1;
+ 	}
+@@ -188,6 +262,10 @@ static void ssh_stream_free(git_smart_subtransport_stream *stream)
+ 	t = OWNING_SUBTRANSPORT(s);
+ 	t->current_stream = NULL;
+ 
++	/* Simple Git Desktop: after a cancel nobody waits for a goodbye */
++	if (s->session && git_server_wait__check(0, 0) == GIT_EUSER)
++		libssh2_session_set_timeout(s->session, 1);
++
+ 	if (s->channel) {
+ 		libssh2_channel_close(s->channel);
+ 		libssh2_channel_free(s->channel);
+@@ -234,7 +312,8 @@ static int ssh_stream_alloc(
+ }
+ 
+ static int ssh_agent_auth(LIBSSH2_SESSION *session, git_credential_ssh_key *c) {
+-	int rc = LIBSSH2_ERROR_NONE;
++	uint64_t start = git_time_monotonic();
++	int rc = LIBSSH2_ERROR_NONE, stop;
+ 
+ 	struct libssh2_agent_publickey *curr, *prev = NULL;
+ 	/* Simple Git Desktop: with a public key in the credential only the agent key with the same blob is offered */
+@@ -311,11 +390,17 @@ static int ssh_agent_auth(LIBSSH2_SESSION *session, git_credential_ssh_key *c) {
+ 		}
+ 
+ 		matched = 1;
+-		rc = libssh2_agent_userauth(agent, c->username, curr);
++		do {
++			rc = libssh2_agent_userauth(agent, c->username, curr);
++		} while ((stop = wait_again(session, rc, start)) == 0);
+ 
+ 		if (rc == 0)
+ 			break;
+ 
++		/* the caller asks once more, and gets the same answer */
++		if (stop < 0)
++			goto shutdown;
++
+ 		prev = curr;
+ 	}
+ 
+@@ -335,7 +420,8 @@ static int _git_ssh_authenticate_session(
+ 	LIBSSH2_SESSION *session,
+ 	git_credential *cred)
+ {
+-	int rc;
++	uint64_t start = git_time_monotonic();
++	int rc, error = 1;
+ 
+ 	do {
+ 		git_error_clear();
+@@ -408,7 +494,11 @@ static int _git_ssh_authenticate_session(
+ 		default:
+ 			rc = LIBSSH2_ERROR_AUTHENTICATION_FAILED;
+ 		}
+-	} while (LIBSSH2_ERROR_EAGAIN == rc);
++	} while (LIBSSH2_ERROR_EAGAIN == rc ||
++		 (error = wait_again(session, rc, start)) == 0);
++
++	if (error < 0)
++		return error;
+ 
+ 	if (rc == LIBSSH2_ERROR_PASSWORD_EXPIRED ||
+ 		rc == LIBSSH2_ERROR_AUTHENTICATION_FAILED ||
+@@ -579,7 +669,8 @@ static int _git_ssh_session_create(
+ 	LIBSSH2_SESSION *s;
+ 	LIBSSH2_KNOWNHOSTS *known_hosts;
+ 	git_str prefs = GIT_STR_INIT;
+-	int rc = 0;
++	uint64_t start;
++	int rc = 0, error = -1;
+ 
+ 	GIT_ASSERT_ARG(session);
+ 	GIT_ASSERT_ARG(hosts);
+@@ -590,7 +681,10 @@ static int _git_ssh_session_create(
+ 		return -1;
+ 	}
+ 
+-	if (git_socket_stream__timeout > 0) {
++	/* Simple Git Desktop: `wait_again` decides after each slice */
++	if (git_server_wait__asks()) {
++		libssh2_session_set_timeout(s, GIT_SERVER_WAIT_SLICE);
++	} else if (git_socket_stream__timeout > 0) {
+ 		libssh2_session_set_timeout(s, git_socket_stream__timeout);
+ 	}
+ 
+@@ -612,9 +706,17 @@ static int _git_ssh_session_create(
+ 	}
+ 	git_str_dispose(&prefs);
+ 
++	start = git_time_monotonic();
++
+ 	do {
+ 		rc = libssh2_session_handshake(s, socket->s);
+-	} while (LIBSSH2_ERROR_EAGAIN == rc);
++	} while (LIBSSH2_ERROR_EAGAIN == rc ||
++		 (error = wait_again(s, rc, start)) == 0);
++
++	if (error < 0)
++		goto on_error;
++
++	error = -1;
+ 
+ 	if (rc != LIBSSH2_ERROR_NONE) {
+ 		ssh_error(s, "failed to start SSH session");
+@@ -631,7 +733,7 @@ static int _git_ssh_session_create(
+ on_error:
+ 	libssh2_knownhost_free(known_hosts);
+ 	libssh2_session_free(s);
+-	return -1;
++	return error;
+ }
+ 
+ 
+@@ -819,7 +921,8 @@ static int _git_ssh_setup_conn(
+ 	const char *cmd,
+ 	git_smart_subtransport_stream **stream)
+ {
+-	int auth_methods, error = 0, port;
++	int auth_methods, error = 0, stop = 1, port;
++	uint64_t start;
+ 	ssh_stream *s;
+ 	git_credential *cred = NULL;
+ 	LIBSSH2_SESSION *session=NULL;
+@@ -924,7 +1027,18 @@ static int _git_ssh_setup_conn(
+ 	if (error < 0)
+ 		goto done;
+ 
+-	channel = libssh2_channel_open_session(session);
++	start = git_time_monotonic();
++
++	do {
++		channel = libssh2_channel_open_session(session);
++	} while (!channel && (stop = wait_again(session,
++			libssh2_session_last_errno(session), start)) == 0);
++
++	if (!channel && stop < 0) {
++		error = stop;
++		goto done;
++	}
++
+ 	if (!channel) {
+ 		error = -1;
+ 		ssh_error(session, "Failed to open SSH channel");
+@@ -1061,11 +1175,19 @@ static void _ssh_free(git_smart_subtransport *subtransport)
+ static int list_auth_methods(int *out, LIBSSH2_SESSION *session, const char *username)
+ {
+ 	const char *list, *ptr;
++	uint64_t start = git_time_monotonic();
++	int stop = 1;
+ 
+ 	*out = 0;
+ 
+-	list = libssh2_userauth_list(session, username,
++	do {
++		list = libssh2_userauth_list(session, username,
+ 			(unsigned int)strlen(username));
++	} while (list == NULL && (stop = wait_again(session,
++			libssh2_session_last_errno(session), start)) == 0);
++
++	if (list == NULL && stop < 0)
++		return stop;
+ 
+ 	/* either error, or the remote accepts NONE auth, which is bizarre, let's punt */
+ 	if (list == NULL && !libssh2_userauth_authenticated(session)) {
+```
+
+### 34. posix.h and posix.c, filebuf.h and filebuf.c, odb_loose.c, indexer.c, refdb_fs.c, index.c (what is flushed, and how)
+
+libgit2 flushes nothing to the disk, or, with `GIT_OPT_ENABLE_FSYNC_GITDIR`, everything: each object, reference and reflog and
+the folder of each, besides the packs. That switch is the process's, so two writes at once cannot differ, and it knows
+nothing of `core.fsync` and `core.fsyncMethod`. Git flushes a pack and its index by default, loose objects on Windows too, and
+the rest when it is asked to.
+
+`p_fsync_set_policy` takes two functions of the application. The first is asked for each file that libgit2 is about to
+write, with its kind (a loose object, a pack or its index, a reference or packed-refs, a reflog, an index), and answers
+whether to flush the file, whether to flush its folder, and whether handing the file to the drive is enough. The second
+one flushes an open file. Both may be called on any thread. Without them libgit2 does what it always did. An index was
+never flushed; it is when the application says so, before it is renamed into its place.
+
+The engine's rules are in `sgd_core/src/native_write/flush.rs`.
+
+Tests: `cargo test -p sgd_core --test native_pack_flush --test native_flush_rules`.
+
+```diff
+diff --git a/libgit2/src/libgit2/index.c b/libgit2/src/libgit2/index.c
+index 9f1105d4..8cd80bc1 100644
+--- a/libgit2/src/libgit2/index.c
++++ b/libgit2/src/libgit2/index.c
+@@ -4030,6 +4030,9 @@ int git_indexwriter_init(
+ 		return error;
+ 	}
+ 
++	/* Simple Git Desktop: README.md, patch 34 */
++	writer->file.fsync_how = p_fsync_wanted(P_FSYNC_INDEX, 0);
++
+ 	writer->should_write = 1;
+ 
+ 	return 0;
+diff --git a/libgit2/src/libgit2/indexer.c b/libgit2/src/libgit2/indexer.c
+index 902bdf60..81aba404 100644
+--- a/libgit2/src/libgit2/indexer.c
++++ b/libgit2/src/libgit2/indexer.c
+@@ -43,8 +43,8 @@ struct git_indexer {
+ 		pack_committed :1,
+ 		have_stream :1,
+ 		have_delta :1,
+-		do_fsync :1,
+ 		do_verify :1;
++	int fsync_how; /* Simple Git Desktop: README.md, patch 34 */
+ 	git_oid_t oid_type;
+ 	struct git_pack_header hdr;
+ 	struct git_pack_file *pack;
+@@ -196,8 +196,8 @@ static int indexer_new(
+ 
+ 	idx->do_verify = opts.verify;
+ 
+-	if (git_repository__fsync_gitdir)
+-		idx->do_fsync = 1;
++	idx->fsync_how = p_fsync_wanted(P_FSYNC_PACK,
++		git_repository__fsync_gitdir ? P_FSYNC_HOW_LIBGIT2 : 0);
+ 
+ 	error = git_str_joinpath(&path, prefix, suff);
+ 	if (error < 0)
+@@ -253,7 +253,7 @@ int git_indexer_new(
+ 
+ void git_indexer__set_fsync(git_indexer *idx, int do_fsync)
+ {
+-	idx->do_fsync = !!do_fsync;
++	idx->fsync_how = p_fsync_wanted(P_FSYNC_PACK, do_fsync ? P_FSYNC_HOW_LIBGIT2 : 0);
+ }
+ 
+ /* Try to store the delta so we can try to resolve it later */
+@@ -1324,10 +1324,9 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
+ 	if (git_str_oom(&filename))
+ 		return -1;
+ 
+-	if (git_filebuf_open(&index_file, filename.ptr,
+-		filebuf_hash | (idx->do_fsync ? GIT_FILEBUF_FSYNC : 0),
+-		idx->mode) < 0)
++	if (git_filebuf_open(&index_file, filename.ptr, filebuf_hash, idx->mode) < 0)
+ 		goto on_error;
++	index_file.fsync_how = idx->fsync_how;
+ 
+ 	/* Write out the header */
+ 	hdr.idx_signature = htonl(PACK_IDX_SIGNATURE);
+@@ -1410,7 +1409,8 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
+ 	}
+ #endif
+ 
+-	if (idx->do_fsync && p_fsync(idx->pack->mwf.fd) < 0) {
++	if ((idx->fsync_how & P_FSYNC_HOW_FILE) &&
++	    p_fsync_how(idx->pack->mwf.fd, idx->fsync_how) < 0) {
+ 		git_error_set(GIT_ERROR_OS, "failed to fsync packfile");
+ 		goto on_error;
+ 	}
+@@ -1431,7 +1431,7 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
+ 		goto on_error;
+ 
+ 	/* And fsync the parent directory if we're asked to. */
+-	if (idx->do_fsync &&
++	if ((idx->fsync_how & P_FSYNC_HOW_FOLDER) &&
+ 		git_futils_fsync_parent(git_str_cstr(&filename)) < 0)
+ 		goto on_error;
+ 
+diff --git a/libgit2/src/libgit2/odb_loose.c b/libgit2/src/libgit2/odb_loose.c
+index 9ea2f937..7bad56c1 100644
+--- a/libgit2/src/libgit2/odb_loose.c
++++ b/libgit2/src/libgit2/odb_loose.c
+@@ -864,13 +864,23 @@ static int filebuf_flags(loose_backend *backend)
+ 	int flags = GIT_FILEBUF_TEMPORARY |
+ 		(backend->options.compression_level << GIT_FILEBUF_DEFLATE_SHIFT);
+ 
+-	if ((backend->options.flags & GIT_ODB_BACKEND_LOOSE_FSYNC) ||
+-	    git_repository__fsync_gitdir)
+-		flags |= GIT_FILEBUF_FSYNC;
+-
+ 	return flags;
+ }
+ 
++/* Simple Git Desktop: README.md, patch 34 */
++static int filebuf_open(git_filebuf *file, const char *path, loose_backend *backend)
++{
++	int libgit2 = (backend->options.flags & GIT_ODB_BACKEND_LOOSE_FSYNC) ||
++		git_repository__fsync_gitdir ? P_FSYNC_HOW_LIBGIT2 : 0;
++
++	if (git_filebuf_open(file, path, filebuf_flags(backend),
++			backend->options.file_mode) < 0)
++		return -1;
++
++	file->fsync_how = p_fsync_wanted(P_FSYNC_OBJECT, libgit2);
++	return 0;
++}
++
+ static int loose_backend__writestream(git_odb_stream **stream_out, git_odb_backend *_backend, git_object_size_t length, git_object_t type)
+ {
+ 	loose_backend *backend;
+@@ -900,8 +910,7 @@ static int loose_backend__writestream(git_odb_stream **stream_out, git_odb_backe
+ 	stream->stream.mode = GIT_STREAM_WRONLY;
+ 
+ 	if (git_str_joinpath(&tmp_path, backend->objects_dir, "tmp_object") < 0 ||
+-		git_filebuf_open(&stream->fbuf, tmp_path.ptr, filebuf_flags(backend),
+-			backend->options.file_mode) < 0 ||
++		filebuf_open(&stream->fbuf, tmp_path.ptr, backend) < 0 ||
+ 		stream->stream.write((git_odb_stream *)stream, hdr, hdrlen) < 0)
+ 	{
+ 		git_filebuf_cleanup(&stream->fbuf);
+@@ -1122,8 +1131,7 @@ static int loose_backend__write(git_odb_backend *_backend, const git_oid *oid, c
+ 		goto cleanup;
+ 
+ 	if (git_str_joinpath(&final_path, backend->objects_dir, "tmp_object") < 0 ||
+-		git_filebuf_open(&fbuf, final_path.ptr, filebuf_flags(backend),
+-			backend->options.file_mode) < 0)
++		filebuf_open(&fbuf, final_path.ptr, backend) < 0)
+ 	{
+ 		error = -1;
+ 		goto cleanup;
+diff --git a/libgit2/src/libgit2/refdb_fs.c b/libgit2/src/libgit2/refdb_fs.c
+index e728838c..aaceb455 100644
+--- a/libgit2/src/libgit2/refdb_fs.c
++++ b/libgit2/src/libgit2/refdb_fs.c
+@@ -315,15 +315,16 @@ static uint32_t refdb_fs_get_direach_flags(refdb_fs_backend *backend)
+ 	return flags;
+ }
+ 
+-static bool refdb_fs_should_fsync(refdb_fs_backend *backend)
++/* The P_FSYNC_HOW bits for this kind of file (README.md, patch 34) */
++static int refdb_fs_fsync_how(refdb_fs_backend *backend, int kind)
+ {
+ 	int t;
+ 
+ 	if ((!git_repository__configmap_lookup(&t, backend->repo, GIT_CONFIGMAP_FSYNCOBJECTFILES) && t) ||
+ 	     git_repository__fsync_gitdir)
+-		return true;
++		return p_fsync_wanted(kind, P_FSYNC_HOW_LIBGIT2);
+ 
+-	return false;
++	return p_fsync_wanted(kind, 0);
+ }
+ 
+ static int _dirent_loose_load(void *payload, git_str *full_path)
+@@ -1261,10 +1262,9 @@ static int loose_lock(git_filebuf *file, refdb_fs_backend *backend, const char *
+ 		return error;
+ 
+ 	filebuf_flags = GIT_FILEBUF_CREATE_LEADING_DIRS;
+-	if (refdb_fs_should_fsync(backend))
+-		filebuf_flags |= GIT_FILEBUF_FSYNC;
+-
+ 	error = git_filebuf_open(file, ref_path.ptr, filebuf_flags, GIT_REFS_FILE_MODE);
++	if (!error)
++		file->fsync_how = refdb_fs_fsync_how(backend, P_FSYNC_REFERENCE);
+ 
+ 	if (error == GIT_EDIRECTORY)
+ 		git_error_set(GIT_ERROR_REFERENCE, "cannot lock ref '%s', there are refs beneath that folder", name);
+@@ -1517,12 +1517,10 @@ static int packed_write(refdb_fs_backend *backend)
+ 	if ((error = git_sortedcache_wlock(refcache)) < 0)
+ 		return error;
+ 
+-	if (refdb_fs_should_fsync(backend))
+-		open_flags = GIT_FILEBUF_FSYNC;
+-
+ 	/* Open the file! */
+ 	if ((error = git_filebuf_open(&pack_file, git_sortedcache_path(refcache), open_flags, GIT_PACKEDREFS_FILE_MODE)) < 0)
+ 		goto fail;
++	pack_file.fsync_how = refdb_fs_fsync_how(backend, P_FSYNC_REFERENCE);
+ 
+ 	/* Packfiles have a header... apparently
+ 	 * This is in fact not required, but we might as well print it
+@@ -2471,7 +2469,7 @@ static int reflog_append(
+ 
+ 	open_flags = O_WRONLY | O_CREAT | O_APPEND;
+ 
+-	if (refdb_fs_should_fsync(backend))
++	if (refdb_fs_fsync_how(backend, P_FSYNC_REFLOG))
+ 		open_flags |= O_FSYNC;
+ 
+ 	error = git_futils_writebuffer(&buf, git_str_cstr(&path), open_flags, GIT_REFLOG_FILE_MODE);
+diff --git a/libgit2/src/util/filebuf.c b/libgit2/src/util/filebuf.c
+index 10e1b4df..77632baf 100644
+--- a/libgit2/src/util/filebuf.c
++++ b/libgit2/src/util/filebuf.c
+@@ -288,7 +288,7 @@ int git_filebuf_open_withsize(git_filebuf *file, const char *path, int flags, mo
+ 		file->do_not_buffer = true;
+ 
+ 	if (flags & GIT_FILEBUF_FSYNC)
+-		file->do_fsync = true;
++		file->fsync_how = P_FSYNC_HOW_LIBGIT2;
+ 
+ 	file->buf_size = size;
+ 	file->buf_pos = 0;
+@@ -434,7 +434,7 @@ int git_filebuf_commit(git_filebuf *file)
+ 
+ 	file->fd_is_open = false;
+ 
+-	if (file->do_fsync && p_fsync(file->fd) < 0) {
++	if ((file->fsync_how & P_FSYNC_HOW_FILE) && p_fsync_how(file->fd, file->fsync_how) < 0) {
+ 		git_error_set(GIT_ERROR_OS, "failed to fsync '%s'", file->path_lock);
+ 		goto on_error;
+ 	}
+@@ -459,7 +459,7 @@ int git_filebuf_commit(git_filebuf *file)
+ 		goto on_error;
+ 	}
+ 
+-	if (file->do_fsync && git_futils_fsync_parent(file->path_original) < 0)
++	if ((file->fsync_how & P_FSYNC_HOW_FOLDER) && git_futils_fsync_parent(file->path_original) < 0)
+ 		goto on_error;
+ 
+ 	file->did_rename = true;
+diff --git a/libgit2/src/util/filebuf.h b/libgit2/src/util/filebuf.h
+index 93f7d5f8..2df3191e 100644
+--- a/libgit2/src/util/filebuf.h
++++ b/libgit2/src/util/filebuf.h
+@@ -51,7 +51,8 @@ struct git_filebuf {
+ 	bool created_lock;
+ 	bool did_rename;
+ 	bool do_not_buffer;
+-	bool do_fsync;
++	/* Simple Git Desktop: P_FSYNC_HOW bits (README.md, patch 34) */
++	int fsync_how;
+ 	/*
+ 	 * Simple Git Desktop: put a lock file in place with one rename, as Git
+ 	 * does, not with a link and an unlink (README.md, patch 28). A file
+diff --git a/libgit2/src/util/posix.c b/libgit2/src/util/posix.c
+index cfc0e075..b9593751 100644
+--- a/libgit2/src/util/posix.c
++++ b/libgit2/src/util/posix.c
+@@ -13,6 +13,34 @@
+ 
+ size_t p_fsync__cnt = 0;
+ 
++/* Simple Git Desktop: README.md, patch 34 */
++static p_fsync_wanted_fn fsync_wanted = NULL;
++static p_fsync_flush_fn fsync_flush = NULL;
++
++void p_fsync_set_policy(p_fsync_wanted_fn wanted, p_fsync_flush_fn flush)
++{
++	fsync_flush = flush;
++	fsync_wanted = wanted;
++}
++
++int p_fsync_wanted(int kind, int otherwise)
++{
++	return fsync_wanted ? fsync_wanted(kind) : otherwise;
++}
++
++int p_fsync_how(int fd, int how)
++{
++	if (!fsync_flush)
++		return p_fsync(fd);
++
++	p_fsync__cnt++;
++#ifdef GIT_WIN32
++	return fsync_flush((intptr_t)_get_osfhandle(fd), how);
++#else
++	return fsync_flush((intptr_t)fd, how);
++#endif
++}
++
+ #ifndef GIT_WIN32
+ 
+ #ifdef NO_ADDRINFO
+diff --git a/libgit2/src/util/posix.h b/libgit2/src/util/posix.h
+index 74707453..b81053f8 100644
+--- a/libgit2/src/util/posix.h
++++ b/libgit2/src/util/posix.h
+@@ -148,6 +148,34 @@ extern int git__mmap_alignment(size_t *page_size);
+  */
+ extern size_t p_fsync__cnt;
+ 
++/*
++ * Simple Git Desktop (README.md, patch 34): which files are flushed to the
++ * disk, and how, is the application's to say, for each file. `wanted` gets
++ * the kind of file and answers with the P_FSYNC_HOW bits (0: not at all),
++ * `flush` flushes one open file. Without them libgit2 does what it always
++ * did.
++ */
++#define P_FSYNC_OBJECT    1 /* a loose object */
++#define P_FSYNC_PACK      2 /* a pack and its index */
++#define P_FSYNC_REFERENCE 3 /* a loose reference, packed-refs */
++#define P_FSYNC_REFLOG    4
++#define P_FSYNC_INDEX     5
++
++#define P_FSYNC_HOW_FILE     (1 << 0) /* the file */
++#define P_FSYNC_HOW_FOLDER   (1 << 1) /* the folder it is renamed into */
++#define P_FSYNC_HOW_WRITEOUT (1 << 2) /* with FILE: only handed to the drive */
++#define P_FSYNC_HOW_LIBGIT2  (P_FSYNC_HOW_FILE | P_FSYNC_HOW_FOLDER)
++
++typedef int (*p_fsync_wanted_fn)(int kind);
++typedef int (*p_fsync_flush_fn)(intptr_t file, int how);
++
++GIT_EXTERN(void) p_fsync_set_policy(p_fsync_wanted_fn wanted, p_fsync_flush_fn flush);
++
++/* What the application says for this kind; `otherwise` when it says nothing. */
++extern int p_fsync_wanted(int kind, int otherwise);
++/* 0, or -1 with errno set. */
++extern int p_fsync_how(int fd, int how);
++
+ /**
+  * Platform-dependent methods
+  */
+```
+
+### 33. pack-objects.c (Cancel while a pack is made)
+
+Patch 30 asks the application while a connection waits. Before a push sends its first byte libgit2 counts the objects and
+searches for deltas, which takes seconds to minutes for a large push, and a cancel had no effect until then. The same question
+(`git_server_wait__check`) is now asked for each object that is counted, before each comparison of two objects, and before each
+object that is written. It is asked on the thread of the operation; a search with several threads, which the app does not use,
+is not stopped.
+
+Test: `cargo test -p sgd_core --test native_cancel_waits`, with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`.
+
+```diff
+--- a/libgit2/src/libgit2/pack-objects.c
++++ b/libgit2/src/libgit2/pack-objects.c
+@@ -17,6 +17,7 @@
+ #include "util.h"
+ #include "revwalk.h"
+ #include "commit_list.h"
++#include "streams/socket.h"
+ 
+ #include "git2/pack.h"
+ #include "git2/commit.h"
+@@ -327,6 +328,10 @@ static int write_object(
+ 
+ 	oid_size = git_oid_size(pb->oid_type);
+ 
++	/* Simple Git Desktop: and the writing, whoever takes the pack */
++	if ((error = git_server_wait__check(0, 0)) < 0)
++		return error;
++
+ 	/*
+ 	 * If we have a delta base, let's use the delta to save space.
+ 	 * Otherwise load the whole object. 'data' ends up pointing to
+@@ -1033,6 +1038,10 @@ static int find_deltas(git_packbuilder *pb, git_pobject **list,
+ 			if (!m->object)
+ 				break;
+ 
++			/* Simple Git Desktop: and the search for deltas */
++			if ((error = git_server_wait__check(0, 0)) < 0)
++				goto on_error;
++
+ 			if (try_delta(pb, n, m, max_depth, &mem_usage, &ret) < 0)
+ 				goto on_error;
+ 			if (ret < 0)
+@@ -1605,6 +1614,10 @@ static int retrieve_object(struct walk_object **out, git_packbuilder *pb, const
+ 	struct walk_object *obj;
+ 	int error;
+ 
++	/* Simple Git Desktop: a cancel ends the counting, too (each object comes by here) */
++	if ((error = git_server_wait__check(0, 0)) < 0)
++		return error;
++
+ 	error = git_packbuilder_walk_objectmap_get(&obj, &pb->walk_objects, id);
+ 
+ 	if (error == GIT_ENOTFOUND) {
+```
+
+### 36. tree.c (a tree never loses one of a file and a folder of one name)
+
+(33 and 35 are other changes.) An index can hold both `h` and `h/x` when another program wrote it so. Git writes no tree
+of it ("You have both h and h/x", `verify_cache` in cache-tree.c). libgit2 put both names into one table, where the
+second replaced the first, and wrote a tree without the file: a commit then lost it with no word. The patch stops there
+with Git's words. `crates/sgd_core/tests/native_stash_push.rs` tests it with a commit and a stash.
+
+```diff
+diff --git a/libgit2/src/libgit2/tree.c b/libgit2/src/libgit2/tree.c
+index 9bfd5e19..2b3b37ec 100644
+--- a/libgit2/src/libgit2/tree.c
++++ b/libgit2/src/libgit2/tree.c
+@@ -606,6 +606,22 @@ static int append_entry(
+ 	return 0;
+ }
+ 
++/* As Git (cache-tree.c, verify_cache): a tree cannot hold a file and a folder of one name */
++static int check_file_and_folder(
++	git_treebuilder *bld,
++	const char *dirname,
++	const char *name)
++{
++	const char *slash = *dirname ? "/" : "";
++
++	if (git_treebuilder_get(bld, name) == NULL)
++		return 0;
++
++	git_error_set(GIT_ERROR_INDEX, "You have both %s%s%s and %s%s%s/",
++		dirname, slash, name, dirname, slash, name);
++	return -1;
++}
++
+ static int write_tree(
+ 	git_oid *oid,
+ 	git_repository *repo,
+@@ -686,12 +702,14 @@ static int write_tree(
+ 				last_comp = subdir;
+ 			}
+ 
+-			error = append_entry(bld, last_comp, &sub_oid, S_IFDIR, true);
++			if ((error = check_file_and_folder(bld, dirname, last_comp)) == 0)
++				error = append_entry(bld, last_comp, &sub_oid, S_IFDIR, true);
+ 			git__free(subdir);
+ 			if (error < 0)
+ 				goto on_error;
+ 		} else {
+-			error = append_entry(bld, filename, &entry->id, entry->mode, true);
++			if ((error = check_file_and_folder(bld, dirname, filename)) == 0)
++				error = append_entry(bld, filename, &entry->id, entry->mode, true);
+ 			if (error < 0)
+ 				goto on_error;
+ 		}
+```
+
+### 38. fetch.c, repository.c and transports/local.c (the list a shallow history begins at)
+
+`shallow` names the commits a shallow history (`git clone --depth`) begins at. Without it the history looks damaged: `git log`
+and `git fsck` fail on the parents that are not there.
+
+- After every fetch `git_fetch_download_pack` replaces the list with what the transport names. The transport for folders and
+  `file://` named nothing, so a fetch deleted the list. Now, when no depth was asked for, what a transport names can only add
+  to the list, and with nothing new the file is not written at all. Only an answer to a fetch with a depth, which includes
+  "everything", may take entries out.
+- The list is the same for all worktrees, but was read and written in a linked worktree's own folder: the server was not told
+  that the repository is shallow. Now it is the common folder.
+- An error of writing the list was dropped. Now the fetch ends there, before a reference moves. The list is flushed to the disk
+  when packs are (patch 34), for the same reason: it has to be there before a reference names what it cuts off.
+- The transport for folders walked the history with a revision walk, which knows nothing of the list: a commit from before it,
+  whose child is here, counted as here and was not sent. When either side is shallow it now follows the parents each side has.
+  A clone of a shallow folder takes its list over; a fetch that would cut a history off that is here is refused, as Git
+  rejects those references ("shallow update not allowed").
+- Git's rejected fetch leaves the objects it got. libgit2 downloads nothing for a commit that is here, and would then move the
+  reference to a history without its beginning. `mark_local` now looks whether such a commit's parents are here.
+
+Not covered: the smart transports do not read the list that a server which is shallow itself sends (a clone from it ends with
+"invalid packet line", and nothing is left).
+
+Test: `cargo test -p sgd_core --test native_shallow`.
+
+```diff
+--- a/libgit2/src/libgit2/fetch.c
++++ b/libgit2/src/libgit2/fetch.c
+@@ -15,6 +15,8 @@
+ 
+ #include "oid.h"
+ #include "remote.h"
++#include "commit.h"
++#include "odb.h"
+ #include "refspec.h"
+ #include "pack.h"
+ #include "repository.h"
+@@ -49,14 +51,52 @@ static int maybe_want(git_remote *remote, git_remote_head *head, git_refspec *ta
+ 	return git_vector_insert(&remote->refs, head);
+ }
+ 
++/*
++ * Whether a commit the history of a shallow remote begins at is here without
++ * its parents, and the history here does not begin there. A fetch that was
++ * rejected for that reason leaves its objects (Git's does): the commit of a
++ * reference can then be here while what it leads to is not.
++ */
++static int cut_off(bool *out, git_remote *remote, git_odb *odb)
++{
++	git_oidarray named = { NULL };
++	git_commit *commit;
++	unsigned int parent;
++	size_t i;
++	int error;
++
++	*out = false;
++
++	if ((error = remote->transport->shallow_roots(&named, remote->transport)) < 0)
++		return error;
++
++	for (i = 0; !*out && i < named.count; i++) {
++		if (!git_odb_exists_ext(odb, &named.ids[i], GIT_ODB_LOOKUP_NO_REFRESH))
++			continue;
++		/* (where the history begins here, too, it has no parents) */
++		if ((error = git_commit_lookup(&commit, remote->repo, &named.ids[i])) < 0)
++			break;
++		for (parent = 0; parent < git_commit_parentcount(commit); parent++) {
++			if (!git_odb_exists_ext(odb, git_commit_parent_id(commit, parent),
++				GIT_ODB_LOOKUP_NO_REFRESH))
++				*out = true;
++		}
++		git_commit_free(commit);
++	}
++
++	git_oidarray_dispose(&named);
++	return error;
++}
++
+ static int mark_local(git_remote *remote)
+ {
+ 	git_remote_head *head;
+ 	git_odb *odb;
+ 	size_t i;
+-	bool refreshed = false;
++	bool refreshed = false, cut = false;
+ 
+-	if (git_repository_odb__weakptr(&odb, remote->repo) < 0)
++	if (git_repository_odb__weakptr(&odb, remote->repo) < 0 ||
++	    cut_off(&cut, remote, odb) < 0)
+ 		return -1;
+ 
+ 	git_vector_foreach(&remote->refs, i, head) {
+@@ -70,7 +110,7 @@ static int mark_local(git_remote *remote)
+ 		 * do not look again: upstream read the folder of the packs
+ 		 * once for every reference a clone or a fetch is new to.
+ 		 */
+-		if (remote->nego.depth == GIT_FETCH_DEPTH_FULL &&
++		if (remote->nego.depth == GIT_FETCH_DEPTH_FULL && !cut &&
+ 		    git_odb_exists_ext(odb, &head->oid,
+ 			refreshed ? GIT_ODB_LOOKUP_NO_REFRESH : 0)) {
+ 			head->local = 1;
+@@ -213,6 +253,38 @@ int git_fetch_negotiate(git_remote *remote, const git_fetch_options *opts)
+ 	return error;
+ }
+ 
++/*
++ * The commits the history begins at now. Without a depth the server was not
++ * asked to change them, so what the transport names can only add some (a
++ * clone of a shallow repository): the list of the repository stays, and its
++ * file is not even written when there is nothing new.
++ */
++static int write_shallow_roots(git_remote *remote, git_oidarray *named)
++{
++	git_array_oid_t roots = GIT_ARRAY_INIT;
++	git_oidarray all;
++	size_t i, before;
++	int error;
++
++	if (remote->nego.depth != GIT_FETCH_DEPTH_FULL)
++		return git_repository__shallow_roots_write(remote->repo, named);
++
++	if ((error = git_repository__shallow_roots(&roots.ptr, &before, remote->repo)) < 0)
++		return error;
++	roots.size = roots.asize = before;
++
++	for (i = 0; !error && i < named->count; i++)
++		error = git_oidarray__add(&roots, &named->ids[i]);
++
++	if (!error && roots.size > before) {
++		git_oidarray__from_array(&all, &roots);
++		error = git_repository__shallow_roots_write(remote->repo, &all);
++	}
++
++	git_array_clear(roots);
++	return error;
++}
++
+ int git_fetch_download_pack(git_remote *remote)
+ {
+ 	git_oidarray shallow_roots = { NULL };
+@@ -226,7 +298,7 @@ int git_fetch_download_pack(git_remote *remote)
+ 	    (error = t->shallow_roots(&shallow_roots, t)) != 0)
+ 		return error;
+ 
+-	error = git_repository__shallow_roots_write(remote->repo, &shallow_roots);
++	error = write_shallow_roots(remote, &shallow_roots);
+ 
+ 	git_oidarray_dispose(&shallow_roots);
+ 	return error;
+--- a/libgit2/src/libgit2/repository.c
++++ b/libgit2/src/libgit2/repository.c
+@@ -957,7 +957,8 @@ static int load_grafts(git_repository *repo)
+ 
+ 	git_str_clear(&path);
+ 
+-	if ((error = git_str_joinpath(&path, repo->gitdir, "shallow")) < 0 ||
++	/* (one list for all worktrees) */
++	if ((error = git_str_joinpath(&path, repo->commondir, "shallow")) < 0 ||
+ 	    (error = git_grafts_open_or_refresh(&repo->shallow_grafts, path.ptr, repo->oid_type)) < 0)
+ 		goto error;
+ 
+@@ -3963,19 +3964,25 @@ int git_repository__shallow_roots_write(git_repository *repo, git_oidarray *root
+ 	filebuf_hash = git_filebuf_hash_flags(git_oid_algorithm(repo->oid_type));
+ 	GIT_ASSERT(filebuf_hash);
+ 
+-	if ((error = git_str_joinpath(&path, repo->gitdir, "shallow")) < 0)
++	if ((error = git_str_joinpath(&path, repo->commondir, "shallow")) < 0)
+ 		goto on_error;
+ 
+ 	if ((error = git_filebuf_open(&file, git_str_cstr(&path), filebuf_hash, 0666)) < 0)
+ 		goto on_error;
+ 
++	/* on the disk before a reference names what it cuts off, as the pack is */
++	file.fsync_how = p_fsync_wanted(P_FSYNC_PACK,
++		git_repository__fsync_gitdir ? P_FSYNC_HOW_LIBGIT2 : 0);
++
+ 	for (i = 0; i < roots->count; i++) {
+ 		git_oid_tostr(oid_str, sizeof(oid_str), &roots->ids[i]);
+ 		git_filebuf_write(&file, oid_str, git_oid_hexsize(repo->oid_type));
+ 		git_filebuf_write(&file, "\n", 1);
+ 	}
+ 
+-	git_filebuf_commit(&file);
++	/* (without the list the history looks damaged) */
++	if ((error = git_filebuf_commit(&file)) < 0)
++		goto on_error;
+ 
+ 	if ((error = load_grafts(repo)) < 0) {
+ 		error = -1;
+--- a/libgit2/src/libgit2/transports/local.c
++++ b/libgit2/src/libgit2/transports/local.c
+@@ -16,6 +16,9 @@
+ #include "push.h"
+ #include "remote.h"
+ #include "proxy.h"
++#include "hashmap_oid.h"
++#include "oidarray.h"
++#include "pool.h"
+ 
+ #include "git2/types.h"
+ #include "git2/net.h"
+@@ -42,6 +45,8 @@ typedef struct {
+ 	unsigned connected : 1,
+ 		have_refs : 1;
+ 	git_oid_t oid_type;
++	/* Simple Git Desktop: README.md, patch 38 */
++	git_array_oid_t shallow_roots;
+ } transport_local;
+ 
+ static void free_head(git_remote_head *head)
+@@ -202,6 +207,8 @@ static int local_connect(
+ 	int error;
+ 	transport_local *t = (transport_local *)transport;
+ 	const char *path;
++	git_oid *roots = NULL;
++	size_t i, roots_len = 0;
+ 	git_str buf = GIT_STR_INIT;
+ 
+ 	if (t->connected)
+@@ -236,6 +243,16 @@ static int local_connect(
+ 	if (store_refs(t) < 0)
+ 		return -1;
+ 
++	/* until something is downloaded: where the history begins there */
++	git_array_clear(t->shallow_roots);
++	error = git_repository__shallow_roots(&roots, &roots_len, repo);
++	for (i = 0; !error && i < roots_len; i++)
++		error = git_oidarray__add(&t->shallow_roots, &roots[i]);
++	git__free(roots);
++
++	if (error < 0)
++		return -1;
++
+ 	t->connected = 1;
+ 
+ 	return 0;
+@@ -325,8 +342,11 @@ static int local_shallow_roots(
+ 	git_oidarray *out,
+ 	git_transport *transport)
+ {
+-	GIT_UNUSED(out);
+-	GIT_UNUSED(transport);
++	transport_local *t = (transport_local *)transport;
++
++	/* (the caller frees them) */
++	git_oidarray__from_array(out, &t->shallow_roots);
++	git_array_init(t->shallow_roots);
+ 
+ 	return 0;
+ }
+@@ -573,6 +593,256 @@ static int foreach_reference_cb(git_reference *reference, void *payload)
+ 	return error;
+ }
+ 
++/*
++ * A fetch between two repositories of which one or both are shallow. The
++ * revision walk knows nothing of that: it takes every ancestor of what the
++ * receiver has for there, and does not say where the history begins.
++ */
++
++GIT_HASHSET_SETUP(oidset, const git_oid *, git_hashmap_oid_hashcode, git_oid_equal);
++
++typedef struct {
++	git_repository *from, *to;
++	git_packbuilder *pack;
++	git_pool pool;
++	/* the commits of the receiver, and the trees and blobs of those that
++	 * what is sent goes on from */
++	oidset has;
++	oidset has_objects;
++	oidset sent;
++	git_array_oid_t todo;
++} shallow_fetch;
++
++/* 1 when it is new in the set */
++static int shallow_add(shallow_fetch *f, oidset *set, const git_oid *id)
++{
++	git_oid *kept;
++
++	if (oidset_contains(set, id))
++		return 0;
++
++	kept = git_pool_malloc(&f->pool, 1);
++	GIT_ERROR_CHECK_ALLOC(kept);
++	git_oid_cpy(kept, id);
++
++	return oidset_add(set, kept) < 0 ? -1 : 1;
++}
++
++static int shallow_push(git_array_oid_t *todo, const git_oid *id)
++{
++	git_oid *next = git_array_alloc(*todo);
++	GIT_ERROR_CHECK_ALLOC(next);
++	git_oid_cpy(next, id);
++	return 0;
++}
++
++/* The tree and everything in it: into `has_objects`, or into the pack. */
++static int shallow_tree(shallow_fetch *f, const git_oid *id, bool send)
++{
++	git_repository *repo = send ? f->from : f->to;
++	git_tree *tree = NULL;
++	size_t i, count;
++	int error;
++
++	if (send && oidset_contains(&f->has_objects, id))
++		return 0;
++	if ((error = shallow_add(f, send ? &f->sent : &f->has_objects, id)) <= 0)
++		return error;
++	if ((error = git_tree_lookup(&tree, repo, id)) < 0 ||
++	    (send && (error = git_packbuilder_insert(f->pack, id, NULL)) < 0))
++		goto done;
++
++	for (i = 0, count = git_tree_entrycount(tree); i < count; i++) {
++		const git_tree_entry *entry = git_tree_entry_byindex(tree, i);
++		const git_oid *entry_id = git_tree_entry_id(entry);
++
++		switch (git_tree_entry_type(entry)) {
++		case GIT_OBJECT_TREE:
++			error = shallow_tree(f, entry_id, send);
++			break;
++		case GIT_OBJECT_BLOB:
++			if (!send)
++				error = shallow_add(f, &f->has_objects, entry_id);
++			else if (!oidset_contains(&f->has_objects, entry_id) &&
++			         (error = shallow_add(f, &f->sent, entry_id)) > 0)
++				error = git_packbuilder_insert(f->pack, entry_id,
++					git_tree_entry_name(entry));
++			break;
++		default: /* a submodule's commit is not here */
++			break;
++		}
++
++		if (error < 0)
++			goto done;
++	}
++
++	error = 0;
++
++done:
++	git_tree_free(tree);
++	return error;
++}
++
++/* The commit `id` leads to; a tag on the way is sent, too. */
++static int shallow_want(shallow_fetch *f, const git_oid *id)
++{
++	git_object *object = NULL, *target = NULL;
++	int error;
++
++	if ((error = git_object_lookup(&object, f->from, id, GIT_OBJECT_ANY)) < 0)
++		return error;
++
++	while (git_object_type(object) == GIT_OBJECT_TAG) {
++		if ((error = git_packbuilder_insert(f->pack, git_object_id(object), NULL)) < 0 ||
++		    (error = git_tag_target(&target, (git_tag *)object)) < 0)
++			goto done;
++		git_object_free(object);
++		object = target;
++	}
++
++	if (git_object_type(object) == GIT_OBJECT_COMMIT)
++		error = shallow_push(&f->todo, git_object_id(object));
++	else
++		error = git_packbuilder_insert_recur(f->pack, git_object_id(object), NULL);
++
++done:
++	git_object_free(object);
++	return error;
++}
++
++static int shallow_have(git_reference *reference, void *payload)
++{
++	shallow_fetch *f = payload;
++	git_object *object = NULL;
++	int error = 0;
++
++	/* (a reference that leads to no commit has nothing to go on from) */
++	if (git_reference_type(reference) == GIT_REFERENCE_DIRECT &&
++	    git_reference_peel(&object, reference, GIT_OBJECT_COMMIT) == 0)
++		error = shallow_push(&f->todo, git_object_id(object));
++	else
++		git_error_clear();
++
++	git_object_free(object);
++	git_reference_free(reference);
++	return error;
++}
++
++static int shallow_insert(
++	transport_local *t,
++	git_repository *repo,
++	git_packbuilder *pack,
++	const git_oid *from_roots,
++	size_t from_roots_len)
++{
++	shallow_fetch f = { t->repo, repo, pack };
++	const git_fetch_negotiation *wants = &t->owner->nego;
++	git_commit *commit = NULL;
++	git_oid *next, id;
++	unsigned int parent;
++	size_t i;
++	int error;
++
++	if ((error = git_pool_init(&f.pool, sizeof(git_oid))) < 0)
++		return error;
++
++	/* what the receiver has, as far as its own list goes */
++	if ((error = git_reference_foreach(repo, shallow_have, &f)) < 0)
++		goto done;
++
++	while ((next = git_array_pop(f.todo)) != NULL) {
++		git_oid_cpy(&id, next);
++
++		if ((error = shallow_add(&f, &f.has, &id)) < 0)
++			goto done;
++		if (!error)
++			continue;
++		/* (a damaged history is not the fetch's to judge) */
++		if (git_commit_lookup(&commit, repo, &id) < 0) {
++			git_error_clear();
++			continue;
++		}
++		for (parent = 0; parent < git_commit_parentcount(commit); parent++) {
++			if ((error = shallow_push(&f.todo, git_commit_parent_id(commit, parent))) < 0)
++				goto done;
++		}
++		git_commit_free(commit);
++		commit = NULL;
++	}
++
++	/* first the commits to send, so that what they go on from is known */
++	for (i = 0; i < wants->refs_len; i++) {
++		if (!wants->refs[i]->local &&
++		    (error = shallow_want(&f, &wants->refs[i]->oid)) < 0)
++			goto done;
++	}
++
++	for (i = 0; i < f.todo.size; i++) {
++		git_oid_cpy(&id, &f.todo.ptr[i]);
++
++		if (oidset_contains(&f.has, &id)) {
++			if ((error = git_commit_lookup(&commit, repo, &id)) < 0 ||
++			    (error = shallow_tree(&f, git_commit_tree_id(commit), false)) < 0)
++				goto done;
++		} else {
++			if ((error = shallow_add(&f, &f.sent, &id)) < 0)
++				goto done;
++			if (!error)
++				continue;
++			if ((error = git_packbuilder_insert(pack, &id, NULL)) < 0 ||
++			    (error = git_commit_lookup(&commit, t->repo, &id)) < 0)
++				goto done;
++			for (parent = 0; parent < git_commit_parentcount(commit); parent++) {
++				if ((error = shallow_push(&f.todo, git_commit_parent_id(commit, parent))) < 0)
++					goto done;
++			}
++		}
++		git_commit_free(commit);
++		commit = NULL;
++	}
++
++	for (i = 0; i < f.todo.size; i++) {
++		if (oidset_contains(&f.has, &f.todo.ptr[i]))
++			continue;
++		if ((error = git_commit_lookup(&commit, t->repo, &f.todo.ptr[i])) < 0 ||
++		    (error = shallow_tree(&f, git_commit_tree_id(commit), true)) < 0)
++			goto done;
++		git_commit_free(commit);
++		commit = NULL;
++	}
++
++	/*
++	 * Where the sender's history begins, the receiver's does now. Git takes
++	 * that over for a clone only; a fetch that needs it is rejected.
++	 */
++	for (i = 0; i < from_roots_len; i++) {
++		if (!oidset_contains(&f.sent, &from_roots[i]))
++			continue;
++
++		if (oidset_size(&f.has) > 0) {
++			git_error_set(GIT_ERROR_NET,
++				"the remote is a shallow repository, and its history "
++				"begins after what is here: shallow update not allowed");
++			error = GIT_ENOTSUPPORTED;
++			goto done;
++		}
++		git_oid_cpy(&id, &from_roots[i]);
++		if ((error = git_oidarray__add(&t->shallow_roots, &id)) < 0)
++			goto done;
++	}
++
++	error = 0;
++
++done:
++	git_commit_free(commit);
++	git_array_clear(f.todo);
++	oidset_dispose(&f.has);
++	oidset_dispose(&f.has_objects);
++	oidset_dispose(&f.sent);
++	git_pool_clear(&f.pool);
++	return error;
++}
++
+ static int local_download_pack(
+ 		git_transport *transport,
+ 		git_repository *repo,
+@@ -588,6 +858,18 @@ static int local_download_pack(
+ 	git_odb *odb = NULL;
+ 	git_str progress_info = GIT_STR_INIT;
+ 	foreach_data data = {0};
++	git_oid *from_roots = NULL, *to_roots = NULL;
++	size_t from_roots_len = 0, to_roots_len = 0;
++
++	/* the list the receiver has stays, whatever comes */
++	git_array_clear(t->shallow_roots);
++	if ((error = git_repository__shallow_roots(&from_roots, &from_roots_len, t->repo)) < 0 ||
++	    (error = git_repository__shallow_roots(&to_roots, &to_roots_len, repo)) < 0)
++		goto cleanup;
++	for (i = 0; i < to_roots_len; i++) {
++		if ((error = git_oidarray__add(&t->shallow_roots, &to_roots[i])) < 0)
++			goto cleanup;
++	}
+ 
+ 	if ((error = git_revwalk_new(&walk, t->repo)) < 0)
+ 		goto cleanup;
+@@ -604,6 +886,12 @@ static int local_download_pack(
+ 	stats->received_objects = 0;
+ 	stats->received_bytes = 0;
+ 
++	if (from_roots_len || to_roots_len) {
++		if ((error = shallow_insert(t, repo, pack, from_roots, from_roots_len)) < 0)
++			goto cleanup;
++		goto counted;
++	}
++
+ 	git_vector_foreach(&t->refs, i, rhead) {
+ 		git_object *obj;
+ 		if ((error = git_object_lookup(&obj, t->repo, &rhead->oid, GIT_OBJECT_ANY)) < 0)
+@@ -627,6 +915,7 @@ static int local_download_pack(
+ 	if ((error = git_packbuilder_insert_walk(pack, walk)))
+ 		goto cleanup;
+ 
++counted:
+ 	if (t->connect_opts.callbacks.sideband_progress) {
+ 		if ((error = git_str_printf(
+ 				&progress_info,
+@@ -685,6 +974,8 @@ cleanup:
+ 	git_str_dispose(&progress_info);
+ 	git_packbuilder_free(pack);
+ 	git_revwalk_free(walk);
++	git__free(from_roots);
++	git__free(to_roots);
+ 	return error;
+ }
+ 
+@@ -730,6 +1021,8 @@ static void local_free(git_transport *transport)
+ 	/* Close the transport, if it's still open. */
+ 	local_close(transport);
+ 
++	git_array_clear(t->shallow_roots);
++
+ 	/* Free the transport */
+ 	git__free(t);
+ }
+
+### 39. lib.rs (a clone takes the object format of its source)
+
+A clone makes its empty repository before it connects, and learns the object format of the server from the first lines the
+server sends. libgit2's own clone then calls `git_repository__set_objectformat` (`repository.c`, declared in the internal
+`repository.h`). The app fetches into the new repository itself, so it needs the same function: this declares it. No C source
+changes. `Repository::set_empty_object_format` in `third_party/git2/src/repo.rs` is the only caller; it refuses a repository
+that holds an object or a reference, which the function itself does not look at closely enough.
+
+```diff
+--- a/lib.rs
++++ b/lib.rs
+@@ -2650,6 +2650,11 @@
+     pub fn git_repository_set_index(repo: *mut git_repository, index: *mut git_index) -> c_int;
+ 
+     pub fn git_repository_oid_type(repo: *mut git_repository) -> git_oid_t;
++    // Simple Git Desktop: libgit2's own clone uses it (repository.h); see README.md, section 39.
++    pub fn git_repository__set_objectformat(
++        repo: *mut git_repository,
++        oid_type: git_oid_t,
++    ) -> c_int;
+ 
+     pub fn git_repository_message(buf: *mut git_buf, repo: *mut git_repository) -> c_int;
+ 
+
+```
+
+### 35. util/futils.c, checkout.c and remote.c (the error that comes first at close)
+
+On a network disk (NFS, SMB) "no space left", "quota exceeded" or an input/output error can come first from closing a file that
+was written. Most of libgit2 looks at that; three places did not (a fourth, the list a shallow history begins at, is in patch 38):
+
+- `cp_by_fd`, which copies the objects of a local clone, dropped it: the object was cut off and the clone succeeded. Now it is an
+  error, and the copy is deleted, because `clone.c` tries a second time after an error and keeps the files that are there.
+- `checkout_stream_close` returned it without a message.
+- `write_add_refspec` answered 0 after any error of writing the configuration: a clone could succeed with an `origin` that has no
+  `fetch` setting, and later fetches bring no branches.
+
+Test: `cargo test -p sgd_core --test close_errors` (Linux; it has a `close` of its own).
+
+```diff
+--- a/libgit2/src/libgit2/checkout.c
++++ b/libgit2/src/libgit2/checkout.c
+@@ -1609,7 +1609,13 @@ static int checkout_stream_close(git_writestream *s)
+ 	GIT_ASSERT_ARG(stream->open);
+ 
+ 	stream->open = 0;
+-	return p_close(stream->fd);
++
++	if (p_close(stream->fd) < 0) {
++		git_error_set(GIT_ERROR_OS, "could not write to '%s'", stream->path);
++		return -1;
++	}
++
++	return 0;
+ }
+ 
+ static void checkout_stream_free(git_writestream *s)
+--- a/libgit2/src/libgit2/remote.c
++++ b/libgit2/src/libgit2/remote.c
+@@ -136,7 +136,7 @@ static int write_add_refspec(git_repository *repo, const char *name, const char
+ 
+ cleanup:
+ 	git_str_dispose(&var);
+-	return 0;
++	return error;
+ }
+ 
+ static int canonicalize_url(git_str *out, const char *in)
+--- a/libgit2/src/util/futils.c
++++ b/libgit2/src/util/futils.c
+@@ -953,7 +953,12 @@ static int cp_by_fd(int ifd, int ofd, bool close_fd_when_done)
+ 
+ 	if (close_fd_when_done) {
+ 		p_close(ifd);
+-		p_close(ofd);
++
++		/* (on a network disk "no space" can come from here first) */
++		if (p_close(ofd) < 0 && !error) {
++			git_error_set(GIT_ERROR_OS, "close error while copying file");
++			error = -1;
++		}
+ 	}
+ 
+ 	return error;
+@@ -961,7 +966,7 @@ static int cp_by_fd(int ifd, int ofd, bool close_fd_when_done)
+ 
+ int git_futils_cp(const char *from, const char *to, mode_t filemode)
+ {
+-	int ifd, ofd;
++	int ifd, ofd, error;
+ 
+ 	if ((ifd = git_futils_open_ro(from)) < 0)
+ 		return ifd;
+@@ -971,7 +976,11 @@ int git_futils_cp(const char *from, const char *to, mode_t filemode)
+ 		return git_fs_path_set_error(errno, to, "open for writing");
+ 	}
+ 
+-	return cp_by_fd(ifd, ofd, true);
++	/* (a local clone tries again after an error, and keeps what is there) */
++	if ((error = cp_by_fd(ifd, ofd, true)) < 0)
++		p_unlink(to);
++
++	return error;
+ }
+ 
+ int git_futils_touch(const char *path, time_t *when)
+
+```
+
+### 40. transports/http.c and winhttp.c (a redirect of the request with the body is refused by its address; a header Windows refuses)
+
+A server may answer the second request of a fetch or a push (the POST) with a redirect. libgit2 follows none there. On Linux and
+macOS its client said "unexpected redirect", without the address; WinHTTP's client refuses it with the address ("cannot redirect
+from ... to ..."), which the app shows as the refusal of a redirect to another server. Both do now. A redirect within the same
+server ends the operation as before, with "unexpected redirect". Nothing is sent to the new address in either case
+(`crates/sgd_core/tests/native_http_settings.rs`).
+
+When WinHTTP does not take a header of `http.extraHeader`, the message has its number in the list and the Windows error code,
+never its text.
+
+```diff
+--- a/libgit2/src/libgit2/transports/http.c
++++ b/libgit2/src/libgit2/transports/http.c
+@@ -268,7 +268,22 @@ static int handle_response(
+ 
+ 		return 0;
+ 	} else if (git_http_response_is_redirect(response)) {
+-		git_error_set(GIT_ERROR_HTTP, "unexpected redirect");
++		/*
++		 * Simple Git Desktop: an answer to the request that carries the body is never followed. When it leads to
++		 * another server it is refused by its address, as the first request's redirect is and as WinHTTP's client does.
++		 */
++		git_net_url moved = GIT_NET_URL_INIT;
++
++		error = response->location ? git_net_url_dup(&moved, &transport->server.url) : 0;
++
++		if (!error && response->location)
++			error = git_net_url_apply_redirect(&moved, response->location, true, NULL);
++
++		git_net_url_dispose(&moved);
++
++		if (!error)
++			git_error_set(GIT_ERROR_HTTP, "unexpected redirect");
++
+ 		return -1;
+ 	}
+ 
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -673,7 +673,10 @@ static int winhttp_stream_connect(winhttp_stream *s)
+ 				WINHTTP_ADDREQ_FLAG_ADD |
+ 				(is_first_of_its_name(&t->owner->connect_opts.custom_headers, i) ?
+ 					WINHTTP_ADDREQ_FLAG_REPLACE : 0))) {
+-				git_error_set(GIT_ERROR_OS, "failed to add a header to the request");
++				/* Simple Git Desktop: which one, and Windows' code; never what is in it */
++				DWORD code = GetLastError();
++				git_error_set(GIT_ERROR_OS, "failed to add header %u of http.extraHeader (Windows error %lu)",
++					(unsigned int)i + 1, code);
+ 				git__free(custom_header_wide);
+ 				/* Simple Git Desktop: it holds the header's length (see the proxy above) */
+ 				error = -1;
+```
+
+### 42. lib.rs (which names NTFS may take for .gitmodules)
+
+`git_path_is_gitfile` (`include/git2/sys/path.h`) says whether a name is one that a file system may take for `.gitmodules`, short
+names included. This declares it and its two enumerations. No C source changes. It reads the name up to its NUL byte, whatever
+the length says, so it needs a terminated one: `is_gitmodules_on_ntfs` in `third_party/git2/src/lib.rs`, the only caller, sees to that.
+
+```diff
+--- a/lib.rs
++++ b/lib.rs
+@@ -2571,6 +2571,23 @@ git_enum! {
+     }
+ }
+ 
++// Simple Git Desktop: git2/sys/path.h; see README.md, section 42.
++git_enum! {
++    pub enum git_path_gitfile {
++        GIT_PATH_GITFILE_GITIGNORE,
++        GIT_PATH_GITFILE_GITMODULES,
++        GIT_PATH_GITFILE_GITATTRIBUTES,
++    }
++}
++
++git_enum! {
++    pub enum git_path_fs {
++        GIT_PATH_FS_GENERIC,
++        GIT_PATH_FS_NTFS,
++        GIT_PATH_FS_HFS,
++    }
++}
++
+ extern "C" {
+     // threads
+     pub fn git_libgit2_init() -> c_int;
+@@ -5001,6 +5018,13 @@ extern "C" {
+     pub fn git_libgit2_version(major: *mut c_int, minor: *mut c_int, rev: *mut c_int) -> c_int;
+     pub fn git_libgit2_features() -> c_int;
+     pub fn git_libgit2_opts(option: c_int, ...) -> c_int;
++    // Simple Git Desktop: declared in git2/sys/path.h; see README.md, section 42.
++    pub fn git_path_is_gitfile(
++        path: *const c_char,
++        pathlen: size_t,
++        gitfile: git_path_gitfile,
++        fs: git_path_fs,
++    ) -> c_int;
+ 
+     // Worktrees
+     pub fn git_worktree_list(out: *mut git_strarray, repo: *mut git_repository) -> c_int;
+
+```
+
+### 32. streams/socket.c and socket.h, transports/smart.h, smart.c, smart_protocol.c and ssh_libssh2.c (a server that works may be silent)
+
+The read timeout ends a wait for a server that says nothing. Twice in an operation a living server can be silent for minutes:
+while it counts the objects of a fetch, and while it checks a pack that was pushed (its hooks run then, too). The operation
+ended there with a timeout, for a push after its pack had arrived.
+
+- The transport knows when the server works: from the start of a fetch's negotiation to the first bytes of the pack, and from
+  the end of a pushed pack to the end of the report. While it waits then for the server's next packet, the callback of patch
+  30 is told so (`GIT_SERVER_WAIT_WORKS`), and told again when the wait is over (`GIT_SERVER_WAIT_TALKS`). In the middle of a
+  packet, and while the client sends, silence is never work. A keepalive packet of the server is not the pack.
+- The callback is asked for the limit that counts now (`GIT_SERVER_WAIT_LIMIT`). The application gives none while the server
+  works, and the usual one otherwise.
+- That the other machine is gone is then noticed by TCP's keepalive, about 90 seconds after the last word. The first probe
+  goes out after 60 seconds of silence on every system. Then Linux and macOS send 3 probes 10 seconds apart, and Windows 10
+  probes 3 seconds apart (their number is fixed there). Before, this was set for IPv4 only; on macOS only the 60 seconds were
+  (the system's own 8 probes 75 seconds apart make it about 11 minutes), and nothing on Windows (two hours before the first).
+- An SSH server that took no more data of a push was waited for twice: after the time limit libgit2 closed the connection with
+  one more packet, which waited as long again. Nothing is sent now after a wait that was given up. A call of libssh2 that
+  took no bytes is no progress, either.
+- WinHTTP (http and https on Windows) is not covered: the read timeout counts there as before.
+
+Tests: `cargo test -p sgd_core --test native_server_at_work --test native_silent_server`, with
+`SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`. That a machine that is gone is noticed has no test.
+
+```diff
+--- a/libgit2/src/libgit2/streams/socket.c
++++ b/libgit2/src/libgit2/streams/socket.c
+@@ -48,6 +48,12 @@ bool git_server_wait__asks(void)
+ 	return server_wait_callback != NULL;
+ }
+ 
++void git_server_wait__tell(int what)
++{
++	if (server_wait_callback)
++		(void)server_wait_callback(what, 0);
++}
++
+ int git_server_wait__check(uint64_t waited, int limit)
+ {
+ 	if (server_wait_callback &&
+@@ -56,6 +62,10 @@ int git_server_wait__check(uint64_t waited, int limit)
+ 		return GIT_EUSER;
+ 	}
+ 
++	/* (0 has no limit of its own: nothing is asked) */
++	if (limit > 0 && server_wait_callback)
++		limit = server_wait_callback(GIT_SERVER_WAIT_LIMIT, limit);
++
+ 	return (limit > 0 && waited >= (uint64_t)limit) ? GIT_TIMEOUT : 0;
+ }
+ 
+@@ -340,7 +350,8 @@ static int socket_connect(git_stream *stream)
+ 		s = socket(p->ai_family, p->ai_socktype | SOCK_CLOEXEC, p->ai_protocol);
+ 
+ 		/* Enable TCP keepalive to detect dead connections */
+-		if (s != INVALID_SOCKET && p->ai_family == AF_INET) {
++		if (s != INVALID_SOCKET &&
++		    (p->ai_family == AF_INET || p->ai_family == AF_INET6)) {
+ 			int keepalive = 1;
+ 			if (setsockopt(s, SOL_SOCKET, SO_KEEPALIVE,
+ 			               (const char *)&keepalive, sizeof(keepalive)) == 0) {
+@@ -350,6 +361,15 @@ static int socket_connect(git_stream *stream)
+ 				setsockopt(s, IPPROTO_TCP, TCP_KEEPALIVE,
+ 				          &keepidle, sizeof(keepidle));
+ 				/* Note: TCP_CONNECTIONTIMEOUT (0x20) could also be set */
++#if defined(TCP_KEEPINTVL) && defined(TCP_KEEPCNT)
++				/* as on Linux (the system's own are 75 seconds and 8 probes) */
++				int keepintvl = 10;
++				int keepcnt = 3;
++				setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL,
++				          &keepintvl, sizeof(keepintvl));
++				setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT,
++				          &keepcnt, sizeof(keepcnt));
++#endif
+ #elif defined(__linux__)
+ 				/* Linux: Set idle, interval, and count */
+ 				int keepidle = 60;   /* Start probes after 60 seconds */
+@@ -361,6 +381,12 @@ static int socket_connect(git_stream *stream)
+ 				          &keepintvl, sizeof(keepintvl));
+ 				setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT,
+ 				          &keepcnt, sizeof(keepcnt));
++#elif defined(GIT_WIN32)
++				/* (two hours without this; ten probes, which is fixed) */
++				struct { u_long on, idle, interval; } probes = { 1, 60000, 3000 };
++				DWORD got = 0;
++				WSAIoctl(s, _WSAIOW(IOC_VENDOR, 4) /* SIO_KEEPALIVE_VALS */,
++				         &probes, sizeof(probes), NULL, 0, &got, NULL, NULL);
+ #endif
+ 			}
+ 		}
+--- a/libgit2/src/libgit2/streams/socket.h
++++ b/libgit2/src/libgit2/streams/socket.h
+@@ -24,11 +24,19 @@ extern int git_socket_stream_global_init(void);
+ 
+ /*
+  * Simple Git Desktop: who waits for a server is asked about it, on the thread
+- * that waits (README.md, patch 30).
++ * that waits (README.md, patches 30 and 32).
+  */
+ enum {
+ 	/* May the wait go on? Not 0: no, it ends with GIT_EUSER. */
+-	GIT_SERVER_WAIT_STOP = 0
++	GIT_SERVER_WAIT_STOP = 0,
++	/* How long may the server be silent now? `value` (milliseconds) is the
++	 * usual limit; the answer is the one that counts, 0 for no limit. */
++	GIT_SERVER_WAIT_LIMIT = 1,
++	/* News: from here silence is what a dead server or connection does. */
++	GIT_SERVER_WAIT_TALKS = 2,
++	/* News: what is waited for now can take the server long, in silence: it
++	 * counts the objects of a fetch, or checks a pack it was sent. */
++	GIT_SERVER_WAIT_WORKS = 3
+ };
+ 
+ typedef int (*git_server_wait_cb)(int what, int value);
+@@ -40,6 +48,7 @@ GIT_EXTERN(void) git_server_wait_set_callback(git_server_wait_cb callback);
+ #define GIT_SERVER_WAIT_SLICE 50
+ 
+ extern bool git_server_wait__asks(void);
++extern void git_server_wait__tell(int what);
+ 
+ /*
+  * After `waited` milliseconds of silence: 0 to go on, GIT_EUSER or GIT_TIMEOUT
+--- a/libgit2/src/libgit2/transports/smart.c
++++ b/libgit2/src/libgit2/transports/smart.c
+@@ -12,10 +12,12 @@
+ #include "refs.h"
+ #include "refspec.h"
+ #include "proxy.h"
++#include "streams/socket.h"
+ 
+ int git_smart__recv(transport_smart *t)
+ {
+ 	size_t bytes_read;
++	bool may_be_silent;
+ 	int ret;
+ 
+ 	GIT_ASSERT_ARG(t);
+@@ -26,11 +28,24 @@ int git_smart__recv(transport_smart *t)
+ 		return -1;
+ 	}
+ 
++	/*
++	 * Simple Git Desktop: a server that works may be silent before it says
++	 * the next thing, but not in the middle of one (what is left in the
++	 * buffer is a part of a packet).
++	 */
++	may_be_silent = t->server_works && t->buffer.len == 0;
++
++	if (may_be_silent)
++		git_server_wait__tell(GIT_SERVER_WAIT_WORKS);
++
+ 	ret = t->current_stream->read(t->current_stream,
+ 		git_staticstr_offset(&t->buffer),
+ 		git_staticstr_remain(&t->buffer),
+ 		&bytes_read);
+ 
++	if (may_be_silent)
++		git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
++
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -141,6 +156,9 @@ static int git_smart__connect(
+ 	git_vector symrefs;
+ 	git_smart_service_t service;
+ 
++	/* Simple Git Desktop: README.md, patch 32 */
++	t->server_works = false;
++
+ 	if (git_smart__reset_stream(t, true) < 0)
+ 		return -1;
+ 
+--- a/libgit2/src/libgit2/transports/smart.h
++++ b/libgit2/src/libgit2/transports/smart.h
+@@ -169,6 +169,12 @@ typedef struct {
+ 	git_vector common;
+ 	git_array_oid_t shallow_roots;
+ 	git_atomic32 cancelled;
++
++	/*
++	 * Simple Git Desktop: the server counts the objects of a fetch, or
++	 * checks a pack it was sent (README.md, patch 32).
++	 */
++	bool server_works;
+ 	packetsize_cb packetsize_cb;
+ 	void *packetsize_payload;
+ 	unsigned rpc : 1,
+--- a/libgit2/src/libgit2/transports/smart_protocol.c
++++ b/libgit2/src/libgit2/transports/smart_protocol.c
+@@ -425,6 +425,9 @@ int git_smart__negotiate_fetch(
+ 	    (error = setup_shallow_roots(&t->shallow_roots, wants)) < 0)
+ 		return error;
+ 
++	/* Simple Git Desktop: from here the server counts, until the pack comes */
++	t->server_works = true;
++
+ 	if ((error = git_pkt_buffer_wants(wants, &t->caps, &data)) < 0)
+ 		return error;
+ 
+@@ -633,6 +636,10 @@ static int no_sideband(
+ 			return GIT_EUSER;
+ 		}
+ 
++		/* Simple Git Desktop: the pack comes */
++		if (t->buffer.len > 0)
++			t->server_works = false;
++
+ 		if (writepack->append(writepack, t->buffer.data, t->buffer.len, stats) < 0)
+ 			return -1;
+ 
+@@ -748,6 +755,10 @@ int git_smart__download_pack(
+ 			} else if (pkt->type == GIT_PKT_DATA) {
+ 				git_pkt_data *p = (git_pkt_data *) pkt;
+ 
++				/* (empty ones only say that the server is alive) */
++				if (p->len)
++					t->server_works = false;
++
+ 				if (p->len)
+ 					error = writepack->append(writepack, p->data, p->len, stats);
+ 			} else if (pkt->type == GIT_PKT_FLUSH) {
+@@ -1257,8 +1268,15 @@ int git_smart__push(git_transport *transport, git_push *push)
+ 	 * we consider the pack to have been unpacked successfully */
+ 	if (!push->specs.length || !push->report_status)
+ 		push->unpack_ok = 1;
+-	else if ((error = parse_report(t, push)) < 0)
+-		goto done;
++	else {
++		/* Simple Git Desktop: the pack is out, and the server checks it */
++		t->server_works = true;
++		error = parse_report(t, push);
++		t->server_works = false;
++
++		if (error < 0)
++			goto done;
++	}
+ 
+ 	/* If progress is being reported write the final report */
+ 	if (cbs && cbs->push_transfer_progress) {
+--- a/libgit2/src/libgit2/transports/ssh_libssh2.c
++++ b/libgit2/src/libgit2/transports/ssh_libssh2.c
+@@ -36,6 +36,7 @@ typedef struct {
+ 	const char *cmd;
+ 	git_net_url url;
+ 	unsigned sent_command : 1;
++	bool given_up;
+ } ssh_stream;
+ 
+ typedef struct {
+@@ -204,12 +205,8 @@ static int ssh_stream_read(
+ 	return 0;
+ }
+ 
+-static int ssh_stream_write(
+-	git_smart_subtransport_stream *stream,
+-	const char *buffer,
+-	size_t len)
++static int ssh_stream_write_all(ssh_stream *s, const char *buffer, size_t len)
+ {
+-	ssh_stream *s = GIT_CONTAINER_OF(stream, ssh_stream, parent);
+ 	size_t off = 0;
+ 	ssize_t ret = 0;
+ 	uint64_t start;
+@@ -235,6 +232,19 @@ static int ssh_stream_write(
+ 		if (ret < 0)
+ 			break;
+ 
++		/* nothing taken: as long a silence as any other */
++		if (ret == 0 && len > 0) {
++			if ((error = git_server_wait__check(
++					git_time_monotonic() - start,
++					git_socket_stream__timeout)) < 0) {
++				if (error == GIT_TIMEOUT)
++					git_error_set(GIT_ERROR_SSH,
++						"SSH server took no more data: timed out");
++				return error;
++			}
++			continue;
++		}
++
+ 		off += ret;
+ 		start = git_time_monotonic();
+ 
+@@ -251,6 +261,28 @@ static int ssh_stream_write(
+ 	return 0;
+ }
+ 
++static int ssh_stream_write(
++	git_smart_subtransport_stream *stream,
++	const char *buffer,
++	size_t len)
++{
++	ssh_stream *s = GIT_CONTAINER_OF(stream, ssh_stream, parent);
++	int error;
++
++	/*
++	 * Simple Git Desktop: git_smart__close says goodbye with one more
++	 * packet. After a write that was given up it would wait as long again
++	 * (and libssh2 would go on with the packet it was at, not with this
++	 * one). The error that was reported stays.
++	 */
++	if (s->given_up)
++		return -1;
++
++	error = ssh_stream_write_all(s, buffer, len);
++	s->given_up = (error == GIT_TIMEOUT || error == GIT_EUSER);
++	return error;
++}
++
+ static void ssh_stream_free(git_smart_subtransport_stream *stream)
+ {
+ 	ssh_stream *s = GIT_CONTAINER_OF(stream, ssh_stream, parent);
+```
+
+### 51. sys/stream.h, streams/socket.c and openssl.c, transports/http.c, httpclient.c, httpclient.h and httpparser.h (a push goes out on the list's connection)
+
+A push asks for the server's list of references and then sends its request. Patch 14 gave that request a new connection always,
+because a connection that was idle may have been closed without anybody having seen it, and a push must not be sent twice. With
+a server 60 ms away that cost a push one round trip over http and two over https, which Git does not have.
+
+It goes out on the connection of the list now (`may_reuse_connection`), when all of this is so:
+
+- the request before it on this transport was the list for this push (`last_service`);
+- the answer was HTTP/1.1, allowed another request, and was read to its end;
+- its last byte came at most a second ago (`last_read`, the clock that is never set back);
+- a look at the connection, without waiting, shows neither its end nor anything to be read (`is_quiet`). With TLS any byte
+  counts, also a session ticket. A stream that cannot tell (none of ours) counts as not quiet.
+
+Otherwise it gets a new one, as before: after a hook that took its time, or after a pack that took long to make.
+
+Nothing pushed is sent again. `http_stream_write` repeats a request that failed on a used connection only when it asks for
+objects; before this patch a push never came there. When a server closes the connection just after that look, the push fails,
+where a new connection would have worked: as "may have reached the remote" once a part of the pack was sent. That is the price.
+
+A push of one object, median seconds of 11 rounds in turns, a line of 30 ms each way, Git 2.56.1 and the engine both reading
+the system's certificates and checking the server's (the load of the machine was 16 to 18). "Charged": the TCP handshake costs
+its round trip, as on a real line.
+
+| | Git | before | with this patch |
+| --- | --- | --- | --- |
+| https | 0.294 to 0.301 | 0.340 | 0.272 |
+| https, charged | 0.317 to 0.320 | 0.465 | 0.331 |
+| http | 0.187 to 0.193 | 0.163 | 0.162 |
+| http, charged | 0.242 to 0.248 | 0.284 | 0.222 |
+
+Windows has WinHTTP for this, which looks after its connections itself.
+
+Test: `cargo test -p sgd_core --test native_push_connection` (with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`; Linux and macOS).
+
+```diff
+--- a/libgit2/include/git2/sys/stream.h
++++ b/libgit2/include/git2/sys/stream.h
+@@ -147,6 +147,13 @@
+ 
+ 	/** Free the stream. */
+ 	git_stream_free_cb free;
++
++	/**
++	 * Simple Git Desktop: 1 when the connection is open and nothing waits to
++	 * be read, as far as can be seen without waiting; 0 otherwise. Can be
++	 * NULL: then nobody can tell.
++	 */
++	int GIT_CALLBACK(is_quiet)(git_stream *stream);
+ };
+ 
+ typedef struct {
+--- a/libgit2/src/libgit2/streams/openssl.c
++++ b/libgit2/src/libgit2/streams/openssl.c
+@@ -770,6 +770,22 @@
+ 	return st->owned ? git_stream_close(st->io) : 0;
+ }
+ 
++#ifndef GIT_HTTPS_OPENSSL_DYNAMIC
++/*
++ * Simple Git Desktop: any waiting byte counts, also one that is no answer (a
++ * session ticket, the alert that ends the connection).
++ */
++static int openssl_is_quiet(git_stream *stream)
++{
++	openssl_stream *st = (openssl_stream *) stream;
++
++	return st->connected &&
++	       !SSL_has_pending(st->ssl) &&
++	       !SSL_get_shutdown(st->ssl) &&
++	       st->io->is_quiet && st->io->is_quiet(st->io);
++}
++#endif
++
+ static void openssl_free(git_stream *stream)
+ {
+ 	openssl_stream *st = (openssl_stream *) stream;
+@@ -821,6 +837,9 @@
+ 	st->parent.write = openssl_write;
+ 	st->parent.close = openssl_close;
+ 	st->parent.free = openssl_free;
++#ifndef GIT_HTTPS_OPENSSL_DYNAMIC
++	st->parent.is_quiet = openssl_is_quiet;
++#endif
+ 
+ 	*out = (git_stream *) st;
+ 	return 0;
+--- a/libgit2/src/libgit2/streams/socket.c
++++ b/libgit2/src/libgit2/streams/socket.c
+@@ -567,6 +567,25 @@
+ 	return error;
+ }
+ 
++/*
++ * Simple Git Desktop: the end of a connection makes its socket readable, as
++ * bytes do.
++ */
++static int socket_is_quiet(git_stream *stream)
++{
++	git_socket_stream *st = (git_socket_stream *) stream;
++	struct pollfd fd;
++
++	if (st->s == INVALID_SOCKET)
++		return 0;
++
++	fd.fd = st->s;
++	fd.events = POLLIN;
++	fd.revents = 0;
++
++	return p_poll(&fd, 1, 0) == 0;
++}
++
+ static void socket_free(git_stream *stream)
+ {
+ 	git_socket_stream *st = (git_socket_stream *) stream;
+@@ -606,6 +625,7 @@
+ 	st->parent.read = socket_read;
+ 	st->parent.close = socket_close;
+ 	st->parent.free = socket_free;
++	st->parent.is_quiet = socket_is_quiet;
+ 	st->s = INVALID_SOCKET;
+ 
+ 	*out = (git_stream *) st;
+--- a/libgit2/src/libgit2/transports/http.c
++++ b/libgit2/src/libgit2/transports/http.c
+@@ -64,6 +64,9 @@
+ 	http_server proxy;
+ 
+ 	git_http_client *http_client;
++
++	/* Simple Git Desktop: what the last request was for */
++	const http_service *last_service;
+ } http_subtransport;
+ 
+ static const http_service upload_pack_ls_service = {
+@@ -422,11 +425,15 @@
+ 		 * Simple Git Desktop: what is pushed is sent once only. A
+ 		 * connection that was idle may be closed already, which shows
+ 		 * only after the request is on its way, so it gets a new one
+-		 * (unless the sign-in belongs to the connection).
++		 * (unless the sign-in belongs to the connection, or the list
++		 * of references has only just come on it).
+ 		 */
+ 		request->new_connection = stream->service->chunked && !needs_probe(stream);
++		request->after_the_list = transport->last_service == &receive_pack_ls_service;
+ 	}
+ 
++	transport->last_service = stream->service;
++
+ 	return 0;
+ }
+ 
+@@ -602,8 +609,12 @@
+ 		if ((error = generate_request(&url, &request, stream, len)) < 0 ||
+ 		    (error = git_http_client_send_request(
+ 			transport->http_client, &request)) < 0) {
+-			/* Simple Git Desktop: once more, on a new connection */
+-			if (git_http_client_was_closed(transport->http_client)) {
++			/*
++			 * Simple Git Desktop: once more, on a new connection
++			 * (never what is pushed)
++			 */
++			if (!stream->service->chunked &&
++			    git_http_client_was_closed(transport->http_client)) {
+ 				git_error_clear();
+ 				continue;
+ 			}
+--- a/libgit2/src/libgit2/transports/httpclient.c
++++ b/libgit2/src/libgit2/transports/httpclient.c
+@@ -129,7 +129,11 @@
+ 	 */
+ 	unsigned reused : 1,
+ 	         answered : 1,
+-	         was_closed : 1;
++	         was_closed : 1,
++	         is_1_1 : 1; /* the last answer was HTTP/1.1 */
++
++	/* Simple Git Desktop: when the last byte came (git_time_monotonic) */
++	uint64_t last_read;
+ 
+ 	/* Temporary buffers to avoid extra mallocs */
+ 	git_str request_msg;
+@@ -390,6 +394,7 @@
+ 
+ 	ctx->response->status = git_http_parser_status_code(parser);
+ 	ctx->client->keepalive = git_http_parser_keep_alive(parser);
++	ctx->client->is_1_1 = git_http_parser_is_1_1(parser);
+ 
+ 	/* Prepare for authentication */
+ 	collect_authinfo(&ctx->response->server_auth_schemetypes,
+@@ -1177,6 +1182,28 @@
+ 	}
+ }
+ 
++/*
++ * Simple Git Desktop: may this request go on the connection of the one before?
++ * What is pushed may only when the list of references has just come on it, and
++ * a look at it shows neither its end nor anything waiting (README.md, patch 51).
++ */
++#define GIT_HTTP_PUSH_IDLE_MAX 1000 /* milliseconds */
++
++static bool may_reuse_connection(
++	git_http_client *client,
++	git_http_request *request)
++{
++	git_stream *stream = client->server.stream;
++
++	if (!request->new_connection)
++		return true;
++
++	return request->after_the_list && client->is_1_1 &&
++	       !client->read_buf.size &&
++	       git_time_monotonic() - client->last_read <= GIT_HTTP_PUSH_IDLE_MAX &&
++	       stream && stream->is_quiet && stream->is_quiet(stream);
++}
++
+ static int http_client_connect(
+ 	git_http_client *client,
+ 	git_http_request *request)
+@@ -1190,7 +1217,7 @@
+ 	/* We're connected to our destination server; no need to reconnect */
+ 	if (client->connected && client->keepalive &&
+ 	    (client->state == NONE || client->state == DONE) &&
+-	    !request->new_connection) {
++	    may_reuse_connection(client, request)) {
+ 		client->reused = 1;
+ 		return 0;
+ 	}
+@@ -1276,9 +1303,10 @@
+ 
+ 	read_len = git_stream_read(stream, buf, max_len);
+ 
+-	if (read_len > 0)
++	if (read_len > 0) {
+ 		client->answered = 1;
+-	else
++		client->last_read = git_time_monotonic();
++	} else
+ 		connection_failed(client, (int)read_len);
+ 
+ 	if (read_len >= 0) {
+--- a/libgit2/src/libgit2/transports/httpclient.h
++++ b/libgit2/src/libgit2/transports/httpclient.h
+@@ -47,7 +47,8 @@
+ 	size_t content_length;             /**< Length of the POST body */
+ 	unsigned chunked : 1,              /**< Post with chunking */
+ 	         expect_continue : 1,      /**< Use expect/continue negotiation */
+-	         new_connection : 1;       /**< Simple Git Desktop: not on a used one */
++	         new_connection : 1,       /**< Simple Git Desktop: not on a used one */
++	         after_the_list : 1;       /**< ... but for the one the list has just come on */
+ } git_http_request;
+ 
+ typedef struct {
+--- a/libgit2/src/libgit2/transports/httpparser.h
++++ b/libgit2/src/libgit2/transports/httpparser.h
+@@ -54,6 +54,7 @@
+ 
+ # define git_http_parser_status_code(parser) parser->parser.status_code
+ # define git_http_parser_keep_alive(parser) http_should_keep_alive(&parser->parser)
++# define git_http_parser_is_1_1(parser) (parser->parser.http_major == 1 && parser->parser.http_minor >= 1)
+ # define git_http_parser_pause(parser) (http_parser_pause(&parser->parser, 1), 0)
+ # define git_http_parser_resume(parser) http_parser_pause(&parser->parser, 0)
+ # define git_http_parser_remain_after_pause(parser) 1
+@@ -86,6 +87,7 @@
+ 
+ # define git_http_parser_status_code(parser) parser->status_code
+ # define git_http_parser_keep_alive(parser) llhttp_should_keep_alive(parser)
++# define git_http_parser_is_1_1(parser) (parser->http_major == 1 && parser->http_minor >= 1)
+ # define git_http_parser_pause(parser) (llhttp_pause(parser), GIT_HTTP_PARSER_PAUSED)
+ # define git_http_parser_resume(parser) llhttp_resume(parser)
+ # define git_http_parser_remain_after_pause(parser) 0
+
+### 49. config_file.c, repository.c and repository.h (`includeIf "worktree:"` and `"worktree/i:"`)
+
+Git 2.56.1 includes a file when the working tree matches the pattern of `includeIf "worktree:<pattern>"` (`worktree/i:`
+ignores case). libgit2 knew neither and passed over them without a word, so a name, an address or a signing key set that way
+was missed. Both are followed, as `artifacts/nogit/design/behaviour-include-worktree.md` records them from runs of Git.
+The repository's configuration is first read while the repository is being opened, before the working tree is known; when
+such a condition was asked then, the files are read once more afterwards. `~name/` is not expanded (the application refuses
+writes there).
+
+Tests: `cargo test -p sgd_core --test config_context`, the tests named `include_if_worktree_*`.
+
+```diff
+diff --git a/libgit2/src/libgit2/config_file.c b/libgit2/src/libgit2/config_file.c
+index 7440a442..6ee4d7b2 100644
+--- a/libgit2/src/libgit2/config_file.c
++++ b/libgit2/src/libgit2/config_file.c
+@@ -17,6 +17,7 @@
+ #include "config_parse.h"
+ #include "filebuf.h"
+ #include "refdb.h"
++#include "repository.h"
+ #include "regexp.h"
+ #include "sysdir.h"
+ #include "wildmatch.h"
+@@ -720,13 +721,130 @@ out:
+ 
+ }
+ 
++/*
++ * Simple Git Desktop: `worktree:` and `worktree/i:` compare the pattern with
++ * the real path of the working tree, without a slash at its end. What `./` or
++ * `~/` stands for is a real path too and is compared byte for byte, so that a
++ * folder with a `[` or a `*` in its name stays a name. A repository without a
++ * working tree matches nothing.
++ */
++static int do_match_worktree(
++	int *matches,
++	const git_repository *repo,
++	const char *cfg_file,
++	const char *condition,
++	bool case_insensitive)
++{
++	git_str folder = GIT_STR_INIT, literal = GIT_STR_INIT;
++	git_str pattern = GIT_STR_INIT, workdir = GIT_STR_INIT;
++	const char *rest = condition, *end;
++	int error = 0;
++
++	*matches = 0;
++
++	if (!git_repository_workdir(repo)) {
++		/* asked while the repository is being opened: see open */
++		((git_repository *) repo)->config_wants_workdir = 1;
++		return 0;
++	}
++
++	if (condition[0] == '.' && git_fs_path_is_dirsep(condition[1])) {
++		if ((error = git_fs_path_dirname_r(&folder, cfg_file)) < 0)
++			goto out;
++		rest = condition + 2;
++	} else if (condition[0] == '~' &&
++		   (git_fs_path_is_dirsep(condition[1]) || !condition[1])) {
++		if ((error = git_sysdir_expand_homedir_file(&folder, NULL)) < 0)
++			goto out;
++		rest = condition[1] ? condition + 2 : condition + 1;
++	}
++
++	if (folder.size) {
++		/* a folder that does not resolve is compared as it is written */
++		if (git_fs_path_prettify(&literal, folder.ptr, NULL) < 0) {
++			git_error_clear();
++			git_str_sets(&literal, folder.ptr);
++		}
++		while (literal.size > 1 && git_fs_path_is_dirsep(literal.ptr[literal.size - 1]))
++			git_str_truncate(&literal, literal.size - 1);
++		/* `~` alone is the home folder itself */
++		if (strcmp(condition, "~"))
++			git_str_putc(&literal, '/');
++		git_str_puts(&pattern, rest);
++	} else if (!git_fs_path_is_absolute(condition)) {
++		git_str_puts(&pattern, "**/");
++		git_str_puts(&pattern, condition);
++	} else {
++		git_str_puts(&pattern, condition);
++	}
++
++	/* a slash at the end of the whole stands for everything below */
++	end = pattern.size ? pattern.ptr + pattern.size - 1 :
++		literal.size ? literal.ptr + literal.size - 1 : NULL;
++	if (end && git_fs_path_is_dirsep(*end))
++		git_str_puts(&pattern, "**");
++
++	if (git_str_oom(&pattern) || git_str_oom(&literal)) {
++		error = -1;
++		goto out;
++	}
++
++	if (git_fs_path_prettify(&workdir, git_repository_workdir(repo), NULL) < 0) {
++		git_error_clear();
++		if ((error = git_str_sets(&workdir, git_repository_workdir(repo))) < 0)
++			goto out;
++	}
++	while (workdir.size > 1 && git_fs_path_is_dirsep(workdir.ptr[workdir.size - 1]))
++		git_str_truncate(&workdir, workdir.size - 1);
++
++	if (literal.size &&
++	    (workdir.size < literal.size ||
++	     (case_insensitive ?
++	      git__strncasecmp(workdir.ptr, literal.ptr, literal.size) :
++	      strncmp(workdir.ptr, literal.ptr, literal.size))))
++		goto out;
++
++	if (literal.size && !pattern.size)
++		*matches = workdir.size == literal.size;
++	else
++		*matches = wildmatch(git_str_cstr(&pattern), workdir.ptr + literal.size,
++				     WM_PATHNAME | (case_insensitive ? WM_CASEFOLD : 0)) == WM_MATCH;
++
++out:
++	git_str_dispose(&folder);
++	git_str_dispose(&literal);
++	git_str_dispose(&pattern);
++	git_str_dispose(&workdir);
++	return error;
++}
++
++static int conditional_match_worktree(
++	int *matches,
++	const git_repository *repo,
++	const char *cfg_file,
++	const char *value)
++{
++	return do_match_worktree(matches, repo, cfg_file, value, false);
++}
++
++static int conditional_match_worktree_i(
++	int *matches,
++	const git_repository *repo,
++	const char *cfg_file,
++	const char *value)
++{
++	return do_match_worktree(matches, repo, cfg_file, value, true);
++}
++
+ static const struct {
+ 	const char *prefix;
+ 	int (*matches)(int *matches, const git_repository *repo, const char *cfg, const char *value);
+ } conditions[] = {
+ 	{ "gitdir:", conditional_match_gitdir },
+ 	{ "gitdir/i:", conditional_match_gitdir_i },
+-	{ "onbranch:", conditional_match_onbranch }
++	{ "onbranch:", conditional_match_onbranch },
++	{ "worktree:", conditional_match_worktree },
++	{ "worktree/i:", conditional_match_worktree_i }
+ };
+ 
+ static int parse_conditional_include(config_file_parse_data *parse_data, const char *section, const char *file)
+diff --git a/libgit2/src/libgit2/repository.c b/libgit2/src/libgit2/repository.c
+index f064b061..98988887 100644
+--- a/libgit2/src/libgit2/repository.c
++++ b/libgit2/src/libgit2/repository.c
+@@ -1222,6 +1222,12 @@ int git_repository_open_ext(
+ 		    ((error = load_config_data(repo, config)) < 0 ||
+ 		     (error = load_workdir(repo, config, &paths.workdir)) < 0))
+ 			goto cleanup;
++
++		/* Simple Git Desktop: `includeIf "worktree:"` was answered
++		 * before the working tree was known, so the files are read
++		 * again */
++		if (repo->config_wants_workdir && repo->workdir)
++			set_config(repo, NULL);
+ 	}
+ 
+ 	if ((error = repo_load_namespace(repo)) < 0)
+diff --git a/libgit2/src/libgit2/repository.h b/libgit2/src/libgit2/repository.h
+index 63b7994f..ccaef10b 100644
+--- a/libgit2/src/libgit2/repository.h
++++ b/libgit2/src/libgit2/repository.h
+@@ -157,7 +157,10 @@ struct git_repository {
+ 
+ 	unsigned use_env:1,
+ 	         is_bare:1,
+-	         is_worktree:1;
++	         is_worktree:1,
++	         /* Simple Git Desktop: a condition asked for the working tree
++	          * before it was known (config_file.c) */
++	         config_wants_workdir:1;
+ 	git_oid_t oid_type;
+ 	git_refdb_t refdb_type;
+ 
+```
+Then: the folder for `./` is found with a function that returns a length, which ended the reading of the file that holds
+such a condition when it did not apply.
+
+```diff
+diff --git a/libgit2/src/libgit2/config_file.c b/libgit2/src/libgit2/config_file.c
+index 6b70cb04..d3805282 100644
+--- a/libgit2/src/libgit2/config_file.c
++++ b/libgit2/src/libgit2/config_file.c
+@@ -796,6 +796,9 @@ static int do_match_worktree(
+ 	if (condition[0] == '.' && git_fs_path_is_dirsep(condition[1])) {
+ 		if ((error = git_fs_path_dirname_r(&folder, cfg_file)) < 0)
+ 			goto out;
++		/* (it returns a length; anything but 0 from here ends the
++		 * reading of the file that holds the condition) */
++		error = 0;
+ 		rest = condition + 2;
+ 	} else if (condition[0] == '~' &&
+ 		   (git_fs_path_is_dirsep(condition[1]) || !condition[1])) {
+```
+Without a home folder a `~/` condition matches nothing and is no error.
+
+```diff
+diff --git a/libgit2/src/libgit2/config_file.c b/libgit2/src/libgit2/config_file.c
+index d3805282..2023839c 100644
+--- a/libgit2/src/libgit2/config_file.c
++++ b/libgit2/src/libgit2/config_file.c
+@@ -802,8 +802,11 @@ static int do_match_worktree(
+ 		rest = condition + 2;
+ 	} else if (condition[0] == '~' &&
+ 		   (git_fs_path_is_dirsep(condition[1]) || !condition[1])) {
+-		if ((error = git_sysdir_expand_homedir_file(&folder, NULL)) < 0)
++		/* without a home folder nothing matches, as Git has it */
++		if (git_sysdir_expand_homedir_file(&folder, NULL) < 0) {
++			git_error_clear();
+ 			goto out;
++		}
+ 		rest = condition[1] ? condition + 2 : condition + 1;
+ 	}
+ 
+```
+
+### 53. config_file.c, repository.c and repository.h (`includeIf "hasconfig:remote.*.url:<pattern>"`)
+
+Git includes such a file when a remote URL of any configuration file matches the pattern (git-config's documentation,
+"Conditional includes"). libgit2 passed over the line, so the name, address or signing key meant for a host was missed.
+
+- The first such line of a read makes the system, global, repository and `config.worktree` files be read once more, only
+  to learn every `remote.<name>.url`. A read without such a line reads nothing twice.
+- That pass follows every `includeIf` that applies, and every `hasconfig:` one whether it applies or not: a remote URL in
+  a file brought in that way stops the read, as it stops Git, and so does a remote URL without a value. The message names
+  the file and the key, never the URL.
+- The list is kept for the one read. The files of that pass are watched like included files, so that a change of any of
+  them reads the file with the condition again.
+- The URL is compared as written (not after `url.<base>.insteadOf`), with the rules of a path pattern (`wildmatch`).
+
+Tests: `cargo test -p sgd_core --test config_context`, the tests named `include_if_hasconfig_*`.
+
+```diff
+diff --git a/libgit2/src/libgit2/config_file.c b/libgit2/src/libgit2/config_file.c
+index 6ee4d7b2..6b70cb04 100644
+--- a/libgit2/src/libgit2/config_file.c
++++ b/libgit2/src/libgit2/config_file.c
+@@ -29,6 +29,9 @@
+ #define CONFIG_FILE_TYPE "file"
+ 
+ typedef struct config_file {
++	/* Simple Git Desktop: a file read for the URLs of `hasconfig:` is
++	 * watched like an included one, also while it is not there */
++	bool watched, absent;
+ 	git_futils_filestamp stamp;
+ 	unsigned char checksum[GIT_HASH_SHA256_SIZE];
+ 	char *path;
+@@ -51,16 +54,30 @@ typedef struct {
+ 	config_file file;
+ } config_file_backend;
+ 
++/*
++ * Simple Git Desktop: what `includeIf "hasconfig:remote.*.url:"` needs. The
++ * first such condition of a read makes all configuration files be read once
++ * more for the remote URLs they set (`scanning`), and the list is kept for
++ * the rest of that read only, so that it is made again whenever the file is.
++ */
++typedef struct {
++	bool scanning;
++	unsigned int conditional; /* includeIf lines that lead to here */
++	bool scanned;
++	git_vector urls;
++} config_hasconfig;
++
+ typedef struct {
+ 	const git_repository *repo;
++	config_hasconfig *hasconfig;
+ 	config_file *file;
+ 	git_config_list *config_list;
+ 	git_config_level_t level;
+ 	unsigned int depth;
+ } config_file_parse_data;
+ 
+-static int config_file_read(git_config_list *config_list, const git_repository *repo, config_file *file, git_config_level_t level, int depth);
+-static int config_file_read_buffer(git_config_list *config_list, const git_repository *repo, config_file *file, git_config_level_t level, int depth, const char *buf, size_t buflen);
++static int config_file_read(git_config_list *config_list, const git_repository *repo, config_file *file, git_config_level_t level, int depth, config_hasconfig *hasconfig);
++static int config_file_read_buffer(git_config_list *config_list, const git_repository *repo, config_file *file, git_config_level_t level, int depth, const char *buf, size_t buflen, config_hasconfig *hasconfig);
+ static int config_file_write(config_file_backend *cfg, const char *orig_key, const char *key, const git_regexp *preg, const char *value);
+ static char *escape_value(const char *ptr);
+ 
+@@ -102,9 +119,20 @@ static void config_file_clear(config_file *file)
+ 	git__free(file->path);
+ }
+ 
++static void config_hasconfig_dispose(config_hasconfig *hasconfig)
++{
++	git_vector_dispose_deep(&hasconfig->urls);
++}
++
++static bool config_file_readable(const char *path)
++{
++	return git_fs_path_exists(path) && p_access(path, R_OK) == 0;
++}
++
+ static int config_file_open(git_config_backend *cfg, git_config_level_t level, const git_repository *repo)
+ {
+ 	config_file_backend *b = GIT_CONTAINER_OF(cfg, config_file_backend, parent);
++	config_hasconfig hasconfig = { 0 };
+ 	int res;
+ 
+ 	b->level = level;
+@@ -125,7 +153,10 @@ static int config_file_open(git_config_backend *cfg, git_config_level_t level, c
+ 	if (p_access(b->file.path, R_OK) < 0)
+ 		return GIT_ENOTFOUND;
+ 
+-	if (res < 0 || (res = config_file_read(b->config_list, repo, &b->file, level, 0)) < 0) {
++	res = config_file_read(b->config_list, repo, &b->file, level, 0, &hasconfig);
++	config_hasconfig_dispose(&hasconfig);
++
++	if (res < 0) {
+ 		git_config_list_free(b->config_list);
+ 		b->config_list = NULL;
+ 	}
+@@ -143,6 +174,15 @@ static int config_file_is_modified(int *modified, config_file *file)
+ 
+ 	*modified = 0;
+ 
++	if (file->watched) {
++		if (config_file_readable(file->path) == file->absent) {
++			*modified = 1;
++			return 0;
++		}
++		if (file->absent)
++			return 0;
++	}
++
+ 	if (!git_futils_filestamp_check(&file->stamp, file->path))
+ 		goto check_includes;
+ 
+@@ -209,18 +249,20 @@ static int config_file_refresh_from_buffer(git_config_backend *cfg, const char *
+ {
+ 	config_file_backend *b = GIT_CONTAINER_OF(cfg, config_file_backend, parent);
+ 	git_config_list *config_list = NULL;
++	config_hasconfig hasconfig = { 0 };
+ 	int error;
+ 
+ 	config_file_clear_includes(b);
+ 
+ 	if ((error = git_config_list_new(&config_list)) < 0 ||
+ 	    (error = config_file_read_buffer(config_list, b->repo, &b->file,
+-					     b->level, 0, buf, buflen)) < 0 ||
++					     b->level, 0, buf, buflen, &hasconfig)) < 0 ||
+ 	    (error = config_file_set_entries(cfg, config_list)) < 0)
+ 		goto out;
+ 
+ 	config_list = NULL;
+ out:
++	config_hasconfig_dispose(&hasconfig);
+ 	git_config_list_free(config_list);
+ 	return error;
+ }
+@@ -229,6 +271,7 @@ static int config_file_refresh(git_config_backend *cfg)
+ {
+ 	config_file_backend *b = GIT_CONTAINER_OF(cfg, config_file_backend, parent);
+ 	git_config_list *config_list = NULL;
++	config_hasconfig hasconfig = { 0 };
+ 	int error, modified;
+ 
+ 	if (cfg->readonly)
+@@ -243,12 +286,13 @@ static int config_file_refresh(git_config_backend *cfg)
+ 	config_file_clear_includes(b);
+ 
+ 	if ((error = git_config_list_new(&config_list)) < 0 ||
+-	    (error = config_file_read(config_list, b->repo, &b->file, b->level, 0)) < 0 ||
++	    (error = config_file_read(config_list, b->repo, &b->file, b->level, 0, &hasconfig)) < 0 ||
+ 	    (error = config_file_set_entries(cfg, config_list)) < 0)
+ 		goto out;
+ 
+ 	config_list = NULL;
+ out:
++	config_hasconfig_dispose(&hasconfig);
+ 	git_config_list_free(config_list);
+ 
+ 	return (error == GIT_ENOTFOUND) ? 0 : error;
+@@ -590,7 +634,8 @@ static int parse_include(config_file_parse_data *parse_data, const char *file)
+ 	include->path = git_str_detach(&path);
+ 
+ 	result = config_file_read(parse_data->config_list, parse_data->repo, include,
+-				  parse_data->level, parse_data->depth+1);
++				  parse_data->level, parse_data->depth+1,
++				  parse_data->hasconfig);
+ 
+ 	if (result == GIT_ENOTFOUND) {
+ 		git_error_clear();
+@@ -847,13 +892,103 @@ static const struct {
+ 	{ "worktree/i:", conditional_match_worktree_i }
+ };
+ 
++/* Simple Git Desktop: the remote URLs of every configuration file */
++static int config_hasconfig_scan(config_file_parse_data *parse_data)
++{
++	config_hasconfig scan = { 0 };
++	git_str paths[GIT_REPOSITORY_CONFIG_FILES] = { GIT_STR_INIT };
++	size_t i;
++	int error;
++
++	if (parse_data->hasconfig->scanned)
++		return 0;
++
++	scan.scanning = true;
++
++	if ((error = git_repository__config_files(paths, parse_data->repo)) < 0)
++		goto out;
++
++	for (i = 0; i < GIT_REPOSITORY_CONFIG_FILES; i++) {
++		git_config_list *list = NULL;
++		config_file *node;
++
++		if (!paths[i].size)
++			continue;
++
++		node = git_array_alloc(parse_data->file->includes);
++		GIT_ERROR_CHECK_ALLOC(node);
++		memset(node, 0, sizeof(*node));
++		git_array_init(node->includes);
++		node->path = git_str_detach(&paths[i]);
++		node->watched = true;
++		node->absent = !config_file_readable(node->path);
++
++		if (node->absent)
++			continue;
++
++		if ((error = git_config_list_new(&list)) < 0)
++			goto out;
++
++		error = config_file_read(list, parse_data->repo, node,
++					 parse_data->level, 0, &scan);
++		git_config_list_free(list);
++
++		if (error < 0)
++			goto out;
++	}
++
++	git_vector_swap(&parse_data->hasconfig->urls, &scan.urls);
++	parse_data->hasconfig->scanned = true;
++
++out:
++	for (i = 0; i < GIT_REPOSITORY_CONFIG_FILES; i++)
++		git_str_dispose(&paths[i]);
++	config_hasconfig_dispose(&scan);
++	return error;
++}
++
++/*
++ * Simple Git Desktop: what Git does not allow beside `hasconfig:`. The URL is
++ * not put into a message: it may hold a password.
++ */
++static int config_hasconfig_collect(
++	config_file_parse_data *parse_data,
++	const char *name,
++	const char *value)
++{
++	char *url;
++
++	if (git__prefixcmp(name, "remote.") || git__suffixcmp(name, ".url") ||
++	    strlen(name) <= strlen("remote.url"))
++		return 0;
++
++	if (parse_data->hasconfig->conditional) {
++		git_error_set(GIT_ERROR_CONFIG,
++			"'%s' is brought in by includeIf and sets %s, which Git does not allow beside includeIf \"hasconfig:\"",
++			parse_data->file->path, name);
++		return -1;
++	}
++
++	if (!value) {
++		git_error_set(GIT_ERROR_CONFIG, "'%s' sets %s without a value",
++			parse_data->file->path, name);
++		return -1;
++	}
++
++	url = git__strdup(value);
++	GIT_ERROR_CHECK_ALLOC(url);
++
++	return git_vector_insert(&parse_data->hasconfig->urls, url);
++}
++
+ static int parse_conditional_include(config_file_parse_data *parse_data, const char *section, const char *file)
+ {
++	static const char hasconfig[] = "hasconfig:remote.*.url:";
+ 	char *condition;
+ 	size_t section_len, i;
+ 	int error = 0, matches;
+ 
+-	if (!parse_data->repo || !file)
++	if (!file)
+ 		return 0;
+ 
+ 	section_len = strlen(section);
+@@ -870,7 +1005,25 @@ static int parse_conditional_include(config_file_parse_data *parse_data, const c
+ 
+ 	GIT_ERROR_CHECK_ALLOC(condition);
+ 
+-	for (i = 0; i < ARRAY_SIZE(conditions); i++) {
++	matches = 0;
++
++	if (!git__prefixcmp(condition, hasconfig)) {
++		/* the pass for the URLs follows it whether it matches or not,
++		 * to see that the file sets none */
++		if (parse_data->hasconfig->scanning) {
++			matches = 1;
++		} else if ((error = config_hasconfig_scan(parse_data)) == 0) {
++			const char *url;
++
++			git_vector_foreach (&parse_data->hasconfig->urls, i, url) {
++				if (wildmatch(condition + strlen(hasconfig), url,
++					      WM_PATHNAME) == WM_MATCH)
++					matches = 1;
++			}
++		}
++	}
++
++	for (i = 0; parse_data->repo && i < ARRAY_SIZE(conditions); i++) {
+ 		if (git__prefixcmp(condition, conditions[i].prefix))
+ 			continue;
+ 
+@@ -878,14 +1031,17 @@ static int parse_conditional_include(config_file_parse_data *parse_data, const c
+ 						   parse_data->repo,
+ 						   parse_data->file->path,
+ 						   condition + strlen(conditions[i].prefix))) < 0)
+-			break;
+-
+-		if (matches)
+-			error = parse_include(parse_data, file);
++			matches = 0;
+ 
+ 		break;
+ 	}
+ 
++	if (!error && matches) {
++		parse_data->hasconfig->conditional++;
++		error = parse_include(parse_data, file);
++		parse_data->hasconfig->conditional--;
++	}
++
+ 	git__free(condition);
+ 	return error;
+ }
+@@ -957,6 +1113,8 @@ static int read_on_variable(
+ 	else if (!git__prefixcmp(entry->base.entry.name, "includeif.") &&
+ 	         !git__suffixcmp(entry->base.entry.name, ".path"))
+ 		result = parse_conditional_include(parse_data, entry->base.entry.name, entry->base.entry.value);
++	else if (parse_data->hasconfig->scanning)
++		result = config_hasconfig_collect(parse_data, entry->base.entry.name, entry->base.entry.value);
+ 
+ 	return result;
+ }
+@@ -968,7 +1126,8 @@ static int config_file_read_buffer(
+ 	git_config_level_t level,
+ 	int depth,
+ 	const char *buf,
+-	size_t buflen)
++	size_t buflen,
++	config_hasconfig *hasconfig)
+ {
+ 	config_file_parse_data parse_data;
+ 	git_config_parser reader;
+@@ -990,6 +1149,7 @@ static int config_file_read_buffer(
+ 	}
+ 
+ 	parse_data.repo = repo;
++	parse_data.hasconfig = hasconfig;
+ 	parse_data.file = file;
+ 	parse_data.config_list = config_list;
+ 	parse_data.level = level;
+@@ -1006,7 +1166,8 @@ static int config_file_read(
+ 	const git_repository *repo,
+ 	config_file *file,
+ 	git_config_level_t level,
+-	int depth)
++	int depth,
++	config_hasconfig *hasconfig)
+ {
+ 	git_str contents = GIT_STR_INIT;
+ 	struct stat st;
+@@ -1025,7 +1186,7 @@ static int config_file_read(
+ 		goto out;
+ 
+ 	if ((error = config_file_read_buffer(config_list, repo, file, level, depth,
+-					     contents.ptr, contents.size)) < 0)
++					     contents.ptr, contents.size, hasconfig)) < 0)
+ 		goto out;
+ 
+ out:
+diff --git a/libgit2/src/libgit2/repository.c b/libgit2/src/libgit2/repository.c
+index 98988887..d48cccb9 100644
+--- a/libgit2/src/libgit2/repository.c
++++ b/libgit2/src/libgit2/repository.c
+@@ -1472,6 +1472,36 @@ GIT_INLINE(int) config_path_global(git_str *out, bool use_env)
+ 	return 0;
+ }
+ 
++int git_repository__config_files(
++	git_str paths[GIT_REPOSITORY_CONFIG_FILES],
++	const git_repository *repo)
++{
++	bool use_env = repo && repo->use_env;
++	git_config *local = NULL;
++	bool has_worktree = false;
++	int error;
++
++	if ((error = config_path_system(&paths[0], use_env)) < 0 ||
++	    (error = config_path_global(&paths[1], use_env)) < 0)
++		return error;
++
++	git_config__find_xdg(&paths[2]);
++	git_error_clear();
++
++	if (!repo)
++		return 0;
++
++	if ((error = git_repository__item_path(&paths[3], repo, GIT_REPOSITORY_ITEM_CONFIG)) < 0 ||
++	    (error = git_config_open_ondisk(&local, paths[3].ptr)) < 0)
++		return error == GIT_ENOTFOUND ? 0 : error;
++
++	if ((error = has_config_worktree(&has_worktree, local)) == 0 && has_worktree)
++		error = git_repository__item_path(&paths[4], repo, GIT_REPOSITORY_ITEM_WORKTREE_CONFIG);
++
++	git_config_free(local);
++	return error;
++}
++
+ int git_repository_config__weakptr(git_config **out, git_repository *repo)
+ {
+ 	int error = 0;
+diff --git a/libgit2/src/libgit2/repository.h b/libgit2/src/libgit2/repository.h
+index ccaef10b..a83b0ba8 100644
+--- a/libgit2/src/libgit2/repository.h
++++ b/libgit2/src/libgit2/repository.h
+@@ -285,4 +285,11 @@ int git_repository__set_objectformat(
+ 	git_repository *repo,
+ 	git_oid_t oid_type);
+ 
++/* Simple Git Desktop: the files that the configuration of `repo` is read from
++ * (none of its own where `repo` is NULL); an empty one is not there */
++#define GIT_REPOSITORY_CONFIG_FILES 5
++int git_repository__config_files(
++	git_str paths[GIT_REPOSITORY_CONFIG_FILES],
++	const git_repository *repo);
++
+ #endif
+```
+
+The patterns of a read's conditions are matched for at most twenty million steps (`condition_match`, all four places). Without a limit
+a pattern with many stars beside a long text does not end. A condition given up includes nothing and leaves the entry
+`includeif.<condition>.sgdundecided`; the application then writes nothing, as with a condition it does not follow.
+
+```diff
+--- a/libgit2/src/util/wildmatch.h
++++ b/libgit2/src/util/wildmatch.h
+@@ -17,7 +17,14 @@
+ #define WM_MATCH 0
+ #define WM_ABORT_ALL -1
+ #define WM_ABORT_TO_STARSTAR -2
++#define WM_GIVEN_UP -3
+ 
+ int wildmatch(const char *pattern, const char *text, unsigned int flags);
+ 
++/*
++ * The same, given up after `steps` characters looked at: a pattern with many
++ * stars can need more than any computer has. WM_GIVEN_UP then.
++ */
++int wildmatch_within(const char *pattern, const char *text, unsigned int flags, size_t steps);
++
+ #endif
+--- a/libgit2/src/util/wildmatch.c
++++ b/libgit2/src/util/wildmatch.c
+@@ -93,8 +93,11 @@
+ #define ISUPPER(c) (ISASCII(c) && isupper(c))
+ #define ISXDIGIT(c) (ISASCII(c) && isxdigit(c))
+ 
++/* one step taken; with none left the whole match is given up */
++#define STEP(steps) do { if (!*(steps)) return WM_ABORT_ALL; --*(steps); } while (0)
++
+ /* Match pattern "p" against "text" */
+-static int dowild(const uchar *p, const uchar *text, unsigned int flags)
++static int dowild(const uchar *p, const uchar *text, unsigned int flags, size_t *steps)
+ {
+ 	uchar p_ch;
+ 	const uchar *pattern = p;
+@@ -102,6 +105,7 @@
+ 	for ( ; (p_ch = *p) != '\0'; text++, p++) {
+ 		int matched, match_slash, negated;
+ 		uchar t_ch, prev_ch;
++		STEP(steps);
+ 		if ((t_ch = *text) == '\0' && p_ch != '*')
+ 			return WM_ABORT_ALL;
+ 		if ((flags & WM_CASEFOLD) && ISUPPER(t_ch))
+@@ -143,7 +147,7 @@
+ 					 * both foo/bar and foo/a/bar.
+ 					 */
+ 					if (p[0] == '/' &&
+-					    dowild(p + 1, text, flags) == WM_MATCH)
++					    dowild(p + 1, text, flags, steps) == WM_MATCH)
+ 						return WM_MATCH;
+ 					match_slash = 1;
+ 				} else /* WM_PATHNAME is set */
+@@ -175,6 +179,7 @@
+ 			while (1) {
+ 				if (t_ch == '\0')
+ 					break;
++				STEP(steps);
+ 				/*
+ 				 * Try to advance faster when an asterisk is
+ 				 * followed by a literal. We know in this case
+@@ -193,12 +198,13 @@
+ 							t_ch = tolower(t_ch);
+ 						if (t_ch == p_ch)
+ 							break;
++						STEP(steps);
+ 						text++;
+ 					}
+ 					if (t_ch != p_ch)
+ 						return WM_NOMATCH;
+ 				}
+-				if ((matched = dowild(p, text, flags)) != WM_NOMATCH) {
++				if ((matched = dowild(p, text, flags, steps)) != WM_NOMATCH) {
+ 					if (!match_slash || matched != WM_ABORT_TO_STARSTAR)
+ 						return matched;
+ 				} else if (!match_slash && t_ch == '/')
+@@ -316,5 +322,14 @@
+ /* Match the "pattern" against the "text" string. */
+ int wildmatch(const char *pattern, const char *text, unsigned int flags)
+ {
+-	return dowild((const uchar*)pattern, (const uchar*)text, flags);
++	size_t steps = SIZE_MAX;
++
++	return dowild((const uchar*)pattern, (const uchar*)text, flags, &steps);
+ }
++
++int wildmatch_within(const char *pattern, const char *text, unsigned int flags, size_t steps)
++{
++	int result = dowild((const uchar*)pattern, (const uchar*)text, flags, &steps);
++
++	return (result != WM_MATCH && !steps) ? WM_GIVEN_UP : result;
++}
+--- a/libgit2/src/libgit2/config_file.c
++++ b/libgit2/src/libgit2/config_file.c
+@@ -77,6 +77,23 @@
+ } config_file_parse_data;
+ 
+ static int config_file_read(git_config_list *config_list, const git_repository *repo, config_file *file, git_config_level_t level, int depth, config_hasconfig *hasconfig);
++
++/*
++ * Simple Git Desktop: no pattern of an `includeIf` is matched for longer. A
++ * condition given up includes nothing and leaves an entry
++ * `includeif.<condition>.sgdundecided` beside its file's, by which the
++ * application knows that it does not know what the file says.
++ */
++#define CONDITION_STEPS 20000000
++#define CONDITION_UNDECIDED 0x5347
++
++static int condition_match(int *matches, const char *pattern, const char *text, unsigned int flags)
++{
++	int result = wildmatch_within(pattern, text, flags, CONDITION_STEPS);
++
++	*matches = result == WM_MATCH;
++	return result == WM_GIVEN_UP ? CONDITION_UNDECIDED : 0;
++}
+ static int config_file_read_buffer(git_config_list *config_list, const git_repository *repo, config_file *file, git_config_level_t level, int depth, const char *buf, size_t buflen, config_hasconfig *hasconfig);
+ static int config_file_write(config_file_backend *cfg, const char *orig_key, const char *key, const git_regexp *preg, const char *value);
+ static char *escape_value(const char *ptr);
+@@ -679,8 +696,8 @@
+ 	if (git_fs_path_is_dirsep(gitdir.ptr[gitdir.size - 1]))
+ 		git_str_truncate(&gitdir, gitdir.size - 1);
+ 
+-	*matches = wildmatch(pattern.ptr, gitdir.ptr,
+-			     WM_PATHNAME | (case_insensitive ? WM_CASEFOLD : 0)) == WM_MATCH;
++	error = condition_match(matches, pattern.ptr, gitdir.ptr,
++				WM_PATHNAME | (case_insensitive ? WM_CASEFOLD : 0));
+ out:
+ 	git_str_dispose(&pattern);
+ 	git_str_dispose(&gitdir);
+@@ -754,7 +771,7 @@
+ 	    (error = git_str_puts(&buf, "**")) < 0)
+ 		goto out;
+ 
+-	*matches = wildmatch(buf.ptr, reference.ptr, WM_PATHNAME) == WM_MATCH;
++	error = condition_match(matches, buf.ptr, reference.ptr, WM_PATHNAME);
+ 
+ out:
+ 	git_str_dispose(&reference);
+@@ -858,8 +875,8 @@
+ 	if (literal.size && !pattern.size)
+ 		*matches = workdir.size == literal.size;
+ 	else
+-		*matches = wildmatch(git_str_cstr(&pattern), workdir.ptr + literal.size,
+-				     WM_PATHNAME | (case_insensitive ? WM_CASEFOLD : 0)) == WM_MATCH;
++		error = condition_match(matches, git_str_cstr(&pattern), workdir.ptr + literal.size,
++					WM_PATHNAME | (case_insensitive ? WM_CASEFOLD : 0));
+ 
+ out:
+ 	git_str_dispose(&folder);
+@@ -987,9 +1004,36 @@
+ 	return git_vector_insert(&parse_data->hasconfig->urls, url);
+ }
+ 
++static int config_condition_undecided(config_file_parse_data *parse_data, const char *condition)
++{
++	git_str name = GIT_STR_INIT;
++	git_config_list_entry *entry;
++
++	if (git_str_printf(&name, "includeif.%s.sgdundecided", condition) < 0)
++		return -1;
++
++	entry = git__calloc(1, sizeof(git_config_list_entry));
++	GIT_ERROR_CHECK_ALLOC(entry);
++
++	entry->base.entry.name = git_str_detach(&name);
++	entry->base.entry.value = git__strdup("");
++	GIT_ERROR_CHECK_ALLOC(entry->base.entry.value);
++	entry->base.entry.backend_type = git_config_list_add_string(parse_data->config_list, CONFIG_FILE_TYPE);
++	GIT_ERROR_CHECK_ALLOC(entry->base.entry.backend_type);
++	entry->base.entry.origin_path = git_config_list_add_string(parse_data->config_list, parse_data->file->path);
++	GIT_ERROR_CHECK_ALLOC(entry->base.entry.origin_path);
++	entry->base.entry.level = parse_data->level;
++	entry->base.entry.include_depth = parse_data->depth;
++	entry->base.free = git_config_list_entry_free;
++	entry->config_list = parse_data->config_list;
++
++	return git_config_list_append(parse_data->config_list, entry);
++}
++
+ static int parse_conditional_include(config_file_parse_data *parse_data, const char *section, const char *file)
+ {
+ 	static const char hasconfig[] = "hasconfig:remote.*.url:";
++	int undecided = 0;
+ 	char *condition;
+ 	size_t section_len, i;
+ 	int error = 0, matches;
+@@ -1022,9 +1066,12 @@
+ 			const char *url;
+ 
+ 			git_vector_foreach (&parse_data->hasconfig->urls, i, url) {
+-				if (wildmatch(condition + strlen(hasconfig), url,
+-					      WM_PATHNAME) == WM_MATCH)
+-					matches = 1;
++				int one = 0;
++
++				if (condition_match(&one, condition + strlen(hasconfig),
++						    url, WM_PATHNAME) == CONDITION_UNDECIDED)
++					undecided = 1;
++				matches |= one;
+ 			}
+ 		}
+ 	}
+@@ -1038,6 +1085,8 @@
+ 						   parse_data->file->path,
+ 						   condition + strlen(conditions[i].prefix))) < 0)
+ 			matches = 0;
++		else if (error == CONDITION_UNDECIDED)
++			undecided = 1, matches = 0, error = 0;
+ 
+ 		break;
+ 	}
+@@ -1046,6 +1095,8 @@
+ 		parse_data->hasconfig->conditional++;
+ 		error = parse_include(parse_data, file);
+ 		parse_data->hasconfig->conditional--;
++	} else if (!error && undecided) {
++		error = config_condition_undecided(parse_data, condition);
+ 	}
+ 
+ 	git__free(condition);
+```
+
+The limit is one for all conditions of one read of a configuration (`config_hasconfig.steps`), not one for each. An empty
+`gitdir:` or `gitdir/i:` includes, as in Git 2.56.1: the pattern as it has become ends with a slash. A last part "." in a
+bare repository is not decided (Git's answer there follows from how it was started).
+
+```diff
+diff --git a/libgit2/src/libgit2/config_file.c b/libgit2/src/libgit2/config_file.c
+index e679c4ad..3ccb2ec1 100644
+--- a/libgit2/src/libgit2/config_file.c
++++ b/libgit2/src/libgit2/config_file.c
+@@ -65,6 +65,8 @@ typedef struct {
+ 	unsigned int conditional; /* includeIf lines that lead to here */
+ 	bool scanned;
+ 	git_vector urls;
++	/* steps of pattern matching taken by all conditions of this read */
++	size_t steps;
+ } config_hasconfig;
+ 
+ typedef struct {
+@@ -79,7 +81,8 @@ typedef struct {
+ static int config_file_read(git_config_list *config_list, const git_repository *repo, config_file *file, git_config_level_t level, int depth, config_hasconfig *hasconfig);
+ 
+ /*
+- * Simple Git Desktop: no pattern of an `includeIf` is matched for longer. A
++ * Simple Git Desktop: the patterns of all `includeIf` of one read together are
++ * matched for no longer. A
+  * condition given up includes nothing and leaves an entry
+  * `includeif.<condition>.sgdundecided` beside its file's, by which the
+  * application knows that it does not know what the file says.
+@@ -87,9 +90,12 @@ static int config_file_read(git_config_list *config_list, const git_repository *
+ #define CONDITION_STEPS 20000000
+ #define CONDITION_UNDECIDED 0x5347
+ 
+-static int condition_match(int *matches, const char *pattern, const char *text, unsigned int flags)
++static int condition_match(int *matches, const char *pattern, const char *text, unsigned int flags, size_t *taken)
+ {
+-	int result = wildmatch_within(pattern, text, flags, CONDITION_STEPS);
++	size_t left = *taken < CONDITION_STEPS ? CONDITION_STEPS - *taken : 0;
++	int result = wildmatch_within(pattern, text, flags, &left);
++
++	*taken = CONDITION_STEPS - left;
+ 
+ 	*matches = result == WM_MATCH;
+ 	return result == WM_GIVEN_UP ? CONDITION_UNDECIDED : 0;
+@@ -664,12 +670,14 @@ static int parse_include(config_file_parse_data *parse_data, const char *file)
+ 
+ static int do_match_gitdir(
+ 	int *matches,
++	size_t *taken,
+ 	const git_repository *repo,
+ 	const char *cfg_file,
+ 	const char *condition,
+ 	bool case_insensitive)
+ {
+ 	git_str pattern = GIT_STR_INIT, gitdir = GIT_STR_INIT;
++	const char *condition_end;
+ 	int error;
+ 
+ 	if (condition[0] == '.' && git_fs_path_is_dirsep(condition[1])) {
+@@ -682,7 +690,8 @@ static int do_match_gitdir(
+ 	else
+ 		git_str_sets(&pattern, condition);
+ 
+-	if (git_fs_path_is_dirsep(condition[strlen(condition) - 1]))
++	/* the pattern as it has become: an empty condition is "**" and a slash */
++	if (pattern.size && git_fs_path_is_dirsep(pattern.ptr[pattern.size - 1]))
+ 		git_str_puts(&pattern, "**");
+ 
+ 	if (git_str_oom(&pattern)) {
+@@ -690,6 +699,20 @@ static int do_match_gitdir(
+ 		goto out;
+ 	}
+ 
++	/*
++	 * A last part "." meets the folder of a bare repository in Git or not by
++	 * the way Git was started there: not decided.
++	 */
++	condition_end = condition + strlen(condition);
++	if (!git_repository_workdir(repo) && condition_end > condition && condition_end[-1] == '.' &&
++	    (condition_end - 1 == condition || git_fs_path_is_dirsep(condition_end[-2]))) {
++		/* (not known yet while the repository is being opened: see open) */
++		((git_repository *) repo)->config_wants_workdir = 1;
++		*matches = 0;
++		error = CONDITION_UNDECIDED;
++		goto out;
++	}
++
+ 	if ((error = git_repository__item_path(&gitdir, repo, GIT_REPOSITORY_ITEM_GITDIR)) < 0)
+ 		goto out;
+ 
+@@ -697,7 +720,7 @@ static int do_match_gitdir(
+ 		git_str_truncate(&gitdir, gitdir.size - 1);
+ 
+ 	error = condition_match(matches, pattern.ptr, gitdir.ptr,
+-				WM_PATHNAME | (case_insensitive ? WM_CASEFOLD : 0));
++				WM_PATHNAME | (case_insensitive ? WM_CASEFOLD : 0), taken);
+ out:
+ 	git_str_dispose(&pattern);
+ 	git_str_dispose(&gitdir);
+@@ -706,24 +729,27 @@ out:
+ 
+ static int conditional_match_gitdir(
+ 	int *matches,
++	size_t *taken,
+ 	const git_repository *repo,
+ 	const char *cfg_file,
+ 	const char *value)
+ {
+-	return do_match_gitdir(matches, repo, cfg_file, value, false);
++	return do_match_gitdir(matches, taken, repo, cfg_file, value, false);
+ }
+ 
+ static int conditional_match_gitdir_i(
+ 	int *matches,
++	size_t *taken,
+ 	const git_repository *repo,
+ 	const char *cfg_file,
+ 	const char *value)
+ {
+-	return do_match_gitdir(matches, repo, cfg_file, value, true);
++	return do_match_gitdir(matches, taken, repo, cfg_file, value, true);
+ }
+ 
+ static int conditional_match_onbranch(
+ 	int *matches,
++	size_t *taken,
+ 	const git_repository *repo,
+ 	const char *cfg_file,
+ 	const char *condition)
+@@ -771,7 +797,7 @@ static int conditional_match_onbranch(
+ 	    (error = git_str_puts(&buf, "**")) < 0)
+ 		goto out;
+ 
+-	error = condition_match(matches, buf.ptr, reference.ptr, WM_PATHNAME);
++	error = condition_match(matches, buf.ptr, reference.ptr, WM_PATHNAME, taken);
+ 
+ out:
+ 	git_str_dispose(&reference);
+@@ -792,6 +818,7 @@ out:
+  */
+ static int do_match_worktree(
+ 	int *matches,
++	size_t *taken,
+ 	const git_repository *repo,
+ 	const char *cfg_file,
+ 	const char *condition,
+@@ -876,7 +903,7 @@ static int do_match_worktree(
+ 		*matches = workdir.size == literal.size;
+ 	else
+ 		error = condition_match(matches, git_str_cstr(&pattern), workdir.ptr + literal.size,
+-					WM_PATHNAME | (case_insensitive ? WM_CASEFOLD : 0));
++					WM_PATHNAME | (case_insensitive ? WM_CASEFOLD : 0), taken);
+ 
+ out:
+ 	git_str_dispose(&folder);
+@@ -888,25 +915,27 @@ out:
+ 
+ static int conditional_match_worktree(
+ 	int *matches,
++	size_t *taken,
+ 	const git_repository *repo,
+ 	const char *cfg_file,
+ 	const char *value)
+ {
+-	return do_match_worktree(matches, repo, cfg_file, value, false);
++	return do_match_worktree(matches, taken, repo, cfg_file, value, false);
+ }
+ 
+ static int conditional_match_worktree_i(
+ 	int *matches,
++	size_t *taken,
+ 	const git_repository *repo,
+ 	const char *cfg_file,
+ 	const char *value)
+ {
+-	return do_match_worktree(matches, repo, cfg_file, value, true);
++	return do_match_worktree(matches, taken, repo, cfg_file, value, true);
+ }
+ 
+ static const struct {
+ 	const char *prefix;
+-	int (*matches)(int *matches, const git_repository *repo, const char *cfg, const char *value);
++	int (*matches)(int *matches, size_t *taken, const git_repository *repo, const char *cfg, const char *value);
+ } conditions[] = {
+ 	{ "gitdir:", conditional_match_gitdir },
+ 	{ "gitdir/i:", conditional_match_gitdir_i },
+@@ -927,6 +956,7 @@ static int config_hasconfig_scan(config_file_parse_data *parse_data)
+ 		return 0;
+ 
+ 	scan.scanning = true;
++	scan.steps = parse_data->hasconfig->steps;
+ 
+ 	if ((error = git_repository__config_files(paths, parse_data->repo)) < 0)
+ 		goto out;
+@@ -966,6 +996,7 @@ static int config_hasconfig_scan(config_file_parse_data *parse_data)
+ out:
+ 	for (i = 0; i < GIT_REPOSITORY_CONFIG_FILES; i++)
+ 		git_str_dispose(&paths[i]);
++	parse_data->hasconfig->steps = scan.steps;
+ 	config_hasconfig_dispose(&scan);
+ 	return error;
+ }
+@@ -1069,7 +1100,7 @@ static int parse_conditional_include(config_file_parse_data *parse_data, const c
+ 				int one = 0;
+ 
+ 				if (condition_match(&one, condition + strlen(hasconfig),
+-						    url, WM_PATHNAME) == CONDITION_UNDECIDED)
++						    url, WM_PATHNAME, &parse_data->hasconfig->steps) == CONDITION_UNDECIDED)
+ 					undecided = 1;
+ 				matches |= one;
+ 			}
+@@ -1081,6 +1112,7 @@ static int parse_conditional_include(config_file_parse_data *parse_data, const c
+ 			continue;
+ 
+ 		if ((error = conditions[i].matches(&matches,
++						   &parse_data->hasconfig->steps,
+ 						   parse_data->repo,
+ 						   parse_data->file->path,
+ 						   condition + strlen(conditions[i].prefix))) < 0)
+diff --git a/libgit2/src/util/wildmatch.c b/libgit2/src/util/wildmatch.c
+index 7a044906..e34aa07f 100644
+--- a/libgit2/src/util/wildmatch.c
++++ b/libgit2/src/util/wildmatch.c
+@@ -327,9 +327,9 @@ int wildmatch(const char *pattern, const char *text, unsigned int flags)
+ 	return dowild((const uchar*)pattern, (const uchar*)text, flags, &steps);
+ }
+ 
+-int wildmatch_within(const char *pattern, const char *text, unsigned int flags, size_t steps)
++int wildmatch_within(const char *pattern, const char *text, unsigned int flags, size_t *steps)
+ {
+-	int result = dowild((const uchar*)pattern, (const uchar*)text, flags, &steps);
++	int result = dowild((const uchar*)pattern, (const uchar*)text, flags, steps);
+ 
+-	return (result != WM_MATCH && !steps) ? WM_GIVEN_UP : result;
++	return (result != WM_MATCH && !*steps) ? WM_GIVEN_UP : result;
+ }
+diff --git a/libgit2/src/util/wildmatch.h b/libgit2/src/util/wildmatch.h
+index 94d6bff2..703c1304 100644
+--- a/libgit2/src/util/wildmatch.h
++++ b/libgit2/src/util/wildmatch.h
+@@ -22,9 +22,9 @@
+ int wildmatch(const char *pattern, const char *text, unsigned int flags);
+ 
+ /*
+- * The same, given up after `steps` characters looked at: a pattern with many
++ * The same, given up after `*steps` characters looked at (what is left is left there): a pattern with many
+  * stars can need more than any computer has. WM_GIVEN_UP then.
+  */
+-int wildmatch_within(const char *pattern, const char *text, unsigned int flags, size_t steps);
++int wildmatch_within(const char *pattern, const char *text, unsigned int flags, size_t *steps);
+ 
+ #endif
+```
+
+### 50. repository.c (`extensions.objectStorage` in a repository of version 0)
+
+Git 2.98.0 stops at this setting in a repository whose `core.repositoryformatversion` is 0 ("repo version is 0, but
+v1-only extension found"); 2.56.1 ignores it there. libgit2 looked at extensions from version 1 only. The setting says
+that the objects may be kept in another way, so the repository is not opened, whichever way it is reached. In version 1
+libgit2 refused it already, as an extension it does not know.
+
+Tests: `cargo test -p sgd_core --test native_open an_object_storage`.
+
+```diff
+diff --git a/libgit2/src/libgit2/repository.c b/libgit2/src/libgit2/repository.c
+index d48cccb9..a991d51c 100644
+--- a/libgit2/src/libgit2/repository.c
++++ b/libgit2/src/libgit2/repository.c
+@@ -2024,8 +2024,28 @@ done:
+ 
+ static int check_extensions(git_config *config, int version)
+ {
+-	if (version < 1)
+-		return 0;
++	if (version < 1) {
++		/* Simple Git Desktop: Git 2.98 stops at this one setting in a
++		 * repository of version 0 too: its objects may be kept in
++		 * another way */
++		git_config_entry *entry = NULL;
++		int error = config ?
++			git_config_get_entry(&entry, config, "extensions.objectstorage") :
++			GIT_ENOTFOUND;
++
++		git_config_entry_free(entry);
++
++		if (error == GIT_ENOTFOUND) {
++			git_error_clear();
++			return 0;
++		}
++
++		if (!error)
++			git_error_set(GIT_ERROR_REPOSITORY,
++				"unsupported extension name extensions.objectstorage");
++
++		return -1;
++	}
+ 
+ 	return git_config_foreach_match(config, "^extensions\\.", check_valid_extension, NULL);
+ }
+```
+
+### 58. transports/httpclient.c (closing a connection does not replace what went wrong)
+
+When a request fails, its connection is closed. Over TLS that writes a last message, and when the server has already reset the
+connection the close fails and sets an error of its own (`SSL error: ...`). This took the place of the one that ended the request:
+with a server that resets, a 403 to a fetch read "Broken pipe" in 22 of 30 runs. A certificate nobody trusts goes the same way, and
+the application knows it by its message; there the close was always in time in the runs, so that is from reading the code.
+
+`close_stream`, which every close of this client goes through now, keeps an error that is set. A close that fails with none set
+still says its own. Windows has WinHTTP for this and is not changed.
+
+Test: `cargo test -p sgd_core --test native_push_connection closing` (with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`; Linux and macOS).
+
+```diff
+--- a/libgit2/src/libgit2/transports/httpclient.c
++++ b/libgit2/src/libgit2/transports/httpclient.c
+@@ -1173,13 +1173,29 @@
+ 	return error;
+ }
+ 
+-GIT_INLINE(void) close_stream(git_http_server *server)
++/*
++ * Simple Git Desktop: a connection that the other side has closed cannot be
++ * closed politely over TLS. That says nothing about the request, so the error
++ * that is set stays.
++ */
++static void close_stream(git_http_server *server)
+ {
+-	if (server->stream) {
+-		git_stream_close(server->stream);
+-		git_stream_free(server->stream);
+-		server->stream = NULL;
+-	}
++	git_error *failure = NULL;
++
++	if (!server->stream)
++		return;
++
++	if (git_error_save(&failure) < 0)
++		failure = NULL;
++
++	git_stream_close(server->stream);
++
++	/* (without an error before it, that of the close is the one there is) */
++	if (failure && failure->klass != GIT_ERROR_NONE)
++		git_error_restore(failure);
++
++	git_stream_free(server->stream);
++	server->stream = NULL;
+ }
+ 
+ /*
+@@ -1788,11 +1804,7 @@
+ 
+ GIT_INLINE(void) http_server_close(git_http_server *server)
+ {
+-	if (server->stream) {
+-		git_stream_close(server->stream);
+-		git_stream_free(server->stream);
+-		server->stream = NULL;
+-	}
++	close_stream(server);
+ 
+ 	git_net_url_dispose(&server->url);
+ 
+```
+
+### 54. transports/http.c, httpclient.c, httpclient.h, streams/openssl.c, socket.c and socket.h, sys/stream.h (a push that is refused by its own request)
+
+A server, or a proxy, can be open for reading and ask for a sign-in only when objects are sent. The list of references then comes
+without a question, and the 401 or 407 is the answer to the request with the push. libgit2 sent a push in chunks while the pack
+was made, so the question came when the pack was gone: the push failed although the sign-in was known, and nobody could tell
+whether it had arrived.
+
+There are two ways now, as Git has them (`artifacts/nogit/design/push-refused-behaviour.md`, from runs):
+
+- What is pushed is collected in memory (`push_stream_write`). If it ends within the limit it goes as one request with its length,
+  and after a 401 or 407 the same bytes go again with the sign-in, on a new connection.
+- If it grows beyond, a request of 4 bytes goes first (`push_ask`). It changes nothing, so it may go again: with a sign-in, or when
+  a connection that was used before turns out to be closed. Then what was collected and the rest go in chunks, once.
+
+The limit is 1 MiB, or what the application answers (`GIT_SERVER_WAIT_PUSH_KEEP`; the engine reads `http.postBuffer`), and never more
+than 16 MiB. The pack is made once in each case. A push goes again only after a 401 or 407, each time with another sign-in, and
+never after a lost connection. A redirect is not followed, so a sign-in stays with the server it was asked for.
+
+An answer that comes while the push is still being sent is read (`git_http_client_was_answered`): before each 64 KB, and when sending
+fails. One that refuses ends the sending, and nothing more goes out, not even the end of the chunks. "Go on" (100) is passed over,
+and the head of a success is kept while the rest goes out. For that a stream says whether bytes of an answer are there without
+waiting (`has_answer`); with TLS a session ticket is none.
+
+The application is told what the server may have got (`GIT_SERVER_WAIT_PUSH_NOTHING`, `_SENDING`, `_SENT`): from the first byte of
+the request with the push until it is out, and nothing again after a 401 or 407. A push that fails before that has changed nothing.
+
+Windows has WinHTTP for this and is not changed.
+
+Test: `cargo test -p sgd_core --test native_push_connection` (with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`; Linux and macOS).
+
+```diff
+--- a/libgit2/include/git2/sys/stream.h
++++ b/libgit2/include/git2/sys/stream.h
+@@ -154,6 +154,14 @@
+ 	 * NULL: then nobody can tell.
+ 	 */
+ 	int GIT_CALLBACK(is_quiet)(git_stream *stream);
++
++	/**
++	 * Simple Git Desktop: 1 when bytes of an answer can be read without
++	 * waiting; 0 when there are none, also when the connection has ended
++	 * or what waits is no part of an answer (a TLS session ticket). NULL
++	 * when the stream cannot tell.
++	 */
++	int GIT_CALLBACK(has_answer)(git_stream *stream);
+ };
+ 
+ typedef struct {
+--- a/libgit2/src/libgit2/streams/openssl.c
++++ b/libgit2/src/libgit2/streams/openssl.c
+@@ -249,6 +249,7 @@
+ 	SSL *ssl;
+ 	git_cert_x509 cert_info;
+ 	int io_error; /* Simple Git Desktop: what `io` failed with last */
++	bool no_wait; /* Simple Git Desktop: read only what is there */
+ } openssl_stream;
+ 
+ static int bio_create(BIO *b)
+@@ -272,7 +273,16 @@
+ static int bio_read(BIO *b, char *buf, int len)
+ {
+ 	openssl_stream *st = (openssl_stream *) BIO_get_data(b);
+-	int ret = (int) git_stream_read(st->io, buf, len);
++	int ret;
++
++	BIO_clear_retry_flags(b);
++
++	if (st->no_wait && (!st->io->has_answer || !st->io->has_answer(st->io))) {
++		BIO_set_retry_read(b);
++		return -1;
++	}
++
++	ret = (int) git_stream_read(st->io, buf, len);
+ 
+ 	if (ret < 0)
+ 		st->io_error = ret;
+@@ -784,6 +794,34 @@
+ 	       !SSL_get_shutdown(st->ssl) &&
+ 	       st->io->is_quiet && st->io->is_quiet(st->io);
+ }
++
++/* Simple Git Desktop: takes in what has come, and waits for nothing */
++static int openssl_has_answer(git_stream *stream)
++{
++	openssl_stream *st = (openssl_stream *) stream;
++	char byte;
++	int ret;
++
++	if (!st->connected || (SSL_get_shutdown(st->ssl) & SSL_RECEIVED_SHUTDOWN))
++		return 0;
++
++	if (SSL_pending(st->ssl) > 0)
++		return 1;
++
++	if (openssl_is_quiet(stream))
++		return 0;
++
++	st->no_wait = 1;
++	ret = SSL_peek(st->ssl, &byte, 1);
++	st->no_wait = 0;
++
++	/* (what went wrong is found again by the next read or write) */
++	ERR_clear_error();
++	st->io_error = 0;
++	git_error_clear();
++
++	return ret > 0;
++}
+ #endif
+ 
+ static void openssl_free(git_stream *stream)
+@@ -839,6 +877,7 @@
+ 	st->parent.free = openssl_free;
+ #ifndef GIT_HTTPS_OPENSSL_DYNAMIC
+ 	st->parent.is_quiet = openssl_is_quiet;
++	st->parent.has_answer = openssl_has_answer;
+ #endif
+ 
+ 	*out = (git_stream *) st;
+--- a/libgit2/src/libgit2/streams/socket.c
++++ b/libgit2/src/libgit2/streams/socket.c
+@@ -54,6 +54,11 @@
+ 		(void)server_wait_callback(what, 0);
+ }
+ 
++int git_server_wait__ask(int what, int value)
++{
++	return server_wait_callback ? server_wait_callback(what, value) : value;
++}
++
+ int git_server_wait__check(uint64_t waited, int limit)
+ {
+ 	if (server_wait_callback &&
+@@ -586,6 +591,15 @@
+ 	return p_poll(&fd, 1, 0) == 0;
+ }
+ 
++static int socket_has_answer(git_stream *stream)
++{
++	git_socket_stream *st = (git_socket_stream *) stream;
++	char byte;
++
++	return st->s != INVALID_SOCKET && !socket_is_quiet(stream) &&
++	       p_recv(st->s, &byte, 1, MSG_PEEK) > 0;
++}
++
+ static void socket_free(git_stream *stream)
+ {
+ 	git_socket_stream *st = (git_socket_stream *) stream;
+@@ -626,6 +640,7 @@
+ 	st->parent.close = socket_close;
+ 	st->parent.free = socket_free;
+ 	st->parent.is_quiet = socket_is_quiet;
++	st->parent.has_answer = socket_has_answer;
+ 	st->s = INVALID_SOCKET;
+ 
+ 	*out = (git_stream *) st;
+--- a/libgit2/src/libgit2/streams/socket.h
++++ b/libgit2/src/libgit2/streams/socket.h
+@@ -36,7 +36,17 @@
+ 	GIT_SERVER_WAIT_TALKS = 2,
+ 	/* News: what is waited for now can take the server long, in silence: it
+ 	 * counts the objects of a fetch, or checks a pack it was sent. */
+-	GIT_SERVER_WAIT_WORKS = 3
++	GIT_SERVER_WAIT_WORKS = 3,
++	/* News of a push over http (patch 54): nothing of the request with the
++	 * pack is out, or all of it was refused for want of a sign-in; */
++	GIT_SERVER_WAIT_PUSH_NOTHING = 4,
++	/* its first byte goes out now; */
++	GIT_SERVER_WAIT_PUSH_SENDING = 5,
++	/* its last byte is out. */
++	GIT_SERVER_WAIT_PUSH_SENT = 6,
++	/* Asked: how many bytes of a push may be kept in memory, so that they can go
++	 * again after a sign-in? `value` is the usual limit. */
++	GIT_SERVER_WAIT_PUSH_KEEP = 7
+ };
+ 
+ typedef int (*git_server_wait_cb)(int what, int value);
+@@ -49,6 +59,8 @@
+ 
+ extern bool git_server_wait__asks(void);
+ extern void git_server_wait__tell(int what);
++/* For a question whose answer is a number; `value` when nobody answers. */
++extern int git_server_wait__ask(int what, int value);
+ 
+ /*
+  * After `waited` milliseconds of silence: 0 to go on, GIT_EUSER or GIT_TIMEOUT
+--- a/libgit2/src/libgit2/transports/http.c
++++ b/libgit2/src/libgit2/transports/http.c
+@@ -24,6 +24,11 @@
+ #include "httpclient.h"
+ #include "git2/sys/credential.h"
+ 
++/* Simple Git Desktop: of a push (patch 54) */
++#define PUSH_KEEP     (1024 * 1024)      /* what may be sent again, usually */
++#define PUSH_KEEP_MAX (16 * 1024 * 1024) /* ... and at most */
++#define PUSH_PART     (64 * 1024)        /* between two looks for an answer */
++
+ typedef enum {
+ 	HTTP_STATE_NONE = 0,
+ 	HTTP_STATE_SENDING_REQUEST,
+@@ -46,6 +51,7 @@
+ 	http_state state;
+ 	unsigned replay_count;
+ 	git_str body; /* Simple Git Desktop: of a POST that can be sent again */
++	size_t keep; /* Simple Git Desktop: how much of a push `body` may hold */
+ } http_stream;
+ 
+ typedef struct {
+@@ -429,7 +435,8 @@
+ 		 * of references has only just come on it).
+ 		 */
+ 		request->new_connection = stream->service->chunked && !needs_probe(stream);
+-		request->after_the_list = transport->last_service == &receive_pack_ls_service;
++		request->after_the_list = transport->last_service == &receive_pack_ls_service ||
++		                          transport->last_service == &receive_pack_service;
+ 	}
+ 
+ 	transport->last_service = stream->service;
+@@ -722,6 +729,284 @@
+ 	return error;
+ }
+ 
++/*
++ * Simple Git Desktop: what is pushed (README.md, patch 54). A server can be
++ * open for reading and ask for a sign-in only here. So a push is collected up
++ * to `keep` bytes; when that is all of it, it goes as one request, and the
++ * same bytes go again when the answer asks for a sign-in. For a larger one a
++ * request of 4 bytes settles the sign-in first, and the push goes out once.
++ */
++
++/* A question for a sign-in is answered (`again`); the rest is the result. */
++static int push_answer(
++	bool *again,
++	http_stream *stream,
++	git_http_response *response)
++{
++	bool complete;
++	int error = 0;
++
++	*again = true;
++
++	if (response->status == GIT_HTTP_STATUS_UNAUTHORIZED ||
++	    response->status == GIT_HTTP_STATUS_PROXY_AUTHENTICATION_REQUIRED) {
++		/* Whoever asks has taken nothing. */
++		git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
++
++		if (response->resend_credentials)
++			return 0;
++
++		if (response->status == GIT_HTTP_STATUS_UNAUTHORIZED)
++			error = handle_remote_auth(stream, response);
++		else
++			error = handle_proxy_auth(stream, response);
++
++		return error;
++	}
++
++	*again = false;
++
++	return handle_response(&complete, stream, response, false);
++}
++
++static int push_too_many(void)
++{
++	git_error_set(GIT_ERROR_HTTP, "too many redirects or authentication replays");
++	return GIT_ERROR; /* not GIT_EAUTH, because the exact cause is unclear */
++}
++
++/* The small request. It changes nothing, so it may go more than once. */
++static int push_ask(http_stream *stream)
++{
++	http_subtransport *transport = OWNING_SUBTRANSPORT(stream);
++	git_http_client *client = transport->http_client;
++	git_net_url url = GIT_NET_URL_INIT;
++	git_http_request request = {0};
++	git_http_response response = {0};
++	bool again = true;
++	int error = 0, tries;
++
++	git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
++
++	for (tries = 0; again && tries < GIT_HTTP_REPLAY_MAX; tries++) {
++		git_net_url_dispose(&url);
++		git_http_response_dispose(&response);
++
++		if ((error = generate_request(&url, &request, stream, 4)) < 0)
++			goto done;
++
++		request.chunked = 0;
++		request.content_length = 4;
++
++		if ((error = git_http_client_send_request(client, &request)) < 0 ||
++		    (error = git_http_client_send_body(client, "0000", 4)) < 0 ||
++		    (error = git_http_client_read_response(&response, client)) < 0) {
++			/* once more, on a new connection */
++			if (git_http_client_was_closed(client)) {
++				git_error_clear();
++				continue;
++			}
++
++			goto done;
++		}
++
++		/* The answer is read to its end, or its connection given up. */
++		if ((error = git_http_client_skip_body(client)) < 0) {
++			if (error == GIT_EUSER)
++				goto done;
++
++			git_error_clear();
++			git_http_client_drop_connection(client);
++			error = 0;
++		}
++
++		if (response.status == GIT_HTTP_STATUS_OK)
++			goto done;
++
++		if ((error = push_answer(&again, stream, &response)) < 0)
++			goto done;
++	}
++
++	error = push_too_many();
++
++done:
++	git_http_response_dispose(&response);
++	git_net_url_dispose(&url);
++	return error;
++}
++
++/* Sends a part, until an answer comes that ends the sending. */
++static int push_part(
++	bool *answered,
++	http_stream *stream,
++	const char *buffer,
++	size_t len)
++{
++	git_http_client *client = OWNING_SUBTRANSPORT(stream)->http_client;
++	int error;
++
++	*answered = false;
++
++	while (len) {
++		size_t part = min(len, PUSH_PART);
++
++		if ((*answered = git_http_client_was_answered(client, false)))
++			return 0;
++
++		if ((error = git_http_client_send_body(client, buffer, part)) < 0) {
++			/* why the server closed the connection may be there to read */
++			if (error == GIT_EUSER ||
++			    !(*answered = git_http_client_was_answered(client, true)))
++				return error;
++
++			git_error_clear();
++			return 0;
++		}
++
++		buffer += part;
++		len -= part;
++	}
++
++	return 0;
++}
++
++/*
++ * The request with the push, and what was collected of it: the `whole`, whose
++ * answer is read too, or the beginning. As long as `body` has everything that
++ * went out, it can go again when a sign-in is asked for.
++ */
++static int push_start(http_stream *stream, bool whole)
++{
++	http_subtransport *transport = OWNING_SUBTRANSPORT(stream);
++	git_http_client *client = transport->http_client;
++	git_net_url url = GIT_NET_URL_INIT;
++	git_http_request request = {0};
++	git_http_response response = {0};
++	bool again = true, answered;
++	int error = 0, tries;
++
++	for (tries = 0; again && tries < GIT_HTTP_REPLAY_MAX; tries++) {
++		git_net_url_dispose(&url);
++		git_http_response_dispose(&response);
++		git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
++
++		if ((error = generate_request(&url, &request, stream, stream->body.size)) < 0)
++			goto done;
++
++		request.chunked = !whole;
++		request.content_length = whole ? stream->body.size : 0;
++		request.is_push = 1;
++
++		if ((error = git_http_client_send_request(client, &request)) < 0)
++			goto done;
++
++		/* (the proxy may have a question before there is a tunnel) */
++		answered = git_http_client_has_response(client);
++
++		if (!answered) {
++			stream->state = HTTP_STATE_SENDING_REQUEST;
++
++			if ((error = push_part(&answered, stream, stream->body.ptr, stream->body.size)) < 0 ||
++			    (!whole && !answered))
++				goto done;
++		}
++
++		if ((error = git_http_client_read_response(&response, client)) < 0 ||
++		    (error = push_answer(&again, stream, &response)) < 0 ||
++		    !again)
++			goto done;
++
++		/*
++		 * A server that refuses a push may close the connection without
++		 * a word, and this must not be sent into that: a new one.
++		 */
++		git_http_client_drop_connection(client);
++		stream->state = HTTP_STATE_NONE;
++	}
++
++	error = push_too_many();
++
++done:
++	git_http_response_dispose(&response);
++	git_net_url_dispose(&url);
++	return error;
++}
++
++/* The answer to a request that can't go again. */
++static int push_end(http_stream *stream)
++{
++	git_http_client *client = OWNING_SUBTRANSPORT(stream)->http_client;
++	git_http_response response = {0};
++	bool complete;
++	int error;
++
++	if ((error = git_http_client_read_response(&response, client)) == 0)
++		error = handle_response(&complete, stream, &response, false);
++
++	git_http_response_dispose(&response);
++	return error;
++}
++
++static int push_stream_write(
++	git_smart_subtransport_stream *s,
++	const char *buffer,
++	size_t len)
++{
++	http_stream *stream = GIT_CONTAINER_OF(s, http_stream, parent);
++	bool answered;
++	int error;
++
++	if (stream->state == HTTP_STATE_NONE) {
++		if (len <= stream->keep && stream->body.size <= stream->keep - len)
++			return git_str_put(&stream->body, buffer, len);
++
++		if ((error = push_ask(stream)) < 0 ||
++		    (error = push_start(stream, false)) < 0)
++			return error;
++
++		git_str_dispose(&stream->body);
++	}
++
++	/* The server is done with it already: its report says how. */
++	if (stream->state == HTTP_STATE_RECEIVING_RESPONSE)
++		return 0;
++
++	if ((error = push_part(&answered, stream, buffer, len)) < 0)
++		return error;
++
++	return answered ? push_end(stream) : 0;
++}
++
++static int push_stream_read(
++	git_smart_subtransport_stream *s,
++	char *buffer,
++	size_t buffer_size,
++	size_t *out_len)
++{
++	http_stream *stream = GIT_CONTAINER_OF(s, http_stream, parent);
++	git_http_client *client = OWNING_SUBTRANSPORT(stream)->http_client;
++	int error = 0;
++
++	*out_len = 0;
++
++	if (stream->state == HTTP_STATE_NONE) {
++		if ((needs_probe(stream) && (error = push_ask(stream)) < 0) ||
++		    (error = push_start(stream, true)) < 0)
++			return error;
++	} else if (stream->state == HTTP_STATE_SENDING_REQUEST) {
++		git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
++
++		if ((error = push_end(stream)) < 0)
++			return error;
++	}
++
++	if ((error = git_http_client_read_body(client, buffer, buffer_size)) < 0)
++		return error;
++
++	*out_len = error;
++	return 0;
++}
++
+ static void http_stream_free(git_smart_subtransport_stream *stream)
+ {
+ 	http_stream *s = GIT_CONTAINER_OF(stream, http_stream, parent);
+@@ -799,6 +1084,11 @@
+ 
+ 	if (service->method == GIT_HTTP_METHOD_GET) {
+ 		stream->parent.read = http_stream_read;
++	} else if (service == &receive_pack_service) {
++		stream->parent.write = push_stream_write;
++		stream->parent.read = push_stream_read;
++		stream->keep = min(max(git_server_wait__ask(GIT_SERVER_WAIT_PUSH_KEEP, PUSH_KEEP), 0), PUSH_KEEP_MAX);
++		git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
+ 	} else {
+ 		stream->parent.write = http_stream_write;
+ 		stream->parent.read = http_stream_read_response;
+--- a/libgit2/src/libgit2/transports/httpclient.c
++++ b/libgit2/src/libgit2/transports/httpclient.c
+@@ -132,6 +132,16 @@
+ 	         was_closed : 1,
+ 	         is_1_1 : 1; /* the last answer was HTTP/1.1 */
+ 
++	/*
++	 * Simple Git Desktop: the request carries a push; `early_response` holds
++	 * an answer that came while it was being sent, with `kept_state` as the
++	 * state after it; nothing more of the request is to go out.
++	 */
++	unsigned is_push : 1,
++	         has_kept : 1,
++	         request_ended : 1;
++	http_client_state kept_state;
++
+ 	/* Simple Git Desktop: when the last byte came (git_time_monotonic) */
+ 	uint64_t last_read;
+ 
+@@ -1472,6 +1482,8 @@
+ 		complete_response_body(client);
+ 
+ 	client->was_closed = 0;
++	client->is_push = request->is_push;
++	client->request_ended = 0;
+ 
+ 	/* If we're waiting for proxy auth, don't sending more requests. */
+ 	if (client->state == HAS_EARLY_RESPONSE)
+@@ -1487,8 +1499,14 @@
+ 	}
+ 
+ 	if ((error = http_client_connect(client, request)) < 0 ||
+-	    (error = generate_request(client, request)) < 0 ||
+-	    (error = client_write_request(client)) < 0)
++	    (error = generate_request(client, request)) < 0)
++		goto done;
++
++	/* Simple Git Desktop: from here on the server may have got something */
++	if (client->is_push)
++		git_server_wait__tell(GIT_SERVER_WAIT_PUSH_SENDING);
++
++	if ((error = client_write_request(client)) < 0)
+ 		goto done;
+ 
+ 	client->state = SENT_REQUEST;
+@@ -1542,6 +1560,73 @@
+ 	return true;
+ }
+ 
++/* Simple Git Desktop: the next request goes on a new connection */
++void git_http_client_drop_connection(git_http_client *client)
++{
++	client->was_closed = 0;
++	client->connected = 0;
++	client->proxy_connected = 0;
++	client->keepalive = 0;
++	client->has_kept = 0;
++	client->state = NONE;
++	git_str_clear(&client->read_buf);
++	git_http_response_dispose(&client->early_response);
++}
++
++/*
++ * Simple Git Desktop: is there an answer although the request is not out yet?
++ * One that refuses it ends the sending. A success does not: a server may send
++ * the head of its answer before it has read everything. It is kept for
++ * `git_http_client_read_response`, and ends the sending only when that has
++ * `failed`. Nothing is waited for, but for the rest of a head that has begun.
++ */
++bool git_http_client_was_answered(git_http_client *client, bool failed)
++{
++	git_stream *stream = client->server.stream;
++	git_error *failure = NULL;
++
++	if (failed && git_error_save(&failure) < 0)
++		return false;
++
++	while (client->state == SENDING_BODY && !client->has_kept &&
++	       (client->read_buf.size ||
++	        (stream && stream->has_answer && stream->has_answer(stream)))) {
++		git_http_response response = {0};
++		int error;
++
++		client->state = SENT_REQUEST;
++		error = git_http_client_read_response(&response, client);
++		client->kept_state = client->state;
++		client->state = SENDING_BODY;
++
++		if (error < 0) {
++			/* (the next write finds out what is wrong) */
++			git_http_response_dispose(&response);
++			git_error_clear();
++			break;
++		}
++
++		if (response.status < GIT_HTTP_STATUS_OK) {
++			/* "go on", which nobody asked for */
++			git_http_response_dispose(&response);
++			reset_parser(client);
++			continue;
++		}
++
++		git_http_response_dispose(&client->early_response);
++		memcpy(&client->early_response, &response, sizeof(git_http_response));
++		client->has_kept = 1;
++	}
++
++	if (failed)
++		git_error_restore(failure);
++
++	client->request_ended = client->has_kept &&
++		(failed || client->early_response.status >= 300);
++
++	return client->request_ended;
++}
++
+ bool git_http_client_has_response(git_http_client *client)
+ {
+ 	return (client->state == HAS_EARLY_RESPONSE ||
+@@ -1624,9 +1709,29 @@
+ 	GIT_ASSERT_ARG(response);
+ 	GIT_ASSERT_ARG(client);
+ 
+-	if (client->state == SENDING_BODY) {
+-		if ((error = complete_request(client)) < 0)
+-			goto done;
++	if (client->state == SENDING_BODY && !client->request_ended) {
++		if ((error = complete_request(client)) < 0) {
++			client->state = SENDING_BODY;
++
++			if (!client->is_push ||
++			    !git_http_client_was_answered(client, true))
++				goto done;
++
++			git_error_clear();
++		} else if (client->is_push) {
++			/* Simple Git Desktop: now the server has it all, and checks it */
++			git_server_wait__tell(GIT_SERVER_WAIT_PUSH_SENT);
++			git_server_wait__tell(GIT_SERVER_WAIT_WORKS);
++		}
++	}
++
++	if (client->has_kept) {
++		git_http_response_dispose(response);
++		memcpy(response, &client->early_response, sizeof(git_http_response));
++		memset(&client->early_response, 0, sizeof(git_http_response));
++		client->state = client->kept_state;
++		client->has_kept = 0;
++		return 0;
+ 	}
+ 
+ 	if (client->state == HAS_EARLY_RESPONSE) {
+@@ -1832,6 +1937,7 @@
+ 
+ 	http_client_close(client);
+ 	git_str_dispose(&client->read_buf);
++	git_http_response_dispose(&client->early_response);
+ 	git__free(client);
+ }
+ 
+--- a/libgit2/src/libgit2/transports/httpclient.h
++++ b/libgit2/src/libgit2/transports/httpclient.h
+@@ -48,7 +48,8 @@
+ 	unsigned chunked : 1,              /**< Post with chunking */
+ 	         expect_continue : 1,      /**< Use expect/continue negotiation */
+ 	         new_connection : 1,       /**< Simple Git Desktop: not on a used one */
+-	         after_the_list : 1;       /**< ... but for the one the list has just come on */
++	         after_the_list : 1,       /**< ... but for the one the list has just come on */
++	         is_push : 1;              /**< Simple Git Desktop: it carries what is pushed */
+ } git_http_request;
+ 
+ typedef struct {
+@@ -135,6 +136,20 @@
+  */
+ extern bool git_http_client_was_closed(git_http_client *client);
+ 
++/*
++ * Simple Git Desktop: the connection is not used again. The sign-in stays.
++ */
++extern void git_http_client_drop_connection(git_http_client *client);
++
++/*
++ * Simple Git Desktop: whether the server has answered a request that is still
++ * being sent, and nothing more of it should go out: read the response then.
++ *
++ * @param client the client to examine
++ * @param failed sending has failed (the error message is kept)
++ */
++extern bool git_http_client_was_answered(git_http_client *client, bool failed);
++
+ /**
+  * Sends the given buffer to the remote as part of the request body.  The
+  * request must have specified either a content_length or the chunked flag.
+```
+
 ## Licence
 
 libgit2 is GPL-2.0 with a linking exception (`libgit2/COPYING`); its reftable library (`libgit2/deps/reftable`, taken from
-Git) is BSD-3-Clause, "Copyright (c) 2020, Google LLC" (`libgit2/deps/reftable/LICENSE`), changed here in four files (patches 9, 11, 13, 18 and 20); the crate's own files are MIT OR Apache-2.0
+Git) is BSD-3-Clause, "Copyright (c) 2020, Google LLC" (`libgit2/deps/reftable/LICENSE`), changed here in four files (patches 9, 11, 13, 18, 20 and 27); the crate's own files are MIT OR Apache-2.0
 (`LICENSE-MIT`, `LICENSE-APACHE`). A modified libgit2 stays under its licence, and this folder is its source. The licence
 files are unchanged. `tools/gpui/licences.py` (`REVIEWED`) records the decision, and the generated
 `licenses/THIRD-PARTY-LICENSES.txt` lists the crate as coming from this folder.
+
+### 48. deps/reftable/writer.c and reftable-system.h, util/posix.h (a table is flushed with its end)
+
+A table was flushed before its footer, its last 68 bytes (72 with SHA-256), was written. After a power cut a new table could lack
+its end, and then no reference of the store can be read. Git 2.56.1 does the same; Git 2.98.0 writes the footer first. Now the
+footer is written and then the table is flushed, also for the table that takes the place of several.
+
+How a table and `tables.list` are flushed is asked of the application, as for the other files (patch 34), with a kind of their
+own, `P_FSYNC_TABLE`. Without an application's answer they are always flushed, as before. The app's answer is: always, in the
+way `core.fsyncMethod` says (the engine writes no reftable yet, so no user meets this today); Git does so only when `core.fsync` names references. The order after it was right already: the
+table gets its name, the list is written beside the old one and flushed, and is renamed last. The folder is not flushed, as with
+the other references, and as in Git.
+
+Tests: `cargo test -p sgd_core --test native_flush_rules a_reftable_is_flushed_with_its_end`.
+
+```diff
+diff --git a/libgit2/deps/reftable/reftable-system.h b/libgit2/deps/reftable/reftable-system.h
+index fd96ac91..96f77a32 100644
+--- a/libgit2/deps/reftable/reftable-system.h
++++ b/libgit2/deps/reftable/reftable-system.h
+@@ -34,7 +34,16 @@
+ #  define chmod(path, mode) p_chmod(path, mode)
+ #endif
+ 
+-#define fsync(fd) p_fsync(fd)
++/*
++ * Simple Git Desktop: the application says how a table and the list of tables
++ * are flushed. See third_party/libgit2-sys/README.md, patches 34 and 48.
++ */
++GIT_INLINE(int) reftable_flush(int fd)
++{
++	int how = p_fsync_wanted(P_FSYNC_TABLE, P_FSYNC_HOW_FILE);
++	return (how & P_FSYNC_HOW_FILE) ? p_fsync_how(fd, how) : 0;
++}
++#define fsync(fd) reftable_flush(fd)
+ 
+ #define poll(fds, fds_len, timeout) p_poll(fds, fds_len, timeout)
+ 
+diff --git a/libgit2/deps/reftable/writer.c b/libgit2/deps/reftable/writer.c
+index 073b9bbd..dc0c30cf 100644
+--- a/libgit2/deps/reftable/writer.c
++++ b/libgit2/deps/reftable/writer.c
+@@ -775,16 +775,22 @@ int reftable_writer_close(struct reftable_writer *w)
+ 	reftable_put_be32(p, crc32(0, footer, p - footer));
+ 	p += 4;
+ 
++	/*
++	 * Simple Git Desktop: the footer is written before the table is flushed.
++	 * It came after, so a power cut could leave a table without its end, and
++	 * such a store cannot be read.
++	 * See third_party/libgit2-sys/README.md, patch 48.
++	 */
++	err = padded_write(w, footer, footer_size(writer_version(w)), 0);
++	if (err < 0)
++		goto done;
++
+ 	err = w->flush(w->write_arg);
+ 	if (err < 0) {
+ 		err = REFTABLE_IO_ERROR;
+ 		goto done;
+ 	}
+ 
+-	err = padded_write(w, footer, footer_size(writer_version(w)), 0);
+-	if (err < 0)
+-		goto done;
+-
+ 	if (empty_table) {
+ 		err = REFTABLE_EMPTY_TABLE_ERROR;
+ 		goto done;
+diff --git a/libgit2/src/util/posix.h b/libgit2/src/util/posix.h
+index b81053f8..b0c76566 100644
+--- a/libgit2/src/util/posix.h
++++ b/libgit2/src/util/posix.h
+@@ -160,6 +160,7 @@ extern size_t p_fsync__cnt;
+ #define P_FSYNC_REFERENCE 3 /* a loose reference, packed-refs */
+ #define P_FSYNC_REFLOG    4
+ #define P_FSYNC_INDEX     5
++#define P_FSYNC_TABLE     6 /* a reftable, tables.list (patch 48) */
+ 
+ #define P_FSYNC_HOW_FILE     (1 << 0) /* the file */
+ #define P_FSYNC_HOW_FOLDER   (1 << 1) /* the folder it is renamed into */
+```
+
+### 56. grafts.c (the lines of `info/grafts` and `shallow` mean what they mean to Git)
+
+libgit2 reads both files when it opens a repository, and stopped at lines that Git accepts: in `info/grafts` a comment, an empty
+line, a tab, a line end of Windows or a bad line, in `shallow` a line end of Windows or text behind the id. Such a repository could not be opened.
+Of two lines for one commit in `info/grafts` the last one counted; with Git it is the first. An empty line in `shallow`, or one that does not
+begin with an id, is an error with Git too; the message now names the line and the file, and the file is read again the next time.
+
+Tests: `cargo test -p sgd_core --lib odd_lines_of_grafts_and_shallow_mean_what_they_mean_to_git`.
+
+```diff
+diff --git a/libgit2/src/libgit2/grafts.c b/libgit2/src/libgit2/grafts.c
+index d31b4efd..261cbe46 100644
+--- a/libgit2/src/libgit2/grafts.c
++++ b/libgit2/src/libgit2/grafts.c
+@@ -25,6 +25,9 @@ struct git_grafts {
+ 	/* File backing the graft. NULL if it's an in-memory graft */
+ 	char *path;
+ 	unsigned char path_checksum[GIT_HASH_SHA256_SIZE];
++
++	/* The file is `shallow`, which has rules of its own */
++	bool shallow;
+ };
+ 
+ int git_grafts_new(git_grafts **out, git_oid_t oid_type)
+@@ -57,6 +60,7 @@ int git_grafts_open(
+ 
+ 	grafts->path = git__strdup(path);
+ 	GIT_ERROR_CHECK_ALLOC(grafts->path);
++	grafts->shallow = !git__suffixcmp(path, "/shallow");
+ 
+ 	if ((error = git_grafts_refresh(grafts)) < 0)
+ 		goto error;
+@@ -139,43 +143,68 @@ cleanup:
+ 	return error;
+ }
+ 
++/*
++ * Simple Git Desktop: the lines mean what they mean to Git. In `shallow` a line
++ * begins with an id, and what follows it does not matter. In `info/grafts` one
++ * space or tab stands between the ids, the first line for a commit counts, and
++ * comments, empty lines and bad ones do not.
++ * See README.md, patch 56.
++ */
+ int git_grafts_parse(git_grafts *grafts, const char *buf, size_t len)
+ {
+ 	git_array_oid_t parents = GIT_ARRAY_INIT;
+-	git_parse_ctx parser;
+-	int error;
++	size_t hexsize = git_oid_hexsize(grafts->oid_type), number = 0;
++	const char *line, *eol, *next, *at, *end = buf + len;
++	int error = 0;
+ 
+ 	git_grafts_clear(grafts);
+ 
+-	if ((error = git_parse_ctx_init(&parser, buf, len)) < 0)
+-		goto error;
+-
+-	for (; parser.remain_len; git_parse_advance_line(&parser)) {
+-		git_oid graft_oid;
+-
+-		if ((error = git_parse_advance_oid(&graft_oid, &parser, grafts->oid_type)) < 0) {
+-			git_error_set(GIT_ERROR_GRAFTS, "invalid graft OID at line %" PRIuZ, parser.line_num);
+-			goto error;
++	for (line = buf; !error && line < end; line = next) {
++		git_oid oid, *parent;
++		bool good;
++
++		number++;
++		eol = memchr(line, '\n', end - line);
++		next = eol ? eol + 1 : end;
++		eol = eol ? eol : end;
++		at = line + hexsize;
++
++		if (!grafts->shallow) {
++			while (eol > line && git__isspace(eol[-1]))
++				eol--;
++			if (eol == line || *line == '#')
++				continue;
+ 		}
+ 
+-		while (parser.line_len && git_parse_advance_expected(&parser, "\n", 1) != 0) {
+-			git_oid *id = git_array_alloc(parents);
+-			GIT_ERROR_CHECK_ALLOC(id);
++		good = (size_t)(eol - line) >= hexsize &&
++			!git_oid_from_prefix(&oid, line, hexsize, grafts->oid_type);
+ 
+-			if ((error = git_parse_advance_expected(&parser, " ", 1)) < 0 ||
+-			    (error = git_parse_advance_oid(id, &parser, grafts->oid_type)) < 0) {
+-				git_error_set(GIT_ERROR_GRAFTS, "invalid parent OID at line %" PRIuZ, parser.line_num);
+-				goto error;
+-			}
++		if (grafts->shallow && !good) {
++			git_error_set(GIT_ERROR_GRAFTS, "line %" PRIuZ
++				" of %s does not begin with the id of a commit",
++				number, grafts->path);
++			error = -1;
++			break;
+ 		}
+ 
+-		if ((error = git_grafts_add(grafts, &graft_oid, parents)) < 0)
+-			goto error;
+-
+ 		git_array_clear(parents);
++		while (!grafts->shallow && good && at < eol) {
++			good = git__isspace(*at) && (size_t)(eol - at) > hexsize;
++			if (good && (parent = git_array_alloc(parents)) == NULL)
++				error = -1;
++			good = good && !error && !git_oid_from_prefix(
++				parent, at + 1, hexsize, grafts->oid_type);
++			at += hexsize + 1;
++		}
++
++		if (good && !git_grafts_oidmap_contains(&grafts->commits, &oid))
++			error = git_grafts_add(grafts, &oid, parents);
+ 	}
+ 
+-error:
++	/* (a file that was not taken is read again) */
++	if (error)
++		memset(grafts->path_checksum, 0, sizeof(grafts->path_checksum));
++
+ 	git_array_clear(parents);
+ 	return error;
+ }
+```
+
+### 59. index.c, tree.c and lib.rs (what an index remembers of its trees is read, replaced and dropped)
+
+An index keeps the ids of its folders' trees in its `TREE` extension, and `git_index_write_tree` believes them. Nothing in the
+file proves them: with ids of an older state a commit records old content without a word. The app computes every id from the
+entries (`crates/sgd_core/src/native_write/index_tree.rs`), compares, and puts right or drops what does not fit. For that
+`git_index__tree_cache` gives the content of the extension as it is in memory, and `git_index__set_tree_cache` puts other content
+in its place, or none. `git_tree__is_entry_name` gives libgit2's own answer to whether a tree may have an entry of a name, for
+the trees that the app makes itself. libgit2's own functions are not changed. `Index::tree_cache`, `Index::set_tree_cache` and
+`Repository::is_tree_entry_name` in `third_party/git2/src` are the only callers.
+
+Tests: `cargo test -p sgd_core --test native_wrong_tree_cache`.
+
+```diff
+diff --git a/lib.rs b/lib.rs
+index 29a0d1d5..1e0e4dee 100644
+--- a/lib.rs
++++ b/lib.rs
+@@ -3746,6 +3746,14 @@ extern "C" {
+     ) -> c_int;
+     pub fn git_index_write(index: *mut git_index) -> c_int;
+     pub fn git_index_write_tree(out: *mut git_oid, index: *mut git_index) -> c_int;
++    // Simple Git Desktop: defined in tree.c and index.c; see README.md, section 59.
++    pub fn git_tree__is_entry_name(repo: *mut git_repository, filename: *const c_char) -> c_int;
++    pub fn git_index__tree_cache(out: *mut git_buf, index: *mut git_index) -> c_int;
++    pub fn git_index__set_tree_cache(
++        index: *mut git_index,
++        buffer: *const c_char,
++        len: size_t,
++    ) -> c_int;
+     pub fn git_index_write_tree_to(
+         out: *mut git_oid,
+         index: *mut git_index,
+diff --git a/libgit2/src/libgit2/index.c b/libgit2/src/libgit2/index.c
+index 8cd80bc1..ba125886 100644
+--- a/libgit2/src/libgit2/index.c
++++ b/libgit2/src/libgit2/index.c
+@@ -13,6 +13,7 @@
+ #include "str.h"
+ #include "tree.h"
+ #include "tree-cache.h"
++#include "buf.h"
+ #include "hash.h"
+ #include "iterator.h"
+ #include "pathspec.h"
+@@ -936,6 +937,41 @@ int git_index_write_tree_to(
+ 	return git_tree__write_index(oid, index, repo);
+ }
+ 
++/*
++ * Simple Git Desktop: the content of the TREE extension as it is in memory
++ * (empty when there is none), and other content in its place (none when `len`
++ * is 0). Nothing checks what is put in against the entries: that is the
++ * caller's work. See third_party/libgit2-sys/README.md, patch 59.
++ */
++int git_index__tree_cache(git_buf *out, git_index *index)
++{
++	GIT_ASSERT_ARG(out);
++	GIT_ASSERT_ARG(index);
++
++	if (index->tree == NULL)
++		return 0;
++
++	GIT_BUF_WRAP_PRIVATE(out, git_tree_cache_write, index->tree);
++}
++
++int git_index__set_tree_cache(git_index *index, const char *buffer, size_t len)
++{
++	int error = 0;
++
++	GIT_ASSERT_ARG(index);
++
++	index->tree = NULL;
++	git_pool_clear(&index->tree_pool);
++
++	if (len > 0 && (error = git_tree_cache_read(&index->tree, buffer, len,
++			index->oid_type, &index->tree_pool)) < 0) {
++		index->tree = NULL;
++		git_pool_clear(&index->tree_pool);
++	}
++
++	return error;
++}
++
+ size_t git_index_entrycount(const git_index *index)
+ {
+ 	GIT_ASSERT_ARG(index);
+diff --git a/libgit2/src/libgit2/tree.c b/libgit2/src/libgit2/tree.c
+index 2b3b37ec..cf96ad7b 100644
+--- a/libgit2/src/libgit2/tree.c
++++ b/libgit2/src/libgit2/tree.c
+@@ -63,6 +63,15 @@ static int valid_entry_name(git_repository *repo, const char *filename)
+ 		GIT_FS_PATH_REJECT_TRAVERSAL | GIT_PATH_REJECT_DOT_GIT | GIT_FS_PATH_REJECT_SLASH);
+ }
+ 
++/*
++ * Simple Git Desktop: whether a tree that is made here may have an entry of
++ * this name. See third_party/libgit2-sys/README.md, patch 59.
++ */
++int git_tree__is_entry_name(git_repository *repo, const char *filename)
++{
++	return valid_entry_name(repo, filename);
++}
++
+ static int entry_sort_cmp(const void *a, const void *b)
+ {
+ 	const git_tree_entry *e1 = (const git_tree_entry *)a;
+```
 
 ## Upgrading libgit2-sys
 

@@ -26,6 +26,8 @@ base64 = "0.23"
 hmac = "0.13"
 sha1 = "0.11"
 sha2 = "0.11"
+# Reads the commits of a pack many at a time (pack_commits.rs). It is in Cargo.lock already through gpui, at this version.
+flate2 = "1.1"
 # OpenSSL 3 is what libssh2 (every OS) and libgit2's HTTPS (Linux) use. It is named here so that build.rs can refuse an
 # older one (DEP_OPENSSL_VERSION_NUMBER) and so that the next two tables can choose where it comes from.
 openssl-sys = "0.9"
@@ -39,8 +41,18 @@ openssl-sys = { version = "0.9", features = ["vendored"] }
 # libssh2 on Windows would use CNG by default; OpenSSL gives the same key types and host key algorithms everywhere.
 [target.'cfg(windows)'.dependencies]
 libssh2-sys = { version = "0.3", features = ["openssl-on-win32"] }
-# Windows Credential Manager (reading sign-ins that Git Credential Manager saved); a file's change time (the LFS digest cache).
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Storage_FileSystem"] }
+# Windows Credential Manager (reading sign-ins that Git Credential Manager saved); a file's change time (the LFS digest
+# cache); the named pipe for the questions of an ssh program.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 
 # Saved sign-ins on macOS (Keychain) and Linux (Secret Service), in Git Credential Manager's form. Both crates are in
 # Cargo.lock already through gpui, at these versions and with the features gpui enables (oo7: async-std and

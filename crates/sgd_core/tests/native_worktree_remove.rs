@@ -179,7 +179,16 @@ fn remove_both(s: &Sides, folder: &str, force: u8, label: &str) -> Outcome {
             "{context}: {actual:?}"
         );
     }
-    assert_eq!(older(&actual), older(&expected), "outcome of {context}");
+    // To Git's sentence about changes ours adds one: a person has to know that nothing is gone.
+    let wanted = match older(&expected) {
+        Outcome::Failed(128, text)
+            if text.ends_with("contains modified or untracked files, use --force to delete it") =>
+        {
+            Outcome::Failed(128, format!("{text}\nNothing was deleted."))
+        }
+        other => other,
+    };
+    assert_eq!(older(&actual), wanted, "outcome of {context}");
     compare_folders(s, &context);
     actual
 }
@@ -214,6 +223,44 @@ fn ignored_files_empty_folders_and_deleted_folders_go_with_a_clean_worktree() {
         std::fs::create_dir_all(root.join("wts/one/empty/inner")).unwrap();
     });
     assert_eq!(remove_both(&s, "wts/one", 0, "ignored"), Outcome::Done);
+}
+
+/// A `.gitignore` outside the sparse checkout still says which files are ignored, so whether a removal without force
+/// may delete them: an ignored one goes with the worktree, and one that it takes back from the top `.gitignore`
+/// (`!keep.log`) or does not name stops the removal.
+#[test]
+fn the_rules_outside_a_sparse_checkout_say_what_a_removal_may_delete() {
+    let folders = ["wts/ignored", "wts/kept", "wts/new", "wts/nofolder"];
+    let sb = Sandbox::new("rm_sparse");
+    let (git_root, native_root) = (sb.path("git"), sb.path("native"));
+    let (git, native) = (git_root.join("repo"), native_root.join("repo"));
+    for (repo, root) in [(&git, &git_root), (&native, &native_root)] {
+        recipe(repo);
+        write(repo, "w/.gitignore", "*.key\n!keep.log\n");
+        write(repo, "w/f.txt", "f\n");
+        git_ok(repo, &["add", "."]);
+        git_dated_ok(repo, T0 + 1, &["commit", "-q", "-m", "rules"]);
+        for (n, folder) in folders.iter().enumerate() {
+            let path = root.join(folder);
+            git_ok(repo, &["worktree", "add", "-q", "-b", &format!("br{n}"), "--", &path.display().to_string()]);
+            git_ok(&path, &["sparse-checkout", "set", "--no-cone", "/*", "!/w/"]);
+            assert!(!path.join("w").exists(), "the fixture leaves the folder out");
+        }
+    }
+    let s = Sides { _sb: sb, git, native, git_root, native_root };
+    both(&s, |root| {
+        append(root, "wts/ignored/w/secret.key", "ignored\n");
+        append(root, "wts/kept/w/keep.log", "not ignored\n");
+        append(root, "wts/new/w/new.txt", "not ignored\n");
+    });
+    assert_eq!(remove_both(&s, "wts/nofolder", 0, "nothing there"), Outcome::Done);
+    assert_eq!(remove_both(&s, "wts/ignored", 0, "ignored"), Outcome::Done);
+    for (folder, file) in [("wts/kept", "w/keep.log"), ("wts/new", "w/new.txt")] {
+        let outcome = remove_both(&s, folder, 0, "not ignored");
+        assert!(matches!(&outcome, Outcome::Failed(128, _)), "{outcome:?}");
+        assert!(s.native_root.join(folder).join(file).exists(), "{file} is still there");
+        assert_eq!(remove_both(&s, folder, 1, "forced"), Outcome::Done);
+    }
 }
 
 #[test]
@@ -623,6 +670,136 @@ fn what_the_person_writes_during_the_removal_is_never_deleted() {
     std::fs::remove_file(wt.join("late.txt")).unwrap();
     assert_eq!(native_side(&s, "wts/one", 0), Outcome::Done);
     assert!(!wt.exists());
+}
+
+/// Git was told not to look at these files, so its status is silent about an edit in them: the removal looks itself.
+#[test]
+fn an_edit_in_a_file_git_does_not_look_at_stops_the_removal() {
+    for mark in ["--assume-unchanged", "--skip-worktree"] {
+        let s = sides(&format!("rm_marked_{}", &mark[2..8]), &["wts/one"]);
+        let wt = s.native_root.join("wts/one");
+        git_ok(&wt, &["update-index", mark, "a.txt"]);
+        append(&wt, "a.txt", "mine\n");
+        let outcome = native_side(&s, "wts/one", 0);
+        assert!(matches!(outcome, Outcome::Failed(..) | Outcome::Refused(_)), "{mark}: {outcome:?}");
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "a\nmine\n", "{mark}");
+        assert!(wt.join("sub/deep/b.txt").exists() && s.native.join(".git/worktrees/one").exists(), "{mark}");
+    }
+}
+
+/// A tracked file or a folder that cannot be read may hold anything: nothing is deleted. With `--force` the file goes.
+#[cfg(unix)]
+#[test]
+fn a_file_or_a_folder_that_cannot_be_read_stops_the_removal_before_anything_is_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    for (name, open) in [("a.txt", 0o644), ("sub/deep", 0o755)] {
+        let s = sides(&format!("rm_unreadable_{}", name.len()), &["wts/one"]);
+        let wt = s.native_root.join("wts/one");
+        append(&wt, "ign/f.txt", "ignored\n");
+        mode(&wt.join(name), 0);
+        if std::fs::File::open(wt.join(name)).is_ok() {
+            return; // (an account that reads everything)
+        }
+        let git = native();
+        let result = git.remove_worktree_with(&location(&s.native), &worktree_of(&git, &s.native, &wt), 0);
+        mode(&wt.join(name), open);
+        assert!(result.is_err(), "{name}: the worktree was removed");
+        for (path, text) in committed().into_iter().chain([("ign/f.txt", "ignored\n")]) {
+            assert_eq!(std::fs::read_to_string(wt.join(path)).unwrap(), text, "{name}: {path}");
+        }
+    }
+    let s = sides("rm_unreadable_force", &["wts/one"]);
+    both(&s, |root| mode(&root.join("wts/one/a.txt"), 0));
+    assert_eq!(remove_both(&s, "wts/one", 1, "unreadable"), Outcome::Done);
+}
+
+/// Runs the removal of `wts/one` with an ignored `ign/f.txt` and `x.log` in it, and `change` made once the look at the
+/// folder is done and nothing is deleted yet.
+fn changed_after_the_plan(name: &str, change: fn(&Path)) -> (Sides, PathBuf, Outcome) {
+    let s = sides(name, &["wts/one"]);
+    let wt = s.native_root.join("wts/one");
+    append(&wt, "ign/f.txt", "ignored\n");
+    append(&wt, "x.log", "a log\n");
+    let at_wt = wt.clone();
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |at| {
+        if at == "worktree-remove:proved" {
+            change(&at_wt);
+        }
+        None
+    })));
+    let outcome = native_side(&s, "wts/one", 0);
+    sgd_core::native_write::set_failpoint(None);
+    assert!(s.native.join(".git/worktrees/one").exists(), "{name}: the registration is gone ({outcome:?})");
+    (s, wt, outcome)
+}
+
+fn told(outcome: &Outcome) -> String {
+    format!("{outcome:?}")
+}
+
+#[test]
+fn an_ignored_file_that_appears_after_the_look_at_the_folder_is_kept_and_named() {
+    let (_s, wt, outcome) = changed_after_the_plan("rm_late_ignored", |wt| append(wt, "late.log", "late\n"));
+    assert!(told(&outcome).contains("late.log"), "{outcome:?}");
+    assert_eq!(std::fs::read_to_string(wt.join("late.log")).unwrap(), "late\n");
+}
+
+#[test]
+fn an_untracked_file_that_appears_after_the_look_at_the_folder_is_kept_and_named() {
+    let (_s, wt, outcome) = changed_after_the_plan("rm_late_untracked", |wt| {
+        append(wt, "late.txt", "late\n");
+        append(wt, "sub/deep/late.txt", "late\n");
+    });
+    assert!(told(&outcome).contains("late.txt"), "{outcome:?}");
+    assert_eq!(std::fs::read_to_string(wt.join("late.txt")).unwrap(), "late\n");
+    assert_eq!(std::fs::read_to_string(wt.join("sub/deep/late.txt")).unwrap(), "late\n");
+}
+
+/// The rule goes from a tracked `.gitignore`, and from `info/exclude`, which no proof of a tracked file sees.
+#[test]
+fn a_file_whose_rule_goes_after_the_look_at_the_folder_is_kept_and_named() {
+    let (_s, wt, outcome) =
+        changed_after_the_plan("rm_late_rule", |wt| std::fs::write(wt.join(".gitignore"), "ign/\n").unwrap());
+    assert!(told(&outcome).contains("x.log"), "{outcome:?}");
+    assert_eq!(std::fs::read_to_string(wt.join("x.log")).unwrap(), "a log\n");
+    assert_eq!(std::fs::read_to_string(wt.join("ign/f.txt")).unwrap(), "ignored\n", "nothing was deleted");
+    assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "a\n", "nothing was deleted");
+
+    let s = sides("rm_late_exclude", &["wts/one"]);
+    let wt = s.native_root.join("wts/one");
+    let exclude = s.native.join(".git/info/exclude");
+    std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    std::fs::write(&exclude, "*.tmp\n").unwrap();
+    append(&wt, "y.tmp", "mine\n");
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |at| {
+        if at == "worktree-remove:proved" {
+            std::fs::write(&exclude, "").unwrap();
+        }
+        None
+    })));
+    let outcome = native_side(&s, "wts/one", 0);
+    sgd_core::native_write::set_failpoint(None);
+    assert!(told(&outcome).contains("y.tmp"), "{outcome:?}");
+    assert_eq!(std::fs::read_to_string(wt.join("y.tmp")).unwrap(), "mine\n");
+}
+
+#[test]
+fn a_file_that_becomes_a_folder_after_the_look_at_the_folder_is_kept_and_named() {
+    // an ignored file
+    let (_s, wt, outcome) = changed_after_the_plan("rm_late_folder", |wt| {
+        std::fs::remove_file(wt.join("x.log")).unwrap();
+        append(wt, "x.log/mine.txt", "mine\n");
+    });
+    assert!(told(&outcome).contains("x.log"), "{outcome:?}");
+    assert_eq!(std::fs::read_to_string(wt.join("x.log/mine.txt")).unwrap(), "mine\n");
+    // a tracked file
+    let (_s, wt, outcome) = changed_after_the_plan("rm_late_tracked_folder", |wt| {
+        std::fs::remove_file(wt.join("a.txt")).unwrap();
+        append(wt, "a.txt/mine.txt", "mine\n");
+    });
+    assert!(told(&outcome).contains("a.txt"), "{outcome:?}");
+    assert_eq!(std::fs::read_to_string(wt.join("a.txt/mine.txt")).unwrap(), "mine\n");
 }
 
 /// Git does not look for untracked files when `status.showUntrackedFiles` is `no`, and deletes them. This engine looks
@@ -1417,4 +1594,105 @@ fn a_working_folder_that_is_a_link_is_not_a_root_to_delete_in() {
     assert_eq!(removal.notices.len(), 2, "{removal:?}");
     assert_eq!(std::fs::read_to_string(target.join("a.txt")).unwrap(), "the person's own\n");
     assert_eq!(std::fs::read_to_string(target.join("sub/mine.txt")).unwrap(), "also theirs\n");
+}
+
+/// A Git LFS file that nobody changed, whose content is in no store: Git calls it clean and lets it go. With the rule in a
+/// `.gitattributes`, and with the rule in a file outside the commits, which the move does not see.
+#[test]
+fn the_only_copy_of_a_git_lfs_content_is_not_removed() {
+    let oid = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"; // (of "hello\n")
+    for file in [".gitattributes", ".git/info/attributes"] {
+        let s = sides("wtrm_lfs", &[]);
+        write(&s.native, file, "*.bin filter=lfs -text\n");
+        write(&s.native, "a.bin", &format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 6\n"));
+        git_ok(&s.native, &["add", "."]);
+        git_dated_ok(&s.native, T0 + 1, &["commit", "-q", "-m", "large"]);
+        let folder = s.native_root.join("wt");
+        git_ok(&s.native, &["worktree", "add", "-q", "-b", "br", "--", &folder.display().to_string()]);
+        write(&folder, "a.bin", "hello\n");
+        // (as git-lfs leaves the index: the file is what its entry says)
+        let clean = format!(
+            "filter.lfs.clean=printf 'version https://git-lfs.github.com/spec/v1\\noid sha256:{oid}\\nsize 6\\n'"
+        );
+        git_ok(&folder, &["-c", &clean, "add", "a.bin"]);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        git_ok(&folder, &["-c", &clean, "update-index", "--refresh"]);
+        let outcome = native_side(&s, "wt", 0);
+        assert!(!matches!(outcome, Outcome::Done), "{file}: {outcome:?}");
+        assert_eq!(std::fs::read_to_string(folder.join("a.bin")).unwrap(), "hello\n", "{file}");
+    }
+}
+
+/// The same where the size in the pointer is not the file's, as an extension of git-lfs made another content of it, and
+/// the rule is gone: nothing but the pointer in the index tells what the file is.
+#[test]
+fn the_only_copy_of_a_content_with_an_extension_is_not_removed() {
+    let s = sides("wtrm_lfs_extension", &[]);
+    let (one, other) = ("5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03", "1".repeat(64));
+    let pointer =
+        format!("version https://git-lfs.github.com/spec/v1\next-0-zip sha256:{one}\noid sha256:{other}\nsize 26\n");
+    write(&s.native, ".git/info/attributes", "*.bin filter=lfs -text\n");
+    write(&s.native, "a.bin", &pointer);
+    git_ok(&s.native, &["add", "."]);
+    git_dated_ok(&s.native, T0 + 1, &["commit", "-q", "-m", "large"]);
+    let folder = s.native_root.join("wt");
+    git_ok(&s.native, &["worktree", "add", "-q", "-b", "br", "--", &folder.display().to_string()]);
+    write(&folder, "a.bin", "hello\n");
+    let clean = format!("filter.lfs.clean=printf '{}'", pointer.replace('\n', "\\n"));
+    git_ok(&folder, &["-c", &clean, "add", "a.bin"]);
+    // (an index younger than the file: it would be read again otherwise)
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    git_ok(&folder, &["-c", &clean, "update-index", "--force-write-index", "--refresh"]);
+    std::fs::remove_file(s.native.join(".git/info/attributes")).unwrap();
+    assert_eq!(git_ok(&folder, &["status", "--porcelain"]), "", "the premise: Git calls it unchanged");
+    let outcome = native_side(&s, "wt", 0);
+    assert!(format!("{outcome:?}").contains("only in this folder"), "{outcome:?}");
+    assert_eq!(std::fs::read_to_string(folder.join("a.bin")).unwrap(), "hello\n");
+}
+
+/// An object of the store that is a link into the folder goes with the folder, and so does one of a store whose folder is
+/// such a link. A link to another place is a store like any other. (The rule is gone, as above.)
+#[cfg(unix)]
+#[test]
+fn a_store_that_leads_into_the_folder_does_not_let_it_go() {
+    use std::os::unix::fs::symlink;
+    let oid = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"; // (of "hello\n")
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 6\n");
+    let name = format!("{}/{}/{oid}", &oid[..2], &oid[2..4]);
+    for (case, goes) in [("object", false), ("store", false), ("away", true)] {
+        let s = sides(&format!("wtrm_lfs_link_{case}"), &[]);
+        write(&s.native, ".git/info/attributes", "*.bin filter=lfs -text\n");
+        write(&s.native, ".git/info/exclude", "kept/\n");
+        write(&s.native, "a.bin", &pointer);
+        git_ok(&s.native, &["add", "."]);
+        git_dated_ok(&s.native, T0 + 1, &["commit", "-q", "-m", "large"]);
+        let folder = s.native_root.join("wt");
+        git_ok(&s.native, &["worktree", "add", "-q", "-b", "br", "--", &folder.display().to_string()]);
+        write(&folder, "a.bin", "hello\n");
+        let clean = format!("filter.lfs.clean=printf '{}'", pointer.replace('\n', "\\n"));
+        git_ok(&folder, &["-c", &clean, "add", "a.bin"]);
+        // (an index younger than the file: it would be read again otherwise)
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        git_ok(&folder, &["-c", &clean, "update-index", "--force-write-index", "--refresh"]);
+        std::fs::remove_file(s.native.join(".git/info/attributes")).unwrap();
+        let store = s.native.join(".git/lfs/objects");
+        if case == "object" {
+            std::fs::create_dir_all(store.join(&name).parent().unwrap()).unwrap();
+            symlink(folder.join("a.bin"), store.join(&name)).unwrap();
+        } else {
+            let place = if case == "store" { folder.join("kept") } else { s.native_root.join("elsewhere") };
+            write(&place, &name, "hello\n");
+            std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+            symlink(&place, &store).unwrap();
+        }
+        assert_eq!(git_ok(&folder, &["status", "--porcelain"]), "", "{case}: the premise: Git calls it unchanged");
+        let outcome = native_side(&s, "wt", 0);
+        if goes {
+            assert!(matches!(outcome, Outcome::Done), "{case}: {outcome:?}");
+            assert_eq!(std::fs::read_to_string(store.join(&name)).unwrap(), "hello\n");
+        } else {
+            assert!(format!("{outcome:?}").contains("only in this folder"), "{case}: {outcome:?}");
+            assert_eq!(std::fs::read_to_string(store.join(&name)).unwrap(), "hello\n", "{case}");
+        }
+    }
 }

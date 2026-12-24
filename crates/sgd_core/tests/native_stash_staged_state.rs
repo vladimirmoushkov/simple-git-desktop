@@ -63,10 +63,15 @@ fn differs(pair: &Pair, pop: bool) -> Option<String> {
         (Ok(a), Ok(b)) => format!("{a:?}") == format!("{b:?}") && by_git == by_us,
         _ => false,
     };
-    // (two mode changes the merge itself still refuses: of a file with a NUL byte, and of one that the other side moved)
+    // (two mode changes the merge itself still refuses: of a file that the other side moved, and of one with a NUL byte
+    // whose content changed too)
+    let changed = |name: &str| {
+        let blob = |commit: &str| git_ok(&pair.native, &["rev-parse", &format!("{commit}:{name}")]);
+        blob("stash@{0}^1") != blob("stash@{0}")
+    };
     let declined = ours.as_ref().err().is_some_and(|e| {
         let said = e.to_string();
-        ["'binary' was made executable", "'run' was made executable"].iter().any(|limit| said.contains(limit))
+        said.contains("'run' was made executable") || said.contains("'binary' was made executable") && changed("binary")
     });
     if declined && by_us == before && native().stashes(&at(&pair.native)).unwrap().len() == 1 {
         return None;
@@ -359,4 +364,9 @@ fn a_staged_change_does_not_come_back_under_a_changed_file() {
         }
     }
     assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[test]
+fn with_sha256_names() {
+    common::again_with_sha256_names(&[]);
 }

@@ -35,6 +35,45 @@
 int git_socket_stream__connect_timeout = 0;
 int git_socket_stream__timeout = 0;
 
+/* Simple Git Desktop: see socket.h, and README.md, patch 30 */
+static git_server_wait_cb server_wait_callback;
+
+void git_server_wait_set_callback(git_server_wait_cb callback)
+{
+	server_wait_callback = callback;
+}
+
+bool git_server_wait__asks(void)
+{
+	return server_wait_callback != NULL;
+}
+
+void git_server_wait__tell(int what)
+{
+	if (server_wait_callback)
+		(void)server_wait_callback(what, 0);
+}
+
+int git_server_wait__ask(int what, int value)
+{
+	return server_wait_callback ? server_wait_callback(what, value) : value;
+}
+
+int git_server_wait__check(uint64_t waited, int limit)
+{
+	if (server_wait_callback &&
+	    server_wait_callback(GIT_SERVER_WAIT_STOP, 0)) {
+		git_error_set(GIT_ERROR_NET, "the wait for the server was cancelled");
+		return GIT_EUSER;
+	}
+
+	/* (0 has no limit of its own: nothing is asked) */
+	if (limit > 0 && server_wait_callback)
+		limit = server_wait_callback(GIT_SERVER_WAIT_LIMIT, limit);
+
+	return (limit > 0 && waited >= (uint64_t)limit) ? GIT_TIMEOUT : 0;
+}
+
 #ifdef GIT_WIN32
 static void net_set_error(const char *str)
 {
@@ -137,8 +176,9 @@ static int connect_with_timeout(
 	socklen_t address_len,
 	int timeout)
 {
+	uint64_t start = git_time_monotonic();
 	struct pollfd fd;
-	int error;
+	int error, stop = 0;
 
 	if (timeout && (error = set_nonblocking(socket)) < 0)
 		return error;
@@ -152,10 +192,19 @@ static int connect_with_timeout(
 	fd.events = POLLOUT;
 	fd.revents = 0;
 
-	error = p_poll(&fd, 1, timeout);
+	/* Simple Git Desktop: in slices, as in `wait_for_socket` */
+	do {
+		int slice = git_server_wait__asks() ? GIT_SERVER_WAIT_SLICE : timeout;
+
+		if (timeout > 0 && slice > timeout)
+			slice = timeout;
+
+		error = p_poll(&fd, 1, slice);
+	} while (error == 0 && (stop = git_server_wait__check(
+			git_time_monotonic() - start, timeout)) == 0);
 
 	if (error == 0) {
-		return GIT_TIMEOUT;
+		return stop;
 	} else if (error != 1) {
 		return -1;
 	} else if ((fd.revents & (POLLPRI | POLLHUP | POLLERR))) {
@@ -170,19 +219,132 @@ static int connect_with_timeout(
 	return 0;
 }
 
+/*
+ * Simple Git Desktop: a name lookup can take the system many seconds, and
+ * nothing ends it. It gets a thread of its own, which is left to itself when
+ * the wait is cancelled; whoever of the two is done last frees what they share.
+ */
+typedef struct {
+	git_thread thread;
+	git_atomic32 done, owners;
+	char *host, *port;
+	struct addrinfo hints, *info;
+	int error;
+} name_lookup;
+
+static void name_lookup_release(name_lookup *lookup)
+{
+	if (git_atomic32_dec(&lookup->owners) > 0)
+		return;
+
+	if (lookup->info)
+		p_freeaddrinfo(lookup->info);
+
+	git__free(lookup->host);
+	git__free(lookup->port);
+	git__free(lookup);
+}
+
+static void *name_lookup_run(void *payload)
+{
+	name_lookup *lookup = payload;
+
+	lookup->error = p_getaddrinfo(lookup->host, lookup->port,
+		&lookup->hints, &lookup->info);
+
+	git_atomic32_set(&lookup->done, 1);
+	name_lookup_release(lookup);
+	return NULL;
+}
+
+static void name_lookup_pause(int milliseconds)
+{
+#ifdef GIT_WIN32
+	Sleep(milliseconds);
+#else
+	struct timeval pause = { 0, milliseconds * 1000 };
+	select(0, NULL, NULL, NULL, &pause);
+#endif
+}
+
+/* As p_getaddrinfo; or GIT_EUSER in `stop`. */
+static int look_up(
+	struct addrinfo **info,
+	int *stop,
+	const char *host,
+	const char *port,
+	struct addrinfo *hints)
+{
+	struct addrinfo numeric = *hints;
+	uint64_t start = git_time_monotonic();
+	name_lookup *lookup;
+	int error;
+
+	*stop = 0;
+
+	/* An address in numbers needs no lookup. */
+	numeric.ai_flags |= AI_NUMERICHOST;
+
+	if (!git_server_wait__asks() ||
+	    p_getaddrinfo(host, port, &numeric, info) == 0 ||
+	    (lookup = git__calloc(1, sizeof(name_lookup))) == NULL)
+		return *info ? 0 : p_getaddrinfo(host, port, hints, info);
+
+	lookup->hints = *hints;
+	lookup->host = git__strdup(host);
+	lookup->port = git__strdup(port);
+	git_atomic32_set(&lookup->owners, 2);
+
+	if (!lookup->host || !lookup->port ||
+	    git_thread_create(&lookup->thread, name_lookup_run, lookup) != 0) {
+		git_atomic32_set(&lookup->owners, 1);
+		name_lookup_release(lookup);
+		return p_getaddrinfo(host, port, hints, info);
+	}
+
+	/* nobody waits for its end */
+#ifdef GIT_WIN32
+	CloseHandle(lookup->thread.thread);
+#else
+	pthread_detach(lookup->thread.thread);
+#endif
+
+	while (!git_atomic32_get(&lookup->done)) {
+		uint64_t waited = git_time_monotonic() - start;
+
+		if ((*stop = git_server_wait__check(waited, 0)) != 0) {
+			name_lookup_release(lookup);
+			return 0;
+		}
+
+		name_lookup_pause(waited < 50 ? 1 : 10);
+	}
+
+	error = lookup->error;
+	*info = lookup->info;
+	lookup->info = NULL;
+	name_lookup_release(lookup);
+	return error;
+}
+
 static int socket_connect(git_stream *stream)
 {
 	git_socket_stream *st = (git_socket_stream *) stream;
 	GIT_SOCKET s = INVALID_SOCKET;
 	struct addrinfo *info = NULL, *p;
 	struct addrinfo hints;
-	int error;
+	int error, stop;
 
 	memset(&hints, 0x0, sizeof(struct addrinfo));
 	hints.ai_socktype = SOCK_STREAM;
 	hints.ai_family = AF_UNSPEC;
 
-	if ((error = p_getaddrinfo(st->host, st->port, &hints, &info)) != 0) {
+	error = look_up(&info, &stop, st->host, st->port, &hints);
+
+	if (stop)
+		return stop;
+
+	if (error != 0) {
 		git_error_set(GIT_ERROR_NET,
 			   "failed to resolve address for %s: %s",
 			   st->host, p_gai_strerror(error));
@@ -193,7 +355,8 @@ static int socket_connect(git_stream *stream)
 		s = socket(p->ai_family, p->ai_socktype | SOCK_CLOEXEC, p->ai_protocol);
 
 		/* Enable TCP keepalive to detect dead connections */
-		if (s != INVALID_SOCKET && p->ai_family == AF_INET) {
+		if (s != INVALID_SOCKET &&
+		    (p->ai_family == AF_INET || p->ai_family == AF_INET6)) {
 			int keepalive = 1;
 			if (setsockopt(s, SOL_SOCKET, SO_KEEPALIVE,
 			               (const char *)&keepalive, sizeof(keepalive)) == 0) {
@@ -203,6 +366,15 @@ static int socket_connect(git_stream *stream)
 				setsockopt(s, IPPROTO_TCP, TCP_KEEPALIVE,
 				          &keepidle, sizeof(keepidle));
 				/* Note: TCP_CONNECTIONTIMEOUT (0x20) could also be set */
+#if defined(TCP_KEEPINTVL) && defined(TCP_KEEPCNT)
+				/* as on Linux (the system's own are 75 seconds and 8 probes) */
+				int keepintvl = 10;
+				int keepcnt = 3;
+				setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL,
+				          &keepintvl, sizeof(keepintvl));
+				setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT,
+				          &keepcnt, sizeof(keepcnt));
+#endif
 #elif defined(__linux__)
 				/* Linux: Set idle, interval, and count */
 				int keepidle = 60;   /* Start probes after 60 seconds */
@@ -214,6 +386,12 @@ static int socket_connect(git_stream *stream)
 				          &keepintvl, sizeof(keepintvl));
 				setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT,
 				          &keepcnt, sizeof(keepcnt));
+#elif defined(GIT_WIN32)
+				/* (two hours without this; ten probes, which is fixed) */
+				struct { u_long on, idle, interval; } probes = { 1, 60000, 3000 };
+				DWORD got = 0;
+				WSAIoctl(s, _WSAIOW(IOC_VENDOR, 4) /* SIO_KEEPALIVE_VALS */,
+				         &probes, sizeof(probes), NULL, 0, &got, NULL, NULL);
 #endif
 			}
 		}
@@ -246,12 +424,15 @@ static int socket_connect(git_stream *stream)
 		close_socket(s);
 		s = INVALID_SOCKET;
 
-		if (error == GIT_TIMEOUT)
+		if (error == GIT_TIMEOUT || error == GIT_EUSER)
 			break;
 	}
 
 	/* Oops, we couldn't connect to any address */
 	if (s == INVALID_SOCKET) {
+		if (error == GIT_EUSER)
+			goto done;
+
 		if (error == GIT_TIMEOUT)
 			git_error_set(GIT_ERROR_NET, "failed to connect to %s: Operation timed out", st->host);
 		else
@@ -272,6 +453,36 @@ done:
 	return error;
 }
 
+/*
+ * Simple Git Desktop: waits until the socket is ready for `events`: 1 when it
+ * is, GIT_TIMEOUT or GIT_EUSER when the wait is over, -1 for a failure. The
+ * wait is cut in slices, so that whoever waits can stop it.
+ */
+static int wait_for_socket(git_socket_stream *st, short events)
+{
+	uint64_t start = git_time_monotonic();
+	int limit = st->parent.timeout, slice, error;
+	struct pollfd fd;
+
+	while (true) {
+		slice = git_server_wait__asks() ? GIT_SERVER_WAIT_SLICE : limit;
+
+		if (limit > 0 && slice > limit)
+			slice = limit;
+
+		fd.fd = st->s;
+		fd.events = events;
+		fd.revents = 0;
+
+		if ((error = p_poll(&fd, 1, slice)) != 0)
+			return error;
+
+		if ((error = git_server_wait__check(
+				git_time_monotonic() - start, limit)) < 0)
+			return error;
+	}
+}
+
 static ssize_t socket_write(
 	git_stream *stream,
 	const char *data,
@@ -279,28 +490,29 @@ static ssize_t socket_write(
 	int flags)
 {
 	git_socket_stream *st = (git_socket_stream *) stream;
-	struct pollfd fd;
 	ssize_t ret;
 
 	GIT_ASSERT(flags == 0);
 	GIT_UNUSED(flags);
 
+	/* Simple Git Desktop: a transfer that never has to wait is asked, too */
+	if (git_server_wait__check(0, 0) < 0)
+		return GIT_EUSER;
+
 	ret = p_send(st->s, data, len, 0);
 
 	if (st->parent.timeout && ret < 0 &&
 	    (errno == EAGAIN || errno != EWOULDBLOCK)) {
-		fd.fd = st->s;
-		fd.events = POLLOUT;
-		fd.revents = 0;
-
-		ret = p_poll(&fd, 1, st->parent.timeout);
+		ret = wait_for_socket(st, POLLOUT);
 
 		if (ret == 1) {
 			ret = p_send(st->s, data, len, 0);
-		} else if (ret == 0) {
+		} else if (ret == GIT_TIMEOUT) {
 			git_error_set(GIT_ERROR_NET,
 				"could not write to socket: timed out");
 			return GIT_TIMEOUT;
+		} else if (ret == GIT_EUSER) {
+			return GIT_EUSER;
 		}
 	}
 
@@ -318,25 +530,26 @@ static ssize_t socket_read(
 	size_t len)
 {
 	git_socket_stream *st = (git_socket_stream *) stream;
-	struct pollfd fd;
 	ssize_t ret;
+
+	/* Simple Git Desktop: a transfer that never has to wait is asked, too */
+	if (git_server_wait__check(0, 0) < 0)
+		return GIT_EUSER;
 
 	ret = p_recv(st->s, data, len, 0);
 
 	if (st->parent.timeout && ret < 0 &&
 	    (errno == EAGAIN || errno != EWOULDBLOCK)) {
-		fd.fd = st->s;
-		fd.events = POLLIN;
-		fd.revents = 0;
-
-		ret = p_poll(&fd, 1, st->parent.timeout);
+		ret = wait_for_socket(st, POLLIN);
 
 		if (ret == 1) {
 			ret = p_recv(st->s, data, len, 0);
-		} else if (ret == 0) {
+		} else if (ret == GIT_TIMEOUT) {
 			git_error_set(GIT_ERROR_NET,
 				"could not read from socket: timed out");
 			return GIT_TIMEOUT;
+		} else if (ret == GIT_EUSER) {
+			return GIT_EUSER;
 		}
 	}
 
@@ -357,6 +570,34 @@ static int socket_close(git_stream *stream)
 	st->s = INVALID_SOCKET;
 
 	return error;
+}
+
+/*
+ * Simple Git Desktop: the end of a connection makes its socket readable, as
+ * bytes do.
+ */
+static int socket_is_quiet(git_stream *stream)
+{
+	git_socket_stream *st = (git_socket_stream *) stream;
+	struct pollfd fd;
+
+	if (st->s == INVALID_SOCKET)
+		return 0;
+
+	fd.fd = st->s;
+	fd.events = POLLIN;
+	fd.revents = 0;
+
+	return p_poll(&fd, 1, 0) == 0;
+}
+
+static int socket_has_answer(git_stream *stream)
+{
+	git_socket_stream *st = (git_socket_stream *) stream;
+	char byte;
+
+	return st->s != INVALID_SOCKET && !socket_is_quiet(stream) &&
+	       p_recv(st->s, &byte, 1, MSG_PEEK) > 0;
 }
 
 static void socket_free(git_stream *stream)
@@ -398,6 +639,8 @@ static int default_socket_stream_new(
 	st->parent.read = socket_read;
 	st->parent.close = socket_close;
 	st->parent.free = socket_free;
+	st->parent.is_quiet = socket_is_quiet;
+	st->parent.has_answer = socket_has_answer;
 	st->s = INVALID_SOCKET;
 
 	*out = (git_stream *) st;

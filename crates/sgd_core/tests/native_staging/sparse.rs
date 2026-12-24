@@ -325,6 +325,7 @@ fn what_is_there_under_the_name_of_an_entry_outside_takes_its_bit_off() {
     fn folder(d: &Path, name: &str) {
         std::fs::create_dir_all(d.join(name)).unwrap();
     }
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cases: Vec<(&str, usize, Put)> = vec![
         ("nothing", 0, &|_| {}),
         ("the file as committed", 1, &|d| write(d, "out/c.txt", "c\n")),

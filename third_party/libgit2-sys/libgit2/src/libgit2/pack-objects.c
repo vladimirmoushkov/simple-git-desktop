@@ -395,7 +395,7 @@ static int copy_object(
 	git_mwindow *w_curs = NULL;
 	off64_t offset = po->pack_offset;
 	size_t hdr_len, len, oid_size = git_oid_size(pb->oid_type);
-	bool small = (po->pack_end - po->pack_offset <= COPY_BUFLEN);
+	bool one_copy = (po->pack_end - po->pack_offset <= COPY_BUFLEN);
 	uint32_t crc;
 	uLong sent;
 	int error;
@@ -403,7 +403,7 @@ static int copy_object(
 	*copied = false;
 
 	/* (a small one is checked and sent from one copy of its bytes) */
-	if (small) {
+	if (one_copy) {
 		buf = git__malloc(COPY_BUFLEN);
 		GIT_ERROR_CHECK_ALLOC(buf);
 	}
@@ -431,7 +431,7 @@ static int copy_object(
 		const unsigned char *bytes;
 		off64_t skip = 0;
 
-		if (small) {
+		if (one_copy) {
 			bytes = buf;
 			len = (size_t)(po->pack_end - offset);
 		} else {
@@ -460,7 +460,7 @@ static int copy_object(
 	}
 
 	/* A large one was read twice. The new pack has no end yet, so nobody has taken it. */
-	if (!small && (uint32_t)sent != po->pack_crc) {
+	if (!one_copy && (uint32_t)sent != po->pack_crc) {
 		git_error_set(GIT_ERROR_ODB, "the pack '%s' changed while it was read", po->pack->pack_name);
 		error = -1;
 	}

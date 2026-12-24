@@ -17,6 +17,8 @@ pub(crate) mod hook;
 #[allow(dead_code)]
 pub(crate) mod http;
 pub(crate) mod leaving;
+#[allow(dead_code)]
+pub(crate) mod net;
 pub(crate) mod only_here;
 pub(crate) mod outgoing;
 #[allow(dead_code)]
@@ -29,5 +31,7 @@ pub(crate) mod store;
 
 #[cfg(test)]
 mod fetch_tests;
+#[cfg(all(test, unix))]
+mod net_tests;
 #[cfg(test)]
 mod secrets_tests;

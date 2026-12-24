@@ -19,6 +19,7 @@
 #include "hashmap_oid.h"
 #include "oidarray.h"
 #include "pool.h"
+#include "streams/socket.h"
 
 #include "git2/types.h"
 #include "git2/net.h"
@@ -373,9 +374,11 @@ static int local_push_update_remote_ref(
 static int transfer_to_push_transfer(const git_indexer_progress *stats, void *payload)
 {
 	const git_remote_callbacks *cbs = payload;
+	int error;
 
-	if (!cbs || !cbs->push_transfer_progress)
-		return 0;
+	/* Simple Git Desktop: a cancel is also noticed after the last object, while deltas are resolved (README.md, patch 31) */
+	if ((error = git_server_wait__check(0, 0)) < 0 || !cbs || !cbs->push_transfer_progress)
+		return error;
 
 	return cbs->push_transfer_progress(stats->received_objects, stats->total_objects, stats->received_bytes,
 					   cbs->payload);

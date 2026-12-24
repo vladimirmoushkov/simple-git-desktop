@@ -173,7 +173,9 @@ fn a_push_the_status_and_the_lists_go_on_as_gits_do() {
     let id = run(&folder.join("work"), &["rev-parse", "HEAD"]).trim().to_string();
     let mut failures = Vec::new();
     for (at, place) in PLACES.iter().enumerate() {
-        for (name, content, _) in contents(&id) {
+        // (one that leads to itself, too)
+        let round = ("goes-round", format!("ref: {place}\n"), false);
+        for (name, content, _) in contents(&id).into_iter().chain([round]) {
             let case = format!("{place}, {name}");
             let [theirs, ours] = ["git", "ours"].map(|side| {
                 let copy = sandbox.path(&[&format!("{at}-{name}-{side}")]);
@@ -247,11 +249,7 @@ fn a_push_the_status_and_the_lists_go_on_as_gits_do() {
             std::fs::remove_dir_all(ours.parent().unwrap()).unwrap();
         }
     }
-    // One difference is open, with nothing lost: a push stops at a tag that leads nowhere, before the server has taken anything
-    // (libgit2 reads every tag when it writes a pack). When it is cured, its line goes from here.
-    let open = ["refs/tags/broken, leads-nowhere, push"];
-    let known = |failure: &String| open.iter().any(|open| failure.starts_with(open));
-    assert!(failures.iter().all(known) && failures.len() == open.len(), "{}\n{}", failures.len(), failures.join("\n"));
+    assert!(failures.is_empty(), "{}\n{}", failures.len(), failures.join("\n"));
 }
 
 /// The file of the tracking branch cannot be read: the push is done and reported so, and the file stays as it was, byte for byte.
@@ -265,7 +263,10 @@ fn a_push_leaves_a_tracking_file_that_cannot_be_read_as_it_is() {
         .filter(|(name, _, damaged)| *damaged && !["zeros", "missing"].contains(name))
         .map(|(name, content, _)| (name, content, false))
         .collect();
-    cases.push(("closed", format!("{id}\n"), cfg!(unix)));
+    // (on Windows no mode closes a file: it would be read, and rightly written)
+    if cfg!(unix) {
+        cases.push(("closed", format!("{id}\n"), true));
+    }
     let mut failures = Vec::new();
     for (name, content, closed) in cases {
         for side in ["Git", "ours"] {
@@ -446,4 +447,162 @@ fn a_reference_that_may_not_be_read_stops_a_fetch_as_gits() {
             std::fs::remove_file(&file).unwrap();
         }
     }
+}
+
+/// A tag in the way of a push of the branch: one to an object that is missing or damaged, by itself or through annotated tags,
+/// and a symbolic one that leads nowhere. Git pushes the branch and leaves such a tag out. With `push.followTags` it ends at an
+/// annotated tag whose commit, or whose inner tag, is damaged, and so does the engine, with the tag's name.
+#[test]
+fn a_push_and_a_tag_whose_object_cannot_be_had_end_as_with_git() {
+    const KINDS: [&str; 17] = [
+        "commit missing",
+        "commit damaged",
+        "commit of another",
+        "blob missing",
+        "blob missing, a tag to it",
+        "blob damaged, a tag to it",
+        "tree damaged, a tag to it",
+        "tag to missing",
+        "tag to damaged",
+        "tag to damaged, older",
+        "tag to damaged, there under its name",
+        "tag to another",
+        "tag to a tag to missing",
+        "tag to a tag to damaged",
+        "tag to a damaged tag",
+        "tag damaged",
+        "nowhere",
+    ];
+    let sandbox = Sandbox::new("broken_loose_tags");
+    let folder = pair(&sandbox, false);
+    let work = folder.join("work");
+    sandbox.write(&work, "new.txt", "new\n");
+    sandbox.commit(&work, "mine");
+    let (mut failures, mut stopped) = (Vec::new(), Vec::new());
+    for (number, kind) in KINDS.into_iter().enumerate() {
+        for follow in ["false", "true"] {
+            let case = format!("{kind}, push.followTags={follow}");
+            let copy = sandbox.path(&[&format!("tag-{number}-{follow}")]);
+            copied(&folder, &copy);
+            let work = copy.join("work");
+            run(&work, &["config", "push.followTags", follow]);
+            run(&work, &["config", "user.name", "t"]);
+            run(&work, &["config", "user.email", "t@example.com"]);
+            let made = |arguments: &[&str]| run(&work, arguments).trim().to_string();
+            // (a good one goes along, or not, as with Git)
+            made(&["tag", "-a", "-m", "good", "good", "HEAD"]);
+            let commit = made(&["commit-tree", "-p", "HEAD", "-m", "beside", "HEAD^{tree}"]);
+            let place = |id: &str| work.join(".git/objects").join(&id[..2]).join(&id[2..]);
+            let spoiled = |id: &str, content: Option<&[u8]>| {
+                let file = place(id);
+                std::fs::rename(&file, file.with_extension("aside")).unwrap();
+                if let Some(content) = content {
+                    std::fs::write(&file, content).unwrap();
+                }
+            };
+            let junk: Option<&[u8]> = Some(b"junk\n");
+            let other = std::fs::read(place(&made(&["rev-parse", "HEAD"]))).unwrap();
+            let tag = |content: String| std::fs::write(work.join(".git/refs/tags/broken"), content).unwrap();
+            let annotated = |name: &str, target: &str| {
+                made(&["tag", "-a", "-m", name, name, target]);
+                made(&["rev-parse", &format!("refs/tags/{name}")])
+            };
+            let nested = || {
+                let inner = annotated("inner", &commit);
+                annotated("broken", &inner);
+                made(&["tag", "-d", "inner"]);
+                inner
+            };
+            sandbox.write(&work, "beside/beside.txt", "beside\n");
+            let blob = made(&["hash-object", "-w", "beside/beside.txt"]);
+            match kind {
+                "commit missing" | "commit damaged" | "commit of another" => {
+                    tag(format!("{commit}\n"));
+                    let content = if kind.ends_with("damaged") { junk } else { Some(&other[..]) };
+                    spoiled(&commit, content.filter(|_| !kind.ends_with("missing")));
+                }
+                "blob missing" => {
+                    tag(format!("{blob}\n"));
+                    spoiled(&blob, None);
+                }
+                "blob missing, a tag to it" | "blob damaged, a tag to it" => {
+                    annotated("broken", &blob);
+                    spoiled(&blob, junk.filter(|_| kind.starts_with("blob damaged")));
+                }
+                "tree damaged, a tag to it" => {
+                    made(&["add", "beside"]);
+                    let tree = made(&["write-tree"]);
+                    made(&["reset", "-q"]);
+                    annotated("broken", &tree);
+                    spoiled(&tree, junk);
+                }
+                "tag to missing" | "tag to damaged" | "tag to another" => {
+                    annotated("broken", &commit);
+                    let content = if kind.ends_with("damaged") { junk } else { Some(&other[..]) };
+                    spoiled(&commit, content.filter(|_| !kind.ends_with("missing")));
+                }
+                // (between what the server has and what is pushed)
+                "tag to damaged, older" => {
+                    let older = made(&["rev-parse", "HEAD"]);
+                    annotated("broken", &older);
+                    made(&["-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "newer"]);
+                    spoiled(&older, junk);
+                }
+                "tag to damaged, there under its name" => {
+                    annotated("broken", &commit);
+                    run(&copy.join("server.git"), &["tag", "broken", "main"]);
+                    spoiled(&commit, junk);
+                }
+                "tag to a tag to missing" => {
+                    nested();
+                    spoiled(&commit, None);
+                }
+                "tag to a tag to damaged" => {
+                    nested();
+                    spoiled(&commit, junk);
+                }
+                "tag to a damaged tag" => spoiled(&nested(), junk),
+                "tag damaged" => spoiled(&annotated("broken", "HEAD"), junk),
+                "nowhere" => tag("ref: refs/heads/none\n".into()),
+                _ => unreachable!("{kind}"),
+            }
+            let theirs = copy.join("theirs");
+            copied(&work, &theirs);
+            copied(&copy.join("server.git"), &copy.join("server-theirs.git"));
+            run(&theirs, &["config", "remote.origin.url", "../server-theirs.git"]);
+            let (pushed, _, error) = gits(&theirs, &["push", "-q", "origin", "main"]);
+            let git = native();
+            let answer = git.push(&git.open(&work).unwrap(), "main", None, None);
+            let there = |server: &str| gits(&copy.join(server), &["for-each-ref"]).1;
+            let (at_theirs, at_ours) = (there("server-theirs.git"), there("server.git"));
+            if (kind, follow) == ("tag to a damaged tag", "false") {
+                // A known difference: Git's pack writer looks through every annotated tag of the repository, also for a push
+                // that takes none along, and ends there. The branch is whole, and goes.
+                assert!(!pushed && error.contains("is corrupt"), "{case}: Git pushes now: {error}");
+                assert!(answer.is_ok() && !at_ours.contains("refs/tags"), "{case}: {answer:?}, {at_ours}");
+                continue;
+            }
+            if pushed != answer.is_ok() || at_theirs != at_ours {
+                failures.push(format!(
+                    "{case}: Git {pushed} ({error}), ours {answer:?}\n  Git's server {at_theirs}\n  ours {at_ours}"
+                ));
+            }
+            if pushed {
+                assert_eq!(at_theirs.contains("refs/tags/good"), follow == "true", "{case}");
+                continue;
+            }
+            if let Err(error) = &answer
+                && !kind.ends_with("older")
+            {
+                let said = format!("{error:#}");
+                if !said.contains("the tag 'broken'") || !said.contains("cannot be read") {
+                    failures.push(format!("{case}: the tag is not named: {said}"));
+                }
+            }
+            stopped.push(case);
+        }
+    }
+    assert!(failures.is_empty(), "{}\n{}", failures.len(), failures.join("\n"));
+    println!("Git stops: {stopped:?}");
+    assert!(stopped.iter().any(|case| case == "tag to damaged, push.followTags=true"), "{stopped:?}");
 }

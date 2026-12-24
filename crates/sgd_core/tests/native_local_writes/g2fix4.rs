@@ -6,7 +6,6 @@ use super::g2fix3_writer::{can_make_links, commit_all, disk_ignores_case, stage_
 use super::support::*;
 use sgd_core::Cancel;
 use sgd_core::native_write::{path_rules, switch_branch};
-#[cfg(windows)]
 use std::path::Path;
 
 /// A branch `name` on top of `main` with one more entry, `link`, a symbolic link to `target`: the tree is written raw,
@@ -218,10 +217,10 @@ fn l1_a_link_becomes_a_folder_and_a_folder_becomes_a_link() {
     assert!(std::fs::symlink_metadata(pair.native.join("l")).unwrap().file_type().is_symlink());
 }
 
-/// L3 (Windows): a tracked file whose reading is denied, unchanged, is replaced by a switch as Git replaces it.
-#[cfg(windows)]
+/// L3: a tracked file whose reading is denied is not replaced by a switch, and the refusal says that nobody knows whether it
+/// was changed. (An edited one is told as changed where that is certain, by its length: `n7_`.)
 #[test]
-fn l3_a_file_whose_reading_is_denied_is_replaced_when_it_is_unchanged() {
+fn l3_a_file_whose_reading_is_denied_is_not_replaced() {
     let sb = Sandbox::new("g2fix4_l3");
     let pair = Pair::new(&sb);
     pair.both(|d| {
@@ -230,45 +229,66 @@ fn l3_a_file_whose_reading_is_denied_is_replaced_when_it_is_unchanged() {
         commit_all(d, T0 + 500, "a changed");
         git_ok(d, &["switch", "-q", "main"]);
     });
-    let Ok(user) = std::env::var("USERNAME") else { return };
+    let before = read(&pair.native, "a.txt");
     // the index must know the file's stat (not racy), or reading it is the only way to know it is unchanged
     std::thread::sleep(std::time::Duration::from_secs(2));
     pair.both(|d| git_ok(d, &["update-index", "--refresh"]));
-    let deny = |dir: &Path| {
-        std::process::Command::new("icacls")
-            .arg(dir.join("a.txt"))
-            .arg("/deny")
-            .arg(format!("{user}:(R)"))
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-            && std::fs::read(dir.join("a.txt")).is_err()
-    };
-    let undo = |dir: &Path| {
-        let _ = std::process::Command::new("icacls")
-            .arg(dir.join("a.txt"))
-            .arg("/remove:d")
-            .arg(&user)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    };
-    if !(deny(&pair.git) && deny(&pair.native)) {
-        undo(&pair.git);
-        undo(&pair.native);
+    // (so that the change of the rights tells on every system)
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let denied = [&pair.git, &pair.native].map(|dir| Unread::make(&dir.join("a.txt")));
+    if denied.iter().any(Option::is_none) {
         evidence("g2fix4 L3", "not run: this account can read a file whatever its permissions say");
         return;
     }
-    let (git, ours) = switch_both("L3 denied read", &pair, "t");
-    undo(&pair.git);
-    undo(&pair.native);
-    evidence("g2fix4 L3 result", format!("git {git}, ours {ours}"));
-    if git {
-        assert!(ours, "Git replaces the file; so must this engine");
-        assert_eq!(read(&pair.native, "a.txt"), "a changed\n");
-    } else {
-        assert!(!ours);
+    let oracle = git_try(&pair.git, &["switch", "-q", "t"]);
+    let ours = switch_branch(&native(), &pair.location(), "t", &Cancel::new());
+    drop(denied);
+    let said = format!("{:#}", ours.expect_err("the file stays"));
+    evidence("g2fix4 L3 result", format!("git {} ({}), ours: {said}", oracle.ok(), oracle.text()));
+    // The change of the rights moved the file's change time, so an edit may be in it that its other times do not show
+    // (`native_same_second_edit.rs`). Git replaces the file on Windows, and calls it changed elsewhere.
+    assert_eq!(oracle.ok(), cfg!(windows), "{}", oracle.text());
+    assert!(said.contains("cannot be read, so it is not known whether it was changed: a.txt."), "{said}");
+    assert!(said.contains("Nothing was changed.") && !said.contains("local changes"), "{said}");
+    assert_eq!(read(&pair.native, "a.txt"), before);
+    assert_eq!(git_ok(&pair.native, &["branch", "--show-current"]).trim(), "main");
+    assert_eq!(git_ok(&pair.native, &["status", "--porcelain"]).trim(), "");
+}
+
+/// A file whose reading is denied for the length of one test.
+struct Unread(std::path::PathBuf);
+
+impl Unread {
+    fn make(file: &Path) -> Option<Unread> {
+        let guard = Unread(file.to_path_buf());
+        guard.set(true);
+        std::fs::read(file).is_err().then_some(guard)
+    }
+
+    #[cfg(unix)]
+    fn set(&self, denied: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if denied { 0o200 } else { 0o644 };
+        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn set(&self, denied: bool) {
+        let Ok(user) = std::env::var("USERNAME") else { return };
+        let mut command = std::process::Command::new("icacls");
+        command.arg(&self.0);
+        if denied {
+            command.arg("/deny").arg(format!("{user}:(R)"));
+        } else {
+            command.arg("/remove:d").arg(user);
+        }
+        let _ = command.output();
+    }
+}
+
+impl Drop for Unread {
+    fn drop(&mut self) {
+        self.set(false);
     }
 }
 
@@ -319,11 +339,12 @@ fn w7_a_large_unchanged_file_is_recognised_and_a_changed_one_is_not() {
     index_at(0);
     let (git, ours) = switch_both("W7 large edited, racy", &pair, "t");
     assert!(!git && !ours, "git {git}, ours {ours}: the content decides, and it differs");
-    // the index is newer by seconds: both trust the stat, which says unchanged on Windows and changed elsewhere (the
-    // change time), where the content then decides
+    // the index is newer by seconds: Git trusts the stat, which says unchanged on Windows (there the change time is not in
+    // the index) and loses the edit. This engine asks for the change time, on every system, and reads the file
+    // (`native_same_second_edit.rs`)
     index_at(10);
     let (git, ours) = switch_both("W7 large edited, not racy", &pair, "t");
-    assert_eq!((git, ours), (cfg!(windows), cfg!(windows)), "git {git}, ours {ours}");
+    assert_eq!((git, ours), (cfg!(windows), false), "git {git}, ours {ours}");
 }
 
 /// M4 (Windows): a path longer than Windows allows is refused before anything is written, unless `core.longpaths`.

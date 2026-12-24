@@ -121,46 +121,89 @@ fn short_lines_of_early_dates_one_after_another_end_no_walk() {
     let sandbox = Sandbox::new("walks_lines");
     for (piece, pieces) in [(250, 2), (150, 6), (390, 4)] {
         let folder = checkout(&sandbox, &format!("r{piece}"), false);
-        let (mut text, mut mark) = (String::new(), 0);
-        let mut commit = |branch: &str, when: usize, parents: &[usize]| {
-            mark += 1;
-            let who = format!("P <p@example.com> {when} +0000");
-            write!(text, "commit {branch}\nmark :{mark}\nauthor {who}\ncommitter {who}\ndata 2\nm\n\n").unwrap();
-            for (index, parent) in parents.iter().enumerate() {
-                writeln!(text, "{} :{parent}", if index == 0 { "from" } else { "merge" }).unwrap();
-            }
-            text.push('\n');
-            mark
-        };
-        let (mut beside, mut line) = (Vec::new(), None);
+        let (mut commits, mut beside) = (Vec::new(), Vec::new());
+        let mut line = None;
         for number in 0..pieces {
-            // (a branch of its own each time: fast-import would take the last commit for its parent)
-            beside.push(commit(&format!("refs/tmp/b{number}"), 1_600_000_000 + number, &[]));
+            beside.push(commits.len());
+            commits.push((number, Vec::new()));
             for step in 0..piece {
                 let mut parents = Vec::from_iter(line);
                 if step == 0 {
                     parents.push(beside[number]);
                 }
-                line = Some(commit("refs/tmp/line", 1_000_000_000 + number * piece + step, &parents));
+                line = Some(commits.len());
+                commits.push((number * piece + step, parents));
             }
         }
-        let line = line.unwrap();
-        commit("refs/remotes/origin/up", 1_700_000_000, &[line]);
-        commit("refs/heads/main", 1_700_000_000, &[&[line], &beside[..]].concat());
-        common::run_input(&folder, &text, &["fast-import", "--quiet", "--force"]);
-        run(&folder, &["read-tree", "HEAD"]);
-        for (key, value) in [
-            ("remote.origin.url", "nowhere"),
-            ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
-            ("branch.main.remote", "origin"),
-            ("branch.main.merge", "refs/heads/up"),
-            ("core.commitGraph", "false"),
-        ] {
-            run(&folder, &["config", key, value]);
+        // (the commits beside the line are younger than all of it)
+        for commit in &beside {
+            commits[*commit].0 += 50_000_000;
         }
+        let (line, up) = (line.unwrap(), commits.len());
+        commits.push((100_000_000, vec![line]));
+        commits.push((100_000_000, [&[line], &beside[..]].concat()));
+        drawn(&folder, &commits, up + 1, up);
         let (ahead, behind, gits) = compare(&folder, &format!("{pieces} pieces of {piece}"));
         assert_eq!((ahead, behind), (1, 1));
         println!("{pieces} pieces of {piece}: {gits} answers of Git have commits too many");
+    }
+}
+
+/// Makes the commits (their date and their parents, by number) in `folder`; `main` and `origin/up` are two of them.
+fn drawn(folder: &Path, commits: &[(usize, Vec<usize>)], main: usize, up: usize) {
+    let mut text = String::new();
+    for (number, (date, parents)) in commits.iter().enumerate() {
+        // (after a reset without a commit the next one has no parents but those it names)
+        write!(text, "reset refs/tmp/x\n\ncommit refs/tmp/x\nmark :{}\n", number + 1).unwrap();
+        write!(text, "committer P <p@example.com> {} +0000\ndata 2\nm\n\n", 1_600_000_000 + date).unwrap();
+        for (index, parent) in parents.iter().enumerate() {
+            writeln!(text, "{} :{}", if index == 0 { "from" } else { "merge" }, parent + 1).unwrap();
+        }
+        text.push('\n');
+    }
+    for (name, tip) in [("refs/heads/main", main), ("refs/remotes/origin/up", up)] {
+        write!(text, "reset {name}\nfrom :{}\n\n", tip + 1).unwrap();
+    }
+    common::run_input(folder, &text, &["fast-import", "--quiet", "--force"]);
+    run(folder, &["read-tree", "HEAD"]);
+    for (key, value) in [
+        ("remote.origin.url", "nowhere"),
+        ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
+        ("branch.main.remote", "origin"),
+        ("branch.main.merge", "refs/heads/up"),
+        ("core.commitGraph", "false"),
+    ] {
+        run(folder, &["config", key, value]);
+    }
+}
+
+/// Two histories in which a commit is counted for one side and is common by a way whose dates are all wrong. In the first the way
+/// is a line of 601 commits with one later date in it; in the second it is short and old, beside a long line that is younger.
+/// Git 2.56.1 counts one commit too many in both.
+#[test]
+fn a_way_with_wrong_dates_to_a_counted_commit_is_found() {
+    // X, the line from its old end to its new one, and the two tips
+    let mut line = vec![(1_000, Vec::new())];
+    for number in 1..=601 {
+        line.push((if number == 302 { 2_000 } else { 500 }, vec![number - 1]));
+    }
+    line.extend([(3_000, vec![0, 601]), (3_000, vec![601])]);
+    // X; the short way; the long line; where they part, and the two tips
+    let mut beside = vec![(1_000, Vec::new()), (10, vec![0]), (10, vec![1])];
+    for number in 0..500 {
+        beside.push((500 + number, if number == 0 { Vec::new() } else { vec![number + 2] }));
+    }
+    beside.extend([(1_100, vec![502, 2]), (3_000, vec![0, 503]), (3_000, vec![503])]);
+    let sandbox = Sandbox::new("walks_wrong_way");
+    for (what, commits) in [("line", line), ("beside", beside)] {
+        let (left, right) = (commits.len() - 2, commits.len() - 1);
+        for (side, main, up) in [("ahead", left, right), ("behind", right, left)] {
+            let folder = checkout(&sandbox, &format!("{what}_{side}"), false);
+            drawn(&folder, &commits, main, up);
+            let (ahead, behind, gits) = compare(&folder, &format!("{what}, {side}"));
+            assert_eq!((ahead, behind), (1, 1));
+            println!("{what}, {side}: {gits} answers of Git have commits too many");
+        }
     }
 }
 

@@ -1070,6 +1070,34 @@ fn a_fetch_over_http_brings_the_tags_that_git_s_brings() {
     compare_tags(&bench, &served.address());
 }
 
+/// libgit2's fetch with an id in place of a name, which the engine doesn't use itself: a commit below a branch, a tag object
+/// and a file, with and without a reference to write. What the id leads to arrives, and nothing else.
+#[test]
+fn an_id_as_the_rule_brings_what_it_leads_to_from_a_folder() {
+    let bench = with_a_big_branch("tracking_ids");
+    let server = bench.sandbox.path("server");
+    let id_of = |name: &str| git_ok(&server, &["rev-parse", name]).trim().to_string();
+    for (case, name) in [("commit", "big~1"), ("tag", "noted"), ("file", "big:on-big-0.txt")] {
+        for to in ["", ":refs/heads/taken"] {
+            let what = format!("{case}{to}");
+            let id = id_of(name);
+            let folder = bench.sandbox.path(&format!("ids-{}", what.replace([':', '/'], "-")));
+            let receiver = git2::Repository::init(&folder).unwrap();
+            let mut remote = receiver.remote_anonymous(server.to_str().unwrap()).unwrap();
+            let mut options = git2::FetchOptions::new();
+            options.download_tags(git2::AutotagOption::None);
+            remote
+                .download(&[format!("{id}{to}")], Some(&mut options))
+                .unwrap_or_else(|error| panic!("{what}: {error}"));
+            let listed = git_ok(&server, &["rev-list", "--objects", &id]);
+            let mut expected: Vec<&str> = listed.lines().filter_map(|line| line.split(' ').next()).collect();
+            expected.sort_unstable();
+            let all = git_ok(&folder, &["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"]);
+            assert_eq!(all.lines().collect::<Vec<_>>(), expected, "{what}");
+        }
+    }
+}
+
 /// A receiver with a cut-off history, beside a branch that is left out.
 #[test]
 fn a_shallow_receiver_beside_a_negative_rule() {

@@ -61,6 +61,7 @@ mod native_worktrees;
 pub mod native_write;
 mod network;
 mod network_auth;
+mod network_certificates;
 mod network_clone_files;
 mod network_conn;
 mod network_current;
@@ -186,7 +187,7 @@ pub use network_clone_files::{
     set_clone_own_writer_for_tests, set_clone_rewrite_panic_for_tests, set_clone_worker_panic_for_tests,
 };
 pub use network_error::{
-    CertificateChanged, HostKeyChanged, NeedsPassphrase, NeedsSignIn, NetworkRefused, PushEnd, PushUnsure,
+    CertificateChanged, HostKeyChanged, LargeFiles, NeedsPassphrase, NeedsSignIn, NetworkRefused, PushEnd, PushUnsure,
     RedirectRefused, SignInReason, SshPurpose, SshQuestion, SshQuestionKind, TimedOut, UnknownHostKey,
     UntrustedCertificate, certificate_changed, host_key_changed, needs_passphrase, needs_sign_in, network_refused,
     push_unsure, redirect_refused, ssh_question, timed_out, unknown_host_key, untrusted_certificate,

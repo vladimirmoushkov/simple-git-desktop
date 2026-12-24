@@ -144,14 +144,20 @@ fn a_name_in_the_other_spelling_of_its_letters_has_gits_status() {
     let mut compare = Comparisons::new();
     let directions = [("index decomposed", DECOMPOSED, COMPOSED), ("index composed", COMPOSED, DECOMPOSED)];
     for (number, (direction, tracked, on_disk)) in directions.into_iter().enumerate() {
-        for precompose in ["true", "false"] {
+        for precompose in ["true", "false", "unset"] {
             let what = format!("{direction}, core.precomposeunicode={precompose}");
             let repo = sandbox.init(&format!("repo-{number}-{precompose}"));
             let nested = format!("{}/{}", tracked.0, tracked.1);
             entry(&repo, tracked.1, "one\n");
             entry(&repo, &nested, "two\n");
             commit_index(&repo);
-            run(&repo, &["config", "core.precomposeunicode", precompose]);
+            match precompose {
+                // (`git init` may have set it; a repository made elsewhere does not have it)
+                "unset" => {
+                    drop(command().current_dir(&repo).args(["config", "--unset", "core.precomposeunicode"]).output())
+                }
+                _ => drop(run(&repo, &["config", "core.precomposeunicode", precompose])),
+            }
             sandbox.write(&repo, on_disk.1, "one\n");
             sandbox.write(&repo, &format!("{}/{}", on_disk.0, on_disk.1), "two\n");
             compare.same(&repo, &format!("{what}, unchanged"));

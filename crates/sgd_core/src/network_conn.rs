@@ -7,6 +7,7 @@ use crate::Git;
 use crate::cancel::{Cancel, Cancelled};
 use crate::config_value::{self, Choose, Read};
 use crate::network_auth::{NetworkSettings, StoredCredential};
+use crate::network_certificates::{Judged, judge};
 use crate::network_error::{
     CertificateChanged, HostKeyChanged, NeedsPassphrase, NeedsSignIn, RedirectRefused, SignInReason, SshPurpose,
     TimedOut, UnknownHostKey, UntrustedCertificate, refused,
@@ -732,6 +733,7 @@ impl<'a> Link<'a> {
             saved_refused: reason == SignInReason::Rejected && self.refused_one_is_saved(url),
             username_locked: self.state.address_user.borrow().is_some(),
             password_allowed: allowed.contains(CredentialType::USER_PASS_PLAINTEXT),
+            large_files: None,
         };
         // libgit2 asks again only after the server refused what was sent last: that sign-in is not offered again in this
         // session (it stays saved until the person decides what to do with it)
@@ -972,23 +974,11 @@ impl<'a> Link<'a> {
         if let Some(x509) = cert.as_x509() {
             let der = x509.data();
             let port = self.port;
-            // One certificate per operation: the first accepted one is the only one. A server (or something in
-            // between) that shows another after that gets nothing, whatever it is signed by.
-            if let Some(accepted) = self.state.accepted_certificate.borrow().as_ref()
-                && accepted != der
-            {
-                let changed = CertificateChanged {
-                    host: host.to_ascii_lowercase(),
-                    port,
-                    accepted: fingerprint(accepted),
-                    presented: fingerprint(der),
-                };
-                return Err(self.fail(changed, "another certificate was shown"));
-            }
-            if self.network().is_certificate_trusted(host, port, der) {
-                // Only a certificate the person trusted is held to: the system vouches for every other one itself.
-                *self.state.accepted_certificate.borrow_mut() = Some(der.to_vec());
-                return Ok(CertificateCheckStatus::CertificateOk);
+            let judged = judge(self.network(), &mut self.state.accepted_certificate.borrow_mut(), host, port, der);
+            match judged {
+                Err(changed) => return Err(self.fail(changed, "another certificate was shown")),
+                Ok(Judged::Trusted) => return Ok(CertificateCheckStatus::CertificateOk),
+                Ok(Judged::AskTheSystem) => {}
             }
             // The system's own verdict decides everything else (`valid` is not given here). If the connection then
             // fails because of the certificate, `map_error` turns this into `UntrustedCertificate`.
@@ -1265,6 +1255,7 @@ impl<'a> Link<'a> {
                     saved_refused: self.state.http_tries.get() != 0 && self.refused_one_is_saved(&url),
                     username_locked: self.state.address_user.borrow().is_some(),
                     password_allowed: false,
+                    large_files: None,
                     url,
                     host: self.host.clone(),
                     username: self
@@ -1283,6 +1274,10 @@ impl<'a> Link<'a> {
                 .into();
             }
             return git_error(format!("Permission denied: {} did not accept the sign-in ({message}).", self.host), 128);
+        }
+        // (a setting for packs, libgit2 patch 31: that has nothing to do with the address)
+        if message.starts_with("configuration value '") {
+            return git_error(format!("fatal: {message}"), 128);
         }
         // (over SSH they are the server's own words)
         let words = if error.class() == git2::ErrorClass::Ssh { message } else { crate::config_value::said(&error) };

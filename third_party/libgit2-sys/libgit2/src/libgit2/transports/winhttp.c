@@ -170,13 +170,16 @@ typedef struct {
 	winhttp_exchange *exchange;
 	git_str push; /* Simple Git Desktop: what is pushed, while it can be sent again */
 	size_t keep; /* Simple Git Desktop: how much of it `push` may hold */
+	size_t handed; /* Simple Git Desktop: how much of `push` WinHTTP was given, the part that failed included */
 	unsigned sent_request : 1,
 		received_response : 1,
 		chunked : 1,
 		is_push : 1,
 		is_ask : 1, /* the small request before a large push */
 		answered : 1, /* the answer to a push is there: nothing more is sent */
-		resend : 1; /* WinHTTP wants the request again, for its sign-in */
+		resend : 1, /* WinHTTP wants the request again, for its sign-in */
+		signed_in : 1, /* a sign-in was asked for, and there is one */
+		cut_off : 1; /* the push broke off once, and was looked into */
 } winhttp_stream;
 
 typedef struct {
@@ -1128,6 +1131,7 @@ static int push_buffer(winhttp_stream *s, size_t len, const char *what)
 		if (!s->is_ask)
 			git_server_wait__tell(GIT_SERVER_WAIT_PUSH_SENDING);
 
+		s->handed += len;
 		error = winhttp_wait(s, WinHttpWriteData(s->request, x->buffer, (DWORD)len, moved_bytes(s)), false);
 	}
 
@@ -1727,6 +1731,46 @@ static int push_reconnect(winhttp_subtransport *t)
 	return winhttp_connect(t);
 }
 
+static int push_ask(winhttp_stream *s);
+
+/*
+ * Simple Git Desktop: a push could not be sent to its end. A server that refuses
+ * it unread closes the connection, and its answer can't be read then. As long as
+ * WinHTTP was never given the last part the server has no push, so a request of
+ * 4 bytes may ask what it wants. 0 when that settled a sign-in: the
+ * push goes again then, and only then, and once.
+ */
+static int push_cut_off(winhttp_stream *s, int error)
+{
+	git_error *first = NULL;
+	int asked;
+
+	/* (a cancel, a time limit; the last part may have arrived) */
+	if (error != -1 || s->is_ask || s->handed >= s->push.size)
+		return error;
+
+	git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
+
+	if (s->cut_off || git_error_save(&first) < 0)
+		return error;
+
+	s->cut_off = 1;
+	s->signed_in = 0;
+	winhttp_stream_close(s);
+
+	if ((asked = push_reconnect(OWNING_SUBTRANSPORT(s))) == 0)
+		asked = push_ask(s);
+
+	if (asked < 0 || s->signed_in) {
+		git_error_free(first);
+		return asked;
+	}
+
+	/* it would take a push: the connection was at fault */
+	git_error_restore(first);
+	return error;
+}
+
 static int winhttp_stream_read(
 	git_smart_subtransport_stream *stream,
 	char *buffer,
@@ -1784,8 +1828,14 @@ replay:
 				return error;
 		}
 		else if (s->is_push) {
-			if ((error = send_data(s, s->push.ptr, s->push.size)) < 0)
-				return error;
+			s->handed = 0;
+
+			if ((error = send_data(s, s->push.ptr, s->push.size)) < 0) {
+				if ((error = push_cut_off(s, error)) < 0)
+					return error;
+
+				goto replay;
+			}
 		}
 		else if (s->post_body) {
 			char *buffer;
@@ -2011,6 +2061,7 @@ replay:
 				return error;
 			} else if (!error) {
 				GIT_ASSERT(t->server.cred);
+				s->signed_in = 1;
 				winhttp_stream_close(s);
 
 				if (s->is_push && push_reconnect(t) < 0)
@@ -2030,6 +2081,7 @@ replay:
 				return error;
 			} else if (!error) {
 				GIT_ASSERT(t->proxy.cred);
+				s->signed_in = 1;
 				winhttp_stream_close(s);
 
 				if (s->is_push && push_reconnect(t) < 0)
@@ -2308,18 +2360,16 @@ static int winhttp_stream_write_chunked(
 		buffer += count;
 		len -= count;
 
-		/* Is the buffer full? If so, then flush */
-		if (CACHED_POST_BODY_BUF_SIZE == s->chunk_buffer_len) {
+		/*
+		 * Is the buffer full? If so, then flush. Simple Git Desktop: only when
+		 * more follows, so what is flushed here is never the end of a push.
+		 */
+		if (CACHED_POST_BODY_BUF_SIZE == s->chunk_buffer_len && len > 0) {
 			if ((error = write_chunk(s, s->chunk_buffer, s->chunk_buffer_len)) < 0)
 				return error;
 
-			s->chunk_buffer_len = 0;
-
-			/* Is there any remaining data from the source? */
-			if (len > 0) {
-				memcpy(s->chunk_buffer, buffer, len);
-				s->chunk_buffer_len = (unsigned int)len;
-			}
+			memcpy(s->chunk_buffer, buffer, len);
+			s->chunk_buffer_len = (unsigned int)len;
 		}
 	}
 
@@ -2393,6 +2443,7 @@ static int push_ask(winhttp_stream *s)
 		}
 
 		settled = ask->received_response;
+		s->signed_in |= ask->signed_in;
 		winhttp_stream_free(&ask->parent);
 
 		if (!error || error == GIT_EUSER)
@@ -2407,6 +2458,24 @@ static int push_ask(winhttp_stream *s)
 		if ((error = push_reconnect(t)) < 0 || settled)
 			return error;
 	} while (tries++ == 0);
+
+	return error;
+}
+
+/*
+ * Simple Git Desktop: a pack ends with its checksum, which is written by itself
+ * and goes out in winhttp_stream_read. So whatever fails here, the server has no
+ * whole pack. (A deletion has none, and is so short that it goes out there, too.)
+ */
+static int push_write_chunked(
+	git_smart_subtransport_stream *stream,
+	const char *buffer,
+	size_t len)
+{
+	int error = winhttp_stream_write_chunked(stream, buffer, len);
+
+	if (error == -1)
+		git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
 
 	return error;
 }
@@ -2428,13 +2497,13 @@ static int winhttp_push_write(
 
 		s->chunked = 1;
 
-		if ((error = winhttp_stream_write_chunked(stream, s->push.ptr, s->push.size)) < 0)
+		if ((error = push_write_chunked(stream, s->push.ptr, s->push.size)) < 0)
 			return error;
 
 		git_str_dispose(&s->push);
 	}
 
-	return winhttp_stream_write_chunked(stream, buffer, len);
+	return push_write_chunked(stream, buffer, len);
 }
 
 static int winhttp_uploadpack_ls(

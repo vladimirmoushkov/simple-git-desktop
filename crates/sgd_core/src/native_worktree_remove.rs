@@ -470,7 +470,8 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
     // that is proved; what the plan found is looked at again right before it is deleted.
     let fold = repo.config().ok().and_then(|config| config.get_bool("core.ignorecase").ok()).unwrap_or(false);
     let tracked: Vec<Vec<u8>> = index.iter().map(|entry| entry.path).collect();
-    let plan_it = || plan_leftovers(git, &opened, &resolved, &tracked, fold);
+    let composes = repo.config().is_ok_and(|config| crate::same_names::composes(&config));
+    let plan_it = || plan_leftovers(git, &opened, &resolved, &tracked, fold, composes);
     let (plan, (proof, pointers)) = std::thread::scope(|scope| {
         let planning = std::thread::Builder::new().spawn_scoped(scope, plan_it);
         let done = only_here::beside(&resolved, || prove_move(&request, &repo, &index));
@@ -536,7 +537,7 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
         ));
     }
     refuse_changed_leftovers(git, &opened, &resolved, &plan.ignored)?;
-    let ignored: Vec<PathBuf> = plan.ignored.into_iter().map(|(path, _)| path).collect();
+    let ignored: Vec<PathBuf> = plan.ignored.into_iter().map(|ignored| ignored.path).collect();
     // through the writer's removal of untracked paths: the folder that holds each one is looked at again right before
     // the delete, a link goes as a link, and what is held or changed is named and kept
     let removal = native_write::remove_untracked_in(&resolved, &ignored, Some(&identity.0));
@@ -678,12 +679,23 @@ fn list(paths: &[String]) -> String {
 /// What the folder holds besides the tracked files.
 struct Leftovers {
     /// Ignored files and folders (top-most, never a folder that holds a tracked file): deleted with the worktree.
-    ignored: Vec<(PathBuf, Kind)>,
+    ignored: Vec<Ignored>,
     /// Not tracked and not ignored (or not decidable), as shown: the person's, never deleted.
     untracked: Vec<String>,
     /// The folders looked into.
     visited: Vec<PathBuf>,
 }
+
+struct Ignored {
+    /// As its folder lists it.
+    path: PathBuf,
+    /// As it counts for the rules (`same_names::listed`).
+    counts: Vec<u8>,
+    kind: Kind,
+}
+
+/// A path as it counts for Git (`same_names::listed`), and as the folders list it: a removal wants that spelling.
+type Names = (Vec<u8>, Vec<u8>);
 
 /// Either answer is "ignored": for a link, whether a rule for files or one for folders names it.
 fn either(first: IgnoreAnswer, second: IgnoreAnswer) -> IgnoreAnswer {
@@ -699,34 +711,26 @@ fn either(first: IgnoreAnswer, second: IgnoreAnswer) -> IgnoreAnswer {
 /// The second look at what the plan would delete as ignored, right before the delete: each path must still be the kind of
 /// thing it was (a file that became a folder may hold anything) and still be ignored by the rules as they are now. One
 /// that is gone is no reason to stop.
-fn refuse_changed_leftovers(
-    git: &Git,
-    opened: &RepositoryLocation,
-    folder: &Path,
-    ignored: &[(PathBuf, Kind)],
-) -> Result<()> {
+fn refuse_changed_leftovers(git: &Git, opened: &RepositoryLocation, folder: &Path, ignored: &[Ignored]) -> Result<()> {
     if ignored.is_empty() {
         return Ok(());
     }
     let mut there: Vec<(&Path, Kind)> = Vec::new();
     let mut asked: Vec<Vec<u8>> = Vec::new();
-    for (path, planned) in ignored {
+    for Ignored { path, counts, kind } in ignored {
         let now = see(&folder.join(path));
         if now == Kind::Missing {
             continue;
         }
-        if now != *planned {
+        if now != *kind {
             return Err(nothing_changed(format!(
                 "'{}' was replaced by something else while the worktree was being looked at",
                 path.display()
             )));
         }
-        let Some(name) = crate::paths::name_bytes(path.as_os_str()) else {
-            return Err(nothing_changed(format!("'{}' is not a path here", path.display())));
-        };
         // as the plan asks: a folder as a folder, a link as a file and as a folder
-        let as_folder = [name.as_slice(), b"/"].concat();
-        asked.push(if now == Kind::Dir { as_folder.clone() } else { name });
+        let as_folder = [counts.as_slice(), b"/"].concat();
+        asked.push(if now == Kind::Dir { as_folder.clone() } else { counts.clone() });
         asked.push(as_folder);
         there.push((path, now));
     }
@@ -751,6 +755,7 @@ fn plan_leftovers(
     folder: &Path,
     tracked: &[Vec<u8>],
     fold: bool,
+    composes: bool,
 ) -> Result<Leftovers> {
     // with `core.ignorecase` a name on the disk that differs from the index's only in capitals is that file
     let folded = |path: &[u8]| if fold { path.to_ascii_lowercase() } else { path.to_vec() };
@@ -772,11 +777,11 @@ fn plan_leftovers(
         crate::paths::from_bytes(path).ok_or_else(|| nothing_changed(format!("'{}' is not a path here", shown(path))))
     };
     let mut plan = Leftovers { ignored: Vec::new(), untracked: Vec::new(), visited: Vec::new() };
-    let mut level: Vec<Vec<u8>> = vec![Vec::new()];
+    let mut level: Vec<Names> = vec![Default::default()];
     while !level.is_empty() {
-        let mut children: Vec<(Vec<u8>, Kind)> = Vec::new();
-        for dir in &level {
-            let relative = path_of(dir)?;
+        let mut children: Vec<(Names, Kind)> = Vec::new();
+        for (dir, listed_dir) in &level {
+            let relative = path_of(listed_dir)?;
             let at = if dir.is_empty() { folder.to_path_buf() } else { folder.join(&relative) };
             plan.visited.push(relative);
             for entry in std::fs::read_dir(&at).map_err(|e| unreadable(dir, &e))? {
@@ -788,7 +793,14 @@ fn plan_leftovers(
                     plan.untracked.push(entry.file_name().to_string_lossy().into_owned());
                     continue;
                 };
-                let relative = if dir.is_empty() { name } else { [dir.as_slice(), &name].join(&b'/') };
+                let below = |dir: &[u8], name: &[u8]| match dir.is_empty() {
+                    true => name.to_vec(),
+                    false => [dir, name].join(&b'/'),
+                };
+                let relative = match std::str::from_utf8(&name) {
+                    Ok(text) => below(dir, crate::same_names::listed(&at, text, composes).as_bytes()),
+                    Err(_) => below(dir, &name),
+                };
                 let tracked = files.contains(&folded(&relative));
                 // tracked: the writer's (for a plain file the listing itself says that it is no folder)
                 if tracked && entry.file_type().is_ok_and(|kind| kind.is_file()) {
@@ -798,7 +810,7 @@ fn plan_leftovers(
                 if tracked && kind != Kind::Dir {
                     continue;
                 }
-                children.push((relative, kind));
+                children.push(((relative, below(listed_dir, &name)), kind));
             }
         }
         if children.is_empty() {
@@ -807,7 +819,7 @@ fn plan_leftovers(
         let as_folder = |path: &[u8]| [path, b"/"].concat();
         let asked: Vec<Vec<u8>> = children
             .iter()
-            .map(|(path, kind)| if *kind == Kind::Dir { as_folder(path) } else { path.clone() })
+            .map(|((path, _), kind)| if *kind == Kind::Dir { as_folder(path) } else { path.clone() })
             .collect();
         let mut answers = git.paths_ignored_bytes(opened, &asked);
         // a link is asked once more as a folder: it is only ever removed as a link, so a rule for folders that names it
@@ -815,16 +827,18 @@ fn plan_leftovers(
         let links: Vec<usize> =
             children.iter().enumerate().filter(|(_, (_, kind))| *kind == Kind::Link).map(|(at, _)| at).collect();
         if !links.is_empty() {
-            let as_folders: Vec<Vec<u8>> = links.iter().map(|at| as_folder(&children[*at].0)).collect();
+            let as_folders: Vec<Vec<u8>> = links.iter().map(|at| as_folder(&children[*at].0.0)).collect();
             for (at, second) in links.iter().zip(git.paths_ignored_bytes(opened, &as_folders)) {
                 answers[*at] = either(answers[*at].clone(), second);
             }
         }
         level = Vec::new();
-        for ((path, kind), answer) in children.into_iter().zip(answers) {
+        for (((path, listed), kind), answer) in children.into_iter().zip(answers) {
             match answer {
-                IgnoreAnswer::Ignored if kind == Kind::Dir && holding.contains(&folded(&path)) => level.push(path),
-                IgnoreAnswer::Ignored => plan.ignored.push((path_of(&path)?, kind)),
+                IgnoreAnswer::Ignored if kind == Kind::Dir && holding.contains(&folded(&path)) => {
+                    level.push((path, listed))
+                }
+                IgnoreAnswer::Ignored => plan.ignored.push(Ignored { path: path_of(&listed)?, counts: path, kind }),
                 IgnoreAnswer::CannotTell(reason) if kind == Kind::Link => {
                     return Err(unsupported_error(
                         REMOVE,
@@ -834,7 +848,7 @@ fn plan_leftovers(
                         ),
                     ));
                 }
-                _ if kind == Kind::Dir => level.push(path),
+                _ if kind == Kind::Dir => level.push((path, listed)),
                 _ => plan.untracked.push(shown(&path)),
             }
         }
@@ -1009,4 +1023,44 @@ fn remove_registration(git: &Git, location: &RepositoryLocation, ctx: &Context, 
         let _ = std::fs::remove_dir(&worktrees);
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::index_tests::common::{self, Sandbox};
+
+    /// The folder lists its names with the accents in pieces, the index and the rules have them in one.
+    #[test]
+    fn a_tracked_and_an_ignored_file_count_under_the_name_git_reads() {
+        crate::network_stage::in_own_process(
+            "native_worktree_remove::tests::a_tracked_and_an_ignored_file_count_under_the_name_git_reads",
+            || {
+                let sandbox = Sandbox::new("remove_spelling");
+                let repo = sandbox.init("repo");
+                sandbox.write(&repo, ".gitignore", "cach\u{e9}.d/\nign\u{e9}.txt\n");
+                for name in
+                    ["file.e\u{301}", "in.e\u{301}/file.e\u{301}", "cache\u{301}.d/x", "in.e\u{301}/igne\u{301}.txt"]
+                {
+                    sandbox.write(&repo, name, "one\n");
+                }
+                let tracked =
+                    [".gitignore", "file.\u{e9}", "in.\u{e9}/file.\u{e9}"].map(|name| name.as_bytes().to_vec());
+                let git = common::native([]);
+                let opened = git.open(&repo).unwrap();
+                crate::same_names::AS_A_MAC.set(true);
+                let plan = plan_leftovers(&git, &opened, &repo, &tracked, false, true).unwrap();
+                let again = refuse_changed_leftovers(&git, &opened, &repo, &plan.ignored);
+                let as_listed = plan_leftovers(&git, &opened, &repo, &tracked, false, false).unwrap();
+                crate::same_names::AS_A_MAC.set(false);
+                assert_eq!(plan.untracked, Vec::<String>::new());
+                let mut ignored: Vec<_> = plan.ignored.iter().map(|ignored| ignored.path.to_str().unwrap()).collect();
+                ignored.sort_unstable();
+                assert_eq!(ignored, ["cache\u{301}.d", "in.e\u{301}/igne\u{301}.txt"], "as the folder lists them");
+                again.unwrap();
+                assert_eq!(as_listed.untracked.len(), 4, "without core.precomposeunicode: {:?}", as_listed.untracked);
+                assert!(as_listed.ignored.is_empty());
+            },
+        );
+    }
 }

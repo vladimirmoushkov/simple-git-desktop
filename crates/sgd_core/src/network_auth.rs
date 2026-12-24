@@ -677,6 +677,12 @@ impl Git {
         }
     }
 
+    /// How long a connection may take to be made.
+    pub(crate) fn network_connect_timeout(&self) -> std::time::Duration {
+        let set = *self.network().timeouts.lock().unwrap();
+        set.map_or(DEFAULT_CONNECT_TIMEOUT, |(connect, _)| std::time::Duration::from_millis(connect.into()))
+    }
+
     /// How long a server may say nothing.
     pub(crate) fn network_read_timeout(&self) -> std::time::Duration {
         let set = *self.network().timeouts.lock().unwrap();

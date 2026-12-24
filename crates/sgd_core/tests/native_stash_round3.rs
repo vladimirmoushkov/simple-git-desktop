@@ -30,6 +30,11 @@ fn fixture(dir: &Path) {
     git_ok(dir, &["config", "user.name", COMMITTER.0]);
     git_ok(dir, &["config", "user.email", COMMITTER.1]);
     git_ok(dir, &["config", "core.autocrlf", "false"]);
+    if cfg!(windows) {
+        // With SHA-256 names Git's own `stash apply --index` asks whether "<id>^2^..<id>^2" is a file, and with the folder
+        // before it that is longer than Windows takes: Git stops there ("Filename too long")
+        git_ok(dir, &["config", "core.longpaths", "true"]);
+    }
     write(dir, ".gitignore", "*.log\n");
     write(dir, "a.txt", "one\ntwo\nthree\n");
     write(dir, "b.txt", "bee\n");

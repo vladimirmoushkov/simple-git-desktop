@@ -317,6 +317,16 @@ pub(crate) fn push(
             ));
         }
     }
+    // To save such a file as a new one and then to remove it would remove the tracked file.
+    if let Some((new, known)) = crate::same_names::tracked_otherwise(&workdir, &untracked, &txn.index) {
+        return Err(unsupported_error(
+            OP,
+            format!(
+                "'{new}' is listed as a new file, and it is the tracked file '{known}': the two names differ only in how an \
+                 accent is written, which this disk takes for the same. Nothing was changed. A stash without the new files works"
+            ),
+        ));
+    }
     // Everything the stash holds is flushed once, before its reference names it. (The app asks nobody anything meanwhile.)
     let batch = native_write::flush::batch(&txn.repo);
     let index_tree = txn.write_tree().map_err(|e| native_write::fatal(&e))?;
@@ -436,8 +446,9 @@ pub(crate) fn push(
         let any_case = crate::ref_store::refs::disk_ignores_case(txn.repo.commondir());
         let paths = txn.index.iter().filter(|entry| entry.mode == GITLINK).map(|entry| entry.path);
         let submodules = SubmoduleFolders::new(paths, any_case);
+        let composes = txn.repo.config().is_ok_and(|config| crate::same_names::composes(&config));
         folders = IgnoreSetup::new(git, location)
-            .and_then(|rules| folders_not_ignored(&rules, &workdir, &submodules))
+            .and_then(|rules| folders_not_ignored(&rules, &workdir, &submodules, composes))
             .map_err(|decline| unsupported_error(OP, format!("{decline}; nothing was changed")))?;
     }
     step("stash:proved")?;
@@ -580,25 +591,33 @@ fn folders_not_ignored(
     rules: &IgnoreSetup,
     workdir: &Path,
     submodules: &SubmoduleFolders,
+    composes: bool,
 ) -> std::result::Result<Vec<String>, Decline> {
     let mut found: Vec<String> = Vec::new();
-    let mut waiting = vec![String::new()];
-    while let Some(relative) = waiting.pop() {
-        let Ok(entries) = std::fs::read_dir(workdir.join(&relative)) else { continue };
+    // (as the folder lists it, and as it counts for the rules)
+    let mut waiting = vec![(String::new(), String::new())];
+    while let Some((relative, counts)) = waiting.pop() {
+        let folder = workdir.join(&relative);
+        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             if relative.is_empty() && name == ".git" {
                 continue;
             }
-            let child = if relative.is_empty() { name.to_string() } else { format!("{relative}/{name}") };
+            let below = |folder: &str, name: &str| match folder.is_empty() {
+                true => name.to_string(),
+                false => format!("{folder}/{name}"),
+            };
+            let child = below(&relative, name);
+            let counted = below(&counts, &crate::same_names::listed(&folder, name, composes));
             let path = workdir.join(&child);
-            if !is_plain_folder(&path) || submodules.holds(&child) || path.join(".git").exists() {
+            if !is_plain_folder(&path) || submodules.holds(&counted) || path.join(".git").exists() {
                 continue;
             }
-            if !rules.excludes(&child, true)? {
+            if !rules.excludes(&counted, true)? {
                 found.push(child.clone());
-                waiting.push(child);
+                waiting.push((child, counted));
             }
         }
     }
@@ -631,6 +650,35 @@ fn git_dir_of(repo: &Repository) -> &Path {
 #[cfg(test)]
 mod tests {
     use super::SubmoduleFolders;
+
+    /// An ignored folder stays, empty or not, also where the disk lists its name with the accents in pieces and the rule has them
+    /// in one.
+    #[cfg(unix)]
+    #[test]
+    fn an_ignored_folder_with_an_accent_is_left_alone() {
+        crate::network_stage::in_own_process(
+            "native_stash_push::tests::an_ignored_folder_with_an_accent_is_left_alone",
+            || {
+                use super::folders_not_ignored;
+                use crate::index_tests::common::{self, Sandbox};
+                use crate::native_ignore::IgnoreSetup;
+                let sandbox = Sandbox::new("stash_spelling");
+                let repo = sandbox.init("repo");
+                sandbox.write(&repo, ".gitignore", "cach\u{e9}.d/\n");
+                for name in ["cache\u{301}.d", "in.e\u{301}/cache\u{301}.d", "sub.e\u{301}", "other.e\u{301}"] {
+                    std::fs::create_dir_all(repo.join(name)).unwrap();
+                }
+                let git = common::native([]);
+                let rules = IgnoreSetup::new(&git, &git.open(&repo).unwrap()).unwrap();
+                let submodules = SubmoduleFolders::new(["sub.\u{e9}".as_bytes().to_vec()].into_iter(), false);
+                crate::same_names::AS_A_MAC.set(true);
+                let mut found = folders_not_ignored(&rules, &repo, &submodules, true).unwrap();
+                crate::same_names::AS_A_MAC.set(false);
+                found.sort();
+                assert_eq!(found, ["in.e\u{301}", "other.e\u{301}"]);
+            },
+        );
+    }
 
     #[test]
     fn a_submodules_folder_is_known_in_other_capitals_only_where_the_disk_ignores_case() {

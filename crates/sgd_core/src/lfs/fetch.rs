@@ -177,6 +177,7 @@ impl Fetch<'_> {
         // (first the reason: whoever sees that it is over ends with "cancelled")
         self.queue().end.get_or_insert(error);
         self.is_over.store(true, Ordering::Relaxed);
+        self.client.stop();
         self.changed.notify_all();
     }
 
@@ -373,6 +374,8 @@ impl Fetch<'_> {
                 Err(Trouble::Cancelled) => return Err(Lost::Everything(crate::Cancelled.into())),
                 Err(Trouble::Lost) => return Err(Lost::Again("the connection was lost".to_string(), None)),
                 Err(Trouble::Silent) => return Err(Lost::Object("the server does not answer".to_string())),
+                // (what the person has to decide keeps its type, and a setting is the same for the next object)
+                Err(Trouble::Final(error)) if is_for_the_person(&error) => return Err(Lost::Everything(error)),
                 Err(Trouble::Final(error)) => return Err(Lost::Object(format!("{error:#}"))),
             };
             let continues = response.status == 206 && continues_at(&response, part.have(), pointer.size);
@@ -433,6 +436,12 @@ impl Fetch<'_> {
             *counted = part.have();
         }
     }
+}
+
+fn is_for_the_person(error: &anyhow::Error) -> bool {
+    crate::untrusted_certificate(error).is_some()
+        || crate::certificate_changed(error).is_some()
+        || crate::network_refused(error).is_some()
 }
 
 /// Whether a `206` goes on at byte `from` of an object of `size` bytes.

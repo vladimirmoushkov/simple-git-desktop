@@ -512,6 +512,20 @@ impl Disk {
             .is_some_and(|names| names.contains(name))
     }
 
+    /// Whether `folder` lists the file `name` under another spelling of its accents, as a disk of a Mac can that spells every
+    /// name its own way.
+    fn lists_otherwise(&mut self, folder: &Path, name: &str) -> bool {
+        use crate::same_names::{both_spellings, composed, same_file};
+        if name.is_ascii() || !both_spellings() {
+            return false;
+        }
+        let Some(Some(names)) = self.listings.get(folder) else { return false };
+        names
+            .iter()
+            .filter_map(|listed| listed.to_str())
+            .any(|listed| composed(listed) == composed(name) && same_file(&folder.join(listed), &folder.join(name)))
+    }
+
     /// Whether `path` (relative, `/`) exists spelled exactly so, every folder above it a real folder. No link is
     /// followed: a link, a junction or any other reparse point above the path says no.
     fn exact(&mut self, path: &str, want_file: bool) -> bool {
@@ -531,7 +545,9 @@ impl Disk {
             if part.is_empty() || matches!(*part, "." | "..") || path_rules::is_dot_git_anywhere(part) {
                 return Err("a name that Git never writes");
             }
-            if !self.lists(&current, std::ffi::OsStr::new(part)) {
+            if !self.lists(&current, std::ffi::OsStr::new(part))
+                && !(want == Want::File && self.lists_otherwise(&current, part))
+            {
                 return Err("not spelled as the index spells it");
             }
             current.push(part);
@@ -1004,6 +1020,30 @@ mod safety_tests {
         assert_eq!(std::fs::read(clone.join("a.txt")).unwrap(), b"changed meanwhile\n");
         assert!(notice.iter().any(|line| line.contains("left as the checkout wrote")), "{notice:?}");
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A disk that lists a file under its own spelling of the accents: the file is found by the name of the index.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_is_listed_in_another_spelling_is_found() {
+        let folder = std::env::temp_dir().join(format!("sgd-listed-{}", crate::revisions::unique_name()));
+        std::fs::create_dir_all(folder.join("in")).unwrap();
+        // (one file under both names)
+        std::fs::write(folder.join("in/file.e\u{301}"), "x").unwrap();
+        std::fs::hard_link(folder.join("in/file.e\u{301}"), folder.join("in/file.\u{e9}")).unwrap();
+        std::fs::write(folder.join("in/two.e\u{301}"), "x").unwrap();
+        std::fs::write(folder.join("in/two.\u{e9}"), "x").unwrap();
+        let mut disk = Disk::new(&folder);
+        disk.lists(&folder.join("in"), std::ffi::OsStr::new(""));
+        let names = disk.listings.get_mut(&folder.join("in")).unwrap().as_mut().unwrap();
+        names.retain(|name| !name.to_str().unwrap().contains('\u{e9}'));
+        assert!(disk.plain_file("in/file.\u{e9}").is_err());
+        crate::same_names::AS_A_MAC.set(true);
+        assert!(disk.plain_file("in/file.\u{e9}").is_ok());
+        assert!(disk.plain_file("in/two.\u{e9}").is_err(), "another file");
+        assert!(!disk.exact("in/file.\u{e9}", false), "what is said of names that clash asks for the listed one");
+        crate::same_names::AS_A_MAC.set(false);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

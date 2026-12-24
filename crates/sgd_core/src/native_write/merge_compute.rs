@@ -2870,7 +2870,6 @@ fn compute_reading(
 mod tests {
     use super::*;
 
-    /// The orders multiply over the dates; above the limit none is tried.
     /// Text is what has no NUL in its first 8,000 bytes, as for Git's `similarity index`: only there a CR before LF does not count.
     /// (`native_rename_scores.rs` holds these rules against Git.)
     #[test]
@@ -2884,13 +2883,13 @@ mod tests {
         };
         // (the lines are 16 to 18 bytes without their CR, and these scores are over the larger size)
         let score = |at: usize| git_score(&with_nul(&dos, at), &with_nul(&unix, at));
-        println!("{} {} {}", git_score(&dos, &unix), score(10), score(9_000));
         assert!(git_score(&dos, &unix) > 90 && score(10) < 5 && score(9_000) > 90);
         assert_eq!((git_score(b"", b""), git_score(b"", b"a\n"), git_score(b"a\n", b"a\n")), (0, 0, 100));
         // a file and a piece of it, less than half as large: some callers ask for 35 %
         assert!((38..=40).contains(&git_score(&unix, &unix[..unix.len() * 2 / 5])));
     }
 
+    /// The orders multiply over the dates; above the limit none is tried.
     #[test]
     fn merge_bases_of_one_date_are_tried_in_a_limited_number_of_orders() {
         let count = |ties: &[usize]| {

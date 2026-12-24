@@ -11,9 +11,13 @@
 //! side. With a commit-graph that is certain: a parent's generation is below its child's. Without one only dates can tell.
 //! A date that is out of order shows beside its neighbours, so a counted commit is taken to be as old as its youngest parent and
 //! as the oldest of its descendants on the way to it, a common one as young as its youngest parent, one without a date as young
-//! as its child; and some more commits are looked at beyond that point (`BEYOND`), counted anew whenever the count changes there,
-//! since that shows that the dates are wrong. What this cannot see is a line of common commits longer than that, all dated before
-//! the first commit they lead to.
+//! as its child; and some more commits are looked at beyond that point: first the most recent ones (`BEYOND`), then the ways down from
+//! every commit still in the line, all in turn (`IN_TURN`). It all starts anew when the dates turn out wrong there: when the count
+//! changes, or when the walk comes to a commit as young as a counted one.
+//!
+//! What this cannot see: a counted commit that common ones lead to, when every way to it is dated before all counted commits and
+//! too long. A way is too long when the most recent `BEYOND` commits and the share it has of `IN_TURN` do not reach its end: 500
+//! commits for a line by itself, less beside others. The commit is then counted although it is common.
 //!
 //! **A commit that cannot be read** ends no walk by itself. It is an error when the answer depends on it: when it counts, or when
 //! one that was counted could be behind it.
@@ -30,14 +34,16 @@ use crate::process::git_error;
 use anyhow::Result;
 use git2::{ObjectType, Odb, Oid, Repository};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
 /// Commits that were read one by one before the packs are opened.
 const MANY: usize = 1_500;
 /// Commits read one by one that leave megabytes of cache in the repository's handle.
 const HEAVY: usize = 20_000;
-/// Common commits that are looked at after the dates say that the walk is over.
+/// Common commits that are looked at after the dates say that the walk is over, the most recent first.
 const BEYOND: usize = 400;
+/// And after those, on the ways down from all commits in the line, in turn: a way with old dates would never be the most recent.
+const IN_TURN: usize = 100;
 /// A date below this (the first days of 1970) is no date.
 const FIRST_DATE: u64 = 1_000_000;
 /// The generation of a commit that no commit-graph knows: its descendants are not in the graph either.
@@ -618,10 +624,41 @@ impl<'r> Ancestry<'r> {
             // a commit leads only to lower generations, and one the graph knows only to others it knows
             return generation <= lowest_generation;
         }
-        if key < oldest {
-            *beyond += 1;
-        }
+        // (a common commit as young as a counted one, after older ones: it may well lead there, whatever the dates said before)
+        *beyond = if key < oldest { *beyond + 1 } else { 0 };
         *beyond > BEYOND
+    }
+
+    /// Follows the ways down from the common commits in the line, one step on each in turn, the oldest first. When one leads to a
+    /// counted commit, or to one as young as `oldest`: the commits seen, all common. Else none.
+    fn look_in_turn(
+        &mut self,
+        open: &BinaryHeap<Place>,
+        oldest: u64,
+        counted: &impl Fn(u8) -> bool,
+    ) -> Result<Vec<u32>> {
+        let mut line: Vec<Place> = open.iter().copied().collect();
+        line.sort_unstable_by_key(|(_, key, number)| (*key, *number));
+        let mut ways: VecDeque<u32> = line.into_iter().map(|(_, _, number)| number).collect();
+        let mut seen: HashSet<u32> = ways.iter().copied().collect();
+        let mut parents = Vec::new();
+        for _ in 0..IN_TURN {
+            let Some(number) = ways.pop_front() else { break };
+            self.step()?;
+            self.parents(number, &mut parents);
+            for parent in &parents {
+                let state = self.known.state[*parent as usize];
+                if state & COMMON == COMMON || !seen.insert(*parent) {
+                    // (what is common already has been passed, or waits in the line)
+                    continue;
+                }
+                if counted(state) || self.known.date[*parent as usize] >= oldest {
+                    return Ok(seen.into_iter().collect());
+                }
+                ways.push_back(*parent);
+            }
+        }
+        Ok(Vec::new())
     }
 
     /// How old and how young a commit may be taken to be, from its own date and its parents'. With a generation nobody asks.
@@ -672,7 +709,16 @@ impl<'r> Ancestry<'r> {
                 lowest = self.lowest(&mut passed, &counted);
                 let Some(lowest) = lowest else { break };
                 if self.is_over(generation, date, lowest, &mut beyond) {
-                    break;
+                    let found =
+                        if generation == NEW { self.look_in_turn(&open, lowest.1, &counted)? } else { Vec::new() };
+                    if found.is_empty() {
+                        break;
+                    }
+                    beyond = 0;
+                    for number in found {
+                        self.hand_on(number, COMMON, (u64::MAX, 0), &mut counts, &mut waiting, &counted, &mut open);
+                    }
+                    continue;
                 }
             }
             let Some((_, key, number)) = open.pop() else { break };
@@ -865,8 +911,9 @@ mod tests_of_the_counts {
         seen
     }
 
-    /// Many pairs in small histories, one date in ten wrong: the numbers are those the parents give, and `compare` counts its
-    /// marks again at its end (`recount`).
+    /// Many pairs in histories with one date in ten wrong, some with one parent named twice, one with a commit-graph, one so long
+    /// that the dates end most walks: the numbers are those the parents give, and `compare` counts its marks again at its end
+    /// (`recount`).
     #[test]
     fn the_counts_are_those_of_the_marks() {
         let mut seed = 88_172_645_463_325_252u64;
@@ -876,27 +923,40 @@ mod tests_of_the_counts {
             seed ^= seed << 17;
             (seed % end as u64) as usize
         };
-        for history in 0..12 {
+        let (mut twice, mut ended_early) = (0, 0);
+        for history in 0..14 {
+            let (graph, long) = (history == 12, history == 13);
+            let length = if long { 4_000 } else { 150 };
             let mut commits: Vec<(u64, Vec<usize>)> = Vec::new();
-            for number in 0..150usize {
+            for number in 0..length {
                 let mut parents = Vec::new();
                 for _ in 0..if number == 0 { 0 } else { 1 + below(5) / 3 } {
                     let parent = number - 1 - below(number.min(12));
-                    if !parents.contains(&parent) {
-                        parents.push(parent);
-                    }
+                    twice += usize::from(parents.contains(&parent));
+                    parents.push(parent);
                 }
                 let wrong = if below(10) == 0 { below(20_000) as u64 } else { 10_000 };
                 commits.push((1_000_000_000 + number as u64 * 60 + wrong, parents));
             }
             let (folder, repo, ids) = repository(&format!("marks{history}"), &commits);
+            if graph {
+                for (number, id) in ids.iter().enumerate() {
+                    repo.reference(&format!("refs/heads/b{number}"), *id, false, "").unwrap();
+                }
+                crate::index_tests::common::run(&folder, &["commit-graph", "write", "--reachable"]);
+            }
             let cancel = Cancel::new();
             let mut walk = Ancestry::open(&repo, &cancel).unwrap();
-            for _ in 0..80 {
-                let (one, two) = (below(150), below(150));
+            assert_eq!(matches!(walk.places, Places::Graph(_)), graph);
+            for _ in 0..if long { 40 } else { 80 } {
+                // (in the long one two of the newest, so that most of it is common)
+                let mut pick = || if long { length - 1 - below(200) } else { below(length) };
+                let (one, two) = (pick(), pick());
                 let (left, right) = (reached(&commits, one), reached(&commits, two));
                 let truth = (left.difference(&right).count(), right.difference(&left).count());
+                let steps = walk.steps;
                 assert_eq!(walk.apart(ids[one], ids[two]).unwrap(), truth, "history {history}: {one}...{two}");
+                ended_early += usize::from(long && walk.steps - steps < length / 2);
                 assert_eq!(
                     walk.range(ids[one], &[ids[two]], 3).unwrap().total,
                     truth.0,
@@ -908,6 +968,7 @@ mod tests_of_the_counts {
             drop(repo);
             let _ = std::fs::remove_dir_all(folder);
         }
+        assert!(twice > 20 && ended_early > 20, "{twice} parents named twice, {ended_early} walks ended by dates");
     }
 }
 

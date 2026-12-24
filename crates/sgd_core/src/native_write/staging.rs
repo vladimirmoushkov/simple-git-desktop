@@ -859,7 +859,8 @@ fn plan_folder(
             plan.passed_over.push(format!("{link} (its name is not text)"));
         }
     }
-    let closed: HashSet<&str> = new.closed.iter().map(|(folder, _)| folder.as_str()).collect();
+    let both_spellings = crate::same_names::both_spellings();
+    let closed = Closed::new(new.closed.iter().map(|(folder, _)| folder.as_str()), both_spellings);
     plan.passed_over.extend(new.closed.iter().map(|(folder, reason)| format!("{folder}/ ({reason})")));
     let asked: Vec<&str> = inside.iter().map(String::as_str).collect();
     let answers = ignored_by_git(rules.git, rules.location, STAGE, &asked)?;
@@ -871,7 +872,7 @@ fn plan_folder(
             cancel.check()?;
         }
         // (nobody can say what a closed folder holds: its files are not deleted)
-        if !closed.is_empty() && found.match_indices('/').any(|(at, _)| closed.contains(&found[..at])) {
+        if closed.holds(found) {
             continue;
         }
         let gone = status.contains(Status::WT_DELETED);
@@ -882,12 +883,11 @@ fn plan_folder(
             if is_skip_worktree(&txn.index, found) {
                 continue;
             }
-            // (libgit2 calls a pipe in the place of a file deleted)
-            let there = std::fs::symlink_metadata(workdir.join(found));
-            if there.is_ok_and(|meta| crate::native_ignore::is_special(&meta.file_type())) {
-                plan.special.push(found.to_string());
-            } else {
-                plan.deletes.push(found.to_string());
+            match what_is_left(workdir, found, both_spellings) {
+                Left::Nothing => plan.deletes.push(found.to_string()),
+                Left::Special => plan.special.push(found.to_string()),
+                Left::File => adds.push(found.to_string()),
+                Left::Submodule => plan.embedded.push(found.to_string()),
             }
         } else if touched {
             adds.push(found.to_string());
@@ -896,6 +896,57 @@ fn plan_folder(
     adds.sort();
     plan.adds.extend(adds);
     Ok(())
+}
+
+/// The folders that may not be opened. Each is named as it is listed, which on macOS can be another spelling of its accents than
+/// the index has.
+struct Closed {
+    folders: HashSet<String>,
+    both_spellings: bool,
+}
+
+impl Closed {
+    fn new<'a>(folders: impl Iterator<Item = &'a str>, both_spellings: bool) -> Closed {
+        Closed { folders: folders.map(|folder| spelled(folder, both_spellings).into_owned()).collect(), both_spellings }
+    }
+
+    /// Whether the file `path` is in one of them.
+    fn holds(&self, path: &str) -> bool {
+        if self.folders.is_empty() {
+            return false;
+        }
+        let path = spelled(path, self.both_spellings);
+        path.match_indices('/').any(|(at, _)| self.folders.contains(&path[..at]))
+    }
+}
+
+fn spelled(path: &str, both_spellings: bool) -> std::borrow::Cow<'_, str> {
+    if both_spellings { crate::same_names::composed(path) } else { path.into() }
+}
+
+/// What stands at a path that libgit2 calls deleted.
+#[derive(Debug, PartialEq)]
+enum Left {
+    /// Nothing, or a folder with files of its own.
+    Nothing,
+    /// A pipe, a socket or a device in the place of the file.
+    Special,
+    /// The file: the disk has it under another spelling of its accents, and libgit2 looks for the name in the folder's list.
+    File,
+    /// The same with a submodule.
+    Submodule,
+}
+
+fn what_is_left(workdir: &Path, path: &str, both_spellings: bool) -> Left {
+    match std::fs::symlink_metadata(workdir.join(path)) {
+        Ok(there) if crate::native_ignore::is_special(&there.file_type()) => Left::Special,
+        Ok(there) if both_spellings && !path.is_ascii() => match there.is_dir() {
+            false => Left::File,
+            true if is_embedded_repository(workdir, path) => Left::Submodule,
+            true => Left::Nothing,
+        },
+        _ => Left::Nothing,
+    }
 }
 
 /// The files below the junction `folder`, in order, as paths from the top of `workdir`: what Git for Windows lists when it
@@ -1944,4 +1995,36 @@ pub fn apply_lines(
         txn.index.add(&zero_entry(&path, mode, id)).map_err(|e| super::fatal(&e))?;
     }
     finish(txn, git, LINES, &mut hooks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_folder_is_known_in_the_spelling_of_the_index() {
+        let listed = ["in/clos\u{e9}"];
+        let closed = Closed::new(listed.into_iter(), true);
+        assert!(closed.holds("in/close\u{301}/a") && closed.holds("in/clos\u{e9}/deeper/a"));
+        assert!(!closed.holds("in/clos\u{e9}") && !closed.holds("in/close/a"));
+        assert!(!Closed::new(listed.into_iter(), false).holds("in/close\u{301}/a"));
+    }
+
+    #[test]
+    fn a_file_in_another_spelling_is_not_staged_as_deleted() {
+        let folder = std::env::temp_dir().join(format!("sgd-left-{}", crate::revisions::unique_name()));
+        std::fs::create_dir_all(folder.join("folder\u{e9}")).unwrap();
+        git2::Repository::init(folder.join("inner\u{e9}")).unwrap();
+        for name in ["file\u{e9}", "file"] {
+            std::fs::write(folder.join(name), "x").unwrap();
+        }
+        let left = |path: &str| what_is_left(&folder, path, true);
+        assert_eq!(left("file\u{e9}"), Left::File);
+        assert_eq!(left("inner\u{e9}"), Left::Submodule);
+        for path in ["folder\u{e9}", "none\u{e9}", "none/\u{e9}", "file", "none"] {
+            assert_eq!(left(path), Left::Nothing, "{path}");
+        }
+        assert_eq!(what_is_left(&folder, "file\u{e9}", false), Left::Nothing);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }

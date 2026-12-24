@@ -9,7 +9,7 @@ use crate::cancel::{Cancel, Cancelled, StopWhen};
 use crate::model::*;
 use crate::native_diff_drivers::{ContentRule, DiffDrivers};
 use crate::native_renames::{Candidate, Files, pair_renames};
-use crate::native_rows::Row;
+use crate::native_rows::{Found, Row};
 use crate::native_write::remote_rules::{Unclear, Upstreams};
 use crate::object_id::{Format, IdSet};
 use crate::parse::{InProgress, in_progress};
@@ -750,7 +750,7 @@ pub(crate) fn unreadable_include(config: &git2::Config) -> Option<Decline> {
     setup_setting_through_include(config)
 }
 
-fn config_bool(config: &git2::Config, key: &str) -> Option<bool> {
+pub(crate) fn config_bool(config: &git2::Config, key: &str) -> Option<bool> {
     config.get_bool(key).ok()
 }
 
@@ -1084,7 +1084,7 @@ struct StatusRead {
 /// What a scan learns besides the rows, for the kept status.
 #[derive(Default)]
 struct ScanFacts {
-    /// The walk read through a link that stands where a tracked folder was.
+    /// The walk read through a link that stands where a tracked folder was, or the disk has a file under another spelling.
     through_links: bool,
     /// Staged additions and deletions: a rename pairs them across the checkout, so they are always read again.
     always: Vec<String>,
@@ -1234,9 +1234,14 @@ fn read_status_from(
                 && !incremental::too_many(paths.len(), kept.entries)
                 && !kept.scanned_unread.iter().any(|unread| unread.reason == NOT_TEXT) =>
         {
-            let area = incremental::Scope::new(paths.iter().map(String::as_str), fold)
-                .with(&kept.always)
-                .with_exact(&kept.always, &kept.staged);
+            // (a report has the spelling of the disk)
+            let composes = crate::same_names::composes(&config);
+            let whole = paths.iter().filter(|path| composes && !path.is_ascii());
+            let whole: Vec<_> = whole.map(|path| crate::same_names::composed(path)).collect();
+            let area =
+                incremental::Scope::new(paths.iter().map(String::as_str).chain(whole.iter().map(|path| &**path)), fold)
+                    .with(&kept.always)
+                    .with_exact(&kept.always, &kept.staged);
             (!area.is_everything()).then_some((area, kept))
         }
         _ => None,
@@ -1254,6 +1259,10 @@ fn read_status_from(
             Some(vec![workspace_change(&path, git2::Status::WT_MODIFIED).or_decline("a change is not described")?])
         }
         (Some(Looked::Paths { ask, stale }), _) => {
+            let mut walked = crate::native_ignore::Walked { stale, ..Default::default() };
+            if let Some(index) = index.as_deref() {
+                in_other_spellings(directory, index, &config, &ask, &mut walked);
+            }
             let scope = incremental::Scope::new([], fold).with(&ask).with_exact(&ask, &[]);
             collect_changes(
                 repo,
@@ -1267,7 +1276,7 @@ fn read_status_from(
                 &rules,
                 &ignore,
                 Some(&scope),
-                Some(crate::native_ignore::Walked { stale, ..Default::default() }),
+                Some(walked),
                 &mut facts,
             )?
         }
@@ -1624,12 +1633,19 @@ fn walk_for_all(
     walked.known.staged = staged.unwrap_or_default();
     let mut ask: std::collections::BTreeSet<String> = std::mem::take(&mut walked.ask).into_iter().collect();
     ask.extend(walked.known.to_ask().cloned());
-    let composes = config_bool(config, "core.precomposeunicode").unwrap_or(false);
-    let mut folders = crate::native_rows::Folders::new(directory, fold, composes);
+    let mut folders = crate::native_rows::Folders::new(directory, fold, crate::same_names::composes(config));
     for entry in tracked.not_met() {
-        if entry.stage == 0 && entry.is_regular_file() && !entry.intent_to_add && folders.lack(&entry.path) {
-            walked.known.gone.push(entry.path.clone());
-            continue;
+        if entry.stage == 0 && !entry.intent_to_add {
+            match folders.at(&entry.path) {
+                Found::Nothing if entry.is_regular_file() => {
+                    walked.known.gone.push(entry.path.clone());
+                    continue;
+                }
+                Found::OtherSpelling(there) if tracked.meet_by_name(index, entry, directory, &there, &mut walked) => {
+                    continue;
+                }
+                _ => {}
+            }
         }
         if entry.stage == 0 && entry.mode != 0o160000 {
             walked.gone.push(entry.path.clone());
@@ -1644,6 +1660,40 @@ fn walk_for_all(
     let ask: Vec<String> = ask.into_iter().collect();
     let scope = answers.then(|| crate::native_incremental::Scope::new([], fold).with(&ask).with_exact(&ask, &[]));
     Ok((scope, walked))
+}
+
+/// Of the paths libgit2 is to be asked about, compares those that the disk has under another spelling of their letters only.
+fn in_other_spellings(
+    directory: &Path,
+    index: &IndexFile,
+    config: &git2::Config,
+    ask: &[String],
+    walked: &mut crate::native_ignore::Walked,
+) {
+    if !crate::same_names::both_spellings() || ask.iter().all(|path| path.is_ascii()) {
+        return;
+    }
+    let fold = config_bool(config, "core.ignorecase").unwrap_or(false);
+    let tracked =
+        crate::native_ignore::Tracked::new(None, fold).with_stat(stat_rules(config, Some(index))).with_every_file(
+            config_bool(config, "core.filemode") != Some(false),
+            config_bool(config, "core.symlinks") != Some(false),
+        );
+    let mut folders = crate::native_rows::Folders::new(directory, fold, crate::same_names::composes(config));
+    for path in ask.iter().filter(|path| !path.is_ascii()) {
+        if let Some(entry) = index.find(path).filter(|entry| !entry.assume_valid && !entry.skip_worktree)
+            && let Found::OtherSpelling(there) = folders.at(path)
+        {
+            tracked.meet_by_name(index, entry, directory, &there, walked);
+        }
+    }
+}
+
+/// Whether libgit2 calls a file deleted that the disk finds under another spelling of its letters.
+fn in_other_spelling(directory: &Path, row: &git2::StatusEntry<'_>) -> bool {
+    row.status().contains(git2::Status::WT_DELETED)
+        && std::str::from_utf8(row.path_bytes())
+            .is_ok_and(|path| !path.is_ascii() && std::fs::symlink_metadata(directory.join(path)).is_ok())
 }
 
 /// The records of `git status --porcelain=v2` for the checkout, from libgit2's status and the index.
@@ -1746,6 +1796,14 @@ fn collect_changes(
         // a link the whole walk reads through: only a full scan answers
         return Ok(None);
     }
+    // (what is reported about the other spelling does not name the path of the index)
+    facts.through_links |= !walked.known.there.is_empty();
+    if journal.is_some()
+        && crate::same_names::both_spellings()
+        && statuses.iter().flat_map(|statuses| statuses.iter()).any(|row| in_other_spelling(directory, &row))
+    {
+        return Ok(None);
+    }
     checkpoint(rules.stop)?;
     if area.is_some() && !walked.gone.is_empty() {
         // Our walk did not find these files, and libgit2 has to say the same. (One can be back by now, or be there under
@@ -1795,6 +1853,7 @@ fn collect_changes(
     let by_libgit2 = statuses.iter().flat_map(|statuses| statuses.iter());
     answered.extend(by_libgit2.map(|entry| walked.known.corrected(Row::of(&entry))));
     answered.extend(walked.known.not_answered(&answered));
+    answered.retain(|row| !row.state.is_empty());
     if let Some(index) = index {
         answered.extend(crate::native_rows::additions_left_out(index, repo, head_tree.as_ref(), &answered, journal)?);
     }
@@ -2053,6 +2112,9 @@ fn collect_changes(
                 gone[row] = true;
                 continue;
             }
+        }
+        if walked.known.there.contains(&path) {
+            changes[row].worktree_code = '.'; // (nothing is known of it yet)
         }
         let mut change = std::mem::replace(&mut changes[row], plain_change(&path));
         let old_path = change.old_path.take();

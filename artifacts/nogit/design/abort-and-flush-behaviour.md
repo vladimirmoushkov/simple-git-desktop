@@ -91,6 +91,11 @@ Every use warns that it is deprecated.
 - With `core.fsync`, in either order, both count: `index` and `true` give default, index, loose; `none` and `true` give loose only;
   `loose-object` and `false` still flush loose objects.
 
+**Git for Windows** has this setting on when it is not set ("now sets `core.fsyncObjectFiles = true` by default", its release notes for
+2.14.2). So it flushes loose objects with every value of `core.fsync`, `none` too: seen with 2.56.1.windows.2 in 178 values, whose
+other parts are those of the tables above. What it does with `false` is not known; `the_older_setting_is_added_to_core_fsync` prints
+that on Windows. Until then the engine takes `false` for "what `core.fsync` says", and with nothing else set it flushes each object.
+
 ### 1.6 The order that can be seen (core.fsync=all)
 
 | | `fsync` | `batch` |

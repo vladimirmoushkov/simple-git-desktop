@@ -1,4 +1,4 @@
-//! A filter named only in the selected Git's system attributes file (`<install>\etc\gitattributes` of a Git for
+//! A filter other than Git LFS (which this engine does itself) named only in the selected Git's system attributes file (`<install>\etc\gitattributes` of a Git for
 //! Windows install) refuses staging and a switch, as a filter in the repository does. A fake install under a
 //! temporary folder stands for the machine's. One test per binary: libgit2's search paths are process-wide and are
 //! fixed by the first engine that sets them.
@@ -37,7 +37,7 @@ fn a_filter_in_the_system_attributes_file_refuses_staging_and_switching() {
     std::fs::create_dir_all(&home).unwrap();
     let install = local.join("Programs").join("Git");
     sandbox.write(&install.join("etc"), "gitconfig", "");
-    sandbox.write(&install.join("etc"), "gitattributes", "*.big filter=lfs\n");
+    sandbox.write(&install.join("etc"), "gitattributes", "*.big filter=own\n");
     sandbox.write(&install.join("bin"), "sh.exe", "");
     let global = sandbox.write(&home, "global.gitconfig", "");
     let variables = [

@@ -206,7 +206,10 @@ fn packed_refs_that_are_not_in_order_are_not_rewritten() {
         // once the line is gone, everything goes on
         let good: Vec<&str> = text.lines().filter(|have| **have != *added.trim_end()).collect();
         std::fs::write(packed(&ours), good.join("\n") + "\n").unwrap();
-        run(&ours, &["config", "core.ignorecase", "false"]);
+        // (where the files don't tell `later` from `LATER`, the setting has to say so: Git can't keep both there, either)
+        if !cfg!(any(windows, target_os = "macos")) {
+            run(&ours, &["config", "core.ignorecase", "false"]);
+        }
         git.status(&location).unwrap();
         assert_eq!(git.write_blocked(&location, WriteKind::Fetch), None, "{name}");
         git.fetch(&location, &never, None).unwrap();

@@ -290,7 +290,10 @@ def serve_git(connection, stream):
         command = [ARGS.git, service, "--stateless-rpc"]
         if method == "GET":
             head = f"# service=git-{service}\n".encode()
-            body = subprocess.run(command + ["--advertise-refs", repository], capture_output=True, check=True).stdout
+            log(f"{method} {path} {service}: Git starts")
+            # (not this server's own input: `watch_parent` reads it, and on Windows a program that gets it then hangs at its start)
+            body = subprocess.run(command + ["--advertise-refs", repository], stdin=subprocess.DEVNULL, capture_output=True, check=True).stdout
+            log(f"Git has ended: {len(body)} bytes")
             body = b"%04x" % (len(head) + 4) + head + b"0000" + body
             kind = f"application/x-git-{service}-advertisement"
         elif service == "receive-pack" and headers.get("content-length") == "4":
@@ -300,13 +303,16 @@ def serve_git(connection, stream):
                                b"Content-Length: 0\r\n\r\n")
             continue
         elif service == "receive-pack":
+            log("the first bytes of the push are awaited")
             stream.read(1024)
             stall_here("in the pack that is sent")
         else:
             sent = read_body(stream, headers)
             if headers.get("content-encoding") == "gzip":
                 sent = gzip.decompress(sent)
+            log(f"{method} {service}, {len(sent)} bytes: Git starts")
             body = subprocess.run(command + [repository], input=sent, capture_output=True, check=True).stdout
+            log(f"Git has ended: {len(body)} bytes")
             kind = f"application/x-git-{service}-result"
         connection.sendall(
             f"HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {len(body)}\r\n\r\n".encode()
@@ -343,6 +349,7 @@ def stall(listener):
         context.load_cert_chain(ARGS.cert[0], ARGS.key[0])
     while True:
         connection, _ = listener.accept()
+        log("a connection")
         threading.Thread(target=stall_one, args=(connection, context), daemon=True).start()
 
 

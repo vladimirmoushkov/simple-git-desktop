@@ -90,10 +90,11 @@ pub fn in_sparse_checkout(location: &RepositoryLocation, paths: &[&str]) -> Resu
     Ok(paths.iter().map(|path| rules.contains(path.as_bytes())).collect())
 }
 
-/// The parts of a repository that a value of `core.fsync` has flushed, for the comparison with Git.
+/// The parts of a repository that a value of `core.fsync` has flushed, for the comparison with Git. `older`:
+/// `core.fsyncObjectFiles`, when it is set.
 #[doc(hidden)]
-pub fn flushed_with(value: &str) -> Vec<&'static str> {
-    core_fsync::Wishes::of(value).names()
+pub fn flushed_with(value: &str, older: Option<bool>) -> Vec<&'static str> {
+    core_fsync::Wishes::of(value, older.unwrap_or(core_fsync::LOOSE_OBJECTS_UNASKED)).names()
 }
 
 /// The words of a command line that no shell reads, for the comparison with Git; or why there are none, as Git says it.

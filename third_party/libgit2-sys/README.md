@@ -10949,7 +10949,7 @@ Test: `cargo test -p sgd_core --test native_push_connection` (with `SIMPLE_GIT_D
   * request must have specified either a content_length or the chunked flag.
 ```
 
-### 31. pack-objects.c and pack-objects.h, pack.c and pack.h, odb.c and odb.h, odb_pack.c (what a pack has already goes out as it is)
+### 31. pack-objects.c and pack-objects.h, pack.c and pack.h, odb.c and odb.h, odb_pack.c, transports/local.c (what a pack has already goes out as it is)
 
 libgit2 unpacked and compressed every object anew for a push, and looked for deltas between all of them, also where the
 repository's own pack had each one ready. Git takes the entries over. Now this does, too: for a push, and for a fetch or clone
@@ -10971,25 +10971,46 @@ from a folder, which make their pack with the same code.
 - **Chains.** A copied chain can be longer than `pack.depth`, as with Git. `write_one` no longer calls itself, so its length does
   not matter. Two packs can have two objects each as a delta on the other; one of such a circle is not copied (`break_circles`).
 
+- **Few writes.** The parts of a pack, often a few bytes long, are collected up to 64 KB, or for a tenth of a second, before
+  `git_packbuilder_foreach` hands them on (`write_joined`); a larger part goes on as it is. Each call could be a packet, and in a
+  folder it made the receiving side map its pack anew.
 - **An object that cannot be read.** Also where an object is compressed anew or compared for a delta, any good copy does
   (`read_for_pack`). When there is none, the error says whether the object is missing or damaged, and names it. A failure in the
   search for deltas ends it with that error; before, the rest of the search was left out without a word.
+
+- **Threads.** Upstream compressed every object on the thread that writes, and its search for deltas called the application's
+  progress from its threads and did not notice a cancel there. Now the search is cut into pieces (`cut_into_pieces`), the same ones
+  for any number of threads, so the pack is the same, too. While the pack is written, threads make the entries that come next
+  (`make_entries`), up to 32 MB at once; a larger object is compressed in parts as before. The thread that began writes, tells the
+  progress, and looks for a cancel at least every 50 ms of the others' work. A thread is started for each MiB there is to do,
+  never more than there are processors; when none can be started, the thread that began does the work. An error of a thread is
+  handed over with its text.
+- **Settings.** `pack.threads` (0, or not set: one for each processor), `pack.compression` (or `core.compression`) and
+  `pack.depth` (at most 4,095), as Git documents them; what Git refuses is refused, and the message names the setting. A depth or
+  window below 0 is 0, and a `pack.deltaCacheLimit` below 0 or over 1,048,575 is that. `pack.windowMemory` was read before: when
+  it is not set, each thread holds at most 128 MB to compare objects, where Git has no limit; 0 is no limit in both.
 
 A pack can become larger this way, because it is as good as the one it is taken from. A sample of 25,028 objects goes out as
 135.7 MB from Git's own push; Git makes 94.3 MB of it when it may not take deltas over (16.7 s of processor time instead of 0.6).
 This library made 100.7 MB of it before and sends 135.7 MB now.
 
-A push to an empty folder (medians of 5 rounds in turns, server under load; Git's times include its start, 0.02 s):
+A push to an empty folder (medians of 5 rounds in turns on 8 processors, server under load; Git's times include the start of its
+programs, `git --version` alone took 0.005 s):
 
-| objects | Git 2.56.1 | before | now |
-|---|---|---|---|
-| 100, packed | 0.025 s | 0.053 s | 0.007 s |
-| 25,028 (10 MB), packed | 0.47 s | 3.88 s | 0.99 s |
-| 25,028 (133 MB), packed | 4.6 s | 40.5 s | 7.9 s |
-| the same, loose (nothing to copy) | 27.5 s | 40.8 s | 41.0 s |
+| objects | Git 2.56.1 | before this patch | one thread | now |
+|---|---|---|---|---|
+| 100, packed | 0.064 s | 0.053 s | 0.007 s | 0.007 s |
+| 100, loose | 0.118 s | | 0.065 s | 0.067 s |
+| 25,028 (10 MB), packed | 0.55 s | 3.88 s | 0.65 s | 0.65 s |
+| the same, loose | 4.39 s | | 5.36 s | 4.72 s |
+| 25,028 (133 MB), packed | 5.07 s | 40.5 s | 7.49 s | 7.55 s |
+| the same, loose (nothing to copy) | 27.5 s | 40.8 s | 39.1 s | 17.9 s |
 
-What is left with a pack is the work of the receiving side, which unpacks and hashes every object. The memory of its own that
-the program needs is the same as before (43 MB for the 133 MB); the packs are read through mapped windows.
+The column "before this patch" was measured on another day. What is left with a pack is the work of the receiving side, which
+unpacks and hashes every object. With threads the 133 MB need 59 MB of memory of their own instead of 35; copying needs as much as
+before, because the packs are read through mapped windows. A cancel was answered within 65 ms while those 133 MB were
+searched and written. In a push to a folder it was not looked for while the deltas were resolved after the last object, 3.4 s in
+one case; now it is (`transfer_to_push_transfer` in transports/local.c).
 
 Test: `cargo test -p sgd_core --test native_pack_reuse`.
 
@@ -11189,17 +11210,146 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  #include "buf.h"
  #include "zstream.h"
  #include "delta.h"
-@@ -65,6 +67,9 @@
+@@ -65,6 +67,20 @@
  /* Size of the buffer to feed to zlib */
  #define COMPRESS_BUFLEN (1024 * 1024)
  
++#define DEPTH_MOST 4095 /* as in Git */
++
++/*
++ * Simple Git Desktop: what a thread holds to compare objects, when
++ * pack.windowMemory doesn't say (0 there: no limit).
++ */
++#define WINDOW_MEMORY (128 * 1024 * 1024)
++
++/* Simple Git Desktop: what pack.deltaCacheLimit can be at most; Git takes this, too, for one that is larger or below 0 */
++#define DELTA_CACHE_LIMIT_MOST 1048575
++
 +/* Simple Git Desktop: how much of a copied entry goes out between two looks for a cancel */
 +#define COPY_BUFLEN (64 * 1024)
 +
  GIT_HASHMAP_OID_FUNCTIONS(git_packbuilder_pobjectmap, GIT_HASHMAP_INLINE, git_pobject *);
  GIT_HASHMAP_OID_FUNCTIONS(git_packbuilder_walk_objectmap, GIT_HASHMAP_INLINE, struct walk_object *);
  
-@@ -129,6 +134,11 @@
+@@ -88,6 +104,78 @@
+ 	return hash;
+ }
+ 
++/* Simple Git Desktop: a setting that can be negative; `out` stays when it isn't set */
++static int config_int(int *out, git_config *config, const char *key)
++{
++	int32_t value;
++	int error = git_config_get_int32(&value, config, key);
++
++	if (error == GIT_ENOTFOUND) {
++		git_error_clear();
++		return 0;
++	}
++
++	if (error < 0) {
++		git_error_set(GIT_ERROR_CONFIG, "configuration value '%s' is no number of 32 bits", key);
++		return error;
++	}
++
++	*out = value;
++	return 0;
++}
++
++/*
++ * Simple Git Desktop: the settings for packs that upstream does not read. What
++ * Git refuses is refused, and a depth or window below 0 is 0.
++ */
++static int more_config(git_packbuilder *pb, git_config *config)
++{
++	int core = Z_DEFAULT_COMPRESSION, depth = GIT_PACK_DEPTH, window = GIT_PACK_WINDOW, threads = -1, level, error;
++	int cache_limit = GIT_PACK_DELTA_CACHE_LIMIT;
++	int32_t set;
++	bool has_threads;
++
++	if ((error = config_int(&core, config, "core.compression")) < 0)
++		return error;
++
++	level = core;
++
++	if ((error = config_int(&level, config, "pack.compression")) < 0 ||
++	    (error = config_int(&depth, config, "pack.depth")) < 0 ||
++	    (error = config_int(&cache_limit, config, "pack.deltaCacheLimit")) < 0 ||
++	    (error = config_int(&window, config, "pack.window")) < 0)
++		return error;
++
++	has_threads = (git_config_get_int32(&set, config, "pack.threads") != GIT_ENOTFOUND);
++	git_error_clear();
++
++	if (has_threads && (error = config_int(&threads, config, "pack.threads")) < 0)
++		return error;
++
++	if (core < -1 || core > Z_BEST_COMPRESSION || level < -1 || level > Z_BEST_COMPRESSION) {
++		bool is_core = (core < -1 || core > Z_BEST_COMPRESSION);
++
++		git_error_set(GIT_ERROR_CONFIG, "configuration value '%s' is no compression level: %d",
++			is_core ? "core.compression" : "pack.compression", is_core ? core : level);
++		return -1;
++	}
++
++	if (has_threads && threads < 0) {
++		git_error_set(GIT_ERROR_CONFIG, "configuration value 'pack.threads' is no number of threads: %d", threads);
++		return -1;
++	}
++
++	if (cache_limit < 0 || cache_limit > DELTA_CACHE_LIMIT_MOST)
++		cache_limit = DELTA_CACHE_LIMIT_MOST;
++
++	pb->cache_max_small_delta_size = (size_t)cache_limit;
++	pb->compression = level;
++	pb->depth = (size_t)min(max(depth, 0), DEPTH_MOST);
++	pb->window_size = (size_t)max(window, 0);
++	pb->config_threads = threads;
++	return 0;
++}
++
+ static int packbuilder_config(git_packbuilder *pb)
+ {
+ 	git_config *config;
+@@ -100,9 +188,9 @@
+ #define config_get(KEY,DST,DFLT) do { \
+ 	ret = git_config_get_int64(&val, config, KEY); \
+ 	if (!ret) { \
+-		if (!git__is_sizet(val)) { \
++		if (val < 0 || !git__is_sizet(val)) { \
+ 			git_error_set(GIT_ERROR_CONFIG, \
+-				"configuration value '%s' is too large", KEY); \
++				"configuration value '%s' is %s", KEY, val < 0 ? "below 0" : "too large"); \
+ 			ret = -1; \
+ 			goto out; \
+ 		} \
+@@ -110,25 +198,90 @@
+ 	} else if (ret == GIT_ENOTFOUND) { \
+ 	    (DST) = (DFLT); \
+ 	    ret = 0; \
+-	} else if (ret < 0) goto out; } while (0)
++	} else if (ret < 0) { \
++		git_error_set(GIT_ERROR_CONFIG, \
++			"configuration value '%s' is no number", KEY); \
++		goto out; \
++	} } while (0)
+ 
+ 	config_get("pack.deltaCacheSize", pb->max_delta_cache_size,
+ 		   GIT_PACK_DELTA_CACHE_SIZE);
+-	config_get("pack.deltaCacheLimit", pb->cache_max_small_delta_size,
+-		   GIT_PACK_DELTA_CACHE_LIMIT);
+ 	config_get("core.bigFileThreshold", pb->big_file_threshold,
+ 		   GIT_PACK_BIG_FILE_THRESHOLD);
+-	config_get("pack.window", pb->window_size, GIT_PACK_WINDOW);
+-	config_get("pack.windowMemory", pb->window_memory_limit, 0);
++	config_get("pack.windowMemory", pb->window_memory_limit, WINDOW_MEMORY);
+ 
+ #undef config_get
+ 
++	ret = more_config(pb, config);
++
+ out:
+ 	git_config_free(config);
+ 
  	return ret;
  }
  
@@ -11208,21 +11358,83 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
 +	return (uintptr_t)a < (uintptr_t)b ? -1 : ((uintptr_t)a > (uintptr_t)b);
 +}
 +
++static int init_deflate(git_zstream *zstream, git_packbuilder *pb)
++{
++	int error;
++
++	if ((error = git_zstream_init(zstream, GIT_ZSTREAM_DEFLATE)) < 0 ||
++	    pb->compression == Z_DEFAULT_COMPRESSION)
++		return error;
++
++	if (deflateParams(&zstream->z, pb->compression, Z_DEFAULT_STRATEGY) != Z_OK) {
++		git_error_set(GIT_ERROR_ZLIB, "cannot compress at level %d", pb->compression);
++		return -1;
++	}
++
++	return 0;
++}
++
++/* Simple Git Desktop: all of `data` at once, in memory that is the caller's */
++static int deflate_all(unsigned char **out, size_t *out_len, git_zstream *zstream, const void *data, size_t size)
++{
++	size_t room = (size_t)deflateBound(&zstream->z, (uLong)size), len = 0;
++	unsigned char *buf = git__malloc(room), *fitting;
++	int error;
++
++	GIT_ERROR_CHECK_ALLOC(buf);
++	git_zstream_reset(zstream);
++
++	if ((error = git_zstream_set_input(zstream, data, size)) < 0)
++		goto on_error;
++
++	while (!git_zstream_done(zstream)) {
++		size_t more = room - len;
++
++		if (!more) {
++			git_error_set(GIT_ERROR_ZLIB, "an object did not fit when it was compressed");
++			error = -1;
++			goto on_error;
++		}
++
++		if ((error = git_zstream_get_output(buf + len, &more, zstream)) < 0)
++			goto on_error;
++
++		len += more;
++	}
++
++	/* (many of them can wait to be written) */
++	if ((fitting = git__realloc(buf, max(len, 1))) != NULL)
++		buf = fitting;
++
++	*out = buf;
++	*out_len = len;
++	return 0;
++
++on_error:
++	git__free(buf);
++	return error;
++}
++
  int git_packbuilder_new(git_packbuilder **out, git_repository *repo)
  {
  	git_hash_algorithm_t hash_algorithm;
-@@ -150,7 +160,9 @@
+@@ -150,10 +303,12 @@
  	pb->repo = repo;
  	pb->nr_threads = 1; /* do not spawn any thread by default */
  
 -	if (git_hash_ctx_init(&pb->ctx, hash_algorithm) < 0 ||
+-		git_zstream_init(&pb->zstream, GIT_ZSTREAM_DEFLATE) < 0 ||
 +	if (git_vector_init(&pb->packs, 0, by_address) < 0 ||
 +		git_vector_init(&pb->chain, 0, NULL) < 0 ||
 +		git_hash_ctx_init(&pb->ctx, hash_algorithm) < 0 ||
- 		git_zstream_init(&pb->zstream, GIT_ZSTREAM_DEFLATE) < 0 ||
  		git_repository_odb(&pb->odb, repo) < 0 ||
- 		packbuilder_config(pb) < 0)
-@@ -275,6 +287,20 @@
+-		packbuilder_config(pb) < 0)
++		packbuilder_config(pb) < 0 ||
++		init_deflate(&pb->zstream, pb) < 0)
+ 		goto on_error;
+ 
+ #ifdef GIT_THREADS
+@@ -275,6 +430,20 @@
  	return 0;
  }
  
@@ -11243,7 +11455,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  static int get_delta(void **out, git_odb *odb, git_pobject *po)
  {
  	git_odb_object *src = NULL, *trg = NULL;
-@@ -284,9 +310,11 @@
+@@ -284,9 +453,11 @@
  
  	*out = NULL;
  
@@ -11258,7 +11470,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  
  	error = git_delta(&delta_buf, &delta_size,
  		git_odb_object_data(src), git_odb_object_size(src),
-@@ -313,6 +341,136 @@
+@@ -313,9 +484,205 @@
  	return -1;
  }
  
@@ -11392,51 +11604,209 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
 +	return error;
 +}
 +
++/* Simple Git Desktop: the data of an entry, compressed; by whoever has time for it */
++struct made_entry {
++	unsigned char *data;
++	size_t len;
++	size_t size; /* before it was compressed */
++	git_object_t type;
++	int error;
++	git_error *why;
++	unsigned int wanted:1, /* one of the threads makes it */
++	             done:1;
++};
++
++/* An object, whole or as the delta it is to be; `data` is freed with `obj`, or by the caller when that is NULL. */
++static int read_entry(
++	void **data,
++	size_t *len,
++	git_object_t *type,
++	git_odb_object **obj,
++	git_packbuilder *pb,
++	git_pobject *po,
++	bool damaged)
++{
++	int error;
++
++	*obj = NULL;
++
++	if (po->delta) {
++		if (po->delta_data) {
++			*data = po->delta_data;
++			po->delta_data = NULL;
++		} else if ((error = get_delta(data, pb->odb, po)) < 0) {
++			return error;
++		}
++
++		*len = po->delta_size;
++		*type = GIT_PACKFILE_REF_DELTA;
++		return 0;
++	}
++
++	if ((error = damaged ?
++			git_odb__read_any_copy(obj, pb->odb, &po->id) :
++			read_for_pack(obj, pb->odb, &po->id)) < 0)
++		return error;
++
++	*data = (void *)git_odb_object_data(*obj);
++	*len = git_odb_object_size(*obj);
++	*type = git_odb_object_type(*obj);
++	return 0;
++}
++
++static int write_and_hash(
++	git_packbuilder *pb,
++	const void *data,
++	size_t len,
++	int (*write_cb)(void *buf, size_t size, void *cb_data),
++	void *cb_data)
++{
++	int error;
++
++	if ((error = write_cb((void *)data, len, cb_data)) < 0)
++		return error;
++
++	return git_hash_update(&pb->ctx, data, len);
++}
++
  static int write_object(
  	git_packbuilder *pb,
  	git_pobject *po,
-@@ -324,6 +482,7 @@
++	struct made_entry *made,
+ 	int (*write_cb)(void *buf, size_t size, void *cb_data),
+ 	void *cb_data)
+ {
+@@ -323,59 +690,55 @@
+ 	git_object_t type;
  	unsigned char hdr[10], *zbuf = NULL;
  	void *data = NULL;
- 	size_t hdr_len, zbuf_len = COMPRESS_BUFLEN, data_len, oid_size;
+-	size_t hdr_len, zbuf_len = COMPRESS_BUFLEN, data_len, oid_size;
++	size_t hdr_len, zbuf_len = COMPRESS_BUFLEN, data_len;
 +	bool copied, damaged = false;
  	int error;
  
- 	oid_size = git_oid_size(pb->oid_type);
-@@ -332,6 +491,21 @@
+-	oid_size = git_oid_size(pb->oid_type);
+-
+-	/* Simple Git Desktop: and the writing, whoever takes the pack */
++	/* Simple Git Desktop: a push or fetch that was cancelled doesn't go on with the next object */
  	if ((error = git_server_wait__check(0, 0)) < 0)
  		return error;
  
+-	/*
+-	 * If we have a delta base, let's use the delta to save space.
+-	 * Otherwise load the whole object. 'data' ends up pointing to
+-	 * whatever data we want to put into the packfile.
+-	 */
+-	if (po->delta) {
+-		if (po->delta_data)
+-			data = po->delta_data;
+-		else if ((error = get_delta(&data, pb->odb, po)) < 0)
+-				goto done;
 +	if (po->copy) {
 +		if ((error = copy_object(&copied, pb, po, write_cb, cb_data)) < 0)
 +			return error;
-+
+ 
+-		data_len = po->delta_size;
+-		type = GIT_PACKFILE_REF_DELTA;
+-	} else {
+-		if ((error = git_odb_read(&obj, pb->odb, &po->id)) < 0)
+-			goto done;
 +		if (copied) {
 +			pb->nr_written++;
 +			return 0;
 +		}
-+
+ 
+-		data = (void *)git_odb_object_data(obj);
+-		data_len = git_odb_object_size(obj);
+-		type = git_odb_object_type(obj);
 +		/* Simple Git Desktop: this copy is damaged, so the object goes whole, from any good one */
 +		po->copy = 0;
 +		po->delta = NULL;
 +		damaged = true;
 +	}
 +
- 	/*
- 	 * If we have a delta base, let's use the delta to save space.
- 	 * Otherwise load the whole object. 'data' ends up pointing to
-@@ -346,7 +520,9 @@
- 		data_len = po->delta_size;
- 		type = GIT_PACKFILE_REF_DELTA;
- 	} else {
--		if ((error = git_odb_read(&obj, pb->odb, &po->id)) < 0)
-+		if ((error = damaged ?
-+				git_odb__read_any_copy(&obj, pb->odb, &po->id) :
-+				read_for_pack(&obj, pb->odb, &po->id)) < 0)
- 			goto done;
++	if (made) {
++		data_len = made->size;
++		type = made->type;
++	} else if ((error = read_entry(&data, &data_len, &type, &obj, pb, po, damaged)) < 0) {
++		return error;
+ 	}
  
- 		data = (void *)git_odb_object_data(obj);
-@@ -412,15 +588,11 @@
+ 	/* Write header */
+ 	if ((error = git_packfile__object_header(&hdr_len, hdr, data_len, type)) < 0 ||
+-	    (error = write_cb(hdr, hdr_len, cb_data)) < 0 ||
+-	    (error = git_hash_update(&pb->ctx, hdr, hdr_len)) < 0)
++	    (error = write_and_hash(pb, hdr, hdr_len, write_cb, cb_data)) < 0)
+ 		goto done;
+ 
+-	if (type == GIT_PACKFILE_REF_DELTA) {
+-		if ((error = write_cb(po->delta->id.id, oid_size, cb_data)) < 0 ||
+-		    (error = git_hash_update(&pb->ctx, po->delta->id.id, oid_size)) < 0)
+-			goto done;
+-	}
++	if (type == GIT_PACKFILE_REF_DELTA &&
++	    (error = write_and_hash(pb, po->delta->id.id, git_oid_size(pb->oid_type), write_cb, cb_data)) < 0)
++		goto done;
+ 
+ 	/* Write data */
+-	if (po->z_delta_size) {
+-		data_len = po->z_delta_size;
+-
+-		if ((error = write_cb(data, data_len, cb_data)) < 0 ||
+-			(error = git_hash_update(&pb->ctx, data, data_len)) < 0)
+-			goto done;
++	if (made) {
++		error = write_and_hash(pb, made->data, made->len, write_cb, cb_data);
++	} else if (po->z_delta_size) {
++		error = write_and_hash(pb, data, po->z_delta_size, write_cb, cb_data);
+ 	} else {
+-		zbuf = git__malloc(zbuf_len);
+-		GIT_ERROR_CHECK_ALLOC(zbuf);
++		if ((zbuf = git__malloc(zbuf_len)) == NULL) {
++			error = -1;
++			goto done;
++		}
+ 
+ 		git_zstream_reset(&pb->zstream);
+ 
+@@ -384,74 +747,65 @@
+ 
+ 		while (!git_zstream_done(&pb->zstream)) {
+ 			if ((error = git_zstream_get_output(zbuf, &zbuf_len, &pb->zstream)) < 0 ||
+-				(error = write_cb(zbuf, zbuf_len, cb_data)) < 0 ||
+-				(error = git_hash_update(&pb->ctx, zbuf, zbuf_len)) < 0)
++			    (error = write_and_hash(pb, zbuf, zbuf_len, write_cb, cb_data)) < 0)
+ 				goto done;
+ 
+ 			zbuf_len = COMPRESS_BUFLEN; /* reuse buffer */
+ 		}
+ 	}
+ 
+-	/*
+-	 * If po->delta is true, data is a delta and it is our
+-	 * responsibility to free it (otherwise it's a git_object's
+-	 * data). We set po->delta_data to NULL in case we got the
+-	 * data from there instead of get_delta(). If we didn't,
+-	 * there's no harm.
+-	 */
+-	if (po->delta) {
+-		git__free(data);
+-		po->delta_data = NULL;
+-	}
+-
+-	pb->nr_written++;
++	if (!error)
++		pb->nr_written++;
+ 
+ done:
++	/* (a delta is ours, an object belongs to `obj`) */
++	if (obj)
++		git_odb_object_free(obj);
++	else
++		git__free(data);
++
+ 	git__free(zbuf);
+-	git_odb_object_free(obj);
  	return error;
  }
  
@@ -11447,16 +11817,18 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
 -	WRITE_ONE_RECURSIVE = 2 /* already scheduled to be written */
 -};
 -
-+/*
-+ * Simple Git Desktop: writes an object, and its base before it. Not by calling
-+ * itself, as upstream did: a chain that is copied can be of any length.
-+ */
- static int write_one(
+-static int write_one(
 -	enum write_one_status *status,
- 	git_packbuilder *pb,
- 	git_pobject *po,
- 	int (*write_cb)(void *buf, size_t size, void *cb_data),
-@@ -428,30 +600,37 @@
+-	git_packbuilder *pb,
+-	git_pobject *po,
+-	int (*write_cb)(void *buf, size_t size, void *cb_data),
+-	void *cb_data)
++/*
++ * Simple Git Desktop: puts an object behind the others, and its base before
++ * it. Not by calling itself, as upstream did: a chain that is copied can be of
++ * any length.
++ */
++static int add_with_bases(git_pobject **order, size_t *len, git_packbuilder *pb, git_pobject *po)
  {
  	int error;
  
@@ -11501,34 +11873,438 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
 +		git_vector_pop(&pb->chain);
 +		po->written = 1;
 +		po->recursing = 0;
++		order[(*len)++] = po;
++	}
  
 -	return write_object(pb, po, write_cb, cb_data);
-+		if ((error = write_object(pb, po, write_cb, cb_data)) < 0)
-+			return error;
-+	}
-+
 +	return 0;
  }
  
  GIT_INLINE(void) add_to_write_order(git_pobject **wo, size_t *endp,
-@@ -642,7 +821,6 @@
+@@ -626,26 +980,332 @@
+ 			add_family_to_write_order(wo, &wo_end, po);
+ 	}
+ 
+-	if (wo_end != pb->nr_objects) {
+-		git__free(wo);
+-		git_error_set(GIT_ERROR_INVALID, "invalid write order");
+-		return -1;
+-	}
++	if (wo_end != pb->nr_objects) {
++		git__free(wo);
++		git_error_set(GIT_ERROR_INVALID, "invalid write order");
++		return -1;
++	}
++
++	*out = wo;
++	return 0;
++}
++
++/*
++ * Simple Git Desktop: more than one thread. They compare objects for deltas,
++ * and compress what isn't copied while the pack is written; the thread that
++ * began writes, tells the progress and looks for a cancel, because only it is
++ * known to the application. `progress_mutex` guards what they share, and
++ * `progress_cond` wakes the one that waits for them.
++ */
++#define LOOK_INTERVAL 50 /* ms: how often it looks for a cancel */
++
++#define BYTES_FOR_A_THREAD (1024 * 1024) /* it has started and ended before it saves time for less */
++
++static size_t threads_for(git_packbuilder *pb, size_t jobs, uint64_t bytes)
++{
++	size_t threads = pb->config_threads >= 0 ? (size_t)pb->config_threads : pb->nr_threads;
++	size_t processors = (size_t)max(git__online_cpus(), 1);
++
++#ifndef GIT_THREADS
++	threads = 1;
++#endif
++	if (!threads || threads > processors)
++		threads = processors;
++
++	threads = min(threads, jobs);
++	return (uint64_t)threads * BYTES_FOR_A_THREAD <= bytes ? threads : (size_t)(bytes / BYTES_FOR_A_THREAD);
++}
++
++/* How many threads can be started from now on: a test counts them, and makes it fewer than there should be. */
++int git_packbuilder__threads_to_be_had = INT_MAX;
++
++#ifdef GIT_THREADS
++
++static int start_thread(git_thread *thread, void *(*work)(void *), void *payload)
++{
++	if (git_packbuilder__threads_to_be_had <= 0)
++		return -1;
++
++	if (git_packbuilder__threads_to_be_had != INT_MAX)
++		git_packbuilder__threads_to_be_had--;
++
++	return git_thread_create(thread, work, payload);
++}
++
++/* With the lock: whoever waits looks for a cancel, but not for each object. */
++static void wake_to_look(git_packbuilder *pb)
++{
++	uint64_t now = git_time_monotonic();
++
++	if (now - pb->last_look >= LOOK_INTERVAL) {
++		pb->last_look = now;
++		git_cond_signal(&pb->progress_cond);
++	}
++}
++
++/* Entries that are made while others are written */
++#define MAKE_AT_ONCE (32 * 1024 * 1024) /* what they may have before it is compressed */
++#define MAKE_LARGEST MAKE_AT_ONCE /* a larger one is compressed in pieces by the one who writes */
++
++static void made_entry_dispose(struct made_entry *made)
++{
++	git__free(made->data);
++	git_error_free(made->why);
++	memset(made, 0, sizeof(*made));
++}
++
++static int make_entry(struct made_entry *made, git_packbuilder *pb, git_pobject *po, git_zstream *zstream)
++{
++	git_odb_object *obj;
++	void *data;
++	int error;
++
++	if ((error = read_entry(&data, &made->size, &made->type, &obj, pb, po, false)) < 0)
++		return error;
++
++	error = deflate_all(&made->data, &made->len, zstream, data, made->size);
++
++	if (obj)
++		git_odb_object_free(obj);
++	else
++		git__free(data);
++
++	return error;
++}
++
++struct makers {
++	git_packbuilder *pb;
++	git_pobject **order;
++	struct made_entry *made;
++	size_t len, next, at_once, nr_threads;
++	git_thread *threads;
++	git_cond room;
++};
++
++static size_t entry_cost(const git_pobject *po)
++{
++	return (po->delta ? po->delta_size : po->size) + 512;
++}
++
++static void *make_entries(void *arg)
++{
++	struct makers *makers = arg;
++	git_packbuilder *pb = makers->pb;
++	git_zstream zstream = GIT_ZSTREAM_INIT;
++	int no_zstream = init_deflate(&zstream, pb);
++
++	if (git_packbuilder__progress_lock(pb) != 0)
++		return NULL;
++
++	while (!git_atomic32_get(&pb->stopped)) {
++		struct made_entry made = { NULL };
++		size_t i, cost;
++
++		while (makers->next < makers->len && !makers->made[makers->next].wanted)
++			makers->next++;
++
++		if ((i = makers->next) == makers->len)
++			break;
++
++		cost = entry_cost(makers->order[i]);
++
++		if (makers->at_once && makers->at_once + cost > MAKE_AT_ONCE) {
++			git_cond_wait(&makers->room, &pb->progress_mutex);
++			continue;
++		}
++
++		makers->next++;
++		makers->at_once += cost;
++		/* (the next one may find room, too, or the end: `room` wakes one at a time) */
++		git_cond_signal(&makers->room);
++		git_packbuilder__progress_unlock(pb);
++
++		made.error = no_zstream ? -1 : make_entry(&made, pb, makers->order[i], &zstream);
++
++		if (made.error < 0)
++			git_error_save(&made.why);
++
++		made.wanted = made.done = 1;
++
++		if (git_packbuilder__progress_lock(pb) != 0)
++			return NULL;
++
++		makers->made[i] = made;
++		git_cond_signal(&pb->progress_cond);
++	}
++
++	git_cond_signal(&makers->room);
++	git_packbuilder__progress_unlock(pb);
++	git_zstream_free(&zstream);
++	return NULL;
++}
++
++static int start_makers(struct makers *makers, git_packbuilder *pb, git_pobject **order, size_t len)
++{
++	size_t i, jobs = 0, threads;
++	uint64_t bytes = 0;
++
++	memset(makers, 0, sizeof(*makers));
++	makers->pb = pb;
++	makers->order = order;
++	makers->len = len;
++
++	if (threads_for(pb, len, UINT64_MAX) < 2)
++		return 0;
++
++	makers->made = git__calloc(len, sizeof(*makers->made));
++	GIT_ERROR_CHECK_ALLOC(makers->made);
++
++	for (i = 0; i < len; i++) {
++		if (order[i]->copy || order[i]->z_delta_size || entry_cost(order[i]) > MAKE_LARGEST)
++			continue;
++
++		makers->made[i].wanted = 1;
++		bytes += entry_cost(order[i]);
++		jobs++;
++	}
++
++	if ((threads = threads_for(pb, jobs, bytes)) > 1) {
++		makers->threads = git__calloc(threads, sizeof(*makers->threads));
++		GIT_ERROR_CHECK_ALLOC(makers->threads);
++
++		if (git_cond_init(&makers->room) != 0) {
++			git__free(makers->threads);
++			makers->threads = NULL;
++			threads = 0;
++		}
++
++		git_atomic32_set(&pb->stopped, 0);
++
++		for (i = 0; i < threads; i++) {
++			if (start_thread(&makers->threads[i], make_entries, makers) != 0)
++				break;
++
++			makers->nr_threads++;
++		}
++	}
++
++	/* (without one the thread that writes does all) */
++	if (!makers->nr_threads) {
++		git__free(makers->made);
++		makers->made = NULL;
++	}
++
++	return 0;
++}
++
++static void stop_makers(struct makers *makers)
++{
++	size_t i;
++
++	if (makers->nr_threads) {
++		git_packbuilder__progress_lock(makers->pb);
++		git_atomic32_set(&makers->pb->stopped, 1);
++		git_cond_signal(&makers->room);
++		git_packbuilder__progress_unlock(makers->pb);
++
++		for (i = 0; i < makers->nr_threads; i++)
++			git_thread_join(&makers->threads[i], NULL);
++
++		for (i = 0; i < makers->len; i++)
++			made_entry_dispose(&makers->made[i]);
++	}
++
++	if (makers->threads)
++		git_cond_free(&makers->room);
++
++	git__free(makers->threads);
++	git__free(makers->made);
++}
++
++/* Waits for an entry; `out` is NULL when nobody makes it. */
++static int wait_for_entry(struct made_entry **out, struct makers *makers, size_t i)
++{
++	struct made_entry *made = makers->made ? &makers->made[i] : NULL;
++	git_packbuilder *pb = makers->pb;
++	int error = 0;
++
++	*out = NULL;
++
++	if (!made || !made->wanted)
++		return 0;
++
++	GIT_ASSERT(git_packbuilder__progress_lock(pb) == 0);
++
++	while (!made->done) {
++		git_cond_wait(&pb->progress_cond, &pb->progress_mutex);
++		git_packbuilder__progress_unlock(pb);
++
++		if ((error = git_server_wait__check(0, 0)) < 0)
++			return error;
++
++		GIT_ASSERT(git_packbuilder__progress_lock(pb) == 0);
++	}
++
++	git_packbuilder__progress_unlock(pb);
++
++	if (made->error < 0) {
++		git_error_restore(made->why);
++		made->why = NULL;
++		return made->error;
++	}
++
++	*out = made;
++	return 0;
++}
++
++static int entry_is_written(struct makers *makers, size_t i, size_t cost)
++{
++	made_entry_dispose(&makers->made[i]);
++
++	GIT_ASSERT(git_packbuilder__progress_lock(makers->pb) == 0);
++	makers->at_once -= cost;
++	git_cond_signal(&makers->room);
++	git_packbuilder__progress_unlock(makers->pb);
++	return 0;
++}
++
++#else
++
++struct makers {
++	int unused;
++};
++
++static int start_makers(struct makers *makers, git_packbuilder *pb, git_pobject **order, size_t len)
++{
++	GIT_UNUSED(makers); GIT_UNUSED(pb); GIT_UNUSED(order); GIT_UNUSED(len);
++	return 0;
++}
++
++static void stop_makers(struct makers *makers)
++{
++	GIT_UNUSED(makers);
++}
+ 
+-	*out = wo;
++static int wait_for_entry(struct made_entry **out, struct makers *makers, size_t i)
++{
++	GIT_UNUSED(makers); GIT_UNUSED(i);
++	*out = NULL;
++	return 0;
++}
++
++static int entry_is_written(struct makers *makers, size_t i, size_t cost)
++{
++	GIT_UNUSED(makers); GIT_UNUSED(i); GIT_UNUSED(cost);
+ 	return 0;
+ }
+ 
++#endif
++
+ static int write_pack(git_packbuilder *pb,
+ 	int (*write_cb)(void *buf, size_t size, void *cb_data),
+ 	void *cb_data)
  {
- 	git_pobject **write_order;
- 	git_pobject *po;
+-	git_pobject **write_order;
+-	git_pobject *po;
 -	enum write_one_status status;
++	git_pobject **write_order, **order = NULL;
++	struct makers makers;
  	struct git_pack_header ph;
  	git_oid entry_oid;
- 	size_t i = 0;
-@@ -672,7 +850,7 @@
- 		for ( ; i < pb->nr_objects; ++i) {
- 			po = write_order[i];
+-	size_t i = 0;
++	size_t i, len = 0;
+ 	int error;
+ 
+ 	if ((error = compute_write_order(&write_order, pb)) < 0)
+@@ -657,45 +1317,60 @@
+ 		goto done;
+ 	}
+ 
++	/* Simple Git Desktop: with the bases where they go, before the first is written */
++	if (pb->nr_objects) {
++		order = git__calloc(pb->nr_objects, sizeof(*order));
++
++		for (i = 0; order && !error && i < pb->nr_objects; i++)
++			error = add_with_bases(order, &len, pb, write_order[i]);
++
++		if (!order || error < 0) {
++			error = -1;
++			goto done;
++		}
++	}
++
+ 	/* Write pack header */
+ 	ph.hdr_signature = htonl(PACK_SIGNATURE);
+ 	ph.hdr_version = htonl(PACK_VERSION);
+ 	ph.hdr_entries = htonl(pb->nr_objects);
+ 
+-	if ((error = write_cb(&ph, sizeof(ph), cb_data)) < 0 ||
+-		(error = git_hash_update(&pb->ctx, &ph, sizeof(ph))) < 0)
++	if ((error = write_and_hash(pb, &ph, sizeof(ph), write_cb, cb_data)) < 0)
+ 		goto done;
+ 
+-	pb->nr_remaining = pb->nr_objects;
+-	do {
+-		pb->nr_written = 0;
+-		for ( ; i < pb->nr_objects; ++i) {
+-			po = write_order[i];
++	pb->nr_written = 0;
  
 -			if ((error = write_one(&status, pb, po, write_cb, cb_data)) < 0)
-+			if ((error = write_one(pb, po, write_cb, cb_data)) < 0)
- 				goto done;
- 		}
+-				goto done;
+-		}
++	if ((error = start_makers(&makers, pb, order, len)) < 0)
++		goto stop;
  
-@@ -777,7 +955,12 @@
+-		pb->nr_remaining -= pb->nr_written;
+-	} while (pb->nr_remaining && i < pb->nr_objects);
++	for (i = 0; i < len; i++) {
++		size_t cost = (order[i]->delta ? order[i]->delta_size : order[i]->size) + 512;
++		struct made_entry *made;
++
++		if ((error = wait_for_entry(&made, &makers, i)) < 0 ||
++		    (error = write_object(pb, order[i], made, write_cb, cb_data)) < 0 ||
++		    (made && (error = entry_is_written(&makers, i, cost)) < 0))
++			goto stop;
++	}
+ 
+ 	memset(&entry_oid, 0, sizeof(git_oid));
+ 
+ 	if ((error = git_hash_final(entry_oid.id, &pb->ctx)) < 0)
+-		goto done;
++		goto stop;
+ 
+ 	error = write_cb(entry_oid.id, git_oid_size(pb->oid_type), cb_data);
+ 
++stop:
++	stop_makers(&makers);
++
+ done:
+ 	/* if callback cancelled writing, we must still free delta_data */
+-	for ( ; i < pb->nr_objects; ++i) {
+-		po = write_order[i];
+-		if (po->delta_data) {
+-			git__free(po->delta_data);
+-			po->delta_data = NULL;
+-		}
++	for (i = 0; i < pb->nr_objects; i++) {
++		git__free(pb->object_list[i].delta_data);
++		pb->object_list[i].delta_data = NULL;
+ 	}
+ 
++	git__free(order);
+ 	git__free(write_order);
+ 	return error;
+ }
+@@ -777,7 +1452,12 @@
  
  	*ret = 0;
  
@@ -11542,7 +12318,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  
  	/* Let's not bust the allowed depth. */
  	if (src->depth >= max_depth)
-@@ -807,8 +990,10 @@
+@@ -807,8 +1487,10 @@
  
  	/* Load data if not already done */
  	if (!trg->data) {
@@ -11555,7 +12331,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  
  		sz = git_odb_object_size(obj);
  		trg->data = git__malloc(sz);
-@@ -827,9 +1012,12 @@
+@@ -827,9 +1509,12 @@
  	}
  	if (!src->data) {
  		size_t obj_sz;
@@ -11570,7 +12346,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  			return -1;
  
  		sz = obj_sz;
-@@ -896,6 +1084,7 @@
+@@ -896,6 +1581,7 @@
  
  	trg_object->delta = src_object;
  	trg_object->delta_size = delta_size;
@@ -11578,8 +12354,55 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  	trg->depth = src->depth + 1;
  
  	*ret = 1;
-@@ -1042,7 +1231,7 @@
- 			if ((error = git_server_wait__check(0, 0)) < 0)
+@@ -966,10 +1652,10 @@
+ }
+ 
+ static int find_deltas(git_packbuilder *pb, git_pobject **list,
+-	size_t *list_size, size_t window, size_t depth)
++	size_t *list_size, size_t window, size_t depth, bool is_alone)
+ {
+ 	git_pobject *po;
+-	git_str zbuf = GIT_STR_INIT;
++	git_zstream zstream = GIT_ZSTREAM_INIT;
+ 	struct unpacked *array;
+ 	size_t idx = 0, count = 0;
+ 	size_t mem_usage = 0;
+@@ -979,6 +1665,9 @@
+ 	array = git__calloc(window, sizeof(struct unpacked));
+ 	GIT_ERROR_CHECK_ALLOC(array);
+ 
++	if ((error = init_deflate(&zstream, pb)) < 0)
++		goto on_error;
++
+ 	for (;;) {
+ 		struct unpacked *n = array + idx;
+ 		size_t max_depth, j, best_base = SIZE_MAX;
+@@ -990,10 +1679,17 @@
+ 		}
+ 
+ 		pb->nr_deltified += 1;
+-		if ((error = report_delta_progress(pb, pb->nr_deltified, false)) < 0) {
++		if (is_alone) {
++			if ((error = report_delta_progress(pb, pb->nr_deltified, false)) < 0) {
+ 				GIT_ASSERT(git_packbuilder__progress_unlock(pb) == 0);
+ 				goto on_error;
++			}
+ 		}
++#ifdef GIT_THREADS
++		else {
++			wake_to_look(pb);
++		}
++#endif
+ 
+ 		po = *list++;
+ 		(*list_size)--;
+@@ -1039,10 +1735,11 @@
+ 				break;
+ 
+ 			/* Simple Git Desktop: and the search for deltas */
+-			if ((error = git_server_wait__check(0, 0)) < 0)
++			if ((error = is_alone ? git_server_wait__check(0, 0) :
++					(git_atomic32_get(&pb->stopped) ? GIT_EUSER : 0)) < 0)
  				goto on_error;
  
 -			if (try_delta(pb, n, m, max_depth, &mem_usage, &ret) < 0)
@@ -11587,17 +12410,262 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  				goto on_error;
  			if (ret < 0)
  				break;
-@@ -1345,15 +1534,284 @@
- #define ll_find_deltas(pb, l, ls, w, d) find_deltas(pb, l, &ls, w, d)
- #endif
+@@ -1065,16 +1762,13 @@
+ 		 * between writes at that moment.
+ 		 */
+ 		if (po->delta_data) {
+-			if (git_zstream_deflatebuf(&zbuf, po->delta_data, po->delta_size) < 0)
++			unsigned char *z_delta = NULL;
++
++			if ((error = deflate_all(&z_delta, &po->z_delta_size, &zstream, po->delta_data, po->delta_size)) < 0)
+ 				goto on_error;
  
+ 			git__free(po->delta_data);
+-			po->delta_data = git__malloc(zbuf.size);
+-			GIT_ERROR_CHECK_ALLOC(po->delta_data);
+-
+-			memcpy(po->delta_data, zbuf.ptr, zbuf.size);
+-			po->z_delta_size = zbuf.size;
+-			git_str_clear(&zbuf);
++			po->delta_data = z_delta;
+ 
+ 			GIT_ASSERT(git_packbuilder__cache_lock(pb) == 0);
+ 			pb->delta_cache_size -= po->delta_size;
+@@ -1122,228 +1816,437 @@
+ 		git__free(array[i].data);
+ 	}
+ 	git__free(array);
+-	git_str_dispose(&zbuf);
++	git_zstream_free(&zstream);
+ 
+ 	return error;
+ }
+ 
+-#ifdef GIT_THREADS
++/*
++ * Simple Git Desktop: the list is cut into pieces that are searched on their
++ * own, the same ones for any number of threads, so that the pack is, too.
++ */
++#define PIECE_LEAST 256
++#define PIECES_MOST 64
+ 
+-struct thread_params {
+-	git_thread thread;
++struct searchers {
+ 	git_packbuilder *pb;
+-
+ 	git_pobject **list;
++	size_t ends[PIECES_MOST];
++	size_t nr_pieces, next, window, depth, at_work;
++	int error;
++	git_error *why;
++};
+ 
+-	git_cond cond;
+-	git_mutex mutex;
++static void cut_into_pieces(struct searchers *all, size_t len)
++{
++	size_t pieces = min(max(len / PIECE_LEAST, 1), PIECES_MOST), at = 0, i;
+ 
+-	size_t list_size;
+-	size_t remaining;
++	for (i = 1; i < pieces; i++) {
++		size_t end = (size_t)((uint64_t)len * i / pieces), latest = min(end + len / pieces / 2, len);
+ 
+-	size_t window;
+-	size_t depth;
+-	size_t working;
+-	size_t data_ready;
++		/* (versions of one file stay together, if they aren't too many) */
++		while (end < latest && all->list[end]->hash && all->list[end]->hash == all->list[end - 1]->hash)
++			end++;
+ 
+-	/* A pb->progress_cb can stop the packing process by returning an error.
+-	   When that happens, all threads observe the error and stop voluntarily. */
+-	bool stopped;
+-};
++		if (end > at && end < len)
++			all->ends[all->nr_pieces++] = at = end;
++	}
+ 
+-static void *threaded_find_deltas(void *arg)
++	all->ends[all->nr_pieces++] = len;
++}
++
++static int search_piece(struct searchers *all, size_t nth, bool is_alone)
+ {
+-	struct thread_params *me = arg;
++	size_t from = nth ? all->ends[nth - 1] : 0, len = all->ends[nth] - from;
+ 
+-	while (me->remaining) {
+-		if (find_deltas(me->pb, me->list, &me->remaining,
+-				me->window, me->depth) < 0) {
+-			me->stopped = true;
+-			GIT_ASSERT_WITH_RETVAL(git_packbuilder__progress_lock(me->pb) == 0, NULL);
+-			me->working = false;
+-			git_cond_signal(&me->pb->progress_cond);
+-			GIT_ASSERT_WITH_RETVAL(git_packbuilder__progress_unlock(me->pb) == 0, NULL);
+-			return NULL;
+-		}
++	return find_deltas(all->pb, all->list + from, &len, all->window, all->depth, is_alone);
++}
++
++#ifdef GIT_THREADS
++
++static void *search_pieces(void *arg)
++{
++	struct searchers *all = arg;
++	git_packbuilder *pb = all->pb;
++
++	if (git_packbuilder__progress_lock(pb) != 0)
++		return NULL;
+ 
+-		GIT_ASSERT_WITH_RETVAL(git_packbuilder__progress_lock(me->pb) == 0, NULL);
+-		me->working = 0;
+-		git_cond_signal(&me->pb->progress_cond);
+-		GIT_ASSERT_WITH_RETVAL(git_packbuilder__progress_unlock(me->pb) == 0, NULL);
++	while (all->next < all->nr_pieces && !git_atomic32_get(&pb->stopped)) {
++		size_t nth = all->next++;
++		int error;
+ 
+-		if (git_mutex_lock(&me->mutex)) {
+-			git_error_set(GIT_ERROR_THREAD, "unable to lock packfile condition mutex");
++		git_packbuilder__progress_unlock(pb);
++		error = search_piece(all, nth, false);
++
++		if (git_packbuilder__progress_lock(pb) != 0)
+ 			return NULL;
++
++		/* (the first error is the one that is told) */
++		if (error < 0 && !git_atomic32_get(&pb->stopped)) {
++			all->error = error;
++			git_error_save(&all->why);
++			git_atomic32_set(&pb->stopped, 1);
+ 		}
++	}
+ 
+-		while (!me->data_ready)
+-			git_cond_wait(&me->cond, &me->mutex);
++	all->at_work--;
++	git_cond_signal(&pb->progress_cond);
++	git_packbuilder__progress_unlock(pb);
++	return NULL;
++}
+ 
+-		/*
+-		 * We must not set ->data_ready before we wait on the
+-		 * condition because the main thread may have set it to 1
+-		 * before we get here. In order to be sure that new
+-		 * work is available if we see 1 in ->data_ready, it
+-		 * was initialized to 0 before this thread was spawned
+-		 * and we reset it to 0 right away.
+-		 */
+-		me->data_ready = 0;
+-		git_mutex_unlock(&me->mutex);
++static int search_with_threads(struct searchers *all, size_t nr_threads)
++{
++	git_packbuilder *pb = all->pb;
++	git_thread *threads;
++	size_t i, started = 0;
++	int error = 0;
++
++	threads = git__calloc(nr_threads, sizeof(*threads));
++	GIT_ERROR_CHECK_ALLOC(threads);
++
++	git_atomic32_set(&pb->stopped, 0);
++	GIT_ASSERT(git_packbuilder__progress_lock(pb) == 0);
++
++	for (i = 0; i < nr_threads; i++) {
++		if (start_thread(&threads[i], search_pieces, all) != 0)
++			break;
++
++		started++;
++		all->at_work++;
+ 	}
+-	/* leave ->working 1 so that this doesn't get more work assigned */
+-	return NULL;
++
++	while (all->at_work) {
++		uint32_t count = pb->nr_deltified;
++
++		git_cond_wait(&pb->progress_cond, &pb->progress_mutex);
++
++		if (error < 0)
++			continue;
++
++		git_packbuilder__progress_unlock(pb);
++
++		if ((error = git_server_wait__check(0, 0)) < 0 ||
++		    (error = report_delta_progress(pb, count, false)) < 0)
++			git_atomic32_set(&pb->stopped, 1);
++
++		git_packbuilder__progress_lock(pb);
++	}
++
++	git_packbuilder__progress_unlock(pb);
++
++	for (i = 0; i < started; i++)
++		git_thread_join(&threads[i], NULL);
++
++	git__free(threads);
++
++	if (!error && all->error < 0) {
++		git_error_restore(all->why);
++		return all->error;
++	}
++
++	git_error_free(all->why);
++
++	/* (no thread to be had: what is left is done here) */
++	while (!error && all->next < all->nr_pieces)
++		error = search_piece(all, all->next++, true);
++
++	return error;
+ }
+ 
++#endif
++
+ static int ll_find_deltas(git_packbuilder *pb, git_pobject **list,
+ 			  size_t list_size, size_t window, size_t depth)
+ {
+-	struct thread_params *p;
++	struct searchers all = { pb, list };
++	uint64_t bytes = 0;
++	size_t threads, i;
++	int error = 0;
++
++	all.window = window;
++	all.depth = depth;
++	cut_into_pieces(&all, list_size);
++
++	for (i = 0; i < list_size; i++)
++		bytes += list[i]->size;
++
++	threads = threads_for(pb, all.nr_pieces, bytes);
++
++#ifdef GIT_THREADS
++	if (threads > 1)
++		return search_with_threads(&all, threads);
++#endif
++
++	GIT_UNUSED(threads);
++
++	while (!error && all.next < all.nr_pieces)
++		error = search_piece(&all, all.next++, true);
++
++	return error;
++}
++
 +/* Simple Git Desktop: from here to git_packbuilder__prepare, what can be copied (README.md, patch 31) */
 +
 +static void release_packs(git_packbuilder *pb)
 +{
 +	struct git_pack_file *p;
-+	size_t i;
-+
+ 	size_t i;
+-	int ret, active_threads = 0;
+ 
+-	if (!pb->nr_threads)
+-		pb->nr_threads = git__online_cpus();
 +	git_vector_foreach(&pb->packs, i, p)
 +		git_mwindow_put_pack(p);
 +
@@ -11646,12 +12714,16 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
 +			git_mwindow_put_pack(e.p);
 +			return error;
 +		}
-+
+ 
+-	if (pb->nr_threads <= 1) {
+-		return find_deltas(pb, list, &list_size, window, depth);
 +		last = po->pack = e.p;
 +		po->pack_offset = e.offset;
 +		list[(*len)++] = po;
-+	}
-+
+ 	}
+ 
+-	p = git__mallocarray(pb->nr_threads, sizeof(*p));
+-	GIT_ERROR_CHECK_ALLOC(p);
 +	git_error_clear();
 +	git__tsort((void **)list, *len, by_pack_and_offset);
 +	return 0;
@@ -11673,13 +12745,19 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
 +		po->copy = 1;
 +	}
 +}
-+
+ 
+-	/* Partition the work among the threads */
+-	for (i = 0; i < pb->nr_threads; ++i) {
+-		size_t sub_size = list_size / (pb->nr_threads - i);
 +static int by_base_offset(const void *_a, const void *_b)
 +{
 +	const git_pobject *a = _a, *b = _b;
 +	return a->offset < b->offset ? -1 : (a->offset > b->offset);
 +}
-+
+ 
+-		/* don't use too small segments or no deltas will be found */
+-		if (sub_size < 2*window && i+1 < pb->nr_threads)
+-			sub_size = 0;
 +/* The objects of one pack: which of its entries are what is needed here. */
 +static int find_copies_in(git_packbuilder *pb, git_pobject **list, size_t len)
 +{
@@ -11688,23 +12766,42 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
 +	git_pobject **orphans = NULL;
 +	size_t i, n = 0, nr_orphans = 0;
 +	int error = 0;
-+
+ 
+-		p[i].pb = pb;
+-		p[i].window = window;
+-		p[i].depth = depth;
+-		p[i].working = 1;
+-		p[i].data_ready = 0;
+-		p[i].stopped = 0;
 +	places = git__calloc(len, sizeof(*places));
 +	orphans = git__calloc(len, sizeof(*orphans));
-+
+ 
+-		/* try to split chunks on "path" boundaries */
+-		while (sub_size && sub_size < list_size &&
+-		       list[sub_size]->hash &&
+-		       list[sub_size]->hash == list[sub_size-1]->hash)
+-			sub_size++;
 +	if (!places || !orphans) {
 +		error = -1;
 +		goto done;
 +	}
-+
+ 
+-		p[i].list = list;
+-		p[i].list_size = sub_size;
+-		p[i].remaining = sub_size;
 +	for (i = 0; i < len; i++) {
 +		if (n && places[n - 1].offset == list[i]->pack_offset)
 +			continue;
-+
+ 
+-		list += sub_size;
+-		list_size -= sub_size;
 +		places[n].offset = list[i]->pack_offset;
 +		places[n++].payload = list[i];
-+	}
-+
+ 	}
+ 
+-	/* Start work threads */
+-	for (i = 0; i < pb->nr_threads; ++i) {
+-		if (!p[i].list_size)
 +	/* (without a CRC, or with a pack that can't be read, nothing is copied) */
 +	if (git_packfile_find_places(p, places, n) < 0)
 +		goto done;
@@ -11722,13 +12819,20 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
 +		    git_packfile_nth_id(&id, p, place->nth) < 0 ||
 +		    !git_oid_equal(&id, &po->id) ||
 +		    git_packfile_read_entry_head(&head, p, place->offset, place->end) < 0)
-+			continue;
-+
+ 			continue;
+ 
+-		git_mutex_init(&p[i].mutex);
+-		git_cond_init(&p[i].cond);
 +		po->pack_end = place->end;
 +		po->pack_data = head.data;
 +		po->pack_crc = place->crc;
-+
-+		switch (head.type) {
+ 
+-		ret = git_thread_create(&p[i].thread,
+-					threaded_find_deltas, &p[i]);
+-		if (ret) {
+-			git_error_set(GIT_ERROR_THREAD, "unable to create thread");
+-			return -1;
++		switch ((int)head.type) {
 +		case GIT_PACKFILE_REF_DELTA:
 +			po->delta_size = head.size;
 +
@@ -11748,9 +12852,35 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
 +			break;
 +		default:
 +			po->copy = (head.type == po->type && head.size == po->size);
-+		}
-+	}
-+
+ 		}
+-		active_threads++;
+ 	}
+ 
+-	/*
+-	 * Now let's wait for work completion.  Each time a thread is done
+-	 * with its work, we steal half of the remaining work from the
+-	 * thread with the largest number of unprocessed objects and give
+-	 * it to that newly idle thread.  This ensure good load balancing
+-	 * until the remaining object list segments are simply too short
+-	 * to be worth splitting anymore.
+-	 */
+-	while (active_threads) {
+-		struct thread_params *target = NULL;
+-		struct thread_params *victim = NULL;
+-		size_t sub_size = 0;
+-
+-		/* Start by locating a thread that has transitioned its
+-		 * 'working' flag from 1 -> 0. This indicates that it is
+-		 * ready to receive more work using our work-stealing
+-		 * algorithm. */
+-		GIT_ASSERT(git_packbuilder__progress_lock(pb) == 0);
+-		for (;;) {
+-			for (i = 0; !target && i < pb->nr_threads; i++)
+-				if (!p[i].working)
+-					target = &p[i];
+-			if (target)
+-				break;
+-			git_cond_wait(&pb->progress_cond, &pb->progress_mutex);
 +	/* A base that isn't taken from this pack can be taken from another one. */
 +	if (!nr_orphans || pb->packs.length < 2)
 +		goto done;
@@ -11799,18 +12929,55 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
 +			po->recursing = 1;
 +			last = po;
 +			po = po->delta;
-+		}
-+
+ 		}
+ 
+-		/* At this point we hold the progress lock and have located
+-		 * a thread to receive more work. We still need to locate a
+-		 * thread from which to steal work (the victim). */
+-		for (i = 0; i < pb->nr_threads; i++)
+-			if (p[i].remaining > 2*window &&
+-			    (!victim || victim->remaining < p[i].remaining))
+-				victim = &p[i];
+-
+-		if (victim && !target->stopped) {
+-			sub_size = victim->remaining / 2;
+-			list = victim->list + victim->list_size - sub_size;
+-			while (sub_size && list[0]->hash &&
+-			       list[0]->hash == list[-1]->hash) {
+-				list++;
+-				sub_size--;
+-			}
+-			if (!sub_size) {
+-				/*
+-				 * It is possible for some "paths" to have
+-				 * so many objects that no hash boundary
+-				 * might be found.  Let's just steal the
+-				 * exact half in that case.
+-				 */
+-				sub_size = victim->remaining / 2;
+-				list -= sub_size;
+-			}
+-			target->list = list;
+-			victim->list_size -= sub_size;
+-			victim->remaining -= sub_size;
 +		if (po && po->recursing) {
 +			last->delta = NULL;
 +			last->copy = 0;
 +			last->pack = NULL;
-+		}
-+
+ 		}
+-		target->list_size = sub_size;
+-		target->remaining = sub_size;
+-		target->working = 1; /* even when target->stopped, so that we don't process this thread again */
+-		GIT_ASSERT(git_packbuilder__progress_unlock(pb) == 0);
+ 
+-		if (git_mutex_lock(&target->mutex)) {
+-			git_error_set(GIT_ERROR_THREAD, "unable to lock packfile condition mutex");
+-			git__free(p);
+-			return -1;
 +		for (po = first; po && po->recursing; po = po->delta) {
 +			po->recursing = 0;
 +			po->filled = 1;
-+		}
+ 		}
 +	}
 +}
 +
@@ -11819,9 +12986,18 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
 +	git_pobject **list;
 +	size_t i, from, len;
 +	int error;
-+
+ 
+-		target->data_ready = 1;
+-		git_cond_signal(&target->cond);
+-		git_mutex_unlock(&target->mutex);
 +	release_packs(pb);
-+
+ 
+-		if (target->stopped || !sub_size) {
+-			git_thread_join(&target->thread, NULL);
+-			git_cond_free(&target->cond);
+-			git_mutex_free(&target->mutex);
+-			active_threads--;
+-		}
 +	list = git__mallocarray(pb->nr_objects, sizeof(*list));
 +	GIT_ERROR_CHECK_ALLOC(list);
 +
@@ -11836,14 +13012,20 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
 +			goto done;
 +
 +		from = i + 1;
-+	}
-+
+ 	}
+ 
+-	git__free(p);
+-	return pb->failure;
+-}
 +	/* What isn't copied counts as in no pack. */
 +	for (i = 0; i < len; i++) {
 +		if (!list[i]->copy)
 +			list[i]->pack = NULL;
 +	}
-+
+ 
+-#else
+-#define ll_find_deltas(pb, l, ls, w, d) find_deltas(pb, l, &ls, w, d)
+-#endif
 +	break_circles(pb);
 +	git_error_clear();
 +
@@ -11851,10 +13033,10 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
 +	git__free(list);
 +	return error;
 +}
-+
+ 
  int git_packbuilder__prepare(git_packbuilder *pb)
  {
- 	git_pobject **delta_list;
+@@ -1351,9 +2254,17 @@
  	size_t i, n = 0;
  	int error;
  
@@ -11873,7 +13055,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  	/*
  	 * Although we do not report progress during deltafication, we
  	 * at least report that we are in the deltafication stage
-@@ -1369,6 +1827,10 @@
+@@ -1369,6 +2280,10 @@
  	for (i = 0; i < pb->nr_objects; ++i) {
  		git_pobject *po = pb->object_list + i;
  
@@ -11884,7 +13066,95 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  		/* Make sure the item is within our size limits */
  		if (po->size < 50 || po->size > pb->big_file_threshold)
  			continue;
-@@ -1872,5 +2334,9 @@
+@@ -1380,7 +2295,7 @@
+ 		git__tsort((void **)delta_list, n, type_size_sort);
+ 		if ((error = ll_find_deltas(pb, delta_list, n,
+ 				   pb->window_size + 1,
+-				   GIT_PACK_DEPTH)) < 0) {
++				   pb->depth)) < 0) {
+ 			git__free(delta_list);
+ 			return error;
+ 		}
+@@ -1395,11 +2310,65 @@
+ 
+ #define PREPARE_PACK error = git_packbuilder__prepare(pb); if (error < 0) { return error; }
+ 
++/*
++ * Simple Git Desktop: the parts of a pack are often a few bytes long, and each
++ * call may become a packet, or costs the indexer its mapped windows. They are
++ * collected, but what waits doesn't get old while the next objects are made.
++ */
++#define JOIN_BUFLEN (64 * 1024)
++#define JOIN_MAX_AGE 100 /* ms */
++
++struct joined_writes {
++	int (*cb)(void *buf, size_t size, void *payload);
++	void *payload;
++	unsigned char *buf;
++	size_t len;
++	uint64_t since;
++};
++
++static int flush_joined(struct joined_writes *joined)
++{
++	size_t len = joined->len;
++
++	joined->len = 0;
++	return len ? joined->cb(joined->buf, len, joined->payload) : 0;
++}
++
++static int write_joined(void *buf, size_t size, void *payload)
++{
++	struct joined_writes *joined = payload;
++	uint64_t now = git_time_monotonic();
++	int error;
++
++	if (size > JOIN_BUFLEN - joined->len && (error = flush_joined(joined)) < 0)
++		return error;
++
++	if (size >= JOIN_BUFLEN)
++		return joined->cb(buf, size, joined->payload);
++
++	if (!joined->len)
++		joined->since = now;
++
++	memcpy(joined->buf + joined->len, buf, size);
++	joined->len += size;
++
++	return now - joined->since >= JOIN_MAX_AGE ? flush_joined(joined) : 0;
++}
++
+ int git_packbuilder_foreach(git_packbuilder *pb, int (*cb)(void *buf, size_t size, void *payload), void *payload)
+ {
++	struct joined_writes joined = { cb, payload };
+ 	int error;
+ 	PREPARE_PACK;
+-	return write_pack(pb, cb, payload);
++
++	joined.buf = git__malloc(JOIN_BUFLEN);
++	GIT_ERROR_CHECK_ALLOC(joined.buf);
++
++	if ((error = write_pack(pb, write_joined, &joined)) == 0)
++		error = flush_joined(&joined);
++
++	git__free(joined.buf);
++	return error;
+ }
+ 
+ int git_packbuilder__write_buf(git_str *buf, git_packbuilder *pb)
+@@ -1418,7 +2387,10 @@
+ static int write_cb(void *buf, size_t len, void *payload)
+ {
+ 	struct pack_write_context *ctx = payload;
+-	return git_indexer_append(ctx->indexer, buf, len, ctx->stats);
++	int error = git_indexer_append(ctx->indexer, buf, len, ctx->stats);
++
++	/* Simple Git Desktop: a cancel while the last part was read, too */
++	return error < 0 ? error : git_server_wait__check(0, 0);
+ }
+ 
+ int git_packbuilder_write(
+@@ -1872,5 +2844,9 @@
  
  	git__free(pb->pack_name);
  
@@ -11925,6 +13195,20 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  #ifndef GIT_DEPRECATE_HARD
  	git_oid pack_oid; /* hash of written pack */
  #endif
+@@ -98,6 +111,13 @@
+ 
+ 	unsigned int nr_threads; /* nr of threads to use */
+ 
++	/* Simple Git Desktop */
++	int config_threads; /* pack.threads, or -1 */
++	size_t depth; /* pack.depth */
++	int compression; /* pack.compression, or core.compression */
++	git_atomic32 stopped; /* for the threads: cancelled, or another one failed */
++	uint64_t last_look; /* when the thread that waits for them was woken to look for a cancel */
++
+ 	git_packbuilder_progress progress_cb;
+ 	void *payload;
+ 
 --- a/libgit2/src/libgit2/pack.c
 +++ b/libgit2/src/libgit2/pack.c
 @@ -1672,3 +1672,160 @@
@@ -12135,6 +13419,30 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  int git_pack_foreach_entry(
  		struct git_pack_file *p,
  		git_odb_foreach_cb cb,
+--- a/libgit2/src/libgit2/transports/local.c
++++ b/libgit2/src/libgit2/transports/local.c
+@@ -19,6 +19,7 @@
+ #include "hashmap_oid.h"
+ #include "oidarray.h"
+ #include "pool.h"
++#include "streams/socket.h"
+ 
+ #include "git2/types.h"
+ #include "git2/net.h"
+@@ -384,9 +385,11 @@
+ static int transfer_to_push_transfer(const git_indexer_progress *stats, void *payload)
+ {
+ 	const git_remote_callbacks *cbs = payload;
++	int error;
+ 
+-	if (!cbs || !cbs->push_transfer_progress)
+-		return 0;
++	/* Simple Git Desktop: a cancel is also noticed after the last object, while deltas are resolved (README.md, patch 31) */
++	if ((error = git_server_wait__check(0, 0)) < 0 || !cbs || !cbs->push_transfer_progress)
++		return error;
+ 
+ 	return cbs->push_transfer_progress(stats->received_objects, stats->total_objects, stats->received_bytes,
+ 					   cbs->payload);
 ```
 
 ### 55. transports/winhttp.c (a push that is refused by its own request, on Windows)
@@ -12638,6 +13946,406 @@ Tests, on Windows: `cargo test -p sgd_core --test native_http_settings` (with `S
  				git__free(location8);
  				return error;
  			}
+```
+
+### 67. pack-objects.c (a tag that leads nowhere does not stop a pack)
+
+Before a pack is written its objects are put in order, those a tag names first. Every tag was read for that with
+`git_tag_foreach`, which stops at the first one that can't be followed: a symbolic tag to a reference that is not there, or to
+itself. The pack was not written then, so a push of any branch failed, where Git goes on. Such a tag is left out of the order now.
+What is in the pack does not depend on the tags.
+
+Test: `cargo test -p sgd_core --test native_broken_loose` (`a_push_the_status_and_the_lists_go_on_as_gits_do`).
+
+```diff
+--- a/libgit2/src/libgit2/pack-objects.c
++++ b/libgit2/src/libgit2/pack-objects.c
+@@ -694,14 +694,25 @@ static void add_family_to_write_order(git_pobject **wo, size_t *endp,
+ 	add_descendants_to_write_order(wo, endp, root);
+ }
+ 
+-static int cb_tag_foreach(const char *name, git_oid *oid, void *data)
++/*
++ * Simple Git Desktop: the tags only say in which order the objects go out, so one
++ * that leads nowhere is left out. git_tag_foreach stops at it, and with it the pack.
++ */
++static int cb_tag_foreach(const char *name, void *data)
+ {
+ 	git_packbuilder *pb = data;
+ 	git_pobject *po;
++	git_oid oid;
++
++	if (git__prefixcmp(name, GIT_REFS_TAGS_DIR) != 0)
++		return 0;
+ 
+-	GIT_UNUSED(name);
++	if (git_reference_name_to_id(&oid, pb->repo, name) < 0) {
++		git_error_clear();
++		return 0;
++	}
+ 
+-	if (git_packbuilder_pobjectmap_get(&po, &pb->object_ix, oid) != 0)
++	if (git_packbuilder_pobjectmap_get(&po, &pb->object_ix, &oid) != 0)
+ 		return 0;
+ 
+ 	po->tagged = 1;
+@@ -749,7 +760,7 @@ static int compute_write_order(git_pobject ***out, git_packbuilder *pb)
+ 	/*
+ 	 * Mark objects that are at the tip of tags.
+ 	 */
+-	if (git_tag_foreach(pb->repo, &cb_tag_foreach, pb) < 0) {
++	if (git_reference_foreach_name(pb->repo, &cb_tag_foreach, pb) < 0) {
+ 		git__free(wo);
+ 		return -1;
+ 	}
+```
+
+### 68. transports/winhttp.c (a push that breaks off because the server refuses it unread, on Windows)
+
+A server that refuses a push before it has read it answers and closes the connection. WinHTTP fails to write the rest then, and a
+look for the answer (patch 55) fails, too: seen in a run on GitHub. (The likely reason, not measured: the connection is reset, and
+Windows drops what has come on it.) The push was told as one that may have arrived, and a sign-in the server had asked for was not
+sent.
+
+- The end of a push decides: as long as WinHTTP was never given the last part, the server has no push, and the application is told
+  so. Once it was given, "may have arrived" stays, also when that very call fails.
+- A push that is kept (patch 55) is followed by the request of 4 bytes that a large push begins with. When that settles a sign-in,
+  the push goes again, once, in the same way as the first time. When it is refused, that is the reason that is told. When it is
+  not, the connection was at fault, and the push is not sent again.
+- A large one is not kept, and the reason can be lost: then the error of the connection is told.
+- What is collected for a chunk goes out only when more follows. So the checksum a pack ends with is never in a chunk that fails
+  while the pack is still being written.
+
+Compiled, and not run on Windows yet. Test there: `native_push_connection` (`sign_in`).
+
+```diff
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -170,13 +170,16 @@ typedef struct {
+ 	winhttp_exchange *exchange;
+ 	git_str push; /* Simple Git Desktop: what is pushed, while it can be sent again */
+ 	size_t keep; /* Simple Git Desktop: how much of it `push` may hold */
++	size_t handed; /* Simple Git Desktop: how much of `push` WinHTTP was given, the part that failed included */
+ 	unsigned sent_request : 1,
+ 		received_response : 1,
+ 		chunked : 1,
+ 		is_push : 1,
+ 		is_ask : 1, /* the small request before a large push */
+ 		answered : 1, /* the answer to a push is there: nothing more is sent */
+-		resend : 1; /* WinHTTP wants the request again, for its sign-in */
++		resend : 1, /* WinHTTP wants the request again, for its sign-in */
++		signed_in : 1, /* a sign-in was asked for, and there is one */
++		cut_off : 1; /* the push broke off once, and was looked into */
+ } winhttp_stream;
+ 
+ typedef struct {
+@@ -1128,6 +1131,7 @@ static int push_buffer(winhttp_stream *s, size_t len, const char *what)
+ 		if (!s->is_ask)
+ 			git_server_wait__tell(GIT_SERVER_WAIT_PUSH_SENDING);
+ 
++		s->handed += len;
+ 		error = winhttp_wait(s, WinHttpWriteData(s->request, x->buffer, (DWORD)len, moved_bytes(s)), false);
+ 	}
+ 
+@@ -1727,6 +1731,46 @@ static int push_reconnect(winhttp_subtransport *t)
+ 	return winhttp_connect(t);
+ }
+ 
++static int push_ask(winhttp_stream *s);
++
++/*
++ * Simple Git Desktop: a push could not be sent to its end. A server that refuses
++ * it unread closes the connection, and its answer can't be read then. As long as
++ * WinHTTP was never given the last part the server has no push, so a request of
++ * 4 bytes may ask what it wants. 0 when that settled a sign-in: the
++ * push goes again then, and only then, and once.
++ */
++static int push_cut_off(winhttp_stream *s, int error)
++{
++	git_error *first = NULL;
++	int asked;
++
++	/* (a cancel, a time limit; the last part may have arrived) */
++	if (error != -1 || s->is_ask || s->handed >= s->push.size)
++		return error;
++
++	git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
++
++	if (s->cut_off || git_error_save(&first) < 0)
++		return error;
++
++	s->cut_off = 1;
++	s->signed_in = 0;
++	winhttp_stream_close(s);
++
++	if ((asked = push_reconnect(OWNING_SUBTRANSPORT(s))) == 0)
++		asked = push_ask(s);
++
++	if (asked < 0 || s->signed_in) {
++		git_error_free(first);
++		return asked;
++	}
++
++	/* it would take a push: the connection was at fault */
++	git_error_restore(first);
++	return error;
++}
++
+ static int winhttp_stream_read(
+ 	git_smart_subtransport_stream *stream,
+ 	char *buffer,
+@@ -1784,8 +1828,14 @@ replay:
+ 				return error;
+ 		}
+ 		else if (s->is_push) {
+-			if ((error = send_data(s, s->push.ptr, s->push.size)) < 0)
+-				return error;
++			s->handed = 0;
++
++			if ((error = send_data(s, s->push.ptr, s->push.size)) < 0) {
++				if ((error = push_cut_off(s, error)) < 0)
++					return error;
++
++				goto replay;
++			}
+ 		}
+ 		else if (s->post_body) {
+ 			char *buffer;
+@@ -2011,6 +2061,7 @@ replay:
+ 				return error;
+ 			} else if (!error) {
+ 				GIT_ASSERT(t->server.cred);
++				s->signed_in = 1;
+ 				winhttp_stream_close(s);
+ 
+ 				if (s->is_push && push_reconnect(t) < 0)
+@@ -2030,6 +2081,7 @@ replay:
+ 				return error;
+ 			} else if (!error) {
+ 				GIT_ASSERT(t->proxy.cred);
++				s->signed_in = 1;
+ 				winhttp_stream_close(s);
+ 
+ 				if (s->is_push && push_reconnect(t) < 0)
+@@ -2308,18 +2360,16 @@ static int winhttp_stream_write_chunked(
+ 		buffer += count;
+ 		len -= count;
+ 
+-		/* Is the buffer full? If so, then flush */
+-		if (CACHED_POST_BODY_BUF_SIZE == s->chunk_buffer_len) {
++		/*
++		 * Is the buffer full? If so, then flush. Simple Git Desktop: only when
++		 * more follows, so what is flushed here is never the end of a push.
++		 */
++		if (CACHED_POST_BODY_BUF_SIZE == s->chunk_buffer_len && len > 0) {
+ 			if ((error = write_chunk(s, s->chunk_buffer, s->chunk_buffer_len)) < 0)
+ 				return error;
+ 
+-			s->chunk_buffer_len = 0;
+-
+-			/* Is there any remaining data from the source? */
+-			if (len > 0) {
+-				memcpy(s->chunk_buffer, buffer, len);
+-				s->chunk_buffer_len = (unsigned int)len;
+-			}
++			memcpy(s->chunk_buffer, buffer, len);
++			s->chunk_buffer_len = (unsigned int)len;
+ 		}
+ 	}
+ 
+@@ -2393,6 +2443,7 @@ static int push_ask(winhttp_stream *s)
+ 		}
+ 
+ 		settled = ask->received_response;
++		s->signed_in |= ask->signed_in;
+ 		winhttp_stream_free(&ask->parent);
+ 
+ 		if (!error || error == GIT_EUSER)
+@@ -2411,6 +2462,24 @@ static int push_ask(winhttp_stream *s)
+ 	return error;
+ }
+ 
++/*
++ * Simple Git Desktop: a pack ends with its checksum, which is written by itself
++ * and goes out in winhttp_stream_read. So whatever fails here, the server has no
++ * whole pack. (A deletion has none, and is so short that it goes out there, too.)
++ */
++static int push_write_chunked(
++	git_smart_subtransport_stream *stream,
++	const char *buffer,
++	size_t len)
++{
++	int error = winhttp_stream_write_chunked(stream, buffer, len);
++
++	if (error == -1)
++		git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
++
++	return error;
++}
++
+ static int winhttp_push_write(
+ 	git_smart_subtransport_stream *stream,
+ 	const char *buffer,
+@@ -2428,13 +2497,13 @@ static int winhttp_push_write(
+ 
+ 		s->chunked = 1;
+ 
+-		if ((error = winhttp_stream_write_chunked(stream, s->push.ptr, s->push.size)) < 0)
++		if ((error = push_write_chunked(stream, s->push.ptr, s->push.size)) < 0)
+ 			return error;
+ 
+ 		git_str_dispose(&s->push);
+ 	}
+ 
+-	return winhttp_stream_write_chunked(stream, buffer, len);
++	return push_write_chunked(stream, buffer, len);
+ }
+ 
+ static int winhttp_uploadpack_ls(
+```
+
+### 69. indexer.c (a pack that is there already, on Windows)
+
+When a fetch finds that something is missing it asks once more, and may get the pack it already has. On Windows a file that is open
+can't be replaced, so moving the pack to its place failed, without words ("no error"). (That this is the pack's own rename is read
+from the source: it is the only step there that failed without words.) When the pack of that name is there with the same size, and it and
+its index are whole (all of both is read, and their checksums are the ones of the new files), it stays, and the new copy goes. A
+damaged one never counts: the fetch fails then, with words, as after any other failure of that step.
+
+Compiled, and not run on Windows yet. Tests there: `native_whole_history`
+(`a_server_that_does_not_send_everything_changes_no_reference`) and `native_built_on`
+(`a_pack_is_marked_when_its_remote_has_what_is_missing`).
+
+```diff
+--- a/libgit2/src/libgit2/indexer.c
++++ b/libgit2/src/libgit2/indexer.c
+@@ -1574,6 +1574,65 @@ static int update_header_and_rehash(git_indexer *idx, git_indexer_progress *stat
+ 	return 0;
+ }
+ 
++#define WHOLE_PIECE (64 * 1024)
++
++/*
++ * Simple Git Desktop: whether the file ends with this checksum, and it is the
++ * one of all that is before it.
++ */
++static bool is_whole(const char *path, const unsigned char *checksum, git_indexer *idx)
++{
++	git_hash_algorithm_t algorithm = indexer_hash_algorithm(idx);
++	size_t size = git_hash_size(algorithm), left, part;
++	unsigned char end[GIT_HASH_MAX_SIZE], found[GIT_HASH_MAX_SIZE];
++	git_hash_ctx ctx;
++	struct stat st;
++	char *buffer = NULL;
++	bool whole = false;
++	int fd;
++
++	if (p_stat(path, &st) < 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size <= size ||
++	    (uint64_t)st.st_size > SIZE_MAX || git_hash_ctx_init(&ctx, algorithm) < 0)
++		return false;
++
++	if ((fd = p_open(path, O_RDONLY)) < 0 || (buffer = git__malloc(WHOLE_PIECE)) == NULL)
++		goto done;
++
++	for (left = (size_t)st.st_size - size; left > 0; left -= part) {
++		part = min(left, WHOLE_PIECE);
++
++		if (p_read(fd, buffer, part) != (ssize_t)part ||
++		    git_hash_update(&ctx, buffer, part) < 0)
++			goto done;
++	}
++
++	whole = p_read(fd, end, size) == (ssize_t)size &&
++		git_hash_final(found, &ctx) == 0 &&
++		!memcmp(end, checksum, size) && !memcmp(found, checksum, size);
++
++done:
++	if (fd >= 0)
++		p_close(fd);
++	git__free(buffer);
++	git_hash_ctx_cleanup(&ctx);
++	return whole;
++}
++
++/*
++ * Simple Git Desktop: on Windows a pack that is open can't be replaced. When the
++ * same one is there already, whole and with the same index, it stays; a damaged
++ * one never does.
++ */
++static bool is_there_already(git_indexer *idx, git_str *path, const unsigned char *index_checksum)
++{
++	struct stat st;
++
++	return index_path(path, idx, ".idx") == 0 &&
++		is_whole(path->ptr, index_checksum, idx) &&
++		index_path(path, idx, ".pack") == 0 &&
++		p_stat(path->ptr, &st) == 0 &&
++		(uint64_t)st.st_size == (uint64_t)idx->pack->mwf.size &&
++		is_whole(path->ptr, idx->checksum, idx);
++}
++
+ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
+ {
+ 	git_mwindow *w = NULL;
+@@ -1738,8 +1797,12 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
+ 		goto on_error;
+ 
+ 	/* Commit file */
+-	if (git_filebuf_commit_at(&index_file, filename.ptr) < 0)
+-		goto on_error;
++	if (git_filebuf_commit_at(&index_file, filename.ptr) < 0) {
++		if (!is_there_already(idx, &filename, checksum))
++			goto on_error;
++
++		git_error_clear();
++	}
+ 
+ 	if (git_mwindow_free_all(&idx->pack->mwf) < 0)
+ 		goto on_error;
+@@ -1776,8 +1839,15 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
+ 		goto on_error;
+ 
+ 	/* And don't forget to rename the packfile to its new place. */
+-	if (p_rename(idx->pack->pack_name, git_str_cstr(&filename)) < 0)
+-		goto on_error;
++	if (p_rename(idx->pack->pack_name, git_str_cstr(&filename)) < 0) {
++		git_error_set(GIT_ERROR_OS, "failed to rename the pack to '%s'", git_str_cstr(&filename));
++
++		if (!is_there_already(idx, &filename, checksum))
++			goto on_error;
++
++		git_error_clear();
++		p_unlink(idx->pack->pack_name);
++	}
+ 
+ 	/* And fsync the parent directory if we're asked to. */
+ 	if ((idx->fsync_how & P_FSYNC_HOW_FOLDER) &&
+```
+
+### 71. transports/http.c (a cancel after a push is collected and before it goes out)
+
+A push of up to `http.postBuffer` is collected and goes out as one request (patch 54). Its pack is written in one piece when it is
+small (patch 31), so a cancel that comes with the first progress was looked at only when the push was on its way: the server could get
+it, and the person was told that it may have arrived. Now it is looked at before each time the push goes out. Then nothing is
+sent, and the push is just cancelled.
+
+Test: `cargo test -p sgd_core --test native_g2` with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`
+(`a_cancel_after_the_point_of_no_return_does_not_turn_a_finished_push_into_a_cancelled_one`).
+
+```diff
+--- a/libgit2/src/libgit2/transports/http.c
++++ b/libgit2/src/libgit2/transports/http.c
+@@ -900,6 +900,10 @@ static int push_start(http_stream *stream, bool whole)
+ 		git_http_response_dispose(&response);
+ 		git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
+ 
++		/* (a cancel while the push was collected: nothing of it is out) */
++		if ((error = git_server_wait__check(0, 0)) < 0)
++			goto done;
++
+ 		if ((error = generate_request(&url, &request, stream, stream->body.size)) < 0)
+ 			goto done;
+ 
 ```
 
 ## Licence

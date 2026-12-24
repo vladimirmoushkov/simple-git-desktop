@@ -86,6 +86,36 @@ fn what_appears_or_moves_while_the_hook_runs_is_not_overwritten() {
     }
 }
 
+/// A lock file that a killed program left: Git and the engine stop, write nothing in an atomic fetch, leave the file, and say
+/// that it exists.
+#[test]
+fn a_lock_file_that_was_left_stops_the_fetch_and_is_named() {
+    for with_a_hook in [false, true] {
+        for who in ["git", "fetch", "pull"] {
+            let case = format!("{who}, hook {with_a_hook}");
+            let sandbox = Sandbox::new("lock_left");
+            let (clone, _) = behind(&sandbox);
+            if with_a_hook {
+                hook(&clone, "never", "refs/heads/none", "none");
+            }
+            let before = git_ok(&clone, &["for-each-ref"]);
+            write(&clone, ".git/refs/remotes/origin/new.lock", "");
+            let said = if who == "git" {
+                let done = git_try(&clone, &["fetch", "--atomic"]);
+                assert!(!done.ok(), "{case}");
+                done.text()
+            } else {
+                ours(&clone, who == "pull").expect_err(&case)
+            };
+            assert!(said.contains("new.lock") && said.to_lowercase().contains("file exists"), "{case}: {said}");
+            assert!(clone.join(".git/refs/remotes/origin/new.lock").exists(), "{case}");
+            if who != "pull" {
+                assert_eq!(git_ok(&clone, &["for-each-ref"]), before, "{case}");
+            }
+        }
+    }
+}
+
 #[test]
 fn git_refuses_the_branch_that_moved_and_overwrites_what_appeared() {
     if !git_announces_preparing() {

@@ -769,6 +769,8 @@ fn include_if_a_leading_slash_matches_no_folder_on_a_drive() {
             drives: std::ffi::c_int,
         ) -> std::ffi::c_int;
     }
+    // (libgit2 has no memory to give before something has started it, and this test may be the first of the program)
+    drop(git2::Config::new().unwrap());
     let matches = |condition: &str, path: &str, any_case: bool, drives: bool| {
         let (condition, path) = (std::ffi::CString::new(condition).unwrap(), std::ffi::CString::new(path).unwrap());
         // SAFETY: both texts end with a zero byte and live until the call returns

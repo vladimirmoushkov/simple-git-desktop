@@ -66,7 +66,8 @@ mod tests {
             "native_write/worktree_writer.rs",
             "stamp.rs",
         ] {
-            let text = std::fs::read_to_string(source.join(file)).unwrap();
+            // (Git for Windows can check the source out with its own line ends)
+            let text = std::fs::read_to_string(source.join(file)).unwrap().replace("\r\n", "\n");
             let code = text.split("#[cfg(test)]\nmod ").next().unwrap();
             for (number, line) in code.lines().enumerate() {
                 assert!(!line.contains("ErrorKind::NotFound"), "{file}:{}: ask not_there: {line}", number + 1);

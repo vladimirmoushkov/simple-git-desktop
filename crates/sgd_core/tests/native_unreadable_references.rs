@@ -75,6 +75,15 @@ fn hide(clone: &Path) -> impl Fn() + use<> {
     }
 }
 
+/// Git stops at a `packed-refs` that is a folder. Not on Windows: Git for Windows (2.56 on GitHub's computers) takes it for no
+/// file, fetches, and writes every branch as a new one. The engine must stop there, too, or it would do the same.
+fn git_stops(clone: &Path, what: &str) {
+    if cfg!(unix) {
+        let theirs = git_try(clone, &["fetch", "--atomic"]);
+        assert!(!theirs.ok() && theirs.text().contains("packed-refs"), "{what}: {}", theirs.text());
+    }
+}
+
 const RULES: [&str; 2] = ["refs/heads/*:refs/remotes/origin/*", "+refs/heads/*:refs/remotes/origin/*"];
 
 /// Every rule, way, hook and prune.
@@ -103,8 +112,7 @@ fn a_fetch_that_cannot_read_packed_refs_changes_nothing() {
                 // (a repository that was opened before: the first look is that of the write)
                 let at = location(&clone);
                 let back = hide(&clone);
-                let theirs = git_try(&clone, &["fetch", "--atomic"]);
-                assert!(!theirs.ok() && theirs.text().contains("packed-refs"), "{what}: {}", theirs.text());
+                git_stops(&clone, &what);
                 let answer = ours(&at, way);
                 back();
                 answer
@@ -340,8 +348,7 @@ fn a_prune_beside_negative_rules_deletes_nothing_when_a_reference_cannot_be_read
                 let answer = match damage {
                     None => {
                         let back = hide(&clone);
-                        let theirs = git_try(&clone, &["fetch", "--atomic"]);
-                        assert!(!theirs.ok(), "{what}: {}", theirs.text());
+                        git_stops(&clone, &what);
                         let answer = ours(&at, way);
                         back();
                         answer

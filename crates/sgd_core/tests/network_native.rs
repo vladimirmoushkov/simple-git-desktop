@@ -628,6 +628,29 @@ fn a_pre_push_hook_with_no_shell_to_run_it_refuses_the_push_before_anything_is_s
     assert_eq!(references(&remote), before);
 }
 
+/// The address of a clone from a folder is the one that was typed: with a `\\` in it, too, which is a letter of the name on Linux
+/// and macOS and the separator that Windows writes. A fetch by it finds the folder again.
+#[test]
+fn a_clone_from_a_folder_keeps_its_address_as_typed() {
+    let sandbox = Sandbox::new("clone_typed_folder");
+    let name = if cfg!(windows) { "from" } else { "fr\\om" };
+    let from = sandbox.init(name);
+    sandbox.write(&from, "a.txt", "one\n");
+    sandbox.commit(&from, "one");
+    let typed = from.to_str().unwrap();
+    let addresses = [typed.to_string(), format!("{typed}{}", std::path::MAIN_SEPARATOR)];
+    for (number, address) in addresses.iter().enumerate() {
+        let [ours, theirs] = ["ours", "theirs"].map(|side| sandbox.path(&[&format!("{side}{number}")]));
+        run(&sandbox.root, &["clone", "--quiet", address, theirs.to_str().unwrap()]);
+        let git = native();
+        let place = git.clone_repository(address, &ours, &Cancel::new(), None).expect("clone");
+        let [told, expected] = [&ours, &theirs].map(|clone| run(clone, &["config", "remote.origin.url"]));
+        assert_eq!(told, expected);
+        run(&ours, &["fetch", "--quiet"]);
+        drop(place);
+    }
+}
+
 /// G2 finding 8: `url.<base>.insteadOf` decides where the engine connects, and the clone keeps the address as typed.
 #[test]
 fn instead_of_is_applied_to_clone_fetch_and_push_and_the_clone_keeps_the_typed_address() {

@@ -721,3 +721,187 @@ fn files_that_come_and_go_during_the_walk_have_one_row_at_most() {
         },
     );
 }
+
+/// On macOS a folder can list a name with its accents in pieces while the index has them in one, and the disk finds the file
+/// under both. Git looks for the name of the index, and takes the names of the folder as they are, or in one piece with
+/// `core.precomposeunicode`. (Here the folder is made to answer so; `tests/native_status_shapes.rs` is the twin on such a disk.)
+#[cfg(unix)]
+#[test]
+fn a_name_that_is_listed_in_another_spelling_is_there() {
+    use crate::same_names::AS_A_MAC;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    crate::network_stage::in_own_process(
+        "native_walk_tests::a_name_that_is_listed_in_another_spelling_is_there",
+        || {
+            let sandbox = Sandbox::new("walk_spelling");
+            let repo = sandbox.init("repo");
+            for name in [
+                "same\u{e9}.txt",
+                "touch\u{e9}.txt",
+                "edit\u{e9}.txt",
+                "mode\u{e9}.txt",
+                "gone\u{e9}.txt",
+                "type\u{e9}.txt",
+            ] {
+                sandbox.write(&repo, name, "one\n");
+                sandbox.write(&repo, &format!("in/{name}"), "one\n");
+            }
+            symlink("one", repo.join("link\u{e9}.ln")).unwrap();
+            // (this disk tells the spellings apart: these are two files, and stay two)
+            sandbox.write(&repo, "two\u{e9}.txt", "one\n");
+            sandbox.write(&repo, "twoe\u{301}.txt", "other\n");
+            symlink("one", repo.join("other\u{e9}.ln")).unwrap();
+            symlink("one", repo.join("plain\u{e9}.ln")).unwrap();
+            let submodules = ["same.\u{e9}", "moved.\u{e9}"];
+            for name in submodules {
+                let inside = sandbox.init(&format!("repo/{name}"));
+                run(&inside, &["commit", "--quiet", "--allow-empty", "-m", "one"]);
+                for (key, value) in [("path", name), ("url", "./none")] {
+                    run(&repo, &["config", "-f", ".gitmodules", &format!("submodule.{name}.{key}"), value]);
+                }
+            }
+            run(&repo, &["add", "."]);
+            run(&repo, &["commit", "--quiet", "-m", "one"]);
+            AS_A_MAC.set(true);
+            let git = common::native([]);
+            let location = git.open(&repo).unwrap();
+            let clean = crate::native::tracked_status(&git, &location).unwrap();
+            assert!(clean.changes.is_empty() && clean.unread.is_empty(), "{clean:?}");
+            AS_A_MAC.set(false);
+            let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            write_at(&repo.join("touch\u{e9}.txt"), "one\n", old);
+            write_at(&repo.join("in/touch\u{e9}.txt"), "one\n", old);
+            write_at(&repo.join("edit\u{e9}.txt"), "two\n", old);
+            write_at(&repo.join("in/edit\u{e9}.txt"), "longer\n", old);
+            for name in ["mode\u{e9}.txt", "in/mode\u{e9}.txt"] {
+                std::fs::set_permissions(repo.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            for name in ["gone\u{e9}.txt", "in/gone\u{e9}.txt", "type\u{e9}.txt", "other\u{e9}.ln", "plain\u{e9}.ln"] {
+                std::fs::remove_file(repo.join(name)).unwrap();
+            }
+            symlink("one", repo.join("type\u{e9}.txt")).unwrap();
+            symlink("two", repo.join("other\u{e9}.ln")).unwrap();
+            run(&repo.join(submodules[1]), &["commit", "--quiet", "--allow-empty", "-m", "two"]);
+            std::fs::write(repo.join("plain\u{e9}.ln"), "one").unwrap();
+            sandbox.write(&repo, "staged\u{e9}.txt", "new\n");
+            run(&repo, &["add", "staged\u{e9}.txt"]);
+            sandbox.write(&repo, "new\u{e9}.txt", "new\n");
+
+            let rows = || {
+                let status = read_status_stoppable(&git, &location, &|| false).unwrap();
+                assert!(status.unread.is_empty(), "{:?}", status.unread);
+                let changes = status.changes.into_iter();
+                changes.map(|change| (change.index_code, change.worktree_code, change.path)).collect::<Vec<_>>()
+            };
+            // (Git reads this disk as it is)
+            let by_git =
+                run(&repo, &["-c", "core.quotepath=false", "--no-optional-locks", "status", "--porcelain", "-uall"]);
+            let by_git: Vec<_> = by_git
+                .lines()
+                .map(|line| {
+                    let mut letters = line.chars().map(|letter| if letter == ' ' { '.' } else { letter });
+                    (letters.next().unwrap(), letters.next().unwrap(), line[3..].to_string())
+                })
+                .collect();
+            assert_eq!(rows(), by_git);
+            let scans = FULL_SCANS.get();
+            AS_A_MAC.set(true);
+            run(&repo, &["config", "core.precomposeunicode", "true"]);
+            let composed = rows();
+            run(&repo, &["config", "core.precomposeunicode", "false"]);
+            let in_pieces = rows();
+            AS_A_MAC.set(false);
+            assert_eq!(composed, by_git);
+            let (untracked, tracked): (Vec<_>, Vec<_>) = in_pieces.into_iter().partition(|row| row.0 == '?');
+            assert_eq!(tracked, by_git[..by_git.len() - 1], "the last one is new");
+            // every file that is there, under the name the folder lists
+            assert_eq!(untracked.len(), 17, "{untracked:?}");
+            assert!(untracked.iter().all(|row| row.2.contains("e\u{301}")), "{untracked:?}");
+            assert_eq!(FULL_SCANS.get(), scans, "our own walk answered");
+        },
+    );
+}
+
+/// The other way round, the index in pieces: Git finds the tracked file by its name and compares it, and with
+/// `core.precomposeunicode` the name that the folder lists is a new one. So one file has both rows.
+#[cfg(unix)]
+#[test]
+fn a_tracked_name_in_pieces_is_there_and_its_listed_name_is_new() {
+    use crate::same_names::AS_A_MAC;
+    let name = "native_walk_tests::a_tracked_name_in_pieces_is_there_and_its_listed_name_is_new";
+    crate::network_stage::in_own_process(name, || {
+        let sandbox = Sandbox::new("walk_spelling_pieces");
+        let repo = sandbox.init("repo");
+        for name in ["same-e\u{301}.txt", "edit-e\u{301}.txt"] {
+            sandbox.write(&repo, name, "one\n");
+        }
+        run(&repo, &["add", "."]);
+        run(&repo, &["commit", "--quiet", "-m", "one"]);
+        run(&repo, &["config", "core.precomposeunicode", "true"]);
+        let git = common::native([]);
+        let location = git.open(&repo).unwrap();
+        let rows = || {
+            let status = git.status(&location).unwrap();
+            assert!(status.unread.is_empty(), "{:?}", status.unread);
+            let rows = status.changes.into_iter().map(|row| (row.index_code, row.worktree_code, row.path));
+            let mut rows: Vec<_> = rows.collect();
+            rows.sort();
+            rows
+        };
+        let row = |code: char, name: &str| (if code == '?' { '?' } else { '.' }, code, name.to_string());
+        AS_A_MAC.set(true);
+        let unchanged = rows();
+        sandbox.write(&repo, "edit-e\u{301}.txt", "longer\n");
+        sandbox.write(&repo, "new-e\u{301}.txt", "new\n");
+        let edited = rows();
+        AS_A_MAC.set(false);
+        assert_eq!(unchanged, [row('?', "edit-\u{e9}.txt"), row('?', "same-\u{e9}.txt")]);
+        assert_eq!(
+            edited,
+            [
+                row('M', "edit-e\u{301}.txt"),
+                row('?', "edit-\u{e9}.txt"),
+                row('?', "new-\u{e9}.txt"),
+                row('?', "same-\u{e9}.txt")
+            ]
+        );
+    });
+}
+
+/// The same folder for a stash: with `core.precomposeunicode` the changed file is saved and put back, and a new file that is a
+/// tracked one under its other name is not taken (it would be removed). `tests/native_other_spelling.rs` is the twin on macOS.
+#[cfg(unix)]
+#[test]
+fn a_stash_takes_a_file_that_is_listed_in_another_spelling() {
+    use crate::same_names::AS_A_MAC;
+    let name = "native_walk_tests::a_stash_takes_a_file_that_is_listed_in_another_spelling";
+    crate::network_stage::in_own_process(name, || {
+        let sandbox = Sandbox::new("walk_spelling_stash");
+        let repo = sandbox.init("repo");
+        let file = sandbox.write(&repo, "file\u{e9}.txt", "one\n");
+        run(&repo, &["add", "."]);
+        run(&repo, &["commit", "--quiet", "-m", "one"]);
+        run(&repo, &["config", "core.precomposeunicode", "true"]);
+        let git = common::native([]);
+        let location = git.open(&repo).unwrap();
+        let stash = |untracked| git.stash(&location, None, untracked, &crate::Cancel::new());
+        AS_A_MAC.set(true);
+        sandbox.write(&repo, "file\u{e9}.txt", "two\n");
+        sandbox.write(&repo, "new\u{e9}.txt", "new\n");
+        stash(true).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+        assert!(!repo.join("new\u{e9}.txt").exists());
+        assert_eq!(run(&repo, &["show", "stash@{0}:file\u{e9}.txt"]), "two\n");
+        assert_eq!(run(&repo, &["show", "stash@{0}^3:new\u{e9}.txt"]), "new\n");
+
+        // (one file under both names, as such a disk has it)
+        run(&repo, &["config", "core.precomposeunicode", "false"]);
+        std::fs::hard_link(&file, repo.join("filee\u{301}.txt")).unwrap();
+        let before = run(&repo, &["for-each-ref"]);
+        let said = stash(true).unwrap_err().to_string();
+        AS_A_MAC.set(false);
+        assert!(said.contains("differ only in how an accent is written"), "{said}");
+        assert_eq!(run(&repo, &["for-each-ref"]), before);
+        assert!(file.exists());
+    });
+}

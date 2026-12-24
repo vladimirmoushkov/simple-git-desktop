@@ -184,7 +184,15 @@ pub(crate) fn without_sign_in(text: &str) -> String {
 
 /// libgit2's own words, which can have an address in them (a rule, a remote's name, a file), without its sign-in.
 pub(crate) fn said(error: &git2::Error) -> String {
-    without_sign_in(error.message())
+    let text = without_sign_in(error.message());
+    // (of a lock file that is there it says the name, and leaves the place of the reason empty)
+    match text.trim_end().strip_suffix(':') {
+        Some(text) if error.code() == ErrorCode::Locked => format!(
+            "{text}: the file exists.\nAnother program may be at work in this repository. If none is, a program that ended \
+             too early has left the file: delete it and try again."
+        ),
+        _ => text,
+    }
 }
 
 /// libgit2's reason can have the name of a setting in it, as it is written.

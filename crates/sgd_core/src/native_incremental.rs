@@ -228,7 +228,8 @@ pub(crate) struct Kept {
     pub staged: Vec<String>,
     /// The index entries, for the rule "more than an eighth of them changed: a full scan".
     pub entries: usize,
-    /// The walk read through a link: no event comes from below it, so only full scans.
+    /// The walk read through a link: no event comes from below it, so only full scans. So where the disk has a tracked file
+    /// under another spelling of its letters: the events name that one.
     pub through_links: bool,
 }
 

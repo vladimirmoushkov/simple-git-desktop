@@ -13,7 +13,8 @@
 //!    spelling a directory listing gives, or not exist at all. Another spelling (`docs` for `Docs`, `c.txt` for `C.TXT`,
 //!    a composed `é` for a decomposed one) is refused. The one exception is a name that differs only in capitals from
 //!    a tracked, unchanged file (or a folder of such files) that the same move removes: with `core.ignorecase` the old
-//!    name goes first and the new one is written after it.
+//!    name goes first and the new one is written after it. (On macOS a listing gives a decomposed name as a composed one
+//!    when `core.precomposeunicode` is on, as Git reads it.)
 //! 2. A path that is **removed or replaced** must hold, on the disk, nothing, or a file of the same kind whose content
 //!    is the index's: the stat the index has (not racy), else the content through Git's conversion.
 //! 3. A path that is **added** must have nothing on the disk, or be one the index already has with the target's entry
@@ -71,6 +72,8 @@ const STAGED_SWAP: &str = "a staged change lies where a folder becomes a file (o
 const IN_SUBMODULE: &str = "a folder becomes a submodule and holds files that are not tracked, which would stay in the submodule's folder, where no status shows them";
 const SHAPE: &str = "what is on the disk is not the kind of thing the repository has at that path";
 const UNREADABLE: &str = "a folder or file could not be read, so what it holds is unknown";
+const UNREAD: &str =
+    "a file that will be replaced or removed cannot be read, so it is not known whether it was changed";
 const HELD: &str = "a file that will be replaced or removed is held open by another program";
 const UNDECIDED: &str = "it cannot be told whether an ignore rule matches these, and this engine does not guess";
 const BLOCKED: &str = "a file that will be replaced or removed cannot be replaced by this engine";
@@ -170,6 +173,8 @@ struct Found {
     untracked_dirs: Vec<String>,
     /// Tracked, changed on the disk: Git's "local changes ... would be overwritten".
     modified: Vec<String>,
+    /// Tracked, and its reading is denied: whether it was changed is not known.
+    unread: Vec<String>,
     /// Untracked, in the way: Git's "untracked working tree files would be overwritten".
     untracked: Vec<String>,
 }
@@ -192,6 +197,7 @@ impl Found {
             && self.undecided.is_empty()
             && self.untracked_dirs.is_empty()
             && self.modified.is_empty()
+            && self.unread.is_empty()
             && self.staged.is_empty()
             && self.untracked.is_empty()
     }
@@ -242,6 +248,8 @@ enum Listed {
 struct Disk<'a> {
     workdir: &'a Path,
     ignorecase: bool,
+    /// The names of a folder count with every accent in one piece (`same_names::listed`).
+    composes: bool,
     listings: HashMap<PathBuf, Listed>,
     /// Parts of paths already judged: a folder (true) or something else.
     parts: HashMap<PathBuf, Part>,
@@ -301,7 +309,10 @@ impl<'a> Disk<'a> {
                                     }
                                 });
                                 if !hidden {
-                                    names.insert(name);
+                                    let counts = name.to_str().filter(|name| !name.is_ascii()).map(|name| {
+                                        crate::same_names::listed(folder, name, self.composes).into_owned()
+                                    });
+                                    names.insert(counts.map_or(name, OsString::from));
                                 }
                             }
                             Err(_) => failed = true,
@@ -461,7 +472,7 @@ fn prelook<'a, S>(
     gate: &dyn Fn(&'a Change) -> Gate<S>,
     changes: &'a [Change],
     workdir: &Path,
-    ignorecase: bool,
+    (ignorecase, composes): (bool, bool),
     stale: &HashSet<String>,
 ) -> Vec<Option<(Look, Option<String>)>> {
     let mut reached: Vec<usize> = Vec::new();
@@ -501,6 +512,7 @@ fn prelook<'a, S>(
         || Disk {
             workdir,
             ignorecase,
+            composes,
             listings: HashMap::new(),
             parts: HashMap::new(),
             unreadable: Vec::new(),
@@ -567,7 +579,7 @@ fn uncovered_below(
     covered: &HashSet<&str>,
     out: &mut Vec<(String, bool)>,
     unreadable: &mut Vec<String>,
-    stale: &HashSet<String>,
+    (stale, composes): (&HashSet<String>, bool),
 ) {
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
@@ -588,7 +600,7 @@ fn uncovered_below(
             continue;
         };
         let name = entry.file_name().to_string_lossy().into_owned();
-        let path = format!("{relative}/{name}");
+        let path = format!("{relative}/{}", crate::same_names::listed(folder, &name, composes));
         // a temporary file of an earlier stopped move of ours, by its exact name: not somebody's file
         if stale.contains(&path) {
             continue;
@@ -606,7 +618,7 @@ fn uncovered_below(
             if std::fs::symlink_metadata(entry.path().join(".git")).is_ok() {
                 out.push((path, true));
             } else {
-                uncovered_below(&entry.path(), &path, covered, out, unreadable, stale);
+                uncovered_below(&entry.path(), &path, covered, out, unreadable, (stale, composes));
             }
         } else if !covered.contains(path.as_str()) {
             out.push((path, false));
@@ -768,12 +780,18 @@ pub(super) fn content_id(
         };
         return ids.hash(git2::ObjectType::Blob, &bytes).map_err(|e| e.message().to_string());
     }
-    // A file whose reading is denied cannot be proved to hold what the index says: like Git, which then takes it as
-    // changed, this is told apart from other failures (the caller words it as local changes).
-    if let Err(error) = crate::plain_file::open(&full)
-        && (error.kind() == std::io::ErrorKind::PermissionDenied || crate::plain_file::is_other_kind(&error))
-    {
-        return Err(CHANGED_UNREAD.to_string());
+    // A file whose reading is denied is told apart from other failures: it is changed when nothing converts it and its
+    // length is another, else nobody knows.
+    if let Err(error) = crate::plain_file::open(&full) {
+        if crate::plain_file::is_other_kind(&error) {
+            return Err(CHANGED_UNREAD.to_string());
+        }
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            let length = std::fs::symlink_metadata(&full).ok().map(|meta| meta.len());
+            let stored = repo.odb().and_then(|odb| odb.read_header(entry.id)).ok().map(|(size, _)| size as u64);
+            let another = plan.is_identity() && length.zip(stored).is_some_and(|(length, stored)| length != stored);
+            return Err(if another { CHANGED_UNREAD } else { DENIED }.to_string());
+        }
     }
     // A file that nothing converts is hashed as it is read, in pieces: no memory for it, whatever its size.
     if plan.is_identity() {
@@ -861,8 +879,11 @@ pub(crate) fn link_bytes(target: &Path) -> Vec<u8> {
     }
 }
 
-/// What `content_id` answers for a file whose reading is denied, and for a pipe, a socket or a device.
+/// What `content_id` answers for what is changed for certain without being read: a pipe, a socket or a device, and a file
+/// of another length whose reading is denied.
 const CHANGED_UNREAD: &str = "it is not to be read";
+/// What it answers for any other file whose reading is denied.
+const DENIED: &str = "its reading is denied";
 
 /// Held while a file over the writer's size limit is read into memory for the comparison.
 static LARGE_READS: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -978,9 +999,11 @@ pub(crate) fn prove_move_with(
     })?;
     let record = writer::load_record(&git_dir, ids);
     let stale: HashSet<String> = writer::record_temps(&git_dir).into_iter().collect();
+    let composes = crate::same_names::composes(&config);
     let mut disk = Disk {
         workdir,
         ignorecase: settings.ignorecase,
+        composes,
         listings: HashMap::new(),
         parts: HashMap::new(),
         unreadable: Vec::new(),
@@ -1079,7 +1102,7 @@ pub(crate) fn prove_move_with(
         })
     };
     // the disk looked at ahead of the loop, by several threads, for a long list of paths
-    let mut ahead = prelook(&gate, changes, workdir, settings.ignorecase, &stale);
+    let mut ahead = prelook(&gate, changes, workdir, (settings.ignorecase, composes), &stale);
 
     for (position, change) in changes.iter().enumerate() {
         let path = change.path.as_str();
@@ -1156,7 +1179,7 @@ pub(crate) fn prove_move_with(
                             &removed_only,
                             &mut listed,
                             &mut unreadable,
-                            &stale,
+                            (&stale, composes),
                         );
                         seen.kind == Kind::Dir && listed.is_empty() && unreadable.is_empty()
                     }
@@ -1245,7 +1268,14 @@ pub(crate) fn prove_move_with(
                 // own check of removed submodules); nothing else to judge here
                 if change.new.is_some_and(|(_, mode)| mode != GITLINK) && is_dir {
                     let mut inside = Vec::new();
-                    uncovered_below(&workdir.join(path), path, &removed, &mut inside, &mut found.unreadable, &stale);
+                    uncovered_below(
+                        &workdir.join(path),
+                        path,
+                        &removed,
+                        &mut inside,
+                        &mut found.unreadable,
+                        (&stale, composes),
+                    );
                     found.untracked.extend(inside.into_iter().map(|(p, _)| p));
                 }
                 jobs.push(Job {
@@ -1291,7 +1321,14 @@ pub(crate) fn prove_move_with(
                         found.in_submodule.push(format!("{path} (a repository)"));
                     } else {
                         let mut listed = Vec::new();
-                        uncovered_below(&inside, path, &removed, &mut listed, &mut found.unreadable, &stale);
+                        uncovered_below(
+                            &inside,
+                            path,
+                            &removed,
+                            &mut listed,
+                            &mut found.unreadable,
+                            (&stale, composes),
+                        );
                         found.in_submodule.extend(listed.into_iter().map(|(p, _)| p));
                     }
                 }
@@ -1300,7 +1337,14 @@ pub(crate) fn prove_move_with(
                 found.untracked_dirs.push(path.to_string());
             } else {
                 let mut listed = Vec::new();
-                uncovered_below(&workdir.join(path), path, &removed, &mut listed, &mut found.unreadable, &stale);
+                uncovered_below(
+                    &workdir.join(path),
+                    path,
+                    &removed,
+                    &mut listed,
+                    &mut found.unreadable,
+                    (&stale, composes),
+                );
                 let mut loose = Vec::new();
                 for (listed_path, repository) in listed {
                     // an embedded repository is somebody's work whatever an ignore rule says
@@ -1510,8 +1554,8 @@ pub(crate) fn prove_move_with(
         match verdict {
             Some(Ok(true)) => {}
             Some(Ok(false)) => found.modified.push(jobs[*at].path.clone()),
-            // Git cannot compare it either, and calls it changed
             Some(Err(reason)) if reason == CHANGED_UNREAD => found.modified.push(jobs[*at].path.clone()),
+            Some(Err(reason)) if reason == DENIED => found.unread.push(jobs[*at].path.clone()),
             Some(Err(reason)) => {
                 found.shape.push(format!("{} (its state could not be read: {reason})", jobs[*at].path));
             }
@@ -2026,6 +2070,14 @@ fn refusal(operation: &str, wording: &Wording, workdir: &Path, found: Found) -> 
     if !reasons.is_empty() {
         return unsupported_error(operation.to_string(), format!("{}; nothing was changed", reasons.join("; ")));
     }
+    if !found.unread.is_empty() {
+        // (the names stand in the sentence: the lists of Git's refusals are of files that are changed)
+        let files = list(UNREAD, &found.unread);
+        return git_error(
+            format!("error: {files}. Allow your account to read it and try again.\nNothing was changed."),
+            1,
+        );
+    }
     if wording.whole_folder {
         // `git worktree remove`: one sentence for local changes and untracked files alike, with the folder as Git
         // prints it (forward slashes)
@@ -2216,5 +2268,38 @@ mod change_time_tests {
         assert_eq!((edited.len(), edited.modified().unwrap()), (fresh.len(), old), "fixture");
         assert!(!change_time_vouches(&file, &edited));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod spelling_tests {
+    use super::*;
+
+    /// A folder that lists its files with the accents in pieces, and a move that has their names in one piece.
+    #[test]
+    fn a_folder_with_only_files_of_the_move_holds_nothing_else() {
+        let top = std::env::temp_dir().join(format!("sgd-below-{}", crate::revisions::unique_name()));
+        std::fs::create_dir_all(top.join("d/in.e\u{301}")).unwrap();
+        for name in ["d/file.e\u{301}", "d/in.e\u{301}/file.e\u{301}"] {
+            std::fs::write(top.join(name), "x").unwrap();
+        }
+        let covered = HashSet::from(["d/file.\u{e9}", "d/in.\u{e9}/file.\u{e9}"]);
+        let below = |composes| {
+            let (mut listed, mut unreadable) = (Vec::new(), Vec::new());
+            uncovered_below(&top.join("d"), "d", &covered, &mut listed, &mut unreadable, (&HashSet::new(), composes));
+            assert!(unreadable.is_empty(), "{unreadable:?}");
+            listed.sort();
+            listed
+        };
+        crate::same_names::AS_A_MAC.set(true);
+        let as_listed = below(false);
+        let composed = below(true);
+        std::fs::write(top.join("d/new.e\u{301}"), "x").unwrap();
+        let with_new = below(true);
+        crate::same_names::AS_A_MAC.set(false);
+        std::fs::remove_dir_all(&top).unwrap();
+        assert_eq!(as_listed.len(), 2, "without core.precomposeunicode they are other names");
+        assert_eq!(composed, []);
+        assert_eq!(with_new, [("d/new.\u{e9}".to_string(), false)]);
     }
 }

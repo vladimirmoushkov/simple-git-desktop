@@ -576,6 +576,34 @@ fn generated(count: usize) -> Vec<Vec<u8>> {
     all
 }
 
+/// `git checkout-index` for `in/<name>` of all `names`. Where a signal ends Git, the halves are asked one after the other;
+/// returned are the names it gave no answer for even alone.
+fn write_out(root: &Path, names: &[String]) -> Vec<String> {
+    use std::io::Write;
+    let mut child = common::command()
+        .current_dir(root)
+        .args(["checkout-index", "--force", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let listing: String = names.iter().map(|name| format!("in/{name}\n")).collect();
+    // (a Git that has ended does not read the rest: its status says so)
+    drop(child.stdin.take().unwrap().write_all(listing.as_bytes()));
+    let output = child.wait_with_output().unwrap();
+    if output.status.success() {
+        return Vec::new();
+    }
+    let by_signal = cfg!(unix) && output.status.code().is_none();
+    assert!(by_signal, "git checkout-index: {}: {}", output.status, String::from_utf8_lossy(&output.stderr));
+    if let [name] = names {
+        return vec![name.clone()];
+    }
+    let (first, second) = names.split_at(names.len() / 2);
+    [write_out(root, first), write_out(root, second)].concat()
+}
+
 /// Generated contents in both directions, and where `core.safecrlf` speaks: against `git add` (which stores and warns for all
 /// files of one run, by the rule by which it stops at one) and `git checkout-index`, with and without a copy in the index.
 #[test]
@@ -671,8 +699,13 @@ fn generated_contents_are_converted_as_git_converts_them() {
         let entries: String = names.iter().zip(&raw).map(|(name, id)| format!("100644 {id}\tin/{name}\n")).collect();
         run_git(&root, &["update-index", "--index-info"], Some(entries.as_bytes()));
         let _ = std::fs::remove_dir_all(root.join("in"));
-        run_git(&root, &["checkout-index", "--all"], None);
+        let unanswered = write_out(&root, &names);
+        assert!(unanswered.len() < 100, "Git gave no answer for {} files", unanswered.len());
         for (at, content) in contents.iter().enumerate() {
+            if unanswered.contains(&names[at]) {
+                converter.to_worktree(plan, content, raw[at]);
+                continue;
+            }
             let git = std::fs::read(root.join("in").join(&names[at])).unwrap();
             let ours = converter.to_worktree(plan, content, raw[at]);
             changed += usize::from(ours.as_ref() != content.as_slice());

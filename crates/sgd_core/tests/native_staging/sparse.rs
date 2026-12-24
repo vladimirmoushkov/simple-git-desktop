@@ -698,7 +698,9 @@ fn generated_patterns_hold_the_paths_git_holds() {
         let mut asked: Vec<String> = (0..60)
             .map(|_| {
                 let parts: Vec<&str> = (0..1 + rng.below(4)).map(|_| NAMES[rng.below(NAMES.len())]).collect();
-                parts.join("/") + if rng.chance(10) { "/" } else { "" }
+                let path = parts.join("/") + if rng.chance(10) { "/" } else { "" };
+                // (Git for Windows takes a backslash for a slash, and no index has one in a name there)
+                if cfg!(windows) { path.replace('\\', "-") } else { path }
             })
             .collect();
         asked.sort();

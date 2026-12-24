@@ -368,6 +368,253 @@ fn a_fetch_and_a_clone_name_the_object_that_the_folder_lacks() {
     }
 }
 
+/// Whoever takes a pack in parts gets few of them, however small the objects are, and gets all: a call can be a packet of its own.
+/// When it wants no more, none comes.
+#[test]
+fn many_small_parts_go_in_few_writes() {
+    let sandbox = Sandbox::new("pack_reuse_writes");
+    let work = sandbox.init("work");
+    let repository = git2::Repository::open(&work).unwrap();
+    let odb = repository.odb().unwrap();
+    let mut large = vec![0_u8; 300_000];
+    let mut seed = 1_u32;
+    large.fill_with(|| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (seed >> 16) as u8
+    });
+    let mut ids: Vec<_> =
+        (0..5_000).map(|i| odb.write(git2::ObjectType::Blob, format!("{i}").as_bytes()).unwrap()).collect();
+    ids.insert(2_500, odb.write(git2::ObjectType::Blob, &large).unwrap());
+    let builder = || {
+        let mut builder = repository.packbuilder().unwrap();
+        ids.iter().for_each(|id| builder.insert_object(*id, None).unwrap());
+        builder
+    };
+    let (mut pack, mut writes) = (Vec::new(), 0);
+    let begun = std::time::Instant::now();
+    builder()
+        .foreach(|part| {
+            pack.extend_from_slice(part);
+            writes += 1;
+            true
+        })
+        .unwrap();
+    // (what waits goes after a tenth of a second, too)
+    let most = 2 * (pack.len() / 65_536 + 1) + begun.elapsed().as_millis() as usize / 100 + 2;
+    println!("EVIDENCE|{} bytes in {writes} writes, at most {most}", pack.len());
+    assert!(writes <= most, "{writes} of at most {most}");
+    let file = sandbox.path(&["all.pack"]);
+    std::fs::write(&file, &pack).unwrap();
+    run(&work, &["index-pack", "--strict", file.to_str().unwrap()]);
+    assert_eq!(entries_of(&work, &file).len(), ids.len());
+
+    let mut writes = 0;
+    let stopped = builder().foreach(|_| {
+        writes += 1;
+        writes < 2
+    });
+    assert!(stopped.is_err());
+    assert_eq!(writes, 2);
+}
+
+/// `count` loose objects and more: a commit of so many files that are alike in groups.
+fn many_loose(sandbox: &Sandbox, name: &str, count: usize) -> PathBuf {
+    let work = sandbox.init(name);
+    for file in 0..count {
+        let content = text(file / 10, 60) + &format!("{file}\n") + &text(file, 40);
+        // (the end of a name says what is alike)
+        sandbox.write(&work, &format!("folder{}/{}-of-{}.txt", file % 7, file % 10, file / 10), &content);
+    }
+    sandbox.commit(&work, "many files");
+    work
+}
+
+unsafe extern "C" {
+    /// How many threads the packbuilder can still start (libgit2 patch 31); each one that starts takes one away.
+    static mut git_packbuilder__threads_to_be_had: std::ffi::c_int;
+}
+
+/// One test at a time has threads: the number above is for the whole program. (The packs of the other tests are too small for them.)
+static THREADS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A push to a new remote when so many threads can be had: the pack that arrived, and how many were started.
+fn push_with_threads(sandbox: &Sandbox, work: &Path, name: &str, to_be_had: i32) -> (Vec<u8>, i32) {
+    let bare = remote(sandbox, work, name);
+    unsafe { git_packbuilder__threads_to_be_had = to_be_had };
+    let pushed = push(work, name, "main");
+    let started = to_be_had - unsafe { git_packbuilder__threads_to_be_had };
+    unsafe { git_packbuilder__threads_to_be_had = i32::MAX };
+    pushed.unwrap();
+    arrived(work, &bare, "main");
+    // (else the next push goes to the same remote)
+    run(work, &["branch", "--unset-upstream", "main"]);
+    (std::fs::read(&packs(&bare)[0]).unwrap(), started)
+}
+
+/// However many threads search for deltas and compress, and however few of them can be started, the pack is the same, byte for byte.
+#[test]
+fn threads_do_not_change_the_pack() {
+    let _one = THREADS.lock().unwrap_or_else(|broken| broken.into_inner());
+    let sandbox = Sandbox::new("pack_reuse_threads");
+    let work = many_loose(&sandbox, "work", 2_500);
+    let processors = std::thread::available_parallelism().unwrap().get() as i32;
+    // (without a window there is no search: the threads compress whole objects)
+    for window in ["10", "0"] {
+        run(&work, &["config", "pack.window", window]);
+        run(&work, &["config", "pack.threads", "1"]);
+        let (alone, started) = push_with_threads(&sandbox, &work, &format!("to-{window}-1"), 1_000);
+        assert_eq!(started, 0);
+        let deltas =
+            entries(&sandbox.path(&[&format!("to-{window}-1")])).values().filter(|entry| entry.base.is_some()).count();
+        assert!(if window == "0" { deltas == 0 } else { deltas > 1_500 }, "{deltas}");
+        for (threads, to_be_had) in [(2, 1_000), (7, 1_000), (8, 1_000), (0, 1_000), (4, 0), (4, 1), (4, 2)] {
+            run(&work, &["config", "pack.threads", &threads.to_string()]);
+            let name = format!("to-{window}-{threads}-{to_be_had}");
+            let (pack, started) = push_with_threads(&sandbox, &work, &name, to_be_had);
+            println!("EVIDENCE|threads: {name}: {started} started");
+            assert!(pack == alone, "{name}");
+            // (at least a MiB for each: 2,500 files of 3 KB have enough for 4)
+            let most = if threads == 0 { processors } else { threads.min(processors) };
+            assert!(started >= most.min(4).min(to_be_had), "{name}: {started}");
+            assert!(started <= 2 * most, "{name}: {started}");
+        }
+    }
+}
+
+/// What a thread can't read ends the push with its words, and a cancel reaches all of them.
+#[test]
+fn threads_end_with_an_error_and_with_a_cancel() {
+    let _one = THREADS.lock().unwrap_or_else(|broken| broken.into_inner());
+    let sandbox = Sandbox::new("pack_reuse_threads_end");
+    let work = many_loose(&sandbox, "work", 2_500);
+    run(&work, &["config", "pack.threads", "4"]);
+    let bare = remote(&sandbox, &work, "to");
+    let git = engine();
+    let location = git.open(&work).unwrap();
+    for after in [1, 5, 15, 30, 60, 120, 250] {
+        let name = format!("cancel-{after}");
+        let to = remote(&sandbox, &work, &name);
+        let cancel = Cancel::new();
+        let ended = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(after));
+                cancel.cancel();
+            });
+            git.push_with_progress(&location, "main", Some(&name), None, &cancel, None)
+        });
+        println!("EVIDENCE|threads: a cancel after {after} ms: {ended:?}");
+        // (a fast machine is done before the last ones)
+        let Err(error) = ended else {
+            arrived(&work, &to, "main");
+            continue;
+        };
+        let unsure =
+            sgd_core::push_unsure(&error).is_some_and(|unsure| matches!(unsure.end, sgd_core::PushEnd::Cancelled));
+        assert!(unsure || sgd_core::is_cancelled(&error), "{after}: {error:#}");
+        assert!(run(&to, &["for-each-ref"]).is_empty(), "{after}");
+    }
+    // (without a search for deltas it is the thread that compresses which reads the object)
+    for (window, file) in [("10", "folder3/3-of-70.txt"), ("0", "folder4/4-of-70.txt")] {
+        run(&work, &["config", "pack.window", window]);
+        let id = run(&work, &["rev-parse", &format!("HEAD:{file}")]);
+        spoil_loose(&work, &id, false);
+        let said = format!("{:#}", push(&work, "to", "main").unwrap_err());
+        println!("EVIDENCE|threads: {said}");
+        assert!(said.contains(&format!("object {id} is damaged")), "{said}");
+        assert!(said.contains("The remote was not changed."), "{said}");
+        assert!(run(&bare, &["for-each-ref"]).is_empty());
+        spoil_loose(&work, &id, true);
+        assert_eq!(run(&work, &["hash-object", "-w", file]), id);
+    }
+    push(&work, "to", "main").unwrap();
+    arrived(&work, &bare, "main");
+}
+
+/// `pack.compression`, or `core.compression` without it, and `pack.depth`.
+#[test]
+fn the_settings_for_packs_are_kept() {
+    let sandbox = Sandbox::new("pack_reuse_settings");
+    let work = history(&sandbox, "work", 40);
+    let sent = |name: &str| {
+        let bare = remote(&sandbox, &work, name);
+        push(&work, name, "main").unwrap();
+        arrived(&work, &bare, "main");
+        run(&work, &["branch", "--unset-upstream", "main"]);
+        entries(&bare)
+    };
+    let size = |entries: &BTreeMap<String, Entry>| entries.values().map(|entry| entry.packed).sum::<usize>();
+    let is_plain = |entries: &BTreeMap<String, Entry>| entries.values().all(|entry| entry.packed > entry.size);
+    let usual = sent("usual");
+    assert!(!is_plain(&usual));
+    run(&work, &["config", "core.compression", "0"]);
+    assert!(is_plain(&sent("core-0")));
+    run(&work, &["config", "pack.compression", "1"]);
+    let fast = sent("pack-1");
+    assert!(!is_plain(&fast) && size(&fast) >= size(&usual), "{} {}", size(&fast), size(&usual));
+    run(&work, &["config", "pack.depth", "1"]);
+    let flat = sent("depth-1");
+    assert!(flat.values().any(|entry| entry.base.is_some()));
+    assert!(flat.values().filter_map(|entry| entry.base.as_ref()).all(|base| flat[base].base.is_none()));
+    run(&work, &["config", "pack.depth", "-1"]);
+    assert!(sent("depth-below-0").values().all(|entry| entry.base.is_none()));
+    run(&work, &["config", "--unset", "pack.depth"]);
+    run(&work, &["config", "pack.window", "-1"]);
+    assert!(sent("window-below-0").values().all(|entry| entry.base.is_none()));
+    run(&work, &["config", "pack.deltaCacheLimit", "-1"]);
+    assert_eq!(sent("cache-limit-below-0").len(), usual.len());
+    // (what Git refuses, too)
+    let bare = remote(&sandbox, &work, "to");
+    for (name, value) in [
+        ("pack.compression", "12"),
+        ("pack.compression", "-2"),
+        ("pack.compression", "abc"),
+        ("core.compression", "10"),
+        ("pack.threads", "-1"),
+        ("pack.threads", "abc"),
+        ("pack.depth", "abc"),
+        ("pack.windowMemory", "-1"),
+        ("pack.windowMemory", "abc"),
+        ("pack.deltaCacheSize", "-1"),
+        ("pack.deltaCacheLimit", "abc"),
+    ] {
+        let before = std::fs::read(work.join(".git/config")).unwrap();
+        run(&work, &["config", name, value]);
+        let said = format!("{:#}", push(&work, "to", "main").unwrap_err());
+        println!("EVIDENCE|settings: {name}={value}: {said}");
+        assert!(said.to_lowercase().contains(&name.to_lowercase()), "{name}={value}: {said}");
+        assert!(!said.contains("unable to access"), "{name}={value}: {said}");
+        assert!(run(&bare, &["for-each-ref"]).is_empty(), "{name}={value}");
+        std::fs::write(work.join(".git/config"), before).unwrap();
+    }
+}
+
+/// How long a cancel takes: `SGD_ONE_PUSH` is a repository whose `origin` is a folder, `SGD_AFTER` a list of milliseconds.
+#[test]
+#[ignore = "a measurement"]
+fn how_long_a_cancel_takes() {
+    let Ok(work) = std::env::var("SGD_ONE_PUSH") else {
+        println!("nothing was asked for");
+        return;
+    };
+    let git = engine();
+    let location = git.open(Path::new(&work)).unwrap();
+    for after in std::env::var("SGD_AFTER").unwrap().split(',').map(|after| after.parse().unwrap()) {
+        let (cancel, cancelled) = (Cancel::new(), std::sync::Mutex::new(None));
+        let ended = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(after));
+                *cancelled.lock().unwrap() = Some(std::time::Instant::now());
+                cancel.cancel();
+            });
+            let ended = git.push_with_progress(&location, "main", Some("origin"), None, &cancel, None);
+            let took = cancelled.lock().unwrap().map(|at| at.elapsed());
+            println!("CANCEL|after {after} ms: {} after {took:?}", if ended.is_ok() { "arrived" } else { "ended" });
+            ended
+        });
+        assert!(ended.is_err());
+    }
+}
+
 fn copy_folder(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
@@ -513,6 +760,52 @@ fn a_cancel_while_entries_are_copied_changes_nothing() {
     };
     let error = git.push_with_progress(&location, "main", Some("to"), Some(&progress), &cancel, None).unwrap_err();
     println!("EVIDENCE|reuse: cancelled: {error:#}");
+    let unsure = sgd_core::push_unsure(&error).is_some_and(|unsure| matches!(unsure.end, sgd_core::PushEnd::Cancelled));
+    assert!(unsure || sgd_core::is_cancelled(&error), "{error:#}");
+    assert!(run(&bare, &["for-each-ref"]).is_empty());
+    push(&work, "to", "main").unwrap();
+    arrived(&work, &bare, "main");
+}
+
+/// A cancel after the last object was sent, while the receiving side works out the deltas, ends the push, too.
+#[test]
+fn a_cancel_while_deltas_are_resolved_changes_nothing() {
+    let sandbox = Sandbox::new("pack_reuse_cancel_late");
+    let work = sandbox.init("work");
+    let mut lines: Vec<String> = text(1, 60_000).lines().map(String::from).collect();
+    for version in 0..80 {
+        lines[version * 700] = format!("changed in version {version}");
+        sandbox.write(&work, "large.txt", &(lines.join("\n") + "\n"));
+        sandbox.commit(&work, &format!("version {version}"));
+    }
+    run(&work, &["repack", "-a", "-d", "-f", "-q", "--window=3", "--depth=40"]);
+    let bare = remote(&sandbox, &work, "to");
+    let git = engine();
+    let location = git.open(&work).unwrap();
+    let (cancel, (sent, all_sent)) = (Cancel::new(), std::sync::mpsc::channel());
+    let ended = std::thread::scope(|scope| {
+        let stop = &cancel;
+        scope.spawn(move || {
+            // (this many bytes take the other side a third of a second)
+            if all_sent.recv().is_ok() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                stop.cancel();
+            }
+        });
+        let progress = |progress: Progress| {
+            if progress.phase == "Writing objects"
+                && progress.completed.is_some()
+                && progress.completed == progress.total
+            {
+                let _ = sent.send(());
+            }
+        };
+        let ended = git.push_with_progress(&location, "main", Some("to"), Some(&progress), &cancel, None);
+        drop(sent);
+        ended
+    });
+    println!("EVIDENCE|reuse: cancelled after the last object: {ended:?}");
+    let error = ended.unwrap_err();
     let unsure = sgd_core::push_unsure(&error).is_some_and(|unsure| matches!(unsure.end, sgd_core::PushEnd::Cancelled));
     assert!(unsure || sgd_core::is_cancelled(&error), "{error:#}");
     assert!(run(&bare, &["for-each-ref"]).is_empty());

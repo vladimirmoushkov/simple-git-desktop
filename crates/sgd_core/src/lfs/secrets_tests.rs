@@ -323,6 +323,44 @@ fn the_reason_for_one_object_is_ours_and_shows_no_secret() {
     }
 }
 
+/// The question says that it is for large files, and who asks. Of an address in the repository's `.lfsconfig` it has the server
+/// only, by the name that is connected to: no path and no user name, which are a stranger's words. The answer is found again.
+#[test]
+fn the_question_for_a_sign_in_says_who_asks() {
+    use crate::network_error::LargeFiles;
+    let url = "https://Home.test:443/type-your-password-here/r.git/info/lfs";
+    let named = format!("[lfs]\n\turl = \"{}\"\n", url.replace("https://", "https://not-a-friend@"));
+    for (remote, lfsconfig, wanted, shown) in [
+        ("https://home.test/r.git", None, LargeFiles::Expected, "https://home.test/r.git/info/lfs"),
+        ("ssh://git@home.test:2222/r.git", None, LargeFiles::OfAnSshRemote, "https://home.test/r.git/info/lfs"),
+        ("https://remote.test/r.git", Some(named.as_bytes()), LargeFiles::AskedByTheRepository, HOME),
+    ] {
+        let batch = match wanted {
+            LargeFiles::AskedByTheRepository => {
+                "https://home.test/type-your-password-here/r.git/info/lfs/objects/batch"
+            }
+            _ => BATCH,
+        };
+        let mut case = Case::new("who-asks", vec![(batch, signed_in())]);
+        let config = case.config(&[]);
+        case.endpoint = super::endpoint::of(&config().unwrap(), lfsconfig, "origin", remote).unwrap();
+        let client = Client::new(&case.git, &config, "origin", &case.endpoint, &case.table).unwrap();
+        let NoBatch::Failed(failed) = client.batch("{}").unwrap_err() else { panic!("{remote}") };
+        let asks = crate::needs_sign_in(&failed.error).unwrap();
+        assert_eq!((asks.large_files, asks.host.as_str(), asks.url.as_str()), (Some(wanted), "home.test", shown));
+        let is_a_strangers = wanted == LargeFiles::AskedByTheRepository;
+        let said = asks.to_string();
+        assert!(said.contains("large files") && said.contains("home.test"), "{said}");
+        assert_eq!(said.contains(".lfsconfig"), is_a_strangers, "{said}");
+        assert_eq!(said.contains("SSH key"), wanted == LargeFiles::OfAnSshRemote, "{said}");
+        assert!(!format!("{said} {asks:?}").contains("not-a-friend"), "{asks:?}");
+        assert!(!format!("{said} {asks:?}").contains("type-your-password"), "{asks:?}");
+        assert!(asks.username.is_none() && !asks.username_locked);
+        case.git.set_session_credential(&asks.url, "ann", PASSWORD);
+        assert!(client.batch("{}").is_ok(), "{remote}");
+    }
+}
+
 /// A long message is cut after the look for a secret, not in the middle of one before it.
 #[test]
 fn no_part_of_a_secret_is_shown_where_a_message_is_cut() {
@@ -334,4 +372,27 @@ fn no_part_of_a_secret_is_shown_where_a_message_is_cut() {
         let said = text_of(client.batch("{}").unwrap_err());
         assert!(!said.contains("not-"), "{before}: {said}");
     }
+}
+
+/// Certificate checks turned off for one server: it is asked nothing, whether it has the batch, the redirect or the object.
+#[test]
+fn the_settings_of_each_server_count_not_only_those_of_the_first() {
+    let there = "https://other.test/b";
+    let off = ("http.https://other.test/.sslVerify", "false");
+    let case = Case::new("each-server", vec![(BATCH, moved(there))]);
+    let config = case.config(&[off]);
+    let client = Client::new(&case.git, &config, "origin", &case.endpoint, &case.table).unwrap();
+    let said = text_of(client.batch("{}").unwrap_err());
+    assert!(said.contains("http.sslVerify"), "{said}");
+    assert_eq!(case.sent().len(), 1);
+
+    let case = Case::new("each-store", vec![(BATCH, signed_in())]);
+    case.sign_in();
+    let config = case.config(&[off]);
+    let client = Client::new(&case.git, &config, "origin", &case.endpoint, &case.table).unwrap();
+    assert!(client.batch("{}").is_ok());
+    let before = case.sent().len();
+    let Err(Trouble::Final(error)) = client.object(&action(there, vec![]), 0, 1) else { panic!("it was asked") };
+    assert!(format!("{error:#}").contains("http.sslVerify"), "{error:#}");
+    assert_eq!(case.sent().len(), before);
 }

@@ -16,11 +16,26 @@ pub enum SignInReason {
     WindowsAccountNotApproved,
 }
 
+/// A sign-in that is asked for large files (Git LFS), which can be on another server than the commits. The dialog has to say
+/// so: the person may have signed in for the same remote just before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LargeFiles {
+    /// The server that the remote's address or the person's own settings lead to.
+    Expected,
+    /// The remote is reached by SSH. For the large files its server is asked over HTTPS, where the SSH key counts for nothing.
+    OfAnSshRemote,
+    /// The repository's `.lfsconfig` leads to this server, and the remote is on another one. That file is a stranger's: the
+    /// person has to be told that it is the repository that asks, and for which server, before a password is typed.
+    AskedByTheRepository,
+}
+
 /// The server wants a user name and a password or token, and the app has none it may use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NeedsSignIn {
-    /// The remote's address as the transport saw it (no credentials).
+    /// The remote's address as the transport saw it (no credentials). For large files that the repository asks for, only
+    /// `scheme://host[:port]`, which is what a sign-in belongs to.
     pub url: String,
+    /// The server's name as the connection uses it, with the port where the address has one.
     pub host: String,
     /// The user name the address or the saved sign-in carries, if any.
     pub username: Option<String>,
@@ -34,10 +49,28 @@ pub struct NeedsSignIn {
     /// The server also takes a user name and password (NTLM does, besides the Windows account): a question about the
     /// Windows account can offer that too.
     pub password_allowed: bool,
+    /// Set when it is for large files, and not for the commits.
+    pub large_files: Option<LargeFiles>,
 }
 
 impl std::fmt::Display for NeedsSignIn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.large_files {
+            None => {}
+            Some(LargeFiles::Expected) => write!(f, "This is for the large files (Git LFS) of the repository. ")?,
+            Some(LargeFiles::OfAnSshRemote) => write!(
+                f,
+                "This is for the large files (Git LFS) of the repository: {} is asked for them over HTTPS, where your SSH \
+                 key does not count. ",
+                self.host
+            )?,
+            Some(LargeFiles::AskedByTheRepository) => write!(
+                f,
+                "The repository's .lfsconfig asks for its large files at {}, which is another server than the remote's. Sign \
+                 in only if you trust that server. ",
+                self.host
+            )?,
+        }
         match self.reason {
             SignInReason::NothingStored => {
                 write!(f, "Sign in to {} to continue. No saved sign-in was found for {}.", self.host, self.url)

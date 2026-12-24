@@ -111,6 +111,13 @@ struct git_packbuilder {
 
 	unsigned int nr_threads; /* nr of threads to use */
 
+	/* Simple Git Desktop */
+	int config_threads; /* pack.threads, or -1 */
+	size_t depth; /* pack.depth */
+	int compression; /* pack.compression, or core.compression */
+	git_atomic32 stopped; /* for the threads: cancelled, or another one failed */
+	uint64_t last_look; /* when the thread that waits for them was woken to look for a cancel */
+
 	git_packbuilder_progress progress_cb;
 	void *payload;
 

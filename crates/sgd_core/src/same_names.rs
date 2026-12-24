@@ -14,6 +14,88 @@ pub(crate) fn composed(name: &str) -> std::borrow::Cow<'_, str> {
     icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(name)
 }
 
+/// Whether the disk can have a file under another spelling of its accents than the one it is asked for. Elsewhere than on macOS
+/// nothing here asks for one.
+pub(crate) fn both_spellings() -> bool {
+    #[cfg(test)]
+    if AS_A_MAC.get() {
+        return true;
+    }
+    cfg!(target_os = "macos")
+}
+
+/// Whether names that are read from a folder count with every accent in one piece: `core.precomposeunicode`, which only macOS
+/// has a use for. `git init` and `git clone` set it there; where it is not set, names count as they are.
+pub(crate) fn composes(config: &git2::Config) -> bool {
+    both_spellings() && crate::native::config_bool(config, "core.precomposeunicode") == Some(true)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// As on macOS: a folder lists the names of files (with a dot in them) with their accents in pieces, while the disk finds
+    /// them under both spellings (they are written in one piece).
+    pub(crate) static AS_A_MAC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How the name of an entry of `folder` counts. With `composes` its accents are put together, but only where the disk finds the
+/// same file under that name: so the name also opens the file, and two files of a disk that tells the spellings apart stay two.
+pub(crate) fn listed<'a>(folder: &std::path::Path, name: &'a str, composes: bool) -> std::borrow::Cow<'a, str> {
+    if name.is_ascii() || !both_spellings() {
+        return name.into();
+    }
+    let whole = composed(name);
+    if composes && (whole == name || same_file(&folder.join(name), &folder.join(&*whole))) {
+        return whole;
+    }
+    #[cfg(test)]
+    if AS_A_MAC.get() && name.contains('.') {
+        return icu_normalizer::DecomposingNormalizerBorrowed::new_nfd().normalize(name);
+    }
+    name.into()
+}
+
+/// A path of `new` (none of them in the index) that is another spelling of a tracked one for the same file, and that one.
+pub(crate) fn tracked_otherwise(
+    workdir: &std::path::Path,
+    new: &[&str],
+    index: &git2::Index,
+) -> Option<(String, String)> {
+    if !both_spellings() || new.iter().all(|path| path.is_ascii()) {
+        return None;
+    }
+    let mut tracked: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    for entry in index.iter().filter(|entry| !entry.path.is_ascii()) {
+        if let Ok(path) = String::from_utf8(entry.path) {
+            tracked.entry(composed(&path).into_owned()).or_default().push(path);
+        }
+    }
+    new.iter().filter(|path| !path.is_ascii()).find_map(|path| {
+        let others = tracked.get(&*composed(path))?;
+        let known = others.iter().find(|known| same_file(&workdir.join(path), &workdir.join(known)))?;
+        Some((path.to_string(), known.clone()))
+    })
+}
+
+#[cfg(unix)]
+pub(crate) fn same_file(one: &std::path::Path, other: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let place = |path| std::fs::symlink_metadata(path).ok().map(|found| (found.dev(), found.ino()));
+    #[cfg(test)]
+    if AS_A_MAC.get() && place(other).is_none() {
+        // (a name that this disk really has in pieces: a disk of a Mac finds it under the other spelling too)
+        let name = |path: &std::path::Path| {
+            path.file_name().and_then(|name| name.to_str().map(|name| composed(name).into_owned()))
+        };
+        return place(one).is_some() && one.parent() == other.parent() && name(one) == name(other);
+    }
+    place(one).is_some_and(|found| place(other) == Some(found))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn same_file(_: &std::path::Path, _: &std::path::Path) -> bool {
+    false
+}
+
 /// The first two names in `tree` that the disk of `repo` takes for one, as Git asks it: `core.ignorecase`, and on macOS
 /// `core.precomposeunicode`. Two paths are one only where two entries of the same folder are, so each folder is looked at
 /// by itself, and a folder that is there more than once only one time.

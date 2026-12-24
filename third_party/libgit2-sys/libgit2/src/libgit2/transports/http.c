@@ -900,6 +900,10 @@ static int push_start(http_stream *stream, bool whole)
 		git_http_response_dispose(&response);
 		git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
 
+		/* (a cancel while the push was collected: nothing of it is out) */
+		if ((error = git_server_wait__check(0, 0)) < 0)
+			goto done;
+
 		if ((error = generate_request(&url, &request, stream, stream->body.size)) < 0)
 			goto done;
 

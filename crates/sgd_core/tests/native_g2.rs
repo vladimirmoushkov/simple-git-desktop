@@ -271,7 +271,9 @@ fn a_cancel_after_the_point_of_no_return_does_not_turn_a_finished_push_into_a_ca
         assert!(cancel.is_cancelled(), "the push never got there");
         match result {
             Ok(()) => assert!(sent && rev(&bare, "main") == rev(&target, "main")),
-            Err(error) if in_pieces => {
+            // (WinHTTP's client holds the first 4 KB back, so that nothing of this small push is out yet: just cancelled is right
+            // then, and is looked at below)
+            Err(error) if in_pieces && !(cfg!(windows) && sgd_core::is_cancelled(&error)) => {
                 assert!(!sgd_core::is_cancelled(&error), "called just cancelled: {error:#}");
                 let end = sgd_core::push_unsure(&error).map(|unsure| &unsure.end);
                 assert_eq!(end, Some(&sgd_core::PushEnd::Cancelled), "{error:#}");

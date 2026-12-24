@@ -147,8 +147,22 @@ fn serve(
     let _ = body.join();
 }
 
+/// An engine that finds the `sh` of Git for Windows, which the harness hides from the others.
+fn engine_with_a_shell() -> Git {
+    let folder = |name: &str| Some((name.to_string(), std::env::var(name).ok()?));
+    harness::git(
+        harness::engine_variables().into_iter().chain(["ProgramFiles", "LOCALAPPDATA"].into_iter().filter_map(folder)),
+    )
+}
+
 fn engine(more: &[(&str, &str)]) -> Git {
     let mut variables = harness::engine_variables();
+    // (the hooks of these tests need the `sh` of Git for Windows, which is looked for in these two places)
+    if cfg!(windows) {
+        for (name, value) in &mut variables {
+            *value = std::env::var(&*name).unwrap_or_default();
+        }
+    }
     variables.extend(more.iter().map(|(name, value)| (name.to_string(), value.to_string())));
     harness::git(variables)
 }
@@ -320,7 +334,7 @@ fn a_wait_holds_nothing_and_every_operation_goes_on_after_it() {
     for operation in ["fetch", "pull", "push", "push with its tags", "check", "clone"] {
         publish(&server, &source);
         let front = Front::new(server.port, GET, vec![limited("1")]);
-        let git = engine(&[]);
+        let git = engine_with_a_shell();
         let (parent, target) = (scratch.path("clones"), scratch.path("clones").join("c"));
         let work = scratch.path(&format!("work-{}", operation.replace(' ', "-")));
         if operation == "clone" {
@@ -418,7 +432,7 @@ fn a_hook_does_not_run_again() {
             for name in ["pre-push", "reference-transaction"] {
                 harness::write_hook(&work.join(".git"), name, &line(name).replace(&front.port.to_string(), "port"));
             }
-            let git = engine(&[]);
+            let git = engine_with_a_shell();
             let location = git.open(&work).unwrap();
             let done = match operation {
                 "fetch" => git.fetch(&location, &Cancel::new(), None),

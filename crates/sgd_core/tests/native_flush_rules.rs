@@ -65,6 +65,9 @@ fn count(notes: &[String], what: &str) -> usize {
 }
 
 const FSYNC: (&str, &str) = ("core.fsyncMethod", "fsync");
+/// A method with which the objects of a write are flushed together by somebody who set nothing else. (On Windows each is flushed
+/// by itself with `fsync`: Git for Windows asks for that unasked.)
+const TOGETHER: (&str, &str) = if cfg!(windows) { ("core.fsyncMethod", "batch") } else { FSYNC };
 const WRITEOUT: (&str, &str) = ("core.fsyncMethod", "writeout-only");
 
 /// A table is flushed whole, with its end, before its name is in the list; then the list. The same for the table that takes the
@@ -165,18 +168,20 @@ impl FlushesOfGit {
         FlushesOfGit { folder: case.folder.clone(), pack: packed.stdout, asked: 0 }
     }
 
-    fn count(&self, value: &str, arguments: &[&str], input: &[u8]) -> u64 {
+    fn count(&self, settings: &[(&str, &str)], arguments: &[&str], input: &[u8]) -> u64 {
         use std::io::Write;
         let mut command = common::command();
-        command.current_dir(&self.folder).args(arguments).env("GIT_TRACE2_EVENT", "1").env("GIT_CONFIG_COUNT", "2");
-        command.env("GIT_CONFIG_KEY_0", FSYNC.0).env("GIT_CONFIG_VALUE_0", FSYNC.1);
-        command.env("GIT_CONFIG_KEY_1", "core.fsync").env("GIT_CONFIG_VALUE_1", value);
+        command.current_dir(&self.folder).args(arguments).env("GIT_TRACE2_EVENT", "1");
+        command.env("GIT_CONFIG_COUNT", (settings.len() + 1).to_string());
+        for (number, (key, value)) in [FSYNC].iter().chain(settings).enumerate() {
+            command.env(format!("GIT_CONFIG_KEY_{number}"), key).env(format!("GIT_CONFIG_VALUE_{number}"), value);
+        }
         let piped = std::process::Stdio::piped;
         let mut child = command.stdin(piped()).stdout(piped()).stderr(piped()).spawn().unwrap();
         let _ = child.stdin.take().unwrap().write_all(input); // (some of the commands read nothing)
         let output = child.wait_with_output().unwrap();
         let said = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{value:?} {arguments:?}: {said}");
+        assert!(output.status.success(), "{settings:?} {arguments:?}: {said}");
         let events = said.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok());
         events
             .filter(|event| event["event"] == "counter" && event["category"] == "fsync")
@@ -184,7 +189,7 @@ impl FlushesOfGit {
             .sum()
     }
 
-    fn parts(&mut self, value: &str) -> Vec<&'static str> {
+    fn parts(&mut self, settings: &[(&str, &str)]) -> Vec<&'static str> {
         self.asked += 1;
         let new = format!("n{}", self.asked);
         let pack = self.folder.join(format!(".git/{new}.pack"));
@@ -197,9 +202,9 @@ impl FlushesOfGit {
             std::fs::remove_file(&graph).unwrap();
         }
         // (a pack is one file, and two more tell what is in it)
-        let packs = self.count(value, &["index-pack", "--stdin", pack.to_str().unwrap()], &self.pack);
-        assert!(packs <= 3, "{value:?}: {packs}");
-        let any = |arguments: &[&str]| self.count(value, arguments, new.as_bytes()) > 0;
+        let packs = self.count(settings, &["index-pack", "--stdin", pack.to_str().unwrap()], &self.pack);
+        assert!(packs <= 3, "{settings:?}: {packs}");
+        let any = |arguments: &[&str]| self.count(settings, arguments, new.as_bytes()) > 0;
         [
             ("loose-object", any(&["hash-object", "-w", "--stdin"])),
             ("pack", packs % 2 == 1),
@@ -309,7 +314,7 @@ fn generated_values_of_core_fsync_mean_what_they_mean_to_git() {
     let mut wrong = Vec::new();
     let mut met = std::collections::BTreeSet::new();
     for value in &values {
-        let (theirs, ours) = (git.parts(value), sgd_core::native_write::flushed_with(value));
+        let (theirs, ours) = (git.parts(&[("core.fsync", value)]), sgd_core::native_write::flushed_with(value, None));
         if ours != theirs {
             wrong.push(format!("{value:?}: Git {theirs:?}, ours {ours:?}"));
         }
@@ -319,8 +324,37 @@ fn generated_values_of_core_fsync_mean_what_they_mean_to_git() {
     assert!(met.len() > 20, "the values say too little: {met:?}");
 }
 
+/// `core.fsyncObjectFiles` beside `core.fsync`, and each alone. What Git for Windows does with the older setting off is not known yet:
+/// there the rows are printed past the test runner, for the log, and only those with it on or not set are held against Git.
+#[test]
+fn the_older_setting_is_added_to_core_fsync() {
+    use std::io::Write;
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let case = Case::new("flush_older", &[]);
+    let mut git = FlushesOfGit::new(&case);
+    let mut wrong = Vec::new();
+    for older in [None, Some("true"), Some("false")] {
+        for value in
+            [None, Some(""), Some("none"), Some("index"), Some("index,none"), Some("-loose-object"), Some("all")]
+        {
+            let mut settings: Vec<(&str, &str)> = value.iter().map(|value| ("core.fsync", *value)).collect();
+            settings.extend(older.map(|older| ("core.fsyncObjectFiles", older)));
+            let theirs = git.parts(&settings);
+            let ours = sgd_core::native_write::flushed_with(value.unwrap_or(""), older.map(|older| older == "true"));
+            let row = format!("{settings:?}: Git {theirs:?}, ours {ours:?}");
+            if cfg!(windows) {
+                let _ = writeln!(std::io::stderr(), "EVIDENCE|fsync|{row}");
+            }
+            if ours != theirs && !(cfg!(windows) && older == Some("false")) {
+                wrong.push(row);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// `core.fsync` in every form that artifacts/nogit/design/abort-and-flush-behaviour.md lists: whether Git flushes each loose
-/// object, and whether the index.
+/// object, and whether the index. (Seen on Linux. Git for Windows flushes each loose object with all of them.)
 const WORDS: &[(&str, bool, bool)] = &[
     ("loose-object", true, false),
     ("objects", true, false),
@@ -386,8 +420,9 @@ fn every_form_of_core_fsync_means_what_it_means_to_git() {
         assert_eq!(count(&notes, "object"), 1, "{settings:?}: {notes:?}");
         // (an object that is not flushed itself waits for the flush of the batch)
         let ours = (count(&notes, "written out") == 0, count(&notes, "index") > 0);
-        if ours != (loose, index) {
-            wrong.push(format!("{settings:?}: object and index {ours:?}, Git {:?}: {notes:?}", (loose, index)));
+        let theirs = (loose || cfg!(windows), index);
+        if ours != theirs {
+            wrong.push(format!("{settings:?}: object and index {ours:?}, Git {theirs:?}: {notes:?}"));
         }
     };
     for (value, loose, index) in WORDS {
@@ -408,6 +443,10 @@ fn every_form_of_core_fsync_means_what_it_means_to_git() {
     check(&[("core.fsyncObjectFiles", "true"), ("core.fsync", "index")], true, true);
     check(&[("core.fsync", "none"), ("core.fsyncObjectFiles", "true")], true, false);
     check(&[("core.fsync", "loose-object"), ("core.fsyncObjectFiles", "false")], true, false);
+    // (off, it leaves what `core.fsync` says)
+    if !cfg!(windows) {
+        check(&[("core.fsync", "index,none"), ("core.fsyncObjectFiles", "false")], false, true);
+    }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -431,7 +470,7 @@ fn each_write_flushes_what_it_must_and_nothing_twice() {
     };
     // `side` changes the same line as `main` does, `other` another file
     let prepared = |settings: &[(&str, &str)]| {
-        let case = Case::new("flush_kinds", &[&[FSYNC], settings].concat());
+        let case = Case::new("flush_kinds", &[&[TOGETHER], settings].concat());
         for (branch, file, text) in
             [("side", "a.txt", "side\n"), ("other", "b.txt", "b\n"), ("main", "a.txt", "main\n")]
         {
@@ -523,10 +562,17 @@ fn staged_objects_are_on_the_disk_before_the_index_names_them() {
         let changes = case.git.status(&case.at()).unwrap().changes;
         let notes = case.flushes(|at| case.git.stage(at, &changes)).unwrap();
         let label = format!("{files} files, {method:?}: {notes:?}");
-        assert_eq!((count(&notes, "object"), count(&notes, "written out")), (files, files), "{label}");
-        assert_eq!((count(&notes, "the batch"), count(&notes, "flushed")), (1, 1), "{label}");
         let last = |what: &str| notes.iter().rposition(|note| note == what).expect(what);
-        assert!(last("written out") < last("the batch"), "{label}");
+        assert_eq!(count(&notes, "object"), files, "{label}");
+        if cfg!(windows) && method == FSYNC {
+            // (each by itself)
+            assert_eq!((count(&notes, "written out"), count(&notes, "flushed")), (0, files), "{label}");
+            assert_eq!(count(&notes, "the batch"), 0, "{label}");
+        } else {
+            assert_eq!((count(&notes, "written out"), count(&notes, "flushed")), (files, 1), "{label}");
+            assert_eq!(count(&notes, "the batch"), 1, "{label}");
+            assert!(last("written out") < last("the batch"), "{label}");
+        }
         assert!(last("flushed") < last("the index is in its place"), "{label}");
         // nothing new to store: nothing to flush
         run(&case.folder, &["reset", "-q"]);
@@ -620,7 +666,7 @@ fn fail_the_batch(which: usize) {
 #[test]
 fn the_objects_of_a_commit_and_of_a_stash_are_on_the_disk_before_anything_names_them() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let case = Case::new("flush_commit_batch", &[FSYNC]);
+    let case = Case::new("flush_commit_batch", &[TOGETHER]);
     case.stage().unwrap();
     let notes = case.commit().unwrap();
     let first = |what: &str| notes.iter().position(|note| note == what).expect(what);
@@ -632,7 +678,7 @@ fn the_objects_of_a_commit_and_of_a_stash_are_on_the_disk_before_anything_names_
     assert!(first("the index is in its place") < last("object"), "{notes:?}");
     assert!(last("written out") < last("the batch") && last("the batch") < first("reference"), "{notes:?}");
 
-    let case = Case::new("flush_stash_batch", &[FSYNC]);
+    let case = Case::new("flush_stash_batch", &[TOGETHER]);
     case.edited();
     let notes = case.stash().unwrap();
     let last = |what: &str| notes.iter().rposition(|note| note == what).expect(what);
@@ -658,7 +704,7 @@ fn a_flush_that_fails_stops_the_write_and_the_next_one_makes_up_for_it() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     // (the trees of a commit, the commit, the stash)
     for (what, which) in [("commit", 1), ("commit", 2), ("stash", 1)] {
-        let case = Case::new("flush_fails", &[FSYNC]);
+        let case = Case::new("flush_fails", &[TOGETHER]);
         if what == "stash" {
             case.edited();
         } else {
@@ -692,7 +738,7 @@ fn a_flush_that_fails_stops_the_write_and_the_next_one_makes_up_for_it() {
 fn a_write_that_finds_an_object_of_an_unfinished_batch_flushes_it_too() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     for fails in [false, true] {
-        let case = Case::new("flush_two", &[FSYNC]);
+        let case = Case::new("flush_two", &[TOGETHER]);
         let other = case._sandbox.path(&["other"]);
         run(&case.folder, &["worktree", "add", "-q", "-b", "other", other.to_str().unwrap()]);
         let engine = common::native([]);
@@ -742,7 +788,7 @@ fn a_write_that_finds_an_object_of_an_unfinished_batch_flushes_it_too() {
 fn what_a_killed_process_left_of_its_flush_goes() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     for old in [true, false] {
-        let case = Case::new("flush_left", &[FSYNC]);
+        let case = Case::new("flush_left", &[TOGETHER]);
         let left = case.folder.join(".git/objects/tmp_obj_flush");
         let file = std::fs::File::create(&left).unwrap();
         if old {

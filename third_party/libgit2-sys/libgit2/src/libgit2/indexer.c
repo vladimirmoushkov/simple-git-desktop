@@ -1574,6 +1574,67 @@ static int update_header_and_rehash(git_indexer *idx, git_indexer_progress *stat
 	return 0;
 }
 
+#define WHOLE_PIECE (64 * 1024)
+
+/*
+ * Simple Git Desktop: whether the file ends with this checksum, and it is the
+ * one of all that is before it.
+ */
+static bool is_whole(const char *path, const unsigned char *checksum, git_indexer *idx)
+{
+	git_hash_algorithm_t algorithm = indexer_hash_algorithm(idx);
+	size_t size = git_hash_size(algorithm), left, part;
+	unsigned char end[GIT_HASH_MAX_SIZE], found[GIT_HASH_MAX_SIZE];
+	git_hash_ctx ctx;
+	struct stat st;
+	char *buffer = NULL;
+	bool whole = false;
+	int fd;
+
+	if (p_stat(path, &st) < 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size <= size ||
+	    (uint64_t)st.st_size > SIZE_MAX || git_hash_ctx_init(&ctx, algorithm) < 0)
+		return false;
+
+	if ((fd = p_open(path, O_RDONLY)) < 0 || (buffer = git__malloc(WHOLE_PIECE)) == NULL)
+		goto done;
+
+	for (left = (size_t)st.st_size - size; left > 0; left -= part) {
+		part = min(left, WHOLE_PIECE);
+
+		if (p_read(fd, buffer, part) != (ssize_t)part ||
+		    git_hash_update(&ctx, buffer, part) < 0)
+			goto done;
+	}
+
+	whole = p_read(fd, end, size) == (ssize_t)size &&
+		git_hash_final(found, &ctx) == 0 &&
+		!memcmp(end, checksum, size) && !memcmp(found, checksum, size);
+
+done:
+	if (fd >= 0)
+		p_close(fd);
+	git__free(buffer);
+	git_hash_ctx_cleanup(&ctx);
+	return whole;
+}
+
+/*
+ * Simple Git Desktop: on Windows a pack that is open can't be replaced. When the
+ * same one is there already, whole and with the same index, it stays; a damaged
+ * one never does.
+ */
+static bool is_there_already(git_indexer *idx, git_str *path, const unsigned char *index_checksum)
+{
+	struct stat st;
+
+	return index_path(path, idx, ".idx") == 0 &&
+		is_whole(path->ptr, index_checksum, idx) &&
+		index_path(path, idx, ".pack") == 0 &&
+		p_stat(path->ptr, &st) == 0 &&
+		(uint64_t)st.st_size == (uint64_t)idx->pack->mwf.size &&
+		is_whole(path->ptr, idx->checksum, idx);
+}
+
 int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
 {
 	git_mwindow *w = NULL;
@@ -1738,8 +1799,12 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
 		goto on_error;
 
 	/* Commit file */
-	if (git_filebuf_commit_at(&index_file, filename.ptr) < 0)
-		goto on_error;
+	if (git_filebuf_commit_at(&index_file, filename.ptr) < 0) {
+		if (!is_there_already(idx, &filename, checksum))
+			goto on_error;
+
+		git_error_clear();
+	}
 
 	if (git_mwindow_free_all(&idx->pack->mwf) < 0)
 		goto on_error;
@@ -1776,8 +1841,15 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
 		goto on_error;
 
 	/* And don't forget to rename the packfile to its new place. */
-	if (p_rename(idx->pack->pack_name, git_str_cstr(&filename)) < 0)
-		goto on_error;
+	if (p_rename(idx->pack->pack_name, git_str_cstr(&filename)) < 0) {
+		git_error_set(GIT_ERROR_OS, "failed to rename the pack to '%s'", git_str_cstr(&filename));
+
+		if (!is_there_already(idx, &filename, checksum))
+			goto on_error;
+
+		git_error_clear();
+		p_unlink(idx->pack->pack_name);
+	}
 
 	/* And fsync the parent directory if we're asked to. */
 	if ((idx->fsync_how & P_FSYNC_HOW_FOLDER) &&

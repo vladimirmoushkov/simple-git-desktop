@@ -5263,6 +5263,8 @@ dependencies = [
  "log",
  "oo7",
  "openssl-sys",
+ "rustls",
+ "rustls-platform-verifier",
  "security-framework",
  "security-framework-sys",
  "serde_json",
@@ -5270,6 +5272,7 @@ dependencies = [
  "sha1",
  "sha2",
  "smol",
+ "ureq",
  "windows-sys 0.61.2",
 ]
 

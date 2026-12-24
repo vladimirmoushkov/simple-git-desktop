@@ -114,7 +114,7 @@ const LOSSY: &[Place] = &[
     ),
     ("native_patch.rs", "try_patch", 2, SHOWN),
     ("native_patch.rs", "working_side", 2, SHOWN),
-    ("native_rows.rs", "has", 1, "looked for by a name that is text: one with a replaced byte is never it"),
+    ("native_rows.rs", "names", 1, "looked for by a name that is text: one with a replaced byte is never it"),
     ("native_rows.rs", "of", 1, SHOWN),
     ("native_stash_apply.rs", "apply_commit", 1, SHOWN),
     ("native_stash_apply.rs", "flatten", 1, SHOWN),

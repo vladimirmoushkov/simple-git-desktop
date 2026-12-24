@@ -64,10 +64,13 @@ pub(crate) struct Known {
     /// What the look at the file alone tells: another executable bit (modified), a link in the place of a plain file or a plain
     /// file in the place of a link (another type), a file that is there under another name only (deleted). Nobody reads these.
     pub changed: HashMap<String, Status>,
+    /// Tracked files that are there, although no folder lists their names: the disk takes another spelling of the letters for
+    /// the same (`Tracked::meet_by_name`). libgit2 calls them deleted.
+    pub there: HashSet<String>,
 }
 
 impl Known {
-    /// The rows of the paths `asked` does not cover.
+    /// The rows of the paths `asked` does not cover. (One can be without a change, as a row of `corrected`.)
     pub(crate) fn rows(&self, asked: &Scope) -> Vec<Row> {
         let mut states: BTreeMap<&str, Status> = BTreeMap::new();
         for (path, staged) in &self.staged {
@@ -91,6 +94,9 @@ impl Known {
         if let Some(better) = row.path.as_ref().ok().and_then(|path| self.changed.get(path)) {
             let folder = Status::WT_MODIFIED | Status::WT_DELETED | Status::WT_TYPECHANGE;
             row.state = (row.state & !folder) | *better;
+        } else if row.path.as_ref().is_ok_and(|path| self.there.contains(path)) {
+            // (whether its content is another one is asked like that of any other file)
+            row.state &= !(Status::WT_MODIFIED | Status::WT_DELETED | Status::WT_TYPECHANGE);
         }
         row
     }
@@ -186,15 +192,33 @@ pub(crate) fn index_against_head(repo: &Repository, tip: Option<Oid>) -> Result<
         .or_decline("the index could not be compared with HEAD")
 }
 
-/// Tells of files the walk did not come to whether they are gone for certain.
+/// What is at a path of the index that the walk did not come to.
+pub(crate) enum Found {
+    /// Nothing, under any spelling that means the same.
+    Nothing,
+    /// The folder does not list the name, and still the disk has something under it: it takes another spelling of the letters
+    /// for the same. Git looks for the name of the index, so to Git the file is there.
+    OtherSpelling(std::fs::Metadata),
+    /// It can't be told here.
+    Unknown,
+}
+
+/// Tells of files the walk did not come to what is there.
 pub(crate) struct Folders<'a> {
     directory: &'a Path,
     /// `core.ignorecase`: a file under another spelling is there.
     fold: bool,
-    /// `core.precomposeunicode`: so is one whose letters are composed in another way.
+    /// The names of a folder count with every accent in one piece (`same_names::composes`).
     composes: bool,
     kinds: HashMap<String, Kind>,
-    names: HashMap<String, Option<HashSet<String>>>,
+    names: HashMap<String, Option<Names>>,
+}
+
+/// The names in a folder.
+struct Names {
+    exact: HashSet<String>,
+    /// In small letters, with `core.ignorecase`.
+    folded: HashSet<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -210,16 +234,21 @@ impl<'a> Folders<'a> {
         Folders { directory, fold, composes, kinds: HashMap::new(), names: HashMap::new() }
     }
 
-    /// Whether nothing is at `path`, under any spelling that means the same. False also when that can't be told.
-    pub(crate) fn lack(&mut self, path: &str) -> bool {
-        if self.composes && !path.is_ascii() {
-            return false;
-        }
+    pub(crate) fn at(&mut self, path: &str) -> Found {
         let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
         match self.kind(folder) {
-            Kind::Gone => true,
-            Kind::Unknown => false,
-            Kind::Folder => self.has(folder, name) == Some(false),
+            Kind::Gone => Found::Nothing,
+            Kind::Unknown => Found::Unknown,
+            Kind::Folder if path.is_ascii() || !crate::same_names::both_spellings() => {
+                if self.has(folder, name) == Some(false) { Found::Nothing } else { Found::Unknown }
+            }
+            Kind::Folder => match std::fs::symlink_metadata(self.directory.join(path)) {
+                Err(error) if crate::not_there::is_missing(&error) => Found::Nothing,
+                Ok(there) if self.names(folder).is_some_and(|names| !names.exact.contains(name)) => {
+                    Found::OtherSpelling(there)
+                }
+                _ => Found::Unknown,
+            },
         }
     }
 
@@ -248,16 +277,31 @@ impl<'a> Folders<'a> {
         kind
     }
 
-    /// Whether the folder lists the name, by one reading for all its names. None: it can't be read.
+    /// Whether the folder lists the name (with `core.ignorecase` in any capitals). None: it can't be read.
     fn has(&mut self, folder: &str, name: &str) -> Option<bool> {
         let fold = self.fold;
-        let spelled = |name: &str| if fold { name.to_lowercase() } else { name.to_string() };
+        self.names(folder)
+            .map(|names| if fold { names.folded.contains(&name.to_lowercase()) } else { names.exact.contains(name) })
+    }
+
+    /// The names in the folder, by one reading for all questions. None: it can't be read.
+    fn names(&mut self, folder: &str) -> Option<&Names> {
         if !self.names.contains_key(folder) {
-            let listed = std::fs::read_dir(self.directory.join(folder))
-                .and_then(|entries| entries.map(|entry| Ok(spelled(&entry?.file_name().to_string_lossy()))).collect());
-            self.names.insert(folder.to_string(), listed.ok());
+            let at = self.directory.join(folder);
+            let names = std::fs::read_dir(&at).and_then(|entries| {
+                let exact = entries
+                    .map(|entry| {
+                        let name = entry?.file_name();
+                        Ok(crate::same_names::listed(&at, &name.to_string_lossy(), self.composes).into_owned())
+                    })
+                    .collect::<std::io::Result<HashSet<String>>>()?;
+                let folded =
+                    if self.fold { exact.iter().map(|name| name.to_lowercase()).collect() } else { HashSet::new() };
+                Ok(Names { exact, folded })
+            });
+            self.names.insert(folder.to_string(), names.ok());
         }
-        self.names[folder].as_ref().map(|names| names.contains(&spelled(name)))
+        self.names[folder].as_ref()
     }
 }
 
@@ -271,26 +315,45 @@ mod tests {
         std::fs::create_dir_all(folder.join("there/Deep")).unwrap();
         std::fs::write(folder.join("there/One"), "1").unwrap();
         std::fs::write(folder.join("file"), "f").unwrap();
+        let lack = |folders: &mut Folders<'_>, path: &str| matches!(folders.at(path), Found::Nothing);
         let mut plain = Folders::new(&folder, false, false);
         for path in ["two", "there/two", "there/Deep/x", "none/x", "none/deeper/x", "there/gr\u{f6}\u{df}e"] {
-            assert!(plain.lack(path), "{path}");
+            assert!(lack(&mut plain, path), "{path}");
         }
         for path in ["file", "there/One", "there/Deep", "file/x", "file/deeper/x"] {
-            assert!(!plain.lack(path), "{path}");
+            assert!(!lack(&mut plain, path), "{path}");
         }
         let mut folding = Folders::new(&folder, true, false);
         for path in ["there/one", "THERE/One", "there/deep/x", "FILE"] {
-            assert!(!folding.lack(path) || path == "there/deep/x" && folder.join("there/deep").exists(), "{path}");
+            assert!(
+                !lack(&mut folding, path) || path == "there/deep/x" && folder.join("there/deep").exists(),
+                "{path}"
+            );
         }
-        assert!(folding.lack("there/two") && folding.lack("none/x"));
+        assert!(lack(&mut folding, "there/two") && lack(&mut folding, "none/x"));
         let mut composing = Folders::new(&folder, false, true);
-        assert!(composing.lack("there/two") && !composing.lack("there/gr\u{f6}\u{df}e"));
+        assert!(lack(&mut composing, "there/two") && lack(&mut composing, "there/gr\u{f6}\u{df}e"));
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("there", folder.join("link")).unwrap();
             let mut plain = Folders::new(&folder, false, false);
-            assert!(!plain.lack("link/two") && !plain.lack("link/Deep/x") && !plain.lack("link"));
+            assert!(!lack(&mut plain, "link/two") && !lack(&mut plain, "link/Deep/x") && !lack(&mut plain, "link"));
         }
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// What libgit2 says of a file that the disk has under another spelling: only what is staged counts.
+    #[test]
+    fn a_file_under_another_spelling_is_not_deleted() {
+        let path = "\u{e9}.txt".to_string();
+        let row = |state| Row { path: Ok(path.clone()), state, staged: None };
+        let mut known = Known::default();
+        assert_eq!(known.corrected(row(Status::WT_DELETED)).state, Status::WT_DELETED);
+        known.there.insert(path.clone());
+        assert_eq!(known.corrected(row(Status::WT_DELETED)).state, Status::CURRENT);
+        assert_eq!(known.corrected(row(Status::INDEX_NEW | Status::WT_DELETED)).state, Status::INDEX_NEW);
+        assert_eq!(known.corrected(row(Status::CONFLICTED)).state, Status::CONFLICTED);
+        known.changed.insert(path.clone(), Status::WT_TYPECHANGE);
+        assert_eq!(known.corrected(row(Status::WT_DELETED)).state, Status::WT_TYPECHANGE);
     }
 }

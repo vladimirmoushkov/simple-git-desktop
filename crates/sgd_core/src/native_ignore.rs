@@ -52,6 +52,8 @@ struct Folder {
 pub(crate) struct Ignore {
     worktree: PathBuf,
     fold: bool,
+    /// Names are read from the disk with every accent in one piece (`same_names::composes`).
+    composes: bool,
     info: Option<Rules>,
     global: Option<Rules>,
     folders: Mutex<HashMap<Vec<u8>, Arc<Folder>>>,
@@ -110,6 +112,7 @@ impl Ignore {
         Ok(Ignore {
             worktree: worktree.to_path_buf(),
             fold,
+            composes: crate::same_names::composes(config),
             info: info.map(Arc::new),
             global: global.map(Arc::new),
             folders: Mutex::new(HashMap::new()),
@@ -454,6 +457,7 @@ impl Ignore {
                 found.unread.push((shown.trim_start_matches('/').to_string(), crate::native::NOT_TEXT.to_string()));
                 continue;
             };
+            let name = &*crate::same_names::listed(&folder, name, self.composes);
             if name == ".git" || (self.fold && name.eq_ignore_ascii_case(".git")) {
                 continue;
             }
@@ -535,6 +539,12 @@ enum Spelled {
     /// Nothing: the disk tells capitals apart although `core.ignorecase` is on (a checkout copied from another system). To Git
     /// the tracked file is deleted, and the one that is there is not listed.
     Gone,
+}
+
+/// Whether the file is executable and its entry is not, or the other way round. Windows has no such bit: there no file is, as Git
+/// for Windows takes it when `core.filemode` is on (`tests/native_status_lfs.rs`).
+fn other_mode(entry: &IndexEntry, metadata: &std::fs::Metadata) -> bool {
+    if cfg!(unix) { !crate::native_stale::same_mode(entry, metadata) } else { entry.mode & 0o100 != 0 }
 }
 
 fn spelled_as(tracked: &Path, file: &std::fs::DirEntry) -> Spelled {
@@ -737,7 +747,7 @@ impl<'a> Tracked<'a> {
             return;
         }
         let (mut ask, mut stale) = crate::native_stale::meet(rules, false, entry, &metadata);
-        let mode = self.modes && looked_at && !ask && !crate::native_stale::same_mode(entry, &metadata);
+        let mode = self.modes && looked_at && !ask && other_mode(entry, &metadata);
         if entry.path != path {
             ask = true;
             if let Some(stale) = &mut stale {
@@ -751,6 +761,55 @@ impl<'a> Tracked<'a> {
             return; // (it is modified, whatever its content)
         }
         found.stale.extend(stale);
+    }
+
+    /// Compares `entry`, whose name no folder lists, with what the disk has under it (`metadata`): it takes another spelling of
+    /// the letters for the same name. libgit2 calls such a file deleted, so it is not asked. False: it has to be.
+    pub(crate) fn meet_by_name(
+        &self,
+        index: &IndexFile,
+        entry: &IndexEntry,
+        worktree: &Path,
+        metadata: &std::fs::Metadata,
+        found: &mut Walked,
+    ) -> bool {
+        use git2::Status;
+        let Some(rules) = &self.stat else { return false };
+        let kind = metadata.file_type();
+        let changed = match entry.mode {
+            // (`describe_submodule` finds what it is)
+            0o160000 if kind.is_dir() => Some(Status::WT_MODIFIED),
+            0o160000 => return false,
+            _ if kind.is_dir() => Some(Status::WT_DELETED),
+            _ if is_special(&kind) && entry.is_regular_file() => Some(Status::WT_MODIFIED),
+            0o120000 if kind.is_symlink() || (kind.is_file() && !self.links) => {
+                let path = worktree.join(&entry.path);
+                let content = match kind.is_symlink() {
+                    true => std::fs::read_link(&path).map(|to| crate::native_write::worktree_guard::link_bytes(&to)),
+                    false => crate::plain_file::read(&path),
+                };
+                let (Ok(content), Ok(id)) = (content, index.oid(entry)) else { return false };
+                let own = crate::object_id::Format::of_id(id).hash(git2::ObjectType::Blob, &content);
+                (own.ok() != Some(id)).then_some(Status::WT_MODIFIED)
+            }
+            0o120000 if kind.is_file() => Some(Status::WT_TYPECHANGE),
+            _ if entry.is_regular_file() && kind.is_symlink() && self.links => Some(Status::WT_TYPECHANGE),
+            _ if entry.is_regular_file() && kind.is_file() => {
+                if self.modes && !crate::native_stale::same_mode(entry, metadata) {
+                    Some(Status::WT_MODIFIED)
+                } else {
+                    let (ask, stale) = crate::native_stale::meet(rules, false, entry, metadata);
+                    // (what libgit2 would be asked about is read)
+                    let read = || Stale { path: entry.path.clone(), resized: false, seen: None };
+                    found.stale.extend(stale.or_else(|| ask.then(read)));
+                    None
+                }
+            }
+            _ => return false,
+        };
+        found.known.changed.extend(changed.map(|changed| (entry.path.clone(), changed)));
+        found.known.there.insert(entry.path.clone());
+        true
     }
 
     /// The walk leaves out every untracked file, and asks no ignore rule.

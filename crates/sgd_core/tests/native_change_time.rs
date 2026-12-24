@@ -253,8 +253,9 @@ fn an_edit_with_its_times_put_back_is_kept_at_whatever_step_it_is_made() {
         done.unwrap();
         let steps = steps.borrow().clone();
         assert!(!steps.is_empty(), "{action}");
-        // (the engine's stamp of a repository reads `config` and `HEAD` only while they are young, and here they are not any more)
-        let left_out = ["worktree:write:f", "open:config", "open:HEAD"];
+        // (what is as young as the index or as the engine's stamp is read again, and is not any more when it is the turn of the
+        // case: `config`, `HEAD`, and `m`, the file of the last commit)
+        let left_out = ["worktree:write:f", "open:config", "open:HEAD", "open:m"];
         let steps = steps.into_iter().filter(|step| !left_out.contains(&step.as_str()));
         for step in ["(the lock of the index)".to_string()].into_iter().chain(steps) {
             cases.extend(settings.map(|with| (step.clone(), case(action, ("edited", true), with))));

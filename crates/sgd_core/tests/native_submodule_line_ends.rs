@@ -9,11 +9,12 @@ use sgd_core::{Cancel, Git};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// What the system file and the person's own file say, and whether `text.txt` gets CRLF.
+/// What the system file and the person's own file say, and whether `text.txt` gets CRLF. (Without `core.autocrlf` and
+/// `core.eol` a file with `text` gets the line ends of the system.)
 const CASES: &[(&str, &str, &str, bool)] = &[
     ("own-autocrlf", "", "[core]\n\tautocrlf = true\n", true),
     ("system-autocrlf", "[core]\n\tautocrlf = true\n", "", true),
-    ("own-over-system", "[core]\n\tautocrlf = true\n", "[core]\n\tautocrlf = false\n", false),
+    ("own-over-system", "[core]\n\tautocrlf = true\n", "[core]\n\tautocrlf = false\n", cfg!(windows)),
     ("own-eol", "", "[core]\n\teol = crlf\n", true),
     ("both", "[core]\n\teol = lf\n", "[core]\n\tautocrlf = true\n\teol = crlf\n", true),
 ];

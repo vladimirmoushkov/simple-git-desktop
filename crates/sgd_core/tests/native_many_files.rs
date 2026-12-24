@@ -86,6 +86,8 @@ fn many_folders_are_listed_as_git_lists_them() {
     for (wide, deep) in [(1, 60), (15, 1), (16, 1), (17, 2), (300, 2)] {
         let sandbox = Sandbox::new("many_folders");
         let repo = sandbox.init("repo");
+        // (Git for Windows lists nothing below a path that is too long for Windows without it)
+        run(&repo, &["config", "core.longpaths", "true"]);
         sandbox.write(&repo, ".gitignore", "*.log\nskipped/\n");
         for folder in 0..wide {
             let below: String = (0..deep).map(|n| format!("/b{n}")).collect();

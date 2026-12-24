@@ -10,7 +10,7 @@
 //! The rules are a thread's. A write starts with the defaults ([`enter`]) and takes the repository's settings when it opens
 //! the repository ([`read`]). A thread that nobody told anything has the defaults, which leave nothing out.
 
-use super::core_fsync::{Part, Wishes};
+use super::core_fsync::{LOOSE_OBJECTS_UNASKED, Part, Wishes};
 use crate::config_value::{self, Choose, Read};
 use anyhow::Result;
 use git2::Config;
@@ -68,9 +68,10 @@ thread_local! {
 /// What the settings say, from the system's defaults on.
 fn rules_of(config: &Config) -> Read<Rules> {
     let mut rules = DEFAULT;
+    let loose_objects = config_value::flag(config, "core.fsyncobjectfiles")?;
     // (of several values the last one counts, and it begins with the defaults too)
     for value in config_value::all(config, "core.fsync")? {
-        let wishes = Wishes::of(value.text()?);
+        let wishes = Wishes::of(value.text()?, loose_objects.unwrap_or(LOOSE_OBJECTS_UNASKED));
         rules.asked = Asked {
             loose_object: wishes.include(Part::LooseObject),
             // (a pack and its index are one step here)
@@ -88,7 +89,7 @@ fn rules_of(config: &Config) -> Read<Rules> {
             _ => rules.method,
         };
     }
-    if config_value::flag(config, "core.fsyncobjectfiles")? == Some(true) {
+    if loose_objects == Some(true) {
         rules.asked.loose_object = true;
     }
     Ok(rules)
@@ -525,8 +526,9 @@ pub fn nothing_for_tests() -> impl Drop {
 mod tests {
     use super::*;
 
+    /// (With `core.fsyncObjectFiles` off, so that the words alone count.)
     fn asked(value: &str) -> Vec<&'static str> {
-        Wishes::of(value).names()
+        Wishes::of(value, false).names()
     }
 
     #[test]

@@ -1544,6 +1544,8 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             });
             let mut options = PushOptions::new();
             options.remote_callbacks(callbacks);
+            // (pack.threads, or else one for each processor)
+            options.packbuilder_parallelism(0);
             options.proxy_options(link.proxy()?);
             options.follow_redirects(link.redirects());
             options.custom_headers(&link.headers()).map_err(|error| link.map_error(error))?;
@@ -1675,6 +1677,41 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         self.repo.find_object(id, None).and_then(|object| object.peel_to_commit()).map_or(id, |commit| commit.id())
     }
 
+    /// Refuses the push when the annotated tag `id` leads to a commit that is here and can't be read, by itself or through
+    /// other tags: Git ends there, too ("loose object ... is corrupt"). It goes on when the commit is missing, and does not
+    /// look at a file or a folder that a tag names.
+    fn refuse_a_tag_of_damage(&self, name: &[u8], id: Oid) -> Result<()> {
+        let failed = |error: git2::Error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128);
+        let mut at = self.repo.find_tag(id).ok();
+        while let Some(tag) = at {
+            let target = tag.target_id();
+            let kind = match tag.target_type() {
+                Some(git2::ObjectType::Commit) => "commit",
+                Some(git2::ObjectType::Tag) => "tag",
+                _ => return Ok(()),
+            };
+            match self.repo.odb().map_err(failed)?.read(target) {
+                // (Git takes one that can be read, and is another object than its name says, for missing)
+                Err(error) if matches!(error.code(), git2::ErrorCode::NotFound | git2::ErrorCode::HashsumMismatch) => {
+                    return Ok(());
+                }
+                Err(_) => {
+                    let short = name.strip_prefix(b"refs/tags/").unwrap_or(name);
+                    let short = crate::config_value::shown(short);
+                    return Err(git_error(
+                        format!(
+                            "fatal: the tag '{short}' would go with this push (push.followTags), and the {kind} it names \
+                             cannot be read: {target} is damaged. Nothing was sent. Repair the object, or delete the tag."
+                        ),
+                        128,
+                    ));
+                }
+                Ok(_) => at = self.repo.find_tag(target).ok(),
+            }
+        }
+        Ok(())
+    }
+
     /// The tags `push.followTags` adds to a push of `new` to `destination`, sorted, as Git chooses them: annotated, of a
     /// name the other side does not have, and on a commit it has or gets (what it lists and this repository has, without
     /// the old value of the destination, and what is pushed).
@@ -1690,6 +1727,9 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             }
             let Some(id) = reference.resolve().ok().and_then(|direct| direct.target()) else { continue };
             let annotated = self.repo.find_object(id, None).is_ok_and(|o| o.kind() == Some(git2::ObjectType::Tag));
+            if annotated {
+                self.refuse_a_tag_of_damage(&name, id)?;
+            }
             let commit = self.commit_of(id);
             if annotated && self.repo.find_commit(commit).is_ok() {
                 candidates.push((name, commit));
@@ -2239,15 +2279,16 @@ fn fetch_head_entries(url: &str, plan: &Plan, merges: &[String]) -> Vec<(Option<
     lines.into_iter().map(|(_, local, line)| (local, line)).collect()
 }
 
-/// The address a clone remembers: a local path made absolute (relative ones are read from `base`), anything else as typed
-/// (a `file://` address too, as Git keeps it: rules may match it).
+/// The address a clone remembers: as typed (a `file://` address too, as Git keeps it: rules may match it), but a relative path
+/// is put behind `base`. Its `..` stays: behind a link it leads out of the folder that the link leads to
+/// (`tests/native_junction.rs`).
 fn clone_address(remote: &str, base: &Path) -> String {
     match local_path(remote).filter(|_| !remote.starts_with("file://")) {
-        Some(local) => {
-            let absolute = if local.is_absolute() { local } else { full_path(base.join(local)) };
-            absolute.to_string_lossy().replace('\\', "/")
+        Some(local) if !local.is_absolute() => {
+            let absolute = full_path(base).join(local).to_string_lossy().into_owned();
+            if cfg!(windows) { absolute.replace('\\', "/") } else { absolute }
         }
-        None => remote.to_string(),
+        _ => remote.to_string(),
     }
 }
 

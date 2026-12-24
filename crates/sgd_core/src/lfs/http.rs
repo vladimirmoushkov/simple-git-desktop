@@ -9,7 +9,7 @@ use super::batch::{self, Action, MEDIA_TYPE};
 use super::endpoint::Endpoint;
 use crate::Git;
 use crate::network_auth::{StoredCredential, origin_of};
-use crate::network_error::{NeedsSignIn, SignInReason, refused};
+use crate::network_error::{LargeFiles, NeedsSignIn, SignInReason, refused};
 use crate::network_policy::{check_protocol_allowed, check_remote, percent_decode, proxy};
 use crate::process::git_error;
 use crate::transport::Url;
@@ -84,6 +84,9 @@ pub(crate) struct Route {
 /// sign-in of its own, keeps no cookies, and adds no header but those that HTTP needs.
 pub(crate) trait Http: Sync {
     fn send(&self, route: &Route, request: &Request<'_>) -> std::result::Result<Response, Trouble>;
+
+    /// Ends every request there is, also a silent one, and lets no other begin.
+    fn stop(&self) {}
 }
 
 /// Opens the configuration: once for each server, by the thread that comes to it first (an open one stays with its thread).
@@ -132,6 +135,10 @@ impl<'a> Client<'a> {
         };
         client.route(&endpoint.url)?;
         Ok(client)
+    }
+
+    pub(crate) fn stop(&self) {
+        self.http.stop();
     }
 
     /// The server of the large files, for a message.
@@ -284,7 +291,9 @@ impl<'a> Client<'a> {
             )));
         }
         let network = self.git.network();
-        let user = self.endpoint.user_info.as_deref().map(|info| info.split(':').next().unwrap_or_default());
+        // (a name in the repository's own address is a stranger's text: it does not get into the dialog, and chooses no sign-in)
+        let info = self.endpoint.user_info.as_deref().filter(|_| !self.endpoint.asked_by_repository);
+        let user = info.map(|info| info.split(':').next().unwrap_or_default());
         let user = user.filter(|user| !user.is_empty()).map(|user| String::from_utf8(percent_decode(user)));
         let Ok(user) = user.transpose() else {
             return Err(Failed::for_good(refused(
@@ -325,14 +334,20 @@ impl<'a> Client<'a> {
         }
         let refused_one = last.or_else(|| tried.last().cloned());
         let reason = if refused_one.is_some() { SignInReason::Rejected } else { SignInReason::NothingStored };
+        let (large_files, url) = match (self.endpoint.asked_by_repository, self.endpoint.by_ssh) {
+            (true, _) => (LargeFiles::AskedByTheRepository, &self.endpoint.origin),
+            (false, true) => (LargeFiles::OfAnSshRemote, &self.endpoint.url),
+            (false, false) => (LargeFiles::Expected, &self.endpoint.url),
+        };
         Err(Failed::for_good(anyhow::Error::new(NeedsSignIn {
-            url: self.endpoint.url.clone(),
+            url: url.clone(),
             host,
             username_locked: user.is_some(),
             username: user.or_else(|| refused_one.as_ref().map(|sent| sent.username.clone())),
             reason,
             saved_refused: refused_one.is_some_and(|sent| network.is_saved(&self.endpoint.url, &sent)),
             password_allowed: true,
+            large_files: Some(large_files),
         })))
     }
 

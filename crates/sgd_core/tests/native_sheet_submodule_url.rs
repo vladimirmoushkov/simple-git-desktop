@@ -124,7 +124,8 @@ impl Side {
             for (up, folder) in self.top.ancestors().enumerate() {
                 let Some(folder) = folder.to_str().filter(|folder| folder.len() > 1) else { continue };
                 let name = if up == 0 { "<top>".to_string() } else { format!("<{up} above>") };
-                text = text.replace(folder, &name);
+                // (Git writes them with slashes, also on Windows)
+                text = text.replace(folder, &name).replace(&folder.replace('\\', "/"), &name);
             }
             text
         };

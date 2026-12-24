@@ -67,6 +67,17 @@ struct walk_object {
 /* Size of the buffer to feed to zlib */
 #define COMPRESS_BUFLEN (1024 * 1024)
 
+#define DEPTH_MOST 4095 /* as in Git */
+
+/*
+ * Simple Git Desktop: what a thread holds to compare objects, when
+ * pack.windowMemory doesn't say (0 there: no limit).
+ */
+#define WINDOW_MEMORY (128 * 1024 * 1024)
+
+/* Simple Git Desktop: what pack.deltaCacheLimit can be at most; Git takes this, too, for one that is larger or below 0 */
+#define DELTA_CACHE_LIMIT_MOST 1048575
+
 /* Simple Git Desktop: how much of a copied entry goes out between two looks for a cancel */
 #define COPY_BUFLEN (64 * 1024)
 
@@ -93,6 +104,78 @@ static unsigned name_hash(const char *name)
 	return hash;
 }
 
+/* Simple Git Desktop: a setting that can be negative; `out` stays when it isn't set */
+static int config_int(int *out, git_config *config, const char *key)
+{
+	int32_t value;
+	int error = git_config_get_int32(&value, config, key);
+
+	if (error == GIT_ENOTFOUND) {
+		git_error_clear();
+		return 0;
+	}
+
+	if (error < 0) {
+		git_error_set(GIT_ERROR_CONFIG, "configuration value '%s' is no number of 32 bits", key);
+		return error;
+	}
+
+	*out = value;
+	return 0;
+}
+
+/*
+ * Simple Git Desktop: the settings for packs that upstream does not read. What
+ * Git refuses is refused, and a depth or window below 0 is 0.
+ */
+static int more_config(git_packbuilder *pb, git_config *config)
+{
+	int core = Z_DEFAULT_COMPRESSION, depth = GIT_PACK_DEPTH, window = GIT_PACK_WINDOW, threads = -1, level, error;
+	int cache_limit = GIT_PACK_DELTA_CACHE_LIMIT;
+	int32_t set;
+	bool has_threads;
+
+	if ((error = config_int(&core, config, "core.compression")) < 0)
+		return error;
+
+	level = core;
+
+	if ((error = config_int(&level, config, "pack.compression")) < 0 ||
+	    (error = config_int(&depth, config, "pack.depth")) < 0 ||
+	    (error = config_int(&cache_limit, config, "pack.deltaCacheLimit")) < 0 ||
+	    (error = config_int(&window, config, "pack.window")) < 0)
+		return error;
+
+	has_threads = (git_config_get_int32(&set, config, "pack.threads") != GIT_ENOTFOUND);
+	git_error_clear();
+
+	if (has_threads && (error = config_int(&threads, config, "pack.threads")) < 0)
+		return error;
+
+	if (core < -1 || core > Z_BEST_COMPRESSION || level < -1 || level > Z_BEST_COMPRESSION) {
+		bool is_core = (core < -1 || core > Z_BEST_COMPRESSION);
+
+		git_error_set(GIT_ERROR_CONFIG, "configuration value '%s' is no compression level: %d",
+			is_core ? "core.compression" : "pack.compression", is_core ? core : level);
+		return -1;
+	}
+
+	if (has_threads && threads < 0) {
+		git_error_set(GIT_ERROR_CONFIG, "configuration value 'pack.threads' is no number of threads: %d", threads);
+		return -1;
+	}
+
+	if (cache_limit < 0 || cache_limit > DELTA_CACHE_LIMIT_MOST)
+		cache_limit = DELTA_CACHE_LIMIT_MOST;
+
+	pb->cache_max_small_delta_size = (size_t)cache_limit;
+	pb->compression = level;
+	pb->depth = (size_t)min(max(depth, 0), DEPTH_MOST);
+	pb->window_size = (size_t)max(window, 0);
+	pb->config_threads = threads;
+	return 0;
+}
+
 static int packbuilder_config(git_packbuilder *pb)
 {
 	git_config *config;
@@ -105,9 +188,9 @@ static int packbuilder_config(git_packbuilder *pb)
 #define config_get(KEY,DST,DFLT) do { \
 	ret = git_config_get_int64(&val, config, KEY); \
 	if (!ret) { \
-		if (!git__is_sizet(val)) { \
+		if (val < 0 || !git__is_sizet(val)) { \
 			git_error_set(GIT_ERROR_CONFIG, \
-				"configuration value '%s' is too large", KEY); \
+				"configuration value '%s' is %s", KEY, val < 0 ? "below 0" : "too large"); \
 			ret = -1; \
 			goto out; \
 		} \
@@ -115,18 +198,21 @@ static int packbuilder_config(git_packbuilder *pb)
 	} else if (ret == GIT_ENOTFOUND) { \
 	    (DST) = (DFLT); \
 	    ret = 0; \
-	} else if (ret < 0) goto out; } while (0)
+	} else if (ret < 0) { \
+		git_error_set(GIT_ERROR_CONFIG, \
+			"configuration value '%s' is no number", KEY); \
+		goto out; \
+	} } while (0)
 
 	config_get("pack.deltaCacheSize", pb->max_delta_cache_size,
 		   GIT_PACK_DELTA_CACHE_SIZE);
-	config_get("pack.deltaCacheLimit", pb->cache_max_small_delta_size,
-		   GIT_PACK_DELTA_CACHE_LIMIT);
 	config_get("core.bigFileThreshold", pb->big_file_threshold,
 		   GIT_PACK_BIG_FILE_THRESHOLD);
-	config_get("pack.window", pb->window_size, GIT_PACK_WINDOW);
-	config_get("pack.windowMemory", pb->window_memory_limit, 0);
+	config_get("pack.windowMemory", pb->window_memory_limit, WINDOW_MEMORY);
 
 #undef config_get
+
+	ret = more_config(pb, config);
 
 out:
 	git_config_free(config);
@@ -137,6 +223,63 @@ out:
 static int by_address(const void *a, const void *b)
 {
 	return (uintptr_t)a < (uintptr_t)b ? -1 : ((uintptr_t)a > (uintptr_t)b);
+}
+
+static int init_deflate(git_zstream *zstream, git_packbuilder *pb)
+{
+	int error;
+
+	if ((error = git_zstream_init(zstream, GIT_ZSTREAM_DEFLATE)) < 0 ||
+	    pb->compression == Z_DEFAULT_COMPRESSION)
+		return error;
+
+	if (deflateParams(&zstream->z, pb->compression, Z_DEFAULT_STRATEGY) != Z_OK) {
+		git_error_set(GIT_ERROR_ZLIB, "cannot compress at level %d", pb->compression);
+		return -1;
+	}
+
+	return 0;
+}
+
+/* Simple Git Desktop: all of `data` at once, in memory that is the caller's */
+static int deflate_all(unsigned char **out, size_t *out_len, git_zstream *zstream, const void *data, size_t size)
+{
+	size_t room = (size_t)deflateBound(&zstream->z, (uLong)size), len = 0;
+	unsigned char *buf = git__malloc(room), *fitting;
+	int error;
+
+	GIT_ERROR_CHECK_ALLOC(buf);
+	git_zstream_reset(zstream);
+
+	if ((error = git_zstream_set_input(zstream, data, size)) < 0)
+		goto on_error;
+
+	while (!git_zstream_done(zstream)) {
+		size_t more = room - len;
+
+		if (!more) {
+			git_error_set(GIT_ERROR_ZLIB, "an object did not fit when it was compressed");
+			error = -1;
+			goto on_error;
+		}
+
+		if ((error = git_zstream_get_output(buf + len, &more, zstream)) < 0)
+			goto on_error;
+
+		len += more;
+	}
+
+	/* (many of them can wait to be written) */
+	if ((fitting = git__realloc(buf, max(len, 1))) != NULL)
+		buf = fitting;
+
+	*out = buf;
+	*out_len = len;
+	return 0;
+
+on_error:
+	git__free(buf);
+	return error;
 }
 
 int git_packbuilder_new(git_packbuilder **out, git_repository *repo)
@@ -163,9 +306,9 @@ int git_packbuilder_new(git_packbuilder **out, git_repository *repo)
 	if (git_vector_init(&pb->packs, 0, by_address) < 0 ||
 		git_vector_init(&pb->chain, 0, NULL) < 0 ||
 		git_hash_ctx_init(&pb->ctx, hash_algorithm) < 0 ||
-		git_zstream_init(&pb->zstream, GIT_ZSTREAM_DEFLATE) < 0 ||
 		git_repository_odb(&pb->odb, repo) < 0 ||
-		packbuilder_config(pb) < 0)
+		packbuilder_config(pb) < 0 ||
+		init_deflate(&pb->zstream, pb) < 0)
 		goto on_error;
 
 #ifdef GIT_THREADS
@@ -471,9 +614,75 @@ done:
 	return error;
 }
 
+/* Simple Git Desktop: the data of an entry, compressed; by whoever has time for it */
+struct made_entry {
+	unsigned char *data;
+	size_t len;
+	size_t size; /* before it was compressed */
+	git_object_t type;
+	int error;
+	git_error *why;
+	unsigned int wanted:1, /* one of the threads makes it */
+	             done:1;
+};
+
+/* An object, whole or as the delta it is to be; `data` is freed with `obj`, or by the caller when that is NULL. */
+static int read_entry(
+	void **data,
+	size_t *len,
+	git_object_t *type,
+	git_odb_object **obj,
+	git_packbuilder *pb,
+	git_pobject *po,
+	bool damaged)
+{
+	int error;
+
+	*obj = NULL;
+
+	if (po->delta) {
+		if (po->delta_data) {
+			*data = po->delta_data;
+			po->delta_data = NULL;
+		} else if ((error = get_delta(data, pb->odb, po)) < 0) {
+			return error;
+		}
+
+		*len = po->delta_size;
+		*type = GIT_PACKFILE_REF_DELTA;
+		return 0;
+	}
+
+	if ((error = damaged ?
+			git_odb__read_any_copy(obj, pb->odb, &po->id) :
+			read_for_pack(obj, pb->odb, &po->id)) < 0)
+		return error;
+
+	*data = (void *)git_odb_object_data(*obj);
+	*len = git_odb_object_size(*obj);
+	*type = git_odb_object_type(*obj);
+	return 0;
+}
+
+static int write_and_hash(
+	git_packbuilder *pb,
+	const void *data,
+	size_t len,
+	int (*write_cb)(void *buf, size_t size, void *cb_data),
+	void *cb_data)
+{
+	int error;
+
+	if ((error = write_cb((void *)data, len, cb_data)) < 0)
+		return error;
+
+	return git_hash_update(&pb->ctx, data, len);
+}
+
 static int write_object(
 	git_packbuilder *pb,
 	git_pobject *po,
+	struct made_entry *made,
 	int (*write_cb)(void *buf, size_t size, void *cb_data),
 	void *cb_data)
 {
@@ -481,13 +690,11 @@ static int write_object(
 	git_object_t type;
 	unsigned char hdr[10], *zbuf = NULL;
 	void *data = NULL;
-	size_t hdr_len, zbuf_len = COMPRESS_BUFLEN, data_len, oid_size;
+	size_t hdr_len, zbuf_len = COMPRESS_BUFLEN, data_len;
 	bool copied, damaged = false;
 	int error;
 
-	oid_size = git_oid_size(pb->oid_type);
-
-	/* Simple Git Desktop: and the writing, whoever takes the pack */
+	/* Simple Git Desktop: a push or fetch that was cancelled doesn't go on with the next object */
 	if ((error = git_server_wait__check(0, 0)) < 0)
 		return error;
 
@@ -506,52 +713,32 @@ static int write_object(
 		damaged = true;
 	}
 
-	/*
-	 * If we have a delta base, let's use the delta to save space.
-	 * Otherwise load the whole object. 'data' ends up pointing to
-	 * whatever data we want to put into the packfile.
-	 */
-	if (po->delta) {
-		if (po->delta_data)
-			data = po->delta_data;
-		else if ((error = get_delta(&data, pb->odb, po)) < 0)
-				goto done;
-
-		data_len = po->delta_size;
-		type = GIT_PACKFILE_REF_DELTA;
-	} else {
-		if ((error = damaged ?
-				git_odb__read_any_copy(&obj, pb->odb, &po->id) :
-				read_for_pack(&obj, pb->odb, &po->id)) < 0)
-			goto done;
-
-		data = (void *)git_odb_object_data(obj);
-		data_len = git_odb_object_size(obj);
-		type = git_odb_object_type(obj);
+	if (made) {
+		data_len = made->size;
+		type = made->type;
+	} else if ((error = read_entry(&data, &data_len, &type, &obj, pb, po, damaged)) < 0) {
+		return error;
 	}
 
 	/* Write header */
 	if ((error = git_packfile__object_header(&hdr_len, hdr, data_len, type)) < 0 ||
-	    (error = write_cb(hdr, hdr_len, cb_data)) < 0 ||
-	    (error = git_hash_update(&pb->ctx, hdr, hdr_len)) < 0)
+	    (error = write_and_hash(pb, hdr, hdr_len, write_cb, cb_data)) < 0)
 		goto done;
 
-	if (type == GIT_PACKFILE_REF_DELTA) {
-		if ((error = write_cb(po->delta->id.id, oid_size, cb_data)) < 0 ||
-		    (error = git_hash_update(&pb->ctx, po->delta->id.id, oid_size)) < 0)
-			goto done;
-	}
+	if (type == GIT_PACKFILE_REF_DELTA &&
+	    (error = write_and_hash(pb, po->delta->id.id, git_oid_size(pb->oid_type), write_cb, cb_data)) < 0)
+		goto done;
 
 	/* Write data */
-	if (po->z_delta_size) {
-		data_len = po->z_delta_size;
-
-		if ((error = write_cb(data, data_len, cb_data)) < 0 ||
-			(error = git_hash_update(&pb->ctx, data, data_len)) < 0)
-			goto done;
+	if (made) {
+		error = write_and_hash(pb, made->data, made->len, write_cb, cb_data);
+	} else if (po->z_delta_size) {
+		error = write_and_hash(pb, data, po->z_delta_size, write_cb, cb_data);
 	} else {
-		zbuf = git__malloc(zbuf_len);
-		GIT_ERROR_CHECK_ALLOC(zbuf);
+		if ((zbuf = git__malloc(zbuf_len)) == NULL) {
+			error = -1;
+			goto done;
+		}
 
 		git_zstream_reset(&pb->zstream);
 
@@ -560,43 +747,33 @@ static int write_object(
 
 		while (!git_zstream_done(&pb->zstream)) {
 			if ((error = git_zstream_get_output(zbuf, &zbuf_len, &pb->zstream)) < 0 ||
-				(error = write_cb(zbuf, zbuf_len, cb_data)) < 0 ||
-				(error = git_hash_update(&pb->ctx, zbuf, zbuf_len)) < 0)
+			    (error = write_and_hash(pb, zbuf, zbuf_len, write_cb, cb_data)) < 0)
 				goto done;
 
 			zbuf_len = COMPRESS_BUFLEN; /* reuse buffer */
 		}
 	}
 
-	/*
-	 * If po->delta is true, data is a delta and it is our
-	 * responsibility to free it (otherwise it's a git_object's
-	 * data). We set po->delta_data to NULL in case we got the
-	 * data from there instead of get_delta(). If we didn't,
-	 * there's no harm.
-	 */
-	if (po->delta) {
-		git__free(data);
-		po->delta_data = NULL;
-	}
-
-	pb->nr_written++;
+	if (!error)
+		pb->nr_written++;
 
 done:
+	/* (a delta is ours, an object belongs to `obj`) */
+	if (obj)
+		git_odb_object_free(obj);
+	else
+		git__free(data);
+
 	git__free(zbuf);
-	git_odb_object_free(obj);
 	return error;
 }
 
 /*
- * Simple Git Desktop: writes an object, and its base before it. Not by calling
- * itself, as upstream did: a chain that is copied can be of any length.
+ * Simple Git Desktop: puts an object behind the others, and its base before
+ * it. Not by calling itself, as upstream did: a chain that is copied can be of
+ * any length.
  */
-static int write_one(
-	git_packbuilder *pb,
-	git_pobject *po,
-	int (*write_cb)(void *buf, size_t size, void *cb_data),
-	void *cb_data)
+static int add_with_bases(git_pobject **order, size_t *len, git_packbuilder *pb, git_pobject *po)
 {
 	int error;
 
@@ -625,9 +802,7 @@ static int write_one(
 		git_vector_pop(&pb->chain);
 		po->written = 1;
 		po->recursing = 0;
-
-		if ((error = write_object(pb, po, write_cb, cb_data)) < 0)
-			return error;
+		order[(*len)++] = po;
 	}
 
 	return 0;
@@ -694,14 +869,25 @@ static void add_family_to_write_order(git_pobject **wo, size_t *endp,
 	add_descendants_to_write_order(wo, endp, root);
 }
 
-static int cb_tag_foreach(const char *name, git_oid *oid, void *data)
+/*
+ * Simple Git Desktop: the tags only say in which order the objects go out, so one
+ * that leads nowhere is left out. git_tag_foreach stops at it, and with it the pack.
+ */
+static int cb_tag_foreach(const char *name, void *data)
 {
 	git_packbuilder *pb = data;
 	git_pobject *po;
+	git_oid oid;
 
-	GIT_UNUSED(name);
+	if (git__prefixcmp(name, GIT_REFS_TAGS_DIR) != 0)
+		return 0;
 
-	if (git_packbuilder_pobjectmap_get(&po, &pb->object_ix, oid) != 0)
+	if (git_reference_name_to_id(&oid, pb->repo, name) < 0) {
+		git_error_clear();
+		return 0;
+	}
+
+	if (git_packbuilder_pobjectmap_get(&po, &pb->object_ix, &oid) != 0)
 		return 0;
 
 	po->tagged = 1;
@@ -749,7 +935,7 @@ static int compute_write_order(git_pobject ***out, git_packbuilder *pb)
 	/*
 	 * Mark objects that are at the tip of tags.
 	 */
-	if (git_tag_foreach(pb->repo, &cb_tag_foreach, pb) < 0) {
+	if (git_reference_foreach_name(pb->repo, &cb_tag_foreach, pb) < 0) {
 		git__free(wo);
 		return -1;
 	}
@@ -815,15 +1001,322 @@ static int compute_write_order(git_pobject ***out, git_packbuilder *pb)
 	return 0;
 }
 
+/*
+ * Simple Git Desktop: more than one thread. They compare objects for deltas,
+ * and compress what isn't copied while the pack is written; the thread that
+ * began writes, tells the progress and looks for a cancel, because only it is
+ * known to the application. `progress_mutex` guards what they share, and
+ * `progress_cond` wakes the one that waits for them.
+ */
+#define LOOK_INTERVAL 50 /* ms: how often it looks for a cancel */
+
+#define BYTES_FOR_A_THREAD (1024 * 1024) /* it has started and ended before it saves time for less */
+
+static size_t threads_for(git_packbuilder *pb, size_t jobs, uint64_t bytes)
+{
+	size_t threads = pb->config_threads >= 0 ? (size_t)pb->config_threads : pb->nr_threads;
+	size_t processors = (size_t)max(git__online_cpus(), 1);
+
+#ifndef GIT_THREADS
+	threads = 1;
+#endif
+	if (!threads || threads > processors)
+		threads = processors;
+
+	threads = min(threads, jobs);
+	return (uint64_t)threads * BYTES_FOR_A_THREAD <= bytes ? threads : (size_t)(bytes / BYTES_FOR_A_THREAD);
+}
+
+/* How many threads can be started from now on: a test counts them, and makes it fewer than there should be. */
+int git_packbuilder__threads_to_be_had = INT_MAX;
+
+#ifdef GIT_THREADS
+
+static int start_thread(git_thread *thread, void *(*work)(void *), void *payload)
+{
+	if (git_packbuilder__threads_to_be_had <= 0)
+		return -1;
+
+	if (git_packbuilder__threads_to_be_had != INT_MAX)
+		git_packbuilder__threads_to_be_had--;
+
+	return git_thread_create(thread, work, payload);
+}
+
+/* With the lock: whoever waits looks for a cancel, but not for each object. */
+static void wake_to_look(git_packbuilder *pb)
+{
+	uint64_t now = git_time_monotonic();
+
+	if (now - pb->last_look >= LOOK_INTERVAL) {
+		pb->last_look = now;
+		git_cond_signal(&pb->progress_cond);
+	}
+}
+
+/* Entries that are made while others are written */
+#define MAKE_AT_ONCE (32 * 1024 * 1024) /* what they may have before it is compressed */
+#define MAKE_LARGEST MAKE_AT_ONCE /* a larger one is compressed in pieces by the one who writes */
+
+static void made_entry_dispose(struct made_entry *made)
+{
+	git__free(made->data);
+	git_error_free(made->why);
+	memset(made, 0, sizeof(*made));
+}
+
+static int make_entry(struct made_entry *made, git_packbuilder *pb, git_pobject *po, git_zstream *zstream)
+{
+	git_odb_object *obj;
+	void *data;
+	int error;
+
+	if ((error = read_entry(&data, &made->size, &made->type, &obj, pb, po, false)) < 0)
+		return error;
+
+	error = deflate_all(&made->data, &made->len, zstream, data, made->size);
+
+	if (obj)
+		git_odb_object_free(obj);
+	else
+		git__free(data);
+
+	return error;
+}
+
+struct makers {
+	git_packbuilder *pb;
+	git_pobject **order;
+	struct made_entry *made;
+	size_t len, next, at_once, nr_threads;
+	git_thread *threads;
+	git_cond room;
+};
+
+static size_t entry_cost(const git_pobject *po)
+{
+	return (po->delta ? po->delta_size : po->size) + 512;
+}
+
+static void *make_entries(void *arg)
+{
+	struct makers *makers = arg;
+	git_packbuilder *pb = makers->pb;
+	git_zstream zstream = GIT_ZSTREAM_INIT;
+	int no_zstream = init_deflate(&zstream, pb);
+
+	if (git_packbuilder__progress_lock(pb) != 0)
+		return NULL;
+
+	while (!git_atomic32_get(&pb->stopped)) {
+		struct made_entry made = { NULL };
+		size_t i, cost;
+
+		while (makers->next < makers->len && !makers->made[makers->next].wanted)
+			makers->next++;
+
+		if ((i = makers->next) == makers->len)
+			break;
+
+		cost = entry_cost(makers->order[i]);
+
+		if (makers->at_once && makers->at_once + cost > MAKE_AT_ONCE) {
+			git_cond_wait(&makers->room, &pb->progress_mutex);
+			continue;
+		}
+
+		makers->next++;
+		makers->at_once += cost;
+		/* (the next one may find room, too, or the end: `room` wakes one at a time) */
+		git_cond_signal(&makers->room);
+		git_packbuilder__progress_unlock(pb);
+
+		made.error = no_zstream ? -1 : make_entry(&made, pb, makers->order[i], &zstream);
+
+		if (made.error < 0)
+			git_error_save(&made.why);
+
+		made.wanted = made.done = 1;
+
+		if (git_packbuilder__progress_lock(pb) != 0)
+			return NULL;
+
+		makers->made[i] = made;
+		git_cond_signal(&pb->progress_cond);
+	}
+
+	git_cond_signal(&makers->room);
+	git_packbuilder__progress_unlock(pb);
+	git_zstream_free(&zstream);
+	return NULL;
+}
+
+static int start_makers(struct makers *makers, git_packbuilder *pb, git_pobject **order, size_t len)
+{
+	size_t i, jobs = 0, threads;
+	uint64_t bytes = 0;
+
+	memset(makers, 0, sizeof(*makers));
+	makers->pb = pb;
+	makers->order = order;
+	makers->len = len;
+
+	if (threads_for(pb, len, UINT64_MAX) < 2)
+		return 0;
+
+	makers->made = git__calloc(len, sizeof(*makers->made));
+	GIT_ERROR_CHECK_ALLOC(makers->made);
+
+	for (i = 0; i < len; i++) {
+		if (order[i]->copy || order[i]->z_delta_size || entry_cost(order[i]) > MAKE_LARGEST)
+			continue;
+
+		makers->made[i].wanted = 1;
+		bytes += entry_cost(order[i]);
+		jobs++;
+	}
+
+	if ((threads = threads_for(pb, jobs, bytes)) > 1) {
+		makers->threads = git__calloc(threads, sizeof(*makers->threads));
+		GIT_ERROR_CHECK_ALLOC(makers->threads);
+
+		if (git_cond_init(&makers->room) != 0) {
+			git__free(makers->threads);
+			makers->threads = NULL;
+			threads = 0;
+		}
+
+		git_atomic32_set(&pb->stopped, 0);
+
+		for (i = 0; i < threads; i++) {
+			if (start_thread(&makers->threads[i], make_entries, makers) != 0)
+				break;
+
+			makers->nr_threads++;
+		}
+	}
+
+	/* (without one the thread that writes does all) */
+	if (!makers->nr_threads) {
+		git__free(makers->made);
+		makers->made = NULL;
+	}
+
+	return 0;
+}
+
+static void stop_makers(struct makers *makers)
+{
+	size_t i;
+
+	if (makers->nr_threads) {
+		git_packbuilder__progress_lock(makers->pb);
+		git_atomic32_set(&makers->pb->stopped, 1);
+		git_cond_signal(&makers->room);
+		git_packbuilder__progress_unlock(makers->pb);
+
+		for (i = 0; i < makers->nr_threads; i++)
+			git_thread_join(&makers->threads[i], NULL);
+
+		for (i = 0; i < makers->len; i++)
+			made_entry_dispose(&makers->made[i]);
+	}
+
+	if (makers->threads)
+		git_cond_free(&makers->room);
+
+	git__free(makers->threads);
+	git__free(makers->made);
+}
+
+/* Waits for an entry; `out` is NULL when nobody makes it. */
+static int wait_for_entry(struct made_entry **out, struct makers *makers, size_t i)
+{
+	struct made_entry *made = makers->made ? &makers->made[i] : NULL;
+	git_packbuilder *pb = makers->pb;
+	int error = 0;
+
+	*out = NULL;
+
+	if (!made || !made->wanted)
+		return 0;
+
+	GIT_ASSERT(git_packbuilder__progress_lock(pb) == 0);
+
+	while (!made->done) {
+		git_cond_wait(&pb->progress_cond, &pb->progress_mutex);
+		git_packbuilder__progress_unlock(pb);
+
+		if ((error = git_server_wait__check(0, 0)) < 0)
+			return error;
+
+		GIT_ASSERT(git_packbuilder__progress_lock(pb) == 0);
+	}
+
+	git_packbuilder__progress_unlock(pb);
+
+	if (made->error < 0) {
+		git_error_restore(made->why);
+		made->why = NULL;
+		return made->error;
+	}
+
+	*out = made;
+	return 0;
+}
+
+static int entry_is_written(struct makers *makers, size_t i, size_t cost)
+{
+	made_entry_dispose(&makers->made[i]);
+
+	GIT_ASSERT(git_packbuilder__progress_lock(makers->pb) == 0);
+	makers->at_once -= cost;
+	git_cond_signal(&makers->room);
+	git_packbuilder__progress_unlock(makers->pb);
+	return 0;
+}
+
+#else
+
+struct makers {
+	int unused;
+};
+
+static int start_makers(struct makers *makers, git_packbuilder *pb, git_pobject **order, size_t len)
+{
+	GIT_UNUSED(makers); GIT_UNUSED(pb); GIT_UNUSED(order); GIT_UNUSED(len);
+	return 0;
+}
+
+static void stop_makers(struct makers *makers)
+{
+	GIT_UNUSED(makers);
+}
+
+static int wait_for_entry(struct made_entry **out, struct makers *makers, size_t i)
+{
+	GIT_UNUSED(makers); GIT_UNUSED(i);
+	*out = NULL;
+	return 0;
+}
+
+static int entry_is_written(struct makers *makers, size_t i, size_t cost)
+{
+	GIT_UNUSED(makers); GIT_UNUSED(i); GIT_UNUSED(cost);
+	return 0;
+}
+
+#endif
+
 static int write_pack(git_packbuilder *pb,
 	int (*write_cb)(void *buf, size_t size, void *cb_data),
 	void *cb_data)
 {
-	git_pobject **write_order;
-	git_pobject *po;
+	git_pobject **write_order, **order = NULL;
+	struct makers makers;
 	struct git_pack_header ph;
 	git_oid entry_oid;
-	size_t i = 0;
+	size_t i, len = 0;
 	int error;
 
 	if ((error = compute_write_order(&write_order, pb)) < 0)
@@ -835,45 +1328,60 @@ static int write_pack(git_packbuilder *pb,
 		goto done;
 	}
 
+	/* Simple Git Desktop: with the bases where they go, before the first is written */
+	if (pb->nr_objects) {
+		order = git__calloc(pb->nr_objects, sizeof(*order));
+
+		for (i = 0; order && !error && i < pb->nr_objects; i++)
+			error = add_with_bases(order, &len, pb, write_order[i]);
+
+		if (!order || error < 0) {
+			error = -1;
+			goto done;
+		}
+	}
+
 	/* Write pack header */
 	ph.hdr_signature = htonl(PACK_SIGNATURE);
 	ph.hdr_version = htonl(PACK_VERSION);
 	ph.hdr_entries = htonl(pb->nr_objects);
 
-	if ((error = write_cb(&ph, sizeof(ph), cb_data)) < 0 ||
-		(error = git_hash_update(&pb->ctx, &ph, sizeof(ph))) < 0)
+	if ((error = write_and_hash(pb, &ph, sizeof(ph), write_cb, cb_data)) < 0)
 		goto done;
 
-	pb->nr_remaining = pb->nr_objects;
-	do {
-		pb->nr_written = 0;
-		for ( ; i < pb->nr_objects; ++i) {
-			po = write_order[i];
+	pb->nr_written = 0;
 
-			if ((error = write_one(pb, po, write_cb, cb_data)) < 0)
-				goto done;
-		}
+	if ((error = start_makers(&makers, pb, order, len)) < 0)
+		goto stop;
 
-		pb->nr_remaining -= pb->nr_written;
-	} while (pb->nr_remaining && i < pb->nr_objects);
+	for (i = 0; i < len; i++) {
+		size_t cost = (order[i]->delta ? order[i]->delta_size : order[i]->size) + 512;
+		struct made_entry *made;
+
+		if ((error = wait_for_entry(&made, &makers, i)) < 0 ||
+		    (error = write_object(pb, order[i], made, write_cb, cb_data)) < 0 ||
+		    (made && (error = entry_is_written(&makers, i, cost)) < 0))
+			goto stop;
+	}
 
 	memset(&entry_oid, 0, sizeof(git_oid));
 
 	if ((error = git_hash_final(entry_oid.id, &pb->ctx)) < 0)
-		goto done;
+		goto stop;
 
 	error = write_cb(entry_oid.id, git_oid_size(pb->oid_type), cb_data);
 
+stop:
+	stop_makers(&makers);
+
 done:
 	/* if callback cancelled writing, we must still free delta_data */
-	for ( ; i < pb->nr_objects; ++i) {
-		po = write_order[i];
-		if (po->delta_data) {
-			git__free(po->delta_data);
-			po->delta_data = NULL;
-		}
+	for (i = 0; i < pb->nr_objects; i++) {
+		git__free(pb->object_list[i].delta_data);
+		pb->object_list[i].delta_data = NULL;
 	}
 
+	git__free(order);
 	git__free(write_order);
 	return error;
 }
@@ -1155,10 +1663,10 @@ static int report_delta_progress(
 }
 
 static int find_deltas(git_packbuilder *pb, git_pobject **list,
-	size_t *list_size, size_t window, size_t depth)
+	size_t *list_size, size_t window, size_t depth, bool is_alone)
 {
 	git_pobject *po;
-	git_str zbuf = GIT_STR_INIT;
+	git_zstream zstream = GIT_ZSTREAM_INIT;
 	struct unpacked *array;
 	size_t idx = 0, count = 0;
 	size_t mem_usage = 0;
@@ -1167,6 +1675,9 @@ static int find_deltas(git_packbuilder *pb, git_pobject **list,
 
 	array = git__calloc(window, sizeof(struct unpacked));
 	GIT_ERROR_CHECK_ALLOC(array);
+
+	if ((error = init_deflate(&zstream, pb)) < 0)
+		goto on_error;
 
 	for (;;) {
 		struct unpacked *n = array + idx;
@@ -1179,10 +1690,17 @@ static int find_deltas(git_packbuilder *pb, git_pobject **list,
 		}
 
 		pb->nr_deltified += 1;
-		if ((error = report_delta_progress(pb, pb->nr_deltified, false)) < 0) {
+		if (is_alone) {
+			if ((error = report_delta_progress(pb, pb->nr_deltified, false)) < 0) {
 				GIT_ASSERT(git_packbuilder__progress_unlock(pb) == 0);
 				goto on_error;
+			}
 		}
+#ifdef GIT_THREADS
+		else {
+			wake_to_look(pb);
+		}
+#endif
 
 		po = *list++;
 		(*list_size)--;
@@ -1228,7 +1746,8 @@ static int find_deltas(git_packbuilder *pb, git_pobject **list,
 				break;
 
 			/* Simple Git Desktop: and the search for deltas */
-			if ((error = git_server_wait__check(0, 0)) < 0)
+			if ((error = is_alone ? git_server_wait__check(0, 0) :
+					(git_atomic32_get(&pb->stopped) ? GIT_EUSER : 0)) < 0)
 				goto on_error;
 
 			if ((error = try_delta(pb, n, m, max_depth, &mem_usage, &ret)) < 0)
@@ -1254,16 +1773,13 @@ static int find_deltas(git_packbuilder *pb, git_pobject **list,
 		 * between writes at that moment.
 		 */
 		if (po->delta_data) {
-			if (git_zstream_deflatebuf(&zbuf, po->delta_data, po->delta_size) < 0)
+			unsigned char *z_delta = NULL;
+
+			if ((error = deflate_all(&z_delta, &po->z_delta_size, &zstream, po->delta_data, po->delta_size)) < 0)
 				goto on_error;
 
 			git__free(po->delta_data);
-			po->delta_data = git__malloc(zbuf.size);
-			GIT_ERROR_CHECK_ALLOC(po->delta_data);
-
-			memcpy(po->delta_data, zbuf.ptr, zbuf.size);
-			po->z_delta_size = zbuf.size;
-			git_str_clear(&zbuf);
+			po->delta_data = z_delta;
 
 			GIT_ASSERT(git_packbuilder__cache_lock(pb) == 0);
 			pb->delta_cache_size -= po->delta_size;
@@ -1311,228 +1827,176 @@ on_error:
 		git__free(array[i].data);
 	}
 	git__free(array);
-	git_str_dispose(&zbuf);
+	git_zstream_free(&zstream);
 
 	return error;
 }
 
-#ifdef GIT_THREADS
+/*
+ * Simple Git Desktop: the list is cut into pieces that are searched on their
+ * own, the same ones for any number of threads, so that the pack is, too.
+ */
+#define PIECE_LEAST 256
+#define PIECES_MOST 64
 
-struct thread_params {
-	git_thread thread;
+struct searchers {
 	git_packbuilder *pb;
-
 	git_pobject **list;
-
-	git_cond cond;
-	git_mutex mutex;
-
-	size_t list_size;
-	size_t remaining;
-
-	size_t window;
-	size_t depth;
-	size_t working;
-	size_t data_ready;
-
-	/* A pb->progress_cb can stop the packing process by returning an error.
-	   When that happens, all threads observe the error and stop voluntarily. */
-	bool stopped;
+	size_t ends[PIECES_MOST];
+	size_t nr_pieces, next, window, depth, at_work;
+	int error;
+	git_error *why;
 };
 
-static void *threaded_find_deltas(void *arg)
+static void cut_into_pieces(struct searchers *all, size_t len)
 {
-	struct thread_params *me = arg;
+	size_t pieces = min(max(len / PIECE_LEAST, 1), PIECES_MOST), at = 0, i;
 
-	while (me->remaining) {
-		if (find_deltas(me->pb, me->list, &me->remaining,
-				me->window, me->depth) < 0) {
-			me->stopped = true;
-			GIT_ASSERT_WITH_RETVAL(git_packbuilder__progress_lock(me->pb) == 0, NULL);
-			me->working = false;
-			git_cond_signal(&me->pb->progress_cond);
-			GIT_ASSERT_WITH_RETVAL(git_packbuilder__progress_unlock(me->pb) == 0, NULL);
-			return NULL;
-		}
+	for (i = 1; i < pieces; i++) {
+		size_t end = (size_t)((uint64_t)len * i / pieces), latest = min(end + len / pieces / 2, len);
 
-		GIT_ASSERT_WITH_RETVAL(git_packbuilder__progress_lock(me->pb) == 0, NULL);
-		me->working = 0;
-		git_cond_signal(&me->pb->progress_cond);
-		GIT_ASSERT_WITH_RETVAL(git_packbuilder__progress_unlock(me->pb) == 0, NULL);
+		/* (versions of one file stay together, if they aren't too many) */
+		while (end < latest && all->list[end]->hash && all->list[end]->hash == all->list[end - 1]->hash)
+			end++;
 
-		if (git_mutex_lock(&me->mutex)) {
-			git_error_set(GIT_ERROR_THREAD, "unable to lock packfile condition mutex");
-			return NULL;
-		}
-
-		while (!me->data_ready)
-			git_cond_wait(&me->cond, &me->mutex);
-
-		/*
-		 * We must not set ->data_ready before we wait on the
-		 * condition because the main thread may have set it to 1
-		 * before we get here. In order to be sure that new
-		 * work is available if we see 1 in ->data_ready, it
-		 * was initialized to 0 before this thread was spawned
-		 * and we reset it to 0 right away.
-		 */
-		me->data_ready = 0;
-		git_mutex_unlock(&me->mutex);
+		if (end > at && end < len)
+			all->ends[all->nr_pieces++] = at = end;
 	}
-	/* leave ->working 1 so that this doesn't get more work assigned */
+
+	all->ends[all->nr_pieces++] = len;
+}
+
+static int search_piece(struct searchers *all, size_t nth, bool is_alone)
+{
+	size_t from = nth ? all->ends[nth - 1] : 0, len = all->ends[nth] - from;
+
+	return find_deltas(all->pb, all->list + from, &len, all->window, all->depth, is_alone);
+}
+
+#ifdef GIT_THREADS
+
+static void *search_pieces(void *arg)
+{
+	struct searchers *all = arg;
+	git_packbuilder *pb = all->pb;
+
+	if (git_packbuilder__progress_lock(pb) != 0)
+		return NULL;
+
+	while (all->next < all->nr_pieces && !git_atomic32_get(&pb->stopped)) {
+		size_t nth = all->next++;
+		int error;
+
+		git_packbuilder__progress_unlock(pb);
+		error = search_piece(all, nth, false);
+
+		if (git_packbuilder__progress_lock(pb) != 0)
+			return NULL;
+
+		/* (the first error is the one that is told) */
+		if (error < 0 && !git_atomic32_get(&pb->stopped)) {
+			all->error = error;
+			git_error_save(&all->why);
+			git_atomic32_set(&pb->stopped, 1);
+		}
+	}
+
+	all->at_work--;
+	git_cond_signal(&pb->progress_cond);
+	git_packbuilder__progress_unlock(pb);
 	return NULL;
 }
+
+static int search_with_threads(struct searchers *all, size_t nr_threads)
+{
+	git_packbuilder *pb = all->pb;
+	git_thread *threads;
+	size_t i, started = 0;
+	int error = 0;
+
+	threads = git__calloc(nr_threads, sizeof(*threads));
+	GIT_ERROR_CHECK_ALLOC(threads);
+
+	git_atomic32_set(&pb->stopped, 0);
+	GIT_ASSERT(git_packbuilder__progress_lock(pb) == 0);
+
+	for (i = 0; i < nr_threads; i++) {
+		if (start_thread(&threads[i], search_pieces, all) != 0)
+			break;
+
+		started++;
+		all->at_work++;
+	}
+
+	while (all->at_work) {
+		uint32_t count = pb->nr_deltified;
+
+		git_cond_wait(&pb->progress_cond, &pb->progress_mutex);
+
+		if (error < 0)
+			continue;
+
+		git_packbuilder__progress_unlock(pb);
+
+		if ((error = git_server_wait__check(0, 0)) < 0 ||
+		    (error = report_delta_progress(pb, count, false)) < 0)
+			git_atomic32_set(&pb->stopped, 1);
+
+		git_packbuilder__progress_lock(pb);
+	}
+
+	git_packbuilder__progress_unlock(pb);
+
+	for (i = 0; i < started; i++)
+		git_thread_join(&threads[i], NULL);
+
+	git__free(threads);
+
+	if (!error && all->error < 0) {
+		git_error_restore(all->why);
+		return all->error;
+	}
+
+	git_error_free(all->why);
+
+	/* (no thread to be had: what is left is done here) */
+	while (!error && all->next < all->nr_pieces)
+		error = search_piece(all, all->next++, true);
+
+	return error;
+}
+
+#endif
 
 static int ll_find_deltas(git_packbuilder *pb, git_pobject **list,
 			  size_t list_size, size_t window, size_t depth)
 {
-	struct thread_params *p;
-	size_t i;
-	int ret, active_threads = 0;
+	struct searchers all = { pb, list };
+	uint64_t bytes = 0;
+	size_t threads, i;
+	int error = 0;
 
-	if (!pb->nr_threads)
-		pb->nr_threads = git__online_cpus();
+	all.window = window;
+	all.depth = depth;
+	cut_into_pieces(&all, list_size);
 
-	if (pb->nr_threads <= 1) {
-		return find_deltas(pb, list, &list_size, window, depth);
-	}
+	for (i = 0; i < list_size; i++)
+		bytes += list[i]->size;
 
-	p = git__mallocarray(pb->nr_threads, sizeof(*p));
-	GIT_ERROR_CHECK_ALLOC(p);
+	threads = threads_for(pb, all.nr_pieces, bytes);
 
-	/* Partition the work among the threads */
-	for (i = 0; i < pb->nr_threads; ++i) {
-		size_t sub_size = list_size / (pb->nr_threads - i);
-
-		/* don't use too small segments or no deltas will be found */
-		if (sub_size < 2*window && i+1 < pb->nr_threads)
-			sub_size = 0;
-
-		p[i].pb = pb;
-		p[i].window = window;
-		p[i].depth = depth;
-		p[i].working = 1;
-		p[i].data_ready = 0;
-		p[i].stopped = 0;
-
-		/* try to split chunks on "path" boundaries */
-		while (sub_size && sub_size < list_size &&
-		       list[sub_size]->hash &&
-		       list[sub_size]->hash == list[sub_size-1]->hash)
-			sub_size++;
-
-		p[i].list = list;
-		p[i].list_size = sub_size;
-		p[i].remaining = sub_size;
-
-		list += sub_size;
-		list_size -= sub_size;
-	}
-
-	/* Start work threads */
-	for (i = 0; i < pb->nr_threads; ++i) {
-		if (!p[i].list_size)
-			continue;
-
-		git_mutex_init(&p[i].mutex);
-		git_cond_init(&p[i].cond);
-
-		ret = git_thread_create(&p[i].thread,
-					threaded_find_deltas, &p[i]);
-		if (ret) {
-			git_error_set(GIT_ERROR_THREAD, "unable to create thread");
-			return -1;
-		}
-		active_threads++;
-	}
-
-	/*
-	 * Now let's wait for work completion.  Each time a thread is done
-	 * with its work, we steal half of the remaining work from the
-	 * thread with the largest number of unprocessed objects and give
-	 * it to that newly idle thread.  This ensure good load balancing
-	 * until the remaining object list segments are simply too short
-	 * to be worth splitting anymore.
-	 */
-	while (active_threads) {
-		struct thread_params *target = NULL;
-		struct thread_params *victim = NULL;
-		size_t sub_size = 0;
-
-		/* Start by locating a thread that has transitioned its
-		 * 'working' flag from 1 -> 0. This indicates that it is
-		 * ready to receive more work using our work-stealing
-		 * algorithm. */
-		GIT_ASSERT(git_packbuilder__progress_lock(pb) == 0);
-		for (;;) {
-			for (i = 0; !target && i < pb->nr_threads; i++)
-				if (!p[i].working)
-					target = &p[i];
-			if (target)
-				break;
-			git_cond_wait(&pb->progress_cond, &pb->progress_mutex);
-		}
-
-		/* At this point we hold the progress lock and have located
-		 * a thread to receive more work. We still need to locate a
-		 * thread from which to steal work (the victim). */
-		for (i = 0; i < pb->nr_threads; i++)
-			if (p[i].remaining > 2*window &&
-			    (!victim || victim->remaining < p[i].remaining))
-				victim = &p[i];
-
-		if (victim && !target->stopped) {
-			sub_size = victim->remaining / 2;
-			list = victim->list + victim->list_size - sub_size;
-			while (sub_size && list[0]->hash &&
-			       list[0]->hash == list[-1]->hash) {
-				list++;
-				sub_size--;
-			}
-			if (!sub_size) {
-				/*
-				 * It is possible for some "paths" to have
-				 * so many objects that no hash boundary
-				 * might be found.  Let's just steal the
-				 * exact half in that case.
-				 */
-				sub_size = victim->remaining / 2;
-				list -= sub_size;
-			}
-			target->list = list;
-			victim->list_size -= sub_size;
-			victim->remaining -= sub_size;
-		}
-		target->list_size = sub_size;
-		target->remaining = sub_size;
-		target->working = 1; /* even when target->stopped, so that we don't process this thread again */
-		GIT_ASSERT(git_packbuilder__progress_unlock(pb) == 0);
-
-		if (git_mutex_lock(&target->mutex)) {
-			git_error_set(GIT_ERROR_THREAD, "unable to lock packfile condition mutex");
-			git__free(p);
-			return -1;
-		}
-
-		target->data_ready = 1;
-		git_cond_signal(&target->cond);
-		git_mutex_unlock(&target->mutex);
-
-		if (target->stopped || !sub_size) {
-			git_thread_join(&target->thread, NULL);
-			git_cond_free(&target->cond);
-			git_mutex_free(&target->mutex);
-			active_threads--;
-		}
-	}
-
-	git__free(p);
-	return pb->failure;
-}
-
-#else
-#define ll_find_deltas(pb, l, ls, w, d) find_deltas(pb, l, &ls, w, d)
+#ifdef GIT_THREADS
+	if (threads > 1)
+		return search_with_threads(&all, threads);
 #endif
+
+	GIT_UNUSED(threads);
+
+	while (!error && all.next < all.nr_pieces)
+		error = search_piece(&all, all.next++, true);
+
+	return error;
+}
 
 /* Simple Git Desktop: from here to git_packbuilder__prepare, what can be copied (README.md, patch 31) */
 
@@ -1671,7 +2135,7 @@ static int find_copies_in(git_packbuilder *pb, git_pobject **list, size_t len)
 		po->pack_data = head.data;
 		po->pack_crc = place->crc;
 
-		switch (head.type) {
+		switch ((int)head.type) {
 		case GIT_PACKFILE_REF_DELTA:
 			po->delta_size = head.size;
 
@@ -1842,7 +2306,7 @@ int git_packbuilder__prepare(git_packbuilder *pb)
 		git__tsort((void **)delta_list, n, type_size_sort);
 		if ((error = ll_find_deltas(pb, delta_list, n,
 				   pb->window_size + 1,
-				   GIT_PACK_DEPTH)) < 0) {
+				   pb->depth)) < 0) {
 			git__free(delta_list);
 			return error;
 		}
@@ -1857,11 +2321,65 @@ int git_packbuilder__prepare(git_packbuilder *pb)
 
 #define PREPARE_PACK error = git_packbuilder__prepare(pb); if (error < 0) { return error; }
 
+/*
+ * Simple Git Desktop: the parts of a pack are often a few bytes long, and each
+ * call may become a packet, or costs the indexer its mapped windows. They are
+ * collected, but what waits doesn't get old while the next objects are made.
+ */
+#define JOIN_BUFLEN (64 * 1024)
+#define JOIN_MAX_AGE 100 /* ms */
+
+struct joined_writes {
+	int (*cb)(void *buf, size_t size, void *payload);
+	void *payload;
+	unsigned char *buf;
+	size_t len;
+	uint64_t since;
+};
+
+static int flush_joined(struct joined_writes *joined)
+{
+	size_t len = joined->len;
+
+	joined->len = 0;
+	return len ? joined->cb(joined->buf, len, joined->payload) : 0;
+}
+
+static int write_joined(void *buf, size_t size, void *payload)
+{
+	struct joined_writes *joined = payload;
+	uint64_t now = git_time_monotonic();
+	int error;
+
+	if (size > JOIN_BUFLEN - joined->len && (error = flush_joined(joined)) < 0)
+		return error;
+
+	if (size >= JOIN_BUFLEN)
+		return joined->cb(buf, size, joined->payload);
+
+	if (!joined->len)
+		joined->since = now;
+
+	memcpy(joined->buf + joined->len, buf, size);
+	joined->len += size;
+
+	return now - joined->since >= JOIN_MAX_AGE ? flush_joined(joined) : 0;
+}
+
 int git_packbuilder_foreach(git_packbuilder *pb, int (*cb)(void *buf, size_t size, void *payload), void *payload)
 {
+	struct joined_writes joined = { cb, payload };
 	int error;
 	PREPARE_PACK;
-	return write_pack(pb, cb, payload);
+
+	joined.buf = git__malloc(JOIN_BUFLEN);
+	GIT_ERROR_CHECK_ALLOC(joined.buf);
+
+	if ((error = write_pack(pb, write_joined, &joined)) == 0)
+		error = flush_joined(&joined);
+
+	git__free(joined.buf);
+	return error;
 }
 
 int git_packbuilder__write_buf(git_str *buf, git_packbuilder *pb)
@@ -1880,7 +2398,10 @@ int git_packbuilder_write_buf(git_buf *buf, git_packbuilder *pb)
 static int write_cb(void *buf, size_t len, void *payload)
 {
 	struct pack_write_context *ctx = payload;
-	return git_indexer_append(ctx->indexer, buf, len, ctx->stats);
+	int error = git_indexer_append(ctx->indexer, buf, len, ctx->stats);
+
+	/* Simple Git Desktop: a cancel while the last part was read, too */
+	return error < 0 ? error : git_server_wait__check(0, 0);
 }
 
 int git_packbuilder_write(

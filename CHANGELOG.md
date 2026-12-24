@@ -30,6 +30,7 @@
 
 - An address whose server can be read in two ways is refused by the built-in engine before anything is sent, and the message says how to write it: in a user name or a password `?` is %3F, `#` is %23 and `\` is %5C; the name of the server has no `%` in it, and its port is at most 65535. For SSH, only an address that looks like one for another server is refused.
 - A push with the built-in engine is several times faster when its commits are already packed, as after a clone or `git gc`: what the repository's pack has ready goes out as it is, as with Git, instead of being compressed again. Every part is checked before it goes: a damaged object is taken from another good copy, and when there is none, the push stops, names the object and leaves the remote unchanged.
+- A push with the built-in engine compresses new objects on several threads: on eight processors 133 MB of them go out in less than half of the time. `pack.threads`, `pack.compression`, `core.compression` and `pack.depth` are followed.
 - With the built-in engine, a pull that cannot go on, a remote whose default branch is another one than noted, an SSH connection that ends too early, and a submodule in an ignored folder or with a repository left from an earlier one are explained in the app's own words, which name what to do in the app instead of Git commands to type.
 - The built-in engine's status looks at each tracked file once instead of twice, and reads a file again only when it changed: with an index whose times have no parts below a second, files that were read and found the same are not read at each refresh. Staged and deleted files, a changed executable bit, and a link in the place of a file are told from that one look.
 - While a merge is in progress the app no longer sends you to a terminal: it says to resolve any conflicts and commit, which Commit does. Tooltips go away when a dialog opens.
@@ -75,9 +76,16 @@
 
 ### Fixed
 
+- With the built-in engine, a fetch or pull that stops at a lock file, such as one that a killed program left, says that the file exists and what to do. The message ended where the reason belongs.
+- On macOS, a worktree with an accent in the name of a file can be deleted, and a switch that puts a file in the place of a folder with such a file is no longer refused. A stash with new files leaves an empty ignored folder with an accent in its name where it is.
+- On macOS, staging a folder and stashing with the built-in engine take a file whose accents the disk spells otherwise for the tracked one: it is no longer staged as deleted, and the stash is no longer refused.
+- On macOS, Changes no longer shows a file with an accent in its name as deleted, or as deleted and new at once, when the disk has the name in the other of its two spellings.
 - With the built-in engine, a repository whose HEAD is at a commit that no branch or tag leads to can be cloned. It failed with "object not found".
 - With a new version of OpenSSH as your own SSH program, as in Git for Windows, the question whether to trust an unknown server is the usual one with the key's fingerprint again, not the program's text with a field to type "yes" into.
 - Staging a folder that holds a folder without read permission stages the rest and names what is left out; `git add` goes on, too.
+- When a file cannot be read, a switch, merge or pull that would replace it no longer calls it changed: it says that this is not known, and that nothing was changed.
+- A clone from a folder remembers the address as it was typed, as Git does; one typed relative to the folder it goes into keeps its `..`. On macOS and Linux a folder with a `\` in its name was remembered under another name, so the next fetch did not find it.
+- On Windows, with `core.filemode` on, a file that is committed as executable is shown as modified, as with Git: no file is executable there.
 - On Windows, `[includeIf "gitdir:/..."]` includes nothing in a repository on a drive, as with Git: a pattern that begins with `/` names no drive.
 - On Windows, a repository made on Linux with a folder name that Windows does not allow (`a*b`) shows its changes, and the deletion of such a file can be staged; until now it counted as unreadable.
 - Staging a whole folder follows the same ignore rules as the Changes list, `!` lines included. It was refused where a folder in it was named by a rule and taken out again by another.
@@ -232,6 +240,9 @@
 - A fetch with the built-in engine that points `origin/HEAD` at the remote's branch writes the line in its reflog that Git writes.
 - On Linux the first repository the built-in engine opens takes about 40 ms less. The system's certificates were read then, although nothing used the network; the first HTTPS connection reads them now, before it is made.
 - With the built-in engine on Windows a server gets every `http.extraHeader` of one name, as from Git. It got the last one only. More than one `Authorization` header can't be sent there: they are refused before anything is sent, and the message names the setting.
+- A push with the built-in engine no longer stops at a tag that leads nowhere (a symbolic one to a reference that is not there, or to itself), as with Git. With `push.followTags` it is refused when the commit of an annotated tag is damaged, and the message names the tag; Git ends there, too. The tag was left out without a word.
+- With the built-in engine on Windows, a push that the server refuses before it has read it (a sign-in it wants, or no permission) no longer says that it may have arrived: the sign-in is sent and the push goes again, or the refusal is told.
+- With the built-in engine on Windows, a fetch from a server that does not send everything says so. It ended with "no error".
 - With the built-in engine on Windows, a fetch or clone whose second request is redirected within the same server no longer says that the new address is another server.
 - When a server refuses the `Authorization` header that `http.extraHeader` sets, the built-in engine says so and sends nothing else. It sent a saved sign-in, or the one in the address, beside that header; Git sends neither.
 - A line of `http.extraHeader` that is not a header is refused by the setting's name. The message showed the whole line, which can hold a token. A name without a value is left out, as with Git, and a header the connection makes itself (`User-Agent`, `Host` and others) is refused in capitals or small letters.

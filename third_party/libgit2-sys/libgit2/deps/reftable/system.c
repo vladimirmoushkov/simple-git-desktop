@@ -30,6 +30,14 @@ int tmpfile_from_pattern(struct reftable_tmpfile *out, const char *pattern)
 		if ((fd = p_open(path.ptr, O_CREAT | O_RDWR | O_EXCL | O_CLOEXEC, 0666)) < 0)
 			continue;
 
+		/* Simple Git Desktop: README.md, patch 41 */
+		if (p_made(fd, path.ptr) < 0) {
+			p_close(fd);
+			p_unlink(path.ptr);
+			git_str_dispose(&path);
+			return REFTABLE_IO_ERROR;
+		}
+
 		out->path = git_str_detach(&path);
 		out->fd = fd;
 		return 0;
@@ -139,6 +147,15 @@ int flock_acquire(struct reftable_flock *l, const char *target_path,
 			n++;
 
 		p_poll(NULL, 0, (int) wait_ms);
+	}
+
+	/* Simple Git Desktop: README.md, patch 41 */
+	if (p_made(fd, flock->lock_path) < 0) {
+		p_close(fd);
+		fd = -1;
+		p_unlink(flock->lock_path);
+		error = REFTABLE_IO_ERROR;
+		goto out;
 	}
 
 	l->priv = flock;

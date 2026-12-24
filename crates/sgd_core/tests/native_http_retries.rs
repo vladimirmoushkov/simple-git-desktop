@@ -7,7 +7,9 @@
 mod harness;
 
 use harness::{PASSWORD, Scratch, USER, run_git, serial};
-use sgd_core::{Cancel, Git, Progress, is_cancelled};
+use sgd_core::{
+    Cancel, CredentialStore, Git, Progress, SaveOutcome, SignInReason, StoredCredential, is_cancelled, needs_sign_in,
+};
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -217,7 +219,6 @@ fn end_of(done: bool, said: &str) -> String {
 }
 
 #[test]
-#[ignore = "needs libgit2 patch 52, which says that a 429 was the answer to the first question"]
 fn the_first_question_is_asked_again_as_git_asks_it() {
     gated!();
     let scratch = Scratch::new("http_retries");
@@ -310,7 +311,6 @@ const SLACK: Duration = Duration::from_millis(20);
 
 /// Whichever operation asks: it begins again, says so, and holds nothing while it waits.
 #[test]
-#[ignore = "needs libgit2 patch 52, which says that a 429 was the answer to the first question"]
 fn a_wait_holds_nothing_and_every_operation_goes_on_after_it() {
     gated!();
     let scratch = Scratch::new("http_retries_operations");
@@ -391,7 +391,6 @@ fn a_wait_holds_nothing_and_every_operation_goes_on_after_it() {
 /// A `pre-push` and a `reference-transaction` hook see what they see without a limit, once: also when the limit comes with the
 /// second connection of a fetch (a new tag of an old commit is not in the first one's pack).
 #[test]
-#[ignore = "needs libgit2 patch 52, which says that a 429 was the answer to the first question"]
 fn a_hook_does_not_run_again() {
     gated!();
     let scratch = Scratch::new("http_retries_hooks");
@@ -492,7 +491,6 @@ fn fetched(work: &Path, server: &harness::Server) -> String {
 
 /// Cancel ends a long wait at once, and a clone has left nothing.
 #[test]
-#[ignore = "needs libgit2 patch 52, which says that a 429 was the answer to the first question"]
 fn cancel_ends_the_wait_at_once() {
     gated!();
     let scratch = Scratch::new("http_retries_cancel");
@@ -535,7 +533,6 @@ fn cancel_ends_the_wait_at_once() {
 
 /// The sign-in that was given is used for the repeated question too; nobody is asked a second time.
 #[test]
-#[ignore = "needs libgit2 patch 52, which says that a 429 was the answer to the first question"]
 fn a_sign_in_is_not_asked_for_again() {
     gated!();
     let scratch = Scratch::new("http_retries_sign_in");
@@ -553,6 +550,82 @@ fn a_sign_in_is_not_asked_for_again() {
         front.requests(GET).into_iter().map(|request| (request.answer, request.signed_in)).collect();
     let expected = [("429", false), ("401", false), ("429", true), ("401", false), ("passed", true)];
     assert_eq!(asked, expected.map(|(answer, signed_in)| (answer.to_string(), signed_in)));
+}
+
+/// A store that keeps what it is given, and every write to it.
+#[derive(Debug, Default)]
+struct Store(Mutex<Vec<(String, StoredCredential)>>);
+
+impl CredentialStore for Store {
+    fn find(&self, service: &str) -> Result<Option<StoredCredential>, String> {
+        Ok(self.0.lock().unwrap().iter().find(|(known, _)| known == service).map(|(_, credential)| credential.clone()))
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<(String, StoredCredential)>, String> {
+        Ok(self.0.lock().unwrap().iter().filter(|(known, _)| known.starts_with(prefix)).cloned().collect())
+    }
+
+    fn save(&self, service: &str, credential: &StoredCredential) -> Result<(), String> {
+        self.0.lock().unwrap().push((service.to_string(), credential.clone()));
+        Ok(())
+    }
+
+    fn writable(&self) -> bool {
+        true
+    }
+
+    fn available(&self) -> bool {
+        true
+    }
+}
+
+/// Nothing is stored and the person types the password: one question for the whole operation, however often the server turns the
+/// request with the sign-in away after it. The answer is offered to the store after it worked, and not before.
+#[test]
+fn a_typed_password_is_asked_for_once() {
+    gated!();
+    let scratch = Scratch::new("http_retries_typed");
+    let server = harness::backend("retries-typed", &[]);
+    publish(&server, &source_of(&scratch));
+    let asks = || ("401 Unauthorized", "WWW-Authenticate: Basic realm=\"x\"\r\n".to_string());
+    let limits = || limited("0");
+    // the server's answers, how often the person is asked, whether it ends well, what became of the wish to save the sign-in
+    let cases = [
+        ("one limit", vec![asks(), asks(), limits(), asks(), passed()], 1, true),
+        ("two limits", vec![asks(), asks(), limits(), asks(), limits(), asks(), passed()], 1, true),
+        ("a limit before the question too", vec![limits(), asks(), asks(), limits(), asks(), passed()], 1, true),
+        ("limits to the end", vec![asks(), asks(), limits(), asks(), limits(), asks(), limits()], 1, false),
+        // the password was wrong: that is another question, and the old password is not sent again
+        ("a refusal after a limit", vec![asks(), asks(), limits(), asks(), asks(), asks(), passed()], 2, true),
+    ];
+    for (index, (name, plan, questions, ends_well)) in cases.into_iter().enumerate() {
+        let count = plan.len();
+        let front = Front::new(server.port, GET, plan);
+        let work = repository(&scratch, &format!("work-{index}"), &front.address(), "[http]\nmaxRetries = 3\n");
+        let git = engine(&[]);
+        let store = Arc::new(Store::default());
+        git.set_credential_store(store.clone());
+        let location = git.open(&work).unwrap();
+        // what the app does: run, ask, give the answer for this session, run again
+        let mut asked = 0;
+        let ended = loop {
+            let ended = git.fetch(&location, &Cancel::new(), None);
+            assert!(store.0.lock().unwrap().is_empty(), "{name}: saved without a word");
+            let Some(question) = ended.as_ref().err().and_then(needs_sign_in) else { break ended };
+            asked += 1;
+            assert!(asked <= questions, "{name}: asked again");
+            let expected = if asked == 1 { SignInReason::NothingStored } else { SignInReason::Rejected };
+            assert_eq!(question.reason, expected, "{name}");
+            git.set_session_credential(&question.url, USER, &format!("{PASSWORD}-{asked}"));
+        };
+        assert_eq!((asked, ended.is_ok()), (questions, ends_well), "{name}: {ended:?}");
+        assert_eq!(front.requests(GET).len(), count, "{name}: {:?}", front.answers(GET));
+        let outcome = git.save_session_sign_in(&front.address(), USER, ended.is_ok()).unwrap();
+        assert_eq!(outcome, if ends_well { SaveOutcome::Saved } else { SaveOutcome::NotAccepted }, "{name}");
+        let saved: Vec<String> = store.0.lock().unwrap().iter().map(|(_, saved)| saved.secret.clone()).collect();
+        let last = format!("{PASSWORD}-{questions}");
+        assert_eq!(saved, if ends_well { vec![last] } else { vec![] }, "{name}");
+    }
 }
 
 /// What a server writes into the header is neither shown nor taken for the mark that the answer was one to the first question.
@@ -579,6 +652,8 @@ fn the_text_of_the_header_is_not_shown() {
                 let git = engine(&[]);
                 let error = git.fetch(&git.open(&work).unwrap(), &Cancel::new(), None).unwrap_err();
                 let said = format!("{error:#} {error:?}");
+                // (with RUST_BACKTRACE the names of functions follow)
+                let said = said.split("Stack backtrace:").next().unwrap();
                 assert!(said.contains("429"), "{said}");
                 assert!(!said.contains("call") && !said.contains("first question") && !said.contains('['), "{said}");
                 assert_eq!(front.answers(method), ["429"], "{text:?}, {method}");
@@ -590,7 +665,6 @@ fn the_text_of_the_header_is_not_shown() {
 /// A proxy that turns away the connection to an https server is not asked again, by Git or by the engine; one that answers a
 /// plain http question itself is, as a server.
 #[test]
-#[ignore = "needs libgit2 patch 52, which says that a 429 was the answer to the first question"]
 fn a_proxys_429_counts_only_where_it_answers_the_question() {
     gated!();
     let scratch = Scratch::new("http_retries_proxy");

@@ -11,8 +11,9 @@
 //! side. With a commit-graph that is certain: a parent's generation is below its child's. Without one only dates can tell.
 //! A date that is out of order shows beside its neighbours, so a counted commit is taken to be as old as its youngest parent and
 //! as the oldest of its descendants on the way to it, a common one as young as its youngest parent, one without a date as young
-//! as its child; and some more commits are looked at beyond that point (`BEYOND`). What this cannot see is a whole line of common
-//! commits, longer than that, all dated before the commit they lead to.
+//! as its child; and some more commits are looked at beyond that point (`BEYOND`), counted anew whenever the count changes there,
+//! since that shows that the dates are wrong. What this cannot see is a line of common commits longer than that, all dated before
+//! the first commit they lead to.
 //!
 //! **A commit that cannot be read** ends no walk by itself. It is an error when the answer depends on it: when it counts, or when
 //! one that was counted could be behind it.
@@ -216,6 +217,11 @@ impl<'r> Ancestry<'r> {
             }
         }
         Ok(walk)
+    }
+
+    /// The replaced objects, and the commits that have other parents than they were written with.
+    pub(crate) fn into_changed(self) -> (HashMap<Oid, Oid>, HashMap<Oid, Vec<Oid>>) {
+        (self.replaced, self.grafts)
     }
 
     /// `info/grafts` (a commit and its parents in each line) or `shallow` (commits without any). As Git takes them: in `grafts`
@@ -604,17 +610,17 @@ impl<'r> Ancestry<'r> {
         walked.map(|_| false)
     }
 
-    /// Whether a commit at this place, and all that come after it, lead to nothing that is as low in history as `lowest`.
+    /// Whether the walk may end before a common commit at this place, the highest in history of those in the line. `beyond`:
+    /// how many commits were looked at although the dates spoke for an end, since the last sign that they are wrong here.
     fn is_over(&self, generation: u32, key: u64, lowest: (u32, u64), beyond: &mut usize) -> bool {
-        if generation != NEW {
-            // (its ancestors are all in the graph, and below it)
-            return generation < lowest.0;
+        let (lowest_generation, oldest) = lowest;
+        if (generation, lowest_generation) != (NEW, NEW) {
+            // a commit leads only to lower generations, and one the graph knows only to others it knows
+            return generation <= lowest_generation;
         }
-        if lowest.0 != NEW || key >= lowest.1 {
-            *beyond = 0;
-            return false;
+        if key < oldest {
+            *beyond += 1;
         }
-        *beyond += 1;
         *beyond > BEYOND
     }
 
@@ -684,12 +690,20 @@ impl<'r> Ancestry<'r> {
                 passed.push(Reverse((self.generation(number), oldest, number)));
             }
             self.parents(number, &mut parents);
+            let in_the_count =
+                |counts: &[usize; 4]| counts[usize::from(LEFT)] + usize::from(both) * counts[usize::from(RIGHT)];
+            let before = in_the_count(&counts);
             for parent in &parents {
                 // (whether a commit was pushed is not told by dates: what lies behind this one is not known)
                 if wanted.is_some() && undecided && self.known.state[*parent as usize] & UNREADABLE != 0 {
                     unknown = unknown.or(Some(*parent));
                 }
                 self.hand_on(*parent, state & COMMON, (oldest, key), &mut counts, &mut waiting, &counted, &mut open);
+            }
+            // A counted commit behind common ones, or one that leaves the count: the dates are wrong hereabouts, and what was
+            // looked at beyond them says nothing about the commits still to come.
+            if counted(state) || in_the_count(&counts) < before {
+                beyond = 0;
             }
         }
         if open.is_empty() {
@@ -702,7 +716,20 @@ impl<'r> Ancestry<'r> {
             return Err(self.unreadable(number));
         }
         self.whole(counted, lowest)?;
+        #[cfg(test)]
+        self.recount(&counts, waiting, counted);
         Ok((counts[usize::from(LEFT)], counts[usize::from(RIGHT)]))
+    }
+
+    /// The totals of a walk are what the marks of its commits say.
+    #[cfg(test)]
+    fn recount(&self, counts: &[usize; 4], waiting: usize, counted: impl Fn(u8) -> bool) {
+        let states: Vec<u8> = self.touched.iter().map(|number| self.known.state[*number as usize]).collect();
+        for sides in [LEFT, RIGHT, COMMON] {
+            let marked = states.iter().filter(|state| **state & COMMON == sides).count();
+            assert_eq!(counts[usize::from(sides)], marked, "sides {sides}");
+        }
+        assert_eq!(waiting, states.iter().filter(|state| **state & WAITING != 0 && counted(**state)).count());
     }
 
     /// Whether one of the places where the sides met leads to another. The ways down from them are followed until
@@ -756,6 +783,9 @@ impl<'r> Ancestry<'r> {
 
     /// Gives a commit the sides of its child, and puts it into the line when that is news. `from`: the oldest date on the way to
     /// the child, and the child's place in the line.
+    ///
+    /// The counts are kept as a ledger: what the commit weighed before is taken out, what it weighs now is put in. So one that
+    /// was counted for a side and turns out common needs no rule of its own.
     #[allow(clippy::too_many_arguments)]
     fn hand_on(
         &mut self,
@@ -768,31 +798,116 @@ impl<'r> Ancestry<'r> {
         open: &mut BinaryHeap<Place>,
     ) {
         let at = number as usize;
-        self.known.oldest[at] = self.known.oldest[at].min(from.0);
         let before = self.known.state[at];
-        let now = before | side;
-        if now == before {
+        let is_news = before | side != before;
+        if !is_news && before & WAITING == 0 {
             return;
         }
-        if now & COMMON == COMMON && side & COMMON != COMMON {
-            self.meets.push(number);
+        let is_in_the_line = before & WAITING != 0;
+        let (old, young) = if is_in_the_line { (u64::MAX, 0) } else { self.dates(number) };
+        let oldest = &mut self.known.oldest[at];
+        *oldest = (*oldest).min(old).min(from.0);
+        if !is_news {
+            return;
         }
-        if before & COMMON == 0 {
+        let after = before | side | WAITING;
+        self.known.state[at] = after;
+        let sides = |state: u8| usize::from(state & COMMON);
+        let waits = |state: u8| usize::from(state & WAITING != 0 && counted(state));
+        if sides(before) == 0 {
             self.touched.push(number);
         } else {
-            counts[usize::from(before & COMMON)] -= 1;
+            counts[sides(before)] -= 1;
         }
-        counts[usize::from(now & COMMON)] += 1;
-        if before & WAITING != 0 {
-            *waiting = *waiting - usize::from(counted(before)) + usize::from(counted(now));
-            self.known.state[at] = now;
-            return;
+        counts[sides(after)] += 1;
+        *waiting = *waiting + waits(after) - waits(before);
+        if side != COMMON && after & COMMON == COMMON {
+            // (the child had one side only: the two meet here)
+            self.meets.push(number);
         }
-        *waiting += usize::from(counted(now));
-        self.known.state[at] = now | WAITING;
-        let (old, young) = self.dates(number);
-        self.known.oldest[at] = self.known.oldest[at].min(old);
-        open.push((self.generation(number), if young < FIRST_DATE { young.max(from.1) } else { young }, number));
+        if !is_in_the_line {
+            let place = if self.known.date[at] < FIRST_DATE { young.max(from.1) } else { young };
+            open.push((self.generation(number), place, number));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_of_the_counts {
+    use super::*;
+    use crate::Cancel;
+    use std::collections::HashSet;
+
+    /// A repository whose commits are these: the date and the parents (earlier numbers) of each.
+    fn repository(name: &str, commits: &[(u64, Vec<usize>)]) -> (std::path::PathBuf, Repository, Vec<Oid>) {
+        let folder = std::env::temp_dir().join(format!("sgd-ancestry-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let repo = Repository::init_bare(&folder).unwrap();
+        let mut ids: Vec<Oid> = Vec::new();
+        {
+            let odb = repo.odb().unwrap();
+            let tree = odb.write(ObjectType::Tree, b"").unwrap();
+            for (number, (date, parents)) in commits.iter().enumerate() {
+                let parents: String = parents.iter().map(|parent| format!("parent {}\n", ids[*parent])).collect();
+                let who = format!("P <p@example.com> {date} +0000");
+                let text = format!("tree {tree}\n{parents}author {who}\ncommitter {who}\n\n{number}\n");
+                ids.push(odb.write(ObjectType::Commit, text.as_bytes()).unwrap());
+            }
+        }
+        (folder, repo, ids)
+    }
+
+    fn reached(commits: &[(u64, Vec<usize>)], tip: usize) -> HashSet<usize> {
+        let (mut seen, mut open) = (HashSet::from([tip]), vec![tip]);
+        while let Some(number) = open.pop() {
+            open.extend(commits[number].1.iter().copied().filter(|parent| seen.insert(*parent)));
+        }
+        seen
+    }
+
+    /// Many pairs in small histories, one date in ten wrong: the numbers are those the parents give, and `compare` counts its
+    /// marks again at its end (`recount`).
+    #[test]
+    fn the_counts_are_those_of_the_marks() {
+        let mut seed = 88_172_645_463_325_252u64;
+        let mut below = |end: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % end as u64) as usize
+        };
+        for history in 0..12 {
+            let mut commits: Vec<(u64, Vec<usize>)> = Vec::new();
+            for number in 0..150usize {
+                let mut parents = Vec::new();
+                for _ in 0..if number == 0 { 0 } else { 1 + below(5) / 3 } {
+                    let parent = number - 1 - below(number.min(12));
+                    if !parents.contains(&parent) {
+                        parents.push(parent);
+                    }
+                }
+                let wrong = if below(10) == 0 { below(20_000) as u64 } else { 10_000 };
+                commits.push((1_000_000_000 + number as u64 * 60 + wrong, parents));
+            }
+            let (folder, repo, ids) = repository(&format!("marks{history}"), &commits);
+            let cancel = Cancel::new();
+            let mut walk = Ancestry::open(&repo, &cancel).unwrap();
+            for _ in 0..80 {
+                let (one, two) = (below(150), below(150));
+                let (left, right) = (reached(&commits, one), reached(&commits, two));
+                let truth = (left.difference(&right).count(), right.difference(&left).count());
+                assert_eq!(walk.apart(ids[one], ids[two]).unwrap(), truth, "history {history}: {one}...{two}");
+                assert_eq!(
+                    walk.range(ids[one], &[ids[two]], 3).unwrap().total,
+                    truth.0,
+                    "history {history}: {two}..{one}"
+                );
+                assert_eq!(walk.is_ancestor(ids[one], ids[two]).unwrap(), right.contains(&one));
+            }
+            drop(walk);
+            drop(repo);
+            let _ = std::fs::remove_dir_all(folder);
+        }
     }
 }
 

@@ -38,6 +38,7 @@ struct git_remote {
 	git_remote_autotag_option_t download_tags;
 	int prune_refs;
 	int passed_refspecs;
+	int ask_for_all; /* Simple Git Desktop: README.md, patch 60 */
 	git_fetch_negotiation nego;
 };
 

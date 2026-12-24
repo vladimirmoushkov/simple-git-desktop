@@ -13,11 +13,14 @@ use std::path::{Path, PathBuf};
 
 /// File below `src`, function, reason.
 const HARMLESS: &[(&str, &str, &str)] = &[
+    ("lfs/part.rs", "hold", PART),
+    ("lfs/part.rs", "open", PART),
     ("locations.rs", "write_cache", COMMAND),
     ("native_write/config_text.rs", "begin_file", LOCK),
     ("native_write/flush.rs", "flush", "an empty file, there only for its flush"),
     ("native_write/index_txn.rs", "create_new", OPENER),
     ("native_write/lock_file.rs", "create_exclusive", OPENER),
+    ("native_write/sharing.rs", "open_log", OPENER),
     ("network_refs.rs", "log_followed_head", LOG),
     ("network_stage.rs", "create", MARKER),
     ("network_stage.rs", "marker_state", MARKER),
@@ -37,10 +40,12 @@ const LOCK: &str = "an empty lock file; what is written into it later is flushed
 const LOG: &str = "a line added to a reflog after the reference has moved";
 const MARKER: &str =
     "names a clone that is running, for a later start that clears up after it; it holds nothing of the repository";
+const PART: &str =
+    "a part that is read and hashed again before anybody goes on with it; `finish` flushes and closes it";
 const OPENER: &str = "gives the open file to its caller";
 
 const WRITES: &[&str] = &["fs::write(", "File::create("];
-const OPENS: &[&str] = &[".write(true)", ".append(true)", "create_exclusive("];
+const OPENS: &[&str] = &[".write(true)", ".append(true)", "create_exclusive(", "open_log("];
 const CLOSES: &[&str] = &["written::close(", "written::finish(", "sync_all()", "flush::file("];
 
 /// The functions of `text` that write a file and do not look at how it was closed.

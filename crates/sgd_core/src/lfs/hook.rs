@@ -18,6 +18,8 @@ pub(crate) enum Missing {
     NotExecutable,
     /// The hook does not call git-lfs, as far as can be seen.
     OtherHook,
+    /// The hook starts lefthook, which may keep to itself that git-lfs failed.
+    Lefthook,
     /// The hook lets a push through where git-lfs is not installed, and it is not.
     NoProgram,
 }
@@ -40,26 +42,64 @@ const MANAGERS: [(&str, &[&str]); 3] = [
             ".huskyrc.yaml",
         ],
     ),
-    (
-        "lefthook",
-        &[
-            "lefthook.yml",
-            "lefthook.yaml",
-            "lefthook.toml",
-            "lefthook.json",
-            ".lefthook.yml",
-            ".lefthook.yaml",
-            ".lefthook.toml",
-            ".lefthook.json",
-            "lefthook-local.yml",
-            "lefthook-local.yaml",
-        ],
-    ),
+    ("lefthook", &LEFTHOOK_FILES),
     ("pre-commit", &[".pre-commit-config.yaml"]),
 ];
 
+/// Its page on configuration names these (lefthook.dev/configuration). It also runs git-lfs's hook by itself, and its page
+/// on Git LFS says that the errors of that are suppressed where the project does not "require" Git LFS. So a push that it
+/// lets through says nothing about the upload: only a command of the person's own in its file counts, as for any manager.
+const LEFTHOOK_FILES: [&str; 30] = [
+    "lefthook.yml",
+    ".lefthook.yml",
+    ".config/lefthook.yml",
+    "lefthook.yaml",
+    ".lefthook.yaml",
+    ".config/lefthook.yaml",
+    "lefthook.toml",
+    ".lefthook.toml",
+    ".config/lefthook.toml",
+    "lefthook.json",
+    ".lefthook.json",
+    ".config/lefthook.json",
+    "lefthook.jsonc",
+    ".lefthook.jsonc",
+    ".config/lefthook.jsonc",
+    "lefthook-local.yml",
+    ".lefthook-local.yml",
+    ".config/lefthook-local.yml",
+    "lefthook-local.yaml",
+    ".lefthook-local.yaml",
+    ".config/lefthook-local.yaml",
+    "lefthook-local.toml",
+    ".lefthook-local.toml",
+    ".config/lefthook-local.toml",
+    "lefthook-local.json",
+    ".lefthook-local.json",
+    ".config/lefthook-local.json",
+    "lefthook-local.jsonc",
+    ".lefthook-local.jsonc",
+    ".config/lefthook-local.jsonc",
+];
+
 /// None: the `pre-push` hook Git would run (`core.hooksPath` included) calls git-lfs, itself or one level down.
+///
+/// A hook of the configuration counts as well as the file: all of them run.
 pub(crate) fn missing(git: &Git, repo: &Repository, hooks: &HookSet) -> Option<Missing> {
+    let commands = hooks.commands("pre-push");
+    let starts_lfs = |command: &&[u8]| {
+        let files = paths_in(command).into_iter().map(|name| hooks.working_directory().join(name));
+        calls_lfs(command) || files.into_iter().any(|file| calls_lfs(&head(&file)))
+    };
+    if commands.iter().any(starts_lfs) {
+        return None;
+    }
+    let by_file = missing_in_file(git, repo, hooks);
+    // (there is a hook, and it is another one)
+    if by_file == Some(Missing::NoHook) && !commands.is_empty() { Some(Missing::OtherHook) } else { by_file }
+}
+
+fn missing_in_file(git: &Git, repo: &Repository, hooks: &HookSet) -> Option<Missing> {
     let Some(hook) = hooks.find("pre-push") else {
         let folder = configured_folder(git, repo).ok().flatten().unwrap_or_else(|| repo.commondir().join("hooks"));
         let ignored = cfg!(unix) && folder.join("pre-push").is_file();
@@ -70,7 +110,8 @@ pub(crate) fn missing(git: &Git, repo: &Repository, hooks: &HookSet) -> Option<M
         return (gives_up_quietly(&text) && !program_found(git)).then_some(Missing::NoProgram);
     }
     let found = started_by(&hook, &text, hooks.working_directory()).iter().any(|file| calls_lfs(&head(file)));
-    (!found).then_some(Missing::OtherHook)
+    let lefthook = || code_lines(&text).any(|line| line.windows(8).any(|part| part == b"lefthook"));
+    (!found).then(|| if lefthook() { Missing::Lefthook } else { Missing::OtherHook })
 }
 
 /// The first part of a file; empty when it cannot be read (then it names nothing).

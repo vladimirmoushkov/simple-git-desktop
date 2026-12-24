@@ -466,9 +466,13 @@ fn read_plain(file: &Path) -> Result<Option<Vec<u8>>, Decline> {
     if metadata.len() > SMALL_WORKING_FILE_LIMIT {
         return Err(Decline::new(format!("{} is larger than {} KiB", file.display(), SMALL_WORKING_FILE_LIMIT / 1024)));
     }
-    std::fs::read(file)
-        .map(Some)
-        .map_err(|error| Decline::transient(format!("{} could not be read ({error})", file.display())))
+    match std::fs::read(file) {
+        Ok(bytes) => Ok(Some(bytes)),
+        // Git warns and goes on as if the file were not there (`native_unreadable_rules.rs`); on Windows the same
+        // answer can be another program holding it
+        Err(error) if cfg!(unix) && error.kind() == std::io::ErrorKind::PermissionDenied => Ok(None),
+        Err(error) => Err(Decline::transient(format!("{} could not be read ({error})", file.display()))),
+    }
 }
 
 /// An in-tree `.gitattributes` (Git opens it without following links): None when it is missing; a link, a folder or a

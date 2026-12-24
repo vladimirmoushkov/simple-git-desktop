@@ -502,6 +502,64 @@ GIT_EXTERN(int) git_odb_write_pack(
 	void *payload);
 
 /**
+ * Say whether the packs that are written from now on (`git_odb_write_pack`)
+ * come from a remote that has the objects that are missing here, as in a
+ * partial clone. Each gets the empty file `pack-<id>.promisor` beside it.
+ *
+ * @param odb object database that the packs are written to
+ * @param promisor non-zero when they do
+ */
+GIT_EXTERN(void) git_odb_set_promisor(git_odb *odb, int promisor);
+
+/**
+ * What the objects of new packs name that is not in their pack: when all of
+ * it is complete, so are the packs.
+ */
+typedef struct git_pack_outside git_pack_outside;
+
+/** It is named as the folder of a commit, or as a folder in a folder. */
+#define GIT_PACK_OUTSIDE_TREE 1
+/** It is named as the parent of a commit. */
+#define GIT_PACK_OUTSIDE_COMMIT 2
+/** It is named as a file, or by a tag. */
+#define GIT_PACK_OUTSIDE_ANY 4
+
+typedef int GIT_CALLBACK(git_pack_outside_cb)(
+	const git_oid *id,
+	unsigned int kinds,
+	size_t parents,
+	void *payload);
+
+/**
+ * @param out where to put it; free it with `git_pack_outside_free`
+ * @param odb the object database that will get the packs
+ * @return 0 or an error code
+ */
+GIT_EXTERN(int) git_pack_outside_new(git_pack_outside **out, git_odb *odb);
+GIT_EXTERN(void) git_pack_outside_free(git_pack_outside *outside);
+
+/**
+ * Note it for the packs that are written from now on (`git_odb_write_pack`).
+ *
+ * @param odb object database that the packs are written to
+ * @param outside where to note it, NULL for no longer. It has to live as long
+ * as it is set
+ */
+GIT_EXTERN(void) git_odb_set_pack_outside(git_odb *odb, git_pack_outside *outside);
+
+/** Whether every pack came to its end and every object could be read. */
+GIT_EXTERN(int) git_pack_outside_known(const git_pack_outside *outside);
+/** The name of the n-th pack (`pack-<name>.idx`), or NULL. */
+GIT_EXTERN(const char *) git_pack_outside_pack(const git_pack_outside *outside, size_t n);
+/** How many ids there are. */
+GIT_EXTERN(size_t) git_pack_outside_count(git_pack_outside *outside);
+/**
+ * Each id, with all that it is named as, and how often as a parent. Another
+ * pack can have it.
+ */
+GIT_EXTERN(int) git_pack_outside_foreach(git_pack_outside *outside, git_pack_outside_cb callback, void *payload);
+
+/**
  * Write a `multi-pack-index` file from all the `.pack` files in the ODB.
  *
  * If the ODB layer understands pack files, then this will create a file called

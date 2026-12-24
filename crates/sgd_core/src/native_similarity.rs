@@ -185,7 +185,7 @@ impl ByClass {
 }
 
 /// The percentage shown for `score`; rounded down, so that only equal files are 100 % alike.
-pub(super) fn percent(score: u64) -> u64 {
+pub(crate) fn percent(score: u64) -> u64 {
     score * 100 / MAX_SCORE
 }
 

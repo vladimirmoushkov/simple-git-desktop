@@ -101,6 +101,7 @@ impl Render for StatusBar {
         let left = location::Left {
             width: px(column),
             path: status.idle_text().clone(),
+            short: status.idle_short().cloned(),
             notice: notice::buttons(status, &self.operations, &self.focus.notice, window, cx),
             back: back::button(status, &self.focus.back, window, cx),
             folder: command_button(

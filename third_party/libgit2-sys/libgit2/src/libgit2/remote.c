@@ -2189,6 +2189,11 @@ out:
 	return error;
 }
 
+void git_remote_set_ask_for_all(git_remote *remote, int ask_for_all)
+{
+	remote->ask_for_all = ask_for_all;
+}
+
 int git_remote_connected(const git_remote *remote)
 {
 	GIT_ASSERT_ARG(remote);

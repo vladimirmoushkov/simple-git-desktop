@@ -547,10 +547,16 @@ impl Written {
 
 /// `error` with what an undo had to leave, when that is anything (a Git-worded error keeps its exit code).
 pub(crate) fn with_left(error: anyhow::Error, left: &[String]) -> anyhow::Error {
-    if left.is_empty() {
-        return error;
-    }
-    let note = format!("Left behind: {}.", left.join("; "));
+    if left.is_empty() { error } else { with_note(error, &format!("Left behind: {}.", left.join("; "))) }
+}
+
+/// `error` with the sentences `notices` ([`crate::lfs::store::Reading::notices`]), which nothing would say after a stop.
+pub(crate) fn with_notices(error: anyhow::Error, notices: &[String]) -> anyhow::Error {
+    let sentences: Vec<String> = notices.iter().map(|said| format!("{}.", said.trim_end_matches('.'))).collect();
+    if sentences.is_empty() { error } else { with_note(error, &sentences.join(" ")) }
+}
+
+fn with_note(error: anyhow::Error, note: &str) -> anyhow::Error {
     match error.downcast_ref::<crate::GitError>() {
         Some(git) => crate::process::git_error(format!("{}\n\n{note}", git.message), git.exit_code),
         None => {
@@ -593,6 +599,18 @@ pub(super) fn value_in(file: &Path, key: &str) -> Result<Option<String>> {
         Some(value) if value.contains(stands_for_a_byte) => {
             Err(git_error(format!("fatal: the value of {key} in {} is not UTF-8", file.display()), 128))
         }
+        value => Ok(value.map(str::to_string)),
+    }
+}
+
+/// The value of `key` in the configuration text `bytes` of a file that is not the person's: no other file is read, whatever
+/// it includes. None when it is not set there; Err when Git would not read the text.
+pub(crate) fn value_of(bytes: &[u8], key: &str) -> std::result::Result<Option<String>, String> {
+    let wanted = Key::parse(key).map_err(|error| format!("{error:#}"))?;
+    let text = decode(bytes);
+    let document = Document::read(&text).map_err(|bad| bad.to_string())?;
+    match document.value(&wanted) {
+        Some(value) if value.contains(stands_for_a_byte) => Err(format!("{key} is not UTF-8")),
         value => Ok(value.map(str::to_string)),
     }
 }

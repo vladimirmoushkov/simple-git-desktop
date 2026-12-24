@@ -448,10 +448,18 @@ static int pathspec_match_from_iterator(
 		}
 
 		/* check if path is ignored and untracked */
-		if (index != NULL &&
-			git_iterator_current_is_ignored(iter) &&
-			git_index__find_pos(NULL, index, entry->path, 0, GIT_INDEX_STAGE_ANY) < 0)
-			continue;
+		if (index != NULL) {
+			int ignored = git_iterator_current_is_ignored(iter);
+
+			if (ignored < 0) {
+				error = ignored;
+				goto done;
+			}
+
+			if (ignored &&
+			    git_index__find_pos(NULL, index, entry->path, 0, GIT_INDEX_STAGE_ANY) < 0)
+				continue;
+		}
 
 		/* mark the matched pattern as used */
 		used_ct += pathspec_mark_pattern(&used_patterns, pos);

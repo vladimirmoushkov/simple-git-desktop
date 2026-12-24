@@ -166,7 +166,7 @@ pub struct Operation {
     text: SharedString,
     progress: Option<f64>,
     state: OperationState,
-    /// It waits for a program of the person's, which Cancel ends whatever the options say.
+    /// Cancel is offered whatever the options say: it waits for a program of the person's, or a step runs that can stop.
     waits: bool,
     cancel: Cancel,
     shared: Arc<Shared>,
@@ -241,6 +241,8 @@ struct Pending {
     finishing: Option<Option<SharedString>>,
     /// The person's program is waited for, with this text. Of this and `finishing` the later one is kept.
     waiting: Option<SharedString>,
+    /// The step that runs can stop, so Cancel is offered. Of this and `finishing` the later one is kept.
+    offered: bool,
     posted: bool,
 }
 
@@ -304,6 +306,16 @@ impl OperationHandle {
         self.shared.post(|pending| {
             pending.finishing = Some(text.map(|t| SharedString::from(t.to_string())));
             pending.waiting = None;
+            pending.offered = false;
+        });
+    }
+
+    /// The step that runs now can be stopped: Cancel is offered until `enter_finishing`, also in an operation that does
+    /// not offer it otherwise.
+    pub fn offer_cancel(&self) {
+        self.shared.post(|pending| {
+            pending.offered = true;
+            pending.finishing = None;
         });
     }
 
@@ -572,6 +584,11 @@ impl OperationTracker {
                     operation.waits = true;
                     operation.text = text;
                 }
+            }
+            let operation = &mut self.running[index];
+            if pending.offered && matches!(operation.state, OperationState::Running | OperationState::Finishing) {
+                operation.state = OperationState::Running;
+                operation.waits = true;
             }
             self.running[index].apply(pending.text, pending.progress);
         }

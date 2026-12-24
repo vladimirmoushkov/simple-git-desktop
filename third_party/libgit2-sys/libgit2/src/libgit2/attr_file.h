@@ -15,6 +15,7 @@
 #include "pool.h"
 #include "str.h"
 #include "futils.h"
+#include "wildmatch.h"
 
 #define GIT_ATTR_FILE			".gitattributes"
 #define GIT_ATTR_FILE_INREPO	"attributes"
@@ -136,6 +137,7 @@ typedef struct {
 		init_sysdir:1;
 	git_str sysdir;
 	git_str tmp;
+	git_match_budget budget; /* of the attribute matches of the session */
 } git_attr_session;
 
 extern int git_attr_session__init(git_attr_session *attr_session, git_repository *repo);
@@ -195,9 +197,10 @@ int git_attr_file__lookup_one(
 	const char **value);
 
 /* loop over rules in file from bottom to top */
-#define git_attr_file__foreach_matching_rule(file, path, iter, rule)	\
+/* `matched` is negative when a match was given up: the body returns it */
+#define git_attr_file__foreach_matching_rule(file, path, iter, rule, budget, matched)	\
 	git_vector_rforeach(&(file)->rules, (iter), (rule)) \
-		if (git_attr_rule__match((rule), (path)))
+		if (((matched) = git_attr_rule__match((rule), (path), (budget))) != 0)
 
 uint32_t git_attr_file__name_hash(const char *name);
 
@@ -212,15 +215,18 @@ extern int git_attr_fnmatch__parse(
 	const char *source,
 	const char **base);
 
-extern bool git_attr_fnmatch__match(
+/* 1, 0, or an error when the match is given up */
+extern int git_attr_fnmatch__match(
 	git_attr_fnmatch *rule,
-	git_attr_path *path);
+	git_attr_path *path,
+	git_match_budget *budget);
 
 extern void git_attr_rule__free(git_attr_rule *rule);
 
-extern bool git_attr_rule__match(
+extern int git_attr_rule__match(
 	git_attr_rule *rule,
-	git_attr_path *path);
+	git_attr_path *path,
+	git_match_budget *budget);
 
 extern git_attr_assignment *git_attr_rule__lookup_assignment(
 	git_attr_rule *rule, const char *name);

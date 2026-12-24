@@ -30,6 +30,7 @@ fn a_removal_takes_a_file_whose_capitals_changed_on_the_disk_like_git_rm() {
         operation: "remove a worktree",
         wording: Wording::REMOVE_WORKTREE,
         changes: &changes,
+        reading: sgd_core::native_write::worktree_guard::Reading::new(&sgd_core::Cancel::new()),
     };
     let mut index = repo.index().unwrap();
     let token = prove_move(&request, &repo, &index).expect("the removal is accepted");
@@ -74,6 +75,7 @@ fn a_removal_below_a_folder_with_other_capitals_is_taken_and_a_write_is_not() {
         operation: "remove a worktree",
         wording: Wording::REMOVE_WORKTREE,
         changes: &removal,
+        reading: sgd_core::native_write::worktree_guard::Reading::new(&sgd_core::Cancel::new()),
     };
     let mut index = repo.index().unwrap();
     let token = prove_move(&request, &repo, &index).expect("the removal is accepted");

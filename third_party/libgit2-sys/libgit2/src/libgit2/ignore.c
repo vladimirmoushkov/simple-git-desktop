@@ -100,7 +100,8 @@ static int does_negate_pattern(git_attr_fnmatch *rule, git_attr_fnmatch *neg)
  *
  * does unignore 'foo/bar', as it is contained within the 'foo/<star>' rule.
  */
-static int does_negate_rule(int *out, git_vector *rules, git_attr_fnmatch *match)
+static int does_negate_rule(
+	int *out, git_vector *rules, git_attr_fnmatch *match, git_match_budget *budget)
 {
 	int error = 0, wildmatch_flags, effective_flags;
 	size_t i;
@@ -152,7 +153,11 @@ static int does_negate_rule(int *out, git_vector *rules, git_attr_fnmatch *match
 			effective_flags &= ~WM_PATHNAME;
 
 		/* if we found a match, we want to keep this rule */
-		if ((wildmatch(git_str_cstr(&buf), path, effective_flags)) == WM_MATCH) {
+		error = wildmatch_pooled(git_str_cstr(&buf), path, effective_flags, budget);
+		if (error < 0)
+			goto out;
+
+		if (error == WM_MATCH) {
 			*out = 1;
 			error = 0;
 			goto out;
@@ -174,6 +179,7 @@ static int parse_ignore_file(
 	int ignore_case = false;
 	const char *scan = data, *context = NULL;
 	git_attr_fnmatch *match = NULL;
+	git_match_budget budget = { 0 }; /* of one file */
 
 	GIT_UNUSED(allow_macros);
 
@@ -220,7 +226,7 @@ static int parse_ignore_file(
 			 * */
 			if (match->flags & GIT_ATTR_FNMATCH_NEGATIVE
 			    && !(match->flags & GIT_ATTR_FNMATCH_HASWILD))
-				error = does_negate_rule(&valid_rule, &attrs->rules, match);
+				error = does_negate_rule(&valid_rule, &attrs->rules, match, &budget);
 
 			if (!error && valid_rule)
 				error = git_vector_insert(&attrs->rules, match);
@@ -443,8 +449,9 @@ void git_ignore__free(git_ignores *ignores)
 	git_str_dispose(&ignores->dir);
 }
 
-static bool ignore_lookup_in_rules(
-	int *ignored, git_attr_file *file, git_attr_path *path)
+/* 1 when a rule of `file` decides, 0 when none does, an error when a match is given up */
+static int ignore_lookup_in_rules(
+	int *ignored, git_attr_file *file, git_attr_path *path, git_match_budget *budget)
 {
 	size_t j;
 	git_attr_fnmatch *match;
@@ -453,14 +460,19 @@ static bool ignore_lookup_in_rules(
 		if (match->flags & GIT_ATTR_FNMATCH_DIRECTORY &&
 		    path->is_dir == GIT_DIR_FLAG_FALSE)
 			continue;
-		if (git_attr_fnmatch__match(match, path)) {
+		int matched = git_attr_fnmatch__match(match, path, budget);
+
+		if (matched < 0)
+			return matched;
+
+		if (matched) {
 			*ignored = ((match->flags & GIT_ATTR_FNMATCH_NEGATIVE) == 0) ?
 				GIT_IGNORE_TRUE : GIT_IGNORE_FALSE;
-			return true;
+			return 1;
 		}
 	}
 
-	return false;
+	return 0;
 }
 
 int git_ignore__lookup(
@@ -469,6 +481,7 @@ int git_ignore__lookup(
 	size_t i;
 	git_attr_file *file;
 	git_attr_path path;
+	int error;
 
 	*out = GIT_IGNORE_NOTFOUND;
 
@@ -477,7 +490,7 @@ int git_ignore__lookup(
 		return -1;
 
 	/* first process builtins - success means path was found */
-	if (ignore_lookup_in_rules(out, ignores->ign_internal, &path))
+	if ((error = ignore_lookup_in_rules(out, ignores->ign_internal, &path, &ignores->budget)) != 0)
 		goto cleanup;
 
 	/* next process files in the path.
@@ -485,19 +498,19 @@ int git_ignore__lookup(
 	 * to ensure correct prioritization of rules
 	 */
 	git_vector_rforeach(&ignores->ign_path, i, file) {
-		if (ignore_lookup_in_rules(out, file, &path))
+		if ((error = ignore_lookup_in_rules(out, file, &path, &ignores->budget)) != 0)
 			goto cleanup;
 	}
 
 	/* last process global ignores */
 	git_vector_foreach(&ignores->ign_global, i, file) {
-		if (ignore_lookup_in_rules(out, file, &path))
+		if ((error = ignore_lookup_in_rules(out, file, &path, &ignores->budget)) != 0)
 			goto cleanup;
 	}
 
 cleanup:
 	git_attr_path__free(&path);
-	return 0;
+	return error < 0 ? error : 0;
 }
 
 int git_ignore_add_rule(git_repository *repo, const char *rules)
@@ -563,18 +576,18 @@ int git_ignore_path_is_ignored(
 
 	while (1) {
 		/* first process builtins - success means path was found */
-		if (ignore_lookup_in_rules(ignored, ignores.ign_internal, &path))
+		if ((error = ignore_lookup_in_rules(ignored, ignores.ign_internal, &path, &ignores.budget)) != 0)
 			goto cleanup;
 
 		/* next process files in the path */
 		git_vector_foreach(&ignores.ign_path, i, file) {
-			if (ignore_lookup_in_rules(ignored, file, &path))
+			if ((error = ignore_lookup_in_rules(ignored, file, &path, &ignores.budget)) != 0)
 				goto cleanup;
 		}
 
 		/* last process global ignores */
 		git_vector_foreach(&ignores.ign_global, i, file) {
-			if (ignore_lookup_in_rules(ignored, file, &path))
+			if ((error = ignore_lookup_in_rules(ignored, file, &path, &ignores.budget)) != 0)
 				goto cleanup;
 		}
 
@@ -597,7 +610,7 @@ int git_ignore_path_is_ignored(
 cleanup:
 	git_attr_path__free(&path);
 	git_ignore__free(&ignores);
-	return error;
+	return error < 0 ? error : 0;
 }
 
 int git_ignore__check_pathspec_for_exact_ignores(

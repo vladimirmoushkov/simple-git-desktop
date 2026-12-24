@@ -686,7 +686,7 @@ struct FileAttributes {
     merge: Setting,
     /// `conflict-marker-size` is set, to anything.
     marker_size: bool,
-    /// `ident`, `filter` or `working-tree-encoding` is.
+    /// `ident`, a `filter` or a `working-tree-encoding` applies.
     converts: bool,
 }
 
@@ -723,9 +723,8 @@ impl MergeAttributes<'_> {
                 Ok(FileAttributes {
                     merge: found.get("merge"),
                     marker_size: found.get("conflict-marker-size") != Setting::Unspecified,
-                    converts: ["ident", "filter", "working-tree-encoding"]
-                        .iter()
-                        .any(|name| !matches!(found.get(name), Setting::Unspecified | Setting::Unset)),
+                    converts: crate::native_patch::convert::is_ident(&found)
+                        || crate::native_patch::convert::unconverted(&found).is_some(),
                 })
             }
             (Some(Err(reason)), _) => Err(reason.clone()),
@@ -1428,50 +1427,14 @@ fn kind_of(mode: u32) -> u8 {
     }
 }
 
-/// Git's measure of how much of `src` is in `dst` (`diffcore_count_changes`): the bytes of `src` whose spans (a line,
-/// or 64 bytes) occur in `dst`, over the larger size. Percent.
+/// How much of the larger of two files is found in both, in percent, as Git's `similarity index` counts it. Without the files'
+/// attributes: what is text is seen from the content.
 fn git_score(src: &[u8], dst: &[u8]) -> u32 {
-    fn spans(bytes: &[u8]) -> BTreeMap<u64, (usize, usize)> {
-        let text = !bytes.contains(&0);
-        let mut out: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
-        let mut hash: u64 = 0;
-        let mut length = 0usize;
-        let mut flush = |hash: &mut u64, length: &mut usize| {
-            if *length > 0 {
-                let entry = out.entry(*hash).or_default();
-                entry.0 += *length;
-                entry.1 += 1;
-            }
-            *hash = 0;
-            *length = 0;
-        };
-        let mut at = 0;
-        while at < bytes.len() {
-            let c = bytes[at];
-            at += 1;
-            if text && c == b'\r' && bytes.get(at) == Some(&b'\n') {
-                continue;
-            }
-            hash = hash.wrapping_mul(0x100_0000_01b3).wrapping_add(u64::from(c) + 1);
-            length += 1;
-            if c == b'\n' || length >= 64 {
-                flush(&mut hash, &mut length);
-            }
-        }
-        flush(&mut hash, &mut length);
-        out
-    }
-    let (a, b) = (spans(src), spans(dst));
-    let mut copied = 0usize;
-    for (hash, (bytes_a, count_a)) in &a {
-        if let Some((bytes_b, count_b)) = b.get(hash) {
-            let per = bytes_a / count_a.max(&1);
-            copied += per * (*count_a).min(*count_b);
-            let _ = bytes_b;
-        }
-    }
-    let larger = src.len().max(dst.len()).max(1);
-    ((copied * 100) / larger) as u32
+    use crate::native_patch::similarity::{Content, Stock, percent};
+    let look = || crate::native_diff_drivers::ContentRule::Look;
+    let content = |bytes| Content { bytes, rule: &look };
+    // (not `score` there: it gives 0 for sizes that rule out 50 %, and some callers ask for less)
+    percent(Stock::of(content(src)).score(content(dst))) as u32
 }
 
 fn side(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, detect: bool) -> Result<Side> {
@@ -2908,6 +2871,26 @@ mod tests {
     use super::*;
 
     /// The orders multiply over the dates; above the limit none is tried.
+    /// Text is what has no NUL in its first 8,000 bytes, as for Git's `similarity index`: only there a CR before LF does not count.
+    /// (`native_rename_scores.rs` holds these rules against Git.)
+    #[test]
+    fn a_nul_behind_byte_8000_leaves_a_file_a_text() {
+        let dos: Vec<u8> = (0..1_000).flat_map(|line| format!("line {line} of it\r\n").into_bytes()).collect();
+        let unix: Vec<u8> = dos.iter().copied().filter(|byte| *byte != b'\r').collect();
+        let with_nul = |text: &[u8], at: usize| {
+            let mut text = text.to_vec();
+            text[at] = 0;
+            text
+        };
+        // (the lines are 16 to 18 bytes without their CR, and these scores are over the larger size)
+        let score = |at: usize| git_score(&with_nul(&dos, at), &with_nul(&unix, at));
+        println!("{} {} {}", git_score(&dos, &unix), score(10), score(9_000));
+        assert!(git_score(&dos, &unix) > 90 && score(10) < 5 && score(9_000) > 90);
+        assert_eq!((git_score(b"", b""), git_score(b"", b"a\n"), git_score(b"a\n", b"a\n")), (0, 0, 100));
+        // a file and a piece of it, less than half as large: some callers ask for 35 %
+        assert!((38..=40).contains(&git_score(&unix, &unix[..unix.len() * 2 / 5])));
+    }
+
     #[test]
     fn merge_bases_of_one_date_are_tried_in_a_limited_number_of_orders() {
         let count = |ties: &[usize]| {

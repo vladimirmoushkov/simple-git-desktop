@@ -9,6 +9,7 @@ use crate::cancel::Cancel;
 use crate::model::RepositoryLocation;
 use crate::native_write::config_text::Written;
 use crate::native_write::path_rules::{System, cannot_be_held, is_dot_git_anywhere};
+use crate::native_write::sharing;
 use crate::native_write::worktree_writer::MadeFile;
 use crate::network_native::CloneOptions;
 use crate::process::{full_path, git_error, unsupported_error};
@@ -65,7 +66,10 @@ impl Created {
         }
         for folder in missing.into_iter().rev() {
             match std::fs::create_dir(&folder) {
-                Ok(()) => self.dirs.push(folder),
+                Ok(()) => {
+                    self.dirs.push(folder.clone());
+                    sharing::folder(&folder)?;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
@@ -346,6 +350,8 @@ pub(crate) struct Place<'a> {
     pub recorded: Option<Oid>,
     /// With `recorded` unset: the branch of `origin` to check out instead of the one the clone chose (`add -b`).
     pub branch: Option<&'a str>,
+    /// The settings of the superproject.
+    pub config: &'a git2::Config,
 }
 
 impl Git {
@@ -384,9 +390,14 @@ impl Git {
                 self.refuse_staged_changes(&gitdir)?;
             } else {
                 let parent = gitdir.parent().expect("a folder below modules").to_path_buf();
-                created
-                    .create_dirs(&parent)
-                    .map_err(|error| io("could not create the folder for the repository", error))?;
+                {
+                    // (the superproject's folders are shared as it says, the repository in them as its own settings say)
+                    let _only = sharing::enter();
+                    sharing::take(place.config, "update submodules", &[&location.common_directory])?;
+                    created
+                        .create_dirs(&parent)
+                        .map_err(|error| io("could not create the folder for the repository", error))?;
+                }
                 // a short name: the clone lives at `<stage>/.git/` and a submodule of a submodule of a submodule sits deep
                 // in a long path, where every character counts
                 let stage = {

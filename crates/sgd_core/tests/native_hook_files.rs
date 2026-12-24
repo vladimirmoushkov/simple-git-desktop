@@ -513,24 +513,27 @@ fn a_new_worktree_runs_the_hook_of_the_checkout_it_is_made_from() {
     std::fs::write(&included, format!("[core]\n\thooksPath = \"{}\"\n", forward(&elsewhere))).unwrap();
     let path = |text: &str| ("core.hooksPath".to_string(), text.to_string());
     let when = |condition: &str| (format!("includeIf.gitdir:{condition}.path"), forward(&included));
-    // (the setting; whether the checkout it is made from has the program too; what runs)
+    // (the setting; whether the branch, and the checkout it is made from, have the program; what runs)
     let cases = [
-        ("branch only", path(".githooks"), false, ""),
-        ("both", path(".githooks"), true, "source in linked\n"),
-        ("if new", when("**/worktrees/linked"), true, ""),
-        ("if source", when("**/work/.git"), true, "elsewhere in linked\n"),
+        ("branch only", path(".githooks"), (true, false), ""),
+        ("source only", path(".githooks"), (false, true), "source in linked\n"),
+        ("both", path(".githooks"), (true, true), "source in linked\n"),
+        ("if new", when("**/worktrees/linked"), (true, true), ""),
+        ("if source", when("**/work/.git"), (true, true), "elsewhere in linked\n"),
     ];
     let add = |work: &Path| {
         let there = work.with_file_name("linked");
         native().add_worktree(&location(work), &there, "side", None, None, &Cancel::new())
     };
-    let prepared = |name: &str, (key, value): &(String, String), in_source: bool| {
+    let prepared = |name: &str, (key, value): &(String, String), (in_branch, in_source): (bool, bool)| {
         let work = t.repository(name);
         git_ok(&work, &["checkout", "-q", "-b", "side"]);
-        program(&work.join(".githooks"), "branch");
-        git_ok(&work, &["add", ".githooks"]);
-        git_ok(&work, &["update-index", "--chmod=+x", ".githooks/post-checkout"]);
-        git_dated_ok(&work, T0 + 60, &["commit", "-q", "-m", "side"]);
+        if in_branch {
+            program(&work.join(".githooks"), "branch");
+            git_ok(&work, &["add", ".githooks"]);
+            git_ok(&work, &["update-index", "--chmod=+x", ".githooks/post-checkout"]);
+        }
+        git_dated_ok(&work, T0 + 60, &["commit", "-q", "--allow-empty", "-m", "side"]);
         git_ok(&work, &["checkout", "-q", "main"]);
         if in_source {
             program(&work.join(".githooks"), "source");
@@ -538,9 +541,9 @@ fn a_new_worktree_runs_the_hook_of_the_checkout_it_is_made_from() {
         git_ok(&work, &["config", key, value]);
         work
     };
-    for (number, (what, setting, in_source, expected)) in cases.iter().enumerate() {
+    for (number, (what, setting, programs, expected)) in cases.iter().enumerate() {
         for side in ["git", "engine"] {
-            let work = prepared(&format!("{side}{number}"), setting, *in_source);
+            let work = prepared(&format!("{side}{number}"), setting, *programs);
             let _ = std::fs::remove_file(&t.log);
             match side {
                 "git" => drop(git_ok(&work, &["worktree", "add", "-q", "../linked", "side"])),
@@ -552,7 +555,7 @@ fn a_new_worktree_runs_the_hook_of_the_checkout_it_is_made_from() {
     }
     // the two hooks that are refused are asked of the new worktree as well, and it is taken back
     for event in ["reference-transaction", "post-index-change"] {
-        let work = prepared(event, &when("**/worktrees/linked"), false);
+        let work = prepared(event, &when("**/worktrees/linked"), (true, false));
         std::fs::rename(elsewhere.join("post-checkout"), elsewhere.join(event)).unwrap();
         let error = add(&work).unwrap_err();
         std::fs::rename(elsewhere.join(event), elsewhere.join("post-checkout")).unwrap();

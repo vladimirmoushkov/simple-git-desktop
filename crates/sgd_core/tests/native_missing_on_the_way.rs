@@ -188,7 +188,13 @@ fn a_fetch_replaces_no_reference_whose_commit_cannot_be_read() {
                 let git = native(Vec::new());
                 let location = git.open(&hole.folder).unwrap();
                 let error = git.fetch(&location, &Cancel::new(), None).unwrap_err().to_string();
-                assert!(error.contains(&format!("{reference} does not point to a valid object")), "{what}: {error}");
+                // (one that is there, but damaged, is found where it would be replaced)
+                let ours = if missing {
+                    format!("bad object {reference}")
+                } else {
+                    format!("{reference} does not point to a valid object")
+                };
+                assert!(error.contains(&ours), "{what}: {error}");
                 assert_eq!(hole.state(), before, "{what}");
                 let (code, said) = hole.git(&["fetch", "--atomic", "origin"]);
                 // (Git names the reference, or the damaged commit)
@@ -196,6 +202,40 @@ fn a_fetch_replaces_no_reference_whose_commit_cannot_be_read() {
                 assert!(code == Some(1) && named, "{what}, Git: {code:?} {said}");
                 assert_eq!(hole.state(), before, "{what}, Git");
             }
+        }
+    }
+}
+
+/// A reference the fetch does not touch: where its commit is missing, nothing is fetched, as with Git. Where it is there, but
+/// damaged, the engine fetches and leaves the reference as it is; Git refuses that fetch, too (a known difference).
+#[test]
+fn a_missing_commit_of_a_reference_elsewhere_stops_a_fetch_and_a_damaged_one_does_not() {
+    let sandbox = Sandbox::new("hole_elsewhere");
+    for missing in [true, false] {
+        for reference in ["refs/heads/lost", "refs/stash"] {
+            let what = format!("missing {missing}, {reference}");
+            let hole = Hole::whole(&sandbox, &what.replace(['/', ' ', ','], "-"));
+            run(&hole.folder, &["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+            run(&hole.server, &["update-ref", "refs/heads/another", &hole.ids[3]]);
+            let lost = run(&hole.folder, &["commit-tree", "HEAD^{tree}", "-p", &hole.ids[6], "-m", "lost"]);
+            run(&hole.folder, &["update-ref", "--create-reflog", reference, lost.trim()]);
+            histories::damage(&sandbox, &hole.folder, lost.trim(), missing);
+            let before = hole.state();
+            let (code, said) = hole.git(&["fetch", "origin"]);
+            assert_eq!(code, Some(1), "{what}, Git: {said}");
+            assert_eq!(hole.state(), before, "{what}, Git");
+            let git = native(Vec::new());
+            let ended = git.fetch(&git.open(&hole.folder).unwrap(), &Cancel::new(), None);
+            if missing {
+                let error = ended.expect_err(&what).to_string();
+                assert!(error.contains(&format!("bad object {reference}")), "{what}: {error}");
+                assert_eq!(hole.state(), before, "{what}");
+                continue;
+            }
+            ended.unwrap();
+            let file = |name: &str| std::fs::read_to_string(hole.folder.join(".git").join(name)).unwrap();
+            assert_eq!(file("refs/remotes/origin/another").trim(), hole.ids[3], "{what}");
+            assert_eq!(file(reference).trim(), lost.trim(), "{what}");
         }
     }
 }

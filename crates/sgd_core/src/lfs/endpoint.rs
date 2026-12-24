@@ -1,0 +1,280 @@
+//! Which server has the large files of a remote: `lfs.url`, else `remote.<name>.lfsurl`, else the address that is made of
+//! the remote's own. The first two may also come from the repository's `.lfsconfig`; for each of them the person's own
+//! configuration counts before it. (Measured with `git lfs env` of git-lfs 3.8.1; the tests have the table.)
+//!
+//! `.lfsconfig` is a stranger's text. Only the address is taken from it, no file that it includes is read, it can't lead to
+//! an address without encryption, and when it leads to another server than the remote's, the endpoint says so: the person
+//! is told before a sign-in.
+
+use crate::config_value::{self, Choose};
+use crate::native_write::config_text;
+use crate::network_auth::origin_of;
+use crate::network_conn::anonymize_url;
+use crate::network_error::refused;
+use crate::network_policy::is_ssh;
+use crate::transport::Url;
+use anyhow::Result;
+use git2::Config;
+
+const FILE: &str = ".lfsconfig";
+
+/// The server of the large files, an http or https address.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Endpoint {
+    /// Without a user name, a password and a slash at the end.
+    pub url: String,
+    /// `scheme://host[:port]`: what a sign-in, a proxy and a certificate belong to.
+    pub origin: String,
+    /// The user name (and the password) that the address has, as they are written there.
+    pub user_info: Option<String>,
+    /// The repository's `.lfsconfig` leads here, and the remote is on another server.
+    pub asked_by_repository: bool,
+    /// The remote is reached by SSH: its server has not been asked for a sign-in over https yet.
+    pub by_ssh: bool,
+}
+
+// (a password may be in the address)
+impl std::fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Endpoint")
+            .field("url", &self.url)
+            .field("asked_by_repository", &self.asked_by_repository)
+            .finish()
+    }
+}
+
+/// Where an address was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Named {
+    ByThePerson,
+    ByTheRepository,
+}
+
+/// The server for `remote`, whose address (after `insteadOf`) is `remote_url`. `lfsconfig` is the text of the
+/// `.lfsconfig` that belongs to the files that are wanted.
+pub(crate) fn of(config: &Config, lfsconfig: Option<&[u8]>, remote: &str, remote_url: &str) -> Result<Endpoint> {
+    let from_remote = made_of(remote_url);
+    let mut named = None;
+    for key in ["lfs.url".to_string(), format!("remote.{remote}.lfsurl")] {
+        if let Some(value) = config_value::text(config, &key).refused()? {
+            named = Some((key, value, Named::ByThePerson));
+            break;
+        }
+        let of_repository = lfsconfig.map(|text| config_text::value_of(text, &key)).transpose();
+        let of_repository = of_repository.map_err(|reason| {
+            refused(FILE, format!("The repository's {FILE} can't be read ({reason}), so it is not known where its large files are. Nothing was sent."))
+        })?;
+        if let Some(value) = of_repository.flatten() {
+            named = Some((key, value, Named::ByTheRepository));
+            break;
+        }
+    }
+    let Some((key, value, by)) = named else { return from_remote };
+    let setting = if by == Named::ByTheRepository { format!("{key} in {FILE}") } else { key };
+    let address = crate::network_native::instead_of(config, &value).refused()?;
+    let mut endpoint = if is_ssh(&address) && by == Named::ByThePerson {
+        made_of(&address)?
+    } else {
+        parsed(address.trim_end_matches('/')).ok_or_else(|| {
+            refused(
+                setting.clone(),
+                format!(
+                    "{setting} is {}, which is not an http or https address of a server. Simple Git Desktop gets large files \
+                     from such servers only. Nothing was sent.",
+                    anonymize_url(&value)
+                ),
+            )
+        })?
+    };
+    if by == Named::ByTheRepository {
+        let encrypted = |url: &str| is_ssh(url) || Url::parse(url).is_some_and(|url| url.scheme == "https");
+        if endpoint.url.starts_with("http://") && encrypted(remote_url) {
+            return Err(refused(
+                setting.clone(),
+                format!(
+                    "{setting} asks for the large files at {}, a connection without encryption, though the remote's is \
+                     encrypted. Simple Git Desktop does not follow that. Nothing was sent. If you trust this address, set \
+                     lfs.url in your own configuration.",
+                    endpoint.url
+                ),
+            ));
+        }
+        endpoint.asked_by_repository = from_remote.ok().is_none_or(|own| own.origin != endpoint.origin);
+    }
+    Ok(endpoint)
+}
+
+/// The address for a remote that has no other: its own, with `.git/info/lfs`. SSH and `git://` become https, without the
+/// port, which is another service's.
+fn made_of(remote_url: &str) -> Result<Endpoint> {
+    let shown = anonymize_url(remote_url);
+    let none = |why: &str| {
+        refused(
+            "Git LFS",
+            format!(
+                "The remote's address {shown} {why}, so it is not known where its large files are. Nothing was sent. Set lfs.url to the address of the server that has them."
+            ),
+        )
+    };
+    let by_ssh = is_ssh(remote_url);
+    let address = match Url::parse(remote_url) {
+        Some(url) if matches!(url.scheme.as_str(), "http" | "https") => {
+            if !url.query.is_empty() {
+                return Err(none("has a question mark in it"));
+            }
+            remote_url.split('#').next().unwrap_or_default().to_string()
+        }
+        Some(url) if by_ssh || url.scheme == "git" => format!("https://{}{}", url.host, url.path),
+        None if by_ssh => {
+            let (host, path) = remote_url.split_once(':').unwrap_or_default();
+            let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+            format!("https://{host}/{}", path.trim_start_matches('/'))
+        }
+        _ => return Err(none("is a folder and not a server")),
+    };
+    let address = address.trim_end_matches('/');
+    // (with nothing behind the host, `.git` would become the end of its name: another server)
+    if Url::parse(address).is_none_or(|url| url.path == "/") {
+        return Err(none("names no repository"));
+    }
+    let git = if address.ends_with(".git") { "" } else { ".git" };
+    let endpoint = parsed(&format!("{address}{git}/info/lfs")).ok_or_else(|| none("can't be read"))?;
+    Ok(Endpoint { by_ssh, ..endpoint })
+}
+
+fn parsed(address: &str) -> Option<Endpoint> {
+    if address.contains(|c: char| c.is_whitespace() || c.is_control()) || address.contains(['?', '#', '\\']) {
+        return None;
+    }
+    let url = Url::parse(address)?;
+    let origin = origin_of(address)?;
+    let path = if url.path == "/" { "" } else { url.path.as_str() };
+    Some(Endpoint {
+        url: format!("{origin}{path}"),
+        origin,
+        user_info: Some(url.user_info).filter(|info| !info.is_empty()),
+        asked_by_repository: false,
+        by_ssh: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REMOTE: &str = "https://h.example/o/r";
+
+    /// The configuration of a file of its own, which has only `settings`.
+    fn config(name: &str, settings: &[(&str, &str)]) -> Config {
+        let folder = std::env::temp_dir().join(format!("sgd-lfs-endpoint-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(name);
+        std::fs::write(&file, "").unwrap();
+        let mut config = Config::open(&file).unwrap();
+        for (key, value) in settings {
+            config.set_str(key, value).unwrap();
+        }
+        config
+    }
+
+    fn url(found: Result<Endpoint>) -> String {
+        found.map_or_else(|error| format!("refused: {error:#}"), |endpoint| endpoint.url)
+    }
+
+    /// What `git lfs env` of git-lfs 3.8.1 shows as the endpoint (`tests/native_lfs_endpoint.rs` asks the real one).
+    #[test]
+    fn the_address_is_made_of_the_remotes() {
+        let none = config("made", &[]);
+        for (remote, wanted) in [
+            (REMOTE, "https://h.example/o/r.git/info/lfs"),
+            ("https://h.example/o/r.git", "https://h.example/o/r.git/info/lfs"),
+            ("https://h.example/o/r.git/", "https://h.example/o/r.git/info/lfs"),
+            ("https://h.example:8443/o/r", "https://h.example:8443/o/r.git/info/lfs"),
+            ("http://h.example/o/r", "http://h.example/o/r.git/info/lfs"),
+            ("git@h.example:o/r.git", "https://h.example/o/r.git/info/lfs"),
+            ("ssh://git@h.example:2222/o/r.git", "https://h.example/o/r.git/info/lfs"),
+            ("ssh://h.example/~u/r", "https://h.example/~u/r.git/info/lfs"),
+            ("git://h.example/o/r", "https://h.example/o/r.git/info/lfs"),
+        ] {
+            let found = of(&none, None, "origin", remote).unwrap();
+            assert_eq!(found.url, wanted, "{remote}");
+            assert_eq!(found.by_ssh, is_ssh(remote), "{remote}");
+            assert!(!found.asked_by_repository);
+        }
+        // git-lfs makes another server's name of the first one
+        for refused in [
+            "https://h.example",
+            "https://h.example/",
+            "/some/folder",
+            "file:///some/folder",
+            "https://h.example/o?x=1",
+        ] {
+            assert!(of(&none, None, "origin", refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_persons_setting_counts_before_the_repositorys_and_the_general_one_before_the_remotes() {
+        let of_all = "https://l.example/x";
+        let of_remote = "https://rl.example/x";
+        let general: &[u8] = b"[lfs]\nurl = https://c.example/x\n";
+        let special: &[u8] = b"[remote \"origin\"]\nlfsurl = https://cr.example/x\n";
+        for (name, settings, text, wanted) in [
+            ("1", vec![("lfs.url", of_all)], None, of_all),
+            ("2", vec![("remote.origin.lfsurl", of_remote)], None, of_remote),
+            ("3", vec![("lfs.url", of_all), ("remote.origin.lfsurl", of_remote)], None, of_all),
+            ("4", vec![], Some(general), "https://c.example/x"),
+            ("5", vec![("lfs.url", of_all)], Some(general), of_all),
+            ("6", vec![], Some(special), "https://cr.example/x"),
+            ("7", vec![("lfs.url", of_all)], Some(special), of_all),
+            ("8", vec![("remote.origin.lfsurl", of_remote)], Some(general), "https://c.example/x"),
+            ("9", vec![("url.https://l.example/.insteadOf", "gh:")], Some(b"[lfs]\nurl = gh:x\n".as_slice()), of_all),
+        ] {
+            assert_eq!(url(of(&config(name, &settings), text, "origin", REMOTE)), wanted, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_strangers_file_leads_to_no_address_without_encryption_and_no_other_kind_of_address() {
+        let none = config("stranger", &[]);
+        let lfsconfig = |url: &str| format!("[include]\npath = /etc/passwd\n[lfs]\nurl = {url}\n").into_bytes();
+        for (remote, asked, allowed) in [
+            (REMOTE, "http://c.example/x", false),
+            ("git@h.example:o/r", "http://c.example/x", false),
+            (REMOTE, "http://h.example/o/r.git/info/lfs", false),
+            ("http://h.example/o/r", "http://c.example/x", true),
+            (REMOTE, "https://c.example/x", true),
+            (REMOTE, "file:///tmp/x", false),
+            (REMOTE, "ssh://git@c.example/x", false),
+            (REMOTE, "../lfs", false),
+            (REMOTE, "", false),
+            (REMOTE, "https://", false),
+        ] {
+            let found = of(&none, Some(&lfsconfig(asked)), "origin", remote);
+            assert_eq!(found.is_ok(), allowed, "{remote} {asked}: {}", url(found));
+        }
+        let elsewhere = of(&none, Some(&lfsconfig("https://c.example/x")), "origin", REMOTE).unwrap();
+        assert!(elsewhere.asked_by_repository && elsewhere.origin == "https://c.example");
+        let same = of(&none, Some(&lfsconfig("https://H.example/other")), "origin", REMOTE).unwrap();
+        assert!(!same.asked_by_repository);
+        // the person's own setting is no stranger's
+        let own = config("own", &[("lfs.url", "http://c.example/x")]);
+        let own = of(&own, Some(&lfsconfig("https://d.example/x")), "origin", REMOTE).unwrap();
+        assert!(own.url == "http://c.example/x" && !own.asked_by_repository);
+        assert!(of(&none, Some(b"[lfs\nurl = x\n"), "origin", REMOTE).is_err());
+    }
+
+    #[test]
+    fn a_password_in_an_address_is_in_no_message() {
+        let none = config("password", &[]);
+        let found = of(&none, None, "origin", "https://me:pw-secret@h.example/o/r").unwrap();
+        assert_eq!(found.user_info.as_deref(), Some("me:pw-secret"));
+        assert!(!found.url.contains("secret") && !format!("{found:?}").contains("secret"));
+        for (settings, remote) in
+            [(vec![("lfs.url", "ftp://me:pw-secret@h.example/x")], REMOTE), (vec![], "https://me:pw-secret@h.example")]
+        {
+            let said = url(of(&config("password2", &settings), None, "origin", remote));
+            assert!(said.starts_with("refused") && !said.contains("secret"), "{said}");
+        }
+    }
+}

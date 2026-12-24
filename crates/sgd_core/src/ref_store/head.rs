@@ -123,10 +123,7 @@ impl HeadLock {
         if !self.log_all && !path.exists() {
             return;
         }
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(&path) {
+        if let Ok(mut file) = crate::native_write::sharing::open_log(&path) {
             let _ = std::io::Write::write_all(
                 &mut file,
                 now_line(entry.old, entry.new, entry.who, entry.message).as_bytes(),

@@ -113,6 +113,57 @@ fn generated_histories_are_counted_right() {
     assert!(ahead > 12 && behind > 8, "the histories have two sides: {ahead} {behind}");
 }
 
+/// A line of common commits that are all dated far too early, and every so often a commit with a right date beside it, which HEAD
+/// has as a parent of its own. Each of those is counted for HEAD first and turns out common when the walk has come to its place
+/// in the line. The pieces between them are short; together they are longer than what the engine looks at beyond the dates.
+#[test]
+fn short_lines_of_early_dates_one_after_another_end_no_walk() {
+    let sandbox = Sandbox::new("walks_lines");
+    for (piece, pieces) in [(250, 2), (150, 6), (390, 4)] {
+        let folder = checkout(&sandbox, &format!("r{piece}"), false);
+        let (mut text, mut mark) = (String::new(), 0);
+        let mut commit = |branch: &str, when: usize, parents: &[usize]| {
+            mark += 1;
+            let who = format!("P <p@example.com> {when} +0000");
+            write!(text, "commit {branch}\nmark :{mark}\nauthor {who}\ncommitter {who}\ndata 2\nm\n\n").unwrap();
+            for (index, parent) in parents.iter().enumerate() {
+                writeln!(text, "{} :{parent}", if index == 0 { "from" } else { "merge" }).unwrap();
+            }
+            text.push('\n');
+            mark
+        };
+        let (mut beside, mut line) = (Vec::new(), None);
+        for number in 0..pieces {
+            // (a branch of its own each time: fast-import would take the last commit for its parent)
+            beside.push(commit(&format!("refs/tmp/b{number}"), 1_600_000_000 + number, &[]));
+            for step in 0..piece {
+                let mut parents = Vec::from_iter(line);
+                if step == 0 {
+                    parents.push(beside[number]);
+                }
+                line = Some(commit("refs/tmp/line", 1_000_000_000 + number * piece + step, &parents));
+            }
+        }
+        let line = line.unwrap();
+        commit("refs/remotes/origin/up", 1_700_000_000, &[line]);
+        commit("refs/heads/main", 1_700_000_000, &[&[line], &beside[..]].concat());
+        common::run_input(&folder, &text, &["fast-import", "--quiet", "--force"]);
+        run(&folder, &["read-tree", "HEAD"]);
+        for (key, value) in [
+            ("remote.origin.url", "nowhere"),
+            ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
+            ("branch.main.remote", "origin"),
+            ("branch.main.merge", "refs/heads/up"),
+            ("core.commitGraph", "false"),
+        ] {
+            run(&folder, &["config", key, value]);
+        }
+        let (ahead, behind, gits) = compare(&folder, &format!("{pieces} pieces of {piece}"));
+        assert_eq!((ahead, behind), (1, 1));
+        println!("{pieces} pieces of {piece}: {gits} answers of Git have commits too many");
+    }
+}
+
 /// How far many pairs of commits are apart in histories with dates out of order: what the parents alone say, without and with a
 /// commit-graph. Git's own numbers can be too high there; those are counted and printed.
 #[test]

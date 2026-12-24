@@ -151,6 +151,8 @@ fn packed_refs_that_are_not_in_order_are_not_rewritten() {
         run(&ours, &["config", "core.ignorecase", "true"]);
         run(&server, &["branch", "-D", "gone"]);
         run(&server, &["branch", "later"]);
+        // (packed, or the next name is the same file where capitals do not count)
+        run(&server, &["pack-refs", "--all"]);
         run(&server, &["branch", "LATER"]);
         sandbox.write(&ours, "new.txt", "new\n");
         let state = || {
@@ -211,6 +213,113 @@ fn packed_refs_that_are_not_in_order_are_not_rewritten() {
         let now = common::command().current_dir(&ours).args(["rev-parse", "-q", "--verify", line]).output().unwrap();
         assert_ne!(String::from_utf8(now.stdout).unwrap().trim(), other, "{name}");
     }
+}
+
+/// Every file below `folder`, the repository's own included.
+fn everything(folder: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let (mut found, mut folders) = (std::collections::BTreeMap::new(), vec![folder.to_path_buf()]);
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap().flatten() {
+            if entry.path().is_dir() {
+                folders.push(entry.path());
+            } else {
+                found.insert(entry.path(), std::fs::read(entry.path()).unwrap());
+            }
+        }
+    }
+    found
+}
+
+/// Adds a line for `side` after the last one, with another commit; returns what the file had.
+fn put_out_of_order(packed_refs: &Path, commit: &str) -> String {
+    let text = std::fs::read_to_string(packed_refs).unwrap();
+    assert!(text.contains(" sorted"), "{text}");
+    std::fs::write(packed_refs, format!("{text}{commit} refs/heads/side\n")).unwrap();
+    text
+}
+
+/// The drop of a stash and the writes for submodules, with the lines in the repository itself and in a submodule's.
+#[test]
+fn a_stash_and_submodules_name_the_lines_too() {
+    let sandbox = Sandbox::new("packed_order_more");
+    let (library, ours) = pair(&sandbox, "ours");
+    let never = Cancel::new();
+    let allow = ["-c", "protocol.file.allow=always"];
+    let address = library.to_string_lossy().into_owned();
+    run(&ours, &[&allow[..], &["submodule", "--quiet", "add", &address, "lib"]].concat());
+    run(&ours, &["commit", "-qm", "with a submodule"]);
+    // (the submodule is one commit behind what the server has, and not at the recorded one)
+    let lib = ours.join("lib");
+    run(&lib, &["branch", "side"]);
+    run(&lib, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "own"]);
+    sandbox.write(&library, "a.txt", "b\n");
+    sandbox.commit(&library, "two");
+    let commit = run(&ours, &["rev-parse", "HEAD"]).trim().to_string();
+    run(&ours, &["pack-refs", "--all"]);
+    run(&lib, &["pack-refs", "--all"]);
+    // (after it: a stash in packed-refs is not dropped by the engine at all)
+    sandbox.write(&ours, "a.txt", "changed\n");
+    run(&ours, &["stash", "push", "-q", "--", "a.txt"]);
+    let own = run(&lib, &["rev-parse", "HEAD"]).trim().to_string();
+
+    let git = native();
+    let location = git.open(&ours).unwrap();
+    let stash = git.stashes(&location).unwrap().remove(0);
+    let lib_path = ["lib".to_string()];
+    type Write<'a> = (&'a str, &'a dyn Fn() -> anyhow::Result<()>);
+    let writes: [Write; 6] = [
+        ("stash drop", &|| git.drop_stash(&location, &stash, &never)),
+        ("submodule add", &|| git.add_submodule(&location, &address, "more", None, None, &never).map(drop)),
+        ("submodule init", &|| git.initialize_submodules(&location, &lib_path, None, &never).map(drop)),
+        ("submodule recorded", &|| git.check_out_recorded_submodules(&location, &lib_path, None, &never).map(drop)),
+        ("submodule latest", &|| git.check_out_latest_submodule(&location, "lib", None, &never).map(drop)),
+        ("submodule remove", &|| git.remove_submodule(&location, "lib", 0).map(drop)),
+    ];
+    // (with SHA-256 names the engine does nothing with submodules, and says that first)
+    let does = run(&ours, &["rev-parse", "--show-object-format"]).trim() == "sha1";
+    let mut failures = Vec::new();
+    for (place, at, other, which) in [
+        ("the repository", packed(&ours), &commit, &writes[..]),
+        ("the submodule", ours.join(".git/modules/lib/packed-refs"), &own, &writes[2..5]),
+    ] {
+        let good = put_out_of_order(&at, other);
+        let before = everything(&ours);
+        git.status(&location).unwrap();
+        for (what, write) in which {
+            match write() {
+                Ok(()) => failures.push(format!("{what}, {place}: it went on")),
+                Err(error) => {
+                    let said = format!("{error:#}");
+                    let is_named = match does || !what.starts_with("submodule") {
+                        true => said.contains(REFUSED) && said.contains("refs/heads/side"),
+                        false => said.contains("SHA-256 object names") && said.contains("nothing was changed"),
+                    };
+                    if !is_named {
+                        failures.push(format!("{what}, {place}: {said}"));
+                    }
+                }
+            }
+            let now = everything(&ours);
+            let changed: Vec<_> = now
+                .iter()
+                .filter(|(name, bytes)| before.get(*name) != Some(bytes))
+                .map(|(name, _)| name)
+                .chain(before.keys().filter(|name| !now.contains_key(*name)))
+                .filter(|name| !name.ends_with(".git/index"))
+                .collect();
+            assert!(changed.is_empty(), "{what}, {place}: {changed:?}");
+        }
+        // (the address of a submodule is a setting; what opens the submodule's own repository looks at its lines all the same)
+        let synced = git.sync_submodule_url(&location, "lib");
+        assert_eq!(synced.is_ok(), does && place == "the repository", "{place}: {synced:?}");
+        std::fs::write(&at, good).unwrap();
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // in order again, they go on
+    git.status(&location).unwrap();
+    git.drop_stash(&location, &stash, &never).unwrap();
+    assert!(listed(&ours).unwrap().contains("refs/heads/side") && !listed(&ours).unwrap().contains("refs/stash"));
 }
 
 /// `refs/replace/` changes what other objects are read as: it is fetched only when a refspec asks for it.

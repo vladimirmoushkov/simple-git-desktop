@@ -790,11 +790,11 @@ fn an_index_lock_held_by_another_program_stops_the_pull_by_name() {
 }
 
 /// What this engine does not do (a file that names a filter or an encoding) is refused by name before anything changes,
-/// as a switch refuses it.
+/// as a switch refuses it. (Git LFS is done: `native_lfs_switch.rs`.)
 #[test]
 fn a_changed_attribute_file_that_names_a_filter_is_refused_by_name_and_changes_nothing() {
     let on_server = |sandbox: &Sandbox, server: &Path| {
-        sandbox.write(server, ".gitattributes", "*.txt filter=lfs\n");
+        sandbox.write(server, ".gitattributes", "*.txt filter=scrub\n");
         sandbox.write(server, "a.txt", "a changed\n");
         sandbox.commit(server, "two");
     };
@@ -805,6 +805,7 @@ fn a_changed_attribute_file_that_names_a_filter_is_refused_by_name_and_changes_n
     let error = outcome.unwrap_err();
     let said = format!("{error:#}");
     assert!(sgd_core::unsupported(&error).is_some() && said.contains("filter"), "{said}");
+    assert!(said.contains("commits were fetched") && !said.contains("nothing was changed"), "{said}");
     assert_eq!(
         before,
         (run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours), run(&pair.ours, &["ls-files", "--stage"]))

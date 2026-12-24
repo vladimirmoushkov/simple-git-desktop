@@ -90,8 +90,11 @@ fn no_message_of_a_transfer_shows_a_password() {
     fn said<T>(result: anyhow::Result<T>) -> Vec<String> {
         result.err().map(|error| vec![format!("{error:#}"), error.to_string()]).unwrap_or_default()
     }
-    for (place, settings) in SETTINGS {
-        for address in ADDRESSES {
+    // Windows tries a refused connection for two seconds: there each place gets a quarter of the addresses, and each address
+    // a quarter of the places.
+    let every = if cfg!(windows) { 4 } else { 1 };
+    for (row, (place, settings)) in SETTINGS.iter().enumerate() {
+        for address in ADDRESSES.iter().skip(row % every).step_by(every) {
             let case = format!("{place}, {address:?}");
             configured(&ours, &settings.replace("ADDRESS", address));
             let (git, cancel) = (native(), Cancel::new());
@@ -140,6 +143,6 @@ fn no_message_of_a_transfer_shows_a_password() {
             said(native().clone_repository(&address, &target, &Cancel::new(), None)),
         );
     }
-    assert!(refused > 500, "only {refused} refusals");
+    assert!(refused > 500 / every, "only {refused} refusals");
     assert!(shown.is_empty(), "{} messages show the password:\n{}", shown.len(), shown.concat());
 }

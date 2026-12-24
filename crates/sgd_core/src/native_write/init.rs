@@ -2,7 +2,9 @@
 //!
 //! libgit2 lays out the repository (HEAD, config with `core.*` probed for this file system, the object and ref
 //! folders, `description`, `info/exclude`) from its own built-in template unless a template folder is configured
-//! (`init.templateDir`, which libgit2 reads from the global configuration). Git's sample hooks are not created. A path
+//! (`GIT_TEMPLATE_DIR`, `init.templateDir`). Git's sample hooks are not created.
+//! The `reference-transaction` hook of the person's configuration or of the template is told of HEAD, as by Git; one that
+//! refuses takes the repository back (Git leaves it half made). A path
 //! that is already a repository is opened as it is (Git's "Reinitialized"). A new one has SHA-1 object names and its
 //! references in files: where the environment or a setting asks Git for others, none is made, by name. A failure removes only what this call
 //! created: the folder when it did not exist and is empty, `.git` when it did not exist before; nothing else is ever
@@ -128,6 +130,7 @@ fn init_with(
     let existing = path.join(".git").exists();
     check_formats(git, "create a repository", if existing { Made::Already } else { Made::New })?;
     let made_folders = missing_folders(&path);
+    let _sharing = super::sharing::enter();
     let result = (|| -> Result<RepositoryLocation> {
         std::fs::create_dir_all(&path)
             .map_err(|e| git_error(format!("fatal: cannot mkdir {}: {e}", path.display()), 128))?;
@@ -139,7 +142,11 @@ fn init_with(
                 .no_reinit(false)
                 .mkdir(false)
                 .mkpath(false);
-            Repository::init_opts(&path, &options).map(drop).map_err(|e| super::fatal(&e))?;
+            super::first_hooks::use_template(git, &mut options)?;
+            let made = Repository::init_opts(&path, &options).map_err(|e| super::fatal(&e))?;
+            super::sharing::new_repository(made.path(), "create a repository")?;
+            drop(made);
+            super::first_hooks::after_init(git, &path, &crate::Cancel::new())?;
         }
         after_create(&path)?;
         git.open(&path)

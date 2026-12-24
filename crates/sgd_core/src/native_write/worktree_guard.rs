@@ -29,6 +29,8 @@
 //!    refused, never taken for an empty one.
 //! 7. Every file that will be replaced or removed **can be** (on Windows: no other program holds it open), and every
 //!    blob to write is in the repository.
+//! 8. **Git LFS** (`worktree_lfs`): the content of every file to write is in the local store, whole, and the content of
+//!    every file that goes is there too, or is put there now. This is the one thing the proof writes, and it does so last.
 //!
 //! A folder that only goes away (its tracked files are removed and nothing takes its place) may keep untracked or
 //! ignored content: the writer removes tracked files and empty folders only, and Git leaves the folder as well.
@@ -37,13 +39,16 @@ use super::checkout_guards::{self, Change};
 use super::guards::{self, FilterCheck, IndexView};
 use super::index_txn::{PushedOut, Settings};
 use super::path_rules::{self, System};
+use super::worktree_lfs;
 use super::worktree_writer::{
     self as writer, GITLINK, Job, Kind, Looked, Prepared, Replace, SYMLINK, Seen, Token, can_replace, look_once,
     parallel, parallel_with, print_of, see,
 };
 use crate::Git;
+use crate::lfs::leaving::State;
+pub use crate::lfs::store::Reading;
 use crate::model::RepositoryLocation;
-use crate::native_ignore::IgnoreAnswer;
+use crate::native_ignore::{IgnoreAnswer, IgnoreSetup};
 use crate::native_patch::attributes::{IndexBlob, IndexBlobs, ReadOrder};
 use crate::native_patch::convert::{Converter, Plan};
 use crate::object_id::Format;
@@ -133,6 +138,8 @@ pub struct MoveRequest<'a> {
     pub operation: &'a str,
     pub wording: Wording,
     pub changes: &'a [Change],
+    /// Cancel for the reading of large files, and what a second proof with this request need not read again.
+    pub reading: Reading,
 }
 
 #[derive(Default)]
@@ -797,6 +804,59 @@ pub(super) fn content_id(
     ids.hash(git2::ObjectType::Blob, &converted).map_err(|e| e.message().to_string())
 }
 
+/// The working file is the blob of its entry, byte for byte or but for the CRs of its line ends, so whatever is in it is
+/// in Git too. `false` says nothing. Asked of files of the size of most sources, and before the object itself is: libgit2
+/// follows a packed object through its deltas for its size alone, one thread at a time, which takes longer than this.
+/// (Two contents made to have one id are no danger here: neither is the person's.) `buffer` is the thread's own.
+fn holds_its_blob(file: &Path, entry: &Entry, buffer: &mut Vec<u8>) -> bool {
+    if u64::from(entry.size) > SMALL {
+        return false;
+    }
+    let Some(length) = small_content(file, buffer) else { return false };
+    if is_blob(entry.id, buffer, length) {
+        return true;
+    }
+    let mut kept = HEADER;
+    for at in HEADER..HEADER + length {
+        if buffer[at] != b'\r' || at + 1 == HEADER + length || buffer[at + 1] != b'\n' {
+            buffer[kept] = buffer[at];
+            kept += 1;
+        }
+    }
+    kept - HEADER != length && is_blob(entry.id, buffer, kept - HEADER)
+}
+
+/// Whether the `length` bytes after [`HEADER`] are the blob `id`. The bytes before them are written over.
+fn is_blob(id: Oid, buffer: &mut [u8], length: usize) -> bool {
+    let header = format!("blob {length}\0");
+    let from = HEADER - header.len();
+    buffer[from..HEADER].copy_from_slice(header.as_bytes());
+    *Format::of_id(id).file_digest(&buffer[from..HEADER + length]) == *id.as_bytes()
+}
+
+/// The room before a content for what Git hashes in front of it: `blob <length>` and a zero.
+const HEADER: usize = 32;
+
+const SMALL: u64 = 64 * 1024;
+
+/// Reads `file` behind [`HEADER`] and gives its length, when it is small by its own length: the index has the size of a file of
+/// 4 GiB and more without its high bits.
+fn small_content(file: &Path, buffer: &mut Vec<u8>) -> Option<usize> {
+    use std::io::{ErrorKind, Read};
+    buffer.resize(HEADER + SMALL as usize + 1, 0);
+    let mut file = std::fs::File::open(file).ok()?;
+    let mut end = HEADER;
+    while end < buffer.len() {
+        match file.read(&mut buffer[end..]) {
+            Ok(0) => return Some(end - HEADER),
+            Ok(read) => end += read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 /// The bytes the repository has for a link to `target`. A link made on Windows may be written with `\`, where the
 /// repository always has `/`; elsewhere the bytes are the target's own, `\` and bytes that are not text among them.
 pub(crate) fn link_bytes(target: &Path) -> Vec<u8> {
@@ -817,7 +877,13 @@ const CHANGED_UNREAD: &str = "it is not to be read";
 static LARGE_READS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// What the move writes for `id`: the blob through the converter, or a link's target.
-fn expected_bytes(repo: &Repository, converter: &Converter, plan: Plan, id: Oid, mode: u32) -> Option<Vec<u8>> {
+pub(super) fn expected_bytes(
+    repo: &Repository,
+    converter: &Converter,
+    plan: Plan,
+    id: Oid,
+    mode: u32,
+) -> Option<Vec<u8>> {
     let blob = repo.find_blob(id).ok()?;
     if mode == SYMLINK {
         return Some(blob.content().to_vec());
@@ -973,6 +1039,7 @@ pub(crate) fn prove_move_with(
     // jobs whose target path has something on the disk that only an earlier attempt can explain
     let mut maybe_done: Vec<usize> = Vec::new();
 
+    let rules = std::cell::OnceCell::new();
     // What happens to a change before the disk is looked at. The loop below and the look-ahead (`prelook`) both ask
     // this, so that the look-ahead looks at exactly the paths the loop will.
     let gate = |change: &Change| -> Gate<Option<(Oid, u32)>> {
@@ -1003,7 +1070,10 @@ pub(crate) fn prove_move_with(
             || (change.new.is_none() && change.old.is_some() && folders_arriving.contains(path));
         if turns {
             // an answer that is an error is no answer: it is said so, not called "ignored"
-            match (repo.is_path_ignored(path), repo.is_path_ignored(format!("{path}/"))) {
+            let Ok(rules) = rules.get_or_init(|| IgnoreSetup::new(request.git, request.location)) else {
+                return Gate::Undecided;
+            };
+            match (rules.excludes(path, false), rules.excludes(path, true)) {
                 (Err(_), _) | (_, Err(_)) => return Gate::Undecided,
                 (Ok(a), Ok(b)) if a || b => return Gate::Swap,
                 _ => {}
@@ -1167,6 +1237,7 @@ pub(crate) fn prove_move_with(
                     seen: writer::MISSING,
                     plan: None,
                     already: false,
+                    lfs: None,
                     size: 0,
                 });
             }
@@ -1196,6 +1267,7 @@ pub(crate) fn prove_move_with(
                     seen,
                     plan: None,
                     already: false,
+                    lfs: None,
                     size: 0,
                 });
                 continue;
@@ -1211,6 +1283,7 @@ pub(crate) fn prove_move_with(
                 seen,
                 plan: None,
                 already: false,
+                lfs: None,
                 size: 0,
             });
             to_check.push(jobs.len() - 1);
@@ -1260,6 +1333,7 @@ pub(crate) fn prove_move_with(
                 seen,
                 plan: None,
                 already: false,
+                lfs: None,
                 size: 0,
             });
         } else if staged.is_none() {
@@ -1272,6 +1346,7 @@ pub(crate) fn prove_move_with(
                     seen,
                     plan: None,
                     already: false,
+                    lfs: None,
                     size: 0,
                 });
                 maybe_done.push(jobs.len() - 1);
@@ -1329,8 +1404,12 @@ pub(crate) fn prove_move_with(
         }
         _ => None,
     };
+    // (`filter=lfs` with another program behind it is a filter like any other: refused below)
+    let lfs_is_ours = crate::lfs::settings::foreign(&config).is_none();
     let mut unconverted: Vec<String> = Vec::new();
-    for job in jobs.iter_mut() {
+    // the files Git LFS writes (places in `jobs`)
+    let mut written_lfs: Vec<usize> = Vec::new();
+    for (at, job) in jobs.iter_mut().enumerate() {
         if let Some((_, mode)) = job.new
             && mode & 0o170000 == 0o100000
         {
@@ -1339,9 +1418,13 @@ pub(crate) fn prove_move_with(
                 None => written.resolve(&job.path, written_view),
             }
             .map_err(|d| guards::undecided(operation, &d))?;
+            let (resolved, lfs) = worktree_lfs::without_lfs(resolved, lfs_is_ours);
             match converter.plan(&resolved) {
                 Ok(plan) => job.plan = Some(plan),
                 Err(_) => unconverted.push(job.path.clone()),
+            }
+            if lfs {
+                written_lfs.push(at);
             }
         }
     }
@@ -1363,7 +1446,9 @@ pub(crate) fn prove_move_with(
         })
         .collect();
     let stop = AtomicBool::new(false);
-    let stats = parallel(&candidates, &stop, |(at, entry)| {
+    let traces = !written_lfs.is_empty() || worktree_lfs::may_have_contents(repo, &config);
+    let may_have_contents = request.reading.looks_at_contents(traces);
+    let stats = parallel_with(&candidates, &stop, Vec::new, |buffer, (at, entry)| {
         let checked = stat_check(
             &workdir.join(&jobs[*at].path),
             looked_at.get(jobs[*at].path.as_str()).and_then(|(meta, _)| meta.as_ref()),
@@ -1376,19 +1461,38 @@ pub(crate) fn prove_move_with(
         // Marked assume-unchanged or skip-worktree: stat data that differ make it changed, whatever it holds, so the
         // move is refused before it can write over the file, as `git checkout` refuses it (test
         // `generated_assume_unchanged_and_skip_worktree_files_are_judged_like_git_does`)
-        if entry.not_looked_at() && matches!(checked, Stat::Differs) { Stat::Changed } else { checked }
+        let stat = if entry.not_looked_at() && matches!(checked, Stat::Differs) { Stat::Changed } else { checked };
+        // The same size and times say that Git takes it for unchanged, not that its content is anywhere else
+        let in_git = !may_have_contents
+            || !matches!(stat, Stat::Same)
+            || entry.mode == SYMLINK
+            || holds_its_blob(&workdir.join(&jobs[*at].path), entry, buffer);
+        (stat, in_git)
     });
     let mut hashed: Vec<(usize, Entry, Plan)> = Vec::new();
+    // files that Git LFS compares with a pointer; a content that goes has to be in the store
+    let mut hashed_lfs: Vec<(usize, Entry, Plan)> = Vec::new();
     for ((at, entry), stat) in candidates.iter().zip(stats) {
         match stat {
-            Some(Stat::Same) => {}
-            Some(Stat::Changed) | None => found.modified.push(jobs[*at].path.clone()),
-            Some(Stat::Differs | Stat::Racy) => {
+            Some((Stat::Same, in_git)) => {
+                if !in_git && worktree_lfs::is_pointer(repo, entry.id) {
+                    let resolved =
+                        leaving.resolve(&jobs[*at].path, now).map_err(|d| guards::undecided(operation, &d))?;
+                    let plan = converter.plan(&worktree_lfs::without_lfs(resolved, lfs_is_ours).0);
+                    let plan = plan.unwrap_or(Plan::UNTOUCHED);
+                    hashed_lfs.push((*at, entry.clone(), plan));
+                }
+            }
+            Some((Stat::Changed, _)) | None => found.modified.push(jobs[*at].path.clone()),
+            Some((Stat::Differs | Stat::Racy, _)) => {
+                let mut lfs = false;
                 let plan = if entry.mode == SYMLINK {
                     Plan::UNTOUCHED
                 } else {
                     let resolved =
                         leaving.resolve(&jobs[*at].path, now).map_err(|d| guards::undecided(operation, &d))?;
+                    let (resolved, is_lfs) = worktree_lfs::without_lfs(resolved, lfs_is_ours);
+                    lfs = is_lfs;
                     converter.plan(&resolved).map_err(|_| {
                         unsupported_error(
                             operation.to_string(),
@@ -1396,7 +1500,7 @@ pub(crate) fn prove_move_with(
                         )
                     })?
                 };
-                hashed.push((*at, entry.clone(), plan));
+                (if lfs { &mut hashed_lfs } else { &mut hashed }).push((*at, entry.clone(), plan));
             }
         }
     }
@@ -1424,7 +1528,32 @@ pub(crate) fn prove_move_with(
             None => {}
         }
     }
+    let states = parallel_with(
+        &hashed_lfs,
+        &stop,
+        || Repository::open(workdir).ok(),
+        |worker_repo, (at, entry, plan)| match worker_repo.as_ref() {
+            Some(repo) => {
+                worktree_lfs::state(repo, &converter, &workdir.join(&jobs[*at].path), entry.id, *plan, &request.reading)
+            }
+            None => Err("the repository could not be opened".to_string()),
+        },
+    );
+    request.reading.check()?;
+    let mut going: Vec<(usize, crate::lfs::pointer::Pointer)> = Vec::new();
+    for ((at, _, _), state) in hashed_lfs.iter().zip(states) {
+        match state {
+            Some(Ok(State::Blob)) => {}
+            Some(Ok(State::Content(pointer))) => going.push((*at, pointer)),
+            Some(Ok(State::Changed)) | None => found.modified.push(jobs[*at].path.clone()),
+            Some(Err(reason)) => {
+                found.shape.push(format!("{} (its state could not be read: {reason})", jobs[*at].path));
+            }
+        }
+    }
     // a changed file that an earlier attempt of this move wrote is accepted when it holds the target's content
+    let lfs_paths: HashSet<String> = written_lfs.iter().map(|&at| jobs[at].path.clone()).collect();
+    let is_written_lfs = |path: &str| lfs_paths.contains(path);
     let mut still_modified = Vec::new();
     let mut accepted: HashSet<String> = HashSet::new();
     let job_at: HashMap<&str, usize> = jobs.iter().enumerate().map(|(at, job)| (job.path.as_str(), at)).collect();
@@ -1437,6 +1566,8 @@ pub(crate) fn prove_move_with(
                     let plan = job.plan.unwrap_or(Plan::UNTOUCHED);
                     expected_bytes(repo, &converter, plan, id, mode)
                         .is_some_and(|bytes| disk_holds(workdir, &path, &bytes, settings.symlinks, mode))
+                        || (is_written_lfs(&path)
+                            && worktree_lfs::holds(repo, &converter, &workdir.join(&path), id, plan, &request.reading))
                 }
             })
         });
@@ -1458,13 +1589,16 @@ pub(crate) fn prove_move_with(
         let (id, mode) = job.new.expect("a target");
         let plan = job.plan.unwrap_or(Plan::UNTOUCHED);
         let same = expected_bytes(repo, &converter, plan, id, mode)
-            .is_some_and(|bytes| disk_holds(workdir, &job.path, &bytes, settings.symlinks, mode));
+            .is_some_and(|bytes| disk_holds(workdir, &job.path, &bytes, settings.symlinks, mode))
+            || (is_written_lfs(&job.path)
+                && worktree_lfs::holds(repo, &converter, &workdir.join(&job.path), id, plan, &request.reading));
         if same {
             jobs[at].already = true;
         } else {
             found.unknown.push(jobs[at].path.clone());
         }
     }
+    request.reading.check()?;
     if !found.is_empty() {
         return Err(refusal_with_ignore(request, found));
     }
@@ -1542,6 +1676,20 @@ pub(crate) fn prove_move_with(
         ));
     }
 
+    // Git LFS last: its contents are read, and those that only a file that goes has are put into the store
+    if !written_lfs.is_empty() || !going.is_empty() {
+        worktree_lfs::settle(
+            request.git,
+            repo,
+            &converter,
+            operation,
+            &mut jobs,
+            &written_lfs,
+            &going,
+            &request.reading,
+        )?;
+    }
+
     let prints = changes
         .iter()
         .map(|change| {
@@ -1559,6 +1707,7 @@ pub(crate) fn prove_move_with(
         during: request.wording.during,
         root_identity: super::lock_owner::file_identity(workdir),
         first_checkout: false,
+        cancel: request.reading.cancel().clone(),
         index_goes: false,
     }))
 }
@@ -1626,17 +1775,20 @@ impl IndexBlobs for TreeRules<'_> {
     }
 }
 
-/// The proof of a clone's first checkout: `changes` adds every file of HEAD's tree to the working folder of `repo`, which
+/// The proof of a first checkout, a clone's or a new worktree's: `changes` adds every file of HEAD's tree to the working folder of `repo`, which
 /// holds nothing but `.git` and has no index yet (`index` is the locked, empty copy). There is nothing of the user's to
 /// lose, so no path is looked at and nothing is compared; what comes from the server is checked as for any move: every
 /// name, before the first file is written, and every object. What Git converts and this engine does not is no reason to
-/// refuse a clone: the file is written as stored, and the answer names it.
+/// refuse a clone: the file is written as stored, and the answer names it (a caller that refuses it asks before). With `lfs`
+/// a Git LFS file gets its content, and one whose content is not here refuses; without, it is one of those as well.
 pub(crate) fn prove_first_checkout(
     git: &Git,
     repo: &Repository,
     index: &Index,
     changes: &[Change],
+    operation: &str,
     during: &'static str,
+    lfs: Option<&Reading>,
 ) -> Result<FirstCheckout> {
     const NOTHING: &str = "no file was written";
     let workdir = repo
@@ -1702,7 +1854,8 @@ pub(crate) fn prove_first_checkout(
     let mut stored = Vec::new();
     let mut undecided = Vec::new();
     let converter = Converter::from_config(&config);
-    let attributes = FilterCheck::new(git, repo, "clone", ReadOrder::IndexThenFile).map_err(|error| error.to_string());
+    let attributes =
+        FilterCheck::new(git, repo, operation, ReadOrder::IndexThenFile).map_err(|error| error.to_string());
     let rules = TreeRules {
         repo,
         files: changes
@@ -1713,6 +1866,8 @@ pub(crate) fn prove_first_checkout(
     };
     let odb = repo.odb().map_err(|e| super::fatal(&e))?;
     let mut absent: Vec<String> = Vec::new();
+    let lfs_is_ours = lfs.is_some() && crate::lfs::settings::foreign(&config).is_none();
+    let mut written_lfs: Vec<usize> = Vec::new();
     let mut jobs: Vec<Job> = Vec::with_capacity(changes.len());
     for change in changes {
         let Some((id, mode)) = change.new else { continue };
@@ -1722,7 +1877,13 @@ pub(crate) fn prove_first_checkout(
                 (Err(reason), _) | (_, Err(reason)) => Err(reason.clone()),
                 (Ok(converter), Ok(attributes)) => attributes
                     .resolve(&change.path, &rules)
-                    .map(|resolved| converter.plan(&resolved))
+                    .map(|resolved| {
+                        let (resolved, is_lfs) = worktree_lfs::without_lfs(resolved, lfs_is_ours);
+                        if is_lfs {
+                            written_lfs.push(jobs.len());
+                        }
+                        converter.plan(&resolved)
+                    })
                     .map_err(|decline| decline.to_string()),
             };
             match planned {
@@ -1749,6 +1910,7 @@ pub(crate) fn prove_first_checkout(
             plan,
             size,
             already: false,
+            lfs: None,
         });
     }
     if !absent.is_empty() {
@@ -1761,6 +1923,11 @@ pub(crate) fn prove_first_checkout(
             .map_err(|e| super::fatal(&e))
             .and_then(|empty| Converter::from_config(&empty).map_err(|reason| git_error(reason, 128)))?,
     };
+    if let Some(reading) = lfs
+        && !written_lfs.is_empty()
+    {
+        worktree_lfs::settle(git, repo, &converter, operation, &mut jobs, &written_lfs, &[], reading)?;
+    }
     let token = Token(Prepared {
         workdir: workdir.to_path_buf(),
         git_dir: repo.path().to_path_buf(),
@@ -1772,6 +1939,7 @@ pub(crate) fn prove_first_checkout(
         during,
         root_identity,
         first_checkout: true,
+        cancel: lfs.map(|reading| reading.cancel().clone()).unwrap_or_default(),
         index_goes: false,
     });
     Ok(FirstCheckout { token, stored, undecided })
@@ -1925,6 +2093,59 @@ fn refusal(operation: &str, wording: &Wording, workdir: &Path, found: Found) -> 
     }
     text.push_str("Aborting");
     git_error(text, 1)
+}
+
+#[cfg(test)]
+mod small_content_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_file_that_is_small_itself_is_read() {
+        let file = std::env::temp_dir().join(format!("sgd-small-{}", std::process::id()));
+        let mut buffer = Vec::new();
+        std::fs::write(&file, vec![7; SMALL as usize]).unwrap();
+        assert_eq!(small_content(&file, &mut buffer), Some(SMALL as usize));
+        // (without content: it takes no room)
+        for length in [SMALL + 1, (1 << 32) + 1000] {
+            std::fs::File::create(&file).unwrap().set_len(length).unwrap();
+            assert_eq!(small_content(&file, &mut buffer), None, "{length}");
+        }
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// One buffer for all of them, as a thread has it: nothing of the file before counts.
+    #[test]
+    fn a_file_is_its_blob_byte_for_byte_or_but_for_its_line_ends() {
+        let file = std::env::temp_dir().join(format!("sgd-blob-{}", std::process::id()));
+        let mut buffer = Vec::new();
+        let cases: [(&[u8], &[u8], bool); 11] = [
+            (b"one\ntwo\n", b"one\ntwo\n", true),
+            (b"one\r\ntwo\r\n", b"one\ntwo\n", true),
+            (b"one\r\ntwo\n", b"one\ntwo\n", true),
+            (b"one\r\ntwo\r\n", b"one\r\ntwo\r\n", true),
+            (b"one\ntwo\n", b"one\r\ntwo\r\n", false),
+            (b"one\rtwo\r", b"onetwo", false),
+            (b"one\r\r\n", b"one\n", false),
+            (b"one", b"one\n", false),
+            (b"", b"", true),
+            (b"", b"one", false),
+            (b"\r\n", b"\n", true),
+        ];
+        for format in [Format::Sha1, Format::Sha256] {
+            for (at, (there, blob, wanted)) in cases.iter().enumerate() {
+                std::fs::write(&file, there).unwrap();
+                let id = format.hash(git2::ObjectType::Blob, blob).unwrap();
+                let length = small_content(&file, &mut buffer).unwrap();
+                let whole = is_blob(id, &mut buffer, length);
+                assert_eq!(whole, there == blob, "{format:?} {at}");
+                let size = there.len() as u32;
+                let (mtime, ctime) = ((0, 0), (0, 0));
+                let entry = Entry { id, mode: 0o100644, flags: 0, flags_extended: 0, size, mtime, ctime, ino: 0 };
+                assert_eq!(holds_its_blob(&file, &entry, &mut buffer), *wanted, "{format:?} {at}");
+            }
+        }
+        std::fs::remove_file(&file).unwrap();
+    }
 }
 
 #[cfg(test)]

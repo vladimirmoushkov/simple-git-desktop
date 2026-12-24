@@ -2179,6 +2179,13 @@ static int create_new_reflog_file(const char *filepath)
 			GIT_REFLOG_FILE_MODE)) < 0)
 		return -1;
 
+	/* Simple Git Desktop: README.md, patch 41 */
+	if (p_made(fd, filepath) < 0) {
+		git_error_set(GIT_ERROR_OS, "failed to set the mode of '%s'", filepath);
+		p_close(fd);
+		return -1;
+	}
+
 	return p_close(fd);
 }
 

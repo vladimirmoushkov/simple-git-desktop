@@ -537,6 +537,49 @@ fn staged_objects_are_on_the_disk_before_the_index_names_them() {
     }
 }
 
+/// The working file of Git LFS may be the only copy of its content: it is on the disk in the store before the first file
+/// goes, also when Git's settings ask for no flush, or only for one into the drive's memory.
+#[test]
+fn a_large_file_is_on_the_disk_in_the_store_before_the_working_file_goes() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for method in ["fsync", "writeout-only", "batch"] {
+        is_flushed_before_it_goes(method);
+    }
+}
+
+fn is_flushed_before_it_goes(method: &str) {
+    let case = Case::new("flush_large_file", &[("core.fsyncMethod", method), ("core.fsync", "none")]);
+    run(&case.folder, &["branch", "without"]);
+    // (the digest of "hello\n")
+    let oid = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03";
+    std::fs::write(case.folder.join(".gitattributes"), "*.bin filter=lfs -text\n").unwrap();
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 6\n");
+    std::fs::write(case.folder.join("a.bin"), pointer).unwrap();
+    run(&case.folder, &["add", "-A"]);
+    run(&case.folder, &["commit", "-qm", "large"]);
+    std::fs::write(case.folder.join("a.bin"), "hello\n").unwrap();
+    let object = case.folder.join(".git/lfs/objects").join(&oid[..2]).join(&oid[2..4]).join(oid);
+    let at = case.at();
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let (note, stored, file) = (seen.clone(), object.clone(), case.folder.join("a.bin"));
+    record_for_tests(true);
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |name| {
+        if name.starts_with("worktree:") && note.borrow().is_none() {
+            *note.borrow_mut() = Some((record_for_tests(false), stored.exists(), file.exists()));
+        }
+        None
+    })));
+    let switched = case.git.switch(&at, "without", None, &Cancel::new());
+    sgd_core::native_write::set_failpoint(None);
+    record_for_tests(false);
+    switched.unwrap();
+    let (notes, stored, there) = seen.borrow_mut().take().expect("the writer was reached");
+    assert!(notes.windows(2).any(|pair| pair == ["LargeFile", "flushed"]), "{method}: {notes:?}");
+    assert!(stored && there);
+    assert_eq!(std::fs::read(&object).unwrap(), b"hello\n");
+    assert!(!case.folder.join("a.bin").exists());
+}
+
 impl Case {
     /// A changed file, a staged one and an untracked one.
     fn edited(&self) {

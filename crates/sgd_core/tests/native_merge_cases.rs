@@ -839,6 +839,7 @@ fn merge_speed_against_git_merge_tree() {
 /// `release`): an unoptimised one is far slower and says nothing. Loose objects are the case that was slower
 /// (every folder's tree was written again, which costs a file operation each).
 #[test]
+#[cfg_attr(windows, ignore = "making its files takes eight minutes there")]
 fn a_merge_with_loose_objects_timing_is_at_most_one_and_a_half_times_merge_tree() {
     if cfg!(debug_assertions) {
         eprintln!("not measured: this build is not optimised");

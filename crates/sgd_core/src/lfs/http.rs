@@ -1,0 +1,499 @@
+//! Talks to the server of the large files: which server gets which header, redirects, and signing in. The connection itself
+//! is behind [`Http`], so that a test can give its own and none reaches a real network.
+//!
+//! Every address is a stranger's: the server names where each object is, and a redirect where to go on. So a secret belongs
+//! to one origin (scheme, host and port) and goes to no other; once a request has left its origin it carries none again. An
+//! error names the host and the status, never an address, a header or what the connection said: they may hold a token.
+
+use super::batch::{self, Action, MEDIA_TYPE};
+use super::endpoint::Endpoint;
+use crate::Git;
+use crate::network_auth::{StoredCredential, origin_of};
+use crate::network_error::{NeedsSignIn, SignInReason, refused};
+use crate::network_policy::{check_protocol_allowed, check_remote, percent_decode, proxy};
+use crate::process::git_error;
+use crate::transport::Url;
+use anyhow::Result;
+use base64::Engine as _;
+use git2::Config;
+use std::collections::HashMap;
+use std::io::Read;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+const MOST_REDIRECTS: usize = 3;
+/// As many sign-ins are offered to a server in one operation, as by our transport.
+const MOST_SIGN_INS: usize = 2;
+const AUTHORIZATION: &str = "authorization";
+
+pub(crate) type Headers = Vec<(String, String)>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Method {
+    Get,
+    Post,
+}
+
+pub(crate) struct Request<'a> {
+    pub method: Method,
+    pub url: &'a str,
+    pub headers: Headers,
+    pub body: &'a [u8],
+}
+
+pub(crate) struct Response {
+    /// Set by [`Client::follow`]: the answer is from another origin than the one that was asked.
+    pub is_from_elsewhere: bool,
+    pub status: u16,
+    pub headers: Headers,
+    pub body: Box<dyn Read + Send>,
+}
+
+impl Response {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(known, _)| known.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
+    }
+
+    /// The body, as far as `limit`. None: it is longer, or the connection ended in it.
+    fn short(self, limit: u64) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.body.take(limit + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() as u64 <= limit).then_some(bytes)
+    }
+}
+
+/// Why there is no answer. The words of the connection are not among it.
+#[derive(Debug)]
+pub(crate) enum Trouble {
+    Cancelled,
+    /// The connection could not be made, or ended: another try may help.
+    Lost,
+    /// Nothing came for as long as the engine waits.
+    Silent,
+    /// Said to the person as it is; nothing is tried again.
+    Final(anyhow::Error),
+}
+
+/// How a server is reached.
+#[derive(Clone)]
+pub(crate) struct Route {
+    pub origin: String,
+    pub proxy: proxy::ProxyChoice,
+}
+
+/// One request and its answer, whatever its status. An implementation follows no redirect, looks for no proxy and no
+/// sign-in of its own, keeps no cookies, and adds no header but those that HTTP needs.
+pub(crate) trait Http: Sync {
+    fn send(&self, route: &Route, request: &Request<'_>) -> std::result::Result<Response, Trouble>;
+}
+
+/// Opens the configuration: once for each server, by the thread that comes to it first (an open one stays with its thread).
+pub(crate) type Settings<'a> = &'a (dyn Fn() -> Result<Config> + Sync);
+
+pub(crate) struct Client<'a> {
+    git: &'a Git,
+    config: Settings<'a>,
+    remote: &'a str,
+    endpoint: &'a Endpoint,
+    http: &'a dyn Http,
+    routes: Mutex<HashMap<String, Arc<Route>>>,
+    /// `http.extraHeader` for the address of the large files.
+    extra: Headers,
+    /// The sign-ins that the server of the large files was sent in this operation, and the one that it accepted.
+    tried: Mutex<Vec<StoredCredential>>,
+    accepted: Mutex<Option<StoredCredential>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl<'a> Client<'a> {
+    /// Refuses, before anything is sent, what the settings do not allow for the address of the large files.
+    pub(crate) fn new(
+        git: &'a Git,
+        config: Settings<'a>,
+        remote: &'a str,
+        endpoint: &'a Endpoint,
+        http: &'a dyn Http,
+    ) -> Result<Client<'a>> {
+        let settings = check_remote(git, &config()?, &endpoint.url)?;
+        let extra = settings.extra_headers.iter().filter_map(|line| line.split_once(':'));
+        let extra = extra.map(|(name, value)| (name.to_string(), value.trim().to_string())).collect();
+        let client = Client {
+            git,
+            config,
+            remote,
+            endpoint,
+            http,
+            routes: Mutex::default(),
+            extra,
+            tried: Mutex::default(),
+            accepted: Mutex::default(),
+        };
+        client.route(&endpoint.url)?;
+        Ok(client)
+    }
+
+    /// The server of the large files, for a message.
+    pub(crate) fn host(&self) -> String {
+        host_of(&self.endpoint.url)
+    }
+
+    /// The way to the server of `url`, looked up once for each origin.
+    fn route(&self, url: &str) -> Result<Arc<Route>> {
+        // (before the origin is read out of it, and also when that one is known already)
+        crate::one_server::check(url)?;
+        let host = host_of(url);
+        let origin = origin_of(url).ok_or_else(|| {
+            git_error("fatal: The server of the large files gave an address that can't be used.".to_string(), 128)
+        })?;
+        if origin.starts_with("http://") && self.endpoint.origin.starts_with("https://") {
+            return Err(refused(
+                "Git LFS",
+                format!(
+                    "The server of the large files leads to {host} without encryption. Simple Git Desktop does not follow \
+                     that. No large file was asked for there."
+                ),
+            ));
+        }
+        if let Some(known) = lock(&self.routes).get(&origin) {
+            return Ok(known.clone());
+        }
+        let config = (self.config)()?;
+        // (what these refuse names settings and hosts; they get the address without what is behind the path)
+        let plain = url.split(['?', '#']).next().unwrap_or(url);
+        check_protocol_allowed(self.git, &config, plain)?;
+        check_remote(self.git, &config, plain)?;
+        let proxy = proxy::proxy_for(self.git, &config, plain, self.remote)?;
+        let route = Arc::new(Route { origin: origin.clone(), proxy });
+        lock(&self.routes).insert(origin, route.clone());
+        Ok(route)
+    }
+
+    /// Sends a request that begins at `url`. `secret` goes with it only as long as it stays at the origin of `url`.
+    fn follow(
+        &self,
+        method: Method,
+        url: &str,
+        plain: &Headers,
+        secret: &Headers,
+        body: &[u8],
+    ) -> std::result::Result<Response, Trouble> {
+        let mut url = url.to_string();
+        let mut route = self.route(&url).map_err(Trouble::Final)?;
+        let mut is_home = true;
+        for _ in 0..=MOST_REDIRECTS {
+            let mut headers = plain.clone();
+            if is_home {
+                headers.extend(secret.iter().cloned());
+            }
+            let mut response = self.http.send(&route, &Request { method, url: &url, headers, body })?;
+            let moved =
+                matches!(response.status, 301 | 302 | 307 | 308) || response.status == 303 && method == Method::Get;
+            if !moved {
+                response.is_from_elsewhere = !is_home;
+                return Ok(response);
+            }
+            let next = response.header("location").and_then(|to| resolved(&url, to));
+            let Some(next) = next.filter(|_| !matches!(route.proxy, proxy::ProxyChoice::DirectWithoutRedirect(_)))
+            else {
+                return Err(Trouble::Final(self.said(&url, "leads to an address that can't be used")));
+            };
+            let way = self.route(&next).map_err(Trouble::Final)?;
+            // (it does not come back either: what a stranger sends home with a request is his)
+            is_home &= way.origin == route.origin;
+            (url, route) = (next, way);
+        }
+        Err(Trouble::Final(self.said(&url, "leads from one address to the next without an end")))
+    }
+
+    fn said(&self, url: &str, what: &str) -> anyhow::Error {
+        git_error(format!("fatal: Git LFS: {} {what}.", host_of(url)), 128)
+    }
+
+    /// Asks for the addresses of objects. The answer is one with status 200; anything else is an error in our words, and
+    /// [`NeedsSignIn`] when the person has to sign in.
+    pub(crate) fn batch(&self, body: &str) -> std::result::Result<Vec<u8>, NoBatch> {
+        let url = format!("{}/objects/batch", self.endpoint.url);
+        let plain = vec![
+            ("Accept".to_string(), MEDIA_TYPE.to_string()),
+            ("Content-Type".to_string(), format!("{MEDIA_TYPE}; charset=utf-8")),
+        ];
+        // (one question at a time, held by this lock: a second one would offer the same sign-ins beside the first)
+        let mut tried = lock(&self.tried);
+        let mut current = lock(&self.accepted).clone();
+        loop {
+            let secret = self.secret(current.as_ref());
+            if let Some(credential) = &current {
+                self.git.network().note_sent(&self.endpoint.url, credential);
+            }
+            let response = self.follow(Method::Post, &url, &plain, &secret, body.as_bytes())?;
+            let response_is_foreign = response.is_from_elsewhere;
+            match response.status {
+                // (it was sent no sign-in, so it says nothing about one, and it gets none)
+                401 if response_is_foreign => {
+                    return Err(Failed::for_good(
+                        self.said(&url, "leads to another server that asks for a sign-in; none was sent there"),
+                    )
+                    .into());
+                }
+                200 => {
+                    let is_lfs = response.header("content-type").is_some_and(is_lfs_type);
+                    let text = response.short(batch::LONGEST_ANSWER).filter(|_| is_lfs);
+                    let Some(text) = text else {
+                        return Err(
+                            Failed::for_good(self.said(&url, "answered with something that is not Git LFS")).into()
+                        );
+                    };
+                    if current.is_some() && !response_is_foreign {
+                        self.git.network().confirm_sent(&self.endpoint.url);
+                        *lock(&self.accepted) = current;
+                    }
+                    return Ok(text);
+                }
+                401 => current = Some(self.next(&mut tried, current, &response)?),
+                status => {
+                    let wait = response.header("retry-after").and_then(|value| value.trim().parse().ok());
+                    let message = response.short(64 * 1024).map(|text| batch::message_of(&text)).unwrap_or_default();
+                    return Err(Failed {
+                        status,
+                        wait,
+                        error: self.refusal(status, &self.without_secrets(message, &tried)),
+                    }
+                    .into());
+                }
+            }
+        }
+    }
+
+    /// The sign-in to offer after the server refused `last` (None: it asked for one).
+    fn next(
+        &self,
+        tried: &mut Vec<StoredCredential>,
+        last: Option<StoredCredential>,
+        response: &Response,
+    ) -> std::result::Result<StoredCredential, Failed> {
+        let host = host_of(&self.endpoint.url);
+        if self.has_own_authorization() {
+            return Err(Failed::for_good(refused(
+                "http.extraHeader",
+                format!(
+                    "{host}, which has the large files, did not accept the Authorization header that http.extraHeader sets for \
+                     it. No other sign-in was sent. Correct the header, or remove it to sign in another way."
+                ),
+            )));
+        }
+        let network = self.git.network();
+        let user = self.endpoint.user_info.as_deref().map(|info| info.split(':').next().unwrap_or_default());
+        let user = user.filter(|user| !user.is_empty()).map(|user| String::from_utf8(percent_decode(user)));
+        let Ok(user) = user.transpose() else {
+            return Err(Failed::for_good(refused(
+                "Git LFS",
+                format!("The user name in the address of the large files on {host} is not text. No sign-in was sent."),
+            )));
+        };
+        if let Some(last) = &last {
+            network.mark_rejected(&self.endpoint.url, last);
+            *lock(&self.accepted) = None;
+        }
+        let asks = |scheme: &str| {
+            let asked = response.headers.iter().filter(|(name, _)| {
+                name.eq_ignore_ascii_case("www-authenticate") || name.eq_ignore_ascii_case("lfs-authenticate")
+            });
+            let mut words = asked.filter_map(|(_, value)| value.split_whitespace().next());
+            words.any(|word| word.trim_end_matches(',').eq_ignore_ascii_case(scheme))
+        };
+        if (asks("NTLM") || asks("Negotiate")) && !asks("Basic") {
+            return Err(Failed::for_good(refused(
+                "Git LFS",
+                format!(
+                    "{host}, which has the large files, accepts a Windows account only. Simple Git Desktop can't get large \
+                     files that way yet. Nothing was changed."
+                ),
+            )));
+        }
+        if tried.len() < MOST_SIGN_INS {
+            // (the reason is for the log only, as in our transport)
+            let found = network.candidates(&self.endpoint.url, user.as_deref()).unwrap_or_else(|reason| {
+                log::debug!("saved sign-ins could not be read: {reason}");
+                Vec::new()
+            });
+            if let Some(next) = found.into_iter().find(|candidate| !tried.contains(candidate)) {
+                tried.push(next.clone());
+                return Ok(next);
+            }
+        }
+        let refused_one = last.or_else(|| tried.last().cloned());
+        let reason = if refused_one.is_some() { SignInReason::Rejected } else { SignInReason::NothingStored };
+        Err(Failed::for_good(anyhow::Error::new(NeedsSignIn {
+            url: self.endpoint.url.clone(),
+            host,
+            username_locked: user.is_some(),
+            username: user.or_else(|| refused_one.as_ref().map(|sent| sent.username.clone())),
+            reason,
+            saved_refused: refused_one.is_some_and(|sent| network.is_saved(&self.endpoint.url, &sent)),
+            password_allowed: true,
+        })))
+    }
+
+    fn has_own_authorization(&self) -> bool {
+        self.extra.iter().any(|(name, _)| name.eq_ignore_ascii_case(AUTHORIZATION))
+    }
+
+    /// What only the server of the large files gets. The person's own `Authorization` is sent alone, as curl does.
+    fn secret(&self, credential: Option<&StoredCredential>) -> Headers {
+        let mut secret = self.extra.clone();
+        if let Some(credential) = credential.filter(|_| !self.has_own_authorization()) {
+            secret.push(("Authorization".to_string(), format!("Basic {}", encoded(credential))));
+        }
+        secret
+    }
+
+    /// Asks for one object from its byte `from` on. The answer is given as it is, also a refusal.
+    pub(crate) fn object(&self, action: &Action, from: u64, size: u64) -> std::result::Result<Response, Trouble> {
+        let mut plain = vec![("Accept-Encoding".to_string(), "identity".to_string())];
+        if from > 0 {
+            plain.push(("Range".to_string(), format!("bytes={from}-{}", size.saturating_sub(1))));
+        }
+        let mut secret = Headers::new();
+        // At the server of the large files itself the sign-in counts that it accepted, unless the answer brings another
+        let is_theirs = origin_of(&action.href).as_deref() == Some(self.endpoint.origin.as_str());
+        let has_one = action.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(AUTHORIZATION));
+        if is_theirs {
+            let accepted = lock(&self.accepted).clone();
+            let mut own = self.secret(accepted.as_ref());
+            if has_one || action.authenticated {
+                own.retain(|(name, _)| !name.eq_ignore_ascii_case(AUTHORIZATION));
+            }
+            own.retain(|(name, _)| !action.headers.iter().any(|(given, _)| given.eq_ignore_ascii_case(name)));
+            secret = own;
+        }
+        secret.extend(action.headers.iter().cloned());
+        self.follow(Method::Get, &action.href, &plain, &secret, &[])
+    }
+
+    fn refusal(&self, status: u16, message: &str) -> anyhow::Error {
+        let host = host_of(&self.endpoint.url);
+        let what = match status {
+            403 => format!("{host} does not let you read the large files of this repository"),
+            404 => format!("{host} has no large files for this repository, or does not show them to you"),
+            413 => format!("{host} takes no question about so many large files"),
+            429 => format!("{host} takes no more questions for now"),
+            507 | 509 => {
+                format!("{host} gives no more large files: a limit of the storage or of the traffic is reached")
+            }
+            501 => format!("{host} does not offer large files in a way that Simple Git Desktop knows"),
+            _ => format!("{host} could not answer the question for the large files (HTTP {status})"),
+        };
+        let said = if message.is_empty() { String::new() } else { format!("\nThe server says: {message}") };
+        git_error(format!("fatal: Git LFS: {what}.{said}"), 128)
+    }
+
+    /// Why the server does not give one object: our words by its `code`, and its own behind them.
+    pub(crate) fn reason(&self, code: i64, message: String) -> String {
+        let ours = match code {
+            404 => "the server has not got it".to_string(),
+            403 => "the server does not let you read it".to_string(),
+            410 => "the server has removed it".to_string(),
+            422 => "the server does not accept its name or its size".to_string(),
+            code => format!("the server does not give it (error {code})"),
+        };
+        let message = self.without_secrets(message, &lock(&self.tried));
+        if message.is_empty() { ours } else { format!("{ours}; it says: {message}") }
+    }
+
+    /// A server may repeat what it was sent.
+    fn without_secrets(&self, message: String, tried: &[StoredCredential]) -> String {
+        let sent = tried.iter().flat_map(|credential| [credential.secret.clone(), encoded(credential)]);
+        let extra = self.extra.iter().flat_map(|(_, value)| value.split_whitespace().map(str::to_string));
+        let has = |secret: &String| secret.len() > 3 && message.contains(secret.as_str());
+        if sent.chain(extra).any(|secret| has(&secret)) { String::new() } else { batch::shortened(message) }
+    }
+}
+
+/// As `Basic` has it.
+fn encoded(credential: &StoredCredential) -> String {
+    let pair = format!("{}:{}", credential.username, credential.secret);
+    base64::engine::general_purpose::STANDARD.encode(pair)
+}
+
+/// A batch without a usable answer.
+pub(crate) enum NoBatch {
+    Failed(Failed),
+    Trouble(Trouble),
+}
+
+impl From<Failed> for NoBatch {
+    fn from(failed: Failed) -> NoBatch {
+        NoBatch::Failed(failed)
+    }
+}
+
+impl From<Trouble> for NoBatch {
+    fn from(trouble: Trouble) -> NoBatch {
+        NoBatch::Trouble(trouble)
+    }
+}
+
+pub(crate) struct Failed {
+    /// 0: there was none.
+    pub status: u16,
+    /// The seconds the server asks to wait.
+    pub wait: Option<u64>,
+    pub error: anyhow::Error,
+}
+
+impl Failed {
+    fn for_good(error: anyhow::Error) -> Failed {
+        Failed { status: 0, wait: None, error }
+    }
+}
+
+/// `host` or `host:port`, for a message.
+pub(crate) fn host_of(url: &str) -> String {
+    let Some(url) = Url::parse(url) else { return "The server".to_string() };
+    url.port.map_or(url.host.clone(), |port| format!("{}:{port}", url.host))
+}
+
+fn is_lfs_type(value: &str) -> bool {
+    let kind = value.split(';').next().unwrap_or_default().trim();
+    kind.eq_ignore_ascii_case(MEDIA_TYPE) || kind.eq_ignore_ascii_case("application/json")
+}
+
+/// Where `location` leads from `url`. None: to nothing we go to.
+fn resolved(url: &str, location: &str) -> Option<String> {
+    // (looked at as a whole: what is behind a # may be what another reader takes for the server)
+    let whole = if location.starts_with("//") { format!("https:{location}") } else { location.to_string() };
+    if !crate::one_server::names_one_server(&whole) {
+        return None;
+    }
+    let location = location.split('#').next().unwrap_or_default();
+    if location.is_empty() || location.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\') {
+        return None;
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let is_absolute = || {
+        let end = location.find(['/', '?']).unwrap_or(location.len());
+        location[..end].contains(':')
+    };
+    let next = if let Some(other) = location.strip_prefix("//") {
+        format!("{scheme}://{other}")
+    } else if location.starts_with('/') {
+        format!("{scheme}://{host}{location}")
+    } else if is_absolute() {
+        location.to_string()
+    } else {
+        let path = rest[authority.len()..].split(['?', '#']).next().unwrap_or_default();
+        let folder = path.rfind('/').map_or("/", |at| &path[..=at]);
+        if location.starts_with('?') {
+            format!("{scheme}://{host}{path}{location}")
+        } else {
+            format!("{scheme}://{host}{folder}{location}")
+        }
+    };
+    // (a sign-in in the address a stranger gives is not sent)
+    Url::parse(&next).filter(|url| matches!(url.scheme.as_str(), "http" | "https") && url.user_info.is_empty())?;
+    Some(next)
+}

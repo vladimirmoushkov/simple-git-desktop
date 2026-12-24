@@ -20,8 +20,18 @@ pub(crate) fn create_exclusive(path: &Path) -> io::Result<File> {
 }
 
 /// [`create_exclusive`] with the caller's own way of asking for the new file (a mode, a share mode); `create` must ask
-/// for exclusive creation.
+/// for exclusive creation. In a repository that is shared the file has its mode before anything is written to it.
 pub(crate) fn create_exclusive_with(path: &Path, create: impl Fn(&Path) -> io::Result<File>) -> io::Result<File> {
+    let file = create_new_with(path, create)?;
+    if let Err(error) = super::sharing::file(&file, path) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(file)
+}
+
+fn create_new_with(path: &Path, create: impl Fn(&Path) -> io::Result<File>) -> io::Result<File> {
     let error = match create(path) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => error,
         other => return other,

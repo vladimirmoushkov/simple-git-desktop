@@ -230,7 +230,7 @@ pub const NOT_YET_WITH_CONDITION: &str =
 
 impl WriteKind {
     /// In the words of the refusal: "can't ... yet".
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             WriteKind::Stage => "stage files",
             WriteKind::Unstage => "unstage files",

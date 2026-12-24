@@ -1143,22 +1143,22 @@ static int filesystem_iterator_is_submodule(
 	return 0;
 }
 
-static void filesystem_iterator_frame_push_ignores(
+static int filesystem_iterator_frame_push_ignores(
 	filesystem_iterator *iter,
 	filesystem_iterator_entry *frame_entry,
 	filesystem_iterator_frame *new_frame)
 {
 	filesystem_iterator_frame *previous_frame;
 	const char *path = frame_entry ? frame_entry->path : "";
+	int error;
 
 	if (!iterator__honor_ignores(&iter->base))
-		return;
+		return 0;
 
-	if (git_ignore__lookup(&new_frame->is_ignored,
-			&iter->ignores, path, GIT_DIR_FLAG_TRUE) < 0) {
-		git_error_clear();
-		new_frame->is_ignored = GIT_IGNORE_NOTFOUND;
-	}
+	/* a rule that cannot be asked is never "not ignored": the walk ends */
+	if ((error = git_ignore__lookup(&new_frame->is_ignored,
+			&iter->ignores, path, GIT_DIR_FLAG_TRUE)) < 0)
+		return error;
 
 	/* if this is not the top level directory... */
 	if (frame_entry) {
@@ -1173,8 +1173,15 @@ static void filesystem_iterator_frame_push_ignores(
 		if (new_frame->is_ignored <= GIT_IGNORE_NOTFOUND)
 			new_frame->is_ignored = previous_frame->is_ignored;
 
-		git_ignore__push_dir(&iter->ignores, relative_path);
+		/* (a folder without a file of rules is no error) */
+		if ((error = git_ignore__push_dir(&iter->ignores, relative_path)) < 0) {
+			if (error != GIT_ENOTFOUND)
+				return error;
+			git_error_clear();
+		}
 	}
+
+	return 0;
 }
 
 static void filesystem_iterator_frame_pop_ignores(
@@ -1399,7 +1406,11 @@ static int filesystem_iterator_frame_push(
 		goto done;
 
 	/* check if this directory is ignored */
-	filesystem_iterator_frame_push_ignores(iter, frame_entry, new_frame);
+	if ((error = filesystem_iterator_frame_push_ignores(iter, frame_entry, new_frame)) < 0) {
+		git_pool_clear(&new_frame->entry_pool);
+		git_vector_dispose(&new_frame->entries);
+		goto done;
+	}
 
 	while ((error = git_fs_path_diriter_next(&diriter)) == 0) {
 		iterator_pathlist_search_t pathlist_match = ITERATOR_PATHLIST_FULL;
@@ -1728,15 +1739,16 @@ GIT_INLINE(git_dir_flag) entry_dir_flag(git_index_entry *entry)
 #endif
 }
 
-static void filesystem_iterator_update_ignored(filesystem_iterator *iter)
+static int filesystem_iterator_update_ignored(filesystem_iterator *iter)
 {
 	filesystem_iterator_frame *frame;
 	git_dir_flag dir_flag = entry_dir_flag(&iter->entry);
+	int error;
 
-	if (git_ignore__lookup(&iter->current_is_ignored,
-			&iter->ignores, iter->entry.path, dir_flag) < 0) {
-		git_error_clear();
-		iter->current_is_ignored = GIT_IGNORE_NOTFOUND;
+	if ((error = git_ignore__lookup(&iter->current_is_ignored,
+			&iter->ignores, iter->entry.path, dir_flag)) < 0) {
+		iter->current_is_ignored = GIT_IGNORE_UNCHECKED;
+		return error;
 	}
 
 	/* use ignore from containing frame stack */
@@ -1744,18 +1756,23 @@ static void filesystem_iterator_update_ignored(filesystem_iterator *iter)
 		frame = filesystem_iterator_current_frame(iter);
 		iter->current_is_ignored = frame->is_ignored;
 	}
+
+	return 0;
 }
 
-GIT_INLINE(bool) filesystem_iterator_current_is_ignored(
+GIT_INLINE(int) filesystem_iterator_current_is_ignored(
 	filesystem_iterator *iter)
 {
-	if (iter->current_is_ignored == GIT_IGNORE_UNCHECKED)
-		filesystem_iterator_update_ignored(iter);
+	int error;
+
+	if (iter->current_is_ignored == GIT_IGNORE_UNCHECKED &&
+	    (error = filesystem_iterator_update_ignored(iter)) < 0)
+		return error;
 
 	return (iter->current_is_ignored == GIT_IGNORE_TRUE);
 }
 
-bool git_iterator_current_is_ignored(git_iterator *i)
+int git_iterator_current_is_ignored(git_iterator *i)
 {
 	filesystem_iterator *iter = NULL;
 
@@ -1806,7 +1823,9 @@ static int filesystem_iterator_advance_over(
 		return error;
 
 	if (!S_ISDIR(entry->mode)) {
-		if (filesystem_iterator_current_is_ignored(iter))
+		if ((error = filesystem_iterator_current_is_ignored(iter)) < 0)
+			return error;
+		if (error)
 			*status = GIT_ITERATOR_STATUS_IGNORED;
 
 		return filesystem_iterator_advance(out, i);
@@ -1832,7 +1851,14 @@ static int filesystem_iterator_advance_over(
 		GIT_ITERATOR_STATUS_FILTERED : GIT_ITERATOR_STATUS_EMPTY;
 
 	while (entry && !iter->base.prefixcomp(entry->path, base)) {
-		if (filesystem_iterator_current_is_ignored(iter)) {
+		int ignored = filesystem_iterator_current_is_ignored(iter);
+
+		if (ignored < 0) {
+			error = ignored;
+			break;
+		}
+
+		if (ignored) {
 			/* if we found an explicitly ignored item, then update from
 			 * EMPTY to IGNORED
 			 */

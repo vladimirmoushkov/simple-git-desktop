@@ -227,12 +227,6 @@ fn a_hook_of_ones_own_that_calls_git_lfs_is_run_and_its_exit_code_decides() {
         ("4", runner, beside("pre-push.d/10-lfs"), call),
         ("5", "#!/bin/sh\nsh scripts/push.sh \"$@\"\n", checkout("scripts/push.sh"), call),
         (
-            "6",
-            "#!/bin/sh\nlefthook run pre-push \"$@\"\n",
-            checkout("lefthook.yml"),
-            "pre-push:\n  commands:\n    lfs:\n      run: git lfs pre-push {1} {2}\n",
-        ),
-        (
             "7",
             "#!/bin/sh\npre-commit run\n",
             checkout(".pre-commit-config.yaml"),
@@ -245,6 +239,21 @@ fn a_hook_of_ones_own_that_calls_git_lfs_is_run_and_its_exit_code_decides() {
         install(&below, content);
         case.assert_pushed(&git);
         std::fs::remove_file(&below).unwrap();
+    }
+    // lefthook runs git-lfs by itself, but may keep its errors to itself: only a command in its file counts
+    install(&hook, "#!/bin/sh\nlefthook run pre-push \"$@\"\n");
+    case.commit("lefthook.bin", &pointer("6"));
+    case.assert_refused(&git, "lefthook.bin");
+    install(&checkout("lefthook.yml"), "skip_lfs: false\n");
+    case.assert_refused(&git, "lefthook.bin");
+    let said = format!("{:#}", case.push(&git).unwrap_err());
+    assert!(said.contains("leaves LFS files to lefthook") && said.contains("git lfs push origin main"), "{said}");
+    std::fs::remove_file(checkout("lefthook.yml")).unwrap();
+    for (at, name) in ["c", "d"].into_iter().zip(["lefthook.yml", ".config/lefthook-local.jsonc"]) {
+        case.commit(&format!("command{at}.bin"), &pointer(at));
+        install(&checkout(name), "pre-push:\n  jobs:\n    - run: git lfs pre-push {1} {2}\n");
+        case.assert_pushed(&git);
+        std::fs::remove_file(checkout(name)).unwrap();
     }
     // husky: `core.hooksPath` names the folder of its own files, which start the one above
     run(&case.seed, &["config", "core.hooksPath", ".husky/_"]);

@@ -281,6 +281,187 @@ fn files_that_are_expected_outside_are_not_looked_at() {
     assert_nothing_lost(&rig, "expected files");
 }
 
+/// Puts the skip-worktree bit on every stage of `path` in an index of version 3, which no command of Git does for an
+/// unmerged entry.
+fn leave_out_unmerged(d: &Path, path: &str) {
+    let file = git_dir(d).join("index");
+    let old = std::fs::read(&file).unwrap();
+    assert_eq!(&old[..8], b"DIRC\0\0\0\x03", "the other entries outside have the bit");
+    let count = u32::from_be_bytes(old[8..12].try_into().unwrap());
+    let mut new = old[..12].to_vec();
+    let (mut at, mut changed) = (12, 0);
+    for _ in 0..count {
+        // the length of an entry: what comes before the name, the name, and one to eight zeros
+        let fixed = if old[at + 60] & 0x40 == 0 { 62 } else { 64 };
+        let name = old[at + fixed..].split(|byte| *byte == 0).next().unwrap();
+        let padded = |length: usize| (length + 8) / 8 * 8;
+        let entry = &old[at..at + padded(fixed + name.len())];
+        if name == path.as_bytes() {
+            assert_eq!(fixed, 62);
+            let start = new.len();
+            new.extend_from_slice(&entry[..60]);
+            new.extend_from_slice(&[entry[60] | 0x40, entry[61], 0x40, 0]);
+            new.extend_from_slice(name);
+            new.resize(start + padded(64 + name.len()), 0);
+            changed += 1;
+        } else {
+            new.extend_from_slice(entry);
+        }
+        at += entry.len();
+    }
+    assert_eq!(changed, 3, "three stages");
+    new.extend_from_slice(&old[at..old.len() - 20]);
+    new.extend_from_slice(&crate::rawindex::sha1(&new));
+    std::fs::write(&file, new).unwrap();
+}
+
+/// Puts something where a file outside the checkout would be.
+type Put<'a> = &'a dyn Fn(&Path);
+
+/// What takes the bit off an entry outside, case by case as in artifacts/nogit/design/sparse-present-behaviour.md: another
+/// file is staged, and the entries in the two index files are the same.
+#[test]
+fn what_is_there_under_the_name_of_an_entry_outside_takes_its_bit_off() {
+    fn folder(d: &Path, name: &str) {
+        std::fs::create_dir_all(d.join(name)).unwrap();
+    }
+    let mut cases: Vec<(&str, usize, Put)> = vec![
+        ("nothing", 0, &|_| {}),
+        ("the file as committed", 1, &|d| write(d, "out/c.txt", "c\n")),
+        ("the file, edited", 1, &|d| write(d, "out/c.txt", "mine\n")),
+        ("two files in two folders", 2, &|d| ["out/d.txt", "out/deep/e.txt"].iter().for_each(|f| write(d, f, "x\n"))),
+        ("an empty folder in the file's place", 1, &|d| folder(d, "out/c.txt")),
+        ("a folder with a file in the file's place", 1, &|d| write(d, "out/c.txt/own.txt", "own\n")),
+        ("a file in the place of the folder", 0, &|d| write(d, "out", "own\n")),
+        ("a file in the place of the inner folder", 0, &|d| write(d, "out/deep", "own\n")),
+        ("the empty folder", 0, &|d| folder(d, "out/deep")),
+        ("a file of another name", 0, &|d| write(d, "out/c.txt.orig", "own\n")),
+        ("a name that begins like the folder", 0, &|d| write(d, "out.txt", "own\n")),
+        ("a file inside the patterns with the bit", 1, &|d| {
+            git_ok(d, &["update-index", "--skip-worktree", "in/deep/b.txt"]);
+        }),
+        ("core.sparseCheckout off", 0, &|d| {
+            git_ok(d, &["config", "core.sparseCheckout", "false"]);
+            write(d, "out/c.txt", "mine\n");
+        }),
+        ("the folder of a submodule", 1, &|d| {
+            let entry = format!("160000,{},out/sub", git_ok(d, &["rev-parse", "HEAD"]).trim());
+            git_ok(d, &["update-index", "--add", "--cacheinfo", &entry]);
+            git_ok(d, &["update-index", "--skip-worktree", "out/sub"]);
+            folder(d, "out/sub");
+        }),
+        ("a submodule without its folder", 0, &|d| {
+            let entry = format!("160000,{},out/sub", git_ok(d, &["rev-parse", "HEAD"]).trim());
+            git_ok(d, &["update-index", "--add", "--cacheinfo", &entry]);
+            git_ok(d, &["update-index", "--skip-worktree", "out/sub"]);
+        }),
+    ];
+    #[cfg(unix)]
+    cases.extend::<[(&str, usize, Put); 4]>([
+        ("a link to a file", 1, &|d| {
+            folder(d, "out");
+            std::os::unix::fs::symlink("../top.txt", d.join("out/c.txt")).unwrap();
+        }),
+        ("a link that leads nowhere", 1, &|d| {
+            folder(d, "out");
+            std::os::unix::fs::symlink("nowhere", d.join("out/c.txt")).unwrap();
+        }),
+        ("a folder link that leads nowhere", 0, &|d| std::os::unix::fs::symlink("nowhere", d.join("out")).unwrap()),
+        ("a folder that can be searched and not read", 1, &|d| {
+            use std::os::unix::fs::PermissionsExt;
+            write(d, "out/c.txt", "mine\n");
+            std::fs::set_permissions(d.join("out"), std::fs::Permissions::from_mode(0o311)).unwrap();
+        }),
+    ]);
+    for (number, (what, cleared, put)) in cases.iter().enumerate() {
+        let rig = cone_rig(&format!("sp_there_{number}"));
+        let bits = |d: &Path| {
+            let index = RawIndex::read(&git_dir(d).join("index")).unwrap();
+            index.entries.iter().filter(|entry| entry.skip_worktree).count()
+        };
+        rig.both(|d| {
+            put(d);
+            write(d, "in/a.txt", "changed\n");
+        });
+        let before = bits(&rig.pair.git);
+        let (git, native) = rig.run_stage(&paths(&["in/a.txt"]));
+        assert_eq!(git, native, "{what}");
+        assert_same_entries(&rig, what);
+        assert_eq!(before - bits(&rig.pair.git), *cleared, "{what}: the entries that lost their bit");
+        #[cfg(unix)]
+        rig.both(|d| {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(d.join("out"), std::fs::Permissions::from_mode(0o755));
+        });
+    }
+}
+
+/// Another spelling of the name: with `core.ignoreCase` too it is what the disk says.
+#[test]
+fn another_spelling_of_a_file_outside_counts_as_the_disk_says() {
+    for (number, name) in ["out/C.TXT", "OUT/c.txt"].iter().enumerate() {
+        for fold in ["true", "false"] {
+            let rig = cone_rig(&format!("sp_spelling_{number}_{fold}"));
+            rig.config("core.ignoreCase", fold);
+            rig.both(|d| {
+                write(d, name, "mine\n");
+                write(d, "in/a.txt", "changed\n");
+            });
+            let (git, native) = rig.run_stage(&paths(&["in/a.txt"]));
+            assert_eq!(git, native, "{name} {fold}");
+            assert_same_entries(&rig, name);
+        }
+    }
+}
+
+/// An unmerged entry with the bit: all its stages keep it without a file, and lose it with one.
+#[test]
+fn an_unmerged_entry_outside_loses_its_bit_on_every_stage() {
+    for is_there in [false, true] {
+        let rig = cone_rig(&format!("sp_unmerged_{is_there}"));
+        rig.both(|d| {
+            let id = git_ok(d, &["rev-parse", "HEAD:out/c.txt"]);
+            let zero = "0".repeat(id.trim().len());
+            let stages: String = (1..=3).map(|stage| format!("100644 {} {stage}\tout/c.txt\n", id.trim())).collect();
+            crate::common::run_input(d, &format!("0 {zero}\tout/c.txt\n{stages}"), &["update-index", "--index-info"]);
+            leave_out_unmerged(d, "out/c.txt");
+            if is_there {
+                write(d, "out/c.txt", "mine\n");
+            }
+            write(d, "in/a.txt", "changed\n");
+        });
+        let (git, native) = rig.run_stage(&paths(&["in/a.txt"]));
+        assert_eq!(git, native, "{is_there}");
+        assert_same_entries(&rig, "unmerged");
+        let index = RawIndex::read(&git_dir(&rig.pair.native).join("index")).unwrap();
+        let bits: Vec<bool> =
+            index.entries.iter().filter(|entry| entry.path == "out/c.txt").map(|entry| entry.skip_worktree).collect();
+        assert_eq!(bits, [!is_there; 3]);
+    }
+}
+
+/// A folder outside that cannot be looked into: Git leaves the bits, and passes over what is in it. Here nothing is
+/// written, and the message names what could not be looked at.
+#[cfg(unix)]
+#[test]
+fn a_folder_outside_that_cannot_be_searched_stops_the_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = cone_rig("sp_locked");
+    let d = &rig.pair.native;
+    write(d, "out/c.txt", "mine\n");
+    write(d, "in/a.txt", "changed\n");
+    let mode = |mode| std::fs::set_permissions(d.join("out"), std::fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o644);
+    if std::fs::symlink_metadata(d.join("out/c.txt")).is_ok() {
+        return mode(0o755); // (root looks into every folder)
+    }
+    let before = std::fs::read(git_dir(d).join("index")).unwrap();
+    let error = rig.native.stage_cancellable(&location(d), &paths(&["in/a.txt"]), &Cancel::new()).unwrap_err();
+    mode(0o755);
+    assert!(format!("{error:#}").contains("out/c.txt"), "{error:#}");
+    assert_eq!(before, std::fs::read(git_dir(d).join("index")).unwrap());
+}
+
 /// The bit without a sparse checkout (`git update-index --skip-worktree`): the edit is not staged and Git says so.
 #[test]
 fn the_bit_without_a_sparse_checkout() {

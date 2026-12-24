@@ -65,7 +65,7 @@ fn upper_case_filter(pair: &Pair) {
 fn a_quoted_pattern_with_a_filter_refuses_the_switch() {
     let sb = Sandbox::new("g2_attr_quoted");
     let pair = Pair::new(&sb);
-    branch_with(&pair, "\"my file.txt\" filter=lfs\n", &[("my file.txt", "payload\n")]);
+    branch_with(&pair, "\"my file.txt\" filter=own\n", &[("my file.txt", "payload\n")]);
     let reason = switch_refused(&pair);
     assert!(reason.contains("filter") && reason.contains("my file.txt"), "{reason}");
     assert!(!pair.native.join("my file.txt").exists());
@@ -78,12 +78,12 @@ fn a_filter_in_a_folder_above_the_file_refuses_the_switch_whether_or_not_the_rul
         let pair = Pair::new(&sb);
         pair.both(|d| {
             if !rules_change {
-                write(d, "sub/.gitattributes", "*.big filter=lfs\n");
+                write(d, "sub/.gitattributes", "*.big filter=own\n");
                 commit_all(d, "rules");
             }
             git_ok(d, &["switch", "-q", "-c", "attr"]);
             if rules_change {
-                write(d, "sub/.gitattributes", "*.big filter=lfs\n");
+                write(d, "sub/.gitattributes", "*.big filter=own\n");
             }
             write(d, "sub/deep/x.big", "payload\n");
             commit_all(d, "files");

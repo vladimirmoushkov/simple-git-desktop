@@ -45,7 +45,17 @@ typedef struct git_pobject {
 	size_t delta_size;
 	size_t z_delta_size;
 
-	unsigned int written:1,
+	/*
+	 * Simple Git Desktop: where a pack has it (README.md, patch 31): the
+	 * whole entry, its compressed bytes (`pack_data`) and its CRC-32. With
+	 * `copy` it goes out as it stands there, `delta` being its base there.
+	 */
+	struct git_pack_file *pack;
+	off64_t pack_offset, pack_data, pack_end;
+	uint32_t pack_crc;
+
+	unsigned int copy:1,
+	             written:1,
 	             recursing:1,
 	             tagged:1,
 	             filled:1;
@@ -77,6 +87,9 @@ struct git_packbuilder {
 	git_packbuilder_pobjectmap object_ix;
 	git_packbuilder_walk_objectmap walk_objects;
 	git_pool object_pool;
+
+	git_vector packs; /* Simple Git Desktop: those that entries are copied from */
+	git_vector chain; /* Simple Git Desktop: what is being written: an object, its base, its base's base... */
 
 #ifndef GIT_DEPRECATE_HARD
 	git_oid pack_oid; /* hash of written pack */

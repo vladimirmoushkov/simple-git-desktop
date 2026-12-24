@@ -5,6 +5,7 @@
 //! them, and a stop in between can be repeated: the record of the first try says which files it wrote.
 
 use super::checkout_guards::{self, Change};
+use super::config_text::with_notices;
 use super::failpoint;
 use super::guards::{self, IndexView};
 use super::head::{HeadLock, LogEntry};
@@ -12,6 +13,7 @@ use super::hooks::{HookSet, Strength};
 use super::identity;
 use super::index_txn::{IndexTxn, Settings};
 use super::integrate::{MERGE_WORDING, adopt_working_files, refuse_unreproduced_hooks};
+use super::lfs_conflict;
 use super::refs::HeadState;
 use super::staging::ConversionNames;
 use super::stand::Stand;
@@ -19,6 +21,7 @@ use super::worktree_guard::{self, MoveRequest};
 use super::worktree_writer::{self, GITLINK};
 use crate::Git;
 use crate::cancel::Cancel;
+use crate::lfs::store::Reading;
 use crate::model::RepositoryLocation;
 use crate::object_id::Format;
 use crate::process::{GitError, git_error, unsupported_error};
@@ -147,21 +150,23 @@ fn unmerged_paths(index: &Index, operation: &str) -> Result<Vec<(String, Option<
 /// The index as the move is to see it: an unmerged path is an ordinary entry holding what the working folder has (the
 /// person's half-done resolution included), so the target's version replaces it, or it goes when the target has none.
 /// A submodule in conflict whose folder is there is at the target's commit, whatever is checked out in it: Git does not
-/// look into it.
+/// look into it. `target` is the commit.
 fn settle(
-    index: &mut Index,
+    txn: &mut IndexTxn,
     workdir: &Path,
     unmerged: &[(String, Option<Oid>)],
-    target: &git2::Tree<'_>,
+    target: Oid,
+    reading: &Reading,
 ) -> Result<()> {
     for (path, commit) in unmerged {
-        adopt_working_files(index, workdir, std::slice::from_ref(path));
+        adopt_working_files(txn, workdir, std::slice::from_ref(path), reading)?;
         if let Some(commit) = commit
             && is_folder(&workdir.join(path))
         {
-            let goal = target.get_path(Path::new(path)).ok().filter(|entry| entry.filemode() as u32 == GITLINK);
+            let tree = txn.repo.find_commit(target).and_then(|target| target.tree()).map_err(|e| super::fatal(&e))?;
+            let goal = tree.get_path(Path::new(path)).ok().filter(|entry| entry.filemode() as u32 == GITLINK);
             let id = goal.map_or(*commit, |entry| entry.id());
-            index.add(&submodule_entry(path, id)).map_err(|e| super::fatal(&e))?;
+            txn.index.add(&submodule_entry(path, id)).map_err(|e| super::fatal(&e))?;
         }
     }
     Ok(())
@@ -221,21 +226,22 @@ pub(super) fn go_back(how: &GoBack<'_>, repo: &Repository, allowed: &dyn Fn() ->
     failpoint("abort:locked").map_err(|e| fatal_io("nothing was changed", &e))?;
     let workdir = txn.repo.workdir().map(Path::to_path_buf).unwrap_or_default();
     let unmerged = unmerged_paths(&txn.index, how.operation)?;
-    let target = txn.repo.find_commit(how.target).and_then(|commit| commit.tree()).map_err(|e| super::fatal(&e))?;
-    settle(&mut txn.index, &workdir, &unmerged, &target)?;
+    let reading = Reading::that_ends_a_conflict(how.cancel);
+    settle(&mut txn, &workdir, &unmerged, how.target, &reading)?;
     failpoint("abort:between").map_err(|e| fatal_io("nothing was changed", &e))?;
     // Only now, with the files taken over: one that is saved before this is looked at as it is, and one that is saved later
     // is not what was taken over, which the proof below refuses.
     allowed()?;
     let settled = super::index_tree::write(&txn.repo, &mut txn.index, false).map_err(|e| super::fatal(&e))?;
     let from = txn.repo.find_tree(settled).map_err(|e| super::fatal(&e))?;
+    let target = txn.repo.find_commit(how.target).and_then(|commit| commit.tree()).map_err(|e| super::fatal(&e))?;
     let mut changes = checkout_guards::changes_for(&txn.repo, Some(&from), &target, how.operation)?;
     drop((from, target));
     // such a submodule is only taken out of the index: a path that is settled and has no file there is just that
     let left = submodules_left(&workdir, &changes);
     if !left.is_empty() {
         changes.retain(|change| !left.contains(&change.path));
-        adopt_working_files(&mut txn.index, &workdir, &left);
+        adopt_working_files(&mut txn, &workdir, &left, &reading)?;
     }
 
     failpoint("abort:settled").map_err(|e| fatal_io("nothing was changed", &e))?;
@@ -258,7 +264,12 @@ pub(super) fn go_back(how: &GoBack<'_>, repo: &Repository, allowed: &dyn Fn() ->
                 && delta.old_file().mode() != git2::FileMode::Commit
                 && let Some(path) = delta.new_file().path_bytes()
             {
-                dirty.push(text_of(path, how.operation)?);
+                let path = text_of(path, how.operation)?;
+                // (libgit2 compares the content of a Git LFS file with its pointer)
+                if lfs_conflict::is_content_of(&txn.repo, &workdir.join(&path), delta.old_file().id(), &reading) {
+                    continue;
+                }
+                dirty.push(path);
             }
         }
     }
@@ -268,11 +279,13 @@ pub(super) fn go_back(how: &GoBack<'_>, repo: &Repository, allowed: &dyn Fn() ->
         operation: how.operation,
         wording: MERGE_WORDING,
         changes: &changes,
+        reading,
     };
     // The proof takes a changed file as done when an earlier try recorded that it wrote it and it holds the target's
     // bytes. It does not look at what kind of file it is, so that is asked here. A proof that ends before it judged the
     // files says nothing about them.
     let proof = worktree_guard::prove_move(&request, &txn.repo, &txn.index);
+    how.cancel.check()?;
     let mut blocking = proof.as_ref().err().map(blockers).unwrap_or_default();
     let judged = proof.is_ok() || !blocking.is_empty();
     let is_done = |path: &String| {
@@ -291,6 +304,7 @@ pub(super) fn go_back(how: &GoBack<'_>, repo: &Repository, allowed: &dyn Fn() ->
     let token = proof?;
     how.cancel.check()?;
 
+    let can_cancel = token.can_cancel();
     let files_done = |done: usize, total: usize| {
         if let Some(report) = how.progress {
             report(Progress {
@@ -298,26 +312,29 @@ pub(super) fn go_back(how: &GoBack<'_>, repo: &Repository, allowed: &dyn Fn() ->
                 percent: (total > 0).then(|| (done * 100 / total) as i32),
                 completed: Some(done as i64),
                 total: Some(total as i64),
-                can_cancel: false,
+                can_cancel,
                 is_remote: false,
                 detail: None,
             });
         }
     };
     let report = how.progress.map(|_| &files_done as &dyn Fn(usize, usize));
-    let applied = match worktree_writer::apply_with_progress(token, &mut txn.index, report) {
+    let applied = match txn.move_files(token, report) {
         Ok(applied) => applied,
         Err(stopped) if stopped.changed => {
-            return Err(super::partial_error(
+            let error = super::partial_error(
                 how.operation,
                 format!(
                     "Some files were written, but the branch and the saved index were not changed. Cause: {}. Fix \
                      that and try again.",
                     stopped.cause
                 ),
-            ));
+            );
+            return Err(with_notices(error, &request.reading.kept()));
         }
-        Err(stopped) => return Err(git_error(format!("fatal: {}; no file was changed", stopped.cause), 128)),
+        Err(stopped) => {
+            return Err(stopped.unchanged(git_error(format!("fatal: {}; no file was changed", stopped.cause), 128)));
+        }
     };
     // the files the write made are up to date, as Git marks them (a converted one keeps its size); the others that are
     // racily clean are compared by the attributes that are there now, as Git does when it writes the index
@@ -325,13 +342,15 @@ pub(super) fn go_back(how: &GoBack<'_>, repo: &Repository, allowed: &dyn Fn() ->
     let git_dir = txn.repo.path().to_path_buf();
     let compared = super::staging::smudge_racy_entries(&mut txn, how.git, how.operation);
     let rewritten = compared.and_then(|()| txn.commit_if_changed()).map_err(|error| {
-        super::partial_error(
+        let error = super::partial_error(
             how.operation,
             format!("The files were written, but the index could not be saved ({}). Try again.", error.message()),
-        )
+        );
+        with_notices(error, &request.reading.notices())
     })?;
     worktree_writer::forget_record(&git_dir);
     let mut notices = applied.notices;
+    notices.extend(request.reading.notices());
     notices.extend(left.iter().map(|path| format!("{path} was left in place: it is a submodule, and it holds files")));
     Ok(WentBack { rewritten, notices })
 }
@@ -399,6 +418,12 @@ fn left_by_merge<'a>(repo: &'a Repository, index: &Index, head: &str) -> Option<
     (!missing).then_some(tree)
 }
 
+/// What the merge or the pick in progress wrote into the file `path`, which is in conflict in `index`.
+pub(super) fn left_in_file(repo: &Repository, index: &Index, path: &str) -> Option<Oid> {
+    let tree = ["MERGE_HEAD", "CHERRY_PICK_HEAD"].into_iter().find_map(|head| left_by_merge(repo, index, head))?;
+    version_in(&tree, path).map(|(id, _)| id)
+}
+
 type Version = (Oid, u32);
 
 fn version_in(tree: &git2::Tree<'_>, path: &str) -> Option<Version> {
@@ -427,6 +452,7 @@ impl Files<'_> {
             return bytes.and_then(|bytes| ids.hash(ObjectType::Blob, &bytes).ok()) == Some(id);
         }
         ids.hash_file(ObjectType::Blob, &file).is_ok_and(|found| found == id)
+            || lfs_conflict::is_content_of(self.repo, &file, id, &Reading::new(&Cancel::new()))
             || self.converted(path, &file, id).is_some_and(|found| found == id)
     }
 
@@ -651,13 +677,14 @@ fn abort_merge(
 
     // the files and the index are HEAD's: what fails from here on is finished by another abort, until MERGE_HEAD goes
     let unfinished = |cause: &dyn std::fmt::Display| {
-        super::partial_error(
+        let error = super::partial_error(
             MERGE,
             format!(
                 "The files are as they were before the merge, but it still shows as in progress ({cause}). Abort it \
                  again to finish."
             ),
-        )
+        );
+        with_notices(error, &went.notices)
     };
     failpoint("abort-merge:orig-head").map_err(|e| unfinished(&e))?;
     set_pseudo(repo.path(), Pseudo::OrigHead, head).map_err(|e| unfinished(&super::why(&e)))?;
@@ -692,7 +719,7 @@ fn abort_merge(
             _ => {}
         }
     }
-    let mut notices = went.notices;
+    let mut notices = went.notices.clone();
     if let Some(stash) = stash {
         notices.push(put_back(git, location, &repo, stash));
     }

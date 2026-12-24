@@ -22,6 +22,17 @@ impl Git {
         side: ConflictSide,
         cancel: &Cancel,
     ) -> Result<()> {
+        self.take_conflict_side_noticing(location, path, side, cancel).map(|_| ())
+    }
+
+    /// [`Git::take_conflict_side`], with the sentences for the person: a Git LFS file whose content is not downloaded.
+    pub fn take_conflict_side_noticing(
+        &self,
+        location: &RepositoryLocation,
+        path: &str,
+        side: ConflictSide,
+        cancel: &Cancel,
+    ) -> Result<Vec<String>> {
         if path.is_empty() {
             anyhow::bail!("A path is required.");
         }
@@ -70,7 +81,8 @@ impl Git {
                 }
             }
             let add: Vec<String> = ["add", "-A", "--", path].iter().map(|s| s.to_string()).collect();
-            self.run_mutation(&directory, &add, true, None)
+            self.run_mutation(&directory, &add, true, None)?;
+            Ok(Vec::new())
         })
     }
 }

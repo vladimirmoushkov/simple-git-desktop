@@ -292,7 +292,7 @@ fn filtered_paths_and_sparse_checkouts_are_refused_before_anything_changes() {
     let pair = Pair::new(&sb);
     pair.both(|d| {
         git_ok(d, &["switch", "-q", "other"]);
-        write(d, ".gitattributes", "*.big filter=lfs diff=lfs merge=lfs -text\n");
+        write(d, ".gitattributes", "*.big filter=own -text\n");
         write(d, "payload.big", "version https://git-lfs.github.com/spec/v1\n");
         git_ok(d, &["add", "-A"]);
         git_dated_ok(d, T0 + 2000, &["commit", "-q", "-m", "lfs"]);

@@ -356,7 +356,19 @@ fn a_move_near_the_threshold_between_two_bases_is_as_git_or_refused() {
 /// `ident` set only in the working folder's attributes file is read by Git's renormalizing merge.
 #[test]
 fn renormalize_with_ident_or_a_filter_outside_the_commits_is_as_git_or_refused() {
-    for rule in ["f ident\n", "[attr]mine ident\nf mine\n", "f filter=none\n", "f -ident\n", "g ident\n"] {
+    // (whether it is refused for a rule in the working folder, and for one in `info/attributes`, where any mention counts)
+    for (rule, on_disk, in_info) in [
+        ("f ident\n", true, true),
+        ("[attr]mine ident\nf mine\n", true, true),
+        ("f filter=none\n", true, true),
+        ("f -ident\n", false, true),
+        ("g ident\n", false, true),
+        ("f ident=x\n", false, false),
+        ("f filter\n", false, true),
+        ("f working-tree-encoding=\n", false, false),
+        ("f working-tree-encoding=UTF-8\n", false, false),
+        ("f working-tree-encoding=UTF-16\n", true, true),
+    ] {
         for place in ["disk", "info"] {
             for pick in [false, true] {
                 let sb = Sandbox::new("merge_renormalize_disk");
@@ -372,8 +384,7 @@ fn renormalize_with_ident_or_a_filter_outside_the_commits_is_as_git_or_refused()
                     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
                     std::fs::write(file, rule).unwrap();
                 });
-                // (a rule of `info/attributes` counts for every file)
-                let expected = place == "info" || !rule.contains("-ident") && !rule.starts_with('g');
+                let expected = if place == "info" { in_info } else { on_disk };
                 assert_eq!(act(&pair, pick), Ok(expected), "{rule:?}, {place}, pick {pick}");
             }
         }
@@ -888,7 +899,8 @@ fn a_conflict_on_a_name_like_gits_folder_ends_as_gits_or_changes_nothing() {
     }
     println!("EVIDENCE|as Git|\n{}\nEVIDENCE|nothing changed|\n{}", as_git.join("\n"), refused.join("\n"));
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    assert!(!as_git.is_empty() && !refused.is_empty());
+    // (on macOS nothing is changed with the protection off either)
+    assert!((!as_git.is_empty() || cfg!(target_os = "macos")) && !refused.is_empty());
 }
 
 /// A file that one side moved and the other edited merges, and another file conflicts: the conflict is that file's alone, laid

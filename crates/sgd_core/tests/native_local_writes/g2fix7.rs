@@ -68,6 +68,7 @@ fn a_removal_is_refused_and_noticed_in_its_own_words() {
         operation: "remove a worktree",
         wording: Wording::REMOVE_WORKTREE,
         changes: &changes,
+        reading: sgd_core::native_write::worktree_guard::Reading::new(&sgd_core::Cancel::new()),
     };
     let error = match prove_move(&request, &repo, &repo.index().unwrap()) {
         Ok(_) => panic!("the staged and the changed file must refuse the removal"),

@@ -3,7 +3,7 @@ use std::marker;
 use std::ptr;
 use std::slice;
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 
 use libc::{c_char, c_int, c_uint, c_void, size_t};
 
@@ -168,6 +168,23 @@ impl<'repo> Odb<'repo> {
             ));
             Ok(Oid::from_raw(&mut out))
         }
+    }
+
+    /// Whether the packs written from now on, also by a fetch through this database's repository, come from a remote
+    /// that has the objects missing here (a partial clone). Each gets a `.promisor` file (added by Simple Git Desktop).
+    pub fn set_promisor(&self, promisor: bool) {
+        unsafe { raw::git_odb_set_promisor(self.raw, promisor as libc::c_int) }
+    }
+
+    /// Notes, from now until the value is dropped, what the objects of the packs written to this database name and their
+    /// pack does not have; a fetch through its repository writes one, too (added by Simple Git Desktop).
+    pub fn follow_packs(self) -> Result<PackOutside<'repo>, Error> {
+        let mut raw = ptr::null_mut();
+        unsafe {
+            try_call!(raw::git_pack_outside_new(&mut raw, self.raw));
+            raw::git_odb_set_pack_outside(self.raw, raw);
+        }
+        Ok(PackOutside { raw, odb: self })
     }
 
     /// Create stream for writing a pack file to the ODB
@@ -354,6 +371,81 @@ impl<'a> OdbObject<'a> {
     /// Get the object id.
     pub fn id(&self) -> Oid {
         unsafe { Oid::from_raw(raw::git_odb_object_id(self.raw)) }
+    }
+}
+
+/// What new packs name and do not have (`Odb::follow_packs`; added by Simple Git Desktop).
+pub struct PackOutside<'repo> {
+    raw: *mut raw::git_pack_outside,
+    odb: Odb<'repo>,
+}
+
+impl PackOutside<'_> {
+    /// The packs, as in `pack-<name>.idx`. `None` when one did not come to its end, or when an object could not be read.
+    pub fn packs(&self) -> Option<Vec<String>> {
+        unsafe {
+            if raw::git_pack_outside_known(self.raw) == 0 {
+                return None;
+            }
+            let mut packs = Vec::new();
+            loop {
+                let name = raw::git_pack_outside_pack(self.raw, packs.len());
+                if name.is_null() {
+                    return Some(packs);
+                }
+                packs.push(CStr::from_ptr(name).to_str().ok()?.to_string());
+            }
+        }
+    }
+
+    /// The objects that are named and not in the pack that names them. Another of the packs can have them.
+    pub fn outside(&self) -> Vec<Outside> {
+        extern "C" fn each(
+            id: *const raw::git_oid,
+            kinds: libc::c_uint,
+            parents: size_t,
+            payload: *mut c_void,
+        ) -> libc::c_int {
+            // SAFETY: the payload is the list below, and libgit2 gives a valid id. (An allocation that fails ends the
+            // program: nothing here unwinds.)
+            let (list, id) = unsafe { (&mut *(payload as *mut Vec<Outside>), Oid::from_raw(id)) };
+            if kinds & raw::GIT_PACK_OUTSIDE_TREE != 0 {
+                list.push(Outside { id, kind: Some(ObjectType::Tree), parents: 0 });
+            }
+            if kinds & raw::GIT_PACK_OUTSIDE_COMMIT != 0 {
+                list.push(Outside { id, kind: Some(ObjectType::Commit), parents });
+            }
+            if kinds & raw::GIT_PACK_OUTSIDE_ANY != 0 {
+                list.push(Outside { id, kind: None, parents: 0 });
+            }
+            0
+        }
+        let mut list: Vec<Outside> = Vec::new();
+        unsafe {
+            list.reserve(raw::git_pack_outside_count(self.raw));
+            raw::git_pack_outside_foreach(self.raw, Some(each), &mut list as *mut _ as *mut c_void);
+        }
+        list
+    }
+}
+
+/// One of `PackOutside::outside`; an object that is named in several ways is there once for each.
+#[derive(Debug, Clone, Copy)]
+pub struct Outside {
+    /// The object.
+    pub id: Oid,
+    /// What it has to be. `None`: a file, or what a tag names.
+    pub kind: Option<ObjectType>,
+    /// Of a commit: how often a new commit has it as a parent.
+    pub parents: usize,
+}
+
+impl Drop for PackOutside<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            raw::git_odb_set_pack_outside(self.odb.raw, ptr::null_mut());
+            raw::git_pack_outside_free(self.raw);
+        }
     }
 }
 

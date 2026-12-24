@@ -9,6 +9,7 @@
 //! settings (libgit2's local push runs none of them), or to a branch one of its worktrees has checked out. The proxy is in `proxy`.
 
 pub(crate) mod proxy;
+mod url_settings;
 
 use crate::Git;
 use crate::config_value::{self, Choose, Setting, Unusable, Why};
@@ -42,7 +43,7 @@ fn unreadable_configuration(error: git2::Error) -> anyhow::Error {
 /// The values of `http.<key>` that Git takes for `url`, in order: of the plain `http.<key>` and the `http.<url>.<key>` that
 /// fit it, each one that fits at least as closely as those before it. The last one counts.
 fn http_settings(config: &Config, url: &str, key: &str) -> Result<Vec<Setting>> {
-    Ok(proxy::fitting(config_value::settings(config, "http", key).refused()?, url))
+    Ok(url_settings::fitting(config_value::settings(config, "http", key).refused()?, url))
 }
 
 /// `http.postBuffer`: how many bytes of a push are kept in memory and go out as one request, so that they can go again when the
@@ -449,7 +450,7 @@ pub(crate) fn local_path(url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(url))
 }
 
-fn percent_decode(text: &str) -> Vec<u8> {
+pub(crate) fn percent_decode(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;

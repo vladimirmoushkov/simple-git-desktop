@@ -125,3 +125,25 @@ Each of them gets a test in step 2, or is refused by name.
 
 **Two changed LFS files in a merge.** The conflict is one of pointers, as Git leaves it. Plan: "Take ours/theirs" goes through the writer, so with step 2 it writes the real content of the chosen side
 and refuses, with nothing changed, when that object is missing; with step 3 it downloads it first. The conflict view shows size and id of both sides. Not built yet.
+
+## 11. Step 2 as built
+
+- `lfs/store.rs`, `lfs/smudge.rs`, `lfs/leaving.rs`, `lfs/space.rs`; joined to the proof in `native_write/worktree_lfs.rs`, to the writer by one call (`Source::write_to`).
+- Open: switch, new branch, pull, merge, fast-forward, pick, abort, stash apply, a submodule's checkout, the tracked files of a worktree that is removed. All go through `prove_move`.
+- **A conflict in an LFS file** (R, twins with Git and git-lfs for merge, pick and stash): abort, skip and "take a side" work, also where one side deleted the file. The working file (markers, a whole version, or the person's own) is
+  entered as the pointer to its content (`native_write/lfs_conflict.rs`), so the move that settles the conflict puts it into the store before it goes. Whether it is an LFS file say the versions of the conflict, not the attributes.
+- **A large file is written beside its place** under our temporary name, checked, and moved there when it is whole (`native_write/large_file.rs`). A failure or a kill leaves the old file, or its place free with the content in the store.
+- **Cancel** is asked for every block of 256 KB, while objects are read, stored and written. With nothing changed yet the operation is cancelled; else it says that it stopped halfway, and doing it again finishes it.
+- A pull that is refused after its fetch says that the commits were fetched and that files and branch are unchanged.
+- Still refused by name: staging, stash push of a changed LFS file (they need the clean side: step 4), `lfs.storage`, `lfs.fetchinclude/exclude`.
+- Measured (R): `git switch` with a missing object ends with 128 halfway. `GIT_LFS_SKIP_SMUDGE` and fetchinclude/exclude (also from `.lfsconfig`) leave the pointer even where the object is there; `skipdownloaderrors` only where it is not.
+- The proof runs twice in a switch (before and under the lock). The second one does not read an object again that the first one read whole and that is still the same file.
+- Known difference (S), on the safe side: the status (`native_lfs.rs`, `compare`) calls a file with an extended pointer changed as soon as it has to read it, because it does not run the extension. Git calls it clean while its stat fits.
+- **Conflicts, as they end now** (R): content that was never downloaded gives its pointer, with a notice; what the merge, the pick or the stash itself wrote is not stored; what the person made of it is, and the notice names the object by its
+  real path (the whole path in a linked worktree or a submodule). A stop after the files were replaced says the same in its own message, as no later try knows it.
+- **The second look** at a large file is the writer's `is_as_seen`: where the change time is another one, the content is compared with the old pointer (an edit whose times were set back stays; a changed mode does not stop the switch).
+- **Sizes in the index have 32 bits** (R, Git 2.56.1): 4, 8, ... GiB are written as 2 GiB (`size_in_the_index`). No size of the index is taken for a file's length; a file is read into memory only after its own length was asked.
+- A pre-push hook of lefthook does not count as an upload: it may keep git-lfs's errors to itself (its documentation). The refusal says what to run.
+- The stored copy is flushed whatever `core.fsyncMethod` says; a disk without a flush for folders is no refusal.
+- **No cost without Git LFS:** files that Git takes for unchanged are read only where git-lfs or the app left its folder `.git/lfs` or the setting `lfs.repositoryformatversion` (R, git-lfs 3.8.1: both are there after `git add`, a clone and a
+  checkout, also with `GIT_LFS_SKIP_SMUDGE` and where the content could not be fetched), or where the move writes an LFS file. Left open: both removed by hand, the content nowhere else, and the move writes no LFS file.

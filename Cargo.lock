@@ -5258,6 +5258,7 @@ dependencies = [
  "git2",
  "hmac",
  "icu_normalizer",
+ "libc",
  "libssh2-sys",
  "log",
  "oo7",

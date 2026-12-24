@@ -333,3 +333,24 @@ int wildmatch_within(const char *pattern, const char *text, unsigned int flags, 
 
 	return (result != WM_MATCH && !*steps) ? WM_GIVEN_UP : result;
 }
+
+int wildmatch_pooled(const char *pattern, const char *text, unsigned int flags, git_match_budget *budget)
+{
+	size_t pool = budget->pool ? budget->pool : WM_POOL;
+	size_t left = budget->taken < pool ? pool - budget->taken : 0;
+	/* free: far more than a pattern without many stars needs */
+	size_t own = 1000 + 16 * (strlen(pattern) + strlen(text));
+	size_t steps = own + left;
+	int result = wildmatch_within(pattern, text, flags, &steps);
+
+	if (own + left - steps > own)
+		budget->taken += own + left - steps - own;
+
+	if (result == WM_GIVEN_UP) {
+		budget->taken = pool;
+		git_error_set(GIT_ERROR_MATCHLIMIT, "a pattern match is not decided within its bound");
+		return GIT_EMATCHLIMIT;
+	}
+
+	return result == WM_MATCH ? WM_MATCH : WM_NOMATCH;
+}

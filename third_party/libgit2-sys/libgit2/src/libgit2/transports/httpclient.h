@@ -20,6 +20,10 @@
 #define GIT_HTTP_PERMANENT_REDIRECT                   308
 #define GIT_HTTP_STATUS_UNAUTHORIZED                  401
 #define GIT_HTTP_STATUS_PROXY_AUTHENTICATION_REQUIRED 407
+#define GIT_HTTP_STATUS_TOO_MANY_REQUESTS             429
+
+/* Simple Git Desktop: the longest text of a Retry-After header that is kept */
+#define GIT_HTTP_RETRY_AFTER_MAX 64
 
 typedef struct git_http_client git_http_client;
 
@@ -59,6 +63,7 @@ typedef struct {
 	char *content_type;
 	size_t content_length;
 	char *location;
+	char retry_after[GIT_HTTP_RETRY_AFTER_MAX + 1]; /**< Simple Git Desktop: printable, or empty */
 
 	/* Authentication headers */
 	unsigned server_auth_schemetypes; /**< Schemes requested by remote */

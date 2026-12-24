@@ -31,6 +31,62 @@ pub(crate) fn foreign(config: &Config) -> Option<String> {
     }
 }
 
+/// `git lfs install --skip-smudge`: Git's filter leaves the pointers. (`process` counts before `smudge`, as in Git.)
+pub(crate) fn skips_smudge(config: &Config) -> bool {
+    let set = |part: &str| {
+        config_value::text(config, &format!("filter.{FILTER}.{part}")).ok().flatten().filter(|v| !v.trim().is_empty())
+    };
+    set("process").or_else(|| set("smudge")).is_some_and(|value| value.split_whitespace().any(|word| word == "--skip"))
+}
+
+/// A variable of git-lfs's that says yes (measured: `1`, `true`, `yes`, `on` in any case, and nothing else).
+pub(crate) fn is_true(value: &str) -> bool {
+    ["1", "true", "yes", "on"].iter().any(|yes| value.eq_ignore_ascii_case(yes))
+}
+
+/// `lfs.storage`: the store is elsewhere, which is not followed yet.
+pub(crate) fn other_store(config: &Config) -> Option<&'static str> {
+    (!matches!(config_value::setting(config, "lfs.storage"), Ok(None))).then_some("lfs.storage")
+}
+
+/// A setting that changes which files get their content and that is not followed yet: its name.
+/// git-lfs also takes the first two from the repository's `.lfsconfig` (the working file, the index, then HEAD).
+pub(crate) fn unread(config: &Config, repo: &git2::Repository) -> Option<String> {
+    for name in ["lfs.fetchinclude", "lfs.fetchexclude"] {
+        if !matches!(config_value::setting(config, name), Ok(None)) {
+            return Some(name.to_string());
+        }
+    }
+    let names = |text: &[u8]| {
+        let text = text.to_ascii_lowercase();
+        ["fetchinclude", "fetchexclude"].into_iter().find(|name| text.windows(name.len()).any(|w| w == name.as_bytes()))
+    };
+    let file = std::path::Path::new(".lfsconfig");
+    let working = repo.workdir().and_then(|folder| std::fs::read(folder.join(file)).ok());
+    let staged = || {
+        let id = repo.index().ok()?.get_path(file, 0)?.id;
+        Some(repo.find_blob(id).ok()?.content().to_vec())
+    };
+    let committed = || {
+        let id = repo.head().ok()?.peel_to_tree().ok()?.get_path(file).ok()?.id();
+        Some(repo.find_blob(id).ok()?.content().to_vec())
+    };
+    let text = working.or_else(staged).or_else(committed)?;
+    names(&text).map(|name| format!("lfs.{name} in .lfsconfig"))
+}
+
+/// Whether every filter a `.gitattributes` text names is Git LFS's.
+pub(crate) fn names_only_lfs(text: &[u8]) -> bool {
+    let has = |part: &[u8], word: &[u8]| part.windows(word.len()).any(|w| w == word);
+    text.split(|b| *b == b'\n').map(<[u8]>::trim_ascii).filter(|line| !line.starts_with(b"#")).all(|line| {
+        !has(line, b"working-tree-encoding")
+            && line
+                .split(|b| b.is_ascii_whitespace())
+                .filter(|word| has(word, b"filter"))
+                .all(|word| [&b"filter=lfs"[..], b"-filter", b"!filter"].contains(&word))
+    })
+}
+
 /// Whether `value` is git-lfs's own setting: `git-lfs clean -- %f`, `git lfs smudge --skip %f`, `git-lfs filter-process`,
 /// also with a path before the program. Anything a shell would act on makes it another program.
 fn runs_git_lfs(value: &str, command: &str) -> bool {

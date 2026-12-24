@@ -30,9 +30,9 @@ fn run_git(directory: &Path, args: &[&str], input: Option<&[u8]>) -> Vec<u8> {
     let output = child.wait_with_output().expect("wait for git");
     assert!(
         output.status.success(),
-        "git {} failed ({:?}): {}",
+        "git {} failed ({}): {}",
         args.join(" "),
-        output.status.code(),
+        output.status,
         String::from_utf8_lossy(&output.stderr)
     );
     output.stdout
@@ -254,8 +254,19 @@ fn a_filter_or_an_encoding_is_named_and_not_converted() {
     let plan = |path: &str| converter.plan(&matcher.resolve(path, &NoIndex).unwrap());
     assert_eq!(plan("c00/f.txt"), Err(Unconverted { attribute: "filter", value: "lfs".to_string() }));
     assert_eq!(plan("c00/g.dat"), Err(Unconverted { attribute: "working-tree-encoding", value: "utf-16".to_string() }));
+    // UTF-8 is what the repository has: the bytes stay, also those that are none
+    std::fs::write(case.root.join("raw"), b"\xff\xfea\0\r\nb\n").unwrap();
+    let raw = run_git(&case.root, &["hash-object", "--no-filters", "raw"], None);
     // Git goes on, or stops, for each form of the attribute: in both directions, and in a comparison
     for (form, stops) in [
+        ("working-tree-encoding=UTF-8", false),
+        ("working-tree-encoding=utf8", false),
+        ("working-tree-encoding=Utf-8", false),
+        ("working-tree-encoding=UTF_8", true),
+        ("working-tree-encoding=US-ASCII", true),
+        ("ident=x", false),
+        ("ident=", false),
+        ("filter", false),
         ("working-tree-encoding", true),
         ("-working-tree-encoding", false),
         ("!working-tree-encoding", false),
@@ -264,16 +275,134 @@ fn a_filter_or_an_encoding_is_named_and_not_converted() {
         std::fs::write(case.root.join(".gitattributes"), format!("*.txt {form}\n")).unwrap();
         let output = common::command()
             .current_dir(&case.root)
-            .args(["hash-object", "--path", "c00/f.txt", ".gitattributes"])
+            .args(["hash-object", "-w", "--path", "c00/f.txt", "raw"])
             .output()
             .unwrap();
-        assert_eq!(output.status.success(), !stops, "{form}: {output:?}");
+        assert_eq!(output.status.success() && output.stdout == raw, !stops, "{form}: {output:?}");
         let matcher =
             Attributes::new(Sources::new(&snapshot, None, None, None, case.root.clone(), IndexFallback::Use).unwrap());
         let resolved = matcher.resolve("c00/f.txt", &NoIndex).unwrap();
         assert_eq!(converter.plan(&resolved).is_err(), stops, "{form}");
         assert_eq!(action_for(&matcher, &NoIndex, &snapshot, "c00/f.txt").is_err(), stops, "{form}");
     }
+}
+
+/// A setting that is written twice: Git stops at a word it does not know in either line, and else the later line counts.
+#[test]
+fn a_setting_written_twice_is_read_as_git_reads_it() {
+    let case = case();
+    let config = case.root.join(".git/config");
+    let plain = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(case.root.join(".gitattributes"), "* text=auto\n").unwrap();
+    std::fs::write(case.root.join("mixed"), b"a\r\nb\n").unwrap();
+    let mut stopped = 0;
+    for key in ["autocrlf", "safecrlf", "eol"] {
+        const LINES: [&str; 9] = ["", "= banana", "= true", "= false", "= input", "= warn", "= crlf", "=", "= 0"];
+        for first in LINES {
+            for second in LINES {
+                let text = format!("{plain}[core]\n\t{key} {first}\n\t{key} {second}\n");
+                std::fs::write(&config, &text).unwrap();
+                let output = common::command()
+                    .current_dir(&case.root)
+                    .args(["hash-object", "-w", "--path", "mixed", "mixed"])
+                    .env("LC_ALL", "C")
+                    .output()
+                    .unwrap();
+                let repo = git2::Repository::open(&case.root).unwrap();
+                let snapshot = repo.config().and_then(|mut c| c.snapshot()).unwrap();
+                let ours = Converter::from_config(&snapshot).ok().and_then(|converter| {
+                    let sources = Sources::new(&snapshot, None, None, None, case.root.clone(), IndexFallback::Use);
+                    let resolved = Attributes::new(sources.unwrap()).resolve("mixed", &NoIndex).unwrap();
+                    let plan = converter.plan(&resolved).unwrap();
+                    converter.to_git(plan, "mixed", b"a\r\nb\n".to_vec(), &mut || Ok(None)).ok()
+                });
+                let ours = ours.map(|bytes| Oid::hash_object(git2::ObjectType::Blob, &bytes).unwrap().to_string());
+                let theirs =
+                    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string());
+                stopped += usize::from(theirs.is_none());
+                assert_eq!(ours, theirs, "{key} {first}, then {second}: {output:?}");
+            }
+        }
+    }
+    assert!(stopped > 80, "{stopped}");
+}
+
+/// `core.safecrlf=true` for every rule, setting and content of the table above, over a copy in the index with CRLF and
+/// without one: Git's sentence, or none. (Rules that ask for the same are asked once, since each is a run of Git.)
+#[test]
+fn a_file_that_would_not_come_back_is_refused_for_every_rule_where_git_refuses_it() {
+    const WORDS: [&str; 5] = ["", "NAME", "-NAME", "NAME=auto", "NAME=input"];
+    const CONTENTS: [&[u8]; 6] = [b"a\nb\n", b"a\r\nb\r\n", b"a\r\nb\n", b"a\rb\r\nc\n", b"a\0\r\nb\n", b"a"];
+    let sandbox = common::Sandbox::new("convert_safe");
+    let root = sandbox.path(&["repo"]);
+    std::fs::create_dir_all(&root).unwrap();
+    run_git(&root, &["init", "--quiet"], None);
+    let copy: &[u8] = b"old\r\n";
+    let copy_id = run_git(&root, &["hash-object", "-w", "--no-filters", "--stdin"], Some(copy));
+    let copy_id = String::from_utf8(copy_id).unwrap().trim().to_string();
+    let config = root.join(".git/config");
+    let plain = std::fs::read_to_string(&config).unwrap();
+    let mut asked = Vec::new();
+    let (mut lf, mut crlf, mut none) = (0, 0, 0);
+    for autocrlf in ["false", "true", "input"] {
+        for eol in ["lf", "crlf"] {
+            std::fs::write(&config, format!("{plain}[core]\n\tautocrlf={autocrlf}\n\teol={eol}\n\tsafecrlf=true\n"))
+                .unwrap();
+            let repo = git2::Repository::open(&root).unwrap();
+            let snapshot = repo.config().and_then(|mut c| c.snapshot()).unwrap();
+            let converter = Converter::from_config(&snapshot).unwrap();
+            for text in WORDS {
+                for older in WORDS {
+                    for end in ["", "eol=lf", "eol=crlf"] {
+                        let rule = format!("{} {} {end}", text.replace("NAME", "text"), older.replace("NAME", "crlf"));
+                        std::fs::write(root.join(".gitattributes"), format!("f {rule}\n")).unwrap();
+                        let sources = Sources::new(&snapshot, None, None, None, root.clone(), IndexFallback::Use);
+                        let resolved = Attributes::new(sources.unwrap()).resolve("f", &NoIndex).unwrap();
+                        let plan = converter.plan(&resolved).unwrap();
+                        if asked.contains(&(autocrlf, eol, plan)) {
+                            continue;
+                        }
+                        asked.push((autocrlf, eol, plan));
+                        for content in CONTENTS {
+                            for with_copy in [false, true] {
+                                let label = format!("{autocrlf}, {eol}, `{rule}`, {content:?}, copy {with_copy}");
+                                let _ = std::fs::remove_file(root.join(".git/index"));
+                                if with_copy {
+                                    let entry = format!("100644,{copy_id},f");
+                                    run_git(&root, &["update-index", "--add", "--cacheinfo", &entry], None);
+                                }
+                                std::fs::write(root.join("f"), content).unwrap();
+                                let output = common::command()
+                                    .current_dir(&root)
+                                    .args(["add", "f"])
+                                    .env("LC_ALL", "C")
+                                    .output()
+                                    .unwrap();
+                                let said = String::from_utf8_lossy(&output.stderr).into_owned();
+                                let index = &mut || Ok(with_copy.then(|| copy.to_vec()));
+                                match converter.to_git(plan, "f", content.to_vec(), index) {
+                                    Ok(_) => {
+                                        assert!(output.status.success(), "{label}: {said}");
+                                        none += 1;
+                                    }
+                                    Err(Stopped::Safecrlf(ours)) => {
+                                        assert!(
+                                            !output.status.success() && said.contains(&ours),
+                                            "{label}: {ours} | {said}"
+                                        );
+                                        *(if ours.starts_with("LF") { &mut lf } else { &mut crlf }) += 1;
+                                    }
+                                    Err(other) => panic!("{label}: {other:?}"),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("{lf} times LF, {crlf} times CRLF, {none} times neither");
+    assert!(lf > 20 && crlf > 20 && none > 100, "{lf} {crlf} {none}");
 }
 
 /// `core.safecrlf=true` gives the sentence Git gives, or none, for each content and rule.

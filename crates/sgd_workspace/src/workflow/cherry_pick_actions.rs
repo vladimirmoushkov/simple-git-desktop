@@ -746,17 +746,24 @@ impl CherryPickActions {
         });
         self.changes.update(cx, |changes, _| changes.expect_after_write(select));
         let (git, location, path) = (session.git.clone(), session.location.clone(), item.path.clone());
+        let resolved = format!("Resolved {}", item.name);
         let run = OperationTracker::run(
             &self.operations,
             format!("{label} for {}…", item.name),
             OperationOptions::UNCANCELLABLE_WRITE,
-            Some(SharedString::from(format!("Resolved {}", item.name))),
+            Some(SharedString::from(resolved.clone())),
             cx,
-            move |handle| async move { git.take_conflict_side(&location, &path, side, handle.cancel()) },
+            move |handle| async move { git.take_conflict_side_noticing(&location, &path, side, handle.cancel()) },
         );
         cx.spawn(async move |this, cx| {
-            run.await;
-            this.update(cx, |this, cx| this.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx))).ok();
+            let notes = run.await.unwrap_or_default();
+            this.update(cx, |this, cx| {
+                this.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx));
+                if !notes.is_empty() {
+                    this.show_notice(noted(&resolved, &notes), Vec::new(), cx);
+                }
+            })
+            .ok();
         })
     }
 

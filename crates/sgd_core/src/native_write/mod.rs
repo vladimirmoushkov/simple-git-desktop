@@ -34,6 +34,7 @@ mod config_syntax;
 pub mod config_text;
 mod core_fsync;
 pub(crate) mod declined;
+pub(crate) mod first_hooks;
 pub mod flush;
 pub mod guards;
 pub mod hooks;
@@ -43,7 +44,9 @@ pub mod index_txn;
 pub mod init;
 pub mod integrate;
 pub mod interrupted_merge;
+mod large_file;
 pub mod leading_link;
+pub(crate) mod lfs_conflict;
 pub mod lock_file;
 pub mod lock_owner;
 pub mod merge_compute;
@@ -52,15 +55,18 @@ pub(crate) mod new_branch;
 pub mod path_removal;
 pub mod path_rules;
 pub mod pick;
+mod present;
 pub mod refresh;
 pub(crate) mod remote_rules;
 pub mod rewrite;
+pub(crate) mod sharing;
 pub mod signing;
 pub(crate) mod sparse;
 mod sparse_move;
 pub mod staging;
 pub(crate) mod stand;
 pub mod worktree_guard;
+mod worktree_lfs;
 pub mod worktree_writer;
 
 pub use crate::ref_store::{head, refs};
@@ -187,13 +193,16 @@ pub(crate) fn open_for_write(git: &Git, location: &RepositoryLocation, operation
     let workdir = resolved_folder(workdir);
     let repo = open_resolved(&workdir)?;
     let repo = reopened_through_resolved_folders(repo, &workdir);
-    let config = repo
-        .config()
-        .map_err(|e| unsupported_error(operation.to_string(), format!("the configuration cannot be read ({e})")))?;
+    let unreadable =
+        |e: git2::Error| unsupported_error(operation.to_string(), format!("the configuration cannot be read ({e})"));
+    let mut config = repo.config().map_err(unreadable)?;
     if let Some(decline) = crate::native::unreadable_include(&config) {
         return Err(unsupported_error(operation.to_string(), decline.reason().to_string()));
     }
-    flush::read(&config, operation)?;
+    // (one snapshot: each question to the live configuration looks at its file again)
+    let settings = config.snapshot().map_err(unreadable)?;
+    flush::read(&settings, operation)?;
+    sharing::read(&repo, &settings, operation)?;
     Ok(repo)
 }
 
@@ -205,6 +214,9 @@ pub(crate) fn format_of(repo: &Repository) -> Result<Format> {
 /// A git2 error as Git would word a failed command (exit 128), or the refusal of a tree with two entries of one name in
 /// the person's words ([`duplicate_entries`]).
 pub(crate) fn fatal(error: &git2::Error) -> anyhow::Error {
+    if let Some(refusal) = crate::errors::match_limit("do this", error) {
+        return refusal;
+    }
     if let Some(refusal) = duplicate_entries(error) {
         return git_error(refusal, 128);
     }
@@ -289,6 +301,15 @@ impl std::error::Error for LockHeld {}
 
 pub fn lock_held(error: &anyhow::Error) -> Option<&LockHeld> {
     error.chain().find_map(|cause| cause.downcast_ref::<LockHeld>())
+}
+
+/// The size of a file as the index has it: 32 bits, and never 0 for a file that has content, as 0 says that the entry was not
+/// compared. Git writes 2 GiB there for 4, 8, ... GiB (tests/native_status_lfs.rs).
+pub(crate) fn size_in_the_index(length: u64) -> u32 {
+    match length as u32 {
+        0 if length != 0 => 1 << 31,
+        size => size,
+    }
 }
 
 /// A write that stopped after it had changed files: what is done, what is not, and what to do. The caller must refresh

@@ -51,6 +51,30 @@ pub(crate) fn unsupported_error(operation: impl Into<String>, requirement: impl 
     anyhow::Error::new(Unsupported { operation: operation.into(), requirement: requirement.into() })
 }
 
+/// What is said when a pattern match of the repository is given up at its bound.
+pub(crate) const MATCH_LIMIT: &str = "a pattern in this repository takes more work to match than the built-in engine \
+                                      does; nothing was changed";
+
+/// The same as the reason of a read that is declined. [`tells_match_limit`] knows it again.
+pub(crate) const MATCH_LIMIT_READ: &str = "a pattern takes more work to match than the built-in engine does";
+
+pub(crate) fn tells_match_limit(reason: &str) -> bool {
+    reason.contains("takes more work to match than the built-in engine does")
+}
+
+/// The refusal by name for an error of libgit2 that gave a pattern match up; None for any other.
+pub(crate) fn match_limit(operation: &str, error: &git2::Error) -> Option<anyhow::Error> {
+    error.is_match_limit().then(|| unsupported_error(operation, MATCH_LIMIT))
+}
+
+/// [`match_limit`] for an error that has been passed on as it came.
+pub(crate) fn match_limit_in(operation: &str, error: anyhow::Error) -> anyhow::Error {
+    match error.chain().find_map(|cause| cause.downcast_ref::<git2::Error>()) {
+        Some(cause) if cause.is_match_limit() => unsupported_error(operation, MATCH_LIMIT),
+        _ => error,
+    }
+}
+
 /// A read that could not finish because the repository changed under it or another Git program was writing to it
 /// ("try again"), as opposed to a read the built-in engine cannot do ([`Unsupported`]). The next refresh recovers.
 #[derive(Debug, Clone, PartialEq, Eq)]

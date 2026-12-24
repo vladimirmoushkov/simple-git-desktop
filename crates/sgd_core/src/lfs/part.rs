@@ -1,0 +1,325 @@
+//! A large file on its way from the server: `lfs/incomplete/sgd-<id>.part` in the store, held under a lock while a
+//! process writes it. What a stop leaves is read again and continued. Only a part with the size and the digest of its
+//! pointer gets the name of the object, flushed as [`super::store::Store::keep`] does it.
+
+use super::pointer::{self, Pointer};
+use super::store::{Store, Written};
+use crate::native_write::failpoint;
+use crate::native_write::flush::{self, Own};
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+const FOLDER: &str = "incomplete";
+const BUFFER: usize = 256 * 1024;
+/// A part that nobody continued for so long goes.
+const FORGOTTEN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+pub(crate) struct Part {
+    file: File,
+    path: PathBuf,
+    wanted: Pointer,
+    hasher: Sha256,
+    have: u64,
+}
+
+impl Part {
+    /// The part of `wanted` with what an earlier try left, or an empty one when another process holds it.
+    pub(crate) fn open(store: &Store, wanted: &Pointer, stop: &dyn Fn() -> bool) -> Result<Part> {
+        let folder = store.root().join(FOLDER);
+        std::fs::create_dir_all(&folder)?;
+        let shared = folder.join(format!("sgd-{}.part", wanted.oid));
+        let (file, path) = match hold(&shared)? {
+            Some(file) => (file, shared),
+            None => {
+                let own = folder.join(format!("sgd-{}-{}.part", wanted.oid, crate::revisions::unique_name()));
+                let file = File::options().read(true).write(true).create_new(true).open(&own)?;
+                let _ = file.try_lock();
+                (file, own)
+            }
+        };
+        let mut part = Part { file, path, wanted: wanted.clone(), hasher: Sha256::new(), have: 0 };
+        part.take_up(stop)?;
+        Ok(part)
+    }
+
+    /// Reads what is there. As much as the whole object or more can't be continued.
+    fn take_up(&mut self, stop: &dyn Fn() -> bool) -> Result<()> {
+        let there = self.file.metadata()?.len();
+        if there == 0 {
+            return Ok(());
+        }
+        if there > self.wanted.size {
+            return self.start_again();
+        }
+        let mut buffer = vec![0u8; BUFFER];
+        loop {
+            if stop() {
+                return Err(Error::other(crate::Cancelled));
+            }
+            match self.file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    self.hasher.update(&buffer[..read]);
+                    self.have += read as u64;
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        // (whole, but with another content: nothing to go on from)
+        if self.have > self.wanted.size || self.is_whole() && !self.is_right() { self.start_again() } else { Ok(()) }
+    }
+
+    /// How many bytes are there: the server is asked for those after them.
+    pub(crate) fn have(&self) -> u64 {
+        self.have
+    }
+
+    pub(crate) fn is_whole(&self) -> bool {
+        self.have == self.wanted.size
+    }
+
+    fn is_right(&self) -> bool {
+        pointer::hex(&self.hasher.clone().finalize()) == self.wanted.oid
+    }
+
+    /// The server gives it from the beginning.
+    pub(crate) fn start_again(&mut self) -> Result<()> {
+        self.file.set_len(0)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        (self.hasher, self.have) = (Sha256::new(), 0);
+        Ok(())
+    }
+
+    /// The next bytes. `InvalidData`: the server sends more than the pointer says; none of them is written.
+    pub(crate) fn add(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() as u64 > self.wanted.size - self.have {
+            return Err(Error::new(ErrorKind::InvalidData, "the server sent more than the file has"));
+        }
+        Written(&mut self.file).write_all(bytes)?;
+        self.hasher.update(bytes);
+        self.have += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// Gives it its place among the objects. `InvalidData`: it is not the object, and the part is gone.
+    pub(crate) fn finish(self, store: &Store) -> Result<()> {
+        if !self.is_whole() || !self.is_right() {
+            self.discard();
+            return Err(Error::new(ErrorKind::InvalidData, "what the server sent is not the file"));
+        }
+        let target = store.path(&self.wanted.oid);
+        let folder = target.parent().expect("a folder above");
+        std::fs::create_dir_all(folder)?;
+        flush::file(&self.file, Own::LargeFile)?;
+        failpoint("lfs:rename")?;
+        // (the lock is held until the name has changed: see `hold`)
+        std::fs::rename(&self.path, &target)?;
+        crate::written::close(self.file, &target)?;
+        super::store::flush_folders(folder, store.root())
+    }
+
+    /// Takes it off the disk: it can't be continued, or the disk is full.
+    pub(crate) fn discard(self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// The part at `path`, under our lock. None: somebody else has it, or something that is no plain file has the name.
+///
+/// Whoever finishes a part renames it to the object. A process that opened it just before and gets the lock just after
+/// holds the object, which must never be written to again. So the name has to be this file's still once it is locked.
+fn hold(path: &Path) -> Result<Option<File>> {
+    for _ in 0..3 {
+        let mut options = File::options();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        let Ok(file) = options.open(path) else { return Ok(None) };
+        if !file.metadata()?.is_file() || file.try_lock().is_err() {
+            return Ok(None);
+        }
+        failpoint("lfs:part-held")?;
+        if is_named(&file, path) {
+            return Ok(Some(file));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn is_named(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let of = |meta: std::fs::Metadata| (meta.dev(), meta.ino(), meta.nlink());
+    // (another name of the same file could be the object)
+    matches!((file.metadata().map(of), std::fs::symlink_metadata(path).map(of)), (Ok(held), Ok(there)) if held == there && held.2 == 1)
+}
+
+#[cfg(windows)]
+fn is_named(file: &File, path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    let of = |file: &File| {
+        // SAFETY: a structure of plain numbers, for which zero is a value.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the handle is open for the length of the call, and `info` is a structure of the kind it fills.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        (ok != 0).then_some(((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow), info.nNumberOfLinks))
+    };
+    // (for its attributes only, FILE_READ_ATTRIBUTES; a link is not followed, FILE_FLAG_OPEN_REPARSE_POINT)
+    let there = File::options().access_mode(0x80).custom_flags(0x0020_0000).open(path);
+    matches!((of(file), there.ok().as_ref().and_then(of)), (Some(held), Some(there)) if held == there && held.1 == 1)
+}
+
+/// Removes the parts of ours that nobody continued for a week and nobody holds.
+pub(crate) fn sweep(store: &Store, now: SystemTime) {
+    let Ok(entries) = std::fs::read_dir(store.root().join(FOLDER)) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let is_ours = name.to_str().is_some_and(|name| name.starts_with("sgd-") && name.ends_with(".part"));
+        let is_old = || {
+            let modified = entry.metadata().ok().filter(|meta| meta.is_file()).and_then(|meta| meta.modified().ok());
+            modified.and_then(|at| now.duration_since(at).ok()).is_some_and(|age| age > FORGOTTEN)
+        };
+        if is_ours && is_old() && matches!(hold(&entry.path()), Ok(Some(_))) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lfs::store::{Held, Reading};
+
+    fn store(name: &str) -> (Store, PathBuf) {
+        let folder = std::env::temp_dir().join(format!("sgd-lfs-part-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        (Store::of(&folder), folder)
+    }
+
+    fn of(content: &[u8]) -> Pointer {
+        Pointer { oid: pointer::hex(&Sha256::digest(content)), size: content.len() as u64, extended: false }
+    }
+
+    fn open(store: &Store, wanted: &Pointer) -> Part {
+        Part::open(store, wanted, &|| false).unwrap()
+    }
+
+    fn is_stored(store: &Store, wanted: &Pointer) -> bool {
+        matches!(store.look(wanted, &Reading::new(&crate::Cancel::new())), Ok(Held::Good(_)))
+    }
+
+    fn parts(folder: &Path) -> usize {
+        std::fs::read_dir(folder.join("lfs/incomplete")).unwrap().count()
+    }
+
+    #[test]
+    fn a_part_is_continued_and_only_the_whole_object_is_stored() {
+        let (store, folder) = store("continued");
+        let content = vec![7u8; 700_000];
+        let wanted = of(&content);
+        let mut part = open(&store, &wanted);
+        part.add(&content[..300_000]).unwrap();
+        drop(part);
+        let mut part = open(&store, &wanted);
+        assert_eq!(part.have(), 300_000);
+        assert!(part.add(&content).is_err(), "more than the pointer says");
+        assert_eq!(part.have(), 300_000);
+        part.add(&content[300_000..]).unwrap();
+        assert!(!is_stored(&store, &wanted));
+        part.finish(&store).unwrap();
+        assert!(is_stored(&store, &wanted) && parts(&folder) == 0);
+
+        // another content of the same size, a part that is too short, and one that is longer than the object
+        for (sent, left) in [(vec![8u8; 700_001], 0), (vec![7u8; 10], 0), (content.clone(), 900_000)] {
+            let wanted = of(&vec![9u8; 700_001]);
+            std::fs::write(folder.join(format!("lfs/incomplete/sgd-{}.part", wanted.oid)), vec![1u8; left]).unwrap();
+            let mut part = open(&store, &wanted);
+            assert_eq!(part.have(), 0);
+            part.add(&sent).unwrap();
+            assert_eq!(part.finish(&store).unwrap_err().kind(), ErrorKind::InvalidData);
+            assert!(!is_stored(&store, &wanted) && parts(&folder) == 0);
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn two_that_want_one_object_write_two_files() {
+        let (store, folder) = store("two");
+        let content = vec![5u8; 1_000];
+        let wanted = of(&content);
+        let (mut one, mut other) = (open(&store, &wanted), open(&store, &wanted));
+        one.add(&content[..500]).unwrap();
+        other.add(&content).unwrap();
+        other.finish(&store).unwrap();
+        one.add(&content[500..]).unwrap();
+        one.finish(&store).unwrap();
+        assert!(is_stored(&store, &wanted) && parts(&folder) == 0);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// The part became the object between our open and our lock: the object is not touched.
+    #[test]
+    fn a_part_that_became_the_object_meanwhile_is_not_written_to() {
+        let (store, folder) = store("became");
+        let content = vec![6u8; 1_000];
+        let wanted = of(&content);
+        std::fs::create_dir_all(folder.join("lfs/incomplete")).unwrap();
+        let name = folder.join(format!("lfs/incomplete/sgd-{}.part", wanted.oid));
+        std::fs::write(&name, &content).unwrap();
+        let (target, mut done) = (store.path(&wanted.oid), false);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        crate::native_write::set_failpoint(Some(Box::new(move |step| {
+            if step == "lfs:part-held" && !std::mem::replace(&mut done, true) {
+                std::fs::rename(&name, &target).unwrap();
+            }
+            None
+        })));
+        let mut part = open(&store, &wanted);
+        crate::native_write::set_failpoint(None);
+        assert_eq!(part.have(), 0, "a new part");
+        part.start_again().unwrap();
+        part.add(b"something").unwrap();
+        assert!(is_stored(&store, &wanted));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_the_place_of_a_part_is_not_followed() {
+        let (store, folder) = store("link");
+        let wanted = of(b"content");
+        std::fs::create_dir_all(folder.join("lfs/incomplete")).unwrap();
+        std::fs::write(folder.join("mine"), "mine").unwrap();
+        std::os::unix::fs::symlink(folder.join("mine"), folder.join(format!("lfs/incomplete/sgd-{}.part", wanted.oid)))
+            .unwrap();
+        let mut part = open(&store, &wanted);
+        part.add(b"content").unwrap();
+        part.finish(&store).unwrap();
+        assert!(is_stored(&store, &wanted));
+        assert_eq!(std::fs::read(folder.join("mine")).unwrap(), b"mine");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_part_of_ours_goes_after_a_week_unless_it_is_held() {
+        let (store, folder) = store("sweep");
+        let held = open(&store, &of(b"held"));
+        drop(open(&store, &of(b"left")));
+        std::fs::write(folder.join("lfs/incomplete/foreign.part"), "x").unwrap();
+        sweep(&store, SystemTime::now() + FORGOTTEN - Duration::from_secs(60));
+        assert_eq!(parts(&folder), 3);
+        sweep(&store, SystemTime::now() + FORGOTTEN + Duration::from_secs(60));
+        assert_eq!(parts(&folder), 2);
+        drop(held);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+}

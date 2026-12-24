@@ -277,7 +277,8 @@ fn a_branch_of_a_shallow_repository_moves_as_gits_does() {
                 let (by_git, said) = harness::try_git(&twins[0], arguments);
                 let there = main();
                 remote.go(&start);
-                let git = engine();
+                // (the engine of the other tests finds no `sh` on Windows)
+                let git = if hook { harness::git(Vec::new()) } else { engine() };
                 let location = git.open(&twins[1]).unwrap();
                 let ended = match way {
                     "fetch" => git.fetch(&location, &Cancel::new(), None),

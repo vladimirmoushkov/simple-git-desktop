@@ -1,6 +1,6 @@
-//! Git replaces the packs of a checkout that the app has read and still watches. On Windows Git cannot delete a pack that is
-//! mapped: it tries for 71 ms, asks in a terminal whether to try again, and otherwise leaves the old pack behind. The watch, the
-//! engine and Git are the real ones.
+//! Git replaces the packs of a checkout that the app has read and still watches. Where Windows does not let it delete a pack
+//! that is mapped, Git tries for 71 ms, asks in a terminal whether to try again, and otherwise leaves the old pack behind.
+//! (Windows Server 2025 with NTFS deletes it all the same.) The watch, the engine and Git are the real ones.
 
 #[path = "../../sgd_core/tests/common/mod.rs"]
 mod common;
@@ -100,8 +100,8 @@ fn git_deletes_the_old_packs_beside_an_idle_engine() {
     for (number, args) in [&["repack", "-a", "-d", "-q"][..], &["gc", "--quiet"]].into_iter().enumerate() {
         let left = old_packs_after(&sandbox, &format!("released-{number}"), args, true);
         assert!(left.is_empty(), "{args:?} left {left:?}");
-        // Without the release the old pack stays on Windows: this is what the test is there to see.
+        // Without the release it depends on the Windows whether the old pack stays; the line above says what it was.
         let left = old_packs_after(&sandbox, &format!("kept-{number}"), args, false);
-        assert_eq!(left.is_empty(), !cfg!(windows), "{args:?} left {left:?}");
+        assert!(cfg!(windows) || left.is_empty(), "{args:?} left {left:?}");
     }
 }

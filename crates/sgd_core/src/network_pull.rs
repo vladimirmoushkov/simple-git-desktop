@@ -161,6 +161,22 @@ fn with_updating(repo: &Repository, m: &Move<'_>, error: anyhow::Error) -> anyho
     git_error(format!("Updating {}..{}\n{text}", short(m.head), short(m.target)), 1)
 }
 
+/// The proof of a move says of its refusals that nothing was changed. Here the fetch is done, and stays.
+fn after_fetch(error: anyhow::Error) -> anyhow::Error {
+    const NOTHING: &str = "nothing was changed";
+    match error.downcast::<crate::Unsupported>() {
+        Ok(refused) => unsupported_error(
+            refused.operation,
+            refused.requirement.replacen(
+                NOTHING,
+                "the remote's commits were fetched, and your files and your branch are unchanged",
+                1,
+            ),
+        ),
+        Err(other) => other,
+    }
+}
+
 /// ORIG_HEAD, written as Git's merge writes it: announced to `reference-transaction` with no old value (also when the file
 /// exists), then compare-and-set. A failure or a panic tells the hook `aborted` (a hook told `prepared` is always told how
 /// it ended).
@@ -266,10 +282,17 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
         let new_tree = repo.find_commit(m.target).and_then(|c| c.tree()).map_err(|e| native_write::fatal(&e))?;
         checkout_guards::changes_for(&repo, Some(&old_tree), &new_tree, OP)?
     };
-    let request = MoveRequest { git, location, operation: OP, wording: MERGE, changes: &changes };
+    let request = MoveRequest {
+        git,
+        location,
+        operation: OP,
+        wording: MERGE,
+        changes: &changes,
+        reading: crate::lfs::store::Reading::new(cancel),
+    };
     // the proof, a first time before anything is announced or locked: a refusal here costs nothing
     let first = worktree_guard::prove_move(&request, &repo, &repo.index().map_err(|e| native_write::fatal(&e))?)
-        .map_err(|error| with_updating(&repo, m, error))?;
+        .map_err(|error| after_fetch(with_updating(&repo, m, error)))?;
     cancel.check()?;
 
     let mut owner = SwitchOwner::claim(repo.path(), OP)?;
@@ -308,7 +331,7 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
     } else {
         match worktree_guard::prove_move(&request, &txn.repo, &txn.index) {
             Ok(token) => token,
-            Err(error) => return Err(stop(&mut hooks, with_updating(&repo, m, error))),
+            Err(error) => return Err(stop(&mut hooks, after_fetch(with_updating(&repo, m, error)))),
         }
     };
     let git_dir = repo.path().to_path_buf();
@@ -336,13 +359,13 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
             ),
         ));
     }
-    let applied = match worktree_writer::apply(token, &mut txn.index) {
+    let applied = match txn.move_files(token, None) {
         Ok(applied) => applied,
         Err(stopped) => {
             let error = if stopped.changed {
                 halfway(stopped.cause)
             } else {
-                git_error(format!("fatal: {}; no file was changed", stopped.cause), 128)
+                stopped.unchanged(git_error(format!("fatal: {}; no file was changed", stopped.cause), 128))
             };
             return Err(stop(&mut hooks, error));
         }

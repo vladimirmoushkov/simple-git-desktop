@@ -413,7 +413,7 @@ fn generated_sequences_of_calls_leave_the_same_git_folder() {
 fn what_it_cannot_reproduce_is_refused_before_anything_is_made() {
     let s = sides("wt_refused");
     for side in [&s.git, &s.native] {
-        write(side, ".gitattributes", "*.big filter=lfs diff=lfs merge=lfs -text\n");
+        write(side, ".gitattributes", "*.big filter=own diff=lfs merge=lfs -text\n");
         write(side, "a.big", "x\n");
         git_ok(side, &["add", "."]);
         git_dated_ok(side, T0 + 60, &["commit", "-q", "-m", "second"]);

@@ -22,6 +22,7 @@ mod comparison;
 mod config_context;
 mod config_value;
 mod conflicts;
+mod connectivity;
 mod credentials;
 mod errors;
 mod file_mode;
@@ -152,6 +153,12 @@ pub use parse::MERGE_IN_PROGRESS;
 #[doc(hidden)]
 pub fn commit_graph_uses_for_tests() -> usize {
     commit_graph::USES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How many objects this thread looked at to see whether everything is here that a fetch brings a name for.
+#[doc(hidden)]
+pub fn connectivity_steps_for_tests() -> usize {
+    connectivity::STEPS.get()
 }
 
 /// How many commits a walk took out of packs by itself, without libgit2, in this process (for tests).

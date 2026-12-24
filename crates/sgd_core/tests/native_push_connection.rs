@@ -3,9 +3,9 @@
 //! it a round trip over http and two over https. It goes out on the connection now that the list of references has just come on,
 //! when that was at most a second ago and a look at the connection shows neither its end nor waiting bytes.
 //!
-//! Gated by `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`, on 127.0.0.1 only, like `native_transport.rs`. Not on Windows: WinHTTP is
-//! another client and looks after its connections itself.
-#![cfg(any(target_os = "linux", target_os = "macos"))]
+//! Gated by `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`, on 127.0.0.1 only, like `native_transport.rs`. On Windows WinHTTP is another
+//! client and looks after its connections itself, so what is said about connections, and the order of the requests, is tested on
+//! the others only (`EVIDENCE` lines show it). How a push ends, and that a server never takes it twice, is the same on all.
 
 #[path = "native_transport/harness.rs"]
 mod harness;
@@ -60,6 +60,7 @@ impl Place {
         Place { server, _scratch: scratch, bare, work, git }
     }
 
+    #[cfg(not(windows))]
     /// A pre-push hook that takes `seconds`: it runs between the list and the push.
     fn slow_hook(self, seconds: &str) -> Place {
         harness::write_hook(
@@ -76,7 +77,13 @@ impl Place {
     }
 
     fn arrived(&self) -> bool {
+        let taken = self.sent().iter().filter(|sent| sent.is_taken()).count();
+        assert!(taken <= 1, "the server took the push {taken} times: {:?}", self.sent());
         run_git(&self.bare, &["rev-parse", "main"]) == run_git(&self.work, &["rev-parse", "main"])
+    }
+
+    fn posts(&self) -> usize {
+        self.served().iter().filter(|line| line.ends_with("POST")).count()
     }
 
     /// The requests so far, each with the number of its connection: `0 GET`, `0 POST`.
@@ -100,9 +107,12 @@ fn served(log: &Path) -> Vec<String> {
         .collect()
 }
 
+#[cfg(not(windows))]
 const SAME: [&str; 2] = ["0 GET", "0 POST"];
+#[cfg(not(windows))]
 const NEW: [&str; 2] = ["0 GET", "1 POST"];
 
+#[cfg(not(windows))]
 /// Pushes to servers of this kind until one push went out on the list's connection: on a busy machine more than a second can
 /// pass before it, and then a new connection is right. The other pushes have to be that.
 fn goes_out_on_the_same_connection(make: impl Fn(usize) -> Place) {
@@ -119,6 +129,7 @@ fn goes_out_on_the_same_connection(make: impl Fn(usize) -> Place) {
     panic!("five pushes, and each opened a connection of its own");
 }
 
+#[cfg(not(windows))]
 #[test]
 fn a_push_goes_out_on_the_connection_the_list_came_on() {
     gated!();
@@ -133,6 +144,7 @@ fn a_push_goes_out_on_the_connection_the_list_came_on() {
 
 /// The end of the connection is there to be seen, or it was idle too long, or the answer did not allow another request, or
 /// something waits on it: the push goes out once, on a new connection, and arrives.
+#[cfg(not(windows))]
 #[test]
 fn a_push_opens_a_connection_when_the_one_before_is_in_doubt() {
     gated!();
@@ -162,11 +174,12 @@ fn a_connection_that_ends_with_the_list_never_leads_to_a_second_push() {
         for round in 0..10 {
             let place = Place::new(&format!("pc-at-once-{round}"), secure, &["--idle-ms", "0"]);
             let pushed = place.push();
-            let posts = place.served().iter().filter(|line| line.ends_with("POST")).count();
+            // (WinHTTP may send the head of a request again by itself, and never what comes after it)
+            let as_wanted = |posts: usize| cfg!(windows) || place.posts() == posts;
             match pushed {
-                Ok(()) => assert!(posts == 1 && place.arrived(), "{:?}", place.served()),
+                Ok(()) => assert!(as_wanted(1) && place.arrived(), "{:?}", place.served()),
                 Err(error) => {
-                    assert!(posts == 0 && !place.arrived(), "{error:#}: {:?}", place.served());
+                    assert!(as_wanted(0) && !place.arrived(), "{error:#}: {:?}", place.served());
                     println!("not seen in time, https {secure}: unsure {}: {error:#}", push_unsure(&error).is_some());
                 }
             }
@@ -181,18 +194,20 @@ fn a_push_without_an_answer_is_unsure_and_is_not_sent_again() {
     gated!();
     for secure in [false, true] {
         for hook in ["0", "1.2"] {
-            let place = Place::new(&format!("pc-dropped-{hook}"), secure, &["--drop-push"]).slow_hook(hook);
+            let place = Place::new(&format!("pc-dropped-{hook}"), secure, &["--drop-push"]);
+            #[cfg(not(windows))]
+            let place = place.slow_hook(hook);
             let error = place.push().unwrap_err();
             let unsure = push_unsure(&error).unwrap_or_else(|| panic!("{error:#}"));
             assert!(matches!(unsure.end, PushEnd::Interrupted(_)), "{unsure:?}");
             assert!(place.arrived(), "this server gave it to Git");
-            let served = place.served();
-            assert_eq!(served.iter().filter(|line| line.ends_with("POST")).count(), 1, "{served:?}");
+            assert_eq!(place.posts(), 1, "{:?}", place.served());
         }
     }
 }
 
 /// Through a proxy: the request itself (http), where the connection is the one to the proxy, and a tunnel (https).
+#[cfg(not(windows))]
 #[test]
 fn a_push_through_a_proxy_keeps_the_connection_too() {
     gated!();
@@ -250,13 +265,14 @@ fn a_status_that_refuses_the_push_is_a_refusal() {
                 None => assert!(push_unsure(&error).is_some(), "{name}: {said}"),
             }
             assert!(!place.arrived(), "{name}");
-            let served = place.served();
-            assert_eq!(served.iter().filter(|line| line.ends_with("POST")).count(), 1, "{name}: {served:?}");
+            assert_eq!(place.posts(), 1, "{name}: {:?}", place.served());
         }
+        #[cfg(not(windows))]
         goes_out_with_a_sign_in(secure);
     }
 }
 
+#[cfg(not(windows))]
 fn goes_out_with_a_sign_in(secure: bool) {
     for round in 0..5 {
         let place = Place::new(&format!("pc-signed-{round}"), secure, &["--user", USER, "--password", PASSWORD]);
@@ -278,6 +294,7 @@ fn goes_out_with_a_sign_in(secure: bool) {
 /// A connection the server has reset can't be closed the way TLS wants it. That must not take the place of what went wrong
 /// before: a certificate nobody trusts has to stay a question, and a 403 a 403. (Which comes first, the close or the reset, is
 /// up to the machine, so each is tried often.)
+#[cfg(not(windows))]
 #[test]
 fn closing_a_connection_does_not_replace_what_went_wrong() {
     gated!();

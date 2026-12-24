@@ -75,3 +75,4 @@ pub use undo_commit_dialog::UndoCommitDialog;
 pub use workspace_controller::{
     WorkspaceController, WorkspaceEvent, WorkspaceSession, WorkspaceView, display, unknown_reason, unknown_state,
 };
+pub(crate) use workspace_controller::{unread_notice, unread_short};

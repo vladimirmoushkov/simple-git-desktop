@@ -293,6 +293,12 @@ impl<'repo> Remote<'repo> {
         Ok(())
     }
 
+    /// Whether the next downloads ask for every wanted object, also for those that are here: what they lead to may be
+    /// missing (added by Simple Git Desktop).
+    pub fn ask_for_all(&mut self, all: bool) {
+        unsafe { raw::git_remote_set_ask_for_all(self.raw, all as libc::c_int) }
+    }
+
     /// Download and index the packfile
     ///
     /// Connect to the remote if it hasn't been done yet, negotiate with the

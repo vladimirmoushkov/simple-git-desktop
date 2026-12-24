@@ -87,7 +87,7 @@ impl Drop for RemoveOnDrop {
 
 fn create_lock(path: &Path, operation: &str, shown: &str) -> Result<RemoveOnDrop> {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = crate::native_write::sharing::create_folders(parent);
     }
     match super::lock_file::create_exclusive(path) {
         Ok(file) => {

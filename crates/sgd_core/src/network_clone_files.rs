@@ -149,7 +149,7 @@ fn write_files(
     let mut owner = SwitchOwner::claim(repo.path(), OP)?;
     let mut txn = IndexTxn::begin(workdir, OP)?;
     owner.locked_index(txn.lock_path())?;
-    let proof = worktree_guard::prove_first_checkout(git, &txn.repo, &txn.index, changes, DURING)?;
+    let proof = worktree_guard::prove_first_checkout(git, &txn.repo, &txn.index, changes, "clone", DURING, None)?;
     let report = |completed: usize, total: usize| {
         if let Some(report) = progress {
             report(Progress {
@@ -606,7 +606,9 @@ fn rewrite(file: &Path, written: &Stat, expected: &[u8]) -> Rewrite {
         .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|since| (since.as_secs() as i32, since.subsec_nanos()));
-    if metadata.len() as u32 != written.size || modified != Some((written.seconds, written.nanos)) {
+    if crate::native_write::size_in_the_index(metadata.len()) != written.size
+        || modified != Some((written.seconds, written.nanos))
+    {
         return Rewrite::Kept;
     }
     let mut current = Vec::new();

@@ -314,11 +314,6 @@ struct LinkState {
     /// A push was given to the transport: from here every failure may have reached the remote, unless the transport knows
     /// better (`Link::is_pack_sent`).
     pack_sent: Cell<bool>,
-    /// A part of a pack was.
-    pack_written: Cell<bool>,
-    /// (Windows) A sign-in was asked for after that. The server has refused the push, and WinHTTP's client repeats the request
-    /// with the sign-in and without the pack, so whatever it says then, the remote was not changed.
-    refused_after_pack: Cell<bool>,
 }
 
 /// What one connection to a remote needs.
@@ -589,20 +584,12 @@ impl<'a> Link<'a> {
         *self.state.last_key.borrow_mut() = None;
         *self.state.error.borrow_mut() = None;
         self.state.pack_sent.set(false);
-        self.state.pack_written.set(false);
-        self.state.refused_after_pack.set(false);
         self.waits.nothing_is_pushed();
     }
 
     /// A push that does something without a pack, or with the first bytes of one, goes to the transport now.
     pub(crate) fn mark_pack_sent(&self) {
         self.state.pack_sent.set(true);
-    }
-
-    /// The transport has taken a part of the pack.
-    pub(crate) fn mark_pack_written(&self) {
-        self.state.pack_sent.set(true);
-        self.state.pack_written.set(true);
     }
 
     /// How much of a push over http may stay in memory, to be sent again after a sign-in.
@@ -623,25 +610,20 @@ impl<'a> Link<'a> {
         self.state.pack_sent.get()
     }
 
-    /// See `LinkState::refused_after_pack`.
-    pub(crate) fn is_refused_after_pack(&self) -> bool {
-        self.state.refused_after_pack.get()
-    }
-
     /// The server answered with a success after it was given a sign-in (data came back, or the push goes on).
     pub(crate) fn confirm_sent(&self) {
         let url = self.state.current_url.borrow().clone().unwrap_or_else(|| self.display_url.clone());
         self.network().confirm_sent(&url);
     }
 
-    /// Whether the remote may have got something of the push. libgit2's own http client says so itself, from the first byte of
-    /// the request that carries the push, and takes it back when that was refused for want of a sign-in. Of the others only
-    /// what they were given is known.
+    /// Whether the remote may have got something of the push. Over http libgit2 says so itself (patches 54 and 55), from the
+    /// first byte that can change something, and takes it back when that was refused for want of a sign-in. Of the other ways
+    /// only what they were given is known.
     pub(crate) fn is_pack_sent(&self) -> bool {
-        if cfg!(not(windows)) && self.is_http() {
+        if self.is_http() {
             return self.waits.push_request() != crate::network_wait::PushRequest::Nothing;
         }
-        self.state.pack_sent.get() && !self.is_refused_after_pack()
+        self.state.pack_sent.get()
     }
 
     pub(crate) fn is_ssh(&self) -> bool {
@@ -728,9 +710,6 @@ impl<'a> Link<'a> {
                 ),
                 "the Authorization header of http.extraHeader was refused",
             ));
-        }
-        if cfg!(windows) && self.state.pack_written.get() {
-            self.state.refused_after_pack.set(true);
         }
         let tries = self.state.http_tries.get();
         self.state.http_tries.set(tries + 1);
@@ -1144,6 +1123,13 @@ impl<'a> Link<'a> {
         {
             return git_error(refusal, 128);
         }
+        // (the same for an object it doesn't have; a server tells its own in its own words)
+        if !self.is_http()
+            && !self.is_ssh()
+            && let Some(why) = unreadable_object(&error)
+        {
+            return git_error(format!("fatal: cannot take the objects from '{}': {why}", self.display_url), 128);
+        }
         let ssh_says = |words: &str| ssh.as_ref().is_some_and(|(_, said)| said.contains(words));
         if ssh_says("wrong passphrase") || ssh_says("unable to extract public key") {
             if let Some((path, true)) = self.state.last_key.borrow().clone() {
@@ -1326,6 +1312,24 @@ fn libssh2_words(error: &GitError) -> Option<(&'static str, String)> {
         let said = error.message().strip_prefix(what)?.strip_prefix(": ")?;
         Some((*what, said.to_ascii_lowercase()))
     })
+}
+
+/// Why the repository that the objects come from could not give one while the pack was made: it has none, or no good copy of it
+/// (libgit2 patch 31), or its pack was changed. A pack that was on its way then has no end, so nobody can have taken it.
+pub(crate) fn unreadable_object(error: &GitError) -> Option<String> {
+    if error.class() != git2::ErrorClass::Odb {
+        return None;
+    }
+    let message = error.message();
+    if message.ends_with(" is damaged, and there is no good copy of it")
+        || (message.starts_with("the pack '") && message.ends_with("' changed while it was read"))
+    {
+        return Some(message.to_string());
+    }
+    // `object not found - no match for id (<id>)`
+    let id = message.strip_prefix("object not found - ")?.strip_suffix(')')?.rsplit_once(" (")?.1;
+    let is_id = !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_hexdigit());
+    (error.code() == git2::ErrorCode::NotFound && is_id).then(|| format!("object {id} is missing"))
 }
 
 /// What to say when the answer to the request with a push, or to the small one before it, was a redirect. The answer was read, so

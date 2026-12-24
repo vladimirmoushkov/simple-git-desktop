@@ -252,74 +252,264 @@ fn a_cancel_while_a_push_asks_for_the_fast_forward_sends_nothing() {
     assert_eq!(rev(&origin, "v1"), rev(&folder, "v1"));
 }
 
-/// The remote moves on from files whose content the partial clone does not have; a large one changes in one line, so
+/// `work`, and `origin`, a bare copy of it that gives partial clones. A large file changes in one line with every commit, so
 /// that a server may send the difference only.
-#[test]
-fn a_fetch_into_a_partial_clone_brings_what_gits_brings() {
-    let sandbox = Sandbox::new("built_on_partial_fetch");
-    let work = sandbox.path(&["work"]);
-    run(&sandbox.root, &["init", "--quiet", "--initial-branch=main", work.to_str().unwrap()]);
-    let mut random = 7u64;
-    let mut lines: Vec<String> = Vec::new();
-    for _ in 0..3000 {
-        random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-        lines.push(format!("{random:x}\n"));
+struct Moving {
+    sandbox: Sandbox,
+    work: PathBuf,
+    origin: PathBuf,
+    address: String,
+    lines: Vec<String>,
+}
+
+impl Moving {
+    fn new(name: &str) -> Moving {
+        let sandbox = Sandbox::new(name);
+        let work = sandbox.path(&["work"]);
+        run(&sandbox.root, &["init", "--quiet", "--initial-branch=main", work.to_str().unwrap()]);
+        let mut random = 7u64;
+        let mut lines: Vec<String> = Vec::new();
+        for _ in 0..3000 {
+            random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            lines.push(format!("{random:x}\n"));
+        }
+        let origin = sandbox.path(&["origin"]);
+        let address = format!("file://{}{}", if cfg!(windows) { "/" } else { "" }, origin.display());
+        let mut moving = Moving { sandbox, work, origin, address: address.replace('\\', "/"), lines };
+        moving.commit(1..4);
+        let (work, origin) = (moving.work.to_str().unwrap(), moving.origin.to_str().unwrap());
+        run(&moving.sandbox.root, &["clone", "--quiet", "--bare", work, origin]);
+        run(&moving.origin, &["config", "uploadpack.allowFilter", "true"]);
+        run(&moving.origin, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        moving
     }
-    let mut change = |number: usize| {
-        lines[number * 100] = format!("line {number}\n");
-        std::fs::write(work.join("large.txt"), lines.concat()).unwrap();
-        std::fs::write(work.join(format!("new{number}.txt")), format!("{number}\n")).unwrap();
-        run(&work, &["add", "-A"]);
-        run(&work, &["commit", "--quiet", "-m", &format!("number {number}")]);
-    };
-    for number in 1..4 {
-        change(number);
-    }
-    let origin = sandbox.path(&["origin"]);
-    run(&sandbox.root, &["clone", "--quiet", "--bare", work.to_str().unwrap(), origin.to_str().unwrap()]);
-    run(&origin, &["config", "uploadpack.allowFilter", "true"]);
-    run(&origin, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
-    let address = format!("file://{}{}", if cfg!(windows) { "/" } else { "" }, origin.display()).replace('\\', "/");
-    let clones: Vec<(String, [PathBuf; 2])> = ["blob:none", "tree:0"]
-        .into_iter()
-        .map(|filter| {
-            let two = ["theirs", "ours"].map(|who| {
-                let folder = sandbox.path(&[&format!("{who}-{}", filter.replace(':', "-"))]);
-                let filter = format!("--filter={filter}");
-                run(&sandbox.root, &["clone", "--quiet", "--no-checkout", &filter, &address, folder.to_str().unwrap()]);
-                folder
-            });
-            (filter.to_string(), two)
-        })
-        .collect();
-    for number in 4..7 {
-        change(number);
-    }
-    run(&work, &["push", "--quiet", origin.to_str().unwrap(), "main"]);
-    run(&origin, &["repack", "-adfq"]);
-    for (filter, [theirs, ours]) in clones {
-        run(&theirs, &["fetch", "--quiet"]);
-        let git = native(Vec::new());
-        let ended = git.fetch(&git.open(&ours).unwrap(), &Cancel::new(), None);
-        println!("{filter}: {ended:?}");
-        ended.unwrap_or_else(|error| panic!("{filter}: {error:#}"));
-        assert_eq!(rev(&ours, "origin/main"), rev(&theirs, "origin/main"), "{filter}");
-        for folder in [&theirs, &ours] {
-            let checked =
-                command().current_dir(folder).args(["fsck", "--no-dangling", "--no-progress"]).output().unwrap();
-            // Git marks what comes from such a remote (`.promisor`), and its fsck then knows that the rest can be
-            // had. The engine does not write that mark yet: with `tree:0`, fsck says that files are missing. All else
-            // goes on as with Git's.
-            let unmarked = filter == "tree:0" && folder == &ours;
-            assert!(checked.status.success() || unmarked, "{filter}, {}: {checked:?}", folder.display());
-            // (Git gets what is missing as it needs it)
-            run(folder, &["checkout", "--quiet", "--detach", "origin/main"]);
-            assert_eq!(
-                std::fs::read(folder.join("large.txt")).unwrap(),
-                std::fs::read(work.join("large.txt")).unwrap()
-            );
-            run(folder, &["gc", "--quiet"]);
-            run(folder, &["log", "--patch", "--all"]);
+
+    fn commit(&mut self, numbers: std::ops::Range<usize>) {
+        for number in numbers {
+            self.lines[number * 100] = format!("line {number}\n");
+            std::fs::write(self.work.join("large.txt"), self.lines.concat()).unwrap();
+            std::fs::write(self.work.join(format!("new{number}.txt")), format!("{number}\n")).unwrap();
+            run(&self.work, &["add", "-A"]);
+            run(&self.work, &["commit", "--quiet", "-m", &format!("number {number}")]);
         }
     }
+
+    /// The remote gets the commits, in one pack.
+    fn push(&mut self, numbers: std::ops::Range<usize>) {
+        self.commit(numbers);
+        run(&self.work, &["push", "--quiet", self.origin.to_str().unwrap(), "main"]);
+        run(&self.origin, &["repack", "-adfq"]);
+    }
+
+    fn clone(&self, name: &str, filter: &str) -> PathBuf {
+        let folder = self.sandbox.path(&[name]);
+        let filter = format!("--filter={filter}");
+        let to = folder.to_str().unwrap();
+        run(&self.sandbox.root, &["clone", "--quiet", "--no-checkout", &filter, &self.address, to]);
+        folder
+    }
+}
+
+/// The names of the packs, without an ending, that have a file with this one.
+fn packs(folder: &Path, ending: &str) -> std::collections::BTreeSet<String> {
+    std::fs::read_dir(folder.join(".git/objects/pack"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|its| its == ending))
+        .map(|entry| entry.path().file_stem().unwrap().to_str().unwrap().to_string())
+        .collect()
+}
+
+fn fetch(folder: &Path) -> anyhow::Result<()> {
+    let git = native(Vec::new());
+    git.fetch(&git.open(folder)?, &Cancel::new(), None).map(|_| ())
+}
+
+fn fsck(folder: &Path) -> std::process::Output {
+    command().current_dir(folder).args(["fsck", "--no-dangling", "--no-progress"]).output().unwrap()
+}
+
+/// The remote moves on from files, and folders, that the partial clone does not have. What Git does with the clone
+/// afterwards goes on as after its own fetch.
+#[test]
+fn a_fetch_into_a_partial_clone_brings_what_gits_brings() {
+    let mut moving = Moving::new("built_on_partial_fetch");
+    let clones = ["blob:none", "tree:0"]
+        .map(|filter| (filter, ["theirs", "ours"].map(|who| moving.clone(&format!("{who}-{}", &filter[..4]), filter))));
+    moving.push(4..7);
+    for (filter, [theirs, ours]) in &clones {
+        run(theirs, &["fetch", "--quiet"]);
+        fetch(ours).unwrap_or_else(|error| panic!("{filter}: {error:#}"));
+        assert_eq!(rev(ours, "origin/main"), rev(theirs, "origin/main"), "{filter}");
+        for folder in [theirs, ours] {
+            assert_eq!(packs(folder, "promisor"), packs(folder, "pack"), "{filter}, {}", folder.display());
+            assert_eq!(packs(folder, "idx"), packs(folder, "pack"), "{filter}, {}", folder.display());
+            let checked = fsck(folder);
+            assert!(checked.status.success(), "{filter}, {}: {checked:?}", folder.display());
+        }
+    }
+    moving.push(7..9);
+    for (filter, folders) in &clones {
+        for folder in folders {
+            for step in [
+                &["gc", "--quiet"][..],
+                &["fetch", "--quiet"],
+                &["repack", "-a", "-d", "--quiet"],
+                // (Git gets what is missing as it needs it)
+                &["checkout", "--quiet", "--detach", "origin/main"],
+                &["log", "--patch", "--all"],
+                &["gc", "--quiet", "--prune=now"],
+            ] {
+                run(folder, step);
+                let checked = fsck(folder);
+                assert!(checked.status.success(), "{filter}, {}, {step:?}: {checked:?}", folder.display());
+            }
+            assert_eq!(rev(folder, "origin/main"), rev(&moving.work, "main"), "{filter}");
+            assert_eq!(
+                std::fs::read(folder.join("large.txt")).unwrap(),
+                std::fs::read(moving.work.join("large.txt")).unwrap()
+            );
+        }
+    }
+}
+
+/// Which packs get Git's mark: those from a remote that a partial clone gets its missing objects from, by any of the
+/// settings that say so to Git; none from another remote, and none in a whole clone.
+#[test]
+fn a_pack_is_marked_when_its_remote_has_what_is_missing() {
+    const PROMISOR: &str = "remote.origin.promisor";
+    const FILTER: &str = "remote.origin.partialCloneFilter";
+    let mut moving = Moving::new("built_on_promisor");
+    // The settings, and whether Git itself marks the pack then. (It marks what it asked for with a filter. The engine
+    // asks for whole objects, and without the mark what a tree needs from before would be called missing.)
+    type Case<'a> = (&'a str, Vec<Vec<&'a str>>, bool, Option<bool>);
+    let cases: [Case<'_>; 8] = [
+        ("as cloned", vec![], true, Some(true)),
+        ("not a promisor, but a filter", vec![vec![PROMISOR, "false"]], true, Some(true)),
+        ("a filter alone", vec![vec!["--unset", PROMISOR]], true, Some(true)),
+        ("no filter", vec![vec!["--unset", FILTER]], true, None),
+        (
+            "extensions.partialClone",
+            vec![vec!["--unset", FILTER], vec!["--unset", PROMISOR], vec!["extensions.partialClone", "origin"]],
+            true,
+            None,
+        ),
+        ("another remote", vec![vec!["branch.main.remote", "second"]], false, None),
+        ("a pull", vec![], true, Some(true)),
+        ("a whole clone", vec![vec!["--unset", FILTER], vec!["--unset", PROMISOR]], false, Some(false)),
+    ];
+    let folders: Vec<[PathBuf; 2]> = (0..cases.len())
+        .map(|number| {
+            let filter = if cases[number].0 == "a whole clone" { "blob:limit=1g" } else { "blob:none" };
+            ["theirs", "ours"].map(|who| moving.clone(&format!("{who}{number}"), filter))
+        })
+        .collect();
+    let bare_of_folders = moving.clone("without-folders", "tree:0");
+    let second = moving.sandbox.path(&["second"]);
+    moving.push(4..7);
+    run(&moving.sandbox.root, &["clone", "--quiet", "--bare", &moving.address, second.to_str().unwrap()]);
+    for ((what, settings, marked, by_git), [theirs, ours]) in cases.iter().zip(&folders) {
+        for folder in [theirs, ours] {
+            run(folder, &["remote", "add", "second", second.to_str().unwrap()]);
+            // (0: this version of the format has the extension without saying so)
+            run(folder, &["config", "core.repositoryFormatVersion", "0"]);
+            for setting in settings {
+                run(folder, &[&["config"], &setting[..]].concat());
+            }
+            if *what == "a pull" {
+                run(folder, &["reset", "--quiet", "--hard"]);
+            }
+        }
+        let new = |folder: &Path, before: &std::collections::BTreeSet<String>| {
+            let now = packs(folder, "pack");
+            let new: Vec<_> = now.difference(before).cloned().collect();
+            let marks = packs(folder, "promisor");
+            (new.len(), new.iter().filter(|pack| marks.contains(*pack)).count())
+        };
+        let before = packs(ours, "pack");
+        let git = native(Vec::new());
+        let location = git.open(ours).unwrap();
+        if *what == "a pull" {
+            git.pull_with_progress(&location, None, &Cancel::new(), None).unwrap();
+        } else {
+            git.fetch(&location, &Cancel::new(), None).unwrap();
+        }
+        assert_eq!(new(ours, &before), (1, usize::from(*marked)), "{what}");
+        if let Some(by_git) = by_git {
+            let before = packs(theirs, "pack");
+            let command = if *what == "a pull" { "pull" } else { "fetch" };
+            run(theirs, &["-c", "fetch.unpackLimit=1", command, "--quiet"]);
+            let (all, marks) = new(theirs, &before);
+            assert_eq!((all > 0, marks), (true, if *by_git { all } else { 0 }), "{what}, Git");
+        }
+        run(ours, &["gc", "--quiet"]);
+        let checked = fsck(ours);
+        assert!(checked.status.success(), "{what}: {checked:?}");
+    }
+    // Without folders, from a remote that is no promisor: Git gets the folders it needs from the promisor meanwhile. The engine
+    // gets nothing on its own, so fsck names what is missing until Git has packed anew (a known difference).
+    run(&bare_of_folders, &["remote", "add", "second", second.to_str().unwrap()]);
+    run(&bare_of_folders, &["config", "branch.main.remote", "second"]);
+    let before = packs(&bare_of_folders, "promisor");
+    fetch(&bare_of_folders).unwrap();
+    assert_eq!(packs(&bare_of_folders, "promisor"), before);
+    assert!(!fsck(&bare_of_folders).status.success(), "the known difference is gone: say so in ARCHITECTURE");
+    run(&bare_of_folders, &["gc", "--quiet"]);
+    assert!(fsck(&bare_of_folders).status.success());
+    run(&bare_of_folders, &["checkout", "--quiet", "--detach", "second/main"]);
+    run(&bare_of_folders, &["log", "--patch", "--all"]);
+    assert!(fsck(&bare_of_folders).status.success());
+    // the extension said as version 1 says it: libgit2 does not know it, and nothing is read or fetched
+    let [_, ours] = &folders[4];
+    run(ours, &["config", "core.repositoryFormatVersion", "1"]);
+    let error = fetch(ours).unwrap_err().to_string();
+    assert!(error.contains("extensions.partialclone"), "{error}");
+    run(ours, &["config", "core.repositoryFormatVersion", "0"]);
+    let [_, ours] = &folders[0];
+    run(ours, &["config", PROMISOR, "maybe"]);
+    let before = rev(ours, "origin/main");
+    moving.push(7..8);
+    let error = fetch(ours).unwrap_err().to_string();
+    assert!(error.contains(PROMISOR), "{error}");
+    assert_eq!(rev(ours, "origin/main"), before);
+    assert_ne!(command().current_dir(ours).args(["fetch", "--quiet"]).output().unwrap().status.code(), Some(0));
+}
+
+/// Whoever finds the index of a pack finds the mark too, and a pack that could not be stored leaves none.
+#[test]
+fn the_mark_of_a_pack_is_there_before_its_index() {
+    let mut moving = Moving::new("built_on_mark_first");
+    let clones: Vec<PathBuf> = (0..12).map(|number| moving.clone(&format!("ours{number}"), "tree:0")).collect();
+    moving.push(4..7);
+    let mut name = None;
+    for folder in &clones[1..] {
+        let (before, done) = (packs(folder, "idx"), std::sync::atomic::AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    // (the marks are listed after the indexes: one that is missing then was missing before)
+                    let new: Vec<_> = packs(folder, "idx").difference(&before).cloned().collect();
+                    let marks = packs(folder, "promisor");
+                    assert!(new.iter().all(|pack| marks.contains(pack)), "{new:?}, {marks:?}");
+                }
+            });
+            let ended = fetch(folder);
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            watcher.join().unwrap();
+            ended.unwrap();
+        });
+        let new: Vec<_> = packs(folder, "pack").difference(&before).cloned().collect();
+        assert_eq!(new.len(), 1, "{new:?}");
+        name = new.into_iter().next();
+    }
+    // the same pack, and a folder where its index would go
+    let (folder, name) = (&clones[0], name.unwrap());
+    let place = folder.join(".git/objects/pack").join(format!("{name}.idx"));
+    std::fs::create_dir_all(place.join("in the way")).unwrap();
+    let before = (rev(folder, "origin/main"), packs(folder, "promisor"), packs(folder, "pack"));
+    fetch(folder).unwrap_err();
+    assert_eq!((rev(folder, "origin/main"), packs(folder, "promisor"), packs(folder, "pack")), before);
+    std::fs::remove_dir_all(&place).unwrap();
+    fetch(folder).unwrap();
+    assert!(packs(folder, "promisor").contains(&name));
 }

@@ -426,14 +426,19 @@ int git_attr_file__lookup_one(
 	size_t i;
 	git_attr_name name;
 	git_attr_rule *rule;
+	git_match_budget budget = { 0, WM_POOL_SINGLE };
+	int matched;
 
 	*value = NULL;
 
 	name.name = attr;
 	name.name_hash = git_attr_file__name_hash(attr);
 
-	git_attr_file__foreach_matching_rule(file, path, i, rule) {
+	git_attr_file__foreach_matching_rule(file, path, i, rule, &budget, matched) {
 		size_t pos;
+
+		if (matched < 0)
+			return matched;
 
 		if (!git_vector_bsearch(&pos, &rule->assigns, &name)) {
 			*value = ((git_attr_assignment *)
@@ -474,10 +479,12 @@ out:
 	return error;
 }
 
-bool git_attr_fnmatch__match(
+int git_attr_fnmatch__match(
 	git_attr_fnmatch *match,
-	git_attr_path *path)
+	git_attr_path *path,
+	git_match_budget *budget)
 {
+	int result;
 	const char *relpath = path->path;
 	const char *filename;
 	int flags = 0;
@@ -529,19 +536,22 @@ bool git_attr_fnmatch__match(
 		if (samename)
 			return false;
 
-		return (wildmatch(match->pattern, relpath, flags) == WM_MATCH);
+		result = wildmatch_pooled(match->pattern, relpath, flags, budget);
+		return result < 0 ? result : result == WM_MATCH;
 	}
 
-	return (wildmatch(match->pattern, filename, flags) == WM_MATCH);
+	result = wildmatch_pooled(match->pattern, filename, flags, budget);
+	return result < 0 ? result : result == WM_MATCH;
 }
 
-bool git_attr_rule__match(
+int git_attr_rule__match(
 	git_attr_rule *rule,
-	git_attr_path *path)
+	git_attr_path *path,
+	git_match_budget *budget)
 {
-	bool matched = git_attr_fnmatch__match(&rule->match, path);
+	int matched = git_attr_fnmatch__match(&rule->match, path, budget);
 
-	if (rule->match.flags & GIT_ATTR_FNMATCH_NEGATIVE)
+	if (matched >= 0 && (rule->match.flags & GIT_ATTR_FNMATCH_NEGATIVE))
 		matched = !matched;
 
 	return matched;

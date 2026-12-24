@@ -69,7 +69,8 @@ typedef enum {
 	GIT_TIMEOUT         = -37,	/**< The operation timed out */
 	GIT_EUNCHANGED      = -38,	/**< There were no changes */
 	GIT_ENOTSUPPORTED   = -39,	/**< An option is not supported */
-	GIT_EREADONLY       = -40	/**< The subject is read-only */
+	GIT_EREADONLY       = -40,	/**< The subject is read-only */
+	GIT_EMATCHLIMIT     = -1001	/**< A pattern match was not decided within its bound */
 } git_error_code;
 
 /**
@@ -113,7 +114,8 @@ typedef enum {
 	GIT_ERROR_SHA,
 	GIT_ERROR_HTTP,
 	GIT_ERROR_INTERNAL,
-	GIT_ERROR_GRAFTS
+	GIT_ERROR_GRAFTS,
+	GIT_ERROR_MATCHLIMIT = 1001
 } git_error_t;
 
 /**

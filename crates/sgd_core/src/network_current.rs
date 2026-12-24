@@ -102,6 +102,71 @@ impl<'a> Current<'a> {
     }
 }
 
+/// The first loose reference, by name, that Git's fetch calls a bad object: its file is empty or holds no id, or the object is
+/// not there. (A symbolic one that leads nowhere is none, and one that leads to a missing object is.) What cannot be listed is
+/// not judged here. (`tests/native_broken_loose.rs`)
+pub(crate) fn broken(repo: &Repository) -> Option<String> {
+    let common = repo.commondir();
+    if has_tables(common) {
+        return None;
+    }
+    let mut names = HashSet::new();
+    walk(&common.join("refs"), "refs", false, &mut names)?;
+    let mut names: Vec<String> = names.into_iter().filter(|name| git2::Reference::is_valid_name(name)).collect();
+    names.sort_unstable();
+    let (ids, odb) = (Format::of(repo).ok()?, repo.odb().ok()?);
+    names.into_iter().find(|name| {
+        let content = match std::fs::read(common.join(name)) {
+            Ok(content) => content,
+            // deleted or packed meanwhile: no loose one any more
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+            // (one that may not be read is a bad one for Git, too)
+            Err(_) => return true,
+        };
+        let id = if content.starts_with(b"ref:") {
+            match repo.refname_to_id(name) {
+                Ok(id) if !id.is_zero() => id,
+                _ => return false,
+            }
+        } else {
+            match id_in(&content, ids) {
+                Some(id) => id,
+                None => return true,
+            }
+        };
+        !odb.exists(id)
+    })
+}
+
+/// The id in the file of a reference, as Git reads it: at the start, and nothing or a blank after it.
+fn id_in(content: &[u8], ids: Format) -> Option<Oid> {
+    let (id, rest) = content.split_at_checked(ids.hex_len())?;
+    if rest.first().is_some_and(|byte| !byte.is_ascii_whitespace()) {
+        return None;
+    }
+    let id = ids.parse(&std::str::from_utf8(id).ok()?.to_ascii_lowercase()).ok()?;
+    (!id.is_zero()).then_some(id)
+}
+
+/// Leaves out of `walk` what the tracking references of `remote` lead to. Those that lead to nothing that is here are passed
+/// over, as Git's push does: libgit2 ends at the first.
+pub(crate) fn hide_tracking(repo: &Repository, walk: &mut git2::Revwalk<'_>, remote: &str) -> Result<(), git2::Error> {
+    let glob = format!("refs/remotes/{remote}/*");
+    if walk.hide_glob(&glob).is_ok() {
+        return Ok(());
+    }
+    let mut references = repo.references_glob(&glob)?;
+    for name in references.names() {
+        if let Some(id) = name.ok().and_then(|name| repo.refname_to_id(name).ok())
+            && repo.find_object(id, None).is_ok()
+        {
+            // (a reference to a tree or a file leaves out nothing)
+            let _ = walk.hide(id);
+        }
+    }
+    Ok(())
+}
+
 impl Listed {
     fn folders(&self) -> HashSet<String> {
         let mut folders = HashSet::new();

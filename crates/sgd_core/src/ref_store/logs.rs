@@ -35,7 +35,8 @@ impl Drop for StagedLog {
 }
 
 impl StagedLog {
-    pub fn write(common: &Path, text: &[u8]) -> Result<StagedLog> {
+    /// `old`: the log it is made of, whose mode it keeps (Git renames that file and adds its line).
+    pub fn write(common: &Path, text: &[u8], old: &Path) -> Result<StagedLog> {
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let folder = common.join("logs");
         let path = folder.join(format!(
@@ -46,10 +47,10 @@ impl StagedLog {
         let io =
             |e: std::io::Error| git_error(format!("fatal: cannot write the reflog: {e}; nothing was changed"), 128);
         super::failpoint("rename:stage-log").map_err(io)?;
-        std::fs::create_dir_all(&folder).map_err(io)?;
+        crate::native_write::sharing::create_folders(&folder).map_err(io)?;
         // (made first: it removes a file that is cut off)
         let staged = StagedLog { path, keep: false };
-        crate::written::write(&staged.path, text).map_err(io)?;
+        crate::native_write::sharing::write_like(&staged.path, text, old).map_err(io)?;
         Ok(staged)
     }
 
@@ -57,7 +58,7 @@ impl StagedLog {
     pub fn install(&mut self, final_path: &Path) -> std::io::Result<()> {
         super::failpoint("rename:install-log")?;
         if let Some(parent) = final_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::native_write::sharing::create_folders(parent)?;
         }
         super::index_txn::rename_with_retry(&self.path, final_path, std::time::Duration::from_millis(300))
             .map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -109,8 +110,7 @@ pub(crate) fn record_reset_line(
         return;
     }
     use std::io::Write;
-    let _ = std::fs::create_dir_all(log.parent().expect("logs folder"));
-    if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(&log) {
+    if let Ok(mut file) = crate::native_write::sharing::open_log(&log) {
         let _ = writeln!(file, "{head_id} {head_id} {}\treset: moving to HEAD", log_identity(committer));
     }
 }

@@ -37,9 +37,9 @@ impl Held {
     fn take(path: &Path, name: &str) -> Result<Held> {
         let lock = PathBuf::from(format!("{}.lock", path.display()));
         if let Some(parent) = lock.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            let _ = crate::native_write::sharing::create_folders(parent);
         }
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+        match crate::native_write::lock_file::create_exclusive(&lock) {
             Ok(file) => {
                 drop(file);
                 Ok(Held { lock, done: false })
@@ -204,6 +204,8 @@ pub(crate) fn drop_entry(
         })?;
     let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &["reference-transaction"])?;
+    let config = repo.config().map_err(|e| crate::native_write::fatal(&e))?;
+    crate::native_write::sharing::read(&repo, &config, OP)?;
     drop_line(common, git.format_for(location)?, index, id, &mut hooks, cancel)
 }
 

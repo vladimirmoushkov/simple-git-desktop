@@ -1,0 +1,449 @@
+//! A file below `refs/` with a good name and content that is no reference: empty (a crash can leave one), nonsense, zeros, a cut
+//! id, or the id of an object that is not there. Git 2.56.1 stops a fetch and a pull at it, pushes, reads the status, and leaves
+//! the reference out of its lists. A symbolic reference that leads nowhere stops nothing.
+
+mod common;
+
+use common::{Sandbox, run};
+use sgd_core::{Cancel, Git};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+fn native() -> Git {
+    common::git_executable();
+    common::native(Vec::new())
+}
+
+fn copied(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copied(&entry.path(), &target)
+        } else {
+            _ = std::fs::copy(entry.path(), target).unwrap()
+        }
+    }
+}
+
+fn gits(folder: &Path, args: &[&str]) -> (bool, String, String) {
+    let output = common::command().current_dir(folder).args(args).env("LC_ALL", "C").output().unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
+    (output.status.success(), text(&output.stdout), text(&output.stderr))
+}
+
+/// `folder/work` with an upstream at `folder/server.git` that has a new commit when `news`. Everything is relative, so a copy
+/// is complete.
+fn pair(sandbox: &Sandbox, news: bool) -> PathBuf {
+    let folder = sandbox.path(&[if news { "news" } else { "same" }]);
+    let source = sandbox.init(&format!("source-{news}"));
+    sandbox.write(&source, "a.txt", "a\n");
+    sandbox.commit(&source, "one");
+    run(&source, &["branch", "side"]);
+    std::fs::create_dir_all(&folder).unwrap();
+    let (server, work) = (folder.join("server.git"), folder.join("work"));
+    run(&sandbox.root, &["clone", "-q", "--bare", &source.to_string_lossy(), &server.to_string_lossy()]);
+    run(&sandbox.root, &["clone", "-q", &server.to_string_lossy(), &work.to_string_lossy()]);
+    run(&work, &["config", "remote.origin.url", "../server.git"]);
+    run(&work, &["branch", "side"]);
+    if news {
+        sandbox.write(&source, "a.txt", "b\n");
+        sandbox.commit(&source, "two");
+        run(&source, &["push", "-q", &server.to_string_lossy(), "main"]);
+    }
+    folder
+}
+
+/// Every file of the repository but the index, by its place.
+fn files(work: &Path) -> BTreeMap<String, Vec<u8>> {
+    let (mut found, mut folders) = (BTreeMap::new(), vec![work.join(".git")]);
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap().flatten() {
+            let name = entry.path().strip_prefix(work).unwrap().to_string_lossy().into_owned();
+            if entry.path().is_dir() {
+                folders.push(entry.path());
+            } else if name != ".git/index" {
+                found.insert(name, std::fs::read(entry.path()).unwrap());
+            }
+        }
+    }
+    found
+}
+
+/// What stands in the file, for a commit `id` that is there; and whether Git takes it for damaged.
+fn contents(id: &str) -> Vec<(&'static str, String, bool)> {
+    let missing = "1".repeat(id.len());
+    vec![
+        ("empty", String::new(), true),
+        ("junk", "junk\n".into(), true),
+        ("zeros", "0".repeat(id.len()) + "\n", true),
+        ("short", id[1..].to_string() + "\n", true),
+        ("long", format!("{id}1\n"), true),
+        ("after-a-blank", format!(" {id}\n"), true),
+        ("missing", missing + "\n", true),
+        ("good", format!("{id}\n"), false),
+        ("no-line-end", id.to_string(), false),
+        ("other-line-end", format!("{id}\r\n"), false),
+        ("more-after-a-blank", format!("{id} more\n"), false),
+        ("capitals", id.to_uppercase() + "\n", false),
+        ("leads-nowhere", "ref: refs/heads/none\n".into(), false),
+    ]
+}
+
+const PLACES: [&str; 6] = [
+    "refs/heads/broken",
+    "refs/remotes/origin/main",
+    "refs/remotes/origin/broken",
+    "refs/tags/broken",
+    "refs/stash",
+    "refs/other/broken",
+];
+
+#[test]
+fn a_fetch_and_a_pull_stop_as_gits_do_and_write_nothing() {
+    let sandbox = Sandbox::new("broken_loose_fetch");
+    let mut failures = Vec::new();
+    let mut stopped = 0;
+    for news in [true, false] {
+        let folder = pair(&sandbox, news);
+        let id = run(&folder.join("work"), &["rev-parse", "HEAD"]).trim().to_string();
+        for (at, place) in PLACES.iter().enumerate() {
+            for (name, content, damaged) in contents(&id) {
+                for operation in ["fetch", "pull"] {
+                    // (a tracking reference that is symbolic is not written, and Git merges what it fetched all the same: ours
+                    // finds nothing to merge then, and stops with nothing changed)
+                    if (operation, *place, name) == ("pull", "refs/remotes/origin/main", "leads-nowhere") {
+                        continue;
+                    }
+                    let case = format!("{operation}, {place}, {name}, new commits: {news}");
+                    let [theirs, ours] = ["git", "ours"].map(|side| {
+                        let copy = sandbox.path(&[&format!("{news}-{at}-{name}-{operation}-{side}")]);
+                        copied(&folder, &copy);
+                        let file = copy.join("work/.git").join(place);
+                        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                        std::fs::write(file, &content).unwrap();
+                        copy
+                    });
+                    let work = theirs.join("work");
+                    let arguments: &[&str] =
+                        if operation == "pull" { &["pull", "-q", "--ff-only"] } else { &["fetch", "-q"] };
+                    let (done, _, error) = gits(&work, arguments);
+                    if done == damaged {
+                        failures.push(format!("{case}: Git itself: {done}, {error}"));
+                    }
+                    let git = native();
+                    let location = git.open(&ours.join("work")).unwrap();
+                    let before = files(&ours.join("work"));
+                    let answer = match operation {
+                        "pull" => git.pull(&location, None),
+                        _ => git.fetch(&location, &Cancel::new(), None),
+                    };
+                    let said = answer.as_ref().err().map(|error| format!("{error:#}")).unwrap_or_default();
+                    if done != answer.is_ok() {
+                        failures.push(format!("{case}: Git {done} ({error}), ours: {said:?}"));
+                    } else if !done {
+                        stopped += 1;
+                        let first = error.lines().next().unwrap_or_default();
+                        if !said.starts_with(first) {
+                            failures.push(format!("{case}: Git says {first:?}, ours {said:?}"));
+                        }
+                        if files(&ours.join("work")) != before {
+                            failures.push(format!("{case}: something was written"));
+                        }
+                    } else {
+                        let listed = |copy: &Path| gits(&copy.join("work"), &["for-each-ref"]);
+                        if listed(&theirs) != listed(&ours) {
+                            failures.push(format!("{case}: {:?}\n  {:?}", listed(&theirs), listed(&ours)));
+                        }
+                    }
+                    std::fs::remove_dir_all(&theirs).unwrap();
+                    std::fs::remove_dir_all(&ours).unwrap();
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}\n{}", failures.len(), failures.join("\n"));
+    assert_eq!(stopped, 2 * 6 * 7 * 2);
+}
+
+#[test]
+fn a_push_the_status_and_the_lists_go_on_as_gits_do() {
+    let sandbox = Sandbox::new("broken_loose_rest");
+    let folder = pair(&sandbox, false);
+    let id = run(&folder.join("work"), &["rev-parse", "HEAD"]).trim().to_string();
+    let mut failures = Vec::new();
+    for (at, place) in PLACES.iter().enumerate() {
+        for (name, content, _) in contents(&id) {
+            let case = format!("{place}, {name}");
+            let [theirs, ours] = ["git", "ours"].map(|side| {
+                let copy = sandbox.path(&[&format!("{at}-{name}-{side}")]);
+                copied(&folder, &copy);
+                let work = copy.join("work");
+                sandbox.write(&work, "new.txt", "new\n");
+                // (the same commit on both sides)
+                run(&work, &["-c", "user.name=t", "-c", "user.email=t@example.com", "add", "."]);
+                let commit = common::command()
+                    .current_dir(&work)
+                    .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "mine"])
+                    .envs([("GIT_AUTHOR_DATE", "1700000000 +0000"), ("GIT_COMMITTER_DATE", "1700000000 +0000")])
+                    .status()
+                    .unwrap();
+                assert!(commit.success());
+                let file = work.join(".git").join(place);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, &content).unwrap();
+                copy
+            });
+            let (theirs, ours) = (theirs.join("work"), ours.join("work"));
+            let git = native();
+            let location = git.open(&ours).unwrap();
+            let (_, status, _) = gits(&theirs, &["status", "--porcelain=v2", "--branch"]);
+            let apart = |ahead: i64, behind: i64| format!("# branch.ab +{ahead} -{behind}");
+            match git.status(&location) {
+                Ok(ours) => {
+                    let has = status.lines().find(|line| line.starts_with("# branch.ab")).map(str::to_string);
+                    let mine = apart(ours.ahead as i64, ours.behind as i64);
+                    if has.as_deref().is_some_and(|has| has != mine) || (has.is_none() && mine != apart(0, 0)) {
+                        failures.push(format!("{case}, status: Git {has:?}, ours {mine}"));
+                    }
+                }
+                Err(error) => failures.push(format!("{case}, status: {error:#}")),
+            }
+            let (_, listed, _) = gits(&theirs, &["for-each-ref", "--format=%(refname:short) %(symref)", "refs/heads/"]);
+            let listed: Vec<&str> = listed
+                .lines()
+                .filter_map(|line| line.trim_end().split_once(' ').map_or(Some(line.trim()), |_| None))
+                .collect();
+            match git.branches(&location) {
+                Ok(branches) => {
+                    let names: Vec<&str> = branches.iter().map(|branch| branch.name.as_str()).collect();
+                    if names != listed {
+                        failures.push(format!("{case}, branches: Git {listed:?}, ours {names:?}"));
+                    }
+                }
+                Err(error) => failures.push(format!("{case}, branches: Git {listed:?}, ours: {error:#}")),
+            }
+            if let Err(error) = git.list_branch_tips(&location) {
+                failures.push(format!("{case}, tips: {error:#}"));
+            }
+            if let Err(error) = git.read_branch_details(&location, &Cancel::new()) {
+                failures.push(format!("{case}, details: {error:#}"));
+            }
+            let (pushed, _, error) = gits(&theirs, &["push", "-q", "origin", "main"]);
+            let answer = git.push(&location, "main", None, None);
+            let [at_theirs, at_ours] =
+                [&theirs, &ours].map(|work| gits(&work.parent().unwrap().join("server.git"), &["rev-parse", "main"]).1);
+            if pushed != answer.is_ok() || at_theirs != at_ours {
+                failures.push(format!("{case}, push: Git {pushed} ({error}), ours {answer:?}; {at_theirs} {at_ours}"));
+            }
+            let [in_theirs, in_ours] =
+                [&theirs, &ours].map(|work| std::fs::read_to_string(work.join(".git").join(place)).unwrap_or_default());
+            // (the upstream's own file, when it cannot be read: the next test)
+            let unread = ["empty", "junk", "short", "long", "after-a-blank"].contains(&name);
+            if in_theirs != in_ours && !(unread && *place == "refs/remotes/origin/main") {
+                failures.push(format!("{case}, the file after the push: Git {in_theirs:?}, ours {in_ours:?}"));
+            }
+            std::fs::remove_dir_all(theirs.parent().unwrap()).unwrap();
+            std::fs::remove_dir_all(ours.parent().unwrap()).unwrap();
+        }
+    }
+    // One difference is open, with nothing lost: a push stops at a tag that leads nowhere, before the server has taken anything
+    // (libgit2 reads every tag when it writes a pack). When it is cured, its line goes from here.
+    let open = ["refs/tags/broken, leads-nowhere, push"];
+    let known = |failure: &String| open.iter().any(|open| failure.starts_with(open));
+    assert!(failures.iter().all(known) && failures.len() == open.len(), "{}\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The file of the tracking branch cannot be read: the push is done and reported so, and the file stays as it was, byte for byte.
+#[test]
+fn a_push_leaves_a_tracking_file_that_cannot_be_read_as_it_is() {
+    let sandbox = Sandbox::new("broken_loose_tracking");
+    let folder = pair(&sandbox, false);
+    let id = run(&folder.join("work"), &["rev-parse", "HEAD"]).trim().to_string();
+    let mut cases: Vec<(&str, String, bool)> = contents(&id)
+        .into_iter()
+        .filter(|(name, _, damaged)| *damaged && !["zeros", "missing"].contains(name))
+        .map(|(name, content, _)| (name, content, false))
+        .collect();
+    cases.push(("closed", format!("{id}\n"), cfg!(unix)));
+    let mut failures = Vec::new();
+    for (name, content, closed) in cases {
+        for side in ["Git", "ours"] {
+            let copy = sandbox.path(&[&format!("{name}-{side}")]);
+            copied(&folder, &copy);
+            let work = copy.join("work");
+            sandbox.write(&work, "new.txt", "new\n");
+            sandbox.commit(&work, "mine");
+            let mine = run(&work, &["rev-parse", "HEAD"]).trim().to_string();
+            let file = work.join(".git/refs/remotes/origin/main");
+            std::fs::write(&file, &content).unwrap();
+            let may = |_mode: u32| {
+                #[cfg(unix)]
+                std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(_mode)).unwrap();
+            };
+            if closed {
+                may(0o000);
+            }
+            let done = if side == "Git" {
+                let (done, _, said) = gits(&work, &["push", "-q", "origin", "main"]);
+                if done { Ok(()) } else { Err(said) }
+            } else {
+                let git = native();
+                let location = git.open(&work).unwrap();
+                git.push(&location, "main", None, None).map(drop).map_err(|error| format!("{error:#}"))
+            };
+            may(0o644);
+            if let Err(said) = done {
+                failures.push(format!("{name}, {side}: not reported as done: {said}"));
+            }
+            if gits(&copy.join("server.git"), &["rev-parse", "main"]).1 != mine {
+                failures.push(format!("{name}, {side}: the server has not got it"));
+            }
+            let after = std::fs::read(&file).unwrap_or_default();
+            if after != content.as_bytes() {
+                failures.push(format!("{name}, {side}: the file is now {:?}", String::from_utf8_lossy(&after)));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The tracking reference is symbolic: a push leaves the file as it is, and moves the remote-tracking reference it leads to. Git
+/// also moves a local branch it leads to; ours does not, since the branch can have commits of its own.
+#[test]
+fn a_push_writes_through_a_symbolic_tracking_reference() {
+    let sandbox = Sandbox::new("broken_loose_symbolic");
+    let folder = pair(&sandbox, false);
+    let mut failures = Vec::new();
+    for (index, (target, as_git)) in [
+        ("refs/remotes/origin/other", true),
+        ("refs/remotes/origin/none", true),
+        ("refs/heads/side", false),
+        ("refs/heads/none", false),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let [theirs, ours] = ["git", "ours"].map(|side| {
+            let copy = sandbox.path(&[&format!("{index}-{side}")]);
+            copied(&folder, &copy);
+            let work = copy.join("work");
+            run(&work, &["update-ref", "refs/remotes/origin/other", "HEAD"]);
+            sandbox.write(&work, "new.txt", "new\n");
+            sandbox.commit(&work, "mine");
+            std::fs::write(work.join(".git/refs/remotes/origin/main"), format!("ref: {target}\n")).unwrap();
+            #[cfg(unix)]
+            {
+                let hook = work.join(".git/hooks/reference-transaction");
+                std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+                std::fs::write(&hook, "#!/bin/sh\n{ echo \"[$1]\"; cat; } >> told\n").unwrap();
+                common::make_executable(&hook).unwrap();
+            }
+            work
+        });
+        let ids = |work: &Path, name: &str| gits(work, &["rev-parse", "--verify", "-q", name]).1;
+        let (head, before) = (ids(&ours, "HEAD"), ids(&ours, target));
+        let (pushed, _, said) = gits(&theirs, &["push", "-q", "origin", "main"]);
+        let git = native();
+        let answer = git.push(&git.open(&ours).unwrap(), "main", None, None);
+        if !pushed || answer.is_err() || ids(&ours.parent().unwrap().join("server.git"), "main") != head {
+            failures.push(format!("{target}: Git {pushed} {said}, ours {answer:?}"));
+        }
+        for work in [&theirs, &ours] {
+            let file = std::fs::read_to_string(work.join(".git/refs/remotes/origin/main")).unwrap();
+            if file != format!("ref: {target}\n") {
+                failures.push(format!("{target}: {} has {file:?}", work.display()));
+            }
+        }
+        // (what the hook was told; nothing where ours moves nothing)
+        let [told_theirs, told_ours] =
+            [&theirs, &ours].map(|work| std::fs::read_to_string(work.join("told")).unwrap_or_default());
+        let expected = if *as_git { told_theirs.replace(&ids(&theirs, "HEAD"), &head) } else { String::new() };
+        if told_ours != expected || (cfg!(unix) && !told_theirs.contains(&format!("{target}\n"))) {
+            failures.push(format!("{target}, the hook: Git {told_theirs:?}, ours {told_ours:?}"));
+        }
+        if ids(&theirs, target) != ids(&theirs, "HEAD") {
+            failures.push(format!("{target}: Git itself did not move it"));
+        }
+        let expected = if *as_git { &head } else { &before };
+        if ids(&ours, target) != *expected {
+            failures.push(format!("{target}: ours has {:?}, not {expected:?}", ids(&ours, target)));
+        }
+    }
+    assert!(failures.is_empty(), "{}\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The current branch itself is damaged. For some of these Git 2.56.1 pushes a deletion of the server's branch: ours sends nothing.
+#[test]
+fn a_damaged_current_branch_is_not_fetched_into_or_pushed() {
+    let sandbox = Sandbox::new("broken_loose_current");
+    let folder = pair(&sandbox, true);
+    let id = run(&folder.join("work"), &["rev-parse", "HEAD"]).trim().to_string();
+    let mut failures = Vec::new();
+    for (name, content, _) in contents(&id).into_iter().filter(|(_, _, damaged)| *damaged) {
+        let copy = sandbox.path(&[name]);
+        copied(&folder, &copy);
+        let work = copy.join("work");
+        std::fs::write(work.join(".git/refs/heads/main"), &content).unwrap();
+        let on_the_server = || gits(&copy.join("server.git"), &["for-each-ref"]);
+        let (git, server) = (native(), on_the_server());
+        let answers = |git: &Git| -> anyhow::Result<Vec<(&'static str, anyhow::Result<()>)>> {
+            let location = git.open(&work)?;
+            Ok(vec![
+                ("fetch", git.fetch(&location, &Cancel::new(), None).map(drop)),
+                ("pull", git.pull(&location, None).map(drop)),
+                ("push", git.push(&location, "main", None, None).map(drop)),
+            ])
+        };
+        let before = files(&work);
+        match answers(&git) {
+            Ok(answers) => {
+                for (what, answer) in answers {
+                    match answer {
+                        Ok(()) => failures.push(format!("{name}, {what}: it went on")),
+                        Err(error) => println!("{name}, {what}: {error:#}"),
+                    }
+                }
+            }
+            Err(error) => println!("{name}, open: {error:#}"),
+        }
+        if files(&work) != before {
+            failures.push(format!("{name}: something was written"));
+        }
+        if on_the_server() != server {
+            failures.push(format!("{name}: the server changed"));
+        }
+    }
+    assert!(failures.is_empty(), "{}\n{}", failures.len(), failures.join("\n"));
+}
+
+/// A file that may not be read is no missing one: Git's fetch stops at it too.
+#[cfg(unix)]
+#[test]
+fn a_reference_that_may_not_be_read_stops_a_fetch_as_gits() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new("broken_loose_mode");
+    let folder = pair(&sandbox, true);
+    let work = folder.join("work");
+    let id = run(&work, &["rev-parse", "HEAD"]);
+    for place in PLACES {
+        let file = work.join(".git").join(place);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, &id).unwrap();
+        let may = |mode| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        may(0o000);
+        if std::fs::read(&file).is_ok() {
+            println!("not run: this user reads every file");
+            return;
+        }
+        let git = native();
+        let error = git.fetch(&git.open(&work).unwrap(), &Cancel::new(), None).unwrap_err().to_string();
+        let (done, _, theirs) = gits(&work, &["fetch", "-q"]);
+        let first = theirs.lines().next().unwrap_or_default();
+        assert!(!done && error.starts_with(first), "{place}: Git {done} {theirs:?}, ours {error:?}");
+        may(0o644);
+        if place != "refs/remotes/origin/main" {
+            std::fs::remove_file(&file).unwrap();
+        }
+    }
+}

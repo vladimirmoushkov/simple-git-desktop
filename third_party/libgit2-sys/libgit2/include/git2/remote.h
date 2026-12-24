@@ -1046,6 +1046,15 @@ GIT_EXTERN(int) git_remote_connect_ext(
 	const git_remote_connect_options *opts);
 
 /**
+ * Ask for every wanted object at the next downloads, also for those that are
+ * here: what they lead to may be missing.
+ *
+ * @param remote the remote
+ * @param ask_for_all non-zero to ask for all
+ */
+GIT_EXTERN(void) git_remote_set_ask_for_all(git_remote *remote, int ask_for_all);
+
+/**
  * Download and index the packfile.
  *
  * Connect to the remote if it hasn't been done yet, negotiate with

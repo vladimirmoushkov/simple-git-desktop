@@ -60,6 +60,9 @@ impl GitOperationProgress {
         }
     }
 
+    /// The phase in which the working files are written.
+    const FILES: &str = "Updating files";
+
     /// The operation has entered a phase that must finish (Cancel withdrawn).
     pub fn is_finishing(&self) -> bool {
         self.finishing.load(Ordering::SeqCst)
@@ -83,6 +86,11 @@ impl GitOperationProgress {
             } else {
                 self.operation.enter_finishing(signed.then(|| format!("{}…", self.subject)).as_deref());
             }
+        }
+        // Files are written by an engine that can stop (large files): Cancel is there, also where the operation had none
+        if value.can_cancel && value.phase == Self::FILES {
+            self.finishing.store(false, Ordering::SeqCst);
+            self.operation.offer_cancel();
         }
         let text = match value.phase.as_str() {
             Progress::WAITING => Some(Self::WAITING_TEXT.to_string()),

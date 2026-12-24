@@ -1035,6 +1035,102 @@ static int odb_read_header_1(
 	return passthrough ? GIT_PASSTHROUGH : GIT_ENOTFOUND;
 }
 
+int git_odb__find_packed(struct git_pack_entry *out, git_odb *db, const git_oid *id)
+{
+	size_t i;
+	int error;
+
+	if ((error = git_mutex_lock(&db->lock)) < 0) {
+		git_error_set(GIT_ERROR_ODB, "failed to acquire the odb lock");
+		return error;
+	}
+
+	error = GIT_ENOTFOUND;
+
+	for (i = 0; i < db->backends.length; ++i) {
+		backend_internal *internal = git_vector_get(&db->backends, i);
+
+		error = git_odb_backend_pack__find(out, internal->backend, id);
+
+		if (error != GIT_PASSTHROUGH && error != GIT_ENOTFOUND)
+			break;
+
+		error = GIT_ENOTFOUND;
+	}
+
+	git_mutex_unlock(&db->lock);
+	return error;
+}
+
+/* Whether what was read is the object of this name; frees it when not. */
+static bool is_the_object(git_odb *db, git_rawobj *raw, const git_oid *id)
+{
+	git_object_id_options opts = GIT_OBJECT_ID_OPTIONS_INIT;
+	git_oid hashed;
+
+	opts.object_type = raw->type;
+	opts.oid_type = db->options.oid_type;
+
+	if (git_object_id_from_buffer(&hashed, raw->data, raw->len, &opts) == 0 &&
+	    git_oid_equal(id, &hashed))
+		return true;
+
+	git__free(raw->data);
+	raw->data = NULL;
+	return false;
+}
+
+int git_odb__read_any_copy(git_odb_object **out, git_odb *db, const git_oid *id)
+{
+	git_rawobj raw = { NULL };
+	git_odb_object *object;
+	bool found = false;
+	size_t i;
+
+	if (git_mutex_lock(&db->lock) < 0) {
+		git_error_set(GIT_ERROR_ODB, "failed to acquire the odb lock");
+		return -1;
+	}
+
+	for (i = 0; i < db->backends.length && !found; ++i) {
+		backend_internal *internal = git_vector_get(&db->backends, i);
+		git_odb_backend *b = internal->backend;
+		size_t nth = 0;
+		int error;
+
+		while (!found) {
+			error = git_odb_backend_pack__read_nth_copy(&raw, b, id, &nth);
+
+			if (error == GIT_ENOTFOUND || error == GIT_PASSTHROUGH)
+				break;
+
+			found = !error && is_the_object(db, &raw, id);
+		}
+
+		if (!found && error == GIT_PASSTHROUGH && b->read &&
+		    b->read(&raw.data, &raw.len, &raw.type, b, id) == 0)
+			found = is_the_object(db, &raw, id);
+	}
+
+	git_mutex_unlock(&db->lock);
+
+	if (!found) {
+		git_error_set(GIT_ERROR_ODB, "object %s is damaged, and there is no good copy of it",
+			git_oid_tostr_s(id));
+		return -1;
+	}
+
+	git_error_clear();
+
+	if ((object = odb_object__alloc(id, &raw)) == NULL) {
+		git__free(raw.data);
+		return -1;
+	}
+
+	*out = git_cache_store_raw(odb_cache(db), object);
+	return 0;
+}
+
 int git_odb__read_header_or_object(
 	git_odb_object **out, size_t *len_p, git_object_t *type_p,
 	git_odb *db, const git_oid *id)
@@ -1658,6 +1754,16 @@ int git_odb_write_pack(struct git_odb_writepack **out, git_odb *db, git_indexer_
 		error = git_odb__error_unsupported_in_backend("write pack");
 
 	return error;
+}
+
+void git_odb_set_promisor(git_odb *odb, int promisor)
+{
+	odb->promisor = !!promisor;
+}
+
+void git_odb_set_pack_outside(git_odb *odb, git_pack_outside *outside)
+{
+	odb->outside = outside;
 }
 
 int git_odb_write_multi_pack_index(git_odb *db)

@@ -413,7 +413,7 @@ struct Handle {
 }
 
 /// The object folder of the repository with this common folder and those its alternates name, and theirs.
-fn object_folders(common: &Path) -> Vec<PathBuf> {
+pub(crate) fn object_folders(common: &Path) -> Vec<PathBuf> {
     let real = |folder: PathBuf| std::fs::canonicalize(&folder).unwrap_or(folder);
     let mut folders = vec![real(common.join("objects"))];
     let mut next = 0;
@@ -1478,11 +1478,14 @@ fn branch_state(
     {
         // `# branch.upstream` names the tracking branch even when it is gone (and then there is no `# branch.ab`).
         let full = full.as_str();
+        // (one that is damaged, or leads to nothing that is here, is for Git's status as good as gone, too:
+        // tests/native_broken_loose.rs)
         match repo.find_reference(full) {
             Ok(tracking) => {
-                let upstream_tip =
-                    tracking.peel_to_commit().or_decline("the upstream branch does not point to a commit")?.id();
-                if let Some(tip) = tip.filter(|tip| *tip != upstream_tip) {
+                let upstream_tip = tracking.peel_to_commit().ok().map(|commit| commit.id());
+                if let (Some(tip), Some(upstream_tip)) = (tip, upstream_tip)
+                    && tip != upstream_tip
+                {
                     // The same count as `rev-list --left-right --count`: commits on either side of the merge base.
                     let stop = StopWhen(stop);
                     let (left, right) = Ancestry::open(repo, &stop)
@@ -1498,7 +1501,9 @@ fn branch_state(
                 }
                 upstream_name = Some(short_reference(full));
             }
-            Err(error) if error.code() == git2::ErrorCode::NotFound => upstream_name = Some(short_reference(full)),
+            Err(error) if error.code() == git2::ErrorCode::NotFound || error.class() == git2::ErrorClass::Reference => {
+                upstream_name = Some(short_reference(full))
+            }
             Err(_) => return Err(Decline::new("the upstream branch cannot be read")),
         }
     }
@@ -2051,7 +2056,7 @@ fn collect_changes(
         }
         let mut change = std::mem::replace(&mut changes[row], plain_change(&path));
         let old_path = change.old_path.take();
-        describe_submodule(
+        let decided = describe_submodule(
             repo,
             config,
             &path,
@@ -2062,6 +2067,14 @@ fn collect_changes(
             index,
             &mut exceptions.notes,
         )?;
+        if !decided {
+            // the rest of the status stands; no row that could be acted on
+            let reason = "a submodule's state could not be read: a pattern in it takes more work to match than the \
+                          built-in engine does";
+            exceptions.unread.push(UnreadPath { path, reason: reason.to_string() });
+            gone[row] = true;
+            continue;
+        }
         if change.index_code == '.' && change.worktree_code == '.' {
             // only what changed inside it: with the content left out, Git does not list the submodule
             gone[row] = true;
@@ -2122,7 +2135,8 @@ fn add_unseen_edits(
             if executable_bit_changed(Some(index), directory, path, config_bool(config, "core.filemode")) {
                 edited.push(path.clone());
             } else {
-                let resized = entry.stat.size != 0 && entry.stat.size != metadata.len() as u32;
+                let resized =
+                    entry.stat.size != 0 && entry.stat.size != crate::native_write::size_in_the_index(metadata.len());
                 compared.push(crate::native_stale::Stale { path: path.clone(), resized, seen: None });
             }
             continue;
@@ -2661,7 +2675,7 @@ fn describe_submodule(
     head_tree: Option<&git2::Tree<'_>>,
     index: Option<&IndexFile>,
     notes: &mut Vec<String>,
-) -> Result<(), Decline> {
+) -> Result<bool, Decline> {
     let submodule = repo
         .find_submodule(path)
         .or_decline("a submodule is not declared in .gitmodules, so its state is Git's to read")?;
@@ -2674,9 +2688,11 @@ fn describe_submodule(
             "{path}: a submodule ignore setting is set; its row is listed in full, where Git may leave parts of it out"
         ));
     }
-    let found = repo
-        .submodule_status(submodule.name().or_decline("a submodule's name is not text")?, git2::SubmoduleIgnore::None)
-        .or_decline("a submodule's state cannot be read")?;
+    let name = submodule.name().or_decline("a submodule's name is not text")?;
+    let found = match repo.submodule_status(name, git2::SubmoduleIgnore::None) {
+        Err(error) if error.is_match_limit() => return Ok(false),
+        found => found.or_decline("a submodule's state cannot be read")?,
+    };
     use git2::SubmoduleStatus as S;
     change.is_submodule = true;
     change.commit_moved = found.contains(S::WD_MODIFIED);
@@ -2704,7 +2720,7 @@ fn describe_submodule(
         .and_then(|(index, entry)| index.oid(entry).ok());
     change.head_object = object(in_head);
     change.index_object = object(in_index);
-    Ok(())
+    Ok(true)
 }
 
 /// C#: `WorkspaceChange`: None when the entry is anything but an add, modify, delete, rename, type change or
@@ -3703,6 +3719,9 @@ pub(crate) fn count_changes_inside(git: &Git, directory: &Path) -> Result<usize,
 /// Why libgit2 gave no status. Its words are not shown: they can quote a value of the file it could not parse, and an
 /// address there may hold a password.
 fn unread_status(repo: &Repository, error: &git2::Error) -> Decline {
+    if error.is_match_limit() {
+        return Decline::new(crate::errors::MATCH_LIMIT_READ);
+    }
     let modules = repo.workdir().map(|top| top.join(".gitmodules")).filter(|file| file.is_file());
     let bytes = match modules.as_ref().map(std::fs::read) {
         Some(Err(reason)) => return Decline::new(format!("the file .gitmodules cannot be read ({reason})")),

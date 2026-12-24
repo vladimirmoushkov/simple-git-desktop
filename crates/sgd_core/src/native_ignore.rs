@@ -871,7 +871,13 @@ fn read_file(file: &Path, no_follow: bool) -> Result<Option<Vec<u8>>, Decline> {
     if metadata.len() > FILE_LIMIT {
         return Err(Decline::new(format!("{} is larger than {} MiB", file.display(), FILE_LIMIT / 1024 / 1024)));
     }
-    let bytes = std::fs::read(file).map_err(transient)?;
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        // Git warns and goes on without the file (`native_unreadable_rules.rs`). On Windows the same answer can be
+        // another program holding it, so it stays a read to be tried again.
+        Err(error) if cfg!(unix) && error.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
+        Err(error) => return Err(transient(error)),
+    };
     if bytes.contains(&0) {
         return Err(Decline::new(format!("{} has a NUL byte", file.display())));
     }
@@ -949,7 +955,8 @@ impl Git {
     }
 }
 
-struct IgnoreSetup {
+/// The rules of a checkout, for more than one question.
+pub(crate) struct IgnoreSetup {
     worktree: PathBuf,
     ignore: Ignore,
     index: Option<Arc<IndexFile>>,
@@ -957,7 +964,7 @@ struct IgnoreSetup {
 }
 
 impl IgnoreSetup {
-    fn new(git: &Git, location: &RepositoryLocation) -> Result<IgnoreSetup, Decline> {
+    pub(crate) fn new(git: &Git, location: &RepositoryLocation) -> Result<IgnoreSetup, Decline> {
         use crate::process::OrDecline;
         git.standard_attribute_files_reason()?;
         let worktree = location.worktree_path.as_ref().or_decline("the repository has no working folder")?;
@@ -979,6 +986,17 @@ impl IgnoreSetup {
             .with_left_out(lease.repository(), index.as_deref());
         let fold = config.get_bool("core.ignorecase").unwrap_or(false);
         Ok(IgnoreSetup { worktree: worktree.clone(), ignore, index, fold })
+    }
+
+    /// The untracked files at and below the folder `path`, as the status lists them. None below a link.
+    pub(crate) fn untracked_below(&self, path: &str) -> Result<Option<Walked>, Decline> {
+        self.ignore.walk_scoped(&Tracked::new(self.index.as_deref(), self.fold), 1, &[path.to_string()])
+    }
+
+    /// What the rules say of `path`, whether it is tracked or not. The `.gitignore` files are read when a path below
+    /// their folder is asked about for the first time.
+    pub(crate) fn excludes(&self, path: &str, is_dir: bool) -> Result<bool, Decline> {
+        self.ignore.is_ignored(path, is_dir)
     }
 
     /// The answer for a path that is not text, with a `/` at the end for a folder.

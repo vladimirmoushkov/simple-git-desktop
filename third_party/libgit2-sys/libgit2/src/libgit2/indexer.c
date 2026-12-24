@@ -23,6 +23,7 @@
 #include "zstream.h"
 #include "object.h"
 #include "hashmap_oid.h"
+#include "pack_outside.h"
 
 #define UINT31_MAX (0x7FFFFFFF)
 
@@ -43,7 +44,10 @@ struct git_indexer {
 		pack_committed :1,
 		have_stream :1,
 		have_delta :1,
-		do_verify :1;
+		do_verify :1,
+		promisor :1; /* Simple Git Desktop: README.md, patch 57 */
+	char *promisor_made; /* the file, until the pack is in its place */
+	git_pack_outside *outside; /* Simple Git Desktop: README.md, patch 60 */
 	int fsync_how; /* Simple Git Desktop: README.md, patch 34 */
 	git_oid_t oid_type;
 	struct git_pack_header hdr;
@@ -295,8 +299,9 @@ static int hash_object_stream(git_indexer*idx, git_packfile_stream *stream)
 		if ((read = git_packfile_stream_read(stream, idx->objbuf, sizeof(idx->objbuf))) < 0)
 			break;
 
-		if (idx->do_verify)
-			git_str_put(&idx->entry_data, idx->objbuf, read);
+		if ((idx->do_verify || (idx->outside && idx->entry_type != GIT_OBJECT_BLOB)) &&
+		    git_str_put(&idx->entry_data, idx->objbuf, read) < 0)
+			return -1;
 
 		git_hash_update(&idx->hash_ctx, idx->objbuf, read);
 	} while (read > 0);
@@ -468,6 +473,31 @@ out:
 	return error;
 }
 
+void git_indexer__set_outside(git_indexer *idx, git_pack_outside *outside)
+{
+	idx->outside = outside;
+
+	if (outside)
+		git_pack_outside__begin(outside);
+}
+
+/* An object that the pack has now; `pentry` is in the list of what it has. */
+static int note_object(
+	git_indexer *idx,
+	struct git_pack_entry *pentry,
+	git_object_t type,
+	const char *data,
+	size_t len)
+{
+	pentry->type = (unsigned char)type;
+
+	if (!idx->outside)
+		return 0;
+
+	return git_pack_outside__object(idx->outside,
+		&idx->pack->idx_cache, &pentry->id, type, data, len);
+}
+
 static int store_object(git_indexer *idx)
 {
 	int i, error;
@@ -531,6 +561,10 @@ static int store_object(git_indexer *idx)
 		git_error_set_oom();
 		goto on_error;
 	}
+
+	if (note_object(idx, pentry, idx->entry_type,
+			idx->entry_data.ptr, idx->entry_data.size) < 0)
+		goto on_error;
 
 	git_oid_cpy(&entry->oid, &oid);
 
@@ -618,7 +652,10 @@ static int hash_and_save(git_indexer *idx, git_rawobj *obj, off64_t entry_start)
 	if (crc_object(&entry->crc, &idx->pack->mwf, entry_start, entry_size) < 0)
 		goto on_error;
 
-	return save_entry(idx, entry, pentry, entry_start);
+	if (save_entry(idx, entry, pentry, entry_start) < 0)
+		return -1;
+
+	return note_object(idx, pentry, obj->type, obj->data, obj->len);
 
 on_error:
 	git__free(pentry);
@@ -978,6 +1015,41 @@ static int index_path(git_str *path, git_indexer *idx, const char *suffix)
 	return git_str_oom(path) ? -1 : 0;
 }
 
+void git_indexer__set_promisor(git_indexer *idx, int promisor)
+{
+	idx->promisor = !!promisor;
+}
+
+/*
+ * The empty file that says that the pack is from a promisor remote. One that
+ * is there already belongs to the same pack, and stays whatever happens.
+ */
+static int write_promisor(git_indexer *idx)
+{
+	git_str path = GIT_STR_INIT;
+	int fd, error = -1;
+
+	if (git_str_sets(&path, idx->pack->pack_name) < 0 ||
+	    index_path(&path, idx, ".promisor") < 0)
+		goto done;
+
+	fd = p_open(path.ptr, O_WRONLY | O_CREAT | O_EXCL, idx->mode);
+
+	if (fd >= 0) {
+		idx->promisor_made = git_str_detach(&path);
+		error = p_close(fd);
+	} else if (errno == EEXIST) {
+		error = 0;
+	}
+
+	if (error < 0)
+		git_error_set(GIT_ERROR_OS, "failed to write the promisor file of the pack");
+
+done:
+	git_str_dispose(&path);
+	return error;
+}
+
 /**
  * Rewind the packfile by the trailer, as we might need to fix the
  * packfile by injecting objects at the tail and must overwrite it.
@@ -1055,7 +1127,12 @@ static int inject_object(git_indexer *idx, git_oid *id)
 	git_oid_cpy(&entry->oid, id);
 	idx->off = entry_start + hdr_len + len;
 
-	error = save_entry(idx, entry, pentry, entry_start);
+	if ((error = save_entry(idx, entry, pentry, entry_start)) == 0) {
+		error = note_object(idx, pentry, git_odb_object_type(obj), data, len);
+		/* (they are in the lists now) */
+		if (error < 0)
+			entry = NULL, pentry = NULL;
+	}
 
 cleanup:
 	if (error) {
@@ -1388,6 +1465,10 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
 	if (index_path(&filename, idx, ".idx") < 0)
 		goto on_error;
 
+	/* Before the index: with it, others see the pack */
+	if (idx->promisor && write_promisor(idx) < 0)
+		goto on_error;
+
 	/* Commit file */
 	if (git_filebuf_commit_at(&index_file, filename.ptr) < 0)
 		goto on_error;
@@ -1438,6 +1519,9 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
 	idx->pack_committed = 1;
 
 	git_str_dispose(&filename);
+
+	if (idx->outside)
+		return git_pack_outside__end(idx->outside, idx->name);
 	return 0;
 
 on_error:
@@ -1467,6 +1551,10 @@ void git_indexer_free(git_indexer *idx)
 	git_pack_oidmap_dispose(&idx->pack->idx_cache);
 
 	git_vector_dispose_deep(&idx->deltas);
+
+	if (idx->promisor_made && !idx->pack_committed)
+		p_unlink(idx->promisor_made);
+	git__free(idx->promisor_made);
 
 	git_packfile_free(idx->pack, !idx->pack_committed);
 

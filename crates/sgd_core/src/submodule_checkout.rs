@@ -94,7 +94,14 @@ pub(crate) fn write_new_files(
     guards::refuse_sparse_checkout(&repo, OP)?;
     let workdir = location.worktree_path.clone().expect("checked by open_for_write");
     let changes = changes_between(&repo, None, commit)?;
-    let request = MoveRequest { git, location, operation: OP, wording: CHECKOUT, changes: &changes };
+    let request = MoveRequest {
+        git,
+        location,
+        operation: OP,
+        wording: CHECKOUT,
+        changes: &changes,
+        reading: crate::lfs::store::Reading::new(cancel),
+    };
     let first = worktree_guard::prove_move(&request, &repo, &repo.index().map_err(|e| native_write::fatal(&e))?)?;
     cancel.check()?;
     let mut txn = IndexTxn::begin(&native_write::resolved_folder(&workdir), OP)?;
@@ -108,7 +115,7 @@ pub(crate) fn write_new_files(
     // took back files the engine had not written (G3 H2).
     written.record(&workdir, &changes);
     let git_dir = repo.path().to_path_buf();
-    let applied = worktree_writer::apply_recording(token, &mut txn.index, &written.made).map_err(|stopped| {
+    let applied = txn.move_files_recording(token, &written.made).map_err(|stopped| {
         if stopped.changed {
             native_write::partial_error(
                 OP,
@@ -118,7 +125,7 @@ pub(crate) fn write_new_files(
                 ),
             )
         } else {
-            git_error(format!("fatal: {}; no file was changed", stopped.cause), 128)
+            stopped.unchanged(git_error(format!("fatal: {}; no file was changed", stopped.cause), 128))
         }
     })?;
     txn.commit_if_changed().map_err(|error| {
@@ -164,7 +171,14 @@ pub(crate) fn check_out_detached(
     let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &HOOKS)?;
     let changes = changes_between(&repo, from.filter(|_| emptied.is_none()), target)?;
-    let request = MoveRequest { git, location, operation: OP, wording: CHECKOUT, changes: &changes };
+    let request = MoveRequest {
+        git,
+        location,
+        operation: OP,
+        wording: CHECKOUT,
+        changes: &changes,
+        reading: crate::lfs::store::Reading::new(cancel),
+    };
     let index = match emptied {
         // (its entries would say that the files are there)
         Some(_) => native_write::format_of(&repo)?.new_index(),
@@ -250,8 +264,8 @@ pub(crate) fn check_out_detached(
             return Err(stop(&mut hooks, git_error(text, 128)));
         }
         let applied = match &emptied {
-            Some(written) => worktree_writer::apply_recording(token, &mut txn.index, &written.made),
-            None => worktree_writer::apply(token, &mut txn.index),
+            Some(written) => txn.move_files_recording(token, &written.made),
+            None => txn.move_files(token, None),
         };
         let applied = match applied {
             Ok(applied) => applied,
@@ -259,7 +273,7 @@ pub(crate) fn check_out_detached(
                 let error = if stopped.changed {
                     halfway(stopped.cause)
                 } else {
-                    git_error(format!("fatal: {}; no file was changed", stopped.cause), 128)
+                    stopped.unchanged(git_error(format!("fatal: {}; no file was changed", stopped.cause), 128))
                 };
                 return Err(stop(&mut hooks, error));
             }

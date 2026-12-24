@@ -585,11 +585,12 @@ fn a_line_end_setting_that_git_passes_over_stops_nothing() {
     for (name, line) in [("word", "eol = banana"), ("none", "eol"), ("empty", "eol = \"\""), ("crlf", "eol = CRLF")] {
         let rig = Rig::based(&format!("sc_eol_{name}"));
         rig.both(|d| {
-            write(d, ".gitattributes", "* text\n");
+            write(d, ".gitattributes", "*.txt text\n*.raw working-tree-encoding=utf8\n");
             git_ok(d, &["add", "."]);
             git_dated_ok(d, T0 + 500, &["commit", "-q", "-m", "rules"]);
             git_ok(d, &["switch", "-q", "-c", "further"]);
             write(d, "new.txt", "one\ntwo\n");
+            std::fs::write(d.join("new.raw"), b"\xff\xfea\0\r\n").unwrap();
             git_ok(d, &["add", "."]);
             git_dated_ok(d, T0 + 600, &["commit", "-q", "-m", "a new file"]);
             git_ok(d, &["switch", "-q", "main"]);
@@ -615,7 +616,7 @@ fn a_line_end_setting_that_git_passes_over_stops_nothing() {
 fn an_encoding_without_a_value_stops_and_an_empty_one_does_not() {
     let rig = Rig::based("sc_encoding");
     let rules = "*.set working-tree-encoding\n*.empty working-tree-encoding=\n*.unset -working-tree-encoding\n\
-                 *.none !working-tree-encoding\n";
+                 *.none !working-tree-encoding\n*.utf working-tree-encoding=UTF-8\n";
     rig.both(|d| {
         git_ok(d, &["switch", "-q", "-c", "further"]);
         write(d, "y.set", "stored\n");
@@ -630,8 +631,9 @@ fn an_encoding_without_a_value_stops_and_an_empty_one_does_not() {
         for name in ["x.set", "x.empty", "x.unset", "x.none"] {
             write(d, name, "text\n");
         }
+        std::fs::write(d.join("x.utf"), b"\xff\xfea\0\r\n").unwrap();
     });
-    done(rig.stage("nothing to convert", &["x.empty", "x.unset", "x.none"]));
+    done(rig.stage("nothing to convert", &["x.empty", "x.unset", "x.none", "x.utf"]));
     let (git, _) = rig.run_stage(&rig.changes(&["x.set"]));
     assert!(matches!(&git, Outcome::Git { code: 128, .. }), "{git:?}");
     rig.refused("no encoding", true, &["x.set"], "names no encoding");

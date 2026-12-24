@@ -554,7 +554,7 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     // its reflog is the old one, byte for byte, plus Git's rename entry
     let mut text = old_log.clone();
     text.extend_from_slice(now_line(tip, tip, &who, &message).as_bytes());
-    let mut staged = StagedLog::write(repo.commondir(), &text)?;
+    let mut staged = StagedLog::write(repo.commondir(), &text, &old_log_path)?;
     cancel.check()?;
     refs::refuse_held(&repo, &old_ref_name, OP)?;
 
@@ -759,8 +759,8 @@ fn rename_through_a_temporary_name<'r>(
             .and_then(|()| {
                 let log = log_file(repo.commondir(), &old_ref);
                 log.parent()
-                    .map_or(Ok(()), std::fs::create_dir_all)
-                    .and_then(|()| crate::written::write(&log, old_log))
+                    .map_or(Ok(()), super::sharing::create_folders)
+                    .and_then(|()| super::sharing::write(&log, old_log))
                     .map_err(|e| e.to_string())
             });
         if back.is_ok() {
@@ -1014,7 +1014,14 @@ pub fn switch_branch_with_progress(
     let old_tree = old_commit.as_ref().and_then(|c| c.tree().ok());
     let changes: Vec<Change> = checkout_guards::changes(&repo, old_tree.as_ref(), &new_tree)?;
     drop((new_tree, old_tree, new_commit, old_commit));
-    let request = MoveRequest { git, location, operation: OP, wording: Wording::SWITCH, changes: &changes };
+    let request = MoveRequest {
+        git,
+        location,
+        operation: OP,
+        wording: Wording::SWITCH,
+        changes: &changes,
+        reading: crate::lfs::store::Reading::new(cancel),
+    };
     // the proof, a first time before anything is announced or locked: a refusal here costs nothing, and its token is
     // used again when the index under the lock is what it saw
     let first = worktree_guard::prove_move(&request, &repo, &repo.index().map_err(|e| super::fatal(&e))?)?;
@@ -1107,6 +1114,7 @@ pub fn switch_branch_with_progress(
             ),
         )
     };
+    let can_cancel = token.can_cancel();
     let files_done = |done: usize, total: usize| {
         if let Some(report) = progress {
             report(crate::progress::Progress {
@@ -1114,7 +1122,7 @@ pub fn switch_branch_with_progress(
                 percent: (total > 0).then(|| (done * 100 / total) as i32),
                 completed: Some(done as i64),
                 total: Some(total as i64),
-                can_cancel: false,
+                can_cancel,
                 is_remote: false,
                 detail: None,
             });
@@ -1129,18 +1137,14 @@ pub fn switch_branch_with_progress(
             format!("fatal: the index could not be compared with the files ({}); nothing was changed", error.message());
         return Err(config_text::with_left(stop(&mut hooks, git_error(cause, 128)), &left));
     }
-    let applied = match worktree_writer::apply_with_progress(
-        token,
-        &mut txn.index,
-        progress.map(|_| &files_done as &dyn Fn(usize, usize)),
-    ) {
+    let applied = match txn.move_files(token, progress.map(|_| &files_done as &dyn Fn(usize, usize))) {
         Ok(applied) => applied,
         Err(stopped) => {
             let left = take_back();
             let error = if stopped.changed {
                 halfway(stopped.cause)
             } else {
-                git_error(format!("fatal: {}; no file was changed", stopped.cause), 128)
+                stopped.unchanged(git_error(format!("fatal: {}; no file was changed", stopped.cause), 128))
             };
             return Err(config_text::with_left(stop(&mut hooks, error), &left));
         }
@@ -1403,11 +1407,11 @@ impl KeptLog {
             )));
         }
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(unwritten)?;
+            super::sharing::create_folders(parent).map_err(unwritten)?;
         }
         // beside the kept one, which stays until the whole text is in place
         let whole = self.path.with_extension("whole");
-        crate::written::write(&whole, [&self.text, &there[first..]].concat()).map_err(|error| {
+        super::sharing::write(&whole, &[&self.text, &there[first..]].concat()).map_err(|error| {
             let _ = std::fs::remove_file(&whole);
             unwritten(error)
         })?;

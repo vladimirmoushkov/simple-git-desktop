@@ -1597,11 +1597,13 @@ fn a_working_folder_that_is_a_link_is_not_a_root_to_delete_in() {
 }
 
 /// A Git LFS file that nobody changed, whose content is in no store: Git calls it clean and lets it go. With the rule in a
-/// `.gitattributes`, and with the rule in a file outside the commits, which the move does not see.
+/// `.gitattributes`, outside the commits, or gone by now: the content goes into the store first.
 #[test]
-fn the_only_copy_of_a_git_lfs_content_is_not_removed() {
+fn the_only_copy_of_a_git_lfs_content_is_not_lost() {
     let oid = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"; // (of "hello\n")
-    for file in [".gitattributes", ".git/info/attributes"] {
+    for (file, rule_goes) in
+        [(".gitattributes", false), (".git/info/attributes", false), (".git/info/attributes", true)]
+    {
         let s = sides("wtrm_lfs", &[]);
         write(&s.native, file, "*.bin filter=lfs -text\n");
         write(&s.native, "a.bin", &format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 6\n"));
@@ -1617,9 +1619,15 @@ fn the_only_copy_of_a_git_lfs_content_is_not_removed() {
         git_ok(&folder, &["-c", &clean, "add", "a.bin"]);
         std::thread::sleep(std::time::Duration::from_millis(1100));
         git_ok(&folder, &["-c", &clean, "update-index", "--refresh"]);
+        if rule_goes {
+            std::fs::remove_file(s.native.join(file)).unwrap();
+            assert_eq!(git_ok(&folder, &["status", "--porcelain"]), "", "the premise: Git calls it unchanged");
+        }
         let outcome = native_side(&s, "wt", 0);
-        assert!(!matches!(outcome, Outcome::Done), "{file}: {outcome:?}");
-        assert_eq!(std::fs::read_to_string(folder.join("a.bin")).unwrap(), "hello\n", "{file}");
+        let stored = s.native.join(".git/lfs/objects").join(&oid[..2]).join(&oid[2..4]).join(oid);
+        assert_eq!(outcome, Outcome::Done, "{file} {rule_goes}");
+        assert!(!folder.exists(), "{file} {rule_goes}");
+        assert_eq!(std::fs::read_to_string(stored).unwrap(), "hello\n", "{file} {rule_goes}");
     }
 }
 
@@ -1646,7 +1654,9 @@ fn the_only_copy_of_a_content_with_an_extension_is_not_removed() {
     std::fs::remove_file(s.native.join(".git/info/attributes")).unwrap();
     assert_eq!(git_ok(&folder, &["status", "--porcelain"]), "", "the premise: Git calls it unchanged");
     let outcome = native_side(&s, "wt", 0);
-    assert!(format!("{outcome:?}").contains("only in this folder"), "{outcome:?}");
+    // (what the extension makes of the file is not known here, so the file counts as changed)
+    let said = format!("{outcome:?}");
+    assert!(said.contains("contains modified or untracked files") && said.contains("Nothing was deleted"), "{said}");
     assert_eq!(std::fs::read_to_string(folder.join("a.bin")).unwrap(), "hello\n");
 }
 

@@ -22,6 +22,10 @@
 use super::index_txn::Settings;
 use super::path_removal::reason;
 use super::path_rules;
+use crate::lfs::leaving::{self, State};
+use crate::lfs::pointer;
+use crate::lfs::smudge::Source;
+use crate::lfs::store::Reading;
 use crate::native_patch::convert::{Converter, Plan};
 use crate::object_id::Format;
 use git2::{Index, IndexEntry, IndexTime, Oid, Repository};
@@ -502,6 +506,8 @@ pub(super) struct Job {
     pub size: u64,
     /// An earlier attempt already wrote it: nothing to write, the index entry is made from the file.
     pub already: bool,
+    /// Git LFS: the content comes from this object, and the blob is its pointer.
+    pub lfs: Option<Source>,
 }
 
 pub(super) struct Prepared {
@@ -524,6 +530,8 @@ pub(super) struct Prepared {
     /// something is there); no record is kept, since there is no second try; and the index entries, the files that
     /// failed and the names the disk cannot hold beside another go back to the caller (see [`Applied`]).
     pub first_checkout: bool,
+    /// Heard while the content of a Git LFS file is written, which may take minutes. Other files are written to the end.
+    pub cancel: crate::Cancel,
     /// The index goes with the working folder (see [`Token::without_the_index`]).
     pub index_goes: bool,
 }
@@ -556,6 +564,11 @@ impl Token {
         })
     }
 
+    /// Whether the move has files whose writing a Cancel stops.
+    pub(crate) fn can_cancel(&self) -> bool {
+        self.0.jobs.iter().any(|job| job.lfs.is_some())
+    }
+
     /// The paths the move writes or removes.
     pub fn paths(&self) -> Vec<&str> {
         self.0.jobs.iter().map(|job| job.path.as_str()).collect()
@@ -585,6 +598,15 @@ pub struct Stopped {
     pub created: Vec<PathBuf>,
     /// The folders this move made itself before it stopped (see [`Applied::created_folders`]).
     pub created_folders: Vec<PathBuf>,
+    /// The person's Cancel stopped it.
+    pub cancelled: bool,
+}
+
+impl Stopped {
+    /// The error of a move that changed nothing: that it was cancelled, or `otherwise`.
+    pub(crate) fn unchanged(&self, otherwise: anyhow::Error) -> anyhow::Error {
+        if self.cancelled { crate::Cancelled.into() } else { otherwise }
+    }
 }
 
 /// What a finished move reports.
@@ -744,7 +766,7 @@ pub(super) fn stat_of(meta: &std::fs::Metadata) -> Stat {
             ino: meta.ino() as u32,
             uid: meta.uid(),
             gid: meta.gid(),
-            size: meta.len() as u32,
+            size: super::size_in_the_index(meta.len()),
         }
     }
     #[cfg(not(unix))]
@@ -756,7 +778,7 @@ pub(super) fn stat_of(meta: &std::fs::Metadata) -> Stat {
             ino: 0,
             uid: 0,
             gid: 0,
-            size: meta.len() as u32,
+            size: super::size_in_the_index(meta.len()),
         }
     }
 }
@@ -1079,8 +1101,17 @@ enum Outcome {
     Failed(String),
     /// The disk is full: the move stops.
     Full(String),
+    /// The person cancelled while a large file was written; the file that was there still is. The move stops.
+    Cancelled,
     /// The working folder was replaced by another one: the move stops, nothing more is removed.
     Replaced,
+}
+
+impl Outcome {
+    /// Whether no other file is written after it.
+    fn ends_writing(&self) -> bool {
+        matches!(self, Outcome::Full(_) | Outcome::Cancelled)
+    }
 }
 
 struct Worker<'a> {
@@ -1154,6 +1185,9 @@ impl Lost {
 /// the content, when it cannot be told (and for a submodule).
 fn written_size(prepared: &Prepared, job: &Job) -> u32 {
     let Some((id, mode)) = job.new.filter(|(_, mode)| *mode != GITLINK) else { return 0 };
+    if let Some(source) = &job.lfs {
+        return super::size_in_the_index(source.pointer.size);
+    }
     let Ok(repo) = Repository::open(&prepared.workdir) else { return 0 };
     let Ok(blob) = repo.find_blob(id) else { return 0 };
     if mode == SYMLINK {
@@ -1165,7 +1199,7 @@ fn written_size(prepared: &Prepared, job: &Job) -> u32 {
 
 /// Whether two writes make the same file, byte for byte.
 fn same_file(one: &Job, other: &Job) -> bool {
-    one.new.is_some() && one.new == other.new && one.plan == other.plan
+    one.new.is_some() && one.new == other.new && one.plan == other.plan && one.lfs == other.lfs
 }
 
 /// The entry of `lost` gets the stat of `taker`, the same file under its other spelling. Git's clone writes both, one
@@ -1488,16 +1522,24 @@ impl Worker<'_> {
         let Some((id, mode)) = (if job.already { job.new } else { job.old }) else { return false };
         let Ok(repo) = Repository::open(&self.prepared.workdir) else { return false };
         let Ok(blob) = repo.find_blob(id) else { return false };
+        let plan = job.plan.unwrap_or(Plan::UNTOUCHED);
+        let worktree = self.prepared.converter.to_worktree(plan, blob.content(), id);
+        if std::fs::symlink_metadata(path).is_ok_and(|meta| crate::native_ignore::is_special(&meta.file_type())) {
+            return false;
+        }
+        if job.seen.kind == Kind::File
+            && [blob.content(), &worktree[..]].iter().any(|text| pointer::decode(text).is_some())
+        {
+            // (read to its end: half an answer would call the file changed)
+            let reading = Reading::new(&crate::Cancel::new());
+            return leaving::state(path, blob.content(), &worktree, &reading)
+                .is_ok_and(|state| state != State::Changed);
+        }
         if job.seen.kind == Kind::Link || mode == SYMLINK {
             return std::fs::read_link(path)
                 .is_ok_and(|target| super::worktree_guard::link_bytes(&target) == blob.content());
         }
-        if std::fs::symlink_metadata(path).is_ok_and(|meta| crate::native_ignore::is_special(&meta.file_type())) {
-            return false;
-        }
-        let Ok(bytes) = std::fs::read(path) else { return false };
-        let plan = job.plan.unwrap_or(Plan::UNTOUCHED);
-        bytes == blob.content() || bytes == *self.prepared.converter.to_worktree(plan, blob.content(), id)
+        std::fs::read(path).is_ok_and(|bytes| bytes == blob.content() || bytes == *worktree)
     }
 
     fn parent(&mut self, path: &str) -> Result<PathBuf, String> {
@@ -1649,6 +1691,9 @@ impl Worker<'_> {
         }
         if mode == SYMLINK && self.prepared.first_checkout {
             return self.link_in_place(job, &path, id);
+        }
+        if let Some(source) = &job.lfs {
+            return self.write_large(source, job, &path, id, mode);
         }
         if mode != SYMLINK {
             return self.write_in_place(job, &path, id, mode);
@@ -1866,6 +1911,123 @@ impl Worker<'_> {
                 Outcome::Wrote(entry_from(&job.path, mode, id, Some(&stat_of(&meta))))
             }
             _ => Outcome::WroteUntrusted(entry_from(&job.path, mode, id, None)),
+        }
+    }
+
+    /// A Git LFS file: its content is written under a temporary name in the same folder and is whole, checked and closed
+    /// before the old file goes. The new one then takes the name only while it is free.
+    fn write_large(&self, source: &Source, job: &Job, path: &Path, id: Oid, mode: u32) -> Outcome {
+        let changed = || {
+            Outcome::Kept(format!(
+                "{} changed while {} and was left as it is; it shows as changed",
+                job.path, self.prepared.during
+            ))
+        };
+        // a folder that the proof saw (its files were removed, it may be gone or left empty) is not a change
+        let is_as_seen = |now: &Seen| {
+            self.is_as_seen(now, job, path)
+                || job.seen.kind == Kind::Dir && matches!(now.kind, Kind::Dir | Kind::Missing)
+        };
+        let first = self.prepared.first_checkout;
+        if !first && !is_as_seen(&see(path)) {
+            return changed();
+        }
+        let shows = self.prepared.shows();
+        let temporary = path.with_file_name(temp_name_for(std::process::id(), &job.path));
+        // (the name is ours: made by nobody else, and taken away by nobody else)
+        let gives_up = |error: &std::io::Error, note: &str| {
+            let _ = std::fs::remove_file(&temporary);
+            if crate::lfs::store::was_cancelled(error) {
+                Outcome::Cancelled
+            } else if disk_full(error) {
+                Outcome::Full(format!("{}{note}", reason(error)))
+            } else {
+                Outcome::Failed(format!("{} was not written ({}){note}{shows}", job.path, reason(error)))
+            }
+        };
+        let written = match self.write_beside(source, job, &temporary, mode) {
+            Ok(written) => written,
+            Err((made, error)) => {
+                return if made {
+                    gives_up(&error, "")
+                } else if disk_full(&error) {
+                    Outcome::Full(reason(&error))
+                } else {
+                    Outcome::Failed(format!("{} was not written ({}){shows}", job.path, reason(&error)))
+                };
+            }
+        };
+        // the second look and the delete on one handle (see `write_in_place_with`)
+        let (now, meta, held) = if first { (MISSING, None, None) } else { second_look(path) };
+        if !first && !is_as_seen(&now) {
+            let _ = std::fs::remove_file(&temporary);
+            return changed();
+        }
+        let removes_old = matches!(now.kind, Kind::File | Kind::Link);
+        if removes_old {
+            if let Err(error) = delete_seen(held, path, meta.as_ref()) {
+                return gives_up(&error, "");
+            }
+        } else {
+            drop(held);
+        }
+        if now.kind == Kind::Dir && remove_empty_tree(path).is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            return Outcome::Failed(format!("{} is a folder with files in it and was not replaced", job.path));
+        }
+        let placed = super::failpoint(&format!("worktree:place:{}", job.path))
+            .and_then(|()| super::large_file::move_to_free_name(&temporary, path));
+        if let Err(error) = placed {
+            if taken(&error, path) {
+                let _ = std::fs::remove_file(&temporary);
+                return self.in_the_way(job);
+            }
+            return gives_up(&error, if removes_old { "; the old file is gone" } else { "" });
+        }
+        Made::file(self.made, path);
+        // The rename changes one of the times. Everything else must be the written file's: it could have been saved since
+        let same = |after: &Stat| {
+            let before = stat_of(&written);
+            *after == Stat { ctime: after.ctime, ..before }
+        };
+        match std::fs::symlink_metadata(path) {
+            Ok(after) if same(&stat_of(&after)) => {
+                Made::left(self.made, path, &after);
+                Outcome::Wrote(entry_from(&job.path, mode, id, Some(&stat_of(&after))))
+            }
+            _ => Outcome::WroteUntrusted(entry_from(&job.path, mode, id, None)),
+        }
+    }
+
+    /// The content of `source` in the new file `temporary`, and what that file is like. Err: whether it was made, and why
+    /// it is not whole.
+    fn write_beside(
+        &self,
+        source: &Source,
+        job: &Job,
+        temporary: &Path,
+        mode: u32,
+    ) -> std::result::Result<std::fs::Metadata, (bool, std::io::Error)> {
+        super::failpoint(&format!("worktree:create:{}", job.path)).map_err(|error| (false, error))?;
+        #[cfg(not(unix))]
+        let _ = mode;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(if mode & 0o100 != 0 { 0o777 } else { 0o666 });
+        }
+        let mut file =
+            super::lock_file::create_exclusive_with(temporary, |path| options.open(path)).map_err(|e| (false, e))?;
+        let result = source.write_to(&mut file, &self.prepared.cancel);
+        let written = file.metadata();
+        let closed = crate::written::close(file, temporary);
+        let meta = result.and(closed).and(written).map_err(|error| (true, error))?;
+        if meta.len() == source.pointer.size {
+            Ok(meta)
+        } else {
+            Err((true, std::io::Error::other("another program wrote to it meanwhile")))
         }
     }
 
@@ -2412,7 +2574,7 @@ fn apply_counting(
     let stop = AtomicBool::new(false);
     let stopped = |notices: Vec<String>, cause: String, changed: bool| {
         let Made { files, folders, .. } = Made::take(made);
-        Stopped { notices, cause, changed, created: files, created_folders: folders }
+        Stopped { notices, cause, changed, created: files, created_folders: folders, cancelled: false }
     };
     let mut notices: Vec<String> = Vec::new();
     let mut changed = false;
@@ -2562,7 +2724,7 @@ fn apply_counting(
             make_worker,
             |worker, job| {
                 let outcome = worker.write(job);
-                if matches!(outcome, Outcome::Full(_)) {
+                if outcome.ends_writing() {
                     stop.store(true, Ordering::Relaxed);
                 }
                 outcome
@@ -2584,7 +2746,7 @@ fn apply_counting(
             }
             let mut worker = make_worker();
             let outcome = worker.write(job);
-            if matches!(outcome, Outcome::Full(_)) {
+            if outcome.ends_writing() {
                 stop.store(true, Ordering::Relaxed);
             }
             done.push((job, Some(outcome)));
@@ -2602,7 +2764,7 @@ fn apply_counting(
                     break;
                 }
                 let outcome = worker.write(job);
-                if matches!(outcome, Outcome::Full(_)) {
+                if outcome.ends_writing() {
                     stop.store(true, Ordering::Relaxed);
                 }
                 done.push((job, Some(outcome)));
@@ -2637,7 +2799,7 @@ fn apply_counting(
         } else {
             worker.write(job)
         };
-        if matches!(outcome, Outcome::Full(_)) {
+        if outcome.ends_writing() {
             stop.store(true, Ordering::Relaxed);
         }
         done.push((job, Some(outcome)));
@@ -2649,6 +2811,9 @@ fn apply_counting(
     let mut entries: Vec<IndexEntry> = Vec::new();
     let mut written: Vec<Vec<u8>> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
+    let cancelled = done.iter().any(|(_, answer)| matches!(answer, Some(Outcome::Cancelled)));
+    // (a file that is left as it is was not changed; a write that failed may have taken the old one)
+    changed |= done.iter().any(|(_, answer)| !matches!(answer, None | Some(Outcome::Kept(_) | Outcome::Cancelled)));
     let left_out: HashSet<&str> = clashed.iter().map(String::as_str).collect();
     for (job, answer) in done {
         match answer {
@@ -2684,8 +2849,7 @@ fn apply_counting(
                 entries.push(entry_from(&job.path, mode, id, None));
             }
             Some(Outcome::Full(text)) => full = Some(text),
-            Some(Outcome::Removed) | Some(Outcome::Replaced) => {}
-            None => {}
+            Some(Outcome::Removed | Outcome::Replaced | Outcome::Cancelled) | None => {}
         }
     }
     if cfg!(windows) {
@@ -2697,6 +2861,16 @@ fn apply_counting(
     }
     if let Some(cause) = full {
         return Err(stopped(notices, format!("the disk is full ({cause})"), true));
+    }
+    if cancelled {
+        let stopped = stopped(notices, "it was cancelled".to_string(), changed);
+        if !changed {
+            // the folders for the files that did not come
+            for folder in stopped.created_folders.iter().rev() {
+                let _ = std::fs::remove_dir(folder);
+            }
+        }
+        return Err(Stopped { cancelled, ..stopped });
     }
     if entries.len() < writes.len() {
         return Err(stopped(notices, "the move was stopped".to_string(), true));
@@ -2903,6 +3077,7 @@ mod tests {
                 plan: None,
                 size: 0,
                 already: false,
+                lfs: None,
             })
             .collect();
         let jobs: Vec<&Job> = jobs.iter().collect();
@@ -2959,6 +3134,7 @@ mod tests {
             plan,
             size: 1,
             already: false,
+            lfs: None,
         };
         let plan = |ident| Some(Plan { ident, ..Plan::UNTOUCHED });
         assert!(same_file(&job(0o100644, plan(false)), &job(0o100644, plan(false))));

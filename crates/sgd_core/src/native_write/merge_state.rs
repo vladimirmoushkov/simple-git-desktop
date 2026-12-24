@@ -435,11 +435,13 @@ pub fn write_merge_stop(repo: &Repository, stop: &MergeStop) -> Result<()> {
     // `MERGE_HEAD` first: a stop after it is a merge in progress, whose commit joins both branches
     let heads: String = stop.merge_heads.iter().map(|id| format!("{id}\n")).collect();
     let step = |name: &str| super::failpoint(name).map_err(|e| git_error(format!("fatal: {e}"), 128));
-    write_file(&git.join("MERGE_HEAD"), heads.as_bytes(), None)?;
+    // (Git does not share these three in a shared repository)
+    let write = |name: &str, bytes: &[u8]| super::sharing::as_umask(|| write_file(&git.join(name), bytes, None));
+    write("MERGE_HEAD", heads.as_bytes())?;
     step("merge:head")?;
-    write_file(&git.join("MERGE_MODE"), b"", None)?;
+    write("MERGE_MODE", b"")?;
     step("merge:mode")?;
-    write_file(&git.join("MERGE_MSG"), stop.message.as_bytes(), None)?;
+    write("MERGE_MSG", stop.message.as_bytes())?;
     step("merge:recorded")?;
     set_pseudo(git, Pseudo::OrigHead, stop.head)?;
     if let Some(tree) = stop.auto_merge {

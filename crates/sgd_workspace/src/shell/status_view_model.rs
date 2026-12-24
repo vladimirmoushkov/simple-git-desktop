@@ -14,7 +14,7 @@ use sgd_core::{CHERRY_PICK_IN_PROGRESS, MERGE_IN_PROGRESS};
 use crate::header::operation_line;
 
 use crate::operations::{NoticeAction, OperationTracker};
-use crate::workflow::WorkspaceController;
+use crate::workflow::{WorkspaceController, unread_notice, unread_short};
 
 /// C#: `StatusMode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -31,6 +31,8 @@ struct Shown {
     mode: StatusMode,
     idle_text: SharedString,
     has_notice: bool,
+    /// The idle text in fewer words, where there is such a sentence.
+    idle_short: Option<SharedString>,
     busy_text: SharedString,
     progress: Option<f64>,
     can_cancel: bool,
@@ -91,6 +93,11 @@ impl StatusViewModel {
     /// PARITY §5); else the checkout path, or a prompt when nothing is open.
     pub fn idle_text(&self) -> &SharedString {
         &self.shown.idle_text
+    }
+
+    /// What a row too narrow for the idle text shows in its place (the tooltip keeps the whole).
+    pub fn idle_short(&self) -> Option<&SharedString> {
+        self.shown.idle_short.as_ref()
     }
 
     /// The idle text is a notice (muted), not the checkout path.
@@ -206,6 +213,10 @@ impl StatusViewModel {
             mode,
             idle_text,
             has_notice: notice.is_some(),
+            idle_short: notice.as_ref().zip(session).and_then(|(notice, session)| {
+                let long = unread_notice(&session.status)?;
+                (long == notice.as_ref()).then(|| unread_short(&session.status)).flatten().map(SharedString::from)
+            }),
             // Only what is drawn: an operation that ends before its progress shows changes nothing on screen.
             busy_text: current.filter(|_| busy).map(|operation| operation.text().clone()).unwrap_or_default(),
             progress: current.filter(|_| busy).and_then(|operation| operation.progress()),

@@ -40,8 +40,19 @@ int git_futils_mktmp(git_str *path_out, const char *filename, mode_t mode)
 			return -1;
 
 		/* Note that we open with O_CREAT | O_EXCL */
-		if ((fd = p_open(path_out->ptr, open_flags, mode)) >= 0)
+		if ((fd = p_open(path_out->ptr, open_flags, mode)) >= 0) {
+			/* Simple Git Desktop: README.md, patch 41 */
+			if (p_made(fd, path_out->ptr) < 0) {
+				git_error_set(GIT_ERROR_OS,
+					"failed to set the mode of '%s'", path_out->ptr);
+				p_close(fd);
+				p_unlink(path_out->ptr);
+				git_str_dispose(path_out);
+				return -1;
+			}
+
 			return fd;
+		}
 	}
 
 	git_error_set(GIT_ERROR_OS,
@@ -82,6 +93,14 @@ int git_futils_creat_locked(const char *path, const mode_t mode)
 		default:
 			return -1;
 		}
+	}
+
+	/* Simple Git Desktop: README.md, patch 41 */
+	if (p_made(fd, path) < 0) {
+		git_error_set(GIT_ERROR_OS, "failed to set the mode of '%s'", path);
+		p_close(fd);
+		p_unlink(path);
+		return -1;
 	}
 
 	return fd;
@@ -330,6 +349,13 @@ int git_futils_writebuffer(
 		return fd;
 	}
 
+	/*
+	 * Simple Git Desktop: README.md, patch 41.  A log that gets a line, also
+	 * an older one; whose mode can't be set gets its line all the same.
+	 */
+	if ((flags & O_APPEND) != 0)
+		(void)p_made(fd, path);
+
 	if ((error = p_write(fd, git_str_cstr(buf), git_str_len(buf))) < 0) {
 		git_error_set(GIT_ERROR_OS, "could not write to '%s'", path);
 		(void)p_close(fd);
@@ -427,6 +453,12 @@ GIT_INLINE(int) mkdir_validate_dir(
 		if (p_mkdir(path, mode) < 0) {
 			git_error_set(GIT_ERROR_OS, "failed to make directory '%s'", path);
 			return GIT_EEXISTS;
+		}
+
+		/* Simple Git Desktop: README.md, patch 41 */
+		if (p_made(-1, path) < 0) {
+			git_error_set(GIT_ERROR_OS, "failed to set the mode of '%s'", path);
+			return -1;
 		}
 	}
 
@@ -684,6 +716,13 @@ retry_lstat:
 				if (errno == EEXIST)
 					goto retry_lstat;
 				git_error_set(GIT_ERROR_OS, "failed to make directory '%s'", make_path.ptr);
+				error = -1;
+				goto done;
+			}
+
+			/* Simple Git Desktop: README.md, patch 41 */
+			if (p_made(-1, make_path.ptr) < 0) {
+				git_error_set(GIT_ERROR_OS, "failed to set the mode of '%s'", make_path.ptr);
 				error = -1;
 				goto done;
 			}

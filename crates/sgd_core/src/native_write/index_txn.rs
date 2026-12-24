@@ -23,6 +23,7 @@
 //!   That alone is no reason to write the index (`only_bits_cleared`): a bit saved too early would show the file as
 //!   deleted once it is gone again.
 
+use super::worktree_writer::{self, Applied, MadeList, Stopped, Token};
 use crate::file_mode;
 use crate::object_id::Format;
 use crate::process::unsupported_error;
@@ -312,6 +313,11 @@ impl IndexTxn {
         let dir = super::resolved_folder(dir);
         let repo =
             Repository::open(&dir).map_err(|e| crate::process::git_error(format!("fatal: {}", e.message()), 128))?;
+        // (a checkout that this write has just made, or that of a submodule, was not opened by `open_for_write`)
+        if !super::sharing::knows(&repo) {
+            let config = repo.config().map_err(|e| super::fatal(&e))?;
+            super::sharing::read(&repo, &config, operation)?;
+        }
         IndexTxn::begin_in(repo, operation)
     }
 
@@ -895,6 +901,46 @@ impl IndexTxn {
         done
     }
 
+    /// Carries out the move of `token` ([`worktree_writer::apply`]) in the working folder and in this index. No repository
+    /// owns the index meanwhile: with an owner each entry that is added looks its object up again, though the writer has
+    /// just read it (5,000 loose objects: 70 ms). What else an owner decides about an entry, the spellings of `.git` that
+    /// `core.protectNTFS` and `core.protectHFS` name, the proof has decided for every path before a file changed; the mode
+    /// and a file and a folder of one name are looked at with and without an owner.
+    pub(crate) fn move_files(
+        &mut self,
+        token: Token,
+        progress: Option<&dyn Fn(usize, usize)>,
+    ) -> Result<Applied, Stopped> {
+        self.moved(|index| worktree_writer::apply_with_progress(token, index, progress))
+    }
+
+    /// [`IndexTxn::move_files`] that puts what it creates into `made` while it runs.
+    pub(crate) fn move_files_recording(&mut self, token: Token, made: &MadeList) -> Result<Applied, Stopped> {
+        self.moved(|index| worktree_writer::apply_recording(token, index, made))
+    }
+
+    fn moved(&mut self, work: impl FnOnce(&mut Index) -> Result<Applied, Stopped>) -> Result<Applied, Stopped> {
+        let mut answer = None;
+        let given_back = self.without_repository(|index| {
+            answer = Some(work(index));
+            Ok(())
+        });
+        let stopped = |error: &Error, done: Applied, changed| Stopped {
+            notices: done.notices,
+            cause: format!("the index could not be used ({})", error.message()),
+            changed,
+            cancelled: false,
+            created: done.created,
+            created_folders: done.created_folders,
+        };
+        match (answer, given_back) {
+            (Some(Ok(done)), Err(error)) => Err(stopped(&error, done, true)),
+            (Some(answer), _) => answer,
+            (None, Err(error)) => Err(stopped(&error, Applied::default(), false)),
+            (None, Ok(())) => unreachable!("the work ran"),
+        }
+    }
+
     /// Writes the transaction's index into its copy as the file it is, with no repository behind it. An index that
     /// belongs to a repository smudges its racily clean entries on every write by comparing each of them with its
     /// file through the diff machinery (`truncate_racily_clean`): for 6,000 files dated after the index that was
@@ -1080,7 +1126,7 @@ struct Counts {
 fn stat_differs(meta: &std::fs::Metadata, entry: &IndexEntry, counts: Counts) -> bool {
     let link_entry = entry.mode & 0o170000 == 0o120000;
     let kind_differs = if link_entry { !(meta.file_type().is_symlink() || meta.is_file()) } else { !meta.is_file() };
-    if kind_differs || entry.file_size != meta.len() as u32 {
+    if kind_differs || entry.file_size != super::size_in_the_index(meta.len()) {
         return true;
     }
     if counts.executable && !link_entry && (entry.mode & 0o100 != 0) != file_is_executable(meta) {
@@ -1246,7 +1292,7 @@ pub(crate) fn stat_entry(stat: &std::fs::Metadata, id: Oid) -> IndexEntry {
         mode: 0,
         uid,
         gid,
-        file_size: stat.len() as u32,
+        file_size: super::size_in_the_index(stat.len()),
         id,
         flags: 0,
         flags_extended: 0,

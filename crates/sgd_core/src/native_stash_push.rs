@@ -33,7 +33,9 @@
 use crate::Git;
 use crate::cancel::Cancel;
 use crate::config_value::{self, Choose};
+use crate::errors::Decline;
 use crate::model::{RepositoryLocation, StashPushResult};
+use crate::native_ignore::IgnoreSetup;
 use crate::native_write::checkout_guards::{self, Change};
 use crate::native_write::guards;
 use crate::native_write::hooks::HookSet;
@@ -424,8 +426,26 @@ pub(crate) fn push(
             format!("{} would be changed twice by the same stash; nothing was changed", twice.path),
         ));
     }
-    let request = MoveRequest { git, location, operation: OP, wording: WORDING, changes: &moves };
+    let request = MoveRequest {
+        git,
+        location,
+        operation: OP,
+        wording: WORDING,
+        changes: &moves,
+        reading: crate::lfs::store::Reading::new(cancel),
+    };
     let token = prove_move(&request, &txn.repo, &txn.index)?;
+    // Git cleans before it resets, by the rules as they are now: what a stashed `.gitignore` ignores stays
+    let mut folders = Vec::new();
+    if include_untracked {
+        // (the empty folder of a submodule that is not checked out is the submodule's)
+        let any_case = crate::ref_store::refs::disk_ignores_case(txn.repo.commondir());
+        let paths = txn.index.iter().filter(|entry| entry.mode == GITLINK).map(|entry| entry.path);
+        let submodules = SubmoduleFolders::new(paths, any_case);
+        folders = IgnoreSetup::new(git, location)
+            .and_then(|rules| folders_not_ignored(&rules, &workdir, &submodules))
+            .map_err(|decline| unsupported_error(OP, format!("{decline}; nothing was changed")))?;
+    }
     step("stash:proved")?;
     cancel.check()?;
 
@@ -472,7 +492,7 @@ pub(crate) fn push(
     if let Err(error) = step("stash:files") {
         return Err(taken_back(error));
     }
-    let applied = match worktree_writer::apply(token, &mut txn.index) {
+    let applied = match txn.move_files(token, None) {
         Ok(applied) => applied,
         Err(stopped) => {
             if stopped.changed {
@@ -485,18 +505,14 @@ pub(crate) fn push(
                     ),
                 ));
             }
-            return Err(taken_back(nothing_changed(stopped.cause)));
+            return Err(taken_back(stopped.unchanged(nothing_changed(&stopped.cause))));
         }
     };
     // (the refresh knew nothing of the files the reset writes)
     txn.mark_fresh(applied.written.iter().cloned());
     // `reset --hard` leaves the index with its cache tree primed (HEAD's tree), which Git's own next read uses
-    if include_untracked && applied.notices.is_empty() {
-        // (the empty folder of a submodule that is not checked out is the submodule's)
-        let any_case = crate::ref_store::refs::disk_ignores_case(txn.repo.commondir());
-        let folders = txn.index.iter().filter(|entry| entry.mode == GITLINK).map(|entry| entry.path);
-        let submodules = SubmoduleFolders::new(folders, any_case);
-        remove_empty_untracked_folders(&txn.repo, &workdir, &submodules);
+    if applied.notices.is_empty() {
+        remove_empty_folders(&workdir, &folders);
     }
     let saved = failpoint("stash:index").map_err(|e| e.to_string()).and_then(|()| {
         txn.write_tree().map_err(|e| e.message().to_string())?;
@@ -557,13 +573,18 @@ impl SubmoduleFolders {
     }
 }
 
-/// `git clean -d` after the reset: the untracked folders that hold nothing (the ones an untracked file left empty, and
-/// the ones that were empty) are removed, the deepest first. Ignored folders, links and other repositories stay, and
-/// a folder that is not empty is never touched (`remove_dir` fails on it). `submodules`: the folders that are submodules.
-fn remove_empty_untracked_folders(repo: &Repository, workdir: &Path, submodules: &SubmoduleFolders) {
-    fn walk(repo: &Repository, base: &Path, relative: &str, submodules: &SubmoduleFolders) {
-        let at = if relative.is_empty() { base.to_path_buf() } else { base.join(relative) };
-        let Ok(entries) = std::fs::read_dir(&at) else { return };
+/// The folders `git clean -d` goes into, each before those in it. Ignored folders, links and other repositories stay as they
+/// are, with everything in them (an ignored folder can hold any number of files). `submodules`: the folders that are
+/// submodules.
+fn folders_not_ignored(
+    rules: &IgnoreSetup,
+    workdir: &Path,
+    submodules: &SubmoduleFolders,
+) -> std::result::Result<Vec<String>, Decline> {
+    let mut found: Vec<String> = Vec::new();
+    let mut waiting = vec![String::new()];
+    while let Some(relative) = waiting.pop() {
+        let Ok(entries) = std::fs::read_dir(workdir.join(&relative)) else { continue };
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
@@ -571,28 +592,34 @@ fn remove_empty_untracked_folders(repo: &Repository, workdir: &Path, submodules:
                 continue;
             }
             let child = if relative.is_empty() { name.to_string() } else { format!("{relative}/{name}") };
-            let path = base.join(&child);
-            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-            if !meta.is_dir() || meta.file_type().is_symlink() || crate::native::is_reparse_point(&path) {
+            let path = workdir.join(&child);
+            if !is_plain_folder(&path) || submodules.holds(&child) || path.join(".git").exists() {
                 continue;
             }
-            if submodules.holds(&child) || path.join(".git").exists() {
-                continue;
-            }
-            // a folder that is ignored as a whole stays as it is, and nothing in it is looked at (Git's clean does not
-            // enter it either: an ignored folder can hold any number of files)
-            if repo.status_should_ignore(Path::new(&format!("{child}/"))).unwrap_or(true) {
-                continue;
-            }
-            let _ = crate::native_write::failpoint(&format!("stash:folder:{child}"));
-            walk(repo, base, &child, submodules);
-            let empty = std::fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_none());
-            if empty {
-                let _ = std::fs::remove_dir(&path);
+            if !rules.excludes(&child, true)? {
+                found.push(child.clone());
+                waiting.push(child);
             }
         }
     }
-    walk(repo, workdir, "", submodules);
+    Ok(found)
+}
+
+fn is_plain_folder(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) && !crate::native::is_reparse_point(path)
+}
+
+/// Removes those of `folders` that hold nothing (the ones an untracked file left empty, and the ones that were empty), the
+/// deepest first. One that is not empty is never touched (`remove_dir` fails on it).
+fn remove_empty_folders(workdir: &Path, folders: &[String]) {
+    for folder in folders.iter().rev() {
+        let path = workdir.join(folder);
+        let _ = failpoint(&format!("stash:folder:{folder}"));
+        let empty = std::fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_none());
+        if empty && is_plain_folder(&path) {
+            let _ = std::fs::remove_dir(&path);
+        }
+    }
 }
 
 /// The Git folder `forget_record` takes, for a caller that has a repository.

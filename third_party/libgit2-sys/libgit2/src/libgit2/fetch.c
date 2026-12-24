@@ -103,7 +103,8 @@ static int mark_local(git_remote *remote)
 		/* If we have the object, mark it so we don't ask for it.
 		   However if we are unshallowing or changing history
 		   depth, we need to ask for it even though the head
-		   exists locally. */
+		   exists locally. The caller says so, too, when an object
+		   is here and something that it needs is not. */
 		/*
 		 * Simple Git Desktop: the first object that is missing makes
 		 * the object store look for new packs, as before. The others
@@ -111,6 +112,7 @@ static int mark_local(git_remote *remote)
 		 * once for every reference a clone or a fetch is new to.
 		 */
 		if (remote->nego.depth == GIT_FETCH_DEPTH_FULL && !cut &&
+		    !remote->ask_for_all &&
 		    git_odb_exists_ext(odb, &head->oid,
 			refreshed ? GIT_ODB_LOOKUP_NO_REFRESH : 0)) {
 			head->local = 1;

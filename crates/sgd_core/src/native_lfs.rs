@@ -85,8 +85,18 @@ pub(crate) fn change_is_settled(changed: i128, started: SystemTime) -> bool {
     }
 }
 
-/// What a cached digest was computed from.
-type Stamp = (u64, SystemTime, i128);
+/// What a digest was computed from.
+pub(crate) type Stamp = (u64, SystemTime, i128);
+
+pub(crate) fn stamp_of(file: &Path, metadata: &std::fs::Metadata) -> Option<Stamp> {
+    Some((metadata.len(), metadata.modified().ok()?, change_stamp(file, metadata)?))
+}
+
+/// Whether the stamp vouches for what was read from `started` on: a file may be written again within the clock tick of
+/// its times (Git's racy rule).
+pub(crate) fn is_settled(stamp: Stamp, started: SystemTime) -> bool {
+    stamp.1.checked_add(RACY_MARGIN).is_some_and(|settled| settled <= started) && change_is_settled(stamp.2, started)
+}
 
 /// Digests of working files already computed, by path, size, modification time and change time. Bounded.
 #[derive(Default)]
@@ -142,8 +152,7 @@ impl LfsCache {
     pub(crate) fn digest(&self, key: &str, file: &Path, stop: &dyn Fn() -> bool) -> Option<(String, u64)> {
         let metadata = std::fs::metadata(file).ok()?;
         let size = metadata.len();
-        let modified = metadata.modified().ok()?;
-        let stamp = change_stamp(file, &metadata).map(|changed| (size, modified, changed));
+        let stamp = stamp_of(file, &metadata);
         if let Some(digest) = stamp.and_then(|stamp| self.get(key, stamp)) {
             return Some((digest, size));
         }
@@ -153,13 +162,8 @@ impl LfsCache {
         // (Git's racy rule): remember only what the stamps vouch for, that is, times older than the hashing
         // by the margin.
         if let Some(stamp) = stamp
-            && modified.checked_add(RACY_MARGIN).is_some_and(|settled| settled <= started)
-            && change_is_settled(stamp.2, started)
-            && std::fs::metadata(file).ok().is_some_and(|after| {
-                after.len() == size
-                    && after.modified().ok() == Some(modified)
-                    && change_stamp(file, &after) == Some(stamp.2)
-            })
+            && is_settled(stamp, started)
+            && std::fs::metadata(file).ok().and_then(|after| stamp_of(file, &after)) == Some(stamp)
         {
             self.put(key, stamp, digest.clone());
         }

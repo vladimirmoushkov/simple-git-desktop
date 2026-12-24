@@ -33,6 +33,7 @@ typedef struct {
 	size_t dir_root; /* offset in dir to repo root */
 	int ignore_case;
 	int depth;
+	git_match_budget budget; /* of the matches of one walk, or one question */
 } git_ignores;
 
 extern int git_ignore__for_path(

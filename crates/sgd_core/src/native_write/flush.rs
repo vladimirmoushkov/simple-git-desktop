@@ -406,6 +406,7 @@ pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: a plain C function that keeps two functions which live as long as the process.
     ONCE.call_once(|| unsafe { p_fsync_set_policy(wanted, flush) });
+    super::sharing::start();
 }
 
 // ------------------------------------------------------------------------------------------ the engine's own files
@@ -428,6 +429,10 @@ pub(crate) enum Own {
     MergeState,
     /// `CHERRY_PICK_HEAD`: empty, Git can neither go on nor abort.
     PickHead,
+    /// A content put into the store of Git LFS: the working file that held it, perhaps its only copy, goes after that.
+    /// (git-lfs flushes none.) So it is on the disk itself, whatever `core.fsyncMethod` says: that setting is about files
+    /// that Git can make again or that are still elsewhere.
+    LargeFile,
     /// `ORIG_HEAD` and `AUTO_MERGE`: nothing here undoes or aborts by them.
     PseudoReference,
 }
@@ -438,6 +443,10 @@ pub(crate) fn file(file: &std::fs::File, what: Own) -> std::io::Result<()> {
         return Ok(());
     }
     note(&format!("{what:?}"));
+    if what == Own::LargeFile {
+        super::failpoint("lfs:flush")?;
+        return if NOTHING.get() { Ok(()) } else { by_handle(file, FILE) };
+    }
     now(file)
 }
 

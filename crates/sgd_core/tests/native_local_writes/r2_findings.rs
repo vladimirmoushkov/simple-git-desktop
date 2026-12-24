@@ -171,6 +171,7 @@ fn l5_removing_a_worktree_with_local_changes_says_gits_sentence() {
             operation: "remove a worktree",
             wording: Wording::REMOVE_WORKTREE,
             changes: &changes,
+            reading: sgd_core::native_write::worktree_guard::Reading::new(&sgd_core::Cancel::new()),
         };
         let error = prove_move(&request, &repo, &repo.index().unwrap()).err().expect("refused");
         // Git prints the folder as it resolved it (8.3 short names on this machine): the sentence around it is compared

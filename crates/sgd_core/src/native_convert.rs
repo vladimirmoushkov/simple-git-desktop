@@ -91,35 +91,30 @@ pub(super) struct Inward {
 
 /// `core.autocrlf` of `config`. None for a value Git would reject.
 pub(super) fn autocrlf(config: &git2::Config) -> Option<AutoCrlf> {
-    let Ok(entry) = config.get_entry("core.autocrlf") else { return Some(AutoCrlf::False) };
-    // `[core] autocrlf` with no value is true. (Reading such an entry's value panics: ask `has_value` first. `value`
-    // returns an Option in git2 0.20 and a Result in 0.21, so the bytes are decoded here.)
-    if !entry.has_value() {
-        return Some(AutoCrlf::True);
-    }
-    match std::str::from_utf8(entry.value_bytes()).ok() {
-        None => None,
-        Some(value) if value.eq_ignore_ascii_case("input") => Some(AutoCrlf::Input),
-        Some(_) => match config.get_bool("core.autocrlf") {
-            Ok(true) => Some(AutoCrlf::True),
-            Ok(false) => Some(AutoCrlf::False),
-            Err(_) => None,
-        },
-    }
+    let flag = |on| if on { AutoCrlf::True } else { AutoCrlf::False };
+    Some(flag_or_word(config, "core.autocrlf", flag, ("input", AutoCrlf::Input))?.unwrap_or(AutoCrlf::False))
 }
 
-/// Whether `core.safecrlf` is a value Git accepts (`true`, `false`, `warn`, a bare name). `git diff` converts without
-/// dying whatever the value is: it only warns on stderr, so the setting does not change the patch.
-pub(super) fn safecrlf_is_valid(config: &git2::Config) -> bool {
-    let Ok(entry) = config.get_entry("core.safecrlf") else { return true };
-    if !entry.has_value() {
-        return true;
+/// `core.safecrlf` of `config`. None for a value Git would reject. (`git diff` only warns, whatever it says.)
+pub(super) fn safecrlf(config: &git2::Config) -> Option<SafeCrlf> {
+    let flag = |on| if on { SafeCrlf::Die } else { SafeCrlf::Off };
+    Some(flag_or_word(config, "core.safecrlf", flag, ("warn", SafeCrlf::Warn))?.unwrap_or(SafeCrlf::Warn))
+}
+
+/// A setting that is a flag or one word more; Some(None) when it is not set. The last one counts, but Git reads them all and
+/// stops at any that it does not know, so that is None here.
+fn flag_or_word<T: Copy>(
+    config: &git2::Config,
+    key: &str,
+    flag: impl Fn(bool) -> T,
+    (word, its_meaning): (&str, T),
+) -> Option<Option<T>> {
+    let mut last = None;
+    for setting in crate::config_value::all(config, key).ok()? {
+        let is_word = setting.value.as_deref().is_some_and(|value| value.eq_ignore_ascii_case(word.as_bytes()));
+        last = Some(if is_word { its_meaning } else { flag(setting.flag().ok()?) });
     }
-    match std::str::from_utf8(entry.value_bytes()).ok() {
-        None => false,
-        Some(value) if value.eq_ignore_ascii_case("warn") => true,
-        Some(_) => config.get_bool("core.safecrlf").is_ok(),
-    }
+    Some(last)
 }
 
 /// The conversion Git applies to `path` on its way in. A `Decline` says why not,
@@ -139,32 +134,49 @@ pub(super) fn action_for(
         }
         resolved = resolved.without("filter");
     }
-    // `ident` and `filter` change the content when they are set to something; unset (`-ident`, which the `binary` macro does
-    // not set) is the same as absent.
-    for name in ["ident", "filter"] {
-        if !matches!(resolved.get(name), Setting::Unspecified | Setting::Unset) {
+    if is_ident(&resolved) {
+        return Err(Decline::new(format!(
+            "the `ident` attribute applies to {path}: Git converts the file with it, which this reading does not"
+        )));
+    }
+    match unconverted(&resolved) {
+        None => {}
+        Some(Unconverted { attribute: "working-tree-encoding", value }) if value.is_empty() => {
             return Err(Decline::new(format!(
-                "the `{name}` attribute applies to {path}: Git converts the file with it, which this reading does not"
+                "the `working-tree-encoding` attribute of {path} names no encoding, which stops Git too"
             )));
         }
-    }
-    if let Some(encoding) = encoding_outside(&resolved) {
-        return Err(Decline::new(if encoding.is_empty() {
-            format!("the `working-tree-encoding` attribute of {path} names no encoding, which stops Git too")
-        } else {
-            format!("Git converts {path} from the “{encoding}” text encoding, which this reading does not")
-        }));
+        Some(Unconverted { attribute, .. }) => {
+            return Err(Decline::new(format!(
+                "the `{attribute}` attribute applies to {path}: Git converts the file with it, which this reading does not"
+            )));
+        }
     }
     let autocrlf = autocrlf(config).ok_or_else(|| Decline::new("core.autocrlf has a value Git would reject"))?;
     Ok(Inward { lfs, lines: line_ends(&resolved, autocrlf) })
 }
 
+/// Whether `$Id$` is expanded: the attribute is there without a value. With one it says nothing.
+pub(crate) fn is_ident(resolved: &super::attributes::Resolved) -> bool {
+    resolved.get("ident") == Setting::Set
+}
+
+/// The `filter` or the `working-tree-encoding` that applies to a file. (A `filter` without a value names none. An empty one
+/// does: Git runs the commands of `[filter ""]`.)
+pub(crate) fn unconverted(resolved: &super::attributes::Resolved) -> Option<Unconverted> {
+    if let Setting::Value(value) = resolved.get("filter") {
+        return Some(Unconverted { attribute: "filter", value });
+    }
+    encoding_outside(resolved).map(|value| Unconverted { attribute: "working-tree-encoding", value })
+}
+
 /// The encoding that `working-tree-encoding` names for the working folder. None: nothing is converted, which an empty name
-/// says, too. An empty text: the attribute stands without a value, and Git stops for such a file.
+/// says, too, and UTF-8, the encoding in the repository: Git stores such a file as it is, valid or not. An empty text: the
+/// attribute stands without a value, and Git stops for such a file.
 pub(crate) fn encoding_outside(resolved: &super::attributes::Resolved) -> Option<String> {
     match resolved.get("working-tree-encoding") {
         Setting::Set => Some(String::new()),
-        Setting::Value(name) => Some(name).filter(|name| !name.is_empty()),
+        Setting::Value(name) => Some(name).filter(|name| !["", "utf-8", "utf8"].contains(&&*name.to_ascii_lowercase())),
         Setting::Unset | Setting::Unspecified => None,
     }
 }
@@ -351,23 +363,7 @@ impl Converter {
             AutoCrlf::Input => End::Lf,
             AutoCrlf::False => core_eol,
         };
-        if !safecrlf_is_valid(config) {
-            return Err("core.safecrlf has a value Git would reject".to_string());
-        }
-        let safecrlf = match config.get_entry("core.safecrlf") {
-            Err(_) => SafeCrlf::Warn,
-            Ok(entry) if !entry.has_value() => SafeCrlf::Die,
-            Ok(entry) if std::str::from_utf8(entry.value_bytes()).is_ok_and(|v| v.eq_ignore_ascii_case("warn")) => {
-                SafeCrlf::Warn
-            }
-            Ok(_) => {
-                if config.get_bool("core.safecrlf") == Ok(true) {
-                    SafeCrlf::Die
-                } else {
-                    SafeCrlf::Off
-                }
-            }
-        };
+        let safecrlf = safecrlf(config).ok_or("core.safecrlf has a value Git would reject")?;
         Ok(Converter { autocrlf, own_end, safecrlf })
     }
 
@@ -379,13 +375,10 @@ impl Converter {
     /// What the resolved attributes of a path ask for. Err when a `filter` or a
     /// `working-tree-encoding` applies (named, so the caller can say which).
     pub(crate) fn plan(&self, resolved: &super::attributes::Resolved) -> Result<Plan, Unconverted> {
-        if let Setting::Value(value) = resolved.get("filter") {
-            return Err(Unconverted { attribute: "filter", value });
+        if let Some(unconverted) = unconverted(resolved) {
+            return Err(unconverted);
         }
-        if let Some(value) = encoding_outside(resolved) {
-            return Err(Unconverted { attribute: "working-tree-encoding", value });
-        }
-        Ok(Plan { lines: line_ends(resolved, self.autocrlf), ident: matches!(resolved.get("ident"), Setting::Set) })
+        Ok(Plan { lines: line_ends(resolved, self.autocrlf), ident: is_ident(resolved) })
     }
 
     fn end_outside(&self, lines: LineEnds) -> End {
@@ -427,19 +420,23 @@ impl Converter {
         Ok(if plan.ident { ident_to_git(bytes) } else { bytes })
     }
 
-    /// `core.safecrlf=true`: stops when a checkout of what is stored would not give the file back. `with_lf` says whether the
-    /// file's CRLFs are stored as LFs.
+    /// `core.safecrlf=true` stops for a file that a checkout would not give back as it is:
+    /// - "LF would be replaced by CRLF": it has an LF without a CR, and a checkout would write CRLF for it;
+    /// - "CRLF would be replaced by LF": its CRLFs are stored as LFs (`with_lf`), and a checkout would write LF.
+    ///
+    /// Else nothing changes: a rule for text leaves binary content alone, and CRLFs that stay because of the index's copy come
+    /// back.
     fn check_round_trip(&self, lines: LineEnds, path: &str, file: &Stats, with_lf: bool) -> Result<(), Stopped> {
         let stored = if with_lf { Stats { paired: 0, lone_lf: file.lone_lf + file.paired, ..*file } } else { *file };
-        let (changes, from, to) = if self.added_cr(lines, || stored) > 0 {
-            (file.lone_lf > 0, "LF", "CRLF")
+        let writes_crlf = self.added_cr(lines, || stored) > 0;
+        let (from, to) = if writes_crlf && file.lone_lf > 0 {
+            ("LF", "CRLF")
+        } else if with_lf && !writes_crlf {
+            ("CRLF", "LF")
         } else {
-            (with_lf, "CRLF", "LF")
+            return Ok(());
         };
-        if changes {
-            return Err(Stopped::Safecrlf(format!("{from} would be replaced by {to} in {path}")));
-        }
-        Ok(())
+        Err(Stopped::Safecrlf(format!("{from} would be replaced by {to} in {path}")))
     }
 
     /// Blob content on its way out to the working folder (`ident`, then line ends).
@@ -457,18 +454,46 @@ impl Converter {
         if added == 0 {
             return out;
         }
-        let mut converted = Vec::with_capacity(out.len() + added);
-        for line in out.split_inclusive(|byte| *byte == b'\n') {
-            match line.strip_suffix(b"\n").filter(|text| !text.ends_with(b"\r")) {
-                Some(text) => {
-                    converted.extend_from_slice(text);
-                    converted.extend_from_slice(b"\r\n");
-                }
-                None => converted.extend_from_slice(line),
-            }
-        }
-        Cow::Owned(converted)
+        Cow::Owned(with_crlf(&out, added))
     }
+}
+
+/// `content` with a CR before each LF that has none; every other byte stays. `added` says how many there are (`gather`), so
+/// the result is allocated once.
+fn with_crlf(content: &[u8], added: usize) -> Vec<u8> {
+    let mut written = vec![0; content.len() + added];
+    let (mut length, mut previous) = (0, 0);
+    // Eight bytes without an LF are copied at once. Of the forms measured with lines of 2, of up to 5, 60 and 200, and of
+    // 5,000 letters this one was never far from the fastest: a copy for each line loses with short lines, one byte after the
+    // other with long ones.
+    for block in content.chunks(8) {
+        if let Ok(word) = <[u8; 8]>::try_from(block)
+            && !has_line_feed(u64::from_ne_bytes(word))
+        {
+            written[length..length + 8].copy_from_slice(block);
+            length += 8;
+            previous = block[7];
+            continue;
+        }
+        for &byte in block {
+            if byte == b'\n' && previous != b'\r' {
+                written[length] = b'\r';
+                length += 1;
+            }
+            written[length] = byte;
+            length += 1;
+            previous = byte;
+        }
+    }
+    written
+}
+
+/// Whether one of the eight bytes is an LF: XOR makes it zero, and only from a zero byte does taking 1 off each byte borrow
+/// into the top bit of a byte that had none.
+fn has_line_feed(word: u64) -> bool {
+    const ONES: u64 = u64::from_ne_bytes([1; 8]);
+    let bytes = word ^ (ONES * b'\n' as u64);
+    bytes.wrapping_sub(ONES) & !bytes & (ONES << 7) != 0
 }
 
 /// The CR of every CRLF dropped, in place (a CR alone stays).
@@ -632,6 +657,41 @@ mod tests {
         assert_eq!(stored(EVERYTHING, b"a\r\nb\rc\r\n", None), b"a\nb\rc\n");
         assert_eq!(stored(None, b"a\r\n", None), b"a\r\n");
         assert_eq!(stored(EVERYTHING, b"", None), b"");
+    }
+
+    /// Every place of an LF, and of a CR in front of it, around the end of a block.
+    #[test]
+    fn an_lf_gets_its_cr_wherever_a_block_ends() {
+        for length in 0..40 {
+            for at in 0..=length {
+                for text in [&b"\n"[..], b"\r\n", b"\n\n", b"\r\r\n", b"\n\r"] {
+                    let mut content = vec![b'x'; length];
+                    content.splice(at..at, text.iter().copied());
+                    let mut wanted = Vec::new();
+                    for (place, byte) in content.iter().enumerate() {
+                        if *byte == b'\n' && (place == 0 || content[place - 1] != b'\r') {
+                            wanted.push(b'\r');
+                        }
+                        wanted.push(*byte);
+                    }
+                    let added = gather(&content).lone_lf;
+                    let written = with_crlf(&content, added);
+                    assert_eq!(written, wanted, "{length} {at} {text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_feed_is_found_among_eight_bytes_of_any_value() {
+        for other in 0..=255u8 {
+            assert_eq!(has_line_feed(u64::from_ne_bytes([other; 8])), other == b'\n');
+            for place in 0..8 {
+                let mut bytes = [other; 8];
+                bytes[place] = b'\n';
+                assert!(has_line_feed(u64::from_ne_bytes(bytes)), "{bytes:?}");
+            }
+        }
     }
 
     #[test]

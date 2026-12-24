@@ -402,3 +402,26 @@ fn f11_a_stale_lfs_entry_is_compared_with_its_pointer_too() {
     let got = assert_same(&path, "the same bytes rewritten");
     assert!(got.changes.iter().any(|c| c.path == "a.dat" && c.worktree_code == 'M'), "{got:?}");
 }
+
+/// Git's index has 2 GiB as the size of a file of 4 GiB, as it has 32 bits for it and 0 means something else. The file has no
+/// content and takes no room.
+#[cfg(unix)]
+#[test]
+fn a_file_of_4_gib_that_nobody_changed_is_clean() {
+    let sandbox = Sandbox::new("lfs_four_gib");
+    let path = lfs_repository(&sandbox);
+    let four = std::fs::File::create(path.join("four.bin")).unwrap();
+    four.set_len(1 << 32).unwrap();
+    four.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(10)).unwrap();
+    drop(four);
+    // (hashing 4 GiB is not what is tested: the pointer is made up)
+    let pointer =
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 4294967296\n", "a".repeat(64));
+    sandbox.write(&path, ".git/pointer", &pointer);
+    run(&path, &["config", "--unset", "filter.lfs.process"]);
+    run(&path, &["-c", "filter.lfs.clean=cat > /dev/null; cat .git/pointer", "add", "four.bin"]);
+    run(&path, &["commit", "--quiet", "-m", "four"]);
+    assert!(run(&path, &["ls-files", "--debug", "four.bin"]).contains("size: 2147483648"), "the premise");
+    let got = assert_same(&path, "4 GiB");
+    assert!(got.changes.is_empty() && got.unread.is_empty(), "{got:?}");
+}

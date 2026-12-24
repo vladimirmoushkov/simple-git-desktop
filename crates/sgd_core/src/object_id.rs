@@ -72,6 +72,7 @@ pub(crate) fn format_from_an_include(own: &git2::Config) -> Result<Option<String
     // (no version is the version 0)
     let mut read = [Some(b"0".to_vec()), None, None];
     let mut meant = read.clone();
+    let mut files = [const { None }; 3];
     // (one pass over all entries: a pattern for each name made the open of a repository with many branches a third slower)
     own.entries(None)?.for_each(|entry| {
         let Some(at) = NAMES.iter().position(|name| name.as_bytes() == entry.name_bytes()) else { return };
@@ -80,19 +81,14 @@ pub(crate) fn format_from_an_include(own: &git2::Config) -> Result<Option<String
             meant[at] = value.clone();
         }
         read[at] = value;
+        files[at] = entry.origin_path_bytes().map(|path| String::from_utf8_lossy(path).into_owned());
     })?;
     let Some(at) = (0..NAMES.len()).find(|&at| read[at] != meant[at]) else { return Ok(None) };
-    let mut files = Vec::new();
-    own.entries(Some("^include(if\\..*)?\\.path$"))?.for_each(|entry| {
-        if entry.has_value() {
-            files.push(String::from_utf8_lossy(entry.value_bytes()).into_owned());
-        }
-    })?;
     Ok(Some(format!(
-        "{} is set in a file that the repository's config includes ({}). Git does not take this setting from an included \
-         file: remove the line there",
+        "{} is set in {}, a file that the repository's config includes. Git does not take this setting from an included file: \
+         remove the line there",
         NAMES[at],
-        files.join(", ")
+        files[at].as_deref().unwrap_or("another file")
     )))
 }
 

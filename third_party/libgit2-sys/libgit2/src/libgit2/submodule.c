@@ -74,7 +74,7 @@ static int submodule_load_each(const git_config_entry *entry, void *payload);
 static int submodule_read_config(git_submodule *sm, git_config *cfg);
 static int submodule_load_from_wd_lite(git_submodule *);
 static void submodule_get_index_status(unsigned int *, git_submodule *);
-static void submodule_get_wd_status(unsigned int *, git_submodule *, git_repository *, git_submodule_ignore_t);
+static int submodule_get_wd_status(unsigned int *, git_submodule *, git_repository *, git_submodule_ignore_t);
 static void submodule_update_from_index_entry(git_submodule *sm, const git_index_entry *ie);
 static void submodule_update_from_head_data(git_submodule *sm, mode_t mode, const git_oid *id);
 static int path_is_valid(git_repository *repo, const char *path);
@@ -1850,6 +1850,7 @@ int git_submodule__status(
 	git_submodule_ignore_t ign)
 {
 	unsigned int status;
+	int error;
 	git_repository *smrepo = NULL;
 
 	if (ign == GIT_SUBMODULE_IGNORE_UNSPECIFIED)
@@ -1894,9 +1895,12 @@ int git_submodule__status(
 	status = GIT_SUBMODULE_STATUS__CLEAR_INTERNAL(sm->flags);
 
 	submodule_get_index_status(&status, sm);
-	submodule_get_wd_status(&status, sm, smrepo, ign);
+	error = submodule_get_wd_status(&status, sm, smrepo, ign);
 
 	git_repository_free(smrepo);
+
+	if (error < 0)
+		return error;
 
 	*out_status = status;
 
@@ -2424,12 +2428,13 @@ static void submodule_get_index_status(unsigned int *status, git_submodule *sm)
 }
 
 
-static void submodule_get_wd_status(
+static int submodule_get_wd_status(
 	unsigned int *status,
 	git_submodule *sm,
 	git_repository *sm_repo,
 	git_submodule_ignore_t ign)
 {
+	int error;
 	const git_oid *index_oid = git_submodule_index_id(sm);
 	const git_oid *wd_oid =
 		(sm->flags & GIT_SUBMODULE_STATUS__WD_OID_VALID) ? &sm->wd_oid : NULL;
@@ -2456,7 +2461,7 @@ static void submodule_get_wd_status(
 
 	/* if we have no repo, then we're done */
 	if (!sm_repo)
-		return;
+		return 0;
 
 	/* the diffs below could be optimized with an early termination
 	 * option to the git_diff functions, but for now this is sufficient
@@ -2476,9 +2481,13 @@ static void submodule_get_wd_status(
 		git_error_clear();
 	else {
 		/* perform head to index diff on submodule */
-		if (git_diff_tree_to_index(&diff, sm_repo, sm_head, index, &opt) < 0)
+		if ((error = git_diff_tree_to_index(&diff, sm_repo, sm_head, index, &opt)) < 0) {
+			if (error == GIT_EMATCHLIMIT) {
+				git_tree_free(sm_head);
+				return error;
+			}
 			git_error_clear();
-		else {
+		} else {
 			if (git_diff_num_deltas(diff) > 0)
 				*status |= GIT_SUBMODULE_STATUS_WD_INDEX_MODIFIED;
 			git_diff_free(diff);
@@ -2489,9 +2498,12 @@ static void submodule_get_wd_status(
 	}
 
 	/* perform index-to-workdir diff on submodule */
-	if (git_diff_index_to_workdir(&diff, sm_repo, index, &opt) < 0)
+	if ((error = git_diff_index_to_workdir(&diff, sm_repo, index, &opt)) < 0) {
+		/* a state that was not decided is never "unchanged" */
+		if (error == GIT_EMATCHLIMIT)
+			return error;
 		git_error_clear();
-	else {
+	} else {
 		size_t untracked =
 			git_diff_num_deltas_of_type(diff, GIT_DELTA_UNTRACKED);
 
@@ -2504,4 +2516,6 @@ static void submodule_get_wd_status(
 		git_diff_free(diff);
 		diff = NULL;
 	}
+
+	return 0;
 }

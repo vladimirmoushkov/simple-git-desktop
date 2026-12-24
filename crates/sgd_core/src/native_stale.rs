@@ -67,7 +67,7 @@ pub(crate) fn check(rules: &StatRules, entry: &IndexEntry, metadata: &Metadata) 
 
 fn compare(rules: &StatRules, entry: &IndexEntry, metadata: &Metadata) -> Option<bool> {
     let stat = entry.stat;
-    let size = metadata.len() as u32;
+    let size = crate::native_write::size_in_the_index(metadata.len());
     if size != stat.size && stat.size != 0 {
         return Some(true);
     }
@@ -439,7 +439,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("sgd-folders-order-{}", std::process::id()));
         std::fs::create_dir_all(root.join("a/b")).unwrap();
         std::fs::write(root.join("a/file"), "x").unwrap();
-        let there = format!("a/b{}x", "/".repeat(2000));
+        // (macOS takes no longer path)
+        let there = format!("a/b{}x", "/".repeat(if cfg!(target_os = "macos") { 300 } else { 2000 }));
         let missing = format!("a/{}x", "none/".repeat(2000));
         let below_a_file = format!("a/file/{}x", "b/".repeat(2000));
         let paths = [

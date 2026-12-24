@@ -33,10 +33,10 @@ fn a_format_that_only_an_included_file_names_is_refused_at_open() {
     let extension = |name: &str, value: &str| format!("{ONE}[extensions]\n\t{name} = {value}\n");
     let mut failures = Vec::new();
     for (args, more, named) in [
-        (&[][..], extension("objectformat", "sha256"), "core.repositoryformatversion is set in a file"),
-        (&[], extension("refstorage", "reftable"), "core.repositoryformatversion is set in a file"),
-        (sha256, extension("objectformat", "sha1"), "extensions.objectformat is set in a file"),
-        (sha256, extension("refstorage", "reftable"), "extensions.refstorage is set in a file"),
+        (&[][..], extension("objectformat", "sha256"), "core.repositoryformatversion is set in "),
+        (&[], extension("refstorage", "reftable"), "core.repositoryformatversion is set in "),
+        (sha256, extension("objectformat", "sha1"), "extensions.objectformat is set in "),
+        (sha256, extension("refstorage", "reftable"), "extensions.refstorage is set in "),
         // (libgit2 refuses these itself)
         (&[], extension("nosuch", "1"), "nosuch"),
         (&[], "[core]\n\trepositoryformatversion = 9\n".to_string(), "version 9"),
@@ -49,7 +49,9 @@ fn a_format_that_only_an_included_file_names_is_refused_at_open() {
             Ok(_) => failures.push(format!("{args:?}, {more:?}: opened")),
             Err(error) => {
                 let error = format!("{error:#}");
-                if !error.contains(named) || (named.contains("in a file") && !error.contains("(more)")) {
+                if !error.contains(named)
+                    || (named.contains(" is set in ") && !error.contains("/.git/more, a file that"))
+                {
                     failures.push(format!("{args:?}, {more:?}: {error}"));
                 }
             }

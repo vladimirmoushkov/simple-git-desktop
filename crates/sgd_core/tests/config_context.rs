@@ -399,7 +399,9 @@ fn include_if_worktree_is_followed_as_git_follows_it() {
         let found = native().configured_author(Some(&location)).expect("author").identity.name;
         assert_eq!(found, git_value(&inside, "user.name", false).unwrap().0, "{condition} from below");
     }
-    assert!(included_somewhere > 20, "not vacuous: {included_somewhere}");
+    // (the third checkout, through a link, is not made on Windows)
+    let least = if cfg!(windows) { 14 } else { 21 };
+    assert!(included_somewhere >= least, "not vacuous: {included_somewhere}");
 }
 
 /// `~/` in a `worktree:` condition is the home folder's real path.

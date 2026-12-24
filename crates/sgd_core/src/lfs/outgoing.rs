@@ -46,6 +46,7 @@ pub(crate) fn refusal(found: &[Outgoing], why: Missing, target: &str) -> Option<
             "Your pre-push hook is not executable, so Git ignores it and LFS files are not uploaded"
         }
         Missing::OtherHook => "Your pre-push hook doesn't seem to upload LFS files",
+        Missing::Lefthook => "Your pre-push hook leaves LFS files to lefthook, which may not say when an upload fails",
         Missing::NoProgram => "Your pre-push hook uploads no LFS files, because git-lfs was not found",
     };
     Some(crate::network_error::refused(
@@ -89,7 +90,7 @@ pub(crate) fn pointers(
         }
     }
     if any {
-        walk.hide_glob(&format!("refs/remotes/{remote}/*")).map_err(failed)?;
+        crate::network_current::hide_tracking(repo, &mut walk, remote).map_err(failed)?;
         // (the remote's old value may be a commit this repository does not have)
         for (old, _) in updates.iter().filter(|(old, _)| !old.is_zero()) {
             if repo.find_commit(*old).is_ok() {

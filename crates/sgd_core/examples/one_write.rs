@@ -83,6 +83,7 @@ fn run(git: &Git, operation: &str, folder: &str) -> anyhow::Result<String> {
         }
         "pull" => return Ok(noticed(git.pull_noticing(&at, None, &cancel, None)?)),
         "fetch" => git.fetch(&at, &cancel, None)?,
+        "push" => git.push(&at, "main", Some("origin"), None)?,
         "clone" => {
             let from = format!("file://{}", beside("origin").display());
             git.clone_repository(&from, &beside("cloned"), &cancel, None)?;

@@ -487,6 +487,7 @@ struct status_file_info {
 	unsigned int status;
 	int wildmatch_flags;
 	int ambiguous;
+	git_match_budget budget;
 };
 
 static int get_one_status(const char *path, unsigned int status, void *data)
@@ -499,9 +500,16 @@ static int get_one_status(const char *path, unsigned int status, void *data)
 
 	strcomp = (sfi->wildmatch_flags & WM_CASEFOLD) ? git__strcasecmp : git__strcmp;
 
-	if (sfi->count > 1 ||
-		(strcomp(sfi->expected, path) != 0 &&
-		 wildmatch(sfi->expected, path, sfi->wildmatch_flags) != 0))
+	if (sfi->count == 1 && strcomp(sfi->expected, path) != 0) {
+		int matched = wildmatch_pooled(sfi->expected, path, sfi->wildmatch_flags, &sfi->budget);
+
+		if (matched < 0)
+			return matched;
+		if (matched != WM_MATCH)
+			sfi->ambiguous = true;
+	}
+
+	if (sfi->count > 1 || sfi->ambiguous)
 	{
 		sfi->ambiguous = true;
 		return GIT_EAMBIGUOUS; /* git_error_set will be done by caller */

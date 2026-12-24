@@ -384,16 +384,32 @@ pub(super) fn land(
 /// The index as a move that settles unmerged paths is to see it: each path of `adopt` (unmerged now) holds what the
 /// working folder has, as an ordinary entry, or nothing when the file is not there. The move then replaces or removes
 /// that file like any other tracked file, and nothing has been deleted before the proof of the whole move.
-pub(super) fn adopt_working_files(index: &mut Index, workdir: &std::path::Path, adopt: &[String]) {
+pub(super) fn adopt_working_files(
+    txn: &mut IndexTxn,
+    workdir: &std::path::Path,
+    adopt: &[String],
+    reading: &crate::lfs::store::Reading,
+) -> Result<()> {
     for path in adopt {
-        let _ = index.conflict_remove(std::path::Path::new(path));
-        let _ = index.remove(std::path::Path::new(path), 0);
-        let there = std::fs::symlink_metadata(workdir.join(path))
-            .is_ok_and(|meta| meta.is_file() || meta.file_type().is_symlink());
-        if there {
-            let _ = index.add_path(std::path::Path::new(path));
+        let file = workdir.join(path);
+        let of_lfs = super::lfs_conflict::names_a_pointer(&txn.repo, &txn.index, path)
+            .then(|| super::lfs_conflict::Known::of(&txn.repo, &txn.index, path));
+        let _ = txn.index.conflict_remove(std::path::Path::new(path));
+        let _ = txn.index.remove(std::path::Path::new(path), 0);
+        match std::fs::symlink_metadata(&file) {
+            Ok(meta) if meta.is_file() && of_lfs.is_some() => {
+                let known = of_lfs.as_ref().expect("just asked");
+                let entered = super::lfs_conflict::enter(txn, &file, path, &meta, known, reading);
+                reading.check()?;
+                entered.map_err(|why| git_error(format!("fatal: {path} cannot be read ({why})"), 128))?;
+            }
+            Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
+                let _ = txn.index.add_path(std::path::Path::new(path));
+            }
+            _ => {}
         }
     }
+    Ok(())
 }
 
 /// [`land`] for the changes given.
@@ -411,7 +427,8 @@ pub(super) fn land_changes(
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
 ) -> Result<Landed> {
-    let request = MoveRequest { git, location, operation, wording, changes };
+    let request =
+        MoveRequest { git, location, operation, wording, changes, reading: crate::lfs::store::Reading::new(cancel) };
     let seen = repo.index().map_err(|e| super::fatal(&e))?;
     // Git's merge writes `AUTO_MERGE` before it looks at the files, but leaves none behind when an untracked file is in
     // the way; a refusal for changes to tracked files leaves it (a cherry-pick leaves none). Its tree is not Git's there
@@ -436,6 +453,7 @@ pub(super) fn land_changes(
     } else {
         proved(worktree_guard::prove_move(&request, &txn.repo, &txn.index))?
     };
+    let can_cancel = token.can_cancel();
     let files_done = |done: usize, total: usize| {
         if let Some(report) = progress {
             report(Progress {
@@ -443,7 +461,7 @@ pub(super) fn land_changes(
                 percent: (total > 0).then(|| (done * 100 / total) as i32),
                 completed: Some(done as i64),
                 total: Some(total as i64),
-                can_cancel: false,
+                can_cancel,
                 is_remote: false,
                 detail: None,
             });
@@ -467,11 +485,7 @@ pub(super) fn land_changes(
     if let Some(note) = note.as_deref_mut() {
         note.begin(&txn.repo, &txn.index)?;
     }
-    let applied = match worktree_writer::apply_with_progress(
-        token,
-        &mut txn.index,
-        progress.map(|_| &files_done as &dyn Fn(usize, usize)),
-    ) {
+    let applied = match txn.move_files(token, progress.map(|_| &files_done as &dyn Fn(usize, usize))) {
         Ok(applied) => applied,
         Err(stopped) => {
             return Err(if stopped.changed {
@@ -484,7 +498,7 @@ pub(super) fn land_changes(
                     ),
                 )
             } else {
-                git_error(format!("fatal: {}; no file was changed", stopped.cause), 128)
+                stopped.unchanged(git_error(format!("fatal: {}; no file was changed", stopped.cause), 128))
             });
         }
     };
@@ -604,7 +618,14 @@ pub(crate) fn write_state_file(git_dir: &std::path::Path, name: &str, bytes: &[u
     // The others are never there empty or cut off, which Git reads as damage or as another state.
     // (`MERGE_*` are not flushed here: `interrupted_merge` does it before it takes the note of a merge away)
     let flushed = matches!(name, "ORIG_HEAD" | "AUTO_MERGE").then_some(super::flush::Own::PseudoReference);
-    super::lock_file::write_whole(&git_dir.join(name), bytes, flushed).map_err(failed)
+    let write = || super::lock_file::write_whole(&git_dir.join(name), bytes, flushed);
+    // (in a shared repository, too, these are its owner's, as with Git)
+    if matches!(name, "MERGE_HEAD" | "MERGE_MODE") { super::sharing::as_umask(write) } else { write() }.map_err(failed)
+}
+
+/// The message of a merge, which Git does not share, while it shares that of a cherry-pick.
+pub(crate) fn write_merge_message(git_dir: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    super::sharing::as_umask(|| write_state_file(git_dir, "MERGE_MSG", bytes))
 }
 
 /// The message a failed move gets when it is the merge's: `Merge with strategy ort failed.`, exit 2 as Git's.
@@ -1078,7 +1099,7 @@ fn finish_merge(
     let keep_merge = |why: Option<&str>, error: anyhow::Error| -> anyhow::Error {
         let kept = write_state_file(&git_dir, "MERGE_HEAD", format!("{theirs}\n").as_bytes())
             .and_then(|()| write_state_file(&git_dir, "MERGE_MODE", b""))
-            .and_then(|()| write_state_file(&git_dir, "MERGE_MSG", complete_line(message).as_bytes()));
+            .and_then(|()| write_merge_message(&git_dir, complete_line(message).as_bytes()));
         if let Err(failed) = kept {
             return failed;
         }
@@ -1099,7 +1120,7 @@ fn finish_merge(
         write_state_file(&git_dir, "MERGE_MODE", b"")?;
         step("merge:mode")?;
         // the hooks are handed the message as Git has it before it adds the last line feed
-        write_state_file(&git_dir, "MERGE_MSG", message.trim_end_matches('\n').as_bytes())?;
+        write_merge_message(&git_dir, message.trim_end_matches('\n').as_bytes())?;
         step("merge:recorded")?;
         hooks.run(
             "prepare-commit-msg",

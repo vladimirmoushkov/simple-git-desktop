@@ -41,6 +41,7 @@ import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socketserver
 from urllib.parse import unquote, urlsplit
 
 ARGS = None
@@ -235,6 +236,8 @@ class Handler(BaseHTTPRequestHandler):
             log(f"{parts.path} body={len(body)} chunks={self.chunks} received in {asked - self.begun:.3f} s, "
                 f"answered by Git in {time.monotonic() - asked:.3f} s", ".uploads")
         if ARGS.drop_push and parts.path.endswith("/git-receive-pack"):
+            if push:
+                self._push(0, body)
             self.close_connection = True
             return
         out = result.stdout
@@ -299,6 +302,13 @@ def watch_parent():
     threading.Thread(target=run, daemon=True).start()
 
 
+class Server(ThreadingHTTPServer):
+    def server_bind(self):
+        # (HTTPServer asks for this computer's name, which can take half a minute on macOS)
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def main():
     global ARGS
     p = argparse.ArgumentParser()
@@ -334,7 +344,7 @@ def main():
     if ARGS.http_1_0:
         Handler.protocol_version = "HTTP/1.0"
     watch_parent()
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = Server(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     if ARGS.tls_cert:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

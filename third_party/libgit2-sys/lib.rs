@@ -173,6 +173,12 @@ pub enum git_reflog_entry {}
 pub enum git_describe_result {}
 pub enum git_packbuilder {}
 pub enum git_odb {}
+pub enum git_pack_outside {}
+pub const GIT_PACK_OUTSIDE_TREE: c_uint = 1;
+pub const GIT_PACK_OUTSIDE_COMMIT: c_uint = 2;
+pub const GIT_PACK_OUTSIDE_ANY: c_uint = 4;
+pub type git_pack_outside_cb =
+    Option<extern "C" fn(id: *const git_oid, kinds: c_uint, parents: size_t, payload: *mut c_void) -> c_int>;
 
 #[repr(C)]
 pub struct git_odb_stream {
@@ -2850,6 +2856,8 @@ extern "C" {
         dir: git_direction,
         opts: *const git_remote_connect_options,
     ) -> c_int;
+    // (added by Simple Git Desktop: README.md, patch 60)
+    pub fn git_remote_set_ask_for_all(remote: *mut git_remote, ask_for_all: c_int);
     pub fn git_remote_connect_options_dispose(opts: *mut git_remote_connect_options);
     pub fn git_remote_connected(remote: *const git_remote) -> c_int;
     pub fn git_remote_disconnect(remote: *mut git_remote) -> c_int;
@@ -4819,6 +4827,21 @@ extern "C" {
         out: *mut *mut git_odb_writepack,
         odb: *mut git_odb,
         progress_cb: git_indexer_progress_cb,
+        payload: *mut c_void,
+    ) -> c_int;
+
+    // (added by Simple Git Desktop: README.md, patch 57)
+    pub fn git_odb_set_promisor(odb: *mut git_odb, promisor: c_int);
+    // (these are added by Simple Git Desktop: README.md, patch 60)
+    pub fn git_pack_outside_new(out: *mut *mut git_pack_outside, odb: *mut git_odb) -> c_int;
+    pub fn git_pack_outside_free(outside: *mut git_pack_outside);
+    pub fn git_odb_set_pack_outside(odb: *mut git_odb, outside: *mut git_pack_outside);
+    pub fn git_pack_outside_known(outside: *const git_pack_outside) -> c_int;
+    pub fn git_pack_outside_pack(outside: *const git_pack_outside, n: size_t) -> *const c_char;
+    pub fn git_pack_outside_count(outside: *mut git_pack_outside) -> size_t;
+    pub fn git_pack_outside_foreach(
+        outside: *mut git_pack_outside,
+        callback: git_pack_outside_cb,
         payload: *mut c_void,
     ) -> c_int;
 

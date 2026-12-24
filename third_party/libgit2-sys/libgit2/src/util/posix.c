@@ -41,6 +41,25 @@ int p_fsync_how(int fd, int how)
 #endif
 }
 
+/* Simple Git Desktop: README.md, patch 41 */
+static p_made_fn made_fn = NULL;
+
+void p_made_set(p_made_fn made)
+{
+	made_fn = made;
+}
+
+int p_made(int fd, const char *path)
+{
+	int error = made_fn ? made_fn(fd, path) : 0;
+
+	if (!error)
+		return 0;
+
+	errno = error;
+	return -1;
+}
+
 #ifndef GIT_WIN32
 
 #ifdef NO_ADDRINFO

@@ -14,8 +14,12 @@
 //! Windows, looked up only when an active hook exists, with no PATH or registry search. With an active hook and no `sh`, [`HookSet::ensure_runnable`] refuses *before* the
 //! caller writes anything.
 //!
-//! **Hooks of the configuration** (`hook.<name>.event`, `hook.<name>.command`; Git 2.56.1 runs them beside the files) are
-//! not run yet: [`HookSet::ensure_runnable`] refuses by the hook's name where one would run ([`Configured`]).
+//! **Hooks of the configuration** (`hook.<name>.event`, `hook.<name>.command`; [`Configured`]) run before the file, one after
+//! the other in the order of their last `event` line, with the same folder, arguments, input and environment
+//! (artifacts/nogit/design/configured-hooks-behaviour.md). All of them run, the file too, when one fails. A command that
+//! holds nothing for a shell is a program, started directly; any other is read by `sh`. A message names the hook
+//! (`hook.<name>`), never its command, which may hold a secret; so `$0` in the command is that name too, where Git puts
+//! the command. Git can run some side by side (`hook.jobs`, `hook.<name>.parallel`); this does not read those settings.
 //!
 //! Working folder, standard input, arguments and environment follow githooks(5) and what a real hook sees (the oracle
 //! tests dump both). Standard output goes where standard error does (Git's `stdout_to_stderr`); both are captured
@@ -54,6 +58,9 @@ pub enum Strength {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookRun {
     pub hook: String,
+    /// What failed, when hooks of the configuration run for the event (`hook.lint`).
+    pub failed: Vec<String>,
+    /// The codes of all that ran, joined bit by bit, as Git does.
     pub code: i32,
     /// Standard output and error, interleaved as they came.
     pub output: String,
@@ -63,17 +70,29 @@ pub struct HookRun {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookFailed {
     pub hook: String,
+    /// See [`HookRun::failed`].
+    pub failed: Vec<String>,
     pub code: i32,
     pub output: String,
+}
+
+impl From<HookRun> for HookFailed {
+    fn from(run: HookRun) -> HookFailed {
+        HookFailed { hook: run.hook, failed: run.failed, code: run.code, output: run.output }
+    }
 }
 
 impl std::fmt::Display for HookFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let output = self.output.trim();
+        write!(f, "The {} hook failed (", self.hook)?;
+        if !self.failed.is_empty() {
+            write!(f, "{}, ", self.failed.join(" and "))?;
+        }
         if output.is_empty() {
-            write!(f, "The {} hook failed (exit code {}).", self.hook, self.code)
+            write!(f, "exit code {}).", self.code)
         } else {
-            write!(f, "The {} hook failed (exit code {}):\n{}", self.hook, self.code, output)
+            write!(f, "exit code {}):\n{}", self.code, output)
         }
     }
 }
@@ -122,8 +141,9 @@ const EVENTS: [&str; 28] = [
 #[derive(Default)]
 struct Named {
     name: Vec<u8>,
-    events: Vec<Vec<u8>>,
-    has_command: bool,
+    /// Each with its place among all settings.
+    events: Vec<(usize, Vec<u8>)>,
+    command: Option<Vec<u8>>,
     enabled: Option<bool>,
 }
 
@@ -141,6 +161,7 @@ impl Configured {
         let config = repo.config().map_err(unreadable)?;
         let mut entries = config.entries(Some("^hook\\.")).map_err(unreadable)?;
         let mut found = Configured::default();
+        let mut place = 0;
         while let Some(entry) = entries.next() {
             let entry = entry.map_err(unreadable)?;
             let setting = entry.name_bytes();
@@ -163,15 +184,19 @@ impl Configured {
                 b"event" if EVENTS.iter().any(|event| event.as_bytes() == name) => {
                     return Err(format!("{} gives a hook the name of an event", shown(setting)));
                 }
-                b"event" => named.events.push(value.to_vec()),
+                b"event" => {
+                    place += 1;
+                    named.events.push((place, value.to_vec()));
+                }
                 // (an empty command is one: Git tries to run it, and fails)
-                b"command" => named.has_command = true,
+                b"command" => named.command = Some(value.to_vec()),
                 // what is neither yes nor no changes nothing
                 b"enabled" => named.enabled = git2::Config::parse_bool(value).ok().or(named.enabled),
                 _ => {}
             }
         }
-        let without = |named: &&Named| !named.events.is_empty() && !named.has_command && named.enabled != Some(false);
+        let without =
+            |named: &&Named| !named.events.is_empty() && named.command.is_none() && named.enabled != Some(false);
         if let Some(named) = found.names.iter().find(without) {
             return Err(format!("{} is set, and {} is not", named.setting("event"), named.setting("command")));
         }
@@ -180,16 +205,101 @@ impl Configured {
 
     /// The name of a hook that Git would run for `event`, as its settings are called (`hook.<name>`).
     pub(crate) fn for_event(&self, event: &str) -> Option<String> {
+        self.steps(event).first().map(|named| named.shown())
+    }
+
+    /// The hooks that run for `event`, in Git's order: by the last line that names the event.
+    fn steps(&self, event: &str) -> Vec<&Named> {
         let off = |named: &Named| named.enabled == Some(false);
-        if self.names.iter().any(|named| named.name == event.as_bytes() && off(named)) {
-            return None;
+        if self.names.is_empty() || self.names.iter().any(|named| named.name == event.as_bytes() && off(named)) {
+            return Vec::new();
         }
-        let runs = |named: &&Named| !off(named) && named.events.iter().any(|one| one == event.as_bytes());
-        self.names.iter().find(runs).map(|named| shown(&[b"hook.", named.name.as_slice()].concat()))
+        let last =
+            |named: &Named| named.events.iter().rev().find(|(_, one)| one == event.as_bytes()).map(|(place, _)| *place);
+        let mut found: Vec<(usize, &Named)> =
+            self.names.iter().filter(|named| !off(named)).filter_map(|named| Some((last(named)?, named))).collect();
+        found.sort_by_key(|(place, _)| *place);
+        found.into_iter().map(|(_, named)| named).collect()
     }
 }
 
+/// Whether a shell reads `command` (each of these characters was run with Git 2.56.1).
+fn is_for_a_shell(command: &[u8]) -> bool {
+    command.iter().any(|byte| b"|&;<>()$`\\\"' \t\n*?[#~=%".contains(byte))
+}
+
+fn replaced(text: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let (mut done, mut rest) = (Vec::new(), text);
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix(from) {
+            done.extend_from_slice(to);
+            rest = after;
+        } else {
+            done.push(rest[0]);
+            rest = &rest[1..];
+        }
+    }
+    done
+}
+
+/// The words a shell finds in `text`, without their quotes. What it would put in the place of `$` stays as it is written.
+fn shell_words(text: &[u8]) -> Vec<Vec<u8>> {
+    let (mut words, mut word, mut quote) = (Vec::new(), Vec::new(), None);
+    let mut bytes = text.iter().copied();
+    while let Some(byte) = bytes.next() {
+        match (quote, byte) {
+            (Some(end), byte) if byte == end => quote = None,
+            (None, b'\'' | b'"') => quote = Some(byte),
+            (None | Some(b'"'), b'\\') => word.extend(bytes.next()),
+            (None, byte) if byte.is_ascii_whitespace() || b";|&(){}<>`".contains(&byte) => {
+                words.push(std::mem::take(&mut word));
+            }
+            _ => word.push(byte),
+        }
+    }
+    words.push(word);
+    words.retain(|word| !word.is_empty());
+    words
+}
+
+/// Those words, each followed by the words in it: one that was quoted can be a command itself (`sh -c 'sh check'`).
+fn words_of(text: &[u8]) -> Vec<Vec<u8>> {
+    let mut all = Vec::new();
+    for word in shell_words(text) {
+        // (a word is the whole text, or shorter)
+        let inner = if word == text { Vec::new() } else { words_of(&word) };
+        all.push(word.clone());
+        all.extend(inner.into_iter().filter(|one| *one != word));
+    }
+    all
+}
+
+/// The program that the plain word `word` names on Windows: with a `/` from the folder hooks run in, else from the folders
+/// of `path`. Never from the folder hooks run in when the word has no `/`: Windows itself looks there first, and what is
+/// there came with the repository.
+fn program_on_windows(word: &Path, working: &Path, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let with_end = |folder: &Path| {
+        let file = folder.join(word);
+        let mut ended = file.clone().into_os_string();
+        ended.push(".exe");
+        [PathBuf::from(ended), file].into_iter().find(|file| file.is_file())
+    };
+    if word.as_os_str().as_encoded_bytes().iter().any(|byte| b"/:".contains(byte)) {
+        return with_end(working);
+    }
+    let same = |folder: &Path| match (folder.canonicalize(), working.canonicalize()) {
+        (Ok(one), Ok(other)) => one == other,
+        _ => folder == working,
+    };
+    std::env::split_paths(path?).filter(|folder| folder.is_absolute() && !same(folder)).find_map(|one| with_end(&one))
+}
+
 impl Named {
+    /// As its settings are called: `hook.<name>`.
+    fn shown(&self) -> String {
+        shown(&[b"hook.", self.name.as_slice()].concat())
+    }
+
     fn setting(&self, key: &str) -> String {
         shown(&[b"hook.", self.name.as_slice(), b".", key.as_bytes()].concat())
     }
@@ -211,6 +321,11 @@ pub struct HookSet {
     shell_roots: Vec<PathBuf>,
     /// `git worktree add` runs `post-checkout` with `GIT_DIR` and `GIT_WORK_TREE` unset.
     omit_git_dir: bool,
+    names_git_dir: bool,
+    /// Where plain words are looked for.
+    path: Option<OsString>,
+    /// See [`HookSet::pass_over_files_of_the_checkout`].
+    only_from_outside: bool,
 }
 
 /// `core.hooksPath` as Git reads it (`git_config_pathname`): `None` when it is not set. The error says why its folder
@@ -291,7 +406,21 @@ impl HookSet {
             shell: None,
             shell_roots: roots,
             omit_git_dir: false,
+            names_git_dir: false,
+            path: git.variable_os("PATH"),
+            only_from_outside: false,
         })
+    }
+
+    /// Hooks are given `GIT_DIR` in an ordinary checkout too, as in a clone and by `init`.
+    pub(crate) fn name_git_dir(&mut self) {
+        self.names_git_dir = true;
+    }
+
+    /// Hooks run in `folder`, and are looked for where they were: Git makes a clone from the folder it was started in, and
+    /// runs the `post-checkout` of one checkout in the worktree it adds.
+    pub(crate) fn run_in(&mut self, folder: &Path) {
+        self.working = folder.to_path_buf();
     }
 
     /// No hooks at all, for a test of what a caller does with files.
@@ -308,18 +437,137 @@ impl HookSet {
             shell: None,
             shell_roots: Vec::new(),
             omit_git_dir: false,
+            names_git_dir: false,
+            path: None,
+            only_from_outside: false,
         }
-    }
-
-    /// Hooks run in `folder`, and are looked for where they were: Git runs the `post-checkout` of one checkout in the worktree
-    /// it adds.
-    pub(crate) fn run_in(&mut self, folder: &Path) {
-        self.working = folder.to_path_buf();
     }
 
     /// Hooks run without `GIT_DIR`, as the `post-checkout` hook of `git worktree add` does.
     pub fn omit_git_dir(&mut self) {
         self.omit_git_dir = true;
+    }
+
+    /// For the new checkout of a clone: a hook whose program is a file of the checkout is not run from here on, so that what
+    /// is cloned cannot start a program. (Git runs it when the person's own configuration has a relative `core.hooksPath`,
+    /// or a command with a relative path.) Returns the names of those of `events` that are passed over.
+    pub(crate) fn pass_over_files_of_the_checkout(&mut self, events: &[&str]) -> Vec<String> {
+        let mut passed = Vec::new();
+        for event in events {
+            if self.find(event).is_some_and(|file| self.is_in_checkout(&file)) {
+                passed.push(event.to_string());
+            }
+            passed.extend(
+                self.configured.steps(event).iter().filter(|named| self.starts_a_file(named)).map(|n| n.shown()),
+            );
+        }
+        self.only_from_outside = true;
+        passed.dedup();
+        passed
+    }
+
+    /// `file` is in the checkout, by its name or by its real place (a link of the checkout was cloned, wherever it leads),
+    /// and not in the Git folder.
+    fn is_in_checkout(&self, file: &Path) -> bool {
+        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let mut named = PathBuf::new();
+        for part in self.working.join(file).components() {
+            match part {
+                std::path::Component::ParentDir => drop(named.pop()),
+                std::path::Component::CurDir => {}
+                part => named.push(part),
+            }
+        }
+        let below = |path: &Path, folder: &Path| path.starts_with(folder) || path.starts_with(real(folder));
+        let in_git = |path: &Path| below(path, &self.git_dir) || below(path, &self.common_dir);
+        [real(&named), named].iter().any(|path| below(path, &self.working) && !in_git(path))
+    }
+
+    /// The command names a file of the checkout, or a folder of it by a path (`scripts/hooks.d`). Every word counts, also
+    /// one inside a quoted command, except a bare first word, which is looked for in `PATH`. It is better to pass over one
+    /// hook too many, which is named, than to start what was cloned; docs/ARCHITECTURE.md says what cannot be told.
+    fn starts_a_file(&self, named: &Named) -> bool {
+        let mut command = named.command.clone().unwrap_or_default();
+        for (text, plain) in [("$(pwd)", "."), ("`pwd`", "."), ("${PWD}", "."), ("$PWD", "."), ("$?", ""), ("$*", "")] {
+            command = replaced(&command, text.as_bytes(), plain.as_bytes());
+        }
+        let words = words_of(&command);
+        let bare_first =
+            shell_words(&command).into_iter().next().filter(|word| !word.contains(&b'/') && !word.contains(&b'='));
+        if let Some(first) = bare_first.as_deref().and_then(from_bytes) {
+            let mut folders = std::env::split_paths(self.path.as_deref().unwrap_or_default());
+            if folders.any(|folder| folder.is_relative() && self.has_file(&folder.join(&first))) {
+                return true;
+            }
+        }
+        let goes_elsewhere = words.iter().any(|word| word == b"cd" || word == b"pushd");
+        words.iter().skip(usize::from(bare_first.is_some())).any(|word| {
+            let mut pieces: Vec<&[u8]> = vec![word];
+            pieces.extend(word.split(|byte| b"=,:@+".contains(byte)));
+            if word.starts_with(b"-") {
+                // (the value of a short option has no mark before it: `-fcheck`)
+                pieces.extend((1..word.len()).map(|from| &word[from..]));
+            }
+            pieces.into_iter().any(|piece| self.names_a_file(piece, goes_elsewhere))
+        })
+    }
+
+    fn names_a_file(&self, word: &[u8], goes_elsewhere: bool) -> bool {
+        if word.is_empty() || word == b"[" || word == b"[[" {
+            return false;
+        }
+        let Some(path) = from_bytes(word) else { return true };
+        if word.iter().any(|byte| b"*?[".contains(byte)) {
+            // (what a pattern finds is not looked up; one in a folder that is there and is not of the checkout is no matter)
+            let plain =
+                |part: &std::path::Component| !part.as_os_str().as_encoded_bytes().iter().any(|b| b"*?[".contains(b));
+            let folder: PathBuf = path.components().take_while(plain).collect();
+            let elsewhere = folder.is_absolute() && folder.parent().is_some() && folder.exists();
+            return !word.starts_with(b"~") && (!elsewhere || self.is_in_checkout(&folder.join("x")));
+        }
+        if let Ok(below) = path.strip_prefix("~") {
+            // (the home folder is one of those the checkout is in, or the file is not of the checkout)
+            return self.working.ancestors().skip(1).any(|folder| self.has_file(&folder.join(below)));
+        }
+        if path.is_absolute() && path.exists() {
+            return self.has_file(&path);
+        }
+        let below_the_top = path.components().any(|part| matches!(part, std::path::Component::Normal(_)));
+        if path.is_relative()
+            && (word.contains(&b'/') || goes_elsewhere)
+            && below_the_top
+            && self.working.join(&path).is_dir()
+            && self.is_in_checkout(&path)
+        {
+            return true;
+        }
+        // (without its first parts, one after the other: they can be what only the shell knows)
+        let parts: Vec<_> = path.components().collect();
+        (0..parts.len()).any(|from| {
+            let rest: PathBuf = parts[from..].iter().collect();
+            rest.is_relative() && self.has_file(&rest)
+        })
+    }
+
+    /// The checkout has this file, also with an ending: `./check` starts `check.exe` on Windows, and `python -m check`
+    /// starts `check.py`.
+    fn has_file(&self, path: &Path) -> bool {
+        let whole = self.working.join(path);
+        if whole.is_file() && self.is_in_checkout(path) {
+            return true;
+        }
+        let (Some(folder), Some(name)) = (whole.parent(), whole.file_name()) else { return false };
+        let begins = [name.as_encoded_bytes(), b"."].concat();
+        std::fs::read_dir(folder).into_iter().flatten().flatten().any(|entry| {
+            entry.file_name().as_encoded_bytes().starts_with(&begins)
+                && entry.path().is_file()
+                && self.is_in_checkout(&entry.path())
+        })
+    }
+
+    /// The commands of the configuration for `event`, for a look at what they do.
+    pub(crate) fn commands(&self, event: &str) -> Vec<&[u8]> {
+        self.configured.steps(event).into_iter().filter_map(|named| named.command.as_deref()).collect()
     }
 
     /// The file of the hook `name`, when it is active (on Windows also `name.exe`).
@@ -370,21 +618,8 @@ impl HookSet {
         self.shell.clone()
     }
 
-    /// Refuses, before the caller writes anything, when one of `names` is active and cannot be run: the configuration
-    /// names a hook for it, or there is no `sh`.
+    /// Refuses, before the caller writes anything, when one of `names` is active and there is no `sh`.
     pub fn ensure_runnable(&mut self, operation: &str, names: &[&str]) -> Result<()> {
-        for event in names {
-            if let Some(hook) = self.configured.for_event(event) {
-                return Err(unsupported_error(
-                    operation.to_string(),
-                    format!(
-                        "{hook} in the Git configuration is a hook that Git would run ({event}), and hooks of the \
-                         configuration are not run here yet; nothing was changed. Do it with Git in a terminal, or set \
-                         {hook}.enabled to false to go on without the hook"
-                    ),
-                ));
-            }
-        }
         let active = self.active(names);
         if active.is_empty() || self.shell().is_some() {
             return Ok(());
@@ -420,23 +655,116 @@ impl HookSet {
         strength: Strength,
         cancel: &Cancel,
     ) -> Result<Option<HookRun>> {
-        // (`ensure_runnable` has refused before; a caller that did not ask for `name` must not pass over the hook)
-        if let Some(hook) = self.configured.for_event(name) {
-            return Err(unsupported_error("run a hook", format!("{hook} is set for {name} in the Git configuration")));
+        // (None: the file)
+        let mut steps: Vec<Option<(String, Vec<u8>)>> = Vec::new();
+        for named in self.configured.steps(name) {
+            if !(self.only_from_outside && self.starts_a_file(named)) {
+                steps.push(Some((named.shown(), named.command.clone().unwrap_or_default())));
+            }
         }
-        let Some(hook) = self.find(name) else { return Ok(None) };
+        let file = self.find(name).filter(|file| !(self.only_from_outside && self.is_in_checkout(file)));
+        if file.is_some() {
+            steps.push(None);
+        }
+        if steps.is_empty() {
+            return Ok(None);
+        }
         cancel.check()?;
-        let Some(shell) = self.shell() else {
-            return Err(unsupported_error(
+        let alone = steps.len() == 1 && file.is_some();
+        let mut all = HookRun { hook: name.to_string(), failed: Vec::new(), code: 0, output: String::new() };
+        for step in steps {
+            let label = step.as_ref().map_or_else(|| "the hook file".to_string(), |(label, _)| label.clone());
+            let started = match (&step, &file) {
+                (Some((label, command)), _) => self.command_of(label, command, arguments)?,
+                (None, Some(file)) => Ok(self.file_command(name, file, arguments)?),
+                (None, None) => continue,
+            };
+            let run = match started {
+                Ok(mut command) => {
+                    self.surround(&mut command, extra_environment);
+                    spawn_and_wait(command, stdin, cancel, name)?
+                }
+                Err(why) => Err(why),
+            };
+            let (code, output) = match run {
+                Ok(run) => run,
+                Err(error) if step.is_none() => {
+                    return Err(git_error(format!("fatal: cannot run the {name} hook: {error}"), 128));
+                }
+                // Git counts it as a hook that failed
+                Err(error) => (1, format!("{label} could not be started: {error}\n")),
+            };
+            all.code |= code;
+            all.output.push_str(&output);
+            if code != 0 && !alone {
+                all.failed.push(label);
+            }
+        }
+        if all.code != 0 && strength == Strength::Aborts {
+            return Err(anyhow::Error::new(HookFailed::from(all)));
+        }
+        Ok(Some(all))
+    }
+
+    /// The shell, for a hook that needs one.
+    fn shell_for(&mut self, name: &str) -> Result<PathBuf> {
+        self.shell().ok_or_else(|| {
+            unsupported_error(
                 "run a hook",
                 format!("the {name} hook needs `sh`, which was not found; nothing was changed"),
-            ));
-        };
-        let mut command = Command::new(&shell);
-        command.arg("-c").arg("exec \"$0\" \"$@\"").arg(with_slashes(&hook));
+            )
+        })
+    }
+
+    fn file_command(&mut self, name: &str, file: &Path, arguments: &[String]) -> Result<Command> {
+        let mut command = Command::new(self.shell_for(name)?);
+        command.arg("-c").arg("exec \"$0\" \"$@\"").arg(with_slashes(file));
         command.args(arguments.iter().map(OsString::from));
+        Ok(command)
+    }
+
+    /// How Git starts the command `text` of the hook `label`; or why it cannot be started.
+    fn command_of(
+        &mut self,
+        label: &str,
+        text: &[u8],
+        arguments: &[String],
+    ) -> Result<std::result::Result<Command, std::io::Error>> {
+        let cannot = |why: &str| Ok(Err(std::io::Error::other(why.to_string())));
+        if text.is_empty() {
+            return cannot("its command is empty");
+        }
+        let Some(word) = from_bytes(text) else { return cannot("its command is not UTF-8 text") };
+        if is_for_a_shell(text) {
+            let mut line = word.into_os_string();
+            line.push(" \"$@\"");
+            let mut command = Command::new(self.shell_for(label)?);
+            command.arg("-c").arg(line).arg(label).args(arguments.iter().map(OsString::from));
+            return Ok(Ok(command));
+        }
+        if cfg!(windows) {
+            let Some(found) = program_on_windows(&word, &self.working, self.path.as_deref()) else {
+                return cannot("the program was not found");
+            };
+            if !found.extension().is_some_and(|end| end.eq_ignore_ascii_case("exe")) {
+                return self.file_command(label, &found, arguments).map(Ok);
+            }
+            let mut command = Command::new(found);
+            command.args(arguments.iter().map(OsString::from));
+            return Ok(Ok(command));
+        }
+        let mut command = Command::new(word);
+        command.args(arguments.iter().map(OsString::from));
+        Ok(Ok(command))
+    }
+
+    /// The folder and the environment of a hook.
+    fn surround(&self, command: &mut Command, extra_environment: &[(String, String)]) {
         command.current_dir(&self.working);
-        repository_environment(&mut command, &self.environment, &self.working, &self.git_dir, &self.common_dir);
+        repository_environment(command, &self.environment, &self.working, &self.git_dir, &self.common_dir);
+        if self.names_git_dir {
+            command.env("GIT_DIR", with_slashes(&self.git_dir.components().collect::<PathBuf>()));
+        }
         if self.omit_git_dir {
             command.env_remove("GIT_DIR");
         }
@@ -446,11 +774,6 @@ impl HookSet {
         for (key, value) in extra_environment {
             command.env(key, value);
         }
-        let run = spawn_and_wait(command, stdin, cancel, name)?;
-        if run.code != 0 && strength == Strength::Aborts {
-            return Err(anyhow::Error::new(HookFailed { hook: name.to_string(), code: run.code, output: run.output }));
-        }
-        Ok(Some(run))
     }
 
     pub fn git_dir(&self) -> &Path {
@@ -731,14 +1054,23 @@ pub(crate) use os::leave_running;
 pub(crate) use os::prepare;
 pub(crate) use os::{adopt_as, release};
 
-fn spawn_and_wait(mut command: Command, stdin: Option<&[u8]>, cancel: &Cancel, name: &str) -> Result<HookRun> {
+/// The exit code and what was said; or why the program did not start.
+fn spawn_and_wait(
+    mut command: Command,
+    stdin: Option<&[u8]>,
+    cancel: &Cancel,
+    name: &str,
+) -> Result<std::result::Result<(i32, String), std::io::Error>> {
     os::prepare(&mut command);
     let (mut reader, writer) = std::io::pipe().map_err(|e| git_error(format!("fatal: {e}"), 128))?;
     command
         .stdout(writer.try_clone().map_err(|e| git_error(format!("fatal: {e}"), 128))?)
         .stderr(writer)
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
-    let mut child = command.spawn().map_err(|e| git_error(format!("fatal: cannot run the {name} hook: {e}"), 128))?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return Ok(Err(error)),
+    };
     // `command` still owns copies of the write end: drop them so the reader sees the end of the output.
     drop(command);
     let tree = adopt(&child);
@@ -783,7 +1115,11 @@ fn spawn_and_wait(mut command: Command, stdin: Option<&[u8]>, cancel: &Cancel, n
     }
     let status = status.map_err(|e| git_error(format!("fatal: the {name} hook could not be waited for: {e}"), 128))?;
     let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
-    Ok(HookRun { hook: name.to_string(), code: status.code().unwrap_or(-1), output: text })
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(&status).map(|signal| 128 + signal);
+    #[cfg(not(unix))]
+    let signal = None;
+    Ok(Ok((status.code().or(signal).unwrap_or(-1), text)))
 }
 
 // ------------------------------------------------------------------------------------------ reference-transaction
@@ -832,6 +1168,11 @@ impl RefTransaction {
     /// The same lines (`<old> <new> <ref>\n`, see `commit::transaction_line`) in every state.
     pub(crate) fn new(lines: Vec<u8>) -> Self {
         RefTransaction { preparing: lines.clone(), first_pass: lines.clone(), lines }
+    }
+
+    /// An update by the name of a symbolic reference: `preparing` has its name, the other states the one it leads to.
+    pub(crate) fn written_through(named: Vec<u8>, lines: Vec<u8>) -> Self {
+        RefTransaction { preparing: named, first_pass: lines.clone(), lines }
     }
 
     /// The deletion of `reference` that was at `old`, as `update-ref -d <reference> <old>` announces it.

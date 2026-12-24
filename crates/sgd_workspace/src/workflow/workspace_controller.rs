@@ -1064,11 +1064,26 @@ pub fn unknown_reason(status: &RepositoryStatus) -> Option<String> {
     Some(format!("{}{more} could not be read ({}), so it may hold changes", first.path, first.reason))
 }
 
-/// What the Changes lists say in place of "No changes" when there is nothing to list and files were left out.
+/// What the Changes lists say in place of "No changes" when there is nothing to list and files were left out, or the
+/// read has something to tell.
 pub(crate) fn unread_empty(status: &RepositoryStatus) -> Option<String> {
-    let count = status.unread.len();
-    let files = if count == 1 { "file" } else { "files" };
-    unread_notice(status).filter(|_| count > 0).map(|notice| format!("{count} {files} could not be read. {notice}"))
+    let notice = unread_notice(status)?;
+    Some(match status.unread.len() {
+        0 => format!("No changes in this checkout. {notice}"),
+        _ => format!("{} {notice}", unread_short(status)?),
+    })
+}
+
+/// [`unread_notice`] in a sentence that a narrow status row has room for; the whole one is in its tooltip and, with
+/// nothing to list, in the Changes lists.
+pub(crate) fn unread_short(status: &RepositoryStatus) -> Option<String> {
+    let counted =
+        |count: usize, one: &str, many: &str| if count == 1 { one.to_string() } else { format!("{count} {many}") };
+    match (status.unread.len(), status.notes.len()) {
+        (0, 0) => None,
+        (0, notes) => Some(counted(notes, "A note about the changes.", "notes about the changes.")),
+        (unread, _) => Some(format!("{} could not be read.", counted(unread, "1 file", "files"))),
+    }
 }
 
 /// What the status row says about the status: the files it left out (D5, D2: the first one with its reason and how many
@@ -1175,6 +1190,12 @@ mod unknown_state_tests {
         assert!(!reason.contains("Check it with Git"), "{reason}");
         // The Changes lists with nothing to list do not say "No changes" then.
         assert_eq!(super::unread_empty(&clean), None);
+        assert_eq!(super::unread_short(&clean), None);
+        assert_eq!(super::unread_short(&unread).as_deref(), Some("2 files could not be read."));
+        let noted = RepositoryStatus { notes: vec!["Renames only".into()], ..RepositoryStatus::default() };
+        assert_eq!(super::unread_short(&noted).as_deref(), Some("A note about the changes."));
+        let empty = super::unread_empty(&noted).expect("a note is told where there is nothing to list");
+        assert!(empty.starts_with("No changes in this checkout. Renames only"), "{empty}");
         let empty = super::unread_empty(&unread).expect("files could not be read");
         assert!(empty.starts_with("2 files could not be read. Changes to big.bin and 1 more file are not"), "{empty}");
     }

@@ -318,6 +318,16 @@ static int handle_response(
 		return GIT_EAUTH;
 	}
 
+	/*
+	 * Simple Git Desktop: a server that limits requests says when it takes the first question, which changes nothing there,
+	 * again. The caller reads the part in brackets and cuts it off. No other request gets it.
+	 */
+	if (response->status == GIT_HTTP_STATUS_TOO_MANY_REQUESTS && stream->service->initial) {
+		git_error_set(GIT_ERROR_HTTP, "unexpected http status code: %d [first question; Retry-After: %s]",
+			response->status, response->retry_after);
+		return -1;
+	}
+
 	if (response->status != GIT_HTTP_STATUS_OK) {
 		git_error_set(GIT_ERROR_HTTP, "unexpected http status code: %d", response->status);
 		return -1;

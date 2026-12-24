@@ -177,6 +177,18 @@ extern int p_fsync_wanted(int kind, int otherwise);
 /* 0, or -1 with errno set. */
 extern int p_fsync_how(int fd, int how);
 
+/*
+ * Simple Git Desktop (README.md, patch 41): `core.sharedRepository`. Called
+ * for each file, open as `fd` and still empty, and each folder (`fd` is -1)
+ * that libgit2 has just made. The function answers 0 or an errno; `p_made`
+ * answers 0, or -1 with errno set. Without a function nothing happens.
+ */
+typedef int (*p_made_fn)(int fd, const char *path);
+
+GIT_EXTERN(void) p_made_set(p_made_fn made);
+
+extern int p_made(int fd, const char *path);
+
 /**
  * Platform-dependent methods
  */

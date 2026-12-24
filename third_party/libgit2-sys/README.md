@@ -1,9 +1,9 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in fifty-two files
+This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in fifty-eight files
 (`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `transports/httpclient.c`, `transports/httpclient.h`, `stream.h`, `streams/openssl.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`, `index.c`,
 `deps/reftable/reftable-system.h`, `deps/reftable/reftable-stack.h`, `deps/reftable/stack.c`, `deps/reftable/system.c`, `deps/reftable/writer.c`, `refdb.c`, `refdb.h`, `refdb_fs.c`, `transaction.c`, `refdb_reftable.c`,
-`include/git2/sys/refdb_backend.h`, `merge_file.c`, `include/git2/merge.h`, `revwalk.c`, `util/win32/posix_w32.c`, `streams/socket.c`, `streams/socket.h`, `include/git2/sys/stream.h`, `transports/httpparser.h`, `util/filebuf.c`, `util/filebuf.h`, `fetch.c`, `util/futils.c`, `util/posix.h`, `util/posix.c`, `odb_loose.c`, `indexer.c`, `pack-objects.c`, `tree.c`, `transports/local.c`, `checkout.c`, `remote.c`, `transports/smart.h`, `transports/smart.c`, `transports/smart_protocol.c`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
+`include/git2/sys/refdb_backend.h`, `merge_file.c`, `include/git2/merge.h`, `revwalk.c`, `util/win32/posix_w32.c`, `streams/socket.c`, `streams/socket.h`, `include/git2/sys/stream.h`, `transports/httpparser.h`, `util/filebuf.c`, `util/filebuf.h`, `fetch.c`, `util/futils.c`, `util/posix.h`, `util/posix.c`, `odb_loose.c`, `indexer.c`, `pack-objects.c`, `pack-objects.h`, `pack.c`, `pack.h`, `odb.c`, `odb.h`, `odb_pack.c`, `tree.c`, `transports/local.c`, `checkout.c`, `remote.c`, `transports/smart.h`, `transports/smart.c`, `transports/smart_protocol.c`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (821 files),
 plus this README; the `.crate` file's SHA-256 (`0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750`)
 is the `checksum` crates.io's API gives for that version. Patches 1 to 6 were written against 0.18.8+1.9.7; they apply
@@ -5201,7 +5201,7 @@ request again. The limits stay as they were.
 - libssh2 waits by itself. It gets 50 ms as its timeout, and the call it gave up is made again, as after
   `LIBSSH2_ERROR_EAGAIN`; the limit is counted here. This holds for the handshake, the sign-in, the channel and the transfer.
   What libssh2 says to an SSH agent is not covered.
-- Without a callback everything waits as before. WinHTTP (http and https on Windows) is not covered.
+- Without a callback everything waits as before. WinHTTP (http and https on Windows) is patch 44.
 
 Tests: `cargo test -p sgd_core --test native_cancel_waits --test native_silent_server`, with
 `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`.
@@ -7167,7 +7167,7 @@ ended there with a timeout, for a push after its pack had arrived.
 - An SSH server that took no more data of a push was waited for twice: after the time limit libgit2 closed the connection with
   one more packet, which waited as long again. Nothing is sent now after a wait that was given up. A call of libssh2 that
   took no bytes is no progress, either.
-- WinHTTP (http and https on Windows) is not covered: the read timeout counts there as before.
+- WinHTTP (http and https on Windows) is patch 44.
 
 Tests: `cargo test -p sgd_core --test native_server_at_work --test native_silent_server`, with
 `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`. That a machine that is gone is noticed has no test.
@@ -7460,6 +7460,1140 @@ Tests: `cargo test -p sgd_core --test native_server_at_work --test native_silent
  static void ssh_stream_free(git_smart_subtransport_stream *stream)
  {
  	ssh_stream *s = GIT_CONTAINER_OF(stream, ssh_stream, parent);
+```
+
+### 41. util/posix.h, util/posix.c, util/futils.c, refdb_fs.c and deps/reftable/system.c (the modes of a shared repository)
+
+`core.sharedRepository` says who else may read and write what is in the Git folder. libgit2 knows the setting only when it makes
+a repository; what it writes later has the mode of the umask, and another person of the group cannot write there.
+
+`p_made_set` takes one function of the application. It is asked for each file that `git_futils_mktmp` and
+`git_futils_creat_locked` have just made, before anything is written to it, for the tables of a reftable and their list, for a
+log that gets a line, and for each folder. It sets the mode and answers 0 or an `errno`; an error is one at making the file or
+the folder, but for a log that gets a line, which gets it all the same. It may be called on any thread. Without it, and on
+Windows, libgit2 does what it always did.
+
+The rules are in `sgd_core/src/native_write/sharing.rs`.
+
+Test: `cargo test -p sgd_core --test native_shared_repository`.
+
+```diff
+diff --git a/libgit2/deps/reftable/system.c b/libgit2/deps/reftable/system.c
+index 256a5e63..60071765 100644
+--- a/libgit2/deps/reftable/system.c
++++ b/libgit2/deps/reftable/system.c
+@@ -30,6 +30,14 @@ int tmpfile_from_pattern(struct reftable_tmpfile *out, const char *pattern)
+ 		if ((fd = p_open(path.ptr, O_CREAT | O_RDWR | O_EXCL | O_CLOEXEC, 0666)) < 0)
+ 			continue;
+ 
++		/* Simple Git Desktop: README.md, patch 41 */
++		if (p_made(fd, path.ptr) < 0) {
++			p_close(fd);
++			p_unlink(path.ptr);
++			git_str_dispose(&path);
++			return REFTABLE_IO_ERROR;
++		}
++
+ 		out->path = git_str_detach(&path);
+ 		out->fd = fd;
+ 		return 0;
+@@ -141,6 +149,15 @@ int flock_acquire(struct reftable_flock *l, const char *target_path,
+ 		p_poll(NULL, 0, (int) wait_ms);
+ 	}
+ 
++	/* Simple Git Desktop: README.md, patch 41 */
++	if (p_made(fd, flock->lock_path) < 0) {
++		p_close(fd);
++		fd = -1;
++		p_unlink(flock->lock_path);
++		error = REFTABLE_IO_ERROR;
++		goto out;
++	}
++
+ 	l->priv = flock;
+ 	l->path = flock->lock_path;
+ 	l->fd = fd;
+diff --git a/libgit2/src/libgit2/refdb_fs.c b/libgit2/src/libgit2/refdb_fs.c
+index aaceb455..429e5190 100644
+--- a/libgit2/src/libgit2/refdb_fs.c
++++ b/libgit2/src/libgit2/refdb_fs.c
+@@ -2177,6 +2177,13 @@ static int create_new_reflog_file(const char *filepath)
+ 			GIT_REFLOG_FILE_MODE)) < 0)
+ 		return -1;
+ 
++	/* Simple Git Desktop: README.md, patch 41 */
++	if (p_made(fd, filepath) < 0) {
++		git_error_set(GIT_ERROR_OS, "failed to set the mode of '%s'", filepath);
++		p_close(fd);
++		return -1;
++	}
++
+ 	return p_close(fd);
+ }
+ 
+diff --git a/libgit2/src/util/futils.c b/libgit2/src/util/futils.c
+index ec3b2eab..c80322ad 100644
+--- a/libgit2/src/util/futils.c
++++ b/libgit2/src/util/futils.c
+@@ -40,8 +40,19 @@ int git_futils_mktmp(git_str *path_out, const char *filename, mode_t mode)
+ 			return -1;
+ 
+ 		/* Note that we open with O_CREAT | O_EXCL */
+-		if ((fd = p_open(path_out->ptr, open_flags, mode)) >= 0)
++		if ((fd = p_open(path_out->ptr, open_flags, mode)) >= 0) {
++			/* Simple Git Desktop: README.md, patch 41 */
++			if (p_made(fd, path_out->ptr) < 0) {
++				git_error_set(GIT_ERROR_OS,
++					"failed to set the mode of '%s'", path_out->ptr);
++				p_close(fd);
++				p_unlink(path_out->ptr);
++				git_str_dispose(path_out);
++				return -1;
++			}
++
+ 			return fd;
++		}
+ 	}
+ 
+ 	git_error_set(GIT_ERROR_OS,
+@@ -84,6 +95,14 @@ int git_futils_creat_locked(const char *path, const mode_t mode)
+ 		}
+ 	}
+ 
++	/* Simple Git Desktop: README.md, patch 41 */
++	if (p_made(fd, path) < 0) {
++		git_error_set(GIT_ERROR_OS, "failed to set the mode of '%s'", path);
++		p_close(fd);
++		p_unlink(path);
++		return -1;
++	}
++
+ 	return fd;
+ }
+ 
+@@ -330,6 +349,13 @@ int git_futils_writebuffer(
+ 		return fd;
+ 	}
+ 
++	/*
++	 * Simple Git Desktop: README.md, patch 41.  A log that gets a line, also
++	 * an older one; whose mode can't be set gets its line all the same.
++	 */
++	if ((flags & O_APPEND) != 0)
++		(void)p_made(fd, path);
++
+ 	if ((error = p_write(fd, git_str_cstr(buf), git_str_len(buf))) < 0) {
+ 		git_error_set(GIT_ERROR_OS, "could not write to '%s'", path);
+ 		(void)p_close(fd);
+@@ -428,6 +454,12 @@ GIT_INLINE(int) mkdir_validate_dir(
+ 			git_error_set(GIT_ERROR_OS, "failed to make directory '%s'", path);
+ 			return GIT_EEXISTS;
+ 		}
++
++		/* Simple Git Desktop: README.md, patch 41 */
++		if (p_made(-1, path) < 0) {
++			git_error_set(GIT_ERROR_OS, "failed to set the mode of '%s'", path);
++			return -1;
++		}
+ 	}
+ 
+ 	else if (S_ISLNK(st->st_mode)) {
+@@ -687,6 +719,13 @@ retry_lstat:
+ 				error = -1;
+ 				goto done;
+ 			}
++
++			/* Simple Git Desktop: README.md, patch 41 */
++			if (p_made(-1, make_path.ptr) < 0) {
++				git_error_set(GIT_ERROR_OS, "failed to set the mode of '%s'", make_path.ptr);
++				error = -1;
++				goto done;
++			}
+ 		} else {
+ 			if ((error = mkdir_validate_dir(
+ 				make_path.ptr, &st, mode, flags, opts)) < 0)
+diff --git a/libgit2/src/util/posix.c b/libgit2/src/util/posix.c
+index b9593751..fddc55bd 100644
+--- a/libgit2/src/util/posix.c
++++ b/libgit2/src/util/posix.c
+@@ -41,6 +41,25 @@ int p_fsync_how(int fd, int how)
+ #endif
+ }
+ 
++/* Simple Git Desktop: README.md, patch 41 */
++static p_made_fn made_fn = NULL;
++
++void p_made_set(p_made_fn made)
++{
++	made_fn = made;
++}
++
++int p_made(int fd, const char *path)
++{
++	int error = made_fn ? made_fn(fd, path) : 0;
++
++	if (!error)
++		return 0;
++
++	errno = error;
++	return -1;
++}
++
+ #ifndef GIT_WIN32
+ 
+ #ifdef NO_ADDRINFO
+diff --git a/libgit2/src/util/posix.h b/libgit2/src/util/posix.h
+index b81053f8..9eb07d83 100644
+--- a/libgit2/src/util/posix.h
++++ b/libgit2/src/util/posix.h
+@@ -176,6 +176,18 @@ extern int p_fsync_wanted(int kind, int otherwise);
+ /* 0, or -1 with errno set. */
+ extern int p_fsync_how(int fd, int how);
+ 
++/*
++ * Simple Git Desktop (README.md, patch 41): `core.sharedRepository`. Called
++ * for each file, open as `fd` and still empty, and each folder (`fd` is -1)
++ * that libgit2 has just made. The function answers 0 or an errno; `p_made`
++ * answers 0, or -1 with errno set. Without a function nothing happens.
++ */
++typedef int (*p_made_fn)(int fd, const char *path);
++
++GIT_EXTERN(void) p_made_set(p_made_fn made);
++
++extern int p_made(int fd, const char *path);
++
+ /**
+  * Platform-dependent methods
+  */
+```
+
+### 44. transports/winhttp.c (Cancel ends a wait on Windows, and a server that works may be silent)
+
+Patches 30 and 32 for http and https on Windows. WinHTTP waited by itself on the caller's thread, so a cancel had no effect
+until the server spoke or a time limit ended the wait, and the limit could not be changed while a request ran.
+
+- The session is asynchronous: a call only begins, and `winhttp_wait` waits for its end in slices of 50 ms and asks the
+  callback after each. A cancel closes the request, which WinHTTP allows at any time for asynchronous requests only.
+- WinHTTP may still use a request's memory after that. So everything its threads read or write is in one block for each
+  request (`winhttp_exchange`), never in a caller's buffer, and the block has two owners: the stream, and WinHTTP until it
+  says that the handle is gone (HANDLE_CLOSING). Whoever is done last frees it, so nobody has to wait for that message.
+- Nothing is global: two operations at once have a request and a block each.
+- An error arrives as a number and is given to the same code as before, as the thread's last error. The reason of a TLS
+  failure is put into words on the thread that waited, since an error message belongs to a thread.
+- The limit for a silent server is counted here and starts again with each thing WinHTTP reports; WinHTTP's own receive
+  limits are off. Its limits for the name, the connection and for sending stay. While a request is sent, the usual limit
+  counts always.
+- What is sent is copied into the block in pieces of up to 64 KB; a chunk goes with its size and its end in one call.
+- TCP's keepalive as in patch 32 (Windows 10 2004 or later; older systems refuse the option, and keep their two hours).
+- Beside this: a logon policy that Windows refuses ends the request. The error was set, and the open request used without it.
+- `static const int asynchronous` at the top is the one switch back to the synchronous session.
+
+Tests, on Windows: `cargo test -p sgd_core --test native_cancel_waits --test native_silent_server --test
+native_server_at_work --test native_slow_server`, with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`.
+
+```diff
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -18,6 +18,7 @@
+ #include "repository.h"
+ #include "http.h"
+ #include "git2/sys/credential.h"
++#include "streams/socket.h"
+ 
+ #include <wincrypt.h>
+ #include <winhttp.h>
+@@ -107,6 +108,50 @@ typedef enum {
+ 	GIT_WINHTTP_AUTH_DIGEST = 8
+ } winhttp_authmechanism_t;
+ 
++/*
++ * Simple Git Desktop: what a request shares with WinHTTP's own threads. The
++ * session is an asynchronous one: every call that has to wait for the server
++ * is only begun, and `winhttp_wait` waits for its completion in slices, so
++ * that Cancel ends it at once. A cancelled wait closes the request's handle,
++ * which WinHTTP allows for asynchronous requests only, and leaves. WinHTTP can
++ * go on using what is in here until it says that the handle is gone
++ * (HANDLE_CLOSING): so all it reads or writes is in here, and whoever of the
++ * two is done last frees it. Nothing else may be touched on its threads (the
++ * message of an error belongs to a thread, too).
++ */
++#define EXCHANGE_BUFFER_SIZE 65536
++
++/*
++ * The one switch: 0 is the synchronous session of before. Each call then waits
++ * by itself on the caller's thread, with WinHTTP's limits, and Cancel is seen
++ * between two calls only. (No #if: both ways are always compiled.)
++ */
++static const int asynchronous = 1;
++
++typedef struct {
++	volatile LONG owners;
++	/* the request's handle until somebody closes it */
++	PVOID volatile request;
++	/* set when the call that was begun has ended */
++	HANDLE completed;
++	/* how it ended: an error of WinHTTP or 0, and the bytes that moved */
++	DWORD error;
++	DWORD bytes;
++	/* why TLS failed (WINHTTP_CALLBACK_STATUS_FLAG_*) */
++	DWORD secure_failure;
++	/* counts what WinHTTP reports: the time a server may be silent begins again with each */
++	volatile LONG reports;
++	volatile LONG sending_request_reached;
++	volatile LONG another_certificate;
++	/*
++	 * The certificate accepted for this request so far (DER), kept until the request has been answered: WinHTTP
++	 * sends the later legs of an NTLM or Digest exchange, and resends after a 401, after WinHttpReceiveResponse, and
++	 * the certificate of each connection is compared with it in winhttp_status. Written only while no call runs.
++	 */
++	git_str accepted_certificate;
++	char buffer[EXCHANGE_BUFFER_SIZE];
++} winhttp_exchange;
++
+ typedef struct {
+ 	git_smart_subtransport_stream parent;
+ 	const char *service;
+@@ -118,19 +163,10 @@ typedef struct {
+ 	unsigned chunk_buffer_len;
+ 	HANDLE post_body;
+ 	DWORD post_body_len;
++	winhttp_exchange *exchange;
+ 	unsigned sent_request : 1,
+ 		received_response : 1,
+-		chunked : 1,
+-		status_sending_request_reached: 1,
+-		another_certificate: 1;
+-	/*
+-	 * Simple Git Desktop: the certificate accepted for this request so far (DER), kept until the request has been answered: WinHTTP
+-	 * sends the later legs of an NTLM or Digest exchange, and resends after a 401, from inside WinHttpReceiveResponse, and
+-	 * the certificate of each connection is compared with it in winhttp_status.
+-	 */
+-	git_str accepted_certificate;
+-	/* points at accepted_certificate while a request is being sent or answered (see winhttp_status) */
+-	git_str *accepted;
++		chunked : 1;
+ } winhttp_stream;
+ 
+ typedef struct {
+@@ -381,6 +417,77 @@ static int certificate_check(winhttp_stream *s, int valid, git_str *accepted)
+ 	return error;
+ }
+ 
++static void winhttp_exchange_release(winhttp_exchange *x)
++{
++	if (InterlockedDecrement(&x->owners) > 0)
++		return;
++
++	CloseHandle(x->completed);
++	git_str_dispose(&x->accepted_certificate);
++	git__free(x);
++}
++
++/* The request's handle is closed once, by whoever comes first. */
++static void winhttp_exchange_close(winhttp_exchange *x)
++{
++	HINTERNET request = InterlockedExchangePointer(&x->request, NULL);
++
++	if (request)
++		WinHttpCloseHandle(request);
++}
++
++/*
++ * WinHTTP cannot be told in the middle of a request that the server may be
++ * silent for longer, so it has no limit for an answer, and winhttp_wait has.
++ */
++static int winhttp_leave_silence_to_us(HINTERNET request)
++{
++	DWORD none = INFINITE;
++	/* (as in socket.c; older systems do not have it: the machine that is gone is noticed later there) */
++	struct { ULONG on, idle, interval; } probes = { 1, 60000, 3000 };
++
++	if (!WinHttpSetOption(request, WINHTTP_OPTION_RECEIVE_TIMEOUT, &none, sizeof(none)) ||
++	    !WinHttpSetOption(request, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &none, sizeof(none))) {
++		git_error_set(GIT_ERROR_OS, "failed to set timeouts for WinHTTP");
++		return -1;
++	}
++
++	WinHttpSetOption(request, 152 /* WINHTTP_OPTION_TCP_KEEPALIVE */, &probes, sizeof(probes));
++	return 0;
++}
++
++/* For a request that was just opened, after its limits were set. */
++static int winhttp_exchange_new(winhttp_stream *s)
++{
++	winhttp_exchange *x = git__calloc(1, sizeof(winhttp_exchange));
++	git_str none = GIT_STR_INIT;
++	DWORD_PTR context = (DWORD_PTR)x;
++
++	GIT_ERROR_CHECK_ALLOC(x);
++	x->accepted_certificate = none;
++	x->owners = 1;
++
++	if ((x->completed = CreateEventW(NULL, FALSE, FALSE, NULL)) == NULL) {
++		git_error_set(GIT_ERROR_OS, "failed to create an event");
++		git__free(x);
++		return -1;
++	}
++
++	/* From here on WinHTTP says when it is done with it (HANDLE_CLOSING). */
++	InterlockedIncrement(&x->owners);
++
++	if (!WinHttpSetOption(s->request, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof(context))) {
++		git_error_set(GIT_ERROR_OS, "failed to set the context of the request");
++		InterlockedDecrement(&x->owners);
++		winhttp_exchange_release(x);
++		return -1;
++	}
++
++	x->request = s->request;
++	s->exchange = x;
++	return asynchronous ? winhttp_leave_silence_to_us(s->request) : 0;
++}
++
+ static void winhttp_stream_close(winhttp_stream *s)
+ {
+ 	if (s->chunk_buffer) {
+@@ -398,7 +505,12 @@ static void winhttp_stream_close(winhttp_stream *s)
+ 		s->request_uri = NULL;
+ 	}
+ 
+-	if (s->request) {
++	if (s->exchange) {
++		winhttp_exchange_close(s->exchange);
++		winhttp_exchange_release(s->exchange);
++		s->exchange = NULL;
++		s->request = NULL;
++	} else if (s->request) {
+ 		WinHttpCloseHandle(s->request);
+ 		s->request = NULL;
+ 	}
+@@ -406,6 +518,106 @@ static void winhttp_stream_close(winhttp_stream *s)
+ 	s->sent_request = 0;
+ }
+ 
++/*
++ * Simple Git Desktop: the end of a call that was begun (`begun` is what it
++ * returned). 0, or GIT_EUSER after a cancel, when the request is closed, or -1
++ * with the error of WinHTTP as the thread's last error. How long the server may
++ * be silent is asked here (README.md, patch 32), and ends with the error WinHTTP
++ * has for it; its own limits stay for the name, the connection and for sending.
++ * Only an answer (`for_answer`) may take a server that works longer: a request
++ * is sent from winhttp_stream_read, too, connection and TLS included.
++ */
++static int winhttp_wait(winhttp_stream *s, BOOL begun, bool for_answer)
++{
++	winhttp_exchange *x = s->exchange;
++	uint64_t start = git_time_monotonic();
++	LONG reports = x->reports;
++	uint64_t silent;
++	DWORD waited;
++	int error;
++
++	if (!begun)
++		return -1;
++
++	if (!asynchronous)
++		return 0;
++
++	while ((waited = WaitForSingleObject(x->completed, GIT_SERVER_WAIT_SLICE)) == WAIT_TIMEOUT) {
++		if (reports != x->reports) {
++			reports = x->reports;
++			start = git_time_monotonic();
++		}
++
++		silent = git_time_monotonic() - start;
++		error = git_server_wait__check(silent, for_answer ? git_socket_stream__timeout : 0);
++
++		if (!error && !for_answer && git_socket_stream__timeout > 0 &&
++		    silent >= (uint64_t)git_socket_stream__timeout)
++			error = GIT_TIMEOUT;
++
++		if (error < 0) {
++			winhttp_exchange_close(x);
++
++			if (error != GIT_TIMEOUT)
++				return error;
++
++			SetLastError(ERROR_WINHTTP_TIMEOUT);
++			return -1;
++		}
++	}
++
++	if (waited != WAIT_OBJECT_0) {
++		DWORD code = GetLastError();
++
++		winhttp_exchange_close(x);
++		SetLastError(code);
++		return -1;
++	}
++
++	SetLastError(x->error);
++	return x->error ? -1 : 0;
++}
++
++/* Before a call is begun: a transfer that never has to wait is asked, too. */
++static int winhttp_begin(winhttp_stream *s)
++{
++	winhttp_exchange *x = s->exchange;
++	int error;
++
++	if ((error = git_server_wait__check(0, 0)) < 0) {
++		winhttp_exchange_close(x);
++		return error;
++	}
++
++	/* (closed after a cancel or by winhttp_status: the handle is not used again) */
++	if (!x->request) {
++		SetLastError(ERROR_WINHTTP_OPERATION_CANCELLED);
++		return -1;
++	}
++
++	ResetEvent(x->completed);
++	x->error = 0;
++	x->bytes = 0;
++	x->secure_failure = 0;
++	return 0;
++}
++
++/* Where a call says how many bytes it moved: an asynchronous one in winhttp_status, and nowhere else. */
++static DWORD *moved_bytes(winhttp_stream *s)
++{
++	return asynchronous ? NULL : &s->exchange->bytes;
++}
++
++static int winhttp_receive_response(winhttp_stream *s)
++{
++	int error;
++
++	if ((error = winhttp_begin(s)) < 0)
++		return error;
++
++	return winhttp_wait(s, WinHttpReceiveResponse(s->request, 0), true);
++}
++
+ static int apply_credentials(
+ 	HINTERNET request,
+ 	git_net_url *url,
+@@ -492,14 +704,20 @@ static int winhttp_stream_connect(winhttp_stream *s)
+ 	}
+ 
+ 	/* Never attempt default credentials; we'll provide them explicitly. */
+-	if (!WinHttpSetOption(s->request, WINHTTP_OPTION_AUTOLOGON_POLICY, &autologon_policy, sizeof(DWORD)))
+-		return -1;
++	if (!WinHttpSetOption(s->request, WINHTTP_OPTION_AUTOLOGON_POLICY, &autologon_policy, sizeof(DWORD))) {
++		/* Simple Git Desktop: upstream left the request open, and the next call went on without the setting */
++		git_error_set(GIT_ERROR_OS, "could not configure logon policy");
++		goto on_error;
++	}
+ 
+ 	if (!WinHttpSetTimeouts(s->request, default_timeout, default_connect_timeout, default_timeout, default_timeout)) {
+ 		git_error_set(GIT_ERROR_OS, "failed to set timeouts for WinHTTP");
+ 		goto on_error;
+ 	}
+ 
++	if (winhttp_exchange_new(s) < 0)
++		goto on_error;
++
+ 	proxy_opts = &t->owner->connect_opts.proxy_opts;
+ 	if (proxy_opts->type == GIT_PROXY_AUTO) {
+ 		/* Set proxy if necessary */
+@@ -821,8 +1039,12 @@ static int parse_unauthorized_response(
+  * Simple Git Desktop: a WinHTTP operation that failed. A timeout (ERROR_WINHTTP_TIMEOUT) is GIT_TIMEOUT, so the caller
+  * tells it by the code and not by the words of a system message; anything else is the usual OS error.
+  */
+-static int winhttp_failure(const char *what, DWORD code)
++static int winhttp_failure(int error, const char *what, DWORD code)
+ {
++	/* (its message is set) */
++	if (error == GIT_EUSER)
++		return error;
++
+ 	if (code == ERROR_WINHTTP_TIMEOUT) {
+ 		git_error_set(GIT_ERROR_HTTP, "the request timed out (%s)", what);
+ 		return GIT_TIMEOUT;
+@@ -838,13 +1060,16 @@ static int winhttp_failure(const char *what, DWORD code)
+  * after a replayed POST, say) makes the write fail with "The parameter is incorrect"; the answer is what the person needs.
+  * When the response can be read and is not a 200, the error is the usual "request failed with status code".
+  */
+-static int winhttp_write_failure(HINTERNET request, const char *what, DWORD code)
++static int winhttp_write_failure(winhttp_stream *s, int error, const char *what, DWORD code)
+ {
+ 	DWORD status_code = 0, status_code_length = sizeof(status_code);
+ 
++	if (error == GIT_EUSER)
++		return error;
++
+ 	if (code != ERROR_WINHTTP_TIMEOUT &&
+-		WinHttpReceiveResponse(request, 0) &&
+-		WinHttpQueryHeaders(request,
++		(error = winhttp_receive_response(s)) == 0 &&
++		WinHttpQueryHeaders(s->request,
+ 			WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+ 			WINHTTP_HEADER_NAME_BY_INDEX,
+ 			&status_code, &status_code_length,
+@@ -854,46 +1079,76 @@ static int winhttp_write_failure(HINTERNET request, const char *what, DWORD code
+ 		return -1;
+ 	}
+ 
+-	return winhttp_failure(what, code);
++	return winhttp_failure(error, what, code);
+ }
+ 
+-static int write_chunk(HINTERNET request, const char *buffer, size_t len)
++/* Sends what is in the exchange's buffer. */
++static int send_buffer(winhttp_stream *s, size_t len, const char *what)
+ {
+-	DWORD bytes_written;
+-	git_str buf = GIT_STR_INIT;
++	winhttp_exchange *x = s->exchange;
++	int error;
+ 
+-	/* Chunk header */
+-	git_str_printf(&buf, "%"PRIXZ"\r\n", len);
++	if ((error = winhttp_begin(s)) < 0 ||
++	    (error = winhttp_wait(s, WinHttpWriteData(s->request, x->buffer, (DWORD)len, moved_bytes(s)), false)) < 0)
++		return winhttp_write_failure(s, error, what, GetLastError());
+ 
+-	if (git_str_oom(&buf))
+-		return -1;
++	GIT_ASSERT(x->bytes == (DWORD)len);
++	return 0;
++}
+ 
+-	if (!WinHttpWriteData(request,
+-		git_str_cstr(&buf),	(DWORD)git_str_len(&buf),
+-		&bytes_written)) {
+-		git_str_dispose(&buf);
+-		return winhttp_write_failure(request, "failed to write chunk header", GetLastError());
+-	}
++/* Fills the exchange's buffer, and sends it whenever it is full. */
++static int send_buffered(winhttp_stream *s, size_t *filled, const char *data, size_t len, const char *what)
++{
++	int error;
+ 
+-	git_str_dispose(&buf);
++	while (len > 0) {
++		size_t part = min(EXCHANGE_BUFFER_SIZE - *filled, len);
+ 
+-	/* Chunk body */
+-	if (!WinHttpWriteData(request,
+-		buffer, (DWORD)len,
+-		&bytes_written)) {
+-		return winhttp_write_failure(request, "failed to write chunk", GetLastError());
+-	}
++		memcpy(s->exchange->buffer + *filled, data, part);
++		*filled += part;
++		data += part;
++		len -= part;
++
++		if (*filled == EXCHANGE_BUFFER_SIZE) {
++			if ((error = send_buffer(s, *filled, what)) < 0)
++				return error;
+ 
+-	/* Chunk footer */
+-	if (!WinHttpWriteData(request,
+-		"\r\n", 2,
+-		&bytes_written)) {
+-		return winhttp_write_failure(request, "failed to write chunk footer", GetLastError());
++			*filled = 0;
++		}
+ 	}
+ 
+ 	return 0;
+ }
+ 
++static int send_data(winhttp_stream *s, const char *data, size_t len)
++{
++	size_t filled = 0;
++	int error;
++
++	if ((error = send_buffered(s, &filled, data, len, "failed to write data")) < 0)
++		return error;
++
++	return filled ? send_buffer(s, filled, "failed to write data") : 0;
++}
++
++/* (its size, its bytes and its end in one piece: one wait for each chunk) */
++static int write_chunk(winhttp_stream *s, const char *buffer, size_t len)
++{
++	const char *what = "failed to write chunk";
++	char header[32];
++	size_t filled = 0;
++	int error;
++
++	p_snprintf(header, sizeof(header), "%"PRIXZ"\r\n", len);
++
++	if ((error = send_buffered(s, &filled, header, strlen(header), what)) < 0 ||
++	    (error = send_buffered(s, &filled, buffer, len, what)) < 0 ||
++	    (error = send_buffered(s, &filled, "\r\n", 2, what)) < 0)
++		return error;
++
++	return filled ? send_buffer(s, filled, what) : 0;
++}
++
+ static int winhttp_close_connection(winhttp_subtransport *t)
+ {
+ 	int ret = 0;
+@@ -919,45 +1174,53 @@ static int winhttp_close_connection(winhttp_subtransport *t)
+ 	return ret;
+ }
+ 
++/* Simple Git Desktop: why TLS failed, said on the thread that waited. */
++static void set_secure_failure(DWORD status)
++{
++	if ((status & WINHTTP_CALLBACK_STATUS_FLAG_CERT_CN_INVALID))
++		git_error_set(GIT_ERROR_HTTP, "SSL certificate issued for different common name");
++	else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_CERT_DATE_INVALID))
++		git_error_set(GIT_ERROR_HTTP, "SSL certificate has expired");
++	else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CA))
++		git_error_set(GIT_ERROR_HTTP, "SSL certificate signed by unknown CA");
++	else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CERT))
++		git_error_set(GIT_ERROR_HTTP, "SSL certificate is invalid");
++	else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_CERT_REV_FAILED))
++		git_error_set(GIT_ERROR_HTTP, "certificate revocation check failed");
++	else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_CERT_REVOKED))
++		git_error_set(GIT_ERROR_HTTP, "SSL certificate was revoked");
++	else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR))
++		git_error_set(GIT_ERROR_HTTP, "security libraries could not be loaded");
++	else
++		git_error_set(GIT_ERROR_HTTP, "unknown security error %lu", status);
++}
++
++/* Simple Git Desktop: runs on WinHTTP's threads, so it touches the exchange only (see there). */
+ static void CALLBACK winhttp_status(
+-	HINTERNET connection,
++	HINTERNET handle,
+ 	DWORD_PTR ctx,
+ 	DWORD code,
+ 	LPVOID info,
+ 	DWORD info_len)
+ {
+-	DWORD status;
++	winhttp_exchange *x = (winhttp_exchange *)ctx;
++
++	/* (the connection's handle has none) */
++	if (!x)
++		return;
+ 
+-	GIT_UNUSED(connection);
+-	GIT_UNUSED(info_len);
++	InterlockedIncrement(&x->reports);
+ 
+ 	switch (code) {
+ 		case WINHTTP_CALLBACK_STATUS_SECURE_FAILURE:
+-			status = *((DWORD *)info);
+-
+-			if ((status & WINHTTP_CALLBACK_STATUS_FLAG_CERT_CN_INVALID))
+-				git_error_set(GIT_ERROR_HTTP, "SSL certificate issued for different common name");
+-			else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_CERT_DATE_INVALID))
+-				git_error_set(GIT_ERROR_HTTP, "SSL certificate has expired");
+-			else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CA))
+-				git_error_set(GIT_ERROR_HTTP, "SSL certificate signed by unknown CA");
+-			else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CERT))
+-				git_error_set(GIT_ERROR_HTTP, "SSL certificate is invalid");
+-			else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_CERT_REV_FAILED))
+-				git_error_set(GIT_ERROR_HTTP, "certificate revocation check failed");
+-			else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_CERT_REVOKED))
+-				git_error_set(GIT_ERROR_HTTP, "SSL certificate was revoked");
+-			else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR))
+-				git_error_set(GIT_ERROR_HTTP, "security libraries could not be loaded");
+-			else
+-				git_error_set(GIT_ERROR_HTTP, "unknown security error %lu", status);
+-
++			x->secure_failure = *((DWORD *)info);
+ 			break;
+ 
+ 		case WINHTTP_CALLBACK_STATUS_SENDING_REQUEST: {
+-			winhttp_stream *s = (winhttp_stream *) ctx;
++			PCERT_CONTEXT cert_ctx = NULL;
++			DWORD cert_ctx_size = sizeof(cert_ctx);
+ 
+-			s->status_sending_request_reached = 1;
++			InterlockedExchange(&x->sending_request_reached, 1);
+ 
+ 			/*
+ 			 * Simple Git Desktop: when the request is sent again after a certificate was accepted (its checks are off then,
+@@ -966,29 +1229,52 @@ static void CALLBACK winhttp_status(
+ 			 * A proxy that has not opened TLS yet answers ERROR_WINHTTP_INCORRECT_HANDLE_STATE: nothing to compare
+ 			 * then, and the check after the request stays.
+ 			 */
+-			if (s->accepted && s->accepted->size > 0 && s->request) {
+-				PCERT_CONTEXT cert_ctx = NULL;
+-				DWORD cert_ctx_size = sizeof(cert_ctx);
+-
+-				if (WinHttpQueryOption(s->request, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert_ctx, &cert_ctx_size) &&
+-					cert_ctx) {
+-					int same = (s->accepted->size == cert_ctx->cbCertEncoded &&
+-						memcmp(s->accepted->ptr, cert_ctx->pbCertEncoded, s->accepted->size) == 0);
++			if (x->accepted_certificate.size > 0 &&
++			    WinHttpQueryOption(handle, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert_ctx, &cert_ctx_size) &&
++			    cert_ctx) {
++				int same = (x->accepted_certificate.size == cert_ctx->cbCertEncoded &&
++					memcmp(x->accepted_certificate.ptr, cert_ctx->pbCertEncoded, cert_ctx->cbCertEncoded) == 0);
+ 
+-					CertFreeCertificateContext(cert_ctx);
++				CertFreeCertificateContext(cert_ctx);
+ 
+-					if (!same) {
+-						HINTERNET request = s->request;
+-
+-						s->another_certificate = 1;
+-						s->request = NULL;
+-						WinHttpCloseHandle(request);
+-					}
++				if (!same) {
++					InterlockedExchange(&x->another_certificate, 1);
++					winhttp_exchange_close(x);
+ 				}
+ 			}
+ 
+ 			break;
+ 		}
++
++		case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
++		case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
++			SetEvent(x->completed);
++			break;
++
++		case WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE:
++			x->bytes = *((DWORD *)info);
++			SetEvent(x->completed);
++			break;
++
++		case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
++			x->bytes = info_len;
++			SetEvent(x->completed);
++			break;
++
++		case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
++			x->error = ((WINHTTP_ASYNC_RESULT *)info)->dwError;
++			if (!x->error)
++				x->error = ERROR_WINHTTP_INTERNAL_ERROR;
++			SetEvent(x->completed);
++			break;
++
++		case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
++			/* the last one; nobody is left waiting for a request that is gone */
++			if (!x->error)
++				x->error = ERROR_WINHTTP_OPERATION_CANCELLED;
++			SetEvent(x->completed);
++			winhttp_exchange_release(x);
++			break;
+ 	}
+ }
+ 
+@@ -1082,13 +1368,14 @@ static int winhttp_connect(
+ 	 * names one, which every request then sets (`winhttp_stream_connect`). With
+ 	 * upstream's WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, "no proxy" meant the one of
+ 	 * the machine (`netsh winhttp set proxy`), which Git does not read.
++	 * Asynchronous, so that Cancel ends a wait (see winhttp_exchange).
+ 	 */
+ 	t->session = WinHttpOpen(
+ 		wide_ua,
+ 		WINHTTP_ACCESS_TYPE_NO_PROXY,
+ 		WINHTTP_NO_PROXY_NAME,
+ 		WINHTTP_NO_PROXY_BYPASS,
+-		0);
++		asynchronous ? WINHTTP_FLAG_ASYNC : 0);
+ 
+ 	if (!t->session) {
+ 		git_error_set(GIT_ERROR_OS, "failed to init WinHTTP");
+@@ -1132,7 +1419,9 @@ static int winhttp_connect(
+ 	if (WinHttpSetStatusCallback(
+ 			t->connection,
+ 			winhttp_status,
+-			WINHTTP_CALLBACK_FLAG_SECURE_FAILURE | WINHTTP_CALLBACK_FLAG_SEND_REQUEST,
++			WINHTTP_CALLBACK_FLAG_SECURE_FAILURE | WINHTTP_CALLBACK_FLAG_SEND_REQUEST |
++				WINHTTP_CALLBACK_FLAG_RESOLVE_NAME | WINHTTP_CALLBACK_FLAG_CONNECT_TO_SERVER |
++				WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
+ 			0
+ 		) == WINHTTP_INVALID_STATUS_CALLBACK) {
+ 		git_error_set(GIT_ERROR_OS, "failed to set status callback");
+@@ -1155,8 +1444,7 @@ on_error:
+ 
+ static int do_send_request(winhttp_stream *s, size_t len, bool chunked)
+ {
+-	int attempts;
+-	bool success;
++	int attempts, error = -1;
+ 
+ 	if (len > DWORD_MAX) {
+ 		SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+@@ -1164,23 +1452,20 @@ static int do_send_request(winhttp_stream *s, size_t len, bool chunked)
+ 	}
+ 
+ 	for (attempts = 0; attempts < 5; attempts++) {
+-		if (chunked) {
+-			success = WinHttpSendRequest(s->request,
+-				WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+-				WINHTTP_NO_REQUEST_DATA, 0,
+-				WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH, (DWORD_PTR)s);
+-		} else {
+-			success = WinHttpSendRequest(s->request,
+-				WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+-				WINHTTP_NO_REQUEST_DATA, 0,
+-				(DWORD)len, (DWORD_PTR)s);
+-		}
++		if ((error = winhttp_begin(s)) < 0)
++			return error;
+ 
+-		if (success || GetLastError() != (DWORD)SEC_E_BUFFER_TOO_SMALL)
++		error = winhttp_wait(s, WinHttpSendRequest(s->request,
++			WINHTTP_NO_ADDITIONAL_HEADERS, 0,
++			WINHTTP_NO_REQUEST_DATA, 0,
++			chunked ? WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH : (DWORD)len,
++			(DWORD_PTR)s->exchange), false);
++
++		if (error != -1 || GetLastError() != (DWORD)SEC_E_BUFFER_TOO_SMALL)
+ 			break;
+ 	}
+ 
+-	return success ? 0 : -1;
++	return error;
+ }
+ 
+ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_str *accepted)
+@@ -1196,21 +1481,24 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
+ 		request_failed = 0;
+ 		if ((error = do_send_request(s, len, chunked)) < 0) {
+ 			send_request_error = GetLastError();
++			if (error == GIT_EUSER)
++				return error;
+ 			request_failed = 1;
+ 			switch (send_request_error) {
+ 				case ERROR_WINHTTP_SECURE_FAILURE:
+ 					cert_valid = 0;
++					set_secure_failure(s->exchange->secure_failure);
+ 					break;
+ 				case ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED:
+ 					client_cert_requested = 1;
+ 					break;
+ 				default:
+-					if (s->another_certificate) {
++					if (s->exchange->another_certificate) {
+ 						git_error_set(GIT_ERROR_HTTP, "the server presented another certificate than the one that was accepted");
+ 						return GIT_ECERTIFICATE;
+ 					}
+ 
+-					return winhttp_failure("failed to send request", send_request_error);
++					return winhttp_failure(error, "failed to send request", send_request_error);
+ 			}
+ 		}
+ 
+@@ -1220,7 +1508,7 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
+ 		 * since the request wasn't able to complete (e.g. proxy auth required)
+ 		 */
+ 		if (!cert_valid ||
+-			(!request_failed && s->status_sending_request_reached)) {
++			(!request_failed && s->exchange->sending_request_reached)) {
+ 			git_error_clear();
+ 			if ((error = certificate_check(s, cert_valid, accepted)) < 0) {
+ 				if (git_error_last()->klass == GIT_ERROR_NONE)
+@@ -1257,23 +1545,10 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
+ 	return error;
+ }
+ 
+-static int send_request_with(winhttp_stream *s, size_t len, bool chunked, git_str *accepted)
+-{
+-	int error;
+-
+-	s->another_certificate = 0;
+-	/* not reset afterwards: the callback checks the later legs of the exchange (WinHttpReceiveResponse) too */
+-	s->accepted = accepted;
+-	error = send_request_loop(s, len, chunked, accepted);
+-
+-	return error;
+-}
+-
+ static int send_request(winhttp_stream *s, size_t len, bool chunked)
+ {
+-	/* each request starts with no accepted certificate; what it accepts stays until it has been answered */
+-	git_str_clear(&s->accepted_certificate);
+-	return send_request_with(s, len, chunked, &s->accepted_certificate);
++	/* each request starts with no accepted certificate (its exchange is new); what it accepts stays until it has been answered */
++	return send_request_loop(s, len, chunked, &s->exchange->accepted_certificate);
+ }
+ 
+ /*
+@@ -1361,7 +1636,6 @@ static int winhttp_stream_read(
+ {
+ 	winhttp_stream *s = (winhttp_stream *)stream;
+ 	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
+-	DWORD dw_bytes_read;
+ 	char replay_count = 0;
+ 	int error;
+ 
+@@ -1377,7 +1651,7 @@ replay:
+ 		return -1;
+ 
+ 	if (!s->received_response) {
+-		DWORD status_code, status_code_length, content_type_length, bytes_written;
++		DWORD status_code, status_code_length, content_type_length;
+ 		char expected_content_type_8[MAX_CONTENT_TYPE_LEN];
+ 		wchar_t expected_content_type[MAX_CONTENT_TYPE_LEN], content_type[MAX_CONTENT_TYPE_LEN];
+ 
+@@ -1394,17 +1668,14 @@ replay:
+ 
+ 			/* Flush, if necessary */
+ 			if (s->chunk_buffer_len > 0 &&
+-				write_chunk(s->request, s->chunk_buffer, s->chunk_buffer_len) < 0)
+-				return -1;
++				(error = write_chunk(s, s->chunk_buffer, s->chunk_buffer_len)) < 0)
++				return error;
+ 
+ 			s->chunk_buffer_len = 0;
+ 
+ 			/* Write the final chunk. */
+-			if (!WinHttpWriteData(s->request,
+-				"0\r\n\r\n", 5,
+-				&bytes_written)) {
+-				return winhttp_write_failure(s->request, "failed to write final chunk", GetLastError());
+-			}
++			if ((error = send_data(s, "0\r\n\r\n", 5)) < 0)
++				return error;
+ 		}
+ 		else if (s->post_body) {
+ 			char *buffer;
+@@ -1421,8 +1692,6 @@ replay:
+ 			GIT_ERROR_CHECK_ALLOC(buffer);
+ 
+ 			while (len > 0) {
+-				DWORD bytes_written;
+-
+ 				if (!ReadFile(s->post_body, buffer,
+ 					min(CACHED_POST_BODY_BUF_SIZE, len),
+ 					&bytes_read, NULL) ||
+@@ -1432,14 +1701,12 @@ replay:
+ 					return -1;
+ 				}
+ 
+-				if (!WinHttpWriteData(s->request, buffer,
+-					bytes_read, &bytes_written)) {
++				if ((error = send_data(s, buffer, bytes_read)) < 0) {
+ 					git__free(buffer);
+-					return winhttp_write_failure(s->request, "failed to write data", GetLastError());
++					return error;
+ 				}
+ 
+ 				len -= bytes_read;
+-				GIT_ASSERT(bytes_read == bytes_written);
+ 			}
+ 
+ 			git__free(buffer);
+@@ -1449,9 +1716,8 @@ replay:
+ 			s->post_body = NULL;
+ 		}
+ 
+-		if (!WinHttpReceiveResponse(s->request, 0)) {
+-			return winhttp_failure("failed to receive response", GetLastError());
+-		}
++		if ((error = winhttp_receive_response(s)) < 0)
++			return winhttp_failure(error, "failed to receive response", GetLastError());
+ 
+ 		/* Verify that we got a 200 back */
+ 		status_code_length = sizeof(status_code);
+@@ -1648,15 +1914,16 @@ replay:
+ 		s->received_response = 1;
+ 	}
+ 
+-	if (!WinHttpReadData(s->request,
+-		(LPVOID)buffer,
+-		(DWORD)buf_size,
+-		&dw_bytes_read))
+-	{
+-		return winhttp_failure("failed to read data", GetLastError());
+-	}
++	/* (without the number of bytes: an asynchronous request says it in winhttp_status) */
++	if ((error = winhttp_begin(s)) < 0 ||
++	    (error = winhttp_wait(s, WinHttpReadData(s->request,
++			s->exchange->buffer,
++			(DWORD)min(buf_size, EXCHANGE_BUFFER_SIZE),
++			moved_bytes(s)), true)) < 0)
++		return winhttp_failure(error, "failed to read data", GetLastError());
+ 
+-	*bytes_read = dw_bytes_read;
++	memcpy(buffer, s->exchange->buffer, s->exchange->bytes);
++	*bytes_read = s->exchange->bytes;
+ 
+ 	return 0;
+ }
+@@ -1667,7 +1934,6 @@ static int winhttp_stream_write_single(
+ 	size_t len)
+ {
+ 	winhttp_stream *s = (winhttp_stream *)stream;
+-	DWORD bytes_written;
+ 	int error;
+ 
+ 	if (!s->request && winhttp_stream_connect(s) < 0)
+@@ -1684,16 +1950,7 @@ static int winhttp_stream_write_single(
+ 
+ 	s->sent_request = 1;
+ 
+-	if (!WinHttpWriteData(s->request,
+-			(LPCVOID)buffer,
+-			(DWORD)len,
+-			&bytes_written)) {
+-		return winhttp_failure("failed to write data", GetLastError());
+-	}
+-
+-	GIT_ASSERT((DWORD)len == bytes_written);
+-
+-	return 0;
++	return send_data(s, buffer, len);
+ }
+ 
+ static int put_uuid_string(LPWSTR buffer, size_t buffer_len_cch)
+@@ -1826,15 +2083,15 @@ static int winhttp_stream_write_chunked(
+ 	if (len > CACHED_POST_BODY_BUF_SIZE) {
+ 		/* Flush, if necessary */
+ 		if (s->chunk_buffer_len > 0) {
+-			if (write_chunk(s->request, s->chunk_buffer, s->chunk_buffer_len) < 0)
+-				return -1;
++			if ((error = write_chunk(s, s->chunk_buffer, s->chunk_buffer_len)) < 0)
++				return error;
+ 
+ 			s->chunk_buffer_len = 0;
+ 		}
+ 
+ 		/* Write chunk directly */
+-		if (write_chunk(s->request, buffer, len) < 0)
+-			return -1;
++		if ((error = write_chunk(s, buffer, len)) < 0)
++			return error;
+ 	}
+ 	else {
+ 		/* Append as much to the buffer as we can */
+@@ -1852,8 +2109,8 @@ static int winhttp_stream_write_chunked(
+ 
+ 		/* Is the buffer full? If so, then flush */
+ 		if (CACHED_POST_BODY_BUF_SIZE == s->chunk_buffer_len) {
+-			if (write_chunk(s->request, s->chunk_buffer, s->chunk_buffer_len) < 0)
+-				return -1;
++			if ((error = write_chunk(s, s->chunk_buffer, s->chunk_buffer_len)) < 0)
++				return error;
+ 
+ 			s->chunk_buffer_len = 0;
+ 
+@@ -1873,8 +2130,6 @@ static void winhttp_stream_free(git_smart_subtransport_stream *stream)
+ 	winhttp_stream *s = (winhttp_stream *)stream;
+ 
+ 	winhttp_stream_close(s);
+-	s->accepted = NULL;
+-	git_str_dispose(&s->accepted_certificate);
+ 	git__free(s);
+ }
+ 
+@@ -1892,10 +2147,6 @@ static int winhttp_stream_alloc(winhttp_subtransport *t, winhttp_stream **stream
+ 	s->parent.read = winhttp_stream_read;
+ 	s->parent.write = winhttp_stream_write_single;
+ 	s->parent.free = winhttp_stream_free;
+-	{
+-		git_str none = GIT_STR_INIT;
+-		s->accepted_certificate = none;
+-	}
+ 
+ 	*stream = s;
+ 
 ```
 
 ### 51. sys/stream.h, streams/socket.c and openssl.c, transports/http.c, httpclient.c, httpclient.h and httpparser.h (a push goes out on the list's connection)
@@ -9692,6 +10826,1636 @@ Test: `cargo test -p sgd_core --test native_push_connection` (with `SIMPLE_GIT_D
   * request must have specified either a content_length or the chunked flag.
 ```
 
+### 31. pack-objects.c and pack-objects.h, pack.c and pack.h, odb.c and odb.h, odb_pack.c (what a pack has already goes out as it is)
+
+libgit2 unpacked and compressed every object anew for a push, and looked for deltas between all of them, also where the
+repository's own pack had each one ready. Git takes the entries over. Now this does, too: for a push, and for a fetch or clone
+from a folder, which make their pack with the same code.
+
+- **What is copied.** An object that a pack has whole, or as a delta whose base goes into the new pack as well. Its compressed
+  bytes go out unchanged; a delta gets the name of its base in front of them. Everything else is made as before, also a delta
+  whose base stays behind.
+- **What is checked.** The kind, size and base in the entry's own header must be those of the object. Before the first byte of an
+  entry goes out, all its bytes must have the CRC-32 that the index has for them; with an index of version 1, which has none,
+  nothing is copied. A large entry is read twice through mapped windows, never held
+  in memory; if the second pass reads something else, the push ends with an error.
+- **A damaged entry** is never sent. The object goes whole, from any other copy that has the content of its name
+  (`git_odb__read_any_copy`: every pack, then the loose files). Without one the push ends: "object ... is damaged, and there is no
+  good copy of it". Objects before it may be on their way by then, but the pack has no end, so the remote is not changed. This is
+  stricter than `git push` (2.56.1), which sends the damaged entry and is refused by the server, even when a good copy exists.
+- **No new search in one pack.** Two objects that one pack has, the target whole, are not compared: whoever made that pack has
+  searched. Git does the same: 90 objects from a pack made with `--window=0` arrive without a delta, the same ones loose with 29.
+- **Chains.** A copied chain can be longer than `pack.depth`, as with Git. `write_one` no longer calls itself, so its length does
+  not matter. Two packs can have two objects each as a delta on the other; one of such a circle is not copied (`break_circles`).
+
+- **An object that cannot be read.** Also where an object is compressed anew or compared for a delta, any good copy does
+  (`read_for_pack`). When there is none, the error says whether the object is missing or damaged, and names it. A failure in the
+  search for deltas ends it with that error; before, the rest of the search was left out without a word.
+
+A pack can become larger this way, because it is as good as the one it is taken from. A sample of 25,028 objects goes out as
+135.7 MB from Git's own push; Git makes 94.3 MB of it when it may not take deltas over (16.7 s of processor time instead of 0.6).
+This library made 100.7 MB of it before and sends 135.7 MB now.
+
+A push to an empty folder (medians of 5 rounds in turns, server under load; Git's times include its start, 0.02 s):
+
+| objects | Git 2.56.1 | before | now |
+|---|---|---|---|
+| 100, packed | 0.025 s | 0.053 s | 0.007 s |
+| 25,028 (10 MB), packed | 0.47 s | 3.88 s | 0.99 s |
+| 25,028 (133 MB), packed | 4.6 s | 40.5 s | 7.9 s |
+| the same, loose (nothing to copy) | 27.5 s | 40.8 s | 41.0 s |
+
+What is left with a pack is the work of the receiving side, which unpacks and hashes every object. The memory of its own that
+the program needs is the same as before (43 MB for the 133 MB); the packs are read through mapped windows.
+
+Test: `cargo test -p sgd_core --test native_pack_reuse`.
+
+```diff
+--- a/libgit2/src/libgit2/odb.c
++++ b/libgit2/src/libgit2/odb.c
+@@ -1035,6 +1035,102 @@
+ 	return passthrough ? GIT_PASSTHROUGH : GIT_ENOTFOUND;
+ }
+ 
++int git_odb__find_packed(struct git_pack_entry *out, git_odb *db, const git_oid *id)
++{
++	size_t i;
++	int error;
++
++	if ((error = git_mutex_lock(&db->lock)) < 0) {
++		git_error_set(GIT_ERROR_ODB, "failed to acquire the odb lock");
++		return error;
++	}
++
++	error = GIT_ENOTFOUND;
++
++	for (i = 0; i < db->backends.length; ++i) {
++		backend_internal *internal = git_vector_get(&db->backends, i);
++
++		error = git_odb_backend_pack__find(out, internal->backend, id);
++
++		if (error != GIT_PASSTHROUGH && error != GIT_ENOTFOUND)
++			break;
++
++		error = GIT_ENOTFOUND;
++	}
++
++	git_mutex_unlock(&db->lock);
++	return error;
++}
++
++/* Whether what was read is the object of this name; frees it when not. */
++static bool is_the_object(git_odb *db, git_rawobj *raw, const git_oid *id)
++{
++	git_object_id_options opts = GIT_OBJECT_ID_OPTIONS_INIT;
++	git_oid hashed;
++
++	opts.object_type = raw->type;
++	opts.oid_type = db->options.oid_type;
++
++	if (git_object_id_from_buffer(&hashed, raw->data, raw->len, &opts) == 0 &&
++	    git_oid_equal(id, &hashed))
++		return true;
++
++	git__free(raw->data);
++	raw->data = NULL;
++	return false;
++}
++
++int git_odb__read_any_copy(git_odb_object **out, git_odb *db, const git_oid *id)
++{
++	git_rawobj raw = { NULL };
++	git_odb_object *object;
++	bool found = false;
++	size_t i;
++
++	if (git_mutex_lock(&db->lock) < 0) {
++		git_error_set(GIT_ERROR_ODB, "failed to acquire the odb lock");
++		return -1;
++	}
++
++	for (i = 0; i < db->backends.length && !found; ++i) {
++		backend_internal *internal = git_vector_get(&db->backends, i);
++		git_odb_backend *b = internal->backend;
++		size_t nth = 0;
++		int error;
++
++		while (!found) {
++			error = git_odb_backend_pack__read_nth_copy(&raw, b, id, &nth);
++
++			if (error == GIT_ENOTFOUND || error == GIT_PASSTHROUGH)
++				break;
++
++			found = !error && is_the_object(db, &raw, id);
++		}
++
++		if (!found && error == GIT_PASSTHROUGH && b->read &&
++		    b->read(&raw.data, &raw.len, &raw.type, b, id) == 0)
++			found = is_the_object(db, &raw, id);
++	}
++
++	git_mutex_unlock(&db->lock);
++
++	if (!found) {
++		git_error_set(GIT_ERROR_ODB, "object %s is damaged, and there is no good copy of it",
++			git_oid_tostr_s(id));
++		return -1;
++	}
++
++	git_error_clear();
++
++	if ((object = odb_object__alloc(id, &raw)) == NULL) {
++		git__free(raw.data);
++		return -1;
++	}
++
++	*out = git_cache_store_raw(odb_cache(db), object);
++	return 0;
++}
++
+ int git_odb__read_header_or_object(
+ 	git_odb_object **out, size_t *len_p, git_object_t *type_p,
+ 	git_odb *db, const git_oid *id)
+--- a/libgit2/src/libgit2/odb.h
++++ b/libgit2/src/libgit2/odb.h
+@@ -113,6 +113,24 @@
+  */
+ int git_odb__get_commit_graph_file(git_commit_graph_file **out, git_odb *odb);
+ 
++/*
++ * Simple Git Desktop: where a pack has an object, as `git_odb_read` would find
++ * it. The pack stays open until `git_mwindow_put_pack`. GIT_ENOTFOUND when it
++ * is in none.
++ */
++struct git_pack_entry;
++int git_odb__find_packed(struct git_pack_entry *out, git_odb *db, const git_oid *id);
++
++/*
++ * Simple Git Desktop: reads an object of which one copy is damaged: each copy
++ * there is, until one has the content of its name.
++ */
++int git_odb__read_any_copy(git_odb_object **out, git_odb *db, const git_oid *id);
++
++/* Of the backend for packs (odb_pack.c); GIT_PASSTHROUGH for any other. */
++int git_odb_backend_pack__find(struct git_pack_entry *out, git_odb_backend *backend, const git_oid *id);
++int git_odb_backend_pack__read_nth_copy(git_rawobj *out, git_odb_backend *backend, const git_oid *id, size_t *nth);
++
+ /* freshen an entry in the object database */
+ int git_odb__freshen(git_odb *db, const git_oid *id);
+ 
+--- a/libgit2/src/libgit2/odb_pack.c
++++ b/libgit2/src/libgit2/odb_pack.c
+@@ -608,6 +608,49 @@
+ 	return 0;
+ }
+ 
++/* Simple Git Desktop: for a pack that takes entries of others over (README.md, patch 31) */
++int git_odb_backend_pack__find(struct git_pack_entry *out, git_odb_backend *backend, const git_oid *id)
++{
++	int error;
++
++	if (backend->read != &pack_backend__read)
++		return GIT_PASSTHROUGH;
++
++	if ((error = pack_entry_find(out, (struct pack_backend *)backend, id)) == 0)
++		git_atomic32_inc(&out->p->refcount);
++
++	return error;
++}
++
++/*
++ * Simple Git Desktop: the copy in the pack `*nth` or a later one, whether good
++ * or not; `*nth` is then the pack after it. GIT_ENOTFOUND after the last.
++ */
++int git_odb_backend_pack__read_nth_copy(git_rawobj *out, git_odb_backend *_backend, const git_oid *id, size_t *nth)
++{
++	struct pack_backend *backend = (struct pack_backend *)_backend;
++	size_t hexsize;
++
++	if (_backend->read != &pack_backend__read)
++		return GIT_PASSTHROUGH;
++
++	hexsize = git_oid_hexsize(backend->opts.oid_type);
++
++	while (*nth < backend->midx_packs.length + backend->packs.length) {
++		size_t i = (*nth)++;
++		struct git_pack_file *p = i < backend->midx_packs.length ?
++			git_vector_get(&backend->midx_packs, i) :
++			git_vector_get(&backend->packs, i - backend->midx_packs.length);
++		struct git_pack_entry e;
++
++		if (git_pack_entry_find(&e, p, id, hexsize) == 0)
++			/* (GIT_ENOTFOUND is "no more") */
++			return git_packfile_unpack(out, p, &e.offset) < 0 ? -1 : 0;
++	}
++
++	return GIT_ENOTFOUND;
++}
++
+ static int pack_backend__read_prefix(
+ 	git_oid *out_oid,
+ 	void **buffer_p,
+--- a/libgit2/src/libgit2/pack-objects.c
++++ b/libgit2/src/libgit2/pack-objects.c
+@@ -7,6 +7,8 @@
+ 
+ #include "pack-objects.h"
+ 
++#include <zlib.h>
++
+ #include "buf.h"
+ #include "zstream.h"
+ #include "delta.h"
+@@ -65,6 +67,9 @@
+ /* Size of the buffer to feed to zlib */
+ #define COMPRESS_BUFLEN (1024 * 1024)
+ 
++/* Simple Git Desktop: how much of a copied entry goes out between two looks for a cancel */
++#define COPY_BUFLEN (64 * 1024)
++
+ GIT_HASHMAP_OID_FUNCTIONS(git_packbuilder_pobjectmap, GIT_HASHMAP_INLINE, git_pobject *);
+ GIT_HASHMAP_OID_FUNCTIONS(git_packbuilder_walk_objectmap, GIT_HASHMAP_INLINE, struct walk_object *);
+ 
+@@ -129,6 +134,11 @@
+ 	return ret;
+ }
+ 
++static int by_address(const void *a, const void *b)
++{
++	return (uintptr_t)a < (uintptr_t)b ? -1 : ((uintptr_t)a > (uintptr_t)b);
++}
++
+ int git_packbuilder_new(git_packbuilder **out, git_repository *repo)
+ {
+ 	git_hash_algorithm_t hash_algorithm;
+@@ -150,7 +160,9 @@
+ 	pb->repo = repo;
+ 	pb->nr_threads = 1; /* do not spawn any thread by default */
+ 
+-	if (git_hash_ctx_init(&pb->ctx, hash_algorithm) < 0 ||
++	if (git_vector_init(&pb->packs, 0, by_address) < 0 ||
++		git_vector_init(&pb->chain, 0, NULL) < 0 ||
++		git_hash_ctx_init(&pb->ctx, hash_algorithm) < 0 ||
+ 		git_zstream_init(&pb->zstream, GIT_ZSTREAM_DEFLATE) < 0 ||
+ 		git_repository_odb(&pb->odb, repo) < 0 ||
+ 		packbuilder_config(pb) < 0)
+@@ -275,6 +287,20 @@
+ 	return 0;
+ }
+ 
++/*
++ * Simple Git Desktop: an object for the new pack. When the copy that is found
++ * first is damaged, any good one does. GIT_ENOTFOUND: there is none at all.
++ */
++static int read_for_pack(git_odb_object **out, git_odb *odb, const git_oid *id)
++{
++	int error = git_odb_read(out, odb, id);
++
++	if (!error || error == GIT_ENOTFOUND || error == GIT_EUSER)
++		return error;
++
++	return git_odb__read_any_copy(out, odb, id);
++}
++
+ static int get_delta(void **out, git_odb *odb, git_pobject *po)
+ {
+ 	git_odb_object *src = NULL, *trg = NULL;
+@@ -284,9 +310,11 @@
+ 
+ 	*out = NULL;
+ 
+-	if (git_odb_read(&src, odb, &po->delta->id) < 0 ||
+-	    git_odb_read(&trg, odb, &po->id) < 0)
+-		goto on_error;
++	if ((error = read_for_pack(&src, odb, &po->delta->id)) < 0 ||
++	    (error = read_for_pack(&trg, odb, &po->id)) < 0) {
++		git_odb_object_free(src);
++		return error;
++	}
+ 
+ 	error = git_delta(&delta_buf, &delta_size,
+ 		git_odb_object_data(src), git_odb_object_size(src),
+@@ -313,6 +341,136 @@
+ 	return -1;
+ }
+ 
++/*
++ * Simple Git Desktop: a pack has the object as it is needed here, so its entry
++ * goes out without being unpacked (README.md, patch 31). Before the first byte
++ * does, all its bytes have the CRC-32 of the index. When they don't, nothing
++ * is written, and `copied` says so.
++ */
++static int entry_crc(uint32_t *out, git_pobject *po, unsigned char *copy)
++{
++	git_mwindow *w_curs = NULL;
++	off64_t offset = po->pack_offset;
++	uLong crc = crc32(0L, Z_NULL, 0);
++	int error = 0;
++
++	while (offset < po->pack_end) {
++		const unsigned char *bytes;
++		size_t len;
++
++		if ((error = git_server_wait__check(0, 0)) < 0)
++			break;
++
++		if ((bytes = git_packfile_bytes(&len, po->pack, &w_curs, offset, po->pack_end)) == NULL) {
++			error = -1;
++			break;
++		}
++
++		len = min(len, COMPRESS_BUFLEN);
++
++		if (copy) {
++			memcpy(copy, bytes, len);
++			crc = crc32(crc, copy, (uInt)len);
++			copy += len;
++		} else {
++			crc = crc32(crc, bytes, (uInt)len);
++		}
++
++		offset += len;
++	}
++
++	git_mwindow_close(&w_curs);
++	*out = (uint32_t)crc;
++	return error;
++}
++
++static int copy_object(
++	bool *copied,
++	git_packbuilder *pb,
++	git_pobject *po,
++	int (*write_cb)(void *buf, size_t size, void *cb_data),
++	void *cb_data)
++{
++	unsigned char hdr[10], *buf = NULL;
++	git_mwindow *w_curs = NULL;
++	off64_t offset = po->pack_offset;
++	size_t hdr_len, len, oid_size = git_oid_size(pb->oid_type);
++	bool small = (po->pack_end - po->pack_offset <= COPY_BUFLEN);
++	uint32_t crc;
++	uLong sent;
++	int error;
++
++	*copied = false;
++
++	/* (a small one is checked and sent from one copy of its bytes) */
++	if (small) {
++		buf = git__malloc(COPY_BUFLEN);
++		GIT_ERROR_CHECK_ALLOC(buf);
++	}
++
++	if ((error = entry_crc(&crc, po, buf)) < 0 || crc != po->pack_crc) {
++		if (error == -1)
++			error = 0;
++		goto done;
++	}
++
++	*copied = true;
++	sent = crc32(0L, Z_NULL, 0);
++
++	/* A delta gets the name of its base: where that is in the new pack is another place. */
++	if (po->delta) {
++		if ((error = git_packfile__object_header(&hdr_len, hdr, po->delta_size, GIT_PACKFILE_REF_DELTA)) < 0 ||
++		    (error = write_cb(hdr, hdr_len, cb_data)) < 0 ||
++		    (error = git_hash_update(&pb->ctx, hdr, hdr_len)) < 0 ||
++		    (error = write_cb(po->delta->id.id, oid_size, cb_data)) < 0 ||
++		    (error = git_hash_update(&pb->ctx, po->delta->id.id, oid_size)) < 0)
++			goto done;
++	}
++
++	while (offset < po->pack_end) {
++		const unsigned char *bytes;
++		off64_t skip = 0;
++
++		if (small) {
++			bytes = buf;
++			len = (size_t)(po->pack_end - offset);
++		} else {
++			if ((error = git_server_wait__check(0, 0)) < 0)
++				goto done;
++
++			if ((bytes = git_packfile_bytes(&len, po->pack, &w_curs, offset, po->pack_end)) == NULL) {
++				error = -1;
++				goto done;
++			}
++
++			len = min(len, COPY_BUFLEN);
++			sent = crc32(sent, bytes, (uInt)len);
++		}
++
++		/* (what is before the compressed bytes of a delta was written above) */
++		if (po->delta && offset < po->pack_data)
++			skip = min(po->pack_data - offset, (off64_t)len);
++
++		if (len > (size_t)skip &&
++		    ((error = write_cb((void *)(bytes + skip), len - (size_t)skip, cb_data)) < 0 ||
++		     (error = git_hash_update(&pb->ctx, bytes + skip, len - (size_t)skip)) < 0))
++			goto done;
++
++		offset += len;
++	}
++
++	/* A large one was read twice. The new pack has no end yet, so nobody has taken it. */
++	if (!small && (uint32_t)sent != po->pack_crc) {
++		git_error_set(GIT_ERROR_ODB, "the pack '%s' changed while it was read", po->pack->pack_name);
++		error = -1;
++	}
++
++done:
++	git_mwindow_close(&w_curs);
++	git__free(buf);
++	return error;
++}
++
+ static int write_object(
+ 	git_packbuilder *pb,
+ 	git_pobject *po,
+@@ -324,6 +482,7 @@
+ 	unsigned char hdr[10], *zbuf = NULL;
+ 	void *data = NULL;
+ 	size_t hdr_len, zbuf_len = COMPRESS_BUFLEN, data_len, oid_size;
++	bool copied, damaged = false;
+ 	int error;
+ 
+ 	oid_size = git_oid_size(pb->oid_type);
+@@ -332,6 +491,21 @@
+ 	if ((error = git_server_wait__check(0, 0)) < 0)
+ 		return error;
+ 
++	if (po->copy) {
++		if ((error = copy_object(&copied, pb, po, write_cb, cb_data)) < 0)
++			return error;
++
++		if (copied) {
++			pb->nr_written++;
++			return 0;
++		}
++
++		/* Simple Git Desktop: this copy is damaged, so the object goes whole, from any good one */
++		po->copy = 0;
++		po->delta = NULL;
++		damaged = true;
++	}
++
+ 	/*
+ 	 * If we have a delta base, let's use the delta to save space.
+ 	 * Otherwise load the whole object. 'data' ends up pointing to
+@@ -346,7 +520,9 @@
+ 		data_len = po->delta_size;
+ 		type = GIT_PACKFILE_REF_DELTA;
+ 	} else {
+-		if ((error = git_odb_read(&obj, pb->odb, &po->id)) < 0)
++		if ((error = damaged ?
++				git_odb__read_any_copy(&obj, pb->odb, &po->id) :
++				read_for_pack(&obj, pb->odb, &po->id)) < 0)
+ 			goto done;
+ 
+ 		data = (void *)git_odb_object_data(obj);
+@@ -412,15 +588,11 @@
+ 	return error;
+ }
+ 
+-enum write_one_status {
+-	WRITE_ONE_SKIP = -1, /* already written */
+-	WRITE_ONE_BREAK = 0, /* writing this will bust the limit; not written */
+-	WRITE_ONE_WRITTEN = 1, /* normal */
+-	WRITE_ONE_RECURSIVE = 2 /* already scheduled to be written */
+-};
+-
++/*
++ * Simple Git Desktop: writes an object, and its base before it. Not by calling
++ * itself, as upstream did: a chain that is copied can be of any length.
++ */
+ static int write_one(
+-	enum write_one_status *status,
+ 	git_packbuilder *pb,
+ 	git_pobject *po,
+ 	int (*write_cb)(void *buf, size_t size, void *cb_data),
+@@ -428,30 +600,37 @@
+ {
+ 	int error;
+ 
+-	if (po->recursing) {
+-		*status = WRITE_ONE_RECURSIVE;
+-		return 0;
+-	} else if (po->written) {
+-		*status = WRITE_ONE_SKIP;
+-		return 0;
+-	}
++	git_vector_clear(&pb->chain);
++
++	for (; po && !po->written; po = po->delta) {
++		if (po->recursing) {
++			/* A circle: the last one goes without its base. */
++			git_pobject *last = git_vector_last(&pb->chain);
++
++			last->delta = NULL;
++			last->copy = 0;
++			git__free(last->delta_data);
++			last->delta_data = NULL;
++			last->z_delta_size = 0;
++			break;
++		}
+ 
+-	if (po->delta) {
+ 		po->recursing = 1;
+ 
+-		if ((error = write_one(status, pb, po->delta, write_cb, cb_data)) < 0)
++		if ((error = git_vector_insert(&pb->chain, po)) < 0)
+ 			return error;
+-
+-		/* we cannot depend on this one */
+-		if (*status == WRITE_ONE_RECURSIVE)
+-			po->delta = NULL;
+ 	}
+ 
+-	*status = WRITE_ONE_WRITTEN;
+-	po->written = 1;
+-	po->recursing = 0;
++	while ((po = git_vector_last(&pb->chain)) != NULL) {
++		git_vector_pop(&pb->chain);
++		po->written = 1;
++		po->recursing = 0;
+ 
+-	return write_object(pb, po, write_cb, cb_data);
++		if ((error = write_object(pb, po, write_cb, cb_data)) < 0)
++			return error;
++	}
++
++	return 0;
+ }
+ 
+ GIT_INLINE(void) add_to_write_order(git_pobject **wo, size_t *endp,
+@@ -642,7 +821,6 @@
+ {
+ 	git_pobject **write_order;
+ 	git_pobject *po;
+-	enum write_one_status status;
+ 	struct git_pack_header ph;
+ 	git_oid entry_oid;
+ 	size_t i = 0;
+@@ -672,7 +850,7 @@
+ 		for ( ; i < pb->nr_objects; ++i) {
+ 			po = write_order[i];
+ 
+-			if ((error = write_one(&status, pb, po, write_cb, cb_data)) < 0)
++			if ((error = write_one(pb, po, write_cb, cb_data)) < 0)
+ 				goto done;
+ 		}
+ 
+@@ -777,7 +955,12 @@
+ 
+ 	*ret = 0;
+ 
+-	/* TODO: support reuse-delta */
++	/*
++	 * Simple Git Desktop: one pack has both, and at least the target whole.
++	 * Whoever made it has looked for deltas between its objects.
++	 */
++	if (trg_object->pack && trg_object->pack == src_object->pack)
++		return 0;
+ 
+ 	/* Let's not bust the allowed depth. */
+ 	if (src->depth >= max_depth)
+@@ -807,8 +990,10 @@
+ 
+ 	/* Load data if not already done */
+ 	if (!trg->data) {
+-		if (git_odb_read(&obj, pb->odb, &trg_object->id) < 0)
+-			return -1;
++		int error = read_for_pack(&obj, pb->odb, &trg_object->id);
++
++		if (error < 0)
++			return error;
+ 
+ 		sz = git_odb_object_size(obj);
+ 		trg->data = git__malloc(sz);
+@@ -827,9 +1012,12 @@
+ 	}
+ 	if (!src->data) {
+ 		size_t obj_sz;
++		int error = read_for_pack(&obj, pb->odb, &src_object->id);
++
++		if (error < 0)
++			return error;
+ 
+-		if (git_odb_read(&obj, pb->odb, &src_object->id) < 0 ||
+-			!git__is_ulong(obj_sz = git_odb_object_size(obj)))
++		if (!git__is_ulong(obj_sz = git_odb_object_size(obj)))
+ 			return -1;
+ 
+ 		sz = obj_sz;
+@@ -896,6 +1084,7 @@
+ 
+ 	trg_object->delta = src_object;
+ 	trg_object->delta_size = delta_size;
++	trg_object->copy = 0;
+ 	trg->depth = src->depth + 1;
+ 
+ 	*ret = 1;
+@@ -1042,7 +1231,7 @@
+ 			if ((error = git_server_wait__check(0, 0)) < 0)
+ 				goto on_error;
+ 
+-			if (try_delta(pb, n, m, max_depth, &mem_usage, &ret) < 0)
++			if ((error = try_delta(pb, n, m, max_depth, &mem_usage, &ret)) < 0)
+ 				goto on_error;
+ 			if (ret < 0)
+ 				break;
+@@ -1345,15 +1534,284 @@
+ #define ll_find_deltas(pb, l, ls, w, d) find_deltas(pb, l, &ls, w, d)
+ #endif
+ 
++/* Simple Git Desktop: from here to git_packbuilder__prepare, what can be copied (README.md, patch 31) */
++
++static void release_packs(git_packbuilder *pb)
++{
++	struct git_pack_file *p;
++	size_t i;
++
++	git_vector_foreach(&pb->packs, i, p)
++		git_mwindow_put_pack(p);
++
++	git_vector_clear(&pb->packs);
++}
++
++static int by_pack_and_offset(const void *_a, const void *_b)
++{
++	const git_pobject *a = _a, *b = _b;
++
++	if (a->pack != b->pack)
++		return (uintptr_t)a->pack < (uintptr_t)b->pack ? -1 : 1;
++
++	return a->pack_offset < b->pack_offset ? -1 : (a->pack_offset > b->pack_offset);
++}
++
++/* Which pack has each object, if one does: a list of those, one pack after the other. */
++static int locate_objects(git_pobject **list, size_t *len, git_packbuilder *pb)
++{
++	struct git_pack_file *last = NULL;
++	size_t i, k;
++	int error;
++
++	*len = 0;
++
++	for (i = 0; i < pb->nr_objects; i++) {
++		git_pobject *po = pb->object_list + i;
++		struct git_pack_entry e;
++
++		if ((i % 1024) == 0 && (error = git_server_wait__check(0, 0)) < 0)
++			return error;
++
++		if (po->copy)
++			po->delta = NULL;
++
++		po->copy = 0;
++		po->pack = NULL;
++
++		if (git_odb__find_packed(&e, pb->odb, &po->id) < 0)
++			continue;
++
++		/* (one of these holds the pack for all its objects) */
++		if (e.p == last || git_vector_search(&k, &pb->packs, e.p) == 0) {
++			git_mwindow_put_pack(e.p);
++		} else if ((error = git_vector_insert_sorted(&pb->packs, e.p, NULL)) < 0) {
++			git_mwindow_put_pack(e.p);
++			return error;
++		}
++
++		last = po->pack = e.p;
++		po->pack_offset = e.offset;
++		list[(*len)++] = po;
++	}
++
++	git_error_clear();
++	git__tsort((void **)list, *len, by_pack_and_offset);
++	return 0;
++}
++
++static int by_place(const void *key, const void *_place)
++{
++	const git_packfile_place *place = _place;
++	off64_t offset = *(const off64_t *)key;
++
++	return offset < place->offset ? -1 : (offset > place->offset);
++}
++
++/* A delta is copied when its base goes into the new pack, too. */
++static void copy_with_base(git_pobject *po, git_pobject *base)
++{
++	if (base && base != po && base->type == po->type) {
++		po->delta = base;
++		po->copy = 1;
++	}
++}
++
++static int by_base_offset(const void *_a, const void *_b)
++{
++	const git_pobject *a = _a, *b = _b;
++	return a->offset < b->offset ? -1 : (a->offset > b->offset);
++}
++
++/* The objects of one pack: which of its entries are what is needed here. */
++static int find_copies_in(git_packbuilder *pb, git_pobject **list, size_t len)
++{
++	struct git_pack_file *p = list[0]->pack;
++	git_packfile_place *places = NULL;
++	git_pobject **orphans = NULL;
++	size_t i, n = 0, nr_orphans = 0;
++	int error = 0;
++
++	places = git__calloc(len, sizeof(*places));
++	orphans = git__calloc(len, sizeof(*orphans));
++
++	if (!places || !orphans) {
++		error = -1;
++		goto done;
++	}
++
++	for (i = 0; i < len; i++) {
++		if (n && places[n - 1].offset == list[i]->pack_offset)
++			continue;
++
++		places[n].offset = list[i]->pack_offset;
++		places[n++].payload = list[i];
++	}
++
++	/* (without a CRC, or with a pack that can't be read, nothing is copied) */
++	if (git_packfile_find_places(p, places, n) < 0)
++		goto done;
++
++	for (i = 0; i < n; i++) {
++		git_packfile_place *place = &places[i], *base;
++		git_pobject *po = place->payload, *base_po = NULL;
++		git_packfile_entry_head head;
++		git_oid id;
++
++		if ((i % 1024) == 0 && (error = git_server_wait__check(0, 0)) < 0)
++			goto done;
++
++		if (place->found != 1 ||
++		    git_packfile_nth_id(&id, p, place->nth) < 0 ||
++		    !git_oid_equal(&id, &po->id) ||
++		    git_packfile_read_entry_head(&head, p, place->offset, place->end) < 0)
++			continue;
++
++		po->pack_end = place->end;
++		po->pack_data = head.data;
++		po->pack_crc = place->crc;
++
++		switch (head.type) {
++		case GIT_PACKFILE_REF_DELTA:
++			po->delta_size = head.size;
++
++			if (git_packbuilder_pobjectmap_get(&base_po, &pb->object_ix, &head.base_id) == 0)
++				copy_with_base(po, base_po);
++			break;
++		case GIT_PACKFILE_OFS_DELTA:
++			po->delta_size = head.size;
++			base = bsearch(&head.base_offset, places, n, sizeof(*places), by_place);
++
++			if (base && base->found == 1) {
++				copy_with_base(po, base->payload);
++			} else {
++				po->offset = head.base_offset;
++				orphans[nr_orphans++] = po;
++			}
++			break;
++		default:
++			po->copy = (head.type == po->type && head.size == po->size);
++		}
++	}
++
++	/* A base that isn't taken from this pack can be taken from another one. */
++	if (!nr_orphans || pb->packs.length < 2)
++		goto done;
++
++	git__tsort((void **)orphans, nr_orphans, by_base_offset);
++	memset(places, 0, len * sizeof(*places));
++
++	for (i = n = 0; i < nr_orphans; i++) {
++		if (!n || places[n - 1].offset != orphans[i]->offset)
++			places[n++].offset = orphans[i]->offset;
++	}
++
++	if (git_packfile_find_places(p, places, n) < 0)
++		goto done;
++
++	for (i = 0; i < nr_orphans; i++) {
++		git_packfile_place *base = bsearch(&orphans[i]->offset, places, n, sizeof(*places), by_place);
++		git_pobject *base_po;
++		git_oid id;
++
++		if (base && base->found == 1 &&
++		    git_packfile_nth_id(&id, p, base->nth) == 0 &&
++		    git_packbuilder_pobjectmap_get(&base_po, &pb->object_ix, &id) == 0)
++			copy_with_base(orphans[i], base_po);
++	}
++
++done:
++	git__free(places);
++	git__free(orphans);
++	return error;
++}
++
++/* Two packs can have two objects each as a delta on the other. One of a circle isn't copied. */
++static void break_circles(git_packbuilder *pb)
++{
++	size_t i;
++
++	/* `filled`: looked at; `recursing`: in this walk */
++	for (i = 0; i < pb->nr_objects; i++)
++		pb->object_list[i].filled = 0;
++
++	for (i = 0; i < pb->nr_objects; i++) {
++		git_pobject *first = pb->object_list + i, *po = first, *last = NULL;
++
++		while (po && !po->filled && !po->recursing) {
++			po->recursing = 1;
++			last = po;
++			po = po->delta;
++		}
++
++		if (po && po->recursing) {
++			last->delta = NULL;
++			last->copy = 0;
++			last->pack = NULL;
++		}
++
++		for (po = first; po && po->recursing; po = po->delta) {
++			po->recursing = 0;
++			po->filled = 1;
++		}
++	}
++}
++
++static int find_copies(git_packbuilder *pb)
++{
++	git_pobject **list;
++	size_t i, from, len;
++	int error;
++
++	release_packs(pb);
++
++	list = git__mallocarray(pb->nr_objects, sizeof(*list));
++	GIT_ERROR_CHECK_ALLOC(list);
++
++	if ((error = locate_objects(list, &len, pb)) < 0)
++		goto done;
++
++	for (from = i = 0; i < len; i++) {
++		if (i + 1 < len && list[i + 1]->pack == list[i]->pack)
++			continue;
++
++		if ((error = find_copies_in(pb, list + from, i + 1 - from)) < 0)
++			goto done;
++
++		from = i + 1;
++	}
++
++	/* What isn't copied counts as in no pack. */
++	for (i = 0; i < len; i++) {
++		if (!list[i]->copy)
++			list[i]->pack = NULL;
++	}
++
++	break_circles(pb);
++	git_error_clear();
++
++done:
++	git__free(list);
++	return error;
++}
++
+ int git_packbuilder__prepare(git_packbuilder *pb)
+ {
+ 	git_pobject **delta_list;
+ 	size_t i, n = 0;
+ 	int error;
+ 
+-	if (pb->nr_objects == 0 || pb->done || pb->window_size == 0)
++	if (pb->nr_objects == 0 || pb->done)
+ 		return 0; /* nothing to do */
+ 
++	if ((error = find_copies(pb)) < 0)
++		return error;
++
++	if (pb->window_size == 0) {
++		pb->done = true;
++		return 0;
++	}
++
+ 	/*
+ 	 * Although we do not report progress during deltafication, we
+ 	 * at least report that we are in the deltafication stage
+@@ -1369,6 +1827,10 @@
+ 	for (i = 0; i < pb->nr_objects; ++i) {
+ 		git_pobject *po = pb->object_list + i;
+ 
++		/* Simple Git Desktop: it goes out as the delta it is */
++		if (po->copy && po->delta)
++			continue;
++
+ 		/* Make sure the item is within our size limits */
+ 		if (po->size < 50 || po->size > pb->big_file_threshold)
+ 			continue;
+@@ -1872,5 +2334,9 @@
+ 
+ 	git__free(pb->pack_name);
+ 
++	release_packs(pb);
++	git_vector_dispose(&pb->packs);
++	git_vector_dispose(&pb->chain);
++
+ 	git__free(pb);
+ }
+--- a/libgit2/src/libgit2/pack-objects.h
++++ b/libgit2/src/libgit2/pack-objects.h
+@@ -45,7 +45,17 @@
+ 	size_t delta_size;
+ 	size_t z_delta_size;
+ 
+-	unsigned int written:1,
++	/*
++	 * Simple Git Desktop: where a pack has it (README.md, patch 31): the
++	 * whole entry, its compressed bytes (`pack_data`) and its CRC-32. With
++	 * `copy` it goes out as it stands there, `delta` being its base there.
++	 */
++	struct git_pack_file *pack;
++	off64_t pack_offset, pack_data, pack_end;
++	uint32_t pack_crc;
++
++	unsigned int copy:1,
++	             written:1,
+ 	             recursing:1,
+ 	             tagged:1,
+ 	             filled:1;
+@@ -78,6 +88,9 @@
+ 	git_packbuilder_walk_objectmap walk_objects;
+ 	git_pool object_pool;
+ 
++	git_vector packs; /* Simple Git Desktop: those that entries are copied from */
++	git_vector chain; /* Simple Git Desktop: what is being written: an object, its base, its base's base... */
++
+ #ifndef GIT_DEPRECATE_HARD
+ 	git_oid pack_oid; /* hash of written pack */
+ #endif
+--- a/libgit2/src/libgit2/pack.c
++++ b/libgit2/src/libgit2/pack.c
+@@ -1672,3 +1672,160 @@
+ 	git_oid_cpy(&e->id, &found_oid);
+ 	return 0;
+ }
++
++/*
++ * Simple Git Desktop: from here on the entries of a pack as they stand there
++ * (README.md, patch 31).
++ */
++int git_packfile_find_places(struct git_pack_file *p, git_packfile_place *places, size_t len)
++{
++	const unsigned char *crcs;
++	off64_t first = sizeof(struct git_pack_header), last;
++	uint32_t nth;
++	size_t i;
++	int error = 0;
++
++	if (git_mutex_lock(&p->lock) < 0)
++		return packfile_error("failed to get lock for git_packfile_find_places");
++
++	if (git_mutex_lock(&p->mwf.lock) < 0) {
++		git_mutex_unlock(&p->lock);
++		return packfile_error("failed to get lock for git_packfile_find_places");
++	}
++
++	if (p->mwf.fd == -1)
++		error = packfile_open_locked(p);
++
++	last = p->mwf.size - p->oid_size;
++	git_mutex_unlock(&p->mwf.lock);
++
++	if (error < 0)
++		goto done;
++
++	if (p->index_version != 2) {
++		error = GIT_ENOTFOUND;
++		goto done;
++	}
++
++	for (i = 0; i < len; i++) {
++		places[i].end = last;
++		places[i].found = 0;
++	}
++
++	crcs = (const unsigned char *)p->index_map.data + 8 + 4 * 256 + (size_t)p->num_objects * p->oid_size;
++
++	for (nth = 0; nth < p->num_objects; nth++) {
++		off64_t offset = nth_packed_object_offset_locked(p, nth);
++		size_t lo = 0, hi = len;
++
++		if (offset < first || offset >= last)
++			continue;
++
++		/* the first place that does not begin before this entry */
++		while (lo < hi) {
++			size_t mid = lo + (hi - lo) / 2;
++
++			if (places[mid].offset < offset)
++				lo = mid + 1;
++			else
++				hi = mid;
++		}
++
++		/* this entry is the end of the place before it */
++		if (lo > 0 && offset < places[lo - 1].end)
++			places[lo - 1].end = offset;
++
++		if (lo < len && places[lo].offset == offset) {
++			uint32_t crc;
++
++			memcpy(&crc, crcs + (size_t)nth * 4, sizeof(crc));
++			places[lo].found++;
++			places[lo].nth = nth;
++			places[lo].crc = ntohl(crc);
++		}
++	}
++
++	/* (where nothing was found, the end belongs to the place before, too) */
++	for (i = len; i > 1; i--) {
++		if (!places[i - 1].found && places[i - 1].end < places[i - 2].end)
++			places[i - 2].end = places[i - 1].end;
++	}
++
++done:
++	git_mutex_unlock(&p->lock);
++	return error;
++}
++
++int git_packfile_nth_id(git_oid *out, struct git_pack_file *p, uint32_t nth)
++{
++	int error = -1;
++
++	if (git_mutex_lock(&p->lock) < 0)
++		return packfile_error("failed to get lock for git_packfile_nth_id");
++
++	if (p->index_map.data && p->index_version == 2 && nth < p->num_objects)
++		error = git_oid_from_raw(out,
++			(const unsigned char *)p->index_map.data + 8 + 4 * 256 + (size_t)nth * p->oid_size,
++			p->oid_type);
++
++	git_mutex_unlock(&p->lock);
++	return error;
++}
++
++int git_packfile_read_entry_head(git_packfile_entry_head *out, struct git_pack_file *p, off64_t offset, off64_t end)
++{
++	git_mwindow *w_curs = NULL;
++	const unsigned char *name;
++	unsigned int left;
++	int error;
++
++	out->data = offset;
++
++	if ((error = git_packfile_unpack_header(&out->size, &out->type, p, &w_curs, &out->data)) < 0)
++		goto done;
++
++	switch (out->type) {
++	case GIT_OBJECT_COMMIT:
++	case GIT_OBJECT_TREE:
++	case GIT_OBJECT_BLOB:
++	case GIT_OBJECT_TAG:
++		break;
++	case GIT_PACKFILE_OFS_DELTA:
++		error = get_delta_base(&out->base_offset, p, &w_curs, &out->data, out->type, offset);
++		break;
++	case GIT_PACKFILE_REF_DELTA:
++		if ((name = pack_window_open(p, &w_curs, out->data, &left)) == NULL)
++			error = packfile_error("the entry is not complete");
++		else if ((error = git_oid_from_raw(&out->base_id, name, p->oid_type)) == 0)
++			out->data += p->oid_size;
++		break;
++	default:
++		error = packfile_error("unknown object type");
++	}
++
++	if (!error && out->data >= end)
++		error = packfile_error("the entry is not complete");
++
++done:
++	git_mwindow_close(&w_curs);
++	return error;
++}
++
++const unsigned char *git_packfile_bytes(
++	size_t *len,
++	struct git_pack_file *p,
++	git_mwindow **w_curs,
++	off64_t offset,
++	off64_t end)
++{
++	const unsigned char *bytes;
++	unsigned int left;
++
++	if ((bytes = pack_window_open(p, w_curs, offset, &left)) == NULL) {
++		packfile_error("the pack cannot be read");
++		return NULL;
++	}
++
++	*len = (off64_t)left < end - offset ? left : (size_t)(end - offset);
++	return bytes;
++}
+--- a/libgit2/src/libgit2/pack.h
++++ b/libgit2/src/libgit2/pack.h
+@@ -204,6 +204,44 @@
+ 		struct git_pack_file *p,
+ 		const git_oid *short_id,
+ 		size_t len);
++
++/*
++ * Simple Git Desktop: an entry of a pack as it stands there, for a pack that
++ * takes it over without unpacking it (README.md, patch 31).
++ */
++typedef struct {
++	off64_t offset; /* asked for */
++	off64_t end; /* where the next entry begins, or the checksum of the pack */
++	uint32_t nth; /* its number in the index, */
++	uint32_t crc; /* and the CRC-32 there of all its bytes */
++	uint32_t found; /* 1: an entry begins at `offset` */
++	void *payload;
++} git_packfile_place;
++
++typedef struct {
++	git_object_t type; /* one of GIT_PACKFILE_*_DELTA, too */
++	size_t size; /* unpacked: of the object, or of the delta */
++	off64_t data; /* where the compressed bytes begin */
++	off64_t base_offset; /* OFS_DELTA */
++	git_oid base_id; /* REF_DELTA */
++} git_packfile_entry_head;
++
++/*
++ * Fills in the places, which are sorted by their offset and have one each.
++ * GIT_ENOTFOUND when the index has no CRC (version 1).
++ */
++int git_packfile_find_places(struct git_pack_file *p, git_packfile_place *places, size_t len);
++int git_packfile_nth_id(git_oid *out, struct git_pack_file *p, uint32_t nth);
++int git_packfile_read_entry_head(git_packfile_entry_head *out, struct git_pack_file *p, off64_t offset, off64_t end);
++
++/* The bytes at `offset`, as many of those before `end` as a window has. */
++const unsigned char *git_packfile_bytes(
++		size_t *len,
++		struct git_pack_file *p,
++		git_mwindow **w_curs,
++		off64_t offset,
++		off64_t end);
++
+ int git_pack_foreach_entry(
+ 		struct git_pack_file *p,
+ 		git_odb_foreach_cb cb,
+```
+
+### 55. transports/winhttp.c (a push that is refused by its own request, on Windows)
+
+Patch 54 for WinHTTP. A push was sent in chunks while its pack was made. When a server, or a proxy, asked for a sign-in only there,
+the client asked for it and sent the request again without the pack, so the push could not arrive.
+
+- What is pushed is collected (`winhttp_push_write`) up to the limit of patch 54 and goes as one request with its length. After a
+  401 or 407 the same bytes go again with the sign-in, from a new session, so not on a connection the server may be closing.
+- A larger push is preceded by a request of 4 bytes (`push_ask`), which settles the sign-in. That one may go again, also when a
+  connection fails; the push itself goes once.
+- With NTLM, Negotiate or Digest WinHTTP can ask for the whole request again on the same handle
+  (`ERROR_WINHTTP_RESEND_REQUEST`), because the server has only gone on with the sign-in. The same bytes go then. A large push that
+  is asked so after its small request is told as refused.
+- The application is told what the server may have got, as in patch 54: from the first byte of the pack request's body (its head
+  alone changes nothing) until it is out, and nothing again after a 401 or 407.
+- When a part can't be sent, the answer is read if there is one, and nothing more goes out. WinHTTP does not let a program look for
+  an answer while it sends, so one that comes early is seen only then or at the end.
+- A redirect of a push is never followed, a large push's included, and is refused with the messages of `http.c`.
+
+Compiled, and not run on Windows yet.
+
+Tests, on Windows: `cargo test -p sgd_core --test native_push_connection` (with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`). How a push
+ends is required there as on the other systems, and that the server never takes it twice; the order of the requests is printed.
+
+```diff
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -128,6 +128,10 @@ typedef enum {
+  */
+ static const int asynchronous = 1;
+ 
++/* Simple Git Desktop: of a push that may be sent again (as in http.c, patch 54) */
++#define PUSH_KEEP     (1024 * 1024)      /* usually */
++#define PUSH_KEEP_MAX (16 * 1024 * 1024) /* ... and at most */
++
+ typedef struct {
+ 	volatile LONG owners;
+ 	/* the request's handle until somebody closes it */
+@@ -164,9 +168,15 @@ typedef struct {
+ 	HANDLE post_body;
+ 	DWORD post_body_len;
+ 	winhttp_exchange *exchange;
++	git_str push; /* Simple Git Desktop: what is pushed, while it can be sent again */
++	size_t keep; /* Simple Git Desktop: how much of it `push` may hold */
+ 	unsigned sent_request : 1,
+ 		received_response : 1,
+-		chunked : 1;
++		chunked : 1,
++		is_push : 1,
++		is_ask : 1, /* the small request before a large push */
++		answered : 1, /* the answer to a push is there: nothing more is sent */
++		resend : 1; /* WinHTTP wants the request again, for its sign-in */
+ } winhttp_stream;
+ 
+ typedef struct {
+@@ -516,6 +526,8 @@ static void winhttp_stream_close(winhttp_stream *s)
+ 	}
+ 
+ 	s->sent_request = 0;
++	s->answered = 0;
++	s->resend = 0;
+ }
+ 
+ /*
+@@ -1082,12 +1094,68 @@ static int winhttp_write_failure(winhttp_stream *s, int error, const char *what,
+ 	return winhttp_failure(error, what, code);
+ }
+ 
++/*
++ * Simple Git Desktop: waits for the answer to a push. With NTLM, Negotiate and
++ * Digest WinHTTP can want the whole request again on the same handle, because
++ * the server has only gone on with the sign-in.
++ */
++static int push_receive(winhttp_stream *s)
++{
++	int error = winhttp_receive_response(s);
++
++	if (error == -1 && GetLastError() == ERROR_WINHTTP_RESEND_REQUEST) {
++		s->resend = 1;
++		error = 0;
++	}
++
++	if (!error)
++		s->answered = 1;
++
++	return error;
++}
++
++/* One part of a push. When it can't be sent the server may have answered already, and that says why. */
++static int push_buffer(winhttp_stream *s, size_t len, const char *what)
++{
++	winhttp_exchange *x = s->exchange;
++	DWORD code;
++	int error;
++
++	if (s->answered)
++		return 0;
++
++	if ((error = winhttp_begin(s)) == 0) {
++		if (!s->is_ask)
++			git_server_wait__tell(GIT_SERVER_WAIT_PUSH_SENDING);
++
++		error = winhttp_wait(s, WinHttpWriteData(s->request, x->buffer, (DWORD)len, moved_bytes(s)), false);
++	}
++
++	if (!error) {
++		GIT_ASSERT(x->bytes == (DWORD)len);
++		return 0;
++	}
++
++	code = GetLastError();
++
++	if (error == GIT_EUSER || code == ERROR_WINHTTP_TIMEOUT)
++		return winhttp_failure(error, what, code);
++
++	if ((error = push_receive(s)) == 0 || error == GIT_EUSER)
++		return error;
++
++	return winhttp_failure(-1, what, code);
++}
++
+ /* Sends what is in the exchange's buffer. */
+ static int send_buffer(winhttp_stream *s, size_t len, const char *what)
+ {
+ 	winhttp_exchange *x = s->exchange;
+ 	int error;
+ 
++	if (s->is_push)
++		return push_buffer(s, len, what);
++
+ 	if ((error = winhttp_begin(s)) < 0 ||
+ 	    (error = winhttp_wait(s, WinHttpWriteData(s->request, x->buffer, (DWORD)len, moved_bytes(s)), false)) < 0)
+ 		return winhttp_write_failure(s, error, what, GetLastError());
+@@ -1628,6 +1696,37 @@ static int acquire_credentials(
+ 	return error;
+ }
+ 
++/*
++ * Simple Git Desktop: the answer to a push leads elsewhere. It is never
++ * followed; one to another server is refused by its address, as in http.c.
++ */
++static int push_redirected(winhttp_subtransport *t, const char *location)
++{
++	git_net_url moved = GIT_NET_URL_INIT;
++	int error = git_net_url_dup(&moved, &t->server.url);
++
++	if (!error)
++		error = git_net_url_apply_redirect(&moved, location, true, NULL);
++
++	git_net_url_dispose(&moved);
++
++	if (!error)
++		git_error_set(GIT_ERROR_HTTP, "unexpected redirect");
++
++	return -1;
++}
++
++/*
++ * Simple Git Desktop: a new session has no connection of the old one. A server
++ * that refuses a push may close its connection without a word, and the push must
++ * not be sent into that.
++ */
++static int push_reconnect(winhttp_subtransport *t)
++{
++	winhttp_close_connection(t);
++	return winhttp_connect(t);
++}
++
+ static int winhttp_stream_read(
+ 	git_smart_subtransport_stream *stream,
+ 	char *buffer,
+@@ -1655,9 +1754,12 @@ replay:
+ 		char expected_content_type_8[MAX_CONTENT_TYPE_LEN];
+ 		wchar_t expected_content_type[MAX_CONTENT_TYPE_LEN], content_type[MAX_CONTENT_TYPE_LEN];
+ 
++		if (s->is_push)
++			git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
++
+ 		if (!s->sent_request) {
+ 
+-			if ((error = send_request(s, s->post_body_len, false)) < 0)
++			if ((error = send_request(s, s->is_push ? s->push.size : s->post_body_len, false)) < 0)
+ 				return error;
+ 
+ 			s->sent_request = 1;
+@@ -1677,6 +1779,10 @@ replay:
+ 			if ((error = send_data(s, "0\r\n\r\n", 5)) < 0)
+ 				return error;
+ 		}
++		else if (s->is_push) {
++			if ((error = send_data(s, s->push.ptr, s->push.size)) < 0)
++				return error;
++		}
+ 		else if (s->post_body) {
+ 			char *buffer;
+ 			DWORD len = s->post_body_len, bytes_read;
+@@ -1716,9 +1822,34 @@ replay:
+ 			s->post_body = NULL;
+ 		}
+ 
+-		if ((error = winhttp_receive_response(s)) < 0)
++		/* Simple Git Desktop: now the server has all of a push, and checks it */
++		if (s->is_push && !s->is_ask && !s->answered) {
++			git_server_wait__tell(GIT_SERVER_WAIT_PUSH_SENT);
++			git_server_wait__tell(GIT_SERVER_WAIT_WORKS);
++		}
++
++		if (!s->answered &&
++		    (error = s->is_push ? push_receive(s) : winhttp_receive_response(s)) < 0)
+ 			return winhttp_failure(error, "failed to receive response", GetLastError());
+ 
++		if (s->resend) {
++			s->resend = 0;
++			s->answered = 0;
++
++			/* Simple Git Desktop: whoever asks for a sign-in has taken nothing. */
++			if (!s->is_ask)
++				git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
++
++			/* (a large push is out, and is not kept) */
++			if (s->chunked) {
++				git_error_set(GIT_ERROR_HTTP, "unexpected authentication failure");
++				return GIT_EAUTH;
++			}
++
++			s->sent_request = 0;
++			goto replay;
++		}
++
+ 		/* Verify that we got a 200 back */
+ 		status_code_length = sizeof(status_code);
+ 
+@@ -1736,11 +1867,11 @@ replay:
+ 		 * as part of their DoS mitigation strategy. Check first to see if we
+ 		 * have a redirect status code, and that we haven't already streamed
+ 		 * a post body. (We can't replay a streamed POST.) */
+-		if (!s->chunked &&
++		if ((!s->chunked || s->is_push) &&
+ 			(HTTP_STATUS_MOVED == status_code ||
+ 			 HTTP_STATUS_REDIRECT == status_code ||
+ 			 (HTTP_STATUS_REDIRECT_METHOD == status_code &&
+-			  get_verb == s->verb) ||
++			  (get_verb == s->verb || s->is_push)) ||
+ 			 HTTP_STATUS_REDIRECT_KEEP_VERB == status_code ||
+ 			 HTTP_STATUS_PERMANENT_REDIRECT == status_code)) {
+ 
+@@ -1785,6 +1916,12 @@ replay:
+ 
+ 			git__free(location);
+ 
++			if (s->is_push) {
++				error = push_redirected(t, location8);
++				git__free(location8);
++				return error;
++			}
++
+ 			/* Replay the request */
+ 			winhttp_stream_close(s);
+ 
+@@ -1840,6 +1977,17 @@ replay:
+ 			goto replay;
+ 		}
+ 
++		/* Simple Git Desktop: whoever asks for a sign-in has taken nothing. A large push is out, and is not kept. */
++		if (s->is_push && (status_code == HTTP_STATUS_DENIED || status_code == HTTP_STATUS_PROXY_AUTH_REQ)) {
++			if (!s->is_ask)
++				git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
++
++			if (s->chunked) {
++				git_error_set(GIT_ERROR_HTTP, "request failed with status code: %lu", status_code);
++				return -1;
++			}
++		}
++
+ 		/* Handle authentication failures */
+ 		if (status_code == HTTP_STATUS_DENIED) {
+ 			git_str address = GIT_STR_INIT;
+@@ -1860,6 +2008,10 @@ replay:
+ 			} else if (!error) {
+ 				GIT_ASSERT(t->server.cred);
+ 				winhttp_stream_close(s);
++
++				if (s->is_push && push_reconnect(t) < 0)
++					return -1;
++
+ 				goto replay;
+ 			}
+ 		} else if (status_code == HTTP_STATUS_PROXY_AUTH_REQ) {
+@@ -1875,6 +2027,10 @@ replay:
+ 			} else if (!error) {
+ 				GIT_ASSERT(t->proxy.cred);
+ 				winhttp_stream_close(s);
++
++				if (s->is_push && push_reconnect(t) < 0)
++					return -1;
++
+ 				goto replay;
+ 			}
+ 		}
+@@ -1884,6 +2040,10 @@ replay:
+ 			return -1;
+ 		}
+ 
++		/* Simple Git Desktop: the small request settles the sign-in only */
++		if (s->is_ask)
++			goto received;
++
+ 		/* Verify that we got the correct content-type back */
+ 		if (post_verb == s->verb)
+ 			p_snprintf(expected_content_type_8, MAX_CONTENT_TYPE_LEN, "application/x-git-%s-result", s->service);
+@@ -1911,6 +2071,7 @@ replay:
+ 			return -1;
+ 		}
+ 
++received:
+ 		s->received_response = 1;
+ 	}
+ 
+@@ -2130,6 +2291,7 @@ static void winhttp_stream_free(git_smart_subtransport_stream *stream)
+ 	winhttp_stream *s = (winhttp_stream *)stream;
+ 
+ 	winhttp_stream_close(s);
++	git_str_dispose(&s->push);
+ 	git__free(s);
+ }
+ 
+@@ -2148,11 +2310,93 @@ static int winhttp_stream_alloc(winhttp_subtransport *t, winhttp_stream **stream
+ 	s->parent.write = winhttp_stream_write_single;
+ 	s->parent.free = winhttp_stream_free;
+ 
++	git_str_init(&s->push, 0);
++
+ 	*stream = s;
+ 
+ 	return 0;
+ }
+ 
++/*
++ * Simple Git Desktop: what is pushed (README.md, patch 55), as in http.c: up to
++ * `keep` bytes are collected and go as one request, which goes again when the
++ * answer asks for a sign-in. Before a larger push a request of 4 bytes settles
++ * the sign-in, and the push goes out once. The 4 bytes change nothing, so they
++ * may go again when a connection turns out to be closed.
++ */
++static int push_ask(winhttp_stream *s)
++{
++	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
++	int error, tries = 0;
++
++	git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
++
++	do {
++		winhttp_stream *ask;
++		char buffer[256];
++		size_t len = 1;
++		bool settled;
++
++		if ((error = winhttp_stream_alloc(t, &ask)) < 0)
++			return error;
++
++		ask->service = s->service;
++		ask->service_url = s->service_url;
++		ask->verb = s->verb;
++		ask->is_push = 1;
++		ask->is_ask = 1;
++
++		if ((error = git_str_puts(&ask->push, "0000")) == 0) {
++			/* (read to its end, so that its connection can be used again) */
++			while (len && (error = winhttp_stream_read(&ask->parent, buffer, sizeof(buffer), &len)) == 0)
++				;
++		}
++
++		settled = ask->received_response;
++		winhttp_stream_free(&ask->parent);
++
++		if (!error || error == GIT_EUSER)
++			return error;
++
++		/* The connection failed and nothing was answered: once more. */
++		if (!settled && (error != -1 || tries || git_error_last()->klass != GIT_ERROR_OS))
++			return error;
++
++		git_error_clear();
++
++		if ((error = push_reconnect(t)) < 0 || settled)
++			return error;
++	} while (tries++ == 0);
++
++	return error;
++}
++
++static int winhttp_push_write(
++	git_smart_subtransport_stream *stream,
++	const char *buffer,
++	size_t len)
++{
++	winhttp_stream *s = (winhttp_stream *)stream;
++	int error;
++
++	if (!s->chunked) {
++		if (len <= s->keep && s->push.size <= s->keep - len)
++			return git_str_put(&s->push, buffer, len);
++
++		if ((error = push_ask(s)) < 0)
++			return error;
++
++		s->chunked = 1;
++
++		if ((error = winhttp_stream_write_chunked(stream, s->push.ptr, s->push.size)) < 0)
++			return error;
++
++		git_str_dispose(&s->push);
++	}
++
++	return winhttp_stream_write_chunked(stream, buffer, len);
++}
++
+ static int winhttp_uploadpack_ls(
+ 	winhttp_subtransport *t,
+ 	winhttp_stream *s)
+@@ -2200,12 +2444,15 @@ static int winhttp_receivepack(
+ 
+ 	/* WinHTTP only supports Transfer-Encoding: chunked
+ 	 * on Windows Vista (NT 6.0) and higher. */
+-	s->chunked = git_has_win32_version(6, 0, 0);
+-
+-	if (s->chunked)
+-		s->parent.write = winhttp_stream_write_chunked;
+-	else
++	if (git_has_win32_version(6, 0, 0)) {
++		/* Simple Git Desktop: `chunked` is set when a push turns out to be a large one */
++		s->is_push = 1;
++		s->keep = min(max(git_server_wait__ask(GIT_SERVER_WAIT_PUSH_KEEP, PUSH_KEEP), 0), PUSH_KEEP_MAX);
++		s->parent.write = winhttp_push_write;
++		git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
++	} else {
+ 		s->parent.write = winhttp_stream_write_buffered;
++	}
+ 
+ 	s->service = receive_pack_service;
+ 	s->service_url = receive_pack_service_url;
+```
+
 ## Licence
 
 libgit2 is GPL-2.0 with a linking exception (`libgit2/COPYING`); its reftable library (`libgit2/deps/reftable`, taken from
@@ -9699,6 +12463,903 @@ Git) is BSD-3-Clause, "Copyright (c) 2020, Google LLC" (`libgit2/deps/reftable/L
 (`LICENSE-MIT`, `LICENSE-APACHE`). A modified libgit2 stays under its licence, and this folder is its source. The licence
 files are unchanged. `tools/gpui/licences.py` (`REVIEWED`) records the decision, and the generated
 `licenses/THIRD-PARTY-LICENSES.txt` lists the crate as coming from this folder.
+
+### 62. wildmatch and its callers (every pattern match is bounded, as for includeIf)
+
+Every pattern match is bounded, as for `includeIf`. `wildmatch_pooled` lets each match take an allowance of its own that
+grows with the length of pattern and text; what a match takes beyond it comes out of a pool shared by one walk through the
+working folder, one file of rules, one question about one path, or one attribute session (a tighter pool for an
+attribute asked for on its own). A match given up is `GIT_EMATCHLIMIT` with `GIT_ERROR_MATCHLIMIT`, never "no match".
+
+Bounded: the ignore and attribute rules (`attr_file.c`, `ignore.c`, `attr.c`) and `git_status_file` (`status.c`). The
+walk of the working folder (`iterator.c`) no longer turns an error of the rules into "not ignored": it ends, and
+`diff_generate.c`, `checkout.c` and `pathspec.c` pass the error on. A submodule whose state is not decided is listed as
+modified in a diff, and asking for its state returns the error (`submodule.c`, `diff_generate.c`). `index.c` passes it on too.
+
+Not bounded: `pathspec.c`'s own patterns (the application turns pattern matching off), `refspec.c` (one `*` only), and
+`describe.c`, `tag.c`, `refdb_fs.c`, `refdb_reftable.c`, whose patterns are the application's own and not the
+repository's.
+
+```diff
+diff --git a/libgit2/include/git2/errors.h b/libgit2/include/git2/errors.h
+index 11413907..e306edc0 100644
+--- a/libgit2/include/git2/errors.h
++++ b/libgit2/include/git2/errors.h
+@@ -69,7 +69,8 @@ typedef enum {
+ 	GIT_TIMEOUT         = -37,	/**< The operation timed out */
+ 	GIT_EUNCHANGED      = -38,	/**< There were no changes */
+ 	GIT_ENOTSUPPORTED   = -39,	/**< An option is not supported */
+-	GIT_EREADONLY       = -40	/**< The subject is read-only */
++	GIT_EREADONLY       = -40,	/**< The subject is read-only */
++	GIT_EMATCHLIMIT     = -1001	/**< A pattern match was not decided within its bound */
+ } git_error_code;
+ 
+ /**
+@@ -113,7 +114,8 @@ typedef enum {
+ 	GIT_ERROR_SHA,
+ 	GIT_ERROR_HTTP,
+ 	GIT_ERROR_INTERNAL,
+-	GIT_ERROR_GRAFTS
++	GIT_ERROR_GRAFTS,
++	GIT_ERROR_MATCHLIMIT = 1001
+ } git_error_t;
+ 
+ /**
+diff --git a/libgit2/src/libgit2/attr.c b/libgit2/src/libgit2/attr.c
+index 8c364c56..e9d22faf 100644
+--- a/libgit2/src/libgit2/attr.c
++++ b/libgit2/src/libgit2/attr.c
+@@ -67,6 +67,8 @@ int git_attr_get_ext(
+ 	git_attr_name attr;
+ 	git_attr_rule *rule;
+ 	git_dir_flag dir_flag = GIT_DIR_FLAG_UNKNOWN;
++	git_match_budget budget = { 0, WM_POOL_SINGLE };
++	int matched;
+ 
+ 	GIT_ASSERT_ARG(value);
+ 	GIT_ASSERT_ARG(repo);
+@@ -90,9 +92,14 @@ int git_attr_get_ext(
+ 
+ 	git_vector_foreach(&files, i, file) {
+ 
+-		git_attr_file__foreach_matching_rule(file, &path, j, rule) {
++		git_attr_file__foreach_matching_rule(file, &path, j, rule, &budget, matched) {
+ 			size_t pos;
+ 
++			if (matched < 0) {
++				error = matched;
++				goto cleanup;
++			}
++
+ 			if (!git_vector_bsearch(&pos, &rule->assigns, &attr)) {
+ 				*value = ((git_attr_assignment *)git_vector_get(
+ 							  &rule->assigns, pos))->value;
+@@ -146,6 +153,9 @@ int git_attr_get_many_with_session(
+ 	attr_get_many_info *info = NULL;
+ 	size_t num_found = 0;
+ 	git_dir_flag dir_flag = GIT_DIR_FLAG_UNKNOWN;
++	git_match_budget single = { 0, WM_POOL_SINGLE };
++	git_match_budget *budget = attr_session ? &attr_session->budget : &single;
++	int matched;
+ 
+ 	if (!num_attr)
+ 		return 0;
+@@ -170,7 +180,12 @@ int git_attr_get_many_with_session(
+ 
+ 	git_vector_foreach(&files, i, file) {
+ 
+-		git_attr_file__foreach_matching_rule(file, &path, j, rule) {
++		git_attr_file__foreach_matching_rule(file, &path, j, rule, budget, matched) {
++
++			if (matched < 0) {
++				error = matched;
++				goto cleanup;
++			}
+ 
+ 			for (k = 0; k < num_attr; k++) {
+ 				size_t pos;
+@@ -266,6 +281,8 @@ int git_attr_foreach_ext(
+ 	git_attr_assignment *assign;
+ 	git_hashset_str seen = GIT_HASHSET_INIT;
+ 	git_dir_flag dir_flag = GIT_DIR_FLAG_UNKNOWN;
++	git_match_budget budget = { 0, WM_POOL_SINGLE };
++	int matched;
+ 
+ 	GIT_ASSERT_ARG(repo);
+ 	GIT_ASSERT_ARG(callback);
+@@ -282,7 +299,12 @@ int git_attr_foreach_ext(
+ 
+ 	git_vector_foreach(&files, i, file) {
+ 
+-		git_attr_file__foreach_matching_rule(file, &path, j, rule) {
++		git_attr_file__foreach_matching_rule(file, &path, j, rule, &budget, matched) {
++
++			if (matched < 0) {
++				error = matched;
++				goto cleanup;
++			}
+ 
+ 			git_vector_foreach(&rule->assigns, k, assign) {
+ 				/* skip if higher priority assignment was already seen */
+diff --git a/libgit2/src/libgit2/attr_file.c b/libgit2/src/libgit2/attr_file.c
+index d52a1159..4078956a 100644
+--- a/libgit2/src/libgit2/attr_file.c
++++ b/libgit2/src/libgit2/attr_file.c
+@@ -426,15 +426,20 @@ int git_attr_file__lookup_one(
+ 	size_t i;
+ 	git_attr_name name;
+ 	git_attr_rule *rule;
++	git_match_budget budget = { 0, WM_POOL_SINGLE };
++	int matched;
+ 
+ 	*value = NULL;
+ 
+ 	name.name = attr;
+ 	name.name_hash = git_attr_file__name_hash(attr);
+ 
+-	git_attr_file__foreach_matching_rule(file, path, i, rule) {
++	git_attr_file__foreach_matching_rule(file, path, i, rule, &budget, matched) {
+ 		size_t pos;
+ 
++		if (matched < 0)
++			return matched;
++
+ 		if (!git_vector_bsearch(&pos, &rule->assigns, &name)) {
+ 			*value = ((git_attr_assignment *)
+ 					  git_vector_get(&rule->assigns, pos))->value;
+@@ -474,10 +479,12 @@ out:
+ 	return error;
+ }
+ 
+-bool git_attr_fnmatch__match(
++int git_attr_fnmatch__match(
+ 	git_attr_fnmatch *match,
+-	git_attr_path *path)
++	git_attr_path *path,
++	git_match_budget *budget)
+ {
++	int result;
+ 	const char *relpath = path->path;
+ 	const char *filename;
+ 	int flags = 0;
+@@ -529,19 +536,22 @@ bool git_attr_fnmatch__match(
+ 		if (samename)
+ 			return false;
+ 
+-		return (wildmatch(match->pattern, relpath, flags) == WM_MATCH);
++		result = wildmatch_pooled(match->pattern, relpath, flags, budget);
++		return result < 0 ? result : result == WM_MATCH;
+ 	}
+ 
+-	return (wildmatch(match->pattern, filename, flags) == WM_MATCH);
++	result = wildmatch_pooled(match->pattern, filename, flags, budget);
++	return result < 0 ? result : result == WM_MATCH;
+ }
+ 
+-bool git_attr_rule__match(
++int git_attr_rule__match(
+ 	git_attr_rule *rule,
+-	git_attr_path *path)
++	git_attr_path *path,
++	git_match_budget *budget)
+ {
+-	bool matched = git_attr_fnmatch__match(&rule->match, path);
++	int matched = git_attr_fnmatch__match(&rule->match, path, budget);
+ 
+-	if (rule->match.flags & GIT_ATTR_FNMATCH_NEGATIVE)
++	if (matched >= 0 && (rule->match.flags & GIT_ATTR_FNMATCH_NEGATIVE))
+ 		matched = !matched;
+ 
+ 	return matched;
+diff --git a/libgit2/src/libgit2/attr_file.h b/libgit2/src/libgit2/attr_file.h
+index 8025359b..2772a203 100644
+--- a/libgit2/src/libgit2/attr_file.h
++++ b/libgit2/src/libgit2/attr_file.h
+@@ -15,6 +15,7 @@
+ #include "pool.h"
+ #include "str.h"
+ #include "futils.h"
++#include "wildmatch.h"
+ 
+ #define GIT_ATTR_FILE			".gitattributes"
+ #define GIT_ATTR_FILE_INREPO	"attributes"
+@@ -136,6 +137,7 @@ typedef struct {
+ 		init_sysdir:1;
+ 	git_str sysdir;
+ 	git_str tmp;
++	git_match_budget budget; /* of the attribute matches of the session */
+ } git_attr_session;
+ 
+ extern int git_attr_session__init(git_attr_session *attr_session, git_repository *repo);
+@@ -195,9 +197,10 @@ int git_attr_file__lookup_one(
+ 	const char **value);
+ 
+ /* loop over rules in file from bottom to top */
+-#define git_attr_file__foreach_matching_rule(file, path, iter, rule)	\
++/* `matched` is negative when a match was given up: the body returns it */
++#define git_attr_file__foreach_matching_rule(file, path, iter, rule, budget, matched)	\
+ 	git_vector_rforeach(&(file)->rules, (iter), (rule)) \
+-		if (git_attr_rule__match((rule), (path)))
++		if (((matched) = git_attr_rule__match((rule), (path), (budget))) != 0)
+ 
+ uint32_t git_attr_file__name_hash(const char *name);
+ 
+@@ -212,15 +215,18 @@ extern int git_attr_fnmatch__parse(
+ 	const char *source,
+ 	const char **base);
+ 
+-extern bool git_attr_fnmatch__match(
++/* 1, 0, or an error when the match is given up */
++extern int git_attr_fnmatch__match(
+ 	git_attr_fnmatch *rule,
+-	git_attr_path *path);
++	git_attr_path *path,
++	git_match_budget *budget);
+ 
+ extern void git_attr_rule__free(git_attr_rule *rule);
+ 
+-extern bool git_attr_rule__match(
++extern int git_attr_rule__match(
+ 	git_attr_rule *rule,
+-	git_attr_path *path);
++	git_attr_path *path,
++	git_match_budget *budget);
+ 
+ extern git_attr_assignment *git_attr_rule__lookup_assignment(
+ 	git_attr_rule *rule, const char *name);
+diff --git a/libgit2/src/libgit2/checkout.c b/libgit2/src/libgit2/checkout.c
+index 5fbd843b..b11f675e 100644
+--- a/libgit2/src/libgit2/checkout.c
++++ b/libgit2/src/libgit2/checkout.c
+@@ -547,6 +547,8 @@ static int checkout_action_with_wd(
+ 	git_iterator *workdir,
+ 	const git_index_entry *wd)
+ {
++	int ignored;
++
+ 	*action = CHECKOUT_ACTION__NONE;
+ 
+ 	if ((data->strategy & GIT_CHECKOUT_NONE))
+@@ -561,7 +563,9 @@ static int checkout_action_with_wd(
+ 		}
+ 		break;
+ 	case GIT_DELTA_ADDED: /* case 3, 4 or 6 */
+-		if (git_iterator_current_is_ignored(workdir))
++		if ((ignored = git_iterator_current_is_ignored(workdir)) < 0)
++			return ignored;
++		if (ignored)
+ 			*action = CHECKOUT_ACTION_IF(DONT_OVERWRITE_IGNORED, CONFLICT, UPDATE_BLOB);
+ 		else
+ 			*action = CHECKOUT_ACTION_IF(FORCE, UPDATE_BLOB, CONFLICT);
+@@ -656,6 +660,8 @@ static int checkout_action_with_wd_dir(
+ 	git_iterator *workdir,
+ 	const git_index_entry *wd)
+ {
++	int ignored;
++
+ 	*action = CHECKOUT_ACTION__NONE;
+ 
+ 	if ((data->strategy & GIT_CHECKOUT_NONE))
+@@ -673,10 +679,13 @@ static int checkout_action_with_wd_dir(
+ 	case GIT_DELTA_MODIFIED: /* case 20 (or 37 but not really) */
+ 		if (delta->old_file.mode == GIT_FILEMODE_COMMIT)
+ 			/* expected submodule (and maybe found one) */;
+-		else if (delta->new_file.mode != GIT_FILEMODE_TREE)
+-			*action = git_iterator_current_is_ignored(workdir) ?
++		else if (delta->new_file.mode != GIT_FILEMODE_TREE) {
++			if ((ignored = git_iterator_current_is_ignored(workdir)) < 0)
++				return ignored;
++			*action = ignored ?
+ 				CHECKOUT_ACTION_IF(DONT_OVERWRITE_IGNORED, CONFLICT, REMOVE_AND_UPDATE) :
+ 				CHECKOUT_ACTION_IF(FORCE, REMOVE_AND_UPDATE, CONFLICT);
++		}
+ 		break;
+ 	case GIT_DELTA_DELETED: /* case 11 (and 27 for dir) */
+ 		if (delta->old_file.mode != GIT_FILEMODE_TREE)
+diff --git a/libgit2/src/libgit2/diff_generate.c b/libgit2/src/libgit2/diff_generate.c
+index f4a5524d..6f1cd380 100644
+--- a/libgit2/src/libgit2/diff_generate.c
++++ b/libgit2/src/libgit2/diff_generate.c
+@@ -783,8 +783,18 @@ static int maybe_modified_submodule(
+ 	if (ign <= 0 && git_submodule_ignore(sub) == GIT_SUBMODULE_IGNORE_ALL)
+ 		/* ignore it */;
+ 	else if ((error = git_submodule__status(
+-			&sm_status, NULL, NULL, found_oid, sub, ign)) < 0)
+-		/* return error below */;
++			&sm_status, NULL, NULL, found_oid, sub, ign)) < 0) {
++		/*
++		 * A submodule whose state is not decided is listed as modified, and
++		 * the rest of the diff stands; who asks about it gets the error.
++		 */
++		if (error == GIT_EMATCHLIMIT) {
++			git_error_clear();
++			error = 0;
++			*status = GIT_DELTA_MODIFIED;
++		}
++		/* any other error is returned below */
++	}
+ 
+ 	/* check IS_WD_UNMODIFIED because this case is only used
+ 	 * when the new side of the diff is the working directory
+@@ -1049,6 +1059,7 @@ static int handle_unmatched_new_item(
+ 	const git_index_entry *nitem = info->nitem;
+ 	git_delta_t delta_type = GIT_DELTA_UNTRACKED;
+ 	bool contains_oitem;
++	int ignored;
+ 
+ 	/* check if this is a prefix of the other side */
+ 	contains_oitem = entry_is_prefixed(diff, info->oitem, nitem);
+@@ -1058,8 +1069,11 @@ static int handle_unmatched_new_item(
+ 		delta_type = GIT_DELTA_CONFLICTED;
+ 
+ 	/* update delta_type if this item is ignored */
+-	else if (git_iterator_current_is_ignored(info->new_iter))
++	else if ((ignored = git_iterator_current_is_ignored(info->new_iter)) != 0) {
++		if (ignored < 0)
++			return ignored;
+ 		delta_type = GIT_DELTA_IGNORED;
++	}
+ 
+ 	if (nitem->mode == GIT_FILEMODE_TREE) {
+ 		bool recurse_into_dir = contains_oitem;
+diff --git a/libgit2/src/libgit2/ignore.c b/libgit2/src/libgit2/ignore.c
+index 13a67343..01eaa418 100644
+--- a/libgit2/src/libgit2/ignore.c
++++ b/libgit2/src/libgit2/ignore.c
+@@ -100,7 +100,8 @@ static int does_negate_pattern(git_attr_fnmatch *rule, git_attr_fnmatch *neg)
+  *
+  * does unignore 'foo/bar', as it is contained within the 'foo/<star>' rule.
+  */
+-static int does_negate_rule(int *out, git_vector *rules, git_attr_fnmatch *match)
++static int does_negate_rule(
++	int *out, git_vector *rules, git_attr_fnmatch *match, git_match_budget *budget)
+ {
+ 	int error = 0, wildmatch_flags, effective_flags;
+ 	size_t i;
+@@ -152,7 +153,11 @@ static int does_negate_rule(int *out, git_vector *rules, git_attr_fnmatch *match
+ 			effective_flags &= ~WM_PATHNAME;
+ 
+ 		/* if we found a match, we want to keep this rule */
+-		if ((wildmatch(git_str_cstr(&buf), path, effective_flags)) == WM_MATCH) {
++		error = wildmatch_pooled(git_str_cstr(&buf), path, effective_flags, budget);
++		if (error < 0)
++			goto out;
++
++		if (error == WM_MATCH) {
+ 			*out = 1;
+ 			error = 0;
+ 			goto out;
+@@ -174,6 +179,7 @@ static int parse_ignore_file(
+ 	int ignore_case = false;
+ 	const char *scan = data, *context = NULL;
+ 	git_attr_fnmatch *match = NULL;
++	git_match_budget budget = { 0 }; /* of one file */
+ 
+ 	GIT_UNUSED(allow_macros);
+ 
+@@ -220,7 +226,7 @@ static int parse_ignore_file(
+ 			 * */
+ 			if (match->flags & GIT_ATTR_FNMATCH_NEGATIVE
+ 			    && !(match->flags & GIT_ATTR_FNMATCH_HASWILD))
+-				error = does_negate_rule(&valid_rule, &attrs->rules, match);
++				error = does_negate_rule(&valid_rule, &attrs->rules, match, &budget);
+ 
+ 			if (!error && valid_rule)
+ 				error = git_vector_insert(&attrs->rules, match);
+@@ -443,8 +449,9 @@ void git_ignore__free(git_ignores *ignores)
+ 	git_str_dispose(&ignores->dir);
+ }
+ 
+-static bool ignore_lookup_in_rules(
+-	int *ignored, git_attr_file *file, git_attr_path *path)
++/* 1 when a rule of `file` decides, 0 when none does, an error when a match is given up */
++static int ignore_lookup_in_rules(
++	int *ignored, git_attr_file *file, git_attr_path *path, git_match_budget *budget)
+ {
+ 	size_t j;
+ 	git_attr_fnmatch *match;
+@@ -453,14 +460,19 @@ static bool ignore_lookup_in_rules(
+ 		if (match->flags & GIT_ATTR_FNMATCH_DIRECTORY &&
+ 		    path->is_dir == GIT_DIR_FLAG_FALSE)
+ 			continue;
+-		if (git_attr_fnmatch__match(match, path)) {
++		int matched = git_attr_fnmatch__match(match, path, budget);
++
++		if (matched < 0)
++			return matched;
++
++		if (matched) {
+ 			*ignored = ((match->flags & GIT_ATTR_FNMATCH_NEGATIVE) == 0) ?
+ 				GIT_IGNORE_TRUE : GIT_IGNORE_FALSE;
+-			return true;
++			return 1;
+ 		}
+ 	}
+ 
+-	return false;
++	return 0;
+ }
+ 
+ int git_ignore__lookup(
+@@ -469,6 +481,7 @@ int git_ignore__lookup(
+ 	size_t i;
+ 	git_attr_file *file;
+ 	git_attr_path path;
++	int error;
+ 
+ 	*out = GIT_IGNORE_NOTFOUND;
+ 
+@@ -477,7 +490,7 @@ int git_ignore__lookup(
+ 		return -1;
+ 
+ 	/* first process builtins - success means path was found */
+-	if (ignore_lookup_in_rules(out, ignores->ign_internal, &path))
++	if ((error = ignore_lookup_in_rules(out, ignores->ign_internal, &path, &ignores->budget)) != 0)
+ 		goto cleanup;
+ 
+ 	/* next process files in the path.
+@@ -485,19 +498,19 @@ int git_ignore__lookup(
+ 	 * to ensure correct prioritization of rules
+ 	 */
+ 	git_vector_rforeach(&ignores->ign_path, i, file) {
+-		if (ignore_lookup_in_rules(out, file, &path))
++		if ((error = ignore_lookup_in_rules(out, file, &path, &ignores->budget)) != 0)
+ 			goto cleanup;
+ 	}
+ 
+ 	/* last process global ignores */
+ 	git_vector_foreach(&ignores->ign_global, i, file) {
+-		if (ignore_lookup_in_rules(out, file, &path))
++		if ((error = ignore_lookup_in_rules(out, file, &path, &ignores->budget)) != 0)
+ 			goto cleanup;
+ 	}
+ 
+ cleanup:
+ 	git_attr_path__free(&path);
+-	return 0;
++	return error < 0 ? error : 0;
+ }
+ 
+ int git_ignore_add_rule(git_repository *repo, const char *rules)
+@@ -563,18 +576,18 @@ int git_ignore_path_is_ignored(
+ 
+ 	while (1) {
+ 		/* first process builtins - success means path was found */
+-		if (ignore_lookup_in_rules(ignored, ignores.ign_internal, &path))
++		if ((error = ignore_lookup_in_rules(ignored, ignores.ign_internal, &path, &ignores.budget)) != 0)
+ 			goto cleanup;
+ 
+ 		/* next process files in the path */
+ 		git_vector_foreach(&ignores.ign_path, i, file) {
+-			if (ignore_lookup_in_rules(ignored, file, &path))
++			if ((error = ignore_lookup_in_rules(ignored, file, &path, &ignores.budget)) != 0)
+ 				goto cleanup;
+ 		}
+ 
+ 		/* last process global ignores */
+ 		git_vector_foreach(&ignores.ign_global, i, file) {
+-			if (ignore_lookup_in_rules(ignored, file, &path))
++			if ((error = ignore_lookup_in_rules(ignored, file, &path, &ignores.budget)) != 0)
+ 				goto cleanup;
+ 		}
+ 
+@@ -597,7 +610,7 @@ int git_ignore_path_is_ignored(
+ cleanup:
+ 	git_attr_path__free(&path);
+ 	git_ignore__free(&ignores);
+-	return error;
++	return error < 0 ? error : 0;
+ }
+ 
+ int git_ignore__check_pathspec_for_exact_ignores(
+diff --git a/libgit2/src/libgit2/ignore.h b/libgit2/src/libgit2/ignore.h
+index aa5ca62b..7a57e49b 100644
+--- a/libgit2/src/libgit2/ignore.h
++++ b/libgit2/src/libgit2/ignore.h
+@@ -33,6 +33,7 @@ typedef struct {
+ 	size_t dir_root; /* offset in dir to repo root */
+ 	int ignore_case;
+ 	int depth;
++	git_match_budget budget; /* of the matches of one walk, or one question */
+ } git_ignores;
+ 
+ extern int git_ignore__for_path(
+diff --git a/libgit2/src/libgit2/index.c b/libgit2/src/libgit2/index.c
+index 8cd80bc1..b3f508ea 100644
+--- a/libgit2/src/libgit2/index.c
++++ b/libgit2/src/libgit2/index.c
+@@ -839,7 +839,9 @@ int git_index_write(git_index *index)
+ 	git_indexwriter writer = GIT_INDEXWRITER_INIT;
+ 	int error;
+ 
+-	truncate_racily_clean(index);
++	/* racy entries that could not be looked at must not be written as clean */
++	if ((error = truncate_racily_clean(index)) == GIT_EMATCHLIMIT)
++		return error;
+ 
+ 	if ((error = git_indexwriter_init(&writer, index)) == 0 &&
+ 		(error = git_indexwriter_commit(&writer)) == 0)
+@@ -874,7 +876,8 @@ int git_index__write_if_unmodified(git_index *index)
+ 	bool exists;
+ 	int error;
+ 
+-	truncate_racily_clean(index);
++	if ((error = truncate_racily_clean(index)) == GIT_EMATCHLIMIT)
++		return error;
+ 
+ 	if ((error = git_indexwriter_init(&writer, index)) < 0)
+ 		goto done;
+diff --git a/libgit2/src/libgit2/iterator.c b/libgit2/src/libgit2/iterator.c
+index 9fd211f2..120164fd 100644
+--- a/libgit2/src/libgit2/iterator.c
++++ b/libgit2/src/libgit2/iterator.c
+@@ -1143,22 +1143,22 @@ static int filesystem_iterator_is_submodule(
+ 	return 0;
+ }
+ 
+-static void filesystem_iterator_frame_push_ignores(
++static int filesystem_iterator_frame_push_ignores(
+ 	filesystem_iterator *iter,
+ 	filesystem_iterator_entry *frame_entry,
+ 	filesystem_iterator_frame *new_frame)
+ {
+ 	filesystem_iterator_frame *previous_frame;
+ 	const char *path = frame_entry ? frame_entry->path : "";
++	int error;
+ 
+ 	if (!iterator__honor_ignores(&iter->base))
+-		return;
++		return 0;
+ 
+-	if (git_ignore__lookup(&new_frame->is_ignored,
+-			&iter->ignores, path, GIT_DIR_FLAG_TRUE) < 0) {
+-		git_error_clear();
+-		new_frame->is_ignored = GIT_IGNORE_NOTFOUND;
+-	}
++	/* a rule that cannot be asked is never "not ignored": the walk ends */
++	if ((error = git_ignore__lookup(&new_frame->is_ignored,
++			&iter->ignores, path, GIT_DIR_FLAG_TRUE)) < 0)
++		return error;
+ 
+ 	/* if this is not the top level directory... */
+ 	if (frame_entry) {
+@@ -1173,8 +1173,15 @@ static void filesystem_iterator_frame_push_ignores(
+ 		if (new_frame->is_ignored <= GIT_IGNORE_NOTFOUND)
+ 			new_frame->is_ignored = previous_frame->is_ignored;
+ 
+-		git_ignore__push_dir(&iter->ignores, relative_path);
++		/* (a folder without a file of rules is no error) */
++		if ((error = git_ignore__push_dir(&iter->ignores, relative_path)) < 0) {
++			if (error != GIT_ENOTFOUND)
++				return error;
++			git_error_clear();
++		}
+ 	}
++
++	return 0;
+ }
+ 
+ static void filesystem_iterator_frame_pop_ignores(
+@@ -1399,7 +1406,11 @@ static int filesystem_iterator_frame_push(
+ 		goto done;
+ 
+ 	/* check if this directory is ignored */
+-	filesystem_iterator_frame_push_ignores(iter, frame_entry, new_frame);
++	if ((error = filesystem_iterator_frame_push_ignores(iter, frame_entry, new_frame)) < 0) {
++		git_pool_clear(&new_frame->entry_pool);
++		git_vector_dispose(&new_frame->entries);
++		goto done;
++	}
+ 
+ 	while ((error = git_fs_path_diriter_next(&diriter)) == 0) {
+ 		iterator_pathlist_search_t pathlist_match = ITERATOR_PATHLIST_FULL;
+@@ -1728,15 +1739,16 @@ GIT_INLINE(git_dir_flag) entry_dir_flag(git_index_entry *entry)
+ #endif
+ }
+ 
+-static void filesystem_iterator_update_ignored(filesystem_iterator *iter)
++static int filesystem_iterator_update_ignored(filesystem_iterator *iter)
+ {
+ 	filesystem_iterator_frame *frame;
+ 	git_dir_flag dir_flag = entry_dir_flag(&iter->entry);
++	int error;
+ 
+-	if (git_ignore__lookup(&iter->current_is_ignored,
+-			&iter->ignores, iter->entry.path, dir_flag) < 0) {
+-		git_error_clear();
+-		iter->current_is_ignored = GIT_IGNORE_NOTFOUND;
++	if ((error = git_ignore__lookup(&iter->current_is_ignored,
++			&iter->ignores, iter->entry.path, dir_flag)) < 0) {
++		iter->current_is_ignored = GIT_IGNORE_UNCHECKED;
++		return error;
+ 	}
+ 
+ 	/* use ignore from containing frame stack */
+@@ -1744,18 +1756,23 @@ static void filesystem_iterator_update_ignored(filesystem_iterator *iter)
+ 		frame = filesystem_iterator_current_frame(iter);
+ 		iter->current_is_ignored = frame->is_ignored;
+ 	}
++
++	return 0;
+ }
+ 
+-GIT_INLINE(bool) filesystem_iterator_current_is_ignored(
++GIT_INLINE(int) filesystem_iterator_current_is_ignored(
+ 	filesystem_iterator *iter)
+ {
+-	if (iter->current_is_ignored == GIT_IGNORE_UNCHECKED)
+-		filesystem_iterator_update_ignored(iter);
++	int error;
++
++	if (iter->current_is_ignored == GIT_IGNORE_UNCHECKED &&
++	    (error = filesystem_iterator_update_ignored(iter)) < 0)
++		return error;
+ 
+ 	return (iter->current_is_ignored == GIT_IGNORE_TRUE);
+ }
+ 
+-bool git_iterator_current_is_ignored(git_iterator *i)
++int git_iterator_current_is_ignored(git_iterator *i)
+ {
+ 	filesystem_iterator *iter = NULL;
+ 
+@@ -1806,7 +1823,9 @@ static int filesystem_iterator_advance_over(
+ 		return error;
+ 
+ 	if (!S_ISDIR(entry->mode)) {
+-		if (filesystem_iterator_current_is_ignored(iter))
++		if ((error = filesystem_iterator_current_is_ignored(iter)) < 0)
++			return error;
++		if (error)
+ 			*status = GIT_ITERATOR_STATUS_IGNORED;
+ 
+ 		return filesystem_iterator_advance(out, i);
+@@ -1832,7 +1851,14 @@ static int filesystem_iterator_advance_over(
+ 		GIT_ITERATOR_STATUS_FILTERED : GIT_ITERATOR_STATUS_EMPTY;
+ 
+ 	while (entry && !iter->base.prefixcomp(entry->path, base)) {
+-		if (filesystem_iterator_current_is_ignored(iter)) {
++		int ignored = filesystem_iterator_current_is_ignored(iter);
++
++		if (ignored < 0) {
++			error = ignored;
++			break;
++		}
++
++		if (ignored) {
+ 			/* if we found an explicitly ignored item, then update from
+ 			 * EMPTY to IGNORED
+ 			 */
+diff --git a/libgit2/src/libgit2/iterator.h b/libgit2/src/libgit2/iterator.h
+index 7963ce7e..1e067f5e 100644
+--- a/libgit2/src/libgit2/iterator.h
++++ b/libgit2/src/libgit2/iterator.h
+@@ -275,7 +275,8 @@ extern int git_iterator_current_tree_entry(
+ extern int git_iterator_current_parent_tree(
+ 	const git_tree **tree_out, git_iterator *iter, size_t depth);
+ 
+-extern bool git_iterator_current_is_ignored(git_iterator *iter);
++/* 1, 0, or an error when the rules cannot be asked */
++extern int git_iterator_current_is_ignored(git_iterator *iter);
+ 
+ extern bool git_iterator_current_tree_is_ignored(git_iterator *iter);
+ 
+diff --git a/libgit2/src/libgit2/pathspec.c b/libgit2/src/libgit2/pathspec.c
+index 26684c08..8e9329e1 100644
+--- a/libgit2/src/libgit2/pathspec.c
++++ b/libgit2/src/libgit2/pathspec.c
+@@ -448,10 +448,18 @@ static int pathspec_match_from_iterator(
+ 		}
+ 
+ 		/* check if path is ignored and untracked */
+-		if (index != NULL &&
+-			git_iterator_current_is_ignored(iter) &&
+-			git_index__find_pos(NULL, index, entry->path, 0, GIT_INDEX_STAGE_ANY) < 0)
+-			continue;
++		if (index != NULL) {
++			int ignored = git_iterator_current_is_ignored(iter);
++
++			if (ignored < 0) {
++				error = ignored;
++				goto done;
++			}
++
++			if (ignored &&
++			    git_index__find_pos(NULL, index, entry->path, 0, GIT_INDEX_STAGE_ANY) < 0)
++				continue;
++		}
+ 
+ 		/* mark the matched pattern as used */
+ 		used_ct += pathspec_mark_pattern(&used_patterns, pos);
+diff --git a/libgit2/src/libgit2/status.c b/libgit2/src/libgit2/status.c
+index edf2c6d9..a2945f1d 100644
+--- a/libgit2/src/libgit2/status.c
++++ b/libgit2/src/libgit2/status.c
+@@ -487,6 +487,7 @@ struct status_file_info {
+ 	unsigned int status;
+ 	int wildmatch_flags;
+ 	int ambiguous;
++	git_match_budget budget;
+ };
+ 
+ static int get_one_status(const char *path, unsigned int status, void *data)
+@@ -499,9 +500,16 @@ static int get_one_status(const char *path, unsigned int status, void *data)
+ 
+ 	strcomp = (sfi->wildmatch_flags & WM_CASEFOLD) ? git__strcasecmp : git__strcmp;
+ 
+-	if (sfi->count > 1 ||
+-		(strcomp(sfi->expected, path) != 0 &&
+-		 wildmatch(sfi->expected, path, sfi->wildmatch_flags) != 0))
++	if (sfi->count == 1 && strcomp(sfi->expected, path) != 0) {
++		int matched = wildmatch_pooled(sfi->expected, path, sfi->wildmatch_flags, &sfi->budget);
++
++		if (matched < 0)
++			return matched;
++		if (matched != WM_MATCH)
++			sfi->ambiguous = true;
++	}
++
++	if (sfi->count > 1 || sfi->ambiguous)
+ 	{
+ 		sfi->ambiguous = true;
+ 		return GIT_EAMBIGUOUS; /* git_error_set will be done by caller */
+diff --git a/libgit2/src/libgit2/submodule.c b/libgit2/src/libgit2/submodule.c
+index 11751a9c..8400d09f 100644
+--- a/libgit2/src/libgit2/submodule.c
++++ b/libgit2/src/libgit2/submodule.c
+@@ -74,7 +74,7 @@ static int submodule_load_each(const git_config_entry *entry, void *payload);
+ static int submodule_read_config(git_submodule *sm, git_config *cfg);
+ static int submodule_load_from_wd_lite(git_submodule *);
+ static void submodule_get_index_status(unsigned int *, git_submodule *);
+-static void submodule_get_wd_status(unsigned int *, git_submodule *, git_repository *, git_submodule_ignore_t);
++static int submodule_get_wd_status(unsigned int *, git_submodule *, git_repository *, git_submodule_ignore_t);
+ static void submodule_update_from_index_entry(git_submodule *sm, const git_index_entry *ie);
+ static void submodule_update_from_head_data(git_submodule *sm, mode_t mode, const git_oid *id);
+ static int path_is_valid(git_repository *repo, const char *path);
+@@ -1850,6 +1850,7 @@ int git_submodule__status(
+ 	git_submodule_ignore_t ign)
+ {
+ 	unsigned int status;
++	int error;
+ 	git_repository *smrepo = NULL;
+ 
+ 	if (ign == GIT_SUBMODULE_IGNORE_UNSPECIFIED)
+@@ -1894,10 +1895,13 @@ int git_submodule__status(
+ 	status = GIT_SUBMODULE_STATUS__CLEAR_INTERNAL(sm->flags);
+ 
+ 	submodule_get_index_status(&status, sm);
+-	submodule_get_wd_status(&status, sm, smrepo, ign);
++	error = submodule_get_wd_status(&status, sm, smrepo, ign);
+ 
+ 	git_repository_free(smrepo);
+ 
++	if (error < 0)
++		return error;
++
+ 	*out_status = status;
+ 
+ 	submodule_copy_oid_maybe(out_head_id, &sm->head_oid,
+@@ -2424,12 +2428,13 @@ static void submodule_get_index_status(unsigned int *status, git_submodule *sm)
+ }
+ 
+ 
+-static void submodule_get_wd_status(
++static int submodule_get_wd_status(
+ 	unsigned int *status,
+ 	git_submodule *sm,
+ 	git_repository *sm_repo,
+ 	git_submodule_ignore_t ign)
+ {
++	int error;
+ 	const git_oid *index_oid = git_submodule_index_id(sm);
+ 	const git_oid *wd_oid =
+ 		(sm->flags & GIT_SUBMODULE_STATUS__WD_OID_VALID) ? &sm->wd_oid : NULL;
+@@ -2456,7 +2461,7 @@ static void submodule_get_wd_status(
+ 
+ 	/* if we have no repo, then we're done */
+ 	if (!sm_repo)
+-		return;
++		return 0;
+ 
+ 	/* the diffs below could be optimized with an early termination
+ 	 * option to the git_diff functions, but for now this is sufficient
+@@ -2476,9 +2481,13 @@ static void submodule_get_wd_status(
+ 		git_error_clear();
+ 	else {
+ 		/* perform head to index diff on submodule */
+-		if (git_diff_tree_to_index(&diff, sm_repo, sm_head, index, &opt) < 0)
++		if ((error = git_diff_tree_to_index(&diff, sm_repo, sm_head, index, &opt)) < 0) {
++			if (error == GIT_EMATCHLIMIT) {
++				git_tree_free(sm_head);
++				return error;
++			}
+ 			git_error_clear();
+-		else {
++		} else {
+ 			if (git_diff_num_deltas(diff) > 0)
+ 				*status |= GIT_SUBMODULE_STATUS_WD_INDEX_MODIFIED;
+ 			git_diff_free(diff);
+@@ -2489,9 +2498,12 @@ static void submodule_get_wd_status(
+ 	}
+ 
+ 	/* perform index-to-workdir diff on submodule */
+-	if (git_diff_index_to_workdir(&diff, sm_repo, index, &opt) < 0)
++	if ((error = git_diff_index_to_workdir(&diff, sm_repo, index, &opt)) < 0) {
++		/* a state that was not decided is never "unchanged" */
++		if (error == GIT_EMATCHLIMIT)
++			return error;
+ 		git_error_clear();
+-	else {
++	} else {
+ 		size_t untracked =
+ 			git_diff_num_deltas_of_type(diff, GIT_DELTA_UNTRACKED);
+ 
+@@ -2504,4 +2516,6 @@ static void submodule_get_wd_status(
+ 		git_diff_free(diff);
+ 		diff = NULL;
+ 	}
++
++	return 0;
+ }
+diff --git a/libgit2/src/util/wildmatch.c b/libgit2/src/util/wildmatch.c
+index e34aa07f..8fc8734e 100644
+--- a/libgit2/src/util/wildmatch.c
++++ b/libgit2/src/util/wildmatch.c
+@@ -333,3 +333,24 @@ int wildmatch_within(const char *pattern, const char *text, unsigned int flags,
+ 
+ 	return (result != WM_MATCH && !*steps) ? WM_GIVEN_UP : result;
+ }
++
++int wildmatch_pooled(const char *pattern, const char *text, unsigned int flags, git_match_budget *budget)
++{
++	size_t pool = budget->pool ? budget->pool : WM_POOL;
++	size_t left = budget->taken < pool ? pool - budget->taken : 0;
++	/* free: far more than a pattern without many stars needs */
++	size_t own = 1000 + 16 * (strlen(pattern) + strlen(text));
++	size_t steps = own + left;
++	int result = wildmatch_within(pattern, text, flags, &steps);
++
++	if (own + left - steps > own)
++		budget->taken += own + left - steps - own;
++
++	if (result == WM_GIVEN_UP) {
++		budget->taken = pool;
++		git_error_set(GIT_ERROR_MATCHLIMIT, "a pattern match is not decided within its bound");
++		return GIT_EMATCHLIMIT;
++	}
++
++	return result == WM_MATCH ? WM_MATCH : WM_NOMATCH;
++}
+diff --git a/libgit2/src/util/wildmatch.h b/libgit2/src/util/wildmatch.h
+index 703c1304..64f4d5ce 100644
+--- a/libgit2/src/util/wildmatch.h
++++ b/libgit2/src/util/wildmatch.h
+@@ -27,4 +27,24 @@ int wildmatch(const char *pattern, const char *text, unsigned int flags);
+  */
+ int wildmatch_within(const char *pattern, const char *text, unsigned int flags, size_t *steps);
+ 
++/*
++ * What the matches of one walk, one file or one question may take together
++ * beyond what each takes for free (ignore rules, attributes, a status of one
++ * path). Zeroed: nothing taken yet, and the usual pool.
++ */
++typedef struct {
++	size_t taken;
++	size_t pool;
++} git_match_budget;
++
++#define WM_POOL 20000000
++#define WM_POOL_SINGLE 2000000
++
++/*
++ * WM_MATCH or WM_NOMATCH; GIT_EMATCHLIMIT with the error set when the match
++ * takes more than its own allowance and what is left in the pool. An answer
++ * that is given up is never "no match".
++ */
++int wildmatch_pooled(const char *pattern, const char *text, unsigned int flags, git_match_budget *budget);
++
+ #endif
+```
 
 ### 48. deps/reftable/writer.c and reftable-system.h, util/posix.h (a table is flushed with its end)
 
@@ -9780,6 +13441,150 @@ index b81053f8..b0c76566 100644
  
  #define P_FSYNC_HOW_FILE     (1 << 0) /* the file */
  #define P_FSYNC_HOW_FOLDER   (1 << 1) /* the folder it is renamed into */
+```
+
+### 52. transports/http.c, httpclient.c, httpclient.h and winhttp.c (when a server that limits requests may be asked again)
+
+libgit2 reports a 429 (Too Many Requests) as any other status it does not expect, without the server's `Retry-After`, and without
+saying which request it was the answer to. Git asks again after such an answer (`http.maxRetries`). The engine does that
+(`crates/sgd_core/src/network_retry.rs`), and has to know both.
+
+For a 429 to the first question of a connection (the GET for the references, which changes nothing on the server) the message
+of the error ends in ` [first question; Retry-After: ...]`. `Retry-After` is at most 64 printable ASCII characters; a longer
+one, or one with anything else in it, counts as none. The engine cuts that part off in every case, so nobody sees it. A 429 to a
+POST has no such ending, and is never repeated.
+
+WinHTTP does not say whether an answer to CONNECT came from a proxy: with a proxy for https the ending is left out there, and
+nothing is repeated.
+
+Test: `cargo test -p sgd_core --test native_http_retries` (with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`).
+
+```diff
+--- a/libgit2/src/libgit2/transports/http.c
++++ b/libgit2/src/libgit2/transports/http.c
+@@ -312,6 +312,16 @@ static int handle_response(
+ 		return GIT_EAUTH;
+ 	}
+ 
++	/*
++	 * Simple Git Desktop: a server that limits requests says when it takes the first question, which changes nothing there,
++	 * again. The caller reads the part in brackets and cuts it off. No other request gets it.
++	 */
++	if (response->status == GIT_HTTP_STATUS_TOO_MANY_REQUESTS && stream->service->initial) {
++		git_error_set(GIT_ERROR_HTTP, "unexpected http status code: %d [first question; Retry-After: %s]",
++			response->status, response->retry_after);
++		return -1;
++	}
++
+ 	if (response->status != GIT_HTTP_STATUS_OK) {
+ 		git_error_set(GIT_ERROR_HTTP, "unexpected http status code: %d", response->status);
+ 		return -1;
+--- a/libgit2/src/libgit2/transports/httpclient.c
++++ b/libgit2/src/libgit2/transports/httpclient.c
+@@ -170,6 +170,28 @@ void git_http_response_dispose(git_http_response *response)
+ 	memset(response, 0, sizeof(git_http_response));
+ }
+ 
++/*
++ * Simple Git Desktop: a server's Retry-After becomes part of an error message (see handle_response in http.c), so only a
++ * short text of printable characters is kept. Anything else counts as no header. The last one counts.
++ */
++static void keep_retry_after(git_http_response *response, git_str *value)
++{
++	size_t i;
++
++	response->retry_after[0] = '\0';
++
++	if (value->size > GIT_HTTP_RETRY_AFTER_MAX)
++		return;
++
++	for (i = 0; i < value->size; i++) {
++		if (value->ptr[i] < 0x20 || value->ptr[i] > 0x7e)
++			return;
++	}
++
++	memcpy(response->retry_after, value->ptr, value->size);
++	response->retry_after[value->size] = '\0';
++}
++
+ static int on_header_complete(git_http_parser *parser)
+ {
+ 	http_parser_context *ctx = (http_parser_context *) parser->data;
+@@ -230,6 +252,8 @@ static int on_header_complete(git_http_parser *parser)
+ 
+ 		response->location = git__strndup(value->ptr, value->size);
+ 		GIT_ERROR_CHECK_ALLOC(response->location);
++	} else if (!strcasecmp("Retry-After", name->ptr)) {
++		keep_retry_after(response, value);
+ 	}
+ 
+ 	return 0;
+--- a/libgit2/src/libgit2/transports/httpclient.h
++++ b/libgit2/src/libgit2/transports/httpclient.h
+@@ -20,6 +20,10 @@
+ #define GIT_HTTP_PERMANENT_REDIRECT                   308
+ #define GIT_HTTP_STATUS_UNAUTHORIZED                  401
+ #define GIT_HTTP_STATUS_PROXY_AUTHENTICATION_REQUIRED 407
++#define GIT_HTTP_STATUS_TOO_MANY_REQUESTS             429
++
++/* Simple Git Desktop: the longest text of a Retry-After header that is kept */
++#define GIT_HTTP_RETRY_AFTER_MAX 64
+ 
+ typedef struct git_http_client git_http_client;
+ 
+@@ -58,6 +62,7 @@ typedef struct {
+ 	char *content_type;
+ 	size_t content_length;
+ 	char *location;
++	char retry_after[GIT_HTTP_RETRY_AFTER_MAX + 1]; /**< Simple Git Desktop: printable, or empty */
+ 
+ 	/* Authentication headers */
+ 	unsigned server_auth_schemetypes; /**< Schemes requested by remote */
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -1613,6 +1613,42 @@ replay:
+ 			}
+ 		}
+ 
++		/*
++		 * Simple Git Desktop: as in http.c, a server that limits requests says when it takes the first question again (the
++		 * only GET). A proxy's answer to CONNECT can't be told apart from the server's here, so with a proxy for https
++		 * nothing is said.
++		 */
++		if (status_code == 429 && s->verb == get_verb &&
++		    !(t->proxy.url.host && !git__strcmp(t->server.url.scheme, "https"))) {
++			wchar_t header[65];
++			char retry_after[65];
++			DWORD header_length = sizeof(header), index = 0, i;
++
++			retry_after[0] = '\0';
++
++			/* the last one counts; one that is long or not printable counts as none */
++			for (;;) {
++				BOOL fits = WinHttpQueryHeaders(s->request, WINHTTP_QUERY_RETRY_AFTER,
++					WINHTTP_HEADER_NAME_BY_INDEX, header, &header_length, &index);
++
++				if (!fits) {
++					if (GetLastError() == ERROR_INSUFFICIENT_BUFFER)
++						retry_after[0] = '\0';
++					break;
++				}
++
++				for (i = 0; i < header_length / sizeof(wchar_t) && header[i] >= 0x20 && header[i] <= 0x7e; i++)
++					retry_after[i] = (char)header[i];
++
++				retry_after[i == header_length / sizeof(wchar_t) ? i : 0] = '\0';
++				header_length = sizeof(header);
++			}
++
++			git_error_set(GIT_ERROR_HTTP, "request failed with status code: %lu [first question; Retry-After: %s]",
++				status_code, retry_after);
++			return -1;
++		}
++
+ 		if (HTTP_STATUS_OK != status_code) {
+ 			git_error_set(GIT_ERROR_HTTP, "request failed with status code: %lu", status_code);
+ 			return -1;
 ```
 
 ### 56. grafts.c (the lines of `info/grafts` and `shallow` mean what they mean to Git)
@@ -9906,6 +13711,830 @@ index d31b4efd..261cbe46 100644
  	git_array_clear(parents);
  	return error;
  }
+```
+
+### 57. indexer.c, odb.c and odb_pack.c (the pack of a promisor remote gets its `.promisor` file)
+
+A partial clone lacks objects that its remote has. Git puts a file `pack-<id>.promisor` beside each pack from
+that remote, and takes what such a pack needs and lacks as promised, not as missing. libgit2 wrote no such file: `git fsck` then
+reported missing files. New: `git_odb_set_promisor`, declared in `lib.rs`. While it is set, each pack written with
+`git_odb_write_pack`, as a fetch does, gets the file, empty.
+
+It is written before the index gets its name, so whoever sees the pack sees the file too. When the pack then cannot be stored,
+the file is removed, unless it was there before. After a crash between the two it may stay alone; `git fsck`, `git fetch` and `git gc` go on
+as before then, and `git count-objects -v` names it.
+
+Tests: `cargo test -p sgd_core --test native_built_on`.
+
+```diff
+diff --git a/libgit2/include/git2/odb.h b/libgit2/include/git2/odb.h
+index 8a655a71..bc4c2fbc 100644
+--- a/libgit2/include/git2/odb.h
++++ b/libgit2/include/git2/odb.h
+@@ -501,6 +501,16 @@ GIT_EXTERN(int) git_odb_write_pack(
+ 	git_indexer_progress_cb progress_cb,
+ 	void *payload);
+ 
++/**
++ * Say whether the packs that are written from now on (`git_odb_write_pack`)
++ * come from a remote that has the objects that are missing here, as in a
++ * partial clone. Each gets the empty file `pack-<id>.promisor` beside it.
++ *
++ * @param odb object database that the packs are written to
++ * @param promisor non-zero when they do
++ */
++GIT_EXTERN(void) git_odb_set_promisor(git_odb *odb, int promisor);
++
+ /**
+  * Write a `multi-pack-index` file from all the `.pack` files in the ODB.
+  *
+diff --git a/libgit2/src/libgit2/indexer.c b/libgit2/src/libgit2/indexer.c
+index 81aba404..4880148d 100644
+--- a/libgit2/src/libgit2/indexer.c
++++ b/libgit2/src/libgit2/indexer.c
+@@ -43,7 +43,9 @@ struct git_indexer {
+ 		pack_committed :1,
+ 		have_stream :1,
+ 		have_delta :1,
+-		do_verify :1;
++		do_verify :1,
++		promisor :1; /* Simple Git Desktop: README.md, patch 57 */
++	char *promisor_made; /* the file, until the pack is in its place */
+ 	int fsync_how; /* Simple Git Desktop: README.md, patch 34 */
+ 	git_oid_t oid_type;
+ 	struct git_pack_header hdr;
+@@ -978,6 +980,41 @@ static int index_path(git_str *path, git_indexer *idx, const char *suffix)
+ 	return git_str_oom(path) ? -1 : 0;
+ }
+ 
++void git_indexer__set_promisor(git_indexer *idx, int promisor)
++{
++	idx->promisor = !!promisor;
++}
++
++/*
++ * The empty file that says that the pack is from a promisor remote. One that
++ * is there already belongs to the same pack, and stays whatever happens.
++ */
++static int write_promisor(git_indexer *idx)
++{
++	git_str path = GIT_STR_INIT;
++	int fd, error = -1;
++
++	if (git_str_sets(&path, idx->pack->pack_name) < 0 ||
++	    index_path(&path, idx, ".promisor") < 0)
++		goto done;
++
++	fd = p_open(path.ptr, O_WRONLY | O_CREAT | O_EXCL, idx->mode);
++
++	if (fd >= 0) {
++		idx->promisor_made = git_str_detach(&path);
++		error = p_close(fd);
++	} else if (errno == EEXIST) {
++		error = 0;
++	}
++
++	if (error < 0)
++		git_error_set(GIT_ERROR_OS, "failed to write the promisor file of the pack");
++
++done:
++	git_str_dispose(&path);
++	return error;
++}
++
+ /**
+  * Rewind the packfile by the trailer, as we might need to fix the
+  * packfile by injecting objects at the tail and must overwrite it.
+@@ -1388,6 +1425,10 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
+ 	if (index_path(&filename, idx, ".idx") < 0)
+ 		goto on_error;
+ 
++	/* Before the index: with it, others see the pack */
++	if (idx->promisor && write_promisor(idx) < 0)
++		goto on_error;
++
+ 	/* Commit file */
+ 	if (git_filebuf_commit_at(&index_file, filename.ptr) < 0)
+ 		goto on_error;
+@@ -1468,6 +1509,10 @@ void git_indexer_free(git_indexer *idx)
+ 
+ 	git_vector_dispose_deep(&idx->deltas);
+ 
++	if (idx->promisor_made && !idx->pack_committed)
++		p_unlink(idx->promisor_made);
++	git__free(idx->promisor_made);
++
+ 	git_packfile_free(idx->pack, !idx->pack_committed);
+ 
+ 	iter = GIT_HASHMAP_ITER_INIT;
+diff --git a/libgit2/src/libgit2/indexer.h b/libgit2/src/libgit2/indexer.h
+index 8ee6115a..a83220bf 100644
+--- a/libgit2/src/libgit2/indexer.h
++++ b/libgit2/src/libgit2/indexer.h
+@@ -12,5 +12,6 @@
+ #include "git2/indexer.h"
+ 
+ extern void git_indexer__set_fsync(git_indexer *idx, int do_fsync);
++extern void git_indexer__set_promisor(git_indexer *idx, int promisor);
+ 
+ #endif
+diff --git a/libgit2/src/libgit2/odb.c b/libgit2/src/libgit2/odb.c
+index b30431bb..29d4dc8f 100644
+--- a/libgit2/src/libgit2/odb.c
++++ b/libgit2/src/libgit2/odb.c
+@@ -1660,6 +1660,11 @@ int git_odb_write_pack(struct git_odb_writepack **out, git_odb *db, git_indexer_
+ 	return error;
+ }
+ 
++void git_odb_set_promisor(git_odb *odb, int promisor)
++{
++	odb->promisor = !!promisor;
++}
++
+ int git_odb_write_multi_pack_index(git_odb *db)
+ {
+ 	size_t i, writes = 0;
+diff --git a/libgit2/src/libgit2/odb.h b/libgit2/src/libgit2/odb.h
+index a7e95188..8e64b078 100644
+--- a/libgit2/src/libgit2/odb.h
++++ b/libgit2/src/libgit2/odb.h
+@@ -52,6 +52,7 @@ struct git_odb {
+ 	git_cache own_cache;
+ 	git_commit_graph *cgraph;
+ 	unsigned int do_fsync :1;
++	unsigned int promisor :1; /* Simple Git Desktop: README.md, patch 57 */
+ };
+ 
+ typedef enum {
+diff --git a/libgit2/src/libgit2/odb_pack.c b/libgit2/src/libgit2/odb_pack.c
+index de8a560f..983afe2b 100644
+--- a/libgit2/src/libgit2/odb_pack.c
++++ b/libgit2/src/libgit2/odb_pack.c
+@@ -10,6 +10,7 @@
+ #include <zlib.h>
+ #include "git2/repository.h"
+ #include "git2/indexer.h"
++#include "indexer.h"
+ #include "git2/sys/odb_backend.h"
+ #include "delta.h"
+ #include "futils.h"
+@@ -755,6 +756,8 @@ static int pack_backend__writepack(struct git_odb_writepack **out,
+ 	if (error < 0)
+ 		return -1;
+ 
++	git_indexer__set_promisor(writepack->indexer, odb->promisor);
++
+ 	writepack->parent.backend = _backend;
+ 	writepack->parent.append = pack_backend__writepack_append;
+ 	writepack->parent.commit = pack_backend__writepack_commit;
+```
+
+### 60. fetch.c, remote.c, indexer.c, odb.c, odb_pack.c and pack_outside.c (what a fetch brings has to be whole)
+
+`git_remote_download` never asks for a wanted object that is in the object store. What it leads to can be missing all the same,
+and the fetch then wrote a reference to a broken history. New: `git_remote_set_ask_for_all`, declared in `lib.rs`. While it is
+set, every wanted object is asked for. What the references reach is still offered to the server, so it is not sent again.
+
+Whether something is missing is found by `sgd_core/src/connectivity.rs`; the fetch sets this for one second request.
+
+The indexer unpacks every object once, to name it. New: `git_pack_outside_new` and `git_odb_set_pack_outside`, declared in
+`lib.rs`. While it is set, the indexer also notes what each commit, folder and tag names, and strikes out what the pack turns
+out to have. What is left is outside of the pack. When all of that is complete, the pack is, and nothing in it has to be
+unpacked again to find that out. An object of another kind than it is named for stays noted. How often a
+commit is named as a parent is counted: the parents of a commit in `shallow` do not come. `git_pack_outside_known` says no when
+a pack did not come to its end or when an object could not be read; the caller looks at everything then.
+
+Nothing changes while it is not set, and the pack and its index are the same with it.
+
+Tests: `cargo test -p sgd_core --lib connectivity::` and `cargo test -p sgd_core --test native_whole_history`.
+
+```diff
+diff --git a/libgit2/include/git2/remote.h b/libgit2/include/git2/remote.h
+index 908ae8e8..3b98ec7c 100644
+--- a/libgit2/include/git2/remote.h
++++ b/libgit2/include/git2/remote.h
+@@ -1045,6 +1045,15 @@ GIT_EXTERN(int) git_remote_connect_ext(
+ 	git_direction direction,
+ 	const git_remote_connect_options *opts);
+ 
++/**
++ * Ask for every wanted object at the next downloads, also for those that are
++ * here: what they lead to may be missing.
++ *
++ * @param remote the remote
++ * @param ask_for_all non-zero to ask for all
++ */
++GIT_EXTERN(void) git_remote_set_ask_for_all(git_remote *remote, int ask_for_all);
++
+ /**
+  * Download and index the packfile.
+  *
+diff --git a/libgit2/src/libgit2/fetch.c b/libgit2/src/libgit2/fetch.c
+index 17e869e4..9558473c 100644
+--- a/libgit2/src/libgit2/fetch.c
++++ b/libgit2/src/libgit2/fetch.c
+@@ -103,7 +103,8 @@ static int mark_local(git_remote *remote)
+ 		/* If we have the object, mark it so we don't ask for it.
+ 		   However if we are unshallowing or changing history
+ 		   depth, we need to ask for it even though the head
+-		   exists locally. */
++		   exists locally. The caller says so, too, when an object
++		   is here and something that it needs is not. */
+ 		/*
+ 		 * Simple Git Desktop: the first object that is missing makes
+ 		 * the object store look for new packs, as before. The others
+@@ -111,6 +112,7 @@ static int mark_local(git_remote *remote)
+ 		 * once for every reference a clone or a fetch is new to.
+ 		 */
+ 		if (remote->nego.depth == GIT_FETCH_DEPTH_FULL && !cut &&
++		    !remote->ask_for_all &&
+ 		    git_odb_exists_ext(odb, &head->oid,
+ 			refreshed ? GIT_ODB_LOOKUP_NO_REFRESH : 0)) {
+ 			head->local = 1;
+diff --git a/libgit2/src/libgit2/remote.c b/libgit2/src/libgit2/remote.c
+index 9ef5ca1e..42223dc6 100644
+--- a/libgit2/src/libgit2/remote.c
++++ b/libgit2/src/libgit2/remote.c
+@@ -2189,6 +2189,11 @@ out:
+ 	return error;
+ }
+ 
++void git_remote_set_ask_for_all(git_remote *remote, int ask_for_all)
++{
++	remote->ask_for_all = ask_for_all;
++}
++
+ int git_remote_connected(const git_remote *remote)
+ {
+ 	GIT_ASSERT_ARG(remote);
+diff --git a/libgit2/src/libgit2/remote.h b/libgit2/src/libgit2/remote.h
+index ddd369e1..4bb0a260 100644
+--- a/libgit2/src/libgit2/remote.h
++++ b/libgit2/src/libgit2/remote.h
+@@ -38,6 +38,7 @@ struct git_remote {
+ 	git_remote_autotag_option_t download_tags;
+ 	int prune_refs;
+ 	int passed_refspecs;
++	int ask_for_all; /* Simple Git Desktop: README.md, patch 60 */
+ 	git_fetch_negotiation nego;
+ };
+ 
+diff --git a/libgit2/include/git2/odb.h b/libgit2/include/git2/odb.h
+index bc4c2fbc..4880f03d 100644
+--- a/libgit2/include/git2/odb.h
++++ b/libgit2/include/git2/odb.h
+@@ -511,6 +511,54 @@ GIT_EXTERN(int) git_odb_write_pack(
+  */
+ GIT_EXTERN(void) git_odb_set_promisor(git_odb *odb, int promisor);
+ 
++/**
++ * What the objects of new packs name that is not in their pack: when all of
++ * it is complete, so are the packs.
++ */
++typedef struct git_pack_outside git_pack_outside;
++
++/** It is named as the folder of a commit, or as a folder in a folder. */
++#define GIT_PACK_OUTSIDE_TREE 1
++/** It is named as the parent of a commit. */
++#define GIT_PACK_OUTSIDE_COMMIT 2
++/** It is named as a file, or by a tag. */
++#define GIT_PACK_OUTSIDE_ANY 4
++
++typedef int GIT_CALLBACK(git_pack_outside_cb)(
++	const git_oid *id,
++	unsigned int kinds,
++	size_t parents,
++	void *payload);
++
++/**
++ * @param out where to put it; free it with `git_pack_outside_free`
++ * @param odb the object database that will get the packs
++ * @return 0 or an error code
++ */
++GIT_EXTERN(int) git_pack_outside_new(git_pack_outside **out, git_odb *odb);
++GIT_EXTERN(void) git_pack_outside_free(git_pack_outside *outside);
++
++/**
++ * Note it for the packs that are written from now on (`git_odb_write_pack`).
++ *
++ * @param odb object database that the packs are written to
++ * @param outside where to note it, NULL for no longer. It has to live as long
++ * as it is set
++ */
++GIT_EXTERN(void) git_odb_set_pack_outside(git_odb *odb, git_pack_outside *outside);
++
++/** Whether every pack came to its end and every object could be read. */
++GIT_EXTERN(int) git_pack_outside_known(const git_pack_outside *outside);
++/** The name of the n-th pack (`pack-<name>.idx`), or NULL. */
++GIT_EXTERN(const char *) git_pack_outside_pack(const git_pack_outside *outside, size_t n);
++/** How many ids there are. */
++GIT_EXTERN(size_t) git_pack_outside_count(git_pack_outside *outside);
++/**
++ * Each id, with all that it is named as, and how often as a parent. Another
++ * pack can have it.
++ */
++GIT_EXTERN(int) git_pack_outside_foreach(git_pack_outside *outside, git_pack_outside_cb callback, void *payload);
++
+ /**
+  * Write a `multi-pack-index` file from all the `.pack` files in the ODB.
+  *
+diff --git a/libgit2/src/libgit2/indexer.c b/libgit2/src/libgit2/indexer.c
+index 4880148d..27830c5a 100644
+--- a/libgit2/src/libgit2/indexer.c
++++ b/libgit2/src/libgit2/indexer.c
+@@ -23,6 +23,7 @@
+ #include "zstream.h"
+ #include "object.h"
+ #include "hashmap_oid.h"
++#include "pack_outside.h"
+ 
+ #define UINT31_MAX (0x7FFFFFFF)
+ 
+@@ -46,6 +47,7 @@ struct git_indexer {
+ 		do_verify :1,
+ 		promisor :1; /* Simple Git Desktop: README.md, patch 57 */
+ 	char *promisor_made; /* the file, until the pack is in its place */
++	git_pack_outside *outside; /* Simple Git Desktop: README.md, patch 60 */
+ 	int fsync_how; /* Simple Git Desktop: README.md, patch 34 */
+ 	git_oid_t oid_type;
+ 	struct git_pack_header hdr;
+@@ -297,8 +299,9 @@ static int hash_object_stream(git_indexer*idx, git_packfile_stream *stream)
+ 		if ((read = git_packfile_stream_read(stream, idx->objbuf, sizeof(idx->objbuf))) < 0)
+ 			break;
+ 
+-		if (idx->do_verify)
+-			git_str_put(&idx->entry_data, idx->objbuf, read);
++		if ((idx->do_verify || (idx->outside && idx->entry_type != GIT_OBJECT_BLOB)) &&
++		    git_str_put(&idx->entry_data, idx->objbuf, read) < 0)
++			return -1;
+ 
+ 		git_hash_update(&idx->hash_ctx, idx->objbuf, read);
+ 	} while (read > 0);
+@@ -470,6 +473,31 @@ out:
+ 	return error;
+ }
+ 
++void git_indexer__set_outside(git_indexer *idx, git_pack_outside *outside)
++{
++	idx->outside = outside;
++
++	if (outside)
++		git_pack_outside__begin(outside);
++}
++
++/* An object that the pack has now; `pentry` is in the list of what it has. */
++static int note_object(
++	git_indexer *idx,
++	struct git_pack_entry *pentry,
++	git_object_t type,
++	const char *data,
++	size_t len)
++{
++	pentry->type = (unsigned char)type;
++
++	if (!idx->outside)
++		return 0;
++
++	return git_pack_outside__object(idx->outside,
++		&idx->pack->idx_cache, &pentry->id, type, data, len);
++}
++
+ static int store_object(git_indexer *idx)
+ {
+ 	int i, error;
+@@ -534,6 +562,10 @@ static int store_object(git_indexer *idx)
+ 		goto on_error;
+ 	}
+ 
++	if (note_object(idx, pentry, idx->entry_type,
++			idx->entry_data.ptr, idx->entry_data.size) < 0)
++		goto on_error;
++
+ 	git_oid_cpy(&entry->oid, &oid);
+ 
+ 	if (crc_object(&entry->crc, &idx->pack->mwf, entry_start, entry_size) < 0)
+@@ -620,7 +652,10 @@ static int hash_and_save(git_indexer *idx, git_rawobj *obj, off64_t entry_start)
+ 	if (crc_object(&entry->crc, &idx->pack->mwf, entry_start, entry_size) < 0)
+ 		goto on_error;
+ 
+-	return save_entry(idx, entry, pentry, entry_start);
++	if (save_entry(idx, entry, pentry, entry_start) < 0)
++		return -1;
++
++	return note_object(idx, pentry, obj->type, obj->data, obj->len);
+ 
+ on_error:
+ 	git__free(pentry);
+@@ -1092,7 +1127,12 @@ static int inject_object(git_indexer *idx, git_oid *id)
+ 	git_oid_cpy(&entry->oid, id);
+ 	idx->off = entry_start + hdr_len + len;
+ 
+-	error = save_entry(idx, entry, pentry, entry_start);
++	if ((error = save_entry(idx, entry, pentry, entry_start)) == 0) {
++		error = note_object(idx, pentry, git_odb_object_type(obj), data, len);
++		/* (they are in the lists now) */
++		if (error < 0)
++			entry = NULL, pentry = NULL;
++	}
+ 
+ cleanup:
+ 	if (error) {
+@@ -1479,6 +1519,9 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
+ 	idx->pack_committed = 1;
+ 
+ 	git_str_dispose(&filename);
++
++	if (idx->outside)
++		return git_pack_outside__end(idx->outside, idx->name);
+ 	return 0;
+ 
+ on_error:
+diff --git a/libgit2/src/libgit2/indexer.h b/libgit2/src/libgit2/indexer.h
+index a83220bf..b67e3fb7 100644
+--- a/libgit2/src/libgit2/indexer.h
++++ b/libgit2/src/libgit2/indexer.h
+@@ -13,5 +13,6 @@
+ 
+ extern void git_indexer__set_fsync(git_indexer *idx, int do_fsync);
+ extern void git_indexer__set_promisor(git_indexer *idx, int promisor);
++extern void git_indexer__set_outside(git_indexer *idx, git_pack_outside *outside);
+ 
+ #endif
+diff --git a/libgit2/src/libgit2/odb.c b/libgit2/src/libgit2/odb.c
+index 29d4dc8f..550ad1d1 100644
+--- a/libgit2/src/libgit2/odb.c
++++ b/libgit2/src/libgit2/odb.c
+@@ -1665,6 +1665,11 @@ void git_odb_set_promisor(git_odb *odb, int promisor)
+ 	odb->promisor = !!promisor;
+ }
+ 
++void git_odb_set_pack_outside(git_odb *odb, git_pack_outside *outside)
++{
++	odb->outside = outside;
++}
++
+ int git_odb_write_multi_pack_index(git_odb *db)
+ {
+ 	size_t i, writes = 0;
+diff --git a/libgit2/src/libgit2/odb.h b/libgit2/src/libgit2/odb.h
+index 8e64b078..a00fb472 100644
+--- a/libgit2/src/libgit2/odb.h
++++ b/libgit2/src/libgit2/odb.h
+@@ -53,6 +53,7 @@ struct git_odb {
+ 	git_commit_graph *cgraph;
+ 	unsigned int do_fsync :1;
+ 	unsigned int promisor :1; /* Simple Git Desktop: README.md, patch 57 */
++	git_pack_outside *outside; /* Simple Git Desktop: README.md, patch 60 */
+ };
+ 
+ typedef enum {
+diff --git a/libgit2/src/libgit2/odb_pack.c b/libgit2/src/libgit2/odb_pack.c
+index 983afe2b..044e8682 100644
+--- a/libgit2/src/libgit2/odb_pack.c
++++ b/libgit2/src/libgit2/odb_pack.c
+@@ -757,6 +757,7 @@ static int pack_backend__writepack(struct git_odb_writepack **out,
+ 		return -1;
+ 
+ 	git_indexer__set_promisor(writepack->indexer, odb->promisor);
++	git_indexer__set_outside(writepack->indexer, odb->outside);
+ 
+ 	writepack->parent.backend = _backend;
+ 	writepack->parent.append = pack_backend__writepack_append;
+diff --git a/libgit2/src/libgit2/pack.h b/libgit2/src/libgit2/pack.h
+index e802d607..fa24ab10 100644
+--- a/libgit2/src/libgit2/pack.h
++++ b/libgit2/src/libgit2/pack.h
+@@ -89,6 +89,7 @@ typedef git_array_t(struct pack_chain_elem) git_dependency_chain;
+ struct git_pack_entry {
+ 	off64_t offset;
+ 	git_oid id;
++	unsigned char type; /* only in the indexer (README.md, patch 60) */
+ 	struct git_pack_file *p;
+ };
+ 
+diff --git a/libgit2/src/libgit2/pack_outside.c b/libgit2/src/libgit2/pack_outside.c
+new file mode 100644
+index 00000000..68c3f0c5
+--- /dev/null
++++ b/libgit2/src/libgit2/pack_outside.c
+@@ -0,0 +1,277 @@
++/*
++ * Simple Git Desktop: README.md, patch 60.
++ *
++ * The indexer has each object unpacked once, to name it. What a commit, a
++ * folder or a tag names is noted here, and struck out when the pack turns out
++ * to have it. What is left at the end is outside of the pack: when that is
++ * complete, so is all that the pack brought, and nobody has to unpack it again.
++ */
++
++#include "pack_outside.h"
++
++#include "hashmap_oid.h"
++#include "odb.h"
++#include "oid.h"
++#include "vector.h"
++
++struct noted {
++	git_oid id;
++	unsigned char kinds; /* GIT_PACK_OUTSIDE_... */
++	uint32_t parents; /* how often it is named as one */
++	struct noted *next_free;
++};
++
++GIT_HASHMAP_OID_SETUP(outside_map, struct noted *);
++
++#define BLOCK 1024
++
++struct git_pack_outside {
++	git_oid_t oid_type;
++	outside_map noted;
++	git_vector blocks;
++	size_t used; /* in the last block */
++	struct noted *free;
++	git_vector packs; /* their names */
++	unsigned int open :1, /* a pack that did not come to its end */
++		unsure :1; /* an object that could not be read here */
++};
++
++int git_pack_outside_new(git_pack_outside **out, git_odb *odb)
++{
++	git_pack_outside *outside;
++
++	GIT_ASSERT_ARG(out);
++	GIT_ASSERT_ARG(odb);
++
++	outside = git__calloc(1, sizeof(*outside));
++	GIT_ERROR_CHECK_ALLOC(outside);
++
++	outside->oid_type = odb->options.oid_type;
++	*out = outside;
++	return 0;
++}
++
++void git_pack_outside_free(git_pack_outside *outside)
++{
++	if (!outside)
++		return;
++
++	outside_map_dispose(&outside->noted);
++	git_vector_dispose_deep(&outside->blocks);
++	git_vector_dispose_deep(&outside->packs);
++	git__free(outside);
++}
++
++static int note(git_pack_outside *outside, const git_oid *id, unsigned char kind)
++{
++	struct noted *entry, *block;
++
++	if (outside_map_get(&entry, &outside->noted, id) == 0) {
++		entry->kinds |= kind;
++		entry->parents += kind == GIT_PACK_OUTSIDE_COMMIT;
++		return 0;
++	}
++
++	if (outside->free) {
++		entry = outside->free;
++		outside->free = entry->next_free;
++	} else {
++		if (!outside->blocks.length || outside->used == BLOCK) {
++			block = git__calloc(BLOCK, sizeof(*block));
++			GIT_ERROR_CHECK_ALLOC(block);
++
++			if (git_vector_insert(&outside->blocks, block) < 0) {
++				git__free(block);
++				return -1;
++			}
++			outside->used = 0;
++		}
++
++		block = git_vector_last(&outside->blocks);
++		entry = &block[outside->used++];
++	}
++
++	git_oid_cpy(&entry->id, id);
++	entry->kinds = kind;
++	entry->parents = kind == GIT_PACK_OUTSIDE_COMMIT;
++	return outside_map_put(&outside->noted, &entry->id, entry);
++}
++
++static bool fits(unsigned char kinds, git_object_t type)
++{
++	return (!(kinds & GIT_PACK_OUTSIDE_COMMIT) || type == GIT_OBJECT_COMMIT) &&
++		(!(kinds & GIT_PACK_OUTSIDE_TREE) || type == GIT_OBJECT_TREE);
++}
++
++static int named(
++	git_pack_outside *outside,
++	git_pack_oidmap *here,
++	const git_oid *id,
++	unsigned char kind)
++{
++	struct git_pack_entry *entry;
++
++	/* (one of another kind than it is named for stays noted) */
++	if (git_pack_oidmap_get(&entry, here, id) == 0 && fits(kind, entry->type))
++		return 0;
++
++	return note(outside, id, kind);
++}
++
++/* `<word><hex id>\n` at the start of the text; the text goes on behind it */
++static bool line(git_oid *id, const char **data, size_t *len, const char *word, git_oid_t oid_type)
++{
++	size_t start = strlen(word), hex = git_oid_hexsize(oid_type);
++
++	if (*len <= start + hex || memcmp(*data, word, start) != 0 ||
++	    (*data)[start + hex] != '\n' ||
++	    git_oid_from_prefix(id, *data + start, hex, oid_type) < 0)
++		return false;
++
++	*data += start + hex + 1;
++	*len -= start + hex + 1;
++	return true;
++}
++
++static int names_of_tree(
++	git_pack_outside *outside,
++	git_pack_oidmap *here,
++	const char *data,
++	size_t len)
++{
++	size_t raw = git_oid_size(outside->oid_type);
++	const char *zero;
++	git_oid id;
++	unsigned char kind;
++	bool folder, submodule;
++
++	while (len) {
++		folder = (len > 6 && !memcmp(data, "40000 ", 6)) ||
++			(len > 7 && !memcmp(data, "040000 ", 7));
++		submodule = len > 7 && !memcmp(data, "160000 ", 7);
++
++		if ((zero = memchr(data, '\0', len)) == NULL ||
++		    len - (size_t)(zero + 1 - data) < raw) {
++			outside->unsure = 1;
++			return 0;
++		}
++
++		len -= (size_t)(zero + 1 - data) + raw;
++		data = zero + 1 + raw;
++
++		if (submodule)
++			continue;
++
++		if (git_oid_from_raw(&id, (const unsigned char *)zero + 1, outside->oid_type) < 0)
++			return -1;
++
++		kind = folder ? GIT_PACK_OUTSIDE_TREE : GIT_PACK_OUTSIDE_ANY;
++		if (named(outside, here, &id, kind) < 0)
++			return -1;
++	}
++
++	return 0;
++}
++
++int git_pack_outside__object(
++	git_pack_outside *outside,
++	git_pack_oidmap *here,
++	const git_oid *id,
++	git_object_t type,
++	const char *data,
++	size_t len)
++{
++	struct noted *entry;
++	git_oid name;
++
++	if (outside_map_get(&entry, &outside->noted, id) == 0 &&
++	    fits(entry->kinds, type)) {
++		outside_map_remove(&outside->noted, id);
++		entry->next_free = outside->free;
++		outside->free = entry;
++	}
++
++	switch (type) {
++	case GIT_OBJECT_COMMIT:
++		if (!line(&name, &data, &len, "tree ", outside->oid_type)) {
++			outside->unsure = 1;
++			return 0;
++		}
++
++		if (named(outside, here, &name, GIT_PACK_OUTSIDE_TREE) < 0)
++			return -1;
++
++		while (line(&name, &data, &len, "parent ", outside->oid_type)) {
++			if (named(outside, here, &name, GIT_PACK_OUTSIDE_COMMIT) < 0)
++				return -1;
++		}
++		return 0;
++
++	case GIT_OBJECT_TREE:
++		return names_of_tree(outside, here, data, len);
++
++	case GIT_OBJECT_TAG:
++		if (!line(&name, &data, &len, "object ", outside->oid_type)) {
++			outside->unsure = 1;
++			return 0;
++		}
++		return named(outside, here, &name, GIT_PACK_OUTSIDE_ANY);
++
++	default:
++		return 0;
++	}
++}
++
++void git_pack_outside__begin(git_pack_outside *outside)
++{
++	/* (one that is open already never came to its end) */
++	if (outside->open)
++		outside->unsure = 1;
++	outside->open = 1;
++}
++
++int git_pack_outside__end(git_pack_outside *outside, const char *name)
++{
++	char *copy = git__strdup(name);
++	GIT_ERROR_CHECK_ALLOC(copy);
++
++	if (git_vector_insert(&outside->packs, copy) < 0) {
++		git__free(copy);
++		return -1;
++	}
++
++	outside->open = 0;
++	return 0;
++}
++
++int git_pack_outside_known(const git_pack_outside *outside)
++{
++	return !outside->open && !outside->unsure;
++}
++
++const char *git_pack_outside_pack(const git_pack_outside *outside, size_t n)
++{
++	return git_vector_get(&outside->packs, n);
++}
++
++size_t git_pack_outside_count(git_pack_outside *outside)
++{
++	return outside_map_size(&outside->noted);
++}
++
++int git_pack_outside_foreach(
++	git_pack_outside *outside,
++	git_pack_outside_cb callback,
++	void *payload)
++{
++	git_hashmap_iter_t iter = GIT_HASHMAP_ITER_INIT;
++	struct noted *entry;
++	int error;
++
++	while (outside_map_iterate(&iter, NULL, &entry, &outside->noted) == 0) {
++		if ((error = callback(&entry->id, entry->kinds, entry->parents, payload)) != 0)
++			return error;
++	}
++
++	return 0;
++}
+diff --git a/libgit2/src/libgit2/pack_outside.h b/libgit2/src/libgit2/pack_outside.h
+new file mode 100644
+index 00000000..ff985e79
+--- /dev/null
++++ b/libgit2/src/libgit2/pack_outside.h
+@@ -0,0 +1,34 @@
++/*
++ * Simple Git Desktop: README.md, patch 60.
++ *
++ * What the objects of a new pack name and the pack does not hold.
++ */
++#ifndef INCLUDE_pack_outside_h__
++#define INCLUDE_pack_outside_h__
++
++#include "common.h"
++
++#include "git2/odb.h"
++#include "git2/oid.h"
++#include "pack.h"
++
++/* A pack begins. Until `end` nothing is known of it. */
++void git_pack_outside__begin(git_pack_outside *outside);
++
++/* The pack is in its place, under this name. */
++int git_pack_outside__end(git_pack_outside *outside, const char *name);
++
++/*
++ * An object of the pack: first that it is there, then what it names. `here`
++ * has the objects of this pack that were met so far, this one included. The
++ * content of a blob is not needed (NULL).
++ */
++int git_pack_outside__object(
++	git_pack_outside *outside,
++	git_pack_oidmap *here,
++	const git_oid *id,
++	git_object_t type,
++	const char *data,
++	size_t len);
++
++#endif
 ```
 
 ### 59. index.c, tree.c and lib.rs (what an index remembers of its trees is read, replaced and dropped)

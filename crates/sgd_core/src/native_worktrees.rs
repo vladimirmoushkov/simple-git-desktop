@@ -13,8 +13,8 @@
 //! - **move** renames the folder and rewrites `gitdir`; a destination that is an existing folder receives the worktree
 //!   inside it.
 //!
-//! Before anything is created this refuses, by name, what it does not reproduce: a filter, `working-tree-encoding` or
-//! LFS path in the tree to check out, `core.sparseCheckout`, `extensions.worktreeConfig`,
+//! Before anything is created this refuses, by name, what it does not reproduce: a filter other than Git LFS or a
+//! `working-tree-encoding` in the tree to check out, `core.sparseCheckout`, `extensions.worktreeConfig`,
 //! `worktree.useRelativePaths`, an active `reference-transaction` or `post-index-change` hook, a tag of the branch's
 //! name. A failure at any step removes
 //! exactly what this call created (Git leaves the new branch behind when the folder is refused; this does not).
@@ -23,6 +23,7 @@
 
 use crate::Git;
 use crate::cancel::Cancel;
+use crate::lfs::store::Reading;
 use crate::model::{RepositoryLocation, Worktree};
 use crate::native_write::checkout_guards::{self, Change};
 use crate::native_write::config_text::{Written, read_text, with_left};
@@ -31,6 +32,8 @@ use crate::native_write::hooks::{HookFailed, HookSet, Strength};
 use crate::native_write::identity::{self, Ident};
 use crate::native_write::index_txn::IndexTxn;
 use crate::native_write::new_branch::{self, Follows};
+use crate::native_write::sharing;
+use crate::native_write::{worktree_guard, worktree_writer};
 use crate::object_id::{Format, zero_beside};
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
@@ -38,6 +41,7 @@ use git2::{ErrorCode, Oid, Repository};
 use std::path::{Path, PathBuf};
 
 const ADD: &str = "create a worktree";
+const DURING: &str = "the worktree was being created";
 const LOCK: &str = "lock a worktree";
 const MOVE: &str = "move a worktree";
 
@@ -113,6 +117,7 @@ pub(crate) fn context(git: &Git, location: &RepositoryLocation, operation: &str)
     if let Some(decline) = crate::native::unreadable_include(&config) {
         return Err(unsupported_error(operation, decline.reason().to_string()));
     }
+    sharing::read(&repo, &config, operation)?;
     let ignorecase = config.get_bool("core.ignorecase").unwrap_or(false);
     Ok(Context { common: repo.commondir().to_path_buf(), repo, ignorecase })
 }
@@ -302,7 +307,15 @@ pub(crate) fn relocate(
         .map_err(|e| git_error(format!("fatal: failed to move '{arg}' to '{target}': {}", clean_os(&e)), 128))?;
     let gitdir = found.admin.join("gitdir");
     let gitdir_text = format!("{moved_to}/.git\n");
-    let written = crate::native_write::lock_file::write_whole(&gitdir, gitdir_text.as_bytes(), None);
+    let before = std::fs::metadata(&gitdir).map(|file| file.permissions());
+    let written =
+        sharing::as_umask(|| crate::native_write::lock_file::write_whole(&gitdir, gitdir_text.as_bytes(), None));
+    // (Git writes into the file that is there, so it keeps its mode)
+    if let (Ok(()), Ok(before)) = (&written, before)
+        && std::fs::metadata(&gitdir).is_ok_and(|now| now.permissions() != before)
+    {
+        let _ = std::fs::set_permissions(&gitdir, before);
+    }
     if let Err(error) = written {
         // (the file is as it was)
         let _ = std::fs::rename(&target, &source);
@@ -470,7 +483,7 @@ impl Journal {
     }
 }
 
-fn refuse_unreproduced(git: &Git, ctx: &Context, mut hooks: HookSet) -> Result<HookSet> {
+fn refuse_unreproduced(ctx: &Context, mut hooks: HookSet) -> Result<HookSet> {
     let config = ctx.repo.config()?;
     guards::refuse_valueless(
         &config,
@@ -490,7 +503,6 @@ fn refuse_unreproduced(git: &Git, ctx: &Context, mut hooks: HookSet) -> Result<H
         }
     }
     refuse_unreproduced_hooks(&mut hooks)?;
-    let _ = git;
     Ok(hooks)
 }
 
@@ -576,7 +588,7 @@ pub(crate) fn add(
     let ctx = context(git, location, ADD)?;
     written_path(path, ADD)?;
     written_path(&ctx.common, ADD)?;
-    let mut hooks = refuse_unreproduced(git, &ctx, HookSet::locate(git, &ctx.repo, ADD)?)?;
+    let mut hooks = refuse_unreproduced(&ctx, HookSet::locate(git, &ctx.repo, ADD)?)?;
     let path_text = path.to_string_lossy().into_owned();
     let full_branch = format!("refs/heads/{branch}");
 
@@ -685,6 +697,7 @@ pub(crate) fn add(
                 branch,
                 full_branch: &full_branch,
                 target,
+                changes: &changes,
                 new_start: new_start.as_ref(),
                 follows: follows.as_ref(),
                 who: &who,
@@ -727,37 +740,16 @@ pub(crate) fn add(
         &Cancel::new(),
     );
     match run {
-        Ok(Some(run)) if run.code != 0 => {
-            Err(anyhow::Error::new(HookFailed { hook: "post-checkout".into(), code: run.code, output: run.output }))
-        }
+        Ok(Some(run)) if run.code != 0 => Err(anyhow::Error::new(HookFailed::from(run))),
         Ok(_) => Ok(()),
         Err(error) => Err(error),
     }
 }
 
 fn refuse_conversions(repo: &Repository, git: &Git, changes: &[Change]) -> Result<()> {
-    for change in changes.iter().filter(|c| c.path.ends_with(".gitattributes")) {
-        for (id, _) in [change.old, change.new].into_iter().flatten() {
-            let named = repo
-                .find_blob(id)
-                .map(|blob| {
-                    let text = String::from_utf8_lossy(blob.content());
-                    text.contains("filter") || text.contains("working-tree-encoding")
-                })
-                .unwrap_or(false);
-            if named {
-                return Err(unsupported_error(
-                    ADD,
-                    format!(
-                        "{} names a filter or working-tree-encoding attribute (Git LFS, a clean/smudge filter or a text encoding), which is not applied yet; nothing was changed",
-                        change.path
-                    ),
-                ));
-            }
-        }
-    }
+    guards::refuse_attribute_files_naming_filters(repo, ADD, changes)?;
     let index = crate::native_write::format_of(repo)?.new_index().map_err(|e| crate::native_write::fatal(&e))?;
-    crate::native_write::guards::refuse_filtered_switch(git, repo, &index, ADD, changes)
+    guards::refuse_filtered_switch(git, repo, &index, ADD, changes)
 }
 
 struct BuildRequest<'a> {
@@ -767,10 +759,20 @@ struct BuildRequest<'a> {
     branch: &'a str,
     full_branch: &'a str,
     target: Oid,
+    changes: &'a [Change],
     new_start: Option<&'a Start>,
     follows: Option<&'a Follows>,
     who: &'a Ident,
     cancel: &'a Cancel,
+}
+
+/// The new folder holds something that this call did not put there: the undo then takes only what is its own.
+fn keep_what_others_made(path: &Path, journal: &mut Journal) {
+    let others = std::fs::read_dir(path).is_ok_and(|mut found| found.any(|e| e.is_ok_and(|e| e.file_name() != ".git")));
+    if others {
+        (journal.made, journal.emptied) = (None, None);
+        let _ = std::fs::remove_file(path.join(".git"));
+    }
 }
 
 fn missing_parents(path: &Path) -> Vec<PathBuf> {
@@ -799,7 +801,6 @@ fn write(path: &Path, text: &str) -> Result<()> {
 
 /// Everything that changes the disk; returns the admin folder and the working folder.
 fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest<'_>) -> Result<(PathBuf, PathBuf)> {
-    let _ = git;
     let BuildRequest { path, existing, branch, full_branch, target, who, cancel, .. } = *request;
     // the branch, then its settings
     if let Some(start) = request.new_start {
@@ -827,7 +828,7 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
     // the admin folder
     let worktrees = ctx.common.join("worktrees");
     if !worktrees.exists() {
-        std::fs::create_dir(&worktrees).map_err(|e| io_fatal(&e))?;
+        sharing::create_folders(&worktrees).map_err(|e| io_fatal(&e))?;
     }
     let base = sanitized_name(&base_name(request.path_text));
     if base.is_empty() {
@@ -848,7 +849,7 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
     };
     journal.admin = Some(admin.clone());
     // Git makes the (empty) `refs` folder of a linked worktree
-    std::fs::create_dir(admin.join("refs")).map_err(|e| io_fatal(&e))?;
+    sharing::create_folders(&admin.join("refs")).map_err(|e| io_fatal(&e))?;
     // Git's mark of a worktree that is still being made: a `git worktree prune` leaves it alone until the file goes
     write(&admin.join("locked"), "initializing\n")?;
     // the working folder
@@ -861,24 +862,45 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
     } else {
         std::fs::create_dir(path).map_err(|e| io_fatal(&e))?;
         journal.made = Some(path.to_path_buf());
+        sharing::folder_as_in(path, &ctx.common).map_err(|e| io_fatal(&e))?;
     }
     let work_text = written_path(path, ADD)?;
     let admin_text = written_path(&admin, ADD)?;
     write(&path.join(".git"), &format!("gitdir: {admin_text}\n"))?;
-    write(&admin.join("gitdir"), &format!("{work_text}/.git\n"))?;
-    write(&admin.join("commondir"), "../..\n")?;
+    // (these two keep the mode of the umask in a shared repository, as with Git)
+    crate::written::write(admin.join("gitdir"), format!("{work_text}/.git\n")).map_err(|e| io_fatal(&e))?;
+    crate::written::write(admin.join("commondir"), "../..\n").map_err(|e| io_fatal(&e))?;
     write(&admin.join("HEAD"), &format!("ref: {full_branch}\n"))?;
     step("add:checkout")?;
     cancel.check()?;
     // the files and the index, under an `index.lock` of ours: nobody else's index write is overwritten, and a failure or
     // a kill leaves no half-written index (the lock file is all that is left, as with Git)
     let mut txn = IndexTxn::begin(path, ADD)?;
-    {
-        let commit = txn.repo.find_commit(target).map_err(|e| crate::native_write::fatal(&e))?;
-        let mut options = git2::build::CheckoutBuilder::new();
-        options.force();
-        txn.repo.checkout_tree(commit.as_object(), Some(&mut options)).map_err(|e| crate::native_write::fatal(&e))?;
+    let reading = Reading::new(cancel);
+    let proof =
+        worktree_guard::prove_first_checkout(git, &txn.repo, &txn.index, request.changes, ADD, DURING, Some(&reading));
+    let proof = match proof {
+        Ok(proof) => proof,
+        Err(error) => {
+            keep_what_others_made(path, journal);
+            return Err(error);
+        }
+    };
+    // (refused before anything was made; the settings may have changed since)
+    if let Some(path) = proof.stored.first().map(|(path, ..)| path).or(proof.undecided.first()) {
+        return Err(unsupported_error(ADD, format!("how {path} is converted could not be told; nothing was changed")));
     }
+    let applied = worktree_writer::apply(proof.token, &mut txn.index)
+        // (also when files were written by then: the journal takes them back with everything else)
+        .map_err(|stopped| stopped.unchanged(git_error(format!("fatal: {}", stopped.cause), 128)))?;
+    if let Some(first) = applied.failed.first() {
+        let more = applied.failed.len() - 1;
+        let more = if more == 0 { String::new() } else { format!(" (and {more} more)") };
+        return Err(git_error(format!("fatal: {first}{more}"), 128));
+    }
+    // (of names that differ only in capitals such a disk holds one: the others read as changed, as with Git)
+    txn.add_trusted(&applied.entries).map_err(|e| crate::native_write::fatal(&e))?;
+    txn.mark_fresh(applied.written);
     txn.write_tree().map_err(|e| crate::native_write::fatal(&e))?;
     txn.index.write().map_err(|e| crate::native_write::fatal(&e))?;
     // libgit2 lists the cache-tree's subfolders in tree order, Git by name length first: the locked copy is reordered
@@ -892,7 +914,7 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
     // ORIG_HEAD and HEAD's reflog, as `reset --hard` leaves them
     write(&admin.join("ORIG_HEAD"), &format!("{target}\n"))?;
     let logs = admin.join("logs");
-    std::fs::create_dir_all(&logs).map_err(|e| io_fatal(&e))?;
+    sharing::create_folders(&logs).map_err(|e| io_fatal(&e))?;
     let first = reflog_line(zero_beside(target), target, who, None);
     let second = reflog_line(target, target, who, Some("reset: moving to HEAD"));
     write(&logs.join("HEAD"), &format!("{first}{second}"))?;

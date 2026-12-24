@@ -275,7 +275,8 @@ extern int git_iterator_current_tree_entry(
 extern int git_iterator_current_parent_tree(
 	const git_tree **tree_out, git_iterator *iter, size_t depth);
 
-extern bool git_iterator_current_is_ignored(git_iterator *iter);
+/* 1, 0, or an error when the rules cannot be asked */
+extern int git_iterator_current_is_ignored(git_iterator *iter);
 
 extern bool git_iterator_current_tree_is_ignored(git_iterator *iter);
 

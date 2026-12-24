@@ -326,6 +326,9 @@ fn writes() -> Vec<Row> {
         row("take_conflict_side", |git, on| {
             git.take_conflict_side(&on.stopped, "shared.txt", ConflictSide::Ours, &Cancel::new())
         }),
+        row("take_conflict_side_noticing", |git, on| {
+            done(git.take_conflict_side_noticing(&on.stopped, "shared.txt", ConflictSide::Ours, &Cancel::new()))
+        }),
         row("commit", |git, on| git.commit(&on.repo, "a commit", None, None, &Cancel::new())),
         row("commit_as_seen", |git, on| {
             git.commit_as_seen(&on.repo, "a commit", None, &gits().status(&on.repo)?, None, &Cancel::new())
@@ -490,6 +493,7 @@ const PROVEN_WITH_SHA256: &[&str] = &[
     "apply_stash",
     "drop_stash",
     "take_conflict_side",
+    "take_conflict_side_noticing",
     "abort_merge",
     "abort_merge_as_seen",
     "merge_branch",

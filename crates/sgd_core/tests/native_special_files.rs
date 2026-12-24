@@ -155,7 +155,9 @@ fn pipe(path: &Path) {
 fn socket(path: &Path) {
     let _ = std::fs::remove_file(path);
     // (the name of a socket has to be short: it is made elsewhere and moved)
-    let made = std::env::temp_dir().join(format!("s{}", std::process::id()));
+    static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let number = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let made = std::env::temp_dir().join(format!("s{}-{number}", std::process::id()));
     drop(std::os::unix::net::UnixListener::bind(&made).unwrap());
     std::fs::rename(&made, path).unwrap();
 }

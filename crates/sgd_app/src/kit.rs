@@ -372,6 +372,7 @@ pub struct MiddleText {
     weight: gpui::FontWeight,
     trim: Trim,
     family: &'static str,
+    instead: Option<SharedString>,
 }
 
 pub fn middle_text(text: impl Into<SharedString>, color: Hsla) -> MiddleText {
@@ -382,6 +383,7 @@ pub fn middle_text(text: impl Into<SharedString>, color: Hsla) -> MiddleText {
         weight: gpui::FontWeight::NORMAL,
         trim: Trim::Middle,
         family: UI_FONT,
+        instead: None,
     }
 }
 
@@ -405,6 +407,11 @@ impl MiddleText {
     /// Cut in the middle, keeping the last folder.
     pub fn path(mut self) -> Self {
         self.trim = Trim::Path;
+        self
+    }
+    /// Where the whole text has no room, `short` is shown, not the text cut in its middle.
+    pub fn instead(mut self, short: SharedString) -> Self {
+        self.instead = Some(short);
         self
     }
     pub fn family(mut self, family: &'static str) -> Self {
@@ -485,7 +492,12 @@ impl Element for MiddleText {
         cx: &mut App,
     ) {
         let font = self.font();
-        let line = middle_trim(window, &self.text, bounds.size.width, px(self.font_size), &font, self.color, self.trim);
+        let size = px(self.font_size);
+        let text = match &self.instead {
+            Some(short) if shape(window, &self.text, size, &font, self.color).width > bounds.size.width => short,
+            _ => &self.text,
+        };
+        let line = middle_trim(window, text, bounds.size.width, size, &font, self.color, self.trim);
         let line_height = px((self.font_size * 1.3).round());
         let _ = line.paint(bounds.origin, line_height, gpui::TextAlign::Left, None, window, cx);
     }

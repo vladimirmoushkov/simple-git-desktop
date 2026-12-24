@@ -19,6 +19,7 @@
 
 use super::abort::{GoBack, go_back, with_advice};
 use super::commit::{Cleanup, CommitRequest, cleaned, complete_line, git_path};
+use super::config_text::with_notices;
 use super::guards;
 use super::head::LogEntry;
 use super::hooks::{HookSet, Strength};
@@ -682,6 +683,7 @@ fn write_sequencer(
     current: Oid,
 ) -> Result<()> {
     let folder = repo.path().join("sequencer");
+    // (in a shared repository the folder and `abort-safety` are their owner's all the same, as with Git)
     std::fs::create_dir_all(&folder)
         .map_err(|e| git_error(format!("fatal: could not create the sequencer folder: {e}"), 128))?;
     let mut lines = String::new();
@@ -690,8 +692,9 @@ fn write_sequencer(
         lines.push_str(&format!("pick {} {}\n", short_id(repo, *id), summary_of(&commit)));
     }
     let write = |name: &str, text: &str| {
+        let whole = || super::lock_file::write_whole(&folder.join(name), text.as_bytes(), None);
         super::failpoint(&format!("pick:sequencer-{name}"))
-            .and_then(|()| super::lock_file::write_whole(&folder.join(name), text.as_bytes(), None))
+            .and_then(|()| if name == "abort-safety" { super::sharing::as_umask(whole) } else { whole() })
             .map_err(|e| git_error(format!("fatal: could not write sequencer/{name}: {e}"), 128))
     };
     // The options first: a list without them would be gone on with as one that commits.
@@ -1175,7 +1178,10 @@ fn step(
     let outcome = if remaining.is_empty() {
         Outcome::Done
     } else {
-        run.run_picks(start, &remaining, true, stopped_on_pick || unnamed || !run.created.is_empty(), dropped)?
+        let committed = stopped_on_pick || unnamed || !run.created.is_empty();
+        let picked = run.run_picks(start, &remaining, true, committed, dropped);
+        // (what a skip kept is said only here)
+        picked.map_err(|error| with_notices(error, &run.notices))?
     };
     if matches!(outcome, Outcome::Done) {
         let _ = std::fs::remove_dir_all(git_dir.join("sequencer"));
@@ -1308,12 +1314,12 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
     };
     super::state_files_free(repo.path(), "abort or skip the cherry-pick", &["ORIG_HEAD"])?;
     let went = go_back(&how, repo, &|| Ok(()))?;
-    run.notices.extend(went.notices);
+    run.notices.extend(went.notices.iter().cloned());
     if went.rewritten {
         let _ = run.hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, run.cancel);
     }
     let message = format!("reset: moving to {label}");
-    let unfinished = |error: anyhow::Error| match super::lock_held(&error) {
+    let stopped = |error: anyhow::Error| match super::lock_held(&error) {
         Some(held) => super::partial_error(
             "abort or skip the cherry-pick",
             format!(
@@ -1332,6 +1338,7 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
             ),
         ),
     };
+    let unfinished = |error| with_notices(stopped(error), &went.notices);
     // ORIG_HEAD is where HEAD was, whether or not the branch moves
     set_pseudo(repo.path(), Pseudo::OrigHead, run.head).map_err(unfinished)?;
     if target != run.head {

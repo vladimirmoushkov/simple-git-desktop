@@ -55,8 +55,14 @@ fn first_checkout(d: &Path) -> Result<worktree_writer::Applied, worktree_writer:
     let mut index = repo.index().unwrap();
     assert_eq!(index.len(), 0, "the index starts empty");
     let opened = git.open(d).unwrap();
-    let request =
-        MoveRequest { git: &git, location: &opened, operation: "check out", wording: Wording::SWITCH, changes: &moves };
+    let request = MoveRequest {
+        git: &git,
+        location: &opened,
+        operation: "check out",
+        wording: Wording::SWITCH,
+        changes: &moves,
+        reading: sgd_core::native_write::worktree_guard::Reading::new(&sgd_core::Cancel::new()),
+    };
     let token = prove_move(&request, &repo, &index).expect("the proof passes");
     worktree_writer::apply(token, &mut index)
 }

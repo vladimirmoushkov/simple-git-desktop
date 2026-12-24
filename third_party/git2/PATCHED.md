@@ -46,6 +46,13 @@ Windows thread pool for WinHTTP). A panic there aborts the process. The changes:
 - `src/config.rs`: `ConfigEntry::origin_path_bytes` (new) gives the file an entry was read from
   (`git_config_entry.origin_path`), so that a refusal can name it. No C source changes for this.
 
+- `src/odb.rs`: `Odb::set_promisor` (new) says whether the packs that are written come from the promisor remote of a partial
+  clone; it calls `git_odb_set_promisor`, which the patched libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 57).
+
+- `src/remote.rs`: `Remote::ask_for_all` (new) makes the next downloads ask for every wanted object, also for those that are
+  here; it calls `git_remote_set_ask_for_all`, which the patched libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 60).
+- `src/odb.rs`, `src/lib.rs`: `Odb::follow_packs` and `PackOutside` (new) note what new packs name and do not have; they call
+  `git_pack_outside_new` and its companions, which the patched libgit2-sys adds (the same section 60).
 - `src/index.rs` and `src/repo.rs`: `Index::tree_cache` and `Index::set_tree_cache` (new) read and replace what an index
   remembers of its trees, and `Repository::is_tree_entry_name` (new) says whether a tree may have an entry of a name; they call the functions that the patched libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 59).
 
@@ -61,3 +68,6 @@ diff -ru ~/.cargo/registry/src/<index>/git2-0.22.0 third_party/git2
 Not changed: the other `unwrap`s of `from_utf8` in git2 (reference, tag and worktree names) read the person's own
 repository, not a server's text. (`bytes2path` was in this list; a clone's checkout reads the file names of the server's
 tree, so it is not any more.)
+
+`src/error.rs`: `Error::is_match_limit`, for the error class the vendored libgit2 gives when a pattern match is given up
+at its bound (every pattern match is bounded, as for includeIf).

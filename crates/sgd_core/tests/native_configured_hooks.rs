@@ -1,6 +1,6 @@
 //! Hooks that the configuration names (`hook.<name>.event`, `hook.<name>.command`) against Git as the oracle. Git 2.56.1
-//! runs them beside the hook files; the engine does not yet, so it refuses, by the hook's name and with nothing changed,
-//! exactly where Git runs one or stops on the setting. Where Git runs none, nothing is refused.
+//! runs them beside the hook files, and so does the engine: which settings count, and which events an operation runs. A
+//! setting that stops Git is refused by its name with nothing changed. How they run is in `native_configured_hooks_run.rs`.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -78,20 +78,29 @@ fn append(dir: &Path, text: &str) {
     std::fs::write(config(dir), format!("{old}{text}")).unwrap();
 }
 
-/// What `action` says of the settings `text`: `Ok` when it did what was asked, else the refusal, after a look whether
-/// anything has changed.
-fn with_settings(dir: &Path, text: &str, action: impl FnOnce() -> anyhow::Result<()>) -> Result<(), String> {
-    let old = std::fs::read_to_string(config(dir)).unwrap();
+#[derive(Debug)]
+enum Ours {
+    Done,
+    /// By name, with nothing changed.
+    Refused(String),
+    Failed(String),
+}
+
+/// How `action` ends with the settings `text`.
+fn with_settings(dir: &Path, text: &str, action: impl FnOnce() -> anyhow::Result<()>) -> Ours {
     let before = snapshot(dir);
+    let old = std::fs::read_to_string(config(dir)).unwrap();
     append(dir, text);
     let result = action();
-    let Err(error) = result else { return Ok(()) };
-    let refused = sgd_core::unsupported(&error).is_some() || sgd_core::network_refused(&error).is_some();
-    assert!(refused, "not a refusal by name: {error:#}\n{text}");
+    let Err(error) = result else { return Ours::Done };
+    let said = format!("{error:#}");
+    if sgd_core::unsupported(&error).is_none() && sgd_core::network_refused(&error).is_none() {
+        return Ours::Failed(said);
+    }
     assert_eq!(std::fs::read_to_string(config(dir)).unwrap(), format!("{old}{text}"));
     std::fs::write(config(dir), old).unwrap();
-    assert_eq!(snapshot(dir), before, "refused, and changed: {error:#}\n{text}");
-    Err(format!("{error:#}"))
+    assert_eq!(snapshot(dir), before, "refused, and changed: {said}\n{text}");
+    Ours::Refused(said)
 }
 
 /// Each case: its settings, and the setting a refusal names. `@` is a command that leaves a note.
@@ -163,22 +172,33 @@ fn a_hook_counts_when_git_runs_it_or_stops_on_it() {
         let (g, n) = (sb.path(&format!("g{number}")), sb.path(&format!("n{number}")));
         copy(&first.git, &g);
         copy(&first.native, &n);
-        let note = sb.path(&format!("note{number}"));
-        let text = text.replace('@', &format!("echo ran >> '{}'; true", note.display().to_string().replace('\\', "/")));
-        append(&g, &text);
+        let with_note = |side: &str| {
+            let note = sb.path(&format!("note-{side}{number}"));
+            let shown = note.display().to_string().replace('\\', "/");
+            (text.replace('@', &format!("echo ran >> '{shown}'; true")), note)
+        };
+        let (git_text, git_note) = with_note("g");
+        append(&g, &git_text);
         let oracle = git_try(&g, &["commit", "-q", "-m", "one"]);
-        let git_has_it = note.exists() || !oracle.ok();
-        assert_eq!(git_has_it, !names.is_empty(), "the premise about Git: {}\n{text}", oracle.text());
+        assert_eq!(
+            git_note.exists() || !oracle.ok(),
+            !names.is_empty(),
+            "the premise about Git: {}\n{text}",
+            oracle.text()
+        );
+        let (our_text, our_note) = with_note("n");
         let request = CommitRequest { message: "one".into(), default_identity: None };
-        let ours = with_settings(&n, &text, || {
+        let ours = with_settings(&n, &our_text, || {
             native_write::commit(&native(), &location(&n), &request, &Cancel::new()).map(drop)
         });
-        match ours {
-            Ok(()) => assert!(!git_has_it, "the commit went past a hook that Git runs:\n{text}"),
-            Err(said) => {
-                assert!(git_has_it, "refused for a hook that Git does not run: {said}\n{text}");
+        assert_eq!(git_note.exists(), our_note.exists(), "who ran the hook:\n{text}");
+        match (oracle.code, ours) {
+            (0, Ours::Done) => {}
+            (128, Ours::Refused(said)) => {
                 assert!(said.contains(names) && said.contains("othing was changed"), "{names}: {said}");
             }
+            (1, Ours::Failed(said)) => assert!(said.contains(names), "{names}: {said}"),
+            (code, other) => panic!("Git ended with {code}, the engine: {other:?}\n{text}"),
         }
     }
 }
@@ -229,8 +249,8 @@ struct Operation {
     prepare: fn(&Path),
     command: &'static [&'static str],
     action: Action,
-    /// Events the engine refuses although this command does not run them (it asks before it knows which kind it is).
-    also: &'static [&'static str],
+    /// Events Git runs for it and the engine refuses, as it does when there is a hook file for them.
+    refused: &'static [&'static str],
 }
 
 fn head(dir: &Path) -> String {
@@ -272,63 +292,63 @@ const OPERATIONS: [Operation; 21] = [
             let request = CommitRequest { message: "x".into(), default_identity: None };
             native_write::commit(git, &location(d), &request, &Cancel::new()).map(drop)
         },
-        also: &[],
+        refused: &[],
     },
     Operation {
         name: "stage",
         prepare: EDITED,
         command: &["add", "-A", "a.txt"],
         action: |git, d| git.stage(&location(d), &changed(git, d)),
-        also: &[],
+        refused: &[],
     },
     Operation {
         name: "unstage",
         prepare: STAGED,
         command: &["restore", "--staged", "a.txt"],
         action: |git, d| git.unstage(&location(d), &changed(git, d)),
-        also: &[],
+        refused: &[],
     },
     Operation {
         name: "new branch",
         prepare: NOTHING,
         command: &["switch", "-q", "-c", "new"],
         action: |git, d| native_write::create_branch(git, &location(d), "new", &Cancel::new()),
-        also: &[],
+        refused: &[],
     },
     Operation {
         name: "delete a branch",
         prepare: NOTHING,
         command: &["branch", "-q", "-D", "side"],
         action: |git, d| native_write::delete_branch(git, &location(d), "side", true, &Cancel::new()).map(drop),
-        also: &[],
+        refused: &[],
     },
     Operation {
         name: "rename a branch",
         prepare: NOTHING,
         command: &["branch", "-m", "side", "side2"],
         action: |git, d| native_write::rename_branch(git, &location(d), "side", "side2", &Cancel::new()),
-        also: &[],
+        refused: &[],
     },
     Operation {
         name: "switch",
         prepare: NOTHING,
         command: &["switch", "-q", "side"],
         action: |git, d| native_write::switch_branch(git, &location(d), "side", &Cancel::new()),
-        also: &[],
+        refused: &[],
     },
     Operation {
         name: "merge",
         prepare: NOTHING,
         command: &["merge", "-q", "--no-edit", "side"],
         action: |git, d| merge(git, d, "side"),
-        also: &[],
+        refused: &["reference-transaction"],
     },
     Operation {
         name: "merge, a fast-forward",
         prepare: NOTHING,
         command: &["merge", "-q", "ahead"],
         action: |git, d| merge(git, d, "ahead"),
-        also: &["pre-merge-commit", "prepare-commit-msg", "commit-msg"],
+        refused: &["reference-transaction"],
     },
     Operation {
         name: "abort a merge",
@@ -337,7 +357,7 @@ const OPERATIONS: [Operation; 21] = [
         action: |git, d| {
             git.abort_merge(&location(d), &git.count_lost_with_merge(&location(d))?, None, &Cancel::new()).map(drop)
         },
-        also: &[],
+        refused: &["reference-transaction"],
     },
     Operation {
         name: "cherry-pick",
@@ -347,14 +367,15 @@ const OPERATIONS: [Operation; 21] = [
             let side = git_ok(d, &["rev-parse", "side"]).trim().to_string();
             git.cherry_pick(&location(d), &[side], &CherryPickOptions::default(), None, &Cancel::new()).map(drop)
         },
-        also: &[],
+        refused: &["reference-transaction"],
     },
     Operation {
         name: "undo",
         prepare: NOTHING,
-        command: &["reset", "-q", "--soft", "HEAD~1"],
+        // (nothing else is staged, so the index becomes the parent's; `--soft` would leave it)
+        command: &["reset", "-q", "--mixed", "HEAD~1"],
         action: |git, d| native_write::undo_commit(git, &location(d), "main", &head(d), &Cancel::new()).map(drop),
-        also: &["post-index-change"],
+        refused: &[],
     },
     Operation {
         name: "squash",
@@ -364,35 +385,35 @@ const OPERATIONS: [Operation; 21] = [
             let ids: Vec<String> = git_ok(d, &["rev-list", "-2", "HEAD"]).lines().map(str::to_string).collect();
             git.squash_commits(&location(d), "ahead", &head(d), &ids, "both", None)
         },
-        also: &[],
+        refused: &[],
     },
     Operation {
         name: "stash",
         prepare: EDITED,
         command: &["stash", "push", "-q"],
         action: |git, d| git.stash(&location(d), None, true, &Cancel::new()).map(drop),
-        also: &[],
+        refused: &["reference-transaction"],
     },
     Operation {
         name: "apply a stash",
         prepare: STASHED,
         command: &["stash", "apply", "-q"],
         action: |git, d| git.apply_stash(&location(d), &stash_entry(git, d), false, &Cancel::new()).map(drop),
-        also: &[],
+        refused: &[],
     },
     Operation {
         name: "pop a stash",
         prepare: STASHED,
         command: &["stash", "pop", "-q"],
         action: |git, d| git.apply_stash(&location(d), &stash_entry(git, d), true, &Cancel::new()).map(drop),
-        also: &[],
+        refused: &[],
     },
     Operation {
         name: "drop a stash",
         prepare: STASHED,
         command: &["stash", "drop", "-q"],
         action: |git, d| git.drop_stash(&location(d), &stash_entry(git, d), &Cancel::new()),
-        also: &[],
+        refused: &[],
     },
     Operation {
         name: "new worktree",
@@ -401,34 +422,34 @@ const OPERATIONS: [Operation; 21] = [
         action: |git, d| {
             git.add_worktree(&location(d), &d.with_file_name("linked"), "side", None, None, &Cancel::new())
         },
-        also: &[],
+        refused: &["reference-transaction", "post-index-change"],
     },
     Operation {
         name: "fetch",
         prepare: NOTHING,
         command: &["fetch", "-q"],
         action: |git, d| git.fetch(&location(d), &Cancel::new(), None),
-        also: &[],
+        refused: &[],
     },
     Operation {
         name: "pull",
         prepare: NOTHING,
         command: &["pull", "-q", "--ff-only"],
         action: |git, d| git.pull(&location(d), None),
-        also: &[],
+        refused: &[],
     },
     Operation {
         name: "push",
         prepare: |d| drop(git_ok(d, &["switch", "-q", "side"])),
         command: &["push", "-q", "-u", "origin", "side"],
         action: |git, d| git.push(&location(d), "side", Some("origin"), None),
-        also: &[],
+        refused: &[],
     },
 ];
 
-/// Every operation is refused for the events Git runs for it, one at a time, and for no other.
+/// Every operation runs the hooks of the events that Git runs for it, asked one at a time, and no other.
 #[test]
-fn an_operation_is_refused_for_the_events_git_runs_for_it() {
+fn an_operation_runs_the_events_git_runs_for_it() {
     common::require_git_at_least(2, 56);
     with_global_settings();
     let sb = Sandbox::new("configured_operations");
@@ -454,30 +475,37 @@ fn an_operation_is_refused_for_the_events_git_runs_for_it() {
             std::fs::read_to_string(&note).unwrap_or_default().lines().map(str::to_string).collect();
         assert!(!runs.is_empty(), "{}: Git ran no hook at all", operation.name);
 
-        let mut refused = BTreeSet::new();
+        let (mut ran, mut refused) = (BTreeSet::new(), BTreeSet::new());
         for event in EVENTS {
             let ours = sb.path(&format!("ours{number}-{event}"));
             copy_fixture(&ready, &ours);
             let work = ours.join("work");
-            let text = format!("[hook \"check\"]\nevent = {event}\ncommand = exit 1\n");
-            match with_settings(&work, &text, || (operation.action)(&native(), &work)) {
-                Ok(()) => {}
-                Err(said) => {
-                    assert!(said.contains("hook.check") && said.contains(event), "{}: {said}", operation.name);
+            std::fs::write(&note, "").unwrap();
+            match with_settings(&work, &logger(event), || (operation.action)(&native(), &work)) {
+                Ours::Done => {
+                    let told = std::fs::read_to_string(&note).unwrap();
+                    assert!(told.lines().all(|line| line == event), "{}: {told}", operation.name);
+                    if !told.is_empty() {
+                        ran.insert(event.to_string());
+                    }
+                }
+                Ours::Refused(said) => {
+                    assert!(said.contains(event), "{}: {said}", operation.name);
                     // the rest of the folder as well: no linked worktree, nothing sent
                     assert!(!ours.join("linked").exists());
                     let there = |root: &Path| git_ok(&root.join("remote.git"), &["for-each-ref"]);
                     assert_eq!(there(&ours), there(&ready));
                     refused.insert(event.to_string());
                 }
+                Ours::Failed(said) => panic!("{} with {event}: {said}", operation.name),
             }
             std::fs::remove_dir_all(&ours).unwrap();
         }
-        let expected: BTreeSet<String> =
-            runs.iter().cloned().chain(operation.also.iter().map(|event| event.to_string())).collect();
-        evidence("configured hooks", format!("{}: Git runs {runs:?}, refused for {refused:?}", operation.name));
-        if refused != expected {
-            wrong.push(format!("{}: refused for {refused:?}, expected {expected:?}", operation.name));
+        let expected: BTreeSet<String> = operation.refused.iter().map(|event| event.to_string()).collect();
+        let both: BTreeSet<String> = ran.union(&refused).cloned().collect();
+        evidence("configured hooks", format!("{}: Git runs {runs:?}, the engine {ran:?}", operation.name));
+        if refused != expected || both != runs {
+            wrong.push(format!("{}: Git {runs:?}, the engine {ran:?}, refused {refused:?}", operation.name));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -529,7 +557,7 @@ fn a_hook_of_one_worktree_is_for_that_worktree() {
     let ours = |dir: &Path| native_write::commit(&native(), &location(dir), &request, &Cancel::new());
     let before = head(&linked);
     let error = ours(&linked).unwrap_err();
-    assert!(sgd_core::unsupported(&error).is_some() && error.to_string().contains("hook.here"), "{error:#}");
+    assert!(native_write::hook_failed(&error).is_some() && error.to_string().contains("hook.here"), "{error:#}");
     assert_eq!(head(&linked), before);
     assert!(!git_try(&linked, &["commit", "-q", "-m", "w"]).ok(), "the premise about Git");
     ours(&work).unwrap();
@@ -561,9 +589,9 @@ fn a_push_into_a_folder_whose_configuration_names_a_hook_is_refused() {
     }
 }
 
-/// The checkout of a submodule asks the submodule's configuration, before it fetches.
+/// The checkout of a submodule runs the hooks of the submodule's configuration.
 #[test]
-fn a_submodule_with_a_hook_in_its_configuration_is_not_moved() {
+fn a_submodule_runs_the_hook_in_its_configuration() {
     common::require_git_at_least(2, 56);
     let sb = Sandbox::new("configured_submodule");
     let base = sb.path("base");
@@ -572,15 +600,13 @@ fn a_submodule_with_a_hook_in_its_configuration_is_not_moved() {
     git_ok(&work, &["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", "../remote.git", "sub"]);
     git_ok(&work, &["commit", "-q", "-m", "sub"]);
     let sub = work.join("sub");
+    let recorded = head(&sub);
     git_ok(&sub, &["checkout", "-q", "HEAD~1"]);
-    let at = head(&sub);
-    git_ok(&sub, &["config", "hook.inside.command", "exit 1"]);
+    let note = sb.path("note").display().to_string().replace('\\', "/");
+    git_ok(&sub, &["config", "hook.inside.command", &format!("echo ran >> '{note}'; exit 1; true")]);
     git_ok(&sub, &["config", "hook.inside.event", "post-checkout"]);
-    let update = || native().check_out_recorded_submodules(&location(&work), &[], None, &Cancel::new());
-    let error = update().unwrap_err();
-    assert!(sgd_core::unsupported(&error).is_some() && error.to_string().contains("hook.inside"), "{error:#}");
-    assert_eq!(head(&sub), at);
-    git_ok(&sub, &["config", "hook.inside.event", "pre-commit"]);
-    update().unwrap();
-    assert_ne!(head(&sub), at);
+    let error = native().check_out_recorded_submodules(&location(&work), &[], None, &Cancel::new()).unwrap_err();
+    assert!(error.to_string().contains("Unable to checkout"), "{error:#}");
+    // (as with Git: the hook comes last, and the submodule is moved)
+    assert_eq!((head(&sub), std::fs::read_to_string(&note).unwrap()), (recorded, "ran\n".to_string()));
 }

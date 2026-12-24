@@ -49,6 +49,7 @@ use super::sparse::Rules as SparseRules;
 use crate::IgnoreAnswer;
 use crate::line_staging::{FilePatch, Kind, LinePick, changed, cut, file_name, parse, split_lines, without_line_feed};
 use crate::model::{Change, DiffKind, DiffRequest, RepositoryLocation};
+use crate::native_ignore::IgnoreSetup;
 use crate::native_patch::attributes::{Attributes, IndexBlob, IndexBlobs, IndexFallback, Resolved, Setting, Sources};
 use crate::native_patch::convert::{Converter, Plan, SafeCrlf, Stopped};
 use crate::native_patch::{Stop, try_export_patch};
@@ -763,13 +764,28 @@ fn plan_folder(
         plan.embedded.push(path.to_string());
         return Ok(());
     }
-    // libgit2 lists what it sees; whether a file is ignored is Git's to say (libgit2 mishandles `!` rules and some
-    // forms of folder rules), so every untracked file, and every folder libgit2 takes for ignored, is asked again.
+    // The new files are listed by Git's rules, as the status lists them; libgit2 compares the tracked ones.
+    let undecided = |decline: Decline| unsupported_error(STAGE, format!("{path}: {decline}; nothing was changed"));
+    let new = IgnoreSetup::new(rules.git, rules.location).and_then(|setup| setup.untracked_below(path));
+    let new = new.map_err(undecided)?.unwrap_or_default();
+    plan.embedded.extend(new.nested.iter().map(|folder| folder.trim_end_matches('/').to_string()));
+    // Git for Windows treats a junction as the folder it is and stages what is inside
+    let mut inside = Vec::new();
+    for (link, _) in &new.unread {
+        let full = workdir.join(link);
+        if std::fs::symlink_metadata(&full).is_ok_and(|meta| super::leading_link::is_folder(&full, &meta)) {
+            junction_files(workdir, link, 0, &mut inside, plan);
+        }
+    }
+    let asked: Vec<&str> = inside.iter().map(String::as_str).collect();
+    let answers = ignored_by_git(rules.git, rules.location, STAGE, &asked)?;
+    let mut adds = new.files;
+    adds.extend(inside.into_iter().zip(answers).filter(|(_, ignored)| !ignored).map(|(file, _)| file));
+
     let mut options = StatusOptions::new();
     options
-        .include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .include_ignored(true)
+        .include_untracked(false)
+        .include_ignored(false)
         .include_unmodified(false)
         .renames_head_to_index(false)
         .renames_index_to_workdir(false)
@@ -777,43 +793,15 @@ fn plan_folder(
         .pathspec(path)
         .map_err(|e| super::fatal(&e))?;
     let statuses = txn.repo.statuses(Some(&mut options)).map_err(|e| super::fatal(&e))?;
-    // (path, whether Git's rules must still be asked)
-    let mut found_adds: Vec<(String, bool)> = Vec::new();
-    let mut ignored_folders: Vec<String> = Vec::new();
     for (position, entry) in statuses.iter().enumerate() {
         if position % CANCEL_EVERY == 0 {
             cancel.check()?;
         }
         let Ok(found) = entry.path() else { continue };
         let status = entry.status();
-        if let Some(folder) = found.strip_suffix('/') {
-            // An untracked folder libgit2 does not enter: another repository, or one it takes for ignored.
-            if is_embedded_repository(workdir, folder) {
-                plan.embedded.push(folder.to_string());
-            } else if status.contains(Status::IGNORED) {
-                ignored_folders.push(found.to_string());
-            }
-            continue;
-        }
-        if status.contains(Status::IGNORED) {
-            found_adds.push((found.to_string(), true));
-            continue;
-        }
-        // libgit2 lists a junction as a link; Git for Windows treats it as the folder it is and stages what is inside
-        if status.contains(Status::WT_NEW)
-            && let Ok(meta) = std::fs::symlink_metadata(workdir.join(found))
-            && meta.file_type().is_symlink()
-            && super::leading_link::is_folder(&workdir.join(found), &meta)
-        {
-            let mut inside = Vec::new();
-            junction_files(workdir, found, 0, &mut inside, plan);
-            found_adds.extend(inside.into_iter().map(|name| (name, true)));
-            continue;
-        }
         let gone = status.contains(Status::WT_DELETED);
-        let new = status.contains(Status::WT_NEW);
-        let touched = status.intersects(Status::WT_NEW | Status::WT_MODIFIED | Status::WT_TYPECHANGE)
-            || status.contains(Status::CONFLICTED);
+        let touched =
+            status.intersects(Status::WT_MODIFIED | Status::WT_TYPECHANGE) || status.contains(Status::CONFLICTED);
         if gone || (status.contains(Status::CONFLICTED) && !workdir.join(found).exists()) {
             // a skip-worktree file is absent on purpose: it is not a deletion
             if is_skip_worktree(&txn.index, found) {
@@ -827,30 +815,11 @@ fn plan_folder(
                 plan.deletes.push(found.to_string());
             }
         } else if touched {
-            found_adds.push((found.to_string(), new));
+            adds.push(found.to_string());
         }
     }
-    let mut asked: Vec<&str> = ignored_folders.iter().map(String::as_str).collect();
-    asked.extend(found_adds.iter().filter(|(_, ask)| *ask).map(|(found, _)| found.as_str()));
-    let answers = ignored_by_git(rules.git, rules.location, STAGE, &asked)?;
-    for (folder, ignored) in ignored_folders.iter().zip(&answers) {
-        if !ignored {
-            return Err(unsupported_error(
-                STAGE.to_string(),
-                format!(
-                    "the folder {folder} is listed as ignored by libgit2 but Git's rules do not ignore it, and its files \
-                     cannot be listed here; nothing was changed"
-                ),
-            ));
-        }
-    }
-    let mut ignored_files = answers[ignored_folders.len()..].iter();
-    for (found, ask) in found_adds {
-        if ask && *ignored_files.next().unwrap_or(&false) {
-            continue;
-        }
-        plan.adds.push(found);
-    }
+    adds.sort();
+    plan.adds.extend(adds);
     Ok(())
 }
 
@@ -1192,11 +1161,13 @@ fn add_files(
             .map(|_| Repository::open(resolved_folder(workdir)).map_err(|e| super::fatal(&e)))
             .collect::<Result<_>>()?;
         let flushes = super::flush::here();
+        let sharing = super::sharing::here();
         std::thread::scope(|scope| {
-            let work = &work;
+            let (work, sharing) = (&work, &sharing);
             for repo in opened {
                 scope.spawn(move || {
                     flushes.follow();
+                    sharing.follow();
                     work(&repo);
                 });
             }
@@ -1244,12 +1215,20 @@ fn refuse_irreversible(
             continue;
         }
         let existing = txn.index.get_path(Path::new(path), 0);
-        if existing.is_some()
-            && txn.repo.status_file(Path::new(path)).is_ok_and(|status| {
+        if existing.is_some() {
+            let status = txn.repo.status_file(Path::new(path));
+            // a given-up pattern match is a refusal, not "changed"
+            if let Some(refusal) =
+                status.as_ref().err().and_then(|error| crate::errors::match_limit("stage files", error))
+            {
+                return Err(refusal);
+            }
+            let unchanged = status.is_ok_and(|status| {
                 !status.intersects(git2::Status::WT_MODIFIED | git2::Status::WT_NEW | git2::Status::WT_TYPECHANGE)
-            })
-        {
-            continue;
+            });
+            if unchanged {
+                continue;
+            }
         }
         let Ok(bytes) = std::fs::read(workdir.join(path)) else { continue };
         converter
@@ -1658,7 +1637,7 @@ fn blocker_in(git: &Git, repo: &Repository, index: &Index, path: &str) -> Result
             "Lines of {name} can't be staged one by one yet: it is marked intent-to-add. Stage the whole file."
         )));
     }
-    if !matches!(resolved.get("ident"), Setting::Unspecified | Setting::Unset) {
+    if crate::native_patch::convert::is_ident(&resolved) {
         return Ok(Some(format!(
             "Lines of {name} can't be staged one by one yet: Git expands $Id$ in it. Stage the whole file."
         )));

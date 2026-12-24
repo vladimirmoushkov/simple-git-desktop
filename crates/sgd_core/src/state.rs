@@ -214,7 +214,8 @@ impl Git {
         self.check_write_again(location, write)?;
         self.release_readers(location);
         let _flushes = crate::native_write::flush::enter();
-        action()
+        let _sharing = crate::native_write::sharing::enter();
+        action().map_err(|error| crate::errors::match_limit_in(write.name(), error))
     }
 
     /// True while a write holds the repository's write lock (for tests and diagnostics).

@@ -457,7 +457,14 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
     let mut index = repo.index().map_err(|e| native_write::fatal(&e))?;
     let opened = git.open(&resolved)?;
     let changes = head_files(&repo)?;
-    let request = MoveRequest { git, location: &opened, operation: REMOVE, wording: WORDING, changes: &changes };
+    let request = MoveRequest {
+        git,
+        location: &opened,
+        operation: REMOVE,
+        wording: WORDING,
+        changes: &changes,
+        reading: crate::lfs::store::Reading::new(&crate::Cancel::new()),
+    };
     // Git's check is `git status --porcelain`. The proof reads every tracked file already, so the status (which reads
     // them all once more) is asked only when the cheap look at the proof's result does not settle it, and when the
     // proof refuses, so that the person reads Git's words for it.
@@ -476,6 +483,14 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
         };
         (plan, done)
     });
+    // The proof goes by the size and times of the files where nothing tells of Git LFS. With a pointer in the index it is
+    // made again: a content that is only here is stored, or its file counts as changed.
+    let proof = match proof {
+        Ok(_) if pointers.as_ref().is_ok_and(|found| !found.is_empty()) && request.reading.finds_pointers() => {
+            prove_move(&request, &repo, &index)
+        }
+        proof => proof,
+    };
     if !trusted && !proof.as_ref().is_ok_and(|token| tracked_files_are_whole(token, &index, &changes)) {
         refuse_unclean(git, folder, arg)?;
     }
@@ -594,7 +609,7 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
                 ),
             )
         } else {
-            nothing_changed(stopped.cause)
+            stopped.unchanged(nothing_changed(&stopped.cause))
         }
     })?;
     if !applied.notices.is_empty() {

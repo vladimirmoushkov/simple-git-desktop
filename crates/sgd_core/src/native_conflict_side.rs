@@ -24,8 +24,10 @@ use crate::model::{ConflictSide, RepositoryLocation};
 use crate::native_patch::attributes::ReadOrder;
 use crate::native_patch::convert::{Converter, Stopped};
 use crate::native_write::checkout_guards::Change;
+use crate::native_write::config_text::with_notices;
 use crate::native_write::guards::{self, FilterCheck, IndexView};
 use crate::native_write::index_txn::IndexTxn;
+use crate::native_write::lfs_conflict;
 use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move_with};
 use crate::native_write::worktree_writer;
 use crate::native_write::{self, failpoint, partial_error};
@@ -54,14 +56,15 @@ fn step(name: &str) -> Result<()> {
     failpoint(name).map_err(nothing_changed)
 }
 
-/// Resolves `path` with `side`'s version and stages it, under the repository's write lock (taken by the caller).
+/// Resolves `path` with `side`'s version and stages it, under the repository's write lock (taken by the caller). The
+/// sentences for the person.
 pub(crate) fn take(
     git: &Git,
     location: &RepositoryLocation,
     path: &str,
     side: ConflictSide,
     cancel: &Cancel,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     cancel.check()?;
     let repo = native_write::open_for_write(git, location, OP)?;
     native_write::interrupted_merge::before_write(&repo, OP)?;
@@ -89,7 +92,14 @@ pub(crate) fn take(
     }
 
     // a path with a clean filter is refused by name before anything changes: `git add` would run the filter
-    native_write::guards::refuse_filtered_staging(git, &txn.repo, &txn.index, OP, &[path])?;
+    // (Git LFS is done here: every version is a pointer, and the entry that comes is one of them)
+    let of_lfs = lfs_conflict::has_only_pointers(&txn.repo, &txn.index, path);
+    if of_lfs {
+        native_write::guards::refuse_filtered_staging_but_lfs(git, &txn.repo, &txn.index, OP, path)?;
+    } else {
+        native_write::guards::refuse_filtered_staging(git, &txn.repo, &txn.index, OP, &[path])?;
+    }
+    let reading = crate::lfs::store::Reading::that_ends_a_conflict(cancel);
     // a private copy of the index in which the path holds what is on the disk now (and no other path is conflicted),
     // so that the proof sees a path whose file is what the index says and the move is the choice of a side
     let ids = Format::of(&txn.repo).map_err(|e| native_write::fatal(&e))?;
@@ -141,8 +151,14 @@ pub(crate) fn take(
             // conflicted index says (the Cleaner), never hashed by libgit2's `add_path`, which reads stage 0 only and
             // made `core.safecrlf=true` refuse a file the Cleaner converts
             if meta.is_file() {
-                let bytes = std::fs::read(&on_disk).map_err(nothing_changed)?;
-                let id = cleaner.blob_before_checkout(path, bytes)?;
+                let id = if of_lfs {
+                    let known = lfs_conflict::Known::of(&txn.repo, &txn.index, path);
+                    let id = lfs_conflict::taken_over(&txn.repo, &on_disk, path, &known, &reading);
+                    cancel.check()?;
+                    id.map_err(nothing_changed)?
+                } else {
+                    cleaner.blob_before_checkout(path, std::fs::read(&on_disk).map_err(nothing_changed)?)?
+                };
                 txn.stage_stored(path, id, &meta).map_err(|e| native_write::fatal(&e))?;
             } else {
                 txn.index.add_path(Path::new(path)).map_err(|e| native_write::fatal(&e))?;
@@ -162,7 +178,7 @@ pub(crate) fn take(
     let moves =
         if current == target { Vec::new() } else { vec![Change { path: path.to_string(), old: current, new: target }] };
     let opened = git.open(&workdir)?;
-    let request = MoveRequest { git, location: &opened, operation: OP, wording: WORDING, changes: &moves };
+    let request = MoveRequest { git, location: &opened, operation: OP, wording: WORDING, changes: &moves, reading };
     let token = prove_move_with(&request, &txn.repo, &scratch, Some(&cleaner.view()))?;
     step("conflict:proved")?;
     cancel.check()?;
@@ -171,26 +187,28 @@ pub(crate) fn take(
     let applied = match worktree_writer::apply(token, &mut scratch) {
         Ok(applied) => applied,
         Err(stopped) if stopped.changed => {
-            return Err(partial_error(
+            let error = partial_error(
                 OP,
                 format!(
                     "{}. The file may already hold the chosen version; the path is still conflicted. Choose again to \
                      finish.",
                     stopped.cause
                 ),
-            ));
+            );
+            return Err(with_notices(error, &request.reading.kept()));
         }
-        Err(stopped) => return Err(nothing_changed(stopped.cause)),
+        Err(stopped) => return Err(stopped.unchanged(nothing_changed(&stopped.cause))),
     };
     if !applied.notices.is_empty() {
-        return Err(partial_error(
+        let error = partial_error(
             OP,
             format!(
                 "{} could not be replaced and was left as it is; the path is still conflicted. Close what holds it \
                  and choose again.",
                 applied.notices.join("; ")
             ),
-        ));
+        );
+        return Err(with_notices(error, &request.reading.kept()));
     }
 
     // the index: one entry for the path (the writer's, with the file's stat), or none when the side deleted it
@@ -205,8 +223,15 @@ pub(crate) fn take(
             // converts fine.
             match std::fs::symlink_metadata(workdir.join(path)) {
                 Ok(meta) if meta.is_file() => {
-                    let bytes = std::fs::read(workdir.join(path)).map_err(|e| e.to_string())?;
-                    let id = cleaner.blob(path, bytes).map_err(|e| format!("{e:#}"))?;
+                    let id = if of_lfs {
+                        // (the files are written: too late for a Cancel)
+                        let reading = crate::lfs::store::Reading::new(&Cancel::new());
+                        let text = lfs_conflict::cleaned(&workdir.join(path), &reading).map_err(|e| e.to_string())?;
+                        txn.repo.blob(&text).map_err(|e| e.message().to_string())?
+                    } else {
+                        let bytes = std::fs::read(workdir.join(path)).map_err(|e| e.to_string())?;
+                        cleaner.blob(path, bytes).map_err(|e| format!("{e:#}"))?
+                    };
                     txn.stage_stored(path, id, &meta).map_err(|e| e.message().to_string())?;
                 }
                 _ => txn.stage(path).map_err(|e| e.message().to_string())?,
@@ -227,16 +252,17 @@ pub(crate) fn take(
         txn.commit_if_changed().map(|_| ()).map_err(|e| e.message().to_string())
     });
     if let Err(cause) = saved {
-        return Err(partial_error(
+        let error = partial_error(
             OP,
             format!(
                 "The file holds the chosen version, but the index could not be saved ({cause}); the path is still \
                  conflicted. Choose again to finish."
             ),
-        ));
+        );
+        return Err(with_notices(error, &request.reading.notices()));
     }
     worktree_writer::forget_record(location.git_directory.as_path());
-    Ok(())
+    Ok(request.reading.notices())
 }
 
 /// What `git add` records for a working file: its bytes through the shared converter (line ends, `ident`), with the

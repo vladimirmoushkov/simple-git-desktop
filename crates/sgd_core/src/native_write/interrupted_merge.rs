@@ -593,7 +593,7 @@ fn put_back(git_dir: &Path, note: &Note, whole: bool) -> Result<()> {
     let no_mode = !git_dir.join("MERGE_MODE").exists();
     // (the merge writes MERGE_HEAD, MERGE_MODE, MERGE_MSG: without the second, the third is an older one)
     if whole || no_mode || held(&git_dir.join("MERGE_MSG")).is_empty() {
-        super::integrate::write_state_file(git_dir, "MERGE_MSG", &note.plan.message)?;
+        super::integrate::write_merge_message(git_dir, &note.plan.message)?;
     }
     if whole || no_mode {
         super::integrate::write_state_file(git_dir, "MERGE_MODE", b"")?;

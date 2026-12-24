@@ -480,6 +480,35 @@ mod git_operation_progress {
         assert!(!can_cancel(cx));
     }
 
+    /// The engine can stop while it writes large files, and says so: the button comes, also after a phase without it, and
+    /// a report that arrives after the press does not bring it back.
+    #[gpui::test]
+    fn cancel_is_offered_while_large_files_are_written(cx: &mut TestAppContext) {
+        let clock = ManualClock::new();
+        let tracker = new_tracker(cx);
+        let can_cancel = |operation: &OperationHandle, cx: &mut TestAppContext| {
+            read(&tracker, cx, |t| t.get(operation.id()).unwrap().can_cancel())
+        };
+        for (options, transfer) in [(OperationOptions::UNCANCELLABLE_WRITE, false), (OperationOptions::WRITE, true)] {
+            let operation = start(&tracker, "Moving…", options, cx);
+            let progress =
+                GitOperationProgress::new(clock.as_ref(), operation.clone(), "Moving", transfer, false, None);
+            progress.report(phase("Resolving deltas", Some(50), false, false));
+            settle(cx);
+            assert!(!can_cancel(&operation, cx));
+            progress.report(phase("Updating files", Some(10), true, false));
+            settle(cx);
+            assert_eq!(text(&tracker, &operation, cx), "Moving · Updating files");
+            assert!(can_cancel(&operation, cx));
+            assert!(tracker.update(cx, |t, cx| t.cancel(cx)) && operation.is_cancelled());
+            progress.report(phase("Updating files", Some(20), true, false));
+            settle(cx);
+            assert_eq!(text(&tracker, &operation, cx), "Cancelling…");
+            assert!(!can_cancel(&operation, cx));
+            tracker.update(cx, |t, cx| t.cancelled(operation.id(), cx));
+        }
+    }
+
     /// A push can be cancelled to its end. What may have arrived is a failure to read, not "Cancelled", and the row's one line
     /// says it without its second half contradicting the first.
     #[gpui::test]

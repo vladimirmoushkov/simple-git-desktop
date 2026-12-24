@@ -67,6 +67,8 @@ int git_attr_get_ext(
 	git_attr_name attr;
 	git_attr_rule *rule;
 	git_dir_flag dir_flag = GIT_DIR_FLAG_UNKNOWN;
+	git_match_budget budget = { 0, WM_POOL_SINGLE };
+	int matched;
 
 	GIT_ASSERT_ARG(value);
 	GIT_ASSERT_ARG(repo);
@@ -90,8 +92,13 @@ int git_attr_get_ext(
 
 	git_vector_foreach(&files, i, file) {
 
-		git_attr_file__foreach_matching_rule(file, &path, j, rule) {
+		git_attr_file__foreach_matching_rule(file, &path, j, rule, &budget, matched) {
 			size_t pos;
+
+			if (matched < 0) {
+				error = matched;
+				goto cleanup;
+			}
 
 			if (!git_vector_bsearch(&pos, &rule->assigns, &attr)) {
 				*value = ((git_attr_assignment *)git_vector_get(
@@ -146,6 +153,9 @@ int git_attr_get_many_with_session(
 	attr_get_many_info *info = NULL;
 	size_t num_found = 0;
 	git_dir_flag dir_flag = GIT_DIR_FLAG_UNKNOWN;
+	git_match_budget single = { 0, WM_POOL_SINGLE };
+	git_match_budget *budget = attr_session ? &attr_session->budget : &single;
+	int matched;
 
 	if (!num_attr)
 		return 0;
@@ -170,7 +180,12 @@ int git_attr_get_many_with_session(
 
 	git_vector_foreach(&files, i, file) {
 
-		git_attr_file__foreach_matching_rule(file, &path, j, rule) {
+		git_attr_file__foreach_matching_rule(file, &path, j, rule, budget, matched) {
+
+			if (matched < 0) {
+				error = matched;
+				goto cleanup;
+			}
 
 			for (k = 0; k < num_attr; k++) {
 				size_t pos;
@@ -266,6 +281,8 @@ int git_attr_foreach_ext(
 	git_attr_assignment *assign;
 	git_hashset_str seen = GIT_HASHSET_INIT;
 	git_dir_flag dir_flag = GIT_DIR_FLAG_UNKNOWN;
+	git_match_budget budget = { 0, WM_POOL_SINGLE };
+	int matched;
 
 	GIT_ASSERT_ARG(repo);
 	GIT_ASSERT_ARG(callback);
@@ -282,7 +299,12 @@ int git_attr_foreach_ext(
 
 	git_vector_foreach(&files, i, file) {
 
-		git_attr_file__foreach_matching_rule(file, &path, j, rule) {
+		git_attr_file__foreach_matching_rule(file, &path, j, rule, &budget, matched) {
+
+			if (matched < 0) {
+				error = matched;
+				goto cleanup;
+			}
 
 			git_vector_foreach(&rule->assigns, k, assign) {
 				/* skip if higher priority assignment was already seen */

@@ -34,17 +34,19 @@ use super::refs::{HeadState, moved, subject};
 use super::signing::{self, NewCommit, Signer, Waiting};
 use crate::ancestry::leads_to;
 use crate::config_value::Choose as _;
+use crate::errors::MATCH_LIMIT;
 use crate::message_text::tidied;
 use crate::model::{Identity, RepositoryLocation, RepositoryStatus};
 use crate::object_id::Format;
 use crate::parse::{look_again, refuse_other_operation};
-use crate::process::git_error;
+use crate::process::{git_error, unsupported_error};
 use crate::progress::Progress;
 pub(crate) use crate::ref_store::ref_error;
 use crate::ref_store::{self, Batch, Pseudo, pseudo_bytes, pseudo_is_set, remove_pseudo};
 use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Oid, Repository};
+use std::collections::{BTreeSet, HashSet};
 use std::io::Read as _;
 use std::path::Path;
 
@@ -415,6 +417,7 @@ pub fn commit_with_progress(
             HeadState::Branch { name, .. } => format!("On branch {name}\n"),
             HeadState::Detached(id) => format!("{}\n", detached_place(&repo, *id)),
         };
+        let nothing = nothing_staged(git, location, &repo)?;
         // Git has written the message file by the time it finds that there is nothing to commit
         let _ = crate::written::write(repo.path().join("COMMIT_EDITMSG"), editmsg_text(&start_text, mode));
         if let Some(picked) = &pick {
@@ -427,12 +430,12 @@ pub fn commit_with_progress(
                      If you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\n\
                      Otherwise, please use 'git cherry-pick --skip'",
                     &picked.id.to_string()[..7],
-                    nothing_staged(&repo)
+                    nothing
                 ),
                 1,
             ));
         }
-        return Err(git_error(format!("{place}{}", nothing_staged(&repo)), 1));
+        return Err(git_error(format!("{place}{nothing}"), 1));
     }
 
     // 4. the message file and its hooks
@@ -790,38 +793,42 @@ fn author_for_tests(ident: &Ident) -> String {
 }
 
 /// What `git commit` prints below the "On branch" line when nothing is staged: the files that changed or are new, and the
-/// closing sentence that says which of the three cases it is (a clean tree, only new files, changes not staged).
-fn nothing_staged(repo: &Repository) -> String {
-    let mut options = git2::StatusOptions::new();
-    options.include_untracked(true).include_ignored(false).exclude_submodules(false).renames_index_to_workdir(false);
-    let Ok(statuses) = repo.statuses(Some(&mut options)) else { return "nothing to commit".to_string() };
-    if statuses.is_empty() {
-        return "nothing to commit, working tree clean".to_string();
+/// closing sentence that says which of the three cases it is (a clean tree, only new files, changes not staged). The rows
+/// are those of the status the app shows, so a `!` line of a `.gitignore` counts here as it does there.
+fn nothing_staged(git: &Git, location: &RepositoryLocation, repo: &Repository) -> Result<String> {
+    let refused =
+        |reason: &str| crate::errors::tells_match_limit(reason).then(|| unsupported_error("commit", MATCH_LIMIT));
+    let status = match crate::native::read_status(git, location) {
+        Ok(status) => status,
+        Err(decline) => return refused(decline.reason()).map_or(Ok("nothing to commit".to_string()), Err),
+    };
+    if let Some(refusal) = status.unread.iter().find_map(|unread| refused(&unread.reason)) {
+        return Err(refusal);
+    }
+    if status.changes.is_empty() && status.unread.is_empty() {
+        return Ok("nothing to commit, working tree clean".to_string());
     }
     let mut changed: Vec<(String, &str)> = Vec::new();
-    let mut untracked: Vec<String> = Vec::new();
-    let mut known = true;
-    for entry in statuses.iter() {
-        let Ok(path) = entry.path().map(str::to_owned) else {
-            known = false;
+    let mut new: Vec<String> = Vec::new();
+    let mut known = status.unread.is_empty();
+    for change in status.changes {
+        if change.is_untracked {
+            new.push(change.path);
             continue;
-        };
-        let status = entry.status();
-        if status.contains(git2::Status::WT_NEW) && !status.intersects(git2::Status::INDEX_NEW) {
-            untracked.push(path);
-        } else if status.contains(git2::Status::WT_DELETED) {
-            changed.push((path, "deleted:    "));
-        } else if status.contains(git2::Status::WT_TYPECHANGE) {
-            changed.push((path, "typechange: "));
-        } else if status.contains(git2::Status::WT_MODIFIED) {
-            changed.push((path, "modified:   "));
-        } else {
+        }
+        let plain =
+            change.index_code == '.' && change.old_path.is_none() && !change.is_unmerged && !change.is_submodule;
+        match change.worktree_code {
+            'D' if plain => changed.push((change.path, "deleted:    ")),
+            'T' if plain => changed.push((change.path, "typechange: ")),
+            'M' if plain => changed.push((change.path, "modified:   ")),
             // intent-to-add, a submodule or something else Git words differently: say less, not something wrong
-            known = false;
+            _ => known = false,
         }
     }
+    let untracked = if known && !new.is_empty() { with_whole_folders(repo, new)? } else { BTreeSet::new() };
     if !known {
-        return "nothing to commit".to_string();
+        return Ok("nothing to commit".to_string());
     }
     let mut text = String::new();
     if !changed.is_empty() {
@@ -848,7 +855,26 @@ fn nothing_staged(repo: &Repository) -> String {
     } else {
         text.push_str("no changes added to commit (use \"git add\" and/or \"git commit -a\")");
     }
-    text
+    Ok(text)
+}
+
+/// New files as `git status` lists them without an option: a folder that holds no tracked file is one line, `folder/`.
+fn with_whole_folders(repo: &Repository, files: Vec<String>) -> Result<BTreeSet<String>> {
+    let index = repo.index().map_err(|e| super::fatal(&e))?;
+    let folders = |path: &str| path.match_indices('/').map(|(at, _)| at).collect::<Vec<_>>();
+    let mut tracked: HashSet<Vec<u8>> = HashSet::new();
+    for entry in index.iter() {
+        for (at, _) in entry.path.iter().enumerate().rev().filter(|(_, byte)| **byte == b'/') {
+            if !tracked.insert(entry.path[..at].to_vec()) {
+                break;
+            }
+        }
+    }
+    let shown = |path: String| {
+        let whole = folders(&path).into_iter().find(|at| !tracked.contains(&path.as_bytes()[..*at]));
+        whole.map_or(path.clone(), |at| path[..=at].to_string())
+    };
+    Ok(files.into_iter().map(shown).collect())
 }
 
 /// Git's "HEAD detached at <name>" (the head is where the last `checkout` put it) or "HEAD detached from <name>" (it has

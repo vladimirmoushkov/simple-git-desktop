@@ -52,6 +52,8 @@ struct git_odb {
 	git_cache own_cache;
 	git_commit_graph *cgraph;
 	unsigned int do_fsync :1;
+	unsigned int promisor :1; /* Simple Git Desktop: README.md, patch 57 */
+	git_pack_outside *outside; /* Simple Git Desktop: README.md, patch 60 */
 };
 
 typedef enum {
@@ -112,6 +114,24 @@ int git_odb__read_header_or_object(
  * GIT_ENOTFOUND.
  */
 int git_odb__get_commit_graph_file(git_commit_graph_file **out, git_odb *odb);
+
+/*
+ * Simple Git Desktop: where a pack has an object, as `git_odb_read` would find
+ * it. The pack stays open until `git_mwindow_put_pack`. GIT_ENOTFOUND when it
+ * is in none.
+ */
+struct git_pack_entry;
+int git_odb__find_packed(struct git_pack_entry *out, git_odb *db, const git_oid *id);
+
+/*
+ * Simple Git Desktop: reads an object of which one copy is damaged: each copy
+ * there is, until one has the content of its name.
+ */
+int git_odb__read_any_copy(git_odb_object **out, git_odb *db, const git_oid *id);
+
+/* Of the backend for packs (odb_pack.c); GIT_PASSTHROUGH for any other. */
+int git_odb_backend_pack__find(struct git_pack_entry *out, git_odb_backend *backend, const git_oid *id);
+int git_odb_backend_pack__read_nth_copy(git_rawobj *out, git_odb_backend *backend, const git_oid *id, size_t *nth);
 
 /* freshen an entry in the object database */
 int git_odb__freshen(git_odb *db, const git_oid *id);

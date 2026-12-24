@@ -10,6 +10,7 @@
 //! some of them as a list of proxies and then uses none), and the program of `core.gitProxy` / `GIT_PROXY_COMMAND`. On
 //! Windows, so is any proxy for a server on this computer (see `is_this_computer`).
 
+use super::url_settings::fitting;
 use crate::Git;
 use crate::config_value::{self, Choose, Read, Setting};
 use crate::network_error::refused;
@@ -113,27 +114,6 @@ fn remote_proxy(config: &Config, remote: &str) -> Result<Option<Found>> {
 fn http_proxy(config: &Config, url: &str) -> Result<Option<Found>> {
     let settings = config_value::settings(config, "http", "proxy").refused()?;
     Found::last_of(fitting(settings, url)).refused()
-}
-
-/// Those of `settings` (`http.<key>` and `http.<url>.<key>`, in order) that Git uses for `url`: each one that fits at
-/// least as closely as those before it (`urlmatch_config_entry`).
-pub(super) fn fitting(settings: Vec<Setting>, url: &str) -> Vec<Setting> {
-    let target = Address::parse(url.as_bytes(), false);
-    let mut best = Closeness::default();
-    let closeness = |setting: &Setting| match &setting.middle {
-        None => Some(Closeness::default()),
-        Some(pattern) => Address::parse(pattern, true)?.closeness(target.as_ref()?),
-    };
-    settings
-        .into_iter()
-        .filter(|setting| match closeness(setting) {
-            Some(closeness) if closeness >= best => {
-                best = closeness;
-                true
-            }
-            _ => false,
-        })
-        .collect()
 }
 
 /// The variables Git reads: for https `https_proxy` before `HTTPS_PROXY`; for http only `http_proxy` (a web server sets
@@ -380,157 +360,6 @@ fn holds(name: &str, address: std::net::IpAddr) -> bool {
     }
 }
 
-/// How well an `http.<url>` fits, in Git's order: the length of the host as written, then of the path, then whether it
-/// names the user. The plain `http.proxy` fits least.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-struct Closeness {
-    host: usize,
-    path: usize,
-    user: bool,
-}
-
-/// An address in the normal form of Git's `url_normalize`.
-struct Address {
-    scheme: Vec<u8>,
-    user: Option<Vec<u8>>,
-    host: Vec<u8>,
-    /// Without zeros in front; None for the scheme's own.
-    port: Option<Vec<u8>>,
-    /// Always with a `/` in front; the query is part of it.
-    path: Vec<u8>,
-}
-
-impl Address {
-    /// None for what Git does not take for an address: such a setting is never used.
-    fn parse(text: &[u8], pattern: bool) -> Option<Address> {
-        let at = text.windows(3).position(|part| part == b"://")?;
-        let scheme = text[..at].to_ascii_lowercase();
-        if !scheme.first()?.is_ascii_alphabetic()
-            || !scheme.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
-        {
-            return None;
-        }
-        let rest = &text[at + 3..];
-        let end = rest.iter().position(|c| matches!(c, b'/' | b'?' | b'#')).unwrap_or(rest.len());
-        let (authority, path) = rest.split_at(end);
-        let (user, host_and_port) = match authority.iter().position(|c| *c == b'@') {
-            Some(at) => {
-                let user = authority[..at].split(|c| *c == b':').next().unwrap_or_default();
-                (Some(normal_escapes(user, b"")?), &authority[at + 1..])
-            }
-            None => (None, authority),
-        };
-        let colon =
-            host_and_port.iter().rposition(|c| matches!(c, b':' | b']')).filter(|at| host_and_port[*at] == b':');
-        let (host, port) = match colon {
-            Some(at) => (&host_and_port[..at], Some(&host_and_port[at + 1..])),
-            None => (host_and_port, None),
-        };
-        let allowed = |c: &u8| {
-            c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_' | b'[' | b':' | b']') || (pattern && *c == b'*')
-        };
-        if host.is_empty() || !host.iter().all(allowed) {
-            return None;
-        }
-        let port = match port {
-            None | Some(b"") => None,
-            Some(digits) => {
-                let number = std::str::from_utf8(digits).ok()?;
-                if !number.bytes().all(|c| c.is_ascii_digit()) {
-                    return None;
-                }
-                let number: u16 = number.parse().ok().filter(|number| *number != 0)?;
-                let default = match scheme.as_slice() {
-                    b"http" => 80,
-                    b"https" => 443,
-                    _ => 0,
-                };
-                (number != default).then(|| number.to_string().into_bytes())
-            }
-        };
-        Some(Address { scheme, user, host: host.to_ascii_lowercase(), port, path: normal_path(path)? })
-    }
-
-    /// How well this pattern fits `target`; None when it does not.
-    fn closeness(&self, target: &Address) -> Option<Closeness> {
-        if self.scheme != target.scheme || self.port != target.port {
-            return None;
-        }
-        if self.user.is_some() && self.user != target.user {
-            return None;
-        }
-        let labels = |host: &[u8]| host.split(|c| *c == b'.').map(<[u8]>::to_vec).collect::<Vec<_>>();
-        let (wanted, given) = (labels(&self.host), labels(&target.host));
-        if wanted.len() != given.len() || !wanted.iter().zip(&given).all(|(w, g)| w == b"*" || w == g) {
-            return None;
-        }
-        // a path fits as whole folders
-        let prefix = self.path.strip_suffix(b"/").unwrap_or(&self.path);
-        let rest = target.path.strip_prefix(prefix)?;
-        if !rest.is_empty() && rest[0] != b'/' {
-            return None;
-        }
-        Some(Closeness { host: self.host.len(), path: prefix.len() + 1, user: self.user.is_some() })
-    }
-}
-
-/// Percent escapes in one form: only where they are needed, in capitals. None for a broken one.
-fn normal_escapes(text: &[u8], keep: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len());
-    let mut at = 0;
-    while at < text.len() {
-        let mut byte = text[at];
-        let mut escaped = false;
-        at += 1;
-        if byte == b'%' {
-            byte = hex_pair(&text[at..])?;
-            at += 2;
-            escaped = true;
-        }
-        let plain = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
-        let reserved = b":/?#[]@!$&'()*+,;=".contains(&byte);
-        if plain || (!escaped && reserved) || (!escaped && keep.contains(&byte)) {
-            out.push(byte);
-        } else {
-            out.extend_from_slice(format!("%{byte:02X}").as_bytes());
-        }
-    }
-    Some(out)
-}
-
-/// The path with `.` and `..` resolved. None for a `#`, a broken escape, or a `..` above the top.
-fn normal_path(text: &[u8]) -> Option<Vec<u8>> {
-    if text.contains(&b'#') {
-        return None;
-    }
-    let (path, query) = match text.iter().position(|c| *c == b'?') {
-        Some(at) => text.split_at(at),
-        None => (text, &b""[..]),
-    };
-    let path = path.strip_prefix(b"/").unwrap_or(path);
-    let mut out: Vec<Vec<u8>> = Vec::new();
-    let mut parts = path.split(|c| *c == b'/').peekable();
-    while let Some(part) = parts.next() {
-        let last = parts.peek().is_none();
-        let part = normal_escapes(part, b"")?;
-        match part.as_slice() {
-            b"." | b".." => {
-                if part.len() == 2 {
-                    out.pop()?;
-                }
-                if last {
-                    out.push(Vec::new());
-                }
-            }
-            _ => out.push(part),
-        }
-    }
-    let mut whole = vec![b'/'];
-    whole.extend_from_slice(&out.join(&b'/'));
-    whole.extend_from_slice(&normal_escapes(query, b"")?);
-    Some(whole)
-}
-
 /// `git://` goes through the program of `GIT_PROXY_COMMAND`, else of the first `core.gitProxy` that fits the address. The
 /// engine starts no program, so the setting is refused instead of passed by.
 fn check_git_proxy_program(git: &Git, config: &Config, url: &str) -> Result<()> {
@@ -670,59 +499,6 @@ mod tests {
             ("fe80::/10", "10.1.2.3", false),
         ] {
             assert_eq!(named_in(list, host), expected, "{list:?} {host}");
-        }
-    }
-
-    #[test]
-    fn an_address_pattern_fits_as_git_fits_it() {
-        // Those of the settings, by the address of each ("" for the one without an address), that count for `url`.
-        let counting = |patterns: &[&str], url: &str| -> Vec<String> {
-            let setting = |pattern: &&str| Setting {
-                name: String::new(),
-                middle: (!pattern.is_empty()).then(|| pattern.as_bytes().to_vec()),
-                value: None,
-            };
-            let counting = fitting(patterns.iter().map(setting).collect(), url).into_iter();
-            counting.map(|setting| String::from_utf8(setting.middle.unwrap_or_default()).unwrap()).collect()
-        };
-        for (pattern, url) in [
-            ("https://example.com", "https://example.com/a/b.git"),
-            ("https://example.com:443/", "https://EXAMPLE.com/a"),
-            ("HTTPS://Example.com", "https://example.com:443"),
-            ("https://example.com/a", "https://example.com/a"),
-            ("https://example.com/a/", "https://example.com/a"),
-            ("https://example.com/./b/../a", "https://ann:pw@example.com/a/x"),
-            ("https://ann@example.com", "https://ann:pw@example.com/a"),
-            ("https://*.example.com", "https://git.example.com/a"),
-            ("https://[::1]:8443", "https://[::1]:8443/a"),
-        ] {
-            assert_eq!(counting(&[pattern], url), [pattern], "{pattern} {url}");
-        }
-        for (pattern, url) in [
-            ("http://example.com", "https://example.com/a"),
-            ("https://example.com:8443", "https://example.com/a"),
-            ("https://example.com/a", "https://example.com/ab"),
-            ("https://example.com/A", "https://example.com/a"),
-            ("https://bob@example.com", "https://ann@example.com/a"),
-            ("https://*.example.com", "https://a.b.example.com/a"),
-            ("https://*.example.com", "https://example.com/a"),
-            ("https://example.com/../a", "https://example.com/a"),
-            ("https://example.com/%zz", "https://example.com/%zz"),
-            ("https://example.com/#a", "https://example.com/"),
-            ("example.com", "https://example.com/"),
-            ("https://", "https://example.com/"),
-        ] {
-            assert!(counting(&[pattern], url).is_empty(), "{pattern} {url}");
-        }
-        for (closer, other, why) in [
-            ("https://git.example.com", "https://*.example.com/a", "the host counts before the path"),
-            ("https://git.example.com/a", "https://ann@git.example.com", "the path before the user"),
-            ("https://ann@git.example.com", "https://git.example.com", "a user before none"),
-            ("https://*.example.com", "", "an address before none"),
-        ] {
-            let url = "https://ann@git.example.com/a/b";
-            assert_eq!(counting(&[closer, other], url), [closer], "{why}");
-            assert_eq!(counting(&[other, closer], url), [other, closer], "{why}");
         }
     }
 }

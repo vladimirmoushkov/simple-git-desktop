@@ -59,9 +59,9 @@ impl Bench {
         let said = format!("{:#}", self.git.fetch(&location, &Cancel::new(), None).unwrap_err());
         let ours = said.strip_prefix("The proxy ").and_then(|rest| rest.split(' ').next()).unwrap_or(&said);
         self.asked += 1;
-        // (these two are refused before a setting is looked for: Git's connection refuses the first one as well, and the second
-        // is a known difference, native_one_server.rs)
-        if ["https://ex!.test/a", "https://ex.test?q"].contains(&address) {
+        // (these are refused before a setting is looked for: Git's connection refuses the first one as well, and the others
+        // are a known difference, native_one_server.rs)
+        if ["https://ex!.test/a", "https://ex.test?q", "https://ex.test#f"].contains(&address) {
             self.refused += 1;
             if !said.contains("can be read in two ways") {
                 self.wrong.push(format!("{address} {patterns:?}: not refused, {said}"));
@@ -241,7 +241,6 @@ fn of_two_settings_for_an_address_the_one_git_chooses_counts() {
 /// A dot at the end of a host's name says that the name is complete; Git compares the host without it, and counts the setting that
 /// has it as the longer one.
 #[test]
-#[ignore = "the engine takes a host with a dot at the end for another one (http-url-settings-behaviour.md, section 5)"]
 fn a_dot_at_the_end_of_a_host_makes_no_other_host() {
     let sandbox = Sandbox::new("url_settings_dot");
     let mut bench = Bench::new(&sandbox);
@@ -263,7 +262,6 @@ fn a_dot_at_the_end_of_a_host_makes_no_other_host() {
 
 /// What stands behind a `#` is part of the path, and an address may have it.
 #[test]
-#[ignore = "the engine compares no address with a `#` (http-url-settings-behaviour.md, section 5)"]
 fn an_address_with_a_fragment_is_an_address() {
     let sandbox = Sandbox::new("url_settings_fragment");
     let mut bench = Bench::new(&sandbox);
@@ -280,7 +278,6 @@ fn an_address_with_a_fragment_is_an_address() {
 
 /// A password is not compared, but one with a broken `%` makes the whole address none.
 #[test]
-#[ignore = "the engine passes over a broken password (http-url-settings-behaviour.md, section 5)"]
 fn a_password_with_a_broken_escape_makes_no_address() {
     let sandbox = Sandbox::new("url_settings_password");
     let mut bench = Bench::new(&sandbox);

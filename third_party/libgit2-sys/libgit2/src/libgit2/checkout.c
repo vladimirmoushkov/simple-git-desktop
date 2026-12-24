@@ -547,6 +547,8 @@ static int checkout_action_with_wd(
 	git_iterator *workdir,
 	const git_index_entry *wd)
 {
+	int ignored;
+
 	*action = CHECKOUT_ACTION__NONE;
 
 	if ((data->strategy & GIT_CHECKOUT_NONE))
@@ -561,7 +563,9 @@ static int checkout_action_with_wd(
 		}
 		break;
 	case GIT_DELTA_ADDED: /* case 3, 4 or 6 */
-		if (git_iterator_current_is_ignored(workdir))
+		if ((ignored = git_iterator_current_is_ignored(workdir)) < 0)
+			return ignored;
+		if (ignored)
 			*action = CHECKOUT_ACTION_IF(DONT_OVERWRITE_IGNORED, CONFLICT, UPDATE_BLOB);
 		else
 			*action = CHECKOUT_ACTION_IF(FORCE, UPDATE_BLOB, CONFLICT);
@@ -656,6 +660,8 @@ static int checkout_action_with_wd_dir(
 	git_iterator *workdir,
 	const git_index_entry *wd)
 {
+	int ignored;
+
 	*action = CHECKOUT_ACTION__NONE;
 
 	if ((data->strategy & GIT_CHECKOUT_NONE))
@@ -673,10 +679,13 @@ static int checkout_action_with_wd_dir(
 	case GIT_DELTA_MODIFIED: /* case 20 (or 37 but not really) */
 		if (delta->old_file.mode == GIT_FILEMODE_COMMIT)
 			/* expected submodule (and maybe found one) */;
-		else if (delta->new_file.mode != GIT_FILEMODE_TREE)
-			*action = git_iterator_current_is_ignored(workdir) ?
+		else if (delta->new_file.mode != GIT_FILEMODE_TREE) {
+			if ((ignored = git_iterator_current_is_ignored(workdir)) < 0)
+				return ignored;
+			*action = ignored ?
 				CHECKOUT_ACTION_IF(DONT_OVERWRITE_IGNORED, CONFLICT, REMOVE_AND_UPDATE) :
 				CHECKOUT_ACTION_IF(FORCE, REMOVE_AND_UPDATE, CONFLICT);
+		}
 		break;
 	case GIT_DELTA_DELETED: /* case 11 (and 27 for dir) */
 		if (delta->old_file.mode != GIT_FILEMODE_TREE)

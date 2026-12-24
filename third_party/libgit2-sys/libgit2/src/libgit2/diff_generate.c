@@ -783,8 +783,18 @@ static int maybe_modified_submodule(
 	if (ign <= 0 && git_submodule_ignore(sub) == GIT_SUBMODULE_IGNORE_ALL)
 		/* ignore it */;
 	else if ((error = git_submodule__status(
-			&sm_status, NULL, NULL, found_oid, sub, ign)) < 0)
-		/* return error below */;
+			&sm_status, NULL, NULL, found_oid, sub, ign)) < 0) {
+		/*
+		 * A submodule whose state is not decided is listed as modified, and
+		 * the rest of the diff stands; who asks about it gets the error.
+		 */
+		if (error == GIT_EMATCHLIMIT) {
+			git_error_clear();
+			error = 0;
+			*status = GIT_DELTA_MODIFIED;
+		}
+		/* any other error is returned below */
+	}
 
 	/* check IS_WD_UNMODIFIED because this case is only used
 	 * when the new side of the diff is the working directory
@@ -1049,6 +1059,7 @@ static int handle_unmatched_new_item(
 	const git_index_entry *nitem = info->nitem;
 	git_delta_t delta_type = GIT_DELTA_UNTRACKED;
 	bool contains_oitem;
+	int ignored;
 
 	/* check if this is a prefix of the other side */
 	contains_oitem = entry_is_prefixed(diff, info->oitem, nitem);
@@ -1058,8 +1069,11 @@ static int handle_unmatched_new_item(
 		delta_type = GIT_DELTA_CONFLICTED;
 
 	/* update delta_type if this item is ignored */
-	else if (git_iterator_current_is_ignored(info->new_iter))
+	else if ((ignored = git_iterator_current_is_ignored(info->new_iter)) != 0) {
+		if (ignored < 0)
+			return ignored;
 		delta_type = GIT_DELTA_IGNORED;
+	}
 
 	if (nitem->mode == GIT_FILEMODE_TREE) {
 		bool recurse_into_dir = contains_oitem;

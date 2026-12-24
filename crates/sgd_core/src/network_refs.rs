@@ -1241,8 +1241,7 @@ fn log_followed_head(repo: &Repository, name: &str, old: Option<Oid>) {
     if !made && !log.is_file() {
         return;
     }
-    let _ = log.parent().map(std::fs::create_dir_all);
-    if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(&log) {
+    if let Ok(mut file) = crate::native_write::sharing::open_log(&log) {
         let _ = writeln!(file, "{} {new} {}\tfetch", old.unwrap_or(zero_beside(new)), log_identity(&who));
     }
 }

@@ -1643,6 +1643,65 @@ fn accept_secondary<D: DialogModel>(header: &Header, cx: &mut TestAppContext, di
     pump(cx, |cx| dialog.read_with(cx, |d, _| d.dialog().is_closed()));
 }
 
+/// Cancel while a switch writes a large file (Git LFS): before the first file is changed it is "Cancelled"; later the
+/// person reads that it stopped halfway and what to do.
+#[gpui::test]
+fn a_switch_cancelled_in_a_large_file_says_whether_files_were_changed(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("largecancel");
+    let repo = sandbox.init("repo");
+    for (key, value) in [
+        ("filter.lfs.clean", "git-lfs clean -- %f"),
+        ("filter.lfs.smudge", "git-lfs smudge -- %f"),
+        ("filter.lfs.process", "git-lfs filter-process"),
+        ("filter.lfs.required", "true"),
+    ] {
+        run(&repo, &["config", key, value]);
+    }
+    sandbox.write(&repo, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
+    sandbox.write(&repo, "0.txt", "main\n");
+    sandbox.commit(&repo, "base");
+    for branch in ["only-large", "both"] {
+        run(&repo, &["switch", "--quiet", "-c", branch, "main"]);
+        sandbox.write(&repo, "0.txt", if branch == "both" { "both\n" } else { "main\n" });
+        sandbox.write(&repo, "large.bin", &format!("{branch}\n").repeat(100_000));
+        sandbox.commit(&repo, branch);
+    }
+    run(&repo, &["switch", "--quiet", "main"]);
+
+    let header = Header::opened(cx, &repo);
+    for (branch, halfway) in [("only-large", false), ("both", true)] {
+        let writes = header.operations.clone();
+        let token = Rc::new(RefCell::new(None));
+        let seen = token.clone();
+        let _watch = cx.update(|cx| {
+            cx.subscribe(&writes, move |tracker, _: &sgd_workspace::operations::OperationEvent, cx| {
+                let tracker = tracker.read(cx);
+                if let Some(write) = tracker.running().iter().find(|op| op.text().starts_with("Switching")) {
+                    *seen.borrow_mut() = Some(write.cancel_token().clone());
+                }
+            })
+        });
+        sgd_core::native_write::set_failpoint(Some(Box::new(move |at| {
+            if at == "lfs:part" {
+                token.borrow().as_ref().expect("the switch runs").cancel();
+            }
+            None
+        })));
+        switch_to(&header, cx, branch);
+        header.settle(cx);
+        sgd_core::native_write::set_failpoint(None);
+        assert_eq!(cli(&repo, &["branch", "--show-current"]), "main");
+        assert!(!repo.join("large.bin").exists());
+        let details = header.error_details(cx);
+        if halfway {
+            assert!(details.contains("stopped halfway") && details.contains("switch again"), "{details}");
+        } else {
+            assert_eq!((header.notice(cx).as_deref(), details.as_str()), (Some("Cancelled"), ""));
+            assert_eq!(cli(&repo, &["status", "--porcelain"]), "");
+        }
+    }
+}
+
 fn switch_to(header: &Header, cx: &mut TestAppContext, branch: &str) {
     let row = header.branch_row(cx, branch);
     assert!(header.row_action(cx, ids::SWITCH_BRANCH, RowTarget::Branch(row)));

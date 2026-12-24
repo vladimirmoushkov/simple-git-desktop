@@ -882,8 +882,16 @@ pub(crate) fn apply_commit(
         moves.push(Change { path: path.clone(), old: None, new: Some(*target) });
     }
     let opened = git.open(&workdir)?;
-    let request = MoveRequest { git, location: &opened, operation: OP, wording: WORDING, changes: &moves };
+    let request = MoveRequest {
+        git,
+        location: &opened,
+        operation: OP,
+        wording: WORDING,
+        changes: &moves,
+        reading: crate::lfs::store::Reading::new(cancel),
+    };
     let proved = prove_move(&request, &txn.repo, &txn.index).map_err(with_index_note);
+    cancel.check()?;
     // Git resets the index first, whatever its merge says then; a decline of this engine changes nothing, the log neither
     if with_staged_state && !matches!(&proved, Err(error) if crate::unsupported(error).is_some()) {
         log_index_reset(git, location, &repo, head, &mut hooks, cancel)?;
@@ -912,7 +920,7 @@ pub(crate) fn apply_commit(
     } else {
         None
     };
-    let applied = match worktree_writer::apply(token, &mut txn.index) {
+    let applied = match txn.move_files(token, None) {
         Ok(applied) => applied,
         Err(stopped) => {
             if stopped.changed {
@@ -925,7 +933,7 @@ pub(crate) fn apply_commit(
                     ),
                 ));
             }
-            return Err(nothing_changed(stopped.cause));
+            return Err(stopped.unchanged(nothing_changed(&stopped.cause)));
         }
     };
     if !applied.notices.is_empty() {

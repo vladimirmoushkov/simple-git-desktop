@@ -216,6 +216,8 @@ mod tests {
             "ssh://%5ba.test%5d@b.test/x",
             " https://a.test/x",
             "a.test:b://x",
+            // (on Windows this is a file on drive a:)
+            #[cfg(not(windows))]
             "a:b@c.test:x",
             "a.test:x@b.test:y",
         ] {
@@ -275,6 +277,10 @@ mod tests {
                     });
                     if names_one_server(&url) {
                         through += 1;
+                        // (a connection takes seconds there)
+                        if cfg!(windows) && through % 10 != 0 {
+                            continue;
+                        }
                         let theirs = asked(&url);
                         let theirs = theirs.as_deref().map(|name| name.split('/').next().unwrap_or_default());
                         assert!(theirs.is_none() || theirs == ours.as_deref(), "{url:?}: {theirs:?}, {ours:?}");

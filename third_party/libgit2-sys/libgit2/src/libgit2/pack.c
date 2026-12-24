@@ -1672,3 +1672,160 @@ int git_pack_entry_find(
 	git_oid_cpy(&e->id, &found_oid);
 	return 0;
 }
+
+/*
+ * Simple Git Desktop: from here on the entries of a pack as they stand there
+ * (README.md, patch 31).
+ */
+int git_packfile_find_places(struct git_pack_file *p, git_packfile_place *places, size_t len)
+{
+	const unsigned char *crcs;
+	off64_t first = sizeof(struct git_pack_header), last;
+	uint32_t nth;
+	size_t i;
+	int error = 0;
+
+	if (git_mutex_lock(&p->lock) < 0)
+		return packfile_error("failed to get lock for git_packfile_find_places");
+
+	if (git_mutex_lock(&p->mwf.lock) < 0) {
+		git_mutex_unlock(&p->lock);
+		return packfile_error("failed to get lock for git_packfile_find_places");
+	}
+
+	if (p->mwf.fd == -1)
+		error = packfile_open_locked(p);
+
+	last = p->mwf.size - p->oid_size;
+	git_mutex_unlock(&p->mwf.lock);
+
+	if (error < 0)
+		goto done;
+
+	if (p->index_version != 2) {
+		error = GIT_ENOTFOUND;
+		goto done;
+	}
+
+	for (i = 0; i < len; i++) {
+		places[i].end = last;
+		places[i].found = 0;
+	}
+
+	crcs = (const unsigned char *)p->index_map.data + 8 + 4 * 256 + (size_t)p->num_objects * p->oid_size;
+
+	for (nth = 0; nth < p->num_objects; nth++) {
+		off64_t offset = nth_packed_object_offset_locked(p, nth);
+		size_t lo = 0, hi = len;
+
+		if (offset < first || offset >= last)
+			continue;
+
+		/* the first place that does not begin before this entry */
+		while (lo < hi) {
+			size_t mid = lo + (hi - lo) / 2;
+
+			if (places[mid].offset < offset)
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+
+		/* this entry is the end of the place before it */
+		if (lo > 0 && offset < places[lo - 1].end)
+			places[lo - 1].end = offset;
+
+		if (lo < len && places[lo].offset == offset) {
+			uint32_t crc;
+
+			memcpy(&crc, crcs + (size_t)nth * 4, sizeof(crc));
+			places[lo].found++;
+			places[lo].nth = nth;
+			places[lo].crc = ntohl(crc);
+		}
+	}
+
+	/* (where nothing was found, the end belongs to the place before, too) */
+	for (i = len; i > 1; i--) {
+		if (!places[i - 1].found && places[i - 1].end < places[i - 2].end)
+			places[i - 2].end = places[i - 1].end;
+	}
+
+done:
+	git_mutex_unlock(&p->lock);
+	return error;
+}
+
+int git_packfile_nth_id(git_oid *out, struct git_pack_file *p, uint32_t nth)
+{
+	int error = -1;
+
+	if (git_mutex_lock(&p->lock) < 0)
+		return packfile_error("failed to get lock for git_packfile_nth_id");
+
+	if (p->index_map.data && p->index_version == 2 && nth < p->num_objects)
+		error = git_oid_from_raw(out,
+			(const unsigned char *)p->index_map.data + 8 + 4 * 256 + (size_t)nth * p->oid_size,
+			p->oid_type);
+
+	git_mutex_unlock(&p->lock);
+	return error;
+}
+
+int git_packfile_read_entry_head(git_packfile_entry_head *out, struct git_pack_file *p, off64_t offset, off64_t end)
+{
+	git_mwindow *w_curs = NULL;
+	const unsigned char *name;
+	unsigned int left;
+	int error;
+
+	out->data = offset;
+
+	if ((error = git_packfile_unpack_header(&out->size, &out->type, p, &w_curs, &out->data)) < 0)
+		goto done;
+
+	switch (out->type) {
+	case GIT_OBJECT_COMMIT:
+	case GIT_OBJECT_TREE:
+	case GIT_OBJECT_BLOB:
+	case GIT_OBJECT_TAG:
+		break;
+	case GIT_PACKFILE_OFS_DELTA:
+		error = get_delta_base(&out->base_offset, p, &w_curs, &out->data, out->type, offset);
+		break;
+	case GIT_PACKFILE_REF_DELTA:
+		if ((name = pack_window_open(p, &w_curs, out->data, &left)) == NULL)
+			error = packfile_error("the entry is not complete");
+		else if ((error = git_oid_from_raw(&out->base_id, name, p->oid_type)) == 0)
+			out->data += p->oid_size;
+		break;
+	default:
+		error = packfile_error("unknown object type");
+	}
+
+	if (!error && out->data >= end)
+		error = packfile_error("the entry is not complete");
+
+done:
+	git_mwindow_close(&w_curs);
+	return error;
+}
+
+const unsigned char *git_packfile_bytes(
+	size_t *len,
+	struct git_pack_file *p,
+	git_mwindow **w_curs,
+	off64_t offset,
+	off64_t end)
+{
+	const unsigned char *bytes;
+	unsigned int left;
+
+	if ((bytes = pack_window_open(p, w_curs, offset, &left)) == NULL) {
+		packfile_error("the pack cannot be read");
+		return NULL;
+	}
+
+	*len = (off64_t)left < end - offset ? left : (size_t)(end - offset);
+	return bytes;
+}

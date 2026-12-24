@@ -89,6 +89,7 @@ typedef git_array_t(struct pack_chain_elem) git_dependency_chain;
 struct git_pack_entry {
 	off64_t offset;
 	git_oid id;
+	unsigned char type; /* only in the indexer (README.md, patch 60) */
 	struct git_pack_file *p;
 };
 
@@ -204,6 +205,44 @@ int git_pack_entry_find(
 		struct git_pack_file *p,
 		const git_oid *short_id,
 		size_t len);
+
+/*
+ * Simple Git Desktop: an entry of a pack as it stands there, for a pack that
+ * takes it over without unpacking it (README.md, patch 31).
+ */
+typedef struct {
+	off64_t offset; /* asked for */
+	off64_t end; /* where the next entry begins, or the checksum of the pack */
+	uint32_t nth; /* its number in the index, */
+	uint32_t crc; /* and the CRC-32 there of all its bytes */
+	uint32_t found; /* 1: an entry begins at `offset` */
+	void *payload;
+} git_packfile_place;
+
+typedef struct {
+	git_object_t type; /* one of GIT_PACKFILE_*_DELTA, too */
+	size_t size; /* unpacked: of the object, or of the delta */
+	off64_t data; /* where the compressed bytes begin */
+	off64_t base_offset; /* OFS_DELTA */
+	git_oid base_id; /* REF_DELTA */
+} git_packfile_entry_head;
+
+/*
+ * Fills in the places, which are sorted by their offset and have one each.
+ * GIT_ENOTFOUND when the index has no CRC (version 1).
+ */
+int git_packfile_find_places(struct git_pack_file *p, git_packfile_place *places, size_t len);
+int git_packfile_nth_id(git_oid *out, struct git_pack_file *p, uint32_t nth);
+int git_packfile_read_entry_head(git_packfile_entry_head *out, struct git_pack_file *p, off64_t offset, off64_t end);
+
+/* The bytes at `offset`, as many of those before `end` as a window has. */
+const unsigned char *git_packfile_bytes(
+		size_t *len,
+		struct git_pack_file *p,
+		git_mwindow **w_curs,
+		off64_t offset,
+		off64_t end);
+
 int git_pack_foreach_entry(
 		struct git_pack_file *p,
 		git_odb_foreach_cb cb,

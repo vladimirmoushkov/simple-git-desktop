@@ -18,6 +18,7 @@
 #include "repository.h"
 #include "http.h"
 #include "git2/sys/credential.h"
+#include "streams/socket.h"
 
 #include <wincrypt.h>
 #include <winhttp.h>
@@ -107,6 +108,54 @@ typedef enum {
 	GIT_WINHTTP_AUTH_DIGEST = 8
 } winhttp_authmechanism_t;
 
+/*
+ * Simple Git Desktop: what a request shares with WinHTTP's own threads. The
+ * session is an asynchronous one: every call that has to wait for the server
+ * is only begun, and `winhttp_wait` waits for its completion in slices, so
+ * that Cancel ends it at once. A cancelled wait closes the request's handle,
+ * which WinHTTP allows for asynchronous requests only, and leaves. WinHTTP can
+ * go on using what is in here until it says that the handle is gone
+ * (HANDLE_CLOSING): so all it reads or writes is in here, and whoever of the
+ * two is done last frees it. Nothing else may be touched on its threads (the
+ * message of an error belongs to a thread, too).
+ */
+#define EXCHANGE_BUFFER_SIZE 65536
+
+/*
+ * The one switch: 0 is the synchronous session of before. Each call then waits
+ * by itself on the caller's thread, with WinHTTP's limits, and Cancel is seen
+ * between two calls only. (No #if: both ways are always compiled.)
+ */
+static const int asynchronous = 1;
+
+/* Simple Git Desktop: of a push that may be sent again (as in http.c, patch 54) */
+#define PUSH_KEEP     (1024 * 1024)      /* usually */
+#define PUSH_KEEP_MAX (16 * 1024 * 1024) /* ... and at most */
+
+typedef struct {
+	volatile LONG owners;
+	/* the request's handle until somebody closes it */
+	PVOID volatile request;
+	/* set when the call that was begun has ended */
+	HANDLE completed;
+	/* how it ended: an error of WinHTTP or 0, and the bytes that moved */
+	DWORD error;
+	DWORD bytes;
+	/* why TLS failed (WINHTTP_CALLBACK_STATUS_FLAG_*) */
+	DWORD secure_failure;
+	/* counts what WinHTTP reports: the time a server may be silent begins again with each */
+	volatile LONG reports;
+	volatile LONG sending_request_reached;
+	volatile LONG another_certificate;
+	/*
+	 * The certificate accepted for this request so far (DER), kept until the request has been answered: WinHTTP
+	 * sends the later legs of an NTLM or Digest exchange, and resends after a 401, after WinHttpReceiveResponse, and
+	 * the certificate of each connection is compared with it in winhttp_status. Written only while no call runs.
+	 */
+	git_str accepted_certificate;
+	char buffer[EXCHANGE_BUFFER_SIZE];
+} winhttp_exchange;
+
 typedef struct {
 	git_smart_subtransport_stream parent;
 	const char *service;
@@ -118,19 +167,16 @@ typedef struct {
 	unsigned chunk_buffer_len;
 	HANDLE post_body;
 	DWORD post_body_len;
+	winhttp_exchange *exchange;
+	git_str push; /* Simple Git Desktop: what is pushed, while it can be sent again */
+	size_t keep; /* Simple Git Desktop: how much of it `push` may hold */
 	unsigned sent_request : 1,
 		received_response : 1,
 		chunked : 1,
-		status_sending_request_reached: 1,
-		another_certificate: 1;
-	/*
-	 * Simple Git Desktop: the certificate accepted for this request so far (DER), kept until the request has been answered: WinHTTP
-	 * sends the later legs of an NTLM or Digest exchange, and resends after a 401, from inside WinHttpReceiveResponse, and
-	 * the certificate of each connection is compared with it in winhttp_status.
-	 */
-	git_str accepted_certificate;
-	/* points at accepted_certificate while a request is being sent or answered (see winhttp_status) */
-	git_str *accepted;
+		is_push : 1,
+		is_ask : 1, /* the small request before a large push */
+		answered : 1, /* the answer to a push is there: nothing more is sent */
+		resend : 1; /* WinHTTP wants the request again, for its sign-in */
 } winhttp_stream;
 
 typedef struct {
@@ -381,6 +427,77 @@ static int certificate_check(winhttp_stream *s, int valid, git_str *accepted)
 	return error;
 }
 
+static void winhttp_exchange_release(winhttp_exchange *x)
+{
+	if (InterlockedDecrement(&x->owners) > 0)
+		return;
+
+	CloseHandle(x->completed);
+	git_str_dispose(&x->accepted_certificate);
+	git__free(x);
+}
+
+/* The request's handle is closed once, by whoever comes first. */
+static void winhttp_exchange_close(winhttp_exchange *x)
+{
+	HINTERNET request = InterlockedExchangePointer(&x->request, NULL);
+
+	if (request)
+		WinHttpCloseHandle(request);
+}
+
+/*
+ * WinHTTP cannot be told in the middle of a request that the server may be
+ * silent for longer, so it has no limit for an answer, and winhttp_wait has.
+ */
+static int winhttp_leave_silence_to_us(HINTERNET request)
+{
+	DWORD none = INFINITE;
+	/* (as in socket.c; older systems do not have it: the machine that is gone is noticed later there) */
+	struct { ULONG on, idle, interval; } probes = { 1, 60000, 3000 };
+
+	if (!WinHttpSetOption(request, WINHTTP_OPTION_RECEIVE_TIMEOUT, &none, sizeof(none)) ||
+	    !WinHttpSetOption(request, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &none, sizeof(none))) {
+		git_error_set(GIT_ERROR_OS, "failed to set timeouts for WinHTTP");
+		return -1;
+	}
+
+	WinHttpSetOption(request, 152 /* WINHTTP_OPTION_TCP_KEEPALIVE */, &probes, sizeof(probes));
+	return 0;
+}
+
+/* For a request that was just opened, after its limits were set. */
+static int winhttp_exchange_new(winhttp_stream *s)
+{
+	winhttp_exchange *x = git__calloc(1, sizeof(winhttp_exchange));
+	git_str none = GIT_STR_INIT;
+	DWORD_PTR context = (DWORD_PTR)x;
+
+	GIT_ERROR_CHECK_ALLOC(x);
+	x->accepted_certificate = none;
+	x->owners = 1;
+
+	if ((x->completed = CreateEventW(NULL, FALSE, FALSE, NULL)) == NULL) {
+		git_error_set(GIT_ERROR_OS, "failed to create an event");
+		git__free(x);
+		return -1;
+	}
+
+	/* From here on WinHTTP says when it is done with it (HANDLE_CLOSING). */
+	InterlockedIncrement(&x->owners);
+
+	if (!WinHttpSetOption(s->request, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof(context))) {
+		git_error_set(GIT_ERROR_OS, "failed to set the context of the request");
+		InterlockedDecrement(&x->owners);
+		winhttp_exchange_release(x);
+		return -1;
+	}
+
+	x->request = s->request;
+	s->exchange = x;
+	return asynchronous ? winhttp_leave_silence_to_us(s->request) : 0;
+}
+
 static void winhttp_stream_close(winhttp_stream *s)
 {
 	if (s->chunk_buffer) {
@@ -398,12 +515,119 @@ static void winhttp_stream_close(winhttp_stream *s)
 		s->request_uri = NULL;
 	}
 
-	if (s->request) {
+	if (s->exchange) {
+		winhttp_exchange_close(s->exchange);
+		winhttp_exchange_release(s->exchange);
+		s->exchange = NULL;
+		s->request = NULL;
+	} else if (s->request) {
 		WinHttpCloseHandle(s->request);
 		s->request = NULL;
 	}
 
 	s->sent_request = 0;
+	s->answered = 0;
+	s->resend = 0;
+}
+
+/*
+ * Simple Git Desktop: the end of a call that was begun (`begun` is what it
+ * returned). 0, or GIT_EUSER after a cancel, when the request is closed, or -1
+ * with the error of WinHTTP as the thread's last error. How long the server may
+ * be silent is asked here (README.md, patch 32), and ends with the error WinHTTP
+ * has for it; its own limits stay for the name, the connection and for sending.
+ * Only an answer (`for_answer`) may take a server that works longer: a request
+ * is sent from winhttp_stream_read, too, connection and TLS included.
+ */
+static int winhttp_wait(winhttp_stream *s, BOOL begun, bool for_answer)
+{
+	winhttp_exchange *x = s->exchange;
+	uint64_t start = git_time_monotonic();
+	LONG reports = x->reports;
+	uint64_t silent;
+	DWORD waited;
+	int error;
+
+	if (!begun)
+		return -1;
+
+	if (!asynchronous)
+		return 0;
+
+	while ((waited = WaitForSingleObject(x->completed, GIT_SERVER_WAIT_SLICE)) == WAIT_TIMEOUT) {
+		if (reports != x->reports) {
+			reports = x->reports;
+			start = git_time_monotonic();
+		}
+
+		silent = git_time_monotonic() - start;
+		error = git_server_wait__check(silent, for_answer ? git_socket_stream__timeout : 0);
+
+		if (!error && !for_answer && git_socket_stream__timeout > 0 &&
+		    silent >= (uint64_t)git_socket_stream__timeout)
+			error = GIT_TIMEOUT;
+
+		if (error < 0) {
+			winhttp_exchange_close(x);
+
+			if (error != GIT_TIMEOUT)
+				return error;
+
+			SetLastError(ERROR_WINHTTP_TIMEOUT);
+			return -1;
+		}
+	}
+
+	if (waited != WAIT_OBJECT_0) {
+		DWORD code = GetLastError();
+
+		winhttp_exchange_close(x);
+		SetLastError(code);
+		return -1;
+	}
+
+	SetLastError(x->error);
+	return x->error ? -1 : 0;
+}
+
+/* Before a call is begun: a transfer that never has to wait is asked, too. */
+static int winhttp_begin(winhttp_stream *s)
+{
+	winhttp_exchange *x = s->exchange;
+	int error;
+
+	if ((error = git_server_wait__check(0, 0)) < 0) {
+		winhttp_exchange_close(x);
+		return error;
+	}
+
+	/* (closed after a cancel or by winhttp_status: the handle is not used again) */
+	if (!x->request) {
+		SetLastError(ERROR_WINHTTP_OPERATION_CANCELLED);
+		return -1;
+	}
+
+	ResetEvent(x->completed);
+	x->error = 0;
+	x->bytes = 0;
+	x->secure_failure = 0;
+	return 0;
+}
+
+/* Where a call says how many bytes it moved: an asynchronous one in winhttp_status, and nowhere else. */
+static DWORD *moved_bytes(winhttp_stream *s)
+{
+	return asynchronous ? NULL : &s->exchange->bytes;
+}
+
+static int winhttp_receive_response(winhttp_stream *s)
+{
+	int error;
+
+	if ((error = winhttp_begin(s)) < 0)
+		return error;
+
+	return winhttp_wait(s, WinHttpReceiveResponse(s->request, 0), true);
 }
 
 static int apply_credentials(
@@ -492,13 +716,19 @@ static int winhttp_stream_connect(winhttp_stream *s)
 	}
 
 	/* Never attempt default credentials; we'll provide them explicitly. */
-	if (!WinHttpSetOption(s->request, WINHTTP_OPTION_AUTOLOGON_POLICY, &autologon_policy, sizeof(DWORD)))
-		return -1;
+	if (!WinHttpSetOption(s->request, WINHTTP_OPTION_AUTOLOGON_POLICY, &autologon_policy, sizeof(DWORD))) {
+		/* Simple Git Desktop: upstream left the request open, and the next call went on without the setting */
+		git_error_set(GIT_ERROR_OS, "could not configure logon policy");
+		goto on_error;
+	}
 
 	if (!WinHttpSetTimeouts(s->request, default_timeout, default_connect_timeout, default_timeout, default_timeout)) {
 		git_error_set(GIT_ERROR_OS, "failed to set timeouts for WinHTTP");
 		goto on_error;
 	}
+
+	if (winhttp_exchange_new(s) < 0)
+		goto on_error;
 
 	proxy_opts = &t->owner->connect_opts.proxy_opts;
 	if (proxy_opts->type == GIT_PROXY_AUTO) {
@@ -821,8 +1051,12 @@ static int parse_unauthorized_response(
  * Simple Git Desktop: a WinHTTP operation that failed. A timeout (ERROR_WINHTTP_TIMEOUT) is GIT_TIMEOUT, so the caller
  * tells it by the code and not by the words of a system message; anything else is the usual OS error.
  */
-static int winhttp_failure(const char *what, DWORD code)
+static int winhttp_failure(int error, const char *what, DWORD code)
 {
+	/* (its message is set) */
+	if (error == GIT_EUSER)
+		return error;
+
 	if (code == ERROR_WINHTTP_TIMEOUT) {
 		git_error_set(GIT_ERROR_HTTP, "the request timed out (%s)", what);
 		return GIT_TIMEOUT;
@@ -838,13 +1072,16 @@ static int winhttp_failure(const char *what, DWORD code)
  * after a replayed POST, say) makes the write fail with "The parameter is incorrect"; the answer is what the person needs.
  * When the response can be read and is not a 200, the error is the usual "request failed with status code".
  */
-static int winhttp_write_failure(HINTERNET request, const char *what, DWORD code)
+static int winhttp_write_failure(winhttp_stream *s, int error, const char *what, DWORD code)
 {
 	DWORD status_code = 0, status_code_length = sizeof(status_code);
 
+	if (error == GIT_EUSER)
+		return error;
+
 	if (code != ERROR_WINHTTP_TIMEOUT &&
-		WinHttpReceiveResponse(request, 0) &&
-		WinHttpQueryHeaders(request,
+		(error = winhttp_receive_response(s)) == 0 &&
+		WinHttpQueryHeaders(s->request,
 			WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
 			WINHTTP_HEADER_NAME_BY_INDEX,
 			&status_code, &status_code_length,
@@ -854,44 +1091,130 @@ static int winhttp_write_failure(HINTERNET request, const char *what, DWORD code
 		return -1;
 	}
 
-	return winhttp_failure(what, code);
+	return winhttp_failure(error, what, code);
 }
 
-static int write_chunk(HINTERNET request, const char *buffer, size_t len)
+/*
+ * Simple Git Desktop: waits for the answer to a push. With NTLM, Negotiate and
+ * Digest WinHTTP can want the whole request again on the same handle, because
+ * the server has only gone on with the sign-in.
+ */
+static int push_receive(winhttp_stream *s)
 {
-	DWORD bytes_written;
-	git_str buf = GIT_STR_INIT;
+	int error = winhttp_receive_response(s);
 
-	/* Chunk header */
-	git_str_printf(&buf, "%"PRIXZ"\r\n", len);
-
-	if (git_str_oom(&buf))
-		return -1;
-
-	if (!WinHttpWriteData(request,
-		git_str_cstr(&buf),	(DWORD)git_str_len(&buf),
-		&bytes_written)) {
-		git_str_dispose(&buf);
-		return winhttp_write_failure(request, "failed to write chunk header", GetLastError());
+	if (error == -1 && GetLastError() == ERROR_WINHTTP_RESEND_REQUEST) {
+		s->resend = 1;
+		error = 0;
 	}
 
-	git_str_dispose(&buf);
+	if (!error)
+		s->answered = 1;
 
-	/* Chunk body */
-	if (!WinHttpWriteData(request,
-		buffer, (DWORD)len,
-		&bytes_written)) {
-		return winhttp_write_failure(request, "failed to write chunk", GetLastError());
+	return error;
+}
+
+/* One part of a push. When it can't be sent the server may have answered already, and that says why. */
+static int push_buffer(winhttp_stream *s, size_t len, const char *what)
+{
+	winhttp_exchange *x = s->exchange;
+	DWORD code;
+	int error;
+
+	if (s->answered)
+		return 0;
+
+	if ((error = winhttp_begin(s)) == 0) {
+		if (!s->is_ask)
+			git_server_wait__tell(GIT_SERVER_WAIT_PUSH_SENDING);
+
+		error = winhttp_wait(s, WinHttpWriteData(s->request, x->buffer, (DWORD)len, moved_bytes(s)), false);
 	}
 
-	/* Chunk footer */
-	if (!WinHttpWriteData(request,
-		"\r\n", 2,
-		&bytes_written)) {
-		return winhttp_write_failure(request, "failed to write chunk footer", GetLastError());
+	if (!error) {
+		GIT_ASSERT(x->bytes == (DWORD)len);
+		return 0;
+	}
+
+	code = GetLastError();
+
+	if (error == GIT_EUSER || code == ERROR_WINHTTP_TIMEOUT)
+		return winhttp_failure(error, what, code);
+
+	if ((error = push_receive(s)) == 0 || error == GIT_EUSER)
+		return error;
+
+	return winhttp_failure(-1, what, code);
+}
+
+/* Sends what is in the exchange's buffer. */
+static int send_buffer(winhttp_stream *s, size_t len, const char *what)
+{
+	winhttp_exchange *x = s->exchange;
+	int error;
+
+	if (s->is_push)
+		return push_buffer(s, len, what);
+
+	if ((error = winhttp_begin(s)) < 0 ||
+	    (error = winhttp_wait(s, WinHttpWriteData(s->request, x->buffer, (DWORD)len, moved_bytes(s)), false)) < 0)
+		return winhttp_write_failure(s, error, what, GetLastError());
+
+	GIT_ASSERT(x->bytes == (DWORD)len);
+	return 0;
+}
+
+/* Fills the exchange's buffer, and sends it whenever it is full. */
+static int send_buffered(winhttp_stream *s, size_t *filled, const char *data, size_t len, const char *what)
+{
+	int error;
+
+	while (len > 0) {
+		size_t part = min(EXCHANGE_BUFFER_SIZE - *filled, len);
+
+		memcpy(s->exchange->buffer + *filled, data, part);
+		*filled += part;
+		data += part;
+		len -= part;
+
+		if (*filled == EXCHANGE_BUFFER_SIZE) {
+			if ((error = send_buffer(s, *filled, what)) < 0)
+				return error;
+
+			*filled = 0;
+		}
 	}
 
 	return 0;
+}
+
+static int send_data(winhttp_stream *s, const char *data, size_t len)
+{
+	size_t filled = 0;
+	int error;
+
+	if ((error = send_buffered(s, &filled, data, len, "failed to write data")) < 0)
+		return error;
+
+	return filled ? send_buffer(s, filled, "failed to write data") : 0;
+}
+
+/* (its size, its bytes and its end in one piece: one wait for each chunk) */
+static int write_chunk(winhttp_stream *s, const char *buffer, size_t len)
+{
+	const char *what = "failed to write chunk";
+	char header[32];
+	size_t filled = 0;
+	int error;
+
+	p_snprintf(header, sizeof(header), "%"PRIXZ"\r\n", len);
+
+	if ((error = send_buffered(s, &filled, header, strlen(header), what)) < 0 ||
+	    (error = send_buffered(s, &filled, buffer, len, what)) < 0 ||
+	    (error = send_buffered(s, &filled, "\r\n", 2, what)) < 0)
+		return error;
+
+	return filled ? send_buffer(s, filled, what) : 0;
 }
 
 static int winhttp_close_connection(winhttp_subtransport *t)
@@ -919,45 +1242,53 @@ static int winhttp_close_connection(winhttp_subtransport *t)
 	return ret;
 }
 
+/* Simple Git Desktop: why TLS failed, said on the thread that waited. */
+static void set_secure_failure(DWORD status)
+{
+	if ((status & WINHTTP_CALLBACK_STATUS_FLAG_CERT_CN_INVALID))
+		git_error_set(GIT_ERROR_HTTP, "SSL certificate issued for different common name");
+	else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_CERT_DATE_INVALID))
+		git_error_set(GIT_ERROR_HTTP, "SSL certificate has expired");
+	else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CA))
+		git_error_set(GIT_ERROR_HTTP, "SSL certificate signed by unknown CA");
+	else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CERT))
+		git_error_set(GIT_ERROR_HTTP, "SSL certificate is invalid");
+	else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_CERT_REV_FAILED))
+		git_error_set(GIT_ERROR_HTTP, "certificate revocation check failed");
+	else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_CERT_REVOKED))
+		git_error_set(GIT_ERROR_HTTP, "SSL certificate was revoked");
+	else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR))
+		git_error_set(GIT_ERROR_HTTP, "security libraries could not be loaded");
+	else
+		git_error_set(GIT_ERROR_HTTP, "unknown security error %lu", status);
+}
+
+/* Simple Git Desktop: runs on WinHTTP's threads, so it touches the exchange only (see there). */
 static void CALLBACK winhttp_status(
-	HINTERNET connection,
+	HINTERNET handle,
 	DWORD_PTR ctx,
 	DWORD code,
 	LPVOID info,
 	DWORD info_len)
 {
-	DWORD status;
+	winhttp_exchange *x = (winhttp_exchange *)ctx;
 
-	GIT_UNUSED(connection);
-	GIT_UNUSED(info_len);
+	/* (the connection's handle has none) */
+	if (!x)
+		return;
+
+	InterlockedIncrement(&x->reports);
 
 	switch (code) {
 		case WINHTTP_CALLBACK_STATUS_SECURE_FAILURE:
-			status = *((DWORD *)info);
-
-			if ((status & WINHTTP_CALLBACK_STATUS_FLAG_CERT_CN_INVALID))
-				git_error_set(GIT_ERROR_HTTP, "SSL certificate issued for different common name");
-			else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_CERT_DATE_INVALID))
-				git_error_set(GIT_ERROR_HTTP, "SSL certificate has expired");
-			else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CA))
-				git_error_set(GIT_ERROR_HTTP, "SSL certificate signed by unknown CA");
-			else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CERT))
-				git_error_set(GIT_ERROR_HTTP, "SSL certificate is invalid");
-			else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_CERT_REV_FAILED))
-				git_error_set(GIT_ERROR_HTTP, "certificate revocation check failed");
-			else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_CERT_REVOKED))
-				git_error_set(GIT_ERROR_HTTP, "SSL certificate was revoked");
-			else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR))
-				git_error_set(GIT_ERROR_HTTP, "security libraries could not be loaded");
-			else
-				git_error_set(GIT_ERROR_HTTP, "unknown security error %lu", status);
-
+			x->secure_failure = *((DWORD *)info);
 			break;
 
 		case WINHTTP_CALLBACK_STATUS_SENDING_REQUEST: {
-			winhttp_stream *s = (winhttp_stream *) ctx;
+			PCERT_CONTEXT cert_ctx = NULL;
+			DWORD cert_ctx_size = sizeof(cert_ctx);
 
-			s->status_sending_request_reached = 1;
+			InterlockedExchange(&x->sending_request_reached, 1);
 
 			/*
 			 * Simple Git Desktop: when the request is sent again after a certificate was accepted (its checks are off then,
@@ -966,29 +1297,52 @@ static void CALLBACK winhttp_status(
 			 * A proxy that has not opened TLS yet answers ERROR_WINHTTP_INCORRECT_HANDLE_STATE: nothing to compare
 			 * then, and the check after the request stays.
 			 */
-			if (s->accepted && s->accepted->size > 0 && s->request) {
-				PCERT_CONTEXT cert_ctx = NULL;
-				DWORD cert_ctx_size = sizeof(cert_ctx);
+			if (x->accepted_certificate.size > 0 &&
+			    WinHttpQueryOption(handle, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert_ctx, &cert_ctx_size) &&
+			    cert_ctx) {
+				int same = (x->accepted_certificate.size == cert_ctx->cbCertEncoded &&
+					memcmp(x->accepted_certificate.ptr, cert_ctx->pbCertEncoded, cert_ctx->cbCertEncoded) == 0);
 
-				if (WinHttpQueryOption(s->request, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert_ctx, &cert_ctx_size) &&
-					cert_ctx) {
-					int same = (s->accepted->size == cert_ctx->cbCertEncoded &&
-						memcmp(s->accepted->ptr, cert_ctx->pbCertEncoded, s->accepted->size) == 0);
+				CertFreeCertificateContext(cert_ctx);
 
-					CertFreeCertificateContext(cert_ctx);
-
-					if (!same) {
-						HINTERNET request = s->request;
-
-						s->another_certificate = 1;
-						s->request = NULL;
-						WinHttpCloseHandle(request);
-					}
+				if (!same) {
+					InterlockedExchange(&x->another_certificate, 1);
+					winhttp_exchange_close(x);
 				}
 			}
 
 			break;
 		}
+
+		case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
+		case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+			SetEvent(x->completed);
+			break;
+
+		case WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE:
+			x->bytes = *((DWORD *)info);
+			SetEvent(x->completed);
+			break;
+
+		case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
+			x->bytes = info_len;
+			SetEvent(x->completed);
+			break;
+
+		case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
+			x->error = ((WINHTTP_ASYNC_RESULT *)info)->dwError;
+			if (!x->error)
+				x->error = ERROR_WINHTTP_INTERNAL_ERROR;
+			SetEvent(x->completed);
+			break;
+
+		case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
+			/* the last one; nobody is left waiting for a request that is gone */
+			if (!x->error)
+				x->error = ERROR_WINHTTP_OPERATION_CANCELLED;
+			SetEvent(x->completed);
+			winhttp_exchange_release(x);
+			break;
 	}
 }
 
@@ -1082,13 +1436,14 @@ static int winhttp_connect(
 	 * names one, which every request then sets (`winhttp_stream_connect`). With
 	 * upstream's WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, "no proxy" meant the one of
 	 * the machine (`netsh winhttp set proxy`), which Git does not read.
+	 * Asynchronous, so that Cancel ends a wait (see winhttp_exchange).
 	 */
 	t->session = WinHttpOpen(
 		wide_ua,
 		WINHTTP_ACCESS_TYPE_NO_PROXY,
 		WINHTTP_NO_PROXY_NAME,
 		WINHTTP_NO_PROXY_BYPASS,
-		0);
+		asynchronous ? WINHTTP_FLAG_ASYNC : 0);
 
 	if (!t->session) {
 		git_error_set(GIT_ERROR_OS, "failed to init WinHTTP");
@@ -1132,7 +1487,9 @@ static int winhttp_connect(
 	if (WinHttpSetStatusCallback(
 			t->connection,
 			winhttp_status,
-			WINHTTP_CALLBACK_FLAG_SECURE_FAILURE | WINHTTP_CALLBACK_FLAG_SEND_REQUEST,
+			WINHTTP_CALLBACK_FLAG_SECURE_FAILURE | WINHTTP_CALLBACK_FLAG_SEND_REQUEST |
+				WINHTTP_CALLBACK_FLAG_RESOLVE_NAME | WINHTTP_CALLBACK_FLAG_CONNECT_TO_SERVER |
+				WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
 			0
 		) == WINHTTP_INVALID_STATUS_CALLBACK) {
 		git_error_set(GIT_ERROR_OS, "failed to set status callback");
@@ -1155,8 +1512,7 @@ on_error:
 
 static int do_send_request(winhttp_stream *s, size_t len, bool chunked)
 {
-	int attempts;
-	bool success;
+	int attempts, error = -1;
 
 	if (len > DWORD_MAX) {
 		SetLastError(ERROR_NOT_ENOUGH_MEMORY);
@@ -1164,23 +1520,20 @@ static int do_send_request(winhttp_stream *s, size_t len, bool chunked)
 	}
 
 	for (attempts = 0; attempts < 5; attempts++) {
-		if (chunked) {
-			success = WinHttpSendRequest(s->request,
-				WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-				WINHTTP_NO_REQUEST_DATA, 0,
-				WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH, (DWORD_PTR)s);
-		} else {
-			success = WinHttpSendRequest(s->request,
-				WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-				WINHTTP_NO_REQUEST_DATA, 0,
-				(DWORD)len, (DWORD_PTR)s);
-		}
+		if ((error = winhttp_begin(s)) < 0)
+			return error;
 
-		if (success || GetLastError() != (DWORD)SEC_E_BUFFER_TOO_SMALL)
+		error = winhttp_wait(s, WinHttpSendRequest(s->request,
+			WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+			WINHTTP_NO_REQUEST_DATA, 0,
+			chunked ? WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH : (DWORD)len,
+			(DWORD_PTR)s->exchange), false);
+
+		if (error != -1 || GetLastError() != (DWORD)SEC_E_BUFFER_TOO_SMALL)
 			break;
 	}
 
-	return success ? 0 : -1;
+	return error;
 }
 
 static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_str *accepted)
@@ -1196,21 +1549,24 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
 		request_failed = 0;
 		if ((error = do_send_request(s, len, chunked)) < 0) {
 			send_request_error = GetLastError();
+			if (error == GIT_EUSER)
+				return error;
 			request_failed = 1;
 			switch (send_request_error) {
 				case ERROR_WINHTTP_SECURE_FAILURE:
 					cert_valid = 0;
+					set_secure_failure(s->exchange->secure_failure);
 					break;
 				case ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED:
 					client_cert_requested = 1;
 					break;
 				default:
-					if (s->another_certificate) {
+					if (s->exchange->another_certificate) {
 						git_error_set(GIT_ERROR_HTTP, "the server presented another certificate than the one that was accepted");
 						return GIT_ECERTIFICATE;
 					}
 
-					return winhttp_failure("failed to send request", send_request_error);
+					return winhttp_failure(error, "failed to send request", send_request_error);
 			}
 		}
 
@@ -1220,7 +1576,7 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
 		 * since the request wasn't able to complete (e.g. proxy auth required)
 		 */
 		if (!cert_valid ||
-			(!request_failed && s->status_sending_request_reached)) {
+			(!request_failed && s->exchange->sending_request_reached)) {
 			git_error_clear();
 			if ((error = certificate_check(s, cert_valid, accepted)) < 0) {
 				if (git_error_last()->klass == GIT_ERROR_NONE)
@@ -1257,23 +1613,10 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
 	return error;
 }
 
-static int send_request_with(winhttp_stream *s, size_t len, bool chunked, git_str *accepted)
-{
-	int error;
-
-	s->another_certificate = 0;
-	/* not reset afterwards: the callback checks the later legs of the exchange (WinHttpReceiveResponse) too */
-	s->accepted = accepted;
-	error = send_request_loop(s, len, chunked, accepted);
-
-	return error;
-}
-
 static int send_request(winhttp_stream *s, size_t len, bool chunked)
 {
-	/* each request starts with no accepted certificate; what it accepts stays until it has been answered */
-	git_str_clear(&s->accepted_certificate);
-	return send_request_with(s, len, chunked, &s->accepted_certificate);
+	/* each request starts with no accepted certificate (its exchange is new); what it accepts stays until it has been answered */
+	return send_request_loop(s, len, chunked, &s->exchange->accepted_certificate);
 }
 
 /*
@@ -1353,6 +1696,37 @@ static int acquire_credentials(
 	return error;
 }
 
+/*
+ * Simple Git Desktop: the answer to a push leads elsewhere. It is never
+ * followed; one to another server is refused by its address, as in http.c.
+ */
+static int push_redirected(winhttp_subtransport *t, const char *location)
+{
+	git_net_url moved = GIT_NET_URL_INIT;
+	int error = git_net_url_dup(&moved, &t->server.url);
+
+	if (!error)
+		error = git_net_url_apply_redirect(&moved, location, true, NULL);
+
+	git_net_url_dispose(&moved);
+
+	if (!error)
+		git_error_set(GIT_ERROR_HTTP, "unexpected redirect");
+
+	return -1;
+}
+
+/*
+ * Simple Git Desktop: a new session has no connection of the old one. A server
+ * that refuses a push may close its connection without a word, and the push must
+ * not be sent into that.
+ */
+static int push_reconnect(winhttp_subtransport *t)
+{
+	winhttp_close_connection(t);
+	return winhttp_connect(t);
+}
+
 static int winhttp_stream_read(
 	git_smart_subtransport_stream *stream,
 	char *buffer,
@@ -1361,7 +1735,6 @@ static int winhttp_stream_read(
 {
 	winhttp_stream *s = (winhttp_stream *)stream;
 	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
-	DWORD dw_bytes_read;
 	char replay_count = 0;
 	int error;
 
@@ -1377,13 +1750,16 @@ replay:
 		return -1;
 
 	if (!s->received_response) {
-		DWORD status_code, status_code_length, content_type_length, bytes_written;
+		DWORD status_code, status_code_length, content_type_length;
 		char expected_content_type_8[MAX_CONTENT_TYPE_LEN];
 		wchar_t expected_content_type[MAX_CONTENT_TYPE_LEN], content_type[MAX_CONTENT_TYPE_LEN];
 
+		if (s->is_push)
+			git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
+
 		if (!s->sent_request) {
 
-			if ((error = send_request(s, s->post_body_len, false)) < 0)
+			if ((error = send_request(s, s->is_push ? s->push.size : s->post_body_len, false)) < 0)
 				return error;
 
 			s->sent_request = 1;
@@ -1394,17 +1770,18 @@ replay:
 
 			/* Flush, if necessary */
 			if (s->chunk_buffer_len > 0 &&
-				write_chunk(s->request, s->chunk_buffer, s->chunk_buffer_len) < 0)
-				return -1;
+				(error = write_chunk(s, s->chunk_buffer, s->chunk_buffer_len)) < 0)
+				return error;
 
 			s->chunk_buffer_len = 0;
 
 			/* Write the final chunk. */
-			if (!WinHttpWriteData(s->request,
-				"0\r\n\r\n", 5,
-				&bytes_written)) {
-				return winhttp_write_failure(s->request, "failed to write final chunk", GetLastError());
-			}
+			if ((error = send_data(s, "0\r\n\r\n", 5)) < 0)
+				return error;
+		}
+		else if (s->is_push) {
+			if ((error = send_data(s, s->push.ptr, s->push.size)) < 0)
+				return error;
 		}
 		else if (s->post_body) {
 			char *buffer;
@@ -1421,8 +1798,6 @@ replay:
 			GIT_ERROR_CHECK_ALLOC(buffer);
 
 			while (len > 0) {
-				DWORD bytes_written;
-
 				if (!ReadFile(s->post_body, buffer,
 					min(CACHED_POST_BODY_BUF_SIZE, len),
 					&bytes_read, NULL) ||
@@ -1432,14 +1807,12 @@ replay:
 					return -1;
 				}
 
-				if (!WinHttpWriteData(s->request, buffer,
-					bytes_read, &bytes_written)) {
+				if ((error = send_data(s, buffer, bytes_read)) < 0) {
 					git__free(buffer);
-					return winhttp_write_failure(s->request, "failed to write data", GetLastError());
+					return error;
 				}
 
 				len -= bytes_read;
-				GIT_ASSERT(bytes_read == bytes_written);
 			}
 
 			git__free(buffer);
@@ -1449,8 +1822,32 @@ replay:
 			s->post_body = NULL;
 		}
 
-		if (!WinHttpReceiveResponse(s->request, 0)) {
-			return winhttp_failure("failed to receive response", GetLastError());
+		/* Simple Git Desktop: now the server has all of a push, and checks it */
+		if (s->is_push && !s->is_ask && !s->answered) {
+			git_server_wait__tell(GIT_SERVER_WAIT_PUSH_SENT);
+			git_server_wait__tell(GIT_SERVER_WAIT_WORKS);
+		}
+
+		if (!s->answered &&
+		    (error = s->is_push ? push_receive(s) : winhttp_receive_response(s)) < 0)
+			return winhttp_failure(error, "failed to receive response", GetLastError());
+
+		if (s->resend) {
+			s->resend = 0;
+			s->answered = 0;
+
+			/* Simple Git Desktop: whoever asks for a sign-in has taken nothing. */
+			if (!s->is_ask)
+				git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
+
+			/* (a large push is out, and is not kept) */
+			if (s->chunked) {
+				git_error_set(GIT_ERROR_HTTP, "unexpected authentication failure");
+				return GIT_EAUTH;
+			}
+
+			s->sent_request = 0;
+			goto replay;
 		}
 
 		/* Verify that we got a 200 back */
@@ -1470,11 +1867,11 @@ replay:
 		 * as part of their DoS mitigation strategy. Check first to see if we
 		 * have a redirect status code, and that we haven't already streamed
 		 * a post body. (We can't replay a streamed POST.) */
-		if (!s->chunked &&
+		if ((!s->chunked || s->is_push) &&
 			(HTTP_STATUS_MOVED == status_code ||
 			 HTTP_STATUS_REDIRECT == status_code ||
 			 (HTTP_STATUS_REDIRECT_METHOD == status_code &&
-			  get_verb == s->verb) ||
+			  (get_verb == s->verb || s->is_push)) ||
 			 HTTP_STATUS_REDIRECT_KEEP_VERB == status_code ||
 			 HTTP_STATUS_PERMANENT_REDIRECT == status_code)) {
 
@@ -1518,6 +1915,12 @@ replay:
 			}
 
 			git__free(location);
+
+			if (s->is_push) {
+				error = push_redirected(t, location8);
+				git__free(location8);
+				return error;
+			}
 
 			/* Replay the request */
 			winhttp_stream_close(s);
@@ -1574,6 +1977,17 @@ replay:
 			goto replay;
 		}
 
+		/* Simple Git Desktop: whoever asks for a sign-in has taken nothing. A large push is out, and is not kept. */
+		if (s->is_push && (status_code == HTTP_STATUS_DENIED || status_code == HTTP_STATUS_PROXY_AUTH_REQ)) {
+			if (!s->is_ask)
+				git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
+
+			if (s->chunked) {
+				git_error_set(GIT_ERROR_HTTP, "request failed with status code: %lu", status_code);
+				return -1;
+			}
+		}
+
 		/* Handle authentication failures */
 		if (status_code == HTTP_STATUS_DENIED) {
 			git_str address = GIT_STR_INIT;
@@ -1594,6 +2008,10 @@ replay:
 			} else if (!error) {
 				GIT_ASSERT(t->server.cred);
 				winhttp_stream_close(s);
+
+				if (s->is_push && push_reconnect(t) < 0)
+					return -1;
+
 				goto replay;
 			}
 		} else if (status_code == HTTP_STATUS_PROXY_AUTH_REQ) {
@@ -1609,14 +2027,58 @@ replay:
 			} else if (!error) {
 				GIT_ASSERT(t->proxy.cred);
 				winhttp_stream_close(s);
+
+				if (s->is_push && push_reconnect(t) < 0)
+					return -1;
+
 				goto replay;
 			}
+		}
+
+		/*
+		 * Simple Git Desktop: as in http.c, a server that limits requests says when it takes the first question again (the
+		 * only GET). A proxy's answer to CONNECT can't be told apart from the server's here, so with a proxy for https
+		 * nothing is said.
+		 */
+		if (status_code == 429 && s->verb == get_verb &&
+		    !(t->proxy.url.host && !git__strcmp(t->server.url.scheme, "https"))) {
+			wchar_t header[65];
+			char retry_after[65];
+			DWORD header_length = sizeof(header), index = 0, i;
+
+			retry_after[0] = '\0';
+
+			/* the last one counts; one that is long or not printable counts as none */
+			for (;;) {
+				BOOL fits = WinHttpQueryHeaders(s->request, WINHTTP_QUERY_RETRY_AFTER,
+					WINHTTP_HEADER_NAME_BY_INDEX, header, &header_length, &index);
+
+				if (!fits) {
+					if (GetLastError() == ERROR_INSUFFICIENT_BUFFER)
+						retry_after[0] = '\0';
+					break;
+				}
+
+				for (i = 0; i < header_length / sizeof(wchar_t) && header[i] >= 0x20 && header[i] <= 0x7e; i++)
+					retry_after[i] = (char)header[i];
+
+				retry_after[i == header_length / sizeof(wchar_t) ? i : 0] = '\0';
+				header_length = sizeof(header);
+			}
+
+			git_error_set(GIT_ERROR_HTTP, "request failed with status code: %lu [first question; Retry-After: %s]",
+				status_code, retry_after);
+			return -1;
 		}
 
 		if (HTTP_STATUS_OK != status_code) {
 			git_error_set(GIT_ERROR_HTTP, "request failed with status code: %lu", status_code);
 			return -1;
 		}
+
+		/* Simple Git Desktop: the small request settles the sign-in only */
+		if (s->is_ask)
+			goto received;
 
 		/* Verify that we got the correct content-type back */
 		if (post_verb == s->verb)
@@ -1645,18 +2107,20 @@ replay:
 			return -1;
 		}
 
+received:
 		s->received_response = 1;
 	}
 
-	if (!WinHttpReadData(s->request,
-		(LPVOID)buffer,
-		(DWORD)buf_size,
-		&dw_bytes_read))
-	{
-		return winhttp_failure("failed to read data", GetLastError());
-	}
+	/* (without the number of bytes: an asynchronous request says it in winhttp_status) */
+	if ((error = winhttp_begin(s)) < 0 ||
+	    (error = winhttp_wait(s, WinHttpReadData(s->request,
+			s->exchange->buffer,
+			(DWORD)min(buf_size, EXCHANGE_BUFFER_SIZE),
+			moved_bytes(s)), true)) < 0)
+		return winhttp_failure(error, "failed to read data", GetLastError());
 
-	*bytes_read = dw_bytes_read;
+	memcpy(buffer, s->exchange->buffer, s->exchange->bytes);
+	*bytes_read = s->exchange->bytes;
 
 	return 0;
 }
@@ -1667,7 +2131,6 @@ static int winhttp_stream_write_single(
 	size_t len)
 {
 	winhttp_stream *s = (winhttp_stream *)stream;
-	DWORD bytes_written;
 	int error;
 
 	if (!s->request && winhttp_stream_connect(s) < 0)
@@ -1684,16 +2147,7 @@ static int winhttp_stream_write_single(
 
 	s->sent_request = 1;
 
-	if (!WinHttpWriteData(s->request,
-			(LPCVOID)buffer,
-			(DWORD)len,
-			&bytes_written)) {
-		return winhttp_failure("failed to write data", GetLastError());
-	}
-
-	GIT_ASSERT((DWORD)len == bytes_written);
-
-	return 0;
+	return send_data(s, buffer, len);
 }
 
 static int put_uuid_string(LPWSTR buffer, size_t buffer_len_cch)
@@ -1826,15 +2280,15 @@ static int winhttp_stream_write_chunked(
 	if (len > CACHED_POST_BODY_BUF_SIZE) {
 		/* Flush, if necessary */
 		if (s->chunk_buffer_len > 0) {
-			if (write_chunk(s->request, s->chunk_buffer, s->chunk_buffer_len) < 0)
-				return -1;
+			if ((error = write_chunk(s, s->chunk_buffer, s->chunk_buffer_len)) < 0)
+				return error;
 
 			s->chunk_buffer_len = 0;
 		}
 
 		/* Write chunk directly */
-		if (write_chunk(s->request, buffer, len) < 0)
-			return -1;
+		if ((error = write_chunk(s, buffer, len)) < 0)
+			return error;
 	}
 	else {
 		/* Append as much to the buffer as we can */
@@ -1852,8 +2306,8 @@ static int winhttp_stream_write_chunked(
 
 		/* Is the buffer full? If so, then flush */
 		if (CACHED_POST_BODY_BUF_SIZE == s->chunk_buffer_len) {
-			if (write_chunk(s->request, s->chunk_buffer, s->chunk_buffer_len) < 0)
-				return -1;
+			if ((error = write_chunk(s, s->chunk_buffer, s->chunk_buffer_len)) < 0)
+				return error;
 
 			s->chunk_buffer_len = 0;
 
@@ -1873,8 +2327,7 @@ static void winhttp_stream_free(git_smart_subtransport_stream *stream)
 	winhttp_stream *s = (winhttp_stream *)stream;
 
 	winhttp_stream_close(s);
-	s->accepted = NULL;
-	git_str_dispose(&s->accepted_certificate);
+	git_str_dispose(&s->push);
 	git__free(s);
 }
 
@@ -1892,14 +2345,92 @@ static int winhttp_stream_alloc(winhttp_subtransport *t, winhttp_stream **stream
 	s->parent.read = winhttp_stream_read;
 	s->parent.write = winhttp_stream_write_single;
 	s->parent.free = winhttp_stream_free;
-	{
-		git_str none = GIT_STR_INIT;
-		s->accepted_certificate = none;
-	}
+
+	git_str_init(&s->push, 0);
 
 	*stream = s;
 
 	return 0;
+}
+
+/*
+ * Simple Git Desktop: what is pushed (README.md, patch 55), as in http.c: up to
+ * `keep` bytes are collected and go as one request, which goes again when the
+ * answer asks for a sign-in. Before a larger push a request of 4 bytes settles
+ * the sign-in, and the push goes out once. The 4 bytes change nothing, so they
+ * may go again when a connection turns out to be closed.
+ */
+static int push_ask(winhttp_stream *s)
+{
+	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
+	int error, tries = 0;
+
+	git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
+
+	do {
+		winhttp_stream *ask;
+		char buffer[256];
+		size_t len = 1;
+		bool settled;
+
+		if ((error = winhttp_stream_alloc(t, &ask)) < 0)
+			return error;
+
+		ask->service = s->service;
+		ask->service_url = s->service_url;
+		ask->verb = s->verb;
+		ask->is_push = 1;
+		ask->is_ask = 1;
+
+		if ((error = git_str_puts(&ask->push, "0000")) == 0) {
+			/* (read to its end, so that its connection can be used again) */
+			while (len && (error = winhttp_stream_read(&ask->parent, buffer, sizeof(buffer), &len)) == 0)
+				;
+		}
+
+		settled = ask->received_response;
+		winhttp_stream_free(&ask->parent);
+
+		if (!error || error == GIT_EUSER)
+			return error;
+
+		/* The connection failed and nothing was answered: once more. */
+		if (!settled && (error != -1 || tries || git_error_last()->klass != GIT_ERROR_OS))
+			return error;
+
+		git_error_clear();
+
+		if ((error = push_reconnect(t)) < 0 || settled)
+			return error;
+	} while (tries++ == 0);
+
+	return error;
+}
+
+static int winhttp_push_write(
+	git_smart_subtransport_stream *stream,
+	const char *buffer,
+	size_t len)
+{
+	winhttp_stream *s = (winhttp_stream *)stream;
+	int error;
+
+	if (!s->chunked) {
+		if (len <= s->keep && s->push.size <= s->keep - len)
+			return git_str_put(&s->push, buffer, len);
+
+		if ((error = push_ask(s)) < 0)
+			return error;
+
+		s->chunked = 1;
+
+		if ((error = winhttp_stream_write_chunked(stream, s->push.ptr, s->push.size)) < 0)
+			return error;
+
+		git_str_dispose(&s->push);
+	}
+
+	return winhttp_stream_write_chunked(stream, buffer, len);
 }
 
 static int winhttp_uploadpack_ls(
@@ -1949,12 +2480,15 @@ static int winhttp_receivepack(
 
 	/* WinHTTP only supports Transfer-Encoding: chunked
 	 * on Windows Vista (NT 6.0) and higher. */
-	s->chunked = git_has_win32_version(6, 0, 0);
-
-	if (s->chunked)
-		s->parent.write = winhttp_stream_write_chunked;
-	else
+	if (git_has_win32_version(6, 0, 0)) {
+		/* Simple Git Desktop: `chunked` is set when a push turns out to be a large one */
+		s->is_push = 1;
+		s->keep = min(max(git_server_wait__ask(GIT_SERVER_WAIT_PUSH_KEEP, PUSH_KEEP), 0), PUSH_KEEP_MAX);
+		s->parent.write = winhttp_push_write;
+		git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
+	} else {
 		s->parent.write = winhttp_stream_write_buffered;
+	}
 
 	s->service = receive_pack_service;
 	s->service_url = receive_pack_service_url;

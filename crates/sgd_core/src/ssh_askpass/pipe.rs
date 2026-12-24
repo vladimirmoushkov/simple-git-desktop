@@ -301,7 +301,8 @@ mod tests {
             String::from_utf16_lossy(std::slice::from_raw_parts(text.0.cast::<u16>(), length as usize))
         };
         let text = text.trim_end_matches('\0');
-        assert!(text.starts_with("D:P(A;;") && text.contains(";;;S-1-"), "{text}");
+        // (LA: the administrator that every Windows has, when it is this user)
+        assert!(text.starts_with("D:P(A;;") && (text.contains(";;;S-1-") || text.ends_with(";;;LA)")), "{text}");
         assert_eq!(text.matches('(').count(), 1, "{text}");
     }
 }

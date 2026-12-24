@@ -46,9 +46,10 @@ A name that equals its own unknown event is only a warning.
 |---|---|
 | One fails | the others and the file **still run**, for `pre-commit`, `pre-push`, `post-commit` and `reference-transaction`; then the operation is refused. Exit 1 from `commit` whatever the hook's code (7 was run) |
 | `post-commit` fails | the commit stays, exit 0 |
+| Exit codes | several that fail are joined bit by bit (3 and 5 give 7); one that cannot be started counts as 1, a signal as 128 and its number. `commit` ends with 1 all the same, `restore --staged` with the code of `post-checkout` |
 | `reference-transaction` refuses `prepared` | all hooks see `prepared`, then all see `aborted`; exit 128 |
-| Command line | a shell reads it when it has something for a shell (`~`, quotes, spaces, `;`, a pipe): `~/s.sh`, `"$HOME/with space.sh" x` work, `~/with space.sh` does not. The arguments of the event come after the text, so with `a; b` only `b` gets them |
-| A plain word | is looked for in PATH and started without a shell (`s.sh`: "cannot run"); with a `/` it is relative to the folder hooks run in. It must be executable |
+| Command line | a shell reads it when it has something for a shell (`~`, quotes, spaces, `;`, a pipe): `~/s.sh`, `"$HOME/with space.sh" x` work, `~/with space.sh` does not. The arguments of the event come after the text, so with `a; b` only `b` gets them. The characters that make it a shell's: `| & ; < > ( ) $ backquote \ " '`, space, tab, line break, `* ? [ # ~ = %`; not `! { } ^ ,`. `$0` is the command's text |
+| A plain word | is looked for in PATH and started without a shell (`s.sh`: "cannot run"); with a `/` it is relative to the folder hooks run in. It must be executable; without a `#!` line it still runs. An empty or `.` entry of PATH finds a file of the work tree |
 | `%(prefix)/`, `:(optional)` | mean nothing here (a syntax error of the shell) |
 | Folder | the top of the work tree, also when Git was started below it |
 | Arguments | those of the file: none for `pre-commit`; the message file for `commit-msg`; `<remote> <address>` for `pre-push`; the state for `reference-transaction`; `amend` for `post-rewrite` |
@@ -82,7 +83,37 @@ Not what one may expect: `restore --staged` runs `post-checkout`; `cherry-pick` 
 `post-index-change` and `reference-transaction`; `clone` runs `post-checkout`, `post-index-change` and `reference-transaction`, and
 `init` runs `reference-transaction`, when a level outside the repository names a hook for them.
 
+## From which folder
+
+Where Git takes a relative `core.hooksPath`, and the `gitdir` condition of an `includeIf` that sets it or a hook:
+
+| Command | Taken from | Runs in |
+|---|---|---|
+| `switch`, `commit`, `pull` in a linked worktree (also from a subfolder, or with `-C`) | the linked worktree | the linked worktree |
+| `switch` to a branch that brings the folder | the files just checked out | the checkout |
+| `submodule update` | the submodule, with the files just checked out; not the superproject | the submodule |
+| `worktree add`, `post-checkout` | the checkout it was started in | the new worktree. A `./x` in `hook.<name>.command` is therefore a file of the new one |
+| `worktree add`, `reference-transaction` and `post-index-change` | the new worktree | |
+| `clone`, `reference-transaction` | a relative path: the folder it was started in; a condition: the new clone | the folder it was started in |
+| `clone`, `post-index-change` and `post-checkout` | the new clone, with the files just checked out | the new clone |
+
+## A clone and a new repository
+
+`reference-transaction` in a clone: `preparing` and `prepared` for all remote-tracking branches and tags together (sorted, zeros for
+the old id), this twice and never an end; then `refs/remotes/origin/HEAD` and `HEAD` as `ref:` lines, three states each; then the
+branch (`preparing` names `HEAD`, the others the branch). A source with a detached HEAD: only `HEAD`, with its id. An empty source:
+only the `ref:` line of `HEAD`. After it `post-index-change 1 0` and `post-checkout <zeros> <id> 1`. `init`: the `ref:` line of `HEAD`,
+three states; nothing for a repository that is there. The hooks of the template folder run, and a `[hook]` section of its `config` counts.
+A submodule that is cloned goes through the same with `.git/modules/<name>` as `GIT_DIR`.
+
+## After a push, when the remote-tracking reference cannot be read
+
+`preparing` once and no end; the file stays, the push is done, exit 0. A second refspec that fits is not used.
+
 ## Safety
+
+- **With a relative `core.hooksPath` or a relative program in the person's global configuration, a clone runs a file of the
+  repository it has just brought.** The engine does not (docs/ARCHITECTURE.md).
 
 - A hook of the repository's own configuration runs exactly like one of the person's: no question, no message.
 - A clone does not bring the source's hooks along (0 `[hook]` sections in the new configuration). They come with a folder that is

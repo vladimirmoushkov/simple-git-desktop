@@ -10,6 +10,7 @@
 #include <zlib.h>
 #include "git2/repository.h"
 #include "git2/indexer.h"
+#include "indexer.h"
 #include "git2/sys/odb_backend.h"
 #include "delta.h"
 #include "futils.h"
@@ -608,6 +609,49 @@ static int pack_backend__read(
 	return 0;
 }
 
+/* Simple Git Desktop: for a pack that takes entries of others over (README.md, patch 31) */
+int git_odb_backend_pack__find(struct git_pack_entry *out, git_odb_backend *backend, const git_oid *id)
+{
+	int error;
+
+	if (backend->read != &pack_backend__read)
+		return GIT_PASSTHROUGH;
+
+	if ((error = pack_entry_find(out, (struct pack_backend *)backend, id)) == 0)
+		git_atomic32_inc(&out->p->refcount);
+
+	return error;
+}
+
+/*
+ * Simple Git Desktop: the copy in the pack `*nth` or a later one, whether good
+ * or not; `*nth` is then the pack after it. GIT_ENOTFOUND after the last.
+ */
+int git_odb_backend_pack__read_nth_copy(git_rawobj *out, git_odb_backend *_backend, const git_oid *id, size_t *nth)
+{
+	struct pack_backend *backend = (struct pack_backend *)_backend;
+	size_t hexsize;
+
+	if (_backend->read != &pack_backend__read)
+		return GIT_PASSTHROUGH;
+
+	hexsize = git_oid_hexsize(backend->opts.oid_type);
+
+	while (*nth < backend->midx_packs.length + backend->packs.length) {
+		size_t i = (*nth)++;
+		struct git_pack_file *p = i < backend->midx_packs.length ?
+			git_vector_get(&backend->midx_packs, i) :
+			git_vector_get(&backend->packs, i - backend->midx_packs.length);
+		struct git_pack_entry e;
+
+		if (git_pack_entry_find(&e, p, id, hexsize) == 0)
+			/* (GIT_ENOTFOUND is "no more") */
+			return git_packfile_unpack(out, p, &e.offset) < 0 ? -1 : 0;
+	}
+
+	return GIT_ENOTFOUND;
+}
+
 static int pack_backend__read_prefix(
 	git_oid *out_oid,
 	void **buffer_p,
@@ -754,6 +798,9 @@ static int pack_backend__writepack(struct git_odb_writepack **out,
 
 	if (error < 0)
 		return -1;
+
+	git_indexer__set_promisor(writepack->indexer, odb->promisor);
+	git_indexer__set_outside(writepack->indexer, odb->outside);
 
 	writepack->parent.backend = _backend;
 	writepack->parent.append = pack_backend__writepack_append;

@@ -146,6 +146,9 @@ struct Link {
 }
 
 fn fatal(error: &git2::Error) -> anyhow::Error {
+    if let Some(refusal) = crate::errors::match_limit("do this", error) {
+        return refusal;
+    }
     git_error(format!("fatal: {}", error.message()), 128)
 }
 
@@ -772,6 +775,7 @@ impl Git {
                 url: &address,
                 recorded: Some(link.recorded),
                 branch: None,
+                config,
             };
             let mut created = Created::default();
             match self.place_submodule(location, &place, call.progress, call.cancel, None, &mut created) {

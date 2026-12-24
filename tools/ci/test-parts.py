@@ -29,14 +29,14 @@ NETWORK = {
     "native_transport", "native_g2", "native_recheck", "native_nonutf8",
     "native_redirect_crash", "native_savesignin", "native_submodule_net", "native_refnames", "native_http_proxy",
     "native_http_settings", "native_http_retries", "native_first_https", "native_shallow",
-    "native_slow_server",
-    "native_push_connection",  # (builds empty on Windows)
+    "native_slow_server", "native_silent_server", "native_cancel_waits", "native_server_at_work",
+    "native_push_connection",
     "native_ssh_questions_windows",  # (builds empty elsewhere)
     "native_ssh_behaviour", "native_ssh_program",  # (both build empty on Windows: their stand-ins are sh scripts)
 }
 # Cancel against a server that says nothing, and a server at work. Not yet on Windows: http and https go through WinHTTP
 # there. Until then Windows runs these without the variable, and they test nothing on it; `check` says so every time.
-NOT_ON_WINDOWS = {"native_silent_server", "native_cancel_waits", "native_server_at_work"}
+NOT_ON_WINDOWS = set()
 if os.name != "nt":
     NETWORK |= NOT_ON_WINDOWS
 # Ask for the variable too, but hold measurements only, every test of them `#[ignore]`: run by hand.
@@ -49,13 +49,19 @@ GATED = re.compile(r"gated!\(|(?:harness|https_server)::enabled\(")
 # Seconds on the Windows runner, for the programs that take long, to make shares of about the same length. A program
 # that is not here counts as DEFAULT_SECONDS. Wrong figures cost time only: no program is left out by them.
 SECONDS = {
-    "native_staging": 1263, "native_local_writes": 489, "native_merge_cases": 182, "native_sha256_reads": 145,
+    "native_staging": 1263, "native_local_writes": 489, "native_merge_cases": 320, "native_sha256_reads": 145,
     "native_stash_submodule": 143, "native_write_safety": 136, "native_merge_algorithm": 128,
     "native_status_wave2": 124, "native_refresh": 118, "sha256_write_guard": 95, "native_pull_random": 90,
-    "native_submodules": 82, "native_status_g2": 79, "native_unreadable_text": 74, CORE: 66,
-    "native_conflict_attrs": 65, "native_proof_prelook": 60, "native_fetch_hooks": 53, "native_fetch_differences": 53,
-    "patch_equivalence": 46, "native_picks": 43, "native_worktree_remove": 39, "native_worktree_add": 39,
-    "native_comparison": 37,
+    "native_submodules": 82, "native_status_g2": 79, "native_unreadable_text": 74, CORE: 640,
+    "native_conflict_attrs": 152, "native_proof_prelook": 98, "native_fetch_hooks": 79, "native_fetch_differences": 72,
+    "patch_equivalence": 46, "native_picks": 47, "native_worktree_remove": 39, "native_worktree_add": 39,
+    "native_comparison": 39, "native_merge_attributes": 655, "native_messages_without_passwords": 190,
+    "native_merge_bases": 1580, "native_fetch_unchanged": 400, "native_abort": 245, "native_many_files": 169,
+    "native_sha256_writes": 162, "native_clone_writer": 133, "native_rename_scores": 95, "native_history_dates": 83,
+    "native_shallow": 720, "native_commit_walks": 172, "native_abort_table": 141, "native_file_to_submodule": 138,
+    "native_fetch_prune": 81,
+    "native_configured_hooks": 178, "native_slow_server": 69, "native_fetch_rules_generated": 62,
+    "native_config_generated": 42, "native_first_https": 38, "native_hook_files": 37, "native_push_worktrees": 37,
 }
 DEFAULT_SECONDS = 10
 

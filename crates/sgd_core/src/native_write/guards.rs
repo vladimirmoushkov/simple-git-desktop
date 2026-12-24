@@ -6,7 +6,7 @@ use super::checkout_guards::Change;
 use crate::Git;
 use crate::config_value;
 use crate::native::SMALL_WORKING_FILE_LIMIT;
-use crate::native_patch::attributes::{Attributes, IndexBlob, IndexBlobs, IndexFallback, ReadOrder, Setting, Sources};
+use crate::native_patch::attributes::{Attributes, IndexBlob, IndexBlobs, IndexFallback, ReadOrder, Sources};
 use crate::process::{Decline, git_error, unsupported_error};
 use anyhow::Result;
 use git2::{Config, ErrorCode, Index, ObjectType, Oid, Repository, RepositoryState};
@@ -486,13 +486,15 @@ pub(crate) fn undecided(operation: &str, decline: &Decline) -> anyhow::Error {
 /// the operation (see [`ReadOrder`]).
 pub(crate) struct FilterCheck {
     attributes: Attributes,
+    /// `filter=lfs` is no conversion that [`FilterCheck::named`] names: the caller does it.
+    lfs_is_done: bool,
 }
 
 impl FilterCheck {
     /// The same where the working copy of each of the `.gitattributes` files named is treated as absent (see
     /// `Attributes::with_unlinked`).
     pub(crate) fn unlinked(self, paths: Vec<String>) -> FilterCheck {
-        FilterCheck { attributes: self.attributes.with_unlinked(paths) }
+        FilterCheck { attributes: self.attributes.with_unlinked(paths), ..self }
     }
 
     pub(crate) fn new(git: &Git, repo: &Repository, operation: &str, order: ReadOrder) -> Result<FilterCheck> {
@@ -516,7 +518,7 @@ impl FilterCheck {
         let sources = Sources::new(&config, system, xdg, info, workdir.to_path_buf(), IndexFallback::Use)
             .map_err(|decline| undecided(operation, &decline))?
             .with_order(order);
-        Ok(FilterCheck { attributes: Attributes::new(sources) })
+        Ok(FilterCheck { attributes: Attributes::new(sources), lfs_is_done: false })
     }
 
     /// The settings of `path`, read in this reader's direction.
@@ -532,8 +534,8 @@ impl FilterCheck {
     /// or a `working-tree-encoding`. libgit2 writes such a file as it is in the repository.
     fn names_conversion(&self, path: &str, index: &dyn IndexBlobs) -> Result<bool, Decline> {
         let resolved = self.attributes.resolve(path, index)?;
-        Ok(matches!(resolved.get("filter"), Setting::Value(_))
-            || crate::native_patch::convert::encoding_outside(&resolved).is_some())
+        let resolved = super::worktree_lfs::without_lfs(resolved, self.lfs_is_done).0;
+        Ok(crate::native_patch::convert::unconverted(&resolved).is_some())
     }
 
     fn named<'a>(
@@ -626,6 +628,19 @@ pub(crate) fn refuse_named(operation: &str, found: &[String]) -> Result<()> {
     ))
 }
 
+/// [`refuse_filtered_staging`] for a file whose Git LFS filter the caller does itself.
+pub(crate) fn refuse_filtered_staging_but_lfs(
+    git: &Git,
+    repo: &Repository,
+    index: &Index,
+    operation: &str,
+    path: &str,
+) -> Result<()> {
+    let mut check = FilterCheck::new(git, repo, operation, ReadOrder::FileThenIndex)?;
+    check.lfs_is_done = repo.config().is_ok_and(|config| crate::lfs::settings::foreign(&config).is_none());
+    refuse_named(operation, &check.named(operation, [path], &IndexView::new(repo, index))?)
+}
+
 /// Staging: refuses when one of `paths` has a `filter` or a `working-tree-encoding`, read the way `git add` reads
 /// attributes (the working file first, then the index, here the one under the lock).
 pub(crate) fn refuse_filtered_staging(
@@ -642,7 +657,8 @@ pub(crate) fn refuse_filtered_staging(
 /// A switch: the files it writes are converted by the rules of the target (read the way checkout reads them: the index
 /// the switch is building first, then the working file), and the files it replaces or removes are compared with the
 /// rules the index has now. Any of them naming a conversion, or any attribute that cannot be read, refuses the switch.
-/// (The branch switch has the writer's own proof, `worktree_guard`; worktree add still asks this.)
+/// (The branch switch has the writer's own proof, `worktree_guard`; worktree add asks this before it makes
+/// anything, and does Git LFS itself.)
 pub(crate) fn refuse_filtered_switch(
     git: &Git,
     repo: &Repository,
@@ -651,7 +667,8 @@ pub(crate) fn refuse_filtered_switch(
     changes: &[Change],
 ) -> Result<()> {
     let regular = |entry: Option<(Oid, u32)>| entry.is_some_and(|(_, mode)| mode & 0o170000 == 0o100000);
-    let written = FilterCheck::new(git, repo, operation, ReadOrder::IndexThenFile)?;
+    let mut written = FilterCheck::new(git, repo, operation, ReadOrder::IndexThenFile)?;
+    written.lfs_is_done = repo.config().is_ok_and(|config| crate::lfs::settings::foreign(&config).is_none());
     let mut found = written.named(
         operation,
         changes.iter().filter(|change| regular(change.new)).map(|change| change.path.as_str()),
@@ -673,12 +690,16 @@ pub(crate) fn refuse_filtered_switch(
 /// For a switch: a `.gitattributes` the move changes whose old or new text names a `filter` or a
 /// `working-tree-encoding` is refused, because it can change the meaning of paths the move does not write.
 pub fn refuse_attribute_files_naming_filters(repo: &Repository, operation: &str, changes: &[Change]) -> Result<()> {
+    // (Git LFS is built in: a file that names only its filter is no reason, unless the setting names another program)
+    let config = repo.config().ok();
+    let ours = config.is_some_and(|config| crate::lfs::settings::foreign(&config).is_none());
     for change in changes.iter().filter(|change| change.path.ends_with(".gitattributes")) {
         for (id, _) in [change.old, change.new].into_iter().flatten() {
             let named = repo.find_object(id, Some(ObjectType::Blob)).ok().and_then(|o| o.into_blob().ok()).is_some_and(
                 |blob| {
                     let text = String::from_utf8_lossy(blob.content());
-                    text.contains("filter") || text.contains("working-tree-encoding")
+                    (text.contains("filter") || text.contains("working-tree-encoding"))
+                        && !(ours && crate::lfs::settings::names_only_lfs(blob.content()))
                 },
             );
             if named {

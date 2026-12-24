@@ -330,7 +330,14 @@ fn as_git(what: &str, pair: &Pair, by_git: &Out, native: &Answer) {
             let added = result.notices.iter().map(|notice| format!("\n{notice}")).collect::<String>();
             (result.completed(), result.message.strip_suffix(&added).unwrap_or(&result.message).to_string())
         }
-        Err(error) => (false, error.to_string()),
+        Err(error) => {
+            let said = error.to_string();
+            // (what a skip took out as well is said behind an empty line)
+            let git =
+                said.split_once("\n\nChanges of commits picked before the skipped one").map(|(git, _)| git.to_string());
+            assert!(!said.ends_with(".."), "{what}: {said}");
+            (false, git.unwrap_or(said))
+        }
     };
     assert_eq!(completed, by_git.ok(), "{what}: {native:?}, Git: {}", by_git.text());
     // (the app says in its own words that there is nothing to go on with)

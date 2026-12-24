@@ -13,9 +13,13 @@ use crate::kit::{MiddleText, middle_text, probe, tip};
 use crate::palette::Palette;
 
 /// A path keeps its last folder when the room runs short; a notice keeps both of its ends.
-fn idle_text(text: SharedString, palette: &Palette) -> MiddleText {
+fn idle_text(text: SharedString, short: Option<SharedString>, palette: &Palette) -> MiddleText {
     let is_path = std::path::Path::new(text.as_ref()).is_absolute();
     let line = middle_text(text, palette.chrome_muted).size(12.);
+    let line = match short {
+        Some(short) => line.instead(short),
+        None => line,
+    };
     if is_path { line.path() } else { line }
 }
 
@@ -23,6 +27,8 @@ fn idle_text(text: SharedString, palette: &Palette) -> MiddleText {
 pub(super) struct Left {
     pub width: Pixels,
     pub path: SharedString,
+    /// Said in place of a notice that does not fit.
+    pub short: Option<SharedString>,
     /// A notice's buttons, after the text (when the idle text is that notice).
     pub notice: Option<AnyElement>,
     /// Back to the superproject, after the text.
@@ -59,7 +65,7 @@ impl Left {
                             .relative()
                             .tooltip(tip(self.path.clone()))
                             .child(probe("status:path"))
-                            .child(idle_text(self.path, palette)),
+                            .child(idle_text(self.path, self.short, palette)),
                     )
                     .children(self.notice.map(|notice| div().flex_none().ml(px(6.)).child(notice)))
                     .children(self.back.map(|back| div().flex_none().ml(px(6.)).child(back))),

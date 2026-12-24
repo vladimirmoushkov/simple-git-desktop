@@ -48,6 +48,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socketserver
 
 ARGS = None
 # NTLMSSP type 2: signature, type, target name, flags, challenge, reserved, target info, version, then the payload
@@ -191,6 +192,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Server(ThreadingHTTPServer):
+    def server_bind(self):
+        # (HTTPServer asks for this computer's name, which can take half a minute on macOS)
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
     daemon_threads = True
 
     def get_request(self):

@@ -21,6 +21,7 @@ use crate::native_ignore::IgnoreAnswer;
 use crate::native_write::config_text::Written;
 use crate::native_write::hooks::{HookSet, index_changed};
 use crate::native_write::index_txn::IndexTxn;
+use crate::native_write::sharing;
 use crate::process::git_error;
 use crate::progress::Progress;
 use crate::submodule_clone::{Created, Place, checked_git_dir};
@@ -33,6 +34,9 @@ const OP: &str = "add a submodule";
 const GITLINK: u32 = 0o160000;
 
 fn fatal(error: &git2::Error) -> anyhow::Error {
+    if let Some(refusal) = crate::errors::match_limit("do this", error) {
+        return refusal;
+    }
     git_error(format!("fatal: {}", error.message()), 128)
 }
 
@@ -164,7 +168,7 @@ submodule; the kept repository is in .git/modules.",
         hooks.ensure_runnable(OP, &["post-index-change"])?;
         // 3. the repository and its files
         let mut created = Created::default();
-        let place = Place { name, path: relative, url: &realrepo, recorded: None, branch };
+        let place = Place { name, path: relative, url: &realrepo, recorded: None, branch, config: &config };
         if let Err(error) = self.place_submodule(checkout, &place, progress, cancel, None, &mut created) {
             return Err(created.undo_after(error));
         }
@@ -180,7 +184,12 @@ submodule; the kept repository is in .git/modules.",
             let (path_key, url_key, branch_key) = (section("path"), section("url"), section("branch"));
             let mut declared = vec![(path_key.as_str(), relative), (url_key.as_str(), url)];
             declared.extend(branch.filter(|branch| !branch.is_empty()).map(|branch| (branch_key.as_str(), branch)));
-            modules_written = Some(Written::write(&modules_file, OP, |_| Ok(declared))?);
+            modules_written = Some({
+                // (a new `.gitmodules` is shared like the files of the repository, one that is there keeps its mode)
+                let _only = sharing::enter();
+                sharing::take(&config, OP, &[&worktree.join(".gitmodules.lock")])?;
+                Written::write(&modules_file, OP, |_| Ok(declared))?
+            });
             let active_key = section("active");
             settings_written = Some(Written::write(&own_config, OP, |_| {
                 let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;

@@ -180,6 +180,28 @@ void git_http_response_dispose(git_http_response *response)
 	memset(response, 0, sizeof(git_http_response));
 }
 
+/*
+ * Simple Git Desktop: a server's Retry-After becomes part of an error message (see handle_response in http.c), so only a
+ * short text of printable characters is kept. Anything else counts as no header. The last one counts.
+ */
+static void keep_retry_after(git_http_response *response, git_str *value)
+{
+	size_t i;
+
+	response->retry_after[0] = '\0';
+
+	if (value->size > GIT_HTTP_RETRY_AFTER_MAX)
+		return;
+
+	for (i = 0; i < value->size; i++) {
+		if (value->ptr[i] < 0x20 || value->ptr[i] > 0x7e)
+			return;
+	}
+
+	memcpy(response->retry_after, value->ptr, value->size);
+	response->retry_after[value->size] = '\0';
+}
+
 static int on_header_complete(git_http_parser *parser)
 {
 	http_parser_context *ctx = (http_parser_context *) parser->data;
@@ -240,6 +262,8 @@ static int on_header_complete(git_http_parser *parser)
 
 		response->location = git__strndup(value->ptr, value->size);
 		GIT_ERROR_CHECK_ALLOC(response->location);
+	} else if (!strcasecmp("Retry-After", name->ptr)) {
+		keep_retry_after(response, value);
 	}
 
 	return 0;

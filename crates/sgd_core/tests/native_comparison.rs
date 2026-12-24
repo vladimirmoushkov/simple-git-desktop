@@ -378,17 +378,17 @@ fn a_diff_goes_on_where_git_does_and_names_an_encoding_without_a_value() {
             path,
             ".gitattributes",
             "a.txt working-tree-encoding=\nb.txt -working-tree-encoding\nc.txt !working-tree-encoding\n\
-             d.txt working-tree-encoding\n",
+             d.txt working-tree-encoding\ne.txt working-tree-encoding=UTF-8\nf.txt ident=x\ng.txt filter\n",
         );
-        for name in ["a", "b", "c"] {
+        for name in ["a", "b", "c", "e", "f", "g"] {
             sandbox.write(path, &format!("{name}.txt"), "one\n");
         }
         sandbox.commit(path, "base");
-        for name in ["a", "b", "c", "d"] {
-            sandbox.write(path, &format!("{name}.txt"), "one\ntwo\n");
+        for name in ["a", "b", "c", "d", "e", "f", "g"] {
+            sandbox.write(path, &format!("{name}.txt"), "one\ntwo $Id$\n");
         }
     });
-    for name in ["a", "b", "c"] {
+    for name in ["a", "b", "c", "e", "f", "g"] {
         assert!(!same(&world, name, &request(&world, &format!("{name}.txt"), DiffKind::Worktree)).is_empty());
     }
     let request = request(&world, "d.txt", DiffKind::Untracked);

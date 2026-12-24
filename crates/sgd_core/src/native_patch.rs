@@ -728,7 +728,7 @@ impl Prepared<'_> {
     fn convert(&self, path: &str, lines: Option<convert::LineEnds>, bytes: Vec<u8>) -> Route<Vec<u8>> {
         // `core.safecrlf=true` makes `git add` die where a round trip would change the file, but `git diff` only warns
         // (on stderr) and prints the patch: the value does not matter here unless Git would reject it.
-        if lines.is_some() && !convert::safecrlf_is_valid(&self.config) {
+        if lines.is_some() && convert::safecrlf(&self.config).is_none() {
             return unsupported("core.safecrlf has a value Git would reject");
         }
         convert::to_git(lines, bytes, || convert::copy_has_crlf(&self.index, self.repo(), path, self.limit))

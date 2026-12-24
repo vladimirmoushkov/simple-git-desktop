@@ -254,6 +254,12 @@ impl Error {
         } as c_int;
     }
 
+    /// Whether a pattern match was given up at its bound (`GIT_ERROR_MATCHLIMIT`,
+    /// a class of the vendored libgit2 that `raw_class` does not name).
+    pub fn is_match_limit(&self) -> bool {
+        self.klass == 1001
+    }
+
     /// Return the raw error code associated with this error.
     pub fn raw_code(&self) -> raw::git_error_code {
         macro_rules! check( ($($e:ident,)*) => (

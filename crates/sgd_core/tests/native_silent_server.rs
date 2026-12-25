@@ -149,26 +149,26 @@ fn run(at: At, operation: &str, limit: Duration, cancel_it: bool) -> (anyhow::Er
     (error, ended.saturating_duration_since(stopped))
 }
 
-/// Ends the program as a failure when a test takes longer than any time limit in it can explain: a wait without an end must
-/// not look like a slow test. (The servers end with this process.)
-struct EndsIn5Minutes(std::sync::mpsc::Sender<()>);
+/// Ends the program as a failure when one operation takes longer than any time limit in it can explain, and says which and what
+/// ended before: a wait without an end must not look like a slow test. (The servers end with this process.)
+struct EndsIn2Minutes(std::sync::mpsc::Sender<()>);
 
-impl EndsIn5Minutes {
-    fn begin(what: &'static str) -> EndsIn5Minutes {
+impl EndsIn2Minutes {
+    fn begin(what: String, ended_before: &[String]) -> EndsIn2Minutes {
         let (alive, ended) = std::sync::mpsc::channel::<()>();
+        let said = format!("{}\nFAILED: {what} has not ended after 2 minutes\n", ended_before.join("\n"));
         std::thread::spawn(move || {
-            if ended.recv_timeout(Duration::from_secs(300)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-                eprintln!(
-                    "FAILED: {what} has not ended after 5 minutes (the last line before this one is the last that did)"
-                );
+            if ended.recv_timeout(Duration::from_secs(120)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                // (not with `eprintln`: the test program collects that, and it would go with the exit)
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), said.as_bytes());
                 std::process::exit(101);
             }
         });
-        EndsIn5Minutes(alive)
+        EndsIn2Minutes(alive)
     }
 }
 
-impl Drop for EndsIn5Minutes {
+impl Drop for EndsIn2Minutes {
     fn drop(&mut self) {
         let _ = self.0.send(());
     }
@@ -180,12 +180,14 @@ fn table(at: &[At], cancel_it: bool) {
         return;
     }
     let _serial = serial();
-    let _limit = EndsIn5Minutes::begin(if cancel_it { "the table with Cancel" } else { "the table of the time limit" });
-    let mut wrong = Vec::new();
+    let (mut wrong, mut ended) = (Vec::new(), Vec::new());
     for &at in at {
         for operation in OPERATIONS {
             let limit = Duration::from_secs(if cancel_it { 8 } else { 3 });
+            let whole = Instant::now();
+            let guard = EndsIn2Minutes::begin(format!("{at:?} {operation}, with Cancel: {cancel_it}"), &ended);
             let (error, took) = run(at, operation, limit, cancel_it);
+            drop(guard);
             // (a push that is cut off while it sends may have reached the server: a type of its own)
             let end = push_unsure(&error).map(|unsure| &unsure.end);
             let right = if cancel_it {
@@ -194,7 +196,8 @@ fn table(at: &[At], cancel_it: bool) {
                 // (one limit, not one for each step that waits)
                 (timed_out(&error).is_some() || matches!(end, Some(PushEnd::TimedOut(..)))) && took < limit + limit / 2
             };
-            println!("{at:?} {operation}: {took:?} {error:#}");
+            ended.push(format!("{at:?} {operation}: {took:?} (with its preparation {:?}) {error:#}", whole.elapsed()));
+            println!("{}", ended.last().unwrap());
             if !right {
                 wrong.push(format!("{at:?} {operation}: {took:?}: {error:#}"));
             }

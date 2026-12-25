@@ -4,6 +4,7 @@
 
 ### Added
 
+- Stashing changes takes changed and new Git LFS files along, without the git-lfs program: their contents go into the repository's Git LFS store first, and the status row shows how far it is and offers Cancel. Before, the stash was refused.
 - Stashed changes that come back after a switch or a cherry-pick that did not happen download their large files with progress and a Cancel of their own.
 - A cherry-pick, its Continue and its Skip ask for a sign-in when the server of their large files wants one, and go on where they were.
 - Applying a stash from the list downloads the Git LFS files it needs, with progress and Cancel on the status row, and asks for a sign-in when the server wants one.
@@ -40,6 +41,10 @@
 - A push of objects that are not in a pack yet is quicker with the built-in engine: several threads read them at the same time.
 - A small push from a repository with many tags is quicker with the built-in engine: 0.03 s instead of 0.18 with 20,000 tags.
 - A push of many changed files to a repository in a folder is quicker with the built-in engine: its pack is taken in by several threads there, as with a fetch. `pack.threads` is followed.
+- A push from a repository whose commits are already packed is a little quicker with the built-in engine: files that go out as they are stored are no longer compared again with those that have to be compressed anew.
+- A push with the built-in engine, and a fetch from a folder, no longer send files again that the other side has from the commit a merged branch started from: 50 pushes in a row from a history with many merges sent 8.5 MB instead of 13.9.
+- Cancel stops a push of large files at once. Before, the built-in engine finished the file that it was working on: with two files of 133 MB that took up to 3.6 seconds, now about 0.1.
+- A small push from a large repository is much quicker with the built-in engine: it no longer reads all folders first. To a folder, one commit among 1,000,000 files took 1.1 seconds and now takes 0.03.
 - A push with the built-in engine compresses new objects on several threads: on eight processors 133 MB of them go out in less than half of the time. `pack.threads`, `pack.compression`, `core.compression` and `pack.depth` are followed.
 - With the built-in engine, a pull that cannot go on, a remote whose default branch is another one than noted, an SSH connection that ends too early, and a submodule in an ignored folder or with a repository left from an earlier one are explained in the app's own words, which name what to do in the app instead of Git commands to type.
 - The built-in engine's status looks at each tracked file once instead of twice, and reads a file again only when it changed: with an index whose times have no parts below a second, files that were read and found the same are not read at each refresh. Staged and deleted files, a changed executable bit, and a link in the place of a file are told from that one look.
@@ -52,6 +57,15 @@
 - History's commit total and the list of commits no remote has are read through Git's commit-graph file when the repository has one (and `core.commitGraph` is not off): a repository of a million commits answers in a fraction of a second and about 10 MB instead of about 1 GB. Without one, commits are read out of the packs many at a time.
 - Removing a worktree with a large ignored folder is faster: on Windows each folder being emptied is held open (so it cannot be swapped for a link meanwhile) and its files are removed in parallel. 20,000 ignored files take about 0.7-0.8 of the time `git worktree remove` takes.
 - Removing a worktree with many tracked files is faster with the built-in engine: 20,000 files took 364 ms instead of 664 on Linux (Git: 264). For a few hundred files nothing changes.
+- A cherry-pick is refused, with nothing changed, when another program stages a file in the moment before it locks the index. Before, it went on beside the staged file.
+- Picking several commits is faster in a large repository: the next pick starts from the index as the last one left it, once the file is seen to hold the same bytes.
+- Large repositories with deep folders: the index is read faster (100,000 files in folders six deep: 92 to 67 ms).
+- When a switch, merge or cherry-pick is refused because an object cannot be read, the message says whether its file is damaged, or which file or folder cannot be opened. Before, it said that the object is not in the repository.
+- A commit of very many new files is faster (20,000 files: 249 to 106 ms). When the object of a staged file is missing or of the wrong type, the commit is refused as before, but now no object is left behind and the message names the whole path.
+- A conflict in a file that the last commit does not have cannot be unstaged any more, as with Git: the conflict was gone without a word.
+- Undoing a commit keeps the skip-worktree marks of files the commit did not change, and the record of resolved conflicts. Before, both were lost without a word. It is also faster (a commit of 5 files among 20,000: 49 to 26 ms).
+- Staging and unstaging very many files at once is much faster (staging 20,000 new files: 2.2 to 1.2 s; staging 60,000 whose contents were stored before: 12 to 2 s; unstaging 20,000: 0.9 to 0.1 s).
+- The status is faster when one folder holds very many files or many files are staged: 20,000 files staged under another folder take 109 ms instead of 178 (Git: 101) with all of them in one folder, and 110 instead of 132 (Git: 110) in 200 folders.
 - Removing a worktree with `--force` that holds many new or ignored files is faster on Linux and macOS: with 20,000 new files beside 20,000 tracked ones it took 485 ms instead of 1,287 on Linux (Git: 386).
 - Removing a worktree or its ignored files on Linux and macOS: when another program put a different folder in the place of one that was being emptied, a file of that other folder could be deleted. Each folder on the way is now held open and recognised, nothing in another one is touched, and the message names the folder that changed.
 - A switch, pull, merge, stash or Take ours/theirs writes working files as Git does (the old file removed, the new one created and written in place, folders above checked once per worker) instead of a temporary file and a rename per file: switching 6,000 changed files takes about a third of the time it did, and about a third of Git's.
@@ -92,6 +106,11 @@
 
 ### Fixed
 
+- A push to a folder with a shallow or partial repository is refused, as with Git, when the folder lacks a part of the history that the branch needs.
+- A push to a folder at the same moment as somebody else's is refused, as with Git.
+- Pushing to a shallow repository over HTTP or SSH works.
+- With the built-in engine, clone, fetch, pull and push go on when a server or a proxy says "not yet" (HTTP 100 or 103) before its answer, and read an answer that ends with its connection. A large push that had arrived could end with "it may have arrived" before. When the answer to a large push is an error (HTTP 403, 413, 502), the message now says which.
+- Windows: discarding a new folder also removes a file that another program turns into a folder at the same moment. Before, the folder stayed, with a message.
 - A long stash or branch name no longer pushes "Downloading large files" and its megabytes out of the status row.
 - A cherry-pick that stops between two commits says how many were picked.
 - With the built-in engine, a fetch, clone or push with a folder as the remote no longer fails when a symbolic branch there leads to no branch. It is left out, as with Git. A clone gets the right branch when the HEAD there leads to it over another name.
@@ -107,9 +126,13 @@
 - macOS: Quit and Close Window (Cmd+Q, Cmd+W) wait for a running write as the close button does. Close Window, Minimize and Zoom from the keyboard did nothing.
 - With the built-in engine, a stash that was made but could not clear the working folder says so: it names the stash, which holds everything, and stashing again is refused when nothing else has changed. Until now the message asked to stash again, and the newest stash then held only the rest.
 - A switch that stopped halfway is shown in a band under the status row, also after the app was started again, with a button that finishes it and one that goes back: the files that the switch wrote become as they were, and what you changed since stays and is named. Choosing a branch offers the same, in place of the question about your changes. A long branch name is cut in the middle of the buttons, with the whole name in the tooltip.
+- A file that was only partly written when the application was killed during a switch is no longer taken for a change of yours: finishing the switch writes it again, and going back brings the old file back. A stash that was killed there is not made a second time.
 - With the built-in engine, a stash is refused while files of another branch stand in the working folder because the switch to it stopped halfway: they were stashed as if they were your changes. The message names the branch and the files. A file that you changed after such a switch had written it is kept when you finish the switch, and shows as changed.
 - Commit, undo, merge, pull, cherry-pick, a switch to a third branch, and adding, removing or updating a submodule are refused in that state too, because each would take the other branch's files along. The message names both ways out. Fetch, push, staging, squash and new branches stay possible, and a merge or cherry-pick that is in progress can always be finished or aborted. Going back works in a sparse checkout too, also when the other branch no longer exists.
 - A switch that needs large files (Git LFS) from a server downloads them before anything is changed: Cancel works during the download, a server that wants a sign-in gets the usual question (which says that it is for large files, and warns when the server is one that the repository's .lfsconfig names), and in a switch with changes nothing is stashed until the files are there.
+- Git LFS files can be staged with the built-in engine, one by one, by folder or all at once: the content goes into the repository's LFS store and the pointer into the index, as with git-lfs. The status row shows how far it is, and Cancel stages nothing. Lines of such a file cannot be staged one by one.
+- "Stash and switch" stashes nothing when the switch could not go anyway, for example because an ignored file is in the way.
+- When a failed "Stash and switch" leaves your changes in the stash, the status row has a button "Bring them back".
 - "Stash and switch" brings your changes back when the switch then fails or is cancelled without having changed anything. A Cancel is shown as one, not as an error; when the changes can't come back, the message says which stash holds them.
 - "Stash and switch" and "Bring changes" name the files that the switch could not write, as a switch without changes does. Until now only "Switched to …" was shown, and such a file looked like a change of yours.
 - The message of a merge names the branch as you would type it ("Merge branch 'feature/x'"), and so do the reflog and the conflict markers. The long name "refs/heads/feature/x" stays only where a tag or another reference has the short name too.
@@ -189,6 +212,7 @@
 - With the built-in engine, deleting a branch, squash, merge, fetch, pull and push name the commit that is missing or damaged when it lies between the two commits they compare. Until now some of them said that the branch was not merged, that the push was no fast-forward, or that the commit was not on the branch; a forced fetch went through, where Git stops. Nothing is changed, as before.
 - "Undo commit" and "Squash" say when the commits they replace are already on the remote, so that the next push would replace them there.
 - Before "Skip" or "Abort" of a cherry-pick throws away staged changes, the files are named and the app says that it can't bring them back. Skip asks only then.
+- A file in conflict that you save at the very moment a "Skip" or "Abort" of a cherry-pick begins is no longer thrown away: the built-in engine looks once more before it changes anything, and stops.
 - On Windows, a push with the built-in engine arrives when the server, or a proxy, asks for a sign-in only for the push itself; until now it failed although the sign-in was known, and could say that it had perhaps reached the server.
 - A push no longer ends with a timeout while the server checks what it was sent (a large push, or a slow hook), nor a clone or fetch while the server counts its objects. The time limit counts again as soon as the server sends something; Cancel ends the wait at once. A push over SSH to a server that has stopped takes one time limit, not two.
 - Commit messages with the built-in engine: a line that holds only a vertical tab or a form feed, and a form feed at the end of a line, are kept as Git keeps them. With `commit.cleanup=strip`, `core.commentString` can have more than one character.
@@ -342,7 +366,11 @@
 - With the built-in engine, in a sparse checkout: the status looks once at a folder that is not there, and no longer at each file that is left out below it.
 - With the built-in engine, in a sparse checkout: files, folders and single lines are staged and unstaged, with the result Git leaves. Files outside the sparse checkout are left alone, whether they are missing, changed or new, and the message names those you asked for, as Git's does. A new file that takes the place of a folder outside is refused by name (Git would stage the folder's files as deleted). The same with a link in the place of such a folder; the message names the files.
 - With the built-in engine, switching branches, a merge that only moves the branch forward and a pull work in a sparse checkout, with the result Git leaves. Files that Git would overwrite or delete without a word, such as an untracked file where a new one comes, are named and nothing is changed.
+- With the built-in engine, when the app is ended in the middle of switching to the branch that is checked out already, the next switch removes the lock files it left. They had to be deleted by hand.
 - With the built-in engine, the last commit can be undone in a sparse checkout. When the commit changed files outside it, they are named first and nothing is undone: after an undo the next commit would not have their changes.
+- With the built-in engine, merges and cherry-picks work in a sparse checkout, conflicts, abort and skip included, with the result Git leaves. A file in conflict is written to the disk even when it is outside the sparse checkout. What Git would overwrite or take away without a word is named and nothing is changed.
+- With the built-in engine, a conflict in a file outside the sparse checkout can be marked as resolved, which plain `git add` refuses. When the file is not there, you are asked first, because it is then recorded as deleted.
+- With the built-in engine, a stage in a sparse checkout that leaves out some of the files you asked for says first what was staged.
 - With the built-in engine, adding or removing a submodule in a sparse checkout is refused by name, before anything changes.
 - With the built-in engine, a commit in a sparse checkout saves which files outside it are there again, as Git's does, and the lines of such a file can be staged.
 - A diff in a repository with a sparse index (`git sparse-checkout init --sparse-index`) is shown instead of stopping with "cannot be read yet".

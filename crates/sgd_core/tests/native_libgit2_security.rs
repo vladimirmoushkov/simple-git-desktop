@@ -214,3 +214,172 @@ fn a_remote_whose_address_has_a_control_character_is_refused_in_plain_words() {
     let text = format!("{error:#}");
     assert!(!text.contains("failed to connect") && !text.contains("invalid url"), "{text}");
 }
+
+/// The bytes of an index of `version` 2 or 4 with these paths, in this order and with this one mode; its checksum is left out
+/// (zeros), as `index.skipHash` does. `prefix` says how many bytes of the path before a path of version 4 takes.
+fn index_of(paths: &[&[u8]], version: u32, prefix: impl Fn(&[u8], &[u8]) -> usize) -> Vec<u8> {
+    let mut out = b"DIRC".to_vec();
+    out.extend(version.to_be_bytes());
+    out.extend((paths.len() as u32).to_be_bytes());
+    let mut last: &[u8] = b"";
+    for path in paths {
+        let start = out.len();
+        out.extend([0; 24]);
+        out.extend(0o100644u32.to_be_bytes());
+        out.extend([0; 12]);
+        out.extend([7; 20]);
+        out.extend((path.len() as u16).to_be_bytes());
+        if version == 4 {
+            let kept = prefix(last, path);
+            assert!(path.starts_with(&last[..kept]) && last.len() - kept < 128);
+            out.push((last.len() - kept) as u8);
+            out.extend(&path[kept..]);
+            out.push(0);
+        } else {
+            out.extend(*path);
+            out.resize(start + (out.len() - start) / 8 * 8 + 8, 0);
+        }
+        last = path;
+    }
+    out.extend([0; 20]);
+    out
+}
+
+fn common_prefix(last: &[u8], path: &[u8]) -> usize {
+    last.iter().zip(path).take_while(|(a, b)| a == b).count()
+}
+
+/// Which spellings of `.git` an index may not hold depends on `core.protectHFS` and `core.protectNTFS`: a repository says so.
+fn protected(name: &str, hfs: bool, ntfs: bool) -> (PathBuf, git2::Repository) {
+    let folder = std::env::temp_dir().join(format!("sgd-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let repo = git2::Repository::init(&folder).unwrap();
+    let mut config = repo.config().unwrap();
+    config.set_bool("core.protectHFS", hfs).unwrap();
+    config.set_bool("core.protectNTFS", ntfs).unwrap();
+    drop(config);
+    drop(repo);
+    let repo = git2::Repository::open(&folder).unwrap();
+    (folder, repo)
+}
+
+/// The repository's own index, whose settings decide what it may hold.
+fn index_file(repo: &git2::Repository) -> git2::Index {
+    std::fs::write(repo.path().join("index"), index_of(&[], 2, common_prefix)).unwrap();
+    let mut index = git2::Index::open(&repo.path().join("index")).unwrap();
+    repo.set_index(&mut index).unwrap();
+    index
+}
+
+/// Whether an index file of these bytes is read.
+fn is_read(index: &mut git2::Index, bytes: &[u8]) -> bool {
+    std::fs::write(index.path().unwrap(), bytes).unwrap();
+    index.read(true).is_ok()
+}
+
+/// A path is looked at from the first folder on that it does not share with the path before it. An index is refused exactly
+/// when one of its paths is refused alone: in order, out of order, repeated, in version 4 with a longer or a shorter prefix.
+#[test]
+fn an_index_is_refused_exactly_when_one_of_its_paths_is() {
+    const PARTS: [&str; 20] = [
+        "a",
+        "a.",
+        "aa",
+        "b",
+        ".",
+        "..",
+        "...",
+        ".g",
+        ".gi",
+        ".git",
+        ".GIT",
+        ".git.",
+        ".git ",
+        ".gitx",
+        ".git:x",
+        "git~1",
+        "GIT~1",
+        "git~2",
+        ".g\u{200c}it",
+        "",
+    ];
+    for (hfs, ntfs) in [(true, true), (false, true), (true, false), (false, false)] {
+        let (folder, repo) = protected(&format!("index-paths-{hfs}-{ntfs}"), hfs, ntfs);
+        let mut index = index_file(&repo);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        let (mut alone, mut counts) = (std::collections::HashMap::new(), [0, 0]);
+        for round in 0..1500 {
+            // (mostly good names, so that a bad one stands behind good ones and beside them)
+            let mut paths: Vec<Vec<u8>> = Vec::new();
+            for _ in 0..2 + random(5) {
+                let mut part = || if random(12) > 0 { PARTS[random(4)] } else { PARTS[random(PARTS.len())] };
+                let parts: Vec<&str> = (0..4).map(|_| part()).collect();
+                let path = parts[..1 + random(4)].join("/");
+                if !path.is_empty() {
+                    paths.push(path.into_bytes());
+                }
+            }
+            if random(5) > 0 {
+                paths.sort();
+            }
+            let paths: Vec<&[u8]> = paths.iter().map(Vec::as_slice).collect();
+            let expected = paths.iter().all(|path| {
+                *alone.entry(path.to_vec()).or_insert_with(|| is_read(&mut index, &index_of(&[path], 2, common_prefix)))
+            });
+            counts[usize::from(expected)] += 1;
+            let label = || {
+                format!(
+                    "{hfs} {ntfs} {round}: {:?}",
+                    paths.iter().map(|p| p.escape_ascii().to_string()).collect::<Vec<_>>()
+                )
+            };
+            assert_eq!(is_read(&mut index, &index_of(&paths, 2, common_prefix)), expected, "version 2, {}", label());
+            assert_eq!(is_read(&mut index, &index_of(&paths, 4, common_prefix)), expected, "version 4, {}", label());
+            // (another program may give fewer bytes from the path before than it could)
+            let fewer = |last: &[u8], path: &[u8]| common_prefix(last, path) / 2;
+            assert_eq!(is_read(&mut index, &index_of(&paths, 4, fewer)), expected, "a short prefix, {}", label());
+        }
+        assert!(counts[0] > 100 && counts[1] > 100, "refused and read: {counts:?}");
+        drop((index, repo));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}
+
+/// The places where the shorter look could go wrong, one by one.
+#[test]
+fn a_dot_git_beside_or_below_a_name_that_was_looked_at_is_refused() {
+    let (folder, repo) = protected("index-paths-named", true, true);
+    let mut index = index_file(&repo);
+    let cases: [(&[&str], bool); 12] = [
+        (&["a/.gi", "a/.git"], false),
+        (&["a/.gi", "a/.gitx"], true),
+        (&["a/.g", "a/.git/config"], false),
+        (&["a", "a/.git"], false),
+        (&["a/b/c", "a/b/c/.git/x"], false),
+        (&["a/b", "a/bc/../x"], false),
+        (&["a/.", "a/b"], false),
+        (&["a/b/c", "a/b/d", "a/b/e"], true),
+        (&["b/c", "a/.git/c"], false),
+        (&["a/b", "a/b", "a/b"], true),
+        (&["a/git~", "a/git~1"], false),
+        (&["a/.g", "a/.g\u{200c}it"], false),
+    ];
+    for (paths, read) in cases {
+        let bytes: Vec<&[u8]> = paths.iter().map(|path| path.as_bytes()).collect();
+        for version in [2, 4] {
+            assert_eq!(
+                is_read(&mut index, &index_of(&bytes, version, common_prefix)),
+                read,
+                "version {version}: {paths:?}"
+            );
+        }
+    }
+    drop((index, repo));
+    let _ = std::fs::remove_dir_all(folder);
+}

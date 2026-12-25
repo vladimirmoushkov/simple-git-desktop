@@ -47,7 +47,7 @@ use super::lock_owner::SwitchOwner;
 use super::new_branch::{self, Follows};
 use super::refs::{self, HeadState};
 use super::remote_rules::{self, Mapped, Upstreams};
-use super::sparse_move::{self, Border, touched};
+use super::sparse_move::{self, Border, Conflicts, touched};
 use super::worktree_guard::{self, MoveRequest, Wording};
 use super::worktree_writer;
 use crate::ancestry::leads_to;
@@ -249,11 +249,7 @@ fn take_back_branch(
     written: Option<&config_text::Written>,
     operation: &str,
 ) -> Vec<String> {
-    let target = branch_ref(name);
-    if repo.find_reference(&target).ok().and_then(|r| r.target()) == Some(tip) {
-        let _ = refs::delete_ref(repo, &target, tip, operation);
-        remove_log(repo, &target);
-    }
+    crate::ref_store::take_back_ref(repo, &branch_ref(name), tip, operation);
     // (settings that a branch of this name left before stay as they are)
     written.map_or_else(Vec::new, |written| {
         written.take_back_settings(operation, ("branch", name), &config_text::Written::UPSTREAM)
@@ -952,7 +948,10 @@ fn stay_on_branch(
     };
     let who = committer(git, repo)?;
     hooks.ensure_runnable(OP, &BRANCH_HOOKS)?;
+    // (as in a switch to another branch: the locks of one that was killed are known by its owner file and removed)
+    let mut owner = SwitchOwner::claim(repo.path(), OP)?;
     let lock = HeadLock::take(repo, OP)?;
+    owner.locked_head(lock.lock_file())?;
     lock.verify(head)?;
     let notices = match sparse_move::is_on(repo, OP)? {
         true => {
@@ -964,7 +963,7 @@ fn stay_on_branch(
                 remote: remote.as_deref(),
                 stays: bring::NOTHING,
             };
-            follow_the_patterns(git, location, repo, &mut hooks, progress, cancel, (&from, round))?
+            follow_the_patterns(git, location, repo, (&mut hooks, &mut owner), progress, cancel, (&from, round))?
         }
         false => Vec::new(),
     };
@@ -993,14 +992,15 @@ fn follow_the_patterns(
     git: &Git,
     location: &RepositoryLocation,
     repo: &Repository,
-    hooks: &mut HookSet,
+    (hooks, owner): (&mut HookSet, &mut SwitchOwner),
     progress: Option<&dyn Fn(crate::progress::Progress)>,
     cancel: &Cancel,
     (from, round): (&bring::From<'_>, bring::Round<'_>),
 ) -> Result<Vec<String>> {
     const OP: &str = "switch branches";
     let mut txn = IndexTxn::begin(&super::resolved_folder(repo.path()), OP)?;
-    let Some(border) = Border::plan(&txn, &[], OP)? else { return Ok(Vec::new()) };
+    owner.locked_index(txn.lock_path())?;
+    let Some(border) = Border::plan(&txn, &[], &Conflicts::nothing_is_merged(), OP)? else { return Ok(Vec::new()) };
     let request = MoveRequest {
         git,
         location,
@@ -1083,11 +1083,14 @@ pub fn switch_branch_with_progress(
 }
 
 /// One run of [`bring::rounds`] that only finds the large files a switch to `name` needs and that are not here. Nothing is
-/// written, and the person's changes don't matter: they are out of the way when the switch comes.
+/// written, and the person's changes don't matter: they are out of the way when the switch comes. With `and_proves` the
+/// switch is also proved, as it will be once a stash has taken those changes: it is refused here for what a stash leaves,
+/// such as an ignored file in the way.
 pub(crate) fn large_files_for_switch(
     git: &Git,
     location: &RepositoryLocation,
     name: &str,
+    and_proves: bool,
     cancel: &Cancel,
     round: bring::Round<'_>,
 ) -> Result<()> {
@@ -1110,7 +1113,12 @@ pub(crate) fn large_files_for_switch(
     let new_tree = repo.find_commit(target.id()).and_then(|commit| commit.tree()).map_err(|e| super::fatal(&e))?;
     let old_tree = head.commit().and_then(|id| repo.find_commit(id).ok()).and_then(|commit| commit.tree().ok());
     let changes = checkout_guards::changes(&repo, old_tree.as_ref(), &new_tree)?;
-    let changes = sparse_move::changes_ahead(&repo, changes, OP)?;
+    // (in a sparse checkout only the index under the lock says which files are there)
+    let left = match and_proves && !sparse_move::is_on(&repo, OP)? {
+        true => without_the_stashed(git, location, &repo, &changes)?,
+        false => None,
+    };
+    let changes = sparse_move::changes_ahead(&repo, changes, &Conflicts::nothing_is_merged(), OP)?;
     let remote = remote_of(&repo, &target, name)?;
     let reference = branch_ref(name);
     let from = bring::From {
@@ -1122,7 +1130,48 @@ pub(crate) fn large_files_for_switch(
     let reading = crate::lfs::store::Reading::new(cancel);
     bring::listed(&reading, &from, round, || {
         super::worktree_lfs::look_ahead(git, &repo, &new_tree, OP, &changes, &reading)
-    })
+    })?;
+    let Some(left) = left else { return Ok(()) };
+    let seen = SeenIndex::read(&repo, OP)?;
+    let request = MoveRequest { git, location, operation: OP, wording: Wording::SWITCH, changes: &left, reading };
+    bring::prove(&request, &repo, seen.index(), &from, round).map(drop)
+}
+
+/// The changes of a switch that have nothing to do with what a stash takes away before it: these files are as they will be
+/// then. None: that can't be told, because the stash takes a file of rules too, by which the others are judged.
+fn without_the_stashed(
+    git: &Git,
+    location: &RepositoryLocation,
+    repo: &Repository,
+    changes: &[Change],
+) -> Result<Option<Vec<Change>>> {
+    let config = repo.config()?;
+    let folds =
+        crate::config_value::flag(&config, "core.ignorecase").map_err(|value| value.unsupported(SWITCH))? == Some(true);
+    let name = |path: &str| {
+        let path = path.trim_end_matches('/');
+        if folds { path.to_lowercase() } else { path.to_string() }
+    };
+    let status = git.status(location)?;
+    let stashed: std::collections::BTreeSet<String> = status
+        .changes
+        .iter()
+        .flat_map(|change| [Some(&change.path), change.old_path.as_ref()])
+        .flatten()
+        .map(|p| name(p))
+        .collect();
+    if stashed.iter().any(|path| [".gitattributes", ".gitignore"].contains(&path.rsplit('/').next().unwrap_or(path))) {
+        return Ok(None);
+    }
+    let is_apart = |path: &str| {
+        let path = name(path);
+        let below = format!("{path}/");
+        let above = path.match_indices('/').any(|(at, _)| stashed.contains(&path[..at]));
+        !above
+            && !stashed.contains(&path)
+            && !stashed.range(below.clone()..).next().is_some_and(|other| other.starts_with(&below))
+    };
+    Ok(Some(changes.iter().filter(|change| is_apart(&change.path)).cloned().collect()))
 }
 
 /// The remote that the branch `name` comes from.
@@ -1196,7 +1245,10 @@ pub(crate) fn switch_branch_in_round(
         stays: bring::NOTHING,
     };
     // (not in a sparse checkout: which files are there after all is known only from the index that the lock's owner reads)
-    let (first, seen) = match sparse_move::is_on(&repo, OP)? {
+    // (nor after a switch to it that stopped: files that were cut off go first, which is done under the locks)
+    let stopped = super::stopped_switch::is_to(&repo, name);
+    let told = if stopped { super::stopped_switch::find(git, &repo, cancel)? } else { None };
+    let (first, seen) = match stopped || sparse_move::is_on(&repo, OP)? {
         true => (None, None),
         false => {
             let seen = SeenIndex::read(&repo, OP)?;
@@ -1240,8 +1292,11 @@ pub(crate) fn switch_branch_in_round(
     }
     // directly before the move, under the lock, the proof that counts: the first one when the index is what it saw
     let mut txn = txn;
+    if stopped && let Err(error) = super::stopped_switch::remove_cut_files(git, &txn.repo, &txn.index, cancel) {
+        return Err(stop(&mut hooks, error));
+    }
     // (in a sparse checkout also what goes and comes with the patterns)
-    let border = match Border::plan(&txn, &changes, OP) {
+    let border = match Border::plan(&txn, &changes, &Conflicts::nothing_is_merged(), OP) {
         Ok(border) => border,
         Err(error) => return Err(stop(&mut hooks, error)),
     };
@@ -1249,6 +1304,8 @@ pub(crate) fn switch_branch_in_round(
         Some(first) => first,
         None => match match &border {
             Some(border) => bring::prove_across(&request, &txn.repo, &txn.index, border, &from, round),
+            None if stopped => bring::prove(&request, &txn.repo, &txn.index, &from, round)
+                .map_err(|error| super::stopped_switch::explained_by(told.as_ref(), name, error)),
             None => worktree_guard::prove_move(&request, &txn.repo, &txn.index),
         } {
             Ok(token) => token,

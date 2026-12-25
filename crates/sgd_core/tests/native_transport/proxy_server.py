@@ -109,6 +109,8 @@ def read_head(conn, data=b""):
     return head.decode("latin-1"), rest
 
 
+# (what --interim says before the proxy's own answers: "not yet", with fields that are not the answer's)
+INTERIM = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nContent-Length: 7\r\nConnection: close\r\n\r\n"
 LOOPBACK = ("127.0.0.1", "localhost", "[::1]")
 
 
@@ -178,6 +180,7 @@ def handle_one(conn, number, data):
             else ["Proxy-Authenticate: Negotiate", "Proxy-Authenticate: NTLM"]
         )
         log("REPLY 407")
+        conn.sendall(INTERIM if ARGS.interim else b"")
         reply = ["HTTP/1.1 407 Proxy Authentication Required", *challenge, "Content-Length: 0"]
         if ARGS.keep_alive:
             _, rest = read_body(conn, head, rest)
@@ -197,6 +200,7 @@ def handle_one(conn, number, data):
             conn.close()
             return None
         upstream = socket.create_connection((up, mapped(host, port)))
+        conn.sendall(INTERIM if ARGS.interim else b"")
         conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
         if rest:
             upstream.sendall(rest)
@@ -267,6 +271,7 @@ def main():
     p.add_argument("--open-list", action="store_true")
     p.add_argument("--keep-alive", action="store_true")
     p.add_argument("--close-silently", action="store_true")
+    p.add_argument("--interim", action="store_true")
     ARGS = p.parse_args()
     watch_parent()
     listener = socket.socket()

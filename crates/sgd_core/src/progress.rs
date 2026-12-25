@@ -32,6 +32,8 @@ impl Progress {
 
     /// Git LFS files come from the server, before anything is changed. `detail` has the megabytes.
     pub const LARGE_FILES: &'static str = "Downloading large files";
+    /// Their contents are copied into the store on this computer, before anything is changed. `detail` as above.
+    pub const STORING_LARGE_FILES: &'static str = "Storing large files";
 
     /// A report with a phase only (C#: `new GitProgress(phase, null, null, null, canCancel)`).
     pub fn phase(phase: &str, can_cancel: bool) -> Progress {

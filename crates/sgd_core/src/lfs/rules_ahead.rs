@@ -1,16 +1,14 @@
 //! Whether any file of an operation can be Git LFS's at all, asked once for all of them: in most repositories no rule names
 //! `lfs`, and then nothing has to be asked for each file.
 //!
-//! The rules are all that the operation may follow: the `.gitattributes` of the index and of the folders on the disk, and the
-//! files outside the tree; for picks also those of the commits picked. The filter's name anywhere in one of them, also in a
+//! The rules are all that the operation may follow: the `.gitattributes` of our side and of the folders on the disk, the
+//! files outside the tree, and those of the commits that are picked. The filter's name anywhere in one of them, also in a
 //! macro or a comment, is enough for a yes, and so is everything that can't be read.
 
 use super::settings::FILTER;
 use crate::Git;
 use crate::native_patch::attributes::{IndexFallback, Sources};
 use crate::native_write::checkout_guards;
-use crate::native_write::sparse::for_each_entry;
-use crate::object_id::Format;
 use git2::{Oid, Repository};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -20,16 +18,7 @@ const RULES: &str = ".gitattributes";
 /// More files of rules than this are not read here.
 const MOST_FILES: usize = 64;
 
-/// Whether a rule may name Git LFS for one of `paths`, files of the working folder. The index is the one on the disk; where its
-/// rules do not count, as for new files, the answer can be a yes too many.
-#[allow(dead_code)] // making a stash calls it
-pub(crate) fn may_apply_here<'p>(git: &Git, repo: &Repository, paths: impl IntoIterator<Item = &'p str>) -> bool {
-    let mut folders = folders();
-    paths.into_iter().for_each(|path| add_folders(&mut folders, path));
-    outside(git, repo).unwrap_or(true) || inside(repo).unwrap_or(true) || on_disk(repo, folders).unwrap_or(true)
-}
-
-/// The same for the files that commits bring which are picked onto the tree or commit `start`. `runs`: the commits, each piece
+/// Whether a rule may name Git LFS for the files that commits bring which are picked onto the tree or commit `start`. `runs`: the commits, each piece
 /// as the commit before it and its last one. Not seen: a `.gitattributes` that one commit of a piece brings and a later one
 /// takes away again. The pick of a commit between them stops at that commit, as for any other file that can't be had.
 pub(crate) fn may_apply_to_picks(git: &Git, repo: &Repository, start: Oid, runs: &[(Oid, Oid)]) -> bool {
@@ -80,29 +69,6 @@ fn outside(git: &Git, repo: &Repository) -> Option<bool> {
         }
     }
     Some(false)
-}
-
-/// All rules of the index. None also for an index in two files, whose other half is not read here.
-fn inside(repo: &Repository) -> Option<bool> {
-    let mut blobs = BTreeSet::new();
-    let data = match std::fs::read(repo.path().join("index")) {
-        Ok(data) => data,
-        Err(error) if crate::not_there::is_absent(&error) => return Some(false),
-        Err(_) => return None,
-    };
-    let ids = Format::of(repo).ok()?;
-    let end = data.len().checked_sub(ids.raw_len())?;
-    let entries_end = for_each_entry(&data, end, ids.raw_len(), |entry| {
-        if is_rules(entry.path) {
-            blobs.insert(ids.id_of(entry.id)?);
-        }
-        Ok(())
-    });
-    let after = data.get(entries_end.ok()??..end)?;
-    if after.windows(4).any(|word| word == b"link") {
-        return None;
-    }
-    any_names_lfs(repo, blobs)
 }
 
 /// The rules that the commits change (what they were and what they become), and those of our side and on the disk in the
@@ -166,43 +132,14 @@ mod tests {
         assert!(names_lfs(b"[attr]large filter=lfs\n") && !names_lfs(b"* text=auto\n*.sln eol=crlf\n"));
     }
 
-    /// Versions 2 and 4, a file of rules in a folder, and an index in two files (`link`), whose other half can't be told.
     #[test]
-    fn the_index_is_read_in_each_of_its_forms() {
+    fn the_rules_in_the_folders_of_the_files_are_read() {
         let top = std::env::temp_dir().join(format!("sgd-rules-ahead-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&top);
         let repo = Repository::init(&top).unwrap();
-        assert_eq!(inside(&repo), Some(false), "no index yet");
-        let write = |path: &str, text: &str| {
-            std::fs::create_dir_all(top.join(path).parent().unwrap()).unwrap();
-            std::fs::write(top.join(path), text).unwrap();
-        };
-        let stage = |version: u32, paths: &[&str]| {
-            let mut index = repo.index().unwrap();
-            index.clear().unwrap();
-            index.set_version(version).unwrap();
-            paths.iter().for_each(|path| index.add_path(Path::new(path)).unwrap());
-            index.write().unwrap();
-        };
-        write(".gitattributes", "* text=auto\n");
-        write("a/.gitattributes", "*.bin filter=lfs\n");
-        write("a/lfs.txt", "filter=lfs\n");
-        for version in [2, 4] {
-            stage(version, &[".gitattributes", "a/lfs.txt"]);
-            assert_eq!(inside(&repo), Some(false), "version {version}");
-            stage(version, &[".gitattributes", "a/.gitattributes", "a/lfs.txt"]);
-            assert_eq!(inside(&repo), Some(true), "version {version}");
-        }
-        stage(2, &[".gitattributes"]);
-        let file = repo.path().join("index");
-        let mut data = std::fs::read(&file).unwrap();
-        let end = data.len() - 20;
-        data.splice(end..end, *b"link\0\0\0\0");
-        std::fs::write(&file, &data).unwrap();
-        assert_eq!(inside(&repo), None);
-        std::fs::write(&file, &data[..40]).unwrap();
-        assert_eq!(inside(&repo), None, "cut off");
-
+        std::fs::create_dir_all(top.join("a")).unwrap();
+        std::fs::write(top.join(".gitattributes"), "* text=auto\n").unwrap();
+        std::fs::write(top.join("a/.gitattributes"), "*.bin filter=lfs\n").unwrap();
         let disk = |paths: &[&str]| {
             let mut found = folders();
             paths.iter().for_each(|path| add_folders(&mut found, path));

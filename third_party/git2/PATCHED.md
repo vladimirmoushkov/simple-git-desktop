@@ -60,6 +60,7 @@ Windows thread pool for WinHTTP). A panic there aborts the process. The changes:
 - `src/index.rs`: `Index::views`, `IndexViews` and `IndexEntryView` (new) go over the entries of an index without a copy of
   each path. They use `git_index_iterator_new` and its companions, whose declarations are added to libgit2-sys's `lib.rs`;
   no C source changes for this.
+- `src/index.rs`: `Index::cmp_path_at` (new) compares the path of the entry at a position without a copy of the entry.
 
 Everything else, the licences (`LICENSE-MIT`, `LICENSE-APACHE`) included, is as published. `.github`, `ci`, `.gitmodules`,
 `.gitignore`, `FUNDING.json`, `triagebot.toml`, `.cargo_vcs_info.json` and `Cargo.lock` were left out. The workspace
@@ -76,3 +77,9 @@ tree, so it is not any more.)
 
 `src/error.rs`: `Error::is_match_limit`, for the error class the vendored libgit2 gives when a pattern match is given up
 at its bound (every pattern match is bounded, as for includeIf).
+
+`src/odb.rs`: `PackOutside::borrowed`, the same view of a pack that lies outside for an object database that libgit2 lends in a
+callback (patch 84 of `third_party/libgit2-sys`); it doesn't free the database.
+
+`src/remote.rs`: `Remote::take_cuts` (new) lets a clone take over where the history of a shallow remote begins; it calls
+`git_remote_set_take_cuts` (patch 88 of `third_party/libgit2-sys`).

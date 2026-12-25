@@ -2098,7 +2098,6 @@ fn bring_changes_names_a_file_it_could_not_write(cx: &mut TestAppContext) {
 
 /// A switch that can never go: the ignored file is refused by the engine whatever is stashed.
 #[gpui::test]
-#[ignore = "waits for the check of the switch before the stash"]
 fn stash_and_switch_stashes_nothing_when_the_switch_cannot_go(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("refused_switch");
     let main = init(&sandbox, "refused_switch");
@@ -2285,7 +2284,58 @@ fn a_cancel_after_the_stash_brings_the_changes_back_or_names_the_stash(cx: &mut 
         assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
         let left = (cli(&main, &["status", "--porcelain"]), cli(&main, &["stash", "list"]).lines().count());
         assert_eq!(left, if comes_back { ("M README.md".to_string(), 0) } else { (String::new(), 1) });
+        let offered: Vec<_> =
+            header.operations.read_with(cx, |o, _| o.notice_actions().iter().map(|a| a.label.to_string()).collect());
+        assert_eq!(offered, if comes_back { vec![] } else { vec!["Bring them back"] });
+        if !comes_back {
+            let window = cx.add_empty_window();
+            window.update(|window, cx| {
+                header.operations.update(cx, |o, cx| o.run_notice_action("Bring them back", window, cx))
+            });
+            the_changes_are_back(&header, cx, &main);
+        }
     }
+}
+
+fn the_changes_are_back(header: &Header, cx: &mut TestAppContext, main: &Path) {
+    header.settle(cx);
+    assert!(!header.has_error(cx), "{}", header.error_details(cx));
+    let notice = header.notice(cx).unwrap_or_default();
+    let list = cli(main, &["stash", "list"]);
+    assert_eq!(notice, "Applied and deleted “Before switching to side”", "the stashes: {list}");
+    let left = (cli(main, &["status", "--porcelain"]), cli(main, &["stash", "list"]));
+    assert_eq!(left, ("M README.md".to_string(), String::new()));
+}
+
+/// A switch that fails after the stash, with changes that can't come back at once: a button beside the error brings them.
+#[gpui::test]
+fn a_failed_switch_offers_to_bring_the_changes_back(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("offer_back");
+    let main = init(&sandbox, "offer_back");
+    cli(&main, &["branch", "side"]);
+    sandbox.write(&main, "README.md", "# mine\n");
+    let (header, _git) = Header::opened_on(cx, &main, true);
+    switch_to(&header, cx, "side");
+    let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
+    let (stash, lock) = (main.join(".git/refs/stash"), main.join(".git/HEAD.lock"));
+    let made = lock.clone();
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |name: &str| {
+        if name == "index:install" && stash.exists() {
+            std::fs::write(&made, "").unwrap();
+        }
+        (name == "stash-apply:checked").then_some(false)
+    })));
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    sgd_core::native_write::set_failpoint(None);
+    std::fs::remove_file(&lock).expect("the premise: HEAD was locked");
+    assert!(header.error_details(cx).contains("safe in the stash “Before switching to side”"));
+    let label = header.operations.read_with(cx, |o, _| o.error_action().map(|action| action.label.to_string()));
+    assert_eq!(label.as_deref(), Some("Bring them back"), "{}", header.error_details(cx));
+    let window = cx.add_empty_window();
+    window.update(|window, cx| header.operations.update(cx, |o, cx| o.run_error_action(window, cx)));
+    the_changes_are_back(&header, cx, &main);
+    assert!(header.operations.read_with(cx, |o, _| o.error_action().is_none()));
 }
 
 // ---- A switch that needs large files (Git LFS) from a server: whatever ends the download, the person's changes are where

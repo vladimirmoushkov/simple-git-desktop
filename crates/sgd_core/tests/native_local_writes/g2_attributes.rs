@@ -169,7 +169,7 @@ fn a_quoted_pattern_with_a_filter_refuses_staging() {
     let sb = Sandbox::new("g2_attr_stage_quoted");
     let pair = Pair::new(&sb);
     pair.both(|d| {
-        write(d, ".gitattributes", "\"my file.txt\" filter=lfs\n");
+        write(d, ".gitattributes", "\"my file.txt\" filter=own\n");
         commit_all(d, "rules");
         write(d, "my file.txt", "payload\n");
     });

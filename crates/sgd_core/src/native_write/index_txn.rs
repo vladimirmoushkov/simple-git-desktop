@@ -215,6 +215,8 @@ pub struct IndexTxn {
     /// What the index remembers of its trees was compared with the entries; every edit after that keeps it right.
     trees_proved: bool,
     in_place: InPlace,
+    /// The file held what was read before the lock, every byte of it.
+    as_seen: bool,
 }
 
 /// What the write knows of the file in the index's place.
@@ -340,6 +342,28 @@ impl SeenIndex {
     pub(crate) fn index(&self) -> &Index {
         &self.index
     }
+
+    /// Whether the index file of `repo` holds these bytes, every one of them. (Its size and its times would not do.)
+    pub(super) fn is_still_there(&self, repo: &Repository) -> bool {
+        self.bytes.as_ref().is_some_and(|bytes| holds_exactly(&repo.path().join("index"), bytes))
+    }
+
+    /// Whether a reading of the bytes gives this index, entry by entry. (Debug builds ask, and tests.)
+    fn is_what_its_bytes_say(&self, ids: Format) -> bool {
+        let all = |index: &Index| -> Vec<_> {
+            let of = |e: IndexEntry| {
+                let stat = (e.ctime, e.mtime, e.dev, e.ino, e.uid, e.gid, e.file_size);
+                (e.path, e.id, e.mode, e.flags, e.flags_extended & (INTENT_TO_ADD | 0x4000), stat)
+            };
+            index.iter().map(of).collect()
+        };
+        let read = || {
+            let mut index = ids.new_index().ok()?;
+            index.read_from(&mut self.bytes.clone()?).ok()?;
+            Some(index)
+        };
+        read().is_some_and(|read| all(&read) == all(&self.index))
+    }
 }
 
 fn unreadable(operation: &str, e: &Error) -> anyhow::Error {
@@ -426,8 +450,9 @@ impl IndexTxn {
         // of what we edit, and nobody can change the file until we are done.
         // (The same bytes as at the first look, every one of them, need not be read as an index again. Its size, its times and
         // its checksum would not do: with `index.skipHash` the checksum is zero in every index.)
+        let as_seen = first.as_ref().is_some_and(|(bytes, _)| holds_exactly(&target, bytes));
         let read = match first {
-            Some((bytes, index)) if holds_exactly(&target, &bytes) => Some((bytes, index)),
+            Some(read) if as_seen => Some(read),
             first => {
                 drop(first);
                 read_whole(&target, ids, operation)?
@@ -482,12 +507,18 @@ impl IndexTxn {
             young: Vec::new(),
             trees_proved: false,
             in_place: InPlace::Unknown,
+            as_seen,
         };
         if cleared.is_some() {
             txn.write_unscanned().map_err(|e| unreadable(&e))?;
             txn.cleared = Some(std::fs::read(&txn.guard.work).map_err(|e| io_anyhow(&e))?);
         }
         Ok(txn)
+    }
+
+    /// Whether the index is the one that was read before the lock was taken: what was found out about that one holds.
+    pub(super) fn is_as_seen(&self) -> bool {
+        self.as_seen
     }
 
     /// Whether all this transaction did was take skip-worktree bits off entries whose files are there. The caller then
@@ -550,7 +581,10 @@ impl IndexTxn {
     /// (`staging::stage_files`); [`IndexTxn::stage`] itself does not look at attributes.
     pub fn stage_paths(&mut self, git: &crate::Git, operation: &str, paths: &[&str]) -> anyhow::Result<()> {
         let rules = super::staging::StashRules::IndexWithout(&[]);
-        self.stage_paths_with(git, operation, paths, rules, &crate::Cancel::new())
+        let cancel = crate::Cancel::new();
+        let reading = crate::lfs::store::Reading::new(&cancel);
+        let storing = super::staging::Storing::new(&reading, None);
+        self.stage_paths_with(git, operation, paths, rules, &storing, &cancel)
     }
 
     /// What [`IndexTxn::stage_paths_with`] would refuse, with nothing staged (filters, encodings, `core.safecrlf=true`
@@ -577,12 +611,13 @@ impl IndexTxn {
         operation: &str,
         paths: &[&str],
         rules: super::staging::StashRules,
+        storing: &super::staging::Storing,
         cancel: &crate::Cancel,
     ) -> anyhow::Result<()> {
         let workdir = self.repo.workdir().map(super::resolved_folder).ok_or_else(|| {
             crate::process::unsupported_error(operation.to_string(), "the repository has no working folder".to_string())
         })?;
-        super::staging::stage_files(self, git, operation, &workdir, paths, rules, cancel)
+        super::staging::stage_files(self, git, operation, &workdir, paths, rules, storing, cancel)
     }
 
     /// Stage a path of the working tree the way `git add` does.
@@ -1042,6 +1077,23 @@ impl IndexTxn {
         self.end().map(|(repo, bytes)| (rewritten, repo, bytes))
     }
 
+    /// [`IndexTxn::commit_if_changed`], and the index as it was left, for the next write of the same operation. It is what the
+    /// file holds now; whoever uses it compares the file with it first ([`SeenIndex::is_still_there`]).
+    pub(super) fn commit_and_keep(mut self) -> Result<(bool, Option<SeenIndex>), Error> {
+        let rewritten = self.write_if_changed(true)?;
+        let IndexTxn { repo, ids, index, guard, in_place, before, .. } = self;
+        // (the handle lets go of the index before the lock is released)
+        drop(repo);
+        drop(guard);
+        let kept = !matches!(in_place, InPlace::Unknown) && before.is_some();
+        let kept = kept.then_some(SeenIndex { bytes: before, index });
+        if cfg!(debug_assertions) || super::failpoint_armed() {
+            let same = kept.as_ref().is_none_or(|kept| kept.is_what_its_bytes_say(ids));
+            assert!(same, "the index that is kept is not the one in the file");
+        }
+        Ok((rewritten, kept))
+    }
+
     /// Ends the transaction with nothing written; the handle back, with the index as it is in its place.
     pub(crate) fn into_handle(self) -> Result<Repository, Error> {
         self.end().map(|(repo, _)| repo)
@@ -1074,6 +1126,20 @@ impl IndexTxn {
         let id = super::index_tree::write(&self.repo, &mut self.index, self.trees_proved)?;
         self.trees_proved = true;
         Ok(id)
+    }
+
+    /// [`IndexTxn::write_tree`], which a cancel ends before the first tree is written.
+    pub(super) fn write_tree_unless(&mut self, cancel: &crate::Cancel) -> anyhow::Result<git2::Oid> {
+        match super::index_tree::write_unless(&self.repo, &mut self.index, self.trees_proved, cancel) {
+            Ok(id) => {
+                self.trees_proved = true;
+                Ok(id)
+            }
+            Err(e) => {
+                cancel.check()?;
+                Err(super::fatal(&e))
+            }
+        }
     }
 
     /// No index is written with trees that do not fit its entries, whoever put them there.

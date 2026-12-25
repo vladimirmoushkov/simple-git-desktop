@@ -29,6 +29,8 @@ pub struct GitOperationProgress {
     transferring: AtomicBool,
     /// The row says that the signing program is waited for.
     signing: AtomicBool,
+    /// It says how far the contents of large files are.
+    storing: AtomicBool,
 }
 
 impl GitOperationProgress {
@@ -57,6 +59,7 @@ impl GitOperationProgress {
             finishing: AtomicBool::new(false),
             transferring: AtomicBool::new(false),
             signing: AtomicBool::new(false),
+            storing: AtomicBool::new(false),
         }
     }
 
@@ -78,18 +81,22 @@ impl GitOperationProgress {
             return self.mirror(&text);
         }
         let signed = self.signing.swap(false, Ordering::SeqCst);
+        let stored = self.storing.swap(value.phase == Progress::STORING_LARGE_FILES, Ordering::SeqCst);
         if !value.can_cancel && !self.finishing.swap(true, Ordering::SeqCst) {
             self.sign_in.stop();
             if self.transfer {
                 self.operation.enter_finishing(Some(Self::FINISHING_TEXT));
                 self.mirror(Self::FINISHING_TEXT);
             } else {
-                self.operation.enter_finishing(signed.then(|| format!("{}…", self.subject)).as_deref());
+                self.operation.enter_finishing((signed || stored).then(|| format!("{}…", self.subject)).as_deref());
+                if stored {
+                    self.operation.clear_progress();
+                }
             }
         }
         // Large files come from the server, or files are written by an engine that can stop: Cancel is there, also where
         // the operation had none
-        if value.can_cancel && (value.phase == Self::FILES || value.phase == Progress::LARGE_FILES) {
+        if value.can_cancel && (value.phase == Self::FILES || is_of_large_files(&value.phase)) {
             self.finishing.store(false, Ordering::SeqCst);
             self.operation.offer_cancel();
         }
@@ -141,7 +148,7 @@ impl GitOperationProgress {
         } else {
             value.phase.clone()
         };
-        if value.phase == Progress::LARGE_FILES {
+        if is_of_large_files(&value.phase) {
             // "12 of 80 MB"
             let size = value.detail.as_deref().map(|size| format!(", {size}")).unwrap_or_default();
             format!("{} · {phase}{size}", self.subject)
@@ -151,4 +158,9 @@ impl GitOperationProgress {
             format!("{} · {phase}", self.subject)
         }
     }
+}
+
+/// Contents of Git LFS come from a server or go into the store, before anything is changed.
+fn is_of_large_files(phase: &str) -> bool {
+    matches!(phase, Progress::LARGE_FILES | Progress::STORING_LARGE_FILES)
 }

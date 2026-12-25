@@ -24,17 +24,23 @@ use super::guards;
 use super::head::LogEntry;
 use super::hooks::{HookFailed, HookSet, RefTransaction, Strength, end_auto_merge, end_pseudo, hook_failed};
 use super::identity::{self, Ident, Role};
+use super::index_txn::SeenIndex;
 use super::integrate::{
-    MERGE_WORDING, Question, land, move_branch, said_with, says_all, staged_paths, worked_tree, write_state_file,
+    MERGE_WORDING, NothingStaged, Question, land, move_branch, said_with, says_all, staged_changes_in_the_way,
+    staged_paths, worked_tree, write_state_file,
 };
 use super::merge_compute::{MergedEntry, compute_with_base};
 use super::merge_state::{self, Labels};
 use super::refs::{HeadState, subject};
 use super::signing::{self, ChangedMeanwhile, NewCommit, NotSigned, Signer, Waiting};
+use super::sparse_move::{self, Conflicts};
+use crate::cherry_pick::{is_other_pick, refuse_other_pick};
 use crate::config_value::Choose as _;
 use crate::lfs::bring;
 use crate::lfs::fetch::Missing;
-use crate::model::{CherryPickOptions, CherryPickResult, CherryPickStop, RepositoryLocation};
+use crate::model::{
+    CherryPickOptions, CherryPickResult, CherryPickState, CherryPickStop, LostWithPick, RepositoryLocation,
+};
 use crate::object_id::Format;
 use crate::parse::is_object_id;
 use crate::process::{git_error, unsupported_error};
@@ -92,6 +98,8 @@ struct Run<'a> {
     progress: Option<&'a dyn Fn(Progress)>,
     cancel: &'a Cancel,
     round: bring::Round<'a>,
+    /// The index as the pick before left it. It lives as long as this call: a Continue reads the file.
+    kept: Option<SeenIndex>,
     /// Whether the pick at hand comes before any change, so that everything can begin again after a download.
     is_first: bool,
     /// The first pick of this run was refused before, when it had not begun.
@@ -100,6 +108,8 @@ struct Run<'a> {
     signer: Option<Signer>,
     /// The start of the sequence and what is still to pick, the commit in hand first (several commits only).
     rest: Option<(Oid, Vec<Oid>)>,
+    /// What the person looked at who gives the pick up: only that is thrown away.
+    seen: Option<&'a CherryPickState>,
 }
 
 /// What became of the first pick of a list that is not in progress.
@@ -124,7 +134,6 @@ impl<'a> Run<'a> {
     ) -> Result<Run<'a>> {
         let repo = super::open_for_write(git, location, OP)?;
         super::interrupted_merge::before_write(&repo, OP)?;
-        guards::refuse_sparse_checkout(&repo, OP)?;
         // (each reason says that nothing was changed: this comes before the first write)
         let (branch, head) = match HeadState::read(&repo)? {
             HeadState::Branch { name, target: Some(tip) } => (name, tip),
@@ -169,9 +178,11 @@ impl<'a> Run<'a> {
             cancel,
             round,
             is_first: false,
+            kept: None,
             retries: false,
             signer: None,
             rest: None,
+            seen: None,
         })
     }
 
@@ -265,8 +276,8 @@ impl<'a> Run<'a> {
             let mut ours = start;
             for id in picks {
                 self.cancel.check()?;
-                let Some((tree, goes_on)) = self.worked_out(ours, *id) else { break };
-                for mut file in self.missing_between(ours, tree, &reading) {
+                let Some((tree, conflicts, goes_on)) = self.worked_out(ours, *id) else { break };
+                for mut file in self.missing_between(ours, tree, &conflicts, &reading) {
                     if !missing.iter().any(|other| other.pointer.oid == file.pointer.oid) {
                         file.path = format!("{} of commit {}", file.path, short_id(&self.repo, *id));
                         missing.push(file);
@@ -310,9 +321,18 @@ impl<'a> Run<'a> {
         changes().is_some_and(|changes| super::worktree_lfs::may_lack_contents(&self.repo, &changes))
     }
 
-    fn missing_between(&self, old: Oid, new: Oid, reading: &crate::lfs::store::Reading) -> Vec<Missing> {
+    fn missing_between(
+        &self,
+        old: Oid,
+        new: Oid,
+        conflicts: &[Vec<u8>],
+        reading: &crate::lfs::store::Reading,
+    ) -> Vec<Missing> {
         let (Ok(old), Ok(new)) = (self.repo.find_tree(old), self.repo.find_tree(new)) else { return Vec::new() };
         let Ok(changes) = super::checkout_guards::changes(&self.repo, Some(&old), &new) else { return Vec::new() };
+        // (in a sparse checkout only what comes to the disk)
+        let conflicts = Conflicts::at(conflicts.iter().map(Vec::as_slice));
+        let Ok(changes) = sparse_move::changes_ahead(&self.repo, changes, &conflicts, OP) else { return Vec::new() };
         super::worktree_lfs::missing_ahead(self.git, &self.repo, &new, OP, &changes, reading)
     }
 
@@ -325,14 +345,16 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// The tree that picking `picked` onto the tree `ours` leaves in the files, and whether the next pick follows then: not
+    /// The tree that picking `picked` onto the tree `ours` leaves in the files, the paths in conflict, and whether the next pick follows then: not
     /// after a conflict, or when nothing is left of the commit. None when it can't be told.
-    fn worked_out(&self, ours: Oid, picked: Oid) -> Option<(Oid, bool)> {
+    fn worked_out(&self, ours: Oid, picked: Oid) -> Option<(Oid, Vec<Vec<u8>>, bool)> {
         let commit = self.repo.find_commit(picked).ok()?;
         let computed = compute_with_base(&self.repo, self.parent_ahead(&commit)?, ours, picked).ok()?.ok()?;
         let (labels, style) = (Labels::for_pick(&commit, 7), merge_state::conflict_style(&self.repo));
-        let tree = worked_tree(&self.repo, &computed, &labels, style, OP).ok()?.tree;
-        Some((tree, computed.is_clean() && (self.no_commit || tree != ours)))
+        let worked = worked_tree(&self.repo, &computed, &labels, style, OP).ok()?;
+        let conflicts = worked.stages.iter().map(|entry| entry.path.to_vec()).collect();
+        let tree = worked.tree;
+        Some((tree, conflicts, computed.is_clean() && (self.no_commit || tree != ours)))
     }
 
     fn options_to_write(&self) -> Option<Written> {
@@ -439,13 +461,14 @@ impl<'a> Run<'a> {
         };
         let original = super::commit::picked_message(&commit, OP)?;
         let head_tree = self.our_tree()?;
-        if !self.no_commit && !staged_paths(&self.repo, head_tree)?.is_empty() {
-            return Err(failed(
-                "error: your local changes would be overwritten by cherry-pick.\nhint: commit your changes or stash \
-                 them to proceed."
-                    .to_string(),
-            ));
-        }
+        // (one reading of the index for this question and for the proof of the move)
+        let nothing_staged = match self.no_commit {
+            true => None,
+            false => match NothingStaged::read(&self.repo, head_tree, OP, self.kept.take())? {
+                Some(nothing) => Some(nothing),
+                None => return Err(pick_failed(staged_changes_in_the_way())),
+            },
+        };
         let computed =
             match compute_with_base(&self.repo, parent, if self.no_commit { head_tree } else { self.head }, picked)? {
                 Ok(computed) => computed,
@@ -492,12 +515,14 @@ impl<'a> Run<'a> {
             OP,
             MERGE_WORDING,
             asks,
+            nothing_staged,
             self.progress,
             self.cancel,
         )
         .map_err(pick_failed)?;
         drop(question);
         self.notices.extend(landed.notices);
+        self.kept = landed.kept;
         if landed.rewritten {
             let _ = self.hooks.run(
                 "post-index-change",
@@ -1087,18 +1112,19 @@ pub(crate) fn continue_cherry_pick(
     cancel: &Cancel,
     round: bring::Round<'_>,
 ) -> Result<CherryPickResult> {
-    step(git, location, false, progress, cancel, round)
+    step(git, location, None, progress, cancel, round)
 }
 
 /// `git cherry-pick --skip`.
 pub(crate) fn skip_cherry_pick(
     git: &Git,
     location: &RepositoryLocation,
+    seen: Option<&CherryPickState>,
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
     round: bring::Round<'_>,
 ) -> Result<CherryPickResult> {
-    step(git, location, true, progress, cancel, round)
+    step(git, location, Some(Skip { seen }), progress, cancel, round)
 }
 
 /// Whether a cherry-pick stopped on a commit (`CHERRY_PICK_HEAD`). The error: there is one, and it says nothing.
@@ -1272,15 +1298,21 @@ fn no_way_back(git_dir: &Path, said: &str) -> anyhow::Error {
     git_error(text, 128)
 }
 
+/// The commit that stopped is dropped. `seen`: what the person looked at, if it was shown.
+struct Skip<'a> {
+    seen: Option<&'a CherryPickState>,
+}
+
 fn step(
     git: &Git,
     location: &RepositoryLocation,
-    skip: bool,
+    skipped: Option<Skip<'_>>,
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
     round: bring::Round<'_>,
 ) -> Result<CherryPickResult> {
     cancel.check()?;
+    let skip = skipped.is_some();
     let git_dir = location.git_directory.clone();
     let todo = list_of_picks(&git_dir)?;
     let sequenced = todo.is_some();
@@ -1306,6 +1338,7 @@ fn step(
     };
     let mut run = super::declined::before_any_change(Run::open(git, location, &options, progress, cancel, round))?;
     run.continued = true;
+    run.seen = skipped.and_then(|skipped| skipped.seen);
     let before = run.head;
     // (without it a later stop would write another start, and an abort then goes back to the wrong commit)
     let original = if sequenced { Some(start_of_sequence(&run.repo, &git_dir)?) } else { None };
@@ -1367,6 +1400,7 @@ fn step(
             let gone = run.no_commit && run.staged_beside_conflicts()?;
             reset_merge(&mut run, before).map_err(|error| {
                 if error.downcast_ref::<crate::Unsupported>().is_some()
+                    || is_other_pick(&error)
                     || super::partial_write(&error).is_some()
                     || super::lock_held(&error).is_some()
                 {
@@ -1527,9 +1561,10 @@ fn clear_pick_files(git_dir: &Path) {
 
 /// `git cherry-pick --abort`: back to where the sequence began (several commits) or to HEAD (one commit). Returns what Git
 /// warns of: the files left as they are, or that nothing was taken back.
-pub fn abort_cherry_pick(
+pub(crate) fn abort_cherry_pick(
     git: &Git,
     location: &RepositoryLocation,
+    seen: Option<&CherryPickState>,
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
 ) -> Result<Vec<String>> {
@@ -1550,6 +1585,7 @@ pub fn abort_cherry_pick(
     let options = CherryPickOptions { record_origin: false, no_commit: false, mainline: None };
     let mut run =
         super::declined::before_any_change(Run::open(git, location, &options, progress, cancel, bring::Round::ONLY))?;
+    run.seen = seen;
     let target = if sequenced {
         let original = start_of_sequence(&run.repo, &git_dir)?;
         // Git stops, with the sequence kept, when the file is there and says nothing it can use
@@ -1580,18 +1616,24 @@ pub fn abort_cherry_pick(
         run.head
     };
     // a sequence ends with Git's `fatal: cherry-pick failed` when it cannot go back; a single pick's abort has no such line
-    reset_merge(&mut run, target).map_err(|error| with_advice(if sequenced { pick_failed(error) } else { error }))?;
+    reset_merge(&mut run, target).map_err(|error| match sequenced && !is_other_pick(&error) {
+        true => with_advice(pick_failed(error)),
+        false => with_advice(error),
+    })?;
     run.end_pick("abort")?;
     let _ = std::fs::remove_dir_all(git_dir.join("sequencer"));
     Ok(run.notices)
 }
 
-/// [`super::abort::staged_lost_with_pick`] for a checkout.
-pub fn staged_lost(git: &Git, location: &RepositoryLocation) -> Result<Vec<String>> {
+/// [`super::abort::staged_lost_with_pick`] and [`super::abort::edited_lost_with_pick`] for a checkout.
+pub(crate) fn lost(git: &Git, location: &RepositoryLocation) -> Result<LostWithPick> {
     let repo = super::open_for_write(git, location, OP)?;
     let mut index = repo.index().map_err(|e| super::fatal(&e))?;
     index.read(true).map_err(|e| super::fatal(&e))?;
-    super::abort::staged_lost_with_pick(&repo, &index)
+    Ok(LostWithPick {
+        staged: super::abort::staged_lost_with_pick(&repo, &index)?,
+        in_conflict: super::abort::edited_lost_with_pick(git, &repo, &index)?,
+    })
 }
 
 impl Run<'_> {
@@ -1630,7 +1672,8 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
         cancel: run.cancel,
     };
     super::state_files_free(repo.path(), "abort or skip the cherry-pick", &["ORIG_HEAD"])?;
-    let went = go_back(&how, repo, &|| Ok(()))?;
+    // (asked before, too; now nothing gets in between: a file saved from here on is not what was taken over)
+    let went = go_back(&how, repo, &|| refuse_other_pick(repo.path(), run.seen, true))?;
     run.notices.extend(went.notices.iter().cloned());
     if went.rewritten {
         let _ = run.hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, run.cancel);

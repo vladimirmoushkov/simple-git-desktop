@@ -810,6 +810,16 @@ fn generated(mover: Mover) {
             // the app's merge names the branch it is on
             let on_main = read(&git_dir(&pair.git), "HEAD").trim() == "ref: refs/heads/main";
             let act = if matches!(act, Forward(_)) && !on_main { Switch("main") } else { act };
+            // (branches that went apart are merged: `native_sparse_writes.rs`)
+            let apart = |branch: &str| {
+                let follows =
+                    |from: &str, to: &str| git_try(&pair.git, &["merge-base", "--is-ancestor", from, to]).ok();
+                !follows("HEAD", branch) && !follows(branch, "HEAD")
+            };
+            let act = match act {
+                Forward(branch) if apart(branch) => Switch(branch),
+                act => act,
+            };
             log.push(format!("{act:?}"));
             let others = untracked(&pair.git);
             // Git first in a third copy: what it loses decides what is expected of us
@@ -1090,5 +1100,59 @@ fn a_missing_blob_matters_only_inside() {
         let said = our_act(d, act).expect_err("a blob that has to be written is missing");
         assert!(names(&said, "in/a.txt"), "{act:?}: {said}");
         assert_eq!(state(d), before, "{act:?}");
+    }
+}
+
+const KILLED: &str = "SGD_TEST_SPARSE_KILLED";
+
+/// The part of the next test that dies: the switch to the branch that is checked out, in a process of its own.
+#[test]
+fn killed_move_child() {
+    let Ok(what) = std::env::var(KILLED) else { return };
+    let (step, folder) = what.split_once('|').unwrap();
+    let step = step.to_string();
+    let _ = with_steps(Path::new(folder), Switch("main"), move |name| {
+        if name == step {
+            std::process::abort();
+        }
+        None
+    });
+}
+
+/// The app is killed while the files follow the patterns: when those that go have gone, and when those that come are there, too.
+/// The next switch finds that the locks are a dead process's own, removes them and ends as if nothing had happened.
+#[test]
+fn the_locks_of_a_killed_move_do_not_stay() {
+    let whole = Sandbox::new("sparse-switch-killed-whole");
+    let whole = &fixture(&whole, Switch("main")).git;
+    crossing(whole);
+    assert!(git_act(whole, Switch("main")).ok());
+    for (step, came) in [("worktree:writes", false), ("worktree:index", true)] {
+        for (next, back) in [("main", None), ("same", Some("main"))] {
+            let what = format!("{step}, then a switch to {next}");
+            let sb = Sandbox::new("sparse-switch-killed");
+            let d = &fixture(&sb, Switch("main")).native;
+            crossing(d);
+            let died = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "killed_move_child"])
+                .env(KILLED, format!("{step}|{}", d.to_str().unwrap()))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(!died.success(), "{what}: the child lived");
+            assert_eq!((d.join("in/deep/b.txt").exists(), d.join("out/c.txt").exists()), (false, came), "{what}");
+            for lock in ["HEAD.lock", "index.lock"] {
+                assert!(git_dir(d).join(lock).exists(), "{what}: the premise, {lock}");
+            }
+            for branch in std::iter::once(next).chain(back) {
+                our_act(d, Switch(branch)).unwrap_or_else(|error| panic!("{what}: {branch}: {error}"));
+            }
+            assert_eq!((entries(d), disk(d)), (entries(whole), disk(whole)), "{what}");
+            // (a private copy of the index goes when its process has been gone for a minute)
+            let left = |name: &String| !name.starts_with("index.sgd-");
+            assert_eq!(lock_files(d).into_iter().filter(left).collect::<Vec<_>>(), Vec::<String>::new(), "{what}");
+            assert!(!git_dir(d).join("sgd-switch-owner").exists(), "{what}");
+        }
     }
 }

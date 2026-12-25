@@ -52,7 +52,7 @@ impl HeaderActions {
             OperationOptions::UNCANCELLABLE_WRITE,
             &engine_git,
             Arc::new(move |handle: crate::operations::OperationHandle| {
-                Self::bring_large_files(&*clock, &git, &location, &name, &handle)?;
+                Self::bring_large_files(&*clock, &git, &location, &name, false, &handle)?;
                 Self::with_progress(&*clock, handle, &subject, false, false, |progress, cancel| {
                     *sink.lock().expect("the notes are not poisoned") =
                         git.switch_noticing(&location, &name, Some(progress), cancel)?;

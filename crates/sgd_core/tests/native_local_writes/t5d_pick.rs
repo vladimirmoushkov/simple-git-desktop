@@ -2242,3 +2242,198 @@ fn a_hooks_vertical_tab_and_form_feed_stay_in_a_picked_message() {
     assert!(history_text(&pair.git).contains('\u{b}'), "Git keeps it");
     same("a pick whose hook adds a vertical tab", &pair, &o, &n, true);
 }
+
+/// A hook that stages a file between two picks. Git takes the file into the commit of the second pick without a word; here
+/// the second pick is refused, as Git refuses the first one for staged changes, and what is staged stays.
+#[test]
+fn a_file_staged_by_a_hook_between_two_picks_stops_the_second() {
+    let sb = Sandbox::new("t5dp_staged_between");
+    let pair = history(&sb, false);
+    pair.both(|d| {
+        let folder = git_dir(d).join("hooks");
+        std::fs::create_dir_all(&folder).unwrap();
+        let git = super::common::git_in_sh();
+        let text = format!("#!/bin/sh\necho late > late.txt\n{git} add late.txt\n");
+        super::common::write_hook(folder.join("post-commit"), text).unwrap();
+    });
+    let before = head_id(&pair.native);
+    let (o, n) = pick_both(&pair, &["side~1", "side"], &options(true), T0 + 300);
+    assert!(matches!(&o, Ok(r) if r.completed()), "Git goes on: {o:?}");
+    let in_the_commit = git_ok(&pair.git, &["show", "--name-only", "--format=", "HEAD"]);
+    assert_eq!(in_the_commit.split_whitespace().collect::<Vec<_>>(), ["b.txt", "late.txt"]);
+    let n = n.expect("a stop after the first commit");
+    assert_eq!(n.stop, Some(sgd_core::CherryPickStop::Other));
+    assert!(n.message.contains("your local changes would be overwritten by cherry-pick"), "{}", n.message);
+    let d = &pair.native;
+    assert_eq!(git_ok(d, &["rev-parse", "HEAD~1"]).trim(), before, "one commit was made");
+    assert_eq!(git_ok(d, &["show", "--name-only", "--format=", "HEAD"]).trim(), "c.txt");
+    assert_eq!(git_ok(d, &["diff", "--cached", "--name-only"]).trim(), "late.txt");
+    assert_eq!(read(d, "b.txt"), "b\n", "no file of the second pick was written");
+    assert!(git_dir(d).join("sequencer").join("todo").exists(), "the rest is still to do");
+}
+
+/// The index is read once for a pick: for the question whether anything is staged, and for the proof of the move. What another
+/// program stages between that and the lock is found under the lock, and the pick is refused with nothing changed. An index
+/// that only has other bytes by then (a refresh) stops nothing.
+#[test]
+fn what_is_staged_between_the_look_and_the_lock_refuses_the_pick() {
+    use sgd_core::native_write::index_txn::set_before_lock_hook;
+    for (name, refused) in [("staged", true), ("staged_edit", true), ("refreshed", false)] {
+        let sb = Sandbox::new(&format!("t5dp_look_and_lock_{name}"));
+        let pair = history(&sb, false);
+        let d = pair.native.clone();
+        let (before, seen) = (head_id(&d), index_bytes(&d));
+        let work = d.clone();
+        let mut left = 1;
+        set_before_lock_hook(Some(Box::new(move || {
+            if left == 0 {
+                return;
+            }
+            left -= 1;
+            match name {
+                "staged" => {
+                    write(&work, "late.txt", "late\n");
+                    git_ok(&work, &["add", "late.txt"]);
+                }
+                "staged_edit" => {
+                    write(&work, "m.txt", "edited and staged\n");
+                    git_ok(&work, &["add", "m.txt"]);
+                }
+                _ => {
+                    let file = std::fs::File::options().write(true).open(work.join("m.txt")).unwrap();
+                    file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(T0 as u64)).unwrap();
+                    git_ok(&work, &["update-index", "-q", "--refresh"]);
+                }
+            }
+        })));
+        let ids = [git_ok(&d, &["rev-parse", "side~1"]).trim().to_string()];
+        let answer = native_dated(T0 + 300).cherry_pick(&pair.location(), &ids, &options(true), None, &Cancel::new());
+        set_before_lock_hook(None);
+        if refused {
+            let error = answer.expect_err(name).to_string();
+            assert!(error.contains("your local changes would be overwritten by cherry-pick"), "{name}: {error}");
+            assert_eq!(head_id(&d), before, "{name}");
+            assert!(!d.join("c.txt").exists(), "{name}: no file of the pick was written");
+            let file = if name == "staged" { "late.txt" } else { "m.txt" };
+            assert_eq!(git_ok(&d, &["diff", "--cached", "--name-only"]).trim(), file, "{name}");
+            assert!(!git_dir(&d).join("CHERRY_PICK_HEAD").exists() && !git_dir(&d).join("AUTO_MERGE").exists());
+        } else {
+            assert_ne!(index_bytes(&d), seen, "{name}: the hook changed the file");
+            assert!(answer.is_ok_and(|result| result.completed()), "{name}");
+            assert_eq!(read(&d, "c.txt"), "c\n");
+            assert_eq!(git_ok(&d, &["status", "--porcelain"]), "", "{name}");
+        }
+        assert!(lock_files(&d).is_empty(), "{name}: {:?}", lock_files(&d));
+    }
+}
+
+/// What `refs/heads/main` holds, read from its file: cheap enough to ask at each step.
+fn tip(d: &Path) -> String {
+    std::fs::read_to_string(git_dir(d).join("refs").join("heads").join("main")).unwrap_or_default()
+}
+
+/// The next pick begins with the index as the last one left it. It lasts as long as the call: after a stop with a conflict as
+/// the third of four picks, Continue starts from the file, which the person (and `git add`) changed meanwhile.
+#[test]
+fn a_conflict_at_the_third_of_four_picks_goes_on_from_the_index_of_the_person() {
+    let sb = Sandbox::new("t5dp_third_of_four");
+    let pair = history(&sb, true);
+    pair.both(|d| {
+        git_ok(d, &["switch", "-q", "-c", "more", "side"]);
+        write(d, "e.txt", "e\n");
+        commit_all(d, T0 + 130, "add e");
+        git_ok(d, &["switch", "-q", "main"]);
+    });
+    let (o, n) = pick_both(&pair, &["side~1", "side", "side~2", "more"], &options(true), T0 + 300);
+    assert!(matches!(&o, Ok(r) if r.stop == Some(sgd_core::CherryPickStop::Conflicts)), "{o:?}");
+    same("stopped at the third", &pair, &o, &n, false);
+    resolve(&pair);
+    let (o, n) = step_both(&pair, "continue", T0 + 400);
+    assert!(matches!(&o, Ok(r) if r.completed()), "{o:?}");
+    same("continue", &pair, &o, &n, false);
+}
+
+/// Cancel between two picks: the first is committed, and nothing of the second is there; Continue picks the rest as Git does.
+#[test]
+fn a_cancel_between_two_picks_leaves_the_first_and_continue_picks_the_rest() {
+    let sb = Sandbox::new("t5dp_cancel_between");
+    let pair = history(&sb, false);
+    let ids = ["side~2", "side~1", "side"].map(|name| git_ok(&pair.git, &["rev-parse", name]).trim().to_string());
+    git_dated_ok(&pair.git, T0 + 300, &["cherry-pick", "-x", &ids[0]]);
+    let (d, cancel) = (pair.native.clone(), Cancel::new());
+    let (start, at, stop) = (tip(&d), d.clone(), cancel.clone());
+    set_failpoint(Some(Box::new(move |_| {
+        if tip(&at) != start {
+            stop.cancel();
+        }
+        None
+    })));
+    let answer = native_dated(T0 + 300).cherry_pick(&pair.location(), &ids, &options(true), None, &cancel);
+    set_failpoint(None);
+    assert!(!matches!(&answer, Ok(result) if result.completed()), "{answer:?}");
+    assert_eq!(head_id(&d), head_id(&pair.git), "one pick is committed: {answer:?}");
+    assert_eq!(staged(&d), staged(&pair.git));
+    assert_eq!(git_ok(&d, &["status", "--porcelain"]), "");
+    assert!(lock_files(&d).is_empty(), "{:?}", lock_files(&d));
+    let went_on = native_dated(T0 + 300).continue_cherry_pick(&pair.location(), None, &Cancel::new());
+    assert!(matches!(&went_on, Ok(result) if result.completed()), "{went_on:?}");
+    git_dated_ok(&pair.git, T0 + 300, &["cherry-pick", "-x", &ids[1], &ids[2]]);
+    assert_eq!(head_id(&d), head_id(&pair.git));
+    assert_eq!(staged(&d), staged(&pair.git));
+}
+
+/// The process ends at each step of the third pick: the first two are there as Git makes them, and the index is the one of two
+/// picks or of three, never a mixture. Git goes on from it once the lock is away.
+#[test]
+fn a_pick_killed_at_any_step_of_the_third_leaves_two_picks_or_three() {
+    let run = |at: usize| -> (Sandbox, Pair, usize) {
+        let sb = Sandbox::new(&format!("t5dp_killed_{at}"));
+        let pair = history(&sb, false);
+        let ids: Vec<String> =
+            ["side~2", "side~1", "side"].map(|name| git_ok(&pair.git, &["rev-parse", name]).trim().to_string()).into();
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (d, count) = (pair.native.clone(), seen.clone());
+        let (mut last, mut moves) = (tip(&d), 0);
+        set_failpoint(Some(Box::new(move |_| {
+            let now = tip(&d);
+            if now != last {
+                (last, moves) = (now, moves + 1);
+            }
+            if moves < 2 {
+                return None;
+            }
+            count.set(count.get() + 1);
+            (count.get() == at).then_some(true)
+        })));
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            native_dated(T0 + 300).cherry_pick(&pair.location(), &ids, &options(false), None, &Cancel::new())
+        }));
+        set_failpoint(None);
+        // (which files are read because of their second differs from run to run, and with it the number of steps)
+        assert_eq!(ended.is_err(), at > 0 && seen.get() >= at, "{at}: {ended:?}");
+        git_dated_ok(&pair.git, T0 + 300, &["cherry-pick", &ids[0], &ids[1]]);
+        (sb, pair, seen.get())
+    };
+    let (_sb, pair, steps) = run(0);
+    assert!(steps > 5, "{steps} steps after the second pick");
+    let state = |d: &Path| (staged(d), git_ok(d, &["write-tree"]));
+    let two = (head_id(&pair.git), state(&pair.git));
+    git_dated_ok(&pair.git, T0 + 300, &["cherry-pick", "side"]);
+    let three = (head_id(&pair.git), state(&pair.git));
+    assert_eq!((head_id(&pair.native), state(&pair.native)), three);
+    for at in 1..=steps {
+        let (_sb, pair, _) = run(at);
+        let d = &pair.native;
+        for lock in lock_files(d) {
+            std::fs::remove_file(git_dir(d).join(lock)).unwrap();
+        }
+        let head = head_id(d);
+        assert!(head == two.0 || head == three.0, "{at}: {head}");
+        let index = state(d);
+        assert!(index == two.1 || index == three.1, "{at}: {index:?}");
+        assert!(head == two.0 || index == three.1, "{at}: the commit is there before the index");
+        git_ok(d, &["reset", "-q", "--hard"]);
+        assert_eq!(git_ok(d, &["status", "--porcelain", "--untracked-files=no"]), "", "{at}");
+        git_ok(d, &["fsck", "--strict", "--no-dangling"]);
+    }
+}

@@ -77,6 +77,15 @@ pub(crate) struct Known {
 impl Known {
     /// The rows of the paths `asked` does not cover. (One can be without a change, as a row of `corrected`.)
     pub(crate) fn rows(&self, asked: &Scope) -> Vec<Row> {
+        if self.gone.is_empty() && self.changed.is_empty() {
+            let mut rows = Vec::with_capacity(self.staged.len());
+            rows.extend(self.staged.iter().filter(|(path, _)| !asked.covers(path)).map(|(path, staged)| Row {
+                path: Ok(path.clone()),
+                state: staged.status().unwrap_or(Status::CURRENT),
+                staged: Some(*staged),
+            }));
+            return rows;
+        }
         let mut states: BTreeMap<&str, Status> = BTreeMap::new();
         for (path, staged) in &self.staged {
             states.insert(path, staged.status().unwrap_or(Status::CURRENT));

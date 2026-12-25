@@ -184,7 +184,7 @@ impl<'repo> Odb<'repo> {
             try_call!(raw::git_pack_outside_new(&mut raw, self.raw));
             raw::git_odb_set_pack_outside(self.raw, raw);
         }
-        Ok(PackOutside { raw, odb: self })
+        Ok(PackOutside { raw, odb: Some(self) })
     }
 
     /// Create stream for writing a pack file to the ODB
@@ -377,10 +377,19 @@ impl<'a> OdbObject<'a> {
 /// What new packs name and do not have (`Odb::follow_packs`; added by Simple Git Desktop).
 pub struct PackOutside<'repo> {
     raw: *mut raw::git_pack_outside,
-    odb: Odb<'repo>,
+    /// `None`: libgit2's own, which it frees.
+    odb: Option<Odb<'repo>>,
 }
 
 impl PackOutside<'_> {
+    /// What libgit2 noted itself.
+    ///
+    /// # Safety
+    /// `raw` is a valid `git_pack_outside`, and libgit2 keeps it for longer than the value is used.
+    pub unsafe fn borrowed(raw: *mut raw::git_pack_outside) -> PackOutside<'static> {
+        PackOutside { raw, odb: None }
+    }
+
     /// The packs, as in `pack-<name>.idx`. `None` when one did not come to its end, or when an object could not be read.
     pub fn packs(&self) -> Option<Vec<String>> {
         unsafe {
@@ -442,8 +451,9 @@ pub struct Outside {
 
 impl Drop for PackOutside<'_> {
     fn drop(&mut self) {
+        let Some(odb) = &self.odb else { return };
         unsafe {
-            raw::git_odb_set_pack_outside(self.odb.raw, ptr::null_mut());
+            raw::git_odb_set_pack_outside(odb.raw, ptr::null_mut());
             raw::git_pack_outside_free(self.raw);
         }
     }

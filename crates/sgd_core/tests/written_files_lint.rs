@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 const HARMLESS: &[(&str, &str, &str)] = &[
     ("lfs/part.rs", "hold", PART),
     ("lfs/part.rs", "open", PART),
+    ("lfs/store.rs", "open_to_flush", "nothing is written: Windows flushes only what is open for writing"),
+    ("lfs/waiting.rs", "copy", "`Waiting` holds the open file; `into_object` and `release` close it with its error"),
     ("locations.rs", "write_cache", COMMAND),
     ("native_write/config_text.rs", "begin_file", LOCK),
     ("native_write/flush.rs", "flush", "an empty file, there only for its flush"),

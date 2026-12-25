@@ -8,7 +8,7 @@ use sgd_core::{SignInReason, TimedOut, needs_sign_in};
 use std::time::{Duration, Instant};
 
 const WRONG: &str = "not-the-password";
-const ASKS: [&str; 5] = ["--user", USER, "--password", PASSWORD, "--open-list"];
+pub(super) const ASKS: [&str; 5] = ["--user", USER, "--password", PASSWORD, "--open-list"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Sent {
@@ -28,14 +28,14 @@ impl Sent {
 
 /// How much the push has: less than a small request, most of the megabyte that is kept, or more.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Size {
+pub(super) enum Size {
     Small,
     Middle,
     Large,
 }
 
 impl Place {
-    fn with_size(name: &str, secure: bool, options: &[&str], size: Size) -> Place {
+    pub(super) fn with_size(name: &str, secure: bool, options: &[&str], size: Size) -> Place {
         let place = Place::new(&format!("ps-{name}-{size:?}"), secure, options);
         let bytes = match size {
             Size::Small => return place,
@@ -58,7 +58,7 @@ impl Place {
         place
     }
 
-    fn sign_in(&self, password: &str) {
+    pub(super) fn sign_in(&self, password: &str) {
         let address = run_git(&self.work, &["remote", "get-url", "origin"]);
         self.git.set_session_credential(&address, USER, password);
     }
@@ -96,7 +96,7 @@ impl Place {
 /// The requests went as `wanted`. WinHTTP sends some by itself (for NTLM, or on a connection that was closed), so on Windows they
 /// are shown only.
 #[track_caller]
-fn went(place: &Place, wanted: &str, what: &str) {
+pub(super) fn went(place: &Place, wanted: &str, what: &str) {
     let story = place.story();
     if cfg!(windows) {
         println!("EVIDENCE|push requests|{what}|{}|{story}", if story == wanted { "as elsewhere" } else { wanted });
@@ -106,13 +106,13 @@ fn went(place: &Place, wanted: &str, what: &str) {
 }
 
 /// The push failed as an ordinary error: nothing says that it may have arrived, and it has not.
-fn is_no_push(place: &Place, error: &anyhow::Error) {
+pub(super) fn is_no_push(place: &Place, error: &anyhow::Error) {
     assert!(push_unsure(error).is_none(), "{error:#}");
     assert!(!format!("{error:#}").contains("may have"), "{error:#}");
     assert!(!place.arrived());
 }
 
-fn both(mut run: impl FnMut(bool, Size)) {
+pub(super) fn both(mut run: impl FnMut(bool, Size)) {
     for secure in [false, true] {
         for size in [Size::Small, Size::Middle, Size::Large] {
             run(secure, size);
@@ -407,7 +407,7 @@ fn a_sign_in_in_the_address_of_a_redirect_is_not_shown() {
 }
 
 /// (Windows goes to 127.0.0.1 without the proxy, so the server has a name here that the proxy alone knows.)
-fn through(place: &Place, proxy: &Server, user: Option<&str>) {
+pub(super) fn through(place: &Place, proxy: &Server, user: Option<&str>) {
     let address = format!("http://git.example.test:{}/a.git", place.server.port);
     run_git(&place.work, &["remote", "set-url", "origin", &address]);
     let user = user.map(|user| format!("{user}@")).unwrap_or_default();
@@ -494,14 +494,18 @@ fn a_cancel_before_the_pack_is_out_sends_nothing() {
     }
 }
 
-/// A server may say "go on", and send the head of its answer, before it has read the pack: the rest goes out all the same.
+/// A server may say "go on", and send the head of its answer, before it has read the pack: the rest goes out all the same. When it
+/// is slow, all of the pack is on its way by then, and "go on" is not taken for the answer.
 #[test]
 fn an_answer_that_begins_early_does_not_stop_the_push() {
     gated!();
     for secure in [false, true] {
-        let place = Place::with_size("early", secure, &["--answer-first"], Size::Large);
-        place.push().unwrap_or_else(|error| panic!("https {secure}: {error:#}"));
-        assert!(place.arrived());
-        went(&place, "ask 200, chunked 200", "an early answer");
+        for late in ["0", "1.5"] {
+            let options = ["--answer-first", "--answer-late", late];
+            let place = Place::with_size(&format!("early-{late}"), secure, &options, Size::Large);
+            place.push().unwrap_or_else(|error| panic!("https {secure}, {late} s late: {error:#}"));
+            assert!(place.arrived());
+            went(&place, "ask 200, chunked 200", "an early answer");
+        }
     }
 }

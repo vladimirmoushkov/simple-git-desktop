@@ -26,7 +26,7 @@ use super::merge_compute::{BuiltIn, Computed, MergedEntry, compute};
 use super::merge_state::{self, Labels, MergeStop, Style};
 use super::refs::{HeadState, subject};
 use super::signing::{self, ChangedMeanwhile, NewCommit, NotSigned, Signer, Waiting};
-use super::sparse_move::{self, Border};
+use super::sparse_move::{self, Border, Conflicts};
 use super::worktree_guard::{self, MoveRequest, Wording};
 use super::{rewrite, worktree_writer};
 use crate::ancestry::leads_to;
@@ -368,6 +368,8 @@ pub(super) struct Landed {
     pub rewritten: bool,
     /// The files that could not be handled and were left as they are, each in a sentence for the person.
     pub notices: Vec<String>,
+    /// The index as it was left, where [`NothingStaged`] was asked.
+    pub kept: Option<SeenIndex>,
 }
 
 /// `error`, of an operation that stopped after its files were written, with the notices of the files left as they are
@@ -406,6 +408,7 @@ pub(super) fn land(
     operation: &str,
     wording: Wording,
     asks: bring::Asks<'_>,
+    nothing_staged: Option<NothingStaged>,
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
 ) -> Result<Landed> {
@@ -434,7 +437,20 @@ pub(super) fn land(
     }
     drop((from, to));
     land_changes(
-        git, location, repo, &changes, stages, auto_merge, note, question, operation, wording, asks, progress, cancel,
+        git,
+        location,
+        repo,
+        &changes,
+        stages,
+        auto_merge,
+        note,
+        question,
+        operation,
+        wording,
+        asks,
+        nothing_staged,
+        progress,
+        cancel,
     )
 }
 
@@ -469,6 +485,40 @@ pub(super) fn adopt_working_files(
     Ok(())
 }
 
+/// The index as it was read for the question whether anything is staged, with the answer no: the proof of the move is made
+/// with the same reading. Where the file is another one once it is locked, the question is asked again.
+pub(super) struct NothingStaged {
+    seen: SeenIndex,
+    /// The tree it was compared with.
+    head_tree: Oid,
+}
+
+impl NothingStaged {
+    /// None: something is staged. `kept`: the index as the write before left it, which saves a reading while the file still
+    /// has those bytes.
+    pub(super) fn read(
+        repo: &Repository,
+        head_tree: Oid,
+        operation: &str,
+        kept: Option<SeenIndex>,
+    ) -> Result<Option<NothingStaged>> {
+        let seen = match kept.filter(|kept| kept.is_still_there(repo)) {
+            Some(kept) => kept,
+            None => SeenIndex::read(repo, operation)?,
+        };
+        let nothing = staged_in(repo, seen.index(), head_tree)?.is_empty();
+        Ok(nothing.then_some(NothingStaged { seen, head_tree }))
+    }
+}
+
+/// The words of Git's sequencer for staged changes.
+pub(super) fn staged_changes_in_the_way() -> anyhow::Error {
+    git_error(
+        "error: your local changes would be overwritten by cherry-pick.\nhint: commit your changes or stash them to proceed.",
+        128,
+    )
+}
+
 /// [`land`] for the changes given. With `asks` it may end with the list of large files that are not here, before any change
 /// and before the hook is asked ([`bring::ends_with_a_list`]). With `auto_merge` the `question` is about that one, and is done here.
 #[allow(clippy::too_many_arguments)]
@@ -484,6 +534,7 @@ pub(super) fn land_changes(
     operation: &str,
     wording: Wording,
     asks: bring::Asks<'_>,
+    nothing_staged: Option<NothingStaged>,
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
 ) -> Result<Landed> {
@@ -510,11 +561,15 @@ pub(super) fn land_changes(
         }
         result
     };
+    let compared_with = nothing_staged.as_ref().map(|nothing| nothing.head_tree);
     // (not in a sparse checkout, as in a switch)
     let (first, seen) = match sparse_move::is_on(repo, operation)? {
         true => (None, None),
         false => {
-            let seen = SeenIndex::read(repo, operation)?;
+            let seen = match nothing_staged {
+                Some(nothing) => nothing.seen,
+                None => SeenIndex::read(repo, operation)?,
+            };
             let proof = || worktree_guard::prove_move(&request, repo, seen.index());
             let first = proved(bring::asked(&request.reading, asks, proof), &mut question)?;
             (Some(first), Some(seen))
@@ -526,7 +581,18 @@ pub(super) fn land_changes(
         question.ask()?;
     }
     let mut txn = IndexTxn::begin_seen(&super::resolved_folder(repo.path()), operation, seen)?;
-    let border = Border::plan(&txn, changes, operation)?;
+    if let Some(head_tree) = compared_with
+        && !txn.is_as_seen()
+        && !staged_in(&txn.repo, &txn.index, head_tree)?.is_empty()
+    {
+        return Err(staged_changes_in_the_way());
+    }
+    let conflicts = Conflicts::at(stages.iter().map(|entry| &entry.path[..]));
+    let border = Border::plan(&txn, changes, &conflicts, operation)?;
+    // (before the proof, which may end with a list of files to download: nothing is asked for when this refuses)
+    if let Some(border) = &border {
+        border.refuse_conflicts_without_a_file(&txn, operation)?;
+    }
     let token = match first.filter(|first| border.is_none() && first.still_valid(&txn.index)) {
         Some(first) => first,
         None => {
@@ -613,8 +679,13 @@ pub(super) fn land_changes(
             format!("The files were written, but the index was not saved ({error}). Try again."),
         ));
     }
-    let rewritten = match compared.and_then(|()| txn.commit_if_changed()) {
-        Ok(rewritten) => rewritten,
+    // (one that asks whether anything is staged may be one of several)
+    let save = |txn: IndexTxn| match compared_with {
+        Some(_) => txn.commit_and_keep(),
+        None => txn.commit_if_changed().map(|rewritten| (rewritten, None)),
+    };
+    let (rewritten, kept) = match compared.and_then(|()| save(txn)) {
+        Ok(saved) => saved,
         Err(error) => {
             if let Some(note) = note {
                 note.done();
@@ -626,7 +697,7 @@ pub(super) fn land_changes(
         }
     };
     worktree_writer::forget_record(&git_dir);
-    Ok(Landed { rewritten, notices: applied.notices })
+    Ok(Landed { rewritten, notices: applied.notices, kept })
 }
 
 /// Whether a merge refused for local changes leaves `AUTO_MERGE`, as `git merge` does. Two cases are recognised in
@@ -865,7 +936,6 @@ fn merge_branch_run(
             cancel,
         );
     }
-    guards::refuse_sparse_checkout(&repo, OP)?;
     merge_state::refuse_message_settings(&repo, OP)?;
     let listed = merge_state::merged_commits_listed(&repo, OP)?;
     // the message of a merge commit is cleaned of white space only (what Git does without an editor, and what
@@ -987,6 +1057,7 @@ fn merge_branch_run(
         OP,
         MERGE_WORDING,
         asks,
+        None,
         progress,
         cancel,
     )
@@ -1059,10 +1130,15 @@ fn refuse_autostash(repo: &Repository, head: Oid, operation: &str) -> Result<()>
 
 /// The paths where the index differs from `head_tree`.
 pub(super) fn staged_paths(repo: &Repository, head_tree: Oid) -> Result<Vec<String>> {
-    let tree = repo.find_tree(head_tree).map_err(|e| super::fatal(&e))?;
     let mut index = repo.index().map_err(|e| super::fatal(&e))?;
     index.read(true).map_err(|e| super::fatal(&e))?;
-    let diff = repo.diff_tree_to_index(Some(&tree), Some(&index), None).map_err(|e| super::fatal(&e))?;
+    staged_in(repo, &index, head_tree)
+}
+
+/// [`staged_paths`] of an index that was read already.
+pub(super) fn staged_in(repo: &Repository, index: &git2::Index, head_tree: Oid) -> Result<Vec<String>> {
+    let tree = repo.find_tree(head_tree).map_err(|e| super::fatal(&e))?;
+    let diff = repo.diff_tree_to_index(Some(&tree), Some(index), None).map_err(|e| super::fatal(&e))?;
     // an early Git wrote the mode 100664 into trees, which Git reads as 100644
     let same = |d: &git2::DiffDelta<'_>| {
         let (old, new) = (d.old_file(), d.new_file());
@@ -1116,6 +1192,7 @@ fn fast_forward(
         OP,
         MERGE_WORDING,
         asks,
+        None,
         progress,
         cancel,
     )?;

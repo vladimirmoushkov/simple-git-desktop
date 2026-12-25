@@ -2194,6 +2194,11 @@ void git_remote_set_ask_for_all(git_remote *remote, int ask_for_all)
 	remote->ask_for_all = ask_for_all;
 }
 
+void git_remote_set_take_cuts(git_remote *remote, int take_cuts)
+{
+	remote->take_cuts = take_cuts;
+}
+
 int git_remote_connected(const git_remote *remote)
 {
 	GIT_ASSERT_ARG(remote);

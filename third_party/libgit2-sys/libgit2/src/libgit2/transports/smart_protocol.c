@@ -102,6 +102,23 @@ int git_smart__store_refs(transport_smart *t, int flushes)
 			return -1;
 		}
 
+		/*
+		 * Simple Git Desktop: README.md, patch 86. Where the history of
+		 * the other side ends. A push needs nothing of it: receive-pack
+		 * looks whether it has all. What reads the list takes every
+		 * entry for a reference, so this one doesn't go into it.
+		 */
+		if (pkt->type == GIT_PKT_SHALLOW) {
+			git_pkt_free(pkt);
+
+			if (t->direction == GIT_DIRECTION_PUSH)
+				continue;
+
+			git_error_set(GIT_ERROR_NET, "the remote repository is shallow (it has only a part of the history), and fetching from it is not supported; "
+				"use another remote, or run 'git fetch --unshallow' in that repository");
+			return -1;
+		}
+
 		if (pkt->type != GIT_PKT_FLUSH && git_vector_insert(refs, pkt) < 0)
 			return -1;
 

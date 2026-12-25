@@ -500,6 +500,31 @@ mod git_operation_progress {
         assert!(!can_cancel(cx));
     }
 
+    /// The same while a stash stores them. What follows has the operation's own text, no bar and no Cancel.
+    #[gpui::test]
+    fn cancel_is_offered_while_large_files_are_stored(cx: &mut TestAppContext) {
+        let clock = ManualClock::new();
+        let tracker = new_tracker(cx);
+        let operation = start(&tracker, "Stashing changes…", OperationOptions::UNCANCELLABLE_WRITE, cx);
+        let progress =
+            GitOperationProgress::new(clock.as_ref(), operation.clone(), "Stashing changes", false, false, None);
+        let can_cancel = |cx: &mut TestAppContext| read(&tracker, cx, |t| t.get(operation.id()).unwrap().can_cancel());
+        operation.enter_finishing(None);
+        settle(cx);
+        assert!(!can_cancel(cx));
+        let mut storing = phase(Progress::STORING_LARGE_FILES, Some(15), true, false);
+        storing.detail = Some("12 of 80 MB".into());
+        progress.report(storing);
+        settle(cx);
+        assert!(can_cancel(cx));
+        assert_eq!(text(&tracker, &operation, cx), "Stashing changes · Storing large files, 12 of 80 MB");
+        progress.report(phase(Progress::FINISHING, None, false, false));
+        settle(cx);
+        assert!(!can_cancel(cx));
+        assert_eq!(text(&tracker, &operation, cx), "Stashing changes…");
+        assert_eq!(read(&tracker, cx, |t| t.get(operation.id()).unwrap().progress()), None);
+    }
+
     /// The engine can stop while it writes large files, and says so: the button comes, also after a phase without it, and
     /// a report that arrives after the press does not bring it back.
     #[gpui::test]

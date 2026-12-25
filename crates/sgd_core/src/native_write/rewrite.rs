@@ -20,7 +20,7 @@
 //! (a commit encoding other than UTF-8) is refused by name before the first write.
 
 use super::branches::{ended, prepared};
-use super::checkout_guards::{self, Change};
+use super::checkout_guards::{self, Change, Leaf};
 use super::commit::{ref_error, transaction_line};
 use super::guards;
 use super::head::{HeadLock, LogEntry};
@@ -39,8 +39,7 @@ use crate::process::{git_error, unsupported_error};
 use crate::progress::Progress;
 use crate::{Cancel, Git};
 use anyhow::Result;
-use git2::{IndexEntry, Oid, Repository};
-use std::path::Path;
+use git2::{Index, IndexEntry, Oid, Repository};
 
 const HOOKS: [&str; 2] = ["reference-transaction", "post-index-change"];
 
@@ -237,30 +236,47 @@ impl SparseUndo {
         Ok(SparseUndo { changes })
     }
 
-    /// Entries that the commit did not touch stay as they are, stat data and bits included.
     fn apply(&self, txn: &mut IndexTxn) -> Result<(), git2::Error> {
-        // (no look at the objects: in a partial clone those of left-out files may be missing)
-        txn.without_repository(|index| {
-            let only_intended: Vec<Vec<u8>> = index
-                .iter()
-                .filter(|entry| entry.flags_extended & INTENT_TO_ADD != 0)
-                .map(|entry| entry.path)
-                .collect();
-            for path in only_intended.iter().filter_map(|path| crate::paths::from_bytes(path)) {
-                index.remove(Path::new(&path), 0)?;
-            }
-            let mut back = Vec::new();
-            for Change { path, old, new } in &self.changes {
-                let had_bit = checkout_guards::exact_entry(index, path).is_some_and(|entry| is_left_out(&entry));
-                match new {
-                    Some((id, mode)) => back.push(sparse_move::entry_without_stat(path, (*id, *mode), had_bit)),
-                    None if old.is_some() => index.remove(Path::new(path), 0)?,
-                    None => {}
-                }
-            }
-            back.iter().try_for_each(|entry| index.add(entry))
-        })
+        let changes = self.changes.iter().map(|Change { path, old, new }| (path.as_bytes(), *old, *new));
+        set_back(txn, changes, true)
     }
+}
+
+/// Sets the entries of `changes` (path, what the commit has there, what its parent has) to the parent's. All others stay as
+/// they are, stat data, marks and the record of resolved conflicts included, as after `git reset`; only entries that were
+/// merely intended go, as there. `keep_left_out`: a changed file keeps its skip-worktree bit.
+fn set_back<'c>(
+    txn: &mut IndexTxn,
+    changes: impl Iterator<Item = (&'c [u8], Leaf, Leaf)>,
+    keep_left_out: bool,
+) -> Result<(), git2::Error> {
+    // (no look at the objects: in a partial clone those of left-out files may be missing)
+    txn.without_repository(|index| {
+        let remove = |index: &mut Index, path: &[u8]| match crate::paths::from_bytes(path) {
+            Some(path) => index.remove(&path, 0),
+            None => Err(git2::Error::from_str("a path in the index cannot be named on this system")),
+        };
+        let only_intended: Vec<Vec<u8>> =
+            index.iter().filter(|entry| entry.flags_extended & INTENT_TO_ADD != 0).map(|entry| entry.path).collect();
+        only_intended.iter().try_for_each(|path| remove(index, path))?;
+        let mut back = Vec::new();
+        for (path, old, new) in changes {
+            match new {
+                Some(target) => {
+                    let had_bit = keep_left_out
+                        && std::str::from_utf8(path).is_ok_and(|path| {
+                            checkout_guards::exact_entry(index, path).is_some_and(|e| is_left_out(&e))
+                        });
+                    let entry = sparse_move::entry_without_stat("", target, had_bit);
+                    back.push(IndexEntry { path: path.to_vec(), ..entry });
+                }
+                None if old.is_some() => remove(index, path)?,
+                None => {}
+            }
+        }
+        // (after the removals: a file may come back where a folder was)
+        back.iter().try_for_each(|entry| index.add(entry))
+    })
 }
 
 const INTENT_TO_ADD: u16 = 0x2000;
@@ -335,8 +351,19 @@ pub fn undo_commit_agreed(
                 plan.apply(&mut txn).map_err(|e| super::fatal(&e))?;
             }
             Some(parent) => {
-                let tree = parent.tree().map_err(|e| super::fatal(&e))?;
-                txn.index.read_tree(&tree).map_err(|e| super::fatal(&e))?;
+                // (a skip-worktree bit on a file the commit changed goes: with it the change would not be shown)
+                let parents = parent.tree().map_err(|e| super::fatal(&e))?;
+                let changes = commit
+                    .tree()
+                    .and_then(|tree| checkout_guards::differences(&txn.repo, Some(&tree), &parents))
+                    .map_err(|e| super::fatal(&e))?;
+                if changes.iter().all(|(path, ..)| crate::paths::from_bytes(path).is_some()) {
+                    let changes = changes.iter().map(|(path, old, new)| (path.as_slice(), *old, *new));
+                    set_back(&mut txn, changes, false).map_err(|e| super::fatal(&e))?;
+                } else {
+                    // (Windows, a name that is not UTF-8: no single entry can be named there, the whole tree can be read)
+                    txn.index.read_tree(&parents).map_err(|e| super::fatal(&e))?;
+                }
             }
             None => txn.index.clear().map_err(|e| super::fatal(&e))?,
         }

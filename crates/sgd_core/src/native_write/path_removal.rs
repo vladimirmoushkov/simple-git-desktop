@@ -658,16 +658,13 @@ fn empty_pinned(
     }
     let mut all_gone = true;
     for (position, (name, kind)) in listed.iter().enumerate() {
+        let child_rel = format!("{rel}/{}", name.to_string_lossy());
         if let Some(Some((gone, lines))) = done.get_mut(position).map(Option::take) {
-            for line in lines {
-                notes.add(line);
-            }
-            if !gone {
+            if !gone && !empty_what_became_a_folder(anchor, &path.join(name), &child_rel, lines, notes) {
                 all_gone = false;
             }
             continue;
         }
-        let child_rel = format!("{rel}/{}", name.to_string_lossy());
         if let Err(error) = super::failpoint(&format!("remove-untracked:entry:{child_rel}")) {
             notes.add(format!("{child_rel} was left as it is ({error})"));
             all_gone = false;
@@ -679,7 +676,11 @@ fn empty_pinned(
                 Pin::Held(child_pin) => empty_pinned(anchor, child_pin, &child, &child_rel, notes, None),
                 other => other.settle(&child),
             },
-            other => remove_entry(held, &child, name, *other, &child_rel, notes),
+            other => {
+                let mut local = Notes::new();
+                remove_entry(held, &child, name, *other, &child_rel, &mut local)
+                    || empty_what_became_a_folder(anchor, &child, &child_rel, local.lines, notes)
+            }
         };
         if !gone {
             all_gone = false;
@@ -702,6 +703,26 @@ fn empty_pinned(
             notes.add(format!("{rel} could not be removed ({}) and was left as it is", reason(&error)));
             false
         }
+    }
+}
+
+/// For an entry that did not go as the file or link that the listing said: a folder can have come in its place since, and goes
+/// as one. Whether it is gone; if not, `lines` says why when it is no folder.
+#[cfg(windows)]
+fn empty_what_became_a_folder(
+    anchor: &Rc<Anchor>,
+    path: &Path,
+    rel: &str,
+    lines: Vec<String>,
+    notes: &mut Notes,
+) -> bool {
+    if !std::fs::symlink_metadata(wide(path)).is_ok_and(|meta| meta.is_dir() && !link_like(&meta)) {
+        lines.into_iter().for_each(|line| notes.add(line));
+        return false;
+    }
+    match pin_folder(path, rel, notes) {
+        Pin::Held(pin) => empty_pinned(anchor, pin, path, rel, notes, None),
+        other => other.settle(path),
     }
 }
 

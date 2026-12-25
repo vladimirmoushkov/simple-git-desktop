@@ -481,7 +481,8 @@ fn what_cannot_be_saved_exactly_is_refused_by_name_with_nothing_changed() {
         (
             "a filter",
             Box::new(|d| {
-                write(d, ".gitattributes", "*.bin filter=lfs\n");
+                write(d, ".gitattributes", "*.bin filter=own\n");
+                git_ok(d, &["config", "filter.own.clean", "cat"]);
                 git_ok(d, &["add", ".gitattributes"]);
                 git_dated_ok(d, T0 + 5, &["commit", "-q", "-m", "attrs"]);
                 write(d, "a.txt", "changed\n");

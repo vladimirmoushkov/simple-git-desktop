@@ -65,12 +65,15 @@ fn state(place: &Place) -> Vec<String> {
     found.extend(
         worktrees.iter().filter(|name| name.matches('/').count() == 1 || name.ends_with("/logs/HEAD")).cloned(),
     );
+    // (Git and the engine write a path of Windows with either slash, and in a config with each `\` twice)
     let top = place.top.to_str().unwrap();
+    let ways = [top.replace('\\', "\\\\"), top.to_string(), top.replace('\\', "/")];
+    let below_top = |text: &str| ways.iter().fold(text.to_string(), |text, way| text.replace(way.as_str(), ""));
     // (of `logs/HEAD` the name only: it holds commit ids, which differ when the two commits are made in different seconds)
     let is_told =
         |name: &&String| name.ends_with("/gitdir") || (name.ends_with("/HEAD") && !name.ends_with("/logs/HEAD"));
     for file in worktrees.iter().filter(is_told) {
-        found.push(format!("{file}: {}", std::fs::read_to_string(git_dir.join(file)).unwrap().trim().replace(top, "")));
+        found.push(format!("{file}: {}", below_top(std::fs::read_to_string(git_dir.join(file)).unwrap().trim())));
     }
     for repo in [&place.repo, &place.bare] {
         found.extend(run(repo, &["for-each-ref", "--format=ref %(refname) %(symref)"]).lines().map(str::to_string));
@@ -80,7 +83,7 @@ fn state(place: &Place) -> Vec<String> {
     found.push(format!("HEAD {}", std::fs::read_to_string(git_dir.join("HEAD")).unwrap().trim()));
     let config = std::fs::read_to_string(git_dir.join("config")).unwrap();
     let shown = |line: &&str| line.contains("remote") || line.contains("branch") || line.contains("merge");
-    found.extend(config.lines().filter(shown).map(|line| format!("config {}", line.trim().replace(top, ""))));
+    found.extend(config.lines().filter(shown).map(|line| format!("config {}", below_top(line.trim()))));
     found.sort();
     found
         .iter()

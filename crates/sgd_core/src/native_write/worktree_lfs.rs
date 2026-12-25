@@ -4,7 +4,7 @@
 
 use super::checkout_guards::Change;
 use super::guards::FilterCheck;
-use super::worktree_writer::{Job, Kind, SYMLINK, parallel, parallel_with};
+use super::worktree_writer::{Job, Kind, SYMLINK, parallel_with};
 use super::{flush, worktree_guard};
 use crate::Git;
 use crate::lfs::fetch::Missing;
@@ -35,8 +35,12 @@ pub(super) fn without_lfs(resolved: Resolved, ours: bool) -> (Resolved, bool) {
 
 /// A blob of the size of a pointer that is one.
 pub(super) fn is_pointer(repo: &Repository, id: Oid) -> bool {
+    pointer_of(repo, id).is_some()
+}
+
+fn pointer_of(repo: &Repository, id: Oid) -> Option<Pointer> {
     let small = repo.odb().and_then(|odb| odb.read_header(id)).is_ok_and(|(size, _)| size < pointer::LIMIT);
-    small && repo.find_blob(id).is_ok_and(|blob| pointer::decode(blob.content()).is_some())
+    if small { pointer::decode(repo.find_blob(id).ok()?.content()) } else { None }
 }
 
 /// Reads the working file of a Git LFS file and compares it with its entry in the index.
@@ -100,6 +104,10 @@ pub(super) fn settle(
     let (mut missing, mut coming_to): (Vec<Missing>, Vec<usize>) = (Vec::new(), Vec::new());
     let mut damaged = std::collections::BTreeSet::new();
     if !written.is_empty() {
+        // (what a file keeps in the store counts as if nothing of it were there)
+        let size = |(_, id, ..): &(usize, Oid, u32, Plan)| pointer_of(repo, *id).map_or(0, |pointer| pointer.size);
+        let coming = written.iter().map(size).chain(going.iter().map(|(_, pointer)| pointer.size));
+        reading.copies.allow(&store, workdir, coming.fold(0u64, u64::saturating_add));
         let smudge = Smudge::of(git, repo, &config).map_err(|reason| refuse(format!("Git LFS: {reason}")))?;
         let decided = parallel_with(
             &written,
@@ -110,7 +118,8 @@ pub(super) fn settle(
                     .as_ref()
                     .and_then(|repo| worktree_guard::expected_bytes(repo, converter, *plan, *id, *mode));
                 match blob {
-                    Some(blob) => smudge.decide(&blob, reading),
+                    // (which rights an executable file gets, only its making tells)
+                    Some(blob) => smudge.decide(&blob, reading, *mode & 0o100 == 0),
                     None => Err(Unwritable::Other("its pointer could not be read".to_string())),
                 }
             },
@@ -162,18 +171,26 @@ pub(super) fn settle(
 
     // what goes, and is nowhere else (what a merge wrote into a file in conflict is no loss)
     let going: Vec<&(usize, Pointer)> = going.iter().filter(|(at, _)| !reading.may_go(&jobs[*at].path)).collect();
-    let looked = parallel(&going, &stop, |(_, pointer)| leaving::is_only_copy(&store, pointer, reading));
+    // (each content once, however many files have it)
+    let mut contents = going.clone();
+    contents.sort_by(|one, other| one.1.oid.cmp(&other.1.oid));
+    contents.dedup_by(|one, other| one.1.oid == other.1.oid);
+    let flushes = flush::here();
+    let looked = parallel_with(
+        &contents,
+        &stop,
+        || flushes.follow(),
+        |(), (_, pointer)| leaving::is_only_copy(&store, pointer, reading),
+    );
     reading.check()?;
     let mut only: Vec<(usize, &Pointer)> = Vec::new();
-    for ((at, pointer), answer) in going.iter().zip(looked) {
+    for ((at, pointer), answer) in contents.iter().zip(looked) {
         match answer {
             Some(Ok(false)) => {}
-            // (an object that cannot be read is as good as none: the file is stored)
+            // (an object that cannot be read or flushed is as good as none: the file is stored)
             Some(Ok(true) | Err(_)) | None => only.push((*at, pointer)),
         }
     }
-    only.sort_by(|one, other| one.1.oid.cmp(&other.1.oid));
-    only.dedup_by(|one, other| one.1.oid == other.1.oid);
 
     // the room for both; what a removed file had is free before the first write
     coming_to.sort_unstable();
@@ -188,14 +205,15 @@ pub(super) fn settle(
         let removed = jobs.iter().filter(|job| job.new.is_none()).fold(0u64, |sum, job| sum.saturating_add(gone(job)));
         let is_large = |at: usize, job: &Job| job.lfs.is_some() || coming_to.binary_search(&at).is_ok();
         let large = jobs.iter().enumerate().filter(|(at, job)| is_large(*at, job));
-        let written: Vec<(u64, u64)> = large.map(|(_, job)| (job.size, gone(job))).collect();
+        // (a copy that is there has its room already)
+        let comes = |job: &Job| if job.lfs.as_ref().is_some_and(|of| of.ahead.is_there()) { 0 } else { job.size };
+        let written: Vec<(u64, u64)> = large.map(|(_, job)| (comes(job), gone(job))).collect();
         let growing = space::needed(&written, removed, MOST_WRITERS);
         room_for(operation, workdir, &store, growing, keeping)?;
     }
     if !missing.is_empty() {
         return Err(not_here(missing));
     }
-    let flushes = flush::here();
     let kept = parallel_with(
         &only,
         &stop,
@@ -214,6 +232,9 @@ pub(super) fn settle(
             named(&failed)
         )));
     }
+    reading.settle_folders(&store).map_err(|error| {
+        refuse(format!("Git LFS: a content could not be stored with the Git LFS objects ({error})"))
+    })?;
     for (at, pointer) in going {
         reading.is_kept(&jobs[*at].path, store.shown(&pointer.oid, workdir));
     }

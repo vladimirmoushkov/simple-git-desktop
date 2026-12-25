@@ -303,12 +303,16 @@ impl StashActions {
                     (dialog.message_text().trim().to_string(), dialog.is_untracked_included())
                 };
                 let work_message = message.clone();
+                let clock = this.workspace.read(cx).clock().clone();
                 let write = this.write(
                     &session,
                     "Stashing changes…".to_string(),
-                    move |git, location, _| {
+                    move |git, location, handle| {
                         let message = (!work_message.is_empty()).then_some(work_message.as_str());
-                        git.stash(&location, message, untracked, &Cancel::new())
+                        let progress =
+                            GitOperationProgress::new(&*clock, handle.clone(), "Stashing changes", false, false, None);
+                        let report = |value: Progress| progress.report(value);
+                        git.stash_with_progress(&location, message, untracked, Some(&report), handle.cancel())
                     },
                     None,
                     cx,

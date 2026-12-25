@@ -1101,6 +1101,24 @@ static void index_entry_adjust_namemask(
 		entry->flags |= GIT_INDEX_ENTRY_NAMEMASK;
 }
 
+static int index_entry_alloc(git_index_entry **out, const char *path)
+{
+	size_t pathlen = strlen(path), alloclen;
+	struct entry_internal *entry;
+
+	GIT_ERROR_CHECK_ALLOC_ADD(&alloclen, sizeof(struct entry_internal), pathlen);
+	GIT_ERROR_CHECK_ALLOC_ADD(&alloclen, alloclen, 1);
+	entry = git__calloc(1, alloclen);
+	GIT_ERROR_CHECK_ALLOC(entry);
+
+	entry->pathlen = pathlen;
+	memcpy(entry->path, path, pathlen);
+	entry->entry.path = entry->path;
+
+	*out = (git_index_entry *)entry;
+	return 0;
+}
+
 /* When `from_workdir` is true, we will validate the paths to avoid placing
  * paths that are invalid for the working directory on the current filesystem
  * (eg, on Windows, we will disallow `GIT~1`, `AUX`, `COM1`, etc).  This
@@ -1114,8 +1132,6 @@ static int index_entry_create(
 	struct stat *st,
 	bool from_workdir)
 {
-	size_t pathlen = strlen(path), alloclen;
-	struct entry_internal *entry;
 	unsigned int path_valid_flags = GIT_PATH_REJECT_INDEX_DEFAULTS;
 	uint16_t mode = 0;
 
@@ -1133,17 +1149,7 @@ static int index_entry_create(
 		return -1;
 	}
 
-	GIT_ERROR_CHECK_ALLOC_ADD(&alloclen, sizeof(struct entry_internal), pathlen);
-	GIT_ERROR_CHECK_ALLOC_ADD(&alloclen, alloclen, 1);
-	entry = git__calloc(1, alloclen);
-	GIT_ERROR_CHECK_ALLOC(entry);
-
-	entry->pathlen = pathlen;
-	memcpy(entry->path, path, pathlen);
-	entry->entry.path = entry->path;
-
-	*out = (git_index_entry *)entry;
-	return 0;
+	return index_entry_alloc(out, path);
 }
 
 static int index_entry_init(
@@ -1269,6 +1275,53 @@ static int index_entry_dup(
 	const git_index_entry *src)
 {
 	if (index_entry_create(out, INDEX_OWNER(index), src->path, NULL, false) < 0)
+		return -1;
+
+	index_entry_cpy(*out, src);
+	return 0;
+}
+
+/*
+ * Simple Git Desktop: how much of `path` has been checked with `before`, the
+ * path of the entry before it: the folders both are in. Only where `path` comes
+ * after `before`, as in an index that is in order; none of it otherwise. See
+ * third_party/libgit2-sys/README.md, patch 80.
+ */
+static size_t checked_before(const char *before, const char *path)
+{
+	size_t i, folders = 0;
+
+	for (i = 0; before[i] && before[i] == path[i]; i++) {
+		if (path[i] == '/')
+			folders = i + 1;
+	}
+
+	return (unsigned char)path[i] > (unsigned char)before[i] ? folders : 0;
+}
+
+/*
+ * Simple Git Desktop: `index_entry_dup` of an entry that is read from a file.
+ * `before` is the path of the entry before it, which passed this check, or
+ * NULL. The check of a path for the index looks at each component by itself, so
+ * those of the folders that both are in need not be looked at again.
+ */
+static int index_entry_dup_read(
+	git_index_entry **out,
+	git_index *index,
+	const git_index_entry *src,
+	const char *before)
+{
+	const char *rest = src->path;
+
+	if (before)
+		rest += checked_before(before, src->path);
+
+	if (!git_path_is_valid(INDEX_OWNER(index), rest, 0, GIT_PATH_REJECT_INDEX_DEFAULTS)) {
+		git_error_set(GIT_ERROR_INDEX, "invalid path: '%s'", src->path);
+		return -1;
+	}
+
+	if (index_entry_alloc(out, src->path) < 0)
 		return -1;
 
 	index_entry_cpy(*out, src);
@@ -2778,7 +2831,8 @@ static int read_entry(
 	size_t checksum_size,
 	const void *buffer,
 	size_t buffer_size,
-	const char *last)
+	const char *last,
+	const char *before)
 {
 	size_t path_length, path_offset, entry_size;
 	const char *path_ptr;
@@ -2910,7 +2964,7 @@ static int read_entry(
 		return -1;
 	}
 
-	if (index_entry_dup(out, index, &entry) < 0) {
+	if (index_entry_dup_read(out, index, &entry, before) < 0) {
 		git__free(tmp_path);
 		return -1;
 	}
@@ -3007,6 +3061,7 @@ static int parse_index(git_index *index, const char *buffer, size_t buffer_size)
 	unsigned char zero_checksum[GIT_HASH_MAX_SIZE] = { 0 };
 	size_t checksum_size = git_hash_size(git_oid_algorithm(index->oid_type));
 	const char *last = NULL;
+	const char *before = NULL;
 	const char *empty = "";
 
 #define seek_forward(_increase) { \
@@ -3047,7 +3102,7 @@ static int parse_index(git_index *index, const char *buffer, size_t buffer_size)
 		git_index_entry *entry = NULL;
 		size_t entry_size;
 
-		if ((error = read_entry(&entry, &entry_size, index, checksum_size, buffer, buffer_size, last)) < 0) {
+		if ((error = read_entry(&entry, &entry_size, index, checksum_size, buffer, buffer_size, last, before)) < 0) {
 			error = index_error_invalid("invalid entry");
 			goto done;
 		}
@@ -3065,6 +3120,7 @@ static int parse_index(git_index *index, const char *buffer, size_t buffer_size)
 
 		if (index->version >= INDEX_VERSION_NUMBER_COMP)
 			last = entry->path;
+		before = entry->path;
 
 		seek_forward(entry_size);
 	}

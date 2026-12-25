@@ -576,3 +576,101 @@ fn a_merge_begun_again_is_not_the_one_seen() {
         assert_eq!(read(d, "a.txt"), "main\n", "{label}");
     }
 }
+
+/// Skip and Abort of a cherry-pick take the file of a conflict away, with the work in it. Git says nothing; the list names it.
+/// What the pick left there, HEAD's version and a file that is gone are no loss.
+#[test]
+fn an_edited_conflict_is_named_before_a_pick_is_given_up() {
+    let git = native_dated(T0 + 100);
+    let cancel = Cancel::new();
+    for by_git in [true, false] {
+        for what in ["skip", "abort"] {
+            for (state, lost) in [
+                ("as left", false),
+                ("edited", true),
+                ("resolved", true),
+                ("as HEAD has it", false),
+                ("deleted", false),
+            ] {
+                let label = format!("{what}, stopped by Git {by_git}, {state}");
+                let (_sb, pair) = merging("seen_pick_lost");
+                pair.both(|d| {
+                    git_ok(d, &["merge", "--abort"]);
+                    if by_git || d == pair.git {
+                        assert!(!git_dated_try(d, T0 + 40, &["cherry-pick", "side"]).ok());
+                    }
+                });
+                let (d, place) = (&pair.native, pair.location());
+                if !by_git {
+                    let side = [git_ok(d, &["rev-parse", "side"]).trim().to_string()];
+                    let options = CherryPickOptions { record_origin: false, no_commit: false, mainline: None };
+                    assert!(!git.cherry_pick(&place, &side, &options, None, &cancel).unwrap().completed(), "{label}");
+                }
+                pair.both(|d| match state {
+                    "edited" => {
+                        let marked = read(d, "a.txt");
+                        write(d, "a.txt", &format!("{marked}my note\n"));
+                    }
+                    "resolved" => write(d, "a.txt", "worked on for an hour\n"),
+                    "as HEAD has it" => write(d, "a.txt", "main\n"),
+                    "deleted" => std::fs::remove_file(d.join("a.txt")).unwrap(),
+                    _ => {}
+                });
+                let seen = git.read_cherry_pick_state(&place).unwrap().unwrap();
+                let named = git.lost_with_pick(&place, &seen).unwrap();
+                assert_eq!(named.in_conflict, if lost { vec!["a.txt"] } else { vec![] }, "{label}");
+                assert!(named.staged.is_empty(), "{label}: {:?}", named.staged);
+                match what {
+                    "skip" => git.skip_cherry_pick_as_seen(&place, &seen, None, &cancel).map(drop),
+                    _ => git.abort_cherry_pick_as_seen(&place, &seen, None, &cancel).map(drop),
+                }
+                .unwrap_or_else(|error| panic!("{label}: {error:#}"));
+                assert!(git_dated_try(&pair.git, T0 + 100, &["cherry-pick", &format!("--{what}")]).ok(), "{label}");
+                assert_same(&label, &pair);
+                assert_eq!(read(&pair.git, "a.txt"), "main\n", "{label}: Git takes the work away");
+            }
+        }
+    }
+}
+
+/// Work that is saved after the first look, while the index is locked already, is not thrown away either.
+#[test]
+fn a_conflict_edited_while_a_pick_is_given_up_stays() {
+    let git = native_dated(T0 + 100);
+    let cancel = Cancel::new();
+    for what in ["skip", "abort"] {
+        for several in [false, true] {
+            let label = format!("{what}, several {several}");
+            let (_sb, pair) = merging("seen_pick_meanwhile");
+            let (d, place) = (&pair.native, pair.location());
+            git_ok(d, &["merge", "--abort"]);
+            let picks: &[&str] = if several { &["cherry-pick", "side", "side"] } else { &["cherry-pick", "side"] };
+            assert!(!git_dated_try(d, T0 + 40, picks).ok());
+            let seen = git.read_cherry_pick_state(&place).unwrap().unwrap();
+            assert!(git.lost_with_pick(&place, &seen).unwrap().in_conflict.is_empty(), "{label}");
+            let file = d.join("a.txt");
+            let hits = std::rc::Rc::new(std::cell::Cell::new(0));
+            let hit = hits.clone();
+            sgd_core::native_write::set_failpoint(Some(Box::new(move |step: &str| {
+                if step == "abort:locked" {
+                    hit.set(hit.get() + 1);
+                    std::fs::write(&file, "saved just now\n").unwrap();
+                }
+                None
+            })));
+            let done = match what {
+                "skip" => git.skip_cherry_pick_as_seen(&place, &seen, None, &cancel).map(drop),
+                _ => git.abort_cherry_pick_as_seen(&place, &seen, None, &cancel).map(drop),
+            };
+            sgd_core::native_write::set_failpoint(None);
+            assert_eq!(hits.get(), 1, "{label}: the step was not met");
+            let error = done.expect_err(&label).to_string();
+            assert!(error.starts_with("The cherry-pick in progress is not where it was"), "{label}: {error}");
+            assert!(!error.contains("fatal:"), "{label}: {error}");
+            assert_eq!(read(d, "a.txt"), "saved just now\n", "{label}");
+            assert!(lock_files(d).is_empty(), "{label}: {:?}", lock_files(d));
+            let seen = git.read_cherry_pick_state(&place).unwrap().unwrap();
+            assert_eq!(git.lost_with_pick(&place, &seen).unwrap().in_conflict, ["a.txt"], "{label}");
+        }
+    }
+}

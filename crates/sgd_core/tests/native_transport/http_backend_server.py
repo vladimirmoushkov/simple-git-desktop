@@ -25,8 +25,14 @@ connection without an answer; --open-list asks for the sign-in only when objects
 How a push may be refused (native_push_connection/sign_in.rs): --push-status STATUS after it was read; --refuse-unread STATUS
 before its body is read, and the connection is closed (401: only without a sign-in); --refuse-in-pack STATUS the same after
 100 KB of a push in chunks. --slow-push SECONDS waits before the answer. --answer-first sends "go on" and the head of a
-success before it reads a push in chunks. `.pushes` has a line `PORT SIZE AUTH STATUS SHA1` for each request with a push, SIZE
+success before it reads a push in chunks, --answer-late SECONDS waits before that. --pack-status STATUS is the answer to a push, but not to the small request before it; --push-type TYPE says
+what Git's answer to one is. `.pushes` has a line `PORT SIZE AUTH STATUS SHA1` for each request with a push, SIZE
 being its length or `chunked`, SHA1 that of its body.
+
+How an answer begins and ends (native_push_connection/answers.rs): --interim "103 Early Hints|Link: x" says that before every
+answer, --interim-times often, with --interim-every SECONDS after each. --end HOW ends the lists and the answers with objects or a report: `close` gives no length, and the
+end of the connection is theirs; `cut-length`, `cut-chunk` and `cut-close` leave out the last --cut bytes of one with a length, in
+chunks, and without either. --end-of list|rest: only these.
 """
 import argparse
 import base64
@@ -116,6 +122,32 @@ class Handler(BaseHTTPRequestHandler):
     def _signed(self):
         return "auth" if self.headers.get("Authorization") else "anon"
 
+    def send_response(self, status, message=None):
+        if ARGS.interim:
+            lines = ["HTTP/1.1 " + ARGS.interim[0], *ARGS.interim[1:], "", ""]
+            for _ in range(ARGS.interim_times if ARGS.interim_every else 1):
+                self.wfile.write("\r\n".join(lines).encode() * (1 if ARGS.interim_every else ARGS.interim_times))
+                time.sleep(ARGS.interim_every)
+        super().send_response(status, message)
+
+    def _end(self, payload):
+        """The rest of an answer, and how it ends."""
+        self.close_connection = True
+        self.send_header("Connection", "close")
+        part = payload[:-ARGS.cut]
+        if ARGS.end == "cut-length":
+            self.send_header("Content-Length", str(len(payload)))
+        elif ARGS.end == "cut-chunk":
+            self.send_header("Transfer-Encoding", "chunked")
+            part = b"%x\r\n%s\r\n" % (len(part), part)
+        self.end_headers()
+        self.wfile.write(payload if ARGS.end == "close" else part)
+        if ARGS.end == "close" and ARGS.tls_cert:
+            try:
+                self.connection.unwrap()  # (it says so over TLS, and a cut connection does not)
+            except OSError:
+                pass
+
     def _refuse(self, status):
         self._push(status)
         self.send_response(status)
@@ -148,6 +180,7 @@ class Handler(BaseHTTPRequestHandler):
             self.rfile.read(100_000)
             return self._refuse(ARGS.refuse_in_pack)
         if push and ARGS.answer_first and chunked:
+            time.sleep(ARGS.answer_late)
             self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nConnection: close\r\n"
                              b"Content-Type: application/x-git-receive-pack-result\r\n"
                              b"Transfer-Encoding: chunked\r\n\r\n")
@@ -196,10 +229,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        if ARGS.push_status and parts.path.endswith("/git-receive-pack"):
+        refused = ARGS.push_status or (push and len(body) > 4 and ARGS.pack_status)
+        if refused and parts.path.endswith("/git-receive-pack"):
             if push:
-                self._push(ARGS.push_status, body)
-            self.send_response(ARGS.push_status)
+                self._push(refused, body)
+            self.send_response(refused)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -268,7 +302,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
         self.send_response(status)
         for name, value in headers:
+            if push and len(body) > 4 and ARGS.push_type and name.lower() == "content-type":
+                value = ARGS.push_type
             self.send_header(name, value)
+        if ARGS.end and (ARGS.end_of != "rest" if self.command == "GET" else ARGS.end_of != "list" and len(body) > 4):
+            return self._end(payload)
         self.send_header("Content-Length", str(len(payload)))
         if ARGS.say_close:
             self.send_header("Connection", "close")
@@ -330,6 +368,15 @@ def main():
     p.add_argument("--refuse-in-pack", type=int)
     p.add_argument("--slow-push", type=float)
     p.add_argument("--answer-first", action="store_true")
+    p.add_argument("--answer-late", type=float, default=0)
+    p.add_argument("--pack-status", type=int)
+    p.add_argument("--push-type")
+    p.add_argument("--interim", type=lambda text: text.split("|"))
+    p.add_argument("--interim-times", type=int, default=1)
+    p.add_argument("--interim-every", type=float, default=0)
+    p.add_argument("--end", choices=["close", "cut-length", "cut-chunk", "cut-close"])
+    p.add_argument("--end-of", choices=["list", "rest"])
+    p.add_argument("--cut", type=int, default=4)
     p.add_argument("--redirect-from")
     p.add_argument("--redirect-to")
     p.add_argument("--redirect-host", help="absolute origin for the Location header, e.g. http://127.0.0.1:1234")

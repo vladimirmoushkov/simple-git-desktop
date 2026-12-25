@@ -465,19 +465,7 @@ impl Journal {
             notes.extend(written.take_back_settings(ADD, ("branch", &name), &Written::UPSTREAM));
         }
         if let Some((full, id)) = self.branch.take() {
-            if ctx.repo.find_reference(&full).ok().and_then(|r| r.target()) == Some(id) {
-                let _ = crate::native_write::refs::delete_ref(&ctx.repo, &full, id, ADD);
-            }
-            let log = ctx.common.join("logs").join(&full);
-            let _ = std::fs::remove_file(&log);
-            let stop = ctx.common.join("logs").join("refs").join("heads");
-            let mut at = log.parent().map(Path::to_path_buf);
-            while let Some(folder) = at {
-                if folder == stop || !folder.starts_with(&stop) || std::fs::remove_dir(&folder).is_err() {
-                    break;
-                }
-                at = folder.parent().map(Path::to_path_buf);
-            }
+            crate::ref_store::take_back_ref(&ctx.repo, &full, id, ADD);
         }
         notes
     }

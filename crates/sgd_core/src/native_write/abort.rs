@@ -7,7 +7,7 @@
 use super::checkout_guards::{self, Change};
 use super::config_text::with_notices;
 use super::failpoint;
-use super::guards::{self, IndexView};
+use super::guards::IndexView;
 use super::head::{HeadLock, LogEntry};
 use super::hooks::{HookSet, RefTransaction, Strength, end_auto_merge, end_pseudo};
 use super::identity;
@@ -15,6 +15,7 @@ use super::index_txn::{IndexTxn, Settings};
 use super::integrate::{MERGE_WORDING, adopt_working_files};
 use super::lfs_conflict;
 use super::refs::HeadState;
+use super::sparse_move::{Border, Conflicts};
 use super::staging::ConversionNames;
 use super::stand::Stand;
 use super::worktree_guard::{self, MoveRequest};
@@ -284,7 +285,10 @@ pub(super) fn go_back(how: &GoBack<'_>, repo: &Repository, allowed: &dyn Fn() ->
     // The proof takes a changed file as done when an earlier try recorded that it wrote it and it holds the target's
     // bytes. It does not look at what kind of file it is, so that is asked here. A proof that ends before it judged the
     // files says nothing about them.
-    let proof = worktree_guard::prove_move(&request, &txn.repo, &txn.index);
+    // (the files that were in conflict stay on the disk, outside the patterns too)
+    let conflicts = Conflicts::at(unmerged.iter().map(|(path, _)| path.as_bytes()));
+    let border = Border::plan(&txn, &changes, &conflicts, how.operation)?;
+    let proof = worktree_guard::prove_move_across(&request, &txn.repo, &txn.index, border.as_ref());
     how.cancel.check()?;
     let mut blocking = proof.as_ref().err().map(blockers).unwrap_or_default();
     let judged = proof.is_ok() || !blocking.is_empty();
@@ -339,6 +343,15 @@ pub(super) fn go_back(how: &GoBack<'_>, repo: &Repository, allowed: &dyn Fn() ->
     // the files the write made are up to date, as Git marks them (a converted one keeps its size); the others that are
     // racily clean are compared by the attributes that are there now, as Git does when it writes the index
     txn.mark_fresh(applied.written.iter().cloned());
+    if let Some(border) = &border {
+        border.settle(&mut txn).map_err(|error| {
+            let error = super::partial_error(
+                how.operation,
+                format!("The files were written, but the index could not be changed ({}). Try again.", error.message()),
+            );
+            with_notices(error, &request.reading.notices())
+        })?;
+    }
     let git_dir = txn.repo.path().to_path_buf();
     let compared = super::staging::smudge_racy_entries(&mut txn, how.git, how.operation);
     let rewritten = compared.and_then(|()| txn.commit_if_changed()).map_err(|error| {
@@ -456,6 +469,22 @@ impl Files<'_> {
             || self.converted(path, &file, id).is_some_and(|found| found == id)
     }
 
+    /// Of the paths in conflict, those whose file is neither what the merge or the pick `left` there nor what `head` has.
+    fn edited_in_conflict(
+        &self,
+        unmerged: &[(String, Option<Oid>)],
+        left: Option<&git2::Tree<'_>>,
+        head: &git2::Tree<'_>,
+    ) -> Vec<String> {
+        let is_edited = |path: &String| {
+            // (the folder of a submodule is not touched, and a folder where a file was stops the abort)
+            let there = std::fs::symlink_metadata(self.workdir.join(path)).is_ok_and(|meta| !meta.is_dir());
+            let known = [left.and_then(|tree| version_in(tree, path)), version_in(head, path)];
+            there && !known.into_iter().flatten().any(|version| self.holds(path, version))
+        };
+        unmerged.iter().map(|(path, _)| path).filter(|path| is_edited(path)).cloned().collect()
+    }
+
     fn converted(&self, path: &str, file: &Path, version: Oid) -> Option<Oid> {
         let names = self.names.as_ref()?;
         let plan = names.plan(MERGE, path, &IndexView::new(self.repo, self.index)).ok()?;
@@ -491,15 +520,7 @@ fn lost_with_merge(git: &Git, repo: &Repository, index: &Index) -> Result<Vec<St
         names: ConversionNames::new(git, repo, MERGE).ok(),
     };
     let unmerged = unmerged_paths(index, MERGE)?;
-    let mut lost: Vec<String> = Vec::new();
-    for (path, _) in &unmerged {
-        // (the folder of a submodule is not touched, and a folder where a file was stops the abort)
-        let there = std::fs::symlink_metadata(workdir.join(path)).is_ok_and(|meta| !meta.is_dir());
-        let known = [version_left(path), version_in(&head, path)];
-        if there && !known.into_iter().flatten().any(|version| files.holds(path, version)) {
-            lost.push(path.clone());
-        }
-    }
+    let mut lost = files.edited_in_conflict(&unmerged, left.as_ref(), &head);
     let staged = repo.diff_tree_to_index(Some(&head), Some(index), None).map_err(|e| super::fatal(&e))?;
     for delta in staged.deltas() {
         let file = delta.new_file();
@@ -516,6 +537,25 @@ fn lost_with_merge(git: &Git, repo: &Repository, index: &Index) -> Result<Vec<St
     lost.sort();
     lost.dedup();
     Ok(lost)
+}
+
+/// The files in conflict that Skip and Abort of the cherry-pick in progress throw away although somebody worked on them, in
+/// the order of the index: as with a merge ([`lost_with_merge`]).
+pub(super) fn edited_lost_with_pick(git: &Git, repo: &Repository, index: &Index) -> Result<Vec<String>> {
+    let workdir = repo.workdir().map(Path::to_path_buf).unwrap_or_default();
+    let head = repo
+        .find_commit(commit_of(&HeadState::read(repo)?)?)
+        .and_then(|commit| commit.tree())
+        .map_err(|e| super::fatal(&e))?;
+    let files = Files {
+        repo,
+        index,
+        settings: Settings::read(repo),
+        workdir: &workdir,
+        names: ConversionNames::new(git, repo, PICK).ok(),
+    };
+    let left = left_by_merge(repo, index, "CHERRY_PICK_HEAD");
+    Ok(files.edited_in_conflict(&unmerged_paths(index, PICK)?, left.as_ref(), &head))
 }
 
 /// The staged files that Skip and Abort of the cherry-pick in progress throw away, sorted: those that are not HEAD's, but for
@@ -663,7 +703,6 @@ fn abort_merge(
     let repo = super::open_for_write(git, location, MERGE)?;
     super::interrupted_merge::before_write(&repo, MERGE)?;
     must_be_merging(repo.path())?;
-    guards::refuse_sparse_checkout(&repo, MERGE)?;
     let state = HeadState::read(&repo)?;
     let (head, on_branch) = (commit_of(&state)?, matches!(state, HeadState::Branch { .. }));
     let mut hooks = HookSet::locate(git, &repo, MERGE)?;

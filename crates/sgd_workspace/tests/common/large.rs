@@ -11,6 +11,10 @@ use sgd_workspace::platform::{FileFilter, FilePicker};
 
 pub const LARGE: &str = "large content\n";
 pub const LARGE_ID: &str = "ca27f3a1fa46b52b9b770c0f09ec44d48b0f6a1e6b0c8955b8ac1976b6d6c3cb";
+/// A second file, which the server gives in every mode but [`LargeServer::GoneAndMineStalls`], and without a sign-in.
+#[allow(dead_code)]
+pub const MINE: &str = "mine\n";
+pub const MINE_ID: &str = "fcbc800db3f1867000b852f1ce0044b8f1584f76ade1ed6e65189824f95c3cda";
 const LARGE_SIGN_IN: &str = "basic yw5uom5vdc1hlxjlywwtcgfzc3dvcmq=";
 
 #[derive(Clone, Copy, PartialEq)]
@@ -27,6 +31,8 @@ pub enum LargeServer {
     SignInThenStalls,
     /// It gives the file.
     Gives,
+    /// It does not have the file, and begins to send [`MINE`] and stops.
+    GoneAndMineStalls,
 }
 
 /// A Git LFS server on this machine. The flag says that the file itself has been asked for.
@@ -57,25 +63,42 @@ pub fn large_file_server(mode: LargeServer) -> (u16, Arc<std::sync::atomic::Atom
                         length = if name == "content-length" { value.trim().parse().ok()? } else { length };
                         signed_in |= name == "authorization" && value.trim() == LARGE_SIGN_IN;
                     }
-                    from.read_exact(&mut vec![0; length]).ok()?;
+                    let mut request = vec![0; length];
+                    from.read_exact(&mut request).ok()?;
+                    let request = String::from_utf8(request).ok()?;
+                    let is_about_mine = path == "/mine" || request.contains(MINE_ID) && !request.contains(LARGE_ID);
                     let mut answer = |status: &str, extra: &str, body: &str, length: usize| {
                         write!(to, "HTTP/1.1 {status}\r\n{extra}Content-Length: {length}\r\n\r\n{body}").ok()
                     };
                     let json = "Content-Type: application/vnd.git-lfs+json\r\n";
-                    if matches!(mode, LargeServer::SignIn | LargeServer::SignInThenStalls) && !signed_in {
+                    if matches!(mode, LargeServer::SignIn | LargeServer::SignInThenStalls)
+                        && !signed_in
+                        && !is_about_mine
+                    {
                         let extra = format!("{json}WWW-Authenticate: Basic realm=\"x\"\r\n");
                         answer("401 No", &extra, "{}", 2)?;
                     } else if path.ends_with("/objects/batch") {
+                        let (oid, size, place) = match is_about_mine {
+                            true => (MINE_ID, MINE.len(), "mine"),
+                            false => (LARGE_ID, LARGE.len(), "object"),
+                        };
                         let what = match mode {
-                            LargeServer::Gone => "\"error\":{\"code\":404,\"message\":\"gone\"}".to_string(),
+                            LargeServer::Gone | LargeServer::GoneAndMineStalls if !is_about_mine => {
+                                "\"error\":{\"code\":404,\"message\":\"gone\"}".to_string()
+                            }
                             _ => format!(
-                                "\"size\":{},\"actions\":{{\"download\":{{\"href\":\"http://127.0.0.1:{port}/object\"}}}}",
-                                LARGE.len()
+                                "\"size\":{size},\"actions\":{{\"download\":{{\"href\":\"http://127.0.0.1:{port}/{place}\"}}}}"
                             ),
                         };
-                        let body =
-                            format!("{{\"transfer\":\"basic\",\"objects\":[{{\"oid\":\"{LARGE_ID}\",{what}}}]}}");
+                        let body = format!("{{\"transfer\":\"basic\",\"objects\":[{{\"oid\":\"{oid}\",{what}}}]}}");
                         answer("200 OK", json, &body, body.len())?;
+                    } else if path == "/mine" && mode != LargeServer::GoneAndMineStalls {
+                        answer("200 OK", "", MINE, MINE.len())?;
+                    } else if path == "/mine" {
+                        flag.store(true, Ordering::SeqCst);
+                        answer("200 OK", "", &MINE[..3], MINE.len())?;
+                        std::thread::sleep(std::time::Duration::from_secs(20));
+                        return None;
                     } else if path == "/object" {
                         flag.store(true, std::sync::atomic::Ordering::SeqCst);
                         if matches!(mode, LargeServer::Stalls | LargeServer::SignInThenStalls) {

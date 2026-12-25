@@ -182,6 +182,127 @@ fn undo_with_an_intent_to_add_entry_matches_git() {
     assert_undo("undo ita", &pair, "main", T0 + 902);
 }
 
+/// `git ls-files -v`: the marks a person has put on files (`S` skip-worktree, a small letter assume-unchanged).
+fn marks(d: &Path) -> String {
+    git_ok(d, &["ls-files", "-v"])
+}
+
+/// What the commit did not touch stays as it is: `git reset` keeps the marks of these files.
+#[test]
+fn undo_keeps_the_marks_of_files_the_commit_did_not_change() {
+    for change in ["edit", "add", "delete"] {
+        let sb = Sandbox::new("t5d_undo_marks");
+        let pair = Pair::empty(&sb);
+        pair.both(|d| {
+            for name in ["changed.txt", "skipped.txt", "assumed.txt"] {
+                write(d, name, name);
+            }
+            git_ok(d, &["add", "-A"]);
+            git_dated_ok(d, T0 + 200, &["commit", "-q", "-m", "one"]);
+            match change {
+                "edit" => write(d, "changed.txt", "another text\n"),
+                "add" => write(d, "new.txt", "new\n"),
+                _ => std::fs::remove_file(d.join("changed.txt")).unwrap(),
+            }
+            git_ok(d, &["add", "-A"]);
+            git_dated_ok(d, T0 + 210, &["commit", "-q", "-m", "two"]);
+            git_ok(d, &["update-index", "--skip-worktree", "skipped.txt"]);
+            git_ok(d, &["update-index", "--assume-unchanged", "assumed.txt"]);
+        });
+        assert_undo(change, &pair, "main", T0 + 900);
+        assert_eq!(marks(&pair.native), "h assumed.txt\nH changed.txt\nS skipped.txt\n", "{change}");
+        assert_eq!(marks(&pair.git), marks(&pair.native), "{change}");
+    }
+}
+
+/// Git leaves a skip-worktree mark on a file the commit changed, and then no status shows what was undone. Here the mark goes.
+#[test]
+fn undo_shows_the_change_of_a_file_marked_skip_worktree() {
+    let sb = Sandbox::new("t5d_undo_marked_change");
+    let pair = Pair::empty(&sb);
+    pair.both(|d| {
+        write(d, "a.txt", "one\n");
+        git_ok(d, &["add", "-A"]);
+        git_dated_ok(d, T0 + 200, &["commit", "-q", "-m", "one"]);
+        write(d, "a.txt", "two, longer\n");
+        git_dated_ok(d, T0 + 210, &["commit", "-q", "-am", "two"]);
+        git_ok(d, &["update-index", "--skip-worktree", "a.txt"]);
+    });
+    let done = undo_pair(&pair, "main", T0 + 900);
+    done.oracle.unwrap();
+    done.native.unwrap();
+    let status = |d: &Path| git_ok(d, &["status", "--porcelain"]);
+    assert_eq!((marks(&pair.git).as_str(), status(&pair.git).as_str()), ("S a.txt\n", ""), "Git");
+    assert_eq!((marks(&pair.native).as_str(), status(&pair.native).as_str()), ("H a.txt\n", " M a.txt\n"), "ours");
+}
+
+/// The index remembers the sides of a conflict that was resolved (`git checkout -m` brings it back with them).
+#[test]
+fn undo_keeps_the_record_of_a_resolved_conflict() {
+    let sb = Sandbox::new("t5d_undo_resolved");
+    let pair = Pair::empty(&sb);
+    let record = |d: &Path| git_ok(d, &["ls-files", "--resolve-undo"]);
+    pair.both(|d| {
+        let commit = |text: &str, at: i64| {
+            write(d, "u.txt", text);
+            git_ok(d, &["add", "-A"]);
+            git_dated_ok(d, T0 + at, &["commit", "-q", "-m", text.trim()]);
+        };
+        write(d, "z.txt", "z\n");
+        commit("base\n", 200);
+        git_ok(d, &["switch", "-q", "-c", "side"]);
+        commit("side\n", 210);
+        git_ok(d, &["switch", "-q", "main"]);
+        commit("main\n", 220);
+        assert!(!git_try(d, &["merge", "side"]).ok());
+        commit("both\n", 230);
+        write(d, "z.txt", "another z\n");
+        git_dated_ok(d, T0 + 240, &["commit", "-q", "-am", "z"]);
+        assert_eq!(record(d).lines().count(), 3, "the record must be there before the undo");
+    });
+    // (not the command line version of the app: its `read-tree --reset` drops the record, `git reset` keeps it)
+    git_dated_ok(&pair.git, T0 + 900, &["reset", "-q", "HEAD~1"]);
+    let tip = head_id(&pair.native);
+    undo_commit(&native_dated(T0 + 900), &pair.location(), "main", &tip, &Cancel::new()).unwrap();
+    assert_eq!(staged(&pair.git), staged(&pair.native));
+    assert_eq!(record(&pair.native).lines().count(), 3);
+    assert_eq!(record(&pair.git), record(&pair.native));
+}
+
+/// A file that became a folder, a folder that became a file, and (where a file can have one) a name that is not UTF-8.
+#[test]
+fn undo_of_files_and_folders_that_took_each_others_names() {
+    let sb = Sandbox::new("t5d_undo_file_folder");
+    let pair = Pair::empty(&sb);
+    pair.both(|d| {
+        #[cfg(target_os = "linux")]
+        let odd = |text: &str| {
+            use std::os::unix::ffi::OsStrExt;
+            for name in [&b"caf\xe9.txt"[..], format!("{}\u{e9}", text.trim()).as_bytes()] {
+                std::fs::write(d.join(std::ffi::OsStr::from_bytes(name)), text).unwrap();
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let odd = |_: &str| {};
+        odd("one\n");
+        write(d, "file", "a file\n");
+        write(d, "folder/x/deep.txt", "deep\n");
+        write(d, "folder/y.txt", "y\n");
+        write(d, "folder.txt", "sorts between\n");
+        git_ok(d, &["add", "-A"]);
+        git_dated_ok(d, T0 + 200, &["commit", "-q", "-m", "one"]);
+        std::fs::remove_file(d.join("file")).unwrap();
+        std::fs::remove_dir_all(d.join("folder")).unwrap();
+        write(d, "file/now/a/folder.txt", "f\n");
+        write(d, "folder", "now a file\n");
+        odd("two, longer\n");
+        git_ok(d, &["add", "-A"]);
+        git_dated_ok(d, T0 + 210, &["commit", "-q", "-m", "two"]);
+    });
+    assert_undo("names that changed their kind", &pair, "main", T0 + 900);
+    assert_eq!(staged(&pair.git), staged(&pair.native));
+}
+
 #[test]
 fn undo_with_an_unmerged_index_keeps_it() {
     let sb = Sandbox::new("t5d_undo_unmerged");

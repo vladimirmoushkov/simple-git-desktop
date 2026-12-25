@@ -50,11 +50,25 @@ pub(crate) struct Round<'a> {
     may_ask: bool,
     /// What came before this run. Nothing else is known from an earlier one.
     arrived: Option<&'a Arrived>,
+    /// Says that Cancel ends. None: nothing was downloaded, so none was offered for that.
+    ends_cancel: Option<&'a dyn Fn()>,
 }
 
 impl Round<'_> {
     /// For an operation outside [`rounds`].
-    pub(crate) const ONLY: Round<'static> = Round { may_ask: false, arrived: None };
+    pub(crate) const ONLY: Round<'static> = Round { may_ask: false, arrived: None, ends_cancel: None };
+
+    /// Before the first file is written, for an operation that shows nothing more after the download: the last look at
+    /// `cancel`. After a download the person is told that Cancel ends ([`Progress::FINISHING`]), and the move and what
+    /// follows, which goes by the answer, do not hear it any more. (One that comes between this look and the report is not
+    /// heard either: the operation is finished.)
+    pub(crate) fn last_look(self, cancel: &Cancel, token: &mut Token) -> std::result::Result<Cancel, crate::Cancelled> {
+        cancel.check()?;
+        let Some(ends_cancel) = self.ends_cancel else { return Ok(cancel.clone()) };
+        token.hears_no_cancel();
+        ends_cancel();
+        Ok(Cancel::new())
+    }
 }
 
 /// Whose files a move writes.
@@ -167,8 +181,12 @@ pub(crate) fn rounds<T>(
 ) -> Result<T> {
     let mut done = 0;
     let mut arrived = Arrived::default();
+    let finishes = || {
+        progress.inspect(|progress| progress(Progress::phase(Progress::FINISHING, false)));
+    };
     loop {
-        let lacks = match operation(Round { may_ask: true, arrived: Some(&arrived) }) {
+        let ends_cancel = (done > 0).then_some(&finishes as &dyn Fn());
+        let lacks = match operation(Round { may_ask: true, arrived: Some(&arrived), ends_cancel }) {
             Ok(done) => return Ok(done),
             Err(error) => error.downcast::<NotHere>()?,
         };
@@ -219,7 +237,7 @@ pub(crate) fn rounds<T>(
         if is_a_question || !settings::leaves_pointers(git, &config) {
             return Err(error);
         }
-        return operation(Round { may_ask: false, arrived: Some(&arrived) });
+        return operation(Round { may_ask: false, arrived: Some(&arrived), ends_cancel: Some(&finishes) });
     }
 }
 

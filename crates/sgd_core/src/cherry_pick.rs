@@ -11,7 +11,7 @@ use crate::model::*;
 use crate::native_write::declined;
 use crate::native_write::stand::Stand;
 use crate::parse::{ensure_object_id, is_object_id, lines, operation};
-use crate::process::{GitResult, RunOptions, StreamOptions, git_error, safe_error};
+use crate::process::{GitError, GitResult, RunOptions, StreamOptions, git_error, safe_error};
 use crate::progress::{Progress, TrackedOperation};
 use crate::ref_store::{Pseudo, pseudo_bytes};
 use crate::repository::require_worktree;
@@ -143,10 +143,19 @@ impl Git {
     /// `seen`; [`Git::skip_cherry_pick_as_seen`] and [`Git::abort_cherry_pick_as_seen`] refuse, too, when anything was staged
     /// since. Empty in the Git edition.
     pub fn staged_lost_with_pick(&self, location: &RepositoryLocation, seen: &CherryPickState) -> Result<Vec<String>> {
+        self.lost_with_pick(location, seen).map(|lost| lost.staged)
+    }
+
+    /// The files of the person's that Skip and Abort of the cherry-pick `seen` throw away: the staged ones
+    /// ([`Git::staged_lost_with_pick`]), and the files in conflict that somebody worked on, which Git takes away without a
+    /// word. To be shown before [`Git::skip_cherry_pick_as_seen`] and [`Git::abort_cherry_pick_as_seen`]: they refuse, with
+    /// nothing changed, when anything was staged or a file in conflict was changed since `seen` was read. An error when the
+    /// cherry-pick stands elsewhere by now. Empty in the Git edition.
+    pub fn lost_with_pick(&self, location: &RepositoryLocation, seen: &CherryPickState) -> Result<LostWithPick> {
         if !self.is_native() {
-            return Ok(Vec::new());
+            return Ok(LostWithPick::default());
         }
-        let lost = crate::native_write::pick::staged_lost(self, location)?;
+        let lost = crate::native_write::pick::lost(self, location)?;
         // (after the look: what was staged meanwhile is not what was seen)
         refuse_other_pick(&location.git_directory, Some(seen), true)?;
         Ok(lost)
@@ -196,7 +205,7 @@ impl Git {
             refuse_other_pick(&location.git_directory, seen, true)?;
             if self.is_native() {
                 require_worktree(location)?;
-                return crate::native_write::pick::abort_cherry_pick(self, location, progress, cancel);
+                return crate::native_write::pick::abort_cherry_pick(self, location, seen, progress, cancel);
             }
             let directory = require_worktree(location)?;
             let result = self.run_local(&directory, &["cherry-pick".into(), "--abort".into()], progress)?;
@@ -220,7 +229,7 @@ impl Git {
             refuse_other_pick(&location.git_directory, seen, step == "--skip")?;
             if self.is_native() {
                 return if step == "--skip" {
-                    crate::native_write::pick::skip_cherry_pick(self, location, progress, cancel, round)
+                    crate::native_write::pick::skip_cherry_pick(self, location, seen, progress, cancel, round)
                 } else {
                     crate::native_write::pick::continue_cherry_pick(self, location, progress, cancel, round)
                 };
@@ -640,7 +649,7 @@ impl SequencerFiles {
 /// resolution thrown away, unseen. One that has ended is the step's own refusal, and of one that could not be read only
 /// HEAD and the work are compared. `throws_away`: the step loses the resolution, so that must be the one seen too
 /// (before Continue it is the person's to change).
-fn refuse_other_pick(git_directory: &Path, seen: Option<&CherryPickState>, throws_away: bool) -> Result<()> {
+pub(crate) fn refuse_other_pick(git_directory: &Path, seen: Option<&CherryPickState>, throws_away: bool) -> Result<()> {
     let Some(seen) = seen else { return Ok(()) };
     let same_files = match seen.unread {
         Some(_) => true,
@@ -650,13 +659,17 @@ fn refuse_other_pick(git_directory: &Path, seen: Option<&CherryPickState>, throw
         },
     };
     match same_files && stands_as(git_directory, seen, throws_away) {
-        false => Err(git_error(
-            "The cherry-pick in progress is not where it was when it was shown. Nothing was changed. Refresh, look at the \
-             changes, and try again.",
-            1,
-        )),
+        false => Err(git_error(OTHER_PICK, 1)),
         true => Ok(()),
     }
+}
+
+const OTHER_PICK: &str = "The cherry-pick in progress is not where it was when it was shown. Nothing was changed. Refresh, look \
+                          at the changes, and try again.";
+
+/// Whether [`refuse_other_pick`] said it.
+pub(crate) fn is_other_pick(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<GitError>().is_some_and(|error| error.message == OTHER_PICK)
 }
 
 fn stands_as(git_directory: &Path, seen: &CherryPickState, throws_away: bool) -> bool {

@@ -19,10 +19,13 @@
 //!   resolve-undo extension).
 //! - **Conversions.** The content of a file on its way into the index is converted by the shared converter
 //!   (`native_convert`: `core.autocrlf`, `core.eol`, the `text`, `crlf`, `eol` and `ident` attributes, in the order
-//!   Git reads them), never by libgit2; `core.safecrlf=true` stops with Git's sentence. A file with a `filter` or a
-//!   `working-tree-encoding` is refused by the name of the attribute before anything is written: a clean filter such
-//!   as Git LFS's must run, and it does not here. A file over 256 MiB is streamed as it is when Git does not convert
-//!   it, and refused when it does. Only links and files that vanished are given to libgit2's `add_path`.
+//!   Git reads them), never by libgit2; `core.safecrlf=true` stops with Git's sentence. A file with a `filter` that is
+//!   not Git LFS's, or a `working-tree-encoding`, is refused by the name of the attribute before anything is written: a
+//!   program would have to run. A file over 256 MiB is streamed as it is when Git does not convert it, and refused when
+//!   it does. Only links and files that vanished are given to libgit2's `add_path`.
+//! - **Git LFS.** The content of a file with `filter=lfs` goes into the store ([`crate::lfs::entering`]), whatever its size,
+//!   and the pointer is what the conversions above get. All contents are on the disk before the first pointer is a blob, and
+//!   everything that is refused is refused before the first content is copied. The stash stages the same way.
 //! - **Speed.** The per-file work of libgit2 (attributes, ignore rules, a handle per call) costs about 4 ms a file on
 //!   Windows; reading, converting and hashing a file takes a tenth of that. So a bulk stage reads the files and stores
 //!   their blobs on a few threads, then enters them in the index with their own stat data ([`IndexTxn::stage_stored`]).
@@ -37,7 +40,10 @@
 //! - **Sparse checkouts.** A path outside the checkout is left alone, whether its file is missing, changed or new, and the
 //!   call ends with Git's list of such paths (exit 1) after the others are staged. What would stage the deletion of an
 //!   entry outside because a new file takes the place of its folder is refused by name. Unstaging and lines do not ask
-//!   the patterns, as Git does not.
+//!   the patterns, as Git does not. A file in conflict is the exception: it is on the disk wherever it is, and naming it here
+//!   marks the conflict as resolved, as `git add --sparse` does. When its file is missing, nobody can tell whether the person
+//!   deleted it or Git left the conflict without one, so the call first asks ([`StageDeletes`]). A call that stages only a
+//!   part of what it names says which part before Git's list.
 //! - `post-index-change` runs when the index file changed, as after `git add`.
 
 use super::guards::IndexView;
@@ -47,6 +53,8 @@ use super::leading_link::leading_link;
 use super::resolved_folder;
 use super::sparse::Rules as SparseRules;
 use crate::IgnoreAnswer;
+use crate::lfs::entering::{Entered, Entering};
+use crate::lfs::{digest, pointer, settings, store::Reading};
 use crate::line_staging::{FilePatch, Kind, LinePick, changed, cut, file_name, parse, split_lines, without_line_feed};
 use crate::model::{Change, DiffKind, DiffRequest, RepositoryLocation};
 use crate::native_ignore::{IgnoreSetup, Tracked};
@@ -56,10 +64,11 @@ use crate::native_patch::{Stop, try_export_patch};
 use crate::object_id::Format;
 use crate::other_repository::{self, NotOpened};
 use crate::process::{Decline, busy_error, git_error, unsupported_error};
+use crate::progress::Progress;
 use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Index, IndexEntry, IndexTime, ObjectType, Repository, Status, StatusOptions, TreeWalkMode, TreeWalkResult};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const STAGE: &str = "stage";
@@ -109,7 +118,7 @@ fn lower_bound(index: &Index, key: &[u8]) -> usize {
     let (mut low, mut high) = (0, index.len());
     while low < high {
         let middle = (low + high) / 2;
-        if index.get(middle).is_some_and(|entry| entry.path.as_slice() < key) {
+        if index.cmp_path_at(middle, key).is_some_and(std::cmp::Ordering::is_lt) {
             low = middle + 1;
         } else {
             high = middle;
@@ -122,11 +131,8 @@ fn lower_bound(index: &Index, key: &[u8]) -> usize {
 fn entries_named(index: &Index, path: &str) -> Vec<IndexEntry> {
     let mut found = Vec::new();
     let mut at = lower_bound(index, path.as_bytes());
-    while let Some(entry) = index.get(at) {
-        if entry.path != path.as_bytes() {
-            break;
-        }
-        found.push(entry);
+    while index.cmp_path_at(at, path.as_bytes()) == Some(std::cmp::Ordering::Equal) {
+        found.extend(index.get(at));
         at += 1;
     }
     found
@@ -182,10 +188,10 @@ fn as_they_count(txn: &IndexTxn, workdir: &Path, head: Option<&git2::Tree<'_>>, 
 
 fn request_paths(files: &[Change], indexed: bool) -> Result<Vec<String>> {
     let selection = crate::repository::file_pathspec(files, indexed)?;
-    let mut paths: Vec<String> = Vec::new();
+    let (mut paths, mut known): (Vec<String>, HashSet<String>) = Default::default();
     for raw in selection.split('\0').filter(|raw| !raw.is_empty()) {
         let path = clean_path(raw)?;
-        if !paths.contains(&path) {
+        if known.insert(path.clone()) {
             paths.push(path);
         }
     }
@@ -230,7 +236,11 @@ pub(crate) fn smudge_racy_entries(txn: &mut IndexTxn, git: &Git, operation: &str
         }
         // (the attributes are asked by text: an entry whose name is none is marked, and is read again later)
         let path = std::str::from_utf8(path).ok()?;
-        let plan = names.plan(operation, path, &IndexView::new(repo, index)).ok()?;
+        let workdir = repo.workdir()?;
+        let (plan, bytes) = match names.way(operation, workdir, path, &IndexView::new(repo, index)).ok()? {
+            Way::AsGit(plan) => (plan, bytes),
+            Way::Large(plan) => (plan, pointer::clean(bytes)),
+        };
         let content = converter.to_git(plan, path, bytes, &mut index_copy(repo, Some(entry))).ok()?;
         ids.hash(ObjectType::Blob, &content).ok()
     })
@@ -245,6 +255,41 @@ fn head_tree(repo: &Repository) -> Result<Option<git2::Tree<'_>>> {
 }
 
 // ------------------------------------------------------------------------------------------------ conversions
+
+/// How the content of a file gets into the index.
+#[derive(Clone, Copy)]
+pub(crate) enum Way {
+    /// Converted as Git converts it itself.
+    AsGit(Plan),
+    /// Into the store of Git LFS; the pointer is converted.
+    Large(Plan),
+}
+
+/// What the way of the large files takes from the operation, and tells it.
+pub(crate) struct Storing<'a> {
+    /// Its Cancel is heard within a file.
+    pub reading: &'a Reading,
+    pub progress: Option<&'a dyn Fn(Progress)>,
+    /// A pointer that names an extension is staged as it is, as Git does. The stash refuses it: it could not bring the file back.
+    pub takes_extended: bool,
+    /// Contents were stored.
+    pub is_used: std::cell::Cell<bool>,
+}
+
+impl<'a> Storing<'a> {
+    pub(crate) fn new(reading: &'a Reading, progress: Option<&'a dyn Fn(Progress)>) -> Storing<'a> {
+        Storing { reading, progress, takes_extended: true, is_used: false.into() }
+    }
+
+    /// The store, when one of `ways` leads there. What is not followed in its settings is refused here.
+    fn open<'b>(&'b self, operation: &'b str, repo: &Repository, ways: &[Way]) -> Result<Option<Entering<'b>>> {
+        if !ways.iter().any(|way| matches!(way, Way::Large(_))) {
+            return Ok(None);
+        }
+        let config = repo.config().and_then(|mut config| config.snapshot()).map_err(|e| super::fatal(&e))?;
+        Entering::new(operation, repo, &config, self.reading).map(Some)
+    }
+}
 
 /// What the attributes of a path say about conversions this engine does not apply, and the settings that decide the
 /// conversions of a file (`native_convert`).
@@ -290,6 +335,33 @@ impl ConversionNames {
             .plan(&resolved)
             .map_err(|unconverted| refuse_converted(operation, path, unconverted.attribute, &unconverted.value))
     }
+
+    /// The same for a file of `workdir` that goes into the index, where Git LFS is no refusal.
+    pub(crate) fn way(&self, operation: &str, workdir: &Path, path: &str, index: &dyn IndexBlobs) -> Result<Way> {
+        let resolved = self.resolved(operation, path, index)?;
+        let converter = self.converter(operation)?;
+        let unconverted = match converter.plan(&resolved) {
+            Ok(plan) => return Ok(Way::AsGit(plan)),
+            Err(unconverted) => unconverted,
+        };
+        // (Git converts the content of a file, not the target of a link or a folder's commit)
+        if !std::fs::symlink_metadata(workdir.join(path)).is_ok_and(|meta| meta.is_file()) {
+            return Ok(Way::AsGit(Plan::UNTOUCHED));
+        }
+        if !matches!(resolved.get("filter"), Setting::Value(value) if value == settings::FILTER) {
+            return Err(refuse_converted(operation, path, unconverted.attribute, &unconverted.value));
+        }
+        converter.plan(&resolved.without("filter")).map(Way::Large).map_err(|other| {
+            unsupported_error(
+                operation.to_string(),
+                format!(
+                    "{path} is a Git LFS file and has the attribute {} as well, which would change its pointer; nothing was \
+                     changed",
+                    other.attribute
+                ),
+            )
+        })
+    }
 }
 
 fn undecided(operation: &str, reason: &str) -> anyhow::Error {
@@ -303,7 +375,7 @@ fn undecided(operation: &str, reason: &str) -> anyhow::Error {
 fn refuse_converted(operation: &str, path: &str, attribute: &str, value: &str) -> anyhow::Error {
     let name = file_name(path);
     let what = if attribute == "filter" {
-        format!("Git runs the “{value}” filter on {name} (Git LFS or another clean filter)")
+        format!("Git runs the “{value}” filter on {name} (a clean filter)")
     } else if value.is_empty() {
         // (it stops Git, so "not yet" would be wrong)
         return unsupported_error(
@@ -336,6 +408,8 @@ struct StagePlan {
     /// In a sparse checkout: the tracked files `git add` enters again by their stat data, changed or not. It then writes the
     /// index even when the entries end up the same, which saves that files outside the checkout are there.
     entered: HashSet<Vec<u8>>,
+    /// Conflicts outside the sparse checkout whose file is not there: recorded as deleted only after a yes.
+    gone_in_conflict: Vec<String>,
     /// Tracked files with a pipe, a socket or a device in their place: with one of them nothing is staged.
     special: Vec<String>,
     /// What could not be read in a folder of the request, with the reason: the rest is staged, and these are named.
@@ -346,6 +420,33 @@ impl StagePlan {
     fn lengths(&self) -> [usize; 4] {
         [self.adds.len(), self.replaced.len(), self.deletes.len(), self.embedded.len()]
     }
+}
+
+/// Files in conflict outside a sparse checkout that are not in the working folder: marking them as resolved records them as
+/// deleted, whether the person deleted them or the merge left them without a file. Staging stops with this error, nothing
+/// changed, until it is given back as what the person has agreed to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageDeletes {
+    /// In the order of their paths.
+    pub files: Vec<String>,
+}
+
+impl std::fmt::Display for StageDeletes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "These files are in conflict, outside this sparse checkout, and not in the working folder. Marked as resolved, they \
+             are recorded as deleted.\nNothing was staged yet. The files:"
+        )?;
+        self.files.iter().try_for_each(|file| write!(f, "\n\t{file}"))
+    }
+}
+
+impl std::error::Error for StageDeletes {}
+
+/// The question of a stage inside `error`, if that is what it is.
+pub fn stage_deletes(error: &anyhow::Error) -> Option<&StageDeletes> {
+    error.chain().find_map(|cause| cause.downcast_ref::<StageDeletes>())
 }
 
 /// What the sparse checkout says about the entries of the index.
@@ -361,23 +462,30 @@ impl Outside<'_> {
         is_skip_worktree(self.index, path) || !self.rules.contains(path.as_bytes())
     }
 
+    /// The conflict of a path that the request names itself, not through a folder: naming it marks it as resolved.
+    fn resolves(&self, path: &str) -> bool {
+        entries_named(self.index, path).iter().any(|entry| entry_stage(entry) != 0)
+    }
+
     /// Takes out of `plan` what the request's `path` put there (from `before` on) and Git leaves alone: a tracked file
     /// outside the checkout silently, a new one by name (`outside_new`). A path that matches nothing but entries outside
     /// is named too (`outside`).
     fn leave_out(&self, plan: &mut StagePlan, before: [usize; 4], path: &str) -> Result<()> {
+        let resolved = self.resolves(path);
+        let left = |name: &str| self.holds(name) && !(resolved && name == path);
         let mut matched: Vec<String> = Vec::new();
         if !entries_named(self.index, path).is_empty() {
             matched.push(path.to_string());
         }
         matched.extend(paths_under(self.index, path));
-        let mut seen = matched.iter().any(|name| !self.holds(name));
+        let mut seen = matched.iter().any(|name| !left(name));
         let adds = plan.adds.split_off(before[0]);
         let replaced = plan.replaced.split_off(before[1]);
         let deletes = plan.deletes.split_off(before[2]);
         let embedded = plan.embedded.split_off(before[3]);
         for name in adds {
             if !entries_named(self.index, &name).is_empty() {
-                if !self.holds(&name) {
+                if !left(&name) {
                     plan.adds.push(name);
                 }
                 continue;
@@ -387,7 +495,7 @@ impl Outside<'_> {
         }
         for name in embedded {
             if !entries_named(self.index, &name).is_empty() {
-                if !self.holds(&name) {
+                if !left(&name) {
                     plan.embedded.push(name);
                 }
                 continue;
@@ -400,7 +508,10 @@ impl Outside<'_> {
                 plan.outside_new.push(folder)
             }
         }
-        plan.deletes.extend(deletes.into_iter().filter(|name| !self.holds(name)));
+        if resolved && self.holds(path) && deletes.iter().any(|name| name == path) {
+            plan.gone_in_conflict.push(path.to_string());
+        }
+        plan.deletes.extend(deletes.into_iter().filter(|name| !left(name)));
         if !matched.is_empty() && !seen {
             plan.outside.push(path.to_string());
         }
@@ -456,8 +567,9 @@ fn behind_a_link(workdir: &Path, paths: &[String]) -> Result<Option<anyhow::Erro
         unsupported_error(
             STAGE,
             format!(
-                "a link stands in the place of a folder outside the sparse checkout, and these files of that folder are not \
-                 staged as deleted: {}; nothing was changed",
+                "the link '{}' stands in the place of a folder outside the sparse checkout, and these files of that folder are \
+                 not staged: {}; nothing was changed",
+                files.first().and_then(|path| leading_link(workdir, path)).unwrap_or_default(),
                 listed(&files)
             ),
         )
@@ -494,7 +606,11 @@ fn advice_setting(repo: &Repository) -> Option<bool> {
 
 /// Git's pathspec check of `git add`: a path with a symbolic link among its folders is refused, nothing is staged.
 fn refuse_beyond_link(workdir: &Path, paths: &[String]) -> Result<()> {
-    match paths.iter().find(|path| leading_link(workdir, path).is_some()) {
+    // (each folder is looked at once, not once for every file in it)
+    let mut looked_at: HashSet<&str> = HashSet::new();
+    let mut in_folders =
+        paths.iter().filter(|path| path.rsplit_once('/').is_some_and(|(folder, _)| looked_at.insert(folder)));
+    match in_folders.find(|path| leading_link(workdir, path).is_some()) {
         Some(path) => Err(git_error(format!("fatal: pathspec '{path}' is beyond a symbolic link"), 128)),
         None => Ok(()),
     }
@@ -513,11 +629,19 @@ fn refuse_inside_submodule(index: &Index, paths: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Whether a folder above `path` is another repository whose files the index does not hold.
-fn inside_untracked_repository(index: &Index, workdir: &Path, path: &str) -> bool {
+/// Whether a folder above `path` is another repository whose files the index does not hold. `known`: the answers for the folders
+/// of the paths before it.
+fn inside_untracked_repository<'p>(
+    index: &Index,
+    workdir: &Path,
+    path: &'p str,
+    known: &mut HashMap<&'p str, bool>,
+) -> bool {
     path.match_indices('/').any(|(at, _)| {
         let folder = &path[..at];
-        is_embedded_repository(workdir, folder) && paths_under(index, folder).is_empty()
+        *known
+            .entry(folder)
+            .or_insert_with(|| is_embedded_repository(workdir, folder) && paths_under(index, folder).is_empty())
     })
 }
 
@@ -606,15 +730,11 @@ fn plan_stage(
     let tracked = std::cell::OnceCell::new();
     let compared = std::cell::OnceCell::new();
     // Another repository that a path of the request goes into: Git stages nothing for it, not even its pointer.
-    let entered: HashSet<&str> = paths
-        .iter()
-        .flat_map(|path| {
-            path.match_indices('/')
-                .map(|(at, _)| &path[..at])
-                .filter(|folder| is_embedded_repository(workdir, folder) && paths_under(&txn.index, folder).is_empty())
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let above: HashSet<&str> =
+        paths.iter().flat_map(|path| path.match_indices('/').map(move |(at, _)| &path[..at])).collect();
+    let is_entered =
+        |folder: &&str| is_embedded_repository(workdir, folder) && paths_under(&txn.index, folder).is_empty();
+    let entered: HashSet<&str> = above.into_iter().filter(is_entered).collect();
     // What Git's rules are asked about, all at once: the files the index does not know, the folders named, and the
     // folders above each of them (Git reports the topmost ignored folder, not the file inside it).
     let mut asked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -663,12 +783,13 @@ fn plan_stage(
         // case-insensitive disk) is not walked as it was spelled, so nothing is reported for it.
         found.filter(|_| spelled_as_on_disk(workdir, path))
     };
+    let mut repositories: HashMap<&str, bool> = HashMap::new();
     for (position, path) in paths.iter().enumerate() {
         if position % CANCEL_EVERY == 0 {
             cancel.check()?;
         }
         // Another repository that the index does not track is not part of this one: Git stages nothing below it.
-        if inside_untracked_repository(&txn.index, workdir, path) {
+        if inside_untracked_repository(&txn.index, workdir, path, &mut repositories) {
             continue;
         }
         let named = entries_named(&txn.index, path);
@@ -1157,8 +1278,8 @@ fn plans_in_order(
     order: &[(&str, Option<usize>)],
     count: usize,
     cancel: &Cancel,
-) -> Result<Vec<Plan>> {
-    let mut plans: Vec<Option<Plan>> = vec![None; count];
+) -> Result<Vec<Way>> {
+    let mut plans: Vec<Option<Way>> = vec![None; count];
     // folders whose `.gitattributes` was deleted while its rules may still hold
     let mut left: Vec<String> = Vec::new();
     let mut looks: Option<Looks> = None;
@@ -1184,7 +1305,7 @@ fn plans_in_order(
             left.iter().filter(|folder| !below(folder)).for_each(|folder| names.forget(folder));
             left.retain(|folder| below(folder));
         }
-        let conversion = names.plan(operation, path, view)?;
+        let conversion = names.way(operation, workdir, path, view)?;
         if let Some(slot) = plans.get_mut(*at) {
             *slot = Some(conversion);
         }
@@ -1250,12 +1371,37 @@ fn store_file(
         Err(error) if crate::plain_file::is_other_kind(&error) => return Err(cannot_add(path)),
         Err(_) => return Ok(Added::LeftToLibgit2),
     };
+    let id = store_content(repo, path, plan, bytes, existing, converter)?;
+    Ok(Added::Stored(id, Box::new(meta)))
+}
+
+/// Converts `bytes`, the content of `path`, and stores the blob (unless it is there).
+fn store_content(
+    repo: &Repository,
+    path: &str,
+    plan: Plan,
+    bytes: Vec<u8>,
+    existing: Option<&IndexEntry>,
+    converter: &Converter,
+) -> Result<git2::Oid> {
+    let odb = repo.odb().map_err(|e| super::fatal(&e))?;
     let content = converter.to_git(plan, path, bytes, &mut index_copy(repo, existing)).map_err(stopped_error)?;
     let id = super::format_of(repo)?.hash(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))?;
     if !odb.exists(id) {
         odb.write(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))?;
     }
-    Ok(Added::Stored(id, Box::new(meta)))
+    Ok(id)
+}
+
+/// What Git LFS makes of `file`, as far as the line ends of it go: the answer to `core.safecrlf` before anything is stored.
+fn pointer_ahead(file: &Path, size: u64) -> Option<Vec<u8>> {
+    if size <= pointer::LIMIT as u64 {
+        let content = crate::plain_file::read(file).ok()?;
+        if content.is_empty() || pointer::decode(&content).is_some() {
+            return Some(content);
+        }
+    }
+    Some(pointer::text(&digest::of(b""), size).into_bytes())
 }
 
 /// The blob of a large file that is stored as it is: copied in pieces, never held.
@@ -1279,12 +1425,17 @@ fn stream_blob(odb: &git2::Odb<'_>, file: &Path, len: u64) -> Result<git2::Oid> 
 /// the file's own stat data. What a worker does not do itself (a link, a vanished file) is left to libgit2's
 /// `add_path`. An error is the first one in the order of `paths`, as the one Git stops at; nothing is staged then (the
 /// index is only written by `finish`).
+///
+/// The contents of Git LFS files go first, all of them into the store (`large`), and only then the pointers.
+#[allow(clippy::too_many_arguments)]
 fn add_files(
     txn: &mut IndexTxn,
+    operation: &str,
     workdir: &Path,
     paths: &[String],
-    plans: &[Plan],
+    plans: &[Way],
     converter: &Converter,
+    (storing, large): (&Storing, Option<Entering>),
     cancel: &Cancel,
 ) -> Result<()> {
     let trace = std::env::var_os("SGD_CORE_TRACE").is_some();
@@ -1306,22 +1457,52 @@ fn add_files(
             (existing, assumed)
         })
         .collect();
+    let results: Vec<std::sync::Mutex<Option<Result<Added>>>> =
+        paths.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    // (the content of an assume-unchanged file is not read)
+    let is_large = |at: usize| matches!(plans[at], Way::Large(_)) && !jobs[at].1;
+    if let Some(entering) = large {
+        let of_large: Vec<usize> = (0..paths.len()).filter(|at| is_large(*at)).collect();
+        let names: Vec<&str> = of_large.iter().map(|at| paths[*at].as_str()).collect();
+        let entered = entering.all(workdir, &names, storing.progress)?;
+        storing.is_used.set(!of_large.is_empty());
+        storing.reading.knows(&entering.arrived());
+        cancel.check()?;
+        for (at, entered) in of_large.into_iter().zip(entered) {
+            let (Way::AsGit(plan) | Way::Large(plan)) = plans[at];
+            let Entered { blob, meta, is_extended } = entered;
+            if is_extended && !storing.takes_extended {
+                return Err(unsupported_error(
+                    operation.to_string(),
+                    format!(
+                        "Git LFS: the pointer in {} names an extension, a program that is not run, so the file could not be \
+                         brought back; nothing was changed",
+                        paths[at]
+                    ),
+                ));
+            }
+            let id = store_content(&txn.repo, &paths[at], plan, blob, jobs[at].0.as_ref(), &converter)?;
+            *results[at].lock().unwrap_or_else(|e| e.into_inner()) = Some(Ok(Added::Stored(id, Box::new(meta))));
+        }
+    }
     let workers = if paths.len() < PARALLEL_FROM {
         1
     } else {
         std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, WORKERS)
     };
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let results: Vec<std::sync::Mutex<Option<Result<Added>>>> =
-        paths.iter().map(|_| std::sync::Mutex::new(None)).collect();
     let work = |repo: &Repository| {
         loop {
             let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if at >= paths.len() {
                 return;
             }
+            if is_large(at) {
+                continue;
+            }
+            let (Way::AsGit(plan) | Way::Large(plan)) = plans[at];
             let outcome = cancel.check().map_err(anyhow::Error::from).and_then(|()| {
-                store_file(repo, workdir, &paths[at], plans[at], jobs[at].0.as_ref(), jobs[at].1, &converter)
+                store_file(repo, workdir, &paths[at], plan, jobs[at].0.as_ref(), jobs[at].1, &converter)
             });
             let failed = outcome.is_err();
             *results[at].lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
@@ -1376,7 +1557,7 @@ fn refuse_irreversible(
     txn: &IndexTxn,
     workdir: &Path,
     paths: &[String],
-    plans: &[Plan],
+    plans: &[Way],
     converter: &Converter,
     cancel: &Cancel,
 ) -> Result<()> {
@@ -1388,7 +1569,11 @@ fn refuse_irreversible(
             cancel.check()?;
         }
         let Ok(meta) = std::fs::symlink_metadata(workdir.join(path)) else { continue };
-        if !meta.is_file() || meta.len() > READ_LIMIT || plans[position].is_identity() {
+        let (plan, is_large) = match plans[position] {
+            Way::AsGit(plan) => (plan, false),
+            Way::Large(plan) => (plan, true),
+        };
+        if !meta.is_file() || meta.len() > READ_LIMIT && !is_large || plan.is_identity() {
             continue;
         }
         let existing = txn.index.get_path(Path::new(path), 0);
@@ -1407,10 +1592,10 @@ fn refuse_irreversible(
                 continue;
             }
         }
-        let Ok(bytes) = crate::plain_file::read(&workdir.join(path)) else { continue };
-        converter
-            .to_git(plans[position], path, bytes, &mut index_copy(&txn.repo, existing.as_ref()))
-            .map_err(stopped_error)?;
+        let file = workdir.join(path);
+        let bytes = if is_large { pointer_ahead(&file, meta.len()) } else { crate::plain_file::read(&file).ok() };
+        let Some(bytes) = bytes else { continue };
+        converter.to_git(plan, path, bytes, &mut index_copy(&txn.repo, existing.as_ref())).map_err(stopped_error)?;
     }
     Ok(())
 }
@@ -1420,10 +1605,12 @@ fn refuse_irreversible(
 /// `eol` and `ident` attributes, `core.safecrlf=true` stopping with Git's sentence), the blobs stored by a few worker
 /// threads and the entries made with the files' own stat data, instead of libgit2's `add_path` for each file (about
 /// 6 ms a file on Windows, twice Git's own cost, and it converts by libgit2's rules and hashes whatever the file
-/// holds). A file with a `filter` or a `working-tree-encoding` is refused by name, as before. Links, vanished and
+/// holds). A Git LFS file goes into the store; one with another `filter` or a `working-tree-encoding` is refused by name.
+/// Links, vanished and
 /// assume-unchanged files are left to [`IndexTxn::stage`]. Nothing is written to the index file here; a cancelled or
 /// failed call leaves the transaction's index as it was except for the entries made before the failure, which the
 /// caller drops with the transaction.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_files(
     txn: &mut IndexTxn,
     git: &Git,
@@ -1431,9 +1618,10 @@ pub(crate) fn stage_files(
     workdir: &Path,
     paths: &[&str],
     rules: StashRules,
+    storing: &Storing,
     cancel: &Cancel,
 ) -> Result<()> {
-    stage_or_check_files(txn, git, operation, workdir, paths, rules, cancel, false)
+    stage_or_check_files(txn, git, operation, workdir, paths, rules, storing, cancel, false)
 }
 
 /// What [`stage_files`] refuses (a filter, `core.safecrlf=true`), without staging anything: for a caller that must see
@@ -1447,7 +1635,9 @@ pub(crate) fn check_files(
     rules: StashRules,
     cancel: &Cancel,
 ) -> Result<()> {
-    stage_or_check_files(txn, git, operation, workdir, paths, rules, cancel, true)
+    let reading = Reading::new(cancel);
+    let storing = Storing::new(&reading, None);
+    stage_or_check_files(txn, git, operation, workdir, paths, rules, &storing, cancel, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1458,10 +1648,11 @@ fn stage_or_check_files(
     workdir: &Path,
     paths: &[&str],
     rules: StashRules,
+    storing: &Storing,
     cancel: &Cancel,
     only_check: bool,
 ) -> Result<()> {
-    super::guards::refuse_filtered_staging(git, &txn.repo, &txn.index, operation, paths)?;
+    super::guards::refuse_filtered_staging_but_lfs(git, &txn.repo, &txn.index, operation, paths)?;
     if paths.is_empty() {
         return Ok(());
     }
@@ -1486,16 +1677,45 @@ fn stage_or_check_files(
         (converter, plans)
     };
     refuse_irreversible(txn, workdir, &owned, &plans, &converter, cancel)?;
+    let large = storing.open(operation, &txn.repo, &plans)?;
     if only_check {
         return Ok(());
     }
     let batch = super::flush::batch(&txn.repo);
-    add_files(txn, workdir, &owned, &plans, &converter, cancel)?;
+    add_files(txn, operation, workdir, &owned, &plans, &converter, (storing, large), cancel)?;
     batch.finish()
 }
 
-/// `git add -A -- <paths>` for the files of the request (a renamed file's old path too).
-pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel: &Cancel) -> Result<()> {
+/// The entries of `path`, by what a commit takes from them.
+fn recorded(index: &Index, path: &str) -> Vec<(i32, u32, git2::Oid, bool)> {
+    let named = entries_named(index, path);
+    let row = |entry: &IndexEntry| {
+        (i32::from(entry_stage(entry)), entry.mode, entry.id, entry.flags_extended & INTENT_TO_ADD != 0)
+    };
+    named.iter().map(row).collect()
+}
+
+/// The sentence before Git's list, when a part of the request is staged all the same.
+fn staged_in_part(names: &[String]) -> Option<String> {
+    let what = match names {
+        [] => return None,
+        [one] => format!("'{one}' was staged"),
+        [one, two] => format!("'{one}' and '{two}' were staged"),
+        more => format!("{} files were staged", more.len()),
+    };
+    Some(format!("{what}, but not everything that was asked for:"))
+}
+
+/// `git add -A -- <paths>` for the files of the request (a renamed file's old path too). `agreed`: what the person has said
+/// yes to (see [`StageDeletes`]).
+pub fn stage(
+    git: &Git,
+    location: &RepositoryLocation,
+    files: &[Change],
+    agreed: Option<&StageDeletes>,
+    progress: Option<&dyn Fn(Progress)>,
+    cancel: &Cancel,
+) -> Result<()> {
     let paths = request_paths(files, false)?;
     cancel.check()?;
     let started = std::time::Instant::now();
@@ -1547,6 +1767,26 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
     phase("attributes read");
     refuse_irreversible(&txn, &workdir, &plan.adds, &plans, &converter, cancel)?;
     phase("safecrlf checked");
+    let reading = Reading::new(cancel);
+    let storing = Storing::new(&reading, progress);
+    let large = storing.open(STAGE, &txn.repo, &plans)?;
+    if !plan.gone_in_conflict.is_empty() {
+        let mut files = plan.gone_in_conflict.clone();
+        files.sort();
+        files.dedup();
+        if agreed.is_none_or(|agreed| agreed.files != files) {
+            return Err(StageDeletes { files }.into());
+        }
+    }
+    // (compared at the end, only when something of the request is left out in a sparse checkout)
+    let in_part = !(plan.outside.is_empty()
+        && plan.outside_new.is_empty()
+        && plan.ignored.is_empty()
+        && plan.passed_over.is_empty())
+        && !SparseRules::read(&txn.repo, STAGE)?.is_off();
+    let touched: BTreeSet<&String> =
+        [&plan.adds, &plan.replaced, &plan.deletes, &plan.embedded].into_iter().flatten().filter(|_| in_part).collect();
+    let touched: Vec<_> = touched.into_iter().map(|name| (name, recorded(&txn.index, name))).collect();
     if !plan.entered.is_empty() {
         super::refresh::refresh_where(&mut txn, git, STAGE, |path| plan.entered.contains(path))
             .map_err(|e| super::fatal(&e))?;
@@ -1570,7 +1810,7 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
     txn.forget_folder_spellings();
     {
         let batch = super::flush::batch(&txn.repo);
-        add_files(&mut txn, &workdir, &plan.adds, &plans, &converter, cancel)?;
+        add_files(&mut txn, STAGE, &workdir, &plan.adds, &plans, &converter, (&storing, large), cancel)?;
         batch.finish()?;
     }
     phase("files added");
@@ -1578,9 +1818,15 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
         stage_pointer(&mut txn, &workdir, path, inner)?;
     }
     cancel.check()?;
+    if storing.is_used.get() {
+        // (Cancel was offered for the contents, and what follows is not stopped)
+        progress.inspect(|progress| progress(Progress::phase(Progress::FINISHING, false)));
+    }
     let txn_advice = advice_setting(&txn.repo);
     let sparse_advice = sparse_advice(&txn.repo);
     phase("deletions done");
+    let changed = touched.iter().filter(|(name, before)| recorded(&txn.index, name) != *before);
+    let changed: Vec<String> = changed.map(|(name, _)| name.to_string()).collect();
     if !plan.entered.is_empty() || !txn.only_bits_cleared(true).map_err(|e| super::fatal(&e))? {
         finish(txn, git, STAGE, &mut hooks)?;
     }
@@ -1615,7 +1861,13 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
     if !plan.passed_over.is_empty() {
         said.push(format!("These could not be read and are not staged:\n{}", plan.passed_over.join("\n")));
     }
-    if said.is_empty() { Ok(()) } else { Err(git_error(said.join("\n"), 1)) }
+    if said.is_empty() {
+        return Ok(());
+    }
+    if let Some(first) = staged_in_part(&changed) {
+        said.insert(0, first);
+    }
+    Err(git_error(said.join("\n"), 1))
 }
 
 // ------------------------------------------------------------------------------------------------ unstage
@@ -1766,6 +2018,16 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
         if !unmatched.is_empty() {
             return Err(git_error(unmatched.join("\n"), 1));
         }
+        // A conflict in a file that HEAD does not have: there is nothing to go back to, and without its entries nothing would
+        // tell of the conflict any more (test `a_conflict_in_a_file_that_head_lacks_is_not_unstaged`).
+        let unmerged: Vec<String> = remove
+            .iter()
+            .filter(|name| entries_named(&txn.index, name).iter().any(|entry| entry_stage(entry) != 0))
+            .map(|name| format!("error: path '{name}' is unmerged"))
+            .collect();
+        if !unmerged.is_empty() {
+            return Err(git_error(unmerged.join("\n"), 1));
+        }
     }
     drop(tree);
     phase("displaced checked");
@@ -1786,7 +2048,8 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
     // HEAD's tree names these ids: they exist, and the index need not look each one up
     txn.add_trusted(&restored_entries).map_err(|e| super::fatal(&e))?;
     phase("entries restored");
-    for name in &remove {
+    // (the last one first: what is behind an entry moves up when it goes, and so this is only what stays)
+    for name in remove.iter().rev() {
         txn.index.remove_path(Path::new(name)).map_err(|e| super::fatal(&e))?;
     }
     phase("entries removed");

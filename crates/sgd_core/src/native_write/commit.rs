@@ -383,7 +383,7 @@ fn commit_cleaning(
         // An intent-to-add path has no content yet: the cache tree Git stores must not hold it, so none is written.
         let tree = match has_intent_to_add(&txn.index) {
             true => None,
-            false => Some(txn.write_tree().map_err(|e| super::fatal(&e))?),
+            false => Some(txn.write_tree_unless(cancel)?),
         };
         batch.finish()?;
         let idle = txn.only_bits_cleared(false).map_err(|e| super::fatal(&e))?;

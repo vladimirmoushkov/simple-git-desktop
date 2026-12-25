@@ -25,6 +25,8 @@ struct Level {
     name: CString,
     id: Id,
     open: Option<OwnedFd>,
+    /// The bytes of the whole path down to it.
+    length: usize,
 }
 
 /// The way from the working folder to the folder that is being emptied, the last one of `levels`.
@@ -145,6 +147,23 @@ fn folders_are_refused() -> bool {
     cfg!(target_os = "linux") || unsafe { libc::geteuid() } != 0
 }
 
+/// What became of an entry.
+enum Step {
+    /// Whether it is gone.
+    Done(bool),
+    /// It is a folder, and the last one of the way now.
+    Entered,
+}
+
+/// A folder that is being emptied.
+struct Emptying {
+    /// What is still to delete in it.
+    names: std::vec::IntoIter<(CString, bool)>,
+    all_gone: bool,
+    /// The length of its path in the notices.
+    rel: usize,
+}
+
 /// The folder of the way that is not in its place any more: how many levels below the working folder it is.
 struct Changed(usize);
 
@@ -168,7 +187,13 @@ impl Way {
         {
             above.open = None;
         }
-        self.levels.push(Level { name, id, open: Some(opened) });
+        let length = self.length_of(&name);
+        self.levels.push(Level { name, id, open: Some(opened), length });
+    }
+
+    /// The bytes of the whole path of `name` in the last folder of the way.
+    fn length_of(&self, name: &CStr) -> usize {
+        self.levels.last().map_or(self.top.as_bytes().len(), |level| level.length) + 1 + name.to_bytes().len()
     }
 
     /// The folder that is being emptied, opened again when it had to be closed for one below it.
@@ -234,76 +259,119 @@ impl Way {
         format!("{rel} was left as it is ({above} changed while it was being removed)")
     }
 
-    /// Deletes `name` in the last folder of the way; whether it is gone. What stays is told in `notes`.
+    /// Deletes `name` in the last folder of the way, and everything below it; whether it is gone. What stays is told in `notes`.
+    /// (A loop: the depth of the folders takes no room on the stack.)
     pub(super) fn delete_entry(&mut self, name: &OsStr, rel: &str, notes: &mut Notes) -> bool {
-        match c_name(name) {
-            Ok(name) => self.delete(&name, false, &mut rel.to_string(), notes),
+        let name = match c_name(name) {
+            Ok(name) => name,
             Err(error) => {
                 notes.add(format!("{rel} was left as it is ({})", super::reason(&error)));
-                false
+                return false;
             }
+        };
+        // one text for all, which gets the names on the way down and loses them on the way up
+        let mut rel = rel.to_string();
+        let mut open: Vec<Emptying> = Vec::new();
+        let mut step = self.delete(&name, false, &rel, notes);
+        loop {
+            match step {
+                Step::Entered => match self.names(&rel, notes) {
+                    Some(names) => open.push(Emptying { names, all_gone: true, rel: rel.len() }),
+                    None => {
+                        self.levels.pop();
+                        step = Step::Done(false);
+                        continue;
+                    }
+                },
+                Step::Done(gone) => {
+                    let Some(folder) = open.last_mut() else { return gone };
+                    folder.all_gone &= gone;
+                    rel.truncate(folder.rel);
+                }
+            }
+            let Some(folder) = open.last_mut() else { return false };
+            step = match folder.names.next() {
+                Some((name, no_folder)) => {
+                    rel.push('/');
+                    rel.push_str(&name.to_string_lossy());
+                    self.delete(&name, no_folder, &rel, notes)
+                }
+                None => {
+                    let emptied = folder.all_gone;
+                    open.pop();
+                    Step::Done(self.leave(emptied, &rel, notes))
+                }
+            };
         }
     }
 
-    /// (`rel` is one text for all, which gets the names on the way down and loses them on the way up)
-    /// `no_folder`: a listing said so.
-    fn delete(&mut self, name: &CStr, no_folder: bool, rel: &mut String, notes: &mut Notes) -> bool {
+    /// Deletes a file or a link, or enters a folder. `no_folder`: a listing said so.
+    fn delete(&mut self, name: &CStr, no_folder: bool, rel: &str, notes: &mut Notes) -> Step {
         if crate::native_write::failpoint_armed()
             && let Err(error) = crate::native_write::failpoint(&format!("remove-untracked:entry:{rel}"))
         {
             notes.add(format!("{rel} was left as it is ({error})"));
-            return false;
+            return Step::Done(false);
+        }
+        // No path is handed to the system, so it sets no end to the depth: a path it would refuse is refused here, as by Git. (And
+        // each delete looks at all the levels above it.)
+        if self.length_of(name) >= libc::PATH_MAX as usize {
+            let error = Error::from_raw_os_error(libc::ENAMETOOLONG);
+            notes.add(format!("{rel} was left as it is (it could not be looked at: {})", super::reason(&error)));
+            return Step::Done(false);
         }
         // right before the delete: the folders above are the ones that were entered
         let here = match self.here_in_place() {
             Ok(here) => here,
             Err(changed) => {
                 notes.add(self.above_changed(rel, &changed));
-                return false;
+                return Step::Done(false);
             }
         };
         // (the system deletes it only while it is no folder, in one step; whatever else it answers is looked into)
         if no_folder && folders_are_refused() && delete(here, name, false).is_ok() {
-            return true;
+            return Step::Done(true);
         }
         let (id, kind) = match look(here, name) {
             Ok(found) => found,
-            Err(error) if crate::not_there::is_absent(&error) => return true,
+            Err(error) if crate::not_there::is_absent(&error) => return Step::Done(true),
             Err(error) => {
                 notes.add(format!("{rel} was left as it is (it could not be looked at: {})", super::reason(&error)));
-                return false;
+                return Step::Done(false);
             }
         };
         if is_folder(kind) {
-            return self.delete_folder(here, name, id, rel, notes);
+            return self.enter_folder(here, name, id, rel, notes);
         }
         // (a link goes as a link)
-        gone(delete(here, name, false), rel, notes)
+        Step::Done(gone(delete(here, name, false), rel, notes))
     }
 
-    fn delete_folder(&mut self, above: RawFd, name: &CStr, id: Id, rel: &mut String, notes: &mut Notes) -> bool {
+    fn enter_folder(&mut self, above: RawFd, name: &CStr, id: Id, rel: &str, notes: &mut Notes) -> Step {
         match open(above, name) {
-            Ok((opened, now)) if now == id => self.enter(name.to_owned(), opened, id),
-            Err(error) if crate::not_there::is_missing(&error) => return true,
+            Ok((opened, now)) if now == id => {
+                self.enter(name.to_owned(), opened, id);
+                return Step::Entered;
+            }
+            Err(error) if crate::not_there::is_missing(&error) => return Step::Done(true),
             Err(error) if !matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
                 notes.add(format!("{rel} could not be emptied ({}) and was left as it is", super::reason(&error)));
-                return false;
             }
             // a link, a file or another folder came in between
-            _ => {
-                notes.add(format!("{rel} was left as it is (it changed while it was being removed)"));
-                return false;
-            }
+            _ => notes.add(format!("{rel} was left as it is (it changed while it was being removed)")),
         }
-        let emptied = self.empty(rel, notes);
-        // the folder itself, once it is empty and still the one that was emptied
+        Step::Done(false)
+    }
+
+    /// Goes back up from the last folder of the way and deletes it, when it was emptied and is still the one that was.
+    fn leave(&mut self, emptied: bool, rel: &str, notes: &mut Notes) -> bool {
         let still = if emptied { self.walk(false).map(|_| ()) } else { Ok(()) };
         let depth = self.levels.len();
         let told = still.err().map(|changed| match changed.0 {
             level if level == depth => format!("{rel} was left as it is (it changed while it was being removed)"),
             _ => self.above_changed(rel, &changed),
         });
-        self.levels.pop();
+        let Some(Level { name, .. }) = self.levels.pop() else { return false };
         if !emptied {
             return false;
         }
@@ -318,34 +386,25 @@ impl Way {
                 return false;
             }
         };
-        gone(delete(above, name, true), rel, notes)
+        gone(delete(above, &name, true), rel, notes)
     }
 
-    /// Everything in the last folder of the way; whether all of it is gone.
-    fn empty(&mut self, rel: &mut String, notes: &mut Notes) -> bool {
+    /// What is in the last folder of the way; None, and a notice, when that can't be told.
+    fn names(&mut self, rel: &str, notes: &mut Notes) -> Option<std::vec::IntoIter<(CString, bool)>> {
         let here = match self.here() {
             Ok(here) => here,
             Err(changed) => {
                 notes.add(self.above_changed(rel, &changed));
-                return false;
+                return None;
             }
         };
-        let names = match list(here) {
-            Ok(names) => names,
+        match list(here) {
+            Ok(names) => Some(names.into_iter()),
             Err(error) => {
                 notes.add(format!("{rel} could not be emptied ({}) and was left as it is", super::reason(&error)));
-                return false;
+                None
             }
-        };
-        let mut all_gone = true;
-        for (name, no_folder) in &names {
-            let folder = rel.len();
-            rel.push('/');
-            rel.push_str(&name.to_string_lossy());
-            all_gone &= self.delete(name, *no_folder, rel, notes);
-            rel.truncate(folder);
         }
-        all_gone
     }
 }
 

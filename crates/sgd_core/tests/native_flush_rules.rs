@@ -704,7 +704,10 @@ fn a_flush_that_fails_stops_the_write_and_the_next_one_makes_up_for_it() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     // (the trees of a commit, the commit, the stash)
     for (what, which) in [("commit", 1), ("commit", 2), ("stash", 1)] {
-        let case = Case::new("flush_fails", &[TOGETHER]);
+        let mut case = Case::new("flush_fails", &[TOGETHER]);
+        // (dated, so that the second try makes the same commit in another second too)
+        let date = |name: &str| (name.to_string(), "1700000000 +0000".to_string());
+        case.git = common::native([date("GIT_AUTHOR_DATE"), date("GIT_COMMITTER_DATE")]);
         if what == "stash" {
             case.edited();
         } else {

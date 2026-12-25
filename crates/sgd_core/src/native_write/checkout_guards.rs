@@ -42,12 +42,12 @@ pub fn changes_for(repo: &Repository, from: Option<&Tree<'_>>, to: &Tree<'_>, op
 }
 
 /// What a tree has at a name: the id and the mode, as the index writes it.
-type Leaf = Option<(Oid, u32)>;
+pub(super) type Leaf = Option<(Oid, u32)>;
 
 /// The files, links and submodules that differ between two trees, by their paths, which are sorted. A folder that has
 /// the same id on both sides is not opened, so the time follows what differs and not how large the repository is
 /// (libgit2's comparison opens every folder: 85 ms for one changed file among 100,000).
-fn differences(
+pub(super) fn differences(
     repo: &Repository,
     from: Option<&Tree<'_>>,
     to: &Tree<'_>,

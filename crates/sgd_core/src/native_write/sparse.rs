@@ -92,6 +92,41 @@ impl Rules {
     }
 }
 
+/// [`Rules::contains`] for the entries of an index, one after the other: those of a folder follow each other, and what the
+/// rules say about the folder is asked once. Any other order gives the same answers.
+pub(super) struct InOrder<'a> {
+    rules: &'a Rules,
+    /// The folder of the last path, with the `/` at its end, and the answer for its files.
+    folder: Vec<u8>,
+    is_held: bool,
+}
+
+impl<'a> InOrder<'a> {
+    pub(super) fn new(rules: &'a Rules) -> InOrder<'a> {
+        InOrder { rules, folder: Vec::new(), is_held: false }
+    }
+
+    pub(super) fn contains(&mut self, path: &[u8]) -> bool {
+        let Some(slash) = path.iter().rposition(|byte| *byte == b'/') else { return self.rules.contains(path) };
+        if let Rules::Lines(lines) = self.rules
+            && let Some(said) = lines.names(path)
+        {
+            return said;
+        }
+        let folder = &path[..=slash];
+        if self.folder != folder {
+            self.is_held = match self.rules {
+                Rules::Off | Rules::NoFile => true,
+                Rules::Cone(cone) => cone.contains(folder),
+                Rules::Lines(lines) => lines.folders_above_hold(folder),
+            };
+            self.folder.clear();
+            self.folder.extend_from_slice(folder);
+        }
+        self.is_held
+    }
+}
+
 /// Whether `core.sparseCheckout` is on.
 pub(super) fn is_on(repo: &Repository, operation: &str) -> Result<bool> {
     setting(repo, operation, "core.sparsecheckout")
@@ -195,9 +230,8 @@ fn for_each_flagged(
 }
 
 /// An entry in the bytes of an index file.
-pub(crate) struct RawEntry<'d> {
-    pub(crate) path: &'d [u8],
-    pub(crate) id: &'d [u8],
+struct RawEntry<'d> {
+    path: &'d [u8],
     /// The skip-worktree bit.
     is_left_out: bool,
     /// The place of the extended flags, where it has them.
@@ -206,7 +240,7 @@ pub(crate) struct RawEntry<'d> {
 
 /// Calls `found` with every entry, each stage by itself, and returns where the entries end: `end` is where the checksum
 /// begins. None as for [`for_each_flagged`]. Nothing else is checked.
-pub(crate) fn for_each_entry(
+fn for_each_entry(
     data: &[u8],
     end: usize,
     raw_len: usize,
@@ -245,7 +279,7 @@ pub(crate) fn for_each_entry(
         path.truncate(keep);
         path.extend_from_slice(&data[at..at + length]);
         at = if version == 4 { at + length + 1 } else { start + ((at - start + length + 8) & !7) };
-        found(RawEntry { path: &path, id: &data[start + 40..start + 40 + raw_len], is_left_out: skipped, flags_at })?;
+        found(RawEntry { path: &path, is_left_out: skipped, flags_at })?;
     }
     Ok((at <= end).then_some(at))
 }
@@ -263,7 +297,8 @@ pub(super) fn same_entries(ids: Format, one: &[u8], other: &[u8]) -> bool {
     }
 }
 
-/// `advise_on_updating_sparse_paths`: what Git says about paths it left alone. `advice` is `advice.updateSparsePath`.
+/// What `git add` and `git rm` say about paths outside that they left alone, word for word
+/// (`tests/native_staging/sparse.rs`: `paths_outside_by_name_in_every_form`). `advice` is `advice.updateSparsePath`.
 pub(crate) fn left_alone(paths: &[String], advice: Option<bool>) -> String {
     let mut message = format!(
         "The following paths and/or pathspecs matched paths that exist\noutside of your sparse-checkout definition, so \
@@ -280,4 +315,52 @@ pub(crate) fn left_alone(paths: &[String], advice: Option<bool>) -> String {
         }
     }
     message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InOrder, Rules};
+
+    /// Every path of up to three folders over a few names, sorted, backwards, and with the folders mixed.
+    #[test]
+    fn asking_in_order_gives_the_answers_of_asking_one_by_one() {
+        let names = ["a", "b", "B", "c.txt"];
+        let mut paths: Vec<String> = names.map(String::from).to_vec();
+        for _ in 0..3 {
+            let longer: Vec<String> =
+                paths.iter().flat_map(|path| names.map(|name| format!("{path}/{name}"))).collect();
+            paths.extend(longer);
+        }
+        paths.sort();
+        paths.dedup();
+        let backwards: Vec<String> = paths.iter().rev().cloned().collect();
+        let mixed: Vec<String> = (0..paths.len()).map(|at| paths[at * 7 % paths.len()].clone()).collect();
+        let files: [(&str, bool); 9] = [
+            ("/*\n!/*/\n/a/\n", true),
+            ("/*\n!/*/\n/a/\n!/a/*/\n/a/b/\n", true),
+            ("/*\n", true),
+            ("/a/\n!c.txt\n", false),
+            ("a\n!/a/b/\n/a/b/c.txt\n", false),
+            ("*.txt\n!/b/a/c.txt\n", false),
+            ("/*\n!b\n", false),
+            ("!/a/\n/a/b/a\n", false),
+            ("", false),
+        ];
+        for (file, cone) in files {
+            for fold in [false, true] {
+                let rules = Rules::parse(file.as_bytes(), cone, fold).unwrap();
+                assert_eq!(matches!(rules, Rules::Cone(_)), cone, "{file:?}");
+                let mut held = 0;
+                for order in [&paths, &backwards, &mixed] {
+                    let mut in_order = InOrder::new(&rules);
+                    for path in order {
+                        let one = rules.contains(path.as_bytes());
+                        assert_eq!(in_order.contains(path.as_bytes()), one, "{file:?}, {fold}, {path}");
+                        held += usize::from(one);
+                    }
+                }
+                assert_eq!(held == 0, file.is_empty(), "{file:?}, {fold}: {held}");
+            }
+        }
+    }
 }

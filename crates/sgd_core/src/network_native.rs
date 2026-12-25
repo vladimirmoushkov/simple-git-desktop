@@ -660,6 +660,8 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             .repo
             .remote_anonymous_exact(&link.connect_url)
             .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
+        // (only a clone begins where a shallow remote does: a fetch would make a whole repository shallow)
+        anonymous.take_cuts(self.all_tags.get());
         // A merge reference the fetch refspecs do not cover is fetched into FETCH_HEAD only, as Git does, unless a negative
         // one leaves it out.
         let covers = |spec: &Spec, merge: &str| spec.excludes(merge) || (!spec.negative && spec.selects(merge));
@@ -1168,7 +1170,8 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             tips.extend(self.repo.refname_to_id("HEAD").ok());
             Ok(tips)
         };
-        crate::connectivity::lost(&self.repo, &wanted, Some(arrived), &near, &tips, self.cancel)
+        let packs = self.repo.commondir().join("objects/pack");
+        crate::connectivity::lost(&self.repo, &wanted, Some((arrived, &packs)), &near, &tips, self.cancel)
     }
 
     /// Whether `remote` is the one a partial clone gets its missing objects from: the clone wrote
@@ -1599,10 +1602,25 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             options.proxy_options(link.proxy()?);
             options.follow_redirects(link.redirects());
             options.custom_headers(&link.headers()).map_err(|error| link.map_error(error))?;
+            let checks = local_target.is_some().then(|| crate::network_push_check::begin(&self.repo, self.cancel));
             let sent = remote.push(&refspecs, Some(&mut options));
             if let Err(error) = sent {
+                // (a folder's references are written after all was looked at)
+                let unchanged = checks.as_ref().is_some_and(|checks| !checks.began_to_write());
                 if let Some(reason) = rejection.borrow_mut().take() {
                     return Err(reason);
+                }
+                if let Some(why) = checks.as_ref().and_then(|checks| checks.failed()) {
+                    return Err(match crate::cancel::is_cancelled(&why) {
+                        true => why,
+                        false => git_error(
+                            format!(
+                                "{why:#}\nThe remote was not changed.\nerror: failed to push some refs to '{}'",
+                                link.display_url
+                            ),
+                            1,
+                        ),
+                    });
                 }
                 if !link.is_pack_sent()
                     && let Some(refusal) = crate::other_repository::push_between_formats(&error, self.cancel)
@@ -1631,7 +1649,7 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                 {
                     return Err(push_refused(why, &link.display_url));
                 }
-                if link.is_pack_sent() {
+                if link.is_pack_sent() && !unchanged {
                     // A timeout, a lost connection, a cancel: the pack is out, so the remote may have taken it.
                     let end = if crate::cancel::is_cancelled(&failure) {
                         PushEnd::Cancelled

@@ -622,3 +622,47 @@ fn a_setting_without_a_value_is_a_boolean_true_and_does_not_panic() {
         assert_same(&path, &format!("[{section}] renames with no value"));
     }
 }
+
+/// A folder with so many files that several workers share them (`native_ignore`): of each kind some, and then the whole folder
+/// under another name.
+#[test]
+fn a_folder_with_very_many_files_matches_git() {
+    let sandbox = Sandbox::new("w2_many_files");
+    let path = repo(&sandbox, &[("other/a.txt", TEXT), (".gitignore", "*.log\n")]);
+    for n in 0..1300 {
+        sandbox.write(&path, &format!("big/f{n}.txt"), &format!("{n}\n"));
+    }
+    sandbox.write(&path, "big/in/deeper/t.txt", TEXT);
+    sandbox.write(&path, "big/.gitignore", "left*\n!kept.log\n");
+    sandbox.commit(&path, "many");
+    assert_same(&path, "nothing changed");
+    for n in 0..1300 {
+        let file = path.join(format!("big/f{n}.txt"));
+        match n % 97 {
+            0 => drop(sandbox.write(&path, &format!("big/f{n}.txt"), &format!("changed {n}\n"))),
+            1 => std::fs::remove_file(file).unwrap(),
+            2 => {
+                std::fs::remove_file(&file).unwrap();
+                std::fs::create_dir(&file).unwrap();
+                sandbox.write(&path, &format!("big/f{n}.txt/inside.txt"), "in\n");
+            }
+            3 => drop(sandbox.write(&path, &format!("big/new{n}.txt"), "new\n")),
+            4 => drop(sandbox.write(&path, &format!("big/new{n}.log"), "ignored\n")),
+            5 => drop(sandbox.write(&path, &format!("big/left{n}.txt"), "ignored\n")),
+            _ => {}
+        }
+    }
+    sandbox.write(&path, "big/kept.log", "not ignored\n");
+    sandbox.write(&path, "big/in/deeper/t.txt", "changed\n");
+    let status = assert_same(&path, "some of each kind");
+    assert!(status.changes.iter().any(|change| change.path == "big/kept.log" && change.is_untracked));
+
+    run(&path, &["reset", "--quiet", "--hard"]);
+    run(&path, &["clean", "--quiet", "-fdx"]);
+    run(&path, &["mv", "big", "moved"]);
+    let status = assert_same(&path, "the whole folder under another name");
+    assert_eq!(status.changes.len(), 1302);
+    assert!(status.changes.iter().all(|change| change.old_path.is_some()));
+    std::fs::rename(path.join("moved"), path.join("again")).unwrap();
+    assert_same(&path, "and moved once more, not staged");
+}

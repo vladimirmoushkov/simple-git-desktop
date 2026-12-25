@@ -161,6 +161,106 @@ fn pushing_with_untracked_files_does_not_walk_a_large_ignored_folder() {
     assert!(ratio <= limit, "ours is {ratio:.2} times Git's, the limit is {limit}");
 }
 
+/// Changed Git LFS files, next to Git with git-lfs: many small ones, a large one (`SGD_SPEED_LARGE` MB, 500), and the large
+/// one again when its content is in the store already.
+#[test]
+#[ignore = "a measurement, not a check: run it with --ignored"]
+fn pushing_changed_lfs_files_next_to_git_with_git_lfs() {
+    large_files_next_to_git_with_git_lfs(false);
+}
+
+/// The same files staged.
+#[test]
+#[ignore = "a measurement, not a check: run it with --ignored"]
+fn staging_changed_lfs_files_next_to_git_with_git_lfs() {
+    large_files_next_to_git_with_git_lfs(true);
+}
+
+fn large_files_next_to_git_with_git_lfs(stages: bool) {
+    let what = if stages { "stage-lfs" } else { "stash-push-lfs" };
+    let reps = env_usize("SGD_SPEED_REPS", 3);
+    let large = env_usize("SGD_SPEED_LARGE", 500) * 1_000_000;
+    let limit: f64 = std::env::var("SGD_SPEED_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5);
+    let content = |size: usize, turn: usize, file: usize| -> Vec<u8> {
+        let mut bytes: Vec<u8> = (0..size).map(|i| (i / 251 + i * 7) as u8).collect();
+        bytes[..16].copy_from_slice(&[(turn as u64).to_le_bytes(), (file as u64).to_le_bytes()].concat());
+        bytes
+    };
+    let mut worst: f64 = 0.0;
+    for (label, files, size, is_stored) in
+        [("1000x4KB", 1_000, 4_096, false), ("large", 1, large, false), ("large-stored", 1, large, true)]
+    {
+        let sb = Sandbox::new(&format!("sp_{what}_{label}"));
+        let (git_repo, our_repo) = (sb.path("git/repo"), sb.path("ours/repo"));
+        let change = |dir: &Path, turn: usize| {
+            for file in 0..files {
+                std::fs::write(dir.join(format!("f{file}.bin")), content(size, turn, file)).unwrap();
+            }
+        };
+        for dir in [&git_repo, &our_repo] {
+            build(dir, 10);
+            for (key, value) in [
+                ("filter.lfs.clean", "git-lfs clean -- %f"),
+                ("filter.lfs.smudge", "git-lfs smudge -- %f"),
+                ("filter.lfs.process", "git-lfs filter-process"),
+                ("core.hooksPath", ".git/HEAD"),
+            ] {
+                git_ok(dir, &["config", key, value]);
+            }
+            write(dir, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
+            change(dir, 1_000_000);
+            git_ok(dir, &["add", "."]);
+            git_dated_ok(dir, T0 + 10, &["commit", "-q", "-m", "large"]);
+        }
+        let (mut git_times, mut our_times) = (Vec::new(), Vec::new());
+        // (the first turn is not counted: where the content is to be there already, it brings it)
+        for turn in 0..=reps {
+            let number = if is_stored { 0 } else { turn };
+            change(&git_repo, number);
+            change(&our_repo, number);
+            let started = Instant::now();
+            let gits: &[&str] = if stages { &["add", "-A"] } else { &["stash", "push", "-q"] };
+            git_dated_ok(&git_repo, T0 + 100 + turn as i64, gits);
+            let theirs = started.elapsed();
+            let git = native_dated(T0 + 100 + turn as i64);
+            let location = location(&our_repo);
+            let changes = if stages { git.status(&location).unwrap().changes } else { Vec::new() };
+            let started = Instant::now();
+            if stages {
+                git.stage(&location, &changes).expect("the stage");
+            } else {
+                assert!(git.stash(&location, None, false, &Cancel::new()).expect("the push").created);
+            }
+            let ours = started.elapsed();
+            if stages {
+                let staged = |dir: &Path| git_ok(dir, &["ls-files", "--stage"]);
+                assert_eq!(staged(&our_repo), staged(&git_repo));
+                for dir in [&git_repo, &our_repo] {
+                    git_ok(dir, &["reset", "-q", "--hard"]);
+                }
+            }
+            assert!(git_ok(&our_repo, &["status", "--porcelain"]).trim().is_empty());
+            if turn > 0 {
+                git_times.push(theirs);
+                our_times.push(ours);
+            }
+        }
+        git_times.sort();
+        our_times.sort();
+        let ratio = our_times[reps / 2].as_secs_f64() / git_times[reps / 2].as_secs_f64();
+        worst = worst.max(ratio);
+        let spread = |times: &[Duration]| {
+            format!("{}({}-{})", times[reps / 2].as_millis(), times[0].as_millis(), times[reps - 1].as_millis())
+        };
+        println!(
+            "EVIDENCE|speed {what} {label} pairs={reps} git_ms={} ours_ms={} ratio={ratio:.2}",
+            spread(&git_times),
+            spread(&our_times)
+        );
+    }
+    assert!(worst <= limit, "ours is {worst:.2} times Git's, the limit is {limit}");
+}
+
 /// What it costs a stash with new files to ask whether one of them is a tracked file under another spelling, which is
 /// asked where `core.ignorecase` is on: few new files beside many tracked ones, in turns with Git, once with the setting
 /// and once without. `SGD_SPEED_TRACKED` sets the number of tracked files (20,000, ten in each folder), `SGD_SPEED_REPS`
@@ -207,4 +307,32 @@ fn asking_for_other_spellings_costs_a_stash_little() {
             if reps < 9 { " (functional run, not a measurement)" } else { "" }
         );
     }
+}
+
+/// An ordinary stash without any rule for Git LFS. `SGD_SPEED_TRACKED` tracked files, of which `SGD_SPEED_FILES` are changed,
+/// and as many new ones. With `SGD_SPEED_DIR` the repository stays there, so that two builds can take turns on it.
+#[test]
+#[ignore = "a measurement, not a check: run it with --ignored"]
+fn an_ordinary_stash_by_itself() {
+    let (tracked, files) = (env_usize("SGD_SPEED_TRACKED", 20_000), env_usize("SGD_SPEED_FILES", 1));
+    let reps = env_usize("SGD_SPEED_REPS", 3);
+    let sb = Sandbox::new("sp_ordinary");
+    let dir = std::env::var_os("SGD_SPEED_DIR").map_or_else(|| sb.path("repo"), std::path::PathBuf::from);
+    if !dir.join(".git").exists() {
+        build(&dir, tracked);
+        write(&dir, ".gitattributes", "*.png binary\n");
+        git_ok(&dir, &["add", "."]);
+        git_dated_ok(&dir, T0 + 10, &["commit", "-q", "-m", "rules"]);
+    }
+    let mut times = Vec::new();
+    for turn in 0..reps {
+        change(&dir, files, turn + 1, files);
+        let git = native_dated(T0 + 100 + turn as i64);
+        let location = location(&dir);
+        let started = Instant::now();
+        assert!(git.stash(&location, None, true, &Cancel::new()).expect("the push").created);
+        times.push(started.elapsed().as_micros());
+        git_ok(&dir, &["stash", "drop", "-q"]);
+    }
+    println!("EVIDENCE|speed stash-push-ordinary tracked={tracked} changed={files} new={files} us={times:?}");
 }

@@ -119,7 +119,7 @@ impl Render for StatusBar {
                 cx,
             ),
         };
-        let right = live::Right::of(status, &self.focus, window, cx);
+        let right = live::Right::of(status, &self.operations, &self.focus, window, cx);
         probe_scope(
             cx.entity_id(),
             div()

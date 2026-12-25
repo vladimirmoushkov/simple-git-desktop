@@ -8,11 +8,11 @@
 
 use super::checkout_guards::{Change, exact_entry};
 use super::index_txn::IndexTxn;
-use super::sparse::Rules;
+use super::sparse::{InOrder, Rules};
 use crate::process::unsupported_error;
 use anyhow::Result;
 use git2::{Index, IndexEntry, IndexTime, Oid};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 const GITLINK: u32 = 0o160000;
@@ -61,9 +61,35 @@ pub(crate) fn is_on(repo: &git2::Repository, operation: &str) -> Result<bool> {
     super::sparse::is_on(repo, operation)
 }
 
+/// The paths whose conflict begins or ends with a move. The person has to see these files, so they come to the disk wherever
+/// they are, and what they need is asked for like that of a file inside. A move always says which they are: one left out
+/// would be a conflict without a file.
+pub(crate) struct Conflicts<'a>(HashSet<&'a [u8]>);
+
+impl<'a> Conflicts<'a> {
+    /// The move goes to a commit that is there already (a switch, a fast-forward): nothing is merged.
+    pub(crate) fn nothing_is_merged() -> Conflicts<'static> {
+        Conflicts(HashSet::new())
+    }
+
+    /// The paths with stages, which may be none.
+    pub(crate) fn at(paths: impl IntoIterator<Item = &'a [u8]>) -> Conflicts<'a> {
+        Conflicts(paths.into_iter().collect())
+    }
+
+    fn hold(&self, path: &[u8]) -> bool {
+        self.0.contains(path)
+    }
+}
+
 /// What a move will do to files as far as it can be told without the index lock, for a look ahead that decides nothing:
 /// `changes` inside the patterns, and the files that come because they are inside again. (A [`Border`] says it for the move.)
-pub(super) fn changes_ahead(repo: &git2::Repository, changes: Vec<Change>, operation: &str) -> Result<Vec<Change>> {
+pub(super) fn changes_ahead(
+    repo: &git2::Repository,
+    changes: Vec<Change>,
+    conflicts: &Conflicts<'_>,
+    operation: &str,
+) -> Result<Vec<Change>> {
     let rules = Rules::read(repo, operation)?;
     let (false, false, Some(workdir)) = (rules.is_off(), matches!(rules, Rules::NoFile), repo.workdir()) else {
         return Ok(changes);
@@ -79,7 +105,44 @@ pub(super) fn changes_ahead(repo: &git2::Repository, changes: Vec<Change>, opera
         .map(|(path, target)| Change { path, old: None, new: Some(target) })
         .collect();
     drop(changed);
-    Ok(changes.into_iter().filter(|change| rules.contains(change.path.as_bytes())).chain(arriving).collect())
+    let comes = |change: &Change| {
+        let path = change.path.as_bytes();
+        rules.contains(path) || conflicts.hold(path)
+    };
+    Ok(changes.into_iter().filter(comes).chain(arriving).collect())
+}
+
+/// The changes of a move, to be found by the entries of the index, which are many more. The next entry nearly always lies
+/// between the same two changes as the last one, and is then found not to be changed by comparing it with these. In an index
+/// that is sorted in another way (`core.ignoreCase`) it is searched for.
+struct Open<'a> {
+    /// By their paths, each with whether an entry had it.
+    changes: Vec<(&'a Change, bool)>,
+    /// How many of them come before the last path that was asked for.
+    before: usize,
+}
+
+impl<'a> Open<'a> {
+    fn new(changes: &'a [Change]) -> Open<'a> {
+        let mut changes: Vec<(&Change, bool)> = changes.iter().map(|change| (change, false)).collect();
+        changes.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+        Open { changes, before: 0 }
+    }
+
+    fn take(&mut self, path: &str) -> Option<&'a Change> {
+        let is_here = (self.before == 0 || self.changes[self.before - 1].0.path.as_str() < path)
+            && self.changes.get(self.before).is_none_or(|(change, _)| path <= change.path.as_str());
+        if !is_here {
+            self.before = self.changes.partition_point(|(change, _)| change.path.as_str() < path);
+        }
+        let (change, is_taken) = self.changes.get_mut(self.before)?;
+        (change.path == path && !std::mem::replace(is_taken, true)).then_some(*change)
+    }
+
+    /// Those that no entry had.
+    fn left(&self) -> impl Iterator<Item = &'a Change> {
+        self.changes.iter().filter(|(_, is_taken)| !is_taken).map(|(change, _)| *change)
+    }
 }
 
 /// The object and the mode of an entry.
@@ -102,11 +165,18 @@ pub(crate) struct Border {
     there_already: Vec<String>,
     /// The same where the target changes the file, which refuses the move.
     refused: Vec<String>,
+    /// In conflict and outside, and the file is there without the bit.
+    there_in_conflict: Vec<String>,
 }
 
 impl Border {
     /// None when `core.sparseCheckout` is off. `changes`: from the commit that is left to the target.
-    pub(crate) fn plan(txn: &IndexTxn, changes: &[Change], operation: &str) -> Result<Option<Border>> {
+    pub(crate) fn plan(
+        txn: &IndexTxn,
+        changes: &[Change],
+        conflicts: &Conflicts<'_>,
+        operation: &str,
+    ) -> Result<Option<Border>> {
         let rules = Rules::read(&txn.repo, operation)?;
         if rules.is_off() {
             return Ok(None);
@@ -121,13 +191,15 @@ impl Border {
             settled: Vec::new(),
             there_already: Vec::new(),
             refused: Vec::new(),
+            there_in_conflict: Vec::new(),
         };
         // without a pattern file Git leaves every bit as it is and writes what the target changes
         if matches!(rules, Rules::NoFile) {
             border.changes = changes.to_vec();
             return Ok(Some(border));
         }
-        let mut open: HashMap<&str, &Change> = changes.iter().map(|change| (change.path.as_str(), change)).collect();
+        let mut open = Open::new(changes);
+        let mut in_order = InOrder::new(&rules);
         // the bits that the index file has, read when a submodule outside asks for them
         let mut before: Option<Index> = None;
         for entry in txn
@@ -138,7 +210,10 @@ impl Border {
             .filter(|entry| (entry.flags() >> 12) & 3 == 0)
         {
             let has_bit = entry.flags_extended() & SKIP_WORKTREE != 0;
-            let inside = rules.contains(entry.path());
+            // (the person has to see a file in conflict, so it comes to the disk wherever it is)
+            let in_conflict = conflicts.hold(entry.path());
+            let outside = !in_order.contains(entry.path());
+            let inside = in_conflict || !outside;
             let Ok(path) = std::str::from_utf8(entry.path()) else {
                 if inside == has_bit {
                     return Err(unsupported_error(
@@ -151,7 +226,10 @@ impl Border {
                 }
                 continue;
             };
-            let change = open.remove(path);
+            if in_conflict && outside && !has_bit && is_there(workdir, path) {
+                border.there_in_conflict.push(path.to_string());
+            }
+            let change = open.take(path);
             let now = (entry.id(), entry.mode());
             let target = change.map_or(Some(now), |change| change.new);
             match (inside, has_bit) {
@@ -198,8 +276,9 @@ impl Border {
             }
         }
         // what the target brings and the index does not have
-        for change in changes.iter().filter(|change| open.contains_key(change.path.as_str())) {
-            if change.new.is_some() && !rules.contains(change.path.as_bytes()) {
+        for change in open.left() {
+            let path = change.path.as_bytes();
+            if change.new.is_some() && !rules.contains(path) && !conflicts.hold(path) {
                 border.settled.push((change.path.clone(), change.new, true));
             } else {
                 border.changes.push(change.clone());
@@ -207,6 +286,36 @@ impl Border {
         }
         border.changes.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(Some(border))
+    }
+
+    /// For a move that leaves conflicts behind: Git takes the file of such a path away and the person has a conflict with
+    /// nothing to look at, so it is refused before anything changes. A file that is changed stays, with Git too, and
+    /// the proof refuses the move if it would write there.
+    pub(super) fn refuse_conflicts_without_a_file(&self, txn: &IndexTxn, operation: &str) -> Result<()> {
+        if self.there_in_conflict.is_empty() {
+            return Ok(());
+        }
+        let mut options = git2::DiffOptions::new();
+        options.disable_pathspec_match(true);
+        for path in &self.there_in_conflict {
+            options.pathspec(path).map_err(|error| super::fatal(&error))?;
+        }
+        let changed = txn
+            .repo
+            .diff_index_to_workdir(Some(&txn.index), Some(&mut options))
+            .map_err(|error| super::fatal(&error))?;
+        let changed: HashSet<&[u8]> = changed.deltas().filter_map(|delta| delta.old_file().path_bytes()).collect();
+        let Some(path) = self.there_in_conflict.iter().find(|path| !changed.contains(path.as_bytes())) else {
+            return Ok(());
+        };
+        Err(unsupported_error(
+            operation,
+            format!(
+                "'{path}' is outside the sparse checkout, its file is there all the same, and it would be in conflict: Git \
+                 would take the file away and leave the conflict without one. Nothing was changed. Make its folder part of \
+                 the sparse checkout, or remove the file, and try again"
+            ),
+        ))
     }
 
     /// The entries that the move changes without a look at the disk, with what each becomes.
@@ -352,5 +461,33 @@ pub(super) fn entry_without_stat(path: &str, (id, mode): Target, left_out: bool)
         flags,
         flags_extended,
         path: path.as_bytes().to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Change, Open};
+
+    /// The index may be sorted without regard to case, and then the entries do not come in the order of the changes.
+    #[test]
+    fn a_change_is_found_once_in_any_order_of_the_entries() {
+        let change = |path: &str| Change { path: path.to_string(), old: None, new: None };
+        let changes = ["b/x", "a", "B/y", "new", "b/x.c", "zz"].map(change);
+        let mut entries = vec!["B/y", "a", "a/b", "b", "b/w", "b/x", "b/x.c", "c", "y", "zz", "zzz"];
+        for order in ["bytes", "backwards", "without case"] {
+            match order {
+                "backwards" => entries.reverse(),
+                "without case" => entries.sort_by_key(|path| path.to_ascii_lowercase()),
+                _ => {}
+            }
+            let mut open = Open::new(&changes);
+            for path in &entries {
+                let known = changes.iter().any(|change| change.path == *path);
+                assert_eq!(open.take(path).map(|change| change.path.as_str()), known.then_some(*path), "{order}");
+            }
+            assert!(open.take("a").is_none(), "{order}: taken twice");
+            assert_eq!(open.left().map(|change| change.path.as_str()).collect::<Vec<_>>(), ["new"], "{order}");
+        }
+        assert!(Open::new(&[]).take("a").is_none());
     }
 }

@@ -1210,6 +1210,62 @@ fn a_clone_of_a_detached_head_brings_its_commit() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The repository has only the newest commit, and the branch that is pushed merges one that began at an older one. Git's
+/// `receive-pack` finds that out for a push over HTTP or SSH; for a folder the engine does (`native_push_into_folder`).
+#[test]
+fn a_push_into_a_shallow_repository_that_would_break_it_is_rejected() {
+    gated!();
+    let scratch = Scratch::new("push_shallow");
+    let servers = &init().servers;
+    let (bare, seed) = seeded(&servers.http, &scratch, "whole");
+    let shallow = servers.http.bare("cut");
+    std::fs::remove_dir_all(&shallow).unwrap();
+    let from = format!("file://{}{}", if cfg!(windows) { "/" } else { "" }, bare.display()).replace('\\', "/");
+    run_git(&scratch.dir, &["clone", "--quiet", "--bare", "--depth=1", &from, shallow.to_str().unwrap()]);
+    run_git(&shallow, &["config", "http.receivepack", "true"]);
+    let tip = rev(&shallow, "main");
+    run_git(&seed, &["checkout", "--quiet", "-b", "side", "main~1"]);
+    commit(&seed, "side.txt", "side\n", "side");
+    run_git(&seed, &["checkout", "--quiet", "main"]);
+    run_git(&seed, &["merge", "--quiet", "--no-ff", "-m", "merge", "side"]);
+    let Some(ways) = three_ways("cut") else { return };
+    for (way, address, profile) in &ways {
+        run_git(&seed, &["remote", "add", way, address]);
+        let git = engine();
+        let profiles = profile.iter().map(|profile| (way.to_string(), profile.clone())).collect();
+        let error = git.push(&git.open(&seed).unwrap(), "main", Some(way), Some(&profiles)).unwrap_err();
+        println!("EVIDENCE|{way}: {error:#}");
+        assert!(format!("{error:#}").contains("missing necessary objects"), "{way}: {error:#}");
+        let at = if *way == "ssh" { servers.ssh_ed25519.root.join("cut.git") } else { shallow.clone() };
+        assert_eq!(rev(&at, "main"), tip, "{way}");
+        run_git(&at, &["fsck", "--strict"]);
+    }
+    // A known difference: Git can clone from there over the network, the engine refuses it by name.
+    let to = scratch.path("clone");
+    let error = engine().clone_repository(&ways[1].1, &to, &Cancel::new(), None).map(|_| ()).unwrap_err();
+    assert!(format!("{error:#}").contains("the remote repository is shallow"), "{error:#}");
+    assert!(!to.exists());
+    // One commit on what it has goes, and so does a new branch.
+    run_git(&seed, &["reset", "--quiet", "--hard", &tip]);
+    for (way, address, profile) in &ways {
+        let git = engine();
+        let at = if *way == "ssh" { servers.ssh_ed25519.root.join("cut.git") } else { shallow.clone() };
+        let profiles = profile.iter().map(|profile| (way.to_string(), profile.clone())).collect();
+        commit(&seed, "more.txt", address, way);
+        let branch = format!("zz-{way}");
+        run_git(&seed, &["branch", &branch]);
+        let opened = git.open(&seed).unwrap();
+        for name in ["main", &branch] {
+            git.push(&opened, name, Some(way), Some(&profiles)).unwrap_or_else(|error| panic!("{way}: {error:#}"));
+            assert_eq!(rev(&at, name), rev(&seed, "main"), "{way}");
+            assert_eq!(rev(&seed, &format!("refs/remotes/{way}/{name}")), rev(&seed, "main"), "{way}");
+        }
+        // (the push has made this remote the upstream, and the next one would follow it)
+        run_git(&seed, &["branch", "--unset-upstream", "main"]);
+        run_git(&at, &["fsck", "--strict"]);
+    }
+}
+
 /// A HEAD whose commit is missing, damaged or without its files, and a file HEAD that is no HEAD: Git's clone is refused and
 /// leaves nothing, though the server's branch is whole. So is ours.
 #[test]

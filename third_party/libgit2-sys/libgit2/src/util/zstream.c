@@ -9,10 +9,15 @@
 
 #include <zlib.h>
 
+#include "interrupt.h"
 #include "str.h"
 
 #define ZSTREAM_BUFFER_SIZE (1024 * 1024)
 #define ZSTREAM_BUFFER_MIN_EXTRA 8
+
+/* Simple Git Desktop: the output between two looks at a cancel; what is compressed can be much more */
+#define INFLATE_AT_ONCE GIT_INTERRUPT_EVERY
+#define DEFLATE_AT_ONCE (16 * 1024)
 
 GIT_INLINE(int) zstream_seterr(git_zstream *zs)
 {
@@ -96,6 +101,13 @@ int git_zstream_get_output_chunk(
 	void *out, size_t *out_len, git_zstream *zstream)
 {
 	size_t in_queued, in_used, out_queued;
+	size_t room = *out_len;
+	int error;
+
+	/* Simple Git Desktop: in pieces when it can be stopped (README.md, patch 89) */
+	if (git_interrupt__asks())
+		room = min(room, zstream->type == GIT_ZSTREAM_INFLATE ?
+			(size_t)INFLATE_AT_ONCE : (size_t)DEFLATE_AT_ONCE);
 
 	/* set up input data */
 	zstream->z.next_in = (Bytef *)zstream->in;
@@ -112,9 +124,9 @@ int git_zstream_get_output_chunk(
 
 	/* set up output data */
 	zstream->z.next_out = out;
-	zstream->z.avail_out = (uInt)*out_len;
+	zstream->z.avail_out = (uInt)room;
 
-	if ((size_t)zstream->z.avail_out != *out_len)
+	if ((size_t)zstream->z.avail_out != room)
 		zstream->z.avail_out = UINT_MAX;
 	out_queued = (size_t)zstream->z.avail_out;
 
@@ -133,6 +145,9 @@ int git_zstream_get_output_chunk(
 
 	*out_len = (out_queued - zstream->z.avail_out);
 
+	if ((error = git_interrupt__check(max(in_used, *out_len))) < 0)
+		return error;
+
 	return 0;
 }
 
@@ -147,9 +162,10 @@ int git_zstream_get_output(void *out, size_t *out_len, git_zstream *zstream)
 
 	while (out_remain > 0 && zstream->zerr != Z_STREAM_END) {
 		size_t out_written = out_remain;
+		int error;
 
-		if (git_zstream_get_output_chunk(out, &out_written, zstream) < 0)
-			return -1;
+		if ((error = git_zstream_get_output_chunk(out, &out_written, zstream)) < 0)
+			return error;
 
 		/*
 		 * with output space still available, a Z_BUF_ERROR that wrote

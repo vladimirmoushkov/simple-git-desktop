@@ -9,12 +9,18 @@
 mod common;
 #[path = "common/formats.rs"]
 mod formats;
+#[path = "common/writes.rs"]
+mod writes;
 
 use common::run;
-use formats::{Fixture, Kind};
+use formats::Kind;
 use sgd_core::*;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use writes::{
+    Call, Row, Scene, absolute_remote, change, clean, dated, done, gits, merging, moved_submodule, recorded, request,
+    row, slashed, writes,
+};
 
 /// Makes a new repository, which is always SHA-1; a clone of a SHA-256 one is refused (`native_other_formats`).
 const NEW_REPOSITORY: &[&str] =
@@ -79,406 +85,6 @@ const NO_REPOSITORY: &[&str] = &[
 /// Starts a Git program, which the built-in engine has none of.
 const ONLY_WITH_GIT: &[&str] = &["run_git", "stop_file_monitor"];
 
-/// One repository with what the calls need, and its checkouts as `Git::open` would give them.
-struct Scene {
-    fixture: Fixture,
-    repo: RepositoryLocation,
-    side: RepositoryLocation,
-    stopped: RepositoryLocation,
-}
-
-/// Git's answer from the objects as they are recorded, whatever is read in their place.
-fn recorded(checkout: &Path, args: &[&str]) -> String {
-    let variables = [("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_GRAFT_FILE", "no-grafts")];
-    common::run_with(&variables, checkout, args)
-}
-
-fn slashed(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
-}
-
-fn location(checkout: &Path) -> RepositoryLocation {
-    common::native([]).open(checkout).unwrap()
-}
-
-impl Scene {
-    fn new(kind: Kind, name: &str) -> Scene {
-        // before the first repository is made: submodules are cloned from folders
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            common::prepare();
-            let config = PathBuf::from(std::env::var_os("HOME").expect("the test home")).join(".gitconfig");
-            let mut text = std::fs::read_to_string(&config).unwrap();
-            text.push_str("[protocol \"file\"]\n\tallow = always\n");
-            std::fs::write(&config, text).unwrap();
-        });
-        let fixture = formats::make(kind, name);
-        // the remote, as far as `origin/main` knows it
-        let origin = fixture.sandbox.path(&["origin.git"]);
-        formats::init(kind, &origin, &["--bare"]);
-        run(&fixture.repo, &["push", "--quiet", &slashed(&origin), "origin/main:refs/heads/main"]);
-        // a branch that can be deleted
-        run(&fixture.repo, &["branch", "gone", "main"]);
-        let (repo, side, stopped) = (location(&fixture.repo), location(&fixture.side), location(&fixture.stopped));
-        Scene { fixture, repo, side, stopped }
-    }
-
-    fn id(&self, revision: &str) -> String {
-        recorded(&self.fixture.repo, &["rev-parse", "--verify", revision]).trim().to_string()
-    }
-
-    fn worktree(&self, path: &Path) -> Worktree {
-        Worktree {
-            path: path.to_path_buf(),
-            head: Some(run(path, &["rev-parse", "HEAD"]).trim().to_string()),
-            branch: Some("side".to_string()),
-            is_main: false,
-            is_bare: false,
-            is_detached: false,
-            is_locked: false,
-            lock_reason: None,
-            is_prunable: false,
-            prune_reason: None,
-            removal_pending: false,
-        }
-    }
-
-    fn stash(&self, index: usize) -> StashEntry {
-        let name = format!("stash@{{{index}}}");
-        let parents = recorded(&self.fixture.repo, &["rev-parse", &format!("{name}^@")]);
-        StashEntry {
-            index,
-            id: self.id(&name),
-            subject: "On main: the second stash".to_string(),
-            message: "the second stash".to_string(),
-            branch: Some("main".to_string()),
-            is_work_in_progress: false,
-            created: 1_600_100_000,
-            parents: parents.lines().map(String::from).collect(),
-        }
-    }
-
-    /// The submodule `library` in `repo`, one commit behind its remote; `repo` has nothing else changed.
-    fn with_submodule(&self) {
-        let commit = |folder: &Path, step: u64, message: &str| {
-            formats::git_at(step, folder, &["add", "--all"]);
-            formats::git_at(step, folder, &["commit", "--quiet", "-m", message]);
-        };
-        let library = self.fixture.sandbox.path(&["library"]);
-        formats::init(self.fixture.kind, &library, &[]);
-        self.fixture.sandbox.write(&library, "library.txt", "one\n");
-        commit(&library, 10, "one");
-        let repo = &self.fixture.repo;
-        run(repo, &["reset", "--quiet", "--hard"]);
-        std::fs::remove_file(repo.join("new file ü.txt")).unwrap();
-        run(repo, &["submodule", "add", "--quiet", &slashed(&library), "library"]);
-        commit(repo, 11, "a submodule");
-        self.fixture.sandbox.write(&library, "library.txt", "two\n");
-        commit(&library, 12, "two");
-    }
-
-    fn library(&self) -> Vec<String> {
-        vec!["library".to_string()]
-    }
-}
-
-fn change(path: &str, index_code: char, worktree_code: char) -> Change {
-    Change {
-        path: path.to_string(),
-        old_path: None,
-        index_code,
-        worktree_code,
-        is_untracked: false,
-        is_unmerged: false,
-        is_submodule: false,
-        changed_inside: false,
-        commit_moved: false,
-        head_object: None,
-        index_object: None,
-    }
-}
-
-fn request(place: &RepositoryLocation, kind: DiffKind, path: &str) -> DiffRequest {
-    DiffRequest {
-        directory: place.worktree_path.clone().unwrap(),
-        path: path.to_string(),
-        old_path: None,
-        kind,
-        commit: None,
-        parent: None,
-        ignore_whitespace: false,
-        full_context: false,
-    }
-}
-
-type Call = fn(&Git, &Scene) -> anyhow::Result<()>;
-
-struct Row {
-    name: &'static str,
-    /// What the call needs besides [`Scene::new`], made by Git.
-    before: fn(&Scene),
-    call: Call,
-}
-
-fn row(name: &'static str, call: Call) -> Row {
-    Row { name, before: |_| {}, call }
-}
-
-fn after(before: fn(&Scene), name: &'static str, call: Call) -> Row {
-    Row { name, before, call }
-}
-
-fn done<T>(result: anyhow::Result<T>) -> anyhow::Result<()> {
-    result.map(|_| ())
-}
-
-fn resolved(scene: &Scene) {
-    scene.fixture.sandbox.write(&scene.fixture.stopped, "shared.txt", "resolved\n");
-    run(&scene.fixture.stopped, &["add", "shared.txt"]);
-}
-
-/// A merge in `side` that stopped on a conflict.
-fn merging(scene: &Scene) {
-    let output = formats::git_output(&scene.fixture.side, 9, None, &["merge", "--quiet", "main"]);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-}
-
-/// A merge of ours in `side` that died before `MERGE_HEAD` was there. Where the engine merges nothing, the start of a note.
-fn interrupted(scene: &Scene) {
-    let (git, side) = (common::native(dated()), &scene.fixture.side);
-    sgd_core::native_write::set_failpoint(Some(Box::new(|step| (step == "merge:index-saved").then_some(true))));
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        git.merge_branch(&git.open(side).unwrap(), "side", &scene.id("side"), "main", None, &Cancel::new())
-    }));
-    sgd_core::native_write::set_failpoint(None);
-    let folder = run(side, &["rev-parse", "--absolute-git-dir"]);
-    let note = Path::new(folder.trim()).join("sgd-merging");
-    if !note.exists() {
-        std::fs::write(note, "sgd-merging 1\n").unwrap();
-    }
-}
-
-/// A switch of ours in `side` that stopped after it wrote the files.
-fn switched_halfway(scene: &Scene) {
-    let (git, side) = (common::native(dated()), &scene.side);
-    sgd_core::native_write::set_failpoint(Some(Box::new(|step| (step == "worktree:index").then_some(false))));
-    let _ = git.switch(side, "feature/größe", None, &Cancel::new());
-    sgd_core::native_write::set_failpoint(None);
-}
-
-fn locked_side(scene: &Scene) {
-    run(&scene.fixture.repo, &["worktree", "lock", &slashed(&scene.fixture.side)]);
-}
-
-fn moved_submodule(scene: &Scene) {
-    scene.with_submodule();
-    run(&scene.fixture.repo.join("library"), &["pull", "--quiet"]);
-}
-
-fn left_submodule(scene: &Scene) {
-    scene.with_submodule();
-    run(&scene.fixture.repo, &["submodule", "deinit", "--quiet", "--force", "library"]);
-}
-
-fn other_address(scene: &Scene) {
-    scene.with_submodule();
-    let file = scene.fixture.repo.join(".gitmodules");
-    let text = std::fs::read_to_string(&file).unwrap();
-    std::fs::write(&file, text.replace("/library\n", "/./library\n")).unwrap();
-}
-
-fn rewrite(scene: &Scene) -> RemoteRewrite {
-    RemoteRewrite {
-        branch: "main".to_string(),
-        local_commit: scene.id("main"),
-        remote: "origin".to_string(),
-        remote_ref: "refs/heads/main".to_string(),
-        expected_remote_commit: scene.id("refs/remotes/origin/main"),
-        push_url: slashed(&scene.fixture.sandbox.path(&["origin.git"])),
-    }
-}
-
-/// The real address of the remote in the configuration (the fixture has a relative one).
-fn absolute_remote(scene: &Scene) {
-    let address = slashed(&scene.fixture.sandbox.path(&["origin.git"]));
-    run(&scene.fixture.repo, &["remote", "set-url", "origin", &address]);
-}
-
-/// The remote's branch is one commit away: a rewrite is for a small difference.
-fn one_behind(scene: &Scene) {
-    absolute_remote(scene);
-    run(&scene.fixture.repo, &["push", "--quiet", "origin", "+main~1:refs/heads/main"]);
-}
-
-fn clean(scene: &Scene) {
-    absolute_remote(scene);
-    run(&scene.fixture.repo, &["reset", "--quiet", "--hard"]);
-    std::fs::remove_file(scene.fixture.repo.join("new file ü.txt")).unwrap();
-}
-
-fn writes() -> Vec<Row> {
-    vec![
-        row("stage", |git, on| git.stage(&on.repo, &[change("src/code.txt", '.', 'M')])),
-        row("stage_cancellable", |git, on| {
-            git.stage_cancellable(&on.repo, &[change("src/code.txt", '.', 'M')], &Cancel::new())
-        }),
-        row("unstage", |git, on| git.unstage(&on.repo, &[change("notes.txt", 'M', '.')])),
-        row("unstage_cancellable", |git, on| {
-            git.unstage_cancellable(&on.repo, &[change("notes.txt", 'M', '.')], &Cancel::new())
-        }),
-        row("apply_lines", |git, on| {
-            let pick =
-                LinePick { removed: Vec::new(), added: vec![PickedLine { number: 21, text: "not staged".into() }] };
-            git.apply_lines(&on.repo, &request(&on.repo, DiffKind::Worktree, "src/code.txt"), &pick)
-        }),
-        row("take_conflict_side", |git, on| {
-            git.take_conflict_side(&on.stopped, "shared.txt", ConflictSide::Ours, &Cancel::new())
-        }),
-        row("take_conflict_side_noticing", |git, on| {
-            done(git.take_conflict_side_noticing(&on.stopped, "shared.txt", ConflictSide::Ours, &Cancel::new()))
-        }),
-        row("commit", |git, on| git.commit(&on.repo, "a commit", None, None, &Cancel::new())),
-        row("commit_as_seen", |git, on| {
-            git.commit_as_seen(&on.repo, "a commit", None, &gits().status(&on.repo)?, None, &Cancel::new())
-        }),
-        row("switch", |git, on| git.switch(&on.side, "feature/größe", None, &Cancel::new())),
-        row("switch_noticing", |git, on| done(git.switch_noticing(&on.side, "feature/größe", None, &Cancel::new()))),
-        row("bring_large_files_for_switch", |git, on| {
-            done(git.bring_large_files_for_switch(&on.side, "feature/größe", None, &Cancel::new()))
-        }),
-        row("create_branch", |git, on| git.create_branch(&on.repo, "new")),
-        row("delete_branch", |git, on| git.delete_branch(&on.repo, "gone")),
-        row("merge_branch", |git, on| {
-            git.merge_branch(&on.side, "side", &on.id("side"), "feature/größe", None, &Cancel::new())
-        }),
-        row("merge_branch_noticing", |git, on| {
-            done(git.merge_branch_noticing(&on.side, "side", &on.id("side"), "feature/größe", None, &Cancel::new()))
-        }),
-        row("undo_commit", |git, on| done(git.undo_commit(&on.side, "side", &on.id("side")))),
-        row("undo_commit_with_placement", |git, on| {
-            done(git.undo_commit_with_placement(&on.side, "side", &on.id("side")))
-        }),
-        row("undo_commit_agreed", |git, on| done(git.undo_commit_agreed(&on.side, "side", &on.id("side"), None))),
-        row("squash_commits", |git, on| {
-            let commits = [on.id("side"), on.id("side~1")];
-            git.squash_commits(&on.side, "side", &on.id("side"), &commits, "one commit", None)
-        }),
-        row("squash_commits_with", |git, on| {
-            let commits = [on.id("side"), on.id("side~1")];
-            git.squash_commits_with(
-                &on.side,
-                "side",
-                &on.id("side"),
-                &commits,
-                "one commit",
-                None,
-                None,
-                &Cancel::new(),
-            )
-        }),
-        row("cherry_pick", |git, on| {
-            let commits = [on.id("feature/größe")];
-            done(git.cherry_pick(&on.side, &commits, &CherryPickOptions::default(), None, &Cancel::new()))
-        }),
-        after(resolved, "continue_cherry_pick", |git, on| {
-            done(git.continue_cherry_pick(&on.stopped, None, &Cancel::new()))
-        }),
-        after(resolved, "continue_cherry_pick_as_seen", |git, on| {
-            let seen = gits().read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
-            done(git.continue_cherry_pick_as_seen(&on.stopped, &seen, None, &Cancel::new()))
-        }),
-        row("skip_cherry_pick", |git, on| done(git.skip_cherry_pick(&on.stopped, None, &Cancel::new()))),
-        row("skip_cherry_pick_as_seen", |git, on| {
-            let seen = gits().read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
-            done(git.skip_cherry_pick_as_seen(&on.stopped, &seen, None, &Cancel::new()))
-        }),
-        row("abort_cherry_pick_as_seen", |git, on| {
-            let seen = gits().read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
-            done(git.abort_cherry_pick_as_seen(&on.stopped, &seen, None, &Cancel::new()))
-        }),
-        row("abort_cherry_pick", |git, on| git.abort_cherry_pick(&on.stopped, None, &Cancel::new())),
-        row("abort_cherry_pick_noticing", |git, on| {
-            done(git.abort_cherry_pick_noticing(&on.stopped, None, &Cancel::new()))
-        }),
-        after(merging, "abort_merge", |git, on| done(git.abort_merge(&on.side, &[], None, &Cancel::new()))),
-        after(merging, "abort_merge_as_seen", |git, on| {
-            let seen = git.merge_to_abort(&on.side)?;
-            done(git.abort_merge_as_seen(&on.side, &seen, None, &Cancel::new()))
-        }),
-        after(interrupted, "finish_interrupted_merge", |git, on| {
-            let seen = git.interrupted_merge(&on.side)?.expect("no note");
-            git.finish_interrupted_merge(&on.side, &seen)
-        }),
-        after(interrupted, "forget_interrupted_merge", |git, on| {
-            let seen = git.interrupted_merge(&on.side)?.expect("no note");
-            git.forget_interrupted_merge(&on.side, &seen)
-        }),
-        after(switched_halfway, "leave_stopped_switch", |git, on| {
-            done(git.leave_stopped_switch(&on.side, &Cancel::new()))
-        }),
-        row("stash", |git, on| done(git.stash(&on.repo, Some("a stash"), true, &Cancel::new()))),
-        row("apply_stash", |git, on| done(git.apply_stash(&on.side, &on.stash(0), false, &Cancel::new()))),
-        row("apply_stash_with_progress", |git, on| {
-            done(git.apply_stash_with_progress(&on.side, &on.stash(0), false, None, &Cancel::new()))
-        }),
-        row("drop_stash", |git, on| git.drop_stash(&on.repo, &on.stash(1), &Cancel::new())),
-        row("add_worktree", |git, on| {
-            let path = on.fixture.sandbox.path(&["added"]);
-            git.add_worktree(&on.repo, &path, "added", Some("main"), None, &Cancel::new())
-        }),
-        row("move_worktree", |git, on| {
-            git.move_worktree(&on.repo, &on.worktree(&on.fixture.side), &on.fixture.sandbox.path(&["moved"]))
-        }),
-        row("lock_worktree", |git, on| git.lock_worktree(&on.repo, &on.worktree(&on.fixture.side), Some("away"))),
-        after(locked_side, "unlock_worktree", |git, on| git.unlock_worktree(&on.repo, &on.worktree(&on.fixture.side))),
-        row("remove_worktree", |git, on| git.remove_worktree(&on.repo, &on.worktree(&on.fixture.side))),
-        row("remove_worktree_with", |git, on| git.remove_worktree_with(&on.repo, &on.worktree(&on.fixture.side), 1)),
-        after(absolute_remote, "fetch", |git, on| git.fetch(&on.repo, &Cancel::new(), None)),
-        after(absolute_remote, "fetch_with_progress", |git, on| {
-            git.fetch_with_progress(&on.repo, None, &Cancel::new(), None)
-        }),
-        after(absolute_remote, "fetch_noticing", |git, on| {
-            done(git.fetch_noticing(&on.repo, None, &Cancel::new(), None))
-        }),
-        after(clean, "pull", |git, on| git.pull(&on.repo, None)),
-        after(clean, "pull_with_progress", |git, on| git.pull_with_progress(&on.repo, None, &Cancel::new(), None)),
-        after(clean, "pull_noticing", |git, on| done(git.pull_noticing(&on.repo, None, &Cancel::new(), None))),
-        after(absolute_remote, "push", |git, on| git.push(&on.repo, "main", None, None)),
-        after(absolute_remote, "push_with_progress", |git, on| {
-            git.push_with_progress(&on.repo, "main", None, None, &Cancel::new(), None)
-        }),
-        after(one_behind, "rewrite_remote", |git, on| {
-            git.rewrite_remote(&on.repo, &rewrite(on), None, &Cancel::new(), None)
-        }),
-        row("save_remote", |git, on| {
-            let remote = Remote {
-                name: "second".to_string(),
-                url: "https://example.com/second.git".to_string(),
-                account: String::new(),
-            };
-            git.save_remote(&on.repo, &remote, true)
-        }),
-        after(left_submodule, "initialize_submodules", |git, on| {
-            done(git.initialize_submodules(&on.repo, &on.library(), None, &Cancel::new()))
-        }),
-        after(moved_submodule, "check_out_recorded_submodules", |git, on| {
-            done(git.check_out_recorded_submodules(&on.repo, &on.library(), None, &Cancel::new()))
-        }),
-        after(Scene::with_submodule, "check_out_latest_submodule", |git, on| {
-            done(git.check_out_latest_submodule(&on.repo, "library", None, &Cancel::new()))
-        }),
-        after(other_address, "sync_submodule_url", |git, on| git.sync_submodule_url(&on.repo, "library")),
-        after(Scene::with_submodule, "add_submodule", |git, on| {
-            let address = slashed(&on.fixture.sandbox.path(&["library"]));
-            done(git.add_submodule(&on.repo, &address, "second", None, None, &Cancel::new()))
-        }),
-        after(Scene::with_submodule, "remove_submodule", |git, on| done(git.remove_submodule(&on.repo, "library", 0))),
-        row("apply_speed_up", |git, on| done(git.apply_speed_up(&on.repo, &Cancel::new()))),
-        row("remove_speed_up", |git, on| git.remove_speed_up(&on.repo, &Cancel::new())),
-        row("turn_off_git_speed_ups", |git, on| git.turn_off_git_speed_ups(&on.repo, &Cancel::new())),
-    ]
-}
-
 /// These work with SHA-256 names; that they do as Git does is shown in `native_sha256_writes`.
 const PROVEN_WITH_SHA256: &[&str] = &[
     "fetch",
@@ -494,6 +100,8 @@ const PROVEN_WITH_SHA256: &[&str] = &[
     "squash_commits_with",
     "stage",
     "stage_cancellable",
+    "stage_agreed",
+    "stage_with_progress",
     "unstage",
     "unstage_cancellable",
     "apply_lines",
@@ -505,9 +113,11 @@ const PROVEN_WITH_SHA256: &[&str] = &[
     "switch",
     "switch_noticing",
     "bring_large_files_for_switch",
+    "check_switch_before_stash",
     "create_branch",
     "delete_branch",
     "stash",
+    "stash_with_progress",
     "apply_stash",
     "apply_stash_with_progress",
     "drop_stash",
@@ -531,7 +141,7 @@ const PROVEN_WITH_SHA256: &[&str] = &[
 ];
 
 /// Of these, the ones that find nothing to do in the scene, which has no large files. (`native_lfs_download` has them.)
-const NOTHING_TO_WRITE_HERE: &[&str] = &["bring_large_files_for_switch"];
+const NOTHING_TO_WRITE_HERE: &[&str] = &["bring_large_files_for_switch", "check_switch_before_stash"];
 
 /// The built-in engine does not have these for any repository, so they cannot succeed with SHA-1.
 const NOT_IN_THE_ENGINE: &[&str] = &["apply_speed_up", "remove_speed_up"];
@@ -555,6 +165,10 @@ fn reads() -> Vec<Row> {
         row("staged_lost_with_pick", |git, on| {
             let seen = gits().read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
             done(git.staged_lost_with_pick(&on.stopped, &seen))
+        }),
+        row("lost_with_pick", |git, on| {
+            let seen = gits().read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
+            done(git.lost_with_pick(&on.stopped, &seen))
         }),
         row("read_cherry_pick_for_show", |git, on| done(git.read_cherry_pick_for_show(&on.stopped))),
         row("interrupted_merge", |git, on| done(git.interrupted_merge(&on.side))),
@@ -1208,19 +822,6 @@ fn left_behind(scene: &Scene, outcome: &anyhow::Result<()>) -> Vec<String> {
     left.iter_mut().for_each(|line| *line = line.replace(&slashed(root), "<root>"));
     left.sort();
     left
-}
-
-fn dated() -> Vec<(String, String)> {
-    ["GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"].map(|name| (name.to_string(), "1600200000 +0000".to_string())).to_vec()
-}
-
-/// Git without the system file, as the engine it is compared with (`common::native`): Git for Windows has `core.autocrlf` there.
-fn gits() -> Git {
-    let mut variables = dated();
-    variables.push(("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()));
-    let git = Git::with_environment(common::git_executable(), variables);
-    git.locations().confirmed();
-    git
 }
 
 /// Runs `check` for each item, a few at a time, and returns what they said.

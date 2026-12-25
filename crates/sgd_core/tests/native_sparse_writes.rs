@@ -11,8 +11,8 @@
 //!   deleted and ask first (`deletion_that_asks`).
 //! - **Git refuses or fails:** the engine has to end with an error too, with nothing changed or with what Git leaves.
 //!
-//! The `..._can_be_met` tests run without our engine: Git stands in for it. Submodule updates, the squash and the undo work
-//! already. The others wait for the code (`refuse_sparse_checkout`) and are ignored until then; each group goes with its own step. The generated ones read
+//! The `..._can_be_met` tests run without our engine: Git stands in for it. Merges, cherry-picks, conflicts, submodule
+//! updates, the squash and the undo work already. The others wait for the code (`refuse_sparse_checkout`) and are ignored until then; each group goes with its own step. The generated ones read
 //! `SPARSE_WRITES_SEED` and `SPARSE_WRITES_ROUNDS`.
 #![cfg(unix)]
 
@@ -25,7 +25,9 @@ mod rawindex;
 mod support;
 
 use rawindex::RawIndex;
-use sgd_core::{Cancel, Change, CherryPickOptions, ConflictSide, UndoLeavesOut, undo_leaves_out};
+use sgd_core::{
+    Cancel, Change, CherryPickOptions, ConflictSide, StageDeletes, UndoLeavesOut, stage_deletes, undo_leaves_out,
+};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use support::*;
@@ -77,7 +79,9 @@ impl Act {
     fn stopped(&self, d: &Path, git: &Out) -> bool {
         matches!(self, Merge(_) | Pick(_) | SkipPick | ContinuePick | Apply)
             && git.code == 1
-            && !git_ok(d, &["ls-files", "--unmerged"]).is_empty()
+            // (a pick that changes nothing stops too, for the person to skip it)
+            && (!git_ok(d, &["ls-files", "--unmerged"]).is_empty()
+                || git_dir(d).join("CHERRY_PICK_HEAD").exists() && git.text().contains("cherry-pick is now empty"))
     }
 }
 
@@ -352,6 +356,19 @@ fn merge_cases() -> Vec<Case> {
         case("plain", sparse, both("plain")),
         case("content", sparse, both("content")),
         case("conflict outside", sparse, given_up("outside")),
+        case(
+            "the file in conflict outside is deleted, then it is given up",
+            sparse,
+            vec![
+                vec![Merge("outside"), By("delete", |d| remove(d, "out/m.txt")), AbortMerge],
+                vec![Pick("outside"), By("delete", |d| remove(d, "out/m.txt")), AbortPick],
+            ],
+        ),
+        case(
+            "deleted there, edited here and still on the disk, outside",
+            |d| (sparse(d), mine(d, &["out/m.txt"])).1,
+            both("deleted"),
+        ),
         case("conflict outside, the pick is skipped", sparse, vec![vec![Pick("outside"), SkipPick]]),
         case("conflict inside", sparse, given_up("inside")),
         case(
@@ -433,7 +450,13 @@ fn merge_cases() -> Vec<Case> {
         case(
             "a link for the folder outside, a file behind it",
             |d| (sparse(d), link_out(d, &["m.txt", "own.txt"])).1,
-            vec![vec![Merge("outside")], vec![Pick("outside")], vec![Merge("plain")], vec![Pick("plain")]],
+            vec![vec![Merge("outside")], vec![Pick("outside")], vec![Merge("plain")]],
+        ),
+        // Git picks it, and the index then says of a file behind the link that it is part of the checkout. Refused with the
+        // link named, as a switch is
+        refused_by_us(
+            "out",
+            case("the same, picked", |d| (sparse(d), link_out(d, &["m.txt", "own.txt"])).1, vec![vec![Pick("plain")]]),
         ),
         case("a link to an empty folder", |d| (sparse(d), link_out(d, &[])).1, both("plain")),
         loses(
@@ -786,6 +809,15 @@ fn resolved_cases() -> Vec<Case> {
     let done = || Resolve("out/m.txt");
     vec![
         case("resolved by hand", sparse, vec![vec![conflict(), edit(), done(), Commit]]),
+        case(
+            "a side is taken, and then it is marked as well",
+            sparse,
+            vec![
+                vec![conflict(), Take("out/m.txt", ConflictSide::Ours), Commit],
+                vec![conflict(), Take("out/m.txt", ConflictSide::Theirs), Commit],
+                vec![deleted(), Take("out/m.txt", ConflictSide::Ours), Commit],
+            ],
+        ),
         case("left with its marks", sparse, vec![vec![conflict(), done(), Commit]]),
         case("kept, deleted there", sparse, vec![vec![deleted(), done(), Commit]]),
         case(
@@ -1246,18 +1278,24 @@ fn state(d: &Path, empty: bool) -> String {
     out
 }
 
-/// A person's files and links as [`disk`] has them. Not the ignored ones: Git replaces those in a full checkout too.
+/// A person's files and links as [`disk`] has them: the untracked ones, and every one with their text. Not the ignored
+/// ones: Git replaces those in a full checkout too.
 fn personal(d: &Path) -> BTreeMap<String, String> {
     let ignored = git_ok(d, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard"]);
+    let untracked = git_ok(d, &["ls-files", "-z", "--others", "--exclude-standard"]);
     disk(d)
         .into_iter()
-        .filter(|(_, text)| *text == format!("{MINE:?}") || text.starts_with("link to"))
+        .filter(|(name, text)| {
+            *text == format!("{MINE:?}")
+                || text.starts_with("link to")
+                || *text != "empty folder" && untracked.split('\0').any(|path| path == name)
+        })
         .filter(|(name, _)| !ignored.split('\0').any(|path| path == name))
         .collect()
 }
 
 /// The first of these files that is gone and in no stash.
-fn first_lost(before: &BTreeMap<String, String>, d: &Path) -> Option<String> {
+fn losses(before: &BTreeMap<String, String>, d: &Path) -> Vec<String> {
     let now = disk(d);
     let stashed = |name: &str, text: &str| {
         ["", "^2", "^3"].iter().any(|parent| {
@@ -1267,8 +1305,9 @@ fn first_lost(before: &BTreeMap<String, String>, d: &Path) -> Option<String> {
     };
     before
         .iter()
-        .find(|(name, text)| now.get(*name) != Some(*text) && !stashed(name, text))
+        .filter(|(name, text)| now.get(*name) != Some(*text) && !stashed(name, text))
         .map(|(name, _)| name.clone())
+        .collect()
 }
 
 // ---- who does it -----------------------------------------------------------------------------------------------------------
@@ -1358,12 +1397,8 @@ fn engine(d: &Path, act: &Act, time: i64, _: Option<&str>) -> Result<Vec<String>
             return deletion_that_asks(&git, d, path, &[path]);
         }
         ResolveWith(path, other) if gone(d, path) => return deletion_that_asks(&git, d, path, &[path, other]),
-        ResolveWith(path, other) => return stage_named(&git, d, &[path, other]),
-        Stage(path) | Resolve(path) => {
-            let status = git.status(&at).map_err(|error| format!("{error:#}"))?;
-            let files: Vec<Change> = status.changes.into_iter().filter(|change| change.path == *path).collect();
-            git.stage_cancellable(&at, &files, &cancel)
-        }
+        ResolveWith(path, other) => return stage_named(&git, d, &[path, other], None).map_err(said),
+        Stage(path) | Resolve(path) => stage_named(&git, d, &[path], None).map(drop),
         Commit => {
             let request = sgd_core::native_write::CommitRequest { message: "resolved".into(), default_identity: None };
             sgd_core::native_write::commit(&git, &at, &request, &cancel).map(drop)
@@ -1398,15 +1433,34 @@ fn link_above(d: &Path, path: &str) -> Option<String> {
 }
 
 /// One call that stages these files, in this order.
-fn stage_named(git: &sgd_core::Git, d: &Path, paths: &[&str]) -> Result<Vec<String>, String> {
-    let status = git.status(&location(d)).map_err(|error| format!("{error:#}"))?;
-    let files: Vec<Change> = paths
-        .iter()
-        .flat_map(|path| status.changes.iter().filter(move |change| change.path == **path).cloned())
-        .collect();
-    assert_eq!(files.len(), paths.len(), "the status does not show each of {paths:?}");
-    let done = git.stage_cancellable(&location(d), &files, &Cancel::new());
-    done.map(|()| Vec::new()).map_err(|error| format!("{error:#}"))
+fn stage_named(
+    git: &sgd_core::Git,
+    d: &Path,
+    paths: &[&str],
+    agreed: Option<&StageDeletes>,
+) -> anyhow::Result<Vec<String>> {
+    let status = git.status(&location(d))?;
+    // (the status only names an edited file outside in its notes, until a write has saved that it is there)
+    let named = |path: &str| Change {
+        path: path.to_string(),
+        old_path: None,
+        index_code: '.',
+        worktree_code: 'M',
+        is_unmerged: false,
+        is_untracked: false,
+        is_submodule: false,
+        changed_inside: false,
+        commit_moved: false,
+        head_object: None,
+        index_object: None,
+    };
+    let shown = |path: &str| status.changes.iter().find(|change| change.path == path).cloned();
+    let files: Vec<Change> = paths.iter().map(|path| shown(path).unwrap_or_else(|| named(path))).collect();
+    git.stage_agreed(&location(d), &files, agreed, &Cancel::new()).map(|()| Vec::new())
+}
+
+fn said(error: anyhow::Error) -> String {
+    format!("{error:#}")
 }
 
 /// A conflict outside whose file is not there: the person deleted it, or Git left the conflict without a file. Index and
@@ -1415,19 +1469,31 @@ fn stage_named(git: &sgd_core::Git, d: &Path, paths: &[&str]) -> Result<Vec<Stri
 /// `git rm --cached --sparse`.
 fn deletion_that_asks(git: &sgd_core::Git, d: &Path, path: &str, call: &[&str]) -> Result<Vec<String>, String> {
     let before = state(d, true);
-    let Err(said) = stage_named(git, d, call) else { panic!("{path} is recorded as deleted without a question") };
-    if said.contains("core.sparseCheckout is on") {
-        return Err(said);
-    }
+    let ask = |agreed: Option<&StageDeletes>| {
+        let Err(error) = stage_named(git, d, call, agreed) else {
+            panic!("{path} is recorded as deleted without a question")
+        };
+        let asked = stage_deletes(&error).unwrap_or_else(|| panic!("not a question: {error:#}")).clone();
+        assert_eq!(asked.files, [path], "what the question lists");
+        (asked, said(error))
+    };
+    let (asked, said) = ask(None);
+    // a yes to something else is none
+    ask(Some(&StageDeletes { files: vec![path.to_string(), "out/other.txt".into()] }));
+    ask(Some(&StageDeletes { files: Vec::new() }));
     assert!(before == state(d, true), "the question came after a change");
     assert!(names(&said, path) && said.contains("deleted"), "the question does not say that {path} goes: {said}");
-    deletion_after_a_yes(git, d, call)
+    deletion_after_a_yes(git, d, call, &asked)
 }
 
-/// The call that says the person has agreed. It does not exist yet: whoever writes it puts it here, and until then this asks
-/// a second time, which fails the twin.
-fn deletion_after_a_yes(git: &sgd_core::Git, d: &Path, call: &[&str]) -> Result<Vec<String>, String> {
-    stage_named(git, d, call)
+/// The call that says the person has agreed to what the question listed.
+fn deletion_after_a_yes(
+    git: &sgd_core::Git,
+    d: &Path,
+    call: &[&str],
+    asked: &StageDeletes,
+) -> Result<Vec<String>, String> {
+    stage_named(git, d, call, Some(asked)).map_err(said)
 }
 
 /// What is wrong with a refusal that has to say or do more than others. `as_git`: both copies are the same afterwards.
@@ -1533,18 +1599,71 @@ enum End {
     Kept(String),
 }
 
+/// A file that was there and that Git took away although it is in conflict now: the person would have nothing to look at, so
+/// the engine refuses and names it, as for a file that is lost.
+fn left_without_a_file(before: &BTreeMap<String, String>, d: &Path) -> Vec<String> {
+    let unmerged = git_ok(d, &["diff", "--name-only", "--diff-filter=U", "-z"]);
+    unmerged.split('\0').filter(|name| before.contains_key(*name) && gone(d, name)).map(str::to_string).collect()
+}
+
+fn with_the_bit(d: &Path) -> Vec<String> {
+    let entries = RawIndex::read(&git_dir(d).join("index")).expect("a readable index").entries;
+    entries.into_iter().filter(|entry| entry.skip_worktree).map(|entry| entry.path).collect()
+}
+
+/// The one difference in what a move writes, shown by `a_file_that_comes_inside_is_written_where_git_forgets_it` in
+/// `native_sparse_switch.rs`: Git takes the bit off an entry that is inside now and does not write its file, so that it counts
+/// as deleted. Such a file is written in Git's copy too, but only when ours has it with the text of the entry and Git's
+/// entry had the bit before.
+fn write_what_git_forgot(pair: &Pair, hidden: &[String]) {
+    let deleted = git_ok(&pair.git, &["diff-files", "-z", "--name-only", "--diff-filter=D"]);
+    let ours = disk(&pair.native);
+    for name in deleted.split('\0').filter(|name| hidden.iter().any(|path| path == name)) {
+        let entry = git_try(&pair.git, &["show", &format!(":{name}")]);
+        if entry.ok() && ours.get(name) == Some(&format!("{:?}", entry.stdout)) {
+            git_ok(&pair.git, &["checkout-index", "--", name]);
+        }
+    }
+}
+
 /// Does `act` in both copies and compares.
 fn compare(pair: &Pair, mover: Mover, act: &Act, time: i64) -> Result<End, String> {
     let before = [false, true].map(|empty| state(&pair.native, empty));
-    let own = personal(&pair.git);
+    let mut own = personal(&pair.git);
+    let conflicts = git_ok(&pair.git, &["diff", "--name-only", "--diff-filter=U"]);
+    let conflicts: Vec<String> = conflicts.lines().map(str::to_string).collect();
+    if matches!(act, AbortPick | SkipPick) {
+        // giving up a pick takes an edited file in conflict away, in a full checkout too
+        edited_in_conflict(&pair.git).iter().for_each(|name| drop(own.remove(name)));
+    }
+    let there = disk(&pair.git);
+    let hidden = with_the_bit(&pair.git);
     let git = git_act(&pair.git, act, time);
-    let lost = if matches!(act, By(..)) { None } else { first_lost(&own, &pair.git) };
+    let losses = if matches!(act, By(..)) { Vec::new() } else { losses(&own, &pair.git) };
+    let without = if act.stopped(&pair.git, &git) { left_without_a_file(&there, &pair.git) } else { Vec::new() };
+    // (each of them is a reason to refuse, and a refusal names one)
+    let reasons: Vec<String> = losses.iter().chain(&without).cloned().collect();
+    let lost = reasons.first().cloned();
     let ours = mover(&pair.native, act, time, lost.as_deref());
     let after = [false, true].map(|empty| state(&pair.native, empty));
     let unchanged = before[0] == after[0];
     let changed = || format!("-- before\n{}\n-- after\n{}", before[0], after[0]);
+    // An untracked file in the place of one that comes back: Git's abort overwrites it, the engine refuses, in a full
+    // checkout too. (An edited file in conflict is told beforehand and goes: further down.)
+    if let (AbortMerge, Err(said), true) = (act, &ours, unchanged)
+        && let Some(file) = losses.iter().find(|file| !conflicts.contains(file) && names(said, file))
+    {
+        return Ok(End::Kept(file.clone()));
+    }
     if let Some(file) = lost.filter(|_| !matches!(act, AbortMerge)) {
-        let Err(said) = ours else { return Err(format!("Git loses {file}; we did not refuse")) };
+        let Err(said) = ours else {
+            let (git, ours) = (state(&pair.git, false), &after[0]);
+            return Err(format!(
+                "Git loses {file}; we did not refuse\n-- before\n{}\n-- Git's\n{git}\n-- ours\n{ours}",
+                before[0]
+            ));
+        };
+        let file = reasons.iter().find(|file| names(&said, file)).cloned().unwrap_or(file);
         // a folder that has to go may be named in the place of the file in it, and a submodule in the place of its files
         let folder = file
             .rsplit_once('/')
@@ -1557,6 +1676,9 @@ fn compare(pair: &Pair, mover: Mover, act: &Act, time: i64) -> Result<End, Strin
         } else {
             Ok(End::Kept(file))
         };
+    }
+    if ours.is_ok() || act.stopped(&pair.git, &git) {
+        write_what_git_forgot(pair, &hidden);
     }
     let want = [false, true].map(|empty| state(&pair.git, empty));
     if !git.ok() && !act.stopped(&pair.git, &git) {
@@ -1573,10 +1695,16 @@ fn compare(pair: &Pair, mover: Mover, act: &Act, time: i64) -> Result<End, Strin
             Err(_) => Err(format!("refused, but something changed\n{}", changed())),
         };
     }
-    if let (AbortMerge, Some(file), Ok(told)) = (act, first_lost(&own, &pair.git), &ours)
-        && !told.contains(&file)
+    if let (AbortMerge, Ok(told)) = (act, &ours)
+        && let Some(file) = losses.iter().find(|file| !told.contains(file))
     {
         return Err(format!("giving up the merge loses {file}, which was not said: {told:?}"));
+    }
+    // A merge that is up to date changes nothing with us. Git saves then which files outside are there again: the bits differ,
+    // and the file shows as deleted once it is gone.
+    let idle = matches!(act, Merge(_)) && git.text().contains("Already up to date");
+    if idle && unchanged && want[1].replace(" -S- ", " --- ") == after[1].replace(" -S- ", " --- ") {
+        return Ok(End::AsGit);
     }
     if want[1] != after[1] {
         return Err(format!("Git ({}): {}\n{}\n-- ours: {ours:?}\n{}", git.code, git.text(), want[1], after[1]));
@@ -1659,21 +1787,13 @@ macro_rules! twins {
 }
 
 twins![
-    (
-        merge_cases,
-        merge_base,
-        80,
-        merges_can_be_met,
-        a_merge_or_a_pick_ends_as_gits_or_loses_nothing,
-        "waits for merge and cherry-pick in a sparse checkout"
-    ),
+    (merge_cases, merge_base, 80, merges_can_be_met, a_merge_or_a_pick_ends_as_gits_or_loses_nothing,),
     (
         resolved_cases,
         merge_base,
-        17,
+        20,
         resolved_conflicts_can_be_met,
         a_conflict_outside_marked_as_resolved_ends_as_gits_with_sparse,
-        "waits for resolving a conflict outside a sparse checkout"
     ),
     (
         stash_cases,
@@ -2032,6 +2152,192 @@ fn an_undo_that_stops_halfway_loses_nothing() {
     }
 }
 
+/// A copy with the times of the files, so that Git finds them as clean as in the original.
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
+        let (path, target) = (entry.path(), to.join(entry.file_name()));
+        if entry.file_type().unwrap().is_dir() {
+            copy(&path, &target);
+        } else {
+            std::fs::copy(&path, &target).unwrap();
+            let time = entry.metadata().unwrap().modified().unwrap();
+            let _ = std::fs::File::options().write(true).open(&target).and_then(|file| file.set_modified(time));
+        }
+    }
+}
+
+/// A merge, a cherry-pick or the end of one that fails or dies at any step the engine names: no file of the person is
+/// touched, and "Stage all" at that moment records no file outside as deleted that the branch keeps. Doing it again leads to
+/// Git's end, or names what is in the way: a file that the stopped run wrote, as in a full checkout. The person then gives up
+/// what is in progress, undoes those files and does it again.
+fn stops_halfway(setup: fn(&Path), first: Option<Act>, act: Act, at_least: usize) {
+    use sgd_core::native_write::set_failpoint;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::{cell::RefCell, rc::Rc};
+    let own = |d: &Path| (read(d, "in/own.txt"), read(d, "in/deep/b.txt"));
+    let whole = Sandbox::new("sparse-merge-whole");
+    let pair = empty_pair(&whole);
+    pair.both(merge_base);
+    pair.both(setup);
+    pair.both(|d| mine(d, &["in/own.txt", "in/deep/b.txt"]));
+    if let Some(first) = &first {
+        pair.both(|d| assert_eq!(git_act(d, first, START).code, 1));
+    }
+    let begun = whole.path("begun");
+    copy(&pair.native, &begun);
+    let mut wrong: Vec<String> = Vec::new();
+    let mut tried = 0;
+    git_act(&pair.git, &act, START + 1);
+    let end = state(&pair.git, false);
+    let is_sparse = git_try(&pair.git, &["config", "core.sparseCheckout"]).ok();
+    let outside = |name: &str| is_sparse && name.starts_with("out/");
+    let steps = Rc::new(RefCell::new(Vec::<String>::new()));
+    let seen = steps.clone();
+    set_failpoint(Some(Box::new(move |name| {
+        if !seen.borrow().iter().any(|step| step == name) {
+            seen.borrow_mut().push(name.to_string());
+        }
+        None
+    })));
+    let _ = engine(&pair.native, &act, START + 1, None);
+    set_failpoint(None);
+    assert_eq!(state(&pair.native, false), end, "{act:?}");
+    // (doing it twice can leave a clean file outside where the patterns want it: that is no difference)
+    let tidy = |d: &Path| {
+        git_try(d, &["sparse-checkout", "reapply"]);
+        state(d, false)
+    };
+    let tidied = tidy(&pair.git);
+    let ends_as_git = |d: &Path| {
+        state(d, false) == end || {
+            let _sb = Sandbox::new("sparse-merge-tidied");
+            let copied = _sb.path("copy");
+            copy(d, &copied);
+            tidy(&copied) == tidied
+        }
+    };
+    let steps = steps.borrow().clone();
+    assert!(steps.iter().any(|step| step == "index:install"), "{act:?}: {steps:?}");
+    for (step, dies) in steps.iter().flat_map(|step| [(step.clone(), false), (step.clone(), true)]) {
+        let what = format!("{act:?} at {step}, dies: {dies}");
+        let sb = Sandbox::new("sparse-merge-stops");
+        let d = &sb.path("r");
+        copy(&begun, d);
+        let kept = own(d);
+        let at = step.clone();
+        set_failpoint(Some(Box::new(move |name| (name == at).then_some(dies))));
+        let _ = catch_unwind(AssertUnwindSafe(|| engine(d, &act, START + 1, None)));
+        set_failpoint(None);
+        tried += 1;
+        if dies {
+            ["HEAD.lock", "index.lock", "ORIG_HEAD.lock", "refs/heads/main.lock"]
+                .iter()
+                .for_each(|lock| drop(std::fs::remove_file(git_dir(d).join(lock))));
+        } else if !lock_files(d).is_empty() {
+            wrong.push(format!("{what}: locks stay: {:?}", lock_files(d)));
+        }
+        // (a write removes the private copy of a process that ended a minute ago or more; this one still runs)
+        for copy in lock_files(d) {
+            std::fs::remove_file(git_dir(d).join(copy)).unwrap();
+        }
+        if own(d) != kept {
+            wrong.push(format!("{what}: a person's file changed"));
+        }
+        let copied = &sb.path("staged");
+        copy(d, copied);
+        let (git, place, cancel) = (native_dated(START + 2), location(copied), Cancel::new());
+        // (it may name files outside that it does not stage)
+        let _ = git.status(&place).and_then(|status| git.stage_cancellable(&place, &status.changes, &cancel));
+        let staged = git_ok(copied, &["diff", "--cached", "--name-only", "--diff-filter=D", "HEAD"]);
+        let lost: Vec<&str> = staged.lines().filter(|name| outside(name) && *name != "out/d.txt").collect();
+        if !lost.is_empty() {
+            wrong.push(format!("{what}: Stage all records {lost:?} as deleted"));
+        }
+        if ends_as_git(d) {
+            continue;
+        }
+        let again = engine(d, &act, START + 1, None);
+        if ends_as_git(d) {
+            continue;
+        }
+        let running = |name: &str| git_dir(d).join(name).exists();
+        let give_up = [("MERGE_HEAD", AbortMerge), ("CHERRY_PICK_HEAD", AbortPick)];
+        let give_up = give_up.into_iter().find(|(name, _)| running(name)).map(|(_, act)| act);
+        const BY_THE_BRANCH: [&str; 7] =
+            ["in/a.txt", "in/m.txt", "in/new.txt", "out/c.txt", "out/d.txt", "out/m.txt", "out/new.txt"];
+        if let (Err(said), None, None) = (&again, &give_up, &first)
+                && !BY_THE_BRANCH.iter().any(|name| said.contains(name))
+                // (the index is saved and nothing says yet that a pick is in progress: Git's words name no file)
+                && !said.contains("your local changes would be overwritten by cherry-pick")
+        {
+            wrong.push(format!("{what}: nothing says what is in the way: {said}"));
+        }
+        let ended = match give_up {
+            Some(act) => Some(engine(d, &act, START + 1, None)),
+            None => {
+                git_try(d, &["reset", "-q", "--merge"]);
+                None
+            }
+        };
+        for name in BY_THE_BRANCH {
+            let restored = !outside(name) && git_try(d, &["checkout", "-q", "HEAD", "--", name]).ok();
+            if !restored && !gone(d, name) {
+                remove(d, name);
+            }
+        }
+        if ends_as_git(d) {
+            continue; // (it was committed, only a file was missing)
+        }
+        let last = engine(d, &act, START + 1, None);
+        if !ends_as_git(d) {
+            wrong.push(format!(
+                "{what}: again: {again:?}\n  given up: {ended:?}\n  then: {last:?}\n{}\n-- Git's end\n{end}",
+                state(d, false)
+            ));
+        }
+    }
+    println!("{tried} stops");
+    assert!(tried >= at_least && wrong.is_empty(), "{} of {tried} stops\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[test]
+fn a_merge_with_a_conflict_that_stops_halfway_loses_nothing() {
+    stops_halfway(sparse, None, Merge("outside"), 30);
+}
+
+#[test]
+fn a_merge_that_stops_halfway_loses_nothing() {
+    stops_halfway(sparse, None, Merge("plain"), 30);
+}
+
+#[test]
+fn a_pick_with_a_conflict_that_stops_halfway_loses_nothing() {
+    stops_halfway(sparse, None, Pick("outside"), 30);
+}
+
+#[test]
+fn a_pick_that_stops_halfway_loses_nothing() {
+    stops_halfway(sparse, None, Pick("plain"), 30);
+}
+
+/// (the same rules hold there)
+#[test]
+fn a_pick_in_a_full_checkout_that_stops_halfway_loses_nothing() {
+    stops_halfway(|_| (), None, Pick("plain"), 30);
+}
+
+#[test]
+fn the_abort_of_a_merge_that_stops_halfway_loses_nothing() {
+    stops_halfway(sparse, Some(Merge("outside")), AbortMerge, 30);
+}
+
+#[test]
+fn the_abort_or_skip_of_a_pick_that_stops_halfway_loses_nothing() {
+    stops_halfway(sparse, Some(Pick("outside")), AbortPick, 20);
+    stops_halfway(sparse, Some(Pick("outside")), SkipPick, 20);
+}
+
 // ---- generated ------------------------------------------------------------------------------------------------------------
 
 /// splitmix64, so that a round can be repeated from the two numbers printed with it.
@@ -2177,13 +2483,15 @@ fn generated(mover: Mover, group: &str, rounds: u64) {
     assert!(as_git > 0 && (group == "undo" || refused > 0) && (group != "merge" || kept > 0), "a kind did not occur");
 }
 
+/// That Git itself passes the comparison, in a few rounds. It is not for many rounds or other seeds, and a failure there says
+/// nothing about the engine: Git stands in for it without being told of a second file that is lost, and `compare` has looked
+/// at the other copy with `git diff`, which writes what it finds clean into the index and so changes what an abort does.
 #[test]
 fn generated_writes_can_be_met() {
     ["merge", "stash", "undo"].iter().for_each(|group| generated(stand_in, group, 20));
 }
 
 #[test]
-#[ignore = "waits for merge and cherry-pick in a sparse checkout"]
 fn generated_merges_end_as_gits_or_lose_nothing() {
     generated(engine, "merge", 60);
 }

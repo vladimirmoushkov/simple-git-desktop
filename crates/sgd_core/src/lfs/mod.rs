@@ -4,12 +4,14 @@
 //! The parts are opened one after the other; what is not open is refused by name. Open now: the pointers themselves
 //! ([`pointer`]), what `filter=lfs` means in a repository ([`settings`]), the guard of a push ([`outgoing`]), and what a move
 //! of the working folder needs: the local store ([`store`]), the content of a file written ([`smudge`]) and of one that goes
-//! ([`leaving`]). A switch also gets what is missing from the server first ([`bring`]).
+//! ([`leaving`]). A changed file goes into a stash ([`entering`]). A switch also gets what is missing from the server first ([`bring`]).
 
+pub(crate) mod ahead;
 pub(crate) mod batch;
 pub(crate) mod bring;
 pub(crate) mod digest;
 pub(crate) mod endpoint;
+pub(crate) mod entering;
 pub(crate) mod fetch;
 pub(crate) mod hook;
 pub(crate) mod http;
@@ -24,6 +26,7 @@ pub(crate) mod settings;
 pub(crate) mod smudge;
 pub(crate) mod space;
 pub(crate) mod store;
+pub(crate) mod waiting;
 
 #[cfg(test)]
 mod fetch_tests;

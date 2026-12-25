@@ -1852,7 +1852,6 @@ fn collect_changes(
     let mut targets: Vec<(usize, Candidate)> = Vec::new();
     // Submodule rows, described once the renames are known (a moved submodule is no longer in `.gitmodules`).
     let mut submodules: Vec<(usize, git2::Status)> = Vec::new();
-    let mut changes: Vec<Change> = Vec::with_capacity(statuses.as_ref().map_or(0, |statuses| statuses.len()));
     let refused: HashSet<String> = exceptions.unread.iter().map(|unread| unread.path.clone()).collect();
     // tracked files that are there, below a junction in the place of a tracked folder (Git reads through it, libgit2 does not)
     let through: HashSet<String> = std::mem::take(&mut walked.through_links).into_iter().collect();
@@ -1865,6 +1864,7 @@ fn collect_changes(
     if let Some(index) = index {
         answered.extend(crate::native_rows::additions_left_out(index, repo, head_tree.as_ref(), &answered, journal)?);
     }
+    let mut changes: Vec<Change> = Vec::with_capacity(answered.len() + walked.files.len() + walked.nested.len());
     for (position, row) in answered.iter().enumerate() {
         if position % 256 == 255 {
             checkpoint(rules.stop)?;
@@ -2064,10 +2064,8 @@ fn collect_changes(
     if renames && !sources.is_empty() && !targets.is_empty() {
         sources.sort_by(|a, b| a.1.path.as_bytes().cmp(b.1.path.as_bytes()));
         targets.sort_by(|a, b| a.1.path.as_bytes().cmp(b.1.path.as_bytes()));
-        let from: Vec<Candidate> =
-            sources.iter().map(|(_, c)| Candidate { path: c.path.clone(), id: c.id, mode: c.mode }).collect();
-        let to: Vec<Candidate> =
-            targets.iter().map(|(_, c)| Candidate { path: c.path.clone(), id: c.id, mode: c.mode }).collect();
+        let (source_rows, from): (Vec<usize>, Vec<Candidate>) = sources.into_iter().unzip();
+        let (target_rows, to): (Vec<usize>, Vec<Candidate>) = targets.into_iter().unzip();
         let limit = config
             .get_i64("diff.renamelimit")
             .ok()
@@ -2093,8 +2091,8 @@ fn collect_changes(
         let pairs = pair_renames(&from, &to, limit, &blobs)?;
         exceptions.notes.extend(unread.take());
         for pair in pairs {
-            let (source_row, source) = &sources[pair.source];
-            let (target_row, _) = &targets[pair.target];
+            let (source_row, source) = (&source_rows[pair.source], &from[pair.source]);
+            let target_row = &target_rows[pair.target];
             gone[*source_row] = true;
             changes[*target_row].index_code = 'R';
             changes[*target_row].old_path = Some(source.path.clone());

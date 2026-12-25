@@ -299,6 +299,12 @@ impl<'repo> Remote<'repo> {
         unsafe { raw::git_remote_set_ask_for_all(self.raw, all as libc::c_int) }
     }
 
+    /// Whether the next downloads take over where the history of a shallow remote begins, as a clone does. Without it such a
+    /// download is refused (added by Simple Git Desktop).
+    pub fn take_cuts(&mut self, take: bool) {
+        unsafe { raw::git_remote_set_take_cuts(self.raw, take as libc::c_int) }
+    }
+
     /// Download and index the packfile
     ///
     /// Connect to the remote if it hasn't been done yet, negotiate with the

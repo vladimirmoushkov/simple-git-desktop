@@ -197,7 +197,8 @@ fn answer(repo: &Repository, wanted: &[Oid], arrived: &PackOutside<'_>, tips: &[
     let all = || Ok(tips.clone());
     let none = HashSet::new();
     let before = STEPS.get();
-    let noted = lost(repo, wanted, Some(arrived), &none, &all, &Cancel::new()).unwrap();
+    let folder = repo.path().join("objects").join("pack");
+    let noted = lost(repo, wanted, Some((arrived, &folder)), &none, &all, &Cancel::new()).unwrap();
     let steps = STEPS.get() - before;
     let walked = lost(repo, wanted, None, &none, &all, &Cancel::new()).unwrap();
     assert_eq!(noted, walked);

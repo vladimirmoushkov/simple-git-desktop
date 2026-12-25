@@ -507,6 +507,15 @@ impl Index {
         }
     }
 
+    /// How the path of the entry at position `n` compares with `path`, byte by byte: [`Index::get`] copies the entry
+    /// (added by Simple Git Desktop).
+    pub fn cmp_path_at(&self, n: usize, path: &[u8]) -> Option<std::cmp::Ordering> {
+        unsafe {
+            let entry = raw::git_index_get_byindex(self.raw, n as size_t).as_ref()?;
+            Some(CStr::from_ptr(entry.path).to_bytes().cmp(path))
+        }
+    }
+
     /// Get an iterator over the entries in this index.
     pub fn iter(&self) -> IndexEntries<'_> {
         IndexEntries {

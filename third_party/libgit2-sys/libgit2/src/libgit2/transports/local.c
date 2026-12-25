@@ -9,6 +9,7 @@
 
 #include "pack-objects.h"
 #include "refs.h"
+#include "refdb.h"
 #include "posix.h"
 #include "fs_path.h"
 #include "repository.h"
@@ -19,6 +20,7 @@
 #include "hashmap_oid.h"
 #include "oidarray.h"
 #include "pool.h"
+#include "rand.h"
 #include "streams/socket.h"
 
 #include "git2/types.h"
@@ -34,6 +36,7 @@
 #include "git2/revparse.h"
 #include "git2/sys/refdb_backend.h"
 #include "git2/sys/remote.h"
+#include "git2/sys/transport.h"
 
 typedef struct {
 	git_transport parent;
@@ -484,33 +487,50 @@ static int local_shallow_roots(
 	return 0;
 }
 
+/*
+ * Simple Git Desktop: README.md, patch 87. The reference gets its value, or goes,
+ * only when it still is what the push was told of (`roid`, zeros: there was none).
+ * That is compared under the reference's lock: GIT_EMODIFIED, or GIT_ENOTFOUND
+ * when it is gone.
+ */
 static int local_push_update_remote_ref(
 	git_repository *remote_repo,
 	const char *lref,
 	const char *rref,
-	git_oid *loid,
-	git_oid *roid)
+	const git_oid *loid,
+	const git_oid *roid)
 {
+	git_reference *ref = NULL, *end = NULL;
+	git_refdb *refdb;
 	int error;
-	git_reference *remote_ref = NULL;
 
-	/* check for lhs, if it's empty it means to delete */
+	/* Create or update: a symbolic reference stays, and the one that it
+	 * leads to is written. */
 	if (lref[0] != '\0') {
-		/* Create or update a ref */
-		error = git_reference_create(NULL, remote_repo, rref, loid,
-					     !git_oid_is_zero(roid), NULL);
-	} else {
-		/* Delete a ref */
-		if ((error = git_reference_lookup(&remote_ref, remote_repo, rref)) < 0) {
-			if (error == GIT_ENOTFOUND)
-				error = 0;
-			return error;
-		}
+		error = follow(&end, remote_repo, rref);
 
-		error = git_reference_delete(remote_ref);
-		git_reference_free(remote_ref);
+		if (!error || error == GIT_ENOTFOUND || error == GIT_EINVALIDSPEC)
+			error = git_reference_create_matching(NULL, remote_repo,
+				end ? git_reference_name(end) : rref, loid, true, roid, NULL);
+
+		git_reference_free(end);
+		return error;
 	}
 
+	/* Delete */
+	if ((error = git_reference_lookup(&ref, remote_repo, rref)) < 0)
+		return error == GIT_ENOTFOUND && git_oid_is_zero(roid) ? 0 : error;
+
+	if (git_reference_type(ref) != GIT_REFERENCE_SYMBOLIC) {
+		if (!(error = git_repository_refdb__weakptr(&refdb, remote_repo)))
+			error = git_refdb_delete(refdb, rref, roid, NULL);
+	} else if (!(error = follow(&end, remote_repo, rref))) {
+		error = git_oid_equal(git_reference_target(end), roid) ?
+			git_reference_delete(ref) : GIT_EMODIFIED;
+	}
+
+	git_reference_free(end);
+	git_reference_free(ref);
 	return error;
 }
 
@@ -527,6 +547,264 @@ static int transfer_to_push_transfer(const git_indexer_progress *stats, void *pa
 					   cbs->payload);
 }
 
+/* Simple Git Desktop: README.md, patch 84 */
+static git_folder_push_cb folder_push_callback = NULL;
+
+void git_folder_push_set_callback(git_folder_push_cb callback)
+{
+	folder_push_callback = callback;
+}
+
+static int folder_push_ask(int what, git_folder_push *push)
+{
+	if (!folder_push_callback || folder_push_callback(what, push) == 0)
+		return 0;
+
+	git_error_set(GIT_ERROR_REFERENCE, "what was pushed could not be checked");
+	return GIT_EUSER;
+}
+
+/* What is pushed, while it is not yet the folder's. */
+typedef struct {
+	git_str objects;  /* the folder's own */
+	git_str incoming; /* below it; empty: not made */
+	git_pack_outside *outside;
+	const char *name; /* of the pack */
+	const char **names;
+	const char **ids;
+	char *hex;
+	int *verdicts;
+} incoming_push;
+
+#define INCOMING_PUSH_INIT { GIT_STR_INIT, GIT_STR_INIT }
+
+/* Named as Git's own, so that `git gc` takes away what a killed push leaves. */
+static int make_incoming(incoming_push *in)
+{
+	static const char letters[] =
+		"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+	git_str path = GIT_STR_INIT;
+	uint64_t random;
+	int tries, i;
+
+	for (tries = 0; tries < 100; tries++) {
+		random = git_rand_next();
+
+		git_str_clear(&path);
+		git_str_joinpath(&path, in->objects.ptr, "tmp_objdir-incoming-");
+		for (i = 0; i < 6; i++, random /= 62)
+			git_str_putc(&path, letters[random % 62]);
+
+		if (git_str_oom(&path))
+			return -1;
+
+		if (p_mkdir(path.ptr, 0700) == 0) {
+			git_str_swap(&in->incoming, &path);
+			git_str_dispose(&path);
+
+			if (git_str_joinpath(&path, in->incoming.ptr, "pack") < 0)
+				return -1;
+			if (p_mkdir(path.ptr, 0777) == 0) {
+				git_str_dispose(&path);
+				return 0;
+			}
+			break;
+		}
+
+		if (errno != EEXIST)
+			break;
+	}
+
+	git_error_set(GIT_ERROR_OS, "failed to make the folder '%s'", path.ptr);
+	git_str_dispose(&path);
+	return -1;
+}
+
+static int store_incoming(incoming_push *in, git_push *push, git_remote_callbacks *cbs)
+{
+	git_odb *odb = push->pb->odb;
+	git_str packs = GIT_STR_INIT;
+	int error;
+
+	if ((error = make_incoming(in)) < 0 ||
+	    (error = git_str_joinpath(&packs, in->incoming.ptr, "pack")) < 0 ||
+	    (error = git_pack_outside_new(&in->outside, odb)) < 0)
+		goto done;
+
+	git_odb_set_pack_outside(odb, in->outside);
+	error = git_packbuilder_write(push->pb, packs.ptr, 0, transfer_to_push_transfer, (void *) cbs);
+	git_odb_set_pack_outside(odb, NULL);
+
+	in->name = push->pb->pack_name;
+
+done:
+	git_str_dispose(&packs);
+	return error;
+}
+
+static bool same_content(const char *one, const char *other)
+{
+	char ours[4096], theirs[4096];
+	git_file a = p_open(one, O_RDONLY), b = p_open(other, O_RDONLY);
+	ssize_t read = -1;
+	bool same = a >= 0 && b >= 0;
+
+	while (same && (read = p_read(a, ours, sizeof(ours))) > 0) {
+		ssize_t got = 0, more = 0;
+
+		while (got < read && (more = p_read(b, theirs + got, read - got)) > 0)
+			got += more;
+		same = got == read && memcmp(ours, theirs, read) == 0;
+	}
+
+	same = same && read == 0 && p_read(b, theirs, 1) == 0;
+
+	if (a >= 0)
+		p_close(a);
+	if (b >= 0)
+		p_close(b);
+	return same;
+}
+
+/* The pack before its index: others see it with the index. */
+static int put_in_place(incoming_push *in, git_repository *repo)
+{
+	static const char *const ends[] = { "pack", "idx" };
+	git_str from = GIT_STR_INIT, to = GIT_STR_INIT, pack = GIT_STR_INIT;
+	int error = 0, how, setting = 0;
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(ends); i++) {
+		bool there;
+
+		git_str_clear(&from);
+		git_str_clear(&to);
+
+		if ((error = git_str_printf(&from, "%s/pack/pack-%s.%s", in->incoming.ptr, in->name, ends[i])) < 0 ||
+		    (error = git_str_printf(&to, "%s/pack/pack-%s.%s", in->objects.ptr, in->name, ends[i])) < 0)
+			goto done;
+
+		/* (the name is made of the content) */
+		there = git_fs_path_exists(to.ptr);
+		if (there && same_content(from.ptr, to.ptr))
+			continue;
+
+		if (p_rename(from.ptr, to.ptr) < 0) {
+			git_error_set(GIT_ERROR_OS, "failed to rename the pack to '%s'", to.ptr);
+			error = -1;
+			goto done;
+		}
+
+		if (i == 0 && !there && (error = git_str_puts(&pack, to.ptr)) < 0)
+			goto done;
+	}
+
+	if (git_repository__configmap_lookup(&setting, repo, GIT_CONFIGMAP_FSYNCOBJECTFILES) < 0) {
+		git_error_clear();
+		setting = 0;
+	}
+
+	how = p_fsync_wanted(P_FSYNC_PACK, setting ? P_FSYNC_HOW_LIBGIT2 : 0);
+	if (how & P_FSYNC_HOW_FOLDER)
+		error = git_futils_fsync_parent(to.ptr);
+
+	git_str_clear(&pack);
+
+done:
+	/* a pack without its index */
+	if (error < 0 && pack.size)
+		p_unlink(pack.ptr);
+
+	git_str_dispose(&from);
+	git_str_dispose(&to);
+	git_str_dispose(&pack);
+	return error;
+}
+
+/* Which new values can be given: all has to be there that they lead to. */
+static int check_incoming(incoming_push *in, git_push *push, git_repository *repo)
+{
+	git_folder_push told = { 0 };
+	size_t i, *places, hexsize = git_oid_hexsize(repo->oid_type) + 1;
+	size_t count = push->specs.length;
+	bool good = false, deletes = false;
+	push_spec *spec;
+	int error = 0, *verdicts;
+
+	in->verdicts = git__calloc(count + 1, sizeof(int));
+	in->names = git__calloc(count + 1, sizeof(char *));
+	in->ids = git__calloc(count + 1, sizeof(char *));
+	in->hex = git__calloc(count + 1, hexsize);
+	places = git__calloc(count + 1, sizeof(size_t));
+	verdicts = git__calloc(count + 1, sizeof(int));
+
+	if (!in->verdicts || !in->names || !in->ids || !in->hex || !places || !verdicts) {
+		error = -1;
+		goto done;
+	}
+
+	git_vector_foreach(&push->specs, i, spec) {
+		char *hex = in->hex + told.count * hexsize;
+
+		if (spec->refspec.src[0] == '\0') {
+			deletes = true;
+			continue;
+		}
+
+		git_oid_tostr(hex, hexsize, &spec->loid);
+		in->names[told.count] = spec->refspec.dst;
+		in->ids[told.count] = hex;
+		places[told.count++] = i;
+	}
+
+	if (told.count) {
+		told.folder = git_repository_commondir(repo);
+		told.incoming = in->incoming.size ? in->incoming.ptr : NULL;
+		told.outside = in->outside;
+		told.names = in->names;
+		told.ids = in->ids;
+		told.verdicts = verdicts;
+
+		if ((error = folder_push_ask(GIT_FOLDER_PUSH_CHECK, &told)) < 0)
+			goto done;
+	}
+
+	for (i = 0; i < told.count; i++) {
+		in->verdicts[places[i]] = verdicts[i];
+		good = good || verdicts[i] == GIT_FOLDER_PUSH_GOOD;
+	}
+
+	if (good && in->incoming.size && (error = put_in_place(in, repo)) < 0)
+		goto done;
+
+	if (good || deletes)
+		error = folder_push_ask(GIT_FOLDER_PUSH_WRITES, NULL);
+
+done:
+	git__free(places);
+	git__free(verdicts);
+	return error;
+}
+
+static void free_incoming(incoming_push *in)
+{
+	git_error *last;
+
+	if (in->incoming.size) {
+		git_error_save(&last);
+		git_futils_rmdir_r(in->incoming.ptr, NULL, GIT_RMDIR_REMOVE_FILES);
+		git_error_restore(last);
+	}
+
+	git_pack_outside_free(in->outside);
+	git__free(in->names);
+	git__free(in->ids);
+	git__free(in->hex);
+	git__free(in->verdicts);
+	git_str_dispose(&in->incoming);
+	git_str_dispose(&in->objects);
+}
+
 static int local_push(
 	git_transport *transport,
 	git_push *push)
@@ -537,7 +815,8 @@ static int local_push(
 	push_spec *spec;
 	char *url = NULL;
 	const char *path;
-	git_str buf = GIT_STR_INIT, odb_path = GIT_STR_INIT;
+	git_str buf = GIT_STR_INIT;
+	incoming_push in = INCOMING_PUSH_INIT;
 	int error;
 	size_t j;
 
@@ -567,14 +846,12 @@ static int local_push(
 		goto on_error;
 	}
 
-	if ((error = git_repository__item_path(&odb_path, remote_repo, GIT_REPOSITORY_ITEM_OBJECTS)) < 0
-		|| (error = git_str_joinpath(&odb_path, odb_path.ptr, "pack")) < 0)
-		goto on_error;
-
-	error = git_packbuilder_write(push->pb, odb_path.ptr, 0, transfer_to_push_transfer, (void *) cbs);
-	git_str_dispose(&odb_path);
-
-	if (error < 0)
+	/* Simple Git Desktop: README.md, patch 84. The pack becomes the folder's
+	 * when a new value was found good; before that no reference changes. */
+	if ((error = git_repository__item_path(&in.objects, remote_repo, GIT_REPOSITORY_ITEM_OBJECTS)) < 0 ||
+	    (git_packbuilder_object_count(push->pb) > 0 &&
+	     (error = store_incoming(&in, push, cbs)) < 0) ||
+	    (error = check_incoming(&in, push, remote_repo)) < 0)
 		goto on_error;
 
 	push->unpack_ok = 1;
@@ -594,8 +871,14 @@ static int local_push(
 			goto on_error;
 		}
 
-		error = local_push_update_remote_ref(remote_repo, spec->refspec.src, spec->refspec.dst,
-			&spec->loid, &spec->roid);
+		/* Simple Git Desktop: README.md, patch 84. In Git's words. */
+		if (in.verdicts[j] != GIT_FOLDER_PUSH_GOOD) {
+			status->msg = git__strdup(in.verdicts[j] == GIT_FOLDER_PUSH_SHALLOW ?
+				"shallow update not allowed" : "missing necessary objects");
+			error = status->msg ? 0 : -1;
+		} else
+			error = local_push_update_remote_ref(remote_repo, spec->refspec.src, spec->refspec.dst,
+				&spec->loid, &spec->roid);
 
 		switch (error) {
 			case GIT_OK:
@@ -604,7 +887,11 @@ static int local_push(
 				status->msg = git__strdup("funny refname");
 				break;
 			case GIT_ENOTFOUND:
-				status->msg = git__strdup("Remote branch not found to delete");
+				status->msg = git__strdup("reference does not exist");
+				break;
+			case GIT_EMODIFIED:
+				status->msg = git__strdup(git_oid_is_zero(&spec->roid) ?
+					"reference already exists" : "incorrect old value provided");
 				break;
 			default:
 				last = git_error_last();
@@ -641,6 +928,7 @@ static int local_push(
 	error = 0;
 
 on_error:
+	free_incoming(&in);
 	git_repository_free(remote_repo);
 	git__free(url);
 
@@ -956,7 +1244,9 @@ static int shallow_insert(
 		if (!oidset_contains(&f.sent, &from_roots[i]))
 			continue;
 
-		if (oidset_size(&f.has) > 0) {
+		/* Simple Git Desktop: README.md, patch 88. Also when no reference
+		 * is here: HEAD can be detached. */
+		if (!t->owner->take_cuts) {
 			git_error_set(GIT_ERROR_NET,
 				"the remote is a shallow repository, and its history "
 				"begins after what is here: shallow update not allowed");

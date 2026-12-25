@@ -49,12 +49,14 @@ typedef struct git_pobject {
 	 * Simple Git Desktop: where a pack has it (README.md, patch 31): the
 	 * whole entry, its compressed bytes (`pack_data`) and its CRC-32. With
 	 * `copy` it goes out as it stands there, `delta` being its base there.
+	 * `remade`: it can't, for its base there doesn't go (patch 83).
 	 */
 	struct git_pack_file *pack;
 	off64_t pack_offset, pack_data, pack_end;
 	uint32_t pack_crc;
 
 	unsigned int copy:1,
+	             remade:1,
 	             written:1,
 	             recursing:1,
 	             tagged:1,

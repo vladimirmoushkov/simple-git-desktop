@@ -634,17 +634,17 @@ pub(crate) fn refuse_named(operation: &str, found: &[String]) -> Result<()> {
     ))
 }
 
-/// [`refuse_filtered_staging`] for a file whose Git LFS filter the caller does itself.
+/// [`refuse_filtered_staging`] for files whose Git LFS filter the caller does itself, and whose settings it checks.
 pub(crate) fn refuse_filtered_staging_but_lfs(
     git: &Git,
     repo: &Repository,
     index: &Index,
     operation: &str,
-    path: &str,
+    paths: &[&str],
 ) -> Result<()> {
     let mut check = FilterCheck::new(git, repo, operation, ReadOrder::FileThenIndex)?;
-    check.lfs_is_done = repo.config().is_ok_and(|config| crate::lfs::settings::foreign(&config).is_none());
-    refuse_named(operation, &check.named(operation, [path], &IndexView::new(repo, index))?)
+    check.lfs_is_done = true;
+    refuse_named(operation, &check.named(operation, paths.iter().copied(), &IndexView::new(repo, index))?)
 }
 
 /// Staging: refuses when one of `paths` has a `filter` or a `working-tree-encoding`, read the way `git add` reads

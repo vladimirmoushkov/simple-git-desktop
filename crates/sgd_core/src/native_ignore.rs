@@ -76,9 +76,32 @@ enum LeftOut {
     Later { git_dir: PathBuf, path: String, id: git2::Oid },
 }
 
-/// One folder for the walk to list: whether only its tracked files are looked at, whether a junction lies on the way,
-/// and, for the first folders of a scoped walk, the names (folded with `core.ignorecase`) of the only entries listed.
-type WorkItem = (String, bool, bool, Option<Arc<HashSet<String>>>);
+/// One folder for the walk to list.
+struct ToList {
+    directory: String,
+    /// Only its tracked files are looked at.
+    only_tracked: bool,
+    /// A junction lies on the way.
+    through: bool,
+    /// For the first folders of a scoped walk, the names (folded with `core.ignorecase`) of the only entries listed.
+    only: Option<Arc<HashSet<String>>>,
+}
+
+impl ToList {
+    fn new(directory: String, only_tracked: bool, through: bool) -> ToList {
+        ToList { directory, only_tracked, through, only: None }
+    }
+}
+
+enum WorkItem {
+    Folder(ToList),
+    /// Some of the entries of a large folder, which was listed already.
+    Entries(Arc<ToList>, Vec<std::fs::DirEntry>),
+}
+
+/// So many entries of one folder are one piece of work: a folder with twice as many is shared among the workers. (The look at
+/// each file is what costs, and it waits on the file system.) Few in the unit tests, so that their random folders have pieces too.
+const ENTRIES_FOR_A_PIECE: usize = if cfg!(test) { 4 } else { 500 };
 
 /// The folder of a path with `/` between its parts; the top one is empty.
 fn parent_of(path: &[u8]) -> &[u8] {
@@ -251,7 +274,7 @@ impl Ignore {
     /// The folders are read by `threads` workers: opening and listing a folder costs most, and it waits on the file
     /// system, so a checkout of 10,000 folders is walked in a fraction of the time (and beside libgit2's own walk).
     pub(crate) fn walk(&self, tracked: &Tracked<'_>, threads: usize) -> Result<Walked, Decline> {
-        self.walk_from(tracked, threads, vec![(String::new(), false, false, None)])
+        self.walk_from(tracked, threads, vec![WorkItem::Folder(ToList::new(String::new(), false, false))])
     }
 
     /// The part of [`walk`](Self::walk) at and below `roots` (paths relative to the checkout, none below another, not
@@ -273,7 +296,10 @@ impl Ignore {
         let mut start = Vec::new();
         for (folder, names) in by_folder {
             match self.reached(tracked, &folder)? {
-                Reach::Listed(only_tracked) => start.push((folder, only_tracked, false, Some(Arc::new(names)))),
+                Reach::Listed(only_tracked) => {
+                    let only = Some(Arc::new(names));
+                    start.push(WorkItem::Folder(ToList { directory: folder, only_tracked, through: false, only }));
+                }
                 Reach::Not => {}
                 Reach::ThroughLink => return Ok(None),
             }
@@ -328,7 +354,7 @@ impl Ignore {
 
     fn walk_from(&self, tracked: &Tracked<'_>, threads: usize, start: Vec<WorkItem>) -> Result<Walked, Decline> {
         struct Work {
-            /// The folders still to list (see `WorkItem`).
+            /// The folders still to list, and pieces of large ones.
             queue: Vec<WorkItem>,
             busy: usize,
             found: Walked,
@@ -340,7 +366,7 @@ impl Ignore {
         // Lists folders until none is left; `alone`, until there are enough of them for helpers.
         let list_folders = |alone: bool| {
             loop {
-                let (directory, only_tracked, through, only) = {
+                let item = {
                     let mut state = work.lock().expect("the walk state is not poisoned");
                     loop {
                         if state.failed.is_some() || (state.queue.is_empty() && state.busy == 0) {
@@ -352,9 +378,9 @@ impl Ignore {
                         if alone && many {
                             return;
                         }
-                        if let Some(directory) = state.queue.pop() {
+                        if let Some(item) = state.queue.pop() {
                             state.busy += 1;
-                            break directory;
+                            break item;
                         }
                         state = wake.wait(state).expect("the walk state is not poisoned");
                     }
@@ -364,7 +390,7 @@ impl Ignore {
                 // A panic in one folder must not leave `busy` raised: the other workers would wait for it for
                 // ever (and `thread::scope` with them). It ends the walk as a refusal, like any other failure.
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.list(&directory, only_tracked, through, only.as_deref(), tracked, &mut local, &mut below)
+                    self.list(item, tracked, &mut local, &mut below)
                 }))
                 .unwrap_or_else(|_| {
                     Err(Decline::new("a folder of the working tree could not be listed (an internal error)"))
@@ -414,23 +440,20 @@ impl Ignore {
 
     /// One folder of the walk: its untracked files and nested repositories go to `found`, the folders to enter next to
     /// `below`. The tracked files whose stat data no longer fits the index (`Tracked::with_stat`) go to `found.stale`;
-    /// `only_tracked` is a folder a rule ignores that holds tracked files, where nothing else is looked at. `only`: the
-    /// only names listed (folded with `core.ignorecase`), for the first folders of a scoped walk.
-    #[allow(clippy::too_many_arguments)]
+    /// `only_tracked` is a folder a rule ignores that holds tracked files, where nothing else is looked at. Of a large folder
+    /// only the names are read, and its entries go to `below` in pieces.
     fn list(
         &self,
-        directory: &str,
-        only_tracked: bool,
-        through: bool,
-        only: Option<&HashSet<String>>,
+        item: WorkItem,
         tracked: &Tracked<'_>,
         found: &mut Walked,
         below: &mut Vec<WorkItem>,
     ) -> Result<(), Decline> {
-        #[cfg(test)]
-        if tests::PANIC_IN_FOLDER.lock().unwrap().as_deref() == Some(directory) {
-            panic!("a test makes the listing of {directory} fail");
-        }
+        let to_list = match item {
+            WorkItem::Folder(to_list) => to_list,
+            WorkItem::Entries(listed, entries) => return self.look_at(&listed, entries, tracked, found, below),
+        };
+        let directory = to_list.directory.as_str();
         let folder = if directory.is_empty() { self.worktree.clone() } else { self.worktree.join(directory) };
         let entries = match std::fs::read_dir(&folder) {
             Ok(entries) => entries,
@@ -445,9 +468,38 @@ impl Ignore {
                 return Err(Decline::transient(format!("{} could not be read ({error})", folder.display())));
             }
         };
+        let mut entries = entries
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|error| Decline::transient(format!("{} could not be read ({error})", folder.display())))?;
+        if entries.len() < 2 * ENTRIES_FOR_A_PIECE {
+            return self.look_at(&to_list, entries, tracked, found, below);
+        }
+        // (the last one is taken first: one worker alone keeps the order of the listing)
+        let listed = Arc::new(to_list);
+        while !entries.is_empty() {
+            let piece = entries.split_off((entries.len() - 1) / ENTRIES_FOR_A_PIECE * ENTRIES_FOR_A_PIECE);
+            below.push(WorkItem::Entries(Arc::clone(&listed), piece));
+        }
+        Ok(())
+    }
+
+    /// What `list` does with entries of the folder.
+    fn look_at(
+        &self,
+        listed: &ToList,
+        entries: Vec<std::fs::DirEntry>,
+        tracked: &Tracked<'_>,
+        found: &mut Walked,
+        below: &mut Vec<WorkItem>,
+    ) -> Result<(), Decline> {
+        let ToList { directory, only_tracked, through, only } = listed;
+        let (only_tracked, through) = (*only_tracked, *through);
+        #[cfg(test)]
+        if tests::PANIC_IN_FOLDER.lock().unwrap().as_ref() == Some(directory) {
+            panic!("a test makes the listing of {directory} fail");
+        }
+        let folder = if directory.is_empty() { self.worktree.clone() } else { self.worktree.join(directory) };
         for entry in entries {
-            let entry = entry
-                .map_err(|error| Decline::transient(format!("{} could not be read ({error})", folder.display())))?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
                 if only_tracked || only.is_some() || tracked.no_untracked {
@@ -461,7 +513,7 @@ impl Ignore {
             if name == ".git" || (self.fold && name.eq_ignore_ascii_case(".git")) {
                 continue;
             }
-            if only.is_some_and(|names| !names.contains(&self.folded(name))) {
+            if only.as_ref().is_some_and(|names| !names.contains(&self.folded(name))) {
                 continue;
             }
             let path = if directory.is_empty() { name.to_string() } else { format!("{directory}/{name}") };
@@ -491,14 +543,14 @@ impl Ignore {
                 }
                 if tracked.no_untracked {
                     if tracked.holds_files_below(&path) {
-                        below.push((path, false, through || replaces_tracked, None));
+                        below.push(WorkItem::Folder(ToList::new(path, false, through || replaces_tracked)));
                     }
                     continue;
                 }
                 if only_tracked || self.is_ignored(&path, true)? {
                     // Not listed, but a tracked file below it can still have changed.
                     if (tracked.stat_wanted() || replaces_tracked) && tracked.holds_files_below(&path) {
-                        below.push((path, true, through || replaces_tracked, None));
+                        below.push(WorkItem::Folder(ToList::new(path, true, through || replaces_tracked)));
                     }
                     continue;
                 }
@@ -506,7 +558,7 @@ impl Ignore {
                     found.nested.push(format!("{path}/"));
                     continue;
                 }
-                below.push((path, false, through || replaces_tracked, None));
+                below.push(WorkItem::Folder(ToList::new(path, false, through || replaces_tracked)));
             } else if tracked.has_file(&path) {
                 if through {
                     found.through_links.push(path.clone());
@@ -1137,6 +1189,10 @@ pub(crate) mod tests {
             std::fs::create_dir_all(root.join(folder)).unwrap();
             std::fs::write(root.join(folder).join("f.txt"), "x").unwrap();
         }
+        // (so many that several workers share the folder)
+        for n in 0..5 * ENTRIES_FOR_A_PIECE {
+            std::fs::write(root.join("sgd-panic-here").join(format!("{n}.txt")), "x").unwrap();
+        }
         let (sender, receiver) = std::sync::mpsc::channel();
         let walked_root = root.clone();
         std::thread::spawn(move || {
@@ -1154,6 +1210,6 @@ pub(crate) mod tests {
             .expect("the walk must end, not wait for the panicked worker");
         let _ = std::fs::remove_dir_all(&root);
         assert!(first.is_err(), "a panic in a folder is a refusal, never a list of files");
-        assert_eq!(second.unwrap(), 4, "the next walk works");
+        assert_eq!(second.unwrap(), 4 + 5 * ENTRIES_FOR_A_PIECE, "the next walk works");
     }
 }

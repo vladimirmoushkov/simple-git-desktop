@@ -396,6 +396,44 @@ fn a_thousand_folders_in_each_other_are_removed_with_few_open() {
     assert!((1..=20).contains(&open), "{open} folders were open at the same time");
 }
 
+/// A folder can be so deep that the system takes no path to its end. What has a path goes, and the first entry without one is
+/// named; the stack has no part in it (Git stops there too: "File name too long").
+#[cfg(unix)]
+#[test]
+fn a_folder_too_deep_for_a_path_is_named_and_left() {
+    let p = place("g2fix8_too_deep");
+    let name = "n".repeat(200);
+    let bytes = |levels: usize| p.work.as_os_str().len() + levels * (name.len() + 1);
+    // the last level that has a path with its file `f`, and three more
+    let last = (1..).find(|&levels| bytes(levels + 1) >= libc::PATH_MAX as usize).unwrap();
+    // made from the bottom up, by short paths
+    let (chain, next) = (p.outside.join("chain"), p.outside.join("next"));
+    std::fs::create_dir(&chain).unwrap();
+    std::fs::write(chain.join("f"), "deepest").unwrap();
+    for _ in 1..last + 3 {
+        std::fs::create_dir(&next).unwrap();
+        std::fs::rename(&chain, next.join(&name)).unwrap();
+        std::fs::write(next.join("f"), "x").unwrap();
+        std::fs::rename(&next, &chain).unwrap();
+    }
+    std::fs::rename(&chain, p.work.join(&name)).unwrap();
+    let work = p.work.clone();
+    let given = paths(&[&name]);
+    // (a small stack: a level that took some of it would show with the many short names a path can have)
+    let small = std::thread::Builder::new().stack_size(256 * 1024);
+    let out = small.spawn(move || remove_untracked(&work, &given)).unwrap().join().unwrap();
+    assert!(out.removed.is_empty());
+    let told = out.notices.join("\n");
+    let too_deep =
+        format!("{} was left as it is (it could not be looked at: ", vec![name.as_str(); last + 1].join("/"));
+    assert!(told.contains(&too_deep), "{} levels: {told}", last + 1);
+    // the files above are gone, the folders are there with what is below them
+    let deepest = p.work.join(vec![name.as_str(); last].join("/"));
+    assert!(!deepest.join("f").exists() && deepest.is_dir());
+    std::fs::rename(&deepest, p.work.join("rest")).unwrap();
+    assert!(p.work.join("rest").join(&name).join(&name).join(&name).join("f").exists());
+}
+
 /// Between the listing of a folder and the delete an entry becomes something else: it goes as what it is then, a link as a link,
 /// and nothing outside goes.
 #[test]

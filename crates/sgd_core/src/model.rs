@@ -417,6 +417,15 @@ impl CherryPickState {
     }
 }
 
+/// What Skip and Abort of a cherry-pick throw away for good ([`Git::lost_with_pick`](crate::Git::lost_with_pick)).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LostWithPick {
+    /// The staged files, sorted, without those in conflict and without what the stopped commit staged itself.
+    pub staged: Vec<String>,
+    /// The files in conflict that are neither what the cherry-pick left there nor what HEAD has.
+    pub in_conflict: Vec<String>,
+}
+
 /// The outcome of a cherry-pick write. `completed()`: every commit was applied and nothing is in progress. Otherwise
 /// Git stopped and left `state`; `message` is what Git said (C#: `CherryPickResult`).
 #[derive(Debug, Clone, PartialEq, Eq)]

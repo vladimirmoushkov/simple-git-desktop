@@ -173,7 +173,7 @@ impl<'a> Matching<'a> {
     }
 
     fn same_content(&mut self) {
-        let mut copies: HashMap<(Oid, u32), VecDeque<usize>> = HashMap::new();
+        let mut copies: HashMap<(Oid, u32), VecDeque<usize>> = HashMap::with_capacity(self.sources.len());
         for (source, file) in self.sources.iter().enumerate() {
             copies.entry((file.id, kind(file.mode))).or_default().push_back(source);
         }

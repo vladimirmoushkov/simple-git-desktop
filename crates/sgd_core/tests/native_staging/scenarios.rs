@@ -280,6 +280,76 @@ fn the_entry_of_a_pointer_holds_the_stat_data_git_records() {
     assert_eq!(git_ok(dir, &["diff-files"]), "", "after Git's staging");
 }
 
+/// Git stops with nothing changed, also when only a folder is named: a conflict must not go without a word.
+#[test]
+fn a_conflict_in_a_file_that_head_lacks_is_not_unstaged() {
+    let rig = Rig::based("sc_conflict_gone");
+    rig.both(|d| {
+        let all = |text: &str| ["b.txt", "a.txt", "d/c.txt"].iter().for_each(|name| write(d, name, text));
+        let commit = |at: i64| {
+            git_ok(d, &["add", "-A"]);
+            git_dated_ok(d, T0 + at, &["commit", "-q", "-m", "next"]);
+        };
+        all("base\n");
+        commit(700);
+        git_ok(d, &["switch", "-q", "-c", "side"]);
+        all("side\n");
+        commit(710);
+        git_ok(d, &["switch", "-q", "main"]);
+        git_ok(d, &["rm", "-q", "b.txt", "a.txt", "d/c.txt"]);
+        commit(720);
+        assert!(!git_try(d, &["merge", "side"]).ok());
+        git_ok(d, &["merge", "--quit"]);
+        write(d, "new.txt", "new\n");
+        git_ok(d, &["add", "new.txt"]);
+    });
+    let before = git_ok(&rig.pair.native, &["ls-files", "--stage"]);
+    for paths in [&["b.txt"][..], &["new.txt", "b.txt", "a.txt"], &["d"], &["b.txt", "nothing-there"]] {
+        let outcome = rig.unstage(&format!("{paths:?}"), paths);
+        assert!(matches!(outcome, Outcome::Git { code: 1, .. }), "{paths:?}: {outcome:?}");
+        assert_eq!(git_ok(&rig.pair.native, &["ls-files", "--stage"]), before, "{paths:?}");
+    }
+    done(rig.unstage("the other file alone", &["new.txt"]));
+}
+
+/// Many entries go in one call, with others between them that stay, and conflicts among them.
+#[test]
+fn many_scattered_entries_and_conflicts_are_unstaged_as_by_git() {
+    let rig = Rig::based("sc_many_scattered");
+    rig.both(|d| {
+        let commit = |at: i64| {
+            git_ok(d, &["add", "-A"]);
+            git_dated_ok(d, T0 + at, &["commit", "-q", "-m", "next"]);
+        };
+        let both = |text: &str| (0..5).for_each(|n| write(d, &format!("both{n}.txt"), &format!("{text} {n}\n")));
+        both("base");
+        commit(700);
+        git_ok(d, &["switch", "-q", "-c", "side"]);
+        both("side");
+        commit(710);
+        git_ok(d, &["switch", "-q", "main"]);
+        both("main");
+        commit(720);
+        // (it stops with the conflicts, and the merge is forgotten so that only the index knows of them)
+        assert!(!git_try(d, &["merge", "side"]).ok());
+        git_ok(d, &["merge", "--quit"]);
+        for n in 0..300 {
+            for name in [format!("d{}/f{n}.txt", n % 7), format!("d{}.x{n}", n % 7), format!("z{n}")] {
+                write(d, &name, &name);
+            }
+        }
+        git_ok(d, &["add", "--", "d*", "z*"]);
+        assert_eq!(git_ok(d, &["ls-files", "--unmerged"]).lines().count(), 15);
+    });
+    let mut paths: Vec<String> = (0..5).map(|n| format!("both{n}.txt")).collect();
+    paths.extend((0..300).filter(|n| n % 3 != 0).flat_map(|n| [format!("d{}/f{n}.txt", n % 7), format!("z{n}")]));
+    paths.extend((0..300).filter(|n| n % 5 == 0).map(|n| format!("d{}.x{n}", n % 7)));
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    done(rig.unstage("many scattered entries and conflicts", &paths));
+    let record = git_ok(&rig.pair.native, &["ls-files", "--resolve-undo"]);
+    assert_eq!(record.lines().count(), 15, "the record must have something to compare");
+}
+
 #[test]
 fn a_submodule_pointer_moves_and_is_unstaged() {
     let rig = Rig::based("sc_pointer");
@@ -566,12 +636,12 @@ fn assume_unchanged_and_skip_worktree() {
 fn files_with_a_filter_or_an_encoding_are_refused_by_name() {
     let rig = Rig::based("sc_filter");
     rig.both(|d| {
-        write(d, ".gitattributes", "*.big filter=lfs\n*.enc working-tree-encoding=utf-16\n");
+        write(d, ".gitattributes", "*.big filter=other\n*.enc working-tree-encoding=utf-16\n");
         write(d, "x.big", "pointer\n");
         write(d, "y.enc", "text\n");
         write(d, "plain.txt", "plain\n");
     });
-    rig.refused("an lfs filter", true, &["x.big"], "“lfs” filter on x.big");
+    rig.refused("a filter", true, &["x.big"], "“other” filter on x.big");
     rig.refused("an encoding", true, &["y.enc"], "“utf-16” text encoding");
     // one filtered file among others: nothing at all is staged
     rig.refused("filtered among others", true, &["plain.txt", "x.big"], "x.big");

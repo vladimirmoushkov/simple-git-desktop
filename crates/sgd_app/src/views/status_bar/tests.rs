@@ -267,3 +267,26 @@ fn the_folder_and_terminal_buttons_run_their_commands(cx: &mut TestAppContext) {
     view.click("status:terminal");
     assert_eq!(launched.get(), 2);
 }
+
+#[sgd_selfcheck_macros::view_test]
+fn an_error_can_have_a_button_that_does_something_about_it(cx: &mut TestAppContext) {
+    let (_sandbox, mut view) = open(cx, "status_error_action");
+    let operations = operations(&mut view);
+    let pressed = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counter = pressed.clone();
+    view.cx.update(|_, cx| {
+        operations.update(cx, |tracker, cx| {
+            tracker.report_error(OperationError::from_text("Git did not switch to side.", None), cx);
+            let action = sgd_workspace::operations::NoticeAction::new("Bring them back", move |_, _| {
+                counter.set(counter.get() + 1)
+            });
+            tracker.offer(action.with_tooltip("Apply the stash"), cx);
+        })
+    });
+    view.settle();
+    A11yTree::of(&mut view.cx).expect(gpui::Role::Button, "Bring them back");
+    view.click("status:error-action");
+    view.settle();
+    assert_eq!(pressed.get(), 1);
+    assert!(view.bounds("status:error").is_none() && view.bounds("status:error-action").is_none());
+}

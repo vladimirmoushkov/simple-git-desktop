@@ -1929,13 +1929,24 @@ static int refdb_fs_backend__delete(
 {
 	refdb_fs_backend *backend = GIT_CONTAINER_OF(_backend, refdb_fs_backend, parent);
 	git_filebuf file = GIT_FILEBUF_INIT;
-	int error = 0;
+	int error = 0, cmp = 0;
 
 	GIT_ASSERT_ARG(backend);
 	GIT_ASSERT_ARG(ref_name);
 
 	if ((error = loose_lock(&file, backend, ref_name)) < 0)
 		return error;
+
+	/* Simple Git Desktop: README.md, patch 87. Compared before the log goes:
+	 * the log of a reference that stays was gone. */
+	if ((error = cmp_old_ref(&cmp, _backend, ref_name, old_id, old_target, NULL, NULL)) < 0 || cmp) {
+		git_filebuf_cleanup(&file);
+		if (!error) {
+			git_error_set(GIT_ERROR_REFERENCE, "old reference value does not match");
+			error = GIT_EMODIFIED;
+		}
+		return error;
+	}
 
 	if ((error = refdb_reflog_fs__delete(_backend, ref_name)) < 0) {
 		git_filebuf_cleanup(&file);

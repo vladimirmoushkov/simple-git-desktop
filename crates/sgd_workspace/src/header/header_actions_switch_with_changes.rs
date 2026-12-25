@@ -9,14 +9,14 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::anyhow;
 use gpui::{AppContext as _, Context};
-use sgd_core::{Cancel, Git, Progress, RepositoryLocation, StoppedSwitch};
+use sgd_core::{Cancel, Git, Progress, RepositoryLocation, StashApplyResult, StashEntry, StoppedSwitch};
 
 use super::header_actions::{HeaderActions, parts};
 use super::header_actions_branches::noted;
 use super::header_actions_switch_downloads::CANCELLED_AND_BACK;
 use super::header_dialogs::SwitchWithChangesDialog;
-use crate::operations::{OperationError, OperationHandle, OperationOptions};
-use crate::workflow::{WorkspaceSession, finish_switch_text, stopped_switch_text};
+use crate::operations::{NoticeAction, OperationError, OperationHandle, OperationOptions};
+use crate::workflow::{StashActions, WorkspaceSession, finish_switch_text, stopped_switch_text};
 
 /// The files a switch left as they were, each with its reason. They show as changed, and a commit of them would undo what
 /// the branch says.
@@ -194,15 +194,25 @@ impl HeaderActions {
         let message = Self::stash_message_before_switch(&target);
         let stashed = Arc::new(AtomicBool::new(false));
         let left: Notes = Arc::default();
+        // the stash, when the switch failed and the changes stayed in it
+        let kept: Arc<Mutex<Option<StashEntry>>> = Arc::default();
         let (git, location) = parts(&session);
         let clock = self.clock(cx);
         let engine_git = git.clone();
         let work = {
             let (stashed, left, target, message) = (stashed.clone(), left.clone(), target.clone(), message.clone());
+            let kept = kept.clone();
             move |handle: OperationHandle| {
-                Self::bring_large_files(&*clock, &git, &location, &target, &handle)?;
+                Self::bring_large_files(&*clock, &git, &location, &target, true, &handle)?;
                 let reporter = handle.clone();
-                let pushed = git.stash(&location, Some(&message), true, handle.cancel())?;
+                let pushed = Self::with_progress(
+                    &*clock,
+                    handle.clone(),
+                    &format!("Stashing changes before switching to {target}"),
+                    false,
+                    false,
+                    |progress, cancel| git.stash_with_progress(&location, Some(&message), true, Some(progress), cancel),
+                )?;
                 stashed.store(pushed.created, Ordering::SeqCst);
                 let not_stashed = pushed.notices();
                 reporter.report(Some(&format!("Switching to {target}…")), None);
@@ -215,6 +225,15 @@ impl HeaderActions {
                     false,
                     |progress, cancel| Self::switch_noting(&git, &location, &target, &left, progress, cancel),
                 );
+                let keep = || {
+                    // (not after one that stopped halfway: its files are in the way until it is finished or taken back)
+                    if matches!(git.stopped_switch(&location, &Cancel::new()), Ok(None)) {
+                        let all = git.stashes(&location).unwrap_or_default();
+                        if let Some(entry) = all.into_iter().find(|stash| pushed.id.as_ref() == Some(&stash.id)) {
+                            *kept.lock().expect("the stash is not poisoned") = Some(entry);
+                        }
+                    }
+                };
                 match switched {
                     // Nothing was changed: the changes come back, after a Cancel too.
                     Err(error)
@@ -229,15 +248,19 @@ impl HeaderActions {
                     // a switch that stopped halfway: an error, which the arm below explains.)
                     Err(error) if sgd_core::is_cancelled(&error) => {
                         if stashed.load(Ordering::SeqCst) {
+                            keep();
                             reporter
                                 .say_when_cancelled(&format!("Cancelled. Your changes are in the stash “{message}”"));
                         }
                         Err(error)
                     }
                     // The explanation first, Git's output after a blank line: the status row shows the first paragraph.
-                    Err(error) if stashed.load(Ordering::SeqCst) => Err(anyhow!(
-                        "Git did not switch to {target}. Your changes are safe in the stash “{message}”.\n\n{error}"
-                    )),
+                    Err(error) if stashed.load(Ordering::SeqCst) => {
+                        keep();
+                        Err(anyhow!(
+                            "Git did not switch to {target}. Your changes are safe in the stash “{message}”.\n\n{error}"
+                        ))
+                    }
                     Ok(()) => {
                         left.lock().expect("the notes are not poisoned").splice(0..0, not_stashed);
                         Ok(())
@@ -257,6 +280,9 @@ impl HeaderActions {
         );
         cx.spawn(async move |this, cx| {
             if !task.await {
+                if let Some(entry) = kept.lock().expect("the stash is not poisoned").take() {
+                    this.update(cx, |this, cx| this.offer_changes_back(session, entry, cx)).ok();
+                }
                 return;
             }
             let done = if stashed.load(Ordering::SeqCst) {
@@ -266,6 +292,71 @@ impl HeaderActions {
             };
             let notice = with_notes(done, &left);
             this.update(cx, |this, cx| this.show_notice(&notice, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// "Bring them back" beside what the status row says about a switch that left the changes in the stash `entry`.
+    fn offer_changes_back(&mut self, session: Rc<WorkspaceSession>, entry: StashEntry, cx: &mut Context<Self>) {
+        if !self.same_checkout(&session, cx) {
+            return;
+        }
+        let this = cx.entity().downgrade();
+        let action = NoticeAction::new("Bring them back", move |_, cx| {
+            let (this, session, entry) = (this.clone(), session.clone(), entry.clone());
+            // (the button is run by the tracker, which the write needs itself)
+            cx.defer(move |cx| {
+                this.update(cx, |this, cx| this.bring_stash_back(session, entry, cx)).ok();
+            });
+        })
+        .with_tooltip("Apply the stash with your changes and delete it");
+        self.operations.update(cx, |tracker, cx| tracker.offer(action, cx));
+    }
+
+    /// The button: the stash is applied, and deleted when that gave no conflict.
+    fn bring_stash_back(&mut self, session: Rc<WorkspaceSession>, entry: StashEntry, cx: &mut Context<Self>) {
+        if !self.can_still_write(&session, cx) {
+            return;
+        }
+        let title = entry.message.clone();
+        let applied: Arc<Mutex<Option<StashApplyResult>>> = Arc::default();
+        let (git, location) = parts(&session);
+        let clock = self.clock(cx);
+        let engine_git = git.clone();
+        let work = {
+            let applied = applied.clone();
+            move |handle: OperationHandle| {
+                handle.say_when_cancelled(&format!("Cancelled. Your changes are in the stash “{}”", entry.message));
+                let result = Self::with_progress(
+                    &*clock,
+                    handle,
+                    "Bringing your changes back",
+                    false,
+                    false,
+                    |progress, cancel| git.apply_stash_with_progress(&location, &entry, true, Some(progress), cancel),
+                )?;
+                *applied.lock().expect("the result is not poisoned") = Some(result);
+                Ok(())
+            }
+        };
+        let task = self.run_write_with_sign_in(
+            "Bringing your changes back…",
+            None,
+            OperationOptions::UNCANCELLABLE_WRITE,
+            &engine_git,
+            Arc::new(work),
+            None,
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if !task.await {
+                return;
+            }
+            let result = applied.lock().expect("the result is not poisoned").take();
+            if let Some(result) = result {
+                let notice = StashActions::apply_notice(&title, true, &result);
+                this.update(cx, |this, cx| this.show_notice(&notice, cx)).ok();
+            }
         })
         .detach();
     }
@@ -287,7 +378,7 @@ impl HeaderActions {
         let work = {
             let (refused, left, target) = (refused.clone(), left.clone(), target.clone());
             move |handle: OperationHandle| {
-                Self::bring_large_files(&*clock, &git, &location, &target, &handle)?;
+                Self::bring_large_files(&*clock, &git, &location, &target, false, &handle)?;
                 let result = Self::with_progress(
                     &*clock,
                     handle,

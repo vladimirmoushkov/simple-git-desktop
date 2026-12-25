@@ -476,3 +476,43 @@ fn what_the_pre_commit_hook_stages_is_committed() {
         assert_eq!(state(&pair.git), state(&pair.native), "{script}");
     }
 }
+
+/// Another program writes an index with a wrong cache between two picks of one call, after the first has moved the branch: the
+/// index that the first pick left is not taken for it.
+#[test]
+fn a_wrong_cache_written_between_two_picks_is_not_believed() {
+    for kind in WRONG {
+        let sb = Sandbox::new(&format!("wrong_cache_between_{}", kind.replace(' ', "_")));
+        let pair = Pair::empty(&sb);
+        pair.both(|d| {
+            build(d, false);
+            git_ok(d, &["switch", "-q", "side"]);
+            write(d, "dir/sub/c.txt", "side c\n");
+            git_dated_ok(d, T0 + 40, &["commit", "-q", "-am", "side again"]);
+            git_ok(d, &["switch", "-q", "main"]);
+        });
+        dated_git(&pair.git, &["cherry-pick", "side~1", "side"]);
+        let d = pair.native.clone();
+        let ids = ["side~1", "side"].map(|name| git_ok(&d, &["rev-parse", name]).trim().to_string());
+        let wrong = wrong_cache(&d, kind);
+        let tip = |d: &Path| std::fs::read(git_dir(d).join("refs").join("heads").join("main")).ok();
+        let (start, at) = (tip(&d), d.clone());
+        let put = std::rc::Rc::new(std::cell::Cell::new(false));
+        let done = put.clone();
+        sgd_core::native_write::set_failpoint(Some(Box::new(move |_| {
+            if !done.get() && tip(&at) != start {
+                put_cache(&at, &wrong);
+                done.set(true);
+            }
+            None
+        })));
+        let options = CherryPickOptions { record_origin: false, ..Default::default() };
+        let answer = native_dated(LATER).cherry_pick(&location(&d), &ids, &options, None, &Cancel::new());
+        sgd_core::native_write::set_failpoint(None);
+        assert!(put.get(), "{kind}: no step came after the first pick");
+        assert!(answer.is_ok_and(|result| result.completed()), "{kind}");
+        assert_eq!(head_id(&d), head_id(&pair.git), "{kind}: the commits differ");
+        assert_eq!(trees(&d), trees(&pair.git), "{kind}: the index has a wrong tree");
+        assert_eq!(git_ok(&d, &["status", "--porcelain"]), "", "{kind}");
+    }
+}

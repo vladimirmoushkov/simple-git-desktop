@@ -58,6 +58,7 @@ size_t git_http_parser_execute(
 # define git_http_parser_pause(parser) (http_parser_pause(&parser->parser, 1), 0)
 # define git_http_parser_resume(parser) http_parser_pause(&parser->parser, 0)
 # define git_http_parser_remain_after_pause(parser) 1
+# define git_http_parser_needs_eof(parser) 0
 # define git_http_parser_errno(parser) parser->parser.http_errno
 # define git_http_parser_errmsg(parser, errno) http_errno_description(errno)
 
@@ -91,6 +92,7 @@ size_t git_http_parser_execute(
 # define git_http_parser_pause(parser) (llhttp_pause(parser), GIT_HTTP_PARSER_PAUSED)
 # define git_http_parser_resume(parser) llhttp_resume(parser)
 # define git_http_parser_remain_after_pause(parser) 0
+# define git_http_parser_needs_eof(parser) llhttp_message_needs_eof(parser)
 # define git_http_parser_errno(parser) parser->error
 # define git_http_parser_errmsg(parser, errno) llhttp_get_error_reason(parser)
 

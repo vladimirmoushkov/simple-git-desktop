@@ -320,7 +320,12 @@ impl CherryPickActions {
                 // the stash and the checkout as it left it: what a pick that changes nothing gives back
                 let mut made = None;
                 if stash {
-                    let pushed = git.stash(&location, Some(&message), true, handle.cancel())?;
+                    let progress =
+                        GitOperationProgress::new(&*clock, handle.clone(), "Stashing changes", false, false, None);
+                    let report = |value: Progress| progress.report(value);
+                    let pushed =
+                        git.stash_with_progress(&location, Some(&message), true, Some(&report), handle.cancel())?;
+                    handle.offer_cancel();
                     (stashed, left) = (pushed.created, pushed.notices());
                     made = pushed.id.clone().zip(pushed.id.as_ref().and_then(|_| git.status(&location).ok()));
                     handle.report(Some(&text), None);

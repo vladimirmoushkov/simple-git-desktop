@@ -50,6 +50,16 @@ pub struct Reading {
     /// Whether what is missing can still be downloaded, and what that is ([`super::bring`]).
     asks: AtomicBool,
     missing: Mutex<Vec<Missing>>,
+    settled: Mutex<Settled>,
+    pub(crate) copies: super::ahead::Copies,
+}
+
+/// What this operation has put on the disk of the store, and what it still has to.
+#[derive(Default)]
+struct Settled {
+    objects: HashMap<PathBuf, Seen>,
+    /// Folders with an object whose name is not flushed yet.
+    folders: BTreeSet<PathBuf>,
 }
 
 /// What an operation that ends a conflict knows of the files, by their paths, and has to tell the person.
@@ -73,6 +83,8 @@ impl Reading {
             conflict: Mutex::default(),
             asks: AtomicBool::new(false),
             missing: Mutex::default(),
+            settled: Mutex::default(),
+            copies: Default::default(),
         }
     }
 
@@ -81,8 +93,10 @@ impl Reading {
         Reading { ends_conflict: true, ..Reading::new(cancel) }
     }
 
-    /// These need no second look at their content while they are the files that arrived.
+    /// These need no second look at their content while they are the files that arrived, and no flush: they and their
+    /// folders had it.
     pub(crate) fn knows(&self, arrived: &Arrived) {
+        self.settled().objects.extend(arrived.0.iter().map(|(path, seen)| (path.clone(), *seen)));
         self.whole().extend(arrived.0.iter().map(|(path, seen)| (path.clone(), *seen)));
     }
 
@@ -182,6 +196,44 @@ impl Reading {
         self.cancel.check()
     }
 
+    /// (Held for no flush: other threads settle objects meanwhile.)
+    fn settled(&self) -> std::sync::MutexGuard<'_, Settled> {
+        self.settled.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The object at `path` was flushed by this operation and has its name since then. The name is still to be flushed
+    /// ([`Reading::settle_folders`]).
+    pub(crate) fn is_placed(&self, path: &Path) {
+        let known = seen(path);
+        let mut settled = self.settled();
+        settled.objects.extend(known.map(|known| (path.to_path_buf(), known)));
+        settled.folders.insert(path.parent().expect("a folder above").to_path_buf());
+    }
+
+    /// Flushes the names of the objects that this operation goes by ([`Store::settle`], [`Reading::is_placed`]), each folder
+    /// once. Before it returns, nothing may go that relies on them. After an error the folders are still to be flushed.
+    pub(crate) fn settle_folders(&self, store: &Store) -> Result<()> {
+        let owed = std::mem::take(&mut self.settled().folders);
+        let top = store.root().parent();
+        let mut folders: BTreeSet<&Path> = BTreeSet::new();
+        for folder in &owed {
+            for above in folder.ancestors() {
+                // (up to the Git folder, which `lfs` itself may be new in)
+                if !folders.insert(above) || Some(above) == top {
+                    break;
+                }
+            }
+        }
+        let done = folders
+            .into_iter()
+            .rev()
+            .try_for_each(|folder| failpoint("lfs:folder").and_then(|()| flush_folder(folder)));
+        if done.is_err() {
+            self.settled().folders.extend(owed);
+        }
+        done
+    }
+
     fn whole(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Seen>> {
         self.whole.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -222,8 +274,9 @@ impl Store {
 
     /// The object to write a file from: here, or in a repository that this one borrows its objects from (`git clone
     /// --shared`). Nothing is written there, and what it has does not count as stored here: its owner may clean it up.
-    pub(crate) fn find(&self, pointer: &Pointer, reading: &Reading) -> Result<Held> {
-        let own = self.look(pointer, reading);
+    pub(crate) fn find(&self, pointer: &Pointer, reading: &Reading, may_copy: bool) -> Result<Held> {
+        let copies_to = may_copy.then_some(self);
+        let own = look_at(self.path(&pointer.oid), pointer, reading, copies_to);
         if matches!(own, Ok(Held::Good(_))) {
             return own;
         }
@@ -231,7 +284,7 @@ impl Store {
         let lent =
             folders.iter().skip(1).filter_map(|objects| Some(place(&objects.parent()?.join("lfs"), &pointer.oid)));
         for path in lent {
-            if let Ok(found @ Held::Good(_)) = look_at(path, pointer, reading) {
+            if let Ok(found @ Held::Good(_)) = look_at(path, pointer, reading, copies_to) {
                 return Ok(found);
             }
         }
@@ -254,11 +307,33 @@ impl Store {
 
     /// What this store has.
     pub(crate) fn look(&self, pointer: &Pointer, reading: &Reading) -> Result<Held> {
-        look_at(self.path(&pointer.oid), pointer, reading)
+        look_at(self.path(&pointer.oid), pointer, reading, None)
+    }
+
+    /// For an object that was there already, whose content the caller has just compared: whoever wrote it may have flushed
+    /// nothing (git-lfs does not), and what relies on it may be the end of the only other copy. So it is flushed, once in an
+    /// operation while it is the same file; its folder follows with [`Reading::settle_folders`]. `open`: the object, open for
+    /// a flush ([`open_to_flush`]). After an error the object counts as not there.
+    pub(crate) fn settle(&self, oid: &str, open: Option<&File>, reading: &Reading) -> Result<()> {
+        let path = self.path(oid);
+        let before = seen(&path);
+        if before.is_some() && reading.settled().objects.get(&path).copied() == before {
+            return Ok(());
+        }
+        let opened = if open.is_none() { Some(open_to_flush(&path)?) } else { None };
+        flush::file(open.or(opened.as_ref()).expect("one of them"), Own::LargeFile)?;
+        if seen(&path) != before {
+            return Err(Error::other("it was replaced meanwhile"));
+        }
+        let mut settled = reading.settled();
+        settled.folders.insert(path.parent().expect("a folder above").to_path_buf());
+        settled.objects.extend(before.map(|before| (path, before)));
+        Ok(())
     }
 
     /// Puts the content of `file` into the store, which has to be what `expected` names. When this returns, the object is
-    /// on the disk under its name; on an error only a temporary file was made, and it is removed again.
+    /// on the disk, and its name is after [`Reading::settle_folders`]; on an error only a temporary file was made, and it is
+    /// removed again.
     pub(crate) fn keep(&self, file: &Path, expected: &Pointer, reading: &Reading) -> Result<()> {
         static NUMBER: AtomicU32 = AtomicU32::new(0);
         let target = self.path(&expected.oid);
@@ -270,8 +345,9 @@ impl Store {
         let temporary = waiting.join(format!("sgd-{}-{number}-{}", std::process::id(), &expected.oid[..16]));
         let source = File::open(file)?;
         let mut object = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
-        let written =
-            failpoint("lfs:copy").and_then(|()| copy(source, &mut Written(&mut object), &|| reading.is_cancelled()));
+        let written = failpoint("lfs:copy").and_then(|()| {
+            copy(one_more(source, expected.size), &mut Written(&mut object), &|| reading.is_cancelled())
+        });
         let written = written.and_then(|found| failpoint("lfs:full").map(|()| found));
         let written = written.and_then(|found| flush::file(&object, Own::LargeFile).map(|()| found));
         // (a network disk tells a full quota here at the latest)
@@ -282,7 +358,8 @@ impl Store {
             }
             failpoint("lfs:rename")?;
             std::fs::rename(&temporary, &target)?;
-            flush_folders(folder, &self.root)
+            reading.is_placed(&target);
+            Ok(())
         });
         if stored.is_err() {
             let _ = std::fs::remove_file(&temporary);
@@ -302,8 +379,9 @@ fn place(root: &Path, oid: &str) -> PathBuf {
     root.join("objects").join(&oid[..2]).join(&oid[2..4]).join(oid)
 }
 
-/// Reads the whole object at `path`: a size that fits says nothing about the content.
-fn look_at(path: PathBuf, pointer: &Pointer, reading: &Reading) -> Result<Held> {
+/// Reads the whole object at `path`: a size that fits says nothing about the content. `copies_to`: a working file is to be
+/// written from it, so the bytes may go into a copy there at once.
+fn look_at(path: PathBuf, pointer: &Pointer, reading: &Reading, copies_to: Option<&Store>) -> Result<Held> {
     match std::fs::metadata(&path) {
         Ok(found) if found.is_file() && found.len() == pointer.size => {}
         Ok(_) => return Ok(Held::Damaged),
@@ -318,7 +396,10 @@ fn look_at(path: PathBuf, pointer: &Pointer, reading: &Reading) -> Result<Held> 
     }
     failpoint("lfs:read")?;
     let started = SystemTime::now();
-    let (oid, size) = copy(File::open(&path)?, &mut std::io::sink(), &|| reading.is_cancelled())?;
+    let copied = copies_to.and_then(|store| reading.copies.read(store, &path, pointer, reading));
+    let (oid, size) = copied.unwrap_or_else(|| {
+        copy(one_more(File::open(&path)?, pointer.size), &mut std::io::sink(), &|| reading.is_cancelled())
+    })?;
     if oid != pointer.oid || size != pointer.size {
         return Ok(Held::Damaged);
     }
@@ -367,6 +448,12 @@ pub(crate) fn has_changed(error: &Error) -> bool {
     error.get_ref().is_some_and(|cause| cause.is::<ChangedMeanwhile>())
 }
 
+/// `from`, which is to have `size` bytes, up to one byte more: that one shows that it grew. A file that somebody goes on
+/// writing to has no end.
+pub(super) fn one_more<R: Read>(from: R, size: u64) -> std::io::Take<R> {
+    from.take(size.saturating_add(1))
+}
+
 /// Copies `from` to `to` and gives the digest and the size of what went through. An error when `stop` turned true.
 pub(crate) fn copy(mut from: impl Read, to: &mut dyn Write, stop: &dyn Fn() -> bool) -> Result<(String, u64)> {
     let mut hasher = Hasher::new();
@@ -388,6 +475,11 @@ pub(crate) fn copy(mut from: impl Read, to: &mut dyn Write, stop: &dyn Fn() -> b
     }
 }
 
+/// (Windows flushes only what is open for writing.)
+pub(crate) fn open_to_flush(path: &Path) -> Result<File> {
+    if cfg!(windows) { File::options().read(true).write(true).open(path) } else { crate::plain_file::open(path) }
+}
+
 /// The disk (some network and FUSE disks) has no flush for a folder. That is no write that failed: the object itself is
 /// flushed, and nobody can do more there.
 #[cfg(unix)]
@@ -401,9 +493,7 @@ fn has_no_folder_flush(error: &Error) -> bool {
 #[cfg(unix)]
 pub(super) fn flush_folders(from: &Path, root: &Path) -> Result<()> {
     for folder in from.ancestors() {
-        File::open(folder)?
-            .sync_all()
-            .or_else(|error| if has_no_folder_flush(&error) { Ok(()) } else { Err(error) })?;
+        flush_folder(folder)?;
         // (up to the Git folder, which `lfs` itself may be new in)
         if Some(folder) == root.parent() {
             break;
@@ -412,15 +502,40 @@ pub(super) fn flush_folders(from: &Path, root: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn flush_folder(folder: &Path) -> Result<()> {
+    File::open(folder)?.sync_all().or_else(|error| if has_no_folder_flush(&error) { Ok(()) } else { Err(error) })
+}
+
+#[cfg(not(unix))]
+fn flush_folder(_: &Path) -> Result<()> {
+    Ok(())
+}
+
 #[cfg(not(unix))]
 pub(super) fn flush_folders(_: &Path, _: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_file_that_grows_without_an_end_is_read_to_one_byte_more() {
+        let longest = BUFFER as u64 * 3;
+        for size in [0, 5, BUFFER as u64, longest] {
+            let parts = std::cell::Cell::new(0);
+            // (it would stop here, with an error, long after the size)
+            let stop = || parts.replace(parts.get() + 1) > 100;
+            let (_, read) = copy(one_more(std::io::repeat(7), size), &mut std::io::sink(), &stop).unwrap();
+            assert_eq!(read, size + 1);
+        }
+        let exact = copy(one_more(&[7u8; 5][..], 5), &mut std::io::sink(), &|| false).unwrap();
+        assert_eq!(exact, copy(&[7u8; 5][..], &mut std::io::sink(), &|| false).unwrap());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_disk_without_a_flush_for_folders_is_told_from_a_write_that_failed() {
         let of = |code: i32| has_no_folder_flush(&Error::from_raw_os_error(code));

@@ -10,6 +10,7 @@ use crate::native_write::declined;
 use crate::object_id::Format;
 use crate::parse::{ensure_object_id, lines, operation};
 use crate::process::{GitResult, git_error};
+use crate::progress::Progress;
 use crate::repository::require_worktree;
 use crate::write_guard::WriteKind;
 use anyhow::Result;
@@ -161,12 +162,25 @@ impl Git {
     }
 
     /// `git stash push [--include-untracked] [-m message]`. "No local changes to save" is a result (`created` false),
-    /// not an error. `cancel` applies only while waiting for another write to the repository (C#: `StashAsync`).
+    /// not an error. (C#: `StashAsync`.)
     pub fn stash(
         &self,
         location: &RepositoryLocation,
         message: Option<&str>,
         include_untracked: bool,
+        cancel: &Cancel,
+    ) -> Result<StashPushResult> {
+        self.stash_with_progress(location, message, include_untracked, None, cancel)
+    }
+
+    /// [`Git::stash`] that says how far it is while the contents of changed Git LFS files are stored
+    /// ([`Progress::STORING_LARGE_FILES`]). `cancel` is heard until the stash is made.
+    pub fn stash_with_progress(
+        &self,
+        location: &RepositoryLocation,
+        message: Option<&str>,
+        include_untracked: bool,
+        progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<StashPushResult> {
         self.in_write_lock(location, WriteKind::Stash, cancel, None, || {
@@ -176,7 +190,7 @@ impl Git {
             }
             if self.is_native() {
                 let message = message.map(str::trim).filter(|m| !m.is_empty());
-                return crate::native_stash_push::push(self, location, message, include_untracked, cancel);
+                return crate::native_stash_push::push(self, location, message, include_untracked, progress, cancel);
             }
             let before = self.stash_tip(&directory)?;
             let mut args: Vec<String> = vec!["stash".into(), "push".into()];

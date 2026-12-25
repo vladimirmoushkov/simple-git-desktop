@@ -26,7 +26,9 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use gpui::{AppContext as _, Context, Entity, SharedString, Subscription, Task, WeakEntity};
-use sgd_core::{Cancel, Change, Git, Identity, RepositoryLocation, UndoCommitResult, UndoLeavesOut, WriteKind};
+use sgd_core::{
+    Cancel, Change, Git, Identity, Progress, RepositoryLocation, UndoCommitResult, UndoLeavesOut, WriteKind,
+};
 
 use super::line_staging::WriteSelection;
 use super::{
@@ -35,7 +37,7 @@ use super::{
 };
 use crate::commands::{CommandHandler, CommandRegistry, changes_commands};
 use crate::dialogs::{Completion, DialogService};
-use crate::operations::{OperationHandle, OperationOptions, OperationTracker};
+use crate::operations::{GitOperationProgress, OperationHandle, OperationOptions, OperationTracker};
 use crate::settings::PathKeys;
 use crate::shell::{ComposerEvent, ComposerViewModel};
 
@@ -303,6 +305,8 @@ impl ChangesActions {
         });
         // The built-in engine stops a large selection between two files; a Git program cannot be stopped half-way.
         let cancellable = session.git.is_native();
+        let clock = self.workspace.read(cx).clock().clone();
+        let said = format!("Staging {noun}");
         let write = self.write_with(
             &session,
             text,
@@ -310,7 +314,11 @@ impl ChangesActions {
             move |git, location, handle| {
                 let cancel = handle.cancel();
                 if staging {
-                    git.stage_cancellable(&location, &changes, cancel)
+                    handle.say_when_cancelled("Cancelled. Nothing was staged.");
+                    // (the row changes only where contents of Git LFS files are stored)
+                    let progress = GitOperationProgress::new(&*clock, handle.clone(), &said, false, false, None);
+                    let report = |value: Progress| progress.report(value);
+                    git.stage_with_progress(&location, &changes, None, Some(&report), cancel)
                 } else {
                     git.unstage_cancellable(&location, &changes, cancel)
                 }

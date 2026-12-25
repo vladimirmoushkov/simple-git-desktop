@@ -287,6 +287,254 @@ fn the_only_copy_of_a_content_is_stored_before_the_file_goes() {
     }
 }
 
+/// Another program may have written an object without a flush, just before. (git-lfs flushes none.)
+#[test]
+fn an_object_that_is_there_is_flushed_before_the_file_goes() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let case = case("lfs_switch_flushed");
+    let git = engine(&[]);
+    // a second file with the same content needs no flush of its own
+    run(&case.seed, &["switch", "--quiet", "main"]);
+    case.sandbox.write_bytes(&case.seed, "again.bin", &big(1, 5_000));
+    case.sandbox.commit(&case.seed, "again");
+    let steps = |stops_at: Option<&'static str>| {
+        let (seen, file) = (Rc::new(RefCell::new(Vec::new())), case.seed.join("a.bin"));
+        let told = seen.clone();
+        let done = case.switch_with(&git, move |step| {
+            if step != "lfs:flush" && step != "lfs:folder" {
+                return None;
+            }
+            assert_eq!(std::fs::read(&file).unwrap(), big(1, 5_000), "{step}: the file is still there");
+            told.borrow_mut().push(step.to_string());
+            (stops_at == Some(step)).then_some(false)
+        });
+        (done, seen.take())
+    };
+    for (step, words) in [("lfs:flush", "only in the working folder"), ("lfs:folder", "could not be stored")] {
+        let before = case.state();
+        let error = format!("{:#}", steps(Some(step)).0.expect_err("a refusal"));
+        assert!(error.contains(words) && error.contains("nothing was changed"), "{error}");
+        assert!(before == case.state(), "{step}");
+    }
+    let (done, steps) = steps(None);
+    done.unwrap();
+    // `a.bin` (as `again.bin`), `gone.bin` and `small.bin`, then their names
+    let objects = steps.iter().take_while(|step| *step == "lfs:flush").count();
+    assert_eq!(objects, 3, "{steps:?}");
+    assert!(steps[objects..].iter().all(|step| step == "lfs:folder"), "{steps:?}");
+    // (a folder for each, one or more above them, `objects`, `lfs` and the Git folder)
+    assert!((7..=9).contains(&(steps.len() - objects)), "{steps:?}");
+}
+
+#[test]
+fn a_file_that_keeps_growing_is_not_stored_without_an_end() {
+    use std::io::Write;
+    let case = case("lfs_switch_grows");
+    let git = engine(&[]);
+    let (_, bytes) = case.stored().into_iter().find(|(_, bytes)| bytes.len() == 300_000).unwrap();
+    let object = case.objects().join(object_of(&case.seed, "main:gone.bin"));
+    std::fs::remove_file(object).unwrap();
+    let (path, parts) = (case.seed.join("gone.bin"), std::rc::Rc::new(std::cell::Cell::new(0)));
+    let (file, counted) = (path.clone(), parts.clone());
+    let refused = case.switch_with(&git, move |step| {
+        if step == "lfs:part" && counted.replace(counted.get() + 1) < 40 {
+            std::fs::File::options().append(true).open(&file).unwrap().write_all(&[7; 300_000]).unwrap();
+        }
+        None
+    });
+    let error = format!("{:#}", refused.expect_err("a refusal"));
+    assert!(error.contains("gone.bin (it was changed meanwhile)"), "{error}");
+    assert!(error.contains("nothing was changed"), "{error}");
+    assert!(parts.get() <= 3, "{} parts", parts.get());
+    assert!(std::fs::read(&path).unwrap().starts_with(&bytes));
+    assert_eq!(run(&case.seed, &["symbolic-ref", "--short", "HEAD"]).trim(), "main");
+}
+
+/// `side` changes `huge.bin`, long enough to be copied while the proof reads it, and `run.bin`, which is executable there.
+#[cfg(target_os = "linux")]
+fn huge_case(name: &str) -> Case {
+    use std::os::unix::fs::PermissionsExt;
+    let case = case(name);
+    for (branch, seed) in [("main", 20), ("side", 30)] {
+        run(&case.seed, &["switch", "--quiet", branch]);
+        case.sandbox.write_bytes(&case.seed, "sub/huge.bin", &big(seed, 1_500_000));
+        case.sandbox.write_bytes(&case.seed, "sub/run.bin", &big(seed + 1, 1_600_000));
+        std::fs::set_permissions(case.seed.join("sub/run.bin"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        case.sandbox.commit(&case.seed, "huge");
+    }
+    run(&case.seed, &["switch", "--quiet", "main"]);
+    std::thread::sleep(Duration::from_millis(2_200)); // (younger objects are read again: Git's racy rule)
+    case
+}
+
+#[cfg(target_os = "linux")]
+impl Case {
+    /// The files of ours in `lfs/tmp`.
+    fn waiting(&self) -> Vec<PathBuf> {
+        let folder = self.seed.join(".git").join("lfs").join("tmp");
+        let all = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path());
+        all.filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("sgd-")).collect()
+    }
+
+    fn assert_huge(&self, seed: u8) {
+        assert!(std::fs::read(self.seed.join("sub/huge.bin")).unwrap() == big(seed, 1_500_000));
+        assert!(std::fs::read(self.seed.join("sub/run.bin")).unwrap() == big(seed + 1, 1_600_000));
+        assert_eq!(self.waiting(), Vec::<PathBuf>::new());
+    }
+}
+
+/// How often the files of a switch to `side` were written by a second read of the object.
+#[cfg(target_os = "linux")]
+fn second_reads(case: &Case, mut at: impl FnMut(&str) -> Option<bool> + 'static) -> (anyhow::Result<String>, usize) {
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counted = reads.clone();
+    let done = case.switch_with(&engine(&[]), move |step| {
+        counted.set(counted.get() + usize::from(step == "lfs:smudge"));
+        at(step)
+    });
+    (done, reads.get())
+}
+
+/// (a.bin, small.bin and folder/new.bin are too small for a copy, and an executable file is made as such)
+#[cfg(target_os = "linux")]
+const WITHOUT_A_COPY: usize = 4;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_large_object_is_read_once_for_its_file() {
+    use std::os::unix::fs::MetadataExt;
+    let case = huge_case("lfs_once");
+    let copies = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counted = copies.clone();
+    let (done, reads) = second_reads(&case, move |step| {
+        counted.set(counted.get() + usize::from(step == "lfs:full"));
+        None
+    });
+    done.unwrap();
+    assert_eq!((reads, copies.get()), (WITHOUT_A_COPY, 1), "and none is made for the executable file");
+    case.assert_huge(30);
+    let meta = |name: &str| std::fs::metadata(case.seed.join(name)).unwrap();
+    // (the text beside it was written in its folder)
+    std::fs::write(case.seed.join("sub/other"), "x").unwrap();
+    let (large, other) = (meta("sub/huge.bin"), meta("sub/other"));
+    assert_eq!((large.mode(), large.uid(), large.gid()), (other.mode(), other.uid(), other.gid()));
+    std::fs::remove_file(case.seed.join("sub/other")).unwrap();
+    case.assert_clean();
+}
+
+/// One line of an access list as the system keeps it: who, what, and no name.
+#[cfg(target_os = "linux")]
+fn entry(who: u16, may: u16) -> Vec<u8> {
+    [&who.to_le_bytes()[..], &may.to_le_bytes(), &u32::MAX.to_le_bytes()].concat()
+}
+
+/// False: the disk has no such lists.
+#[cfg(target_os = "linux")]
+fn gives_list(folder: &Path, list: &[u8]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(folder.as_os_str().as_bytes()).unwrap();
+    let kind = c"system.posix_acl_default";
+    // SAFETY: two NUL-terminated names and a list of the length given, which all outlive the call.
+    unsafe { libc::setxattr(name.as_ptr(), kind.as_ptr(), list.as_ptr().cast(), list.len(), 0) == 0 }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_copy_that_cannot_be_made_or_used_is_no_loss() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    // it can't be written
+    let case = huge_case("lfs_once_unmade");
+    let (done, reads) = second_reads(&case, |step| (step == "lfs:copy").then_some(false));
+    done.unwrap();
+    assert_eq!(reads, WITHOUT_A_COPY + 1);
+    case.assert_huge(30);
+    // somebody writes to it before it gets its name, and sets its time back
+    let case = huge_case("lfs_once_touched");
+    let folder = case.seed.join(".git").join("lfs").join("tmp");
+    let mut touched = false;
+    let (done, reads) = second_reads(&case, move |step| {
+        if step == "worktree:create:sub/huge.bin" {
+            for entry in std::fs::read_dir(&folder).unwrap().flatten() {
+                if entry.metadata().unwrap().len() == 1_500_000 {
+                    let time = entry.metadata().unwrap().modified().unwrap();
+                    let mut file = std::fs::File::options().write(true).open(entry.path()).unwrap();
+                    file.write_all(b"theirs").unwrap();
+                    file.set_modified(time).unwrap();
+                    touched = true;
+                }
+            }
+            assert!(touched, "the premise: there is a copy");
+        }
+        None
+    });
+    done.unwrap();
+    assert_eq!(reads, WITHOUT_A_COPY + 1);
+    case.assert_huge(30);
+    // the disk has no room for the copies beside the old files
+    let case = huge_case("lfs_once_no_room");
+    let (done, reads) = second_reads(&case, |step| (step == "lfs:ahead").then_some(false));
+    done.unwrap();
+    assert_eq!(reads, WITHOUT_A_COPY + 1);
+    case.assert_huge(30);
+    // the folder hands an access list on to its files: owner rwx, group r-x, others none
+    let case = huge_case("lfs_once_list");
+    let list = [&2u32.to_le_bytes()[..], &entry(1, 7), &entry(4, 5), &entry(0x20, 0)].concat();
+    if gives_list(&case.seed.join("sub"), &list) {
+        let (done, reads) = second_reads(&case, |_| None);
+        done.unwrap();
+        assert_eq!(reads, WITHOUT_A_COPY + 1);
+        case.assert_huge(30);
+        let mode = std::fs::metadata(case.seed.join("sub/huge.bin")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640, "as a file that is made there");
+    } else {
+        eprintln!("skipped: this disk has no access lists");
+    }
+    // the folder gives its files its group
+    let case = huge_case("lfs_once_group");
+    std::fs::set_permissions(case.seed.join("sub"), std::fs::Permissions::from_mode(0o2755)).unwrap();
+    let (done, reads) = second_reads(&case, |_| None);
+    done.unwrap();
+    assert_eq!(reads, WITHOUT_A_COPY + 1);
+    case.assert_huge(30);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_copy_goes_when_the_switch_is_refused_or_cancelled() {
+    let case = huge_case("lfs_once_refused");
+    std::fs::remove_file(case.objects().join(object_of(&case.seed, "side:folder/new.bin"))).unwrap();
+    let before = case.state();
+    let made = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counted = made.clone();
+    let (refused, _) = second_reads(&case, move |step| {
+        counted.set(counted.get() + usize::from(step == "lfs:full"));
+        None
+    });
+    let error = format!("{:#}", refused.expect_err("a refusal"));
+    assert!(error.contains("folder/new.bin") && error.contains("nothing was changed"), "{error}");
+    assert!(made.get() >= 1, "the premise: a copy was made");
+    assert!(before == case.state());
+    assert_eq!(case.waiting(), Vec::<PathBuf>::new());
+
+    let case = huge_case("lfs_once_cancelled");
+    let (before, cancel) = (case.state(), Cancel::new());
+    let cancels = cancel.clone();
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |step| {
+        if step == "lfs:part" {
+            cancels.cancel();
+        }
+        None
+    })));
+    let git = engine(&[]);
+    let done = git.switch(&git.open(&case.seed).unwrap(), "side", None, &cancel);
+    sgd_core::native_write::set_failpoint(None);
+    assert!(done.is_err());
+    assert!(before == case.state());
+    assert_eq!(case.waiting(), Vec::<PathBuf>::new());
+}
+
 /// The same when no attribute names Git LFS any more and Git takes the files for unchanged: the entry is still a pointer.
 #[test]
 fn the_only_copy_is_stored_also_when_the_attribute_has_gone() {
@@ -1055,10 +1303,11 @@ fn a_second_proof_does_not_read_the_objects_again() {
     run(&case.seed, &["config", "--unset", "core.hooksPath"]);
     common::write_hook(case.seed.join(".git").join("hooks").join("reference-transaction"), script.join("\n") + "\n")
         .unwrap();
-    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
-    let seen = reads.clone();
+    let (reads, flushed) = <(std::rc::Rc<std::cell::Cell<usize>>, std::rc::Rc<std::cell::Cell<usize>>)>::default();
+    let (seen, settled) = (reads.clone(), flushed.clone());
     sgd_core::native_write::set_failpoint(Some(Box::new(move |name| {
         seen.set(seen.get() + usize::from(name == "lfs:read"));
+        settled.set(settled.get() + usize::from(name == "lfs:flush"));
         None
     })));
     let switched = case.switch(&git, "side");
@@ -1067,6 +1316,7 @@ fn a_second_proof_does_not_read_the_objects_again() {
     assert!(case.seed.join(".git").join("once").exists(), "the premise: the index was changed under way");
     // three that are written, three whose files go
     assert_eq!(reads.get(), 6);
+    assert_eq!(flushed.get(), 3, "and those three are flushed once");
     assert_eq!(status(&case.seed), "A  staged.txt\n");
 }
 

@@ -7,16 +7,21 @@
 //! same id and count. When all pass, all are right, from the innermost folder outwards. The nodes can be looked at in any
 //! order, so several threads do it. If one fails, nothing that was remembered counts.
 
+use super::worktree_writer;
+use crate::Cancel;
 use crate::cache_tree::{MAX_DEPTH, Node, parse};
 use crate::file_mode;
 use crate::object_id::Format;
 use git2::{Error, Index, IndexViews, ObjectType, Odb, Oid, Repository};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const LINK: u32 = 0o120000;
 const GITLINK: u32 = 0o160000;
 const INTENT_TO_ADD: u16 = 1 << 13;
 /// Fewer entries than this are proved by one thread: at 20,000 four took longer on a busy computer, at 100,000 less.
 const ONE_THREAD: usize = 30_000;
+/// The objects of fewer files than this are looked at by the calling thread, without a second handle of the repository.
+const ONE_LOOKER: usize = 256;
 
 struct Entry<'i> {
     path: &'i [u8],
@@ -45,6 +50,11 @@ impl From<Error> for Stop {
 /// its trees is right afterwards, whatever it was. With conflicts it is libgit2's error. `proved`: it is known to be right
 /// already.
 pub(crate) fn write(repo: &Repository, index: &mut Index, proved: bool) -> Result<Oid, Error> {
+    write_unless(repo, index, proved, &Cancel::new())
+}
+
+/// [`write`], which ends with an error and no tree written when it is cancelled during the look at the files' objects.
+pub(crate) fn write_unless(repo: &Repository, index: &mut Index, proved: bool, cancel: &Cancel) -> Result<Oid, Error> {
     let remembered = index.tree_cache()?;
     let ids = Format::of(repo)?;
     let odb = repo.odb()?;
@@ -58,7 +68,8 @@ pub(crate) fn write(repo: &Repository, index: &mut Index, proved: bool) -> Resul
         node = None;
     }
     let mut walk = Walk { repo, ids, odb: &odb, fits: true, depth: 0 };
-    let made = walk.folder(b"", &entries, 0, node.as_ref());
+    let made = files_are_there(repo, &odb, &entries, node.as_ref(), cancel)
+        .and_then(|()| walk.folder(b"", &entries, 0, node.as_ref()));
     // (the entries are the index's own, which is changed below)
     drop(entries);
     drop(views);
@@ -74,6 +85,80 @@ pub(crate) fn write(repo: &Repository, index: &mut Index, proved: bool) -> Resul
             index.write_tree_to(repo)
         }
         Err(Stop::Failed(error)) => Err(error),
+    }
+}
+
+/// Looks, before a tree is written, at the object of every file whose folder the index does not remember: it has to be there
+/// and to be a blob. (Git asks whether it is there, and writes a tree that names an object of another type.) Each may be a file
+/// to open, so several threads look when that is sooner. The error has Git's words for one that is missing.
+fn files_are_there(
+    repo: &Repository,
+    odb: &Odb,
+    entries: &[Entry<'_>],
+    root: Option<&Node>,
+    cancel: &Cancel,
+) -> Result<(), Stop> {
+    let mut files = Vec::new();
+    files_to_make(entries, 0, root, 0, &mut files);
+    if files.iter().any(|entry| entry.stage != 0 || entry.id.is_zero()) {
+        return Err(Stop::NotATree);
+    }
+    let is_blob = |odb: &Odb, id: Oid| odb.read_header(id).is_ok_and(|(_, kind)| kind == ObjectType::Blob);
+    let mut looks = vec![None; files.len()];
+    if files.len() >= ONE_LOOKER {
+        let stop = AtomicBool::new(false);
+        let folder = repo.path().to_path_buf();
+        let open = || Repository::open(&folder).ok();
+        let look = |repo: &mut Option<Repository>, entry: &&Entry<'_>| {
+            let there = !cancel.is_cancelled()
+                && super::failpoint("tree:object").is_ok()
+                && repo.as_ref().and_then(|repo| repo.odb().ok()).is_some_and(|odb| is_blob(&odb, entry.id));
+            if !there {
+                stop.store(true, Ordering::Relaxed);
+            }
+            there
+        };
+        looks = worktree_writer::parallel_chunked(&files, &stop, open, look, &|| {}, 64);
+        if cancel.is_cancelled() {
+            return Err(Stop::Failed(Error::from_str("cancelled")));
+        }
+    }
+    // (what no thread has found there is looked at here: the first one in the order of the paths is named)
+    for (entry, _) in files.iter().zip(looks).filter(|(_, look)| *look != Some(true)) {
+        if !is_blob(odb, entry.id) {
+            let path = String::from_utf8_lossy(entry.path);
+            let why = format!("invalid object {:o} {} for '{path}'", entry.mode, entry.id);
+            return Err(Stop::Failed(Error::from_str(&why)));
+        }
+    }
+    Ok(())
+}
+
+/// The files in the folders whose trees `node` does not remember. (A remembered tree has remembered ones below it.)
+fn files_to_make<'e>(
+    entries: &'e [Entry<'e>],
+    cut: usize,
+    node: Option<&Node>,
+    depth: usize,
+    files: &mut Vec<&'e Entry<'e>>,
+) {
+    if depth > MAX_DEPTH || node.is_some_and(|node| node.entries >= 0) {
+        return;
+    }
+    let mut at = 0;
+    while let Some(entry) = entries.get(at) {
+        let Some(slash) = entry.path[cut..].iter().position(|byte| *byte == b'/') else {
+            if entry.mode != GITLINK {
+                files.push(entry);
+            }
+            at += 1;
+            continue;
+        };
+        let (folder, name) = (&entry.path[..cut + slash + 1], &entry.path[cut..cut + slash]);
+        let end = at + count_below(&entries[at..], folder);
+        let node = node.and_then(|node| node.child(name, usize::MAX));
+        files_to_make(&entries[at..end], folder.len(), node, depth + 1, files);
+        at = end;
     }
 }
 
@@ -359,7 +444,8 @@ impl Walk<'_> {
         // (as Git: a file whose object is missing ends the write where its folder's tree is made, and is not looked at
         // where the tree is known; a submodule's commit is never looked at)
         let there = self.odb.exists(id);
-        if !(right && there) {
+        // (those of a folder that is not remembered were looked at before)
+        if remembered.is_some() && !(right && there) {
             let mut files = entries.iter().filter(|entry| !entry.path[cut..].contains(&b'/') && entry.mode != GITLINK);
             if !files.all(|entry| self.odb.read_header(entry.id).is_ok_and(|(_, kind)| kind == ObjectType::Blob)) {
                 return Err(Stop::NotATree);

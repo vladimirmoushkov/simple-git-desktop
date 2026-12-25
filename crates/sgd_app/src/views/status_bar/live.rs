@@ -4,7 +4,7 @@
 //!   (at most 520 px, trimmed), a determinate 120 × 3 bar with its percent where Git reports progress, and Cancel while
 //!   the operation can be cancelled (`workspace.cancelOperation`).
 //! - Error: the warning icon, the headline (at most 640 px, trimmed; its tooltip is the full text), Details
-//!   (`workspace.showErrorDetails`) and a Dismiss icon button ("Dismiss the error"). It stays until it is dismissed
+//!   (`workspace.showErrorDetails`), a button that does something about it where there is one ("Bring them back"), and a Dismiss icon button ("Dismiss the error"). It stays until it is dismissed
 //!   or the next operation starts.
 //!
 //! The left part's path stays where it is while this part works.
@@ -12,10 +12,11 @@
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt as _, App, IntoElement, ParentElement, SharedString, Styled, Transformation, Window, div,
-    percentage, prelude::*, px,
+    Animation, AnimationExt as _, App, Entity, IntoElement, ParentElement, SharedString, Styled, Transformation,
+    Window, div, percentage, prelude::*, px,
 };
 use sgd_workspace::commands::workspace_commands;
+use sgd_workspace::operations::OperationTracker;
 use sgd_workspace::shell::StatusViewModel;
 
 use super::{ChromeButton, Focuses, Shape, icon_glyph};
@@ -33,6 +34,7 @@ struct Busy {
 struct Failure {
     text: SharedString,
     tooltip: SharedString,
+    action: Option<ChromeButton>,
     details: ChromeButton,
     dismiss: ChromeButton,
 }
@@ -44,7 +46,13 @@ pub(super) struct Right {
 }
 
 impl Right {
-    pub(super) fn of(status: &StatusViewModel, focus: &Focuses, _window: &Window, cx: &App) -> Right {
+    pub(super) fn of(
+        status: &StatusViewModel,
+        operations: &Entity<OperationTracker>,
+        focus: &Focuses,
+        _window: &Window,
+        cx: &App,
+    ) -> Right {
         let busy = status.is_busy().then(|| Busy {
             text: status.busy_text().clone(),
             progress: status
@@ -66,6 +74,24 @@ impl Right {
         let error = status.is_error().then(|| Failure {
             text: status.error_text().clone(),
             tooltip: status.error_tooltip().clone(),
+            // (the notice's first button is never drawn beside an error: they share the focus handle)
+            action: status.error_action().map(|action| {
+                let mut a11y = A11y::button(action.label.clone());
+                if let Some(tooltip) = &action.tooltip {
+                    a11y = a11y.help(tooltip.clone());
+                }
+                let operations = operations.clone();
+                let button =
+                    ChromeButton::new("error-action", &focus.notice[0], Shape::Text, action.label.clone(), a11y)
+                        .probe("status:error-action")
+                        .on_press(move |window, cx| {
+                            operations.update(cx, |tracker, cx| tracker.run_error_action(window, cx));
+                        });
+                match &action.tooltip {
+                    Some(tooltip) => button.tooltip(tooltip.clone()),
+                    None => button,
+                }
+            }),
             details: ChromeButton::bound(
                 "error-details",
                 &focus.details,
@@ -192,6 +218,7 @@ fn error_row(error: Failure, palette: &Palette) -> gpui::Div {
                 .child(probe("status:error"))
                 .child(error.text),
         )
+        .children(error.action)
         .child(error.details)
         .child(error.dismiss)
 }

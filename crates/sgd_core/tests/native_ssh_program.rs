@@ -1990,8 +1990,9 @@ fn a_push_cancelled_while_its_pack_is_made_and_while_it_is_sent_says_which() {
     run_git(&source, &["-c", "core.looseCompression=0", "add", "."]);
     run_git(&source, &["commit", "--quiet", "-m", "large"]);
     let before = references(&bare);
-    for sending in [false, true] {
-        let what = if sending { "sending" } else { "packing" };
+    // A report without a total comes before the pack is made. The first one with a total comes when the server has the names of
+    // the references and nothing of the pack yet, so it changes nothing. The second comes after the pack's first bytes went out.
+    for (what, at) in [("packing", 0), ("nothing sent", 1), ("sending", 2)] {
         // (a setting the engine cannot follow itself, so it starts the program)
         let setting = "Match exec \"true\"\n  Compression no\n";
         reset_ssh_config(setting);
@@ -1999,13 +2000,22 @@ fn a_push_cancelled_while_its_pack_is_made_and_while_it_is_sent_says_which() {
         let git = client.engine();
         let location = git.open(&source).unwrap();
         let (cancel, asked) = (Cancel::new(), std::sync::Mutex::new(None));
+        let with_total = std::cell::Cell::new(0);
         let progress = |report: Progress| {
-            let mut asked = asked.lock().unwrap();
-            // (the reports of what was sent have a total)
-            if report.phase != "Writing objects" || asked.is_some() || sending != report.total.is_some() {
+            if report.phase != "Writing objects" {
                 return;
             }
-            let wait = Duration::from_millis(if sending { 0 } else { 300 });
+            with_total.set(with_total.get() + i32::from(report.total.is_some()));
+            let mut asked = asked.lock().unwrap();
+            if asked.is_some() || with_total.get() != at {
+                return;
+            }
+            if at > 0 {
+                *asked = Some(Instant::now());
+                cancel.cancel();
+                return;
+            }
+            let wait = Duration::from_millis(300);
             *asked = Some(Instant::now() + wait);
             let cancel = cancel.clone();
             std::thread::spawn(move || {
@@ -2019,10 +2029,12 @@ fn a_push_cancelled_while_its_pack_is_made_and_while_it_is_sent_says_which() {
         let error = ended.expect_err(what);
         println!("EVIDENCE|cancel: {what} through ssh: {} ms: {error}", late.as_millis());
         assert!(late < Duration::from_millis(300), "{what}: {late:?}");
-        if sending {
-            assert_eq!(push_unsure(&error).map(|unsure| &unsure.end), Some(&PushEnd::Cancelled), "{error:#}");
+        if at == 2 {
+            assert_eq!(push_unsure(&error).map(|unsure| &unsure.end), Some(&PushEnd::Cancelled), "{what}: {error:#}");
         } else {
-            assert!(is_cancelled(&error), "{error:#}");
+            assert_eq!(with_total.get(), at, "{what}: the push was further than this case wants");
+            assert!(is_cancelled(&error), "{what}: {error:#}");
+            assert!(push_unsure(&error).is_none(), "{what}: {error:#}");
         }
         std::thread::sleep(Duration::from_millis(100));
         let started = client.started();

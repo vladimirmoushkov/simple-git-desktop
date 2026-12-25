@@ -761,8 +761,16 @@ static ssize_t openssl_read(git_stream *stream, void *data, size_t len)
 
 	st->io_error = 0;
 
-	if ((ret = SSL_read(st->ssl, data, len)) <= 0)
+	if ((ret = SSL_read(st->ssl, data, len)) <= 0) {
+		/*
+		 * Simple Git Desktop: README.md, patch 91. The other side said
+		 * that this is the end, which a cut connection does not say.
+		 */
+		if (!st->io_error && SSL_get_error(st->ssl, ret) == SSL_ERROR_ZERO_RETURN)
+			return 0;
+
 		return openssl_failed(st, ret);
+	}
 
 	return ret;
 }

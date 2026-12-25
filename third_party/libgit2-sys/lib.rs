@@ -2859,6 +2859,8 @@ extern "C" {
     ) -> c_int;
     // (added by Simple Git Desktop: README.md, patch 60)
     pub fn git_remote_set_ask_for_all(remote: *mut git_remote, ask_for_all: c_int);
+    // (added by Simple Git Desktop: README.md, patch 88)
+    pub fn git_remote_set_take_cuts(remote: *mut git_remote, take_cuts: c_int);
     pub fn git_remote_connect_options_dispose(opts: *mut git_remote_connect_options);
     pub fn git_remote_connected(remote: *const git_remote) -> c_int;
     pub fn git_remote_disconnect(remote: *mut git_remote) -> c_int;

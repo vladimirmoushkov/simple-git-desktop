@@ -56,9 +56,45 @@ fn assert_same_entries(rig: &Rig, what: &str) {
     assert_eq!(read(&rig.pair.git), read(&rig.pair.native), "{what}: the index files differ");
 }
 
+/// The paths whose entries differ in what a commit takes from them, in the order of their names.
+fn recorded(before: &RawIndex, after: &RawIndex) -> Vec<String> {
+    let rows = |index: &RawIndex| -> std::collections::BTreeSet<(String, String)> {
+        let row = |entry: &crate::rawindex::RawEntry| {
+            (entry.path.clone(), format!("{:o} {} {} {}", entry.mode, entry.oid, entry.stage, entry.intent_to_add))
+        };
+        index.entries.iter().map(row).collect()
+    };
+    let (before, after) = (rows(before), rows(after));
+    let names: std::collections::BTreeSet<&String> =
+        before.symmetric_difference(&after).map(|(path, _)| path).collect();
+    names.into_iter().cloned().collect()
+}
+
+/// Stages with both routes. A call that stages only a part of what it names first says which part, in a sentence of its own
+/// that Git does not have: it is checked here, by what changed in the index, and taken off, so that the rest is compared
+/// with Git's words.
+fn run_stage(rig: &Rig, files: &[Change]) -> (Outcome, Outcome) {
+    let index = || RawIndex::read(&git_dir(&rig.pair.native).join("index")).unwrap();
+    let before = index();
+    let (git, native) = rig.run_stage(files);
+    let Outcome::Git { code: 1, message } = &native else { return (git, native) };
+    let on = git_try(&rig.pair.native, &["config", "--type=bool", "core.sparseCheckout"]).text().contains("true");
+    let sentence = match &recorded(&before, &index())[..] {
+        [one] if on => format!("'{one}' was staged, but not everything that was asked for:\n"),
+        [one, two] if on => format!("'{one}' and '{two}' were staged, but not everything that was asked for:\n"),
+        more if on && !more.is_empty() => {
+            format!("{} files were staged, but not everything that was asked for:\n", more.len())
+        }
+        _ => String::new(),
+    };
+    let rest = message.strip_prefix(&sentence);
+    let rest = rest.unwrap_or_else(|| panic!("{message:?} does not begin with {sentence:?}")).to_string();
+    (git, Outcome::Git { code: 1, message: rest })
+}
+
 fn stage(rig: &Rig, what: &str, files: &[Change]) -> Outcome {
     let before = worktree_files(&rig.pair.native);
-    let (git, native) = rig.run_stage(files);
+    let (git, native) = run_stage(rig, files);
     finish(rig, what, git, native, &before)
 }
 
@@ -207,6 +243,33 @@ fn paths_outside_by_name_in_every_form() {
         stage(&rig, &format!("advice {advice}"), &paths(&["out/c.txt", "out/z.txt"]));
     }
     assert_nothing_lost(&rig, "stages by name");
+}
+
+/// A call that is done only in part says first what is staged: one or two names, from three on the number.
+#[test]
+fn a_part_that_is_staged_is_named_before_gits_list() {
+    for (inside, sentence) in [
+        (&[][..], None),
+        (&["in/a.txt"], Some("'in/a.txt' was staged, but")),
+        (&["top.txt", "in/a.txt"], Some("'in/a.txt' and 'top.txt' were staged, but")),
+        (&["top.txt", "in/a.txt", "in/deep/b.txt"], Some("3 files were staged, but")),
+    ] {
+        let rig = cone_rig("sp_in_part");
+        rig.both(|d| {
+            inside.iter().for_each(|name| write(d, name, "changed\n"));
+            write(d, "out/new.txt", "new\n");
+        });
+        let names = paths(&[inside, &["out/new.txt"]].concat());
+        let native = rig.native.stage_cancellable(&location(&rig.pair.native), &names, &Cancel::new());
+        let said = format!("{:#}", native.unwrap_err());
+        let git = "The following paths and/or pathspecs matched paths that exist\noutside of your sparse-checkout";
+        match sentence {
+            Some(sentence) => {
+                assert!(said.starts_with(sentence) && said.contains(&format!("asked for:\n{git}")), "{said}")
+            }
+            None => assert!(said.starts_with(git), "{said}"),
+        }
+    }
 }
 
 /// A new file in the place of a folder that is outside: Git stages it and drops every entry below it without a word. The
@@ -934,7 +997,7 @@ fn generated_writes_in_a_sparse_checkout_end_as_gits() {
             rig.both(|d| date(&git_dir(d).join("index"), index_time));
             let before = (index_bytes(&rig.pair.native), worktree_files(&rig.pair.native));
             let (git, native) = match action {
-                0..=2 => rig.run_stage(&files),
+                0..=2 => run_stage(&rig, &files),
                 3 => rig.run_unstage(&files),
                 4 => {
                     run_commit(&rig, &what, T0 + 5000 + step);

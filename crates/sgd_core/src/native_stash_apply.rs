@@ -904,7 +904,7 @@ pub(crate) fn apply_commit(
     {
         log_index_reset(git, location, &repo, head, &mut hooks, cancel)?;
     }
-    let token = proved?;
+    let mut token = proved?;
     step("stash-apply:proved")?;
     cancel.check()?;
 
@@ -928,6 +928,7 @@ pub(crate) fn apply_commit(
     } else {
         None
     };
+    let cancel = &round.last_look(cancel, &mut token)?;
     let applied = match txn.move_files(token, None) {
         Ok(applied) => applied,
         Err(stopped) => {

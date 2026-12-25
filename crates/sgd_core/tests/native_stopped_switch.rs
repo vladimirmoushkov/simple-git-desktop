@@ -762,3 +762,22 @@ fn a_squash_after_a_stop_takes_nothing_along() {
         assert_eq!(case.status(), "", "{step}");
     }
 }
+
+/// The process was killed while it wrote `a.txt`: the beginning of a text is no change of the person's, whichever way is taken.
+#[test]
+fn a_file_that_a_kill_cut_off_is_written_again_or_taken_back() {
+    for (begin, back) in [("a.txt of s", false), ("a.txt of s", true), ("", false), ("", true), ("a.txt of m", true)] {
+        let case = Case::new("stopped_cut");
+        let main = case.read("a.txt");
+        case.stop_switch("worktree:index");
+        case.change_record(|line| !line.starts_with("wrote "));
+        assert!("a.txt of side\n".starts_with(begin) || main.starts_with(begin), "{main}");
+        case.write("a.txt", begin);
+        match back {
+            true => assert_eq!(case.back().unwrap(), Vec::<String>::new(), "{begin:?}"),
+            false => drop(case.switch("side").unwrap()),
+        }
+        assert_eq!(case.status(), "", "{begin:?} {back}");
+        assert_eq!(case.read("a.txt"), if back { main } else { "a.txt of side\n".to_string() });
+    }
+}

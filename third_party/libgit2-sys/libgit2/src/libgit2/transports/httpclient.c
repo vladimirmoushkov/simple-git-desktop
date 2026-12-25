@@ -142,6 +142,9 @@ struct git_http_client {
 	         request_ended : 1;
 	http_client_state kept_state;
 
+	/* Simple Git Desktop: "not yet", so often for this request (patch 90) */
+	size_t interim_answers;
+
 	/* Simple Git Desktop: when the last byte came (git_time_monotonic) */
 	uint64_t last_read;
 
@@ -442,6 +445,15 @@ static int on_headers_complete(git_http_parser *parser)
 	                                                  ctx->response);
 
 	if (ctx->response->content_length || ctx->response->chunked)
+		ctx->client->state = READING_BODY;
+	/*
+	 * Simple Git Desktop: README.md, patch 91. The body goes on until the
+	 * connection ends. (Of a refusal nothing more is wanted, and what a
+	 * proxy says to CONNECT has no body.)
+	 */
+	else if (ctx->response->status == GIT_HTTP_STATUS_OK &&
+	         ctx->client->current_server == SERVER &&
+	         git_http_parser_needs_eof(parser))
 		ctx->client->state = READING_BODY;
 	else
 		ctx->client->state = DONE;
@@ -1083,6 +1095,36 @@ GIT_INLINE(int) server_create_stream(git_http_server *server)
 	return -1;
 }
 
+/*
+ * Simple Git Desktop: README.md, patch 90. A server or a proxy may say "not
+ * yet" (100, 103) before its answer, unasked, whenever it likes and more than
+ * once. After 101 nothing follows that is HTTP, so that one is an answer.
+ */
+#define GIT_HTTP_INTERIM_MAX 100
+
+GIT_INLINE(bool) is_interim(const git_http_response *response)
+{
+	return response->status >= 100 && response->status < 200 &&
+	       response->status != 101;
+}
+
+/* Nothing it said stays: not a length, not a type, not a question. */
+static int forget_interim(git_http_client *client, git_http_response *response)
+{
+	git_http_response_dispose(response);
+	reset_parser(client);
+	client->state = SENT_REQUEST;
+
+	if (++client->interim_answers > GIT_HTTP_INTERIM_MAX) {
+		git_error_set(GIT_ERROR_HTTP, "too many interim answers");
+		return -1;
+	}
+
+	return 0;
+}
+
+static int read_head(git_http_response *response, git_http_client *client);
+
 GIT_INLINE(void) save_early_response(
 	git_http_client *client,
 	git_http_response *response)
@@ -1441,6 +1483,11 @@ GIT_INLINE(int) client_read_and_parse(git_http_client *client)
 		return -1;
 	}
 
+	/* Simple Git Desktop: that was the end of the body (patch 91) */
+	else if (!parsed_len && client->state == DONE) {
+		return 0;
+	}
+
 	/* recv returned 0, the server hung up on us */
 	else if (!parsed_len) {
 		git_error_set(GIT_ERROR_HTTP, "unexpected EOF");
@@ -1508,6 +1555,7 @@ int git_http_client_send_request(
 	client->was_closed = 0;
 	client->is_push = request->is_push;
 	client->request_ended = 0;
+	client->interim_answers = 0;
 
 	/* If we're waiting for proxy auth, don't sending more requests. */
 	if (client->state == HAS_EARLY_RESPONSE)
@@ -1536,7 +1584,7 @@ int git_http_client_send_request(
 	client->state = SENT_REQUEST;
 
 	if (request->expect_continue) {
-		if ((error = git_http_client_read_response(&response, client)) < 0 ||
+		if ((error = read_head(&response, client)) < 0 ||
 		    (error = git_http_client_skip_body(client)) < 0)
 			goto done;
 
@@ -1619,8 +1667,18 @@ bool git_http_client_was_answered(git_http_client *client, bool failed)
 		int error;
 
 		client->state = SENT_REQUEST;
-		error = git_http_client_read_response(&response, client);
+		error = read_head(&response, client);
 		client->kept_state = client->state;
+
+		if (!error && is_interim(&response)) {
+			/* (after too many, reading the answer says so) */
+			error = forget_interim(client, &response);
+			client->state = SENDING_BODY;
+
+			if (!error)
+				continue;
+		}
+
 		client->state = SENDING_BODY;
 
 		if (error < 0) {
@@ -1628,13 +1686,6 @@ bool git_http_client_was_answered(git_http_client *client, bool failed)
 			git_http_response_dispose(&response);
 			git_error_clear();
 			break;
-		}
-
-		if (response.status < GIT_HTTP_STATUS_OK) {
-			/* "go on", which nobody asked for */
-			git_http_response_dispose(&response);
-			reset_parser(client);
-			continue;
 		}
 
 		git_http_response_dispose(&client->early_response);
@@ -1646,7 +1697,8 @@ bool git_http_client_was_answered(git_http_client *client, bool failed)
 		git_error_restore(failure);
 
 	client->request_ended = client->has_kept &&
-		(failed || client->early_response.status >= 300);
+		(failed || client->early_response.status >= 300 ||
+		 client->early_response.status < GIT_HTTP_STATUS_OK);
 
 	return client->request_ended;
 }
@@ -1727,7 +1779,6 @@ int git_http_client_read_response(
 	git_http_response *response,
 	git_http_client *client)
 {
-	http_parser_context parser_context = {0};
 	int error;
 
 	GIT_ASSERT_ARG(response);
@@ -1739,7 +1790,7 @@ int git_http_client_read_response(
 
 			if (!client->is_push ||
 			    !git_http_client_was_answered(client, true))
-				goto done;
+				return error;
 
 			git_error_clear();
 		} else if (client->is_push) {
@@ -1764,6 +1815,21 @@ int git_http_client_read_response(
 		client->state = DONE;
 		return 0;
 	}
+
+	/* Simple Git Desktop: 0, as the callers look at the answer then */
+	while ((error = read_head(response, client)) == 0 && is_interim(response)) {
+		if ((error = forget_interim(client, response)) < 0)
+			break;
+	}
+
+	return error;
+}
+
+/* Reads the next head there is, whatever its status. */
+static int read_head(git_http_response *response, git_http_client *client)
+{
+	http_parser_context parser_context = {0};
+	int error;
 
 	if (client->state != SENT_REQUEST) {
 		git_error_set(GIT_ERROR_HTTP, "client is in invalid state");
@@ -1796,6 +1862,7 @@ int git_http_client_read_response(
 	}
 
 	GIT_ASSERT(client->state == READING_BODY || client->state == DONE);
+	error = 0;
 
 done:
 	git_str_dispose(&parser_context.parse_header_name);

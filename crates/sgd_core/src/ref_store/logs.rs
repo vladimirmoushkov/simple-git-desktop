@@ -18,6 +18,21 @@ pub(crate) fn remove_log(repo: &Repository, full_name: &str) {
     refs::remove_empty_folders(&logs, full_name);
 }
 
+/// Takes back the reference `full_name` that this program has just made with the value `id`, and its log. When it has another
+/// value by now, or can't be deleted (somebody holds its lock), it stays, and so does its log.
+pub(crate) fn take_back_ref(repo: &Repository, full_name: &str, id: Oid, operation: &str) {
+    match repo.find_reference(full_name) {
+        Ok(reference) => {
+            if reference.target() != Some(id) || refs::delete_ref(repo, full_name, id, operation).is_err() {
+                return;
+            }
+        }
+        Err(error) if error.code() == git2::ErrorCode::NotFound => {}
+        Err(_) => return,
+    }
+    remove_log(repo, full_name);
+}
+
 /// A reflog written to a file of its own before any ref changes, and moved into place when its ref exists. Dropped
 /// normally it removes itself; after a failure that left it as the only copy of a reflog, `keep` leaves it, and a
 /// process that dies leaves it too.
@@ -129,4 +144,44 @@ pub(crate) fn log_identity(who: &Signature<'_>) -> String {
         offset.abs() / 60,
         offset.abs() % 60
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_log_goes_only_with_its_reference() {
+        let folder = std::env::temp_dir().join(format!("sgd-take-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let repo = Repository::init_bare(&folder).unwrap();
+        repo.config().unwrap().set_bool("core.logAllRefUpdates", true).unwrap();
+        let who = Signature::new("t", "t@example.invalid", &git2::Time::new(1_700_000_000, 0)).unwrap();
+        let tree = repo.find_tree(repo.treebuilder(None).unwrap().write().unwrap()).unwrap();
+        let [ours, theirs] = ["ours", "theirs"].map(|text| repo.commit(None, &who, &who, text, &tree, &[]).unwrap());
+        repo.set_head("refs/heads/none").unwrap();
+        repo.config().unwrap().set_str("user.name", "t").unwrap();
+        repo.config().unwrap().set_str("user.email", "t@example.invalid").unwrap();
+        let name = "refs/heads/a/new";
+        let log = log_file(repo.commondir(), name);
+        let is_there = || (repo.find_reference(name).is_ok(), log.is_file());
+
+        repo.reference(name, ours, false, "made").unwrap();
+        assert_eq!(is_there(), (true, true));
+        let lock = folder.join(format!("{name}.lock"));
+        std::fs::write(&lock, "").unwrap();
+        take_back_ref(&repo, name, ours, "test");
+        assert_eq!(is_there(), (true, true), "its lock is held");
+        std::fs::remove_file(&lock).unwrap();
+
+        repo.reference(name, theirs, true, "moved").unwrap();
+        take_back_ref(&repo, name, ours, "test");
+        assert_eq!(is_there(), (true, true), "somebody has moved it");
+
+        take_back_ref(&repo, name, theirs, "test");
+        assert_eq!(is_there(), (false, false));
+        assert!(!folder.join("logs/refs/heads/a").exists());
+        drop(tree);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }

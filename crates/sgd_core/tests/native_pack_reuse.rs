@@ -590,6 +590,93 @@ fn the_settings_for_packs_are_kept() {
     }
 }
 
+/// Two large files that have nothing in common: comparing them is one piece of work, and so is compressing each. A cancel ends it
+/// halfway (libgit2 patch 89). How late it may be is counted against the whole push, so a slow machine changes nothing.
+#[test]
+fn a_cancel_ends_the_work_on_a_large_object() {
+    // (it starts threads, which another test counts)
+    let _one = THREADS.lock().unwrap_or_else(|broken| broken.into_inner());
+    let sandbox = Sandbox::new("pack_reuse_cancel_large");
+    let work = sandbox.init("work");
+    for file in 1..=2_u64 {
+        let mut state = file;
+        let lines = std::iter::repeat_with(|| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            format!("{state:016x}\n")
+        });
+        sandbox.write(&work, &format!("large-{file}.txt"), &lines.take(500_000).collect::<String>());
+    }
+    sandbox.commit(&work, "two large files");
+    let ids: Vec<String> = (1..=2).map(|file| run(&work, &["rev-parse", &format!("main:large-{file}.txt")])).collect();
+    let content = read_all(&work, &ids);
+
+    let git = engine();
+    // (the comparing is most of the first; the compressing, on threads of its own, most of the second)
+    for (threads, compression) in [("1", "0"), ("8", "9")] {
+        run(&work, &["config", "pack.compression", compression]);
+        run(&work, &["config", "pack.threads", threads]);
+        let whole = remote(&sandbox, &work, &format!("whole-{threads}"));
+        let begun = std::time::Instant::now();
+        push(&work, &format!("whole-{threads}"), "main").unwrap();
+        let takes = begun.elapsed();
+        // (the upstream decides where the next one goes)
+        run(&work, &["branch", "--unset-upstream", "main"]);
+
+        let stopped = remote(&sandbox, &work, &format!("stopped-{threads}"));
+        let to = format!("stopped-{threads}");
+        let location = git.open(&work).unwrap();
+        let is_over = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // somebody else reads the same objects meanwhile: the cancel is not theirs
+            let reader = scope.spawn(|| {
+                let mut times = 0;
+                // (it ends by itself, too, when the test fails)
+                while !is_over.load(std::sync::atomic::Ordering::Relaxed) && begun.elapsed().as_secs() < 120 {
+                    assert!(read_all(&work, &ids) == content);
+                    times += 1;
+                }
+                times
+            });
+            for part in [15, 35, 55, 75] {
+                let (cancel, cancelled) = (Cancel::new(), std::sync::Mutex::new(None));
+                let ended = std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        std::thread::sleep(takes * part / 100);
+                        *cancelled.lock().unwrap() = Some(std::time::Instant::now());
+                        cancel.cancel();
+                    });
+                    let ended = git.push_with_progress(&location, "main", Some(&to), None, &cancel, None);
+                    ended.map_err(|error| (error, std::time::Instant::now()))
+                });
+                let at = cancelled.lock().unwrap().unwrap();
+                let Err((error, end)) = ended else {
+                    // (the push that was measured can have been a slow one, but not that slow)
+                    assert!(part > 35, "{threads} threads, {part} %: it arrived");
+                    break;
+                };
+                let late = end.saturating_duration_since(at);
+                println!("EVIDENCE|cancel at {part} % of {takes:?}, {threads} threads: {late:?} later: {error:#}");
+                let unsure = sgd_core::push_unsure(&error).map(|unsure| &unsure.end);
+                let is_cancel = sgd_core::is_cancelled(&error) || unsure == Some(&sgd_core::PushEnd::Cancelled);
+                assert!(is_cancel, "{threads} threads, {part} %: {error:#}");
+                assert!(late < takes / 4, "{threads} threads, {part} %: {late:?} of {takes:?}");
+                assert!(run(&stopped, &["for-each-ref"]).is_empty());
+                let left: Vec<_> =
+                    std::fs::read_dir(stopped.join("objects/pack")).unwrap().map(|e| e.unwrap().path()).collect();
+                assert!(left.is_empty(), "{left:?}");
+            }
+            is_over.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(reader.join().unwrap() > 0);
+        });
+
+        // the same push then sends the same pack
+        push(&work, &to, "main").unwrap();
+        arrived(&work, &stopped, "main");
+        assert!(std::fs::read(&packs(&stopped)[0]).unwrap() == std::fs::read(&packs(&whole)[0]).unwrap());
+        run(&work, &["branch", "--unset-upstream", "main"]);
+    }
+}
+
 /// How long a cancel takes: `SGD_ONE_PUSH` is a repository whose `origin` is a folder, `SGD_AFTER` a list of milliseconds.
 #[test]
 #[ignore = "a measurement"]
@@ -932,6 +1019,86 @@ fn tags_decide_the_order_of_a_pack() {
     }
 }
 
+/// The base of a delta stays here, so the delta has to be made anew or go whole. What lies whole in the same pack stays whole
+/// then, as with Git: whoever made that pack has looked for deltas already, and doing it again is what cost time (libgit2 patch
+/// 83). The other way round is tried: the object that has to be made anew becomes a delta of the one that lies whole. An object
+/// that is loose, or whole in another pack, is compared both ways, as before.
+#[test]
+fn what_lies_whole_in_a_pack_stays_whole_beside_a_delta_made_anew() {
+    let sandbox = Sandbox::new("whole_beside_remade");
+    let body = |end: &str, times: usize| text(1, 400) + &end.repeat(times);
+    let unlike: String = (0..300).map(|line| format!("{} other {line}\n", line * line * 31)).collect();
+    let orders = [("x", "y", 40, 1), ("x", "y", 1, 40), ("y", "x", 40, 1), ("y", "x", 1, 40)];
+    for (number, (delta_at, whole_at, more_there, more_here)) in orders.into_iter().enumerate() {
+        for place in ["same", "other", "loose"] {
+            let work = sandbox.init(&format!("{number}-{place}"));
+            let versions = [
+                (delta_at, body("base\n", 1)),
+                (delta_at, body("made anew\n", more_there)),
+                ("unlike", unlike.clone()),
+                (whole_at, body("whole\n", more_here)),
+            ];
+            let mut streams = vec![String::new()];
+            for (at, (path, text)) in versions.iter().enumerate() {
+                let mut from = "";
+                if at == 3 && place != "same" {
+                    streams.push(String::new());
+                    from = "from refs/heads/main^0\n";
+                }
+                *streams.last_mut().unwrap() += &format!(
+                    "commit refs/heads/main\ncommitter T <t@example.com> {} +0000\ndata 1\nx\n{from}M 100644 inline {path}\ndata {}\n{text}\n",
+                    1_700_000_000 + at,
+                    text.len()
+                );
+            }
+            for (at, stream) in streams.iter().enumerate() {
+                let limit = if at == 1 && place == "loose" { "100" } else { "1" };
+                let limit = format!("fastimport.unpackLimit={limit}");
+                common::run_input(&work, stream, &["-c", &limit, "fast-import", "--quiet"]);
+            }
+            let there = packs(&work.join(".git"));
+            assert_eq!(there.len(), if place == "other" { 2 } else { 1 }, "{number} {place}");
+            run(&work, &["config", "pack.threads", "1"]);
+            let id = |name: String| run(&work, &["rev-parse", &name]);
+            let (base, delta) = (id(format!("main~3:{delta_at}")), id(format!("main:{delta_at}")));
+            let whole = id(format!("main:{whole_at}"));
+            let source: Vec<_> = there.iter().map(|pack| entries_of(&work, pack)).collect();
+            assert!(source.iter().any(|pack| pack.get(&delta).is_some_and(|entry| entry.base.as_ref() == Some(&base))));
+            assert!(source.iter().filter_map(|pack| pack.get(&whole)).all(|entry| entry.base.is_none()));
+            assert_eq!(source.iter().filter(|pack| pack.contains_key(&whole)).count(), usize::from(place != "loose"));
+
+            let mut stored = Vec::new();
+            for by_git in [true, false] {
+                let name = format!("{number}-{place}-{by_git}");
+                let bare = remote(&sandbox, &work, &name);
+                // (each pack is kept as it comes, so that the second one can be looked at)
+                run(&bare, &["config", "receive.unpackLimit", "1"]);
+                run(&work, &["push", "-q", &name, "main~3:refs/heads/main"]);
+                let before = packs(&bare);
+                if by_git {
+                    run(&work, &["push", "-q", "--no-thin", &name, "main"]);
+                } else {
+                    // (only Git's receiving side reads it, and the app refuses to push without following it)
+                    run(&bare, &["config", "--unset", "receive.unpackLimit"]);
+                    push(&work, &name, "main").unwrap();
+                    run(&work, &["branch", "--unset-upstream"]);
+                }
+                let new: Vec<_> = packs(&bare).into_iter().filter(|pack| !before.contains(pack)).collect();
+                assert_eq!(new.len(), 1, "{name}");
+                let new = entries_of(&bare, &new[0]);
+                let bases: Vec<_> = new.iter().map(|(id, entry)| (id.clone(), entry.base.clone())).collect();
+                assert!(new.contains_key(&delta) && new.contains_key(&whole) && !new.contains_key(&base), "{name}");
+                stored.push((bases, new[&delta].base.clone(), new[&whole].base.clone()));
+                run(&bare, &["fsck", "--full", "--strict"]);
+            }
+            assert_eq!(stored[1], stored[0], "{number} {place}: ours, and Git's");
+            println!("EVIDENCE: {number} {place}: {} {}", stored[1].1.is_some(), stored[1].2.is_some());
+            assert_eq!(stored[1].1.is_some(), delta_at == "x", "{number} {place}: the one made anew");
+            assert_eq!(stored[1].2.is_some(), delta_at == "y" && place != "same", "{number} {place}: the whole one");
+        }
+    }
+}
+
 /// A tag object that goes itself (`push.followTags`) is marked by its own tag, and so is a tag of a tag; what they lead to is
 /// not marked by them.
 #[test]
@@ -1163,18 +1330,6 @@ impl Shapes {
         self.is(name, work, tips, there, &listed_by_git(work, tips, there));
     }
 
-    /// As Git's list and `more` objects that the other side has: libgit2 takes only those of the commits named in `there` for known,
-    /// Git also those of commits before them.
-    fn as_git_and(&mut self, more: usize, name: &str, work: &Path, tips: &[&str], there: &[&str]) {
-        let ids = listed(work, tips, there).unwrap_or_else(|said| panic!("{name}: {said}"));
-        let (needed, known) = (listed_by_git(work, tips, there), listed_by_git(work, there, &[]));
-        assert!(needed.iter().all(|id| ids.contains(id)), "{name}");
-        let others: Vec<_> = ids.iter().filter(|id| !needed.contains(id)).collect();
-        assert!(others.iter().all(|id| known.contains(id)), "{name}: {others:?}");
-        assert_eq!(others.len(), more, "{name}: {others:?}");
-        self.0.push(name.into());
-    }
-
     /// Refused; libgit2's words have `words` in them.
     fn fails(&mut self, name: &str, work: &Path, tips: &[&str], there: &[&str], words: &[&str]) {
         let said = listed(work, tips, there).expect_err(name);
@@ -1229,7 +1384,7 @@ fn trees_that_come_again_hide_nothing() {
     run(&work, &["checkout", "-q", "main"]);
     run(&work, &["merge", "-q", "side", "-m", "merged"]);
     shapes.as_git("a merge, one side is there", &work, &["main"], &["side"]);
-    shapes.as_git_and(5, "a merge, the other side is there", &work, &["main"], &["main~1"]);
+    shapes.as_git("a merge, the other side is there", &work, &["main"], &["main~1"]);
     shapes.as_git("two tips", &work, &["main~1", "side"], &["main~8"]);
 
     let shallow = sandbox.path(&["shallow"]);
@@ -1363,6 +1518,105 @@ fn trees_that_come_again_hide_nothing() {
         assert!(shapes.0.iter().any(|shape| shape == name), "{name}");
     }
     assert_eq!(shapes.0.len(), 71, "{:#?}", shapes.0);
+}
+
+/// What a push leaves out must be there. Histories of random changes, with files and folders that are moved and copied, commits that
+/// are undone and branches that are merged, are pushed every few steps to a folder, which has all of it afterwards. What goes is
+/// looked for by path first, and a moved file in a limited number of folders (libgit2 patch 92), so it can be more than needed.
+#[test]
+fn what_is_left_out_is_there() {
+    let sandbox = Sandbox::new("pack_reuse_histories");
+    let (mut sent, mut needed, mut pushes) = (0, 0, 0);
+    for seed in 1..=8_u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut any = move |of: usize| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % of
+        };
+        let work = sandbox.init(&format!("work-{seed}"));
+        let bare = remote(&sandbox, &work, &format!("to-{seed}"));
+        // many folders, so that not all of them are read
+        for folder in 0..60 {
+            for file in 0..2 {
+                let name = format!("{}/{folder}/{file}.txt", folder % 7);
+                sandbox.write(&work, &name, &format!("{folder} {file}\n").repeat(9));
+            }
+        }
+        sandbox.commit(&work, "the first");
+        let mut branches = vec!["main".to_string()];
+        for step in 0..24 {
+            let files: Vec<String> = run(&work, &["ls-files"]).lines().map(String::from).collect();
+            let folder_of = |file: &str| file.rsplit_once('/').map_or(String::new(), |(folder, _)| folder.to_string());
+            let (file, other) = (&files[any(files.len())], &files[any(files.len())]);
+            let to = match any(3) {
+                0 => format!("{}/new-{step}", folder_of(other)),
+                1 => format!("{}/new-{step}", any(7)),
+                _ => format!("new-{step}/deep/{}", any(3)),
+            };
+            let to = to.trim_start_matches('/');
+            // (a folder doesn't go into itself)
+            let folder = folder_of(file);
+            let can_go = !folder.is_empty() && !to.starts_with(&format!("{folder}/"));
+            let mut is_commit = true;
+            match any(9) {
+                0 => _ = sandbox.write(&work, file, &format!("changed in {step}\n").repeat(9)),
+                1 => _ = sandbox.write(&work, to, &format!("written in {step}\n").repeat(9)),
+                2 => _ = std::fs::copy(work.join(other), work.join(file)).unwrap(),
+                3 => {
+                    std::fs::create_dir_all(work.join(to).parent().unwrap()).unwrap();
+                    run(&work, &["mv", file, to]);
+                }
+                4 if can_go => copy_folder(&work.join(folder_of(file)), &work.join(to)),
+                5 if can_go => {
+                    std::fs::create_dir_all(work.join(to).parent().unwrap()).unwrap();
+                    run(&work, &["mv", &folder_of(file), to]);
+                }
+                6 => {
+                    // back to the files of an older commit
+                    let count: usize = run(&work, &["rev-list", "--count", "HEAD"]).parse().unwrap();
+                    run(&work, &["rm", "-r", "-q", "--cached", "."]);
+                    run(&work, &["read-tree", "-u", "--reset", &format!("HEAD~{}", any(count.min(4)))]);
+                }
+                7 => {
+                    let name = format!("side-{step}");
+                    let first: Vec<String> =
+                        run(&work, &["rev-list", "--first-parent", "HEAD"]).lines().map(String::from).collect();
+                    run(&work, &["checkout", "-q", "-b", &name, &first[any(first.len().min(6))]]);
+                    branches.push(name);
+                    is_commit = false;
+                }
+                _ => {
+                    let side = &branches[any(branches.len())];
+                    let strategy = if any(2) == 0 { "ours" } else { "theirs" };
+                    let mut merge = common::command();
+                    merge.current_dir(&work).args(["merge", "-q", "-X", strategy, "-m", "merged", side]);
+                    if !merge.output().unwrap().status.success() {
+                        run(&work, &["merge", "--abort"]);
+                    }
+                    is_commit = false;
+                }
+            }
+            if is_commit {
+                sandbox.commit(&work, &format!("step {step}"));
+            }
+            if any(3) == 0 {
+                let branch = run(&work, &["branch", "--show-current"]);
+                let before = run(&bare, &["for-each-ref", "--format=^%(objectname)"]);
+                let had = packs(&bare);
+                let tip = run(&work, &["rev-parse", "HEAD"]);
+                push(&work, &format!("to-{seed}"), &branch).unwrap();
+                arrived(&work, &bare, &branch);
+                for pack in packs(&bare).iter().filter(|pack| !had.contains(pack)) {
+                    sent += entries_of(&bare, pack).len();
+                }
+                let asked = format!("{tip}\n{before}\n");
+                needed += run_input(&work, &asked, &["rev-list", "--objects", "--stdin"]).lines().count();
+                pushes += 1;
+            }
+        }
+    }
+    println!("EVIDENCE|histories: {pushes} pushes sent {sent} objects, of which Git's listing names {needed}");
+    assert!(pushes > 30, "{pushes}");
 }
 
 #[test]

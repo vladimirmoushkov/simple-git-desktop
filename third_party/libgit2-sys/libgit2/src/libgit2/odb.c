@@ -6,6 +6,7 @@
  */
 
 #include "odb.h"
+#include "interrupt.h"
 
 #include <zlib.h>
 #include "git2/object.h"
@@ -1087,13 +1088,14 @@ int git_odb__read_any_copy(git_odb_object **out, git_odb *db, const git_oid *id)
 	git_odb_object *object;
 	bool found = false;
 	size_t i;
+	int stopped = 0;
 
 	if (git_mutex_lock(&db->lock) < 0) {
 		git_error_set(GIT_ERROR_ODB, "failed to acquire the odb lock");
 		return -1;
 	}
 
-	for (i = 0; i < db->backends.length && !found; ++i) {
+	for (i = 0; i < db->backends.length && !found && !stopped; ++i) {
 		backend_internal *internal = git_vector_get(&db->backends, i);
 		git_odb_backend *b = internal->backend;
 		size_t nth = 0;
@@ -1106,14 +1108,21 @@ int git_odb__read_any_copy(git_odb_object **out, git_odb *db, const git_oid *id)
 				break;
 
 			found = !error && is_the_object(db, &raw, id);
+
+			/* (stopped halfway is not damaged) */
+			if (!found && (stopped = git_interrupt__check(0)) < 0)
+				break;
 		}
 
-		if (!found && error == GIT_PASSTHROUGH && b->read &&
+		if (!found && !stopped && error == GIT_PASSTHROUGH && b->read &&
 		    b->read(&raw.data, &raw.len, &raw.type, b, id) == 0)
 			found = is_the_object(db, &raw, id);
 	}
 
 	git_mutex_unlock(&db->lock);
+
+	if (!found && (stopped || (stopped = git_interrupt__check(0)) < 0))
+		return stopped;
 
 	if (!found) {
 		git_error_set(GIT_ERROR_ODB, "object %s is damaged, and there is no good copy of it",

@@ -22,7 +22,7 @@ use crate::native_write::identity::{self, Ident};
 use crate::native_write::index_txn::{IndexTxn, SeenIndex};
 use crate::native_write::lock_owner::SwitchOwner;
 use crate::native_write::refs::{HeadState, moved};
-use crate::native_write::sparse_move::{self, Border, touched};
+use crate::native_write::sparse_move::{self, Border, Conflicts, touched};
 use crate::native_write::worktree_guard::{self, MoveRequest, Wording};
 use crate::native_write::{self, guards, head::HeadLock, worktree_writer};
 use crate::object_id::Format;
@@ -364,11 +364,11 @@ pub(crate) fn fast_forward(m: &Move<'_>, round: bring::Round<'_>) -> Result<Vec<
         return Err(stop(&mut hooks, error));
     }
     // (in a sparse checkout also what goes and comes with the patterns)
-    let border = match Border::plan(&txn, &changes, OP) {
+    let border = match Border::plan(&txn, &changes, &Conflicts::nothing_is_merged(), OP) {
         Ok(border) => border,
         Err(error) => return Err(stop(&mut hooks, after_fetch(with_updating(&repo, m, error)))),
     };
-    let token = match first.filter(|first| border.is_none() && first.still_valid(&txn.index)) {
+    let mut token = match first.filter(|first| border.is_none() && first.still_valid(&txn.index)) {
         Some(first) => first,
         None => match match &border {
             Some(border) => bring::prove_across(&request, &txn.repo, &txn.index, border, &from, round),
@@ -402,6 +402,9 @@ pub(crate) fn fast_forward(m: &Move<'_>, round: bring::Round<'_>) -> Result<Vec<
                 128,
             ),
         ));
+    }
+    if let Err(error) = round.last_look(cancel, &mut token) {
+        return Err(stop(&mut hooks, error.into()));
     }
     let applied = match txn.move_files(token, None) {
         Ok(applied) => applied,

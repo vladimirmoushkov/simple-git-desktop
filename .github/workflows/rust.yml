@@ -115,11 +115,12 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, part: lint, cache: -lint, save: true, name: "Windows x64, clippy" }
-          - { os: windows-latest, part: core-1/5, tests_minutes: 75, cache: -core, save: true, name: "Windows x64, core tests 1 of 5" }
-          - { os: windows-latest, part: core-2/5, tests_minutes: 75, cache: -core, save: false, name: "Windows x64, core tests 2 of 5" }
-          - { os: windows-latest, part: core-3/5, tests_minutes: 75, cache: -core, save: false, name: "Windows x64, core tests 3 of 5" }
-          - { os: windows-latest, part: core-4/5, tests_minutes: 75, cache: -core, save: false, name: "Windows x64, core tests 4 of 5" }
-          - { os: windows-latest, part: core-5/5, tests_minutes: 75, cache: -core, save: false, name: "Windows x64, core tests 5 of 5" }
+          - { os: windows-latest, part: core-1/6, tests_minutes: 75, cache: -core, save: true, name: "Windows x64, core tests 1 of 6" }
+          - { os: windows-latest, part: core-2/6, tests_minutes: 75, cache: -core, save: false, name: "Windows x64, core tests 2 of 6" }
+          - { os: windows-latest, part: core-3/6, tests_minutes: 75, cache: -core, save: false, name: "Windows x64, core tests 3 of 6" }
+          - { os: windows-latest, part: core-4/6, tests_minutes: 75, cache: -core, save: false, name: "Windows x64, core tests 4 of 6" }
+          - { os: windows-latest, part: core-5/6, tests_minutes: 75, cache: -core, save: false, name: "Windows x64, core tests 5 of 6" }
+          - { os: windows-latest, part: core-6/6, tests_minutes: 75, cache: -core, save: false, name: "Windows x64, core tests 6 of 6" }
           - { os: windows-latest, part: rest, tests_minutes: 40, cache: -app, save: true, name: "Windows x64, app tests and self-check" }
           - { os: ubuntu-24.04, part: all, tests_minutes: 40, cache: "", save: true, name: "Linux x64" }
           - { os: macos-15, part: core-1/2, tests_minutes: 75, cache: -core, save: true, name: "macOS arm64, core tests 1 of 2" }
@@ -221,7 +222,7 @@ jobs:
       # The engine's own writer as the route of every clone (without the variable libgit2 writes a clone's files, except where
       # names of the tree are one name on the disk). The programs' own results stay those of the step above.
       - name: Clones by the engine's own writer
-        if: ${{ !cancelled() && (matrix.part == 'core-1/5' || matrix.part == 'core-1/2') }}
+        if: ${{ !cancelled() && (matrix.part == 'core-1/6' || matrix.part == 'core-1/2') }}
         timeout-minutes: 20
         env:
           SIMPLE_GIT_DESKTOP_CLONE_CHECKOUT: writer

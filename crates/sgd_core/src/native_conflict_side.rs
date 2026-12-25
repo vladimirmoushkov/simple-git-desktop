@@ -68,8 +68,16 @@ pub(crate) fn take(
     cancel.check()?;
     let repo = native_write::open_for_write(git, location, OP)?;
     native_write::interrupted_merge::before_write(&repo, OP)?;
-    crate::native_write::guards::refuse_sparse_checkout(&repo, OP)?;
     let workdir = native_write::resolved_folder(location.worktree_path.as_deref().expect("checked by open_for_write"));
+    // (what is behind a link is not this file: `git add --sparse` refuses it too)
+    if crate::native_write::sparse_move::is_on(&repo, OP)?
+        && let Some(link) = crate::native_write::leading_link::leading_link(&workdir, path)
+    {
+        return Err(unsupported_error(
+            OP,
+            format!("the link '{link}' stands in the place of a folder above {path}; nothing was changed"),
+        ));
+    }
     drop(repo);
     let mut txn = IndexTxn::begin(&workdir, OP)?;
     let conflict = match txn.index.conflict_get(Path::new(path)) {
@@ -94,8 +102,8 @@ pub(crate) fn take(
     // a path with a clean filter is refused by name before anything changes: `git add` would run the filter
     // (Git LFS is done here: every version is a pointer, and the entry that comes is one of them)
     let of_lfs = lfs_conflict::has_only_pointers(&txn.repo, &txn.index, path);
-    if of_lfs {
-        native_write::guards::refuse_filtered_staging_but_lfs(git, &txn.repo, &txn.index, OP, path)?;
+    if of_lfs && txn.repo.config().is_ok_and(|config| crate::lfs::settings::foreign(&config).is_none()) {
+        native_write::guards::refuse_filtered_staging_but_lfs(git, &txn.repo, &txn.index, OP, &[path])?;
     } else {
         native_write::guards::refuse_filtered_staging(git, &txn.repo, &txn.index, OP, &[path])?;
     }

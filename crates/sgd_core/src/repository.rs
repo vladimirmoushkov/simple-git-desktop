@@ -51,15 +51,15 @@ pub(crate) fn file_pathspec(files: &[Change], indexed: bool) -> Result<String> {
     if files.is_empty() {
         anyhow::bail!("Choose at least one file.");
     }
-    let mut paths: Vec<&str> = Vec::new();
+    let (mut paths, mut known): (Vec<&str>, std::collections::HashSet<&str>) = Default::default();
     for file in files {
-        if !paths.contains(&file.path.as_str()) {
+        if known.insert(&file.path) {
             paths.push(&file.path);
         }
         let code = if indexed { file.index_code } else { file.worktree_code };
         if code == 'R'
             && let Some(old) = &file.old_path
-            && !paths.contains(&old.as_str())
+            && known.insert(old)
         {
             paths.push(old);
         }
@@ -148,9 +148,36 @@ impl Git {
     /// it works through a large selection. A Git program cannot be stopped half-way: with one, `cancel` only ends the
     /// wait for another write.
     pub fn stage_cancellable(&self, location: &RepositoryLocation, files: &[Change], cancel: &Cancel) -> Result<()> {
+        self.stage_agreed(location, files, None, cancel)
+    }
+
+    /// `stage_cancellable`. In a sparse checkout the built-in engine asks before it marks a conflict outside the checkout as
+    /// resolved whose file is not there, because the file is then recorded as deleted. It ends with
+    /// [`StageDeletes`](crate::StageDeletes) and nothing changed; `agreed` is the one the person has seen and agreed to. When
+    /// the files are others by then, it asks again.
+    pub fn stage_agreed(
+        &self,
+        location: &RepositoryLocation,
+        files: &[Change],
+        agreed: Option<&crate::StageDeletes>,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        self.stage_with_progress(location, files, agreed, None, cancel)
+    }
+
+    /// `stage_agreed` that says how far it is while the contents of Git LFS files are stored
+    /// ([`Progress::STORING_LARGE_FILES`]). `cancel` is heard within a file too, until the index is written.
+    pub fn stage_with_progress(
+        &self,
+        location: &RepositoryLocation,
+        files: &[Change],
+        agreed: Option<&crate::StageDeletes>,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+    ) -> Result<()> {
         if self.is_native() {
             return self.in_write_lock(location, WriteKind::Stage, cancel, None, || {
-                crate::native_write::staging::stage(self, location, files, cancel)
+                crate::native_write::staging::stage(self, location, files, agreed, progress, cancel)
             });
         }
         let selection = file_pathspec(files, false)?;
@@ -292,13 +319,38 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<bool> {
+        self.ahead_of_switch(location, branch, false, progress, cancel)
+    }
+
+    /// [`Git::bring_large_files_for_switch`] for a switch that a stash of all changes comes before: it is also refused for what
+    /// would stop the switch after that stash (an ignored file in the way, for example), so that nothing is stashed for a
+    /// switch that can't go. No error is no promise: a file can change in between, and in a sparse checkout, or where a changed
+    /// `.gitattributes` or `.gitignore` goes into the stash, only the large files are looked at.
+    pub fn check_switch_before_stash(
+        &self,
+        location: &RepositoryLocation,
+        branch: &str,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+    ) -> Result<bool> {
+        self.ahead_of_switch(location, branch, true, progress, cancel)
+    }
+
+    fn ahead_of_switch(
+        &self,
+        location: &RepositoryLocation,
+        branch: &str,
+        and_proves: bool,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+    ) -> Result<bool> {
         if !self.is_native() {
             return Ok(false);
         }
         let mut looks = 0;
         self.in_write_lock_with_large_files(location, WriteKind::Switch, cancel, progress, |round| {
             looks += 1;
-            crate::native_write::large_files_for_switch(self, location, branch, cancel, round)
+            crate::native_write::large_files_for_switch(self, location, branch, and_proves, cancel, round)
         })?;
         Ok(looks > 1)
     }

@@ -26,7 +26,7 @@
 //! does not take a submodule's changes alone for something to save.
 //!
 //! Refused by name, before anything changes: no commit yet (Git says so as well), a conflicted index, a submodule that
-//! was added or removed or whose folder is gone, files that name a filter, an assume-unchanged
+//! was added or removed or whose folder is gone, files that name another filter than Git LFS's, an assume-unchanged
 //! or skip-worktree file, a checkout with sparse rules, names that are not text,
 //! and a status that could not be read exactly.
 
@@ -42,12 +42,13 @@ use crate::native_write::hooks::HookSet;
 use crate::native_write::identity::{self, Ident, Role};
 use crate::native_write::index_txn::IndexTxn;
 use crate::native_write::refs::HeadState;
-use crate::native_write::staging::StashRules;
+use crate::native_write::staging::{StashRules, Storing};
 use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move};
 use crate::native_write::worktree_writer;
 use crate::native_write::{self, failpoint, partial_error};
 use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
+use crate::progress::Progress;
 use crate::ref_store::log_identity;
 pub(crate) use crate::ref_store::record_reset_to_head;
 use anyhow::Result;
@@ -181,6 +182,7 @@ pub(crate) fn push(
     location: &RepositoryLocation,
     message: Option<&str>,
     include_untracked: bool,
+    progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
 ) -> Result<StashPushResult> {
     cancel.check()?;
@@ -372,9 +374,14 @@ pub(crate) fn push(
         .chain(moved_from.filter(|path| on_disk(path)))
         .collect();
     changed.sort_unstable();
+    let gone = tracked.iter().filter(|c| c.worktree_code == 'D').map(|c| c.path.as_str());
+    let gone: Vec<&str> = gone.filter(|path| *path == ".gitattributes" || path.ends_with("/.gitattributes")).collect();
+    let reading = crate::lfs::store::Reading::new(cancel);
+    let new: &[&str] = if include_untracked { &untracked } else { &[] };
+    let storing = Storing { takes_extended: false, ..Storing::new(&reading, progress) };
     // Git saves the untracked files first, so a refusal that both kinds meet is the untracked file's
     if include_untracked {
-        txn.check_paths(git, OP, &untracked, StashRules::None, cancel)
+        txn.check_paths(git, OP, new, StashRules::None, cancel)
             .map_err(|e| with_note(e, "Cannot save the untracked files"))?;
     }
     refuse_file_and_folder(&txn, &changed)?;
@@ -383,9 +390,7 @@ pub(crate) fn push(
     let replaced = tracked.iter().map(|change| change.path.as_str());
     native_write::refresh::refresh_index(&mut txn, git, OP, replaced)
         .map_err(|e| nothing_changed(format!("the index could not be compared with the files ({})", e.message())))?;
-    let gone = tracked.iter().filter(|c| c.worktree_code == 'D').map(|c| c.path.as_str());
-    let gone: Vec<&str> = gone.filter(|path| *path == ".gitattributes" || path.ends_with("/.gitattributes")).collect();
-    txn.stage_paths_with(git, OP, &changed, StashRules::IndexWithout(&gone), cancel)
+    txn.stage_paths_with(git, OP, &changed, StashRules::IndexWithout(&gone), &storing, cancel)
         .map_err(|e| with_note(e, "Cannot save the current worktree state"))?;
     let mut kept_missing: Vec<String> = Vec::new();
     for change in tracked.iter().filter(|c| c.worktree_code == 'D') {
@@ -411,7 +416,7 @@ pub(crate) fn push(
     let mut untracked_tree: Option<Oid> = None;
     // with --include-untracked the commit of the untracked files is made even when there are none (an empty tree)
     if include_untracked {
-        txn.stage_paths_with(git, OP, &untracked, StashRules::None, cancel)
+        txn.stage_paths_with(git, OP, new, StashRules::None, &storing, cancel)
             .map_err(|e| with_note(e, "Cannot save the untracked files"))?;
         let mut only = Format::of_id(head_id).new_index().map_err(|e| native_write::fatal(&e))?;
         for path in &untracked {
@@ -426,6 +431,8 @@ pub(crate) fn push(
         }
         untracked_tree = Some(only.write_tree_to(&txn.repo).map_err(|e| native_write::fatal(&e))?);
     }
+
+    let has_large = storing.is_used.get();
 
     // the move that follows the stash, and the proof of it before anything is written
     let work_tree_object = txn.repo.find_tree(work_tree).map_err(|e| native_write::fatal(&e))?;
@@ -446,14 +453,7 @@ pub(crate) fn push(
             format!("{} would be changed twice by the same stash; nothing was changed", twice.path),
         ));
     }
-    let request = MoveRequest {
-        git,
-        location,
-        operation: OP,
-        wording: WORDING,
-        changes: &moves,
-        reading: crate::lfs::store::Reading::new(cancel),
-    };
+    let request = MoveRequest { git, location, operation: OP, wording: WORDING, changes: &moves, reading };
     let token = prove_move(&request, &txn.repo, &txn.index)?;
     // Git cleans before it resets, by the rules as they are now: what a stashed `.gitignore` ignores stays
     let mut folders = Vec::new();
@@ -470,6 +470,10 @@ pub(crate) fn push(
     refuse_a_second_stash(git, &txn.repo, location, (index_tree, work_tree, untracked_tree), head_id)?;
     step("stash:proved")?;
     cancel.check()?;
+    if has_large {
+        // (Cancel was offered for them, and what follows is not stopped)
+        progress.inspect(|progress| progress(Progress::phase(Progress::FINISHING, false)));
+    }
 
     // the stash: objects, then the reference
     let repo = &txn.repo;
@@ -615,7 +619,18 @@ fn refuse_a_second_stash(
             // (HEAD's, or only what is staged, which the first comparison has judged)
             let now = at(&work, &change.path);
             // (a file that could not be made again after its changed version had gone is no deletion of the person's)
-            let not_made = now.is_none() && reverted.contains(&change.path);
+            // (nor is one a change of the person's that was cut off with the process while it was made again)
+            let is_begun = |now: Oid| -> std::result::Result<bool, git2::Error> {
+                let Some((whole, _)) = at(&head, &change.path) else { return Ok(false) };
+                let (now, whole) = (repo.find_blob(now)?, repo.find_blob(whole)?);
+                let begin = now.content().strip_suffix(b"\r").unwrap_or(now.content());
+                Ok(now.size() < whole.size() && whole.content().starts_with(begin))
+            };
+            let not_made = reverted.contains(&change.path)
+                && match now {
+                    None => true,
+                    Some((id, mode)) => mode & 0o170000 == 0o100000 && is_begun(id)?,
+                };
             if !not_made && now != at(&head, &change.path) && now != at(&index, &change.path) {
                 return Ok(false);
             }

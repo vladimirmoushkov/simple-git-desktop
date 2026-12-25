@@ -509,6 +509,38 @@ GIT_EXTERN(int) git_smart_subtransport_ssh(
 	git_transport *owner,
 	void *param);
 
+/*
+ * Simple Git Desktop: README.md, patch 84. A push into a folder, as it is told
+ * to the application: the new values, before a reference of the folder has
+ * changed. What came is in `incoming` then, not in the folder's own objects.
+ */
+typedef struct {
+	const char *folder;          /* the repository */
+	const char *incoming;        /* like `objects`; NULL: nothing came */
+	git_pack_outside *outside;   /* what the pack names and does not have */
+	size_t count;
+	const char *const *names;    /* the references */
+	const char *const *ids;      /* their new values */
+	int *verdicts;               /* GIT_FOLDER_PUSH_GOOD at first */
+} git_folder_push;
+
+enum {
+	GIT_FOLDER_PUSH_CHECK = 0,   /* fill in `verdicts` */
+	GIT_FOLDER_PUSH_WRITES = 1   /* the references change from now on */
+};
+
+enum {
+	GIT_FOLDER_PUSH_GOOD = 0,
+	GIT_FOLDER_PUSH_MISSING = 1,
+	GIT_FOLDER_PUSH_SHALLOW = 2
+};
+
+/* 0 to go on; all else ends the push. `push` is NULL for WRITES. */
+typedef int (*git_folder_push_cb)(int what, git_folder_push *push);
+
+/* For the whole process, set once before any push. */
+GIT_EXTERN(void) git_folder_push_set_callback(git_folder_push_cb callback);
+
 /** @} */
 GIT_END_DECL
 

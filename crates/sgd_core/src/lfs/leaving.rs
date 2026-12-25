@@ -41,14 +41,22 @@ pub(crate) fn state(file: &Path, blob: &[u8], worktree: &[u8], reading: &Reading
     if size != pointer.size {
         return Ok(State::Changed);
     }
-    let (oid, read) = store::copy(File::open(file)?, &mut std::io::sink(), &|| reading.is_cancelled())?;
+    let (oid, read) =
+        store::copy(store::one_more(File::open(file)?, size), &mut std::io::sink(), &|| reading.is_cancelled())?;
     Ok(if oid == pointer.oid && read == pointer.size { State::Content(pointer) } else { State::Changed })
 }
 
-/// Whether the store lacks the content, so that [`keep`] has to put it there.
+/// Whether the store lacks the content, so that [`keep`] has to put it there. An object that is there is flushed. (As with
+/// [`keep`], its name is on the disk after [`Reading::settle_folders`].)
 pub(crate) fn is_only_copy(store: &Store, pointer: &Pointer, reading: &Reading) -> Result<bool> {
     // (an empty content is in no store)
-    Ok(pointer.size != 0 && !matches!(store.look(pointer, reading)?, Held::Good(_)))
+    if pointer.size == 0 {
+        return Ok(false);
+    }
+    if !matches!(store.look(pointer, reading)?, Held::Good(_)) {
+        return Ok(true);
+    }
+    store.settle(&pointer.oid, None, reading).map(|()| false)
 }
 
 /// Puts the content of `file` into the store. Err: why the file has to stay.

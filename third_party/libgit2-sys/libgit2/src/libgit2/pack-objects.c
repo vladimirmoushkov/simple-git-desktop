@@ -6,6 +6,8 @@
  */
 
 #include "pack-objects.h"
+#include "interrupt.h"
+#include "hashmap_str.h"
 
 #include <zlib.h>
 
@@ -49,7 +51,8 @@ struct walk_object {
 	unsigned int uninteresting:1,
 		seen:1,
 		is_tree:1, /* it was read as one */
-		is_added:1; /* as a blob */
+		is_added:1, /* as a blob */
+		was_read:1; /* a tree of the other side whose entries are marked */
 };
 
 #ifdef GIT_THREADS
@@ -243,6 +246,23 @@ static int init_deflate(git_zstream *zstream, git_packbuilder *pb)
 	return 0;
 }
 
+/*
+ * Simple Git Desktop: work on a large object stops halfway (README.md, patch
+ * 89). The thread that began asks for a cancel, the others look at `stopped`
+ * and wake it, for it may be waiting for them.
+ */
+static int ask_for_cancel(void *payload)
+{
+	GIT_UNUSED(payload);
+	return git_server_wait__check(0, 0);
+}
+
+#ifdef GIT_THREADS
+static int ask_the_one_who_began(void *payload);
+#else
+# define ask_the_one_who_began ask_for_cancel
+#endif
+
 /* Simple Git Desktop: all of `data` at once, in memory that is the caller's */
 static int deflate_all(unsigned char **out, size_t *out_len, git_zstream *zstream, const void *data, size_t size)
 {
@@ -388,8 +408,7 @@ static int rehash(git_packbuilder *pb)
 	return 0;
 }
 
-int git_packbuilder_insert(git_packbuilder *pb, const git_oid *oid,
-			   const char *name)
+static int insert_with_hash(git_packbuilder *pb, const git_oid *oid, unsigned int hash)
 {
 	git_pobject *po;
 	size_t newsize;
@@ -430,7 +449,7 @@ int git_packbuilder_insert(git_packbuilder *pb, const git_oid *oid,
 
 	pb->nr_objects++;
 	git_oid_cpy(&po->id, oid);
-	po->hash = name_hash(name);
+	po->hash = hash;
 
 	if (git_packbuilder_pobjectmap_put(&pb->object_ix, &po->id, po) < 0) {
 		git_error_set_oom();
@@ -492,8 +511,11 @@ static int get_delta(void **out, git_odb *odb, git_pobject *po)
 		git_odb_object_data(trg), git_odb_object_size(trg),
 		0);
 
-	if (error < 0 && error != GIT_EBUFS)
-		goto on_error;
+	if (error < 0 && error != GIT_EBUFS) {
+		git_odb_object_free(src);
+		git_odb_object_free(trg);
+		return error;
+	}
 
 	if (error == GIT_EBUFS || delta_size != po->delta_size) {
 		git_error_set(GIT_ERROR_INVALID, "delta size changed");
@@ -699,12 +721,24 @@ static int write_and_hash(
 	int (*write_cb)(void *buf, size_t size, void *cb_data),
 	void *cb_data)
 {
+	const unsigned char *bytes = data;
 	int error;
 
-	if ((error = write_cb((void *)data, len, cb_data)) < 0)
+	/* Simple Git Desktop: a large one in pieces, with a look for a cancel between them */
+	while (len > COMPRESS_BUFLEN) {
+		if ((error = write_cb((void *)bytes, COMPRESS_BUFLEN, cb_data)) < 0 ||
+		    (error = git_hash_update(&pb->ctx, bytes, COMPRESS_BUFLEN)) < 0 ||
+		    (error = git_server_wait__check(0, 0)) < 0)
+			return error;
+
+		bytes += COMPRESS_BUFLEN;
+		len -= COMPRESS_BUFLEN;
+	}
+
+	if ((error = write_cb((void *)bytes, len, cb_data)) < 0)
 		return error;
 
-	return git_hash_update(&pb->ctx, data, len);
+	return git_hash_update(&pb->ctx, bytes, len);
 }
 
 static int write_object(
@@ -720,6 +754,7 @@ static int write_object(
 	void *data = NULL;
 	size_t hdr_len, zbuf_len = COMPRESS_BUFLEN, data_len;
 	bool copied, damaged = false;
+	git_interrupt interrupt;
 	int error;
 
 	/* Simple Git Desktop: a push or fetch that was cancelled doesn't go on with the next object */
@@ -744,8 +779,13 @@ static int write_object(
 	if (made) {
 		data_len = made->size;
 		type = made->type;
-	} else if ((error = read_entry(&data, &data_len, &type, &obj, pb, po, damaged)) < 0) {
-		return error;
+	} else {
+		git_interrupt__begin(&interrupt, ask_for_cancel, NULL);
+		error = read_entry(&data, &data_len, &type, &obj, pb, po, damaged);
+		git_interrupt__end(&interrupt);
+
+		if (error < 0)
+			return error;
 	}
 
 	/* Write header */
@@ -774,7 +814,11 @@ static int write_object(
 			goto done;
 
 		while (!git_zstream_done(&pb->zstream)) {
-			if ((error = git_zstream_get_output(zbuf, &zbuf_len, &pb->zstream)) < 0 ||
+			git_interrupt__begin(&interrupt, ask_for_cancel, NULL);
+			error = git_zstream_get_output(zbuf, &zbuf_len, &pb->zstream);
+			git_interrupt__end(&interrupt);
+
+			if (error < 0 ||
 			    (error = write_and_hash(pb, zbuf, zbuf_len, write_cb, cb_data)) < 0)
 				goto done;
 
@@ -1088,6 +1132,23 @@ static void wake_to_look(git_packbuilder *pb)
 	}
 }
 
+static int ask_the_one_who_began(void *payload)
+{
+	git_packbuilder *pb = payload;
+
+	if (git_atomic32_get(&pb->stopped)) {
+		git_error_set(GIT_ERROR_NET, "the work on the pack was stopped");
+		return GIT_EUSER;
+	}
+
+	if (git_packbuilder__progress_lock(pb) == 0) {
+		wake_to_look(pb);
+		git_packbuilder__progress_unlock(pb);
+	}
+
+	return 0;
+}
+
 /* Entries that are made while others are written */
 #define MAKE_AT_ONCE (32 * 1024 * 1024) /* what they may have before it is compressed */
 #define MAKE_LARGEST MAKE_AT_ONCE /* a larger one is compressed in pieces by the one who writes */
@@ -1137,6 +1198,7 @@ static void *make_entries(void *arg)
 	struct makers *makers = arg;
 	git_packbuilder *pb = makers->pb;
 	git_zstream zstream = GIT_ZSTREAM_INIT;
+	git_interrupt interrupt;
 	int no_zstream = init_deflate(&zstream, pb);
 
 	if (git_packbuilder__progress_lock(pb) != 0)
@@ -1165,7 +1227,9 @@ static void *make_entries(void *arg)
 		git_cond_signal(&makers->room);
 		git_packbuilder__progress_unlock(pb);
 
+		git_interrupt__begin(&interrupt, ask_the_one_who_began, pb);
 		made.error = no_zstream ? -1 : make_entry(&made, pb, makers->order[i], &zstream);
+		git_interrupt__end(&interrupt);
 
 		if (made.error < 0)
 			git_error_save(&made.why);
@@ -1272,10 +1336,15 @@ static int wait_for_entry(struct made_entry **out, struct makers *makers, size_t
 
 	*out = NULL;
 
-	if (!made || !made->wanted)
+	if (!made)
 		return 0;
 
 	GIT_ASSERT(git_packbuilder__progress_lock(pb) == 0);
+
+	if (!made->wanted) {
+		git_packbuilder__progress_unlock(pb);
+		return 0;
+	}
 
 	while (!made->done) {
 		git_cond_wait(&pb->progress_cond, &pb->progress_mutex);
@@ -1488,6 +1557,7 @@ static int try_delta(git_packbuilder *pb, struct unpacked *trg,
 	size_t trg_size, src_size, delta_size, sizediff, max_size, sz;
 	size_t ref_depth;
 	void *delta_buf;
+	int delta_error;
 
 	/* Don't bother doing diffs between different types */
 	if (trg_object->type != src_object->type) {
@@ -1498,10 +1568,12 @@ static int try_delta(git_packbuilder *pb, struct unpacked *trg,
 	*ret = 0;
 
 	/*
-	 * Simple Git Desktop: one pack has both, and at least the target whole.
-	 * Whoever made it has looked for deltas between its objects.
+	 * Simple Git Desktop: one pack has both, and the target goes out whole
+	 * as it lies there, also when the source has to be made anew. Whoever
+	 * made the pack has looked for deltas between its objects.
 	 */
-	if (trg_object->pack && trg_object->pack == src_object->pack)
+	if (trg_object->pack && trg_object->pack == src_object->pack &&
+	    !trg_object->remade)
 		return 0;
 
 	/* Let's not bust the allowed depth. */
@@ -1578,15 +1650,21 @@ static int try_delta(git_packbuilder *pb, struct unpacked *trg,
 		*mem_usage += sz;
 	}
 	if (!src->index) {
-		if (git_delta_index_init(&src->index, src->data, src_size) < 0)
+		int error = git_delta_index_init(&src->index, src->data, src_size);
+
+		/* Simple Git Desktop: stopped, which doesn't mean that there is no delta */
+		if (error == GIT_EUSER)
+			return error;
+		if (error < 0)
 			return 0; /* suboptimal pack - out of memory */
 
 		*mem_usage += git_delta_index_size(src->index);
 	}
 
-	if (git_delta_create_from_index(&delta_buf, &delta_size, src->index, trg->data, trg_size,
-		max_size) < 0)
-		return 0;
+	delta_error = git_delta_create_from_index(&delta_buf, &delta_size, src->index, trg->data, trg_size,
+		max_size);
+	if (delta_error < 0)
+		return delta_error == GIT_EUSER ? delta_error : 0;
 
 	if (trg_object->delta) {
 		/* Prefer only shallower same-sized deltas. */
@@ -1704,6 +1782,7 @@ static int find_deltas(git_packbuilder *pb, git_pobject **list,
 	struct unpacked *array;
 	size_t idx = 0, count = 0;
 	size_t mem_usage = 0;
+	git_interrupt interrupt;
 	size_t i;
 	int error = -1;
 
@@ -1784,7 +1863,11 @@ static int find_deltas(git_packbuilder *pb, git_pobject **list,
 					(git_atomic32_get(&pb->stopped) ? GIT_EUSER : 0)) < 0)
 				goto on_error;
 
-			if ((error = try_delta(pb, n, m, max_depth, &mem_usage, &ret)) < 0)
+			git_interrupt__begin(&interrupt, is_alone ? ask_for_cancel : ask_the_one_who_began, pb);
+			error = try_delta(pb, n, m, max_depth, &mem_usage, &ret);
+			git_interrupt__end(&interrupt);
+
+			if (error < 0)
 				goto on_error;
 			if (ret < 0)
 				break;
@@ -1809,7 +1892,11 @@ static int find_deltas(git_packbuilder *pb, git_pobject **list,
 		if (po->delta_data) {
 			unsigned char *z_delta = NULL;
 
-			if ((error = deflate_all(&z_delta, &po->z_delta_size, &zstream, po->delta_data, po->delta_size)) < 0)
+			git_interrupt__begin(&interrupt, is_alone ? ask_for_cancel : ask_the_one_who_began, pb);
+			error = deflate_all(&z_delta, &po->z_delta_size, &zstream, po->delta_data, po->delta_size);
+			git_interrupt__end(&interrupt);
+
+			if (error < 0)
 				goto on_error;
 
 			git__free(po->delta_data);
@@ -2075,6 +2162,7 @@ static int locate_objects(git_pobject **list, size_t *len, git_packbuilder *pb)
 			po->delta = NULL;
 
 		po->copy = 0;
+		po->remade = 0;
 		po->pack = NULL;
 
 		if (git_odb__find_packed(&e, pb->odb, &po->id) < 0)
@@ -2245,7 +2333,7 @@ static void break_circles(git_packbuilder *pb)
 		if (po && po->recursing) {
 			last->delta = NULL;
 			last->copy = 0;
-			last->pack = NULL;
+			last->remade = 1;
 		}
 
 		for (po = first; po && po->recursing; po = po->delta) {
@@ -2279,11 +2367,8 @@ static int find_copies(git_packbuilder *pb)
 		from = i + 1;
 	}
 
-	/* What isn't copied counts as in no pack. */
-	for (i = 0; i < len; i++) {
-		if (!list[i]->copy)
-			list[i]->pack = NULL;
-	}
+	for (i = 0; i < len; i++)
+		list[i]->remade = !list[i]->copy;
 
 	break_circles(pb);
 	git_error_clear();
@@ -2480,6 +2565,7 @@ int git_packbuilder_write(
 
 	/* Simple Git Desktop: as for a fetch */
 	git_indexer__use_settings(indexer, pb->odb);
+	git_indexer__set_outside(indexer, pb->odb->outside);
 
 	ctx.indexer = indexer;
 	ctx.stats = &stats;
@@ -2629,6 +2715,12 @@ static int lookup_walk_object(struct walk_object **out, git_packbuilder *pb, con
 	return 0;
 }
 
+int git_packbuilder_insert(git_packbuilder *pb, const git_oid *oid,
+			   const char *name)
+{
+	return insert_with_hash(pb, oid, name_hash(name));
+}
+
 static int retrieve_object(struct walk_object **out, git_packbuilder *pb, const git_oid *id)
 {
 	struct walk_object *obj;
@@ -2651,19 +2743,6 @@ static int retrieve_object(struct walk_object **out, git_packbuilder *pb, const 
 	}
 
 	*out = obj;
-	return 0;
-}
-
-static int mark_blob_uninteresting(git_packbuilder *pb, const git_oid *id)
-{
-	int error;
-	struct walk_object *obj;
-
-	if ((error = retrieve_object(&obj, pb, id)) < 0)
-		return error;
-
-	obj->uninteresting = 1;
-
 	return 0;
 }
 
@@ -2704,88 +2783,230 @@ static void release_tree(git_tree *tree)
 	git_odb_object_free(tree->odb_obj);
 }
 
-static int mark_tree_uninteresting(git_packbuilder *pb, const git_oid *id)
-{
+/*
+ * Simple Git Desktop: what a push sends, without reading every folder of what
+ * the other side has (README.md, patch 92).
+ *
+ * Only an entry of a tree that the other side has is ever marked, and only
+ * what is marked is left out. So a folder that was not read, or could not be,
+ * means that more is sent than needed, and never less.
+ */
+struct known_folder {
+	git_array_t(struct walk_object *) known; /* the trees that the other side has at this path */
+	git_array_t(git_tree) trees; /* the same, as they were read */
+	unsigned int is_read:1;
+};
+
+struct candidate {
 	struct walk_object *obj;
-	git_tree tree;
-	int error;
-	size_t i;
+	unsigned int hash; /* of its name */
+	size_t end; /* what is in a tree ends before this one */
+};
 
-	if ((error = retrieve_object(&obj, pb, id)) < 0)
-		return error;
+struct listing {
+	git_packbuilder *pb;
+	git_hashmap_str folders;
+	git_pool paths;
+	git_str path;
+	git_array_t(struct candidate) found;
+	git_array_t(struct walk_object *) known; /* all known trees that were met, read or not */
+	size_t new_names; /* candidates of a name that no known tree has at that path */
+};
 
-	if (obj->uninteresting)
+/* For each new name so many known folders more are read: it may have been moved from there. */
+#define FOLDERS_FOR_A_NEW_NAME 16
+
+static int add_known_tree(struct listing *all, struct walk_object *obj)
+{
+	struct walk_object **at;
+
+	if (obj->uninteresting && obj->is_tree)
 		return 0;
 
 	obj->uninteresting = 1;
 	obj->is_tree = 1;
 
-	if ((error = read_tree(&tree, pb, id)) < 0)
-		return error;
+	at = git_array_alloc(all->known);
+	GIT_ERROR_CHECK_ALLOC(at);
+	*at = obj;
+	return 0;
+}
 
-	for (i = 0; !error && i < tree.entries.size; i++) {
-		const git_tree_entry *entry = git_array_get(tree.entries, i);
+static int mark_entries(struct listing *all, const git_tree *tree)
+{
+	struct walk_object *obj;
+	size_t i;
+	int error;
 
-		switch (git_tree_entry_type(entry)) {
-		case GIT_OBJECT_TREE:
-			error = mark_tree_uninteresting(pb, &entry->oid);
-			break;
-		case GIT_OBJECT_BLOB:
-			error = mark_blob_uninteresting(pb, &entry->oid);
-			break;
-		default:
-			/* it's a submodule or something unknown, we don't want it */
-			;
+	for (i = 0; i < tree->entries.size; i++) {
+		const git_tree_entry *entry = git_array_get(tree->entries, i);
+		git_object_t type = git_tree_entry_type(entry);
+
+		/* (a submodule, or something unknown: it is never sent) */
+		if (type != GIT_OBJECT_TREE && type != GIT_OBJECT_BLOB)
+			continue;
+
+		if ((error = retrieve_object(&obj, all->pb, &entry->oid)) < 0)
+			return error;
+
+		if (type == GIT_OBJECT_TREE) {
+			if ((error = add_known_tree(all, obj)) < 0)
+				return error;
+		} else {
+			obj->uninteresting = 1;
 		}
 	}
 
-	release_tree(&tree);
-	return error;
+	return 0;
 }
 
-/*
- * Mark the edges of the graph uninteresting. Since we start from a
- * git_revwalk, the commits are already uninteresting, but we need to
- * mark the trees and blobs.
- */
-static int mark_edges_uninteresting(git_packbuilder *pb, git_commit_list *commits)
+/* `is_there` says whether it could be read; when not, more is sent. */
+static int read_known_tree(git_tree *out, bool *is_there, struct listing *all, struct walk_object *obj)
 {
+	int error = read_tree(out, all->pb, &obj->id);
+
+	*is_there = !error;
+
+	if (error == GIT_EUSER)
+		return error;
+
+	if (error < 0)
+		git_error_clear();
+	else if (!obj->was_read && (error = mark_entries(all, out)) < 0)
+		release_tree(out);
+
+	obj->was_read = 1;
+	return error < 0 && *is_there ? error : 0;
+}
+
+static struct known_folder *new_folder(struct listing *all, const char *path)
+{
+	struct known_folder *folder = git__calloc(1, sizeof(*folder));
+	char *key = folder ? git_pool_strdup(&all->paths, path) : NULL;
+
+	if (!key || git_hashmap_str_put(&all->folders, key, folder) < 0) {
+		git__free(folder);
+		return NULL;
+	}
+
+	return folder;
+}
+
+static int add_to_folder(struct known_folder *folder, struct walk_object *obj)
+{
+	struct walk_object **at;
+	size_t i;
+
+	for (i = 0; i < folder->known.size; i++) {
+		if (folder->known.ptr[i] == obj)
+			return 0;
+	}
+
+	at = git_array_alloc(folder->known);
+	GIT_ERROR_CHECK_ALLOC(at);
+	*at = obj;
+	return 0;
+}
+
+static int read_folder(struct listing *all, struct known_folder *folder)
+{
+	size_t i;
 	int error;
-	git_commit_list *list;
-	git_commit *commit;
 
-	for (list = commits; list; list = list->next) {
-		if (!list->item->uninteresting)
-			continue;
+	if (folder->is_read)
+		return 0;
 
-		if ((error = git_commit_lookup(&commit, pb->repo, &list->item->oid)) < 0)
+	folder->is_read = 1;
+
+	for (i = 0; i < folder->known.size; i++) {
+		git_tree tree, *at;
+		bool is_there;
+
+		if ((error = read_known_tree(&tree, &is_there, all, folder->known.ptr[i])) < 0)
 			return error;
 
-		error = mark_tree_uninteresting(pb, git_commit_tree_id(commit));
-		git_commit_free(commit);
+		if (!is_there)
+			continue;
 
-		if (error < 0)
+		if ((at = git_array_alloc(folder->trees)) == NULL) {
+			release_tree(&tree);
+			return -1;
+		}
+		*at = tree;
+	}
+
+	return 0;
+}
+
+/* The folder `name` in `parent`, which was read; `path` is that of the new one. */
+static int folder_in(struct known_folder **out, struct listing *all, struct known_folder *parent, const char *name)
+{
+	void *folder;
+	struct walk_object *obj;
+	size_t i;
+	int error;
+
+	if (git_hashmap_str_get(&folder, &all->folders, git_str_cstr(&all->path)) == 0) {
+		*out = folder;
+		return 0;
+	}
+
+	if ((*out = new_folder(all, git_str_cstr(&all->path))) == NULL)
+		return -1;
+
+	for (i = 0; i < parent->trees.size; i++) {
+		const git_tree_entry *entry = git_tree_entry_byname(&parent->trees.ptr[i], name);
+
+		if (!entry || git_tree_entry_type(entry) != GIT_OBJECT_TREE)
+			continue;
+
+		if ((error = retrieve_object(&obj, all->pb, &entry->oid)) < 0 ||
+		    (error = add_to_folder(*out, obj)) < 0)
 			return error;
 	}
 
 	return 0;
 }
 
-static int pack_objects_insert_tree(git_packbuilder *pb, const git_oid *id)
+static bool is_new_name(const struct known_folder *folder, const char *name)
+{
+	size_t i;
+
+	for (i = 0; i < folder->trees.size; i++) {
+		if (git_tree_entry_byname(&folder->trees.ptr[i], name))
+			return false;
+	}
+
+	return true;
+}
+
+static int add_candidate(struct listing *all, struct walk_object *obj, const char *name)
+{
+	struct candidate *found = git_array_alloc(all->found);
+
+	GIT_ERROR_CHECK_ALLOC(found);
+	found->obj = obj;
+	found->hash = name_hash(name);
+	found->end = all->found.size;
+	return 0;
+}
+
+static int list_tree(struct listing *all, const git_oid *id, struct known_folder *folder)
 {
 	struct walk_object *obj;
+	struct known_folder *child;
 	git_tree tree;
-	size_t i;
+	size_t i, first, length;
 	int error;
 
-	if ((error = retrieve_object(&obj, pb, id)) < 0)
+	if ((error = retrieve_object(&obj, all->pb, id)) < 0)
 		return error;
 
 	/* (most trees of a commit are those of its parent: that is known before one is read) */
 	if (obj->is_tree && (obj->seen || obj->uninteresting))
 		return 0;
 
-	if ((error = read_tree(&tree, pb, id)) < 0)
+	if ((error = read_tree(&tree, all->pb, id)) < 0)
 		return error;
 
 	/* (what was named as a blob that is there already) */
@@ -2796,84 +3017,236 @@ static int pack_objects_insert_tree(git_packbuilder *pb, const git_oid *id)
 
 	obj->seen = 1;
 	obj->is_tree = 1;
-	error = git_packbuilder_insert(pb, id, NULL);
+	first = all->found.size;
+
+	if ((error = add_candidate(all, obj, NULL)) == 0)
+		error = read_folder(all, folder);
 
 	for (i = 0; !error && i < tree.entries.size; i++) {
 		const git_tree_entry *entry = git_array_get(tree.entries, i);
+		git_object_t type = git_tree_entry_type(entry);
 
-		switch (git_tree_entry_type(entry)) {
-		case GIT_OBJECT_TREE:
-			error = pack_objects_insert_tree(pb, &entry->oid);
+		/* (a submodule or something unknown: we don't want it) */
+		if (type != GIT_OBJECT_TREE && type != GIT_OBJECT_BLOB)
+			continue;
+
+		if ((error = retrieve_object(&obj, all->pb, &entry->oid)) < 0)
 			break;
-		case GIT_OBJECT_BLOB:
-			if ((error = retrieve_object(&obj, pb, &entry->oid)) < 0 || obj->is_added || obj->uninteresting)
-				break;
+
+		if (type == GIT_OBJECT_BLOB) {
+			if (obj->is_added || obj->uninteresting)
+				continue;
 
 			obj->is_added = 1;
-			error = git_packbuilder_insert(pb, &entry->oid, entry->filename);
-			break;
-		default:
-			/* it's a submodule or something unknown, we don't want it */
-			;
+			error = add_candidate(all, obj, entry->filename);
+		} else {
+			if (obj->is_tree && (obj->seen || obj->uninteresting))
+				continue;
+
+			length = git_str_len(&all->path);
+
+			if ((error = git_str_putc(&all->path, '/')) == 0 &&
+			    (error = git_str_puts(&all->path, entry->filename)) == 0 &&
+			    (error = folder_in(&child, all, folder, entry->filename)) == 0)
+				error = list_tree(all, &entry->oid, child);
+
+			git_str_truncate(&all->path, length);
 		}
+
+		if (is_new_name(folder, entry->filename))
+			all->new_names++;
 	}
 
 	release_tree(&tree);
+
+	if (!error)
+		all->found.ptr[first].end = all->found.size;
+
 	return error;
 }
 
-static int pack_objects_insert_commit(git_packbuilder *pb, struct walk_object *obj)
+static int add_known_commit(struct listing *all, struct known_folder *root, const git_oid *id)
 {
+	struct walk_object *obj;
+	git_commit *commit;
 	int error;
-	git_commit *commit = NULL;
 
-	obj->seen = 1;
-
-	if ((error = git_packbuilder_insert(pb, &obj->id, NULL)) < 0)
+	if ((error = git_commit_lookup(&commit, all->pb->repo, id)) < 0)
 		return error;
 
-	if ((error = git_commit_lookup(&commit, pb->repo, &obj->id)) < 0)
-		return error;
+	if ((error = retrieve_object(&obj, all->pb, git_commit_tree_id(commit))) == 0 &&
+	    (!obj->uninteresting || !obj->is_tree) &&
+	    (error = add_known_tree(all, obj)) == 0)
+		error = add_to_folder(root, obj);
 
-	error = pack_objects_insert_tree(pb, git_commit_tree_id(commit));
 	git_commit_free(commit);
 	return error;
 }
 
+static int add_known_parents(struct listing *all, struct known_folder *root, git_revwalk *walk, const git_oid *id)
+{
+	git_commit_list_node *node = git_revwalk__commit_lookup(walk, id);
+	uint16_t i;
+	int error;
+
+	GIT_ERROR_CHECK_ALLOC(node);
+
+	for (i = 0; i < node->out_degree; i++) {
+		if (!node->parents[i]->uninteresting)
+			continue;
+
+		if ((error = add_known_commit(all, root, &node->parents[i]->oid)) == GIT_EUSER)
+			return error;
+
+		if (error < 0)
+			git_error_clear();
+	}
+
+	return 0;
+}
+
+static int look_for_moved(struct listing *all)
+{
+	size_t i, left;
+
+	if (GIT_MULTIPLY_SIZET_OVERFLOW(&left, all->new_names, FOLDERS_FOR_A_NEW_NAME))
+		left = SIZE_MAX;
+
+	/* (the list grows while it is read) */
+	for (i = 0; left && i < all->known.size; i++) {
+		struct walk_object *obj = all->known.ptr[i];
+		git_tree tree;
+		bool is_there;
+		int error;
+
+		if (obj->was_read)
+			continue;
+
+		if ((error = read_known_tree(&tree, &is_there, all, obj)) < 0)
+			return error;
+
+		if (is_there)
+			release_tree(&tree);
+
+		left--;
+	}
+
+	return 0;
+}
+
+static void free_listing(struct listing *all)
+{
+	git_hashmap_iter_t iter = GIT_HASHMAP_ITER_INIT;
+	void *value;
+	size_t i;
+
+	while (git_hashmap_str_iterate(&iter, NULL, &value, &all->folders) == 0) {
+		struct known_folder *folder = value;
+
+		for (i = 0; i < folder->trees.size; i++)
+			release_tree(&folder->trees.ptr[i]);
+
+		git_array_clear(folder->trees);
+		git_array_clear(folder->known);
+		git__free(folder);
+	}
+
+	git_hashmap_str_dispose(&all->folders);
+	git_pool_clear(&all->paths);
+	git_str_dispose(&all->path);
+	git_array_clear(all->found);
+	git_array_clear(all->known);
+}
+
 int git_packbuilder_insert_walk(git_packbuilder *pb, git_revwalk *walk)
 {
-	int error;
+	struct listing all = { pb };
+	struct known_folder *root;
+	git_array_t(struct walk_object *) commits = GIT_ARRAY_INIT;
+	struct walk_object *obj, **at;
+	git_commit_list *list;
+	git_commit *commit;
 	git_oid id;
-	struct walk_object *obj;
+	size_t i;
+	int error;
 
 	GIT_ASSERT_ARG(pb);
 	GIT_ASSERT_ARG(walk);
 
-	if ((error = mark_edges_uninteresting(pb, walk->user_input)) < 0)
+	if ((error = git_pool_init(&all.paths, 1)) < 0)
 		return error;
 
-	/*
-	 * TODO: git marks the parents of the edges
-	 * uninteresting. This may provide a speed advantage, but does
-	 * seem to assume the remote does not have a single-commit
-	 * history on the other end.
-	 */
+	if ((root = new_folder(&all, "")) == NULL) {
+		error = -1;
+		goto done;
+	}
 
-	/* walk down each tree up to the blobs and insert them, stopping when uninteresting */
+	/* what the walk was told to hide: the commits are marked in it, their trees are not */
+	for (list = walk->user_input; list; list = list->next) {
+		if (list->item->uninteresting &&
+		    (error = add_known_commit(&all, root, &list->item->oid)) < 0)
+			goto done;
+	}
+
+	/*
+	 * Simple Git Desktop: all commits first, for what the other side has must
+	 * be known before the first tree. (At its end the walk forgets what is hidden.)
+	 */
 	while ((error = git_revwalk_next(&id, walk)) == 0) {
-		if ((error = retrieve_object(&obj, pb, &id)) < 0)
-			return error;
+		if ((commits.size % 1024) == 0 && (error = git_server_wait__check(0, 0)) < 0)
+			goto done;
+
+		if ((error = add_known_parents(&all, root, walk, &id)) < 0 ||
+		    (error = retrieve_object(&obj, pb, &id)) < 0)
+			goto done;
+
+		if ((at = git_array_alloc(commits)) == NULL) {
+			error = -1;
+			goto done;
+		}
+		*at = obj;
+	}
+
+	if (error != GIT_ITEROVER)
+		goto done;
+
+	for (i = 0; i < commits.size; i++) {
+		obj = commits.ptr[i];
 
 		if (obj->seen || obj->uninteresting)
 			continue;
 
-		if ((error = pack_objects_insert_commit(pb, obj)) < 0)
-			return error;
+		obj->seen = 1;
+
+		if ((error = add_candidate(&all, obj, NULL)) < 0 ||
+		    (error = git_commit_lookup(&commit, pb->repo, &obj->id)) < 0)
+			goto done;
+
+		error = list_tree(&all, git_commit_tree_id(commit), root);
+		git_commit_free(commit);
+
+		if (error < 0)
+			goto done;
 	}
 
-	if (error == GIT_ITEROVER)
-		error = 0;
+	if ((error = look_for_moved(&all)) < 0)
+		goto done;
 
+	/* (what is in a tree that the other side has is there, too) */
+	for (i = 0; !error && i < all.found.size; ) {
+		struct candidate *found = &all.found.ptr[i];
+
+		if (found->obj->uninteresting) {
+			i = found->end;
+		} else {
+			error = insert_with_hash(pb, &found->obj->id, found->hash);
+			i++;
+		}
+	}
+
+done:
+	git_array_clear(commits);
+	free_listing(&all);
 	return error;
 }
 
@@ -2890,6 +3263,8 @@ int git_packbuilder_set_callbacks(git_packbuilder *pb, git_packbuilder_progress 
 
 void git_packbuilder_free(git_packbuilder *pb)
 {
+	size_t i;
+
 	if (pb == NULL)
 		return;
 
@@ -2905,6 +3280,10 @@ void git_packbuilder_free(git_packbuilder *pb)
 		git_odb_free(pb->odb);
 
 	git_packbuilder_pobjectmap_dispose(&pb->object_ix);
+
+	/* Simple Git Desktop: deltas that nobody wrote, when the search for them was stopped */
+	for (i = 0; pb->object_list && i < pb->nr_objects; i++)
+		git__free(pb->object_list[i].delta_data);
 
 	if (pb->object_list)
 		git__free(pb->object_list);

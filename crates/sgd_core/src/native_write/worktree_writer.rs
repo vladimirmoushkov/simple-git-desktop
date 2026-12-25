@@ -606,6 +606,11 @@ impl Token {
         self.0.jobs.iter().any(|job| job.lfs.is_some())
     }
 
+    /// From here on a Cancel does not stop the writing.
+    pub(crate) fn hears_no_cancel(&mut self) {
+        self.0.cancel = crate::Cancel::new();
+    }
+
     /// The paths the move writes or removes.
     pub fn paths(&self) -> Vec<&str> {
         self.0.jobs.iter().map(|job| job.path.as_str()).collect()
@@ -2181,8 +2186,12 @@ impl Worker<'_> {
         mode: u32,
     ) -> std::result::Result<std::fs::Metadata, (bool, std::io::Error)> {
         super::failpoint(&format!("worktree:create:{}", job.path)).map_err(|error| (false, error))?;
-        #[cfg(not(unix))]
-        let _ = mode;
+        // (which rights an executable file gets, only its making tells)
+        if mode & 0o100 == 0
+            && let Some(meta) = source.ahead.place(temporary, super::large_file::move_to_free_name)
+        {
+            return Ok(meta);
+        }
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -2591,7 +2600,7 @@ pub(super) fn parallel_chunked<T: Sync, R: Send, S>(
 /// the rest to workers. A small move starts none. Where the sizes promise much work the workers start at once: the calling
 /// thread could be busy with one large file while the others wait.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn parallel_sized<T: Sync, R: Send, S>(
+pub(crate) fn parallel_sized<T: Sync, R: Send, S>(
     bytes: u64,
     items: &[T],
     stop: &AtomicBool,

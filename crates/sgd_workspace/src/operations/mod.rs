@@ -429,6 +429,7 @@ pub struct OperationTracker {
     error: Option<OperationError>,
     notice: Option<SharedString>,
     notice_actions: Vec<NoticeAction>,
+    error_action: Option<NoticeAction>,
     progress_visible: bool,
     reveal: Task<()>,
     next_id: u64,
@@ -461,6 +462,7 @@ impl OperationTracker {
             error: None,
             notice: None,
             notice_actions: Vec::new(),
+            error_action: None,
             progress_visible: false,
             reveal: Task::ready(()),
             next_id: 1,
@@ -500,6 +502,11 @@ impl OperationTracker {
 
     pub fn error(&self) -> Option<&OperationError> {
         self.error.as_ref()
+    }
+
+    /// The button beside the error.
+    pub fn error_action(&self) -> Option<&NoticeAction> {
+        self.error_action.as_ref()
     }
 
     pub fn has_error(&self) -> bool {
@@ -586,7 +593,7 @@ impl OperationTracker {
             _link: link,
         };
         if !options.background {
-            self.error = None;
+            self.set_error(None);
             self.set_notice(None, Vec::new());
         }
         self.running.push(operation);
@@ -787,13 +794,36 @@ impl OperationTracker {
     }
 
     pub fn dismiss_error(&mut self, cx: &mut Context<Self>) {
-        self.error = None;
+        self.set_error(None);
         self.raise_state(cx);
+    }
+
+    /// What the person can do about the error, or about the notice of a cancelled operation, that is shown now: one button
+    /// beside it. It goes with it.
+    pub fn offer(&mut self, action: NoticeAction, cx: &mut Context<Self>) {
+        if self.error.is_some() {
+            self.error_action = Some(action);
+        } else if self.notice.is_some() {
+            self.notice_actions = vec![action];
+        }
+        self.raise_state(cx);
+    }
+
+    /// The button beside the error was pressed: the error goes, then the action runs.
+    pub fn run_error_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = self.error_action.clone() else { return };
+        self.dismiss_error(cx);
+        (action.run)(window, cx);
+    }
+
+    fn set_error(&mut self, error: Option<OperationError>) {
+        self.error = error;
+        self.error_action = None;
     }
 
     /// Reports an error that did not come from a tracked operation (a launch, a clipboard write).
     pub fn report_error(&mut self, error: OperationError, cx: &mut Context<Self>) {
-        self.error = Some(error);
+        self.set_error(Some(error));
         self.raise_state(cx);
     }
 
@@ -831,7 +861,7 @@ impl OperationTracker {
         let mut operation = self.running.remove(index);
         operation.state = state;
         if let Some(error) = error {
-            self.error = Some(error);
+            self.set_error(Some(error));
         } else if notice.is_some() && !operation.options.background {
             self.set_notice(notice, actions);
         }

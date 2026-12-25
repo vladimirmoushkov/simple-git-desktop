@@ -19,6 +19,8 @@ use std::path::PathBuf;
 pub(crate) struct Source {
     pub pointer: Pointer,
     object: PathBuf,
+    /// Its content on the way into the working folder.
+    pub ahead: super::ahead::Ahead,
 }
 
 /// What is written for one path.
@@ -71,8 +73,14 @@ impl Smudge {
         !self.pointers_only
     }
 
-    /// What to write for `blob`, whose line ends are converted already (Git does that before the filter).
-    pub(crate) fn decide(&self, blob: &[u8], reading: &Reading) -> std::result::Result<Written, Unwritable> {
+    /// What to write for `blob`, whose line ends are converted already (Git does that before the filter). `may_copy`: the
+    /// file can be a copy that is made while the object is read ([`super::ahead`]).
+    pub(crate) fn decide(
+        &self,
+        blob: &[u8],
+        reading: &Reading,
+        may_copy: bool,
+    ) -> std::result::Result<Written, Unwritable> {
         // (git-lfs passes on what is no pointer)
         let Some(pointer) = pointer::decode(blob) else { return Ok(Written::Blob) };
         if self.pointers_only {
@@ -81,8 +89,11 @@ impl Smudge {
         if pointer.extended {
             return Err(Unwritable::Other("its pointer names an extension, a program that is not run".to_string()));
         }
-        match self.store.find(&pointer, reading) {
-            Ok(Held::Good(object)) => Ok(Written::Content(Source { pointer, object })),
+        match self.store.find(&pointer, reading, may_copy) {
+            Ok(Held::Good(object)) => {
+                let ahead = reading.copies.of(&pointer.oid);
+                Ok(Written::Content(Source { pointer, object, ahead }))
+            }
             Ok(Held::Missing) => Err(Unwritable::Missing(pointer)),
             Ok(Held::Damaged) => Err(Unwritable::Damaged(pointer)),
             Err(error) => Err(Unwritable::Other(format!("its content in .git/lfs can't be read: {error}"))),

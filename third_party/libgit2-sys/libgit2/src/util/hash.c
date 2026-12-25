@@ -6,6 +6,7 @@
  */
 
 #include "hash.h"
+#include "interrupt.h"
 
 int git_hash_global_init(void)
 {
@@ -73,7 +74,7 @@ int git_hash_init(git_hash_ctx *ctx)
 	return -1;
 }
 
-int git_hash_update(git_hash_ctx *ctx, const void *data, size_t len)
+static int hash_update(git_hash_ctx *ctx, const void *data, size_t len)
 {
 	switch (ctx->algorithm) {
 	case GIT_HASH_ALGORITHM_SHA1:
@@ -88,6 +89,24 @@ int git_hash_update(git_hash_ctx *ctx, const void *data, size_t len)
 
 	git_error_set(GIT_ERROR_INTERNAL, "unknown hash algorithm");
 	return -1;
+}
+
+int git_hash_update(git_hash_ctx *ctx, const void *data, size_t len)
+{
+	const unsigned char *bytes = data;
+	int error;
+
+	/* Simple Git Desktop: in pieces when it can be stopped (README.md, patch 89) */
+	while (len > GIT_INTERRUPT_EVERY && git_interrupt__asks()) {
+		if ((error = hash_update(ctx, bytes, GIT_INTERRUPT_EVERY)) < 0 ||
+		    (error = git_interrupt__check(GIT_INTERRUPT_EVERY)) < 0)
+			return error;
+
+		bytes += GIT_INTERRUPT_EVERY;
+		len -= GIT_INTERRUPT_EVERY;
+	}
+
+	return hash_update(ctx, bytes, len);
 }
 
 int git_hash_final(unsigned char *out, git_hash_ctx *ctx)

@@ -858,7 +858,9 @@ int git_packfile_unpack(
 		git_mwindow_close(&w_curs);
 
 		if (error < 0) {
-			/* We have transferred ownership of the data to the cache. */
+			/* We have transferred ownership of the data to the cache, unless it had no room. */
+			if (free_base)
+				git__free(obj->data);
 			obj->data = NULL;
 			break;
 		}

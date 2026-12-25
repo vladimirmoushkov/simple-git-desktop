@@ -49,16 +49,16 @@ GATED = re.compile(r"gated!\(|(?:harness|https_server)::enabled\(")
 # Seconds on the Windows runner, for the programs that take long, to make shares of about the same length. A program
 # that is not here counts as DEFAULT_SECONDS. Wrong figures cost time only: no program is left out by them.
 SECONDS = {
-    CORE: 625, "native_local_writes": 1650, "native_merge_bases": 1461, "native_staging": 1300, "native_shallow": 844,
-    "native_merge_attributes": 497, "native_fetch_unchanged": 494, "sha256_write_guard": 428,
-    "native_sparse_switch": 407, "native_pack_threads": 329, "native_sha256_reads": 311, "native_damaged_source": 300,
-    "native_pack_reuse": 285, "native_clone_writer": 272, "native_stash_submodule": 271, "native_merge_algorithm": 223,
-    "native_tracking_behaviour": 221, "native_messages_without_passwords": 192, "native_stash_conflict_parity": 186,
-    "native_merge_cases": 181, "native_configured_hooks": 174, "native_stash_push": 164, "native_transport": 158,
-    "native_merge_generated": 149, "native_file_to_submodule": 146, "native_many_files": 145, "native_abort": 138,
-    "native_lfs_conflicts": 137, "native_broken_loose": 135, "native_hook_files": 130, "native_commit_walks": 128,
+    CORE: 760, "native_local_writes": 1510, "native_merge_bases": 1461, "native_staging": 1516, "native_shallow": 504,
+    "native_merge_attributes": 664, "native_fetch_unchanged": 235, "sha256_write_guard": 460,
+    "native_sparse_switch": 824, "native_pack_threads": 233, "native_sha256_reads": 311, "native_damaged_source": 300,
+    "native_pack_reuse": 368, "native_clone_writer": 211, "native_stash_submodule": 271, "native_merge_algorithm": 223,
+    "native_tracking_behaviour": 239, "native_messages_without_passwords": 192, "native_stash_conflict_parity": 186,
+    "native_merge_cases": 242, "native_configured_hooks": 174, "native_stash_push": 164, "native_transport": 158,
+    "native_merge_generated": 149, "native_file_to_submodule": 146, "native_many_files": 145, "native_abort": 184,
+    "native_lfs_conflicts": 137, "native_broken_loose": 135, "native_hook_files": 219, "native_commit_walks": 128,
     "native_status_wave2": 124, "native_pick_message": 122, "native_write_safety": 120, "native_rename_scores": 115,
-    "native_push_connection": 115, "native_conflict_attrs": 111, "native_submodule_remove": 110,
+    "native_push_connection": 300, "native_conflict_attrs": 111, "native_submodule_remove": 110,
     "native_stash_staged_state": 108, "native_sheet_trailers": 108, "native_abort_table": 108, "native_refresh": 106,
     "native_reflog_subject": 105, "native_sha256_writes": 101, "native_fetch_prune": 99,
     "native_sheet_submodule_url": 92, "native_clone_random": 86, "native_unreadable_text": 85, "native_slow_server": 83,
@@ -72,6 +72,7 @@ SECONDS = {
     "native_integrate_racy": 39, "native_stopped_switch": 39, "native_worktree_remove": 39, "native_worktree_add": 37,
     "native_first_https": 37, "native_reflog_setting": 36, "native_push_worktrees": 36, "native_cancel_waits": 34,
     "native_same_names": 34, "native_http_settings": 33, "native_config_unset": 32, "native_move_objects": 32,
+    "native_silent_server": 300, "native_kill": 300,
     "native_reftable_reads": 31, "native_remote_save": 31, "native_g2": 30, "native_conflict_side": 30,
 }
 DEFAULT_SECONDS = 10

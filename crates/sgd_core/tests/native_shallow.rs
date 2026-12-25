@@ -372,6 +372,117 @@ fn a_push_from_a_shallow_repository_arrives_whole() {
     }
 }
 
+/// What the remote has goes out again only where Git sends it again, too (libgit2 patch 85). It has the tips of its branches,
+/// and the parents of the pushed commits that can be reached from those: a branch that started from an older commit brings
+/// nothing of that commit. The content of a still older commit goes, as with Git. "no tree": the tree of such a parent is not
+/// there on this side, so nobody can say what the remote has from it, and that goes as well.
+#[test]
+fn a_push_sends_what_gits_push_sends() {
+    let _serial = harness::serial();
+    let cases = [("older content", 1), ("merged branch", 0), ("both", 1), ("many branches", 0), ("no tree", 3)];
+    for route in routes() {
+        for (name, again) in cases {
+            let scratch = Scratch::new("push_sends");
+            let work = scratch.path("work");
+            std::fs::create_dir_all(&work).unwrap();
+            run_git(&work, &["init", "--quiet", "--initial-branch=main"]);
+            let clock = std::cell::Cell::new(1_700_000_000);
+            let dated = |arguments: &[&str]| {
+                clock.set(clock.get() + 10);
+                let date = format!("{} +0000", clock.get());
+                let mut command = oracle_command(&work);
+                command.args(arguments).env("GIT_AUTHOR_DATE", &date).env("GIT_COMMITTER_DATE", &date);
+                let output = command.output().unwrap();
+                assert!(output.status.success(), "{arguments:?}: {output:?}");
+            };
+            let commit = |files: &[(&str, &str)]| {
+                for (file, text) in files {
+                    let file = work.join(file);
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(file, format!("{text}\n").repeat(30)).unwrap();
+                }
+                run_git(&work, &["add", "-A"]);
+                dated(&["commit", "--quiet", "-m", "a commit"]);
+            };
+            for version in 0..6 {
+                commit(&[("a", &format!("a {version}")), ("folder/b", &format!("b {version}"))]);
+            }
+            run_git(&work, &["branch", "start"]);
+            let source = scratch.path("source.git");
+            run_git(&work, &["clone", "--quiet", "--bare", "--no-local", ".", source.to_str().unwrap()]);
+            let there = run_git(&source, &["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"]);
+
+            let merged = |from: &str, files: &[(&str, &str)], ours: bool| {
+                let side = format!("side-{}", from.replace('~', "-"));
+                run_git(&work, &["switch", "--quiet", "-c", &side, from]);
+                commit(files);
+                run_git(&work, &["switch", "--quiet", "main"]);
+                let strategy = if ours { "ours" } else { "ort" };
+                dated(&["merge", "--quiet", "--no-ff", "-s", strategy, "-m", "merge", &side]);
+            };
+            match name {
+                "older content" => commit(&[("a", "a 1")]),
+                "both" => {
+                    commit(&[("more", "more")]);
+                    merged("start~3", &[("a", "a 0")], true);
+                }
+                "many branches" => (1..5).for_each(|back| {
+                    let file = format!("side {back}");
+                    merged(&format!("start~{back}"), &[(&file, &file)], false);
+                }),
+                _ => merged("start~3", &[("side", "side")], false),
+            }
+            if name == "no tree" {
+                let tree = run_git(&work, &["rev-parse", "start~3^{tree}"]);
+                std::fs::remove_file(work.join(".git/objects").join(&tree[..2]).join(&tree[2..])).unwrap();
+            }
+
+            let sent = ["Git", "engine"].map(|who| {
+                let bare = init().servers.http.bare("push-sends");
+                remove_all(&bare);
+                run_git(
+                    &scratch.dir,
+                    &["clone", "--quiet", "--bare", source.to_str().unwrap(), bare.to_str().unwrap()],
+                );
+                run_git(&bare, &["remote", "remove", "origin"]);
+                if who == "Git" || *route == "http" {
+                    // (the pack is kept as it comes; the engine takes a pack into a folder itself, and so)
+                    run_git(&bare, &["config", "receive.unpackLimit", "1"]);
+                }
+                let packs = || -> Vec<PathBuf> {
+                    let files = std::fs::read_dir(bare.join("objects/pack")).unwrap().map(|file| file.unwrap().path());
+                    files.filter(|file| file.extension().is_some_and(|end| end == "idx")).collect()
+                };
+                let before = packs();
+                let _ = harness::try_git(&work, &["remote", "remove", "origin"]);
+                run_git(&work, &["remote", "add", "origin", &address(&bare, route)]);
+                if who == "Git" {
+                    run_git(&work, &["push", "--quiet", "--no-thin", "origin", "main"]);
+                } else {
+                    let git = engine();
+                    git.push(&git.open(&work).unwrap(), "main", Some("origin"), None).unwrap();
+                    run_git(&work, &["branch", "--unset-upstream"]);
+                }
+                let what = format!("{route}, {name}, {who}");
+                assert_eq!(run_git(&bare, &["rev-parse", "main"]), run_git(&work, &["rev-parse", "main"]), "{what}");
+                assert_eq!(run_git(&bare, &["fsck", "--full", "--strict"]), "", "{what}");
+                let new: Vec<_> = packs().into_iter().filter(|pack| !before.contains(pack)).collect();
+                assert_eq!(new.len(), 1, "{what}");
+                let listed = run_git(&bare, &["verify-pack", "-v", new[0].to_str().unwrap()]);
+                // (an id, its kind, its size and more: not the lines about the lengths of chains)
+                let ids = listed.lines().filter_map(|line| line.split_once(' ')).map(|(id, _)| id);
+                let mut ids: Vec<String> =
+                    ids.filter(|id| there.lines().next().unwrap().len() == id.len()).map(String::from).collect();
+                ids.sort();
+                ids
+            });
+            assert_eq!(sent[1], sent[0], "{route}, {name}: ours, and Git's");
+            let twice = sent[1].iter().filter(|id| there.lines().any(|known| known == *id)).count();
+            assert_eq!(twice, again, "{route}, {name}");
+        }
+    }
+}
+
 #[test]
 fn a_clone_of_a_shallow_repository_is_shallow() {
     let _serial = harness::serial();

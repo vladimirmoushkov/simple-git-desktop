@@ -138,7 +138,10 @@ and refuses, with nothing changed, when that object is missing; with step 3 it d
 - **A large file is written beside its place** under our temporary name, checked, and moved there when it is whole (`native_write/large_file.rs`). A failure or a kill leaves the old file, or its place free with the content in the store.
 - **Cancel** is asked for every block of 256 KB, while objects are read, stored and written. With nothing changed yet the operation is cancelled; else it says that it stopped halfway, and doing it again finishes it.
 - A pull that is refused after its fetch says that the commits were fetched and that files and branch are unchanged.
-- Still refused by name: staging, stash push of a changed LFS file (they need the clean side: step 4), `lfs.storage`, `lfs.fetchinclude/exclude`.
+- **Stash push** takes changed and new LFS files (`lfs/entering.rs`, `lfs/waiting.rs`, `native_stash_large.rs`). Staging will use the same function. What git-lfs 3.8.1 does with
+  each kind of content (R): an empty file stays empty and nothing is stored; a pointer of fewer than 1,024 bytes (without its last line end, with CRLF, with an extension, padded) is taken as it is; everything
+  else is hashed as it lies in the folder, before any conversion of line ends, which Git then applies to the pointer; a link is not filtered; the mode is kept.
+- Still refused by name: staging, `lfs.storage`, `lfs.fetchinclude/exclude`.
 - Measured (R): `git switch` with a missing object ends with 128 halfway. `GIT_LFS_SKIP_SMUDGE` and fetchinclude/exclude (also from `.lfsconfig`) leave the pointer even where the object is there; `skipdownloaderrors` only where it is not.
 - The proof runs twice in a switch (before and under the lock). The second one does not read an object again that the first one read whole and that is still the same file.
 - Known difference (S), on the safe side: the status (`native_lfs.rs`, `compare`) calls a file with an extended pointer changed as soon as it has to read it, because it does not run the extension. Git calls it clean while its stat fits.

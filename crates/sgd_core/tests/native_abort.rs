@@ -665,7 +665,6 @@ fn what_is_not_done_is_refused_by_name_with_nothing_changed() {
             write(d, "gone.txt", "mine\n");
             write(&git_dir(d), "info/exclude", "gone.txt\n");
         }),
-        ("sparse", "core.sparseCheckout", |d| drop(git_ok(d, &["config", "core.sparseCheckout", "true"]))),
         ("an autostash that is none", "MERGE_AUTOSTASH", |d| write(&git_dir(d), "MERGE_AUTOSTASH", "nothing\n")),
         ("an autostash that is no stash", "MERGE_AUTOSTASH", |d| {
             let id = git_ok(d, &["rev-parse", "side"]);

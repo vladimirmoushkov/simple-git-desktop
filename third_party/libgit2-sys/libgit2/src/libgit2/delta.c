@@ -6,6 +6,7 @@
  */
 
 #include "delta.h"
+#include "interrupt.h"
 
 /* maximum hash entry list for the same hash bucket */
 #define HASH_LIMIT 64
@@ -153,6 +154,8 @@ int git_delta_index_init(
 	struct index_entry *entry, **hash;
 	void *mem;
 	unsigned long memsize;
+	const unsigned char *look_at;
+	int error;
 
 	*out = NULL;
 
@@ -199,9 +202,14 @@ int git_delta_index_init(
 
 	/* then populate the index */
 	prev_val = ~0;
-	for (data = buffer + entries * RABIN_WINDOW - RABIN_WINDOW;
-	     data >= buffer;
-	     data -= RABIN_WINDOW) {
+	data = buffer + entries * RABIN_WINDOW - RABIN_WINDOW;
+
+	/* Simple Git Desktop: in parts, for it can be stopped (README.md, patch 89) */
+next_part:
+	look_at = (git_interrupt__asks() && data - buffer > GIT_INTERRUPT_EVERY) ?
+		data - GIT_INTERRUPT_EVERY : buffer;
+
+	for (; data >= look_at; data -= RABIN_WINDOW) {
 		unsigned int val = 0;
 		for (i = 1; i <= RABIN_WINDOW; i++)
 			val = ((val << 8) | data[i]) ^ T[val >> RABIN_SHIFT];
@@ -217,6 +225,16 @@ int git_delta_index_init(
 			hash[i] = entry++;
 			hash_count[i]++;
 		}
+	}
+
+	if (look_at > buffer) {
+		if ((error = git_interrupt__check(GIT_INTERRUPT_EVERY)) < 0) {
+			git__free(hash_count);
+			git__free(index);
+			return error;
+		}
+
+		goto next_part;
 	}
 
 	/*
@@ -269,6 +287,8 @@ size_t git_delta_index_size(git_delta_index *index)
  */
 #define MAX_OP_SIZE	(5 + 5 + 1 + RABIN_WINDOW + 7)
 
+#define LOOK_EVERY (64 * 1024)
+
 int git_delta_create_from_index(
 	void **out,
 	size_t *out_len,
@@ -279,8 +299,9 @@ int git_delta_create_from_index(
 {
 	unsigned int i, bufpos, bufsize, moff, msize, val;
 	int inscnt;
-	const unsigned char *ref_data, *ref_top, *data, *top;
+	const unsigned char *ref_data, *ref_top, *data, *top, *look_at;
 	unsigned char *buf;
+	int error;
 
 	*out = NULL;
 	*out_len = 0;
@@ -322,6 +343,7 @@ int git_delta_create_from_index(
 	ref_top = ref_data + index->src_size;
 	data = trg_buf;
 	top = (const unsigned char *) trg_buf + trg_size;
+	look_at = top;
 
 	bufpos++;
 	val = 0;
@@ -333,7 +355,13 @@ int git_delta_create_from_index(
 
 	moff = 0;
 	msize = 0;
-	while (data < top) {
+
+	/* Simple Git Desktop: in parts, for it can be stopped (README.md, patch 89); a slow comparison takes 10 ms for one */
+next_part:
+	if (git_interrupt__asks())
+		look_at = (size_t)(top - data) > LOOK_EVERY ? data + LOOK_EVERY : top;
+
+	while (data < look_at) {
 		if (msize < 4096) {
 			struct index_entry *entry;
 			val ^= U[data[-RABIN_WINDOW]];
@@ -434,7 +462,7 @@ int git_delta_create_from_index(
 			if (max_size && bufsize >= max_size)
 				bufsize = (unsigned int)(max_size + MAX_OP_SIZE + 1);
 			if (max_size && bufpos > max_size)
-				break;
+				goto done;
 			buf = git__realloc(buf, bufsize);
 			if (!buf) {
 				git__free(tmp);
@@ -443,6 +471,16 @@ int git_delta_create_from_index(
 		}
 	}
 
+	if (data < top) {
+		if ((error = git_interrupt__check(GIT_INTERRUPT_EVERY)) < 0) {
+			git__free(buf);
+			return error;
+		}
+
+		goto next_part;
+	}
+
+done:
 	if (inscnt)
 		buf[bufpos - inscnt - 1] = inscnt;
 

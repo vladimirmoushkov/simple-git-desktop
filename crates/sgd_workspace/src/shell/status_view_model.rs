@@ -39,6 +39,7 @@ struct Shown {
     error_text: SharedString,
     error_tooltip: SharedString,
     notice_labels: Vec<SharedString>,
+    error_label: Option<SharedString>,
     show_back: bool,
     back_text: SharedString,
 }
@@ -49,6 +50,7 @@ pub struct StatusViewModel {
     workspace: Entity<WorkspaceController>,
     shown: Shown,
     notice_actions: Vec<NoticeAction>,
+    error_action: Option<NoticeAction>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -67,6 +69,7 @@ impl StatusViewModel {
             workspace,
             shown: Shown::default(),
             notice_actions: Vec::new(),
+            error_action: None,
             _subscriptions: subscriptions,
         };
         this.shown = this.compute(cx);
@@ -151,6 +154,11 @@ impl StatusViewModel {
         &self.notice_actions
     }
 
+    /// The button beside the error, while the error shows.
+    pub fn error_action(&self) -> Option<&NoticeAction> {
+        self.error_action.as_ref().filter(|_| self.is_error())
+    }
+
     pub fn has_notice_actions(&self) -> bool {
         self.shown.mode == StatusMode::Idle && self.shown.has_notice && !self.notice_actions.is_empty()
     }
@@ -175,6 +183,7 @@ impl StatusViewModel {
         if shown != self.shown {
             self.shown = shown;
             self.notice_actions = self.tracker.read(cx).notice_actions().to_vec();
+            self.error_action = self.tracker.read(cx).error_action().cloned();
             cx.notify();
         }
     }
@@ -224,6 +233,7 @@ impl StatusViewModel {
             error_text: error.map(|error| SharedString::from(error.summary.clone())).unwrap_or_default(),
             error_tooltip: error.map(|error| SharedString::from(error.details.clone())).unwrap_or_default(),
             notice_labels: tracker.notice_actions().iter().map(|action| action.label.clone()).collect(),
+            error_label: tracker.error_action().map(|action| action.label.clone()),
             show_back: mode == StatusMode::Idle && session.is_some_and(|session| session.superproject.is_some()),
             back_text: match session.and_then(|session| session.superproject.as_ref()) {
                 Some(superproject) => format!("Back to {}", superproject.name()).into(),

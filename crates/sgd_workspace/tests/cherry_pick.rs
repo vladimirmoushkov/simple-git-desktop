@@ -18,9 +18,7 @@ use sgd_workspace::workflow::{
 };
 
 use common::{Harness, Sandbox, pump, run};
-use large::{LARGE, LARGE_ID, LargeServer, attach_header, cancel_once_asked, large_file_server};
-use sgd_workspace::header::HeaderActions;
-use sgd_workspace::operations::OperationOptions;
+use large::{LARGE, LARGE_ID, LargeServer, MINE, MINE_ID, attach_header, cancel_once_asked, large_file_server};
 use sgd_workspace::secret::Secret;
 use sgd_workspace::signin::CredentialsDialog;
 
@@ -1453,53 +1451,59 @@ fn a_cancel_between_two_commits_says_how_far_the_pick_got(cx: &mut TestAppContex
     assert_eq!(run(&checkout, &["stash", "list"]).lines().count(), 1);
 }
 
-/// A stash whose way back needs a download. (Made with the command line: the engine cannot stash a large file yet.)
-/// The operation's own Cancel has been used; the way back runs all the same, and a Cancel during it leaves the stash.
-#[gpui::test]
-fn the_way_back_downloads_large_files_with_a_cancel_of_its_own(cx: &mut TestAppContext) {
+/// Among the person's changes is a large file as its pointer, which only the server can fill: `mine.bin`, which HEAD has
+/// with another content. So bringing the changes back needs a download.
+fn with_a_way_back_that_downloads(sandbox: &Sandbox, main: &Path) {
     const SMALL_ID: &str = "4c47b3e816fbe7d40cef9f665ba8f0be1ae68b5e8e7ed70f5b6bab7f70528e8f";
     let pointer =
         |id: &str, size: usize| format!("version https://git-lfs.github.com/spec/v1\noid sha256:{id}\nsize {size}\n");
-    for cancel in [false, true] {
-        let sandbox = Sandbox::new(&format!("way_back{cancel}"));
-        let (port, asked) = large_file_server(if cancel { LargeServer::Stalls } else { LargeServer::Gives });
-        let main = sandbox.repository("back", &[("f.txt", "one\n")]);
-        sandbox.write(&main, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
-        sandbox.write(&main, "mine.bin", &pointer(SMALL_ID, 6));
-        run(&main, &["add", ".gitattributes", "mine.bin"]);
-        run(&main, &["commit", "--quiet", "-m", "Large files"]);
-        run(&main, &["remote", "add", "origin", &format!("http://127.0.0.1:{port}/r.git")]);
-        sandbox.write(&main, "mine.bin", &pointer(LARGE_ID, LARGE.len()));
-        run(&main, &["stash", "push", "--quiet", "-m", "Mine"]);
-        let store = main.join(".git/lfs/objects").join(&SMALL_ID[..2]).join(&SMALL_ID[2..4]);
-        std::fs::create_dir_all(&store).unwrap();
-        std::fs::write(store.join(SMALL_ID), "small\n").unwrap();
-        sandbox.write(&main, "mine.bin", "small\n");
-        for (key, value) in [("filter.lfs.process", "git-lfs filter-process"), ("filter.lfs.required", "true")] {
-            run(&main, &["config", key, value]);
-        }
-        let id = run(&main, &["rev-parse", "stash@{0}"]).trim().to_string();
-        let h = Harness::open(cx, &main);
-        let session = h.controller.read_with(cx, |controller, _| controller.session().cloned()).unwrap();
-        let clock = h.controller.read_with(cx, |controller, _| controller.clock().clone());
-        let clean = session.git.status(&session.location).unwrap();
-        let _cancel = cancel.then(|| cancel_once_asked(&h.operations, cx, asked, "witch"));
-        let handle = h.operations.update(cx, |tracker, cx| {
-            let handle = tracker.start("Switching to side…", OperationOptions::WRITE, cx).unwrap();
-            tracker.cancel(cx);
-            handle
-        });
-        assert!(handle.is_cancelled());
-        let back =
-            HeaderActions::bring_changes_back_for_test(&*clock, &handle, &session.git, &session.location, &id, &clean);
-        let held = std::fs::read_to_string(main.join("mine.bin")).unwrap();
-        let stashes = run(&main, &["stash", "list"]).lines().count();
-        if cancel {
-            assert_eq!((back, stashes, held.as_str()), (false, 1, "small\n"));
-        } else {
-            assert_eq!((back, stashes, held.as_str()), (true, 0, LARGE));
-        }
-    }
+    let store = main.join(".git/lfs/objects").join(&SMALL_ID[..2]).join(&SMALL_ID[2..4]);
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join(SMALL_ID), "small\n").unwrap();
+    sandbox.write(main, "mine.bin", &pointer(SMALL_ID, 6));
+    // (the pointer is stored as it is written, without git-lfs)
+    let plain = ["-c", "filter.lfs.process=", "-c", "filter.lfs.required=false"];
+    run(main, &[&plain[..], &["add", "mine.bin"]].concat());
+    run(main, &[&plain[..], &["commit", "--quiet", "-m", "Mine", "--", "mine.bin"]].concat());
+    sandbox.write(main, "mine.bin", &pointer(MINE_ID, MINE.len()));
+}
+
+/// The operation's own Cancel has been used; the way back downloads all the same.
+#[gpui::test]
+fn the_way_back_downloads_large_files_after_a_cancel(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_way_back");
+    let (port, asked) = large_file_server(LargeServer::Stalls);
+    let main = large_pick(&sandbox, port, false);
+    with_a_way_back_that_downloads(&sandbox, &main);
+    let before = as_left(&main);
+    let h = Harness::open(cx, &main);
+    let _cancel = cancel_once_asked(&h.operations, cx, asked, "ick");
+    stash_and_pick(&h, cx);
+    wait_notice(&h, cx, "Cherry-pick cancelled. Your changes are back.");
+    wait_idle(&h, cx);
+    assert_eq!(as_left(&main), before);
+    assert_eq!(std::fs::read_to_string(main.join("mine.bin")).unwrap(), MINE);
+}
+
+/// A Cancel during the way back leaves the changes in the stash, and the message names it.
+#[gpui::test]
+fn a_cancel_of_the_way_back_leaves_the_stash_and_names_it(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_way_back_cancel");
+    let (port, asked) = large_file_server(LargeServer::GoneAndMineStalls);
+    let main = large_pick(&sandbox, port, false);
+    with_a_way_back_that_downloads(&sandbox, &main);
+    let h = Harness::open(cx, &main);
+    let _cancel = cancel_once_asked(&h.operations, cx, asked, "ick");
+    stash_and_pick(&h, cx);
+    let said = |cx: &mut TestAppContext| {
+        let error = h.operations.read_with(cx, |o, _| o.error().map(|e| format!("{}\n{}", e.summary, e.details)));
+        format!("{}\n{}", h.notice(cx).unwrap_or_default(), error.unwrap_or_default())
+    };
+    assert!(pump(cx, |cx| said(cx).contains("Before cherry-picking")), "{}", said(cx));
+    wait_idle(&h, cx);
+    assert_eq!(run(&main, &["stash", "list"]).lines().count(), 1);
+    assert_eq!(std::fs::read_to_string(main.join("mine.bin")).unwrap(), "small\n");
+    assert!(!main.join("new.txt").exists());
 }
 
 /// The first attempt stashes, meets the sign-in and brings the changes back with a Cancel step of its own; the same
@@ -1509,8 +1513,8 @@ fn a_cancel_after_the_sign_in_stops_the_second_attempt(cx: &mut TestAppContext) 
     let sandbox = Sandbox::new("cp_second");
     let (port, asked) = large_file_server(LargeServer::SignInThenStalls);
     let main = large_pick(&sandbox, port, false);
+    with_a_way_back_that_downloads(&sandbox, &main);
     let before = as_left(&main);
-    HeaderActions::offer_every_way_back_for_test(true);
     let h = Harness::open(cx, &main);
     attach_header(&h.shell, cx);
     let _cancel = cancel_once_asked(&h.operations, cx, asked, "ick");
@@ -1518,7 +1522,6 @@ fn a_cancel_after_the_sign_in_stops_the_second_attempt(cx: &mut TestAppContext) 
     sign_in(&h, cx);
     wait_notice(&h, cx, "Cherry-pick cancelled. Your changes are back.");
     wait_idle(&h, cx);
-    HeaderActions::offer_every_way_back_for_test(false);
     assert_eq!(as_left(&main), before);
     assert_eq!(run(&main, &["stash", "list"]), "");
 }

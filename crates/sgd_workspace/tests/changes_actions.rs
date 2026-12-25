@@ -807,6 +807,23 @@ fn files_are_staged_and_unstaged_by_the_built_in_engine(cx: &mut TestAppContext)
     assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
 }
 
+/// A Git LFS file is staged like any other: its content is in the store, and the index has the pointer.
+#[gpui::test]
+fn a_large_file_is_staged_as_its_pointer(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("stage_large");
+    let repo = sandbox.repository("repo", &[(".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n")]);
+    sandbox.write(&repo, "big.bin", &"0123456789".repeat(200_000));
+    sandbox.write(&repo, "c.txt", "new\n");
+    let (app, _) = Harness::open_native(cx, &repo);
+    assert!(stage_all(&app, cx));
+    assert_eq!(app.staged_paths(cx), ["big.bin", "c.txt"]);
+    let pointer = run(&repo, &["show", ":big.bin"]);
+    assert!(pointer.starts_with("version https://git-lfs") && pointer.ends_with("size 2000000\n"), "{pointer}");
+    let id = pointer.lines().nth(1).unwrap().trim_start_matches("oid sha256:");
+    let object = repo.join(".git/lfs/objects").join(&id[..2]).join(&id[2..4]).join(id);
+    assert_eq!(std::fs::metadata(object).unwrap().len(), 2_000_000);
+}
+
 // ------------------------------------------------------------- commit on both routes (T5a, second half)
 
 /// The first commit of a new repository, the message as Git cleans it up, the notice, the identity of Git's own

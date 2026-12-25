@@ -24,6 +24,8 @@ macro_rules! gated {
     };
 }
 
+#[path = "native_push_connection/answers.rs"]
+mod answers;
 #[path = "native_push_connection/sign_in.rs"]
 mod sign_in;
 

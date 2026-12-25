@@ -39,6 +39,7 @@ struct git_remote {
 	int prune_refs;
 	int passed_refspecs;
 	int ask_for_all; /* Simple Git Desktop: README.md, patch 60 */
+	int take_cuts; /* Simple Git Desktop: README.md, patch 88 */
 	git_fetch_negotiation nego;
 };
 

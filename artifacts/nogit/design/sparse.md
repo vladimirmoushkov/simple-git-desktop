@@ -113,7 +113,7 @@ For steps 5 to 8 (the twins in `tests/native_sparse_writes.rs` ask for each of t
    **When its file is not there**, "resolved" records the deletion as `git rm --cached --sparse` does (`git add --sparse` fails for it),
    but only after a yes: the person may have deleted the file, or Git may have left the conflict without one (decision 1), and index
    and disk are the same in both. The refusal has its own type and says that the file is recorded as deleted; a parameter says the
-   person has agreed. It does not exist yet: `deletion_after_a_yes` in the twins is the place for the call. Cases 34 to 46 of the
+   person has agreed. The answer is `StageDeletes`, and the yes is that list given back (`Git::stage_agreed`). Cases 34 to 46 of the
    merge sheet; the twin `resolved_cases` needs no other step.
    **One call with a conflict and an ordinary path outside:** the conflict is recorded, the ordinary path is refused, and the error of the
    partly done call names both: what was recorded and what was not. No single command of Git does this; two in a row do. Everything is

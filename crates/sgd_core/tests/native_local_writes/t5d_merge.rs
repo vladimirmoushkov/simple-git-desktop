@@ -476,55 +476,70 @@ fn a_merge_refused_for_local_changes_leaves_auto_merge_like_git_and_an_untracked
 
 // ---------------------------------------------------------------------------------------- the recheck of T5d (N5)
 
+/// Git's own answer depends on time: when the writes of its merge were 3 to 30 ms late, it left `AUTO_MERGE` in 3 of 75 merges
+/// of the case "f text, changed o, staged", and in none of 890 others. So its usual answers are written down here, and Git is
+/// asked again when it gives another one; ours has to be the usual one every time.
 #[test]
 fn a_file_committed_with_crlf_under_a_text_rule_leaves_no_auto_merge_when_it_stops_the_merge() {
-    let mut left = 0;
-    for rule in ["f text", "* text", "f eol=crlf", "f text=auto", "g text"] {
+    const TRIES: usize = 6;
+    // (the rules that take the line ends of `f` as they are)
+    for (rule, leaves_f) in
+        [("f text", false), ("* text", false), ("f eol=crlf", false), ("f text=auto", true), ("g text", true)]
+    {
         for (own, staged) in [("nothing", false), ("f", false), ("k", false), ("o", false), ("o", true)] {
-            let sb = Sandbox::new("t5d_merge_crlf_text");
-            let pair = Pair::empty(&sb);
-            pair.both(|d| {
-                for (name, text) in [("f", "1\r\n2\r\n"), ("k", "1\r\n2\r\n"), ("o", "o\n"), ("m", "m\n")] {
-                    write(d, name, text);
-                }
-                commit_all(d, T0, "base");
-                write(d, ".gitattributes", &format!("{rule}\n"));
-                git_ok(d, &["add", ".gitattributes"]);
-                git_dated_ok(d, T0 + 10, &["commit", "-q", "-m", "rule"]);
-                git_ok(d, &["switch", "-q", "-c", "side"]);
-                write(d, "o", "side\n");
-                write(&git_dir(d), "new-f", "1\r\n2\r\nside\r\n");
-                let id = git_ok(d, &["hash-object", "-w", "--no-filters", ".git/new-f"]);
-                git_ok(d, &["update-index", "--cacheinfo", &format!("100644,{},f", id.trim())]);
-                git_ok(d, &["add", "o"]);
-                git_dated_ok(d, T0 + 20, &["commit", "-q", "-m", "side"]);
-                git_ok(d, &["switch", "-q", "-f", "main"]);
-                write(d, "m", "main\n");
-                git_ok(d, &["add", "m"]);
-                git_dated_ok(d, T0 + 30, &["commit", "-q", "-m", "main"]);
-                // (written again, so that the index cannot take them as unchanged by their times)
-                for name in ["f", "k"] {
-                    let text = std::fs::read(d.join(name)).unwrap();
-                    std::fs::remove_file(d.join(name)).unwrap();
-                    std::fs::write(d.join(name), text).unwrap();
-                }
-                if own != "nothing" {
-                    write(d, own, "1\r\n2\r\nmine\r\n");
-                    if staged {
-                        git_ok(d, &["add", own]);
-                    }
-                }
+            let in_the_way = matches!(own, "f" | "o");
+            let usual = (leaves_f && !in_the_way, leaves_f && in_the_way);
+            let what = format!("{rule}, changed {own}, staged {staged}: (merged, AUTO_MERGE is there)");
+            let as_usual = (0..TRIES).any(|_| {
+                let (git, ours) = merge_with_crlf(rule, own, staged);
+                assert_eq!(ours, usual, "{what}");
+                git == usual
             });
-            let what = format!("{rule}, changed {own}, staged {staged}");
-            let (oracle, native) = merge_both(&pair, "side", T0 + 100);
-            let merged = [&oracle, &native].map(|answer| answer.is_ok());
-            assert_eq!(merged[0], merged[1], "{what}: {oracle:?} {native:?}");
-            let there = [&pair.git, &pair.native].map(|d| git_dir(d).join("AUTO_MERGE").exists());
-            assert_eq!(there[0], there[1], "{what}: AUTO_MERGE");
-            left += usize::from(there[0]);
+            assert!(as_usual, "{what}: Git never gave the answer {usual:?} in {TRIES} merges");
         }
     }
-    assert!(left > 4, "some of them leave it: {left}");
+}
+
+/// A merge of a change to `f`, which is committed with CRLF, under the attributes `rule` and with `own` changed: whether it was
+/// made and whether `AUTO_MERGE` is there after it, for Git and for us.
+fn merge_with_crlf(rule: &str, own: &str, staged: bool) -> ((bool, bool), (bool, bool)) {
+    let sb = Sandbox::new("t5d_merge_crlf_text");
+    let pair = Pair::empty(&sb);
+    pair.both(|d| {
+        for (name, text) in [("f", "1\r\n2\r\n"), ("k", "1\r\n2\r\n"), ("o", "o\n"), ("m", "m\n")] {
+            write(d, name, text);
+        }
+        commit_all(d, T0, "base");
+        write(d, ".gitattributes", &format!("{rule}\n"));
+        git_ok(d, &["add", ".gitattributes"]);
+        git_dated_ok(d, T0 + 10, &["commit", "-q", "-m", "rule"]);
+        git_ok(d, &["switch", "-q", "-c", "side"]);
+        write(d, "o", "side\n");
+        write(&git_dir(d), "new-f", "1\r\n2\r\nside\r\n");
+        let id = git_ok(d, &["hash-object", "-w", "--no-filters", ".git/new-f"]);
+        git_ok(d, &["update-index", "--cacheinfo", &format!("100644,{},f", id.trim())]);
+        git_ok(d, &["add", "o"]);
+        git_dated_ok(d, T0 + 20, &["commit", "-q", "-m", "side"]);
+        git_ok(d, &["switch", "-q", "-f", "main"]);
+        write(d, "m", "main\n");
+        git_ok(d, &["add", "m"]);
+        git_dated_ok(d, T0 + 30, &["commit", "-q", "-m", "main"]);
+        // (written again, so that the index cannot take them as unchanged by their times)
+        for name in ["f", "k"] {
+            let text = std::fs::read(d.join(name)).unwrap();
+            std::fs::remove_file(d.join(name)).unwrap();
+            std::fs::write(d.join(name), text).unwrap();
+        }
+        if own != "nothing" {
+            write(d, own, "1\r\n2\r\nmine\r\n");
+            if staged {
+                git_ok(d, &["add", own]);
+            }
+        }
+    });
+    let (oracle, native) = merge_both(&pair, "side", T0 + 100);
+    let there = |d: &Path| git_dir(d).join("AUTO_MERGE").exists();
+    ((oracle.is_ok(), there(&pair.git)), (native.is_ok(), there(&pair.native)))
 }
 
 /// A known difference: `git merge` puts the person's change aside before it tries, and here cannot bring it back.

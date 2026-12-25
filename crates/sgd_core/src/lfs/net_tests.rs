@@ -445,7 +445,7 @@ fn ask(net: &Net, url: &str, proxy: ProxyChoice) -> Result<Response, Trouble> {
     net.send(&route, &Request { method: Method::Get, url, headers: vec![], body: &[] })
 }
 
-/// How long the person waited for the end of a request that is cancelled after 400 ms, with a server that says `said` and
+/// How long the person waited, after the Cancel, for the end of a request that is cancelled 400 ms after it came, with a server that says `said` and
 /// nothing more.
 fn cancelled_after(
     git: &Git,
@@ -472,12 +472,17 @@ fn cancelled_after(
     let net = Net::new(git, &cancel);
     let net = if wakes { net } else { net.closing_wakes_nobody() };
     let url = format!("{}://localhost:{}/a", if tls.is_some() { "https" } else { "http" }, here.port);
-    let asked = cancel.clone();
-    std::thread::spawn(move || {
+    let (asked, heads) = (cancel.clone(), here.heads.clone());
+    let cancelled = std::thread::spawn(move || {
+        // (400 ms after the server was asked, which can take its time on a busy computer)
+        let end = Instant::now() + Duration::from_secs(30);
+        while heads.lock().unwrap().is_empty() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         std::thread::sleep(Duration::from_millis(400));
         asked.cancel();
+        Instant::now()
     });
-    let begun = Instant::now();
     match ask(
         &net,
         &url,
@@ -492,7 +497,7 @@ fn cancelled_after(
         Err(trouble) => assert!(said == Said::Nothing && matches!(trouble, Trouble::Cancelled), "{trouble:?}"),
     }
     assert_eq!(here.heads().len(), 1, "the premise: the server was asked");
-    begun.elapsed()
+    cancelled.join().unwrap().elapsed()
 }
 
 /// Before the answer, in the middle of the body, and in the middle of a record of TLS; also where closing the connection
@@ -592,10 +597,18 @@ fn a_body_that_nobody_reads_does_not_fill_the_memory() {
     let net = Net::new(&git(&folder.0), &Cancel::new());
     let mut response = ask(&net, &format!("http://127.0.0.1:{}/a", here.port), ProxyChoice::Direct).unwrap();
     response.body.read_exact(&mut [0; 10]).unwrap();
-    std::thread::sleep(Duration::from_millis(1_500));
-    let first = sent.lock().unwrap()[0];
-    std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(first, sent.lock().unwrap()[0], "the server waits");
+    // (on a busy computer the systems take their time to fill what they keep)
+    let end = Instant::now() + Duration::from_secs(60);
+    let mut first = 0;
+    loop {
+        let now = sent.lock().unwrap()[0];
+        if now == first && now > 0 {
+            break;
+        }
+        assert!(now < LONG && Instant::now() < end, "the server does not wait: {now}");
+        first = now;
+        std::thread::sleep(Duration::from_millis(1_500));
+    }
     assert!(first < LONG / 4, "{first}");
 }
 

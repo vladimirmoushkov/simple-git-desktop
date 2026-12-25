@@ -89,12 +89,12 @@ struct Walk<'r> {
 /// A folder to look at, and those of the commits before.
 type Job = (Oid, Vec<Oid>);
 
-/// What `wanted` needs and lacks; `None` when all is here. `arrived`: what was noted of the packs that came. `near`: where the
+/// What `wanted` needs and lacks; `None` when all is here. `arrived`: what was noted of the packs that came, and their folder. `near`: where the
 /// references are that are about to move; `tips`: where all are.
 pub(crate) fn lost(
     repo: &Repository,
     wanted: &[Oid],
-    arrived: Option<&PackOutside<'_>>,
+    arrived: Option<(&PackOutside<'_>, &Path)>,
     near: &HashSet<Oid>,
     tips: &dyn Fn() -> Result<HashSet<Oid>>,
     stop: &dyn Stop,
@@ -114,7 +114,7 @@ pub(crate) fn lost(
     odb.refresh().map_err(failed)?;
     let known = Known { near, tips, all: OnceCell::new() };
     if rules.as_written()
-        && let Some(new) = arrived.and_then(|arrived| Arrived::read(arrived, &packs, format))
+        && let Some(new) = arrived.and_then(|(arrived, folder)| Arrived::read(arrived, folder, format))
         && Walk::new(&odb, &rules).whole(&wanted, new, &known)?
     {
         return Ok(None);

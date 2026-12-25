@@ -11,14 +11,14 @@ use super::head::HeadLock;
 use super::index_txn::IndexTxn;
 use super::lock_owner::{self, SwitchOwner};
 use super::refs::HeadState;
-use super::sparse_move::{Border, SKIP_WORKTREE, entry_without_stat};
+use super::sparse_move::{Border, Conflicts, SKIP_WORKTREE, entry_without_stat};
 use super::worktree_guard::{self, MoveRequest, Wording};
 use super::worktree_writer::{GITLINK, Record, Token, Told, forget_record};
 use crate::object_id::Format;
 use crate::process::git_error;
 use crate::{Cancel, Git, RepositoryLocation, WriteKind};
 use anyhow::Result;
-use git2::{ObjectType, Oid, Repository, RepositoryState, Tree};
+use git2::{Index, ObjectType, Oid, Repository, RepositoryState, Tree};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
@@ -127,6 +127,8 @@ pub(crate) fn find(git: &Git, repo: &Repository, cancel: &Cancel) -> Result<Opti
             _ if at >= only_entries || left_out => false,
             None => is_gone(&look, &record, path),
             Some(new) if look.holds(path, new)? => true,
+            // (an empty file can be anybody's, and long after)
+            Some(new) if !look.is_empty(path) && is_cut(&look, &record, path, [Some(new), old]) => true,
             // (what the person changed after it was written is on top of the other branch's text)
             Some(_) if record.wrote.contains(path) && look.is_there(path) => match old {
                 Some(old) => !look.holds(path, old)?,
@@ -175,11 +177,17 @@ pub(crate) fn refuse_another(git: &Git, repo: &Repository, name: &str, cancel: &
 /// The refusal of a second try to go to `target`, which `error` is: with what can be done when files were changed since the
 /// first one stopped and it is not known whether that was on `target`'s text (after a kill).
 pub(crate) fn explained(git: &Git, repo: &Repository, target: &str, error: anyhow::Error) -> anyhow::Error {
+    let stopped = if error.is::<crate::GitError>() { find(git, repo, &Cancel::new()).ok().flatten() } else { None };
+    explained_by(stopped.as_ref(), target, error)
+}
+
+/// [`explained`] for a caller that has the locks, and asked before it took them.
+pub(crate) fn explained_by(stopped: Option<&StoppedSwitch>, target: &str, error: anyhow::Error) -> anyhow::Error {
     let Some(refusal) = error.downcast_ref::<crate::GitError>().filter(|e| e.message.contains(OVERWRITTEN)) else {
         return error;
     };
-    match find(git, repo, &Cancel::new()) {
-        Ok(Some(stopped)) if stopped.target.as_deref() == Some(target) => git_error(
+    match stopped {
+        Some(stopped) if stopped.target.as_deref() == Some(target) => git_error(
             format!(
                 "The switch to '{target}' stopped halfway, and these files were changed since. Keep a copy of your \
                  version of them, discard their changes, and switch to '{target}' again. Or go back to {}: your versions \
@@ -217,6 +225,36 @@ fn set_entries(txn: &mut IndexTxn, entries: &[(&str, Option<(Oid, u32)>)], outsi
 fn is_gone(look: &worktree_guard::AsWritten<'_>, record: &Record, path: &str) -> bool {
     let below = |file: &String| file.strip_prefix(path).is_some_and(|rest| rest.starts_with('/'));
     !look.is_there(path) || (look.is_folder(path) && record.files.keys().any(below))
+}
+
+/// Whether the process was killed while it wrote the file: it has only the beginning of either branch's text, and the record
+/// does not say that it was done. (Nothing of the person's is in it: the whole text is in the repository.)
+fn is_cut(look: &worktree_guard::AsWritten<'_>, record: &Record, path: &str, sides: [Option<(Oid, u32)>; 2]) -> bool {
+    !record.wrote.contains(path) && sides.into_iter().flatten().any(|side| look.is_begun(path, side))
+}
+
+/// Whether a switch to `name` stopped here, so that [`remove_cut_files`] has to look before the proof.
+pub(crate) fn is_to(repo: &Repository, name: &str) -> bool {
+    let record = Format::of(repo).ok().and_then(|ids| Record::load(repo.path(), ids));
+    record.is_some_and(|record| matches!(&record.told, Told::Switch(target) if target == name))
+}
+
+/// Removes the files that a switch was killed over, so that the same switch can write them. Under the locks: nobody writes
+/// them now.
+pub(crate) fn remove_cut_files(git: &Git, repo: &Repository, index: &Index, cancel: &Cancel) -> Result<()> {
+    let Some(record) = Record::load(repo.path(), Format::of(repo).map_err(|e| super::fatal(&e))?) else {
+        return Ok(());
+    };
+    let head = HeadState::read(repo)?.commit().and_then(|id| repo.find_commit(id).ok());
+    let tree = head.and_then(|commit| commit.tree().ok());
+    let look = worktree_guard::AsWritten::new(git, repo, index, super::branches::SWITCH, cancel)?;
+    for (path, new) in &record.files {
+        cancel.check()?;
+        if is_cut(&look, &record, path, [Some(*new), entry_of(tree.as_ref(), path)]) {
+            look.remove(path)?;
+        }
+    }
+    Ok(())
 }
 
 const BACK: &str = "go back from a switch that stopped";
@@ -268,6 +306,19 @@ pub(crate) fn go_back(git: &Git, location: &RepositoryLocation, cancel: &Cancel)
                 None => Ok(is_gone(&look, &record, path)),
                 Some(state) => look.holds(path, state),
             };
+            // (cut off on the way there or on an earlier way back; or its old version had gone and the new one was not begun)
+            let left_out = checkout_guards::exact_entry(&txn.index, path)
+                .is_some_and(|entry| entry.flags_extended & SKIP_WORKTREE != 0);
+            let is_both = old.is_some() && new.is_some() && !left_out;
+            let is_missing = is_both && !record.wrote.contains(path) && !look.is_there(path);
+            if (staged == old || staged == new) && (is_missing || is_cut(&look, &record, path, [new, old])) {
+                look.remove(path)?;
+                entries.push((path, None));
+                if old.is_some() {
+                    changes.push(Change { path: path.to_string(), old: None, new: old });
+                }
+                continue;
+            }
             let submodule = [old, new].iter().flatten().any(|(_, mode)| *mode == GITLINK);
             if staged != old && staged != new {
                 left.push(format!("{path} has staged changes and stays as you have it"));
@@ -308,7 +359,7 @@ pub(crate) fn go_back(git: &Git, location: &RepositoryLocation, cancel: &Cancel)
     // has it for the others. (That index is not saved.)
     let prove = |txn: &mut IndexTxn| -> Result<(Token, Option<Border>)> {
         set_entries(txn, &entries, &outside)?;
-        let border = Border::plan(txn, &changes, BACK)?;
+        let border = Border::plan(txn, &changes, &Conflicts::nothing_is_merged(), BACK)?;
         let token = worktree_guard::prove_move_across(&request, &txn.repo, &txn.index, border.as_ref())?;
         Ok((token.of_way_back(), border))
     };

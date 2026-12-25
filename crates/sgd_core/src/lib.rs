@@ -70,6 +70,7 @@ mod network_native;
 mod network_packed;
 mod network_policy;
 mod network_pull;
+mod network_push_check;
 mod network_refs;
 mod network_retry;
 mod network_ssh;
@@ -179,6 +180,7 @@ pub use native_write::interrupted_merge::{
 };
 pub use native_write::merge_cancelled_before_commit;
 pub use native_write::rewrite::{UndoLeavesOut, undo_leaves_out};
+pub use native_write::staging::{StageDeletes, stage_deletes};
 pub use native_write::stopped_switch::StoppedSwitch;
 pub use network_auth::{
     CredentialStore, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, SaveOutcome, SigningPassphrases, SigningQuestion,

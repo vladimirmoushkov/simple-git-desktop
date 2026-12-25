@@ -1304,8 +1304,100 @@ fn a_cancel_in_the_download_of_a_merge_a_pick_or_a_stash_changes_nothing() {
     }
 }
 
-/// The proof is under the locks there: they are given back for the download. (A merge that makes a commit is refused in a
-/// sparse checkout; the server is not asked for its files.)
+/// A stash that comes back and a pull show nothing after the download, so they say once that Cancel ends: before the first
+/// file is written, and only where something was downloaded. A Cancel up to then changes nothing, and a later one is not
+/// heard: a file that is half there, or a stash that is applied and kept, would be the price.
+#[test]
+fn after_the_download_cancel_ends_with_a_report_before_the_first_file() {
+    let case = case("lfs_download_cancel_ends");
+    let git = engine();
+    type Told<'a> = &'a dyn Fn(Progress);
+    let act = |name: &str, folder: &Path, told: Told<'_>, cancel: &Cancel| {
+        let at = git.open(folder).unwrap();
+        if name == "pull" {
+            return git.pull_with_progress(&at, Some(told), cancel, None);
+        }
+        let stash = git.stashes(&at).unwrap().remove(0);
+        git.apply_stash_with_progress(&at, &stash, true, Some(told), cancel).map(drop)
+    };
+    let ready = |name: &str, folder: &str| {
+        if name == "pull" {
+            run(&case.seed, &["reset", "--quiet", "--hard", "side~1"]);
+            return behind(&case, folder);
+        }
+        let ours = case.clone(folder);
+        stash_without_its_content(&case, &ours);
+        ours
+    };
+    for (name, file, length) in [("stash", "stashed.bin", 50_000), ("pull", NAMES[0], 3_000_000)] {
+        // Cancel after the download and before that report, while a hook is asked: nothing is changed
+        let ours = ready(name, &format!("{name}-before"));
+        let hooks = ours.join(".git").join("own-hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        // (a pull asks it for its fetch too, before the download)
+        let hook = "#!/bin/sh\ntest -n \"$(ls -A .git/lfs/objects 2>&-)\" || exit 0\n: > .git/hook-ran\nsleep 20\n";
+        common::write_hook(hooks.join("reference-transaction"), hook).unwrap();
+        run(&ours, &["config", "core.hooksPath", &text(&hooks)]);
+        let before = state(&ours);
+        let (cancel, ran) = (Cancel::new(), ours.join(".git").join("hook-ran"));
+        let theirs = cancel.clone();
+        let watcher = std::thread::spawn(move || {
+            let begun = Instant::now();
+            while !ran.exists() && begun.elapsed() < Duration::from_secs(15) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            theirs.cancel();
+        });
+        case.server.asked();
+        let last = std::cell::RefCell::new(None);
+        let told = |progress: Progress| drop(last.replace(Some(progress)));
+        let ended = act(name, &ours, &told, &cancel);
+        watcher.join().unwrap();
+        let error = ended.expect_err("cancelled");
+        assert!(sgd_core::is_cancelled(&error), "{name}: {error:#}");
+        assert_ne!(wanted(&case).1, Vec::<String>::new(), "{name}: it was downloaded");
+        assert!(last.into_inner().unwrap().can_cancel, "{name}: the end was not told");
+        let after = state(&ours);
+        assert_eq!((&before.0, &before.2, &before.3, &before.4), (&after.0, &after.2, &after.3, &after.4), "{name}");
+
+        // Cancel with the report that ends it: the operation is finished
+        let ours = ready(name, &format!("{name}-after"));
+        // (a hook that is asked is where a Cancel would be heard at the end of a pop)
+        let hooks = ours.join(".git").join("own-hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        common::write_hook(hooks.join("reference-transaction"), "#!/bin/sh\nexit 0\n").unwrap();
+        run(&ours, &["config", "core.hooksPath", &text(&hooks)]);
+        let cancel = Cancel::new();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let told = |progress: Progress| {
+            let has_downloaded = seen.borrow().iter().any(|seen: &Progress| seen.phase == Progress::LARGE_FILES);
+            if has_downloaded && progress.phase == Progress::FINISHING {
+                assert!(!progress.can_cancel && !ours.join(file).exists(), "{name}: before the first file");
+                cancel.cancel();
+            }
+            seen.borrow_mut().push(progress);
+        };
+        act(name, &ours, &told, &cancel).unwrap();
+        assert!(cancel.is_cancelled(), "{name}: the end was told");
+        let seen = seen.into_inner();
+        let last = seen.iter().rposition(|seen| seen.phase == Progress::LARGE_FILES).unwrap();
+        assert_eq!(seen[last + 1..].iter().filter(|seen| seen.phase == Progress::FINISHING).count(), 1, "{seen:?}");
+        assert!(seen[last + 1..].iter().all(|seen| !seen.can_cancel), "{seen:?}");
+        assert_eq!(std::fs::read(ours.join(file)).unwrap().len(), length, "{name}");
+        assert_eq!(run(&ours, &["stash", "list"]), "", "{name}");
+
+        // nothing to download: a stash reports nothing at all, as before
+        if name == "stash" {
+            run(&ours, &["add", "stashed.bin"]);
+            run(&ours, &["stash", "push", "--quiet"]);
+            let count = std::cell::Cell::new(0);
+            act(name, &ours, &|_| count.set(count.get() + 1), &Cancel::new()).unwrap();
+            assert_eq!(count.get(), 0);
+        }
+    }
+}
+
+/// The proof is under the locks there: they are given back for the download.
 #[test]
 fn a_fast_forward_in_a_sparse_checkout_downloads_only_the_large_files_inside() {
     let case = case("lfs_merge_sparse");
@@ -1328,9 +1420,86 @@ fn a_fast_forward_in_a_sparse_checkout_downloads_only_the_large_files_inside() {
     run(&other, &["branch", "--quiet", "side", "origin/side"]);
     own_commit(&case, &other, "own.txt");
     case.server.asked();
-    let said = format!("{:#}", merge(&engine(), &other).expect_err("refused"));
-    assert!(said.contains("core.sparseCheckout"), "{said}");
-    assert_eq!(wanted(&case), (Vec::new(), Vec::new()));
+    merge(&engine(), &other).unwrap();
+    assert_eq!(wanted(&case).0, [case.oid("a.bin")], "a merge that makes a commit");
+    assert!(other.join("a.bin").exists() && !other.join("folder").exists());
+    assert_eq!(run(&other, &["status", "--porcelain"]), "");
+}
+
+/// A file in conflict comes to the disk outside the patterns too, so its large content is asked for like one inside, also
+/// when several commits are picked; that of a file outside without a conflict is not. When it can't be had, nothing is
+/// changed.
+#[test]
+fn a_conflict_outside_the_patterns_brings_its_large_file() {
+    let case = case("lfs_conflict_outside");
+    run(&case.seed, &["switch", "--quiet", "side"]);
+    case.sandbox.write_bytes(&case.seed, "folder/b.bin", &big(4, 6_000));
+    case.sandbox.write_bytes(&case.seed, "folder/same.bin", &big(5, 7_000));
+    case.sandbox.commit(&case.seed, "three");
+    case.sandbox.write_bytes(&case.seed, "a.bin", &big(6, 8_000));
+    case.sandbox.commit(&case.seed, "four");
+    for (name, bytes) in stored(&case.seed) {
+        case.server.with(|shared| shared.objects.insert(name.rsplit('/').next().unwrap().to_string(), Arc::new(bytes)));
+    }
+    run(&case.seed, &["switch", "--quiet", "main"]);
+    let (inside, outside) = (case.oid("a.bin"), case.oid("folder/b.bin"));
+    // `main` with the files of "two", and without `folder/b.bin` where the person deleted it
+    let begin = |name: &str, deleted: bool| {
+        let clone = sparse(&case, name, &[]);
+        run(&clone, &["branch", "--quiet", "side", "origin/side"]);
+        run(&clone, &["reset", "--quiet", "--hard", "side~2"]);
+        if deleted {
+            run(&clone, &["rm", "--quiet", "--cached", "--sparse", "folder/b.bin"]);
+            run(&clone, &["commit", "--quiet", "-m", "without it"]);
+        } else {
+            own_commit(&case, &clone, "own.txt");
+        }
+        assert!(!clone.join("folder").exists());
+        case.server.asked();
+        clone
+    };
+    type Act = fn(&Git, &Path) -> anyhow::Result<()>;
+    let one: Act = |git, folder| pick(git, folder, &["side~1"]).map(drop);
+    let several: Act = |git, folder| pick(git, folder, &["side~1", "side"]).map(drop);
+    let mut both = vec![inside.clone(), outside.clone()];
+    both.sort();
+    let acts: [(&str, &[&str], Act, &[String]); 3] = [
+        ("merge", &["merge", "--quiet", "side"], merge, &both),
+        ("pick", &["cherry-pick", "side~1"], one, std::slice::from_ref(&outside)),
+        // (it stops at the first one: the second is not reached)
+        ("picks", &["cherry-pick", "side~1", "side"], several, std::slice::from_ref(&outside)),
+    ];
+    for (name, command, act, asked) in acts {
+        let (theirs, ours) = (begin(&format!("{name}-theirs"), true), begin(&format!("{name}-ours"), true));
+        let ended = common::command().current_dir(&theirs).args(command).output().unwrap();
+        assert_eq!(ended.status.code(), Some(1), "{name}: {}", String::from_utf8_lossy(&ended.stderr));
+        assert!(theirs.join("folder/b.bin").exists(), "{name}: Git writes the file in conflict");
+        case.server.asked();
+
+        case.server.with(|shared| shared.faults.insert(outside.clone(), Fault::NotThere));
+        let before = state(&ours);
+        let said = format!("{:#}", act(&engine(), &ours).expect_err("the server lacks it"));
+        assert!(said.contains("folder/b.bin") && said.contains("othing was changed"), "{name}: {said}");
+        assert_eq!(before, state(&ours), "{name}");
+        case.server.with(|shared| shared.faults.clear());
+        let _ = std::fs::remove_dir_all(ours.join(".git/lfs/objects"));
+        case.server.asked();
+
+        // (a pick that stops is an answer, a merge that stops an error)
+        assert_eq!(act(&engine(), &ours).is_ok(), name != "merge", "{name}");
+        assert_eq!(wanted(&case).0, asked, "{name}");
+        assert_eq!(std::fs::read(ours.join("folder/b.bin")).unwrap(), big(4, 6_000), "{name}");
+        assert_eq!(files(&ours), files(&theirs), "{name}");
+        for look in [&["ls-files", "-t", "-s"][..], &["status", "--porcelain"]] {
+            assert_eq!(run(&ours, look), run(&theirs, look), "{name}");
+        }
+    }
+    // without a conflict nothing outside is asked for, whichever commit changes it
+    let ours = begin("no-conflict", false);
+    pick(&engine(), &ours, &["side~1", "side"]).unwrap();
+    assert_eq!(wanted(&case).0, [inside]);
+    assert!(!ours.join("folder").exists());
+    assert_eq!(run(&ours, &["status", "--porcelain"]), "");
 }
 
 /// The look before the person's changes are stashed goes by the patterns too: it brings nothing from outside them, and it

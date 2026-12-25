@@ -78,6 +78,70 @@ fn missing_objects_are_named_the_same_whoever_finds_them() {
     }
 }
 
+/// The refusal says what is wrong with the object's own file: it is damaged, or it or its folder cannot be opened. The object
+/// is not found in each case, as before.
+#[test]
+fn an_object_that_is_there_but_cannot_be_read_is_not_called_absent() {
+    let cases: &[&str] =
+        if cfg!(unix) { &["damaged", "empty", "closed file", "closed folder"] } else { &["damaged", "empty"] };
+    for case in cases {
+        let sandbox = Sandbox::new("move_objects_unread");
+        let folder = repository(&sandbox, 5);
+        let id = run(&folder, &["rev-parse", &format!("side:{}", name(2))]);
+        let (short, rest) = id.trim().split_at(2);
+        let objects = folder.join(".git").join("objects").join(short);
+        let file = objects.join(rest);
+        let expected = match *case {
+            "damaged" | "empty" => {
+                std::fs::remove_file(&file).unwrap();
+                std::fs::write(&file, if *case == "empty" { "" } else { "no object" }).unwrap();
+                format!(
+                    "the file of an object the move needs is damaged (objects/{short}/{rest}): {}; nothing",
+                    name(2)
+                )
+            }
+            "closed file" => {
+                close(&file);
+                format!("cannot be opened (objects/{short}/{rest}: permission denied): {}; nothing", name(2))
+            }
+            _ => {
+                close(&objects);
+                format!("the folder objects/{short} cannot be opened (permission denied): {}; nothing", name(2))
+            }
+        };
+        if case.starts_with("closed") && std::fs::File::open(&file).is_ok() {
+            eprintln!("skipped, not run: {case} (this user may open everything)");
+            open(if *case == "closed file" { &file } else { &objects });
+            continue;
+        }
+        let said = format!("{:#}", switch(&engine(), &folder, &Cancel::new()).expect_err(case));
+        open(&file);
+        open(&objects);
+        open(&file);
+        assert!(said.contains(&expected), "{case}: {said}");
+        is_as_before(&folder);
+    }
+}
+
+#[cfg(unix)]
+fn close(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+}
+
+#[cfg(unix)]
+fn open(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    // (a file in a folder that is closed cannot be changed yet)
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn close(_: &Path) {}
+
+#[cfg(not(unix))]
+fn open(_: &Path) {}
+
 #[test]
 fn a_cancel_an_error_and_a_panic_during_the_look_refuse_the_move() {
     for count in [5, 900] {

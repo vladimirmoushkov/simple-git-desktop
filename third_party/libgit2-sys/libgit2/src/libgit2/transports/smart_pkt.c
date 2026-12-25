@@ -467,6 +467,10 @@ static int shallow_pkt(
 	line += 8;
 	len -= 8;
 
+	/* Simple Git Desktop: README.md, patch 86. receive-pack ends it so. */
+	if (len == oid_hexsize + 1 && line[oid_hexsize] == '\n')
+		len--;
+
 	if (len != oid_hexsize)
 		goto out_err;
 

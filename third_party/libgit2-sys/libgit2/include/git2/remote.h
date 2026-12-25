@@ -1055,6 +1055,15 @@ GIT_EXTERN(int) git_remote_connect_ext(
 GIT_EXTERN(void) git_remote_set_ask_for_all(git_remote *remote, int ask_for_all);
 
 /**
+ * Take over where the history of a shallow remote begins, as a clone does. It
+ * is off at first: a fetch that would cut the history here is refused.
+ *
+ * @param remote the remote
+ * @param take_cuts non-zero to take them over
+ */
+GIT_EXTERN(void) git_remote_set_take_cuts(git_remote *remote, int take_cuts);
+
+/**
  * Download and index the packfile.
  *
  * Connect to the remote if it hasn't been done yet, negotiate with

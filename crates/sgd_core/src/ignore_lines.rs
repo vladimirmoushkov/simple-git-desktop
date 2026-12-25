@@ -65,10 +65,19 @@ impl PatternLines {
     /// Whether `path` (with a `/` at its end for a folder) is part of the checkout. A path no line names goes with the
     /// nearest folder above it that one does.
     pub(crate) fn contains(&self, path: &[u8]) -> bool {
+        self.names(path).unwrap_or_else(|| self.folders_above_hold(path))
+    }
+
+    /// What a line says about `path` itself, whatever is said about the folders above it.
+    pub(crate) fn names(&self, path: &[u8]) -> Option<bool> {
         // (Git asks about `folder/` as about a file without a name in that folder, and only then about the folder)
-        let itself = Asked::new(path, false);
+        self.0.says(&Asked::new(path, false))
+    }
+
+    /// The answer for each file of a folder that no line names: that of the nearest folder above it that one does.
+    pub(crate) fn folders_above_hold(&self, path: &[u8]) -> bool {
         let slashes = path.iter().enumerate().rev().filter(|(_, byte)| **byte == b'/');
         let mut folders = slashes.map(|(slash, _)| Asked::new(&path[..slash], true));
-        self.0.says(&itself).or_else(|| folders.find_map(|folder| self.0.says(&folder))).unwrap_or(false)
+        folders.find_map(|folder| self.0.says(&folder)).unwrap_or(false)
     }
 }

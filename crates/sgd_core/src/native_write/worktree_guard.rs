@@ -91,7 +91,36 @@ type Header = std::result::Result<Option<u64>, NotLooked>;
 /// It is not known whether the object is there.
 struct NotLooked;
 
-const MISSING: &str = "an object the move needs is not in the repository";
+/// Why an object that the move needs was not found, as far as its own file tells. (Whether it is found is not decided here: a
+/// folder of the object store that cannot be entered holds nothing, for Git too.)
+fn not_found(repo: &Repository, id: Oid) -> String {
+    let id = id.to_string();
+    let (folder, file) = id.split_at(2);
+    let path = repo.commondir().join("objects").join(folder).join(file);
+    match std::fs::File::open(&path) {
+        Ok(_) => format!("the file of an object the move needs is damaged (objects/{folder}/{file})"),
+        Err(e) if e.kind() != std::io::ErrorKind::PermissionDenied => {
+            "an object the move needs is not in the repository".to_string()
+        }
+        Err(_) if path.symlink_metadata().is_ok() => {
+            format!(
+                "the file of an object the move needs cannot be opened (objects/{folder}/{file}: permission denied)"
+            )
+        }
+        Err(_) => {
+            format!(
+                "an object the move needs was not found, and the folder objects/{folder} cannot be opened (permission denied)"
+            )
+        }
+    }
+}
+
+/// Why the first of them was not found, and the paths of all.
+fn why_absent(repo: &Repository, absent: Vec<(String, Oid)>) -> Option<(String, String)> {
+    let why = not_found(repo, absent.first()?.1);
+    let paths: Vec<String> = absent.into_iter().map(|(path, _)| path).collect();
+    Some((why, shown(&paths)))
+}
 
 /// The words of Git's refusals, which differ by operation.
 #[derive(Debug, Clone, Copy)]
@@ -979,10 +1008,7 @@ impl<'a> AsWritten<'a> {
     }
 
     /// The rules for the file can be the other branch's by now, or not yet: the stored text counts as well.
-    pub(super) fn holds(&self, path: &str, (id, mode): (Oid, u32)) -> Result<bool> {
-        if mode == GITLINK {
-            return Ok(false);
-        }
+    fn plans(&self, path: &str, mode: u32) -> Vec<Plan> {
         let mut plans = vec![Plan::UNTOUCHED];
         if mode != SYMLINK
             && let Ok(resolved) = self.rules.resolve(path, &self.view)
@@ -990,7 +1016,15 @@ impl<'a> AsWritten<'a> {
         {
             plans.insert(0, plan);
         }
-        let is = plans.into_iter().any(|plan| {
+        plans
+    }
+
+    /// Whether the file is what a checkout writes for the entry.
+    pub(super) fn holds(&self, path: &str, (id, mode): (Oid, u32)) -> Result<bool> {
+        if mode == GITLINK {
+            return Ok(false);
+        }
+        let is = self.plans(path, mode).into_iter().any(|plan| {
             expected_bytes(self.repo, &self.converter, plan, id, mode)
                 .is_some_and(|bytes| disk_holds(self.workdir, path, &bytes, self.symlinks, mode))
         });
@@ -1004,8 +1038,41 @@ impl<'a> AsWritten<'a> {
         Ok(is)
     }
 
+    /// Whether the file has only the beginning of what a checkout writes for the entry: a write that was cut off with the
+    /// process. (Links and Git LFS files are not written at their own names.)
+    pub(super) fn is_begun(&self, path: &str, (id, mode): (Oid, u32)) -> bool {
+        if mode == GITLINK || mode == SYMLINK {
+            return false;
+        }
+        let full = self.workdir.join(path);
+        let Ok(length) =
+            std::fs::symlink_metadata(&full).map(|meta| if meta.is_file() { meta.len() } else { u64::MAX })
+        else {
+            return false;
+        };
+        let begins = |bytes: Vec<u8>| {
+            length < bytes.len() as u64 && crate::plain_file::read(&full).is_ok_and(|now| bytes.starts_with(&now))
+        };
+        let expected = |plan| expected_bytes(self.repo, &self.converter, plan, id, mode);
+        self.plans(path, mode).into_iter().any(|plan| expected(plan).is_some_and(begins))
+    }
+
     pub(super) fn is_folder(&self, path: &str) -> bool {
         std::fs::symlink_metadata(self.workdir.join(path)).is_ok_and(|meta| meta.is_dir())
+    }
+
+    pub(super) fn is_empty(&self, path: &str) -> bool {
+        std::fs::symlink_metadata(self.workdir.join(path)).is_ok_and(|meta| meta.is_file() && meta.len() == 0)
+    }
+
+    /// Removes a file that was cut off ([`AsWritten::is_begun`]).
+    pub(super) fn remove(&self, path: &str) -> Result<()> {
+        match std::fs::remove_file(self.workdir.join(path)) {
+            Err(error) if !crate::not_there::is_absent(&error) => {
+                Err(git_error(format!("fatal: the unfinished file {path} could not be removed ({error})"), 128))
+            }
+            _ => Ok(()),
+        }
     }
 
     pub(super) fn is_there(&self, path: &str) -> bool {
@@ -1881,7 +1948,7 @@ pub(crate) fn prove_move_with(
 
     // rule 7: everything the move needs is there, and every file it replaces or removes can be
     let odb = repo.odb().map_err(|e| super::fatal(&e))?;
-    let mut absent: Vec<String> = Vec::new();
+    let mut absent: Vec<(String, Oid)> = Vec::new();
     let wanted: Vec<(usize, Oid)> = jobs
         .iter()
         .enumerate()
@@ -1914,10 +1981,10 @@ pub(crate) fn prove_move_with(
         headers.extend(writer::parallel_chunked(rest, &stop, || Repository::open(workdir).ok(), look, &|| {}, 64));
     }
     request.reading.check()?;
-    for ((at, _), header) in wanted.iter().zip(headers) {
+    for ((at, id), header) in wanted.iter().zip(headers) {
         match header {
             Some(Ok(Some(size))) => jobs[*at].size = size,
-            Some(Ok(None)) => absent.push(jobs[*at].path.clone()),
+            Some(Ok(None)) => absent.push((jobs[*at].path.clone(), *id)),
             Some(Err(NotLooked)) | None => {
                 return Err(unsupported_error(
                     operation.to_string(),
@@ -1926,11 +1993,8 @@ pub(crate) fn prove_move_with(
             }
         }
     }
-    if !absent.is_empty() {
-        return Err(unsupported_error(
-            operation.to_string(),
-            format!("{}: {}; nothing was changed", MISSING, shown(&absent)),
-        ));
+    if let Some((why, paths)) = why_absent(repo, absent) {
+        return Err(unsupported_error(operation.to_string(), format!("{why}: {paths}; nothing was changed")));
     }
     // (only Windows lets another program's open file stand in the way: see `can_replace`)
     let replaceable: Vec<&Job> = jobs
@@ -2176,7 +2240,7 @@ pub(crate) fn prove_first_checkout(
         .collect();
     let rules = TreeRules { repo, entry: Box::new(|path| files.get(path).copied()) };
     let odb = repo.odb().map_err(|e| super::fatal(&e))?;
-    let mut absent: Vec<String> = Vec::new();
+    let mut absent: Vec<(String, Oid)> = Vec::new();
     let lfs_is_ours = lfs.is_some() && crate::lfs::settings::foreign(&config).is_none();
     let mut written_lfs: Vec<usize> = Vec::new();
     let mut jobs: Vec<Job> = Vec::with_capacity(changes.len());
@@ -2210,7 +2274,7 @@ pub(crate) fn prove_first_checkout(
             // the object is there, and how large it is (large files are written one at a time)
             match odb.read_header(id) {
                 Ok((found, _)) => size = found as u64,
-                Err(_) => absent.push(change.path.clone()),
+                Err(_) => absent.push((change.path.clone(), id)),
             }
         }
         jobs.push(Job {
@@ -2224,8 +2288,8 @@ pub(crate) fn prove_first_checkout(
             lfs: None,
         });
     }
-    if !absent.is_empty() {
-        return Err(git_error(format!("fatal: {MISSING}: {}; {NOTHING}", shown(&absent)), 128));
+    if let Some((why, paths)) = why_absent(repo, absent) {
+        return Err(git_error(format!("fatal: {why}: {paths}; {NOTHING}"), 128));
     }
     // (with settings Git refuses no file has a plan, so the converter of an empty configuration converts nothing)
     let converter = match converter {

@@ -21,7 +21,7 @@ pub fn stopped_switch_text(stopped: &StoppedSwitch) -> String {
     };
     match &stopped.target {
         Some(target) => format!(
-            "The switch to {target} stopped halfway. Some files already belong to {target} and show as changes: {files}."
+            "The switch to {target} stopped halfway. Some files already belong to that branch and show as changes: {files}."
         ),
         None => format!(
             "A switch, pull or merge stopped halfway, and it isn't known which one. Files it wrote show as changes: \

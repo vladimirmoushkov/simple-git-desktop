@@ -159,6 +159,7 @@ pub(crate) fn check_out_detached(
     guards::refuse_sparse_checkout(&repo, OP)?;
     refuse_state(&repo)?;
     native_write::interrupted_merge::before_write(&repo, OP)?;
+    native_write::stopped_switch::before_write(git, &repo, cancel)?;
     let head = HeadState::read(&repo)?;
     let from = head.commit();
     if from == Some(target) && emptied.is_none() {

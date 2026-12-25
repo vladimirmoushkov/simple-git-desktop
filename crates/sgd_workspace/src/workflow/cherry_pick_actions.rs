@@ -6,15 +6,16 @@
 //! Deviations:
 //! - An entity (`CherryPickActions`) instead of a static `Attach`. Command conditions read the History workflow, the
 //!   banner and Changes, never this entity (a command refreshes while it is being updated).
-//! - Progress is the shared `GitOperationProgress` with `may_prompt` false: a cherry-pick never prompts, so there is no
-//!   sign-in hint.
+//! - Progress is the shared `GitOperationProgress` with `may_prompt` false, so there is no sign-in hint. Large files
+//!   that a pick needs can want a sign-in: the dialog opens and the same step runs again (`signin::run_asking`).
 //! - "Show" selects the commits through `HistoryWorkflow::show_commits`, `WorkspaceController::set_view` (or `enter`
 //!   when History is showing) and `select_pending`, in the order C#'s `ShowCommits` does them.
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
-use gpui::{App, AppContext as _, Context, Entity, SharedString, Subscription, Task, WeakEntity};
+use gpui::{App, AppContext as _, AsyncApp, Context, Entity, SharedString, Subscription, Task, WeakEntity};
 use sgd_core::{
     Cancel, CherryPickOptions, CherryPickResult, CherryPickState, CherryPickStop, ConflictSide, Git, GitError,
     Progress, RepositoryLocation, WriteKind,
@@ -26,15 +27,22 @@ use super::{
 };
 use crate::commands::{CommandHandler, CommandRegistry, changes_commands, cherry_pick_commands as ids};
 use crate::dialogs::{ConfirmationDialog, DialogModel, DialogService};
+use crate::header::HeaderActions;
 use crate::header::{CHECKOUT_CHANGED, noted};
-use crate::operations::{GitOperationProgress, NoticeAction, OperationError, OperationOptions, OperationTracker};
+use crate::operations::{
+    GitOperationProgress, NoticeAction, OperationError, OperationHandle, OperationOptions, OperationTracker,
+};
 use crate::settings::PathKeys;
+use crate::shell::TitleBarViewModel;
+use crate::signin::run_asking;
 
 /// How a write ended once the tracker is done with it.
 enum Outcome {
     Done {
         result: Box<CherryPickResult>,
         stashed: bool,
+        /// Cancel was pressed: what was done until then stays.
+        cancelled: bool,
     },
     /// Git refused before applying anything: changes would be overwritten.
     Refused(String),
@@ -79,6 +87,8 @@ fn same_pick(a: &CherryPickState, b: &CherryPickState) -> bool {
 
 /// C#: `CherryPickActions`.
 pub struct CherryPickActions {
+    /// For the sign-in dialogs: the header's actions make their flow.
+    title: WeakEntity<TitleBarViewModel>,
     workspace: Entity<WorkspaceController>,
     operations: Entity<OperationTracker>,
     history: Entity<HistoryWorkflow>,
@@ -143,6 +153,7 @@ impl CherryPickActions {
         banner: Entity<CherryPickBanner>,
         commands: Entity<CommandRegistry>,
         dialogs: Entity<DialogService>,
+        title: WeakEntity<TitleBarViewModel>,
         cx: &mut Context<Self>,
     ) -> Self {
         let history = workspace.read(cx).history().clone();
@@ -152,8 +163,17 @@ impl CherryPickActions {
             cx.subscribe(&banner, |this, _, _, cx| this.refresh_banner(cx)),
             cx.subscribe(&changes, |this, _, _, cx| this.refresh_banner(cx)),
         ];
-        let this =
-            Self { workspace, operations, history, changes, banner, commands, dialogs, _subscriptions: subscriptions };
+        let this = Self {
+            title,
+            workspace,
+            operations,
+            history,
+            changes,
+            banner,
+            commands,
+            dialogs,
+            _subscriptions: subscriptions,
+        };
         this.attach(cx);
         this.refresh_start(cx);
         this.refresh_banner(cx);
@@ -292,18 +312,17 @@ impl CherryPickActions {
         let (git, location, ids) = (session.git.clone(), session.location.clone(), plan.ids());
         let clock = self.workspace.read(cx).clock().clone();
         let work_options = options;
-        let run = OperationTracker::run(
-            &self.operations,
-            operation_text,
-            OperationOptions::WRITE,
-            None,
-            cx,
-            move |handle| async move {
+        let attempt = {
+            let git = git.clone();
+            move |handle: OperationHandle| {
                 let mut stashed = false;
                 let mut left = Vec::new();
+                // the stash and the checkout as it left it: what a pick that changes nothing gives back
+                let mut made = None;
                 if stash {
                     let pushed = git.stash(&location, Some(&message), true, handle.cancel())?;
                     (stashed, left) = (pushed.created, pushed.notices());
+                    made = pushed.id.clone().zip(pushed.id.as_ref().and_then(|_| git.status(&location).ok()));
                     handle.report(Some(&text), None);
                 }
                 let progress =
@@ -312,19 +331,38 @@ impl CherryPickActions {
                 match git.cherry_pick(&location, &ids, &work_options, Some(&report), handle.cancel()) {
                     Ok(mut result) => {
                         result.notices.splice(0..0, left);
-                        Ok(Outcome::Done { result: Box::new(result), stashed })
+                        let cancelled = handle.cancel().is_cancelled();
+                        Ok(Outcome::Done { result: Box::new(result), stashed, cancelled })
                     }
-                    // Whatever stopped it after the changes were stashed: they are in the stash
-                    Err(error) if stashed && !sgd_core::is_cancelled(&error) => Err(Self::after_stash(error, &message)),
+                    // Stopped after the changes were stashed: they come back where nothing else was changed (with a
+                    // Cancel of their own), and else the person hears where they are.
+                    Err(error) if stashed => {
+                        let back = made.is_some_and(|(id, clean)| {
+                            HeaderActions::bring_changes_back(&*clock, &handle, &git, &location, &id, &clean)
+                        });
+                        if back {
+                            handle.say_when_cancelled("Cherry-pick cancelled. Your changes are back.");
+                            Err(error)
+                        } else if sgd_core::is_cancelled(&error) {
+                            handle.say_when_cancelled(&format!("Cancelled. Your changes are in the stash “{message}”"));
+                            Err(error)
+                        } else {
+                            Err(Self::after_stash(error, &message))
+                        }
+                    }
                     Err(error) => match error.downcast_ref::<GitError>() {
                         Some(git_error) if Self::would_be_overwritten(&git_error.message) => {
                             Ok(Outcome::Refused(git_error.message.clone()))
                         }
-                        _ => Err(error),
+                        _ => {
+                            handle.say_when_cancelled("Cherry-pick cancelled. Nothing was changed.");
+                            Err(error)
+                        }
                     },
                 }
-            },
-        );
+            }
+        };
+        let run = self.run_write(&session, operation_text, Arc::new(attempt), cx);
         cx.spawn(async move |this, cx| {
             let outcome = run.await;
             let next = this
@@ -332,9 +370,17 @@ impl CherryPickActions {
                     this.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx));
                     match outcome {
                         Some(Outcome::Refused(refused)) => Some(this.offer_stash(session, plan, options, refused, cx)),
-                        Some(Outcome::Done { result, stashed }) => {
+                        Some(Outcome::Done { result, stashed, cancelled }) => {
                             let stash = stashed.then(|| Self::stash_message(&plan));
-                            this.report(&result, &plan.target, options.no_commit, stash.as_deref(), cx);
+                            // (a stopped run names what it picked in its state)
+                            let done = result.state.as_ref().map_or(result.created.len(), |state| state.applied.len());
+                            let all = plan.oldest_first.len();
+                            let after = (done > 0 && done < all).then(|| {
+                                let how = if cancelled { "Cancelled" } else { "The cherry-pick stopped" };
+                                format!("{how} after {done} of {all} commits")
+                            });
+                            let stopped = after.as_deref();
+                            this.report(&result, &plan.target, options.no_commit, stash.as_deref(), stopped, cx);
                             None
                         }
                         None => None,
@@ -345,6 +391,54 @@ impl CherryPickActions {
             if let Some(next) = next {
                 next.await;
             }
+        })
+    }
+
+    /// One write through the tracker that asks for a sign-in when large files need one, and then runs again. `None`: it
+    /// failed or was cancelled, which the status row says.
+    fn run_write<T: Send + 'static>(
+        &mut self,
+        session: &Rc<WorkspaceSession>,
+        text: String,
+        attempt: Arc<dyn Fn(OperationHandle) -> anyhow::Result<T> + Send + Sync>,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<T>> {
+        let tracker = self.operations.clone();
+        let started = tracker.update(cx, |tracker, cx| {
+            let started = tracker.start(text.clone(), OperationOptions::WRITE, cx);
+            if let Err(error) = &started {
+                tracker.report_error(OperationError::from_error(error, Some(&text)), cx);
+            }
+            started
+        });
+        let Ok(handle) = started else { return Task::ready(None) };
+        let flow = self
+            .title
+            .upgrade()
+            .and_then(|title| title.read(cx).actions().cloned())
+            .map(|actions| actions.read(cx).sign_in_flow(&session.git));
+        let checkout = session.checkout_path();
+        cx.spawn(async move |this, cx| {
+            let still_valid = {
+                let this = this.clone();
+                move |cx: &mut AsyncApp| {
+                    this.update(cx, |this, cx| {
+                        let now = this.workspace.read(cx).session();
+                        now.is_some_and(|now| PathKeys::same(Some(&now.checkout_path()), Some(&checkout)))
+                    })
+                    .unwrap_or(false)
+                }
+            };
+            let asked = run_asking(flow, tracker, handle, None, &still_valid, attempt, cx).await;
+            this.update(cx, |this, cx| {
+                if asked.checkout_changed {
+                    this.show_notice(CHECKOUT_CHANGED.to_string(), Vec::new(), cx);
+                } else if let Some(warning) = asked.warning {
+                    this.show_notice(warning, Vec::new(), cx);
+                }
+            })
+            .ok();
+            asked.value
         })
     }
 
@@ -442,6 +536,8 @@ impl CherryPickActions {
         target: &str,
         no_commit: bool,
         stash: Option<&str>,
+        // "… after 2 of 5 commits", when it stopped between them
+        after: Option<&str>,
         cx: &mut Context<Self>,
     ) {
         let suffix = if stash.is_some() { " · changes stashed" } else { "" };
@@ -479,10 +575,14 @@ impl CherryPickActions {
                 // the changes went to the stash first: whatever stopped the pick, they are there
                 let text = match stash {
                     Some(stash) => format!(
-                        "The cherry-pick stopped. Your changes are safe in the stash “{stash}”.\n\n{}",
+                        "{}. Your changes are safe in the stash “{stash}”.\n\n{}",
+                        after.unwrap_or("The cherry-pick stopped"),
                         result.message
                     ),
-                    None => result.message.clone(),
+                    None => match after {
+                        Some(after) => format!("{after}.\n\n{}", result.message),
+                        None => result.message.clone(),
+                    },
                 };
                 let error = OperationError::from_text(&text, Some("Cherry-pick"));
                 self.operations.update(cx, |tracker, cx| tracker.report_error(error, cx));
@@ -581,34 +681,32 @@ impl CherryPickActions {
         let text = if skip { "Skipping the commit…" } else { "Continuing the cherry-pick…" };
         let (git, location) = (session.git.clone(), session.location.clone());
         let clock = self.workspace.read(cx).clock().clone();
-        let run = OperationTracker::run(
-            &self.operations,
-            text,
-            OperationOptions::WRITE,
-            None,
-            cx,
-            move |handle| async move {
-                let progress =
-                    GitOperationProgress::new(&*clock, handle.clone(), text.trim_end_matches('…'), true, false, None);
-                let report = |value: Progress| progress.report(value);
-                let Some(named) = lost else {
-                    return git
-                        .continue_cherry_pick_as_seen(&location, &seen, Some(&report), handle.cancel())
-                        .map(Some);
-                };
-                match git.skip_cherry_pick_as_seen(&location, &seen, Some(&report), handle.cancel()) {
-                    Err(_) if lost_more(&git, &location, &seen, &named) => Ok(None),
+        let cancelled = if skip { "Skip" } else { "Continue" };
+        let attempt = move |handle: OperationHandle| {
+            let progress =
+                GitOperationProgress::new(&*clock, handle.clone(), text.trim_end_matches('…'), true, false, None);
+            let report = |value: Progress| progress.report(value);
+            let step = match &lost {
+                None => git.continue_cherry_pick_as_seen(&location, &seen, Some(&report), handle.cancel()).map(Some),
+                Some(named) => match git.skip_cherry_pick_as_seen(&location, &seen, Some(&report), handle.cancel()) {
+                    Err(_) if lost_more(&git, &location, &seen, named) => Ok(None),
                     result => result.map(Some),
-                }
-            },
-        );
+                },
+            };
+            if step.is_err() {
+                // said only after a Cancel, of the download or of a question
+                handle.say_when_cancelled(&format!("{cancelled} cancelled. Nothing was changed."));
+            }
+            step
+        };
+        let run = self.run_write(&session, text.to_string(), Arc::new(attempt), cx);
         cx.spawn(async move |this, cx| {
             let result = run.await;
             let again = this
                 .update(cx, |this, cx| {
                     this.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx));
                     match result {
-                        Some(Some(result)) => this.report(&result, &target, no_commit, None, cx),
+                        Some(Some(result)) => this.report(&result, &target, no_commit, None, None, cx),
                         // More is staged than the question named: it is asked again, with the list as it is now.
                         Some(None) if skip => return Some(this.skip(cx)),
                         _ => {}

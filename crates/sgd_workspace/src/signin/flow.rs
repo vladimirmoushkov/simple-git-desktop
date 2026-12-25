@@ -100,8 +100,13 @@ impl SignInFlow {
                 }
                 Err(error) => error,
             };
-            if is_cancelled(&error) || cancel.is_cancelled() {
+            if is_cancelled(&error) {
                 return Err(error);
+            }
+            if cancel.is_cancelled() {
+                // A question that is not asked because Cancel was pressed: the operation ends as cancelled.
+                let asks = self.engine.classify(&error).is_some();
+                return Err(if asks { anyhow::Error::new(sgd_core::Cancelled) } else { error });
             }
             let Some(request) = self.engine.classify(&error) else {
                 // The operation failed for another reason (a refused push, a 500, a lost connection). The person's tick

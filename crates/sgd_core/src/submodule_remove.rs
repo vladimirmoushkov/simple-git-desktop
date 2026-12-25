@@ -299,6 +299,7 @@ impl Git {
         let repo = self.open_for_submodules(checkout)?;
         crate::native_write::sparse::refuse(&repo, OP)?;
         crate::native_write::interrupted_merge::before_write(&repo, OP)?;
+        crate::native_write::stopped_switch::before_write(self, &repo, &crate::Cancel::new())?;
         drop(repo);
         let mut txn = IndexTxn::begin(&worktree, OP)?;
         let entry = txn.index.get_path(Path::new(path), 0).filter(|entry| {

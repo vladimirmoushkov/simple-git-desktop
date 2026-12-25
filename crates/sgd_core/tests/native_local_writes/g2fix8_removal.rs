@@ -276,3 +276,187 @@ fn a_folder_with_many_problems_gives_a_few_sentences_and_a_count() {
     assert_eq!(out.notices.len(), 9, "{:?}", out.notices);
     assert_eq!(out.notices.last().unwrap(), "and 22 more that could not be removed");
 }
+
+/// `a/01/02/...`, `depth` folders deep, with one file in each.
+fn deep(root: &Path, depth: usize) -> Vec<String> {
+    // (made from the bottom up: a path as long as this one is refused by the system)
+    let _ = std::fs::remove_dir_all(root.join("next"));
+    std::fs::create_dir_all(root).unwrap();
+    let mut names = vec!["a".to_string()];
+    for level in (0..depth).rev() {
+        let (inner, outer) = (root.join("next"), root.join("made"));
+        std::fs::create_dir(&outer).unwrap();
+        std::fs::write(outer.join("x.txt"), "data").unwrap();
+        if inner.exists() {
+            std::fs::rename(&inner, outer.join(format!("{:02}", (level + 1) % 100))).unwrap();
+        }
+        std::fs::rename(&outer, &inner).unwrap();
+    }
+    std::fs::rename(root.join("next"), root.join("a")).unwrap();
+    for level in 1..depth {
+        names.push(format!("{}/{:02}", names.last().unwrap(), level % 100));
+    }
+    names
+}
+
+/// A folder in the middle of the way is exchanged, for a link or for another folder with the same names, in front of each
+/// delete below it: nothing outside goes, and nothing that was put in the folder's place. (Windows refuses to move a folder
+/// that the removal holds; then it goes on undisturbed.)
+#[test]
+fn a_folder_exchanged_in_the_middle_leads_no_delete_elsewhere() {
+    const DEPTH: usize = 40;
+    let count = |folder: &Path| -> usize {
+        let mut ways = vec![folder.to_path_buf()];
+        let mut files = 0;
+        while let Some(way) = ways.pop() {
+            for entry in std::fs::read_dir(way).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() { ways.push(entry.path()) } else { files += 1 }
+            }
+        }
+        files
+    };
+    for by_link in [true, false] {
+        for (changed, at) in [(1, 1), (1, 39), (10, 12), (15, 39), (17, 18), (17, 39), (30, 31), (30, 39), (39, 39)] {
+            let what = format!("by a link: {by_link}, level {changed} in front of the file at {at}");
+            let p = place("g2fix8_middle");
+            let names = deep(&p.work, DEPTH);
+            deep(&p.outside, DEPTH);
+            let (work, outside) = (p.work.clone(), p.outside.clone());
+            let (real, step) = (names[changed].clone(), format!("remove-untracked:entry:{}/x.txt", names[at]));
+            let left = Arc::new(Mutex::new(None));
+            let told = left.clone();
+            set_failpoint(Some(Box::new(move |name| {
+                if name == step && told.lock().unwrap().is_none() {
+                    let moved = std::fs::rename(work.join(&real), work.join("away"));
+                    if cfg!(windows) && moved.is_err() {
+                        *told.lock().unwrap() = Some(None);
+                        return None;
+                    }
+                    moved.unwrap();
+                    if by_link {
+                        link_folder(&work.join(&real), &outside.join(&real));
+                    } else {
+                        std::fs::rename(outside.join(&real), work.join(&real)).unwrap();
+                    }
+                    *told.lock().unwrap() = Some(Some(count(&work.join("away"))));
+                }
+                None
+            })));
+            let out = remove_untracked(&p.work, &paths(&["a"]));
+            set_failpoint(None);
+            let Some(left) = left.lock().unwrap().expect(&what) else {
+                assert_eq!(out.removed, ["a"], "{what}: {:?}", out.notices);
+                assert_eq!(count(&p.outside), DEPTH, "{what}: nothing outside goes");
+                continue;
+            };
+            assert_eq!(count(&p.work.join("away")), left, "{what}: what was moved away is left alone from then on");
+            let theirs = if by_link { p.outside.join(&names[changed]) } else { p.work.join(&names[changed]) };
+            assert_eq!(count(&theirs), DEPTH - changed, "{what}: what is in its place now stays");
+            assert!(out.removed.is_empty(), "{what}: {out:?}");
+            let told = &out.notices[0];
+            assert!(told.starts_with(&names[at]) && told.contains("was left as it is"), "{what}: {told}");
+            if cfg!(unix) {
+                assert!(told.contains(&format!("the folder {} above it", names[changed])), "{what}: {told}");
+            }
+        }
+    }
+}
+
+/// A thousand folders in each other are removed, and only a few of them are open at the same time.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_thousand_folders_in_each_other_are_removed_with_few_open() {
+    let p = place("g2fix8_thousand");
+    let names = deep(&p.work, 1_000);
+    let open = || {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter(|entry| {
+                let target = std::fs::read_link(entry.as_ref().unwrap().path());
+                target.is_ok_and(|target| target.to_string_lossy().contains("g2fix8_thousand"))
+            })
+            .count()
+    };
+    let most = Arc::new(Mutex::new((0, 0)));
+    let seen = most.clone();
+    set_failpoint(Some(Box::new(move |name| {
+        if name.starts_with("remove-untracked:entry:") {
+            let mut seen = seen.lock().unwrap();
+            *seen = (seen.0.max(open()), seen.1 + 1);
+        }
+        None
+    })));
+    let out = remove_untracked(&p.work, &paths(&["a"]));
+    set_failpoint(None);
+    assert_eq!(out.removed, ["a"], "{:?}", out.notices);
+    assert!(!p.work.join("a").exists() && p.work.join("keep.txt").exists());
+    let (open, steps) = *most.lock().unwrap();
+    assert_eq!(steps, names.len() * 2, "each folder and each file");
+    assert!((1..=20).contains(&open), "{open} folders were open at the same time");
+}
+
+/// Between the listing of a folder and the delete an entry becomes something else: it goes as what it is then, a link as a link,
+/// and nothing outside goes.
+#[test]
+fn an_entry_that_becomes_something_else_after_the_listing_goes_as_what_it_is() {
+    type Exchange = fn(&Path, &Path);
+    let cases: [(&str, Exchange); 5] = [
+        ("a file becomes a folder", |entry, _| {
+            std::fs::remove_file(entry).unwrap();
+            put(entry, "inner/k.txt", "in");
+        }),
+        ("a folder becomes a file", |entry, _| {
+            let _ = std::fs::remove_dir_all(entry).or_else(|_| std::fs::remove_file(entry));
+            std::fs::write(entry, "file").unwrap();
+        }),
+        ("a file becomes a link to a folder outside", |entry, outside| {
+            let _ = std::fs::remove_dir_all(entry).or_else(|_| std::fs::remove_file(entry));
+            link_folder(entry, outside);
+        }),
+        ("an entry goes", |entry, _| {
+            let _ = std::fs::remove_dir_all(entry).or_else(|_| std::fs::remove_file(entry));
+        }),
+        ("a folder gets a new file", |entry, _| {
+            if entry.is_dir() {
+                put(entry, "late.txt", "late");
+            }
+        }),
+    ];
+    for (what, exchange) in cases {
+        for entry in ["f1.txt", "sub"] {
+            if what.starts_with("a file becomes a folder") && entry == "sub" {
+                continue;
+            }
+            let p = place("g2fix8_becomes");
+            for name in ["build/f0.txt", "build/f1.txt", "build/f2.txt", "build/sub/x.txt"] {
+                put(&p.work, name, "data");
+            }
+            put(&p.outside, "x.txt", "outside");
+            put(&p.outside, "f1.txt", "outside");
+            let (at, outside, step) =
+                (p.work.join("build").join(entry), p.outside.clone(), format!("remove-untracked:entry:build/{entry}"));
+            let reached = Arc::new(Mutex::new(false));
+            let seen = reached.clone();
+            set_failpoint(Some(Box::new(move |name| {
+                if name == step {
+                    exchange(&at, &outside);
+                    *seen.lock().unwrap() = true;
+                }
+                None
+            })));
+            let out = remove_untracked(&p.work, &paths(&["build"]));
+            set_failpoint(None);
+            assert!(*reached.lock().unwrap(), "{what}, {entry}");
+            assert_eq!(out.removed, ["build"], "{what}, {entry}: {:?}", out.notices);
+            assert!(!p.work.join("build").exists() && p.work.join("keep.txt").exists(), "{what}, {entry}");
+            for name in ["x.txt", "f1.txt"] {
+                assert_eq!(
+                    std::fs::read_to_string(p.outside.join(name)).unwrap(),
+                    "outside",
+                    "{what}, {entry}: {name}"
+                );
+            }
+        }
+    }
+}

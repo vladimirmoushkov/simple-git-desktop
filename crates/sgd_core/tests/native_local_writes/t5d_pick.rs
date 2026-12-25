@@ -1083,42 +1083,37 @@ fn compared(what: &str, pair: &Pair, o: &Answer, n: &Answer) {
     assert!(lock_files(&pair.native).is_empty(), "{what}: lock files left: {:?}", lock_files(&pair.native));
 }
 
+/// A refused pick stays the first of the list here, and Git leaves it out: `native_pick_continue`.
 #[test]
-fn a_continue_whose_first_remaining_pick_is_refused_leaves_gits_todo_and_the_next_one_goes_on_like_git() {
-    // "edit b" is picked, "add c" is refused for somebody's untracked c.txt (a stop with "edit a" still to do)
+fn a_continue_whose_first_remaining_pick_is_refused_leaves_gits_todo() {
+    // "add c" is picked, "edit a" stops with a conflict that is put aside (with "edit b" still to do)
     let sb = Sandbox::new("t5dn_n1");
-    let pair = history(&sb, false);
-    pair.both(|d| write(d, "c.txt", "my own c\n"));
-    let (o, n) = pick_both(&pair, &["side", "side~1", "side~2"], &options(true), T0 + 300);
-    assert!(matches!(&o, Ok(r) if r.stop == Some(sgd_core::CherryPickStop::Other)), "git stops: {o:?}");
-    same("refused at the second pick", &pair, &o, &n, false);
-    // Continue drops "add c"; "edit a" is refused for a local change in a.txt, which Git saves as the todo
-    pair.both(|d| write(d, "a.txt", "my change\n"));
-    let (o, n) = step_both(&pair, "continue", T0 + 400);
-    assert!(o.is_err(), "git refuses the pick: {o:?}");
-    compared("continue, refused at its first pick", &pair, &o, &n);
-    assert_eq!(state_files(&pair.native).matches("pick ").count(), 1, "{}", state_files(&pair.native));
-    // a second Continue with the change still there: Git drops "edit a" and ends the sequence
-    let (o, n) = step_both(&pair, "continue", T0 + 500);
-    compared("a second continue", &pair, &o, &n);
-    // and when the person had cleared the change after the first refusal, the same picks follow
-    let sb = Sandbox::new("t5dn_n1_cleared");
-    let pair = history(&sb, false);
-    pair.both(|d| write(d, "c.txt", "my own c\n"));
-    let (o, n) = pick_both(&pair, &["side", "side~1", "side~2"], &options(true), T0 + 300);
-    same("refused again", &pair, &o, &n, false);
-    pair.both(|d| write(d, "a.txt", "my change\n"));
-    let (o, n) = step_both(&pair, "continue", T0 + 400);
-    compared("refused again at its first pick", &pair, &o, &n);
+    let pair = history(&sb, true);
+    let (o, n) = pick_both(&pair, &["side~1", "side~2", "side"], &options(true), T0 + 300);
+    same("a conflict at the second pick", &pair, &o, &n, false);
+    // (a reset counts when it is newer than the list, in whole seconds of the real clock)
+    std::thread::sleep(std::time::Duration::from_millis(2_100));
     pair.both(|d| {
-        git_ok(d, &["checkout", "--", "a.txt"]);
-        std::fs::remove_file(d.join("c.txt")).unwrap();
+        git_ok(d, &["reset", "-q", "--hard"]);
+        write(d, "b.txt", "my change\n");
     });
-    let (o, n) = step_both(&pair, "continue", T0 + 500);
-    assert_eq!(describe(&o, false), describe(&n, false), "continue after the change was cleared");
+    // Continue drops "edit a"; "edit b" is refused for a local change in b.txt, which Git saves as the todo
+    let (o, n) = step_both(&pair, "continue", T0 + 400);
+    let (o, n) = (describe(&o, false), format!("{:#}", n.expect_err("the pick is refused")));
+    let refusal = o.strip_prefix("error ").expect("git refuses the pick");
+    assert!(n.contains(refusal) && n.contains("was not picked again"), "{refusal}\n-- and here --\n{n}");
     assert_eq!(history_text(&pair.git), history_text(&pair.native), "the commits differ");
-    assert_same("cleared", &pair);
-    assert_eq!(state_files(&pair.git), state_files(&pair.native));
+    assert_same("refused at its first pick", &pair);
+    assert_eq!(state_files(&pair.git), state_files(&pair.native), "the state files differ");
+    assert_eq!(state_files(&pair.native).matches("pick ").count(), 1, "{}", state_files(&pair.native));
+    // when the person has cleared the change, it is picked
+    pair.both(|d| {
+        git_ok(d, &["checkout", "-q", "--", "b.txt"]);
+    });
+    let done = step_both(&pair, "continue", T0 + 500).1.unwrap();
+    assert!(done.stop.is_none() && done.state.is_none(), "{}", done.message);
+    assert_eq!(git_ok(&pair.native, &["log", "-2", "--format=%s"]), "edit b\nadd c\n");
+    assert_eq!(git_ok(&pair.git, &["log", "-1", "--format=%s"]), "add c\n", "git leaves it out");
 }
 
 /// A post-commit hook that takes `index.lock`, as another program would between two picks.

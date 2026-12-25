@@ -104,8 +104,8 @@ jobs:
       - name: The parts of the matrix
         run: python3 tools/ci/test-parts.py check .github/workflows/rust.yml
 
-  # Windows is split: one job took about its whole 120 minutes. Each part builds what it runs. The parts of a system
-  # that run tests must hold every program once; a `lint` part runs clippy only.
+  # Windows and macOS are split: one job took about its whole 120 minutes. Each part builds what it runs. The parts of a
+  # system that run tests must hold every program once; a `lint` part runs clippy only.
   build-test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -115,13 +115,16 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, part: lint, cache: -lint, save: true, name: "Windows x64, clippy" }
-          - { os: windows-latest, part: core-1/4, tests_minutes: 75, cache: -core, save: true, name: "Windows x64, core tests 1 of 4" }
-          - { os: windows-latest, part: core-2/4, tests_minutes: 75, cache: -core, save: false, name: "Windows x64, core tests 2 of 4" }
-          - { os: windows-latest, part: core-3/4, tests_minutes: 75, cache: -core, save: false, name: "Windows x64, core tests 3 of 4" }
-          - { os: windows-latest, part: core-4/4, tests_minutes: 75, cache: -core, save: false, name: "Windows x64, core tests 4 of 4" }
+          - { os: windows-latest, part: core-1/5, tests_minutes: 75, cache: -core, save: true, name: "Windows x64, core tests 1 of 5" }
+          - { os: windows-latest, part: core-2/5, tests_minutes: 75, cache: -core, save: false, name: "Windows x64, core tests 2 of 5" }
+          - { os: windows-latest, part: core-3/5, tests_minutes: 75, cache: -core, save: false, name: "Windows x64, core tests 3 of 5" }
+          - { os: windows-latest, part: core-4/5, tests_minutes: 75, cache: -core, save: false, name: "Windows x64, core tests 4 of 5" }
+          - { os: windows-latest, part: core-5/5, tests_minutes: 75, cache: -core, save: false, name: "Windows x64, core tests 5 of 5" }
           - { os: windows-latest, part: rest, tests_minutes: 40, cache: -app, save: true, name: "Windows x64, app tests and self-check" }
           - { os: ubuntu-24.04, part: all, tests_minutes: 40, cache: "", save: true, name: "Linux x64" }
-          - { os: macos-15, part: all, tests_minutes: 80, cache: "", save: true, name: "macOS arm64" }
+          - { os: macos-15, part: core-1/2, tests_minutes: 75, cache: -core, save: true, name: "macOS arm64, core tests 1 of 2" }
+          - { os: macos-15, part: core-2/2, tests_minutes: 75, cache: -core, save: false, name: "macOS arm64, core tests 2 of 2" }
+          - { os: macos-15, part: rest, tests_minutes: 40, cache: -app, save: true, name: "macOS arm64, app tests and self-check" }
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -185,7 +188,7 @@ jobs:
             cargo-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Clippy
-        if: matrix.part == 'lint' || matrix.part == 'all'
+        if: matrix.part == 'lint' || matrix.part == 'all' || (runner.os == 'macOS' && matrix.part == 'rest')
         run: cargo clippy --workspace --all-targets --locked --profile dev-opt -- -D warnings
 
       # The fixture servers of the network tests (HTTP with Basic, NTLM and Negotiate challenges, redirects, HTTPS with a
@@ -218,7 +221,7 @@ jobs:
       # The engine's own writer as the route of every clone (without the variable libgit2 writes a clone's files, except where
       # names of the tree are one name on the disk). The programs' own results stay those of the step above.
       - name: Clones by the engine's own writer
-        if: ${{ !cancelled() && (matrix.part == 'core-1/4' || runner.os == 'macOS') }}
+        if: ${{ !cancelled() && (matrix.part == 'core-1/5' || matrix.part == 'core-1/2') }}
         timeout-minutes: 20
         env:
           SIMPLE_GIT_DESKTOP_CLONE_CHECKOUT: writer
@@ -269,7 +272,7 @@ jobs:
         run: ./tools/gpui/check-windows-caption.ps1
 
       - name: Native title bar (macOS)
-        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        if: ${{ !cancelled() && runner.os == 'macOS' && matrix.part == 'rest' }}
         timeout-minutes: 5
         run: bash tools/gpui/check-titlebar.sh
 

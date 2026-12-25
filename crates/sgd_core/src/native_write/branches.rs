@@ -1094,6 +1094,7 @@ pub(crate) fn large_files_for_switch(
     const OP: &str = SWITCH;
     cancel.check()?;
     let repo = super::open_for_write(git, location, OP)?;
+    super::stopped_switch::refuse_another(git, &repo, name, cancel)?;
     guards::refuse_state_for_switch(&repo)?;
     let target = resolve_target(&repo, name)?;
     let head = HeadState::read(&repo)?;
@@ -1145,6 +1146,7 @@ pub(crate) fn switch_branch_in_round(
     cancel.check()?;
     let repo = super::open_for_write(git, location, OP)?;
     super::interrupted_merge::before_write(&repo, OP)?;
+    super::stopped_switch::refuse_another(git, &repo, name, cancel)?;
     guards::refuse_state_for_switch(&repo)?;
     guards::refuse_valueless(
         &repo.config()?,
@@ -1309,7 +1311,10 @@ pub(crate) fn switch_branch_in_round(
             format!("fatal: the index could not be compared with the files ({}); nothing was changed", error.message());
         return Err(config_text::with_left(stop(&mut hooks, git_error(cause, 128)), &left));
     }
-    let applied = match txn.move_files(token.of_switch(name), progress.map(|_| &files_done as &dyn Fn(usize, usize))) {
+    let outside = border.as_ref().map(Border::outside).unwrap_or_default();
+    let applied = match txn
+        .move_files(token.of_switch(name).with_outside(outside), progress.map(|_| &files_done as &dyn Fn(usize, usize)))
+    {
         Ok(applied) => applied,
         Err(stopped) => {
             let left = take_back();

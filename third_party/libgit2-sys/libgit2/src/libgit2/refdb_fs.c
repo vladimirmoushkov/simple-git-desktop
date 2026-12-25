@@ -908,6 +908,12 @@ typedef struct {
 	git_sortedcache *cache;
 	size_t loose_pos;
 	size_t packed_pos;
+
+	/* Simple Git Desktop: README.md, patch 79. The folders that could not
+	 * be opened, and whether the walk over the files ended early. */
+	git_vector unopened;
+	size_t unopened_pos;
+	bool incomplete;
 } refdb_fs_iter;
 
 static void refdb_fs_backend__iterator_free(git_reference_iterator *_iter)
@@ -915,6 +921,7 @@ static void refdb_fs_backend__iterator_free(git_reference_iterator *_iter)
 	refdb_fs_iter *iter = GIT_CONTAINER_OF(_iter, refdb_fs_iter, parent);
 
 	git_vector_dispose(&iter->loose);
+	git_vector_dispose(&iter->unopened);
 	git_pool_clear(&iter->pool);
 	git_sortedcache_free(iter->cache);
 	git__free(iter);
@@ -974,6 +981,8 @@ static int iter_load_paths(
 	git_iterator *fsit = NULL;
 	git_iterator_options fsit_opts = GIT_ITERATOR_OPTIONS_INIT;
 	const git_index_entry *entry;
+	const char *folder;
+	size_t i;
 	int error = 0;
 
 	git_str_clear(&ctx->path);
@@ -997,7 +1006,7 @@ static int iter_load_paths(
 	git_str_clear(&ctx->ref_name);
 	git_str_put(&ctx->ref_name, ctx->ref_prefix, ctx->ref_prefix_len);
 
-	while (git_iterator_advance(&entry, fsit) == 0) {
+	while ((error = git_iterator_advance(&entry, fsit)) == 0) {
 		char *ref_dup;
 
 		git_str_truncate(&ctx->ref_name, ctx->ref_prefix_len);
@@ -1022,6 +1031,26 @@ static int iter_load_paths(
 		GIT_ERROR_CHECK_ALLOC(ref_dup);
 
 		if ((error = git_vector_insert(&ctx->iter->loose, ref_dup)) < 0)
+			goto done;
+	}
+
+	/* Simple Git Desktop: README.md, patch 79 */
+	if (error != GIT_ITEROVER)
+		ctx->iter->incomplete = true;
+	error = 0;
+
+	git_vector_foreach(&fsit->unopened, i, folder) {
+		char *name;
+
+		git_str_truncate(&ctx->ref_name, ctx->ref_prefix_len);
+		git_str_puts(&ctx->ref_name, folder);
+		if (git__suffixcmp(ctx->ref_name.ptr, "/") != 0)
+			git_str_putc(&ctx->ref_name, '/');
+
+		name = git_pool_strdup(&ctx->iter->pool, ctx->ref_name.ptr);
+		GIT_ERROR_CHECK_ALLOC(name);
+
+		if ((error = git_vector_insert(&ctx->iter->unopened, name)) < 0)
 			goto done;
 	}
 
@@ -1064,6 +1093,20 @@ done:
 	return error;
 }
 
+/* Simple Git Desktop: README.md, patch 79 */
+static int unreadable_reference(
+	git_reference **out, refdb_fs_backend *backend, const char *name)
+{
+	git_oid none;
+
+	git_oid_clear(&none, backend->oid_type);
+	*out = git_reference__alloc(name, &none, NULL);
+	GIT_ERROR_CHECK_ALLOC(*out);
+
+	(*out)->by_name = true;
+	return 0;
+}
+
 static int refdb_fs_backend__iterator_next(
 	git_reference **out, git_reference_iterator *_iter)
 {
@@ -1071,6 +1114,16 @@ static int refdb_fs_backend__iterator_next(
 	refdb_fs_iter *iter = GIT_CONTAINER_OF(_iter, refdb_fs_iter, parent);
 	refdb_fs_backend *backend = GIT_CONTAINER_OF(iter->parent.db->backend, refdb_fs_backend, parent);
 	struct packref *ref;
+
+	if (_iter->tell_unreadable) {
+		if (iter->incomplete) {
+			git_error_set(GIT_ERROR_REFERENCE, "the references could not all be listed");
+			return -1;
+		}
+		if (iter->unopened_pos < iter->unopened.length)
+			return unreadable_reference(out, backend,
+				git_vector_get(&iter->unopened, iter->unopened_pos++));
+	}
 
 	while (iter->loose_pos < iter->loose.length) {
 		const char *path = git_vector_get(&iter->loose, iter->loose_pos++);
@@ -1087,6 +1140,9 @@ static int refdb_fs_backend__iterator_next(
 			ref->flags |= PACKREF_BY_NAME;
 
 		git_error_clear();
+
+		if (!ref && _iter->tell_unreadable)
+			return unreadable_reference(out, backend, path);
 	}
 
 	error = GIT_ITEROVER;

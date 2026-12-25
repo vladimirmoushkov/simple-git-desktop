@@ -899,30 +899,36 @@ static void add_family_to_write_order(git_pobject **wo, size_t *endp,
 
 /*
  * Simple Git Desktop: the tags only say in which order the objects go out, so one
- * that leads nowhere is left out. git_tag_foreach stops at it, and with it the pack.
+ * that leads nowhere is left out. Their ids are read once, with the list; only for
+ * a tag whose object is in the pack the name is looked up, which decides.
  */
-static int cb_tag_foreach(const char *name, void *data)
+static int mark_tagged(git_packbuilder *pb)
 {
-	git_packbuilder *pb = data;
+	git_reference_iterator *iter;
+	git_reference *ref;
 	git_pobject *po;
-	git_oid oid;
+	git_oid id;
+	int error;
 
-	if (git__prefixcmp(name, GIT_REFS_TAGS_DIR) != 0)
-		return 0;
+	if ((error = git_reference_iterator_glob_new(&iter, pb->repo, GIT_REFS_TAGS_DIR "*")) < 0)
+		return error;
 
-	if (git_reference_name_to_id(&oid, pb->repo, name) < 0) {
-		git_error_clear();
-		return 0;
+	while (!(error = git_reference_next(&ref, iter))) {
+		const git_oid *target = git_reference_target(ref);
+
+		/* (a symbolic one has no id of its own) */
+		if (!target || git_packbuilder_pobjectmap_get(&po, &pb->object_ix, target) == 0) {
+			if (git_reference_name_to_id(&id, pb->repo, git_reference_name(ref)) < 0)
+				git_error_clear();
+			else if (git_packbuilder_pobjectmap_get(&po, &pb->object_ix, &id) == 0)
+				po->tagged = 1;
+		}
+
+		git_reference_free(ref);
 	}
 
-	if (git_packbuilder_pobjectmap_get(&po, &pb->object_ix, &oid) != 0)
-		return 0;
-
-	po->tagged = 1;
-
-	/* TODO: peel objects */
-
-	return 0;
+	git_reference_iterator_free(iter);
+	return error == GIT_ITEROVER ? 0 : error;
 }
 
 static int compute_write_order(git_pobject ***out, git_packbuilder *pb)
@@ -963,7 +969,7 @@ static int compute_write_order(git_pobject ***out, git_packbuilder *pb)
 	/*
 	 * Mark objects that are at the tip of tags.
 	 */
-	if (git_reference_foreach_name(pb->repo, &cb_tag_foreach, pb) < 0) {
+	if (mark_tagged(pb) < 0) {
 		git__free(wo);
 		return -1;
 	}
@@ -2471,6 +2477,9 @@ int git_packbuilder_write(
 
 	if (!git_repository__configmap_lookup(&t, pb->repo, GIT_CONFIGMAP_FSYNCOBJECTFILES) && t)
 		git_indexer__set_fsync(indexer, 1);
+
+	/* Simple Git Desktop: as for a fetch */
+	git_indexer__use_settings(indexer, pb->odb);
 
 	ctx.indexer = indexer;
 	ctx.stats = &stats;

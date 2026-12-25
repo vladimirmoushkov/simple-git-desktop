@@ -318,6 +318,7 @@ fn commit_cleaning(
     // 1. everything that can refuse, before a file is touched
     let repo = super::open_for_write(git, location, "commit")?;
     super::interrupted_merge::before_write(&repo, "commit")?;
+    super::stopped_switch::before_write(git, &repo, cancel)?;
     guards::refuse_commit_settings(&repo, "commit", cleanup.is_some())?;
     guards::refuse_state_for_commit(&repo)?;
     // Inside a cherry-pick: the picked commit's author, and without a message of the caller's the one Git kept

@@ -112,11 +112,18 @@ pub(crate) fn clear_present(repo: &Repository, ids: Format, bytes: &[u8], operat
     let looks = looks_for_files(repo).map_err(|why| refused(operation, why))?;
     let (Some(top), true) = (repo.workdir(), looks) else { return Ok(None) };
     let Some(end) = bytes.len().checked_sub(ids.raw_len()) else { return Ok(None) };
-    let mut left_out = Vec::new();
+    // (their paths, one after another: an allocation for each of 100,000 took longer than the looks at the folders)
+    let (mut names, mut ends): (Vec<u8>, Vec<(usize, usize)>) = Default::default();
     let is_read = for_each_flagged(bytes, end, ids.raw_len(), |path, place| {
-        left_out.push(LeftOut { path: path.to_vec(), place });
+        names.extend_from_slice(path);
+        ends.push((names.len(), place));
         Ok(())
     })?;
+    let mut start = 0;
+    let left_out: Vec<LeftOut<'_>> = ends
+        .into_iter()
+        .map(|(end, place)| LeftOut { path: &names[std::mem::replace(&mut start, end)..end], place })
+        .collect();
     let stops = |name: &[u8], error: std::io::Error| {
         Err(refused(
             operation,
@@ -145,12 +152,12 @@ pub(crate) fn clear_present(repo: &Repository, ids: Format, bytes: &[u8], operat
 pub(crate) fn present_in(repo: &Repository, index: &IndexFile, operation: &str) -> Result<Vec<usize>> {
     let looks = looks_for_files(repo).map_err(|why| unsupported_error(operation.to_string(), why))?;
     let (Some(top), true) = (repo.workdir(), looks) else { return Ok(Vec::new()) };
-    let left_out: Vec<LeftOut> = index
+    let left_out: Vec<LeftOut<'_>> = index
         .entries
         .iter()
         .enumerate()
         .filter(|(_, entry)| entry.skip_worktree && !entry.invalid_text)
-        .map(|(place, entry)| LeftOut { path: entry.path.as_bytes().to_vec(), place })
+        .map(|(place, entry)| LeftOut { path: entry.path.as_bytes(), place })
         .collect();
     present::places(top, &left_out, &|_, _| Ok(()))
 }
@@ -162,7 +169,7 @@ fn looks_for_files(repo: &Repository) -> std::result::Result<bool, String> {
 
 /// Whether Git would take the bit off the entry of `path`, as [`clear_present`] does. False when it cannot be told.
 pub(crate) fn is_present(repo: &Repository, path: &str) -> bool {
-    let entry = LeftOut { path: path.into(), place: 0 };
+    let entry = LeftOut { path: path.as_bytes(), place: 0 };
     looks_for_files(repo).unwrap_or(false)
         && repo
             .workdir()
@@ -180,6 +187,30 @@ fn for_each_flagged(
     end: usize,
     raw_len: usize,
     mut found: impl FnMut(&[u8], usize) -> Result<()>,
+) -> Result<Option<usize>> {
+    for_each_entry(data, end, raw_len, |entry| match entry.is_left_out {
+        true => found(entry.path, entry.flags_at),
+        false => Ok(()),
+    })
+}
+
+/// An entry in the bytes of an index file.
+pub(crate) struct RawEntry<'d> {
+    pub(crate) path: &'d [u8],
+    pub(crate) id: &'d [u8],
+    /// The skip-worktree bit.
+    is_left_out: bool,
+    /// The place of the extended flags, where it has them.
+    flags_at: usize,
+}
+
+/// Calls `found` with every entry, each stage by itself, and returns where the entries end: `end` is where the checksum
+/// begins. None as for [`for_each_flagged`]. Nothing else is checked.
+pub(crate) fn for_each_entry(
+    data: &[u8],
+    end: usize,
+    raw_len: usize,
+    mut found: impl FnMut(RawEntry<'_>) -> Result<()>,
 ) -> Result<Option<usize>> {
     let word = |at: usize| data.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
     let (Some(b"DIRC"), Some(version @ 2..=4), Some(count)) = (data.get(..4), word(4), word(8)) else {
@@ -214,9 +245,7 @@ fn for_each_flagged(
         path.truncate(keep);
         path.extend_from_slice(&data[at..at + length]);
         at = if version == 4 { at + length + 1 } else { start + ((at - start + length + 8) & !7) };
-        if skipped {
-            found(&path, flags_at)?;
-        }
+        found(RawEntry { path: &path, id: &data[start + 40..start + 40 + raw_len], is_left_out: skipped, flags_at })?;
     }
     Ok((at <= end).then_some(at))
 }

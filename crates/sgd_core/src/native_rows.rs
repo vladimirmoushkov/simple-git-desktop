@@ -390,12 +390,18 @@ impl<'a> Folders<'a> {
             }
             Kind::Folder => match std::fs::symlink_metadata(self.directory.join(path)) {
                 Err(error) if crate::not_there::is_missing(&error) => Found::Nothing,
-                Ok(there) if self.names(folder).is_some_and(|names| !names.exact.contains(name)) => {
-                    Found::OtherSpelling(there)
-                }
+                Ok(there) if self.is_spelled_otherwise(path) => Found::OtherSpelling(there),
                 _ => Found::Unknown,
             },
         }
+    }
+
+    /// Whether a part of the path, the name of the file or of a folder above it, is not in the list of its folder.
+    fn is_spelled_otherwise(&mut self, path: &str) -> bool {
+        let ends = path.match_indices('/').map(|(at, _)| at).chain([path.len()]);
+        ends.map(|end| path[..end].rsplit_once('/').unwrap_or(("", &path[..end]))).any(|(folder, name)| {
+            !name.is_ascii() && self.names(folder).is_some_and(|names| !names.exact.contains(name))
+        })
     }
 
     fn kind(&mut self, folder: &str) -> Kind {

@@ -31,6 +31,7 @@ use super::worktree_guard::{self, MoveRequest, Wording};
 use super::{rewrite, worktree_writer};
 use crate::ancestry::leads_to;
 use crate::config_value::{self, Choose as _};
+use crate::lfs::bring;
 use crate::model::RepositoryLocation;
 use crate::process::{git_error, unsupported_error};
 use crate::progress::Progress;
@@ -43,6 +44,7 @@ pub(super) const MERGE_WORDING: Wording = Wording {
     verb: "merge",
     keep_advice: "Please commit your changes or stash them before you merge.",
     move_advice: "Please move or remove them before you merge.",
+    spelling_advice: crate::native_write::worktree_guard::RENAME_IT,
     during: "the merge was being made",
     submodule_gone: "is not part of the merge result",
     working_file_attributes_first: false,
@@ -403,6 +405,7 @@ pub(super) fn land(
     question: Option<&mut Question<'_>>,
     operation: &str,
     wording: Wording,
+    asks: bring::Asks<'_>,
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
 ) -> Result<Landed> {
@@ -431,7 +434,7 @@ pub(super) fn land(
     }
     drop((from, to));
     land_changes(
-        git, location, repo, &changes, stages, auto_merge, note, question, operation, wording, progress, cancel,
+        git, location, repo, &changes, stages, auto_merge, note, question, operation, wording, asks, progress, cancel,
     )
 }
 
@@ -466,7 +469,8 @@ pub(super) fn adopt_working_files(
     Ok(())
 }
 
-/// [`land`] for the changes given. With `auto_merge` the `question` is about that one, and is done here.
+/// [`land`] for the changes given. With `asks` it may end with the list of large files that are not here, before any change
+/// and before the hook is asked ([`bring::ends_with_a_list`]). With `auto_merge` the `question` is about that one, and is done here.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn land_changes(
     git: &Git,
@@ -479,6 +483,7 @@ pub(super) fn land_changes(
     mut question: Option<&mut Question<'_>>,
     operation: &str,
     wording: Wording,
+    asks: bring::Asks<'_>,
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
 ) -> Result<Landed> {
@@ -510,7 +515,9 @@ pub(super) fn land_changes(
         true => (None, None),
         false => {
             let seen = SeenIndex::read(repo, operation)?;
-            (Some(proved(worktree_guard::prove_move(&request, repo, seen.index()), &mut question)?), Some(seen))
+            let proof = || worktree_guard::prove_move(&request, repo, seen.index());
+            let first = proved(bring::asked(&request.reading, asks, proof), &mut question)?;
+            (Some(first), Some(seen))
         }
     };
     cancel.check()?;
@@ -523,7 +530,8 @@ pub(super) fn land_changes(
     let token = match first.filter(|first| border.is_none() && first.still_valid(&txn.index)) {
         Some(first) => first,
         None => {
-            proved(worktree_guard::prove_move_across(&request, &txn.repo, &txn.index, border.as_ref()), &mut question)?
+            let proof = || worktree_guard::prove_move_across(&request, &txn.repo, &txn.index, border.as_ref());
+            proved(bring::asked(&request.reading, asks.filter(|_| border.is_some()), proof), &mut question)?
         }
     };
     let can_cancel = token.can_cancel();
@@ -714,7 +722,7 @@ pub(crate) fn write_merge_message(git_dir: &std::path::Path, bytes: &[u8]) -> Re
 
 /// The message a failed move gets when it is the merge's: `Merge with strategy ort failed.`, exit 2 as Git's.
 fn merge_failed(error: anyhow::Error) -> anyhow::Error {
-    if says_all(&error) {
+    if says_all(&error) || bring::ends_with_a_list(&error) {
         return error;
     }
     git_error(format!("{}\nMerge with strategy ort failed.", error.to_string().trim_end()), 2)
@@ -733,8 +741,7 @@ pub fn merge_branch(
     merge_branch_with_notices(git, location, branch, expected_head, source, progress, cancel).map(|_| ())
 }
 
-/// [`merge_branch`], with the notices of the files that could not be handled and were left as they are (Git prints a
-/// warning for each and goes on). A merge that stops says them at the end of its error.
+/// [`merge_branch_in_round`], where a large file that is missing is refused.
 pub fn merge_branch_with_notices(
     git: &Git,
     location: &RepositoryLocation,
@@ -744,13 +751,29 @@ pub fn merge_branch_with_notices(
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
 ) -> Result<Vec<String>> {
+    merge_branch_in_round(git, location, branch, expected_head, source, progress, cancel, bring::Round::ONLY)
+}
+
+/// [`merge_branch`], with the notices of the files that could not be handled and were left as they are (Git prints a
+/// warning for each and goes on). A merge that stops says them at the end of its error. One run of [`bring::rounds`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn merge_branch_in_round(
+    git: &Git,
+    location: &RepositoryLocation,
+    branch: &str,
+    expected_head: &str,
+    source: &str,
+    progress: Option<&dyn Fn(Progress)>,
+    cancel: &Cancel,
+    round: bring::Round<'_>,
+) -> Result<Vec<String>> {
     // what `ORIG_HEAD` held before the merge wrote it: a merge this engine declines by name has changed nothing, so the
     // file goes back to it (Git's own refusals leave it written, as they do here)
     let mut saved: Option<Option<Vec<u8>>> = None;
-    let result = merge_branch_run(git, location, branch, expected_head, source, progress, cancel, &mut saved)
+    let result = merge_branch_run(git, location, branch, expected_head, source, progress, cancel, round, &mut saved)
         .map_err(|error| super::declined::in_words(error, super::declined::MERGE));
     if let (Err(error), Some(old)) = (&result, saved)
-        && error.downcast_ref::<crate::Unsupported>().is_some()
+        && (error.downcast_ref::<crate::Unsupported>().is_some() || bring::ends_with_a_list(error))
         && let Ok(repo) = Repository::open(&location.git_directory)
     {
         let file = repo.path().join("ORIG_HEAD");
@@ -775,6 +798,7 @@ fn merge_branch_run(
     source: &str,
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
+    round: bring::Round<'_>,
     saved: &mut Option<Option<Vec<u8>>>,
 ) -> Result<Vec<String>> {
     const OP: &str = "merge";
@@ -783,6 +807,7 @@ fn merge_branch_run(
     let repo = super::declined::before_any_change(super::open_for_write(git, location, OP))?;
     let expected = super::format_of(&repo)?.parse(expected_head).map_err(|e| super::fatal(&e))?;
     super::interrupted_merge::before_write(&repo, OP)?;
+    super::stopped_switch::before_write(git, &repo, cancel)?;
     rewrite::verify_checkout(&repo, branch, expected)?;
     merge_state::refuse_settings_of_every_merge(&repo, OP, Some(branch))?;
     guards::refuse_valueless(&repo.config()?, OP, &["merge.ff", "commit.cleanup", "merge.stat", "merge.renamelimit"])?;
@@ -819,6 +844,10 @@ fn merge_branch_run(
     let head_commit = repo.find_commit(head_id).map_err(|e| super::fatal(&e))?;
     let head_tree = head_commit.tree_id();
 
+    let remote = crate::network_native::remote_of_branch(&repo.config()?, source)?;
+    let from =
+        bring::From { commit: theirs, reference: Some(&their_ref), remote: remote.as_deref(), stays: bring::NOTHING };
+    let asks = Some((&from, round));
     if leads_to(&repo, theirs, head_id, cancel)? {
         *saved = Some(std::fs::read(repo.path().join("ORIG_HEAD")).ok());
         return fast_forward(
@@ -831,6 +860,7 @@ fn merge_branch_run(
             theirs,
             &their_name,
             &who,
+            asks,
             progress,
             cancel,
         );
@@ -956,6 +986,7 @@ fn merge_branch_run(
         Some(&mut question),
         OP,
         MERGE_WORDING,
+        asks,
         progress,
         cancel,
     )
@@ -1060,6 +1091,7 @@ fn fast_forward(
     theirs: Oid,
     their_name: &str,
     who: &Ident,
+    asks: bring::Asks<'_>,
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
 ) -> Result<Vec<String>> {
@@ -1083,6 +1115,7 @@ fn fast_forward(
         Some(&mut question),
         OP,
         MERGE_WORDING,
+        asks,
         progress,
         cancel,
     )?;

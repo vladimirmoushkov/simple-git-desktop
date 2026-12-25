@@ -216,6 +216,19 @@ impl Operation {
         &self.cancel
     }
 
+    /// Reads the token of a later step (`OperationHandle::offer_cancel_of`), from any thread.
+    pub fn step_cancel(&self) -> impl Fn() -> Option<Cancel> + Send + 'static {
+        let shared = self.shared.clone();
+        move || shared.step.lock().unwrap().clone()
+    }
+
+    /// Cancels what runs now: the step's own token while there is one. Under the lock, so a step that ends at this
+    /// moment either sees the press (`StepCancel::drop`) or is gone before it.
+    fn cancel_now(&self) {
+        let step = self.shared.step.lock().unwrap();
+        step.as_ref().unwrap_or(&self.cancel).cancel();
+    }
+
     fn apply(&mut self, text: Option<SharedString>, progress: Option<Option<f64>>) {
         if !self.is_running() {
             return;
@@ -243,6 +256,10 @@ struct Pending {
     waiting: Option<SharedString>,
     /// The step that runs can stop, so Cancel is offered. Of this and `finishing` the later one is kept.
     offered: bool,
+    /// A later step brought a token of its own (`OperationHandle::offer_cancel_of`).
+    renewed: bool,
+    /// That step has ended: its token is gone.
+    ended: bool,
     posted: bool,
 }
 
@@ -250,6 +267,8 @@ struct Shared {
     id: OperationId,
     pending: Mutex<Pending>,
     cancelled_notice: Mutex<Option<SharedString>>,
+    /// The token that Cancel cancels in place of the operation's own, once a later step brought one.
+    step: Mutex<Option<Cancel>>,
     wake: UnboundedSender<OperationId>,
 }
 
@@ -260,6 +279,29 @@ impl Shared {
         if !std::mem::replace(&mut pending.posted, true) {
             let _ = self.wake.unbounded_send(self.id);
         }
+    }
+}
+
+/// A later step with a token of its own runs while this lives (`OperationHandle::offer_cancel_of`). Dropped on every way
+/// out of the step, a panic included.
+pub struct StepCancel {
+    operation: Cancel,
+    shared: Arc<Shared>,
+}
+
+impl Drop for StepCancel {
+    fn drop(&mut self) {
+        {
+            let mut step = self.shared.step.lock().unwrap();
+            if step.take().is_some_and(|own| own.is_cancelled()) {
+                self.operation.cancel();
+            }
+        }
+        self.shared.post(|pending| {
+            pending.ended = true;
+            pending.renewed = false;
+            pending.offered = false;
+        });
     }
 }
 
@@ -317,6 +359,22 @@ impl OperationHandle {
             pending.offered = true;
             pending.finishing = None;
         });
+    }
+
+    /// As `offer_cancel` for a step that runs with `token` instead of the operation's own, which may be used up (the
+    /// stashed changes coming back after a Cancel): Cancel is offered again and cancels `token`, until the returned guard
+    /// is dropped. Then Cancel means the operation's own token again; a Cancel pressed during the step cancels that one
+    /// too, so it is never lost.
+    #[must_use]
+    pub fn offer_cancel_of(&self, token: Cancel) -> StepCancel {
+        *self.shared.step.lock().unwrap() = Some(token);
+        self.shared.post(|pending| {
+            pending.renewed = true;
+            pending.ended = false;
+            pending.offered = true;
+            pending.finishing = None;
+        });
+        StepCancel { operation: self.cancel.clone(), shared: self.shared.clone() }
     }
 
     /// The operation waits for a program of the person's: Cancel is offered until `enter_finishing`, also in an operation
@@ -512,6 +570,7 @@ impl OperationTracker {
             id,
             pending: Mutex::new(Pending::default()),
             cancelled_notice: Mutex::new(None),
+            step: Mutex::new(None),
             wake: self.wake.clone(),
         });
         let operation = Operation {
@@ -586,6 +645,19 @@ impl OperationTracker {
                 }
             }
             let operation = &mut self.running[index];
+            if pending.renewed && matches!(operation.state, OperationState::Cancelling | OperationState::Finishing) {
+                operation.state = OperationState::Running;
+            }
+            if pending.ended {
+                operation.waits = false;
+                // with the operation's own token used up a Cancel would do nothing
+                if operation.cancel.is_cancelled()
+                    && matches!(operation.state, OperationState::Running | OperationState::Finishing)
+                {
+                    operation.state = OperationState::Cancelling;
+                    operation.text = "Cancelling…".into();
+                }
+            }
             if pending.offered && matches!(operation.state, OperationState::Running | OperationState::Finishing) {
                 operation.state = OperationState::Running;
                 operation.waits = true;
@@ -695,8 +767,7 @@ impl OperationTracker {
         }
         operation.state = OperationState::Cancelling;
         operation.text = "Cancelling…".into();
-        let token = operation.cancel.clone();
-        token.cancel();
+        operation.cancel_now();
         self.raise_state(cx);
         true
     }
@@ -710,8 +781,7 @@ impl OperationTracker {
         }
         operation.state = OperationState::Cancelling;
         operation.text = "Cancelling…".into();
-        let token = operation.cancel.clone();
-        token.cancel();
+        operation.cancel_now();
         self.raise_state(cx);
         true
     }

@@ -208,6 +208,35 @@ pub(crate) fn first_tags<'a>(
         .collect()
 }
 
+/// A reference of the list that the other side has and could not read: its id is all zeros (a server of Git lists it so, and
+/// the transport for a folder; there a name that ends with `/` is a folder that could not be opened). The first one that is
+/// asked for by a rule, by `merges` or, with `all_tags`, as a tag. It is not known what it is, so nothing may be written or
+/// pruned: a fetch that is not about it goes on, as Git's does.
+pub(crate) fn unreadable<'a>(
+    specs: &[Spec],
+    heads: &'a [RemoteRef],
+    merges: &[&String],
+    all_tags: bool,
+) -> Option<&'a str> {
+    let asked = |name: &str| {
+        if specs.iter().any(|spec| spec.excludes(name)) {
+            return false;
+        }
+        if !name.ends_with('/') {
+            return selects(specs, merges, name) || (all_tags && name.starts_with("refs/tags/"));
+        }
+        // whether something in the folder could be asked for
+        let inside = |pattern: &str| match pattern.split_once('*') {
+            Some((start, _)) => start.starts_with(name) || name.starts_with(start),
+            None => pattern.starts_with(name),
+        };
+        specs.iter().any(|spec| !spec.negative && inside(&spec.src))
+            || merges.iter().any(|merge| inside(merge))
+            || (all_tags && inside("refs/tags/*"))
+    };
+    heads.iter().find(|head| head.oid.is_zero() && asked(&head.name)).map(|head| head.name.as_str())
+}
+
 /// The commit each annotated tag finally points at.
 fn targets_of_tags(heads: &[RemoteRef]) -> HashMap<&str, Oid> {
     heads.iter().filter_map(|head| head.name.strip_suffix("^{}").map(|name| (name, head.oid))).collect()
@@ -1413,6 +1442,27 @@ mod tests {
         let has_v1 = |name: &str| name == "refs/tags/v1";
         let again = followed_tags(&heads, &nothing, &exists, &has_v1);
         assert_eq!(again.len(), 1);
+    }
+
+    #[test]
+    fn what_the_other_side_cannot_read_stops_who_asks_for_it() {
+        let asked = |name: &str, rules: &[&str], merges: &[&str], all_tags: bool| {
+            let merges: Vec<String> = merges.iter().map(|merge| merge.to_string()).collect();
+            let merges: Vec<&String> = merges.iter().collect();
+            let heads = [head("refs/heads/main", 1), head(name, 0)];
+            unreadable(&specs(rules), &heads, &merges, all_tags).is_some()
+        };
+        let (all, main) = ("refs/heads/*:refs/remotes/origin/*", "refs/heads/main:refs/remotes/origin/main");
+        assert!(asked("refs/heads/b", &[all], &[], false) && !asked("refs/heads/b", &[main], &[], false));
+        assert!(asked("refs/heads/b", &[main], &["refs/heads/b"], false));
+        assert!(!asked("refs/heads/b", &[all, "^refs/heads/b"], &[], false));
+        assert!(asked("refs/tags/t", &[all], &[], true) && !asked("refs/tags/t", &[all], &[], false));
+        // a folder that could not be opened: whatever could be in it
+        assert!(asked("refs/heads/d/", &[all], &[], false) && asked("refs/heads/", &[all], &[], false));
+        assert!(asked("refs/heads/d/", &["refs/heads/d/x*:refs/x/*"], &[], false));
+        assert!(asked("refs/heads/", &[main], &[], false) && asked("refs/tags/v1/", &[main], &[], true));
+        assert!(!asked("refs/heads/d/", &[main], &[], false) && !asked("refs/tags/v1/", &[all], &[], false));
+        assert!(!asked("refs/heads/d/", &[all, "^refs/heads/d/*"], &[], false));
     }
 
     #[test]

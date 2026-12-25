@@ -11,8 +11,8 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 /// An entry that the index leaves out of the checkout.
-pub(super) struct LeftOut {
-    pub(super) path: Vec<u8>,
+pub(super) struct LeftOut<'p> {
+    pub(super) path: &'p [u8],
     /// Where its bit is: in the index file, or the entry's position in an index that is open.
     pub(super) place: usize,
 }
@@ -21,7 +21,7 @@ pub(super) struct LeftOut {
 type Unknown<'a> = &'a dyn Fn(&[u8], std::io::Error) -> Result<()>;
 
 /// The places of the entries under `top` that something is there for.
-pub(super) fn places(top: &Path, entries: &[LeftOut], unknown: Unknown) -> Result<Vec<usize>> {
+pub(super) fn places(top: &Path, entries: &[LeftOut<'_>], unknown: Unknown) -> Result<Vec<usize>> {
     let mut found = Vec::new();
     visit(top, entries, 0, unknown, &mut found)?;
     Ok(found)
@@ -29,13 +29,13 @@ pub(super) fn places(top: &Path, entries: &[LeftOut], unknown: Unknown) -> Resul
 
 /// Goes down the folders that exist. `entries` all lie in the folder that the first `depth` bytes of their paths name;
 /// those of one folder follow each other in an index, so all that is below a missing folder is passed over at once.
-fn visit(top: &Path, entries: &[LeftOut], depth: usize, unknown: Unknown, found: &mut Vec<usize>) -> Result<()> {
+fn visit(top: &Path, entries: &[LeftOut<'_>], depth: usize, unknown: Unknown, found: &mut Vec<usize>) -> Result<()> {
     let mut rest = entries;
     while let Some(first) = rest.first() {
         let slash = first.path[depth..].iter().position(|byte| *byte == b'/');
         let (name, group, is_entry) = match slash {
             // (more than one entry when it is unmerged)
-            None => (&first.path[..], count(rest, |path| path == first.path), true),
+            None => (first.path, count(rest, |path| path == first.path), true),
             Some(slash) => {
                 let folder = &first.path[..depth + slash + 1];
                 (&folder[..depth + slash], count(rest, |path| path.starts_with(folder)), false)
@@ -56,8 +56,8 @@ fn visit(top: &Path, entries: &[LeftOut], depth: usize, unknown: Unknown, found:
     Ok(())
 }
 
-fn count(entries: &[LeftOut], is_same: impl Fn(&[u8]) -> bool) -> usize {
-    entries.iter().take_while(|entry| is_same(&entry.path)).count()
+fn count(entries: &[LeftOut<'_>], is_same: impl Fn(&[u8]) -> bool) -> usize {
+    entries.iter().take_while(|entry| is_same(entry.path)).count()
 }
 
 enum Found {

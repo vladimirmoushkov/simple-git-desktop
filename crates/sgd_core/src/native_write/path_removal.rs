@@ -8,6 +8,8 @@
 //!   be the place it was when it was entered (its canonical path is compared; a folder swapped for a junction after the
 //!   check, at any level, answers with another path). The look uses `symlink_metadata`, the same look the writer's
 //!   `apply` takes at each of its deletes.
+//!   Outside Windows the folders on the way are held open and every delete is made by name below the last of them
+//!   (`held_walk`): the look compares what each folder is, and a folder that is exchanged after it leads nowhere else.
 //! - A **link** (a symbolic link, a junction, any other reparse point) is removed as a link: the target is not opened.
 //!   A **folder** is emptied entry by entry, each entry looked at without following links, so nothing inside a folder
 //!   is reached through a link; a folder goes only when everything in it did.
@@ -26,11 +28,16 @@
 //!
 //! The paths are relative to the working folder, with `/` between parts (the shape of the ignore reader's answers).
 
-use super::worktree_writer::{HELD_OPEN, clear_readonly};
+use super::worktree_writer::HELD_OPEN;
+#[cfg(windows)]
+use super::worktree_writer::clear_readonly;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+
+#[cfg(unix)]
+mod held_walk;
 
 /// The names of the folders looked at in one call, to tell a part that is spelled exactly from one that only means it.
 type Listings = HashMap<PathBuf, HashSet<OsString>>;
@@ -211,7 +218,25 @@ fn remove_one(
         return Err(alone(note));
     }
     let mut notes = Notes::new();
+    #[cfg(windows)]
     let gone = delete_entry(root, &parent, name, rel, &mut notes);
+    #[cfg(unix)]
+    let gone = match held_walk::Way::to(&anchor.path, folders) {
+        // (what is held open now is the folder that was looked at above)
+        Ok(mut way) if parent.unchanged() => way.delete_entry(name, rel, &mut notes),
+        Ok(_) => {
+            let above = match shown(workdir, &parent.path) {
+                _ if folders.is_empty() => "the working folder".to_string(),
+                folder => format!("the folder {folder} or one above it"),
+            };
+            notes.add(format!("{rel} was left as it is ({above} changed while it was being removed)"));
+            false
+        }
+        Err(error) => {
+            notes.add(format!("{rel} was left as it is ({})", reason(&error)));
+            false
+        }
+    };
     // the last look: gone is what a look finds, not what a delete said
     let missing = matches!(std::fs::symlink_metadata(wide(&parent.path.join(name))),
         Err(error) if crate::not_there::is_absent(&error));
@@ -280,6 +305,7 @@ fn verified_folder(
 }
 
 /// Removes `name` inside `parent`; whether it is gone. What stays is told in `notes`.
+#[cfg(windows)]
 fn delete_entry(root: &Path, parent: &Folder, name: &OsStr, rel: &str, notes: &mut Notes) -> bool {
     let path = wide(&parent.path.join(name));
     if let Err(error) = super::failpoint(&format!("remove-untracked:entry:{rel}")) {
@@ -319,8 +345,8 @@ fn delete_entry(root: &Path, parent: &Folder, name: &OsStr, rel: &str, notes: &m
     }
 }
 
+#[cfg(windows)]
 fn delete_folder(root: &Path, parent: &Folder, path: &Path, rel: &str, notes: &mut Notes) -> bool {
-    #[cfg(windows)]
     if parent.anchor.pinned {
         return delete_folder_pinned(root, parent, path, rel, notes);
     }
@@ -406,6 +432,7 @@ fn file_system_name(folder: &Path) -> Option<String> {
     Some(String::from_utf16_lossy(&name[..end]))
 }
 
+#[cfg(windows)]
 fn delete_folder_checked(root: &Path, parent: &Folder, path: &Path, rel: &str, notes: &mut Notes) -> bool {
     let canonical = match std::fs::canonicalize(path) {
         Ok(canonical) => canonical,
@@ -797,6 +824,7 @@ fn remove_kind(path: &Path, kind: Kind, rel: &str, notes: &mut Notes) -> bool {
 }
 
 /// A file, its read-only mark cleared first.
+#[cfg(windows)]
 fn remove_file(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),

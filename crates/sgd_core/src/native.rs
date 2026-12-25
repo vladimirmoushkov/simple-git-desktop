@@ -1243,10 +1243,12 @@ fn read_status_from(
             let composes = crate::same_names::composes(&config);
             let whole = paths.iter().filter(|path| composes && !path.is_ascii());
             let whole: Vec<_> = whole.map(|path| crate::same_names::composed(path)).collect();
+            let tracked =
+                index.as_deref().map_or(&[][..], |index| &index.entries).iter().map(|entry| entry.path.as_str());
+            let alike = crate::same_names::tracked_alike(paths, tracked);
+            let reported = paths.iter().map(String::as_str).chain(whole.iter().map(|path| &**path)).chain(alike);
             let area =
-                incremental::Scope::new(paths.iter().map(String::as_str).chain(whole.iter().map(|path| &**path)), fold)
-                    .with(&kept.always)
-                    .with_exact(&kept.always, &kept.staged);
+                incremental::Scope::new(reported, fold).with(&kept.always).with_exact(&kept.always, &kept.staged);
             (!area.is_everything()).then_some((area, kept))
         }
         _ => None,
@@ -2907,10 +2909,11 @@ fn index_exceptions(index: &IndexFile, ignore_case: bool, sparse_present: Option
     let mut found = IndexExceptions::default();
     if ignore_case {
         // Two tracked names that differ only in capitals are one file where the file system ignores case: Git's status
-        // reads the one working file for both, libgit2 for neither of them alike.
+        // reads the one working file for both, libgit2 for neither of them alike. (Names that differ in the capital of a
+        // letter beyond ASCII are two to Git and to our walk, and each finds the file: `native_rows::Folders`.)
         let mut folded: HashMap<String, Vec<&str>> = HashMap::new();
         for entry in index.entries.iter().filter(|entry| entry.stage == 0) {
-            let names = folded.entry(entry.path.to_lowercase()).or_default();
+            let names = folded.entry(entry.path.to_ascii_lowercase()).or_default();
             if !names.contains(&entry.path.as_str()) {
                 names.push(&entry.path);
             }

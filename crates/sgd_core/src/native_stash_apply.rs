@@ -40,6 +40,7 @@
 use crate::Git;
 use crate::cancel::Cancel;
 use crate::config_value::{self, Choose};
+use crate::lfs::bring;
 use crate::model::{RepositoryLocation, StashApplyResult, StashEntry};
 use crate::native_write::checkout_guards::{self, Change};
 use crate::native_write::commit::transaction_line;
@@ -538,7 +539,7 @@ fn settle_submodules(workdir: &Path, moves: &mut Vec<Change>) -> Result<BTreeSet
     Ok(stays)
 }
 
-/// `git stash apply [--index]` of `stash`, under the repository's write lock. With `drop` (a pop) the entry goes after
+/// One run of [`bring::rounds`]: `git stash apply [--index]` of `stash`, under the repository's write lock. With `drop` (a pop) the entry goes after
 /// the files and the index are in place.
 pub(crate) fn apply(
     git: &Git,
@@ -546,6 +547,7 @@ pub(crate) fn apply(
     stash: &StashEntry,
     drop: bool,
     cancel: &Cancel,
+    round: bring::Round<'_>,
 ) -> Result<StashApplyResult> {
     cancel.check()?;
     // (what the engine cannot do is said before what is wrong with the entry)
@@ -559,7 +561,7 @@ pub(crate) fn apply(
     if !listed.get(stash.index).is_some_and(|entry| entry.id.eq_ignore_ascii_case(&stash.id)) {
         return Err(git_error(crate::stash::STASH_LIST_CHANGED, 1));
     }
-    apply_commit(git, location, &stash.id, true, OnConflict::Write, drop.then_some(stash), cancel)
+    apply_commit(git, location, &stash.id, true, OnConflict::Write, drop.then_some(stash), cancel, round)
 }
 
 /// What [`apply_commit`] does with a merge that conflicts.
@@ -573,6 +575,7 @@ pub(crate) enum OnConflict {
 
 /// [`apply`] of the stash commit `id`, in the list or not (a merge's autostash is not). `with_index`: bring back what was
 /// staged as staged. `drop`: the entry of the list that goes once everything is in place.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_commit(
     git: &Git,
     location: &RepositoryLocation,
@@ -581,6 +584,7 @@ pub(crate) fn apply_commit(
     on_conflict: OnConflict,
     drop: Option<&StashEntry>,
     cancel: &Cancel,
+    round: bring::Round<'_>,
 ) -> Result<StashApplyResult> {
     cancel.check()?;
     let repo = native_write::open_for_write(git, location, OP)?;
@@ -889,10 +893,15 @@ pub(crate) fn apply_commit(
         changes: &moves,
         reading: crate::lfs::store::Reading::new(cancel),
     };
-    let proved = prove_move(&request, &txn.repo, &txn.index).map_err(with_index_note);
+    // (it may end here with a list of large files to download, and begins again then)
+    let from = bring::From { commit: work_id, reference: None, remote: None, stays: bring::NOTHING };
+    let proof = || prove_move(&request, &txn.repo, &txn.index);
+    let proved = bring::listed(&request.reading, &from, round, proof).map_err(with_index_note);
     cancel.check()?;
     // Git resets the index first, whatever its merge says then; a decline of this engine changes nothing, the log neither
-    if with_staged_state && !matches!(&proved, Err(error) if crate::unsupported(error).is_some()) {
+    if with_staged_state
+        && !matches!(&proved, Err(error) if crate::unsupported(error).is_some() || bring::ends_with_a_list(error))
+    {
         log_index_reset(git, location, &repo, head, &mut hooks, cancel)?;
     }
     let token = proved?;

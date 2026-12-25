@@ -295,6 +295,7 @@ pub fn undo_commit_agreed(
     cancel.check()?;
     let repo = super::open_for_write(git, location, OP)?;
     super::interrupted_merge::before_write(&repo, OP)?;
+    super::stopped_switch::before_write(git, &repo, cancel)?;
     let expected = super::format_of(&repo)?.parse(expected_head).map_err(|e| super::fatal(&e))?;
     verify_checkout(&repo, branch, expected)?;
     let commit = repo.find_commit(expected).map_err(|_| changed())?;

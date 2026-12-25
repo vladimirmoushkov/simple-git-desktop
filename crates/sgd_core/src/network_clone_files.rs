@@ -515,8 +515,8 @@ impl Disk {
     /// Whether `folder` lists the file `name` under another spelling of its accents, as a disk of a Mac can that spells every
     /// name its own way.
     fn lists_otherwise(&mut self, folder: &Path, name: &str) -> bool {
-        use crate::same_names::{both_spellings, composed, same_file};
-        if name.is_ascii() || !both_spellings() {
+        use crate::same_names::{both_accents, composed, same_file};
+        if name.is_ascii() || !both_accents() {
             return false;
         }
         let Some(Some(names)) = self.listings.get(folder) else { return false };

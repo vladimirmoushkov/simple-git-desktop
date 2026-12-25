@@ -117,6 +117,18 @@ pub(crate) fn prove_across(
     listed(&request.reading, from, round, || worktree_guard::prove_move_across(request, repo, index, Some(border)))
 }
 
+/// What a proof may do about large files that are not here: end with the list of them, for these files and in this round.
+/// None: they are refused by name, or get their pointers.
+pub(crate) type Asks<'a> = Option<(&'a From<'a>, Round<'a>)>;
+
+/// [`listed`] where the operation can ask.
+pub(crate) fn asked<T>(reading: &Reading, asks: Asks<'_>, proof: impl FnOnce() -> Result<T>) -> Result<T> {
+    match asks {
+        Some((from, round)) => listed(reading, from, round, proof),
+        None => proof(),
+    }
+}
+
 /// Runs a proof. What it finds missing ends the operation with the list, where this round may ask.
 pub(crate) fn listed<T>(
     reading: &Reading,

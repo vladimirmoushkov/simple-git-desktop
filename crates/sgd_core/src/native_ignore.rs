@@ -795,7 +795,7 @@ impl<'a> Tracked<'a> {
             0o120000 if kind.is_file() => Some(Status::WT_TYPECHANGE),
             _ if entry.is_regular_file() && kind.is_symlink() && self.links => Some(Status::WT_TYPECHANGE),
             _ if entry.is_regular_file() && kind.is_file() => {
-                if self.modes && !crate::native_stale::same_mode(entry, metadata) {
+                if self.modes && other_mode(entry, metadata) {
                     Some(Status::WT_MODIFIED)
                 } else {
                     let (ask, stale) = crate::native_stale::meet(rules, false, entry, metadata);

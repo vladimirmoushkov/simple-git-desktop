@@ -287,18 +287,23 @@ fn sweep(git_dir: &Path) {
 /// Whether the file at `path` holds `bytes` and nothing else. It is compared piece by piece: an index of a million entries
 /// is more than 100 MB, and is not to be in memory twice. What cannot be read is not the same.
 pub(super) fn holds_exactly(path: &Path, bytes: &[u8]) -> bool {
-    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    compare_with(path, bytes).unwrap_or(false)
+}
+
+/// [`holds_exactly`], with the error when the file cannot be read.
+fn compare_with(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    let mut file = std::fs::File::open(path)?;
     let mut piece = vec![0u8; 256 * 1024];
     let mut rest = bytes;
     loop {
         match std::io::Read::read(&mut file, &mut piece) {
-            Ok(0) => return rest.is_empty(),
+            Ok(0) => return Ok(rest.is_empty()),
             Ok(read) => match rest.strip_prefix(&piece[..read]) {
                 Some(after) => rest = after,
-                None => return false,
+                None => return Ok(false),
             },
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return false,
+            Err(error) => return Err(error),
         }
     }
 }
@@ -807,13 +812,13 @@ impl IndexTxn {
             return Ok(());
         };
         let mut candidates: Vec<IndexEntry> = Vec::new();
-        for entry in self.index.iter() {
-            let stage = (entry.flags >> 12) & 3;
-            let mode = entry.mode & 0o170000;
+        for entry in self.index.views()?.iter() {
+            let stage = (entry.flags() >> 12) & 3;
+            let mode = entry.mode() & 0o170000;
             if stage != 0
-                || entry.file_size == 0
-                || i64::from(entry.mtime.seconds()) < seconds
-                || entry.flags_extended & INTENT_TO_ADD != 0
+                || entry.file_size() == 0
+                || i64::from(entry.mtime().seconds()) < seconds
+                || entry.flags_extended() & INTENT_TO_ADD != 0
                 || mode == 0o160000
             {
                 continue;
@@ -822,17 +827,17 @@ impl IndexTxn {
             // bytes as they are would give a converted file size 0, which Git's index does not show (tests
             // `a_switch_refreshes_the_index_as_git_does` and
             // `the_files_a_switch_wrote_keep_their_size_in_the_index_like_git_does`).
-            if self.unsure.as_ref().is_some_and(|unsure| !unsure.contains(&entry.path)) {
+            if self.unsure.as_ref().is_some_and(|unsure| !unsure.contains(entry.path())) {
                 continue;
             }
-            if self.fresh.contains(&entry.path) {
+            if self.fresh.contains(entry.path()) {
                 continue;
             }
-            if self.leaving.contains(&entry.path) {
-                self.passed.push(entry);
+            if self.leaving.contains(entry.path()) {
+                self.passed.push(entry.to_entry());
                 continue;
             }
-            candidates.push(entry);
+            candidates.push(entry.to_entry());
         }
         self.compare_racy(&workdir, candidates, blob_id)
     }
@@ -1027,13 +1032,13 @@ impl IndexTxn {
     /// Writes the edited index and moves it into place, unless its bytes equal what was there (then the lock is
     /// released and `index` is untouched, as Git rolls back a lock it does not need). True when the file changed.
     pub fn commit_if_changed(mut self) -> Result<bool, Error> {
-        self.write_if_changed()
+        self.write_if_changed(false)
     }
 
     /// [`IndexTxn::commit_if_changed`], and the handle back, with the index as it is in its place now, and the bytes of
     /// that file.
     pub(crate) fn commit_if_changed_in(mut self) -> Result<(bool, Repository, Option<Vec<u8>>), Error> {
-        let rewritten = self.write_if_changed()?;
+        let rewritten = self.write_if_changed(true)?;
         self.end().map(|(repo, bytes)| (rewritten, repo, bytes))
     }
 
@@ -1080,20 +1085,27 @@ impl IndexTxn {
         Ok(())
     }
 
-    fn write_if_changed(&mut self) -> Result<bool, Error> {
+    /// `keep`: the bytes that were written are kept for [`IndexTxn::end`].
+    fn write_if_changed(&mut self, keep: bool) -> Result<bool, Error> {
         if self.before.is_none() && self.index.is_empty() {
             return Ok(false);
         }
         self.smudge_racy_raw()?;
         self.prove_trees()?;
         self.write_unscanned()?;
-        let after = std::fs::read(&self.guard.work).map_err(|e| io_error(&e))?;
-        if self.before.as_deref() == Some(after.as_slice()) {
+        let work = &self.guard.work;
+        let after = keep.then(|| std::fs::read(work)).transpose().map_err(|e| io_error(&e))?;
+        let same = match (&self.before, &after) {
+            (Some(before), Some(after)) => before == after,
+            (Some(before), None) => compare_with(work, before).map_err(|e| io_error(&e))?,
+            (None, _) => false,
+        };
+        if same {
             self.in_place = InPlace::Same;
             return Ok(false);
         }
         self.install()?;
-        self.before = Some(after);
+        self.before = after;
         self.in_place = InPlace::Written;
         Ok(true)
     }
@@ -1751,11 +1763,11 @@ mod smudge_tests {
                     let mut txn = if changed {
                         txn
                     } else {
-                        txn.write_if_changed().unwrap();
+                        txn.write_if_changed(true).unwrap();
                         drop(txn);
                         IndexTxn::begin(&top, "test").unwrap()
                     };
-                    assert_eq!(txn.write_if_changed().unwrap(), changed, "{what}");
+                    assert_eq!(txn.write_if_changed(true).unwrap(), changed, "{what}");
                     let ours = std::fs::read(&path).unwrap();
                     let time = std::fs::metadata(&path).unwrap().modified().unwrap();
                     let mut theirs = ours.clone();

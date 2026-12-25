@@ -13,7 +13,7 @@ use crate::lfs::pointer::Pointer;
 use crate::lfs::smudge::{Smudge, Unwritable, Written};
 use crate::lfs::store::{Reading, Store, named};
 use crate::lfs::{pointer, settings, space};
-use crate::native_patch::attributes::{ReadOrder, Resolved, Setting};
+use crate::native_patch::attributes::{IndexBlob, IndexBlobs, ReadOrder, Resolved, Setting};
 use crate::native_patch::convert::{Converter, Plan};
 use crate::process::unsupported_error;
 use anyhow::Result;
@@ -221,7 +221,7 @@ pub(super) fn settle(
 }
 
 /// The refusal of a move whose contents are not here; `reading` gets the list when it can be asked for.
-fn not_here(
+pub(super) fn not_here(
     operation: &str,
     missing: Vec<Missing>,
     damaged: &std::collections::BTreeSet<String>,
@@ -276,6 +276,55 @@ fn room_for(operation: &str, workdir: &Path, store: &Store, growing: u64, keepin
     Ok(())
 }
 
+/// Whether one of `changes` brings a pointer whose content is not here. Which files the rules name is not asked, so this can
+/// say yes too often, and costs little where there is no large file.
+pub(super) fn may_lack_contents(repo: &Repository, changes: &[Change]) -> bool {
+    let Ok(odb) = repo.odb() else { return false };
+    let store = Store::of(repo.commondir());
+    changes.iter().filter_map(|change| change.new).any(|(id, mode)| {
+        mode & 0o170000 == 0o100000
+            && odb.read_header(id).is_ok_and(|(size, _)| size < pointer::LIMIT)
+            && odb.read(id).ok().and_then(|blob| pointer::decode(blob.data())).is_some_and(|p| !store.seems_to_have(&p))
+    })
+}
+
+/// What [`look_ahead`] finds missing. Whatever else speaks against the move is not said: the move itself finds that.
+pub(super) fn missing_ahead(
+    git: &Git,
+    repo: &Repository,
+    tree: &git2::Tree<'_>,
+    operation: &str,
+    changes: &[Change],
+    reading: &Reading,
+) -> Vec<Missing> {
+    let rules = PickRules { repo, tree: worktree_guard::TreeRules::of_tree(repo, tree) };
+    let _ = look_ahead_by(git, repo, &rules, operation, changes, reading);
+    reading.take_missing()
+}
+
+/// The rules that the pick itself follows ([`ReadOrder::IndexThenFile`]): the tree's, and in a folder where there are none a
+/// `.gitattributes` that is only in the working folder. One that the index has goes with the commit that removes it.
+struct PickRules<'a> {
+    repo: &'a Repository,
+    tree: worktree_guard::TreeRules<'a>,
+}
+
+impl IndexBlobs for PickRules<'_> {
+    fn attribute_blob(&self, path: &str) -> std::result::Result<IndexBlob, crate::Decline> {
+        let found = self.tree.attribute_blob(path)?;
+        let is_untracked = || {
+            let file = self.repo.workdir()?.join(path);
+            std::fs::symlink_metadata(file).ok()?;
+            let index = self.repo.index().ok()?;
+            Some([0, 2].iter().all(|stage| index.get_path(Path::new(path), *stage).is_none()))
+        };
+        match found {
+            IndexBlob::Removed if is_untracked() == Some(true) => Ok(IndexBlob::Absent),
+            found => Ok(found),
+        }
+    }
+}
+
 /// The large files that a move to `tree` needs and that are not here, before the person's changes are out of its way
 /// ([`super::large_files_for_switch`]): only the trees are compared. An object counts as here when it has the right size; it is
 /// not read, so that this costs little where nothing is missing. The move itself proves everything.
@@ -283,6 +332,17 @@ pub(super) fn look_ahead(
     git: &Git,
     repo: &Repository,
     tree: &git2::Tree<'_>,
+    operation: &str,
+    changes: &[Change],
+    reading: &Reading,
+) -> Result<()> {
+    look_ahead_by(git, repo, &worktree_guard::TreeRules::of_tree(repo, tree), operation, changes, reading)
+}
+
+fn look_ahead_by(
+    git: &Git,
+    repo: &Repository,
+    rules: &dyn IndexBlobs,
     operation: &str,
     changes: &[Change],
     reading: &Reading,
@@ -304,11 +364,10 @@ pub(super) fn look_ahead(
     }
     // The rules come first: where they name no large file, no blob is read.
     let attributes = FilterCheck::new(git, repo, operation, ReadOrder::IndexThenFile)?;
-    let rules = worktree_guard::TreeRules::of_tree(repo, tree);
     let mut named_large = Vec::new();
     for (path, id) in files {
         let resolved =
-            attributes.resolve(path, &rules).map_err(|reason| super::guards::undecided(operation, &reason))?;
+            attributes.resolve(path, rules).map_err(|reason| super::guards::undecided(operation, &reason))?;
         if without_lfs(resolved, true).1 {
             named_large.push((path, id));
         }

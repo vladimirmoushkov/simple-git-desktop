@@ -962,6 +962,88 @@ fn a_move_that_stops_halfway_loses_nothing() {
     }
 }
 
+/// The way back from a stopped switch, in a sparse checkout whose patterns were changed before it: every file and every entry
+/// is as before the switch, also when the branch is gone and the switch can't be finished.
+#[test]
+fn the_way_back_in_a_sparse_checkout_ends_as_before_the_switch() {
+    const STEPS: [&str; 5] = ["worktree:writes", "worktree:index", "index:written", "index:install", "switch:head"];
+    for act in [Switch("same"), Switch("many"), Switch("gone"), Switch("renamed")] {
+        for crosses in [false, true] {
+            for (step, dies) in STEPS.into_iter().flat_map(|step| [(step, false), (step, true)]) {
+                let what = format!("{act:?} at {step}, dies: {dies}, other patterns: {crosses}");
+                let sb = Sandbox::new("sparse-switch-back");
+                let d = &fixture(&sb, act).native;
+                if crosses {
+                    crossing(d);
+                }
+                let tree = git_ok(d, &["ls-files", "-s"]);
+                let own = own_files(d);
+                let before = disk(d);
+                let hit = std::rc::Rc::new(std::cell::Cell::new(false));
+                let seen = hit.clone();
+                let done = with_steps(d, act, move |name| {
+                    (name == step).then(|| {
+                        seen.set(true);
+                        dies
+                    })
+                });
+                if !hit.get() {
+                    // (a switch that changes nothing in the index does not save it)
+                    assert!(act == Switch("same") && !crosses && step.starts_with("index:"), "{what}: not reached");
+                    continue;
+                }
+                assert!(if dies { done.is_err() } else { matches!(done, Ok(Err(_))) }, "{what}: {done:?}");
+                for lock in ["HEAD.lock", "index.lock"].into_iter().filter(|_| dies) {
+                    let _ = std::fs::remove_file(git_dir(d).join(lock));
+                }
+                for copy in lock_files(d) {
+                    std::fs::remove_file(git_dir(d).join(copy)).unwrap();
+                }
+                let Switch(branch) = act else { unreachable!() };
+                git_ok(d, &["update-ref", "-d", &format!("refs/heads/{branch}")]);
+                let (git, at, cancel) = (native_dated(T0 + 502), location(d), Cancel::new());
+                let stopped = git.stopped_switch(&at, &cancel).unwrap();
+                if stopped.is_none() {
+                    // (nothing of the switch stands: nothing is refused, and what is there is as it was)
+                    assert_eq!(
+                        git_ok(d, &["ls-files", "-s"]),
+                        tree,
+                        "{what}: not told, and the index is the other branch's"
+                    );
+                    continue;
+                }
+                let left = git.leave_stopped_switch(&at, &cancel).unwrap_or_else(|error| panic!("{what}: {error:#}"));
+                assert_eq!(left, Vec::<String>::new(), "{what}");
+                assert_eq!(git_ok(d, &["ls-files", "-s"]), tree, "{what}: the entries");
+                assert_eq!(own_files(d), own, "{what}: a person's file");
+                assert_eq!(git.stopped_switch(&at, &cancel).unwrap(), None, "{what}");
+                let shown = git_ok(d, &["--no-optional-locks", "status", "--porcelain", "-uall"]);
+                assert!(shown.lines().all(|line| line == "?? in/deep/own.txt"), "{what}: {shown}");
+                if !crosses {
+                    assert_eq!(disk(d), before, "{what}: the files");
+                }
+                assert_eq!(lock_files(d), Vec::<String>::new(), "{what}");
+            }
+        }
+    }
+}
+
+/// What the person changed after the stop stays on the way back in a sparse checkout too, and is named.
+#[test]
+fn the_way_back_in_a_sparse_checkout_keeps_an_edit() {
+    let sb = Sandbox::new("sparse-switch-back-edit");
+    let d = &fixture(&sb, Switch("many")).native;
+    let done = with_steps(d, Switch("many"), |name| (name == "worktree:index").then_some(false));
+    assert!(matches!(done, Ok(Err(_))), "{done:?}");
+    write(d, "in/a.txt", MINE);
+    let (git, at, cancel) = (native_dated(T0 + 502), location(d), Cancel::new());
+    let left = git.leave_stopped_switch(&at, &cancel).unwrap();
+    assert!(left.len() == 1 && left[0].contains("in/a.txt"), "{left:?}");
+    assert_eq!(read(d, "in/a.txt"), MINE);
+    assert_eq!(git_ok(d, &["--no-optional-locks", "status", "--porcelain", "-uall"]), " M in/a.txt\n");
+    assert_eq!(git.stopped_switch(&at, &cancel).unwrap(), None);
+}
+
 /// A file that goes outside is saved after the proof and before its removal: it stays, is named and shows as changed.
 #[test]
 fn a_file_that_is_saved_right_before_it_would_go_stays() {

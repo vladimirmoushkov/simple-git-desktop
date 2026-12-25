@@ -153,18 +153,18 @@ pub(super) fn refresh_where(
     // the entries the write of the index has to look at itself
     let mut unsure: HashSet<Vec<u8>> = HashSet::new();
     let mut entries: Vec<IndexEntry> = Vec::new();
-    for entry in txn.index.iter() {
-        if (entry.flags >> 12) & 3 != 0
-            || entry.mode & 0o170000 == GITLINK
-            || entry.flags & ASSUME_VALID != 0
-            || entry.flags_extended & (SKIP_WORKTREE | INTENT_TO_ADD) != 0
+    for entry in txn.index.views()?.iter() {
+        if (entry.flags() >> 12) & 3 != 0
+            || entry.mode() & 0o170000 == GITLINK
+            || entry.flags() & ASSUME_VALID != 0
+            || entry.flags_extended() & (SKIP_WORKTREE | INTENT_TO_ADD) != 0
         {
             continue;
         }
-        if !asked(&entry.path) || std::str::from_utf8(&entry.path).is_err() {
-            unsure.insert(entry.path);
+        if !asked(entry.path()) || std::str::from_utf8(entry.path()).is_err() {
+            unsure.insert(entry.path().to_vec());
         } else {
-            entries.push(entry);
+            entries.push(entry.to_entry());
         }
     }
     let started = std::time::SystemTime::now()

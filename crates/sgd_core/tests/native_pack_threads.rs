@@ -14,6 +14,9 @@ use std::process::Stdio;
 unsafe extern "C" {
     /// How many deltas were unpacked this way in this process (`pack_resolve.c`).
     static mut git_pack_resolve__count: usize;
+    /// How many threads were started for it, and how many can be from now on.
+    static mut git_pack_resolve__started: usize;
+    static mut git_pack_resolve__threads_to_be_had: i32;
 }
 
 /// The tests of this file run one after the other: they read the counter.
@@ -22,6 +25,11 @@ static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn count() -> usize {
     // SAFETY: a counter; nothing unpacks while it is read.
     unsafe { std::ptr::read_volatile(&raw const git_pack_resolve__count) }
+}
+
+fn started() -> usize {
+    // SAFETY: as above.
+    unsafe { std::ptr::read_volatile(&raw const git_pack_resolve__started) }
 }
 
 /// Files that change a little in each commit, in folders, on one line of history.
@@ -375,5 +383,107 @@ fn a_cancel_while_deltas_are_unpacked_leaves_nothing() {
         assert_eq!(files(&target.join(".git/objects/pack")).len(), 0);
         let left = std::fs::read_dir(target.join(".git/objects/pack")).unwrap().count();
         assert_eq!(left, 0, "{threads} threads");
+    }
+}
+
+/// Pushes `main` with the built-in engine to a new folder. At the second report in which everything was sent (it comes from the
+/// deltas: the first is that of the last object) `stops` cancels. The folder, how it ended, and the threads that were started.
+fn pushed(bench: &Sandbox, from: &Path, name: &str, stops: bool) -> (PathBuf, anyhow::Result<()>, usize) {
+    let bare = bench.path(&[name]);
+    run(&bench.root, &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]);
+    run(from, &["remote", "add", name, bare.to_str().unwrap()]);
+    let git = common::native(Vec::new());
+    let location = git.open(from).unwrap();
+    let (cancel, reports) = (sgd_core::Cancel::new(), std::cell::Cell::new(0));
+    let progress = |progress: sgd_core::Progress| {
+        if progress.phase == "Writing objects" && progress.total.is_some() && progress.completed == progress.total {
+            reports.set(reports.get() + 1);
+            if stops && reports.get() == 2 {
+                cancel.cancel();
+            }
+        }
+    };
+    let before = started();
+    let ended = git.push_with_progress(&location, "main", Some(name), Some(&progress), &cancel, None);
+    if !stops {
+        run(from, &["branch", "--unset-upstream"]);
+    }
+    assert!(!stops || cancel.is_cancelled(), "no report came from the deltas");
+    (bare, ended, started() - before)
+}
+
+/// A push to a folder stores its pack there itself, and works out the deltas with the threads that a fetch has (libgit2 patch
+/// 78). The files are the same to the byte with one thread, with eight, and when none of the eight can be started.
+#[test]
+fn a_push_to_a_folder_has_the_threads_of_a_fetch() {
+    let _one = ONE.lock().unwrap_or_else(|error| error.into_inner());
+    let bench = Sandbox::new("pack-threads-push");
+    let from = history(&bench, "from", 1500);
+    let mut all = Vec::new();
+    for (name, threads, to_be_had) in
+        [("one", "1", i32::MAX), ("eight", "8", i32::MAX), ("none", "8", 0), ("two", "8", 2)]
+    {
+        run(&from, &["config", "pack.threads", threads]);
+        // SAFETY: a number for tests, and `ONE` keeps the others away.
+        unsafe { git_pack_resolve__threads_to_be_had = to_be_had };
+        let before = count();
+        let (bare, ended, started) = pushed(&bench, &from, name, false);
+        unsafe { git_pack_resolve__threads_to_be_had = i32::MAX };
+        ended.unwrap();
+        let processors = std::thread::available_parallelism().unwrap().get();
+        let expected = match name {
+            "one" | "none" => 0,
+            "two" => 2.min(processors),
+            _ => 8.min(processors),
+        };
+        assert_eq!(started, if expected == 1 { 0 } else { expected }, "{name}");
+        // (without a thread the deltas are done one by one in the way of before)
+        assert!(name == "none" || count() - before > 1000, "{name}: {}", count() - before);
+        run(&bare, &["fsck", "--full", "--strict"]);
+        assert_eq!(run(&bare, &["rev-parse", "main"]), run(&from, &["rev-parse", "main"]));
+        let stored = files(&bare.join("objects/pack"));
+        assert_eq!(stored.len(), 2, "{name}: {:?}", stored.keys());
+        all.push(stored);
+    }
+    assert!(all.iter().all(|stored| *stored == all[0]), "the files differ");
+}
+
+/// A cancel is heard while threads work out the deltas, and nothing of the pack stays in the folder.
+#[test]
+fn a_cancel_of_a_push_is_heard_while_threads_unpack() {
+    let _one = ONE.lock().unwrap_or_else(|error| error.into_inner());
+    let bench = Sandbox::new("pack-threads-push-cancel");
+    let from = bench.init("from");
+    let mut lines: Vec<String> = (0..6_000).map(|line| format!("line {line} {}", line * 7919)).collect();
+    let mut stream = String::new();
+    for number in 0..500 {
+        lines[number * 11] = format!("changed in {number}");
+        let text = lines.join("\n");
+        stream += &format!(
+            "commit refs/heads/main\ncommitter P <p@example.com> {} +0000\ndata 1\nx\nM 100644 inline large\ndata {}\n{text}\n",
+            1_000_000_000 + number,
+            text.len(),
+        );
+    }
+    run_input(&from, &stream, &["fast-import", "--quiet"]);
+    run(&from, &["repack", "-adfq", "--depth=30", "--window=5"]);
+    let deltas = deltas_in(&from);
+    assert!(deltas > 400, "{deltas}");
+    for threads in ["1", "8"] {
+        run(&from, &["config", "pack.threads", threads]);
+        let before = count();
+        let (bare, ended, started) = pushed(&bench, &from, &format!("to-{threads}"), true);
+        let error = ended.unwrap_err();
+        let unsure =
+            sgd_core::push_unsure(&error).is_some_and(|unsure| matches!(unsure.end, sgd_core::PushEnd::Cancelled));
+        assert!(unsure || sgd_core::is_cancelled(&error), "{threads}: {error:#}");
+        println!("EVIDENCE: {threads}: {started} threads, {} of {deltas} deltas done", count() - before);
+        assert!(started > 1 || threads == "1" || std::thread::available_parallelism().unwrap().get() == 1);
+        assert!(count() - before < deltas, "{threads}: all were done");
+        assert!(run(&bare, &["for-each-ref"]).is_empty(), "{threads}");
+        let left = std::fs::read_dir(bare.join("objects/pack")).unwrap().count();
+        assert_eq!(left, 0, "{threads}");
+        let (_, ended, _) = pushed(&bench, &from, &format!("again-{threads}"), false);
+        ended.unwrap();
     }
 }

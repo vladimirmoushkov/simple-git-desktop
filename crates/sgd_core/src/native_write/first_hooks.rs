@@ -92,6 +92,8 @@ pub(crate) fn after_checkout(git: &Git, path: &Path) -> Result<Vec<String>> {
     let repo = super::open_resolved(path)?;
     let Some(head) = repo.refname_to_id("HEAD").ok() else { return Ok(Vec::new()) };
     let mut hooks = hooks_of(git, &repo, "clone")?;
+    // (Git enters the new checkout by a name with `/`, and a hook can see that on Windows)
+    hooks.run_in(repo.workdir().unwrap_or(path));
     let passed = hooks.pass_over_files_of_the_checkout(&["post-index-change", "post-checkout"]);
     index_changed(&mut hooks, true);
     let zeros = Format::of_id(head).zero_hex().to_string();

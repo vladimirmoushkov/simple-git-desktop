@@ -356,6 +356,74 @@ done:
 	return error;
 }
 
+/*
+ * Simple Git Desktop: README.md, patch 77. Opens the loose object `oid` with one
+ * step for its path, where it was asked for first and looked at next. Its path is
+ * left in `path`. GIT_ENOTFOUND as before: an object that is held by another
+ * program, or that this one has no right to read, is there.
+ */
+static int open_object(
+	git_file *out, git_str *path, const loose_backend *backend, const git_oid *oid)
+{
+	struct stat st;
+	int error, reason;
+
+	if ((error = object_file_name(path, backend, oid)) < 0)
+		return error;
+
+	/* (on Windows an open that gave up waiting says no reason, and an old one would count) */
+	errno = 0;
+
+	if ((*out = p_open(path->ptr, O_RDONLY)) >= 0)
+		return 0;
+
+	reason = errno;
+
+	switch (reason) {
+	case ENOENT:
+	case ENOTDIR:
+	case EINVAL:
+	case ENAMETOOLONG:
+		return GIT_ENOTFOUND;
+	}
+
+	/* As before: what cannot even be looked at, and a folder, is no object (Windows opens no folder). */
+	if (!git_fs_path_exists(path->ptr) ||
+		(p_stat(path->ptr, &st) == 0 && S_ISDIR(st.st_mode)))
+		return GIT_ENOTFOUND;
+
+	errno = reason ? reason : EACCES;
+	return git_fs_path_set_error(errno, path->ptr, "open");
+}
+
+static int read_loose_content(git_rawobj *out, git_str *obj);
+
+/* [read_loose] from the open file, whose size is the size that is read. */
+static int read_loose_open(git_rawobj *out, git_file fd, const char *path)
+{
+	git_str obj = GIT_STR_INIT;
+	struct stat st;
+	int error;
+
+	out->data = NULL;
+	out->len = 0;
+	out->type = GIT_OBJECT_INVALID;
+
+	if (p_fstat(fd, &st) < 0) {
+		error = git_fs_path_set_error(errno, path, "stat");
+	} else if (S_ISDIR(st.st_mode)) {
+		error = GIT_ENOTFOUND;
+	} else if (!git__is_sizet(st.st_size + 1)) {
+		git_error_set(GIT_ERROR_OS, "invalid regular file stat for '%s'", path);
+		error = -1;
+	} else if ((error = git_futils_readbuffer_fd(&obj, fd, (size_t)st.st_size)) == 0) {
+		error = read_loose_content(out, &obj);
+	}
+
+	git_str_dispose(&obj);
+	return error;
+}
+
 static int read_loose(git_rawobj *out, git_str *loc)
 {
 	int error;
@@ -374,14 +442,19 @@ static int read_loose(git_rawobj *out, git_str *loc)
 	if ((error = git_futils_readbuffer(&obj, loc->ptr)) < 0)
 		goto done;
 
-	if (!is_zlib_compressed_data((unsigned char *)obj.ptr, obj.size))
-		error = read_loose_packlike(out, &obj);
-	else
-		error = read_loose_standard(out, &obj);
+	error = read_loose_content(out, &obj);
 
 done:
 	git_str_dispose(&obj);
 	return error;
+}
+
+static int read_loose_content(git_rawobj *out, git_str *obj)
+{
+	if (!is_zlib_compressed_data((unsigned char *)obj->ptr, obj->size))
+		return read_loose_packlike(out, obj);
+
+	return read_loose_standard(out, obj);
 }
 
 static int read_header_loose_packlike(
@@ -423,22 +496,16 @@ done:
 	return error;
 }
 
-static int read_header_loose(git_rawobj *out, git_str *loc)
+/* (closes `fd`) */
+static int read_header_loose(git_rawobj *out, git_file fd)
 {
 	unsigned char obj[1024];
 	ssize_t obj_len;
-	int fd, error;
+	int error;
 
 	GIT_ASSERT_ARG(out);
-	GIT_ASSERT_ARG(loc);
-
-	if (git_str_oom(loc))
-		return -1;
 
 	out->data = NULL;
-
-	if ((error = fd = git_futils_open_ro(loc->ptr)) < 0)
-		goto done;
 
 	if ((obj_len = p_read(fd, obj, sizeof(obj))) < 0) {
 		error = (int)obj_len;
@@ -457,8 +524,7 @@ static int read_header_loose(git_rawobj *out, git_str *loc)
 	}
 
 done:
-	if (fd >= 0)
-		p_close(fd);
+	p_close(fd);
 	return error;
 }
 
@@ -605,6 +671,7 @@ static int loose_backend__read_header(size_t *len_p, git_object_t *type_p, git_o
 {
 	git_str object_path = GIT_STR_INIT;
 	git_rawobj raw;
+	git_file fd;
 	int error;
 
 	GIT_ASSERT_ARG(backend);
@@ -613,12 +680,12 @@ static int loose_backend__read_header(size_t *len_p, git_object_t *type_p, git_o
 	raw.len = 0;
 	raw.type = GIT_OBJECT_INVALID;
 
-	if ((error = locate_object(&object_path,
+	if ((error = open_object(&fd, &object_path,
 			(loose_backend *)backend, oid)) < 0) {
 		if (error == GIT_ENOTFOUND)
 			error = git_odb__error_notfound("no matching loose object",
 				oid, ((struct loose_backend *)backend)->oid_hexsize);
-	} else if ((error = read_header_loose(&raw, &object_path)) == 0) {
+	} else if ((error = read_header_loose(&raw, fd)) == 0) {
 		*len_p = raw.len;
 		*type_p = raw.type;
 	}
@@ -632,17 +699,22 @@ static int loose_backend__read(void **buffer_p, size_t *len_p, git_object_t *typ
 {
 	git_str object_path = GIT_STR_INIT;
 	git_rawobj raw;
+	git_file fd = -1;
 	int error = 0;
 
 	GIT_ASSERT_ARG(backend);
 	GIT_ASSERT_ARG(oid);
 
-	if ((error = locate_object(&object_path,
-			(loose_backend *)backend, oid)) < 0) {
-		if (error == GIT_ENOTFOUND)
-			error = git_odb__error_notfound("no matching loose object",
-				oid, ((struct loose_backend *)backend)->oid_hexsize);
-	} else if ((error = read_loose(&raw, &object_path)) == 0) {
+	if ((error = open_object(&fd, &object_path,
+			(loose_backend *)backend, oid)) == 0) {
+		error = read_loose_open(&raw, fd, object_path.ptr);
+		p_close(fd);
+	}
+
+	if (error == GIT_ENOTFOUND) {
+		error = git_odb__error_notfound("no matching loose object",
+			oid, ((struct loose_backend *)backend)->oid_hexsize);
+	} else if (!error) {
 		*buffer_p = raw.data;
 		*len_p = raw.len;
 		*type_p = raw.type;

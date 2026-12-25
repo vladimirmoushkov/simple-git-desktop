@@ -15332,6 +15332,101 @@ index 381e21a6..0bb433ad 100644
  /*
 ```
 
+### 73. pack-objects.c (the ids of the tags are read once for the order of a pack)
+
+A pack is written in an order that the tags take part in: a tagged object goes before older ones. For that every tag's name was
+listed and then looked up, one by one, also when none of the tagged objects goes. With 20,000 tags that was the most of a push of
+one commit. Now `mark_tagged` takes the ids with the list, from the packed file in one go, and passes over each tag whose object
+is not in the pack.
+
+- **The name still decides.** A tag whose object is in the pack, and a symbolic one, is looked up by its name as before, and only
+  what that says marks an object. So the order is the same, byte for byte, in the cases where the list alone would say something
+  else: a tag file that cannot be read hides the packed tag of its name (the list gives the packed one), and a tag that was moved
+  or deleted after it was listed counts as it is then. One difference: a tag that is moved onto an object of this pack just in
+  that moment was marked and is not now; it takes its place without a mark, and the pack holds the same objects.
+- **A tag of a tag** counts by its own id, the tag object, as before; it is not followed to the commit.
+- **A tag that leads nowhere** is left out as with patch 67. The folder of the tags only is read, not all references.
+
+A push of one new commit to a folder that has the rest (medians of 21 and 11 rounds in turns, server under load):
+
+| tags in the repository | Git 2.56.1 | before this patch | now |
+|---|---|---|---|
+| 20,000, packed | 0.099 s | 0.175 s | 0.034 s |
+| 20,000, each a file | 0.500 s | 0.430 s | 0.271 s |
+| 10 | 0.027 s | 0.009 s | 0.008 s |
+
+28 packs were compared byte for byte with those of the program before: 20,000 tags whose commits or tag objects go, and random
+repositories with light, annotated, nested, symbolic, dangling and unreadable tags, with and without `push.followTags`.
+
+Test: `cargo test -p sgd_core --test native_pack_reuse tags_decide`, and patch 67's in native_broken_loose.
+
+```diff
+--- a/libgit2/src/libgit2/pack-objects.c
++++ b/libgit2/src/libgit2/pack-objects.c
+@@ -899,30 +899,36 @@
+ 
+ /*
+  * Simple Git Desktop: the tags only say in which order the objects go out, so one
+- * that leads nowhere is left out. git_tag_foreach stops at it, and with it the pack.
++ * that leads nowhere is left out. Their ids are read once, with the list; only for
++ * a tag whose object is in the pack the name is looked up, which decides.
+  */
+-static int cb_tag_foreach(const char *name, void *data)
++static int mark_tagged(git_packbuilder *pb)
+ {
+-	git_packbuilder *pb = data;
++	git_reference_iterator *iter;
++	git_reference *ref;
+ 	git_pobject *po;
+-	git_oid oid;
+-
+-	if (git__prefixcmp(name, GIT_REFS_TAGS_DIR) != 0)
+-		return 0;
++	git_oid id;
++	int error;
+ 
+-	if (git_reference_name_to_id(&oid, pb->repo, name) < 0) {
+-		git_error_clear();
+-		return 0;
+-	}
++	if ((error = git_reference_iterator_glob_new(&iter, pb->repo, GIT_REFS_TAGS_DIR "*")) < 0)
++		return error;
+ 
+-	if (git_packbuilder_pobjectmap_get(&po, &pb->object_ix, &oid) != 0)
+-		return 0;
++	while (!(error = git_reference_next(&ref, iter))) {
++		const git_oid *target = git_reference_target(ref);
+ 
+-	po->tagged = 1;
++		/* (a symbolic one has no id of its own) */
++		if (!target || git_packbuilder_pobjectmap_get(&po, &pb->object_ix, target) == 0) {
++			if (git_reference_name_to_id(&id, pb->repo, git_reference_name(ref)) < 0)
++				git_error_clear();
++			else if (git_packbuilder_pobjectmap_get(&po, &pb->object_ix, &id) == 0)
++				po->tagged = 1;
++		}
+ 
+-	/* TODO: peel objects */
++		git_reference_free(ref);
++	}
+ 
+-	return 0;
++	git_reference_iterator_free(iter);
++	return error == GIT_ITEROVER ? 0 : error;
+ }
+ 
+ static int compute_write_order(git_pobject ***out, git_packbuilder *pb)
+@@ -963,7 +969,7 @@
+ 	/*
+ 	 * Mark objects that are at the tip of tags.
+ 	 */
+-	if (git_reference_foreach_name(pb->repo, &cb_tag_foreach, pb) < 0) {
++	if (mark_tagged(pb) < 0) {
+ 		git__free(wo);
+ 		return -1;
+ 	}
+```
+
 ### 74. odb.c, odb.h and odb_loose.c (loose objects are read without the lock)
 
 One lock keeps the list of an object database's places, and libgit2 held it while it read an object, too. Threads that make a
@@ -15515,6 +15610,332 @@ Test: `cargo test -p sgd_core --test native_loose_reads`; `git_odb__on_read_with
  static int loose_backend__read_prefix(
  	git_oid *out_oid,
  	void **buffer_p,
+```
+
+### 77. odb_loose.c (a loose object is opened with one step for its path)
+
+libgit2 went to the path of a loose object three times for each reading: whether it is there, how large it is, and to
+open it (two times for the header alone). An action that reads very many trees, such as unstaging thousands of files, does that
+for each of them. Now the file is opened at once, and its size
+is asked of the open file, so what is read is the file that was looked at. `exists` takes one step and is as it was.
+
+The answers are the ones of before (`crates/sgd_core/tests/native_loose_objects.rs` passes with and without the patch):
+
+| the open says | the answer |
+|---|---|
+| no such file, no such folder, a file in the place of the folder, a name the system cannot have | not found |
+| anything else, and the path cannot be looked at (a folder closed to this program) | not found, so the next place is asked |
+| anything else, and a folder is there (Windows opens none: "access denied") | not found |
+| access denied, or held by another program after libgit2's own waiting (Windows: no reason is given then) | locked |
+| any other error | that error |
+
+`errno` is cleared before the open: `p_open` leaves it alone when it gives up waiting on Windows, and an old "no such file"
+would say that an object is missing which is there. Nothing is kept in the backend: it is read by several threads at once.
+
+```diff
+--- a/libgit2/src/libgit2/odb_loose.c
++++ b/libgit2/src/libgit2/odb_loose.c
+@@ -356,6 +356,74 @@ done:
+ 	return error;
+ }
+ 
++/*
++ * Simple Git Desktop: README.md, patch 77. Opens the loose object `oid` with one
++ * step for its path, where it was asked for first and looked at next. Its path is
++ * left in `path`. GIT_ENOTFOUND as before: an object that is held by another
++ * program, or that this one has no right to read, is there.
++ */
++static int open_object(
++	git_file *out, git_str *path, const loose_backend *backend, const git_oid *oid)
++{
++	struct stat st;
++	int error, reason;
++
++	if ((error = object_file_name(path, backend, oid)) < 0)
++		return error;
++
++	/* (on Windows an open that gave up waiting says no reason, and an old one would count) */
++	errno = 0;
++
++	if ((*out = p_open(path->ptr, O_RDONLY)) >= 0)
++		return 0;
++
++	reason = errno;
++
++	switch (reason) {
++	case ENOENT:
++	case ENOTDIR:
++	case EINVAL:
++	case ENAMETOOLONG:
++		return GIT_ENOTFOUND;
++	}
++
++	/* As before: what cannot even be looked at, and a folder, is no object (Windows opens no folder). */
++	if (!git_fs_path_exists(path->ptr) ||
++		(p_stat(path->ptr, &st) == 0 && S_ISDIR(st.st_mode)))
++		return GIT_ENOTFOUND;
++
++	errno = reason ? reason : EACCES;
++	return git_fs_path_set_error(errno, path->ptr, "open");
++}
++
++static int read_loose_content(git_rawobj *out, git_str *obj);
++
++/* [read_loose] from the open file, whose size is the size that is read. */
++static int read_loose_open(git_rawobj *out, git_file fd, const char *path)
++{
++	git_str obj = GIT_STR_INIT;
++	struct stat st;
++	int error;
++
++	out->data = NULL;
++	out->len = 0;
++	out->type = GIT_OBJECT_INVALID;
++
++	if (p_fstat(fd, &st) < 0) {
++		error = git_fs_path_set_error(errno, path, "stat");
++	} else if (S_ISDIR(st.st_mode)) {
++		error = GIT_ENOTFOUND;
++	} else if (!git__is_sizet(st.st_size + 1)) {
++		git_error_set(GIT_ERROR_OS, "invalid regular file stat for '%s'", path);
++		error = -1;
++	} else if ((error = git_futils_readbuffer_fd(&obj, fd, (size_t)st.st_size)) == 0) {
++		error = read_loose_content(out, &obj);
++	}
++
++	git_str_dispose(&obj);
++	return error;
++}
++
+ static int read_loose(git_rawobj *out, git_str *loc)
+ {
+ 	int error;
+@@ -374,16 +442,21 @@ static int read_loose(git_rawobj *out, git_str *loc)
+ 	if ((error = git_futils_readbuffer(&obj, loc->ptr)) < 0)
+ 		goto done;
+ 
+-	if (!is_zlib_compressed_data((unsigned char *)obj.ptr, obj.size))
+-		error = read_loose_packlike(out, &obj);
+-	else
+-		error = read_loose_standard(out, &obj);
++	error = read_loose_content(out, &obj);
+ 
+ done:
+ 	git_str_dispose(&obj);
+ 	return error;
+ }
+ 
++static int read_loose_content(git_rawobj *out, git_str *obj)
++{
++	if (!is_zlib_compressed_data((unsigned char *)obj->ptr, obj->size))
++		return read_loose_packlike(out, obj);
++
++	return read_loose_standard(out, obj);
++}
++
+ static int read_header_loose_packlike(
+ 	git_rawobj *out, const unsigned char *data, size_t len)
+ {
+@@ -423,23 +496,17 @@ done:
+ 	return error;
+ }
+ 
+-static int read_header_loose(git_rawobj *out, git_str *loc)
++/* (closes `fd`) */
++static int read_header_loose(git_rawobj *out, git_file fd)
+ {
+ 	unsigned char obj[1024];
+ 	ssize_t obj_len;
+-	int fd, error;
++	int error;
+ 
+ 	GIT_ASSERT_ARG(out);
+-	GIT_ASSERT_ARG(loc);
+-
+-	if (git_str_oom(loc))
+-		return -1;
+ 
+ 	out->data = NULL;
+ 
+-	if ((error = fd = git_futils_open_ro(loc->ptr)) < 0)
+-		goto done;
+-
+ 	if ((obj_len = p_read(fd, obj, sizeof(obj))) < 0) {
+ 		error = (int)obj_len;
+ 		goto done;
+@@ -457,8 +524,7 @@ static int read_header_loose(git_rawobj *out, git_str *loc)
+ 	}
+ 
+ done:
+-	if (fd >= 0)
+-		p_close(fd);
++	p_close(fd);
+ 	return error;
+ }
+ 
+@@ -605,6 +671,7 @@ static int loose_backend__read_header(size_t *len_p, git_object_t *type_p, git_o
+ {
+ 	git_str object_path = GIT_STR_INIT;
+ 	git_rawobj raw;
++	git_file fd;
+ 	int error;
+ 
+ 	GIT_ASSERT_ARG(backend);
+@@ -613,12 +680,12 @@ static int loose_backend__read_header(size_t *len_p, git_object_t *type_p, git_o
+ 	raw.len = 0;
+ 	raw.type = GIT_OBJECT_INVALID;
+ 
+-	if ((error = locate_object(&object_path,
++	if ((error = open_object(&fd, &object_path,
+ 			(loose_backend *)backend, oid)) < 0) {
+ 		if (error == GIT_ENOTFOUND)
+ 			error = git_odb__error_notfound("no matching loose object",
+ 				oid, ((struct loose_backend *)backend)->oid_hexsize);
+-	} else if ((error = read_header_loose(&raw, &object_path)) == 0) {
++	} else if ((error = read_header_loose(&raw, fd)) == 0) {
+ 		*len_p = raw.len;
+ 		*type_p = raw.type;
+ 	}
+@@ -632,17 +699,22 @@ static int loose_backend__read(void **buffer_p, size_t *len_p, git_object_t *typ
+ {
+ 	git_str object_path = GIT_STR_INIT;
+ 	git_rawobj raw;
++	git_file fd = -1;
+ 	int error = 0;
+ 
+ 	GIT_ASSERT_ARG(backend);
+ 	GIT_ASSERT_ARG(oid);
+ 
+-	if ((error = locate_object(&object_path,
+-			(loose_backend *)backend, oid)) < 0) {
+-		if (error == GIT_ENOTFOUND)
+-			error = git_odb__error_notfound("no matching loose object",
+-				oid, ((struct loose_backend *)backend)->oid_hexsize);
+-	} else if ((error = read_loose(&raw, &object_path)) == 0) {
++	if ((error = open_object(&fd, &object_path,
++			(loose_backend *)backend, oid)) == 0) {
++		error = read_loose_open(&raw, fd, object_path.ptr);
++		p_close(fd);
++	}
++
++	if (error == GIT_ENOTFOUND) {
++		error = git_odb__error_notfound("no matching loose object",
++			oid, ((struct loose_backend *)backend)->oid_hexsize);
++	} else if (!error) {
+ 		*buffer_p = raw.data;
+ 		*len_p = raw.len;
+ 		*type_p = raw.type;
+```
+
+### 78. pack-objects.c, odb_pack.c, indexer.h and pack_resolve.c (a push to a folder works out its deltas on several threads)
+
+A push to a folder stores the pack there itself (`git_packbuilder_write`), and its indexer was never told how many threads it may
+have, so the deltas were worked out on one (patch 26). It has now what a fetch has: `git_indexer__use_settings` takes
+`pack.threads` and `core.deltaBaseCacheLimit` from the settings, as `pack_backend__writepack` did by itself before. The settings
+are those of the repository that pushes; Git's receiving side reads the ones of the folder.
+
+This was the only place that makes an indexer without them. Everything else that stores a pack goes through
+`pack_backend__writepack`: a fetch, a clone, also from a folder, a submodule's, and a bundle; the backend for loose objects
+stores no packs.
+
+- **The files are the same**, pack and index, to the byte, with one thread, with eight, and when none can be started: then the
+  deltas are done in the way of before.
+- **A cancel** is looked for by the thread that began, with each report, while the others work. What the others began ends with
+  the delta they are at, and nothing stays in `objects/pack`.
+- **Memory**: each thread keeps up to 96 MB of bases, as with a fetch, and only while there are deltas.
+- **A broken base** cannot come this way: the pack is the one made here, each entry checked as it is written (patch 31). The code
+  that would meet one is that of the fetch.
+
+A push to an empty folder (medians of 5 rounds in turns on 8 processors, server under load):
+
+| 25,028 objects | threads | Git 2.56.1 | before this patch | now |
+|---|---|---|---|---|
+| 133 MB, packed | 1 | 5.09 s | 6.97 s | 6.96 s |
+| | 8 | 4.71 s | 6.94 s | 5.51 s |
+| 133 MB, loose | 1 | 29.6 s | 36.7 s | 36.9 s |
+| | 8 | 27.0 s | 8.95 s | 7.71 s |
+| 10 MB, packed | 8 | 0.50 s | 0.64 s | 0.65 s |
+| 10 MB, loose | 8 | 3.93 s | 2.17 s | 2.11 s |
+
+The 10 MB have few deltas, and nothing is gained there. With eight threads the push of the packed 133 MB needed 57 MB of memory of
+its own instead of 42.
+
+`git_pack_resolve__started` and `git_pack_resolve__threads_to_be_had` are for tests.
+
+Test: `cargo test -p sgd_core --test native_pack_threads -- a_push a_cancel_of_a_push`.
+
+```diff
+--- a/libgit2/src/libgit2/pack-objects.c
++++ b/libgit2/src/libgit2/pack-objects.c
+@@ -2478,6 +2478,9 @@
+ 	if (!git_repository__configmap_lookup(&t, pb->repo, GIT_CONFIGMAP_FSYNCOBJECTFILES) && t)
+ 		git_indexer__set_fsync(indexer, 1);
+ 
++	/* Simple Git Desktop: as for a fetch */
++	git_indexer__use_settings(indexer, pb->odb);
++
+ 	ctx.indexer = indexer;
+ 	ctx.stats = &stats;
+ 
+--- a/libgit2/src/libgit2/odb_pack.c
++++ b/libgit2/src/libgit2/odb_pack.c
+@@ -800,6 +800,11 @@
+ 	return bytes < 0 ? 0 : (size_t)min((uint64_t)bytes, (uint64_t)SIZE_MAX);
+ }
+ 
++void git_indexer__use_settings(git_indexer *idx, git_odb *odb)
++{
++	git_indexer__set_threads(idx, resolve_threads(odb), resolve_keep_most(odb));
++}
++
+ static int pack_backend__writepack(struct git_odb_writepack **out,
+ 	git_odb_backend *_backend,
+         git_odb *odb,
+@@ -836,7 +841,7 @@
+ 
+ 	git_indexer__set_promisor(writepack->indexer, odb->promisor);
+ 	git_indexer__set_outside(writepack->indexer, odb->outside);
+-	git_indexer__set_threads(writepack->indexer, resolve_threads(odb), resolve_keep_most(odb));
++	git_indexer__use_settings(writepack->indexer, odb);
+ 
+ 	writepack->parent.backend = _backend;
+ 	writepack->parent.append = pack_backend__writepack_append;
+--- a/libgit2/src/libgit2/indexer.h
++++ b/libgit2/src/libgit2/indexer.h
+@@ -16,4 +16,7 @@
+ extern void git_indexer__set_outside(git_indexer *idx, git_pack_outside *outside);
+ extern void git_indexer__set_threads(git_indexer *idx, unsigned int threads, size_t keep_most);
+ 
++/* The same, with what `pack.threads` and `core.deltaBaseCacheLimit` of the repository say (odb_pack.c) */
++extern void git_indexer__use_settings(git_indexer *idx, git_odb *odb);
++
+ #endif
+--- a/libgit2/src/libgit2/pack_resolve.c
++++ b/libgit2/src/libgit2/pack_resolve.c
+@@ -42,6 +42,9 @@
+ 
+ /* Deltas that were unpacked here (for tests, like p_fsync__cnt) */
+ size_t git_pack_resolve__count;
++/* Threads that were started for it, and how many can be from now on (for tests) */
++size_t git_pack_resolve__started;
++int git_pack_resolve__threads_to_be_had = INT_MAX;
+ 
+ struct on_offset {
+ 	off64_t base;
+@@ -909,11 +912,13 @@
+ 	git_mutex_lock(&resolve->lock);
+ 	for (i = 0; i < count; i++) {
+ 		if (!worker_init(&workers[i], resolve) ||
++		    i >= (unsigned int)git_pack_resolve__threads_to_be_had ||
+ 		    git_thread_create(&threads[started], work, &workers[i]) != 0)
+ 			break;
+ 		started++;
+ 	}
+ 	resolve->workers = started;
++	git_pack_resolve__started += started;
+ 	git_mutex_unlock(&resolve->lock);
+ 
+ 	if (started)
 ```
 
 ## Licence
@@ -20149,6 +20570,620 @@ index 8c8f5c27..e534cd90 100644
  size_t git_index_entrycount(const git_index *index)
  {
  	GIT_ASSERT_ARG(index);
+```
+
+### 79. transports/local.c, transports/smart_protocol.c, refdb_fs.c, iterator.c, iterator.h and sys/refdb_backend.h (a reference that can't be read is not one that is gone)
+
+A walk over the references leaves out a loose file that it can't read and a folder that it can't open. The transport for a
+folder listed the other repository's references by that walk. So a damaged branch looked like a deleted one, and a fetch that
+prunes deleted the remote-tracking branch, which can be the last copy.
+
+- `git_reference_iterator` has a new field, `tell_unreadable`. Who sets it gets what the walk could not read as a reference with
+  an id of zeros, and an error when the walk over the files ended early. A folder has a `/` at the end of its name. Nobody else
+  sees a difference. `iterator.c` keeps the folders that it passed over for this.
+- `local.c` sets it. For a fetch, a reference that can't be read, that leads to one, or whose object is missing or damaged is in
+  the list with an id of zeros, as Git's server lists it (before, some of these stopped every fetch). For a push it is an error. A
+  HEAD that can't be read is an error for both. One that was deleted during the walk is left out, and one that is there again
+  a moment later is read again; so is a folder (`iterator.c`).
+- `smart_protocol.c`: a line in a server's list that is no reference (`NAK`, `ng`, a message) was passed over in silence. Now it
+  ends the connection as a protocol error, as with Git.
+
+The caller has to look at the zeros: `network_refs::unreadable` refuses a fetch that asks for such a reference, by name, before
+anything is written or pruned. A fetch of other branches goes on, as with Git. In two cases it is stricter than Git, which
+prunes there: a folder that can't be opened, and a symbolic reference that ends after `ref:`.
+
+The errors that patch 72 kept as they were are changed by this one.
+
+Tests: `cargo test -p sgd_core --test native_damaged_source`, and `native_folder_list` for the list itself.
+
+```diff
+diff --git a/libgit2/include/git2/sys/refdb_backend.h b/libgit2/include/git2/sys/refdb_backend.h
+index 63995911..7d488d8f 100644
+--- a/libgit2/include/git2/sys/refdb_backend.h
++++ b/libgit2/include/git2/sys/refdb_backend.h
+@@ -55,6 +55,14 @@ struct git_reference_iterator {
+ 	 */
+ 	void GIT_CALLBACK(free)(
+ 		git_reference_iterator *iter);
++
++	/**
++	 * Simple Git Desktop: README.md, patch 79. Set by who walks: `next`
++	 * then also gives what it could not read, with an id of zeros, and
++	 * fails when the walk ended early. A folder that could not be opened
++	 * has a `/` at the end of its name.
++	 */
++	unsigned int tell_unreadable : 1;
+ };
+ 
+ typedef enum {
+diff --git a/libgit2/src/libgit2/iterator.c b/libgit2/src/libgit2/iterator.c
+index 120164fd..91f6197e 100644
+--- a/libgit2/src/libgit2/iterator.c
++++ b/libgit2/src/libgit2/iterator.c
+@@ -1361,9 +1361,9 @@ static int filesystem_iterator_frame_push(
+ 	git_str root = GIT_STR_INIT;
+ 	const char *path;
+ 	filesystem_iterator_entry *entry;
+-	struct stat statbuf;
++	struct stat statbuf, there;
+ 	size_t path_len;
+-	int error;
++	int error, tries = 0;
+ 
+ 	if (iter->frames.size == FILESYSTEM_MAX_DEPTH) {
+ 		git_error_set(GIT_ERROR_REPOSITORY,
+@@ -1389,9 +1389,28 @@ static int filesystem_iterator_frame_push(
+ 
+ 	new_frame->path_len = frame_entry ? frame_entry->path_len : 0;
+ 
++	/* Simple Git Desktop: README.md, patch 79. A folder that was deleted can be
++	 * there again a moment later: it is opened then, and not passed over. */
++	while ((error = git_fs_path_diriter_init(
++			&diriter, root.ptr, iter->dirload_flags)) < 0 &&
++	       frame_entry && tries++ < 3 && p_lstat(root.ptr, &there) == 0)
++		git_fs_path_diriter_free(&diriter);
++
+ 	/* Any error here is equivalent to the dir not existing, skip over it */
+-	if ((error = git_fs_path_diriter_init(
+-			&diriter, root.ptr, iter->dirload_flags)) < 0) {
++	if (error < 0) {
++		char *passed_over;
++
++		if (frame_entry &&
++		    (p_lstat(root.ptr, &there) == 0 ||
++		     (errno != ENOENT && errno != ENOTDIR))) {
++			if ((passed_over = git__strdup(frame_entry->path)) == NULL ||
++			    git_vector_insert(&iter->base.unopened, passed_over) < 0) {
++				git__free(passed_over);
++				error = -1;
++				goto done;
++			}
++		}
++
+ 		error = GIT_ENOTFOUND;
+ 		goto done;
+ 	}
+@@ -2368,6 +2387,7 @@ void git_iterator_free(git_iterator *iter)
+ 	iter->cb->free(iter);
+ 
+ 	git_vector_dispose(&iter->pathlist);
++	git_vector_dispose_deep(&iter->unopened);
+ 	git__free(iter->start);
+ 	git__free(iter->end);
+ 
+diff --git a/libgit2/src/libgit2/iterator.h b/libgit2/src/libgit2/iterator.h
+index 1e067f5e..2fb27dc7 100644
+--- a/libgit2/src/libgit2/iterator.h
++++ b/libgit2/src/libgit2/iterator.h
+@@ -103,6 +103,10 @@ struct git_iterator {
+ 	int (*entry_srch)(const void *key, const void *array_member);
+ 	size_t stat_calls;
+ 	unsigned int flags;
++
++	/* Simple Git Desktop: README.md, patch 79. The folders (`char *`) that
++	 * a filesystem iterator could not open and passed over. */
++	git_vector unopened;
+ };
+ 
+ extern int git_iterator_for_nothing(
+diff --git a/libgit2/src/libgit2/refdb_fs.c b/libgit2/src/libgit2/refdb_fs.c
+index 0531f428..6995deed 100644
+--- a/libgit2/src/libgit2/refdb_fs.c
++++ b/libgit2/src/libgit2/refdb_fs.c
+@@ -908,6 +908,12 @@ typedef struct {
+ 	git_sortedcache *cache;
+ 	size_t loose_pos;
+ 	size_t packed_pos;
++
++	/* Simple Git Desktop: README.md, patch 79. The folders that could not
++	 * be opened, and whether the walk over the files ended early. */
++	git_vector unopened;
++	size_t unopened_pos;
++	bool incomplete;
+ } refdb_fs_iter;
+ 
+ static void refdb_fs_backend__iterator_free(git_reference_iterator *_iter)
+@@ -915,6 +921,7 @@ static void refdb_fs_backend__iterator_free(git_reference_iterator *_iter)
+ 	refdb_fs_iter *iter = GIT_CONTAINER_OF(_iter, refdb_fs_iter, parent);
+ 
+ 	git_vector_dispose(&iter->loose);
++	git_vector_dispose(&iter->unopened);
+ 	git_pool_clear(&iter->pool);
+ 	git_sortedcache_free(iter->cache);
+ 	git__free(iter);
+@@ -974,6 +981,8 @@ static int iter_load_paths(
+ 	git_iterator *fsit = NULL;
+ 	git_iterator_options fsit_opts = GIT_ITERATOR_OPTIONS_INIT;
+ 	const git_index_entry *entry;
++	const char *folder;
++	size_t i;
+ 	int error = 0;
+ 
+ 	git_str_clear(&ctx->path);
+@@ -997,7 +1006,7 @@ static int iter_load_paths(
+ 	git_str_clear(&ctx->ref_name);
+ 	git_str_put(&ctx->ref_name, ctx->ref_prefix, ctx->ref_prefix_len);
+ 
+-	while (git_iterator_advance(&entry, fsit) == 0) {
++	while ((error = git_iterator_advance(&entry, fsit)) == 0) {
+ 		char *ref_dup;
+ 
+ 		git_str_truncate(&ctx->ref_name, ctx->ref_prefix_len);
+@@ -1025,6 +1034,26 @@ static int iter_load_paths(
+ 			goto done;
+ 	}
+ 
++	/* Simple Git Desktop: README.md, patch 79 */
++	if (error != GIT_ITEROVER)
++		ctx->iter->incomplete = true;
++	error = 0;
++
++	git_vector_foreach(&fsit->unopened, i, folder) {
++		char *name;
++
++		git_str_truncate(&ctx->ref_name, ctx->ref_prefix_len);
++		git_str_puts(&ctx->ref_name, folder);
++		if (git__suffixcmp(ctx->ref_name.ptr, "/") != 0)
++			git_str_putc(&ctx->ref_name, '/');
++
++		name = git_pool_strdup(&ctx->iter->pool, ctx->ref_name.ptr);
++		GIT_ERROR_CHECK_ALLOC(name);
++
++		if ((error = git_vector_insert(&ctx->iter->unopened, name)) < 0)
++			goto done;
++	}
++
+ done:
+ 	git_iterator_free(fsit);
+ 	return error;
+@@ -1064,6 +1093,20 @@ done:
+ 	return error;
+ }
+ 
++/* Simple Git Desktop: README.md, patch 79 */
++static int unreadable_reference(
++	git_reference **out, refdb_fs_backend *backend, const char *name)
++{
++	git_oid none;
++
++	git_oid_clear(&none, backend->oid_type);
++	*out = git_reference__alloc(name, &none, NULL);
++	GIT_ERROR_CHECK_ALLOC(*out);
++
++	(*out)->by_name = true;
++	return 0;
++}
++
+ static int refdb_fs_backend__iterator_next(
+ 	git_reference **out, git_reference_iterator *_iter)
+ {
+@@ -1072,6 +1115,16 @@ static int refdb_fs_backend__iterator_next(
+ 	refdb_fs_backend *backend = GIT_CONTAINER_OF(iter->parent.db->backend, refdb_fs_backend, parent);
+ 	struct packref *ref;
+ 
++	if (_iter->tell_unreadable) {
++		if (iter->incomplete) {
++			git_error_set(GIT_ERROR_REFERENCE, "the references could not all be listed");
++			return -1;
++		}
++		if (iter->unopened_pos < iter->unopened.length)
++			return unreadable_reference(out, backend,
++				git_vector_get(&iter->unopened, iter->unopened_pos++));
++	}
++
+ 	while (iter->loose_pos < iter->loose.length) {
+ 		const char *path = git_vector_get(&iter->loose, iter->loose_pos++);
+ 
+@@ -1087,6 +1140,9 @@ static int refdb_fs_backend__iterator_next(
+ 			ref->flags |= PACKREF_BY_NAME;
+ 
+ 		git_error_clear();
++
++		if (!ref && _iter->tell_unreadable)
++			return unreadable_reference(out, backend, path);
+ 	}
+ 
+ 	error = GIT_ITEROVER;
+diff --git a/libgit2/src/libgit2/transports/local.c b/libgit2/src/libgit2/transports/local.c
+index a2c26e9a..432364b8 100644
+--- a/libgit2/src/libgit2/transports/local.c
++++ b/libgit2/src/libgit2/transports/local.c
+@@ -32,6 +32,7 @@
+ #include "git2/pack.h"
+ #include "git2/commit.h"
+ #include "git2/revparse.h"
++#include "git2/sys/refdb_backend.h"
+ #include "git2/sys/remote.h"
+ 
+ typedef struct {
+@@ -68,6 +69,34 @@ static void free_heads(git_vector *heads)
+ 	git_vector_dispose(heads);
+ }
+ 
++static int insert_head(transport_local *t, const char *name, const git_oid *id, const char *symref_target)
++{
++	git_remote_head *head = git__calloc(1, sizeof(git_remote_head));
++	int error = -1;
++
++	GIT_ERROR_CHECK_ALLOC(head);
++	git_oid_cpy(&head->oid, id);
++
++	if ((head->name = git__strdup(name)) == NULL ||
++	    (symref_target && (head->symref_target = git__strdup(symref_target)) == NULL) ||
++	    (error = git_vector_insert(&t->refs, head)) < 0)
++		free_head(head);
++
++	return error;
++}
++
++/*
++ * Simple Git Desktop: README.md, patch 79. What can't be read is in the list,
++ * with an id of zeros: it is not the same as what is not there.
++ */
++static int insert_unreadable(transport_local *t, const char *name)
++{
++	git_oid none;
++
++	git_oid_clear(&none, t->oid_type);
++	return insert_head(t, name, &none, NULL);
++}
++
+ /* Simple Git Desktop: README.md, patch 72 */
+ static int add_head(transport_local *t, const char *name, const git_oid *id, const char *symref_target);
+ 
+@@ -102,60 +131,27 @@ static int add_ref(transport_local *t, const char *name)
+ static int add_head(transport_local *t, const char *name, const git_oid *id, const char *symref_target)
+ {
+ 	const char peeled[] = "^{}";
+-	git_remote_head *head;
+ 	git_object *obj = NULL, *target = NULL;
+ 	git_str buf = GIT_STR_INIT;
+ 	int error;
+ 
+-	head = git__calloc(1, sizeof(git_remote_head));
+-	GIT_ERROR_CHECK_ALLOC(head);
+-
+-	head->name = git__strdup(name);
+-	GIT_ERROR_CHECK_ALLOC(head->name);
+-
+-	git_oid_cpy(&head->oid, id);
+-
+-	if (symref_target) {
+-		head->symref_target = git__strdup(symref_target);
+-		GIT_ERROR_CHECK_ALLOC(head->symref_target);
+-	}
+-
+-	if ((error = git_vector_insert(&t->refs, head)) < 0) {
+-		free_head(head);
++	/* (all is read before the first line of it is in the list) */
++	if ((error = git_object_lookup(&obj, t->repo, id, GIT_OBJECT_ANY)) < 0)
+ 		return error;
+-	}
+-
+-	if ((error = git_object_lookup(&obj, t->repo, &head->oid, GIT_OBJECT_ANY)) < 0)
+-		return error;
+-
+-	head = NULL;
+-
+-	/* If it's not an annotated tag, or if we're mocking
+-	 * git-receive-pack, just get out */
+-	if (git_object_type(obj) != GIT_OBJECT_TAG ||
+-		t->direction != GIT_DIRECTION_FETCH) {
+-		git_object_free(obj);
+-		return 0;
+-	}
+-
+-	/* And if it's a tag, peel it, and add it to the list */
+-	head = git__calloc(1, sizeof(git_remote_head));
+-	GIT_ERROR_CHECK_ALLOC(head);
+ 
+-	if (git_str_join(&buf, 0, name, peeled) < 0) {
+-		free_head(head);
+-		return -1;
+-	}
+-	head->name = git_str_detach(&buf);
++	/* An annotated tag has a second line with what it leads to, unless
++	 * we're mocking git-receive-pack */
++	if (git_object_type(obj) == GIT_OBJECT_TAG &&
++	    t->direction == GIT_DIRECTION_FETCH &&
++	    ((error = git_tag_peel(&target, (git_tag *)obj)) < 0 ||
++	     (error = git_str_join(&buf, 0, name, peeled)) < 0))
++		goto done;
+ 
+-	if (!(error = git_tag_peel(&target, (git_tag *)obj))) {
+-		git_oid_cpy(&head->oid, git_object_id(target));
+-
+-		if ((error = git_vector_insert(&t->refs, head)) < 0) {
+-			free_head(head);
+-		}
+-	}
++	if ((error = insert_head(t, name, id, symref_target)) == 0 && target)
++		error = insert_head(t, buf.ptr, git_object_id(target), NULL);
+ 
++done:
++	git_str_dispose(&buf);
+ 	git_object_free(obj);
+ 	git_object_free(target);
+ 
+@@ -172,7 +168,7 @@ static int reference_name_cmp(const void *a, const void *b)
+  * All else is looked up, for its answer or its error: what leads to another
+  * name, a name that is not valid, and what the iterator marks.
+  */
+-static int add_listed(transport_local *t, const git_reference *ref)
++static int add_value(transport_local *t, const git_reference *ref)
+ {
+ 	const char *name = git_reference_name(ref);
+ 	int valid = 0;
+@@ -194,6 +190,62 @@ static int add_listed(transport_local *t, const git_reference *ref)
+ 	return add_ref(t, name);
+ }
+ 
++/* Simple Git Desktop: README.md, patch 79 */
++static int add_listed(transport_local *t, const git_reference *ref)
++{
++	const char *name = git_reference_name(ref);
++	bool folder = git__suffixcmp(name, "/") == 0;
++	git_reference *again = NULL;
++	int error, tries;
++
++	if (folder)
++		return t->direction == GIT_DIRECTION_FETCH ?
++			insert_unreadable(t, name) : 0;
++
++	error = add_value(t, ref);
++
++	/* Deleted since the files were listed? A packed one that the look-up
++	 * misses is there, and one can be written again meanwhile: that one is
++	 * read, and only what stays unreadable is told as such. */
++	for (tries = 0; error == GIT_ENOTFOUND && tries < 10 && ref->by_name &&
++	     git_reference_type(ref) == GIT_REFERENCE_DIRECT &&
++	     git_oid_is_zero(git_reference_target(ref)); tries++) {
++		if (git_reference_lookup(&again, t->repo, name) == GIT_ENOTFOUND) {
++			git_error_clear();
++			return 0;
++		}
++		git_reference_free(again);
++		error = add_value(t, ref);
++	}
++
++	if (error == 0)
++		return 0;
++
++	/* (nothing is pushed beside what can't be read) */
++	if (t->direction != GIT_DIRECTION_FETCH)
++		return error;
++
++	git_error_clear();
++	return insert_unreadable(t, name);
++}
++
++/* A HEAD that can't be read is no repository; what it leads to can be broken. */
++static int add_remote_head(transport_local *t)
++{
++	git_reference *head;
++	int error;
++
++	if ((error = add_ref(t, GIT_HEAD_REF)) == 0)
++		return 0;
++
++	if ((error = git_reference_lookup(&head, t->repo, GIT_HEAD_REF)) < 0)
++		return error;
++
++	git_reference_free(head);
++	git_error_clear();
++	return insert_unreadable(t, GIT_HEAD_REF);
++}
++
+ static int store_refs(transport_local *t)
+ {
+ 	git_vector listed = GIT_VECTOR_INIT;
+@@ -208,6 +260,8 @@ static int store_refs(transport_local *t)
+ 	    (error = git_reference_iterator_new(&iter, t->repo)) < 0)
+ 		goto done;
+ 
++	iter->tell_unreadable = 1;
++
+ 	while ((error = git_reference_next(&ref, iter)) == 0) {
+ 		if ((error = git_vector_insert(&listed, ref)) < 0) {
+ 			git_reference_free(ref);
+@@ -224,7 +278,7 @@ static int store_refs(transport_local *t)
+ 
+ 	/* Add HEAD iff direction is fetch */
+ 	if (t->direction == GIT_DIRECTION_FETCH &&
+-	    (error = add_ref(t, GIT_HEAD_REF)) < 0)
++	    (error = add_remote_head(t)) < 0)
+ 		goto done;
+ 
+ 	git_vector_foreach(&listed, i, ref) {
+diff --git a/libgit2/src/libgit2/transports/smart_protocol.c b/libgit2/src/libgit2/transports/smart_protocol.c
+index a9e61191..a026ebee 100644
+--- a/libgit2/src/libgit2/transports/smart_protocol.c
++++ b/libgit2/src/libgit2/transports/smart_protocol.c
+@@ -26,6 +26,21 @@
+ 
+ bool git_smart__ofs_delta_enabled = true;
+ 
++static bool belongs_to_the_list(const git_pkt *pkt, bool first)
++{
++	switch (pkt->type) {
++	case GIT_PKT_REF:
++		return ((const git_pkt_ref *)pkt)->head.name[0] != '\0';
++	case GIT_PKT_FLUSH:
++	case GIT_PKT_SHALLOW:
++		return true;
++	case GIT_PKT_COMMENT:
++		return first;
++	default:
++		return false;
++	}
++}
++
+ int git_smart__store_refs(transport_smart *t, int flushes)
+ {
+ 	git_vector *refs = &t->refs;
+@@ -75,6 +90,18 @@ int git_smart__store_refs(transport_smart *t, int flushes)
+ 			return -1;
+ 		}
+ 
++		/*
++		 * Simple Git Desktop: README.md, patch 79. A line that is no
++		 * reference was passed over, and whatever it was meant to say
++		 * was then not in the list. A server announces its service
++		 * before the first reference; nothing else belongs here.
++		 */
++		if (!belongs_to_the_list(pkt, flush == 0 && refs->length == 0)) {
++			git_error_set(GIT_ERROR_NET, "protocol error: an unexpected line in the list of references");
++			git_pkt_free(pkt);
++			return -1;
++		}
++
+ 		if (pkt->type != GIT_PKT_FLUSH && git_vector_insert(refs, pkt) < 0)
+ 			return -1;
+ 
+```
+
+### 81. transports/local.c (a fetch from a folder beside a tag that is on no commit)
+
+A fetch from a folder tells the walk over the other repository which commits the receiver has. A reference that leads to no
+commit is to be passed over there, but the check compared the error with `GIT_ERROR_INVALID`, which is a class of errors and not
+a code. So when the receiver had a tag on a file or a folder that the other repository has too, each fetch with something new
+ended with "object is not a committish". The codes that the walk returns are compared now.
+
+Test: `cargo test -p sgd_core --test native_folder_list a_fetch_from_a_folder_goes_on_beside_a_tag_that_is_on_no_commit`.
+
+```diff
+diff --git a/libgit2/src/libgit2/transports/local.c b/libgit2/src/libgit2/transports/local.c
+index 432364b8..d12dec70 100644
+--- a/libgit2/src/libgit2/transports/local.c
++++ b/libgit2/src/libgit2/transports/local.c
+@@ -683,7 +683,9 @@ static int foreach_reference_cb(git_reference *reference, void *payload)
+ 	error = git_revwalk_hide(walk, git_reference_target(reference));
+ 	/* The reference is in the local repository, so the target may not
+ 	 * exist on the remote.  It also may not be a commit. */
+-	if (error == GIT_ENOTFOUND || error == GIT_ERROR_INVALID) {
++	/* (Simple Git Desktop: README.md, patch 81) */
++	if (error == GIT_ENOTFOUND || error == GIT_EINVALIDSPEC ||
++	    error == GIT_EPEEL) {
+ 		git_error_clear();
+ 		error = 0;
+ 	}
+```
+
+### 82. transports/local.c (a symbolic reference of a folder that leads nowhere)
+
+One symbolic branch without its target (`refs/heads/old` that leads to a deleted branch) stopped each fetch, clone and push with a
+folder; only for HEAD that was allowed. Git leaves such a reference out of its list. Now the list does the same:
+
+- What leads to no reference, in a circle, to a name that no reference can have, or through more than five names (its own
+  included) is left out. What can't be read on the way is still told as such (patch 79).
+- The name that a symbolic reference is listed with is the last one, not the first step. So a clone gets the right branch when
+  HEAD leads to it over another name.
+
+Test: `cargo test -p sgd_core --test native_folder_list`, compared with `git ls-remote --symref`, and with Git's fetch and clone.
+
+```diff
+diff --git a/libgit2/src/libgit2/transports/local.c b/libgit2/src/libgit2/transports/local.c
+index d12dec70..396eeb61 100644
+--- a/libgit2/src/libgit2/transports/local.c
++++ b/libgit2/src/libgit2/transports/local.c
+@@ -100,31 +100,66 @@ static int insert_unreadable(transport_local *t, const char *name)
+ /* Simple Git Desktop: README.md, patch 72 */
+ static int add_head(transport_local *t, const char *name, const git_oid *id, const char *symref_target);
+ 
++/* A reference is followed through this many names at most, its own included. */
++#define MAX_NAMES 5
++
++/*
++ * Simple Git Desktop: README.md, patch 82. Where `name` leads: GIT_ENOTFOUND
++ * when that is nowhere (no such reference, a name that can't be one, a circle,
++ * too many names). What can't be read on the way is another error.
++ */
++static int follow(git_reference **out, git_repository *repo, const char *name)
++{
++	git_reference *ref, *next;
++	int error, names;
++
++	if ((error = git_reference_lookup(&ref, repo, name)) < 0)
++		return error;
++
++	for (names = 1; git_reference_type(ref) == GIT_REFERENCE_SYMBOLIC; names++) {
++		if (names == MAX_NAMES) {
++			git_reference_free(ref);
++			return GIT_ENOTFOUND;
++		}
++
++		error = git_reference_lookup(&next, repo, git_reference_symbolic_target(ref));
++		git_reference_free(ref);
++
++		if (error < 0)
++			return error == GIT_EINVALIDSPEC ? GIT_ENOTFOUND : error;
++		ref = next;
++	}
++
++	*out = ref;
++	return 0;
++}
++
+ static int add_ref(transport_local *t, const char *name)
+ {
+-	git_reference *ref, *resolved;
++	git_reference *ref, *end;
++	bool symbolic;
+ 	int error;
+ 
+ 	if ((error = git_reference_lookup(&ref, t->repo, name)) < 0)
+ 		return error;
+ 
+-	error = git_reference_resolve(&resolved, ref);
+-	if (error < 0) {
+-		git_reference_free(ref);
+-		if (!strcmp(name, GIT_HEAD_REF) && error == GIT_ENOTFOUND) {
+-			/* This is actually okay.  Empty repos often have a HEAD that
+-			 * points to a nonexistent "refs/heads/master". */
++	symbolic = git_reference_type(ref) == GIT_REFERENCE_SYMBOLIC;
++	git_reference_free(ref);
++
++	if ((error = follow(&end, t->repo, name)) < 0) {
++		/* What leads nowhere is not in the list, HEAD of an empty
++		 * repository for one. */
++		if (symbolic && error == GIT_ENOTFOUND) {
+ 			git_error_clear();
+ 			return 0;
+ 		}
+ 		return error;
+ 	}
+ 
+-	error = add_head(t, name, git_reference_target(resolved),
+-		git_reference_symbolic_target(ref));
++	error = add_head(t, name, git_reference_target(end),
++		symbolic ? git_reference_name(end) : NULL);
+ 
+-	git_reference_free(resolved);
+-	git_reference_free(ref);
++	git_reference_free(end);
+ 	return error;
+ }
+ 
 ```
 
 ## Upgrading libgit2-sys

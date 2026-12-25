@@ -61,6 +61,11 @@ impl Git {
         let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
         Self::refuse_active_pathspecs(&config)?;
         crate::native_write::interrupted_merge::before_write(&repo, OP)?;
+        crate::native_write::stopped_switch::before_write(self, &repo, cancel)?;
+        // (typed by a person, or pasted with its accents in pieces)
+        let composes = crate::same_names::composes(&config);
+        let relative = crate::same_names::named(&worktree, relative.to_string(), composes, |_| false);
+        let relative = relative.as_str();
         // 1. the address
         let realrepo = if starts_with_dot_dot_slash(url) || starts_with_dot_slash(url) {
             Self::resolve_relative(checkout, &repo, &config, url, None, &mut Vec::new())?

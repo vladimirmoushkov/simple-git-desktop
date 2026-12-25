@@ -1165,3 +1165,16 @@ fn a_port_is_named_once_whether_the_host_has_it_or_not() {
         assert_eq!(cx_new_credentials(prompt).server(), said, "{url} {host}");
     }
 }
+
+/// The remote's address is what to change only where the sign-in is for the remote itself.
+#[test]
+fn the_http_warning_of_large_files_does_not_speak_of_the_remotes_address() {
+    let mut prompt = credentials_prompt("http://media.example.com", None, CredentialsReason::NothingStored);
+    let warning = |prompt: &CredentialsPrompt| cx_new_credentials(prompt.clone()).unencrypted_warning().unwrap();
+    assert!(warning(&prompt).contains("change the remote's address"));
+    for which in [LargeFilesServer::Expected, LargeFilesServer::OverHttpsForSsh, LargeFilesServer::NamedByRepository] {
+        prompt.large_files = Some(which);
+        let said = warning(&prompt);
+        assert!(said.ends_with("Sign in only if you trust the network."), "{said}");
+    }
+}

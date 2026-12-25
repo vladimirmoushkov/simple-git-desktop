@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use gpui::{AppContext as _, Context, Entity, SharedString, Subscription, Task, WeakEntity};
-use sgd_core::{Cancel, Change, Git, Identity, RepositoryLocation, UndoCommitResult, WriteKind};
+use sgd_core::{Cancel, Change, Git, Identity, RepositoryLocation, UndoCommitResult, UndoLeavesOut, WriteKind};
 
 use super::line_staging::WriteSelection;
 use super::{
@@ -34,7 +34,7 @@ use super::{
     LineAction, LineStaging, LineStagingEvent, UndoCommitDialog, WorkspaceController, WorkspaceSession, WorkspaceView,
 };
 use crate::commands::{CommandHandler, CommandRegistry, changes_commands};
-use crate::dialogs::DialogService;
+use crate::dialogs::{Completion, DialogService};
 use crate::operations::{OperationHandle, OperationOptions, OperationTracker};
 use crate::settings::PathKeys;
 use crate::shell::{ComposerEvent, ComposerViewModel};
@@ -44,6 +44,13 @@ enum LineScope {
     Single,
     Selected,
     Hunk,
+}
+
+/// What one attempt to undo the latest commit came to.
+enum Undo {
+    Done(UndoCommitResult),
+    /// Nothing changed: in this sparse checkout the next commit would lack these files, which the person has to agree to.
+    Ask(UndoLeavesOut),
 }
 
 /// C#: `ChangesActions`.
@@ -456,31 +463,32 @@ impl ChangesActions {
         commit_id: String,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
-        let result: Arc<Mutex<Option<UndoCommitResult>>> = Arc::default();
-        let (work_result, select_result) = (result.clone(), result.clone());
-        let select: AfterWrite = Box::new(move |unstaged, staged| {
-            let landed = if select_result.lock().unwrap().as_ref().is_some_and(|result| result.staged) {
-                staged
-            } else {
-                unstaged
-            };
-            ChangeSelection::single(landed.first().or(unstaged.first()).or(staged.first()))
-        });
         let key = session.location.git_directory.to_string_lossy().into_owned();
-        let write = self.write(
-            session,
-            "Undoing the latest commit…".to_string(),
-            move |git, location| {
-                let undone = git.undo_commit_with_placement(&location, &branch, &commit_id)?;
-                *work_result.lock().unwrap() = Some(undone);
-                Ok(())
-            },
-            Some(select),
-            cx,
-        );
+        let first = self.try_undo(session, branch.clone(), commit_id.clone(), None, cx);
+        let session = session.clone();
         cx.spawn(async move |this, cx| {
-            let ok = write.await.is_some();
-            let Some(undone) = result.lock().unwrap().take().filter(|_| ok) else { return false };
+            let mut attempt = first;
+            let undone = loop {
+                let asked = match attempt.await {
+                    Some(Undo::Done(undone)) => break undone,
+                    Some(Undo::Ask(asked)) => asked,
+                    None => return false,
+                };
+                let Ok(confirmed) = this.update(cx, |this, cx| this.ask_to_leave_out(&asked, cx)) else { return false };
+                if !confirmed.await {
+                    return false;
+                }
+                let again = this.update(cx, |this, cx| {
+                    let same_checkout = this
+                        .workspace
+                        .read(cx)
+                        .session()
+                        .is_some_and(|current| current.location.git_directory.to_string_lossy() == key.as_str());
+                    same_checkout.then(|| this.try_undo(&session, branch.clone(), commit_id.clone(), Some(asked), cx))
+                });
+                let Ok(Some(again)) = again else { return false };
+                attempt = again;
+            };
             this.update(cx, |this, cx| {
                 this.composer.update(cx, |composer, cx| {
                     composer.set_recent_commit(None);
@@ -498,6 +506,65 @@ impl ChangesActions {
                 true
             })
             .unwrap_or(false)
+        })
+    }
+
+    /// Every file of the question is listed, however many; the list scrolls with the dialog.
+    fn ask_to_leave_out(&mut self, asked: &UndoLeavesOut, cx: &mut Context<Self>) -> Completion {
+        // The engine's text ends with the files, one per line: they go into the dialog's list.
+        let text = asked.to_string();
+        let message = text.split("\n\t").next().unwrap_or_default().to_string();
+        let files = SharedString::from(asked.files.join("\n"));
+        self.dialogs.update(cx, |dialogs, cx| {
+            dialogs.confirm("Undo the latest commit?", message, Some(files), "Undo anyway", true, cx)
+        })
+    }
+
+    fn try_undo(
+        &mut self,
+        session: &Rc<WorkspaceSession>,
+        branch: String,
+        commit_id: String,
+        agreed: Option<UndoLeavesOut>,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Undo>> {
+        let result: Arc<Mutex<Option<Undo>>> = Arc::default();
+        let work_result = result.clone();
+        // Where the undone changes are (staged or not), for the selection, which is picked after `result` is taken.
+        let landed_staged: Arc<Mutex<Option<bool>>> = Arc::default();
+        let select_staged = landed_staged.clone();
+        let selection = self.changes.read(cx).selection().clone();
+        let select: AfterWrite = Box::new(move |unstaged, staged| match *select_staged.lock().unwrap() {
+            Some(is_staged) => {
+                let landed = if is_staged { staged } else { unstaged };
+                ChangeSelection::single(landed.first().or(unstaged.first()).or(staged.first()))
+            }
+            // (nothing changed: the selection stays)
+            _ => ChangeSelection::restore(&selection, unstaged, staged),
+        });
+        let write = self.write(
+            session,
+            "Undoing the latest commit…".to_string(),
+            move |git, location| {
+                let undone = match git.undo_commit_agreed(&location, &branch, &commit_id, agreed.as_ref()) {
+                    Ok(done) => {
+                        *landed_staged.lock().unwrap() = Some(done.staged);
+                        Undo::Done(done)
+                    }
+                    Err(error) => match sgd_core::undo_leaves_out(&error) {
+                        Some(asked) => Undo::Ask(asked.clone()),
+                        None => return Err(error),
+                    },
+                };
+                *work_result.lock().unwrap() = Some(undone);
+                Ok(())
+            },
+            Some(select),
+            cx,
+        );
+        cx.spawn(async move |_, _| {
+            write.await?;
+            result.lock().unwrap().take()
         })
     }
 

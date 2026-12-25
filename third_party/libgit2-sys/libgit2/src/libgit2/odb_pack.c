@@ -800,6 +800,11 @@ static size_t resolve_keep_most(git_odb *odb)
 	return bytes < 0 ? 0 : (size_t)min((uint64_t)bytes, (uint64_t)SIZE_MAX);
 }
 
+void git_indexer__use_settings(git_indexer *idx, git_odb *odb)
+{
+	git_indexer__set_threads(idx, resolve_threads(odb), resolve_keep_most(odb));
+}
+
 static int pack_backend__writepack(struct git_odb_writepack **out,
 	git_odb_backend *_backend,
         git_odb *odb,
@@ -836,7 +841,7 @@ static int pack_backend__writepack(struct git_odb_writepack **out,
 
 	git_indexer__set_promisor(writepack->indexer, odb->promisor);
 	git_indexer__set_outside(writepack->indexer, odb->outside);
-	git_indexer__set_threads(writepack->indexer, resolve_threads(odb), resolve_keep_most(odb));
+	git_indexer__use_settings(writepack->indexer, odb);
 
 	writepack->parent.backend = _backend;
 	writepack->parent.append = pack_backend__writepack_append;

@@ -1,13 +1,13 @@
 //! What the engine's transport for a folder lists of the other repository. It takes the values as they come when the
 //! references are walked; before, it looked every name up again. `by_name` is that older way: for each repository here the
-//! list has to be the same one, or the same error.
+//! list has to be the same one, or the same error. What can't be read is in it with an id of zeros (`native_damaged_source`).
 
 mod common;
 #[path = "common/formats.rs"]
 mod formats;
 
 use common::{Sandbox, native, run};
-use formats::{Kind, snapshot};
+use formats::Kind;
 use sgd_core::Cancel;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,34 +15,72 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// (name, id, the name a symbolic one leads to)
 type Entry = (String, String, Option<String>);
 
+/// It leads to no reference: that is not a damage.
+const NOWHERE: &str = "ref: refs/heads/nowhere\n";
+
 const KINDS: [Kind; 3] = [Kind::FilesSha1, Kind::ReftableSha1, Kind::FilesSha256];
 
-/// Every name is listed, sorted and looked up, HEAD first; an annotated tag has a second line with what it leads to.
+/// Every name is listed, sorted and looked up, HEAD first; an annotated tag has a second line with what it leads to. One that
+/// can't be read has zeros for a fetch, and stops a push. A symbolic one is followed through five names at most, its own included,
+/// and has the last one's name; it is left out when it leads nowhere (`a_symbolic_branch_that_leads_nowhere_is_left_out`).
 fn by_name(folder: &Path, fetch: bool) -> Result<Vec<Entry>, git2::Error> {
     let repo = git2::Repository::open(folder)?;
-    let mut names = Vec::new();
+    // (`names` leaves out the files it can't read)
+    let mut names = std::collections::BTreeSet::new();
     for name in repo.references()?.names() {
-        names.push(name?.to_string());
+        names.insert(name?.to_string());
     }
-    names.sort();
-    if fetch {
-        names.insert(0, "HEAD".to_string());
+    let mut folders = vec![(repo.commondir().join("refs"), "refs".to_string())];
+    while let Some((at, name)) = folders.pop() {
+        for entry in std::fs::read_dir(at).unwrap().flatten() {
+            let name = format!("{name}/{}", entry.file_name().to_str().unwrap());
+            if entry.path().is_dir() {
+                folders.push((entry.path(), name));
+            } else if name.matches('/').count() > 1 {
+                names.insert(name);
+            }
+        }
     }
-    let mut entries = Vec::new();
-    for name in names {
-        let reference = repo.find_reference(&name)?;
-        let id = match reference.resolve() {
-            Ok(resolved) => resolved.target().unwrap(),
-            Err(error) if name == "HEAD" && error.code() == git2::ErrorCode::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        entries.push((name.clone(), id.to_string(), reference.symbolic_target().ok().flatten().map(str::to_string)));
+    let read = |name: &str| -> Result<Vec<Entry>, git2::Error> {
+        let mut reference = repo.find_reference(name)?;
+        let mut names = 1;
+        while let Some(next) = reference.symbolic_target()?.map(str::to_string) {
+            names += 1;
+            reference = match repo.find_reference(&next) {
+                Ok(next) if names <= 5 => next,
+                Ok(_) => return Ok(Vec::new()),
+                Err(error) if matches!(error.code(), git2::ErrorCode::NotFound | git2::ErrorCode::InvalidSpec) => {
+                    return Ok(Vec::new());
+                }
+                Err(error) => return Err(error),
+            };
+        }
+        let id = reference.target().unwrap();
         let object = repo.find_object(id, None)?;
+        let symbolic = (names > 1).then(|| reference.name().unwrap().to_string());
+        let mut entries = vec![(name.to_string(), id.to_string(), symbolic)];
         if fetch && object.kind() == Some(git2::ObjectType::Tag) {
             entries.push((format!("{name}^{{}}"), object.peel(git2::ObjectType::Any)?.id().to_string(), None));
         }
+        Ok(entries)
+    };
+    let mut entries = Vec::new();
+    if fetch {
+        repo.find_reference("HEAD")?;
+        entries = read("HEAD").unwrap_or_else(|_| vec![unread("HEAD")]);
+    }
+    for name in names {
+        match read(&name) {
+            Ok(found) => entries.extend(found),
+            Err(_) if fetch => entries.push(unread(&name)),
+            Err(error) => return Err(error),
+        }
     }
     Ok(entries)
+}
+
+fn unread(name: &str) -> Entry {
+    (name.to_string(), "0".repeat(40), None)
 }
 
 fn listed(folder: &Path, fetch: bool) -> Result<Vec<Entry>, git2::Error> {
@@ -174,67 +212,41 @@ fn what_a_tag_leads_to_is_read_from_the_tag() {
     }
 }
 
-/// What is broken in the other repository is the same error as before or is left out as before, and a fetch that stops for it
-/// changes nothing here. The dangerous one is a loose file that can't be read in front of an older packed value: that value
-/// must not pass for the branch's.
+/// What is broken in the other repository is in the list, but with no value. The dangerous one is a loose file that can't be read
+/// in front of an older packed value: that value must not pass for the branch's.
 #[test]
 fn a_broken_reference_is_never_listed_with_an_older_value() {
     let sandbox = Sandbox::new("folder-list-broken");
     let whole = server(&sandbox, Kind::FilesSha1);
-    let clone = sandbox.path(&["clone"]);
-    run(&whole, &["clone", "--quiet", "--no-local", whole.to_str().unwrap(), clone.to_str().unwrap()]);
-    run(&whole, &["commit", "--quiet", "--allow-empty", "-m", "four"]);
     let absent = "1234567890123456789012345678901234567890\n";
+    let zeros = "0000000000000000000000000000000000000000\n";
     let cut = &id(&whole, "main")[..20];
-    let (alone, hiding) = ("refs/heads/alone", "refs/heads/packed");
-    // (the file, its content, whether the fetch stops)
-    for (name, content, stops) in [
-        (alone, "", false),
-        (alone, cut, false),
-        (alone, "no id\n", false),
-        (hiding, "", true),
-        (hiding, cut, true),
-        (hiding, "no id\n", true),
-        (alone, absent, true),
-        (hiding, absent, true),
-        ("refs/tags/annotated", "no id\n", true),
-        ("refs/tags/annotated", absent, true),
-        (alone, "ref: refs/heads/nowhere\n", true),
-        (hiding, "ref: refs/heads/nowhere\n", true),
-        (alone, "ref: refs/heads/alone\n", true),
-        ("HEAD", absent, true),
-        ("HEAD", "no id\n", true),
-        // lines of `packed-refs`
-        ("packed absent", "refs/zz/more", true),
-        ("packed name", "refs/heads/z..z", true),
-    ] {
+    let (alone, hiding, tag) = ("refs/heads/alone", "refs/heads/packed", "refs/tags/annotated");
+    let contents = ["", cut, "no id\n", absent, zeros, NOWHERE];
+    let mut cases: Vec<(&str, &str)> =
+        [alone, hiding, tag].iter().flat_map(|name| contents.iter().map(|content| (*name, *content))).collect();
+    cases.extend([("HEAD", absent), ("HEAD", "no id\n")]);
+    // lines of `packed-refs`
+    cases.extend([("packed", "refs/zz/more"), ("packed", "refs/heads/z..z")]);
+    for (name, content) in cases {
         let case = format!("{name}: {content:?}");
-        let file = match name {
-            "packed absent" | "packed name" => whole.join(".git").join("packed-refs"),
-            _ => whole.join(".git").join(name),
-        };
+        let file = if name == "packed" { "packed-refs" } else { name };
+        let file = whole.join(".git").join(file);
         let before = std::fs::read(&file).ok();
-        let new = match name {
-            "packed absent" => {
-                [before.as_deref().unwrap(), format!("{} {content}\n", absent.trim()).as_bytes()].concat()
-            }
-            "packed name" => {
-                [before.as_deref().unwrap(), format!("{} {content}\n", id(&whole, "main")).as_bytes()].concat()
-            }
-            _ => content.as_bytes().to_vec(),
+        let (name, new) = if name == "packed" {
+            let value = if content == "refs/zz/more" { absent.trim().to_string() } else { id(&whole, "main") };
+            (content, [before.as_deref().unwrap(), format!("{value} {content}\n").as_bytes()].concat())
+        } else {
+            (name, content.as_bytes().to_vec())
         };
         std::fs::write(&file, new).unwrap();
-        let answer = same(&whole, &case);
-        assert_eq!(answer.is_err(), stops, "{case}: {answer:?}");
-        if stops {
-            let files = snapshot(&clone);
-            let engine = native([]);
-            let at = engine.open(&clone).unwrap();
-            let error = engine.fetch(&at, &Cancel::new(), None).expect_err(&case);
-            println!("{case}: {error:#}");
-            assert_eq!(snapshot(&clone), files, "{case}: something changed");
-        } else {
-            assert!(!answer.unwrap().iter().any(|entry| entry.0 == name), "{case}");
+        match same(&whole, &case) {
+            Err(error) => assert_eq!((name, content), ("HEAD", "no id\n"), "{case}: {error}"),
+            Ok(entries) => {
+                let found: Vec<&Entry> = entries.iter().filter(|entry| entry.0.starts_with(name)).collect();
+                let broken = unread(name);
+                assert_eq!(found, if content == NOWHERE { vec![] } else { vec![&broken] }, "{case}");
+            }
         }
         match before {
             Some(bytes) => std::fs::write(&file, bytes).unwrap(),
@@ -267,51 +279,191 @@ fn a_broken_reference_is_never_listed_with_an_older_value() {
     run(&whole, &["reset", "--quiet", "--hard", "main~1"]);
     let object = whole.join(".git").join("objects").join(&gone[..2]).join(&gone[2..]);
     std::fs::rename(&object, sandbox.path(&["aside"])).unwrap();
-    assert!(same(&whole, "a tag that leads to nothing").is_err());
+    let entries = same(&whole, "a tag that leads to nothing").unwrap();
+    assert!(entries.contains(&unread("refs/tags/leads-nowhere")), "{entries:?}");
+}
+
+/// A tag can be on a file or a folder. When the repository that fetches has such tags already, the next fetch from a folder goes on
+/// as with Git; it ended with "object is not a committish".
+#[test]
+fn a_fetch_from_a_folder_goes_on_beside_a_tag_that_is_on_no_commit() {
+    for kind in KINDS {
+        let sandbox = Sandbox::new("folder-list-tag-on-a-file");
+        let repo = server(&sandbox, kind);
+        run(&repo, &["tag", "file", "main:f"]);
+        run(&repo, &["tag", "folder", "main^{tree}"]);
+        run(&repo, &["tag", "-a", "-m", "x", "note-on-a-file", "main:f"]);
+        run(&repo, &["tag", "-a", "-m", "x", "note-on-a-folder", "main^{tree}"]);
+        let [ours, theirs] = ["ours", "theirs"].map(|side| {
+            let clone = sandbox.path(&[side]);
+            run(&repo, &["clone", "--quiet", "--no-local", repo.to_str().unwrap(), clone.to_str().unwrap()]);
+            clone
+        });
+        run(&repo, &["commit", "--quiet", "--allow-empty", "-m", "four"]);
+        let refs = |at: &Path| run(at, &["for-each-ref", "--format=%(refname) %(objectname)"]);
+        let before = refs(&ours);
+        run(&theirs, &["fetch", "--quiet"]);
+        let engine = native([]);
+        engine.fetch(&engine.open(&ours).unwrap(), &Cancel::new(), None).unwrap();
+        assert_ne!(refs(&ours), before);
+        assert_eq!(refs(&ours), refs(&theirs));
+        run(&ours, &["fsck", "--strict"]);
+    }
+}
+
+/// Symbolic references that lead nowhere: to no reference, in a circle, to a name that can't be one, or through more names
+/// than Git follows. Git leaves them out of the list, and a fetch, a clone and a push go on beside them; with `prune` the
+/// branch goes here. What a chain leads to is its end, also for HEAD.
+#[test]
+fn a_symbolic_branch_that_leads_nowhere_is_left_out() {
+    let nowhere = [
+        ("no reference", &[("refs/heads/sym", "refs/heads/none")][..]),
+        ("not a branch", &[("refs/heads/sym", "refs/other/none")]),
+        ("itself", &[("refs/heads/sym", "refs/heads/sym")]),
+        ("a circle", &[("refs/heads/sym", "refs/heads/back"), ("refs/heads/back", "refs/heads/sym")]),
+        ("over another", &[("refs/heads/sym", "refs/heads/back"), ("refs/heads/back", "refs/heads/none")]),
+        ("no name", &[("refs/heads/sym", "refs/heads/a..b")]),
+        ("a circle with HEAD", &[("refs/heads/sym", "HEAD"), ("HEAD", "refs/heads/sym")]),
+        ("HEAD, too", &[("refs/heads/sym", "refs/heads/none"), ("HEAD", "refs/heads/sym")]),
+        (
+            "through five names, as far as Git goes",
+            &[
+                ("refs/heads/sym", "refs/heads/s2"),
+                ("refs/heads/s2", "refs/heads/s3"),
+                ("refs/heads/s3", "refs/heads/s4"),
+                ("refs/heads/s4", "refs/heads/main"),
+            ],
+        ),
+        (
+            "through six names",
+            &[
+                ("refs/heads/sym", "refs/heads/s2"),
+                ("refs/heads/s2", "refs/heads/s3"),
+                ("refs/heads/s3", "refs/heads/s4"),
+                ("refs/heads/s4", "refs/heads/s5"),
+                ("refs/heads/s5", "refs/heads/main"),
+            ],
+        ),
+        (
+            "HEAD through six names",
+            &[
+                ("HEAD", "refs/heads/s2"),
+                ("refs/heads/s2", "refs/heads/s3"),
+                ("refs/heads/s3", "refs/heads/s4"),
+                ("refs/heads/s4", "refs/heads/s5"),
+                ("refs/heads/s5", "refs/heads/main"),
+            ],
+        ),
+        ("HEAD through three names", &[("HEAD", "refs/heads/s2"), ("refs/heads/s2", "refs/heads/packed")]),
+    ];
+    let engine = native([]);
+    let mut differ = Vec::new();
+    for (number, (case, symbolic)) in nowhere.iter().enumerate() {
+        let sandbox = Sandbox::new(&format!("folder-list-nowhere-{number}"));
+        let repo = server(&sandbox, Kind::FilesSha1);
+        run(&repo, &["branch", "sym", "main"]);
+        let [ours, theirs] = ["ours", "theirs"].map(|side| {
+            let clone = sandbox.path(&[side]);
+            run(&repo, &["clone", "--quiet", "--no-local", repo.to_str().unwrap(), clone.to_str().unwrap()]);
+            run(&clone, &["config", "fetch.prune", "true"]);
+            clone
+        });
+        run(&repo, &["commit", "--quiet", "--allow-empty", "-m", "four"]);
+        for (name, target) in *symbolic {
+            std::fs::write(repo.join(".git").join(name), format!("ref: {target}\n")).unwrap();
+        }
+        match same(&repo, case) {
+            Ok(entries) if entries == of_git(&repo) => {}
+            other => differ.push(format!("{case}: the list {other:#?}")),
+        }
+
+        let refs = |at: &Path| run(at, &["for-each-ref", "--format=%(refname) %(objectname) %(symref)"]);
+        run(&theirs, &["fetch", "--quiet"]);
+        let at = engine.open(&ours).unwrap();
+        match engine.fetch(&at, &Cancel::new(), None) {
+            Ok(()) if refs(&ours) == refs(&theirs) => {}
+            other => differ.push(format!("{case}: fetch {other:?}\n{}\nGit's:\n{}", refs(&ours), refs(&theirs))),
+        }
+
+        let [ours, theirs] = ["our-clone", "their-clone"].map(|side| sandbox.path(&[side]));
+        // (with protocol 2, Git's clone also hears where a HEAD without its branch leads; the engine speaks protocol 0)
+        let old = ["-c", "protocol.version=0", "clone", "--quiet", "--no-local"];
+        run(&sandbox.root, &[&old[..], &[repo.to_str().unwrap(), theirs.to_str().unwrap()]].concat());
+        let look = |at: &Path| {
+            (refs(at), std::fs::read_to_string(at.join(".git").join("HEAD")).unwrap(), at.join("f").exists())
+        };
+        match engine.clone_repository(repo.to_str().unwrap(), &ours, &Cancel::new(), None) {
+            Ok(_) if look(&ours) == look(&theirs) => {}
+            Ok(_) => differ.push(format!("{case}: clone {:#?}\nGit's: {:#?}", look(&ours), look(&theirs))),
+            Err(error) => differ.push(format!("{case}: clone {error:#}")),
+        }
+
+        // a push into a bare one
+        let bare = sandbox.path(&["bare.git"]);
+        std::fs::rename(repo.join(".git"), &bare).unwrap();
+        run(&bare, &["config", "core.bare", "true"]);
+        let work = sandbox.path(&["ours"]);
+        run(&work, &["remote", "set-url", "origin", bare.to_str().unwrap()]);
+        run(&work, &["checkout", "--quiet", "-b", "pushed"]);
+        run(&work, &["commit", "--quiet", "--allow-empty", "-m", "ours"]);
+        let at = engine.open(&work).unwrap();
+        match engine.push(&at, "pushed", Some("origin"), None) {
+            Ok(_) if id(&bare, "refs/heads/pushed") == id(&work, "HEAD") => {}
+            other => differ.push(format!("{case}: push {:?}", other.map(|_| ()))),
+        }
+    }
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
 }
 
 /// Another program moves, packs and deletes a branch while the list is made: each list has one of the branch's two values or
-/// not the branch, or there is an error, and all else is whole.
+/// not the branch, or there is an error, and all else is whole. One of the two branches is alone in its folder, which comes and
+/// goes with it. Neither is ever told as one that can't be read.
 #[test]
 fn a_branch_that_moves_meanwhile_is_listed_whole_or_not_at_all() {
     let sandbox = Sandbox::new("folder-list-moving");
     let repo = server(&sandbox, Kind::FilesSha1);
     let (one, two) = (id(&repo, "main"), id(&repo, "main~1"));
     let still = same(&repo, "before").unwrap();
-    let name = "refs/heads/moving";
+    let names = ["refs/heads/moving", "refs/heads/moving-folder/x"];
     let over = AtomicBool::new(false);
-    let mut seen = std::collections::BTreeMap::new();
+    let mut seen = std::collections::BTreeMap::from([("an error", 0)]);
+    let mut errors = std::collections::BTreeSet::new();
     std::thread::scope(|scope| {
         scope.spawn(|| {
             let other = git2::Repository::open(&repo).unwrap();
             while !over.load(Ordering::Relaxed) {
                 // (a reader can hold the file on Windows: that round is left out)
-                for id in [&one, &two] {
-                    let _ = other.reference(name, common::oid(id), true, "");
-                }
-                if let Ok(mut reference) = other.find_reference(name) {
-                    let _ = reference.delete();
+                for name in names {
+                    for id in [&one, &two] {
+                        let _ = other.reference(name, common::oid(id), true, "");
+                    }
+                    if let Ok(mut reference) = other.find_reference(name) {
+                        let _ = reference.delete();
+                    }
                 }
             }
         });
-        let lists: Vec<_> = (0..300).map(|_| listed(&repo, true)).collect();
+        let lists: Vec<_> = (0..2000).map(|_| listed(&repo, true)).collect();
         over.store(true, Ordering::Relaxed);
         for list in lists {
             let kind = match list {
-                Err(_) => "an error",
+                Err(error) => {
+                    errors.insert(error.message().to_string());
+                    "an error"
+                }
                 Ok(mut entries) => {
-                    let moving: Vec<Entry> = entries.extract_if(.., |entry| entry.0.starts_with(name)).collect();
+                    let moving: Vec<Entry> = entries.extract_if(.., |entry| entry.0.starts_with(names[0])).collect();
                     assert_eq!(entries, still);
-                    match &moving[..] {
-                        [] => "not there",
-                        [(_, id, None)] if *id == one || *id == two => "there",
-                        other => panic!("{other:?}"),
+                    for (name, id, symbolic) in &moving {
+                        assert!(names.contains(&name.as_str()) && [&one, &two].contains(&id), "{moving:?}");
+                        assert!(symbolic.is_none());
                     }
+                    if moving.is_empty() { "neither" } else { "one or both" }
                 }
             };
             *seen.entry(kind).or_insert(0) += 1;
         }
     });
-    println!("{seen:?}");
-    assert!(seen.keys().any(|kind| *kind != "an error"), "{seen:?}");
+    println!("EVIDENCE|lists that ended with an error: {} of 2000 {errors:?}; all: {seen:?}", seen["an error"]);
+    assert!(seen["an error"] < 2000, "{errors:?}");
 }

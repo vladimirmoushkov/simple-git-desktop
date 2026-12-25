@@ -52,15 +52,16 @@ impl Git {
         if options.mainline == Some(0) {
             return Err(invalid_argument("A merge commit's parent is numbered from 1."));
         }
-        self.in_write_lock_with_progress(location, WriteKind::CherryPick, cancel, progress, None, || {
+        let words = if commits.len() == 1 { declined::PICK_ONE } else { declined::PICK_SEVERAL };
+        let picked = self.in_write_lock_with_large_files(location, WriteKind::CherryPick, cancel, progress, |round| {
             let directory = require_worktree(location)?;
             if let Some(operation) = operation(&location.git_directory)? {
                 return Err(git_error(format!("{operation}. Finish it first."), -1));
             }
             if self.is_native() {
-                let words = if commits.len() == 1 { declined::PICK_ONE } else { declined::PICK_SEVERAL };
-                return crate::native_write::pick::cherry_pick(self, location, commits, options, progress, cancel)
-                    .map_err(|error| declined::in_words(error, words));
+                return crate::native_write::pick::cherry_pick(
+                    self, location, commits, options, progress, cancel, round,
+                );
             }
             let head = self.resolve_tip(location)?;
             let mut args: Vec<String> = vec!["cherry-pick".into()];
@@ -88,7 +89,9 @@ impl Git {
                 return Err(git_error(combined(&result), result.exit_code));
             };
             self.stopped(location, state, &result)
-        })
+        });
+        // (also what the download refuses)
+        picked.map_err(|error| if self.is_native() { declined::in_words(error, words) } else { error })
     }
 
     /// `git cherry-pick --continue`: commits the resolved commit (with its original message, without opening an editor)
@@ -212,16 +215,15 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<CherryPickResult> {
-        self.in_write_lock_with_progress(location, write, cancel, progress, None, || {
+        let done = self.in_write_lock_with_large_files(location, write, cancel, progress, |round| {
             let directory = require_worktree(location)?;
             refuse_other_pick(&location.git_directory, seen, step == "--skip")?;
             if self.is_native() {
-                let result = if step == "--skip" {
-                    crate::native_write::pick::skip_cherry_pick(self, location, progress, cancel)
+                return if step == "--skip" {
+                    crate::native_write::pick::skip_cherry_pick(self, location, progress, cancel, round)
                 } else {
-                    crate::native_write::pick::continue_cherry_pick(self, location, progress, cancel)
+                    crate::native_write::pick::continue_cherry_pick(self, location, progress, cancel, round)
                 };
-                return result.map_err(|error| declined::in_words(error, declined::PICK_ON));
             }
             let Some(before) = sequencer_files(&location.git_directory)? else {
                 return Err(git_error("No cherry-pick is in progress.", -1));
@@ -247,7 +249,8 @@ impl Git {
                 return Err(git_error(combined(&result), result.exit_code));
             };
             self.stopped(location, state, &result)
-        })
+        });
+        done.map_err(|error| if self.is_native() { declined::in_words(error, declined::PICK_ON) } else { error })
     }
 
     fn stopped(

@@ -99,7 +99,7 @@ pub use crate::diff::{DiffFindOptions, DiffHunk, DiffLine, DiffLineType, DiffSta
 pub use crate::email::{Email, EmailCreateOptions};
 pub use crate::error::Error;
 pub use crate::index::{
-    Index, IndexConflict, IndexConflicts, IndexEntries, IndexEntry, IndexMatchedPath,
+    Index, IndexConflict, IndexConflicts, IndexEntries, IndexEntry, IndexEntryView, IndexMatchedPath, IndexViews,
 };
 pub use crate::indexer::{Indexer, IndexerProgress, Progress};
 pub use crate::mailmap::Mailmap;

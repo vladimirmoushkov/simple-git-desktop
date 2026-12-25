@@ -1361,9 +1361,9 @@ static int filesystem_iterator_frame_push(
 	git_str root = GIT_STR_INIT;
 	const char *path;
 	filesystem_iterator_entry *entry;
-	struct stat statbuf;
+	struct stat statbuf, there;
 	size_t path_len;
-	int error;
+	int error, tries = 0;
 
 	if (iter->frames.size == FILESYSTEM_MAX_DEPTH) {
 		git_error_set(GIT_ERROR_REPOSITORY,
@@ -1389,9 +1389,28 @@ static int filesystem_iterator_frame_push(
 
 	new_frame->path_len = frame_entry ? frame_entry->path_len : 0;
 
+	/* Simple Git Desktop: README.md, patch 79. A folder that was deleted can be
+	 * there again a moment later: it is opened then, and not passed over. */
+	while ((error = git_fs_path_diriter_init(
+			&diriter, root.ptr, iter->dirload_flags)) < 0 &&
+	       frame_entry && tries++ < 3 && p_lstat(root.ptr, &there) == 0)
+		git_fs_path_diriter_free(&diriter);
+
 	/* Any error here is equivalent to the dir not existing, skip over it */
-	if ((error = git_fs_path_diriter_init(
-			&diriter, root.ptr, iter->dirload_flags)) < 0) {
+	if (error < 0) {
+		char *passed_over;
+
+		if (frame_entry &&
+		    (p_lstat(root.ptr, &there) == 0 ||
+		     (errno != ENOENT && errno != ENOTDIR))) {
+			if ((passed_over = git__strdup(frame_entry->path)) == NULL ||
+			    git_vector_insert(&iter->base.unopened, passed_over) < 0) {
+				git__free(passed_over);
+				error = -1;
+				goto done;
+			}
+		}
+
 		error = GIT_ENOTFOUND;
 		goto done;
 	}
@@ -2368,6 +2387,7 @@ void git_iterator_free(git_iterator *iter)
 	iter->cb->free(iter);
 
 	git_vector_dispose(&iter->pathlist);
+	git_vector_dispose_deep(&iter->unopened);
 	git__free(iter->start);
 	git__free(iter->end);
 

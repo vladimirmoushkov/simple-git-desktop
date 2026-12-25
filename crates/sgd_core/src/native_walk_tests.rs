@@ -1017,3 +1017,368 @@ fn a_file_under_another_capital_is_never_written_over() {
         assert!(failed.is_empty(), "{}", failed.join("\n"));
     });
 }
+
+/// A folder that is named with its accents in pieces, as a disk of a Mac lists it, is the folder of the index: Git takes a path
+/// that it is given in one piece too (`tests/native_other_spelling.rs` is the twin on macOS).
+#[cfg(unix)]
+#[test]
+fn a_folder_that_is_named_in_pieces_is_staged_and_unstaged() {
+    use crate::same_names::AS_A_MAC;
+    if !crate::same_names::has_a_made_up_disk() {
+        return;
+    }
+    let name = "native_walk_tests::a_folder_that_is_named_in_pieces_is_staged_and_unstaged";
+    crate::network_stage::in_own_process(name, || {
+        let sandbox = Sandbox::new("walk_spelling_folder");
+        let repo = sandbox.init("repo");
+        let [same, edit, new] = ["same", "edit", "new"].map(|name| format!("\u{e9}t\u{e9}/{name}-\u{e9}.txt"));
+        for path in [&same, &edit] {
+            sandbox.write(&repo, path, "one\n");
+        }
+        run(&repo, &["add", "."]);
+        run(&repo, &["commit", "--quiet", "-m", "one"]);
+        run(&repo, &["config", "core.precomposeunicode", "true"]);
+        sandbox.write(&repo, &edit, "longer\n");
+        sandbox.write(&repo, &new, "new\n");
+        let git = common::native([]);
+        let location = git.open(&repo).unwrap();
+        AS_A_MAC.set(true);
+        let mut folder = git.status(&location).unwrap().changes.remove(0);
+        folder.path = "e\u{301}te\u{301}".to_string();
+        let folder = [folder];
+        let staged = || run(&repo, &["-c", "core.quotepath=false", "diff", "--cached", "--name-status"]);
+        let answer = git.stage(&location, &folder);
+        let after = staged();
+        let back = git.unstage(&location, &folder);
+        AS_A_MAC.set(false);
+        answer.unwrap();
+        assert_eq!(after, format!("M\t{edit}\nA\t{new}\n"));
+        back.unwrap();
+        assert_eq!(staged(), "");
+    });
+}
+
+/// The row of a file that is tracked in pieces has the spelling of the index, and means that file.
+#[cfg(unix)]
+#[test]
+fn a_row_of_a_file_that_is_tracked_in_pieces_means_that_file() {
+    use crate::same_names::AS_A_MAC;
+    if !crate::same_names::has_a_made_up_disk() {
+        return;
+    }
+    let name = "native_walk_tests::a_row_of_a_file_that_is_tracked_in_pieces_means_that_file";
+    crate::network_stage::in_own_process(name, || {
+        let sandbox = Sandbox::new("walk_spelling_rows");
+        let repo = sandbox.init("repo");
+        let file = "file-e\u{301}.txt";
+        sandbox.write(&repo, file, "one\n");
+        run(&repo, &["add", "."]);
+        run(&repo, &["commit", "--quiet", "-m", "one"]);
+        run(&repo, &["config", "core.precomposeunicode", "true"]);
+        let git = common::native([]);
+        let location = git.open(&repo).unwrap();
+        let staged = || run(&repo, &["-c", "core.quotepath=false", "diff", "--cached", "--name-status"]);
+        let row = |index: char| {
+            let rows = git.status(&location).unwrap().changes;
+            rows.into_iter().filter(|row| row.path == file && row.index_code == index).collect::<Vec<_>>()
+        };
+        sandbox.write(&repo, file, "longer\n");
+        AS_A_MAC.set(true);
+        let edited = row('.');
+        let staging = git.stage(&location, &edited);
+        let after_stage = staged();
+        let unstaging = git.unstage(&location, &edited);
+        let after_unstage = staged();
+        AS_A_MAC.set(false);
+        assert_eq!(edited.len(), 1);
+        staging.unwrap();
+        assert_eq!(after_stage, format!("M\t{file}\n"));
+        unstaging.unwrap();
+        assert_eq!(after_unstage, "");
+        // (only HEAD has it)
+        run(&repo, &["rm", "--quiet", "--cached", file]);
+        AS_A_MAC.set(true);
+        let deleted = row('D');
+        let answer = git.unstage(&location, &deleted);
+        AS_A_MAC.set(false);
+        assert_eq!(deleted.len(), 1);
+        answer.unwrap();
+        assert_eq!(staged(), "");
+    });
+}
+
+/// The rows of such a disk, as Git for Windows gives them (`tests/native_accented_capitals.rs`): the tracked file is
+/// found by its name and compared, and the listed name is a new one. "Everything" then stages the edit under both names.
+#[cfg(unix)]
+#[test]
+fn a_file_under_another_capital_is_found_and_compared() {
+    use crate::same_names::AS_WINDOWS;
+    if !crate::same_names::has_a_made_up_disk() {
+        return;
+    }
+    let name = "native_walk_tests::a_file_under_another_capital_is_found_and_compared";
+    crate::network_stage::in_own_process(name, || {
+        let sandbox = Sandbox::new("walk_capitals_rows");
+        let git = common::native([]);
+        let repo = sandbox.init("repo");
+        let paths = ["\u{c9}.txt", "docs/\u{c9}.txt"];
+        for path in paths {
+            sandbox.write(&repo, path, "one\n");
+        }
+        run(&repo, &["add", "."]);
+        run(&repo, &["commit", "--quiet", "-m", "one"]);
+        run(&repo, &["config", "core.ignorecase", "true"]);
+        let listed = ["\u{e9}.txt", "docs/\u{e9}.txt"];
+        for (path, other) in paths.into_iter().zip(listed) {
+            std::fs::hard_link(repo.join(path), repo.join(other)).unwrap();
+        }
+        let location = git.open(&repo).unwrap();
+        let status = || {
+            AS_WINDOWS.set(true);
+            let status = git.status(&location);
+            AS_WINDOWS.set(false);
+            let status = status.unwrap();
+            assert!(status.unread.is_empty() && status.refused.is_none(), "{status:?}");
+            status.changes
+        };
+        let shown = |rows: &[crate::Change]| {
+            let row = |row: &crate::Change| format!("{}{} {}", row.index_code, row.worktree_code, row.path);
+            let mut rows: Vec<_> = rows.iter().map(row).collect();
+            rows.sort();
+            rows
+        };
+        let new = ["?? docs/\u{e9}.txt", "?? \u{e9}.txt"];
+        assert_eq!(shown(&status()), new);
+        for path in paths {
+            sandbox.write(&repo, path, "longer\n");
+        }
+        let edited = status();
+        assert_eq!(shown(&edited), [".M docs/\u{c9}.txt", ".M \u{c9}.txt", new[0], new[1]]);
+        AS_WINDOWS.set(true);
+        let staged = git.stage(&location, &edited);
+        AS_WINDOWS.set(false);
+        staged.unwrap();
+        let id = run_input(&repo, "longer\n", &["hash-object", "--stdin"]);
+        let index = run(&repo, &["ls-files", "--stage"]);
+        assert_eq!(index.lines().filter(|line| line.contains(id.trim())).count(), 4, "{index}");
+        assert_eq!(shown(&status()), ["A. docs/\u{e9}.txt", "A. \u{e9}.txt", "M. docs/\u{c9}.txt", "M. \u{c9}.txt"]);
+    });
+}
+
+/// A report of the disk has the disk's spelling: the tracked file that it can mean is looked at.
+#[cfg(unix)]
+#[test]
+fn a_report_in_another_spelling_reaches_the_tracked_file() {
+    use crate::same_names::{AS_WINDOWS, tracked_alike};
+    let tracked = ["\u{c9}.txt", "a.txt", "\u{c9}t\u{e9}/a.txt", "x\u{c9}.txt"];
+    let ask = |path: &str| tracked_alike(&[path.to_string()], tracked.into_iter());
+    if cfg!(target_os = "linux") {
+        assert!(ask("\u{e9}.txt").is_empty());
+    }
+    AS_WINDOWS.set(true);
+    let answers = ["\u{e9}.txt", "\u{e9}t\u{e9}", "\u{e9}t\u{e9}/A.txt", "A.txt"].map(ask);
+    AS_WINDOWS.set(false);
+    assert_eq!(answers, [vec![tracked[0]], vec![tracked[2]], vec![tracked[2]], vec![]]);
+}
+
+/// In a sparse checkout an ignored file gives way to the file of the branch, as with Git. One that is a tracked file
+/// under another spelling does not: its edits are nowhere else.
+#[cfg(unix)]
+#[test]
+fn an_ignored_name_of_a_tracked_file_is_not_replaced() {
+    use crate::same_names::AS_WINDOWS;
+    if !crate::same_names::has_a_made_up_disk() {
+        return;
+    }
+    let name = "native_walk_tests::an_ignored_name_of_a_tracked_file_is_not_replaced";
+    crate::network_stage::in_own_process(name, || {
+        let sandbox = Sandbox::new("walk_capitals_ignored");
+        let git = common::native([]);
+        let repo = sandbox.init("repo");
+        let (tracked, listed) = (["\u{c9}.txt", "docs/\u{c9}.txt"], ["\u{e9}.txt", "docs/\u{e9}.txt"]);
+        sandbox.write(&repo, ".gitignore", "\u{e9}.txt\nplain.txt\n");
+        for path in tracked {
+            sandbox.write(&repo, path, "one\n");
+        }
+        run(&repo, &["add", "."]);
+        run(&repo, &["commit", "--quiet", "-m", "one"]);
+        run(&repo, &["switch", "--quiet", "-c", "brings"]);
+        for path in [listed[0], listed[1], "plain.txt"] {
+            sandbox.write(&repo, path, "theirs\n");
+        }
+        run(&repo, &["add", "--force", "."]);
+        run(&repo, &["commit", "--quiet", "-m", "two"]);
+        run(&repo, &["switch", "--quiet", "main"]);
+        run(&repo, &["config", "core.ignorecase", "true"]);
+        run(&repo, &["config", "core.sparsecheckout", "true"]);
+        run(&repo, &["config", "core.sparsecheckoutcone", "false"]);
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        std::fs::write(repo.join(".git/info/sparse-checkout"), "/*\n").unwrap();
+        sandbox.write(&repo, "plain.txt", "ignored\n");
+        let location = git.open(&repo).unwrap();
+        let switch = || {
+            AS_WINDOWS.set(true);
+            let answer = git.switch(&location, "brings", None, &crate::Cancel::new());
+            AS_WINDOWS.set(false);
+            answer
+        };
+        for (path, other) in tracked.into_iter().zip(listed) {
+            std::fs::hard_link(repo.join(path), repo.join(other)).unwrap();
+            sandbox.write(&repo, path, "mine\n");
+        }
+        let said = switch().unwrap_err().to_string();
+        assert!(said.contains("spelled differently") && listed.iter().all(|path| said.contains(path)), "{said}");
+        for path in tracked.into_iter().chain(listed) {
+            assert_eq!(std::fs::read_to_string(repo.join(path)).unwrap(), "mine\n", "{path}");
+        }
+        assert_eq!(std::fs::read_to_string(repo.join("plain.txt")).unwrap(), "ignored\n");
+        assert_eq!(run(&repo, &["symbolic-ref", "HEAD"]).trim(), "refs/heads/main");
+        // the same switch where no ignored file is a tracked one
+        for path in listed {
+            std::fs::remove_file(repo.join(path)).unwrap();
+        }
+        for path in tracked {
+            sandbox.write(&repo, path, "one\n");
+        }
+        run(&repo, &["config", "core.ignorecase", "false"]);
+        git.switch(&location, "brings", None, &crate::Cancel::new()).unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("plain.txt")).unwrap(), "theirs\n");
+    });
+}
+
+/// Such rows lead no action to another file: each row alone stages its own path and no other, whatever was asked is in the
+/// index as it is on the disk, and a stash keeps every content or is refused.
+#[cfg(unix)]
+#[test]
+fn a_row_of_a_file_under_another_capital_means_that_path_only() {
+    use crate::same_names::AS_WINDOWS;
+    if !crate::same_names::has_a_made_up_disk() {
+        return;
+    }
+    let name = "native_walk_tests::a_row_of_a_file_under_another_capital_means_that_path_only";
+    crate::network_stage::in_own_process(name, || {
+        let sandbox = Sandbox::new("walk_capitals_act");
+        let git = common::native([]);
+        let cancel = crate::Cancel::new();
+        let (tracked, listed) = (["\u{c9}.txt", "docs/\u{c9}.txt"], ["\u{e9}.txt", "docs/\u{e9}.txt"]);
+        let make = |name: &str| {
+            let repo = sandbox.init(name);
+            for path in tracked.into_iter().chain(["docs/other.txt", "gone.txt"]) {
+                sandbox.write(&repo, path, "one\n");
+            }
+            run(&repo, &["add", "."]);
+            run(&repo, &["commit", "--quiet", "-m", "one"]);
+            run(&repo, &["config", "core.ignorecase", "true"]);
+            for (at, (path, other)) in tracked.into_iter().zip(listed).enumerate() {
+                std::fs::hard_link(repo.join(path), repo.join(other)).unwrap();
+                sandbox.write(&repo, path, &format!("mine {at}\n"));
+            }
+            sandbox.write(&repo, "docs/new.txt", "new\n");
+            std::fs::remove_file(repo.join("gone.txt")).unwrap();
+            repo
+        };
+        let index = |repo: &std::path::Path| -> std::collections::BTreeMap<String, String> {
+            let all = run(repo, &["-c", "core.quotepath=false", "ls-files", "--stage"]);
+            all.lines()
+                .map(|line| line.split_once('\t').unwrap())
+                .map(|(entry, path)| (path.to_string(), entry.to_string()))
+                .collect()
+        };
+        let as_windows = |act: &mut dyn FnMut()| {
+            AS_WINDOWS.set(true);
+            act();
+            AS_WINDOWS.set(false);
+        };
+        // what the index holds of `path` is what the disk has under this very name
+        let is_right = |repo: &std::path::Path, index: &std::collections::BTreeMap<String, String>, path: &str| {
+            match std::fs::read_to_string(repo.join(path)) {
+                Ok(content) => {
+                    let id = run_input(repo, &content, &["hash-object", "--stdin"]);
+                    index.get(path).is_some_and(|entry| entry.contains(id.trim()))
+                }
+                Err(_) => !index.contains_key(path),
+            }
+        };
+        let rows = |repo: &std::path::Path| {
+            let mut rows = Vec::new();
+            as_windows(&mut || {
+                let status = git.status(&git.open(repo).unwrap()).unwrap();
+                assert!(status.unread.is_empty(), "{:?}", status.unread);
+                rows = status.changes;
+            });
+            rows
+        };
+        let count = rows(&make("count")).len();
+        assert_eq!(count, 6, "two edited, two listed names, one new, one gone");
+        for at in 0..count {
+            let repo = make(&format!("row-{at}"));
+            let location = git.open(&repo).unwrap();
+            let row = rows(&repo).remove(at);
+            let before = index(&repo);
+            as_windows(&mut || git.stage(&location, std::slice::from_ref(&row)).unwrap());
+            let after = index(&repo);
+            assert!(is_right(&repo, &after, &row.path), "{}: {after:?}", row.path);
+            for path in before.keys().chain(after.keys()).filter(|path| **path != row.path) {
+                assert_eq!(before.get(path), after.get(path), "{} is staged, and {path} changes", row.path);
+            }
+        }
+        let repo = make("all");
+        let all = rows(&repo);
+        as_windows(&mut || git.stage(&git.open(&repo).unwrap(), &all).unwrap());
+        let after = index(&repo);
+        for path in tracked.into_iter().chain(listed).chain(["docs/other.txt", "docs/new.txt", "gone.txt"]) {
+            assert!(is_right(&repo, &after, path), "{path}: {after:?}");
+        }
+        assert_eq!(after.len(), 6);
+        for untracked in [false, true] {
+            let repo = make(&format!("stash-{untracked}"));
+            let location = git.open(&repo).unwrap();
+            let mut answer = None;
+            as_windows(&mut || answer = Some(git.stash(&location, None, untracked, &cancel)));
+            let said = answer.unwrap().unwrap_err().to_string();
+            assert!(said.contains("spelling") || said.contains("spelled differently"), "{said}");
+            let way_out =
+                if untracked { "Rename the file on the disk to" } else { "to the repository's name, or commit it" };
+            assert!(said.contains(way_out), "{said}");
+            assert_eq!(run(&repo, &["for-each-ref", "refs/stash"]), "");
+            for (at, (path, other)) in tracked.into_iter().zip(listed).enumerate() {
+                for path in [path, other] {
+                    assert_eq!(std::fs::read_to_string(repo.join(path)).unwrap(), format!("mine {at}\n"), "{path}");
+                }
+            }
+            assert!(repo.join("docs/new.txt").exists() && !repo.join("gone.txt").exists());
+        }
+    });
+}
+
+/// The folder of a new submodule, which a person types or pastes, counts in one piece too.
+#[cfg(unix)]
+#[test]
+fn a_submodule_that_is_named_in_pieces_is_added_in_one() {
+    use crate::same_names::AS_A_MAC;
+    if !crate::same_names::has_a_made_up_disk() {
+        return;
+    }
+    let name = "native_walk_tests::a_submodule_that_is_named_in_pieces_is_added_in_one";
+    crate::network_stage::in_own_process(name, || {
+        let sandbox = Sandbox::new("walk_spelling_submodule");
+        let [inner, repo] = ["inner", "repo"].map(|name| sandbox.init(name));
+        for repo in [&inner, &repo] {
+            run(repo, &["commit", "--quiet", "--allow-empty", "-m", "one"]);
+        }
+        run(&repo, &["config", "core.precomposeunicode", "true"]);
+        // (only the person's own settings can allow a submodule from a folder: here those of the test's own home)
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".gitconfig");
+        run(&repo, &["config", "--file", home.to_str().unwrap(), "protocol.file.allow", "always"]);
+        let git = common::native([]);
+        let location = git.open(&repo).unwrap();
+        AS_A_MAC.set(true);
+        let answer =
+            git.add_submodule(&location, inner.to_str().unwrap(), "e\u{301}t", None, None, &crate::Cancel::new());
+        AS_A_MAC.set(false);
+        answer.unwrap();
+        let index = run(&repo, &["-c", "core.quotepath=false", "ls-files"]);
+        assert_eq!(index, ".gitmodules\n\u{e9}t\n");
+        assert_eq!(run(&repo, &["config", "-f", ".gitmodules", "submodule.\u{e9}t.path"]).trim(), "\u{e9}t");
+    });
+}

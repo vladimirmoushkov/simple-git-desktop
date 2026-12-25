@@ -673,6 +673,16 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         // (another handle than the engine's: it goes on without the packs that arrive)
         let before = (tags == TagMode::Auto).then(|| self.objects_so_far()).flatten();
         let is_here = |id: Oid| before.as_ref().is_some_and(|odb| odb.exists_ext(id, git2::OdbLookupFlags::NO_REFRESH));
+        // What the other side can't read is not what it hasn't got: nothing is written then, and nothing pruned.
+        let all_tags = tags == TagMode::All || prune_tags;
+        let unreadable = |heads: &[RemoteRef]| match network_refs::unreadable(&specs, heads, &extra_merges, all_tags) {
+            Some(name) => Err(cannot_be_read_there(name)),
+            // (a clone needs the commit of HEAD, too)
+            None if self.all_tags.get() && heads.iter().any(|head| head.name == "HEAD" && head.oid.is_zero()) => {
+                Err(cannot_be_read_there("HEAD"))
+            }
+            None => Ok(()),
+        };
         // libgit2 does not know negative rules, and an empty list means HEAD to it. Beside a negative rule the first request
         // is for nothing: it brings the list of the server's references, and the names are chosen from that, on the same
         // connection. Every other fetch asks at once.
@@ -680,7 +690,9 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         if specs.iter().any(|spec| spec.negative) {
             self.download(&mut anonymous, &link, &[NO_REFERENCE.to_string()], AutotagOption::None)?;
             let current = Current::read(&self.repo)?;
-            let heads: Vec<RemoteRef> = remote_heads(&anonymous)?.into_iter().filter(|head| head.valid_text).collect();
+            let heads = remote_heads(&anonymous)?;
+            unreadable(&heads)?;
+            let heads: Vec<RemoteRef> = heads.into_iter().filter(|head| head.valid_text).collect();
             let has_ref = |name: &str| current.has(name);
             chosen = network_refs::names_to_ask(&specs, &heads, &extra_merges, tags, &is_here, &has_ref);
         }
@@ -700,13 +712,21 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                     wanted.push("HEAD".to_string());
                 }
                 // (only negative rules that leave out nothing)
-                if !wanted.is_empty() {
-                    self.download(&mut anonymous, &link, &wanted, option)?;
+                if !wanted.is_empty()
+                    && let Err(error) = self.download(&mut anonymous, &link, &wanted, option)
+                {
+                    self.cancel.check()?;
+                    // (an id of zeros was asked for; the list says whose it is)
+                    if anonymous.connected() {
+                        remote_heads(&anonymous).map_or(Ok(()), |heads| unreadable(&heads))?;
+                    }
+                    return Err(error);
                 }
             }
         }
         let mut brought = anonymous.stats().received_objects() > 0;
         let heads = remote_heads(&anonymous)?;
+        unreadable(&heads)?;
         // A reference whose name is not valid text cannot be written exactly (a Rust string and libgit2's file names are
         // UTF-8): it is left out, and the person is told which.
         let left_out: Vec<String> =
@@ -1891,6 +1911,19 @@ fn spec_text(spec: &Spec) -> String {
     }
 }
 
+/// `name` as `network_refs::unreadable` gives it.
+fn cannot_be_read_there(name: &str) -> anyhow::Error {
+    let what = match name.strip_suffix('/') {
+        Some(folder) => format!("the folder '{}' of the remote repository cannot be opened", folder.escape_debug()),
+        None => format!(
+            "the remote repository cannot read its reference '{}': its file is damaged or not readable, or it names an object \
+             that is damaged or missing",
+            name.escape_debug()
+        ),
+    };
+    git_error(format!("fatal: {what}. No reference was changed."), 128)
+}
+
 fn remote_heads(remote: &git2::Remote<'_>) -> Result<Vec<RemoteRef>> {
     let list =
         remote.list().map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
@@ -1988,6 +2021,7 @@ impl Git {
         let mut engine = Engine::new(self, location, cancel, progress)?;
         // what Git checks before it fetches
         crate::native_write::interrupted_merge::before_write(&engine.repo, "pull")?;
+        crate::native_write::stopped_switch::before_write(self, &engine.repo, cancel)?;
         crate::network_pull::refuse_before_fetch(&engine.repo)?;
         // (what the move after the fetch would refuse is known now, with nothing fetched)
         HookSet::locate(self, &engine.repo, "pull")?.ensure_runnable("pull", &crate::network_pull::HOOKS)?;
@@ -2345,16 +2379,30 @@ fn fetch_head_entries(url: &str, plan: &Plan, merges: &[String]) -> Vec<(Option<
 }
 
 /// The address a clone remembers: as typed (a `file://` address too, as Git keeps it: rules may match it), but a relative path
-/// is put behind `base`. Its `..` stays: behind a link it leads out of the folder that the link leads to
-/// (`tests/native_junction.rs`).
+/// is put behind `base`. Its `..` stays: behind a link it leads out of the folder that the link leads to. Windows takes a `..`
+/// back by the name alone, so there `base` is named as the system names it (`tests/native_junction.rs`).
 fn clone_address(remote: &str, base: &Path) -> String {
     match local_path(remote).filter(|_| !remote.starts_with("file://")) {
         Some(local) if !local.is_absolute() => {
-            let absolute = full_path(base).join(local).to_string_lossy().into_owned();
+            let below = !matches!(
+                local.components().next(),
+                Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
+            );
+            let folder = full_path(base);
+            // (`\x` and `C:x` are not below `base`; it only gives them their drive)
+            let folder = if cfg!(windows) && below { named_by_the_system(folder) } else { folder };
+            let absolute = folder.join(local).to_string_lossy().into_owned();
             if cfg!(windows) { absolute.replace('\\', "/") } else { absolute }
         }
         _ => remote.to_string(),
     }
+}
+
+/// `folder` without a junction, a `subst` drive or other capitals in it. As given when the system cannot say, or has only a name
+/// for it that cannot be written without `\\?\` (a volume without a letter): `/` does not separate in such a path.
+fn named_by_the_system(folder: std::path::PathBuf) -> std::path::PathBuf {
+    let real = crate::native_write::resolved_folder(&folder);
+    if real.to_str().is_none_or(|real| real.starts_with(r"\\?\")) { folder } else { real }
 }
 
 impl Git {
@@ -2709,6 +2757,46 @@ mod tests {
         assert!(push_outcome("refs/heads/main", &accepted).is_some(), "no line for the reference is not a success");
         assert!(push_outcome("refs/heads/main", &[]).is_some());
         assert!(push_outcome("refs/heads/main", &["refs/heads/main".to_string()]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod clone_address_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_relative_address_gets_the_folder() {
+        let base = std::env::temp_dir().join("no-such-folder-of-a-clone");
+        let behind = |rest: &str| {
+            let text = format!("{}{}{rest}", base.to_str().unwrap(), std::path::MAIN_SEPARATOR);
+            if cfg!(windows) { text.replace('\\', "/") } else { text }
+        };
+        // (the folder is not there: nothing can say its real name)
+        assert_eq!(clone_address("../x", &base), behind("../x"));
+        assert_eq!(clone_address("./x/", &base), behind("./x/"));
+        for typed in ["https://example.invalid/x", "file:///srv/x", "host:x", "git@example.invalid:../x"] {
+            assert_eq!(clone_address(typed, &base), typed);
+        }
+        let absolute = std::env::temp_dir().join("x");
+        assert_eq!(clone_address(absolute.to_str().unwrap(), &base), absolute.to_str().unwrap());
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_resolved_stays_as_given() {
+        let folder = std::env::temp_dir().join("no-such-folder-of-a-clone");
+        assert_eq!(named_by_the_system(folder.clone()), folder);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_has_its_name_without_the_verbatim_prefix() {
+        let made = std::env::temp_dir().join(format!("simplegit-clone-address-{}", std::process::id()));
+        std::fs::create_dir_all(made.join("MixedCase")).unwrap();
+        let verbatim = std::fs::canonicalize(made.join("MixedCase")).unwrap();
+        let said = [verbatim.clone(), made.join("MIXEDcase")].map(|base| clone_address("../x", &base));
+        std::fs::remove_dir_all(&made).unwrap();
+        let plain = verbatim.to_str().unwrap().strip_prefix(r"\\?\").unwrap().replace('\\', "/");
+        assert_eq!(said, [format!("{plain}/../x"), format!("{plain}/../x")]);
     }
 }
 

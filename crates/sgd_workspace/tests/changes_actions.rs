@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use gpui::TestAppContext;
 use sgd_workspace::commands::changes_commands;
-use sgd_workspace::dialogs::DialogDefault;
+use sgd_workspace::dialogs::{ConfirmationDialog, DialogDefault, DialogModel as _};
 use sgd_workspace::settings::GitIdentity;
 use sgd_workspace::workflow::{ChangeSection, FileItem, UndoCommitDialog, WorkspaceEvent};
 
@@ -1157,4 +1157,105 @@ fn the_app_quitting_writes_the_message_typed_a_moment_ago(cx: &mut TestAppContex
     cx.update(|cx| cx.shutdown());
     let saved = std::fs::read_to_string(&file).unwrap_or_default();
     assert!(saved.contains("Typed just before the quit"), "the quit did not write the message: {saved:?}");
+}
+
+/// A repository whose last commit changed `folder/a.txt` and `changed`, with a sparse checkout of `folder` and `more`.
+fn sparse(sandbox: &Sandbox, name: &str, changed: &[String]) -> std::path::PathBuf {
+    let mut files: Vec<(&str, &str)> = vec![("folder/a.txt", "a\n")];
+    files.extend(changed.iter().map(|path| (path.as_str(), "before\n")));
+    let repo = sandbox.repository(name, &files);
+    for path in changed {
+        sandbox.write(&repo, path, "after\n");
+    }
+    sandbox.write(&repo, "folder/a.txt", "a changed\n");
+    run(&repo, &["commit", "-q", "-am", "Change files"]);
+    run(&repo, &["sparse-checkout", "set", "--cone", "folder", "more"]);
+    repo
+}
+
+/// Undoes from the strip as far as the second question, and reads it.
+fn undo_until_asked(app: &Harness, cx: &mut TestAppContext) -> (Slot<bool>, String) {
+    let task = app.actions.update(cx, |actions, cx| actions.undo(cx));
+    let result = Slot::of(task, cx);
+    app.wait_dialog::<UndoCommitDialog>(cx);
+    app.accept(cx);
+    (result, asked_files(app, cx))
+}
+
+fn asked_files(app: &Harness, cx: &mut TestAppContext) -> String {
+    let dialog = app.wait_dialog::<ConfirmationDialog>(cx);
+    dialog.read_with(cx, |dialog, _| {
+        assert!(dialog.message.contains("outside this sparse checkout"), "{}", dialog.message);
+        assert!(dialog.message.ends_with("The files:"), "{}", dialog.message);
+        assert_eq!(dialog.dialog().primary_text, "Undo anyway");
+        assert!(dialog.dialog().destructive);
+        assert_eq!(dialog.dialog().default_button(), DialogDefault::Cancel);
+        dialog.target.as_ref().expect("the files").to_string()
+    })
+}
+
+#[gpui::test]
+fn an_undo_that_would_leave_files_out_of_a_sparse_checkout_asks_first(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("undo_sparse");
+    let repo = sparse(&sandbox, "undo-sparse", &["out/b.txt".to_string()]);
+    let before = head(&repo);
+    let app = Harness::open(cx, &repo);
+    wait_pending(&app, cx, "Change files");
+
+    let (result, files) = undo_until_asked(&app, cx);
+    assert_eq!(files, "out/b.txt");
+    let current = app.dialogs.read_with(cx, |dialogs, _| dialogs.current().cloned()).expect("the question");
+    cx.update(|cx| current.cancel(cx));
+    assert!(!result.wait(cx));
+    app.when_idle(cx);
+    assert_eq!(head(&repo), before);
+    assert_eq!(status(&repo), pairs(&[]));
+    assert_eq!(app.message(cx), "");
+
+    wait_pending(&app, cx, "Change files");
+    let (result, _) = undo_until_asked(&app, cx);
+    app.accept(cx);
+    assert!(result.wait(cx));
+    app.when_idle(cx);
+    assert_ne!(head(&repo), before);
+    assert_eq!(status(&repo), pairs(&[(" M", "folder/a.txt")]));
+    assert_eq!(app.message(cx), "Change files");
+    assert_eq!(app.notice(cx).as_deref(), Some("Commit undone · changes unstaged"));
+}
+
+#[gpui::test]
+fn an_undo_asks_again_when_the_files_left_out_have_changed_meanwhile(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("undo_sparse_again");
+    let repo = sparse(&sandbox, "undo-again", &["more/m.txt".to_string(), "out/b.txt".to_string()]);
+    let before = head(&repo);
+    let app = Harness::open(cx, &repo);
+    wait_pending(&app, cx, "Change files");
+
+    let (result, files) = undo_until_asked(&app, cx);
+    assert_eq!(files, "out/b.txt");
+    run(&repo, &["sparse-checkout", "set", "--cone", "folder"]);
+    app.accept(cx);
+    assert!(pump(cx, |cx| app.dialog::<ConfirmationDialog>(cx).is_some_and(|dialog| {
+        dialog.read_with(cx, |dialog, _| dialog.target.as_ref().is_some_and(|files| files.contains("more/m.txt")))
+    })));
+    assert_eq!(asked_files(&app, cx), "more/m.txt\nout/b.txt");
+    assert_eq!(head(&repo), before);
+    app.accept(cx);
+    assert!(result.wait(cx));
+    app.when_idle(cx);
+    assert_ne!(head(&repo), before);
+}
+
+#[gpui::test]
+fn an_undo_names_every_file_it_would_leave_out(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("undo_sparse_many");
+    let folder = "out/a-folder-with-a-rather-long-name-for-a-list/and-another-one-inside-of-it";
+    let changed: Vec<String> = (0..500).map(|n| format!("{folder}/a-file-with-a-long-name-{n:03}.txt")).collect();
+    let repo = sparse(&sandbox, "undo-many", &changed);
+    let app = Harness::open(cx, &repo);
+    wait_pending(&app, cx, "Change files");
+    let (result, files) = undo_until_asked(&app, cx);
+    assert_eq!(files.lines().collect::<Vec<_>>(), changed);
+    app.accept(cx);
+    assert!(result.wait(cx));
 }

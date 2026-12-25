@@ -41,6 +41,9 @@ pub(super) const SYMLINK: u32 = 0o120000;
 const TEMP_PREFIX: &str = ".sgd-write-";
 const TEMP_SUFFIX: &str = ".tmp";
 pub(super) const RECORD: &str = "sgd-written";
+
+/// The record of a stopped switch, while the abort of a merge or another move that may still run has its own.
+const SWITCH_ASIDE: &str = "sgd-written-switch";
 /// The skip-worktree bit of an index entry's extended flags, and the flag that says extended flags are there.
 const SKIP_WORKTREE: u16 = 0x4000;
 const EXTENDED: u16 = 0x4000;
@@ -538,6 +541,9 @@ pub(super) struct Prepared {
     pub operation: String,
     /// A move that can be told by its record when it stops halfway (see [`Token::of_switch`], [`Token::of_stash`]).
     pub told: Told,
+    /// A switch in a sparse checkout: the entries that it changes without a file on the disk, with what each becomes. The
+    /// record names them, because only the index can tell of them.
+    pub outside: Vec<(String, Option<(Oid, u32)>)>,
     /// Files that the stopped switch before this one had written and the person has changed since: they stay, and the
     /// entry is the target's.
     pub edited: HashSet<String>,
@@ -563,6 +569,12 @@ impl Token {
     /// The move is a switch to the branch `name`: a move that stops halfway can then be told by its record.
     pub(crate) fn of_switch(mut self, name: &str) -> Self {
         self.0.told = Told::Switch(name.to_string());
+        self
+    }
+
+    /// What the switch does to the index alone ([`Prepared::outside`]).
+    pub(crate) fn with_outside(mut self, outside: Vec<(String, Option<(Oid, u32)>)>) -> Self {
+        self.0.outside = outside;
         self
     }
 
@@ -806,11 +818,6 @@ pub(super) fn stat_of(meta: &std::fs::Metadata) -> Stat {
             size: super::size_in_the_index(meta.len()),
         }
     }
-}
-
-/// An index entry that no file has been compared with yet.
-pub(super) fn bare_entry(path: &str, (id, mode): (Oid, u32)) -> IndexEntry {
-    entry_from(path, mode, id, None)
 }
 
 fn entry_from(path: &str, mode: u32, id: Oid, stat: Option<&Stat>) -> IndexEntry {
@@ -1095,6 +1102,8 @@ pub(super) struct Record {
     pub files: HashMap<String, (Oid, u32)>,
     /// The paths it meant to remove (a switch only).
     pub gone: Vec<String>,
+    /// Entries of files outside a sparse checkout that it meant to change, with what each becomes.
+    pub outside: Vec<(String, Option<(Oid, u32)>)>,
     /// Those of `files` that were certainly written before it stopped. After a kill there is none.
     pub wrote: HashSet<String>,
 }
@@ -1106,7 +1115,13 @@ impl Record {
         if lines.next() != Some("sgd-written 1") {
             return None;
         }
-        let mut record = Record { told: Told::Nothing, files: HashMap::new(), gone: Vec::new(), wrote: HashSet::new() };
+        let mut record = Record {
+            told: Told::Nothing,
+            files: HashMap::new(),
+            gone: Vec::new(),
+            outside: Vec::new(),
+            wrote: HashSet::new(),
+        };
         for line in lines {
             let mut parts = line.splitn(3, ' ');
             let (Some(kind), Some(id), Some(rest)) = (parts.next(), parts.next(), parts.next()) else { continue };
@@ -1115,10 +1130,15 @@ impl Record {
                 "stash" => record.told = ids.parse(id).map_or(Told::Other, Told::Stash),
                 "by" => record.told = Told::Other,
                 "gone" => record.gone.push(rest.to_string()),
+                "outside:gone" => record.outside.push((rest.to_string(), None)),
                 "wrote" => drop(record.wrote.insert(rest.to_string())),
                 _ => {
-                    if let (Ok(mode), Ok(id)) = (u32::from_str_radix(kind, 8), ids.parse(id)) {
-                        record.files.insert(rest.to_string(), (id, mode));
+                    let outside = kind.strip_prefix("outside:");
+                    if let (Ok(mode), Ok(id)) = (u32::from_str_radix(outside.unwrap_or(kind), 8), ids.parse(id)) {
+                        match outside {
+                            Some(_) => record.outside.push((rest.to_string(), Some((id, mode)))),
+                            None => drop(record.files.insert(rest.to_string(), (id, mode))),
+                        }
                     }
                 }
             }
@@ -1166,9 +1186,24 @@ fn save_record(prepared: &Prepared, writes: &[&Job], removals: &[&Job]) -> std::
             for job in removals.iter().filter(|job| fits(&job.path)) {
                 text.push_str(&format!("gone - {}\n", job.path));
             }
+            for (path, new) in prepared.outside.iter().filter(|(path, _)| fits(path)) {
+                text.push_str(&match new {
+                    Some((id, mode)) => format!("outside:{mode:o} {id} {path}\n"),
+                    None => format!("outside:gone - {path}\n"),
+                });
+            }
         }
         Told::Stash(id) => text.push_str(&format!("stash {id} -\n")),
         Told::Other | Told::Nothing => text.push_str(&format!("by - {}\n", prepared.operation)),
+    }
+    let aside = prepared.git_dir.join(SWITCH_ASIDE);
+    match prepared.told {
+        // (its files are still in the folder when this move is done: `forget_record` puts it back)
+        Told::Other if is_of_switch(&prepared.git_dir) => {
+            crate::written::write(&aside, std::fs::read(prepared.git_dir.join(RECORD))?)?;
+        }
+        Told::Switch(_) | Told::Stash(_) => drop(std::fs::remove_file(&aside)),
+        _ => {}
     }
     let writes = if prepared.told == Told::Back { &[] } else { writes };
     for job in writes.iter().filter(|job| fits(&job.path)) {
@@ -1197,9 +1232,17 @@ pub(super) fn record_written(git_dir: &Path, written: &[Vec<u8>]) {
     }
 }
 
-/// A finished move needs no record.
+/// A finished move needs no record. That of a stopped switch it was made on top of is the record again.
 pub fn forget_record(git_dir: &Path) {
-    let _ = std::fs::remove_file(git_dir.join(RECORD));
+    let record = git_dir.join(RECORD);
+    if std::fs::rename(git_dir.join(SWITCH_ASIDE), &record).is_err() {
+        let _ = std::fs::remove_file(record);
+    }
+}
+
+/// (Bytes: a record that is no text still counts.)
+fn is_of_switch(git_dir: &Path) -> bool {
+    std::fs::read(git_dir.join(RECORD)).is_ok_and(|text| text.windows(6).any(|word| word == b"\nto - "))
 }
 
 // ------------------------------------------------------------------------------------------------ one file
@@ -2741,7 +2784,7 @@ fn apply_into(
     // stop where nothing was changed has nothing to be recorded, so the record this try made goes again; one an
     // earlier try left stays, since its files are still there.
     let git_dir = token.0.git_dir.clone();
-    let had_record = git_dir.join(RECORD).exists();
+    let had_record = git_dir.join(RECORD).exists() && !(token.0.told == Told::Other && is_of_switch(&git_dir));
     let result = apply_counting(token, index, &finished, &tick, made);
     if matches!(&result, Err(stopped) if !stopped.changed) && !had_record {
         forget_record(&git_dir);
@@ -2783,7 +2826,8 @@ fn apply_counting(
     // Under the locks, with the proof behind us: the temporary files of an earlier stopped move go now, not before (a
     // refusal deletes nothing)
     remove_stale_temps(&prepared.workdir, &prepared.stale_temps, index);
-    let is_new = writes.iter().any(|job| !job.already) || (prepared.told != Told::Other && !removals.is_empty());
+    let is_new = writes.iter().any(|job| !job.already)
+        || (prepared.told != Told::Other && !(removals.is_empty() && prepared.outside.is_empty()));
     if !prepared.first_checkout
         && is_new
         && let Err(error) = save_record(&prepared, &writes, &removals)

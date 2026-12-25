@@ -14,9 +14,19 @@ pub(crate) fn composed(name: &str) -> std::borrow::Cow<'_, str> {
     icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(name)
 }
 
-/// Whether the disk can have a file under another spelling of its accents than the one it is asked for. Elsewhere than on macOS
+/// Whether the disk can have a file under another spelling than the one it is asked for, which Git does not take for the
+/// same: on macOS an accent in one piece or in two, there and on Windows the capital of a letter beyond ASCII. Elsewhere
 /// nothing here asks for one.
 pub(crate) fn both_spellings() -> bool {
+    #[cfg(test)]
+    if AS_WINDOWS.get() {
+        return true;
+    }
+    cfg!(windows) || both_accents()
+}
+
+/// The accents alone.
+pub(crate) fn both_accents() -> bool {
     #[cfg(test)]
     if AS_A_MAC.get() {
         return true;
@@ -24,10 +34,49 @@ pub(crate) fn both_spellings() -> bool {
     cfg!(target_os = "macos")
 }
 
+/// The tracked paths that can be one of `paths`, or below it, under another spelling: a report of the disk has the disk's
+/// own. Which letters are one to it only the disk knows, so every letter beyond ASCII is taken for every other: a path
+/// too many is only looked at.
+pub(crate) fn tracked_alike<'a>(paths: &[String], tracked: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let alike = |path: &str| -> String {
+        let whole = if both_accents() { composed(path) } else { path.into() };
+        whole.chars().map(|letter| if letter.is_ascii() { letter.to_ascii_lowercase() } else { '\u{fffd}' }).collect()
+    };
+    let wanted: HashSet<String> = match both_spellings() {
+        true => paths.iter().filter(|path| !path.is_ascii()).map(|path| alike(path)).collect(),
+        false => HashSet::new(),
+    };
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let is_wanted = |path: &&str| {
+        let path = alike(path);
+        wanted.contains(&path) || path.match_indices('/').any(|(at, _)| wanted.contains(&path[..at]))
+    };
+    tracked.filter(|path| !path.is_ascii()).filter(is_wanted).collect()
+}
+
 /// Whether names that are read from a folder count with every accent in one piece: `core.precomposeunicode`, which only macOS
 /// has a use for. `git init` and `git clone` set it there; where it is not set, names count as they are.
 pub(crate) fn composes(config: &git2::Config) -> bool {
-    both_spellings() && crate::native::config_bool(config, "core.precomposeunicode") == Some(true)
+    both_accents() && crate::native::config_bool(config, "core.precomposeunicode") == Some(true)
+}
+
+/// A path that somebody names, as it counts: with `core.precomposeunicode` in one piece, as Git takes it. It stays as it is
+/// where `is_known` has it so (the row of a file that is tracked in pieces), and where this disk has two files.
+pub(crate) fn named(
+    workdir: &std::path::Path,
+    path: String,
+    composes: bool,
+    is_known: impl Fn(&str) -> bool,
+) -> String {
+    if !composes || path.is_ascii() || is_known(&path) {
+        return path;
+    }
+    let whole = composed(&path).into_owned();
+    let is_there = |path: &str| std::fs::symlink_metadata(workdir.join(path)).is_ok();
+    let are_two = is_there(&path) && is_there(&whole) && !same_file(&workdir.join(&path), &workdir.join(&whole));
+    if are_two { path } else { whole }
 }
 
 #[cfg(test)]
@@ -69,7 +118,7 @@ pub(crate) fn listed<'a>(folder: &std::path::Path, name: &'a str, composes: bool
         let is_twin = small != name && same_file(&folder.join(name), &folder.join(&small));
         return if is_twin { ".git".into() } else { small.into() };
     }
-    if name.is_ascii() || !both_spellings() {
+    if name.is_ascii() || !both_accents() {
         return name.into();
     }
     let whole = composed(name);
@@ -87,60 +136,65 @@ pub(crate) fn listed<'a>(folder: &std::path::Path, name: &'a str, composes: bool
     name.into()
 }
 
-/// Whether one of the files `new`, none of them in the index, is a tracked file under another name: whoever deletes or
-/// replaces new files asks this first. Which names are one is the disk's to say: a tracked name that its folder does not list,
-/// and that the disk finds all the same, is the file with the same identity. An error names a file about which the disk does
-/// not answer.
+/// Which of the files `new`, none of them in the index, are a tracked file under another name, each with that name.
+/// Whoever deletes or replaces new files asks this first, once for all of them: the answer goes through the whole index.
+/// Which names are one is the disk's to say: a tracked name that its folder does not list, and that the disk finds all
+/// the same, is the file with the same identity. An error names a file about which the disk does not answer.
 pub(crate) fn tracked_otherwise(
     repo: &Repository,
     workdir: &std::path::Path,
     new: &[&str],
     index: &git2::Index,
-) -> std::result::Result<Option<(String, String)>, String> {
+) -> std::result::Result<Vec<(String, String)>, String> {
     use crate::native_write::lock_owner::file_identity;
     use crate::not_there::is_absent;
     let config = repo.config().map_err(|error| error.message().to_string())?;
     // (a disk on which `git init` found capitals to count, and no other spelling is known of, lists every name it finds)
-    let may_be =
-        cfg!(windows) || both_spellings() || crate::native::config_bool(&config, "core.ignorecase") == Some(true);
+    let may_be = both_spellings() || crate::native::config_bool(&config, "core.ignorecase") == Some(true);
     if new.is_empty() || !may_be {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let composes = composes(&config);
-    let mut folders: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut is_listed = |folder: &str, name: &str| -> std::result::Result<bool, String> {
-        if !folders.contains_key(folder) {
-            let at = workdir.join(folder);
-            let mut names = HashSet::new();
-            match std::fs::read_dir(&at) {
-                Ok(entries) => {
-                    for entry in entries {
-                        let name = entry.map_err(|_| folder.to_string())?.file_name();
-                        // (a name that is not text is none that is asked for)
-                        if let Some(name) = name.to_str() {
-                            names.insert(listed(&at, name, composes).into_owned());
-                        }
-                    }
-                }
-                Err(error) if is_absent(&error) => {}
-                Err(_) => return Err(folder.to_string()),
-            }
-            folders.insert(folder.to_string(), names);
+    // A new file has the spelling of the disk. So the first part of a tracked name that is not listed is missing in a
+    // folder above a new file, if the two are one: no other folder has to be read.
+    let mut folders: HashMap<&str, HashSet<String>> = HashMap::new();
+    for folder in new.iter().flat_map(|path| path.match_indices('/').map(|(at, _)| &path[..at]).chain([""])) {
+        if folders.contains_key(folder) {
+            continue;
         }
-        Ok(folders[folder].contains(name))
-    };
+        let at = workdir.join(folder);
+        let mut names = HashSet::new();
+        for entry in std::fs::read_dir(&at).map_err(|_| folder.to_string())? {
+            // (a name that is not text is none that is asked for)
+            if let Some(name) = entry.map_err(|_| folder.to_string())?.file_name().to_str() {
+                names.insert(listed(&at, name, composes).into_owned());
+            }
+        }
+        folders.insert(folder, names);
+    }
     let mut hidden: Vec<String> = Vec::new();
+    // (the index is sorted: what follows below a folder that is none of these needs no look)
+    let mut elsewhere = String::new();
     for entry in index.iter() {
         let Ok(path) = String::from_utf8(entry.path) else { continue };
-        let mut all_listed = true;
+        if !elsewhere.is_empty() && path.starts_with(&elsewhere) {
+            continue;
+        }
+        let mut folder = "";
+        let mut is_listed = true;
         for end in path.match_indices('/').map(|(at, _)| at).chain([path.len()]) {
-            let (folder, name) = path[..end].rsplit_once('/').unwrap_or(("", &path[..end]));
-            all_listed = is_listed(folder, name)?;
-            if !all_listed {
+            let Some(names) = folders.get(folder) else {
+                elsewhere = format!("{folder}/");
+                break;
+            };
+            let name = if folder.is_empty() { &path[..end] } else { &path[folder.len() + 1..end] };
+            is_listed = names.contains(name);
+            if !is_listed {
                 break;
             }
+            folder = &path[..end];
         }
-        if !all_listed {
+        if !is_listed {
             match std::fs::symlink_metadata(workdir.join(&path)) {
                 Ok(found) if !found.is_dir() => hidden.push(path),
                 Err(error) if !is_absent(&error) => return Err(path),
@@ -149,19 +203,20 @@ pub(crate) fn tracked_otherwise(
         }
     }
     if hidden.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let identity = |path: &str| file_identity(&workdir.join(path)).ok_or_else(|| path.to_string());
     let mut files = HashMap::new();
     for path in new {
         files.insert(identity(path)?, *path);
     }
+    let mut found = Vec::new();
     for known in hidden {
         if let Some(path) = files.get(&identity(&known)?) {
-            return Ok(Some((path.to_string(), known)));
+            found.push((path.to_string(), known));
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 #[cfg(unix)]
@@ -180,8 +235,9 @@ pub(crate) fn same_file(one: &std::path::Path, other: &std::path::Path) -> bool 
 }
 
 #[cfg(not(unix))]
-pub(crate) fn same_file(_: &std::path::Path, _: &std::path::Path) -> bool {
-    false
+pub(crate) fn same_file(one: &std::path::Path, other: &std::path::Path) -> bool {
+    use crate::native_write::lock_owner::file_identity;
+    file_identity(one).is_some_and(|found| file_identity(other) == Some(found))
 }
 
 /// The first two names in `tree` that the disk of `repo` takes for one, as Git asks it: `core.ignorecase`, and on macOS
@@ -264,21 +320,21 @@ mod tests {
         let repo = Repository::init(&folder).unwrap();
         repo.config().unwrap().set_bool("core.ignorecase", true).unwrap();
         std::fs::create_dir(folder.join("d")).unwrap();
-        for name in ["d/a.txt", "new.txt"] {
+        for name in ["d/a.txt", "d/new.txt", "new.txt"] {
             std::fs::write(folder.join(name), "x").unwrap();
         }
         let mut index = repo.index().unwrap();
         index.add_path(std::path::Path::new("d/a.txt")).unwrap();
         let ask = |new: &[&str]| tracked_otherwise(&repo, &folder, new, &index);
-        assert_eq!(ask(&["new.txt"]), Ok(None));
+        assert_eq!(ask(&["new.txt"]), Ok(Vec::new()));
         let allow = |mode| std::fs::set_permissions(folder.join("d"), std::fs::Permissions::from_mode(mode)).unwrap();
         allow(0o300);
         // (whoever may read everything gets an answer)
         let is_closed = std::fs::read_dir(folder.join("d")).is_err();
-        let answer = ask(&["new.txt"]);
+        let answer = ask(&["new.txt", "d/new.txt"]);
         allow(0o700);
-        assert_eq!(answer, if is_closed { Err("d".to_string()) } else { Ok(None) });
-        assert_eq!(ask(&[]), Ok(None));
+        assert_eq!(answer, if is_closed { Err("d".to_string()) } else { Ok(Vec::new()) });
+        assert_eq!(ask(&[]), Ok(Vec::new()));
         let _ = std::fs::remove_dir_all(&folder);
     }
 

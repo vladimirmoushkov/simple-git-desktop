@@ -44,8 +44,8 @@ use crate::platform::{FilePicker, OsFamily};
 use crate::selectors::{BranchItem, RepositoryItem, WorktreeItem};
 use crate::settings::{PathKeys, SettingsStore};
 use crate::shell::{SyncCell, TitleBarViewModel, TitleSelectors};
-use crate::signin::{CheckoutChanged, SignInEngines, SignInFlow, adapter, signing_question};
-use crate::threading::{Clock, guarded};
+use crate::signin::{SignInEngines, SignInFlow, adapter, run_asking, signing_question};
+use crate::threading::Clock;
 use crate::workflow::{WorkspaceController, WorkspaceEvent, WorkspaceSession};
 
 pub const BLOCKED_BY_WRITE: &str = "Wait for the running Git operation to finish.";
@@ -537,7 +537,7 @@ impl HeaderActions {
     }
 
     /// The sign-in flow of one operation on `git`.
-    pub(super) fn sign_in_flow(&self, git: &Git) -> Rc<SignInFlow> {
+    pub(crate) fn sign_in_flow(&self, git: &Git) -> Rc<SignInFlow> {
         Rc::new(SignInFlow::new((self.sign_in_engine)(git), self.dialogs.clone(), Some(self.settings.clone()), self.os))
     }
 
@@ -586,7 +586,6 @@ impl HeaderActions {
             started
         });
         let Ok(handle) = started else { return Task::ready(false) };
-        let (id, cancel) = (handle.id(), handle.cancel().clone());
         let flow = self.sign_in_flow(git);
         let notice = notice.map(SharedString::from);
         cx.spawn(async move |this, cx| {
@@ -597,15 +596,8 @@ impl HeaderActions {
                     None => true,
                 }
             };
-            let result = flow
-                .run(&cancel, &still_valid, cx, async |cx| {
-                    let (handle, attempt) = (handle.clone(), attempt.clone());
-                    cx.background_executor().spawn(guarded(async move { attempt(handle) })).await
-                })
-                .await;
-            let checkout_changed = matches!(&result, Err(error) if error.downcast_ref::<CheckoutChanged>().is_some());
-            let warning = flow.take_warnings().into_iter().next();
-            let succeeded = tracker.update(cx, |tracker, cx| tracker.finish(id, &result, notice, cx));
+            let asked = run_asking(Some(flow), tracker, handle, notice, &still_valid, attempt, cx).await;
+            let (succeeded, checkout_changed, warning) = (asked.value.is_some(), asked.checkout_changed, asked.warning);
             this.update(cx, |this, cx| {
                 this.after_write(session, succeeded, after, cx);
                 if checkout_changed {

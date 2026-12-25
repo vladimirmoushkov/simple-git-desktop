@@ -33,7 +33,9 @@ fn repository(bench: &Sandbox, name: &str, case: &Case) -> PathBuf {
     let repo = bench.init(name);
     let blob = run_input(&repo, "one\n", &["hash-object", "-w", "--stdin"]);
     for (folder, file) in case.tracked {
-        for path in [file.to_string(), format!("{folder}/{file}")] {
+        for path in
+            [file.to_string(), format!("{folder}/{file}"), format!("{folder}/plain.txt"), format!("docs/{file}")]
+        {
             let entry = format!("100644,{},{path}", blob.trim());
             run(&repo, &["-c", "core.ignorecase=false", "update-index", "--add", "--cacheinfo", &entry]);
         }
@@ -41,8 +43,8 @@ fn repository(bench: &Sandbox, name: &str, case: &Case) -> PathBuf {
     run(&repo, &["commit", "--quiet", "-m", "one"]);
     run(&repo, &["config", "core.ignorecase", "true"]);
     let (folder, file) = case.on_disk;
-    for (path, content) in [(file.to_string(), "one\n"), (format!("{folder}/{file}"), "one\n")] {
-        bench.write(&repo, &path, if case.edited { "longer\n" } else { content });
+    for path in [file.to_string(), format!("{folder}/{file}"), format!("{folder}/plain.txt"), format!("docs/{file}")] {
+        bench.write(&repo, &path, if case.edited { "longer\n" } else { "one\n" });
     }
     bench.write(&repo, &format!("{folder}/new-{file}"), "new\n");
     repo
@@ -174,4 +176,29 @@ fn a_stash_loses_no_file() {
         }
         failed
     });
+}
+
+/// Each row alone leads to its own path: the same row is staged by Git with `git add -A -- <path>`.
+#[test]
+fn each_row_is_staged_as_git_stages_its_path() {
+    common::prepare();
+    let bench = Sandbox::new("capitals_rows");
+    let engine = common::native(Vec::new());
+    let mut failed = Vec::new();
+    for (number, case) in CASES.iter().enumerate() {
+        let first = repository(&bench, &format!("rows-{number}"), case);
+        let count = engine.status(&engine.open(&first).unwrap()).unwrap().changes.len();
+        for at in 0..count {
+            let [git, ours] = ["git", "ours"].map(|who| repository(&bench, &format!("{who}-{number}-{at}"), case));
+            let location = engine.open(&ours).unwrap();
+            let row = engine.status(&location).unwrap().changes.remove(at);
+            run(&git, &["add", "-A", "--", &row.path]);
+            engine.stage(&location, std::slice::from_ref(&row)).unwrap();
+            if staged(&git) != staged(&ours) {
+                let (by_git, by_us) = (staged(&git), staged(&ours));
+                failed.push(format!("{}, {}\ngit:\n{by_git}ours:\n{by_us}", case.what, row.path));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }

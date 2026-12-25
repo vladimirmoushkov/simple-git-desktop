@@ -2,19 +2,23 @@
 //! over `StoppedSwitchBanner` (`shell.stopped_switch()`). The C# edition has none.
 
 use gpui::{
-    Context, Entity, FocusHandle, IntoElement, ParentElement, Render, Styled, Subscription, Window, div, prelude::*, px,
+    Context, Entity, FocusHandle, FontWeight, IntoElement, ParentElement, Render, Styled, Subscription, Window, div,
+    prelude::*, px,
 };
 use sgd_workspace::workflow::{StoppedSwitchBanner, finish_switch_text, go_back_text, stopped_switch_text};
 
 use crate::controls::a11y::{A11y, AccessibleExt as _, LiveSetting};
 use crate::controls::{Button, ButtonKind};
-use crate::kit::{ic, icon, probe};
+use crate::kit::{ic, icon, middle_text, probe};
 use crate::palette::Palette;
 use crate::views::redraw_on;
 use crate::views::sidebar_pane::probed;
 
 const FINISH: &str = "stopped-switch:finish";
 const GO_BACK: &str = "stopped-switch:go-back";
+
+/// The room of a button's text: two of them leave more than a third of the smallest window to the sentence.
+const LABEL: f32 = 220.;
 
 type Press = fn(&mut StoppedSwitchBanner, &mut Context<StoppedSwitchBanner>);
 
@@ -48,18 +52,45 @@ impl Render for StoppedSwitchBannerView {
         let text = stopped_switch_text(stopped);
         let blocked = banner.blocked(cx);
         let buttons = stopped.target.as_ref().map(|target| {
-            let button = |id: &'static str, text: String, kind, stop: usize, press: Press| {
+            // `words`: how many characters stand before the branch's name, which is cut in its middle where it is long
+            let button = |id: &'static str, text: String, words: usize, kind, stop: usize, press: Press| {
                 let entity = self.banner.clone();
-                let button = Button::new(id, text)
+                let (color, weight) = match (blocked.is_none(), kind) {
+                    (true, ButtonKind::Primary) => (palette.accent_text, FontWeight::SEMIBOLD),
+                    (true, _) => (palette.text, FontWeight::NORMAL),
+                    (false, _) => (palette.text_disabled, FontWeight::NORMAL),
+                };
+                // (the line height of `middle_text` for this size)
+                let label = div()
+                    .max_w(px(LABEL))
+                    .line_height(px(17.))
+                    .flex()
+                    .child(middle_text(text.clone(), color).weight(weight).keep_around(words, 0));
+                let button = Button::new(id, text.clone())
+                    .content(label)
                     .kind(kind)
                     .enabled(blocked.is_none())
                     .focus(&self.stops[stop])
                     .on_press(move |_, cx| entity.update(cx, press));
-                probed(id, if let Some(reason) = blocked.clone() { button.tooltip(reason) } else { button })
+                probed(id, button.tooltip(blocked.clone().unwrap_or(text)))
             };
             [
-                button(FINISH, finish_switch_text(target), ButtonKind::Primary, 0, StoppedSwitchBanner::finish),
-                button(GO_BACK, go_back_text(stopped), ButtonKind::Secondary, 1, StoppedSwitchBanner::go_back),
+                button(
+                    FINISH,
+                    finish_switch_text(target),
+                    finish_switch_text("").len(),
+                    ButtonKind::Primary,
+                    0,
+                    StoppedSwitchBanner::finish,
+                ),
+                button(
+                    GO_BACK,
+                    go_back_text(stopped),
+                    "Go back to ".len(),
+                    ButtonKind::Secondary,
+                    1,
+                    StoppedSwitchBanner::go_back,
+                ),
             ]
         });
         div()

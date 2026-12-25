@@ -57,6 +57,9 @@ Windows thread pool for WinHTTP). A panic there aborts the process. The changes:
   remembers of its trees, and `Repository::is_tree_entry_name` (new) says whether a tree may have an entry of a name; they call the functions that the patched libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 59).
 - `src/index.rs`: `Index::read_from` and `Index::set_path` (new) read an index from the bytes of its file and name that file; they
   call the functions the patched libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 70).
+- `src/index.rs`: `Index::views`, `IndexViews` and `IndexEntryView` (new) go over the entries of an index without a copy of
+  each path. They use `git_index_iterator_new` and its companions, whose declarations are added to libgit2-sys's `lib.rs`;
+  no C source changes for this.
 
 Everything else, the licences (`LICENSE-MIT`, `LICENSE-APACHE`) included, is as published. `.github`, `ci`, `.gitmodules`,
 `.gitignore`, `FUNDING.json`, `triagebot.toml`, `.cargo_vcs_info.json` and `Cargo.lock` were left out. The workspace

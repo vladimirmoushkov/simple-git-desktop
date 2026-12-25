@@ -681,3 +681,84 @@ fn cancel_is_offered_while_the_signing_program_is_waited_for(cx: &mut TestAppCon
         assert_eq!((operation.text().as_ref(), operation.can_cancel()), ("Committing…", true));
     });
 }
+
+/// The way back of a stash after a Cancel: the used token stays used, Cancel is offered again and cancels the new one,
+/// and the operation still ends as cancelled.
+#[gpui::test]
+fn a_later_step_brings_a_cancel_of_its_own(cx: &mut TestAppContext) {
+    let tracker = new_tracker(cx);
+    let operation = start(&tracker, "Switching to side…", OperationOptions::WRITE, cx);
+    let can_cancel = |cx: &mut TestAppContext| read(&tracker, cx, |t| t.get(operation.id()).unwrap().can_cancel());
+    assert!(tracker.update(cx, |tracker, cx| tracker.cancel(cx)));
+    assert!(!can_cancel(cx));
+    let own = sgd_core::Cancel::new();
+    let _step = operation.offer_cancel_of(own.clone());
+    cx.run_until_parked();
+    assert!(can_cancel(cx));
+    assert!(!own.is_cancelled());
+    assert!(tracker.update(cx, |tracker, cx| tracker.cancel(cx)));
+    assert!(own.is_cancelled() && operation.is_cancelled());
+    let ended: anyhow::Result<()> = Err(sgd_core::Cancelled.into());
+    tracker.update(cx, |tracker, cx| tracker.finish(operation.id(), &ended, None, cx));
+    assert_eq!(read(&tracker, cx, |t| t.notice().map(|n| n.to_string())).as_deref(), Some("Cancelled"));
+}
+
+/// After the step Cancel is the operation's own again.
+#[gpui::test]
+fn after_a_step_cancel_is_the_operations_own_again(cx: &mut TestAppContext) {
+    let tracker = new_tracker(cx);
+    let operation = start(&tracker, "Cherry-picking…", OperationOptions::WRITE, cx);
+    let own = sgd_core::Cancel::new();
+    let step = operation.offer_cancel_of(own.clone());
+    cx.run_until_parked();
+    drop(step);
+    cx.run_until_parked();
+    assert!(tracker.update(cx, |tracker, cx| tracker.cancel(cx)));
+    assert!(operation.is_cancelled() && !own.is_cancelled());
+}
+
+/// With the operation's own token used up before the step, none is offered after it.
+#[gpui::test]
+fn after_a_step_of_a_cancelled_operation_no_cancel_is_offered(cx: &mut TestAppContext) {
+    let tracker = new_tracker(cx);
+    let operation = start(&tracker, "Cherry-picking…", OperationOptions::WRITE, cx);
+    let can_cancel = |cx: &mut TestAppContext| read(&tracker, cx, |t| t.get(operation.id()).unwrap().can_cancel());
+    assert!(tracker.update(cx, |tracker, cx| tracker.cancel(cx)));
+    let step = operation.offer_cancel_of(sgd_core::Cancel::new());
+    cx.run_until_parked();
+    assert!(can_cancel(cx));
+    drop(step);
+    cx.run_until_parked();
+    assert!(!can_cancel(cx));
+}
+
+/// A Cancel that comes as the step ends, before the row has heard of the end, is not lost.
+#[gpui::test]
+fn a_cancel_pressed_in_a_step_reaches_the_operation_too(cx: &mut TestAppContext) {
+    let tracker = new_tracker(cx);
+    let operation = start(&tracker, "Cherry-picking…", OperationOptions::WRITE, cx);
+    let own = sgd_core::Cancel::new();
+    let step = operation.offer_cancel_of(own.clone());
+    cx.run_until_parked();
+    assert!(tracker.update(cx, |tracker, cx| tracker.cancel(cx)));
+    assert!(own.is_cancelled() && !operation.is_cancelled());
+    drop(step);
+    assert!(operation.is_cancelled());
+}
+
+/// A step that panics takes its token with it.
+#[gpui::test]
+fn a_step_that_panics_takes_its_token_with_it(cx: &mut TestAppContext) {
+    let tracker = new_tracker(cx);
+    let operation = start(&tracker, "Cherry-picking…", OperationOptions::WRITE, cx);
+    let own = sgd_core::Cancel::new();
+    let (handle, token) = (operation.clone(), own.clone());
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _step = handle.offer_cancel_of(token);
+        panic!("made for the test");
+    }));
+    assert!(ended.is_err());
+    cx.run_until_parked();
+    assert!(tracker.update(cx, |tracker, cx| tracker.cancel(cx)));
+    assert!(operation.is_cancelled() && !own.is_cancelled());
+}

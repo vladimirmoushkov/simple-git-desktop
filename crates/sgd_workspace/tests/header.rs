@@ -9,6 +9,8 @@
 //! the removal test (`AuthorByRepository`; `RemoteAuthentications` is checked).
 
 mod common;
+#[path = "common/large.rs"]
+mod large;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -37,6 +39,7 @@ use sgd_workspace::shell::{ShellOptions, ShellViewModel, TitleBarViewModel};
 use sgd_workspace::workflow::WorkspaceController;
 
 use common::{Sandbox, drain, head, pump, run};
+use large::{LARGE, LARGE_ID, LargeServer, large_file_server};
 
 // ---------------------------------------------------------------------------------------------- the harness
 
@@ -2289,86 +2292,7 @@ fn a_cancel_after_the_stash_brings_the_changes_back_or_names_the_stash(cx: &mut 
 // they were.
 
 /// The large file of `side`, and its id.
-const LARGE: &str = "large content\n";
-const LARGE_ID: &str = "ca27f3a1fa46b52b9b770c0f09ec44d48b0f6a1e6b0c8955b8ac1976b6d6c3cb";
 /// `ann:not-a-real-password`, as Basic has them.
-const LARGE_SIGN_IN: &str = "basic yw5uom5vdc1hlxjlywwtcgfzc3dvcmq=";
-
-#[derive(Clone, Copy, PartialEq)]
-enum LargeServer {
-    /// The server does not have the file.
-    Gone,
-    /// It begins to send the file and stops.
-    Stalls,
-    /// It wants a sign-in first.
-    SignIn,
-}
-
-/// A Git LFS server on this machine. The flag says that the file itself has been asked for.
-fn large_file_server(mode: LargeServer) -> (u16, Arc<std::sync::atomic::AtomicBool>) {
-    use std::io::{BufRead, BufReader, Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let asked: Arc<std::sync::atomic::AtomicBool> = Arc::default();
-    let flag = asked.clone();
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let flag = flag.clone();
-            std::thread::spawn(move || -> Option<()> {
-                let mut to = stream.try_clone().ok()?;
-                let mut from = BufReader::new(stream);
-                loop {
-                    let mut line = String::new();
-                    if from.read_line(&mut line).ok()? == 0 {
-                        return None;
-                    }
-                    let path = line.split_whitespace().nth(1)?.to_string();
-                    let (mut length, mut signed_in) = (0, false);
-                    loop {
-                        let mut header = String::new();
-                        from.read_line(&mut header).ok()?;
-                        let header = header.trim_end().to_ascii_lowercase();
-                        let Some((name, value)) = header.split_once(':') else { break };
-                        length = if name == "content-length" { value.trim().parse().ok()? } else { length };
-                        signed_in |= name == "authorization" && value.trim() == LARGE_SIGN_IN;
-                    }
-                    from.read_exact(&mut vec![0; length]).ok()?;
-                    let mut answer = |status: &str, extra: &str, body: &str, length: usize| {
-                        write!(to, "HTTP/1.1 {status}\r\n{extra}Content-Length: {length}\r\n\r\n{body}").ok()
-                    };
-                    let json = "Content-Type: application/vnd.git-lfs+json\r\n";
-                    if mode == LargeServer::SignIn && !signed_in {
-                        let extra = format!("{json}WWW-Authenticate: Basic realm=\"x\"\r\n");
-                        answer("401 No", &extra, "{}", 2)?;
-                    } else if path.ends_with("/objects/batch") {
-                        let what = match mode {
-                            LargeServer::Gone => "\"error\":{\"code\":404,\"message\":\"gone\"}".to_string(),
-                            _ => format!(
-                                "\"size\":{},\"actions\":{{\"download\":{{\"href\":\"http://127.0.0.1:{port}/object\"}}}}",
-                                LARGE.len()
-                            ),
-                        };
-                        let body =
-                            format!("{{\"transfer\":\"basic\",\"objects\":[{{\"oid\":\"{LARGE_ID}\",{what}}}]}}");
-                        answer("200 OK", json, &body, body.len())?;
-                    } else if path == "/object" {
-                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                        if mode == LargeServer::Stalls {
-                            answer("200 OK", "", &LARGE[..3], LARGE.len())?;
-                            std::thread::sleep(std::time::Duration::from_secs(20));
-                            return None;
-                        }
-                        answer("200 OK", "", LARGE, LARGE.len())?;
-                    } else {
-                        answer("404 Not Found", json, "{}", 2)?;
-                    }
-                }
-            });
-        }
-    });
-    (port, asked)
-}
-
 /// `main` and `side`; `side` has a large file, which only the server at `port` can give, and a file of its own that is
 /// ignored on `main`. With `changes`, the person has a staged, an unstaged and a new file on `main`.
 fn a_branch_with_a_large_file(sandbox: &Sandbox, port: u16, changes: bool) -> PathBuf {
@@ -2499,6 +2423,100 @@ fn a_sign_in_for_a_large_file_is_asked_before_anything_is_stashed(cx: &mut TestA
             assert_eq!(std::fs::read_to_string(main.join("big.bin")).unwrap(), LARGE, "{what}");
             assert_eq!(cli(&main, &["stash", "list"]).lines().count(), usize::from(changes && !bring), "{what}");
         }
+    }
+}
+
+/// A pull whose new commit has a large file, which only the server can give. The download comes after the fetch, before
+/// anything here is written.
+#[gpui::test]
+fn a_pull_downloads_large_files_and_leaves_everything_when_it_cannot(cx: &mut TestAppContext) {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Case {
+        Gone,
+        Cancelled,
+        SignInRefused,
+        SignInGiven,
+    }
+    for case in [Case::Gone, Case::Cancelled, Case::SignInRefused, Case::SignInGiven] {
+        let what = format!("{case:?}");
+        let sandbox = Sandbox::new(&format!("largepull{what}"));
+        let (port, asked) = large_file_server(match case {
+            Case::Gone => LargeServer::Gone,
+            Case::Cancelled => LargeServer::Stalls,
+            _ => LargeServer::SignIn,
+        });
+        let (origin, main) = published(&sandbox, &format!("largepull{what}"));
+        let other = clone_of(&sandbox, &origin, &format!("largepull{what}-other"));
+        // (no filter is set up there, so the pointer is stored as it is written)
+        let pointer =
+            format!("version https://git-lfs.github.com/spec/v1\noid sha256:{LARGE_ID}\nsize {}\n", LARGE.len());
+        sandbox.write(&other, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
+        cli(&other, &["add", ".gitattributes"]);
+        commit(&sandbox, &other, "big.bin", &pointer, "Big");
+        cli(&other, &["push", "--quiet", "origin", "main"]);
+        cli(&main, &["config", "lfs.url", &format!("http://127.0.0.1:{port}/r.git/info/lfs")]);
+        sandbox.write(&main, "staged.txt", "staged\n");
+        cli(&main, &["add", "staged.txt"]);
+        sandbox.write(&main, "new.txt", "new\n");
+        for (key, value) in [("filter.lfs.process", "git-lfs filter-process"), ("filter.lfs.required", "true")] {
+            cli(&main, &["config", key, value]);
+        }
+        let before = (cli(&main, &["rev-parse", "HEAD"]), as_left(&main));
+        let left = || (cli(&main, &["rev-parse", "HEAD"]), as_left(&main));
+        let (header, _git) = Header::opened_on(cx, &main, true);
+        let done = Rc::new(std::cell::Cell::new(false));
+        let _cancel = (case == Case::Cancelled).then(|| {
+            cx.update(|cx| {
+                cx.subscribe(&header.operations, move |tracker, _: &sgd_workspace::operations::OperationEvent, cx| {
+                    let running = tracker.read(cx).running().iter().find(|op| op.text().contains("ull"));
+                    if let Some(operation) = running.filter(|_| !done.replace(true)) {
+                        let (token, asked) = (operation.cancel_token().clone(), asked.clone());
+                        std::thread::spawn(move || {
+                            while !asked.load(std::sync::atomic::Ordering::SeqCst) {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                            token.cancel();
+                        });
+                    }
+                })
+            })
+        });
+        assert!(header.execute(cx, ids::PULL), "{what}");
+        if matches!(case, Case::SignInRefused | Case::SignInGiven) {
+            let dialog = header.dialog::<sgd_workspace::signin::CredentialsDialog>(cx);
+            assert_eq!(left(), before, "{what}: while the question is open");
+            if case == Case::SignInRefused {
+                header.cancel(cx, &dialog);
+            } else {
+                dialog.update(cx, |dialog, _| {
+                    dialog.set_username("ann");
+                    dialog.set_secret(sgd_workspace::secret::Secret::from_text("not-a-real-password"));
+                    dialog.set_save(false);
+                });
+                header.accept(cx, &dialog);
+            }
+        }
+        header.settle(cx);
+        match case {
+            Case::SignInGiven => {
+                assert!(!header.has_error(cx), "{what}: {}", header.error_details(cx));
+                assert_eq!(header.notice(cx).as_deref(), Some("Pull completed"), "{what}");
+                assert_eq!(std::fs::read_to_string(main.join("big.bin")).unwrap(), LARGE, "{what}");
+                assert_eq!(std::fs::read_to_string(main.join("new.txt")).unwrap(), "new\n", "{what}");
+                continue;
+            }
+            Case::Gone => {
+                assert!(header.has_error(cx), "{what}");
+                let said = header.error_details(cx);
+                assert!(said.contains("big.bin"), "{what}: {said}");
+            }
+            Case::Cancelled | Case::SignInRefused => {
+                assert!(!header.has_error(cx), "{what}: {}", header.error_details(cx));
+                assert_eq!(header.notice(cx).as_deref(), Some("Cancelled"), "{what}");
+            }
+        }
+        assert_eq!(left(), before, "{what}");
+        assert!(!main.join("big.bin").exists(), "{what}");
     }
 }
 

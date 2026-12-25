@@ -57,8 +57,14 @@ use std::path::Path;
 
 const OP: &str = "create a stash";
 const GITLINK: u32 = 0o160000;
-const WORDING: Wording =
-    Wording { verb: "stash", keep_advice: "", move_advice: "", during: "the stash was being made", ..Wording::SWITCH };
+const WORDING: Wording = Wording {
+    verb: "stash",
+    keep_advice: "",
+    move_advice: "",
+    spelling_advice: "Rename it on the disk to the repository's name, or commit it, and try again",
+    during: "the stash was being made",
+    ..Wording::SWITCH
+};
 
 /// `git stash` adds its own line after the sentence of a conversion that would not round-trip (`core.safecrlf=true`).
 fn with_note(error: anyhow::Error, note: &str) -> anyhow::Error {
@@ -315,14 +321,15 @@ pub(crate) fn push(
         }
     }
     // To save such a file as a new one and then to remove it would remove the tracked file.
-    match crate::same_names::tracked_otherwise(&txn.repo, &workdir, &untracked, &txn.index) {
-        Ok(None) => {}
-        Ok(Some((new, known))) => {
+    match crate::same_names::tracked_otherwise(&txn.repo, &workdir, &untracked, &txn.index).as_deref() {
+        Ok([]) => {}
+        Ok([(new, known), ..]) => {
             return Err(unsupported_error(
                 OP,
                 format!(
                     "'{new}' is listed as a new file, and on this disk it is the tracked file '{known}' under another \
-                     spelling. Nothing was changed. A stash without the new files works"
+                     spelling. Nothing was changed. Rename the file on the disk to '{known}' and try again. A stash \
+                     without the new files works if '{known}' has no changes"
                 ),
             ));
         }

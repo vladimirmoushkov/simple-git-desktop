@@ -11,15 +11,15 @@ use super::head::HeadLock;
 use super::index_txn::IndexTxn;
 use super::lock_owner::{self, SwitchOwner};
 use super::refs::HeadState;
-use super::sparse_move;
+use super::sparse_move::{Border, SKIP_WORKTREE, entry_without_stat};
 use super::worktree_guard::{self, MoveRequest, Wording};
-use super::worktree_writer::{GITLINK, Record, Token, Told, bare_entry, forget_record};
+use super::worktree_writer::{GITLINK, Record, Token, Told, forget_record};
 use crate::object_id::Format;
-use crate::process::{git_error, unsupported_error};
+use crate::process::git_error;
 use crate::{Cancel, Git, RepositoryLocation, WriteKind};
 use anyhow::Result;
-use git2::{Index, ObjectType, Oid, Repository, Tree};
-use std::collections::BTreeMap;
+use git2::{ObjectType, Oid, Repository, RepositoryState, Tree};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 /// How many files are named; the search ends there.
@@ -109,16 +109,22 @@ pub(crate) fn find(git: &Git, repo: &Repository, cancel: &Cancel) -> Result<Opti
     let removed = record.gone.iter().map(|path| (path, None));
     let mut written: Vec<_> = record.files.iter().map(|(path, entry)| (path, Some(*entry))).collect();
     written.sort_unstable_by_key(|(path, _)| *path);
-    for (path, new) in written.into_iter().chain(removed) {
+    let outside = record.outside.iter().map(|(path, new)| (path, *new));
+    let only_entries = record.files.len() + record.gone.len();
+    for (at, (path, new)) in written.into_iter().chain(removed).chain(outside).enumerate() {
         cancel.check()?;
         let old = in_head(path);
         if old == new {
             continue;
         }
         // (the index can be the other branch's where the file is not: then a commit would take it)
-        let staged = checkout_guards::exact_entry(&index, path).map(|entry| (entry.id, entry.mode));
+        let entry = checkout_guards::exact_entry(&index, path);
+        let staged = entry.as_ref().map(|entry| (entry.id, entry.mode));
+        // (in a sparse checkout a file that is left out is not one that the switch removed)
+        let left_out = entry.is_some_and(|entry| entry.flags_extended & SKIP_WORKTREE != 0) && !look.is_there(path);
         let stands = match new {
             _ if found.target.is_some() && staged == new => true,
+            _ if at >= only_entries || left_out => false,
             None => is_gone(&look, &record, path),
             Some(new) if look.holds(path, new)? => true,
             // (what the person changed after it was written is on top of the other branch's text)
@@ -147,6 +153,25 @@ pub(crate) fn refuse(git: &Git, repo: &Repository, cancel: &Cancel) -> Result<()
     }
 }
 
+/// [`refuse`] for a write that takes or moves what is in the folder, the index or HEAD. A merge or a pick that is in progress
+/// can always be ended.
+pub(crate) fn before_write(git: &Git, repo: &Repository, cancel: &Cancel) -> Result<()> {
+    if repo.state() != RepositoryState::Clean {
+        return Ok(());
+    }
+    refuse(git, repo, cancel)
+}
+
+/// A switch to any other branch than the one the stopped switch was going to would carry that one's files along.
+pub(crate) fn refuse_another(git: &Git, repo: &Repository, name: &str, cancel: &Cancel) -> Result<()> {
+    match find(git, repo, cancel)? {
+        Some(stopped) if stopped.target.as_deref().is_some_and(|target| target != name) => {
+            Err(git_error(format!("{stopped} Nothing was changed."), 1))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The refusal of a second try to go to `target`, which `error` is: with what can be done when files were changed since the
 /// first one stopped and it is not known whether that was on `target`'s text (after a kill).
 pub(crate) fn explained(git: &Git, repo: &Repository, target: &str, error: anyhow::Error) -> anyhow::Error {
@@ -168,20 +193,24 @@ pub(crate) fn explained(git: &Git, repo: &Repository, target: &str, error: anyho
     }
 }
 
-fn set_entries(index: &mut Index, entries: &[(&str, Option<(Oid, u32)>)]) -> Result<()> {
+/// `outside`: the paths whose entries have no file on the disk.
+fn set_entries(txn: &mut IndexTxn, entries: &[(&str, Option<(Oid, u32)>)], outside: &HashSet<&str>) -> Result<()> {
     // What goes comes first: a file can be in the way of a folder.
     let (come, go): (Vec<_>, Vec<_>) = entries.iter().partition(|(_, entry)| entry.is_some());
-    for (path, entry) in go.into_iter().chain(come) {
-        if checkout_guards::exact_entry(index, path).map(|now| (now.id, now.mode)) == entry {
-            continue;
+    // (no look at the objects: a file of the other branch can be missing, and nothing of it is needed)
+    txn.without_repository(|index| {
+        for (path, entry) in go.into_iter().chain(come) {
+            if checkout_guards::exact_entry(index, path).map(|now| (now.id, now.mode)) == entry {
+                continue;
+            }
+            match entry {
+                Some(entry) => index.add(&entry_without_stat(path, entry, outside.contains(path)))?,
+                None => index.remove(Path::new(path), 0)?,
+            }
         }
-        match entry {
-            Some(entry) => index.add(&bare_entry(path, entry)),
-            None => index.remove(Path::new(path), 0),
-        }
-        .map_err(|e| super::fatal(&e))?;
-    }
-    Ok(())
+        Ok(())
+    })
+    .map_err(|e| super::fatal(&e))
 }
 
 /// Whether what the switch removed at `path` is not there: nothing is, or the folder with the files that it put there.
@@ -200,12 +229,6 @@ pub(crate) fn go_back(git: &Git, location: &RepositoryLocation, cancel: &Cancel)
     cancel.check()?;
     let repo = super::open_for_write(git, location, BACK)?;
     super::interrupted_merge::before_write(&repo, BACK)?;
-    if sparse_move::is_on(&repo, BACK)? {
-        return Err(unsupported_error(
-            BACK,
-            "this checkout is sparse; discard the changes of the files instead; nothing was changed".to_string(),
-        ));
-    }
     let head = HeadState::read(&repo)?;
     let mut owner = SwitchOwner::claim(repo.path(), BACK)?;
     let lock = HeadLock::take(&repo, BACK)?;
@@ -252,13 +275,27 @@ pub(crate) fn go_back(git: &Git, location: &RepositoryLocation, cancel: &Cancel)
                 entries.push((path, new));
                 changes.push(Change { path: path.to_string(), old: new, new: old });
             } else {
-                if !submodule && !is(old)? {
+                // (a file that a sparse checkout leaves out is not there, and that is no change)
+                let entry = checkout_guards::exact_entry(&txn.index, path);
+                let left_out = entry.is_some_and(|entry| entry.flags_extended & SKIP_WORKTREE != 0);
+                if !submodule && !(left_out && !look.is_there(path)) && !is(old)? {
                     left.push(format!("{path} was changed after the switch stopped, and stays as you have it"));
                 }
                 entries.push((path, old));
             }
         }
+        // (nothing is on the disk of these: the entry goes back where the switch has saved its own)
+        for (path, new) in &record.outside {
+            let old = entry_of(tree.as_ref(), path);
+            let staged = checkout_guards::exact_entry(&txn.index, path).map(|entry| (entry.id, entry.mode));
+            if old != *new && staged == *new {
+                is_saved = true;
+                entries.push((path, *new));
+                changes.push(Change { path: path.clone(), old: *new, new: old });
+            }
+        }
     }
+    let outside: HashSet<&str> = record.outside.iter().map(|(path, _)| path.as_str()).collect();
     let request = MoveRequest {
         git,
         location,
@@ -269,22 +306,24 @@ pub(crate) fn go_back(git: &Git, location: &RepositoryLocation, cancel: &Cancel)
     };
     // The proof is that of any move: the index it sees is as the switch leaves it for the files that go back, and as HEAD
     // has it for the others. (That index is not saved.)
-    let prove = |txn: &mut IndexTxn| -> Result<Token> {
-        set_entries(&mut txn.index, &entries)?;
-        Ok(worktree_guard::prove_move(&request, &txn.repo, &txn.index)?.of_way_back())
+    let prove = |txn: &mut IndexTxn| -> Result<(Token, Option<Border>)> {
+        set_entries(txn, &entries, &outside)?;
+        let border = Border::plan(txn, &changes, BACK)?;
+        let token = worktree_guard::prove_move_across(&request, &txn.repo, &txn.index, border.as_ref())?;
+        Ok((token.of_way_back(), border))
     };
-    let mut token = prove(&mut txn)?;
+    let (mut token, mut border) = prove(&mut txn)?;
     if is_saved {
         // The switch had saved its index. HEAD's is saved before the first file goes back: a stop on the way then leaves what
         // a switch leaves that stopped among the files, and both ways stay open.
         let of_head: Vec<_> = entries.iter().map(|(path, _)| (*path, entry_of(tree.as_ref(), path))).collect();
-        set_entries(&mut txn.index, &of_head)?;
+        set_entries(&mut txn, &of_head, &outside)?;
         txn.commit().map_err(|error| {
             git_error(format!("fatal: the index could not be saved ({}); nothing was changed", error.message()), 128)
         })?;
         txn = IndexTxn::begin(&super::resolved_folder(repo.path()), BACK)?;
         owner.locked_index(&repo.path().join("index.lock"))?;
-        token = prove(&mut txn)?;
+        (token, border) = prove(&mut txn)?;
     }
     cancel.check()?;
     let again = |what: String| {
@@ -301,13 +340,18 @@ pub(crate) fn go_back(git: &Git, location: &RepositoryLocation, cancel: &Cancel)
         }
     };
     txn.mark_fresh(applied.written.iter().cloned());
-    txn.commit_if_changed().map_err(|error| {
+    let settled = border.map_or(Ok(()), |border| border.settle(&mut txn));
+    settled.and_then(|()| txn.commit_if_changed()).map_err(|error| {
         again(format!("The files were put back, but the index could not be saved ({}).", error.message()))
     })?;
     let index = repo.index().map_err(|e| super::fatal(&e))?;
     let look = worktree_guard::AsWritten::new(git, &repo, &index, BACK, &Cancel::new())?;
     let mut stuck = Vec::new();
     for change in &changes {
+        let entry = checkout_guards::exact_entry(&index, &change.path);
+        if entry.is_some_and(|entry| entry.flags_extended & SKIP_WORKTREE != 0) {
+            continue;
+        }
         let still = match change.old {
             Some(new) => look.holds(&change.path, new)?,
             None => !look.is_there(&change.path),
@@ -349,10 +393,18 @@ impl Git {
         if found.is_none()
             && let Some(before) = before
             && before.windows(6).any(|word| word == b"\nto - ")
-            && !lock_owner::is_running(repo.path())
-            && record() == Some(before)
+            && !self.write_in_progress(location)
+            && !lock_owner::is_owned(repo.path())
         {
-            super::worktree_writer::forget_record(&location.git_directory);
+            // Under the lock of the writes of this app and as the owner of a switch: another try of the same switch writes
+            // the same bytes. Whoever is at work now leaves the record there, and the next look asks again.
+            let _ = self.in_write_lock(location, WriteKind::Switch, cancel, None, || {
+                let _owner = SwitchOwner::claim(repo.path(), OP)?;
+                if record() == Some(before) {
+                    super::worktree_writer::forget_record(&location.git_directory);
+                }
+                Ok(())
+            });
         }
         Ok(found)
     }

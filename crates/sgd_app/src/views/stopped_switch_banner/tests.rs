@@ -11,17 +11,24 @@ use common::run;
 
 /// `side` changes base.txt; the switch to it stopped after that file was written.
 fn stopped(name: &str) -> (Sandbox, PathBuf) {
+    stopped_between(name, "main", "side")
+}
+
+fn stopped_between(name: &str, from: &str, to: &str) -> (Sandbox, PathBuf) {
     let sandbox = Sandbox::new(name);
     let checkout = sandbox.repository("found", &[("base.txt", "base\n"), ("mine.txt", "mine\n")]);
-    run(&checkout, &["switch", "--quiet", "-c", "side"]);
+    if from != "main" {
+        run(&checkout, &["branch", "-m", from]);
+    }
+    run(&checkout, &["switch", "--quiet", "-c", to]);
     sandbox.write(&checkout, "base.txt", "side\n");
     sandbox.commit(&checkout, "Side");
-    run(&checkout, &["switch", "--quiet", "main"]);
+    run(&checkout, &["switch", "--quiet", from]);
     sandbox.write(&checkout, "mine.txt", "changed\n");
     let git = sgd_core::Git::native(Vec::new());
     let location = git.open(&checkout).unwrap();
     sgd_core::native_write::set_failpoint(Some(Box::new(|at| (at == "index:install").then_some(false))));
-    let answer = git.switch_noticing(&location, "side", None, &sgd_core::Cancel::new());
+    let answer = git.switch_noticing(&location, to, None, &sgd_core::Cancel::new());
     sgd_core::native_write::set_failpoint(None);
     assert!(answer.unwrap_err().to_string().contains("stopped halfway"));
     (sandbox, checkout)
@@ -52,7 +59,7 @@ fn a_stopped_switch_is_finished_with_the_keyboard(cx: &mut TestAppContext) {
     let banner = view.shell.read_with(&view.cx, |shell, _| shell.stopped_switch().clone());
     assert_eq!(
         banner.read_with(&view.cx, |banner, _| stopped_switch_text(banner.stopped().unwrap())),
-        "The switch to side stopped halfway. Some files already belong to side and show as changes: base.txt."
+        "The switch to side stopped halfway. Some files already belong to that branch and show as changes: base.txt."
     );
     assert!(view.tab_to("Finish switching to side"));
     view.press("enter");
@@ -102,4 +109,24 @@ fn a_record_without_a_name_is_told_without_a_button(cx: &mut TestAppContext) {
     std::fs::write(&record, old.concat()).unwrap();
     let mut view = open(cx, &checkout);
     assert!(view.bounds("stopped-switch:finish").is_none() && view.bounds("stopped-switch:go-back").is_none());
+}
+
+/// Long names in the smallest window: both buttons are inside it, the sentence keeps room beside them, and the band leaves the
+/// window to the files.
+#[sgd_selfcheck_macros::view_test]
+fn long_branch_names_leave_room_for_the_sentence(cx: &mut TestAppContext) {
+    let from = "release/2027-spring-with-the-long-name-of-a-team";
+    let to = "feature/customer-portal-rework-with-a-very-long-branch-name-that-does-not-fit-anywhere";
+    let (_sandbox, checkout) = stopped_between("stopped_long", from, to);
+    let mut view = open(cx, &checkout);
+    view.cx.simulate_resize(gpui::size(gpui::px(1040.), gpui::px(608.)));
+    view.settle();
+    let text = view.bounds("stopped-switch:text").unwrap();
+    let (finish, back) =
+        (view.bounds("stopped-switch:finish").unwrap(), view.bounds("stopped-switch:go-back").unwrap());
+    assert!(text.size.width > gpui::px(400.) && text.size.height < gpui::px(100.), "{text:?}");
+    assert!(text.right() <= finish.left() && finish.right() <= back.left(), "{text:?} {finish:?} {back:?}");
+    assert!(back.right() <= gpui::px(1040.), "{back:?}");
+    // the whole name is what a screen reader hears
+    assert!(view.tab_to(&format!("Finish switching to {to}")));
 }

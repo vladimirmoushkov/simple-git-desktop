@@ -28,8 +28,13 @@ pub(super) const SKIP_WORKTREE: u16 = 0x4000;
 pub(super) fn refuse_names_behind_a_link(workdir: &Path, index: &Index, operation: &str) -> Result<()> {
     // the entries of a folder follow each other
     let mut last: Option<(String, Option<String>)> = None;
-    for entry in index.iter().filter(|entry| entry.flags_extended & SKIP_WORKTREE != 0) {
-        let Ok(path) = std::str::from_utf8(&entry.path) else { continue };
+    for entry in index
+        .views()
+        .map_err(|error| super::fatal(&error))?
+        .iter()
+        .filter(|entry| entry.flags_extended() & SKIP_WORKTREE != 0)
+    {
+        let Ok(path) = std::str::from_utf8(entry.path()) else { continue };
         let Some((folder, _)) = path.rsplit_once('/') else { continue };
         if last.as_ref().is_none_or(|(known, _)| known != folder) {
             last = Some((folder.to_string(), super::leading_link::leading_link(workdir, path)));
@@ -125,23 +130,29 @@ impl Border {
         let mut open: HashMap<&str, &Change> = changes.iter().map(|change| (change.path.as_str(), change)).collect();
         // the bits that the index file has, read when a submodule outside asks for them
         let mut before: Option<Index> = None;
-        for entry in txn.index.iter().filter(|entry| (entry.flags >> 12) & 3 == 0) {
-            let has_bit = entry.flags_extended & SKIP_WORKTREE != 0;
-            let inside = rules.contains(&entry.path);
-            let Ok(path) = std::str::from_utf8(&entry.path) else {
+        for entry in txn
+            .index
+            .views()
+            .map_err(|error| super::fatal(&error))?
+            .iter()
+            .filter(|entry| (entry.flags() >> 12) & 3 == 0)
+        {
+            let has_bit = entry.flags_extended() & SKIP_WORKTREE != 0;
+            let inside = rules.contains(entry.path());
+            let Ok(path) = std::str::from_utf8(entry.path()) else {
                 if inside == has_bit {
                     return Err(unsupported_error(
                         operation,
                         format!(
                             "'{}' is not valid UTF-8 text and would have to come or go; nothing was changed",
-                            String::from_utf8_lossy(&entry.path)
+                            String::from_utf8_lossy(entry.path())
                         ),
                     ));
                 }
                 continue;
             };
             let change = open.remove(path);
-            let now = (entry.id, entry.mode);
+            let now = (entry.id(), entry.mode());
             let target = change.map_or(Some(now), |change| change.new);
             match (inside, has_bit) {
                 (true, false) => border.changes.extend(change.cloned()),
@@ -165,7 +176,7 @@ impl Border {
                         border.changes.push(Change { path: path.to_string(), old: None, new: target });
                     }
                 },
-                (false, false) if entry.mode == GITLINK && holds_something(&workdir.join(path)) => {
+                (false, false) if entry.mode() == GITLINK && holds_something(&workdir.join(path)) => {
                     // the folder of a submodule stays with all it holds; the entry has the bit when it had it in the file
                     if before.is_none() {
                         let ids = super::format_of(&txn.repo)?;
@@ -196,6 +207,11 @@ impl Border {
         }
         border.changes.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(Some(border))
+    }
+
+    /// The entries that the move changes without a look at the disk, with what each becomes.
+    pub(super) fn outside(&self) -> Vec<(String, Option<Target>)> {
+        self.settled.iter().map(|(path, target, _)| (path.clone(), *target)).collect()
     }
 
     /// What the move does to files.

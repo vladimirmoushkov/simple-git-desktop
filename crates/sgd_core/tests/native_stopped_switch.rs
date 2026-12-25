@@ -529,3 +529,236 @@ fn a_new_change_after_a_stop_is_stashed() {
         }
     }
 }
+
+/// `other` changes only `mine.txt`, which the switch to `side` does not touch; `main` has it changed too, so that a merge or
+/// a pick of `other` stops on a conflict.
+fn with_other(name: &str) -> Case {
+    let case = Case::new(name);
+    case.git(&["switch", "-q", "-c", "other"]);
+    case.write("mine.txt", "of other\n");
+    case.commit("other");
+    case.git(&["switch", "-q", "main"]);
+    case.write("mine.txt", "of main again\n");
+    case.commit("second");
+    case.git(&["switch", "-q", "side"]);
+    case.write("mine.txt", "of main again\n");
+    case.commit("the same");
+    case.git(&["switch", "-q", "main"]);
+    case
+}
+
+/// `far.git` is `origin`, one commit ahead of `main`.
+fn with_origin(case: &Case) {
+    let far = case.folder.with_file_name("far.git");
+    let far = far.to_str().unwrap();
+    case.git(&["clone", "-q", "--bare", ".", far]);
+    case.git(&["remote", "add", "origin", far]);
+    let ahead = case.git(&["commit-tree", "-p", "main", "-m", "ahead", "main^{tree}"]);
+    case.git(&["push", "-q", "origin", &format!("{}:refs/heads/main", ahead.trim())]);
+    case.git(&["config", "branch.main.remote", "origin"]);
+    case.git(&["config", "branch.main.merge", "refs/heads/main"]);
+    case.git(&["update-ref", "refs/remotes/origin/main", "main"]);
+}
+
+fn write_a_commit(case: &Case) -> anyhow::Result<()> {
+    case.engine().commit(&case.at(), "mine", None, None, &Cancel::new())
+}
+
+type Write = (&'static str, fn(&Case) -> anyhow::Result<()>);
+
+/// The writes that take what is in the folder or the index, or that move HEAD away from under it.
+const REFUSED: [Write; 7] = [
+    ("commit", write_a_commit),
+    ("undo", |case| {
+        let head = case.git(&["rev-parse", "HEAD"]);
+        case.engine().undo_commit(&case.at(), "main", head.trim()).map(drop)
+    }),
+    ("merge", |case| {
+        let head = case.git(&["rev-parse", "HEAD"]);
+        case.engine().merge_branch(&case.at(), "main", head.trim(), "other", None, &Cancel::new())
+    }),
+    ("cherry-pick", |case| {
+        let id = case.git(&["rev-parse", "other"]).trim().to_string();
+        case.engine().cherry_pick(&case.at(), &[id], &Default::default(), None, &Cancel::new()).map(drop)
+    }),
+    ("pull", |case| case.engine().pull(&case.at(), None)),
+    ("switch to a third branch", |case| case.switch("other").map(drop)),
+    ("add a submodule", |case| {
+        let far = case.git(&["remote", "get-url", "origin"]);
+        case.engine().add_submodule(&case.at(), far.trim(), "sub", None, None, &Cancel::new()).map(drop)
+    }),
+];
+
+#[test]
+fn no_write_takes_the_files_of_a_stopped_switch() {
+    for step in SWITCH_STEPS {
+        let case = with_other("stopped_writes");
+        with_origin(&case);
+        case.stop_switch(step);
+        let before = (case.all(), case.git(&["for-each-ref"]));
+        for (what, write) in REFUSED {
+            let said = write(&case).expect_err(what).to_string();
+            assert!(said.contains("The switch to 'side' stopped halfway"), "{step}, {what}: {said}");
+            assert!(said.contains("switch to 'side' again. Or go back to 'main'"), "{step}, {what}: {said}");
+            assert!((case.all(), case.git(&["for-each-ref"])) == before, "{step}, {what}: something was changed");
+        }
+        case.switch("side").unwrap_or_else(|error| panic!("{step}: {error:#}"));
+        assert_eq!(case.status(), "", "{step}");
+        case.write("mine.txt", "after\n");
+        case.git(&["add", "mine.txt"]);
+        write_a_commit(&case).unwrap_or_else(|error| panic!("{step}: {error:#}"));
+    }
+}
+
+/// Reading, staging, a new branch, a fetch and a push take nothing of the other branch along, and both ways stay open.
+#[test]
+fn what_takes_no_files_along_is_free_after_a_stop() {
+    for back in [false, true] {
+        for step in SWITCH_STEPS {
+            let case = with_other("stopped_free");
+            with_origin(&case);
+            case.stop_switch(step);
+            let (git, at) = (case.engine(), case.at());
+            git.fetch(&at, &Cancel::new(), None).unwrap_or_else(|error| panic!("{step}: {error:#}"));
+            assert_ne!(case.git(&["rev-parse", "origin/main"]), case.git(&["rev-parse", "main"]), "{step}");
+            git.push(&at, "other", Some("origin"), None).unwrap_or_else(|error| panic!("{step}: {error:#}"));
+            case.write("own.txt", "own\n");
+            let own: Vec<_> = git.status(&at).unwrap().changes.into_iter().filter(|c| c.path == "own.txt").collect();
+            assert_eq!(own.len(), 1, "{step}");
+            git.stage_cancellable(&at, &own, &Cancel::new()).unwrap_or_else(|error| panic!("{step}: {error:#}"));
+            assert_eq!(case.git(&["ls-files", "own.txt"]), "own.txt\n", "{step}");
+            let own: Vec<_> = git.status(&at).unwrap().changes.into_iter().filter(|c| c.path == "own.txt").collect();
+            git.unstage(&at, &own).unwrap_or_else(|error| panic!("{step}: {error:#}"));
+            assert_eq!(case.git(&["ls-files", "own.txt"]), "", "{step}");
+            assert_eq!(case.stopped().expect(step).target.as_deref(), Some("side"), "{step}");
+            if back {
+                git.leave_stopped_switch(&at, &Cancel::new()).unwrap_or_else(|error| panic!("{step}: {error:#}"));
+            } else {
+                case.switch("side").unwrap_or_else(|error| panic!("{step}: {error:#}"));
+            }
+            assert_eq!(case.status(), "?? own.txt\n", "{step}");
+        }
+    }
+}
+
+#[test]
+fn an_out_of_date_record_refuses_no_write() {
+    for (what, write) in REFUSED {
+        let case = with_other("stopped_old_writes");
+        with_origin(&case);
+        case.stop_switch("worktree:index");
+        let record = std::fs::read(case.record()).unwrap();
+        case.git(&["reset", "-q", "--hard"]);
+        case.git(&["clean", "-q", "-f", "-d"]);
+        std::fs::write(case.record(), record).unwrap();
+        if what == "commit" {
+            case.write("mine.txt", "new\n");
+            case.git(&["add", "mine.txt"]);
+        }
+        if let Err(error) = write(&case) {
+            assert!(!format!("{error:#}").contains("halfway"), "{what}: {error:#}");
+            // (these two stop on their conflict, and Git's test transport may be off for a submodule)
+            assert!(["merge", "cherry-pick", "add a submodule"].contains(&what), "{what}: {error:#}");
+        }
+    }
+}
+
+/// A merge or a pick that Git started on top of a stopped switch: it can be ended and aborted, whatever the record says.
+#[test]
+fn a_merge_or_a_pick_in_progress_can_always_be_ended() {
+    for pick in [false, true] {
+        for end in ["abort", "commit", "continue", "skip"] {
+            if !pick && matches!(end, "continue" | "skip") {
+                continue;
+            }
+            let what = format!("{} {end}", if pick { "pick" } else { "merge" });
+            let case = with_other("stopped_merge");
+            case.stop_switch("worktree:index");
+            let start: &[&str] = if pick { &["cherry-pick", "other"] } else { &["merge", "-q", "other"] };
+            let done = common::command().current_dir(&case.folder).args(start).output().unwrap();
+            assert!(!done.status.success() && !case.git(&["ls-files", "-u"]).is_empty(), "{what}: no conflict");
+            let (git, at, cancel) = (case.engine(), case.at(), Cancel::new());
+            if matches!(end, "commit" | "continue") {
+                case.write("mine.txt", "of both\n");
+                case.git(&["add", "mine.txt"]);
+            }
+            match end {
+                "abort" if pick => git.abort_cherry_pick(&at, None, &cancel),
+                "abort" => git.abort_merge(&at, &[], None, &cancel).map(drop),
+                "continue" => git.continue_cherry_pick(&at, None, &cancel).map(drop),
+                "skip" => git.skip_cherry_pick(&at, None, &cancel).map(drop),
+                _ => write_a_commit(&case),
+            }
+            .unwrap_or_else(|error| panic!("{what}: {error:#}"));
+            assert_eq!(case.git(&["ls-files", "-u"]), "", "{what}");
+            for state in ["MERGE_HEAD", "CHERRY_PICK_HEAD"] {
+                assert!(!case.folder.join(".git").join(state).exists(), "{what}: {state}");
+            }
+            assert!(!case.folder.join(".git").join("sgd-written-switch").exists(), "{what}");
+            assert_eq!(case.stopped().expect(&what).target.as_deref(), Some("side"), "{what}");
+            assert!(write_a_commit(&case).unwrap_err().to_string().contains("halfway"), "{what}");
+            git.leave_stopped_switch(&at, &cancel).unwrap_or_else(|error| panic!("{what}: {error:#}"));
+            assert_eq!(case.status(), "", "{what}");
+        }
+    }
+}
+
+/// A look that finds the record out of date leaves it there while somebody else owns a switch of this checkout.
+#[test]
+fn an_out_of_date_record_stays_while_a_switch_is_owned() {
+    let case = Case::new("stopped_owned");
+    case.stop_switch("worktree:index");
+    let record = std::fs::read(case.record()).unwrap();
+    case.git(&["reset", "-q", "--hard"]);
+    case.git(&["clean", "-q", "-f", "-d"]);
+    std::fs::write(case.record(), &record).unwrap();
+    let owner = case.folder.join(".git").join("sgd-switch-owner");
+    std::fs::write(&owner, "somebody\n").unwrap();
+    assert_eq!(case.stopped(), None);
+    assert_eq!(std::fs::read(case.record()).unwrap(), record);
+    std::fs::remove_file(&owner).unwrap();
+    assert_eq!(case.stopped(), None);
+    assert!(!case.record().exists() && !owner.exists());
+}
+
+/// Git's status says nothing of an ignored file, also when the switch wrote it: the record does, so nothing is applied on it.
+#[test]
+fn an_ignored_file_that_the_switch_wrote_keeps_a_stash_away() {
+    let case = Case::new("stopped_only_ignored");
+    std::fs::write(case.folder.join(".git/info/exclude"), "added.txt\n").unwrap();
+    case.write("mine.txt", "in the stash\n");
+    case.git(&["stash", "push", "-q", "-m", "before"]);
+    case.stop_switch("worktree:index");
+    for path in ["a.txt", "deep/b.txt", "gone.txt"] {
+        case.git(&["checkout", "-q", "--", path]);
+    }
+    assert_eq!((case.status(), case.read("added.txt")), (String::new(), "added.txt of side\n".to_string()));
+    let before = case.all();
+    let said = case.engine().apply_stash(&case.at(), &case.newest(), true, &Cancel::new()).unwrap_err().to_string();
+    assert!(said.contains("stopped halfway") && said.contains("added.txt"), "{said}");
+    assert!(case.all() == before);
+}
+
+/// A squash writes commits of files that are in commits already, and HEAD's files stay the same ones.
+#[test]
+fn a_squash_after_a_stop_takes_nothing_along() {
+    for step in SWITCH_STEPS {
+        let case = Case::new("stopped_squash");
+        for text in ["one\n", "two\n"] {
+            case.write("own.txt", text);
+            case.commit(text.trim());
+        }
+        case.stop_switch(step);
+        let ids: Vec<String> = case.git(&["rev-list", "-2", "HEAD"]).lines().map(String::from).collect();
+        let (files, tree) = (case.all(), case.git(&["rev-parse", "HEAD^{tree}"]));
+        case.engine()
+            .squash_commits(&case.at(), "main", &ids[0], &ids, "both", None)
+            .unwrap_or_else(|error| panic!("{step}: {error:#}"));
+        assert_eq!(case.git(&["rev-parse", "HEAD^{tree}"]), tree, "{step}");
+        assert_eq!(case.git(&["rev-list", "--count", "HEAD"]), "2\n", "{step}");
+        assert!(case.all() == files, "{step}: the folder or the index was changed");
+        assert_eq!(case.stopped().expect(step).target.as_deref(), Some("side"), "{step}");
+        case.switch("side").unwrap_or_else(|error| panic!("{step}: {error:#}"));
+        assert_eq!(case.status(), "", "{step}");
+    }
+}

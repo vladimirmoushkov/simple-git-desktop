@@ -431,6 +431,11 @@ fn a_name_that_is_taken_in_the_repository_is_answered_as_by_git() {
                 assert!(!ours.2.iter().any(|found| found.starts_with("nowhere")), "{:?}", ours.2);
                 continue;
             }
+            // (and Git refuses there where an empty folder of the template meets a file; on Linux and Windows it goes on, as ours)
+            if cfg!(target_os = "macos") && *taken == "file" && template == &bare && !theirs.0 && ours.0 {
+                assert_eq!((&theirs.1, &theirs.2), (&ours.1, &ours.2), "nothing is brought, by neither");
+                continue;
+            }
             assert_eq!(theirs, ours, "{}, {taken}", template.display());
             answers.insert((theirs.0, theirs.2.len()));
         }

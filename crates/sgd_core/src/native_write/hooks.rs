@@ -386,7 +386,7 @@ impl HookSet {
     /// The hooks Git would run. Refuses `operation` when `core.hooksPath` names a folder that cannot be told, and when a
     /// `hook.<name>` setting is one that stops Git.
     pub fn locate(git: &Git, repo: &Repository, operation: &str) -> Result<HookSet> {
-        let working = repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf();
+        let working = as_a_shell_enters(repo.workdir().unwrap_or_else(|| repo.path()));
         let directory = configured_folder(git, repo).map_err(|reason| {
             unsupported_error(
                 operation.to_string(),
@@ -835,6 +835,17 @@ pub(super) fn repository_environment(
     if git_dir != common_dir || !working.join(".git").is_dir() {
         // (`components` leaves the last separator out)
         command.env("GIT_DIR", with_slashes(&git_dir.components().collect::<PathBuf>()));
+    }
+}
+
+/// `folder` with the separators of the system. On Windows the `pwd` of a hook depends on them where the shell of Git has
+/// a name of its own for a folder (`/tmp`): it says that name for `C:\...`, and `/c/...` for the `C:/...` of libgit2.
+/// (`native_configured_hooks_run.rs`, `the_folder_of_a_hook_has_the_name_it_has_under_git`.)
+fn as_a_shell_enters(folder: &Path) -> PathBuf {
+    use std::path::{Component, Prefix};
+    match folder.components().next() {
+        Some(Component::Prefix(drive)) if matches!(drive.kind(), Prefix::Disk(_)) => folder.components().collect(),
+        _ => folder.to_path_buf(),
     }
 }
 

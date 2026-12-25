@@ -253,10 +253,7 @@ fn an_edit_with_its_times_put_back_is_kept_at_whatever_step_it_is_made() {
         done.unwrap();
         let steps = steps.borrow().clone();
         assert!(!steps.is_empty(), "{action}");
-        // (what is as young as the index or as the engine's stamp is read again, and is not any more when it is the turn of the
-        // case: `config`, `HEAD`, and `m`, the file of the last commit)
-        let left_out = ["worktree:write:f", "open:config", "open:HEAD", "open:m"];
-        let steps = steps.into_iter().filter(|step| !left_out.contains(&step.as_str()));
+        let steps = steps.into_iter().filter(|step| step != "worktree:write:f");
         for step in ["(the lock of the index)".to_string()].into_iter().chain(steps) {
             cases.extend(settings.map(|with| (step.clone(), case(action, ("edited", true), with))));
         }
@@ -287,7 +284,11 @@ fn an_edit_with_its_times_put_back_is_kept_at_whatever_step_it_is_made() {
         let engine = by_engine(case);
         sgd_core::native_write::index_txn::set_before_lock_hook(None);
         sgd_core::native_write::set_failpoint(None);
-        if !edited.get() {
+        // (what is as young as the index or as the engine's stamp is read again, and it depends on the second whether another
+        // file than `f` still is when it is the turn of the case)
+        if !edited.get() && at.starts_with("open:") && at != "open:f" {
+            println!("{}, at {at}: not read again this time", case.name());
+        } else if !edited.get() {
             lost.push(format!("{}, at {at}: the step was not met, nothing was tried", case.name()));
         } else if read(&case.pair.native, "f") != "mine\n" {
             lost.push(format!("{}, at {at}: {engine:?}", case.name()));

@@ -233,6 +233,8 @@ const LOSSY: &[Place] = &[
     ("native_write/path_removal.rs", "shown", 1, SHOWN),
     ("native_write/path_removal.rs", "spelled_exactly", 2, SHOWN),
     ("native_write/path_removal.rs", "wide", 1, WINDOWS),
+    ("native_write/path_removal/held_walk.rs", "above_changed", 1, SHOWN),
+    ("native_write/path_removal/held_walk.rs", "empty", 1, SHOWN),
     ("native_write/pick.rs", "abort_cherry_pick", 1, SHOWN),
     ("native_write/pick.rs", "no_way_back", 1, SHOWN),
     ("native_write/pick.rs", "staged_beside_conflicts", 1, "both sides are made alike, and only a notice rests on it"),

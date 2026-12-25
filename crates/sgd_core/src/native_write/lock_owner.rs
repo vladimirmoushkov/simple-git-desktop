@@ -464,6 +464,11 @@ fn lock_is_owners(git_dir: &Path, name: &str, owner: &Owner) -> bool {
     true
 }
 
+/// Whether an owner file is there, a running switch's or a dead one's.
+pub(super) fn is_owned(git_dir: &Path) -> bool {
+    std::fs::symlink_metadata(git_dir.join(OWNER)).is_ok()
+}
+
 /// Whether a switch is running in the Git folder `git_dir`, as far as its owner file tells.
 pub(super) fn is_running(git_dir: &Path) -> bool {
     read_owner(&git_dir.join(OWNER)).is_some_and(|owner| !owner_gone(&owner))

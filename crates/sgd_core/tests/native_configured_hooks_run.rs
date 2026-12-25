@@ -84,26 +84,31 @@ struct Both {
     folders: [PathBuf; 2],
     well: [bool; 2],
     notes: [String; 2],
+    /// How Git ended, and its words.
+    git_said: String,
     error: Option<anyhow::Error>,
 }
 
 fn both(sb: &Sandbox, what: &str, prepare: impl Fn(&Path, &str), command: &[&str], act: Act) -> Both {
     let folders = ["git", "engine"].map(|side| sb.path(&format!("{what}-{side}")).join("work"));
     let mut well = [false; 2];
-    let mut error = None;
+    let (mut error, mut git_said) = (None, String::new());
     let notes = [0, 1].map(|side| {
         let (dir, note) = (&folders[side], folders[side].with_file_name("note"));
         repository(dir);
         prepare(dir, &slashes(&note));
         let _ = std::fs::remove_file(&note);
         match side {
-            0 => well[0] = git_try(dir, command).ok(),
+            0 => {
+                let out = git_try(dir, command);
+                (well[0], git_said) = (out.ok(), format!("{}: {}", out.code, out.text()));
+            }
             _ => error = act(dir).err(),
         }
         well[1] = error.is_none();
         std::fs::read_to_string(&note).unwrap_or_default()
     });
-    Both { folders, well, notes, error }
+    Both { folders, well, notes, git_said, error }
 }
 
 impl Both {
@@ -265,7 +270,6 @@ fn a_command_starts_as_git_starts_it() {
         ("./a.txt", false),
         ("", false),
         ("exit 4", false),
-        ("kill -9 $$", false),
     ];
     for (number, (command, well)) in commands.iter().enumerate() {
         let prepare = |dir: &Path, note: &str| {
@@ -273,7 +277,7 @@ fn a_command_starts_as_git_starts_it() {
             hook(dir, "w", "pre-commit", &command.replace('@', note));
         };
         let run = both(&sb, &format!("w{number}"), prepare, &COMMIT, commit);
-        assert_eq!(run.well, [*well; 2], "{command}: {:?}", run.error);
+        assert_eq!(run.well, [*well; 2], "{command}: {:?}, Git {}", run.error, run.git_said);
         assert_eq!(run.notes[0], run.notes[1], "{command}");
         assert_eq!(!run.notes[1].is_empty(), *well, "{command}");
         if !well {
@@ -285,6 +289,43 @@ fn a_command_starts_as_git_starts_it() {
             assert!(command.is_empty() || !own.contains(command), "{command}: {said}");
         }
     }
+}
+
+/// A hook that was killed has not said yes: the operation stops, also where the next one goes well. On Windows the shell
+/// of Git for Windows then ends with 2304 (9 * 256), and Git goes on (GitHub's run of 25 December 2026), a known
+/// difference.
+#[test]
+fn a_hook_that_was_killed_is_no_yes() {
+    common::require_git_at_least(2, 56);
+    let sb = Sandbox::new("configured_killed");
+    let _own = Own::with("");
+    let mut wrong = Vec::new();
+    for what in ["alone", "then-one-that-goes-well", "file"] {
+        let prepare = |dir: &Path, note: &str| {
+            let killed = format!("echo killed >> '{note}'; kill -9 $$; echo late >> '{note}'");
+            match what {
+                "file" => hook_file(dir, "pre-commit", &killed),
+                _ => hook(dir, "w", "pre-commit", &killed),
+            }
+            if what.starts_with("then") {
+                hook(dir, "z", "pre-commit", &format!("echo next >> '{note}'; true"));
+            }
+        };
+        let run = both(&sb, what, prepare, &COMMIT, commit);
+        let code = run.error.as_ref().and_then(hook_failed).map(|failed| failed.code);
+        let expected = if what.starts_with("then") { "killed\nnext\n" } else { "killed\n" };
+        let right = run.well == [cfg!(windows), false]
+            && run.notes.iter().all(|note| note == expected)
+            && code.is_some_and(|code| code != 0)
+            && message(&run.folders[1]) == "one\n\n";
+        if !right {
+            wrong.push(format!(
+                "{what}: well (Git, engine) {:?}, notes {:?}, exit code of the engine's hook {code:?}, Git {}",
+                run.well, run.notes, run.git_said
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]
@@ -510,6 +551,71 @@ fn a_clone_and_init_run_the_hooks_of_the_person_and_of_the_template() {
     // one that is there already is told nothing
     native().initialize(&roots[1].join("new")).unwrap();
     assert_eq!(notes(&note, &roots[1]), Vec::<String>::new());
+}
+
+/// What `pwd` says in a hook, as it is said. On Windows the shell of Git has two names for a folder below the temporary one,
+/// `/tmp/...` and `/c/...`, and which one a hook sees depends on how the folder is written where it is started.
+#[test]
+fn the_folder_of_a_hook_has_the_name_it_has_under_git() {
+    common::require_git_at_least(2, 56);
+    let sb = Sandbox::new("configured_folder");
+    let own = Own::with("");
+    let note = sb.path("note");
+    let mut lines = String::new();
+    for event in ["reference-transaction", "post-checkout", "pre-commit"] {
+        let command = format!("f() {{ echo {event} $(pwd) >> '{}'; }}; f", slashes(&note));
+        lines.push_str(&format!("[hook \"own-{event}\"]\n\tevent = {event}\n\tcommand = \"{command}\"\n"));
+    }
+    let from = sb.path("source");
+    source(&from);
+    let roots = ["git", "engine"].map(|side| sb.path(side));
+    for root in &roots {
+        std::fs::create_dir_all(root).unwrap();
+        repository(&root.join("work"));
+    }
+    own.set(&lines);
+    let mut seen = Vec::new();
+    for what in ["init", "clone", "commit"] {
+        let said = [0, 1].map(|side| {
+            let root = &roots[side];
+            match (what, side) {
+                ("init", 0) => drop(git_ok(root, &["init", "-q", "new"])),
+                ("init", _) => drop(native().initialize(&root.join("new")).unwrap()),
+                ("clone", 0) => drop(git_ok(root, &["clone", "-q", &slashes(&from), "clone"])),
+                ("clone", _) => drop(engine_clones(&from, &root.join("clone")).unwrap()),
+                (_, 0) => drop(git_ok(&root.join("work"), &COMMIT)),
+                _ => commit(&root.join("work")).unwrap(),
+            }
+            let text = std::fs::read_to_string(&note).unwrap();
+            std::fs::remove_file(&note).unwrap();
+            let name = format!("/{}/", ["git", "engine"][side]);
+            // (each once: Git also announces the end of an `AUTO_MERGE` that is not there)
+            let lines = text.lines().map(|line| format!("{line}/").replacen(&name, "/SIDE/", 1));
+            lines.collect::<std::collections::BTreeSet<_>>()
+        });
+        seen.push((what, said));
+    }
+    if seen.iter().any(|(_, [git, engine])| git != engine) {
+        // what the shell says for the ways to write one folder, and for Git started with each of them
+        let folder = roots[0].join("work");
+        let mut ways = Vec::new();
+        for way in [folder.clone(), slashes(&folder).into(), format!("{}/", slashes(&folder)).into()] {
+            let _ = std::fs::remove_file(&note);
+            git_ok(&way, &["commit", "-q", "--allow-empty", "-m", "way"]);
+            let under_git = std::fs::read_to_string(&note).unwrap_or_default();
+            let _ = std::fs::remove_file(&note);
+            let started = native_write::commit(
+                &native(),
+                &location(&way),
+                &CommitRequest { message: "way".into(), default_identity: None },
+                &Cancel::new(),
+            );
+            let under_engine = std::fs::read_to_string(&note).unwrap_or_default();
+            ways.push((way, under_git, under_engine, started.map(drop).map_err(|error| error.to_string())));
+        }
+        let variables = ["PWD", "TMP", "TEMP", "MSYSTEM"].map(|name| (name, std::env::var_os(name)));
+        panic!("(what, [Git, engine]) {seen:#?}\n(folder, Git, engine) {ways:#?}\n{variables:?}");
+    }
 }
 
 #[test]

@@ -103,6 +103,10 @@ struct git_iterator {
 	int (*entry_srch)(const void *key, const void *array_member);
 	size_t stat_calls;
 	unsigned int flags;
+
+	/* Simple Git Desktop: README.md, patch 79. The folders (`char *`) that
+	 * a filesystem iterator could not open and passed over. */
+	git_vector unopened;
 };
 
 extern int git_iterator_for_nothing(

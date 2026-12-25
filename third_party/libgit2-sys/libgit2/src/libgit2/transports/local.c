@@ -32,6 +32,7 @@
 #include "git2/pack.h"
 #include "git2/commit.h"
 #include "git2/revparse.h"
+#include "git2/sys/refdb_backend.h"
 #include "git2/sys/remote.h"
 
 typedef struct {
@@ -68,94 +69,124 @@ static void free_heads(git_vector *heads)
 	git_vector_dispose(heads);
 }
 
+static int insert_head(transport_local *t, const char *name, const git_oid *id, const char *symref_target)
+{
+	git_remote_head *head = git__calloc(1, sizeof(git_remote_head));
+	int error = -1;
+
+	GIT_ERROR_CHECK_ALLOC(head);
+	git_oid_cpy(&head->oid, id);
+
+	if ((head->name = git__strdup(name)) == NULL ||
+	    (symref_target && (head->symref_target = git__strdup(symref_target)) == NULL) ||
+	    (error = git_vector_insert(&t->refs, head)) < 0)
+		free_head(head);
+
+	return error;
+}
+
+/*
+ * Simple Git Desktop: README.md, patch 79. What can't be read is in the list,
+ * with an id of zeros: it is not the same as what is not there.
+ */
+static int insert_unreadable(transport_local *t, const char *name)
+{
+	git_oid none;
+
+	git_oid_clear(&none, t->oid_type);
+	return insert_head(t, name, &none, NULL);
+}
+
 /* Simple Git Desktop: README.md, patch 72 */
 static int add_head(transport_local *t, const char *name, const git_oid *id, const char *symref_target);
 
+/* A reference is followed through this many names at most, its own included. */
+#define MAX_NAMES 5
+
+/*
+ * Simple Git Desktop: README.md, patch 82. Where `name` leads: GIT_ENOTFOUND
+ * when that is nowhere (no such reference, a name that can't be one, a circle,
+ * too many names). What can't be read on the way is another error.
+ */
+static int follow(git_reference **out, git_repository *repo, const char *name)
+{
+	git_reference *ref, *next;
+	int error, names;
+
+	if ((error = git_reference_lookup(&ref, repo, name)) < 0)
+		return error;
+
+	for (names = 1; git_reference_type(ref) == GIT_REFERENCE_SYMBOLIC; names++) {
+		if (names == MAX_NAMES) {
+			git_reference_free(ref);
+			return GIT_ENOTFOUND;
+		}
+
+		error = git_reference_lookup(&next, repo, git_reference_symbolic_target(ref));
+		git_reference_free(ref);
+
+		if (error < 0)
+			return error == GIT_EINVALIDSPEC ? GIT_ENOTFOUND : error;
+		ref = next;
+	}
+
+	*out = ref;
+	return 0;
+}
+
 static int add_ref(transport_local *t, const char *name)
 {
-	git_reference *ref, *resolved;
+	git_reference *ref, *end;
+	bool symbolic;
 	int error;
 
 	if ((error = git_reference_lookup(&ref, t->repo, name)) < 0)
 		return error;
 
-	error = git_reference_resolve(&resolved, ref);
-	if (error < 0) {
-		git_reference_free(ref);
-		if (!strcmp(name, GIT_HEAD_REF) && error == GIT_ENOTFOUND) {
-			/* This is actually okay.  Empty repos often have a HEAD that
-			 * points to a nonexistent "refs/heads/master". */
+	symbolic = git_reference_type(ref) == GIT_REFERENCE_SYMBOLIC;
+	git_reference_free(ref);
+
+	if ((error = follow(&end, t->repo, name)) < 0) {
+		/* What leads nowhere is not in the list, HEAD of an empty
+		 * repository for one. */
+		if (symbolic && error == GIT_ENOTFOUND) {
 			git_error_clear();
 			return 0;
 		}
 		return error;
 	}
 
-	error = add_head(t, name, git_reference_target(resolved),
-		git_reference_symbolic_target(ref));
+	error = add_head(t, name, git_reference_target(end),
+		symbolic ? git_reference_name(end) : NULL);
 
-	git_reference_free(resolved);
-	git_reference_free(ref);
+	git_reference_free(end);
 	return error;
 }
 
 static int add_head(transport_local *t, const char *name, const git_oid *id, const char *symref_target)
 {
 	const char peeled[] = "^{}";
-	git_remote_head *head;
 	git_object *obj = NULL, *target = NULL;
 	git_str buf = GIT_STR_INIT;
 	int error;
 
-	head = git__calloc(1, sizeof(git_remote_head));
-	GIT_ERROR_CHECK_ALLOC(head);
-
-	head->name = git__strdup(name);
-	GIT_ERROR_CHECK_ALLOC(head->name);
-
-	git_oid_cpy(&head->oid, id);
-
-	if (symref_target) {
-		head->symref_target = git__strdup(symref_target);
-		GIT_ERROR_CHECK_ALLOC(head->symref_target);
-	}
-
-	if ((error = git_vector_insert(&t->refs, head)) < 0) {
-		free_head(head);
-		return error;
-	}
-
-	if ((error = git_object_lookup(&obj, t->repo, &head->oid, GIT_OBJECT_ANY)) < 0)
+	/* (all is read before the first line of it is in the list) */
+	if ((error = git_object_lookup(&obj, t->repo, id, GIT_OBJECT_ANY)) < 0)
 		return error;
 
-	head = NULL;
+	/* An annotated tag has a second line with what it leads to, unless
+	 * we're mocking git-receive-pack */
+	if (git_object_type(obj) == GIT_OBJECT_TAG &&
+	    t->direction == GIT_DIRECTION_FETCH &&
+	    ((error = git_tag_peel(&target, (git_tag *)obj)) < 0 ||
+	     (error = git_str_join(&buf, 0, name, peeled)) < 0))
+		goto done;
 
-	/* If it's not an annotated tag, or if we're mocking
-	 * git-receive-pack, just get out */
-	if (git_object_type(obj) != GIT_OBJECT_TAG ||
-		t->direction != GIT_DIRECTION_FETCH) {
-		git_object_free(obj);
-		return 0;
-	}
+	if ((error = insert_head(t, name, id, symref_target)) == 0 && target)
+		error = insert_head(t, buf.ptr, git_object_id(target), NULL);
 
-	/* And if it's a tag, peel it, and add it to the list */
-	head = git__calloc(1, sizeof(git_remote_head));
-	GIT_ERROR_CHECK_ALLOC(head);
-
-	if (git_str_join(&buf, 0, name, peeled) < 0) {
-		free_head(head);
-		return -1;
-	}
-	head->name = git_str_detach(&buf);
-
-	if (!(error = git_tag_peel(&target, (git_tag *)obj))) {
-		git_oid_cpy(&head->oid, git_object_id(target));
-
-		if ((error = git_vector_insert(&t->refs, head)) < 0) {
-			free_head(head);
-		}
-	}
-
+done:
+	git_str_dispose(&buf);
 	git_object_free(obj);
 	git_object_free(target);
 
@@ -172,7 +203,7 @@ static int reference_name_cmp(const void *a, const void *b)
  * All else is looked up, for its answer or its error: what leads to another
  * name, a name that is not valid, and what the iterator marks.
  */
-static int add_listed(transport_local *t, const git_reference *ref)
+static int add_value(transport_local *t, const git_reference *ref)
 {
 	const char *name = git_reference_name(ref);
 	int valid = 0;
@@ -194,6 +225,62 @@ static int add_listed(transport_local *t, const git_reference *ref)
 	return add_ref(t, name);
 }
 
+/* Simple Git Desktop: README.md, patch 79 */
+static int add_listed(transport_local *t, const git_reference *ref)
+{
+	const char *name = git_reference_name(ref);
+	bool folder = git__suffixcmp(name, "/") == 0;
+	git_reference *again = NULL;
+	int error, tries;
+
+	if (folder)
+		return t->direction == GIT_DIRECTION_FETCH ?
+			insert_unreadable(t, name) : 0;
+
+	error = add_value(t, ref);
+
+	/* Deleted since the files were listed? A packed one that the look-up
+	 * misses is there, and one can be written again meanwhile: that one is
+	 * read, and only what stays unreadable is told as such. */
+	for (tries = 0; error == GIT_ENOTFOUND && tries < 10 && ref->by_name &&
+	     git_reference_type(ref) == GIT_REFERENCE_DIRECT &&
+	     git_oid_is_zero(git_reference_target(ref)); tries++) {
+		if (git_reference_lookup(&again, t->repo, name) == GIT_ENOTFOUND) {
+			git_error_clear();
+			return 0;
+		}
+		git_reference_free(again);
+		error = add_value(t, ref);
+	}
+
+	if (error == 0)
+		return 0;
+
+	/* (nothing is pushed beside what can't be read) */
+	if (t->direction != GIT_DIRECTION_FETCH)
+		return error;
+
+	git_error_clear();
+	return insert_unreadable(t, name);
+}
+
+/* A HEAD that can't be read is no repository; what it leads to can be broken. */
+static int add_remote_head(transport_local *t)
+{
+	git_reference *head;
+	int error;
+
+	if ((error = add_ref(t, GIT_HEAD_REF)) == 0)
+		return 0;
+
+	if ((error = git_reference_lookup(&head, t->repo, GIT_HEAD_REF)) < 0)
+		return error;
+
+	git_reference_free(head);
+	git_error_clear();
+	return insert_unreadable(t, GIT_HEAD_REF);
+}
+
 static int store_refs(transport_local *t)
 {
 	git_vector listed = GIT_VECTOR_INIT;
@@ -207,6 +294,8 @@ static int store_refs(transport_local *t)
 	if ((error = git_vector_init(&listed, 8, reference_name_cmp)) < 0 ||
 	    (error = git_reference_iterator_new(&iter, t->repo)) < 0)
 		goto done;
+
+	iter->tell_unreadable = 1;
 
 	while ((error = git_reference_next(&ref, iter)) == 0) {
 		if ((error = git_vector_insert(&listed, ref)) < 0) {
@@ -224,7 +313,7 @@ static int store_refs(transport_local *t)
 
 	/* Add HEAD iff direction is fetch */
 	if (t->direction == GIT_DIRECTION_FETCH &&
-	    (error = add_ref(t, GIT_HEAD_REF)) < 0)
+	    (error = add_remote_head(t)) < 0)
 		goto done;
 
 	git_vector_foreach(&listed, i, ref) {
@@ -629,7 +718,9 @@ static int foreach_reference_cb(git_reference *reference, void *payload)
 	error = git_revwalk_hide(walk, git_reference_target(reference));
 	/* The reference is in the local repository, so the target may not
 	 * exist on the remote.  It also may not be a commit. */
-	if (error == GIT_ENOTFOUND || error == GIT_ERROR_INVALID) {
+	/* (Simple Git Desktop: README.md, patch 81) */
+	if (error == GIT_ENOTFOUND || error == GIT_EINVALIDSPEC ||
+	    error == GIT_EPEEL) {
 		git_error_clear();
 		error = 0;
 	}

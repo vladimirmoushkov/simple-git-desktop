@@ -418,6 +418,9 @@ fn writes() -> Vec<Row> {
         }),
         row("stash", |git, on| done(git.stash(&on.repo, Some("a stash"), true, &Cancel::new()))),
         row("apply_stash", |git, on| done(git.apply_stash(&on.side, &on.stash(0), false, &Cancel::new()))),
+        row("apply_stash_with_progress", |git, on| {
+            done(git.apply_stash_with_progress(&on.side, &on.stash(0), false, None, &Cancel::new()))
+        }),
         row("drop_stash", |git, on| git.drop_stash(&on.repo, &on.stash(1), &Cancel::new())),
         row("add_worktree", |git, on| {
             let path = on.fixture.sandbox.path(&["added"]);
@@ -506,6 +509,7 @@ const PROVEN_WITH_SHA256: &[&str] = &[
     "delete_branch",
     "stash",
     "apply_stash",
+    "apply_stash_with_progress",
     "drop_stash",
     "take_conflict_side",
     "take_conflict_side_noticing",

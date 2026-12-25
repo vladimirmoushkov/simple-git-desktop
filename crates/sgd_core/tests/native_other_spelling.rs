@@ -1,6 +1,7 @@
 //! A file whose name the disk of a Mac has with its accents in pieces while the index has them in one, or the other way round:
-//! what is staged and stashed is what Git stages and stashes, and a switch and a worktree's removal go as Git's. Such a disk is needed, so elsewhere than on macOS nothing runs
-//! here (`native_walk_tests` has the same with a folder that is made to list its names so).
+//! what is staged and stashed is what Git stages and stashes, and a switch and a worktree's removal go as Git's. Such a
+//! disk is needed, so elsewhere than on macOS nothing runs here (`native_walk_tests` has the same with a
+//! folder that is made to list its names so).
 #![cfg(target_os = "macos")]
 
 mod common;
@@ -242,4 +243,41 @@ fn a_stash_leaves_an_empty_ignored_folder() {
     for folder in ["cache\u{301}", "empty", "new.txt"] {
         assert_eq!(ours.join(folder).exists(), by_git.join(folder).exists(), "{folder}");
     }
+}
+
+/// The folder of a new submodule is typed, or pasted with its accents in pieces: the index and `.gitmodules` have Git's name.
+#[test]
+fn a_submodule_is_added_under_gits_name() {
+    common::prepare();
+    let bench = Sandbox::new("spelling_submodule");
+    let inner = small_repository(&bench, "inner", "true");
+    let address = inner.to_str().unwrap();
+    // (only the person's own settings can allow a submodule from a folder: here those of the tests' own home)
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".gitconfig");
+    run(&inner, &["config", "--file", home.to_str().unwrap(), "protocol.file.allow", "always"]);
+    let mut failed = Vec::new();
+    for setting in SETTINGS {
+        let add = |who: &str| {
+            let repo = small_repository(&bench, &format!("{who}-{setting}"), "true");
+            match setting {
+                "unset" => drop(run(&repo, &["config", "--unset", "core.precomposeunicode"])),
+                _ => drop(run(&repo, &["config", "core.precomposeunicode", setting])),
+            }
+            if who == "git" {
+                let allow = ["-c", "protocol.file.allow=always"];
+                run(&repo, &[&allow[..], &["submodule", "--quiet", "add", "--", address, DECOMPOSED.0]].concat());
+            } else {
+                let engine = common::native(Vec::new());
+                let location = engine.open(&repo).unwrap();
+                engine.add_submodule(&location, address, DECOMPOSED.0, None, None, &Cancel::new()).unwrap();
+            }
+            (staged(&repo), std::fs::read_to_string(repo.join(".gitmodules")).unwrap())
+        };
+        let [by_git, ours] = ["git", "ours"].map(add);
+        eprintln!("EVIDENCE|submodule add|{setting}|{by_git:?}");
+        if ours != by_git {
+            failed.push(format!("core.precomposeunicode {setting}\ngit:  {by_git:?}\nours: {ours:?}"));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }

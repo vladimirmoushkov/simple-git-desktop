@@ -597,6 +597,7 @@ fn put_back(
             crate::native_stash_apply::OnConflict::Refuse,
             None,
             cancel,
+            crate::lfs::bring::Round::ONLY,
         )
     });
     let cause = match applied {

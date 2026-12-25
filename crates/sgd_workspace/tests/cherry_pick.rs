@@ -4,6 +4,8 @@
 //! an empty commit, a state found at start).
 
 mod common;
+#[path = "common/large.rs"]
+mod large;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,10 +14,15 @@ use gpui::{AppContext as _, TestAppContext};
 use sgd_workspace::commands::{CommandRegistry, cherry_pick_commands as ids};
 use sgd_workspace::dialogs::{AnyDialog, ConfirmationDialog, DialogModel};
 use sgd_workspace::workflow::{
-    CherryPickBanner, CherryPickDialog, CherryPickStepKind, CommitItem, HistoryBranch, WorkspaceView,
+    CherryPickActions, CherryPickBanner, CherryPickDialog, CherryPickStepKind, CommitItem, HistoryBranch, WorkspaceView,
 };
 
 use common::{Harness, Sandbox, pump, run};
+use large::{LARGE, LARGE_ID, LargeServer, attach_header, cancel_once_asked, large_file_server};
+use sgd_workspace::header::HeaderActions;
+use sgd_workspace::operations::OperationOptions;
+use sgd_workspace::secret::Secret;
+use sgd_workspace::signin::CredentialsDialog;
 
 const LINES: &str = "a\nb\nc\nd\ne\nf\n";
 
@@ -991,7 +998,6 @@ fn parent_two_with_ordinary_commits_is_refused_in_the_dialog(cx: &mut TestAppCon
 /// program holds, or Git refuses) after the changes went to the stash: the stash is named first, then the reason.
 #[test]
 fn a_failure_after_the_stash_says_the_changes_are_in_it_whatever_the_failure() {
-    use sgd_workspace::workflow::CherryPickActions;
     let stash = "Before cherry-picking 2 commits from main";
     let declined = anyhow::Error::new(sgd_core::Unsupported {
         operation: "cherry-pick".into(),
@@ -1061,11 +1067,10 @@ fn a_pick_that_stops_after_a_commit_once_the_changes_are_stashed_says_where_they
     assert_eq!(run(&checkout, &["stash", "list"]).trim(), format!("stash@{{0}}: On feature: {stash}"));
 }
 
-/// The same, with one commit and a failure that is no stop: `commit.cleanup` with no value is refused by name before
-/// any pick, so it is the error path of the run that must name the stash (a hook that refuses the pick is a stop, which
-/// the test above covers). Taking `after_stash` out of `run` makes this test fail.
+/// With one commit and a failure that is no stop: `commit.cleanup` with no value is refused by name before any pick, so
+/// nothing was changed and the stashed changes come back.
 #[gpui::test]
-fn a_pick_refused_after_the_changes_are_stashed_says_where_they_are(cx: &mut TestAppContext) {
+fn a_pick_refused_after_the_changes_are_stashed_brings_them_back(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("cp_refused_after_stash");
     let checkout = repository(&sandbox, "refusedafter");
     sandbox.write(&checkout, "README.md", "# work in progress\n");
@@ -1083,11 +1088,11 @@ fn a_pick_refused_after_the_changes_are_stashed_says_where_they_are(cx: &mut Tes
         h.notice(cx)
     );
     let error = h.operations.read_with(cx, |operations, _| operations.error().cloned()).unwrap();
-    let stash = "Before cherry-picking 1 commit from main";
     let text = format!("{}\n{}", error.summary, error.details);
-    assert!(text.contains(&format!("Your changes are safe in the stash “{stash}”")), "{text}");
+    assert!(!text.contains("stash"), "{text}");
     assert!(text.contains("commit.cleanup"), "{text}");
-    assert_eq!(run(&checkout, &["stash", "list"]).trim(), format!("stash@{{0}}: On feature: {stash}"));
+    assert_eq!(run(&checkout, &["stash", "list"]).trim(), "");
+    assert_eq!(std::fs::read_to_string(checkout.join("README.md")).unwrap(), "# work in progress\n");
 }
 
 /// A folder, or junk, in the place of one of the files of a cherry-pick of two commits stopped on the first. The band
@@ -1193,4 +1198,349 @@ fn an_abort_answered_after_another_pick_began_throws_nothing_away(cx: &mut TestA
     wait_idle(&h, cx);
     assert_eq!(state(&checkout), before);
     assert_eq!(std::fs::read_to_string(checkout.join("log.txt")).unwrap(), "resolved by hand\n");
+}
+
+// ------------------------------------------------------------------------- "Stash and cherry-pick" that does not go
+
+/// `main` checked out; `side` has one commit with a large file that only the server at `port` can give, and a change of
+/// `f.txt`. With `clash`, `main` has changed that file too. The person has a staged, an unstaged and a new file.
+fn large_pick(sandbox: &Sandbox, port: u16, clash: bool) -> PathBuf {
+    let main = sandbox.repository("large", &[("README.md", "# readme\n"), ("f.txt", "one\n")]);
+    sandbox.write(&main, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
+    run(&main, &["add", ".gitattributes"]);
+    run(&main, &["commit", "--quiet", "-m", "Large files"]);
+    run(&main, &["switch", "--quiet", "-c", "side"]);
+    // (no filter is set up yet, so the pointer is stored as it is written)
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{LARGE_ID}\nsize {}\n", LARGE.len());
+    sandbox.write(&main, "big.bin", &pointer);
+    sandbox.write(&main, "f.txt", "side\n");
+    run(&main, &["add", "big.bin", "f.txt"]);
+    run(&main, &["commit", "--quiet", "-m", "Side"]);
+    run(&main, &["switch", "--quiet", "main"]);
+    if clash {
+        sandbox.write(&main, "f.txt", "main\n");
+        run(&main, &["commit", "--quiet", "-am", "Main"]);
+    }
+    run(&main, &["remote", "add", "origin", &format!("http://127.0.0.1:{port}/r.git")]);
+    sandbox.write(&main, "staged.txt", "staged\n");
+    run(&main, &["add", "staged.txt"]);
+    sandbox.write(&main, "README.md", "# unstaged\n");
+    sandbox.write(&main, "new.txt", "new\n");
+    for (key, value) in [("filter.lfs.process", "git-lfs filter-process"), ("filter.lfs.required", "true")] {
+        run(&main, &["config", key, value]);
+    }
+    main
+}
+
+/// HEAD, what is changed and how, what the person's files hold, and the stashes.
+fn as_left(main: &Path) -> (String, String, Vec<Option<String>>, String) {
+    let held = ["README.md", "staged.txt", "new.txt"].map(|name| std::fs::read_to_string(main.join(name)).ok());
+    (
+        run(main, &["rev-parse", "HEAD"]),
+        run(main, &["status", "--porcelain"]),
+        held.to_vec(),
+        run(main, &["stash", "list"]),
+    )
+}
+
+fn stash_and_pick(h: &Harness, cx: &mut TestAppContext) {
+    show_branch(h, cx, "side", true);
+    select(h, cx, &["Side"]);
+    let dialog = open_dialog(h, cx);
+    assert!(dialog.read_with(cx, |dialog, _| dialog.stash_first()));
+    accept_open(h, cx);
+}
+
+#[gpui::test]
+fn a_pick_that_cannot_get_a_large_file_gives_the_stashed_changes_back(cx: &mut TestAppContext) {
+    for (name, mode) in [("gone", LargeServer::Gone), ("sign_in", LargeServer::SignIn)] {
+        let sandbox = Sandbox::new(&format!("cp_large_{name}"));
+        let main = large_pick(&sandbox, large_file_server(mode).0, false);
+        let before = as_left(&main);
+        let h = Harness::open(cx, &main);
+        stash_and_pick(&h, cx);
+        assert!(pump(cx, |cx| h.operations.read_with(cx, |o, _| o.has_error() && !o.is_busy())), "{name}");
+        let said = h.operations.read_with(cx, |o, _| o.error().map(|e| e.details.clone()).unwrap_or_default());
+        assert!(!said.contains("stash"), "{name}: {said}");
+        assert_eq!(as_left(&main), before, "{name}");
+    }
+}
+
+#[gpui::test]
+fn a_cancelled_download_of_a_pick_gives_the_stashed_changes_back(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_large_cancel");
+    let (port, asked) = large_file_server(LargeServer::Stalls);
+    let main = large_pick(&sandbox, port, false);
+    let before = as_left(&main);
+    let h = Harness::open(cx, &main);
+    let _cancel = cancel_once_asked(&h.operations, cx, asked, "ick");
+    stash_and_pick(&h, cx);
+    wait_notice(&h, cx, "Cherry-pick cancelled. Your changes are back.");
+    wait_idle(&h, cx);
+    assert!(!h.operations.read_with(cx, |o, _| o.has_error()));
+    assert_eq!(as_left(&main), before);
+}
+
+#[gpui::test]
+fn a_pick_that_stops_on_a_conflict_leaves_the_changes_in_the_stash_and_says_so(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_large_conflict");
+    let main = large_pick(&sandbox, large_file_server(LargeServer::Gives).0, true);
+    let h = Harness::open(cx, &main);
+    stash_and_pick(&h, cx);
+    wait_notice(&h, cx, "Cherry-pick stopped: 1 file has conflicts · changes stashed");
+    wait_idle(&h, cx);
+    assert_eq!(run(&main, &["stash", "list"]).lines().count(), 1);
+    assert_eq!(std::fs::read_to_string(main.join("big.bin")).unwrap(), LARGE);
+    // nothing of the person's changes is in the checkout beside the conflict
+    assert!(!main.join("new.txt").exists() && !main.join("staged.txt").exists());
+}
+
+fn sign_in(h: &Harness, cx: &mut TestAppContext) {
+    let dialog = h.wait_dialog::<CredentialsDialog>(cx);
+    dialog.update(cx, |dialog, _| {
+        dialog.set_username("ann");
+        dialog.set_secret(Secret::from_text("not-a-real-password"));
+        dialog.set_save(false);
+    });
+    h.accept(cx);
+}
+
+#[gpui::test]
+fn a_pick_asks_for_the_sign_in_of_a_large_file_and_goes_on(cx: &mut TestAppContext) {
+    for given in [false, true] {
+        let sandbox = Sandbox::new(&format!("cp_large_sign{given}"));
+        let main = large_pick(&sandbox, large_file_server(LargeServer::SignIn).0, false);
+        let before = as_left(&main);
+        let h = Harness::open(cx, &main);
+        attach_header(&h.shell, cx);
+        stash_and_pick(&h, cx);
+        h.wait_dialog::<CredentialsDialog>(cx);
+        // while the question is open the changes are where the person left them
+        assert_eq!(as_left(&main), before);
+        if !given {
+            cancel_open(&h, cx);
+            wait_notice(&h, cx, "Cherry-pick cancelled. Your changes are back.");
+            wait_idle(&h, cx);
+            assert_eq!(as_left(&main), before);
+            continue;
+        }
+        sign_in(&h, cx);
+        wait_notice(&h, cx, "Cherry-picked 1 commit to main · changes stashed");
+        wait_idle(&h, cx);
+        assert_eq!(std::fs::read_to_string(main.join("big.bin")).unwrap(), LARGE);
+        assert_eq!(run(&main, &["stash", "list"]).lines().count(), 1);
+    }
+}
+
+/// `side` has two commits: one that conflicts with `main`, then one with a large file, which is therefore asked for only
+/// when the pick goes on. Picked here, resolved and staged: Continue or Skip is next.
+fn stopped_before_a_large_file(sandbox: &Sandbox, port: u16, h_cx: &mut TestAppContext) -> (PathBuf, Harness) {
+    let main = sandbox.repository("large", &[("f.txt", "one\n")]);
+    sandbox.write(&main, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
+    run(&main, &["add", ".gitattributes"]);
+    run(&main, &["commit", "--quiet", "-m", "Large files"]);
+    run(&main, &["switch", "--quiet", "-c", "side"]);
+    sandbox.write(&main, "f.txt", "side\n");
+    run(&main, &["commit", "--quiet", "-am", "Clash"]);
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{LARGE_ID}\nsize {}\n", LARGE.len());
+    sandbox.write(&main, "big.bin", &pointer);
+    run(&main, &["add", "big.bin"]);
+    run(&main, &["commit", "--quiet", "-m", "Big"]);
+    run(&main, &["switch", "--quiet", "main"]);
+    sandbox.write(&main, "f.txt", "main\n");
+    run(&main, &["commit", "--quiet", "-am", "Main"]);
+    run(&main, &["remote", "add", "origin", &format!("http://127.0.0.1:{port}/r.git")]);
+    for (key, value) in [("filter.lfs.process", "git-lfs filter-process"), ("filter.lfs.required", "true")] {
+        run(&main, &["config", key, value]);
+    }
+    let h = Harness::open(h_cx, &main);
+    attach_header(&h.shell, h_cx);
+    show_branch(&h, h_cx, "side", true);
+    select(&h, h_cx, &["Big", "Clash"]);
+    open_dialog(&h, h_cx);
+    accept_open(&h, h_cx);
+    wait_notice(&h, h_cx, "Cherry-pick stopped: 1 file has conflicts");
+    wait_idle(&h, h_cx);
+    sandbox.write(&main, "f.txt", "both\n");
+    run(&main, &["add", "f.txt"]);
+    refresh_and_wait(&h, h_cx);
+    let banner = banner(&h, h_cx);
+    assert!(pump(h_cx, |cx| banner.read_with(cx, |banner, _| banner.is_visible() && banner.can_continue())));
+    (main, h)
+}
+
+#[gpui::test]
+fn continue_and_skip_ask_for_the_sign_in_and_go_on_where_they_were(cx: &mut TestAppContext) {
+    for (skip, given) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("skip {skip}, signing in {given}");
+        let sandbox = Sandbox::new(&format!("cp_large_go{skip}{given}"));
+        let (main, h) = stopped_before_a_large_file(&sandbox, large_file_server(LargeServer::SignIn).0, cx);
+        let held = || {
+            (
+                run(&main, &["rev-parse", "HEAD"]),
+                run(&main, &["status", "--porcelain"]),
+                std::fs::read_to_string(main.join("f.txt")).unwrap(),
+                main.join(".git/CHERRY_PICK_HEAD").exists(),
+            )
+        };
+        let before = held();
+        assert!(execute(&h, cx, if skip { ids::SKIP } else { ids::CONTINUE }), "{case}");
+        // (Skip asks first: the resolution that is staged goes with the commit)
+        if skip {
+            h.wait_dialog::<ConfirmationDialog>(cx);
+            h.accept(cx);
+        }
+        pump(cx, |cx| h.dialog::<CredentialsDialog>(cx).is_some());
+        assert!(
+            h.dialog::<CredentialsDialog>(cx).is_some(),
+            "{case}: no question; notice {:?}, error {:?}, HEAD {:?}",
+            h.notice(cx),
+            h.operations.read_with(cx, |o, _| o.error().map(|e| e.details.clone())),
+            subjects(&main, 3)
+        );
+        assert_eq!(held(), before, "{case}");
+        if !given {
+            cancel_open(&h, cx);
+            let what = if skip { "Skip" } else { "Continue" };
+            wait_notice(&h, cx, &format!("{what} cancelled. Nothing was changed."));
+            wait_idle(&h, cx);
+            assert_eq!(held(), before, "{case}");
+            continue;
+        }
+        sign_in(&h, cx);
+        assert!(pump(cx, |cx| !banner_visible(&h, cx)), "{case}");
+        wait_idle(&h, cx);
+        assert_eq!(std::fs::read_to_string(main.join("big.bin")).unwrap(), LARGE, "{case}");
+        let made = if skip { vec!["Big", "Main"] } else { vec!["Big", "Clash", "Main"] };
+        assert_eq!(subjects(&main, made.len()), made, "{case}");
+    }
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_cancel_between_two_commits_says_how_far_the_pick_got(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new("cp_cancel_between");
+    let checkout = repository(&sandbox, "between");
+    sandbox.write(&checkout, "README.md", "# work in progress\n");
+    // the hook after the first commit waits until the Cancel has been pressed
+    let hook = checkout.join(".git/hooks/post-commit");
+    let mark = checkout.join(".git/first-commit-made");
+    std::fs::write(&hook, format!("#!/bin/sh\n: > '{}'\nsleep 1\n", mark.display())).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let h = Harness::open(cx, &checkout);
+    show_branch(&h, cx, "main", true);
+    select(&h, cx, &["Add g.txt", "Log the sensor that timed out"]);
+    open_dialog(&h, cx);
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = asked.clone();
+    std::thread::spawn(move || {
+        while !mark.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let _cancel = cancel_once_asked(&h.operations, cx, asked, "ick");
+    accept_open(&h, cx);
+    assert!(pump(cx, |cx| h.operations.read_with(cx, |o, _| o.has_error() && !o.is_busy())));
+    let error = h.operations.read_with(cx, |o, _| o.error().cloned()).unwrap();
+    let text = format!("{}\n{}", error.summary, error.details);
+    let stash = "Before cherry-picking 2 commits from main";
+    assert!(
+        text.contains(&format!("Cancelled after 1 of 2 commits. Your changes are safe in the stash “{stash}”.")),
+        "{text}"
+    );
+    assert_eq!(run(&checkout, &["stash", "list"]).lines().count(), 1);
+}
+
+/// A stash whose way back needs a download. (Made with the command line: the engine cannot stash a large file yet.)
+/// The operation's own Cancel has been used; the way back runs all the same, and a Cancel during it leaves the stash.
+#[gpui::test]
+fn the_way_back_downloads_large_files_with_a_cancel_of_its_own(cx: &mut TestAppContext) {
+    const SMALL_ID: &str = "4c47b3e816fbe7d40cef9f665ba8f0be1ae68b5e8e7ed70f5b6bab7f70528e8f";
+    let pointer =
+        |id: &str, size: usize| format!("version https://git-lfs.github.com/spec/v1\noid sha256:{id}\nsize {size}\n");
+    for cancel in [false, true] {
+        let sandbox = Sandbox::new(&format!("way_back{cancel}"));
+        let (port, asked) = large_file_server(if cancel { LargeServer::Stalls } else { LargeServer::Gives });
+        let main = sandbox.repository("back", &[("f.txt", "one\n")]);
+        sandbox.write(&main, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
+        sandbox.write(&main, "mine.bin", &pointer(SMALL_ID, 6));
+        run(&main, &["add", ".gitattributes", "mine.bin"]);
+        run(&main, &["commit", "--quiet", "-m", "Large files"]);
+        run(&main, &["remote", "add", "origin", &format!("http://127.0.0.1:{port}/r.git")]);
+        sandbox.write(&main, "mine.bin", &pointer(LARGE_ID, LARGE.len()));
+        run(&main, &["stash", "push", "--quiet", "-m", "Mine"]);
+        let store = main.join(".git/lfs/objects").join(&SMALL_ID[..2]).join(&SMALL_ID[2..4]);
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join(SMALL_ID), "small\n").unwrap();
+        sandbox.write(&main, "mine.bin", "small\n");
+        for (key, value) in [("filter.lfs.process", "git-lfs filter-process"), ("filter.lfs.required", "true")] {
+            run(&main, &["config", key, value]);
+        }
+        let id = run(&main, &["rev-parse", "stash@{0}"]).trim().to_string();
+        let h = Harness::open(cx, &main);
+        let session = h.controller.read_with(cx, |controller, _| controller.session().cloned()).unwrap();
+        let clock = h.controller.read_with(cx, |controller, _| controller.clock().clone());
+        let clean = session.git.status(&session.location).unwrap();
+        let _cancel = cancel.then(|| cancel_once_asked(&h.operations, cx, asked, "witch"));
+        let handle = h.operations.update(cx, |tracker, cx| {
+            let handle = tracker.start("Switching to side…", OperationOptions::WRITE, cx).unwrap();
+            tracker.cancel(cx);
+            handle
+        });
+        assert!(handle.is_cancelled());
+        let back =
+            HeaderActions::bring_changes_back_for_test(&*clock, &handle, &session.git, &session.location, &id, &clean);
+        let held = std::fs::read_to_string(main.join("mine.bin")).unwrap();
+        let stashes = run(&main, &["stash", "list"]).lines().count();
+        if cancel {
+            assert_eq!((back, stashes, held.as_str()), (false, 1, "small\n"));
+        } else {
+            assert_eq!((back, stashes, held.as_str()), (true, 0, LARGE));
+        }
+    }
+}
+
+/// The first attempt stashes, meets the sign-in and brings the changes back with a Cancel step of its own; the same
+/// operation then runs again, and Cancel stops its download.
+#[gpui::test]
+fn a_cancel_after_the_sign_in_stops_the_second_attempt(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_second");
+    let (port, asked) = large_file_server(LargeServer::SignInThenStalls);
+    let main = large_pick(&sandbox, port, false);
+    let before = as_left(&main);
+    HeaderActions::offer_every_way_back_for_test(true);
+    let h = Harness::open(cx, &main);
+    attach_header(&h.shell, cx);
+    let _cancel = cancel_once_asked(&h.operations, cx, asked, "ick");
+    stash_and_pick(&h, cx);
+    sign_in(&h, cx);
+    wait_notice(&h, cx, "Cherry-pick cancelled. Your changes are back.");
+    wait_idle(&h, cx);
+    HeaderActions::offer_every_way_back_for_test(false);
+    assert_eq!(as_left(&main), before);
+    assert_eq!(run(&main, &["stash", "list"]), "");
+}
+
+/// What names the stash is a new error of words only: it can never be taken for a question, which would run the pick
+/// again with the changes left in the stash.
+#[gpui::test]
+fn an_error_that_names_the_stash_asks_no_question(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_named");
+    let main = large_pick(&sandbox, large_file_server(LargeServer::SignIn).0, false);
+    run(&main, &["checkout", "--quiet", "--", "."]);
+    run(&main, &["reset", "--quiet", "--hard"]);
+    run(&main, &["clean", "--quiet", "-fd"]);
+    let h = Harness::open(cx, &main);
+    let session = h.controller.read_with(cx, |controller, _| controller.session().cloned()).unwrap();
+    let side = run(&main, &["rev-parse", "side"]).trim().to_string();
+    let picked =
+        session.git.cherry_pick(&session.location, &[side], &Default::default(), None, &sgd_core::Cancel::new());
+    let refused = picked.unwrap_err();
+    assert!(sgd_core::needs_sign_in(&refused).is_some(), "{refused:#}");
+    let named = CherryPickActions::after_stash(refused, "Mine");
+    assert!(named.to_string().contains("safe in the stash “Mine”"), "{named}");
+    assert!(sgd_core::needs_sign_in(&named).is_none());
+    assert_eq!(named.chain().count(), 1, "no cause survives: {named:#}");
 }

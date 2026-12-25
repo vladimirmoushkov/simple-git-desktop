@@ -442,9 +442,14 @@ impl CredentialsDialog {
 
     /// Shown, in the danger colour, when the address is not encrypted.
     pub fn unencrypted_warning(&self) -> Option<String> {
+        // (of large files the server can be one that `.lfsconfig` or `lfs.url` names: the remote's address is not it)
+        let change = match self.prompt.large_files {
+            None => ", or change the remote's address to https",
+            Some(_) => "",
+        };
         self.is_unencrypted().then(|| {
             format!(
-                "This address is not encrypted (http). A password or token sent to {} can be read by anyone on the network. Sign in only if you trust the network, or change the remote's address to https.",
+                "This address is not encrypted (http). A password or token sent to {} can be read by anyone on the network. Sign in only if you trust the network{change}.",
                 self.server
             )
         })

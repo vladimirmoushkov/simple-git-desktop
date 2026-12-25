@@ -576,6 +576,27 @@ mod tests {
         assert!(f.host.read_with(f.cx, |host, _| host.shown().is_none()));
     }
 
+    /// (the question before an undo in a sparse checkout can name hundreds of files)
+    #[sgd_selfcheck_macros::view_test]
+    fn a_confirmation_with_hundreds_of_files_scrolls_and_keeps_its_buttons_in_the_window(cx: &mut TestAppContext) {
+        let f = fixture(cx);
+        f.cx.simulate_resize(gpui::size(px(1040.), px(608.)));
+        let files: Vec<String> = (0..500)
+            .map(|n| format!("out/a-long-folder-name/another-one/a-file-with-a-long-name-{n:03}.txt"))
+            .collect();
+        let service = f.service.clone();
+        f.cx.update(|_, cx| {
+            service.update(cx, |service, cx| {
+                service.confirm("Undo", "The files:", Some(files.join("\n").into()), "Undo anyway", true, cx)
+            });
+        });
+        f.cx.run_until_parked();
+        let buttons = f.cx.update(|_, cx| crate::kit::UiBounds::of(cx).get("dialog:buttons")).expect("the buttons");
+        assert!(buttons.bottom() <= px(608.), "the buttons are below the window: {buttons:?}");
+        let hidden = f.host.read_with(f.cx, |host, _| host.scroll.max_offset().y);
+        assert!(hidden > px(1000.), "the list does not scroll: {hidden:?}");
+    }
+
     #[sgd_selfcheck_macros::view_test]
     fn a_destructive_dialog_starts_on_cancel(cx: &mut TestAppContext) {
         let mut f = fixture(cx);

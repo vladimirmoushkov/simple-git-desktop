@@ -133,6 +133,7 @@ pub struct git_config_backend_memory_options {
 pub const GIT_CONFIG_BACKEND_VERSION: c_uint = 1;
 
 pub enum git_index {}
+pub enum git_index_iterator {}
 pub enum git_index_conflict_iterator {}
 pub enum git_object {}
 pub enum git_reference {}
@@ -3714,6 +3715,15 @@ extern "C" {
         prefix: *const c_char,
     ) -> c_int;
     pub fn git_index_free(index: *mut git_index);
+    pub fn git_index_iterator_new(
+        iterator_out: *mut *mut git_index_iterator,
+        index: *mut git_index,
+    ) -> c_int;
+    pub fn git_index_iterator_next(
+        out: *mut *const git_index_entry,
+        iterator: *mut git_index_iterator,
+    ) -> c_int;
+    pub fn git_index_iterator_free(iterator: *mut git_index_iterator);
     pub fn git_index_get_byindex(index: *mut git_index, n: size_t) -> *const git_index_entry;
     pub fn git_index_get_bypath(
         index: *mut git_index,

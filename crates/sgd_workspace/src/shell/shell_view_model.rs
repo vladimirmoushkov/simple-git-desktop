@@ -150,7 +150,8 @@ impl ShellViewModel {
         let stash_actions = {
             let (workspace, operations, commands, dialogs) =
                 (workspace.clone(), operations.clone(), commands.clone(), dialogs.clone());
-            cx.new(|cx| StashActions::new(workspace, operations, commands, dialogs, cx))
+            let title = title.downgrade();
+            cx.new(|cx| StashActions::new(workspace, operations, commands, dialogs, title, cx))
         };
         let submodule_actions = {
             let (workspace, operations, changes_actions, commands, dialogs) =
@@ -174,7 +175,8 @@ impl ShellViewModel {
         let cherry_pick_actions = {
             let (workspace, operations, banner, commands, dialogs) =
                 (workspace.clone(), operations.clone(), cherry_pick.clone(), commands.clone(), dialogs.clone());
-            cx.new(|cx| CherryPickActions::new(workspace, operations, banner, commands, dialogs, cx))
+            let title = title.downgrade();
+            cx.new(|cx| CherryPickActions::new(workspace, operations, banner, commands, dialogs, title, cx))
         };
         let merge_actions = {
             let (workspace, operations, commands, dialogs) =

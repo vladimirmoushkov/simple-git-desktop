@@ -10,7 +10,7 @@
 use crate::cache_tree::{MAX_DEPTH, Node, parse};
 use crate::file_mode;
 use crate::object_id::Format;
-use git2::{Error, Index, ObjectType, Odb, Oid, Repository};
+use git2::{Error, Index, IndexViews, ObjectType, Odb, Oid, Repository};
 
 const LINK: u32 = 0o120000;
 const GITLINK: u32 = 0o160000;
@@ -18,8 +18,8 @@ const INTENT_TO_ADD: u16 = 1 << 13;
 /// Fewer entries than this are proved by one thread: at 20,000 four took longer on a busy computer, at 100,000 less.
 const ONE_THREAD: usize = 30_000;
 
-struct Entry {
-    path: Vec<u8>,
+struct Entry<'i> {
+    path: &'i [u8],
     mode: u32,
     id: Oid,
     stage: u16,
@@ -45,10 +45,11 @@ impl From<Error> for Stop {
 /// its trees is right afterwards, whatever it was. With conflicts it is libgit2's error. `proved`: it is known to be right
 /// already.
 pub(crate) fn write(repo: &Repository, index: &mut Index, proved: bool) -> Result<Oid, Error> {
-    let entries = entries_of(index);
     let remembered = index.tree_cache()?;
     let ids = Format::of(repo)?;
     let odb = repo.odb()?;
+    let mut views = index.views()?;
+    let entries = entries_of(&mut views);
     let mut node = whole(&remembered, ids);
     if !proved
         && let Some(root) = &node
@@ -57,7 +58,11 @@ pub(crate) fn write(repo: &Repository, index: &mut Index, proved: bool) -> Resul
         node = None;
     }
     let mut walk = Walk { repo, ids, odb: &odb, fits: true, depth: 0 };
-    match walk.folder(b"", &entries, 0, node.as_ref()) {
+    let made = walk.folder(b"", &entries, 0, node.as_ref());
+    // (the entries are the index's own, which is changed below)
+    drop(entries);
+    drop(views);
+    match made {
         Ok(made) => {
             if !walk.fits {
                 index.set_tree_cache(&made.node)?;
@@ -81,26 +86,26 @@ pub(crate) fn forget_if_wrong(repo: &Repository, index: &mut Index) -> Result<()
     }
     let ids = Format::of(repo)?;
     let right = match whole(&remembered, ids) {
-        Some(root) => !root.has_valid() || are_right(&entries_of(index), &root, ids, &repo.odb()?)?,
+        Some(root) => !root.has_valid() || are_right(&entries_of(&mut index.views()?), &root, ids, &repo.odb()?)?,
         None => false,
     };
     if right { Ok(()) } else { index.set_tree_cache(&[]) }
 }
 
 /// The entries in the order of the file (an index in memory can be sorted without regard to case).
-fn entries_of(index: &Index) -> Vec<Entry> {
-    let mut entries: Vec<Entry> = index
+fn entries_of<'v>(views: &'v mut IndexViews<'_>) -> Vec<Entry<'v>> {
+    let mut entries: Vec<Entry<'v>> = views
         .iter()
         .map(|entry| Entry {
-            mode: entry.mode,
-            id: entry.id,
-            stage: (entry.flags >> 12) & 3,
-            later: entry.flags_extended & INTENT_TO_ADD != 0,
-            path: entry.path,
+            mode: entry.mode(),
+            id: entry.id(),
+            stage: (entry.flags() >> 12) & 3,
+            later: entry.flags_extended() & INTENT_TO_ADD != 0,
+            path: entry.path(),
         })
         .collect();
     if !entries.is_sorted_by(|a, b| a.path <= b.path) {
-        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        entries.sort_by(|a, b| a.path.cmp(b.path));
     }
     entries
 }
@@ -113,7 +118,7 @@ fn whole(remembered: &[u8], ids: Format) -> Option<Node<'_>> {
 }
 
 /// How many of `entries`, the first of which is below `folder` (with its slash), are below it.
-fn count_below(entries: &[Entry], folder: &[u8]) -> usize {
+fn count_below(entries: &[Entry<'_>], folder: &[u8]) -> usize {
     entries.partition_point(|entry| entry.path.starts_with(folder))
 }
 
@@ -129,10 +134,10 @@ struct Tree {
 /// name may be in it, and `id_of` gives the id of a
 /// subfolder: its name, how many came before it, its entries, and what its path takes.
 fn tree<'e>(
-    entries: &'e [Entry],
+    entries: &'e [Entry<'e>],
     cut: usize,
     may_stand: impl Fn(&[u8]) -> bool,
-    mut id_of: impl FnMut(&'e [u8], usize, &'e [Entry], usize) -> Result<Oid, Stop>,
+    mut id_of: impl FnMut(&'e [u8], usize, &'e [Entry<'e>], usize) -> Result<Oid, Stop>,
 ) -> Result<Tree, Stop> {
     let mut tree = Tree { text: Vec::with_capacity(entries.len().min(1 << 12) * 48), folders: 0, complete: true };
     let mut at = 0;
@@ -158,7 +163,7 @@ fn tree<'e>(
             Some(slash) => {
                 let (folder, name) = (&entry.path[..cut + slash + 1], &rest[..slash]);
                 let file = &folder[..folder.len() - 1];
-                if name.is_empty() || entries[..at].binary_search_by(|other| other.path.as_slice().cmp(file)).is_ok() {
+                if name.is_empty() || entries[..at].binary_search_by(|other| other.path.cmp(file)).is_ok() {
                     return Err(Stop::NotATree);
                 }
                 let end = at + count_below(&entries[at..], folder);
@@ -182,12 +187,12 @@ fn tree<'e>(
 /// A valid node and the entries below its folder, whose path (with its slash) takes `cut` bytes.
 struct Claim<'a> {
     node: &'a Node<'a>,
-    entries: &'a [Entry],
+    entries: &'a [Entry<'a>],
     cut: usize,
 }
 
 /// Whether every valid node in `root` is what the entries give.
-fn are_right(entries: &[Entry], root: &Node, ids: Format, odb: &Odb) -> Result<bool, Error> {
+fn are_right(entries: &[Entry<'_>], root: &Node, ids: Format, odb: &Odb) -> Result<bool, Error> {
     let mut claims = Vec::new();
     if !claims_of(root, entries, 0, &mut claims) {
         return Ok(false);
@@ -223,7 +228,7 @@ fn are_right(entries: &[Entry], root: &Node, ids: Format, odb: &Odb) -> Result<b
 
 /// Collects the valid nodes in and below `node`. `false`: one of them is for a folder that has no entries, or for another
 /// number of them.
-fn claims_of<'a>(node: &'a Node<'a>, entries: &'a [Entry], cut: usize, claims: &mut Vec<Claim<'a>>) -> bool {
+fn claims_of<'a>(node: &'a Node<'a>, entries: &'a [Entry<'a>], cut: usize, claims: &mut Vec<Claim<'a>>) -> bool {
     if node.entries >= 0 {
         if node.entries != entries.len() as i64 {
             return false;
@@ -234,7 +239,7 @@ fn claims_of<'a>(node: &'a Node<'a>, entries: &'a [Entry], cut: usize, claims: &
     let above = &first.path[..cut];
     node.children.iter().all(|child| {
         let folder = [above, child.name, b"/"].concat();
-        let from = entries.partition_point(|entry| entry.path < folder);
+        let from = entries.partition_point(|entry| entry.path < folder.as_slice());
         let below = &entries[from..from + count_below(&entries[from..], &folder)];
         if below.is_empty() { !child.has_valid() } else { claims_of(child, below, folder.len(), claims) }
     })
@@ -320,7 +325,7 @@ struct Made {
 
 impl Walk<'_> {
     /// The tree of `entries`, as in [`tree`]. `node` is what the index remembers of it, and is right.
-    fn folder(&mut self, name: &[u8], entries: &[Entry], cut: usize, node: Option<&Node>) -> Result<Made, Stop> {
+    fn folder(&mut self, name: &[u8], entries: &[Entry<'_>], cut: usize, node: Option<&Node>) -> Result<Made, Stop> {
         if self.depth > MAX_DEPTH {
             return Err(Stop::NotATree);
         }
@@ -389,6 +394,79 @@ impl Walk<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The entries that are looked at in place are those that are copied, in the same order.
+    #[test]
+    fn a_view_of_an_entry_says_what_the_entry_does() {
+        for (ids, digit) in [(Format::Sha1, "1"), (Format::Sha256, "2")] {
+            let mut index = ids.new_index().unwrap();
+            for number in 0..200u32 {
+                let stage = (number % 4) as u16;
+                let index_time = git2::IndexTime::new(1_000 + number as i32, number);
+                let entry = git2::IndexEntry {
+                    ctime: index_time,
+                    mtime: index_time,
+                    dev: 0,
+                    ino: number,
+                    mode: [0o100644, 0o100755, LINK, GITLINK][number as usize / 4 % 4],
+                    uid: 0,
+                    gid: 0,
+                    file_size: number * 7,
+                    id: ids.parse(&digit.repeat(ids.hex_len())).unwrap(),
+                    flags: (stage << 12) | if number % 3 == 0 { 0x4000 } else { 0 },
+                    flags_extended: if number % 3 == 0 { INTENT_TO_ADD } else { 0 },
+                    path: [
+                        &b"Folder/\xff"[..],
+                        "x".repeat(number as usize * 30).as_bytes(),
+                        &[b'0' + number as u8 % 10],
+                    ]
+                    .concat(),
+                };
+                index.add(&entry).unwrap();
+            }
+            let copies: Vec<_> = index.iter().collect();
+            let mut held = index.views().unwrap();
+            let views: Vec<_> = held.iter().collect();
+            assert_eq!((copies.len(), views.len()), (200, 200));
+            for (copy, view) in copies.iter().zip(views) {
+                assert_eq!(
+                    (view.path(), view.id(), view.mode(), view.file_size(), view.mtime()),
+                    (copy.path.as_slice(), copy.id, copy.mode, copy.file_size, copy.mtime)
+                );
+                assert_eq!((view.flags(), view.flags_extended()), (copy.flags, copy.flags_extended));
+                assert_eq!(format!("{:?}", view.to_entry()), format!("{copy:?}"));
+            }
+        }
+    }
+
+    /// Another handle of the same index takes all entries out while they are looked at: they stay where they are.
+    #[test]
+    fn a_view_outlives_its_entry_in_the_index() {
+        let folder = std::env::temp_dir().join(format!("simplegit-views-{}", crate::revisions::unique_name()));
+        let repo = Repository::init(&folder).unwrap();
+        let mut index = repo.index().unwrap();
+        for number in 0..500 {
+            std::fs::write(folder.join(format!("file{number:03}")), "text").unwrap();
+        }
+        index.add_all(["*"], git2::IndexAddOption::DEFAULT, None).unwrap();
+        let mut views = index.views().unwrap();
+        let mut entries = views.iter();
+        let first = entries.next().unwrap();
+        let mut other = repo.index().unwrap();
+        other.clear().unwrap();
+        for number in 0..500 {
+            std::fs::write(folder.join(format!("other{number:03}")), "other").unwrap();
+        }
+        other.add_all(["other*"], git2::IndexAddOption::DEFAULT, None).unwrap();
+        assert_eq!(first.path(), b"file000");
+        let rest: Vec<String> = entries.map(|entry| String::from_utf8(entry.path().to_vec()).unwrap()).collect();
+        assert_eq!(rest, (1..500).map(|number| format!("file{number:03}")).collect::<Vec<_>>());
+        drop(views);
+        assert_eq!((index.len(), other.len()), (500, 500));
+        assert!(index.iter().all(|entry| entry.path.starts_with(b"other")));
+        drop((index, other, repo));
+        let _ = std::fs::remove_dir_all(folder);
+    }
 
     /// Deep folders are libgit2's work, with the same answer.
     #[test]

@@ -479,17 +479,22 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<Vec<String>> {
         if self.is_native() {
-            return self.in_write_lock_with_progress(location, WriteKind::Merge, cancel, progress, None, || {
-                crate::native_write::merge_branch_with_notices(
-                    self,
-                    location,
-                    branch,
-                    expected_head,
-                    source,
-                    progress,
-                    cancel,
-                )
-            });
+            let words = crate::native_write::declined::MERGE;
+            return self
+                .in_write_lock_with_large_files(location, WriteKind::Merge, cancel, progress, |round| {
+                    crate::native_write::merge_branch_in_round(
+                        self,
+                        location,
+                        branch,
+                        expected_head,
+                        source,
+                        progress,
+                        cancel,
+                        round,
+                    )
+                })
+                // (also what the download refuses)
+                .map_err(|error| crate::native_write::declined::in_words(error, words));
         }
         self.in_write_lock_with_progress(location, WriteKind::Merge, cancel, progress, None, || {
             let directory = self.verify_checkout(location, branch, expected_head)?;

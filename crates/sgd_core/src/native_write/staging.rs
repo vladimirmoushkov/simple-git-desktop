@@ -168,6 +168,18 @@ fn clean_path(raw: &str) -> Result<String> {
     Ok(path.to_string())
 }
 
+/// The paths of a request as they count for this repository: see `same_names::named`. `head`: a file that only HEAD has is
+/// known too.
+fn as_they_count(txn: &IndexTxn, workdir: &Path, head: Option<&git2::Tree<'_>>, paths: Vec<String>) -> Vec<String> {
+    let composes = txn.repo.config().is_ok_and(|config| crate::same_names::composes(&config));
+    let is_known = |path: &str| {
+        !entries_named(&txn.index, path).is_empty()
+            || !paths_under(&txn.index, path).is_empty()
+            || head.is_some_and(|tree| tree.get_path(Path::new(path)).is_ok())
+    };
+    paths.into_iter().map(|path| crate::same_names::named(workdir, path, composes, is_known)).collect()
+}
+
 fn request_paths(files: &[Change], indexed: bool) -> Result<Vec<String>> {
     let selection = crate::repository::file_pathspec(files, indexed)?;
     let mut paths: Vec<String> = Vec::new();
@@ -860,7 +872,8 @@ fn plan_folder(
         }
     }
     let both_spellings = crate::same_names::both_spellings();
-    let closed = Closed::new(new.closed.iter().map(|(folder, _)| folder.as_str()), both_spellings);
+    let accents = crate::same_names::both_accents();
+    let closed = Closed::new(new.closed.iter().map(|(folder, _)| folder.as_str()), accents);
     plan.passed_over.extend(new.closed.iter().map(|(folder, reason)| format!("{folder}/ ({reason})")));
     let asked: Vec<&str> = inside.iter().map(String::as_str).collect();
     let answers = ignored_by_git(rules.git, rules.location, STAGE, &asked)?;
@@ -902,12 +915,12 @@ fn plan_folder(
 /// the index has.
 struct Closed {
     folders: HashSet<String>,
-    both_spellings: bool,
+    both_accents: bool,
 }
 
 impl Closed {
-    fn new<'a>(folders: impl Iterator<Item = &'a str>, both_spellings: bool) -> Closed {
-        Closed { folders: folders.map(|folder| spelled(folder, both_spellings).into_owned()).collect(), both_spellings }
+    fn new<'a>(folders: impl Iterator<Item = &'a str>, both_accents: bool) -> Closed {
+        Closed { folders: folders.map(|folder| spelled(folder, both_accents).into_owned()).collect(), both_accents }
     }
 
     /// Whether the file `path` is in one of them.
@@ -915,13 +928,13 @@ impl Closed {
         if self.folders.is_empty() {
             return false;
         }
-        let path = spelled(path, self.both_spellings);
+        let path = spelled(path, self.both_accents);
         path.match_indices('/').any(|(at, _)| self.folders.contains(&path[..at]))
     }
 }
 
-fn spelled(path: &str, both_spellings: bool) -> std::borrow::Cow<'_, str> {
-    if both_spellings { crate::same_names::composed(path) } else { path.into() }
+fn spelled(path: &str, both_accents: bool) -> std::borrow::Cow<'_, str> {
+    if both_accents { crate::same_names::composed(path) } else { path.into() }
 }
 
 /// What stands at a path that libgit2 calls deleted.
@@ -931,7 +944,8 @@ enum Left {
     Nothing,
     /// A pipe, a socket or a device in the place of the file.
     Special,
-    /// The file: the disk has it under another spelling of its accents, and libgit2 looks for the name in the folder's list.
+    /// The file: the disk has it under another spelling (an accent, a capital), and libgit2 looks for the name in the
+    /// folder's list.
     File,
     /// The same with a submodule.
     Submodule,
@@ -1497,6 +1511,7 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
     }
     let mut txn = IndexTxn::begin_in(repo, STAGE)?;
     phase("lock taken");
+    let paths = as_they_count(&txn, &workdir, None, paths);
     refuse_inside_submodule(&txn.index, &paths)?;
     let plan = plan_stage(git, location, &txn, &workdir, &paths, cancel)?;
     phase("planned");
@@ -1662,7 +1677,7 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
             eprintln!("unstage: {name} at {at:.0} ms");
         }
     };
-    let (repo, _, mut hooks) = prepare(git, location, UNSTAGE)?;
+    let (repo, workdir, mut hooks) = prepare(git, location, UNSTAGE)?;
     // (`git restore --staged` runs it, with the same commit twice)
     hooks.ensure_runnable(UNSTAGE, &["post-checkout"])?;
     phase("prepared");
@@ -1672,6 +1687,7 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
     let mut restore: Vec<(String, u32, git2::Oid)> = Vec::new();
     let mut remove: BTreeSet<String> = BTreeSet::new();
     let tree = head_tree(&txn.repo)?;
+    let paths = as_they_count(&txn, &workdir, tree.as_ref(), paths);
     let first_commit = tree.is_none();
     let mut planned: Vec<(String, Vec<String>, bool)> = Vec::new();
     let mut in_trees = std::time::Duration::ZERO;

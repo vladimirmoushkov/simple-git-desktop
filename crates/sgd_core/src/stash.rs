@@ -212,16 +212,37 @@ impl Git {
         drop: bool,
         cancel: &Cancel,
     ) -> Result<StashApplyResult> {
+        self.apply_stash_with_progress(location, stash, drop, None, cancel)
+    }
+
+    /// As `apply_stash`; `progress` hears how far the download of the large files is that the stash needs and that are not
+    /// here. (Nothing else is reported.)
+    pub fn apply_stash_with_progress(
+        &self,
+        location: &RepositoryLocation,
+        stash: &StashEntry,
+        drop: bool,
+        progress: Option<&dyn Fn(crate::progress::Progress)>,
+        cancel: &Cancel,
+    ) -> Result<StashApplyResult> {
         ensure_object_id(&stash.id)?;
-        self.in_write_lock(location, WriteKind::ApplyStash, cancel, None, || {
+        let checkout = || -> Result<_> {
             let directory = require_worktree(location)?;
-            if let Some(operation) = operation(&location.git_directory)? {
-                return Err(git_error(format!("{operation}. Finish it before applying a stash."), 1));
+            match operation(&location.git_directory)? {
+                Some(operation) => Err(git_error(format!("{operation}. Finish it before applying a stash."), 1)),
+                None => Ok(directory),
             }
-            if self.is_native() {
-                return crate::native_stash_apply::apply(self, location, stash, drop, cancel)
-                    .map_err(|error| declined::in_words(error, declined::APPLY));
-            }
+        };
+        if self.is_native() {
+            return self
+                .in_write_lock_with_large_files(location, WriteKind::ApplyStash, cancel, progress, |round| {
+                    checkout()?;
+                    crate::native_stash_apply::apply(self, location, stash, drop, cancel, round)
+                })
+                .map_err(|error| declined::in_words(error, declined::APPLY));
+        }
+        self.in_write_lock(location, WriteKind::ApplyStash, cancel, None, || {
+            let directory = checkout()?;
             self.verify_stash(&directory, stash)?;
             if !self.unmerged_paths(&directory)?.is_empty() {
                 return Err(git_error("Resolve the conflicts in this checkout before applying a stash.", 1));

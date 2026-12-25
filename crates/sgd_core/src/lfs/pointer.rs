@@ -2,7 +2,7 @@
 //!
 //! [`decode`] says what git-lfs takes for a pointer, which is more than what it writes: its clean filter passes such
 //! text through as it is, and its pre-push hook looks for the object it names. The rules were measured with git-lfs
-//! 3.0.2 (`tests/native_lfs.rs` asks it again), the odd ones included: `ext-` lines may stand anywhere before the size,
+//! 3.0.2 and 3.8.1 (`pointer_tests.rs` asks it again), the odd ones included: `ext-` lines may stand anywhere before the size,
 //! an empty line is passed over and a line of blanks is not, and text of exactly 1024 bytes is no pointer.
 
 use super::digest;

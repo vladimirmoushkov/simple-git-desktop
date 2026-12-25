@@ -63,6 +63,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const SPELLING: &str = "a name on the disk is spelled differently from the name in the repository";
+pub(crate) const RENAME_IT: &str = "Rename it on the disk to the repository's name and try again";
 const CASE_RENAME: &str = "the branch renames a file in capitals only, and the disk already has it spelled the new way, which this engine does not do yet (Git does)";
 const LINKED: &str = "a folder in the path is a link, a junction or another reparse point";
 const BYTES: &str = "a path that this system cannot hold exactly or that is not text";
@@ -101,6 +102,8 @@ pub struct Wording {
     pub keep_advice: &'static str,
     /// The last line after untracked files in the way.
     pub move_advice: &'static str,
+    /// The way out where the disk spells a name differently from the repository, without the period at its end.
+    pub spelling_advice: &'static str,
     /// What was going on, for the notice about a file that changed under the writer: "<file> changed while <this> and
     /// was left as it is" ("the branch was being switched").
     pub during: &'static str,
@@ -127,6 +130,7 @@ impl Wording {
         verb: "the way back",
         keep_advice: "Keep a copy of them, discard their changes, and go back again.",
         move_advice: "Please move or remove them before you go back.",
+        spelling_advice: RENAME_IT,
         during: "the switch was being taken back",
         submodule_gone: "is not part of the branch you are going back to",
         whole_folder: false,
@@ -137,6 +141,7 @@ impl Wording {
         verb: "checkout",
         keep_advice: "Please commit your changes or stash them before you switch branches.",
         move_advice: "Please move or remove them before you switch branches.",
+        spelling_advice: RENAME_IT,
         during: "the branch was being switched",
         submodule_gone: "is not part of the branch you are switching to",
         whole_folder: false,
@@ -149,6 +154,7 @@ impl Wording {
         verb: "removal",
         keep_advice: "Please commit your changes or stash them before you remove the worktree.",
         move_advice: "Please move or remove them before you remove the worktree.",
+        spelling_advice: RENAME_IT,
         during: "the worktree was being removed",
         submodule_gone: "belongs to the worktree you are removing",
         whole_folder: true,
@@ -1801,6 +1807,7 @@ pub(crate) fn prove_move_with(
     // a file that a sparse checkout brings where one is: the same text stays and is told, an ignored file is replaced as
     // Git does, and any other is the person's
     let mut same: Vec<String> = Vec::new();
+    let mut ignored: Vec<usize> = Vec::new();
     for at in in_the_way {
         let job = &jobs[at];
         let (id, mode) = job.new.expect("a target");
@@ -1821,11 +1828,15 @@ pub(crate) fn prove_move_with(
             )
         {
             found.unknown.push(job.path.clone());
-        } else if !matches!(crate::same_names::tracked_otherwise(repo, workdir, &[job.path.as_str()], index), Ok(None))
-        {
-            // (ignored under this name, and tracked under another)
-            found.spelling.push(job.path.clone());
+        } else {
+            ignored.push(at);
         }
+    }
+    // (ignored under this name, and tracked under another)
+    let ignored: Vec<&str> = ignored.into_iter().map(|at| jobs[at].path.as_str()).collect();
+    match crate::same_names::tracked_otherwise(repo, workdir, &ignored, index) {
+        Ok(tracked) => found.spelling.extend(tracked.into_iter().map(|(path, _)| path)),
+        Err(path) => found.spelling.push(path),
     }
     if border.is_some() {
         // changed files that only go because of the patterns stay
@@ -1996,6 +2007,7 @@ pub(crate) fn prove_move_with(
         notices,
         operation: operation.to_string(),
         told: writer::Told::Other,
+        outside: Vec::new(),
         edited,
     }))
 }
@@ -2243,6 +2255,7 @@ pub(crate) fn prove_first_checkout(
         notices: Vec::new(),
         operation: operation.to_string(),
         told: writer::Told::Other,
+        outside: Vec::new(),
         edited: HashSet::new(),
     });
     Ok(FirstCheckout { token, stored, undecided })
@@ -2332,7 +2345,11 @@ fn refusal(operation: &str, wording: &Wording, workdir: &Path, found: Found) -> 
         reasons.push(list(GONE_SWAP, &found.gone_swap));
     }
     if !reasons.is_empty() {
-        return unsupported_error(operation.to_string(), format!("{}; nothing was changed", reasons.join("; ")));
+        let advice = if found.spelling.is_empty() { String::new() } else { format!(". {}", wording.spelling_advice) };
+        return unsupported_error(
+            operation.to_string(),
+            format!("{}; nothing was changed{advice}", reasons.join("; ")),
+        );
     }
     if !found.unread.is_empty() {
         // (the names stand in the sentence: the lists of Git's refusals are of files that are changed)

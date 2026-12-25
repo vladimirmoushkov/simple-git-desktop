@@ -42,6 +42,9 @@
 
 /* Deltas that were unpacked here (for tests, like p_fsync__cnt) */
 size_t git_pack_resolve__count;
+/* Threads that were started for it, and how many can be from now on (for tests) */
+size_t git_pack_resolve__started;
+int git_pack_resolve__threads_to_be_had = INT_MAX;
 
 struct on_offset {
 	off64_t base;
@@ -909,11 +912,13 @@ static int run_threads(git_pack_resolve *resolve, unsigned int count)
 	git_mutex_lock(&resolve->lock);
 	for (i = 0; i < count; i++) {
 		if (!worker_init(&workers[i], resolve) ||
+		    i >= (unsigned int)git_pack_resolve__threads_to_be_had ||
 		    git_thread_create(&threads[started], work, &workers[i]) != 0)
 			break;
 		started++;
 	}
 	resolve->workers = started;
+	git_pack_resolve__started += started;
 	git_mutex_unlock(&resolve->lock);
 
 	if (started)

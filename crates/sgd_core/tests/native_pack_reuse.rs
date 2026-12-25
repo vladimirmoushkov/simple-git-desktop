@@ -617,6 +617,35 @@ fn how_long_a_cancel_takes() {
     }
 }
 
+/// The work on the deltas after the last object of a push to a folder (`SGD_ONE_PUSH`, as above): how many reports come from it,
+/// the longest time between two, and what follows the last one. A cancel is looked for with each report.
+#[test]
+#[ignore = "a measurement"]
+fn how_long_the_end_of_a_push_takes() {
+    let Ok(work) = std::env::var("SGD_ONE_PUSH") else {
+        println!("nothing was asked for");
+        return;
+    };
+    let git = engine();
+    let location = git.open(Path::new(&work)).unwrap();
+    let reports = std::cell::RefCell::new(Vec::new());
+    let progress = |progress: Progress| {
+        if progress.phase == "Writing objects" && progress.completed.is_some() && progress.completed == progress.total {
+            reports.borrow_mut().push(std::time::Instant::now());
+        }
+    };
+    git.push_with_progress(&location, "main", Some("origin"), Some(&progress), &Cancel::new(), None).unwrap();
+    let (reports, end) = (reports.into_inner(), std::time::Instant::now());
+    let longest = reports.windows(2).map(|two| two[1] - two[0]).max();
+    let last = *reports.last().unwrap();
+    println!(
+        "END|{} reports after the last object in {:?}|longest without one {longest:?}|{:?} after the last one",
+        reports.len(),
+        last - reports[0],
+        end - last
+    );
+}
+
 fn copy_folder(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
@@ -784,28 +813,21 @@ fn a_cancel_while_deltas_are_resolved_changes_nothing() {
     let bare = remote(&sandbox, &work, "to");
     let git = engine();
     let location = git.open(&work).unwrap();
-    let (cancel, (sent, all_sent)) = (Cancel::new(), std::sync::mpsc::channel());
-    let ended = std::thread::scope(|scope| {
-        let stop = &cancel;
-        scope.spawn(move || {
-            // (this many bytes take the other side a third of a second)
-            if all_sent.recv().is_ok() {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                stop.cancel();
+    let cancel = Cancel::new();
+    let (reports, begun) = (std::cell::RefCell::new(Vec::new()), std::time::Instant::now());
+    let progress = |progress: Progress| {
+        if progress.phase == "Writing objects" && progress.completed.is_some() && progress.completed == progress.total {
+            // (the first one is that of the last object; each after it comes from the work on the deltas)
+            reports.borrow_mut().push(begun.elapsed());
+            if reports.borrow().len() == 2 {
+                cancel.cancel();
             }
-        });
-        let progress = |progress: Progress| {
-            if progress.phase == "Writing objects"
-                && progress.completed.is_some()
-                && progress.completed == progress.total
-            {
-                let _ = sent.send(());
-            }
-        };
-        let ended = git.push_with_progress(&location, "main", Some("to"), Some(&progress), &cancel, None);
-        drop(sent);
-        ended
-    });
+        }
+    };
+    let ended = git.push_with_progress(&location, "main", Some("to"), Some(&progress), &cancel, None);
+    let (reports, all) = (reports.into_inner(), begun.elapsed());
+    println!("EVIDENCE|reuse: reports after the last object at {reports:?}, ended at {all:?}");
+    assert!(cancel.is_cancelled(), "no report came from the work on the deltas");
     println!("EVIDENCE|reuse: cancelled after the last object: {ended:?}");
     let error = ended.unwrap_err();
     let unsure = sgd_core::push_unsure(&error).is_some_and(|unsure| matches!(unsure.end, sgd_core::PushEnd::Cancelled));
@@ -819,6 +841,180 @@ unsafe extern "C" {
     /// What the packs have borrowed for the bases they keep, beyond what each may have; and other limits for both (libgit2 patch 65).
     fn git_pack_cache__borrowed() -> usize;
     fn git_pack_cache__set_limits(each: usize, shared: usize);
+}
+
+/// The ids in the order in which the only pack has them.
+fn in_pack_order(repository: &Path) -> Vec<String> {
+    let listed = run(repository, &["verify-pack", "-v", packs(repository)[0].to_str().unwrap()]);
+    let mut all: Vec<(u64, String)> = (listed.lines())
+        .filter_map(|line| {
+            let part: Vec<&str> = line.split_whitespace().collect();
+            (part.len() >= 5 && part[0].len() == common::id_digits())
+                .then(|| (part[4].parse().unwrap(), part[0].to_string()))
+        })
+        .collect();
+    all.sort();
+    all.into_iter().map(|(_, id)| id).collect()
+}
+
+/// Tags say in which order a pack is written: first what comes before the newest tagged object, then the tagged ones, then
+/// the rest; and the base of a delta always comes before the delta. The ids of the tags are read once, with their list (libgit2
+/// patch 73), and only for those whose object goes the name is looked up. The kinds that a list of ids alone would get wrong: a
+/// symbolic tag, and a tag file that cannot be read but hides a packed tag of that name; that one marks nothing. A tag of an
+/// object that doesn't go marks nothing either: an annotated tag, a tag of a tag (their own objects stay here), one that leads
+/// nowhere, and a branch.
+///
+/// The largest commit is the base of the others here, and it is neither the newest nor a tagged one: its deltas are listed before
+/// it, so it has to be moved in front. Commits of one second are listed with the older ones first.
+#[test]
+fn tags_decide_the_order_of_a_pack() {
+    let sandbox = Sandbox::new("pack_order_of_tags");
+    for (name, seconds) in [("a-second-apart", 1), ("in-one-second", 0)] {
+        let work = sandbox.init(name);
+        for version in 0..60 {
+            // (too short for a delta; the commits are not, for their messages are long and alike)
+            let message = format!("{version}\n\n{}", text(1, if version == 40 { 21 } else { 20 }));
+            sandbox.write(&work, "file.txt", &format!("{version}\n"));
+            run(&work, &["add", "-A"]);
+            let date = format!("{} +0000", 1_700_000_000 + version * seconds);
+            let dates = [("GIT_AUTHOR_DATE", date.as_str()), ("GIT_COMMITTER_DATE", date.as_str())];
+            common::run_with(&dates, &work, &["commit", "-q", "-m", &message]);
+        }
+        run(&work, &["config", "pack.threads", "1"]);
+        // without deltas and without tags the objects go as they are listed
+        let plain = remote(&sandbox, &work, &format!("{name}-plain"));
+        run(&work, &["config", "pack.window", "0"]);
+        push(&work, &format!("{name}-plain"), "main").unwrap();
+        run(&work, &["config", "--unset", "pack.window"]);
+        let listed = in_pack_order(&plain);
+        assert_eq!(listed.len(), 180);
+        let at = |back: usize| run(&work, &["rev-parse", &format!("main~{back}")]);
+        run(&work, &["tag", "packed", &at(30)]);
+        run(&work, &["tag", "hidden", &at(35)]);
+        run(&work, &["pack-refs", "--all"]);
+        std::fs::write(work.join(".git/refs/tags/hidden"), "this is no id\n").unwrap();
+        run(&work, &["tag", "loose", &at(10)]);
+        run(&work, &["tag", "folders/deep/tag", &at(50)]);
+        run(&work, &["branch", "side", &at(40)]);
+        run(&work, &["symbolic-ref", "refs/tags/symbolic", "refs/heads/side"]);
+        run(&work, &["symbolic-ref", "refs/tags/dangling", "refs/heads/not-there"]);
+        run(&work, &["tag", "-a", "-m", "annotated", "annotated", &at(5)]);
+        run(&work, &["tag", "-a", "-m", "a tag of a tag", "nested", "annotated"]);
+        let nowhere = "1".repeat(common::id_digits());
+        std::fs::write(work.join(".git/refs/tags/nowhere"), format!("{nowhere}\n")).unwrap();
+        let tagged = [at(10), at(30), at(40), at(50)];
+
+        let bare = remote(&sandbox, &work, &format!("{name}-tagged"));
+        run(&work, &["branch", "--unset-upstream"]);
+        push(&work, &format!("{name}-tagged"), "main").unwrap();
+        arrived(&work, &bare, "main");
+        let stored = entries(&bare);
+        let first = listed.iter().position(|id| tagged.contains(id)).unwrap();
+        let mut wanted: Vec<&String> = listed[..first].iter().collect();
+        wanted.extend(listed.iter().filter(|id| tagged.contains(id)));
+        for kind in ["commit", "tree", "blob"] {
+            wanted.extend(listed[first..].iter().filter(|id| !tagged.contains(id) && stored[*id].kind == kind));
+        }
+        let mut expected: Vec<&String> = Vec::new();
+        for id in &wanted {
+            let mut line = vec![*id];
+            while let Some(base) = &stored[line[line.len() - 1]].base {
+                line.push(base);
+            }
+            for id in line.into_iter().rev() {
+                if !expected.contains(&id) {
+                    expected.push(id);
+                }
+            }
+        }
+        assert_ne!(wanted, expected, "{name}: no base had to be moved");
+        assert_eq!(in_pack_order(&bare).iter().collect::<Vec<_>>(), expected, "{name}");
+    }
+}
+
+/// A tag object that goes itself (`push.followTags`) is marked by its own tag, and so is a tag of a tag; what they lead to is
+/// not marked by them.
+#[test]
+fn a_tag_of_a_tag_counts_by_its_own_object() {
+    let sandbox = Sandbox::new("pack_order_of_tag_objects");
+    let work = sandbox.init("work");
+    for version in 0..20 {
+        sandbox.write(&work, "file.txt", &format!("{version}\n"));
+        sandbox.commit(&work, &format!("version {version}"));
+    }
+    run(&work, &["config", "push.followTags", "true"]);
+    run(&work, &["tag", "-a", "-m", "annotated", "annotated", "main~5"]);
+    run(&work, &["tag", "-a", "-m", "a tag of a tag", "nested", "annotated"]);
+    run(&work, &["tag", "light", "main~10"]);
+    let bare = remote(&sandbox, &work, "follow");
+    push(&work, "follow", "main").unwrap();
+    arrived(&work, &bare, "main");
+    let order = in_pack_order(&bare);
+    let place = |name: &str| order.iter().position(|id| *id == run(&work, &["rev-parse", name]));
+    let light = place("light").unwrap();
+    let mut marked = vec![light];
+    for name in ["annotated", "nested"] {
+        // (whether a tag of a tag goes along is the business of push.followTags)
+        marked.extend(place(name));
+    }
+    assert!(marked.len() > 1, "no tag object went along");
+    marked.sort();
+    let together: Vec<usize> = (marked[0]..marked[0] + marked.len()).collect();
+    assert_eq!(marked, together, "the marked ones go one after the other: {order:?}");
+    let target = place("main~5").unwrap();
+    assert!(!marked.contains(&target));
+}
+
+/// Tags that are moved and deleted by another program while a pack is written: each push arrives whole. Which of them were
+/// there when the order was made decides about the order only.
+#[test]
+fn tags_that_change_meanwhile_do_no_harm() {
+    let sandbox = Sandbox::new("pack_order_changing_tags");
+    let work = sandbox.init("work");
+    for version in 0..30 {
+        sandbox.write(&work, "file.txt", &format!("{version}\n"));
+        sandbox.commit(&work, &format!("version {version}"));
+    }
+    let commits: Vec<String> = run(&work, &["rev-list", "main"]).lines().map(String::from).collect();
+    let tags = work.join(".git/refs/tags");
+    for number in 0..300 {
+        std::fs::write(tags.join(format!("t{number}")), format!("{}\n", commits[number % 30])).unwrap();
+    }
+    run(&work, &["pack-refs", "--all"]);
+    let (is_over, changes) = (std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicUsize::new(0));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for turn in 0.. {
+                if is_over.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let file = tags.join(format!("t{}", turn % 300));
+                // (as Git writes one: beside it, then in its place; Windows may refuse either while it is read)
+                let new = tags.join("new.lock");
+                let moved = std::fs::write(&new, format!("{}\n", commits[turn * 7 % 30])).is_ok()
+                    && std::fs::rename(&new, &file).is_ok();
+                let deleted = turn % 3 == 0 && std::fs::remove_file(&file).is_ok();
+                changes.fetch_add(usize::from(moved) + usize::from(deleted), std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        // (the thread ends also when a push panics)
+        let pushes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for round in 0..20 {
+                let name = format!("changing-{round}");
+                let bare = remote(&sandbox, &work, &name);
+                if round > 0 {
+                    run(&work, &["branch", "--unset-upstream"]);
+                }
+                push(&work, &name, "main").unwrap();
+                arrived(&work, &bare, "main");
+            }
+        }));
+        is_over.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Err(panic) = pushes {
+            std::panic::resume_unwind(panic);
+        }
+    });
+    assert!(changes.into_inner() > 100);
 }
 
 /// Every object of `ids` read by its name, in this order.

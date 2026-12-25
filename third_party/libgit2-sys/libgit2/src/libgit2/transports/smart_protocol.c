@@ -26,6 +26,21 @@
 
 bool git_smart__ofs_delta_enabled = true;
 
+static bool belongs_to_the_list(const git_pkt *pkt, bool first)
+{
+	switch (pkt->type) {
+	case GIT_PKT_REF:
+		return ((const git_pkt_ref *)pkt)->head.name[0] != '\0';
+	case GIT_PKT_FLUSH:
+	case GIT_PKT_SHALLOW:
+		return true;
+	case GIT_PKT_COMMENT:
+		return first;
+	default:
+		return false;
+	}
+}
+
 int git_smart__store_refs(transport_smart *t, int flushes)
 {
 	git_vector *refs = &t->refs;
@@ -72,6 +87,18 @@ int git_smart__store_refs(transport_smart *t, int flushes)
 		if (pkt->type == GIT_PKT_ERR) {
 			git_error_set(GIT_ERROR_NET, "remote error: %s", ((git_pkt_err *)pkt)->error);
 			git__free(pkt);
+			return -1;
+		}
+
+		/*
+		 * Simple Git Desktop: README.md, patch 79. A line that is no
+		 * reference was passed over, and whatever it was meant to say
+		 * was then not in the list. A server announces its service
+		 * before the first reference; nothing else belongs here.
+		 */
+		if (!belongs_to_the_list(pkt, flush == 0 && refs->length == 0)) {
+			git_error_set(GIT_ERROR_NET, "protocol error: an unexpected line in the list of references");
+			git_pkt_free(pkt);
 			return -1;
 		}
 

@@ -160,3 +160,51 @@ fn pushing_with_untracked_files_does_not_walk_a_large_ignored_folder() {
     );
     assert!(ratio <= limit, "ours is {ratio:.2} times Git's, the limit is {limit}");
 }
+
+/// What it costs a stash with new files to ask whether one of them is a tracked file under another spelling, which is
+/// asked where `core.ignorecase` is on: few new files beside many tracked ones, in turns with Git, once with the setting
+/// and once without. `SGD_SPEED_TRACKED` sets the number of tracked files (20,000, ten in each folder), `SGD_SPEED_REPS`
+/// the turns (3).
+#[test]
+#[ignore = "a measurement, not a check: run it with --ignored"]
+fn asking_for_other_spellings_costs_a_stash_little() {
+    let tracked = env_usize("SGD_SPEED_TRACKED", 20_000);
+    let reps = env_usize("SGD_SPEED_REPS", 3);
+    let sb = Sandbox::new("sp_spelling");
+    let places = [("git", "false"), ("git", "true"), ("ours", "false"), ("ours", "true")];
+    let repos = places.map(|(who, folds)| sb.path(&format!("{who}-{folds}/repo")));
+    for (dir, (_, folds)) in repos.iter().zip(places) {
+        build(dir, 1);
+        for file in 0..tracked {
+            write(dir, &format!("d{:02}/s{:04}/file{file}.txt", file / 1000, file / 10), "one\n");
+        }
+        git_ok(dir, &["config", "core.ignorecase", folds]);
+        git_ok(dir, &["add", "."]);
+        git_dated_ok(dir, T0 + 10, &["commit", "-q", "-m", "files"]);
+    }
+    let mut times = places.map(|_| Vec::new());
+    for turn in 0..reps {
+        for (at, (dir, (who, _))) in repos.iter().zip(places).enumerate() {
+            for file in 0..5 {
+                write(dir, &format!("d{file:02}/s{:04}/fresh{turn}.txt", file * 100), "fresh\n");
+            }
+            let date = T0 + 100 + turn as i64;
+            let (git, location) = (native_dated(date), location(dir));
+            let started = Instant::now();
+            match who {
+                "git" => drop(git_dated_ok(dir, date, &["stash", "push", "-q", "--include-untracked"])),
+                _ => assert!(git.stash(&location, None, true, &Cancel::new()).expect("the push").created),
+            }
+            times[at].push(started.elapsed());
+        }
+    }
+    for ((who, folds), mut times) in places.into_iter().zip(times) {
+        times.sort();
+        println!(
+            "EVIDENCE|speed stash-push-spelling {who} core.ignorecase={folds} tracked={tracked} reps={reps} median_us={} min_us={}{}",
+            times[reps / 2].as_micros(),
+            times[0].as_micros(),
+            if reps < 9 { " (functional run, not a measurement)" } else { "" }
+        );
+    }
+}

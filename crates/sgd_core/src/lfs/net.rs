@@ -33,6 +33,10 @@ use ureq::unversioned::transport::{
 
 const LOOK: Duration = Duration::from_millis(50);
 const LONGEST_HEAD: usize = 16 * 1024;
+/// A body goes from the thread that receives it to the one that stores it in pieces of this size at most. So many wait: a slow
+/// disk holds the server up, and the memory it takes does not grow with the file.
+const PIECE: usize = 128 * 1024;
+const WAITING: usize = 4;
 
 type System = Arc<dyn ServerCertVerifier>;
 
@@ -52,9 +56,7 @@ pub(crate) struct Net {
     provider: Arc<CryptoProvider>,
     /// What decides about a certificate that the person did not trust. Made when the first connection needs it.
     system: Mutex<Option<System>>,
-    /// By the server's origin.
-    ways: Arc<Mutex<HashMap<String, Agent>>>,
-    is_over: Arc<AtomicBool>,
+    ways: Arc<Ways>,
     /// (the thread that listens for the Cancel ends when this goes)
     _alive: mpsc::Sender<()>,
 }
@@ -102,12 +104,34 @@ impl Refused {
     }
 }
 
-fn end(ways: &Mutex<HashMap<String, Agent>>, is_over: &AtomicBool) {
-    // (under the lock: no new one is made between the two)
-    let mut ways = lock(ways);
-    is_over.store(true, Ordering::SeqCst);
-    for (_, agent) in ways.drain() {
-        agent.shutdown();
+#[derive(Default)]
+struct Ways {
+    /// By the server's origin.
+    agents: Mutex<HashMap<String, Agent>>,
+    is_over: AtomicBool,
+    /// A test's: closing the connections wakes nobody who reads from one.
+    #[cfg(test)]
+    is_deaf: AtomicBool,
+}
+
+impl Ways {
+    fn is_over(&self) -> bool {
+        self.is_over.load(Ordering::SeqCst)
+    }
+
+    /// Whoever waits for an answer or a body looks at `is_over` himself: that closing a connection ends a read of it is not
+    /// so on every system.
+    fn end(&self) {
+        // (under the lock: no new one is made between the two)
+        let mut agents = lock(&self.agents);
+        self.is_over.store(true, Ordering::SeqCst);
+        for (_, agent) in agents.drain() {
+            #[cfg(test)]
+            if self.is_deaf.load(Ordering::SeqCst) {
+                continue;
+            }
+            agent.shutdown();
+        }
     }
 }
 
@@ -118,16 +142,37 @@ impl Net {
 
     pub(super) fn with_system(git: &Git, cancel: &Cancel, system: Option<System>) -> Net {
         let (alive, ended) = mpsc::channel();
-        let (ways, is_over) = (Arc::new(Mutex::default()), Arc::new(AtomicBool::new(false)));
-        let (theirs, flag, cancel) = (Arc::clone(&ways), Arc::clone(&is_over), cancel.clone());
+        let ways: Arc<Ways> = Arc::default();
+        let (theirs, cancel) = (Arc::clone(&ways), cancel.clone());
         std::thread::spawn(move || {
             while let Err(RecvTimeoutError::Timeout) = ended.recv_timeout(LOOK) {
                 if cancel.is_cancelled() {
-                    return end(&theirs, &flag);
+                    return theirs.end();
                 }
             }
         });
-        Net { git: git.clone(), provider: ring(), system: Mutex::new(system), ways, is_over, _alive: alive }
+        Net { git: git.clone(), provider: ring(), system: Mutex::new(system), ways, _alive: alive }
+    }
+
+    #[cfg(test)]
+    pub(super) fn closing_wakes_nobody(self) -> Net {
+        self.ways.is_deaf.store(true, Ordering::SeqCst);
+        self
+    }
+
+    /// A body whose thread went away after `bytes`, without an end or an error.
+    #[cfg(test)]
+    pub(super) fn body_without_an_end(&self, bytes: &[u8]) -> Box<dyn Read + Send> {
+        let (give, pieces) = mpsc::sync_channel(WAITING);
+        give.send(Ok(Piece { buffer: bytes.to_vec(), size: bytes.len() })).unwrap();
+        Box::new(Content {
+            pieces,
+            back: mpsc::channel().0,
+            now: Piece::default(),
+            at: 0,
+            has_ended: false,
+            ways: self.ways.clone(),
+        })
     }
 
     fn system(&self) -> Result<System, Trouble> {
@@ -148,7 +193,7 @@ impl Net {
     }
 
     fn way(&self, route: &Route, uri: &Uri) -> Result<Agent, Trouble> {
-        if let Some(known) = lock(&self.ways).get(&route.origin) {
+        if let Some(known) = lock(&self.ways.agents).get(&route.origin) {
             return Ok(known.clone());
         }
         let host = bare_host(uri);
@@ -187,8 +232,8 @@ impl Net {
             .build();
         let connector = ().chain(TcpConnector::default()).chain(Secure { tls, proxy });
         let agent = Agent::with_parts(config, connector, resolver);
-        let mut ways = lock(&self.ways);
-        if self.is_over.load(Ordering::SeqCst) {
+        let mut ways = lock(&self.ways.agents);
+        if self.ways.is_over() {
             return Err(Trouble::Cancelled);
         }
         Ok(ways.entry(route.origin.clone()).or_insert(agent).clone())
@@ -215,7 +260,7 @@ impl Net {
     }
 
     fn told(&self, url: &str, error: &ureq::Error) -> Trouble {
-        if self.is_over.load(Ordering::SeqCst) {
+        if self.ways.is_over() {
             return Trouble::Cancelled;
         }
         if let Some(refused) = Refused::inside(error) {
@@ -325,19 +370,34 @@ impl Http for Net {
         let body = request.body.to_vec();
         let built = built.body(body).map_err(|_| not_sent())?;
         // Looking up a name and connecting can't be interrupted. They go on in a thread of their own, which has nothing but
-        // the request: the agent is shut down by then, so that it sends nothing any more.
+        // the request: the agent is shut down by then, so that it sends nothing any more. The same thread reads the body, as a
+        // read can't be interrupted on every system either. It ends when nobody takes the next piece; under a silent server
+        // that is when the server has been silent for too long.
         let (tell, hear) = mpsc::channel();
         std::thread::spawn(move || {
             let answer = match method {
                 Method::Post => agent.run(built),
                 Method::Get => agent.run(built.map(|_| ())),
             };
-            let _ = tell.send(answer);
+            let (answer, body) = match answer {
+                Ok(answer) => {
+                    let (head, body) = answer.into_parts();
+                    let (give, pieces) = mpsc::sync_channel(WAITING);
+                    let (back, used) = mpsc::channel();
+                    (Ok((head, pieces, back)), Some((body, give, used)))
+                }
+                Err(error) => (Err(error), None),
+            };
+            if tell.send(answer).is_ok()
+                && let Some((body, give, used)) = body
+            {
+                hand_over(body.into_with_config().limit(u64::MAX).reader(), &give, &used);
+            }
         });
         let answer = loop {
             match hear.recv_timeout(LOOK) {
                 Ok(answer) => break answer,
-                Err(RecvTimeoutError::Timeout) if self.is_over.load(Ordering::SeqCst) => {
+                Err(RecvTimeoutError::Timeout) if self.ways.is_over() => {
                     return Err(Trouble::Cancelled);
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -345,35 +405,103 @@ impl Http for Net {
             }
         };
         let answer = answer.map_err(|error| self.told(request.url, &error))?;
-        let (head, body) = answer.into_parts();
+        let (head, pieces, back) = answer;
         let headers: Headers = (head.headers.iter())
             .filter_map(|(name, value)| Some((name.to_string(), value.to_str().ok()?.to_string())))
             .collect();
-        let body = body.into_with_config().limit(u64::MAX).reader();
         Ok(Response {
             is_from_elsewhere: false,
             kept_back: None,
             status: head.status.as_u16(),
             headers,
-            body: Box::new(Content(body)),
+            body: Box::new(Content {
+                pieces,
+                back,
+                now: Piece::default(),
+                at: 0,
+                has_ended: false,
+                ways: Arc::clone(&self.ways),
+            }),
         })
     }
 
     fn stop(&self) {
-        end(&self.ways, &self.is_over);
+        self.ways.end();
     }
 }
 
-/// The body, with a silent server told as [`ErrorKind::TimedOut`].
-struct Content(ureq::BodyReader<'static>);
+/// Some bytes of a body, at the start of a buffer. None are the end of the body.
+#[derive(Default)]
+struct Piece {
+    buffer: Vec<u8>,
+    size: usize,
+}
+
+/// Reads the whole body and gives its pieces on, each as soon as it is there. `used`: buffers to be filled again.
+fn hand_over(
+    mut body: ureq::BodyReader<'static>,
+    give: &mpsc::SyncSender<std::io::Result<Piece>>,
+    used: &mpsc::Receiver<Vec<u8>>,
+) {
+    loop {
+        let mut buffer = used.try_recv().unwrap_or_else(|_| vec![0; PIECE]);
+        let piece = match body.read(&mut buffer) {
+            // (the connection is free for the next request before the end is told)
+            Ok(0) => {
+                drop(body);
+                let _ = give.send(Ok(Piece::default()));
+                return;
+            }
+            Ok(size) => Ok(Piece { buffer, size }),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if is_silence(&error) => Err(ErrorKind::TimedOut.into()),
+            Err(_) => Err(ErrorKind::ConnectionReset.into()),
+        };
+        let is_last = piece.is_err();
+        if give.send(piece).is_err() || is_last {
+            return;
+        }
+    }
+}
+
+/// The body, with a silent server told as [`ErrorKind::TimedOut`]. When the operation is over, or the thread that reads went
+/// away without the end or an error, that is a lost connection and never the end of the body.
+struct Content {
+    pieces: mpsc::Receiver<std::io::Result<Piece>>,
+    back: mpsc::Sender<Vec<u8>>,
+    now: Piece,
+    /// How much of `now` is read.
+    at: usize,
+    /// The end was told, and stays the answer.
+    has_ended: bool,
+    ways: Arc<Ways>,
+}
 
 impl Read for Content {
     fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
-        let kind = |error: Error| if is_silence(&error) { ErrorKind::TimedOut } else { ErrorKind::ConnectionReset };
-        self.0.read(to).map_err(|error| match error.kind() {
-            ErrorKind::Interrupted => error,
-            _ => kind(error).into(),
-        })
+        if to.is_empty() || self.has_ended {
+            return Ok(0);
+        }
+        while self.at == self.now.size {
+            let used = std::mem::take(&mut self.now).buffer;
+            self.at = 0;
+            if !used.is_empty() {
+                let _ = self.back.send(used);
+            }
+            match self.pieces.recv_timeout(LOOK) {
+                Ok(piece) => self.now = piece?,
+                Err(RecvTimeoutError::Timeout) if !self.ways.is_over() => continue,
+                Err(_) => return Err(ErrorKind::ConnectionReset.into()),
+            }
+            if self.now.size == 0 {
+                self.has_ended = true;
+                return Ok(0);
+            }
+        }
+        let some = to.len().min(self.now.size - self.at);
+        to[..some].copy_from_slice(&self.now.buffer[self.at..self.at + some]);
+        self.at += some;
+        Ok(some)
     }
 }
 

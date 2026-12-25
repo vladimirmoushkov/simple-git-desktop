@@ -218,11 +218,9 @@ impl HeaderActions {
                 match switched {
                     // Nothing was changed: the changes come back, after a Cancel too.
                     Err(error)
-                        if pushed
-                            .id
-                            .as_deref()
-                            .zip(clean.as_ref())
-                            .is_some_and(|(id, clean)| Self::bring_changes_back(&git, &location, id, clean)) =>
+                        if pushed.id.as_deref().zip(clean.as_ref()).is_some_and(|(id, clean)| {
+                            Self::bring_changes_back(&*clock, &reporter, &git, &location, id, clean)
+                        }) =>
                     {
                         reporter.say_when_cancelled(CANCELLED_AND_BACK);
                         Err(error)

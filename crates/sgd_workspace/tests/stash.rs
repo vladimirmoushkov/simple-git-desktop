@@ -2,6 +2,8 @@
 //! through the real shell over real Git on disposable repositories, driven through the actions the commands call.
 
 mod common;
+#[path = "common/large.rs"]
+mod large;
 
 use std::path::{Path, PathBuf};
 
@@ -10,9 +12,12 @@ use gpui::TestAppContext;
 use sgd_core::StashEntry;
 use sgd_workspace::commands::{CommandRegistry, stash_commands};
 use sgd_workspace::dialogs::{ConfirmationDialog, DialogDefault, DialogModel, form};
+use sgd_workspace::secret::Secret;
+use sgd_workspace::signin::CredentialsDialog;
 use sgd_workspace::workflow::{StashDialog, StashItem, StashNavigation, StashPage, StashWorkflow};
 
 use common::{Harness, Sandbox, Slot, drain, pump, run};
+use large::{LARGE, LARGE_ID, LargeServer, attach_header, cancel_once_asked, large_file_server};
 
 fn write(sandbox: &Sandbox, checkout: &Path, path: &str, text: &str) {
     sandbox.write(checkout, path, text);
@@ -626,4 +631,129 @@ fn a_stash_list_read_that_panics_is_reported_not_shown_as_no_stashes(cx: &mut Te
     // the next read (F5) asks again and shows the stashes
     app.refresh(cx);
     wait_stashes(&app, cx, 2);
+}
+
+// ------------------------------------------------------------------------- a stash that needs large files
+
+/// SHA-256 of "small\n".
+const SMALL_ID: &str = "4c47b3e816fbe7d40cef9f665ba8f0be1ae68b5e8e7ed70f5b6bab7f70528e8f";
+
+/// A stash of a large file that only the server at `port` can give. The person has a staged, an unstaged and a new file.
+fn large_stash(sandbox: &Sandbox, port: u16) -> PathBuf {
+    let main = sandbox.repository("large-stash", &[("README.md", "# test\n"), ("other.txt", "one\n")]);
+    write(sandbox, &main, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
+    // `big.bin` of HEAD is here already: in the store, and in its place once the stash is made
+    let small = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{SMALL_ID}\nsize 6\n");
+    write(sandbox, &main, "big.bin", &small);
+    run(&main, &["add", ".gitattributes", "big.bin"]);
+    run(&main, &["commit", "--quiet", "-m", "Large files"]);
+    // (no filter is set up yet, so the pointer is stored as it is written)
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{LARGE_ID}\nsize {}\n", LARGE.len());
+    write(sandbox, &main, "big.bin", &pointer);
+    run(&main, &["stash", "push", "--quiet", "-m", "A large file"]);
+    let store = main.join(".git/lfs/objects").join(&SMALL_ID[..2]).join(&SMALL_ID[2..4]);
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join(SMALL_ID), "small\n").unwrap();
+    write(sandbox, &main, "big.bin", "small\n");
+    run(&main, &["remote", "add", "origin", &format!("http://127.0.0.1:{port}/r.git")]);
+    write(sandbox, &main, "other.txt", "staged\n");
+    run(&main, &["add", "other.txt"]);
+    write(sandbox, &main, "README.md", "# unstaged\n");
+    write(sandbox, &main, "new.txt", "new\n");
+    for (key, value) in [("filter.lfs.process", "git-lfs filter-process"), ("filter.lfs.required", "true")] {
+        run(&main, &["config", key, value]);
+    }
+    main
+}
+
+/// HEAD, what is changed and how, what the person's files hold, and the stashes.
+fn as_left(main: &Path) -> (String, String, Vec<Option<String>>, String) {
+    let held =
+        ["README.md", "other.txt", "new.txt", "big.bin"].map(|name| std::fs::read_to_string(main.join(name)).ok());
+    (
+        run(main, &["rev-parse", "HEAD"]),
+        run(main, &["status", "--porcelain"]),
+        held.to_vec(),
+        run(main, &["stash", "list"]),
+    )
+}
+
+/// Applies (or, with `drop`, pops) the stash, as far as the operation or its question goes.
+fn start_apply(app: &Harness, cx: &mut TestAppContext, drop: bool) -> Slot<bool> {
+    wait_stashes(app, cx, 1);
+    open_stash(app, cx, 0);
+    app.when_idle(cx);
+    let task = app.stash_actions.update(cx, |actions, cx| actions.apply(drop, cx));
+    Slot::of(task, cx)
+}
+
+fn error_details(app: &Harness, cx: &mut TestAppContext) -> String {
+    app.operations.read_with(cx, |o, _| o.error().map(|e| e.details.clone()).unwrap_or_default())
+}
+
+#[gpui::test]
+fn an_apply_that_cannot_get_a_large_file_changes_nothing(cx: &mut TestAppContext) {
+    for drop in [false, true] {
+        let sandbox = Sandbox::new(&format!("stash_large_gone{drop}"));
+        let main = large_stash(&sandbox, large_file_server(LargeServer::Gone).0);
+        let before = as_left(&main);
+        let app = Harness::open(cx, &main);
+        assert!(!start_apply(&app, cx, drop).wait(cx));
+        app.when_idle(cx);
+        let said = error_details(&app, cx);
+        assert!(said.contains("big.bin"), "{said}");
+        assert_eq!(as_left(&main), before);
+    }
+}
+
+#[gpui::test]
+fn a_cancelled_download_of_an_apply_changes_nothing(cx: &mut TestAppContext) {
+    for drop in [false, true] {
+        let sandbox = Sandbox::new(&format!("stash_large_stop{drop}"));
+        let (port, asked) = large_file_server(LargeServer::Stalls);
+        let main = large_stash(&sandbox, port);
+        let before = as_left(&main);
+        let app = Harness::open(cx, &main);
+        let _cancel = cancel_once_asked(&app.operations, cx, asked, "pply");
+        assert!(!start_apply(&app, cx, drop).wait(cx));
+        app.when_idle(cx);
+        assert_eq!(error_details(&app, cx), "");
+        assert_eq!(app.notice(cx).as_deref(), Some("Apply cancelled. Nothing was changed."));
+        assert_eq!(as_left(&main), before);
+    }
+}
+
+#[gpui::test]
+fn an_apply_asks_for_the_sign_in_of_a_large_file_and_goes_on(cx: &mut TestAppContext) {
+    for sign_in in [false, true] {
+        let sandbox = Sandbox::new(&format!("stash_large_sign{sign_in}"));
+        let main = large_stash(&sandbox, large_file_server(LargeServer::SignIn).0);
+        let before = as_left(&main);
+        let app = Harness::open(cx, &main);
+        attach_header(&app.shell, cx);
+        let result = start_apply(&app, cx, true);
+        let dialog = app.wait_dialog::<CredentialsDialog>(cx);
+        assert_eq!(as_left(&main), before, "while the question is open");
+        if !sign_in {
+            let current = app.dialogs.read_with(cx, |dialogs, _| dialogs.current().cloned()).expect("the question");
+            cx.update(|cx| current.cancel(cx));
+            assert!(!result.wait(cx));
+            app.when_idle(cx);
+            assert_eq!(error_details(&app, cx), "");
+            assert_eq!(app.notice(cx).as_deref(), Some("Apply cancelled. Nothing was changed."));
+            assert_eq!(as_left(&main), before);
+            continue;
+        }
+        dialog.update(cx, |dialog, _| {
+            dialog.set_username("ann");
+            dialog.set_secret(Secret::from_text("not-a-real-password"));
+            dialog.set_save(false);
+        });
+        app.accept(cx);
+        assert!(result.wait(cx), "{}", error_details(&app, cx));
+        app.when_idle(cx);
+        assert_eq!(std::fs::read_to_string(main.join("big.bin")).unwrap(), LARGE);
+        assert_eq!(run(&main, &["stash", "list"]), "");
+        assert_eq!(std::fs::read_to_string(main.join("README.md")).unwrap(), "# unstaged\n");
+    }
 }

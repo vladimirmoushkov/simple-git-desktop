@@ -109,6 +109,7 @@ impl Right {
 
 fn busy_row(busy: Busy, palette: &Palette) -> gpui::Div {
     let palette = *palette;
+    let (head, tail) = head_and_tail(&busy.text);
     div()
         .min_w(px(0.))
         .flex()
@@ -122,10 +123,12 @@ fn busy_row(busy: Busy, palette: &Palette) -> gpui::Div {
                 .a11y(A11y::text(busy.text.clone()))
                 .min_w(px(0.))
                 .max_w(px(520.))
-                .truncate()
+                .flex()
+                .flex_row()
                 .text_color(palette.chrome_text)
                 .child(probe("status:busy"))
-                .child(busy.text),
+                .child(div().min_w(px(0.)).truncate().child(head))
+                .children(tail.map(|tail| div().flex_none().child(tail))),
         )
         .children(busy.progress.map(|(value, percent)| {
             div()
@@ -157,6 +160,15 @@ fn busy_row(busy: Busy, palette: &Palette) -> gpui::Div {
                 .child(div().text_color(palette.chrome_muted).child(percent))
         }))
         .children(busy.cancel)
+}
+
+/// "Applying “a long name” · Downloading large files, 12 of 80 MB": what comes after the last " · " says how far it
+/// is and stays whole; what is before it is cut short when the row is narrow.
+fn head_and_tail(text: &SharedString) -> (SharedString, Option<SharedString>) {
+    match text.rfind(" · ") {
+        Some(at) => (text[..at].to_string().into(), Some(text[at..].to_string().into())),
+        None => (text.clone(), None),
+    }
 }
 
 fn error_row(error: Failure, palette: &Palette) -> gpui::Div {
@@ -191,4 +203,17 @@ fn spinner(palette: &Palette) -> impl IntoElement {
         Animation::new(Duration::from_millis(900)).repeat(),
         |svg, delta| svg.with_transformation(Transformation::rotate(percentage(delta))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::head_and_tail;
+
+    #[test]
+    fn what_follows_the_last_separator_stays_whole() {
+        let (head, tail) = head_and_tail(&"Applying “a · b” · Downloading large files, 12 of 80 MB".into());
+        assert_eq!(head.as_ref(), "Applying “a · b”");
+        assert_eq!(tail.as_deref(), Some(" · Downloading large files, 12 of 80 MB"));
+        assert_eq!(head_and_tail(&"Cancelling…".into()), ("Cancelling…".into(), None));
+    }
 }

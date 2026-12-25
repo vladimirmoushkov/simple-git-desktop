@@ -15,6 +15,7 @@
 //! accessibility text.
 
 pub mod adapter;
+mod asking;
 pub mod dialogs;
 pub mod engine;
 pub mod flow;
@@ -23,6 +24,7 @@ pub mod signing_question;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use asking::run_asking;
 pub use dialogs::{
     CertificateDialog, CredentialsDialog, GITHUB_TOKEN_PAGE, HostKeyChangedDialog, PassphraseDialog,
     RedirectRefusedDialog, SshQuestionDialog, UnknownHostDialog, WindowsAccountDialog,

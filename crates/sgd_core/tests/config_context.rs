@@ -224,6 +224,26 @@ fn forward(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// The home folder that `~/` of a condition stands for. libgit2 looks for it once, when something first uses it.
+fn libgit2_home() -> String {
+    #[repr(C)]
+    struct Text {
+        start: *const std::ffi::c_char,
+        room: usize,
+        size: usize,
+    }
+    unsafe extern "C" {
+        fn git_sysdir_get(out: *mut *const Text, which: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const HOME: std::ffi::c_int = 4;
+    let mut found = std::ptr::null();
+    // SAFETY: the text belongs to libgit2, which has started, ends with a zero byte, and nothing here sets it again
+    unsafe {
+        assert_eq!(git_sysdir_get(&mut found, HOME), 0);
+        std::ffi::CStr::from_ptr((*found).start).to_string_lossy().into_owned()
+    }
+}
+
 /// The checkout's folder as Git spells it (long names, forward slashes), which is what `gitdir:` patterns are matched
 /// against: the temporary folder may be reached through a short (8.3) name.
 fn git_folder(path: &Path) -> String {
@@ -418,12 +438,16 @@ fn include_if_worktree_below_the_home_folder_is_followed() {
     let extra = sandbox.write(&sandbox.root, "by-worktree.cfg", "[user]\n\tname = By Worktree\n");
     files.set_xdg("");
     let folder = inside.file_name().unwrap().to_string_lossy().into_owned();
+    // (libgit2 started before the harness had set HOME: then this program is wrong, not the condition)
+    let (first, own) = (libgit2_home(), forward(&home()));
+    let first = first.split(if cfg!(windows) { ';' } else { ':' }).next().unwrap().trim_end_matches('/');
+    assert_eq!(first, own, "the home folder of libgit2 is not the one of the tests");
     for condition in [format!("worktree:~/{folder}/"), format!("worktree:~/{folder}/work"), "worktree:~/no/".into()] {
         files.set_home(&format!("[user]\n\tname = Plain\n[includeIf \"{condition}\"]\n\tpath = {}\n", forward(&extra)));
         let expected = git_value(&path, "user.name", false).unwrap().0;
         assert_eq!(expected == "By Worktree", !condition.ends_with("no/"), "{condition}");
         let found = native().configured_author(Some(&location)).expect("author").identity.name;
-        assert_eq!(found, expected, "{condition}");
+        assert_eq!(found, expected, "{condition}: home {first}, checkout {}, {}", path.display(), git_folder(&path));
     }
     let _ = std::fs::remove_dir_all(&inside);
 }
@@ -769,7 +793,9 @@ fn include_if_a_leading_slash_matches_no_folder_on_a_drive() {
             drives: std::ffi::c_int,
         ) -> std::ffi::c_int;
     }
-    // (libgit2 has no memory to give before something has started it, and this test may be the first of the program)
+    // (libgit2 has no memory to give before something has started it, and this test may be the first of the program. The
+    // harness comes before it: libgit2 looks for the home folder when it starts, and keeps it for all tests)
+    common::git_executable();
     drop(git2::Config::new().unwrap());
     let matches = |condition: &str, path: &str, any_case: bool, drives: bool| {
         let (condition, path) = (std::ffi::CString::new(condition).unwrap(), std::ffi::CString::new(path).unwrap());

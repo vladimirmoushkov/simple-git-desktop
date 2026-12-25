@@ -11,9 +11,12 @@
 //! frame as the action. Opening a stash and its files are `StashWorkflow`'s.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
-use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Task, WeakEntity};
-use sgd_core::{Cancel, Git, RepositoryLocation, StashApplyResult, StashPushResult, WriteKind};
+use gpui::{
+    App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription, Task, WeakEntity,
+};
+use sgd_core::{Cancel, Git, Progress, RepositoryLocation, StashApplyResult, StashEntry, StashPushResult, WriteKind};
 
 use super::{
     AfterWrite, ChangeSelection, ChangesEvent, ChangesWorkflow, StashEvent, StashItem, StashWorkflow,
@@ -25,8 +28,13 @@ use crate::dialogs::{
     TextField,
 };
 use crate::header::{BLOCKED_BY_WRITE, CHECKOUT_CHANGED, noted};
-use crate::operations::{OperationOptions, OperationTracker};
+use crate::operations::{GitOperationProgress, OperationError, OperationHandle, OperationOptions, OperationTracker};
 use crate::settings::PathKeys;
+use crate::shell::TitleBarViewModel;
+use crate::signin::run_asking;
+
+/// What the status row says when the person ended an apply before it changed anything.
+const APPLY_CANCELLED: &str = "Apply cancelled. Nothing was changed.";
 
 /// C#: `StashDialog`.
 pub struct StashDialog {
@@ -104,6 +112,8 @@ impl FormModel for StashDialog {
 
 /// C#: `StashActions`.
 pub struct StashActions {
+    /// For the sign-in dialogs: the header's actions make their flow.
+    title: WeakEntity<TitleBarViewModel>,
     workspace: Entity<WorkspaceController>,
     operations: Entity<OperationTracker>,
     changes: Entity<ChangesWorkflow>,
@@ -122,6 +132,7 @@ impl StashActions {
         operations: Entity<OperationTracker>,
         commands: Entity<CommandRegistry>,
         dialogs: Entity<DialogService>,
+        title: WeakEntity<TitleBarViewModel>,
         cx: &mut Context<Self>,
     ) -> Self {
         let (changes, stashes) = {
@@ -137,7 +148,8 @@ impl StashActions {
             }),
             cx.observe(&workspace, |this, _, cx| this.refresh_commands(cx)),
         ];
-        let this = Self { workspace, operations, changes, stashes, commands, dialogs, _subscriptions: subscriptions };
+        let this =
+            Self { title, workspace, operations, changes, stashes, commands, dialogs, _subscriptions: subscriptions };
         this.attach(cx);
         this
     }
@@ -294,7 +306,7 @@ impl StashActions {
                 let write = this.write(
                     &session,
                     "Stashing changes…".to_string(),
-                    move |git, location| {
+                    move |git, location, _| {
                         let message = (!work_message.is_empty()).then_some(work_message.as_str());
                         git.stash(&location, message, untracked, &Cancel::new())
                     },
@@ -344,13 +356,7 @@ impl StashActions {
             )
         });
         let entry = item.entry.clone();
-        let write = self.write(
-            &session,
-            text,
-            move |git, location| git.apply_stash(&location, &entry, drop, &Cancel::new()),
-            Some(select),
-            cx,
-        );
+        let write = self.apply_asking(&session, text, entry, drop, select, cx);
         cx.spawn(async move |this, cx| {
             let result: Option<StashApplyResult> = write.await;
             let Some(result) = result else { return false };
@@ -362,6 +368,65 @@ impl StashActions {
                 true
             })
             .unwrap_or(false)
+        })
+    }
+
+    /// The apply write. Large files that the stash needs come first, with Cancel on the row and the sign-in dialogs; the
+    /// rest must finish. The refresh after it is that of [`Self::write`].
+    fn apply_asking(
+        &mut self,
+        session: &Rc<WorkspaceSession>,
+        text: String,
+        entry: StashEntry,
+        drop: bool,
+        select_after: AfterWrite,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<StashApplyResult>> {
+        let tracker = self.operations.clone();
+        let started = tracker.update(cx, |tracker, cx| {
+            let started = tracker.start(text.clone(), OperationOptions::UNCANCELLABLE_WRITE, cx);
+            if let Err(error) = &started {
+                tracker.report_error(OperationError::from_error(error, Some(&text)), cx);
+            }
+            started
+        });
+        let Ok(handle) = started else { return Task::ready(None) };
+        handle.enter_finishing(None);
+        let flow = self
+            .title
+            .upgrade()
+            .and_then(|title| title.read(cx).actions().cloned())
+            .map(|actions| actions.read(cx).sign_in_flow(&session.git));
+        let clock = self.workspace.read(cx).clock().clone();
+        let (git, location) = (session.git.clone(), session.location.clone());
+        let attempt = Arc::new(move |handle: OperationHandle| {
+            let progress =
+                GitOperationProgress::new(&*clock, handle.clone(), text.trim_end_matches('…'), false, false, None);
+            let report = |value: Progress| progress.report(value);
+            let applied = git.apply_stash_with_progress(&location, &entry, drop, Some(&report), handle.cancel());
+            if applied.is_err() {
+                // said only after a Cancel, of the download or of a question
+                handle.say_when_cancelled(APPLY_CANCELLED);
+            }
+            applied
+        });
+        let session = session.clone();
+        cx.spawn(async move |this, cx| {
+            let still_valid = {
+                let (session, this) = (session.clone(), this.clone());
+                move |cx: &mut AsyncApp| this.update(cx, |this, cx| this.same_checkout(&session, cx)).unwrap_or(false)
+            };
+            let asked = run_asking(flow, tracker, handle, None, &still_valid, attempt, cx).await;
+            this.update(cx, |this, cx| {
+                this.after_write(&session, asked.value.is_some().then_some(select_after), cx);
+                if asked.checkout_changed {
+                    this.show_notice(CHECKOUT_CHANGED.to_string(), cx);
+                } else if let Some(warning) = asked.warning {
+                    this.show_notice(warning, cx);
+                }
+            })
+            .ok();
+            asked.value
         })
     }
 
@@ -411,7 +476,7 @@ impl StashActions {
                 Some(this.write(
                     &session,
                     "Deleting the stash…".to_string(),
-                    move |git, location| git.drop_stash(&location, &target, &Cancel::new()),
+                    move |git, location, _| git.drop_stash(&location, &target, &Cancel::new()),
                     None,
                     cx,
                 ))
@@ -471,13 +536,23 @@ impl StashActions {
         true
     }
 
+    /// The refresh after a write, if its checkout is still open; `select_after` picks what the next list selects.
+    fn after_write(&mut self, session: &WorkspaceSession, select_after: Option<AfterWrite>, cx: &mut Context<Self>) {
+        if self.same_checkout(session, cx) {
+            if let Some(select) = select_after {
+                self.changes.update(cx, |changes, _| changes.expect_after_write(select));
+            }
+            self.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx));
+        }
+    }
+
     /// One exclusive, uncancellable write through the tracker, then a background refresh (after failure too: a failed
     /// apply may have changed files), which re-reads the changes and the stash list and keeps an error or a notice.
     fn write<T: Send + 'static>(
         &mut self,
         session: &Rc<WorkspaceSession>,
         text: String,
-        work: impl FnOnce(Git, RepositoryLocation) -> anyhow::Result<T> + Send + 'static,
+        work: impl FnOnce(Git, RepositoryLocation, OperationHandle) -> anyhow::Result<T> + Send + 'static,
         select_after: Option<AfterWrite>,
         cx: &mut Context<Self>,
     ) -> Task<Option<T>> {
@@ -491,20 +566,13 @@ impl StashActions {
             cx,
             move |handle| {
                 handle.enter_finishing(None);
-                async move { work(git, location) }
+                async move { work(git, location, handle) }
             },
         );
         cx.spawn(async move |this, cx| {
             let result = run.await;
             this.update(cx, |this, cx| {
-                if this.same_checkout(&session, cx) {
-                    if result.is_some()
-                        && let Some(select) = select_after
-                    {
-                        this.changes.update(cx, |changes, _| changes.expect_after_write(select));
-                    }
-                    this.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx));
-                }
+                this.after_write(&session, select_after.filter(|_| result.is_some()), cx);
             })
             .ok();
             result

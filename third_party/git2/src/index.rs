@@ -25,6 +25,90 @@ pub struct IndexEntries<'index> {
     index: &'index Index,
 }
 
+/// Holds the entries of an index in their places ([`Index::views`]; added by Simple Git Desktop).
+///
+/// While it lives libgit2 frees no entry of the index, whoever takes one out: also through another `Index` of the same one,
+/// such as `Repository::index` gives, which the compiler does not know of. An entry that is set meanwhile through such a one
+/// may be seen with its old or its new values.
+pub struct IndexViews<'index> {
+    raw: *mut raw::git_index_iterator,
+    _marker: marker::PhantomData<&'index Index>,
+}
+
+impl IndexViews<'_> {
+    /// The entries that the index had when this was made. They are gone through once.
+    pub fn iter(&mut self) -> impl Iterator<Item = IndexEntryView<'_>> + '_ {
+        let raw = self.raw;
+        std::iter::from_fn(move || unsafe {
+            let mut entry = ptr::null();
+            // (the only answer beside an entry is that there is no more)
+            if raw::git_index_iterator_next(&mut entry, raw) != 0 {
+                return None;
+            }
+            let raw = &*entry;
+            Some(IndexEntryView {
+                raw,
+                path: CStr::from_ptr(raw.path).to_bytes(),
+            })
+        })
+    }
+}
+
+impl Drop for IndexViews<'_> {
+    fn drop(&mut self) {
+        unsafe { raw::git_index_iterator_free(self.raw) }
+    }
+}
+
+/// An entry of an index where it is: nothing is copied (added by Simple Git Desktop).
+#[derive(Clone, Copy)]
+pub struct IndexEntryView<'index> {
+    raw: &'index raw::git_index_entry,
+    path: &'index [u8],
+}
+
+impl<'index> IndexEntryView<'index> {
+    /// As [`IndexEntry::path`].
+    pub fn path(&self) -> &'index [u8] {
+        self.path
+    }
+
+    /// As [`IndexEntry::id`].
+    pub fn id(&self) -> Oid {
+        unsafe { Binding::from_raw(&self.raw.id as *const _) }
+    }
+
+    /// As [`IndexEntry::mode`].
+    pub fn mode(&self) -> u32 {
+        self.raw.mode
+    }
+
+    /// As [`IndexEntry::file_size`].
+    pub fn file_size(&self) -> u32 {
+        self.raw.file_size
+    }
+
+    /// As [`IndexEntry::mtime`].
+    pub fn mtime(&self) -> IndexTime {
+        unsafe { Binding::from_raw(self.raw.mtime) }
+    }
+
+    /// As [`IndexEntry::flags`].
+    pub fn flags(&self) -> u16 {
+        self.raw.flags
+    }
+
+    /// As [`IndexEntry::flags_extended`].
+    pub fn flags_extended(&self) -> u16 {
+        self.raw.flags_extended
+    }
+
+    /// A copy of the whole entry.
+    pub fn to_entry(&self) -> IndexEntry {
+        unsafe { Binding::from_raw(*self.raw) }
+    }
+}
+
 /// An iterator over the conflicting entries in an index
 pub struct IndexConflicts<'index> {
     conflict_iter: *mut raw::git_index_conflict_iterator,
@@ -429,6 +513,19 @@ impl Index {
             range: 0..self.len(),
             index: self,
         }
+    }
+
+    /// The entries where they are, for a walk over all of them that needs few: [`Index::iter`] copies the path of each
+    /// (added by Simple Git Desktop).
+    pub fn views(&self) -> Result<IndexViews<'_>, Error> {
+        let mut raw = ptr::null_mut();
+        unsafe {
+            try_call!(raw::git_index_iterator_new(&mut raw, self.raw));
+        }
+        Ok(IndexViews {
+            raw,
+            _marker: marker::PhantomData,
+        })
     }
 
     /// Get an iterator over the index entries that have conflicts

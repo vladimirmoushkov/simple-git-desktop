@@ -55,6 +55,14 @@ struct git_reference_iterator {
 	 */
 	void GIT_CALLBACK(free)(
 		git_reference_iterator *iter);
+
+	/**
+	 * Simple Git Desktop: README.md, patch 79. Set by who walks: `next`
+	 * then also gives what it could not read, with an id of zeros, and
+	 * fails when the walk ended early. A folder that could not be opened
+	 * has a `/` at the end of its name.
+	 */
+	unsigned int tell_unreadable : 1;
 };
 
 typedef enum {

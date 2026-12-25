@@ -432,33 +432,228 @@ fn a_proxy_in_the_environment_is_not_used_when_none_was_chosen() {
     assert_eq!((between.heads().len(), here.heads().len()), (0, 1));
 }
 
-/// The server takes the request and says nothing, before its answer or in the middle of it.
+/// What a silent server has said before.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Said {
+    Nothing,
+    HalfTheBody,
+    HalfARecord,
+}
+
+fn ask(net: &Net, url: &str, proxy: ProxyChoice) -> Result<Response, Trouble> {
+    let route = Route { origin: origin_of(url).unwrap(), proxy };
+    net.send(&route, &Request { method: Method::Get, url, headers: vec![], body: &[] })
+}
+
+/// How long the person waited for the end of a request that is cancelled after 400 ms, with a server that says `said` and
+/// nothing more.
+fn cancelled_after(
+    git: &Git,
+    tls: Option<&(Vec<u8>, Arc<ServerConfig>)>,
+    through: Option<&Peer>,
+    said: Said,
+    wakes: bool,
+) -> Duration {
+    let here = peer(tls.iter().map(|(_, config)| config.clone()).collect(), move |_, mut stream, mut raw| {
+        if said != Said::Nothing {
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc").unwrap();
+            stream.flush().unwrap();
+        }
+        if said == Said::HalfARecord {
+            // (the head of a record of 64 bytes, and three of them)
+            raw.write_all(&[23, 3, 3, 0, 64, 1, 2, 3]).unwrap();
+        }
+        std::thread::sleep(Duration::from_secs(15));
+    });
+    if let Some((der, _)) = tls {
+        git.trust_certificate("localhost", here.port, der);
+    }
+    let cancel = Cancel::new();
+    let net = Net::new(git, &cancel);
+    let net = if wakes { net } else { net.closing_wakes_nobody() };
+    let url = format!("{}://localhost:{}/a", if tls.is_some() { "https" } else { "http" }, here.port);
+    let asked = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        asked.cancel();
+    });
+    let begun = Instant::now();
+    match ask(
+        &net,
+        &url,
+        through.map_or(ProxyChoice::Direct, |proxy| ProxyChoice::Url(format!("http://127.0.0.1:{}", proxy.port))),
+    ) {
+        Ok(mut response) => {
+            let mut body = Vec::new();
+            let error = response.body.read_to_end(&mut body).expect_err("cancelled");
+            // (what came before the Cancel is there)
+            assert_eq!((error.kind(), &body[..]), (std::io::ErrorKind::ConnectionReset, &b"abc"[..]), "{said:?}");
+        }
+        Err(trouble) => assert!(said == Said::Nothing && matches!(trouble, Trouble::Cancelled), "{trouble:?}"),
+    }
+    assert_eq!(here.heads().len(), 1, "the premise: the server was asked");
+    begun.elapsed()
+}
+
+/// Before the answer, in the middle of the body, and in the middle of a record of TLS; also where closing the connection
+/// wakes nobody who reads from it.
 #[test]
 fn a_cancel_ends_a_silent_server_at_once() {
     let folder = Folder::new("silent");
     let git = git(&folder.0);
-    for start in ["", "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"] {
-        let here = peer(vec![], move |_, mut stream, _| {
-            stream.write_all(start.as_bytes()).unwrap();
-            std::thread::sleep(Duration::from_secs(15));
-        });
-        let cancel = Cancel::new();
-        let net = Net::new(&git, &cancel);
-        let url = format!("http://127.0.0.1:{}/a", here.port);
-        let route = Route { origin: origin_of(&url).unwrap(), proxy: ProxyChoice::Direct };
-        let asked = cancel.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(400));
-            asked.cancel();
-        });
-        let begun = Instant::now();
-        let answer = net.send(&route, &Request { method: Method::Get, url: &url, headers: vec![], body: &[] });
-        match answer {
-            Ok(mut response) => assert!(response.body.read_to_end(&mut Vec::new()).is_err()),
-            Err(trouble) => assert!(matches!(trouble, Trouble::Cancelled), "{trouble:?}"),
+    let between = proxy();
+    let mut rows = vec![None];
+    rows.extend(folder.certificate("silent").map(Some));
+    for tls in &rows {
+        for through in [None, Some(&between)] {
+            for said in [Said::Nothing, Said::HalfTheBody, Said::HalfARecord] {
+                if said == Said::HalfARecord && tls.is_none() {
+                    continue;
+                }
+                for wakes in [true, false] {
+                    let took = cancelled_after(&git, tls.as_ref(), through, said, wakes);
+                    let row = format!("tls {}, proxy {}, {said:?}, wakes {wakes}", tls.is_some(), through.is_some());
+                    assert!(took < Duration::from_secs(5), "{row}: {took:?}");
+                }
+            }
         }
-        assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
     }
+}
+
+/// Each byte comes sooner than the server may be silent, all of them together do not.
+#[test]
+fn a_slow_server_is_heard_to_the_end_and_a_silent_one_is_told_as_silent() {
+    let folder = Folder::new("slow");
+    let git = git(&folder.0);
+    git.set_network_timeouts(Duration::from_secs(20), Duration::from_millis(1_500));
+    let here = peer(vec![], |head, mut stream, _| {
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n").unwrap();
+        for byte in if head.contains("/slow") { &b"0123456789"[..] } else { b"012" } {
+            stream.write_all(&[*byte]).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        std::thread::sleep(Duration::from_secs(8));
+    });
+    let net = Net::new(&git, &Cancel::new());
+    let url = |name: &str| format!("http://127.0.0.1:{}/{name}", here.port);
+    assert_eq!(get(&net, &url("slow"), ProxyChoice::Direct).unwrap(), (200, "0123456789".to_string()));
+
+    let mut response = ask(&net, &url("silent"), ProxyChoice::Direct).unwrap();
+    let (begun, mut body) = (Instant::now(), Vec::new());
+    let error = response.body.read_to_end(&mut body).expect_err("silent");
+    assert_eq!((error.kind(), &body[..]), (std::io::ErrorKind::TimedOut, &b"012"[..]));
+    let took = begun.elapsed();
+    assert!(took > Duration::from_millis(1_400) && took < Duration::from_secs(6), "{took:?}");
+}
+
+/// Whoever reads and goes away without the end or an error has not told the end.
+#[test]
+fn a_body_ends_only_when_its_end_is_told() {
+    let folder = Folder::new("untold");
+    let net = Net::new(&git(&folder.0), &Cancel::new());
+    let mut body = Vec::new();
+    let error = net.body_without_an_end(b"abc").read_to_end(&mut body).expect_err("no end");
+    assert_eq!((error.kind(), &body[..]), (std::io::ErrorKind::ConnectionReset, &b"abc"[..]));
+    // and a server that goes away in the middle
+    let here = peer(vec![], |_, mut stream, _| {
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc").unwrap();
+    });
+    let mut response = ask(&net, &format!("http://127.0.0.1:{}/a", here.port), ProxyChoice::Direct).unwrap();
+    let mut body = Vec::new();
+    let error = response.body.read_to_end(&mut body).expect_err("too early");
+    assert_eq!((error.kind(), &body[..]), (std::io::ErrorKind::ConnectionReset, &b"abc"[..]));
+}
+
+const LONG: usize = 200_000_000;
+
+/// A server of one endless body for each connection: how much of it went out, and how many connections there were.
+fn endless() -> (Peer, Arc<Mutex<Vec<usize>>>) {
+    let sent: Arc<Mutex<Vec<usize>>> = Arc::default();
+    let kept = sent.clone();
+    let here = peer(vec![], move |_, mut stream, _| {
+        let at = {
+            let mut sent = kept.lock().unwrap();
+            sent.push(0);
+            sent.len() - 1
+        };
+        let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {LONG}\r\n\r\n").as_bytes());
+        while kept.lock().unwrap()[at] < LONG && stream.write_all(&[7; 64 * 1024]).is_ok() {
+            kept.lock().unwrap()[at] += 64 * 1024;
+        }
+    });
+    (here, sent)
+}
+
+/// (the systems at both ends keep some megabytes of a connection)
+#[test]
+fn a_body_that_nobody_reads_does_not_fill_the_memory() {
+    let folder = Folder::new("unread");
+    let (here, sent) = endless();
+    let net = Net::new(&git(&folder.0), &Cancel::new());
+    let mut response = ask(&net, &format!("http://127.0.0.1:{}/a", here.port), ProxyChoice::Direct).unwrap();
+    response.body.read_exact(&mut [0; 10]).unwrap();
+    std::thread::sleep(Duration::from_millis(1_500));
+    let first = sent.lock().unwrap()[0];
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(first, sent.lock().unwrap()[0], "the server waits");
+    assert!(first < LONG / 4, "{first}");
+}
+
+/// The connection is closed and not used again: what comes next in it is the rest of the old answer.
+#[test]
+fn a_body_that_is_dropped_ends_its_connection() {
+    let folder = Folder::new("dropped");
+    let (here, sent) = endless();
+    let net = Net::new(&git(&folder.0), &Cancel::new());
+    let url = format!("http://127.0.0.1:{}/a", here.port);
+    for round in 1..=2 {
+        let mut response = ask(&net, &url, ProxyChoice::Direct).unwrap();
+        response.body.read_exact(&mut [0; 10]).unwrap();
+        drop(response);
+        let begun = Instant::now();
+        // (the server's thread ends with an error, and lets go of the list)
+        while Arc::strong_count(&here.heads) > 2 && begun.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(begun.elapsed() < Duration::from_secs(5), "the server still sends");
+        let sent = sent.lock().unwrap();
+        assert!(sent.len() == round && sent[round - 1] < LONG / 4, "{sent:?}");
+    }
+}
+
+/// More than all pieces that wait for each other, read in portions of another size; and small bodies.
+#[test]
+fn a_body_arrives_whole_and_its_connection_serves_the_next_request() {
+    let folder = Folder::new("whole");
+    let content: Arc<Vec<u8>> = Arc::new((0..5_000_011u32).map(|at| (at % 251) as u8).collect());
+    let (connections, theirs) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), content.clone());
+    let count = connections.clone();
+    let here = peer(vec![], move |head, mut stream, _| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut head = Some(head);
+        while let Some(asked) = head {
+            let body = if asked.contains("/long") { &theirs[..] } else { &theirs[..1_000] };
+            stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+            head = head_of(&mut stream);
+        }
+    });
+    let net = Net::new(&git(&folder.0), &Cancel::new());
+    for at in 0..22 {
+        let is_long = at % 10 == 0;
+        let url = format!("http://127.0.0.1:{}/{}", here.port, if is_long { "long" } else { "short" });
+        let mut response = ask(&net, &url, ProxyChoice::Direct).unwrap();
+        let (mut body, mut portion) = (Vec::new(), vec![0u8; 100_003]);
+        loop {
+            match response.body.read(&mut portion).unwrap() {
+                0 => break,
+                some => body.extend_from_slice(&portion[..some]),
+            }
+        }
+        assert_eq!(response.body.read(&mut portion).unwrap(), 0, "the end stays the end");
+        assert!(body == content[..if is_long { content.len() } else { 1_000 }]);
+    }
+    assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 /// A listener whose queue is full does not take our connection. The person cancels, and only then there is room: the thread

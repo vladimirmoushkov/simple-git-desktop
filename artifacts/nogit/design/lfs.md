@@ -12,6 +12,9 @@ server, disposable repositories), **S** = read in our source, **M** = only remem
 - git-lfs writes its four hooks as a side effect of the clean filter (R), not of a clone (R). An own `pre-push` stays, silently (R).
 - `post-checkout`, `post-commit`, `post-merge` also call `git lfs`. In worktree add a failing `post-checkout` is reported as an error (S).
 
+Checked again with git-lfs 3.8.1 on 2026-12-25: 38 odd pointers give the same answers, and the tests that compare with git-lfs (`native_lfs_*`,
+`native_status_lfs`) pass with it. No difference between the two versions was found; what only this table says was not run again.
+
 | git-lfs 3.0.2 (R) | We |
 | --- | --- |
 | Clean passes a pointer through byte for byte: CRLF, no last newline, blank lines round it, the old `hawser` version, `ext-0-...`. With an unknown key it is content. An empty file is an empty blob | the same |

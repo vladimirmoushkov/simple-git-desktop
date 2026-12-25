@@ -17,7 +17,7 @@ use std::rc::Rc;
 use gpui::{App, AppContext as _, Context, Entity, SharedString, Subscription, Task, WeakEntity};
 use sgd_core::{
     Cancel, CherryPickOptions, CherryPickResult, CherryPickState, CherryPickStop, ConflictSide, Git, GitError,
-    Progress, RepositoryLocation, StashPushResult, WriteKind,
+    Progress, RepositoryLocation, WriteKind,
 };
 
 use super::{
@@ -300,17 +300,20 @@ impl CherryPickActions {
             cx,
             move |handle| async move {
                 let mut stashed = false;
+                let mut left = Vec::new();
                 if stash {
-                    let StashPushResult { created, .. } =
-                        git.stash(&location, Some(&message), true, handle.cancel())?;
-                    stashed = created;
+                    let pushed = git.stash(&location, Some(&message), true, handle.cancel())?;
+                    (stashed, left) = (pushed.created, pushed.notices());
                     handle.report(Some(&text), None);
                 }
                 let progress =
                     GitOperationProgress::new(&*clock, handle.clone(), text.trim_end_matches('…'), true, false, None);
                 let report = |value: Progress| progress.report(value);
                 match git.cherry_pick(&location, &ids, &work_options, Some(&report), handle.cancel()) {
-                    Ok(result) => Ok(Outcome::Done { result: Box::new(result), stashed }),
+                    Ok(mut result) => {
+                        result.notices.splice(0..0, left);
+                        Ok(Outcome::Done { result: Box::new(result), stashed })
+                    }
                     // Whatever stopped it after the changes were stashed: they are in the stash
                     Err(error) if stashed && !sgd_core::is_cancelled(&error) => Err(Self::after_stash(error, &message)),
                     Err(error) => match error.downcast_ref::<GitError>() {

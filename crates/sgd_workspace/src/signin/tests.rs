@@ -56,6 +56,8 @@ fn credentials(reason: CredentialsReason) -> SignInRequest {
         reason,
         saved_refused: false,
         username_locked: false,
+        large_files: None,
+        header_kept_back: None,
     })
 }
 
@@ -74,6 +76,8 @@ fn credentials_prompt(url: &str, username: Option<&str>, reason: CredentialsReas
         reason,
         saved_refused: false,
         username_locked: false,
+        large_files: None,
+        header_kept_back: None,
     }
 }
 
@@ -249,6 +253,8 @@ async fn the_save_box_is_offered_only_when_the_engine_can_save(cx: &mut TestAppC
                 reason: CredentialsReason::NothingStored,
                 saved_refused: false,
                 username_locked: false,
+                large_files: None,
+                header_kept_back: None,
             },
             true,
             os,
@@ -511,6 +517,8 @@ async fn an_accept_needs_the_fields_a_sign_in_needs(cx: &mut TestAppContext) {
                 reason: CredentialsReason::NothingStored,
                 saved_refused: false,
                 username_locked: false,
+                large_files: None,
+                header_kept_back: None,
             },
             false,
             OsFamily::Windows,
@@ -773,6 +781,8 @@ async fn the_user_name_of_an_address_that_names_one_cannot_be_changed(cx: &mut T
         CredentialsDialog::new(
             CredentialsPrompt {
                 username_locked: true,
+                large_files: None,
+                header_kept_back: None,
                 ..credentials_prompt("https://git.example.com/r.git", Some("ada"), CredentialsReason::Rejected)
             },
             true,
@@ -1089,4 +1099,69 @@ async fn a_signing_program_is_answered_while_the_operation_waits(cx: &mut TestAp
     task.await;
     assert!(!ask_from_a_worker(&ask, false, &Cancel::new()).join().unwrap());
     assert_eq!(h.engine.applied().len(), 2, "nothing was applied after a Cancel");
+}
+
+/// A sign-in for large files says so, and one that only the repository's `.lfsconfig` leads to starts on Cancel with
+/// nothing filled in or ticked.
+#[test]
+fn a_sign_in_for_large_files_says_who_asks() {
+    for (which, said) in [
+        (LargeFilesServer::Expected, "large files (Git LFS)"),
+        (LargeFilesServer::OverHttpsForSsh, "your SSH key does not count"),
+        (LargeFilesServer::NamedByRepository, ".lfsconfig asks for its large files at media.example.com"),
+    ] {
+        let mut prompt = credentials_prompt("https://media.example.com", Some("ann"), CredentialsReason::NothingStored);
+        prompt.host = "media.example.com".into();
+        prompt.large_files = Some(which);
+        let model = cx_new_credentials(prompt);
+        let stranger = which == LargeFilesServer::NamedByRepository;
+        assert!(model.message().contains(said), "{}", model.message());
+        assert_eq!(model.dialog().initial_focus_cancel, stranger);
+        assert_eq!(model.username(), if stranger { "" } else { "ann" });
+        assert_eq!(model.save(), !stranger);
+    }
+}
+
+/// Every operation's question goes through `classify`: the engine's reason for large files reaches the dialog.
+#[test]
+fn the_engines_reason_for_large_files_reaches_the_prompt() {
+    let engine = crate::signin::adapter::engine_for(&sgd_core::Git::native(Vec::<(String, String)>::new()));
+    for (from, to) in [
+        (None, None),
+        (Some(sgd_core::LargeFiles::Expected), Some(LargeFilesServer::Expected)),
+        (Some(sgd_core::LargeFiles::OfAnSshRemote), Some(LargeFilesServer::OverHttpsForSsh)),
+        (Some(sgd_core::LargeFiles::AskedByTheRepository), Some(LargeFilesServer::NamedByRepository)),
+    ] {
+        let need = sgd_core::NeedsSignIn {
+            url: "https://media.example.com".into(),
+            host: "media.example.com".into(),
+            username: None,
+            reason: sgd_core::SignInReason::NothingStored,
+            saved_refused: false,
+            username_locked: false,
+            password_allowed: false,
+            large_files: from,
+            header_kept_back: Some("Not sent.".into()),
+        };
+        let Some(SignInRequest::Credentials(prompt)) = engine.classify(&anyhow::Error::new(need)) else {
+            panic!("no question for {from:?}");
+        };
+        assert_eq!((prompt.large_files, prompt.header_kept_back.as_deref()), (to, Some("Not sent.")));
+    }
+}
+
+/// The engine names a server with its port; the dialog says the port once.
+#[test]
+fn a_port_is_named_once_whether_the_host_has_it_or_not() {
+    for (url, host, said) in [
+        ("https://git.example.com:8443/r.git", "git.example.com:8443", "git.example.com:8443"),
+        ("https://git.example.com:8443/r.git", "git.example.com", "git.example.com:8443"),
+        ("http://127.0.0.1:18412/r.git", "127.0.0.1:18412", "127.0.0.1:18412"),
+        ("https://[::1]:8443/r.git", "[::1]:8443", "[::1]:8443"),
+        ("https://git.example.com/r.git", "git.example.com", "git.example.com"),
+    ] {
+        let mut prompt = credentials_prompt(url, None, CredentialsReason::NothingStored);
+        prompt.host = host.into();
+        assert_eq!(cx_new_credentials(prompt).server(), said, "{url} {host}");
+    }
 }

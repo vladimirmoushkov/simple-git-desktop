@@ -269,7 +269,7 @@ pub(crate) fn look(
         different.extend(part.different);
         racy.extend(part.racy);
     }
-    if !staged_paths(repo, tip, &mut ask)? {
+    if !staged_paths(repo, index, tip, &mut ask)? {
         return Ok(None);
     }
     different.append(&mut racy);
@@ -278,7 +278,16 @@ pub(crate) fn look(
 
 /// Adds the paths that differ between HEAD's tree and the index. False: a name is not text, or there are more than libgit2 is to
 /// be asked about one by one.
-pub(crate) fn staged_paths(repo: &Repository, tip: Option<Oid>, ask: &mut BTreeSet<String>) -> Result<bool, Decline> {
+pub(crate) fn staged_paths(
+    repo: &Repository,
+    index: &IndexFile,
+    tip: Option<Oid>,
+    ask: &mut BTreeSet<String>,
+) -> Result<bool, Decline> {
+    if let Some(found) = crate::native_rows::compared(repo, index, tip)? {
+        ask.extend(found.into_iter().map(|(path, _)| path));
+        return Ok(ask.len() <= ASK_AT_MOST);
+    }
     let diff = crate::native_rows::index_against_head(repo, tip)?;
     for delta in diff.deltas() {
         for file in [delta.old_file(), delta.new_file()] {

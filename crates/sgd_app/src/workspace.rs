@@ -42,6 +42,7 @@ use crate::views::merge_banner::MergeBannerView;
 use crate::views::sidebar::SidebarTabs;
 use crate::views::splitter::{self, SidebarLayout, SidebarWidth, Splitter, SplitterDrag, WidthChanged};
 use crate::views::status_bar::StatusBar;
+use crate::views::stopped_switch_banner::StoppedSwitchBannerView;
 use crate::views::submodules::detail::SubmoduleDetailView;
 use crate::views::title_bar::{TitleBar, chrome::Chrome};
 use crate::views::welcome::WelcomeView;
@@ -136,6 +137,7 @@ pub struct Workspace {
     cherry_pick_banner: Entity<CherryPickBannerView>,
     merge_banner: Entity<MergeBannerView>,
     interrupted_merge_banner: Entity<InterruptedMergeBannerView>,
+    stopped_switch_banner: Entity<StoppedSwitchBannerView>,
     /// A submodule's commits in place of the comparison (C#: `MainWindow`'s `SubmoduleDetail`).
     submodule_detail: Entity<SubmoduleDetailView>,
     /// One pane per tab, like the C# window's `ChangesComparison` and `HistoryComparison`: each keeps its document
@@ -250,6 +252,10 @@ impl Workspace {
             let banner = shell.read(cx).interrupted_merge().clone();
             cx.new(|cx| InterruptedMergeBannerView::new(banner, cx))
         };
+        let stopped_switch_banner = {
+            let banner = shell.read(cx).stopped_switch().clone();
+            cx.new(|cx| StoppedSwitchBannerView::new(banner, cx))
+        };
         let submodule_detail = {
             let list = controller.read(cx).submodule_list().clone();
             cx.new(|cx| SubmoduleDetailView::new(list, cx))
@@ -313,6 +319,7 @@ impl Workspace {
             cherry_pick_banner,
             merge_banner,
             interrupted_merge_banner,
+            stopped_switch_banner,
             submodule_detail,
             changes_comparison,
             history_comparison,
@@ -1156,6 +1163,7 @@ impl Render for Workspace {
             .child(div().flex_none().w_full().child(self.cherry_pick_banner.clone()))
             .child(div().flex_none().w_full().child(self.merge_banner.clone()))
             .child(div().flex_none().w_full().child(self.interrupted_merge_banner.clone()))
+            .child(div().flex_none().w_full().child(self.stopped_switch_banner.clone()))
             // Level 3: sidebar, seam, comparison.
             .child(self.render_body(tab, &palette, radius, cx))
             .children(crate::views::title_bar::app_icon(&palette, cx))

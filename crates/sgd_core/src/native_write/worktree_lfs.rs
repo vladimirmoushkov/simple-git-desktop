@@ -2,15 +2,18 @@
 //! contents exist only in a working file that goes, and whether the disks have room. Nothing is changed before all of it
 //! is settled; the contents that have to be kept go into the store last, when the move is sure to begin.
 
+use super::checkout_guards::Change;
+use super::guards::FilterCheck;
 use super::worktree_writer::{Job, Kind, SYMLINK, parallel, parallel_with};
 use super::{flush, worktree_guard};
 use crate::Git;
+use crate::lfs::fetch::Missing;
 use crate::lfs::leaving::{self, State};
 use crate::lfs::pointer::Pointer;
 use crate::lfs::smudge::{Smudge, Unwritable, Written};
 use crate::lfs::store::{Reading, Store, named};
 use crate::lfs::{pointer, settings, space};
-use crate::native_patch::attributes::{Resolved, Setting};
+use crate::native_patch::attributes::{ReadOrder, Resolved, Setting};
 use crate::native_patch::convert::{Converter, Plan};
 use crate::process::unsupported_error;
 use anyhow::Result;
@@ -94,6 +97,8 @@ pub(super) fn settle(
         .filter(|(_, id, mode, _)| *mode != SYMLINK && is_pointer(repo, *id))
         .collect();
     let mut arriving = 0u64;
+    let (mut missing, mut coming_to): (Vec<Missing>, Vec<usize>) = (Vec::new(), Vec::new());
+    let mut damaged = std::collections::BTreeSet::new();
     if !written.is_empty() {
         let smudge = Smudge::of(git, repo, &config).map_err(|reason| refuse(format!("Git LFS: {reason}")))?;
         let decided = parallel_with(
@@ -111,7 +116,7 @@ pub(super) fn settle(
             },
         );
         reading.check()?;
-        let (mut missing, mut other) = (Vec::new(), Vec::new());
+        let mut other = Vec::new();
         for ((at, ..), decision) in written.iter().zip(decided) {
             let job = &mut jobs[*at];
             match decision.unwrap_or_else(|| Err(Unwritable::Other("it was not looked at".to_string()))) {
@@ -121,22 +126,38 @@ pub(super) fn settle(
                     arriving = arriving.saturating_add(source.pointer.size);
                     job.lfs = Some(source);
                 }
-                Err(Unwritable::Missing) if reading.gets_a_pointer(&job.path) => {}
-                Err(Unwritable::Missing) => missing.push(job.path.clone()),
+                Err(Unwritable::Missing(_)) if reading.gets_a_pointer(&job.path) => {}
+                Err(Unwritable::Missing(_)) if smudge.pointer_when_missing && !reading.can_ask() => {
+                    reading.stays_a_pointer(&job.path);
+                }
+                Err(Unwritable::Damaged(_)) if !reading.can_ask() => {
+                    other.push(format!("{} (its content in .git/lfs is damaged)", job.path));
+                }
+                Err(why @ (Unwritable::Missing(_) | Unwritable::Damaged(_))) => {
+                    let (pointer, is_damaged) = match why {
+                        Unwritable::Damaged(pointer) => (pointer, true),
+                        Unwritable::Missing(pointer) => (pointer, false),
+                        Unwritable::Other(_) => unreachable!("matched above"),
+                    };
+                    if is_damaged {
+                        damaged.insert(job.path.clone());
+                    }
+                    job.size = pointer.size;
+                    arriving = arriving.saturating_add(pointer.size);
+                    missing.push(Missing { pointer, path: job.path.clone() });
+                    coming_to.push(*at);
+                }
                 Err(Unwritable::Other(reason)) => other.push(format!("{} ({reason})", job.path)),
             }
         }
         if !other.is_empty() {
             return Err(refuse(format!("Git LFS: {}", named(&other))));
         }
-        if !missing.is_empty() {
-            return Err(refuse(format!(
-                "Git LFS: the content of {} is not in this repository yet ({}), and Simple Git Desktop can't download it \
-                 yet. To get it, run “git lfs fetch <remote> <branch>” in a terminal and try again",
-                if missing.len() == 1 { "1 file".to_string() } else { format!("{} files", missing.len()) },
-                named(&missing)
-            )));
-        }
+    }
+    let not_here = |missing: Vec<Missing>| not_here(operation, missing, &damaged, reading);
+    // (before the look at the files that go, which reads them; with a download it comes after the look at the room)
+    if !missing.is_empty() && !reading.can_ask() {
+        return Err(not_here(missing));
     }
 
     // what goes, and is nowhere else (what a merge wrote into a file in conflict is no loss)
@@ -155,30 +176,24 @@ pub(super) fn settle(
     only.dedup_by(|one, other| one.1.oid == other.1.oid);
 
     // the room for both; what a removed file had is free before the first write
-    let keeping = only.iter().fold(0u64, |sum, (_, pointer)| sum.saturating_add(pointer.size));
+    coming_to.sort_unstable();
+    let mut coming: Vec<(&str, u64)> =
+        missing.iter().map(|missing| (missing.pointer.oid.as_str(), missing.pointer.size)).collect();
+    coming.sort_unstable();
+    coming.dedup();
+    let coming = coming.iter().fold(0u64, |sum, (_, size)| sum.saturating_add(*size));
+    let keeping = only.iter().fold(coming, |sum, (_, pointer)| sum.saturating_add(pointer.size));
     if arriving != 0 || keeping != 0 {
         let gone = |job: &Job| if job.seen.kind == Kind::File && job.old.is_some() { job.seen.len } else { 0 };
         let removed = jobs.iter().filter(|job| job.new.is_none()).fold(0u64, |sum, job| sum.saturating_add(gone(job)));
-        let written: Vec<(u64, u64)> =
-            jobs.iter().filter(|job| job.lfs.is_some()).map(|job| (job.size, gone(job))).collect();
+        let is_large = |at: usize, job: &Job| job.lfs.is_some() || coming_to.binary_search(&at).is_ok();
+        let large = jobs.iter().enumerate().filter(|(at, job)| is_large(*at, job));
+        let written: Vec<(u64, u64)> = large.map(|(_, job)| (job.size, gone(job))).collect();
         let growing = space::needed(&written, removed, MOST_WRITERS);
-        let needs = if space::same_disk(workdir, store.root()) {
-            vec![(workdir, growing.saturating_add(keeping))]
-        } else {
-            vec![(workdir, growing), (store.root(), keeping)]
-        };
-        for (folder, needed) in needs {
-            let free = if super::failpoint("lfs:space").is_ok() { space::free(folder) } else { Some(0) };
-            if let Some(free) = free
-                && needed > free
-            {
-                return Err(refuse(format!(
-                    "Git LFS: the disk is too full: {} MB are needed and {} MB are free",
-                    needed.div_ceil(1_000_000),
-                    free / 1_000_000
-                )));
-            }
-        }
+        room_for(operation, workdir, &store, growing, keeping)?;
+    }
+    if !missing.is_empty() {
+        return Err(not_here(missing));
     }
     let flushes = flush::here();
     let kept = parallel_with(
@@ -203,4 +218,149 @@ pub(super) fn settle(
         reading.is_kept(&jobs[*at].path, store.shown(&pointer.oid, workdir));
     }
     Ok(())
+}
+
+/// The refusal of a move whose contents are not here; `reading` gets the list when it can be asked for.
+fn not_here(
+    operation: &str,
+    missing: Vec<Missing>,
+    damaged: &std::collections::BTreeSet<String>,
+    reading: &Reading,
+) -> anyhow::Error {
+    let paths: Vec<String> = missing
+        .iter()
+        .map(|missing| match damaged.contains(&missing.path) {
+            true => format!("{}, damaged in .git/lfs", missing.path),
+            false => missing.path.clone(),
+        })
+        .collect();
+    let what_now = match reading.can_ask() {
+        // (shown where nobody can be asked)
+        true => "there is no remote to get it from",
+        false => {
+            "Simple Git Desktop can't download it here yet. To get it, run “git lfs fetch <remote> <branch>” in a \
+             terminal and try again"
+        }
+    };
+    if reading.can_ask() {
+        reading.is_missing(missing);
+    }
+    let text = format!(
+        "Git LFS: the content of {} is not in this repository yet ({}), and {what_now}; nothing was changed",
+        if paths.len() == 1 { "1 file".to_string() } else { format!("{} files", paths.len()) },
+        named(&paths)
+    );
+    unsupported_error(operation.to_string(), text)
+}
+
+/// Refuses when the disks have no room for what the working folder grows by and for what comes into the store.
+fn room_for(operation: &str, workdir: &Path, store: &Store, growing: u64, keeping: u64) -> Result<()> {
+    let needs = if space::same_disk(workdir, store.root()) {
+        vec![(workdir, growing.saturating_add(keeping))]
+    } else {
+        vec![(workdir, growing), (store.root(), keeping)]
+    };
+    for (folder, needed) in needs {
+        let free = if super::failpoint("lfs:space").is_ok() { space::free(folder) } else { Some(0) };
+        if let Some(free) = free
+            && needed > free
+        {
+            let text = format!(
+                "Git LFS: the disk is too full: {} MB are needed and {} MB are free; nothing was changed",
+                needed.div_ceil(1_000_000),
+                free / 1_000_000
+            );
+            return Err(unsupported_error(operation.to_string(), text));
+        }
+    }
+    Ok(())
+}
+
+/// The large files that a move to `tree` needs and that are not here, before the person's changes are out of its way
+/// ([`super::large_files_for_switch`]): only the trees are compared. An object counts as here when it has the right size; it is
+/// not read, so that this costs little where nothing is missing. The move itself proves everything.
+pub(super) fn look_ahead(
+    git: &Git,
+    repo: &Repository,
+    tree: &git2::Tree<'_>,
+    operation: &str,
+    changes: &[Change],
+    reading: &Reading,
+) -> Result<()> {
+    let workdir = repo.workdir().expect("a switch has a working folder");
+    let refuse =
+        |what: String| unsupported_error(operation.to_string(), format!("Git LFS: {what}; nothing was changed"));
+    let stop = AtomicBool::new(false);
+    let files: Vec<(&str, Oid)> = changes
+        .iter()
+        .filter_map(|change| {
+            change.new.filter(|(_, mode)| mode & 0o170000 == 0o100000).map(|(id, _)| (&*change.path, id))
+        })
+        .collect();
+    let config = repo.config().and_then(|mut config| config.snapshot()).map_err(|error| super::fatal(&error))?;
+    // (another program behind the filter: the switch refuses that)
+    if files.is_empty() || settings::foreign(&config).is_some() {
+        return Ok(());
+    }
+    // The rules come first: where they name no large file, no blob is read.
+    let attributes = FilterCheck::new(git, repo, operation, ReadOrder::IndexThenFile)?;
+    let rules = worktree_guard::TreeRules::of_tree(repo, tree);
+    let mut named_large = Vec::new();
+    for (path, id) in files {
+        let resolved =
+            attributes.resolve(path, &rules).map_err(|reason| super::guards::undecided(operation, &reason))?;
+        if without_lfs(resolved, true).1 {
+            named_large.push((path, id));
+        }
+    }
+    let pointers = parallel_with(
+        &named_large,
+        &stop,
+        || Repository::open(workdir).ok(),
+        |repo, (_, id)| {
+            let odb = repo.as_ref()?.odb().ok()?;
+            let is_small = odb.read_header(*id).is_ok_and(|(size, _)| size < pointer::LIMIT);
+            is_small.then(|| odb.read(*id).ok()).flatten().and_then(|blob| pointer::decode(blob.data()))
+        },
+    );
+    reading.check()?;
+    let large: Vec<(&str, Pointer)> =
+        named_large.iter().zip(pointers).filter_map(|((path, _), pointer)| Some((*path, pointer.flatten()?))).collect();
+    if large.is_empty() {
+        return Ok(());
+    }
+    if let Some(name) = settings::other_store(&config) {
+        return Err(refuse(format!("{name} is set, which is not followed here yet")));
+    }
+    let smudge = Smudge::of(git, repo, &config).map_err(&refuse)?;
+    if !smudge.wants_contents() {
+        return Ok(());
+    }
+    if let Some((path, _)) = large.iter().find(|(_, pointer)| pointer.extended) {
+        return Err(refuse(format!("{path} (its pointer names an extension, a program that is not run)")));
+    }
+    let store = Store::of(repo.commondir());
+    let missing: Vec<Missing> = large
+        .iter()
+        .filter(|(_, pointer)| !store.seems_to_have(pointer))
+        .map(|(path, pointer)| Missing { pointer: pointer.clone(), path: path.to_string() })
+        .collect();
+    // (without a list to end with, the person gets pointers)
+    if missing.is_empty() || !reading.can_ask() {
+        return Ok(());
+    }
+    let on_disk = |path: &str| std::fs::symlink_metadata(workdir.join(path)).map_or(0, |found| found.len());
+    let gone = |change: &&Change| change.old.is_some() && change.new.is_none();
+    let removed = changes.iter().filter(gone).fold(0u64, |sum, change| sum.saturating_add(on_disk(&change.path)));
+    let had: std::collections::HashSet<&str> =
+        changes.iter().filter(|change| change.old.is_some()).map(|change| change.path.as_str()).collect();
+    let old = |path: &str| if had.contains(path) { on_disk(path) } else { 0 };
+    let written: Vec<(u64, u64)> = large.iter().map(|(path, pointer)| (pointer.size, old(path))).collect();
+    let mut coming: Vec<(&str, u64)> =
+        missing.iter().map(|missing| (missing.pointer.oid.as_str(), missing.pointer.size)).collect();
+    coming.sort_unstable();
+    coming.dedup();
+    let coming = coming.iter().fold(0u64, |sum, (_, size)| sum.saturating_add(*size));
+    room_for(operation, workdir, &store, space::needed(&written, removed, MOST_WRITERS), coming)?;
+    Err(not_here(operation, missing, &std::collections::BTreeSet::new(), reading))
 }

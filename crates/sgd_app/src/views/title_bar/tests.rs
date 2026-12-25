@@ -1326,10 +1326,17 @@ fn closing_waits_for_a_write_that_must_finish_and_the_window_closes_itself_after
         shell.title().read(cx).actions().expect("the header's actions").read(cx).close_guard().clone()
     });
     assert!(guard.read_with(&view.cx, |guard, _| guard.is_close_pending()));
+    // The menu's Quit and Close Window ask the same guard.
+    for ask in [crate::platform::app_menu::quit, crate::platform::app_menu::close_active] {
+        view.cx.update(|_, cx| cx.defer(ask));
+        view.cx.run_until_parked();
+        assert_eq!(view.cx.windows().len(), 1);
+    }
     // The write ends: the window closes itself (the guard ran the close action) and nothing waits any more.
     operations.update(&mut view.cx, |tracker, cx| tracker.complete(id, None, Vec::new(), cx));
     view.cx.run_until_parked();
     assert!(!guard.read_with(&view.cx, |guard, _| guard.is_close_pending()));
+    assert_eq!(view.cx.windows().len(), 0, "the window is still there");
 }
 
 #[sgd_selfcheck_macros::view_test]

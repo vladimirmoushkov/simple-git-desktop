@@ -6,8 +6,9 @@ use sgd_core::{Git, SaveOutcome, SignInReason};
 
 use super::engine::SignInEngine;
 use super::request::{
-    CertificatePrompt, CredentialsPrompt, CredentialsReason, EngineToken, HostKeyChangedPrompt, PassphrasePrompt,
-    RedirectPrompt, SignInAnswer, SignInRequest, SshQuestionPrompt, UnknownHostPrompt, WindowsAccountPrompt,
+    CertificatePrompt, CredentialsPrompt, CredentialsReason, EngineToken, HostKeyChangedPrompt, LargeFilesServer,
+    PassphrasePrompt, RedirectPrompt, SignInAnswer, SignInRequest, SshQuestionPrompt, UnknownHostPrompt,
+    WindowsAccountPrompt,
 };
 
 /// The built-in engine of one `Git` (its sign-in state is shared by every clone of that value).
@@ -48,6 +49,12 @@ fn credentials_prompt(need: &sgd_core::NeedsSignIn, reason: CredentialsReason) -
         reason,
         saved_refused: need.saved_refused,
         username_locked: need.username_locked,
+        large_files: need.large_files.map(|which| match which {
+            sgd_core::LargeFiles::Expected => LargeFilesServer::Expected,
+            sgd_core::LargeFiles::OfAnSshRemote => LargeFilesServer::OverHttpsForSsh,
+            sgd_core::LargeFiles::AskedByTheRepository => LargeFilesServer::NamedByRepository,
+        }),
+        header_kept_back: need.header_kept_back.clone(),
     }
 }
 

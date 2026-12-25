@@ -65,6 +65,7 @@ pub(crate) mod sparse;
 pub(crate) mod sparse_move;
 pub mod staging;
 pub(crate) mod stand;
+pub mod stopped_switch;
 pub(crate) mod template;
 pub mod worktree_guard;
 mod worktree_lfs;
@@ -75,6 +76,7 @@ pub use branches::{
     BranchDeleted, InterruptedRename, create_branch, delete_branch, finish_interrupted_rename, interrupted_rename,
     rename_branch, switch_branch, switch_branch_with_notices, switch_branch_with_progress,
 };
+pub(crate) use branches::{large_files_for_switch, switch_branch_in_round};
 pub use commit::{CommitOutcome, CommitRequest, commit, commit_as_seen};
 pub use config::{ConfigScope, get_config, set_config};
 pub use hooks::{HookFailed, HookRun, hook_failed};
@@ -228,12 +230,44 @@ pub(crate) fn fatal(error: &git2::Error) -> anyhow::Error {
     git_error(format!("fatal: {}", error.message()), 128)
 }
 
-/// What it means when libgit2 refuses to read an index for one of its entries, whichever it is (it says neither which nor
-/// why); `None` for any other error. Git reads an index with such a name, whatever `core.protectNTFS` says.
+/// Only the checksum of the index is known to be wrong. Git does not look at it when it reads (only `git fsck` does), so
+/// `git update-index --force-write-index` writes the index anew, with every entry as it is: a damaged one, too.
+pub(crate) const WRONG_CHECKSUM: &str = "the index, Git's list of what is staged, is damaged: its checksum is wrong. In a \
+     terminal, `git update-index --force-write-index` writes it anew and keeps what is staged; then look at \
+     `git diff --cached`, because the damage can be in one of the entries";
+
+/// What a refused index means and what helps (`tests/native_index_damaged.rs` does it, with Git); `None` for any other error,
+/// and for an index that is only of a kind this engine does not know. For a refused entry libgit2 says neither which nor why:
+/// Git reads an index with a name that can stand for `.git`, whatever `core.protectNTFS` says.
 pub(crate) fn refused_index(error: &git2::Error) -> Option<&'static str> {
-    (error.message() == "invalid data in index - invalid entry").then_some(
-        "the index is damaged, or a file in it has a name that can stand for Git's own folder, such as `git~1` or `.git `",
-    )
+    const DAMAGED: &str = "the index, Git's list of what is staged, is damaged, and its entries can't be read. Delete the file \
+         `index` in the repository's Git folder and run `git reset`: your files stay as they are, but what was staged is lost";
+    if let Some(name) = error.message().strip_prefix("unsupported mandatory extension: '") {
+        // (four letters are an extension; anything else is what follows an entry too few)
+        let letters = name.bytes().take_while(u8::is_ascii_alphabetic).count();
+        return (letters != 4).then_some(DAMAGED);
+    }
+    Some(match error.message().strip_prefix("invalid data in index - ")? {
+        "calculated checksum does not match expected" => WRONG_CHECKSUM,
+        "invalid entry" => {
+            "the index is damaged, or a file in it has a name that can stand for Git's own folder, such as `git~1` or `.git `. \
+             If `git status` fails too, or lists what is not so, delete the file `index` in the repository's Git folder and run \
+             `git reset`: your files stay as they are, but what was staged is lost"
+        }
+        "insufficient buffer space"
+        | "ran out of data while parsing"
+        | "header entries changed while parsing"
+        | "extension is truncated"
+        | "incorrect header signature"
+        | "buffer size does not match index footer size" => DAMAGED,
+        _ => return None,
+    })
+}
+
+/// [`refused_index`] for the index file at `path`.
+pub(crate) fn why_unreadable(path: &std::path::Path, ids: Format) -> Option<&'static str> {
+    let mut bytes = std::fs::read(path).ok()?;
+    refused_index(&ids.new_index().ok()?.read_from(&mut bytes).err()?)
 }
 
 /// libgit2 (1.9.8 and later) refuses to read a tree that lists one name twice ("failed to parse tree: duplicate entries -

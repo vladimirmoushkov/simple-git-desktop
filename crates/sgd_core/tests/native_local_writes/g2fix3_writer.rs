@@ -216,7 +216,8 @@ fn r2_switch_again_after_a_stop_accepts_what_was_written() {
     switch_branch(&native(), &location, "edit", &Cancel::new()).expect("the second switch finishes it");
     assert_same("switch again after a stop", &pair);
     assert!(!git_files(&pair.native).iter().any(|f| f == "sgd-written"), "the record is gone");
-    // and a file somebody else made with other content is still refused
+    // and what somebody wrote into a file since it was written stays, and is named (after a kill, when it is not known
+    // whether it had been written, it is refused: `native_stopped_switch`)
     let sb2 = Sandbox::new("g2fix3_r2_again_other");
     let pair2 = Pair::new(&sb2);
     add_edit_branch(&pair2);
@@ -224,9 +225,12 @@ fn r2_switch_again_after_a_stop_accepts_what_was_written() {
     let _ = switch_branch(&native(), &pair2.location(), "edit", &Cancel::new());
     set_failpoint(None);
     write(&pair2.native, "z.txt", "not what the branch says\n");
-    let error = switch_branch(&native(), &pair2.location(), "edit", &Cancel::new()).expect_err("refused");
-    assert!(!is_partial(&error), "{error:#}");
+    let notices =
+        sgd_core::native_write::switch_branch_with_notices(&native(), &pair2.location(), "edit", &Cancel::new())
+            .unwrap();
+    assert!(notices.len() == 1 && notices[0].starts_with("z.txt was changed"), "{notices:?}");
     assert_eq!(read(&pair2.native, "z.txt"), "not what the branch says\n");
+    assert_eq!(git_ok(&pair2.native, &["status", "--porcelain", "z.txt"]).trim(), "M z.txt");
 }
 
 /// R4: a changed file has a second name (a hard link): the switch replaces the file, it does not write through it.

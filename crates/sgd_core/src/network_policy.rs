@@ -46,6 +46,36 @@ fn http_settings(config: &Config, url: &str, key: &str) -> Result<Vec<Setting>> 
     Ok(url_settings::fitting(config_value::settings(config, "http", key).refused()?, url))
 }
 
+/// The settings of `http.extraHeader` that count for `url`: an empty one empties the list before it.
+fn extra_header_settings(config: &Config, url: &str) -> Result<Vec<Setting>> {
+    let mut headers: Vec<Setting> = Vec::new();
+    for found in http_settings(config, url, "extraHeader")? {
+        match found.bytes().refused()? {
+            b"" => headers.clear(),
+            _ => headers.push(found),
+        }
+    }
+    Ok(headers)
+}
+
+/// Whether a `http.<url>.extraHeader` sets a header for `url` by name, not only `http.extraHeader` for every server.
+pub(crate) fn has_header_by_name(config: &Config, url: &str) -> Result<bool> {
+    Ok(extra_header_settings(config, url)?.iter().any(|found| found.middle.is_some()))
+}
+
+/// The lines of `http.extraHeader` that go to a server which a stranger's file chose: those the person set for `url` with a
+/// `http.<url>.extraHeader`. True: others, set for every server, count for `url` too and are left out. (A token can be in any
+/// of them, whatever its name is.)
+pub(crate) fn extra_headers_by_name(config: &Config, url: &str) -> Result<(Vec<String>, bool)> {
+    let (by_name, for_all): (Vec<Setting>, Vec<Setting>) =
+        extra_header_settings(config, url)?.into_iter().partition(|found| found.middle.is_some());
+    let mut lines = Vec::new();
+    for found in &by_name {
+        lines.extend(extra_header(found.text().refused()?)?.map(String::from));
+    }
+    Ok((lines, !for_all.is_empty()))
+}
+
 /// `http.postBuffer`: how many bytes of a push are kept in memory and go out as one request, so that they can go again when the
 /// server asks for a sign-in only then. A larger push asks with a small request first, and 0 or less means always. At most
 /// 16 MiB, whatever the setting says. None: it is not set, or is no number (Git refuses that; here the usual limit counts).
@@ -380,15 +410,7 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
             ));
         }
         settings.retries = crate::network_retry::Retries::read(git, |key| http_settings(config, url, key))?;
-        // (an empty one empties the list before it)
-        let mut headers: Vec<Setting> = Vec::new();
-        for found in http_settings(config, url, "extraHeader")? {
-            match found.bytes().refused()? {
-                b"" => headers.clear(),
-                _ => headers.push(found),
-            }
-        }
-        for found in &headers {
+        for found in &extra_header_settings(config, url)? {
             settings.extra_headers.extend(extra_header(found.text().refused()?)?.map(String::from));
         }
     }

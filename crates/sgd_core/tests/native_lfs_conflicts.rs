@@ -142,8 +142,8 @@ fn stopped_in(name: &str, how: How, pointers: bool) -> Pair {
             }
         }
         How::Merge => {
-            // (the engine merges by the full name, which is in the markers)
-            git(&theirs.seed, &["merge", "refs/heads/side"]);
+            // (the engine merges by the short name, which is in the markers)
+            git(&theirs.seed, &["merge", "side"]);
             git_engine.merge_branch(&at, "main", &head(&ours), "side", None, &cancel).expect_err("a conflict");
         }
         How::Pick => {

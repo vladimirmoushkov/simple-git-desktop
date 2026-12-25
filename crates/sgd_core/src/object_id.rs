@@ -229,8 +229,13 @@ impl Format {
 
     /// The same for a file's content as it is on the disk. Anything but a plain file is an error, and nobody waits for it.
     pub fn hash_file(self, kind: ObjectType, path: &Path) -> Result<Oid, git2::Error> {
+        let file = crate::plain_file::open(path).map_err(|error| git2::Error::from_str(&error.to_string()))?;
+        self.hash_open(kind, file, path)
+    }
+
+    /// [`Format::hash_file`] of a file that is open: `path` is where it was opened.
+    pub fn hash_open(self, kind: ObjectType, file: std::fs::File, path: &Path) -> Result<Oid, git2::Error> {
         let failed = |error: std::io::Error| git2::Error::from_str(&error.to_string());
-        let file = crate::plain_file::open(path).map_err(failed)?;
         let length = file.metadata().map_err(failed)?.len();
         if length <= crate::plain_file::HELD {
             return self.hash(kind, &crate::plain_file::content(file, length).map_err(failed)?);

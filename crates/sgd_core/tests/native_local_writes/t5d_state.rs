@@ -37,7 +37,7 @@ fn setup(sb: &Sandbox, name: &str, base: &str, ours: &str, theirs: &str) -> std:
 }
 
 fn merge_in(d: &Path, source: &str) -> Out {
-    git_dated_try(d, T0 + 100, &["merge", "--ff", "--no-edit", "--", &format!("refs/heads/{source}")])
+    git_dated_try(d, T0 + 100, &["merge", "--ff", "--no-edit", "--", source])
 }
 
 fn file(d: &Path, name: &str) -> Option<String> {
@@ -75,9 +75,7 @@ fn merge_messages_match_git_for_every_kind_of_branch() {
         assert_eq!(message.trim_end(), ours.trim_end(), "branch {branch}");
         // the reflog line of the merge
         let log = reflogs(&d);
-        assert!(
-            log["logs/HEAD"].last().unwrap().ends_with("merge refs/heads/topic: Merge made by the 'ort' strategy.")
-        );
+        assert!(log["logs/HEAD"].last().unwrap().ends_with("merge topic: Merge made by the 'ort' strategy."));
     }
     // a detached HEAD
     let sb = Sandbox::new("t5d_msg_detached");
@@ -149,7 +147,7 @@ fn conflict_markers_and_labels_match_git() {
         let _ = ours_id;
         let base_commit = git_ok(&d, &["merge-base", "main", "feature"]).trim().to_string();
         let base_id = repo.revparse_single(&base_commit).unwrap().id();
-        let labels = Labels::for_merge("refs/heads/feature", Some(base_id), false, 7);
+        let labels = Labels::for_merge("feature", Some(base_id), false, 7);
         let style = sgd_core::native_write::merge_state::conflict_style(&repo);
         let rendered = render_conflict(
             &repo,

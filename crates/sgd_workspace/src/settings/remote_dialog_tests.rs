@@ -473,6 +473,43 @@ async fn the_remote_is_read_behind_the_dialog_and_its_website_opens_through_the_
     assert!(!shown.await);
 }
 
+/// A password in a remote's address is not shown, and saving without touching the field leaves the address as it was.
+#[gpui::test]
+async fn a_password_in_the_address_is_not_shown_and_stays_where_it_is(cx: &mut TestAppContext) {
+    for (stored, shown_as, said) in [
+        ("ssh://ann:not-a-real-password@example.invalid/r.git", "ssh://example.invalid/r.git", true),
+        ("file://ann:not-a-real-password@example.invalid/r.git", "file://example.invalid/r.git", true),
+        ("x::https://ann:not-a-real-password@example.invalid/r.git", "x::https://example.invalid/r.git", true),
+        ("ann:not-a-real-password@example.invalid:r.git", "example.invalid:r.git", true),
+        // (the engine leaves the sign-in of an http address out by itself)
+        ("https://ann:not-a-real-password@example.invalid/r.git", "https://example.invalid/r.git", false),
+    ] {
+        let host = TestHost::new(cx);
+        let Some(((dialog, shown), directory)) = open_repository(&host, "orchard", cx) else { return };
+        cx.update(|cx| dialog.cancel(cx));
+        assert!(!shown.await);
+        host.git_cli(&directory, &["remote", "add", "origin", stored]);
+        let (dialog, shown) = show_repository(&host, &directory, cx);
+        dialog.read_with(cx, |dialog, cx| {
+            assert_eq!(dialog.url(), shown_as);
+            assert_eq!(dialog.url_hides_a_sign_in(), said, "{stored}");
+            assert!(!dialog.has_unsaved_remote_changes(cx), "{stored}");
+        });
+        // other settings are changed and saved: the repository's configuration stays byte for byte
+        let config = directory.join(".git").join("config");
+        let before = std::fs::read(&config).unwrap();
+        let refresh = dialog.read_with(cx, |dialog, _| dialog.refresh_from_changes());
+        dialog.update(cx, |dialog, cx| {
+            dialog.set_alias("Another name", cx);
+            dialog.set_refresh_from_changes(!refresh, cx);
+        });
+        cx.update(|cx| dialog.accept(cx));
+        assert!(shown.await, "{stored}");
+        assert_eq!(std::fs::read(&config).unwrap(), before, "{stored}");
+        assert_eq!(host.git_cli(&directory, &["config", "remote.origin.url"]), stored);
+    }
+}
+
 /// The built-in engine works with names as text: a remote with another name is not in the list, and the dialog says so.
 #[gpui::test]
 async fn a_remote_whose_name_is_not_text_is_named_beside_the_list(cx: &mut TestAppContext) {

@@ -2,18 +2,20 @@
 //! git-lfs lays it out. It may hold the only copy of a file. So an object is copied to `lfs/tmp`, hashed on the way, flushed
 //! and only then renamed into place; an object that is there counts only after its content was hashed; none is ever deleted.
 
-use super::pointer::{self, Pointer};
+use super::digest::Hasher;
+use super::fetch::Missing;
+use super::part::{self, Identity};
+use super::pointer::Pointer;
 use crate::Cancel;
 use crate::native_lfs::{Stamp, is_settled, stamp_of};
 use crate::native_write::failpoint;
 use crate::native_write::flush::{self, Own};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::SystemTime;
 
 const BUFFER: usize = 256 * 1024;
@@ -24,14 +26,30 @@ pub(crate) struct Store {
     common_directory: PathBuf,
 }
 
+/// Which file an object is and what its size and times are: it was read whole, or written here, when it was so.
+pub(crate) type Seen = (Identity, Stamp);
+
+/// What `path` is like now. None where one of these can't be told: such a file is read each time.
+pub(super) fn seen(path: &Path) -> Option<Seen> {
+    let (identity, _) = part::there(path)?;
+    Some((identity, stamp_of(path, &std::fs::metadata(path).ok()?)?))
+}
+
+/// The objects that an operation downloaded itself, by their paths. Their digests were right when they got their names.
+#[derive(Default)]
+pub(crate) struct Arrived(pub HashMap<PathBuf, Seen>);
+
 /// What one operation knows while it reads large files: the person's Cancel, and the objects that it has read whole. The
 /// second proof of the same move only looks whether such an object is still the file that was read.
 pub struct Reading {
     cancel: Cancel,
-    whole: Mutex<HashMap<PathBuf, Stamp>>,
+    whole: Mutex<HashMap<PathBuf, Seen>>,
     /// The operation ends a conflict: a file whose content is not in the store gets its pointer, as it had it before.
     ends_conflict: bool,
     conflict: Mutex<Conflict>,
+    /// Whether what is missing can still be downloaded, and what that is ([`super::bring`]).
+    asks: AtomicBool,
+    missing: Mutex<Vec<Missing>>,
 }
 
 /// What an operation that ends a conflict knows of the files, by their paths, and has to tell the person.
@@ -48,12 +66,46 @@ struct Conflict {
 
 impl Reading {
     pub fn new(cancel: &Cancel) -> Reading {
-        Reading { cancel: cancel.clone(), whole: Mutex::default(), ends_conflict: false, conflict: Mutex::default() }
+        Reading {
+            cancel: cancel.clone(),
+            whole: Mutex::default(),
+            ends_conflict: false,
+            conflict: Mutex::default(),
+            asks: AtomicBool::new(false),
+            missing: Mutex::default(),
+        }
     }
 
     /// For an operation that ends a conflict: it is not to fail because a content was never downloaded.
     pub(crate) fn that_ends_a_conflict(cancel: &Cancel) -> Reading {
         Reading { ends_conflict: true, ..Reading::new(cancel) }
+    }
+
+    /// These need no second look at their content while they are the files that arrived.
+    pub(crate) fn knows(&self, arrived: &Arrived) {
+        self.whole().extend(arrived.0.iter().map(|(path, seen)| (path.clone(), *seen)));
+    }
+
+    pub(crate) fn asks_for_missing(&self, asks: bool) {
+        self.asks.store(asks, Ordering::Relaxed);
+    }
+
+    /// Whether a download can still bring what is missing; it is remembered then.
+    pub(crate) fn can_ask(&self) -> bool {
+        self.asks.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn is_missing(&self, files: Vec<Missing>) {
+        *self.missing.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = files;
+    }
+
+    pub(crate) fn take_missing(&self) -> Vec<Missing> {
+        std::mem::take(&mut *self.missing.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    /// `path` gets its pointer because its content could not be had, as the person's setting says.
+    pub(crate) fn stays_a_pointer(&self, path: &str) {
+        self.conflict().pointers.insert(path.to_string());
     }
 
     fn conflict(&self) -> std::sync::MutexGuard<'_, Conflict> {
@@ -130,7 +182,7 @@ impl Reading {
         self.cancel.check()
     }
 
-    fn whole(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Stamp>> {
+    fn whole(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Seen>> {
         self.whole.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
@@ -186,6 +238,20 @@ impl Store {
         own
     }
 
+    /// Whether something of the right size has the name of the object, here or where this repository borrows. It is not read:
+    /// the operation that writes the file does that.
+    pub(crate) fn seems_to_have(&self, pointer: &Pointer) -> bool {
+        let is_there =
+            |path: PathBuf| std::fs::metadata(path).is_ok_and(|found| found.is_file() && found.len() == pointer.size);
+        let lent = || crate::native::object_folders(&self.common_directory);
+        is_there(self.path(&pointer.oid))
+            || lent()
+                .iter()
+                .skip(1)
+                .filter_map(|objects| objects.parent())
+                .any(|lender| is_there(place(&lender.join("lfs"), &pointer.oid)))
+    }
+
     /// What this store has.
     pub(crate) fn look(&self, pointer: &Pointer, reading: &Reading) -> Result<Held> {
         look_at(self.path(&pointer.oid), pointer, reading)
@@ -238,16 +304,16 @@ fn place(root: &Path, oid: &str) -> PathBuf {
 
 /// Reads the whole object at `path`: a size that fits says nothing about the content.
 fn look_at(path: PathBuf, pointer: &Pointer, reading: &Reading) -> Result<Held> {
-    let found = match std::fs::metadata(&path) {
-        Ok(found) if found.is_file() && found.len() == pointer.size => found,
+    match std::fs::metadata(&path) {
+        Ok(found) if found.is_file() && found.len() == pointer.size => {}
         Ok(_) => return Ok(Held::Damaged),
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(Held::Missing);
         }
         Err(error) => return Err(error),
-    };
-    let stamp = stamp_of(&path, &found);
-    if stamp.is_some() && reading.whole().get(&path).copied() == stamp {
+    }
+    let before = seen(&path);
+    if before.is_some_and(|before| before.1.0 == pointer.size) && reading.whole().get(&path).copied() == before {
         return Ok(Held::Good(path));
     }
     failpoint("lfs:read")?;
@@ -256,11 +322,11 @@ fn look_at(path: PathBuf, pointer: &Pointer, reading: &Reading) -> Result<Held> 
     if oid != pointer.oid || size != pointer.size {
         return Ok(Held::Damaged);
     }
-    if let Some(stamp) = stamp
-        && is_settled(stamp, started)
-        && std::fs::metadata(&path).ok().and_then(|after| stamp_of(&path, &after)) == Some(stamp)
+    if let Some(before) = before
+        && is_settled(before.1, started)
+        && seen(&path) == Some(before)
     {
-        reading.whole().insert(path.clone(), stamp);
+        reading.whole().insert(path.clone(), before);
     }
     Ok(Held::Good(path))
 }
@@ -284,9 +350,26 @@ pub(crate) fn was_cancelled(error: &Error) -> bool {
     error.get_ref().is_some_and(|cause| cause.is::<crate::Cancelled>())
 }
 
+/// The object is not any more what the proof found it to be, and files may have been written since.
+#[derive(Debug)]
+pub(super) struct ChangedMeanwhile;
+
+impl std::fmt::Display for ChangedMeanwhile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("its content in .git/lfs changed meanwhile")
+    }
+}
+
+impl std::error::Error for ChangedMeanwhile {}
+
+/// Whether [`super::smudge::Source::write_to`] ended because the object changed after the proof.
+pub(crate) fn has_changed(error: &Error) -> bool {
+    error.get_ref().is_some_and(|cause| cause.is::<ChangedMeanwhile>())
+}
+
 /// Copies `from` to `to` and gives the digest and the size of what went through. An error when `stop` turned true.
 pub(crate) fn copy(mut from: impl Read, to: &mut dyn Write, stop: &dyn Fn() -> bool) -> Result<(String, u64)> {
-    let mut hasher = Sha256::new();
+    let mut hasher = Hasher::new();
     let mut buffer = vec![0u8; BUFFER];
     let mut size = 0u64;
     loop {
@@ -294,7 +377,7 @@ pub(crate) fn copy(mut from: impl Read, to: &mut dyn Write, stop: &dyn Fn() -> b
             return Err(Error::other(crate::Cancelled));
         }
         let read = match from.read(&mut buffer) {
-            Ok(0) => return Ok((pointer::hex(&hasher.finalize()), size)),
+            Ok(0) => return Ok((hasher.digest(), size)),
             Ok(read) => read,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),

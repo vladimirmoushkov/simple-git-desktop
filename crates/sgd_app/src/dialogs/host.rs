@@ -841,6 +841,8 @@ mod tests {
                 reason: sgd_workspace::signin::CredentialsReason::NothingStored,
                 saved_refused: false,
                 username_locked: false,
+                large_files: None,
+                header_kept_back: None,
             },
             true,
             sgd_workspace::platform::OsInfo::current(),
@@ -891,6 +893,34 @@ mod tests {
         // Closing wipes what was typed: the dialog hands out nothing.
         let (_, secret, _) = dialog.update(f.cx, |dialog, _| dialog.take_answer());
         assert!(secret.is_empty());
+    }
+
+    /// Whatever operation asks, a sign-in for large files says so above the fields, and that the repository chose the
+    /// server where it did: the person must read it before a password is typed.
+    #[sgd_selfcheck_macros::view_test]
+    fn a_sign_in_for_large_files_says_who_asks_before_the_password_field(cx: &mut TestAppContext) {
+        use sgd_workspace::signin::LargeFilesServer;
+        for (which, said) in [
+            (LargeFilesServer::Expected, "large files (Git LFS)"),
+            (LargeFilesServer::OverHttpsForSsh, "your SSH key does not count"),
+            (LargeFilesServer::NamedByRepository, "The repository's .lfsconfig asks for its large files at github.com"),
+        ] {
+            let mut f = fixture(cx);
+            let (_, _completion) = show_signin(&mut f, move || {
+                let mut prompt = github_credentials().prompt().clone();
+                prompt.large_files = Some(which);
+                prompt.header_kept_back = Some("The header was not sent there.".into());
+                sgd_workspace::signin::CredentialsDialog::new(prompt, true, sgd_workspace::platform::OsInfo::current())
+            });
+            let tree = A11yTree::of(f.cx);
+            let window = tree.expect(Role::Dialog, "Sign in to github.com");
+            let inside: Vec<String> = tree.descendants(window).iter().map(|node| node.name().to_string()).collect();
+            let at = |wanted: &str| inside.iter().position(|name| name.contains(wanted));
+            let field = at("Password or token").unwrap_or_else(|| panic!("no password field in {inside:?}"));
+            for note in [said, "The header was not sent there."] {
+                assert!(at(note).is_some_and(|note| note < field), "{note:?} is not above the field: {inside:?}");
+            }
+        }
     }
 
     #[sgd_selfcheck_macros::view_test]

@@ -27,9 +27,39 @@ pub fn environment() -> &'static Environment {
         let global = home.join("global.gitconfig");
         // (without this Git tidies the repository behind the test's back, long after its command has ended: it removed a
         // file from .git/worktrees between two looks)
-        std::fs::write(&global, "[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n").unwrap();
+        std::fs::write(&global, OWN_SETTINGS).unwrap();
         Environment { root, home, global }
     })
+}
+
+const OWN_SETTINGS: &str = "[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n";
+
+/// Adds `more` to the settings that every test of the program reads (nothing: as at the start). The file is replaced as a whole:
+/// written in place, it is empty for a moment, and another test's engine read "expected 34 bytes, read 0".
+#[allow(dead_code)]
+pub fn set_global(more: &str) {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (global, wanted) = (&environment().global, format!("{OWN_SETTINGS}{more}"));
+    if std::fs::read_to_string(global).unwrap() == wanted {
+        return;
+    }
+    let new = global.with_extension("new");
+    std::fs::write(&new, wanted).unwrap();
+    // (on Windows a reader can hold the file)
+    for attempt in 0.. {
+        match std::fs::rename(&new, global) {
+            Ok(()) => return,
+            Err(_) if attempt < 200 => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(error) => panic!("the tests' settings: {error}"),
+        }
+    }
+}
+
+/// Git and the engine clone submodules from folders.
+#[allow(dead_code)]
+pub fn allow_folders() {
+    set_global("[protocol \"file\"]\n\tallow = always\n");
 }
 
 /// The variables of the engine under test (and of every oracle process): identical for all tests.
@@ -532,7 +562,7 @@ pub mod merges {
         let before = state(&pair.native);
         let head = head_id(&pair.native);
         let side = git_ok(&pair.native, &["rev-parse", "side"]).trim().to_string();
-        let args: &[&str] = if pick { &["cherry-pick", "side"] } else { &["merge", "--no-edit", "refs/heads/side"] };
+        let args: &[&str] = if pick { &["cherry-pick", "side"] } else { &["merge", "--no-edit", "side"] };
         let by_git = git_dated_try(&pair.git, T0 + 9, args);
         let (engine, at, cancel) = (native_dated(T0 + 9), pair.location(), sgd_core::Cancel::new());
         let ours: anyhow::Result<String> = if pick {

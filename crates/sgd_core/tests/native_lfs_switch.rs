@@ -156,7 +156,7 @@ fn a_missing_or_damaged_object_refuses_before_the_first_change() {
     let git = engine(&[]);
     let kept = case.sandbox.path(&["objects"]);
     std::fs::rename(case.objects(), &kept).unwrap();
-    case.assert_refused(&git, "side", &["Git LFS", "3 files", "a.bin", "folder/new.bin", "small.bin", "git lfs fetch"]);
+    case.assert_refused(&git, "side", &["Git LFS", "3 files", "a.bin", "folder/new.bin", "small.bin", "no remote"]);
     // the premise: git-lfs stops when Git has changed other files already
     let output = common::command().current_dir(&case.seed).args(["switch", "side"]).output().unwrap();
     assert!(!output.status.success());

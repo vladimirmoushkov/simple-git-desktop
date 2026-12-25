@@ -2,11 +2,11 @@
 //! process writes it. What a stop leaves is read again and continued. Only a part with the size and the digest of its
 //! pointer gets the name of the object, flushed as [`super::store::Store::keep`] does it.
 
-use super::pointer::{self, Pointer};
-use super::store::{Store, Written};
+use super::digest::Hasher;
+use super::pointer::Pointer;
+use super::store::{Seen, Store, Written, seen};
 use crate::native_write::failpoint;
 use crate::native_write::flush::{self, Own};
-use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -21,7 +21,7 @@ pub(crate) struct Part {
     file: File,
     path: PathBuf,
     wanted: Pointer,
-    hasher: Sha256,
+    hasher: Hasher,
     have: u64,
 }
 
@@ -40,7 +40,7 @@ impl Part {
                 (file, own)
             }
         };
-        let mut part = Part { file, path, wanted: wanted.clone(), hasher: Sha256::new(), have: 0 };
+        let mut part = Part { file, path, wanted: wanted.clone(), hasher: Hasher::new(), have: 0 };
         part.take_up(stop)?;
         Ok(part)
     }
@@ -82,15 +82,15 @@ impl Part {
         self.have == self.wanted.size
     }
 
-    fn is_right(&self) -> bool {
-        pointer::hex(&self.hasher.clone().finalize()) == self.wanted.oid
+    fn is_right(&mut self) -> bool {
+        self.hasher.digest() == self.wanted.oid
     }
 
     /// The server gives it from the beginning.
     pub(crate) fn start_again(&mut self) -> Result<()> {
         self.file.set_len(0)?;
         self.file.seek(SeekFrom::Start(0))?;
-        (self.hasher, self.have) = (Sha256::new(), 0);
+        (self.hasher, self.have) = (Hasher::new(), 0);
         Ok(())
     }
 
@@ -105,8 +105,9 @@ impl Part {
         Ok(())
     }
 
-    /// Gives it its place among the objects. `InvalidData`: it is not the object, and the part is gone.
-    pub(crate) fn finish(self, store: &Store) -> Result<()> {
+    /// Gives it its place among the objects, and says what the file there is like. `InvalidData`: it is not the object, and
+    /// the part is gone.
+    pub(crate) fn finish(mut self, store: &Store) -> Result<Option<Seen>> {
         if !self.is_whole() || !self.is_right() {
             self.discard();
             return Err(Error::new(ErrorKind::InvalidData, "what the server sent is not the file"));
@@ -115,11 +116,19 @@ impl Part {
         let folder = target.parent().expect("a folder above");
         std::fs::create_dir_all(folder)?;
         flush::file(&self.file, Own::LargeFile)?;
+        let (whole, held) = (self.file.metadata()?, known(&self.file));
         failpoint("lfs:rename")?;
         // (the lock is held until the name has changed: see `hold`)
         std::fs::rename(&self.path, &target)?;
         crate::written::close(self.file, &target)?;
-        super::store::flush_folders(folder, store.root())
+        super::store::flush_folders(folder, store.root())?;
+        // (the new name changes one of the times; the rest must be that of the file which was written here)
+        let is_it = |(identity, stamp): &Seen| {
+            held.is_some_and(|(mine, _)| mine == *identity)
+                && stamp.0 == whole.len()
+                && whole.modified().is_ok_and(|modified| modified == stamp.1)
+        };
+        Ok(seen(&target).filter(is_it))
     }
 
     /// Takes it off the disk: it can't be continued, or the disk is full.
@@ -152,29 +161,52 @@ fn hold(path: &Path) -> Result<Option<File>> {
     Ok(None)
 }
 
-#[cfg(unix)]
 fn is_named(file: &File, path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let of = |meta: std::fs::Metadata| (meta.dev(), meta.ino(), meta.nlink());
     // (another name of the same file could be the object)
-    matches!((file.metadata().map(of), std::fs::symlink_metadata(path).map(of)), (Ok(held), Ok(there)) if held == there && held.2 == 1)
+    matches!((known(file), there(path)), (Some(held), Some(there)) if held == there && held.1 == 1)
+}
+
+/// Which file it is on its disk.
+#[cfg(unix)]
+pub(super) type Identity = (u64, u64);
+#[cfg(windows)]
+pub(super) type Identity = (u32, u32, u32);
+
+/// Which file is open, and how many names it has.
+#[cfg(unix)]
+fn known(file: &File) -> Option<(Identity, u64)> {
+    file.metadata().ok().map(|meta| identity_of(&meta))
+}
+
+#[cfg(unix)]
+fn identity_of(meta: &std::fs::Metadata) -> (Identity, u64) {
+    use std::os::unix::fs::MetadataExt;
+    ((meta.dev(), meta.ino()), meta.nlink())
+}
+
+/// The same for what has the name `path`. (A link is not followed.)
+#[cfg(unix)]
+pub(super) fn there(path: &Path) -> Option<(Identity, u64)> {
+    std::fs::symlink_metadata(path).ok().map(|meta| identity_of(&meta))
 }
 
 #[cfg(windows)]
-fn is_named(file: &File, path: &Path) -> bool {
-    use std::os::windows::fs::OpenOptionsExt;
+fn known(file: &File) -> Option<(Identity, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
-    let of = |file: &File| {
-        // SAFETY: a structure of plain numbers, for which zero is a value.
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: the handle is open for the length of the call, and `info` is a structure of the kind it fills.
-        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-        (ok != 0).then_some(((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow), info.nNumberOfLinks))
-    };
+    // SAFETY: a structure of plain numbers, for which zero is a value.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open for the length of the call, and `info` is a structure of the kind it fills.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    let identity = (info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow);
+    (ok != 0).then_some((identity, u64::from(info.nNumberOfLinks)))
+}
+
+#[cfg(windows)]
+pub(super) fn there(path: &Path) -> Option<(Identity, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
     // (for its attributes only, FILE_READ_ATTRIBUTES; a link is not followed, FILE_FLAG_OPEN_REPARSE_POINT)
-    let there = File::options().access_mode(0x80).custom_flags(0x0020_0000).open(path);
-    matches!((of(file), there.ok().as_ref().and_then(of)), (Some(held), Some(there)) if held == there && held.1 == 1)
+    known(&File::options().access_mode(0x80).custom_flags(0x0020_0000).open(path).ok()?)
 }
 
 /// Removes the parts of ours that nobody continued for a week and nobody holds.
@@ -206,7 +238,7 @@ mod tests {
     }
 
     fn of(content: &[u8]) -> Pointer {
-        Pointer { oid: pointer::hex(&Sha256::digest(content)), size: content.len() as u64, extended: false }
+        Pointer { oid: crate::lfs::digest::of(content), size: content.len() as u64, extended: false }
     }
 
     fn open(store: &Store, wanted: &Pointer) -> Part {
@@ -248,6 +280,47 @@ mod tests {
             assert_eq!(part.finish(&store).unwrap_err().kind(), ErrorKind::InvalidData);
             assert!(!is_stored(&store, &wanted) && parts(&folder) == 0);
         }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// What arrived is not read again, until anything about the file is different: here its content, with the size and the
+    /// time of the last write as they were.
+    #[test]
+    fn what_arrived_is_known_while_it_is_the_same_file() {
+        use crate::lfs::store::Arrived;
+        let (store, folder) = store("known");
+        let content = vec![3u8; 1_000];
+        let wanted = of(&content);
+        let mut part = open(&store, &wanted);
+        part.add(&content).unwrap();
+        let seen = part.finish(&store).unwrap().expect("what the file is like");
+        let path = store.path(&wanted.oid);
+        let reads = |expected: usize| {
+            let reading = Reading::new(&crate::Cancel::new());
+            reading.knows(&Arrived([(path.clone(), seen)].into()));
+            let count = std::rc::Rc::new(std::cell::Cell::new(0));
+            let counted = count.clone();
+            crate::native_write::set_failpoint(Some(Box::new(move |step| {
+                counted.set(counted.get() + usize::from(step == "lfs:read"));
+                None
+            })));
+            let held = store.look(&wanted, &reading).unwrap();
+            crate::native_write::set_failpoint(None);
+            assert_eq!(count.get(), expected);
+            held
+        };
+        assert_eq!(reads(0), Held::Good(path.clone()));
+        // (longer than a tick of the clock of any file system here)
+        std::thread::sleep(Duration::from_millis(50));
+        let set_back = |file: File| file.set_modified(seen.1.1).unwrap();
+        std::fs::write(&path, vec![4u8; 1_000]).unwrap();
+        set_back(File::options().write(true).open(&path).unwrap());
+        assert_eq!(reads(1), Held::Damaged);
+        // the right content again, in another file: read, and good
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, &content).unwrap();
+        set_back(File::options().write(true).open(&path).unwrap());
+        assert_eq!(reads(1), Held::Good(path.clone()));
         std::fs::remove_dir_all(folder).unwrap();
     }
 

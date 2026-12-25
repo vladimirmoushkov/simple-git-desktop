@@ -5265,6 +5265,7 @@ dependencies = [
  "log",
  "oo7",
  "openssl-sys",
+ "ring",
  "rustls",
  "rustls-platform-verifier",
  "security-framework",

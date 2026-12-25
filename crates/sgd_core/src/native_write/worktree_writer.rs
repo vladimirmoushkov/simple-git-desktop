@@ -40,7 +40,7 @@ pub(super) const GITLINK: u32 = 0o160000;
 pub(super) const SYMLINK: u32 = 0o120000;
 const TEMP_PREFIX: &str = ".sgd-write-";
 const TEMP_SUFFIX: &str = ".tmp";
-const RECORD: &str = "sgd-written";
+pub(super) const RECORD: &str = "sgd-written";
 /// The skip-worktree bit of an index entry's extended flags, and the flag that says extended flags are there.
 const SKIP_WORKTREE: u16 = 0x4000;
 const EXTENDED: u16 = 0x4000;
@@ -534,6 +534,13 @@ pub(super) struct Prepared {
     pub index_goes: bool,
     /// What the proof has to tell the person about files that the move leaves alone.
     pub notices: Vec<String>,
+    /// The operation's name, for the record.
+    pub operation: String,
+    /// A move that can be told by its record when it stops halfway (see [`Token::of_switch`], [`Token::of_stash`]).
+    pub told: Told,
+    /// Files that the stopped switch before this one had written and the person has changed since: they stay, and the
+    /// entry is the target's.
+    pub edited: HashSet<String>,
 }
 
 impl Prepared {
@@ -553,6 +560,24 @@ impl Prepared {
 pub struct Token(pub(super) Prepared);
 
 impl Token {
+    /// The move is a switch to the branch `name`: a move that stops halfway can then be told by its record.
+    pub(crate) fn of_switch(mut self, name: &str) -> Self {
+        self.0.told = Told::Switch(name.to_string());
+        self
+    }
+
+    /// The move takes back what a stopped switch wrote.
+    pub(crate) fn of_way_back(mut self) -> Self {
+        self.0.told = Told::Back;
+        self
+    }
+
+    /// The move takes out of the folder what the new stash `id` holds.
+    pub(crate) fn of_stash(mut self, id: Oid) -> Self {
+        self.0.told = Told::Stash(id);
+        self
+    }
+
     /// Whether the index under the lock is what the proof saw, for every path of the move (nothing was staged or
     /// committed in between).
     pub fn still_valid(&self, index: &Index) -> bool {
@@ -781,6 +806,11 @@ pub(super) fn stat_of(meta: &std::fs::Metadata) -> Stat {
             size: super::size_in_the_index(meta.len()),
         }
     }
+}
+
+/// An index entry that no file has been compared with yet.
+pub(super) fn bare_entry(path: &str, (id, mode): (Oid, u32)) -> IndexEntry {
+    entry_from(path, mode, id, None)
 }
 
 fn entry_from(path: &str, mode: u32, id: Oid, stat: Option<&Stat>) -> IndexEntry {
@@ -1041,41 +1071,130 @@ pub(crate) fn process_alive(pid: u32) -> bool {
 
 // ------------------------------------------------------------------------------------------------- the record
 
-/// The paths a move meant to write, with what each becomes: what a second try accepts when the file already holds it.
-pub(super) fn load_record(git_dir: &Path, ids: Format) -> HashMap<String, (Oid, u32)> {
-    let mut out = HashMap::new();
-    let Ok(text) = std::fs::read_to_string(git_dir.join(RECORD)) else { return out };
-    let mut lines = text.lines();
-    if lines.next() != Some("sgd-written 1") {
-        return out;
-    }
-    for line in lines {
-        let mut parts = line.splitn(3, ' ');
-        let (Some(mode), Some(id), Some(path)) = (parts.next(), parts.next(), parts.next()) else { continue };
-        if let (Ok(mode), Ok(id)) = (u32::from_str_radix(mode, 8), ids.parse(id)) {
-            out.insert(path.to_string(), (id, mode));
+/// What the record says of the move that made it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Told {
+    /// A switch to this branch.
+    Switch(String),
+    /// The making of this stash, which is complete.
+    Stash(Oid),
+    /// The way back from a switch that stopped: the record stays that switch's, so that a way back that stops as well can be
+    /// tried again, or the switch be finished.
+    Back,
+    /// Another operation.
+    Other,
+    /// Nothing: an older version made it.
+    Nothing,
+}
+
+/// The record of a move that is running or has stopped halfway. Versions before this one read the lines of the files
+/// (mode, id, path) and pass over the others.
+pub(super) struct Record {
+    pub told: Told,
+    /// The paths the move meant to write, with what each becomes: what a second try accepts when the file already holds it.
+    pub files: HashMap<String, (Oid, u32)>,
+    /// The paths it meant to remove (a switch only).
+    pub gone: Vec<String>,
+    /// Those of `files` that were certainly written before it stopped. After a kill there is none.
+    pub wrote: HashSet<String>,
+}
+
+impl Record {
+    pub(super) fn load(git_dir: &Path, ids: Format) -> Option<Record> {
+        let text = std::fs::read_to_string(git_dir.join(RECORD)).ok()?;
+        let mut lines = text.lines();
+        if lines.next() != Some("sgd-written 1") {
+            return None;
         }
+        let mut record = Record { told: Told::Nothing, files: HashMap::new(), gone: Vec::new(), wrote: HashSet::new() };
+        for line in lines {
+            let mut parts = line.splitn(3, ' ');
+            let (Some(kind), Some(id), Some(rest)) = (parts.next(), parts.next(), parts.next()) else { continue };
+            match kind {
+                "to" => record.told = Told::Switch(rest.to_string()),
+                "stash" => record.told = ids.parse(id).map_or(Told::Other, Told::Stash),
+                "by" => record.told = Told::Other,
+                "gone" => record.gone.push(rest.to_string()),
+                "wrote" => drop(record.wrote.insert(rest.to_string())),
+                _ => {
+                    if let (Ok(mode), Ok(id)) = (u32::from_str_radix(kind, 8), ids.parse(id)) {
+                        record.files.insert(rest.to_string(), (id, mode));
+                    }
+                }
+            }
+        }
+        Some(record)
     }
-    out
+}
+
+/// The stash whose making stopped, by the record, and the files that were to be HEAD's again.
+pub(crate) fn stash_of_record(repo: &Repository) -> Option<(Oid, HashSet<String>)> {
+    let record = Record::load(repo.path(), Format::of(repo).ok()?)?;
+    match record.told {
+        Told::Stash(id) => Some((id, record.files.into_keys().collect())),
+        _ => None,
+    }
+}
+
+pub(super) fn has_record(git_dir: &Path) -> bool {
+    std::fs::symlink_metadata(git_dir.join(RECORD)).is_ok()
+}
+
+/// A path that fits in a line of the record.
+fn fits(path: &str) -> bool {
+    !path.contains(['\n', '\r'])
 }
 
 /// Every path of the move that has a target is in it, those an earlier try wrote too: a third try must still know them.
-fn save_record(git_dir: &Path, jobs: &[&Job]) -> std::io::Result<()> {
+fn save_record(prepared: &Prepared, writes: &[&Job], removals: &[&Job]) -> std::io::Result<()> {
     // the owner's process id: a later try can tell the locks of a switch that was killed from somebody else's
     let mut text = format!("sgd-written 1\nowner {}\n", std::process::id());
-    for job in jobs {
-        if let Some((id, mode)) = job.new
-            && !job.path.contains(['\n', '\r'])
-        {
+    match &prepared.told {
+        Told::Back => {
+            // (what this move brings back is no longer a file that the switch wrote)
+            let back: HashSet<&str> = prepared.jobs.iter().map(|job| job.path.as_str()).collect();
+            let before = std::fs::read_to_string(prepared.git_dir.join(RECORD))?;
+            for line in before.lines().skip(2) {
+                if line.strip_prefix("wrote - ").is_none_or(|path| !back.contains(path)) {
+                    text.push_str(line);
+                    text.push('\n');
+                }
+            }
+        }
+        Told::Switch(name) => {
+            text.push_str(&format!("to - {name}\n"));
+            for job in removals.iter().filter(|job| fits(&job.path)) {
+                text.push_str(&format!("gone - {}\n", job.path));
+            }
+        }
+        Told::Stash(id) => text.push_str(&format!("stash {id} -\n")),
+        Told::Other | Told::Nothing => text.push_str(&format!("by - {}\n", prepared.operation)),
+    }
+    let writes = if prepared.told == Told::Back { &[] } else { writes };
+    for job in writes.iter().filter(|job| fits(&job.path)) {
+        if let Some((id, mode)) = job.new {
             text.push_str(&format!("{mode:o} {id} {}\n", job.path));
+            if job.already {
+                text.push_str(&format!("wrote - {}\n", job.path));
+            }
         }
     }
-    let temporary = git_dir.join(format!("{RECORD}.{}.tmp", std::process::id()));
+    let temporary = prepared.git_dir.join(format!("{RECORD}.{}.tmp", std::process::id()));
     crate::written::write(&temporary, text)
-        .and_then(|()| std::fs::rename(&temporary, git_dir.join(RECORD)))
+        .and_then(|()| std::fs::rename(&temporary, prepared.git_dir.join(RECORD)))
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&temporary);
         })
+}
+
+/// The move stops after it wrote these files. (Without this a file that the person changes afterwards is refused by the next
+/// try, as after a kill, and nothing is lost: so an error here is not one of the move.)
+pub(super) fn record_written(git_dir: &Path, written: &[Vec<u8>]) {
+    let paths = written.iter().filter_map(|path| std::str::from_utf8(path).ok()).filter(|path| fits(path));
+    let text: String = paths.map(|path| format!("wrote - {path}\n")).collect();
+    if let Ok(file) = std::fs::OpenOptions::new().append(true).open(git_dir.join(RECORD)) {
+        let _ = crate::written::finish(file, text.as_bytes(), &git_dir.join(RECORD));
+    }
 }
 
 /// A finished move needs no record.
@@ -1103,6 +1222,8 @@ enum Outcome {
     Full(String),
     /// The person cancelled while a large file was written; the file that was there still is. The move stops.
     Cancelled,
+    /// The object of a large file changed after the proof; the file that was there still is. The move stops.
+    ObjectChanged(String),
     /// The working folder was replaced by another one: the move stops, nothing more is removed.
     Replaced,
 }
@@ -1110,7 +1231,7 @@ enum Outcome {
 impl Outcome {
     /// Whether no other file is written after it.
     fn ends_writing(&self) -> bool {
-        matches!(self, Outcome::Full(_) | Outcome::Cancelled)
+        matches!(self, Outcome::Full(_) | Outcome::Cancelled | Outcome::ObjectChanged(_))
     }
 }
 
@@ -1629,6 +1750,12 @@ impl Worker<'_> {
     fn write_job(&mut self, job: &Job) -> Outcome {
         let (id, mode) = job.new.expect("a write has a target");
         let path = self.target(job);
+        if self.prepared.edited.contains(&job.path) {
+            return Outcome::Kept(format!(
+                "{} was changed after the switch that stopped had written it, and stays as you have it; it shows as changed",
+                job.path
+            ));
+        }
         if job.already {
             // the content was compared in the proof: the file must still be the one the proof saw, or a save in between
             // would be recorded as unchanged
@@ -1939,6 +2066,8 @@ impl Worker<'_> {
             let _ = std::fs::remove_file(&temporary);
             if crate::lfs::store::was_cancelled(error) {
                 Outcome::Cancelled
+            } else if crate::lfs::store::has_changed(error) {
+                Outcome::ObjectChanged(job.path.clone())
             } else if disk_full(error) {
                 Outcome::Full(format!("{}{note}", reason(error)))
             } else {
@@ -2654,9 +2783,10 @@ fn apply_counting(
     // Under the locks, with the proof behind us: the temporary files of an earlier stopped move go now, not before (a
     // refusal deletes nothing)
     remove_stale_temps(&prepared.workdir, &prepared.stale_temps, index);
+    let is_new = writes.iter().any(|job| !job.already) || (prepared.told != Told::Other && !removals.is_empty());
     if !prepared.first_checkout
-        && writes.iter().any(|job| !job.already)
-        && let Err(error) = save_record(&prepared.git_dir, &writes)
+        && is_new
+        && let Err(error) = save_record(&prepared, &writes, &removals)
     {
         return Err(stopped(
             notices,
@@ -2869,9 +2999,12 @@ fn apply_counting(
     let mut entries: Vec<IndexEntry> = Vec::new();
     let mut written: Vec<Vec<u8>> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
+    let mut object_changed = None;
     let cancelled = done.iter().any(|(_, answer)| matches!(answer, Some(Outcome::Cancelled)));
     // (a file that is left as it is was not changed; a write that failed may have taken the old one)
-    changed |= done.iter().any(|(_, answer)| !matches!(answer, None | Some(Outcome::Kept(_) | Outcome::Cancelled)));
+    changed |= done.iter().any(|(_, answer)| {
+        !matches!(answer, None | Some(Outcome::Kept(_) | Outcome::Cancelled | Outcome::ObjectChanged(_)))
+    });
     let left_out: HashSet<&str> = clashed.iter().map(String::as_str).collect();
     for (job, answer) in done {
         match answer {
@@ -2907,6 +3040,7 @@ fn apply_counting(
                 entries.push(entry_from(&job.path, mode, id, None));
             }
             Some(Outcome::Full(text)) => full = Some(text),
+            Some(Outcome::ObjectChanged(path)) => object_changed = Some(path),
             Some(Outcome::Removed | Outcome::Replaced | Outcome::Cancelled) | None => {}
         }
     }
@@ -2917,11 +3051,18 @@ fn apply_counting(
             }
         }
     }
+    let notes = !prepared.first_checkout && prepared.told != Told::Back;
+    if notes && (full.is_some() || cancelled || entries.len() < writes.len()) {
+        record_written(&prepared.git_dir, &written);
+    }
     if let Some(cause) = full {
         return Err(stopped(notices, format!("the disk is full ({cause})"), true));
     }
-    if cancelled {
-        let stopped = stopped(notices, "it was cancelled".to_string(), changed);
+    if cancelled || object_changed.is_some() {
+        let cause = object_changed.map_or("it was cancelled".to_string(), |path| {
+            format!("the content of {path} in .git/lfs was changed after it had been checked")
+        });
+        let stopped = stopped(notices, cause, changed);
         if !changed {
             // the folders for the files that did not come
             for folder in stopped.created_folders.iter().rev() {
@@ -2934,7 +3075,11 @@ fn apply_counting(
         return Err(stopped(notices, "the move was stopped".to_string(), true));
     }
 
-    injected("worktree:index", true, notices.clone())?;
+    injected("worktree:index", true, notices.clone()).inspect_err(|_| {
+        if notes {
+            record_written(&prepared.git_dir, &written);
+        }
+    })?;
     if prepared.first_checkout {
         let Made { files, folders, .. } = Made::take(made);
         return Ok(Applied { notices, written, created: files, created_folders: folders, entries, failed, clashed });

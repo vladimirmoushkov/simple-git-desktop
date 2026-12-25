@@ -52,19 +52,15 @@ pub(crate) struct Net {
     provider: Arc<CryptoProvider>,
     /// What decides about a certificate that the person did not trust. Made when the first connection needs it.
     system: Mutex<Option<System>>,
-    ways: Arc<Mutex<HashMap<String, Way>>>,
+    /// By the server's origin.
+    ways: Arc<Mutex<HashMap<String, Agent>>>,
     is_over: Arc<AtomicBool>,
     /// (the thread that listens for the Cancel ends when this goes)
     _alive: mpsc::Sender<()>,
 }
 
-#[derive(Clone)]
-struct Way {
-    agent: Agent,
-    trouble: Arc<Mutex<Option<Refused>>>,
-}
-
-/// Why a connection was not made, for the person. It is said again for each request that meets it.
+/// Why a connection was not made, for the person. It travels inside the error of the attempt that met it, so no other
+/// attempt, before, after or beside it, can be told with this reason.
 #[derive(Debug, Clone)]
 enum Refused {
     Certificate {
@@ -78,12 +74,40 @@ enum Refused {
     Proxy(String, u16, Vec<String>),
 }
 
-fn end(ways: &Mutex<HashMap<String, Way>>, is_over: &AtomicBool) {
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the connection was refused")
+    }
+}
+
+impl std::error::Error for Refused {}
+
+impl Refused {
+    /// For rustls, which hands it on as it is.
+    fn of_tls(self) -> rustls::Error {
+        rustls::OtherError(Arc::new(self)).into()
+    }
+
+    fn inside(error: &ureq::Error) -> Option<Refused> {
+        let of_tls = |error: &rustls::Error| match error {
+            rustls::Error::Other(rustls::OtherError(cause)) => cause.downcast_ref().cloned(),
+            _ => None,
+        };
+        match error {
+            ureq::Error::Other(cause) => cause.downcast_ref().cloned(),
+            ureq::Error::Rustls(error) => of_tls(error),
+            ureq::Error::Io(error) => of_tls(error.get_ref()?.downcast_ref()?),
+            _ => None,
+        }
+    }
+}
+
+fn end(ways: &Mutex<HashMap<String, Agent>>, is_over: &AtomicBool) {
     // (under the lock: no new one is made between the two)
     let mut ways = lock(ways);
     is_over.store(true, Ordering::SeqCst);
-    for (_, way) in ways.drain() {
-        way.agent.shutdown();
+    for (_, agent) in ways.drain() {
+        agent.shutdown();
     }
 }
 
@@ -123,11 +147,10 @@ impl Net {
         Ok(Arc::new(builder.dangerous().with_custom_certificate_verifier(verifier).with_no_client_auth()))
     }
 
-    fn way(&self, route: &Route, uri: &Uri) -> Result<Way, Trouble> {
+    fn way(&self, route: &Route, uri: &Uri) -> Result<Agent, Trouble> {
         if let Some(known) = lock(&self.ways).get(&route.origin) {
             return Ok(known.clone());
         }
-        let trouble: Arc<Mutex<Option<Refused>>> = Arc::default();
         let host = bare_host(uri);
         let port = uri.port_u16().unwrap_or(if is_https(uri) { 443 } else { 80 });
         let tls = match is_https(uri) {
@@ -137,13 +160,12 @@ impl Net {
                 port,
                 system: self.system()?,
                 accepted: Mutex::default(),
-                trouble: trouble.clone(),
             }))?),
             false => None,
         };
         let proxy = match &route.proxy {
             ProxyChoice::Direct | ProxyChoice::DirectWithoutRedirect(_) => None,
-            ProxyChoice::Url(url) => Some(self.proxy(url, &trouble)?),
+            ProxyChoice::Url(url) => Some(self.proxy(url)?),
         };
         let resolver = Names(proxy.as_ref().map(|proxy| proxy.uri.clone()));
         let (connect, read) = (self.git.network_connect_timeout(), self.git.network_read_timeout());
@@ -163,24 +185,23 @@ impl Net {
             .max_idle_connections(8)
             .max_idle_connections_per_host(8)
             .build();
-        let connector = ().chain(TcpConnector::default()).chain(Secure { tls, proxy, trouble: trouble.clone() });
-        let way = Way { agent: Agent::with_parts(config, connector, resolver), trouble };
+        let connector = ().chain(TcpConnector::default()).chain(Secure { tls, proxy });
+        let agent = Agent::with_parts(config, connector, resolver);
         let mut ways = lock(&self.ways);
         if self.is_over.load(Ordering::SeqCst) {
             return Err(Trouble::Cancelled);
         }
-        Ok(ways.entry(route.origin.clone()).or_insert(way).clone())
+        Ok(ways.entry(route.origin.clone()).or_insert(agent).clone())
     }
 
-    fn proxy(&self, url: &str, trouble: &Arc<Mutex<Option<Refused>>>) -> Result<Proxy, Trouble> {
+    fn proxy(&self, url: &str) -> Result<Proxy, Trouble> {
         const NOT_USABLE: &str = "the address of the proxy can't be used";
         let (scheme, rest) = url.split_once("://").ok_or_else(|| final_error(NOT_USABLE))?;
         let (sign_in, place) = rest.rsplit_once('@').map_or((None, rest), |(sign_in, place)| (Some(sign_in), place));
         let uri: Uri = format!("{scheme}://{place}/").parse().map_err(|_| final_error(NOT_USABLE))?;
         let tls = match scheme == "https" {
             true => {
-                let verifier =
-                    ProxyVerifier { host: place.to_string(), system: self.system()?, trouble: trouble.clone() };
+                let verifier = ProxyVerifier { host: place.to_string(), system: self.system()? };
                 Some(self.config(Arc::new(verifier))?)
             }
             false => None,
@@ -193,11 +214,11 @@ impl Net {
         Ok(Proxy { uri, place: place.to_string(), tls, authorization })
     }
 
-    fn told(&self, way: &Way, url: &str, error: &ureq::Error) -> Trouble {
+    fn told(&self, url: &str, error: &ureq::Error) -> Trouble {
         if self.is_over.load(Ordering::SeqCst) {
             return Trouble::Cancelled;
         }
-        if let Some(refused) = lock(&way.trouble).clone() {
+        if let Some(refused) = Refused::inside(error) {
             return Trouble::Final(refused.said(url));
         }
         match error {
@@ -291,7 +312,7 @@ impl Http for Net {
         debug_assert_eq!(origin_of(request.url).as_ref(), Some(&route.origin));
         let uri = on_the_wire(&route.origin, request.url)
             .ok_or_else(|| final_error(&format!("the address at {} can't be used", host_of(request.url))))?;
-        let way = self.way(route, &uri)?;
+        let agent = self.way(route, &uri)?;
         let mut built = ureq::http::Request::builder().uri(uri).method(match request.method {
             Method::Get => "GET",
             Method::Post => "POST",
@@ -300,7 +321,7 @@ impl Http for Net {
             built = built.header(name.as_str(), value.as_str());
         }
         let not_sent = || final_error(&format!("a header for {} can't be sent", host_of(request.url)));
-        let (agent, method) = (way.agent.clone(), request.method);
+        let method = request.method;
         let body = request.body.to_vec();
         let built = built.body(body).map_err(|_| not_sent())?;
         // Looking up a name and connecting can't be interrupted. They go on in a thread of their own, which has nothing but
@@ -323,13 +344,19 @@ impl Http for Net {
                 Err(RecvTimeoutError::Disconnected) => return Err(Trouble::Lost),
             }
         };
-        let answer = answer.map_err(|error| self.told(&way, request.url, &error))?;
+        let answer = answer.map_err(|error| self.told(request.url, &error))?;
         let (head, body) = answer.into_parts();
         let headers: Headers = (head.headers.iter())
             .filter_map(|(name, value)| Some((name.to_string(), value.to_str().ok()?.to_string())))
             .collect();
         let body = body.into_with_config().limit(u64::MAX).reader();
-        Ok(Response { is_from_elsewhere: false, status: head.status.as_u16(), headers, body: Box::new(Content(body)) })
+        Ok(Response {
+            is_from_elsewhere: false,
+            kept_back: None,
+            status: head.status.as_u16(),
+            headers,
+            body: Box::new(Content(body)),
+        })
     }
 
     fn stop(&self) {
@@ -378,7 +405,6 @@ struct Secure {
     /// None for http.
     tls: Option<Arc<ClientConfig>>,
     proxy: Option<Proxy>,
-    trouble: Arc<Mutex<Option<Refused>>>,
 }
 
 impl std::fmt::Debug for Secure {
@@ -398,49 +424,44 @@ impl<In: Transport> Connector<In> for Secure {
             if let Some(tls) = &proxy.tls {
                 way = Box::new(Tls::begin(tls, &bare_host(&proxy.uri), way, details)?);
             }
-            way = self.tunnel(proxy, way, details)?;
+            way = tunnel(proxy, way, details)?;
         }
         if let Some(tls) = &self.tls {
             way = Box::new(Tls::begin(tls, &bare_host(details.uri), way, details)?);
         }
-        *lock(&self.trouble) = None;
         Ok(Some(way))
     }
 }
 
-impl Secure {
-    /// Asks the proxy for a connection to the server. (Where Git sends the proxy a request for an http address as it is, this
-    /// asks for a connection as well.)
-    fn tunnel(
-        &self,
-        proxy: &Proxy,
-        way: Box<dyn Transport>,
-        details: &ConnectionDetails,
-    ) -> Result<Box<dyn Transport>, ureq::Error> {
-        let port = details.uri.port_u16().unwrap_or(if is_https(details.uri) { 443 } else { 80 });
-        let server = format!("{}:{port}", details.uri.host().unwrap_or_default());
-        let mut way = TransportAdapter::new(way, details.current_time.clone());
-        way.set_timeout(details.timeout);
-        let mut ask = format!("CONNECT {server} HTTP/1.1\r\nHost: {server}\r\n");
-        if let Some(authorization) = &proxy.authorization {
-            ask += &format!("Proxy-Authorization: {authorization}\r\n");
-        }
-        way.write_all(format!("{ask}\r\n").as_bytes())?;
-        // (byte by byte out of a buffer: what comes after the head is the server's)
-        let (mut head, mut byte) = (Vec::new(), [0u8]);
-        while !head.ends_with(b"\r\n\r\n") {
-            if way.read(&mut byte)? == 0 || head.len() >= LONGEST_HEAD {
-                return Err(ureq::Error::ConnectionFailed);
-            }
-            head.push(byte[0]);
-        }
-        let (status, asks) = answer_of(&head);
-        if (200..300).contains(&status) {
-            return Ok(way.into_inner());
-        }
-        *lock(&self.trouble) = Some(Refused::Proxy(proxy.place.clone(), status, asks));
-        Err(ureq::Error::ConnectionFailed)
+/// Asks the proxy for a connection to the server. (Where Git sends the proxy a request for an http address as it is, this
+/// asks for a connection as well.)
+fn tunnel(
+    proxy: &Proxy,
+    way: Box<dyn Transport>,
+    details: &ConnectionDetails,
+) -> Result<Box<dyn Transport>, ureq::Error> {
+    let port = details.uri.port_u16().unwrap_or(if is_https(details.uri) { 443 } else { 80 });
+    let server = format!("{}:{port}", details.uri.host().unwrap_or_default());
+    let mut way = TransportAdapter::new(way, details.current_time.clone());
+    way.set_timeout(details.timeout);
+    let mut ask = format!("CONNECT {server} HTTP/1.1\r\nHost: {server}\r\n");
+    if let Some(authorization) = &proxy.authorization {
+        ask += &format!("Proxy-Authorization: {authorization}\r\n");
     }
+    way.write_all(format!("{ask}\r\n").as_bytes())?;
+    // (byte by byte out of a buffer: what comes after the head is the server's)
+    let (mut head, mut byte) = (Vec::new(), [0u8]);
+    while !head.ends_with(b"\r\n\r\n") {
+        if way.read(&mut byte)? == 0 || head.len() >= LONGEST_HEAD {
+            return Err(ureq::Error::ConnectionFailed);
+        }
+        head.push(byte[0]);
+    }
+    let (status, asks) = answer_of(&head);
+    if (200..300).contains(&status) {
+        return Ok(way.into_inner());
+    }
+    Err(ureq::Error::Other(Box::new(Refused::Proxy(proxy.place.clone(), status, asks))))
 }
 
 /// The status of a proxy's answer (0: there is none) and the names of the ways to sign in.
@@ -519,7 +540,6 @@ struct Verifier {
     port: u16,
     system: System,
     accepted: Mutex<Option<Vec<u8>>>,
-    trouble: Arc<Mutex<Option<Refused>>>,
 }
 
 impl ServerCertVerifier for Verifier {
@@ -532,20 +552,16 @@ impl ServerCertVerifier for Verifier {
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         let judged = judge(self.git.network(), &mut lock(&self.accepted), &self.host, self.port, certificate);
-        let answer = match judged {
+        match judged {
             Ok(Judged::Trusted) => Ok(ServerCertVerified::assertion()),
             Ok(Judged::AskTheSystem) => {
-                self.system.verify_server_cert(certificate, between, name, ocsp, now).map_err(|error| {
+                self.system.verify_server_cert(certificate, between, name, ocsp, now).map_err(|_| {
                     let (host, der) = (self.host.clone(), certificate.to_vec());
-                    (error, Refused::Certificate { host, port: self.port, der })
+                    Refused::Certificate { host, port: self.port, der }.of_tls()
                 })
             }
-            Err(changed) => Err((rustls::Error::General("another certificate".to_string()), Refused::Changed(changed))),
-        };
-        answer.map_err(|(error, refused)| {
-            *lock(&self.trouble) = Some(refused);
-            error
-        })
+            Err(changed) => Err(Refused::Changed(changed).of_tls()),
+        }
     }
 
     fn verify_tls12_signature(
@@ -576,7 +592,6 @@ impl ServerCertVerifier for Verifier {
 struct ProxyVerifier {
     host: String,
     system: System,
-    trouble: Arc<Mutex<Option<Refused>>>,
 }
 
 impl ServerCertVerifier for ProxyVerifier {
@@ -588,9 +603,9 @@ impl ServerCertVerifier for ProxyVerifier {
         ocsp: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        self.system.verify_server_cert(certificate, between, name, ocsp, now).inspect_err(|_| {
-            *lock(&self.trouble) = Some(Refused::ProxyCertificate(self.host.clone()));
-        })
+        self.system
+            .verify_server_cert(certificate, between, name, ocsp, now)
+            .map_err(|_| Refused::ProxyCertificate(self.host.clone()).of_tls())
     }
 
     fn verify_tls12_signature(

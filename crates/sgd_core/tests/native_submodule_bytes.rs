@@ -12,7 +12,7 @@ use support::*;
 
 /// A sandbox and a library with two commits (their ids).
 fn library(name: &str) -> (Sandbox, PathBuf, [String; 2]) {
-    std::fs::write(&environment().global, "[protocol \"file\"]\n\tallow = always\n").unwrap();
+    allow_folders();
     let sb = Sandbox::new(name);
     let far = sb.path("far");
     std::fs::create_dir_all(&far).unwrap();

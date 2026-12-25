@@ -1743,7 +1743,12 @@ fn switching_with_changes_asks_and_stash_and_switch_starts_the_branch_clean(cx: 
     // Switching back (a clean checkout: no prompt) shows the reminder; nothing is applied.
     switch_to(&header, cx, "main");
     header.settle(cx);
-    assert!(header.current_dialog(cx).is_none());
+    let asked = header.current_dialog(cx).map(|dialog| {
+        dialog
+            .downcast::<ConfirmationDialog>()
+            .map(|dialog| dialog.read_with(cx, |dialog, _| dialog.message.to_string()))
+    });
+    assert_eq!(asked, None, "{}", header.error_details(cx));
     assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
     assert!(pump(cx, |cx| stashes.read_with(cx, |s, _| s.from_current_branch() == 1)), "the reminder did not appear");
     assert_eq!(stashes.read_with(cx, |s, _| s.row_caption()), "1 from this branch");
@@ -1819,7 +1824,7 @@ fn bring_changes_that_would_be_overwritten_shows_gits_files_and_offers_to_stash(
 }
 
 #[gpui::test]
-fn a_failed_switch_after_stashing_says_the_changes_are_safe_in_the_stash(cx: &mut TestAppContext) {
+fn a_failed_switch_after_stashing_brings_the_changes_back(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("failswitch");
     let main = init(&sandbox, "failswitch");
     cli(&main, &["branch", "target"]);
@@ -1827,16 +1832,14 @@ fn a_failed_switch_after_stashing_says_the_changes_are_safe_in_the_stash(cx: &mu
     let header = Header::opened(cx, &main);
     switch_to(&header, cx, "target");
     let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
-    // The branch disappears after the dialog opened: the stash is made, the switch fails.
+    // The branch disappears after the dialog opened: the stash is made, the switch fails, the stash comes back.
     cli(&main, &["branch", "-D", "target"]);
     header.accept(cx, &dialog);
     header.settle(cx);
     assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
-    assert_eq!(
-        header.error_summary(cx),
-        "Git did not switch to target. Your changes are safe in the stash “Before switching to target”."
-    );
-    assert_eq!(cli(&main, &["stash", "list"]), "stash@{0}: On main: Before switching to target");
+    assert_eq!(header.error_summary(cx), "fatal: invalid reference: target");
+    assert_eq!(std::fs::read_to_string(main.join("README.md")).unwrap(), "# local edit\n");
+    assert_eq!(cli(&main, &["stash", "list"]), "");
 }
 
 fn a_new_branch_keeps_the_changes_without_asking_on(cx: &mut TestAppContext, native: bool) {
@@ -2119,39 +2122,97 @@ fn stash_and_switch_stashes_nothing_when_the_switch_cannot_go(cx: &mut TestAppCo
     );
 }
 
-/// The switch stops after it wrote a file of `side`; the person takes the dialog's default the second time.
-#[gpui::test]
-#[ignore = "waits for a second switch after one that stopped halfway"]
-fn a_second_stash_and_switch_does_not_stash_the_files_of_the_branch(cx: &mut TestAppContext) {
-    let sandbox = Sandbox::new("halfway");
-    let main = init(&sandbox, "halfway");
-    commit(&sandbox, &main, "file.txt", "main\n", "Main's file");
+/// `side` changes `file.txt`; the switch to it stops after that file was written. The person's README.md is changed.
+fn stopped_halfway(cx: &mut TestAppContext, sandbox: &Sandbox, name: &str) -> (PathBuf, Header) {
+    let main = init(sandbox, name);
+    commit(sandbox, &main, "file.txt", "main\n", "Main's file");
+    cli(&main, &["branch", "other"]);
     cli(&main, &["switch", "--quiet", "-c", "side"]);
-    commit(&sandbox, &main, "file.txt", "side\n", "Side's file");
+    commit(sandbox, &main, "file.txt", "side\n", "Side's file");
+    commit(sandbox, &main, "second.txt", "side\n", "Another one");
     cli(&main, &["switch", "--quiet", "main"]);
     sandbox.write(&main, "README.md", "# mine\n");
     let (header, _git) = Header::opened_on(cx, &main, true);
     switch_to(&header, cx, "side");
     let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
-    sgd_core::native_write::set_failpoint(Some(Box::new(|name: &str| (name == "index:install").then_some(false))));
-    accept_secondary(&header, cx, &dialog);
-    header.settle(cx);
-    sgd_core::native_write::set_failpoint(None);
+    fail_at("index:install", || {
+        accept_secondary(&header, cx, &dialog);
+        header.settle(cx);
+    });
     assert!(header.error_details(cx).contains("stopped halfway"), "{}", header.error_details(cx));
     assert_eq!(cli(&main, &["diff", "--name-only"]), "README.md\nfile.txt");
-
     header.refresh(cx);
-    switch_to(&header, cx, "side");
-    let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
-    header.accept(cx, &dialog);
-    header.settle(cx);
-    assert_eq!(cli(&main, &["branch", "--show-current"]), "side");
-    assert_eq!(cli(&main, &["stash", "show", "--name-only", "stash@{0}"]), "README.md", "the branch's file is in it");
+    (main, header)
 }
 
-/// The stash is made and stops while it takes the changes out of the folder; its message says to stash again.
+fn fail_at<T>(step: &'static str, work: impl FnOnce() -> T) -> T {
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |name: &str| (name == step).then_some(false))));
+    let done = work();
+    sgd_core::native_write::set_failpoint(None);
+    done
+}
+
+/// Whatever branch is chosen after a switch that stopped, the only offer is to finish that one: nothing is stashed.
 #[gpui::test]
-#[ignore = "waits for a stash that is finished instead of made twice"]
+fn after_a_switch_that_stopped_only_finishing_it_is_offered(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("halfway");
+    let (main, header) = stopped_halfway(cx, &sandbox, "halfway");
+    for chosen in ["other", "side"] {
+        switch_to(&header, cx, chosen);
+        let dialog = header.dialog::<ConfirmationDialog>(cx);
+        dialog.read_with(cx, |dialog, _| {
+            assert_eq!(dialog.dialog().title.as_ref(), "Finish switching to side?");
+            assert_eq!(dialog.dialog().primary_text.as_ref(), "Finish switching to side");
+            assert!(dialog.message.contains("The switch to side stopped halfway"), "{}", dialog.message);
+        });
+        if chosen == "other" {
+            header.cancel(cx, &dialog);
+            header.settle(cx);
+            assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
+        } else {
+            header.accept(cx, &dialog);
+            header.settle(cx);
+        }
+        assert_eq!(cli(&main, &["stash", "list"]), "", "{chosen}");
+    }
+    assert!(!header.has_error(cx), "{}", header.error_details(cx));
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "side");
+    assert_eq!(cli(&main, &["status", "--porcelain"]), "M README.md");
+    // and the next switch asks about the person's changes again
+    header.refresh(cx);
+    switch_to(&header, cx, "other");
+    header.dialog::<SwitchWithChangesDialog>(cx);
+}
+
+/// After a kill nobody knows whose an edited file is. "Finish" says so; it doesn't offer a stash, which is refused then.
+#[gpui::test]
+fn a_switch_that_cannot_be_finished_does_not_offer_a_stash(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("halfway_edited");
+    let (main, header) = stopped_halfway(cx, &sandbox, "halfway_edited");
+    let record = main.join(".git").join("sgd-written");
+    let before = std::fs::read_to_string(&record).unwrap();
+    let killed: String = before.lines().filter(|l| !l.starts_with("wrote ")).map(|l| format!("{l}\n")).collect();
+    assert_ne!(killed, before, "the premise");
+    std::fs::write(&record, killed).unwrap();
+    sandbox.write(&main, "file.txt", "edited\n");
+    header.refresh(cx);
+    let title = header.title.read_with(cx, |title, _| title.actions().cloned()).unwrap();
+    title.update(cx, |actions, cx| actions.finish_switch("side".to_string(), cx));
+    header.settle(cx);
+    let asked = header.current_dialog(cx).map(|dialog| {
+        dialog
+            .downcast::<ConfirmationDialog>()
+            .map(|dialog| dialog.read_with(cx, |dialog, _| dialog.message.to_string()))
+    });
+    assert_eq!(asked, None, "{}", header.error_details(cx));
+    assert!(header.error_details(cx).contains("Keep a copy of your version"), "{}", header.error_details(cx));
+    assert_eq!(std::fs::read_to_string(main.join("file.txt")).unwrap(), "edited\n");
+    assert_eq!(cli(&main, &["stash", "list"]), "");
+}
+
+/// The stash is made and stops while it takes the changes out of the folder: a second one is refused with the name of the
+/// first, which holds everything.
+#[gpui::test]
 fn stashing_again_after_a_stop_keeps_all_changes_in_one_stash(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("half_stash");
     let main = init(&sandbox, "half_stash");
@@ -2159,25 +2220,323 @@ fn stashing_again_after_a_stop_keeps_all_changes_in_one_stash(cx: &mut TestAppCo
     sandbox.write(&main, "README.md", "# mine\n");
     sandbox.write(&main, "new.txt", "mine\n");
     let (header, _git) = Header::opened_on(cx, &main, true);
-    for stopped in [true, false] {
+    for (step, said) in [("worktree:writes", "nothing has to be stashed again"), ("", "already holds everything")] {
         switch_to(&header, cx, "side");
         let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
-        if stopped {
-            sgd_core::native_write::set_failpoint(Some(Box::new(|name: &str| {
-                (name == "worktree:writes").then_some(false)
-            })));
-        }
+        fail_at(step, || {
+            header.accept(cx, &dialog);
+            header.settle(cx);
+        });
+        assert!(header.error_details(cx).contains(said), "{}", header.error_details(cx));
+        header.refresh(cx);
+    }
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
+    assert_eq!(cli(&main, &["stash", "list"]).lines().count(), 1);
+    cli(&main, &["reset", "--quiet", "--hard"]);
+    cli(&main, &["clean", "--quiet", "-fd"]);
+    cli(&main, &["stash", "pop", "--quiet"]);
+    assert_eq!(cli(&main, &["status", "--porcelain"]), "M README.md\n?? new.txt");
+}
+
+/// Cancel after the stash was made and before the switch changed a file: no error, and the changes come back. When they can't,
+/// the notice says where they are.
+#[gpui::test]
+fn a_cancel_after_the_stash_brings_the_changes_back_or_names_the_stash(cx: &mut TestAppContext) {
+    for comes_back in [true, false] {
+        let sandbox = Sandbox::new("cancel_stashed");
+        let main = init(&sandbox, "cancel_stashed");
+        cli(&main, &["branch", "side"]);
+        sandbox.write(&main, "README.md", "# mine\n");
+        let (header, _git) = Header::opened_on(cx, &main, true);
+        switch_to(&header, cx, "side");
+        let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
+        let token = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let seen = token.clone();
+        let _watch = cx.update(|cx| {
+            cx.observe(&header.operations, move |tracker, cx| {
+                let running = tracker.read(cx).running().iter().find(|operation| operation.options().exclusive);
+                if let Some(operation) = running {
+                    *seen.borrow_mut() = Some(operation.cancel_token().clone());
+                }
+            })
+        });
+        let stash = main.join(".git/refs/stash");
+        sgd_core::native_write::set_failpoint(Some(Box::new(move |name: &str| {
+            if name == "index:install" && stash.exists() {
+                token.borrow().as_ref().unwrap().cancel();
+            }
+            // (the changes can't come back: it fails before anything of the stash is applied)
+            (name == "stash-apply:checked" && !comes_back).then_some(false)
+        })));
         header.accept(cx, &dialog);
         header.settle(cx);
         sgd_core::native_write::set_failpoint(None);
-        assert_eq!(header.has_error(cx), stopped, "{}", header.error_details(cx));
-        header.refresh(cx);
+        assert!(!header.has_error(cx), "{}", header.error_details(cx));
+        let notice = header.notice(cx).unwrap_or_default();
+        let said = if comes_back {
+            "Switch cancelled. Your changes are back."
+        } else {
+            "Cancelled. Your changes are in the stash “"
+        };
+        assert!(notice.starts_with(said), "{notice}");
+        assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
+        let left = (cli(&main, &["status", "--porcelain"]), cli(&main, &["stash", "list"]).lines().count());
+        assert_eq!(left, if comes_back { ("M README.md".to_string(), 0) } else { (String::new(), 1) });
     }
-    assert_eq!(cli(&main, &["branch", "--show-current"]), "side");
-    assert_eq!(
-        cli(&main, &["stash", "show", "--include-untracked", "--name-only", "stash@{0}"]),
-        "README.md\nnew.txt",
-        "the newest stash holds a part:\n{}",
-        cli(&main, &["stash", "list"])
-    );
+}
+
+// ---- A switch that needs large files (Git LFS) from a server: whatever ends the download, the person's changes are where
+// they were.
+
+/// The large file of `side`, and its id.
+const LARGE: &str = "large content\n";
+const LARGE_ID: &str = "ca27f3a1fa46b52b9b770c0f09ec44d48b0f6a1e6b0c8955b8ac1976b6d6c3cb";
+/// `ann:not-a-real-password`, as Basic has them.
+const LARGE_SIGN_IN: &str = "basic yw5uom5vdc1hlxjlywwtcgfzc3dvcmq=";
+
+#[derive(Clone, Copy, PartialEq)]
+enum LargeServer {
+    /// The server does not have the file.
+    Gone,
+    /// It begins to send the file and stops.
+    Stalls,
+    /// It wants a sign-in first.
+    SignIn,
+}
+
+/// A Git LFS server on this machine. The flag says that the file itself has been asked for.
+fn large_file_server(mode: LargeServer) -> (u16, Arc<std::sync::atomic::AtomicBool>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+    let flag = asked.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let flag = flag.clone();
+            std::thread::spawn(move || -> Option<()> {
+                let mut to = stream.try_clone().ok()?;
+                let mut from = BufReader::new(stream);
+                loop {
+                    let mut line = String::new();
+                    if from.read_line(&mut line).ok()? == 0 {
+                        return None;
+                    }
+                    let path = line.split_whitespace().nth(1)?.to_string();
+                    let (mut length, mut signed_in) = (0, false);
+                    loop {
+                        let mut header = String::new();
+                        from.read_line(&mut header).ok()?;
+                        let header = header.trim_end().to_ascii_lowercase();
+                        let Some((name, value)) = header.split_once(':') else { break };
+                        length = if name == "content-length" { value.trim().parse().ok()? } else { length };
+                        signed_in |= name == "authorization" && value.trim() == LARGE_SIGN_IN;
+                    }
+                    from.read_exact(&mut vec![0; length]).ok()?;
+                    let mut answer = |status: &str, extra: &str, body: &str, length: usize| {
+                        write!(to, "HTTP/1.1 {status}\r\n{extra}Content-Length: {length}\r\n\r\n{body}").ok()
+                    };
+                    let json = "Content-Type: application/vnd.git-lfs+json\r\n";
+                    if mode == LargeServer::SignIn && !signed_in {
+                        let extra = format!("{json}WWW-Authenticate: Basic realm=\"x\"\r\n");
+                        answer("401 No", &extra, "{}", 2)?;
+                    } else if path.ends_with("/objects/batch") {
+                        let what = match mode {
+                            LargeServer::Gone => "\"error\":{\"code\":404,\"message\":\"gone\"}".to_string(),
+                            _ => format!(
+                                "\"size\":{},\"actions\":{{\"download\":{{\"href\":\"http://127.0.0.1:{port}/object\"}}}}",
+                                LARGE.len()
+                            ),
+                        };
+                        let body =
+                            format!("{{\"transfer\":\"basic\",\"objects\":[{{\"oid\":\"{LARGE_ID}\",{what}}}]}}");
+                        answer("200 OK", json, &body, body.len())?;
+                    } else if path == "/object" {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        if mode == LargeServer::Stalls {
+                            answer("200 OK", "", &LARGE[..3], LARGE.len())?;
+                            std::thread::sleep(std::time::Duration::from_secs(20));
+                            return None;
+                        }
+                        answer("200 OK", "", LARGE, LARGE.len())?;
+                    } else {
+                        answer("404 Not Found", json, "{}", 2)?;
+                    }
+                }
+            });
+        }
+    });
+    (port, asked)
+}
+
+/// `main` and `side`; `side` has a large file, which only the server at `port` can give, and a file of its own that is
+/// ignored on `main`. With `changes`, the person has a staged, an unstaged and a new file on `main`.
+fn a_branch_with_a_large_file(sandbox: &Sandbox, port: u16, changes: bool) -> PathBuf {
+    let main = init(sandbox, "large");
+    sandbox.write(&main, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
+    commit(sandbox, &main, ".gitignore", "*.local\n", "Large files");
+    cli(&main, &["switch", "--quiet", "-c", "side"]);
+    // (no filter is set up yet, so the pointer is stored as it is written)
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{LARGE_ID}\nsize {}\n", LARGE.len());
+    commit(sandbox, &main, "big.bin", &pointer, "Side");
+    cli(&main, &["switch", "--quiet", "main"]);
+    cli(&main, &["remote", "add", "origin", &format!("http://127.0.0.1:{port}/r.git")]);
+    if changes {
+        sandbox.write(&main, "staged.txt", "staged\n");
+        cli(&main, &["add", "staged.txt"]);
+        sandbox.write(&main, "README.md", "# unstaged\n");
+        sandbox.write(&main, "new.txt", "new\n");
+    }
+    for (key, value) in [("filter.lfs.process", "git-lfs filter-process"), ("filter.lfs.required", "true")] {
+        cli(&main, &["config", key, value]);
+    }
+    main
+}
+
+/// HEAD, what is changed and how, what the changed files hold, and the stashes.
+fn as_left(main: &Path) -> (String, String, Vec<Option<String>>, String) {
+    let held = ["README.md", "staged.txt", "new.txt"].map(|name| std::fs::read_to_string(main.join(name)).ok());
+    (
+        cli(main, &["branch", "--show-current"]),
+        cli(main, &["status", "--porcelain"]),
+        held.to_vec(),
+        cli(main, &["stash", "list"]),
+    )
+}
+
+/// Switches to `side`: a switch without changes, "Stash and switch" or "Bring changes".
+fn switch_needing_large(header: &Header, cx: &mut TestAppContext, changes: bool, bring: bool) {
+    switch_to(header, cx, "side");
+    if changes {
+        let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
+        if bring {
+            accept_secondary(header, cx, &dialog);
+        } else {
+            header.accept(cx, &dialog);
+        }
+    }
+}
+
+const WAYS: [(&str, bool, bool); 3] = [("clean", false, false), ("stash", true, false), ("bring", true, true)];
+
+#[gpui::test]
+fn a_large_file_that_cannot_be_downloaded_leaves_the_changes_in_place(cx: &mut TestAppContext) {
+    for (way, changes, bring) in WAYS {
+        let sandbox = Sandbox::new(&format!("largegone{way}"));
+        let main = a_branch_with_a_large_file(&sandbox, large_file_server(LargeServer::Gone).0, changes);
+        let before = as_left(&main);
+        let (header, _git) = Header::opened_on(cx, &main, true);
+        switch_needing_large(&header, cx, changes, bring);
+        header.settle(cx);
+        assert!(header.has_error(cx), "{way}");
+        let said = header.error_details(cx);
+        assert!(said.contains("big.bin") && said.contains("Nothing was changed"), "{way}: {said}");
+        assert_eq!(as_left(&main), before, "{way}");
+    }
+}
+
+#[gpui::test]
+fn a_cancelled_download_of_a_large_file_leaves_the_changes_in_place(cx: &mut TestAppContext) {
+    for (way, changes, bring) in WAYS {
+        let sandbox = Sandbox::new(&format!("largestop{way}"));
+        let (port, asked) = large_file_server(LargeServer::Stalls);
+        let main = a_branch_with_a_large_file(&sandbox, port, changes);
+        let before = as_left(&main);
+        let (header, _git) = Header::opened_on(cx, &main, true);
+        // The download runs on the test thread: the token the Cancel button cancels is cancelled from another one.
+        let done = Rc::new(std::cell::Cell::new(false));
+        let _cancel = cx.update(|cx| {
+            cx.subscribe(&header.operations, move |tracker, _: &sgd_workspace::operations::OperationEvent, cx| {
+                let running = tracker.read(cx).running().iter().find(|op| op.text().contains("witch"));
+                if let Some(operation) = running.filter(|_| !done.replace(true)) {
+                    let (token, asked) = (operation.cancel_token().clone(), asked.clone());
+                    std::thread::spawn(move || {
+                        while !asked.load(std::sync::atomic::Ordering::SeqCst) {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        token.cancel();
+                    });
+                }
+            })
+        });
+        switch_needing_large(&header, cx, changes, bring);
+        header.settle(cx);
+        assert!(!header.has_error(cx), "{way}: {}", header.error_details(cx));
+        assert_eq!(header.notice(cx).as_deref(), Some("Switch cancelled. Nothing was changed."), "{way}");
+        assert_eq!(as_left(&main), before, "{way}");
+    }
+}
+
+#[gpui::test]
+fn a_sign_in_for_a_large_file_is_asked_before_anything_is_stashed(cx: &mut TestAppContext) {
+    for (way, changes, bring) in WAYS {
+        for sign_in in [false, true] {
+            let what = format!("{way}, signing in: {sign_in}");
+            let sandbox = Sandbox::new(&format!("largesign{way}{sign_in}"));
+            let main = a_branch_with_a_large_file(&sandbox, large_file_server(LargeServer::SignIn).0, changes);
+            let before = as_left(&main);
+            let (header, _git) = Header::opened_on(cx, &main, true);
+            switch_needing_large(&header, cx, changes, bring);
+            let dialog = header.dialog::<sgd_workspace::signin::CredentialsDialog>(cx);
+            assert_eq!(as_left(&main), before, "{what}: while the question is open");
+            if !sign_in {
+                header.cancel(cx, &dialog);
+                header.settle(cx);
+                assert!(!header.has_error(cx), "{what}: {}", header.error_details(cx));
+                assert_eq!(header.notice(cx).as_deref(), Some("Switch cancelled. Nothing was changed."), "{what}");
+                assert_eq!(as_left(&main), before, "{what}");
+                continue;
+            }
+            dialog.update(cx, |dialog, _| {
+                dialog.set_username("ann");
+                dialog.set_secret(sgd_workspace::secret::Secret::from_text("not-a-real-password"));
+                dialog.set_save(false);
+            });
+            header.accept(cx, &dialog);
+            header.settle(cx);
+            assert!(!header.has_error(cx), "{what}: {}", header.error_details(cx));
+            assert_eq!(cli(&main, &["branch", "--show-current"]), "side", "{what}");
+            assert_eq!(std::fs::read_to_string(main.join("big.bin")).unwrap(), LARGE, "{what}");
+            assert_eq!(cli(&main, &["stash", "list"]).lines().count(), usize::from(changes && !bring), "{what}");
+        }
+    }
+}
+
+/// The download goes, the changes are stashed, and then the switch is refused (an ignored file is in the way): the changes
+/// come back, staged as they were.
+#[gpui::test]
+fn a_switch_that_fails_after_the_stash_brings_the_changes_back(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("largeback");
+    let (port, _) = large_file_server(LargeServer::SignIn);
+    let main = a_branch_with_a_large_file(&sandbox, port, false);
+    for (key, value) in [("filter.lfs.process", ""), ("filter.lfs.required", "false")] {
+        cli(&main, &["config", key, value]);
+    }
+    cli(&main, &["switch", "--quiet", "side"]);
+    sandbox.write(&main, "my.local", "side\n");
+    cli(&main, &["add", "--force", "my.local"]);
+    cli(&main, &["commit", "--quiet", "-m", "A file that main ignores"]);
+    cli(&main, &["switch", "--quiet", "main"]);
+    cli(&main, &["config", "--unset", "remote.origin.url"]);
+    // the large file is here already, so the switch asks nobody
+    let store = main.join(".git/lfs/objects").join(&LARGE_ID[..2]).join(&LARGE_ID[2..4]);
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join(LARGE_ID), LARGE).unwrap();
+    for (key, value) in [("filter.lfs.process", "git-lfs filter-process"), ("filter.lfs.required", "true")] {
+        cli(&main, &["config", key, value]);
+    }
+    sandbox.write(&main, "my.local", "mine\n");
+    sandbox.write(&main, "staged.txt", "staged\n");
+    cli(&main, &["add", "staged.txt"]);
+    sandbox.write(&main, "README.md", "# unstaged\n");
+    sandbox.write(&main, "new.txt", "new\n");
+    let before = as_left(&main);
+    let (header, _git) = Header::opened_on(cx, &main, true);
+    switch_needing_large(&header, cx, true, false);
+    header.settle(cx);
+    assert!(header.has_error(cx));
+    let said = header.error_details(cx);
+    assert!(said.contains("my.local") && !said.contains("stash"), "{said}");
+    assert_eq!(as_left(&main), before);
+    assert_eq!(std::fs::read_to_string(main.join("my.local")).unwrap(), "mine\n");
 }

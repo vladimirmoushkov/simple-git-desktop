@@ -425,6 +425,12 @@ fn a_name_that_is_taken_in_the_repository_is_answered_as_by_git() {
                 let answer = side.init("r");
                 (answer.is_ok(), brought(&side.place.join("r").join(".git")), brought(&outside))
             });
+            // (a known difference: macOS makes the folder that such a link names, so Git copies to a place outside the repository)
+            if cfg!(target_os = "macos") && *taken == "to-nowhere" && theirs.0 && !ours.0 {
+                assert_eq!(theirs.1, ours.1);
+                assert!(!ours.2.iter().any(|found| found.starts_with("nowhere")), "{:?}", ours.2);
+                continue;
+            }
             assert_eq!(theirs, ours, "{}, {taken}", template.display());
             answers.insert((theirs.0, theirs.2.len()));
         }

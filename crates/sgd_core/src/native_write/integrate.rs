@@ -1,4 +1,4 @@
-//! `git merge --ff --no-edit -- refs/heads/<source>` without a Git program: up to date, fast-forward, a merge commit,
+//! `git merge --ff --no-edit -- <name>` (`merge_state::name_of_branch`) without a Git program: up to date, fast-forward, a merge commit,
 //! and a merge that stops on conflicts (the files with markers, the index with its stages, `MERGE_HEAD` and the rest).
 //!
 //! The merge is computed in memory by [`merge_compute`](super::merge_compute) (what it cannot answer exactly like Git is
@@ -20,7 +20,7 @@ use super::guards;
 use super::head::HeadLock;
 use super::hooks::{HookSet, RefTransaction, Strength};
 use super::identity::{self, Ident, Role};
-use super::index_txn::IndexTxn;
+use super::index_txn::{IndexTxn, SeenIndex};
 use super::interrupted_merge::{Pending, Plan};
 use super::merge_compute::{BuiltIn, Computed, MergedEntry, compute};
 use super::merge_state::{self, Labels, MergeStop, Style};
@@ -484,7 +484,6 @@ pub(super) fn land_changes(
 ) -> Result<Landed> {
     let request =
         MoveRequest { git, location, operation, wording, changes, reading: crate::lfs::store::Reading::new(cancel) };
-    let seen = repo.index().map_err(|e| super::fatal(&e))?;
     // Git's merge writes `AUTO_MERGE` before it looks at the files, but leaves none behind when an untracked file is in
     // the way; a refusal for changes to tracked files leaves it (a cherry-pick leaves none). Its tree is not Git's there
     // (Git's holds the person's changed files, with nothing that the merge adds): nothing reads it, and the twin tests
@@ -507,16 +506,19 @@ pub(super) fn land_changes(
         result
     };
     // (not in a sparse checkout, as in a switch)
-    let first = match sparse_move::is_on(repo, operation)? {
-        true => None,
-        false => Some(proved(worktree_guard::prove_move(&request, repo, &seen), &mut question)?),
+    let (first, seen) = match sparse_move::is_on(repo, operation)? {
+        true => (None, None),
+        false => {
+            let seen = SeenIndex::read(repo, operation)?;
+            (Some(proved(worktree_guard::prove_move(&request, repo, seen.index()), &mut question)?), Some(seen))
+        }
     };
     cancel.check()?;
     // (before the index is locked: the hook may look at it)
     if let Some(question) = question.as_mut() {
         question.ask()?;
     }
-    let mut txn = IndexTxn::begin(&super::resolved_folder(repo.path()), operation)?;
+    let mut txn = IndexTxn::begin_seen(&super::resolved_folder(repo.path()), operation, seen)?;
     let border = Border::plan(&txn, changes, operation)?;
     let token = match first.filter(|first| border.is_none() && first.still_valid(&txn.index)) {
         Some(first) => first,
@@ -718,7 +720,7 @@ fn merge_failed(error: anyhow::Error) -> anyhow::Error {
     git_error(format!("{}\nMerge with strategy ort failed.", error.to_string().trim_end()), 2)
 }
 
-/// `git merge --ff --no-edit -- refs/heads/<source>` into the checked-out `branch` at `expected_head`.
+/// `git merge --ff --no-edit -- <name>` (`merge_state::name_of_branch`) into the checked-out `branch` at `expected_head`.
 pub fn merge_branch(
     git: &Git,
     location: &RepositoryLocation,
@@ -791,11 +793,13 @@ fn merge_branch_run(
         return Err(unsupported_error(OP.to_string(), refusal.to_string()));
     }
     let their_ref = format!("refs/heads/{source}");
+    // (before anything is written: `ORIG_HEAD` is a name Git would look up)
+    let their_name = merge_state::name_of_branch(&repo, source);
     let theirs = repo
         .refname_to_id(&their_ref)
         .ok()
         .and_then(|id| repo.find_commit(id).ok().map(|c| c.id()))
-        .ok_or_else(|| git_error(format!("merge: {their_ref} - not something we can merge"), 1))?;
+        .ok_or_else(|| git_error(format!("merge: {their_name} - not something we can merge"), 1))?;
     let head_id = expected;
     if leads_to(&repo, head_id, theirs, cancel)? {
         // "Already up to date.": Git still leaves ORIG_HEAD at HEAD
@@ -818,7 +822,17 @@ fn merge_branch_run(
     if leads_to(&repo, theirs, head_id, cancel)? {
         *saved = Some(std::fs::read(repo.path().join("ORIG_HEAD")).ok());
         return fast_forward(
-            git, location, &repo, &mut hooks, branch, head_id, theirs, &their_ref, &who, progress, cancel,
+            git,
+            location,
+            &repo,
+            &mut hooks,
+            branch,
+            head_id,
+            theirs,
+            &their_name,
+            &who,
+            progress,
+            cancel,
         );
     }
     guards::refuse_sparse_checkout(&repo, OP)?;
@@ -857,7 +871,7 @@ fn merge_branch_run(
         if git_brings_back_its_stash(git, &repo, OP)
             && let Ok(Ok(computed)) = compute(&repo, head_id, theirs)
         {
-            let labels = Labels::for_merge(&their_ref, computed.bases.first().copied(), computed.bases.len() > 1, 7);
+            let labels = Labels::for_merge(&their_name, computed.bases.first().copied(), computed.bases.len() > 1, 7);
             if let Ok(worked) = worked_tree(&repo, &computed, &labels, merge_state::conflict_style(&repo), OP) {
                 let _ = RefTransaction::creation(worked.tree, "AUTO_MERGE").around(&mut hooks, cancel, || {
                     write_state_file(repo.path(), "AUTO_MERGE", format!("{}\n", worked.tree).as_bytes())
@@ -870,7 +884,7 @@ fn merge_branch_run(
                 old: head_id,
                 new: head_id,
                 who: &who,
-                message: &format!("merge {their_ref}: updating HEAD"),
+                message: &format!("merge {their_name}: updating HEAD"),
             });
         }
         let list: String = staged.iter().map(|p| format!("  {p}\n")).collect();
@@ -896,7 +910,7 @@ fn merge_branch_run(
     let style = merge_state::conflict_style(&repo);
     let several = computed.bases.len() > 1;
     let base_short = computed.bases.first().copied();
-    let labels = Labels::for_merge(&their_ref, base_short, several, 7);
+    let labels = Labels::for_merge(&their_name, base_short, several, 7);
     let worked = worked_tree(&repo, &computed, &labels, style, OP)?;
     let stages: Vec<&MergedEntry> = worked.stages.iter().collect();
     cancel.check()?;
@@ -909,8 +923,8 @@ fn merge_branch_run(
         )?;
     }
     let comment = merge_state::comment_character(&repo);
-    let message = merge_state::merge_message(&their_ref, Some(branch))
-        + &merge_state::merged_commits(&repo, OP, &their_ref, [head_id, theirs], listed)?;
+    let message = merge_state::merge_message(&their_name, Some(branch))
+        + &merge_state::merged_commits(&repo, OP, &their_name, [head_id, theirs], listed)?;
     let message = if computed.is_clean() {
         message
     } else {
@@ -975,7 +989,7 @@ fn merge_branch_run(
         branch,
         head_id,
         theirs,
-        &their_ref,
+        &their_name,
         &message,
         worked.tree,
         &who,
@@ -1044,7 +1058,7 @@ fn fast_forward(
     branch: &str,
     head_id: Oid,
     theirs: Oid,
-    their_ref: &str,
+    their_name: &str,
     who: &Ident,
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
@@ -1076,7 +1090,7 @@ fn fast_forward(
         let _ =
             question.hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, cancel);
     }
-    move_branch(repo, branch, head_id, theirs, who, &format!("merge {their_ref}: Fast-forward"))
+    move_branch(repo, branch, head_id, theirs, who, &format!("merge {their_name}: Fast-forward"))
         .map_err(|error| {
             not_moved(error, "the files and the index are already those of the other branch. Merge it again to finish")
         })
@@ -1184,7 +1198,7 @@ fn finish_merge(
     branch: &str,
     head_id: Oid,
     theirs: Oid,
-    their_ref: &str,
+    their_name: &str,
     message: &str,
     tree_id: Oid,
     who: &Ident,
@@ -1272,7 +1286,7 @@ fn finish_merge(
     let new_id =
         signing::create_commit(repo, signer, &new, true, Waiting { progress, cancellable_after: false, cancel })
             .map_err(|error| if signer.is_some() { not_committed(&git_dir, &error) } else { error })?;
-    let reflog = format!("merge {their_ref}: Merge made by the 'ort' strategy.");
+    let reflog = format!("merge {their_name}: Merge made by the 'ort' strategy.");
     let moved = RefTransaction::head_update(Some(head_id), new_id, &format!("refs/heads/{branch}")).around(
         hooks,
         cancel,

@@ -51,8 +51,8 @@ const NOTICES_PER_PATH: usize = 8;
 /// Removes `paths` (relative to `workdir`, `/` between parts) as described in the module's text. Nothing here fails as
 /// a whole: the answer says path by path what happened.
 ///
-/// To delete new files that a person has picked, ask `same_names::tracked_otherwise` first: on macOS a new name can be the
-/// tracked file under another spelling of its accents, whose changes are nowhere else.
+/// To delete new files that a person has picked, ask `same_names::tracked_otherwise` first: a new name can be a
+/// tracked file under another spelling, whose changes are nowhere else.
 pub fn remove_untracked(workdir: &Path, paths: &[String]) -> Removal {
     let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
     remove_untracked_in(workdir, &paths, None)

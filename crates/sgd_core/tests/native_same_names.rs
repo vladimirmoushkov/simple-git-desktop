@@ -83,8 +83,7 @@ fn a_new_worktree_keeps_every_name() {
 
 #[test]
 fn a_new_submodule_keeps_every_name() {
-    std::fs::write(&environment().global, "[protocol \"file\"]\n\tallow = always\n[core]\n\tignorecase = true\n")
-        .unwrap();
+    set_global("[protocol \"file\"]\n\tallow = always\n[core]\n\tignorecase = true\n");
     for (name, files) in CASES {
         let sandbox = Sandbox::new(&format!("same_submodule_{name}"));
         let far = sandbox.path("far");
@@ -105,7 +104,7 @@ fn a_new_submodule_keeps_every_name() {
         assert_eq!(theirs[0].lines().count(), files.len() + 2, "{name}: {}", theirs[0]);
         assert_eq!(ours, theirs, "{name} (right: Git's)");
     }
-    std::fs::write(&environment().global, "").unwrap();
+    set_global("");
 }
 
 /// A clone made by Git, with `core.ignorecase` on, of a repository with every name of `PAIRS` twice. `side` changes one

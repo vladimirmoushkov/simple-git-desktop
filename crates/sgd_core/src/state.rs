@@ -218,6 +218,22 @@ impl Git {
         action().map_err(|error| crate::errors::match_limit_in(write.name(), error))
     }
 
+    /// The same for an operation that writes files and may first need large files from a server ([`crate::lfs::bring`]): it runs
+    /// again from its start when they are here. The download holds the lock too. (To let other writes go on meanwhile, only the
+    /// two calls here change places.)
+    pub(crate) fn in_write_lock_with_large_files<T>(
+        &self,
+        location: &RepositoryLocation,
+        write: WriteKind,
+        cancel: &Cancel,
+        progress: Option<&dyn Fn(crate::progress::Progress)>,
+        action: impl FnMut(crate::lfs::bring::Round<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.in_write_lock_with_progress(location, write, cancel, progress, None, || {
+            crate::lfs::bring::rounds(self, location, progress, cancel, action)
+        })
+    }
+
     /// True while a write holds the repository's write lock (for tests and diagnostics).
     pub fn write_in_progress(&self, location: &RepositoryLocation) -> bool {
         let key = key_of(&location.common_directory.to_string_lossy());

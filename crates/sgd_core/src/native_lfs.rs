@@ -13,10 +13,8 @@
 //! for Git by the size in the index entry, before any filter: the caller asks that first (`native_stale`).
 //! Staging stays refused: it has to store the content first.
 
-use crate::lfs::pointer;
-use sha2::{Digest, Sha256};
+use crate::lfs::{pointer, store};
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -178,28 +176,16 @@ pub(crate) fn key(directory: &Path, path: &str) -> String {
 
 /// The SHA-256 of a file, read in chunks; None when `stop` turns true or the file cannot be read.
 pub(crate) fn sha256(file: &Path, stop: &dyn Fn() -> bool) -> Option<String> {
-    let mut reader = std::fs::File::open(file).ok()?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 256 * 1024];
-    loop {
-        if stop() {
-            return None;
-        }
-        let read = reader.read(&mut buffer).ok()?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Some(pointer::hex(&hasher.finalize()))
+    store::copy(std::fs::File::open(file).ok()?, &mut std::io::sink(), stop).ok().map(|(oid, _)| oid)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lfs::digest;
 
     fn pointer_text(content: &[u8]) -> String {
-        pointer::text(&pointer::hex(&Sha256::digest(content)), content.len() as u64)
+        pointer::text(&digest::of(content), content.len() as u64)
     }
 
     fn folder(name: &str) -> std::path::PathBuf {

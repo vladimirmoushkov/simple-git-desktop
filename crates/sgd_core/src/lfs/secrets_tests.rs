@@ -31,7 +31,7 @@ impl Http for Table {
         self.sent.lock().unwrap().push((request.url.to_string(), request.headers.clone()));
         let (_, answer) = self.answers.iter().find(|(url, _)| *url == request.url).expect("an address nobody named");
         let (status, headers, body) = answer(&request.headers);
-        Ok(Response { is_from_elsewhere: false, status, headers, body: Box::new(body.as_bytes()) })
+        Ok(Response { is_from_elsewhere: false, kept_back: None, status, headers, body: Box::new(body.as_bytes()) })
     }
 }
 
@@ -323,6 +323,77 @@ fn the_reason_for_one_object_is_ours_and_shows_no_secret() {
     }
 }
 
+/// The person set a header for the server that has the objects. It is not sent there, and where that server turns us away,
+/// the message says so. A header for every server, or another answer, is no reason to speak of it.
+#[test]
+fn a_header_that_was_kept_back_is_named_where_the_server_turns_us_away() {
+    use super::{fetch, pointer::Pointer, store::Store};
+    let (href, note) = ("https://store.test/o/1?signature=abc", "you set for store.test");
+    let oid = "ab".repeat(32);
+    let value = format!("X-Key: {TOKEN}");
+    for (setting, status, noted) in [
+        ("http.https://store.test/.extraHeader", 401, true),
+        ("http.https://store.test/.extraHeader", 403, true),
+        ("http.https://store.test/.extraHeader", 404, false),
+        ("http.extraHeader", 403, false),
+        ("http.https://home.test/.extraHeader", 403, false),
+    ] {
+        let body = format!(
+            "{{\"objects\":[{{\"oid\":\"{oid}\",\"size\":5,\"actions\":{{\"download\":{{\"href\":\"{href}\"}}}}}}]}}"
+        );
+        let kind = vec![header("Content-Type", "application/vnd.git-lfs+json")];
+        let answers = vec![(BATCH, always((200, kind, body.leak()))), (href, always((status, vec![], "")))];
+        let case = Case::new("kept-back", answers);
+        let config = case.config(&[(setting, &value)]);
+        let client = Client::new(&case.git, &config, "origin", &case.endpoint, &case.table).unwrap();
+        let wanted = [fetch::Missing {
+            pointer: Pointer { oid: oid.clone(), size: 5, extended: false },
+            path: "a.bin".to_string(),
+        }];
+        let store = Store::of(&case.folder.join(".git"));
+        let fetched = fetch::fetch(&client, &store, &wanted, None, 1, &crate::Cancel::new(), &|_, _| {}).unwrap();
+        let why = &fetched.failed[0].1;
+        assert_eq!(why.contains(note), noted, "{setting} {status}: {why}");
+        assert!(why.contains(&status.to_string()) && !why.contains(TOKEN) && !why.contains("X-Key"), "{why}");
+        case.nothing_went_elsewhere(&[TOKEN]);
+    }
+    for status in [401, 403] {
+        let case = Case::new(
+            "kept-back",
+            vec![(BATCH, moved("https://store.test/b")), ("https://store.test/b", always((status, vec![], "")))],
+        );
+        let config = case.config(&[("http.https://store.test/.extraHeader", &value)]);
+        let client = Client::new(&case.git, &config, "origin", &case.endpoint, &case.table).unwrap();
+        let said = text_of(client.batch("{}").unwrap_err());
+        assert!(said.contains(note) && !said.contains(TOKEN), "{status}: {said}");
+        case.nothing_went_elsewhere(&[TOKEN]);
+    }
+}
+
+/// The sign-in that is there is not sent to a server that could not use it, and the person is not asked for another.
+#[test]
+fn a_server_that_wants_a_windows_account_is_refused_by_name() {
+    let ask = |ways: &[&str]| -> Reply {
+        always((401, ways.iter().map(|way| header("WWW-Authenticate", way)).collect(), ""))
+    };
+    for ways in [&["NTLM"][..], &["Negotiate"], &["Negotiate", "NTLM"]] {
+        let case = Case::new("windows", vec![(BATCH, ask(ways))]);
+        case.sign_in();
+        let config = case.config(&[]);
+        let client = Client::new(&case.git, &config, "origin", &case.endpoint, &case.table).unwrap();
+        let said = text_of(client.batch("{}").unwrap_err());
+        assert!(said.contains("home.test") && said.contains("Windows account"), "{ways:?}: {said}");
+        assert_eq!((case.sent().len(), authorization(&case.sent()[0].1)), (1, None), "{ways:?}");
+    }
+    // (one that takes a password too gets it)
+    let case = Case::new("windows", vec![(BATCH, ask(&["NTLM", "Basic realm=\"x\""]))]);
+    case.sign_in();
+    let config = case.config(&[]);
+    let client = Client::new(&case.git, &config, "origin", &case.endpoint, &case.table).unwrap();
+    assert!(client.batch("{}").is_err());
+    assert!(authorization(&case.sent()[1].1).is_some());
+}
+
 /// The question says that it is for large files, and who asks. Of an address in the repository's `.lfsconfig` it has the server
 /// only, by the name that is connected to: no path and no user name, which are a stranger's words. The answer is found again.
 #[test]
@@ -358,6 +429,160 @@ fn the_question_for_a_sign_in_says_who_asks() {
         assert!(asks.username.is_none() && !asks.username_locked);
         case.git.set_session_credential(&asks.url, "ann", PASSWORD);
         assert!(client.batch("{}").is_ok(), "{remote}");
+    }
+}
+
+/// Sign-ins that are saved, by the name of their service.
+#[derive(Debug)]
+struct Saved(&'static [&'static str]);
+
+impl CredentialStore for Saved {
+    fn find(&self, service: &str) -> Result<Option<StoredCredential>, String> {
+        let one = || StoredCredential { username: "ann".to_string(), secret: PASSWORD.to_string() };
+        Ok(self.0.contains(&service).then(one))
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<(String, StoredCredential)>, String> {
+        let fitting = self.0.iter().filter(|name| name.starts_with(prefix));
+        Ok(fitting.filter_map(|name| Some((name.to_string(), self.find(name).ok()??))).collect())
+    }
+}
+
+/// A saved sign-in goes to a server that the repository's `.lfsconfig` names only where it was saved for that very origin:
+/// not from HTTPS to HTTP, not to another port, and not to another host.
+#[test]
+fn a_saved_sign_in_goes_to_a_server_of_the_repository_only_at_its_own_origin() {
+    for (saved, remote, batch, sent) in [
+        (&["https://home.test"][..], "https://remote.test/r.git", "https://home.test/r/objects/batch", true),
+        (&["https://ann@home.test"], "https://remote.test/r.git", "https://home.test/r/objects/batch", true),
+        (
+            &["https://home.test", "https://ann@home.test"],
+            "http://remote.test/r.git",
+            "http://home.test/r/objects/batch",
+            false,
+        ),
+        (
+            &["http://home.test", "http://ann@home.test"],
+            "https://remote.test/r.git",
+            "https://home.test/r/objects/batch",
+            false,
+        ),
+        (
+            &["https://home.test", "https://ann@home.test"],
+            "https://remote.test/r.git",
+            "https://home.test:8443/r/objects/batch",
+            false,
+        ),
+        (
+            &["https://remote.test", "https://ann@remote.test"],
+            "https://remote.test/r.git",
+            "https://home.test/r/objects/batch",
+            false,
+        ),
+    ] {
+        let mut case = Case::new("own-origin", vec![(batch, signed_in())]);
+        case.git.set_credential_store(std::sync::Arc::new(Saved(saved)));
+        let config = case.config(&[]);
+        let file = format!("[lfs]\n\turl = {}\n", batch.strip_suffix("/objects/batch").unwrap());
+        case.endpoint = super::endpoint::of(&config().unwrap(), Some(file.as_bytes()), "origin", remote).unwrap();
+        assert!(case.endpoint.asked_by_repository);
+        let client = Client::new(&case.git, &config, "origin", &case.endpoint, &case.table).unwrap();
+        let answer = client.batch("{}");
+        assert_eq!(answer.is_ok(), sent, "{saved:?} {batch}");
+        assert_eq!(case.sent().iter().any(|(_, headers)| authorization(headers).is_some()), sent, "{saved:?} {batch}");
+        if let Err(NoBatch::Failed(failed)) = answer {
+            assert!(crate::needs_sign_in(&failed.error).is_some(), "{batch}");
+        }
+    }
+}
+
+/// A header for every server is not for one that only the repository's `.lfsconfig` leads to: it goes there when the person set it
+/// for that server, when an own setting names that server, or when it is the remote's. Where it was kept back, the
+/// messages say so and name the setting, and show neither the header's name nor its value.
+#[test]
+fn a_header_for_every_server_does_not_go_to_one_that_only_the_repository_names() {
+    use super::{fetch, pointer::Pointer, store::Store};
+    let (remote, home) = ("https://remote.test/r.git", "https://home.test/r.git");
+    let named = "http.https://home.test/.extraHeader";
+    let wide = "http.https://*.test/.extraHeader";
+    let general = "http.extraHeader";
+    let (lfs_url, own_lfs_url) = (format!("{HOME}/r.git/info/lfs"), format!("{HOME}/own"));
+    let own_batch = "https://home.test/own/objects/batch";
+    let key = format!("X-Key: {TOKEN}");
+    let bearer = format!("Authorization: Bearer {TOKEN}");
+    let none: Vec<(&str, &str)> = Vec::new();
+    // the remote, the settings, where it is asked, how many of the headers go, whether some were kept back
+    for (at, settings, asked, sent, kept) in [
+        (remote, vec![(general, key.as_str())], BATCH, 0, true),
+        (remote, vec![(general, bearer.as_str())], BATCH, 0, true),
+        (remote, vec![(named, key.as_str())], BATCH, 1, false),
+        (remote, vec![(wide, key.as_str())], BATCH, 1, false),
+        (remote, vec![(general, bearer.as_str()), (named, key.as_str())], BATCH, 1, true),
+        (remote, vec![(general, key.as_str()), (named, "")], BATCH, 0, false),
+        (remote, vec![("lfs.url", own_lfs_url.as_str()), (general, key.as_str())], own_batch, 1, false),
+        (remote, vec![("remote.origin.lfsurl", own_lfs_url.as_str()), (general, key.as_str())], BATCH, 1, false),
+        ("https://home.test/other.git", vec![(general, key.as_str())], BATCH, 1, false),
+        ("ssh://git@home.test:2222/other.git", vec![(general, key.as_str())], BATCH, 1, false),
+        (remote, none, BATCH, 0, false),
+    ] {
+        for status in [401, 403, 404, 500] {
+            let mut case = Case::new("every-server", vec![(asked, always((status, vec![], "")))]);
+            let config = case.config(&settings);
+            let file = format!("[lfs]\n\turl = {lfs_url}\n");
+            case.endpoint = super::endpoint::of(&config().unwrap(), Some(file.as_bytes()), "origin", at).unwrap();
+            let client = Client::new(&case.git, &config, "origin", &case.endpoint, &case.table).unwrap();
+            let said = text_of(client.batch("{}").unwrap_err());
+            let what = format!("{at} {:?} {status}: {said}", settings.iter().map(|(name, _)| name).collect::<Vec<_>>());
+            let headers: Vec<_> = case.sent().into_iter().flat_map(|(_, headers)| headers).collect();
+            assert_eq!(headers.iter().filter(|(_, value)| value.contains(TOKEN)).count(), sent, "{what}");
+            assert_eq!(said.contains(named), kept && status != 500, "{what}");
+            assert!(!said.contains(TOKEN) && !said.contains("X-Key") && !said.contains("Bearer"), "{what}");
+        }
+    }
+    // the same for an object that this server has, in an answer of its own and in one to the batch
+    let oid = "ab".repeat(32);
+    let object = "https://home.test/o/1";
+    for (code, body) in [
+        (
+            404,
+            format!(
+                "{{\"objects\":[{{\"oid\":\"{oid}\",\"size\":5,\"actions\":{{\"download\":{{\"href\":\"{object}\"}}}}}}]}}"
+            ),
+        ),
+        (
+            0,
+            format!("{{\"objects\":[{{\"oid\":\"{oid}\",\"size\":5,\"error\":{{\"code\":404,\"message\":\"no\"}}}}]}}"),
+        ),
+    ] {
+        let kind = vec![header("Content-Type", "application/vnd.git-lfs+json")];
+        let answers = vec![(BATCH, always((200, kind, body.leak()))), (object, always((404, vec![], "")))];
+        let mut case = Case::new("every-server", answers);
+        let config = case.config(&[(general, &key)]);
+        let file = format!("[lfs]\n\turl = {home}/info/lfs\n");
+        case.endpoint = super::endpoint::of(&config().unwrap(), Some(file.as_bytes()), "origin", remote).unwrap();
+        let client = Client::new(&case.git, &config, "origin", &case.endpoint, &case.table).unwrap();
+        let wanted = [fetch::Missing {
+            pointer: Pointer { oid: oid.clone(), size: 5, extended: false },
+            path: "a.bin".to_string(),
+        }];
+        let store = Store::of(&case.folder.join(".git"));
+        let fetched = fetch::fetch(&client, &store, &wanted, None, 1, &crate::Cancel::new(), &|_, _| {}).unwrap();
+        let why = &fetched.failed[0].1;
+        assert!(why.contains(named) && !why.contains(TOKEN) && !why.contains("X-Key"), "{code}: {why}");
+        assert!(!format!("{:?}", case.sent()).contains(TOKEN), "{code}");
+    }
+}
+
+/// A client certificate is refused for every server, also one that `.lfsconfig` names, before anything is sent.
+#[test]
+fn a_certificate_of_the_person_is_shown_to_no_server() {
+    for key in ["http.sslCert", "http.sslKey", "http.https://home.test/.sslCert"] {
+        let mut case = Case::new("certificate", vec![]);
+        let config = case.config(&[(key, "/made-up.pem")]);
+        case.endpoint.asked_by_repository = true;
+        let error = Client::new(&case.git, &config, "origin", &case.endpoint, &case.table).map(|_| ()).unwrap_err();
+        assert!(crate::network_refused(&error).unwrap().setting.starts_with("http.ssl"), "{error:#}");
+        assert!(case.sent().is_empty());
     }
 }
 

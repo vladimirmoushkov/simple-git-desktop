@@ -258,6 +258,14 @@ fn interrupted(scene: &Scene) {
     }
 }
 
+/// A switch of ours in `side` that stopped after it wrote the files.
+fn switched_halfway(scene: &Scene) {
+    let (git, side) = (common::native(dated()), &scene.side);
+    sgd_core::native_write::set_failpoint(Some(Box::new(|step| (step == "worktree:index").then_some(false))));
+    let _ = git.switch(side, "feature/größe", None, &Cancel::new());
+    sgd_core::native_write::set_failpoint(None);
+}
+
 fn locked_side(scene: &Scene) {
     run(&scene.fixture.repo, &["worktree", "lock", &slashed(&scene.fixture.side)]);
 }
@@ -335,6 +343,9 @@ fn writes() -> Vec<Row> {
         }),
         row("switch", |git, on| git.switch(&on.side, "feature/größe", None, &Cancel::new())),
         row("switch_noticing", |git, on| done(git.switch_noticing(&on.side, "feature/größe", None, &Cancel::new()))),
+        row("bring_large_files_for_switch", |git, on| {
+            done(git.bring_large_files_for_switch(&on.side, "feature/größe", None, &Cancel::new()))
+        }),
         row("create_branch", |git, on| git.create_branch(&on.repo, "new")),
         row("delete_branch", |git, on| git.delete_branch(&on.repo, "gone")),
         row("merge_branch", |git, on| {
@@ -401,6 +412,9 @@ fn writes() -> Vec<Row> {
         after(interrupted, "forget_interrupted_merge", |git, on| {
             let seen = git.interrupted_merge(&on.side)?.expect("no note");
             git.forget_interrupted_merge(&on.side, &seen)
+        }),
+        after(switched_halfway, "leave_stopped_switch", |git, on| {
+            done(git.leave_stopped_switch(&on.side, &Cancel::new()))
         }),
         row("stash", |git, on| done(git.stash(&on.repo, Some("a stash"), true, &Cancel::new()))),
         row("apply_stash", |git, on| done(git.apply_stash(&on.side, &on.stash(0), false, &Cancel::new()))),
@@ -487,6 +501,7 @@ const PROVEN_WITH_SHA256: &[&str] = &[
     "undo_commit_with_placement",
     "switch",
     "switch_noticing",
+    "bring_large_files_for_switch",
     "create_branch",
     "delete_branch",
     "stash",
@@ -500,6 +515,7 @@ const PROVEN_WITH_SHA256: &[&str] = &[
     "merge_branch_noticing",
     "finish_interrupted_merge",
     "forget_interrupted_merge",
+    "leave_stopped_switch",
     "cherry_pick",
     "continue_cherry_pick",
     "continue_cherry_pick_as_seen",
@@ -509,6 +525,9 @@ const PROVEN_WITH_SHA256: &[&str] = &[
     "abort_cherry_pick_as_seen",
     "abort_cherry_pick_noticing",
 ];
+
+/// Of these, the ones that find nothing to do in the scene, which has no large files. (`native_lfs_download` has them.)
+const NOTHING_TO_WRITE_HERE: &[&str] = &["bring_large_files_for_switch"];
 
 /// The built-in engine does not have these for any repository, so they cannot succeed with SHA-1.
 const NOT_IN_THE_ENGINE: &[&str] = &["apply_speed_up", "remove_speed_up"];
@@ -535,6 +554,7 @@ fn reads() -> Vec<Row> {
         }),
         row("read_cherry_pick_for_show", |git, on| done(git.read_cherry_pick_for_show(&on.stopped))),
         row("interrupted_merge", |git, on| done(git.interrupted_merge(&on.side))),
+        row("stopped_switch", |git, on| done(git.stopped_switch(&on.side, &Cancel::new()))),
         row("read_merge_message", |git, on| done(git.read_merge_message(&on.stopped))),
         row("merge_to_abort", |git, on| done(git.merge_to_abort(&on.side))),
         row("count_lost_with_merge", |git, on| done(git.count_lost_with_merge(&on.side))),
@@ -842,8 +862,10 @@ fn refused_with(kind: Kind, word: &str) -> Vec<String> {
             if let Err(error) = call(&common::native([]), &scene) {
                 wrong.push(format!("{name}: {error:#}"));
             }
-            if differences(&scene, &taken).is_empty() {
-                wrong.push(format!("{name}: nothing was written"));
+            if differences(&scene, &taken).is_empty() != NOTHING_TO_WRITE_HERE.contains(&name) {
+                wrong.push(format!(
+                    "{name}: nothing was written, or something by a call that has nothing to write here"
+                ));
             }
             continue;
         }
@@ -1230,9 +1252,15 @@ const PROVEN_WITH_REPLACED: &[&str] = &[
     "turn_off_git_speed_ups",
 ];
 
-/// The command route of the tests has no Abort for a merge, and makes no note of an interrupted one.
-const NOT_BY_COMMANDS: &[&str] =
-    &["abort_merge", "abort_merge_as_seen", "finish_interrupted_merge", "forget_interrupted_merge"];
+/// The command route of the tests has no Abort for a merge, and makes no note of an interrupted one or of a
+/// switch that stopped.
+const NOT_BY_COMMANDS: &[&str] = &[
+    "abort_merge",
+    "abort_merge_as_seen",
+    "finish_interrupted_merge",
+    "forget_interrupted_merge",
+    "leave_stopped_switch",
+];
 
 /// What differs between the write by the engine and by Git with `what` replaced. A refusal by name that changed nothing is
 /// no difference when `may_refuse`.

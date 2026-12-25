@@ -1537,7 +1537,7 @@ fn a_change_made_while_a_pick_waits_stops_it() {
 
 // ------------------------------------------------------------------------------------------------------------ merge
 
-const MERGE: [&str; 4] = ["merge", "--ff", "--no-edit", "refs/heads/side"];
+const MERGE: [&str; 4] = ["merge", "--ff", "--no-edit", "side"];
 
 /// The files of a merge in progress, as they are, and the engine's own note.
 fn merge_state(d: &Path) -> Vec<(String, String)> {

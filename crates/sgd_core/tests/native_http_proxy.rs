@@ -427,7 +427,7 @@ fn https_proxy_child() {
     let text = |path: &Path| path.to_str().unwrap().to_string();
     let authority = text(&files[0].with_file_name("ca.pem"));
     let scratch = Scratch::new("hp_tls");
-    let mut cases = 0;
+    let (mut cases, mut skipped) = (0, 0);
     // the host the proxy is called by, where it listens, which certificate it shows (for `localhost` and 127.0.0.1)
     for (host, bind, own, works) in [
         ("localhost", "127.0.0.1", true, true),
@@ -435,6 +435,12 @@ fn https_proxy_child() {
         ("127.0.0.2", "127.0.0.2", true, false),
         ("localhost", "127.0.0.1", false, false),
     ] {
+        // (a Mac has no other address than 127.0.0.1 there, until somebody adds one)
+        if std::net::TcpListener::bind((bind, 0)).is_err() {
+            assert!(cfg!(target_os = "macos") && bind == "127.0.0.2", "{bind} cannot be listened at");
+            skipped += 2;
+            continue;
+        }
         let (cert, key) = if own { (&files[0], &files[1]) } else { (&files[2], &files[3]) };
         let (cert, key) = (text(cert), text(key));
         for secure in [false, true] {
@@ -481,5 +487,5 @@ fn https_proxy_child() {
             cases += 1;
         }
     }
-    println!("child: {cases} cases");
+    println!("child: {} cases, {skipped} of them not possible on this system", cases + skipped);
 }

@@ -376,7 +376,7 @@ fn a_merge_cancelled_in_a_hook_stays_in_progress() {
         #[cfg(unix)]
         if matches!(name, "prepare-commit-msg" | "commit-msg") {
             hook(&pair.git, name, "kill -TERM $PPID\nsleep 1");
-            assert!(!git_dated_try(&pair.git, T0 + 100, &["merge", "-q", "--no-edit", "refs/heads/side"]).ok());
+            assert!(!git_dated_try(&pair.git, T0 + 100, &["merge", "-q", "--no-edit", "side"]).ok());
             assert_eq!(merge_files(d), merge_files(&pair.git), "{name}");
             assert_same(name, &pair);
         }

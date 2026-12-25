@@ -378,6 +378,7 @@ static int add_backend_internal(
 		return -1;
 	}
 	git_vector_sort(&odb->backends);
+	odb->backends_added++;
 	internal->backend->odb = odb;
 	git_mutex_unlock(&odb->lock);
 	return 0;
@@ -1187,6 +1188,11 @@ int git_odb__read_header_or_object(
 	return error;
 }
 
+/* Simple Git Desktop: so many are asked without the lock; more than that are asked as upstream does */
+#define ASKED_MOST 16
+
+void (*git_odb__on_read_without_lock)(git_odb *db);
+
 static int odb_read_1(
 	git_odb_object **out,
 	git_odb *db,
@@ -1198,7 +1204,9 @@ static int odb_read_1(
 	git_rawobj raw;
 	git_odb_object *object;
 	git_oid hashed;
-	bool found = false;
+	bool found = false, is_locked = true;
+	const git_odb_backend *asked[ASKED_MOST];
+	size_t nr_asked = 0, j;
 	int error = 0;
 
 	if (!only_refreshed) {
@@ -1213,24 +1221,65 @@ static int odb_read_1(
 	for (i = 0; i < db->backends.length && !found; ++i) {
 		backend_internal *internal = git_vector_get(&db->backends, i);
 		git_odb_backend *b = internal->backend;
+		size_t added = db->backends_added;
 
 		if (only_refreshed && !b->refresh)
 			continue;
 
-		if (b->read != NULL) {
-			error = b->read(&raw.data, &raw.len, &raw.type, b, id);
-			if (error == GIT_PASSTHROUGH || error == GIT_ENOTFOUND)
-				continue;
+		for (j = 0; j < nr_asked && asked[j] != b; j++)
+			/* nothing */;
 
-			if (error < 0) {
+		if (j < nr_asked || !b->read)
+			continue;
+
+		/*
+		 * Simple Git Desktop: loose objects are read without the lock, so that
+		 * threads can do it at the same time. The backend stays: they are freed
+		 * with the whole database only.
+		 */
+		if (db->backends.length <= ASKED_MOST && nr_asked < ASKED_MOST) {
+			asked[nr_asked++] = b;
+
+			if (git_odb_backend_loose__is(b)) {
 				git_mutex_unlock(&db->lock);
-				return error;
+				is_locked = false;
+
+				if (git_odb__on_read_without_lock)
+					git_odb__on_read_without_lock(db);
+			}
+		}
+
+		error = b->read(&raw.data, &raw.len, &raw.type, b, id);
+
+		if (error == GIT_PASSTHROUGH || error == GIT_ENOTFOUND) {
+			if (!is_locked) {
+				if ((error = git_mutex_lock(&db->lock)) < 0) {
+					git_error_set(GIT_ERROR_ODB, "failed to acquire the odb lock");
+					return error;
+				}
+
+				is_locked = true;
+
+				/* (one was added, perhaps before this one: those that weren't asked are) */
+				if (db->backends_added != added)
+					i = (size_t)-1;
 			}
 
-			found = true;
+			continue;
 		}
+
+		if (error < 0) {
+			if (is_locked)
+				git_mutex_unlock(&db->lock);
+
+			return error;
+		}
+
+		found = true;
 	}
-	git_mutex_unlock(&db->lock);
+
+	if (is_locked)
+		git_mutex_unlock(&db->lock);
 
 	if (!found)
 		return GIT_ENOTFOUND;

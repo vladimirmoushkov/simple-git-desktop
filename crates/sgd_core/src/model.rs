@@ -287,6 +287,20 @@ pub struct StashFile {
 pub struct StashPushResult {
     pub created: bool,
     pub id: Option<String>,
+    /// The untracked folders that hold a repository of their own: they are not in the stash and stay as they are, as with
+    /// Git ("Ignoring path inner/").
+    pub left: Vec<String>,
+}
+
+impl StashPushResult {
+    /// What the person is told about the folders in `left`.
+    pub fn notices(&self) -> Vec<String> {
+        let folder = |path: &String| path.trim_end_matches('/').to_string();
+        self.left
+            .iter()
+            .map(|path| format!("{} is a repository of its own and was not stashed", folder(path)))
+            .collect()
+    }
 }
 
 /// The result of `Git::apply_stash`. `index_restored` is false when the stash had staged changes that could not be

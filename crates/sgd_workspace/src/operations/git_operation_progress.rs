@@ -87,8 +87,9 @@ impl GitOperationProgress {
                 self.operation.enter_finishing(signed.then(|| format!("{}…", self.subject)).as_deref());
             }
         }
-        // Files are written by an engine that can stop (large files): Cancel is there, also where the operation had none
-        if value.can_cancel && value.phase == Self::FILES {
+        // Large files come from the server, or files are written by an engine that can stop: Cancel is there, also where
+        // the operation had none
+        if value.can_cancel && (value.phase == Self::FILES || value.phase == Progress::LARGE_FILES) {
             self.finishing.store(false, Ordering::SeqCst);
             self.operation.offer_cancel();
         }
@@ -140,7 +141,11 @@ impl GitOperationProgress {
         } else {
             value.phase.clone()
         };
-        if self.is_finishing() && self.transfer && !value.is_remote {
+        if value.phase == Progress::LARGE_FILES {
+            // "12 of 80 MB"
+            let size = value.detail.as_deref().map(|size| format!(", {size}")).unwrap_or_default();
+            format!("{} · {phase}{size}", self.subject)
+        } else if self.is_finishing() && self.transfer && !value.is_remote {
             format!("Finishing · {phase}")
         } else {
             format!("{} · {phase}", self.subject)

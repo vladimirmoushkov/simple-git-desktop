@@ -325,7 +325,11 @@ pub(crate) fn open(git: &Git, path: &Path) -> Result<RepositoryLocation> {
 fn open_error(directory: &Path, ceilings: &[&Path], error: &git2::Error) -> anyhow::Error {
     match error.code() {
         ErrorCode::NotFound => git_error("fatal: not a git repository (or any of the parent directories): .git", 128),
-        ErrorCode::Owner => git_error(ownership_message(&top_level_of(directory, ceilings)), 128),
+        // (the folder's real name, as Git gives it: an entry of `safe.directory` is compared with that)
+        ErrorCode::Owner => {
+            let folder = crate::native_write::resolved_folder(&top_level_of(directory, ceilings));
+            git_error(ownership_message(Path::new(&crate::native_write::hooks::with_slashes(&folder))), 128)
+        }
         _ if ["extension", "repositoryformatversion", "object format"]
             .iter()
             .any(|word| error.message().contains(word)) =>

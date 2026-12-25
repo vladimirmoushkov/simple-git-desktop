@@ -6,6 +6,7 @@ mod close_guard;
 mod header_actions;
 mod header_actions_branches;
 mod header_actions_registry;
+mod header_actions_switch_downloads;
 mod header_actions_switch_with_changes;
 mod header_actions_sync;
 mod header_actions_worktrees;

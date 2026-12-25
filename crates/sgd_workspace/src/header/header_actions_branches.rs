@@ -45,17 +45,20 @@ impl HeaderActions {
         // changed. (Git prints such warnings itself and the status row keeps only its first line.)
         let notes: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
         let (sink, switched) = (notes.clone(), name.clone());
-        let task = self.run_write(
+        let engine_git = git.clone();
+        let task = self.run_write_with_sign_in(
             format!("Switching to {name}…"),
             Some(format!("Switched to {name}")),
             OperationOptions::UNCANCELLABLE_WRITE,
-            move |handle| {
+            &engine_git,
+            Arc::new(move |handle: crate::operations::OperationHandle| {
+                Self::bring_large_files(&*clock, &git, &location, &name, &handle)?;
                 Self::with_progress(&*clock, handle, &subject, false, false, |progress, cancel| {
                     *sink.lock().expect("the notes are not poisoned") =
                         git.switch_noticing(&location, &name, Some(progress), cancel)?;
                     Ok(())
                 })
-            },
+            }),
             None,
             cx,
         );

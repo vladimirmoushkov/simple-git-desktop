@@ -69,7 +69,7 @@ fn act_both(what: &str, action: Action, pair: &Pair, wrong: &mut Vec<String>) {
     let what = format!("{action:?}, {what}");
     let time = T0 + 600;
     let args: &[&str] = match action {
-        Action::Merge => &["merge", "-q", "--ff", "--no-edit", "refs/heads/side"],
+        Action::Merge => &["merge", "-q", "--ff", "--no-edit", "side"],
         Action::Pick => &["cherry-pick", "refs/heads/side"],
         Action::Stash => &["stash", "apply", "-q", "--index"],
     };

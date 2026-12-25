@@ -305,13 +305,14 @@ fn measure_unstage_with(count: usize, packed: bool, cold: bool) {
             run_native(&mut native_time);
         }
         rows.push(format!(
-            "unstage {} added + {count} modified ({}{}), {pass}: git {:.2}s, engine {:.2}s ({:.2}x)",
+            "unstage {} added + {count} modified ({}{}), {pass}: git {:.2}s, engine {:.2}s ({:.2}x; ms: {}end)",
             fresh.len(),
             if packed { "packed" } else { "loose" },
             if cold { ", cold" } else { "" },
             git_time.as_secs_f64(),
             native_time.as_secs_f64(),
-            native_time.as_secs_f64() / git_time.as_secs_f64()
+            native_time.as_secs_f64() / git_time.as_secs_f64(),
+            sgd_core::native_write::staging::unstage_parts()
         ));
         assert_eq!(git_ok(&rig.pair.git, &["ls-files", "-s"]), git_ok(&rig.pair.native, &["ls-files", "-s"]));
         assert_eq!(git_ok(&rig.pair.git, &["write-tree"]), git_ok(&rig.pair.native, &["write-tree"]));

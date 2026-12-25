@@ -20,6 +20,7 @@ pub mod sidebar_pane;
 pub mod splitter;
 pub mod stash;
 pub mod status_bar;
+pub mod stopped_switch_banner;
 pub mod submodules;
 pub mod title_bar;
 pub mod welcome;

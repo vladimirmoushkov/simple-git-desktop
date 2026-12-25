@@ -290,7 +290,7 @@ fn a_refused_abort_says_what_to_do_and_that_works() {
 /// person checked out.
 #[test]
 fn an_abort_leaves_submodules_as_git_does() {
-    std::fs::write(&environment().global, "[protocol \"file\"]\n\tallow = always\n").unwrap();
+    allow_folders();
     let mut wrong = Vec::new();
     const CASES: [&str; 8] = [
         "moved",

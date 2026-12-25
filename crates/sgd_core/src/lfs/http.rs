@@ -10,7 +10,9 @@ use super::endpoint::Endpoint;
 use crate::Git;
 use crate::network_auth::{StoredCredential, origin_of};
 use crate::network_error::{LargeFiles, NeedsSignIn, SignInReason, refused};
-use crate::network_policy::{check_protocol_allowed, check_remote, percent_decode, proxy};
+use crate::network_policy::{
+    check_protocol_allowed, check_remote, extra_headers_by_name, has_header_by_name, percent_decode, proxy,
+};
 use crate::process::git_error;
 use crate::transport::Url;
 use anyhow::Result;
@@ -43,6 +45,8 @@ pub(crate) struct Request<'a> {
 pub(crate) struct Response {
     /// Set by [`Client::follow`]: the answer is from another origin than the one that was asked.
     pub is_from_elsewhere: bool,
+    /// Set where a server turns us away (401, 403, perhaps 404) and a header of the person was not sent there: says so.
+    pub kept_back: Option<String>,
     pub status: u16,
     pub headers: Headers,
     pub body: Box<dyn Read + Send>,
@@ -101,6 +105,8 @@ pub(crate) struct Client<'a> {
     routes: Mutex<HashMap<String, Arc<Route>>>,
     /// `http.extraHeader` for the address of the large files.
     extra: Headers,
+    /// Headers for every server were left out of `extra`, as only the repository's `.lfsconfig` leads to that address.
+    holds_back: bool,
     /// The sign-ins that the server of the large files was sent in this operation, and the one that it accepted.
     tried: Mutex<Vec<StoredCredential>>,
     accepted: Mutex<Option<StoredCredential>>,
@@ -119,8 +125,13 @@ impl<'a> Client<'a> {
         endpoint: &'a Endpoint,
         http: &'a dyn Http,
     ) -> Result<Client<'a>> {
-        let settings = check_remote(git, &config()?, &endpoint.url)?;
-        let extra = settings.extra_headers.iter().filter_map(|line| line.split_once(':'));
+        let read = config()?;
+        let settings = check_remote(git, &read, &endpoint.url)?;
+        let (lines, holds_back) = match endpoint.asked_by_repository {
+            true => extra_headers_by_name(&read, &endpoint.url)?,
+            false => (settings.extra_headers, false),
+        };
+        let extra = lines.iter().filter_map(|line| line.split_once(':'));
         let extra = extra.map(|(name, value)| (name.to_string(), value.trim().to_string())).collect();
         let client = Client {
             git,
@@ -130,6 +141,7 @@ impl<'a> Client<'a> {
             http,
             routes: Mutex::default(),
             extra,
+            holds_back,
             tried: Mutex::default(),
             accepted: Mutex::default(),
         };
@@ -199,6 +211,12 @@ impl<'a> Client<'a> {
                 matches!(response.status, 301 | 302 | 307 | 308) || response.status == 303 && method == Method::Get;
             if !moved {
                 response.is_from_elsewhere = !is_home;
+                let was_sent = is_home && route.origin == self.endpoint.origin;
+                if matches!(response.status, 401 | 403) && !was_sent {
+                    response.kept_back = self.kept_back(&url);
+                } else if was_sent && matches!(response.status, 401 | 403 | 404) {
+                    response.kept_back = self.held_back();
+                }
                 return Ok(response);
             }
             let next = response.header("location").and_then(|to| resolved(&url, to));
@@ -212,6 +230,32 @@ impl<'a> Client<'a> {
             (url, route) = (next, way);
         }
         Err(Trouble::Final(self.said(&url, "leads from one address to the next without an end")))
+    }
+
+    /// (never the header itself, nor its name: a token may be in either)
+    fn kept_back(&self, url: &str) -> Option<String> {
+        let plain = url.split(['?', '#']).next().unwrap_or(url);
+        let is_set = has_header_by_name(&(self.config)().ok()?, plain).ok()?;
+        is_set.then(|| {
+            format!(
+                "the header that you set for {} (http.<url>.extraHeader) was not sent there, as only {}, which was asked \
+                 for the large files, gets such headers",
+                host_of(url),
+                self.host()
+            )
+        })
+    }
+
+    /// Of the headers for every server, where the server of the large files was sent none.
+    fn held_back(&self) -> Option<String> {
+        self.holds_back.then(|| {
+            format!(
+                "the headers that you set for every server (http.extraHeader) were not sent to {}, as only the repository's \
+                 .lfsconfig leads there. If you trust that server, set the header it needs for it, as http.{}/.extraHeader",
+                self.host(),
+                self.endpoint.origin
+            )
+        })
     }
 
     fn said(&self, url: &str, what: &str) -> anyhow::Error {
@@ -234,15 +278,13 @@ impl<'a> Client<'a> {
             if let Some(credential) = &current {
                 self.git.network().note_sent(&self.endpoint.url, credential);
             }
-            let response = self.follow(Method::Post, &url, &plain, &secret, body.as_bytes())?;
+            let mut response = self.follow(Method::Post, &url, &plain, &secret, body.as_bytes())?;
             let response_is_foreign = response.is_from_elsewhere;
             match response.status {
                 // (it was sent no sign-in, so it says nothing about one, and it gets none)
                 401 if response_is_foreign => {
-                    return Err(Failed::for_good(
-                        self.said(&url, "leads to another server that asks for a sign-in; none was sent there"),
-                    )
-                    .into());
+                    let what = "leads to another server that asks for a sign-in; none was sent there";
+                    return Err(Failed::for_good(self.said(&url, &with_note(what, &response))).into());
                 }
                 200 => {
                     let is_lfs = response.header("content-type").is_some_and(is_lfs_type);
@@ -260,12 +302,13 @@ impl<'a> Client<'a> {
                 }
                 401 => current = Some(self.next(&mut tried, current, &response)?),
                 status => {
+                    let kept_back = response.kept_back.take();
                     let wait = response.header("retry-after").and_then(|value| value.trim().parse().ok());
                     let message = response.short(64 * 1024).map(|text| batch::message_of(&text)).unwrap_or_default();
                     return Err(Failed {
                         status,
                         wait,
-                        error: self.refusal(status, &self.without_secrets(message, &tried)),
+                        error: self.refusal(status, kept_back, &self.without_secrets(message, &tried)),
                     }
                     .into());
                 }
@@ -348,6 +391,7 @@ impl<'a> Client<'a> {
             saved_refused: refused_one.is_some_and(|sent| network.is_saved(&self.endpoint.url, &sent)),
             password_allowed: true,
             large_files: Some(large_files),
+            header_kept_back: self.held_back().map(|note| capital(&note) + "."),
         })))
     }
 
@@ -387,7 +431,7 @@ impl<'a> Client<'a> {
         self.follow(Method::Get, &action.href, &plain, &secret, &[])
     }
 
-    fn refusal(&self, status: u16, message: &str) -> anyhow::Error {
+    fn refusal(&self, status: u16, kept_back: Option<String>, message: &str) -> anyhow::Error {
         let host = host_of(&self.endpoint.url);
         let what = match status {
             403 => format!("{host} does not let you read the large files of this repository"),
@@ -400,6 +444,7 @@ impl<'a> Client<'a> {
             501 => format!("{host} does not offer large files in a way that Simple Git Desktop knows"),
             _ => format!("{host} could not answer the question for the large files (HTTP {status})"),
         };
+        let what = kept_back.map_or(what.clone(), |note| format!("{what}; {note}"));
         let said = if message.is_empty() { String::new() } else { format!("\nThe server says: {message}") };
         git_error(format!("fatal: Git LFS: {what}.{said}"), 128)
     }
@@ -413,6 +458,10 @@ impl<'a> Client<'a> {
             422 => "the server does not accept its name or its size".to_string(),
             code => format!("the server does not give it (error {code})"),
         };
+        let ours = match self.held_back().filter(|_| matches!(code, 401 | 403 | 404)) {
+            Some(note) => format!("{ours}; {note}"),
+            None => ours,
+        };
         let message = self.without_secrets(message, &lock(&self.tried));
         if message.is_empty() { ours } else { format!("{ours}; it says: {message}") }
     }
@@ -424,6 +473,17 @@ impl<'a> Client<'a> {
         let has = |secret: &String| secret.len() > 3 && message.contains(secret.as_str());
         if sent.chain(extra).any(|secret| has(&secret)) { String::new() } else { batch::shortened(message) }
     }
+}
+
+/// `text` with a capital letter.
+pub(crate) fn capital(text: &str) -> String {
+    let mut rest = text.chars();
+    rest.next().map(|first| first.to_ascii_uppercase()).into_iter().chain(rest).collect()
+}
+
+/// `what`, and that a header of the person was not sent where that is so.
+pub(crate) fn with_note(what: &str, response: &Response) -> String {
+    response.kept_back.as_ref().map_or(what.to_string(), |note| format!("{what}; {note}"))
 }
 
 /// As `Basic` has it.

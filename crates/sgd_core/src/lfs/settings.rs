@@ -5,7 +5,7 @@
 //! has its own Git LFS, so the program need not be installed. A setting that names another program is the person's own
 //! filter, which is not run and not replaced by ours.
 
-use crate::config_value;
+use crate::{Git, config_value};
 use git2::Config;
 
 /// The value of the `filter` attribute this is about.
@@ -57,10 +57,6 @@ pub(crate) fn unread(config: &Config, repo: &git2::Repository) -> Option<String>
             return Some(name.to_string());
         }
     }
-    let names = |text: &[u8]| {
-        let text = text.to_ascii_lowercase();
-        ["fetchinclude", "fetchexclude"].into_iter().find(|name| text.windows(name.len()).any(|w| w == name.as_bytes()))
-    };
     let file = std::path::Path::new(".lfsconfig");
     let working = repo.workdir().and_then(|folder| std::fs::read(folder.join(file)).ok());
     let staged = || {
@@ -72,7 +68,33 @@ pub(crate) fn unread(config: &Config, repo: &git2::Repository) -> Option<String>
         Some(repo.find_blob(id).ok()?.content().to_vec())
     };
     let text = working.or_else(staged).or_else(committed)?;
-    names(&text).map(|name| format!("lfs.{name} in .lfsconfig"))
+    unread_in(&text).map(|name| format!("lfs.{name} in .lfsconfig"))
+}
+
+/// The same for the text of a `.lfsconfig`: the key.
+pub(crate) fn unread_in(text: &[u8]) -> Option<&'static str> {
+    let text = text.to_ascii_lowercase();
+    ["fetchinclude", "fetchexclude"].into_iter().find(|name| text.windows(name.len()).any(|w| w == name.as_bytes()))
+}
+
+/// A setting by which git-lfs gets large files in another way than from a server that is asked over HTTP: its name.
+pub(crate) fn other_transfer(config: &Config) -> Option<String> {
+    let mut entries = config.entries(Some("^lfs\\.")).ok()?;
+    while let Some(entry) = entries.next() {
+        let name = entry.ok()?.name_bytes();
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(b".standalonetransferagent") || lower == b"lfs.transfer.enablehrefrewrite" {
+            return Some(config_value::shown(name));
+        }
+    }
+    None
+}
+
+/// `lfs.skipdownloaderrors`: a file whose content can't be had gets its pointer.
+pub(crate) fn leaves_pointers(git: &Git, config: &Config) -> bool {
+    config_value::variable(git, "GIT_LFS_SKIP_DOWNLOAD_ERRORS")
+        .is_ok_and(|value| value.is_some_and(|value| is_true(&value)))
+        || config_value::flag(config, "lfs.skipdownloaderrors").is_ok_and(|value| value == Some(true))
 }
 
 /// Whether every filter a `.gitattributes` text names is Git LFS's.

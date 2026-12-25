@@ -653,6 +653,11 @@ static int loose_backend__read(void **buffer_p, size_t *len_p, git_object_t *typ
 	return error;
 }
 
+bool git_odb_backend_loose__is(const git_odb_backend *backend)
+{
+	return backend->read == &loose_backend__read;
+}
+
 static int loose_backend__read_prefix(
 	git_oid *out_oid,
 	void **buffer_p,

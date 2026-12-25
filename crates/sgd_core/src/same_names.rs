@@ -7,7 +7,7 @@ use crate::config_value::{Choose, flag};
 use crate::native_write::worktree_writer::fold_name;
 use anyhow::Result;
 use git2::Repository;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// A name with every accent in one piece. macOS takes both spellings for one name.
 pub(crate) fn composed(name: &str) -> std::borrow::Cow<'_, str> {
@@ -37,9 +37,38 @@ thread_local! {
     pub(crate) static AS_A_MAC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// As on Windows: a folder lists its files (names with a dot) with small letters, while the disk finds them with capitals
+    /// (they are written so).
+    pub(crate) static AS_WINDOWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this disk keeps `\u{e9}` and its other spellings as files of their own. The tests with a made-up disk need that; a disk
+/// of a Mac has tests of its own (`tests/native_other_spelling.rs`, `tests/native_new_is_tracked.rs`).
+#[cfg(all(test, unix))]
+pub(crate) fn has_a_made_up_disk() -> bool {
+    let folder = std::env::temp_dir().join(format!("sgd-spellings-{}", crate::revisions::unique_name()));
+    std::fs::create_dir_all(folder.join("\u{e9}")).unwrap();
+    let is_another = |name: &str| std::fs::symlink_metadata(folder.join(name)).is_err();
+    let all = is_another("e\u{301}") && is_another("\u{c9}");
+    std::fs::remove_dir_all(&folder).unwrap();
+    if !all {
+        eprintln!("not run: this disk takes the spellings of a name for one");
+    }
+    all
+}
+
 /// How the name of an entry of `folder` counts. With `composes` its accents are put together, but only where the disk finds the
 /// same file under that name: so the name also opens the file, and two files of a disk that tells the spellings apart stay two.
 pub(crate) fn listed<'a>(folder: &std::path::Path, name: &'a str, composes: bool) -> std::borrow::Cow<'a, str> {
+    #[cfg(test)]
+    if AS_WINDOWS.get() && name.contains('.') {
+        let small = name.to_lowercase();
+        // (a second link to the file, so that it can be read under the listed name, is not listed: nobody shows a `.git`)
+        let is_twin = small != name && same_file(&folder.join(name), &folder.join(&small));
+        return if is_twin { ".git".into() } else { small.into() };
+    }
     if name.is_ascii() || !both_spellings() {
         return name.into();
     }
@@ -58,26 +87,81 @@ pub(crate) fn listed<'a>(folder: &std::path::Path, name: &'a str, composes: bool
     name.into()
 }
 
-/// A path of `new` (none of them in the index) that is another spelling of a tracked one for the same file, and that one.
+/// Whether one of the files `new`, none of them in the index, is a tracked file under another name: whoever deletes or
+/// replaces new files asks this first. Which names are one is the disk's to say: a tracked name that its folder does not list,
+/// and that the disk finds all the same, is the file with the same identity. An error names a file about which the disk does
+/// not answer.
 pub(crate) fn tracked_otherwise(
+    repo: &Repository,
     workdir: &std::path::Path,
     new: &[&str],
     index: &git2::Index,
-) -> Option<(String, String)> {
-    if !both_spellings() || new.iter().all(|path| path.is_ascii()) {
-        return None;
+) -> std::result::Result<Option<(String, String)>, String> {
+    use crate::native_write::lock_owner::file_identity;
+    use crate::not_there::is_absent;
+    let config = repo.config().map_err(|error| error.message().to_string())?;
+    // (a disk on which `git init` found capitals to count, and no other spelling is known of, lists every name it finds)
+    let may_be =
+        cfg!(windows) || both_spellings() || crate::native::config_bool(&config, "core.ignorecase") == Some(true);
+    if new.is_empty() || !may_be {
+        return Ok(None);
     }
-    let mut tracked: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
-    for entry in index.iter().filter(|entry| !entry.path.is_ascii()) {
-        if let Ok(path) = String::from_utf8(entry.path) {
-            tracked.entry(composed(&path).into_owned()).or_default().push(path);
+    let composes = composes(&config);
+    let mut folders: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut is_listed = |folder: &str, name: &str| -> std::result::Result<bool, String> {
+        if !folders.contains_key(folder) {
+            let at = workdir.join(folder);
+            let mut names = HashSet::new();
+            match std::fs::read_dir(&at) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let name = entry.map_err(|_| folder.to_string())?.file_name();
+                        // (a name that is not text is none that is asked for)
+                        if let Some(name) = name.to_str() {
+                            names.insert(listed(&at, name, composes).into_owned());
+                        }
+                    }
+                }
+                Err(error) if is_absent(&error) => {}
+                Err(_) => return Err(folder.to_string()),
+            }
+            folders.insert(folder.to_string(), names);
+        }
+        Ok(folders[folder].contains(name))
+    };
+    let mut hidden: Vec<String> = Vec::new();
+    for entry in index.iter() {
+        let Ok(path) = String::from_utf8(entry.path) else { continue };
+        let mut all_listed = true;
+        for end in path.match_indices('/').map(|(at, _)| at).chain([path.len()]) {
+            let (folder, name) = path[..end].rsplit_once('/').unwrap_or(("", &path[..end]));
+            all_listed = is_listed(folder, name)?;
+            if !all_listed {
+                break;
+            }
+        }
+        if !all_listed {
+            match std::fs::symlink_metadata(workdir.join(&path)) {
+                Ok(found) if !found.is_dir() => hidden.push(path),
+                Err(error) if !is_absent(&error) => return Err(path),
+                _ => {}
+            }
         }
     }
-    new.iter().filter(|path| !path.is_ascii()).find_map(|path| {
-        let others = tracked.get(&*composed(path))?;
-        let known = others.iter().find(|known| same_file(&workdir.join(path), &workdir.join(known)))?;
-        Some((path.to_string(), known.clone()))
-    })
+    if hidden.is_empty() {
+        return Ok(None);
+    }
+    let identity = |path: &str| file_identity(&workdir.join(path)).ok_or_else(|| path.to_string());
+    let mut files = HashMap::new();
+    for path in new {
+        files.insert(identity(path)?, *path);
+    }
+    for known in hidden {
+        if let Some(path) = files.get(&identity(&known)?) {
+            return Ok(Some((path.to_string(), known)));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(unix)]
@@ -170,6 +254,32 @@ mod tests {
         assert_eq!(composed("e\u{301}.txt"), "\u{e9}.txt");
         assert_eq!(composed("\u{e9}.txt"), "\u{e9}.txt");
         assert_ne!(composed("\u{c9}"), composed("e\u{301}"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_that_does_not_answer_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = std::env::temp_dir().join(format!("simplegit-samenames-{}", crate::revisions::unique_name()));
+        let repo = Repository::init(&folder).unwrap();
+        repo.config().unwrap().set_bool("core.ignorecase", true).unwrap();
+        std::fs::create_dir(folder.join("d")).unwrap();
+        for name in ["d/a.txt", "new.txt"] {
+            std::fs::write(folder.join(name), "x").unwrap();
+        }
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("d/a.txt")).unwrap();
+        let ask = |new: &[&str]| tracked_otherwise(&repo, &folder, new, &index);
+        assert_eq!(ask(&["new.txt"]), Ok(None));
+        let allow = |mode| std::fs::set_permissions(folder.join("d"), std::fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o300);
+        // (whoever may read everything gets an answer)
+        let is_closed = std::fs::read_dir(folder.join("d")).is_err();
+        let answer = ask(&["new.txt"]);
+        allow(0o700);
+        assert_eq!(answer, if is_closed { Err("d".to_string()) } else { Ok(None) });
+        assert_eq!(ask(&[]), Ok(None));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

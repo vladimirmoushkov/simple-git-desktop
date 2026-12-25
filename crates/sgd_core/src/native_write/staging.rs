@@ -1638,15 +1638,28 @@ fn tree_entries_at(repo: &Repository, tree: &git2::Tree<'_>, path: &str) -> Resu
     Ok(entries)
 }
 
+thread_local! {
+    static UNSTAGE_PARTS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// For the timing tests: when each part of this thread's last [`unstage`] was done, in milliseconds.
+#[doc(hidden)]
+pub fn unstage_parts() -> String {
+    UNSTAGE_PARTS.with(|parts| parts.borrow().clone())
+}
+
 /// `git restore --staged -- <paths>` (or `git rm --cached -f` while HEAD is unborn).
 pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel: &Cancel) -> Result<()> {
     let paths = request_paths(files, true)?;
     cancel.check()?;
     let started = std::time::Instant::now();
     let trace = std::env::var_os("SGD_CORE_TRACE").is_some();
+    UNSTAGE_PARTS.with(|parts| parts.borrow_mut().clear());
     let phase = |name: &str| {
+        let at = started.elapsed().as_secs_f64() * 1000.0;
+        UNSTAGE_PARTS.with(|parts| parts.borrow_mut().push_str(&format!("{name} {at:.0}, ")));
         if trace {
-            eprintln!("unstage: {name} at {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
+            eprintln!("unstage: {name} at {at:.0} ms");
         }
     };
     let (repo, _, mut hooks) = prepare(git, location, UNSTAGE)?;
@@ -1661,6 +1674,7 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
     let tree = head_tree(&txn.repo)?;
     let first_commit = tree.is_none();
     let mut planned: Vec<(String, Vec<String>, bool)> = Vec::new();
+    let mut in_trees = std::time::Duration::ZERO;
     // Before the first commit (`git rm --cached`): the paths that only match entries outside the sparse checkout.
     let mut left_alone: Vec<String> = Vec::new();
     let outside = Outside { rules: SparseRules::read(&txn.repo, UNSTAGE)?, index: &txn.index };
@@ -1687,7 +1701,9 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
                 remove.extend(names);
             }
             Some(tree) => {
+                let asked = std::time::Instant::now();
                 let from_head = tree_entries_at(&txn.repo, tree, path)?;
+                in_trees += asked.elapsed();
                 // Git does not match a skip-worktree entry that HEAD lacks (it has no file to compare): "did not match".
                 let names: Vec<String> = names.into_iter().filter(|name| !is_skip_worktree(&txn.index, name)).collect();
                 // A path that only matches skip-worktree entries equal to HEAD's counts as matching nothing, and those
@@ -1702,7 +1718,7 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
             }
         }
     }
-    phase("paths planned");
+    phase(&format!("paths planned (HEAD's trees {:.0} of it)", in_trees.as_secs_f64() * 1000.0));
     let left_alone = (!left_alone.is_empty())
         .then(|| git_error(super::sparse::left_alone(&left_alone, sparse_advice(&txn.repo)), 1));
     if tree.is_some() {

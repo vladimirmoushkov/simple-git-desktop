@@ -464,6 +464,11 @@ fn lock_is_owners(git_dir: &Path, name: &str, owner: &Owner) -> bool {
     true
 }
 
+/// Whether a switch is running in the Git folder `git_dir`, as far as its owner file tells.
+pub(super) fn is_running(git_dir: &Path) -> bool {
+    read_owner(&git_dir.join(OWNER)).is_some_and(|owner| !owner_gone(&owner))
+}
+
 impl SwitchOwner {
     /// Writes the owner file before any lock is taken. A live owner, or locks that are not provably a dead switch's own,
     /// are `LockHeld`, naming the locks; the locks of a dead switch of ours are removed here, and the old owner file

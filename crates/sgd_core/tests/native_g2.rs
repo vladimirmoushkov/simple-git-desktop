@@ -235,16 +235,21 @@ fn a_second_certificate_in_one_operation_is_refused_and_gets_no_credentials() {
 /// was reported as cancelled. Now such a push completes and says so, or, when the cancel ended it on the way (a person need
 /// not wait for a server that takes long), says that it may have reached the server; it is never called just cancelled.
 /// Before the first bytes of the pack it is just that, and the server has nothing. (A small push over http is collected whole
-/// before any of it goes out, so a cancel before that is of this kind, too; `http.postBuffer = 1` sends it in pieces.)
+/// before any of it goes out, so a cancel before that is of this kind, too, also when every object is written already:
+/// libgit2 patch 71 looks for it there. `http.postBuffer = 1` sends it in pieces.)
 #[test]
 fn a_cancel_after_the_point_of_no_return_does_not_turn_a_finished_push_into_a_cancelled_one() {
     gated!();
     let scratch = Scratch::new("g2_cancel_push");
     let servers = &init().servers;
-    for (sent, in_pieces) in [(false, false), (true, false), (true, true)] {
-        let name = format!("g2-cancel-{sent}-{in_pieces}");
+    // the first report comes before anything is sent and has no numbers, the next one is "0 of N", the last one "N of N"
+    let (no_numbers, first, all_written) = ("no-numbers", "first", "all-written");
+    for (at, in_pieces) in
+        [(no_numbers, false), (first, false), (all_written, false), (first, true), (all_written, true)]
+    {
+        let name = format!("g2-cancel-{at}-{in_pieces}");
         let bare = servers.http.bare(&name);
-        let seed = scratch.work(&format!("seed-{sent}-{in_pieces}"));
+        let seed = scratch.work(&format!("seed-{at}-{in_pieces}"));
         run_git(&seed, &["push", "--quiet", bare.to_str().unwrap(), "main"]);
         // the server says something after it received the pack
         harness::write_hook(&bare, "post-receive", "#!/bin/sh\necho stored >&2\nexit 0\n");
@@ -262,27 +267,32 @@ fn a_cancel_after_the_point_of_no_return_does_not_turn_a_finished_push_into_a_ca
         let cancel = Cancel::new();
         let stop = cancel.clone();
         let progress = |report: sgd_core::Progress| {
-            // (the first report comes before anything is sent and has no numbers)
-            if report.phase == "Writing objects" && report.total.is_some() == sent {
+            let is_it = match (report.completed, report.total) {
+                (Some(0), Some(_)) => at == first,
+                (Some(done), Some(all)) => at == all_written && done == all,
+                _ => at == no_numbers,
+            };
+            if report.phase == "Writing objects" && is_it {
                 stop.cancel();
             }
         };
         let result = no_launch(|| git.push_with_progress(&location, "main", None, Some(&progress), &cancel, None));
-        assert!(cancel.is_cancelled(), "the push never got there");
+        assert!(cancel.is_cancelled(), "{name}: the push never got there");
         match result {
-            Ok(()) => assert!(sent && rev(&bare, "main") == rev(&target, "main")),
+            // (in pieces the last one may be out)
+            Ok(()) => assert!(in_pieces && at == all_written && rev(&bare, "main") == rev(&target, "main"), "{name}"),
             // (WinHTTP's client holds the first 4 KB back, so that nothing of this small push is out yet: just cancelled is right
             // then, and is looked at below)
             Err(error) if in_pieces && !(cfg!(windows) && sgd_core::is_cancelled(&error)) => {
-                assert!(!sgd_core::is_cancelled(&error), "called just cancelled: {error:#}");
+                assert!(!sgd_core::is_cancelled(&error), "{name}: called just cancelled: {error:#}");
                 let end = sgd_core::push_unsure(&error).map(|unsure| &unsure.end);
                 assert_eq!(end, Some(&sgd_core::PushEnd::Cancelled), "{error:#}");
             }
             Err(error) => {
-                assert!(sgd_core::is_cancelled(&error), "{error:#}");
+                assert!(sgd_core::is_cancelled(&error), "{name}: {error:#}");
                 // (nor does it get there later)
                 std::thread::sleep(std::time::Duration::from_millis(500));
-                assert_eq!(rev(&bare, "main"), before);
+                assert_eq!(rev(&bare, "main"), before, "{name}");
             }
         }
     }

@@ -3,10 +3,9 @@
 use super::endpoint::Endpoint;
 use super::fetch::*;
 use super::http::*;
-use super::pointer::{self, Pointer};
+use super::pointer::Pointer;
 use super::store::{Held, Reading, Store};
 use crate::{Cancel, Git};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Cursor, Error, ErrorKind, Read};
 use std::path::PathBuf;
@@ -55,7 +54,7 @@ impl Read for CutOff {
 }
 
 fn answer(status: u16, headers: Headers, body: impl Read + Send + 'static) -> Result<Response, Trouble> {
-    Ok(Response { is_from_elsewhere: false, status, headers, body: Box::new(body) })
+    Ok(Response { is_from_elsewhere: false, kept_back: None, status, headers, body: Box::new(body) })
 }
 
 fn header(name: &str, value: impl ToString) -> (String, String) {
@@ -143,7 +142,7 @@ struct Case {
 }
 
 fn of(content: &[u8]) -> Pointer {
-    Pointer { oid: pointer::hex(&Sha256::digest(content)), size: content.len() as u64, extended: false }
+    Pointer { oid: crate::lfs::digest::of(content), size: content.len() as u64, extended: false }
 }
 
 impl Case {

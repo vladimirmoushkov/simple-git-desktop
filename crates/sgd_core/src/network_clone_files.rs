@@ -1026,6 +1026,9 @@ mod safety_tests {
     #[cfg(unix)]
     #[test]
     fn a_file_that_is_listed_in_another_spelling_is_found() {
+        if !crate::same_names::has_a_made_up_disk() {
+            return;
+        }
         let folder = std::env::temp_dir().join(format!("sgd-listed-{}", crate::revisions::unique_name()));
         std::fs::create_dir_all(folder.join("in")).unwrap();
         // (one file under both names)

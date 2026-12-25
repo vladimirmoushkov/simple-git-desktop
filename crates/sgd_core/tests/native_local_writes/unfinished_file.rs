@@ -109,7 +109,7 @@ const OPERATIONS: &[Operation] = &[
         },
         "A  fresh/deep/new.txt\nA  new.txt\nM  tracked.txt\n",
     ),
-    // (the stash of the first try holds the change; the next one stashes what the first left)
+    // (the stash of the first try holds the change: the next one is refused, see below)
     (
         "stash",
         &["tracked.txt"],
@@ -183,9 +183,18 @@ fn a_move_whose_write_failed_goes_through_the_next_time() {
                 if *file == "fresh/deep/new.txt" && step.starts_with("worktree") && d.join("fresh").exists() {
                     note("the folders made for it are left".to_string());
                 }
-                if let Err(error) = operation(&git, &d) {
-                    note(format!("the next try stops: {error:#}"));
-                    continue;
+                match (operation(&git, &d), *name) {
+                    // a stash is complete already, and says how to go on
+                    (Err(error), "stash") if error.to_string().contains("already holds everything") => {
+                        git_ok(&d, &["reset", "-q", "--hard"]);
+                        assert_eq!(git_ok(&d, &["stash", "list"]).lines().count(), 1, "{step}");
+                    }
+                    (Err(error), _) => {
+                        note(format!("the next try stops: {error:#}"));
+                        continue;
+                    }
+                    (Ok(()), "stash") => note("a second stash was made of the rest of the first".to_string()),
+                    (Ok(()), _) => {}
                 }
                 let after = git_ok(&d, &["status", "--porcelain"]);
                 if after.trim_end() != status.trim_end() {

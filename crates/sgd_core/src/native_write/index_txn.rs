@@ -214,6 +214,16 @@ pub struct IndexTxn {
     young: Vec<(Vec<u8>, git2::Oid, super::worktree_writer::Stat)>,
     /// What the index remembers of its trees was compared with the entries; every edit after that keeps it right.
     trees_proved: bool,
+    in_place: InPlace,
+}
+
+/// What the write knows of the file in the index's place.
+enum InPlace {
+    Unknown,
+    /// It is the copy the index in memory was written to.
+    Written,
+    /// Nothing had changed: it holds `before`, and so does the index in memory.
+    Same,
 }
 
 thread_local! {
@@ -303,10 +313,60 @@ fn create_new(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new().write(true).create_new(true).open(path)
 }
 
+/// The index as it was read before its lock is taken. A proof that is made with it and the transaction that follows
+/// ([`IndexTxn::begin_seen`]) share the one reading: under the lock the file is compared with these bytes, and read anew
+/// when one of them differs.
+pub(crate) struct SeenIndex {
+    /// None: there is no such file.
+    bytes: Option<Vec<u8>>,
+    index: Index,
+}
+
+impl SeenIndex {
+    /// An index this engine cannot read is refused in the words of `operation`.
+    pub(crate) fn read(repo: &Repository, operation: &str) -> Result<SeenIndex> {
+        let ids = super::format_of(repo)?;
+        Ok(match read_whole(&repo.path().join("index"), ids, operation)? {
+            Some((bytes, index)) => SeenIndex { bytes: Some(bytes), index },
+            None => SeenIndex { bytes: None, index: ids.new_index().map_err(|e| super::fatal(&e))? },
+        })
+    }
+
+    pub(crate) fn index(&self) -> &Index {
+        &self.index
+    }
+}
+
+fn unreadable(operation: &str, e: &Error) -> anyhow::Error {
+    let why = match super::refused_index(e) {
+        Some(why) => why.to_string(),
+        None => format!("the index cannot be read by this engine ({})", e.message()),
+    };
+    unsupported_error(operation.to_string(), format!("{why}; nothing was changed"))
+}
+
+/// The bytes of the index file `target` and the index they are (one reading for both), or None when it is not there.
+fn read_whole(target: &Path, ids: Format, operation: &str) -> Result<Option<(Vec<u8>, Index)>> {
+    match std::fs::read(target) {
+        Ok(mut bytes) => {
+            let mut index = ids.new_index().map_err(|e| unreadable(operation, &e))?;
+            index.read_from(&mut bytes).map_err(|e| unreadable(operation, &e))?;
+            Ok(Some((bytes, index)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(crate::process::git_error(format!("fatal: {e}"), 128)),
+    }
+}
+
 impl IndexTxn {
     /// Takes `index.lock` of the checkout at `dir` and opens its index from a private copy. `operation` names the
     /// write in the errors ("commit"). A lock somebody else holds is `LockHeld`; nothing is changed then.
     pub fn begin(dir: &Path, operation: &str) -> Result<IndexTxn> {
+        IndexTxn::begin_seen(dir, operation, None)
+    }
+
+    /// [`IndexTxn::begin`] with the index as it was `seen` a moment ago, which saves the first of two readings.
+    pub(crate) fn begin_seen(dir: &Path, operation: &str, seen: Option<SeenIndex>) -> Result<IndexTxn> {
         // The checkout is opened by the folder it really is in: a junction or a folder link in its path would make
         // every file made below (`index.lock`, the private copy) fail as "exists" on systems that answer so, and
         // libgit2's own lock files the same.
@@ -318,36 +378,27 @@ impl IndexTxn {
             let config = repo.config().map_err(|e| super::fatal(&e))?;
             super::sharing::read(&repo, &config, operation)?;
         }
-        IndexTxn::begin_in(repo, operation)
+        IndexTxn::begin_with(repo, operation, seen)
     }
 
     /// [`IndexTxn::begin`] with a handle that this write has opened already (by the folder the checkout really is in, as
     /// `open_for_write` does), so that the configuration is not read again. What it holds of the index is not used.
     pub(crate) fn begin_in(repo: Repository, operation: &str) -> Result<IndexTxn> {
+        IndexTxn::begin_with(repo, operation, None)
+    }
+
+    fn begin_with(repo: Repository, operation: &str, seen: Option<SeenIndex>) -> Result<IndexTxn> {
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let ids = super::format_of(&repo)?;
         let git_dir = repo.path().to_path_buf();
         let target = git_dir.join("index");
         let lock = git_dir.join("index.lock");
-        let unreadable = |e: &Error| {
-            let why = match super::refused_index(e) {
-                Some(why) => why.to_string(),
-                None => format!("the index cannot be read by this engine ({})", e.message()),
-            };
-            unsupported_error(operation.to_string(), format!("{why}; nothing was changed"))
-        };
-        let read_index = || -> Result<Option<Vec<u8>>> {
-            match std::fs::read(&target) {
-                Ok(bytes) => {
-                    ids.open_index(&target).map_err(|e| unreadable(&e))?;
-                    Ok(Some(bytes))
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(crate::process::git_error(format!("fatal: {e}"), 128)),
-            }
-        };
+        let unreadable = |e: &Error| unreadable(operation, e);
         // A first look, before any file is created: an index this engine cannot read is declined without a trace.
-        let first = read_index()?;
+        let first = match seen {
+            Some(SeenIndex { bytes, index }) => bytes.map(|bytes| (bytes, index)),
+            None => read_whole(&target, ids, operation)?,
+        };
         run_before_lock_hook();
         match super::lock_file::create_exclusive_with(&lock, create_new) {
             Ok(file) => drop(file),
@@ -370,13 +421,14 @@ impl IndexTxn {
         // of what we edit, and nobody can change the file until we are done.
         // (The same bytes as at the first look, every one of them, need not be read as an index again. Its size, its times and
         // its checksum would not do: with `index.skipHash` the checksum is zero in every index.)
-        let before = match first {
-            Some(bytes) if holds_exactly(&target, &bytes) => Some(bytes),
+        let read = match first {
+            Some((bytes, index)) if holds_exactly(&target, &bytes) => Some((bytes, index)),
             first => {
                 drop(first);
-                read_index()?
+                read_whole(&target, ids, operation)?
             }
         };
+        let (before, parsed) = read.unzip();
         if let Some(bytes) = &before {
             let file = super::lock_file::create_exclusive(&work).map_err(|e| io_anyhow(&e))?;
             // The copy is as new as this moment on purpose. libgit2 smudges the racily clean entries when it writes an index
@@ -399,7 +451,11 @@ impl IndexTxn {
         if let Some(bytes) = &cleared {
             crate::written::write(&work, bytes).map_err(|e| io_anyhow(&e))?;
         }
-        let mut index = ids.open_index(&work).map_err(|e| unreadable(&e))?;
+        let mut index = match parsed {
+            Some(mut index) if cleared.is_none() => index.set_path(&work, false).map(|()| index),
+            _ => ids.open_index(&work),
+        }
+        .map_err(|e| unreadable(&e))?;
         repo.set_index(&mut index).map_err(|e| unreadable(&e))?;
         let settings = Settings::read(&repo);
         let mut txn = IndexTxn {
@@ -420,6 +476,7 @@ impl IndexTxn {
             unsure: None,
             young: Vec::new(),
             trees_proved: false,
+            in_place: InPlace::Unknown,
         };
         if cleared.is_some() {
             txn.write_unscanned().map_err(|e| unreadable(&e))?;
@@ -605,10 +662,9 @@ impl IndexTxn {
     /// as they are. `Index::add` of an index that belongs to a repository looks each id up in the object store
     /// (libgit2's `git_object__is_valid`), which reads a loose object's header and costs about a millisecond a file,
     /// and much more when the object was not read before; an index with no repository does not look. So many entries
-    /// go through a second handle on the private copy: the edits so far are written to it, the entries are added there,
-    /// and this handle reads it again. Under `core.ignorecase` (the default on Windows and macOS) that handle, which
-    /// compares names exactly, only gets the entries whose spelling (and whose folders' spelling) the index has
-    /// already; the others take the ordinary way. Not for a handful of entries.
+    /// are added while no repository owns the index. Under `core.ignorecase` (the default on Windows and macOS) only those
+    /// go this way whose spelling (and whose folders' spelling) the index has already; the others take the ordinary one.
+    /// Not for a handful of entries.
     pub fn add_trusted(&mut self, entries: &[IndexEntry]) -> Result<(), Error> {
         let mut direct: Vec<&IndexEntry> = Vec::new();
         let mut asked: Vec<&IndexEntry> = Vec::new();
@@ -622,14 +678,7 @@ impl IndexTxn {
             if entries.len() >= 64 && same_spelling { direct.push(entry) } else { asked.push(entry) }
         }
         if !direct.is_empty() {
-            self.write_unscanned()?;
-            let mut plain = self.ids.open_index(&self.guard.work)?;
-            for entry in direct {
-                plain.add(entry)?;
-            }
-            plain.write()?;
-            drop(plain);
-            self.index.read(true)?;
+            self.without_repository(|index| direct.iter().try_for_each(|entry| index.add(entry)))?;
             self.fold = None;
         }
         for entry in asked {
@@ -985,17 +1034,34 @@ impl IndexTxn {
     /// that file.
     pub(crate) fn commit_if_changed_in(mut self) -> Result<(bool, Repository, Option<Vec<u8>>), Error> {
         let rewritten = self.write_if_changed()?;
-        let bytes = self.before.take();
-        self.into_handle().map(|repo| (rewritten, repo, bytes))
+        self.end().map(|(repo, bytes)| (rewritten, repo, bytes))
     }
 
     /// Ends the transaction with nothing written; the handle back, with the index as it is in its place.
     pub(crate) fn into_handle(self) -> Result<Repository, Error> {
-        let IndexTxn { repo, ids, target, index, guard, .. } = self;
-        repo.set_index(&mut ids.open_index(&target)?)?;
+        self.end().map(|(repo, _)| repo)
+    }
+
+    /// The handle with the index as it is in its place, and that file's bytes. The index in memory is taken for it only when
+    /// the write left it there.
+    fn end(self) -> Result<(Repository, Option<Vec<u8>>), Error> {
+        let IndexTxn { repo, ids, target, mut index, guard, in_place, before, .. } = self;
+        let known = match in_place {
+            InPlace::Unknown => false,
+            InPlace::Written => index.set_path(&target, true).is_ok(),
+            // (the stamp first, then the content, as when the file is read)
+            InPlace::Same => {
+                index.set_path(&target, false).is_ok()
+                    && before.as_ref().is_some_and(|bytes| holds_exactly(&target, bytes))
+            }
+        };
+        if !known {
+            index = ids.open_index(&target)?;
+        }
+        repo.set_index(&mut index)?;
         drop(index);
         drop(guard);
-        Ok(repo)
+        Ok((repo, before))
     }
 
     /// Writes the trees of the index as it is now and returns the whole one's id (`index_tree`).
@@ -1023,10 +1089,12 @@ impl IndexTxn {
         self.write_unscanned()?;
         let after = std::fs::read(&self.guard.work).map_err(|e| io_error(&e))?;
         if self.before.as_deref() == Some(after.as_slice()) {
+            self.in_place = InPlace::Same;
             return Ok(false);
         }
         self.install()?;
         self.before = Some(after);
+        self.in_place = InPlace::Written;
         Ok(true)
     }
 
@@ -1492,8 +1560,11 @@ mod smudge_tests {
         broken[..4].copy_from_slice(b"XXXX");
         let mut shorter = first.clone();
         shorter.truncate(at - 8);
-        for (then, readable) in [(&first, true), (&second, true), (&broken, false), (&shorter, false)] {
+        let cases = [(&first, true), (&second, true), (&broken, false), (&shorter, false)];
+        // (also with a reading that is older: the one a proof was made with)
+        for ((then, readable), seen_before) in cases.into_iter().flat_map(|case| [(case, false), (case, true)]) {
             std::fs::write(&path, &first).unwrap();
+            let seen = seen_before.then(|| SeenIndex::read(&Repository::open(&top).unwrap(), "test").unwrap());
             let time = std::fs::metadata(&path).unwrap().modified().unwrap();
             let (at, then) = (path.clone(), then.clone());
             let now = then.clone();
@@ -1501,7 +1572,7 @@ mod smudge_tests {
                 std::fs::write(&at, &now).unwrap();
                 set_time(&at, time);
             })));
-            let txn = IndexTxn::begin(&top, "test");
+            let txn = IndexTxn::begin_seen(&top, "test", seen);
             set_before_lock_hook(None);
             assert_eq!(txn.is_ok(), readable);
             if let Ok(txn) = txn {
@@ -1512,7 +1583,216 @@ mod smudge_tests {
             assert!(!top.join(".git").join("index.lock").exists());
             assert_eq!(std::fs::read(&path).unwrap(), then, "the index is as it was");
         }
+        // no index at the look, one under the lock; and the other way round
+        std::fs::remove_file(&path).unwrap();
+        let none = SeenIndex::read(&Repository::open(&top).unwrap(), "test").unwrap();
+        assert!(none.index().is_empty());
+        std::fs::write(&path, &second).unwrap();
+        let txn = IndexTxn::begin_seen(&top, "test", Some(none)).unwrap();
+        assert_eq!(txn.index.get_path(Path::new("a.txt"), 0).unwrap().id, other);
+        drop(txn);
+        let seen = SeenIndex::read(&Repository::open(&top).unwrap(), "test").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let txn = IndexTxn::begin_seen(&top, "test", Some(seen)).unwrap();
+        assert!(txn.index.is_empty() && txn.before.is_none());
+        drop(txn);
         let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// An index parsed from its bytes is the one libgit2 reads from the file, and one that is cut off anywhere, too long or
+    /// changed is refused with the same words: versions 2 to 4, both kinds of ids, with extensions, the checksum right or not.
+    #[test]
+    fn an_index_from_its_bytes_is_the_index_of_the_file() {
+        let top = std::env::temp_dir().join(format!("simplegit-core-tests-index-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        std::fs::create_dir_all(&top).unwrap();
+        let (mut refused, mut read) = (0, 0);
+        for ids in [Format::Sha1, Format::Sha256] {
+            let repo = Repository::init(top.join(format!("{ids:?}"))).unwrap();
+            repo.set_empty_object_format(ids.to_git2()).unwrap();
+            let blob = repo.blob(b"text").unwrap();
+            for version in [2, 3, 4] {
+                let file = top.join("index");
+                let _ = std::fs::remove_file(&file);
+                let mut index = ids.open_index(&file).unwrap();
+                index.set_version(version).unwrap();
+                for (path, stage) in [("a.txt", 0u16), ("folder/one", 0), ("folder/two", 0), ("last", 0)] {
+                    let flags_extended = if version > 2 && path == "last" { 1 << 13 } else { 0 };
+                    let path = path.as_bytes().to_vec();
+                    let entry = IndexEntry { path, flags: stage << 12, flags_extended, ..empty_entry(blob) };
+                    index.add(&entry).unwrap();
+                }
+                index.write_tree_to(&repo).unwrap();
+                index.write().unwrap();
+                drop(index);
+                let whole = std::fs::read(&file).unwrap();
+                assert_eq!(whole[7], version as u8);
+                let sum = whole.len() - ids.raw_len();
+                let mut made: Vec<(String, Vec<u8>)> = vec![("whole".into(), whole.clone())];
+                // (a file shorter than a checksum: see the test below)
+                for len in ids.raw_len()..whole.len() {
+                    made.push((format!("cut to {len}"), whole[..len].to_vec()));
+                }
+                let mut damaged = |what: String, mut bytes: Vec<u8>| {
+                    let digest = ids.file_digest(&bytes);
+                    bytes.extend_from_slice(&digest);
+                    made.push((what, bytes));
+                };
+                for len in 0..sum {
+                    damaged(format!("cut to {len}, with its checksum"), whole[..len].to_vec());
+                    let mut bytes = whole[..sum].to_vec();
+                    bytes[len] ^= 0xff;
+                    damaged(format!("byte {len} changed, with its checksum"), bytes);
+                }
+                for more in [1, 8, 40] {
+                    damaged(format!("{more} zeros more"), [&whole[..sum], &vec![0; more]].concat());
+                }
+                damaged("an extension more".into(), [&whole[..sum], b"ZZZZ\0\0\0\x02ab"].concat());
+                damaged("an extension that must be known".into(), [&whole[..sum], b"zzzz\0\0\0\x02ab"].concat());
+                let mut long = whole.clone();
+                long.extend_from_slice(&[7; 64]);
+                made.push(("longer than its checksum says".into(), long));
+                for (what, bytes) in made {
+                    let what = format!("{ids:?}, version {version}, {what}");
+                    std::fs::write(&file, &bytes).unwrap();
+                    let from_file = ids.open_index(&file);
+                    let mut index = ids.new_index().unwrap();
+                    let mut same = bytes.clone();
+                    let from_bytes = index.read_from(&mut same);
+                    assert_eq!(same, bytes, "{what}");
+                    match (from_file, from_bytes) {
+                        (Ok(file), Ok(())) => {
+                            read += 1;
+                            let entries = |index: &Index| -> Vec<String> {
+                                index.iter().map(|entry| format!("{:?} {:?}", entry.path, show(&entry))).collect()
+                            };
+                            assert_eq!(entries(&file), entries(&index), "{what}");
+                            assert_eq!(file.version(), index.version(), "{what}");
+                            assert_eq!(
+                                format!("{:?}", file.tree_cache().ok()),
+                                format!("{:?}", index.tree_cache().ok()),
+                                "{what}"
+                            );
+                        }
+                        (Err(file), Err(bytes)) => {
+                            refused += 1;
+                            assert_eq!(
+                                (file.message(), file.class(), file.code()),
+                                (bytes.message(), bytes.class(), bytes.code()),
+                                "{what}"
+                            );
+                        }
+                        (file, bytes) => panic!("{what}: {:?} and {bytes:?}", file.map(|_| ())),
+                    }
+                }
+            }
+        }
+        assert!(refused > 1000 && read > 1000, "{refused} refused, {read} read");
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// The refusal comes before the lock and says what helps, wherever the file ends.
+    #[test]
+    fn an_index_that_is_cut_off_is_refused_before_the_lock() {
+        let (top, _) = racy_repository("index-cut", &[("a.txt", "aaaa")]);
+        let path = top.join(".git").join("index");
+        let whole = std::fs::read(&path).unwrap();
+        for len in 0..whole.len() {
+            std::fs::write(&path, &whole[..len]).unwrap();
+            let refused = IndexTxn::begin(&top, "test").err().unwrap().to_string();
+            assert!(refused.contains("is damaged") && refused.contains("`git reset`"), "cut to {len}: {refused}");
+            assert!(!top.join(".git").join("index.lock").exists());
+            assert_eq!(std::fs::read(&path).unwrap(), whole[..len]);
+        }
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    fn empty_entry(id: git2::Oid) -> IndexEntry {
+        IndexEntry {
+            ctime: IndexTime::new(1, 2),
+            mtime: IndexTime::new(3, 4),
+            dev: 5,
+            ino: 6,
+            mode: MODE_FILE,
+            uid: 7,
+            gid: 8,
+            file_size: 4,
+            id,
+            flags: 0,
+            flags_extended: 0,
+            path: Vec::new(),
+        }
+    }
+
+    fn show(entry: &IndexEntry) -> impl std::fmt::Debug + use<> {
+        let times = [entry.ctime, entry.mtime].map(|time| (time.seconds(), time.nanoseconds()));
+        let numbers = [entry.dev, entry.ino, entry.mode, entry.uid, entry.gid, entry.file_size];
+        (times, numbers, entry.id, entry.flags, entry.flags_extended)
+    }
+
+    /// The handle a transaction gives back has the index in memory without reading its file again. Another program that
+    /// writes the index after that, or in the moment before, is noticed at the next look: also with the same length and the
+    /// same time.
+    #[test]
+    fn an_index_another_program_writes_after_ours_is_noticed() {
+        let first = git2::Oid::hash_object(git2::ObjectType::Blob, b"aaaa").unwrap();
+        let third = git2::Oid::hash_object(git2::ObjectType::Blob, b"cccc").unwrap();
+        for changed in [true, false] {
+            for before_the_end in [true, false] {
+                for renamed in [true, false] {
+                    let what = format!("changed {changed}, before the end {before_the_end}, renamed {renamed}");
+                    let (top, _) = racy_repository("index-after", &[("a.txt", "aaaa"), ("b.txt", "bbbb")]);
+                    let path = top.join(".git").join("index");
+                    let mut txn = IndexTxn::begin(&top, "test").unwrap();
+                    if changed {
+                        txn.index.remove_path(Path::new("b.txt")).unwrap();
+                    }
+                    // (the racy entries are marked by a first write, so that the second changes nothing)
+                    let mut txn = if changed {
+                        txn
+                    } else {
+                        txn.write_if_changed().unwrap();
+                        drop(txn);
+                        IndexTxn::begin(&top, "test").unwrap()
+                    };
+                    assert_eq!(txn.write_if_changed().unwrap(), changed, "{what}");
+                    let ours = std::fs::read(&path).unwrap();
+                    let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+                    let mut theirs = ours.clone();
+                    let place = theirs.windows(20).position(|window| window == first.as_bytes()).unwrap();
+                    theirs[place..place + 20].copy_from_slice(third.as_bytes());
+                    let end = theirs.len() - 20;
+                    let digest = Format::Sha1.file_digest(&theirs[..end]);
+                    theirs[end..].copy_from_slice(&digest);
+                    let put = || {
+                        let new = if renamed { path.with_extension("new") } else { path.clone() };
+                        std::fs::write(&new, &theirs).unwrap();
+                        set_time(&new, time);
+                        if renamed {
+                            std::fs::rename(&new, &path).unwrap();
+                        }
+                    };
+                    if before_the_end {
+                        put();
+                    }
+                    let (repo, _) = txn.end().unwrap();
+                    let mut index = repo.index().unwrap();
+                    let id = |index: &Index| index.get_path(Path::new("a.txt"), 0).unwrap().id;
+                    if !before_the_end {
+                        index.read(false).unwrap();
+                        assert_eq!(id(&index), first, "{what}");
+                        put();
+                    } else if !changed {
+                        // (nothing was written: what the handle holds is what is in the index's place)
+                        assert_eq!(id(&index), third, "{what}");
+                    }
+                    index.read(false).unwrap();
+                    assert_eq!(id(&index), third, "{what}");
+                    drop((index, repo));
+                    let _ = std::fs::remove_dir_all(&top);
+                }
+            }
+        }
     }
 
     /// A racy entry whose file has another size is left as it is, and nothing is read for it: the size shows the

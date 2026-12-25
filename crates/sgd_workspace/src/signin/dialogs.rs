@@ -5,8 +5,8 @@
 use gpui::{EventEmitter, SharedString};
 
 use super::request::{
-    CertificatePrompt, CredentialsPrompt, CredentialsReason, HostKeyChangedPrompt, PassphrasePrompt, RedirectPrompt,
-    SshQuestionPrompt, UnknownHostPrompt, WindowsAccountPrompt,
+    CertificatePrompt, CredentialsPrompt, CredentialsReason, HostKeyChangedPrompt, LargeFilesServer, PassphrasePrompt,
+    RedirectPrompt, SshQuestionPrompt, UnknownHostPrompt, WindowsAccountPrompt,
 };
 use crate::dialogs::{DialogEvent, DialogModel, DialogState};
 use crate::platform::OsFamily;
@@ -406,6 +406,8 @@ fn scheme_and_server(url: &str, host: &str) -> (String, String) {
         Some((_, port)) if !port.contains(']') && !port.is_empty() && port != default => Some(port),
         _ => None,
     };
+    // the engine's name of the server has the port where the address has one
+    let port = port.filter(|port| !host.ends_with(&format!(":{port}")));
     let server = port.map_or_else(|| host.to_string(), |port| format!("{host}:{port}"));
     (scheme.to_ascii_lowercase(), server)
 }
@@ -415,13 +417,17 @@ impl CredentialsDialog {
         let (scheme, server) = scheme_and_server(&prompt.url, &prompt.host);
         let mut state = DialogState::new(format!("Sign in to {server}"));
         state.primary_text = "Sign in".into();
-        let username = prompt.username.clone().unwrap_or_default();
+        // A server that only the repository names: nothing is filled in or ticked, and Cancel is where the person starts.
+        let stranger = prompt.large_files == Some(LargeFilesServer::NamedByRepository);
+        state.initial_focus_cancel = stranger;
+        let username = prompt.username.clone().filter(|_| !stranger || prompt.username_locked).unwrap_or_default();
         let store_name = match os {
             OsFamily::Windows => "Windows Credential Manager",
             OsFamily::MacOs => "the macOS Keychain",
             OsFamily::Linux => "the desktop's password store",
         };
-        Self { state, prompt, username, secret: Secret::new(), can_save, save: can_save, store_name, scheme, server }
+        let save = can_save && !stranger;
+        Self { state, prompt, username, secret: Secret::new(), can_save, save, store_name, scheme, server }
     }
 
     /// The server as the address names it, with its port when that is not the scheme's own.
@@ -463,6 +469,26 @@ impl CredentialsDialog {
 
     /// Why the dialog is here; after a refusal it says so, and says what happens to a saved sign-in.
     pub fn message(&self) -> String {
+        let asks = self.message_for_reason();
+        let server = &self.server;
+        match self.prompt.large_files {
+            None => asks,
+            Some(LargeFilesServer::Expected) => format!("This is for the repository's large files (Git LFS). {asks}"),
+            Some(LargeFilesServer::OverHttpsForSsh) => format!(
+                "This is for the repository's large files (Git LFS): {server} is asked for them over HTTPS, where your SSH key does not count. {asks}"
+            ),
+            Some(LargeFilesServer::NamedByRepository) => format!(
+                "The repository's .lfsconfig asks for its large files at {server}, which is another server than the remote's. Sign in only if you trust that server. {asks}"
+            ),
+        }
+    }
+
+    /// Why a header of the person's own was not sent to this server.
+    pub fn header_note(&self) -> Option<&str> {
+        self.prompt.header_kept_back.as_deref()
+    }
+
+    fn message_for_reason(&self) -> String {
         match self.prompt.reason {
             CredentialsReason::NothingStored => format!("{} asks you to sign in.", self.server),
             CredentialsReason::Rejected if self.prompt.saved_refused => format!(

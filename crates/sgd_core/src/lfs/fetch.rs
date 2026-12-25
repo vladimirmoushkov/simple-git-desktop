@@ -3,15 +3,17 @@
 //! others fail or the person stops, and a next try asks only for what is missing.
 
 use super::batch::{self, Action, Answer};
-use super::http::{Client, NoBatch, Response, Trouble};
+use super::http::{Client, NoBatch, Response, Trouble, with_note};
 use super::part::Part;
 use super::pointer::Pointer;
-use super::store::Store;
+use super::store::{Seen, Store};
 use crate::Cancel;
+use crate::native_write::{flush, sharing};
 use crate::process::git_error;
 use anyhow::Result;
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -33,6 +35,8 @@ pub(crate) struct Missing {
 #[derive(Debug, Default)]
 pub(crate) struct Fetched {
     pub arrived: usize,
+    /// What became of them in the store, where that can be told.
+    pub seen: Vec<(PathBuf, Seen)>,
     /// The file and the reason, in the order of the files.
     pub failed: Vec<(String, String)>,
 }
@@ -57,6 +61,7 @@ struct Queue {
     at_a_time: usize,
     was_halved: bool,
     arrived: usize,
+    seen: Vec<(PathBuf, Seen)>,
     failed: Vec<(usize, String)>,
     /// Ends everything.
     end: Option<anyhow::Error>,
@@ -123,10 +128,16 @@ pub(crate) fn fetch(
         is_over: AtomicBool::new(false),
         disk_refuses: AtomicBool::new(false),
     };
+    let (flushes, shares) = (flush::here(), sharing::here());
+    let work = || {
+        flushes.follow();
+        shares.follow();
+        fetch.work();
+    };
     match at_once.clamp(1, MOST_AT_ONCE).min(wanted.len()) {
         0 | 1 => fetch.work(),
         workers => std::thread::scope(|scope| {
-            let threads: Vec<_> = (0..workers).map(|_| scope.spawn(|| fetch.work())).collect();
+            let threads: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
             // (one that ended in a panic has said so: see `Turn`)
             threads.into_iter().for_each(|thread| drop(thread.join()));
         }),
@@ -140,7 +151,7 @@ pub(crate) fn fetch(
     }
     queue.failed.sort_by_key(|(at, _)| *at);
     let failed = queue.failed.into_iter().map(|(at, why)| (wanted[at].path.clone(), why)).collect();
-    Ok(Fetched { arrived: queue.arrived, failed })
+    Ok(Fetched { arrived: queue.arrived, seen: queue.seen, failed })
 }
 
 /// What a worker does is over when this goes, also in a panic: the others would wait for it for ever.
@@ -290,10 +301,13 @@ impl Fetch<'_> {
         git_error(format!("fatal: Git LFS: {}: {what}.", self.client.host()), 128)
     }
 
-    fn done(&self, mut item: Item, got: std::result::Result<(), Lost>) {
+    fn done(&self, mut item: Item, got: std::result::Result<Option<Seen>, Lost>) {
         let why = match got {
-            Ok(()) => {
-                self.queue().arrived += 1;
+            Ok(seen) => {
+                let path = self.store.path(&self.wanted[item.at].pointer.oid);
+                let mut queue = self.queue();
+                queue.arrived += 1;
+                queue.seen.extend(seen.map(|seen| (path, seen)));
                 return;
             }
             Err(Lost::Everything(error)) => return self.end(error),
@@ -318,7 +332,7 @@ impl Fetch<'_> {
         self.queue().failed.push((item.at, why));
     }
 
-    fn get(&self, item: &Item, action: &Action) -> std::result::Result<(), Lost> {
+    fn get(&self, item: &Item, action: &Action) -> std::result::Result<Option<Seen>, Lost> {
         if action.until.is_some_and(|until| until < SystemTime::now() + TOO_SHORT) {
             return Err(Lost::RunOut);
         }
@@ -327,13 +341,13 @@ impl Fetch<'_> {
         let mut counted = part.have();
         self.count(0, counted);
         let got = self.receive(action, pointer, &mut part, &mut counted);
-        if got.is_err() {
+        if let Err(lost) = got {
             self.count(counted, 0);
             // (they are what fills the disk)
             if self.disk_refuses.load(Ordering::Relaxed) {
                 part.discard();
             }
-            return got;
+            return Err(lost);
         }
         part.finish(self.store).map_err(|error| {
             self.count(counted, 0);
@@ -398,7 +412,10 @@ impl Fetch<'_> {
                     let wait = response.header("retry-after").and_then(|value| value.trim().parse().ok());
                     return Err(Lost::Again("the server takes no more questions for now".to_string(), wait));
                 }
-                status => return Err(Lost::Object(format!("the server answered with HTTP {status}"))),
+                status => {
+                    let what = format!("the server answered with HTTP {status}");
+                    return Err(Lost::Object(with_note(&what, &response)));
+                }
             }
             let length = response.header("content-length").and_then(|value| value.trim().parse::<u64>().ok());
             if length.is_some_and(|length| length != pointer.size - part.have()) {

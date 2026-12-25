@@ -159,6 +159,7 @@ impl Render for RepositorySettingsView {
         let (is_new_remote, new_name, name_error) =
             (dialog.is_new_remote(), dialog.new_remote_name().to_string(), dialog.remote_name_error());
         let (url, can_edit, can_check) = (dialog.url().to_string(), dialog.can_edit_remote(), dialog.can_check());
+        let url_hides = dialog.url_hides_a_sign_in();
         let (is_working, status, status_error, has_status, can_cancel) = (
             dialog.is_working(),
             dialog.status().unwrap_or_default().to_string(),
@@ -299,7 +300,15 @@ impl Render for RepositorySettingsView {
 
         let url_box = div()
             .child(target_label("Repository _URL", self.url.read(cx).focus_handle(cx), can_edit))
-            .child(text_field(&self.url, true, window, cx));
+            .child(text_field(&self.url, true, window, cx))
+            .children(url_hides.then(|| {
+                hint_line(
+                    "The saved address has a sign-in that is not shown here. It stays as it is unless you change the address.",
+                    false,
+                    false,
+                    &palette,
+                )
+            }));
 
         let account_box = show_account.then(|| {
             div()

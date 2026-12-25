@@ -68,6 +68,8 @@ pub(crate) struct IndexFile {
     /// The seconds of the index file's own modification time when it was read (0 when unknown): an entry whose file
     /// changed in that second or later is "racy", and Git compares its content.
     pub timestamp: i64,
+    /// The checksum at its end is right, or left out (`index.skipHash`). Git does not look at it when it reads.
+    pub is_whole: bool,
 }
 
 /// A sparse index keeps a folder outside the sparse checkout as one entry (mode 040000, a path ending in `/`, the id
@@ -135,6 +137,7 @@ pub(crate) fn expand_sparse_dirs(
         id_tails,
         extensions: index.extensions.clone(),
         timestamp: index.timestamp,
+        is_whole: index.is_whole,
     }))
 }
 
@@ -148,7 +151,8 @@ fn keep_tail(tails: &mut Vec<IdTail>, tail: Option<IdTail>) -> u32 {
 impl IndexFile {
     /// The index of a repository where nothing was staged yet: there is no file.
     pub fn empty(ids: Format) -> IndexFile {
-        IndexFile { version: 2, ids, entries: Vec::new(), id_tails: Vec::new(), extensions: Vec::new(), timestamp: 0 }
+        let (entries, id_tails, extensions) = (Vec::new(), Vec::new(), Vec::new());
+        IndexFile { version: 2, ids, entries, id_tails, extensions, timestamp: 0, is_whole: true }
     }
 
     /// The object id of an entry of this file.
@@ -280,12 +284,18 @@ pub(crate) fn read_index(path: &Path, ids: Format) -> Option<IndexFile> {
         Format::Sha1 => parse::<{ Format::Sha1.raw_len() }>(&data, ids),
         Format::Sha256 => parse::<{ Format::Sha256.raw_len() }>(&data, ids),
     }?;
+    index.is_whole = checksum_is_right(&data, ids);
     index.timestamp = before
         .modified()
         .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |since| since.as_secs() as i64);
     Some(index)
+}
+
+fn checksum_is_right(data: &[u8], ids: Format) -> bool {
+    let (content, sum) = data.split_at(data.len() - ids.raw_len());
+    sum.iter().all(|byte| *byte == 0) || *ids.file_digest(content) == *sum
 }
 
 /// `ID` is the format's raw length, decided once for the whole file and not for each entry.
@@ -383,7 +393,7 @@ fn parse<const ID: usize>(data: &[u8], ids: Format) -> Option<IndexFile> {
         }
         offset += 8 + size;
     }
-    (offset == end).then_some(IndexFile { version, ids, entries, id_tails, extensions, timestamp: 0 })
+    (offset == end).then_some(IndexFile { version, ids, entries, id_tails, extensions, timestamp: 0, is_whole: false })
 }
 
 /// Parsed indexes by path, reused while the file is the same (`index_stamp`; C#: `IndexCache`).

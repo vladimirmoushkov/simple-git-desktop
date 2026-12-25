@@ -3,9 +3,9 @@
 //! cherry-pick, the conflict labels and the conflict markers, and the files `MERGE_HEAD`, `MERGE_MSG`, `MERGE_MODE`,
 //! `ORIG_HEAD`, `CHERRY_PICK_HEAD` and `AUTO_MERGE`.
 //!
-//! What the app runs today is `git merge --ff --no-edit -- refs/heads/<source>` and `git cherry-pick [-x]`; these
-//! texts are what that leaves, which is why the merge message names the source as `refs/heads/<source>` and the conflict
-//! marker names it the same way. The tests compare each text with the real command's.
+//! These texts are what `git merge --ff --no-edit -- <name>` and `git cherry-pick [-x]` leave, `<name>` being the
+//! branch as `name_of_branch` calls it: the merge message, the reflog and the conflict marker name it so. The tests
+//! compare each text with the real command's.
 //!
 //! The `refuse_*_settings` name every setting that would change one of these texts or make Git do more than is reproduced
 //! (rerere, `merge.suppressDest`, branch descriptions, ...), each where Git comes to it.
@@ -121,10 +121,30 @@ pub fn comment_character(repo: &Repository) -> u8 {
     repo.config().ok().and_then(|c| guards::comment_char(&c)).unwrap_or(b'#')
 }
 
-/// `git merge --ff --no-edit -- refs/heads/<source>`'s message: `Merge branch 'refs/heads/<source>'`, with ` into
-/// <branch>` unless the branch is `main` or `master` (the default of `merge.suppressDest`); a detached HEAD is `HEAD`.
+/// What the branch `source` is called in the merge's message, reflog and conflict markers: what a person would type,
+/// `git merge <source>`, where Git takes that for this branch, else `refs/heads/<source>`. Git looks a name up as a
+/// reference under `refs/`, as a tag, as a branch, then as a remote-tracking branch, and a whole object id or a file
+/// such as `ORIG_HEAD` comes before all of them; wherever something else has the name too, the long one is used.
+pub fn name_of_branch(repo: &Repository, source: &str) -> String {
+    let others = [
+        format!("refs/{source}"),
+        format!("refs/tags/{source}"),
+        format!("refs/remotes/{source}"),
+        format!("refs/remotes/{source}/HEAD"),
+    ];
+    let pseudo = source.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') && repo.path().join(source).is_file();
+    let object = matches!(source.len(), 40 | 64) && source.bytes().all(|b| b.is_ascii_hexdigit());
+    let taken = others.iter().any(|name| repo.find_reference(name).is_ok())
+        || (source.starts_with("refs/") && repo.find_reference(source).is_ok());
+    match taken || pseudo || object || source == "@" {
+        true => format!("refs/heads/{source}"),
+        false => source.to_string(),
+    }
+}
+
+/// `git merge --ff --no-edit -- <name>`'s message: `Merge branch '<name>'` ([`name_of_branch`]), with ` into <branch>`
+/// unless the branch is `main` or `master` (the default of `merge.suppressDest`); a detached HEAD is `HEAD`.
 pub fn merge_message(source: &str, current_branch: Option<&str>) -> String {
-    let source = if source.starts_with("refs/") { source.to_string() } else { format!("refs/heads/{source}") };
     match current_branch {
         Some("main") | Some("master") => format!("Merge branch '{source}'\n"),
         Some(branch) => format!("Merge branch '{source}' into {branch}\n"),

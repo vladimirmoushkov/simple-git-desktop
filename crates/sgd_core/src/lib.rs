@@ -148,6 +148,7 @@ pub use cherry_pick::{CHERRY_PICK_IN_PROGRESS, MISSING_COMMITS_LIMIT};
 pub(crate) use comparison::display_arguments;
 pub(crate) use comparison::patch_arguments;
 pub use config_context::{git_for_windows_roots, git_for_windows_roots_for};
+pub use config_value::shown_address;
 pub use line_staging::{LinePick, PickedLine};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
@@ -178,6 +179,7 @@ pub use native_write::interrupted_merge::{
 };
 pub use native_write::merge_cancelled_before_commit;
 pub use native_write::rewrite::{UndoLeavesOut, undo_leaves_out};
+pub use native_write::stopped_switch::StoppedSwitch;
 pub use network_auth::{
     CredentialStore, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, SaveOutcome, SigningPassphrases, SigningQuestion,
     StoredCredential, SystemCredentialStore, normalize_origin, origin_of,

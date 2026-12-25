@@ -58,7 +58,7 @@ use crate::process::{Decline, git_error, unsupported_error};
 use anyhow::Result;
 use git2::{Index, IndexEntry, Oid, Repository};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -122,6 +122,17 @@ pub struct Wording {
 }
 
 impl Wording {
+    /// The way back from a switch that stopped halfway.
+    pub const WAY_BACK: Wording = Wording {
+        verb: "the way back",
+        keep_advice: "Keep a copy of them, discard their changes, and go back again.",
+        move_advice: "Please move or remove them before you go back.",
+        during: "the switch was being taken back",
+        submodule_gone: "is not part of the branch you are going back to",
+        whole_folder: false,
+        working_file_attributes_first: false,
+    };
+
     pub const SWITCH: Wording = Wording {
         verb: "checkout",
         keep_advice: "Please commit your changes or stash them before you switch branches.",
@@ -313,13 +324,14 @@ impl<'a> Disk<'a> {
                                 let name = entry.file_name();
                                 // a temporary file of an earlier stopped move of ours, by its exact name (the record
                                 // lists it), is not somebody's file
-                                let hidden = name.to_str().is_some_and(|n| {
-                                    if here == "." {
-                                        self.stale.contains(n)
-                                    } else {
-                                        self.stale.contains(&format!("{here}/{n}"))
-                                    }
-                                });
+                                let hidden = !self.stale.is_empty()
+                                    && name.to_str().is_some_and(|n| {
+                                        if here == "." {
+                                            self.stale.contains(n)
+                                        } else {
+                                            self.stale.contains(&format!("{here}/{n}"))
+                                        }
+                                    });
                                 if !hidden {
                                     let counts = name.to_str().filter(|name| !name.is_ascii()).map(|name| {
                                         crate::same_names::listed(folder, name, self.composes).into_owned()
@@ -337,7 +349,11 @@ impl<'a> Disk<'a> {
             };
             self.listings.insert(folder.to_path_buf(), listed);
         }
-        let name = self.relative(folder);
+        // (its name in words only for a refusal: this is asked for every part of every path)
+        let name = match self.listings.get(folder) {
+            Some(Listed::Unreadable) => self.relative(folder),
+            _ => String::new(),
+        };
         match self.listings.get_mut(folder).expect("just made") {
             Listed::Missing => Ok(None),
             Listed::Unreadable => {
@@ -367,7 +383,7 @@ impl<'a> Disk<'a> {
                 Err(name) => return Look::Unreadable(name),
                 Ok(None) => return Look::Missing,
                 Ok(Some(listing)) => {
-                    if listing.names.contains(&OsString::from(part)) {
+                    if listing.names.contains(OsStr::new(part)) {
                         true
                     } else {
                         if ignorecase {
@@ -794,8 +810,9 @@ pub(super) fn content_id(
     }
     // A file whose reading is denied is told apart from other failures: it is changed when nothing converts it and its
     // length is another, else nobody knows.
-    if let Err(error) = crate::plain_file::open(&full) {
-        if crate::plain_file::is_other_kind(&error) {
+    let opened = crate::plain_file::open(&full);
+    if let Err(error) = &opened {
+        if crate::plain_file::is_other_kind(error) {
             return Err(CHANGED_UNREAD.to_string());
         }
         if error.kind() == std::io::ErrorKind::PermissionDenied {
@@ -807,8 +824,13 @@ pub(super) fn content_id(
     }
     // A file that nothing converts is hashed as it is read, in pieces: no memory for it, whatever its size.
     if plan.is_identity() {
-        return ids.hash_file(git2::ObjectType::Blob, &full).map_err(|e| e.message().to_string());
+        let hashed = match opened {
+            Ok(file) => ids.hash_open(git2::ObjectType::Blob, file, &full),
+            Err(_) => ids.hash_file(git2::ObjectType::Blob, &full),
+        };
+        return hashed.map_err(|e| e.message().to_string());
     }
+    drop(opened);
     // A converted file is read whole; the large ones one at a time, so that eight workers never hold eight of them.
     let _one_large_at_a_time = std::fs::symlink_metadata(&full)
         .ok()
@@ -913,6 +935,76 @@ pub(super) fn expected_bytes(
         return Some(blob.content().to_vec());
     }
     Some(converter.to_worktree(plan, blob.content(), id).into_owned())
+}
+
+/// Asks whether a file of the working folder is what a checkout writes for an entry.
+pub(super) struct AsWritten<'a> {
+    repo: &'a Repository,
+    workdir: &'a Path,
+    converter: Converter,
+    symlinks: bool,
+    rules: FilterCheck,
+    view: IndexView<'a>,
+    lfs_is_ours: bool,
+    reading: Reading,
+}
+
+impl<'a> AsWritten<'a> {
+    pub(super) fn new(
+        git: &Git,
+        repo: &'a Repository,
+        index: &'a Index,
+        operation: &str,
+        cancel: &crate::Cancel,
+    ) -> Result<Self> {
+        let config = repo.config().and_then(|mut config| config.snapshot()).map_err(|e| super::fatal(&e))?;
+        let refused =
+            |reason: String| unsupported_error(operation.to_string(), format!("{reason}; nothing was changed"));
+        Ok(AsWritten {
+            repo,
+            workdir: repo.workdir().ok_or_else(|| refused("the repository has no working folder".to_string()))?,
+            converter: Converter::from_config(&config).map_err(|reason| refused(reason.to_string()))?,
+            symlinks: Settings::read(repo).symlinks,
+            rules: FilterCheck::new(git, repo, operation, ReadOrder::FileThenIndex)?,
+            view: IndexView::new(repo, index),
+            lfs_is_ours: crate::lfs::settings::foreign(&config).is_none(),
+            reading: Reading::new(cancel),
+        })
+    }
+
+    /// The rules for the file can be the other branch's by now, or not yet: the stored text counts as well.
+    pub(super) fn holds(&self, path: &str, (id, mode): (Oid, u32)) -> Result<bool> {
+        if mode == GITLINK {
+            return Ok(false);
+        }
+        let mut plans = vec![Plan::UNTOUCHED];
+        if mode != SYMLINK
+            && let Ok(resolved) = self.rules.resolve(path, &self.view)
+            && let Ok(plan) = self.converter.plan(&worktree_lfs::without_lfs(resolved, self.lfs_is_ours).0)
+        {
+            plans.insert(0, plan);
+        }
+        let is = plans.into_iter().any(|plan| {
+            expected_bytes(self.repo, &self.converter, plan, id, mode)
+                .is_some_and(|bytes| disk_holds(self.workdir, path, &bytes, self.symlinks, mode))
+        });
+        let full = self.workdir.join(path);
+        let is = is
+            || (mode != SYMLINK
+                && self.lfs_is_ours
+                && worktree_lfs::is_pointer(self.repo, id)
+                && worktree_lfs::holds(self.repo, &self.converter, &full, id, Plan::UNTOUCHED, &self.reading));
+        self.reading.check()?;
+        Ok(is)
+    }
+
+    pub(super) fn is_folder(&self, path: &str) -> bool {
+        std::fs::symlink_metadata(self.workdir.join(path)).is_ok_and(|meta| meta.is_dir())
+    }
+
+    pub(super) fn is_there(&self, path: &str) -> bool {
+        std::fs::symlink_metadata(self.workdir.join(path)).is_ok()
+    }
 }
 
 fn disk_holds(workdir: &Path, path: &str, expected: &[u8], symlinks: bool, mode: u32) -> bool {
@@ -1022,7 +1114,14 @@ pub(crate) fn prove_move_with(
     let ids = Format::of(repo).map_err(|error| {
         unsupported_error(operation.to_string(), format!("{}; nothing was changed", error.message()))
     })?;
-    let record = writer::load_record(&git_dir, ids);
+    let earlier = writer::Record::load(&git_dir, ids);
+    // (what the person changed since counts only for a switch that is tried again)
+    let of_switch = operation == super::branches::SWITCH;
+    let (record, wrote) = match earlier {
+        Some(earlier) if of_switch && matches!(earlier.told, writer::Told::Switch(_)) => (earlier.files, earlier.wrote),
+        Some(earlier) => (earlier.files, HashSet::new()),
+        None => Default::default(),
+    };
     let stale: HashSet<String> = writer::record_temps(&git_dir).into_iter().collect();
     let composes = crate::same_names::composes(&config);
     let mut disk = Disk {
@@ -1648,6 +1747,10 @@ pub(crate) fn prove_move_with(
     let mut still_modified = Vec::new();
     let mut accepted: HashSet<String> = HashSet::new();
     let job_at: HashMap<&str, usize> = jobs.iter().enumerate().map(|(at, job)| (job.path.as_str(), at)).collect();
+    // (one that was changed after it was written is the person's, on the text that this move brings: it stays)
+    let mut edited: HashSet<String> = HashSet::new();
+    let is_edited =
+        |path: &str, new: Option<(Oid, u32)>| wrote.contains(path) && new.is_some() && record.get(path).copied() == new;
     let by_path: Vec<Option<&Job>> =
         found.modified.iter().map(|path| job_at.get(path.as_str()).map(|&at| &jobs[at])).collect();
     for (path, job) in std::mem::take(&mut found.modified).into_iter().zip(by_path) {
@@ -1664,6 +1767,9 @@ pub(crate) fn prove_move_with(
         });
         if ok {
             accepted.insert(path);
+        } else if job.is_some_and(|job| is_edited(&path, job.new)) {
+            accepted.insert(path.clone());
+            edited.insert(path);
         } else {
             still_modified.push(path);
         }
@@ -1683,8 +1789,11 @@ pub(crate) fn prove_move_with(
             .is_some_and(|bytes| disk_holds(workdir, &job.path, &bytes, settings.symlinks, mode))
             || (is_written_lfs(&job.path)
                 && worktree_lfs::holds(repo, &converter, &workdir.join(&job.path), id, plan, &request.reading));
-        if same {
+        if same || is_edited(&jobs[at].path, jobs[at].new) {
             jobs[at].already = true;
+            if !same {
+                edited.insert(jobs[at].path.clone());
+            }
         } else {
             found.unknown.push(jobs[at].path.clone());
         }
@@ -1712,6 +1821,10 @@ pub(crate) fn prove_move_with(
             )
         {
             found.unknown.push(job.path.clone());
+        } else if !matches!(crate::same_names::tracked_otherwise(repo, workdir, &[job.path.as_str()], index), Ok(None))
+        {
+            // (ignored under this name, and tracked under another)
+            found.spelling.push(job.path.clone());
         }
     }
     if border.is_some() {
@@ -1881,6 +1994,9 @@ pub(crate) fn prove_move_with(
         cancel: request.reading.cancel().clone(),
         index_goes: false,
         notices,
+        operation: operation.to_string(),
+        told: writer::Told::Other,
+        edited,
     }))
 }
 
@@ -1922,24 +2038,37 @@ pub(crate) struct FirstCheckout {
     pub undecided: Vec<String>,
 }
 
-/// The `.gitattributes` files of the tree a first checkout writes, as Git's checkout reads them: from the index, by their
-/// exact names. Git doesn't look at the mode there, so the target of a link of that name is read as its rules; a submodule
-/// has none. Nothing is on the disk yet, so nothing is read there.
-struct TreeRules<'a> {
+/// What a tree has at a path: the id and the mode.
+type EntryAt<'a> = Box<dyn Fn(&str) -> Option<(Oid, u32)> + 'a>;
+
+/// The `.gitattributes` files of the tree that a first checkout writes, or that a switch goes to, as Git's checkout reads them:
+/// from the index, by their exact names. Git doesn't look at the mode there, so the target of a link of that name is read as
+/// its rules; a submodule has none. What is on the disk is not read.
+pub(super) struct TreeRules<'a> {
     repo: &'a Repository,
-    files: HashMap<&'a str, (Oid, u32)>,
+    entry: EntryAt<'a>,
+}
+
+impl<'a> TreeRules<'a> {
+    pub(super) fn of_tree(repo: &'a Repository, tree: &'a git2::Tree<'_>) -> TreeRules<'a> {
+        let entry = |path: &str| {
+            let found = tree.get_path(Path::new(path)).ok()?;
+            Some((found.id(), found.filemode().cast_unsigned()))
+        };
+        TreeRules { repo, entry: Box::new(entry) }
+    }
 }
 
 impl IndexBlobs for TreeRules<'_> {
     fn attribute_blob(&self, path: &str) -> Result<IndexBlob, Decline> {
-        match self.files.get(path) {
+        match (self.entry)(path) {
             None => Ok(IndexBlob::Removed),
-            Some((_, mode)) if *mode == GITLINK => Ok(IndexBlob::Removed),
+            Some((_, mode)) if mode == GITLINK => Ok(IndexBlob::Removed),
             Some((id, _)) => {
-                let small = self.repo.odb().and_then(|odb| odb.read_header(*id)).is_ok_and(|(size, kind)| {
+                let small = self.repo.odb().and_then(|odb| odb.read_header(id)).is_ok_and(|(size, kind)| {
                     kind == git2::ObjectType::Blob && size as u64 <= crate::native::SMALL_WORKING_FILE_LIMIT
                 });
-                let blob = small.then(|| self.repo.find_blob(*id).ok()).flatten();
+                let blob = small.then(|| self.repo.find_blob(id).ok()).flatten();
                 blob.map(|blob| IndexBlob::Regular(blob.content().to_vec()))
                     .ok_or_else(|| Decline::new(format!("{path} could not be read or is large")))
             }
@@ -2028,14 +2157,12 @@ pub(crate) fn prove_first_checkout(
     let converter = Converter::from_config(&config);
     let attributes =
         FilterCheck::new(git, repo, operation, ReadOrder::IndexThenFile).map_err(|error| error.to_string());
-    let rules = TreeRules {
-        repo,
-        files: changes
-            .iter()
-            .filter(|change| change.path == ".gitattributes" || change.path.ends_with("/.gitattributes"))
-            .filter_map(|change| Some((change.path.as_str(), change.new?)))
-            .collect(),
-    };
+    let files: HashMap<&str, (Oid, u32)> = changes
+        .iter()
+        .filter(|change| change.path == ".gitattributes" || change.path.ends_with("/.gitattributes"))
+        .filter_map(|change| Some((change.path.as_str(), change.new?)))
+        .collect();
+    let rules = TreeRules { repo, entry: Box::new(|path| files.get(path).copied()) };
     let odb = repo.odb().map_err(|e| super::fatal(&e))?;
     let mut absent: Vec<String> = Vec::new();
     let lfs_is_ours = lfs.is_some() && crate::lfs::settings::foreign(&config).is_none();
@@ -2114,6 +2241,9 @@ pub(crate) fn prove_first_checkout(
         cancel: lfs.map(|reading| reading.cancel().clone()).unwrap_or_default(),
         index_goes: false,
         notices: Vec::new(),
+        operation: operation.to_string(),
+        told: writer::Told::Other,
+        edited: HashSet::new(),
     });
     Ok(FirstCheckout { token, stored, undecided })
 }

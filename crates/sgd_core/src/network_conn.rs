@@ -734,6 +734,7 @@ impl<'a> Link<'a> {
             username_locked: self.state.address_user.borrow().is_some(),
             password_allowed: allowed.contains(CredentialType::USER_PASS_PLAINTEXT),
             large_files: None,
+            header_kept_back: None,
         };
         // libgit2 asks again only after the server refused what was sent last: that sign-in is not offered again in this
         // session (it stays saved until the person decides what to do with it)
@@ -1256,6 +1257,7 @@ impl<'a> Link<'a> {
                     username_locked: self.state.address_user.borrow().is_some(),
                     password_allowed: false,
                     large_files: None,
+                    header_kept_back: None,
                     url,
                     host: self.host.clone(),
                     username: self

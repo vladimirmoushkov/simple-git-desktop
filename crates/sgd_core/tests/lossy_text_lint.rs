@@ -622,7 +622,7 @@ const FILES: &[Place] = &[
         "open LOW, writer: a process whose name is not text has no start time",
     ),
     ("native_write/lock_owner.rs", "read_owner", 1, OURS),
-    ("native_write/worktree_writer.rs", "load_record", 1, OURS),
+    ("native_write/worktree_writer.rs", "load", 1, OURS),
     ("native_write/worktree_writer.rs", "record_temps", 1, OURS),
     ("network_ssh.rs", "key_needs_passphrase", 1, IDS),
     ("network_stage.rs", "marker_state", 1, "a marker that cannot be read counts as held"),

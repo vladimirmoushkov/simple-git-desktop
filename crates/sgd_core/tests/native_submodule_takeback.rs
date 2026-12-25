@@ -14,7 +14,7 @@ use support::*;
 /// A checkout with a submodule `old` in `.gitmodules` (or without that file) and `own` at the end of `.git/config`, whose
 /// index is locked, so that an add fails after it wrote both files. Returns the checkout and the address to add.
 fn superproject(sandbox: &Sandbox, modules: bool, own: &str) -> (PathBuf, String) {
-    std::fs::write(&environment().global, "[protocol \"file\"]\n\tallow = always\n").unwrap();
+    allow_folders();
     let [far, sup] = ["far", "sup"].map(|name| {
         let folder = sandbox.path(name);
         std::fs::create_dir_all(&folder).unwrap();

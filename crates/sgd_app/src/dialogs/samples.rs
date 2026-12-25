@@ -18,7 +18,7 @@ use sgd_workspace::platform::OsInfo;
 use sgd_workspace::shell::ShellViewModel;
 use sgd_workspace::signin::{
     CertificateDialog, CertificatePrompt, CredentialsDialog, CredentialsPrompt, CredentialsReason, EngineToken,
-    HostKeyChangedDialog, HostKeyChangedPrompt, PassphraseDialog, PassphrasePrompt, RedirectPrompt,
+    HostKeyChangedDialog, HostKeyChangedPrompt, LargeFilesServer, PassphraseDialog, PassphrasePrompt, RedirectPrompt,
     RedirectRefusedDialog, SshQuestionDialog, SshQuestionPrompt, UnknownHostDialog, UnknownHostPrompt,
     WindowsAccountDialog, WindowsAccountPrompt,
 };
@@ -222,6 +222,8 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
                 reason: CredentialsReason::NothingStored,
                 saved_refused: false,
                 username_locked: false,
+                large_files: None,
+                header_kept_back: None,
             },
             true,
             OsInfo::current(),
@@ -234,6 +236,8 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
                 reason: CredentialsReason::Rejected,
                 saved_refused: true,
                 username_locked: false,
+                large_files: None,
+                header_kept_back: None,
             },
             true,
             OsInfo::current(),
@@ -246,6 +250,8 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
                 reason: CredentialsReason::NothingStored,
                 saved_refused: false,
                 username_locked: true,
+                large_files: None,
+                header_kept_back: None,
             },
             true,
             OsInfo::current(),
@@ -258,8 +264,28 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
                 reason: CredentialsReason::Rejected,
                 saved_refused: false,
                 username_locked: false,
+                large_files: None,
+                header_kept_back: None,
             },
             false,
+            OsInfo::current(),
+        )),
+        "signin-credentials-large-files" => over!(CredentialsDialog::new(
+            CredentialsPrompt {
+                url: "https://media.assets.example.net".into(),
+                host: "media.assets.example.net".into(),
+                username: None,
+                reason: CredentialsReason::NothingStored,
+                saved_refused: false,
+                username_locked: false,
+                large_files: Some(LargeFilesServer::NamedByRepository),
+                header_kept_back: Some(
+                    "The header in http.extraHeader was not sent to this server. To send it there, set \
+                     http.https://media.assets.example.net.extraHeader."
+                        .into(),
+                ),
+            },
+            true,
             OsInfo::current(),
         )),
         "signin-passphrase" => over!(PassphraseDialog::new(PassphrasePrompt {
@@ -347,6 +373,8 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
                     reason: CredentialsReason::NothingStored,
                     saved_refused: false,
                     username_locked: false,
+                    large_files: None,
+                    header_kept_back: None,
                 }),
             }))
         }

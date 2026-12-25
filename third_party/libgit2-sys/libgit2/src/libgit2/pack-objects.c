@@ -284,6 +284,39 @@ on_error:
 	return error;
 }
 
+/*
+ * Simple Git Desktop: before anything else that can fail, for git_packbuilder_free
+ * frees them always. On Windows freeing a condition that was never made fails,
+ * and its error took the place of the one that is to be told.
+ */
+static int init_locks(git_packbuilder *pb)
+{
+#ifdef GIT_THREADS
+	if (git_mutex_init(&pb->cache_mutex) != 0)
+		goto on_error;
+
+	if (git_mutex_init(&pb->progress_mutex) != 0) {
+		git_mutex_free(&pb->cache_mutex);
+		goto on_error;
+	}
+
+	if (git_cond_init(&pb->progress_cond) != 0) {
+		git_mutex_free(&pb->progress_mutex);
+		git_mutex_free(&pb->cache_mutex);
+		goto on_error;
+	}
+
+	return 0;
+
+on_error:
+	git_error_set(GIT_ERROR_OS, "failed to initialize packbuilder mutex");
+	return -1;
+#else
+	GIT_UNUSED(pb);
+	return 0;
+#endif
+}
+
 int git_packbuilder_new(git_packbuilder **out, git_repository *repo)
 {
 	git_hash_algorithm_t hash_algorithm;
@@ -299,6 +332,11 @@ int git_packbuilder_new(git_packbuilder **out, git_repository *repo)
 	hash_algorithm = git_oid_algorithm(pb->oid_type);
 	GIT_ASSERT(hash_algorithm);
 
+	if (init_locks(pb) < 0) {
+		git__free(pb);
+		return -1;
+	}
+
 	if (git_pool_init(&pb->object_pool, sizeof(struct walk_object)) < 0)
 		goto on_error;
 
@@ -312,18 +350,6 @@ int git_packbuilder_new(git_packbuilder **out, git_repository *repo)
 		packbuilder_config(pb) < 0 ||
 		init_deflate(&pb->zstream, pb) < 0)
 		goto on_error;
-
-#ifdef GIT_THREADS
-
-	if (git_mutex_init(&pb->cache_mutex) ||
-		git_mutex_init(&pb->progress_mutex) ||
-		git_cond_init(&pb->progress_cond))
-	{
-		git_error_set(GIT_ERROR_OS, "failed to initialize packbuilder mutex");
-		goto on_error;
-	}
-
-#endif
 
 	*out = pb;
 	return 0;

@@ -10974,6 +10974,10 @@ from a folder, which make their pack with the same code.
 - **Chains.** A copied chain can be longer than `pack.depth`, as with Git. `write_one` no longer calls itself, so its length does
   not matter. Two packs can have two objects each as a delta on the other; one of such a circle is not copied (`break_circles`).
 
+- **What was never made is not freed.** `git_packbuilder_new` made its mutexes and condition last, and its clean-up frees them after
+  every error. On Windows that failed for a condition that was never made, and "unrecoverable internal error" took the place of
+  the name of a refused setting. Now they are made first (`init_locks`). The packbuilder is the place for it: `git_cond_free`
+  would otherwise hide such a mistake of every other caller.
 - **Few writes.** The parts of a pack, often a few bytes long, are collected up to 64 KB, or for a tenth of a second, before
   `git_packbuilder_foreach` hands them on (`write_joined`); a larger part goes on as it is. Each call could be a packet, and in a
   folder it made the receiving side map its pack anew.
@@ -11329,7 +11333,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  			ret = -1; \
  			goto out; \
  		} \
-@@ -110,25 +198,90 @@
+@@ -110,25 +198,123 @@
  	} else if (ret == GIT_ENOTFOUND) { \
  	    (DST) = (DFLT); \
  	    ret = 0; \
@@ -11422,10 +11426,54 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
 +	return error;
 +}
 +
++/*
++ * Simple Git Desktop: before anything else that can fail, for git_packbuilder_free
++ * frees them always. On Windows freeing a condition that was never made fails,
++ * and its error took the place of the one that is to be told.
++ */
++static int init_locks(git_packbuilder *pb)
++{
++#ifdef GIT_THREADS
++	if (git_mutex_init(&pb->cache_mutex) != 0)
++		goto on_error;
++
++	if (git_mutex_init(&pb->progress_mutex) != 0) {
++		git_mutex_free(&pb->cache_mutex);
++		goto on_error;
++	}
++
++	if (git_cond_init(&pb->progress_cond) != 0) {
++		git_mutex_free(&pb->progress_mutex);
++		git_mutex_free(&pb->cache_mutex);
++		goto on_error;
++	}
++
++	return 0;
++
++on_error:
++	git_error_set(GIT_ERROR_OS, "failed to initialize packbuilder mutex");
++	return -1;
++#else
++	GIT_UNUSED(pb);
++	return 0;
++#endif
++}
++
  int git_packbuilder_new(git_packbuilder **out, git_repository *repo)
  {
  	git_hash_algorithm_t hash_algorithm;
-@@ -150,10 +303,12 @@
+@@ -144,29 +330,24 @@
+ 	hash_algorithm = git_oid_algorithm(pb->oid_type);
+ 	GIT_ASSERT(hash_algorithm);
+ 
++	if (init_locks(pb) < 0) {
++		git__free(pb);
++		return -1;
++	}
++
+ 	if (git_pool_init(&pb->object_pool, sizeof(struct walk_object)) < 0)
+ 		goto on_error;
+ 
  	pb->repo = repo;
  	pb->nr_threads = 1; /* do not spawn any thread by default */
  
@@ -11436,12 +11484,25 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
 +		git_hash_ctx_init(&pb->ctx, hash_algorithm) < 0 ||
  		git_repository_odb(&pb->odb, repo) < 0 ||
 -		packbuilder_config(pb) < 0)
+-		goto on_error;
+-
+-#ifdef GIT_THREADS
+-
+-	if (git_mutex_init(&pb->cache_mutex) ||
+-		git_mutex_init(&pb->progress_mutex) ||
+-		git_cond_init(&pb->progress_cond))
+-	{
+-		git_error_set(GIT_ERROR_OS, "failed to initialize packbuilder mutex");
 +		packbuilder_config(pb) < 0 ||
 +		init_deflate(&pb->zstream, pb) < 0)
  		goto on_error;
+-	}
+-
+-#endif
  
- #ifdef GIT_THREADS
-@@ -275,6 +430,20 @@
+ 	*out = pb;
+ 	return 0;
+@@ -275,6 +456,20 @@
  	return 0;
  }
  
@@ -11462,7 +11523,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  static int get_delta(void **out, git_odb *odb, git_pobject *po)
  {
  	git_odb_object *src = NULL, *trg = NULL;
-@@ -284,9 +453,11 @@
+@@ -284,9 +479,11 @@
  
  	*out = NULL;
  
@@ -11477,7 +11538,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  
  	error = git_delta(&delta_buf, &delta_size,
  		git_odb_object_data(src), git_odb_object_size(src),
-@@ -313,9 +484,205 @@
+@@ -313,9 +510,205 @@
  	return -1;
  }
  
@@ -11683,7 +11744,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  	int (*write_cb)(void *buf, size_t size, void *cb_data),
  	void *cb_data)
  {
-@@ -323,59 +690,55 @@
+@@ -323,59 +716,55 @@
  	git_object_t type;
  	unsigned char hdr[10], *zbuf = NULL;
  	void *data = NULL;
@@ -11776,7 +11837,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  
  		git_zstream_reset(&pb->zstream);
  
-@@ -384,74 +747,65 @@
+@@ -384,74 +773,65 @@
  
  		while (!git_zstream_done(&pb->zstream)) {
  			if ((error = git_zstream_get_output(zbuf, &zbuf_len, &pb->zstream)) < 0 ||
@@ -11888,7 +11949,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  }
  
  GIT_INLINE(void) add_to_write_order(git_pobject **wo, size_t *endp,
-@@ -626,26 +980,332 @@
+@@ -626,26 +1006,332 @@
  			add_family_to_write_order(wo, &wo_end, po);
  	}
  
@@ -12231,7 +12292,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  	int error;
  
  	if ((error = compute_write_order(&write_order, pb)) < 0)
-@@ -657,45 +1317,60 @@
+@@ -657,45 +1343,60 @@
  		goto done;
  	}
  
@@ -12311,7 +12372,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  	git__free(write_order);
  	return error;
  }
-@@ -777,7 +1452,12 @@
+@@ -777,7 +1478,12 @@
  
  	*ret = 0;
  
@@ -12325,7 +12386,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  
  	/* Let's not bust the allowed depth. */
  	if (src->depth >= max_depth)
-@@ -807,8 +1487,10 @@
+@@ -807,8 +1513,10 @@
  
  	/* Load data if not already done */
  	if (!trg->data) {
@@ -12338,7 +12399,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  
  		sz = git_odb_object_size(obj);
  		trg->data = git__malloc(sz);
-@@ -827,9 +1509,12 @@
+@@ -827,9 +1535,12 @@
  	}
  	if (!src->data) {
  		size_t obj_sz;
@@ -12353,7 +12414,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  			return -1;
  
  		sz = obj_sz;
-@@ -896,6 +1581,7 @@
+@@ -896,6 +1607,7 @@
  
  	trg_object->delta = src_object;
  	trg_object->delta_size = delta_size;
@@ -12361,7 +12422,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  	trg->depth = src->depth + 1;
  
  	*ret = 1;
-@@ -966,10 +1652,10 @@
+@@ -966,10 +1678,10 @@
  }
  
  static int find_deltas(git_packbuilder *pb, git_pobject **list,
@@ -12374,7 +12435,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  	struct unpacked *array;
  	size_t idx = 0, count = 0;
  	size_t mem_usage = 0;
-@@ -979,6 +1665,9 @@
+@@ -979,6 +1691,9 @@
  	array = git__calloc(window, sizeof(struct unpacked));
  	GIT_ERROR_CHECK_ALLOC(array);
  
@@ -12384,7 +12445,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  	for (;;) {
  		struct unpacked *n = array + idx;
  		size_t max_depth, j, best_base = SIZE_MAX;
-@@ -990,10 +1679,17 @@
+@@ -990,10 +1705,17 @@
  		}
  
  		pb->nr_deltified += 1;
@@ -12403,7 +12464,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  
  		po = *list++;
  		(*list_size)--;
-@@ -1039,10 +1735,11 @@
+@@ -1039,10 +1761,11 @@
  				break;
  
  			/* Simple Git Desktop: and the search for deltas */
@@ -12417,7 +12478,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  				goto on_error;
  			if (ret < 0)
  				break;
-@@ -1065,16 +1762,13 @@
+@@ -1065,16 +1788,13 @@
  		 * between writes at that moment.
  		 */
  		if (po->delta_data) {
@@ -12438,7 +12499,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  
  			GIT_ASSERT(git_packbuilder__cache_lock(pb) == 0);
  			pb->delta_cache_size -= po->delta_size;
-@@ -1122,228 +1816,437 @@
+@@ -1122,228 +1842,437 @@
  		git__free(array[i].data);
  	}
  	git__free(array);
@@ -13043,7 +13104,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  
  int git_packbuilder__prepare(git_packbuilder *pb)
  {
-@@ -1351,9 +2254,17 @@
+@@ -1351,9 +2280,17 @@
  	size_t i, n = 0;
  	int error;
  
@@ -13062,7 +13123,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  	/*
  	 * Although we do not report progress during deltafication, we
  	 * at least report that we are in the deltafication stage
-@@ -1369,6 +2280,10 @@
+@@ -1369,6 +2306,10 @@
  	for (i = 0; i < pb->nr_objects; ++i) {
  		git_pobject *po = pb->object_list + i;
  
@@ -13073,7 +13134,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  		/* Make sure the item is within our size limits */
  		if (po->size < 50 || po->size > pb->big_file_threshold)
  			continue;
-@@ -1380,7 +2295,7 @@
+@@ -1380,7 +2321,7 @@
  		git__tsort((void **)delta_list, n, type_size_sort);
  		if ((error = ll_find_deltas(pb, delta_list, n,
  				   pb->window_size + 1,
@@ -13082,7 +13143,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  			git__free(delta_list);
  			return error;
  		}
-@@ -1395,11 +2310,65 @@
+@@ -1395,11 +2336,65 @@
  
  #define PREPARE_PACK error = git_packbuilder__prepare(pb); if (error < 0) { return error; }
  
@@ -13149,7 +13210,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  }
  
  int git_packbuilder__write_buf(git_str *buf, git_packbuilder *pb)
-@@ -1418,7 +2387,10 @@
+@@ -1418,7 +2413,10 @@
  static int write_cb(void *buf, size_t len, void *payload)
  {
  	struct pack_write_context *ctx = payload;
@@ -13161,7 +13222,7 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  }
  
  int git_packbuilder_write(
-@@ -1872,5 +2844,9 @@
+@@ -1872,5 +2870,9 @@
  
  	git__free(pb->pack_name);
  
@@ -14287,7 +14348,7 @@ Test: `trees_that_come_again_hide_nothing` in `cargo test -p sgd_core --test nat
  };
  
  #ifdef GIT_THREADS
-@@ -2619,10 +2621,47 @@
+@@ -2645,10 +2647,47 @@
  	return 0;
  }
  
@@ -14336,7 +14397,7 @@ Test: `trees_that_come_again_hide_nothing` in `cargo test -p sgd_core --test nat
  	int error;
  	size_t i;
  
-@@ -2633,21 +2672,20 @@
+@@ -2659,21 +2698,20 @@
  		return 0;
  
  	obj->uninteresting = 1;
@@ -14365,7 +14426,7 @@ Test: `trees_that_come_again_hide_nothing` in `cargo test -p sgd_core --test nat
  			break;
  		default:
  			/* it's a submodule or something unknown, we don't want it */
-@@ -2655,8 +2693,7 @@
+@@ -2681,8 +2719,7 @@
  		}
  	}
  
@@ -14375,7 +14436,7 @@ Test: `trees_that_come_again_hide_nothing` in `cargo test -p sgd_core --test nat
  	return error;
  }
  
-@@ -2688,48 +2725,46 @@
+@@ -2714,48 +2751,46 @@
  	return 0;
  }
  
@@ -14449,7 +14510,7 @@ Test: `trees_that_come_again_hide_nothing` in `cargo test -p sgd_core --test nat
  			break;
  		default:
  			/* it's a submodule or something unknown, we don't want it */
-@@ -2737,7 +2772,7 @@
+@@ -2763,7 +2798,7 @@
  		}
  	}
  
@@ -14458,7 +14519,7 @@ Test: `trees_that_come_again_hide_nothing` in `cargo test -p sgd_core --test nat
  	return error;
  }
  
-@@ -2745,7 +2780,6 @@
+@@ -2771,7 +2806,6 @@
  {
  	int error;
  	git_commit *commit = NULL;
@@ -14466,7 +14527,7 @@ Test: `trees_that_come_again_hide_nothing` in `cargo test -p sgd_core --test nat
  
  	obj->seen = 1;
  
-@@ -2755,15 +2789,8 @@
+@@ -2781,15 +2815,8 @@
  	if ((error = git_commit_lookup(&commit, pb->repo, &obj->id)) < 0)
  		return error;
  
@@ -15269,6 +15330,191 @@ index 381e21a6..0bb433ad 100644
  }
  
  /*
+```
+
+### 74. odb.c, odb.h and odb_loose.c (loose objects are read without the lock)
+
+One lock keeps the list of an object database's places, and libgit2 held it while it read an object, too. Threads that make a
+pack of loose objects waited for one another there: reading and unpacking the files is most of that work. Now the lock is let go
+while libgit2's own backend for loose objects reads (`odb_read_1`).
+
+- **Who reads that way.** Everything that asks for an object's content: `git_odb_read`, and with it the lookup of commits, trees,
+  blobs and tags, checkout, diff and the threads that make a pack; and `git_odb_read_header`, where a place has no answer of its
+  own for size and kind. As before under the lock: packs, places that an application adds, the header alone, a shortened name,
+  "is it there", writing, and the search for any good copy (`git_odb__read_any_copy`).
+- **Nothing of the backend is written by a read.** `loose_backend__read` builds the path in memory of its own from the folder and
+  options, which don't change after the backend was made, and reads one file. A backend is freed with the whole database only.
+  It is recognised by its function (`git_odb_backend_loose__is`), not by its place in the list.
+- **The list may grow meanwhile**, and it is sorted anew then. `backends_added` counts that. When it has changed, the list is gone
+  through from its start, and each place that was not asked is. With more than 16 places all is read under the lock.
+- **Two threads may read the same object at the same time.** Each checks its content against the name as before; both get the one
+  object that comes first into the cache, and the other is freed there (`git_cache_store_raw`, as before for a read that raced
+  with a store).
+- **Other programs** never knew this lock. What a read says while a file is replaced or removed is what it said before, on Windows
+  too: the file is opened with the same sharing. Within the application a write still has the lock, and only sets the time of a
+  file that is there. One case is new: two threads write the same new object at the same time and a third reads it just then. On
+  Windows the second rename finds the file open; it is tried again (`p_rename`), and a read of a loose file is short.
+
+A push to an empty folder, all objects loose (medians of 5 rounds in turns on 8 processors, server under load):
+
+| objects | threads | Git 2.56.1 | before this patch | now |
+|---|---|---|---|---|
+| 25,028 (10 MB) | 1 | 4.23 s | 5.46 s | 5.32 s |
+| | 2 | 3.67 s | 3.92 s | 3.10 s |
+| | 8 | 4.21 s | 4.82 s | 2.36 s |
+| 25,028 (133 MB) | 1 | 29.4 s | 36.7 s | 36.7 s |
+| | 2 | 26.5 s | 19.5 s | 18.0 s |
+| | 8 | 25.0 s | 11.8 s | 8.0 s |
+
+With one thread nothing is gained, and Git is a quarter faster there. The packs are the same as before.
+
+Test: `cargo test -p sgd_core --test native_loose_reads`; `git_odb__on_read_without_lock` is the place where the test adds one.
+
+```diff
+--- a/libgit2/src/libgit2/odb.c
++++ b/libgit2/src/libgit2/odb.c
+@@ -378,6 +378,7 @@
+ 		return -1;
+ 	}
+ 	git_vector_sort(&odb->backends);
++	odb->backends_added++;
+ 	internal->backend->odb = odb;
+ 	git_mutex_unlock(&odb->lock);
+ 	return 0;
+@@ -1187,6 +1188,11 @@
+ 	return error;
+ }
+ 
++/* Simple Git Desktop: so many are asked without the lock; more than that are asked as upstream does */
++#define ASKED_MOST 16
++
++void (*git_odb__on_read_without_lock)(git_odb *db);
++
+ static int odb_read_1(
+ 	git_odb_object **out,
+ 	git_odb *db,
+@@ -1198,7 +1204,9 @@
+ 	git_rawobj raw;
+ 	git_odb_object *object;
+ 	git_oid hashed;
+-	bool found = false;
++	bool found = false, is_locked = true;
++	const git_odb_backend *asked[ASKED_MOST];
++	size_t nr_asked = 0, j;
+ 	int error = 0;
+ 
+ 	if (!only_refreshed) {
+@@ -1213,24 +1221,65 @@
+ 	for (i = 0; i < db->backends.length && !found; ++i) {
+ 		backend_internal *internal = git_vector_get(&db->backends, i);
+ 		git_odb_backend *b = internal->backend;
++		size_t added = db->backends_added;
+ 
+ 		if (only_refreshed && !b->refresh)
+ 			continue;
+ 
+-		if (b->read != NULL) {
+-			error = b->read(&raw.data, &raw.len, &raw.type, b, id);
+-			if (error == GIT_PASSTHROUGH || error == GIT_ENOTFOUND)
+-				continue;
++		for (j = 0; j < nr_asked && asked[j] != b; j++)
++			/* nothing */;
+ 
+-			if (error < 0) {
++		if (j < nr_asked || !b->read)
++			continue;
++
++		/*
++		 * Simple Git Desktop: loose objects are read without the lock, so that
++		 * threads can do it at the same time. The backend stays: they are freed
++		 * with the whole database only.
++		 */
++		if (db->backends.length <= ASKED_MOST && nr_asked < ASKED_MOST) {
++			asked[nr_asked++] = b;
++
++			if (git_odb_backend_loose__is(b)) {
+ 				git_mutex_unlock(&db->lock);
+-				return error;
++				is_locked = false;
++
++				if (git_odb__on_read_without_lock)
++					git_odb__on_read_without_lock(db);
+ 			}
++		}
+ 
+-			found = true;
++		error = b->read(&raw.data, &raw.len, &raw.type, b, id);
++
++		if (error == GIT_PASSTHROUGH || error == GIT_ENOTFOUND) {
++			if (!is_locked) {
++				if ((error = git_mutex_lock(&db->lock)) < 0) {
++					git_error_set(GIT_ERROR_ODB, "failed to acquire the odb lock");
++					return error;
++				}
++
++				is_locked = true;
++
++				/* (one was added, perhaps before this one: those that weren't asked are) */
++				if (db->backends_added != added)
++					i = (size_t)-1;
++			}
++
++			continue;
+ 		}
++
++		if (error < 0) {
++			if (is_locked)
++				git_mutex_unlock(&db->lock);
++
++			return error;
++		}
++
++		found = true;
+ 	}
+-	git_mutex_unlock(&db->lock);
++
++	if (is_locked)
++		git_mutex_unlock(&db->lock);
+ 
+ 	if (!found)
+ 		return GIT_ENOTFOUND;
+--- a/libgit2/src/libgit2/odb.h
++++ b/libgit2/src/libgit2/odb.h
+@@ -49,6 +49,7 @@
+ 	git_mutex lock;  /* protects backends */
+ 	git_odb_options options;
+ 	git_vector backends;
++	size_t backends_added; /* Simple Git Desktop: grows with the list */
+ 	git_cache own_cache;
+ 	git_commit_graph *cgraph;
+ 	unsigned int do_fsync :1;
+@@ -123,6 +124,12 @@
+ struct git_pack_entry;
+ int git_odb__find_packed(struct git_pack_entry *out, git_odb *db, const git_oid *id);
+ 
++/* Simple Git Desktop: called by a read after it let go of the lock (for tests) */
++extern void (*git_odb__on_read_without_lock)(git_odb *db);
++
++/* Simple Git Desktop: whether it is libgit2's own for loose objects. Nothing of that one changes once it is made. */
++bool git_odb_backend_loose__is(const git_odb_backend *backend);
++
+ /* Simple Git Desktop: as git_odb_read, but the object isn't put into the cache */
+ int git_odb__read_once(git_odb_object **out, git_odb *db, const git_oid *id);
+ 
+--- a/libgit2/src/libgit2/odb_loose.c
++++ b/libgit2/src/libgit2/odb_loose.c
+@@ -653,6 +653,11 @@
+ 	return error;
+ }
+ 
++bool git_odb_backend_loose__is(const git_odb_backend *backend)
++{
++	return backend->read == &loose_backend__read;
++}
++
+ static int loose_backend__read_prefix(
+ 	git_oid *out_oid,
+ 	void **buffer_p,
 ```
 
 ## Licence
@@ -19801,6 +20047,108 @@ index f80c0d5c..a47ad8c0 100644
 +}
 +
 +#endif
+```
+
+### 70. index.c and lib.rs (an index is parsed once in one action)
+
+An action that writes the index looks at it before its lock, compares the file under the lock byte by byte with what it read,
+edits a private copy and gives its caller a handle with the index as it is then. libgit2 can only read an index from a file, so
+the same bytes were parsed three times, and their checksum made as often (three times 60 to 90 ms with 100,000 files).
+`git_index__read_buffer` reads an index from bytes that are in memory, with every look of an ordinary reading: the checksum, the
+number of entries, the extensions. `git_index__set_path` then names the file that holds the same bytes. The stamp by which
+libgit2 notices another program's write is taken from that file before the caller compares its content, or, when the index's
+own file was renamed, stays the one of its writing.
+
+Tests: `cargo test -p sgd_core --lib index_txn` (each cut and each changed byte is refused in the same words as from a file; a
+write by another program between the reading and the lock, before the end and after it is noticed).
+
+```diff
+diff --git a/lib.rs b/lib.rs
+index ba4c035b..cea30758 100644
+--- a/lib.rs
++++ b/lib.rs
+@@ -3762,6 +3762,9 @@ extern "C" {
+         buffer: *const c_char,
+         len: size_t,
+     ) -> c_int;
++    // Simple Git Desktop: defined in index.c; see README.md, section 70.
++    pub fn git_index__read_buffer(index: *mut git_index, buffer: *const c_char, len: size_t) -> c_int;
++    pub fn git_index__set_path(index: *mut git_index, path: *const c_char, moved: c_int) -> c_int;
+     pub fn git_index_write_tree_to(
+         out: *mut git_oid,
+         index: *mut git_index,
+diff --git a/libgit2/src/libgit2/index.c b/libgit2/src/libgit2/index.c
+index 8c8f5c27..e534cd90 100644
+--- a/libgit2/src/libgit2/index.c
++++ b/libgit2/src/libgit2/index.c
+@@ -975,6 +975,67 @@ int git_index__set_tree_cache(git_index *index, const char *buffer, size_t len)
+ 	return error;
+ }
+ 
++/*
++ * Simple Git Desktop: reads an index from the bytes of its file; `buffer[len]`
++ * must be zero, as after `git_futils_readbuffer`: a path of version 4 is read
++ * up to its zero. The index belongs to no file until `git_index__set_path`. See
++ * third_party/libgit2-sys/README.md, patch 70.
++ */
++int git_index__read_buffer(git_index *index, const char *buffer, size_t len)
++{
++	int error;
++
++	GIT_ASSERT_ARG(index);
++	GIT_ASSERT_ARG(buffer);
++	GIT_ASSERT_ARG(buffer[len] == '\0');
++
++	if ((error = git_index_clear(index)) < 0 ||
++	    (error = parse_index(index, buffer, len)) < 0)
++		return error;
++
++	index->dirty = 0;
++	return 0;
++}
++
++/*
++ * Simple Git Desktop: `path` is the index's file from now on, and holds what
++ * the index holds. With `moved` the file this index was written to was renamed
++ * to `path`: its stamp stays, so that a file another program has put there in
++ * the meantime is noticed at the next reading. Without, the stamp is taken from
++ * `path`, and the caller compares the content after that. What is known of the
++ * entries beside the file is forgotten, as after a reading.
++ */
++int git_index__set_path(git_index *index, const char *path, int moved)
++{
++	git_futils_filestamp stamp = {{0}};
++	git_index_entry *entry;
++	char *copy;
++	size_t i;
++
++	GIT_ASSERT_ARG(index);
++	GIT_ASSERT_ARG(path);
++
++	if (!moved && git_futils_filestamp_check(&stamp, path) < 0) {
++		git_error_set(GIT_ERROR_INDEX, "the index file '%s' is not there", path);
++		return GIT_ENOTFOUND;
++	}
++
++	copy = git__strdup(path);
++	GIT_ERROR_CHECK_ALLOC(copy);
++
++	git__free(index->index_file_path);
++	index->index_file_path = copy;
++	index->on_disk = 1;
++	index->dirty = 0;
++	if (!moved)
++		git_futils_filestamp_set(&index->stamp, &stamp);
++
++	git_vector_foreach(&index->entries, i, entry)
++		entry->flags_extended &= GIT_INDEX_ENTRY_EXTENDED_FLAGS;
++
++	return 0;
++}
++
+ size_t git_index_entrycount(const git_index *index)
+ {
+ 	GIT_ASSERT_ARG(index);
 ```
 
 ## Upgrading libgit2-sys

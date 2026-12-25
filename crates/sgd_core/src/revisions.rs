@@ -451,7 +451,8 @@ impl Git {
         Ok(created.output.trim().to_string())
     }
 
-    /// `git merge --ff --no-edit -- refs/heads/<source>` into the checked-out `branch`. C#: `MergeBranchAsync`, both
+    /// `git merge --ff --no-edit -- <source>` (by its long name where `name_of_branch` says so) into the checked-out
+    /// `branch`. C#: `MergeBranchAsync`, both
     /// variants. `cancel` applies only while waiting for another write to the repository. With `progress` Git runs
     /// with `--progress` and reports "Updating files" (a local write: the reports say that it cannot be cancelled).
     pub fn merge_branch(
@@ -496,7 +497,9 @@ impl Git {
             if progress.is_some() {
                 args.push("--progress".into());
             }
-            args.extend(strings(&["--ff", "--no-edit", "--", &format!("refs/heads/{source}")]));
+            let repo = git2::Repository::open(&directory)?;
+            let name = crate::native_write::merge_state::name_of_branch(&repo, source);
+            args.extend(strings(&["--ff", "--no-edit", "--", &name]));
             self.run_local_write(location, &directory, &args, progress, &[])
         })
         .map(|()| Vec::new())

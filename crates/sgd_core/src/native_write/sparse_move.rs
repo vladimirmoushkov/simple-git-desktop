@@ -56,6 +56,27 @@ pub(crate) fn is_on(repo: &git2::Repository, operation: &str) -> Result<bool> {
     super::sparse::is_on(repo, operation)
 }
 
+/// What a move will do to files as far as it can be told without the index lock, for a look ahead that decides nothing:
+/// `changes` inside the patterns, and the files that come because they are inside again. (A [`Border`] says it for the move.)
+pub(super) fn changes_ahead(repo: &git2::Repository, changes: Vec<Change>, operation: &str) -> Result<Vec<Change>> {
+    let rules = Rules::read(repo, operation)?;
+    let (false, false, Some(workdir)) = (rules.is_off(), matches!(rules, Rules::NoFile), repo.workdir()) else {
+        return Ok(changes);
+    };
+    let changed: HashSet<&str> = changes.iter().map(|change| change.path.as_str()).collect();
+    let index = repo.index().map_err(|error| super::fatal(&error))?;
+    let arriving: Vec<Change> = index
+        .iter()
+        .filter(|entry| (entry.flags >> 12) & 3 == 0 && entry.flags_extended & SKIP_WORKTREE != 0)
+        .filter(|entry| rules.contains(&entry.path))
+        .filter_map(|entry| Some((String::from_utf8(entry.path).ok()?, (entry.id, entry.mode))))
+        .filter(|(path, _)| !changed.contains(path.as_str()) && !is_there(workdir, path))
+        .map(|(path, target)| Change { path, old: None, new: Some(target) })
+        .collect();
+    drop(changed);
+    Ok(changes.into_iter().filter(|change| rules.contains(change.path.as_bytes())).chain(arriving).collect())
+}
+
 /// The object and the mode of an entry.
 type Target = (Oid, u32);
 

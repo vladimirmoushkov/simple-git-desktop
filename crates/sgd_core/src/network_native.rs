@@ -279,6 +279,40 @@ fn default_remote(repo: &Repository, config: &Config) -> Result<Option<String>> 
     {
         return Ok(Some(remote.text().refused()?.to_string()));
     }
+    only_or_origin(repo)
+}
+
+/// The remote to ask for large files: that of the branch whose files are wanted, else that of the current one, else
+/// `remote.lfsdefault`, else the only one, else `origin`. (git-lfs begins with the current branch: while it switches, that is
+/// the one that is left.) What a setting names counts when it is a remote with an address.
+pub(crate) fn remote_for_large_files(
+    repo: &Repository,
+    config: &Config,
+    wanted: Option<&str>,
+) -> Result<Option<String>> {
+    let is_one =
+        |name: &str| fetch_address(config, name).refused().map(|address| address.is_some_and(|a| !a.is_empty()));
+    let of_current = current_branch(repo).map(|branch| remote_of(config, &branch).refused()).transpose()?.flatten();
+    let of_current = of_current.map(|remote| remote.text().map(String::from).refused()).transpose()?;
+    let default = config_value::text(config, "remote.lfsdefault").refused()?;
+    for name in [wanted.map(String::from), of_current, default].into_iter().flatten() {
+        if is_one(&name)? {
+            return Ok(Some(name));
+        }
+    }
+    let last = only_or_origin(repo)?;
+    Ok(match last {
+        Some(name) if is_one(&name)? => Some(name),
+        _ => None,
+    })
+}
+
+/// `branch.<name>.remote` of a branch here, as text.
+pub(crate) fn remote_of_branch(config: &Config, branch: &str) -> Result<Option<String>> {
+    remote_of(config, branch.as_bytes()).refused()?.map(|remote| remote.text().map(String::from).refused()).transpose()
+}
+
+fn only_or_origin(repo: &Repository) -> Result<Option<String>> {
     let names =
         repo.remotes().map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
     let names: Vec<&[u8]> = names.iter_bytes().collect();
@@ -412,8 +446,9 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// What `git pull --ff-only --no-rebase` decides after its fetch, and what it says when it refuses (`native_pull`).
-    fn decide_pull(&self, tip_before: Option<Oid>) -> Result<Vec<String>> {
+    /// What `git pull --ff-only --no-rebase` decides after its fetch (None: there is nothing to bring), and what it says when it
+    /// refuses (`native_pull`).
+    fn decide_pull(&self, tip_before: Option<Oid>) -> Result<Option<crate::network_pull::Going>> {
         let name = current_branch(&self.repo);
         let heads = self.merge_heads()?;
         let branch = name.as_ref().map(|name| String::from_utf8_lossy(name).into_owned());
@@ -477,7 +512,7 @@ example): from then on '{branch}' follows the branch that is made there.\n",
             if branch.is_some() {
                 crate::network_pull::record_up_to_date(self.git, self.location, head, self.cancel)?;
             }
-            return Ok(Vec::new());
+            return Ok(None);
         }
         if leads_to(&self.repo, target, head, self.cancel)? {
             // A fast-forward: the branch, the index and the working folder move to the fetched commit (see `network_pull`).
@@ -489,15 +524,7 @@ example): from then on '{branch}' follows the branch that is made there.\n",
                 ));
             };
             let action = self.action.clone().unwrap_or_else(|| "pull".to_string());
-            return crate::network_pull::fast_forward(&crate::network_pull::Move {
-                git: self.git,
-                location: self.location,
-                branch: &branch,
-                head,
-                target,
-                action: &action,
-                cancel: self.cancel,
-            });
+            return Ok(Some(crate::network_pull::Going { branch, head, target, action, notes: Vec::new() }));
         }
         let advice = self.config.get_bool("advice.diverging").unwrap_or(true)
             && self.config.get_bool("advice.default").unwrap_or(true);
@@ -1934,6 +1961,10 @@ impl Git {
     /// working folder to the fetched commit (a fast-forward, see `network_pull`). A tracked pull (`tracked`: the one that
     /// asks for progress) writes `pull --progress --ff-only --no-rebase` into the reflogs, as the command does. Returns the
     /// lines the fetch has to say (see `fetch_noticing`) and those of files the move could not handle.
+    ///
+    /// `going` is what an earlier run of the same pull has decided, when that ended to download large files: this one goes on
+    /// from there, without another fetch. A branch that was moved meanwhile is refused.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn native_pull(
         &self,
         location: &RepositoryLocation,
@@ -1941,9 +1972,19 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         profiles: Option<&AuthenticationProfiles>,
         tracked: bool,
+        round: crate::lfs::bring::Round<'_>,
+        going: &mut Option<crate::network_pull::Going>,
     ) -> Result<Vec<String>> {
         require_worktree(location)?;
         cancel.check()?;
+        if let Some(going) = going {
+            // (all but the fetch is looked at anew)
+            let repo = crate::native_write::open_for_write(self, location, "pull")?;
+            crate::native_write::interrupted_merge::before_write(&repo, "pull")?;
+            crate::network_pull::refuse_before_fetch(&repo)?;
+            crate::network_pull::refuse_moved(&repo, going)?;
+            return self.go_on_with_a_pull(location, cancel, going, round);
+        }
         let mut engine = Engine::new(self, location, cancel, progress)?;
         // what Git checks before it fetches
         crate::native_write::interrupted_merge::before_write(&engine.repo, "pull")?;
@@ -1955,10 +1996,31 @@ impl Git {
         // moving it, is "fetch updated the current branch head"); this engine does not go on in that case
         let tip_before = engine.repo.head().ok().and_then(|head| head.target());
         engine.fetch(None, profiles)?;
-        let mut notes = engine.notices.take();
+        let notes = engine.notices.take();
         cancel.check()?;
-        notes.extend(engine.decide_pull(tip_before)?);
-        Ok(notes)
+        let Some(decided) = engine.decide_pull(tip_before)? else { return Ok(notes) };
+        let going = going.insert(crate::network_pull::Going { notes, ..decided });
+        self.go_on_with_a_pull(location, cancel, going, round)
+    }
+
+    fn go_on_with_a_pull(
+        &self,
+        location: &RepositoryLocation,
+        cancel: &Cancel,
+        going: &crate::network_pull::Going,
+        round: crate::lfs::bring::Round<'_>,
+    ) -> Result<Vec<String>> {
+        let the_move = crate::network_pull::Move {
+            git: self,
+            location,
+            branch: &going.branch,
+            head: going.head,
+            target: going.target,
+            action: &going.action,
+            cancel,
+        };
+        let notices = crate::network_pull::fast_forward(&the_move, round)?;
+        Ok(going.notes.iter().cloned().chain(notices).collect())
     }
 
     /// Native "Test connection" of a remote (see `Engine::check`).

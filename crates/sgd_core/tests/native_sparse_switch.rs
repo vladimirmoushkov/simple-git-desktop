@@ -484,7 +484,7 @@ fn untracked(d: &Path) -> BTreeMap<String, String> {
 fn git_act(d: &Path, act: Act) -> Out {
     match act {
         Switch(branch) => git_dated_try(d, T0 + 500, &["switch", branch]),
-        Forward(branch) => git_dated_try(d, T0 + 500, &["merge", "--ff-only", &format!("refs/heads/{branch}")]),
+        Forward(branch) => git_dated_try(d, T0 + 500, &["merge", "--ff-only", branch]),
         Pull => git_dated_try(d, T0 + 500, &["pull", "--progress", "--ff-only", "--no-rebase"]),
     }
 }

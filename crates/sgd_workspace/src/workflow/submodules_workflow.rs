@@ -1192,7 +1192,8 @@ impl SubmodulesWorkflow {
         self.detail.path_text = if entry.path.contains('/') { entry.path.clone() } else { String::new() };
         let url = self.declaration_of(&entry.path).and_then(|declaration| declaration.url.as_deref());
         self.detail.subtitle = match url.filter(|url| !url.is_empty()) {
-            Some(url) => format!("submodule at {} · {url}", entry.path),
+            // (the address as a message shows one: a declaration can carry a password)
+            Some(url) => format!("submodule at {} · {}", entry.path, sgd_core::shown_address(url)),
             None => format!("submodule at {}", entry.path),
         };
     }

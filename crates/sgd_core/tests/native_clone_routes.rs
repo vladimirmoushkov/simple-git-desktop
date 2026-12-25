@@ -539,7 +539,8 @@ fn a_cancel_at_the_first_number_leaves_the_remote_as_it_was() {
 
 /// How late a cancel is seen that comes with the first "Writing objects" with numbers: milliseconds until the push has ended, and
 /// how many bytes the line took after it. With `SGD_LATE_RATE`, no cancel: how the reports move on a line of so many bytes a
-/// second (0: as fast as it can). For a push of one small commit and of all of `SGD_PUSH_FROM`, over each way.
+/// second (0: as fast as it can); with `SGD_LATE_STILL` milliseconds as well, a cancel comes once no report came for so long, and
+/// what it took to end is told. For a push of one small commit and of all of `SGD_PUSH_FROM`, over each way.
 #[test]
 #[ignore = "a measurement"]
 fn how_late_a_cancel_is_seen() {
@@ -564,8 +565,13 @@ fn how_late_a_cancel_is_seen() {
         cases.push(("large".into(), work, None));
     }
     let rate: Option<u64> = std::env::var("SGD_LATE_RATE").ok().and_then(|rate| rate.parse().ok());
+    let still =
+        std::env::var("SGD_LATE_STILL").ok().and_then(|still| still.parse().ok()).map(std::time::Duration::from_millis);
     for (name, work, before) in &cases {
         for way in ["ssh", "own ssh", "http", "http in pieces", "folder"] {
+            if std::env::var("SGD_LATE_WAY").is_ok_and(|only| only != way) {
+                continue;
+            }
             let server = if way.ends_with("ssh") { &servers.ssh_ed25519 } else { &servers.http };
             let (port, count) = counting_line(server.port, rate.unwrap_or(0));
             let bare = server.bare("late");
@@ -578,11 +584,27 @@ fn how_late_a_cancel_is_seen() {
             let location = engine.open(work).unwrap();
             let (cancel, at) = (Cancel::new(), RefCell::new(None));
             let (reports, begun) = (RefCell::new(Vec::new()), Instant::now());
+            let last_report = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
+            let is_over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let watcher = still.map(|still| {
+                let (last_report, is_over, cancel) = (last_report.clone(), is_over.clone(), cancel.clone());
+                std::thread::spawn(move || {
+                    while !is_over.load(SeqCst) {
+                        if last_report.lock().unwrap().is_some_and(|last| last.elapsed() >= still) {
+                            cancel.cancel();
+                            return Some(Instant::now());
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    None
+                })
+            });
             let progress = |report: Progress| {
                 if report.phase != "Writing objects" || report.total.is_none() {
                     return;
                 }
                 reports.borrow_mut().push((begun.elapsed().as_millis(), report.completed.unwrap_or(0)));
+                *last_report.lock().unwrap() = Some(Instant::now());
                 if rate.is_none() && at.borrow().is_none() {
                     // (what was written is through the line before it is looked at)
                     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -594,7 +616,9 @@ fn how_late_a_cancel_is_seen() {
             let ended =
                 engine.push_with_progress(&location, "main", Some("origin"), Some(&progress), &cancel, profiles);
             let took = at.borrow().map(|at| at.0.elapsed().as_millis());
-            let all = begun.elapsed().as_millis();
+            let (all, ended_at) = (begun.elapsed().as_millis(), Instant::now());
+            is_over.store(true, SeqCst);
+            let in_a_gap = watcher.and_then(|watcher| watcher.join().unwrap());
             std::thread::sleep(std::time::Duration::from_millis(200));
             let end = match &ended {
                 Ok(()) => "arrived".to_string(),
@@ -608,6 +632,14 @@ fn how_late_a_cancel_is_seen() {
                     done.unwrap_or(0),
                     of.unwrap_or(0),
                     count[0].load(SeqCst) - bytes
+                );
+                continue;
+            }
+            if let Some(at) = in_a_gap {
+                let took = ended_at.duration_since(at).as_millis();
+                let (when, done) = reports.borrow().last().copied().unwrap_or_default();
+                println!(
+                    "STILL|{name:<5}|{way:<14}|ended {took} ms after the cancel|last report at {when} ms with {done} objects written|all {all} ms|{end}"
                 );
                 continue;
             }

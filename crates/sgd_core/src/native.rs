@@ -1134,7 +1134,9 @@ fn read_status_from(
         if index.is_none() && index_stamp(&index_path) != stamp {
             return Err(Decline::transient("the index changed while it was read"));
         }
-        let index = index.or_decline("the index cannot be read")?;
+        let index = index.ok_or_else(|| {
+            Decline::new(crate::native_write::why_unreadable(&index_path, ids).unwrap_or("the index cannot be read"))
+        })?;
         if index.has_extension("link") || index.has_extension("sdir") {
             return Err(Decline::new("the index is a split or sparse index"));
         }
@@ -1616,7 +1618,7 @@ fn walk_for_all(
             config_bool(config, "core.filemode") != Some(false),
             config_bool(config, "core.symlinks") != Some(false),
         );
-    let staged = || crate::native_rows::staged(repo, tip);
+    let staged = || crate::native_rows::staged(repo, index, tip);
     let failed = || Err(Decline::new("the walk of the working folder failed"));
     let walk = || ignore.walk(&tracked, threads);
     let (walked, staged) = if index.entries.len() < FILES_FOR_A_THREAD {
@@ -1950,13 +1952,9 @@ fn collect_changes(
         }
         // A submodule is a gitlink in the index or in HEAD, which can only differ where something is staged (the deltas'
         // modes are not asked: git2 panics on modes it does not know).
-        let in_head = row.staged.as_ref().is_some_and(|staged| staged.how != Delta::Added);
+        let in_head = row.staged.as_ref().filter(|staged| staged.how != Delta::Added);
         let gitlink = index.and_then(|index| index.find(path)).is_some_and(|entry| entry.mode == 0o160000)
-            || head_tree
-                .as_ref()
-                .filter(|_| in_head)
-                .and_then(|tree| tree.get_path(Path::new(path)).ok())
-                .is_some_and(|entry| entry.filemode() == 0o160000);
+            || in_head.is_some_and(|staged| head_mode(&head_tree, path, staged) == 0o160000);
         // (with another executable bit or as another type it is changed, whatever its content)
         if verdict.is_none()
             && state.intersects(git2::Status::WT_MODIFIED | git2::Status::WT_TYPECHANGE)
@@ -2018,7 +2016,7 @@ fn collect_changes(
                 )),
                 Delta::Deleted => sources.push((
                     changes.len(),
-                    Candidate { path: path.to_string(), id: staged.old, mode: head_mode(&head_tree, path) },
+                    Candidate { path: path.to_string(), id: staged.old, mode: head_mode(&head_tree, path, staged) },
                 )),
                 _ => {}
             }
@@ -2572,7 +2570,10 @@ fn executable_bit_changed(index: Option<&IndexFile>, directory: &Path, path: &st
 }
 
 /// The mode of `path` in HEAD's tree (0 when it is not there).
-fn head_mode(tree: &Option<git2::Tree<'_>>, path: &str) -> u32 {
+fn head_mode(tree: &Option<git2::Tree<'_>>, path: &str, staged: &crate::native_rows::Staged) -> u32 {
+    if let Some(mode) = staged.old_mode {
+        return mode;
+    }
     tree.as_ref().and_then(|tree| tree.get_path(Path::new(path)).ok()).map_or(0, |entry| entry.filemode() as u32)
 }
 

@@ -189,10 +189,13 @@ impl Git {
             }
             let result = self.run_with(&directory, &args, &writes())?;
             result.ensure_success(&[])?;
+            let said = format!("{}\n{}", result.output, result.error);
+            let left =
+                said.lines().filter_map(|line| line.strip_prefix("Ignoring path ")).map(str::to_string).collect();
             let after = self.stash_tip(&directory)?;
             Ok(match after {
-                Some(id) if Some(&id) != before.as_ref() => StashPushResult { created: true, id: Some(id) },
-                _ => StashPushResult { created: false, id: None },
+                Some(id) if Some(&id) != before.as_ref() => StashPushResult { created: true, id: Some(id), left },
+                _ => StashPushResult { created: false, id: None, left },
             })
         })
     }

@@ -185,7 +185,7 @@ const ACTS: &[Act] = &[
     Act {
         name: "merge",
         staged: false,
-        git: |d| dated_git(d, &["merge", "-q", "--no-edit", "refs/heads/side"]),
+        git: |d| dated_git(d, &["merge", "-q", "--no-edit", "side"]),
         ours: |git, d| merge(git, d, "side"),
     },
     Act {

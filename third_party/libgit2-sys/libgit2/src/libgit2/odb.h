@@ -49,6 +49,7 @@ struct git_odb {
 	git_mutex lock;  /* protects backends */
 	git_odb_options options;
 	git_vector backends;
+	size_t backends_added; /* Simple Git Desktop: grows with the list */
 	git_cache own_cache;
 	git_commit_graph *cgraph;
 	unsigned int do_fsync :1;
@@ -122,6 +123,12 @@ int git_odb__get_commit_graph_file(git_commit_graph_file **out, git_odb *odb);
  */
 struct git_pack_entry;
 int git_odb__find_packed(struct git_pack_entry *out, git_odb *db, const git_oid *id);
+
+/* Simple Git Desktop: called by a read after it let go of the lock (for tests) */
+extern void (*git_odb__on_read_without_lock)(git_odb *db);
+
+/* Simple Git Desktop: whether it is libgit2's own for loose objects. Nothing of that one changes once it is made. */
+bool git_odb_backend_loose__is(const git_odb_backend *backend);
 
 /* Simple Git Desktop: as git_odb_read, but the object isn't put into the cache */
 int git_odb__read_once(git_odb_object **out, git_odb *db, const git_oid *id);

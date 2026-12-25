@@ -217,7 +217,9 @@ impl TitleBar {
         // Closing the window waits for a write that must finish (inconsistency 20).
         {
             let title = title.clone();
+            let menu = title.clone();
             window.on_window_should_close(cx, move |window, cx| request_close(&title, window, cx));
+            crate::platform::app_menu::guard_window(window, cx, move |window, cx| request_close(&menu, window, cx));
         }
         TitleBar {
             controller,

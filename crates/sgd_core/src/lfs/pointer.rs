@@ -5,7 +5,7 @@
 //! 3.0.2 (`tests/native_lfs.rs` asks it again), the odd ones included: `ext-` lines may stand anywhere before the size,
 //! an empty line is passed over and a line of blanks is not, and text of exactly 1024 bytes is no pointer.
 
-use sha2::{Digest, Sha256};
+use super::digest;
 
 /// Text of this many bytes or more is content, whatever it says.
 pub(crate) const LIMIT: usize = 1024;
@@ -35,7 +35,7 @@ pub(crate) fn clean(content: Vec<u8>) -> Vec<u8> {
     if content.is_empty() || decode(&content).is_some() {
         return content;
     }
-    text(&hex(&Sha256::digest(&content)), content.len() as u64).into_bytes()
+    text(&digest::of(&content), content.len() as u64).into_bytes()
 }
 
 pub(crate) fn hex(digest: &[u8]) -> String {

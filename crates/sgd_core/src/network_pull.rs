@@ -14,11 +14,12 @@
 //! a hook that refuses (or a cancel) leaves the files and the branch as they were.
 
 use crate::config_value::{self, Choose};
+use crate::lfs::bring;
 use crate::native_write::checkout_guards::{self, Change};
 use crate::native_write::commit::transaction_line;
 use crate::native_write::hooks::{HookSet, Strength};
 use crate::native_write::identity::{self, Ident};
-use crate::native_write::index_txn::IndexTxn;
+use crate::native_write::index_txn::{IndexTxn, SeenIndex};
 use crate::native_write::lock_owner::SwitchOwner;
 use crate::native_write::refs::{HeadState, moved};
 use crate::native_write::sparse_move::{self, Border, touched};
@@ -55,6 +56,34 @@ pub(crate) struct Move<'a> {
     /// What Git's `GIT_REFLOG_ACTION` is for this pull ("pull --ff-only --no-rebase"): the reflog text is `<action>: Fast-forward`.
     pub action: &'a str,
     pub cancel: &'a Cancel,
+}
+
+/// A fast-forward that a pull has decided on after its fetch. When it needs large files first, it begins again with this, and
+/// the fetch is not repeated.
+pub(crate) struct Going {
+    pub branch: String,
+    pub head: Oid,
+    pub target: Oid,
+    pub action: String,
+    /// What the fetch had to say.
+    pub notes: Vec<String>,
+}
+
+const STAYS: &str = "the remote's commits were fetched, and your files and your branch are unchanged";
+
+/// Refuses to go on after a download when the branch is no longer where the pull decided.
+pub(crate) fn refuse_moved(repo: &Repository, going: &Going) -> Result<()> {
+    match HeadState::read(repo)? {
+        HeadState::Branch { name, target: Some(id) } if name == going.branch && id == going.head => Ok(()),
+        _ => Err(git_error(
+            format!(
+                "fatal: Another program moved '{}', or switched to another branch, while the large files were downloaded. The \
+                 remote's commits were fetched, and the pull changed nothing else. Pull again to go on.",
+                going.branch
+            ),
+            128,
+        )),
+    }
 }
 
 /// What Git checks before it fetches: unmerged files and an unfinished merge (`git pull` itself, with its words).
@@ -166,14 +195,7 @@ fn with_updating(repo: &Repository, m: &Move<'_>, error: anyhow::Error) -> anyho
 fn after_fetch(error: anyhow::Error) -> anyhow::Error {
     const NOTHING: &str = "nothing was changed";
     match error.downcast::<crate::Unsupported>() {
-        Ok(refused) => unsupported_error(
-            refused.operation,
-            refused.requirement.replacen(
-                NOTHING,
-                "the remote's commits were fetched, and your files and your branch are unchanged",
-                1,
-            ),
-        ),
+        Ok(refused) => unsupported_error(refused.operation, refused.requirement.replacen(NOTHING, STAYS, 1)),
         Err(other) => other,
     }
 }
@@ -221,7 +243,7 @@ pub(crate) fn record_up_to_date(git: &Git, location: &RepositoryLocation, head: 
 
 /// Moves the branch, the index and the working folder. Returns the notices of files that could not be handled (named,
 /// left as they were).
-pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
+pub(crate) fn fast_forward(m: &Move<'_>, round: bring::Round<'_>) -> Result<Vec<String>> {
     let (git, location, cancel) = (m.git, m.location, m.cancel);
     let repo = native_write::open_for_write(git, location, OP)?;
     refuse_state(&repo)?;
@@ -274,9 +296,6 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
     let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &HOOKS)?;
 
-    // Git writes ORIG_HEAD when it has decided to fast-forward, before it looks at the files: a refusal for local changes,
-    // untracked files or a locked index leaves it behind, and so does this engine
-    write_orig_head(&repo, &mut hooks, &who, m.head, cancel)?;
     let changes: Vec<Change> = {
         let old_tree = repo.find_commit(m.head).and_then(|c| c.tree()).map_err(|e| native_write::fatal(&e))?;
         let new_tree = repo.find_commit(m.target).and_then(|c| c.tree()).map_err(|e| native_write::fatal(&e))?;
@@ -291,14 +310,24 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
         reading: crate::lfs::store::Reading::new(cancel),
     };
     // the proof, a first time before anything is announced or locked: a refusal here costs nothing
+    let remote = crate::network_native::remote_of_branch(&repo.config()?, m.branch)?;
+    let from = bring::From { commit: m.target, reference: Some(&branch_ref), remote: remote.as_deref(), stays: STAYS };
     // (not in a sparse checkout, as in a switch)
-    let first = match sparse_move::is_on(&repo, OP)? {
-        true => None,
-        false => Some(
-            worktree_guard::prove_move(&request, &repo, &repo.index().map_err(|e| native_write::fatal(&e))?)
-                .map_err(|error| after_fetch(with_updating(&repo, m, error)))?,
-        ),
+    let (first, seen) = match sparse_move::is_on(&repo, OP)? {
+        true => (Ok(None), None),
+        false => {
+            let seen = SeenIndex::read(&repo, OP).map_err(after_fetch)?;
+            (bring::prove(&request, &repo, seen.index(), &from, round).map(Some), Some(seen))
+        }
     };
+    if first.as_ref().is_err_and(bring::ends_with_a_list) {
+        // (before anything is written or told to a hook: the pull begins again when the files are here)
+        return Err(first.err().expect("an error"));
+    }
+    // Git writes ORIG_HEAD when it has decided to fast-forward, before it looks at the files: a refusal for local changes,
+    // untracked files or a locked index leaves it behind, and so does this engine
+    write_orig_head(&repo, &mut hooks, &who, m.head, cancel)?;
+    let first = first.map_err(|error| after_fetch(with_updating(&repo, m, error)))?;
     cancel.check()?;
 
     let mut owner = SwitchOwner::claim(repo.path(), OP)?;
@@ -322,9 +351,10 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
     }
 
     // the move happens under the index lock, taken now, with the index read after it
-    let mut txn = match IndexTxn::begin(
+    let mut txn = match IndexTxn::begin_seen(
         &native_write::resolved_folder(location.worktree_path.as_deref().expect("checked by open_for_write")),
         OP,
+        seen,
     ) {
         Ok(txn) => txn,
         Err(error) => return Err(stop(&mut hooks, error)),
@@ -339,7 +369,10 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
     };
     let token = match first.filter(|first| border.is_none() && first.still_valid(&txn.index)) {
         Some(first) => first,
-        None => match worktree_guard::prove_move_across(&request, &txn.repo, &txn.index, border.as_ref()) {
+        None => match match &border {
+            Some(border) => bring::prove_across(&request, &txn.repo, &txn.index, border, &from, round),
+            None => worktree_guard::prove_move(&request, &txn.repo, &txn.index),
+        } {
             Ok(token) => token,
             Err(error) => return Err(stop(&mut hooks, after_fetch(with_updating(&repo, m, error)))),
         },
@@ -421,5 +454,7 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
     drop(lock);
     finish(&mut hooks, "committed", &update_lines);
     let _ = hooks.run("post-merge", &["0".into()], None, &[], Strength::Reports, &Cancel::new());
-    Ok(applied.notices)
+    let mut notices = applied.notices;
+    notices.extend(request.reading.notices());
+    Ok(notices)
 }

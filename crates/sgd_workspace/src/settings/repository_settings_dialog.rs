@@ -319,8 +319,22 @@ impl RepositorySettingsDialog {
         }
     }
 
+    /// The field's text. A saved address with a password is shown without it.
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// The address the field stands for: the saved one, password included, for as long as the field is as it was filled.
+    fn real_url(&self) -> &str {
+        match &self.saved_remote {
+            Some(saved) if self.url == sgd_core::shown_address(&saved.url) => &saved.url,
+            _ => self.url.trim(),
+        }
+    }
+
+    /// The field shows less than the saved address: it has a sign-in that stays where it is.
+    pub fn url_hides_a_sign_in(&self) -> bool {
+        self.real_url() != self.url.trim()
     }
 
     pub fn set_url(&mut self, url: &str, cx: &mut Context<Self>) {
@@ -328,7 +342,7 @@ impl RepositorySettingsDialog {
             return;
         }
         self.url = url.to_string();
-        let url = self.url.clone();
+        let url = self.real_url().to_string();
         self.authentication.update(cx, |fields, cx| fields.set_url(url, cx));
         self.reset_accounts();
         cx.notify();
@@ -365,7 +379,7 @@ impl RepositorySettingsDialog {
     }
 
     pub fn show_github_accounts(&self, cx: &App) -> bool {
-        self.authentication.read(cx).uses_https_account() && RemoteUrls::is_github_https(&self.url)
+        self.authentication.read(cx).uses_https_account() && RemoteUrls::is_github_https(self.real_url())
     }
 
     pub fn can_edit_remote(&self) -> bool {
@@ -383,7 +397,7 @@ impl RepositorySettingsDialog {
 
     pub fn has_unsaved_remote_changes(&self, cx: &App) -> bool {
         self.saved_remote.as_ref().is_some_and(|saved| {
-            saved.url != self.url.trim()
+            saved.url != self.real_url()
                 || saved.account != self.effective_account(cx)
                 || self.authentication.read(cx).value() != normalized(self.saved_authentication.as_ref())
         })
@@ -1118,7 +1132,7 @@ impl RepositorySettingsDialog {
     }
 
     fn effective_account(&self, cx: &App) -> String {
-        if self.authentication.read(cx).uses_https_account() && RemoteUrls::is_https(&self.url) {
+        if self.authentication.read(cx).uses_https_account() && RemoteUrls::is_https(self.real_url()) {
             self.account.trim().to_string()
         } else {
             String::new()
@@ -1298,7 +1312,7 @@ async fn read_remote_core(
         {
             return;
         }
-        dialog.url = remote.url.clone();
+        dialog.url = sgd_core::shown_address(&remote.url);
         let url = remote.url.clone();
         dialog.authentication.update(cx, |fields, cx| fields.set_url(url, cx));
         dialog.account = remote.account.clone();
@@ -1335,7 +1349,7 @@ impl DialogModel for RepositorySettingsDialog {
             self.finish_save(cx);
             return Accepting::Close;
         };
-        let url = self.url.trim().to_string();
+        let url = self.real_url().to_string();
         let name = if remote.is_new { self.new_remote_name.clone() } else { remote.name.clone() };
         let account = self.effective_account(cx);
         let authentication = self.authentication.read(cx).value();

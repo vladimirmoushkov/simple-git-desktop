@@ -180,6 +180,7 @@ pub(crate) fn push(
     cancel.check()?;
     let repo = native_write::open_for_write(git, location, OP)?;
     native_write::interrupted_merge::before_write(&repo, OP)?;
+    native_write::stopped_switch::refuse(git, &repo, cancel)?;
     guards::refuse_sparse_checkout(&repo, OP)?;
     let head = HeadState::read(&repo)?;
     let Some(head_id) = head.commit() else {
@@ -236,20 +237,16 @@ pub(crate) fn push(
     }
     let tracked: Vec<&crate::model::Change> =
         status.changes.iter().filter(|c| !c.is_untracked && !c.is_submodule).collect();
-    let untracked: Vec<&str> = if include_untracked {
-        status.changes.iter().filter(|c| c.is_untracked).map(|c| c.path.as_str()).collect()
+    // (a folder that holds another repository is one path that ends in a slash: it stays, and the rest is stashed)
+    let (left, untracked): (Vec<&str>, Vec<&str>) = if include_untracked {
+        status.changes.iter().filter(|c| c.is_untracked).map(|c| c.path.as_str()).partition(|path| path.ends_with('/'))
     } else {
-        Vec::new()
+        Default::default()
     };
-    if untracked.iter().any(|path| path.ends_with('/')) {
-        return Err(unsupported_error(
-            OP,
-            "an untracked folder holds another repository, which Git leaves alone and this engine does not look into; \
-             nothing was changed",
-        ));
-    }
-    if tracked.is_empty() && untracked.is_empty() {
-        return Ok(StashPushResult { created: false, id: None });
+    let left: Vec<String> = left.into_iter().map(str::to_string).collect();
+    // (Git makes a stash without files when such a folder is all there is)
+    if tracked.is_empty() && untracked.is_empty() && left.is_empty() {
+        return Ok(StashPushResult { created: false, id: None, left });
     }
 
     // the names of the commits
@@ -318,14 +315,26 @@ pub(crate) fn push(
         }
     }
     // To save such a file as a new one and then to remove it would remove the tracked file.
-    if let Some((new, known)) = crate::same_names::tracked_otherwise(&workdir, &untracked, &txn.index) {
-        return Err(unsupported_error(
-            OP,
-            format!(
-                "'{new}' is listed as a new file, and it is the tracked file '{known}': the two names differ only in how an \
-                 accent is written, which this disk takes for the same. Nothing was changed. A stash without the new files works"
-            ),
-        ));
+    match crate::same_names::tracked_otherwise(&txn.repo, &workdir, &untracked, &txn.index) {
+        Ok(None) => {}
+        Ok(Some((new, known))) => {
+            return Err(unsupported_error(
+                OP,
+                format!(
+                    "'{new}' is listed as a new file, and on this disk it is the tracked file '{known}' under another \
+                     spelling. Nothing was changed. A stash without the new files works"
+                ),
+            ));
+        }
+        Err(path) => {
+            return Err(unsupported_error(
+                OP,
+                format!(
+                    "the disk does not say whether '{path}' is a tracked file under another spelling. Nothing was changed. \
+                     A stash without the new files works"
+                ),
+            ));
+        }
     }
     // Everything the stash holds is flushed once, before its reference names it. (The app asks nobody anything meanwhile.)
     let batch = native_write::flush::batch(&txn.repo);
@@ -451,6 +460,7 @@ pub(crate) fn push(
             .and_then(|rules| folders_not_ignored(&rules, &workdir, &submodules, composes))
             .map_err(|decline| unsupported_error(OP, format!("{decline}; nothing was changed")))?;
     }
+    refuse_a_second_stash(git, &txn.repo, location, (index_tree, work_tree, untracked_tree), head_id)?;
     step("stash:proved")?;
     cancel.check()?;
 
@@ -503,18 +513,11 @@ pub(crate) fn push(
     if let Err(error) = step("stash:files") {
         return Err(taken_back(error));
     }
-    let applied = match txn.move_files(token, None) {
+    let applied = match txn.move_files(token.of_stash(work_commit), None) {
         Ok(applied) => applied,
         Err(stopped) => {
             if stopped.changed {
-                return Err(partial_error(
-                    OP,
-                    format!(
-                        "{}. The stash was made and holds everything that was reverted (it is the newest one); the \
-                         files that are left are as they were. Look at the stash, then stash again to finish.",
-                        stopped.cause
-                    ),
-                ));
+                return Err(partial_error(OP, format!("{}. {}", stopped.cause, complete(&stash_message))));
             }
             return Err(taken_back(stopped.unchanged(nothing_changed(&stopped.cause))));
         }
@@ -530,17 +533,13 @@ pub(crate) fn push(
         txn.commit_if_changed().map(|_| ()).map_err(|e| e.message().to_string())
     });
     if let Err(cause) = saved {
-        return Err(partial_error(
-            OP,
-            format!(
-                "The files are HEAD's and the stash holds the changes (it is the newest one), but the index could not \
-                 be saved ({cause}). Run the same command again or reset the index."
-            ),
-        ));
+        return Err(partial_error(OP, format!("The index could not be saved ({cause}). {}", complete(&stash_message))));
     }
     // (Git writes the index several times on the way, and runs the hook each time; here it is written once)
     native_write::hooks::index_changed(&mut hooks, true);
-    worktree_writer::forget_record(location.git_directory.as_path());
+    if applied.notices.is_empty() {
+        worktree_writer::forget_record(location.git_directory.as_path());
+    }
     // `git reset --hard` leaves the commit it moved from in ORIG_HEAD, and a line in HEAD's reflog (the checkout's own:
     // a linked worktree has its own HEAD log)
     record_reset_to_head(
@@ -554,13 +553,92 @@ pub(crate) fn push(
         return Err(partial_error(
             OP,
             format!(
-                "The stash was made (it is the newest one), but these files could not be reverted and were left as they \
-                 are: {}. If they were changed while the stash was made, the stash holds the earlier version.",
-                applied.notices.join("; ")
+                "These files could not be reverted and were left as they are: {}. {} (Of a file that was changed while \
+                 the stash was made it holds the earlier version.)",
+                applied.notices.join("; "),
+                complete(&stash_message)
             ),
         ));
     }
-    Ok(StashPushResult { created: true, id: Some(work_commit.to_string()) })
+    Ok(StashPushResult { created: true, id: Some(work_commit.to_string()), left })
+}
+
+/// What is true of a stash whose files or index could not all be put back to HEAD.
+fn complete(message: &str) -> String {
+    format!(
+        "The stash “{message}” was made (it is the newest one) and holds all of your changes, also those that still show in \
+         the working folder: nothing has to be stashed again. To get everything back, discard what is left and apply that \
+         stash."
+    )
+}
+
+/// A stash was made and the folder could not be cleared after it: when all that is left is in that stash, another one would
+/// be a part of it, on top of the list (test `stashing_again_after_a_stop_is_refused_and_names_the_complete_stash`).
+fn refuse_a_second_stash(
+    git: &Git,
+    repo: &Repository,
+    location: &RepositoryLocation,
+    (index, work, untracked): (Oid, Oid, Option<Oid>),
+    head: Oid,
+) -> Result<()> {
+    let Some((made, reverted)) = worktree_writer::stash_of_record(repo) else { return Ok(()) };
+    let listed = git.stashes(location)?;
+    let Some(entry) = listed.into_iter().find(|entry| entry.id == made.to_string()) else { return Ok(()) };
+    let same = || -> std::result::Result<bool, git2::Error> {
+        let stash = repo.find_commit(made)?;
+        if stash.parent_id(0)? != head {
+            return Ok(false);
+        }
+        let head = repo.find_commit(head)?.tree()?;
+        let index = repo.find_tree(index)?;
+        let at = |tree: &git2::Tree<'_>, path: &str| {
+            tree.get_path(Path::new(path)).ok().map(|entry| (entry.id(), entry.filemode()))
+        };
+        for change in checkout_guards::changes(repo, Some(&stash.parent(1)?.tree()?), &index)
+            .map_err(|e| git2::Error::from_str(&format!("{e:#}")))?
+        {
+            if at(&index, &change.path) != at(&head, &change.path) {
+                return Ok(false);
+            }
+        }
+        let work = repo.find_tree(work)?;
+        for change in checkout_guards::changes(repo, Some(&stash.tree()?), &work)
+            .map_err(|e| git2::Error::from_str(&format!("{e:#}")))?
+        {
+            // (HEAD's, or only what is staged, which the first comparison has judged)
+            let now = at(&work, &change.path);
+            // (a file that could not be made again after its changed version had gone is no deletion of the person's)
+            let not_made = now.is_none() && reverted.contains(&change.path);
+            if !not_made && now != at(&head, &change.path) && now != at(&index, &change.path) {
+                return Ok(false);
+            }
+        }
+        let Some(untracked) = untracked.map(|id| repo.find_tree(id)).transpose()? else { return Ok(true) };
+        let of_stash = stash.parent(2).and_then(|commit| commit.tree()).ok();
+        let mut all_there = true;
+        untracked.walk(git2::TreeWalkMode::PreOrder, |folder, entry| {
+            if entry.kind() != Some(git2::ObjectType::Tree) {
+                let path = entry.name().ok().map(|name| format!("{folder}{name}"));
+                let kept = path.and_then(|path| at(of_stash.as_ref()?, &path));
+                all_there &= kept == Some((entry.id(), entry.filemode()));
+            }
+            git2::TreeWalkResult::Ok
+        })?;
+        Ok(all_there)
+    };
+    if !same().map_err(|e| native_write::fatal(&e))? {
+        return Ok(());
+    }
+    let place = if entry.index == 0 { "the newest one".to_string() } else { entry.name() };
+    Err(git_error(
+        format!(
+            "The stash “{}” ({place}) already holds everything that is left in the working folder: the attempt to make it \
+             stopped before the folder was cleared. Discard what is left, and apply that stash to get everything back. \
+             Nothing was changed.",
+            entry.subject
+        ),
+        1,
+    ))
 }
 
 /// The folders of the index's submodules, by the name they have on the disk: one that ignores case may spell a folder

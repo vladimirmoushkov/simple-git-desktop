@@ -192,6 +192,13 @@ impl Git {
             Flavour::Tracked(progress) => (progress, Some(cancel)),
             Flavour::Plain => (None, None),
         };
+        if self.is_native() {
+            let is_tracked = matches!(flavour, Flavour::Tracked(_));
+            let mut going = None;
+            return self.in_write_lock_with_large_files(location, WriteKind::Pull, cancel, progress, |round| {
+                self.native_pull(location, cancel, progress, authentication, is_tracked, round, &mut going)
+            });
+        }
         self.in_write_lock_with_progress(
             location,
             WriteKind::Pull,
@@ -199,15 +206,6 @@ impl Git {
             progress,
             None,
             || {
-                if self.is_native() {
-                    return self.native_pull(
-                        location,
-                        cancel,
-                        progress,
-                        authentication,
-                        matches!(flavour, Flavour::Tracked(_)),
-                    );
-                }
                 let directory = require_worktree(location)?;
                 let remote = if authentication.is_some_and(|a| !a.is_empty()) {
                     self.fetch_remote(&directory, lock_cancel)?

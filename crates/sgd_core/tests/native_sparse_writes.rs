@@ -771,7 +771,7 @@ fn undo_cases() -> Vec<Case> {
 /// copies, so these wait for nothing but the staging itself.
 fn resolved_cases() -> Vec<Case> {
     fn stop_at(d: &Path, branch: &str) {
-        let merge = git_dated_try(d, START, &["merge", "--no-edit", &format!("refs/heads/{branch}")]);
+        let merge = git_dated_try(d, START, &["merge", "--no-edit", branch]);
         assert_eq!(merge.code, 1, "{}", merge.text());
     }
     fn clean(d: &Path) {
@@ -1279,7 +1279,7 @@ fn git_act(d: &Path, act: &Act, time: i64) -> Out {
     let wt = wt.to_str().unwrap();
     match act {
         Switch(branch) => git(&["switch", branch]),
-        Merge(branch) => git(&["merge", "--ff", "--no-edit", &format!("refs/heads/{branch}")]),
+        Merge(branch) => git(&["merge", "--ff", "--no-edit", branch]),
         AbortMerge => git(&["merge", "--abort"]),
         Pick(branch) => git(&["cherry-pick", branch]),
         AbortPick => git(&["cherry-pick", "--abort"]),

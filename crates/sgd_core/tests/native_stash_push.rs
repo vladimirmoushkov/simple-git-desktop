@@ -293,7 +293,7 @@ fn refusals_and_nothing_to_save_are_what_git_says() {
     for untracked in [false, true] {
         let expected = oracle(T0 + 600).stash(&location(&s.command), None, untracked, &Cancel::new()).unwrap();
         let actual = native_dated(T0 + 600).stash(&location(&s.native), None, untracked, &Cancel::new()).unwrap();
-        assert_eq!(actual, StashPushResult { created: false, id: None });
+        assert_eq!(actual, StashPushResult { created: false, id: None, left: Vec::new() });
         assert_eq!(actual, expected);
     }
     same_state(&s, "after nothing to save");
@@ -611,9 +611,20 @@ fn stop_at(step: &str, died: bool) {
     }
     nothing_lost(&dir, step, how);
     // the index and the files are either the person's or HEAD's, never a mixture that hides content
-    // a second push finishes, whatever is left
-    let again = native_dated(T0 + 700).stash(&location, Some("again"), true, &Cancel::new());
-    assert!(again.is_ok(), "{how} at {step}: the second push: {:?}", again.map_err(|e| format!("{e:#}")));
+    // a second push finishes, or is refused because the first stash holds everything: then it does, once
+    let git = native_dated(T0 + 700);
+    if let Err(error) = git.stash(&location, Some("again"), true, &Cancel::new()) {
+        assert!(error.to_string().contains("“On main: stop” (the newest one) already holds everything"), "{error:#}");
+        git_ok(&dir, &["reset", "-q", "--hard"]);
+        git_ok(&dir, &["clean", "-qfd"]);
+        let entry = git.stashes(&location).unwrap().remove(0);
+        git.apply_stash(&location, &entry, true, &Cancel::new()).unwrap();
+        for (path, text) in people_content() {
+            assert_eq!(read(&dir, path), text, "{how} at {step}: {path} after the first stash came back");
+        }
+        assert_eq!(git_ok(&dir, &["stash", "list"]), "", "{how} at {step}");
+        assert!(git.stash(&location, Some("again"), true, &Cancel::new()).unwrap().created, "{how} at {step}");
+    }
     nothing_lost(&dir, step, &format!("{how} (after a second push)"));
     let status = git_ok(&dir, &["status", "--porcelain"]);
     assert!(status.trim().is_empty(), "{how} at {step}: the checkout is not clean after the second push: {status}");
@@ -1071,5 +1082,38 @@ fn a_moved_file_whose_old_name_is_written_again_is_stashed_as_git_does() {
                 );
             }
         }
+    }
+}
+
+/// An untracked folder that is a repository of its own stays as it is, and the rest is stashed; when it is all there is, the
+/// stash is empty.
+#[test]
+fn a_repository_in_an_untracked_folder_is_left_alone_and_the_rest_is_stashed() {
+    for (what, folder, committed, others) in [
+        ("alone", "inner", true, &[][..]),
+        ("beside a change", "inner", true, &["a.txt"]),
+        ("beside a new file", "inner", true, &["n.txt"]),
+        ("without a commit", "inner", false, &["a.txt", "n.txt"]),
+        ("in a new folder", "new/inner", true, &["new/n", "a.txt"]),
+    ] {
+        let setup = |d: &Path| {
+            let inner = d.join(folder);
+            write(&inner, "x", "x\n");
+            git_ok(&inner, &["init", "-q", "--initial-branch=main"]);
+            if committed {
+                git_ok(&inner, &["add", "x"]);
+                assert!(git_try_env(&inner, &dated(T0), &["commit", "-q", "-m", "inner"]).ok());
+            }
+            for path in others {
+                write(d, path, "changed\n");
+            }
+        };
+        let s = sides("sp_nested", true, &setup);
+        push_both(&s, what, Some("m"), true, false);
+        let folders = git_ok(&s.native, &["status", "--porcelain", "-uall"]);
+        assert_eq!(folders, format!("?? {folder}/\n"), "{what}");
+        assert_eq!(std::fs::read_to_string(s.native.join(folder).join("x")).unwrap(), "x\n", "{what}");
+        let s = sides("sp_nested_tracked_only", true, &setup);
+        push_both(&s, what, None, false, false);
     }
 }

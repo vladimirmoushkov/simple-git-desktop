@@ -109,6 +109,23 @@ pub struct CredentialsPrompt {
     pub saved_refused: bool,
     /// The address names the user, so no other name can sign in: the user name is shown and cannot be changed.
     pub username_locked: bool,
+    /// Set when the sign-in is for large files (Git LFS) and not for the commits: the person may have signed in for the
+    /// same remote a moment ago.
+    pub large_files: Option<LargeFilesServer>,
+    /// A header the person set that was not sent to this server: the engine's sentence, which never holds the header.
+    pub header_kept_back: Option<String>,
+}
+
+/// Which server asks for the large files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LargeFilesServer {
+    /// The one the remote or the person's own settings lead to.
+    Expected,
+    /// The remote's own, asked over HTTPS where the remote is reached by SSH.
+    OverHttpsForSsh,
+    /// Another one, which the repository's `.lfsconfig` names: a stranger's choice, so the dialog warns and does not
+    /// start on "Sign in".
+    NamedByRepository,
 }
 
 /// A server that asks for the Windows account (NTLM, Negotiate).

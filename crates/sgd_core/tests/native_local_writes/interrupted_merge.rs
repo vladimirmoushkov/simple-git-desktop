@@ -168,7 +168,7 @@ fn a_merge_killed_at_any_step_can_be_brought_to_its_end() {
                     }
                     if !old_index || conflict {
                         // what Git has at that point
-                        let _ = git_dated_try(&by_git, T0 + 100, &["merge", "--no-commit", "refs/heads/side"]);
+                        let _ = git_dated_try(&by_git, T0 + 100, &["merge", "--no-commit", "side"]);
                         std::fs::write(folder(&by_git).join("MERGE_MODE"), "").unwrap();
                         if conflict {
                             assert_eq!(snapshot(d), snapshot(&by_git), "{name}");
@@ -200,7 +200,7 @@ fn a_restored_merge_has_the_files_git_has() {
         assert!(die_at(&pair.native, "side", "merge:index-saved"));
         let found = seen(&pair.native).unwrap();
         native().finish_interrupted_merge(&at(&pair.native), &found).unwrap();
-        let _ = git_dated_try(&pair.git, T0 + 100, &["merge", "--no-commit", "refs/heads/side"]);
+        let _ = git_dated_try(&pair.git, T0 + 100, &["merge", "--no-commit", "side"]);
         let of_git = state_files(&pair.git);
         let ours = state_files(&pair.native);
         assert_eq!((&ours[0], &ours[2]), (&of_git[0], &of_git[2]), "{conflict}");

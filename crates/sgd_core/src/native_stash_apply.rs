@@ -585,6 +585,7 @@ pub(crate) fn apply_commit(
     cancel.check()?;
     let repo = native_write::open_for_write(git, location, OP)?;
     native_write::interrupted_merge::before_write(&repo, OP)?;
+    native_write::stopped_switch::refuse(git, &repo, cancel)?;
     guards::refuse_sparse_checkout(&repo, OP)?;
     let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &["reference-transaction", "post-index-change"])?;

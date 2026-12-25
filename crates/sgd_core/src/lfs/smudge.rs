@@ -33,7 +33,9 @@ pub(crate) enum Written {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Unwritable {
     /// The content is not in this repository.
-    Missing,
+    Missing(Pointer),
+    /// Something else has its name there.
+    Damaged(Pointer),
     Other(String),
 }
 
@@ -41,8 +43,8 @@ pub(crate) struct Smudge {
     store: Store,
     /// The person wants pointers (`GIT_LFS_SKIP_SMUDGE`, `git lfs install --skip-smudge`), also where the content is there.
     pointers_only: bool,
-    /// The person wants a pointer where the content is not there.
-    pointer_when_missing: bool,
+    /// The person wants a pointer where the content can't be had.
+    pub pointer_when_missing: bool,
 }
 
 impl Smudge {
@@ -60,9 +62,13 @@ impl Smudge {
         Ok(Smudge {
             store: Store::of(repo.commondir()),
             pointers_only: asked("GIT_LFS_SKIP_SMUDGE") || settings::skips_smudge(config),
-            pointer_when_missing: asked("GIT_LFS_SKIP_DOWNLOAD_ERRORS")
-                || config_value::flag(config, "lfs.skipdownloaderrors").is_ok_and(|value| value == Some(true)),
+            pointer_when_missing: settings::leaves_pointers(git, config),
         })
+    }
+
+    /// Whether a file gets the content of its pointer.
+    pub(crate) fn wants_contents(&self) -> bool {
+        !self.pointers_only
     }
 
     /// What to write for `blob`, whose line ends are converted already (Git does that before the filter).
@@ -77,9 +83,8 @@ impl Smudge {
         }
         match self.store.find(&pointer, reading) {
             Ok(Held::Good(object)) => Ok(Written::Content(Source { pointer, object })),
-            Ok(Held::Missing) if self.pointer_when_missing => Ok(Written::Blob),
-            Ok(Held::Missing) => Err(Unwritable::Missing),
-            Ok(Held::Damaged) => Err(Unwritable::Other("its content in .git/lfs is damaged".to_string())),
+            Ok(Held::Missing) => Err(Unwritable::Missing(pointer)),
+            Ok(Held::Damaged) => Err(Unwritable::Damaged(pointer)),
             Err(error) => Err(Unwritable::Other(format!("its content in .git/lfs can't be read: {error}"))),
         }
     }
@@ -87,12 +92,15 @@ impl Smudge {
 
 impl Source {
     /// Writes the content into `file`, just created, and gives its size. It is hashed again on the way: an object that
-    /// changed since [`Smudge::decide`] is an error, like a write that failed. A Cancel is heard at every part.
+    /// changed since [`Smudge::decide`] is an error ([`store::has_changed`]). A Cancel is heard at every part.
     pub(crate) fn write_to(&self, file: &mut File, cancel: &Cancel) -> Result<u64> {
-        let (oid, size) = copy(File::open(&self.object)?, &mut store::Written(file), &|| cancel.is_cancelled())?;
+        let changed = || Error::new(ErrorKind::InvalidData, store::ChangedMeanwhile);
+        let object = File::open(&self.object)
+            .map_err(|error| if error.kind() == ErrorKind::NotFound { changed() } else { error })?;
+        let (oid, size) = copy(object, &mut store::Written(file), &|| cancel.is_cancelled())?;
         failpoint("lfs:smudge")?;
         if oid != self.pointer.oid || size != self.pointer.size {
-            return Err(Error::new(ErrorKind::InvalidData, "its content in .git/lfs changed meanwhile"));
+            return Err(changed());
         }
         Ok(size)
     }

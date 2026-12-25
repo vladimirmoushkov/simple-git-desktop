@@ -3,6 +3,7 @@
 //! rest, which costs it much more for each file than the walk; `native_walk_tests` compares the answers with those of its
 //! scan and with Git's.)
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
@@ -19,6 +20,9 @@ pub(crate) struct Staged {
     /// The blob in HEAD's tree, and the one in the index.
     pub old: Oid,
     pub new: Oid,
+    /// The mode in HEAD's tree (0 when it is not there), where the comparison was our own. Looking a path up in the tree
+    /// reads each large folder on its way again: 40,000 times that was 3 seconds.
+    pub old_mode: Option<u32>,
 }
 
 impl Staged {
@@ -46,7 +50,8 @@ impl Row {
     pub(crate) fn of(entry: &git2::StatusEntry<'_>) -> Row {
         let path = std::str::from_utf8(entry.path_bytes()).map(str::to_string);
         let staged = entry.head_to_index();
-        let staged = staged.map(|d| Staged { how: d.status(), old: d.old_file().id(), new: d.new_file().id() });
+        let staged =
+            staged.map(|d| Staged { how: d.status(), old: d.old_file().id(), new: d.new_file().id(), old_mode: None });
         Row {
             path: path.map_err(|_| String::from_utf8_lossy(entry.path_bytes()).into_owned()),
             state: entry.status(),
@@ -159,7 +164,7 @@ pub(crate) fn additions_left_out(
         let tree = folder.as_ref().and_then(|(_, tree)| tree.as_ref());
         if tree.is_none_or(|tree| tree.get_name(name).is_none()) {
             let new = index.oid(entry).or_decline("an entry of the index has no id")?;
-            let staged = Staged { how: Delta::Added, old: crate::object_id::zero_beside(new), new };
+            let staged = Staged { how: Delta::Added, old: crate::object_id::zero_beside(new), new, old_mode: Some(0) };
             rows.push(Row { path: Ok(entry.path.clone()), state: Status::INDEX_NEW, staged: Some(staged) });
         }
     }
@@ -167,7 +172,14 @@ pub(crate) fn additions_left_out(
 }
 
 /// Everything that differs between HEAD's tree and the index. None when a name is not text.
-pub(crate) fn staged(repo: &Repository, tip: Option<Oid>) -> Result<Option<BTreeMap<String, Staged>>, Decline> {
+pub(crate) fn staged(
+    repo: &Repository,
+    index: &IndexFile,
+    tip: Option<Oid>,
+) -> Result<Option<BTreeMap<String, Staged>>, Decline> {
+    if let Some(found) = compared(repo, index, tip)? {
+        return Ok(Some(found.into_iter().collect()));
+    }
     let diff = index_against_head(repo, tip)?;
     let mut found = BTreeMap::new();
     for delta in diff.deltas() {
@@ -175,9 +187,143 @@ pub(crate) fn staged(repo: &Repository, tip: Option<Oid>) -> Result<Option<BTree
         let Some(path) = new.path_bytes().or(old.path_bytes()).and_then(|path| std::str::from_utf8(path).ok()) else {
             return Ok(None);
         };
-        found.insert(path.to_string(), Staged { how: delta.status(), old: old.id(), new: new.id() });
+        found.insert(path.to_string(), Staged { how: delta.status(), old: old.id(), new: new.id(), old_mode: None });
     }
     Ok(Some(found))
+}
+
+/// [`staged`] from the entries that were read already, with the answers of libgit2's comparison (`native_walk_tests`), which
+/// would read the index a second time. None: libgit2 is to answer. That is when a name is not text, a file is in conflict,
+/// or the entries of the index or of a folder are not in Git's order.
+pub(crate) fn compared(
+    repo: &Repository,
+    index: &IndexFile,
+    tip: Option<Oid>,
+) -> Result<Option<Vec<(String, Staged)>>, Decline> {
+    // (what libgit2 finds when it reads the file)
+    if !index.is_whole {
+        return Err(Decline::new(crate::native_write::WRONG_CHECKSUM));
+    }
+    let entries = &index.entries;
+    if entries.iter().any(|entry| entry.stage != 0 || entry.invalid_text)
+        || !entries.is_sorted_by(|a, b| a.path.as_bytes() < b.path.as_bytes())
+    {
+        return Ok(None);
+    }
+    let failed = "the index could not be compared with HEAD";
+    /// A folder of HEAD that is being gone through.
+    struct Folder<'a> {
+        tree: git2::Tree<'a>,
+        /// Its path with the last slash.
+        path: String,
+        /// The next entry of the tree, and the end of the folder's entries in the index.
+        next: usize,
+        end: usize,
+    }
+    let mut found: Vec<(String, Staged)> = Vec::new();
+    let mut at = 0;
+    let added = |entry: &IndexEntry, found: &mut Vec<(String, Staged)>| -> Result<(), Decline> {
+        // (libgit2 does not name one that is marked assume-unchanged: `additions_left_out` does)
+        if !entry.assume_valid {
+            let new = index.oid(entry).or_decline(failed)?;
+            let staged = Staged { how: Delta::Added, old: crate::object_id::zero_beside(new), new, old_mode: Some(0) };
+            found.push((entry.path.clone(), staged));
+        }
+        Ok(())
+    };
+    // (a list and no recursion: no depth of folders is too much)
+    let mut open: Vec<Folder<'_>> = Vec::new();
+    if let Some(tip) = tip {
+        let tree = repo.find_commit(tip).and_then(|c| c.tree()).or_decline("HEAD's tree cannot be read")?;
+        open.push(Folder { tree, path: String::new(), next: 0, end: entries.len() });
+    }
+    while let Some(folder) = open.last_mut() {
+        let Some(item) = folder.tree.get(folder.next) else {
+            for entry in &entries[at..folder.end] {
+                added(entry, &mut found)?;
+            }
+            at = folder.end;
+            open.pop();
+            continue;
+        };
+        let Ok(name) = std::str::from_utf8(item.name_bytes()) else { return Ok(None) };
+        let is_folder = item.filemode() == 0o040000;
+        if folder.next > 0
+            && folder.tree.get(folder.next - 1).is_none_or(|before| {
+                let before_is_folder = before.filemode() == 0o040000;
+                in_order(before.name_bytes(), before_is_folder, name.as_bytes(), is_folder) != Ordering::Less
+            })
+        {
+            return Ok(None);
+        }
+        folder.next += 1;
+        // what is in the index before it is not in HEAD
+        let here = folder.path.len();
+        let mut order = Ordering::Greater;
+        while at < folder.end {
+            order = in_order(name.as_bytes(), is_folder, &entries[at].path.as_bytes()[here..], false);
+            // (the entries of a folder come after the folder's own name with its slash)
+            if is_folder && entries[at].path[here..].strip_prefix(name).is_some_and(|rest| rest.starts_with('/')) {
+                order = Ordering::Equal;
+            }
+            if order != Ordering::Greater {
+                break;
+            }
+            added(&entries[at], &mut found)?;
+            at += 1;
+        }
+        let there = at < folder.end && order == Ordering::Equal;
+        if is_folder {
+            let path = [&folder.path, name, "/"].concat();
+            let end = match there {
+                true => at + entries[at..folder.end].partition_point(|entry| entry.path.starts_with(&path)),
+                false => at,
+            };
+            let tree = repo.find_tree(item.id()).or_decline(failed)?;
+            drop(item);
+            open.push(Folder { tree, path, next: 0, end });
+            continue;
+        }
+        let old = item.id();
+        if !there {
+            let staged = Staged {
+                how: Delta::Deleted,
+                old,
+                new: crate::object_id::zero_beside(old),
+                old_mode: Some(item.filemode() as u32),
+            };
+            found.push(([&folder.path, name].concat(), staged));
+            continue;
+        }
+        let entry = &entries[at];
+        at += 1;
+        let new = index.oid(entry).or_decline(failed)?;
+        let mode = item.filemode() as u32;
+        const KIND: u32 = 0o170000;
+        let how = if mode & KIND != entry.mode & KIND {
+            Delta::Typechange
+        } else if old == new && mode == entry.mode && !old.is_zero() {
+            continue;
+        } else {
+            Delta::Modified
+        };
+        found.push((entry.path.clone(), Staged { how, old, new, old_mode: Some(mode) }));
+    }
+    // (HEAD is unborn)
+    for entry in &entries[at..] {
+        added(entry, &mut found)?;
+    }
+    Ok(Some(found))
+}
+
+/// The order of two names of one folder in Git's trees and, with whole paths, in its index: a folder counts with a slash.
+fn in_order(a: &[u8], a_is_folder: bool, b: &[u8], b_is_folder: bool) -> Ordering {
+    let common = a.len().min(b.len());
+    let after = |name: &[u8], is_folder: bool| name.get(common).copied().or(is_folder.then_some(b'/'));
+    a[..common]
+        .cmp(&b[..common])
+        .then_with(|| after(a, a_is_folder).cmp(&after(b, b_is_folder)))
+        .then_with(|| a.len().cmp(&b.len()))
 }
 
 pub(crate) fn index_against_head(repo: &Repository, tip: Option<Oid>) -> Result<git2::Diff<'_>, Decline> {
@@ -355,5 +501,143 @@ mod tests {
         assert_eq!(known.corrected(row(Status::CONFLICTED)).state, Status::CONFLICTED);
         known.changed.insert(path.clone(), Status::WT_TYPECHANGE);
         assert_eq!(known.corrected(row(Status::WT_DELETED)).state, Status::WT_TYPECHANGE);
+    }
+}
+
+#[cfg(test)]
+mod against_head_tests {
+    use super::*;
+    use crate::object_id::Format;
+
+    /// The own comparison answers as libgit2's, over trees and indexes made by chance: names that sort before and after a
+    /// slash, files in the place of folders, links, submodules, modes, marked entries, HEAD unborn.
+    #[test]
+    fn the_index_against_head_is_what_libgit2_says() {
+        let top = std::env::temp_dir().join(format!("simplegit-core-tests-against-head-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut chance = |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+        for ids in [Format::Sha1, Format::Sha256] {
+            let repo = Repository::init(top.join(format!("{ids:?}"))).unwrap();
+            repo.set_empty_object_format(ids.to_git2()).unwrap();
+            let file = repo.path().join("index");
+            let blobs: Vec<Oid> = (0..3u8).map(|n| repo.blob(&[n]).unwrap()).collect();
+            let who = git2::Signature::now("a", "a@example.invalid").unwrap();
+            for round in 0..1000 {
+                let mut index = ids.new_index().unwrap();
+                let mut some = |index: &mut git2::Index, how_many: u64, marks: bool| {
+                    for _ in 0..how_many {
+                        let parts = ["a", "a-b", "a.b", "a0", "b", "\u{e9}"];
+                        let depth = 1 + chance(3);
+                        let path: Vec<&str> = (0..depth).map(|_| parts[chance(6) as usize]).collect();
+                        let mode = [0o100644, 0o100644, 0o100755, 0o120000, 0o160000][chance(5) as usize];
+                        let mark = if marks { chance(8) } else { 9 };
+                        let entry = git2::IndexEntry {
+                            ctime: git2::IndexTime::new(0, 0),
+                            mtime: git2::IndexTime::new(0, 0),
+                            dev: 0,
+                            ino: 0,
+                            mode,
+                            uid: 0,
+                            gid: 0,
+                            file_size: 0,
+                            id: blobs[chance(3) as usize],
+                            flags: if mark == 0 { 0x8000 } else { 0 },
+                            flags_extended: [0, 1 << 14, 1 << 13]
+                                [if mark == 1 || mark == 2 { mark as usize } else { 0 }],
+                            path: path.join("/").into_bytes(),
+                        };
+                        index.add(&entry).unwrap();
+                    }
+                };
+                some(&mut index, 12, false);
+                let tip = (round % 10 != 0).then(|| {
+                    let tree = index.write_tree_to(&repo).unwrap();
+                    repo.commit(None, &who, &who, "m", &repo.find_tree(tree).unwrap(), &[]).unwrap()
+                });
+                let gone = chance_of(&index, round);
+                for path in gone {
+                    index.remove(Path::new(std::str::from_utf8(&path).unwrap()), 0).unwrap();
+                }
+                some(&mut index, (round % 7) as u64, true);
+                let _ = std::fs::remove_file(&file);
+                let mut kept = ids.open_index(&file).unwrap();
+                for entry in index.iter() {
+                    kept.add(&entry).unwrap();
+                }
+                kept.write().unwrap();
+                let read = crate::index::read_index(&file, ids).unwrap();
+                let show = |found: Vec<(String, Staged)>| -> Vec<String> {
+                    found.iter().map(|(path, s)| format!("{path} {:?} {} {}", s.how, s.old, s.new)).collect()
+                };
+                let ours = compared(&repo, &read, tip).unwrap().unwrap();
+                let head = tip.map(|tip| repo.find_commit(tip).unwrap().tree().unwrap());
+                for (path, staged) in &ours {
+                    let there = head.as_ref().and_then(|tree| tree.get_path(Path::new(path)).ok());
+                    // (a folder of that name is no file)
+                    let mode = there.map_or(0, |entry| entry.filemode() as u32);
+                    assert_eq!(staged.old_mode, Some(if mode == 0o040000 { 0 } else { mode }), "{path}");
+                }
+                let ours = show(ours);
+                let mut theirs = Vec::new();
+                for delta in index_against_head(&repo, tip).unwrap().deltas() {
+                    let (old, new) = (delta.old_file(), delta.new_file());
+                    let path = String::from_utf8(new.path_bytes().unwrap().to_vec()).unwrap();
+                    *kinds.entry(format!("{:?}", delta.status())).or_default() += 1;
+                    theirs.push((path, Staged { how: delta.status(), old: old.id(), new: new.id(), old_mode: None }));
+                }
+                assert_eq!(ours, show(theirs), "{ids:?}, round {round}");
+            }
+        }
+        assert!(kinds.len() == 4 && kinds.values().all(|n| *n > 100), "{kinds:?}");
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// Some of the entries: which ones, the round says.
+    fn chance_of(index: &git2::Index, round: usize) -> Vec<Vec<u8>> {
+        let every = 2 + round % 5;
+        index
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| (at + round).is_multiple_of(every))
+            .map(|(_, entry)| entry.path)
+            .collect()
+    }
+
+    /// An index whose checksum is wrong is not read here either, one without a checksum is.
+    #[test]
+    fn a_damaged_index_is_not_compared() {
+        let top = std::env::temp_dir().join(format!("simplegit-core-tests-against-damaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let repo = Repository::init(&top).unwrap();
+        std::fs::write(top.join("a"), "a").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a")).unwrap();
+        index.write().unwrap();
+        let file = repo.path().join("index");
+        let whole = std::fs::read(&file).unwrap();
+        for (what, at, readable) in
+            [("whole", None, true), ("a time", Some(20), false), ("the sum", Some(whole.len() - 1), false)]
+        {
+            let mut bytes = whole.clone();
+            if let Some(at) = at {
+                bytes[at] ^= 1;
+            }
+            std::fs::write(&file, &bytes).unwrap();
+            let read = crate::index::read_index(&file, Format::Sha1).unwrap();
+            assert_eq!(compared(&repo, &read, None).is_ok(), readable, "{what}");
+        }
+        let mut bytes = whole.clone();
+        let sum = bytes.len() - 20;
+        bytes[sum..].fill(0);
+        std::fs::write(&file, &bytes).unwrap();
+        assert!(compared(&repo, &crate::index::read_index(&file, Format::Sha1).unwrap(), None).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&top);
     }
 }

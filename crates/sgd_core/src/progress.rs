@@ -30,6 +30,9 @@ impl Progress {
     /// that cannot be otherwise.
     pub const SIGNING: &'static str = "Waiting for your signing program";
 
+    /// Git LFS files come from the server, before anything is changed. `detail` has the megabytes.
+    pub const LARGE_FILES: &'static str = "Downloading large files";
+
     /// A report with a phase only (C#: `new GitProgress(phase, null, null, null, canCancel)`).
     pub fn phase(phase: &str, can_cancel: bool) -> Progress {
         Progress {

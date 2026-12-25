@@ -737,3 +737,37 @@ fn a_repository_of_another_owner_runs_no_hook() {
     drop(another);
     assert_eq!(std::fs::read_to_string(&note).unwrap(), "ran\n");
 }
+
+/// The folder that the refusal names, copied into `safe.directory`: the repository opens, also when it was opened through
+/// a link. (On Windows the temporary folder can have short names; what a junction gives there is only shown.)
+#[test]
+fn the_folder_that_a_refusal_names_can_be_copied_into_safe_directory() {
+    let sb = Sandbox::new("configured_owner_name");
+    let own = Own::with("");
+    repository(&sb.path("real").join("work"));
+    let (real, link) = (sb.path("real"), sb.path("link"));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&real).output();
+        assert!(made.unwrap().status.success());
+    }
+    let whole = slashes(&real.join("work").canonicalize().unwrap()).replace("//?/", "");
+    let _another = Owner::is_another();
+    for folder in [real.join("work"), link.join("work")] {
+        own.set("");
+        let error = native().open(&folder).unwrap_err().to_string();
+        let named = error.strip_prefix("The folder ").and_then(|rest| rest.split_once(" belongs to another user"));
+        let named = named.unwrap_or_else(|| panic!("{error}")).0;
+        assert_eq!(named, whole);
+        own.set(&format!("[safe]\n\tdirectory = {named}\n"));
+        let opened = native().open(&folder);
+        if cfg!(windows) && folder.starts_with(&link) {
+            use std::io::Write;
+            writeln!(std::io::stderr(), "EVIDENCE|safe.directory|through a junction|{}", opened.is_ok()).unwrap();
+        } else {
+            opened.unwrap();
+        }
+    }
+}

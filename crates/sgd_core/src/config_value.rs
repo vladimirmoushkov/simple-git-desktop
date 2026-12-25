@@ -149,7 +149,7 @@ pub(crate) fn shown(name: &[u8]) -> String {
 
 /// An address, or what stands where one can stand (a remote's name, a rule), for a message: without its password. The user
 /// of an ssh address stays: the person has to find it.
-pub(crate) fn shown_address(address: &str) -> String {
+pub fn shown_address(address: &str) -> String {
     let Some((scheme, rest)) = address.split_once("://") else {
         // `user:password@host`, also with a path behind it. (Not `C:/a@b`.)
         let server = address.find('/').unwrap_or(address.len());

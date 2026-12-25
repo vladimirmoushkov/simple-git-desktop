@@ -73,7 +73,7 @@ fn an_index_with_a_wrong_checksum_is_refused() {
             bytes[at] ^= 1;
             std::fs::write(&index, &bytes).unwrap();
             let error = git.stage(&location, &changes).expect_err("a damaged index").to_string();
-            assert!(error.contains("calculated checksum does not match expected"), "{format}, {what}: {error}");
+            assert!(error.contains("its checksum is wrong"), "{format}, {what}: {error}");
             assert_eq!(std::fs::read(&index).unwrap(), bytes, "{format}, {what}: the index is as it was");
             assert!(!repo.join(".git/index.lock").exists(), "{format}, {what}");
         }

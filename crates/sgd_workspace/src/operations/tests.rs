@@ -480,6 +480,26 @@ mod git_operation_progress {
         assert!(!can_cancel(cx));
     }
 
+    /// Cancel is there while the large files of a switch download, with what has arrived; it goes with the writing.
+    #[gpui::test]
+    fn cancel_is_offered_while_large_files_download(cx: &mut TestAppContext) {
+        let clock = ManualClock::new();
+        let tracker = new_tracker(cx);
+        let operation = start(&tracker, "Switching to side…", OperationOptions::UNCANCELLABLE_WRITE, cx);
+        let progress =
+            GitOperationProgress::new(clock.as_ref(), operation.clone(), "Switching to side", false, false, None);
+        let can_cancel = |cx: &mut TestAppContext| read(&tracker, cx, |t| t.get(operation.id()).unwrap().can_cancel());
+        let mut download = phase(Progress::LARGE_FILES, Some(15), true, false);
+        download.detail = Some("12 of 80 MB".into());
+        progress.report(download);
+        settle(cx);
+        assert!(can_cancel(cx));
+        assert_eq!(text(&tracker, &operation, cx), "Switching to side · Downloading large files, 12 of 80 MB");
+        progress.report(phase("Updating files", Some(100), false, false));
+        settle(cx);
+        assert!(!can_cancel(cx));
+    }
+
     /// The engine can stop while it writes large files, and says so: the button comes, also after a phase without it, and
     /// a report that arrives after the press does not bring it back.
     #[gpui::test]

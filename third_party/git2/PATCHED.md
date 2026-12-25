@@ -55,6 +55,8 @@ Windows thread pool for WinHTTP). A panic there aborts the process. The changes:
   `git_pack_outside_new` and its companions, which the patched libgit2-sys adds (the same section 60).
 - `src/index.rs` and `src/repo.rs`: `Index::tree_cache` and `Index::set_tree_cache` (new) read and replace what an index
   remembers of its trees, and `Repository::is_tree_entry_name` (new) says whether a tree may have an entry of a name; they call the functions that the patched libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 59).
+- `src/index.rs`: `Index::read_from` and `Index::set_path` (new) read an index from the bytes of its file and name that file; they
+  call the functions the patched libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 70).
 
 Everything else, the licences (`LICENSE-MIT`, `LICENSE-APACHE`) included, is as published. `.github`, `ci`, `.gitmodules`,
 `.gitignore`, `FUNDING.json`, `triagebot.toml`, `.cargo_vcs_info.json` and `Cargo.lock` were left out. The workspace

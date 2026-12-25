@@ -124,7 +124,7 @@ fn history(d: &Path, files: &[Versions]) {
 fn differing_in(pair: &Pair, action: Action, count: usize) -> Option<Vec<String>> {
     let time = T0 + 600;
     let args: &[&str] = match action {
-        Action::Merge => &["merge", "--no-edit", "refs/heads/side"],
+        Action::Merge => &["merge", "--no-edit", "side"],
         Action::Pick => &["cherry-pick", "side"],
         Action::Stash => &["stash", "apply"],
     };

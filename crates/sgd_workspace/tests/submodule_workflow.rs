@@ -515,6 +515,25 @@ fn a_selected_submodule_shows_its_commits_instead_of_a_diff(cx: &mut TestAppCont
     });
 }
 
+/// The url of a declaration can carry a password: the detail shows the address without it.
+#[gpui::test]
+fn the_subtitle_of_a_submodule_never_shows_a_password(cx: &mut TestAppContext) {
+    for address in [
+        "https://ann:not-a-real-password@example.invalid/web.git",
+        "ssh://ann:not-a-real-password@example.invalid/web.git",
+        "file://ann:not-a-real-password@example.invalid/web.git",
+    ] {
+        let fixture = fixture("sm-password");
+        cli(&fixture.root, &["config", "--file", ".gitmodules", "submodule.libs/web.url", address]);
+        let harness = Header::opened(cx, &fixture.root);
+        harness.open_list(cx);
+        harness.select_in_list(cx, "libs/web");
+        harness.until_list(cx, "the web detail", |list| !list.detail().subtitle.is_empty());
+        let subtitle = harness.list.read_with(cx, |list, _| list.detail().subtitle.clone());
+        assert!(subtitle.contains("example.invalid/web.git") && !subtitle.contains("password"), "{subtitle}");
+    }
+}
+
 // C#: SubmoduleWorkflowTests.The_list_reads_on_demand_and_orders_by_attention.
 #[gpui::test]
 fn the_list_reads_on_demand_and_orders_by_attention(cx: &mut TestAppContext) {

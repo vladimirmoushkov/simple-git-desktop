@@ -381,7 +381,7 @@ impl CredentialsView {
 impl Render for CredentialsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *Palette::get(cx);
-        let (message, refusal, github_note, can_save, save, save_label, warning) = {
+        let (message, refusal, github_note, can_save, save, save_label, warning, header_note) = {
             let dialog = self.dialog.read(cx);
             (
                 dialog.message(),
@@ -391,6 +391,7 @@ impl Render for CredentialsView {
                 dialog.save(),
                 dialog.save_label(),
                 dialog.unencrypted_warning(),
+                dialog.header_note().map(str::to_string),
             )
         };
         let (user_focus, secret_focus) = (self.user.read(cx).focus_handle(cx), self.secret.read(cx).focus_handle(cx));
@@ -405,6 +406,7 @@ impl Render for CredentialsView {
                     .text_color(if refusal { palette.danger } else { palette.text })
                     .child(a11y::text("message", message)),
             )
+            .children(header_note.map(|note| muted("header", note, &palette)))
             .children(warning.map(|text| {
                 div()
                     .text_size(px(12.))

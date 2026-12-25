@@ -869,7 +869,7 @@ fn a_file_a_merge_cannot_remove_is_left_and_named_as_git_does() {
         let Some(kept) = Kept::folder(&pair, "held") else { return };
         let cancel = Cancel::new();
         let (git_tip, native_tip) = (tip(&pair.git), tip(&pair.native));
-        let o = git_dated_try(&pair.git, T0 + 300, &["merge", "--ff", "--no-edit", "--", "refs/heads/side"]);
+        let o = git_dated_try(&pair.git, T0 + 300, &["merge", "--ff", "--no-edit", "--", "side"]);
         assert_ne!(git_tip, "", "{name}");
         let n = sgd_core::native_write::integrate::merge_branch_with_notices(
             &native_dated(T0 + 300),
@@ -995,5 +995,78 @@ fn a_fast_forward_declined_by_name_leaves_orig_head_alone() {
         assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
         assert_eq!(std::fs::read_to_string(&file).ok().as_deref(), held, "ORIG_HEAD after: {error:#}");
         assert_eq!(head_id(&pair.native), head);
+    }
+}
+
+/// The branch is called by its short name where Git takes that for the branch, as a person types it, and else by its
+/// whole name: in the message, the reflog, the conflict marker and the list `merge.log` adds.
+#[test]
+fn the_merged_branch_is_named_as_git_merge_takes_it() {
+    let digits = "0123456789abcdef".repeat(4)[..crate::common::id_digits()].to_string();
+    // (what it is about, the branch, another reference or file, whether Git takes the short name for the branch)
+    let cases: [(&str, &str, Option<String>, bool); 14] = [
+        ("alone", "side", None, true),
+        ("a slash", "feature/x", None, true),
+        ("a note of another name", "side", Some("refs/remotes/side/elsewhere".into()), true),
+        ("a tag", "side", Some("refs/tags/side".into()), false),
+        ("a tag, with a slash", "feature/x", Some("refs/tags/feature/x".into()), false),
+        ("a remote-tracking branch", "origin/x", Some("refs/remotes/origin/x".into()), false),
+        ("a remote's HEAD", "side", Some("refs/remotes/side/HEAD".into()), false),
+        ("a reference under refs", "side", Some("refs/side".into()), false),
+        ("called ORIG_HEAD", "ORIG_HEAD", None, true),
+        ("called ORIG_HEAD beside the file", "ORIG_HEAD", Some("ORIG_HEAD".into()), false),
+        ("called like an object id", &digits, None, false),
+        ("called like a short object id", "beef123", None, true),
+        ("called config, as a file of the Git folder is", "config", None, true),
+        ("called stash while there is a stash", "stash", Some("refs/stash".into()), false),
+    ];
+    for (about, branch, other, short) in cases {
+        let called = if short { branch.to_string() } else { format!("refs/heads/{branch}") };
+        for conflicting in [false, true] {
+            let what = format!("{about}, conflicting: {conflicting}");
+            let sb = Sandbox::new("t5dm_name");
+            let pair = history(
+                &sb,
+                |d| {
+                    replace_line(d, "a.txt", "line 2", "line two");
+                    commit_all(d, T0 + 100, "side");
+                },
+                |d| {
+                    let (line, text) = if conflicting { ("line 2", "line deux") } else { ("line 7", "line seven") };
+                    replace_line(d, "a.txt", line, text);
+                    commit_all(d, T0 + 200, "main");
+                },
+            );
+            pair.both(|d| {
+                git_ok(d, &["config", "merge.log", "true"]);
+                if branch != "side" {
+                    git_ok(d, &["update-ref", &format!("refs/heads/{branch}"), "refs/heads/side"]);
+                    git_ok(d, &["update-ref", "-d", "refs/heads/side"]);
+                }
+                match &other {
+                    Some(file) if !file.starts_with("refs/") => {
+                        std::fs::write(git_dir(d).join(file), format!("{}\n", head_id(d))).unwrap()
+                    }
+                    Some(name) => drop(git_ok(d, &["update-ref", name, "main"])),
+                    None => {}
+                }
+            });
+            let tip = tip(&pair.native);
+            let by_git = git_dated_try(&pair.git, T0 + 300, &["merge", "--ff", "--no-edit", "--", &called]);
+            let ours = sgd_core::native_write::integrate::merge_branch_with_notices(
+                &native_dated(T0 + 300),
+                &pair.location(),
+                "main",
+                &tip,
+                branch,
+                None,
+                &Cancel::new(),
+            );
+            assert_eq!(by_git.ok(), !conflicting, "{what}: {}", by_git.text());
+            assert_eq!(by_git.ok(), ours.is_ok(), "{what}: {ours:?}");
+            assert_eq!(state_files(&pair.git), state_files(&pair.native), "{what}: the state files");
+            assert_eq!(head_commit_text(&pair.git), head_commit_text(&pair.native), "{what}: the commit");
+            assert_same(&what, &pair);
+        }
     }
 }

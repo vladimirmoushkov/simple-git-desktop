@@ -975,6 +975,67 @@ int git_index__set_tree_cache(git_index *index, const char *buffer, size_t len)
 	return error;
 }
 
+/*
+ * Simple Git Desktop: reads an index from the bytes of its file; `buffer[len]`
+ * must be zero, as after `git_futils_readbuffer`: a path of version 4 is read
+ * up to its zero. The index belongs to no file until `git_index__set_path`. See
+ * third_party/libgit2-sys/README.md, patch 70.
+ */
+int git_index__read_buffer(git_index *index, const char *buffer, size_t len)
+{
+	int error;
+
+	GIT_ASSERT_ARG(index);
+	GIT_ASSERT_ARG(buffer);
+	GIT_ASSERT_ARG(buffer[len] == '\0');
+
+	if ((error = git_index_clear(index)) < 0 ||
+	    (error = parse_index(index, buffer, len)) < 0)
+		return error;
+
+	index->dirty = 0;
+	return 0;
+}
+
+/*
+ * Simple Git Desktop: `path` is the index's file from now on, and holds what
+ * the index holds. With `moved` the file this index was written to was renamed
+ * to `path`: its stamp stays, so that a file another program has put there in
+ * the meantime is noticed at the next reading. Without, the stamp is taken from
+ * `path`, and the caller compares the content after that. What is known of the
+ * entries beside the file is forgotten, as after a reading.
+ */
+int git_index__set_path(git_index *index, const char *path, int moved)
+{
+	git_futils_filestamp stamp = {{0}};
+	git_index_entry *entry;
+	char *copy;
+	size_t i;
+
+	GIT_ASSERT_ARG(index);
+	GIT_ASSERT_ARG(path);
+
+	if (!moved && git_futils_filestamp_check(&stamp, path) < 0) {
+		git_error_set(GIT_ERROR_INDEX, "the index file '%s' is not there", path);
+		return GIT_ENOTFOUND;
+	}
+
+	copy = git__strdup(path);
+	GIT_ERROR_CHECK_ALLOC(copy);
+
+	git__free(index->index_file_path);
+	index->index_file_path = copy;
+	index->on_disk = 1;
+	index->dirty = 0;
+	if (!moved)
+		git_futils_filestamp_set(&index->stamp, &stamp);
+
+	git_vector_foreach(&index->entries, i, entry)
+		entry->flags_extended &= GIT_INDEX_ENTRY_EXTENDED_FLAGS;
+
+	return 0;
+}
+
 size_t git_index_entrycount(const git_index *index)
 {
 	GIT_ASSERT_ARG(index);

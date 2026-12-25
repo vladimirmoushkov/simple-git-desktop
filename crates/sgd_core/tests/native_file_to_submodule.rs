@@ -31,7 +31,7 @@ fn by_git(d: &Path, action: &str, time: i64) -> Out {
     let args: &[&str] = match action {
         "switch" => &["switch", "-q", "side"],
         "pick" => &["cherry-pick", "side"],
-        _ => &["merge", "--no-edit", "refs/heads/side"],
+        _ => &["merge", "--no-edit", "side"],
     };
     git_dated_try(d, time, args)
 }

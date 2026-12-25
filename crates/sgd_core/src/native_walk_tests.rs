@@ -730,6 +730,9 @@ fn files_that_come_and_go_during_the_walk_have_one_row_at_most() {
 fn a_name_that_is_listed_in_another_spelling_is_there() {
     use crate::same_names::AS_A_MAC;
     use std::os::unix::fs::{PermissionsExt, symlink};
+    if !crate::same_names::has_a_made_up_disk() {
+        return;
+    }
     crate::network_stage::in_own_process(
         "native_walk_tests::a_name_that_is_listed_in_another_spelling_is_there",
         || {
@@ -828,6 +831,9 @@ fn a_name_that_is_listed_in_another_spelling_is_there() {
 #[test]
 fn two_tracked_files_in_two_spellings_stay_two() {
     use crate::same_names::AS_A_MAC;
+    if !crate::same_names::has_a_made_up_disk() {
+        return;
+    }
     let name = "native_walk_tests::two_tracked_files_in_two_spellings_stay_two";
     crate::network_stage::in_own_process(name, || {
         let sandbox = Sandbox::new("walk_spelling_two");
@@ -860,6 +866,9 @@ fn two_tracked_files_in_two_spellings_stay_two() {
 #[test]
 fn a_tracked_name_in_pieces_is_there_and_its_listed_name_is_new() {
     use crate::same_names::AS_A_MAC;
+    if !crate::same_names::has_a_made_up_disk() {
+        return;
+    }
     let name = "native_walk_tests::a_tracked_name_in_pieces_is_there_and_its_listed_name_is_new";
     crate::network_stage::in_own_process(name, || {
         let sandbox = Sandbox::new("walk_spelling_pieces");
@@ -906,6 +915,9 @@ fn a_tracked_name_in_pieces_is_there_and_its_listed_name_is_new() {
 #[test]
 fn a_stash_takes_a_file_that_is_listed_in_another_spelling() {
     use crate::same_names::AS_A_MAC;
+    if !crate::same_names::has_a_made_up_disk() {
+        return;
+    }
     let name = "native_walk_tests::a_stash_takes_a_file_that_is_listed_in_another_spelling";
     crate::network_stage::in_own_process(name, || {
         let sandbox = Sandbox::new("walk_spelling_stash");
@@ -932,8 +944,76 @@ fn a_stash_takes_a_file_that_is_listed_in_another_spelling() {
         let before = run(&repo, &["for-each-ref"]);
         let said = stash(true).unwrap_err().to_string();
         AS_A_MAC.set(false);
-        assert!(said.contains("differ only in how an accent is written"), "{said}");
+        assert!(said.contains("under another spelling"), "{said}");
         assert_eq!(run(&repo, &["for-each-ref"]), before);
         assert!(file.exists());
+    });
+}
+
+/// The disk of Windows finds `É.txt` where the folder lists `é.txt`, and Git finds the tracked file so
+/// (`tests/native_accented_capitals.rs`). Whatever goes over such a file or removes it is refused, or the file's content is kept.
+#[cfg(unix)]
+#[test]
+fn a_file_under_another_capital_is_never_written_over() {
+    use crate::same_names::AS_WINDOWS;
+    if !crate::same_names::has_a_made_up_disk() {
+        return;
+    }
+    let name = "native_walk_tests::a_file_under_another_capital_is_never_written_over";
+    crate::network_stage::in_own_process(name, || {
+        const FILE: &str = "\u{c9}t\u{e9}/\u{c9}.txt";
+        let sandbox = Sandbox::new("walk_capitals_move");
+        let git = common::native([]);
+        let cancel = crate::Cancel::new();
+        let mut failed = Vec::new();
+        for (tracked, content) in [(true, "mine\n"), (true, "one\n"), (false, "mine\n")] {
+            for action in ["switch changes", "switch deletes", "merge changes", "merge deletes", "stash", "stash new"] {
+                let what = format!("{action}, tracked {tracked}, {}", content.trim());
+                let repo = sandbox.init(&what.replace([' ', ','], "-"));
+                let commit = |text: &str| {
+                    run(&repo, &["add", "-A"]);
+                    run(&repo, &["commit", "--quiet", "--allow-empty", "-m", text]);
+                };
+                sandbox.write(&repo, "other.txt", "one\n");
+                if tracked {
+                    sandbox.write(&repo, FILE, "one\n");
+                }
+                commit("one");
+                run(&repo, &["switch", "--quiet", "-c", "changes"]);
+                sandbox.write(&repo, FILE, "theirs\n");
+                commit("changes");
+                run(&repo, &["switch", "--quiet", "-c", "deletes", "main"]);
+                std::fs::remove_dir_all(repo.join("\u{c9}t\u{e9}")).ok();
+                commit("deletes");
+                run(&repo, &["switch", "--quiet", "main"]);
+                run(&repo, &["config", "core.ignorecase", "true"]);
+                let file = sandbox.write(&repo, FILE, content);
+                std::fs::hard_link(&file, repo.join("\u{c9}t\u{e9}/\u{e9}.txt")).unwrap();
+                let location = git.open(&repo).unwrap();
+                let head = run(&repo, &["rev-parse", "HEAD"]);
+                AS_WINDOWS.set(true);
+                let (verb, branch) = action.split_once(' ').unwrap_or((action, ""));
+                let answer = match verb {
+                    "switch" => git.switch(&location, branch, None, &cancel),
+                    "merge" => git.merge_branch(&location, "main", head.trim(), branch, None, &cancel),
+                    _ => git.stash(&location, None, !branch.is_empty(), &cancel).map(|_| ()),
+                };
+                AS_WINDOWS.set(false);
+                let after = std::fs::read_to_string(&file).ok();
+                let objects = run(&repo, &["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"]);
+                let id = run_input(&repo, content, &["hash-object", "--stdin"]);
+                let told = answer.as_ref().map_err(|error| error.to_string());
+                eprintln!("EVIDENCE|{what}|{after:?}|{told:?}");
+                // (what was committed is in Git, and what is not has to be on the disk or in the stash)
+                let kept = after.as_deref() == Some(content)
+                    || (content == "one\n" || verb == "stash" && objects.contains(id.trim()));
+                // (on such a disk both names are one file: one name gone is the file gone)
+                let is_whole = file.exists() == repo.join("\u{c9}t\u{e9}/\u{e9}.txt").exists() || !tracked;
+                if !is_whole || !kept || (answer.is_err() && after.as_deref() != Some(content)) {
+                    failed.push(format!("{what}: {after:?}, {told:?}"));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
     });
 }

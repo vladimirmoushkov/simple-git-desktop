@@ -447,7 +447,7 @@ fn merge_attributes(places: &[&str]) {
             if place == "another user's" {
                 pair.both(|d| append(d, b"[core]\n\tattributesFile = ~no-such-user/attributes\n"));
             }
-            let by_git = git_dated_try(&pair.git, T0 + 9, &["merge", "--no-edit", "refs/heads/side"]);
+            let by_git = git_dated_try(&pair.git, T0 + 9, &["merge", "--no-edit", "side"]);
             let engine = native_dated(T0 + 9);
             let at = pair.location();
             let ours = sgd_core::native_write::merge_branch(&engine, &at, "main", &head, "side", None, &Cancel::new());
@@ -632,10 +632,7 @@ fn a_message_a_hook_leaves_that_is_not_utf_8_is_committed_as_git_commits_it() {
                     .cherry_pick(&at, &[head_of(&pair.native, "side")], &CherryPickOptions::default(), None, &cancel)
                     .map(drop),
             ),
-            _ => (
-                &["merge", "--no-edit", "refs/heads/side"],
-                engine.merge_branch(&at, "main", &main, "side", None, &cancel),
-            ),
+            _ => (&["merge", "--no-edit", "side"], engine.merge_branch(&at, "main", &main, "side", None, &cancel)),
         };
         let by_git = git_dated_try(&pair.git, T0 + 9, arguments);
         assert!(by_git.ok(), "{what}: {}", by_git.text());
@@ -778,7 +775,7 @@ fn a_side_is_taken_beside_a_conflicted_name_that_is_not_utf_8() {
             git_ok(d, &["switch", "-q", "main"]);
             both("main\n");
             git_dated_ok(d, T0 + 2, &["commit", "-q", "-m", "main"]);
-            assert_eq!(git_dated_try(d, T0 + 3, &["merge", "refs/heads/side"]).code, 1, "fixture");
+            assert_eq!(git_dated_try(d, T0 + 3, &["merge", "side"]).code, 1, "fixture");
         });
         git_ok(&pair.git, &["checkout", "-q", option, "--", "a.txt"]);
         git_ok(&pair.git, &["add", "a.txt"]);

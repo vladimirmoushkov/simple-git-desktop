@@ -51,6 +51,9 @@ pub struct NeedsSignIn {
     pub password_allowed: bool,
     /// Set when it is for large files, and not for the commits.
     pub large_files: Option<LargeFiles>,
+    /// A header that the person set was not sent to this server: a sentence that says so and names the setting to use, never
+    /// the header.
+    pub header_kept_back: Option<String>,
 }
 
 impl std::fmt::Display for NeedsSignIn {
@@ -85,7 +88,8 @@ impl std::fmt::Display for NeedsSignIn {
                  continue.",
                 self.host
             ),
-        }
+        }?;
+        self.header_kept_back.as_ref().map_or(Ok(()), |note| write!(f, " {note}"))
     }
 }
 

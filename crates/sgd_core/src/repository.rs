@@ -275,6 +275,34 @@ impl Git {
         self.switch_noticing(location, branch, progress, cancel).map(|_| ())
     }
 
+    /// Downloads the large files (Git LFS) that a switch to `branch` needs and that are not here yet, and changes nothing else. For
+    /// a switch that first puts the person's changes into a stash: call it before the stash is made, so that they don't stay in there
+    /// when a download fails or is cancelled. Changes that would be in the way of the switch are no reason to refuse here.
+    ///
+    /// True: something was downloaded. False: nothing was missing, and nobody was asked. False is no proof that the switch will
+    /// find everything: no object is read for this answer, so a damaged one of the right size counts as here. The switch reads
+    /// it, and is the one that then downloads it again or refuses. The caller has to bring the changes back when it fails.
+    ///
+    /// The errors are those of the switch, and each means that nothing was changed. With Git the answer
+    /// is false: it downloads during the switch.
+    pub fn bring_large_files_for_switch(
+        &self,
+        location: &RepositoryLocation,
+        branch: &str,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+    ) -> Result<bool> {
+        if !self.is_native() {
+            return Ok(false);
+        }
+        let mut looks = 0;
+        self.in_write_lock_with_large_files(location, WriteKind::Switch, cancel, progress, |round| {
+            looks += 1;
+            crate::native_write::large_files_for_switch(self, location, branch, cancel, round)
+        })?;
+        Ok(looks > 1)
+    }
+
     /// As `switch`; also returns the notices of files the built-in engine could not write as the branch has them (Git
     /// prints them as warnings and goes on): each names a file that shows as changed afterwards. Empty with Git.
     pub fn switch_noticing(
@@ -285,8 +313,8 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<Vec<String>> {
         if self.is_native() {
-            return self.in_write_lock_with_progress(location, WriteKind::Switch, cancel, progress, None, || {
-                crate::native_write::switch_branch_with_progress(self, location, branch, progress, cancel)
+            return self.in_write_lock_with_large_files(location, WriteKind::Switch, cancel, progress, |round| {
+                crate::native_write::switch_branch_in_round(self, location, branch, progress, cancel, round)
             });
         }
         let mut args = strings(&["switch"]);

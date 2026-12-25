@@ -839,7 +839,7 @@ pub(super) fn repository_environment(
 }
 
 /// A path as Git writes it for a hook: with `/` on Windows, its own bytes elsewhere.
-pub(super) fn with_slashes(path: &Path) -> OsString {
+pub(crate) fn with_slashes(path: &Path) -> OsString {
     if cfg!(windows) { path.to_string_lossy().replace('\\', "/").into() } else { path.as_os_str().to_owned() }
 }
 

@@ -3762,6 +3762,9 @@ extern "C" {
         buffer: *const c_char,
         len: size_t,
     ) -> c_int;
+    // Simple Git Desktop: defined in index.c; see README.md, section 70.
+    pub fn git_index__read_buffer(index: *mut git_index, buffer: *const c_char, len: size_t) -> c_int;
+    pub fn git_index__set_path(index: *mut git_index, path: *const c_char, moved: c_int) -> c_int;
     pub fn git_index_write_tree_to(
         out: *mut git_oid,
         index: *mut git_index,

@@ -24,7 +24,7 @@ use crate::dialogs::{
     CheckField, ConfirmationDialog, DialogEvent, DialogModel, DialogService, DialogState, FieldId, Form, FormModel,
     TextField,
 };
-use crate::header::{BLOCKED_BY_WRITE, CHECKOUT_CHANGED};
+use crate::header::{BLOCKED_BY_WRITE, CHECKOUT_CHANGED, noted};
 use crate::operations::{OperationOptions, OperationTracker};
 use crate::settings::PathKeys;
 
@@ -309,17 +309,16 @@ impl StashActions {
             let pushed: Option<StashPushResult> = write.await;
             let Some(pushed) = pushed else { return false };
             this.update(cx, |this, cx| {
-                this.show_notice(
-                    if pushed.created {
-                        format!(
-                            "Stashed “{}”",
-                            if message.is_empty() { StashItem::WORK_IN_PROGRESS } else { message.as_str() }
-                        )
-                    } else {
-                        "No local changes to save".to_string()
-                    },
-                    cx,
-                );
+                let done = if pushed.created {
+                    format!(
+                        "Stashed “{}”",
+                        if message.is_empty() { StashItem::WORK_IN_PROGRESS } else { message.as_str() }
+                    )
+                } else {
+                    "No local changes to save".to_string()
+                };
+                let notices = pushed.notices();
+                this.show_notice(if notices.is_empty() { done } else { noted(&done, &notices) }, cx);
             })
             .ok();
             pushed.created

@@ -298,9 +298,12 @@ pub struct Sandbox {
 }
 
 impl Sandbox {
-    /// `name` is the test's name (C# takes it from `[CallerMemberName]`); a counter keeps folders apart.
+    /// `name` is the test's name (C# takes it from `[CallerMemberName]`); a counter keeps folders apart. Of a long
+    /// name only the beginning is used: with SHA-256 names, a file that a push writes below it had a path of 263
+    /// characters on Windows, where Git takes 259.
     pub fn new(name: &str) -> Sandbox {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let name: String = name.chars().take(40).collect();
         let root = environment().root.join(format!("{name}-{}", COUNTER.fetch_add(1, Ordering::Relaxed) + 1));
         std::fs::create_dir_all(&root).expect("create the sandbox");
         Sandbox { root }

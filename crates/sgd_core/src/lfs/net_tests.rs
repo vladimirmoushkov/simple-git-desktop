@@ -30,28 +30,33 @@ impl Folder {
         Folder(folder)
     }
 
-    /// A certificate for `localhost` and 127.0.0.1 that nobody vouches for.
-    fn certificate(&self, name: &str) -> (Vec<u8>, Arc<ServerConfig>) {
+    /// A certificate for `localhost` and 127.0.0.1 that nobody vouches for. Made as `tests/native_transport/harness.rs` makes
+    /// its own: by the `openssl` on the search path, with a file of settings and options that LibreSSL takes too. None: there
+    /// is no such program, and this is not the run that has to have one.
+    fn certificate(&self, name: &str) -> Option<(Vec<u8>, Arc<ServerConfig>)> {
+        let program = openssl()?;
         let at = |end: &str| self.0.join(format!("{name}.{end}")).to_str().unwrap().to_string();
         let openssl = |arguments: &[&str]| {
-            let output = Command::new("openssl").args(arguments).output().expect("openssl");
+            let output = Command::new(&program).args(arguments).output().expect("openssl");
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         };
-        let (key, cert, key_der, cert_der) = (at("key"), at("pem"), at("key.der"), at("der"));
+        let (key, cert, key_der, cert_der, settings) = (at("key"), at("pem"), at("key.der"), at("der"), at("cnf"));
+        let text = "[req]\ndistinguished_name=name\nx509_extensions=server\n[name]\n[server]\n\
+                    subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\n\
+                    extendedKeyUsage=serverAuth\n";
+        std::fs::write(&settings, text).unwrap();
         openssl(&[
             "req",
+            "-config",
+            &settings,
             "-x509",
             "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
+            "rsa:2048",
             "-nodes",
             "-days",
-            "30",
+            "2",
             "-subj",
             "/CN=localhost",
-            "-addext",
-            "subjectAltName=DNS:localhost,IP:127.0.0.1",
             "-keyout",
             &key,
             "-out",
@@ -67,8 +72,22 @@ impl Folder {
             .with_no_client_auth()
             .with_single_cert(vec![CertificateDer::from(der.clone())], key)
             .unwrap();
-        (der, Arc::new(config))
+        Some((der, Arc::new(config)))
     }
+}
+
+/// Where the network tests are on, as on GitHub, the program has to be there. Elsewhere its absence is said.
+fn openssl() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut places = std::env::split_paths(&path).flat_map(|at| [at.join("openssl.exe"), at.join("openssl")]);
+    let found = places.find(|at| at.is_file());
+    if found.is_none() {
+        let is_on = std::env::var("SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS").is_ok_and(|value| value == "1");
+        assert!(!is_on, "openssl is needed to make a test certificate");
+        let name = std::thread::current().name().unwrap_or("?").to_string();
+        let _ = std::io::stderr().write_all(format!("NOT RUN: sgd_core::{name} (there is no openssl)\n").as_bytes());
+    }
+    found
 }
 
 impl Drop for Folder {
@@ -101,7 +120,13 @@ fn head_of(stream: &mut dyn Stream) -> Option<String> {
         }
         head.push(byte[0]);
     }
-    Some(String::from_utf8_lossy(&head).into_owned())
+    let head = String::from_utf8_lossy(&head).into_owned();
+    // (a connection that is closed with something unread in it may lose the answer)
+    let length = head.lines().filter_map(|line| line.split_once(':'));
+    let length = length.filter(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+    let length = length.filter_map(|(_, value)| value.trim().parse::<usize>().ok()).next().unwrap_or(0);
+    stream.read_exact(&mut vec![0; length]).ok()?;
+    Some(head)
 }
 
 /// Listens; each connection is wrapped in TLS with the next of `tls` (the last one stays) and given to `serve`.
@@ -205,7 +230,7 @@ fn error_of(answer: Result<(u16, String), Trouble>) -> anyhow::Error {
 fn a_trusted_certificate_counts_for_its_host_and_port_only() {
     let folder = Folder::new("trusted");
     let git = git(&folder.0);
-    let (der, tls) = folder.certificate("one");
+    let Some((der, tls)) = folder.certificate("one") else { return };
     let (here, there) = (server(vec![tls.clone()], "200 OK", ""), server(vec![tls], "200 OK", ""));
     let url = format!("https://localhost:{}/a", here.port);
     let error = error_of(get(&Net::new(&git, &Cancel::new()), &url, ProxyChoice::Direct));
@@ -230,7 +255,9 @@ fn a_trusted_certificate_counts_for_its_host_and_port_only() {
 fn another_certificate_in_the_same_operation_is_refused() {
     let folder = Folder::new("changed");
     let git = git(&folder.0);
-    let ((first, one), (second, two)) = (folder.certificate("one"), folder.certificate("two"));
+    let (Some((first, one)), Some((second, two))) = (folder.certificate("one"), folder.certificate("two")) else {
+        return;
+    };
     let here = server(vec![one, two], "200 OK", "");
     git.trust_certificate("localhost", here.port, &first);
     let net = Net::new(&git, &Cancel::new());
@@ -247,7 +274,7 @@ fn another_certificate_in_the_same_operation_is_refused() {
 fn a_certificate_trusted_for_a_server_does_not_count_for_a_proxy() {
     let folder = Folder::new("proxy-tls");
     let git = git(&folder.0);
-    let (der, tls) = folder.certificate("one");
+    let Some((der, tls)) = folder.certificate("one") else { return };
     let between = server(vec![tls], "200 OK", "");
     let there = server(vec![], "200 OK", "");
     git.trust_certificate("localhost", between.port, &der);
@@ -279,7 +306,7 @@ fn batch(git: &Git, folder: &Path, endpoint: &Endpoint, net: &Net) -> Result<Vec
 fn a_redirect_from_https_to_http_is_refused_before_it_is_followed() {
     let folder = Folder::new("downgrade");
     let git = git(&folder.0);
-    let (der, tls) = folder.certificate("one");
+    let Some((der, tls)) = folder.certificate("one") else { return };
     let there = server(vec![], "200 OK", "");
     let here = server(vec![tls], "307 Temporary Redirect", &format!("Location: http://127.0.0.1:{}/b\r\n", there.port));
     git.trust_certificate("localhost", here.port, &der);
@@ -326,6 +353,46 @@ fn a_proxy_that_refuses_is_named_without_its_sign_in() {
         assert!(said.contains(words) && said.contains(&format!("127.0.0.1:{}", between.port)), "{said}");
         assert!(![PROXY_PASSWORD, PROXY_PAIR, "ann", "token"].iter().any(|secret| said.contains(secret)), "{said}");
         assert!(crate::network_refused(&error).is_some());
+    }
+}
+
+/// Each request is told why its own connection was not made: not what an earlier one met, nor one beside it.
+#[test]
+fn a_refusal_of_a_proxy_is_told_to_the_request_that_met_it_and_to_no_other() {
+    let folder = Folder::new("own-word");
+    let git = git(&folder.0);
+    // (the first is turned away, the second hears nothing before the connection ends)
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let between = peer(vec![], move |_, mut stream, _| {
+        if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            stream.write_all(b"HTTP/1.1 503 No\r\n\r\n").unwrap();
+        }
+    });
+    let choice = |port: u16| ProxyChoice::Url(format!("http://127.0.0.1:{port}"));
+    let net = Net::new(&git, &Cancel::new());
+    let said = format!("{:#}", error_of(get(&net, "http://server.test/a", choice(between.port))));
+    assert!(said.contains("HTTP 503"), "{said}");
+    let second = get(&net, "http://server.test/a", choice(between.port));
+    assert!(matches!(second, Err(Trouble::Lost)), "{second:?}");
+
+    // Two at the same time: the proxy waits for both and then answers each in its own way.
+    let both = std::sync::Barrier::new(2);
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let between = peer(vec![], move |_, mut stream, _| {
+        let at = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        both.wait();
+        let answer = if at.is_multiple_of(2) { "HTTP/1.1 503 No\r\n\r\n" } else { "HTTP/1.1 502 No\r\n\r\n" };
+        stream.write_all(answer.as_bytes()).unwrap();
+    });
+    for _ in 0..30 {
+        let ask = || format!("{:#}", error_of(get(&net, "http://other.test/a", choice(between.port))));
+        let told = std::thread::scope(|scope| {
+            let (one, two) = (scope.spawn(ask), scope.spawn(ask));
+            [one.join().unwrap(), two.join().unwrap()]
+        });
+        for status in ["HTTP 503", "HTTP 502"] {
+            assert_eq!(told.iter().filter(|said| said.contains(status)).count(), 1, "{told:?}");
+        }
     }
 }
 

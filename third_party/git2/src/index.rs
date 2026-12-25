@@ -147,6 +147,31 @@ impl Index {
         Ok(unsafe { Binding::from_raw(raw) })
     }
 
+    /// Reads the index from `bytes`, the content of its file. It belongs to no file until [`Index::set_path`]. (libgit2 needs
+    /// a zero after the content: it is there during the call only.) Added by Simple Git Desktop.
+    pub fn read_from(&mut self, bytes: &mut Vec<u8>) -> Result<(), Error> {
+        let len = bytes.len();
+        bytes.reserve_exact(1);
+        bytes.push(0);
+        let read = unsafe {
+            raw::git_index__read_buffer(self.raw, bytes.as_ptr() as *const c_char, len as size_t)
+        };
+        bytes.truncate(len);
+        if read < 0 { Err(Error::last_error(read)) } else { Ok(()) }
+    }
+
+    /// Makes `path`, a file that holds what this index holds, the index's file without reading it. `moved`: the file this
+    /// index was written to was renamed to `path`, and what was known of it is still what a later reading compares with.
+    /// Without it, compare the content of `path` after this call. Added by Simple Git Desktop.
+    pub fn set_path(&mut self, path: &Path, moved: bool) -> Result<(), Error> {
+        // Normal file path OK (does not need Windows conversion).
+        let path = path.into_c_string()?;
+        unsafe {
+            try_call!(raw::git_index__set_path(self.raw, path, moved as c_int));
+        }
+        Ok(())
+    }
+
     /// Get index on-disk version.
     ///
     /// Valid return values are 2, 3, or 4.  If 3 is returned, an index

@@ -1207,7 +1207,8 @@ static int odb_read_1(
 	git_odb *db,
 	const git_oid *id,
 	bool only_refreshed,
-	bool keep)
+	bool keep,
+	bool check)
 {
 	size_t i;
 	git_rawobj raw;
@@ -1293,7 +1294,7 @@ static int odb_read_1(
 	if (!found)
 		return GIT_ENOTFOUND;
 
-	if (git_odb__strict_hash_verification) {
+	if (check && git_odb__strict_hash_verification) {
 		git_object_id_options id_opts = GIT_OBJECT_ID_OPTIONS_INIT;
 
 		id_opts.object_type = raw.type;
@@ -1329,7 +1330,7 @@ out:
 	return error;
 }
 
-static int odb_read(git_odb_object **out, git_odb *db, const git_oid *id, bool keep)
+static int odb_read(git_odb_object **out, git_odb *db, const git_oid *id, bool keep, bool check)
 {
 	int error;
 
@@ -1347,10 +1348,10 @@ static int odb_read(git_odb_object **out, git_odb *db, const git_oid *id, bool k
 	if (*out != NULL)
 		return 0;
 
-	error = odb_read_1(out, db, id, false, keep);
+	error = odb_read_1(out, db, id, false, keep, check);
 
 	if (error == GIT_ENOTFOUND && !git_odb_refresh(db))
-		error = odb_read_1(out, db, id, true, keep);
+		error = odb_read_1(out, db, id, true, keep, check);
 
 	if (error == GIT_ENOTFOUND)
 		return git_odb__error_notfound("no match for id", id, git_oid_hexsize(git_oid_type(id)));
@@ -1360,13 +1361,19 @@ static int odb_read(git_odb_object **out, git_odb *db, const git_oid *id, bool k
 
 int git_odb_read(git_odb_object **out, git_odb *db, const git_oid *id)
 {
-	return odb_read(out, db, id, true);
+	return odb_read(out, db, id, true, true);
 }
 
 /* Simple Git Desktop: for whoever reads an object once and never again: it isn't put into the cache */
 int git_odb__read_once(git_odb_object **out, git_odb *db, const git_oid *id)
 {
-	return odb_read(out, db, id, false);
+	return odb_read(out, db, id, false, true);
+}
+
+/* Simple Git Desktop: README.md, patch 98. As above, and whether the content is that of the name is not looked at */
+int git_odb__read_unchecked(git_odb_object **out, git_odb *db, const git_oid *id)
+{
+	return odb_read(out, db, id, false, false);
 }
 
 static int odb_otype_fast(git_object_t *type_p, git_odb *db, const git_oid *id)
@@ -1387,7 +1394,7 @@ static int odb_otype_fast(git_object_t *type_p, git_odb *db, const git_oid *id)
 	error = odb_read_header_1(&_unused, type_p, db, id, false);
 
 	if (error == GIT_PASSTHROUGH) {
-		error = odb_read_1(&object, db, id, false, true);
+		error = odb_read_1(&object, db, id, false, true, true);
 		if (!error)
 			*type_p = object->cached.type;
 		git_odb_object_free(object);

@@ -127,7 +127,10 @@ impl Http for Server {
         self.most.fetch_max(now, SeqCst);
         let answer = match request.url.strip_prefix(HREF) {
             Some(oid) => self.object(oid, &request.headers),
-            None => self.batch(request.body),
+            None => match request.body {
+                Body::Text(text) => self.batch(text),
+                Body::Content(_) => panic!("a download sends nothing"),
+            },
         };
         self.now.fetch_sub(1, SeqCst);
         answer

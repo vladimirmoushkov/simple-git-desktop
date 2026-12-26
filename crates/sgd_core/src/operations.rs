@@ -8,6 +8,7 @@
 //! What a tracked run needs from here is `lock_residue`.
 
 use crate::model::RepositoryLocation;
+use crate::native_write::left_name;
 use crate::ref_store::files::{HEAD_LOCK, PACKED_LOCK, loose_locks};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -19,8 +20,12 @@ pub fn lock_residue(location: &RepositoryLocation, since: SystemTime) -> Vec<Pat
     let threshold = since.checked_sub(Duration::from_secs(1)).unwrap_or(since);
     let mut found = Vec::new();
     let mut check = |path: PathBuf| {
-        if let Ok(metadata) = std::fs::metadata(&path)
+        if path.as_os_str().as_encoded_bytes().ends_with(left_name::SPARE.as_bytes()) {
+            // (it has the times of the file it was made for)
+            found.push(path);
+        } else if let Ok(metadata) = std::fs::metadata(&path)
             && metadata.is_file()
+            && left_name::is_held(&path)
             && metadata.created().or_else(|_| metadata.modified()).is_ok_and(|created| created >= threshold)
         {
             found.push(path);
@@ -61,6 +66,8 @@ mod tests {
         std::fs::write(git.join("index.lock"), "").unwrap();
         std::fs::write(git.join("refs").join("heads").join("main.lock"), "").unwrap();
         std::fs::write(git.join("refs").join("heads").join("main"), "").unwrap();
+        // the second name that a killed process left (it has the times of an old file)
+        std::fs::hard_link(&old, git.join("refs").join("heads").join("side.sgd-spare.lock")).unwrap();
         let location = RepositoryLocation {
             common_directory: git.clone(),
             git_directory: git.clone(),
@@ -69,7 +76,8 @@ mod tests {
         };
         let mut found = lock_residue(&location, since);
         found.sort();
-        assert_eq!(found, [git.join("index.lock"), git.join("refs").join("heads").join("main.lock")]);
+        let heads = git.join("refs").join("heads");
+        assert_eq!(found, [git.join("index.lock"), heads.join("main.lock"), heads.join("side.sgd-spare.lock")]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

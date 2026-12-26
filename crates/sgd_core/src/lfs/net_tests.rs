@@ -212,7 +212,8 @@ fn git(home: &Path) -> Git {
 
 fn get(net: &Net, url: &str, proxy: ProxyChoice) -> Result<(u16, String), Trouble> {
     let route = Route { origin: origin_of(url).unwrap(), proxy };
-    let mut response = net.send(&route, &Request { method: Method::Get, url, headers: vec![], body: &[] })?;
+    let mut response =
+        net.send(&route, &Request { method: Method::Get, url, headers: vec![], body: Body::Text(&[]) })?;
     let mut text = String::new();
     response.body.read_to_string(&mut text).unwrap();
     Ok((response.status, text))
@@ -442,7 +443,7 @@ enum Said {
 
 fn ask(net: &Net, url: &str, proxy: ProxyChoice) -> Result<Response, Trouble> {
     let route = Route { origin: origin_of(url).unwrap(), proxy };
-    net.send(&route, &Request { method: Method::Get, url, headers: vec![], body: &[] })
+    net.send(&route, &Request { method: Method::Get, url, headers: vec![], body: Body::Text(&[]) })
 }
 
 /// How long the person waited, after the Cancel, for the end of a request that is cancelled 400 ms after it came, with a server that says `said` and
@@ -667,6 +668,77 @@ fn a_body_arrives_whole_and_its_connection_serves_the_next_request() {
         assert!(body == content[..if is_long { content.len() } else { 1_000 }]);
     }
     assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// What the connection gets of a content is what the reader gives. One that ends in an error ends the request: the server was
+/// told a length that never comes, and nothing else is sent in its place.
+#[test]
+fn a_content_goes_out_whole_or_its_request_never_ends() {
+    let folder = Folder::new("sends");
+    let content: Arc<Vec<u8>> = Arc::new((0..3_000_017u32).map(|at| (at % 251) as u8).collect());
+    let (tell, came) = std::sync::mpsc::channel();
+    let tell = Mutex::new(tell);
+    // (`head_of` reads the body as well; here it is looked at)
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let mut all = Vec::new();
+            let mut piece = vec![0; 65_536];
+            let end = loop {
+                if let Some(at) = all.windows(4).position(|end| end == b"\r\n\r\n") {
+                    break at + 4;
+                }
+                let read = socket.read(&mut piece).unwrap();
+                all.extend_from_slice(&piece[..read]);
+            };
+            let head = String::from_utf8(all[..end].to_vec()).unwrap().to_ascii_lowercase();
+            let length: usize = head.split("content-length: ").nth(1).unwrap().lines().next().unwrap().parse().unwrap();
+            let mut body = all.split_off(end);
+            while body.len() < length {
+                match socket.read(&mut piece) {
+                    Ok(read) if read > 0 => body.extend_from_slice(&piece[..read]),
+                    _ => break,
+                }
+            }
+            let _ = socket.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            tell.lock().unwrap().send((head, body)).unwrap();
+        }
+    });
+    struct Breaks(std::io::Cursor<Vec<u8>>);
+    impl Read for Breaks {
+        fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.read(to)? {
+                0 => Err(std::io::ErrorKind::InvalidData.into()),
+                some => Ok(some),
+            }
+        }
+    }
+    let url = format!("http://127.0.0.1:{port}/up");
+    let route = Route { origin: origin_of(&url).unwrap(), proxy: ProxyChoice::Direct };
+    for length in [content.len(), 0] {
+        for is_whole in [true, false] {
+            if length == 0 && !is_whole {
+                continue;
+            }
+            let net = Net::new(&git(&folder.0), &Cancel::new());
+            let given = content[..length].to_vec();
+            let open = || -> std::io::Result<Box<dyn Read + Send>> {
+                Ok(match is_whole {
+                    true => Box::new(std::io::Cursor::new(given.clone())),
+                    false => Box::new(Breaks(std::io::Cursor::new(given[..length - 1].to_vec()))),
+                })
+            };
+            let headers = vec![("Content-Length".to_string(), length.to_string())];
+            let body = Body::Content(&open);
+            let answer = net.send(&route, &Request { method: Method::Put, url: &url, headers, body });
+            net.stop();
+            let (head, body) = came.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert!(head.starts_with("put /up ") && !head.contains("transfer-encoding"), "{head}");
+            assert_eq!(answer.is_ok_and(|answer| answer.status == 201), is_whole);
+            assert!(if is_whole { body == given } else { body.len() < length }, "{} of {length}", body.len());
+        }
+    }
 }
 
 /// A listener whose queue is full does not take our connection. The person cancels, and only then there is room: the thread

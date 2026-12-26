@@ -26,6 +26,7 @@ mod connectivity;
 mod credentials;
 mod errors;
 mod file_mode;
+mod held_file;
 mod history;
 mod history_search;
 mod hunk_name;
@@ -57,6 +58,7 @@ mod native_stale;
 mod native_stash_apply;
 mod native_stash_push;
 mod native_worktree_remove;
+mod native_worktree_setup;
 mod native_worktrees;
 pub mod native_write;
 mod network;
@@ -106,6 +108,7 @@ mod repository;
 mod revisions;
 mod same_names;
 mod scan_gate;
+mod set_aside;
 mod settings;
 mod source_text;
 mod speed_up;
@@ -177,6 +180,7 @@ pub fn pack_commits_read_for_tests() -> usize {
 pub use native_ignore::IgnoreAnswer;
 pub use native_incremental::WatchJournal;
 pub use native_write::abort::MergeToAbort;
+pub use native_write::half_made::{HalfMadeRefusal, HalfMadeWorktree, half_made_refusal};
 pub use native_write::interrupted_merge::{
     InterruptedMerge, InterruptedMergeChanged, InterruptedMergeState, interrupted_merge_changed,
 };

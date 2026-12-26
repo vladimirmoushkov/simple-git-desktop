@@ -169,6 +169,14 @@ pub(crate) fn instead_of(config: &Config, url: &str) -> Read<String> {
     Ok(replace_prefix(config, url.as_bytes(), url, "insteadof")?.unwrap_or_else(|| url.to_string()))
 }
 
+/// The same for an address that something is sent to: `pushInsteadOf` counts before `insteadOf`.
+pub(crate) fn push_instead_of(config: &Config, url: &str) -> Read<String> {
+    match replace_prefix(config, url.as_bytes(), url, "pushinsteadof")? {
+        Some(address) => Ok(address),
+        None => instead_of(config, url),
+    }
+}
+
 /// `remote.<name>.url` or `.pushurl` as Git lists them: an empty value empties the list before it.
 fn address_list(config: &Config, key: &str) -> Read<Vec<Setting>> {
     let mut values = config_value::all(config, key)?;
@@ -307,6 +315,20 @@ pub(crate) fn remote_for_large_files(
         Some(name) if is_one(&name)? => Some(name),
         _ => None,
     })
+}
+
+/// Without a remote that has an address: the names under which the configuration can still say where the large files are
+/// (`remote.<name>.lfsurl`), in the order of [`remote_for_large_files`].
+pub(crate) fn names_for_large_files(repo: &Repository, config: &Config, wanted: Option<&str>) -> Result<Vec<String>> {
+    let mut names: Vec<String> = wanted.map(String::from).into_iter().collect();
+    if let Some(branch) = current_branch(repo)
+        && let Some(remote) = remote_of(config, &branch).refused()?
+    {
+        names.push(remote.text().refused()?.to_string());
+    }
+    names.extend(config_value::text(config, "remote.lfsdefault").refused()?);
+    names.push("origin".to_string());
+    Ok(names)
 }
 
 /// `branch.<name>.remote` of a branch here, as text.
@@ -468,8 +490,7 @@ impl<'a> Engine<'a> {
                 {
                     return Err(git_error(
                         format!(
-                            "The branch that this one follows, '{merge}', was not fetched: the remote is a shallow repository, \
-and its history begins after what is here. Your branch was left as it is. Pull from a repository with the whole history."
+                            "'{merge}' was not fetched: the remote has only recent history. Your branch was left as it is. Pull from a repository with the whole history."
                         ),
                         1,
                     ));
@@ -663,7 +684,7 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             specs.push(Spec::parse("HEAD").expect("HEAD is a refspec"));
         }
         // (Git finds it after the download, and has emptied FETCH_HEAD by then)
-        if let Some(name) = crate::network_current::broken(&self.repo) {
+        if let Some(name) = crate::network_current::broken(&self.repo)? {
             return Err(git_error(
                 format!(
                     "fatal: bad object {name}\nIts file in the repository's folder is damaged, or names an object that is not \
@@ -820,13 +841,8 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             .collect();
         wanted.sort_unstable();
         if !wanted.is_empty() {
-            let count = if wanted.len() == 1 {
-                "1 reference was".to_string()
-            } else {
-                format!("{} references were", wanted.len())
-            };
             let text = format!(
-                "{count} not fetched, because the remote is a shallow repository and its history begins after what is here: {}.",
+                "Not fetched: {}. The remote has only recent history; fetch from a repository with the whole history.",
                 wanted.join(", ")
             );
             self.report(Progress { detail: Some(format!("warning: {text}")), ..Progress::phase("Fetching", true) });
@@ -947,6 +963,9 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             (None, Some(Lost::Damaged(id, why))) => {
                 Some((format!("fatal: the object {id} is here, but damaged ({why}). No reference was changed."), 128))
             }
+            (None, Some(Lost::TooDeep(id, why))) => {
+                Some((format!("fatal: the folder {id} cannot be read: {why}. No reference was changed."), 128))
+            }
         };
         if let Some((said, code)) = failed {
             // Git's fetch changes no reference then and leaves the FETCH_HEAD it emptied; the objects stay
@@ -1058,7 +1077,7 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         };
         if !applied.unkept.is_empty() {
             let text = format!(
-                "{} not kept, because a reference whose name differs only in {} already has the file: {}.",
+                "{} not kept, because another one whose name differs only in {} already has the file: {}.",
                 if applied.unkept.len() == 1 {
                     "1 reference was".to_string()
                 } else {
@@ -1383,6 +1402,9 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         Ok(None)
     }
 
+    /// `uploads`: what earlier runs of this push know of its large files; the error is for [`crate::lfs::upload::rounds`] when
+    /// some have to be uploaded first.
+    ///
     /// Pushes `refspec` (`[+]src:dst`, one branch) to `remote_name`. `lease` is the value the remote's reference must
     /// still have. Returns when the remote has answered; the error in `Ok` is that of a `reference-transaction` hook which
     /// refused the remote-tracking branch after the remote had taken the push.
@@ -1393,6 +1415,7 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         lease: Option<(&str, Oid)>,
         expected_new: Option<Oid>,
         profile: Option<&GitAuthentication>,
+        uploads: &crate::lfs::upload::Uploads,
     ) -> Result<Option<anyhow::Error>> {
         let remote = self.repo.find_remote(remote_name).map_err(|_| is_missing_remote(remote_name))?;
         // Git pushes to every address of a remote; the engine pushes to one, so several are refused.
@@ -1591,6 +1614,8 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                 if let Some(why) = crate::lfs::hook::missing(self.git, &self.repo, &hooks.borrow()) {
                     let values: Vec<(Oid, Oid)> = updates.iter().map(|update| (update.src(), update.dst())).collect();
                     let error = match crate::lfs::outgoing::pointers(&self.repo, remote_name, &values, self.cancel) {
+                        // (nothing but the pointers of the new commits was read so far, and mostly there are none)
+                        Ok(found) if found.is_empty() => None,
                         Ok(found) => {
                             let branch = updates
                                 .iter()
@@ -1600,7 +1625,22 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                                 config_value::shown_address(remote_name),
                                 branch.unwrap_or("<branch>")
                             );
-                            crate::lfs::outgoing::refusal(&found, why, &target)
+                            let moved = || updates.iter().filter(|update| !update.dst().is_zero());
+                            let reference = moved().find_map(|update| update.dst_refname().ok());
+                            let tip = moved().map(|update| self.commit_of(update.dst())).next();
+                            let pushes = crate::lfs::upload::Pushes {
+                                remote: remote_name,
+                                address: &url,
+                                tip: tip.unwrap_or_else(|| updates[0].dst()),
+                                reference,
+                            };
+                            let (repo, config) = (&self.repo, &self.config);
+                            match uploads.look(self.git, repo, config, found.clone(), &pushes, self.cancel) {
+                                Ok(true) => None,
+                                // (a folder: git-lfs copies them there, which is not done here yet)
+                                Ok(false) => crate::lfs::outgoing::refusal(&found, why, &target),
+                                Err(error) => Some(error),
+                            }
                         }
                         Err(error) => Some(error),
                     };
@@ -2173,6 +2213,7 @@ impl Git {
 
     /// Native push of `branch`: to its upstream, or, for a branch that has none, to `first_remote` with the upstream
     /// set afterwards.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn native_push(
         &self,
         location: &RepositoryLocation,
@@ -2181,6 +2222,7 @@ impl Git {
         cancel: &Cancel,
         progress: Option<&dyn Fn(Progress)>,
         profiles: Option<&AuthenticationProfiles>,
+        uploads: &crate::lfs::upload::Uploads,
     ) -> Result<()> {
         require_worktree(location)?;
         cancel.check()?;
@@ -2194,14 +2236,14 @@ impl Git {
         }
         if let Some((remote, merge)) = upstream_of(&engine.config, branch).refused()? {
             let profile = authentication_for(profiles, Some(&remote));
-            let refused = engine.push(&remote, &format!("{reference}:{merge}"), None, None, profile)?;
+            let refused = engine.push(&remote, &format!("{reference}:{merge}"), None, None, profile, uploads)?;
             return refused.map_or(Ok(()), Err);
         }
         let Some(remote) = first_remote.map(str::trim).filter(|name| !name.is_empty()) else {
             return Err(git_error("Choose a remote to publish this branch.", -1));
         };
         let profile = authentication_for(profiles, Some(remote));
-        let refused = engine.push(remote, &format!("{reference}:{reference}"), None, None, profile)?;
+        let refused = engine.push(remote, &format!("{reference}:{reference}"), None, None, profile, uploads)?;
         // --set-upstream (also when a hook refused the remote-tracking branch, as Git): both settings or none, and the file
         // keeps its mode, as Git's does
         let settings = [
@@ -2232,6 +2274,7 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
         profile: Option<&GitAuthentication>,
+        uploads: &crate::lfs::upload::Uploads,
     ) -> Result<()> {
         cancel.check()?;
         ensure_object_id(&rewrite.expected_remote_commit)?;
@@ -2280,6 +2323,7 @@ impl Git {
             Some((rewrite.remote_ref.as_str(), expected)),
             Some(local),
             profile,
+            uploads,
         )?;
         refused.map_or(Ok(()), Err)
     }

@@ -18,12 +18,27 @@ enum buferr_t {
 	BUFERR_MEM
 };
 
-#define ENSURE_BUF_OK(buf) if ((buf)->last_error != BUFERR_OK) { return -1; }
+#define ENSURE_BUF_OK(buf) if ((buf)->last_error != BUFERR_OK) { return verify_last_error(buf); }
+
+/* Simple Git Desktop: README.md, patch 100. To be called at once, while the system still has its reason. */
+static void write_failed(git_filebuf *file)
+{
+	file->last_error = BUFERR_WRITE;
+	file->write_errno = errno;
+#ifdef GIT_WIN32
+	file->write_os_error = GetLastError();
+#endif
+}
 
 static int verify_last_error(git_filebuf *file)
 {
 	switch (file->last_error) {
 	case BUFERR_WRITE:
+		/* (whoever sets an error takes the system's reason away, and this can be asked again) */
+		errno = file->write_errno;
+#ifdef GIT_WIN32
+		SetLastError((DWORD)file->write_os_error);
+#endif
 		git_error_set(GIT_ERROR_OS, "failed to write out file");
 		return -1;
 
@@ -43,7 +58,9 @@ static int verify_last_error(git_filebuf *file)
 
 static int lock_file(git_filebuf *file, int flags, mode_t mode)
 {
-	if (git_fs_path_exists(file->path_lock) == true) {
+	/* Simple Git Desktop: README.md, patch 101 */
+	if (git_fs_path_exists(file->path_lock) == true &&
+	    !p_lock_refused(file->path_lock)) {
 		git_error_clear(); /* actual OS error code just confuses */
 		git_error_set(GIT_ERROR_OS,
 			"failed to lock file '%s' for writing", file->path_lock);
@@ -133,7 +150,9 @@ GIT_INLINE(int) flush_buffer(git_filebuf *file)
 {
 	int result = file->write(file, file->buffer, file->buf_pos);
 	file->buf_pos = 0;
-	return result;
+
+	/* Simple Git Desktop: README.md, patch 100. Said here, as a caller may stop at once */
+	return result < 0 ? verify_last_error(file) : 0;
 }
 
 int git_filebuf_flush(git_filebuf *file)
@@ -145,7 +164,7 @@ static int write_normal(git_filebuf *file, void *source, size_t len)
 {
 	if (len > 0) {
 		if (p_write(file->fd, (void *)source, len) < 0) {
-			file->last_error = BUFERR_WRITE;
+			write_failed(file);
 			return -1;
 		}
 
@@ -178,7 +197,7 @@ static int write_deflate(git_filebuf *file, void *source, size_t len)
 			have = file->buf_size - (size_t)zs->avail_out;
 
 			if (p_write(file->fd, file->z_buf, have) < 0) {
-				file->last_error = BUFERR_WRITE;
+				write_failed(file);
 				return -1;
 			}
 
@@ -485,7 +504,7 @@ int git_filebuf_write(git_filebuf *file, const void *buff, size_t len)
 	ENSURE_BUF_OK(file);
 
 	if (file->do_not_buffer)
-		return file->write(file, (void *)buff, len);
+		return file->write(file, (void *)buff, len) < 0 ? verify_last_error(file) : 0;
 
 	for (;;) {
 		size_t space_left = file->buf_size - file->buf_pos;
@@ -505,18 +524,48 @@ int git_filebuf_write(git_filebuf *file, const void *buff, size_t len)
 	}
 }
 
+/* Simple Git Desktop: README.md, patch 100. Room for `len` bytes in an empty buffer. */
+static int grow_buffer(git_filebuf *file, size_t len)
+{
+	unsigned char *buffer, *z_buf;
+
+	if (flush_buffer(file) < 0)
+		return -1;
+
+	len = max(len, file->buf_size * 2);
+
+	/* (the two buffers have one size) */
+	if (file->z_buf) {
+		if ((z_buf = git__realloc(file->z_buf, len)) == NULL)
+			goto on_error;
+		file->z_buf = z_buf;
+	}
+
+	if ((buffer = git__realloc(file->buffer, len)) == NULL)
+		goto on_error;
+
+	file->buffer = buffer;
+	file->buf_size = len;
+	return 0;
+
+on_error:
+	file->last_error = BUFERR_MEM;
+	return verify_last_error(file);
+}
+
 int git_filebuf_reserve(git_filebuf *file, void **buffer, size_t len)
 {
-	size_t space_left = file->buf_size - file->buf_pos;
+	size_t space_left;
 
 	*buffer = NULL;
 
 	ENSURE_BUF_OK(file);
 
-	if (len > file->buf_size) {
-		file->last_error = BUFERR_MEM;
+	/* (an entry of an index is as long as its path) */
+	if (len > file->buf_size && grow_buffer(file, len) < 0)
 		return -1;
-	}
+
+	space_left = file->buf_size - file->buf_pos;
 
 	if (space_left <= len) {
 		if (flush_buffer(file) < 0)
@@ -547,7 +596,7 @@ int git_filebuf_printf(git_filebuf *file, const char *format, ...)
 
 		if (written < 0) {
 			file->last_error = BUFERR_MEM;
-			return -1;
+			return verify_last_error(file);
 		}
 
 		len = written;
@@ -566,7 +615,7 @@ int git_filebuf_printf(git_filebuf *file, const char *format, ...)
 	if (GIT_ADD_SIZET_OVERFLOW(&alloclen, len, 1) ||
 		!(tmp_buffer = git__malloc(alloclen))) {
 		file->last_error = BUFERR_MEM;
-		return -1;
+		return verify_last_error(file);
 	}
 
 	va_start(arglist, format);
@@ -576,7 +625,7 @@ int git_filebuf_printf(git_filebuf *file, const char *format, ...)
 	if (written < 0) {
 		git__free(tmp_buffer);
 		file->last_error = BUFERR_MEM;
-		return -1;
+		return verify_last_error(file);
 	}
 
 	res = git_filebuf_write(file, tmp_buffer, len);

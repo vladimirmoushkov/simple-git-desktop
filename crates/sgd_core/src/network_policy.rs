@@ -46,6 +46,11 @@ fn http_settings(config: &Config, url: &str, key: &str) -> Result<Vec<Setting>> 
     Ok(url_settings::fitting(config_value::settings(config, "http", key).refused()?, url))
 }
 
+/// The same for `lfs.<key>` and `lfs.<url>.<key>`.
+pub(crate) fn lfs_settings(config: &Config, url: &str, key: &str) -> Result<Vec<Setting>> {
+    Ok(url_settings::fitting(config_value::settings(config, "lfs", key).refused()?, url))
+}
+
 /// The settings of `http.extraHeader` that count for `url`: an empty one empties the list before it.
 fn extra_header_settings(config: &Config, url: &str) -> Result<Vec<Setting>> {
     let mut headers: Vec<Setting> = Vec::new();

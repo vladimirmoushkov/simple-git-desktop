@@ -7,6 +7,7 @@
 //! ([`leaving`]). A changed file goes into a stash ([`entering`]). A switch also gets what is missing from the server first ([`bring`]).
 
 pub(crate) mod ahead;
+pub(crate) mod asking;
 pub(crate) mod batch;
 pub(crate) mod bring;
 pub(crate) mod digest;
@@ -17,16 +18,19 @@ pub(crate) mod hook;
 pub(crate) mod http;
 pub(crate) mod leaving;
 pub(crate) mod net;
+pub(crate) mod not_had;
 pub(crate) mod only_here;
 pub(crate) mod outgoing;
 mod owner;
 pub(crate) mod part;
 pub(crate) mod pointer;
 pub(crate) mod rules_ahead;
+pub(crate) mod send;
 pub(crate) mod settings;
 pub(crate) mod smudge;
 pub(crate) mod space;
 pub(crate) mod store;
+pub(crate) mod upload;
 pub(crate) mod waiting;
 
 #[cfg(test)]
@@ -35,3 +39,5 @@ mod fetch_tests;
 mod net_tests;
 #[cfg(test)]
 mod secrets_tests;
+#[cfg(test)]
+mod send_tests;

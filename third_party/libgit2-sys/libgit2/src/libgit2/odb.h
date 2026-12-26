@@ -132,6 +132,7 @@ bool git_odb_backend_loose__is(const git_odb_backend *backend);
 
 /* Simple Git Desktop: as git_odb_read, but the object isn't put into the cache */
 int git_odb__read_once(git_odb_object **out, git_odb *db, const git_oid *id);
+int git_odb__read_unchecked(git_odb_object **out, git_odb *db, const git_oid *id);
 
 /*
  * Simple Git Desktop: reads an object of which one copy is damaged: each copy

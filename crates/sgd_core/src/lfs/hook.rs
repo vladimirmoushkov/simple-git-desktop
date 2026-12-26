@@ -1,9 +1,8 @@
 //! Whether the `pre-push` hook uploads the content of the Git LFS pointers a push sends.
 //!
 //! A push that works with Git has to work here, so a hook that calls git-lfs runs as Git runs it and its exit code
-//! decides. Only where nobody would upload the content does the push refuse: there is no hook, Git ignores it (it is not
-//! executable), or neither it nor what it starts names git-lfs. This is a guess from the text of the hook. It goes when
-//! the engine uploads the content itself and asks the server.
+//! decides. Where nobody would upload the content, the engine does ([`super::upload`]): there is no hook, Git ignores it (it
+//! is not executable), or neither it nor what it starts names git-lfs. This is a guess from the text of the hook.
 
 use crate::Git;
 use crate::native_write::hooks::{HookSet, configured_folder};

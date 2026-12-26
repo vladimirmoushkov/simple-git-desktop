@@ -395,13 +395,13 @@ pub fn used_branches(repo: &Repository, include_own: bool, asked: UsesOf) -> Res
             Ok(head) => Some(head),
             // (Git makes the folder of a new worktree before the file)
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(unknown_branch_of(&place, path.as_deref(), &error.to_string())),
+            Err(error) => return Err(unknown_branch_of(&place, &admin, path.as_deref(), &error.to_string())),
         };
         let content = head.as_deref().unwrap_or_default().trim_ascii();
         let is_id = std::str::from_utf8(content).is_ok_and(crate::parse::is_object_id);
         // (a file of 0 bytes, as a power cut leaves it, is damaged, not missing)
         if head.is_some() && !is_id && !content.starts_with(b"ref: ") {
-            return Err(unknown_branch_of(&place, path.as_deref(), "it holds neither a name nor an id"));
+            return Err(unknown_branch_of(&place, &admin, path.as_deref(), "it holds neither a name nor an id"));
         }
         let symbolic = content.strip_prefix(b"ref: ");
         if let Some(branch) = symbolic.and_then(|name| name.strip_prefix(b"refs/heads/")) {
@@ -433,9 +433,15 @@ pub fn used_branches(repo: &Repository, include_own: bool, asked: UsesOf) -> Res
 
 /// The refusal while the branch of a worktree is not known, with the way out. (`git worktree remove --force` is none: it
 /// takes a folder whose HEAD file is damaged for no worktree. The app lists such a worktree as locked.)
-fn unknown_branch_of(place: &str, folder: Option<&Path>, why: &str) -> anyhow::Error {
+fn unknown_branch_of(place: &str, admin: &Path, folder: Option<&Path>, why: &str) -> anyhow::Error {
     let (name, way_out) = match folder {
         _ if place == MAIN_PLACE => (place.to_string(), "Repair its HEAD first.".to_string()),
+        // (`git worktree prune` does not take it: it is locked)
+        _ if super::half_made::is_found(admin) => {
+            let name = folder.map_or(place.to_string(), |folder| folder.display().to_string().replace('\\', "/"));
+            let way_out = "Creating it was interrupted. Remove what is left of it in this app first.".to_string();
+            (format!("worktree '{name}'"), way_out)
+        }
         Some(folder) => {
             let folder = folder.display().to_string().replace('\\', "/");
             let way_out = format!(

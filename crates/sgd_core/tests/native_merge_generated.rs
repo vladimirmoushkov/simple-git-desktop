@@ -1262,6 +1262,16 @@ fn end_to_end(
         }
         out.join("\n")
     };
+    // (a merge of a tree with modes of an early Git keeps them, and Git makes another tree of such an index)
+    let is_old = description.iter().any(|line| line.starts_with("early modes"));
+    let has_landed =
+        native_result.as_ref().map_or_else(|e| e.to_string().contains("Automatic merge failed"), |()| true);
+    if has_landed && !is_old {
+        common::cache_tree::assert_next_commit(&native_copy, |d| {
+            let done = native_dated(time + 100).commit(&location(d), "next", None, None, &cancel);
+            done.map_err(|error| format!("{}: {error:#}", say(kind.clone())))
+        });
+    }
     if masked(state_text(&git_copy)) != masked(state_text(&native_copy)) {
         failures.push("the state files");
         violations.push(say(format!(

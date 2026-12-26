@@ -51,6 +51,9 @@ struct git_filebuf {
 	bool created_lock;
 	bool did_rename;
 	bool do_not_buffer;
+	/* Simple Git Desktop: the system's reason for a write that failed (README.md, patch 100) */
+	int write_errno;
+	unsigned long write_os_error;
 	/* Simple Git Desktop: P_FSYNC_HOW bits (README.md, patch 34) */
 	int fsync_how;
 	/*

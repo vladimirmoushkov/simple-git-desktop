@@ -664,6 +664,10 @@ GIT_INLINE(int) tree_iterator_frame_push(
 	git_tree *tree = NULL;
 	int error;
 
+	/* Simple Git Desktop: README.md, patch 99 (the frame of the root is there) */
+	if ((error = git_tree__check_depth(iter->frames.size)) < 0)
+		return error;
+
 	if ((error = git_tree_lookup(&tree,
 			iter->base.repo, &entry->tree_entry->oid)) < 0 ||
 		(error = tree_iterator_frame_init(iter, tree, entry)) < 0)

@@ -37,7 +37,7 @@ use crate::commands::{self, CommandFailed, CommandHandler, CommandRegistry, work
 use crate::comparison::ComparisonService;
 use crate::dialogs::DialogService;
 use crate::header::{HeaderActions, HeaderHooks};
-use crate::operations::{OperationError, OperationTracker};
+use crate::operations::{Beside, OperationError, OperationTracker};
 use crate::platform::{
     FilePicker, FileWatcher, OsFamily, PlatformServices, ShellLaunchError, ShellLauncher, ToolDiscovery,
 };
@@ -462,7 +462,9 @@ impl ShellViewModel {
         self.activation_refresh = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(500)).await;
             this.update(cx, |this, cx| {
-                let writing = this.operations.read(cx).is_writing();
+                // (while large files only come from a server, the checkout is the person's)
+                let operations = this.operations.read(cx);
+                let writing = operations.is_writing() && !operations.is_downloading();
                 let workspace = this.workspace.read(cx);
                 if !writing && workspace.has_session() && !workspace.is_opening() {
                     this.workspace.update(cx, |workspace, cx| workspace.refresh_if_changed(cx));
@@ -550,15 +552,22 @@ impl ShellViewModel {
             let workspace = workspace.clone();
             move |cx: &gpui::App| workspace.upgrade().is_some_and(|workspace| workspace.read(cx).has_session())
         };
-        let is_writing = {
+        let writing = {
             let operations = operations.clone();
-            move |cx: &gpui::App| operations.upgrade().is_some_and(|tracker| tracker.read(cx).is_writing())
+            move |what: Option<Beside>, cx: &gpui::App| {
+                let tracker = operations.upgrade()?;
+                let tracker = tracker.read(cx);
+                match what {
+                    Some(what) => tracker.holds_off(what),
+                    None => tracker.writing_reason(),
+                }
+            }
         };
         self.commands.update(cx, |commands, cx| {
             for (id, handler) in handlers {
                 commands.set_handler(id, handler, cx);
             }
-            commands.set_context(has_workspace, is_writing, cx);
+            commands.set_context(has_workspace, writing, cx);
         });
     }
 

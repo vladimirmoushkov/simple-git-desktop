@@ -644,22 +644,27 @@ fn uncovered_below(
     unreadable: &mut Vec<String>,
     (stale, composes): (&HashSet<String>, bool),
 ) {
-    let entries = match std::fs::read_dir(folder) {
-        Ok(entries) => entries,
-        Err(error) if crate::not_there::is_absent(&error) => {
-            return;
+    // the folders from the top down, each with the entries that are left in it (a list and no function that calls itself)
+    let mut open = Vec::new();
+    let mut next = Some((folder.to_path_buf(), relative.to_string()));
+    loop {
+        if let Some((folder, relative)) = next.take() {
+            match std::fs::read_dir(&folder) {
+                Ok(entries) => open.push((folder, relative, entries)),
+                Err(error) if crate::not_there::is_absent(&error) => {}
+                Err(_) => unreadable.push(relative),
+            }
         }
-        Err(_) => {
-            unreadable.push(relative.to_string());
-            return;
-        }
-    };
-    for entry in entries {
+        let Some((folder, relative, entries)) = open.last_mut() else { return };
+        let Some(entry) = entries.next() else {
+            open.pop();
+            continue;
+        };
         if out.len() >= 50 {
             return;
         }
         let Ok(entry) = entry else {
-            unreadable.push(relative.to_string());
+            unreadable.push(relative.clone());
             continue;
         };
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -681,7 +686,7 @@ fn uncovered_below(
             if std::fs::symlink_metadata(entry.path().join(".git")).is_ok() {
                 out.push((path, true));
             } else {
-                uncovered_below(&entry.path(), &path, covered, out, unreadable, (stale, composes));
+                next = Some((entry.path(), path));
             }
         } else if !covered.contains(path.as_str()) {
             out.push((path, false));
@@ -2159,11 +2164,13 @@ impl IndexBlobs for TreeRules<'_> {
 /// name, before the first file is written, and every object. What Git converts and this engine does not is no reason to
 /// refuse a clone: the file is written as stored, and the answer names it (a caller that refuses it asks before). With `lfs`
 /// a Git LFS file gets its content, and one whose content is not here refuses; without, it is one of those as well.
+/// `left_out`: files of the tree that a sparse checkout does not write. Their names are checked too, since the index gets
+/// them, and an attribute file among them has its say about the others, as with Git.
 pub(crate) fn prove_first_checkout(
     git: &Git,
     repo: &Repository,
     index: &Index,
-    changes: &[Change],
+    (changes, left_out): (&[Change], &[Change]),
     operation: &str,
     during: &'static str,
     lfs: Option<&Reading>,
@@ -2172,7 +2179,8 @@ pub(crate) fn prove_first_checkout(
     let workdir = repo
         .workdir()
         .ok_or_else(|| git_error(format!("fatal: the repository has no working folder; {NOTHING}"), 128))?;
-    let named = forbidden_names(repo, changes);
+    let mut named = forbidden_names(repo, changes);
+    named.extend(forbidden_names(repo, left_out));
     if !named.is_empty() {
         let mut text = String::new();
         for (path, problem) in named.iter().take(5) {
@@ -2236,6 +2244,7 @@ pub(crate) fn prove_first_checkout(
         FilterCheck::new(git, repo, operation, ReadOrder::IndexThenFile).map_err(|error| error.to_string());
     let files: HashMap<&str, (Oid, u32)> = changes
         .iter()
+        .chain(left_out)
         .filter(|change| change.path == ".gitattributes" || change.path.ends_with("/.gitattributes"))
         .filter_map(|change| Some((change.path.as_str(), change.new?)))
         .collect();

@@ -18,8 +18,8 @@ use sgd_core::*;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use writes::{
-    Call, Row, Scene, absolute_remote, change, clean, dated, done, gits, merging, moved_submodule, recorded, request,
-    row, slashed, writes,
+    Call, Row, Scene, absolute_remote, change, clean, dated, done, gits, half_made, merging, moved_submodule, recorded,
+    request, row, slashed, writes,
 };
 
 /// Makes a new repository, which is always SHA-1; a clone of a SHA-256 one is refused (`native_other_formats`).
@@ -95,6 +95,7 @@ const PROVEN_WITH_SHA256: &[&str] = &[
     "pull_noticing",
     "push",
     "push_with_progress",
+    "push_noticing",
     "rewrite_remote",
     "squash_commits",
     "squash_commits_with",
@@ -173,6 +174,11 @@ fn reads() -> Vec<Row> {
             done(git.lost_with_pick(&on.stopped, &seen))
         }),
         row("read_cherry_pick_for_show", |git, on| done(git.read_cherry_pick_for_show(&on.stopped))),
+        row("half_made_worktrees", |git, on| {
+            anyhow::ensure!(git.half_made_worktrees(&on.repo)?.len() == 1, "not found");
+            Ok(())
+        }),
+        row("lost_with_half_made_worktree", |git, on| done(git.lost_with_half_made_worktree(&on.repo, "half"))),
         row("interrupted_merge", |git, on| done(git.interrupted_merge(&on.side))),
         row("large_files_not_here", |git, on| done(git.large_files_not_here(&on.repo, &Cancel::new()))),
         row("stopped_switch", |git, on| done(git.stopped_switch(&on.side, &Cancel::new()))),
@@ -526,6 +532,7 @@ fn no_read_changes_a_repository() {
             } else {
                 absolute_remote(&scene);
                 merging(&scene);
+                half_made(&scene);
             }
             let git = common::native([]);
             for Row { name, call, .. } in rows {
@@ -860,7 +867,7 @@ const PROVEN_WITH_REPLACED: &[&str] = &[
     "turn_off_git_speed_ups",
 ];
 
-/// The command route of the tests has no Abort for a merge, and makes no note of an interrupted one or of a
+/// The command route of the tests has no Abort for a merge and no removal of a half-made worktree, and makes no note of an interrupted one or of a
 /// switch that stopped.
 const NOT_BY_COMMANDS: &[&str] = &[
     "abort_merge",
@@ -869,6 +876,7 @@ const NOT_BY_COMMANDS: &[&str] = &[
     "finish_interrupted_merge",
     "forget_interrupted_merge",
     "leave_stopped_switch",
+    "remove_half_made_worktree",
 ];
 
 /// What differs between the write by the engine and by Git with `what` replaced. A refusal by name that changed nothing is

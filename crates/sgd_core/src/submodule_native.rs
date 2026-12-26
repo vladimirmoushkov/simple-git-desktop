@@ -209,15 +209,16 @@ impl Git {
         // what is done in it moves its files and HEAD by the commits it has
         crate::write_guard::refuse_replaced(repo.commondir(), "update submodules", &named(folder))?;
         if !Self::works_in(&repo, folder) {
-            let other = repo.workdir().map(|other| format!(", but '{}' (core.worktree)", other.display()));
-            return Err(git_error(
-                format!(
-                    "fatal: the repository of the submodule '{}' does not have that folder as its working folder{}",
+            let said = match repo.workdir() {
+                Some(other) => format!(
+                    "fatal: the submodule '{}' is set up for another folder, '{}'.\n\nThe setting core.worktree of its \
+                     repository names that folder.",
                     folder.display(),
-                    other.unwrap_or_default()
+                    other.display()
                 ),
-                128,
-            ));
+                None => format!("fatal: the repository of the submodule '{}' has no working folder", folder.display()),
+            };
+            return Err(git_error(said, 128));
         }
         let trim = |path: &Path| match full_path(path).to_str() {
             Some(text) => Ok(PathBuf::from(text.trim_end_matches(['\\', '/']))),
@@ -807,7 +808,8 @@ impl Git {
         }
         let (whole_folder, whole_gitdir) = (full_path(folder), full_path(&gitdir));
         let pointer = crate::submodule_clone::pointer_to(&whole_gitdir, &whole_folder);
-        if Self::is_populated(folder) {
+        let worktree = location.worktree_path.as_deref().unwrap_or(Path::new(""));
+        if Self::is_populated(folder) && !crate::submodule_clone::behind_a_link(worktree, &link.path) {
             unfinished::clear_pointer(&whole_folder, &pointer, true);
         }
         if !Self::is_populated(folder) {

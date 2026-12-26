@@ -246,7 +246,7 @@ impl SpeedUpFeature {
 
     /// A user-visible operation that is not exclusive: commands stay enabled; Core serializes the writes.
     fn tracked() -> OperationOptions {
-        OperationOptions { can_cancel: false, exclusive: false, background: false }
+        OperationOptions { can_cancel: false, beside: None, exclusive: false, background: false }
     }
 
     // ------------------------------------------------------------------ the repositories already in the list

@@ -21,6 +21,7 @@ use std::time::Instant;
 
 use gpui::{AppContext as _, Entity, Task, TestAppContext};
 use sgd_core::{Cancel, Git, Worktree};
+use sgd_workspace::commands::changes_commands;
 use sgd_workspace::commands::{CommandRegistry, repository_commands as ids};
 use sgd_workspace::dialogs::form::edit;
 use sgd_workspace::dialogs::{AnyDialog, ConfirmationDialog, DialogModel, DialogService, FieldId, FormModel};
@@ -29,7 +30,9 @@ use sgd_workspace::header::{
     NoHeaderHooks, PublishDialog, RepositoryRegistry, RewriteRemoteDialog, RowTarget, SwitchWithChangesDialog,
     SyncRules, SyncVerb,
 };
-use sgd_workspace::operations::{OperationHandle, OperationOptions, OperationTracker};
+use sgd_workspace::operations::{
+    Download, GitOperationProgress, OperationHandle, OperationOptions, OperationTracker, WAIT_FOR_WRITE,
+};
 use sgd_workspace::platform::{FileFilter, FilePicker, OsInfo};
 use sgd_workspace::selectors::{BranchItem, RepositoryItem, SelectorRow, SelectorViewModel, WorktreeItem};
 use sgd_workspace::settings::{
@@ -310,6 +313,10 @@ impl Header {
 
     fn operation_text(&self, cx: &mut TestAppContext) -> Option<String> {
         self.operations.read_with(cx, |o, _| o.current().map(|op| op.text().to_string()))
+    }
+
+    fn ended_downloads_for(&self, cx: &mut TestAppContext) -> Option<Download> {
+        self.operations.read_with(cx, |o, _| o.ended_downloads_for())
     }
 
     fn notice(&self, cx: &mut TestAppContext) -> Option<String> {
@@ -707,6 +714,74 @@ fn switch_new_merge_and_delete_branches_with_real_git(cx: &mut TestAppContext) {
     let branches = cli(&main, &["branch", "--format=%(refname:short)"]);
     assert!(branches.lines().any(|line| line == "ahead"), "{branches}");
     assert!(header.error_details(cx).contains("not fully merged"), "{}", header.error_details(cx));
+}
+
+/// `main` has `held/one.txt`; `side` is one commit ahead without it, and `held` of `main` lets nothing be removed:
+/// going to `side` leaves the file. None where a folder's rights stop nothing.
+#[cfg(unix)]
+fn a_file_that_stays(sandbox: &Sandbox, name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let main = init(sandbox, name);
+    std::fs::create_dir(main.join("held")).unwrap();
+    commit(sandbox, &main, "held/one.txt", "x", "A held file");
+    cli(&main, &["switch", "--quiet", "-c", "side"]);
+    std::fs::remove_file(main.join("held/one.txt")).unwrap();
+    cli(&main, &["commit", "--quiet", "-am", "Remove it"]);
+    cli(&main, &["switch", "--quiet", "main"]);
+    let held = main.join("held");
+    std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(held.join("probe"), "").is_ok() {
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return None;
+    }
+    Some(main)
+}
+
+/// The full notice and its short form for a row without room.
+#[cfg(unix)]
+fn said(header: &Header, cx: &mut TestAppContext) -> (String, String) {
+    header.operations.read_with(cx, |o, _| {
+        let text = |notice: Option<&gpui::SharedString>| notice.map(ToString::to_string).unwrap_or_default();
+        (text(o.notice()), text(o.notice_short()))
+    })
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_switch_and_a_merge_that_leave_a_file_say_so_in_a_row_without_room(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    for way in ["switch", "merge", "stash and switch", "bring changes"] {
+        let sandbox = Sandbox::new(&format!("stays{}", way.replace(' ', "")));
+        let Some(main) = a_file_that_stays(&sandbox, "stays") else {
+            eprintln!("not run: a folder's rights stop nothing here");
+            return;
+        };
+        if way != "switch" && way != "merge" {
+            std::fs::write(main.join("mine.txt"), "mine").unwrap();
+        }
+        let header = Header::opened(cx, &main);
+        if way == "merge" {
+            let row = header.branch_row(cx, "side");
+            assert!(header.row_action(cx, ids::MERGE_BRANCH, RowTarget::Branch(row)));
+            let merge = header.dialog::<ConfirmationDialog>(cx);
+            header.accept(cx, &merge);
+        } else {
+            switch_to(&header, cx, "side");
+            if way != "switch" {
+                let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
+                if way == "bring changes" {
+                    accept_secondary(&header, cx, &dialog);
+                } else {
+                    header.accept(cx, &dialog);
+                }
+            }
+        }
+        header.settle(cx);
+        let (notice, short) = said(&header, cx);
+        std::fs::set_permissions(main.join("held"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(notice.contains("held/one.txt could not be removed"), "{way}: {notice}");
+        assert_eq!(short, "1 file left as is", "{way}: {notice}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------- sync
@@ -1620,9 +1695,8 @@ fn a_worktree_that_cannot_be_created_is_summarised_by_gits_fatal_line() {
         .add_worktree(&location, &blocker.join("wt"), "qa-wt2", Some("HEAD"), None, &Cancel::new())
         .expect_err("the worktree cannot be created");
     let error = OperationError::from_error(&failure, None);
-    assert!(error.summary.starts_with("fatal:"), "{}", error.summary);
     let first_fatal =
-        format!("{failure:#}").lines().map(str::trim).find(|line| line.starts_with("fatal:")).map(String::from);
+        format!("{failure:#}").lines().map(str::trim).find_map(|line| line.strip_prefix("fatal: ")).map(String::from);
     assert_eq!(Some(error.summary.clone()), first_fatal);
     assert!(error.details.contains("Preparing worktree"), "{}", error.details);
 
@@ -1635,7 +1709,8 @@ fn a_worktree_that_cannot_be_created_is_summarised_by_gits_fatal_line() {
         .add_worktree(&location, &blocker.join("wt"), "qa-wt2", Some("HEAD"), None, &Cancel::new())
         .expect_err("the worktree cannot be created");
     let error = OperationError::from_error(&failure, None);
-    assert!(error.summary.starts_with("fatal:"), "{}", error.summary);
+    assert!(error.summary.starts_with("could not create"), "{}", error.summary);
+    assert!(error.details.contains("fatal: "), "{}", error.details);
     assert_eq!(run(&main, &["branch", "--list", "qa-wt2"]), "");
 }
 
@@ -1843,7 +1918,7 @@ fn a_failed_switch_after_stashing_brings_the_changes_back(cx: &mut TestAppContex
     header.accept(cx, &dialog);
     header.settle(cx);
     assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
-    assert_eq!(header.error_summary(cx), "fatal: invalid reference: target");
+    assert_eq!(header.error_summary(cx), "invalid reference: target");
     assert_eq!(std::fs::read_to_string(main.join("README.md")).unwrap(), "# local edit\n");
     assert_eq!(cli(&main, &["stash", "list"]), "");
 }
@@ -2405,6 +2480,8 @@ fn a_large_file_that_cannot_be_downloaded_leaves_the_changes_in_place(cx: &mut T
         let (header, _git) = Header::opened_on(cx, &main, true);
         switch_needing_large(&header, cx, changes, bring);
         header.settle(cx);
+        let kind = if changes && !bring { Download::Stashed } else { Download::Checkout };
+        assert_eq!(header.ended_downloads_for(cx), Some(kind), "{way}");
         assert!(header.has_error(cx), "{way}");
         let said = header.error_details(cx);
         assert!(said.contains("big.bin") && said.contains("Nothing was changed"), "{way}: {said}");
@@ -2550,6 +2627,7 @@ fn a_pull_downloads_large_files_and_leaves_everything_when_it_cannot(cx: &mut Te
             }
         }
         header.settle(cx);
+        assert_eq!(header.ended_downloads_for(cx), Some(Download::Pull), "{what}");
         match case {
             Case::SignInGiven => {
                 assert!(!header.has_error(cx), "{what}: {}", header.error_details(cx));
@@ -2686,6 +2764,7 @@ fn download_lfs_files_has_a_button_while_there_is_something_to_get(cx: &mut Test
             }
         }
         header.settle(cx);
+        assert_eq!(header.ended_downloads_for(cx), Some(Download::Checkout), "{what}");
         drain(cx, 20);
         let got = matches!(case, Case::Gives | Case::SignInGiven);
         assert_eq!(held(), if got { LARGE.to_string() } else { pointer.clone() }, "{what}");
@@ -2695,7 +2774,9 @@ fn download_lfs_files_has_a_button_while_there_is_something_to_get(cx: &mut Test
                 assert_eq!(header.notice(cx).as_deref(), Some("Downloaded 1 LFS file"), "{what}")
             }
             Case::Cancelled => {
-                assert_eq!(header.notice(cx).as_deref(), Some("Cancelled. The files that arrived stay."), "{what}")
+                assert_eq!(header.notice(cx).as_deref(), Some("Cancelled. The files that arrived stay."), "{what}");
+                let short = header.operations.read_with(cx, |o, _| o.notice_short().cloned());
+                assert_eq!(short.as_deref(), Some("Download cancelled"), "{what}")
             }
             _ => {}
         }
@@ -2840,4 +2921,116 @@ fn no_download_button_where_the_repository_is_only_read(cx: &mut TestAppContext)
         .commands
         .read_with(cx, |commands, _| commands.get(ids::DOWNLOAD_LFS).map(|command| command.tooltip().to_string()));
     assert_eq!(reason.as_deref(), git.write_blocked(&location, sgd_core::WriteKind::DownloadLargeFiles));
+}
+
+// ---- The app's controls while large files come for a running write. (The download itself runs on the test's thread, so
+// an operation stands in for it that says what the engine says.)
+
+#[gpui::test]
+fn while_large_files_come_the_controls_that_cannot_stop_the_operation_work(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("besidedownload");
+    let (_origin, main) = published(&sandbox, "besidedownload");
+    cli(&main, &["branch", "other"]);
+    let (header, _git) = Header::opened_on(cx, &main, true);
+    let composer = header.shell.read_with(cx, |shell, _| shell.composer().clone());
+    composer.update(cx, |composer, cx| composer.set_message("Meanwhile", cx));
+    let watched = [
+        changes_commands::STAGE_ALL,
+        changes_commands::COMMIT,
+        ids::NEW_BRANCH,
+        ids::FETCH,
+        ids::SWITCH_BRANCH,
+        ids::MERGE_BRANCH,
+        ids::PULL,
+        ids::PUSH,
+        ids::NEW_WORKTREE,
+        ids::DOWNLOAD_LFS,
+    ];
+    let tooltip = |cx: &mut TestAppContext, id: &str| {
+        header.commands.read_with(cx, |registry, _| registry.get(id).map(|c| c.tooltip().to_string()).unwrap())
+    };
+    let kinds = [
+        (Download::Checkout, &[changes_commands::STAGE_ALL, changes_commands::COMMIT, ids::NEW_BRANCH, ids::FETCH][..]),
+        (Download::Stash, &[ids::NEW_BRANCH, ids::FETCH][..]),
+        (Download::Merge, &[ids::FETCH][..]),
+        (Download::Pull, &[][..]),
+    ];
+    for (round, (kind, free)) in kinds.into_iter().enumerate() {
+        sandbox.write(&main, &format!("own{round}.txt"), "own\n");
+        header.controller.update(cx, |controller, cx| controller.refresh(true, cx));
+        header.settle(cx);
+        let download = header.operations.update(cx, |tracker, cx| {
+            tracker.start("Switching to other…", OperationOptions::UNCANCELLABLE_WRITE, cx).unwrap()
+        });
+        download.downloads_for(Some(kind));
+        let clock = sgd_workspace::threading::ManualClock::new();
+        let progress =
+            GitOperationProgress::new(clock.as_ref(), download.clone(), "Switching to other", false, false, None);
+        progress.report(sgd_core::Progress::phase(sgd_core::Progress::LARGE_FILES, true));
+        drain(cx, 30);
+        for id in watched {
+            // (something staged for Commit; the rest is as the repository is)
+            if id == changes_commands::COMMIT {
+                continue;
+            }
+            if free.contains(&id) {
+                assert!(header.can_execute(cx, id), "{kind:?}: {id}: {}", tooltip(cx, id));
+            } else {
+                assert!(!header.can_execute(cx, id), "{kind:?}: {id}");
+            }
+        }
+        for id in [ids::SWITCH_BRANCH, ids::PULL] {
+            assert!(
+                tooltip(cx, id).starts_with("Large files are still being downloaded."),
+                "{kind:?}: {}",
+                tooltip(cx, id)
+            );
+        }
+        assert_eq!(
+            header.title.read_with(cx, |title, cx| title.can_switch_branch(cx)),
+            free.contains(&ids::NEW_BRANCH)
+        );
+        assert!(!header.title.read_with(cx, |title, cx| title.can_switch(cx)), "{kind:?}");
+        if kind == Download::Checkout {
+            // stage and commit, as a person does
+            let commits = cli(&main, &["rev-list", "--count", "HEAD"]);
+            assert!(header.execute(cx, changes_commands::STAGE_ALL));
+            assert!(
+                pump(cx, |cx| header.can_execute(cx, changes_commands::COMMIT)),
+                "{}",
+                tooltip(cx, changes_commands::COMMIT)
+            );
+            assert!(header.execute(cx, changes_commands::COMMIT));
+            assert!(pump(cx, |_| cli(&main, &["rev-list", "--count", "HEAD"]) != commits), "no commit");
+            assert!(pump(cx, |cx| header.operations.read_with(cx, |o, _| o.running().len() == 1)));
+            // a new branch, and a fetch
+            assert!(header.execute(cx, ids::NEW_BRANCH));
+            let dialog = header.dialog::<NewBranchDialog>(cx);
+            let name = dialog.read_with(cx, |dialog, _| dialog.name);
+            header.set_text(cx, &dialog, name, "beside");
+            header.accept(cx, &dialog);
+            assert!(pump(cx, |_| cli(&main, &["branch", "--show-current"]) == "beside"));
+            assert!(pump(cx, |cx| header.operations.read_with(cx, |o, _| o.running().len() == 1)));
+            assert!(header.execute(cx, ids::FETCH));
+            assert!(pump(cx, |cx| header.operations.read_with(cx, |o, _| o.running().len() == 1)));
+            assert!(!header.has_error(cx), "{}", header.error_details(cx));
+            // an error beside the download is shown, not kept back
+            let status = header.shell.read_with(cx, |shell, _| shell.status().clone());
+            header.operations.update(cx, |tracker, cx| {
+                tracker.report_error(sgd_workspace::operations::OperationError::from_text("no", None), cx);
+            });
+            drain(cx, 30);
+            assert!(status.read_with(cx, |status, _| status.is_error()));
+            header.operations.update(cx, |tracker, cx| tracker.dismiss_error(cx));
+        }
+        // the writing begins: as with any write
+        progress.report(sgd_core::Progress::phase("Updating files", true));
+        drain(cx, 30);
+        for id in watched {
+            assert!(!header.can_execute(cx, id), "{kind:?} writing: {id}");
+        }
+        assert_eq!(tooltip(cx, ids::SWITCH_BRANCH), WAIT_FOR_WRITE, "{kind:?}");
+        header.operations.update(cx, |tracker, cx| tracker.complete(download.id(), None, Vec::new(), cx));
+        header.settle(cx);
+    }
 }

@@ -43,7 +43,7 @@ use super::{
 use crate::commands::{CommandHandler, CommandRegistry, changes_commands};
 use crate::dialogs::{Completion, DialogService};
 use crate::header::{CHECKOUT_CHANGED, noted};
-use crate::operations::{GitOperationProgress, OperationHandle, OperationOptions, OperationTracker};
+use crate::operations::{Beside, GitOperationProgress, OperationHandle, OperationOptions, OperationTracker};
 use crate::settings::PathKeys;
 use crate::shell::{ComposerEvent, ComposerViewModel};
 
@@ -71,6 +71,11 @@ pub struct ChangesActions {
     dialogs: Entity<DialogService>,
     lines: Entity<LineStaging>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// The options of a stage or a commit: it may start while large files come for another operation.
+fn writing(can_cancel: bool, what: Beside) -> OperationOptions {
+    if can_cancel { OperationOptions::WRITE.beside(what) } else { OperationOptions::UNCANCELLABLE_WRITE.beside(what) }
 }
 
 impl ChangesActions {
@@ -132,7 +137,7 @@ impl ChangesActions {
         let current = comparison.read(cx);
         let lines = self.lines.read(cx);
         let (Some(shown), Ok(action)) = (current.document(), lines.action()) else { return Task::ready(false) };
-        if self.operations.read(cx).is_writing()
+        if self.operations.read(cx).holds_off(Beside::Stage).is_some()
             || workspace.is_opening()
             || workspace.active_comparison(cx) != *comparison
             || !current.is_current()
@@ -164,6 +169,7 @@ impl ChangesActions {
         let write = self.write(
             &session,
             text,
+            Some(Beside::Stage),
             move |git, location| git.apply_lines(&location, &request, &selection.collect(&doc)),
             Some(select),
             cx,
@@ -304,7 +310,7 @@ impl ChangesActions {
     ) -> Task<bool> {
         let changes = Self::changes_for(from, items);
         let Some(session) = self.workspace.read(cx).session().cloned() else { return Task::ready(false) };
-        if changes.is_empty() || self.operations.read(cx).is_writing() {
+        if changes.is_empty() || self.operations.read(cx).holds_off(Beside::Stage).is_some() {
             return Task::ready(false);
         }
         let workflow = self.changes.read(cx);
@@ -336,7 +342,7 @@ impl ChangesActions {
         let write = self.write_with(
             &session,
             text,
-            cancellable,
+            writing(cancellable, Beside::Stage),
             move |git, location, handle| {
                 let cancel = handle.cancel();
                 if !staging {
@@ -379,12 +385,14 @@ impl ChangesActions {
         cx: &mut AsyncApp,
     ) -> bool {
         let message = said.split("\n\t").next().unwrap_or_default().to_string();
+        let title = match question.files.len() {
+            1 => "Record the missing file as deleted?",
+            _ => "Record missing files as deleted?",
+        };
         let files = SharedString::from(lost_files(&question.files));
         let shown = this.update(cx, |this, cx| {
-            this.dialogs.update(cx, |dialogs, cx| {
-                let title = "Mark as resolved and record as deleted?";
-                dialogs.confirm(title, message, Some(files), "Record as deleted", true, cx)
-            })
+            this.dialogs
+                .update(cx, |dialogs, cx| dialogs.confirm(title, message, Some(files), "Record as deleted", true, cx))
         });
         let Ok(shown) = shown else { return false };
         if !shown.await {
@@ -395,7 +403,7 @@ impl ChangesActions {
                 this.workspace.read(cx).session().is_some_and(|current| {
                     PathKeys::same(Some(&current.checkout_path()), Some(&session.checkout_path()))
                 });
-            if !same || this.operations.read(cx).is_writing() {
+            if !same || this.operations.read(cx).holds_off(Beside::Stage).is_some() {
                 this.show_notice(CHECKOUT_CHANGED.to_string(), cx);
                 return None;
             }
@@ -413,7 +421,7 @@ impl ChangesActions {
     /// edited while the commit ran; hook output of a failure is in the error's details.
     pub fn commit(&mut self, cx: &mut Context<Self>) -> Task<bool> {
         let Some(session) = self.workspace.read(cx).session().cloned() else { return Task::ready(false) };
-        if !self.composer.read(cx).can_commit(cx) || self.operations.read(cx).is_writing() {
+        if !self.composer.read(cx).can_commit(cx) || self.operations.read(cx).holds_off(Beside::Commit).is_some() {
             return Task::ready(false);
         }
         let key = session.location.git_directory.to_string_lossy().into_owned();
@@ -445,7 +453,7 @@ impl ChangesActions {
         let write = self.write_with(
             &session,
             "Committing…".to_string(),
-            cancellable,
+            writing(cancellable, Beside::Commit),
             move |git, location, handle| {
                 // Core's tracked commit: a stopped Git's lock files are reported.
                 let cancel = if cancellable { handle.cancel().clone() } else { Cancel::new() };
@@ -633,6 +641,7 @@ impl ChangesActions {
         let write = self.write(
             session,
             "Undoing the latest commit…".to_string(),
+            None,
             move |git, location| {
                 let undone = match git.undo_commit_agreed(&location, &branch, &commit_id, agreed.as_ref()) {
                     Ok(done) => {
@@ -665,12 +674,16 @@ impl ChangesActions {
         &mut self,
         session: &Rc<WorkspaceSession>,
         text: String,
+        beside: Option<Beside>,
         work: impl FnOnce(Git, RepositoryLocation) -> anyhow::Result<T> + Send + 'static,
         select_after: Option<AfterWrite>,
         cx: &mut Context<Self>,
     ) -> Task<Option<T>> {
         // Local writes are atomic: no Cancel once started (the tracker shows the text after 150 ms).
-        self.write_with(session, text, false, move |git, location, _| work(git, location), select_after, cx)
+        let work = move |git, location, _| work(git, location);
+        let mut options = OperationOptions::UNCANCELLABLE_WRITE;
+        options.beside = beside;
+        self.write_with(session, text, options, work, select_after, cx)
     }
 
     /// `write`, where `cancellable` offers Cancel for as long as the work runs and hands the work its token: staging
@@ -679,14 +692,14 @@ impl ChangesActions {
         &mut self,
         session: &Rc<WorkspaceSession>,
         text: String,
-        cancellable: bool,
+        options: OperationOptions,
         work: impl FnOnce(Git, RepositoryLocation, OperationHandle) -> anyhow::Result<T> + Send + 'static,
         select_after: Option<AfterWrite>,
         cx: &mut Context<Self>,
     ) -> Task<Option<T>> {
         let (git, location) = (session.git.clone(), session.location.clone());
         let key = location.git_directory.to_string_lossy().into_owned();
-        let options = if cancellable { OperationOptions::WRITE } else { OperationOptions::UNCANCELLABLE_WRITE };
+        let cancellable = options.can_cancel;
         let run = OperationTracker::run(&self.operations, text, options, None, cx, move |handle| {
             if !cancellable {
                 handle.enter_finishing(None);

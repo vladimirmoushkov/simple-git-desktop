@@ -550,7 +550,7 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     let config = config_text::ConfigEdit::begin(&location.common_directory, OP)?;
     let new_config = config_text::rename_branch_sections(config.text(), old, new);
     let old_log_path = log_file(repo.commondir(), &old_ref_name);
-    let old_log: Vec<u8> = match std::fs::read(&old_log_path) {
+    let old_log: Vec<u8> = match crate::held_file::read(&old_log_path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => {
@@ -1404,6 +1404,7 @@ pub(crate) fn switch_branch_in_round(
         let error = halfway(format!("the index could not be changed ({})", error.message()));
         return Err(config_text::with_left(stop(&mut hooks, error), &left));
     }
+    txn.remember_trees_of(target_id);
     let rewritten = match txn.commit_if_changed() {
         Ok(rewritten) => rewritten,
         Err(error) => {
@@ -1538,7 +1539,7 @@ pub fn interrupted_rename(location: &RepositoryLocation) -> Result<Option<Interr
         }
         let Some(tip) = repo.find_reference(&temporary).ok().and_then(|r| r.target()) else { continue };
         let log = log_file(&common, &temporary);
-        let text = match std::fs::read(&log) {
+        let text = match crate::held_file::read(&log) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
@@ -1566,11 +1567,11 @@ pub fn interrupted_rename(location: &RepositoryLocation) -> Result<Option<Interr
         for admin in admin_folders(&repo) {
             let head = crate::ref_store::head_text(&admin).unwrap_or_default();
             let lock = admin.join(files::HEAD_LOCK);
-            if head.trim() == format!("ref: refs/heads/{old}") && lock.exists() && older(&lock) {
+            if head.trim() == format!("ref: refs/heads/{old}") && super::left_name::is_held(&lock) && older(&lock) {
                 stale_locks.push(lock.strip_prefix(&common).map_or_else(|_| lock.clone(), Path::to_path_buf));
             }
         }
-        if common.join("config.lock").exists() && older(&common.join("config.lock")) {
+        if super::left_name::is_held(&common.join("config.lock")) && older(&common.join("config.lock")) {
             stale_locks.push(PathBuf::from("config.lock"));
         }
         return Ok(Some(InterruptedRename {
@@ -1617,7 +1618,7 @@ impl KeptLog {
                 continue;
             }
             let path = entry.path();
-            let text = std::fs::read(&path).map_err(|error| {
+            let text = crate::held_file::read(&path).map_err(|error| {
                 git_error(
                     format!("fatal: the reflog {} cannot be read: {error}; nothing was changed", path.display()),
                     128,
@@ -1643,7 +1644,7 @@ impl KeptLog {
     /// is the rename's) keeps the lines that came after; one that somebody else began is not touched, the file stays, and
     /// the answer says where it is.
     fn install(self, target: &Path, branch: &str, message: &str) -> Result<Option<String>> {
-        let there = match std::fs::read(target) {
+        let there = match crate::held_file::read(target) {
             Ok(there) => there,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(git_error(format!("fatal: cannot read the reflog of '{branch}': {error}"), 128)),
@@ -1737,7 +1738,7 @@ pub fn finish_interrupted_rename(
     }
     for lock in &needed {
         let inside = lock.strip_prefix(&common).unwrap_or(lock);
-        if lock.symlink_metadata().is_ok() && !current.stale_locks.iter().any(|stale| stale == inside) {
+        if super::left_name::is_held(lock) && !current.stale_locks.iter().any(|stale| stale == inside) {
             return Err(super::lock_error(OP, inside.display().to_string()));
         }
     }

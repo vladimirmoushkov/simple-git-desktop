@@ -3,14 +3,15 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use gpui::{AppContext as _, Context};
+use gpui::{AppContext as _, Context, SharedString};
 use sgd_core::BranchReference;
 use sgd_core::merge_cancelled_before_commit;
 
 use super::header_actions::{CHECKOUT_CHANGED, HeaderActions, parts};
 use super::header_dialogs::NewBranchDialog;
-use crate::operations::OperationOptions;
+use crate::operations::{Beside, Download, OperationOptions};
 use crate::selectors::BranchItem;
+use crate::workflow::group;
 
 /// Short, to stand whole on the status row: the band below says how the merge is finished or aborted.
 const MERGE_CANCELLED: &str = "Merge cancelled before the commit.";
@@ -52,6 +53,7 @@ impl HeaderActions {
             OperationOptions::UNCANCELLABLE_WRITE,
             &engine_git,
             Arc::new(move |handle: crate::operations::OperationHandle| {
+                handle.downloads_for(Some(Download::Checkout));
                 Self::bring_large_files(&*clock, &git, &location, &name, false, &handle)?;
                 Self::with_progress(&*clock, handle, &subject, false, false, |progress, cancel| {
                     *sink.lock().expect("the notes are not poisoned") =
@@ -66,7 +68,8 @@ impl HeaderActions {
             if task.await {
                 let notes = std::mem::take(&mut *notes.lock().expect("the notes are not poisoned"));
                 if !notes.is_empty() {
-                    this.update(cx, |this, cx| this.show_notice(&switch_notice(&switched, &notes), cx)).ok();
+                    let short = short_notice(0, 0, &notes);
+                    this.update(cx, |this, cx| this.show_shortened(&switch_notice(&switched, &notes), short, cx)).ok();
                 }
             }
         })
@@ -98,7 +101,8 @@ impl HeaderActions {
                 return;
             }
             this.update(cx, |this, cx| {
-                if !this.can_still_write(&session, cx) {
+                let options = OperationOptions::UNCANCELLABLE_WRITE.beside(Beside::NewBranch);
+                if !this.can_still_start(&session, options, cx) {
                     return;
                 }
                 let name = dialog.read(cx).name_text();
@@ -106,7 +110,7 @@ impl HeaderActions {
                 this.run_write(
                     "Creating branch…",
                     Some(format!("Switched to {name}")),
-                    OperationOptions::UNCANCELLABLE_WRITE,
+                    OperationOptions::UNCANCELLABLE_WRITE.beside(Beside::NewBranch),
                     move |_| git.create_branch(&location, &name),
                     None,
                     cx,
@@ -163,6 +167,7 @@ impl HeaderActions {
                     OperationOptions::UNCANCELLABLE_WRITE,
                     move |handle| {
                         let row = handle.clone();
+                        handle.downloads_for(Some(Download::Merge));
                         Self::with_progress(&*clock, handle, &subject, false, false, |progress, cancel| {
                             *sink.lock().expect("the notes are not poisoned") = git
                                 .merge_branch_noticing(&location, &current, &head, &source, Some(progress), cancel)
@@ -184,7 +189,8 @@ impl HeaderActions {
                     if task.await {
                         let notes = std::mem::take(&mut *notes.lock().expect("the notes are not poisoned"));
                         if !notes.is_empty() {
-                            this.update(cx, |this, cx| this.show_notice(&noted(&merged, &notes), cx)).ok();
+                            let short = short_notice(0, 0, &notes);
+                            this.update(cx, |this, cx| this.show_shortened(&noted(&merged, &notes), short, cx)).ok();
                         }
                     }
                 })
@@ -265,9 +271,49 @@ pub(crate) fn noted(done: &str, notes: &[String]) -> String {
     text
 }
 
+/// What a row without room says in place of a notice, what the person has to act on first: the conflicts, else the
+/// files that were left, else how many commits were picked. None when the notice has none of them.
+pub(crate) fn short_notice(conflicts: usize, picked: usize, notes: &[String]) -> Option<SharedString> {
+    let files = |count: usize| if count == 1 { "1 file".to_string() } else { format!("{} files", group(count)) };
+    if conflicts > 0 {
+        return Some(format!("Conflicts in {}", files(conflicts)).into());
+    }
+    // (the engine's words for a file that a switch, merge or cherry-pick keeps; the tests of those read real ones)
+    let left = notes.iter().filter(|note| note.contains(" was left as it is")).count();
+    if left > 0 {
+        Some(format!("{} left as is", files(left)).into())
+    } else {
+        (picked > 0).then(|| format!("{} picked", group(picked)).into())
+    }
+}
+
 #[cfg(test)]
 mod notice_tests {
-    use super::switch_notice;
+    use super::{short_notice, switch_notice};
+
+    #[test]
+    fn a_row_without_room_says_first_what_has_to_be_acted_on() {
+        let left = |count: usize| -> Vec<String> {
+            (0..count).map(|n| format!("f{n} was left as it is (it is a link)")).collect()
+        };
+        let kept = vec!["'out/b.txt' stays.".to_string()];
+        for (conflicts, picked, notes, short) in [
+            (1, 0, Vec::new(), Some("Conflicts in 1 file")),
+            (2, 0, Vec::new(), Some("Conflicts in 2 files")),
+            (120, 0, Vec::new(), Some("Conflicts in 120 files")),
+            (2, 3, left(2), Some("Conflicts in 2 files")),
+            (0, 1, Vec::new(), Some("1 picked")),
+            (0, 2, Vec::new(), Some("2 picked")),
+            (0, 120, Vec::new(), Some("120 picked")),
+            (0, 0, left(1), Some("1 file left as is")),
+            (0, 2, left(2), Some("2 files left as is")),
+            (0, 0, left(120), Some("120 files left as is")),
+            (0, 0, kept, None),
+            (0, 0, Vec::new(), None),
+        ] {
+            assert_eq!(short_notice(conflicts, picked, &notes).as_deref(), short, "{conflicts} {picked} {notes:?}");
+        }
+    }
 
     #[test]
     fn each_note_is_a_sentence_and_the_rest_is_counted() {

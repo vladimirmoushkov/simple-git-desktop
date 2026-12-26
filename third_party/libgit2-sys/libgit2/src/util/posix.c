@@ -60,6 +60,19 @@ int p_made(int fd, const char *path)
 	return -1;
 }
 
+/* Simple Git Desktop: README.md, patch 101 */
+static p_lock_refused_fn lock_refused_fn = NULL;
+
+void p_lock_refused_set(p_lock_refused_fn refused)
+{
+	lock_refused_fn = refused;
+}
+
+int p_lock_refused(const char *path)
+{
+	return lock_refused_fn ? lock_refused_fn(path) : 0;
+}
+
 #ifndef GIT_WIN32
 
 #ifdef NO_ADDRINFO

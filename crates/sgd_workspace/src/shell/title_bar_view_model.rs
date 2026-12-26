@@ -27,7 +27,7 @@ use crate::dialogs::DialogService;
 use crate::header::{
     HeaderActions, HeaderCache, HeaderDeps, HeaderHooks, RowTarget, SyncState, WorktreeRules, operation_line,
 };
-use crate::operations::OperationTracker;
+use crate::operations::{Beside, OperationTracker};
 use crate::platform::{FilePicker, OsFamily};
 use crate::selectors::{BranchItem, Job, RepositoryItem, SelectorSource, SelectorViewModel, WorktreeItem};
 use crate::settings::{PathKeys, RecentRepository, SettingsStore};
@@ -551,7 +551,8 @@ impl TitleBarViewModel {
 
     /// The branch chip: also disabled while a merge, rebase or other operation is in progress (R32).
     pub fn can_switch_branch(&self, cx: &App) -> bool {
-        !self.operations.read(cx).is_writing()
+        // (also while large files come and a branch can be made: "New branch…" is in the list that opens here)
+        self.operations.read(cx).holds_off(Beside::NewBranch).is_none()
             && self.workspace.read(cx).session().is_some_and(|session| session.status.operation.is_none())
     }
 

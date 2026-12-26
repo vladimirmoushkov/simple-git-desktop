@@ -5,7 +5,7 @@
 //!
 //! `ureq` follows no redirect here and its error texts are never passed on: they may hold an address.
 
-use super::http::{Headers, Http, Method, Request, Response, Route, Trouble, host_of};
+use super::http::{Body, Headers, Http, Method, Request, Response, Route, Trouble, host_of};
 use crate::network_auth::origin_of;
 use crate::network_certificates::{Judged, judge};
 use crate::network_error::refused;
@@ -361,23 +361,29 @@ impl Http for Net {
         let mut built = ureq::http::Request::builder().uri(uri).method(match request.method {
             Method::Get => "GET",
             Method::Post => "POST",
+            Method::Put => "PUT",
         });
         for (name, value) in &request.headers {
             built = built.header(name.as_str(), value.as_str());
         }
         let not_sent = || final_error(&format!("a header for {} can't be sent", host_of(request.url)));
         let method = request.method;
-        let body = request.body.to_vec();
-        let built = built.body(body).map_err(|_| not_sent())?;
+        let built = built.body(()).map_err(|_| not_sent())?;
+        // (one that can't be opened has said so to whoever wants to send it)
+        let content = match request.body {
+            Body::Text(text) => Sends::Text(text.to_vec()),
+            Body::Content(open) => Sends::Content(open().map_err(|_| Trouble::Lost)?),
+        };
         // Looking up a name and connecting can't be interrupted. They go on in a thread of their own, which has nothing but
         // the request: the agent is shut down by then, so that it sends nothing any more. The same thread reads the body, as a
         // read can't be interrupted on every system either. It ends when nobody takes the next piece; under a silent server
         // that is when the server has been silent for too long.
         let (tell, hear) = mpsc::channel();
         std::thread::spawn(move || {
-            let answer = match method {
-                Method::Post => agent.run(built),
-                Method::Get => agent.run(built.map(|_| ())),
+            let answer = match content {
+                Sends::Text(_) if method == Method::Get => agent.run(built),
+                Sends::Text(text) => agent.run(built.map(|()| text)),
+                Sends::Content(content) => agent.run(built.map(|()| ureq::SendBody::from_owned_reader(content))),
             };
             let (answer, body) = match answer {
                 Ok(answer) => {
@@ -428,6 +434,12 @@ impl Http for Net {
     fn stop(&self) {
         self.ways.end();
     }
+}
+
+/// What a request takes with it to the thread that sends it.
+enum Sends {
+    Text(Vec<u8>),
+    Content(Box<dyn Read + Send>),
 }
 
 /// Some bytes of a body, at the start of a buffer. None are the end of the body.

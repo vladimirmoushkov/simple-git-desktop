@@ -14,22 +14,24 @@ use super::endpoint;
 use super::fetch::{self, MOST_AT_ONCE, Missing};
 use super::http::{Client, capital};
 use super::net::Net;
+use super::not_had::NotHad;
 use super::part;
 use super::settings;
 use super::store::{Arrived, Reading, Store, named};
-use crate::config_value::{self, Choose};
+use crate::config_value::Choose;
 use crate::model::RepositoryLocation;
 use crate::native_write::sparse_move::Border;
 use crate::native_write::worktree_guard::{self, MoveRequest};
 use crate::native_write::worktree_writer::Token;
 use crate::native_write::{fatal, flush, sharing};
 use crate::network_error::refused;
-use crate::network_native::{fetch_address, remote_for_large_files};
+use crate::network_native::{fetch_address, names_for_large_files, remote_for_large_files};
 use crate::process::{git_error, unsupported_error};
 use crate::progress::Progress;
 use crate::{Cancel, Git, Unsupported};
 use anyhow::Result;
 use git2::{Config, Index, Oid, Repository};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, SystemTime};
@@ -53,7 +55,7 @@ pub(crate) struct Round<'a> {
     /// Says that Cancel ends. None: nothing was downloaded, so none was offered for that.
     ends_cancel: Option<&'a dyn Fn()>,
     /// Why a content could not be had that the end of a conflict asked for ([`listed_or_pointers`]).
-    could_not: Option<&'a str>,
+    could_not: Option<&'a NotHad>,
 }
 
 impl Round<'_> {
@@ -61,7 +63,7 @@ impl Round<'_> {
     pub(crate) const ONLY: Round<'static> = Round { may_ask: false, arrived: None, ends_cancel: None, could_not: None };
 
     /// Why what is missing could not be had, once that was tried ([`listed_or_partly`]).
-    pub(crate) fn could_not_have(&self) -> Option<&str> {
+    pub(crate) fn could_not_have(&self) -> Option<&'_ NotHad> {
         self.could_not
     }
 
@@ -251,7 +253,7 @@ pub(crate) fn rounds<T>(
 ) -> Result<T> {
     let mut done = 0;
     let mut arrived = Arrived::default();
-    let mut could_not: Option<String> = None;
+    let mut could_not: Option<NotHad> = None;
     let mut failed: Option<anyhow::Error> = None;
     let finishes = || {
         progress.inspect(|progress| progress(Progress::phase(Progress::FINISHING, false)));
@@ -262,7 +264,7 @@ pub(crate) fn rounds<T>(
             may_ask: true,
             arrived: Some(&arrived),
             ends_cancel,
-            could_not: could_not.as_deref(),
+            could_not: could_not.as_ref(),
         }) {
             Ok(done) => return Ok(done),
             Err(error) if error.is::<NothingWithoutIt>() => return Err(failed.unwrap_or(error)),
@@ -273,13 +275,13 @@ pub(crate) fn rounds<T>(
         let files = if paths.len() == 1 { "1 file".to_string() } else { format!("{} files", paths.len()) };
         let goes_on = lacks.without != Without::Stops;
         if done == MOST_ROUNDS && goes_on {
-            could_not = Some("more was asked for each time the download was done".to_string());
+            could_not = Some(NotHad::because("after each download something was still missing"));
             continue;
         }
         if done == MOST_ROUNDS {
             return Err(git_error(
                 format!(
-                    "fatal: Git LFS: more large files were asked for each time the download was done ({}). {}. Try again when \
+                    "fatal: Git LFS: after each download large files were still missing ({}). {}. Try again when \
                      nothing else changes the branch.",
                     named(&paths),
                     capital(lacks.stays)
@@ -290,6 +292,9 @@ pub(crate) fn rounds<T>(
         done += 1;
         let repo = Repository::open(&location.git_directory).map_err(|error| fatal(&error))?;
         let config = repo.config().and_then(|mut config| config.snapshot()).map_err(|error| fatal(&error))?;
+        // (the settings that the operation read went with its lock)
+        let (_flushes, _sharing) = (flush::enter(), sharing::enter());
+        flush::read(&config, &lacks.refusal.operation)?;
         sharing::read(&repo, &config, &lacks.refusal.operation)?;
         // (a refusal of the connection speaks of a setting or a server: the person has to hear for which file)
         let stays = lacks.stays;
@@ -306,16 +311,26 @@ pub(crate) fn rounds<T>(
             None => error,
         };
         let error = match download(git, &repo, &config, &lacks, &mut arrived, progress, cancel) {
-            Ok(true) => continue,
+            Ok(Got::All) => continue,
             // (there is nobody to ask: the proof has said what is not here)
-            Ok(false) if goes_on => {
+            Ok(Got::NoServer) if goes_on => {
                 let asked_for = lacks.without == Without::AsksOrGoesOn;
-                could_not = Some(if asked_for { "there is no remote to get it from" } else { "" }.to_string());
+                could_not = Some(NotHad::because(if asked_for { "there is no remote to get it from" } else { "" }));
                 let Unsupported { operation, requirement } = lacks.refusal;
-                failed = Some(unsupported_error(operation, requirement));
+                // (the person asked for just this: what it says is not that the app lacks something)
+                failed = Some(match asked_for {
+                    true => refused("lfs.url", format!("{requirement}.")),
+                    false => unsupported_error(operation, requirement),
+                });
                 continue;
             }
-            Ok(false) => {
+            Ok(Got::Some { not_had, error }) if goes_on => {
+                could_not = Some(not_had);
+                failed = Some(error);
+                continue;
+            }
+            Ok(Got::Some { error, .. }) => error,
+            Ok(Got::NoServer) => {
                 let Unsupported { operation, requirement } = lacks.refusal;
                 unsupported_error(operation, requirement.replacen(NOTHING, lacks.stays, 1))
             }
@@ -326,7 +341,7 @@ pub(crate) fn rounds<T>(
                     Without::AsksOrGoesOn => !is_a_question(&error),
                 } =>
             {
-                could_not = Some(cause_of(&error, lacks.stays));
+                could_not = Some(NotHad::because(cause_of(&error, lacks.stays)));
                 failed = Some(worded(error));
                 continue;
             }
@@ -371,7 +386,19 @@ fn cause_of(error: &anyhow::Error, stays: &str) -> String {
     said.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches('.').to_string()
 }
 
-/// Puts the contents that `lacks` names into the store. False: there is no remote to ask.
+/// How a download ended.
+enum Got {
+    All,
+    /// `error` says the same for an operation that stops.
+    Some {
+        not_had: NotHad,
+        error: anyhow::Error,
+    },
+    /// No remote and no setting names one.
+    NoServer,
+}
+
+/// Puts the contents that `lacks` names into the store.
 fn download(
     git: &Git,
     repo: &Repository,
@@ -380,7 +407,7 @@ fn download(
     known: &mut Arrived,
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
-) -> Result<bool> {
+) -> Result<Got> {
     let refuse =
         |what: String| unsupported_error(lacks.refusal.operation.clone(), format!("Git LFS: {what}; {}", lacks.stays));
     let mut wanted = lacks.files.clone();
@@ -402,14 +429,27 @@ fn download(
     if let Some(name) = lfsconfig.as_deref().and_then(settings::unread_in) {
         return Err(refuse(format!("lfs.{name} in .lfsconfig is set, which is not followed here yet")));
     }
-    let Some(remote) = remote_for_large_files(repo, config, lacks.remote.as_deref())? else { return Ok(false) };
-    let address = fetch_address(config, &remote).refused()?.unwrap_or_default();
-    let endpoint = endpoint::of(config, lfsconfig.as_deref(), &remote, &address)?;
+    let found = match remote_for_large_files(repo, config, lacks.remote.as_deref())? {
+        Some(remote) => {
+            let address = fetch_address(config, &remote).refused()?.unwrap_or_default();
+            let endpoint = endpoint::of(config, lfsconfig.as_deref(), &remote, &address)?;
+            Some((remote, endpoint))
+        }
+        None => {
+            let mut found = None;
+            for name in names_for_large_files(repo, config, lacks.remote.as_deref())? {
+                if let Some(endpoint) = endpoint::named(config, lfsconfig.as_deref(), &name, None)? {
+                    found = Some((name, endpoint));
+                    break;
+                }
+            }
+            found
+        }
+    };
+    let Some((remote, endpoint)) = found else { return Ok(Got::NoServer) };
     let git_dir = repo.path().to_path_buf();
     let settings = || Ok(Repository::open(&git_dir)?.config()?);
-    let at_once = config_value::setting(config, "lfs.concurrenttransfers").ok().flatten();
-    let at_once = at_once.and_then(|set| set.number().ok()).and_then(|number| usize::try_from(number).ok());
-    let at_once = at_once.filter(|number| *number > 0).unwrap_or(MOST_AT_ONCE);
+    let at_once = settings::transfers_at_once(config).unwrap_or(MOST_AT_ONCE);
 
     let net = Net::new(git, cancel);
     let client = Client::new(git, &settings, &remote, &endpoint, &net)?;
@@ -424,15 +464,26 @@ fn download(
     let mut fetched = fetched?;
     known.0.extend(std::mem::take(&mut fetched.seen));
     if fetched.failed.is_empty() {
-        return Ok(true);
+        return Ok(Got::All);
     }
+    // (each content is asked for once: the other files that have it get the same reason)
+    let why: HashMap<&str, &str> = fetched.failed.iter().map(|(path, why)| (path.as_str(), why.as_str())).collect();
+    let why: HashMap<&str, &str> = wanted
+        .iter()
+        .filter_map(|missing| Some((missing.pointer.oid.as_str(), *why.get(missing.path.as_str())?)))
+        .collect();
+    let by_file = lacks.files.iter();
+    let by_file = by_file
+        .filter_map(|missing| Some((missing.path.clone(), why.get(missing.pointer.oid.as_str())?.to_string())))
+        .collect();
+    let not_had = NotHad { host: Some(client.host().to_string()), by_file, reason: String::new() };
     let failed: Vec<String> = fetched.failed.iter().map(|(path, why)| format!("{path} ({why})")).collect();
     let arrived = match fetched.arrived {
         0 => String::new(),
         1 => " One file arrived and is kept for the next try.".to_string(),
         some => format!(" {some} files arrived and are kept for the next try."),
     };
-    Err(git_error(
+    let error = git_error(
         format!(
             "fatal: Git LFS: the content of {} could not be downloaded from {}: {}. {}.{arrived}",
             if failed.len() == 1 { "1 file".to_string() } else { format!("{} files", failed.len()) },
@@ -441,7 +492,8 @@ fn download(
             capital(lacks.stays)
         ),
         128,
-    ))
+    );
+    Ok(Got::Some { not_had, error })
 }
 
 /// Runs `work` in a thread of its own and says here, where the person's progress is listened to, how far it is.
@@ -488,7 +540,7 @@ fn relayed<T: Send>(
 }
 
 /// The `.lfsconfig` of the commit whose files are wanted. (It says where the contents of those files are.)
-fn lfsconfig_of(repo: &Repository, commit: Oid) -> Option<Vec<u8>> {
+pub(super) fn lfsconfig_of(repo: &Repository, commit: Oid) -> Option<Vec<u8>> {
     let tree = repo.find_commit(commit).ok()?.tree().ok()?;
     let entry = tree.get_name(".lfsconfig").filter(|entry| matches!(entry.filemode(), 0o100644 | 0o100755))?;
     let blob = repo.find_blob(entry.id()).ok()?;

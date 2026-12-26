@@ -29,7 +29,11 @@ use gpui::{App, Context, Entity, EventEmitter, Keystroke, SharedString, Window};
 
 use super::app_command::{AppCommand, CommandHandler, NOT_AVAILABLE};
 use super::gesture::{Chord, Gesture};
+use crate::operations::{Beside, WAIT_FOR_WRITE};
 use crate::platform::OsFamily;
+
+/// Why a running write holds off a command that is this kind of write (`None`: any other), or `None`.
+type Writing = Rc<dyn Fn(Option<Beside>, &App) -> Option<&'static str>>;
 
 /// Conditions the registry checks for a command in addition to its own handler. C#: `CommandFlags`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -43,9 +47,26 @@ impl CommandFlags {
     pub const CONFLICTS_WITH_WRITES: Self = Self(2);
     /// Changes the repository: `NEEDS_WORKSPACE` and `CONFLICTS_WITH_WRITES`.
     pub const WRITE: Self = Self(3);
+    /// With `CONFLICTS_WITH_WRITES`: may run beside a write that only downloads, where that one allows it
+    /// (`operations::Beside`).
+    pub const STAGES: Self = Self(4);
+    pub const COMMITS: Self = Self(8);
+    pub const MAKES_A_BRANCH: Self = Self(16);
+    pub const FETCHES: Self = Self(32);
 
     pub fn has(self, flag: Self) -> bool {
         self.0 & flag.0 == flag.0
+    }
+
+    fn beside(self) -> Option<Beside> {
+        [
+            (Self::STAGES, Beside::Stage),
+            (Self::COMMITS, Beside::Commit),
+            (Self::MAKES_A_BRANCH, Beside::NewBranch),
+            (Self::FETCHES, Beside::Fetch),
+        ]
+        .into_iter()
+        .find_map(|(flag, what)| self.has(flag).then_some(what))
     }
 }
 
@@ -165,7 +186,7 @@ pub struct CommandRegistry {
     /// (command id, scope, upper-case access key).
     access_keys: Vec<(String, String, char)>,
     has_workspace: Condition,
-    is_writing: Condition,
+    writing: Writing,
 }
 
 impl EventEmitter<CommandFailed> for CommandRegistry {}
@@ -179,7 +200,7 @@ impl CommandRegistry {
             flags: HashMap::new(),
             access_keys: Vec::new(),
             has_workspace: Rc::new(|_| false),
-            is_writing: Rc::new(|_| false),
+            writing: Rc::new(|_, _| None),
         }
     }
 
@@ -213,11 +234,11 @@ impl CommandRegistry {
     pub fn set_context(
         &mut self,
         has_workspace: impl Fn(&App) -> bool + 'static,
-        is_writing: impl Fn(&App) -> bool + 'static,
+        writing: impl Fn(Option<Beside>, &App) -> Option<&'static str> + 'static,
         cx: &mut Context<Self>,
     ) {
         self.has_workspace = Rc::new(has_workspace);
-        self.is_writing = Rc::new(is_writing);
+        self.writing = Rc::new(writing);
         self.refresh_all(cx);
     }
 
@@ -393,8 +414,8 @@ impl CommandRegistry {
         if flags.has(CommandFlags::NEEDS_WORKSPACE) && !(self.has_workspace)(cx) {
             return Some("Open a repository first".to_string());
         }
-        if flags.has(CommandFlags::CONFLICTS_WITH_WRITES) && (self.is_writing)(cx) {
-            return Some("Wait for the running Git operation to finish".to_string());
+        if flags.has(CommandFlags::CONFLICTS_WITH_WRITES) {
+            return (self.writing)(flags.beside(), cx).map(str::to_string);
         }
         None
     }
@@ -410,6 +431,12 @@ impl CommandRegistry {
             };
             let reason = custom.or_else(delegated).or_else(|| self.evaluate_blocked_reason(command, cx));
             if let Some(reason) = reason.filter(|reason| !reason.is_empty()) {
+                // (a handler that only knows that something is written: what runs says it better)
+                if reason == WAIT_FOR_WRITE
+                    && let Some(said) = (self.writing)(None, cx)
+                {
+                    return said.into();
+                }
                 return reason.into();
             }
         }
@@ -612,7 +639,8 @@ mod tests {
         let open = Rc::new(Cell::new(true));
         registry.update(cx, |registry, cx| {
             let (open, writing) = (open.clone(), writing.clone());
-            registry.set_context(move |_| open.get(), move |_| writing.get(), cx);
+            let writing = move |_, _: &App| writing.get().then_some(WAIT_FOR_WRITE);
+            registry.set_context(move |_| open.get(), writing, cx);
         });
         registry.read_with(cx, |registry, _| {
             let push = registry.command("repository.push");

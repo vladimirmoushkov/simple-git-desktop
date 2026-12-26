@@ -126,7 +126,11 @@ fn the_interruption_sentences_name_the_operation_as_a_verb_phrase() {
     let partial =
         sgd_core::native_write::PartialWrite { operation: "remove a worktree".into(), detail: "Run it again.".into() };
     assert_eq!(partial.to_string(), "The attempt to remove a worktree stopped halfway. Run it again.");
-    let held = sgd_core::native_write::LockHeld { operation: "switch branches".into(), lock: "index.lock".into() };
+    let held = sgd_core::native_write::LockHeld {
+        operation: "switch branches".into(),
+        lock: "index.lock".into(),
+        folder: None,
+    };
     assert!(
         held.to_string().starts_with(
             "Another program is using this repository, so the attempt to switch branches did not go ahead and nothing was changed (index.lock exists)."
@@ -175,5 +179,5 @@ fn a_submodule_folder_that_is_going_says_why_in_the_callers_words() {
     assert!(text.contains("belongs to the worktree you are removing") && !text.contains("switching"), "{text}");
     change.new = Some((change.old.unwrap().0, 0o100644));
     let text = ask(Wording::SWITCH, &change).expect_err("a file would take its place").to_string();
-    assert!(text.contains("files take the place of the submodule sub"), "{text}");
+    assert!(text.contains("this would put files where the submodule sub is"), "{text}");
 }

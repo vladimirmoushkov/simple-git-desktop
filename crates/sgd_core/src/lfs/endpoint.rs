@@ -6,6 +6,7 @@
 //! an address without encryption, and when it leads to another server than the remote's, the endpoint says so: the person
 //! is told before a sign-in.
 
+use super::batch::Way;
 use crate::config_value::{self, Choose};
 use crate::native_write::config_text;
 use crate::network_auth::origin_of;
@@ -54,13 +55,64 @@ enum Named {
 /// The server for `remote`, whose address (after `insteadOf`) is `remote_url`. `lfsconfig` is the text of the
 /// `.lfsconfig` that belongs to the files that are wanted.
 pub(crate) fn of(config: &Config, lfsconfig: Option<&[u8]>, remote: &str, remote_url: &str) -> Result<Endpoint> {
-    let from_remote = made_of(remote_url);
+    match named(config, lfsconfig, remote, Some(remote_url))? {
+        Some(endpoint) => Ok(endpoint),
+        None => made_of(remote_url),
+    }
+}
+
+/// The server that `lfs.url` or `remote.<name>.lfsurl` names. None: neither is set. `remote_url` is None where no remote has
+/// an address: git-lfs goes by these settings all the same. An address of the `.lfsconfig` is then always a stranger's.
+pub(crate) fn named(
+    config: &Config,
+    lfsconfig: Option<&[u8]>,
+    remote: &str,
+    remote_url: Option<&str>,
+) -> Result<Option<Endpoint>> {
+    named_for(Way::Down, config, lfsconfig, remote, remote_url)
+}
+
+/// The server that gets the large files of a push to `address`, which is `remote`'s after `pushInsteadOf` and `insteadOf`.
+/// None: that is a folder, and no setting names a server. (Measured with the pushes of git-lfs 3.8.1; the tests have the
+/// table: `lfs.url` counts before `remote.<name>.lfspushurl`.)
+pub(crate) fn for_push(
+    config: &Config,
+    lfsconfig: Option<&[u8]>,
+    remote: &str,
+    address: &str,
+) -> Result<Option<Endpoint>> {
+    if let Some(endpoint) = named_for(Way::Up, config, lfsconfig, remote, Some(address))? {
+        return Ok(Some(endpoint));
+    }
+    let is_folder = !is_ssh(address) && Url::parse(address).is_none_or(|url| url.scheme == "file");
+    if is_folder { Ok(None) } else { made_of(address).map(Some) }
+}
+
+fn named_for(
+    way: Way,
+    config: &Config,
+    lfsconfig: Option<&[u8]>,
+    remote: &str,
+    remote_url: Option<&str>,
+) -> Result<Option<Endpoint>> {
+    let of_remote = format!("remote.{remote}.lfsurl");
+    let of_remote_for_a_push = format!("remote.{remote}.lfspushurl");
+    let keys = match way {
+        Way::Down => vec!["lfs.url", of_remote.as_str()],
+        Way::Up => vec!["lfs.pushurl", "lfs.url", of_remote_for_a_push.as_str(), of_remote.as_str()],
+    };
+    let rewritten = |url: &str| match way {
+        Way::Down => crate::network_native::instead_of(config, url).refused(),
+        Way::Up => crate::network_native::push_instead_of(config, url).refused(),
+    };
     let mut named = None;
-    for key in ["lfs.url".to_string(), format!("remote.{remote}.lfsurl")] {
+    for key in keys.into_iter().map(String::from) {
         if let Some(value) = config_value::text(config, &key).refused()? {
             named = Some((key, value, Named::ByThePerson));
             break;
         }
+        // (git-lfs takes this one from no `.lfsconfig` either)
+        let lfsconfig = lfsconfig.filter(|_| key != of_remote_for_a_push);
         let of_repository = lfsconfig.map(|text| config_text::value_of(text, &key)).transpose();
         let of_repository = of_repository.map_err(|reason| {
             refused(FILE, format!("The repository's {FILE} can't be read ({reason}), so it is not known where its large files are. Nothing was sent."))
@@ -70,7 +122,7 @@ pub(crate) fn of(config: &Config, lfsconfig: Option<&[u8]>, remote: &str, remote
             break;
         }
     }
-    let Some((key, value, by)) = named else { return from_remote };
+    let Some((key, value, by)) = named else { return Ok(None) };
     let setting = if by == Named::ByTheRepository { format!("{key} in {FILE}") } else { key };
     // (a message shows this address, and a person may copy it from there: what it shows has to be what it is)
     if by == Named::ByTheRepository && !value.bytes().all(is_plain) {
@@ -82,7 +134,7 @@ pub(crate) fn of(config: &Config, lfsconfig: Option<&[u8]>, remote: &str, remote
             ),
         ));
     }
-    let address = crate::network_native::instead_of(config, &value).refused()?;
+    let address = rewritten(&value)?;
     let mut endpoint = if is_ssh(&address) && by == Named::ByThePerson {
         made_of(&address)?
     } else {
@@ -99,7 +151,7 @@ pub(crate) fn of(config: &Config, lfsconfig: Option<&[u8]>, remote: &str, remote
     };
     if by == Named::ByTheRepository {
         let encrypted = |url: &str| is_ssh(url) || Url::parse(url).is_some_and(|url| url.scheme == "https");
-        if endpoint.url.starts_with("http://") && encrypted(remote_url) {
+        if endpoint.url.starts_with("http://") && remote_url.is_some_and(encrypted) {
             return Err(refused(
                 setting.clone(),
                 format!(
@@ -111,15 +163,19 @@ pub(crate) fn of(config: &Config, lfsconfig: Option<&[u8]>, remote: &str, remote
             ));
         }
         // (`lfs.url` of the file counts before the person's `remote.<name>.lfsurl`, which says all the same whom he trusts)
-        let of_the_person = config_value::text(config, &format!("remote.{remote}.lfsurl")).refused()?;
-        let of_the_person = of_the_person
-            .map(|url| crate::network_native::instead_of(config, &url).refused())
-            .transpose()?
-            .and_then(|url| made_or_parsed(&url));
-        let known = [from_remote.ok(), of_the_person];
-        endpoint.asked_by_repository = !known.iter().flatten().any(|known| known.origin == endpoint.origin);
+        let mut known: Vec<Endpoint> = remote_url.and_then(|url| made_of(url).ok()).into_iter().collect();
+        let own = match way {
+            Way::Down => vec![&of_remote],
+            Way::Up => vec![&of_remote_for_a_push, &of_remote],
+        };
+        for key in own {
+            if let Some(url) = config_value::text(config, key).refused()? {
+                known.extend(made_or_parsed(&rewritten(&url)?));
+            }
+        }
+        endpoint.asked_by_repository = !known.iter().any(|known| known.origin == endpoint.origin);
     }
-    Ok(endpoint)
+    Ok(Some(endpoint))
 }
 
 /// The server of an address that the person set for large files.
@@ -336,6 +392,43 @@ mod tests {
         let own = of(&own, Some(&lfsconfig("https://d.example/x")), "origin", REMOTE).unwrap();
         assert!(own.url == "http://c.example/x" && !own.asked_by_repository);
         assert!(of(&none, Some(b"[lfs\nurl = x\n"), "origin", REMOTE).is_err());
+        // without a remote there is nothing that it could be the same as
+        let alone = |asked: &str| named(&none, Some(&lfsconfig(asked)), "origin", None);
+        for asked in ["https://c.example/x", "http://c.example/x"] {
+            assert!(alone(asked).unwrap().unwrap().asked_by_repository, "{asked}");
+        }
+        assert!(alone("file:///tmp/x").is_err() && alone("ssh://git@c.example/x").is_err());
+        assert!(named(&none, None, "origin", None).unwrap().is_none());
+    }
+
+    /// The order of the settings is compared with git-lfs in `native_lfs_upload.rs`; here is what needs no server.
+    #[test]
+    fn a_push_has_its_own_address_and_a_stranger_is_told_apart_from_it() {
+        let to = |settings: &[(&str, &str)], file: Option<&str>, address: &str| {
+            let file = file.map(|url| format!("[lfs]\n\turl = {url}\n"));
+            for_push(&config("push", settings), file.as_deref().map(str::as_bytes), "origin", address).unwrap()
+        };
+        let own = to(&[], None, REMOTE).unwrap();
+        assert!(own.url == "https://h.example/o/r.git/info/lfs" && !own.asked_by_repository, "{own:?}");
+        for folder in ["/srv/r.git", "../r.git", "file:///srv/r.git"] {
+            assert!(to(&[], None, folder).is_none(), "{folder}");
+            let named = to(&[("lfs.url", "https://a.example/x")], None, folder).unwrap();
+            assert!(named.url == "https://a.example/x" && !named.asked_by_repository, "{folder}");
+        }
+        // the file's server is a stranger, unless the push itself or a setting of the person's leads there
+        let file = Some("https://c.example/x");
+        assert!(to(&[], file, REMOTE).unwrap().asked_by_repository);
+        assert!(!to(&[], file, "https://c.example/o/r").unwrap().asked_by_repository);
+        for key in ["remote.origin.lfspushurl", "remote.origin.lfsurl"] {
+            assert!(!to(&[(key, "https://c.example/y")], file, REMOTE).unwrap().asked_by_repository, "{key}");
+        }
+        let alias = ("remote.origin.lfspushurl", "work:y");
+        assert!(
+            !to(&[alias, ("url.https://c.example/.pushInsteadOf", "work:")], file, REMOTE).unwrap().asked_by_repository
+        );
+        assert!(
+            to(&[alias, ("url.https://d.example/.pushInsteadOf", "work:")], file, REMOTE).unwrap().asked_by_repository
+        );
     }
 
     #[test]

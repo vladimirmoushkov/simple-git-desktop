@@ -71,17 +71,22 @@ const git_tree_cache *git_tree_cache_get(const git_tree_cache *tree, const char 
 	}
 }
 
+/* Simple Git Desktop: README.md, patch 99. GIT_ITEROVER for one that is deeper than a tree is read. */
 static int read_tree_internal(
 	git_tree_cache **out,
 	const char **buffer_in,
 	const char *buffer_end,
 	git_oid_t oid_type,
-	git_pool *pool)
+	git_pool *pool,
+	size_t depth)
 {
 	git_tree_cache *tree = NULL;
 	const char *name_start, *buffer;
 	size_t oid_size = git_oid_size(oid_type);
-	int count;
+	int count, error;
+
+	if (depth > GIT_TREE_MAX_DEPTH)
+		return GIT_ITEROVER;
 
 	buffer = name_start = *buffer_in;
 
@@ -134,7 +139,9 @@ static int read_tree_internal(
 		memset(tree->children, 0x0, bufsize);
 
 		for (i = 0; i < tree->children_count; ++i) {
-			if (read_tree_internal(&tree->children[i], &buffer, buffer_end, oid_type, pool) < 0)
+			if ((error = read_tree_internal(&tree->children[i], &buffer, buffer_end, oid_type, pool, depth + 1)) == GIT_ITEROVER)
+				return error;
+			if (error < 0)
 				goto corrupted;
 		}
 	}
@@ -156,8 +163,15 @@ int git_tree_cache_read(
 	git_pool *pool)
 {
 	const char *buffer_end = buffer + buffer_size;
+	int error = read_tree_internal(tree, &buffer, buffer_end, oid_type, pool, 0);
 
-	if (read_tree_internal(tree, &buffer, buffer_end, oid_type, pool) < 0)
+	/* (the entries of the index say the same: it is read without the extension) */
+	if (error == GIT_ITEROVER) {
+		*tree = NULL;
+		return 0;
+	}
+
+	if (error < 0)
 		return -1;
 
 	if (buffer < buffer_end) {
@@ -168,11 +182,14 @@ int git_tree_cache_read(
 	return 0;
 }
 
-static int read_tree_recursive(git_tree_cache *cache, const git_tree *tree, git_pool *pool)
+static int read_tree_recursive(git_tree_cache *cache, const git_tree *tree, git_pool *pool, size_t depth)
 {
 	git_repository *repo;
 	size_t i, j, nentries, ntrees, alloc_size;
 	int error;
+
+	if ((error = git_tree__check_depth(depth)) < 0)
+		return error;
 
 	repo = git_tree_owner(tree);
 
@@ -216,7 +233,7 @@ static int read_tree_recursive(git_tree_cache *cache, const git_tree *tree, git_
 		if ((error = git_tree_lookup(&subtree, repo, git_tree_entry_id(entry))) < 0)
 			return error;
 
-		error = read_tree_recursive(cache->children[j], subtree, pool);
+		error = read_tree_recursive(cache->children[j], subtree, pool, depth + 1);
 		git_tree_free(subtree);
 		cache->entry_count += cache->children[j]->entry_count;
 		j++;
@@ -236,7 +253,7 @@ int git_tree_cache_read_tree(git_tree_cache **out, const git_tree *tree, git_oid
 	if ((error = git_tree_cache_new(&cache, "", oid_type, pool)) < 0)
 		return error;
 
-	if ((error = read_tree_recursive(cache, tree, pool)) < 0)
+	if ((error = read_tree_recursive(cache, tree, pool, 0)) < 0)
 		return error;
 
 	*out = cache;

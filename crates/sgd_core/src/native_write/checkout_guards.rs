@@ -343,8 +343,8 @@ pub fn refuse_submodule_removal(workdir: &Path, operation: &str, gone: Option<&s
     let reason = match (replaced.is_empty(), held.is_empty()) {
         (true, true) => return Ok(()),
         (false, _) => format!(
-            "files take the place of the submodule {}, and its folder holds files, which would be deleted. Move the folder \
-             away and try again. Nothing was changed",
+            "this would put files where the submodule {} is, and its folder is not empty, so what is in it would be \
+             deleted. Move the folder away and try again. Nothing was changed",
             replaced.join(", ")
         ),
         (true, false) => match gone {

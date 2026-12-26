@@ -480,9 +480,10 @@ impl Git {
     /// `git worktree move`. C#: `MoveWorktreeAsync`.
     pub fn move_worktree(&self, location: &RepositoryLocation, worktree: &Worktree, destination: &Path) -> Result<()> {
         if self.is_native() {
-            linked_path(worktree)?;
+            let path = linked_path(worktree)?;
             let destination = self.new_folder(location, full_path(destination));
             return self.in_write_lock(location, WriteKind::MoveWorktree, &Cancel::new(), None, || {
+                self.refuse_while_getting(Path::new(&path))?;
                 self.release_readers(location);
                 crate::native_worktrees::relocate(self, location, worktree, &destination)
             });
@@ -535,6 +536,7 @@ impl Git {
         let path = linked_path(worktree)?;
         if self.is_native() {
             return self.in_write_lock(location, WriteKind::RemoveWorktree, &Cancel::new(), None, || {
+                self.refuse_while_getting(Path::new(&path))?;
                 let from = self.checkout_outside(location, worktree)?;
                 self.release_readers(location);
                 crate::native_worktree_remove::remove(self, &from, worktree, force)

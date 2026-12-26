@@ -806,3 +806,25 @@ fn how_long_the_answer_takes() {
     let found = lost(&repo, &[new], None, &near, &tips, &Cancel::new()).unwrap();
     println!("ANSWER {:.3} s, {} steps, {found:?}", start.elapsed().as_secs_f64(), STEPS.get() - before);
 }
+
+/// A new folder is looked at as deep as Git reads one; what is deeper is named, before a reference is made.
+#[test]
+fn a_new_folder_is_followed_as_deep_as_git_reads_one() {
+    for (depth, is_refused) in [(crate::native::MAX_TREE_DEPTH, false), (crate::native::MAX_TREE_DEPTH + 1, true)] {
+        let (repo, _folder) = repository();
+        let odb = repo.odb().unwrap();
+        let arrived = repo.odb().unwrap().follow_packs().unwrap();
+        let blob = odb.write(ObjectType::Blob, b"x\n").unwrap();
+        let mut folder = odb.write(ObjectType::Tree, &tree(&vec![("100644", "f".to_string(), blob)])).unwrap();
+        for _ in 0..depth {
+            folder = odb.write(ObjectType::Tree, &tree(&vec![("40000", "d".to_string(), folder)])).unwrap();
+        }
+        let text = format!(
+            "tree {folder}\nauthor P <p@example.com> 1000000000 +0000\ncommitter P <p@example.com> 1000000000 +0000\n\nm\n"
+        );
+        let commit = odb.write(ObjectType::Commit, text.as_bytes()).unwrap();
+        let (lost, _) = answer(&repo, &[commit], &arrived, &[]);
+        assert_eq!(matches!(lost, Some(Lost::TooDeep(..))), is_refused, "{depth}: {lost:?}");
+        assert!(is_refused || lost.is_none(), "{lost:?}");
+    }
+}

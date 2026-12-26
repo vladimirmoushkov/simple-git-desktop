@@ -236,7 +236,7 @@ impl Git {
         first_remote: Option<&str>,
         authentication: Option<&AuthenticationProfiles>,
     ) -> Result<()> {
-        self.push_flavoured(location, branch, first_remote, Flavour::Plain, &Cancel::new(), authentication)
+        self.push_flavoured(location, branch, first_remote, Flavour::Plain, &Cancel::new(), authentication).map(drop)
     }
 
     /// Push with progress. Cancellable until every object has been sent; the remote then decides.
@@ -249,6 +249,20 @@ impl Git {
         cancel: &Cancel,
         authentication: Option<&AuthenticationProfiles>,
     ) -> Result<()> {
+        self.push_noticing(location, branch, first_remote, progress, cancel, authentication).map(drop)
+    }
+
+    /// The same, and says what the person has to know after it: large files that were pushed without their content, as
+    /// `lfs.allowincompletepush` allows.
+    pub fn push_noticing(
+        &self,
+        location: &RepositoryLocation,
+        branch: &str,
+        first_remote: Option<&str>,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+        authentication: Option<&AuthenticationProfiles>,
+    ) -> Result<Vec<String>> {
         self.push_flavoured(location, branch, first_remote, Flavour::Tracked(progress), cancel, authentication)
     }
 
@@ -260,7 +274,7 @@ impl Git {
         flavour: Flavour,
         cancel: &Cancel,
         authentication: Option<&AuthenticationProfiles>,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let progress = match flavour {
             Flavour::Tracked(progress) => progress,
             Flavour::Plain => None,
@@ -268,11 +282,18 @@ impl Git {
         let branch = &*self.branch_name(location, branch);
         let first_remote = first_remote.map(|name| self.remote_name(location, name, false));
         let first_remote = first_remote.as_deref();
+        // (outside of what is repeated, so that nothing is asked or sent twice)
+        let uploads = crate::lfs::upload::Uploads::default();
         crate::network_retry::repeating(cancel, progress, |progress| {
-            self.push_once(location, branch, first_remote, flavour.reporting(progress), cancel, authentication)
-        })
+            let flavour = flavour.reporting(progress);
+            crate::lfs::upload::rounds(self, location, progress, cancel, &uploads, || {
+                self.push_once(location, branch, first_remote, flavour, cancel, authentication, &uploads)
+            })
+        })?;
+        Ok(uploads.notices())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_once(
         &self,
         location: &RepositoryLocation,
@@ -281,6 +302,7 @@ impl Git {
         flavour: Flavour,
         cancel: &Cancel,
         authentication: Option<&AuthenticationProfiles>,
+        uploads: &crate::lfs::upload::Uploads,
     ) -> Result<()> {
         let (progress, lock_cancel) = match flavour {
             Flavour::Tracked(progress) => (progress, Some(cancel)),
@@ -294,7 +316,7 @@ impl Git {
             None,
             || {
                 if self.is_native() {
-                    return self.native_push(location, branch, first_remote, cancel, progress, authentication);
+                    return self.native_push(location, branch, first_remote, cancel, progress, authentication, uploads);
                 }
                 let directory = require_worktree(location)?;
                 let tracked = matches!(flavour, Flavour::Tracked(_));
@@ -344,33 +366,43 @@ impl Git {
         cancel: &Cancel,
         authentication: Option<&GitAuthentication>,
     ) -> Result<()> {
+        let uploads = crate::lfs::upload::Uploads::default();
         crate::network_retry::repeating(cancel, progress, |progress| {
-            self.in_write_lock_with_progress(location, WriteKind::RewriteRemote, cancel, progress, None, || {
-                cancel.check()?;
-                if self.is_native() {
-                    return self.native_rewrite_remote(location, rewrite, progress, cancel, authentication);
-                }
-                let directory = self.verify_remote_rewrite(location, rewrite)?;
-                cancel.check()?;
-                let args: Vec<String> = [
-                    "push".to_string(),
-                    "--progress".to_string(),
-                    format!("--force-with-lease={}:{}", rewrite.remote_ref, rewrite.expected_remote_commit),
-                    "--".to_string(),
-                    rewrite.remote.clone(),
-                    format!("{}:{}", rewrite.local_commit, rewrite.remote_ref),
-                ]
-                .into();
-                self.run_tracked_command(
-                    location,
-                    &directory,
-                    &args,
-                    TrackedOperation::Push,
-                    progress,
-                    Some(cancel),
-                    authentication,
-                    &[],
-                )
+            crate::lfs::upload::rounds(self, location, progress, cancel, &uploads, || {
+                self.in_write_lock_with_progress(location, WriteKind::RewriteRemote, cancel, progress, None, || {
+                    cancel.check()?;
+                    if self.is_native() {
+                        return self.native_rewrite_remote(
+                            location,
+                            rewrite,
+                            progress,
+                            cancel,
+                            authentication,
+                            &uploads,
+                        );
+                    }
+                    let directory = self.verify_remote_rewrite(location, rewrite)?;
+                    cancel.check()?;
+                    let args: Vec<String> = [
+                        "push".to_string(),
+                        "--progress".to_string(),
+                        format!("--force-with-lease={}:{}", rewrite.remote_ref, rewrite.expected_remote_commit),
+                        "--".to_string(),
+                        rewrite.remote.clone(),
+                        format!("{}:{}", rewrite.local_commit, rewrite.remote_ref),
+                    ]
+                    .into();
+                    self.run_tracked_command(
+                        location,
+                        &directory,
+                        &args,
+                        TrackedOperation::Push,
+                        progress,
+                        Some(cancel),
+                        authentication,
+                        &[],
+                    )
+                })
             })
         })
     }

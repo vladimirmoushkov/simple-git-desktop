@@ -1041,6 +1041,19 @@ pub(crate) fn whole_status(git: &Git, location: &RepositoryLocation) -> Result<R
     read_status_with(git, location, Rows::Read, &|| false)
 }
 
+/// [`whole_status`] of a checkout whose folder was moved away from the place that its repository names. `location` has the
+/// folder as it is now. The submodules in it have no rows: their `.git` files lead nowhere from there.
+pub(crate) fn whole_status_set_aside(git: &Git, location: &RepositoryLocation) -> Result<RepositoryStatus, Decline> {
+    read_status_with(git, location, Rows::ReadSetAside, &|| false)
+}
+
+/// The repository `git_directory` by itself, wherever its settings say that its working folder is, and also when nothing
+/// is there.
+pub(crate) fn open_without_folder(git_directory: &Path) -> Result<Repository, git2::Error> {
+    let flags = git2::RepositoryOpenFlags::NO_SEARCH | git2::RepositoryOpenFlags::BARE;
+    Repository::open_ext(git_directory, flags, std::iter::empty::<&std::ffi::OsStr>())
+}
+
 /// Whether a tracked file of the checkout changed: the rows of [`whole_status`] for tracked files, or only the first of
 /// them when it is certain. What is not tracked is not looked at, however much it is.
 pub(crate) fn tracked_status(git: &Git, location: &RepositoryLocation) -> Result<RepositoryStatus, Decline> {
@@ -1056,6 +1069,8 @@ enum Rows {
     Whole,
     /// As `Whole`, and no file is taken for unchanged before it was read.
     Read,
+    /// As `Read`, for a folder that is not where its repository says, and without its submodules.
+    ReadSetAside,
     /// As `Whole`, without untracked files; one row is enough ([`tracked_status`]).
     Tracked,
 }
@@ -1142,8 +1157,17 @@ fn read_status_from(
         }
         Some(index)
     };
-    let lease = git.engine().open(git, directory, location).or_decline("the repository cannot be opened")?;
-    let repo = lease.repository();
+    let (lease, moved);
+    let repo = if rows == Rows::ReadSetAside {
+        git.activate_search_paths()?;
+        moved = open_without_folder(git_directory)
+            .and_then(|mut repo| repo.set_workdir(directory, false).map(|()| repo))
+            .or_decline("the repository cannot be opened")?;
+        &moved
+    } else {
+        lease = git.engine().open(git, directory, location).or_decline("the repository cannot be opened")?;
+        lease.repository()
+    };
     if repo.is_bare()
         || repo.workdir().is_none_or(|w| !same_path(w, directory))
         || !same_path(repo.path(), git_directory)
@@ -1179,7 +1203,7 @@ fn read_status_from(
     match &index {
         Some(index) => {
             // (the whole status compares what is there beside a sparse checkout itself, below)
-            let sparse = !matches!(rows, Rows::Whole | Rows::Read)
+            let sparse = !matches!(rows, Rows::Whole | Rows::Read | Rows::ReadSetAside)
                 && config_bool(&config, "core.sparsecheckout") == Some(true)
                 && config_bool(&config, "sparse.expectfilesoutsideofpatterns") != Some(true);
             exceptions = index_exceptions(
@@ -1369,8 +1393,8 @@ fn read_status_from(
         )?
         .or_decline("the scan of the working folder answered nothing")?,
     };
-    if let (Rows::Whole | Rows::Read, Some(index)) = (rows, index.as_deref()) {
-        let every_file = rows == Rows::Read;
+    if let (Rows::Whole | Rows::Read | Rows::ReadSetAside, Some(index)) = (rows, index.as_deref()) {
+        let every_file = rows != Rows::Whole;
         add_unseen_edits(repo, directory, index, &config, &rules, every_file, &mut exceptions, &mut changes)?;
     }
     let mut scanned_unread: Vec<UnreadPath> = exceptions.unread[unread_before..].to_vec();
@@ -1485,8 +1509,8 @@ fn branch_state(
                 Ok(followed) => followed,
                 Err(Unclear::Rule { remote, what, rule }) => {
                     bad_rule = Some(format!(
-                        "The upstream of {branch_name} can't be shown: a {what} rule of the remote {remote} can't be used \
-                         ({rule}). Git stops at it too. Correct it in the repository's configuration, or remove it."
+                        "The upstream of {branch_name} can't be shown: the remote {remote} has an invalid {what} setting \
+                         ({rule}). Correct or remove it in the repository's configuration."
                     ));
                     None
                 }
@@ -1959,6 +1983,9 @@ fn collect_changes(
         let in_head = row.staged.as_ref().filter(|staged| staged.how != Delta::Added);
         let gitlink = index.and_then(|index| index.find(path)).is_some_and(|entry| entry.mode == 0o160000)
             || in_head.is_some_and(|staged| head_mode(&head_tree, path, staged) == 0o160000);
+        if gitlink && rows == Rows::ReadSetAside {
+            continue;
+        }
         // (with another executable bit or as another type it is changed, whatever its content)
         if verdict.is_none()
             && state.intersects(git2::Status::WT_MODIFIED | git2::Status::WT_TYPECHANGE)
@@ -3467,8 +3494,16 @@ pub(crate) struct TreeDelta {
 
 /// How many folders deep Git reads (`core.maxTreeDepth`'s default): a file under 2,048 folders is read, one under 2,049
 /// stops Git with an error, and so it does this read. The limit is Git's default: a `core.maxTreeDepth` setting is not
-/// read (a deeper limit is refused here; a lower one is not applied).
-const MAX_TREE_DEPTH: usize = 2048;
+/// read (a deeper limit is refused here; a lower one is not applied). libgit2 has the same number, `GIT_TREE_MAX_DEPTH`.
+pub(crate) const MAX_TREE_DEPTH: usize = 2048;
+
+/// Refuses a folder that lies `depth` folders below the root, when that is deeper than Git reads.
+pub(crate) fn check_tree_depth(depth: usize) -> Result<(), String> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(format!("exceeded maximum allowed tree depth ({MAX_TREE_DEPTH} folders)"));
+    }
+    Ok(())
+}
 
 /// The changed files between two trees (`before` None: an empty one), sorted by path, as libgit2's tree comparison with
 /// type changes lists them, but opening only the folders whose tree id differs: a commit that touches one file of a
@@ -3529,9 +3564,7 @@ pub(crate) fn tree_deltas(repo: &Repository, before: Option<Oid>, after: Oid) ->
         pending.push(Pair { prefix: Vec::new(), old: before, new: Some(after), depth: 0 });
     }
     while let Some(Pair { prefix, old, new, depth }) = pending.pop() {
-        if depth > MAX_TREE_DEPTH {
-            return Err("fatal: exceeded maximum allowed tree depth".to_string());
-        }
+        check_tree_depth(depth).map_err(|error| format!("fatal: {error}"))?;
         let (before, after) = (entries(repo, old)?, entries(repo, new)?);
         for name in before.keys().chain(after.keys().filter(|name| !before.contains_key(*name))) {
             let path = join(&prefix, name);

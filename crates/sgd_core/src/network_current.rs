@@ -43,12 +43,15 @@ impl<'a> Current<'a> {
         has_tables(self.repo.commondir())
     }
 
-    /// A loose reference with a name that no reference can have. Git fetches nothing while there is one, and names it. A file or
-    /// folder that begins with a dot or ends with `.lock` is none of its references. (`tests/native_offered_names.rs`)
+    /// The first reference with a name that no reference can have. Git fetches nothing while there is one, and names it. A file or
+    /// folder that begins with a dot or ends with `.lock` is none of its references; a line of `packed-refs` with such a name
+    /// is one. (`tests/native_offered_names.rs`)
     pub fn impossible(&self) -> Option<&str> {
+        let listed = self.listed.as_ref()?;
         let ignored = |name: &str| name.split('/').any(|part| part.starts_with('.') || part.ends_with(".lock"));
-        let mut names = self.listed.iter().flat_map(|listed| &listed.loose).map(String::as_str);
-        names.find(|name| !git2::Reference::is_valid_name(name) && !ignored(name))
+        let loose = listed.loose.iter().map(String::as_str).filter(|name| !ignored(name));
+        let names = loose.chain(listed.packed.keys().map(String::as_str));
+        names.filter(|name| !git2::Reference::is_valid_name(name)).min()
     }
 
     /// The object the reference `name` leads to; `None` when there is no such reference. One that cannot be read is an error.
@@ -104,38 +107,59 @@ impl<'a> Current<'a> {
 
 /// The first loose reference, by name, that Git's fetch calls a bad object: its file is empty or holds no id, or the object is
 /// not there. (A symbolic one that leads nowhere is none, and one that leads to a missing object is.) What cannot be listed is
-/// not judged here. (`tests/native_broken_loose.rs`)
-pub(crate) fn broken(repo: &Repository) -> Option<String> {
+/// not judged here. (`tests/native_broken_loose.rs`) An error when another program holds one of the files: it may be a good one.
+pub(crate) fn broken(repo: &Repository) -> Result<Option<String>> {
     let common = repo.commondir();
-    if has_tables(common) {
-        return None;
-    }
     let mut names = HashSet::new();
-    walk(&common.join("refs"), "refs", false, &mut names)?;
+    if has_tables(common) || walk(&common.join("refs"), "refs", false, &mut names).is_none() {
+        return Ok(None);
+    }
     let mut names: Vec<String> = names.into_iter().filter(|name| git2::Reference::is_valid_name(name)).collect();
     names.sort_unstable();
-    let (ids, odb) = (Format::of(repo).ok()?, repo.odb().ok()?);
-    names.into_iter().find(|name| {
-        let content = match std::fs::read(common.join(name)) {
-            Ok(content) => content,
+    let (Ok(ids), Ok(odb)) = (Format::of(repo), repo.odb()) else { return Ok(None) };
+    for name in names {
+        let is_broken = match crate::held_file::read(common.join(&name)) {
+            Ok(content) => leads_nowhere(repo, &odb, ids, &name, &content),
             // deleted or packed meanwhile: no loose one any more
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) if crate::native_patch::held_by_another(&error) => {
+                return Err(held(&name, " Nothing was fetched."));
+            }
             // (one that may not be read is a bad one for Git, too)
-            Err(_) => return true,
+            Err(_) => true,
         };
-        let id = if content.starts_with(b"ref:") {
-            match repo.refname_to_id(name) {
-                Ok(id) if !id.is_zero() => id,
-                _ => return false,
-            }
-        } else {
-            match id_in(&content, ids) {
-                Some(id) => id,
-                None => return true,
-            }
-        };
-        !odb.exists(id)
-    })
+        if is_broken {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
+/// What a fetch, a pull or a push says of a reference whose file another program holds for good.
+fn held(name: &str, also: &str) -> anyhow::Error {
+    git_error(
+        format!(
+            "fatal: cannot read {name}: another program holds its file in the repository's folder open.{also} Try again in a \
+             moment."
+        ),
+        128,
+    )
+}
+
+/// Whether Git calls the reference `name` with this file a bad object.
+fn leads_nowhere(repo: &Repository, odb: &git2::Odb<'_>, ids: Format, name: &str, content: &[u8]) -> bool {
+    let id = if content.starts_with(b"ref:") {
+        match repo.refname_to_id(name) {
+            Ok(id) if !id.is_zero() => id,
+            _ => return false,
+        }
+    } else {
+        match id_in(content, ids) {
+            Some(id) => id,
+            None => return true,
+        }
+    };
+    !odb.exists(id)
 }
 
 /// The id in the file of a reference, as Git reads it: at the start, and nothing or a blank after it.
@@ -217,8 +241,12 @@ fn asked<T>(repo: &Repository, name: &str, ask: impl Fn() -> std::result::Result
     if answer.is_err() && !has_tables(common) {
         // (waits for a program that holds one of the files for a moment, as Windows allows; then once more)
         packed::can_be_read(common)?;
-        if !file.is_dir() && packed::patiently(|| std::fs::read(&file)).is_ok() {
-            answer = ask();
+        if !file.is_dir() {
+            match crate::held_file::read(&file) {
+                Ok(_) => answer = ask(),
+                Err(error) if crate::native_patch::held_by_another(&error) => return Err(held(name, "")),
+                Err(_) => {}
+            }
         }
     }
     match answer {

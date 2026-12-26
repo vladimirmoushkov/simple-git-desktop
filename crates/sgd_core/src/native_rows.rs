@@ -414,14 +414,33 @@ impl<'a> Folders<'a> {
     }
 
     fn kind(&mut self, folder: &str) -> Kind {
-        if folder.is_empty() {
-            return Kind::Folder;
-        }
         if let Some(known) = self.kinds.get(folder) {
             return *known;
         }
+        // up to the nearest folder that is known, then down again (no function that calls itself: a path has any depth)
+        let mut unknown = Vec::new();
+        let mut at = folder;
+        let mut kind = loop {
+            if at.is_empty() {
+                break Kind::Folder;
+            }
+            if let Some(known) = self.kinds.get(at) {
+                break *known;
+            }
+            unknown.push(at);
+            at = at.rsplit_once('/').map_or("", |(parent, _)| parent);
+        };
+        for folder in unknown.into_iter().rev() {
+            kind = self.kind_in(folder, kind);
+            self.kinds.insert(folder.to_string(), kind);
+        }
+        kind
+    }
+
+    /// What `folder` is, when the folder it lies in is `above`.
+    fn kind_in(&mut self, folder: &str, above: Kind) -> Kind {
         let (parent, name) = folder.rsplit_once('/').unwrap_or(("", folder));
-        let kind = match self.kind(parent) {
+        match above {
             Kind::Folder => match std::fs::symlink_metadata(self.directory.join(folder)) {
                 Ok(found) if found.is_dir() && !crate::native::is_reparse_point(&self.directory.join(folder)) => {
                     Kind::Folder
@@ -433,9 +452,7 @@ impl<'a> Folders<'a> {
                 _ => Kind::Unknown,
             },
             other => other,
-        };
-        self.kinds.insert(folder.to_string(), kind);
-        kind
+        }
     }
 
     /// Whether the folder lists the name (with `core.ignorecase` in any capitals). None: it can't be read.

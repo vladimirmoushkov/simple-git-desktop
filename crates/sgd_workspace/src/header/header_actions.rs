@@ -41,7 +41,7 @@ use super::repository_registry::WorktreeRules;
 use crate::commands::{CommandHandler, CommandRegistry, repository_commands as ids};
 use crate::dialogs::{DialogModel, DialogService};
 use crate::operations::{
-    GitOperationProgress, OperationError, OperationEvent, OperationHandle, OperationOptions, OperationTracker,
+    Beside, GitOperationProgress, OperationError, OperationEvent, OperationHandle, OperationOptions, OperationTracker,
 };
 use crate::platform::{FilePicker, OsFamily};
 use crate::selectors::{BranchItem, RepositoryItem, WorktreeItem};
@@ -162,13 +162,29 @@ impl HeaderGates {
         self.has_session(cx) && !self.is_opening(cx) && !self.is_writing(cx)
     }
 
+    /// `ready` for a write that may start while large files come for another one.
+    fn ready_beside(&self, what: Beside, cx: &App) -> bool {
+        self.has_session(cx)
+            && !self.is_opening(cx)
+            && self.operations.upgrade().is_some_and(|tracker| tracker.read(cx).holds_off(what).is_none())
+    }
+
     pub fn not_ready_reason(&self, cx: &App) -> Option<String> {
+        self.not_ready_for(None, cx)
+    }
+
+    fn not_ready_for(&self, what: Option<Beside>, cx: &App) -> Option<String> {
         if !self.has_session(cx) {
             Some("Open a repository first".into())
         } else if self.is_opening(cx) {
             Some("Wait for the checkout to open".into())
-        } else if self.is_writing(cx) {
-            Some("Wait for the running Git operation to finish".into())
+        } else if let Some(tracker) = self.operations.upgrade() {
+            let tracker = tracker.read(cx);
+            match what {
+                Some(what) => tracker.holds_off(what),
+                None => tracker.writing_reason(),
+            }
+            .map(str::to_string)
         } else {
             None
         }
@@ -190,8 +206,8 @@ impl HeaderGates {
             })
     }
 
-    fn branches_blocked(&self, cx: &App) -> Option<String> {
-        if let Some(reason) = self.not_ready_reason(cx) {
+    fn branches_blocked(&self, what: Option<Beside>, cx: &App) -> Option<String> {
+        if let Some(reason) = self.not_ready_for(what, cx) {
             return Some(reason);
         }
         let session = self.session(cx)?;
@@ -247,7 +263,7 @@ impl HeaderGates {
             ids::SWITCH_BRANCH => {
                 self.ready(cx) && self.can_use_branches(cx) && branch.is_none_or(|item| !item.item.is_current)
             }
-            ids::NEW_BRANCH => self.ready(cx) && self.can_use_branches(cx),
+            ids::NEW_BRANCH => self.ready_beside(Beside::NewBranch, cx) && self.can_use_branches(cx),
             ids::MERGE_BRANCH => self.can_edit_history(cx) && branch.is_none_or(|item| !item.item.is_current),
             ids::DELETE_BRANCH => {
                 self.ready(cx)
@@ -264,7 +280,7 @@ impl HeaderGates {
                 !self.is_writing(cx) && (matches!(row, Some(RowTarget::Repository(_))) || self.has_session(cx))
             }
             ids::REPOSITORY_SETTINGS => matches!(row, Some(RowTarget::Repository(item)) if !item.is_missing),
-            ids::FETCH => self.ready(cx) && sync.can_fetch(),
+            ids::FETCH => self.ready_beside(Beside::Fetch, cx) && sync.can_fetch(),
             ids::PULL => self.ready(cx) && sync.can_pull(),
             ids::PUSH => self.ready(cx) && sync.can_push(),
             ids::REWRITE_REMOTE => self.ready(cx) && sync.can_rewrite(),
@@ -280,8 +296,9 @@ impl HeaderGates {
         }
         let sync = self.sync.borrow();
         match command {
-            ids::SWITCH_BRANCH | ids::NEW_BRANCH | ids::DELETE_BRANCH => self.branches_blocked(cx),
-            ids::MERGE_BRANCH => self.branches_blocked(cx).or_else(|| {
+            ids::SWITCH_BRANCH | ids::DELETE_BRANCH => self.branches_blocked(None, cx),
+            ids::NEW_BRANCH => self.branches_blocked(Some(Beside::NewBranch), cx),
+            ids::MERGE_BRANCH => self.branches_blocked(None, cx).or_else(|| {
                 self.session(cx)
                     .is_some_and(|session| session.status.branch.is_none())
                     .then(|| "Switch to a branch to merge into it".to_string())
@@ -294,7 +311,7 @@ impl HeaderGates {
             ids::REMOVE_REPOSITORY => {
                 self.is_writing(cx).then(|| "Wait for the running Git operation to finish".to_string())
             }
-            ids::FETCH => self.not_ready_reason(cx).or_else(|| sync.fetch_blocked.clone()),
+            ids::FETCH => self.not_ready_for(Some(Beside::Fetch), cx).or_else(|| sync.fetch_blocked.clone()),
             ids::PULL => self.not_ready_reason(cx).or_else(|| sync.pull_blocked.clone()),
             ids::PUSH => self.not_ready_reason(cx).or_else(|| sync.push_blocked.clone()),
             ids::REWRITE_REMOTE => self.not_ready_reason(cx).or_else(|| sync.rewrite_blocked.clone()),
@@ -461,8 +478,25 @@ impl HeaderActions {
         self.workspace.read(cx).clock().clone()
     }
 
+    /// A write that runs does not let one with `options` start.
+    fn holds_off_start(&self, options: OperationOptions, cx: &App) -> bool {
+        let tracker = self.operations.read(cx);
+        match options.beside {
+            Some(what) => tracker.holds_off(what).is_some(),
+            None => tracker.is_writing(),
+        }
+    }
+
     pub(super) fn is_writing(&self, cx: &App) -> bool {
         self.operations.read(cx).is_writing()
+    }
+
+    /// [`Self::show_notice`], with what a row without room for it says instead.
+    pub(super) fn show_shortened(&self, text: &str, short: Option<SharedString>, cx: &mut App) {
+        self.show_notice(text, cx);
+        if let Some(short) = short {
+            self.operations.update(cx, |tracker, cx| tracker.shorten_notice(text, short, cx));
+        }
     }
 
     pub(super) fn show_notice(&self, text: &str, cx: &mut App) {
@@ -556,11 +590,16 @@ impl HeaderActions {
 
     /// After a dialog: the checkout must still be open and nothing may be writing; says why otherwise.
     pub(super) fn can_still_write(&self, before: &WorkspaceSession, cx: &mut App) -> bool {
+        self.can_still_start(before, OperationOptions::WRITE, cx)
+    }
+
+    /// `can_still_write` for a write that may start beside a download (`options`).
+    pub(super) fn can_still_start(&self, before: &WorkspaceSession, options: OperationOptions, cx: &mut App) -> bool {
         if !self.same_checkout(before, cx) {
             self.show_notice(CHECKOUT_CHANGED, cx);
             return false;
         }
-        if self.is_writing(cx) {
+        if self.holds_off_start(options, cx) {
             self.show_notice(BLOCKED_BY_WRITE, cx);
             return false;
         }
@@ -608,7 +647,7 @@ impl HeaderActions {
         cx: &mut Context<Self>,
     ) -> Task<bool> {
         let session = self.session(cx);
-        if self.is_writing(cx) {
+        if self.holds_off_start(options, cx) {
             self.show_notice(BLOCKED_BY_WRITE, cx);
             return Task::ready(false);
         }
@@ -660,7 +699,7 @@ impl HeaderActions {
         cx: &mut Context<Self>,
     ) -> Task<bool> {
         let session = self.session(cx);
-        if self.is_writing(cx) {
+        if self.holds_off_start(options, cx) {
             self.show_notice(BLOCKED_BY_WRITE, cx);
             return Task::ready(false);
         }

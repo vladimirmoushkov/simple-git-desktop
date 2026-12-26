@@ -13,7 +13,7 @@ use sgd_core::{CHERRY_PICK_IN_PROGRESS, MERGE_IN_PROGRESS};
 
 use crate::header::operation_line;
 
-use crate::operations::{NoticeAction, OperationTracker};
+use crate::operations::{NoticeAction, Operation, OperationTracker};
 use crate::workflow::{WorkspaceController, unread_notice, unread_short};
 
 /// C#: `StatusMode`.
@@ -194,7 +194,9 @@ impl StatusViewModel {
         let current = tracker.current();
         let busy = current.is_some_and(|operation| tracker.is_progress_visible() && operation.is_running());
         let error = tracker.error();
-        let mode = if error.is_some() && (!busy || current.is_some_and(|operation| operation.options().background)) {
+        // (an error of what was done beside a download is not kept back until the download is over)
+        let waits = |operation: &Operation| operation.options().background || operation.download().is_some();
+        let mode = if error.is_some() && (!busy || current.is_some_and(waits)) {
             StatusMode::Error
         } else if busy {
             StatusMode::Busy
@@ -222,7 +224,8 @@ impl StatusViewModel {
             mode,
             idle_text,
             has_notice: notice.is_some(),
-            idle_short: notice.as_ref().zip(session).and_then(|(notice, session)| {
+            idle_short: tracker.notice_short().cloned().or_else(|| {
+                let (notice, session) = notice.as_ref().zip(session)?;
                 let long = unread_notice(&session.status)?;
                 (long == notice.as_ref()).then(|| unread_short(&session.status)).flatten().map(SharedString::from)
             }),

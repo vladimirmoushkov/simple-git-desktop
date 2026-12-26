@@ -34,16 +34,23 @@ pub const CLEAR_LINES: &str = "changes.clearLines";
 
 pub fn register(registry: &mut CommandRegistry) -> Result<()> {
     let (write, needs) = (CommandFlags::WRITE, CommandFlags::NEEDS_WORKSPACE);
-    registry
-        .register(CommandSpec::new(STAGE_ALL, "Stage all").description("Stage all").icon("IconPlus").flags(write))?;
     registry.register(
-        CommandSpec::new(UNSTAGE_ALL, "Unstage all").description("Unstage all").icon("IconMinus").flags(write),
+        CommandSpec::new(STAGE_ALL, "Stage all")
+            .description("Stage all")
+            .icon("IconPlus")
+            .flags(write | CommandFlags::STAGES),
+    )?;
+    registry.register(
+        CommandSpec::new(UNSTAGE_ALL, "Unstage all")
+            .description("Unstage all")
+            .icon("IconMinus")
+            .flags(write | CommandFlags::STAGES),
     )?;
     registry.register(
         CommandSpec::new(STAGE_SELECTED, "Stage selected files")
             .description("Stage the selected files")
             .icon("IconPlus")
-            .flags(write)
+            .flags(write | CommandFlags::STAGES)
             .access_key('S')
             .access_scope("changes-menu"),
     )?;
@@ -51,14 +58,21 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
         CommandSpec::new(UNSTAGE_SELECTED, "Unstage selected files")
             .description("Unstage the selected files")
             .icon("IconMinus")
-            .flags(write)
+            .flags(write | CommandFlags::STAGES)
             .access_key('U')
             .access_scope("changes-menu"),
     )?;
-    registry
-        .register(CommandSpec::new(STAGE_FILE, "Stage").description("Stage this file").icon("IconPlus").flags(write))?;
     registry.register(
-        CommandSpec::new(UNSTAGE_FILE, "Unstage").description("Unstage this file").icon("IconMinus").flags(write),
+        CommandSpec::new(STAGE_FILE, "Stage")
+            .description("Stage this file")
+            .icon("IconPlus")
+            .flags(write | CommandFlags::STAGES),
+    )?;
+    registry.register(
+        CommandSpec::new(UNSTAGE_FILE, "Unstage")
+            .description("Unstage this file")
+            .icon("IconMinus")
+            .flags(write | CommandFlags::STAGES),
     )?;
     registry.register(
         CommandSpec::new(SELECT_ALL, "Select all")
@@ -72,7 +86,7 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
         CommandSpec::new(COMMIT, "Commit")
             .description("Commit the staged files")
             .gesture("Primary+Enter")
-            .flags(write)
+            .flags(write | CommandFlags::COMMITS)
             .access_key('m')
             .access_scope("composer"),
     )?;
@@ -91,37 +105,37 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
         CommandSpec::new(STAGE_LINE, "Stage line")
             .description("Stage just this line and leave other selected lines for later")
             .icon("IconPlus")
-            .flags(write),
+            .flags(write | CommandFlags::STAGES),
     )?;
     registry.register(
         CommandSpec::new(UNSTAGE_LINE, "Unstage line")
             .description("Unstage just this line and leave other selected lines for later")
             .icon("IconMinus")
-            .flags(write),
+            .flags(write | CommandFlags::STAGES),
     )?;
     registry.register(
         CommandSpec::new(STAGE_LINES, "Stage selected lines")
             .description("Stage the lines selected in the comparison (Enter)")
             .icon("IconPlus")
-            .flags(write),
+            .flags(write | CommandFlags::STAGES),
     )?;
     registry.register(
         CommandSpec::new(UNSTAGE_LINES, "Unstage selected lines")
             .description("Unstage the lines selected in the comparison (Enter)")
             .icon("IconMinus")
-            .flags(write),
+            .flags(write | CommandFlags::STAGES),
     )?;
     registry.register(
         CommandSpec::new(STAGE_HUNK, "Stage hunk")
             .description("Stage every change of this hunk")
             .icon("IconPlus")
-            .flags(write),
+            .flags(write | CommandFlags::STAGES),
     )?;
     registry.register(
         CommandSpec::new(UNSTAGE_HUNK, "Unstage hunk")
             .description("Unstage every change of this hunk")
             .icon("IconMinus")
-            .flags(write),
+            .flags(write | CommandFlags::STAGES),
     )?;
     registry.register(
         CommandSpec::new(CLEAR_LINES, "Clear line selection")

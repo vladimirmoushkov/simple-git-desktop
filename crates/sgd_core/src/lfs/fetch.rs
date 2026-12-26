@@ -2,14 +2,14 @@
 //! that is not the object gets its name. No working file, index or reference is touched. What arrived stays in the store when
 //! others fail or the person stops, and a next try asks only for what is missing.
 
-use super::batch::{self, Action, Answer};
-use super::http::{Client, NoBatch, Response, Trouble, with_note};
+use super::asking::{self, NoAddresses};
+use super::batch::{self, Action, Answer, Way};
+use super::http::{Client, Response, Trouble, with_note};
 use super::part::Part;
 use super::pointer::Pointer;
 use super::store::{Seen, Store};
 use crate::Cancel;
 use crate::native_write::{flush, sharing};
-use crate::process::git_error;
 use anyhow::Result;
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read};
@@ -19,11 +19,11 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 pub(crate) const MOST_AT_ONCE: usize = 8;
-const MOST_TRIES: u32 = 3;
+pub(super) const MOST_TRIES: u32 = 3;
 const PIECE: usize = 1024 * 1024;
-const LONGEST_WAIT: u64 = 60;
+pub(super) const LONGEST_WAIT: u64 = 60;
 /// A link that ends within this time is not begun with.
-const TOO_SHORT: Duration = Duration::from_secs(5);
+pub(super) const TOO_SHORT: Duration = Duration::from_secs(5);
 
 /// An object that is not in the store, and the file to name for it.
 #[derive(Debug, Clone)]
@@ -90,8 +90,8 @@ enum Next {
     Nothing,
 }
 
-/// Why an object did not arrive.
-enum Lost {
+/// Why an object did not arrive, here or there.
+pub(super) enum Lost {
     /// Another try, with a new address, after so many seconds (None: as we like).
     Again(String, Option<u64>),
     /// Its link had run out: that is no failed try.
@@ -170,7 +170,8 @@ impl Drop for Turn<'_> {
         }
         drop(queue);
         if std::thread::panicking() {
-            self.fetch.end(self.fetch.said("the download ended because of a fault in Simple Git Desktop"));
+            self.fetch
+                .end(asking::said(self.fetch.client, "the download ended because of a fault in Simple Git Desktop"));
         }
     }
 }
@@ -247,58 +248,34 @@ impl Fetch<'_> {
 
     fn ask(&self, items: Vec<Item>) {
         let objects: Vec<Pointer> = items.iter().map(|item| self.wanted[item.at].pointer.clone()).collect();
-        let body = batch::question(&objects, self.reference);
-        let mut tries = 0;
-        let text = loop {
-            if self.stops() {
-                return;
-            }
-            tries += 1;
-            let (error, wait) = match self.client.batch(&body) {
-                Ok(text) => break text,
-                Err(NoBatch::Trouble(Trouble::Cancelled)) => return,
-                Err(NoBatch::Trouble(Trouble::Lost)) => (self.said("the connection to it was lost"), None),
-                Err(NoBatch::Trouble(Trouble::Silent)) => return self.end(self.said("it does not answer")),
-                Err(NoBatch::Trouble(Trouble::Final(error))) => return self.end(error),
-                Err(NoBatch::Failed(failed)) => match (failed.status, failed.wait) {
-                    (429, Some(wait)) if wait <= LONGEST_WAIT => (failed.error, Some(wait)),
-                    (429, Some(wait)) => {
-                        return self.end(failed.error.context(format!("The server asks to wait {wait} seconds")));
-                    }
-                    (429 | 502 | 503 | 504, _) => (failed.error, None),
-                    (413, _) if items.len() > 1 && !self.queue().was_halved => {
-                        let mut queue = self.queue();
-                        queue.was_halved = true;
-                        queue.at_a_time = items.len().div_ceil(2);
-                        queue.unasked.extend(items);
-                        return;
-                    }
-                    _ => return self.end(failed.error),
-                },
-            };
-            if tries >= MOST_TRIES {
-                return self.end(error);
-            }
-            if !self.pause(wait, tries) {
-                return;
-            }
-        };
-        let answers = match batch::answers(&text, &objects, SystemTime::now()) {
+        let stops = || self.stops();
+        let wait = |seconds, tries| self.pause(seconds, tries);
+        let answers = match asking::addresses(self.client, Way::Down, &objects, self.reference, &stops, &wait) {
             Ok(answers) => answers,
-            Err(why) => return self.end(self.said(why)),
+            Err(NoAddresses::Over) => return,
+            Err(NoAddresses::TooMany(error)) => {
+                let mut queue = self.queue();
+                if queue.was_halved {
+                    drop(queue);
+                    return self.end(error);
+                }
+                queue.was_halved = true;
+                queue.at_a_time = items.len().div_ceil(2);
+                queue.unasked.extend(items);
+                return;
+            }
+            Err(NoAddresses::End(error)) => return self.end(error),
         };
         let mut queue = self.queue();
         for (item, answer) in items.into_iter().zip(answers) {
             match answer {
-                Answer::Get(action) => queue.ready.push_back((item, action)),
+                Answer::Go { action, .. } => queue.ready.push_back((item, action)),
+                // (only said of an upload)
+                Answer::There => queue.failed.push((item.at, "the server did not say where it is".to_string())),
                 Answer::Refused { code, message } => queue.failed.push((item.at, self.client.reason(code, message))),
                 Answer::Unusable(why) => queue.failed.push((item.at, why.to_string())),
             }
         }
-    }
-
-    fn said(&self, what: &str) -> anyhow::Error {
-        git_error(format!("fatal: Git LFS: {}: {what}.", self.client.host()), 128)
     }
 
     fn done(&self, mut item: Item, got: std::result::Result<Option<Seen>, Lost>) {
@@ -455,7 +432,7 @@ impl Fetch<'_> {
     }
 }
 
-fn is_for_the_person(error: &anyhow::Error) -> bool {
+pub(super) fn is_for_the_person(error: &anyhow::Error) -> bool {
     crate::untrusted_certificate(error).is_some()
         || crate::certificate_changed(error).is_some()
         || crate::network_refused(error).is_some()

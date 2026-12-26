@@ -5,7 +5,10 @@
 //! has its own Git LFS, so the program need not be installed. A setting that names another program is the person's own
 //! filter, which is not run and not replaced by ours.
 
+use crate::config_value::Choose;
+use crate::native_write::config_text;
 use crate::{Git, config_value};
+use anyhow::Result;
 use git2::Config;
 
 /// The value of the `filter` attribute this is about.
@@ -88,6 +91,22 @@ pub(crate) fn other_transfer(config: &Config) -> Option<String> {
         }
     }
     None
+}
+
+/// `lfs.concurrenttransfers`: how many large files come or go at a time.
+pub(crate) fn transfers_at_once(config: &Config) -> Option<usize> {
+    let set = config_value::setting(config, "lfs.concurrenttransfers").ok()??;
+    usize::try_from(set.number().ok()?).ok().filter(|number| *number > 0)
+}
+
+/// The setting by which git-lfs stops a push of files that somebody else has locked (`lfs.locksverify`), when it says yes:
+/// its name. One for the address `url` counts before the general one, and that before the repository's `.lfsconfig`.
+pub(crate) fn verifies_locks(config: &Config, lfsconfig: Option<&[u8]>, url: &str) -> Result<Option<String>> {
+    if let Some(set) = crate::network_policy::lfs_settings(config, url, "locksverify")?.pop() {
+        return Ok(set.flag().refused()?.then(|| set.name.clone()));
+    }
+    let of_repository = lfsconfig.and_then(|text| config_text::value_of(text, "lfs.locksverify").ok().flatten());
+    Ok(of_repository.filter(|value| is_true(value)).map(|_| "lfs.locksverify in .lfsconfig".to_string()))
 }
 
 /// `lfs.skipdownloaderrors`: a file whose content can't be had gets its pointer.

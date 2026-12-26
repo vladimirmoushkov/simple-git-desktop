@@ -1,0 +1,368 @@
+//! Very deep folders. Git reads a file under 2,048 folders and no deeper one (`core.maxTreeDepth`), and so does the app: what
+//! is at the limit works on a thread with half a megabyte of stack, the smallest that a background job gets on any system,
+//! and what is one folder deeper is refused by name with nothing changed. An index is read however deep its paths are.
+
+mod common;
+
+use common::Sandbox;
+use git2::{ObjectType, Oid, Repository};
+use sgd_core::Cancel;
+use std::path::{Path, PathBuf};
+
+const DEEPEST: usize = 2_048;
+const STACK: usize = 512 * 1024;
+const REFUSED: &str = "exceeded maximum allowed tree depth";
+
+fn entry(out: &mut Vec<u8>, mode: &str, name: &str, id: Oid) {
+    out.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+    out.extend_from_slice(id.as_bytes());
+}
+
+/// The trees of a file `f` under `depth` folders `d`, from the innermost to the root.
+fn chain(repo: &Repository, depth: usize, text: &str) -> Vec<Oid> {
+    let odb = repo.odb().unwrap();
+    let mut row = Vec::new();
+    entry(&mut row, "100644", "f", odb.write(ObjectType::Blob, text.as_bytes()).unwrap());
+    let mut ids = vec![odb.write(ObjectType::Tree, &row).unwrap()];
+    for _ in 0..depth {
+        row.clear();
+        entry(&mut row, "40000", "d", *ids.last().unwrap());
+        ids.push(odb.write(ObjectType::Tree, &row).unwrap());
+    }
+    ids
+}
+
+fn commit(repo: &Repository, tree: Oid, parents: &[Oid], branch: &str) -> Oid {
+    let mut text = format!("tree {tree}\n");
+    for parent in parents {
+        text += &format!("parent {parent}\n");
+    }
+    text += "author T <t@example.com> 1700000000 +0000\ncommitter T <t@example.com> 1700000000 +0000\n\nx\n";
+    let id = repo.odb().unwrap().write(ObjectType::Commit, text.as_bytes()).unwrap();
+    repo.reference(&format!("refs/heads/{branch}"), id, true, "").unwrap();
+    id
+}
+
+/// An index file with the one file under `depth` folders, with the trees of it or without. (Its checksum is zero, as with
+/// `index.skipHash`.)
+fn index_file(depth: usize, trees: Option<&[Oid]>, blob: Oid) -> Vec<u8> {
+    let path = "d/".repeat(depth) + "f";
+    let mut bytes = b"DIRC\0\0\0\x02\0\0\0\x01".to_vec();
+    bytes.extend_from_slice(&[0; 24]);
+    bytes.extend_from_slice(&0o100644_u32.to_be_bytes());
+    bytes.extend_from_slice(&[0; 12]);
+    bytes.extend_from_slice(blob.as_bytes());
+    bytes.extend_from_slice(&(path.len().min(0xfff) as u16).to_be_bytes());
+    bytes.extend_from_slice(path.as_bytes());
+    bytes.resize(bytes.len() + 8 - (62 + path.len()) % 8, 0);
+    if let Some(trees) = trees {
+        let mut names = Vec::new();
+        for level in (0..=depth).rev() {
+            names.extend_from_slice(if level == depth { b"\0" } else { b"d\0" });
+            names.extend_from_slice(format!("1 {}\n", u8::from(level > 0)).as_bytes());
+            names.extend_from_slice(trees[level].as_bytes());
+        }
+        bytes.extend_from_slice(b"TREE");
+        bytes.extend_from_slice(&(names.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&names);
+    }
+    bytes.extend_from_slice(&[0; 20]);
+    bytes
+}
+
+struct Fixture {
+    /// Has `base` (one file), and `main` and `other`, each with a file under the folders; `base` is checked out.
+    work: PathBuf,
+    depth: usize,
+    trees: Vec<Oid>,
+    blob: Oid,
+}
+
+fn fixture(sandbox: &Sandbox, depth: usize) -> Fixture {
+    let work = sandbox.init("work");
+    let repo = Repository::open(&work).unwrap();
+    let blob = repo.odb().unwrap().write(ObjectType::Blob, b"one\n").unwrap();
+    let mut row = Vec::new();
+    entry(&mut row, "100644", "a", blob);
+    let base = commit(&repo, repo.odb().unwrap().write(ObjectType::Tree, &row).unwrap(), &[], "base");
+    let trees = chain(&repo, depth, "one\n");
+    commit(&repo, *trees.last().unwrap(), &[base], "main");
+    let other = chain(&repo, depth, "two\n");
+    commit(&repo, *other.last().unwrap(), &[base], "other");
+    repo.set_head("refs/heads/base").unwrap();
+    repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force())).unwrap();
+    Fixture { work, depth, trees, blob }
+}
+
+/// What `job` says on a thread with a small stack.
+fn on_a_small_stack<T: Send>(job: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new().stack_size(STACK).spawn_scoped(scope, job).unwrap().join().expect("it ended well")
+    })
+}
+
+fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
+    let output = common::command().current_dir(folder).env("LC_ALL", "C").args(args).output().unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    if output.status.success() { Ok(text(&output.stdout)) } else { Err(text(&output.stderr)) }
+}
+
+fn native() -> sgd_core::Git {
+    common::native(Vec::new())
+}
+
+/// The result is the one Git has at this depth: fine at the limit, and one folder deeper the refusal.
+fn check(what: &str, depth: usize, result: Result<(), String>, wrong: &mut Vec<String>) {
+    println!("EVIDENCE|{what}|{depth}|{result:?}");
+    let is_right = match &result {
+        Ok(()) => depth <= DEEPEST,
+        Err(text) => depth > DEEPEST && text.contains(REFUSED),
+    };
+    if !is_right {
+        wrong.push(format!("{what}, {depth} folders: {result:?}"));
+    }
+}
+
+type Library = (&'static str, fn(&Fixture, &Repository) -> Result<(), git2::Error>);
+
+const LIBRARY: &[Library] = &[
+    ("the trees of an index written", |f, r| {
+        std::fs::write(r.path().join("index"), index_file(f.depth, None, f.blob)).unwrap();
+        r.index()?.write_tree().map(|id| assert_eq!(id, *f.trees.last().unwrap()))
+    }),
+    ("a tree read into an index", |f, r| git2::Index::new()?.read_tree(&r.find_tree(*f.trees.last().unwrap())?)),
+    ("a walk", |f, r| {
+        let mut count = 0;
+        r.find_tree(*f.trees.last().unwrap())?.walk(git2::TreeWalkMode::PreOrder, |_, _| {
+            count += 1;
+            git2::TreeWalkResult::Ok
+        })?;
+        assert_eq!(count, f.depth + 1);
+        Ok(())
+    }),
+    ("two trees compared", |f, r| {
+        let diff = r.diff_tree_to_tree(None, Some(&r.find_tree(*f.trees.last().unwrap())?), None)?;
+        assert_eq!(diff.deltas().len(), 1);
+        Ok(())
+    }),
+    ("a tree added to a pack", |f, r| {
+        let mut pack = r.packbuilder()?;
+        pack.insert_tree(*f.trees.last().unwrap())?;
+        assert_eq!(pack.object_count(), f.depth + 2);
+        Ok(())
+    }),
+    ("a commit's tree added to a pack", |f, r| {
+        r.packbuilder()?.insert_recursive(r.refname_to_id("refs/heads/main")?, None).map(|()| assert!(f.depth > 0))
+    }),
+    ("a walk added to a pack", |f, r| {
+        let mut walk = r.revwalk()?;
+        walk.push_ref("refs/heads/main")?;
+        let mut pack = r.packbuilder()?;
+        pack.insert_walk(&mut walk)?;
+        // (the folders, their root, the two files' content, which is one, the root of `base`, and two commits)
+        assert_eq!(pack.object_count(), f.depth + 5);
+        Ok(())
+    }),
+    ("a fetch from a shallow clone", |f, r| {
+        let shallow = r.path().join("shallow");
+        // (its history is cut at a branch that is not fetched: a cut in what is fetched is taken over by a clone only)
+        std::fs::write(&shallow, format!("{}\n", r.refname_to_id("refs/heads/other")?)).unwrap();
+        let to = Repository::init_bare(f.work.with_file_name(format!("shallow-{}.git", f.depth)))?;
+        let fetched =
+            to.remote_anonymous(f.work.to_str().unwrap())?.fetch(&["refs/heads/main:refs/heads/main"], None, None);
+        std::fs::remove_file(&shallow).unwrap();
+        fetched?;
+        assert_eq!(to.find_reference("refs/heads/main")?.peel_to_tree()?.id(), *f.trees.last().unwrap());
+        Ok(())
+    }),
+    ("a walk with a known commit added to a pack", |f, r| {
+        let mut walk = r.revwalk()?;
+        walk.push_ref("refs/heads/main")?;
+        walk.hide_ref("refs/heads/base")?;
+        let mut pack = r.packbuilder()?;
+        pack.insert_walk(&mut walk)?;
+        assert_eq!(pack.object_count(), f.depth + 2);
+        Ok(())
+    }),
+];
+
+#[test]
+fn the_library_reads_as_deep_as_git() {
+    let mut wrong = Vec::new();
+    for depth in [DEEPEST, DEEPEST + 1] {
+        let sandbox = Sandbox::new("deep_library");
+        let fixture = fixture(&sandbox, depth);
+        for (what, job) in LIBRARY {
+            let said = on_a_small_stack(|| {
+                let repo = Repository::open(&fixture.work).unwrap();
+                job(&fixture, &repo).map_err(|error| error.message().to_string())
+            });
+            check(what, depth, said, &mut wrong);
+        }
+        // a path is asked for by name, however long it is, as with Git
+        let path = "d/".repeat(depth) + "f";
+        on_a_small_stack(|| {
+            let repo = Repository::open(&fixture.work).unwrap();
+            let tree = repo.find_tree(*fixture.trees.last().unwrap()).unwrap();
+            assert_eq!(tree.get_path(Path::new(&path)).unwrap().id(), fixture.blob);
+        });
+        let named = git(&fixture.work, &["rev-parse", &format!("main:{path}")]).unwrap();
+        assert_eq!(named.trim(), fixture.blob.to_string());
+        for args in [&["ls-tree", "-r", "main"][..], &["read-tree", "main"], &["diff-tree", "-r", "base", "main"]] {
+            check(&format!("git {}", args[0]), depth, git(&fixture.work, args).map(|_| ()), &mut wrong);
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `status`, `stage` and the index itself: a path that is too deep for a tree is still a path of the index, for Git as well.
+#[test]
+fn an_index_is_read_and_written_however_deep_its_paths_are() {
+    for depth in [DEEPEST, DEEPEST + 1, 3 * DEEPEST] {
+        let sandbox = Sandbox::new("deep_index");
+        let fixture = fixture(&sandbox, depth);
+        let file = fixture.work.join(".git/index");
+        std::fs::write(&file, index_file(depth, Some(&fixture.trees), fixture.blob)).unwrap();
+        let listed = git(&fixture.work, &["ls-files", "--stage"]).unwrap();
+        on_a_small_stack(|| {
+            let engine = native();
+            let place = engine.open(&fixture.work).unwrap();
+            let status = engine.status(&place).unwrap();
+            // (`a` was not added to this index: it is deleted in it, and there. The deep file is new in it, and gone.)
+            assert!(status.changes.iter().any(|change| change.path.len() == 2 * depth + 1), "{}", status.changes.len());
+            std::fs::write(fixture.work.join("new"), "x\n").unwrap();
+            let mut changes = engine.status(&place).unwrap().changes;
+            changes.retain(|change| change.path == "new");
+            assert_eq!(changes.len(), 1);
+            engine.stage(&place, &changes).unwrap();
+        });
+        let after = git(&fixture.work, &["ls-files", "--stage"]).unwrap();
+        assert_eq!(after.replace(listed.trim_end(), "").matches("new").count(), 1);
+        assert!(after.starts_with(listed.trim_end()), "{depth}: the deep entry stays as it was");
+        // libgit2 keeps the trees of the index where they can be read, and leaves them out where not
+        std::fs::write(&file, index_file(depth, Some(&fixture.trees), fixture.blob)).unwrap();
+        on_a_small_stack(|| Repository::open(&fixture.work).unwrap().index().unwrap().write().unwrap());
+        let has_trees = std::fs::read(&file).unwrap().windows(4).any(|part| part == b"TREE");
+        assert_eq!(has_trees, depth <= DEEPEST, "{depth}");
+        assert_eq!(git(&fixture.work, &["ls-files", "--stage"]).unwrap(), listed);
+    }
+}
+
+#[test]
+fn a_commit_a_clone_a_fetch_and_a_push_refuse_what_is_too_deep_and_change_nothing() {
+    let mut wrong = Vec::new();
+    let cancel = Cancel::new();
+    let said = |result: anyhow::Result<()>| result.map_err(|error| format!("{error:#}"));
+    for depth in [DEEPEST, DEEPEST + 1] {
+        let is_refused = depth > DEEPEST;
+        let sandbox = Sandbox::new("deep_actions");
+        let fixture = fixture(&sandbox, depth);
+        let source = fixture.work.to_str().unwrap();
+        let references = |folder: &Path| git(folder, &["for-each-ref"]).unwrap();
+
+        let to = sandbox.init("fetch");
+        git(&to, &["remote", "add", "origin", source]).unwrap();
+        let fetched = on_a_small_stack(|| {
+            let engine = native();
+            let place = engine.open(&to).unwrap();
+            said(engine.fetch_with_progress(&place, None, &cancel, None).map(|_| ()))
+        });
+        check("fetch", depth, fetched, &mut wrong);
+        assert_eq!(references(&to).is_empty(), is_refused, "{depth}: {}", references(&to));
+
+        let remote = sandbox.path(&["to.git"]);
+        Repository::init_bare(&remote).unwrap();
+        git(&fixture.work, &["remote", "add", "to", remote.to_str().unwrap()]).unwrap();
+        let pushed = on_a_small_stack(|| {
+            let engine = native();
+            let place = engine.open(&fixture.work).unwrap();
+            said(engine.push_with_progress(&place, "main", Some("to"), None, &cancel, None).map(|_| ()))
+        });
+        check("push", depth, pushed, &mut wrong);
+        assert_eq!(references(&remote).is_empty(), is_refused, "{depth}: {}", references(&remote));
+
+        // a clone of the branch that is too deep leaves nothing. (The files of the other one have longer paths than a
+        // system takes, so only the refusal is looked at here.)
+        if is_refused {
+            git(&fixture.work, &["symbolic-ref", "HEAD", "refs/heads/main"]).unwrap();
+            let clone = sandbox.path(&["clone"]);
+            let cloned = on_a_small_stack(|| {
+                said(native().clone_repository_with_progress(source, &clone, None, &cancel, None).map(|_| ()))
+            });
+            check("clone", depth, cloned, &mut wrong);
+            assert!(!clone.exists());
+            let theirs = git(&sandbox.path(&["."]), &["clone", "--no-local", source, "theirs"]);
+            assert!(theirs.unwrap_err().contains(REFUSED));
+            git(&fixture.work, &["symbolic-ref", "HEAD", "refs/heads/base"]).unwrap();
+        }
+
+        let index = index_file(depth, None, fixture.blob);
+        std::fs::write(fixture.work.join(".git/index"), &index).unwrap();
+        let before = (references(&fixture.work), git(&fixture.work, &["count-objects"]).unwrap());
+        let committed = on_a_small_stack(|| {
+            let engine = native();
+            let place = engine.open(&fixture.work).unwrap();
+            said(engine.commit(&place, "deep", None, None, &cancel).map(|_| ()))
+        });
+        check("commit", depth, committed, &mut wrong);
+        if is_refused {
+            assert_eq!(before, (references(&fixture.work), git(&fixture.work, &["count-objects"]).unwrap()));
+            assert_eq!(std::fs::read(fixture.work.join(".git/index")).unwrap(), index);
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Both sides changed a file in the innermost folder, so that every folder is opened.
+#[test]
+fn a_merge_goes_as_deep_as_git() {
+    use sgd_core::native_write::merge_compute::compute_with_base;
+    let mut wrong = Vec::new();
+    for depth in [DEEPEST, DEEPEST + 1] {
+        let sandbox = Sandbox::new("deep_merge");
+        let work = sandbox.init("work");
+        let repo = Repository::open(&work).unwrap();
+        let odb = repo.odb().unwrap();
+        let [one, two] = ["one\n", "two\n"].map(|text| odb.write(ObjectType::Blob, text.as_bytes()).unwrap());
+        let tree = |f: Oid, g: Oid| {
+            let mut row = Vec::new();
+            entry(&mut row, "100644", "f", f);
+            entry(&mut row, "100644", "g", g);
+            for _ in 0..depth {
+                let id = odb.write(ObjectType::Tree, &row).unwrap();
+                row.clear();
+                entry(&mut row, "40000", "d", id);
+            }
+            odb.write(ObjectType::Tree, &row).unwrap()
+        };
+        let base = commit(&repo, tree(one, one), &[], "base");
+        let ours = commit(&repo, tree(two, one), &[base], "ours");
+        let theirs = commit(&repo, tree(one, two), &[base], "theirs");
+        let merged = on_a_small_stack(|| {
+            let repo = Repository::open(&work).unwrap();
+            let computed = match compute_with_base(&repo, base, ours, theirs) {
+                Ok(Ok(computed)) => computed,
+                Ok(Err(refusal)) => return Err(refusal.to_string()),
+                Err(error) => return Err(format!("{error:#}")),
+            };
+            assert_eq!(computed.files(&repo).unwrap().len(), 2);
+            computed.write_tree(&repo).map_err(|error| error.to_string())
+        });
+        if let Ok(id) = &merged {
+            assert_eq!(*id, tree(two, two));
+        }
+        check("merge", depth, merged.map(|_| ()), &mut wrong);
+        let theirs = git(&work, &["merge-tree", "--write-tree", "ours", "theirs"]);
+        check("git merge-tree", depth, theirs.map(|_| ()), &mut wrong);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The app and libgit2 have one limit.
+#[test]
+fn the_limit_is_one_number() {
+    let header = include_str!("../../../third_party/libgit2-sys/libgit2/src/libgit2/tree.h");
+    assert!(header.lines().any(|line| line == format!("#define GIT_TREE_MAX_DEPTH {DEEPEST}")));
+    let engine = include_str!("../src/native.rs");
+    assert!(engine.contains("const MAX_TREE_DEPTH: usize = 2048;"));
+}

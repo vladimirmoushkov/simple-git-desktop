@@ -236,6 +236,21 @@ pub fn locked_side(scene: &Scene) {
     run(&scene.fixture.repo, &["worktree", "lock", &slashed(&scene.fixture.side)]);
 }
 
+/// The worktree `half`, whose making by an engine was killed at its end.
+pub fn half_made(scene: &Scene) {
+    let (repo, folder) = (&scene.fixture.repo, slashed(&scene.fixture.sandbox.path(&["half"])));
+    run(repo, &["worktree", "add", "--quiet", "-b", "half", &folder, "main"]);
+    let mut maker = common::command().arg("--version").stdout(std::process::Stdio::null()).spawn().unwrap();
+    maker.wait().unwrap();
+    let host = native_write::lock_owner::host_name().unwrap();
+    let owner =
+        format!("sgd-owner 1\nhost {host}\npid {}\nstart -\nnonce {}\n", maker.id(), "0123456789abcdef".repeat(2));
+    let admin = scene.repo.common_directory.join("worktrees").join("half");
+    std::fs::write(admin.join("sgd-making"), format!("{owner}folder {folder}\nbranch refs/heads/half\n")).unwrap();
+    std::fs::write(admin.join("locked"), "initializing\n").unwrap();
+    std::fs::remove_file(admin.join("index")).unwrap();
+}
+
 pub fn moved_submodule(scene: &Scene) {
     scene.with_submodule();
     run(&scene.fixture.repo.join("library"), &["pull", "--quiet"]);
@@ -421,6 +436,10 @@ pub fn writes() -> Vec<Row> {
         row("lock_worktree", |git, on| git.lock_worktree(&on.repo, &on.worktree(&on.fixture.side), Some("away"))),
         after(locked_side, "unlock_worktree", |git, on| git.unlock_worktree(&on.repo, &on.worktree(&on.fixture.side))),
         row("remove_worktree", |git, on| git.remove_worktree(&on.repo, &on.worktree(&on.fixture.side))),
+        after(half_made, "remove_half_made_worktree", |git, on| {
+            let lost = git.lost_with_half_made_worktree(&on.repo, "half")?;
+            done(git.remove_half_made_worktree(&on.repo, "half", &lost, false))
+        }),
         row("remove_worktree_with", |git, on| git.remove_worktree_with(&on.repo, &on.worktree(&on.fixture.side), 1)),
         after(absolute_remote, "fetch", |git, on| git.fetch(&on.repo, &Cancel::new(), None)),
         after(absolute_remote, "fetch_with_progress", |git, on| {
@@ -435,6 +454,9 @@ pub fn writes() -> Vec<Row> {
         after(absolute_remote, "push", |git, on| git.push(&on.repo, "main", None, None)),
         after(absolute_remote, "push_with_progress", |git, on| {
             git.push_with_progress(&on.repo, "main", None, None, &Cancel::new(), None)
+        }),
+        after(absolute_remote, "push_noticing", |git, on| {
+            done(git.push_noticing(&on.repo, "main", None, None, &Cancel::new(), None))
         }),
         after(one_behind, "rewrite_remote", |git, on| {
             git.rewrite_remote(&on.repo, &rewrite(on), None, &Cancel::new(), None)

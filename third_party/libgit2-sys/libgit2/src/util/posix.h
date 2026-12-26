@@ -189,6 +189,17 @@ GIT_EXTERN(void) p_made_set(p_made_fn made);
 
 extern int p_made(int fd, const char *path);
 
+/*
+ * Simple Git Desktop (README.md, patch 101): asked when the lock file at
+ * `path` was refused because it exists. The function answers 1 when nobody
+ * holds it and it can be taken now, so that it is tried once more.
+ */
+typedef int (*p_lock_refused_fn)(const char *path);
+
+GIT_EXTERN(void) p_lock_refused_set(p_lock_refused_fn refused);
+
+extern int p_lock_refused(const char *path);
+
 /**
  * Platform-dependent methods
  */

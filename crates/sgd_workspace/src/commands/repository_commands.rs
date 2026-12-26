@@ -118,7 +118,7 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
         "New branch…",
         "Create a branch at the current commit and switch to it",
         "IconPlus",
-        write,
+        write | CommandFlags::MAKES_A_BRANCH,
     ))?;
     registry.register(spec(
         MERGE_BRANCH,
@@ -147,7 +147,7 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
         .gesture("Primary+Shift+Y"),
     )?;
     registry.register(
-        spec(FETCH, "Fetch", FETCH_DEFAULT, "IconFetch", write)
+        spec(FETCH, "Fetch", FETCH_DEFAULT, "IconFetch", write | CommandFlags::FETCHES)
             .gesture("Primary+Shift+F")
             .access_key('F')
             .access_scope("sync"),

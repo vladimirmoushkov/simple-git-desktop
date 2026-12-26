@@ -31,7 +31,7 @@ pub(crate) type GitlinkCache = Mutex<HashMap<PathBuf, (IndexStamp, Arc<Vec<Gitli
 /// The bytes of a small file without the blanks around them; `None` on any I/O error. They can be a path or the name of
 /// a reference, which need not be UTF-8. C#: `File.ReadAllText(..).Trim()`.
 pub(crate) fn read_trimmed(path: &Path) -> Option<Vec<u8>> {
-    Some(std::fs::read(path).ok()?.trim_ascii().to_vec())
+    Some(crate::held_file::read(path).ok()?.trim_ascii().to_vec())
 }
 
 /// A submodule path inside the checkout, with '/': not empty, not rooted, no "." or ".." part. C#: `SubmodulePath`
@@ -243,7 +243,7 @@ pub(crate) fn sets_submodule_ignore(file: &Path) -> bool {
     if !metadata.is_file() || metadata.len() > 1 << 20 {
         return false;
     }
-    match std::fs::read(file) {
+    match crate::held_file::read(file) {
         Ok(bytes) => ignore_setting(&String::from_utf8_lossy(&bytes)),
         Err(_) => true,
     }

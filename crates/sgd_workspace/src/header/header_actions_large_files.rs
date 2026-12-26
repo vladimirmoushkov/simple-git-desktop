@@ -10,7 +10,7 @@ use sgd_core::{Cancel, Git, LargeFilesDownloaded, RepositoryLocation, WriteKind}
 
 use super::header_actions::{HeaderActions, parts};
 use crate::commands::repository_commands as ids;
-use crate::operations::{GitOperationProgress, NoticeAction, OperationOptions};
+use crate::operations::{Download, GitOperationProgress, NoticeAction, OperationOptions};
 use crate::settings::PathKeys;
 
 /// The command's name, as the engine's notices write it.
@@ -18,6 +18,7 @@ const LABEL: &str = "Download LFS files";
 
 /// What a stopped download says: files that arrived stay.
 const CANCELLED: &str = "Cancelled. The files that arrived stay.";
+const CANCELLED_SHORT: &str = "Download cancelled";
 
 /// How the files that hold only their pointer are looked for: the engine, or a test's look that it can hold back.
 pub type LargeFilesLook =
@@ -109,6 +110,7 @@ impl HeaderActions {
             Arc::new(move |handle| {
                 let said = handle.clone();
                 let cancel = handle.cancel().clone();
+                handle.downloads_for(Some(Download::Checkout));
                 let shown = GitOperationProgress::new(&*clock, handle, "Downloading LFS files", false, false, None)
                     .of_large_files();
                 let done = git.download_large_files(&location, Some(&|value| shown.report(value)), &cancel);
@@ -123,33 +125,50 @@ impl HeaderActions {
         );
         cx.spawn(async move |this, cx| {
             if !task.await {
+                this.update(cx, |this, cx| {
+                    this.operations.update(cx, |tracker, cx| tracker.shorten_notice(CANCELLED, CANCELLED_SHORT, cx));
+                })
+                .ok();
                 return;
             }
             let answer = answer.lock().expect("the answer is not poisoned").take();
             if let Some(answer) = answer {
-                this.update(cx, |this, cx| this.show_notice(&downloaded_notice(&answer), cx)).ok();
+                let (notice, short) = downloaded_notice(&answer);
+                this.update(cx, |this, cx| {
+                    this.show_notice(&notice, cx);
+                    if let Some(short) = short {
+                        this.operations.update(cx, |tracker, cx| tracker.shorten_notice(&notice, short, cx));
+                    }
+                })
+                .ok();
             }
         })
         .detach();
     }
 }
 
-/// What the status row says after a download.
-fn downloaded_notice(answer: &LargeFilesDownloaded) -> String {
+/// What the status row says after a download, and what it says instead where that has no room: first that files are
+/// missing, else how many arrived. While files are missing the button "Download LFS files" stands beside it, which
+/// leaves room for about 17 characters and says which files are meant.
+fn downloaded_notice(answer: &LargeFilesDownloaded) -> (String, Option<String>) {
     let files = |count: usize| if count == 1 { "1 LFS file".to_string() } else { format!("{count} LFS files") };
     let (written, missing) = (answer.written.len(), answer.not_downloaded.len());
-    let mut said = match (written, missing) {
-        (0, 0) if answer.notices.is_empty() => return "No LFS files to download".to_string(),
-        (0, 0) => "No LFS file was downloaded".to_string(),
-        (0, _) => format!("{} not downloaded", files(missing)),
-        (_, 0) => format!("Downloaded {}", files(written)),
-        (_, _) => format!("Downloaded {}, {missing} not downloaded", files(written)),
+    let (mut said, short) = match (written, missing) {
+        (0, 0) if answer.notices.is_empty() => return ("No LFS files to download".to_string(), None),
+        (0, 0) => ("No LFS file was downloaded".to_string(), "None downloaded".to_string()),
+        (0, _) => (format!("{} not downloaded", files(missing)), format!("{missing} not downloaded")),
+        (_, 0) => (format!("Downloaded {}", files(written)), format!("{} downloaded", files(written))),
+        (_, _) => {
+            (format!("Downloaded {}, {missing} not downloaded", files(written)), format!("{missing} not downloaded"))
+        }
     };
+    // (a count alone fits, or says as little cut as whole)
+    let short = (missing > 0 || !answer.notices.is_empty()).then_some(short);
     for notice in &answer.notices {
         said.push_str(". ");
         said.push_str(notice.trim_end_matches('.'));
     }
-    said
+    (said, short)
 }
 
 #[cfg(test)]
@@ -163,15 +182,20 @@ mod tests {
             not_downloaded: vec!["b.bin".into(); missing],
             notices: notices.iter().map(ToString::to_string).collect(),
         };
-        for (answer, said) in [
-            (answer(0, 0, &[]), "No LFS files to download"),
-            (answer(0, 0, &["x was left."]), "No LFS file was downloaded. x was left"),
-            (answer(1, 0, &[]), "Downloaded 1 LFS file"),
-            (answer(3, 0, &[]), "Downloaded 3 LFS files"),
-            (answer(0, 2, &["gone"]), "2 LFS files not downloaded. gone"),
-            (answer(1, 2, &["gone.", "kept"]), "Downloaded 1 LFS file, 2 not downloaded. gone. kept"),
+        for (answer, said, short) in [
+            (answer(0, 0, &[]), "No LFS files to download", None),
+            (answer(0, 0, &["x was left."]), "No LFS file was downloaded. x was left", Some("None downloaded")),
+            (answer(1, 0, &[]), "Downloaded 1 LFS file", None),
+            (answer(8, 0, &["x was left"]), "Downloaded 8 LFS files. x was left", Some("8 LFS files downloaded")),
+            (answer(0, 1, &["gone"]), "1 LFS file not downloaded. gone", Some("1 not downloaded")),
+            (answer(0, 3, &[]), "3 LFS files not downloaded", Some("3 not downloaded")),
+            (
+                answer(1, 2, &["gone.", "kept"]),
+                "Downloaded 1 LFS file, 2 not downloaded. gone. kept",
+                Some("2 not downloaded"),
+            ),
         ] {
-            assert_eq!(downloaded_notice(&answer), said);
+            assert_eq!(downloaded_notice(&answer), (said.to_string(), short.map(str::to_string)));
         }
     }
 }

@@ -11,7 +11,7 @@ use sgd_core::{AuthenticationProfiles, Cancel, Git, GitAuthentication, Progress,
 use super::header_actions::{CHECKOUT_CHANGED, HeaderActions, parts};
 use super::header_dialogs::{PublishDialog, RewriteRemoteDialog};
 use super::sync_rules::longest_remote;
-use crate::operations::{OperationError, OperationOptions};
+use crate::operations::{Beside, Download, OperationError, OperationOptions};
 use crate::settings::PathKeys;
 use crate::workflow::WorkspaceSession;
 
@@ -35,6 +35,14 @@ impl SyncTransport {
 type Work = Arc<
     dyn Fn(&Git, &RepositoryLocation, &SyncTransport, &dyn Fn(Progress), &Cancel) -> anyhow::Result<()> + Send + Sync,
 >;
+
+/// Which of the three transfers runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    Fetch,
+    Pull,
+    Push,
+}
 
 impl HeaderActions {
     /// The saved authentication of the repository for a transport to `remote` (`None`: Git's choice). C#:
@@ -106,8 +114,14 @@ impl HeaderActions {
         subject: String,
         work: Work,
         notice: String,
+        kind: Transport,
         cx: &mut Context<Self>,
     ) -> gpui::Task<bool> {
+        let options = match kind {
+            // (a fetch may start while large files come for another operation)
+            Transport::Fetch => OperationOptions::WRITE.beside(Beside::Fetch),
+            Transport::Pull | Transport::Push => OperationOptions::WRITE,
+        };
         let remote = remote.or_else(|| self.default_remote(session));
         let plan = self.plan_transport(session, remote.as_deref(), cx);
         let (git, location) = parts(session);
@@ -116,17 +130,18 @@ impl HeaderActions {
             Ok(transport) => Arc::new(transport),
             // A saved mode this version cannot run: the operation fails at once, as before.
             Err(error) => {
-                return self.run_write(text, Some(notice), OperationOptions::WRITE, move |_| Err(error), None, cx);
+                return self.run_write(text, Some(notice), options, move |_| Err(error), None, cx);
             }
         };
         let engine_git = git.clone();
         self.run_write_with_sign_in(
             text,
             Some(notice),
-            OperationOptions::WRITE,
+            options,
             &engine_git,
             Arc::new(move |handle| {
                 let may_prompt = transport.may_prompt;
+                handle.downloads_for((kind == Transport::Pull).then_some(Download::Pull));
                 Self::with_progress(&*clock, handle, &subject, true, may_prompt, |progress, cancel| {
                     work(&git, &location, &transport, progress, cancel)
                 })
@@ -153,6 +168,7 @@ impl HeaderActions {
                 Ok(())
             }),
             "Fetch completed".into(),
+            Transport::Fetch,
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -188,6 +204,7 @@ impl HeaderActions {
                 Ok(())
             }),
             "Pull completed".into(),
+            Transport::Pull,
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -220,6 +237,7 @@ impl HeaderActions {
                     git.push_with_progress(location, &pushed, None, Some(progress), cancel, Some(&transport.profiles))
                 }),
                 "Push completed".into(),
+                Transport::Push,
                 cx,
             )
             .detach();
@@ -292,6 +310,7 @@ impl HeaderActions {
                         )
                     }),
                     format!("Published {branch} to {remote}"),
+                    Transport::Push,
                     cx,
                 )
                 .detach();
@@ -374,6 +393,7 @@ impl HeaderActions {
                         }
                     }),
                     "Remote branch rewritten".into(),
+                    Transport::Push,
                     cx,
                 )
                 .detach();

@@ -368,6 +368,187 @@ fn a_fetch_and_a_clone_name_the_object_that_the_folder_lacks() {
     }
 }
 
+/// The index leads from the name `id` to the entry of `other`.
+fn mislead(pack: &Path, id: &str, other: &str) {
+    let index = pack.with_extension("idx");
+    let mut bytes = std::fs::read(&index).unwrap();
+    let number = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let (count, digest, names) = (number(8 + 255 * 4), id.len() / 2, 8 + 256 * 4);
+    let nth = |id: &str| {
+        let raw: Vec<u8> = (0..digest).map(|i| u8::from_str_radix(&id[2 * i..2 * i + 2], 16).unwrap()).collect();
+        (0..count).find(|i| bytes[names + i * digest..names + (i + 1) * digest] == raw[..]).unwrap()
+    };
+    let (one, two) = (nth(id), nth(other));
+    for table in [names + count * digest, names + count * (digest + 4)] {
+        for byte in 0..4 {
+            bytes[table + one * 4 + byte] = bytes[table + two * 4 + byte];
+        }
+    }
+    make_writable(&index);
+    std::fs::write(index, bytes).unwrap();
+}
+
+fn files_below(folder: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() { found.extend(files_below(&path)) } else { found.push(path) }
+    }
+    found.sort();
+    found
+}
+
+/// A file, a folder, a commit or a tag of the source is damaged: a bit is wrong, the name leads to another object of
+/// its kind, or the content ends early. While the folder lists what goes, it doesn't look whether a folder's content is
+/// that of its name (libgit2 patch 98). All the same a clone and a fetch end as with Git, name an object and leave nothing behind.
+#[test]
+fn a_clone_and_a_fetch_from_a_folder_find_what_is_damaged_there() {
+    let sandbox = Sandbox::new("pack_reuse_spoilt");
+    let mut wrong = Vec::new();
+    let mut cases = 0;
+    for is_packed in [false, true] {
+        for (what, name) in [
+            ("a file", "main~2:big.txt"),
+            ("the tree of the tip", "main^{tree}"),
+            ("the tree of a commit", "main~2^{tree}"),
+            ("a folder", "main~2:folder"),
+            ("the tip", "main"),
+            ("a commit", "main~2"),
+            ("a tag", "note"),
+        ] {
+            for how in ["a bit", "another object", "too short", "three bytes"] {
+                if how == "three bytes" && !name.contains(':') && !name.contains('^') {
+                    continue;
+                }
+                cases += 1;
+                let case = format!("{what}, {how}, {}", if is_packed { "packed" } else { "loose" });
+                let source = history(&sandbox, &format!("source{cases}"), 6);
+                run(&source, &["tag", "-a", "-m", "the first", "earlier", "main~3"]);
+                run(&source, &["tag", "-a", "-m", "the second", "note", "main~1"]);
+                let id = run(&source, &["rev-parse", name]);
+                let kind = run(&source, &["cat-file", "-t", &id]);
+                let other = match (how, kind.as_str()) {
+                    ("another object", "blob") => run(&source, &["rev-parse", "main:big.txt"]),
+                    ("another object", "tree") => run(&source, &["rev-parse", "main~3:folder"]),
+                    ("another object", "commit") => run(&source, &["rev-parse", "main~4"]),
+                    ("another object", _) => run(&source, &["rev-parse", "earlier"]),
+                    _ => {
+                        let whole = common::command()
+                            .arg("-C")
+                            .arg(&source)
+                            .args(["cat-file", &kind, &id])
+                            .output()
+                            .unwrap()
+                            .stdout;
+                        // (in the middle of an id, of a line or of a word; or in the mode of the first entry)
+                        let part = if how == "three bytes" { &whole[..3] } else { &whole[..whole.len() - 9] };
+                        let file = sandbox.path(&["part"]);
+                        std::fs::write(&file, part).unwrap();
+                        run(&source, &["hash-object", "-t", &kind, "-w", "--literally", file.to_str().unwrap()])
+                    }
+                };
+                assert_ne!(id, other, "{case}");
+                let objects = source.join(".git").join("objects");
+                let loose = |id: &str| objects.join(&id[..2]).join(&id[2..]);
+                if is_packed {
+                    // (all of them are in it, what no reference leads to as well)
+                    let names: Vec<String> = files_below(&objects)
+                        .iter()
+                        .filter_map(|file| {
+                            let folder = file.parent()?.file_name()?.to_str()?;
+                            (folder.len() == 2)
+                                .then(|| format!("{folder}{}", file.file_name().unwrap().to_str().unwrap()))
+                        })
+                        .collect();
+                    let into = objects.join("pack").join("pack");
+                    run_input(
+                        &source,
+                        &names.join("\n"),
+                        &["pack-objects", "-q", "--window=0", into.to_str().unwrap()],
+                    );
+                    run(&source, &["prune-packed"]);
+                    assert!(!loose(&id).exists(), "{case}");
+                    let pack = packs(&source)[0].clone();
+                    if how == "a bit" { damage(&pack, &id, true) } else { mislead(&pack, &id, &other) }
+                } else if how == "a bit" {
+                    spoil_loose(&source, &id, false);
+                } else {
+                    make_writable(&loose(&id));
+                    std::fs::copy(loose(&other), loose(&id)).unwrap();
+                }
+                let address = source.to_str().unwrap().to_string();
+                let url = format!("file://{}{address}", if cfg!(windows) { "/" } else { "" });
+                let theirs = sandbox.path(&[&format!("theirs{cases}")]);
+                let git =
+                    common::command().args(["clone", "-q", "--no-local", &address]).arg(&theirs).output().unwrap();
+                if git.status.success() || theirs.exists() {
+                    wrong.push(format!("{case}: Git makes a clone"));
+                }
+                let engine = engine();
+                let mut check = |way: &str, result: anyhow::Result<()>| match result {
+                    Ok(()) => wrong.push(format!("{case}, {way}: it was made")),
+                    Err(error) => {
+                        let said = format!("{error:#}");
+                        println!("EVIDENCE|{case}, {way}: {}", said.replace(&id, "<ID>").replace(&other, "<OTHER>"));
+                        // (what a reference leads to is read with the list, and the reference is named)
+                        let reference = match what {
+                            "the tip" => "'refs/heads/main'",
+                            "a tag" => "'refs/tags/note'",
+                            _ => &id,
+                        };
+                        if !said.contains(reference) {
+                            wrong.push(format!("{case}, {way}: not named: {said}"));
+                        }
+                    }
+                };
+                for (way, address) in [("a clone of a path", &address), ("a clone", &url)] {
+                    let to = sandbox.path(&[&format!("ours{cases}")]);
+                    let made = engine.clone_repository_with_progress(address, &to, None, &Cancel::new(), None);
+                    check(way, made.map(|_| ()));
+                    assert!(!to.exists(), "{case}, {way}");
+                }
+                if what == "a tag" {
+                    continue; // (a fetch takes the branches: `native_damaged_source.rs`)
+                }
+                let to = sandbox.init(&format!("fetch{cases}"));
+                run(&to, &["remote", "add", "origin", &address]);
+                let before = files_below(&to.join(".git").join("objects"));
+                let location = engine.open(&to).unwrap();
+                check("a fetch", engine.fetch_with_progress(&location, None, &Cancel::new(), None).map(|_| ()));
+                assert!(run(&to, &["for-each-ref"]).is_empty(), "{case}");
+                let after = files_below(&to.join(".git").join("objects"));
+                if after != before {
+                    wrong.push(format!("{case}: a fetch leaves {after:?}"));
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 50);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Of a damaged object that has a second, good copy, that one goes.
+#[test]
+fn a_clone_from_a_folder_takes_the_good_copy() {
+    let sandbox = Sandbox::new("pack_reuse_second_copy");
+    for name in ["main~2:big.txt", "main~2^{tree}", "main~2:folder", "main~2"] {
+        let plain: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
+        let source = history(&sandbox, &plain, 6);
+        let id = run(&source, &["rev-parse", name]);
+        let loose = source.join(".git").join("objects").join(&id[..2]);
+        let kept = sandbox.path(&[&format!("{plain}-kept")]);
+        copy_folder(&loose, &kept);
+        repack(&source, &["--window=0"]); // (no other object needs this one)
+        copy_folder(&kept, &loose);
+        damage(&packs(&source)[0], &id, true);
+        let to = sandbox.path(&[&format!("{plain}-to")]);
+        let made = engine().clone_repository_with_progress(source.to_str().unwrap(), &to, None, &Cancel::new(), None);
+        made.unwrap_or_else(|error| panic!("{name}: {error:#}"));
+        assert_eq!(objects(&to, "main"), objects(&source, "main"), "{name}");
+        run(&to, &["fsck", "--strict", "--no-dangling"]);
+    }
+}
+
 /// Whoever takes a pack in parts gets few of them, however small the objects are, and gets all: a call can be a packet of its own.
 /// When it wants no more, none comes.
 #[test]

@@ -29,46 +29,8 @@ defaults:
     shell: bash
 
 jobs:
-  probe:
-    name: "Windows x64, a server that says nothing"
-    runs-on: windows-latest
-    timeout-minutes: 75
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Perl for OpenSSL
-        if: runner.os == 'Windows'
-        run: echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
-
-      - name: Toolchain
-        run: |
-          rustup show active-toolchain || rustup toolchain install
-          rustc --version
-          git --version
-
-      - name: Python packages for the fixture servers
-        run: |
-          python -m pip install --only-binary :all: --require-hashes -r tools/ci/transport-tests-requirements.txt
-
-      # One table a time, with every line of the program itself.
-      - name: With the time limit
-        timeout-minutes: 60
-        env:
-          SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS: "1"
-        run: cargo test -p sgd_core --locked --profile dev-opt --test native_silent_server -- --nocapture --test-threads=1 a_silent
-
-      - name: With Cancel
-        if: ${{ !cancelled() }}
-        timeout-minutes: 15
-        env:
-          SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS: "1"
-        run: cargo test -p sgd_core --locked --profile dev-opt --test native_silent_server -- --nocapture --test-threads=1 cancel_ends
-
   unstage:
-    name: "Windows x64, unstaging 4,000 files"
+    name: "Windows x64, the measurements beside each other"
     runs-on: windows-latest
     timeout-minutes: 75
     steps:
@@ -89,28 +51,5 @@ jobs:
 
       - name: Unstage, with the time of each step
         timeout-minutes: 60
-        run: cargo test -p sgd_core --locked --profile dev-opt --test native_staging -- --nocapture --test-threads=1 timing::unstage_all
-
-  removal:
-    name: "Windows x64, an entry becomes something else"
-    runs-on: windows-latest
-    timeout-minutes: 75
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Perl for OpenSSL
-        if: runner.os == 'Windows'
-        run: echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
-
-      - name: Toolchain
         run: |
-          rustup show active-toolchain || rustup toolchain install
-          rustc --version
-          git --version
-
-      - name: Removal of folders
-        timeout-minutes: 45
-        run: cargo test -p sgd_core --locked --profile dev-opt --test native_local_writes -- --nocapture --test-threads=1 g2fix8_removal
+          cargo test -p sgd_core --locked --profile dev-opt --test native_staging -- --nocapture timing::

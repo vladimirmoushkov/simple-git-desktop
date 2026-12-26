@@ -418,9 +418,15 @@ impl IndexTxn {
 
     fn begin_with(repo: Repository, operation: &str, seen: Option<SeenIndex>) -> Result<IndexTxn> {
         let began = std::time::Instant::now();
+        let last = std::cell::Cell::new(0.0);
         let mark = |what: &str| {
-            let text = format!("PROBE begin: {what} {:.1} ms\n", began.elapsed().as_secs_f64() * 1000.0);
-            let _ = std::io::Write::write_all(&mut std::io::stderr(), text.as_bytes());
+            let now = began.elapsed().as_secs_f64() * 1000.0;
+            let took = now - last.replace(now);
+            if took > 50.0 {
+                let name = std::thread::current().name().unwrap_or("?").to_string();
+                let text = format!("PROBE begin: {what} took {took:.1} ms ({operation}, {name})\n");
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), text.as_bytes());
+            }
         };
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let ids = super::format_of(&repo)?;

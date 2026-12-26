@@ -30,7 +30,7 @@ defaults:
 
 jobs:
   after:
-    name: "Windows x64, a silent server, measured from the last bytes"
+    name: "Windows x64, a silent server, each step of a push"
     runs-on: windows-latest
     timeout-minutes: 150
     env:
@@ -58,10 +58,4 @@ jobs:
       - name: A silent server
         timeout-minutes: 60
         run: |
-          cargo test -p sgd_core --locked --profile dev-opt --test native_silent_server -- --nocapture --test-threads=1
-
-      - name: The other programs that run rows side by side
-        if: ${{ !cancelled() }}
-        timeout-minutes: 60
-        run: |
-          cargo test -p sgd_core --locked --profile dev-opt --no-fail-fast --test native_push_connection --test native_server_at_work --test native_transport -- --nocapture --test-threads=1
+          cargo test -p sgd_core --locked --profile dev-opt --test native_silent_server -- --nocapture --test-threads=1 probe_of

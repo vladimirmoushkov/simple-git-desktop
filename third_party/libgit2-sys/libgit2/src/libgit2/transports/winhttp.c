@@ -440,13 +440,26 @@ static void winhttp_exchange_release(winhttp_exchange *x)
 	git__free(x);
 }
 
+/* PROBE ONLY: a line for each step, with the time of day in milliseconds */
+static void probe_step(const void *x, const char *what, unsigned long one, unsigned long two)
+{
+	SYSTEMTIME now;
+
+	GetSystemTime(&now);
+	fprintf(stderr, "STEP %02d:%02d:%02d.%03d %p thread %lu: %s %lu %lu\n",
+		now.wHour, now.wMinute, now.wSecond, now.wMilliseconds, x, GetCurrentThreadId(), what, one, two);
+}
+
 /* The request's handle is closed once, by whoever comes first. */
 static void winhttp_exchange_close(winhttp_exchange *x)
 {
 	HINTERNET request = InterlockedExchangePointer(&x->request, NULL);
 
-	if (request)
+	if (request) {
+		probe_step(x, "close asked", 0, 0);
 		WinHttpCloseHandle(request);
+		probe_step(x, "close returned", 0, 0);
+	}
 }
 
 /*
@@ -559,6 +572,7 @@ static int winhttp_wait(winhttp_stream *s, BOOL begun, bool for_answer)
 
 	while ((waited = WaitForSingleObject(x->completed, GIT_SERVER_WAIT_SLICE)) == WAIT_TIMEOUT) {
 		if (reports != x->reports) {
+			probe_step(x, "limit begins again: reports before, now", (unsigned long)reports, (unsigned long)x->reports);
 			reports = x->reports;
 			start = git_time_monotonic();
 		}
@@ -571,6 +585,7 @@ static int winhttp_wait(winhttp_stream *s, BOOL begun, bool for_answer)
 			error = GIT_TIMEOUT;
 
 		if (error < 0) {
+			probe_step(x, "limit or cancel met: error, silent ms", (unsigned long)-error, (unsigned long)silent);
 			winhttp_exchange_close(x);
 
 			if (error != GIT_TIMEOUT)
@@ -1159,7 +1174,9 @@ static int push_buffer(winhttp_stream *s, size_t len, const char *what)
 			git_server_wait__tell(GIT_SERVER_WAIT_PUSH_SENDING);
 
 		s->handed += len;
+		probe_step(x, "write begins: bytes, handed", (unsigned long)len, (unsigned long)s->handed);
 		error = winhttp_wait(s, WinHttpWriteData(s->request, x->buffer, (DWORD)len, moved_bytes(s)), false);
+		probe_step(x, "write ended: error, bytes", (unsigned long)-error, x->bytes);
 	}
 
 	if (!error) {
@@ -1309,6 +1326,7 @@ static void CALLBACK winhttp_status(
 		return;
 
 	InterlockedIncrement(&x->reports);
+	probe_step(x, "WinHTTP says: code, length", code, info_len);
 
 	switch (code) {
 		case WINHTTP_CALLBACK_STATUS_SECURE_FAILURE:
@@ -2403,6 +2421,7 @@ static void winhttp_stream_free(git_smart_subtransport_stream *stream)
 {
 	winhttp_stream *s = (winhttp_stream *)stream;
 
+	probe_step(s->exchange, "stream freed", s->is_push, 0);
 	winhttp_stream_close(s);
 	git_str_dispose(&s->push);
 	git__free(s);
@@ -2495,7 +2514,11 @@ static int push_write_chunked(
 	const char *buffer,
 	size_t len)
 {
-	int error = winhttp_stream_write_chunked(stream, buffer, len);
+	int error;
+
+	probe_step(((winhttp_stream *)stream)->exchange, "part of the pack: bytes", (unsigned long)len, 0);
+	error = winhttp_stream_write_chunked(stream, buffer, len);
+	probe_step(((winhttp_stream *)stream)->exchange, "part of the pack ended: error", (unsigned long)-error, 0);
 
 	if (error == -1)
 		git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
@@ -2645,7 +2668,9 @@ static int winhttp_action(
 static int winhttp_close(git_smart_subtransport *subtransport)
 {
 	winhttp_subtransport *t = (winhttp_subtransport *)subtransport;
+	int error;
 
+	probe_step(t, "transport closes", 0, 0);
 	git_net_url_dispose(&t->server.url);
 	git_net_url_dispose(&t->proxy.url);
 
@@ -2659,7 +2684,9 @@ static int winhttp_close(git_smart_subtransport *subtransport)
 		t->proxy.cred = NULL;
 	}
 
-	return winhttp_close_connection(t);
+	error = winhttp_close_connection(t);
+	probe_step(t, "transport closed", 0, 0);
+	return error;
 }
 
 static void winhttp_free(git_smart_subtransport *subtransport)

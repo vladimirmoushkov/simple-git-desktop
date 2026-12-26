@@ -164,6 +164,7 @@ fn run(at: At, operation: &str, limit: Duration, cancel_it: bool) -> (anyhow::Er
     let progress = |progress: Progress| {
         if progress.phase == "Writing objects" {
             went.set(Some(Instant::now()));
+            eprintln!("STEP {} progress: {:?} of {:?}", now(), progress.completed, progress.total);
         }
     };
     let (result, ended, stopped) = std::thread::scope(|scope| {
@@ -171,6 +172,7 @@ fn run(at: At, operation: &str, limit: Duration, cancel_it: bool) -> (anyhow::Er
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
                 if server.log_lines().iter().any(|line| line.starts_with("STALL")) {
                     let stopped = Instant::now();
+                    eprintln!("STEP {} the server has stopped reading", now());
                     if !cancel_it {
                         while !done.load(std::sync::atomic::Ordering::Relaxed) {
                             if stopped.elapsed() > NO_END {
@@ -199,6 +201,7 @@ fn run(at: At, operation: &str, limit: Duration, cancel_it: bool) -> (anyhow::Er
             _ => git.open(&reader).and_then(|at| git.check_remote(&at, "origin", &cancel, profile.as_ref())),
         };
         let ended = Instant::now();
+        eprintln!("STEP {} the push has returned", now());
         done.store(true, std::sync::atomic::Ordering::Relaxed);
         (result, ended, watcher.join().unwrap())
     });
@@ -208,6 +211,28 @@ fn run(at: At, operation: &str, limit: Duration, cancel_it: bool) -> (anyhow::Er
     });
     let begins = went.get().filter(|_| !cancel_it).map_or(stopped, |went| went.max(stopped));
     (error, ended.saturating_duration_since(begins), begins - stopped)
+}
+
+/// The time of day as the steps of winhttp.c print it.
+fn now() -> String {
+    let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 86_400_000;
+    format!("{:02}:{:02}:{:02}.{:03}", millis / 3_600_000, millis / 60_000 % 60, millis / 1000 % 60, millis % 1000)
+}
+
+/// PROBE ONLY: where the time of a push goes whose server stops reading, with two limits.
+#[test]
+fn probe_of_a_push_that_is_not_read() {
+    if !harness::enabled() {
+        println!("SKIPPED: set {} = 1 to run the transport tests", harness::GATE);
+        return;
+    }
+    let _serial = serial();
+    repositories();
+    for seconds in [3, 3, 3, 8, 8] {
+        eprintln!("STEP {} a push with a limit of {seconds} s", now());
+        let (error, took, later) = run(At::Middle, "push", Duration::from_secs(seconds), false);
+        eprintln!("ROW limit {seconds} s: {took:?} (bytes went for {later:?} before that) {error:#}");
+    }
 }
 
 /// Ends the program as a failure when one operation takes longer than any time limit in it can explain and doesn't hear a cancel

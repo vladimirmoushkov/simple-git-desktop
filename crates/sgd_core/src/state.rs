@@ -299,7 +299,7 @@ impl Git {
         let gate = state.gates.lock().unwrap().entry(key.clone()).or_default().clone();
         // (what is refused does not wait first; with nothing to wait for, the check under the lock is this one)
         if gate.is_busy() {
-            self.check_write(location, write)?;
+            self.check_write(location, write).map_err(|error| crate::held_file::told(location, error))?;
         }
         if let Some(progress) = progress
             && gate.is_busy()
@@ -316,11 +316,14 @@ impl Git {
             state.holders.lock().unwrap().insert(key.clone(), holder.to_string());
         }
         let _held = Held { state, key, gate, holder: holder.is_some() };
-        self.check_write_again(location, write)?;
-        self.release_readers(location);
-        let _flushes = crate::native_write::flush::enter();
-        let _sharing = crate::native_write::sharing::enter();
-        action().map_err(|error| crate::errors::match_limit_in(write.name(), error))
+        let write = || {
+            self.check_write_again(location, write)?;
+            self.release_readers(location);
+            let _flushes = crate::native_write::flush::enter();
+            let _sharing = crate::native_write::sharing::enter();
+            action().map_err(|error| crate::errors::match_limit_in(write.name(), error))
+        };
+        write().map_err(|error| crate::held_file::told(location, error))
     }
 
     /// The same for an operation that writes files and may first need large files from a server ([`crate::lfs::bring`]): it runs

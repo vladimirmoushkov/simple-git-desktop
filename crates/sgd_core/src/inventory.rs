@@ -48,6 +48,14 @@ impl Git {
         location: &RepositoryLocation,
         previous: Option<&RepositoryInventory>,
     ) -> Result<RepositoryInventory> {
+        self.inventory(location, previous).map_err(|error| crate::held_file::told(location, error))
+    }
+
+    fn inventory(
+        &self,
+        location: &RepositoryLocation,
+        previous: Option<&RepositoryInventory>,
+    ) -> Result<RepositoryInventory> {
         // The stamp is taken first: a change during the read makes the next comparison differ.
         let stamp = self.read_repository_stamp(location);
         if let Some(previous) = previous

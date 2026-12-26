@@ -103,7 +103,8 @@ impl Uploads {
         let mut seen = HashSet::new();
         files.retain(|file| seen.insert(file.pointer.oid.clone()));
 
-        let lfsconfig = lfsconfig_of(repo, pushes.tip);
+        let lfsconfig = lfsconfig_of(repo, pushes.tip)
+            .map_err(|reason| refused("Git LFS", format!("{reason}. Nothing was pushed.")))?;
         let Some(endpoint) = endpoint::for_push(config, lfsconfig.as_deref(), pushes.remote, pushes.address)? else {
             return Ok(false);
         };

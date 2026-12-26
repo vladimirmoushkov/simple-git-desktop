@@ -58,16 +58,24 @@ fn an_index_entry_can_be_as_long_as_git_writes_it() {
 }
 
 /// Version 4 writes a path as what differs from the one before, so a small file can hold very long ones: libgit2 takes none
-/// that is longer than 4,095 bytes there. Git does. It is refused, and nothing is changed.
+/// that is longer than 4,095 bytes there. Git does. It is refused with nothing changed, and what the message says helps.
 #[test]
 fn a_longer_path_in_a_version_4_index_is_refused() {
     let sandbox = Sandbox::new("long_paths_4");
     let folder = with_paths(&sandbox, "4", &[4_096]);
     let index = std::fs::read(folder.join(".git/index")).unwrap();
     let error = stage_new(&folder).unwrap_err();
-    println!("EVIDENCE|{error:#}");
+    let said = format!("{error:#}");
+    println!("EVIDENCE|{said}");
+    assert!(said.contains("4,095 bytes") && said.contains("version 4") && !said.contains("damaged"), "{said}");
+    assert!(said.contains("`git update-index --index-version 2`"), "{said}");
     assert_eq!(index, std::fs::read(folder.join(".git/index")).unwrap());
     assert!(!folder.join(".git/index.lock").exists());
+    let entries = common::run(&folder, &["ls-files", "--stage"]);
+    common::run(&folder, &["update-index", "--index-version", "2"]);
+    assert_eq!(entries, common::run(&folder, &["ls-files", "--stage"]));
+    stage_new(&folder).unwrap();
+    assert!(common::run(&folder, &["ls-files", "--stage"]).contains("\tnew"));
 }
 
 /// A repository with these paths in the index, and a file `new` that is not in it.

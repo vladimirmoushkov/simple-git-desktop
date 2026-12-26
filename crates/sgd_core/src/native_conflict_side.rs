@@ -13,6 +13,10 @@
 //! The private copy also lets the proof ignore *other* conflicted paths: the proof refuses a whole index with
 //! unmerged entries, and a merge with several conflicts is resolved one path at a time.
 //!
+//! The edit of the index is made in memory before anything is changed, and compared: one entry for the path or none, and
+//! every other entry as it was. It is compared once more before the index is written; if it is not right then, the file is
+//! put back. A path that has another one beside it that differs only in capitals is refused where `core.ignorecase` is set.
+//!
 //! The order, and what each stop leaves: the proof (nothing changed); the file (a stop before it changes nothing; the
 //! writer's own record covers a stop in it); the index (a stop after the file is written leaves the path conflicted with
 //! the chosen content on disk: asking again finishes, and finds the file already as the proof wants it).
@@ -29,6 +33,7 @@ use crate::native_write::config_text::with_notices;
 use crate::native_write::guards::{self, FilterCheck, IndexView};
 use crate::native_write::index_txn::IndexTxn;
 use crate::native_write::lfs_conflict;
+use crate::native_write::lock_file;
 use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move_with};
 use crate::native_write::worktree_writer;
 use crate::native_write::{self, failpoint, partial_error};
@@ -86,6 +91,8 @@ pub(crate) fn take(
         Ok(conflict) => conflict,
         Err(_) => return Err(git_error(format!("{path} has no conflict to resolve."), -1)),
     };
+    refuse_other_capitals(&txn, path)?;
+    let others = others_than(&txn.index, path);
     // the entry `git add` takes the mode of a file from when the platform cannot say (`core.filemode`,
     // `core.symlinks`): stage 2, else 1, else 3 (a conflicted path has no stage 0)
     let reference_mode =
@@ -138,7 +145,11 @@ pub(crate) fn take(
     }
     let on_disk = workdir.join(path);
     let present = std::fs::symlink_metadata(&on_disk);
+    let rights = present.as_ref().ok().map(std::fs::Metadata::permissions);
+    let on_disk_is_missing = present.as_ref().is_err_and(crate::not_there::is_missing);
     let mut current: Option<(Oid, u32)> = None;
+    // the file as it is now, to put it back
+    let mut kept: Option<Vec<u8>> = None;
     match present {
         Ok(meta) if meta.is_dir() => {
             return Err(unsupported_error(
@@ -167,7 +178,9 @@ pub(crate) fn take(
                     cancel.check()?;
                     id.map_err(nothing_changed)?
                 } else {
-                    cleaner.blob_before_checkout(path, crate::plain_file::read(&on_disk).map_err(nothing_changed)?)?
+                    let bytes = crate::plain_file::read(&on_disk).map_err(nothing_changed)?;
+                    kept = Some(bytes.clone());
+                    cleaner.blob_before_checkout(path, bytes)?
                 };
                 txn.stage_stored(path, id, &meta).map_err(|e| native_write::fatal(&e))?;
             } else {
@@ -181,9 +194,17 @@ pub(crate) fn take(
         }
         Err(error) if crate::not_there::is_missing(&error) => {
             let _ = scratch.remove_path(Path::new(path));
+            // (the edit that is made at the end, for the proof below)
+            txn.index.conflict_remove(Path::new(path)).map_err(|e| native_write::fatal(&e))?;
+            if let Some(entry) = &chosen {
+                txn.index.add(&plain(entry)).map_err(|e| native_write::fatal(&e))?;
+            }
         }
         Err(error) => return Err(nothing_changed(format!("{path} could not be looked at ({error})"))),
     }
+    // the index is edited in memory only: an edit that would not be right stops here, before anything is changed
+    let has_entry = current.is_some() || on_disk_is_missing && chosen.is_some();
+    is_the_only_edit(&txn.index, &others, path, has_entry).map_err(nothing_changed)?;
     let target = chosen.as_ref().map(|e| (e.id, e.mode));
     let moves =
         if current == target { Vec::new() } else { vec![Change { path: path.to_string(), old: current, new: target }] };
@@ -227,10 +248,12 @@ pub(crate) fn take(
     }
 
     // the index: one entry for the path (the writer's, with the file's stat), or none when the side deleted it
+    let mut is_wrong = false;
     let saved = failpoint("conflict:index").map_err(|e| e.to_string()).and_then(|()| {
-        txn.index.conflict_remove(Path::new(path)).map_err(|e| e.message().to_string())?;
-        let _ = txn.index.remove_path(Path::new(path));
-        if chosen.is_some() {
+        // (the conflict is gone since the look at the file, and the entry that stands there keeps the path's own spelling)
+        if chosen.is_none() {
+            let _ = txn.index.remove_path(Path::new(path));
+        } else {
             // `git add` of the file `git checkout` wrote: the cleaned bytes (line endings, attributes, read from the
             // conflicted index as Git reads them) stored through the Cleaner, and the entry made with the file's own
             // stat data and the mode the configuration keeps. libgit2's `add_path` never looks at the file: it would
@@ -264,20 +287,101 @@ pub(crate) fn take(
         // Neither of Git's two commands refreshes the other entries, but their writes of the index compare the racily clean
         // ones as `git add` reads a file (one with converted line ends keeps its size)
         native_write::staging::smudge_racy_entries(&mut txn, git, OP).map_err(|e| e.message().to_string())?;
+        let right = is_the_only_edit(&txn.index, &others, path, chosen.is_some())
+            .and_then(|()| failpoint("conflict:compare").map_err(|e| e.to_string()));
+        is_wrong = right.is_err();
+        right?;
         txn.commit_if_changed().map(|_| ()).map_err(|e| e.message().to_string())
     });
     if let Err(cause) = saved {
+        let is_chosen = || match (&chosen, std::fs::symlink_metadata(&on_disk)) {
+            (None, Err(error)) => crate::not_there::is_missing(&error),
+            (Some(entry), Ok(meta)) if meta.is_file() && of_lfs => {
+                let reading = crate::lfs::store::Reading::new(&Cancel::new());
+                lfs_conflict::is_content_of(&reader, &on_disk, entry.id, &reading)
+            }
+            (Some(entry), Ok(meta)) if meta.is_file() => {
+                let bytes = crate::plain_file::read(&on_disk).ok();
+                bytes.and_then(|bytes| cleaner.blob(path, bytes).ok()) == Some(entry.id)
+            }
+            _ => false,
+        };
+        let holds_it = !moves.is_empty() && is_chosen();
+        // (only what was written here goes: not what another program has put there since)
+        let is_back = is_wrong
+            && holds_it
+            && (kept.is_some() || on_disk_is_missing)
+            && put_back(&on_disk, kept.as_deref(), rights);
+        if moves.is_empty() || is_back {
+            return Err(with_notices(nothing_changed(cause), &request.reading.notices()));
+        }
+        let file = match holds_it {
+            true => "The file holds the chosen version",
+            false => "The file was replaced, and does not hold just the chosen version now",
+        };
         let error = partial_error(
             OP,
             format!(
-                "The file holds the chosen version, but the index could not be saved ({cause}); the path is still \
-                 conflicted. Choose again to finish."
+                "{file}, but the index could not be saved ({cause}); the path is still conflicted. Choose again to finish."
             ),
         );
         return Err(with_notices(error, &request.reading.notices()));
     }
     worktree_writer::forget_record(location.git_directory.as_path());
     Ok(request.reading.notices())
+}
+
+/// Refuses a path beside which the index has another one that differs only in capitals, where `core.ignorecase` says that they
+/// do not count. Git 2.56.1 puts the chosen version into the entry of the other one there, and the conflict stays.
+fn refuse_other_capitals(txn: &IndexTxn, path: &str) -> Result<()> {
+    if !txn.settings.ignorecase {
+        return Ok(());
+    }
+    let is_other = |other: &[u8]| other.eq_ignore_ascii_case(path.as_bytes()) && other != path.as_bytes();
+    let Some(other) = txn.index.iter().map(|entry| entry.path).find(|other| is_other(other)) else { return Ok(()) };
+    let other = String::from_utf8_lossy(&other).into_owned();
+    Err(unsupported_error(
+        OP,
+        format!(
+            "the names '{path}' and '{other}' differ only in capitals, and this repository is set to ignore capitals \
+             (core.ignorecase), so it is not certain which of the two files is meant. Nothing was changed. You can edit the \
+             file until it is right, and then stage it"
+        ),
+    ))
+}
+
+/// An entry as the proof compares it: its path, stage, object and mode.
+type Seen = (Vec<u8>, u16, Oid, u32);
+
+/// Every entry of `index` but those of `path`.
+fn others_than(index: &Index, path: &str) -> Vec<Seen> {
+    let others = index.iter().filter(|entry| entry.path != path.as_bytes());
+    let mut others: Vec<Seen> =
+        others.map(|entry| (entry.path, (entry.flags >> 12) & 3, entry.id, entry.mode)).collect();
+    // (the order of an index depends on `core.ignorecase`)
+    others.sort_unstable();
+    others
+}
+
+/// Whether nothing was edited in `index` but `path`, which has one plain entry now, or none.
+fn is_the_only_edit(index: &Index, others: &[Seen], path: &str, has_entry: bool) -> std::result::Result<(), String> {
+    let own = index.iter().filter(|entry| entry.path == path.as_bytes());
+    let stages: Vec<u16> = own.map(|entry| (entry.flags >> 12) & 3).collect();
+    if stages != vec![0; usize::from(has_entry)] || others_than(index, path) != others {
+        return Err(format!(
+            "the index would not hold what was chosen for {path}, or something else in it would change"
+        ));
+    }
+    Ok(())
+}
+
+/// The file at `path` as it was before: `bytes`, or no file.
+fn put_back(path: &Path, bytes: Option<&[u8]>, rights: Option<std::fs::Permissions>) -> bool {
+    let Some(bytes) = bytes else { return std::fs::remove_file(path).is_ok() };
+    // (a deletion can have taken the folder along)
+    path.parent().is_none_or(|folder| std::fs::create_dir_all(folder).is_ok())
+        && lock_file::write_whole(path, bytes, None).is_ok()
+        && rights.is_none_or(|rights| std::fs::set_permissions(path, rights).is_ok())
 }
 
 /// What `git add` records for a working file: its bytes through the shared converter (line ends, `ident`), with the
@@ -354,7 +458,10 @@ impl<'a> Cleaner<'a> {
 /// Any entry of a conflicted path (ours, else theirs, else the base), as a plain stage-0 entry.
 fn conflict_any(index: &Index, path: &Path) -> Option<IndexEntry> {
     let conflict = index.conflict_get(path).ok()?;
-    let mut entry = conflict.our.or(conflict.their).or(conflict.ancestor)?;
-    entry.flags &= !0x3000;
-    Some(entry)
+    conflict.our.or(conflict.their).or(conflict.ancestor).as_ref().map(plain)
+}
+
+/// The entry of a conflict as the one of a path without a conflict.
+fn plain(entry: &IndexEntry) -> IndexEntry {
+    IndexEntry { path: entry.path.clone(), flags: entry.flags & !0x3000, ..*entry }
 }

@@ -103,6 +103,17 @@ pub struct TitleBarViewModel {
 
 impl EventEmitter<TitleBarEvent> for TitleBarViewModel {}
 
+/// The worktrees whose making was stopped. (What removals left in the Git folder is no row of this list.)
+fn unfinished_worktrees(
+    git: &sgd_core::Git,
+    location: &sgd_core::RepositoryLocation,
+) -> Vec<sgd_core::HalfMadeWorktree> {
+    let mut found = git.half_made_worktrees(location).unwrap_or_default();
+    // (what a finished removal left is deleted by the next one, without a word)
+    found.retain(|one| one.kind != sgd_core::HalfMadeKind::Leftover);
+    found
+}
+
 impl TitleBarViewModel {
     pub fn new(
         workspace: Entity<WorkspaceController>,
@@ -288,8 +299,13 @@ impl TitleBarViewModel {
                             let session = open_session(&stamp_workspace, cx)?;
                             let (git, location, checkout) =
                                 (session.git.clone(), session.location.clone(), session.checkout_path());
-                            let job: Job<String> =
-                                Box::new(move |_| Ok(row_stamp(&checkout, &git.read_repository_stamp(&location))));
+                            // (a making that stops changes no file the repository's stamp has: it is looked for
+                            // each time the list opens)
+                            let job: Job<String> = Box::new(move |_| {
+                                let half_made = unfinished_worktrees(&git, &location);
+                                let repository = git.read_repository_stamp(&location);
+                                Ok(format!("{}\n{half_made:?}", row_stamp(&checkout, &repository)))
+                            });
                             Ok(job)
                         })),
                         prepare_read: Some(Rc::new(move |cx: &App| {
@@ -299,9 +315,26 @@ impl TitleBarViewModel {
                             let cache = read_cache.clone();
                             let job: Job<Vec<Arc<WorktreeItem>>> = Box::new(move |_| {
                                 let trees = cache.read_inventory(&git, &location)?.worktrees;
-                                Ok(trees
+                                // (a list of them is worth showing also where these cannot be looked for)
+                                let mut half_made = unfinished_worktrees(&git, &location);
+                                let mut rows: Vec<Arc<WorktreeItem>> = trees
                                     .iter()
                                     .map(|tree| {
+                                        let listed = half_made.iter().position(|half| {
+                                            let unfinished = half.kind == sgd_core::HalfMadeKind::Worktree;
+                                            half.folder.as_deref().filter(|_| unfinished).is_some_and(|folder| {
+                                                let folder = crate::workflow::display(folder);
+                                                let tree = crate::workflow::display(&tree.path);
+                                                PathKeys::same(Some(&folder), Some(&tree))
+                                            })
+                                        });
+                                        if let Some(at) = listed {
+                                            // (an Unlock would leave it half-made and no longer found)
+                                            let half = half_made.remove(at);
+                                            let item =
+                                                WorktreeItem::unfinished(half, Some(tree), &location.common_directory);
+                                            return Arc::new(item);
+                                        }
                                         let current = PathKeys::same(
                                             Some(&crate::workflow::display(&tree.path)),
                                             Some(&checkout),
@@ -327,7 +360,17 @@ impl TitleBarViewModel {
                                         item.item.set_actions(actions);
                                         Arc::new(item)
                                     })
-                                    .collect())
+                                    .collect();
+                                // those that the list of the worktrees does not have
+                                rows.extend(half_made.into_iter().map(|half| {
+                                    let common = &location.common_directory;
+                                    let item = match half.kind {
+                                        sgd_core::HalfMadeKind::Unproven => WorktreeItem::left_behind(half, common),
+                                        _ => WorktreeItem::unfinished(half, None, common),
+                                    };
+                                    Arc::new(item)
+                                }));
+                                Ok(rows)
                             });
                             Ok(job)
                         })),
@@ -427,11 +470,7 @@ impl TitleBarViewModel {
                                 let path = item.worktree_path().unwrap_or_default();
                                 match actions {
                                     Some(actions) => actions.update(cx, |actions, cx| {
-                                        actions.open_with_notice(
-                                            &path,
-                                            &format!("{} is already checked out in {path}.", item.branch.name),
-                                            cx,
-                                        )
+                                        actions.open_branch_worktree(item.branch.name.clone(), path, cx)
                                     }),
                                     None => accept_workspace
                                         .update(cx, |workspace, cx| workspace.open(Path::new(&path), cx)),

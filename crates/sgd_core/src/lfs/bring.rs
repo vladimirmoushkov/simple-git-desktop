@@ -10,8 +10,9 @@
 //! The proof under the lock never uses the network. When something can't be had, the operation ends with nothing changed; what
 //! did arrive stays in the store.
 
-use super::endpoint;
+use super::endpoint::{self, Place};
 use super::fetch::{self, MOST_AT_ONCE, Missing};
+use super::folder::Folder;
 use super::http::{Client, capital};
 use super::net::Net;
 use super::not_had::NotHad;
@@ -37,7 +38,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, SystemTime};
 
 const LOOK: Duration = Duration::from_millis(100);
-const LONGEST_LFSCONFIG: usize = 1024 * 1024;
+pub(super) const LONGEST_LFSCONFIG: usize = 1024 * 1024;
 
 /// How often one operation downloads. More can be missing the second time, as when the branch moved meanwhile.
 const MOST_ROUNDS: u32 = 2;
@@ -425,41 +426,55 @@ fn download(
     if let Some(name) = settings::other_transfer(config) {
         return Err(refuse(format!("{name} is set, which is not followed here yet")));
     }
-    let lfsconfig = lfsconfig_of(repo, lacks.commit);
-    if let Some(name) = lfsconfig.as_deref().and_then(settings::unread_in) {
-        return Err(refuse(format!("lfs.{name} in .lfsconfig is set, which is not followed here yet")));
-    }
+    let lfsconfig = lfsconfig_of(repo, lacks.commit).map_err(&refuse)?;
     let found = match remote_for_large_files(repo, config, lacks.remote.as_deref())? {
         Some(remote) => {
             let address = fetch_address(config, &remote).refused()?.unwrap_or_default();
-            let endpoint = endpoint::of(config, lfsconfig.as_deref(), &remote, &address)?;
-            Some((remote, endpoint))
+            let place = endpoint::place(config, lfsconfig.as_deref(), &remote, Some(&address))?;
+            place.map(|place| (remote, place))
         }
         None => {
             let mut found = None;
             for name in names_for_large_files(repo, config, lacks.remote.as_deref())? {
-                if let Some(endpoint) = endpoint::named(config, lfsconfig.as_deref(), &name, None)? {
-                    found = Some((name, endpoint));
+                if let Some(place) = endpoint::place(config, lfsconfig.as_deref(), &name, None)? {
+                    found = Some((name, place));
                     break;
                 }
             }
             found
         }
     };
-    let Some((remote, endpoint)) = found else { return Ok(Got::NoServer) };
-    let git_dir = repo.path().to_path_buf();
-    let settings = || Ok(Repository::open(&git_dir)?.config()?);
-    let at_once = settings::transfers_at_once(config).unwrap_or(MOST_AT_ONCE);
-
-    let net = Net::new(git, cancel);
-    let client = Client::new(git, &settings, &remote, &endpoint, &net)?;
+    let Some((remote, place)) = found else { return Ok(Got::NoServer) };
     let store = Store::of(repo.commondir());
     part::sweep(&store, SystemTime::now());
-    let fetched = relayed(progress, |told| {
-        fetch::fetch(&client, &store, &wanted, lacks.reference.as_deref(), at_once, cancel, told)
-    });
-    // (nothing of this operation is asked for later)
-    client.stop();
+    let (from, fetched) = match place {
+        Place::Server(endpoint) => {
+            let git_dir = repo.path().to_path_buf();
+            let settings = || Ok(Repository::open(&git_dir)?.config()?);
+            let at_once = settings::transfers_at_once(config).unwrap_or(MOST_AT_ONCE);
+            let net = Net::new(git, cancel);
+            let client = Client::new(git, &settings, &remote, &endpoint, &net)?;
+            let fetched = relayed(progress, |told| {
+                fetch::fetch(&client, &store, &wanted, lacks.reference.as_deref(), at_once, cancel, told)
+            });
+            // (nothing of this operation is asked for later)
+            client.stop();
+            (client.host().to_string(), fetched)
+        }
+        Place::Folder(address) => {
+            crate::network_policy::check_protocol_allowed(git, config, &address)?;
+            let path = crate::network_policy::local_path(&address).expect("the address of a folder");
+            // (a relative one begins at the top of the working folder, as for a fetch)
+            let path = crate::paths::full_path(repo.workdir().unwrap_or(repo.path()).join(path));
+            // (an address can hold a password, which would be in the name of the folder)
+            let shown = match crate::config_value::shown_address(&address) {
+                shown if shown != address => shown,
+                _ => path.display().to_string(),
+            };
+            let folder = Folder::open(&path, &shown).map_err(&refuse)?;
+            (shown, relayed(progress, |told| folder.fetch(&store, &wanted, cancel, told)))
+        }
+    };
     cancel.check()?;
     let mut fetched = fetched?;
     known.0.extend(std::mem::take(&mut fetched.seen));
@@ -476,7 +491,7 @@ fn download(
     let by_file = by_file
         .filter_map(|missing| Some((missing.path.clone(), why.get(missing.pointer.oid.as_str())?.to_string())))
         .collect();
-    let not_had = NotHad { host: Some(client.host().to_string()), by_file, reason: String::new() };
+    let not_had = NotHad { host: Some(from.clone()), by_file, reason: String::new() };
     let failed: Vec<String> = fetched.failed.iter().map(|(path, why)| format!("{path} ({why})")).collect();
     let arrived = match fetched.arrived {
         0 => String::new(),
@@ -487,7 +502,7 @@ fn download(
         format!(
             "fatal: Git LFS: the content of {} could not be downloaded from {}: {}. {}.{arrived}",
             if failed.len() == 1 { "1 file".to_string() } else { format!("{} files", failed.len()) },
-            client.host(),
+            from,
             named(&failed),
             capital(lacks.stays)
         ),
@@ -540,9 +555,26 @@ fn relayed<T: Send>(
 }
 
 /// The `.lfsconfig` of the commit whose files are wanted. (It says where the contents of those files are.)
-pub(super) fn lfsconfig_of(repo: &Repository, commit: Oid) -> Option<Vec<u8>> {
-    let tree = repo.find_commit(commit).ok()?.tree().ok()?;
-    let entry = tree.get_name(".lfsconfig").filter(|entry| matches!(entry.filemode(), 0o100644 | 0o100755))?;
-    let blob = repo.find_blob(entry.id()).ok()?;
-    (blob.size() <= LONGEST_LFSCONFIG).then(|| blob.content().to_vec())
+pub(super) fn lfsconfig_of(repo: &Repository, commit: Oid) -> Result<Option<Vec<u8>>, String> {
+    let tree = repo.find_commit(commit).and_then(|commit| commit.tree()).ok();
+    let entry = tree.as_ref().and_then(|tree| tree.get_name(".lfsconfig"));
+    entry.map_or(Ok(None), |entry| lfsconfig_in(repo, entry.id(), entry.filemode() as u32))
+}
+
+/// The text of a `.lfsconfig` that Git has. Only a plain file counts. A part of a file can say something else than the whole,
+/// so a file that is too long is an error.
+pub(super) fn lfsconfig_in(repo: &Repository, blob: Oid, mode: u32) -> Result<Option<Vec<u8>>, String> {
+    if mode & 0o170000 != 0o100000 {
+        return Ok(None);
+    }
+    let failed = |error: git2::Error| format!(".lfsconfig can't be read ({})", error.message());
+    let odb = repo.odb().map_err(failed)?;
+    if odb.read_header(blob).map_err(failed)?.0 > LONGEST_LFSCONFIG {
+        return Err(too_long());
+    }
+    Ok(Some(odb.read(blob).map_err(failed)?.data().to_vec()))
+}
+
+pub(super) fn too_long() -> String {
+    format!(".lfsconfig is longer than {LONGEST_LFSCONFIG} bytes, which is not followed here")
 }

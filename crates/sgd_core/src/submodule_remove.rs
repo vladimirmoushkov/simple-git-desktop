@@ -11,7 +11,9 @@
 //!    `.gitmodules`. Then the folder is counted again where it is now: a program that had a file of it open can have written
 //!    it since the first count, and what the person did not confirm is not deleted. Last the index is committed without
 //!    the submodule and with the new `.gitmodules`.
-//! 4. The folder that was set aside is deleted. What cannot be deleted is a notice that names it: the removal is done.
+//! 4. The folder gets a name that says that it is of no use any more (`sgd-gone-submodule-<random>`, only in the Git
+//!    folder) and is deleted. What cannot be deleted is a notice that names it: the removal is done. The next removal
+//!    deletes what is left under such a name ([`leftovers`]).
 //!
 //! A step before 4 that fails puts everything back, byte for byte, and the folder under its name. A crash leaves the whole
 //! folder where step 2 put it, and the next removal names it. What a program puts at the folder's old path meanwhile (an
@@ -27,6 +29,7 @@ use crate::lfs::only_here::{self, Folder};
 use crate::model::{RepositoryLocation, RepositoryStatus};
 use crate::native_write::config_text::{ConfigEdit, remove_sections, unset_all};
 use crate::native_write::index_txn::IndexTxn;
+use crate::native_write::leftovers;
 use crate::native_write::path_removal::remove_untracked_in;
 use crate::native_write::path_rules::is_dot_git_anywhere;
 use crate::native_write::{failpoint, fatal};
@@ -87,7 +90,7 @@ struct Look<'a> {
 const OP: &str = "remove a submodule";
 const GITLINK: u32 = 0o160000;
 /// How a folder that was set aside is called, with something random after it.
-const ASIDE: &str = "sgd-removed-";
+const ASIDE: &str = leftovers::SUBMODULE_ASIDE;
 
 /// Every entry of `folder` (`set_aside::entries`).
 fn entries(folder: &Path) -> Result<Vec<(PathBuf, std::fs::Metadata)>> {
@@ -405,14 +408,14 @@ impl Git {
             notes.push(format!("{path} has no section in .gitmodules, so no settings were removed with it."));
         }
         // 2. and 3.
+        let (aside_name, gone_name) = (set_aside::name(ASIDE), set_aside::name(leftovers::SUBMODULE_GONE));
         let mut done = Done::default();
         let outcome = (|| -> Result<()> {
             if there {
                 failpoint("submodule-remove:aside").map_err(|error| not_aside(path, &error))?;
                 done.aside = Some((
                     folder.clone(),
-                    set_aside::to(&folder, &git_directory, &set_aside::name(ASIDE))
-                        .map_err(|error| not_aside(path, &error))?,
+                    set_aside::to(&folder, &git_directory, &aside_name).map_err(|error| not_aside(path, &error))?,
                 ));
             }
             for (step, mut edit) in edits.drain(..).enumerate() {
@@ -439,12 +442,13 @@ impl Git {
         }
         // 4. the removal is done; only now something is deleted
         if let Some((_, aside)) = done.aside
+            && let aside = leftovers::is_final(aside, &git_directory, &gone_name)
             && let (Some(place), Some(name)) = (aside.parent(), aside.file_name())
         {
             let removal = remove_untracked_in(place, &[PathBuf::from(name)], None);
             if !removal.notices.is_empty() {
                 let beside = match place == git_directory {
-                    true => "",
+                    true => " The next removal tries again.",
                     false => " It shows as untracked until you delete it; do not commit it.",
                 };
                 notes.push(format!(
@@ -454,6 +458,9 @@ impl Git {
                 ));
             }
         }
+        // (and what earlier removals left; not this one's again)
+        notes.extend(leftovers::clean(&git_directory));
+        drop((aside_name, gone_name));
         if there && has_something(&folder) {
             notes.push(format!(
                 "The submodule is removed, but a program has put something at {path} again meanwhile. It was left there; \

@@ -55,9 +55,6 @@ impl Smudge {
         if let Some(reason) = settings::foreign(config) {
             return Err(reason);
         }
-        if let Some(name) = settings::unread(config, repo) {
-            return Err(format!("{name} is set, which is not followed here yet"));
-        }
         let asked = |name: &str| {
             config_value::variable(git, name).is_ok_and(|value| value.is_some_and(|value| settings::is_true(&value)))
         };

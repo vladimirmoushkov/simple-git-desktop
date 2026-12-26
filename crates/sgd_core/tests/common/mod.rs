@@ -175,6 +175,50 @@ pub fn these_with_sha256_names(names: &[&str], skip: &[&str]) {
     assert!(said.contains("test result: ok.") && !said.contains(" ok. 0 passed"), "nothing ran:\n{said}");
 }
 
+/// Says so past the capture of the test runner, which shows nothing of a test that passes.
+#[allow(dead_code)]
+pub fn not_run(what: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "NOT RUN {what}");
+}
+
+/// Runs this test program once more in a folder where names that differ only in capitals are one, as on the disks of Windows and
+/// macOS (`one_name.c`), without the tests of `skip`. On those systems the program is on such a disk already. The test that
+/// calls it is called `where_capitals_do_not_count`.
+#[allow(dead_code)]
+pub fn again_where_capitals_do_not_count(skip: &[&str]) {
+    if !cfg!(target_os = "linux") || std::env::var_os("SGD_ONE_NAME").is_some() {
+        return;
+    }
+    let folder = std::env::temp_dir().join(format!("sgd-one-name-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("a folder");
+    let folder = std::fs::canonicalize(folder).expect("the folder");
+    let library = folder.join("one_name.so");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common/one_name.c");
+    let built =
+        Command::new("cc").args(["-shared", "-fPIC", "-w", "-o"]).arg(&library).arg(source).arg("-ldl").output();
+    match built {
+        Err(error) => {
+            not_run(&format!("where capitals do not count: there is no C compiler `cc` ({error})"));
+            return;
+        }
+        Ok(built) => assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr)),
+    }
+    let place = folder.join("tests");
+    std::fs::create_dir_all(&place).expect("a folder");
+    let mut program = Command::new(std::env::current_exe().expect("this program"));
+    program.env("LD_PRELOAD", &library).env("SGD_ONE_NAME", &place).env("TMPDIR", &place).arg("--nocapture");
+    for name in ["with_sha256_names", "where_capitals_do_not_count"].iter().chain(skip) {
+        program.args(["--skip", name]);
+    }
+    let output = program.output().expect("start this program again");
+    let said = String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned();
+    assert!(output.status.success(), "{said}");
+    assert!(said.contains("test result: ok.") && !said.contains(" ok. 0 passed"), "nothing ran:\n{said}");
+    assert!(!said.contains("tells capitals apart"), "the rig was not at work:\n{said}");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 /// How many digits the ids of this program's new repositories have (see [`again_with_sha256_names`]).
 pub fn id_digits() -> usize {
     if std::env::var_os("GIT_DEFAULT_HASH").is_some_and(|name| name == "sha256") { 64 } else { 40 }
@@ -279,7 +323,23 @@ pub fn native(variables: impl IntoIterator<Item = (String, String)>) -> Git {
 
 /// Writes a hook, executable where files have modes. Git (and the engine) pass over a hook that is not executable, so a
 /// test that only writes the file proves nothing outside Windows.
+///
+/// Where files have modes another program writes it. A program that a test beside this one starts at that moment would have
+/// the file open for writing too, until it begins, and Linux runs no file that is open so ("Text file busy").
 pub fn write_hook(path: impl AsRef<Path>, text: impl AsRef<[u8]>) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        let mut shell = std::process::Command::new("/bin/sh");
+        shell.args(["-c", "cat > \"$0\""]).arg(path.as_ref()).stdin(std::process::Stdio::piped());
+        let mut shell = shell.spawn()?;
+        let sent = shell.stdin.take().expect("it is piped").write_all(text.as_ref());
+        if !shell.wait()?.success() {
+            return Err(std::io::Error::other(format!("{} was not written", path.as_ref().display())));
+        }
+        sent?;
+    }
+    #[cfg(not(unix))]
     std::fs::write(&path, text)?;
     make_executable(path.as_ref())
 }

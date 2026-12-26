@@ -23,7 +23,9 @@ use crate::other_repository::{self, NotOpened};
 use crate::process::{full_path, git_error};
 use crate::progress::Progress;
 use crate::submodule_clone::{Created, Place};
-use crate::submodule_config::{Entry, Modules, Strategy, is_relative_url, unsupported, up_path};
+use crate::submodule_config::{
+    Entry, Modules, Recorded, Strategy, is_relative_url, recorded_gitmodules, unsupported, up_path,
+};
 use crate::submodules::submodule_path;
 use anyhow::Result;
 use git2::{Config, Oid, Repository};
@@ -93,6 +95,29 @@ fn failed(mut failures: Vec<anyhow::Error>) -> Result<()> {
         1 => Err(failures.remove(0)),
         _ => Err(git_error(failures.iter().map(|error| format!("{error:#}")).collect::<Vec<_>>().join("\n"), 1)),
     }
+}
+
+const IN_CONFLICT: &str = "fatal: .gitmodules is in conflict";
+const IN_CONFLICT_INSIDE: &str = "fatal: .gitmodules of the submodule '";
+
+/// The repository's `.gitmodules` cannot be used. [`conflict_inside`] says in which submodule, where it is one.
+fn in_conflict() -> anyhow::Error {
+    let why = "so it does not say which address and settings its submodules have. Resolve it first, then try again.";
+    git_error(format!("{IN_CONFLICT}, {why}"), 128)
+}
+
+/// The error of the look ahead inside the submodule `path`: a `.gitmodules` in conflict is named by the path from the
+/// repository above, since the person sees only the topmost one. Every other error goes on as it is.
+fn conflict_inside(error: anyhow::Error, path: &str) -> anyhow::Error {
+    let Some(git) = error.downcast_ref::<crate::process::GitError>() else { return error };
+    let said = if let Some(rest) = git.message.strip_prefix(IN_CONFLICT_INSIDE) {
+        format!("{IN_CONFLICT_INSIDE}{path}/{rest}")
+    } else if let Some(rest) = git.message.strip_prefix(IN_CONFLICT) {
+        format!("{IN_CONFLICT_INSIDE}{path}' is in conflict{rest}")
+    } else {
+        return error;
+    };
+    git_error(said, git.exit_code)
 }
 
 /// What an error of the submodules inside `path` says in the words of the repository above: every `submodule path 'x'`
@@ -268,7 +293,7 @@ impl Git {
         let repo = self.open_for_submodules(location)?;
         let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
         Self::refuse_active_pathspecs(&config)?;
-        let modules = Self::modules_of(location)?;
+        let modules = Self::modules_of(&repo, location)?;
         let (links, all) = Self::index_links(&repo)?;
         let worktree = location.worktree_path.clone().unwrap_or_default();
         let selected = Self::select(links, &all, std::slice::from_ref(&path))?;
@@ -478,10 +503,22 @@ impl Git {
         Ok((key, address))
     }
 
-    fn modules_of(location: &RepositoryLocation) -> Result<Modules> {
-        match &location.worktree_path {
-            Some(worktree) => Modules::read(&worktree.join(".gitmodules")),
-            None => Ok(Modules::default()),
+    /// What declares the submodules of `location` for a write: `.gitmodules` on the disk, or when it is not there the one in
+    /// the index, or in the last commit when its deletion is staged, as with Git. While it is in conflict the file on the
+    /// disk may hold the address of one side, so nothing is taken from it (Git ends with success then, and has done
+    /// nothing; a known difference).
+    fn modules_of(repo: &Repository, location: &RepositoryLocation) -> Result<Modules> {
+        let Some(worktree) = &location.worktree_path else { return Ok(Modules::default()) };
+        let file = worktree.join(".gitmodules");
+        let recorded = recorded_gitmodules(repo).map_err(|error| fatal(&error))?;
+        if matches!(recorded, Recorded::InConflict) {
+            return Err(in_conflict());
+        }
+        match (file.symlink_metadata(), recorded) {
+            (Err(error), Recorded::Index(id) | Recorded::Commit(id)) if crate::not_there::is_absent(&error) => {
+                Modules::read_text(repo.find_blob(id).map_err(|error| fatal(&error))?.content())
+            }
+            _ => Modules::read(&file),
         }
     }
 
@@ -594,17 +631,23 @@ impl Git {
             Moving::To(commit) => repo.find_commit(commit).and_then(|commit| commit.tree()).ok(),
             _ => None,
         };
+        // a conflict is in the index that is there now, also when the repository is going to another commit
+        if target_tree.is_some()
+            && matches!(recorded_gitmodules(&repo).map_err(|error| fatal(&error))?, Recorded::InConflict)
+        {
+            return Err(in_conflict());
+        }
         // what the update will read is the `.gitmodules` of the commit this repository is at when it gets to them: for a
         // repository that is going to another commit, that commit's (its update settings can differ from the ones here)
         let modules = match &target_tree {
             Some(tree) => match tree.get_path(Path::new(".gitmodules")) {
                 Ok(found) => match repo.find_blob(found.id()) {
                     Ok(blob) => Modules::read_text(blob.content())?,
-                    Err(_) => Self::modules_of(location)?,
+                    Err(_) => Self::modules_of(&repo, location)?,
                 },
                 Err(_) => Modules::default(),
             },
-            None => Self::modules_of(location)?,
+            None => Self::modules_of(&repo, location)?,
         };
         // (in the commit it is going to, the submodules are the ones that commit has)
         let of_target: Option<Vec<Link>> = target_tree.as_ref().map(|tree| {
@@ -681,7 +724,8 @@ impl Git {
                 Some(at) => Moving::To(at),
                 None => Moving::Unknown,
             };
-            self.refuse_what_needs_files(&nested, &[], call, nested_moving)?;
+            self.refuse_what_needs_files(&nested, &[], call, nested_moving)
+                .map_err(|error| conflict_inside(error, &link.path))?;
         }
         Ok(())
     }
@@ -692,7 +736,7 @@ impl Git {
     /// follow) and ends with exit code 1; only a fatal error (128) stops it.
     fn update_in(&self, location: &RepositoryLocation, paths: &[String], call: &Call<'_>) -> Result<()> {
         let repo = self.open_for_submodules(location)?;
-        let modules = Self::modules_of(location)?;
+        let modules = Self::modules_of(&repo, location)?;
         let (links, all) = Self::index_links(&repo)?;
         let selected = Self::select(links, &all, paths)?;
         if selected.is_empty() {
@@ -908,7 +952,7 @@ keep out of the folder '{0}', remove the folder, and initialize the submodule ag
     fn refuse_unread_before_sync(&self, location: &RepositoryLocation, paths: &[String]) -> Result<()> {
         let repo = self.open_for_submodules(location)?;
         let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
-        let modules = Self::modules_of(location)?;
+        let modules = Self::modules_of(&repo, location)?;
         let (links, all) = Self::index_links(&repo)?;
         let worktree = location.worktree_path.clone().unwrap_or_default();
         let selected = Self::select(links, &all, paths)?;
@@ -926,7 +970,7 @@ keep out of the folder '{0}', remove the folder, and initialize the submodule ag
                     let nested_repo = self.open_for_submodules(&nested)?;
                     let config = nested_repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
                     Self::default_remote_of(&nested_repo, &config).unsupported("sync submodules")?;
-                    self.refuse_unread_before_sync(&nested, &[])?
+                    self.refuse_unread_before_sync(&nested, &[]).map_err(|error| conflict_inside(error, &link.path))?
                 }
                 Err(error)
                     if crate::process::unsupported(&error).is_some()
@@ -945,7 +989,7 @@ keep out of the folder '{0}', remove the folder, and initialize the submodule ag
         let repo = self.open_for_submodules(location)?;
         let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
         Self::refuse_active_pathspecs(&config)?;
-        let modules = Self::modules_of(location)?;
+        let modules = Self::modules_of(&repo, location)?;
         let (links, all) = Self::index_links(&repo)?;
         let worktree = location.worktree_path.clone().unwrap_or_default();
         for link in Self::select(links, &all, paths)? {

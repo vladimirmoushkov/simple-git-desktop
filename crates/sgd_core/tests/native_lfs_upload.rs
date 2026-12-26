@@ -208,11 +208,12 @@ fn has_no_hook(folder: &Path) {
 
 /// The hook of git-lfs, for Git.
 fn uploads_with_git_lfs(folder: &Path) {
-    let hooks = folder.join("..").join(format!("{}-hooks", folder.file_name().unwrap().to_string_lossy()));
+    // (its plain name: Git for Windows starts no hook whose folder is named with `\\?\`)
+    let hooks = folder.with_file_name(format!("{}-hooks", folder.file_name().unwrap().to_string_lossy()));
     std::fs::create_dir_all(&hooks).unwrap();
     common::write_hook(hooks.join("pre-push"), format!("#!/bin/sh\n{} lfs pre-push \"$@\"\n", common::git_in_sh()))
         .unwrap();
-    run(folder, &["config", "core.hooksPath", &text(&hooks.canonicalize().unwrap())]);
+    run(folder, &["config", "core.hooksPath", &text(&hooks)]);
 }
 
 impl Case {

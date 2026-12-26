@@ -33,6 +33,10 @@ pub enum LargeServer {
     Gives,
     /// It does not have the file, and begins to send [`MINE`] and stops.
     GoneAndMineStalls,
+    /// It lacks the file and takes an upload of it.
+    Lacks,
+    /// It lacks the file, begins to take an upload of it and never answers.
+    UploadStalls,
 }
 
 /// A Git LFS server on this machine. The flag says that the file itself has been asked for.
@@ -86,6 +90,9 @@ pub fn large_file_server(mode: LargeServer) -> (u16, Arc<std::sync::atomic::Atom
                             LargeServer::Gone | LargeServer::GoneAndMineStalls if !is_about_mine => {
                                 "\"error\":{\"code\":404,\"message\":\"gone\"}".to_string()
                             }
+                            LargeServer::Lacks | LargeServer::UploadStalls => format!(
+                                "\"size\":{size},\"actions\":{{\"upload\":{{\"href\":\"http://127.0.0.1:{port}/{place}\"}}}}"
+                            ),
                             _ => format!(
                                 "\"size\":{size},\"actions\":{{\"download\":{{\"href\":\"http://127.0.0.1:{port}/{place}\"}}}}"
                             ),
@@ -101,6 +108,10 @@ pub fn large_file_server(mode: LargeServer) -> (u16, Arc<std::sync::atomic::Atom
                         return None;
                     } else if path == "/object" {
                         flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        if mode == LargeServer::UploadStalls {
+                            std::thread::sleep(std::time::Duration::from_secs(20));
+                            return None;
+                        }
                         if matches!(mode, LargeServer::Stalls | LargeServer::SignInThenStalls) {
                             answer("200 OK", "", &LARGE[..3], LARGE.len())?;
                             std::thread::sleep(std::time::Duration::from_secs(20));

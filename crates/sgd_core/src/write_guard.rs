@@ -19,7 +19,7 @@ use crate::object_id::Format;
 use crate::process::unsupported_error;
 use crate::state::Formats;
 use anyhow::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// A write to an existing repository, as the person asked for it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -181,21 +181,59 @@ pub(crate) struct Substituted {
 }
 
 /// The reason, read from the repository with this common folder; None when there is none or it cannot be opened (the
-/// write itself then says why).
-fn unfollowed_condition(common: &Path) -> Option<String> {
-    let config = git2::Repository::open(common).and_then(|repository| repository.config()).ok()?;
-    crate::native::unfollowed_condition(&config)
+/// write itself then says why). `opened`: a repository that this same operation has just opened, so that its configuration
+/// need not be read a second time. `outside`: the configuration files outside the repository, when they are known.
+fn unfollowed_condition(
+    common: &Path,
+    opened: Option<&git2::Repository>,
+    outside: Option<&[PathBuf]>,
+) -> Option<String> {
+    if outside.is_some_and(|outside| includes_nothing(common, outside)) {
+        return None;
+    }
+    let config = match opened.filter(|repository| is_as_opened_by_its_folder(repository)) {
+        Some(repository) => repository.config(),
+        None => git2::Repository::open(common).and_then(|repository| repository.config()),
+    };
+    crate::native::unfollowed_condition(&config.ok()?)
+}
+
+/// Whether no configuration file has the word `include`: then there is no condition, and no other file that could have one. Most
+/// repositories are so, and the few files are read much faster than libgit2 makes a configuration of them. A file that cannot
+/// be read says nothing.
+fn includes_nothing(common: &Path, outside: &[PathBuf]) -> bool {
+    const WORD: &[u8] = b"include";
+    let own = [common.join("config"), common.join("config.worktree")];
+    own.iter().chain(outside).all(|file| match crate::held_file::read(file) {
+        Ok(text) => !text.windows(WORD.len()).any(|word| word[0] | 0x20 == b'i' && word.eq_ignore_ascii_case(WORD)),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    })
+}
+
+/// Whether the conditions of `includeIf` are decided for this handle as for one on its common folder: the same Git folder,
+/// HEAD, `config.worktree` and working folder. So it is in a main checkout with its own `.git`, and in a bare repository. A
+/// linked worktree has all four of its own, a submodule's Git folder does not always lead to its working folder, and
+/// a `.git` that is a link is followed only when it is opened itself, which gives the files other names.
+/// (`tests::a_condition_is_decided_alike_with_the_open_repository`)
+fn is_as_opened_by_its_folder(repository: &git2::Repository) -> bool {
+    let Some(folder) = repository.workdir() else {
+        return repository.is_bare() && repository.path() == repository.commondir();
+    };
+    let own = folder.join(".git");
+    own == repository.path()
+        && own == repository.commondir()
+        && std::fs::symlink_metadata(&own).is_ok_and(|entry| entry.is_dir())
 }
 
 impl Substituted {
-    fn look(common: &Path) -> Substituted {
+    fn look(common: &Path, opened: Option<&git2::Repository>, outside: Option<&[PathBuf]>) -> Substituted {
         let grafts = match std::fs::metadata(common.join("info").join("grafts")) {
             Ok(file) => !file.is_file() || file.len() > 0,
             Err(error) => error.kind() != std::io::ErrorKind::NotFound,
         };
         let disordered = crate::ref_store::packed_order::check(common).is_err();
         let replaced = crate::ref_store::has_replaced(common).unwrap_or(true);
-        let condition = unfollowed_condition(common).is_some();
+        let condition = unfollowed_condition(common, opened, outside).is_some();
         Substituted { replaced, grafts, disordered, condition }
     }
 }
@@ -203,7 +241,7 @@ impl Substituted {
 /// Refuses to work in another repository than the one the write is for (a submodule) when it has replaced objects, or a
 /// `packed-refs` that is not in order; `what` names it.
 pub(crate) fn refuse_replaced(common: &Path, operation: &str, what: &str) -> Result<()> {
-    if Substituted::look(common).replaced {
+    if crate::ref_store::has_replaced(common).unwrap_or(true) {
         return Err(unsupported_error(
             operation,
             format!("{what} has replaced objects (git replace), which the built-in engine does not follow yet"),
@@ -316,7 +354,7 @@ impl WriteKind {
                 "has grafted commits (info/grafts), which the built-in engine does not follow here yet"
             }
             Some(Unproven::Condition) => {
-                return match unfollowed_condition(common) {
+                return match unfollowed_condition(common, None, None) {
                     Some(reason) => Err(unsupported_error(self.name(), format!("{reason}; nothing was changed"))),
                     None => self.check(kept, Substituted { condition: false, ..substituted }, common),
                 };
@@ -360,13 +398,15 @@ impl Git {
             return Ok(());
         }
         let common = &location.common_directory;
-        write.check(self.formats_for(location)?, self.look_for_substituted(common), common)
+        write.check(self.formats_for(location)?, self.look_for_substituted(common, None), common)
     }
 
     /// What is read in place of the objects of the repository with this common folder. It is kept for
-    /// [`Git::write_blocked`] only: a write looks again.
-    pub(crate) fn look_for_substituted(&self, common: &Path) -> Substituted {
-        let found = Substituted::look(common);
+    /// [`Git::write_blocked`] only: a write looks again. `opened`: see [`unfollowed_condition`].
+    pub(crate) fn look_for_substituted(&self, common: &Path, opened: Option<&git2::Repository>) -> Substituted {
+        let is_known = self.is_native() && self.config_context().is_active();
+        let outside = is_known.then(|| self.shared_config_files());
+        let found = Substituted::look(common, opened, outside.as_deref());
         let mut kept = self.inner.state.substituted.lock().unwrap();
         if kept.len() >= 256 {
             kept.clear();
@@ -383,7 +423,7 @@ impl Git {
         }
         self.forget_format(&location.git_directory);
         let common = &location.common_directory;
-        write.check(self.formats_for(location)?, self.look_for_substituted(common), common)
+        write.check(self.formats_for(location)?, self.look_for_substituted(common, None), common)
     }
 }
 
@@ -430,5 +470,152 @@ mod tests {
         assert_eq!(git.write_blocked(&location, WriteKind::Commit), Some(NOT_YET_WITH_REPLACED));
         assert_eq!(git.write_blocked(&location, WriteKind::LockWorktree), None);
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Every kind of repository beside every kind of condition: the answer with the handle that is open already is the one
+    /// a new handle on the common folder gives.
+    #[test]
+    fn a_condition_is_decided_alike_with_the_open_repository() {
+        let top = std::env::temp_dir().join(format!("sgd-conditions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        std::fs::create_dir_all(&top).unwrap();
+        let top = std::fs::canonicalize(&top).unwrap();
+        let slashes = |path: &Path| path.to_str().unwrap().trim_start_matches(r"\\?\").replace('\\', "/");
+        let who = git2::Signature::now("Ann", "ann@example.com").unwrap();
+        let commit = |repo: &git2::Repository| {
+            let tree = repo.find_tree(repo.treebuilder(None).unwrap().write().unwrap()).unwrap();
+            repo.commit(Some("HEAD"), &who, &who, "one", &tree, &[]).unwrap();
+        };
+        let made = |name: &str, bare: bool| {
+            let mut options = git2::RepositoryInitOptions::new();
+            let _ = options.bare(bare).initial_head("main");
+            let repo = git2::Repository::init_opts(top.join(name), &options).unwrap();
+            commit(&repo);
+            repo
+        };
+        let linked = |repo: &git2::Repository, name: &str| {
+            repo.worktree(name, &top.join(name), None).unwrap();
+        };
+        let main = made("main", false);
+        linked(&main, "linked");
+        std::fs::create_dir(top.join("main/folder")).unwrap();
+        let bare = made("bare.git", true);
+        linked(&bare, "of-bare");
+        let named = made("named", false);
+        // (a working folder that is named, once as a submodule has it and once without the setting)
+        for (name, setting) in [("module", true), ("module-unnamed", false)] {
+            let folder = main.path().join("modules").join(name);
+            let repo = git2::Repository::init_bare(&folder).unwrap();
+            commit(&repo);
+            let mut config = repo.config().unwrap();
+            config.set_bool("core.bare", false).unwrap();
+            if setting {
+                config.set_str("core.worktree", &slashes(&top.join(name))).unwrap();
+            }
+            std::fs::create_dir(top.join(name)).unwrap();
+            std::fs::write(top.join(name).join(".git"), format!("gitdir: {}\n", slashes(&folder))).unwrap();
+        }
+        let here = slashes(&top.join("named"));
+        named.config().unwrap().set_str("core.worktree", &here).unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::create_dir(top.join("through")).unwrap();
+            std::os::unix::fs::symlink(main.path(), top.join("through/.git")).unwrap();
+        }
+
+        // what a condition brings in is itself a condition that is not followed, so that it is seen whether it was
+        let unfollowed = "[includeIf \"hostname:somewhere\"]\n\tpath = none\n";
+        std::fs::write(top.join("brought"), unfollowed).unwrap();
+        let bring =
+            |condition: &str| format!("[includeIf \"{condition}\"]\n\tpath = {}\n", slashes(&top.join("brought")));
+        let mut texts = vec![String::new(), unfollowed.to_string(), "[include]\n\tpath = ../none\n".to_string()];
+        for name in ["main", "linked", "bare.git", "of-bare", "named", "module", "module-unnamed", "through"] {
+            texts.push(bring(&format!("gitdir:**/{name}/**")));
+            texts.push(bring(&format!("gitdir:**/{name}")));
+            texts.push(bring(&format!("onbranch:{name}")));
+            texts.push(bring(&format!("worktree:**/{name}")));
+            texts.push(bring(&format!("worktree:**/{name}/**")));
+        }
+        texts.push(bring("gitdir:**/.git"));
+        texts.push(bring("gitdir/i:**/MAIN/**"));
+        texts.push(bring("worktree/i:**/MAIN"));
+
+        let (mut found, mut spared, mut without_the_word, mut own_is_another, mut rows) = (0, 0, 0, Vec::new(), 0);
+        let places =
+            ["main", "main/folder", "linked", "bare.git", "of-bare", "named", "module", "module-unnamed", "through"];
+        for place in places.into_iter().filter(|place| top.join(place).exists()) {
+            let folder = top.join(place);
+            let open = || git2::Repository::open_ext(&folder, git2::RepositoryOpenFlags::empty(), [&top]).unwrap();
+            let (common, own) = (open().commondir().to_path_buf(), open().path().to_path_buf());
+            let before = std::fs::read_to_string(common.join("config")).unwrap();
+            for text in &texts {
+                // in the repository's file; in the main checkout's config.worktree; in the one of the folder that is open
+                for file in ["config", "main", "own"] {
+                    let worktree_file = if file == "own" { &own } else { &common }.join("config.worktree");
+                    if file == "config" {
+                        std::fs::write(common.join("config"), format!("{before}{text}")).unwrap();
+                    } else {
+                        std::fs::write(
+                            common.join("config"),
+                            format!("{before}[extensions]\n\tworktreeConfig = true\n"),
+                        )
+                        .unwrap();
+                        std::fs::write(&worktree_file, text).unwrap();
+                    }
+                    let asked_anew = {
+                        let config = git2::Repository::open(&common).and_then(|repository| repository.config());
+                        config.ok().and_then(|config| crate::native::unfollowed_condition(&config))
+                    };
+                    let handle = open();
+                    let shown = format!("{place}, {file}: {text}");
+                    assert_eq!(unfollowed_condition(&common, Some(&handle), None), asked_anew, "{shown}");
+                    assert_eq!(unfollowed_condition(&common, None, None), asked_anew, "{shown}");
+                    assert_eq!(unfollowed_condition(&common, None, Some(&[])), asked_anew, "{shown}");
+                    without_the_word += usize::from(includes_nothing(&common, &[]));
+                    rows += 1;
+                    found += usize::from(asked_anew.is_some());
+                    spared += usize::from(is_as_opened_by_its_folder(&handle));
+                    let of_the_handle = crate::native::unfollowed_condition(&handle.config().unwrap());
+                    if of_the_handle != asked_anew {
+                        own_is_another.push(shown);
+                    }
+                    let _ = std::fs::remove_file(&worktree_file);
+                }
+            }
+            std::fs::write(common.join("config"), before).unwrap();
+        }
+        println!(
+            "{rows} rows, {found} with a condition, {spared} with the open repository, {without_the_word} by the text"
+        );
+        println!("the handle's own answer is another one in {}:\n{}", own_is_another.len(), own_is_another.join("\n"));
+        assert!(found > 30 && spared > 100 && without_the_word > 10, "{found}, {spared}, {without_the_word}");
+        // the reason for the exceptions
+        for place in ["linked", "of-bare"] {
+            assert!(own_is_another.iter().any(|shown| shown.starts_with(place)), "{place}");
+        }
+        std::fs::remove_dir_all(&top).unwrap();
+    }
+
+    /// Every file libgit2 reads is asked for the word, in any capitals, and one that cannot be read is not "nothing".
+    #[test]
+    fn the_word_is_found_in_every_configuration_file() {
+        let top = std::env::temp_dir().join(format!("sgd-include-word-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        std::fs::create_dir_all(top.join("folder")).unwrap();
+        let outside = [top.join("system"), top.join("global")];
+        assert!(includes_nothing(&top, &outside), "none of them is there");
+        for name in ["config", "config.worktree", "system", "global"] {
+            std::fs::write(top.join(name), "[user]\n\tname = Ann\n").unwrap();
+        }
+        assert!(includes_nothing(&top, &outside));
+        for name in ["config", "config.worktree", "system", "global"] {
+            for text in ["[include]", "[InCLudeIf \"onbranch:a\"]", "i\n[include"] {
+                std::fs::write(top.join(name), text).unwrap();
+                assert!(!includes_nothing(&top, &outside), "{name}: {text}");
+            }
+            std::fs::write(top.join(name), "").unwrap();
+        }
+        assert!(includes_nothing(&top, &outside) && !includes_nothing(&top, &[top.join("folder")]));
+        std::fs::remove_dir_all(&top).unwrap();
     }
 }

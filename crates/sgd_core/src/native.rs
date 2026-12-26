@@ -1222,7 +1222,7 @@ fn read_status_from(
         }
     }
     let BranchState { tip, branch, upstream: upstream_name, ahead, behind, bad_rule } =
-        branch_state(repo, &config, unborn_ok, stop)?;
+        branch_state(repo, &config, unborn_ok, false, stop)?;
     // The workspace status leaves the submodules' content out where the command route does (what changed inside is read
     // apart, `Git::count_changes_inside`); inside a submodule (`Rows::Whole`) it is read.
     let leave_content = rows == Rows::Workspace && can_leave_submodule_content(git, location, &config);
@@ -1471,10 +1471,13 @@ struct BranchState {
     bad_rule: Option<String>,
 }
 
+/// `without_packed`: packed-refs is known not to be readable. The upstream has its name from the configuration then, also when its
+/// commit cannot be looked up.
 fn branch_state(
     repo: &Repository,
     config: &git2::Config,
     unborn_ok: bool,
+    without_packed: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<BranchState, Decline> {
     // HEAD must exist (an unborn branch is Git's, except for the built-in engine), and a detached HEAD has no branch.
@@ -1546,6 +1549,7 @@ fn branch_state(
             Err(error) if error.code() == git2::ErrorCode::NotFound || error.class() == git2::ErrorClass::Reference => {
                 upstream_name = Some(short_reference(full))
             }
+            Err(_) if without_packed => upstream_name = Some(short_reference(full)),
             Err(_) => return Err(Decline::new("the upstream branch cannot be read")),
         }
     }
@@ -1558,12 +1562,14 @@ pub(crate) fn read_status_basics(
     git: &Git,
     location: &RepositoryLocation,
     refusal: String,
+    without_packed: bool,
 ) -> Result<RepositoryStatus, Decline> {
     let directory = location.worktree_path.as_ref().or_decline("the repository has no working folder")?;
     let lease = git.engine().open(git, directory, location).or_decline("the repository cannot be opened")?;
     let repo = lease.repository();
     let config = repo.config().or_decline("the configuration cannot be read")?;
-    let BranchState { tip, branch, upstream, ahead, behind, bad_rule } = branch_state(repo, &config, true, &|| false)?;
+    let BranchState { tip, branch, upstream, ahead, behind, bad_rule } =
+        branch_state(repo, &config, true, without_packed, &|| false)?;
     // (an operation that is not known keeps the actions off, as one in progress does)
     let InProgress { operation, merge_heads } = in_progress(&location.git_directory)
         .unwrap_or_else(|error| InProgress { operation: Some(error.to_string()), merge_heads: Vec::new() });

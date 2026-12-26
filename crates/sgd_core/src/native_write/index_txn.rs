@@ -417,17 +417,24 @@ impl IndexTxn {
     }
 
     fn begin_with(repo: Repository, operation: &str, seen: Option<SeenIndex>) -> Result<IndexTxn> {
+        let began = std::time::Instant::now();
+        let mark = |what: &str| {
+            let text = format!("PROBE begin: {what} {:.1} ms\n", began.elapsed().as_secs_f64() * 1000.0);
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), text.as_bytes());
+        };
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let ids = super::format_of(&repo)?;
         let git_dir = repo.path().to_path_buf();
         let target = git_dir.join("index");
         let lock = git_dir.join("index.lock");
         let unreadable = |e: &Error| unreadable(operation, e);
+        mark("start");
         // A first look, before any file is created: an index this engine cannot read is declined without a trace.
         let first = match seen {
             Some(SeenIndex { bytes, index }) => bytes.map(|bytes| (bytes, index)),
             None => read_whole(&target, ids, operation)?,
         };
+        mark("first reading");
         run_before_lock_hook();
         match super::lock_file::create_exclusive_with(&lock, create_new) {
             Ok(file) => drop(file),
@@ -444,13 +451,16 @@ impl IndexTxn {
         // From here on the guard removes what we created on any failure.
         let mut guard = Guard { lock, work: work.clone(), done: false, died: false };
         guard.step("index:locked").map_err(|e| io_anyhow(&e))?;
+        mark("lock file");
         // (with the lock ours, no other write that is still running has a private copy here)
         sweep(&git_dir);
+        mark("sweep");
         // The index is read now that the lock is ours: a `git add` or `git pull` that finished before this point is part
         // of what we edit, and nobody can change the file until we are done.
         // (The same bytes as at the first look, every one of them, need not be read as an index again. Its size, its times and
         // its checksum would not do: with `index.skipHash` the checksum is zero in every index.)
         let as_seen = first.as_ref().is_some_and(|(bytes, _)| holds_exactly(&target, bytes));
+        mark("same bytes");
         let read = match first {
             Some(read) if as_seen => Some(read),
             first => {
@@ -459,6 +469,7 @@ impl IndexTxn {
             }
         };
         let (before, parsed) = read.unzip();
+        mark("second look");
         if let Some(bytes) = &before {
             let file = super::lock_file::create_exclusive(&work).map_err(|e| io_anyhow(&e))?;
             // The copy is as new as this moment on purpose. libgit2 smudges the racily clean entries when it writes an index
@@ -474,10 +485,12 @@ impl IndexTxn {
             .and_then(|_| std::fs::metadata(&target).and_then(|m| m.modified()).ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64);
+        mark("private copy");
         let cleared = match &before {
             Some(bytes) => super::sparse::clear_present(&repo, ids, bytes, operation)?,
             None => None,
         };
+        mark("clear_present");
         if let Some(bytes) = &cleared {
             crate::written::write(&work, bytes).map_err(|e| io_anyhow(&e))?;
         }
@@ -486,8 +499,11 @@ impl IndexTxn {
             _ => ids.open_index(&work),
         }
         .map_err(|e| unreadable(&e))?;
+        mark("index of the copy");
         repo.set_index(&mut index).map_err(|e| unreadable(&e))?;
+        mark("set_index");
         let settings = Settings::read(&repo);
+        mark("settings");
         let mut txn = IndexTxn {
             repo,
             ids,

@@ -633,6 +633,33 @@ static int winhttp_receive_response(winhttp_stream *s)
 	return winhttp_wait(s, WinHttpReceiveResponse(s->request, 0), true);
 }
 
+/*
+ * Simple Git Desktop: the next bytes of the answer, as soon as there are any
+ * (README.md, patch 96). WinHttpReadData ends when all it was asked for has
+ * come, so it is asked for what is there. At the end of the answer nothing is
+ * there; it is asked all the same, and says whether that is the end.
+ */
+static int winhttp_receive_some(winhttp_stream *s, size_t wanted)
+{
+	winhttp_exchange *x = s->exchange;
+	int error;
+
+	/* (without the number of bytes: an asynchronous request says it in winhttp_status) */
+	if ((error = winhttp_begin(s)) < 0 ||
+	    (error = winhttp_wait(s, WinHttpQueryDataAvailable(s->request, moved_bytes(s)), true)) < 0)
+		return error;
+
+	wanted = min(wanted, EXCHANGE_BUFFER_SIZE);
+
+	if (x->bytes > 0)
+		wanted = min(wanted, x->bytes);
+
+	if ((error = winhttp_begin(s)) < 0)
+		return error;
+
+	return winhttp_wait(s, WinHttpReadData(s->request, x->buffer, (DWORD)wanted, moved_bytes(s)), true);
+}
+
 static int apply_credentials(
 	HINTERNET request,
 	git_net_url *url,
@@ -1323,6 +1350,7 @@ static void CALLBACK winhttp_status(
 			SetEvent(x->completed);
 			break;
 
+		case WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE:
 		case WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE:
 			x->bytes = *((DWORD *)info);
 			SetEvent(x->completed);
@@ -2167,12 +2195,7 @@ received:
 		s->received_response = 1;
 	}
 
-	/* (without the number of bytes: an asynchronous request says it in winhttp_status) */
-	if ((error = winhttp_begin(s)) < 0 ||
-	    (error = winhttp_wait(s, WinHttpReadData(s->request,
-			s->exchange->buffer,
-			(DWORD)min(buf_size, EXCHANGE_BUFFER_SIZE),
-			moved_bytes(s)), true)) < 0)
+	if ((error = winhttp_receive_some(s, buf_size)) < 0)
 		return winhttp_failure(error, "failed to read data", GetLastError());
 
 	memcpy(buffer, s->exchange->buffer, s->exchange->bytes);

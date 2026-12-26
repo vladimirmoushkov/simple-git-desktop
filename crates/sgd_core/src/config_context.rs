@@ -374,6 +374,13 @@ impl ConfigContext {
         *ATTRIBUTES.lock().unwrap() = system.chain(own).collect();
         Ok(())
     }
+
+    /// Whether libgit2 reads the configuration of this context, so that [`ConfigContext::locations`] names all its files.
+    pub(crate) fn is_active(&self) -> bool {
+        let active = ACTIVE.lock().unwrap();
+        self.blocked.is_none()
+            && self.search.as_ref().is_ok_and(|own| active.as_ref().is_some_and(|(paths, _)| paths == own))
+    }
 }
 
 /// Who set libgit2's process-wide search paths. The built-in engine owns them: its context is built from the

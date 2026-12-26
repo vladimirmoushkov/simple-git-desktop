@@ -1890,6 +1890,7 @@ fn collect_changes(
     if let Some(index) = index {
         answered.extend(crate::native_rows::additions_left_out(index, repo, head_tree.as_ref(), &answered, journal)?);
     }
+    let mut conflicts: HashSet<&str> = HashSet::new();
     let mut changes: Vec<Change> = Vec::with_capacity(answered.len() + walked.files.len() + walked.nested.len());
     for (position, row) in answered.iter().enumerate() {
         if position % 256 == 255 {
@@ -1970,6 +1971,10 @@ fn collect_changes(
                 0b110 => "AA",
                 _ => "UU",
             };
+            // (libgit2 has a second one where another name differs only in capitals)
+            if !conflicts.insert(path) {
+                continue;
+            }
             let mut codes = letters.chars();
             let mut change = plain_change(path);
             change.index_code = codes.next().unwrap_or('U');
@@ -2941,16 +2946,17 @@ fn index_exceptions(index: &IndexFile, ignore_case: bool, sparse_present: Option
     if ignore_case {
         // Two tracked names that differ only in capitals are one file where the file system ignores case: Git's status
         // reads the one working file for both, libgit2 for neither of them alike. (Names that differ in the capital of a
-        // letter beyond ASCII are two to Git and to our walk, and each finds the file: `native_rows::Folders`.)
-        let mut folded: HashMap<String, Vec<&str>> = HashMap::new();
-        for entry in index.entries.iter().filter(|entry| entry.stage == 0) {
+        // letter beyond ASCII are two to Git and to our walk, and each finds the file: `native_rows::Folders`.) A conflict is in
+        // the index and no question to the file: it keeps its row, and only the other name is one that cannot be told.
+        let mut folded: HashMap<String, Vec<(&str, bool)>> = HashMap::new();
+        for entry in &index.entries {
             let names = folded.entry(entry.path.to_ascii_lowercase()).or_default();
-            if !names.contains(&entry.path.as_str()) {
-                names.push(&entry.path);
+            if !names.iter().any(|(name, _)| *name == entry.path) {
+                names.push((&entry.path, entry.stage != 0));
             }
         }
         for names in folded.values().filter(|names| names.len() > 1) {
-            for name in names {
+            for (name, _) in names.iter().filter(|(_, is_conflict)| !is_conflict) {
                 found.unread.push(UnreadPath {
                     path: (*name).to_string(),
                     reason: "another tracked name differs from it only in capitals, which this file system reads as one file"

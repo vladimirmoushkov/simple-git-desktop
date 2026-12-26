@@ -816,7 +816,7 @@ pub(super) enum BuiltIn {
 }
 
 impl BuiltIn {
-    /// merge-ll.c, `find_ll_merge_driver`.
+    /// What the `merge` attribute says of it, and `merge.default` where it says nothing.
     fn of(setting: &Setting, default: Option<&[u8]>) -> BuiltIn {
         let name = match setting {
             Setting::Set => return BuiltIn::Text,
@@ -1212,7 +1212,7 @@ fn changed_in(
     below
 }
 
-/// The mode Git reads for an entry of a tree (tree-walk.c, `decode_tree_entry`): an early Git wrote others for files.
+/// The mode Git reads for an entry of a tree: an early Git wrote others for files.
 fn as_git_reads(mode: u32) -> u32 {
     match mode & 0o170000 {
         0o100000 if mode & 0o100 != 0 => 0o100755,

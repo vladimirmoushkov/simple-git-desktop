@@ -128,6 +128,13 @@ impl Form {
         }
     }
 
+    /// Replaces the text of a note (it was read behind the open dialog).
+    pub fn set_note(&mut self, id: FieldId, text: impl Into<SharedString>) {
+        if let FieldKind::Note(note) = &mut self.field_mut(id).kind {
+            *note = text.into();
+        }
+    }
+
     pub fn is_checked(&self, id: FieldId) -> bool {
         matches!(&self.field(id).kind, FieldKind::Check(field) if field.checked)
     }

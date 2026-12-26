@@ -246,7 +246,7 @@ impl Git {
         };
         let _ = worktree;
         // a refresh: the buttons follow what another program replaced since the repository was opened
-        self.look_for_substituted(&location.common_directory);
+        self.look_for_substituted(&location.common_directory, None);
         // A race with another writer is retried a few times, then reported as `Busy` (try again): a transient
         // state is never "not supported", and the next refresh reads the repository again.
         // One scan per checkout at a time with one waiting: a newer request stops an older scan at its next checkpoint.

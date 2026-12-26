@@ -95,9 +95,14 @@ fn fixture(sandbox: &Sandbox, depth: usize) -> Fixture {
 }
 
 /// What `job` says on a thread with a small stack.
+#[track_caller]
 fn on_a_small_stack<T: Send>(job: impl FnOnce() -> T + Send) -> T {
+    // (the probe asks for other sizes, and a process that ends has told where it was)
+    let stack = std::env::var("SGD_PROBE_STACK").map_or(STACK, |text| text.parse().unwrap());
+    let at = std::panic::Location::caller();
+    println!("START|line {}|stack {stack}", at.line());
     std::thread::scope(|scope| {
-        std::thread::Builder::new().stack_size(STACK).spawn_scoped(scope, job).unwrap().join().expect("it ended well")
+        std::thread::Builder::new().stack_size(stack).spawn_scoped(scope, job).unwrap().join().expect("it ended well")
     })
 }
 
@@ -193,6 +198,7 @@ fn the_library_reads_as_deep_as_git() {
         let sandbox = Sandbox::new("deep_library");
         let fixture = fixture(&sandbox, depth);
         for (what, job) in LIBRARY {
+            println!("NEXT|{what}|{depth}");
             let said = on_a_small_stack(|| {
                 let repo = Repository::open(&fixture.work).unwrap();
                 job(&fixture, &repo).map_err(|error| error.message().to_string())
@@ -365,4 +371,241 @@ fn the_limit_is_one_number() {
     assert!(header.lines().any(|line| line == format!("#define GIT_TREE_MAX_DEPTH {DEEPEST}")));
     let engine = include_str!("../src/native.rs");
     assert!(engine.contains("const MAX_TREE_DEPTH: usize = 2048;"));
+}
+
+/// A walk goes through the folders as `git ls-tree -r -t` lists them, or with each folder after what is in it; a folder can be
+/// left out, a walk can be stopped, and it ends with an error where a folder's tree is missing.
+#[test]
+fn a_walk_has_the_order_of_git() {
+    use git2::{TreeWalkMode, TreeWalkResult};
+    let sandbox = Sandbox::new("deep_order");
+    let work = sandbox.init("work");
+    for path in ["a", "b/c/d", "b/c/e/f", "b/g", "b-h", "i/j/k", "l"] {
+        std::fs::create_dir_all(work.join(path).parent().unwrap()).unwrap();
+        std::fs::write(work.join(path), path).unwrap();
+    }
+    git(&work, &["add", "."]).unwrap();
+    let id = git(&work, &["write-tree"]).unwrap();
+    let repo = Repository::open(&work).unwrap();
+    let tree = repo.find_tree(common::oid(id.trim())).unwrap();
+    let walked = |mode, answer: &dyn Fn(&str) -> TreeWalkResult| {
+        let mut paths = Vec::new();
+        let ended = tree.walk(mode, |folder, entry| {
+            paths.push(format!("{folder}{}", entry.name().unwrap()));
+            answer(paths.last().unwrap())
+        });
+        (paths, ended.is_ok())
+    };
+    let go_on = |_: &str| TreeWalkResult::Ok;
+    let listed = git(&work, &["ls-tree", "-r", "-t", "--name-only", id.trim()]).unwrap();
+    let listed: Vec<String> = listed.lines().map(String::from).collect();
+    assert_eq!(walked(TreeWalkMode::PreOrder, &go_on), (listed.clone(), true));
+    let after = ["a", "b-h", "b/c/d", "b/c/e/f", "b/c/e", "b/c", "b/g", "b", "i/j/k", "i/j", "i", "l"];
+    assert_eq!(walked(TreeWalkMode::PostOrder, &go_on), (after.map(String::from).to_vec(), true));
+    let skip = |path: &str| if path == "b/c" { TreeWalkResult::Skip } else { TreeWalkResult::Ok };
+    let without: Vec<String> = listed.iter().filter(|path| !path.starts_with("b/c/")).cloned().collect();
+    assert_eq!(walked(TreeWalkMode::PreOrder, &skip), (without, true));
+    for mode in [TreeWalkMode::PreOrder, TreeWalkMode::PostOrder] {
+        let stop = |path: &str| if path == "b/c/e/f" { TreeWalkResult::Abort } else { TreeWalkResult::Ok };
+        assert_eq!(walked(mode, &stop).0.last().unwrap(), "b/c/e/f");
+    }
+    let lost = git(&work, &["rev-parse", &format!("{}:b/c/e", id.trim())]).unwrap();
+    std::fs::remove_file(work.join(".git/objects").join(&lost[..2]).join(lost[2..].trim())).unwrap();
+    for mode in [TreeWalkMode::PreOrder, TreeWalkMode::PostOrder] {
+        // (opened again: what was read once stays in the memory of the other)
+        let repo = Repository::open(&work).unwrap();
+        let mut paths = Vec::new();
+        let ended = repo.find_tree(common::oid(id.trim())).unwrap().walk(mode, |folder, entry| {
+            paths.push(format!("{folder}{}", entry.name().unwrap()));
+            TreeWalkResult::Ok
+        });
+        assert!(ended.is_err() && paths.iter().any(|path| path == "b/c/d") && !paths.iter().any(|path| path == "l"));
+    }
+}
+
+/// What the app does, one by one, for the probe.
+const ACTIONS: &[&str] = &["status", "stage", "the index written", "fetch", "push", "clone", "commit", "merge"];
+
+fn act(what: &str, f: &Fixture) -> Result<(), String> {
+    let index = f.work.join(".git/index");
+    let beside = |name: &str| f.work.with_file_name(name);
+    match what {
+        "status" | "stage" | "the index written" => {
+            std::fs::write(&index, index_file(f.depth, Some(&f.trees), f.blob)).unwrap();
+            std::fs::write(f.work.join("new"), "x\n").unwrap();
+        }
+        "fetch" => {
+            Repository::init(beside("fetch")).unwrap().remote("origin", f.work.to_str().unwrap()).unwrap();
+        }
+        "push" => {
+            Repository::init_bare(beside("to.git")).unwrap();
+            Repository::open(&f.work).unwrap().remote("to", beside("to.git").to_str().unwrap()).unwrap();
+        }
+        "clone" => Repository::open(&f.work).unwrap().set_head("refs/heads/main").unwrap(),
+        "commit" => std::fs::write(&index, index_file(f.depth, None, f.blob)).unwrap(),
+        _ => {}
+    }
+    on_a_small_stack(|| {
+        paint();
+        let said = act_here(what, f, &beside);
+        println!("USED|{}", written_over());
+        said
+    })
+}
+
+fn act_here(what: &str, f: &Fixture, beside: &dyn Fn(&str) -> PathBuf) -> Result<(), String> {
+    let said = |result: anyhow::Result<()>| result.map_err(|error| format!("{error:#}"));
+    let cancel = Cancel::new();
+    let engine = native();
+    match what {
+        "status" => said(engine.open(&f.work).and_then(|place| engine.status(&place)).map(|_| ())),
+        "stage" => said(engine.open(&f.work).and_then(|place| {
+            let mut changes = engine.status(&place)?.changes;
+            changes.retain(|change| change.path == "new");
+            engine.stage(&place, &changes).map(|_| ())
+        })),
+        "the index written" => Repository::open(&f.work)
+            .and_then(|repo| repo.index()?.write())
+            .map_err(|error| error.message().to_string()),
+        "fetch" => said(
+            engine
+                .open(&beside("fetch"))
+                .and_then(|place| engine.fetch_with_progress(&place, None, &cancel, None).map(|_| ())),
+        ),
+        "push" => {
+            said(engine.open(&f.work).and_then(|place| {
+                engine.push_with_progress(&place, "main", Some("to"), None, &cancel, None).map(|_| ())
+            }))
+        }
+        "clone" => said(
+            engine
+                .clone_repository_with_progress(f.work.to_str().unwrap(), &beside("clone"), None, &cancel, None)
+                .map(|_| ()),
+        ),
+        "commit" => {
+            said(engine.open(&f.work).and_then(|place| engine.commit(&place, "deep", None, None, &cancel).map(|_| ())))
+        }
+        "merge" => {
+            let repo = Repository::open(&f.work).unwrap();
+            let id = |name: &str| repo.refname_to_id(&format!("refs/heads/{name}")).unwrap();
+            match sgd_core::native_write::merge_compute::compute_with_base(&repo, id("base"), id("main"), id("other")) {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(refusal)) => Err(refusal.to_string()),
+                Err(error) => Err(format!("{error:#}")),
+            }
+        }
+        _ => unreachable!("{what}"),
+    }
+}
+
+const PATTERN: u64 = 0x5a5a_a5a5_5a5a_a5a5;
+/// 6 MB, of a stack of 8.
+const WORDS: usize = 6 * 1024 * 1024 / 8;
+
+/// Fills the stack below the caller. What the caller calls next is written over it.
+#[inline(never)]
+fn paint() {
+    let mut room = std::mem::MaybeUninit::<[u64; WORDS]>::uninit();
+    let at = room.as_mut_ptr().cast::<u64>();
+    // (from above: some systems give a stack its pages in this order only)
+    (0..WORDS).rev().for_each(|place| unsafe { at.add(place).write_volatile(PATTERN) });
+    std::hint::black_box(at);
+}
+
+/// How many bytes of it were written over since.
+#[inline(never)]
+fn written_over() -> usize {
+    let mut room = std::mem::MaybeUninit::<[u64; WORDS]>::uninit();
+    let at = std::hint::black_box(room.as_mut_ptr().cast::<u64>());
+    let is_other = |place: usize| unsafe { at.add(place).read_volatile() } != PATTERN;
+    // (one word alone in a page can be this function's own: a large frame is touched page by page before it is used)
+    let lowest = (0..WORDS - 1).find(|place| is_other(*place) && is_other(place + 1));
+    lowest.map_or(0, |place| (WORDS - place) * 8)
+}
+
+/// One operation in a process of its own (`probe` starts it), and the stack that its thread used. (Threads that it starts
+/// itself have their own.)
+#[test]
+#[ignore = "started by the probe"]
+fn one_operation() {
+    let what = std::env::var("SGD_PROBE_WHAT").unwrap();
+    let depth: usize = std::env::var("SGD_PROBE_DEPTH").unwrap().parse().unwrap();
+    let sandbox = Sandbox::new("deep_probe");
+    let fixture = fixture(&sandbox, depth);
+    println!("START|{what}|{depth}");
+    let said = match LIBRARY.iter().find(|(name, _)| *name == what) {
+        Some((_, job)) => on_a_small_stack(|| {
+            paint();
+            let said = Repository::open(&fixture.work)
+                .and_then(|repo| job(&fixture, &repo))
+                .map_err(|error| error.message().to_string());
+            println!("USED|{}", written_over());
+            said
+        }),
+        None => act(&what, &fixture),
+    };
+    println!("ENDED|{}", format!("{said:?}").chars().take(160).collect::<String>());
+}
+
+/// The stack that each operation used, at three depths; then each test of this file in a process of its own, on threads of
+/// three sizes. It tells, and fails only where it has nothing to tell.
+#[test]
+#[ignore = "a probe, started by hand"]
+fn probe() {
+    let child = |test: &str, stack: usize, what: &str, depth: usize| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--nocapture", "--include-ignored"])
+            .env("SGD_PROBE_STACK", stack.to_string())
+            .env("SGD_PROBE_WHAT", what)
+            .env("SGD_PROBE_DEPTH", depth.to_string())
+            .output()
+            .unwrap();
+        let text = [output.stdout, output.stderr].map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).concat();
+        (output.status, text)
+    };
+    let value = |text: &str, key: &str| {
+        text.lines().find_map(|line| line.split_once(key).map(|(_, rest)| rest.to_string())).unwrap_or("-".into())
+    };
+    let names: Vec<&str> = LIBRARY.iter().map(|(name, _)| *name).chain(ACTIONS.iter().copied()).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let told = std::sync::atomic::AtomicUsize::new(0);
+    let depths = [1, 500, DEEPEST];
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while let Some(what) = names.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let all = depths.map(|depth| child("one_operation", 8 << 20, what, depth));
+                    let used: Vec<usize> =
+                        all.iter().filter_map(|(_, text)| value(text, "USED|").parse().ok()).collect();
+                    if let [_, middle, deep] = used[..] {
+                        told.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let each = deep.saturating_sub(middle) / (DEEPEST - 500);
+                        println!("EVIDENCE|{what}|stack at {depths:?} folders {used:?}|a folder more {each}");
+                    }
+                    for (depth, (status, text)) in depths.iter().zip(&all) {
+                        println!("EVIDENCE|{what}|{depth}|{status}|{}", value(text, "ENDED|"));
+                        if !status.success() {
+                            println!("{text}");
+                        }
+                    }
+                }
+            });
+        }
+    });
+    for test in [
+        "the_library_reads_as_deep_as_git",
+        "an_index_is_read_and_written_however_deep_its_paths_are",
+        "a_commit_a_clone_a_fetch_and_a_push_refuse_what_is_too_deep_and_change_nothing",
+        "a_merge_goes_as_deep_as_git",
+        "the_limit_is_one_number",
+    ] {
+        for stack in [512 * 1024, 1024 * 1024, 2048 * 1024] {
+            let (status, text) = child(test, stack, "", 0);
+            println!("EVIDENCE|{test}|{} KB|{status}", stack / 1024);
+            if !status.success() {
+                println!("{text}");
+            }
+        }
+    }
+    assert_eq!(told.into_inner(), names.len(), "an operation has not told how much stack it used");
 }

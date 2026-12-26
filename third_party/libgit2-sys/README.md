@@ -26086,6 +26086,938 @@ Test: `cargo test -p sgd_core --test native_left_lock_names` (it makes such name
   */
 ```
 
+### 105. tree.c, tree-cache.c, transports/local.c (no call for each folder)
+
+After patch 99 six functions still called themselves for each folder: the writing of the trees of an index, the walk through a
+tree, the reading and writing of the trees that an index remembers, those made from a tree, and the look through the trees of a clone
+that is cut off. With 2,048 folders each step costs that many times, and how much depends on the compiler: half a megabyte was enough
+on Linux and on macOS, and not on Windows. Each is now a loop with a list of the folders that are open. The order is the same: what is
+written, what the walk calls back for and in which order a pack is filled.
+
+Tests: `cargo test -p sgd_core --test native_deep_folders`.
+
+```diff
+diff --git a/libgit2/src/libgit2/transports/local.c b/libgit2/src/libgit2/transports/local.c
+index a997e732..d550366a 100644
+--- a/libgit2/src/libgit2/transports/local.c
++++ b/libgit2/src/libgit2/transports/local.c
+@@ -1062,30 +1062,61 @@ static int shallow_push(git_array_oid_t *todo, const git_oid *id)
+ 	return 0;
+ }
+ 
+-/* The tree and everything in it: into `has_objects`, or into the pack. */
+-static int shallow_tree(shallow_fetch *f, const git_oid *id, bool send, size_t depth)
++/* Simple Git Desktop: README.md, patch 105. A tree that is looked through. */
++struct shallow_open {
++	git_tree *tree;
++	size_t next;
++};
++
++typedef git_array_t(struct shallow_open) shallow_trees;
++
++/* Puts the tree on the list, unless it was looked through before. */
++static int shallow_open(shallow_trees *open, shallow_fetch *f, const git_oid *id, bool send)
+ {
+-	git_repository *repo = send ? f->from : f->to;
+-	git_tree *tree = NULL;
+-	size_t i, count;
++	struct shallow_open *last;
++	git_tree *tree;
+ 	int error;
+ 
+ 	if (send && oidset_contains(&f->has_objects, id))
+ 		return 0;
+ 	if ((error = shallow_add(f, send ? &f->sent : &f->has_objects, id)) <= 0)
+ 		return error;
+-	if ((error = git_tree__check_depth(depth)) < 0 ||
+-	    (error = git_tree_lookup(&tree, repo, id)) < 0 ||
+-	    (send && (error = git_packbuilder_insert(f->pack, id, NULL)) < 0))
+-		goto done;
++	if ((error = git_tree__check_depth(open->size)) < 0 ||
++	    (error = git_tree_lookup(&tree, send ? f->from : f->to, id)) < 0)
++		return error;
++
++	if ((last = git_array_alloc(*open)) == NULL) {
++		git_tree_free(tree);
++		return -1;
++	}
++	last->tree = tree;
++	last->next = 0;
++
++	return send ? git_packbuilder_insert(f->pack, id, NULL) : 0;
++}
+ 
+-	for (i = 0, count = git_tree_entrycount(tree); i < count; i++) {
+-		const git_tree_entry *entry = git_tree_entry_byindex(tree, i);
+-		const git_oid *entry_id = git_tree_entry_id(entry);
++/* The tree and everything in it: into `has_objects`, or into the pack. */
++static int shallow_tree(shallow_fetch *f, const git_oid *id, bool send)
++{
++	shallow_trees open = GIT_ARRAY_INIT;
++	struct shallow_open *at;
++	int error = shallow_open(&open, f, id, send);
++
++	while (error >= 0 && (at = git_array_last(open)) != NULL) {
++		const git_tree_entry *entry = git_tree_entry_byindex(at->tree, at->next);
++		const git_oid *entry_id;
++
++		if (!entry) {
++			git_tree_free(at->tree);
++			open.size--;
++			continue;
++		}
++		at->next++;
++		entry_id = git_tree_entry_id(entry);
+ 
+ 		switch (git_tree_entry_type(entry)) {
+ 		case GIT_OBJECT_TREE:
+-			error = shallow_tree(f, entry_id, send, depth + 1);
++			error = shallow_open(&open, f, entry_id, send);
+ 			break;
+ 		case GIT_OBJECT_BLOB:
+ 			if (!send)
+@@ -1098,16 +1129,12 @@ static int shallow_tree(shallow_fetch *f, const git_oid *id, bool send, size_t d
+ 		default: /* a submodule's commit is not here */
+ 			break;
+ 		}
+-
+-		if (error < 0)
+-			goto done;
+ 	}
+ 
+-	error = 0;
+-
+-done:
+-	git_tree_free(tree);
+-	return error;
++	while ((at = git_array_pop(open)) != NULL)
++		git_tree_free(at->tree);
++	git_array_clear(open);
++	return error < 0 ? error : 0;
+ }
+ 
+ /* The commit `id` leads to; a tag on the way is sent, too. */
+@@ -1209,7 +1236,7 @@ static int shallow_insert(
+ 
+ 		if (oidset_contains(&f.has, &id)) {
+ 			if ((error = git_commit_lookup(&commit, repo, &id)) < 0 ||
+-			    (error = shallow_tree(&f, git_commit_tree_id(commit), false, 0)) < 0)
++			    (error = shallow_tree(&f, git_commit_tree_id(commit), false)) < 0)
+ 				goto done;
+ 		} else {
+ 			if ((error = shallow_add(&f, &f.sent, &id)) < 0)
+@@ -1232,7 +1259,7 @@ static int shallow_insert(
+ 		if (oidset_contains(&f.has, &f.todo.ptr[i]))
+ 			continue;
+ 		if ((error = git_commit_lookup(&commit, t->repo, &f.todo.ptr[i])) < 0 ||
+-		    (error = shallow_tree(&f, git_commit_tree_id(commit), true, 0)) < 0)
++		    (error = shallow_tree(&f, git_commit_tree_id(commit), true)) < 0)
+ 			goto done;
+ 		git_commit_free(commit);
+ 		commit = NULL;
+diff --git a/libgit2/src/libgit2/tree-cache.c b/libgit2/src/libgit2/tree-cache.c
+index 29758b6c..dcdc5d57 100644
+--- a/libgit2/src/libgit2/tree-cache.c
++++ b/libgit2/src/libgit2/tree-cache.c
+@@ -71,22 +71,55 @@ const git_tree_cache *git_tree_cache_get(const git_tree_cache *tree, const char
+ 	}
+ }
+ 
+-/* Simple Git Desktop: README.md, patch 99. GIT_ITEROVER for one that is deeper than a tree is read. */
+-static int read_tree_internal(
++/*
++ * Simple Git Desktop: README.md, patch 105. A folder that is open, and the next one
++ * in it. A list of them and not a call for each: how much stack a thread has differs.
++ */
++struct open_node {
++	git_tree_cache *node;
++	size_t next;
++};
++
++typedef git_array_t(struct open_node) open_nodes;
++
++static int open_node(open_nodes *open, git_tree_cache *node)
++{
++	struct open_node *last = git_array_alloc(*open);
++	GIT_ERROR_CHECK_ALLOC(last);
++
++	last->node = node;
++	last->next = 0;
++	return 0;
++}
++
++/* Where the next node goes; NULL when there is none. */
++static git_tree_cache **next_node(open_nodes *open)
++{
++	struct open_node *last;
++
++	while ((last = git_array_last(*open)) != NULL) {
++		if (last->next < last->node->children_count) {
++			last->next++;
++			return &last->node->children[last->next - 1];
++		}
++		open->size--;
++	}
++
++	return NULL;
++}
++
++/* One node, with room for those in it. */
++static int read_node(
+ 	git_tree_cache **out,
+ 	const char **buffer_in,
+ 	const char *buffer_end,
+ 	git_oid_t oid_type,
+-	git_pool *pool,
+-	size_t depth)
++	git_pool *pool)
+ {
+ 	git_tree_cache *tree = NULL;
+ 	const char *name_start, *buffer;
+ 	size_t oid_size = git_oid_size(oid_type);
+-	int count, error;
+-
+-	if (depth > GIT_TREE_MAX_DEPTH)
+-		return GIT_ITEROVER;
++	int count;
+ 
+ 	buffer = name_start = *buffer_in;
+ 
+@@ -127,9 +160,8 @@ static int read_tree_internal(
+ 		buffer += oid_size;
+ 	}
+ 
+-	/* Parse children: */
+ 	if (tree->children_count > 0) {
+-		size_t i, bufsize;
++		size_t bufsize;
+ 
+ 		GIT_ERROR_CHECK_ALLOC_MULTIPLY(&bufsize, tree->children_count, sizeof(git_tree_cache*));
+ 
+@@ -137,13 +169,6 @@ static int read_tree_internal(
+ 		GIT_ERROR_CHECK_ALLOC(tree->children);
+ 
+ 		memset(tree->children, 0x0, bufsize);
+-
+-		for (i = 0; i < tree->children_count; ++i) {
+-			if ((error = read_tree_internal(&tree->children[i], &buffer, buffer_end, oid_type, pool, depth + 1)) == GIT_ITEROVER)
+-				return error;
+-			if (error < 0)
+-				goto corrupted;
+-		}
+ 	}
+ 
+ 	*buffer_in = buffer;
+@@ -155,6 +180,36 @@ static int read_tree_internal(
+ 	return -1;
+ }
+ 
++/* Simple Git Desktop: README.md, patch 99. GIT_ITEROVER for one that is deeper than a tree is read. */
++static int read_nodes(
++	git_tree_cache **out,
++	const char **buffer,
++	const char *buffer_end,
++	git_oid_t oid_type,
++	git_pool *pool)
++{
++	git_tree_cache *root = NULL, **next = &root;
++	open_nodes open = GIT_ARRAY_INIT;
++	int error = 0;
++
++	do {
++		if (open.size > GIT_TREE_MAX_DEPTH) {
++			error = GIT_ITEROVER;
++			break;
++		}
++
++		if ((error = read_node(next, buffer, buffer_end, oid_type, pool)) < 0 ||
++		    (error = open_node(&open, *next)) < 0)
++			break;
++	} while ((next = next_node(&open)) != NULL);
++
++	git_array_clear(open);
++
++	if (!error)
++		*out = root;
++	return error;
++}
++
+ int git_tree_cache_read(
+ 	git_tree_cache **tree,
+ 	const char *buffer,
+@@ -163,7 +218,7 @@ int git_tree_cache_read(
+ 	git_pool *pool)
+ {
+ 	const char *buffer_end = buffer + buffer_size;
+-	int error = read_tree_internal(tree, &buffer, buffer_end, oid_type, pool, 0);
++	int error = read_nodes(tree, &buffer, buffer_end, oid_type, pool);
+ 
+ 	/* (the entries of the index say the same: it is read without the extension) */
+ 	if (error == GIT_ITEROVER) {
+@@ -182,16 +237,28 @@ int git_tree_cache_read(
+ 	return 0;
+ }
+ 
+-static int read_tree_recursive(git_tree_cache *cache, const git_tree *tree, git_pool *pool, size_t depth)
+-{
+-	git_repository *repo;
+-	size_t i, j, nentries, ntrees, alloc_size;
+-	int error;
++/* A folder of a tree, and the node that is made of it. */
++struct open_tree {
++	git_tree_cache *cache;
++	git_tree *tree;
++	size_t next_entry, next_child;
++};
+ 
+-	if ((error = git_tree__check_depth(depth)) < 0)
+-		return error;
++typedef git_array_t(struct open_tree) open_trees;
+ 
+-	repo = git_tree_owner(tree);
++/* `tree` belongs to the list, or is freed. */
++static int open_tree(open_trees *open, git_tree_cache *cache, git_tree *tree, git_pool *pool)
++{
++	struct open_tree *last;
++	size_t i, nentries, ntrees = 0, alloc_size;
++
++	if (git_tree__check_depth(open->size) < 0 || (last = git_array_alloc(*open)) == NULL) {
++		git_tree_free(tree);
++		return -1;
++	}
++	last->cache = cache;
++	last->tree = tree;
++	last->next_entry = last->next_child = 0;
+ 
+ 	git_oid_cpy(&cache->oid, git_tree_id(tree));
+ 	nentries = git_tree_entrycount(tree);
+@@ -201,12 +268,8 @@ static int read_tree_recursive(git_tree_cache *cache, const git_tree *tree, git_
+ 	 * so we don't have to realloc and change the pointers for the
+ 	 * parents.
+ 	 */
+-	ntrees = 0;
+ 	for (i = 0; i < nentries; i++) {
+-		const git_tree_entry *entry;
+-
+-		entry = git_tree_entry_byindex(tree, i);
+-		if (git_tree_entry_filemode(entry) == GIT_FILEMODE_TREE)
++		if (git_tree_entry_filemode(git_tree_entry_byindex(tree, i)) == GIT_FILEMODE_TREE)
+ 			ntrees++;
+ 	}
+ 
+@@ -215,34 +278,58 @@ static int read_tree_recursive(git_tree_cache *cache, const git_tree *tree, git_
+ 	cache->children_count = ntrees;
+ 	cache->children = git_pool_mallocz(pool, alloc_size);
+ 	GIT_ERROR_CHECK_ALLOC(cache->children);
++	return 0;
++}
+ 
+-	j = 0;
+-	for (i = 0; i < nentries; i++) {
+-		const git_tree_entry *entry;
+-		git_tree *subtree;
++/* Simple Git Desktop: README.md, patch 105. */
++static int read_trees(git_tree_cache *cache, git_tree *root, git_pool *pool)
++{
++	git_repository *repo = git_tree_owner(root);
++	open_trees open = GIT_ARRAY_INIT;
++	struct open_tree *at;
++	const git_tree_entry *entry;
++	git_tree_cache *child;
++	git_tree *tree;
++	int error;
+ 
+-		entry = git_tree_entry_byindex(tree, i);
+-		if (git_tree_entry_filemode(entry) != GIT_FILEMODE_TREE) {
+-			cache->entry_count++;
++	if ((error = git_tree_dup(&tree, root)) < 0)
++		return error;
++
++	error = open_tree(&open, cache, tree, pool);
++
++	while (!error && (at = git_array_last(open)) != NULL) {
++		if (at->next_entry == git_tree_entrycount(at->tree)) {
++			child = at->cache;
++			git_tree_free(at->tree);
++			open.size--;
++
++			if ((at = git_array_last(open)) != NULL)
++				at->cache->entry_count += child->entry_count;
+ 			continue;
+ 		}
+ 
+-		if ((error = git_tree_cache_new(&cache->children[j], git_tree_entry_name(entry), cache->oid_type, pool)) < 0)
+-			return error;
++		entry = git_tree_entry_byindex(at->tree, at->next_entry);
++		at->next_entry++;
++
++		if (git_tree_entry_filemode(entry) != GIT_FILEMODE_TREE) {
++			at->cache->entry_count++;
++			continue;
++		}
+ 
+-		if ((error = git_tree_lookup(&subtree, repo, git_tree_entry_id(entry))) < 0)
+-			return error;
++		if ((error = git_tree_cache_new(&child, git_tree_entry_name(entry), cache->oid_type, pool)) < 0)
++			break;
+ 
+-		error = read_tree_recursive(cache->children[j], subtree, pool, depth + 1);
+-		git_tree_free(subtree);
+-		cache->entry_count += cache->children[j]->entry_count;
+-		j++;
++		at->cache->children[at->next_child] = child;
++		at->next_child++;
+ 
+-		if (error < 0)
+-			return error;
++		if ((error = git_tree_lookup(&tree, repo, git_tree_entry_id(entry))) == 0)
++			error = open_tree(&open, child, tree, pool);
+ 	}
+ 
+-	return 0;
++	while ((at = git_array_pop(open)) != NULL)
++		git_tree_free(at->tree);
++	git_array_clear(open);
++	return error;
+ }
+ 
+ int git_tree_cache_read_tree(git_tree_cache **out, const git_tree *tree, git_oid_t oid_type, git_pool *pool)
+@@ -253,7 +340,7 @@ int git_tree_cache_read_tree(git_tree_cache **out, const git_tree *tree, git_oid
+ 	if ((error = git_tree_cache_new(&cache, "", oid_type, pool)) < 0)
+ 		return error;
+ 
+-	if ((error = read_tree_recursive(cache, tree, pool, 0)) < 0)
++	if ((error = read_trees(cache, (git_tree *)tree, pool)) < 0)
+ 		return error;
+ 
+ 	*out = cache;
+@@ -283,22 +370,27 @@ int git_tree_cache_new(git_tree_cache **out, const char *name, git_oid_t oid_typ
+ 	return 0;
+ }
+ 
+-static void write_tree(git_str *out, git_tree_cache *tree)
++static void write_node(git_str *out, const git_tree_cache *tree)
+ {
+-	size_t i;
+-
+ 	git_str_printf(out, "%s%c%"PRIdZ" %"PRIuZ"\n", tree->name, 0, tree->entry_count, tree->children_count);
+ 
+ 	if (tree->entry_count != -1)
+ 		git_str_put(out, (char *)&tree->oid.id, git_oid_size(tree->oid_type));
+-
+-	for (i = 0; i < tree->children_count; i++)
+-		write_tree(out, tree->children[i]);
+ }
+ 
+ int git_tree_cache_write(git_str *out, git_tree_cache *tree)
+ {
+-	write_tree(out, tree);
++	/* Simple Git Desktop: README.md, patch 105 */
++	open_nodes open = GIT_ARRAY_INIT;
++	git_tree_cache **next = &tree;
++	int error;
++
++	do {
++		write_node(out, *next);
++		error = open_node(&open, *next);
++	} while (!error && (next = next_node(&open)) != NULL);
++
++	git_array_clear(open);
+ 
+-	return git_str_oom(out) ? -1 : 0;
++	return error < 0 || git_str_oom(out) ? -1 : 0;
+ }
+diff --git a/libgit2/src/libgit2/tree.c b/libgit2/src/libgit2/tree.c
+index e31f951c..466a7017 100644
+--- a/libgit2/src/libgit2/tree.c
++++ b/libgit2/src/libgit2/tree.c
+@@ -712,108 +712,124 @@ static int check_depth_of_paths(git_index *index)
+ 	return 0;
+ }
+ 
+-static int write_tree(
+-	git_oid *oid,
+-	git_repository *repo,
+-	git_index *index,
+-	const char *dirname,
+-	size_t start,
+-	git_str *shared_buf)
++/* Simple Git Desktop: README.md, patch 105. A folder whose tree is being made. */
++struct open_folder {
++	git_treebuilder *bld;
++	char *name; /* from the root, without a slash at the end */
++};
++
++typedef git_array_t(struct open_folder) open_folders;
++
++/* `name` belongs to the list, or is freed. */
++static int open_folder(open_folders *open, git_repository *repo, char *name)
+ {
+-	git_treebuilder *bld = NULL;
+-	size_t i, entries = git_index_entrycount(index);
+-	int error;
+-	size_t dirname_len = strlen(dirname);
+-	const git_tree_cache *cache;
++	struct open_folder *last;
++	git_treebuilder *bld;
+ 
+-	cache = git_tree_cache_get(index->tree, dirname);
+-	if (cache != NULL && cache->entry_count >= 0){
+-		git_oid_cpy(oid, &cache->oid);
+-		return (int)find_next_dir(dirname, index, start);
++	if (!name || git_treebuilder_new(&bld, repo, NULL) < 0) {
++		git__free(name);
++		return -1;
+ 	}
+ 
+-	if ((error = git_treebuilder_new(&bld, repo, NULL)) < 0 || bld == NULL)
++	if ((last = git_array_alloc(*open)) == NULL) {
++		git_treebuilder_free(bld);
++		git__free(name);
+ 		return -1;
++	}
+ 
+-	/*
+-	 * This loop is unfortunate, but necessary. The index doesn't have
+-	 * any directories, so we need to handle that manually, and we
+-	 * need to keep track of the current position.
+-	 */
+-	for (i = start; i < entries; ++i) {
+-		const git_index_entry *entry = git_index_get_byindex(index, i);
++	last->bld = bld;
++	last->name = name;
++	return 0;
++}
++
++static int add_to_folder(struct open_folder *folder, const char *name, const git_oid *id, git_filemode_t mode)
++{
++	return check_file_and_folder(folder->bld, folder->name, name) < 0 ? -1 :
++		append_entry(folder->bld, name, id, mode, true);
++}
++
++/* The tree of `path` goes into the folder that it is in, by the last part of its name. */
++static int add_subtree(struct open_folder *folder, const char *path, const git_oid *id)
++{
++	const char *last_comp = strrchr(path, '/');
++
++	return add_to_folder(folder, last_comp ? last_comp + 1 : path, id, S_IFDIR);
++}
++
++/*
++ * The index doesn't have any directories, so the list has the folders that the
++ * entry at `i` is in, as far as they are open.
++ */
++static int write_tree(git_oid *oid, git_repository *repo, git_index *index, git_str *shared_buf)
++{
++	open_folders open = GIT_ARRAY_INIT;
++	struct open_folder *at;
++	size_t i = 0, entries = git_index_entrycount(index);
++	int error = open_folder(&open, repo, git__strdup(""));
++
++	while (!error && (at = git_array_last(open)) != NULL) {
++		const git_index_entry *entry = i < entries ? git_index_get_byindex(index, i) : NULL;
++		size_t name_len = strlen(at->name);
+ 		const char *filename, *next_slash;
+ 
+-	/*
+-	 * If we've left our (sub)tree, exit the loop and return. The
+-	 * first check is an early out (and security for the
+-	 * third). The second check is a simple prefix comparison. The
+-	 * third check catches situations where there is a directory
+-	 * win32/sys and a file win32mmap.c. Without it, the following
+-	 * code believes there is a file win32/mmap.c
+-	 */
+-		if (strlen(entry->path) < dirname_len ||
+-		    memcmp(entry->path, dirname, dirname_len) ||
+-		    (dirname_len > 0 && entry->path[dirname_len] != '/')) {
+-			break;
++		/*
++		 * If we've left this folder, its tree is complete. The length is
++		 * looked at first, for the other two; the slash tells the folder
++		 * win32 from a file win32mmap.c.
++		 */
++		if (!entry || strlen(entry->path) < name_len ||
++		    memcmp(entry->path, at->name, name_len) ||
++		    (name_len > 0 && entry->path[name_len] != '/')) {
++			struct open_folder done = *at;
++			git_oid id;
++
++			open.size--;
++			error = git_treebuilder__write_with_buffer(&id, done.bld, shared_buf);
++
++			if (!error && (at = git_array_last(open)) != NULL)
++				error = add_subtree(at, done.name, &id);
++			else if (!error)
++				git_oid_cpy(oid, &id);
++
++			git_treebuilder_free(done.bld);
++			git__free(done.name);
++			continue;
+ 		}
+ 
+-		filename = entry->path + dirname_len;
++		filename = entry->path + name_len;
+ 		if (*filename == '/')
+ 			filename++;
+-		next_slash = strchr(filename, '/');
+-		if (next_slash) {
+-			git_oid sub_oid;
+-			int written;
+-			char *subdir, *last_comp;
+-
+-			subdir = git__strndup(entry->path, next_slash - entry->path);
+-			GIT_ERROR_CHECK_ALLOC(subdir);
+-
+-			/* Write out the subtree */
+-			written = write_tree(&sub_oid, repo, index, subdir, i, shared_buf);
+-			if (written < 0) {
+-				git__free(subdir);
+-				goto on_error;
+-			} else {
+-				i = written - 1; /* -1 because of the loop increment */
++
++		if ((next_slash = strchr(filename, '/')) != NULL) {
++			char *subdir = git__strndup(entry->path, next_slash - entry->path);
++			const git_tree_cache *cache;
++
++			if (!subdir) {
++				error = -1;
++				break;
+ 			}
+ 
+-			/*
+-			 * We need to figure out what we want toinsert
+-			 * into this tree. If we're traversing
+-			 * deps/zlib/, then we only want to write
+-			 * 'zlib' into the tree.
+-			 */
+-			last_comp = strrchr(subdir, '/');
+-			if (last_comp) {
+-				last_comp++; /* Get rid of the '/' */
+-			} else {
+-				last_comp = subdir;
++			cache = git_tree_cache_get(index->tree, subdir);
++			if (cache == NULL || cache->entry_count < 0) {
++				error = open_folder(&open, repo, subdir);
++				continue;
+ 			}
+ 
+-			if ((error = check_file_and_folder(bld, dirname, last_comp)) == 0)
+-				error = append_entry(bld, last_comp, &sub_oid, S_IFDIR, true);
++			i = find_next_dir(subdir, index, i);
++			error = add_subtree(at, subdir, &cache->oid);
+ 			git__free(subdir);
+-			if (error < 0)
+-				goto on_error;
+ 		} else {
+-			if ((error = check_file_and_folder(bld, dirname, filename)) == 0)
+-				error = append_entry(bld, filename, &entry->id, entry->mode, true);
+-			if (error < 0)
+-				goto on_error;
++			error = add_to_folder(at, filename, &entry->id, entry->mode);
++			i++;
+ 		}
+ 	}
+ 
+-	if (git_treebuilder__write_with_buffer(oid, bld, shared_buf) < 0)
+-		goto on_error;
+-
+-	git_treebuilder_free(bld);
+-	return (int)i;
+-
+-on_error:
+-	git_treebuilder_free(bld);
+-	return -1;
++	while ((at = git_array_pop(open)) != NULL) {
++		git_treebuilder_free(at->bld);
++		git__free(at->name);
++	}
++	git_array_clear(open);
++	return error < 0 ? -1 : 0;
+ }
+ 
+ int git_tree__write_index(
+@@ -852,7 +868,7 @@ int git_tree__write_index(
+ 		git_index__set_ignore_case(index, false);
+ 	}
+ 
+-	ret = write_tree(oid, repo, index, "", 0, &shared_buf);
++	ret = write_tree(oid, repo, index, &shared_buf);
+ 	git_str_dispose(&shared_buf);
+ 
+ 	if (old_ignore_case)
+@@ -1146,68 +1162,100 @@ int git_tree_entry_bypath(
+ 	return error;
+ }
+ 
++/* Simple Git Desktop: README.md, patch 105. A tree that the walk is in. */
++struct walked_tree {
++	const git_tree *tree;
++	size_t next;
++	size_t path_len; /* of the folder that it is in */
++};
++
++static int walk_callback(git_treewalk_cb callback, const git_str *path, const git_tree_entry *entry, void *payload)
++{
++	int error = callback(path->ptr, entry, payload);
++
++	/* negative value stops iteration */
++	return error < 0 ? git_error_set_after_callback_function(error, "git_tree_walk") : error;
++}
++
+ static int tree_walk(
+-	const git_tree *tree,
++	const git_tree *root,
+ 	git_treewalk_cb callback,
+ 	git_str *path,
+ 	void *payload,
+-	bool preorder,
+-	size_t depth)
++	bool preorder)
+ {
+-	int error = 0;
+-	size_t i;
++	git_array_t(struct walked_tree) open = GIT_ARRAY_INIT;
++	struct walked_tree *at;
+ 	const git_tree_entry *entry;
++	git_tree *subtree;
++	int error = 0;
+ 
+-	git_array_foreach(tree->entries, i, entry) {
+-		if (preorder) {
+-			error = callback(path->ptr, entry, payload);
+-			if (error < 0) { /* negative value stops iteration */
+-				git_error_set_after_callback_function(error, "git_tree_walk");
+-				break;
+-			}
+-			if (error > 0) { /* positive value skips this entry */
+-				error = 0;
+-				continue;
+-			}
+-		}
+-
+-		if (git_tree_entry__is_tree(entry)) {
+-			git_tree *subtree;
+-			size_t path_len = git_str_len(path);
++	if ((at = git_array_alloc(open)) == NULL)
++		return -1;
++	at->tree = root;
++	at->next = at->path_len = 0;
+ 
+-			if ((error = git_tree__check_depth(depth + 1)) < 0)
++	while ((at = git_array_last(open)) != NULL) {
++		if (at->next == at->tree->entries.size) {
++			if (open.size == 1)
+ 				break;
+ 
+-			error = git_tree_lookup(&subtree, tree->object.repo, &entry->oid);
+-			if (error < 0)
+-				break;
++			/* (the entry that it was opened for is the one before the next) */
++			git_tree_free((git_tree *)at->tree);
++			git_str_truncate(path, at->path_len);
++			open.size--;
++			at = git_array_last(open);
++			entry = git_array_get(at->tree->entries, at->next - 1);
++		} else {
++			entry = git_array_get(at->tree->entries, at->next);
++			at->next++;
++
++			if (preorder) {
++				if ((error = walk_callback(callback, path, entry, payload)) < 0)
++					break;
++				if (error > 0) { /* positive value skips this entry */
++					error = 0;
++					continue;
++				}
++			}
+ 
+-			/* append the next entry to the path */
+-			git_str_puts(path, entry->filename);
+-			git_str_putc(path, '/');
++			if (git_tree_entry__is_tree(entry)) {
++				size_t path_len = git_str_len(path);
+ 
+-			if (git_str_oom(path))
+-				error = -1;
+-			else
+-				error = tree_walk(subtree, callback, path, payload, preorder, depth + 1);
++				if ((error = git_tree__check_depth(open.size)) < 0 ||
++				    (error = git_tree_lookup(&subtree, root->object.repo, &entry->oid)) < 0)
++					break;
+ 
+-			git_tree_free(subtree);
+-			if (error != 0)
+-				break;
++				/* append the next entry to the path */
++				git_str_puts(path, entry->filename);
++				git_str_putc(path, '/');
++
++				if (git_str_oom(path) || (at = git_array_alloc(open)) == NULL) {
++					git_tree_free(subtree);
++					error = -1;
++					break;
++				}
+ 
+-			git_str_truncate(path, path_len);
++				at->tree = subtree;
++				at->next = 0;
++				at->path_len = path_len;
++				continue;
++			}
+ 		}
+ 
+ 		if (!preorder) {
+-			error = callback(path->ptr, entry, payload);
+-			if (error < 0) { /* negative value stops iteration */
+-				git_error_set_after_callback_function(error, "git_tree_walk");
++			if ((error = walk_callback(callback, path, entry, payload)) < 0)
+ 				break;
+-			}
+ 			error = 0;
+ 		}
+ 	}
+ 
++	/* (the first is the caller's) */
++	while (open.size > 1) {
++		at = git_array_pop(open);
++		git_tree_free((git_tree *)at->tree);
++	}
++	git_array_clear(open);
+ 	return error;
+ }
+ 
+@@ -1226,7 +1274,7 @@ int git_tree_walk(
+ 	}
+ 
+ 	error = tree_walk(
+-		tree, callback, &root_path, payload, (mode == GIT_TREEWALK_PRE), 0);
++		tree, callback, &root_path, payload, (mode == GIT_TREEWALK_PRE));
+ 
+ 	git_str_dispose(&root_path);
+ 
+```
+
+### 106. util/filebuf.c (what is appended to is read without a large piece of the stack)
+
+A file that is appended to through a lock file is copied into that first, and the 64 KB for the copy were on the stack. Not every file
+is opened in this way, but a compiler can give each of them that frame, and a thread can have half a megabyte or one. The copy is a
+function of its own with its buffer on the heap, asked for only when there is something to copy. Without memory for it the call fails
+like for any other.
+
+When the copy failed, the lock file stayed, and every later write was refused because of it. It goes now.
+
+Tests: `cargo test -p sgd_core --test native_append`: what was there comes first, at lengths around that of the buffer; no memory for
+the buffer; a file that can't be read, where the lock file stayed before.
+
+```diff
+diff --git a/libgit2/src/util/filebuf.c b/libgit2/src/util/filebuf.c
+index 1fc4a0ac..3b79a761 100644
+--- a/libgit2/src/util/filebuf.c
++++ b/libgit2/src/util/filebuf.c
+@@ -56,6 +56,50 @@ static int verify_last_error(git_filebuf *file)
+ 	}
+ }
+ 
++/*
++ * Simple Git Desktop: README.md, patch 106. What is appended to comes first. The
++ * buffer isn't on the stack, where it took 64 KB of each thread that locks a file.
++ */
++static int copy_original(git_filebuf *file)
++{
++	git_file source;
++	char *buffer;
++	ssize_t read_bytes;
++	int error = 0;
++
++	if ((buffer = git__malloc(GIT_BUFSIZE_FILEIO)) == NULL)
++		return -1;
++
++	source = p_open(file->path_original, O_RDONLY);
++	if (source < 0) {
++		git_error_set(GIT_ERROR_OS,
++			"failed to open file '%s' for reading",
++			file->path_original);
++		git__free(buffer);
++		return -1;
++	}
++
++	while ((read_bytes = p_read(source, buffer, GIT_BUFSIZE_FILEIO)) > 0) {
++		if ((error = p_write(file->fd, buffer, read_bytes)) < 0)
++			break;
++		if (file->compute_digest)
++			git_hash_update(&file->digest, buffer, read_bytes);
++	}
++
++	p_close(source);
++	git__free(buffer);
++
++	if (read_bytes < 0) {
++		git_error_set(GIT_ERROR_OS, "failed to read file '%s'", file->path_original);
++		return -1;
++	} else if (error < 0) {
++		git_error_set(GIT_ERROR_OS, "failed to write file '%s'", file->path_lock);
++		return -1;
++	}
++
++	return 0;
++}
++
+ static int lock_file(git_filebuf *file, int flags, mode_t mode)
+ {
+ 	/* Simple Git Desktop: README.md, patch 101 */
+@@ -79,38 +123,10 @@ static int lock_file(git_filebuf *file, int flags, mode_t mode)
+ 		return file->fd;
+ 
+ 	file->fd_is_open = true;
++	file->created_lock = true; /* (it goes when the rest fails) */
+ 
+-	if ((flags & GIT_FILEBUF_APPEND) && git_fs_path_exists(file->path_original) == true) {
+-		git_file source;
+-		char buffer[GIT_BUFSIZE_FILEIO];
+-		ssize_t read_bytes;
+-		int error = 0;
+-
+-		source = p_open(file->path_original, O_RDONLY);
+-		if (source < 0) {
+-			git_error_set(GIT_ERROR_OS,
+-				"failed to open file '%s' for reading",
+-				file->path_original);
+-			return -1;
+-		}
+-
+-		while ((read_bytes = p_read(source, buffer, sizeof(buffer))) > 0) {
+-			if ((error = p_write(file->fd, buffer, read_bytes)) < 0)
+-				break;
+-			if (file->compute_digest)
+-				git_hash_update(&file->digest, buffer, read_bytes);
+-		}
+-
+-		p_close(source);
+-
+-		if (read_bytes < 0) {
+-			git_error_set(GIT_ERROR_OS, "failed to read file '%s'", file->path_original);
+-			return -1;
+-		} else if (error < 0) {
+-			git_error_set(GIT_ERROR_OS, "failed to write file '%s'", file->path_lock);
+-			return -1;
+-		}
+-	}
++	if ((flags & GIT_FILEBUF_APPEND) && git_fs_path_exists(file->path_original) == true)
++		return copy_original(file);
+ 
+ 	return 0;
+ }
+@@ -400,7 +416,6 @@ int git_filebuf_open_withsize(git_filebuf *file, const char *path, int flags, mo
+ 		if ((error = lock_file(file, flags, mode)) < 0)
+ 			goto cleanup;
+ 
+-		file->created_lock = true;
+ 		file->plain_rename = true;
+ 	}
+ 
+```
+
 ## Upgrading libgit2-sys
 
 1. Find the new version (`cargo update -p libgit2-sys --precise <version>` with the `[patch]` line commented out

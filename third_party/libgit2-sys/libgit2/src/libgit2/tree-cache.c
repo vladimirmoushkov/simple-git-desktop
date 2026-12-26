@@ -71,22 +71,55 @@ const git_tree_cache *git_tree_cache_get(const git_tree_cache *tree, const char 
 	}
 }
 
-/* Simple Git Desktop: README.md, patch 99. GIT_ITEROVER for one that is deeper than a tree is read. */
-static int read_tree_internal(
+/*
+ * Simple Git Desktop: README.md, patch 105. A folder that is open, and the next one
+ * in it. A list of them and not a call for each: how much stack a thread has differs.
+ */
+struct open_node {
+	git_tree_cache *node;
+	size_t next;
+};
+
+typedef git_array_t(struct open_node) open_nodes;
+
+static int open_node(open_nodes *open, git_tree_cache *node)
+{
+	struct open_node *last = git_array_alloc(*open);
+	GIT_ERROR_CHECK_ALLOC(last);
+
+	last->node = node;
+	last->next = 0;
+	return 0;
+}
+
+/* Where the next node goes; NULL when there is none. */
+static git_tree_cache **next_node(open_nodes *open)
+{
+	struct open_node *last;
+
+	while ((last = git_array_last(*open)) != NULL) {
+		if (last->next < last->node->children_count) {
+			last->next++;
+			return &last->node->children[last->next - 1];
+		}
+		open->size--;
+	}
+
+	return NULL;
+}
+
+/* One node, with room for those in it. */
+static int read_node(
 	git_tree_cache **out,
 	const char **buffer_in,
 	const char *buffer_end,
 	git_oid_t oid_type,
-	git_pool *pool,
-	size_t depth)
+	git_pool *pool)
 {
 	git_tree_cache *tree = NULL;
 	const char *name_start, *buffer;
 	size_t oid_size = git_oid_size(oid_type);
-	int count, error;
-
-	if (depth > GIT_TREE_MAX_DEPTH)
-		return GIT_ITEROVER;
+	int count;
 
 	buffer = name_start = *buffer_in;
 
@@ -127,9 +160,8 @@ static int read_tree_internal(
 		buffer += oid_size;
 	}
 
-	/* Parse children: */
 	if (tree->children_count > 0) {
-		size_t i, bufsize;
+		size_t bufsize;
 
 		GIT_ERROR_CHECK_ALLOC_MULTIPLY(&bufsize, tree->children_count, sizeof(git_tree_cache*));
 
@@ -137,13 +169,6 @@ static int read_tree_internal(
 		GIT_ERROR_CHECK_ALLOC(tree->children);
 
 		memset(tree->children, 0x0, bufsize);
-
-		for (i = 0; i < tree->children_count; ++i) {
-			if ((error = read_tree_internal(&tree->children[i], &buffer, buffer_end, oid_type, pool, depth + 1)) == GIT_ITEROVER)
-				return error;
-			if (error < 0)
-				goto corrupted;
-		}
 	}
 
 	*buffer_in = buffer;
@@ -155,6 +180,36 @@ static int read_tree_internal(
 	return -1;
 }
 
+/* Simple Git Desktop: README.md, patch 99. GIT_ITEROVER for one that is deeper than a tree is read. */
+static int read_nodes(
+	git_tree_cache **out,
+	const char **buffer,
+	const char *buffer_end,
+	git_oid_t oid_type,
+	git_pool *pool)
+{
+	git_tree_cache *root = NULL, **next = &root;
+	open_nodes open = GIT_ARRAY_INIT;
+	int error = 0;
+
+	do {
+		if (open.size > GIT_TREE_MAX_DEPTH) {
+			error = GIT_ITEROVER;
+			break;
+		}
+
+		if ((error = read_node(next, buffer, buffer_end, oid_type, pool)) < 0 ||
+		    (error = open_node(&open, *next)) < 0)
+			break;
+	} while ((next = next_node(&open)) != NULL);
+
+	git_array_clear(open);
+
+	if (!error)
+		*out = root;
+	return error;
+}
+
 int git_tree_cache_read(
 	git_tree_cache **tree,
 	const char *buffer,
@@ -163,7 +218,7 @@ int git_tree_cache_read(
 	git_pool *pool)
 {
 	const char *buffer_end = buffer + buffer_size;
-	int error = read_tree_internal(tree, &buffer, buffer_end, oid_type, pool, 0);
+	int error = read_nodes(tree, &buffer, buffer_end, oid_type, pool);
 
 	/* (the entries of the index say the same: it is read without the extension) */
 	if (error == GIT_ITEROVER) {
@@ -182,16 +237,28 @@ int git_tree_cache_read(
 	return 0;
 }
 
-static int read_tree_recursive(git_tree_cache *cache, const git_tree *tree, git_pool *pool, size_t depth)
+/* A folder of a tree, and the node that is made of it. */
+struct open_tree {
+	git_tree_cache *cache;
+	git_tree *tree;
+	size_t next_entry, next_child;
+};
+
+typedef git_array_t(struct open_tree) open_trees;
+
+/* `tree` belongs to the list, or is freed. */
+static int open_tree(open_trees *open, git_tree_cache *cache, git_tree *tree, git_pool *pool)
 {
-	git_repository *repo;
-	size_t i, j, nentries, ntrees, alloc_size;
-	int error;
+	struct open_tree *last;
+	size_t i, nentries, ntrees = 0, alloc_size;
 
-	if ((error = git_tree__check_depth(depth)) < 0)
-		return error;
-
-	repo = git_tree_owner(tree);
+	if (git_tree__check_depth(open->size) < 0 || (last = git_array_alloc(*open)) == NULL) {
+		git_tree_free(tree);
+		return -1;
+	}
+	last->cache = cache;
+	last->tree = tree;
+	last->next_entry = last->next_child = 0;
 
 	git_oid_cpy(&cache->oid, git_tree_id(tree));
 	nentries = git_tree_entrycount(tree);
@@ -201,12 +268,8 @@ static int read_tree_recursive(git_tree_cache *cache, const git_tree *tree, git_
 	 * so we don't have to realloc and change the pointers for the
 	 * parents.
 	 */
-	ntrees = 0;
 	for (i = 0; i < nentries; i++) {
-		const git_tree_entry *entry;
-
-		entry = git_tree_entry_byindex(tree, i);
-		if (git_tree_entry_filemode(entry) == GIT_FILEMODE_TREE)
+		if (git_tree_entry_filemode(git_tree_entry_byindex(tree, i)) == GIT_FILEMODE_TREE)
 			ntrees++;
 	}
 
@@ -215,34 +278,58 @@ static int read_tree_recursive(git_tree_cache *cache, const git_tree *tree, git_
 	cache->children_count = ntrees;
 	cache->children = git_pool_mallocz(pool, alloc_size);
 	GIT_ERROR_CHECK_ALLOC(cache->children);
+	return 0;
+}
 
-	j = 0;
-	for (i = 0; i < nentries; i++) {
-		const git_tree_entry *entry;
-		git_tree *subtree;
+/* Simple Git Desktop: README.md, patch 105. */
+static int read_trees(git_tree_cache *cache, git_tree *root, git_pool *pool)
+{
+	git_repository *repo = git_tree_owner(root);
+	open_trees open = GIT_ARRAY_INIT;
+	struct open_tree *at;
+	const git_tree_entry *entry;
+	git_tree_cache *child;
+	git_tree *tree;
+	int error;
 
-		entry = git_tree_entry_byindex(tree, i);
-		if (git_tree_entry_filemode(entry) != GIT_FILEMODE_TREE) {
-			cache->entry_count++;
+	if ((error = git_tree_dup(&tree, root)) < 0)
+		return error;
+
+	error = open_tree(&open, cache, tree, pool);
+
+	while (!error && (at = git_array_last(open)) != NULL) {
+		if (at->next_entry == git_tree_entrycount(at->tree)) {
+			child = at->cache;
+			git_tree_free(at->tree);
+			open.size--;
+
+			if ((at = git_array_last(open)) != NULL)
+				at->cache->entry_count += child->entry_count;
 			continue;
 		}
 
-		if ((error = git_tree_cache_new(&cache->children[j], git_tree_entry_name(entry), cache->oid_type, pool)) < 0)
-			return error;
+		entry = git_tree_entry_byindex(at->tree, at->next_entry);
+		at->next_entry++;
 
-		if ((error = git_tree_lookup(&subtree, repo, git_tree_entry_id(entry))) < 0)
-			return error;
+		if (git_tree_entry_filemode(entry) != GIT_FILEMODE_TREE) {
+			at->cache->entry_count++;
+			continue;
+		}
 
-		error = read_tree_recursive(cache->children[j], subtree, pool, depth + 1);
-		git_tree_free(subtree);
-		cache->entry_count += cache->children[j]->entry_count;
-		j++;
+		if ((error = git_tree_cache_new(&child, git_tree_entry_name(entry), cache->oid_type, pool)) < 0)
+			break;
 
-		if (error < 0)
-			return error;
+		at->cache->children[at->next_child] = child;
+		at->next_child++;
+
+		if ((error = git_tree_lookup(&tree, repo, git_tree_entry_id(entry))) == 0)
+			error = open_tree(&open, child, tree, pool);
 	}
 
-	return 0;
+	while ((at = git_array_pop(open)) != NULL)
+		git_tree_free(at->tree);
+	git_array_clear(open);
+	return error;
 }
 
 int git_tree_cache_read_tree(git_tree_cache **out, const git_tree *tree, git_oid_t oid_type, git_pool *pool)
@@ -253,7 +340,7 @@ int git_tree_cache_read_tree(git_tree_cache **out, const git_tree *tree, git_oid
 	if ((error = git_tree_cache_new(&cache, "", oid_type, pool)) < 0)
 		return error;
 
-	if ((error = read_tree_recursive(cache, tree, pool, 0)) < 0)
+	if ((error = read_trees(cache, (git_tree *)tree, pool)) < 0)
 		return error;
 
 	*out = cache;
@@ -283,22 +370,27 @@ int git_tree_cache_new(git_tree_cache **out, const char *name, git_oid_t oid_typ
 	return 0;
 }
 
-static void write_tree(git_str *out, git_tree_cache *tree)
+static void write_node(git_str *out, const git_tree_cache *tree)
 {
-	size_t i;
-
 	git_str_printf(out, "%s%c%"PRIdZ" %"PRIuZ"\n", tree->name, 0, tree->entry_count, tree->children_count);
 
 	if (tree->entry_count != -1)
 		git_str_put(out, (char *)&tree->oid.id, git_oid_size(tree->oid_type));
-
-	for (i = 0; i < tree->children_count; i++)
-		write_tree(out, tree->children[i]);
 }
 
 int git_tree_cache_write(git_str *out, git_tree_cache *tree)
 {
-	write_tree(out, tree);
+	/* Simple Git Desktop: README.md, patch 105 */
+	open_nodes open = GIT_ARRAY_INIT;
+	git_tree_cache **next = &tree;
+	int error;
 
-	return git_str_oom(out) ? -1 : 0;
+	do {
+		write_node(out, *next);
+		error = open_node(&open, *next);
+	} while (!error && (next = next_node(&open)) != NULL);
+
+	git_array_clear(open);
+
+	return error < 0 || git_str_oom(out) ? -1 : 0;
 }

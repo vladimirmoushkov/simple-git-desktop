@@ -1062,30 +1062,61 @@ static int shallow_push(git_array_oid_t *todo, const git_oid *id)
 	return 0;
 }
 
-/* The tree and everything in it: into `has_objects`, or into the pack. */
-static int shallow_tree(shallow_fetch *f, const git_oid *id, bool send, size_t depth)
+/* Simple Git Desktop: README.md, patch 105. A tree that is looked through. */
+struct shallow_open {
+	git_tree *tree;
+	size_t next;
+};
+
+typedef git_array_t(struct shallow_open) shallow_trees;
+
+/* Puts the tree on the list, unless it was looked through before. */
+static int shallow_open(shallow_trees *open, shallow_fetch *f, const git_oid *id, bool send)
 {
-	git_repository *repo = send ? f->from : f->to;
-	git_tree *tree = NULL;
-	size_t i, count;
+	struct shallow_open *last;
+	git_tree *tree;
 	int error;
 
 	if (send && oidset_contains(&f->has_objects, id))
 		return 0;
 	if ((error = shallow_add(f, send ? &f->sent : &f->has_objects, id)) <= 0)
 		return error;
-	if ((error = git_tree__check_depth(depth)) < 0 ||
-	    (error = git_tree_lookup(&tree, repo, id)) < 0 ||
-	    (send && (error = git_packbuilder_insert(f->pack, id, NULL)) < 0))
-		goto done;
+	if ((error = git_tree__check_depth(open->size)) < 0 ||
+	    (error = git_tree_lookup(&tree, send ? f->from : f->to, id)) < 0)
+		return error;
 
-	for (i = 0, count = git_tree_entrycount(tree); i < count; i++) {
-		const git_tree_entry *entry = git_tree_entry_byindex(tree, i);
-		const git_oid *entry_id = git_tree_entry_id(entry);
+	if ((last = git_array_alloc(*open)) == NULL) {
+		git_tree_free(tree);
+		return -1;
+	}
+	last->tree = tree;
+	last->next = 0;
+
+	return send ? git_packbuilder_insert(f->pack, id, NULL) : 0;
+}
+
+/* The tree and everything in it: into `has_objects`, or into the pack. */
+static int shallow_tree(shallow_fetch *f, const git_oid *id, bool send)
+{
+	shallow_trees open = GIT_ARRAY_INIT;
+	struct shallow_open *at;
+	int error = shallow_open(&open, f, id, send);
+
+	while (error >= 0 && (at = git_array_last(open)) != NULL) {
+		const git_tree_entry *entry = git_tree_entry_byindex(at->tree, at->next);
+		const git_oid *entry_id;
+
+		if (!entry) {
+			git_tree_free(at->tree);
+			open.size--;
+			continue;
+		}
+		at->next++;
+		entry_id = git_tree_entry_id(entry);
 
 		switch (git_tree_entry_type(entry)) {
 		case GIT_OBJECT_TREE:
-			error = shallow_tree(f, entry_id, send, depth + 1);
+			error = shallow_open(&open, f, entry_id, send);
 			break;
 		case GIT_OBJECT_BLOB:
 			if (!send)
@@ -1098,16 +1129,12 @@ static int shallow_tree(shallow_fetch *f, const git_oid *id, bool send, size_t d
 		default: /* a submodule's commit is not here */
 			break;
 		}
-
-		if (error < 0)
-			goto done;
 	}
 
-	error = 0;
-
-done:
-	git_tree_free(tree);
-	return error;
+	while ((at = git_array_pop(open)) != NULL)
+		git_tree_free(at->tree);
+	git_array_clear(open);
+	return error < 0 ? error : 0;
 }
 
 /* The commit `id` leads to; a tag on the way is sent, too. */
@@ -1209,7 +1236,7 @@ static int shallow_insert(
 
 		if (oidset_contains(&f.has, &id)) {
 			if ((error = git_commit_lookup(&commit, repo, &id)) < 0 ||
-			    (error = shallow_tree(&f, git_commit_tree_id(commit), false, 0)) < 0)
+			    (error = shallow_tree(&f, git_commit_tree_id(commit), false)) < 0)
 				goto done;
 		} else {
 			if ((error = shallow_add(&f, &f.sent, &id)) < 0)
@@ -1232,7 +1259,7 @@ static int shallow_insert(
 		if (oidset_contains(&f.has, &f.todo.ptr[i]))
 			continue;
 		if ((error = git_commit_lookup(&commit, t->repo, &f.todo.ptr[i])) < 0 ||
-		    (error = shallow_tree(&f, git_commit_tree_id(commit), true, 0)) < 0)
+		    (error = shallow_tree(&f, git_commit_tree_id(commit), true)) < 0)
 			goto done;
 		git_commit_free(commit);
 		commit = NULL;

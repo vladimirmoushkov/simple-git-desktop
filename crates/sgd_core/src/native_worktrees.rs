@@ -14,9 +14,9 @@
 //!   inside it.
 //!
 //! Before anything is created this refuses, by name, what it does not reproduce: a filter other than Git LFS or a
-//! `working-tree-encoding` in the tree to check out, `core.sparseCheckout`, `extensions.worktreeConfig`,
-//! `worktree.useRelativePaths`, a tag of the branch's name. The `reference-transaction` hook is asked about the new branch
-//! and HEAD before there is a file. A failure at any step, a no of the hook too, removes
+//! `working-tree-encoding` in the tree to check out, `worktree.useRelativePaths`, a tag of the branch's name. What it takes
+//! over from a sparse checkout is in `native_worktree_setup`. The `reference-transaction` hook is asked about the new
+//! branch and HEAD before there is a file. A failure at any step, a no of the hook too, removes
 //! exactly what this call created (Git leaves the new branch behind when the folder is refused; this does not).
 //! `post-checkout` runs in the new folder as Git runs it (no `GIT_DIR`), and a failing one is reported after the
 //! worktree is complete, never rolled back.
@@ -26,6 +26,7 @@ use crate::cancel::Cancel;
 use crate::lfs::bring;
 use crate::lfs::store::Reading;
 use crate::model::{RepositoryLocation, Worktree};
+use crate::native_worktree_setup::TakenOver;
 use crate::native_write::checkout_guards::{self, Change};
 use crate::native_write::config_text::{Written, read_text, with_left};
 use crate::native_write::guards::{self, BranchVerb, UsesOf, branch_in_use_error, branch_uses};
@@ -34,6 +35,7 @@ use crate::native_write::identity::{self, Ident};
 use crate::native_write::index_txn::IndexTxn;
 use crate::native_write::new_branch::{self, Follows};
 use crate::native_write::sharing;
+use crate::native_write::sparse_move::entry_without_stat;
 use crate::native_write::worktree_lfs::look_ahead_of_a_new_folder;
 use crate::native_write::{worktree_guard, worktree_writer};
 use crate::object_id::{Format, zero_beside};
@@ -480,17 +482,11 @@ fn refuse_unreproduced(ctx: &Context, mut hooks: HookSet) -> Result<HookSet> {
         ADD,
         &["core.sparsecheckout", "extensions.worktreeconfig", "worktree.userelativepaths", "branch.autosetuprebase"],
     )?;
-    guards::refuse_sparse_checkout(&ctx.repo, ADD)?;
-    for (key, name) in [
-        ("extensions.worktreeconfig", "extensions.worktreeConfig"),
-        ("worktree.userelativepaths", "worktree.useRelativePaths"),
-    ] {
-        if config.get_bool(key).unwrap_or(false) {
-            return Err(unsupported_error(
-                ADD,
-                format!("{name} is on, which is not reproduced yet; nothing was changed"),
-            ));
-        }
+    if config.get_bool("worktree.userelativepaths").unwrap_or(false) {
+        return Err(unsupported_error(
+            ADD,
+            "worktree.useRelativePaths is on, which is not reproduced yet; nothing was changed",
+        ));
     }
     hooks.ensure_runnable(ADD, &["post-checkout", "reference-transaction", "post-index-change"])?;
     Ok(hooks)
@@ -587,6 +583,7 @@ pub(crate) fn add(
     written_path(path, ADD)?;
     written_path(&ctx.common, ADD)?;
     let mut hooks = refuse_unreproduced(&ctx, HookSet::locate(git, &ctx.repo, ADD)?)?;
+    let taken_over = TakenOver::read(&ctx.repo, ADD)?;
     let path_text = path.to_string_lossy().into_owned();
     let full_branch = format!("refs/heads/{branch}");
 
@@ -669,8 +666,8 @@ pub(crate) fn add(
     // the tree: what would be converted is refused before anything is made
     let commit = ctx.repo.find_commit(target).map_err(|e| crate::native_write::fatal(&e))?;
     let tree = commit.tree().map_err(|e| crate::native_write::fatal(&e))?;
-    let changes: Vec<Change> = checkout_guards::changes(&ctx.repo, None, &tree)?;
-    refuse_conversions(&ctx.repo, git, &changes)?;
+    let (changes, left_out) = taken_over.split(checkout_guards::changes(&ctx.repo, None, &tree)?);
+    refuse_conversions(&ctx.repo, git, &changes, &left_out)?;
     let follows = match &new_start {
         Some(start) => {
             let ids = Format::of(&ctx.repo).map_err(|e| crate::native_write::fatal(&e))?;
@@ -712,6 +709,8 @@ pub(crate) fn add(
                 full_branch: &full_branch,
                 target,
                 changes: &changes,
+                left_out: &left_out,
+                taken_over: &taken_over,
                 new_start: new_start.as_ref(),
                 follows: follows.as_ref(),
                 who: &who,
@@ -757,7 +756,15 @@ pub(crate) fn add(
     }
 }
 
-fn refuse_conversions(repo: &Repository, git: &Git, changes: &[Change]) -> Result<()> {
+fn refuse_conversions(repo: &Repository, git: &Git, changes: &[Change], left_out: &[Change]) -> Result<()> {
+    // (an attribute file that is left out still speaks for the files below its folder)
+    let speaks = |file: &&Change| {
+        let folder =
+            file.path.strip_suffix(".gitattributes").filter(|folder| folder.is_empty() || folder.ends_with('/'));
+        folder.is_some_and(|folder| changes.iter().any(|change| change.path.starts_with(folder)))
+    };
+    let rules: Vec<Change> = left_out.iter().filter(speaks).cloned().collect();
+    guards::refuse_attribute_files_naming_filters(repo, ADD, &rules)?;
     guards::refuse_attribute_files_naming_filters(repo, ADD, changes)?;
     let index = crate::native_write::format_of(repo)?.new_index().map_err(|e| crate::native_write::fatal(&e))?;
     guards::refuse_filtered_switch(git, repo, &index, ADD, changes)
@@ -771,6 +778,9 @@ struct BuildRequest<'a> {
     full_branch: &'a str,
     target: Oid,
     changes: &'a [Change],
+    /// Files of the tree that the sparse checkout leaves out: they get an entry and no file.
+    left_out: &'a [Change],
+    taken_over: &'a TakenOver,
     new_start: Option<&'a Start>,
     follows: Option<&'a Follows>,
     who: &'a Ident,
@@ -890,6 +900,8 @@ fn build(
         sharing::as_umask(|| crate::native_write::lock_file::write_whole(&admin.join(name), text.as_bytes(), None))
             .map_err(|e| io_fatal(&e))?;
     }
+    step("add:taken-over")?;
+    request.taken_over.write(&admin).map_err(|e| io_fatal(&e))?;
     // (Git asks about HEAD before there is a file, too)
     RefTransaction::symbolic(Format::of_id(target), full_branch.as_bytes(), "HEAD")
         .around(hooks, cancel, || write(&admin.join("HEAD"), &format!("ref: {full_branch}\n")))?;
@@ -898,6 +910,7 @@ fn build(
     // the files and the index, under an `index.lock` of ours: nobody else's index write is overwritten, and a failure or
     // a kill leaves no half-written index (the lock file is all that is left, as with Git)
     let mut txn = IndexTxn::begin(path, ADD)?;
+    request.taken_over.hold_in(&txn.repo, ADD)?;
     // (An object that is damaged, or has gone since the look ahead: what was made is taken back, and it all begins again with
     // the download.)
     let proof = bring::listed(request.reading, request.from, request.round, || {
@@ -905,7 +918,7 @@ fn build(
             git,
             &txn.repo,
             &txn.index,
-            request.changes,
+            (request.changes, request.left_out),
             ADD,
             DURING,
             Some(request.reading),
@@ -932,6 +945,10 @@ fn build(
     }
     // (of names that differ only in capitals such a disk holds one: the others read as changed, as with Git)
     txn.add_trusted(&applied.entries).map_err(|e| crate::native_write::fatal(&e))?;
+    let left_out =
+        request.left_out.iter().filter_map(|change| Some(entry_without_stat(&change.path, change.new?, true)));
+    let left_out: Vec<git2::IndexEntry> = left_out.collect();
+    txn.add_trusted(&left_out).map_err(|e| crate::native_write::fatal(&e))?;
     txn.mark_fresh(applied.written);
     txn.write_tree().map_err(|e| crate::native_write::fatal(&e))?;
     txn.index.write().map_err(|e| crate::native_write::fatal(&e))?;

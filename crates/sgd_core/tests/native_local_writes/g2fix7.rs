@@ -126,7 +126,11 @@ fn the_interruption_sentences_name_the_operation_as_a_verb_phrase() {
     let partial =
         sgd_core::native_write::PartialWrite { operation: "remove a worktree".into(), detail: "Run it again.".into() };
     assert_eq!(partial.to_string(), "The attempt to remove a worktree stopped halfway. Run it again.");
-    let held = sgd_core::native_write::LockHeld { operation: "switch branches".into(), lock: "index.lock".into() };
+    let held = sgd_core::native_write::LockHeld {
+        operation: "switch branches".into(),
+        lock: "index.lock".into(),
+        folder: None,
+    };
     assert!(
         held.to_string().starts_with(
             "Another program is using this repository, so the attempt to switch branches did not go ahead and nothing was changed (index.lock exists)."

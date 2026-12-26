@@ -260,19 +260,23 @@ pub(super) fn not_here(
             false => missing.path.clone(),
         })
         .collect();
-    let what_now = match reading.can_ask() {
+    let (what_now, then) = match reading.can_ask() {
         // (shown where nobody can be asked)
-        true => "there is no remote to get it from",
+        true => (
+            "there is no remote to get it from",
+            ". Add a remote, or set lfs.url to the address of the server that has it",
+        ),
         false => {
-            "Simple Git Desktop can't download it here yet. To get it, run “git lfs fetch <remote> <branch>” in a \
-             terminal and try again"
+            let what_now = "Simple Git Desktop can't download it here yet. To get it, run “git lfs fetch <remote> \
+                            <branch>” in a terminal and try again";
+            (what_now, "")
         }
     };
     if reading.can_ask() {
         reading.is_missing(missing);
     }
     let text = format!(
-        "Git LFS: the content of {} is not in this repository yet ({}), and {what_now}; nothing was changed",
+        "Git LFS: the content of {} is not in this repository yet ({}), and {what_now}; nothing was changed{then}",
         if paths.len() == 1 { "1 file".to_string() } else { format!("{} files", paths.len()) },
         named(&paths)
     );

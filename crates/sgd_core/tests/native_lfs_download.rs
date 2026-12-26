@@ -376,7 +376,7 @@ fn a_file_that_the_server_has_not_got_stops_the_switch_before_the_first_change()
     stops(
         &git,
         &ours,
-        &["Git LFS", "1 file", NAMES[1], &host, "has not got it", "Nothing was changed", "One file arrived"],
+        &["Git LFS", "1 file", NAMES[1], &host, "does not have it", "Nothing was changed", "One file arrived"],
     );
     assert_eq!(stored(&ours).len(), 1);
     case.server.with(|shared| shared.faults.clear());
@@ -599,7 +599,7 @@ fn what_a_switch_needs_can_be_downloaded_before_the_changes_are_stashed() {
 
     // what can't be had is said before anything is stashed
     case.server.with(|shared| shared.faults.insert(case.oid(NAMES[1]), Fault::NotThere));
-    let said = format!("{:#}", bring("side").expect_err("the server has not got it"));
+    let said = format!("{:#}", bring("side").expect_err("the server does not have it"));
     assert!(said.contains(NAMES[1]) && said.contains("Nothing was changed"), "{said}");
     assert_eq!(before, state(&ours));
     let cancelled = Cancel::new();
@@ -1980,6 +1980,9 @@ fn a_conflict_ends_also_when_the_download_fails() {
                 "{fault} {what}: {said}"
             );
             assert!(!said.to_lowercase().contains("nothing was changed"), "{fault} {what}: {said}");
+            for once in ["a.bin", "could not be downloaded", "The content of"] {
+                assert_eq!(said.to_lowercase().matches(&once.to_lowercase()).count(), 1, "{fault} {what}: {said}");
+            }
             assert!(text(&ours.join("a.bin")).len() > 1);
             let there = std::fs::read_to_string(ours.join("a.bin")).unwrap();
             assert!(there.starts_with("version https://git-lfs") && !there.contains("<<<<"), "{fault} {what}: {there}");
@@ -2230,6 +2233,32 @@ fn a_change_after_the_list_refuses_the_download() {
     assert!(is_a_pointer(&pointers.join("a.bin")), "{error}");
 }
 
+/// What "Download LFS files" leaves alone is named, with the reason.
+#[test]
+fn what_the_download_leaves_alone_is_named() {
+    let case = case("lfs_contents_left");
+    let ours = with_pointers(&case, "ours");
+    case.sandbox.write(&ours, ".git/info/attributes", "folder/b.bin working-tree-encoding=UTF-16\n");
+    run(&ours, &["update-index", "--assume-unchanged", "folder/same.bin"]);
+    let pointer = std::fs::read_to_string(ours.join("a.bin")).unwrap();
+    let extended = pointer.replace("oid sha256:", &format!("ext-0-made sha256:{}\noid sha256:", "a".repeat(64)));
+    std::fs::write(ours.join("a.bin"), &extended).unwrap();
+    let blob = run(&ours, &["hash-object", "-w", "--no-filters", "a.bin"]);
+    run(&ours, &["update-index", "--cacheinfo", &format!("100644,{},a.bin", blob.trim())]);
+    let before = state(&ours);
+    let done = contents(&engine(), &ours).unwrap();
+    assert_eq!(done.written, Vec::<String>::new());
+    assert_eq!(
+        done.notices,
+        [
+            "a.bin needs a Git LFS extension program, which this app does not run; its pointer stays",
+            "folder/b.bin also has a text encoding set, so “Download LFS files” leaves it as it is",
+            "folder/same.bin is marked “assume unchanged” and keeps its Git LFS pointer",
+        ]
+    );
+    assert!(before.3 == state(&ours).3 && case.server.asked().is_empty());
+}
+
 /// A file behind a link is not in this repository, and one that is executable now is the person's change.
 #[cfg(unix)]
 #[test]
@@ -2278,14 +2307,33 @@ fn a_content_that_cannot_be_had_does_not_stop_the_others() {
         (NAMES[1..].iter().map(|n| n.to_string()).collect(), vec!["a.bin".to_string()])
     );
     let said = done.notices.join("\n");
-    assert!(
-        said.contains("a.bin") && said.contains("could not be downloaded from") && said.contains("Download LFS files"),
-        "{said}"
+    let host = format!("127.0.0.1:{}", case.server.port);
+    let ends = "Only the Git LFS pointer is there. To try again, use “Download LFS files”";
+    assert_eq!(
+        said,
+        format!(
+            "The content of a.bin could not be downloaded from {host}: the server does not have it (its answer: gone). {ends}"
+        )
     );
     assert!(!said.to_lowercase().contains("nothing was changed"), "{said}");
     assert!(is_a_pointer(&ours.join("a.bin")));
     assert_eq!(run(&ours, &["status", "--porcelain"]), "");
     assert_eq!(not_here(&ours), ["a.bin"]);
+    // two files with one content, which is asked for once, have the same reason, and it is said once
+    let two = with_pointers(&case, "two");
+    case.server.with(|shared| shared.faults = [(case.oid(NAMES[1]), Fault::NotThere)].into());
+    let done = contents(&git, &two).unwrap();
+    assert_eq!(
+        (done.written, done.not_downloaded),
+        (vec!["a.bin".to_string()], NAMES[1..].iter().map(|n| n.to_string()).collect())
+    );
+    assert_eq!(
+        done.notices.join("\n"),
+        format!(
+            "The content of folder/b.bin, folder/same.bin could not be downloaded from {host}: the server does not have it (its answer: gone). {ends}"
+        )
+    );
+    case.server.with(|shared| shared.faults = [(case.oid("a.bin"), Fault::NotThere)].into());
     // nothing else is missing now: the same is an error, and nothing changes
     let before = state(&ours);
     let error = format!("{:#}", contents(&git, &ours).expect_err("nothing could be had"));
@@ -2323,9 +2371,61 @@ fn a_sign_in_for_the_contents_is_asked_for_with_nothing_changed() {
     assert!(error.contains("the connection to it was lost"), "{error}");
     run(&ours, &["remote", "remove", "origin"]);
     let error = format!("{:#}", contents(&git, &ours).expect_err("no remote"));
-    assert!(error.contains("there is no remote to get it from") && error.contains("a.bin"), "{error}");
+    assert!(error.starts_with("Git LFS: the content of 3 files is not in this repository yet (a.bin"), "{error}");
+    let ends = "there is no remote to get it from; nothing was changed. Add a remote, or set lfs.url to the address of the \
+                server that has it.";
+    assert!(error.ends_with(ends), "{error}");
     let after = state(&ours);
     assert!((before.2, before.3, before.4) == (after.2, after.3, after.4), "{error}");
+}
+
+/// The settings alone can name the server; `git lfs pull` goes by them as well.
+#[test]
+fn without_a_remote_the_settings_say_where_the_contents_are() {
+    let case = case("lfs_contents_no_remote");
+    let git = engine();
+    let server = format!("http://127.0.0.1:{}/other", case.server.port);
+    let in_the_file = |folder: &Path, text: &str| {
+        case.sandbox.write(folder, ".lfsconfig", text);
+        run(folder, &["add", ".lfsconfig"]);
+        let plain = ["-c", "filter.lfs.process=", "-c", "filter.lfs.clean=", "-c", "filter.lfs.required=false"];
+        run(folder, &[&plain[..], &["commit", "--quiet", "-m", "file"]].concat());
+    };
+    let own = |folder: &Path, key: &str| drop(run(folder, &["config", key, &server]));
+    type Sets<'a> = &'a dyn Fn(&Path);
+    let ways: [(&str, Sets); 5] = [
+        ("url", &|folder| own(folder, "lfs.url")),
+        ("origin", &|folder| own(folder, "remote.origin.lfsurl")),
+        ("file", &|folder| in_the_file(folder, &format!("[lfs]\n\turl = {server}\n"))),
+        ("file-origin", &|folder| in_the_file(folder, &format!("[remote \"origin\"]\n\tlfsurl = {server}\n"))),
+        ("default", &|folder| {
+            run(folder, &["config", "remote.lfsdefault", "up"]);
+            own(folder, "remote.up.lfsurl");
+        }),
+    ];
+    for (name, set) in ways {
+        let (ours, theirs) = (with_pointers(&case, name), with_pointers(&case, &format!("{name}-theirs")));
+        for folder in [&ours, &theirs] {
+            run(folder, &["remote", "remove", "origin"]);
+            set(folder);
+        }
+        run(&theirs, &["lfs", "pull"]);
+        case.server.asked();
+        let done = contents(&git, &ours).unwrap_or_else(|error| panic!("{name}: {error:#}"));
+        assert_eq!(done.written, NAMES, "{name}");
+        let asked = case.server.asked();
+        assert_eq!(asked[0].path, "/other/objects/batch", "{name}");
+        let (ours, theirs) = (files(&ours), files(&theirs));
+        assert!(ours == theirs, "{name}");
+    }
+    // a server that only the repository names is a stranger's: a sign-in says so
+    let ours = with_pointers(&case, "stranger");
+    run(&ours, &["remote", "remove", "origin"]);
+    in_the_file(&ours, &format!("[lfs]\n\turl = {server}\n"));
+    case.server.with(|shared| shared.asks_for_a_sign_in = true);
+    let error = contents(&git, &ours).expect_err("a question");
+    let asks = sgd_core::needs_sign_in(&error).unwrap_or_else(|| panic!("{error:#}"));
+    assert_eq!(asks.large_files, Some(sgd_core::LargeFiles::AskedByTheRepository));
 }
 
 #[test]
@@ -2576,6 +2676,33 @@ fn a_new_worktree_downloads_what_git_lfs_downloads_before_it_is_made() {
         assert_eq!(files(&ours.1.join("lfs/objects")), files(&theirs.1.join("lfs/objects")), "{name}");
         assert_eq!(run(&folder, &["status", "--porcelain"]), "", "{name}");
     }
+}
+
+/// Beside a sparse checkout only the large files inside are asked for: any request for another one fails here.
+#[test]
+fn a_new_worktree_asks_for_no_large_file_that_it_leaves_out() {
+    let case = case("lfs_download_worktree_sparse");
+    let git = engine();
+    let (ours, folder) = (case.clone("ours"), case.sandbox.path(&["new"]));
+    let all: Vec<String> = NAMES.iter().map(|name| case.oid(name)).collect();
+    let inside = NAMES[1];
+    run(&ours, &["config", "core.sparseCheckout", "true"]);
+    std::fs::write(ours.join(".git/info/sparse-checkout"), format!("/{inside}\n/.gitattributes\n")).unwrap();
+    case.server.with(|shared| {
+        for oid in all.iter().filter(|oid| **oid != case.oid(inside)) {
+            shared.faults.insert(oid.clone(), Fault::NotThere);
+        }
+    });
+    case.server.asked();
+    add_worktree(&git, &ours, &folder, Some("origin/side")).unwrap();
+    let asked = case.server.asked();
+    let wanted = ids_of(&batches(&asked).iter().map(|asked| asked.body.clone()).collect::<String>());
+    assert!(wanted.iter().any(|oid| *oid == case.oid(inside)) && wanted.len() == 1, "{wanted:?}");
+    assert_eq!(std::fs::read(folder.join(inside)).unwrap(), big(2, 5_000));
+    for name in NAMES.iter().filter(|name| **name != inside) {
+        assert!(!folder.join(name).exists(), "{name}");
+    }
+    assert_eq!(run(&folder, &["status", "--porcelain"]), "");
 }
 
 #[test]

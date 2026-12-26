@@ -1041,6 +1041,19 @@ pub(crate) fn whole_status(git: &Git, location: &RepositoryLocation) -> Result<R
     read_status_with(git, location, Rows::Read, &|| false)
 }
 
+/// [`whole_status`] of a checkout whose folder was moved away from the place that its repository names. `location` has the
+/// folder as it is now. The submodules in it have no rows: their `.git` files lead nowhere from there.
+pub(crate) fn whole_status_set_aside(git: &Git, location: &RepositoryLocation) -> Result<RepositoryStatus, Decline> {
+    read_status_with(git, location, Rows::ReadSetAside, &|| false)
+}
+
+/// The repository `git_directory` by itself, wherever its settings say that its working folder is, and also when nothing
+/// is there.
+pub(crate) fn open_without_folder(git_directory: &Path) -> Result<Repository, git2::Error> {
+    let flags = git2::RepositoryOpenFlags::NO_SEARCH | git2::RepositoryOpenFlags::BARE;
+    Repository::open_ext(git_directory, flags, std::iter::empty::<&std::ffi::OsStr>())
+}
+
 /// Whether a tracked file of the checkout changed: the rows of [`whole_status`] for tracked files, or only the first of
 /// them when it is certain. What is not tracked is not looked at, however much it is.
 pub(crate) fn tracked_status(git: &Git, location: &RepositoryLocation) -> Result<RepositoryStatus, Decline> {
@@ -1056,6 +1069,8 @@ enum Rows {
     Whole,
     /// As `Whole`, and no file is taken for unchanged before it was read.
     Read,
+    /// As `Read`, for a folder that is not where its repository says, and without its submodules.
+    ReadSetAside,
     /// As `Whole`, without untracked files; one row is enough ([`tracked_status`]).
     Tracked,
 }
@@ -1142,8 +1157,17 @@ fn read_status_from(
         }
         Some(index)
     };
-    let lease = git.engine().open(git, directory, location).or_decline("the repository cannot be opened")?;
-    let repo = lease.repository();
+    let (lease, moved);
+    let repo = if rows == Rows::ReadSetAside {
+        git.activate_search_paths()?;
+        moved = open_without_folder(git_directory)
+            .and_then(|mut repo| repo.set_workdir(directory, false).map(|()| repo))
+            .or_decline("the repository cannot be opened")?;
+        &moved
+    } else {
+        lease = git.engine().open(git, directory, location).or_decline("the repository cannot be opened")?;
+        lease.repository()
+    };
     if repo.is_bare()
         || repo.workdir().is_none_or(|w| !same_path(w, directory))
         || !same_path(repo.path(), git_directory)
@@ -1179,7 +1203,7 @@ fn read_status_from(
     match &index {
         Some(index) => {
             // (the whole status compares what is there beside a sparse checkout itself, below)
-            let sparse = !matches!(rows, Rows::Whole | Rows::Read)
+            let sparse = !matches!(rows, Rows::Whole | Rows::Read | Rows::ReadSetAside)
                 && config_bool(&config, "core.sparsecheckout") == Some(true)
                 && config_bool(&config, "sparse.expectfilesoutsideofpatterns") != Some(true);
             exceptions = index_exceptions(
@@ -1369,8 +1393,8 @@ fn read_status_from(
         )?
         .or_decline("the scan of the working folder answered nothing")?,
     };
-    if let (Rows::Whole | Rows::Read, Some(index)) = (rows, index.as_deref()) {
-        let every_file = rows == Rows::Read;
+    if let (Rows::Whole | Rows::Read | Rows::ReadSetAside, Some(index)) = (rows, index.as_deref()) {
+        let every_file = rows != Rows::Whole;
         add_unseen_edits(repo, directory, index, &config, &rules, every_file, &mut exceptions, &mut changes)?;
     }
     let mut scanned_unread: Vec<UnreadPath> = exceptions.unread[unread_before..].to_vec();
@@ -1959,6 +1983,9 @@ fn collect_changes(
         let in_head = row.staged.as_ref().filter(|staged| staged.how != Delta::Added);
         let gitlink = index.and_then(|index| index.find(path)).is_some_and(|entry| entry.mode == 0o160000)
             || in_head.is_some_and(|staged| head_mode(&head_tree, path, staged) == 0o160000);
+        if gitlink && rows == Rows::ReadSetAside {
+            continue;
+        }
         // (with another executable bit or as another type it is changed, whatever its content)
         if verdict.is_none()
             && state.intersects(git2::Status::WT_MODIFIED | git2::Status::WT_TYPECHANGE)

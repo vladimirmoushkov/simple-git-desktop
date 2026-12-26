@@ -319,7 +319,7 @@ pub(crate) fn worked_tree(
                 }
                 if !marker_size_asked {
                     marker_size_asked = true;
-                    if let Some(file) = super::merge_compute::marker_size_attribute(repo, computed) {
+                    if let Some(file) = super::merge_compute::marker_size_attribute(repo, computed)? {
                         return Err(refuse(format!(
                             "'{name}' conflicts, and {file} sets conflict-marker-size, which is not followed here"
                         )));

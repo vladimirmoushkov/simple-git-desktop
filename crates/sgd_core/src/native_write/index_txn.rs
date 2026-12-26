@@ -182,6 +182,9 @@ impl PushedOut {
 /// Which blob Git would store for the bytes read from a path (see [`IndexTxn::smudge_racy`]).
 pub type BlobIdOf<'a> = dyn FnMut(&Repository, &Index, &[u8], Vec<u8>, &IndexEntry) -> Option<git2::Oid> + 'a;
 
+/// Whether Git stores these bytes of a file as they are, whatever the file's path (see [`IndexTxn::smudge_racy`]).
+pub type AsItIs<'a> = &'a (dyn Fn(&[u8]) -> bool + Sync);
+
 pub struct IndexTxn {
     /// A repository handle of its own, whose index is the locked copy.
     pub repo: Repository,
@@ -444,7 +447,7 @@ impl IndexTxn {
         match super::lock_file::create_exclusive_with(&lock, create_new) {
             Ok(file) => drop(file),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(super::lock_error(operation, "index.lock"));
+                return Err(super::lock_error_in(&git_dir, operation, "index.lock"));
             }
             Err(e) => return Err(crate::process::git_error(format!("fatal: unable to create index.lock: {e}"), 128)),
         }
@@ -848,6 +851,9 @@ impl IndexTxn {
     /// which no real file has, so that every later `status`, `diff` or `commit -a` looks at the content. An entry
     /// whose file holds what the entry holds keeps its size; one whose file cannot be read is smudged.
     ///
+    /// The files are read by several threads, each file once. One that `as_it_is` says is stored as its bytes are is also
+    /// hashed there. For every other one `blob_id` answers, on this thread.
+    ///
     /// `blob_id` answers which blob Git would store for `bytes` read from `path` (None: it cannot be told here); the
     /// default, [`IndexTxn::smudge_racy_raw`], hashes the bytes as they are, which smudges a file that Git converts
     /// on its way in (line ends) even when its converted content equals the entry's: harmless, only slower.
@@ -857,7 +863,7 @@ impl IndexTxn {
     /// this one itself before it commits, with the conversion, so that its entries keep their size when the converted
     /// content equals the entry's. An entry marked assume-unchanged is smudged too when its file holds something else,
     /// as in Git's index (test `a_racy_assume_unchanged_entry_is_smudged_like_git_does`, tests/native_staging).
-    pub fn smudge_racy(&mut self, blob_id: &mut BlobIdOf<'_>) -> Result<(), Error> {
+    pub fn smudge_racy(&mut self, as_it_is: AsItIs<'_>, blob_id: &mut BlobIdOf<'_>) -> Result<(), Error> {
         self.smudged = true;
         let (Some(seconds), Some(workdir)) = (self.index_seconds, self.repo.workdir().map(Path::to_path_buf)) else {
             return Ok(());
@@ -890,7 +896,7 @@ impl IndexTxn {
             }
             candidates.push(entry.to_entry());
         }
-        self.compare_racy(&workdir, candidates, blob_id)
+        self.compare_racy(&workdir, candidates, as_it_is, blob_id)
     }
 
     /// The paths of a move that gives each of them another entry, or none: comparing a racily clean entry of theirs with
@@ -904,6 +910,7 @@ impl IndexTxn {
         &mut self,
         workdir: &Path,
         candidates: Vec<IndexEntry>,
+        as_it_is: AsItIs<'_>,
         blob_id: &mut BlobIdOf<'_>,
     ) -> Result<(), Error> {
         if candidates.is_empty() {
@@ -913,25 +920,12 @@ impl IndexTxn {
         let (trust_ctime, check_stat) = stat_settings(&self.repo);
         let counts =
             Counts { change_time: trust_ctime && check_stat, executable: self.settings.filemode && !cfg!(windows) };
-        warm_up(workdir, &candidates);
-        let mut smudge: Vec<IndexEntry> = Vec::new();
-        for entry in candidates {
-            // (where no file can have the name, its content cannot be compared)
-            let Some(name) = crate::paths::from_bytes(&entry.path) else { continue };
-            // the stat data first: where size, time or kind are no longer the entry's, the change shows anyway, so the
-            // content is not read and the entry keeps its stat data. One open answers both, so they are of the same
-            // file.
-            let same = match read_racy_file(&workdir.join(&name), &entry, counts) {
-                RacyRead::StatDiffers | RacyRead::Gone => continue,
-                RacyRead::Bytes(bytes) => {
-                    blob_id(&self.repo, &self.index, &entry.path, bytes, &entry) == Some(entry.id)
-                }
-                RacyRead::Unreadable => false,
-            };
-            if !same {
-                smudge.push(entry);
-            }
-        }
+        let looking = Looking { workdir, counts, ids: self.ids, as_it_is };
+        let same = looking.at_each(&candidates, |entry, bytes| {
+            blob_id(&self.repo, &self.index, &entry.path, bytes, entry) == Some(entry.id)
+        });
+        let smudge: Vec<IndexEntry> =
+            candidates.into_iter().zip(same).filter(|(_, same)| !same).map(|(entry, _)| entry).collect();
         if smudge.is_empty() {
             return Ok(());
         }
@@ -1060,12 +1054,12 @@ impl IndexTxn {
     fn smudge_racy_raw(&mut self) -> Result<(), Error> {
         self.smudge_young()?;
         let ids = self.ids;
-        let mut as_it_is = |_: &Repository, _: &Index, _: &[u8], bytes: Vec<u8>, _: &IndexEntry| {
+        let mut hashed = |_: &Repository, _: &Index, _: &[u8], bytes: Vec<u8>, _: &IndexEntry| {
             ids.hash(git2::ObjectType::Blob, &bytes).ok()
         };
         self.leaving.clear();
         if !self.smudged {
-            return self.smudge_racy(&mut as_it_is);
+            return self.smudge_racy(&|_| true, &mut hashed);
         }
         let mut passed = std::mem::take(&mut self.passed);
         passed.retain(|then| {
@@ -1076,7 +1070,7 @@ impl IndexTxn {
             })
         });
         match self.repo.workdir().map(Path::to_path_buf) {
-            Some(workdir) => self.compare_racy(&workdir, passed, &mut as_it_is),
+            Some(workdir) => self.compare_racy(&workdir, passed, &|_| true, &mut hashed),
             None => Ok(()),
         }
     }
@@ -1159,6 +1153,22 @@ impl IndexTxn {
         }
     }
 
+    /// After a move to the tree of `commit`: the index remembers the trees of the folders that hold what that tree does, as
+    /// after a switch by Git (test `a_switch_leaves_the_trees_in_the_index_that_git_does`), so that the next commit does not make
+    /// them again. Without an answer the index is as good as before, and the commit makes them.
+    pub(super) fn remember_trees_of(&mut self, commit: git2::Oid) {
+        let done = (|| {
+            if !self.trees_proved {
+                super::index_tree::forget_if_wrong(&self.repo, &mut self.index)?;
+                self.trees_proved = true;
+            }
+            let tree = self.repo.find_commit(commit)?.tree_id();
+            super::index_tree::remember(&self.repo, &mut self.index, tree)
+        })();
+        // (only a shortcut failed: the write proves what is there and reports what it cannot read)
+        let _: Result<(), Error> = done;
+    }
+
     /// No index is written with trees that do not fit its entries, whoever put them there.
     fn prove_trees(&mut self) -> Result<(), Error> {
         if !self.trees_proved {
@@ -1228,42 +1238,102 @@ const INTENT_TO_ADD: u16 = 0x2000;
 #[cfg(test)]
 const SKIP_WORKTREE: u16 = 0x4000;
 
-/// More racy files than this are read once by several threads before the one-by-one comparison.
-const WARM_FROM: usize = 32;
+/// Fewer racy files than this are looked at by the calling thread alone.
+const LOOKED_AT_ALONE: usize = 32;
 
-/// A file bigger than this is not read ahead.
-const WARM_LIMIT: u64 = 64 * 1024 * 1024;
+/// A bigger file is left to the calling thread: each of the others holds the content of one file in memory.
+const READ_BESIDE_OTHERS: u32 = 4 * 1024 * 1024;
 
-/// Reads the files of `entries` (up to sixty-four threads) and drops what it read, so that the comparison
-/// that follows finds each of them in the system's cache. The first read of a file that another program has just
-/// written waits for a virus scanner on many Windows systems (11 to 20 ms a file here, for the files a `git clone` had
-/// just written, against 1 ms for Git's own programs): 6,000 files made the one-by-one read 20 to 40 times what Git
-/// took, and the same files read by sixty-four threads took as long as Git's program did. Reading is all it does, so nothing
-/// depends on it: a file that cannot be read here is looked at again by the comparison.
-fn warm_up(workdir: &Path, entries: &[IndexEntry]) {
-    if entries.len() < WARM_FROM {
-        return;
+/// The look at the files of racy entries.
+struct Looking<'a> {
+    workdir: &'a Path,
+    counts: Counts,
+    ids: Format,
+    as_it_is: AsItIs<'a>,
+}
+
+/// What a look says about an entry.
+enum Look {
+    /// The entry may stay as it is (true), or its file holds something else, or nobody can tell (false).
+    Same(bool),
+    /// The caller has to say which blob these bytes are.
+    Ask(Vec<u8>),
+}
+
+impl Looking<'_> {
+    fn at(&self, entry: &IndexEntry) -> Look {
+        // (where no file can have the name, its content cannot be compared)
+        let Some(name) = crate::paths::from_bytes(&entry.path) else { return Look::Same(true) };
+        // the stat data first: where size, time or kind are no longer the entry's, the change shows anyway, so the
+        // content is not read and the entry keeps its stat data. One open answers both, so they are of the same file.
+        match read_racy_file(&self.workdir.join(&name), entry, self.counts) {
+            RacyRead::StatDiffers | RacyRead::Gone => Look::Same(true),
+            RacyRead::Unreadable => Look::Same(false),
+            RacyRead::Bytes(bytes) if (self.as_it_is)(&bytes) => {
+                Look::Same(self.ids.hash(git2::ObjectType::Blob, &bytes).ok() == Some(entry.id))
+            }
+            RacyRead::Bytes(bytes) => Look::Ask(bytes),
+        }
     }
-    // (the threads wait for the scanner, not for a core: sixty-four read 2,000 files in the time Git's own program took)
-    let threads = entries.len().div_ceil(4).clamp(4, 64);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                let mut buffer = vec![0u8; 64 * 1024];
-                while let Some(entry) = entries.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    let Some(name) = crate::paths::from_bytes(&entry.path) else { continue };
-                    let path = workdir.join(name);
-                    if let Some((Some(mut file), meta)) = open_itself(&path)
-                        && meta.is_file()
-                        && meta.len() <= WARM_LIMIT
-                    {
-                        while matches!(std::io::Read::read(&mut file, &mut buffer), Ok(read) if read > 0) {}
+
+    /// For each of `entries`, whether it may stay as it is. `ask` says it of the bytes that are not stored as they are.
+    ///
+    /// Several threads look: the first read of a file that another program has just written waits for a virus scanner on
+    /// many Windows systems (11 to 20 ms a file, for the files a `git clone` had just written), and one that waits needs no
+    /// core. So there are up to sixty-four threads on Windows, and elsewhere as many as there are cores for.
+    fn at_each(&self, entries: &[IndexEntry], mut ask: impl FnMut(&IndexEntry, Vec<u8>) -> bool) -> Vec<bool> {
+        let mut same: Vec<Option<bool>> = vec![None; entries.len()];
+        if entries.len() >= LOOKED_AT_ALONE {
+            let most =
+                if cfg!(windows) { 64 } else { std::thread::available_parallelism().map_or(4, |n| n.get()).min(8) };
+            let threads = entries.len().div_ceil(16).min(most);
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            // (no room: a thread keeps what it has read until it is asked for, so few contents are held at a time)
+            let (answer, answers) = std::sync::mpsc::sync_channel(0);
+            let look = |answer: std::sync::mpsc::SyncSender<(usize, Vec<u8>)>| {
+                let mut found = Vec::new();
+                loop {
+                    let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(entry) = entries.get(at) else { return found };
+                    if entry.file_size > READ_BESIDE_OTHERS {
+                        continue;
                     }
+                    match self.at(entry) {
+                        Look::Same(same) => found.push((at, same)),
+                        Look::Ask(bytes) => {
+                            if answer.send((at, bytes)).is_err() {
+                                return found;
+                            }
+                        }
+                    }
+                }
+            };
+            std::thread::scope(|scope| {
+                let look = &look;
+                let started: Vec<_> = (0..threads)
+                    .map_while(|_| {
+                        let answer = answer.clone();
+                        std::thread::Builder::new().spawn_scoped(scope, move || look(answer)).ok()
+                    })
+                    .collect();
+                drop(answer);
+                for (at, bytes) in answers {
+                    same[at] = Some(ask(&entries[at], bytes));
+                }
+                for (at, answer) in started.into_iter().filter_map(|thread| thread.join().ok()).flatten() {
+                    same[at] = Some(answer);
                 }
             });
         }
-    });
+        // (the big files, and whatever no thread has answered)
+        let rest = entries.iter().zip(same).map(|(entry, same)| {
+            same.unwrap_or_else(|| match self.at(entry) {
+                Look::Same(same) => same,
+                Look::Ask(bytes) => ask(entry, bytes),
+            })
+        });
+        rest.collect()
+    }
 }
 
 /// What one look at a racy entry's file found.
@@ -1635,7 +1705,7 @@ mod smudge_tests {
     /// Reads counted: the closure is what `smudge_racy` asks for each entry it has to read.
     fn smudge(txn: &mut IndexTxn) -> usize {
         let mut asked = 0usize;
-        txn.smudge_racy(&mut |_, _, _, bytes, _| {
+        txn.smudge_racy(&|_| false, &mut |_, _, _, bytes, _| {
             asked += 1;
             git2::Oid::hash_object(git2::ObjectType::Blob, &bytes).ok()
         })
@@ -1923,6 +1993,43 @@ mod smudge_tests {
         assert_eq!(smudge(&mut txn), 1);
         assert_eq!(size_of(&txn, "a.txt"), 0);
         drop(txn);
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// Files that several threads look at, most of them unchanged: each one that holds something else is marked, whoever has
+    /// to say what its bytes are, and no other. A file too big for the threads is among both.
+    #[test]
+    fn many_racy_entries_are_all_compared() {
+        let big = "b".repeat(READ_BESIDE_OTHERS as usize + 1);
+        let names: Vec<String> = (0..200).map(|number| format!("f{number:03}.txt")).collect();
+        let text = |number: usize| match number {
+            20 | 21 => big.clone(),
+            _ if number.is_multiple_of(3) => format!("{number:03}\r\n"),
+            _ => format!("{number:03}\n"),
+        };
+        let texts: Vec<String> = (0..names.len()).map(text).collect();
+        let files: Vec<(&str, &str)> = names.iter().zip(&texts).map(|(name, text)| (&**name, &**text)).collect();
+        let (top, ahead) = racy_repository("smudge-many", &files);
+        let is_edited = |number: usize| number.is_multiple_of(7);
+        for number in (0..names.len()).filter(|number| is_edited(*number)) {
+            std::fs::write(top.join(&names[number]), texts[number].replacen(['0', '1', 'b'], "x", 1)).unwrap();
+            set_time(&top.join(&names[number]), ahead);
+        }
+        for asks in [true, false] {
+            let mut txn = IndexTxn::begin(&top, "test").unwrap();
+            let mut asked = std::collections::BTreeSet::new();
+            let as_it_is = |bytes: &[u8]| !(asks && bytes.contains(&b'\r'));
+            txn.smudge_racy(&as_it_is, &mut |_, _, path, bytes, _| {
+                assert!(asked.insert(path.to_vec()), "asked twice");
+                git2::Oid::hash_object(git2::ObjectType::Blob, &bytes).ok()
+            })
+            .unwrap();
+            assert_eq!(asked.len(), if asks { texts.iter().filter(|text| text.contains('\r')).count() } else { 0 });
+            for (number, name) in names.iter().enumerate() {
+                let expected = if is_edited(number) { 0 } else { texts[number].len() as u32 };
+                assert_eq!(size_of(&txn, name), expected, "{name}, asks {asks}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&top);
     }
 

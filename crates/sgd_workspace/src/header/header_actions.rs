@@ -465,6 +465,14 @@ impl HeaderActions {
         self.operations.read(cx).is_writing()
     }
 
+    /// [`Self::show_notice`], with what a row without room for it says instead.
+    pub(super) fn show_shortened(&self, text: &str, short: Option<SharedString>, cx: &mut App) {
+        self.show_notice(text, cx);
+        if let Some(short) = short {
+            self.operations.update(cx, |tracker, cx| tracker.shorten_notice(text, short, cx));
+        }
+    }
+
     pub(super) fn show_notice(&self, text: &str, cx: &mut App) {
         let text = SharedString::from(text.to_string());
         self.operations.update(cx, |tracker, cx| tracker.show_notice(Some(text), Vec::new(), cx));

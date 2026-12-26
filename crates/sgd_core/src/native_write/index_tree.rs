@@ -177,6 +177,90 @@ pub(crate) fn forget_if_wrong(repo: &Repository, index: &mut Index) -> Result<()
     if right { Ok(()) } else { index.set_tree_cache(&[]) }
 }
 
+/// Makes `index` remember the tree `id` and those in it, each for the folder whose entries give exactly that tree. What it
+/// remembers already is known to be right ([`forget_if_wrong`]) and stays. With a conflict nothing changes.
+pub(crate) fn remember(repo: &Repository, index: &mut Index, id: Oid) -> Result<(), Error> {
+    let remembered = index.tree_cache()?;
+    let ids = Format::of(repo)?;
+    let node = whole(&remembered, ids);
+    let known = {
+        let mut views = index.views()?;
+        match known_from(&repo.odb()?, ids, Some(id), b"", &entries_of(&mut views), 0, node.as_ref(), 0) {
+            Ok(known) => known,
+            Err(Stop::NotATree) => return Ok(()),
+            Err(Stop::Failed(error)) => return Err(error),
+        }
+    };
+    index.set_tree_cache(&known.node)
+}
+
+/// What is known of one folder.
+struct Known {
+    /// Its tree, when that is known.
+    id: Option<Oid>,
+    /// The folder as the extension holds it, with those below it.
+    node: Vec<u8>,
+}
+
+/// What is known of the folder `name` with `entries`, by `node` and by the tree `id`, if there is one: the tree is right when
+/// it holds, byte for byte, what the entries give. (The trees of an early Git, with other modes, are not remembered after a
+/// switch by Git either: its next commit makes them anew.)
+#[allow(clippy::too_many_arguments)]
+fn known_from(
+    odb: &Odb,
+    ids: Format,
+    id: Option<Oid>,
+    name: &[u8],
+    entries: &[Entry<'_>],
+    cut: usize,
+    node: Option<&Node>,
+    depth: usize,
+) -> Result<Known, Stop> {
+    if let Some(node) = node.filter(|node| node.entries >= 0) {
+        let mut out = Vec::new();
+        node.write(&mut out);
+        return Ok(Known { id: Some(ids.id_of(node.id)?), node: out });
+    }
+    if depth > MAX_DEPTH {
+        return Err(Stop::NotATree);
+    }
+    let object = id.and_then(|id| odb.read(id).ok()).filter(|object| object.kind() == ObjectType::Tree);
+    let text = object.as_ref().map_or(&b""[..], |object| object.data());
+    let (mut folders, mut rest) = (Vec::new(), text);
+    while let Some((mode, name_and_id)) = next_in_tree(&mut rest, ids.raw_len()) {
+        if mode == 0o040000 {
+            let (name, id) = name_and_id.split_at(name_and_id.len() - ids.raw_len());
+            folders.push((&name[..name.len() - 1], id));
+        }
+    }
+    let (mut below, mut all_known, mut from) = (Vec::new(), true, 0);
+    let made = tree(
+        entries,
+        cut,
+        |_| true,
+        |name, place, entries, cut| {
+            // (both are in the order of a tree, so the search goes on where the last folder was)
+            let found = folders[from..].iter().position(|(other, _)| *other == name).map(|at| from + at);
+            from = found.map_or(from, |at| at + 1);
+            let id = found.map(|at| ids.id_of(folders[at].1)).transpose()?;
+            let child = node.and_then(|node| node.child(name, place));
+            let known = known_from(odb, ids, id, name, entries, cut, child, depth + 1)?;
+            below.extend_from_slice(&known.node);
+            all_known &= known.id.is_some();
+            Ok(known.id.unwrap_or(ids.zero()))
+        },
+    )?;
+    let id = id.filter(|_| object.is_some() && all_known && made.complete && made.text == text);
+    let mut node = [name, b"\0"].concat();
+    let count = if id.is_some() { entries.len() as i64 } else { -1 };
+    node.extend_from_slice(format!("{count} {}\n", made.folders).as_bytes());
+    if let Some(id) = id {
+        node.extend_from_slice(id.as_bytes());
+    }
+    node.extend_from_slice(&below);
+    Ok(Known { id, node })
+}
+
 /// Whether `index` holds what the tree `id` does, by the trees that it remembers, which are known to be right
 /// ([`forget_if_wrong`]): a remembered folder with the id that `id` has for it is not looked into. `false` is no answer (an
 /// index that remembers nothing, a conflict, a file added with `git add -N`): the caller compares each entry then.

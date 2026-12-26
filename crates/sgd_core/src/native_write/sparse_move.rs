@@ -494,7 +494,7 @@ fn set_bit(index: &mut Index, mut entry: IndexEntry, bit: bool) -> Result<(), gi
 }
 
 /// An entry that says nothing about a file on the disk.
-pub(super) fn entry_without_stat(path: &str, (id, mode): Target, left_out: bool) -> IndexEntry {
+pub(crate) fn entry_without_stat(path: &str, (id, mode): Target, left_out: bool) -> IndexEntry {
     let (flags, flags_extended) = if left_out { (EXTENDED, SKIP_WORKTREE) } else { (0, 0) };
     IndexEntry {
         ctime: IndexTime::new(0, 0),

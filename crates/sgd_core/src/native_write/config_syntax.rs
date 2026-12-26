@@ -187,6 +187,18 @@ impl<'a> Document<'a> {
         Some(value.as_deref().unwrap_or_default().split('\0').next().unwrap_or_default())
     }
 
+    /// The files that `include.path` and `includeIf.<condition>.path` name, as they are written.
+    pub(super) fn includes(&self) -> impl Iterator<Item = &str> {
+        self.pieces.iter().filter_map(|piece| match &piece.what {
+            What::Setting { name, value }
+                if name == "include.path" || (name.starts_with("includeif.") && name.ends_with(".path")) =>
+            {
+                value.as_deref()
+            }
+            _ => None,
+        })
+    }
+
     /// The text without the settings called `name`; None when there is none.
     ///
     /// A section goes with its last setting, and with it the empty sections of the same name beside it. It stays when

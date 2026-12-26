@@ -807,7 +807,8 @@ impl Git {
         }
         let (whole_folder, whole_gitdir) = (full_path(folder), full_path(&gitdir));
         let pointer = crate::submodule_clone::pointer_to(&whole_gitdir, &whole_folder);
-        if Self::is_populated(folder) {
+        let worktree = location.worktree_path.as_deref().unwrap_or(Path::new(""));
+        if Self::is_populated(folder) && !crate::submodule_clone::behind_a_link(worktree, &link.path) {
             unfinished::clear_pointer(&whole_folder, &pointer, true);
         }
         if !Self::is_populated(folder) {

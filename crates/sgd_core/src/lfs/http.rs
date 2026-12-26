@@ -215,7 +215,7 @@ impl<'a> Client<'a> {
                 if matches!(response.status, 401 | 403) && !was_sent {
                     response.kept_back = self.kept_back(&url);
                 } else if was_sent && matches!(response.status, 401 | 403 | 404) {
-                    response.kept_back = self.held_back();
+                    response.kept_back = self.headers_not_sent();
                 }
                 return Ok(response);
             }
@@ -247,7 +247,7 @@ impl<'a> Client<'a> {
     }
 
     /// Of the headers for every server, where the server of the large files was sent none.
-    fn held_back(&self) -> Option<String> {
+    fn headers_not_sent(&self) -> Option<String> {
         self.holds_back.then(|| {
             format!(
                 "the headers that you set for every server (http.extraHeader) were not sent to {}, as only the repository's \
@@ -391,7 +391,7 @@ impl<'a> Client<'a> {
             saved_refused: refused_one.is_some_and(|sent| network.is_saved(&self.endpoint.url, &sent)),
             password_allowed: true,
             large_files: Some(large_files),
-            header_kept_back: self.held_back().map(|note| capital(&note) + "."),
+            header_kept_back: self.headers_not_sent().map(|note| capital(&note) + "."),
         })))
     }
 
@@ -452,18 +452,21 @@ impl<'a> Client<'a> {
     /// Why the server does not give one object: our words by its `code`, and its own behind them.
     pub(crate) fn reason(&self, code: i64, message: String) -> String {
         let ours = match code {
-            404 => "the server has not got it".to_string(),
+            404 => "the server does not have it".to_string(),
             403 => "the server does not let you read it".to_string(),
             410 => "the server has removed it".to_string(),
             422 => "the server does not accept its name or its size".to_string(),
             code => format!("the server does not give it (error {code})"),
         };
-        let ours = match self.held_back().filter(|_| matches!(code, 401 | 403 | 404)) {
+        let message = self.without_secrets(message, &lock(&self.tried));
+        let ours = match adds_something(code, &message) {
+            true => format!("{ours} (its answer: {})", message.trim_end_matches('.')),
+            false => ours,
+        };
+        match self.headers_not_sent().filter(|_| matches!(code, 401 | 403 | 404)) {
             Some(note) => format!("{ours}; {note}"),
             None => ours,
-        };
-        let message = self.without_secrets(message, &lock(&self.tried));
-        if message.is_empty() { ours } else { format!("{ours}; it says: {message}") }
+        }
     }
 
     /// A server may repeat what it was sent.
@@ -473,6 +476,19 @@ impl<'a> Client<'a> {
         let has = |secret: &String| secret.len() > 3 && message.contains(secret.as_str());
         if sent.chain(extra).any(|secret| has(&secret)) { String::new() } else { batch::shortened(message) }
     }
+}
+
+/// Whether the server's words say more than ours for `code` do.
+fn adds_something(code: i64, message: &str) -> bool {
+    let plain = message.trim().trim_end_matches(['.', '!']).to_ascii_lowercase();
+    let same: &[&str] = match code {
+        403 => &["forbidden", "access denied"],
+        404 => &["not found", "object not found", "object does not exist"],
+        410 => &["gone", "removed", "object removed"],
+        422 => &["unprocessable entity", "unprocessable content"],
+        _ => &[],
+    };
+    !plain.is_empty() && !same.contains(&plain.as_str())
 }
 
 /// `text` with a capital letter.

@@ -29,7 +29,7 @@ use super::{
 use crate::commands::{CommandHandler, CommandRegistry, changes_commands, cherry_pick_commands as ids};
 use crate::dialogs::{ConfirmationDialog, DialogModel, DialogService};
 use crate::header::HeaderActions;
-use crate::header::{CHECKOUT_CHANGED, noted};
+use crate::header::{CHECKOUT_CHANGED, noted, short_notice};
 use crate::operations::{
     GitOperationProgress, NoticeAction, OperationError, OperationHandle, OperationOptions, OperationTracker,
 };
@@ -242,6 +242,19 @@ impl CherryPickActions {
                 commands.refresh(id, cx);
             }
         });
+    }
+
+    fn show_shortened(
+        &self,
+        notice: String,
+        actions: Vec<NoticeAction>,
+        short: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_notice(notice.clone(), actions, cx);
+        if let Some(short) = short {
+            self.operations.update(cx, |tracker, cx| tracker.shorten_notice(&notice, short, cx));
+        }
     }
 
     fn show_notice(&self, notice: String, actions: Vec<NoticeAction>, cx: &mut Context<Self>) {
@@ -635,6 +648,8 @@ impl CherryPickActions {
             let text = format!("{text}{suffix}");
             if result.notices.is_empty() { text } else { noted(&text, &result.notices) }
         };
+        // and in a row without room for that: the conflicts, else the files left, else how many commits
+        let short = |conflicts: usize, picked: usize| short_notice(conflicts, picked, &result.notices);
         if result.completed() {
             let created = &result.created;
             let text = if no_commit {
@@ -646,14 +661,16 @@ impl CherryPickActions {
             };
             let actions =
                 if no_commit || created.is_empty() { Vec::new() } else { vec![self.show_action(created, cx)] };
-            self.show_notice(said(text), actions, cx);
+            let picked = if no_commit { 0 } else { created.len() };
+            self.show_shortened(said(text), actions, short(0, picked), cx);
             return;
         }
         match result.stop {
             Some(CherryPickStop::Conflicts) => {
                 let count = result.conflicted_paths.len();
                 let files = if count == 1 { "1 file has".to_string() } else { format!("{} files have", group(count)) };
-                self.show_notice(said(format!("Cherry-pick stopped: {files} conflicts")), Vec::new(), cx);
+                let notice = said(format!("Cherry-pick stopped: {files} conflicts"));
+                self.show_shortened(notice, Vec::new(), short(count, 0), cx);
                 // The conflicts and their tools are in Changes.
                 self.workspace.update(cx, |workspace, cx| workspace.set_view(WorkspaceView::Changes, cx));
             }

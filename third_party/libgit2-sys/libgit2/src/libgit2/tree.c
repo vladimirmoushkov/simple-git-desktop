@@ -382,7 +382,18 @@ static int tree_parse_error(const char *str, const char *path)
 static int parse_mode(uint16_t *mode_out, const char *buffer, size_t buffer_len, const char **buffer_out)
 {
 	int32_t mode;
+	size_t i;
 	int error;
+
+	/* (up to five digits and a space, or six of a mode that fits) */
+	for (i = 0, mode = 0; i < buffer_len && i < 6 && buffer[i] >= '0' && buffer[i] <= '7'; i++)
+		mode = (mode << 3) | (buffer[i] - '0');
+
+	if (i && i < buffer_len && buffer[i] == ' ' && mode <= UINT16_MAX) {
+		*mode_out = (uint16_t)mode;
+		*buffer_out = buffer + i;
+		return 0;
+	}
 
 	if (!buffer_len || git__isspace(*buffer))
 		return -1;
@@ -398,6 +409,35 @@ static int parse_mode(uint16_t *mode_out, const char *buffer, size_t buffer_len,
 	return 0;
 }
 
+/*
+ * Simple Git Desktop: README.md, patch 98. Whether `next` can have the name of an
+ * entry before it, when those until `last` are in Git's order. There a folder
+ * comes as if its name ended with a slash. So two of one name are next to each
+ * other, or they are a file and a folder and what is between them begins with
+ * that name.
+ */
+static bool can_be_there(const git_tree_entry *last, const git_tree_entry *next)
+{
+	size_t shorter = min(last->filename_len, next->filename_len);
+	int order = memcmp(last->filename, next->filename, shorter);
+	unsigned char a, b;
+
+	if (order)
+		return order > 0;
+	if (shorter == next->filename_len && git_tree_entry__is_tree(next))
+		return true;
+
+	a = (unsigned char)last->filename[shorter];
+	b = (unsigned char)next->filename[shorter];
+
+	if (!a && git_tree_entry__is_tree(last))
+		a = '/';
+	if (!b && git_tree_entry__is_tree(next))
+		b = '/';
+
+	return a >= b;
+}
+
 int git_tree__parse_raw(void *_tree, const char *data, size_t size, git_oid_t oid_type)
 {
 	git_tree *tree = _tree;
@@ -405,6 +445,8 @@ int git_tree__parse_raw(void *_tree, const char *data, size_t size, git_oid_t oi
 	const char *buffer_end;
 	const long oid_size = (long)git_oid_size(oid_type);
 	git_hashset_str names = GIT_HASHSET_INIT;
+	bool in_order = true;
+	size_t i;
 	int error = 0;
 
 	buffer = data;
@@ -415,7 +457,7 @@ int git_tree__parse_raw(void *_tree, const char *data, size_t size, git_oid_t oi
 	GIT_ERROR_CHECK_ARRAY(tree->entries);
 
 	while (buffer < buffer_end) {
-		git_tree_entry *entry;
+		git_tree_entry *entry, next;
 		size_t filename_len;
 		const char *nul;
 		uint16_t attr;
@@ -445,8 +487,24 @@ int git_tree__parse_raw(void *_tree, const char *data, size_t size, git_oid_t oi
 			goto done;
 		}
 
+		next.attr = attr;
+		next.filename_len = (uint16_t)filename_len;
+		next.filename = buffer;
+
+		/* Simple Git Desktop: README.md, patch 98. The names are only
+		 * collected from where the order doesn't rule it out. */
+		if (git_object__strict_input_validation && in_order && tree->entries.size &&
+		    can_be_there(git_array_last(tree->entries), &next)) {
+			in_order = false;
+
+			git_array_foreach(tree->entries, i, entry) {
+				if ((error = git_hashset_str_add(&names, entry->filename)) < 0)
+					goto done;
+			}
+		}
+
 		/* Reject duplicate tree entries */
-		if (git_object__strict_input_validation) {
+		if (git_object__strict_input_validation && !in_order) {
 			if (git_hashset_str_contains(&names, buffer)) {
 				error = tree_parse_error("failed to parse tree: duplicate entries", buffer);
 				goto done;
@@ -460,9 +518,9 @@ int git_tree__parse_raw(void *_tree, const char *data, size_t size, git_oid_t oi
 		entry = git_array_alloc(tree->entries);
 		GIT_ERROR_CHECK_ALLOC(entry);
 
-		entry->attr = attr;
-		entry->filename_len = (uint16_t)filename_len;
-		entry->filename = buffer;
+		entry->attr = next.attr;
+		entry->filename_len = next.filename_len;
+		entry->filename = next.filename;
 		buffer += filename_len + 1;
 
 		git_oid_from_raw(&entry->oid, (unsigned char *)buffer, oid_type);

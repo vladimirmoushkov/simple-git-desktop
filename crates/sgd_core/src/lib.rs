@@ -57,6 +57,7 @@ mod native_stale;
 mod native_stash_apply;
 mod native_stash_push;
 mod native_worktree_remove;
+mod native_worktree_setup;
 mod native_worktrees;
 pub mod native_write;
 mod network;

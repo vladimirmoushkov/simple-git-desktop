@@ -302,9 +302,11 @@ fn the_reason_for_one_object_is_ours_and_shows_no_secret() {
     use super::{fetch, pointer::Pointer, store::Store};
     let oid = "ab".repeat(32);
     for (code, ours) in
-        [(404, "has not got it"), (403, "not let you read it"), (410, "removed"), (422, "size"), (500, "500")]
+        [(404, "does not have it"), (403, "not let you read it"), (410, "removed"), (422, "size"), (500, "500")]
     {
-        for (message, shown) in [("", false), ("ask Ann about it", true), ("bad X-Key: not-a-real-token", false)] {
+        for (message, shown) in
+            [("", false), ("ask Ann about it", true), ("bad X-Key: not-a-real-token", false), ("Not Found.", false)]
+        {
             let body = format!(
                 "{{\"objects\":[{{\"oid\":\"{oid}\",\"error\":{{\"code\":{code},\"message\":\"{message}\"}}}}]}}"
             );
@@ -319,6 +321,8 @@ fn the_reason_for_one_object_is_ours_and_shows_no_secret() {
             let (path, why) = &fetched.failed[0];
             assert!(path == "a.bin" && why.contains(ours) && !why.contains(TOKEN), "{code} {message}: {why}");
             assert_eq!(why.contains("Ann"), shown, "{code} {message}: {why}");
+            // the usual words of a 404 say what ours say
+            assert_eq!(why.contains("its answer"), shown || (code != 404 && message == "Not Found."), "{code}: {why}");
         }
     }
 }
@@ -423,6 +427,7 @@ fn the_question_for_a_sign_in_says_who_asks() {
         let said = asks.to_string();
         assert!(said.contains("large files") && said.contains("home.test"), "{said}");
         assert_eq!(said.contains(".lfsconfig"), is_a_strangers, "{said}");
+        assert_eq!(said.contains("neither the remote nor your own settings name"), is_a_strangers, "{said}");
         assert_eq!(said.contains("SSH key"), wanted == LargeFiles::OfAnSshRemote, "{said}");
         assert!(!format!("{said} {asks:?}").contains("not-a-friend"), "{asks:?}");
         assert!(!format!("{said} {asks:?}").contains("type-your-password"), "{asks:?}");

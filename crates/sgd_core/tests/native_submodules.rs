@@ -1400,6 +1400,57 @@ fn a_file_the_update_could_not_write_is_named_and_nothing_is_written_through_a_l
     drop(m.fixture);
 }
 
+/// After a killed add or initialize the app takes its own `.git` file out of the submodule's folder, but not one behind a link
+/// that is on the way to the folder by now.
+#[test]
+fn what_a_killed_add_or_initialize_left_is_not_taken_away_behind_a_link() {
+    use sgd_core::native_write::lock_owner::{host_name, process_start};
+    let me = std::process::id();
+    let mark = format!(
+        "sgd-owner 1\nhost {}\npid {me}\nstart {}\nnonce 00112233445566778899aabbccddeeff\n",
+        host_name().unwrap_or("-".into()),
+        process_start(me).map_or("-".into(), |start| start.to_string())
+    );
+    let mut wrong = Vec::new();
+    for (adds, begun) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("add {adds}, only begun {begun}");
+        let fixture = fixture("sm_left_behind_a_link");
+        let copy = fixture.copy("ours");
+        let git = native();
+        let address = text(&fixture.sandbox.path(&["lib"]));
+        let folder = if adds { "deep/second" } else { "libs/lib" };
+        let run_it = || match adds {
+            true => git.add_submodule(&location(&git, &copy), &address, folder, None, None, &Cancel::new()).map(|_| ()),
+            false => git
+                .initialize_submodules(&location(&git, &copy), &[folder.to_string()], None, &Cancel::new())
+                .map(|_| ()),
+        };
+        run_it().unwrap_or_else(|error| panic!("{case}: {error:#}"));
+        if adds {
+            run(&copy, &["rm", "--quiet", "--cached", folder]);
+            run(&copy, &["checkout", "--quiet", "HEAD", "--", ".gitmodules"]);
+        }
+        let gitdir = copy.join(".git/modules").join(folder);
+        std::fs::write(gitdir.join(if adds { "sgd-adding" } else { "sgd-initializing" }), &mark).unwrap();
+        let pointer = std::fs::read(copy.join(folder).join(".git")).unwrap();
+        let (top, last) = folder.split_once('/').unwrap();
+        std::fs::remove_dir_all(copy.join(top)).unwrap();
+        let outside = fixture.sandbox.path(&["outside"]);
+        let name = if begun { format!(".git.sgd-{me}-0") } else { ".git".to_string() };
+        let bytes = if begun { &pointer[..9] } else { &pointer[..] };
+        std::fs::create_dir_all(outside.join(last)).unwrap();
+        std::fs::write(outside.join(last).join(&name), bytes).unwrap();
+        link_folder(&copy.join(top), &outside);
+        let result = run_it();
+        if std::fs::read(outside.join(last).join(&name)).ok().as_deref() != Some(bytes) {
+            wrong.push(format!("{case}: {result:?}"));
+            continue;
+        }
+        assert_eq!(std::fs::read_dir(outside.join(last)).unwrap().count(), 1, "{case}: {result:?}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A new submodule with a file that could not be written is added, and the file is named.
 #[cfg(unix)]
 #[test]

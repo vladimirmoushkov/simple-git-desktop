@@ -100,6 +100,15 @@ impl Case {
         failing(step, || self.switch("side")).expect_err(step).to_string()
     }
 
+    /// What is staged can be committed and gives the tree that Git makes of it.
+    fn can_be_committed(&self) {
+        common::cache_tree::assert_next_commit(&self.folder, |folder| {
+            let git = self.engine();
+            let at = git.open(folder).unwrap();
+            git.commit(&at, "next", None, None, &Cancel::new()).map_err(|error| format!("{error:#}"))
+        });
+    }
+
     fn status(&self) -> String {
         self.git(&["--no-optional-locks", "status", "--porcelain", "-uall"])
     }
@@ -334,6 +343,7 @@ fn the_way_back_leaves_everything_as_before_the_switch() {
             assert!(case.stopped().unwrap().to_string().contains("go back to 'main'"), "{said}");
             assert_eq!(case.back().unwrap_or_else(|error| panic!("{step}: {error:#}")), Vec::<String>::new());
             case.is_back(&before, step);
+            case.can_be_committed();
             assert_eq!(case.stash().unwrap(), work, "{step}");
         }
     }
@@ -360,6 +370,7 @@ fn a_way_back_that_stops_is_gone_again_or_the_switch_finished() {
                     case.switch("side").unwrap_or_else(|error| panic!("{what}: {error:#}"));
                     assert_eq!(case.status(), " M mine.txt\nA  new.txt\nMM part.txt\n?? dir/loose.txt\n", "{what}");
                     assert_eq!(case.git(&["branch", "--show-current"]), "side\n");
+                    case.can_be_committed();
                 } else {
                     // (all files can be back already when it stopped: then nothing has to be done, and it says so)
                     if case.stopped().is_some() {

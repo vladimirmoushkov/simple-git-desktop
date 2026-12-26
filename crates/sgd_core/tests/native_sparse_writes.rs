@@ -12,7 +12,8 @@
 //! - **Git refuses or fails:** the engine has to end with an error too, with nothing changed or with what Git leaves.
 //!
 //! The `..._can_be_met` tests run without our engine: Git stands in for it. Merges, cherry-picks, conflicts, submodule
-//! updates, the squash, the undo and the stash work already. The others wait for the code (`refuse_sparse_checkout`) and are ignored until then; each group goes with its own step. The generated ones read
+//! updates, the squash, the undo, the stash and a new worktree work already. The others wait for the code
+//! (`refuse_sparse_checkout`) and are ignored until then; each group goes with its own step. The generated ones read
 //! `SPARSE_WRITES_SEED` and `SPARSE_WRITES_ROUNDS`.
 #![cfg(unix)]
 
@@ -957,7 +958,209 @@ fn worktree_cases() -> Vec<Case> {
         ),
         case("the folder is there and empty", |d| (sparse(d), std::fs::create_dir(beside(d, "wt")).unwrap()).1, add()),
         case("the folder holds a file", |d| (sparse(d), mine(&beside(d, "wt"), &["own.txt"])).1, add()),
+        case(
+            "config.worktree holds core.bare = false",
+            |d| {
+                own_settings(d, CONE, "true");
+                git_ok(d, &["config", "--worktree", "core.bare", "false"]);
+            },
+            add(),
+        ),
+        case(
+            "settings of its own and no sparse checkout",
+            |d| {
+                git_ok(d, &["config", "extensions.worktreeConfig", "true"]);
+                git_ok(d, &["config", "--worktree", "user.nickname", "x"]);
+            },
+            add(),
+        ),
+        case(
+            "the attributes are left out",
+            |d| {
+                write(d, ".gitattributes", "*.txt text eol=crlf\n");
+                write(d, "out/.gitattributes", "*.txt filter=other\n");
+                commit_all(d, "attributes", T0 + 60);
+                sparse(d);
+                patterns(d, false, "/in/\n");
+            },
+            vec![vec![AddWorktree(None)]],
+        ),
+        case(
+            "submodules inside and outside",
+            |d| {
+                let commit = git_ok(d, &["rev-parse", "HEAD"]);
+                for path in SUBS {
+                    let entry = format!("160000,{},{path}", commit.trim());
+                    git_ok(d, &["update-index", "--add", "--cacheinfo", &entry]);
+                }
+                git_dated_ok(d, T0 + 60, &["commit", "-q", "-m", "submodules"]);
+                sparse(d);
+            },
+            vec![vec![AddWorktree(None)]],
+        ),
     ]
+}
+
+/// The checkout that the new worktree is made from says how, also when it is a linked one, and when its main repository is
+/// bare. (From the bare repository itself the engine makes none: refused by name.)
+#[test]
+fn a_worktree_made_from_a_linked_one_ends_as_gits() {
+    for is_bare in [false, true] {
+        let sb = Sandbox::new("sparse-worktree-from");
+        let pair = empty_pair(&sb);
+        pair.both(|d| {
+            plain_base(d);
+            git_ok(d, &["config", "extensions.worktreeConfig", "true"]);
+            if is_bare {
+                git_ok(d, &["config", "--unset", "core.bare"]);
+                git_ok(d, &["config", "--worktree", "core.bare", "true"]);
+            }
+            let first = beside(d, "first");
+            git_ok(&git_dir(d), &["worktree", "add", "-q", "--detach", first.to_str().unwrap()]);
+            git_ok(&first, &["sparse-checkout", "set", "--no-sparse-index", "--cone", "out"]);
+        });
+        let from = |d: &Path| beside(d, "first");
+        assert!(git_act(&from(&pair.git), &AddWorktree(None), START).ok());
+        let engine = native_dated(START);
+        let add = |at: &Path, name: &str| {
+            let folder = beside(&pair.native, name);
+            engine.add_worktree(&location(at), &folder, "fresh", Some("HEAD"), None, &Cancel::new())
+        };
+        if is_bare {
+            let error = format!("{:#}", add(&git_dir(&pair.native), "none").expect_err("from the bare one"));
+            assert!(error.contains("no working folder"), "{error}");
+        }
+        add(&from(&pair.native), "wt").unwrap_or_else(|error| panic!("bare {is_bare}: {error:#}"));
+        let seen = |d: &Path| {
+            let tree = beside(d, "wt");
+            let own = git_dir(d).join("worktrees/wt");
+            let text = |name: &str| std::fs::read_to_string(own.join(name)).ok();
+            let status = git_ok(&tree, &["status", "--porcelain"]);
+            (disk(&tree), index_of(&own), text("config.worktree"), text("info/sparse-checkout"), status)
+        };
+        let (git, ours) = (seen(&pair.git), seen(&pair.native));
+        assert_eq!(git, ours, "bare {is_bare}");
+        assert!(ours.0.contains_key("out/c.txt") && !ours.0.contains_key("in/a.txt"), "bare {is_bare}: {:?}", ours.0);
+    }
+}
+
+/// A Cancel while the worktree is made, and a panic, take the settings and the patterns back with the rest.
+#[test]
+fn a_cancelled_or_broken_off_worktree_leaves_no_settings_behind() {
+    for is_panic in [false, true] {
+        let sb = Sandbox::new("sparse-worktree-cancelled");
+        let pair = empty_pair(&sb);
+        let d = &pair.native;
+        plain_base(d);
+        own_settings(d, CONE, "true");
+        let before = snapshot(d);
+        let cancel = Cancel::new();
+        let (stop, admin) = (cancel.clone(), git_dir(d).join("worktrees/wt"));
+        let met = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = met.clone();
+        sgd_core::native_write::set_failpoint(Some(Box::new(move |now| {
+            if now != "add:checkout" {
+                return None;
+            }
+            seen.set(admin.join("config.worktree").exists() && admin.join("info/sparse-checkout").exists());
+            stop.cancel();
+            is_panic.then_some(true)
+        })));
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            native_dated(START).add_worktree(&location(d), &beside(d, "wt"), "fresh", Some("HEAD"), None, &cancel)
+        }));
+        sgd_core::native_write::set_failpoint(None);
+        assert!(met.get(), "panic {is_panic}: both files were there");
+        assert_eq!(made.is_err(), is_panic);
+        assert!(made.is_err() || made.is_ok_and(|made| sgd_core::is_cancelled(&made.expect_err("cancelled"))));
+        assert!(!beside(d, "wt").exists() && !git_dir(d).join("worktrees/wt").exists(), "panic {is_panic}");
+        assert_eq!(snapshot(d), before, "panic {is_panic}");
+    }
+}
+
+/// In a repository that a group shares, the files that were taken over are the group's too.
+#[test]
+fn the_settings_of_a_new_worktree_are_shared_as_gits() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("sparse-worktree-shared");
+    let pair = empty_pair(&sb);
+    pair.both(|d| {
+        plain_base(d);
+        own_settings(d, CONE, "true");
+        git_ok(d, &["config", "core.sharedRepository", "0660"]);
+    });
+    assert!(git_act(&pair.git, &AddWorktree(None), START).ok());
+    let folder = beside(&pair.native, "wt");
+    native_dated(START)
+        .add_worktree(&location(&pair.native), &folder, "fresh", Some("HEAD"), None, &Cancel::new())
+        .unwrap();
+    let modes = |d: &Path| {
+        ["info", "info/sparse-checkout", "config.worktree"].map(|name| {
+            let at = git_dir(d).join("worktrees/wt").join(name);
+            format!("{:o}", std::fs::metadata(at).unwrap().permissions().mode())
+        })
+    };
+    assert_eq!(modes(&pair.git), modes(&pair.native));
+}
+
+/// Where Git goes on and the new worktree has every file, or loses settings, nothing is made. The same when the making
+/// fails in the middle.
+#[test]
+fn a_worktree_that_would_not_be_sparse_alike_is_refused_and_a_failed_one_leaves_nothing() {
+    /// What it is, what is changed before, the step that fails, and the words of the answer.
+    type Refused = (&'static str, fn(&Path), Option<&'static str>, &'static str);
+    let cases: [Refused; 6] = [
+        (
+            "the pattern file cannot be read",
+            |d| {
+                let file = git_dir(d).join("info/sparse-checkout");
+                std::fs::remove_file(&file).unwrap();
+                std::fs::create_dir(&file).unwrap();
+            },
+            None,
+            "info/sparse-checkout cannot be read",
+        ),
+        (
+            "a relative include",
+            |d| _ = git_ok(d, &["config", "--worktree", "include.path", "more"]),
+            None,
+            "includes the file 'more' by a relative path",
+        ),
+        (
+            "a sparse index is asked for",
+            |d| _ = git_ok(d, &["config", "--worktree", "index.sparse", "true"]),
+            None,
+            "index.sparse is on",
+        ),
+        ("a failure before the settings", |_| (), Some("add:taken-over"), "could not make the worktree"),
+        ("a failure before the files", |_| (), Some("add:checkout"), "could not make the worktree"),
+        ("a failure before the index is in its place", |_| (), Some("add:index"), "could not make the worktree"),
+    ];
+    for (name, change, step, wanted) in cases {
+        let sb = Sandbox::new("sparse-worktree-refused");
+        let pair = empty_pair(&sb);
+        let d = &pair.native;
+        plain_base(d);
+        own_settings(d, CONE, "true");
+        change(d);
+        let before = snapshot(d);
+        if let Some(step) = step {
+            sgd_core::native_write::set_failpoint(Some(Box::new(move |now| (now == step).then_some(false))));
+        }
+        let made = native_dated(START).add_worktree(
+            &location(d),
+            &beside(d, "wt"),
+            "fresh",
+            Some("HEAD"),
+            None,
+            &Cancel::new(),
+        );
+        sgd_core::native_write::set_failpoint(None);
+        let error = format!("{:#}", made.expect_err(name));
+        assert!(error.contains(wanted), "{name}: {error}");
+        assert!(!beside(d, "wt").exists(), "{name}");
+        assert_eq!(snapshot(d), before, "{name}");
+    }
 }
 
 /// `in/sub` is an empty folder, `out/sub` is not there; both were checked out once.
@@ -1964,14 +2167,7 @@ twins![
     ),
     (stash_cases, plain_base, 35, stashes_can_be_met, a_stash_ends_as_gits_or_loses_nothing,),
     (undo_cases, undo_base, 12, undos_can_be_met, an_undo_ends_as_gits),
-    (
-        worktree_cases,
-        plain_base,
-        24,
-        worktrees_can_be_met,
-        a_new_worktree_is_as_gits,
-        "waits for worktree add in a sparse checkout"
-    ),
+    (worktree_cases, plain_base, 24, worktrees_can_be_met, a_new_worktree_is_as_gits),
     (
         sparse_index_cases,
         merge_base,

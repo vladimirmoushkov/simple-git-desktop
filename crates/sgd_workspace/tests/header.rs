@@ -709,6 +709,74 @@ fn switch_new_merge_and_delete_branches_with_real_git(cx: &mut TestAppContext) {
     assert!(header.error_details(cx).contains("not fully merged"), "{}", header.error_details(cx));
 }
 
+/// `main` has `held/one.txt`; `side` is one commit ahead without it, and `held` of `main` lets nothing be removed:
+/// going to `side` leaves the file. None where a folder's rights stop nothing.
+#[cfg(unix)]
+fn a_file_that_stays(sandbox: &Sandbox, name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let main = init(sandbox, name);
+    std::fs::create_dir(main.join("held")).unwrap();
+    commit(sandbox, &main, "held/one.txt", "x", "A held file");
+    cli(&main, &["switch", "--quiet", "-c", "side"]);
+    std::fs::remove_file(main.join("held/one.txt")).unwrap();
+    cli(&main, &["commit", "--quiet", "-am", "Remove it"]);
+    cli(&main, &["switch", "--quiet", "main"]);
+    let held = main.join("held");
+    std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(held.join("probe"), "").is_ok() {
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return None;
+    }
+    Some(main)
+}
+
+/// The full notice and its short form for a row without room.
+#[cfg(unix)]
+fn said(header: &Header, cx: &mut TestAppContext) -> (String, String) {
+    header.operations.read_with(cx, |o, _| {
+        let text = |notice: Option<&gpui::SharedString>| notice.map(ToString::to_string).unwrap_or_default();
+        (text(o.notice()), text(o.notice_short()))
+    })
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_switch_and_a_merge_that_leave_a_file_say_so_in_a_row_without_room(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    for way in ["switch", "merge", "stash and switch", "bring changes"] {
+        let sandbox = Sandbox::new(&format!("stays{}", way.replace(' ', "")));
+        let Some(main) = a_file_that_stays(&sandbox, "stays") else {
+            eprintln!("not run: a folder's rights stop nothing here");
+            return;
+        };
+        if way != "switch" && way != "merge" {
+            std::fs::write(main.join("mine.txt"), "mine").unwrap();
+        }
+        let header = Header::opened(cx, &main);
+        if way == "merge" {
+            let row = header.branch_row(cx, "side");
+            assert!(header.row_action(cx, ids::MERGE_BRANCH, RowTarget::Branch(row)));
+            let merge = header.dialog::<ConfirmationDialog>(cx);
+            header.accept(cx, &merge);
+        } else {
+            switch_to(&header, cx, "side");
+            if way != "switch" {
+                let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
+                if way == "bring changes" {
+                    accept_secondary(&header, cx, &dialog);
+                } else {
+                    header.accept(cx, &dialog);
+                }
+            }
+        }
+        header.settle(cx);
+        let (notice, short) = said(&header, cx);
+        std::fs::set_permissions(main.join("held"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(notice.contains("held/one.txt could not be removed"), "{way}: {notice}");
+        assert_eq!(short, "1 file left as is", "{way}: {notice}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------- sync
 
 #[gpui::test]
@@ -2695,7 +2763,9 @@ fn download_lfs_files_has_a_button_while_there_is_something_to_get(cx: &mut Test
                 assert_eq!(header.notice(cx).as_deref(), Some("Downloaded 1 LFS file"), "{what}")
             }
             Case::Cancelled => {
-                assert_eq!(header.notice(cx).as_deref(), Some("Cancelled. The files that arrived stay."), "{what}")
+                assert_eq!(header.notice(cx).as_deref(), Some("Cancelled. The files that arrived stay."), "{what}");
+                let short = header.operations.read_with(cx, |o, _| o.notice_short().cloned());
+                assert_eq!(short.as_deref(), Some("Download cancelled"), "{what}")
             }
             _ => {}
         }

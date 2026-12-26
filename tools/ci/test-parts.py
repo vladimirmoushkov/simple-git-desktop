@@ -42,6 +42,7 @@ if os.name != "nt":
 # Ask for the variable too, but hold measurements only, every test of them `#[ignore]`: run by hand.
 MEASUREMENTS = {
     "https_transfer_speed", "native_clone_bench", "native_clone_routes", "native_network_costs", "native_pull_bench",
+    "native_reference_costs",
 }
 # What a test program says when it asks for that variable.
 GATED = re.compile(r"gated!\(|(?:harness|https_server)::enabled\(")

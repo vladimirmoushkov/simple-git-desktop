@@ -18,6 +18,7 @@ use super::{fatal, worktree_lfs, worktree_writer};
 use crate::index::IndexFile;
 use crate::lfs::bring::{self, Round};
 use crate::lfs::leaving::State;
+use crate::lfs::left_out::{self, LeftOut};
 use crate::lfs::pointer::{self, Pointer};
 use crate::lfs::settings;
 use crate::lfs::store::{Held, Reading, Store};
@@ -246,9 +247,24 @@ fn download(
     let (mut files, notices) =
         waiting(git, &txn.repo, entries_of(&txn.index), &IndexView::new(&txn.repo, &txn.index), true, &reading)?;
     let mut done = LargeFilesDownloaded { notices, ..Default::default() };
+    let store = Store::of(txn.repo.commondir());
+    let said = |reason: String| unsupported_error(OP, format!("Git LFS: {reason}; nothing was changed"));
+    let left_out = LeftOut::here(&txn.repo, &config).map_err(said)?;
+    let mut by = Vec::new();
+    for file in std::mem::take(&mut files) {
+        // (what is here is written all the same)
+        match left_out.by(&file.path).map_err(said)? {
+            Some(setting) if !matches!(store.find(&file.pointer, &reading, false), Ok(Held::Good(_))) => {
+                by.push(setting)
+            }
+            _ => files.push(file),
+        }
+        reading.check()?;
+    }
+    let left = left_out::said(&by).into_iter();
+    done.notices.extend(left.map(|said| format!("{said}: only the Git LFS pointer is there")));
     if let Some(why) = round.could_not_have() {
         // (each content is read here, and not again by the proof)
-        let store = Store::of(txn.repo.commondir());
         let mut here = Vec::new();
         for file in files {
             match store.find(&file.pointer, &reading, false) {
@@ -377,7 +393,8 @@ impl Git {
     }
 
     /// The files of this checkout that hold only their Git LFS pointer, whether their content was downloaded or not: whether
-    /// "Download LFS files" has something to do, also after a restart. It asks no server and changes nothing, and it reads no
+    /// "Download LFS files" has something to do, also after a restart. One that `lfs.fetchexclude` or `lfs.fetchinclude` leaves
+    /// out is not among them, unless its content is here. It asks no server and changes nothing, and it reads no
     /// file but those that can hold a pointer. Empty with Git.
     pub fn large_files_not_here(&self, location: &RepositoryLocation, cancel: &Cancel) -> Result<Vec<String>> {
         if !self.is_native() || location.worktree_path.is_none() {
@@ -404,6 +421,22 @@ impl Git {
                 waiting(self, &repo, entries_of(&index), &IndexView::new(&repo, &index), false, &reading)?
             }
         };
+        // (a list that can't be followed is the download's to report)
+        if !files.is_empty()
+            && let Ok(left_out) = LeftOut::here(&repo, &config)
+        {
+            let store = Store::of(repo.commondir());
+            let mut waiting = Vec::new();
+            for file in &files {
+                cancel.check()?;
+                match left_out.by(&file.path) {
+                    Ok(Some(_)) if !store.seems_to_have(&file.pointer) => {}
+                    Ok(_) => waiting.push(file.path.clone()),
+                    Err(_) => return Ok(files.into_iter().map(|file| file.path).collect()),
+                }
+            }
+            return Ok(waiting);
+        }
         Ok(files.into_iter().map(|file| file.path).collect())
     }
 }

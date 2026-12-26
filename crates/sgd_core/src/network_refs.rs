@@ -9,10 +9,10 @@ use crate::native_write::hooks::{HookSet, Strength};
 use crate::network_current::{Current, found, id_of};
 use crate::object_id::{Format, zero_beside};
 use crate::ref_store::refs::Deletion;
-use crate::ref_store::remove_log;
 use anyhow::Result;
 use git2::{Oid, Repository, Signature};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 /// One entry of a remote's reference advertisement.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -585,12 +585,111 @@ pub(crate) struct Applied {
     /// References that could not be kept on this system: a loose file of the same name in another capitalisation is in
     /// the way (`Main` beside `main`). They are named to the person, never dropped silently.
     pub unkept: Vec<String>,
+    /// What else the person is told.
+    pub note: Option<String>,
     /// A plain fetch writes what it can and then fails for the references it refused (a branch that is not a
     /// fast-forward) or could not write (one somebody holds a lock of): the error to return after FETCH_HEAD is written.
     pub rejected: Option<anyhow::Error>,
     /// One of them was refused by the rules. Git then leaves the remote's HEAD alone (`fetch.c`, `do_fetch`), and follows it
     /// when references only could not be written.
     pub refused: bool,
+}
+
+/// What a prune deletes, and what each of these references was when it was chosen.
+#[derive(Default)]
+pub(crate) struct Pruned {
+    pub names: Vec<String>,
+    pub were: HashMap<String, Oid>,
+}
+
+/// The server renamed `Topic` to `topic`: the new names whose file here is the copy, under the old name, that this fetch prunes.
+/// The disk is asked, not a table of letters or a setting. By the new name; the old one with it.
+fn respelled<'a>(common: &Path, updates: &'a [Update], deletes: &[String]) -> Result<HashMap<&'a str, String>> {
+    let mut files = crate::ref_store::own_names::OwnNames::of_refs(common);
+    let mut found = HashMap::new();
+    if deletes.is_empty() || !files.merges() {
+        return Ok(found);
+    }
+    let deletes: HashSet<&str> = deletes.iter().map(String::as_str).collect();
+    for update in updates.iter().filter(|update| !crate::network_packed::is_not_a_file_name(&update.local)) {
+        if let Some(listed) = files.listed(&update.local)?
+            && listed != update.local
+            && deletes.contains(listed.as_str())
+        {
+            found.insert(update.local.as_str(), listed);
+        }
+    }
+    Ok(found)
+}
+
+/// The names there are and those of `updates`, by their folded form: what a name could be confused with.
+fn known_names(repo: &Repository, updates: &[Update], folds: bool) -> Result<HashMap<String, HashSet<String>>> {
+    use crate::network_packed as packed;
+    let mut known: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut note = |name: &str| {
+        known.entry(packed::file_key(name, folds)).or_default().insert(name.to_string());
+    };
+    for update in updates {
+        note(&update.local);
+    }
+    if let Ok(references) = repo.references() {
+        for reference in references.flatten() {
+            if let Ok(name) = reference.name() {
+                note(name);
+            }
+        }
+    }
+    let text = packed::read_file(repo.commondir())?.unwrap_or_default();
+    for line in String::from_utf8_lossy(&text).lines() {
+        if let Some((_, name)) = line.split_once(' ')
+            && !line.starts_with(['#', '^'])
+        {
+            note(name);
+        }
+    }
+    Ok(known)
+}
+
+/// With a `reference-transaction` hook: what a fetch leaves out, because one file here would answer for two names and Git's
+/// announcement of that is not reproduced. The other references are fetched as ever.
+struct LeftOut {
+    updates: HashSet<String>,
+    deletes: HashSet<String>,
+    /// Those that would have changed.
+    named: Vec<String>,
+}
+
+fn left_out_for_the_hook(repo: &Repository, updates: &[Update], deletes: &[String]) -> Result<LeftOut> {
+    use crate::network_packed as packed;
+    let common = repo.commondir();
+    let (folds, merges) = (packed::ignores_case(repo), packed::merges_names(repo));
+    let respelled = respelled(common, updates, deletes)?;
+    let mut left_out = LeftOut { updates: HashSet::new(), deletes: HashSet::new(), named: Vec::new() };
+    if !merges && respelled.is_empty() {
+        return Ok(left_out);
+    }
+    let known = known_names(repo, updates, folds)?;
+    let mut here = crate::ref_store::own_names::ExactValues::read(repo)?;
+    for update in updates {
+        let name = &update.local;
+        let alike = known.get(&packed::file_key(name, folds)).filter(|names| names.len() > 1);
+        let old_name = respelled.get(name.as_str());
+        if (alike.is_none() && old_name.is_none()) || here.has_file(name)? {
+            continue;
+        }
+        left_out.updates.insert(name.clone());
+        let now = here.id(name)?;
+        if now != Some(update.oid) {
+            left_out.named.push(name.clone());
+        }
+        if now.is_none() {
+            // (the old copy is all there is of the branch until the new name can be written)
+            let is_like_it =
+                |other: &&String| old_name == Some(*other) || alike.is_some_and(|names| names.contains(*other));
+            left_out.deletes.extend(deletes.iter().filter(is_like_it).cloned());
+        }
+    }
+    Ok(left_out)
 }
 
 /// Sets and deletes references: all of them, or none (but see `unkept`). References whose names are no file names here, or
@@ -601,12 +700,13 @@ pub(crate) fn apply(
     repo: &Repository,
     label: &str,
     updates: &[Update],
-    deletes: &[String],
+    pruned: &Pruned,
     partial: bool,
     stop: Option<anyhow::Error>,
     cancel: &Cancel,
 ) -> Result<Applied> {
     use crate::network_packed as packed;
+    let deletes = &pruned.names[..];
     let stop = stop.or_else(|| bad_names(updates));
     if !partial && let Some(error) = stop {
         return Err(error);
@@ -620,31 +720,7 @@ pub(crate) fn apply(
     };
     let common = repo.commondir().to_path_buf();
     let (folds, merges) = (packed::ignores_case(repo), packed::merges_names(repo));
-    // The names there are, by their folded form: what a new name could be confused with.
-    let mut known: std::collections::HashMap<String, std::collections::HashSet<String>> = Default::default();
-    if merges {
-        let mut note = |name: &str| {
-            known.entry(packed::file_key(name, folds)).or_default().insert(name.to_string());
-        };
-        for update in updates {
-            note(&update.local);
-        }
-        if let Ok(references) = repo.references() {
-            for reference in references.flatten() {
-                if let Ok(name) = reference.name() {
-                    note(name);
-                }
-            }
-        }
-        let text = packed::read_file(&common)?.unwrap_or_default();
-        for line in String::from_utf8_lossy(&text).lines() {
-            if let Some((_, name)) = line.split_once(' ')
-                && !line.starts_with(['#', '^'])
-            {
-                note(name);
-            }
-        }
-    }
+    let known = if merges { known_names(repo, updates, folds)? } else { Default::default() };
     let confusable =
         |name: &str| merges && known.get(&packed::file_key(name, folds)).is_some_and(|names| names.len() > 1);
     // the only name of its kind that is fetched, whose file has the other spelling of an accent: the disk finds it for this one
@@ -654,6 +730,7 @@ pub(crate) fn apply(
             && !updates.iter().any(|other| other.local != name && crate::same_names::is_one_file(&other.local, name))
             && crate::ref_store::stored_alike(&common, name).is_ok_and(|stored| !stored.is_empty())
     };
+    let respelled = respelled(&common, updates, deletes)?;
     let mut unkept: Vec<String> = Vec::new();
     let mut by_libgit2: Vec<&Update> = Vec::new();
     let mut by_file: Vec<&Update> = Vec::new();
@@ -661,6 +738,8 @@ pub(crate) fn apply(
         if packed::is_not_a_file_name(&update.local) {
             // no file can have this name (and `aux` would reach a device): no look at the file system
             by_file.push(update);
+        } else if respelled.contains_key(update.local.as_str()) {
+            // the deletion of the old name writes it
         } else if !confusable(&update.local) {
             by_libgit2.push(update);
         } else {
@@ -679,10 +758,30 @@ pub(crate) fn apply(
     });
     let signature = committer(repo)
         .map_err(|error| crate::process::git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
-    let mut deletion = lock_pruned(repo, &loose, &packed_only)?;
+    let mut deletion = lock_pruned(repo, &loose, &packed_only, &pruned.were)?;
+    let mut forward = Forward::new(repo, cancel);
+    let mut refused = Vec::new();
+    // (decided under the lock of the file, which is one for both names)
+    let mut moves: Vec<Move> = Vec::new();
+    for update in updates {
+        let Some(old_name) = respelled.get(update.local.as_str()) else { continue };
+        let old = packed::read_packed(&common, Format::of_id(update.oid), &update.local)?;
+        match classify(&mut forward, update, old)? {
+            Ok(Change::Unchanged) => {}
+            Ok(change) => {
+                let message = reflog_message(label, &update.local, change);
+                moves.push(Move { old_name, new_name: &update.local, old, new: update.oid, message });
+            }
+            Err(reason) => refused.push((update, reason)),
+        }
+    }
     if partial && let Some(deletion) = deletion.take() {
         // a plain fetch prunes first, a transaction of its own: an old name that is in the way of a new one is gone
-        finish_pruned(repo, deletion)?;
+        if let Err(error) = finish_pruned(repo, deletion, &moves) {
+            let others = by_libgit2.iter().chain(&by_file).map(|update| (update.local.as_str(), update.oid));
+            let all: Vec<(&str, Oid)> = of_moves(&moves).into_iter().chain(others).collect();
+            return Err(half_done(repo, error, &all, deletes));
+        }
     }
     // A reference that is what the remote has takes no part, as in Git (`fetch.c`, `update_local_ref`: it returns before it
     // adds the update to the transaction): no lock, no write, no line in the reflog.
@@ -712,9 +811,7 @@ pub(crate) fn apply(
     // (all locks are held, so for many of them one look at all references is as good as one at each)
     let now = (locked.len() > 100).then(|| Current::read(repo)).transpose()?;
     let to_file: HashSet<&str> = by_file.iter().map(|update| update.local.as_str()).collect();
-    let mut refused = Vec::new();
     let mut writes = Vec::new();
-    let mut forward = Forward::new(repo, cancel);
     for update in updates {
         let name = update.local.as_str();
         let old = if to_file.contains(name) {
@@ -748,40 +845,20 @@ pub(crate) fn apply(
     transaction.commit().map_err(lock_error)?;
     // libgit2's transaction is committed already: what fails now says what is done and what is not, so that the next fetch is
     // understood
-    let list = |names: &[&str]| match names.len() {
-        0 => "none".to_string(),
-        1..=8 => names.join(", "),
-        count => format!("{}, and {} more", names[..8].join(", "), count - 8),
-    };
-    let written = || -> String {
+    let by_libgit2 = || {
         let done = writes.iter().filter(|(update, ..)| !to_file.contains(update.local.as_str()));
-        list(&done.map(|(update, ..)| update.local.as_str()).collect::<Vec<_>>())
+        done.map(|(update, ..)| (update.local.as_str(), update.oid)).collect::<Vec<_>>()
     };
+    let packed_ones = || file_sets.iter().map(|(name, id, _)| (name.as_str(), *id)).collect::<Vec<_>>();
     if let Some(deletion) = deletion
-        && let Err(error) = finish_pruned(repo, deletion)
+        && let Err(error) = finish_pruned(repo, deletion, &moves)
     {
-        return Err(crate::process::git_error(
-            format!(
-                "{error:#}\nThe references already written: {}.\nThe references to prune, which may still be there: {}.\nFetch \
-                 again to finish.",
-                written(),
-                list(&deletes.iter().map(String::as_str).collect::<Vec<_>>())
-            ),
-            1,
-        ));
+        return Err(half_done(repo, error, &[by_libgit2(), of_moves(&moves), packed_ones()].concat(), deletes));
     }
     if let Err(error) = packed::update(repo, &file_sets) {
-        return Err(crate::process::git_error(
-            format!(
-                "{error:#}\nThe references already written: {}.\nThe references not written (their names cannot be files on this \
-                 system, so they are kept in packed-refs): {}.\nFetch again to finish.",
-                written(),
-                list(&file_sets.iter().map(|(name, ..)| name.as_str()).collect::<Vec<_>>())
-            ),
-            1,
-        ));
+        return Err(half_done(repo, error, &[by_libgit2(), of_moves(&moves), packed_ones()].concat(), deletes));
     }
-    Ok(Applied { unkept, rejected, refused: stopped || !refused.is_empty() })
+    Ok(Applied { unkept, note: None, rejected, refused: stopped || !refused.is_empty() })
 }
 
 /// Writes the first references of a repository that has none, as Git's clone does (`REF_TRANSACTION_FLAG_INITIAL`): all of
@@ -806,26 +883,82 @@ pub(crate) fn write_first(repo: &Repository, updates: &[Update]) -> Result<Optio
     let set: Vec<crate::network_packed::Set> =
         updates.iter().map(|update| (update.local.clone(), update.oid, None)).collect();
     crate::network_packed::update(repo, &set)?;
-    Ok(Some(Applied { unkept: Vec::new(), rejected: None, refused: false }))
+    Ok(Some(Applied { unkept: Vec::new(), note: None, rejected: None, refused: false }))
+}
+
+/// A copy of a branch or tag that the server has under other capitals now.
+struct Move<'a> {
+    old_name: &'a str,
+    new_name: &'a str,
+    /// What the new name was already (packed), if anything.
+    old: Option<Oid>,
+    new: Oid,
+    message: String,
+}
+
+fn of_moves<'a>(moves: &[Move<'a>]) -> Vec<(&'a str, Oid)> {
+    moves.iter().map(|one| (one.new_name, one.new)).collect()
+}
+
+/// `error`, and what it stopped: which of the references that were to be written (`wanted`) have their commit, which have not, and
+/// which of those to prune are still there. The repository is asked, name by name.
+fn half_done(repo: &Repository, error: anyhow::Error, wanted: &[(&str, Oid)], deletes: &[String]) -> anyhow::Error {
+    let mut here = match crate::ref_store::own_names::ExactValues::read(repo) {
+        Ok(here) => here,
+        Err(unread) => {
+            let text = format!("{error:#}\nWhat was written cannot be told: {unread:#}\nFetch again to finish.");
+            return crate::process::git_error(text, 1);
+        }
+    };
+    let list = |names: &[&str]| match names.len() {
+        0 => "none".to_string(),
+        1..=8 => names.join(", "),
+        count => format!("{}, and {} more", names[..8].join(", "), count - 8),
+    };
+    let (done, open): (Vec<&(&str, Oid)>, Vec<_>) =
+        wanted.iter().partition(|(name, id)| here.id(name).is_ok_and(|now| now == Some(*id)));
+    let names = |all: Vec<&(&'_ str, Oid)>| list(&all.iter().map(|(name, _)| *name).collect::<Vec<_>>());
+    // (what cannot be read may be there)
+    let left: Vec<&str> =
+        deletes.iter().map(String::as_str).filter(|name| here.id(name).map_or(true, |now| now.is_some())).collect();
+    crate::process::git_error(
+        format!(
+            "{error:#}\nThe references that are up to date: {}.\nThe references not written: {}.\nThe references to prune that are \
+             still there: {}.\nFetch again to finish.",
+            names(done),
+            names(open),
+            list(&left)
+        ),
+        1,
+    )
 }
 
 /// The references a prune deletes, locked; `None` when there are none.
-fn lock_pruned(repo: &Repository, loose: &[String], packed_only: &[String]) -> Result<Option<Deletion>> {
+fn lock_pruned(
+    repo: &Repository,
+    loose: &[String],
+    packed_only: &[String],
+    were: &HashMap<String, Oid>,
+) -> Result<Option<Deletion>> {
     if loose.is_empty() && packed_only.is_empty() {
         return Ok(None);
     }
     // (one no reference can have is in `packed-refs` only)
     let (loose, odd): (Vec<String>, Vec<String>) = loose.iter().cloned().partition(|name| is_a_name(name));
-    Deletion::lock(repo.commondir(), &loose, &[packed_only, &odd].concat(), "fetch").map(Some)
+    let ids = crate::native_write::format_of(repo)?;
+    Deletion::lock(repo.commondir(), ids, &loose, &[packed_only, &odd].concat(), were, "fetch").map(Some)
 }
 
 /// Deletes them, their reflogs first, as Git does: a reference without its log is less harm than a log without its
-/// reference.
-fn finish_pruned(repo: &Repository, deletion: Deletion) -> Result<()> {
-    for name in &deletion.loose {
-        remove_log(repo, name);
+/// reference. The new name of one that is only spelled in another way starts a reflog of its own, as after Git's fetch.
+fn finish_pruned(repo: &Repository, deletion: Deletion, moves: &[Move<'_>]) -> Result<()> {
+    crate::ref_store::remove_logs(repo, deletion.own_names());
+    let moved: Vec<(&str, &str, Oid)> = moves.iter().map(|one| (one.old_name, one.new_name, one.new)).collect();
+    deletion.finish_moving(repo, &moved)?;
+    for one in moves {
+        add_log_line(repo, one.new_name, one.old, one.new, &one.message);
     }
-    deletion.finish()
+    Ok(())
 }
 
 /// Locks a reference that is to be written. With `leave_out` (a plain fetch) one that is locked by somebody else, or that
@@ -1013,7 +1146,7 @@ pub(crate) fn apply_with_hooks(
     repo: &Repository,
     label: &str,
     updates: &[Update],
-    deletes: &[String],
+    pruned: &Pruned,
     fetched_order: &[Option<&str>],
     batching: Batching,
     bad: Option<anyhow::Error>,
@@ -1021,10 +1154,10 @@ pub(crate) fn apply_with_hooks(
     cancel: &Cancel,
 ) -> std::result::Result<Applied, Stopped> {
     use crate::network_packed as packed;
+    let deletes = &pruned.names[..];
     let all_entries = fetched_order.len();
     let stop = |error: anyhow::Error, entries_written: usize| Stopped { error, entries_written };
     let common = repo.commondir().to_path_buf();
-    let (folds, merges) = (packed::ignores_case(repo), packed::merges_names(repo));
     let mut names: Vec<&str> = updates.iter().map(|update| update.local.as_str()).collect();
     names.extend(deletes.iter().map(String::as_str));
     if let Some(name) = names.iter().find(|name| packed::is_not_a_file_name(name)) {
@@ -1039,36 +1172,22 @@ pub(crate) fn apply_with_hooks(
             0,
         ));
     }
-    if merges {
-        let mut seen: std::collections::HashMap<String, String> = Default::default();
-        let mut note = |name: &str| -> bool {
-            match seen.insert(packed::file_key(name, folds), name.to_string()) {
-                Some(other) => other != name,
-                None => false,
-            }
-        };
-        let mut clash = names.iter().any(|name| note(name));
-        if folds
-            && !clash
-            && let Ok(references) = repo.references()
-        {
-            clash = references.flatten().any(|reference| {
-                reference
-                    .name()
-                    .is_ok_and(|name| names.iter().any(|ours| ours.eq_ignore_ascii_case(name) && *ours != name))
-            });
-        }
-        if clash {
-            return Err(stop(
-                crate::process::unsupported_error(
-                    "fetch",
-                    "two branches or tags differ only in capitals or in how an accent is written, which can be one file here, \
-                     and this app cannot run the reference-transaction hook for that; nothing was changed",
-                ),
-                0,
-            ));
-        }
-    }
+    let without = left_out_for_the_hook(repo, updates, deletes).map_err(|error| stop(error, 0))?;
+    let updates: Vec<Update> =
+        updates.iter().filter(|update| !without.updates.contains(&update.local)).cloned().collect();
+    let updates = &updates[..];
+    let deletes: Vec<String> = deletes.iter().filter(|name| !without.deletes.contains(*name)).cloned().collect();
+    let deletes = &deletes[..];
+    let note = (!without.named.is_empty()).then(|| {
+        format!(
+            "Not fetched: {}. {} differs from another one only in capitals or in how an accent is written, which can be one file \
+             here, and this app does not run the reference-transaction hook for that. Everything else was fetched. A fetch \
+             without that hook brings {} too.",
+            without.named.join(", "),
+            if without.named.len() == 1 { "This name" } else { "Each of these names" },
+            if without.named.len() == 1 { "it" } else { "them" },
+        )
+    });
     let signature = committer(repo).map_err(|error| {
         stop(crate::process::git_error(format!("fatal: {}", crate::config_value::said(&error)), 128), 0)
     })?;
@@ -1102,12 +1221,12 @@ pub(crate) fn apply_with_hooks(
     // `FETCH_HEAD`: an atomic fetch that stops has written none of it, a plain one has all (but when the prune stops it)
     let kept = if batching == Batching::Atomic { 0 } else { all_entries };
     let remove = |repo: &Repository| -> std::result::Result<(), anyhow::Error> {
-        lock_pruned(repo, deletes, &[])?.map_or(Ok(()), |deletion| finish_pruned(repo, deletion))
+        lock_pruned(repo, deletes, &[], &pruned.were)?.map_or(Ok(()), |deletion| finish_pruned(repo, deletion, &[]))
     };
     // (the answer: why references were left out, which only a plain fetch does)
     let write = |repo: &Repository, with_deletes: bool| -> std::result::Result<Vec<String>, anyhow::Error> {
         let leave_out = batching == Batching::Plain;
-        let deletion = if with_deletes { lock_pruned(repo, deletes, &[])? } else { None };
+        let deletion = if with_deletes { lock_pruned(repo, deletes, &[], &pruned.were)? } else { None };
         let mut transaction = repo.transaction().map_err(lock_error)?;
         // (a plain fetch has pruned since)
         let now = (leave_out && has_deletes).then(|| Current::read(repo)).transpose()?;
@@ -1141,7 +1260,7 @@ pub(crate) fn apply_with_hooks(
             transaction.set_target(&update.local, update.oid, Some(&signature), &message).map_err(lock_error)?;
         }
         transaction.commit().map_err(lock_error)?;
-        deletion.map_or(Ok(()), |deletion| finish_pruned(repo, deletion))?;
+        deletion.map_or(Ok(()), |deletion| finish_pruned(repo, deletion, &[]))?;
         Ok(left_out)
     };
     let (mut rejected_error, mut stopped) = (None, false);
@@ -1216,7 +1335,7 @@ pub(crate) fn apply_with_hooks(
             rejected_error = and_rejected(bad, &refused, &left_out);
         }
     }
-    Ok(Applied { unkept: Vec::new(), rejected: rejected_error, refused: stopped || !refused.is_empty() })
+    Ok(Applied { unkept: Vec::new(), note, rejected: rejected_error, refused: stopped || !refused.is_empty() })
 }
 
 /// `remote.<name>.followRemoteHEAD` (else `fetch.followRemoteHEAD`): what a fetch does with `refs/remotes/<name>/HEAD`
@@ -1298,18 +1417,26 @@ until the default is another branch.\n"
 }
 
 /// The reflog's line for a remote's HEAD that was pointed at a branch (Git: "fetch"), which libgit2 writes for none but the
-/// repository's own HEAD. As with every reflog, one that cannot be written stops nothing. (Reftables hold theirs themselves.)
+/// repository's own HEAD.
 fn log_followed_head(repo: &Repository, name: &str, old: Option<Oid>) {
+    if let Ok(new) = repo.refname_to_id(name) {
+        add_log_line(repo, name, old, new, "fetch");
+    }
+}
+
+/// A line in the reflog of a reference that was written past libgit2. As with every reflog, one that cannot be written stops
+/// nothing. (Reftables hold theirs themselves.)
+fn add_log_line(repo: &Repository, name: &str, old: Option<Oid>, new: Oid, message: &str) {
     use crate::ref_store::{log_file, log_identity};
     use std::io::Write;
     let common = repo.commondir();
-    let (false, Ok(new), Ok(who)) = (crate::ref_store::has_tables(common), repo.refname_to_id(name), committer(repo))
-    else {
-        return;
-    };
+    let (false, Ok(who)) = (crate::ref_store::has_tables(common), committer(repo)) else { return };
     let log = log_file(common, name);
     let Ok(config) = repo.config() else { return };
     let made = match config_value::text(&config, "core.logAllRefUpdates") {
+        // (of tags only `always` makes one)
+        Ok(Some(all)) if all.eq_ignore_ascii_case("always") => true,
+        _ if name.starts_with("refs/tags/") => false,
         Ok(None) => !repo.is_bare(),
         Ok(setting) => crate::ref_store::logs_head(&setting),
         // (no value: true)
@@ -1319,7 +1446,7 @@ fn log_followed_head(repo: &Repository, name: &str, old: Option<Oid>) {
         return;
     }
     if let Ok(mut file) = crate::native_write::sharing::open_log(&log) {
-        let _ = writeln!(file, "{} {new} {}\tfetch", old.unwrap_or(zero_beside(new)), log_identity(&who));
+        let _ = writeln!(file, "{} {new} {}\t{message}", old.unwrap_or(zero_beside(new)), log_identity(&who));
     }
 }
 
@@ -1601,12 +1728,20 @@ mod tests {
             force: true,
             source: format!("refs/heads/{name}"),
         };
-        let error = apply(&repo, "fetch origin", &[update("main"), update("a<b")], &[], false, None, &Cancel::new())
-            .err()
-            .expect("the lock is held");
+        let error = apply(
+            &repo,
+            "fetch origin",
+            &[update("main"), update("a<b")],
+            &Pruned::default(),
+            false,
+            None,
+            &Cancel::new(),
+        )
+        .err()
+        .expect("the lock is held");
         let said = format!("{error:#}");
         assert!(said.contains("packed-refs.lock"), "{said}");
-        assert!(said.contains("already written: refs/remotes/origin/main"), "{said}");
+        assert!(said.contains("up to date: refs/remotes/origin/main"), "{said}");
         assert!(said.contains("not written") && said.contains("refs/remotes/origin/a<b"), "{said}");
         assert!(repo.find_reference("refs/remotes/origin/main").is_ok(), "the written reference is there");
         let _ = std::fs::remove_dir_all(&root);

@@ -3200,3 +3200,436 @@ fn a_waiting_file_is_found_wherever_its_rule_stands() {
         assert_eq!(not_here(&folder), wanted, "{what}");
     }
 }
+
+/// All that a server was asked for, each once.
+fn asked_for(server: &Server) -> Vec<String> {
+    let mut ids: Vec<String> = batches(&server.asked()).iter().flat_map(|asked| ids_of(&asked.body)).collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Which of the files of `side` have their content, as their places in [`NAMES`].
+fn with_content(folder: &Path) -> Vec<usize> {
+    (0..NAMES.len()).filter(|at| !is_a_pointer(&folder.join(NAMES[*at]))).collect()
+}
+
+fn set(folder: &Path, settings: &[(&str, &str)]) {
+    for (key, value) in settings {
+        run(folder, &["config", key, value]);
+    }
+}
+
+fn lfsconfig(case: &Case, text: &str) {
+    run(&case.seed, &["switch", "--quiet", "side"]);
+    case.sandbox.write(&case.seed, ".lfsconfig", text);
+    case.sandbox.commit(&case.seed, "which files are wanted");
+    run(&case.seed, &["switch", "--quiet", "main"]);
+}
+
+const EXCLUDE: &str = "lfs.fetchexclude";
+const INCLUDE: &str = "lfs.fetchinclude";
+
+#[test]
+fn a_switch_leaves_out_the_files_that_git_lfs_leaves_out() {
+    let case = case("lfs_left_out_switch");
+    let git = engine();
+    let round = |name: &str, own: &[(&str, &str)], wanted: &[usize]| {
+        let [theirs, ours] = ["theirs", "ours"].map(|side| case.clone(&format!("{name}-{side}")));
+        set(&theirs, own);
+        set(&ours, own);
+        run(&theirs, &["switch", "--quiet", "side"]);
+        let of_git_lfs = asked_for(&case.server);
+        assert_eq!(switch(&git, &ours).unwrap(), Vec::<String>::new(), "{name}: nothing is said");
+        assert_eq!(asked_for(&case.server), of_git_lfs, "{name}");
+        assert_eq!((with_content(&theirs), with_content(&ours)), (wanted.to_vec(), wanted.to_vec()), "{name}");
+        assert_eq!(files(&ours), files(&theirs), "{name}");
+        assert_eq!(run(&ours, &["status", "--porcelain"]), "", "{name}");
+        assert!(git.status(&git.open(&ours).unwrap()).unwrap().changes.is_empty(), "{name}");
+        assert_eq!(not_here(&ours), Vec::<String>::new(), "{name}: nothing to download");
+    };
+    round("exclude", &[(EXCLUDE, "folder")], &[0]);
+    round("include", &[(INCLUDE, "a.bin, *.txt")], &[0]);
+    round("both", &[(INCLUDE, "*.bin"), (EXCLUDE, "folder")], &[0]);
+    round("all", &[(EXCLUDE, "*")], &[]);
+    lfsconfig(&case, "[lfs]\n\tfetchexclude = folder\n");
+    round("file", &[], &[0]);
+    round("own-before-the-file", &[(EXCLUDE, "a.bin")], &[1, 2]);
+    round("own-empty", &[(EXCLUDE, "")], &[0, 1, 2]);
+    round("one-of-each", &[(INCLUDE, "*.txt")], &[]);
+}
+
+/// The commit that is switched to says which files are wanted. (git-lfs goes by the `.lfsconfig` of the branch that is left.)
+#[test]
+fn the_lfsconfig_of_the_branch_that_is_left_does_not_count() {
+    let case = case("lfs_left_out_leaving");
+    let ours = case.clone("ours");
+    case.sandbox.write(&ours, ".lfsconfig", "[lfs]\n\tfetchexclude = *.bin\n");
+    case.sandbox.commit(&ours, "only here");
+    switch(&engine(), &ours).unwrap();
+    assert_eq!(with_content(&ours), [0, 1, 2]);
+    // a list that nobody can read is no list without files
+    lfsconfig(&case, "[lfs\n\tfetchexclude = *.bin\n");
+    stops(&engine(), &case.clone("broken"), &[".lfsconfig"]);
+    // and neither is a part of one: in the commit, in the working folder, and for "Download LFS files"
+    lfsconfig(&case, &format!("[lfs]\n\tfetchexclude = a.bin\n{}\tfetchexclude = folder\n", "#\n".repeat(600_000)));
+    let ours = case.clone("long");
+    stops(&engine(), &ours, &[".lfsconfig", "longer than"]);
+    std::fs::write(ours.join(".lfsconfig"), run(&case.seed, &["show", "side:.lfsconfig"])).unwrap();
+    let error = format!("{:#}", contents(&engine(), &with_pointers_and(&case, "long-file", &ours)).unwrap_err());
+    assert!(error.contains("longer than") && error.contains("nothing was changed"), "{error}");
+    assert!(case.server.asked().is_empty());
+}
+
+/// A checkout whose files are pointers, with the `.lfsconfig` that is in `from`.
+fn with_pointers_and(case: &Case, name: &str, from: &Path) -> PathBuf {
+    lfsconfig(case, "[lfs]\n");
+    let folder = with_pointers(case, name);
+    std::fs::copy(from.join(".lfsconfig"), folder.join(".lfsconfig")).unwrap();
+    case.server.asked();
+    folder
+}
+
+/// What only has the name of the file says nothing: here a link, whose text would be a list.
+#[test]
+fn a_link_named_lfsconfig_leaves_nothing_out() {
+    let case = case("lfs_left_out_link");
+    run(&case.seed, &["switch", "--quiet", "side"]);
+    let list = case.sandbox.path(&["list"]);
+    std::fs::write(&list, "[lfs]\n\tfetchexclude = folder\n").unwrap();
+    let id = run(&case.seed, &["hash-object", "-w", &text(&list)]);
+    run(&case.seed, &["update-index", "--add", "--cacheinfo", &format!("120000,{},.lfsconfig", id.trim())]);
+    run(&case.seed, &["commit", "--quiet", "-m", "a link"]);
+    run(&case.seed, &["reset", "--quiet", "--hard"]);
+    run(&case.seed, &["switch", "--quiet", "main"]);
+    let ours = case.clone("ours");
+    run(&ours, &["config", "core.symlinks", "false"]);
+    switch(&engine(), &ours).unwrap();
+    assert_eq!(with_content(&ours), [0, 1, 2]);
+}
+
+#[test]
+fn a_pull_a_worktree_and_a_submodule_leave_out_what_git_lfs_leaves_out() {
+    let case = case("lfs_left_out_others");
+    let git = engine();
+    let server = format!("[lfs]\n\turl = http://127.0.0.1:{}/large\n\tfetchexclude = folder\n", case.server.port);
+    lfsconfig(&case, &server);
+
+    let [theirs, ours] = ["worktree-theirs", "worktree-ours"].map(|name| case.clone(name));
+    let [oracle, new] = ["oracle", "new"].map(|name| case.sandbox.path(&[name]));
+    run(&theirs, &["worktree", "add", "--quiet", "-b", "mine", &text(&oracle), "origin/side"]);
+    let of_git_lfs = asked_for(&case.server);
+    add_worktree(&git, &ours, &new, Some("origin/side")).unwrap();
+    assert_eq!((with_content(&new), asked_for(&case.server)), (vec![0], of_git_lfs));
+    assert_eq!(files(&new), files(&oracle));
+    assert_eq!(run(&new, &["status", "--porcelain"]), "");
+
+    // (the settings of the outer repository are not the submodule's)
+    let [theirs, ours] = ["outer-theirs", "outer-ours"].map(|name| with_a_submodule(&case, name, false));
+    set(&theirs, &[(EXCLUDE, "a.bin")]);
+    set(&ours, &[(EXCLUDE, "a.bin")]);
+    let lfs = ["-c", "filter.lfs.process=git-lfs filter-process", "-c", "filter.lfs.smudge=git-lfs smudge -- %f"];
+    case.server.asked();
+    let update_of_git = ["-c", "protocol.file.allow=always", "submodule", "update", "--quiet", "--init"];
+    run(&theirs, &[&lfs[..], &update_of_git].concat());
+    let of_git_lfs = asked_for(&case.server);
+    update(&git, &ours, &Cancel::new(), None).unwrap();
+    assert_eq!((with_content(&ours.join("part")), asked_for(&case.server)), (vec![0], of_git_lfs));
+    assert_eq!(files(&ours.join("part")), files(&theirs.join("part")));
+
+    let theirs = case.clone("pull-theirs");
+    let ours = behind(&case, "pull-ours");
+    run(&theirs, &["remote", "set-url", "origin", &text(&case.seed)]);
+    run(&theirs, &["config", "lfs.url", &format!("{}/info/lfs", case.server.remote())]);
+    case.server.asked();
+    run(&theirs, &["pull", "--quiet"]);
+    let of_git_lfs = asked_for(&case.server);
+    pull(&git, &ours).unwrap();
+    assert_eq!((with_content(&ours), asked_for(&case.server)), (vec![0], of_git_lfs));
+    assert_eq!(files(&ours), files(&theirs));
+    assert_eq!(run(&ours, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn the_download_names_the_setting_that_leaves_files_out() {
+    let case = case("lfs_left_out_contents");
+    let git = engine();
+    let [theirs, ours] = ["theirs", "ours"].map(|name| with_pointers(&case, name));
+    set(&theirs, &[(EXCLUDE, "folder")]);
+    set(&ours, &[(EXCLUDE, "folder")]);
+    assert_eq!(not_here(&ours), ["a.bin"]);
+    case.server.asked();
+    run(&theirs, &["lfs", "pull"]);
+    let of_git_lfs = asked_for(&case.server);
+    let done = contents(&git, &ours).unwrap();
+    assert_eq!((done.written, done.not_downloaded), (vec!["a.bin".to_string()], vec![]));
+    assert_eq!(done.notices, ["2 files are left out by lfs.fetchexclude: only the Git LFS pointer is there"]);
+    assert_eq!(asked_for(&case.server), of_git_lfs);
+    assert_eq!(files(&ours), files(&theirs));
+    // the button has nothing more to do, and who uses it all the same is told again
+    assert_eq!(not_here(&ours), Vec::<String>::new());
+    let before = state(&ours);
+    let done = contents(&git, &ours).unwrap();
+    assert_eq!((done.written.len(), done.notices.len()), (0, 1));
+    assert!(before == state(&ours) && case.server.asked().is_empty());
+
+    // a damaged content is as good as none, and one that is here is written
+    let oid = case.oid(NAMES[1]);
+    let object = ours.join(".git/lfs/objects").join(&oid[..2]).join(&oid[2..4]).join(&oid);
+    std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+    std::fs::write(&object, big(9, 5_000)).unwrap();
+    assert_eq!(contents(&git, &ours).unwrap().written, Vec::<String>::new());
+    std::fs::write(&object, big(2, 5_000)).unwrap();
+    assert_eq!(not_here(&ours), &NAMES[1..]);
+    let done = contents(&git, &ours).unwrap();
+    assert_eq!((done.written, done.notices), (NAMES[1..].iter().map(|name| name.to_string()).collect(), vec![]));
+    assert!(case.server.asked().is_empty());
+    assert_eq!(run(&ours, &["status", "--porcelain"]), "");
+
+    let ours = with_pointers(&case, "file");
+    case.sandbox.write(&ours, ".lfsconfig", "[lfs]\n\tfetchinclude = a.bin\n");
+    let said = contents(&git, &ours).unwrap().notices;
+    let wanted =
+        "2 files are left out by lfs.fetchinclude in the repository's .lfsconfig: only the Git LFS pointer is there";
+    assert_eq!(said, [wanted]);
+    assert_eq!(with_content(&ours), [0]);
+}
+
+/// Who clones did not choose what the repository leaves out, and learns it once.
+#[test]
+fn a_clone_says_what_the_repository_leaves_out() {
+    let case = case("lfs_left_out_clone");
+    let git = engine();
+    lfsconfig(&case, "[lfs]\n\tfetchexclude = folder\n");
+    run(&case.seed, &["switch", "--quiet", "side"]);
+    for own_writer in [false, true] {
+        sgd_core::set_clone_own_writer_for_tests(Some(own_writer));
+        let ours = case.sandbox.path(&[&format!("ours-{own_writer}")]);
+        let cloned = git.clone_repository_noticing(&text(&case.seed), &ours, None, &Cancel::new(), None);
+        sgd_core::set_clone_own_writer_for_tests(None);
+        let (at, notices) = cloned.unwrap();
+        let said = notices.join("\n");
+        let wanted =
+            "2 files are left out by lfs.fetchexclude in the repository's .lfsconfig: only the Git LFS pointer";
+        assert!(said.contains(wanted), "{own_writer}: {said}");
+        assert!(said.contains("1 file uses Git LFS (a.bin)") && !said.contains("b.bin"), "{own_writer}: {said}");
+        assert_eq!(git.large_files_not_here(&at, &Cancel::new()).unwrap(), ["a.bin"]);
+        assert!(is_a_pointer(&ours.join(NAMES[1])));
+    }
+}
+
+/// Chosen: git-lfs writes the pointer of a file that is left out also where the content is here, so that a file that the
+/// person made and committed turns into a pointer at the next switch. Here it stays what it was. Both kinds are unchanged
+/// files, for Git as for the app, and nothing that goes over all files makes a new entry of one.
+#[test]
+fn a_content_that_is_here_is_written_and_neither_kind_looks_changed() {
+    let case = case("lfs_left_out_here");
+    let git = engine();
+    let [theirs, ours] = ["theirs", "ours"].map(|name| {
+        let folder = case.clone(name);
+        set(&folder, &[(EXCLUDE, "*.bin")]);
+        run(&folder, &["switch", "--quiet", "side"]);
+        case.sandbox.write_bytes(&folder, "mine.bin", &big(5, 7_000));
+        case.sandbox.commit(&folder, "a large file of my own");
+        run(&folder, &["switch", "--quiet", "main"]);
+        folder
+    });
+    case.server.asked();
+    run(&theirs, &["switch", "--quiet", "side"]);
+    assert!(is_a_pointer(&theirs.join("mine.bin")), "the premise: git-lfs");
+    switch(&git, &ours).unwrap();
+    assert!(std::fs::read(ours.join("mine.bin")).unwrap() == big(5, 7_000));
+    assert_eq!(with_content(&ours), [] as [usize; 0]);
+    assert!(case.server.asked().is_empty());
+
+    // (it is here also when another file with the same content was wanted)
+    let [one, other] = ["same-theirs", "same-ours"].map(|name| case.clone(name));
+    set(&one, &[(EXCLUDE, "same.bin")]);
+    set(&other, &[(EXCLUDE, "same.bin")]);
+    run(&one, &["switch", "--quiet", "side"]);
+    let of_git_lfs = asked_for(&case.server);
+    switch(&git, &other).unwrap();
+    assert_eq!(asked_for(&case.server), of_git_lfs);
+    assert_eq!((with_content(&one), with_content(&other)), (vec![0, 1], vec![0, 1, 2]));
+    assert_eq!(run(&other, &["status", "--porcelain"]), "");
+
+    let location = git.open(&ours).unwrap();
+    let entries = run(&ours, &["ls-files", "--stage"]);
+    let large =
+        |entries: &str| entries.lines().filter(|line| line.ends_with(".bin")).map(String::from).collect::<Vec<_>>();
+    let touch = || {
+        for name in NAMES.iter().chain(&["mine.bin"]) {
+            let file = std::fs::File::options().write(true).open(ours.join(name)).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(100)).unwrap();
+        }
+    };
+    let unchanged = |step: &str| {
+        assert_eq!(large(&run(&ours, &["ls-files", "--stage"])), large(&entries), "{step}");
+        assert_eq!(with_content(&ours), [] as [usize; 0], "{step}");
+        assert!(std::fs::read(ours.join("mine.bin")).unwrap() == big(5, 7_000), "{step}");
+    };
+    touch();
+    assert!(git.status(&location).unwrap().changes.is_empty());
+    assert_eq!(run(&ours, &["status", "--porcelain"]), "");
+    touch();
+    run(&ours, &["add", "--all"]);
+    unchanged("Git's add");
+    touch();
+    std::fs::write(ours.join("0.txt"), "changed\n").unwrap();
+    git.stash(&location, Some("mine"), true, &Cancel::new()).unwrap();
+    unchanged("a stash");
+    assert_eq!(run(&ours, &["stash", "show", "--name-only", "stash@{0}"]).trim(), "0.txt");
+    apply(&git, &ours).unwrap();
+    unchanged("the stash applied");
+    touch();
+    let changes = git.status(&location).unwrap().changes;
+    assert_eq!(changes.iter().map(|change| change.path.as_str()).collect::<Vec<_>>(), ["0.txt"]);
+    git.stage(&location, &changes).unwrap();
+    git.commit(&location, "after it", None, None, &Cancel::new()).unwrap();
+    unchanged("a commit");
+    assert_eq!(run(&ours, &["show", "--format=", "--name-only", "HEAD"]).trim(), "0.txt");
+    assert_eq!(run(&ours, &["status", "--porcelain"]), "");
+}
+
+/// A copy of `seed` without a working folder, with its large files: a remote that is a folder.
+fn bare(case: &Case, name: &str) -> PathBuf {
+    let folder = case.sandbox.path(&[name]);
+    run(&case.seed, &["clone", "--quiet", "--bare", &text(&case.seed), &text(&folder)]);
+    for (name, bytes) in stored(&case.seed) {
+        let file = folder.join("lfs/objects").join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, bytes).unwrap();
+    }
+    folder
+}
+
+fn object_in(git_folder: &Path, oid: &str) -> PathBuf {
+    git_folder.join("lfs/objects").join(&oid[..2]).join(&oid[2..4]).join(oid)
+}
+
+fn clone_of(case: &Case, name: &str, address: &str) -> PathBuf {
+    let folder = case.clone(name);
+    run(&folder, &["remote", "set-url", "origin", address]);
+    folder
+}
+
+#[test]
+fn a_remote_that_is_a_folder_gives_what_it_gives_git_lfs() {
+    let case = case("lfs_folder");
+    let git = engine();
+    let remote = bare(&case, "sp ace.git");
+    let tree = case.sandbox.path(&["tree"]);
+    run(&case.seed, &["worktree", "add", "--quiet", "--detach", &text(&tree), "main"]);
+    let slash = if cfg!(windows) { "/" } else { "" };
+    let url = format!("file://{slash}{}", text(&remote).replace(' ', "%20"));
+    let before = files(&remote);
+    for (name, address, own) in [
+        ("path", text(&remote), None),
+        ("relative", "../sp ace.git".to_string(), None),
+        ("url", url.clone(), None),
+        ("with-files", text(&case.seed), None),
+        ("worktree", text(&tree), None),
+        ("setting", "https://large.example.invalid/r.git".to_string(), Some(&url)),
+    ] {
+        let [theirs, ours] = ["theirs", "ours"].map(|side| clone_of(&case, &format!("{name}-{side}"), &address));
+        for folder in [&theirs, &ours] {
+            set(folder, &own.map(|url| ("lfs.url", url.as_str())).into_iter().collect::<Vec<_>>());
+        }
+        run(&theirs, &["switch", "--quiet", "side"]);
+        switch(&git, &ours).unwrap();
+        assert_eq!(with_content(&ours), [0, 1, 2], "{name}");
+        assert!(files(&ours) == files(&theirs) && stored(&ours) == stored(&theirs), "{name}");
+        assert_eq!(run(&ours, &["status", "--porcelain"]), "", "{name}");
+        // Chosen: a copy, where git-lfs gives the remote's own file a second name
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let object = object_in(&ours.join(".git"), &case.oid(NAMES[0]));
+            assert_eq!(std::fs::metadata(object).unwrap().nlink(), 1, "{name}");
+        }
+    }
+    assert!(files(&remote) == before, "the remote was changed");
+    assert!(case.server.asked().is_empty());
+
+    // a clone of a folder, and then its contents
+    run(&remote, &["symbolic-ref", "HEAD", "refs/heads/side"]);
+    let ours = case.sandbox.path(&["cloned"]);
+    git.clone_repository_noticing(&text(&remote), &ours, None, &Cancel::new(), None).unwrap();
+    let done = contents(&git, &ours).unwrap();
+    assert_eq!((done.written, done.notices), (NAMES.map(String::from).to_vec(), vec![]));
+}
+
+#[test]
+fn what_a_folder_does_not_have_stops_the_switch_before_the_first_change() {
+    let case = case("lfs_folder_lacks");
+    let git = engine();
+    let (long, short) = (case.oid(NAMES[0]), case.oid(NAMES[1]));
+    for (name, content, why) in [
+        ("gone", None, "does not have it"),
+        ("damaged", Some(big(9, 3_000_000)), "not this file"),
+        ("shorter", Some(big(1, 2_999_999)), "another size"),
+    ] {
+        let remote = bare(&case, &format!("{name}.git"));
+        let object = object_in(&remote, &long);
+        match content {
+            Some(content) => std::fs::write(&object, content).unwrap(),
+            None => std::fs::remove_file(&object).unwrap(),
+        }
+        let ours = clone_of(&case, name, &text(&remote));
+        stops(&git, &ours, &[NAMES[0], &text(&remote), why, "Nothing was changed", "One file arrived"]);
+        assert!(!object_in(&ours.join(".git"), &long).exists() && object_in(&ours.join(".git"), &short).exists());
+        assert_eq!(files(&ours.join(".git/lfs/incomplete")), [], "{name}");
+        // it is there again: only that one is missing
+        std::fs::write(&object, big(1, 3_000_000)).unwrap();
+        switch(&git, &ours).unwrap();
+        assert_eq!(with_content(&ours), [0, 1, 2]);
+    }
+
+    let remote = bare(&case, "elsewhere.git");
+    run(&remote, &["config", "lfs.storage", "other"]);
+    stops(&git, &clone_of(&case, "elsewhere", &text(&remote)), &["lfs.storage", "elsewhere.git"]);
+    let nothing = case.sandbox.path(&["nothing.git"]);
+    stops(
+        &git,
+        &clone_of(&case, "nothing", &text(&nothing)),
+        &["nothing.git", "can't be opened", "nothing was changed"],
+    );
+    let ours = clone_of(&case, "forbidden", &text(&case.seed));
+    set(&ours, &[("protocol.file.allow", "never")]);
+    stops(&git, &ours, &["file"]);
+    // a folder that only the repository names
+    lfsconfig(&case, &format!("[lfs]\n\turl = file://{}\n", text(&bare(&case, "named.git"))));
+    stops(&git, &case.clone("named"), &["lfs.url in .lfsconfig", "a folder", "set lfs.url in your own configuration"]);
+    assert!(case.server.asked().is_empty());
+}
+
+#[test]
+fn a_copy_from_a_folder_that_was_stopped_goes_on() {
+    let case = case("lfs_folder_stopped");
+    let git = engine();
+    let remote = bare(&case, "remote.git");
+    let long = case.oid(NAMES[0]);
+    for (name, half) in [("right", big(1, 1_400_000)), ("wrong", big(7, 1_400_000))] {
+        let ours = clone_of(&case, name, &text(&remote));
+        let incomplete = ours.join(".git/lfs/incomplete");
+        std::fs::create_dir_all(&incomplete).unwrap();
+        std::fs::write(incomplete.join(format!("sgd-{long}.part")), half).unwrap();
+        switch(&git, &ours).unwrap();
+        assert_eq!(with_content(&ours), [0, 1, 2], "{name}");
+        assert_eq!(files(&incomplete), [], "{name}");
+    }
+    let ours = clone_of(&case, "cancelled", &text(&remote));
+    let before = state(&ours);
+    let cancel = Cancel::new();
+    let stop = cancel.clone();
+    let told = move |progress: Progress| {
+        if progress.phase == Progress::LARGE_FILES {
+            stop.cancel();
+        }
+    };
+    let error = git.switch_noticing(&git.open(&ours).unwrap(), "side", Some(&told), &cancel).unwrap_err();
+    assert!(sgd_core::is_cancelled(&error), "{error:#}");
+    assert_eq!(state(&ours), before);
+    switch(&git, &ours).unwrap();
+    assert_eq!(with_content(&ours), [0, 1, 2]);
+}

@@ -262,6 +262,8 @@ const OF_A_SEQUENCE: [&str; 4] = ["todo", "abort-safety", "head", "opts"];
 fn link_folder(link: &Path, target: &Path) {
     #[cfg(windows)]
     {
+        // (`mklink` takes what follows a slash for a switch)
+        let [link, target] = [link, target].map(|path| path.to_str().unwrap().replace('/', "\\"));
         let made =
             std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
         assert!(made.status.success(), "{made:?}");

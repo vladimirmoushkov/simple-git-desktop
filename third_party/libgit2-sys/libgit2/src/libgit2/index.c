@@ -731,6 +731,13 @@ int git_index_read(git_index *index, int force)
 	if (!error) {
 		git_futils_filestamp_set(&index->stamp, &stamp);
 		index->dirty = 0;
+	} else {
+		/*
+		 * Simple Git Desktop: README.md, patch 107. The entries are gone, so
+		 * the file they came from has to be read again too. (Zeros are what
+		 * a file without a checksum has.)
+		 */
+		memset(index->checksum, 0xff, sizeof(index->checksum));
 	}
 
 	git_str_dispose(&buffer);
@@ -2946,8 +2953,11 @@ static int read_entry(
 		GIT_ERROR_CHECK_ALLOC_ADD(&path_len, prefix_len, suffix_len);
 		GIT_ERROR_CHECK_ALLOC_ADD(&path_len, path_len, 1);
 
-		if (path_len > GIT_PATH_MAX)
-			return index_error_invalid("unreasonable path length");
+		/* Simple Git Desktop: README.md, patch 104. The one reason that the caller keeps */
+		if (path_len > GIT_PATH_MAX) {
+			index_error_invalid("unreasonable path length");
+			return GIT_EBUFS;
+		}
 
 		tmp_path = git__malloc(path_len);
 		GIT_ERROR_CHECK_ALLOC(tmp_path);
@@ -3173,7 +3183,7 @@ static int parse_index_with(
 		size_t entry_size;
 
 		if ((error = read_entry(&entry, &entry_size, index, checksum_size, buffer, buffer_size, last, before)) < 0) {
-			error = index_error_invalid("invalid entry");
+			error = error == GIT_EBUFS ? -1 : index_error_invalid("invalid entry");
 			goto done;
 		}
 

@@ -56,6 +56,50 @@ static int verify_last_error(git_filebuf *file)
 	}
 }
 
+/*
+ * Simple Git Desktop: README.md, patch 106. What is appended to comes first. The
+ * buffer isn't on the stack, where it took 64 KB of each thread that locks a file.
+ */
+static int copy_original(git_filebuf *file)
+{
+	git_file source;
+	char *buffer;
+	ssize_t read_bytes;
+	int error = 0;
+
+	if ((buffer = git__malloc(GIT_BUFSIZE_FILEIO)) == NULL)
+		return -1;
+
+	source = p_open(file->path_original, O_RDONLY);
+	if (source < 0) {
+		git_error_set(GIT_ERROR_OS,
+			"failed to open file '%s' for reading",
+			file->path_original);
+		git__free(buffer);
+		return -1;
+	}
+
+	while ((read_bytes = p_read(source, buffer, GIT_BUFSIZE_FILEIO)) > 0) {
+		if ((error = p_write(file->fd, buffer, read_bytes)) < 0)
+			break;
+		if (file->compute_digest)
+			git_hash_update(&file->digest, buffer, read_bytes);
+	}
+
+	p_close(source);
+	git__free(buffer);
+
+	if (read_bytes < 0) {
+		git_error_set(GIT_ERROR_OS, "failed to read file '%s'", file->path_original);
+		return -1;
+	} else if (error < 0) {
+		git_error_set(GIT_ERROR_OS, "failed to write file '%s'", file->path_lock);
+		return -1;
+	}
+
+	return 0;
+}
+
 static int lock_file(git_filebuf *file, int flags, mode_t mode)
 {
 	/* Simple Git Desktop: README.md, patch 101 */
@@ -79,38 +123,10 @@ static int lock_file(git_filebuf *file, int flags, mode_t mode)
 		return file->fd;
 
 	file->fd_is_open = true;
+	file->created_lock = true; /* (it goes when the rest fails) */
 
-	if ((flags & GIT_FILEBUF_APPEND) && git_fs_path_exists(file->path_original) == true) {
-		git_file source;
-		char buffer[GIT_BUFSIZE_FILEIO];
-		ssize_t read_bytes;
-		int error = 0;
-
-		source = p_open(file->path_original, O_RDONLY);
-		if (source < 0) {
-			git_error_set(GIT_ERROR_OS,
-				"failed to open file '%s' for reading",
-				file->path_original);
-			return -1;
-		}
-
-		while ((read_bytes = p_read(source, buffer, sizeof(buffer))) > 0) {
-			if ((error = p_write(file->fd, buffer, read_bytes)) < 0)
-				break;
-			if (file->compute_digest)
-				git_hash_update(&file->digest, buffer, read_bytes);
-		}
-
-		p_close(source);
-
-		if (read_bytes < 0) {
-			git_error_set(GIT_ERROR_OS, "failed to read file '%s'", file->path_original);
-			return -1;
-		} else if (error < 0) {
-			git_error_set(GIT_ERROR_OS, "failed to write file '%s'", file->path_lock);
-			return -1;
-		}
-	}
+	if ((flags & GIT_FILEBUF_APPEND) && git_fs_path_exists(file->path_original) == true)
+		return copy_original(file);
 
 	return 0;
 }
@@ -400,7 +416,6 @@ int git_filebuf_open_withsize(git_filebuf *file, const char *path, int flags, mo
 		if ((error = lock_file(file, flags, mode)) < 0)
 			goto cleanup;
 
-		file->created_lock = true;
 		file->plain_rename = true;
 	}
 

@@ -359,6 +359,17 @@ impl Store {
     /// on the disk, and its name is after [`Reading::settle_folders`]; on an error only a temporary file was made, and it is
     /// removed again.
     pub(crate) fn keep(&self, file: &Path, expected: &Pointer, reading: &Reading) -> Result<()> {
+        self.keep_telling(file, expected, reading, &|_| {})
+    }
+
+    /// The same, and `has` hears of each part how many bytes it had.
+    pub(crate) fn keep_telling(
+        &self,
+        file: &Path,
+        expected: &Pointer,
+        reading: &Reading,
+        has: &dyn Fn(u64),
+    ) -> Result<()> {
         static NUMBER: AtomicU32 = AtomicU32::new(0);
         let target = self.path(&expected.oid);
         let folder = target.parent().expect("a folder above");
@@ -371,7 +382,7 @@ impl Store {
         let mut object = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
         let shared = sharing::lfs_file(&object, &temporary);
         let written = shared.and_then(|()| failpoint("lfs:copy")).and_then(|()| {
-            copy(one_more(source, expected.size), &mut Written(&mut object), &|| reading.is_cancelled())
+            copy(one_more(source, expected.size), &mut Told(Written(&mut object), has), &|| reading.is_cancelled())
         });
         let written = written.and_then(|found| failpoint("lfs:full").map(|()| found));
         let written = written.and_then(|found| flush::file(&object, Own::LargeFile).map(|()| found));
@@ -444,6 +455,20 @@ impl Write for Written<'_> {
     fn write(&mut self, bytes: &[u8]) -> Result<usize> {
         failpoint("lfs:part")?;
         self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.0.flush()
+    }
+}
+
+struct Told<'a>(Written<'a>, &'a dyn Fn(u64));
+
+impl Write for Told<'_> {
+    fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+        let count = self.0.write(bytes)?;
+        (self.1)(count as u64);
+        Ok(count)
     }
 
     fn flush(&mut self) -> Result<()> {

@@ -45,9 +45,11 @@ pub mod index_txn;
 pub mod init;
 pub mod integrate;
 pub mod interrupted_merge;
+pub(crate) mod kept_modules;
 mod large_file;
 pub mod leading_link;
 pub(crate) mod left_name;
+pub(crate) mod leftovers;
 pub(crate) mod lfs_conflict;
 pub(crate) mod lfs_contents;
 pub mod lock_file;
@@ -260,6 +262,11 @@ pub(crate) fn refused_index(error: &git2::Error) -> Option<&'static str> {
             "the index is damaged, or a file in it has a name that can stand for Git's own folder, such as `git~1` or `.git `. \
              If `git status` fails too, or lists what is not so, delete the file `index` in the repository's Git folder and run \
              `git reset`: your files stay as they are, but what was staged is lost"
+        }
+        // (libgit2 says it for version 4 only, where a path is written as what differs from the one before)
+        "unreasonable path length" => {
+            "a path in it has more than 4,095 bytes, and the index has version 4, in which this engine reads none so long. In a \
+             terminal, `git update-index --index-version 2` writes it in a version without that limit and keeps what is staged"
         }
         "insufficient buffer space"
         | "ran out of data while parsing"

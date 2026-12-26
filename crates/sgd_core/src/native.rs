@@ -1222,7 +1222,7 @@ fn read_status_from(
         }
     }
     let BranchState { tip, branch, upstream: upstream_name, ahead, behind, bad_rule } =
-        branch_state(repo, &config, unborn_ok, stop)?;
+        branch_state(repo, &config, unborn_ok, false, stop)?;
     // The workspace status leaves the submodules' content out where the command route does (what changed inside is read
     // apart, `Git::count_changes_inside`); inside a submodule (`Rows::Whole`) it is read.
     let leave_content = rows == Rows::Workspace && can_leave_submodule_content(git, location, &config);
@@ -1471,10 +1471,13 @@ struct BranchState {
     bad_rule: Option<String>,
 }
 
+/// `without_packed`: packed-refs is known not to be readable. The upstream has its name from the configuration then, also when its
+/// commit cannot be looked up.
 fn branch_state(
     repo: &Repository,
     config: &git2::Config,
     unborn_ok: bool,
+    without_packed: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<BranchState, Decline> {
     // HEAD must exist (an unborn branch is Git's, except for the built-in engine), and a detached HEAD has no branch.
@@ -1546,6 +1549,7 @@ fn branch_state(
             Err(error) if error.code() == git2::ErrorCode::NotFound || error.class() == git2::ErrorClass::Reference => {
                 upstream_name = Some(short_reference(full))
             }
+            Err(_) if without_packed => upstream_name = Some(short_reference(full)),
             Err(_) => return Err(Decline::new("the upstream branch cannot be read")),
         }
     }
@@ -1558,12 +1562,14 @@ pub(crate) fn read_status_basics(
     git: &Git,
     location: &RepositoryLocation,
     refusal: String,
+    without_packed: bool,
 ) -> Result<RepositoryStatus, Decline> {
     let directory = location.worktree_path.as_ref().or_decline("the repository has no working folder")?;
     let lease = git.engine().open(git, directory, location).or_decline("the repository cannot be opened")?;
     let repo = lease.repository();
     let config = repo.config().or_decline("the configuration cannot be read")?;
-    let BranchState { tip, branch, upstream, ahead, behind, bad_rule } = branch_state(repo, &config, true, &|| false)?;
+    let BranchState { tip, branch, upstream, ahead, behind, bad_rule } =
+        branch_state(repo, &config, true, without_packed, &|| false)?;
     // (an operation that is not known keeps the actions off, as one in progress does)
     let InProgress { operation, merge_heads } = in_progress(&location.git_directory)
         .unwrap_or_else(|error| InProgress { operation: Some(error.to_string()), merge_heads: Vec::new() });
@@ -1890,6 +1896,7 @@ fn collect_changes(
     if let Some(index) = index {
         answered.extend(crate::native_rows::additions_left_out(index, repo, head_tree.as_ref(), &answered, journal)?);
     }
+    let mut conflicts: HashSet<&str> = HashSet::new();
     let mut changes: Vec<Change> = Vec::with_capacity(answered.len() + walked.files.len() + walked.nested.len());
     for (position, row) in answered.iter().enumerate() {
         if position % 256 == 255 {
@@ -1970,6 +1977,10 @@ fn collect_changes(
                 0b110 => "AA",
                 _ => "UU",
             };
+            // (libgit2 has a second one where another name differs only in capitals)
+            if !conflicts.insert(path) {
+                continue;
+            }
             let mut codes = letters.chars();
             let mut change = plain_change(path);
             change.index_code = codes.next().unwrap_or('U');
@@ -2941,16 +2952,17 @@ fn index_exceptions(index: &IndexFile, ignore_case: bool, sparse_present: Option
     if ignore_case {
         // Two tracked names that differ only in capitals are one file where the file system ignores case: Git's status
         // reads the one working file for both, libgit2 for neither of them alike. (Names that differ in the capital of a
-        // letter beyond ASCII are two to Git and to our walk, and each finds the file: `native_rows::Folders`.)
-        let mut folded: HashMap<String, Vec<&str>> = HashMap::new();
-        for entry in index.entries.iter().filter(|entry| entry.stage == 0) {
+        // letter beyond ASCII are two to Git and to our walk, and each finds the file: `native_rows::Folders`.) A conflict is in
+        // the index and no question to the file: it keeps its row, and only the other name is one that cannot be told.
+        let mut folded: HashMap<String, Vec<(&str, bool)>> = HashMap::new();
+        for entry in &index.entries {
             let names = folded.entry(entry.path.to_ascii_lowercase()).or_default();
-            if !names.contains(&entry.path.as_str()) {
-                names.push(&entry.path);
+            if !names.iter().any(|(name, _)| *name == entry.path) {
+                names.push((&entry.path, entry.stage != 0));
             }
         }
         for names in folded.values().filter(|names| names.len() > 1) {
-            for name in names {
+            for (name, _) in names.iter().filter(|(_, is_conflict)| !is_conflict) {
                 found.unread.push(UnreadPath {
                     path: (*name).to_string(),
                     reason: "another tracked name differs from it only in capitals, which this file system reads as one file"

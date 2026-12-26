@@ -200,12 +200,11 @@ static int reference_normalize_for_repo(
 	const char *name,
 	bool validate)
 {
-	int precompose;
 	unsigned int flags = GIT_REFERENCE_FORMAT_ALLOW_ONELEVEL;
 
-	if (!git_repository__configmap_lookup(&precompose, repo, GIT_CONFIGMAP_PRECOMPOSE) &&
-		precompose)
-		flags |= GIT_REFERENCE_FORMAT__PRECOMPOSE_UNICODE;
+	/* Simple Git Desktop: README.md, patch 94. The name keeps its spelling,
+	 * whatever core.precomposeunicode says. */
+	GIT_UNUSED(repo);
 
 	if (!validate)
 		flags |= GIT_REFERENCE_FORMAT__VALIDATION_DISABLE;

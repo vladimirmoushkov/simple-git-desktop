@@ -23,7 +23,7 @@ use crate::connectivity::Lost;
 use crate::model::{RemoteRewrite, RepositoryLocation};
 use crate::native_write::commit::transaction_line;
 use crate::native_write::config_text::ConfigEdit;
-use crate::native_write::guards::{UseKind, UsesOf, folder_of, used_branches};
+use crate::native_write::guards::{UseKind, UsesOf, folder_of, used_branches, uses_of};
 use crate::native_write::hooks::{HookSet, RefTransaction, Strength};
 use crate::native_write::init::{Made, check_formats};
 use crate::native_write::lock_held;
@@ -92,7 +92,7 @@ struct Seen {
     total: usize,
 }
 
-fn open_repository(git: &Git, location: &RepositoryLocation) -> Result<Repository> {
+pub(crate) fn open_repository(git: &Git, location: &RepositoryLocation) -> Result<Repository> {
     git.config_context()
         .activate()
         .map_err(|reason| unsupported_error("reach a remote", reason.reason().to_string()))?;
@@ -910,6 +910,13 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             let keeps = |name: &str| table.keeps(name.as_bytes());
             let mut deletes = stale(&prune_specs, &heads, &locals, &keeps);
             deletes.retain(|name| !planned.contains(name.as_str()));
+            // (a list can give a stored name with its accents put together: that is a branch of the remote, not an old one)
+            let common = self.repo.commondir();
+            let is_planned = |name: &str| {
+                planned.iter().any(|new| crate::same_names::is_one_file(new, name))
+                    && crate::ref_store::stored_alike(common, name).is_ok_and(|all| !all.iter().any(|one| one == name))
+            };
+            deletes.retain(|name| name.is_ascii() || !crate::same_names::both_accents() || !is_planned(name));
             // (one that cannot be read stops the fetch before anything is written; Git deletes none then, either)
             deletes.iter().try_for_each(|name| current.id(name).map(drop))?;
             deletes
@@ -988,11 +995,16 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         };
         if !applied.unkept.is_empty() {
             let text = format!(
-                "{} not kept, because a reference whose name differs only in capitals already has the file: {}.",
+                "{} not kept, because a reference whose name differs only in {} already has the file: {}.",
                 if applied.unkept.len() == 1 {
                     "1 reference was".to_string()
                 } else {
                     format!("{} references were", applied.unkept.len())
+                },
+                if cfg!(target_os = "macos") && applied.unkept.iter().any(|name| !name.is_ascii()) {
+                    "capitals or in how an accent is written"
+                } else {
+                    "capitals"
                 },
                 applied.unkept.join(", ")
             );
@@ -1118,7 +1130,7 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                 Some(used) => used,
                 None => used.insert(used_branches(&self.repo, true, UsesOf::Branch)?),
             };
-            let Some(mut uses) = used.remove(branch.as_bytes()) else { continue };
+            let mut uses = uses_of(used, branch);
             if self.action.is_some() {
                 // Git's pull passes --update-head-ok and goes on after "fetch updated the current branch head"
                 uses.retain(|found| found.kind == UseKind::CheckedOut);

@@ -63,6 +63,67 @@ pub(crate) fn branches_below(repo: &Repository, folders: &[&str]) -> Option<Vec<
     Some(found)
 }
 
+/// The names under which the files hold the reference `full`, with its accents in one piece or in several, as they are written:
+/// of a loose reference the names of its folders and its file, of a packed one the name in `packed-refs`. (A list of loose
+/// references puts them together with `core.precomposeunicode`, and so can't tell.) Reftables hold each name for itself: there
+/// the answer is empty, and so it is where no such disk can be.
+pub(crate) fn stored_alike(common: &Path, full: &str) -> anyhow::Result<Vec<String>> {
+    use crate::same_names::{both_accents, composed, is_one_file};
+    if full.is_ascii() || !both_accents() || super::has_tables(common) {
+        return Ok(Vec::new());
+    }
+    let unreadable = |error: std::io::Error| {
+        crate::process::git_error(format!("fatal: the references cannot be read ({error}); nothing was changed"), 128)
+    };
+    let mut found = vec![String::new()];
+    for part in full.split('/') {
+        let mut next = Vec::new();
+        for above in &found {
+            let entries = match std::fs::read_dir(common.join(above)) {
+                Ok(entries) => entries,
+                Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => continue,
+                Err(error) => return Err(unreadable(error)),
+            };
+            for entry in entries {
+                let name = entry.map_err(unreadable)?.file_name();
+                let Some(name) = name.to_str().filter(|name| composed(name) == composed(part)) else { continue };
+                next.push(if above.is_empty() { name.to_string() } else { format!("{above}/{name}") });
+            }
+        }
+        found = next;
+    }
+    found.retain(|name| common.join(name).is_file());
+    let packed = crate::network_packed::read_file(common)?.unwrap_or_default();
+    for line in packed.split(|byte| *byte == b'\n').filter(|line| !line.starts_with(b"#") && !line.starts_with(b"^")) {
+        if let Ok(line) = std::str::from_utf8(line)
+            && let Some((_, name)) = line.trim_end().split_once(' ')
+            && is_one_file(name, full)
+            && !found.iter().any(|known| known == name)
+        {
+            found.push(name.to_string());
+        }
+    }
+    Ok(found)
+}
+
+/// The branch `name`, as the files spell it, for a write that takes the reference away: its file goes under every spelling on a
+/// disk of a Mac, its line in `packed-refs` only under its own, and the branch would come back. Two spellings in the files are
+/// two references of which such a disk can keep one: that is refused.
+pub(crate) fn one_spelling(repo: &Repository, name: &str, operation: &str) -> anyhow::Result<String> {
+    let mut stored = stored_alike(repo.commondir(), &format!("refs/heads/{name}"))?;
+    if stored.len() > 1 {
+        return Err(crate::process::unsupported_error(
+            operation,
+            format!(
+                "the branch '{name}' is stored under two spellings, with its accents in one piece and in several, and this disk \
+                 takes them for one file; nothing was changed"
+            ),
+        ));
+    }
+    let only = stored.pop();
+    Ok(only.and_then(|full| full.strip_prefix("refs/heads/").map(str::to_string)).unwrap_or_else(|| name.to_string()))
+}
+
 fn from_files(repo: &Repository, folders: &[&str]) -> Option<Vec<Found>> {
     let common = repo.commondir();
     if super::has_tables(common) {

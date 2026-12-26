@@ -323,6 +323,12 @@ files asks there first.
 staged or unstaged stays as it is where the index (or HEAD, when something is unstaged) has it in pieces: with us it is a row, and
 a row means its file (`same_names::named`).
 
+*Names of branches, remotes and worktrees* follow the same rule, in one place (`same_names::typed`, asked by the functions that the
+window calls): a typed name is put into one piece where the setting is on, and one that is stored exactly so stays, because it
+was read. A branch is deleted and renamed as `packed-refs` and its file spell it. Where both spellings are stored, a disk of a Mac can keep one
+file for the two references: deleting and renaming are refused by name (*known difference from Git*, which would leave one behind).
+`tests/native_typed_names.rs` is the comparison with Git.
+
 *Capitals beyond ASCII* (Windows and macOS): `core.ignorecase` folds ASCII letters only, in Git and here, while the disk takes
 `É.txt` and `é.txt` for one file. A tracked `É.txt` is then found by its name and compared, and the listed `é.txt` is a new file
 beside it; with both in the index each is compared with the one file. A change that would write over such a file is refused.

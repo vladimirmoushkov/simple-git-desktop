@@ -334,7 +334,19 @@ const MAIN_PLACE: &str = "main worktree";
 /// does not know about rebase or bisect). `include_own` also reports the worktree of `repo` itself (wanted for delete and
 /// rename, not for switch).
 pub fn branch_uses(repo: &Repository, branch: &str, include_own: bool, asked: UsesOf) -> Result<Vec<BranchUse>> {
-    Ok(used_branches(repo, include_own, asked)?.remove(branch.as_bytes()).unwrap_or_default())
+    Ok(uses_of(&used_branches(repo, include_own, asked)?, branch))
+}
+
+/// The uses of `branch` among all, also under the other spelling of an accent where the disk has one file for both: HEAD can
+/// name a branch otherwise than its file.
+pub fn uses_of(used: &HashMap<Vec<u8>, Vec<BranchUse>>, branch: &str) -> Vec<BranchUse> {
+    let is_it = |name: &[u8]| {
+        name == branch.as_bytes()
+            || std::str::from_utf8(name).is_ok_and(|name| crate::same_names::is_one_file(name, branch))
+    };
+    let mut found: Vec<_> = used.iter().filter(|(name, _)| is_it(name)).collect();
+    found.sort_by_key(|(name, _)| *name);
+    found.into_iter().flat_map(|(_, uses)| uses.iter().cloned()).collect()
 }
 
 /// Every branch in use, by its name without `refs/heads/`, with its uses (see [`branch_uses`]): the files are read once,

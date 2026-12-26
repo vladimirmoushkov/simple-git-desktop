@@ -640,7 +640,7 @@ pub(crate) fn check_local_push_target(git: &Git, path: &Path, name: &str, ids: F
             format!("It is not known which branches of {name} are checked out ({reason}). Nothing was sent."),
         )
     })?;
-    Ok(LocalTarget { instead, checked_out })
+    Ok(LocalTarget { instead, checked_out, common: target.commondir().to_path_buf() })
 }
 
 /// A local repository a push may go to.
@@ -649,6 +649,8 @@ pub(crate) struct LocalTarget {
     pub instead: Option<String>,
     /// The branches in use in a worktree, without `refs/heads/`.
     checked_out: HashSet<Vec<u8>>,
+    /// The folder with the references.
+    common: PathBuf,
 }
 
 impl LocalTarget {
@@ -656,7 +658,19 @@ impl LocalTarget {
     /// `receive.denyDeleteCurrent` have their defaults here: a repository that sets them is refused as a whole).
     pub(crate) fn denies(&self, reference: &str) -> Option<&'static str> {
         if let Some(branch) = reference.strip_prefix("refs/heads/") {
-            return self.checked_out.contains(branch.as_bytes()).then_some("branch is currently checked out");
+            // (a HEAD can name it with the other spelling of an accent)
+            let is_it = |used: &Vec<u8>| {
+                std::str::from_utf8(used).is_ok_and(|used| crate::same_names::is_one_file(used, branch))
+            };
+            let is_used = self.checked_out.contains(branch.as_bytes()) || self.checked_out.iter().any(is_it);
+            // a disk of a Mac has one file for both spellings, and a packed one would be hidden by the new file
+            let is_another = crate::ref_store::stored_alike(&self.common, reference)
+                .is_ok_and(|stored| stored.iter().any(|name| name != reference));
+            return match (is_used, is_another) {
+                (true, _) => Some("branch is currently checked out"),
+                (_, true) => Some("reference already exists, with its accents written in another way"),
+                _ => None,
+            };
         }
         // these belong to one worktree, and the connection goes to the repository
         let own = ["refs/bisect/", "refs/worktree/", "refs/rewritten/"].iter().any(|own| reference.starts_with(own));

@@ -29,6 +29,13 @@ fn core_worktree_allows_the_checkout(config: &git2::Config, location: &Repositor
     }
 }
 
+/// The worktree that has the reference `name` checked out. Its HEAD can have the other spelling of an accent, where the disk
+/// has one file for both.
+fn occupied_by(occupied: &HashMap<&str, &Path>, name: &str) -> Option<PathBuf> {
+    let alike = || occupied.iter().find(|(head, _)| crate::same_names::is_one_file(head, name)).map(|(_, path)| path);
+    occupied.get(name).or_else(|| if name.is_ascii() { None } else { alike() }).map(full_path)
+}
+
 impl Git {
     /// Branches, worktrees and remotes, equal to `branches`, `worktrees` and the remote names. Read in-process (no Git
     /// process) when the repository's layout and configuration are ones whose answer this library reproduces
@@ -123,7 +130,7 @@ impl Git {
             }
             branches.push((
                 name.as_bytes().to_vec(),
-                BranchReference { name: short.to_string(), worktree_path: occupied.get(name).map(full_path) },
+                BranchReference { name: short.to_string(), worktree_path: occupied_by(&occupied, name) },
             ));
         }
         branches.sort_by(|left, right| left.0.cmp(&right.0));
@@ -197,7 +204,7 @@ impl Git {
                     reference: name.to_string(),
                     tip: tip.to_string(),
                     is_remote,
-                    worktree_path: if is_remote { None } else { occupied.get(name).map(full_path) },
+                    worktree_path: if is_remote { None } else { occupied_by(&occupied, name) },
                 },
             ));
         }

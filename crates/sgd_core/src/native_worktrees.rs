@@ -625,7 +625,9 @@ pub(crate) fn add(
             }
             return Err(git_error(message, 255));
         }
-        if ctx.repo.find_reference(&full_branch).is_ok() {
+        let is_there = ctx.repo.find_reference(&full_branch).is_ok()
+            || !crate::ref_store::stored_alike(&ctx.common, &full_branch)?.is_empty();
+        if is_there {
             return Err(git_error(format!("fatal: a branch named '{branch}' already exists"), 255));
         }
     }

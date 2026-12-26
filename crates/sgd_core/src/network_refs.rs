@@ -583,12 +583,12 @@ pub(crate) fn apply(
         &sound
     };
     let common = repo.commondir().to_path_buf();
-    let folds = packed::ignores_case(repo);
+    let (folds, merges) = (packed::ignores_case(repo), packed::merges_names(repo));
     // The names there are, by their folded form: what a new name could be confused with.
     let mut known: std::collections::HashMap<String, std::collections::HashSet<String>> = Default::default();
-    if folds {
+    if merges {
         let mut note = |name: &str| {
-            known.entry(name.to_lowercase()).or_default().insert(name.to_string());
+            known.entry(packed::file_key(name, folds)).or_default().insert(name.to_string());
         };
         for update in updates {
             note(&update.local);
@@ -609,7 +609,15 @@ pub(crate) fn apply(
             }
         }
     }
-    let confusable = |name: &str| folds && known.get(&name.to_lowercase()).is_some_and(|names| names.len() > 1);
+    let confusable =
+        |name: &str| merges && known.get(&packed::file_key(name, folds)).is_some_and(|names| names.len() > 1);
+    // the only name of its kind that is fetched, whose file has the other spelling of an accent: the disk finds it for this one
+    let is_its_file = |name: &str| {
+        !name.is_ascii()
+            && crate::same_names::both_accents()
+            && !updates.iter().any(|other| other.local != name && crate::same_names::is_one_file(&other.local, name))
+            && crate::ref_store::stored_alike(&common, name).is_ok_and(|stored| !stored.is_empty())
+    };
     let mut unkept: Vec<String> = Vec::new();
     let mut by_libgit2: Vec<&Update> = Vec::new();
     let mut by_file: Vec<&Update> = Vec::new();
@@ -623,7 +631,8 @@ pub(crate) fn apply(
             match packed::loose_file(&common, &update.local) {
                 // its own loose file: libgit2 writes it (and the other capitalisation goes to `packed-refs`)
                 Some(true) => by_libgit2.push(update),
-                // the file of another capitalisation answers for this name: it cannot be kept here
+                Some(false) if is_its_file(&update.local) => by_libgit2.push(update),
+                // the file of another spelling answers for this name: it cannot be kept here
                 Some(false) => unkept.push(update.local.clone()),
                 None => by_file.push(update),
             }
@@ -979,7 +988,7 @@ pub(crate) fn apply_with_hooks(
     let all_entries = fetched_order.len();
     let stop = |error: anyhow::Error, entries_written: usize| Stopped { error, entries_written };
     let common = repo.commondir().to_path_buf();
-    let folds = packed::ignores_case(repo);
+    let (folds, merges) = (packed::ignores_case(repo), packed::merges_names(repo));
     let mut names: Vec<&str> = updates.iter().map(|update| update.local.as_str()).collect();
     names.extend(deletes.iter().map(String::as_str));
     if let Some(name) = names.iter().find(|name| packed::is_not_a_file_name(name)) {
@@ -994,16 +1003,19 @@ pub(crate) fn apply_with_hooks(
             0,
         ));
     }
-    if folds {
+    if merges {
         let mut seen: std::collections::HashMap<String, String> = Default::default();
         let mut note = |name: &str| -> bool {
-            match seen.insert(name.to_lowercase(), name.to_string()) {
+            match seen.insert(packed::file_key(name, folds), name.to_string()) {
                 Some(other) => other != name,
                 None => false,
             }
         };
         let mut clash = names.iter().any(|name| note(name));
-        if !clash && let Ok(references) = repo.references() {
+        if folds
+            && !clash
+            && let Ok(references) = repo.references()
+        {
             clash = references.flatten().any(|reference| {
                 reference
                     .name()
@@ -1014,7 +1026,8 @@ pub(crate) fn apply_with_hooks(
             return Err(stop(
                 crate::process::unsupported_error(
                     "fetch",
-                    "two references differ only in capitals and a reference-transaction hook is active, which this engine \
+                    "two references differ only in capitals or in how an accent is written, which can be one file here, and a \
+                     reference-transaction hook is active, which this engine \
                      does not announce as Git does; nothing was changed",
                 ),
                 0,

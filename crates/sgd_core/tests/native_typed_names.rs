@@ -221,3 +221,217 @@ fn what_git_does_with_a_renamed_branch_and_a_tag() {
         eprintln!("EVIDENCE|typed_only_git|{setting}|renamed {renamed}, tagged {tagged}|{:#?}", state(&place));
     }
 }
+
+/// Git with `core.precomposeunicode` off for one call, whatever the repository says: names are stored as they are given.
+fn literally(folder: &Path, args: &[&str]) -> bool {
+    git(folder, &[&["-c", "core.precomposeunicode=false"], args].concat())
+}
+
+fn written(text: &str) -> String {
+    text.chars().map(|c| if c.is_ascii() { c.to_string() } else { c.escape_unicode().to_string() }).collect()
+}
+
+/// The lines of `packed-refs` and the files below `refs`, spelled as they are there.
+fn stored(repo: &Path) -> Vec<String> {
+    let git_dir = if repo.join(".git").exists() { repo.join(".git") } else { repo.to_path_buf() };
+    let mut found = Vec::new();
+    names(&git_dir, "refs", &mut found);
+    found.retain(|name| git_dir.join(name).is_file());
+    let packed = std::fs::read_to_string(git_dir.join("packed-refs")).unwrap_or_default();
+    let lines = packed.lines().filter(|line| !line.starts_with(['#', '^']));
+    found.extend(lines.filter_map(|line| line.split_once(' ')).map(|(id, name)| format!("packed {name} {}", &id[..7])));
+    found.sort();
+    found.iter().map(|line| written(line)).collect()
+}
+
+fn listed(repo: &Path) -> Vec<String> {
+    let format = "--format=%(refname:lstrip=2) %(HEAD) %(worktreepath)";
+    let lines = run(repo, &["for-each-ref", format, "refs/heads"]);
+    lines.lines().map(|line| written(line).replace(&written(repo.to_str().unwrap()), "HERE")).collect()
+}
+
+const WHOLE: &str = "the\u{e9}me/r\u{e9}sum\u{e9}";
+
+fn is_the_branch(name: &str) -> bool {
+    name == BRANCH || name == WHOLE
+}
+
+/// A branch that was stored in pieces, as a file, packed or both. What Git lists, and what it leaves when it deletes or renames
+/// the listed name, is printed. The engine finds it, shows it as the current one where HEAD names it, and when it says that
+/// the branch is deleted or renamed, neither the branch nor its log is there any more under any spelling.
+#[test]
+fn a_branch_that_is_stored_in_pieces_goes_as_a_whole() {
+    common::prepare();
+    let engine = common::native(Vec::new());
+    let bench = Sandbox::new("typed_stored");
+    let mut failed = Vec::new();
+    for setting in SETTINGS {
+        for (at, how) in ["loose", "packed", "both"].into_iter().enumerate() {
+            let make = |who: &str| {
+                let place = place(&bench, &format!("{who}{at}"), setting);
+                assert!(literally(&place.repo, &["branch", BRANCH]));
+                if how != "loose" {
+                    assert!(literally(&place.repo, &["pack-refs", "--all"]));
+                }
+                if how == "both" {
+                    run(&place.repo, &["commit", "--quiet", "--allow-empty", "-m", "two"]);
+                    assert!(literally(&place.repo, &["update-ref", &format!("refs/heads/{BRANCH}"), "HEAD"]));
+                }
+                place
+            };
+            let what = format!("core.precomposeunicode {setting}, {how}");
+            let by_git = make("git").repo;
+            eprintln!("EVIDENCE|typed_stored|{what}|{:?}|git lists {:?}", stored(&by_git), listed(&by_git));
+            assert!(literally(&by_git, &["symbolic-ref", "HEAD", &format!("refs/heads/{BRANCH}")]));
+            eprintln!("EVIDENCE|typed_stored|{what}|HEAD in pieces|git lists {:?}", listed(&by_git));
+            assert!(literally(&by_git, &["symbolic-ref", "HEAD", "refs/heads/main"]));
+            let names = run(&by_git, &["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"]);
+            for name in names.lines().filter(|name| is_the_branch(name)) {
+                let gone = git(&by_git, &["branch", "--delete", "--", name]);
+                eprintln!("EVIDENCE|typed_stored|{what}|git deletes {}: {gone}|{:?}", written(name), stored(&by_git));
+            }
+            let renames = make("gitr").repo;
+            let renamed = git(&renames, &["branch", "--move", BRANCH, "new"]);
+            eprintln!("EVIDENCE|typed_stored|{what}|git renames: {renamed}|{:?}", stored(&renames));
+
+            for act in ["delete", "rename"] {
+                let ours = make(&format!("ours-{act}")).repo;
+                let location = engine.open(&ours).unwrap();
+                let mut check = |is_so: bool, said: String| {
+                    if !is_so {
+                        failed.push(format!("{what}, {act}: {said}\nstored: {:?}", stored(&ours)));
+                    }
+                };
+                assert!(literally(&ours, &["symbolic-ref", "HEAD", &format!("refs/heads/{BRANCH}")]));
+                let branches = engine.branches(&location).unwrap();
+                let current: Vec<_> = branches.iter().filter(|branch| branch.worktree_path.is_some()).collect();
+                let is_shown = !current.is_empty() && current.iter().all(|branch| is_the_branch(&branch.name));
+                check(is_shown, format!("the current branch in {branches:?}"));
+                for branch in branches.iter().filter(|branch| is_the_branch(&branch.name)) {
+                    let used = engine.delete_branch(&location, &branch.name);
+                    check(used.is_err(), "the branch that is checked out is deleted".to_string());
+                }
+                assert!(literally(&ours, &["symbolic-ref", "HEAD", "refs/heads/main"]));
+                let Some(name) = branches.iter().map(|branch| &branch.name).find(|name| is_the_branch(name)) else {
+                    check(false, format!("it is not listed: {branches:?}"));
+                    continue;
+                };
+                let answer = match act {
+                    "delete" => engine.delete_branch(&location, name),
+                    _ => sgd_core::native_write::rename_branch(&engine, &location, name, "new", &Cancel::new()),
+                };
+                let left: Vec<_> = engine.branches(&location).unwrap().into_iter().map(|branch| branch.name).collect();
+                let is_gone = !left.iter().any(|name| is_the_branch(name));
+                check(answer.is_ok() && is_gone, format!("{answer:?}, and then there are {left:?}"));
+                let log = ours.join(".git/logs/refs/heads").join(BRANCH);
+                check(!log.exists(), "its log is still there".to_string());
+                check(act == "delete" || left.iter().any(|name| name == "new"), format!("no new one in {left:?}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+}
+
+/// Writes both spellings of the branch into `packed-refs` of `repo`: so both can be there on every disk. Their commits, the one of
+/// the name in one piece first.
+fn give_both(repo: &Path) -> [String; 2] {
+    let commit = |text: &str| run(repo, &["commit-tree", "-p", "HEAD", "-m", text, "HEAD^{tree}"]).trim().to_string();
+    let ids = [commit("whole"), commit("pieces")];
+    assert!(literally(repo, &["pack-refs", "--all"]));
+    let path = repo.join(".git/packed-refs");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<(String, String)> = text
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| line.split_once(' ').unwrap())
+        .map(|(id, name)| (name.to_string(), id.to_string()))
+        .collect();
+    lines.push((format!("refs/heads/{WHOLE}"), ids[0].clone()));
+    lines.push((format!("refs/heads/{BRANCH}"), ids[1].clone()));
+    lines.sort();
+    let lines: String = lines.into_iter().map(|(name, id)| format!("{id} {name}\n")).collect();
+    std::fs::write(&path, format!("# pack-refs with: peeled fully-peeled sorted \n{lines}")).unwrap();
+    ids
+}
+
+fn id_of(repo: &Path, name: &str) -> String {
+    let args = ["-c", "core.precomposeunicode=false", "rev-parse", "--verify", "--quiet", name];
+    String::from_utf8(command().current_dir(repo).args(args).output().unwrap().stdout).unwrap().trim().to_string()
+}
+
+/// Two branches of a server, one with each spelling: a disk of a Mac has one file for both. Whatever a fetch brings, each reference
+/// has the commit of its own branch, or the person is told.
+#[test]
+fn a_fetch_of_two_spellings_mixes_no_branches() {
+    common::prepare();
+    let engine = common::native(Vec::new());
+    let bench = Sandbox::new("typed_fetch");
+    let mut failed = Vec::new();
+    for setting in SETTINGS {
+        let server = place(&bench, "server", setting).repo;
+        let ids = give_both(&server);
+        for who in ["git", "ours"] {
+            let here = place(&bench, &format!("fetch-{who}"), setting).repo;
+            run(&here, &["remote", "add", "origin", server.to_str().unwrap()]);
+            for round in ["first", "second"] {
+                let (is_done, told) = if who == "git" {
+                    (git(&here, &["fetch", "--quiet", "origin"]), String::new())
+                } else {
+                    let answer = engine.fetch_noticing(&engine.open(&here).unwrap(), None, &Cancel::new(), None);
+                    (answer.is_ok(), format!("{answer:?}"))
+                };
+                let found = [WHOLE, BRANCH].map(|name| id_of(&here, &format!("refs/remotes/origin/{name}")));
+                let kept = [0, 1].map(|at| found[at] == ids[at]);
+                let what = format!("core.precomposeunicode {setting}, {round} fetch by {who}");
+                eprintln!("EVIDENCE|typed_fetch|{what}: {is_done} {told}|right {kept:?}|{:?}", stored(&here));
+                if who == "ours" && kept != [true; 2] && is_done && !told.contains("not kept") {
+                    failed.push(format!("{what}: {found:?} for {ids:?}, and nothing is said: {told}"));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+}
+
+/// A push into a folder that has the branch with the other spelling, and the setting on, as `git init` leaves it on a Mac: that
+/// branch keeps its commit.
+#[test]
+fn a_push_leaves_the_branch_with_the_other_spelling() {
+    common::prepare();
+    let engine = common::native(Vec::new());
+    let bench = Sandbox::new("typed_push");
+    let mut failed = Vec::new();
+    for setting in SETTINGS {
+        for (at, [first, second]) in [[WHOLE, BRANCH], [BRANCH, WHOLE]].into_iter().enumerate() {
+            for (packs, who) in [(false, "git"), (false, "ours"), (true, "git"), (true, "ours")] {
+                let here = place(&bench, &format!("push-{who}-{at}-{packs}"), setting);
+                run(&here.bare, &["config", "core.precomposeunicode", "true"]);
+                let ids = give_both(&here.repo);
+                let bare = here.bare.to_str().unwrap();
+                let refspec = |name: &str| format!("refs/heads/{name}:refs/heads/{name}");
+                assert!(literally(&here.repo, &["push", "--quiet", bare, &refspec(first)]));
+                if packs {
+                    assert!(literally(&here.bare, &["pack-refs", "--all"]));
+                }
+                let before = id_of(&here.bare, &format!("refs/heads/{first}"));
+                assert_eq!(before, ids[at]);
+                let (is_done, told) = if who == "git" {
+                    (literally(&here.repo, &["push", "--quiet", bare, &refspec(second)]), String::new())
+                } else {
+                    run(&here.repo, &["remote", "add", "origin", bare]);
+                    let answer = engine.push(&engine.open(&here.repo).unwrap(), second, Some("origin"), None);
+                    (answer.is_ok(), format!("{answer:?}"))
+                };
+                let after = id_of(&here.bare, &format!("refs/heads/{first}"));
+                let what =
+                    format!("core.precomposeunicode {setting}, packed {packs}, {} pushed by {who}", written(second));
+                let left = stored(&here.bare);
+                eprintln!("EVIDENCE|typed_push|{what}: {is_done} {told}|kept {}|{left:?}", after == before);
+                if who == "ours" && after != before {
+                    failed.push(format!("{what}: the other branch was {before} and is {after}: {told}"));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+}

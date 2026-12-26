@@ -23907,6 +23907,40 @@ Test: as for patch 90 (`a_fetch_and_a_clone_read_the_whole_answer`, `a_report_th
  }
 ```
 
+### 94. refs.c (the name of a reference keeps its spelling)
+
+With `core.precomposeunicode` on, which only macOS has a use for, every name of a reference that libgit2 was given had its accents
+put into one piece: when it was looked up, made, renamed or the target of a symbolic one. So a branch in `packed-refs` with its accents in
+pieces could not be found, and a push into a folder with the setting on made the branch there under another name than it was sent. Now
+the name is taken as it is given. What a person types is put into one piece by the app where the setting says so
+(`same_names::typed`). The list of the loose references still puts the names together, as Git's list does.
+
+Test: `cargo test -p sgd_core --test native_typed_names`, compared with Git. Only macOS compiles the part that made the difference; elsewhere
+the test shows that nothing changes. Written and compiled on Linux; it has not run on macOS yet.
+
+```diff
+diff --git a/libgit2/src/libgit2/refs.c b/libgit2/src/libgit2/refs.c
+index cf81b961..5aa1298a 100644
+--- a/libgit2/src/libgit2/refs.c
++++ b/libgit2/src/libgit2/refs.c
+@@ -200,12 +200,11 @@ static int reference_normalize_for_repo(
+ 	const char *name,
+ 	bool validate)
+ {
+-	int precompose;
+ 	unsigned int flags = GIT_REFERENCE_FORMAT_ALLOW_ONELEVEL;
+ 
+-	if (!git_repository__configmap_lookup(&precompose, repo, GIT_CONFIGMAP_PRECOMPOSE) &&
+-		precompose)
+-		flags |= GIT_REFERENCE_FORMAT__PRECOMPOSE_UNICODE;
++	/* Simple Git Desktop: README.md, patch 94. The name keeps its spelling,
++	 * whatever core.precomposeunicode says. */
++	GIT_UNUSED(repo);
+ 
+ 	if (!validate)
+ 		flags |= GIT_REFERENCE_FORMAT__VALIDATION_DISABLE;
+```
+
 ## Upgrading libgit2-sys
 
 1. Find the new version (`cargo update -p libgit2-sys --precise <version>` with the `[patch]` line commented out

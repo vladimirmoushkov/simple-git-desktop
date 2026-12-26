@@ -59,7 +59,96 @@ pub(crate) fn tracked_alike<'a>(paths: &[String], tracked: impl Iterator<Item = 
 /// Whether names that are read from a folder count with every accent in one piece: `core.precomposeunicode`, which only macOS
 /// has a use for. `git init` and `git clone` set it there; where it is not set, names count as they are.
 pub(crate) fn composes(config: &git2::Config) -> bool {
-    both_accents() && crate::native::config_bool(config, "core.precomposeunicode") == Some(true)
+    puts_together(crate::native::config_bool(config, "core.precomposeunicode"), both_accents())
+}
+
+fn puts_together(setting: Option<bool>, is_a_mac: bool) -> bool {
+    is_a_mac && setting == Some(true)
+}
+
+/// A name that a person typed or pasted, of a branch, a remote or a path, as it counts: with `composes` in one piece, as Git
+/// takes it (`tests/native_typed_names.rs`). It stays as it is where `is_stored` has exactly this name: then it was read, not
+/// typed, and means what it was read from. For a name that is to be made, nothing is asked: `|_| false`.
+pub(crate) fn typed<'a>(name: &'a str, composes: bool, is_stored: impl Fn(&str) -> bool) -> std::borrow::Cow<'a, str> {
+    if !composes || name.is_ascii() || is_stored(name) {
+        return name.into();
+    }
+    composed(name)
+}
+
+/// Whether the disk can have one file for the references `one` and `other`.
+pub(crate) fn is_one_file(one: &str, other: &str) -> bool {
+    one == other || (both_accents() && !one.is_ascii() && !other.is_ascii() && composed(one) == composed(other))
+}
+
+/// The names that come in from the window. Only here is a typed name changed; what lies below takes a name as it is given.
+impl crate::Git {
+    /// `name` as the repository's setting has it. One that cannot be asked keeps the name: the operation itself then says what
+    /// is wrong with the repository.
+    fn typed_in<'a>(
+        &self,
+        location: &crate::RepositoryLocation,
+        name: &'a str,
+        is_stored: impl Fn(&Repository, &str) -> bool,
+    ) -> std::borrow::Cow<'a, str> {
+        if name.is_ascii() || !both_accents() || !self.is_native() {
+            return name.into();
+        }
+        let Ok(repo) = crate::network_native::open_repository(self, location) else { return name.into() };
+        let composes = repo.config().is_ok_and(|config| composes(&config));
+        typed(name, composes, |name| is_stored(&repo, name))
+    }
+
+    /// The name of a branch that is to be made.
+    pub(crate) fn new_branch_name<'a>(
+        &self,
+        location: &crate::RepositoryLocation,
+        name: &'a str,
+    ) -> std::borrow::Cow<'a, str> {
+        self.typed_in(location, name, |_, _| false)
+    }
+
+    /// The name of a branch that is there.
+    pub(crate) fn branch_name<'a>(
+        &self,
+        location: &crate::RepositoryLocation,
+        name: &'a str,
+    ) -> std::borrow::Cow<'a, str> {
+        self.typed_in(location, name, |repo, name| {
+            let full = format!("refs/heads/{name}");
+            // (what cannot be read is not changed)
+            crate::ref_store::stored_alike(repo.commondir(), &full).map_or(true, |stored| stored.contains(&full))
+        })
+    }
+
+    /// The name that a remote gets, or has, when it is typed as `name`: what is kept beside the remote, such as its sign-in, has to
+    /// be kept under this one.
+    pub fn remote_name(&self, location: &crate::RepositoryLocation, name: &str, is_new: bool) -> String {
+        let is_stored = |repo: &Repository, name: &str| {
+            !is_new && repo.remotes().map_or(true, |remotes| remotes.iter().flatten().any(|remote| remote == name))
+        };
+        self.typed_in(location, name, is_stored).into_owned()
+    }
+
+    /// The folder of a worktree that is to be made or moved.
+    pub(crate) fn new_folder(
+        &self,
+        location: &crate::RepositoryLocation,
+        folder: std::path::PathBuf,
+    ) -> std::path::PathBuf {
+        let Some(text) = folder.to_str() else { return folder };
+        let whole = self.typed_in(location, text, |_, _| false);
+        if whole == text || !is_another_file(&folder, std::path::Path::new(&*whole)) {
+            return whole.into_owned().into();
+        }
+        folder
+    }
+}
+
+/// Whether both are there, as two files.
+fn is_another_file(one: &std::path::Path, other: &std::path::Path) -> bool {
+    let is_there = |path: &std::path::Path| std::fs::symlink_metadata(path).is_ok();
+    is_there(one) && is_there(other) && !same_file(one, other)
 }
 
 /// A path that somebody names, as it counts: with `core.precomposeunicode` in one piece, as Git takes it. It stays as it is
@@ -70,13 +159,8 @@ pub(crate) fn named(
     composes: bool,
     is_known: impl Fn(&str) -> bool,
 ) -> String {
-    if !composes || path.is_ascii() || is_known(&path) {
-        return path;
-    }
-    let whole = composed(&path).into_owned();
-    let is_there = |path: &str| std::fs::symlink_metadata(workdir.join(path)).is_ok();
-    let are_two = is_there(&path) && is_there(&whole) && !same_file(&workdir.join(&path), &workdir.join(&whole));
-    if are_two { path } else { whole }
+    let whole = typed(&path, composes, is_known).into_owned();
+    if whole == path || is_another_file(&workdir.join(&path), &workdir.join(&whole)) { path } else { whole }
 }
 
 #[cfg(test)]
@@ -310,6 +394,22 @@ mod tests {
         assert_eq!(composed("e\u{301}.txt"), "\u{e9}.txt");
         assert_eq!(composed("\u{e9}.txt"), "\u{e9}.txt");
         assert_ne!(composed("\u{c9}"), composed("e\u{301}"));
+    }
+
+    #[test]
+    fn a_typed_name_is_put_together_on_a_mac_with_the_setting_on_only() {
+        let (pieces, whole) = ("the\u{65}\u{301}me/x", "the\u{e9}me/x");
+        for is_a_mac in [true, false] {
+            for setting in [Some(true), Some(false), None] {
+                let composes = puts_together(setting, is_a_mac);
+                assert_eq!(composes, is_a_mac && setting == Some(true));
+                let expected = if composes { whole } else { pieces };
+                assert_eq!(typed(pieces, composes, |_| false), expected, "{is_a_mac} {setting:?}");
+                // one that was read stays, and so does one in one piece
+                assert_eq!(typed(pieces, composes, |name| name == pieces), pieces);
+                assert_eq!(typed(whole, composes, |_| false), whole);
+            }
+        }
     }
 
     #[cfg(unix)]

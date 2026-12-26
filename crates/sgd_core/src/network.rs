@@ -265,6 +265,9 @@ impl Git {
             Flavour::Tracked(progress) => progress,
             Flavour::Plain => None,
         };
+        let branch = &*self.branch_name(location, branch);
+        let first_remote = first_remote.map(|name| self.remote_name(location, name, false));
+        let first_remote = first_remote.as_deref();
         crate::network_retry::repeating(cancel, progress, |progress| {
             self.push_once(location, branch, first_remote, flavour.reporting(progress), cancel, authentication)
         })

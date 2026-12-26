@@ -221,6 +221,29 @@ fn a_long_notice_trims_and_its_button_stays_whole_beside_it_at_the_minimum_windo
     assert!(undo.size.width >= gpui::px(30.), "the button stays whole: {undo:?}");
 }
 
+/// A notice with a short form says that where it has no room, and itself where it has; the tooltip and a screen reader
+/// get the notice.
+#[sgd_selfcheck_macros::view_test]
+fn a_notice_without_room_gives_way_to_its_short_form(cx: &mut TestAppContext) {
+    let (_sandbox, mut view) = open(cx, "status_short_notice");
+    view.cx.simulate_resize(gpui::size(gpui::px(1040.), gpui::px(608.)));
+    let operations = operations(&mut view);
+    let long = "Downloaded 1 LFS file, 1 not downloaded. The server does not have the content of plan-2.bin";
+    for (notice, button, short_shown) in [("Downloaded 1 LFS file", false, false), (long, true, true)] {
+        let actions = if button { vec![NoticeAction::new("Download LFS files", |_, _| {})] } else { Vec::new() };
+        view.cx.update(|_, cx| {
+            operations.update(cx, |tracker, cx| {
+                tracker.show_notice(Some(notice.into()), actions, cx);
+                tracker.shorten_notice(notice, "1 not downloaded", cx);
+            })
+        });
+        view.settle();
+        assert_eq!(view.bounds("status:short").is_some(), short_shown, "{notice}");
+        let tree = A11yTree::of(&mut view.cx);
+        assert!(tree.outline().contains(notice), "{}", tree.outline());
+    }
+}
+
 #[sgd_selfcheck_macros::view_test]
 fn two_notice_buttons_stay_whole_beside_a_trimmed_text_at_the_minimum_window(cx: &mut TestAppContext) {
     let (_sandbox, mut view) = open(cx, "status_two_buttons");

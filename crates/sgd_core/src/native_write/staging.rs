@@ -267,12 +267,10 @@ pub(crate) fn smudge_racy_entries(txn: &mut IndexTxn, git: &Git, operation: &str
     let Ok(converter) = names.converter(operation) else { return Ok(()) };
     let converter = converter.without_safecrlf();
     let ids = txn.ids;
-    txn.smudge_racy(&mut |repo, index, path, bytes, entry| {
-        // Nothing converts a file without a CR and without `$Id`: Git stores it as it is, so the attributes of its
-        // path need not be read (that costs about a millisecond a path)
-        if !bytes.contains(&b'\r') && !bytes.windows(3).any(|window| window == b"$Id") {
-            return ids.hash(ObjectType::Blob, &bytes).ok();
-        }
+    // Nothing converts a file without a CR and without `$Id`: Git stores it as it is, so the attributes of its path need
+    // not be read (that costs about a millisecond a path)
+    let as_it_is = |bytes: &[u8]| !bytes.contains(&b'\r') && !bytes.windows(3).any(|window| window == b"$Id");
+    txn.smudge_racy(&as_it_is, &mut |repo, index, path, bytes, entry| {
         // (the attributes are asked by text: an entry whose name is none is marked, and is read again later)
         let path = std::str::from_utf8(path).ok()?;
         let workdir = repo.workdir()?;

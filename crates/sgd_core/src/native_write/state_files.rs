@@ -6,7 +6,22 @@ use std::io::{Error, ErrorKind, Result};
 use std::path::Path;
 
 /// What stays, and why.
-type Left = Vec<(String, Error)>;
+struct Stays {
+    name: String,
+    error: Error,
+    /// A folder has the name of the file: nothing shows by it, and the next operation cannot write its own there.
+    is_folder: bool,
+}
+
+type Left = Vec<Stays>;
+
+/// The files of a cherry-pick of one commit, or of the commit where several stopped.
+const OF_A_PICK: [&str; 4] = ["CHERRY_PICK_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_HEAD"];
+
+/// What is over, as the sentences say it.
+pub(super) const PICK: &str = "cherry-pick";
+pub(super) const ABORT: &str = "abort of the cherry-pick";
+pub(super) const SKIP: &str = "skip of the commit";
 
 /// `MERGE_HEAD` first: the others show nothing without it.
 const OF_A_MERGE: [&str; 5] = ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_RR", "MERGE_LABELS"];
@@ -36,56 +51,129 @@ fn retried(path: &Path, remove: impl Fn(&Path) -> Result<()>) -> Result<()> {
     }
 }
 
-fn clear(folder: &Path, names: &[&str]) -> Left {
-    let gone =
-        |name: &&str| Some((name.to_string(), retried(&folder.join(name), |path| std::fs::remove_file(path)).err()?));
-    names.iter().filter_map(gone).collect()
+/// A folder of its own: no link to one, and no junction (which the standard library calls a link too).
+fn is_folder(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+}
+
+fn is_link(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// Takes away the file or the link `path`, and never what a link leads to.
+fn remove_entry(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        // (a link to a folder, or a junction, goes as a folder does, without what is behind it)
+        if path.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink_dir()) {
+            return std::fs::remove_dir(path);
+        }
+    }
+    std::fs::remove_file(path)
+}
+
+/// `folder_too`: how a folder goes that has the name of one of the files.
+fn clear(folder: &Path, names: &[&str], folder_too: fn(&Path) -> Result<()>) -> Left {
+    let stays = |name: &&str| {
+        let path = folder.join(name);
+        let error = retried(&path, |path| if is_folder(path) { folder_too(path) } else { remove_entry(path) }).err()?;
+        Some(Stays { name: name.to_string(), error, is_folder: is_folder(&path) })
+    };
+    names.iter().filter_map(stays).collect()
 }
 
 /// The merge is over, by a commit or because there was nothing to join.
 pub(super) fn end_merge(git_dir: &Path) -> Option<String> {
-    notice("merge", clear(git_dir, &OF_A_MERGE))
+    notice("merge", clear(git_dir, &OF_A_MERGE, |path| std::fs::remove_file(path)))
 }
 
 /// The message prepared for a commit that is made by now. `operation`: `merge`, `cherry-pick`, or `commit`.
 pub(super) fn end_message(git_dir: &Path, name: &str, operation: &str) -> Option<String> {
-    notice(operation, clear(git_dir, &[name]))
+    notice(operation, clear(git_dir, &[name], |path| std::fs::remove_file(path)))
 }
 
-/// A cherry-pick of several commits is over, and what it made stays.
-pub(super) fn end_sequence(git_dir: &Path) -> Option<String> {
-    let folder = git_dir.join("sequencer");
-    let (shows, rest) = OF_A_SEQUENCE.split_at(2);
-    let mut left = clear(&folder, shows);
-    if !left.iter().any(|(name, _)| name == "todo") {
-        left.extend(clear(&folder, rest));
+/// A pick is over: committed, skipped or taken back. `what`: [`PICK`], [`SKIP`] or [`ABORT`].
+pub(super) fn end_pick(git_dir: &Path, what: &str) -> Option<String> {
+    // (a damaged one may be an empty folder: Git replaces that too)
+    notice(what, clear(git_dir, &OF_A_PICK, |path| std::fs::remove_dir(path)))
+}
+
+/// A cherry-pick of several commits is over: what it made stays ([`PICK`]), or was taken back ([`ABORT`]).
+pub(super) fn end_sequence(git_dir: &Path, what: &str) -> Option<String> {
+    notice(what, clear_sequence(git_dir))
+}
+
+/// Whether a link has the name of the folder of a cherry-pick of several commits: its files would be written behind it.
+pub(super) fn sequence_is_a_link(git_dir: &Path) -> bool {
+    is_link(&git_dir.join("sequencer"))
+}
+
+/// Takes away the folder of a cherry-pick that could not be written whole. What is left of it: nothing, something that shows
+/// nothing, or the list, by which a cherry-pick shows as in progress.
+pub(super) fn withdraw_sequence(git_dir: &Path) -> Withdrawn {
+    let left = clear_sequence(git_dir);
+    match left.first() {
+        None => Withdrawn::Whole,
+        Some(first) if first.name == "sequencer/todo" => Withdrawn::Shows,
+        Some(_) => Withdrawn::Folder,
     }
-    // (one that is a link, or no folder, is not gone into)
+}
+
+pub(super) enum Withdrawn {
+    Whole,
+    Folder,
+    Shows,
+}
+
+fn clear_sequence(git_dir: &Path) -> Left {
+    let folder = git_dir.join("sequencer");
+    // What is behind a link is not the app's: only the link goes, and nothing shows by it any more. Git 2.56.1 empties the folder
+    // there of everything, says "could not remove '.git/sequencer'", fails, and leaves the link (test
+    // `nothing_goes_behind_a_link_in_the_place_of_the_sequencer_folder`).
+    if !is_folder(&folder) {
+        let gone = if is_link(&folder) { retried(&folder, remove_entry) } else { Ok(()) };
+        return gone
+            .err()
+            .map(|error| Stays { name: "sequencer".to_string(), error, is_folder: false })
+            .into_iter()
+            .collect();
+    }
+    let (shows, rest) = OF_A_SEQUENCE.split_at(2);
+    // (Abort is the way out of what is damaged: a folder in the place of a file goes, with what is in it)
+    let whole = |path: &Path| std::fs::remove_dir_all(path);
+    let mut left = clear(&folder, shows, whole);
+    if !left.iter().any(|stays| stays.name == "todo") {
+        left.extend(clear(&folder, rest, whole));
+    }
     if left.is_empty()
         && let Err(error) = retried(&folder, |path| std::fs::remove_dir_all(path))
     {
-        left.push(("sequencer".to_string(), error));
+        left.push(Stays { name: "sequencer".to_string(), error, is_folder: false });
     }
-    for (name, _) in &mut left {
-        if name != "sequencer" {
-            *name = format!("sequencer/{name}");
-        }
+    for stays in left.iter_mut().filter(|stays| stays.name != "sequencer") {
+        stays.name = format!("sequencer/{}", stays.name);
     }
-    notice("cherry-pick", left)
+    left
 }
 
-/// One sentence for all of them: the file, and what follows from it.
-fn notice(operation: &str, left: Left) -> Option<String> {
-    let (first, error) = left.first()?;
-    let names = left.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
-    let abort_goes_back = left.iter().any(|(name, _)| name == "sequencer/abort-safety");
-    let follows = match first.as_str() {
+/// One sentence for all of them: what is over, the file, and what follows from it.
+fn notice(what: &str, left: Left) -> Option<String> {
+    let first = left.first()?;
+    let names = left.iter().map(|stays| stays.name.as_str()).collect::<Vec<_>>().join(", ");
+    // (after an abort there is nothing more to take back)
+    let abort_goes_back = what != ABORT && left.iter().any(|stays| stays.name == "sequencer/abort-safety");
+    let shown = if first.name == "MERGE_HEAD" { "merge" } else { PICK };
+    let follows = match first.name.as_str() {
+        _ if first.is_folder => {
+            "so the next cherry-pick or merge stops until the folder of that name is removed".to_string()
+        }
         "sequencer/todo" if abort_goes_back => "so the cherry-pick still shows as in progress. Close the program that has it \
                                                 open and remove the folder sequencer there yourself: Abort would take the \
                                                 commits back"
             .to_string(),
-        "MERGE_HEAD" | "sequencer/todo" => format!(
-            "so the {operation} still shows as in progress. Close the program that has it open, then choose Abort: that only \
+        "MERGE_HEAD" | "CHERRY_PICK_HEAD" | "sequencer/todo" => format!(
+            "so the {shown} still shows as in progress. Close the program that has it open, then choose Abort: that only \
              ends the display, and the commits stay"
         ),
         "MERGE_MSG" | "SQUASH_MSG" => "so its text is offered for the next commit".to_string(),
@@ -95,7 +183,7 @@ fn notice(operation: &str, left: Left) -> Option<String> {
         _ => "where it does no harm".to_string(),
     };
     Some(format!(
-        "The {operation} is done, but {names} could not be removed from the Git folder ({}), {follows}.",
-        super::path_removal::reason(error)
+        "The {what} is done, but {names} could not be removed from the Git folder ({}), {follows}.",
+        super::path_removal::reason(&first.error)
     ))
 }

@@ -389,7 +389,8 @@ impl Git {
         // (the status has read the index after the same write, and keeps what it read. A split index names another file, and a
         // sparse one has folders for entries.)
         let ids = Format::of(&repo).map_err(|error| fatal(&error))?;
-        let read = self.engine().indexes.read(&location.git_directory.join("index"), ids);
+        let read =
+            self.engine().indexes.read_unless(&location.git_directory.join("index"), ids, &|| cancel.is_cancelled());
         let whole = read.filter(|index| !index.has_extension("link") && !index.has_extension("sdir"));
         cancel.check()?;
         let (files, _) = match &whole {

@@ -372,6 +372,9 @@ const TOLD: &[(&str, &str)] = &[
     // (the commit was made: picked again it is empty)
     ("cherry_pick", "is now empty"),
     ("continue_cherry_pick", "You are currently cherry-picking"),
+    // (over already, and only the prepared message is left)
+    ("skip_cherry_pick", "No cherry-pick is in progress."),
+    ("abort_cherry_pick", "no cherry-pick or revert in progress"),
     // (HEAD has moved: the table asks for the undo of the commit that is the last one now)
     ("undo_commit", "done"),
     ("abort_merge", "more would be lost than you confirmed: shared.txt"),
@@ -413,4 +416,48 @@ fn a_write_that_is_killed_can_be_made_again_or_says_what_is_left() {
     let wrong: Vec<&String> = report.iter().filter(|line| line.starts_with('!')).collect();
     assert!(wrong.is_empty(), "{} of {}:\n{wrong:#?}", wrong.len(), report.len());
     assert!(only.is_some() || report.len() > rows.len() * 2, "{} steps", report.len());
+}
+
+/// A kill between the making of a lock and its record in the owner file: nothing proves whose lock it is, so it stays, and
+/// the person reads which files, in which folder (this one is a linked worktree's), when to remove them, and that is enough.
+#[test]
+fn the_locks_that_a_killed_switch_leaves_are_named_with_their_folder_and_removing_them_is_enough() {
+    if std::env::var(TASK).is_ok() {
+        return;
+    }
+    let whole = Scene::new(Kind::FilesSha1, "whole");
+    let output = in_a_process("switch", "", &whole.fixture.sandbox.root);
+    assert_eq!(lines_of(&output, "ANSWER|"), ["done"], "{output:?}");
+    let switched = |scene: &Scene| {
+        let status = ask(&scene.fixture.side, &["status", "--porcelain=v2", "--branch", "--untracked-files=all"]);
+        (status, files(&scene.fixture.side).len())
+    };
+    for (step, named) in [
+        ("switch-owner:HEAD.lock", &["HEAD.lock", "sgd-switch-owner"][..]),
+        ("switch-owner:index.lock", &["HEAD.lock", "index.lock", "sgd-switch-owner"]),
+    ] {
+        let scene = Scene::new(Kind::FilesSha1, "locks");
+        let root = &scene.fixture.sandbox.root;
+        let had = belongings(&scene);
+        let output = in_a_process("switch", step, root);
+        assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{step}: {output:?}");
+        let said = lines_of(&in_a_process("switch", "", root), "ANSWER|").pop().unwrap();
+        let folder = PathBuf::from(ask(&scene.fixture.side, &["rev-parse", "--absolute-git-dir"]).trim());
+        for part in [
+            "Another program is using this repository",
+            "nothing was changed",
+            &format!("({} exist)", named.join(" and ")),
+            "no other window of this app, terminal or editor is working in this repository",
+            &format!("remove those files from the folder {}.", folder.display()),
+        ] {
+            assert!(said.contains(part), "{step}: {part}: {said}");
+        }
+        named.iter().for_each(|name| std::fs::remove_file(folder.join(name)).unwrap());
+        assert_eq!(lines_of(&in_a_process("switch", "", root), "ANSWER|"), ["done"], "{step}");
+        assert_eq!(switched(&scene), switched(&whole), "{step}");
+        let holds = belongings(&scene);
+        let kept = belongings(&whole);
+        let lost: Vec<_> = had.intersection(&kept).filter(|id| !holds.contains(*id)).collect();
+        assert!(lost.is_empty(), "{step}: {lost:?}");
+    }
 }

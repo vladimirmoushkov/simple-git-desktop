@@ -76,7 +76,7 @@ impl UiBounds {
         self.0.borrow_mut().scopes.pop();
     }
 
-    fn record(&self, id: SharedString, bounds: Bounds<Pixels>) {
+    pub(crate) fn record(&self, id: SharedString, bounds: Bounds<Pixels>) {
         let mut probes = self.0.borrow_mut();
         let owner = probes.scopes.last().copied();
         probes.entries.insert(id, (owner, bounds));

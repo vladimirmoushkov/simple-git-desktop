@@ -112,6 +112,8 @@ struct git_packbuilder {
 	size_t window_size;
 
 	unsigned int nr_threads; /* nr of threads to use */
+	bool list_unchecked; /* Simple Git Desktop: README.md, patch 98 */
+	bool list_any_copy; /* Simple Git Desktop: the same patch; a damaged object is looked for elsewhere, or named */
 
 	/* Simple Git Desktop */
 	int config_threads; /* pack.threads, or -1 */

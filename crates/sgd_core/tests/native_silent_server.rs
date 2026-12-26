@@ -303,6 +303,23 @@ fn cancel_ends_a_wait_on_a_silent_server_at_once() {
     table(&ALL, true);
 }
 
+/// Whether what the system still takes after the server has stopped reading comes once, or again and again.
+#[test]
+#[ignore = "a question to one system: run it with --ignored"]
+fn a_silent_push_with_several_limits() {
+    let _serial = serial();
+    repositories();
+    for limit in [3, 8, 12, 20] {
+        for _ in 0..2 {
+            let (error, took, later) = run(At::Middle, "push", Duration::from_secs(limit), false);
+            println!(
+                "LIMIT {limit} s: ended after {took:?} (progress until {later:?}): {}",
+                format!("{error:#}").lines().next().unwrap()
+            );
+        }
+    }
+}
+
 /// How long a fetch of a pack of 50 MB takes, over http and https, beside Git's: to compare two states of the engine.
 #[test]
 #[ignore = "a measurement, not a check: run it with --ignored"]

@@ -1404,6 +1404,7 @@ pub(crate) fn switch_branch_in_round(
         let error = halfway(format!("the index could not be changed ({})", error.message()));
         return Err(config_text::with_left(stop(&mut hooks, error), &left));
     }
+    txn.remember_trees_of(target_id);
     let rewritten = match txn.commit_if_changed() {
         Ok(rewritten) => rewritten,
         Err(error) => {

@@ -116,7 +116,10 @@ Choose another folder, or change that rule and add the submodule again."
         // what a killed add of the same submodule left: it is gone on with
         let unfinished = crate::submodule_unfinished::is_ours(&gitdir, &realrepo);
         let mut placed = false;
-        if unfinished && folder.symlink_metadata().is_ok_and(|metadata| metadata.is_dir()) {
+        if unfinished
+            && folder.symlink_metadata().is_ok_and(|metadata| metadata.is_dir())
+            && !crate::submodule_clone::behind_a_link(&worktree, relative)
+        {
             let (folder, gitdir) = (full_path(&folder), full_path(&gitdir));
             let pointer = pointer_to(&gitdir, &folder);
             crate::submodule_unfinished::clear_pointer(&folder, &pointer, true);

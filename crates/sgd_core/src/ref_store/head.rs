@@ -69,7 +69,7 @@ impl HeadLock {
         match super::lock_file::create_exclusive(&lock) {
             Ok(file) => drop(file),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(super::lock_error(operation, "HEAD.lock"));
+                return Err(crate::native_write::lock_error_in(admin, operation, "HEAD.lock"));
             }
             Err(e) => return Err(git_error(format!("fatal: unable to create HEAD.lock: {e}"), 128)),
         }

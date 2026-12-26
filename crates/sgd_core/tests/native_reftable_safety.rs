@@ -557,6 +557,103 @@ fn a_merging_that_fails_after_the_write_is_no_failed_write() {
 
 // ----------------------------------------------------------------------------------------- between the two stores
 
+/// What is known of the lock of `name` and of `name` itself: by the name, by opening it, and in the folder's list. Then
+/// every other lock of the folder.
+#[cfg(unix)]
+fn look(folder: &Path, name: &str) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let tell = |data: std::io::Result<std::fs::Metadata>| match data {
+        Ok(data) => {
+            let age = data.modified().ok().and_then(|time| time.elapsed().ok());
+            let (inode, links, mode) = (data.ino(), data.nlink(), data.mode());
+            format!("inode {inode}, links {links}, mode {mode:o}, size {}, age {age:?}", data.len())
+        }
+        Err(error) => error.to_string(),
+    };
+    let one = |name: &str| {
+        let path = folder.join(name);
+        let opened = std::fs::File::open(&path).and_then(|file| file.metadata());
+        format!("{name}: by name [{}], opened [{}]", tell(std::fs::symlink_metadata(&path)), tell(opened))
+    };
+    let lock = format!("{name}.lock");
+    let mut listed: Vec<String> =
+        std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+    listed.sort();
+    let mut said = format!("{} {}, listed {}; {}", folder.display(), one(&lock), listed.contains(&lock), one(name));
+    for other in listed.iter().filter(|other| other.ends_with(".lock") && **other != lock) {
+        said.push_str(&format!("; {}", one(other)));
+    }
+    said
+}
+
+/// The same meeting without libgit2 and without a reftable: one thread creates a lock and gives it the name of the file,
+/// the other tries to create the lock all the while. When both are done no lock may be there.
+#[cfg(unix)]
+#[test]
+fn probe_a_lock_that_was_renamed_is_free_again() {
+    use std::io::Write;
+    use std::time::Instant;
+    let limit = std::env::var("SGD_PROBE_SECONDS").ok().and_then(|text| text.parse().ok()).unwrap_or(1);
+    let sandbox = Sandbox::new("safety_probe");
+    let folder = sandbox.path(&["store"]);
+    std::fs::create_dir_all(&folder).unwrap();
+    let (list, lock) = (folder.join("list"), folder.join("list.lock"));
+    let create = || std::fs::File::options().write(true).create_new(true).open(&lock);
+    let (started, mut rounds, mut met, mut bad) = (Instant::now(), 0u64, 0u64, 0u64);
+    while started.elapsed().as_secs() < limit && bad < 20 {
+        rounds += 1;
+        let (over, held, refused) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+        met += std::thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                while !held.load(Ordering::SeqCst) {
+                    std::hint::spin_loop()
+                }
+                while !over.load(Ordering::Relaxed) {
+                    if rounds.is_multiple_of(2) && lock.exists() {
+                        refused.store(true, Ordering::SeqCst);
+                    }
+                    if create().is_ok() {
+                        std::fs::remove_file(&lock).unwrap();
+                        return 1;
+                    }
+                    refused.store(true, Ordering::SeqCst);
+                }
+                0
+            });
+            write!(create().unwrap(), "{rounds}").unwrap();
+            held.store(true, Ordering::SeqCst);
+            // the other one is trying when the name goes
+            while !refused.load(Ordering::SeqCst) {
+                std::hint::spin_loop()
+            }
+            std::fs::rename(&lock, &list).unwrap();
+            // longer than any program holds a lock here, so that the other one can have it
+            let until = Instant::now();
+            while !other.is_finished() && until.elapsed().as_millis() < 500 {}
+            over.store(true, Ordering::Relaxed);
+            other.join().unwrap()
+        });
+        let text = std::fs::read_to_string(&list).unwrap();
+        assert_eq!(text, rounds.to_string(), "the list is another file; {}", look(&folder, "list"));
+        if std::fs::symlink_metadata(&lock).is_ok() {
+            bad += 1;
+            let found = Instant::now();
+            println!("round {rounds}: {}", look(&folder, "list"));
+            println!("round {rounds}: creating says {:?}", create().map(|_| ()));
+            std::fs::write(folder.join("neighbour"), "").unwrap();
+            println!("round {rounds}: with a new neighbour: {}", look(&folder, "list"));
+            while std::fs::symlink_metadata(&lock).is_ok() && found.elapsed().as_secs() < 25 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            println!("round {rounds}: after {:?}: {}", found.elapsed(), look(&folder, "list"));
+            println!("round {rounds}: removing says {:?}; {}", std::fs::remove_file(&lock), look(&folder, "list"));
+        }
+    }
+    println!("{rounds} rounds, the other one had the lock in {met}, {bad} left a lock");
+    assert!(met * 2 > rounds, "the two hardly met");
+    assert_eq!(bad, 0, "a lock is there that nobody holds");
+}
+
 /// The shared store is written, the linked worktree's cannot be: its folder becomes read-only in between. This is timed by
 /// the lock of the shared list: it is free for a moment after the first store is written, and whoever takes it then makes
 /// the batch wait before it merges tables and goes on to the second store. The moment is short, and a busy computer misses
@@ -565,6 +662,7 @@ fn a_merging_that_fails_after_the_write_is_no_failed_write() {
 #[test]
 fn a_batch_that_stops_between_the_stores_says_what_is_written() {
     use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
     let sandbox = Sandbox::new("safety_partly");
     let (main, ids) = repository(&sandbox, "repo", 60);
     let linked = sandbox.path(&["linked"]);
@@ -581,8 +679,14 @@ fn a_batch_that_stops_between_the_stores_says_what_is_written() {
     };
     let mut partly = 0;
     let mut turn = 0;
-    while partly < 3 && turn < 5_000 {
+    let started = Instant::now();
+    let seconds = |name: &str| std::env::var(name).ok().and_then(|text| text.parse::<u64>().ok()).unwrap_or(0);
+    let (at_least, hold_before, hold_after) =
+        (seconds("SGD_PROBE_SECONDS"), seconds("SGD_PROBE_HOLD_BEFORE"), seconds("SGD_PROBE_HOLD_AFTER"));
+    while (partly < 3 && turn < 5_000) || started.elapsed().as_secs() < at_least {
         turn += 1;
+        let step = AtomicUsize::new(0);
+        let begun = Instant::now();
         let (old, new) = (ids[(turn - 1) % ids.len()], ids[turn % ids.len()]);
         let (before, lines) = (own_list(), head_log());
         let edits = [
@@ -591,12 +695,32 @@ fn a_batch_that_stops_between_the_stores_says_what_is_written() {
         ];
         let over = AtomicBool::new(false);
         let applied = std::thread::scope(|scope| {
+            // the locks of a turn that takes long, while it does
+            scope.spawn(|| {
+                let mut next = 1;
+                while !over.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                    if begun.elapsed().as_secs() >= next {
+                        next += 4;
+                        let step = step.load(Ordering::SeqCst);
+                        println!("turn {turn}, after {:?}, helper {step}", begun.elapsed());
+                        println!("  shared {}", look(&store_of(&main), "tables.list"));
+                        println!("  own {}", look(&own, "tables.list"));
+                    }
+                }
+            });
             scope.spawn(|| {
                 while !shared_lock.exists() && !over.load(Ordering::Relaxed) {}
+                step.store(1, Ordering::SeqCst);
                 while !over.load(Ordering::Relaxed) {
                     if std::fs::File::options().write(true).create_new(true).open(&shared_lock).is_ok() {
+                        step.store(2, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_secs(hold_before));
                         set_mode(0o555);
+                        step.store(3, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_secs(hold_after));
                         std::fs::remove_file(&shared_lock).unwrap();
+                        step.store(4, Ordering::SeqCst);
                         return;
                     }
                 }
@@ -609,6 +733,17 @@ fn a_batch_that_stops_between_the_stores_says_what_is_written() {
             applied
         });
         set_mode(0o755);
+        if applied.is_err() || begun.elapsed().as_secs() >= 1 {
+            for wait in [0, 100, 1_000, 5_000] {
+                std::thread::sleep(Duration::from_millis(wait));
+                let at = format!(
+                    "turn {turn} ended after {:?} with {applied:?}, helper {step:?}, {wait} ms on",
+                    begun.elapsed()
+                );
+                println!("{at}: shared {}", look(&store_of(&main), "tables.list"));
+                println!("{at}: own {}", look(&own, "tables.list"));
+            }
+        }
         let applied = applied.unwrap();
         assert_eq!(locks_in(&store_of(&main)), Vec::<PathBuf>::new(), "turn {turn}");
         // nobody can remove a file from a folder that has become read-only: a write that was stopped there leaves the

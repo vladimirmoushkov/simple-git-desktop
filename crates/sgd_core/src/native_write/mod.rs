@@ -304,6 +304,8 @@ pub struct LockHeld {
     pub operation: String,
     /// The lock file that exists, as a path inside the repository.
     pub lock: String,
+    /// The folder it is in, where that is known: in a linked worktree a person would look in the wrong one.
+    pub folder: Option<std::path::PathBuf>,
 }
 
 impl LockHeld {
@@ -315,9 +317,17 @@ impl LockHeld {
     /// What to do about a lock that nobody holds any more.
     pub(crate) fn advice(&self) -> String {
         let (what, is) = if self.lock.contains(" and ") { ("those files", "they are") } else { ("that file", "it is") };
+        let remove = match &self.folder {
+            // (as this system writes a path, without the separator at its end)
+            Some(folder) => {
+                let folder: std::path::PathBuf = folder.components().collect();
+                format!("remove {what} from the folder {}", folder.display())
+            }
+            None => format!("remove {what}"),
+        };
         format!(
             "If {is} still there after a minute, and no other window of this app, terminal or editor is working in this \
-             repository, a program that ended has left {what} behind: remove {what}."
+             repository, a program that ended has left {what} behind: {remove}."
         )
     }
 }
@@ -402,7 +412,13 @@ pub(crate) fn partial_error(operation: &str, detail: impl Into<String>) -> anyho
 }
 
 pub(crate) fn lock_error(operation: &str, lock: impl Into<String>) -> anyhow::Error {
-    anyhow::Error::new(LockHeld { operation: operation.to_string(), lock: lock.into() })
+    anyhow::Error::new(LockHeld { operation: operation.to_string(), lock: lock.into(), folder: None })
+}
+
+/// [`lock_error`] for a lock in the Git folder `git_dir`.
+pub(crate) fn lock_error_in(git_dir: &std::path::Path, operation: &str, lock: impl Into<String>) -> anyhow::Error {
+    let folder = Some(git_dir.to_path_buf());
+    anyhow::Error::new(LockHeld { operation: operation.to_string(), lock: lock.into(), folder })
 }
 
 /// Refuses, before `operation` changes anything, when another program holds the lock of one of the state files `names`
@@ -410,7 +426,7 @@ pub(crate) fn lock_error(operation: &str, lock: impl Into<String>) -> anyhow::Er
 pub(crate) fn state_files_free(git_dir: &std::path::Path, operation: &str, names: &[&str]) -> anyhow::Result<()> {
     let held = names.iter().map(|name| format!("{name}.lock"));
     match held.into_iter().find(|lock| std::fs::symlink_metadata(git_dir.join(lock)).is_ok()) {
-        Some(lock) => Err(lock_error(operation, lock)),
+        Some(lock) => Err(lock_error_in(git_dir, operation, lock)),
         None => Ok(()),
     }
 }

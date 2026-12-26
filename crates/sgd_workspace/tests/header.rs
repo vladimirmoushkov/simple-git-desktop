@@ -2695,7 +2695,9 @@ fn download_lfs_files_has_a_button_while_there_is_something_to_get(cx: &mut Test
                 assert_eq!(header.notice(cx).as_deref(), Some("Downloaded 1 LFS file"), "{what}")
             }
             Case::Cancelled => {
-                assert_eq!(header.notice(cx).as_deref(), Some("Cancelled. The files that arrived stay."), "{what}")
+                assert_eq!(header.notice(cx).as_deref(), Some("Cancelled. The files that arrived stay."), "{what}");
+                let short = header.operations.read_with(cx, |o, _| o.notice_short().cloned());
+                assert_eq!(short.as_deref(), Some("Download cancelled"), "{what}")
             }
             _ => {}
         }

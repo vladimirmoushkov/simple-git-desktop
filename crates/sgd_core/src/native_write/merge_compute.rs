@@ -86,6 +86,14 @@ fn refuse<T>(reason: &'static str, detail: impl Into<String>) -> std::result::Re
     Err(Refusal { reason, detail: detail.into(), advice: None })
 }
 
+/// A folder that cannot be read: what is in it may change the answer, so it isn't taken for an empty one.
+const UNREAD: &str = "a folder cannot be read";
+
+fn unread<T>(error: &git2::Error) -> std::result::Result<T, Refusal> {
+    let detail = format!("a folder of the two sides cannot be read ({})", error.message());
+    Err(Refusal { reason: UNREAD, detail, advice: Some(LOOK_FOR_DAMAGE) })
+}
+
 /// [`refuse`] where Git would stop too.
 fn refuse_as_git<T>(
     reason: &'static str,
@@ -550,10 +558,14 @@ fn mentions_merge(text: &str) -> bool {
 
 /// The first attributes file (any `.gitattributes` of the trees, `info/attributes`, the user's and the system's file) whose
 /// text (bytes: a comment in another encoding hides no rule) `mentions` something of interest.
-fn scan_attributes(repo: &Repository, trees: &[&Tree<'_>], mentions: fn(&str) -> bool) -> Option<String> {
+fn scan_attributes(
+    repo: &Repository,
+    trees: &[&Tree<'_>],
+    mentions: fn(&str) -> bool,
+) -> std::result::Result<Option<String>, git2::Error> {
     for tree in trees {
         let mut hit: Option<String> = None;
-        let _ = tree.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
+        let walked = tree.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
             if entry.name().ok() == Some(".gitattributes")
                 && entry.kind() == Some(git2::ObjectType::Blob)
                 && let Some(text) = blob_text(repo, entry.id())
@@ -565,15 +577,16 @@ fn scan_attributes(repo: &Repository, trees: &[&Tree<'_>], mentions: fn(&str) ->
             git2::TreeWalkResult::Ok
         });
         if hit.is_some() {
-            return hit;
+            return Ok(hit);
         }
+        walked?;
     }
     let info = repo.path().join("info").join("attributes");
     let common = repo.commondir().join("info").join("attributes");
     let read = |path: &std::path::Path| std::fs::read(path).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
     for path in [info, common] {
         if read(&path).is_some_and(|text| mentions(&text)) {
-            return Some("info/attributes".to_string());
+            return Ok(Some("info/attributes".to_string()));
         }
     }
     let mut files = crate::config_context::active_attribute_files();
@@ -583,18 +596,18 @@ fn scan_attributes(repo: &Repository, trees: &[&Tree<'_>], mentions: fn(&str) ->
             Ok(file) => files = files.into_iter().filter(|(_, own)| !own).chain([(file, true)]).collect(),
             Err(error) if error.code() == git2::ErrorCode::NotFound => {}
             // Git may find the file (another user's folder, a name that is not UTF-8)
-            Err(_) => return Some("core.attributesFile, which cannot be followed here, perhaps".to_string()),
+            Err(_) => return Ok(Some("core.attributesFile, which cannot be followed here, perhaps".to_string())),
         }
     }
     if files.iter().any(|(file, _)| read(file).is_some_and(|text| mentions(&text))) {
-        return Some("the attributes file".to_string());
+        return Ok(Some("the attributes file".to_string()));
     }
-    None
+    Ok(None)
 }
 
 /// The attributes file that sets `conflict-marker-size`, for a merge that ends in a conflict: the markers here have Git's
 /// usual size. Our own tree, the merged files and the files outside are looked at.
-pub(super) fn marker_size_attribute(repo: &Repository, computed: &Computed) -> Option<String> {
+pub(super) fn marker_size_attribute(repo: &Repository, computed: &Computed) -> Result<Option<String>> {
     let mentions = |text: &str| {
         text.lines().map(str::trim).any(|line| {
             !line.starts_with('#')
@@ -610,15 +623,16 @@ pub(super) fn marker_size_attribute(repo: &Repository, computed: &Computed) -> O
             first_with_attribute(repo, others, "conflict-marker-size")
         })
     {
-        return Some(format!("an attributes file (for {})", path_text(path)));
+        return Ok(Some(format!("an attributes file (for {})", path_text(path))));
     }
-    scan_attributes(repo, &trees, mentions).or_else(|| {
+    let found = scan_attributes(repo, &trees, mentions).map_err(|e| super::fatal(&e))?;
+    Ok(found.or_else(|| {
         let mut files =
             computed.entries.iter().filter(|e| e.path.split(|b| *b == b'/').next_back() == Some(b".gitattributes"));
         files
             .find(|entry| blob_text(repo, entry.id).is_some_and(|text| mentions(&text)))
             .map(|entry| String::from_utf8_lossy(&entry.path).into_owned())
-    })
+    }))
 }
 
 /// An `ident` or `filter` attribute (set, unset or given a value).
@@ -649,7 +663,7 @@ fn refuse_merge_attributes(
     if !needs_content_merge(mine, theirs) {
         return Ok(());
     }
-    let Some(what) = scan_attributes(repo, trees, mentions_merge) else { return Ok(()) };
+    let Some(what) = scan_attributes(repo, trees, mentions_merge).or_else(|e| unread(&e))? else { return Ok(()) };
     refuse(
         "attributes",
         format!("the attributes file {what} sets how files are merged, which is not followed for these files"),
@@ -1572,10 +1586,9 @@ fn path_text(path: &[u8]) -> String {
     String::from_utf8_lossy(path).into_owned()
 }
 
-fn files_under(tree: &Tree<'_>, repo: &Repository, folder: &[u8]) -> BTreeSet<Vec<u8>> {
+fn files_under(tree: &Tree<'_>, folder: &[u8]) -> std::result::Result<BTreeSet<Vec<u8>>, git2::Error> {
     let mut files = BTreeSet::new();
-    let _ = repo;
-    let _ = tree.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
+    tree.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
         if entry.kind() != Some(git2::ObjectType::Tree) {
             let mut name = root.as_bytes().to_vec();
             name.extend_from_slice(entry.name_bytes());
@@ -1584,13 +1597,12 @@ fn files_under(tree: &Tree<'_>, repo: &Repository, folder: &[u8]) -> BTreeSet<Ve
             }
         }
         git2::TreeWalkResult::Ok
-    });
-    files
+    })?;
+    Ok(files)
 }
 
 /// Renames of one side that moved folders, against what the other side added.
 fn refuse_directory_renames(
-    repo: &Repository,
     base: &Tree<'_>,
     moved: &Side,
     moved_tree: &Tree<'_>,
@@ -1616,8 +1628,8 @@ fn refuse_directory_renames(
     }
     for folder in old_folders {
         // the folder is gone on the side that moved it when none of its base files is left there
-        let left = files_under(moved_tree, repo, &folder);
-        let in_base = files_under(base, repo, &folder);
+        let left = files_under(moved_tree, &folder).or_else(|e| unread(&e))?;
+        let in_base = files_under(base, &folder).or_else(|e| unread(&e))?;
         if in_base.is_empty() || !left.is_empty() {
             continue;
         }
@@ -1686,7 +1698,7 @@ fn refuse_renormalized_changes(
     mine: &Side,
     theirs: &Side,
 ) -> std::result::Result<(), Refusal> {
-    if let Some(name) = scan_attributes(repo, trees, mentions_conversion) {
+    if let Some(name) = scan_attributes(repo, trees, mentions_conversion).or_else(|e| unread(&e))? {
         return refuse(
             "settings: merge.renormalize",
             format!("the setting merge.renormalize is on, and {name} sets ident or a filter"),
@@ -1951,9 +1963,9 @@ fn rename_meets(b: &Side, src: &[u8], dst: &[u8]) -> &'static str {
     }
 }
 
-fn gitlink_paths(tree: &Tree<'_>) -> BTreeMap<Vec<u8>, Oid> {
+fn gitlink_paths(tree: &Tree<'_>) -> std::result::Result<BTreeMap<Vec<u8>, Oid>, Refusal> {
     let mut out = BTreeMap::new();
-    let _ = tree.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
+    let walked = tree.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
         if entry.filemode() == 0o160000 {
             let mut name = root.as_bytes().to_vec();
             name.extend_from_slice(entry.name_bytes());
@@ -1961,11 +1973,12 @@ fn gitlink_paths(tree: &Tree<'_>) -> BTreeMap<Vec<u8>, Oid> {
         }
         git2::TreeWalkResult::Ok
     });
-    out
+    walked.or_else(|e| unread(&e))?;
+    Ok(out)
 }
 
 fn refuse_submodule_changes(base: &Tree<'_>, ours: &Tree<'_>, theirs: &Tree<'_>) -> std::result::Result<(), Refusal> {
-    let (b, o, t) = (gitlink_paths(base), gitlink_paths(ours), gitlink_paths(theirs));
+    let (b, o, t) = (gitlink_paths(base)?, gitlink_paths(ours)?, gitlink_paths(theirs)?);
     let paths: BTreeSet<&Vec<u8>> = b.keys().chain(o.keys()).chain(t.keys()).collect();
     for path in paths {
         let (vb, vo, vt) = (b.get(path), o.get(path), t.get(path));
@@ -2109,7 +2122,7 @@ fn refuse_case_collisions(repo: &Repository, trees: &[&Tree<'_>]) -> std::result
     let mut seen: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for tree in trees {
         let mut clash: Option<String> = None;
-        let _ = tree.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
+        let walked = tree.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
             let mut name = root.as_bytes().to_vec();
             name.extend_from_slice(entry.name_bytes());
             let folded = String::from_utf8_lossy(&name).to_lowercase();
@@ -2128,6 +2141,7 @@ fn refuse_case_collisions(repo: &Repository, trees: &[&Tree<'_>]) -> std::result
         if let Some(name) = clash {
             return refuse("case", format!("'{name}' differs from another path only in capitals"));
         }
+        walked.or_else(|e| unread(&e))?;
     }
     Ok(())
 }
@@ -2561,7 +2575,7 @@ fn conflicting_bases(repo: &Repository, computed: &Computed, depth: u16) -> Resu
             return refused(path, "conflicts, and its name is not readable text");
         }
     }
-    if let (Some(path), Some(file)) = (computed.conflicts.first(), marker_size_attribute(repo, computed)) {
+    if let (Some(path), Some(file)) = (computed.conflicts.first(), marker_size_attribute(repo, computed)?) {
         return refused(path, &format!("conflicts, and {file} sets conflict-marker-size, which is not followed here"));
     }
     let labels = Labels::for_bases(depth, computed.bases.first().copied(), computed.bases.len() > 1, 7);
@@ -2624,6 +2638,7 @@ fn compute_reading(
             {
                 if let Err(refusal) = check
                     && !skip.contains(&refusal.reason)
+                    && refusal.reason != UNREAD
                 {
                     return Ok(Some(Err(refusal)));
                 }
@@ -2704,10 +2719,10 @@ fn compute_reading(
         return Ok(Some(Err(refusal)));
     }
     if settings.renames && settings.directory_renames {
-        if let Err(refusal) = refuse_directory_renames(repo, base_tree, &mine, our_tree, &theirs_side, skip) {
+        if let Err(refusal) = refuse_directory_renames(base_tree, &mine, our_tree, &theirs_side, skip) {
             return Ok(Some(Err(refusal)));
         }
-        if let Err(refusal) = refuse_directory_renames(repo, base_tree, &theirs_side, their_tree, &mine, skip) {
+        if let Err(refusal) = refuse_directory_renames(base_tree, &theirs_side, their_tree, &mine, skip) {
             return Ok(Some(Err(refusal)));
         }
     }

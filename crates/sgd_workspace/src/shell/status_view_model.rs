@@ -222,7 +222,8 @@ impl StatusViewModel {
             mode,
             idle_text,
             has_notice: notice.is_some(),
-            idle_short: notice.as_ref().zip(session).and_then(|(notice, session)| {
+            idle_short: tracker.notice_short().cloned().or_else(|| {
+                let (notice, session) = notice.as_ref().zip(session)?;
                 let long = unread_notice(&session.status)?;
                 (long == notice.as_ref()).then(|| unread_short(&session.status)).flatten().map(SharedString::from)
             }),

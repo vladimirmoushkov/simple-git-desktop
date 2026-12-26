@@ -121,7 +121,7 @@ pub(crate) fn follows(
     if wishes.copies && follows.as_ref().is_some_and(|follows| follows.merges.iter().any(String::is_empty)) {
         // (Git writes an empty `merge`, which names nothing: a8)
         let why = format!(
-            "the fetch rule that writes {reference} names no branch of the remote (':{reference}'); nothing was changed"
+            "the remote's fetch setting for {reference} names no branch of the remote (':{reference}'); nothing was changed"
         );
         return Err(unsupported_error(operation, why));
     }

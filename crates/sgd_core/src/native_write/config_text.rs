@@ -587,6 +587,30 @@ pub fn unset_all(text: &str, key: &str) -> std::result::Result<Option<String>, S
     Document::read(text).map(|document| document.without(key)).map_err(|bad| bad.to_string())
 }
 
+/// The files that the configuration text `bytes` includes by a path that counts from its own folder. Err when Git would not
+/// read the text.
+pub(crate) fn relative_includes(bytes: &[u8]) -> std::result::Result<Vec<String>, String> {
+    let text = decode(bytes);
+    let document = Document::read(&text).map_err(|bad| bad.to_string())?;
+    let is_relative = |path: &&str| {
+        let has_drive = cfg!(windows) && path.as_bytes().get(1) == Some(&b':');
+        !path.is_empty() && !has_drive && !path.starts_with(['/', '~']) && !path.starts_with("%(prefix)")
+    };
+    Ok(document.includes().filter(is_relative).map(str::to_string).collect())
+}
+
+/// The settings `bytes` of one checkout (`config.worktree`) as a new worktree gets them from Git: without
+/// `core.worktree`, and without `core.bare` when that `is_bare`.
+pub(crate) fn settings_for_a_new_worktree(bytes: &[u8], is_bare: bool) -> std::result::Result<Vec<u8>, String> {
+    let mut text = decode(bytes);
+    for key in std::iter::once("core.worktree").chain(is_bare.then_some("core.bare")) {
+        if let Some(without) = unset_all(&text, key)? {
+            text = without;
+        }
+    }
+    Ok(encode(&text))
+}
+
 /// The value of `key` in the file at `file` alone, without the files it includes. None when it is not set there.
 pub(super) fn value_in(file: &Path, key: &str) -> Result<Option<String>> {
     let wanted = Key::parse(key)?;
@@ -621,6 +645,18 @@ mod tests {
     use super::*;
 
     const TEXT: &str = "# top\n[branch.x]\n\tdotted = 1\n[branch \"x\"] rebase\n[branch \"x\"]\n\tremote = origin ; c\n  # inner\n\tmerge = refs/heads/x\n[Branch \"x\"]\n\textra=1\n[core]\n\tbare = false\n";
+
+    /// Git 2.56.1 copies the settings of one checkout without `core.worktree`, and `core.bare` only when it is false.
+    #[test]
+    fn a_new_worktree_gets_no_setting_that_speaks_of_the_other_checkout() {
+        let text = b"[core]\n\tworktree = /a\n\tbare = true\n\tsparseCheckout = true\n\tworktree = /b\n[user]\n\tname = \xe9\n";
+        let copy = |is_bare| settings_for_a_new_worktree(text, is_bare).unwrap();
+        assert_eq!(copy(true), b"[core]\n\tsparseCheckout = true\n[user]\n\tname = \xe9\n");
+        assert_eq!(copy(false), b"[core]\n\tbare = true\n\tsparseCheckout = true\n[user]\n\tname = \xe9\n");
+        let includes =
+            b"[include]\n\tpath = more\n\tpath = ~/x\n[includeIf \"gitdir:/a/\"]\n\tpath = ../b\n\tpath = /c\n";
+        assert_eq!(relative_includes(includes).unwrap(), ["more", "../b"]);
+    }
 
     #[test]
     fn rename_keeps_everything_else_and_moves_text_after_the_header() {

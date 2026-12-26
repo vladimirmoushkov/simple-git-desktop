@@ -383,3 +383,88 @@ fn a_dot_git_beside_or_below_a_name_that_was_looked_at_is_refused() {
     drop((index, repo));
     let _ = std::fs::remove_dir_all(folder);
 }
+
+/// A name that a tree has twice is found wherever the two stand, in Git's order (where a folder comes as if its name
+/// ended with a slash, so a file `a`, `a.b` and a folder `a` are in order) and out of it: every row of up to four
+/// entries with these names.
+/// (libgit2 patch 98 collects the names only from where the order doesn't rule it out.) The entries read are those written.
+#[test]
+fn a_name_that_a_tree_has_twice_is_found_wherever_it_stands() {
+    const NAMES: [&str; 9] = ["a", "a-", "a.b", "a/", "a0", "aa", "ab", "b", "\u{e9}"];
+    const MODES: [&str; 4] = ["100644", "40000", "120000", "160000"];
+    let sandbox = Sandbox::new("names_twice");
+    let repo = git2::Repository::open(sandbox.init("repo")).unwrap();
+    let id = "1".repeat(40);
+    let (mut sound, mut refused) = (0, 0);
+    for (length, modes) in [(1, 4), (2, 4), (3, 4), (4, 2)] {
+        let kinds = NAMES.len() * modes;
+        let odb = git2::Odb::new().unwrap();
+        let memory = odb.add_new_mempack_backend(1000).unwrap();
+        repo.set_odb(&odb).unwrap();
+        for number in 0..kinds.pow(length) {
+            let row: Vec<(&str, &str)> = (0..length)
+                .map(|place| number / kinds.pow(place) % kinds)
+                .map(|kind| (MODES[kind / NAMES.len()], NAMES[kind % NAMES.len()]))
+                .collect();
+            let tree: Vec<u8> = row.iter().flat_map(|(mode, name)| entry(mode, name, &id)).collect();
+            let written = odb.write(git2::ObjectType::Tree, &tree).unwrap();
+            let twice = (1..row.len()).any(|at| row[..at].iter().any(|(_, name)| *name == row[at].1));
+            match repo.find_tree(written) {
+                Ok(tree) => {
+                    assert!(!twice, "{row:?} was read");
+                    let read: Vec<(String, Vec<u8>)> = tree
+                        .iter()
+                        .map(|entry| (format!("{:o}", entry.filemode_raw()), entry.name_bytes().to_vec()))
+                        .collect();
+                    let whole: Vec<(String, Vec<u8>)> =
+                        row.iter().map(|(mode, name)| (mode.to_string(), name.as_bytes().to_vec())).collect();
+                    assert_eq!(read, whole);
+                    sound += 1;
+                }
+                Err(error) => {
+                    assert!(twice && error.message().contains("duplicate entries"), "{row:?}: {error}");
+                    refused += 1;
+                }
+            }
+            if number % 10_000 == 9_999 {
+                memory.reset().unwrap();
+            }
+        }
+    }
+    println!("EVIDENCE|{sound} trees were read, {refused} have a name twice");
+    assert!(sound > 80_000 && refused > 40_000, "{sound} {refused}");
+}
+
+/// The mode of an entry is read as before: up to six octal digits and a space, and longer ones that begin with zeros.
+#[test]
+fn a_mode_of_a_tree_is_read_or_refused() {
+    let sandbox = Sandbox::new("tree_modes");
+    let repo = git2::Repository::open(sandbox.init("repo")).unwrap();
+    let odb = repo.odb().unwrap();
+    for (mode, read) in [
+        ("100644", Some(0o100644)),
+        ("040000", Some(0o40000)),
+        ("40000", Some(0o40000)),
+        ("0100644", Some(0o100644)),
+        ("0000100644", Some(0o100644)),
+        ("177777", Some(0o177777)),
+        ("0", Some(0)),
+        ("200000", None),
+        ("777777", None),
+        ("1006440", None),
+        ("100648", None),
+        ("10064x", None),
+        ("", None),
+        (" 100644", None),
+        ("-1", None),
+    ] {
+        let bytes = entry(mode, "a", &"1".repeat(40));
+        let id = odb.write(git2::ObjectType::Tree, &bytes).unwrap();
+        let found = repo.find_tree(id).ok().map(|tree| tree.get(0).unwrap().filemode_raw());
+        assert_eq!(found, read, "{mode:?}");
+    }
+    for bytes in [&b"1"[..], b"100644", b"100644 ", b"100644 a", b"100644 a\0", b"100644 a\x0012345", b"100644 \x00"] {
+        let id = odb.write(git2::ObjectType::Tree, bytes).unwrap();
+        assert!(repo.find_tree(id).is_err(), "{bytes:?}");
+    }
+}

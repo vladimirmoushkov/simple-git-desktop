@@ -2594,7 +2594,7 @@ pub(super) fn parallel_ticking<T: Sync, R: Send, S>(
 /// [`parallel_ticking`] where a worker takes `chunk` consecutive items at a time (the items of a move are in path
 /// order, so a chunk is mostly whole folders: the worker's folder cache is hit, and two workers rarely make the same
 /// folder).
-pub(super) fn parallel_chunked<T: Sync, R: Send, S>(
+pub(crate) fn parallel_chunked<T: Sync, R: Send, S>(
     items: &[T],
     stop: &AtomicBool,
     init: impl Fn() -> S + Sync,

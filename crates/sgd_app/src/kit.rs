@@ -373,6 +373,7 @@ pub struct MiddleText {
     trim: Trim,
     family: &'static str,
     instead: Option<SharedString>,
+    instead_probe: Option<SharedString>,
 }
 
 pub fn middle_text(text: impl Into<SharedString>, color: Hsla) -> MiddleText {
@@ -384,6 +385,7 @@ pub fn middle_text(text: impl Into<SharedString>, color: Hsla) -> MiddleText {
         trim: Trim::Middle,
         family: UI_FONT,
         instead: None,
+        instead_probe: None,
     }
 }
 
@@ -414,6 +416,11 @@ impl MiddleText {
         self.instead = Some(short);
         self
     }
+    /// Records the bounds under `id` while the short text is the one shown (view tests).
+    pub fn probe_instead(mut self, id: impl Into<SharedString>) -> Self {
+        self.instead_probe = Some(id.into());
+        self
+    }
     pub fn family(mut self, family: &'static str) -> Self {
         self.family = family;
         self
@@ -425,6 +432,15 @@ impl MiddleText {
     pub fn weight(mut self, weight: gpui::FontWeight) -> Self {
         self.weight = weight;
         self
+    }
+    /// `instead` where the whole text has no room in `width`.
+    fn shown(&self, window: &Window, width: Pixels) -> &SharedString {
+        match &self.instead {
+            Some(short) if shape(window, &self.text, px(self.font_size), &self.font(), self.color).width > width => {
+                short
+            }
+            _ => &self.text,
+        }
     }
     fn font(&self) -> gpui::Font {
         let mut font = gpui::font(self.family);
@@ -474,11 +490,16 @@ impl Element for MiddleText {
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _: &mut (),
-        _: &mut Window,
-        _: &mut App,
+        window: &mut Window,
+        cx: &mut App,
     ) {
+        if let Some(id) = &self.instead_probe
+            && self.shown(window, bounds.size.width) != &self.text
+        {
+            UiBounds::of(cx).record(id.clone(), bounds);
+        }
     }
 
     fn paint(
@@ -493,10 +514,7 @@ impl Element for MiddleText {
     ) {
         let font = self.font();
         let size = px(self.font_size);
-        let text = match &self.instead {
-            Some(short) if shape(window, &self.text, size, &font, self.color).width > bounds.size.width => short,
-            _ => &self.text,
-        };
+        let text = self.shown(window, bounds.size.width);
         let line = middle_trim(window, text, bounds.size.width, size, &font, self.color, self.trim);
         let line_height = px((self.font_size * 1.3).round());
         let _ = line.paint(bounds.origin, line_height, gpui::TextAlign::Left, None, window, cx);

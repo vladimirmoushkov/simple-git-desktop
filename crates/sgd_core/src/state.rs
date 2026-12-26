@@ -83,6 +83,8 @@ pub(crate) struct State {
     gates: Mutex<HashMap<String, Arc<Gate>>>,
     waiters: Mutex<HashMap<String, usize>>,
     holders: Mutex<HashMap<String, String>>,
+    /// The checkouts for which an operation gets large files and is not done yet.
+    getting: Mutex<Vec<Getting>>,
     pub(crate) unpushed: Mutex<HashMap<String, UnpushedEntry>>,
     pub(crate) authors: Mutex<HashMap<String, (i64, i64, ConfiguredAuthor)>>,
     /// The gitlinks of the last indexes read (`GitRepository.Submodules.cs`).
@@ -100,6 +102,42 @@ impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("State")
     }
+}
+
+/// An operation that has let the write lock go to download what it needs, and begins again after that.
+struct Getting {
+    git_directory: PathBuf,
+    worktree: Option<PathBuf>,
+    write: WriteKind,
+}
+
+/// The operation is over, however it ended.
+struct Got<'a> {
+    state: &'a State,
+    git_directory: PathBuf,
+}
+
+impl Drop for Got<'_> {
+    fn drop(&mut self) {
+        let mut getting = self.state.getting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        getting.retain(|one| one.git_directory != self.git_directory);
+    }
+}
+
+/// One folder has one such name, however it was written.
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn still_getting(other: &Getting, place: &str) -> anyhow::Error {
+    crate::process::git_error(
+        format!(
+            "Large files (Git LFS) are still being downloaded in {place}, to {}. Wait until that is done or cancel it, and try \
+             again. Nothing was changed.",
+            other.write.name()
+        ),
+        1,
+    )
 }
 
 /// Keys compare ignoring case on Windows, as the C# dictionaries do (`OperatingSystem.IsWindows()`).
@@ -222,19 +260,51 @@ impl Git {
     }
 
     /// The same for an operation that writes files and may first need large files from a server ([`crate::lfs::bring`]): it runs
-    /// again from its start when they are here. The download holds the lock too. (To let other writes go on meanwhile, only the
-    /// two calls here change places.)
+    /// again from its start when they are here. The lock is free during the download: staging, a commit, a fetch go on, and the
+    /// next run looks at everything anew. Another operation of this kind in the same checkout is refused meanwhile, and so is
+    /// taking the checkout away ([`Git::refuse_while_getting`]).
     pub(crate) fn in_write_lock_with_large_files<T>(
         &self,
         location: &RepositoryLocation,
         write: WriteKind,
         cancel: &Cancel,
         progress: Option<&dyn Fn(crate::progress::Progress)>,
-        action: impl FnMut(crate::lfs::bring::Round<'_>) -> Result<T>,
+        mut action: impl FnMut(crate::lfs::bring::Round<'_>) -> Result<T>,
     ) -> Result<T> {
-        self.in_write_lock_with_progress(location, write, cancel, progress, None, || {
-            crate::lfs::bring::rounds(self, location, progress, cancel, action)
+        let state = &self.inner.state;
+        // (a new worktree is no part of this checkout)
+        let is_of_this_checkout = write != WriteKind::AddWorktree;
+        let mut own = None;
+        crate::lfs::bring::rounds(self, location, progress, cancel, |round| {
+            self.in_write_lock_with_progress(location, write, cancel, progress, None, || {
+                let key = real(&location.git_directory);
+                if is_of_this_checkout && own.is_none() {
+                    let getting = state.getting.lock().unwrap();
+                    if let Some(other) = getting.iter().find(|other| other.git_directory == key) {
+                        return Err(still_getting(other, "this checkout"));
+                    }
+                }
+                let done = action(round);
+                // (before the lock is free: the next one that gets it has to see this)
+                if is_of_this_checkout && own.is_none() && done.as_ref().is_err_and(crate::lfs::bring::ends_with_a_list)
+                {
+                    let worktree = location.worktree_path.clone();
+                    state.getting.lock().unwrap().push(Getting { git_directory: key.clone(), worktree, write });
+                    own = Some(Got { state, git_directory: key });
+                }
+                done
+            })
         })
+    }
+
+    /// Before the worktree at `path` is removed or moved, under the write lock.
+    pub(crate) fn refuse_while_getting(&self, path: &Path) -> Result<()> {
+        let path = real(path);
+        let getting = self.inner.state.getting.lock().unwrap();
+        match getting.iter().find(|other| other.worktree.as_deref().is_some_and(|worktree| real(worktree) == path)) {
+            Some(other) => Err(still_getting(other, "that worktree")),
+            None => Ok(()),
+        }
     }
 
     /// True while a write holds the repository's write lock (for tests and diagnostics).

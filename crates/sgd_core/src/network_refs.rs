@@ -1062,9 +1062,8 @@ pub(crate) fn apply_with_hooks(
             return Err(stop(
                 crate::process::unsupported_error(
                     "fetch",
-                    "two references differ only in capitals or in how an accent is written, which can be one file here, and a \
-                     reference-transaction hook is active, which this engine \
-                     does not announce as Git does; nothing was changed",
+                    "two branches or tags differ only in capitals or in how an accent is written, which can be one file here, \
+                     and this app cannot run the reference-transaction hook for that; nothing was changed",
                 ),
                 0,
             ));

@@ -246,3 +246,91 @@ fn read_node(bytes: &[u8], at: &mut usize, above: &[u8], id_len: usize, nodes: &
     }
     Some(())
 }
+
+/// `index` without its cache of trees.
+fn without_trees(index: &[u8]) -> Vec<u8> {
+    let sha256 = index.len() > 32 && index.ends_with(&sha2::Sha256::digest(&index[..index.len() - 32]));
+    let end = index.len() - if sha256 { 32 } else { 20 };
+    let Some(at) = index[..end].windows(4).rposition(|name| name == b"TREE") else { return index.to_vec() };
+    let after = at + 8 + number(index, at + 4).expect("a size") as usize;
+    let mut out = [&index[..at], &index[after..end]].concat();
+    let sum = if sha256 { sha2::Sha256::digest(&out).to_vec() } else { sha1::Sha1::digest(&out).to_vec() };
+    out.extend(sum);
+    out
+}
+
+fn copy_folder(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
+        let (source, target) = (entry.path(), to.join(entry.file_name()));
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            copy_folder(&source, &target);
+        } else if kind.is_file() {
+            std::fs::copy(&source, &target).unwrap();
+        } else {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(std::fs::read_link(&source).unwrap(), &target).unwrap();
+        }
+    }
+}
+
+/// Git in a copy that may lack objects: whether it ended well, and what it said.
+fn ask_git(dir: &Path, args: &[&str]) -> (bool, String) {
+    let mut command = std::process::Command::new(&super::environment().git);
+    command.arg("-C").arg(dir).args(args).env("LC_ALL", "C").env("GIT_CONFIG_NOSYSTEM", "1");
+    let output = command.output().expect("start git");
+    let said = [output.stdout, output.stderr].concat();
+    (output.status.success(), String::from_utf8_lossy(&said).into_owned())
+}
+
+/// What `git fsck` finds.
+fn faults(dir: &Path) -> Vec<String> {
+    let (is_well, said) = ask_git(dir, &["fsck", "--full", "--no-dangling", "--no-progress"]);
+    let mut found: Vec<String> = said.lines().map(str::to_string).collect();
+    if !is_well && found.is_empty() {
+        found.push("it failed without a word".to_string());
+    }
+    found
+}
+
+/// Commits what is staged in a copy of `dir`, by `commit`: a new file when there is nothing, and with conflicts what the files
+/// hold. The commit has the tree that Git makes of the index, with what the index remembers of its trees and without it, and
+/// `git fsck` finds nothing that it did not find before.
+#[track_caller]
+pub fn assert_next_commit(dir: &Path, commit: impl FnOnce(&Path) -> Result<(), String>) {
+    assert_right(dir);
+    let name = dir.file_name().expect("a name").to_string_lossy();
+    let copy = dir.with_file_name(format!("{name}-committed"));
+    let _ = std::fs::remove_dir_all(&copy);
+    copy_folder(dir, &copy);
+    // (a hook of the test may refuse a commit)
+    super::run(&copy, &["config", "core.hooksPath", "no-hooks"]);
+    // (where HEAD has a tree that is not in the store, Git cannot say it: those tests have something staged)
+    let staged = ask_git(&copy, &["diff", "--cached", "--raw", "--no-ext-diff"]).1;
+    if !super::run(&copy, &["ls-files", "--unmerged"]).is_empty() {
+        super::run(&copy, &["add", "--all", "--force", "--sparse"]);
+    } else if staged.is_empty() {
+        std::fs::write(copy.join("next-commit.txt"), "next\n").unwrap();
+        super::run(&copy, &["add", "--force", "--sparse", "next-commit.txt"]);
+    }
+    let index = git_folder(&copy).expect("a repository").join("index");
+    let bytes = std::fs::read(&index).unwrap();
+    let faults_before = faults(&copy);
+    commit(&copy).unwrap_or_else(|error| panic!("{name}: the commit: {error}"));
+    // (before Git writes a tree: that would put in what the commit left out. A repository that lacked an object may lack it
+    // still.)
+    let wrong: Vec<String> = faults(&copy).into_iter().filter(|line| !faults_before.contains(line)).collect();
+    assert!(wrong.is_empty(), "{name}: git fsck after the commit: {wrong:#?}");
+    let made = super::run(&copy, &["rev-parse", "HEAD^{tree}"]);
+    let other = index.with_file_name("index-of-the-test");
+    // (Git makes no tree of a file whose blob is missing: such an index can only be asked for the trees that it knows)
+    let makes_trees = !faults_before.iter().any(|line| line.starts_with("missing blob"));
+    let indexes = [("as it is", bytes.clone()), ("without its trees", without_trees(&bytes))];
+    for (what, bytes) in indexes.into_iter().take(if makes_trees { 2 } else { 1 }) {
+        std::fs::write(&other, bytes).unwrap();
+        let tree = super::run_with(&[("GIT_INDEX_FILE", &other.to_string_lossy())], &copy, &["write-tree"]);
+        assert_eq!(made, tree, "{name}: the commit has another tree than Git makes of the index {what}");
+    }
+    let _ = std::fs::remove_dir_all(&copy);
+}

@@ -339,7 +339,10 @@ twins! {
 
 #[test]
 fn with_sha256_names() {
-    common::these_with_sha256_names(&["a_commit_holds", "the_next_write", "a_missing"], &[]);
+    common::these_with_sha256_names(
+        &["a_commit_holds", "the_next_write", "a_missing", "a_switch_leaves", "a_merge_a_pick"],
+        &[],
+    );
 }
 
 /// Deletes the object that `name` names.
@@ -417,6 +420,329 @@ fn a_missing_object_ends_the_commit_when_git_ends_it() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+fn commit_next(d: &Path) -> Result<(), String> {
+    let done = native_dated(LATER).commit(&location(d), "next", None, None, &Cancel::new());
+    done.map_err(|error| format!("{error:#}"))
+}
+
+/// A switch in both copies of what `build` and `edit` make, then a commit: the index knows the trees that Git's knows, and the
+/// commit has the tree of its entries.
+fn switch_and_commit(name: &str, edit: impl Fn(&Path), branch: &str) {
+    let sandbox = Sandbox::new("switch_then_commit");
+    let pair = Pair::empty(&sandbox);
+    pair.both(|d| edit(d));
+    let git = git_try(&pair.git, &["switch", "-q", branch]);
+    assert!(git.ok(), "{name}: {}", git.text());
+    let ours = native_dated(LATER).switch(&location(&pair.native), branch, None, &Cancel::new());
+    ours.unwrap_or_else(|error| panic!("{name}: {error:#}"));
+    assert_knows_what_git_does(&pair, name);
+    let entries = |d: &Path| git_ok(d, &["ls-files", "-s", "-v"]);
+    assert_eq!(entries(&pair.native), entries(&pair.git), "{name}");
+    common::cache_tree::assert_next_commit(&pair.native, commit_next);
+}
+
+/// The other writes that move the working folder to a tree: a fast-forward, a real merge, a pick, one that is not committed, and a
+/// pull. They remember fewer trees than Git (docs/ARCHITECTURE.md), and none that is wrong: the next commit has the tree of its
+/// entries, also after a merge or a pick that stopped at a conflict, once that is resolved.
+#[test]
+fn a_commit_after_a_merge_a_pick_and_a_pull_has_the_tree_of_its_entries() {
+    fn merge_ahead(git: &Git, d: &Path) {
+        merge(git, d, "ahead");
+    }
+    fn pick_only(git: &Git, d: &Path) {
+        let id = git_ok(d, &["rev-parse", "side"]).trim().to_string();
+        let options = CherryPickOptions { record_origin: false, no_commit: true, ..Default::default() };
+        git.cherry_pick(&location(d), &[id], &options, None, &Cancel::new()).unwrap();
+    }
+    fn pull(git: &Git, d: &Path) {
+        git.pull(&location(d), None).unwrap();
+    }
+    type Row = (&'static str, fn(&Path), fn(&Git, &Path), bool);
+    let rows: [Row; 7] = [
+        ("fast-forward", |d| dated_git(d, &["merge", "-q", "--ff-only", "ahead"]), merge_ahead, true),
+        ("merge", |d| dated_git(d, &["merge", "-q", "--no-edit", "side"]), |git, d| merge(git, d, "side"), false),
+        ("pick", |d| dated_git(d, &["cherry-pick", "side"]), |git, d| pick(git, d, "side"), false),
+        ("pick, not committed", |d| dated_git(d, &["cherry-pick", "--no-commit", "side"]), pick_only, true),
+        ("pull", |d| dated_git(d, &["pull", "-q", "--ff-only"]), pull, true),
+        ("merge with a conflict", |d| dated_git(d, &["merge", "-q", "clash"]), |git, d| merge(git, d, "clash"), false),
+        ("pick with a conflict", |d| dated_git(d, &["cherry-pick", "clash"]), |git, d| pick(git, d, "clash"), false),
+    ];
+    let nothing: fn(&Path) = |_| {};
+    let changed: fn(&Path) = |d| write(d, "dir/sub/c.txt", "changed\n");
+    let staged: fn(&Path) = |d| {
+        write(d, "dir/sub/c.txt", "staged\n");
+        git_ok(d, &["add", "."]);
+    };
+    for (name, git, ours, may_be_staged) in rows {
+        for (work, prepare) in [("nothing", nothing), ("a change", changed), ("something staged", staged)] {
+            if work == "something staged" && !may_be_staged {
+                continue;
+            }
+            let what = format!("{name}, {work} under way");
+            let sandbox = Sandbox::new("trees_after_other_writes");
+            let pair = Pair::empty(&sandbox);
+            pair.both(|d| {
+                build(d, false);
+                git_ok(d, &["switch", "-q", "-c", "ahead"]);
+                write(d, "other/d.txt", "ahead\n");
+                write(d, "new/file", "ahead\n");
+                git_ok(d, &["add", "."]);
+                git_dated_ok(d, T0 + 40, &["commit", "-q", "-m", "ahead"]);
+                git_ok(d, &["switch", "-q", "main"]);
+                let far = d.with_file_name(format!("{}-far", d.file_name().unwrap().to_string_lossy()));
+                git_ok(d, &["clone", "-q", "--bare", ".", &far.to_string_lossy()]);
+                git_ok(&far, &["update-ref", "refs/heads/main", "refs/heads/ahead"]);
+                git_ok(d, &["remote", "add", "origin", &far.to_string_lossy()]);
+                git_ok(d, &["fetch", "-q"]);
+                git_ok(d, &["branch", "-q", "--set-upstream-to=origin/main"]);
+                prepare(d);
+            });
+            let before = head_id(&pair.native);
+            git(&pair.git);
+            ours(&native_dated(LATER), &pair.native);
+            let entries = |d: &Path| git_ok(d, &["ls-files", "-s"]);
+            assert_eq!(entries(&pair.native), entries(&pair.git), "{what}");
+            let is_stopped = name.ends_with("with a conflict");
+            let moves = !is_stopped && !name.ends_with("not committed");
+            assert_eq!(head_id(&pair.native) != before, moves, "{what}");
+            common::cache_tree::assert_next_commit(&pair.native, commit_next);
+        }
+    }
+}
+
+/// What a person has under way when they switch.
+#[test]
+fn a_commit_after_a_switch_with_work_under_way_has_what_is_staged() {
+    type Edit = fn(&Path);
+    let edits: [(&str, Edit); 9] = [
+        ("nothing", |_| {}),
+        ("staged", |d| {
+            write(d, "dir/sub/c.txt", "staged\n");
+            git_ok(d, &["add", "."]);
+        }),
+        ("staged and changed again", |d| {
+            write(d, "dir/sub/c.txt", "staged\n");
+            git_ok(d, &["add", "."]);
+            write(d, "dir/sub/c.txt", "again\n");
+        }),
+        ("changed", |d| write(d, "dir/sub/c.txt", "changed\n")),
+        ("added with -N in a folder that changes", |d| {
+            write(d, "other/later.txt", "later\n");
+            git_ok(d, &["add", "-N", "other/later.txt"]);
+        }),
+        ("added with -N, and a staged file", |d| {
+            write(d, "dir/later.txt", "later\n");
+            git_ok(d, &["add", "-N", "dir/later.txt"]);
+            write(d, "dir/sub/new.txt", "new\n");
+            git_ok(d, &["add", "dir/sub/new.txt"]);
+        }),
+        ("deleted in the index", |d| {
+            git_ok(d, &["rm", "-q", "--cached", "dir/sub/c.txt"]);
+        }),
+        ("deleted", |d| {
+            git_ok(d, &["rm", "-q", "dir/sub/c.txt"]);
+        }),
+        ("marked", |d| {
+            git_ok(d, &["update-index", "--skip-worktree", "dir/sub/c.txt"]);
+            git_ok(d, &["update-index", "--assume-unchanged", "other/d.txt"]);
+        }),
+    ];
+    for (name, edit) in edits {
+        for forgotten in [false, true] {
+            let prepare = |d: &Path| {
+                build(d, false);
+                edit(d);
+                if forgotten {
+                    put_cache(d, b"");
+                }
+            };
+            switch_and_commit(&format!("{name}, trees forgotten: {forgotten}"), prepare, "side");
+        }
+    }
+}
+
+/// Branches whose folders and files take each other's place, names that differ only in capitals or in how an accent is
+/// written, a mode, a link and a submodule. (Put into the commits without files, so that every system can have them.)
+#[test]
+fn a_commit_after_a_switch_between_unlike_trees_has_what_is_staged() {
+    // (`ignorecase` is what a case-insensitive system has; there two such names can't both be files, so each branch has one)
+    // (files with their texts)
+    type Files = [(&'static str, &'static str)];
+    let cases: [(&str, &Files, &Files); 9] = [
+        ("a folder becomes a file", &[("x/a", "1"), ("x/b", "2")], &[("x", "3")]),
+        ("a file becomes a folder", &[("x", "3")], &[("x/a", "1"), ("x/y/b", "2")]),
+        ("names beside a folder", &[("x/a", "1"), ("x.b", "2")], &[("x-a", "1"), ("x/a", "2"), ("x0", "3")]),
+        (
+            "a folder in other capitals",
+            &[("Folder/a", "1"), ("Folder/b", "2")],
+            &[("folder/a", "1"), ("folder/b", "2")],
+        ),
+        ("a file in other capitals", &[("f/Name", "1")], &[("f/name", "1")]),
+        ("a folder with another accent", &[("caf\u{e9}/a", "1")], &[("cafe\u{301}/a", "1"), ("cafe\u{301}/b", "2")]),
+        ("a folder that goes", &[("x/a", "1")], &[]),
+        ("nothing in common", &[("a/b/c/d", "1")], &[("e/f/g", "2"), ("e/h", "3")]),
+        ("a folder of the same files elsewhere", &[("one/a", "1"), ("one/b", "2")], &[("two/a", "1"), ("two/b", "2")]),
+    ];
+    for (name, from, to) in cases {
+        for staged in [false, true] {
+            let prepare = |d: &Path| {
+                let commit = |branch: &str, files: &[(&str, &str)]| {
+                    for (file, text) in files.iter().chain([&("keep/file", "keep")]) {
+                        write(d, file, text);
+                    }
+                    git_ok(d, &["add", "-A"]);
+                    git_dated_ok(d, T0, &["commit", "-q", "-m", branch]);
+                };
+                git_ok(d, &["config", "core.precomposeUnicode", "false"]);
+                commit("main", from);
+                git_ok(d, &["switch", "-q", "--orphan", "side"]);
+                commit("side", to);
+                git_ok(d, &["switch", "-q", "main"]);
+                if staged {
+                    write(d, "keep/staged", "staged");
+                    git_ok(d, &["add", "keep/staged"]);
+                }
+            };
+            switch_and_commit(&format!("{name}, staged: {staged}"), prepare, "side");
+        }
+    }
+}
+
+/// Both branches record a submodule that is not checked out, at two commits; one has a file in its place.
+#[test]
+fn a_commit_after_a_switch_keeps_what_is_recorded_for_a_submodule() {
+    for staged in [false, true] {
+        let prepare = |d: &Path| {
+            let record =
+                |id: &str| git_ok(d, &["update-index", "--add", "--cacheinfo", &format!("160000,{id},lib/sub")]);
+            let digits = common::id_digits();
+            write(d, "lib/file", "1");
+            write(d, "a", "1");
+            git_ok(d, &["add", "."]);
+            record(&"1".repeat(digits));
+            git_dated_ok(d, T0, &["commit", "-q", "-m", "one"]);
+            std::fs::create_dir_all(d.join("lib/sub")).unwrap();
+            git_ok(d, &["switch", "-q", "-c", "side"]);
+            record(&"2".repeat(digits));
+            write(d, "lib/file", "2");
+            git_ok(d, &["add", "lib/file"]);
+            git_dated_ok(d, T0, &["commit", "-q", "-m", "two"]);
+            git_ok(d, &["switch", "-q", "main"]);
+            if staged {
+                write(d, "a", "2");
+                git_ok(d, &["add", "a"]);
+            }
+        };
+        switch_and_commit(&format!("a submodule, staged: {staged}"), prepare, "side");
+    }
+}
+
+/// The tree of a folder that is the same in both branches is not in the store, or cannot be read. A switch does not need it, and
+/// it does not fail over it. A missing one is made again by the commit; the index never names one that was not read.
+#[test]
+fn a_switch_does_not_need_the_tree_of_a_folder_that_stays() {
+    for damaged in [false, true] {
+        for folder in ["dir", "dir/sub"] {
+            for forgotten in [false, true] {
+                let what = format!("{folder}, damaged: {damaged}, trees forgotten: {forgotten}");
+                let sandbox = Sandbox::new("switch_without_a_tree");
+                let pair = Pair::empty(&sandbox);
+                let d = pair.native.clone();
+                build(&d, false);
+                // (`main` and `near` have the same `dir`)
+                git_ok(&d, &["switch", "-q", "-c", "near"]);
+                write(&d, "other/d.txt", "near\n");
+                git_dated_ok(&d, T0 + 50, &["commit", "-q", "-am", "near"]);
+                git_ok(&d, &["switch", "-q", "main"]);
+                write(&d, "other/staged.txt", "staged\n");
+                git_ok(&d, &["add", "."]);
+                // (it puts all trees into the index)
+                git_ok(&d, &["write-tree"]);
+                let id = lose(&d, &format!("main:{folder}"));
+                if damaged {
+                    write(&git_dir(&d), &format!("objects/{}/{}", &id[..2], &id[2..]), "not an object");
+                }
+                if forgotten {
+                    put_cache(&d, b"");
+                } else {
+                    assert_eq!(remembered(&d).len(), 4);
+                }
+                let done = native_dated(LATER).switch(&location(&d), "near", None, &Cancel::new());
+                done.unwrap_or_else(|error| panic!("{what}: {error:#}"));
+                let named = remembered(&d).values().any(|(_, named)| *named == id);
+                assert_eq!(named, !forgotten, "{what}: whether the index names it");
+                if !damaged {
+                    common::cache_tree::assert_next_commit(&d, commit_next);
+                }
+            }
+        }
+    }
+}
+
+/// The blob of a file that the switch did not write is missing. In a damaged repository Git's commit after such a switch ends,
+/// as it looks at every file again (in a partial clone it does not); ours takes the folder as the branch's own commit has it.
+#[test]
+fn a_commit_after_a_switch_takes_unchanged_folders_as_the_branch_has_them() {
+    let sandbox = Sandbox::new("switch_without_a_blob");
+    let d = Pair::empty(&sandbox).native.clone();
+    build(&d, false);
+    put_cache(&d, b"");
+    lose(&d, "main:dir/sub/c.txt");
+    native_dated(LATER).switch(&location(&d), "side", None, &Cancel::new()).unwrap();
+    write(&d, "other/staged.txt", "staged\n");
+    git_ok(&d, &["add", "other/staged.txt"]);
+    common::cache_tree::assert_next_commit(&d, commit_next);
+    commit_next(&d).unwrap();
+    assert_eq!(git_ok(&d, &["rev-parse", "HEAD:dir"]), git_ok(&d, &["rev-parse", "HEAD~1:dir"]));
+}
+
+/// `main` is one commit with trees as an early Git made them.
+fn early(d: &Path) {
+    let repo = git2::Repository::open(d).unwrap();
+    // (written as it is given: neither Git nor libgit2 would make a tree with such a mode)
+    let tree = |lines: &[(&str, &str, git2::Oid)]| {
+        let line = |(mode, name, id): &(&str, &str, git2::Oid)| {
+            [format!("{mode} {name}\0").as_bytes(), id.as_bytes()].concat()
+        };
+        let bytes: Vec<u8> = lines.iter().flat_map(line).collect();
+        repo.odb().unwrap().write(git2::ObjectType::Tree, &bytes).unwrap()
+    };
+    let blob = |text: &str| repo.blob(text.as_bytes()).unwrap();
+    let sub = tree(&[("100664", "older", blob("older\n")), ("100775", "run", blob("run\n"))]);
+    let dir = tree(&[("100644", "new", blob("new\n")), ("100664", "old", blob("old\n")), ("40000", "sub", sub)]);
+    let root = tree(&[("40000", "dir", dir), ("100644", "f", blob("f\n"))]);
+    let id = git_dated_ok(d, T0, &["commit-tree", "-m", "early", &root.to_string()]);
+    git_ok(d, &["update-ref", "refs/heads/main", id.trim()]);
+    git_ok(d, &["reset", "-q", "--hard"]);
+    assert_eq!(git_ok(d, &["write-tree"]).trim(), root.to_string(), "Git's cache names the early trees");
+}
+
+/// A switch to such a commit does not leave its trees in the index, so the next commit makes them as Git makes trees now.
+#[test]
+fn a_commit_after_a_switch_to_the_trees_of_an_early_git_is_gits() {
+    let sandbox = Sandbox::new("early_switch");
+    let pair = Pair::empty(&sandbox);
+    pair.both(|d| {
+        early(d);
+        git_ok(d, &["switch", "-q", "-c", "later"]);
+        for name in ["dir/new", "dir/sub/run", "f"] {
+            write(d, name, "later\n");
+        }
+        put_cache(d, b"");
+        git_ok(d, &["add", "."]);
+        git_dated_ok(d, T0, &["commit", "-q", "-m", "later"]);
+    });
+    git_ok(&pair.git, &["switch", "-q", "main"]);
+    native_dated(LATER).switch(&location(&pair.native), "main", None, &Cancel::new()).unwrap();
+    assert_eq!([remembered(&pair.native), remembered(&pair.git)].map(|trees| trees.len()), [0, 0]);
+    pair.both(|d| write(d, "f", "changed\n"));
+    git_ok(&pair.git, &["add", "f"]);
+    stage(&native_dated(LATER), &pair.native, "f");
+    dated_git(&pair.git, &["commit", "-q", "-m", "made"]);
+    commit(&native_dated(LATER), &pair.native);
+    assert_eq!(head_id(&pair.native), head_id(&pair.git));
+}
+
 /// The trees of an early Git say 100664 where the index says 100644. Git's own cache names those trees, and they stay as
 /// they are where nothing below them changes: they are no wrong nodes.
 #[test]
@@ -425,24 +751,7 @@ fn the_trees_of_an_early_git_stay_where_nothing_changes() {
         let sandbox = Sandbox::new("early_modes");
         let pair = Pair::empty(&sandbox);
         pair.both(|d| {
-            let repo = git2::Repository::open(d).unwrap();
-            // (written as it is given: neither Git nor libgit2 would make a tree with such a mode)
-            let tree = |lines: &[(&str, &str, git2::Oid)]| {
-                let line = |(mode, name, id): &(&str, &str, git2::Oid)| {
-                    [format!("{mode} {name}\0").as_bytes(), id.as_bytes()].concat()
-                };
-                let bytes: Vec<u8> = lines.iter().flat_map(line).collect();
-                repo.odb().unwrap().write(git2::ObjectType::Tree, &bytes).unwrap()
-            };
-            let blob = |text: &str| repo.blob(text.as_bytes()).unwrap();
-            let sub = tree(&[("100664", "older", blob("older\n")), ("100775", "run", blob("run\n"))]);
-            let dir =
-                tree(&[("100644", "new", blob("new\n")), ("100664", "old", blob("old\n")), ("40000", "sub", sub)]);
-            let root = tree(&[("40000", "dir", dir), ("100644", "f", blob("f\n"))]);
-            let id = git_dated_ok(d, T0, &["commit-tree", "-m", "early", &root.to_string()]);
-            git_ok(d, &["update-ref", "refs/heads/main", id.trim()]);
-            git_ok(d, &["reset", "-q", "--hard"]);
-            assert_eq!(git_ok(d, &["write-tree"]).trim(), root.to_string(), "Git's cache names the early trees");
+            early(d);
             if !change.is_empty() {
                 write(d, change, "changed\n");
             }
@@ -465,6 +774,89 @@ fn the_trees_of_an_early_git_stay_where_nothing_changes() {
             format!("{cache}{}", snapshot(d))
         };
         assert_eq!(state(&pair.git), state(&pair.native), "'{change}' changed, stash {stash}");
+    }
+}
+
+/// The valid nodes of the index's cache: the folder, how many entries it has, and its tree.
+fn remembered(d: &Path) -> std::collections::BTreeMap<String, (usize, String)> {
+    fn below(
+        rest: &mut &[u8],
+        above: &str,
+        id_len: usize,
+        found: &mut std::collections::BTreeMap<String, (usize, String)>,
+    ) {
+        let nul = rest.iter().position(|byte| *byte == 0).unwrap();
+        let folder = format!("{above}{}/", std::str::from_utf8(&rest[..nul]).unwrap());
+        let end = rest.iter().position(|byte| *byte == b'\n').unwrap();
+        let (count, folders) = std::str::from_utf8(&rest[nul + 1..end]).unwrap().split_once(' ').unwrap();
+        *rest = &rest[end + 1..];
+        if let Ok(count) = count.parse() {
+            let id: String = rest[..id_len].iter().map(|byte| format!("{byte:02x}")).collect();
+            *rest = &rest[id_len..];
+            found.insert(folder.clone(), (count, id));
+        }
+        (0..folders.parse::<usize>().unwrap()).for_each(|_| below(rest, &folder, id_len, found));
+    }
+    let bytes = std::fs::read(git_dir(d).join("index")).unwrap();
+    let mut found = std::collections::BTreeMap::new();
+    if let Some(at) = bytes.windows(4).rposition(|name| name == b"TREE") {
+        let len = u32::from_be_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+        let mut rest = &bytes[at + 8..at + 8 + len];
+        below(&mut rest, "", common::id_digits() / 2, &mut found);
+        assert!(rest.is_empty());
+    }
+    found
+}
+
+/// Fails when the index of Git's copy has a tree that ours lacks. (Ours may have more: with something staged, Git's knows the
+/// trees up to the first folder, in the order of the paths, whose new tree is not in the store.)
+#[track_caller]
+fn assert_knows_what_git_does(pair: &Pair, what: &str) {
+    let (git, ours) = (remembered(&pair.git), remembered(&pair.native));
+    assert!(git.iter().all(|(folder, tree)| ours.get(folder) == Some(tree)), "{what}: Git's {git:?}, ours {ours:?}");
+}
+
+/// After a switch Git's index names the trees of folders that are as the branch has them, so the next commit makes none of
+/// them again. So does ours, also when its cache was wrong before.
+#[test]
+fn a_switch_leaves_the_trees_in_the_index_that_git_does() {
+    type Edit = fn(&Path);
+    fn stage_one(d: &Path, name: &str) {
+        write(d, name, "staged\n");
+        git_ok(d, &["add", name]);
+    }
+    let edits: [(&str, Edit, usize); 6] = [
+        ("nothing", |_| {}, 4),
+        ("a change that is not staged", |d| write(d, "dir/sub/c.txt", "edited\n"), 4),
+        ("a staged change", |d| stage_one(d, "dir/sub/c.txt"), 1),
+        ("a staged file in a new folder", |d| stage_one(d, "new/file"), 3),
+        ("a staged file at the top", |d| stage_one(d, "z.txt"), 3),
+        (
+            "a staged folder that is gone",
+            |d| {
+                git_ok(d, &["rm", "-q", "-r", "dir/sub"]);
+            },
+            1,
+        ),
+    ];
+    for (name, edit, known) in edits {
+        for kind in [None].into_iter().chain(WRONG.map(Some)) {
+            let sandbox = Sandbox::new("trees_after_a_switch");
+            let pair = Pair::empty(&sandbox);
+            pair.both(|d| {
+                build(d, false);
+                edit(d);
+            });
+            if let Some(kind) = kind {
+                put_cache(&pair.native, &wrong_cache(&pair.native, kind));
+            }
+            git_ok(&pair.git, &["switch", "-q", "side"]);
+            native_dated(LATER).switch(&location(&pair.native), "side", None, &Cancel::new()).unwrap();
+            assert_knows_what_git_does(&pair, &format!("{name}, the cache before: {kind:?}"));
+            assert_eq!(remembered(&pair.native).len(), known, "{name}, the cache before: {kind:?}");
+            assert_eq!(trees(&pair.native), trees(&pair.git), "{name}, the cache before: {kind:?}");
+            common::cache_tree::assert_next_commit(&pair.native, commit_next);
+        }
     }
 }
 

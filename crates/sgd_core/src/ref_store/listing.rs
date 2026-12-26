@@ -93,7 +93,10 @@ fn files_alike(common: &Path, full: &str) -> anyhow::Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let unreadable = |error: std::io::Error| {
-        crate::process::git_error(format!("fatal: the references cannot be read ({error}); nothing was changed"), 128)
+        crate::process::git_error(
+            format!("fatal: the branches and tags cannot be read ({error}); nothing was changed"),
+            128,
+        )
     };
     let mut found = vec![String::new()];
     for part in full.split('/') {

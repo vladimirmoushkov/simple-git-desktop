@@ -664,6 +664,10 @@ fn one(
             if !leftovers.is_empty() {
                 violations.push(format!("{label}: left behind: {leftovers:?}"));
             }
+            common::cache_tree::assert_next_commit(&ours, |clone| {
+                let done = git.commit(&git.open(clone).unwrap(), "next", None, None, &Cancel::new());
+                done.map_err(|error| format!("{label}: {error:#}"))
+            });
             // the index holds the size and time of each file as it is: nothing shows as modified that is not
             for line in try_git(&ours, &["diff-files", "--name-only"]).lines() {
                 let staged = try_git(&ours, &["ls-files", "--stage", "--", line]);

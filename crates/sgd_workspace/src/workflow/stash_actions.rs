@@ -27,7 +27,7 @@ use crate::dialogs::{
     CheckField, ConfirmationDialog, DialogEvent, DialogModel, DialogService, DialogState, FieldId, Form, FormModel,
     TextField,
 };
-use crate::header::{BLOCKED_BY_WRITE, CHECKOUT_CHANGED, noted};
+use crate::header::{BLOCKED_BY_WRITE, CHECKOUT_CHANGED, noted, short_notice};
 use crate::operations::{GitOperationProgress, OperationError, OperationHandle, OperationOptions, OperationTracker};
 use crate::settings::PathKeys;
 use crate::shell::TitleBarViewModel;
@@ -368,7 +368,8 @@ impl StashActions {
                 if this.same_checkout(&session, cx) {
                     this.stashes.update(cx, |stashes, cx| stashes.close(cx));
                 }
-                this.show_notice(Self::apply_notice(&title, drop, &result), cx);
+                let short = Self::apply_short(&result);
+                this.show_shortened(Self::apply_notice(&title, drop, &result), short, cx);
                 true
             })
             .unwrap_or(false)
@@ -439,6 +440,11 @@ impl StashActions {
     pub fn apply_notice(title: &str, drop: bool, result: &StashApplyResult) -> String {
         let done = Self::applied(title, drop, result);
         if result.notices.is_empty() { done } else { noted(&done, &result.notices) }
+    }
+
+    /// What a row without room says in place of [`Self::apply_notice`].
+    pub fn apply_short(result: &StashApplyResult) -> Option<SharedString> {
+        short_notice(result.conflicts.len(), 0, &result.notices)
     }
 
     fn applied(title: &str, drop: bool, result: &StashApplyResult) -> String {
@@ -587,6 +593,13 @@ impl StashActions {
             .ok();
             result
         })
+    }
+
+    fn show_shortened(&self, notice: String, short: Option<SharedString>, cx: &mut Context<Self>) {
+        self.show_notice(notice.clone(), cx);
+        if let Some(short) = short {
+            self.operations.update(cx, |tracker, cx| tracker.shorten_notice(&notice, short, cx));
+        }
     }
 
     fn show_notice(&self, notice: String, cx: &mut Context<Self>) {

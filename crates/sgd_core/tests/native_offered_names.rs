@@ -358,10 +358,12 @@ fn a_clone_with_an_impossible_name_of_its_own_fetches_nothing_as_git() {
                         let file = folder.join(".git/packed-refs");
                         let content = std::fs::read_to_string(&file).unwrap();
                         let (head, rest) = content.split_once('\n').unwrap();
-                        let mut lines: Vec<String> = rest.lines().map(str::to_string).collect();
+                        // (the line `^...` of an annotated tag belongs to the one before it)
+                        let mut lines: Vec<String> = rest.replace("\n^", "^").lines().map(str::to_string).collect();
                         lines.push(format!("{tip} {name}"));
                         lines.sort_by_key(|line| line.split_once(' ').map(|(_, name)| name.to_string()));
-                        std::fs::write(&file, format!("{head}\n{}\n", lines.join("\n"))).unwrap();
+                        let lines = lines.join("\n").replace('^', "\n^");
+                        std::fs::write(&file, format!("{head}\n{lines}\n")).unwrap();
                     } else {
                         std::fs::write(folder.join(".git").join(name), format!("{tip}\n")).unwrap();
                     }

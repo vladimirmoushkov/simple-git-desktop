@@ -1108,7 +1108,10 @@ fn a_sign_in_for_large_files_says_who_asks() {
     for (which, said) in [
         (LargeFilesServer::Expected, "large files (Git LFS)"),
         (LargeFilesServer::OverHttpsForSsh, "your SSH key does not count"),
-        (LargeFilesServer::NamedByRepository, ".lfsconfig asks for its large files at media.example.com"),
+        (
+            LargeFilesServer::NamedByRepository,
+            ".lfsconfig asks for its large files at media.example.com, which neither the remote nor your own settings name for them.",
+        ),
     ] {
         let mut prompt = credentials_prompt("https://media.example.com", Some("ann"), CredentialsReason::NothingStored);
         prompt.host = "media.example.com".into();

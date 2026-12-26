@@ -654,6 +654,10 @@ fn compare(pair: &Pair, mover: Mover, act: Act, lost: Option<&str>, refused: Opt
         }
     }
     if ours.is_ok() {
+        common::cache_tree::assert_next_commit(&pair.native, |d| {
+            let git = native_dated(T0 + 600);
+            git.commit(&location(d), "next", None, None, &Cancel::new()).map_err(|error| format!("{error:#}"))
+        });
         write_what_git_forgot(pair, &hidden);
     }
     let want = state(&pair.git);
@@ -1101,6 +1105,21 @@ fn a_missing_blob_matters_only_inside() {
         assert!(names(&said, "in/a.txt"), "{act:?}: {said}");
         assert_eq!(state(d), before, "{act:?}");
     }
+}
+
+/// An index that has a folder outside as one entry is not read by the engine: the switch is refused and changes nothing, so no
+/// tree is put into such an index.
+#[test]
+fn a_switch_refuses_an_index_with_folders_as_entries() {
+    let sb = Sandbox::new("sparse-switch-folder-entries");
+    let d = &fixture(&sb, Switch("many")).native;
+    git_ok(d, &["sparse-checkout", "set", "--cone", "--sparse-index", "in"]);
+    let index = || std::fs::read(git_dir(d).join("index")).unwrap();
+    let (before, head) = (index(), read(&git_dir(d), "HEAD"));
+    assert!(git_ok(d, &["ls-files", "--sparse", "--stage"]).contains("040000 "), "no folder is an entry");
+    let said = our_act(d, Switch("many")).expect_err("a sparse index");
+    assert!(said.contains("'sdir'") && said.contains("nothing was changed"), "{said}");
+    assert!(index() == before && read(&git_dir(d), "HEAD") == head, "{said}");
 }
 
 const KILLED: &str = "SGD_TEST_SPARSE_KILLED";

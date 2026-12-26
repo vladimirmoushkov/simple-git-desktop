@@ -45,7 +45,7 @@ use crate::object_id::Format;
 use crate::parse::is_object_id;
 use crate::process::{git_error, unsupported_error};
 use crate::progress::Progress;
-use crate::ref_store::{Pseudo, pseudo_bytes, pseudo_is_set, remove_pseudo, set_pseudo};
+use crate::ref_store::{Pseudo, pseudo_bytes, pseudo_is_set, set_pseudo};
 use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Oid, Repository};
@@ -417,17 +417,34 @@ impl<'a> Run<'a> {
                          where the picking began"
                     ),
                     Err(_) => {
-                        if !self.continued {
-                            let _ = std::fs::remove_dir_all(self.repo.path().join("sequencer"));
-                        }
+                        use super::state_files::{Withdrawn, withdraw_sequence};
+                        let git_dir = self.repo.path();
+                        // (the list of a cherry-pick that is gone on with was there before, and is out of date now)
+                        let left = match self.continued {
+                            true if git_dir.join("sequencer").join("todo").exists() => Withdrawn::Shows,
+                            true => Withdrawn::Whole,
+                            false => withdraw_sequence(git_dir),
+                        };
                         let then = match rest.len() {
                             0 | 1 => String::new(),
                             more => format!(", then pick the rest ({})", more - 1),
                         };
-                        format!(
-                            "{STAGED}, with those of the commits before, but they do not show as a cherry-pick. Commit \
-                             them{then}"
-                        )
+                        match left {
+                            // (the order matters: before the commit an Abort may take the staged changes back)
+                            Withdrawn::Shows => format!(
+                                "{STAGED}, with those of the commits before. Commit them first. The app still shows a \
+                                 cherry-pick after that: choose Abort then, it only clears the display{then}"
+                            ),
+                            Withdrawn::Whole => format!(
+                                "{STAGED}, with those of the commits before, but they do not show as a cherry-pick. \
+                                 Commit them{then}"
+                            ),
+                            Withdrawn::Folder => format!(
+                                "{STAGED}, with those of the commits before, but they do not show as a cherry-pick. \
+                                 Commit them and delete the folder {}, which could not be removed{then}",
+                                super::state_files::sequencer_folder(git_dir)
+                            ),
+                        }
                     }
                 }
             }
@@ -1094,12 +1111,20 @@ pub(crate) fn cherry_pick(
         ));
     }
     if picked.len() > 1 {
+        // Git starts with no `sequencer` there at all, and says this of each.
+        if super::state_files::sequence_is_a_link(run.repo.path()) {
+            return Err(git_error(
+                "error: could not create sequencer directory '.git/sequencer': File exists (it is a link; nothing was changed. \
+                 Remove the link and try again)\nfatal: cherry-pick failed",
+                128,
+            ));
+        }
         run.large_files_ahead(run.our_tree(), &picked, "nothing was picked, and nothing was changed")?;
     }
     let original = run.head;
     let outcome = run.run_picks(original, &picked, picked.len() > 1, false, false)?;
     if matches!(outcome, Outcome::Done) && picked.len() > 1 {
-        let left = super::state_files::end_sequence(run.repo.path());
+        let left = super::state_files::end_sequence(run.repo.path(), super::state_files::PICK);
         run.notices.extend(left);
     }
     let summary = run.summary();
@@ -1455,7 +1480,7 @@ fn step(
                     Outcome::Stopped { kind: CherryPickStop::Other, paths: Vec::new(), message: not_ended(&why) };
                 return run.result(stopped, created, String::new());
             }
-            clear_pick_files(&git_dir);
+            run.notices.extend(super::state_files::end_pick(&git_dir, super::state_files::PICK));
         }
     } else if skip {
         // the person committed the pick: HEAD is not where the sequence left it, or there is no sequence; Git has
@@ -1517,7 +1542,7 @@ fn step(
         picked.map_err(|error| with_notices(error, &run.notices))?
     };
     if matches!(outcome, Outcome::Done) {
-        run.notices.extend(super::state_files::end_sequence(&git_dir));
+        run.notices.extend(super::state_files::end_sequence(&git_dir, super::state_files::PICK));
     }
     let created = created_since(&run.repo, Some(start), run.head);
     let summary = run.summary();
@@ -1551,15 +1576,6 @@ fn sequencer_is_at_head(git_dir: &Path, head: Oid) -> Result<bool> {
     const FILE: &str = "sequencer/abort-safety";
     let Some(bytes) = state_bytes(git_dir, FILE)? else { return Ok(false) };
     Ok(abort_safety_in(&bytes, Format::of_id(head)).ok_or_else(|| damaged(FILE, "names no commit"))? == head)
-}
-
-fn clear_pick_files(git_dir: &Path) {
-    remove_pseudo(git_dir, Pseudo::CherryPickHead);
-    // (a damaged one may be an empty folder: Git replaces that too)
-    let _ = std::fs::remove_dir(git_dir.join(Pseudo::CherryPickHead.name()));
-    for name in ["MERGE_MSG", "MERGE_MODE", "MERGE_HEAD"] {
-        let _ = std::fs::remove_file(git_dir.join(name));
-    }
 }
 
 // ------------------------------------------------------------------------------------------------------- abort
@@ -1610,11 +1626,12 @@ pub(crate) fn abort_cherry_pick(
         if safe != Some(run.head) {
             // Git warns ("You seem to have moved HEAD. Not rewinding, check your HEAD!"), leaves the files and HEAD
             // alone, removes the sequencer folder and succeeds: the pick is over, whatever the person committed stays
-            let _ = std::fs::remove_dir_all(git_dir.join("sequencer"));
+            let mut notices = vec![crate::cherry_pick::HEAD_MOVED.to_string()];
+            notices.extend(super::state_files::end_sequence(&git_dir, super::state_files::ABORT));
             if on_pick.is_err() {
-                clear_pick_files(&git_dir);
+                notices.extend(super::state_files::end_pick(&git_dir, super::state_files::ABORT));
             }
-            return Ok(vec![crate::cherry_pick::HEAD_MOVED.to_string()]);
+            return Ok(notices);
         }
         original
     } else {
@@ -1626,7 +1643,7 @@ pub(crate) fn abort_cherry_pick(
         false => with_advice(error),
     })?;
     run.end_pick("abort")?;
-    let _ = std::fs::remove_dir_all(git_dir.join("sequencer"));
+    run.notices.extend(super::state_files::end_sequence(&git_dir, super::state_files::ABORT));
     Ok(run.notices)
 }
 
@@ -1655,7 +1672,8 @@ impl Run<'_> {
                 ),
             )
         })?;
-        clear_pick_files(&git_dir);
+        let what = if verb == "abort" { super::state_files::ABORT } else { super::state_files::SKIP };
+        self.notices.extend(super::state_files::end_pick(&git_dir, what));
         self.notices.extend(end_auto_merge(&git_dir, ids, &mut self.hooks, self.cancel));
         Ok(())
     }

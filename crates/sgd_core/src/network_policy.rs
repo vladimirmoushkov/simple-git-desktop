@@ -656,16 +656,16 @@ pub(crate) struct LocalTarget {
 impl LocalTarget {
     /// Why Git's `receive-pack` takes no update of `reference`, in its words (`receive.denyCurrentBranch` and
     /// `receive.denyDeleteCurrent` have their defaults here: a repository that sets them is refused as a whole).
-    pub(crate) fn denies(&self, reference: &str) -> Option<&'static str> {
+    /// `is_listed`: the other side has the reference in its list.
+    pub(crate) fn denies(&self, reference: &str, is_listed: bool) -> Option<&'static str> {
         if let Some(branch) = reference.strip_prefix("refs/heads/") {
             // (a HEAD can name it with the other spelling of an accent)
             let is_it = |used: &Vec<u8>| {
                 std::str::from_utf8(used).is_ok_and(|used| crate::same_names::is_one_file(used, branch))
             };
             let is_used = self.checked_out.contains(branch.as_bytes()) || self.checked_out.iter().any(is_it);
-            // a disk of a Mac has one file for both spellings, and a packed one would be hidden by the new file
-            let is_another = crate::ref_store::stored_alike(&self.common, reference)
-                .is_ok_and(|stored| stored.iter().any(|name| name != reference));
+            // (a disk of a Mac has one file for both spellings of an accent)
+            let is_another = crate::ref_store::meets_another(&self.common, reference, is_listed).unwrap_or(false);
             return match (is_used, is_another) {
                 (true, _) => Some("branch is currently checked out"),
                 (_, true) => Some("reference already exists, with its accents written in another way"),

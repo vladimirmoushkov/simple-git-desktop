@@ -1452,7 +1452,7 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                         local_target
                             .as_ref()
                             .filter(|_| moves)
-                            .and_then(|target| target.denies(&dst))
+                            .and_then(|target| target.denies(&dst, old.is_some()))
                             .map(|why| remote_rejected(&display, &src, &dst, why))
                     };
                     if branch_rejected.is_some() {
@@ -1503,7 +1503,8 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                 }
                 for update in updates.iter().filter(|update| update.src() != update.dst()) {
                     let name = update.dst_refname().unwrap_or("");
-                    if let Some(why) = local_target.as_ref().and_then(|target| target.denies(name)) {
+                    let is_listed = !update.src().is_zero();
+                    if let Some(why) = local_target.as_ref().and_then(|target| target.denies(name, is_listed)) {
                         *rejection.borrow_mut() = Some(remote_rejected(&display, &src, name, why));
                         return Err(git2::Error::from_str("denied by the remote's worktrees"));
                     }

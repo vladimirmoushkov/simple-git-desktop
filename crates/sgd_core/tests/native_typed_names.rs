@@ -435,3 +435,100 @@ fn a_push_leaves_the_branch_with_the_other_spelling() {
     }
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }
+
+/// A branch that goes into a folder with the setting on, and then moves on: where Git's second push goes, so does ours. The
+/// folder has the branch in pieces at first, or as the first push of each names it, and may have packed it meanwhile. (A
+/// push after which Git leaves the folder with both spellings is none to follow.)
+#[test]
+fn a_branch_that_is_pushed_can_be_pushed_again() {
+    common::prepare();
+    let engine = common::native(Vec::new());
+    let bench = Sandbox::new("typed_again");
+    let mut failed = Vec::new();
+    for setting in SETTINGS {
+        for (at, (in_pieces, packs)) in
+            [(false, false), (false, true), (true, false), (true, true)].into_iter().enumerate()
+        {
+            let what = format!("core.precomposeunicode {setting}, first push in pieces {in_pieces}, packed {packs}");
+            let [by_git, ours] = ["git", "ours"].map(|who| {
+                let here = place(&bench, &format!("again-{who}-{at}"), setting);
+                run(&here.bare, &["config", "core.precomposeunicode", "true"]);
+                run(&here.repo, &["remote", "add", "origin", here.bare.to_str().unwrap()]);
+                assert!(literally(&here.repo, &["branch", BRANCH]));
+                let push = || match who {
+                    "git" => (git(&here.repo, &["push", "--quiet", "--set-upstream", "origin", BRANCH]), String::new()),
+                    _ => {
+                        let location = engine.open(&here.repo).unwrap();
+                        let branches = engine.branches(&location).unwrap();
+                        let listed = branches.iter().find(|branch| is_the_branch(&branch.name)).expect("it is listed");
+                        let answer = engine.push(&location, &listed.name, Some("origin"), None);
+                        (answer.is_ok(), format!("{answer:?}"))
+                    }
+                };
+                if in_pieces {
+                    let refspec = format!("refs/heads/{BRANCH}:refs/heads/{BRANCH}");
+                    assert!(literally(&here.repo, &["push", "--quiet", "origin", &refspec]));
+                } else {
+                    let (is_done, told) = push();
+                    assert!(is_done, "{what}, the first push by {who}: {told}");
+                }
+                if packs {
+                    assert!(literally(&here.bare, &["pack-refs", "--all"]));
+                }
+                let id =
+                    run(&here.repo, &["commit-tree", "-p", "HEAD", "-m", "more", "HEAD^{tree}"]).trim().to_string();
+                assert!(literally(&here.repo, &["update-ref", &format!("refs/heads/{BRANCH}"), &id]));
+                let (is_done, told) = push();
+                let left = stored(&here.bare);
+                let arrived = [BRANCH, WHOLE].iter().any(|name| id_of(&here.bare, &format!("refs/heads/{name}")) == id);
+                eprintln!("EVIDENCE|typed_again|{what}: {who} {is_done}, arrived {arrived}|{left:?}|{told}");
+                (is_done, arrived, left, told)
+            });
+            let has_both = |left: &[String]| {
+                [BRANCH, WHOLE].iter().all(|name| left.iter().any(|line| line.contains(&written(name))))
+            };
+            if by_git.0 && !has_both(&by_git.2) && !(ours.0 && ours.1) {
+                failed.push(format!("{what}: Git's push goes, ours: {}\nthe folder: {:?}", ours.3, ours.2));
+            }
+            if ours.0 != ours.1 {
+                failed.push(format!("{what}: ours says {}, and it arrived: {}", ours.3, ours.1));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+}
+
+/// A new branch while one with the other spelling is only packed. Where the disk has one file for both names, Git's new file
+/// would answer for the packed one as well. Here the packed branch keeps its commit.
+#[test]
+fn a_new_branch_hides_no_packed_one() {
+    common::prepare();
+    let engine = common::native(Vec::new());
+    let bench = Sandbox::new("typed_beside");
+    let mut failed = Vec::new();
+    for setting in SETTINGS {
+        for (at, [first, second]) in [[WHOLE, BRANCH], [BRANCH, WHOLE]].into_iter().enumerate() {
+            for who in ["git", "ours"] {
+                let repo = place(&bench, &format!("beside-{who}-{at}"), setting).repo;
+                assert!(literally(&repo, &["branch", first]));
+                assert!(literally(&repo, &["pack-refs", "--all"]));
+                run(&repo, &["commit", "--quiet", "--allow-empty", "-m", "two"]);
+                let name = format!("refs/heads/{first}");
+                let before = id_of(&repo, &name);
+                let (is_done, told) = if who == "git" {
+                    (git(&repo, &["switch", "--quiet", "--create", second]), String::new())
+                } else {
+                    let answer = engine.create_branch(&engine.open(&repo).unwrap(), second);
+                    (answer.is_ok(), format!("{answer:?}"))
+                };
+                let kept = id_of(&repo, &name) == before;
+                let what = format!("core.precomposeunicode {setting}, {} beside the packed one", written(second));
+                eprintln!("EVIDENCE|typed_beside|{what}: {who} {is_done}, kept {kept}|{:?}|{told}", stored(&repo));
+                if who == "ours" && !kept {
+                    failed.push(format!("{what}: the packed branch has another commit now: {told}"));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+}

@@ -23916,7 +23916,7 @@ the name is taken as it is given. What a person types is put into one piece by t
 (`same_names::typed`). The list of the loose references still puts the names together, as Git's list does.
 
 Test: `cargo test -p sgd_core --test native_typed_names`, compared with Git. Only macOS compiles the part that made the difference; elsewhere
-the test shows that nothing changes. Written and compiled on Linux; it has not run on macOS yet.
+the test shows that nothing changes. Written and compiled on Linux, and proved by the run of that test on macOS.
 
 ```diff
 diff --git a/libgit2/src/libgit2/refs.c b/libgit2/src/libgit2/refs.c

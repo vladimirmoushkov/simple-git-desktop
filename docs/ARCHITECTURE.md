@@ -325,9 +325,18 @@ a row means its file (`same_names::named`).
 
 *Names of branches, remotes and worktrees* follow the same rule, in one place (`same_names::typed`, asked by the functions that the
 window calls): a typed name is put into one piece where the setting is on, and one that is stored exactly so stays, because it
-was read. A branch is deleted and renamed as `packed-refs` and its file spell it. Where both spellings are stored, a disk of a Mac can keep one
-file for the two references: deleting and renaming are refused by name (*known difference from Git*, which would leave one behind).
-`tests/native_typed_names.rs` is the comparison with Git.
+was read. A disk of a Mac has one file for both spellings of an accent, while `packed-refs` keeps them apart.
+`tests/native_typed_names.rs` compares with Git there. *Known differences from Git*, each of which keeps two branches from being mixed or
+a branch from staying behind:
+
+- With the setting on, Git does not find a branch that is only packed in pieces, and of one that is also a file it deletes and renames
+  the file and leaves the packed line, so that the old branch is back. Here both go. Where the two spellings are both stored, deleting
+  and renaming are refused by name.
+- With the setting on and HEAD in pieces, Git's list marks no branch as the current one; here the branch is marked.
+- A fetch that brings both spellings: Git writes one file for them, one branch then has the commit of the other, and most of these
+  fetches fail. Here both are kept in `packed-refs`. With a `reference-transaction` hook the fetch is refused.
+- A new branch, or a push into a folder, beside a packed branch with the other spelling: Git writes a file that hides the packed one.
+  Here it is refused. Where the other one is a file, Git refuses too.
 
 *Capitals beyond ASCII* (Windows and macOS): `core.ignorecase` folds ASCII letters only, in Git and here, while the disk takes
 `É.txt` and `é.txt` for one file. A tracked `É.txt` is then found by its name and compared, and the listed `é.txt` is a new file

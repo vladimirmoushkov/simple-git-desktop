@@ -68,7 +68,27 @@ pub(crate) fn branches_below(repo: &Repository, folders: &[&str]) -> Option<Vec<
 /// references puts them together with `core.precomposeunicode`, and so can't tell.) Reftables hold each name for itself: there
 /// the answer is empty, and so it is where no such disk can be.
 pub(crate) fn stored_alike(common: &Path, full: &str) -> anyhow::Result<Vec<String>> {
-    use crate::same_names::{both_accents, composed, is_one_file};
+    let mut found = files_alike(common, full)?;
+    for name in packed_alike(common, full)? {
+        if !found.contains(&name) {
+            found.push(name);
+        }
+    }
+    Ok(found)
+}
+
+/// Whether a write to the reference `full` would lead to a branch with the other spelling of its accents. `is_listed`: the
+/// list of the references has `full`. A file that a list gives this name is its own, however it is spelled, and is written
+/// as Git does. Without a file, the new one would answer for a packed name of the other spelling as well, which Git lets
+/// happen (tests/native_typed_names.rs).
+pub(crate) fn meets_another(common: &Path, full: &str, is_listed: bool) -> anyhow::Result<bool> {
+    let is_another = |names: &[String]| names.iter().any(|name| name != full);
+    let files = files_alike(common, full)?;
+    Ok(if files.is_empty() { is_another(&packed_alike(common, full)?) } else { !is_listed && is_another(&files) })
+}
+
+fn files_alike(common: &Path, full: &str) -> anyhow::Result<Vec<String>> {
+    use crate::same_names::{both_accents, composed};
     if full.is_ascii() || !both_accents() || super::has_tables(common) {
         return Ok(Vec::new());
     }
@@ -93,12 +113,20 @@ pub(crate) fn stored_alike(common: &Path, full: &str) -> anyhow::Result<Vec<Stri
         found = next;
     }
     found.retain(|name| common.join(name).is_file());
+    Ok(found)
+}
+
+fn packed_alike(common: &Path, full: &str) -> anyhow::Result<Vec<String>> {
+    use crate::same_names::{both_accents, is_one_file};
+    let mut found = Vec::new();
+    if full.is_ascii() || !both_accents() || super::has_tables(common) {
+        return Ok(found);
+    }
     let packed = crate::network_packed::read_file(common)?.unwrap_or_default();
     for line in packed.split(|byte| *byte == b'\n').filter(|line| !line.starts_with(b"#") && !line.starts_with(b"^")) {
         if let Ok(line) = std::str::from_utf8(line)
             && let Some((_, name)) = line.trim_end().split_once(' ')
             && is_one_file(name, full)
-            && !found.iter().any(|known| known == name)
         {
             found.push(name.to_string());
         }
@@ -232,6 +260,26 @@ fn add_packed(packed: &[u8], ids: Format, folders: &[&str], found: &mut Vec<Foun
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_write_does_not_hide_the_branch_with_the_other_spelling() {
+        let folder = std::env::temp_dir().join(format!("sgd-alike-{}", crate::revisions::unique_name()));
+        let (pieces, whole) = ("refs/heads/ce\u{301}", "refs/heads/c\u{e9}");
+        std::fs::create_dir_all(folder.join("refs/heads")).unwrap();
+        crate::same_names::AS_A_MAC.set(true);
+        let meets = |name: &str, is_listed: bool| meets_another(&folder, name, is_listed).unwrap();
+        assert!(!meets(pieces, false) && !meets(whole, false), "nothing is there");
+        std::fs::write(folder.join(pieces), "1\n").unwrap();
+        // the file: a list has it in one piece, and then it is written under this name; a name that no list has is not it
+        assert!(!meets(pieces, false) && !meets(whole, true) && meets(whole, false));
+        std::fs::write(folder.join("packed-refs"), format!("{} {pieces}\n", "1".repeat(40))).unwrap();
+        assert!(!meets(whole, true), "the file has hidden the packed one before");
+        std::fs::remove_file(folder.join(pieces)).unwrap();
+        assert!(!meets(pieces, true) && meets(whole, false) && meets(whole, true), "packed only");
+        crate::same_names::AS_A_MAC.set(false);
+        assert!(!meets(whole, false), "elsewhere they are two names");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn a_name_no_reference_can_have_is_left_out_without_the_slow_way() {

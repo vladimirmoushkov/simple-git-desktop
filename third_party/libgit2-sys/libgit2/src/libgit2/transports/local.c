@@ -1309,14 +1309,58 @@ done:
 	return error;
 }
 
+/*
+ * Simple Git Desktop: README.md, patch 98. What is to be sent goes into a new
+ * pack. `unchecked`: nobody looks yet whether the content of a folder is that of
+ * its name. Whoever makes the pack does, and the receiver, who names each object
+ * by its content. An error can come from such a folder; the caller lists again
+ * then, and the error names it.
+ */
+static int list_wanted(
+		git_packbuilder **out,
+		transport_local *t,
+		git_repository *repo,
+		bool unchecked)
+{
+	const git_fetch_negotiation *wants = &t->owner->nego;
+	git_revwalk *walk = NULL;
+	size_t i;
+	int error;
+
+	git_packbuilder_free(*out);
+	*out = NULL;
+
+	if ((error = git_revwalk_new(&walk, t->repo)) < 0)
+		goto done;
+
+	git_revwalk_sorting(walk, GIT_SORT_TIME);
+
+	if ((error = git_packbuilder_new(out, t->repo)) < 0)
+		goto done;
+
+	git_packbuilder_set_callbacks(*out, local_counting, t);
+	(*out)->list_unchecked = unchecked;
+	(*out)->list_any_copy = true;
+
+	for (i = 0; i < wants->refs_len; i++) {
+		if ((error = insert_wanted(*out, walk, t->repo, wants->refs[i])) < 0)
+			goto done;
+	}
+
+	if ((error = git_reference_foreach(repo, foreach_reference_cb, walk)) == 0)
+		error = git_packbuilder_insert_walk(*out, walk);
+
+done:
+	git_revwalk_free(walk);
+	return error;
+}
+
 static int local_download_pack(
 		git_transport *transport,
 		git_repository *repo,
 		git_indexer_progress *stats)
 {
 	transport_local *t = (transport_local*)transport;
-	const git_fetch_negotiation *wants = &t->owner->nego;
-	git_revwalk *walk = NULL;
 	size_t i;
 	int error = -1;
 	git_packbuilder *pack = NULL;
@@ -1337,36 +1381,25 @@ static int local_download_pack(
 			goto cleanup;
 	}
 
-	if ((error = git_revwalk_new(&walk, t->repo)) < 0)
-		goto cleanup;
-
-	git_revwalk_sorting(walk, GIT_SORT_TIME);
-
-	if ((error = git_packbuilder_new(&pack, t->repo)) < 0)
-		goto cleanup;
-
-	git_packbuilder_set_callbacks(pack, local_counting, t);
-
 	stats->total_objects = 0;
 	stats->indexed_objects = 0;
 	stats->received_objects = 0;
 	stats->received_bytes = 0;
 
 	if (from_roots_len || to_roots_len) {
+		if ((error = git_packbuilder_new(&pack, t->repo)) < 0)
+			goto cleanup;
+
+		git_packbuilder_set_callbacks(pack, local_counting, t);
+
 		if ((error = shallow_insert(t, repo, pack, from_roots, from_roots_len)) < 0)
 			goto cleanup;
 		goto counted;
 	}
 
-	for (i = 0; i < wants->refs_len; i++) {
-		if ((error = insert_wanted(pack, walk, t->repo, wants->refs[i])) < 0)
-			goto cleanup;
-	}
-
-	if ((error = git_reference_foreach(repo, foreach_reference_cb, walk)))
-		goto cleanup;
-
-	if ((error = git_packbuilder_insert_walk(pack, walk)))
+	if ((error = list_wanted(&pack, t, repo, true)) < 0 && error != GIT_EUSER)
+		error = list_wanted(&pack, t, repo, false);
+	if (error)
 		goto cleanup;
 
 counted:
@@ -1427,7 +1460,6 @@ cleanup:
 	if (writepack) writepack->free(writepack);
 	git_str_dispose(&progress_info);
 	git_packbuilder_free(pack);
-	git_revwalk_free(walk);
 	git__free(from_roots);
 	git__free(to_roots);
 	return error;

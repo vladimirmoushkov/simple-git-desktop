@@ -249,8 +249,10 @@ fn table(at: &[At], cancel_it: bool) {
     side_by_side(&rows, |&(at, operation)| {
         // (a push over http whose server stops reading: on Windows its buffers took more bytes for up to 1.7 s, whatever the limit,
         // and the limit begins after the last of them. That is within the first MB, of which the progress tells nothing. So the
-        // limit is longer here: those seconds fit into the half that is allowed below, and a second wait does not)
-        let long = cancel_it || (at == At::Middle && operation == "push");
+        // limit is longer here. On a Mac it once was 5 s, so that twice the limit is allowed for this row: a second wait doesn't
+        // fit into that either)
+        let sends = at == At::Middle && operation == "push";
+        let long = cancel_it || sends;
         let limit = Duration::from_secs(if long { 8 } else { 3 });
         let whole = Instant::now();
         let guard = EndsIn2Minutes::begin(format!("{at:?} {operation}, with Cancel: {cancel_it}"), ended.clone());
@@ -262,7 +264,8 @@ fn table(at: &[At], cancel_it: bool) {
             (is_cancelled(&error) || end == Some(&PushEnd::Cancelled)) && took < Duration::from_secs(1)
         } else {
             // (one limit, not one for each step that waits)
-            (timed_out(&error).is_some() || matches!(end, Some(PushEnd::TimedOut(..)))) && took < limit + limit / 2
+            (timed_out(&error).is_some() || matches!(end, Some(PushEnd::TimedOut(..))))
+                && took < limit + if sends { limit } else { limit / 2 }
         };
         let said = format!(
             "{at:?} {operation}: {took:?} (bytes went for {later:?} before that; with its preparation {:?}) {error:#}",

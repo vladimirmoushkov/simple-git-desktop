@@ -423,6 +423,7 @@ fn the_question_for_a_sign_in_says_who_asks() {
         let said = asks.to_string();
         assert!(said.contains("large files") && said.contains("home.test"), "{said}");
         assert_eq!(said.contains(".lfsconfig"), is_a_strangers, "{said}");
+        assert_eq!(said.contains("neither the remote nor your own settings name"), is_a_strangers, "{said}");
         assert_eq!(said.contains("SSH key"), wanted == LargeFiles::OfAnSshRemote, "{said}");
         assert!(!format!("{said} {asks:?}").contains("not-a-friend"), "{asks:?}");
         assert!(!format!("{said} {asks:?}").contains("type-your-password"), "{asks:?}");

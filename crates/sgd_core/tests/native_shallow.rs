@@ -651,7 +651,7 @@ fn a_fetch_from_a_cut_off_folder_brings_the_rest() {
     let folder = source.to_str().unwrap().replace('\\', "/");
     let (all_wrong, brought) = (Mutex::new(Vec::new()), AtomicUsize::new(0));
     let mut rows = Vec::new();
-    for url in [folder.clone(), remote.file().replace(remote.bare.to_str().unwrap(), &folder)] {
+    for url in [folder.clone(), address(&source, "file")] {
         for rules in [
             &[all][..],
             &[main],

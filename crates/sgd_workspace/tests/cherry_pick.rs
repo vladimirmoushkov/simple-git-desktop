@@ -1011,6 +1011,7 @@ fn a_failure_after_the_stash_says_the_changes_are_in_it_whatever_the_failure() {
     let held = anyhow::Error::new(sgd_core::native_write::LockHeld {
         operation: "cherry-pick".into(),
         lock: "index.lock".into(),
+        folder: None,
     });
     let text = CherryPickActions::after_stash(held, stash).to_string();
     assert!(text.contains(&format!("safe in the stash “{stash}”")), "{text}");

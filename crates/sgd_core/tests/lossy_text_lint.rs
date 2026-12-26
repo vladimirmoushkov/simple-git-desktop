@@ -220,6 +220,7 @@ const LOSSY: &[Place] = &[
     ),
     ("native_write/merge_state.rs", "with_names", 1, "`worked_tree` refuses a moved file with a name that is not text"),
     ("native_write/merge_state.rs", "write_file", 1, SHOWN),
+    ("native_write/mod.rs", "advice", 1, SHOWN),
     ("native_write/mod.rs", "resolved_folder", 1, WINDOWS),
     ("native_write/mod.rs", "same_folder", 1, OPENED),
     ("native_write/new_branch.rs", "read", 1, SHOWN),

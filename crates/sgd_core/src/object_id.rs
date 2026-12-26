@@ -256,14 +256,28 @@ impl Format {
 
     /// The checksum Git puts at the end of its own files (the index).
     pub fn file_digest(self, bytes: &[u8]) -> FileDigest {
+        self.file_digest_unless(bytes, &|| false).expect("nothing stops it")
+    }
+
+    /// The same, or None as soon as `stops` says so. It is asked after each megabyte.
+    pub fn file_digest_unless(self, bytes: &[u8], stops: &dyn Fn() -> bool) -> Option<FileDigest> {
+        fn of<D: sha1::Digest>(bytes: &[u8], stops: &dyn Fn() -> bool) -> Option<D> {
+            let mut hasher = D::new();
+            for part in bytes.chunks(1 << 20) {
+                hasher.update(part);
+                if stops() {
+                    return None;
+                }
+            }
+            Some(hasher)
+        }
         let mut digest = [0u8; MAX_RAW_LEN];
         match self {
-            Format::Sha1 => {
-                digest[..Format::Sha1.raw_len()].copy_from_slice(&<sha1::Sha1 as sha1::Digest>::digest(bytes))
-            }
-            Format::Sha256 => digest.copy_from_slice(&<sha2::Sha256 as sha2::Digest>::digest(bytes)),
+            Format::Sha1 => digest[..Format::Sha1.raw_len()]
+                .copy_from_slice(&sha1::Digest::finalize(of::<sha1::Sha1>(bytes, stops)?)),
+            Format::Sha256 => digest.copy_from_slice(&sha1::Digest::finalize(of::<sha2::Sha256>(bytes, stops)?)),
         }
-        FileDigest { bytes: digest, len: self.raw_len() }
+        Some(FileDigest { bytes: digest, len: self.raw_len() })
     }
 
     pub(crate) const fn to_git2(self) -> ObjectFormat {

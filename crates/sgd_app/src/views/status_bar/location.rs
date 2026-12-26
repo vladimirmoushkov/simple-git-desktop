@@ -17,7 +17,7 @@ fn idle_text(text: SharedString, short: Option<SharedString>, palette: &Palette)
     let is_path = std::path::Path::new(text.as_ref()).is_absolute();
     let line = middle_text(text, palette.chrome_muted).size(12.);
     let line = match short {
-        Some(short) => line.instead(short),
+        Some(short) => line.instead(short).probe_instead("status:short"),
         None => line,
     };
     if is_path { line.path() } else { line }

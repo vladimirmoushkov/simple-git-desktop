@@ -250,6 +250,16 @@ fn linked(path: &str) -> anyhow::Error {
     git_error(format!("fatal: expected submodule path '{path}' not to be a symbolic link"), 128)
 }
 
+/// Whether a link is on the way from `worktree` to the submodule's folder `path`, or in its place: what is behind it is not
+/// the submodule's.
+pub(crate) fn behind_a_link(worktree: &Path, path: &str) -> bool {
+    let mut current = worktree.to_path_buf();
+    path.split('/').any(|part| {
+        current.push(part);
+        is_link(&current)
+    })
+}
+
 /// Checks a submodule path from the index before it becomes a folder: no `.git` component, no `..`, nothing rooted,
 /// nothing a link in the way, and the folder itself new or empty. Returns the folder.
 pub(crate) fn checked_folder(worktree: &Path, path: &str) -> Result<PathBuf> {
@@ -410,7 +420,7 @@ impl Git {
             Ok(folder) => folder,
             Err(_) => {
                 let folder = full_path(worktree.join(place.path));
-                if !is_link(&folder) {
+                if !behind_a_link(worktree, place.path) {
                     crate::submodule_unfinished::clear_pointer(&folder, &pointer_to(&gitdir, &folder), false);
                 }
                 checked_folder(worktree, place.path)?

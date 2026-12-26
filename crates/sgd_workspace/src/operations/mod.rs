@@ -431,6 +431,8 @@ pub struct OperationTracker {
     /// The buttons shown: the notice's own and the standing one.
     notice_actions: Vec<NoticeAction>,
     own_actions: Vec<NoticeAction>,
+    /// What a row without room for the notice says in its place.
+    notice_short: Option<SharedString>,
     /// A button that stays, beside a notice or the idle text, while what it does is there to do.
     standing_action: Option<NoticeAction>,
     error_action: Option<NoticeAction>,
@@ -468,6 +470,7 @@ impl OperationTracker {
             notice: None,
             notice_actions: Vec::new(),
             own_actions: Vec::new(),
+            notice_short: None,
             standing_action: None,
             error_action: None,
             said: 0,
@@ -850,6 +853,19 @@ impl OperationTracker {
         self.raise_state(cx);
     }
 
+    /// Gives the notice `notice`, while it is the one shown, a short form for a row without room for it. The notice
+    /// stays what the tooltip and a screen reader get.
+    pub fn shorten_notice(&mut self, notice: &str, short: impl Into<SharedString>, cx: &mut Context<Self>) {
+        if self.notice.as_ref().is_some_and(|shown| shown.as_ref() == notice) {
+            self.notice_short = Some(short.into());
+            self.raise_state(cx);
+        }
+    }
+
+    pub fn notice_short(&self) -> Option<&SharedString> {
+        self.notice_short.as_ref()
+    }
+
     /// The button that stays until it is taken away with None. A notice with two buttons of its own hides it.
     pub fn set_standing_action(&mut self, action: Option<NoticeAction>, cx: &mut Context<Self>) {
         self.standing_action = action;
@@ -871,6 +887,7 @@ impl OperationTracker {
         assert!(actions.len() <= 2, "A notice has at most two buttons.");
         self.own_actions = if notice.is_none() { Vec::new() } else { actions };
         self.notice = notice;
+        self.notice_short = None;
         self.arrange_buttons();
     }
 

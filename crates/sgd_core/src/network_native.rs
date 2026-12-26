@@ -309,6 +309,20 @@ pub(crate) fn remote_for_large_files(
     })
 }
 
+/// Without a remote that has an address: the names under which the configuration can still say where the large files are
+/// (`remote.<name>.lfsurl`), in the order of [`remote_for_large_files`].
+pub(crate) fn names_for_large_files(repo: &Repository, config: &Config, wanted: Option<&str>) -> Result<Vec<String>> {
+    let mut names: Vec<String> = wanted.map(String::from).into_iter().collect();
+    if let Some(branch) = current_branch(repo)
+        && let Some(remote) = remote_of(config, &branch).refused()?
+    {
+        names.push(remote.text().refused()?.to_string());
+    }
+    names.extend(config_value::text(config, "remote.lfsdefault").refused()?);
+    names.push("origin".to_string());
+    Ok(names)
+}
+
 /// `branch.<name>.remote` of a branch here, as text.
 pub(crate) fn remote_of_branch(config: &Config, branch: &str) -> Result<Option<String>> {
     remote_of(config, branch.as_bytes()).refused()?.map(|remote| remote.text().map(String::from).refused()).transpose()

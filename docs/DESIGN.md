@@ -88,6 +88,8 @@ When the large files of a pull, a stash, an Abort, a Skip or "take a side" of a 
 
 Taking a side and the Aborts can have to get large files from the server first: the row shows how far they are, with Cancel, and a cancelled one has changed nothing. A server that cannot give a file, also one that wants a sign-in, does not keep the person in the conflict: the file gets its Git LFS pointer and the notice says why.
 
+A notice can have a short form for a status row without room for it; the tooltip and a screen reader get the whole text. After "Download LFS files" it says first that files are missing ("1 not downloaded"), and a cancelled one "Download cancelled". The running download names itself once: "Downloading LFS files · 8 of 15 MB".
+
 When the status row is too narrow for the text of a running operation, what follows the last " · " (how far a download is: "Downloading large files, 12 of 80 MB") stays whole and what is before it, with a stash or branch name in it, is cut short.
 
 On Windows, let both the press and release of a caption button reach native hit testing. The app

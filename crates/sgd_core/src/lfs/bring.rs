@@ -24,7 +24,7 @@ use crate::native_write::worktree_guard::{self, MoveRequest};
 use crate::native_write::worktree_writer::Token;
 use crate::native_write::{fatal, flush, sharing};
 use crate::network_error::refused;
-use crate::network_native::{fetch_address, remote_for_large_files};
+use crate::network_native::{fetch_address, names_for_large_files, remote_for_large_files};
 use crate::process::{git_error, unsupported_error};
 use crate::progress::Progress;
 use crate::{Cancel, Git, Unsupported};
@@ -312,7 +312,11 @@ pub(crate) fn rounds<T>(
                 let asked_for = lacks.without == Without::AsksOrGoesOn;
                 could_not = Some(if asked_for { "there is no remote to get it from" } else { "" }.to_string());
                 let Unsupported { operation, requirement } = lacks.refusal;
-                failed = Some(unsupported_error(operation, requirement));
+                // (the person asked for just this: what it says is not that the app lacks something)
+                failed = Some(match asked_for {
+                    true => refused("lfs.url", format!("{requirement}.")),
+                    false => unsupported_error(operation, requirement),
+                });
                 continue;
             }
             Ok(false) => {
@@ -371,7 +375,7 @@ fn cause_of(error: &anyhow::Error, stays: &str) -> String {
     said.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches('.').to_string()
 }
 
-/// Puts the contents that `lacks` names into the store. False: there is no remote to ask.
+/// Puts the contents that `lacks` names into the store. False: no remote and no setting names a server.
 fn download(
     git: &Git,
     repo: &Repository,
@@ -402,9 +406,24 @@ fn download(
     if let Some(name) = lfsconfig.as_deref().and_then(settings::unread_in) {
         return Err(refuse(format!("lfs.{name} in .lfsconfig is set, which is not followed here yet")));
     }
-    let Some(remote) = remote_for_large_files(repo, config, lacks.remote.as_deref())? else { return Ok(false) };
-    let address = fetch_address(config, &remote).refused()?.unwrap_or_default();
-    let endpoint = endpoint::of(config, lfsconfig.as_deref(), &remote, &address)?;
+    let found = match remote_for_large_files(repo, config, lacks.remote.as_deref())? {
+        Some(remote) => {
+            let address = fetch_address(config, &remote).refused()?.unwrap_or_default();
+            let endpoint = endpoint::of(config, lfsconfig.as_deref(), &remote, &address)?;
+            Some((remote, endpoint))
+        }
+        None => {
+            let mut found = None;
+            for name in names_for_large_files(repo, config, lacks.remote.as_deref())? {
+                if let Some(endpoint) = endpoint::named(config, lfsconfig.as_deref(), &name, None)? {
+                    found = Some((name, endpoint));
+                    break;
+                }
+            }
+            found
+        }
+    };
+    let Some((remote, endpoint)) = found else { return Ok(false) };
     let git_dir = repo.path().to_path_buf();
     let settings = || Ok(Repository::open(&git_dir)?.config()?);
     let at_once = config_value::setting(config, "lfs.concurrenttransfers").ok().flatten();

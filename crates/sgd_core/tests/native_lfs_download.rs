@@ -2323,9 +2323,61 @@ fn a_sign_in_for_the_contents_is_asked_for_with_nothing_changed() {
     assert!(error.contains("the connection to it was lost"), "{error}");
     run(&ours, &["remote", "remove", "origin"]);
     let error = format!("{:#}", contents(&git, &ours).expect_err("no remote"));
-    assert!(error.contains("there is no remote to get it from") && error.contains("a.bin"), "{error}");
+    assert!(error.starts_with("Git LFS: the content of 3 files is not in this repository yet (a.bin"), "{error}");
+    let ends = "there is no remote to get it from; nothing was changed. Add a remote, or set lfs.url to the address of the \
+                server that has it.";
+    assert!(error.ends_with(ends), "{error}");
     let after = state(&ours);
     assert!((before.2, before.3, before.4) == (after.2, after.3, after.4), "{error}");
+}
+
+/// The settings alone can name the server; `git lfs pull` goes by them as well.
+#[test]
+fn without_a_remote_the_settings_say_where_the_contents_are() {
+    let case = case("lfs_contents_no_remote");
+    let git = engine();
+    let server = format!("http://127.0.0.1:{}/other", case.server.port);
+    let in_the_file = |folder: &Path, text: &str| {
+        case.sandbox.write(folder, ".lfsconfig", text);
+        run(folder, &["add", ".lfsconfig"]);
+        let plain = ["-c", "filter.lfs.process=", "-c", "filter.lfs.clean=", "-c", "filter.lfs.required=false"];
+        run(folder, &[&plain[..], &["commit", "--quiet", "-m", "file"]].concat());
+    };
+    let own = |folder: &Path, key: &str| drop(run(folder, &["config", key, &server]));
+    type Sets<'a> = &'a dyn Fn(&Path);
+    let ways: [(&str, Sets); 5] = [
+        ("url", &|folder| own(folder, "lfs.url")),
+        ("origin", &|folder| own(folder, "remote.origin.lfsurl")),
+        ("file", &|folder| in_the_file(folder, &format!("[lfs]\n\turl = {server}\n"))),
+        ("file-origin", &|folder| in_the_file(folder, &format!("[remote \"origin\"]\n\tlfsurl = {server}\n"))),
+        ("default", &|folder| {
+            run(folder, &["config", "remote.lfsdefault", "up"]);
+            own(folder, "remote.up.lfsurl");
+        }),
+    ];
+    for (name, set) in ways {
+        let (ours, theirs) = (with_pointers(&case, name), with_pointers(&case, &format!("{name}-theirs")));
+        for folder in [&ours, &theirs] {
+            run(folder, &["remote", "remove", "origin"]);
+            set(folder);
+        }
+        run(&theirs, &["lfs", "pull"]);
+        case.server.asked();
+        let done = contents(&git, &ours).unwrap_or_else(|error| panic!("{name}: {error:#}"));
+        assert_eq!(done.written, NAMES, "{name}");
+        let asked = case.server.asked();
+        assert_eq!(asked[0].path, "/other/objects/batch", "{name}");
+        let (ours, theirs) = (files(&ours), files(&theirs));
+        assert!(ours == theirs, "{name}");
+    }
+    // a server that only the repository names is a stranger's: a sign-in says so
+    let ours = with_pointers(&case, "stranger");
+    run(&ours, &["remote", "remove", "origin"]);
+    in_the_file(&ours, &format!("[lfs]\n\turl = {server}\n"));
+    case.server.with(|shared| shared.asks_for_a_sign_in = true);
+    let error = contents(&git, &ours).expect_err("a question");
+    let asks = sgd_core::needs_sign_in(&error).unwrap_or_else(|| panic!("{error:#}"));
+    assert_eq!(asks.large_files, Some(sgd_core::LargeFiles::AskedByTheRepository));
 }
 
 #[test]

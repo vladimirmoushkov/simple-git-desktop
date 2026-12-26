@@ -36,26 +36,31 @@ pub(super) enum Size {
 
 impl Place {
     pub(super) fn with_size(name: &str, secure: bool, options: &[&str], size: Size) -> Place {
-        let place = Place::new(&format!("ps-{name}-{size:?}"), secure, options);
+        let name = format!("ps-{name}-{size:?}");
         let bytes = match size {
-            Size::Small => return place,
+            Size::Small => return Place::new(&name, secure, options),
             Size::Middle => 900_000,
             Size::Large => 3_000_000,
         };
-        // (nothing that compresses)
-        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
-        let content: Vec<u8> = (0..bytes)
-            .map(|_| {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                (seed >> 32) as u8
-            })
-            .collect();
-        std::fs::write(place.work.join("big.bin"), content).unwrap();
-        run_git(&place.work, &["add", "big.bin"]);
-        run_git(&place.work, &["commit", "--quiet", "-m", "big"]);
-        place
+        let small = Place::made();
+        let made = made_once(&format!("place-{size:?}"), |folder| {
+            copy_all(&small, folder);
+            let work = folder.join("work");
+            // (nothing that compresses)
+            let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+            let content: Vec<u8> = (0..bytes)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (seed >> 32) as u8
+                })
+                .collect();
+            std::fs::write(work.join("big.bin"), content).unwrap();
+            run_git(&work, &["add", "big.bin"]);
+            run_git(&work, &["commit", "--quiet", "-m", "big"]);
+        });
+        Place::from(&made, &name, secure, options)
     }
 
     pub(super) fn sign_in(&self, password: &str) {
@@ -112,12 +117,16 @@ pub(super) fn is_no_push(place: &Place, error: &anyhow::Error) {
     assert!(!place.arrived());
 }
 
-pub(super) fn both(mut run: impl FnMut(bool, Size)) {
-    for secure in [false, true] {
-        for size in [Size::Small, Size::Middle, Size::Large] {
-            run(secure, size);
-        }
-    }
+/// Each way and each size, beside each other.
+pub(super) fn both(run: impl Fn(bool, Size) + Sync) {
+    side_by_side(&ways(), |&(secure, size)| run(secure, size));
+}
+
+pub(super) fn ways() -> Vec<(bool, Size)> {
+    [false, true]
+        .iter()
+        .flat_map(|secure| [Size::Small, Size::Middle, Size::Large].map(|size| (*secure, size)))
+        .collect()
 }
 
 #[test]
@@ -421,43 +430,50 @@ fn a_proxy_that_asks_at_the_push() {
     gated!();
     let right = format!("{USER}:{PASSWORD}");
     let auth = format!("basic:{right}");
-    for (kind, more) in [("keep", Some("--keep-alive")), ("close", None), ("silent", Some("--close-silently"))] {
-        let mut options = vec!["--auth", auth.as_str(), "--open-list", "--log-heads"];
-        options.extend(more);
-        let proxy = harness::proxy(&format!("ps-{kind}"), &options);
-        for size in [Size::Small, Size::Middle, Size::Large] {
-            for server_asks in [false, true] {
-                let ask = if server_asks { &ASKS[..] } else { &[] };
-                let place = Place::with_size(&format!("proxy-{kind}-{server_asks}"), false, ask, size);
-                through(&place, &proxy, Some(&right));
-                place.sign_in(PASSWORD);
-                place.push().unwrap_or_else(|error| panic!("{kind}, {size:?}, {server_asks}: {error:#}"));
-                assert!(place.arrived());
-                let wanted = match (size, server_asks) {
-                    (Size::Large, false) => "ask 200, chunked 200",
-                    (Size::Large, true) => "ask 401, ask+ 200, chunked+ 200",
-                    (_, false) => "whole 200",
-                    (_, true) => "whole 401, whole+ 200",
-                };
-                went(&place, wanted, &format!("{kind}, {size:?}"));
+    // (each has a proxy of its own, whose requests are counted)
+    side_by_side(
+        &[("keep", Some("--keep-alive")), ("close", None), ("silent", Some("--close-silently"))],
+        |&(kind, more)| {
+            let mut options = vec!["--auth", auth.as_str(), "--open-list", "--log-heads"];
+            options.extend(more);
+            let proxy = harness::proxy(&format!("ps-{kind}"), &options);
+            for size in [Size::Small, Size::Middle, Size::Large] {
+                for server_asks in [false, true] {
+                    let ask = if server_asks { &ASKS[..] } else { &[] };
+                    let place = Place::with_size(&format!("proxy-{kind}-{server_asks}"), false, ask, size);
+                    through(&place, &proxy, Some(&right));
+                    place.sign_in(PASSWORD);
+                    place.push().unwrap_or_else(|error| panic!("{kind}, {size:?}, {server_asks}: {error:#}"));
+                    assert!(place.arrived());
+                    let wanted = match (size, server_asks) {
+                        (Size::Large, false) => "ask 200, chunked 200",
+                        (Size::Large, true) => "ask 401, ask+ 200, chunked+ 200",
+                        (_, false) => "whole 200",
+                        (_, true) => "whole 401, whole+ 200",
+                    };
+                    went(&place, wanted, &format!("{kind}, {size:?}"));
+                }
+                let wrong = format!("{USER}:{WRONG}");
+                for user in [None, Some(wrong.as_str())] {
+                    let place = Place::with_size(&format!("proxy-{kind}-no"), false, &[], size);
+                    through(&place, &proxy, user);
+                    let before = at_the_proxy(&proxy).len();
+                    let error = place.push().unwrap_err();
+                    is_no_push(&place, &error);
+                    let said = format!("{error:#}");
+                    assert!(needs_sign_in(&error).is_none(), "the server's sign-in is not asked for: {said}");
+                    assert!(said.contains("proxy") && said.contains("HTTP 407"), "{kind}, {size:?}: {said}");
+                    assert_eq!(place.sent(), Vec::new());
+                    let posts = at_the_proxy(&proxy)[before..].iter().filter(|(_, method)| method == "POST").count();
+                    println!(
+                        "EVIDENCE|push requests|a proxy that refuses: {kind}, {size:?}, {}|{posts}",
+                        user.is_some()
+                    );
+                    assert!(cfg!(windows) || posts == if user.is_some() { 2 } else { 1 }, "{kind}, {size:?}: {posts}");
+                }
             }
-            let wrong = format!("{USER}:{WRONG}");
-            for user in [None, Some(wrong.as_str())] {
-                let place = Place::with_size(&format!("proxy-{kind}-no"), false, &[], size);
-                through(&place, &proxy, user);
-                let before = at_the_proxy(&proxy).len();
-                let error = place.push().unwrap_err();
-                is_no_push(&place, &error);
-                let said = format!("{error:#}");
-                assert!(needs_sign_in(&error).is_none(), "the server's sign-in is not asked for: {said}");
-                assert!(said.contains("proxy") && said.contains("HTTP 407"), "{kind}, {size:?}: {said}");
-                assert_eq!(place.sent(), Vec::new());
-                let posts = at_the_proxy(&proxy)[before..].iter().filter(|(_, method)| method == "POST").count();
-                println!("EVIDENCE|push requests|a proxy that refuses: {kind}, {size:?}, {}|{posts}", user.is_some());
-                assert!(cfg!(windows) || posts == if user.is_some() { 2 } else { 1 }, "{kind}, {size:?}: {posts}");
-            }
-        }
-    }
+        },
+    );
 }
 
 /// Cancel while the small request waits: nothing of the pack is out, and nothing goes out. While the whole push waits for its

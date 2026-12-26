@@ -2,8 +2,9 @@
 //! any time and more than once; the status of the answer counts however the push was sent; an answer that is cut short is never
 //! a success. Git 2.56.1 is asked beside the engine, with the same server.
 
-use super::sign_in::{ASKS, Size, both, is_no_push, went};
+use super::sign_in::{ASKS, Size, both, is_no_push, ways, went};
 use super::*;
+use std::sync::Mutex;
 
 /// "Not yet", and one with fields that would spoil the answer if they were taken for its own.
 const GO_ON: &str = "100 Continue";
@@ -76,35 +77,33 @@ fn what_a_proxy_says_before_its_answer_is_not_the_answer() {
 #[test]
 fn the_status_counts_however_the_push_was_sent() {
     gated!();
+    let mut rows = Vec::new();
     for before in [None, Some(GO_ON)] {
-        both(|secure, size| {
-            for status in ["403", "413", "429", "500", "502", "503"] {
-                let what = format!("{status} after {before:?}, {size:?}, https {secure}");
-                let mut options = vec!["--pack-status", status];
-                options.extend(before.iter().flat_map(|line| ["--interim", line]));
-                let place = Place::with_size("pa-status", secure, &options, size);
-                let error = place.push().unwrap_err();
-                let said = format!("{error:#}");
-                if status == "403" {
-                    is_no_push(&place, &error);
-                    assert!(
-                        said.contains("HTTP 403") && said.contains("The remote was not changed."),
-                        "{what}: {said}"
-                    );
-                } else {
-                    assert!(push_unsure(&error).is_some() && said.contains("may have arrived"), "{what}: {said}");
-                    assert!(said.contains(&format!("status code: {status}")), "{what}: {said}");
-                }
-                let once =
-                    if size == Size::Large { format!("ask 200, chunked {status}") } else { format!("whole {status}") };
-                went(&place, &once, &what);
-                if size == Size::Large {
-                    let (ok, git) = place.push_as_git();
-                    assert!(!ok && git.contains(status), "Git, {what}: {git}");
-                }
-            }
-        });
+        for (secure, size) in ways() {
+            rows.extend(["403", "413", "429", "500", "502", "503"].map(|status| (before, secure, size, status)));
+        }
     }
+    side_by_side(&rows, |&(before, secure, size, status)| {
+        let what = format!("{status} after {before:?}, {size:?}, https {secure}");
+        let mut options = vec!["--pack-status", status];
+        options.extend(before.iter().flat_map(|line| ["--interim", line]));
+        let place = Place::with_size("pa-status", secure, &options, size);
+        let error = place.push().unwrap_err();
+        let said = format!("{error:#}");
+        if status == "403" {
+            is_no_push(&place, &error);
+            assert!(said.contains("HTTP 403") && said.contains("The remote was not changed."), "{what}: {said}");
+        } else {
+            assert!(push_unsure(&error).is_some() && said.contains("may have arrived"), "{what}: {said}");
+            assert!(said.contains(&format!("status code: {status}")), "{what}: {said}");
+        }
+        let once = if size == Size::Large { format!("ask 200, chunked {status}") } else { format!("whole {status}") };
+        went(&place, &once, &what);
+        if size == Size::Large {
+            let (ok, git) = place.push_as_git();
+            assert!(!ok && git.contains(status), "Git, {what}: {git}");
+        }
+    });
 }
 
 #[test]
@@ -175,32 +174,36 @@ fn a_cancel_is_heard_between_interim_answers() {
 #[test]
 fn a_report_that_is_cut_short_leaves_the_push_open() {
     gated!();
-    let mut wrong = Vec::new();
-    for secure in [false, true] {
-        for size in [Size::Small, Size::Large] {
-            for (end, cut) in
-                ["cut-length", "cut-chunk", "cut-close"].iter().flat_map(|end| [(end, "4"), (end, "8"), (end, "30")])
-            {
-                let what = format!("{end} {cut}, {size:?}, https {secure}");
-                let place = Place::with_size("pa-end", secure, &["--end", end, "--end-of", "rest", "--cut", cut], size);
-                let result = place.push();
-                let arrived = place.arrived();
-                println!("EVIDENCE|a report cut short|{what}|{result:?}");
-                if !result.is_err_and(|error| push_unsure(&error).is_some()) || !arrived {
-                    wrong.push(what);
-                }
-            }
-            let what = format!("close, {size:?}, https {secure}");
-            let place = Place::with_size("pa-end", secure, &["--end", "close"], size);
-            let result = place.push();
-            let arrived = place.arrived();
+    let wrong = Mutex::new(Vec::new());
+    let ways = [(false, Size::Small), (false, Size::Large), (true, Size::Small), (true, Size::Large)];
+    let ends = [("close", "4")].into_iter().chain(
+        ["cut-length", "cut-chunk", "cut-close"].into_iter().flat_map(|end| ["4", "8", "30"].map(|cut| (end, cut))),
+    );
+    let rows: Vec<_> = ends.flat_map(|(end, cut)| ways.map(|(secure, size)| (end, cut, secure, size))).collect();
+    side_by_side(&rows, |&(end, cut, secure, size)| {
+        let what = format!("{end} {cut}, {size:?}, https {secure}");
+        let is_whole = end == "close";
+        let mut options = vec!["--end", end, "--cut", cut];
+        if !is_whole {
+            options.extend(["--end-of", "rest"]);
+        }
+        let place = Place::with_size("pa-end", secure, &options, size);
+        let result = place.push();
+        let arrived = place.arrived();
+        println!("EVIDENCE|a report cut short|{what}|{result:?}");
+        let right = match &result {
+            Ok(()) => is_whole,
+            Err(error) => !is_whole && push_unsure(error).is_some(),
+        };
+        if !right || !arrived {
+            wrong.lock().unwrap().push(format!("{what}: {result:?}"));
+        }
+        if is_whole {
             let (git, said) = place.push_as_git();
             assert!(git && place.arrived_from_git(), "Git, {what}: {said}");
-            if result.is_err() || !arrived {
-                wrong.push(format!("{what}: {result:?}"));
-            }
         }
-    }
+    });
+    let wrong = wrong.into_inner().unwrap();
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
@@ -209,44 +212,44 @@ fn a_report_that_is_cut_short_leaves_the_push_open() {
 #[test]
 fn a_fetch_and_a_clone_read_the_whole_answer() {
     gated!();
-    let mut wrong = Vec::new();
-    for secure in [false, true] {
-        let mut cases: Vec<(String, Vec<&str>)> =
-            WAYS.iter().map(|(name, options)| (name.to_string(), options.to_vec())).collect();
-        cases.push(("close".into(), vec!["--end", "close"]));
-        for (of, cuts) in [("list", &["4", "10"][..]), ("rest", &["4", "10", "5000"])] {
-            for end in ["cut-length", "cut-chunk", "cut-close"] {
-                for cut in cuts {
-                    cases.push((format!("{end}-{of}-{cut}"), vec!["--end", end, "--end-of", of, "--cut", cut]));
-                }
+    let all = Mutex::new(Vec::new());
+    let mut cases: Vec<(String, Vec<&str>)> =
+        WAYS.iter().map(|(name, options)| (name.to_string(), options.to_vec())).collect();
+    cases.push(("close".into(), vec!["--end", "close"]));
+    for (of, cuts) in [("list", &["4", "10"][..]), ("rest", &["4", "10", "5000"])] {
+        for end in ["cut-length", "cut-chunk", "cut-close"] {
+            for cut in cuts {
+                cases.push((format!("{end}-{of}-{cut}"), vec!["--end", end, "--end-of", of, "--cut", cut]));
             }
         }
-        for (name, options) in &cases {
-            let what = format!("{name}, https {secure}");
-            let place = Place::with_size(&format!("pa-read-{name}"), secure, options, Size::Large);
-            // what is there to fetch, put there beside the server
-            run_git(&place.work, &["push", "--quiet", place.bare.to_str().unwrap(), "main"]);
-            let address = run_git(&place.work, &["remote", "get-url", "origin"]);
-            let tip = run_git(&place.work, &["rev-parse", "main"]);
-            let folder = place.work.parent().unwrap();
-            let (reader, target) = (folder.join("reader"), folder.join("cloned"));
-            run_git(folder, &["init", "--quiet", "reader"]);
-            run_git(&reader, &["remote", "add", "origin", &address]);
-            let fetched = place.git.fetch(&place.git.open(&reader).unwrap(), &Cancel::new(), None).map(drop);
-            let got = harness::try_git(&reader, &["rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"]).1;
-            let cloned = place.git.clone_repository(&address, &target, &Cancel::new(), None).map(drop);
-            let (git, said) =
-                harness::try_git(folder, &["-c", "http.sslVerify=false", "clone", "--quiet", &address, "by-git"]);
-            if name.starts_with("cut") {
-                println!("EVIDENCE|cut short|{what}|{fetched:?}|{:?}|Git {git}: {said}", cloned.as_ref().err());
-                if fetched.is_ok() || !got.is_empty() {
-                    wrong.push(format!("fetch, {what}: {fetched:?} {got}"));
-                }
-                if cloned.is_ok() || target.exists() {
-                    wrong.push(format!("clone, {what}: {cloned:?} {}", target.exists()));
-                }
-                continue;
+    }
+    let rows: Vec<_> = cases.iter().flat_map(|case| [(false, case), (true, case)]).collect();
+    side_by_side(&rows, |&(secure, (name, options))| {
+        let mut wrong = Vec::new();
+        let what = format!("{name}, https {secure}");
+        let place = Place::with_size(&format!("pa-read-{name}"), secure, options, Size::Large);
+        // what is there to fetch, put there beside the server
+        run_git(&place.work, &["push", "--quiet", place.bare.to_str().unwrap(), "main"]);
+        let address = run_git(&place.work, &["remote", "get-url", "origin"]);
+        let tip = run_git(&place.work, &["rev-parse", "main"]);
+        let folder = place.work.parent().unwrap();
+        let (reader, target) = (folder.join("reader"), folder.join("cloned"));
+        run_git(folder, &["init", "--quiet", "reader"]);
+        run_git(&reader, &["remote", "add", "origin", &address]);
+        let fetched = place.git.fetch(&place.git.open(&reader).unwrap(), &Cancel::new(), None).map(drop);
+        let got = harness::try_git(&reader, &["rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"]).1;
+        let cloned = place.git.clone_repository(&address, &target, &Cancel::new(), None).map(drop);
+        let (git, said) =
+            harness::try_git(folder, &["-c", "http.sslVerify=false", "clone", "--quiet", &address, "by-git"]);
+        if name.starts_with("cut") {
+            println!("EVIDENCE|cut short|{what}|{fetched:?}|{:?}|Git {git}: {said}", cloned.as_ref().err());
+            if fetched.is_ok() || !got.is_empty() {
+                wrong.push(format!("fetch, {what}: {fetched:?} {got}"));
             }
+            if cloned.is_ok() || target.exists() {
+                wrong.push(format!("clone, {what}: {cloned:?} {}", target.exists()));
+            }
+        } else {
             if fetched.is_err() || got != tip {
                 wrong.push(format!("fetch, {what}: {fetched:?} {got}"));
             }
@@ -257,6 +260,8 @@ fn a_fetch_and_a_clone_read_the_whole_answer() {
                 wrong.push(format!("Git, {what}: {said}"));
             }
         }
-    }
+        all.lock().unwrap().extend(wrong);
+    });
+    let wrong = all.into_inner().unwrap();
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }

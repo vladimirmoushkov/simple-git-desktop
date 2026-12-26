@@ -7,9 +7,14 @@
 #[path = "native_transport/harness.rs"]
 mod harness;
 
-use harness::{Scratch, commit, init, run_git, serial};
-use sgd_core::{Cancel, GitAuthentication, GitAuthenticationKind, PushEnd, is_cancelled, push_unsure, timed_out};
+use harness::{Scratch, commit, copy_all, init, made_once, run_git, serial, side_by_side};
+use sgd_core::{
+    Cancel, GitAuthentication, GitAuthenticationKind, Progress, PushEnd, is_cancelled, push_unsure, timed_out,
+};
 use std::collections::HashMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,10 +51,43 @@ impl At {
 /// Much longer than the limits below, also on a busy machine: what still waits then has no limit.
 const NO_END: Duration = Duration::from_secs(30);
 
+/// What the servers have (`a.git`) has one commit, and `work` has one more, large enough not to fit the connection's buffers;
+/// `large.git` has that too.
+fn repositories() -> PathBuf {
+    made_once("silent", |folder| {
+        let made = Scratch::new("silent_made");
+        let work = made.work("work");
+        commit(&work, "served.txt", "served", "served");
+        let push = |name: &str| {
+            let bare = folder.join(name);
+            run_git(folder, &["init", "--quiet", "--bare", "--initial-branch=main", name]);
+            run_git(&work, &["push", "--quiet", bare.to_str().unwrap(), "main"]);
+        };
+        push("a.git");
+        let mut state = 1u32;
+        let noise: Vec<u8> = (0..8 << 20)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        std::fs::write(work.join("large.bin"), noise).unwrap();
+        run_git(&work, &["add", "large.bin"]);
+        run_git(&work, &["commit", "--quiet", "-m", "large"]);
+        push("large.git");
+        copy_all(&work, &folder.join("work"));
+        copy_all(&made.work("reader"), &folder.join("reader"));
+    })
+}
+
 /// Runs `operation` against a server that stops at `at`; with `cancel_it`, cancels once the server has stopped.
-/// Returns the failure and the time from the server stopping, or from the cancel, to the operation's end. An operation that does not
+/// Returns the failure and the time from the server stopping, or from the cancel, to the operation's end. Of a push the time begins
+/// with the last bytes that went, when that is later, and the third value says how much later: what a server doesn't read any
+/// more still fills the buffers on the way to it, and the limit is for the time in which nothing goes. An operation that does not
 /// end by itself is cancelled after `NO_END`, so that the next row has its turn; that is a failure with that time.
-fn run(at: At, operation: &str, limit: Duration, cancel_it: bool) -> (anyhow::Error, Duration) {
+fn run(at: At, operation: &str, limit: Duration, cancel_it: bool) -> (anyhow::Error, Duration, Duration) {
     let scratch = Scratch::new(&format!("silent_{at:?}_{}", operation.replace(' ', "_")));
     let secure = matches!(at, At::Handshake | At::AfterTls);
     let tls = init().root.join("tls");
@@ -83,27 +121,13 @@ fn run(at: At, operation: &str, limit: Duration, cancel_it: bool) -> (anyhow::Er
         harness::fixture(&name, &args)
     };
 
-    // What is served has one commit, and `work` has one more, large enough not to fit the connection's buffers.
-    let work = scratch.work("work");
-    commit(&work, "served.txt", "served", "served");
-    let bare = server.bare("a");
-    run_git(&work, &["push", "--quiet", bare.to_str().unwrap(), "main"]);
-    let mut state = 1u32;
-    let noise: Vec<u8> = (0..8 << 20)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect();
-    std::fs::write(work.join("large.bin"), noise).unwrap();
-    run_git(&work, &["add", "large.bin"]);
-    run_git(&work, &["commit", "--quiet", "-m", "large"]);
+    let made = repositories();
+    let (work, reader) = (scratch.path("work"), scratch.path("reader"));
+    copy_all(&made.join("work"), &work);
+    copy_all(&made.join("reader"), &reader);
     // (a fetch and a clone need a pack that has a middle)
-    if at == At::SshMiddle && operation != "push" {
-        run_git(&work, &["push", "--quiet", bare.to_str().unwrap(), "main"]);
-    }
+    let served = if at == At::SshMiddle && operation != "push" { "large.git" } else { "a.git" };
+    copy_all(&made.join(served), &server.root.join("a.git"));
     let scheme = match (at.is_ssh(), secure) {
         (true, _) => "ssh",
         (_, true) => "https",
@@ -115,7 +139,9 @@ fn run(at: At, operation: &str, limit: Duration, cancel_it: bool) -> (anyhow::Er
         let folder = init().root.join("home/.ssh");
         std::fs::create_dir_all(&folder).unwrap();
         let key = init().servers.host_public_key(false);
-        std::fs::write(folder.join("known_hosts"), format!("[127.0.0.1]:{} {key}\n", server.port)).unwrap();
+        // (a line for each server: other rows run beside this one)
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(folder.join("known_hosts")).unwrap();
+        file.write_all(format!("[127.0.0.1]:{} {key}\n", server.port).as_bytes()).unwrap();
         GitAuthentication {
             kind: GitAuthenticationKind::OpenSshKey,
             client_path: None,
@@ -123,7 +149,6 @@ fn run(at: At, operation: &str, limit: Duration, cancel_it: bool) -> (anyhow::Er
         }
     });
     let profiles = profile.clone().map(|profile| HashMap::from([("origin".to_string(), profile)]));
-    let reader = scratch.work("reader");
     run_git(&work, &["remote", "add", "origin", &url]);
     run_git(&reader, &["remote", "add", "origin", &url]);
 
@@ -134,6 +159,13 @@ fn run(at: At, operation: &str, limit: Duration, cancel_it: bool) -> (anyhow::Er
     git.set_network_timeouts(limit, limit);
     let cancel = Cancel::new();
     let done = std::sync::atomic::AtomicBool::new(false);
+    // (told after each part of the pack that went)
+    let went = std::cell::Cell::new(None);
+    let progress = |progress: Progress| {
+        if progress.phase == "Writing objects" {
+            went.set(Some(Instant::now()));
+        }
+    };
     let (result, ended, stopped) = std::thread::scope(|scope| {
         let watcher = scope.spawn(|| {
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
@@ -161,9 +193,9 @@ fn run(at: At, operation: &str, limit: Duration, cancel_it: bool) -> (anyhow::Er
         let result = match operation {
             "fetch" => git.open(&reader).and_then(|at| git.fetch(&at, &cancel, profiles.as_ref())),
             "clone" => git.clone_repository(&url, &scratch.path("copy"), &cancel, profile.as_ref()).map(drop),
-            "push" => git
-                .open(&work)
-                .and_then(|at| git.push_with_progress(&at, "main", Some("origin"), None, &cancel, profiles.as_ref())),
+            "push" => git.open(&work).and_then(|at| {
+                git.push_with_progress(&at, "main", Some("origin"), Some(&progress), &cancel, profiles.as_ref())
+            }),
             _ => git.open(&reader).and_then(|at| git.check_remote(&at, "origin", &cancel, profile.as_ref())),
         };
         let ended = Instant::now();
@@ -174,7 +206,8 @@ fn run(at: At, operation: &str, limit: Duration, cancel_it: bool) -> (anyhow::Er
     let stopped = stopped.unwrap_or_else(|| {
         panic!("{at:?} {operation}: the server did not get there: {error:#}: {:?}", server.log_lines())
     });
-    (error, ended.saturating_duration_since(stopped))
+    let begins = went.get().filter(|_| !cancel_it).map_or(stopped, |went| went.max(stopped));
+    (error, ended.saturating_duration_since(begins), begins - stopped)
 }
 
 /// Ends the program as a failure when one operation takes longer than any time limit in it can explain and doesn't hear a cancel
@@ -182,13 +215,14 @@ fn run(at: At, operation: &str, limit: Duration, cancel_it: bool) -> (anyhow::Er
 struct EndsIn2Minutes(std::sync::mpsc::Sender<()>);
 
 impl EndsIn2Minutes {
-    fn begin(what: String, ended_before: &[String]) -> EndsIn2Minutes {
+    fn begin(what: String, ended_before: Arc<Mutex<Vec<String>>>) -> EndsIn2Minutes {
         let (alive, ended) = std::sync::mpsc::channel::<()>();
-        let said = format!("{}\nFAILED: {what} has not ended after 2 minutes\n", ended_before.join("\n"));
         std::thread::spawn(move || {
             if ended.recv_timeout(Duration::from_secs(120)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                let before = ended_before.lock().unwrap().join("\n");
+                let said = format!("{before}\nFAILED: {what} has not ended after 2 minutes\n");
                 // (not with `eprintln`: the test program collects that, and it would go with the exit)
-                let _ = std::io::Write::write_all(&mut std::io::stderr(), said.as_bytes());
+                let _ = std::io::stderr().write_all(said.as_bytes());
                 std::process::exit(101);
             }
         });
@@ -208,29 +242,36 @@ fn table(at: &[At], cancel_it: bool) {
         return;
     }
     let _serial = serial();
-    let (mut wrong, mut ended) = (Vec::new(), Vec::new());
-    for &at in at {
-        for operation in at.operations() {
-            let limit = Duration::from_secs(if cancel_it { 8 } else { 3 });
-            let whole = Instant::now();
-            let guard = EndsIn2Minutes::begin(format!("{at:?} {operation}, with Cancel: {cancel_it}"), &ended);
-            let (error, took) = run(at, operation, limit, cancel_it);
-            drop(guard);
-            // (a push that is cut off while it sends may have reached the server: a type of its own)
-            let end = push_unsure(&error).map(|unsure| &unsure.end);
-            let right = if cancel_it {
-                (is_cancelled(&error) || end == Some(&PushEnd::Cancelled)) && took < Duration::from_secs(1)
-            } else {
-                // (one limit, not one for each step that waits)
-                (timed_out(&error).is_some() || matches!(end, Some(PushEnd::TimedOut(..)))) && took < limit + limit / 2
-            };
-            ended.push(format!("{at:?} {operation}: {took:?} (with its preparation {:?}) {error:#}", whole.elapsed()));
-            println!("{}", ended.last().unwrap());
-            if !right {
-                wrong.push(format!("{at:?} {operation}: {took:?}: {error:#}"));
-            }
+    let (wrong, ended) = (Mutex::new(Vec::new()), Arc::new(Mutex::new(Vec::new())));
+    let rows: Vec<_> = at.iter().flat_map(|at| at.operations().iter().map(|operation| (*at, *operation))).collect();
+    // (before the first row's two minutes begin)
+    repositories();
+    side_by_side(&rows, |&(at, operation)| {
+        let limit = Duration::from_secs(if cancel_it { 8 } else { 3 });
+        let whole = Instant::now();
+        let guard = EndsIn2Minutes::begin(format!("{at:?} {operation}, with Cancel: {cancel_it}"), ended.clone());
+        let (error, took, later) = run(at, operation, limit, cancel_it);
+        drop(guard);
+        // (a push that is cut off while it sends may have reached the server: a type of its own)
+        let end = push_unsure(&error).map(|unsure| &unsure.end);
+        let right = if cancel_it {
+            (is_cancelled(&error) || end == Some(&PushEnd::Cancelled)) && took < Duration::from_secs(1)
+        } else {
+            // (one limit, not one for each step that waits)
+            (timed_out(&error).is_some() || matches!(end, Some(PushEnd::TimedOut(..)))) && took < limit + limit / 2
+        };
+        let said = format!(
+            "{at:?} {operation}: {took:?} (bytes went for {later:?} before that; with its preparation {:?}) {error:#}",
+            whole.elapsed()
+        );
+        println!("{said}");
+        ended.lock().unwrap().push(said);
+        if !right {
+            wrong.lock().unwrap().push(format!("{at:?} {operation}: {took:?}: {error:#}"));
         }
-    }
+    });
+    let wrong = wrong.into_inner().unwrap();
+    assert_eq!(ended.lock().unwrap().len(), rows.len());
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 

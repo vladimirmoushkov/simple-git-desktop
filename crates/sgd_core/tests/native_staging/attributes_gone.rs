@@ -169,7 +169,11 @@ fn only_a_file_that_is_read_ends_the_rules_of_a_deleted_attributes_file() {
             mode(d, 0o600);
             mode(d, 0o644);
         }),
-        ("executable", true, &|d| mode(d, 0o755)),
+        ("executable", true, &|d| {
+            // (without `core.filemode` only the change time tells: another second of it, as above)
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            mode(d, 0o755)
+        }),
         ("a link", false, &|d| {
             std::fs::remove_file(d.join("z.txt")).unwrap();
             std::os::unix::fs::symlink("nowhere", d.join("z.txt")).unwrap();

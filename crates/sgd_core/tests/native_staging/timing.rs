@@ -631,3 +631,79 @@ fn stage_and_commit_after_a_switch_of_2000_files() {
 fn stage_and_commit_after_a_switch_of_6000_files() {
     measure_after_a_switch(6_000);
 }
+
+/// PROBE, not for joining: ten passes of unstaging 4,000 files and ten of 200, by Git and by the engine in turns, every pass
+/// printed, ours with its steps. Half of the files are in HEAD with another content, half are new. All objects come in one
+/// pack, and the staged index is put back as a file before each pass, so nothing but the unstaging takes time.
+#[test]
+#[ignore = "a probe"]
+fn unstage_passes() {
+    use std::io::Write;
+    for count in [4_000usize, 200] {
+        let rig = Rig::empty(&format!("unstage_passes_{count}"));
+        let names = files(count);
+        let mut stream = Vec::new();
+        for (version, branch) in ["one", "two"].into_iter().enumerate() {
+            stream.extend(
+                format!("commit refs/heads/{branch}\ncommitter A <a@example.com> {T0} +0000\ndata 1\nc\n").bytes(),
+            );
+            for (n, name) in names.iter().enumerate().filter(|(n, _)| version == 1 || n % 2 == 0) {
+                let text = format!("file {n}, version {version}\n");
+                stream.extend(format!("M 100644 inline {name}\ndata {}\n{text}\n", text.len()).bytes());
+            }
+        }
+        // (the branch of HEAD is there with a commit before anything is reset)
+        stream.extend(b"reset refs/heads/main\nfrom refs/heads/two\n\n");
+        rig.both(|d| {
+            git_ok(d, &["config", "core.autocrlf", "false"]);
+            git_ok(d, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+            let mut import = crate::common::command()
+                .arg("-C")
+                .arg(d)
+                .args(["-c", "fastimport.unpackLimit=0", "fast-import", "--quiet"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            import.stdin.take().unwrap().write_all(&stream).unwrap();
+            assert!(import.wait().unwrap().success());
+            git_ok(d, &["reset", "-q", "--hard", "refs/heads/two"]);
+            git_ok(d, &["reset", "-q", "--soft", "refs/heads/one"]);
+        });
+        std::thread::sleep(Duration::from_millis(1_100));
+        rig.both(|d| drop(git_ok(d, &["update-index", "--force-write-index"])));
+        let all: Vec<&str> = names.iter().map(String::as_str).collect();
+        let changes = rig.changes(&all);
+        assert_eq!(changes.len(), count, "not everything is staged");
+        let index = |d: &Path| git_dir(d).join("index");
+        let staged = [&rig.pair.git, &rig.pair.native].map(|d| std::fs::read(index(d)).unwrap());
+        let locations = [location(&rig.pair.git), location(&rig.pair.native)];
+        let mut times: [Vec<f64>; 2] = Default::default();
+        for round in 0..10 {
+            for (d, bytes) in [&rig.pair.git, &rig.pair.native].into_iter().zip(&staged) {
+                std::fs::write(index(d), bytes).unwrap();
+            }
+            for side in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                sgd_core::native_write::marks::start();
+                let started = Instant::now();
+                match side {
+                    0 => rig.oracle.unstage(&locations[0], &changes).unwrap(),
+                    _ => rig.native.unstage_cancellable(&locations[1], &changes, &Cancel::new()).unwrap(),
+                }
+                let took = started.elapsed().as_secs_f64() * 1000.0;
+                let steps = sgd_core::native_write::marks::take();
+                times[side].push(took);
+                let who = ["git", "engine"][side];
+                evidence("unstage", format!("{count} files, round {round}, {who}: {took:.0} ms ({steps})"));
+            }
+            assert_eq!(git_ok(&rig.pair.git, &["ls-files", "-s"]), git_ok(&rig.pair.native, &["ls-files", "-s"]));
+            assert_eq!(git_ok(&rig.pair.native, &["diff", "--cached", "--name-only"]), "");
+        }
+        for (who, of) in ["git", "engine"].into_iter().zip(&mut times) {
+            of.sort_by(f64::total_cmp);
+            evidence(
+                "unstage",
+                format!("{count} files, {who}: median {:.0} ms, smallest {:.0}, largest {:.0}", of[5], of[0], of[9]),
+            );
+        }
+    }
+}

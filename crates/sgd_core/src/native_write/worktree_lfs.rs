@@ -9,6 +9,7 @@ use super::{flush, worktree_guard};
 use crate::Git;
 use crate::lfs::fetch::Missing;
 use crate::lfs::leaving::{self, State};
+use crate::lfs::left_out::{self, LeftOut};
 use crate::lfs::pointer::Pointer;
 use crate::lfs::smudge::{Smudge, Unwritable, Written};
 use crate::lfs::store::{Reading, Store, named};
@@ -126,6 +127,13 @@ pub(super) fn settle(
             },
         );
         reading.check()?;
+        let brought = jobs.iter().find(|job| job.path == left_out::FILE).map(|job| job.new);
+        let left_out = std::cell::LazyCell::new(|| LeftOut::of_move(repo, &config, brought));
+        let is_left_out = |path: &str| {
+            reading.check()?;
+            let by = left_out.as_ref().map_err(String::clone).and_then(|left_out| left_out.by(path));
+            by.map(|by| by.is_some()).map_err(|reason| refuse(format!("Git LFS: {reason}")))
+        };
         let mut other = Vec::new();
         for ((at, ..), decision) in written.iter().zip(decided) {
             let job = &mut jobs[*at];
@@ -136,6 +144,8 @@ pub(super) fn settle(
                     arriving = arriving.saturating_add(source.pointer.size);
                     job.lfs = Some(source);
                 }
+                // (nobody is asked for it, and the setting is somebody's wish, so nothing is said)
+                Err(Unwritable::Missing(_) | Unwritable::Damaged(_)) if is_left_out(&job.path)? => {}
                 Err(Unwritable::Missing(_)) if !reading.can_ask() && reading.gets_a_pointer(&job.path) => {}
                 Err(Unwritable::Missing(_)) if smudge.pointer_when_missing && !reading.can_ask() => {
                     reading.stays_a_pointer(&job.path);
@@ -329,7 +339,7 @@ pub(super) fn missing_ahead(
 ) -> Vec<Missing> {
     let rules = PickRules { repo, tree: worktree_guard::TreeRules::of_tree(repo, tree) };
     let workdir = repo.workdir().expect("a pick has a working folder");
-    let _ = look_ahead_by(git, repo, workdir, &rules, operation, changes, reading);
+    let _ = look_ahead_by(git, repo, workdir, Some(tree), &rules, operation, changes, reading);
     reading.take_missing()
 }
 
@@ -368,7 +378,16 @@ pub(super) fn look_ahead(
     reading: &Reading,
 ) -> Result<()> {
     let workdir = repo.workdir().expect("a switch has a working folder");
-    look_ahead_by(git, repo, workdir, &worktree_guard::TreeRules::of_tree(repo, tree), operation, changes, reading)
+    look_ahead_by(
+        git,
+        repo,
+        workdir,
+        None,
+        &worktree_guard::TreeRules::of_tree(repo, tree),
+        operation,
+        changes,
+        reading,
+    )
 }
 
 /// The same for the files of a worktree that is still to be made, somewhere below `place`.
@@ -381,13 +400,25 @@ pub(crate) fn look_ahead_of_a_new_folder(
     changes: &[Change],
     reading: &Reading,
 ) -> Result<()> {
-    look_ahead_by(git, repo, place, &worktree_guard::TreeRules::of_tree(repo, tree), operation, changes, reading)
+    look_ahead_by(
+        git,
+        repo,
+        place,
+        Some(tree),
+        &worktree_guard::TreeRules::of_tree(repo, tree),
+        operation,
+        changes,
+        reading,
+    )
 }
 
+/// `made`: the tree whose `.lfsconfig` counts, where the one that is here now does not (a new folder, a later pick).
+#[allow(clippy::too_many_arguments)]
 fn look_ahead_by(
     git: &Git,
     repo: &Repository,
     workdir: &Path,
+    made: Option<&git2::Tree<'_>>,
     rules: &dyn IndexBlobs,
     operation: &str,
     changes: &[Change],
@@ -445,11 +476,26 @@ fn look_ahead_by(
         return Err(refuse(format!("{path} (its pointer names an extension, a program that is not run)")));
     }
     let store = Store::of(repo.commondir());
-    let missing: Vec<Missing> = large
+    let mut missing: Vec<Missing> = large
         .iter()
         .filter(|(_, pointer)| !store.seems_to_have(pointer))
         .map(|(path, pointer)| Missing { pointer: pointer.clone(), path: path.to_string() })
         .collect();
+    if !missing.is_empty() {
+        let brought = || changes.iter().find(|change| change.path == left_out::FILE);
+        let left_out = match made {
+            Some(tree) => LeftOut::of_tree(repo, &config, tree),
+            None => LeftOut::of_move(repo, &config, brought().map(|change| change.new)),
+        };
+        let said = |reason: String| refuse(format!("Git LFS: {reason}"));
+        let left_out = left_out.map_err(said)?;
+        for file in std::mem::take(&mut missing) {
+            reading.check()?;
+            if left_out.by(&file.path).map_err(said)?.is_none() {
+                missing.push(file);
+            }
+        }
+    }
     // (without a list to end with, the person gets pointers)
     if missing.is_empty() || !reading.can_ask() {
         return Ok(());

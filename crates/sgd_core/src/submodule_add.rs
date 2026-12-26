@@ -27,9 +27,11 @@ use crate::native_write::sharing;
 use crate::process::{full_path, git_error};
 use crate::progress::Progress;
 use crate::submodule_clone::{Created, Place, checked_git_dir, pointer_to};
-use crate::submodule_config::{check_submodule_name, starts_with_dot_dot_slash, starts_with_dot_slash, unsupported};
+use crate::submodule_config::{
+    Recorded, check_submodule_name, recorded_gitmodules, starts_with_dot_dot_slash, starts_with_dot_slash, unsupported,
+};
 use anyhow::Result;
-use git2::{Config, ErrorCode};
+use git2::Config;
 use std::path::Path;
 
 const OP: &str = "add a submodule";
@@ -47,56 +49,39 @@ fn fatal(error: &git2::Error) -> anyhow::Error {
 /// as resolved (Git does; a known difference).
 fn refuse_without_gitmodules(repo: &git2::Repository, modules_file: &Path) -> Result<()> {
     const FILE: &str = ".gitmodules";
-    let mut index = repo.index().map_err(|error| fatal(&error))?;
-    index.read(true).map_err(|error| fatal(&error))?;
-    let stages: Vec<u16> =
-        index.iter().filter(|entry| entry.path == FILE.as_bytes()).map(|entry| entry.flags >> 12 & 3).collect();
-    let is_there = match modules_file.symlink_metadata() {
-        Ok(_) => true,
-        Err(error) if crate::not_there::is_absent(&error) => false,
+    let recorded = recorded_gitmodules(repo).map_err(|error| fatal(&error))?;
+    match modules_file.symlink_metadata() {
+        Ok(_) if matches!(recorded, Recorded::InConflict) => {
+            return Err(git_error(
+                format!(
+                    "fatal: {FILE} is in conflict, and adding a submodule would record it as resolved. Resolve it first."
+                ),
+                128,
+            ));
+        }
+        Ok(_) => return Ok(()),
+        Err(error) if crate::not_there::is_absent(&error) => {}
         Err(error) => return Err(git_error(format!("fatal: could not read {FILE}: {error}"), 128)),
+    }
+    let way_out = match recorded {
+        Recorded::Nowhere => return Ok(()),
+        Recorded::Commit(_) => {
+            "Its deletion is staged: commit that first, or bring the file back, and add the submodule again"
+        }
+        Recorded::InConflict => {
+            "It is in conflict: resolve that first, with the file in its place, and add the submodule again"
+        }
+        Recorded::Index(_) => {
+            "Bring the file back (discard its deletion), or commit its deletion first, and add the submodule again"
+        }
     };
-    if !is_there {
-        let committed = || -> std::result::Result<bool, git2::Error> {
-            let tree = match repo.head() {
-                Ok(head) => head.peel_to_tree()?,
-                // (no commit yet)
-                Err(error) if matches!(error.code(), ErrorCode::UnbornBranch | ErrorCode::NotFound) => {
-                    return Ok(false);
-                }
-                Err(error) => return Err(error),
-            };
-            Ok(tree.get_name(FILE).is_some())
-        };
-        let way_out = match stages.is_empty() {
-            false if stages.iter().any(|stage| *stage != 0) => {
-                "It is in conflict: resolve that first, with the file in its place, and add the submodule again"
-            }
-            false => {
-                "Bring the file back (discard its deletion), or commit its deletion first, and add the submodule again"
-            }
-            true if committed().map_err(|error| fatal(&error))? => {
-                "Its deletion is staged: commit that first, or bring the file back, and add the submodule again"
-            }
-            true => return Ok(()),
-        };
-        return Err(git_error(
-            format!(
-                "fatal: please make sure that the {FILE} file is in the working tree\n{way_out}. Otherwise the addresses of \
+    Err(git_error(
+        format!(
+            "fatal: please make sure that the {FILE} file is in the working tree\n{way_out}. Otherwise the addresses of \
 the other submodules would be lost."
-            ),
-            128,
-        ));
-    }
-    if stages.iter().any(|stage| *stage != 0) {
-        return Err(git_error(
-            format!(
-                "fatal: {FILE} is in conflict, and adding a submodule would record it as resolved. Resolve it first."
-            ),
-            128,
-        ));
-    }
-    Ok(())
+        ),
+        128,
+    ))
 }
 
 impl Git {

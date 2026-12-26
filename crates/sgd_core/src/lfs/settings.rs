@@ -52,34 +52,6 @@ pub(crate) fn other_store(config: &Config) -> Option<&'static str> {
     (!matches!(config_value::setting(config, "lfs.storage"), Ok(None))).then_some("lfs.storage")
 }
 
-/// A setting that changes which files get their content and that is not followed yet: its name.
-/// git-lfs also takes the first two from the repository's `.lfsconfig` (the working file, the index, then HEAD).
-pub(crate) fn unread(config: &Config, repo: &git2::Repository) -> Option<String> {
-    for name in ["lfs.fetchinclude", "lfs.fetchexclude"] {
-        if !matches!(config_value::setting(config, name), Ok(None)) {
-            return Some(name.to_string());
-        }
-    }
-    let file = std::path::Path::new(".lfsconfig");
-    let working = repo.workdir().and_then(|folder| std::fs::read(folder.join(file)).ok());
-    let staged = || {
-        let id = repo.index().ok()?.get_path(file, 0)?.id;
-        Some(repo.find_blob(id).ok()?.content().to_vec())
-    };
-    let committed = || {
-        let id = repo.head().ok()?.peel_to_tree().ok()?.get_path(file).ok()?.id();
-        Some(repo.find_blob(id).ok()?.content().to_vec())
-    };
-    let text = working.or_else(staged).or_else(committed)?;
-    unread_in(&text).map(|name| format!("lfs.{name} in .lfsconfig"))
-}
-
-/// The same for the text of a `.lfsconfig`: the key.
-pub(crate) fn unread_in(text: &[u8]) -> Option<&'static str> {
-    let text = text.to_ascii_lowercase();
-    ["fetchinclude", "fetchexclude"].into_iter().find(|name| text.windows(name.len()).any(|w| w == name.as_bytes()))
-}
-
 /// A setting by which git-lfs gets large files in another way than from a server that is asked over HTTP: its name.
 pub(crate) fn other_transfer(config: &Config) -> Option<String> {
     let mut entries = config.entries(Some("^lfs\\.")).ok()?;

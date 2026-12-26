@@ -1423,6 +1423,17 @@ fn a_small_cache_changes_no_object() {
         // (the pack stays open as long as this has it)
         let keeps = git2::Repository::open(&work).unwrap();
         keeps.odb().unwrap().read(common::oid(&ids[0])).unwrap();
+        // one reader, so that it is the same each time: what the pack needs beyond its own share it borrows
+        let alone = git2::Repository::open(&work).unwrap();
+        let odb = alone.odb().unwrap();
+        let mut most = 0;
+        for id in &ids {
+            odb.read(common::oid(id)).unwrap();
+            most = most.max(borrowed());
+        }
+        drop(odb);
+        drop(alone);
+        assert!(most <= shared && (most > 0 || shared < largest), "{each} {shared}: {most}");
         std::thread::scope(|scope| {
             for thread in 0..6 {
                 let (ids, right, work) = (&ids, &right, &work);
@@ -1440,8 +1451,11 @@ fn a_small_cache_changes_no_object() {
                 });
             }
         });
-        println!("EVIDENCE|cache: {each} and {shared} of {all} bytes: {} borrowed", borrowed());
-        assert!(borrowed() <= shared && (borrowed() > 0 || shared < largest), "{each} {shared}: {}", borrowed());
+        println!("EVIDENCE|cache: {each} and {shared} of {all} bytes: {} borrowed, at most {most} by one", borrowed());
+        // The threads have ended, so this is what the pack has now. Which bases stay depends on who read last: a pack with
+        // a share of its own can have come down to it again, and then it owes nothing.
+        assert!(borrowed() <= shared, "{each} {shared}: {}", borrowed());
+        assert!(borrowed() > 0 || each > 0 || shared < largest, "{each} {shared}");
         drop(keeps);
         assert_eq!(borrowed(), 0, "{each} {shared}");
     }

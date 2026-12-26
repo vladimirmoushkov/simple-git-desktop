@@ -20,6 +20,7 @@
 //!
 //! Nothing here fails the clone. What cannot be read or written becomes a line of the notice.
 
+use crate::lfs::{self, left_out::By, left_out::LeftOut};
 use crate::native_patch::attributes::{Attributes, Git2Index, IndexFallback, ReadOrder, Sources};
 use crate::native_patch::convert::{Converter, Plan};
 use crate::native_write::checkout_guards::Change;
@@ -42,6 +43,12 @@ struct Left {
     path: String,
     attribute: &'static str,
     value: String,
+}
+
+impl Left {
+    fn is_large(&self) -> bool {
+        self.attribute == "filter" && self.value == lfs::settings::FILTER
+    }
 }
 
 /// What a clone's checkout is called in a refusal, and in a notice about a file that was in the way.
@@ -206,7 +213,7 @@ fn write_files(
     }
     let left: Vec<Left> =
         proof.stored.into_iter().map(|(path, attribute, value)| Left { path, attribute, value }).collect();
-    lines.extend(left_notice(&left));
+    lines.extend(left_notice(&left, &left_out(repo, &left)));
     lines.extend(applied.notices);
     if !proof.undecided.is_empty() {
         lines.push(format!(
@@ -337,7 +344,7 @@ fn examine(git: &Git, repo: &Repository) -> Result<Vec<String>, String> {
             crate::config_value::said(&error)
         )),
     }
-    lines.extend(left_notice(&left));
+    lines.extend(left_notice(&left, &left_out(repo, &left)));
     if !kept.is_empty() {
         lines.push(format!(
             "{} {} left as the checkout wrote {}{}: a link, another spelling of a folder or a changed file was in the \
@@ -795,10 +802,18 @@ fn names<'a>(items: impl Iterator<Item = &'a str>) -> String {
     if more > 0 { format!(" ({list} and {more} more)") } else { format!(" ({list})") }
 }
 
-/// The lines about files left as stored: Git LFS first, then other filters, then encodings.
-fn left_notice(left: &[Left]) -> Vec<String> {
+/// The setting that leaves each of `left` out of the download of large files.
+fn left_out(repo: &Repository, left: &[Left]) -> Vec<Option<By>> {
+    let list = || LeftOut::here(repo, &repo.config().ok()?.snapshot().ok()?).ok();
+    let list = if left.iter().any(Left::is_large) { list() } else { None };
+    left.iter().map(|file| list.as_ref().filter(|_| file.is_large())?.by(&file.path).ok()?).collect()
+}
+
+/// The lines about files left as stored: Git LFS first, then other filters, then encodings. `out` is [`left_out`]'s.
+fn left_notice(left: &[Left], out: &[Option<By>]) -> Vec<String> {
     let mut lines = Vec::new();
-    let lfs: Vec<&Left> = left.iter().filter(|file| file.attribute == "filter" && file.value == "lfs").collect();
+    let large = left.iter().zip(out).filter(|(file, _)| file.is_large());
+    let lfs: Vec<&Left> = large.filter(|(_, out)| out.is_none()).map(|(file, _)| file).collect();
     let filters: Vec<&Left> = left.iter().filter(|file| file.attribute == "filter" && file.value != "lfs").collect();
     let encoded: Vec<&Left> = left.iter().filter(|file| file.attribute == "working-tree-encoding").collect();
     if !lfs.is_empty() {
@@ -810,6 +825,10 @@ fn left_notice(left: &[Left]) -> Vec<String> {
             names(lfs.iter().map(|file| file.path.as_str()))
         ));
     }
+    // (the person knows the settings of their own)
+    let theirs: Vec<By> = out.iter().flatten().filter(|by| by.is_the_repositorys).copied().collect();
+    let said = lfs::left_out::said(&theirs).into_iter();
+    lines.extend(said.map(|said| format!("{said}: only the Git LFS pointer is there.")));
     if !filters.is_empty() {
         lines.push(format!(
             "{} {} set to be changed by a filter{}: written as stored, without the filter.",
@@ -872,7 +891,7 @@ mod tests {
             Left { path: "x.txt".into(), attribute: "working-tree-encoding", value: "utf-16".into() },
             Left { path: "y.txt".into(), attribute: "filter", value: "mine".into() },
         ];
-        let lines = left_notice(&left);
+        let lines = left_notice(&left, &[None; 3]);
         assert_eq!(lines.len(), 3);
         assert!(
             lines[0].starts_with("1 file uses Git LFS (big.bin): their content was not downloaded"),

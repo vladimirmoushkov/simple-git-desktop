@@ -180,7 +180,7 @@ pub fn pack_commits_read_for_tests() -> usize {
 pub use native_ignore::IgnoreAnswer;
 pub use native_incremental::WatchJournal;
 pub use native_write::abort::MergeToAbort;
-pub use native_write::half_made::{HalfMadeRefusal, HalfMadeWorktree, half_made_refusal};
+pub use native_write::half_made::{HalfMadeKind, HalfMadeRefusal, HalfMadeWorktree, half_made_refusal};
 pub use native_write::interrupted_merge::{
     InterruptedMerge, InterruptedMergeChanged, InterruptedMergeState, interrupted_merge_changed,
 };

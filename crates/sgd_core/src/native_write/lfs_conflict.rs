@@ -124,7 +124,7 @@ pub(crate) fn taken_over(
 }
 
 /// Whether `git add` would enter the working `file` as the pointer `id`.
-pub(super) fn is_content_of(repo: &Repository, file: &Path, id: Oid, reading: &Reading) -> bool {
+pub(crate) fn is_content_of(repo: &Repository, file: &Path, id: Oid, reading: &Reading) -> bool {
     is_pointer(repo, id)
         && cleaned(file, reading).is_ok_and(|text| repo.find_blob(id).is_ok_and(|blob| blob.content() == text))
 }

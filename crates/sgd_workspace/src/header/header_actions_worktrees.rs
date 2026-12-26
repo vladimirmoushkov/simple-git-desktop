@@ -2,21 +2,34 @@
 //! MainWindow.Worktrees.cs).
 
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gpui::{AppContext as _, Context};
-use sgd_core::{BranchDetails, BranchReference, Worktree};
+use sgd_core::{
+    BranchDetails, BranchReference, HalfMadeKind, HalfMadeRefusal, HalfMadeWorktree, Worktree, half_made_refusal,
+};
 
 use super::header_actions::{HeaderActions, parts};
-use super::header_dialogs::{DeleteWorktreeDialog, LockWorktreeDialog, MoveWorktreeDialog, NewWorktreeDialog};
+use super::header_actions_branches::noted;
+use super::header_dialogs::{
+    DeleteWorktreeDialog, LockWorktreeDialog, MoveWorktreeDialog, NewWorktreeDialog, RemoveLeftDialog,
+};
 use super::repository_registry::WorktreeRules;
 use super::sync_rules::n0;
-use crate::operations::{Download, OperationError, OperationHandle, OperationOptions};
+use crate::dialogs::DialogModel;
+use crate::operations::{Download, NoticeAction, OperationError, OperationHandle, OperationOptions};
 use crate::selectors::WorktreeItem;
 use crate::settings::PathKeys;
 use crate::workflow::{WorkspaceSession, display, unknown_state};
 
 type WithTree = Box<dyn FnOnce(&mut HeaderActions, Rc<WorkspaceSession>, Worktree, &mut Context<HeaderActions>)>;
+
+/// What came of "Remove what is left", where it is not a plain failure.
+enum Removed {
+    Done(Vec<String>),
+    MoreLost,
+    Finished(String, Option<Worktree>),
+}
 
 impl HeaderActions {
     /// The row's worktree, or (from a shortcut or menu without a row) the open one when it is linked. The cached rows
@@ -126,7 +139,7 @@ impl HeaderActions {
                     )
                 });
                 if let Some(occupied) = occupied {
-                    this.open_with_notice(&occupied, &format!("{name} is already checked out in {occupied}."), cx);
+                    this.open_branch_worktree(name, occupied, cx);
                     return;
                 }
                 let folder = std::path::absolute(&folder).unwrap_or_else(|_| folder.clone().into());
@@ -228,6 +241,170 @@ impl HeaderActions {
             }),
             cx,
         );
+    }
+
+    /// Opens the worktree at `path`, which has `branch` checked out. One whose making was stopped is not opened: its
+    /// folder is not whole.
+    pub fn open_branch_worktree(&mut self, branch: String, path: String, cx: &mut Context<Self>) {
+        let Some(session) = self.session(cx) else { return };
+        let (git, location) = parts(&session);
+        let read = self.read_async(
+            "Reading worktrees…",
+            // (where these cannot be looked for, the worktree opens as before)
+            move |_| Ok(git.half_made_worktrees(&location).unwrap_or_default()),
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let Some(half_made) = read.await else { return };
+            this.update(cx, |this, cx| {
+                if !this.same_checkout(&session, cx) {
+                    return;
+                }
+                let is_half_made = half_made.iter().filter(|half| half.kind == HalfMadeKind::Worktree).any(|half| {
+                    half.folder.as_deref().is_some_and(|folder| PathKeys::same(Some(&display(folder)), Some(&path)))
+                });
+                if is_half_made {
+                    let text = format!(
+                        "{branch} is checked out in {path}, a worktree whose creation was interrupted: remove what is left \
+                         of it in the list of worktrees."
+                    );
+                    this.show_shortened(&text, Some("Unfinished worktree".into()), cx);
+                } else {
+                    this.open_with_notice(&path, &format!("{branch} is already checked out in {path}."), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// "Open folder" on the row of a folder that an earlier removal set aside and did not finish: the person looks
+    /// into it and deletes it.
+    pub fn open_left_folder(&mut self, item: Option<Arc<WorktreeItem>>, cx: &mut Context<Self>) {
+        self.close_flyouts(cx);
+        let Some(folder) = item.and_then(|item| item.left_of(HalfMadeKind::Unproven)?.folder.clone()) else { return };
+        let Some(launcher) = self.gates.launcher() else { return };
+        let folder = display(&folder);
+        let work = cx.background_spawn(crate::threading::caught_into(async move { launcher.open_folder(&folder) }));
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = work.await {
+                let error = OperationError::from_text(error.message(), Some("Open folder"));
+                this.update(cx, |this, cx| this.operations.update(cx, |tracker, cx| tracker.report_error(error, cx)))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// "Remove what is left…" on the row of a worktree whose making was stopped.
+    pub fn remove_left_worktree(&mut self, item: Option<Arc<WorktreeItem>>, cx: &mut Context<Self>) {
+        self.close_flyouts(cx);
+        let Some(half) = item.and_then(|item| item.left_of(HalfMadeKind::Worktree).cloned()) else { return };
+        let Some(session) = self.session(cx) else { return };
+        self.ask_to_remove_left(session, half, cx);
+    }
+
+    fn ask_to_remove_left(&mut self, session: Rc<WorkspaceSession>, half: HalfMadeWorktree, cx: &mut Context<Self>) {
+        let dialog = cx.new(|_| RemoveLeftDialog::new(&half));
+        let shown = self.dialogs.update(cx, |dialogs, cx| dialogs.show(dialog.clone(), cx));
+        let (git, location) = parts(&session);
+        let id = half.id.clone();
+        self.load_behind(
+            &dialog,
+            &session,
+            "Looking at its files…",
+            move |_| async move { git.lost_with_half_made_worktree(&location, &id) },
+            |dialog: &mut RemoveLeftDialog, files, cx| dialog.loaded(files, cx),
+            Some(Box::new(|dialog: &mut RemoveLeftDialog, error, cx| {
+                dialog.dialog_mut().error = Some(OperationError::from_error(&error, None).summary);
+                cx.notify();
+            })),
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if !shown.await {
+                return;
+            }
+            let Ok(Some((write, answer))) = this.update(cx, |this, cx| {
+                if !this.can_still_write(&session, cx) {
+                    return None;
+                }
+                let dialog = dialog.read(cx);
+                let (confirmed, nobody) = (dialog.files()?.to_vec(), dialog.says_nobody_makes_it());
+                let (git, location) = parts(&session);
+                let (id, folder) = (half.id.clone(), half.folder.clone());
+                let answer: Arc<Mutex<Option<Removed>>> = Arc::default();
+                let said = answer.clone();
+                let write = this.run_write(
+                    "Removing what is left of the worktree…",
+                    None,
+                    OperationOptions::UNCANCELLABLE_WRITE,
+                    move |_| {
+                        let removed = match git.remove_half_made_worktree(&location, &id, &confirmed, nobody) {
+                            Ok(notes) => Removed::Done(notes),
+                            Err(error) => match half_made_refusal(&error) {
+                                Some(HalfMadeRefusal::MoreLost(_)) => Removed::MoreLost,
+                                // (with the worktree as the list has it, for "Unlock")
+                                Some(refusal @ HalfMadeRefusal::Finished) => {
+                                    let listed = git.worktrees(&location)?.into_iter().find(|tree| {
+                                        folder.as_deref().is_some_and(|folder| {
+                                            PathKeys::same(Some(&display(&tree.path)), Some(&display(folder)))
+                                        })
+                                    });
+                                    Removed::Finished(refusal.to_string(), listed)
+                                }
+                                _ => return Err(error),
+                            },
+                        };
+                        *said.lock().expect("the answer is not poisoned") = Some(removed);
+                        Ok(())
+                    },
+                    None,
+                    cx,
+                );
+                Some((write, answer))
+            }) else {
+                return;
+            };
+            if !write.await {
+                return;
+            }
+            let removed = answer.lock().expect("the answer is not poisoned").take();
+            this.update(cx, |this, cx| match removed {
+                Some(Removed::Done(notes)) => {
+                    let name = half.folder.as_deref().and_then(|folder| folder.file_name());
+                    let name = name.map_or_else(|| half.id.clone(), |name| name.to_string_lossy().into_owned());
+                    let text = noted(&format!("Removed what was left of {name}"), &notes);
+                    this.show_shortened(&text, Some("Removed what was left".into()), cx);
+                }
+                // asked again, with what is there now
+                Some(Removed::MoreLost) => this.ask_to_remove_left(session, half, cx),
+                Some(Removed::Finished(said, listed)) => this.offer_unlock(&said, listed, cx),
+                None => {}
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The refusal of a worktree that is complete but for its mark, with "Unlock" beside it.
+    fn offer_unlock(&mut self, said: &str, tree: Option<Worktree>, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        self.operations.update(cx, |tracker, cx| {
+            tracker.report_error(OperationError::from_text(said, None), cx);
+            let Some(tree) = tree else { return };
+            tracker.offer(
+                NoticeAction::new("Unlock", move |_, cx| {
+                    let item = Arc::new(WorktreeItem::new(tree.clone(), false));
+                    let this = this.clone();
+                    // (the button is pressed while the tracker is held)
+                    cx.defer(move |cx| {
+                        this.update(cx, |this, cx| this.unlock_worktree(Some(item), cx)).ok();
+                    });
+                }),
+                cx,
+            );
+        });
     }
 
     /// "Move…": into a parent folder (under the worktree's name) or to a new path; the moved worktree reopens if it

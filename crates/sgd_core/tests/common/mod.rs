@@ -279,7 +279,23 @@ pub fn native(variables: impl IntoIterator<Item = (String, String)>) -> Git {
 
 /// Writes a hook, executable where files have modes. Git (and the engine) pass over a hook that is not executable, so a
 /// test that only writes the file proves nothing outside Windows.
+///
+/// Where files have modes another program writes it. A program that a test beside this one starts at that moment would have
+/// the file open for writing too, until it begins, and Linux runs no file that is open so ("Text file busy").
 pub fn write_hook(path: impl AsRef<Path>, text: impl AsRef<[u8]>) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        let mut shell = std::process::Command::new("/bin/sh");
+        shell.args(["-c", "cat > \"$0\""]).arg(path.as_ref()).stdin(std::process::Stdio::piped());
+        let mut shell = shell.spawn()?;
+        let sent = shell.stdin.take().expect("it is piped").write_all(text.as_ref());
+        if !shell.wait()?.success() {
+            return Err(std::io::Error::other(format!("{} was not written", path.as_ref().display())));
+        }
+        sent?;
+    }
+    #[cfg(not(unix))]
     std::fs::write(&path, text)?;
     make_executable(path.as_ref())
 }

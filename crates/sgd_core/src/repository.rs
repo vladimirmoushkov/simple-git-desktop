@@ -531,7 +531,9 @@ impl Git {
     }
 
     /// `git worktree remove` with `--force` given `force` times (0, 1: a worktree with changes or submodules, 2: also
-    /// a locked one). The app asks for 0 only: it explains a worktree with changes instead.
+    /// a locked one). The app asks for 0 only: it explains a worktree with changes instead. While the worktree's folder is
+    /// there, `force` also deletes the repositories of its submodules, with commits that are nowhere else: whoever offers
+    /// this to a person has to name them first. (When the folder is gone they are kept, whatever `force` says.)
     pub fn remove_worktree_with(&self, location: &RepositoryLocation, worktree: &Worktree, force: u8) -> Result<()> {
         let path = linked_path(worktree)?;
         if self.is_native() {

@@ -112,8 +112,8 @@ fn reads_and_writes_wait_for_a_file_held_for_a_moment() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The same files held until the operation has answered: it is refused and has changed nothing, or it did not need the file. Nothing
-/// that is only held is called damaged, or missing.
+/// The same files held until the operation has answered: it is refused and has changed nothing, or it did not need the file. A refusal
+/// names the file and says that another program holds it, and nothing that followed from that.
 #[test]
 fn a_file_that_stays_held_is_not_called_damaged() {
     let mut wrong = Vec::new();
@@ -135,20 +135,37 @@ fn a_file_that_stays_held_is_not_called_damaged() {
                 "open" => git.open(&clone).map(drop),
                 "status" => git.status(&at).map(|status| shown = format!("{status:?}")),
                 "branches" => git.read_inventory(&at, None).map(|found| shown = format!("{:?}", found.branches)),
-                "new branch" => native_write::create_branch(&git, &at, "new", &cancel),
-                "switch" => native_write::switch_branch(&git, &at, "side", &cancel),
-                _ => {
-                    let request = CommitRequest { message: "mine".into(), default_identity: None };
-                    native_write::commit(&git, &at, &request, &cancel).map(drop)
-                }
+                "new branch" => git.create_branch(&at, "new"),
+                "switch" => git.switch_noticing(&at, "side", None, &cancel).map(drop),
+                _ => git.commit(&at, "mine", None, None, &cancel),
             };
+            // an open goes on with the branch when only the index or packed-refs is held; any other held file keeps the refusal
+            if operation == "status" {
+                let read = git.status_or_refusal(&at);
+                let is_right = match (name, read.map_err(|error| git.status_without_changes(&at, error))) {
+                    ("index" | "packed-refs", Err(Ok(shown))) => {
+                        shown.branch.as_deref() == Some("main")
+                            && shown.head.is_some()
+                            && shown.upstream.as_deref() == Some("origin/main")
+                            && shown.changes.is_empty()
+                            && shown.refused.is_some_and(|why| why.contains(&format!("holds {name}")))
+                    }
+                    ("index" | "packed-refs", _) => false,
+                    (_, Err(Err(error))) => sgd_core::busy(&error).is_some(),
+                    _ => false,
+                };
+                if !is_right {
+                    wrong.push(format!("the status for an open, {name}"));
+                }
+            }
             drop(held);
             let (answer, locks) = (answer.map_err(|error| format!("{error:#}")), lock_files(&clone));
             evidence("held references", format!("for good: {operation}, {name}: {answer:?} {shown}"));
             let said = answer.as_ref().err().map_or("", String::as_str);
-            let is_false = ["damaged", "bad object", "corrupt", "not there", "does not exist", "not found", "no such"]
-                .iter()
-                .any(|word| said.to_lowercase().contains(word));
+            let reasons = "damaged,bad object,corrupt,not there,does not exist,not found,no such,unborn,replace refs,format of,\
+                           cannot be read,layout,os error";
+            let is_false = reasons.split(',').any(|word| said.to_lowercase().contains(word))
+                || answer.is_err() && !(said.contains(name) && said.to_lowercase().contains("another program"));
             let is_same = answer.is_ok() || references(&clone) == before;
             // (a commit that took the held branch for a new one has no parent)
             let commits = git_ok(&clone, &["rev-list", "--count", "HEAD"]);

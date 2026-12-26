@@ -59,7 +59,12 @@ impl Git {
     /// same conditions as the C# `TryReopenWorkspace`; anything else asks Git.
     pub fn open(&self, path: &Path) -> Result<RepositoryLocation> {
         if self.is_native() {
-            let location = crate::native_open::open(self, path)?;
+            let location = crate::native_open::open(self, path).map_err(|error| {
+                match full_path(path).ancestors().find_map(crate::layout::locate) {
+                    Some(location) => crate::held_file::told(&location, error),
+                    None => error,
+                }
+            })?;
             self.used("open", true);
             return Ok(location);
         }
@@ -108,7 +113,7 @@ impl Git {
     /// most 12,000 entries, with RouteSelector's rules). `Change` order is Git's.
     pub fn status(&self, location: &RepositoryLocation) -> Result<RepositoryStatus> {
         if self.is_native() {
-            return self.status_native(location);
+            return self.status_native(location).map_err(|error| crate::held_file::told_status(location, error));
         }
         let started = std::time::Instant::now();
         let options = self.read_options();
@@ -184,7 +189,7 @@ impl Git {
                     status
                 })
             });
-            return match scanned {
+            let read = match scanned {
                 Ok(status) => {
                     self.used_route("status", route(incremental.get()));
                     Ok(status)
@@ -192,6 +197,7 @@ impl Git {
                 Err(decline) if decline.is_transient() => Err(busy_error("status", decline.reason().to_string())),
                 Err(decline) => Err(unsupported_error("read the status", decline.reason().to_string())),
             };
+            return read.map_err(|error| crate::held_file::told_status(location, error));
         }
         if self.use_native_status(location, self.read_options())
             && let Ok((status, incremental)) = native::read_status_since(self, location, journal, &|| false)
@@ -219,10 +225,28 @@ impl Git {
         self.or_refusal(location, self.status_since(location, journal))
     }
 
+    /// For an open whose status stays `Busy` because another program holds the index or packed-refs: HEAD, the branch and the
+    /// upstream, no changes, and the reason in `refused`, as `status_or_refusal` gives it for a status that is not supported.
+    /// `error` itself for every other one: when `HEAD`, its branch or the configuration is held, and when the branch has its commit
+    /// only in the held packed-refs, because that would read as a branch without commits.
+    pub fn status_without_changes(
+        &self,
+        location: &RepositoryLocation,
+        error: anyhow::Error,
+    ) -> Result<RepositoryStatus> {
+        use crate::held_file::Held;
+        let held = if self.is_native() { crate::held_file::leaves_the_branch(location, &error) } else { None };
+        let Some(held) = held else { return Err(error) };
+        match native::read_status_basics(self, location, format!("{error:#}"), held == Held::PackedRefs) {
+            Ok(status) if held == Held::Index || status.head.is_some() => Ok(status),
+            _ => Err(error),
+        }
+    }
+
     fn or_refusal(&self, location: &RepositoryLocation, read: Result<RepositoryStatus>) -> Result<RepositoryStatus> {
         match read {
             Err(error) if self.is_native() && unsupported(&error).is_some() => {
-                native::read_status_basics(self, location, format!("{error:#}")).map_err(|_| error)
+                native::read_status_basics(self, location, format!("{error:#}"), false).map_err(|_| error)
             }
             other => other,
         }
@@ -246,7 +270,7 @@ impl Git {
         };
         let _ = worktree;
         // a refresh: the buttons follow what another program replaced since the repository was opened
-        self.look_for_substituted(&location.common_directory);
+        self.look_for_substituted(&location.common_directory, None);
         // A race with another writer is retried a few times, then reported as `Busy` (try again): a transient
         // state is never "not supported", and the next refresh reads the repository again.
         // One scan per checkout at a time with one waiting: a newer request stops an older scan at its next checkpoint.

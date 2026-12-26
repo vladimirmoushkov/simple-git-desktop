@@ -335,7 +335,8 @@ impl ShellViewModel {
             return feature.clone();
         }
         let SettingsOptions { platform, discovery, running, packaged } = options;
-        self.attach_platform_commands(platform.shell.clone(), cx);
+        let launcher = platform.shell.clone();
+        self.attach_platform_commands(launcher.clone(), cx);
         let clock = self.workspace.read(cx).clock().clone();
         let updates = {
             let (settings, operations, shell, clock) =
@@ -371,7 +372,8 @@ impl ShellViewModel {
         }));
         self.updates = Some(updates);
         self.settings_feature = Some(feature.clone());
-        self.attach_header_actions(files, feature.clone(), cx);
+        let actions = self.attach_header_actions(files, feature.clone(), cx);
+        actions.update(cx, |actions, cx| actions.set_launcher(launcher, cx));
         feature
     }
 

@@ -10,7 +10,7 @@
 
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
-use git2::Config;
+use git2::{Config, ErrorCode, Oid, Repository};
 use std::path::Path;
 
 /// One `[submodule "<name>"]` section of `.gitmodules`, as far as the engine reads it.
@@ -249,6 +249,41 @@ impl Modules {
     pub(crate) fn with_warnings(&self, message: &str) -> String {
         if self.warnings.is_empty() { message.to_string() } else { format!("{}\n{message}", self.warnings.join("\n")) }
     }
+}
+
+/// Where the repository itself has its `.gitmodules`, whatever is on the disk.
+pub(crate) enum Recorded {
+    InConflict,
+    Index(Oid),
+    /// Not in the index, but in the last commit: its deletion is staged.
+    Commit(Oid),
+    Nowhere,
+}
+
+/// Reads the index again: another program may have written it since the repository was opened.
+pub(crate) fn recorded_gitmodules(repo: &Repository) -> std::result::Result<Recorded, git2::Error> {
+    const FILE: &str = ".gitmodules";
+    let mut index = repo.index()?;
+    index.read(true)?;
+    let mut staged = None;
+    for entry in index.iter().filter(|entry| entry.path == FILE.as_bytes()) {
+        if entry.flags >> 12 & 3 != 0 {
+            return Ok(Recorded::InConflict);
+        }
+        staged = Some(entry.id);
+    }
+    if let Some(id) = staged {
+        return Ok(Recorded::Index(id));
+    }
+    let tree = match repo.head() {
+        Ok(head) => head.peel_to_tree()?,
+        // (no commit yet)
+        Err(error) if matches!(error.code(), ErrorCode::UnbornBranch | ErrorCode::NotFound) => {
+            return Ok(Recorded::Nowhere);
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(tree.get_name(FILE).map_or(Recorded::Nowhere, |entry| Recorded::Commit(entry.id())))
 }
 
 #[cfg(test)]

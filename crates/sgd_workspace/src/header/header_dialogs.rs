@@ -21,7 +21,7 @@ use futures::FutureExt as _;
 use futures::channel::oneshot;
 use futures::future::Shared;
 use gpui::{App, AppContext as _, Context, EventEmitter, SharedString, Task};
-use sgd_core::{BranchReference, Cancel, GitAuthentication, RemoteRewrite, Worktree};
+use sgd_core::{BranchReference, Cancel, GitAuthentication, HalfMadeWorktree, RemoteRewrite, Worktree};
 
 use super::hooks::AuthenticationChoice;
 use super::repository_registry::{RepositoryRegistry, WorktreeRules};
@@ -583,6 +583,104 @@ impl DialogModel for LockWorktreeDialog {
 }
 
 impl FormModel for LockWorktreeDialog {
+    fn form(&self) -> &Form {
+        &self.form
+    }
+
+    fn form_mut(&mut self) -> &mut Form {
+        &mut self.form
+    }
+}
+
+// ------------------------------------------------------------------------------- what is left of a stopped making
+
+/// The files a question names one by one; the rest are a number.
+const FILES_NAMED: usize = 5;
+
+/// "Remove what is left of <name>?": names the folder, the branch that stays and the files that would be lost, which are
+/// read behind the open dialog. Where nobody can tell whether another program still makes the worktree, the person has
+/// to say that none does. Destructive: Cancel is the default.
+pub struct RemoveLeftDialog {
+    state: DialogState,
+    form: Form,
+    lost: FieldId,
+    /// "No other program is still creating this worktree", where that is a question.
+    pub nobody: Option<FieldId>,
+    files: Option<Vec<String>>,
+}
+
+dialog_events!(RemoveLeftDialog);
+
+impl RemoveLeftDialog {
+    pub fn new(half: &HalfMadeWorktree) -> Self {
+        let name = half.folder.as_deref().and_then(|folder| folder.file_name());
+        let name = name.map_or_else(|| half.id.clone(), |name| name.to_string_lossy().into_owned());
+        let mut state = DialogState::new(format!("Remove what is left of {name}?"));
+        state.subtitle = Some(match &half.folder {
+            Some(folder) => display(folder).into(),
+            None => "Where its folder is was not recorded.".into(),
+        });
+        state.primary_text = "Remove".into();
+        state.destructive = true;
+        state.width = 480.0;
+        let mut form = Form::new();
+        let kept = half.branch.as_ref().map(|branch| format!(" The branch {branch} stays.")).unwrap_or_default();
+        form.add(FormField::note(format!("Creating this worktree was interrupted.{kept}")));
+        let lost = form.add(FormField::note(""));
+        form.field_mut(lost).visible = false;
+        let nobody = (!half.is_abandoned).then(|| {
+            form.add(FormField::from(CheckField::new("No other program is still creating this worktree", false)))
+        });
+        Self { state, form, lost, nobody, files: None }
+    }
+
+    /// The files that would be lost, once they are read: what the person agrees to.
+    pub fn files(&self) -> Option<&[String]> {
+        self.files.as_deref()
+    }
+
+    pub fn lost_text(&self) -> Option<String> {
+        let files = self.files.as_ref()?;
+        if files.is_empty() {
+            return Some("No file is lost with it.".to_string());
+        }
+        let named: Vec<&str> = files.iter().take(FILES_NAMED).map(String::as_str).collect();
+        let rest = match files.len() - named.len() {
+            0 => String::new(),
+            more => format!("\nand {} more", n0(more as i64)),
+        };
+        Some(format!("Lost with it, not complete or changed:\n{}{rest}", named.join("\n")))
+    }
+
+    pub fn loaded(&mut self, files: Vec<String>, cx: &mut Context<Self>) {
+        self.files = Some(files);
+        let text = self.lost_text().unwrap_or_default();
+        self.form.set_note(self.lost, text);
+        self.form.field_mut(self.lost).visible = true;
+        cx.notify();
+    }
+
+    /// The person said that no other program is making it.
+    pub fn says_nobody_makes_it(&self) -> bool {
+        self.nobody.is_some_and(|field| self.form.is_checked(field))
+    }
+}
+
+impl DialogModel for RemoveLeftDialog {
+    fn dialog(&self) -> &DialogState {
+        &self.state
+    }
+
+    fn dialog_mut(&mut self) -> &mut DialogState {
+        &mut self.state
+    }
+
+    fn can_accept(&self, cx: &App) -> bool {
+        self.files.is_some() && self.nobody.is_none_or(|field| self.form.is_checked(field)) && self.form_can_accept(cx)
+    }
+}
+
+impl FormModel for RemoveLeftDialog {
     fn form(&self) -> &Form {
         &self.form
     }

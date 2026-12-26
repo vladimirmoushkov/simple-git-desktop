@@ -822,21 +822,32 @@ impl IndexTxn {
 
     /// The stage-0 entry for `relative`: exact, or (with `core.ignorecase`) the one that differs only in ASCII case.
     fn existing(&mut self, relative: &str) -> Option<IndexEntry> {
-        if let Some(entry) = self.index.get_path(Path::new(relative), 0) {
-            return Some(entry);
+        let found = self.index.get_path(Path::new(relative), 0);
+        if !self.settings.ignorecase || found.as_ref().is_some_and(|entry| entry.path == relative.as_bytes()) {
+            return found;
         }
-        if !self.settings.ignorecase {
+        if self.has_conflict_as_spelled(relative) {
             return None;
+        }
+        if found.is_some() {
+            return found;
         }
         let wanted = fold(self.adjust_dirname_case(relative).as_bytes());
         let actual = self.fold().paths.get(&wanted)?.clone();
         self.index.get_path(Path::new(&String::from_utf8_lossy(&actual).into_owned()), 0)
     }
 
+    /// Whether the index has a conflict of the path in just this spelling. Then this is its name, whatever other names there are
+    /// that differ in capitals (`native_conflict_side.rs`).
+    fn has_conflict_as_spelled(&self, relative: &str) -> bool {
+        let is_it = |entry: IndexEntry| entry.path == relative.as_bytes();
+        (1..=3).any(|stage| self.index.get_path(Path::new(relative), stage).is_some_and(is_it))
+    }
+
     /// Where `core.ignorecase` is set, the folders of a path take the spelling the index already has, so that one
     /// folder is not listed under two spellings.
     fn adjust_dirname_case(&mut self, relative: &str) -> String {
-        if !self.settings.ignorecase {
+        if !self.settings.ignorecase || self.has_conflict_as_spelled(relative) {
             return relative.to_string();
         }
         let bytes = relative.as_bytes();
@@ -1705,6 +1716,8 @@ mod smudge_tests {
         std::fs::create_dir_all(&top).unwrap();
         let repo = Repository::init(&top).unwrap();
         repo.config().unwrap().set_bool("core.trustctime", false).unwrap();
+        // (Git for Windows sets it for the whole computer, and the entries here are for the bytes as they are)
+        repo.config().unwrap().set_bool("core.autocrlf", false).unwrap();
         let ahead = SystemTime::now() + Duration::from_secs(10);
         let mut index = repo.index().unwrap();
         for (file, text) in files {

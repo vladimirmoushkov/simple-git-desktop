@@ -453,6 +453,10 @@ fn unknown_branch_of(place: &str, admin: &Path, folder: Option<&Path>, why: &str
             (format!("worktree '{place}'"), "Repair it, or run 'git worktree prune' if its folder is gone.".to_string())
         }
     };
+    let way_out = match super::kept_modules::warning(admin).filter(|_| place != MAIN_PLACE) {
+        Some(warning) => format!("Repair it. {warning}"),
+        None => way_out,
+    };
     git_error(
         format!(
             "fatal: HEAD of the {name} cannot be read ({why}), so the branch it uses is not known; nothing was \

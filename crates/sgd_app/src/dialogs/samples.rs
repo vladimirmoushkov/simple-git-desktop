@@ -12,7 +12,7 @@ use sgd_core::{BranchReference, Commit, Worktree};
 use sgd_workspace::dialogs::{ConfirmationDialog, DialogService, MessageDialog};
 use sgd_workspace::header::{
     CloneDialog, DeleteWorktreeDialog, LockWorktreeDialog, MoveWorktreeDialog, NewBranchDialog, NewWorktreeDialog,
-    PublishDialog, RewriteRemoteDialog, SwitchWithChangesDialog,
+    PublishDialog, RemoveLeftDialog, RewriteRemoteDialog, SwitchWithChangesDialog,
 };
 use sgd_workspace::platform::OsInfo;
 use sgd_workspace::shell::ShellViewModel;
@@ -33,6 +33,7 @@ pub const NAMES: &[&str] = &[
     "move-worktree",
     "lock-worktree",
     "delete-worktree",
+    "remove-left-worktree",
     "new-branch",
     "long-branch",
     "publish",
@@ -145,6 +146,26 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
             "C:/projects/orchard-planner-wt/feature-valves",
             "feature/valves"
         ))),
+        "remove-left-worktree" => {
+            let dialog = cx.new(|_| {
+                RemoveLeftDialog::new(&sgd_core::HalfMadeWorktree {
+                    kind: sgd_core::HalfMadeKind::Worktree,
+                    id: "feature-valve-scheduling-across-all-orchard-blocks".into(),
+                    folder: Some(PathBuf::from(
+                        "C:/projects/orchard-planner-wt/feature-valve-scheduling-across-all-orchard-blocks",
+                    )),
+                    branch: Some("feature/valve-scheduling-across-all-orchard-blocks".into()),
+                    is_abandoned: false,
+                })
+            });
+            dialog.update(cx, |dialog, cx| {
+                let file = |n: u32| format!("src/orchard/irrigation/schedules/valve_schedule_for_block_{n}.rs");
+                dialog.loaded((1..=12).map(file).collect(), cx)
+            });
+            service.update(cx, |service, cx| {
+                service.show_over(dialog, cx);
+            });
+        }
         "new-branch" => over!(NewBranchDialog::new("orchard-planner", Some("2b6e0c95d1f4a37b8c9e"), HashSet::new())),
         "publish" => over!(PublishDialog::new("feature/valves", &["origin".to_string(), "backup".to_string()])),
         "rewrite-remote" => {

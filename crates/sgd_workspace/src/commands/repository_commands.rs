@@ -18,6 +18,10 @@ pub const REMOVE_REPOSITORY: &str = "repository.remove";
 pub const NEW_WORKTREE: &str = "worktree.new";
 pub const LOCK_WORKTREE: &str = "worktree.lock";
 pub const UNLOCK_WORKTREE: &str = "worktree.unlock";
+/// The folder that a removal set aside and did not finish.
+pub const OPEN_LEFT_FOLDER: &str = "worktree.openLeftFolder";
+/// What a making of a worktree that was stopped left.
+pub const REMOVE_LEFT_WORKTREE: &str = "worktree.removeLeft";
 pub const MOVE_WORKTREE: &str = "worktree.move";
 pub const DELETE_WORKTREE: &str = "worktree.delete";
 
@@ -110,6 +114,22 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
         "Delete the worktree folder (clean worktrees only)",
         "IconDelete",
         write,
+    ))?;
+
+    registry.register(spec(
+        REMOVE_LEFT_WORKTREE,
+        "Remove what is left…",
+        "Creating this worktree was interrupted: remove what is left of it",
+        "IconDelete",
+        write,
+    ))?;
+
+    registry.register(spec(
+        OPEN_LEFT_FOLDER,
+        "Open folder",
+        "Open the folder in the file manager",
+        "IconFolderOpen",
+        CommandFlags::NONE,
     ))?;
 
     registry.register(spec(SWITCH_BRANCH, "Switch", "Switch to this branch", "IconBranch", write))?;

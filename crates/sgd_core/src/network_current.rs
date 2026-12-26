@@ -137,13 +137,7 @@ pub(crate) fn broken(repo: &Repository) -> Result<Option<String>> {
 
 /// What a fetch, a pull or a push says of a reference whose file another program holds for good.
 fn held(name: &str, also: &str) -> anyhow::Error {
-    git_error(
-        format!(
-            "fatal: cannot read {name}: another program holds its file in the repository's folder open.{also} Try again in a \
-             moment."
-        ),
-        128,
-    )
+    git_error(format!("fatal: {}.", crate::held_file::sentence(name, also)), 128)
 }
 
 /// Whether Git calls the reference `name` with this file a bad object.

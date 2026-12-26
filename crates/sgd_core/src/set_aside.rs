@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Why a path could not be looked at.
 pub(crate) type NotSeen = (PathBuf, Error);
@@ -75,9 +76,40 @@ pub(crate) fn named(names: &[&str]) -> String {
     some
 }
 
+/// The names that removals of this process use now.
+static IN_USE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn in_use() -> std::sync::MutexGuard<'static, Vec<String>> {
+    IN_USE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The name of a folder that is set aside. While it lives nobody takes the folder for a leftover.
+pub(crate) struct Name(String);
+
+impl std::ops::Deref for Name {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for Name {
+    fn drop(&mut self) {
+        in_use().retain(|name| *name != self.0);
+    }
+}
+
 /// A new name for a folder that is set aside.
-pub(crate) fn name(prefix: &str) -> String {
-    format!("{prefix}{}", crate::revisions::unique_name())
+pub(crate) fn name(prefix: &str) -> Name {
+    let name = format!("{prefix}{}", crate::revisions::unique_name());
+    in_use().push(name.clone());
+    Name(name)
+}
+
+/// Whether a removal by this process is at work with the folder of this name.
+pub(crate) fn is_in_use(name: &str) -> bool {
+    in_use().iter().any(|known| known == name)
 }
 
 /// Renames `folder` to `name` in the Git folder, or beside itself when that is another volume. The answer is where it is now.

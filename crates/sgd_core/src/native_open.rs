@@ -265,7 +265,7 @@ pub(crate) fn open(git: &Git, path: &Path) -> Result<RepositoryLocation> {
     if let Some(decline) = crate::native::unreadable_include(&config) {
         return Err(unsupported_error("open this repository", decline.reason().to_string()));
     }
-    git.look_for_substituted(&common_directory);
+    git.look_for_substituted(&common_directory, Some(&repository));
     match crate::other_repository::formats_of(&repository) {
         Ok(kept) => git.remember_formats(&git_directory, kept),
         Err(error) => {

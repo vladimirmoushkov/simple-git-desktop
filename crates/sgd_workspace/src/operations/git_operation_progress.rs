@@ -189,7 +189,9 @@ impl GitOperationProgress {
     }
 }
 
-/// Contents of Git LFS come from a server or go into the store, before anything is changed.
+/// Contents of Git LFS come from a server, go into the store or go to a server, before anything is changed.
 fn is_of_large_files(phase: &str) -> bool {
+    // (an upload's phase goes on with " to <host>" where only the repository names that server)
     matches!(phase, Progress::LARGE_FILES | Progress::STORING_LARGE_FILES)
+        || phase.starts_with(Progress::UPLOADING_LARGE_FILES)
 }

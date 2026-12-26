@@ -493,6 +493,96 @@ fn include_if_hostname_stops_writes_and_leaves_reading() {
     }
 }
 
+/// Nothing of the settings is kept from one operation to the next: a condition that comes or goes between two of them, whoever
+/// wrote it and in whichever file, counts for the next one. One engine all along, as in the running app, and the write is asked
+/// first, before a refresh could have looked.
+#[test]
+fn a_setting_that_changed_between_two_operations_counts_for_the_next() {
+    use sgd_core::native_write::config_text::ConfigEdit;
+    let files = GlobalFiles::take();
+    files.set_xdg("");
+    let sandbox = Sandbox::new("config_changed_between");
+    let (path, location) = repo(&sandbox, "work");
+    let common = location.common_directory.clone();
+    run(&path, &["config", "extensions.worktreeConfig", "true"]);
+    run(&path, &["config", "include.path", "brought"]);
+    let linked = sandbox.path(&["linked"]);
+    run(&path, &["worktree", "add", "-q", "-b", "linked", &linked.to_string_lossy()]);
+    const KEY: &str = "includeIf.hostname:somewhere.path";
+    const TEXT: &str = "[includeIf \"hostname:somewhere\"]\n\tpath = none\n";
+    let by_us = |text: &dyn Fn(&ConfigEdit) -> String| {
+        let edit = ConfigEdit::begin(&common, "test").unwrap();
+        let text = text(&edit);
+        edit.commit(&text).unwrap();
+    };
+    let own = std::cell::RefCell::new(String::new());
+    type Change<'a> = (&'a str, &'a dyn Fn(), &'a dyn Fn());
+    let changes: [Change; 7] = [
+        ("Git", &|| _ = run(&path, &["config", KEY, "none"]), &|| _ = run(&path, &["config", "--unset", KEY])),
+        (
+            "us",
+            &|| {
+                by_us(&|edit| {
+                    *own.borrow_mut() = edit.text().to_string();
+                    format!("{}{TEXT}", edit.text())
+                });
+            },
+            &|| by_us(&|_| own.borrow().clone()),
+        ),
+        ("an included file that was not there", &|| std::fs::write(common.join("brought"), TEXT).unwrap(), &|| {
+            std::fs::remove_file(common.join("brought")).unwrap()
+        }),
+        (
+            "an included file",
+            &|| {
+                std::fs::write(common.join("brought"), "[user]\n").unwrap();
+                std::fs::write(common.join("brought"), TEXT).unwrap();
+            },
+            &|| std::fs::write(common.join("brought"), "[user]\n").unwrap(),
+        ),
+        ("the worktree's own file", &|| _ = run(&path, &["config", "--worktree", KEY, "none"]), &|| {
+            _ = run(&path, &["config", "--worktree", "--unset", KEY])
+        }),
+        ("the person's file", &|| files.set_home(TEXT), &|| files.set_home("")),
+        ("the person's other file", &|| files.set_xdg(TEXT), &|| files.set_xdg("")),
+    ];
+    let git = native();
+    git.open(&path).unwrap();
+    let beside = git.open(&linked).unwrap();
+    let mut number = 0;
+    // (then without the word `include` in the repository's file, where the text of the files is all that is asked)
+    for with_include in [true, false] {
+        if !with_include {
+            run(&path, &["config", "--unset", "include.path"]);
+        }
+        for (name, put, take) in &changes {
+            if !with_include && name.contains("included") {
+                continue;
+            }
+            let name = format!("{name}, {with_include}");
+            put();
+            for (place, at) in [("main", &location), ("linked", &beside)] {
+                let refused = git.create_branch(at, "refused").expect_err(&name);
+                assert!(format!("{refused:#}").contains("hostname:somewhere"), "{name}, {place}: {refused:#}");
+            }
+            git.status(&location).unwrap();
+            assert_eq!(git.write_blocked(&location, WriteKind::Commit), Some(NOT_YET_WITH_CONDITION), "{name}");
+            take();
+            git.status(&location).unwrap();
+            assert_eq!(git.write_blocked(&location, WriteKind::Commit), None, "{name}: status");
+            put();
+            git.open(&path).unwrap();
+            assert_eq!(git.write_blocked(&location, WriteKind::Commit), Some(NOT_YET_WITH_CONDITION), "{name}: open");
+            take();
+            for at in [&location, &beside] {
+                number += 1;
+                git.create_branch(at, &format!("made-{number}")).unwrap_or_else(|error| panic!("{name}: {error:#}"));
+            }
+        }
+    }
+    assert!(git.cli_attempts().is_empty());
+}
+
 /// What one configuration gives for `user.name`: a value, or that reading fails.
 #[derive(Debug, PartialEq, Eq)]
 enum Read {

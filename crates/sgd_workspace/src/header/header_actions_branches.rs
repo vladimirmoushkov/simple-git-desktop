@@ -31,7 +31,7 @@ impl HeaderActions {
         }
         if item.is_checked_out_elsewhere(Some(&session.checkout_path())) {
             let path = item.worktree_path().unwrap_or_default();
-            self.open_with_notice(&path, &format!("{} is already checked out in {path}.", item.branch.name), cx);
+            self.open_branch_worktree(item.branch.name.clone(), path, cx);
             return;
         }
         let name = item.branch.name.clone();

@@ -9,13 +9,19 @@ mod support;
 
 use sgd_core::native_write::half_made::set_needed_quiet;
 use sgd_core::native_write::{lock_owner, set_failpoint};
-use sgd_core::{Cancel, Git, HalfMadeRefusal, half_made_refusal};
+use sgd_core::{Cancel, Git, HalfMadeKind, HalfMadeRefusal, half_made_refusal};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use support::*;
 
 fn address(of: &Path) -> String {
     of.to_str().unwrap().replace('\\', "/")
+}
+
+/// The one path of a folder, which can be gone while it is set aside: a path can have the short name of a folder on Windows
+/// (`RUNNER~1`), or lead through a link.
+fn whole(folder: &Path) -> PathBuf {
+    std::fs::canonicalize(folder.parent().unwrap()).unwrap().join(folder.file_name().unwrap())
 }
 
 /// `main` with a few files and `added` one commit ahead, and `origin`, a bare copy beside it.
@@ -134,7 +140,7 @@ fn bytes(dir: &Path) -> Vec<String> {
 
 fn set_aside_in(dir: &Path) -> Vec<PathBuf> {
     let found = std::fs::read_dir(dir.join(".git")).unwrap().map(|entry| entry.unwrap().path());
-    found.filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("sgd-half-made-")).collect()
+    found.filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("sgd-")).collect()
 }
 
 /// Removes it with what is lost now confirmed, and the word that nobody makes it.
@@ -365,7 +371,7 @@ fn a_step_that_fails_changes_nothing_and_a_stop_can_be_finished() {
                 assert!(admin.exists(), "{step}");
                 assert_eq!(folder.exists(), matches!(step, "lock" | "aside"), "{step}");
                 let found = native().half_made_worktrees(&at).unwrap();
-                assert_eq!(found[0].folder.as_deref().map(address), Some(address(&folder)), "{step}");
+                assert_eq!(found[0].folder.as_deref().map(whole), Some(whole(&folder)), "{step}");
                 assert_eq!(native().lost_with_half_made_worktree(&at, "added").unwrap(), mine, "{step}");
                 let refused = why(native().remove_half_made_worktree(&at, "added", &[], false));
                 assert_eq!(refused, HalfMadeRefusal::MoreLost(mine.to_vec()), "{step}");
@@ -553,4 +559,165 @@ fn a_refusal_because_of_a_half_made_worktree_names_its_removal() {
     assert!(error.contains("Creating it was interrupted") && !error.contains("prune"), "{error}");
     remove(&native(), &dir).unwrap();
     native().delete_branch(&location(&dir), "side").unwrap();
+}
+
+const HEX: &str = "0123456789abcdef";
+
+/// The folders in the list that are no worktrees, by kind.
+fn left(dir: &Path) -> Vec<(HalfMadeKind, String, PathBuf)> {
+    let found = native().half_made_worktrees(&location(dir)).unwrap().into_iter();
+    let found = found.filter(|half| half.kind != HalfMadeKind::Worktree);
+    found.map(|half| (half.kind, half.id, whole(&half.folder.unwrap()))).collect()
+}
+
+/// Removals that died after the registration had its new name: the list has what is left, and it goes with the next removal,
+/// asked for by its own name or not.
+#[test]
+fn what_a_removal_that_died_while_it_deleted_leaves_goes_with_the_next() {
+    let steps =
+        ["leftover:delete", "remove-untracked:entry:sgd-half-made-", "leftover:note", "remove-untracked:sgd-gone-"];
+    for step in steps {
+        for by_itself in [false, true] {
+            let sb = Sandbox::new("half_made_died");
+            let dir = repository(&sb);
+            let Half { admin, folder } = checked_out(&dir);
+            let at = location(&dir);
+            set_failpoint(Some(Box::new(move |now| now.starts_with(step).then_some(true))));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| remove(&native(), &dir)));
+            set_failpoint(None);
+            // (the deletion itself catches it, and says that it was not complete)
+            assert!(!matches!(&outcome, Ok(Ok(notes)) if notes.len() < 2), "{step}: {outcome:?}");
+            assert!(!admin.exists() && !folder.exists(), "{step}");
+            let before = bytes(&sb.path(""));
+            let [(HalfMadeKind::Leftover, id, rest)] = &left(&dir)[..] else { panic!("{step}: {:?}", left(&dir)) };
+            assert!(rest.is_dir(), "{step}");
+            assert_eq!(native().lost_with_half_made_worktree(&at, id).unwrap(), Vec::<String>::new());
+            assert_eq!(bytes(&sb.path("")), before, "{step}: looking changed something");
+            if by_itself {
+                assert_eq!(native().remove_half_made_worktree(&at, id, &[], false).unwrap(), Vec::<String>::new());
+            } else {
+                checked_out(&dir);
+                remove(&native(), &dir).unwrap();
+            }
+            assert_eq!(set_aside_in(&dir), Vec::<PathBuf>::new(), "{step}");
+            let again = why(native().remove_half_made_worktree(&at, id, &[], false));
+            assert_eq!(again, HalfMadeRefusal::Gone);
+        }
+    }
+}
+
+/// A folder that was set aside, and whose worktree went another way than by the removal: only named.
+#[test]
+fn a_folder_without_the_proof_is_named_and_kept() {
+    let sb = Sandbox::new("half_made_unproven");
+    let dir = repository(&sb);
+    let Half { admin, folder } = checked_out(&dir);
+    write(&folder, "mine.txt", "mine\n");
+    let (at, mine) = (location(&dir), ["mine.txt".to_string()]);
+    set_failpoint(Some(Box::new(|now| (now == "half-made:count").then_some(true))));
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        native().remove_half_made_worktree(&at, "added", &mine, false)
+    }));
+    set_failpoint(None);
+    assert!(stopped.is_err());
+    // the note of the registration leads to it: no leftover, and no other removal touches it
+    assert_eq!(left(&dir), []);
+    let aside = set_aside_in(&dir).pop().unwrap();
+    let id = aside.file_name().unwrap().to_str().unwrap().to_string();
+    let gone = dir.join(format!(".git/sgd-gone-worktree-{HEX}"));
+    std::fs::create_dir(&gone).unwrap();
+    std::fs::copy(admin.join("sgd-removing"), gone.join("sgd-removing")).unwrap();
+    let gone_id = gone.file_name().unwrap().to_str().unwrap();
+    let notes = native().remove_half_made_worktree(&at, gone_id, &[], false).unwrap();
+    assert!(notes.len() == 1 && notes[0].contains("a worktree still needs it"), "{notes:?}");
+    assert!(aside.join("mine.txt").exists() && gone.exists());
+    std::fs::remove_dir_all(&gone).unwrap();
+
+    // the registration goes by hand
+    std::fs::remove_dir_all(&admin).unwrap();
+    assert_eq!(left(&dir), [(HalfMadeKind::Unproven, id.clone(), whole(&aside))]);
+    assert!(native().lost_with_half_made_worktree(&at, &id).unwrap().contains(&mine[0]));
+    let everything = native().lost_with_half_made_worktree(&at, &id).unwrap();
+    let refused = refused(&sb, || native().remove_half_made_worktree(&at, &id, &everything, true));
+    assert!(matches!(&refused, HalfMadeRefusal::Unproven(at) if whole(at) == whole(&aside)), "{refused:?}");
+    // nor does the removal of another worktree take it
+    checked_out(&dir);
+    remove(&native(), &dir).unwrap();
+    assert!(aside.join("mine.txt").exists());
+}
+
+/// What only looks like a leftover is not touched, and a note is followed only where a removal of a worktree wrote it.
+#[test]
+fn what_only_looks_like_a_leftover_stays() {
+    let sb = Sandbox::new("half_made_alike");
+    let dir = repository(&sb);
+    let git = dir.join(".git");
+    write(&git, "sgd-gone-worktree-mine/a.txt", "mine\n");
+    write(&git, "sgd-gone-worktree-/a.txt", "mine\n");
+    write(&git, &format!("sgd-gone-worktree-{HEX}0"), "a file\n");
+    write(&sb.path(""), "elsewhere/a.txt", "mine\n");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(sb.path("elsewhere"), git.join(format!("sgd-gone-submodule-{HEX}"))).unwrap();
+    // a file of a submodule with the name of the note
+    let other = format!("sgd-half-made-{HEX}");
+    write(&sb.path(""), &format!("{other}/a.txt"), "mine\n");
+    let note = format!("{other}\n{}\n", address(&sb.path("added")));
+    write(&git, &format!("sgd-gone-submodule-{HEX}1/sgd-removing"), &note);
+    let before = bytes(&sb.path(""));
+    checked_out(&dir);
+    assert_eq!(left(&dir).len(), 1);
+    remove(&native(), &dir).unwrap();
+    assert!(!git.join(format!("sgd-gone-submodule-{HEX}1")).exists());
+    for line in before.iter().filter(|line| line.contains("mine") || line.contains("a file")) {
+        let is_the_note = line.contains("sgd-removing");
+        assert!(is_the_note || bytes(&sb.path("")).contains(line), "{line}");
+    }
+
+    // a note that names nothing of ours is not followed; one that leads to a drive that is away keeps its place
+    write(&git, &format!("sgd-gone-worktree-{HEX}2/sgd-removing"), "../../elsewhere\n");
+    write(
+        &git,
+        &format!("sgd-gone-worktree-{HEX}3/sgd-removing"),
+        &format!("{other}\n{}\n", address(&sb.path("drive/added"))),
+    );
+    let away = format!("sgd-gone-worktree-{HEX}3");
+    let notes = native().remove_half_made_worktree(&location(&dir), &away, &[], false).unwrap();
+    assert!(notes.len() == 1 && notes[0].contains("is not there now") && notes[0].contains(&away), "{notes:?}");
+    assert!(sb.path("elsewhere/a.txt").exists() && !git.join(format!("sgd-gone-worktree-{HEX}2")).exists());
+    write(&sb.path(""), &format!("drive/{other}/a.txt"), "gone\n");
+    assert_eq!(left(&dir), [(HalfMadeKind::Leftover, away.clone(), whole(&sb.path("drive").join(&other)))]);
+    assert_eq!(native().remove_half_made_worktree(&location(&dir), &away, &[], false).unwrap(), Vec::<String>::new());
+    assert!(sb.path("drive").exists() && !sb.path("drive").join(&other).exists() && left(&dir).is_empty());
+}
+
+/// The worktree was made by another path to the same folders than the one that the repository is open by (through a link here;
+/// on Windows a short name does the same): it is the same worktree, and it goes with its folder. One that leads to another
+/// repository of the same name stays.
+#[cfg(unix)]
+#[test]
+fn another_path_to_the_same_folder_is_the_same_worktree() {
+    for (made_by, open_by) in [("alias", "real"), ("real", "alias"), ("alias", "alias")] {
+        for whole in 1..=4 {
+            let sb = Sandbox::new("half_made_alias");
+            std::fs::create_dir(sb.path("real")).unwrap();
+            std::os::unix::fs::symlink(sb.path("real"), sb.path("alias")).unwrap();
+            std::fs::rename(repository(&sb), sb.path("real/repo")).unwrap();
+            let (made, open) = (sb.path(made_by).join("repo"), sb.path(open_by).join("repo"));
+            let half = half(&made, By::Us, whole, false);
+            write(&half.folder, "mine.txt", "mine\n");
+            let lost = native().lost_with_half_made_worktree(&location(&open), "added").unwrap();
+            assert_eq!(lost, ["mine.txt"], "{made_by} {open_by} {whole}");
+            remove(&native(), &open).unwrap();
+            assert!(!half.folder.exists() && !half.admin.exists(), "{made_by} {open_by} {whole}");
+        }
+    }
+    let sb = Sandbox::new("half_made_alias_other");
+    let dir = repository(&sb);
+    let half = half(&dir, By::Us, 4, false);
+    let other = sb.path("copy/repo/.git/worktrees/added");
+    std::fs::create_dir_all(&other).unwrap();
+    write(&half.folder, ".git", &format!("gitdir: {}\n", address(&other)));
+    write(&half.folder, "mine.txt", "mine\n");
+    remove(&native(), &dir).unwrap();
+    assert!(half.folder.join("mine.txt").exists());
 }

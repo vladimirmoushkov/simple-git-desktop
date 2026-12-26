@@ -230,6 +230,10 @@ fn reads() -> Vec<Row> {
         row("status_since_or_refusal", |git, on| {
             done(git.status_since_or_refusal(&on.repo, &WatchJournal { since: 0, now: 1, paths: None }))
         }),
+        row("status_without_changes", |git, on| {
+            let _ = git.status_without_changes(&on.repo, anyhow::anyhow!("no status"));
+            Ok(())
+        }),
         row("status_command", |git, on| done(git.status_command(&on.repo))),
         row("status_recursive", |git, on| done(git.status_recursive(&on.repo))),
         row("resolve_tip", |git, on| done(git.resolve_tip(&on.repo))),

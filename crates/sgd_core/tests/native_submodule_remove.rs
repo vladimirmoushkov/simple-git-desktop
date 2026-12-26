@@ -7,8 +7,8 @@ mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
-use sgd_core::Git;
 use sgd_core::native_write::set_failpoint;
+use sgd_core::{Git, HalfMadeKind, HalfMadeRefusal, half_made_refusal};
 use std::path::{Path, PathBuf};
 use support::*;
 
@@ -746,25 +746,81 @@ fn what_is_put_at_the_old_path_meanwhile_is_never_deleted() {
     assert!(set_aside_in(&t.ours).is_empty());
 }
 
-/// What cannot be deleted at the end is a notice: the removal is done, and the next one names what is still there.
+/// What cannot be deleted at the end is a notice: the removal is done, and the next one deletes what is still there.
 #[test]
 fn a_folder_that_cannot_be_deleted_is_named_and_the_removal_is_done() {
     let t = twins("sub_remove_left", |_| {});
     by_git(&t.git, PATH);
-    set_failpoint(Some(Box::new(|at| at.starts_with("remove-untracked:sgd-removed-").then_some(false))));
+    set_failpoint(Some(Box::new(|at| at.starts_with("remove-untracked:sgd-gone-submodule-").then_some(false))));
     let notes = native().remove_submodule(&location(&t.ours), PATH, 0);
     set_failpoint(None);
     let notes = notes.unwrap();
     assert!(notes.len() == 1 && !notes[0].contains("shows as untracked"), "{notes:?}");
     assert_eq!(git_ok(&t.ours, &["ls-files", "--stage"]), git_ok(&t.git, &["ls-files", "--stage"]));
     let left = std::fs::read_dir(t.ours.join(".git")).unwrap().map(|entry| entry.unwrap().path());
-    let left: Vec<_> = left.filter(|path| path.to_string_lossy().contains("sgd-removed-")).collect();
+    let left: Vec<_> = left.filter(|path| path.to_string_lossy().contains("sgd-")).collect();
     assert_eq!(left.len(), 1);
     assert!(left[0].join("o.txt").exists() && notes[0].contains(left[0].file_name().unwrap().to_str().unwrap()));
     git_dated_ok(&t.ours, T0 + 20, &["commit", "-q", "-m", "one is gone"]);
     let next = native().remove_submodule(&location(&t.ours), "other", 0).unwrap();
-    assert!(next.len() == 1 && next[0].contains("earlier removal did not finish"), "{next:?}");
-    assert!(left[0].join("o.txt").exists(), "it is not deleted unasked");
+    assert_eq!((next, left[0].exists()), (Vec::new(), false));
+}
+
+/// A program that dies in the last steps of a removal. Until the folder has the name that says that it is of no use it is only
+/// named, by the next removal and by the list; after that both delete it.
+#[test]
+fn what_a_removal_that_died_at_its_end_leaves_is_deleted_only_when_it_was_final() {
+    for (step, is_final) in [
+        ("submodule-remove:index", false),
+        ("submodule-remove:gone", false),
+        ("remove-untracked:sgd-gone-submodule-", true),
+        ("remove-untracked:entry:", true),
+    ] {
+        for by_the_list in [false, true] {
+            let t = twins("sub_remove_died", |_| {});
+            let at = location(&t.ours);
+            set_failpoint(Some(Box::new(move |now| now.starts_with(step).then_some(true))));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                native().remove_submodule(&at, PATH, 0).map(|notes| assert!(notes.is_empty(), "{notes:?}"))
+            }));
+            set_failpoint(None);
+            // (a deletion catches it, and says that it was not complete)
+            assert!(outcome.is_err() || !matches!(outcome, Ok(Ok(()))), "{step}: it did not stop");
+            let _ = std::fs::remove_file(t.ours.join(".git/index.lock"));
+            let left = native().half_made_worktrees(&at).unwrap();
+            let kind = if is_final { HalfMadeKind::Leftover } else { HalfMadeKind::Unproven };
+            assert_eq!(left.iter().map(|left| left.kind).collect::<Vec<_>>(), [kind], "{step}");
+            let folder = left[0].folder.clone().unwrap();
+            // (a path can have the short name of a folder on Windows)
+            let real = |path: &Path| std::fs::canonicalize(path).unwrap();
+            assert_eq!(real(folder.parent().unwrap()), real(&t.ours.join(".git")), "{step}");
+            if by_the_list {
+                let done = native().remove_half_made_worktree(&at, &left[0].id, &[], true);
+                match done {
+                    Ok(notes) => assert!(is_final && notes.is_empty(), "{step}: {notes:?}"),
+                    Err(error) => {
+                        let is_it =
+                            |why: &HalfMadeRefusal| matches!(why, HalfMadeRefusal::Unproven(at) if *at == folder);
+                        assert!(!is_final && half_made_refusal(&error).is_some_and(is_it), "{step}: {error:#}");
+                    }
+                }
+            } else {
+                git_dated_ok(&t.ours, T0 + 20, &["commit", "-q", "--allow-empty", "-m", "one is gone"]);
+                let Ok(notes) = native().remove_submodule(&at, "other", 0) else {
+                    // (stopped before the index: `.gitmodules` is changed, and Git asks for that first)
+                    assert_eq!(step, "submodule-remove:index");
+                    continue;
+                };
+                assert_eq!(notes.len(), usize::from(!is_final), "{step}: {notes:?}");
+                assert!(
+                    is_final || notes[0].contains(folder.file_name().unwrap().to_str().unwrap()),
+                    "{step}: {notes:?}"
+                );
+            }
+            assert_eq!(folder.exists(), !is_final, "{step}");
+            assert!(is_final || folder.join("o.txt").exists(), "{step}");
+        }
+    }
 }
 
 /// The working folder on another volume than the Git folder (`git init --separate-git-dir`): the submodule's folder is set

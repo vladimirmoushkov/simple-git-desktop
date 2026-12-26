@@ -257,3 +257,180 @@ fn a_file_held_open_by_another_program_is_not_replaced() {
 fn with_sha256_names() {
     common::again_with_sha256_names(&[]);
 }
+
+// --------------------------------------------------------------------------------- names that differ only in capitals
+
+/// `edited` and `other` are tracked; `edited` is changed here, and changed or deleted (`deletes`) there. `core.ignorecase`
+/// is on afterwards. Made without the disk, which can have one file for two names.
+fn beside_other_capitals(name: &str, edited: &str, other: &str, deletes: bool) -> (Sandbox, PathBuf) {
+    let sb = Sandbox::new(name);
+    let dir = sb.path("repo");
+    std::fs::create_dir_all(&dir).unwrap();
+    git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+    for (key, value) in [
+        ("user.name", COMMITTER.0),
+        ("user.email", COMMITTER.1),
+        ("core.autocrlf", "false"),
+        ("core.ignorecase", "false"),
+    ] {
+        git_ok(&dir, &["config", key, value]);
+    }
+    let blob = |text: &str| {
+        std::fs::write(sb.path("text"), text).unwrap();
+        git_ok(&dir, &["hash-object", "-w", sb.path("text").to_str().unwrap()]).trim().to_string()
+    };
+    let commit = |parent: Option<&str>, own: Option<&str>| {
+        git_ok(&dir, &["read-tree", "--empty"]);
+        for (path, text) in [(other, Some("other\n")), (edited, own)] {
+            if let Some(text) = text {
+                git_ok(&dir, &["update-index", "--add", "--cacheinfo", &format!("100644,{},{path}", blob(text))]);
+            }
+        }
+        let tree = git_ok(&dir, &["write-tree"]);
+        let mut args = vec!["commit-tree", tree.trim(), "-m", "x"];
+        args.extend(parent.iter().flat_map(|parent| ["-p", parent]));
+        git_dated_ok(&dir, T0, &args).trim().to_string()
+    };
+    let base = commit(None, Some("one\ntwo\nthree\n"));
+    let ours = commit(Some(&base), Some("one\nours\nthree\n"));
+    let theirs = commit(Some(&base), if deletes { None } else { Some("one\ntheirs\nthree\n") });
+    git_ok(&dir, &["update-ref", "refs/heads/main", &ours]);
+    git_ok(&dir, &["reset", "-q", "--hard"]);
+    // the index of the merge, and the file as a merge leaves it (a merge itself stops where one file is there for two names)
+    git_ok(&dir, &["read-tree", "-m", &base, &ours, &theirs]);
+    let left = if deletes {
+        "one\nours\nthree\n"
+    } else {
+        "one\n<<<<<<< main\nours\n=======\ntheirs\n>>>>>>> theirs\nthree\n"
+    };
+    write(&dir, edited, left);
+    git_ok(&dir, &["config", "core.ignorecase", "true"]);
+    assert!(index_dump(&dir).contains(&format!(" 2\t{edited}\n")), "{}", index_dump(&dir));
+    (sb, dir)
+}
+
+/// The names that the disk lists, which can be fewer than the index has.
+fn on_disk(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path()) {
+            let name = entry.strip_prefix(dir).unwrap().to_str().unwrap().replace('\\', "/");
+            match entry.is_dir() {
+                true if name != ".git" => folders.push(entry),
+                true => {}
+                false => found.push(format!("{name}: {:?}", std::fs::read_to_string(&entry).unwrap())),
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// One folder in two spellings, `D/y` and `d/X`: a Mac and Windows have one folder for them. The side is taken as Git takes it.
+/// Before, a deletion that was chosen left `D/X` in the index, with the content that was to go, and said that it was done.
+#[test]
+fn a_folder_that_is_tracked_in_two_spellings_is_no_other_path() {
+    for (edited, other) in [("d/X", "D/y"), ("D/x", "d/y"), ("a/d/X", "a/D/y"), ("d/a/X", "D/y")] {
+        for (side, deletes) in [
+            (ConflictSide::Ours, false),
+            (ConflictSide::Theirs, false),
+            (ConflictSide::Ours, true),
+            (ConflictSide::Theirs, true),
+        ] {
+            for absent in [false, true] {
+                let what = format!("{edited} beside {other}, {side:?}, deleted there {deletes}, no file {absent}");
+                let make = |name: &str| {
+                    let (sb, dir) = beside_other_capitals(name, edited, other, deletes);
+                    if absent {
+                        std::fs::remove_file(dir.join(edited)).unwrap();
+                    }
+                    (sb, dir)
+                };
+                let (_ours, ours) = make("side_folders_ours");
+                let (_git, git) = make("side_folders_git");
+                native()
+                    .take_conflict_side(&location(&ours), edited, side, &Cancel::new())
+                    .unwrap_or_else(|error| panic!("{what}: {error:#}"));
+                if side == ConflictSide::Theirs && deletes {
+                    git_ok(&git, &["rm", "-q", "-f", "--ignore-unmatch", "--", edited]);
+                    assert!(
+                        !index_dump(&ours).to_lowercase().contains(&format!("\t{}\n", edited.to_lowercase())),
+                        "{what}"
+                    );
+                } else {
+                    let flag = if side == ConflictSide::Ours { "--ours" } else { "--theirs" };
+                    git_ok(&git, &["checkout", "-q", flag, "--", edited]);
+                    git_ok(&git, &["add", "-A", "--", edited]);
+                }
+                assert_eq!(index_dump(&ours), index_dump(&git), "{what}");
+                assert_eq!(on_disk(&ours), on_disk(&git), "{what}");
+                assert_eq!(
+                    git_ok(&ours, &["status", "--porcelain"]),
+                    git_ok(&git, &["status", "--porcelain"]),
+                    "{what}"
+                );
+            }
+        }
+    }
+}
+
+/// Two names that differ only in capitals. Git 2.56.1 can put the chosen version into the entry of the other one there. It is
+/// refused with every byte as it was, also where the disk has one file for both. Staging the file is the way out.
+#[test]
+fn a_name_that_differs_only_in_capitals_from_another_is_refused() {
+    for (edited, other) in [("A", "a"), ("a", "A"), ("d/X", "D/x"), ("D/x", "d/X"), ("d/X", "d/x")] {
+        for (side, deletes) in [
+            (ConflictSide::Ours, false),
+            (ConflictSide::Theirs, false),
+            (ConflictSide::Ours, true),
+            (ConflictSide::Theirs, true),
+        ] {
+            let what = format!("{edited} beside {other}, {side:?}, deleted there {deletes}");
+            let (_sandbox, dir) = beside_other_capitals("side_capitals", edited, other, deletes);
+            let before = (index_dump(&dir), on_disk(&dir));
+            println!("{what}: {} files on the disk", before.1.len());
+            let error = native().take_conflict_side(&location(&dir), edited, side, &Cancel::new()).unwrap_err();
+            let text = format!("{error:#}");
+            assert!(text.contains(&format!("'{edited}' and '{other}' differ only in capitals")), "{what}: {text}");
+            assert!(text.contains("Nothing was changed"), "{what}: {text}");
+            assert_eq!((index_dump(&dir), on_disk(&dir)), before, "{what}");
+            // the way out
+            write(&dir, edited, "resolved\n");
+            let rows: Vec<_> = native().status(&location(&dir)).unwrap().changes;
+            let rows: Vec<_> = rows.into_iter().filter(|row| row.path == edited && row.is_unmerged).collect();
+            // (the status can have two rows for it)
+            native().stage(&location(&dir), &rows[..1]).unwrap();
+            let id = git_ok(&dir, &["hash-object", "--", edited]);
+            let others = before.0.lines().filter(|line| !line.ends_with(&format!("\t{edited}"))).map(str::to_string);
+            let mut wanted: Vec<_> = others.chain([format!("100644 {} 0\t{edited}", id.trim())]).collect();
+            let mut found: Vec<_> = index_dump(&dir).lines().map(str::to_string).collect();
+            wanted.sort();
+            found.sort();
+            assert_eq!(found, wanted, "{what}");
+        }
+    }
+}
+
+/// The proof before the index is written: when it fails, the file is as the person had it, and so is the index.
+#[test]
+fn an_index_that_would_not_be_right_puts_the_file_back() {
+    for (path, side) in
+        [("a.txt", ConflictSide::Ours), ("b.txt", ConflictSide::Theirs), ("deep/er/c.txt", ConflictSide::Theirs)]
+    {
+        for text in [Some("half\r\nfinished\n<<<<<<<\n"), None] {
+            let (_sandbox, dir) = repo("side_proof", &|dir| match text {
+                Some(text) => write(dir, path, text),
+                None => std::fs::remove_file(dir.join(path)).unwrap(),
+            });
+            let before = (index_dump(&dir), on_disk(&dir));
+            sgd_core::native_write::set_failpoint(Some(Box::new(|step| (step == "conflict:compare").then_some(false))));
+            let outcome = native().take_conflict_side(&location(&dir), path, side, &Cancel::new());
+            sgd_core::native_write::set_failpoint(None);
+            let said = format!("{:#}", outcome.unwrap_err());
+            assert!(said.contains("nothing was changed"), "{path} {side:?} {text:?}: {said}");
+            assert_eq!((index_dump(&dir), on_disk(&dir)), before, "{path} {side:?} {text:?}");
+            native().take_conflict_side(&location(&dir), path, side, &Cancel::new()).unwrap();
+        }
+    }
+}

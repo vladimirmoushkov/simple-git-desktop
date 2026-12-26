@@ -224,14 +224,9 @@ fn a_person_who_wants_pointers_gets_pointers() {
 fn what_is_not_followed_yet_is_refused_by_name() {
     let case = case("lfs_switch_refused");
     let git = engine(&[]);
-    for (key, value) in [("lfs.fetchexclude", "*.zip"), ("lfs.fetchinclude", "*.bin"), ("lfs.storage", "elsewhere")] {
-        run(&case.seed, &["config", key, value]);
-        case.assert_refused(&git, "side", &[key]);
-        run(&case.seed, &["config", "--unset", key]);
-    }
-    case.sandbox.write(&case.seed, ".lfsconfig", "[lfs]\n\tfetchexclude = *.bin\n");
-    case.assert_refused(&git, "side", &["lfs.fetchexclude", ".lfsconfig"]);
-    std::fs::remove_file(case.seed.join(".lfsconfig")).unwrap();
+    run(&case.seed, &["config", "lfs.storage", "elsewhere"]);
+    case.assert_refused(&git, "side", &["lfs.storage"]);
+    run(&case.seed, &["config", "--unset", "lfs.storage"]);
     run(&case.seed, &["config", "filter.lfs.process", "my-own-filter"]);
     case.assert_refused(&git, "side", &["a.bin"]);
 }
@@ -1092,6 +1087,8 @@ fn a_pull_writes_the_content_and_refuses_when_it_is_not_there() {
     let lost = store.join(object_of(&case.seed, "side:a.bin"));
     let bytes = std::fs::read(&lost).unwrap();
     std::fs::remove_file(&lost).unwrap();
+    // (the remote is a folder and would give it)
+    std::fs::remove_file(case.objects().join(object_of(&case.seed, "side:a.bin"))).unwrap();
     let (before, head) = (files(&ours), run(&ours, &["rev-parse", "HEAD"]));
     let error = format!("{:#}", git.pull(&location, None).expect_err("the content is not there"));
     assert!(error.contains("a.bin") && error.contains("commits were fetched"), "{error}");
@@ -1269,6 +1266,8 @@ fn the_content_is_found_in_the_store_of_an_alternate() {
     let store = shared.join(".git").join("lfs").join("objects");
     run(&shared, &["branch", "side", "origin/side"]);
     std::fs::remove_dir_all(&store).unwrap();
+    // (the remote is the folder of the other repository and would give it, too)
+    run(&shared, &["config", "--unset", "remote.origin.url"]);
     let location = git.open(&shared).unwrap();
     let error = git.switch(&location, "side", None, &Cancel::new()).expect_err("the premise: nobody has it");
     assert!(format!("{error:#}").contains("a.bin"), "{error:#}");

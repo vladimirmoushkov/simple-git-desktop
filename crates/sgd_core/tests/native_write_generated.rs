@@ -1061,6 +1061,10 @@ fn one_round(seed: u64, index: u64) -> Option<(Round, Verdict, String)> {
             }
         }
         Outcome::Done => {
+            common::cache_tree::assert_next_commit(&n, |d| {
+                let done = native().commit(&location_of(d), "next", None, None, &sgd_core::Cancel::new());
+                done.map_err(|error| format!("{error:#}"))
+            });
             // (b) equal to Git's
             if !oracle.ok() {
                 problems.push(format!("(b) ours succeeded where Git refused: {}", oracle.text().trim()));

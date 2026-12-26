@@ -781,7 +781,7 @@ fn a_fetch_from_a_shallow_folder_takes_no_cut_over() {
         println!("EVIDENCE|{case}: Git {}, ours {done:?}", git.text());
         assert_eq!(git.text().contains("shallow"), case != "a whole clone", "{case}: {}", git.text());
         match &done {
-            Ok(said) if said.contains("shallow repository") == (case != "a whole clone") => {}
+            Ok(said) if said.contains("only recent history") == (case != "a whole clone") => {}
             _ => differ.push(format!("{case}: {done:?}")),
         }
         if look(&ours) != look(&theirs) || look(&ours).1.is_some() {

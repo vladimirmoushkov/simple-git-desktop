@@ -5,6 +5,8 @@
 //!    path, or one with a `:`) is kept, anything else is refused (`repo URL: 'x' must be absolute or begin with ./|../`);
 //! 2. the path must not be in the index, must not be ignored, and its folder must be missing or empty (a folder that
 //!    already holds a repository, which Git adopts, is refused by name: that is not done here yet);
+//!    `.gitmodules` must be on the disk when the repository has one (without it the new section would stand alone, and
+//!    the other submodules lose their addresses with the next commit), and must not be in conflict;
 //! 3. the repository is cloned into `.git/modules/<path>` (the path is the name), `core.worktree` and the `.git` file
 //!    connect it, and the files of its default branch (or of `origin/<branch>`, as a branch that follows it) are written;
 //! 4. `.gitmodules` gets `path`, `url` (as typed) and `branch`; `.git/config` gets `submodule.<name>.url` and then
@@ -27,7 +29,7 @@ use crate::progress::Progress;
 use crate::submodule_clone::{Created, Place, checked_git_dir, pointer_to};
 use crate::submodule_config::{check_submodule_name, starts_with_dot_dot_slash, starts_with_dot_slash, unsupported};
 use anyhow::Result;
-use git2::Config;
+use git2::{Config, ErrorCode};
 use std::path::Path;
 
 const OP: &str = "add a submodule";
@@ -38,6 +40,63 @@ fn fatal(error: &git2::Error) -> anyhow::Error {
         return refusal;
     }
     git_error(format!("fatal: {}", error.message()), 128)
+}
+
+/// Refuses while the sections of the other submodules would not be in the `.gitmodules` that is written and staged: the file
+/// is not on the disk, and the index or the last commit has it. And while it is in conflict, which staging it would record
+/// as resolved (Git does; a known difference).
+fn refuse_without_gitmodules(repo: &git2::Repository, modules_file: &Path) -> Result<()> {
+    const FILE: &str = ".gitmodules";
+    let mut index = repo.index().map_err(|error| fatal(&error))?;
+    index.read(true).map_err(|error| fatal(&error))?;
+    let stages: Vec<u16> =
+        index.iter().filter(|entry| entry.path == FILE.as_bytes()).map(|entry| entry.flags >> 12 & 3).collect();
+    let is_there = match modules_file.symlink_metadata() {
+        Ok(_) => true,
+        Err(error) if crate::not_there::is_absent(&error) => false,
+        Err(error) => return Err(git_error(format!("fatal: could not read {FILE}: {error}"), 128)),
+    };
+    if !is_there {
+        let committed = || -> std::result::Result<bool, git2::Error> {
+            let tree = match repo.head() {
+                Ok(head) => head.peel_to_tree()?,
+                // (no commit yet)
+                Err(error) if matches!(error.code(), ErrorCode::UnbornBranch | ErrorCode::NotFound) => {
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            };
+            Ok(tree.get_name(FILE).is_some())
+        };
+        let way_out = match stages.is_empty() {
+            false if stages.iter().any(|stage| *stage != 0) => {
+                "It is in conflict: resolve that first, with the file in its place, and add the submodule again"
+            }
+            false => {
+                "Bring the file back (discard its deletion), or commit its deletion first, and add the submodule again"
+            }
+            true if committed().map_err(|error| fatal(&error))? => {
+                "Its deletion is staged: commit that first, or bring the file back, and add the submodule again"
+            }
+            true => return Ok(()),
+        };
+        return Err(git_error(
+            format!(
+                "fatal: please make sure that the {FILE} file is in the working tree\n{way_out}. Otherwise the addresses of \
+the other submodules would be lost."
+            ),
+            128,
+        ));
+    }
+    if stages.iter().any(|stage| *stage != 0) {
+        return Err(git_error(
+            format!(
+                "fatal: {FILE} is in conflict, and adding a submodule would record it as resolved. Resolve it first."
+            ),
+            128,
+        ));
+    }
+    Ok(())
 }
 
 impl Git {
@@ -116,7 +175,10 @@ Choose another folder, or change that rule and add the submodule again."
         // what a killed add of the same submodule left: it is gone on with
         let unfinished = crate::submodule_unfinished::is_ours(&gitdir, &realrepo);
         let mut placed = false;
-        if unfinished && folder.symlink_metadata().is_ok_and(|metadata| metadata.is_dir()) {
+        if unfinished
+            && folder.symlink_metadata().is_ok_and(|metadata| metadata.is_dir())
+            && !crate::submodule_clone::behind_a_link(&worktree, relative)
+        {
             let (folder, gitdir) = (full_path(&folder), full_path(&gitdir));
             let pointer = pointer_to(&gitdir, &folder);
             crate::submodule_unfinished::clear_pointer(&folder, &pointer, true);
@@ -186,6 +248,7 @@ submodule; the kept repository is in .git/modules.",
         {
             return Err(git_error(format!("fatal: could not read .gitmodules: {error}"), 128));
         }
+        refuse_without_gitmodules(&repo, &modules_file)?;
         cancel.check()?;
         let own_config = checkout.common_directory.join("config");
         let mut hooks = HookSet::locate(self, &repo, OP)?;
@@ -220,7 +283,11 @@ submodule; the kept repository is in .git/modules.",
                 // (a new `.gitmodules` is shared like the files of the repository, one that is there keeps its mode)
                 let _only = sharing::enter();
                 sharing::take(&config, OP, &[&worktree.join(".gitmodules.lock")])?;
-                Written::write(&modules_file, OP, |_| Ok(declared))?
+                // (asked again: the file can have gone, or come into conflict, while the clone ran)
+                Written::write(&modules_file, OP, |_| {
+                    refuse_without_gitmodules(&repo, &modules_file)?;
+                    Ok(declared)
+                })?
             });
             let active_key = section("active");
             settings_written = Some(Written::write(&own_config, OP, |_| {

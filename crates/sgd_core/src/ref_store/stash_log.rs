@@ -79,7 +79,7 @@ impl Drop for Held {
 
 /// The reflog's lines, oldest first, each `(old, new, whole line without its end)`.
 fn read_log(log: &Path, ids: Format) -> Result<Vec<(String, String, String)>> {
-    let bytes = match std::fs::read(log) {
+    let bytes = match crate::held_file::read(log) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(git_error(format!("fatal: cannot read the stash list: {e}"), 128)),

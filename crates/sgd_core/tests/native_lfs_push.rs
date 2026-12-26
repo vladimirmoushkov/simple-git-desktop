@@ -483,6 +483,158 @@ fn a_pointer_that_comes_back_from_the_history_the_remote_has_is_pushed() {
     }
 }
 
+/// The new commits begin behind the branch that the remote has, so that the way back goes past its name into its history. A
+/// pointer there is published.
+#[test]
+fn a_branch_that_begins_behind_the_remote_s_is_looked_at_from_there() {
+    let case = case("lfs_push_behind");
+    let git = engine();
+    case.commit("old.bin", &pointer("a"));
+    case.commit("c.txt", "c\n");
+    case.commit("d.txt", "d\n");
+    run(&case.seed, &["push", "--quiet", "origin", "main"]);
+    run(&case.seed, &["switch", "--quiet", "-c", "feature", "main~1"]);
+    let push = || git.push(&git.open(&case.seed).unwrap(), "feature", Some("origin"), None);
+    case.commit("new.bin", &pointer("b"));
+    let error = format!("{:#}", push().unwrap_err());
+    assert!(error.contains("1 file (new.bin)"), "{error}");
+    run(&case.seed, &["rm", "--quiet", "new.bin"]);
+    run(&case.seed, &["commit", "--quiet", "--amend", "--allow-empty", "-m", "nothing large"]);
+    push().unwrap();
+    assert_eq!(run(&case.remote, &["rev-parse", "feature"]), run(&case.seed, &["rev-parse", "feature"]));
+}
+
+/// `commits` commits after `main` of the remote on the branch `long`, which is then checked out as `main`. `file` says what
+/// each writes: a name and a content.
+fn long_history(case: &Case, commits: usize, file: &dyn Fn(usize) -> (&'static str, String)) {
+    run(&case.seed, &["reset", "--quiet", "--hard", "origin/main"]);
+    let mut stream = String::new();
+    for at in 0..commits {
+        let (name, content) = file(at);
+        let from = if at == 0 { "from refs/heads/main^0\n" } else { "" };
+        stream += &format!(
+            "commit refs/heads/long\ncommitter T <t@example.invalid> {} +0000\ndata 1\nx\n{from}M 100644 inline {name}\ndata \
+             {}\n{content}\n",
+            1_700_000_000 + at,
+            content.len()
+        );
+    }
+    common::run_input(
+        &case.seed,
+        &stream,
+        &["-c", "fastimport.unpackLimit=100000", "fast-import", "--quiet", "--force"],
+    );
+    run(&case.seed, &["reset", "--quiet", "--hard", "long"]);
+}
+
+/// However many commits are new, each is looked at, by one thread or several, and the message is the same.
+#[test]
+fn a_pointer_far_back_in_a_long_push_is_found() {
+    let case = case("lfs_push_long");
+    let git = engine();
+    for commits in [200, 700] {
+        long_history(&case, commits, &|at| match at {
+            3 => ("folder/big.bin", pointer("a")),
+            4 => ("folder/big.bin", "no pointer any more\n".to_string()),
+            // (the same content again under other names: the first one is named)
+            90 => ("a.bin", pointer("a")),
+            150 => ("other.bin", pointer("b")),
+            _ => ("n.txt", format!("{at}\n")),
+        });
+        let said = [Some(1), Some(4), None].map(|workers| {
+            sgd_core::native_write::worktree_writer::set_workers(workers);
+            let error = format!("{:#}", case.push(&git).unwrap_err());
+            sgd_core::native_write::worktree_writer::set_workers(None);
+            error
+        });
+        assert!(said[0].contains("2 files (") && said[0].contains("other.bin"), "{commits}: {}", said[0]);
+        assert!(said[0] == said[1] && said[0] == said[2], "{commits}: {said:#?}");
+    }
+}
+
+/// One content that many commits bring under names of their own is one file in the message, and always by the same name.
+#[test]
+fn a_pointer_with_many_names_is_named_the_same_by_any_number_of_threads() {
+    const NAMES: [&str; 6] = ["f.bin", "b.bin", "e.bin", "a.bin", "d.bin", "c.bin"];
+    let case = case("lfs_push_names");
+    let git = engine();
+    long_history(&case, 900, &|at| match at % 7 {
+        6 => ("n.txt", format!("{at}\n")),
+        // (it comes, goes and comes again, in turns under each name)
+        name if at / 7 % 2 == 0 => (NAMES[name], pointer("a")),
+        name => (NAMES[name], format!("{at}\n")),
+    });
+    let said = |workers: usize| {
+        sgd_core::native_write::worktree_writer::set_workers(Some(workers));
+        let error = format!("{:#}", case.push(&git).unwrap_err());
+        sgd_core::native_write::worktree_writer::set_workers(None);
+        error
+    };
+    let alone = said(1);
+    assert!(alone.contains("for 1 file ("), "{alone}");
+    for _ in 0..10 {
+        assert_eq!(said(8), alone);
+    }
+}
+
+/// A folder of one of the new commits is damaged, of the newest, the oldest or one between: whichever thread meets it, the
+/// push stops and says why. (When it is the last one looked at, every other commit has its answer.)
+#[test]
+fn what_cannot_be_read_stops_a_long_push() {
+    let case = case("lfs_push_damaged");
+    let git = engine();
+    long_history(&case, 700, &|at| ("folder/n.txt", format!("{at}\n")));
+    let before = case.there();
+    for commit in ["long", "long~350", "long~699"] {
+        let tree = run(&case.seed, &["rev-parse", &format!("{commit}:folder")]).trim().to_string();
+        let object = case.seed.join(".git/objects").join(&tree[..2]).join(&tree[2..]);
+        // (it is moved away, as Git makes it read-only)
+        let whole = case.sandbox.path(&["whole"]);
+        std::fs::rename(&object, &whole).unwrap();
+        std::fs::write(&object, b"no object").unwrap();
+        for workers in [1, 4] {
+            sgd_core::native_write::worktree_writer::set_workers(Some(workers));
+            let error = format!("{:#}", case.push(&git).unwrap_err());
+            sgd_core::native_write::worktree_writer::set_workers(None);
+            let says = error.contains("the files of the commits to push could not be read")
+                && error.contains("nothing was pushed")
+                && !error.contains("not every commit");
+            assert!(says, "{commit}, {workers}: {error}");
+            assert_eq!(case.there(), before);
+        }
+        std::fs::remove_file(&object).unwrap();
+        std::fs::rename(&whole, &object).unwrap();
+    }
+    case.push(&git).unwrap();
+}
+
+/// `git remote add` refuses a remote `origin/stream` beside `origin`, but a configuration can have both. What only the one
+/// has is new to the other, though its branch is `refs/remotes/origin/stream/main`. git-lfs says so too.
+#[test]
+fn a_remote_whose_name_goes_on_after_a_slash_is_another_one() {
+    let case = case("lfs_push_nested");
+    let git = engine();
+    let stream = case.sandbox.path(&["stream.git"]);
+    run(&case.sandbox.root, &["init", "--quiet", "--bare", "--initial-branch=main", stream.to_str().unwrap()]);
+    run(&case.seed, &["config", "remote.origin/stream.url", stream.to_str().unwrap()]);
+    run(&case.seed, &["config", "remote.origin/stream.fetch", "+refs/heads/*:refs/remotes/origin/stream/*"]);
+    for commits in [5, 400] {
+        long_history(&case, commits, &|at| match at {
+            2 => ("big.bin", pointer("a")),
+            _ => ("n.txt", format!("{at}\n")),
+        });
+        run(&case.seed, &["push", "--quiet", "--force", "origin/stream", "main"]);
+        run(&case.seed, &["rev-parse", "--verify", "refs/remotes/origin/stream/main"]);
+        let [new, old] =
+            ["long", "refs/remotes/origin/main"].map(|name| run(&case.seed, &["rev-parse", name]).trim().to_string());
+        let update = format!("refs/heads/main {new} refs/heads/main {old}\n");
+        run(&case.seed, &["config", "lfs.locksverify", "false"]);
+        let theirs = common::run_input(&case.seed, &update, &["lfs", "pre-push", "--dry-run", "origin", "x"]);
+        assert!(theirs.contains("big.bin"), "git-lfs would upload it: {theirs}");
+        case.assert_refused(&git, "1 file (big.bin)");
+    }
+}
+
 /// The same with SHA-256 names.
 #[test]
 fn with_sha256_names() {

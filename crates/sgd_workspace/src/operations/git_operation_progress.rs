@@ -84,6 +84,7 @@ impl GitOperationProgress {
     }
 
     pub fn report(&self, value: Progress) {
+        self.operation.downloading(value.phase == Progress::LARGE_FILES);
         if value.phase == Progress::SIGNING {
             // Cancel is there while the program is waited for, also in an operation that has none otherwise
             let text = format!("{}…", Progress::SIGNING);

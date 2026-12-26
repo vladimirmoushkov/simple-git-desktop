@@ -83,6 +83,8 @@ pub(crate) struct State {
     gates: Mutex<HashMap<String, Arc<Gate>>>,
     waiters: Mutex<HashMap<String, usize>>,
     holders: Mutex<HashMap<String, String>>,
+    /// The checkouts for which an operation gets large files and is not done yet.
+    getting: Mutex<Vec<Getting>>,
     pub(crate) unpushed: Mutex<HashMap<String, UnpushedEntry>>,
     pub(crate) authors: Mutex<HashMap<String, (i64, i64, ConfiguredAuthor)>>,
     /// The gitlinks of the last indexes read (`GitRepository.Submodules.cs`).
@@ -100,6 +102,106 @@ impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("State")
     }
+}
+
+/// An operation that has let the write lock go to download what it needs, and begins again after that.
+struct Getting {
+    git_directory: PathBuf,
+    worktree: Option<PathBuf>,
+    write: WriteKind,
+}
+
+/// The operation is over, however it ended.
+struct Got<'a> {
+    state: &'a State,
+    git_directory: PathBuf,
+}
+
+impl Drop for Got<'_> {
+    fn drop(&mut self) {
+        let mut getting = self.state.getting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        getting.retain(|one| one.git_directory != self.git_directory);
+    }
+}
+
+/// One folder has one such name, however it was written.
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn still_getting(other: &Getting, place: &str) -> anyhow::Error {
+    crate::process::git_error(
+        format!(
+            "Large files (Git LFS) are still being downloaded in {place}, to {}. Wait until that is done or cancel it, and try \
+             again. Nothing was changed.",
+            other.write.name()
+        ),
+        1,
+    )
+}
+
+/// Whether an operation puts its result on the branch that the person is on. It may have looked at that branch before the
+/// download of large files, and another window or a terminal can go to another one meanwhile. (A pull says this itself: its
+/// fetch is done by then. `network_pull::refuse_moved`)
+fn writes_to_the_branch(write: WriteKind) -> bool {
+    matches!(
+        write,
+        WriteKind::Merge
+            | WriteKind::CherryPick
+            | WriteKind::ContinueCherryPick
+            | WriteKind::SkipCherryPick
+            | WriteKind::AbortCherryPick
+            | WriteKind::AbortMerge
+    )
+}
+
+/// Where HEAD is: on a branch, whatever its commit, or at a commit without one.
+#[derive(PartialEq, Eq)]
+enum On {
+    Branch(Vec<u8>),
+    Commit(git2::Oid),
+}
+
+impl On {
+    fn read(git_directory: &Path) -> Result<On, git2::Error> {
+        let head = git2::Repository::open(git_directory)?;
+        let head = head.find_reference("HEAD")?;
+        match head.symbolic_target_bytes() {
+            Some(name) => Ok(On::Branch(name.to_vec())),
+            None => head.target().map(On::Commit).ok_or_else(|| git2::Error::from_str("HEAD names nothing")),
+        }
+    }
+}
+
+impl std::fmt::Display for On {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            On::Branch(name) => {
+                let name = name.strip_prefix(b"refs/heads/").unwrap_or(name);
+                match std::str::from_utf8(name) {
+                    Ok(name) => write!(f, "'{name}'"),
+                    Err(_) => write!(f, "'{}'", name.escape_ascii()),
+                }
+            }
+            On::Commit(id) => write!(f, "commit {:.7} without a branch", id.to_string()),
+        }
+    }
+}
+
+/// Before an operation begins again after a download.
+fn refuse_another_branch(git_directory: &Path, before: &On, write: WriteKind) -> Result<()> {
+    let now = On::read(git_directory).map_err(|error| crate::native_write::fatal(&error))?;
+    if now == *before {
+        return Ok(());
+    }
+    Err(crate::process::git_error(
+        format!(
+            "You are on {now} now, not on {before} as when Simple Git Desktop began to {}. That changed while large files (Git \
+             LFS) were downloaded. Nothing was changed. Go back and try again.",
+            write.name()
+        ),
+        1,
+    ))
 }
 
 /// Keys compare ignoring case on Windows, as the C# dictionaries do (`OperatingSystem.IsWindows()`).
@@ -222,19 +324,65 @@ impl Git {
     }
 
     /// The same for an operation that writes files and may first need large files from a server ([`crate::lfs::bring`]): it runs
-    /// again from its start when they are here. The download holds the lock too. (To let other writes go on meanwhile, only the
-    /// two calls here change places.)
+    /// again from its start when they are here. The lock is free during the download: staging, a commit, a fetch go on, and the
+    /// next run looks at everything anew. One that writes to the branch does not go on when HEAD is on another branch by then
+    /// ([`writes_to_the_branch`]). Another operation of this kind in the same checkout is refused meanwhile, and so is
+    /// taking the checkout away ([`Git::refuse_while_getting`]).
     pub(crate) fn in_write_lock_with_large_files<T>(
         &self,
         location: &RepositoryLocation,
         write: WriteKind,
         cancel: &Cancel,
         progress: Option<&dyn Fn(crate::progress::Progress)>,
-        action: impl FnMut(crate::lfs::bring::Round<'_>) -> Result<T>,
+        mut action: impl FnMut(crate::lfs::bring::Round<'_>) -> Result<T>,
     ) -> Result<T> {
-        self.in_write_lock_with_progress(location, write, cancel, progress, None, || {
-            crate::lfs::bring::rounds(self, location, progress, cancel, action)
+        let state = &self.inner.state;
+        // (a new worktree is no part of this checkout)
+        let is_of_this_checkout = write != WriteKind::AddWorktree;
+        let mut own = None;
+        let mut on: Option<On> = None;
+        crate::lfs::bring::rounds(self, location, progress, cancel, |round| {
+            let done = self.in_write_lock_with_progress(location, write, cancel, progress, None, || {
+                let key = real(&location.git_directory);
+                if is_of_this_checkout && own.is_none() {
+                    let getting = state.getting.lock().unwrap();
+                    if let Some(other) = getting.iter().find(|other| other.git_directory == key) {
+                        return Err(still_getting(other, "this checkout"));
+                    }
+                }
+                if let Some(before) = &on {
+                    refuse_another_branch(&location.git_directory, before, write)?;
+                }
+                let done = action(round);
+                // (both before the lock is free: the next one that gets it goes by the mark)
+                if !done.as_ref().is_err_and(crate::lfs::bring::ends_with_a_list) {
+                    own.take();
+                } else if is_of_this_checkout && own.is_none() {
+                    let worktree = location.worktree_path.clone();
+                    state.getting.lock().unwrap().push(Getting { git_directory: key.clone(), worktree, write });
+                    own = Some(Got { state, git_directory: key });
+                    if writes_to_the_branch(write) {
+                        on = Some(
+                            On::read(&location.git_directory).map_err(|error| crate::native_write::fatal(&error))?,
+                        );
+                    }
+                }
+                done
+            });
+            // (for a test: what waited for the lock runs here)
+            let _ = crate::native_write::failpoint("lfs:lock-free");
+            done
         })
+    }
+
+    /// Before the worktree at `path` is removed or moved, under the write lock.
+    pub(crate) fn refuse_while_getting(&self, path: &Path) -> Result<()> {
+        let path = real(path);
+        let getting = self.inner.state.getting.lock().unwrap();
+        match getting.iter().find(|other| other.worktree.as_deref().is_some_and(|worktree| real(worktree) == path)) {
+            Some(other) => Err(still_getting(other, "that worktree")),
+            None => Ok(()),
+        }
     }
 
     /// True while a write holds the repository's write lock (for tests and diagnostics).

@@ -129,7 +129,7 @@ fn a_file_in_the_place_of_a_submodule_with_files_is_refused() {
         let (before, held) = (snapshot(&d), all_below(&d.join("sub")));
         let error = switch_branch_with_notices(&native(), &pair.location(), "file", &Cancel::new()).unwrap_err();
         assert!(is_unsupported(&error), "{error}");
-        assert!(error.to_string().contains("files take the place of the submodule sub"), "{error}");
+        assert!(error.to_string().contains("this would put files where the submodule sub is"), "{error}");
         assert_eq!(snapshot(&d), before, "a refusal changes nothing");
         assert!(all_below(&d.join("sub")) == held);
     }

@@ -496,3 +496,40 @@ fn with_sha256_names() {
     // (which attributes hold does not depend on the names, and these take longest)
     common::again_with_sha256_names(&["renormalize_"]);
 }
+
+/// A folder that neither side changed and that cannot be read: what its attributes file sets is not known, nor whether a
+/// moved folder left files in it. That was taken for "nothing". Now the merge is refused where the answer depends on it,
+/// and says which object is missing; nothing is changed.
+#[test]
+fn a_folder_that_cannot_be_read_is_not_an_empty_one() {
+    for (name, theirs, setting) in
+        [("renormalize", APART, Some(("merge.renormalize", "true"))), ("a conflict's markers", SAME_LINE, None)]
+    {
+        for is_damaged in [false, true] {
+            let sb = Sandbox::new("merge_unread_folder");
+            let d = sb.path("work");
+            std::fs::create_dir_all(&d).unwrap();
+            git_ok(&d, &["init", "-q", "--initial-branch=main"]);
+            write(&d, "quiet/in/k.txt", "k\n");
+            fixture(&d, "", "none", theirs.as_bytes(), false);
+            if let Some((key, value)) = setting {
+                git_ok(&d, &["config", key, value]);
+            }
+            let folder = git_ok(&d, &["rev-parse", "HEAD:quiet/in"]).trim().to_string();
+            if is_damaged {
+                std::fs::remove_file(git_dir(&d).join("objects").join(&folder[..2]).join(&folder[2..])).unwrap();
+            }
+            let before = (git_ok(&d, &["rev-parse", "HEAD"]), std::fs::read(git_dir(&d).join("index")).unwrap());
+            let head = before.0.trim().to_string();
+            let merged = native_dated(T0 + 9).merge_branch(&location(&d), "main", &head, "side", None, &Cancel::new());
+            let said = merged.err().map(|error| format!("{error:#}")).unwrap_or_default();
+            println!("EVIDENCE|{name}, damaged {is_damaged}: {said}");
+            assert_eq!(said.contains(&folder), is_damaged, "{name}: {said}");
+            if is_damaged {
+                let after = (git_ok(&d, &["rev-parse", "HEAD"]), std::fs::read(git_dir(&d).join("index")).unwrap());
+                assert!(before == after && std::fs::read_to_string(d.join("a.txt")).unwrap() == MAIN, "{name}");
+                assert!(!git_dir(&d).join("MERGE_HEAD").exists(), "{name}");
+            }
+        }
+    }
+}

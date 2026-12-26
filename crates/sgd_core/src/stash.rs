@@ -59,7 +59,7 @@ impl Git {
         }
         self.used("stash", false);
         self.no_command_route("read the stash list", || {
-            match std::fs::read(location.common_directory.join("packed-refs")) {
+            match crate::held_file::read(location.common_directory.join("packed-refs")) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                     format!("packed-refs cannot be read ({error})")
                 }
@@ -115,7 +115,7 @@ impl Git {
         let common = &location.common_directory;
         let log = common.join("logs").join("refs").join("stash");
         let packed = common.join("packed-refs");
-        let packed_text = match std::fs::read(&packed) {
+        let packed_text = match crate::held_file::read(&packed) {
             // (a branch name in it need not be UTF-8)
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -142,13 +142,13 @@ impl Git {
             // has packed the reference since.
             let missing =
                 |path: &Path| path.symlink_metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-            let packed_since = match std::fs::read(&packed) {
+            let packed_since = match crate::held_file::read(&packed) {
                 Ok(bytes) => String::from_utf8_lossy(&bytes).lines().any(|line| line.ends_with(" refs/stash")),
                 Err(error) => error.kind() != std::io::ErrorKind::NotFound,
             };
             return (missing(&common.join("refs").join("stash")) && !packed_since).then(String::new);
         }
-        let text = String::from_utf8(std::fs::read(&log).ok()?).ok()?;
+        let text = String::from_utf8(crate::held_file::read(&log).ok()?).ok()?;
         let entries: Vec<&str> = text.split('\n').filter(|line| !line.is_empty()).collect();
         let lease = self.engine().open(self, location.command_directory(), location)?;
         let repo = lease.repository();

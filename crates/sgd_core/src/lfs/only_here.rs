@@ -15,8 +15,34 @@ pub(crate) struct Entry {
     pointer: Pointer,
 }
 
+/// The working folder of a repository.
+#[derive(Clone, Copy)]
+pub(crate) struct Folder<'a> {
+    path: &'a Path,
+    /// Its Git folder, when the working folder is not where that one says.
+    git_directory: Option<&'a Path>,
+}
+
+impl<'a> Folder<'a> {
+    pub(crate) fn at(path: &'a Path) -> Folder<'a> {
+        Folder { path, git_directory: None }
+    }
+
+    /// `path` was moved, so its `.git` file may lead nowhere.
+    pub(crate) fn set_aside(path: &'a Path, git_directory: &'a Path) -> Folder<'a> {
+        Folder { path, git_directory: Some(git_directory) }
+    }
+
+    fn open(self) -> Result<Repository, git2::Error> {
+        match self.git_directory {
+            Some(git_directory) => crate::native::open_without_folder(git_directory),
+            None => Repository::open(self.path),
+        }
+    }
+}
+
 /// `work`, and the files of `folder` whose blobs are pointers, looked for at the same time on another thread.
-pub(crate) fn beside<T>(folder: &Path, work: impl FnOnce() -> T) -> (T, Result<Vec<Entry>, String>) {
+pub(crate) fn beside<T>(folder: Folder<'_>, work: impl FnOnce() -> T) -> (T, Result<Vec<Entry>, String>) {
     std::thread::scope(|scope| {
         let looking = std::thread::Builder::new().spawn_scoped(scope, || pointers(folder));
         let done = work();
@@ -31,9 +57,9 @@ pub(crate) fn beside<T>(folder: &Path, work: impl FnOnce() -> T) -> (T, Result<V
 
 /// Every blob is looked at, whatever the attributes say: a file stays unchanged when the rule that made its pointer is
 /// gone (`git status` compares its stat only), and the index has the size of the file, not of the blob.
-fn pointers(folder: &Path) -> Result<Vec<Entry>, String> {
+fn pointers(folder: Folder<'_>) -> Result<Vec<Entry>, String> {
     let git = |error: git2::Error| error.message().to_string();
-    let repo = Repository::open(folder).map_err(git)?;
+    let repo = folder.open().map_err(git)?;
     let odb = repo.odb().map_err(git)?;
     let mut found = Vec::new();
     for entry in repo.index().map_err(git)?.iter().filter(|entry| entry.mode & 0o170000 == 0o100000) {
@@ -56,7 +82,7 @@ fn pointers(folder: &Path) -> Result<Vec<Entry>, String> {
 /// Err: why it cannot be told.
 pub(crate) fn only_here(
     location: &RepositoryLocation,
-    folder: &Path,
+    folder: Folder<'_>,
     goes: &Path,
     pointers: Vec<Entry>,
     changed: &HashSet<&str>,
@@ -66,7 +92,7 @@ pub(crate) fn only_here(
         return Ok(Vec::new());
     }
     let git = |error: git2::Error| error.message().to_string();
-    let config = Repository::open(folder).and_then(|repo| repo.config()).map_err(git)?;
+    let config = folder.open().and_then(|repo| repo.config()).map_err(git)?;
     // (set to anything, a value that cannot be read too)
     let elsewhere = !matches!(crate::config_value::bytes(&config, "lfs.storage"), Ok(None));
     let mut found = Vec::new();
@@ -77,7 +103,7 @@ pub(crate) fn only_here(
             continue;
         }
         let path = crate::paths::from_bytes(&path).ok_or_else(|| format!("{shown} has a name that is not text"))?;
-        let file = folder.join(path);
+        let file = folder.path.join(path);
         if !holds_content(&file, &text, &pointer).map_err(|error| format!("{shown}: {error}"))? {
             continue;
         }

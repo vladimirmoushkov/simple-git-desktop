@@ -37,6 +37,8 @@ enum Stop {
     /// Entries that no tree can hold, an object that is missing, or folders deeper than [`MAX_DEPTH`]: libgit2 makes the
     /// tree or says what it is, as it always did.
     NotATree,
+    /// The object of a file is not in the store.
+    Missing(Error),
     Failed(Error),
 }
 
@@ -49,12 +51,37 @@ impl From<Error> for Stop {
 /// Writes the trees of `index` that the object store lacks and returns the id of the whole one. What the index remembers of
 /// its trees is right afterwards, whatever it was. With conflicts it is libgit2's error. `proved`: it is known to be right
 /// already.
+///
+/// Where the object of a file is missing, a folder that is as HEAD has it is taken with HEAD's tree, and its files are not asked
+/// for (test `a_missing_object_in_a_folder_that_is_as_head_has_it_does_not_stop_the_commit`).
 pub(crate) fn write(repo: &Repository, index: &mut Index, proved: bool) -> Result<Oid, Error> {
     write_unless(repo, index, proved, &Cancel::new())
 }
 
 /// [`write`], which ends with an error and no tree written when it is cancelled during the look at the files' objects.
 pub(crate) fn write_unless(repo: &Repository, index: &mut Index, proved: bool, cancel: &Cancel) -> Result<Oid, Error> {
+    let missing = match write_with_what_is_known(repo, index, proved, cancel) {
+        Ok(id) => return Ok(id),
+        Err(Stop::Missing(error)) => error,
+        Err(Stop::NotATree) => {
+            index.set_tree_cache(&[])?;
+            return index.write_tree_to(repo);
+        }
+        Err(Stop::Failed(error)) => return Err(error),
+    };
+    let Ok(head) = repo.head().and_then(|head| head.peel_to_commit()) else { return Err(missing) };
+    if !proved {
+        forget_if_wrong(repo, index)?;
+    }
+    remember(repo, index, head.tree_id())?;
+    match write_with_what_is_known(repo, index, true, cancel) {
+        Ok(id) => Ok(id),
+        Err(Stop::Missing(error) | Stop::Failed(error)) => Err(error),
+        Err(Stop::NotATree) => Err(missing),
+    }
+}
+
+fn write_with_what_is_known(repo: &Repository, index: &mut Index, proved: bool, cancel: &Cancel) -> Result<Oid, Stop> {
     let remembered = index.tree_cache()?;
     let ids = Format::of(repo)?;
     let odb = repo.odb()?;
@@ -73,19 +100,11 @@ pub(crate) fn write_unless(repo: &Repository, index: &mut Index, proved: bool, c
     // (the entries are the index's own, which is changed below)
     drop(entries);
     drop(views);
-    match made {
-        Ok(made) => {
-            if !walk.fits {
-                index.set_tree_cache(&made.node)?;
-            }
-            Ok(made.id)
-        }
-        Err(Stop::NotATree) => {
-            index.set_tree_cache(&[])?;
-            index.write_tree_to(repo)
-        }
-        Err(Stop::Failed(error)) => Err(error),
+    let made = made?;
+    if !walk.fits {
+        index.set_tree_cache(&made.node)?;
     }
+    Ok(made.id)
 }
 
 /// Looks, before a tree is written, at the object of every file whose folder the index does not remember: it has to be there
@@ -128,7 +147,8 @@ fn files_are_there(
         if !is_blob(odb, entry.id) {
             let path = String::from_utf8_lossy(entry.path);
             let why = format!("invalid object {:o} {} for '{path}'", entry.mode, entry.id);
-            return Err(Stop::Failed(Error::from_str(&why)));
+            let error = Error::from_str(&why);
+            return Err(if odb.exists(entry.id) { Stop::Failed(error) } else { Stop::Missing(error) });
         }
     }
     Ok(())
@@ -175,6 +195,90 @@ pub(crate) fn forget_if_wrong(repo: &Repository, index: &mut Index) -> Result<()
         None => false,
     };
     if right { Ok(()) } else { index.set_tree_cache(&[]) }
+}
+
+/// Makes `index` remember the tree `id` and those in it, each for the folder whose entries give exactly that tree. What it
+/// remembers already is known to be right ([`forget_if_wrong`]) and stays. With a conflict nothing changes.
+pub(crate) fn remember(repo: &Repository, index: &mut Index, id: Oid) -> Result<(), Error> {
+    let remembered = index.tree_cache()?;
+    let ids = Format::of(repo)?;
+    let node = whole(&remembered, ids);
+    let known = {
+        let mut views = index.views()?;
+        match known_from(&repo.odb()?, ids, Some(id), b"", &entries_of(&mut views), 0, node.as_ref(), 0) {
+            Ok(known) => known,
+            Err(Stop::NotATree) => return Ok(()),
+            Err(Stop::Missing(error) | Stop::Failed(error)) => return Err(error),
+        }
+    };
+    index.set_tree_cache(&known.node)
+}
+
+/// What is known of one folder.
+struct Known {
+    /// Its tree, when that is known.
+    id: Option<Oid>,
+    /// The folder as the extension holds it, with those below it.
+    node: Vec<u8>,
+}
+
+/// What is known of the folder `name` with `entries`, by `node` and by the tree `id`, if there is one: the tree is right when
+/// it holds, byte for byte, what the entries give. (The trees of an early Git, with other modes, are not remembered after a
+/// switch by Git either: its next commit makes them anew.)
+#[allow(clippy::too_many_arguments)]
+fn known_from(
+    odb: &Odb,
+    ids: Format,
+    id: Option<Oid>,
+    name: &[u8],
+    entries: &[Entry<'_>],
+    cut: usize,
+    node: Option<&Node>,
+    depth: usize,
+) -> Result<Known, Stop> {
+    if let Some(node) = node.filter(|node| node.entries >= 0) {
+        let mut out = Vec::new();
+        node.write(&mut out);
+        return Ok(Known { id: Some(ids.id_of(node.id)?), node: out });
+    }
+    if depth > MAX_DEPTH {
+        return Err(Stop::NotATree);
+    }
+    let object = id.and_then(|id| odb.read(id).ok()).filter(|object| object.kind() == ObjectType::Tree);
+    let text = object.as_ref().map_or(&b""[..], |object| object.data());
+    let (mut folders, mut rest) = (Vec::new(), text);
+    while let Some((mode, name_and_id)) = next_in_tree(&mut rest, ids.raw_len()) {
+        if mode == 0o040000 {
+            let (name, id) = name_and_id.split_at(name_and_id.len() - ids.raw_len());
+            folders.push((&name[..name.len() - 1], id));
+        }
+    }
+    let (mut below, mut all_known, mut from) = (Vec::new(), true, 0);
+    let made = tree(
+        entries,
+        cut,
+        |_| true,
+        |name, place, entries, cut| {
+            // (both are in the order of a tree, so the search goes on where the last folder was)
+            let found = folders[from..].iter().position(|(other, _)| *other == name).map(|at| from + at);
+            from = found.map_or(from, |at| at + 1);
+            let id = found.map(|at| ids.id_of(folders[at].1)).transpose()?;
+            let child = node.and_then(|node| node.child(name, place));
+            let known = known_from(odb, ids, id, name, entries, cut, child, depth + 1)?;
+            below.extend_from_slice(&known.node);
+            all_known &= known.id.is_some();
+            Ok(known.id.unwrap_or(ids.zero()))
+        },
+    )?;
+    let id = id.filter(|_| object.is_some() && all_known && made.complete && made.text == text);
+    let mut node = [name, b"\0"].concat();
+    let count = if id.is_some() { entries.len() as i64 } else { -1 };
+    node.extend_from_slice(format!("{count} {}\n", made.folders).as_bytes());
+    if let Some(id) = id {
+        node.extend_from_slice(id.as_bytes());
+    }
+    node.extend_from_slice(&below);
+    Ok(Known { id, node })
 }
 
 /// Whether `index` holds what the tree `id` does, by the trees that it remembers, which are known to be right
@@ -412,7 +516,7 @@ fn other_ids<'a>(claims: &[Claim<'a>], ids: Format) -> Result<Option<Vec<Other<'
         let made = match made {
             Ok(made) => made,
             Err(Stop::NotATree) => return Ok(None),
-            Err(Stop::Failed(error)) => return Err(error),
+            Err(Stop::Missing(error) | Stop::Failed(error)) => return Err(error),
         };
         if !made.complete || made.folders != claim.node.children.len() {
             return Ok(None);
@@ -761,7 +865,11 @@ mod tests {
         let ids = Format::of(&repo).unwrap();
         let blob = repo.blob(b"text\n").unwrap();
         // (a path of 10,000 bytes is no path on Windows)
-        for depth in [MAX_DEPTH - 1, MAX_DEPTH, MAX_DEPTH + 1, 1_500, if cfg!(windows) { 1_500 } else { 5_000 }] {
+        let deepest = if cfg!(windows) { 1_500 } else { crate::native::MAX_TREE_DEPTH };
+        for depth in [MAX_DEPTH - 1, MAX_DEPTH, MAX_DEPTH + 1, 1_500, deepest, 5_000] {
+            if cfg!(windows) && depth > deepest {
+                continue;
+            }
             let index = || {
                 let mut index = ids.new_index().unwrap();
                 for path in [[&b"a/".repeat(depth)[..], b"f"].concat(), b"z".to_vec()] {
@@ -785,6 +893,13 @@ mod tests {
                 index
             };
             let (mut ours, mut theirs) = (index(), index());
+            // (deeper than a tree is read: both say so)
+            if depth > crate::native::MAX_TREE_DEPTH {
+                let said = theirs.write_tree_to(&repo).unwrap_err();
+                assert!(said.message().contains("tree depth"), "{said}");
+                assert_eq!(write(&repo, &mut ours, false).unwrap_err().message(), said.message());
+                continue;
+            }
             let right = theirs.write_tree_to(&repo).unwrap();
             assert_eq!(write(&repo, &mut ours, false).unwrap(), right, "{depth} folders");
             forget_if_wrong(&repo, &mut ours).unwrap();

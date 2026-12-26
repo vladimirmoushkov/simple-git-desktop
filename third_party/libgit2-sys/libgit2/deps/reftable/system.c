@@ -132,6 +132,11 @@ int flock_acquire(struct reftable_flock *l, const char *target_path,
 			goto out;
 		}
 
+		/* Simple Git Desktop: README.md, patch 101 */
+		if (p_lock_refused(flock->lock_path) &&
+		    (fd = p_open(flock->lock_path, O_WRONLY | O_EXCL | O_CREAT, 0666)) >= 0)
+			break;
+
 		now = git_time_monotonic();
 		if (now > deadline) {
 			error = REFTABLE_LOCK_ERROR;

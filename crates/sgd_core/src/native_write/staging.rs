@@ -267,12 +267,10 @@ pub(crate) fn smudge_racy_entries(txn: &mut IndexTxn, git: &Git, operation: &str
     let Ok(converter) = names.converter(operation) else { return Ok(()) };
     let converter = converter.without_safecrlf();
     let ids = txn.ids;
-    txn.smudge_racy(&mut |repo, index, path, bytes, entry| {
-        // Nothing converts a file without a CR and without `$Id`: Git stores it as it is, so the attributes of its
-        // path need not be read (that costs about a millisecond a path)
-        if !bytes.contains(&b'\r') && !bytes.windows(3).any(|window| window == b"$Id") {
-            return ids.hash(ObjectType::Blob, &bytes).ok();
-        }
+    // Nothing converts a file without a CR and without `$Id`: Git stores it as it is, so the attributes of its path need
+    // not be read (that costs about a millisecond a path)
+    let as_it_is = |bytes: &[u8]| !bytes.contains(&b'\r') && !bytes.windows(3).any(|window| window == b"$Id");
+    txn.smudge_racy(&as_it_is, &mut |repo, index, path, bytes, entry| {
         // (the attributes are asked by text: an entry whose name is none is marked, and is read again later)
         let path = std::str::from_utf8(path).ok()?;
         let workdir = repo.workdir()?;
@@ -1760,6 +1758,7 @@ pub fn stage(
     let started = std::time::Instant::now();
     let trace = std::env::var_os("SGD_CORE_TRACE").is_some();
     let phase = |name: &str| {
+        super::marks::mark(name);
         if trace {
             eprintln!("stage: {name} at {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
         }
@@ -1944,28 +1943,16 @@ fn tree_entries_at(repo: &Repository, tree: &git2::Tree<'_>, path: &str) -> Resu
     Ok(entries)
 }
 
-thread_local! {
-    static UNSTAGE_PARTS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-}
-
-/// For the timing tests: when each part of this thread's last [`unstage`] was done, in milliseconds.
-#[doc(hidden)]
-pub fn unstage_parts() -> String {
-    UNSTAGE_PARTS.with(|parts| parts.borrow().clone())
-}
-
 /// `git restore --staged -- <paths>` (or `git rm --cached -f` while HEAD is unborn).
 pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel: &Cancel) -> Result<()> {
     let paths = request_paths(files, true)?;
     cancel.check()?;
     let started = std::time::Instant::now();
     let trace = std::env::var_os("SGD_CORE_TRACE").is_some();
-    UNSTAGE_PARTS.with(|parts| parts.borrow_mut().clear());
     let phase = |name: &str| {
-        let at = started.elapsed().as_secs_f64() * 1000.0;
-        UNSTAGE_PARTS.with(|parts| parts.borrow_mut().push_str(&format!("{name} {at:.0}, ")));
+        super::marks::mark(name);
         if trace {
-            eprintln!("unstage: {name} at {at:.0} ms");
+            eprintln!("unstage: {name} at {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
         }
     };
     let (repo, workdir, mut hooks) = prepare(git, location, UNSTAGE)?;

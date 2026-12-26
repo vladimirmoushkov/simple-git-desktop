@@ -47,7 +47,7 @@ pub(crate) fn content_stamp(file: &Path) -> Option<String> {
         return None;
     }
     // (names of digits and ASCII letters)
-    Some(std::fs::read(file).ok()?.escape_ascii().to_string())
+    Some(crate::held_file::read(file).ok()?.escape_ascii().to_string())
 }
 
 /// The files that change when the stash list changes.

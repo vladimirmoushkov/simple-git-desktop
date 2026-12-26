@@ -52,7 +52,7 @@ pub(crate) fn head_bytes(git_dir: &Path) -> std::io::Result<Vec<u8>> {
     if let Some(name) = named_by_link(&path) {
         return Ok([b"ref: ", name.as_slice(), b"\n"].concat());
     }
-    let file = std::fs::read(path)?;
+    let file = crate::held_file::read(path)?;
     if file.trim_ascii_end() == HEAD_BESIDE_TABLES || uses_tables(git_dir)? {
         return record(git_dir, b"HEAD")?.ok_or_else(|| std::io::Error::other("the reference table has no HEAD"));
     }
@@ -130,7 +130,7 @@ pub(crate) fn has_pseudo(git_dir: &Path, which: Pseudo) -> bool {
 pub(crate) fn pseudo_bytes(git_dir: &Path, which: Pseudo) -> std::io::Result<Vec<u8>> {
     match uses_tables(git_dir)? {
         true => record(git_dir, which.name().as_bytes())?.ok_or_else(|| std::io::ErrorKind::NotFound.into()),
-        false => std::fs::read(git_dir.join(which.name())),
+        false => crate::held_file::read(git_dir.join(which.name())),
     }
 }
 

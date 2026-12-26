@@ -473,6 +473,8 @@ fn a_conflict_keeps_the_stash_and_selects_the_conflicted_file(cx: &mut TestAppCo
     open_stash(&app, cx, 0);
     assert!(apply(&app, cx, true));
     assert_eq!(app.notice(cx).as_deref(), Some("Applied with conflicts in 1 file · the stash is kept"));
+    let short = app.operations.read_with(cx, |operations, _| operations.notice_short().map(ToString::to_string));
+    assert_eq!(short.as_deref(), Some("Conflicts in 1 file"));
     assert_eq!(app.stashes.read_with(cx, |stashes, _| stashes.count()), 2);
     app.changes.read_with(cx, |changes, _| {
         let selected = changes.selected().expect("a selected file");

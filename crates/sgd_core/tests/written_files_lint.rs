@@ -21,6 +21,7 @@ const HARMLESS: &[(&str, &str, &str)] = &[
     ("locations.rs", "write_cache", COMMAND),
     ("native_write/config_text.rs", "begin_file", LOCK),
     ("native_write/flush.rs", "flush", "an empty file, there only for its flush"),
+    ("native_write/half_made.rs", "remove_half_made", "an empty lock file; nothing is ever written into it"),
     ("native_write/index_txn.rs", "create_new", OPENER),
     ("native_write/lock_file.rs", "create_exclusive", OPENER),
     ("native_write/sharing.rs", "open_log", OPENER),

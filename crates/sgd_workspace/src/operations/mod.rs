@@ -35,6 +35,8 @@ pub const PROGRESS_DELAY: Duration = Duration::from_millis(150);
 pub struct OperationOptions {
     /// A Cancel button is offered (until `enter_finishing`).
     pub can_cancel: bool,
+    /// What this write is, when it may start beside one that only downloads.
+    pub beside: Option<Beside>,
     /// A write (fetch, commit, stage, switch…): only one runs at a time, and commands that would conflict are
     /// disabled while it runs (`is_writing`).
     pub exclusive: bool,
@@ -44,16 +46,86 @@ pub struct OperationOptions {
 }
 
 impl OperationOptions {
-    pub const READ: Self = Self { can_cancel: true, exclusive: false, background: false };
-    pub const BACKGROUND_READ: Self = Self { can_cancel: true, exclusive: false, background: true };
-    pub const WRITE: Self = Self { can_cancel: true, exclusive: true, background: false };
-    pub const UNCANCELLABLE_WRITE: Self = Self { can_cancel: false, exclusive: true, background: false };
+    pub const READ: Self = Self { can_cancel: true, beside: None, exclusive: false, background: false };
+    pub const BACKGROUND_READ: Self = Self { can_cancel: true, beside: None, exclusive: false, background: true };
+    pub const WRITE: Self = Self { can_cancel: true, beside: None, exclusive: true, background: false };
+    pub const UNCANCELLABLE_WRITE: Self = Self { can_cancel: false, beside: None, exclusive: true, background: false };
+}
+
+impl OperationOptions {
+    /// The same write, allowed to start while another one only downloads and leaves `what` free.
+    pub const fn beside(mut self, what: Beside) -> Self {
+        self.beside = Some(what);
+        self
+    }
 }
 
 impl Default for OperationOptions {
     fn default() -> Self {
         Self::READ
     }
+}
+
+/// The tip of a control that a running write holds off.
+pub const WAIT_FOR_WRITE: &str = "Wait for the running Git operation to finish";
+
+/// What an operation gets large files for. The engine has let the write lock go while they come, and a control is free
+/// then only if using it cannot make the operation stop at its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Download {
+    /// A switch that leaves the changes where they are, a new worktree, "Download LFS files".
+    Checkout,
+    /// Applying or popping a stash: staged changes can stop it.
+    Stash,
+    /// These two refuse what is staged, and what was committed or checked out meanwhile.
+    Merge,
+    Pick,
+    /// It fetches itself, and merges what came.
+    Pull,
+    /// The changes are on their way through a stash.
+    Stashed,
+}
+
+impl Download {
+    fn frees(self, what: Beside) -> bool {
+        match self {
+            Self::Checkout => true,
+            Self::Stash => matches!(what, Beside::Fetch | Beside::NewBranch),
+            Self::Merge | Self::Pick => what == Beside::Fetch,
+            Self::Pull | Self::Stashed => false,
+        }
+    }
+
+    /// The tip of what is not free meanwhile.
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Checkout | Self::Stash | Self::Stashed => {
+                "Large files are still being downloaded. Wait until that is done or cancel it."
+            }
+            Self::Merge => {
+                "Large files are still being downloaded. Wait until that is done or cancel it. A change now would stop \
+                 the merge."
+            }
+            Self::Pick => {
+                "Large files are still being downloaded. Wait until that is done or cancel it. A change now would stop \
+                 the pick."
+            }
+            Self::Pull => {
+                "Large files are still being downloaded. Wait until that is done or cancel it. A change now would stop \
+                 the pull."
+            }
+        }
+    }
+}
+
+/// A write that may start while another one only downloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Beside {
+    /// Stage or unstage: files, lines.
+    Stage,
+    Commit,
+    NewBranch,
+    Fetch,
 }
 
 /// A quiet text button after a notice in the status row ("Undo", "Speed up"). Running it clears the notice first.
@@ -114,8 +186,18 @@ impl OperationError {
     /// The line that says what went wrong. Git prints informational lines first ("Preparing worktree (new branch …)",
     /// "Cloning into …") and the error after them, so the headline is the first `fatal:` line, else the first
     /// `error:` line, else the first line. Only the first paragraph counts: where the app explains a failure itself
-    /// it writes the explanation first and Git's output after a blank line. The full text stays in the details.
+    /// it writes the explanation first and Git's output after a blank line. The line is said without its `fatal:` or
+    /// `error:`; the full text stays in the details.
     pub fn headline(text: &str) -> String {
+        let mut line = Self::headline_line(text);
+        while let Some(rest) = line.strip_prefix("fatal: ").or_else(|| line.strip_prefix("error: ")) {
+            line = rest.to_string();
+        }
+        line
+    }
+
+    /// The line [`Self::headline`] says, as it is written.
+    fn headline_line(text: &str) -> String {
         let text = text.trim().replace("\r\n", "\n").replace('\r', "\n");
         let paragraph = text.split("\n\n").next().unwrap_or("");
         let lines: Vec<&str> = paragraph.split('\n').map(str::trim).filter(|line| !line.is_empty()).collect();
@@ -168,6 +250,8 @@ pub struct Operation {
     state: OperationState,
     /// Cancel is offered whatever the options say: it waits for a program of the person's, or a step runs that can stop.
     waits: bool,
+    /// Large files come from a server for this now.
+    download: Option<Download>,
     cancel: Cancel,
     shared: Arc<Shared>,
     _link: Option<Linked>,
@@ -210,6 +294,11 @@ impl Operation {
     /// Cancel is offered right now (not while finishing, not after Cancel was pressed).
     pub fn can_cancel(&self) -> bool {
         (self.options.can_cancel || self.waits) && self.state == OperationState::Running
+    }
+
+    /// What large files come from a server for now: the write lock is free meanwhile.
+    pub fn download(&self) -> Option<Download> {
+        self.download.filter(|_| self.is_running())
     }
 
     pub fn cancel_token(&self) -> &Cancel {
@@ -260,6 +349,8 @@ struct Pending {
     renewed: bool,
     /// That step has ended: its token is gone.
     ended: bool,
+    /// Large files come, or no longer.
+    download: Option<Option<Download>>,
     posted: bool,
 }
 
@@ -269,6 +360,8 @@ struct Shared {
     cancelled_notice: Mutex<Option<SharedString>>,
     /// The token that Cancel cancels in place of the operation's own, once a later step brought one.
     step: Mutex<Option<Cancel>>,
+    /// What the work says it downloads large files for, if it may be left alone meanwhile (`OperationHandle::downloads_for`).
+    downloads_for: Mutex<Option<Download>>,
     wake: UnboundedSender<OperationId>,
 }
 
@@ -389,6 +482,18 @@ impl OperationHandle {
         });
     }
 
+    /// What this work downloads large files for. Said by work that holds nothing while they come and that a person may
+    /// work beside; None takes it back for a later step.
+    pub fn downloads_for(&self, download: Option<Download>) {
+        *self.shared.downloads_for.lock().unwrap() = download;
+    }
+
+    /// Large files come from a server now, or no longer (`GitOperationProgress`).
+    pub(crate) fn downloading(&self, now: bool) {
+        let download = now.then(|| *self.shared.downloads_for.lock().unwrap()).flatten();
+        self.shared.post(|pending| pending.download = Some(download));
+    }
+
     /// What the status row says after a Cancel, in place of "Cancelled".
     pub fn say_when_cancelled(&self, notice: &str) {
         *self.shared.cancelled_notice.lock().unwrap() = Some(SharedString::from(notice.to_string()));
@@ -431,10 +536,13 @@ pub struct OperationTracker {
     /// The buttons shown: the notice's own and the standing one.
     notice_actions: Vec<NoticeAction>,
     own_actions: Vec<NoticeAction>,
+    /// What a row without room for the notice says in its place.
+    notice_short: Option<SharedString>,
     /// A button that stays, beside a notice or the idle text, while what it does is there to do.
     standing_action: Option<NoticeAction>,
     error_action: Option<NoticeAction>,
     said: u64,
+    ended_downloads_for: Option<Download>,
     progress_visible: bool,
     reveal: Task<()>,
     next_id: u64,
@@ -468,9 +576,11 @@ impl OperationTracker {
             notice: None,
             notice_actions: Vec::new(),
             own_actions: Vec::new(),
+            notice_short: None,
             standing_action: None,
             error_action: None,
             said: 0,
+            ended_downloads_for: None,
             progress_visible: false,
             reveal: Task::ready(()),
             next_id: 1,
@@ -501,6 +611,26 @@ impl OperationTracker {
     /// An exclusive operation (a write) is running.
     pub fn is_writing(&self) -> bool {
         self.running.iter().any(|operation| operation.options.exclusive)
+    }
+
+    /// Why `what` cannot start now: a write runs that does not leave it free.
+    pub fn holds_off(&self, what: Beside) -> Option<&'static str> {
+        let mut writes = self.running.iter().filter(|operation| operation.options.exclusive);
+        let holds = writes.any(|operation| !operation.download().is_some_and(|download| download.frees(what)));
+        self.writing_reason().filter(|_| holds)
+    }
+
+    /// The tip of a control that is off while a write runs; `None` with no write.
+    pub fn writing_reason(&self) -> Option<&'static str> {
+        let mut writes = self.running.iter().filter(|operation| operation.options.exclusive).peekable();
+        writes.peek()?;
+        // (a short write beside the download does not change what the download says)
+        Some(writes.find_map(Operation::download).map_or(WAIT_FOR_WRITE, Download::reason))
+    }
+
+    /// Large files come from a server for a running write.
+    pub fn is_downloading(&self) -> bool {
+        self.running.iter().any(|operation| operation.download().is_some())
     }
 
     /// The current operation has run for at least `PROGRESS_DELAY`.
@@ -569,7 +699,11 @@ impl OperationTracker {
         linked: Option<&Cancel>,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<OperationHandle> {
-        if options.exclusive && self.is_writing() {
+        let is_held_off = match options.beside {
+            Some(what) => self.holds_off(what).is_some(),
+            None => self.is_writing(),
+        };
+        if options.exclusive && is_held_off {
             anyhow::bail!(ANOTHER_WRITE_RUNS);
         }
         let id = OperationId(self.next_id);
@@ -586,6 +720,7 @@ impl OperationTracker {
             pending: Mutex::new(Pending::default()),
             cancelled_notice: Mutex::new(None),
             step: Mutex::new(None),
+            downloads_for: Mutex::new(None),
             wake: self.wake.clone(),
         });
         let operation = Operation {
@@ -596,6 +731,7 @@ impl OperationTracker {
             progress: None,
             state: OperationState::Running,
             waits: false,
+            download: None,
             cancel: cancel.clone(),
             shared: shared.clone(),
             _link: link,
@@ -642,6 +778,8 @@ impl OperationTracker {
     }
 
     fn apply_posted(&mut self, ids: &[OperationId], cx: &mut Context<Self>) {
+        // (what is free changed: the commands hear it)
+        let mut freed = false;
         for id in ids {
             let Some(index) = self.running.iter().position(|o| o.id == *id) else { continue };
             let pending = {
@@ -677,9 +815,15 @@ impl OperationTracker {
                 operation.state = OperationState::Running;
                 operation.waits = true;
             }
+            if let Some(download) = pending.download {
+                freed |= std::mem::replace(&mut self.running[index].download, download) != download;
+            }
             self.running[index].apply(pending.text, pending.progress);
         }
-        cx.notify();
+        match freed {
+            true => self.raise_state(cx),
+            false => cx.notify(),
+        }
     }
 
     /// Ends the operation successfully; `notice` replaces the idle text until the next one, with `actions` after it
@@ -850,6 +994,26 @@ impl OperationTracker {
         self.raise_state(cx);
     }
 
+    /// Gives the notice `notice`, while it is the one shown, a short form for a row without room for it. The notice
+    /// stays what the tooltip and a screen reader get.
+    pub fn shorten_notice(&mut self, notice: &str, short: impl Into<SharedString>, cx: &mut Context<Self>) {
+        if self.notice.as_ref().is_some_and(|shown| shown.as_ref() == notice) {
+            self.notice_short = Some(short.into());
+            self.raise_state(cx);
+        }
+    }
+
+    /// What the last operation that ended and had said it downloads large files had said. For tests: a test's downloads run on
+    /// its own thread, and nothing is seen of them until they are over.
+    #[doc(hidden)]
+    pub fn ended_downloads_for(&self) -> Option<Download> {
+        self.ended_downloads_for
+    }
+
+    pub fn notice_short(&self) -> Option<&SharedString> {
+        self.notice_short.as_ref()
+    }
+
     /// The button that stays until it is taken away with None. A notice with two buttons of its own hides it.
     pub fn set_standing_action(&mut self, action: Option<NoticeAction>, cx: &mut Context<Self>) {
         self.standing_action = action;
@@ -871,6 +1035,7 @@ impl OperationTracker {
         assert!(actions.len() <= 2, "A notice has at most two buttons.");
         self.own_actions = if notice.is_none() { Vec::new() } else { actions };
         self.notice = notice;
+        self.notice_short = None;
         self.arrange_buttons();
     }
 
@@ -896,6 +1061,8 @@ impl OperationTracker {
         let Some(index) = self.running.iter().position(|o| o.id == id) else { return };
         let mut operation = self.running.remove(index);
         operation.state = state;
+        let said = *operation.shared.downloads_for.lock().unwrap();
+        self.ended_downloads_for = said.or(self.ended_downloads_for);
         if let Some(error) = error {
             self.set_error(Some(error));
         } else if notice.is_some() && !operation.options.background {

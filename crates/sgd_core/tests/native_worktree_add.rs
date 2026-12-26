@@ -427,7 +427,7 @@ fn what_it_cannot_reproduce_is_refused_before_anything_is_made() {
     assert_eq!(before, dump(&s.native, &s.native_root), "a refusal changed something");
     assert!(!s.native_root.join("wts").join("lfs").exists());
     // the same for a settings refusal
-    git_ok(&s.native, &["config", "core.sparseCheckout", "true"]);
+    git_ok(&s.native, &["config", "worktree.useRelativePaths", "true"]);
     let outcome = native_side(&s, &new("wts/sparse", "sp", "main"));
     assert!(matches!(outcome, Outcome::Refused(_)), "{outcome:?}");
     assert!(!s.native_root.join("wts").join("sparse").exists());

@@ -125,6 +125,9 @@ fn packed_refs_that_are_not_in_order_are_not_rewritten() {
         ("upstream-twice", true, "refs/remotes/origin/main", false),
         // (Git counts a line whose name no reference can have in the order, too)
         ("broken-name", true, "refs/heads/odd~name", true),
+        // (what a tag leads to, without the tag: before the first name, and after the one that v1 has)
+        ("peeled-first", true, "^", false),
+        ("peeled-twice", true, "^", true),
     ] {
         let (server, ours) = pair(&sandbox, name);
         run(&ours, &["pack-refs", "--all"]);
@@ -135,9 +138,14 @@ fn packed_refs_that_are_not_in_order_are_not_rewritten() {
         let which = if line.contains("remotes") { "HEAD" } else { "origin/HEAD" };
         let other = run(&ours, &["rev-parse", which]).trim().to_string();
         let mut text = std::fs::read_to_string(packed(&ours)).unwrap();
-        let added = format!("{other} {line}\n");
+        let (added, line) = match line {
+            "^" => (format!("^{other}\n"), format!("^{other}")),
+            _ => (format!("{other} {line}\n"), line.to_string()),
+        };
         if at_end {
             text += &added;
+        } else if line.starts_with('^') {
+            text.insert_str(text.find('\n').unwrap() + 1, &added);
         } else {
             let own = format!(" {line}\n");
             let after = text.find(&own).unwrap() + own.len();
@@ -198,7 +206,7 @@ fn packed_refs_that_are_not_in_order_are_not_rewritten() {
         ];
         for (what, answer) in answers {
             let said = format!("{:#}", answer.expect_err(what));
-            assert!(said.contains(REFUSED) && said.contains(line), "{name}, {what}: {said}");
+            assert!(said.contains(REFUSED) && said.contains(&line), "{name}, {what}: {said}");
             assert!(said.contains("Nothing was changed."), "{name}, {what}: {said}");
         }
         assert!(state() == before, "{name}: something changed");
@@ -213,9 +221,94 @@ fn packed_refs_that_are_not_in_order_are_not_rewritten() {
         git.status(&location).unwrap();
         assert_eq!(git.write_blocked(&location, WriteKind::Fetch), None, "{name}");
         git.fetch(&location, &never, None).unwrap();
-        let now = common::command().current_dir(&ours).args(["rev-parse", "-q", "--verify", line]).output().unwrap();
+        let now = common::command().current_dir(&ours).args(["rev-parse", "-q", "--verify", &line]).output().unwrap();
         assert_ne!(String::from_utf8(now.stdout).unwrap().trim(), other, "{name}");
     }
+}
+
+/// Lines that Git reads no further at, and a file that was cut off: what a rewrite would make of it looks good, with the last
+/// reference lost or under half its name.
+#[test]
+fn a_file_that_git_does_not_read_to_its_end_is_not_rewritten() {
+    let sandbox = Sandbox::new("packed_order_lines");
+    let mut failures = Vec::new();
+    type Damage = (&'static str, fn(&str, &str) -> (String, String));
+    // the text and the id of a commit; the new text, and what the person is told of it
+    let damages: [Damage; 9] = [
+        ("comment", |text, _| (text.replacen('\n', "\n# mine\n", 1), "# mine".into())),
+        ("comment-first", |text, _| (format!("# mine\n{text}"), "# mine".into())),
+        ("comment-last", |text, _| (format!("{text}# mine\n"), "# mine".into())),
+        ("peeled-short", |text, id| (text.replacen(&format!("^{id}"), "^1234", 1), "^1234".into())),
+        ("peeled-long", |text, id| (text.replacen(&format!("^{id}"), &format!("^{id}00"), 1), format!("^{id}00"))),
+        ("peeled-words", |text, id| (text.replacen(&format!("^{id}"), &format!("^{id} x"), 1), format!("^{id} x"))),
+        ("no-line-break", |text, id| (text.trim_end().to_string(), format!("^{id}"))),
+        ("cut-in-the-name", |text, _| (text[..text.find("/v1").unwrap() + 2].to_string(), " refs/tags/v".into())),
+        ("cut-in-the-id", |text, _| {
+            let at = text.find(" refs/tags/v1").unwrap();
+            (text[..at].to_string(), text[..at].lines().last().unwrap().to_string())
+        }),
+    ];
+    for (name, damage) in damages {
+        let (server, ours) = pair(&sandbox, name);
+        run(&ours, &["pack-refs", "--all"]);
+        let id = run(&ours, &["rev-parse", "HEAD"]).trim().to_string();
+        let good = std::fs::read_to_string(packed(&ours)).unwrap();
+        assert!(good.ends_with(&format!(" refs/tags/v1\n^{id}\n")), "{good}");
+        let (text, told) = damage(&good, &id);
+        assert_ne!(text, good, "{name}");
+        // (what a fetch writes there and what it prunes)
+        run(&server, &["branch", "-D", "gone"]);
+        run(&server, &["branch", "later"]);
+        run(&server, &["pack-refs", "--all"]);
+        run(&server, &["branch", "LATER"]);
+        run(&ours, &["config", "core.ignorecase", "true"]);
+        let git = native();
+        let location = git.open(&ours).unwrap();
+        std::fs::write(packed(&ours), &text).unwrap();
+        let before = everything(&ours);
+
+        // (in a copy: a rename that Git gives up has moved the log by then)
+        let theirs = sandbox.path(&[&format!("{name}-git")]);
+        copied(&ours, &theirs);
+        assert_eq!(listed(&theirs), None, "{name}: Git lists it");
+        for args in [&["branch", "-D", "side"][..], &["branch", "-m", "side", "other"], &["pack-refs", "--all"]] {
+            let done = common::command().current_dir(&theirs).args(args).output().unwrap().status;
+            assert!(!done.success(), "{name}: Git does {args:?}");
+            assert!(std::fs::read_to_string(packed(&theirs)).unwrap() == text, "{name}: Git writes the file, {args:?}");
+        }
+
+        let opened = git.open(&ours).map(drop);
+        println!("{name}: opens: {:?}", opened.map_err(|error| format!("{error:#}")));
+        let answers: [(&str, anyhow::Result<()>); 6] = [
+            ("fetch", git.fetch(&location, &Cancel::new(), None).map(drop)),
+            ("delete", git.delete_branch(&location, "side")),
+            ("rename", sgd_core::native_write::rename_branch(&git, &location, "side", "other", &Cancel::new())),
+            ("create", git.create_branch(&location, "fresh")),
+            ("branches", git.branches(&location).map(drop)),
+            ("tips", git.list_branch_tips(&location).map(drop)),
+        ];
+        for (what, answer) in answers {
+            match answer {
+                Ok(()) => failures.push(format!("{name}, {what}: it went on")),
+                Err(error) => {
+                    let said = format!("{error:#}");
+                    if !(said.contains(REFUSED) && said.contains(&told) && said.contains("Nothing was changed.")) {
+                        failures.push(format!("{name}, {what}: {said}"));
+                    }
+                }
+            }
+        }
+        // (as Git's own fetch does, ours empties FETCH_HEAD before it ends)
+        let mut after = everything(&ours);
+        let fetched = ours.join(".git/FETCH_HEAD");
+        assert_eq!(after.remove(&fetched).unwrap_or_default(), b"", "{name}");
+        let different = |path: &&PathBuf| **path != fetched && after.get(*path) != before.get(*path);
+        let changed: std::collections::BTreeSet<_> = after.keys().chain(before.keys()).filter(different).collect();
+        if !changed.is_empty() {
+            failures.push(format!("{name}: changed: {changed:?}, {}", std::fs::read_to_string(packed(&ours)).unwrap()));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// Every file below `folder`, the repository's own included.

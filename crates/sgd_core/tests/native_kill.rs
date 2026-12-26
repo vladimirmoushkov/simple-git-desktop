@@ -71,6 +71,15 @@ fn large_files(scene: &Scene) {
     sandbox.write(repo, "two.bin", &"two\n".repeat(50_000));
 }
 
+fn sparse_with_settings(scene: &Scene) {
+    let repo = &scene.fixture.repo;
+    run(repo, &["config", "extensions.worktreeConfig", "true"]);
+    run(repo, &["config", "--worktree", "core.sparseCheckout", "true"]);
+    let info = PathBuf::from(ask(repo, &["rev-parse", "--path-format=absolute", "--git-path", "info"]).trim());
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(info.join("sparse-checkout"), "/*\n!/docs/\n").unwrap();
+}
+
 fn rows() -> Vec<Row> {
     let mut rows = writes();
     rows.retain(|row| !THE_SAME.contains(&row.name));
@@ -80,6 +89,10 @@ fn rows() -> Vec<Row> {
     rows.push(after(large_files, "stage of large files", |git, on| {
         let paths = ["one.bin", "two.bin"].map(|path| writes::change(path, '.', 'M'));
         done(git.stage(&on.repo, &paths))
+    }));
+    rows.push(after(sparse_with_settings, "add_worktree beside a sparse checkout", |git, on| {
+        let path = on.fixture.sandbox.path(&["added"]);
+        git.add_worktree(&on.repo, &path, "added", Some("main"), None, &Cancel::new())
     }));
     for row in &mut rows {
         if row.name.ends_with("_interrupted_merge") {
@@ -260,6 +273,88 @@ fn locks(folder: &Path) -> Vec<String> {
     found
 }
 
+/// What is wrong with a killed making of a worktree: `git gc` has to work in the repository, the other checkouts are as they
+/// were, and the half-made one can be removed, by Git and by the engine. The folder is as the kill left it afterwards.
+fn half_made_worktree_that_stays(scene: &Scene, folder: &Path, before: &str) -> Vec<String> {
+    let repo = &scene.fixture.repo;
+    let git = |args: &[&str]| tried(repo, args);
+    let killed = common::Sandbox::new("half");
+    let killed = killed.path(&["scene"]);
+    copy(folder, &killed);
+    let mut wrong = Vec::new();
+    let others = || {
+        let of = |checkout: &PathBuf| ask(checkout, &["status", "--porcelain=v2", "--untracked-files=all"]);
+        [repo, &scene.fixture.side].map(of)
+    };
+    let now = others();
+    for by_git in [true, false] {
+        let who = if by_git { "Git" } else { "ours" };
+        copy(&killed, folder);
+        // (the locks of the program that is gone are the person's to remove, as with Git)
+        for lock in locks(folder) {
+            std::fs::remove_file(folder.join(lock)).unwrap();
+        }
+        if let Err(error) = git(&["gc", "--quiet"]) {
+            wrong.push(format!("git gc: {error}"));
+        }
+        let added = scene.fixture.sandbox.path(&["added"]);
+        let admin =
+            PathBuf::from(ask(repo, &["rev-parse", "--path-format=absolute", "--git-path", "worktrees/added"]).trim());
+        if admin.exists() {
+            let removed = match by_git {
+                true => git(&["worktree", "remove", "--force", "--force", &added.to_string_lossy()]),
+                false => (|| {
+                    let engine = native(dated());
+                    let left = engine.half_made_worktrees(&scene.repo).map_err(|error| format!("{error:#}"))?;
+                    if let [half] = &left[..] {
+                        assert!(half.is_abandoned && half.folder.as_deref() == Some(added.as_path()), "{half:?}");
+                        // (what the kill cut off is named, and nothing but files of the checkout)
+                        let lost = engine.lost_with_half_made_worktree(&scene.repo, &half.id);
+                        let lost = lost.map_err(|error| format!("{error:#}"))?;
+                        let done = engine.remove_half_made_worktree(&scene.repo, &half.id, &lost, false);
+                        let stays = done.map(|_| added.exists()).map_err(|error| error.to_string());
+                        if stays != Ok(false) {
+                            wrong.push(format!("the removal of what is left: {stays:?}"));
+                        }
+                        return Ok(());
+                    }
+                    assert!(left.is_empty(), "{left:?}");
+                    let listed = engine.worktrees(&scene.repo).map_err(|error| format!("{error:#}"))?;
+                    let half =
+                        listed.into_iter().find(|worktree| worktree.path.ends_with("added")).ok_or("not listed")?;
+                    engine.remove_worktree_with(&scene.repo, &half, 2).map_err(|error| format!("{error:#}"))
+                })(),
+            };
+            // (where there is no whole worktree yet, it goes as one whose folder is gone)
+            if let Err(error) = removed {
+                println!("  half-made, not removed by {who}: {error}");
+                let _ = std::fs::remove_dir_all(&added);
+                let _ = std::fs::remove_file(admin.join("locked"));
+                if let Err(error) = git(&["worktree", "prune", "--expire", "now"]) {
+                    wrong.push(format!("{who}, prune: {error}"));
+                }
+            }
+            if admin.exists() {
+                wrong.push(format!("{who}: {} is still there", admin.display()));
+            }
+        }
+        let _ = git(&["branch", "-D", "added"]);
+        if others() != now {
+            wrong.push(format!("{who}: another checkout changed"));
+        }
+        if !added.exists() && standing(scene) != before {
+            wrong.push(format!("{who}: {}", difference(before, &standing(scene))));
+        }
+    }
+    copy(&killed, folder);
+    wrong
+}
+
+fn tried(folder: &Path, args: &[&str]) -> Result<(), String> {
+    let output = common::command().current_dir(folder).args(args).output().unwrap();
+    if output.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&output.stderr).replace('\n', " / ")) }
+}
+
 /// One line for each step of one write; each begins with `!` where something is wrong.
 fn killed_at_each_step(row: &Row) -> Vec<String> {
     let name = row.name;
@@ -301,6 +396,10 @@ fn killed_at_each_step(row: &Row) -> Vec<String> {
         let holds = belongings(&scene);
         // (what the write itself lets go is not missed)
         let lost: Vec<&String> = had.intersection(&left).filter(|id| !holds.contains(*id)).collect();
+        let stays_in_the_way = match name.starts_with("add_worktree") {
+            true => half_made_worktree_that_stays(&scene, &folder, &before),
+            false => Vec::new(),
+        };
         // (in a process of its own again, as after a crash: nothing is remembered of the folder that stood here before)
         let try_again = || {
             let output = in_a_process(name, "", &folder);
@@ -338,10 +437,13 @@ fn killed_at_each_step(row: &Row) -> Vec<String> {
         // (killed after the stash was made and before its record: the second try makes the same stash again)
         let is_twice = name.starts_with("stash") && last == "done" && newest_stash_is_there_twice(&scene.fixture.repo);
         let is_told = TOLD.iter().any(|(write, words)| *write == name && last.contains(words));
-        let wrong =
-            !lost.is_empty() || !checked.trim().is_empty() || !still.is_empty() || !(is_whole || is_twice || is_told);
+        let wrong = !stays_in_the_way.is_empty()
+            || !lost.is_empty()
+            || !checked.trim().is_empty()
+            || !still.is_empty()
+            || !(is_whole || is_twice || is_told);
         report.push(format!(
-            "{} {name} | {step} | {now} | locks {locked:?} | lost {lost:?} | fsck {:?} | again: {again} | {then} | locks {still:?}",
+            "{} {name} | {step} | {now} | locks {locked:?} | lost {lost:?} | fsck {:?} | again: {again} | {then} | locks {still:?} | {stays_in_the_way:?}",
             if wrong { "!" } else { " " },
             checked.trim(),
         ));
@@ -372,6 +474,9 @@ const TOLD: &[(&str, &str)] = &[
     // (the commit was made: picked again it is empty)
     ("cherry_pick", "is now empty"),
     ("continue_cherry_pick", "You are currently cherry-picking"),
+    // (over already, and only the prepared message is left)
+    ("skip_cherry_pick", "No cherry-pick is in progress."),
+    ("abort_cherry_pick", "no cherry-pick or revert in progress"),
     // (HEAD has moved: the table asks for the undo of the commit that is the last one now)
     ("undo_commit", "done"),
     ("abort_merge", "more would be lost than you confirmed: shared.txt"),
@@ -380,6 +485,7 @@ const TOLD: &[(&str, &str)] = &[
     ("stash of large files", "already holds everything that is left in the working folder"),
     ("apply_stash", "Your local changes to the following files would be overwritten by merge"),
     ("add_worktree", "a branch named 'added' already exists"),
+    ("add_worktree beside a sparse checkout", "a branch named 'added' already exists"),
     ("move_worktree", "cannot move working tree"),
     ("check_out_recorded_submodules", "Your local changes to the following files would be overwritten by checkout"),
     ("check_out_latest_submodule", "Your local changes to the following files would be overwritten by checkout"),
@@ -413,4 +519,48 @@ fn a_write_that_is_killed_can_be_made_again_or_says_what_is_left() {
     let wrong: Vec<&String> = report.iter().filter(|line| line.starts_with('!')).collect();
     assert!(wrong.is_empty(), "{} of {}:\n{wrong:#?}", wrong.len(), report.len());
     assert!(only.is_some() || report.len() > rows.len() * 2, "{} steps", report.len());
+}
+
+/// A kill between the making of a lock and its record in the owner file: nothing proves whose lock it is, so it stays, and
+/// the person reads which files, in which folder (this one is a linked worktree's), when to remove them, and that is enough.
+#[test]
+fn the_locks_that_a_killed_switch_leaves_are_named_with_their_folder_and_removing_them_is_enough() {
+    if std::env::var(TASK).is_ok() {
+        return;
+    }
+    let whole = Scene::new(Kind::FilesSha1, "whole");
+    let output = in_a_process("switch", "", &whole.fixture.sandbox.root);
+    assert_eq!(lines_of(&output, "ANSWER|"), ["done"], "{output:?}");
+    let switched = |scene: &Scene| {
+        let status = ask(&scene.fixture.side, &["status", "--porcelain=v2", "--branch", "--untracked-files=all"]);
+        (status, files(&scene.fixture.side).len())
+    };
+    for (step, named) in [
+        ("switch-owner:HEAD.lock", &["HEAD.lock", "sgd-switch-owner"][..]),
+        ("switch-owner:index.lock", &["HEAD.lock", "index.lock", "sgd-switch-owner"]),
+    ] {
+        let scene = Scene::new(Kind::FilesSha1, "locks");
+        let root = &scene.fixture.sandbox.root;
+        let had = belongings(&scene);
+        let output = in_a_process("switch", step, root);
+        assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{step}: {output:?}");
+        let said = lines_of(&in_a_process("switch", "", root), "ANSWER|").pop().unwrap();
+        let folder = PathBuf::from(ask(&scene.fixture.side, &["rev-parse", "--absolute-git-dir"]).trim());
+        for part in [
+            "Another program is using this repository",
+            "nothing was changed",
+            &format!("({} exist)", named.join(" and ")),
+            "no other window of this app, terminal or editor is working in this repository",
+            &format!("remove those files from the folder {}.", folder.display()),
+        ] {
+            assert!(said.contains(part), "{step}: {part}: {said}");
+        }
+        named.iter().for_each(|name| std::fs::remove_file(folder.join(name)).unwrap());
+        assert_eq!(lines_of(&in_a_process("switch", "", root), "ANSWER|"), ["done"], "{step}");
+        assert_eq!(switched(&scene), switched(&whole), "{step}");
+        let holds = belongings(&scene);
+        let kept = belongings(&whole);
+        let lost: Vec<_> = had.intersection(&kept).filter(|id| !holds.contains(*id)).collect();
+        assert!(lost.is_empty(), "{step}: {lost:?}");
+    }
 }

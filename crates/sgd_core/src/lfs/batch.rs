@@ -35,7 +35,14 @@ const OURS: [&str; 14] = [
     "upgrade",
 ];
 
-/// Where one object is fetched, and until when.
+/// What is to be done with the objects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Way {
+    Down,
+    Up,
+}
+
+/// Where one object is fetched or sent, and until when.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Action {
     pub href: String,
@@ -59,21 +66,21 @@ impl std::fmt::Debug for Action {
 /// What the server says about one object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Answer {
-    Get(Action),
+    /// `verify`: for an upload, whom to tell that the object is there.
+    Go { action: Action, verify: Option<Action> },
+    /// An upload is not needed: the server has it.
+    There,
     /// It has not got the object, or does not give it. The words are ours, with the server's behind them.
-    Refused {
-        code: i64,
-        message: String,
-    },
+    Refused { code: i64, message: String },
     /// Something that a program can't go on with: no word about the object, no address, one that is none.
     Unusable(&'static str),
 }
 
 /// The body of the question. `reference` is the full name of the branch.
-pub(crate) fn question(objects: &[Pointer], reference: Option<&str>) -> String {
+pub(crate) fn question(way: Way, objects: &[Pointer], reference: Option<&str>) -> String {
     let objects: Vec<Value> = objects.iter().map(|object| json!({"oid": object.oid, "size": object.size})).collect();
     let mut body = json!({
-        "operation": "download",
+        "operation": if way == Way::Up { "upload" } else { "download" },
         "transfers": ["basic"],
         "objects": objects,
         "hash_algo": "sha256",
@@ -85,7 +92,7 @@ pub(crate) fn question(objects: &[Pointer], reference: Option<&str>) -> String {
 }
 
 /// The answers for `asked`, in their order. Err: the text as a whole is no answer.
-pub(crate) fn answers(text: &[u8], asked: &[Pointer], now: SystemTime) -> Result<Vec<Answer>, &'static str> {
+pub(crate) fn answers(way: Way, text: &[u8], asked: &[Pointer], now: SystemTime) -> Result<Vec<Answer>, &'static str> {
     const NONE: &str = "it answered with something that is not Git LFS";
     let body: Value = serde_json::from_slice(text).map_err(|_| NONE)?;
     let objects = body.get("objects").and_then(Value::as_array).ok_or(NONE)?;
@@ -103,13 +110,13 @@ pub(crate) fn answers(text: &[u8], asked: &[Pointer], now: SystemTime) -> Result
         }
     }
     let answer = |object: &Pointer| match said.get(object.oid.as_str()) {
-        Some(object) => answer(object, now),
+        Some(object) => answer(way, object, now),
         None => Answer::Unusable("the server did not say anything about it"),
     };
     Ok(asked.iter().map(answer).collect())
 }
 
-fn answer(object: &Value, now: SystemTime) -> Answer {
+fn answer(way: Way, object: &Value, now: SystemTime) -> Answer {
     if let Some(error) = object.get("error").filter(|error| !error.is_null()) {
         let message = error.get("message").and_then(Value::as_str).unwrap_or_default();
         return Answer::Refused {
@@ -117,23 +124,35 @@ fn answer(object: &Value, now: SystemTime) -> Answer {
             message: cleaned(message),
         };
     }
-    let Some(action) = object.pointer("/actions/download").filter(|action| action.is_object()) else {
-        return Answer::Unusable("the server did not say where it is");
+    let authenticated = object.get("authenticated").and_then(Value::as_bool).unwrap_or(false);
+    let named = |name: &str| object.get("actions").and_then(|actions| actions.get(name)).filter(|one| !one.is_null());
+    let read = |given: &Value| action(given, authenticated, now);
+    let answer = match way {
+        Way::Down => match named("download") {
+            Some(given) => read(given).map(|action| Answer::Go { action, verify: None }),
+            None => Err("the server did not say where it is"),
+        },
+        Way::Up => match named("upload") {
+            Some(given) => read(given).and_then(|action| {
+                let verify = named("verify").map(read).transpose()?;
+                Ok(Answer::Go { action, verify })
+            }),
+            None => Ok(Answer::There),
+        },
     };
+    answer.unwrap_or_else(Answer::Unusable)
+}
+
+fn action(action: &Value, authenticated: bool, now: SystemTime) -> Result<Action, &'static str> {
     let href = action.get("href").and_then(Value::as_str).unwrap_or_default();
     let is_http = crate::network_policy::is_http(href);
     if !is_http || href.contains(|c: char| c.is_whitespace() || c.is_control()) {
-        return Answer::Unusable("the address that the server gave for it can't be used");
+        return Err("the address that the server gave for it can't be used");
     }
     let Some(headers) = headers(action.get("header")) else {
-        return Answer::Unusable("the server gave headers for it that can't be sent");
+        return Err("the server gave headers for it that can't be sent");
     };
-    Answer::Get(Action {
-        href: href.to_string(),
-        headers,
-        until: until(action, now),
-        authenticated: object.get("authenticated").and_then(Value::as_bool).unwrap_or(false),
-    })
+    Ok(Action { href: href.to_string(), headers, until: until(action, now), authenticated })
 }
 
 fn headers(given: Option<&Value>) -> Option<Vec<(String, String)>> {
@@ -251,7 +270,7 @@ mod tests {
     }
 
     fn read(text: &Value, asked: &[Pointer]) -> Result<Vec<Answer>, &'static str> {
-        answers(text.to_string().as_bytes(), asked, SystemTime::UNIX_EPOCH + Duration::from_secs(1_000))
+        answers(Way::Down, text.to_string().as_bytes(), asked, SystemTime::UNIX_EPOCH + Duration::from_secs(1_000))
     }
 
     #[test]
@@ -268,7 +287,9 @@ mod tests {
         ]});
         let found = read(&text, &asked).unwrap();
         assert_eq!(found.len(), 5);
-        assert!(matches!(&found[0], Answer::Get(get) if get.href.ends_with("/a?token=x") && get.authenticated));
+        assert!(
+            matches!(&found[0], Answer::Go { action, .. } if action.href.ends_with("/a?token=x") && action.authenticated)
+        );
         assert!(matches!(found[1], Answer::Unusable(_)) && matches!(found[3], Answer::Unusable(_)));
         assert_eq!(found[2], Answer::Refused { code: 404, message: "not [31m here".to_string() });
         assert!(matches!(found[4], Answer::Unusable(_)));
@@ -276,11 +297,35 @@ mod tests {
     }
 
     #[test]
+    fn an_upload_is_needed_only_where_the_server_names_an_address() {
+        let asked: Vec<Pointer> = "abcdefg".chars().map(|digit| object(digit, 1)).collect();
+        let to = |url: &str| json!({"href": url});
+        let text = json!({"objects": [
+            {"oid": asked[0].oid, "size": 1, "authenticated": true,
+             "actions": {"upload": to("https://h.example/up"), "verify": to("https://h.example/ok")}},
+            {"oid": asked[1].oid, "size": 1},
+            {"oid": asked[2].oid, "size": 1, "actions": null},
+            {"oid": asked[3].oid, "size": 1, "error": {"code": 422, "message": "no"}},
+            {"oid": asked[4].oid, "size": 1, "actions": {"upload": to("https://h.example/up"), "verify": to("ftp://h.example/")}},
+            {"oid": asked[5].oid, "size": 1, "actions": {"upload": "https://h.example/up"}},
+        ]});
+        let found = answers(Way::Up, text.to_string().as_bytes(), &asked, SystemTime::now()).unwrap();
+        assert!(
+            matches!(&found[0], Answer::Go { action, verify: Some(verify) } if action.authenticated && verify.href.ends_with("/ok"))
+        );
+        assert_eq!((&found[1], &found[2]), (&Answer::There, &Answer::There));
+        assert!(matches!(found[3], Answer::Refused { code: 422, .. }));
+        // (what can't be read, or is not said, is never taken for "it is there")
+        assert!(found[4..].iter().all(|answer| matches!(answer, Answer::Unusable(_))), "{found:?}");
+        assert!(question(Way::Up, &asked, None).contains("\"operation\":\"upload\""));
+    }
+
+    #[test]
     fn what_is_no_answer_is_told_apart() {
         for text in [json!([]), json!({}), json!({"message": "x"}), json!({"objects": {}})] {
             assert!(read(&text, &[]).is_err(), "{text}");
         }
-        assert!(answers(b"<html>", &[], SystemTime::now()).is_err());
+        assert!(answers(Way::Down, b"<html>", &[], SystemTime::now()).is_err());
         assert!(read(&json!({"transfer": "tus", "objects": []}), &[]).is_err());
         assert!(read(&json!({"hash_algo": "sha512", "objects": []}), &[]).is_err());
         assert_eq!(read(&json!({"objects": [], "transfer": ""}), &[]), Ok(Vec::new()));

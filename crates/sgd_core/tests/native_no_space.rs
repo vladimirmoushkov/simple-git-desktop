@@ -1,0 +1,226 @@
+//! What a person reads when the disk is full. The files of the repository that libgit2 or the app writes go to a file beside
+//! them first, so the old one stays whole, and nothing is left behind. The full disk is a limit on the length of files here
+//! (its reason is "File too large" and not "No space left on device"), in a process of its own.
+#![cfg(unix)]
+
+mod common;
+
+use common::Sandbox;
+use git2::{ObjectType, Repository};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Runs `act` where no file can be longer than `limit` bytes.
+fn with_a_limit<T>(limit: u64, act: impl FnOnce() -> T) -> T {
+    let mut before = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: only this process has the limit, which runs one test; a write that goes past it fails instead of ending it
+    unsafe {
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut before), 0);
+        let limited = libc::rlimit { rlim_cur: limit as libc::rlim_t, rlim_max: before.rlim_max };
+        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limited), 0);
+    }
+    let result = act();
+    // SAFETY: as above
+    unsafe { assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &before), 0) };
+    result
+}
+
+/// Every file below the folder, with its content.
+fn files(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    let mut open = vec![folder.to_path_buf()];
+    while let Some(folder) = open.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                open.push(path);
+            } else {
+                found.insert(path.clone(), std::fs::read(path).unwrap());
+            }
+        }
+    }
+    found
+}
+
+/// So many bytes that cannot be made smaller.
+fn noise(length: usize) -> Vec<u8> {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state as u8
+    })
+    .take(length)
+    .collect()
+}
+
+type Action = (&'static str, &'static [u64], fn(&Path, u64) -> Result<(), String>);
+
+fn library(folder: &Path, limit: u64, act: impl FnOnce(&Repository) -> Result<(), git2::Error>) -> Result<(), String> {
+    let repo = Repository::open(folder).unwrap();
+    with_a_limit(limit, || act(&repo)).map_err(|error| error.message().to_string())
+}
+
+fn app(
+    folder: &Path,
+    limit: u64,
+    act: impl FnOnce(&sgd_core::Git, &sgd_core::RepositoryLocation) -> anyhow::Result<()>,
+) -> Result<(), String> {
+    let engine = common::native(Vec::new());
+    let place = engine.open(folder).unwrap();
+    with_a_limit(limit, || act(&engine, &place)).map_err(|error| format!("{error:#}"))
+}
+
+/// What is done, how long files may be (none at all, or shorter than what is written), and how. Each has a file to write that
+/// is longer than libgit2's buffer, for the second limit.
+const ACTIONS: &[Action] = &[
+    ("the index", &[0, 20_000], |folder, limit| {
+        library(folder, limit, |repo| {
+            let mut index = repo.index()?;
+            index.remove_path(Path::new("folder/file 7"))?;
+            index.write()
+        })
+    }),
+    ("a setting", &[0, 20_000], |folder, limit| {
+        library(folder, limit, |repo| repo.config()?.set_str("user.name", "Other"))
+    }),
+    ("a branch", &[0], |folder, limit| {
+        library(folder, limit, |repo| {
+            repo.reference("refs/heads/new", repo.head()?.target().unwrap(), true, "").map(|_| ())
+        })
+    }),
+    ("a branch moved", &[0], |folder, limit| {
+        library(folder, limit, |repo| {
+            let parent = repo.head()?.peel_to_commit()?.parent_id(0)?;
+            repo.reference("refs/heads/main", parent, true, "moved").map(|_| ())
+        })
+    }),
+    ("HEAD", &[0], |folder, limit| library(folder, limit, |repo| repo.set_head("refs/heads/side"))),
+    ("a packed branch deleted", &[0, 20_000], |folder, limit| {
+        library(folder, limit, |repo| repo.find_reference("refs/heads/many/5")?.delete())
+    }),
+    ("the branches packed", &[0, 20_000], |folder, limit| library(folder, limit, |repo| repo.refdb()?.compress())),
+    ("an object", &[0, 20_000], |folder, limit| {
+        library(folder, limit, |repo| repo.odb()?.write(ObjectType::Blob, &noise(100_000)).map(|_| ()))
+    }),
+    ("an object from a stream", &[0, 20_000], |folder, limit| {
+        library(folder, limit, |repo| {
+            use std::io::Write;
+            let mut writer = repo.blob_writer(None)?;
+            let text = |error: std::io::Error| git2::Error::from_str(&error.to_string());
+            writer.write_all(&noise(100_000)).and_then(|()| writer.flush()).map_err(text)?;
+            writer.commit().map(|_| ())
+        })
+    }),
+    ("app: stage", &[0, 20_000], |folder, limit| {
+        app(folder, limit, |engine, place| {
+            let mut changes = engine.status(place)?.changes;
+            changes.retain(|change| change.path == "new");
+            engine.stage(place, &changes)
+        })
+    }),
+    ("app: stage, the index", &[20_000], |folder, limit| {
+        app(folder, limit, |engine, place| {
+            let mut changes = engine.status(place)?.changes;
+            changes.retain(|change| change.path == "small");
+            engine.stage(place, &changes)
+        })
+    }),
+    ("app: a packed branch deleted", &[0, 20_000], |folder, limit| {
+        app(folder, limit, |engine, place| engine.delete_branch(place, "many/5"))
+    }),
+    ("app: commit", &[0], |folder, limit| {
+        app(folder, limit, |engine, place| engine.commit(place, "x", None, None, &sgd_core::Cancel::new()).map(|_| ()))
+    }),
+];
+
+fn fixture(sandbox: &Sandbox) -> PathBuf {
+    let folder = sandbox.init("work");
+    let blob = common::run_input(&folder, "one\n", &["hash-object", "-w", "--stdin"]);
+    let lines: String = (0..3_000).map(|at| format!("100644 {} 0\tfolder/file {at}\n", blob.trim())).collect();
+    common::run_input(&folder, &lines, &["update-index", "--index-info"]);
+    common::run(&folder, &["commit", "-q", "-m", "one"]);
+    common::run(&folder, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    let head = common::run(&folder, &["rev-parse", "HEAD"]);
+    let names: String = (0..2_000).map(|at| format!("create refs/heads/many/{at} {}\n", head.trim())).collect();
+    common::run_input(&folder, &names, &["update-ref", "--stdin"]);
+    common::run(&folder, &["pack-refs", "--all"]);
+    common::run(&folder, &["branch", "side"]);
+    common::run(&folder, &["switch", "-q", "-C", "main"]);
+    // a file of settings that is longer than the buffer
+    let config = folder.join(".git/config");
+    let long: String = (0..1_000).map(|at| format!("\tkey{at} = the value of a setting\n")).collect();
+    let text = std::fs::read_to_string(&config).unwrap() + "[long]\n" + &long;
+    std::fs::write(&config, text).unwrap();
+    // staged, for a commit, and one to stage
+    common::run_input(&folder, &format!("100644 {} 0\tstaged\n", blob.trim()), &["update-index", "--index-info"]);
+    sandbox.write_bytes(&folder, "new", &noise(100_000));
+    sandbox.write(&folder, "small", "small\n");
+    folder
+}
+
+/// Run by the test below, in a process of its own.
+#[test]
+fn an_action_where_files_are_short() {
+    let Some(folder) = std::env::var_os("NO_SPACE_FOLDER") else {
+        return;
+    };
+    let number = |name: &str| std::env::var(name).unwrap().parse::<u64>().unwrap();
+    let (at, limit) = (number("NO_SPACE_ACTION"), number("NO_SPACE_LIMIT"));
+    let said = ACTIONS[at as usize].2(Path::new(&folder), limit);
+    println!("SAID|{}", said.map_or_else(|error| error.replace('\n', " / "), |()| "done".to_string()));
+}
+
+#[test]
+fn a_file_that_cannot_be_written_leaves_the_old_one_and_the_reason_is_said() {
+    let reason = std::io::Error::from_raw_os_error(libc::EFBIG).to_string();
+    let reason = reason.split(" (").next().unwrap().to_string();
+    let (mut wrong, mut cases) = (Vec::new(), 0);
+    for (at, (what, limits, _)) in ACTIONS.iter().enumerate() {
+        for limit in *limits {
+            let sandbox = Sandbox::new("no_space");
+            let folder = fixture(&sandbox);
+            let before = files(&folder);
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "an_action_where_files_are_short", "--nocapture"])
+                .env("NO_SPACE_FOLDER", &folder)
+                .env("NO_SPACE_ACTION", at.to_string())
+                .env("NO_SPACE_LIMIT", limit.to_string())
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            let said = text.lines().find_map(|line| line.split("SAID|").nth(1)).unwrap_or_else(|| panic!("{output:?}"));
+            println!("EVIDENCE|{what}|{limit}|{said}");
+            cases += 1;
+            if !said.contains(&reason) {
+                wrong.push(format!("{what}, {limit}: said {said:?}"));
+            }
+            let after = files(&folder);
+            for path in before.keys().chain(after.keys()).filter(|path| before.get(*path) != after.get(*path)) {
+                // (an object that nothing names yet is no harm, when it is whole: `fsck` below)
+                let is_object = path.parent().and_then(Path::file_name).is_some_and(|name| name.len() == 2);
+                if is_object && !before.contains_key(path) {
+                    continue;
+                }
+                let short = path.strip_prefix(&folder).unwrap();
+                // (the log of a branch is written, or goes, before the branch itself: a new branch that failed leaves an
+                // empty one, and a packed branch that could not be deleted has lost its own)
+                if short.starts_with(".git/logs/refs") {
+                    println!("EVIDENCE|{what}|{limit}|{}|{:?}", short.display(), after.get(path).map(Vec::len));
+                    continue;
+                }
+                let short = short.display();
+                let line =
+                    format!("{what}, {limit}: {short} {}", if before.contains_key(path) { "changed" } else { "left" });
+                if !wrong.contains(&line) {
+                    wrong.push(line);
+                }
+            }
+            common::run(&folder, &["fsck", "--no-dangling"]);
+        }
+    }
+    println!("EVIDENCE|{cases} cases");
+    assert!(cases > 15 && wrong.is_empty(), "{}", wrong.join("\n"));
+}

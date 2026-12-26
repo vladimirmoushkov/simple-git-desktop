@@ -205,7 +205,7 @@ async fn run_reports_failures_and_cancellations(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(failed.await, None);
     read(&tracker, cx, |t| {
-        assert_eq!(t.error().unwrap().summary, "fatal: could not read from remote");
+        assert_eq!(t.error().unwrap().summary, "could not read from remote");
         assert_eq!(t.error().unwrap().operation.as_deref(), Some("Fetching…"));
     });
 
@@ -320,12 +320,27 @@ fn a_notice_with_three_buttons_is_refused(cx: &mut TestAppContext) {
 }
 
 #[test]
+fn an_error_is_headed_without_gits_prefix_and_its_details_keep_it() {
+    for (text, summary) in [
+        ("fatal: could not write the index", "could not write the index"),
+        ("error: pathspec 'x' did not match", "pathspec 'x' did not match"),
+        ("fatal: error: said twice", "said twice"),
+        ("The push said fatal: no.", "The push said fatal: no."),
+        ("fatal:", "fatal:"),
+    ] {
+        let error = OperationError::from_text(text, None);
+        assert_eq!((error.summary.as_str(), error.details.as_str()), (summary, text));
+        assert_eq!(OperationError::headline(text), summary);
+    }
+}
+
+#[test]
 fn the_headline_is_the_first_fatal_line_else_the_first_error_line_else_the_first_line() {
     let worktree = OperationError::from_text(
         "Preparing worktree (new branch 'qa-wt2')\nfatal: could not create leading directories of 'x': Invalid argument\n",
         None,
     );
-    assert_eq!(worktree.summary, "fatal: could not create leading directories of 'x': Invalid argument");
+    assert_eq!(worktree.summary, "could not create leading directories of 'x': Invalid argument");
     assert!(worktree.details.starts_with("Preparing worktree"));
 
     assert_eq!(
@@ -334,11 +349,11 @@ fn the_headline_is_the_first_fatal_line_else_the_first_error_line_else_the_first
             None
         )
         .summary,
-        "error: failed to push some refs to 'origin'"
+        "failed to push some refs to 'origin'"
     );
     assert_eq!(
         OperationError::from_text("Cloning into 'x'...\r\nerror: first\r\nfatal: second\r\n", None).summary,
-        "fatal: second"
+        "second"
     );
     assert_eq!(
         OperationError::from_text("Choose a remote to publish this branch.", None).summary,
@@ -358,7 +373,7 @@ fn the_headline_is_the_first_fatal_line_else_the_first_error_line_else_the_first
             None
         )
         .summary,
-        "error: Entry 'a.txt' not uptodate. Cannot merge."
+        "Entry 'a.txt' not uptodate. Cannot merge."
     );
     // A refused Abort or Skip that says what to do, after Git's words: that is the headline, Git's words the details.
     let refused = OperationError::from_text(
@@ -834,4 +849,103 @@ fn a_step_that_panics_takes_its_token_with_it(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(tracker.update(cx, |tracker, cx| tracker.cancel(cx)));
     assert!(operation.is_cancelled() && !own.is_cancelled());
+}
+
+// ---- What a person may do while large files come for a running write.
+
+/// A write that says it may be left alone, at its download.
+fn downloading(
+    tracker: &Entity<OperationTracker>,
+    kind: Option<Download>,
+    cx: &mut TestAppContext,
+) -> (OperationHandle, std::sync::Arc<crate::operations::GitOperationProgress>) {
+    let clock = crate::threading::ManualClock::new();
+    let operation = start(tracker, "Switching to side…", OperationOptions::UNCANCELLABLE_WRITE, cx);
+    operation.downloads_for(kind);
+    let progress = std::sync::Arc::new(crate::operations::GitOperationProgress::new(
+        clock.as_ref(),
+        operation.clone(),
+        "Switching to side",
+        false,
+        false,
+        None,
+    ));
+    progress.report(sgd_core::Progress::phase(sgd_core::Progress::LARGE_FILES, true));
+    cx.run_until_parked();
+    (operation, progress)
+}
+
+#[gpui::test]
+fn only_what_cannot_stop_a_downloading_write_is_free(cx: &mut TestAppContext) {
+    use Beside::{Commit, Fetch, NewBranch, Stage};
+    let cases: [(Option<Download>, &[Beside], &str); 7] = [
+        (Some(Download::Checkout), &[Stage, Commit, NewBranch, Fetch], "cancel it."),
+        (Some(Download::Stash), &[NewBranch, Fetch], "cancel it."),
+        (Some(Download::Merge), &[Fetch], "A change now would stop the merge."),
+        (Some(Download::Pick), &[Fetch], "A change now would stop the pick."),
+        (Some(Download::Pull), &[], "A change now would stop the pull."),
+        (Some(Download::Stashed), &[], "cancel it."),
+        (None, &[], WAIT_FOR_WRITE),
+    ];
+    for (kind, free, tip) in cases {
+        let tracker = new_tracker(cx);
+        let (operation, progress) = downloading(&tracker, kind, cx);
+        for what in [Stage, Commit, NewBranch, Fetch] {
+            let held = read(&tracker, cx, |t| t.holds_off(what));
+            assert_eq!(held.is_none(), free.contains(&what), "{kind:?}: {what:?}: {held:?}");
+            assert!(held.is_none_or(|said| said.ends_with(tip)), "{kind:?}: {held:?}");
+        }
+        let said = read(&tracker, cx, |t| t.writing_reason()).unwrap();
+        assert!(said.ends_with(tip), "{kind:?}: {said}");
+        assert!(read(&tracker, cx, |t| t.is_writing()), "{kind:?}");
+        // a write of another kind never starts beside it
+        let plain = tracker.update(cx, |t, cx| t.start("Merging…", OperationOptions::WRITE, cx));
+        assert!(plain.is_err(), "{kind:?}");
+        // the download is over: nothing is free
+        progress.report(sgd_core::Progress::phase("Updating files", true));
+        cx.run_until_parked();
+        for what in [Stage, Commit, NewBranch, Fetch] {
+            assert_eq!(read(&tracker, cx, |t| t.holds_off(what)), Some(WAIT_FOR_WRITE), "{kind:?}: {what:?}");
+        }
+        complete(&tracker, &operation, None, cx);
+        assert_eq!(read(&tracker, cx, |t| t.writing_reason()), None);
+    }
+}
+
+/// The row shows the newest write. When a short one beside a download is done the download is back, and its Cancel.
+#[gpui::test]
+fn the_cancel_of_a_download_is_back_when_the_write_beside_it_is_done(cx: &mut TestAppContext) {
+    let tracker = new_tracker(cx);
+    let (download, progress) = downloading(&tracker, Some(Download::Checkout), cx);
+    let can_cancel = |cx: &mut TestAppContext| read(&tracker, cx, |t| t.current().unwrap().can_cancel());
+    assert!(can_cancel(cx));
+
+    let options = OperationOptions::UNCANCELLABLE_WRITE.beside(Beside::Commit);
+    let commit = start(&tracker, "Committing…", options, cx);
+    assert_eq!(current(&tracker, cx), Some(commit.id()));
+    assert!(!can_cancel(cx));
+    // a second one does not start: the commit holds it off
+    assert!(tracker.update(cx, |t, cx| t.start("Staging…", options, cx)).is_err());
+    complete(&tracker, &commit, None, cx);
+    assert_eq!(current(&tracker, cx), Some(download.id()));
+    assert!(can_cancel(cx));
+
+    // a fetch has a Cancel of its own and keeps it: Cancel is what the row shows
+    let fetch = start(&tracker, "Fetching…", OperationOptions::WRITE.beside(Beside::Fetch), cx);
+    assert!(tracker.update(cx, |t, cx| t.cancel(cx)));
+    assert!(fetch.is_cancelled() && !download.is_cancelled());
+    complete(&tracker, &fetch, None, cx);
+
+    // a background read never takes the row
+    start(&tracker, "Reading the checkout…", OperationOptions::BACKGROUND_READ, cx);
+    assert_eq!(current(&tracker, cx), Some(download.id()));
+
+    // the download is over while the lock is held elsewhere: the row says so, and Cancel is still there
+    progress.report(sgd_core::Progress::phase(sgd_core::Progress::WAITING, true));
+    cx.run_until_parked();
+    let text = read(&tracker, cx, |t| t.current().unwrap().text().clone());
+    assert_eq!(text.as_ref(), crate::operations::GitOperationProgress::WAITING_TEXT);
+    assert!(can_cancel(cx));
+    assert!(tracker.update(cx, |t, cx| t.cancel(cx)));
+    assert!(download.is_cancelled());
 }

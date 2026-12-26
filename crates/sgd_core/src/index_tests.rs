@@ -4,7 +4,7 @@
 #[path = "../tests/common/mod.rs"]
 pub(crate) mod common;
 
-use crate::index::{read_index, read_index_header};
+use crate::index::{IndexCache, read_index, read_index_header, read_index_unless};
 use crate::object_id::Format;
 use common::{Sandbox, run};
 
@@ -130,4 +130,37 @@ fn a_hand_started_git_reads_only_the_private_configuration() {
         assert!(inside, "a setting from outside the test's own files reaches a hand-started Git: {line}");
     }
     assert!(!text.contains("core.autocrlf=true"), "{text}");
+}
+
+/// Whoever reads a large index can be told to stop at any of its steps, and nothing half read is kept.
+#[test]
+fn a_reading_stops_when_it_is_told_to() {
+    const ENTRIES: usize = 20_000;
+    let sandbox = Sandbox::new("a_reading_stops");
+    let repo = sandbox.init("repo");
+    let mut lines = String::new();
+    for at in 0..ENTRIES {
+        lines += &format!("100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\tfolder/file-{at:06}\n");
+    }
+    common::run_input(&repo, &lines, &["update-index", "--index-info"]);
+    let path = repo.join(".git").join("index");
+    let asked = std::cell::Cell::new(0);
+    let stops_at = |last: usize| {
+        asked.set(0);
+        let stops = || {
+            asked.set(asked.get() + 1);
+            asked.get() == last
+        };
+        read_index_unless(&path, Format::Sha1, &stops).map(|index| index.entries.len())
+    };
+    assert_eq!(stops_at(usize::MAX), Some(ENTRIES));
+    let all = asked.get();
+    assert!(all > ENTRIES / 4096 + 1, "{all}: the entries, and the checksum");
+    for last in 1..=all {
+        assert_eq!(stops_at(last), None, "{last} of {all}");
+        assert_eq!(asked.get(), last, "nothing more is read");
+    }
+    let cache = IndexCache::default();
+    assert!(cache.read_unless(&path, Format::Sha1, &|| true).is_none());
+    assert_eq!(cache.read(&path, Format::Sha1).map(|index| index.entries.len()), Some(ENTRIES));
 }

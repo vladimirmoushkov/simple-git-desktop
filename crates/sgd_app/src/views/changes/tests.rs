@@ -1008,7 +1008,7 @@ fn resolving_a_conflict_outside_a_sparse_checkout_asks_before_it_records_a_delet
         let confirmation = dialog.downcast::<sgd_workspace::dialogs::ConfirmationDialog>().expect("a confirmation");
         confirmation.read_with(&view.cx, |dialog, _| {
             use sgd_workspace::dialogs::DialogModel as _;
-            assert_eq!(dialog.dialog().title.as_ref(), "Mark as resolved and record as deleted?");
+            assert_eq!(dialog.dialog().title.as_ref(), "Record missing files as deleted?");
             assert_eq!(dialog.dialog().primary_text.as_ref(), "Record as deleted");
             assert!(dialog.dialog().destructive);
             assert!(dialog.message.contains("recorded as deleted.\nNothing was staged yet."), "{}", dialog.message);

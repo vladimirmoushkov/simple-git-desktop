@@ -86,7 +86,7 @@ fn sort_as_git(node: &mut Node) {
 /// file as libgit2 wrote it: the cache-tree is an optimisation, and nobody here believes it (`native_write::index_tree`). `index` is the locked private
 /// copy; after an error it may be cut off, and must not become the index.
 pub(crate) fn reorder(index: &Path, ids: Format) -> std::io::Result<()> {
-    let mut bytes = std::fs::read(index)?;
+    let mut bytes = crate::held_file::read(index)?;
     if reorder_bytes(&mut bytes, ids).is_some() {
         crate::written::write(index, &bytes)?;
     }

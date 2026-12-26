@@ -1,0 +1,772 @@
+//! A push uploads its large files first, without a `pre-push` hook of git-lfs. The server of the large files is one of this
+//! test, on 127.0.0.1; the commits go to a folder. The oracle is Git with git-lfs's own hook, which asks the same server: the
+//! rows that begin with [`case`] need git-lfs, those that begin with [`alone`] do not.
+
+mod common;
+
+use common::{Sandbox, run};
+use sgd_core::{Cancel, Git, Progress};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const TYPE: &str = "application/vnd.git-lfs+json";
+/// `ann:not-a-real-password`, as Basic has them.
+const PAIR: &str = "Basic YW5uOm5vdC1hLXJlYWwtcGFzc3dvcmQ=";
+
+/// For every test of this program.
+const SETTINGS: &str = "[protocol \"file\"]\n\tallow = always\n";
+
+type Once = Box<dyn FnOnce() + Send>;
+
+#[derive(Default)]
+struct Shared {
+    objects: BTreeMap<String, Vec<u8>>,
+    /// Contents of this length are answered with this status.
+    refuses: HashMap<usize, u16>,
+    asks_for_a_sign_in: bool,
+    /// The path of each request, and for a question its ids and the branch.
+    asked: Vec<(String, String)>,
+    /// The length of each content that came.
+    sent: Vec<usize>,
+    /// Done one after the other, each while a content arrives.
+    meanwhile: Vec<Once>,
+}
+
+struct Server {
+    port: u16,
+    shared: Arc<Mutex<Shared>>,
+}
+
+impl Server {
+    fn new() -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let shared: Arc<Mutex<Shared>> = Arc::default();
+        let theirs = shared.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let shared = theirs.clone();
+                std::thread::spawn(move || serve(stream, port, &shared));
+            }
+        });
+        Server { port, shared }
+    }
+
+    fn with<T>(&self, work: impl FnOnce(&mut Shared) -> T) -> T {
+        work(&mut self.shared.lock().unwrap())
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}/{path}", self.port)
+    }
+
+    /// The questions since the last call.
+    fn asked(&self) -> Vec<(String, String)> {
+        self.with(|shared| std::mem::take(&mut shared.asked))
+    }
+
+    fn lengths(&self) -> Vec<usize> {
+        let mut lengths: Vec<usize> = self.with(|shared| shared.objects.values().map(Vec::len).collect());
+        lengths.sort_unstable();
+        lengths
+    }
+}
+
+fn serve(stream: TcpStream, port: u16, shared: &Mutex<Shared>) -> Option<()> {
+    stream.set_nodelay(true).ok()?;
+    let mut to = stream.try_clone().ok()?;
+    let mut from = BufReader::new(stream);
+    loop {
+        let mut line = String::new();
+        if from.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let mut words = line.split_whitespace();
+        let (method, path) = (words.next()?.to_string(), words.next()?.to_string());
+        let mut headers = HashMap::new();
+        loop {
+            let mut line = String::new();
+            from.read_line(&mut line).ok()?;
+            let Some((name, value)) = line.trim_end().split_once(':') else { break };
+            headers.insert(name.to_ascii_lowercase(), value.trim().to_string());
+        }
+        let length = headers.get("content-length").and_then(|value| value.parse().ok()).unwrap_or(0);
+        let mut body = vec![0; length];
+        from.read_exact(&mut body).ok()?;
+        let mut answer = |status: &str, extra: &str, body: &str| {
+            let head =
+                format!("HTTP/1.1 {status}\r\nContent-Type: {TYPE}\r\n{extra}Content-Length: {}\r\n\r\n", body.len());
+            to.write_all(head.as_bytes()).and_then(|()| to.write_all(body.as_bytes())).ok()
+        };
+        if method == "PUT" {
+            let meanwhile = {
+                let mut shared = shared.lock().unwrap();
+                (!shared.meanwhile.is_empty()).then(|| shared.meanwhile.remove(0))
+            };
+            if let Some(meanwhile) = meanwhile {
+                meanwhile();
+            }
+            let mut shared = shared.lock().unwrap();
+            shared.sent.push(length);
+            if let Some(status) = shared.refuses.get(&length) {
+                answer(&format!("{status} No"), "", "{}")?;
+                continue;
+            }
+            shared.objects.insert(path.rsplit('/').next()?.to_string(), body);
+            drop(shared);
+            answer("200 OK", "", "")?;
+            continue;
+        }
+        if !path.ends_with("/objects/batch") {
+            // (git-lfs asks for locks as well)
+            answer("404 Not Found", "", "{\"message\":\"no\"}")?;
+            continue;
+        }
+        let mut shared = shared.lock().unwrap();
+        if shared.asks_for_a_sign_in && headers.get("authorization").map(String::as_str) != Some(PAIR) {
+            answer("401 No", "WWW-Authenticate: Basic realm=\"x\"\r\n", "{\"message\":\"sign in\"}")?;
+            continue;
+        }
+        let body = String::from_utf8(body).ok()?;
+        assert!(body.contains("\"operation\":\"upload\""), "{body}");
+        let mut ids: Vec<&str> = body.split("\"oid\":\"").skip(1).map(|rest| &rest[..64]).collect();
+        ids.sort_unstable();
+        let reference = body.split("\"name\":\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap_or("-");
+        shared.asked.push((path.clone(), format!("{reference}: {}", ids.join(" "))));
+        // (git-lfs sends as many bytes as the answer says)
+        let size = |oid: &str| -> u64 {
+            let after = &body[body.find(oid).unwrap()..];
+            let after = &after[after.find("\"size\":").unwrap() + 7..];
+            after.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+        };
+        let one = |oid: &&str| match shared.objects.contains_key(*oid) {
+            true => format!("{{\"oid\":\"{oid}\",\"size\":{}}}", size(oid)),
+            false => format!(
+                "{{\"oid\":\"{oid}\",\"size\":{},\"actions\":{{\"upload\":{{\"href\":\"http://127.0.0.1:{port}/up/{oid}\"}}}}}}",
+                size(oid)
+            ),
+        };
+        let objects: Vec<String> = ids.iter().map(one).collect();
+        answer("200 OK", "", &format!("{{\"transfer\":\"basic\",\"objects\":[{}]}}", objects.join(",")))?;
+    }
+}
+
+fn big(length: usize) -> Vec<u8> {
+    (0..length).map(|i| (i as u8).wrapping_mul(31).wrapping_add(length as u8)).collect()
+}
+
+fn text(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+struct Case {
+    sandbox: Sandbox,
+    server: Server,
+    /// Git's filters make the pointers; otherwise the engine does, and git-lfs is not needed.
+    has_git_lfs: bool,
+}
+
+/// A working folder with one large file on its remote, a folder.
+struct Place {
+    folder: PathBuf,
+    remote: PathBuf,
+}
+
+fn case(name: &str) -> Case {
+    common::begin_with(SETTINGS);
+    let version = common::command().args(["lfs", "version"]).output();
+    assert!(version.is_ok_and(|out| out.status.success()), "git-lfs is needed on the PATH for these tests");
+    Case { sandbox: Sandbox::new(name), server: Server::new(), has_git_lfs: true }
+}
+
+/// A case without git-lfs.
+fn alone(name: &str) -> Case {
+    common::begin_with(SETTINGS);
+    Case { sandbox: Sandbox::new(name), server: Server::new(), has_git_lfs: false }
+}
+
+/// Filters of git-lfs, and no hook. (It writes its hooks as soon as a filter runs, where it finds a folder for them.)
+fn uses_git_lfs(folder: &Path) {
+    for (key, value) in
+        [("clean", "git-lfs clean -- %f"), ("smudge", "git-lfs smudge -- %f"), ("process", "git-lfs filter-process")]
+    {
+        run(folder, &["config", &format!("filter.lfs.{key}"), value]);
+    }
+    has_no_hook(folder);
+}
+
+fn has_no_hook(folder: &Path) {
+    let hooks = PathBuf::from(run(folder, &["rev-parse", "--absolute-git-dir"]).trim()).join("HEAD");
+    run(folder, &["config", "core.hooksPath", &text(&hooks)]);
+    run(folder, &["config", "lfs.locksverify", "false"]);
+}
+
+/// The hook of git-lfs, for Git.
+fn uploads_with_git_lfs(folder: &Path) {
+    let hooks = folder.join("..").join(format!("{}-hooks", folder.file_name().unwrap().to_string_lossy()));
+    std::fs::create_dir_all(&hooks).unwrap();
+    common::write_hook(hooks.join("pre-push"), format!("#!/bin/sh\n{} lfs pre-push \"$@\"\n", common::git_in_sh()))
+        .unwrap();
+    run(folder, &["config", "core.hooksPath", &text(&hooks.canonicalize().unwrap())]);
+}
+
+impl Case {
+    fn place(&self, name: &str) -> Place {
+        let remote = self.sandbox.path(&[&format!("{name}.git")]);
+        run(&self.sandbox.root, &["init", "--quiet", "--bare", "--initial-branch=main", &text(&remote)]);
+        let folder = self.sandbox.init(name);
+        if self.has_git_lfs {
+            uses_git_lfs(&folder)
+        } else {
+            has_no_hook(&folder)
+        }
+        self.sandbox.write(&folder, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
+        let place = Place { folder, remote };
+        self.commit(&place, 1001);
+        run(&place.folder, &["remote", "add", "origin", &text(&place.remote)]);
+        run(&place.folder, &["push", "--quiet", "--set-upstream", "origin", "main"]);
+        run(&place.folder, &["config", "lfs.url", &self.server.url("lfs")]);
+        place
+    }
+
+    /// Commits a large file of so many bytes, which is its name too.
+    fn commit(&self, place: &Place, length: usize) -> String {
+        self.sandbox.write_bytes(&place.folder, &format!("{length}.bin"), &big(length));
+        self.record(place, &length.to_string())
+    }
+
+    /// Commits everything.
+    fn record(&self, place: &Place, message: &str) -> String {
+        if self.has_git_lfs {
+            return self.sandbox.commit(&place.folder, message);
+        }
+        let git = engine();
+        let location = git.open(&place.folder).unwrap();
+        git.stage(&location, &git.status(&location).unwrap().changes).unwrap();
+        run(&place.folder, &["commit", "--quiet", "-m", message]);
+        run(&place.folder, &["rev-parse", "HEAD"]).trim().to_string()
+    }
+}
+
+impl Place {
+    fn references(&self) -> String {
+        run(&self.remote, &["for-each-ref"])
+    }
+}
+
+fn engine() -> Git {
+    common::git_executable(); // the shared test environment (HOME, XDG_CONFIG_HOME) is in place first
+    common::native([])
+}
+
+fn push(git: &Git, folder: &Path) -> anyhow::Result<()> {
+    git.push(&git.open(folder)?, "main", None, None)
+}
+
+/// The push fails, says all of `names`, and the remote is as it was.
+fn stops(git: &Git, place: &Place, names: &[&str]) -> String {
+    let before = (place.references(), run(&place.folder, &["for-each-ref"]));
+    let said = format!("{:#}", push(git, &place.folder).expect_err("it can't be done"));
+    assert!(names.iter().all(|name| said.contains(name)), "{said}");
+    assert_eq!(before, (place.references(), run(&place.folder, &["for-each-ref"])), "something moved: {said}");
+    said
+}
+
+type Prepare = fn(&Case, &Place);
+type Push = fn(&Git, &Path) -> anyhow::Result<()>;
+
+/// What is asked for, under which branch, what arrives and what the remote has afterwards.
+#[test]
+fn a_push_uploads_what_git_lfs_uploads() {
+    let case = case("lfs_upload");
+    let git = engine();
+    let to_upstream: Push = |git, folder| push(git, folder);
+    let publishes: Push = |git, folder| git.push(&git.open(folder)?, "new", Some("origin"), None);
+    let replaces: Push = |git, folder| {
+        let at = git.open(folder)?;
+        let head = run(folder, &["rev-parse", "HEAD"]).trim().to_string();
+        let rewrite = git.prepare_remote_rewrite(&at, "main", &head, &Cancel::new())?;
+        git.rewrite_remote(&at, &rewrite, None, &Cancel::new(), None)
+    };
+    let rows: [(&str, Prepare, &[&str], Push); 9] = [
+        (
+            "more",
+            |case, at| drop((case.commit(at, 1002), case.commit(at, 1003))),
+            &["push", "origin", "main"],
+            to_upstream,
+        ),
+        (
+            "new-branch",
+            |case, at| {
+                run(&at.folder, &["switch", "--quiet", "-c", "new"]);
+                case.commit(at, 1002);
+            },
+            &["push", "--set-upstream", "origin", "new"],
+            publishes,
+        ),
+        (
+            "nothing-new",
+            |_, at| drop(run(&at.folder, &["switch", "--quiet", "-c", "new"])),
+            &["push", "--set-upstream", "origin", "new"],
+            publishes,
+        ),
+        (
+            "removed-again",
+            |case, at| {
+                case.commit(at, 1002);
+                run(&at.folder, &["rm", "--quiet", "1002.bin"]);
+                case.sandbox.commit(&at.folder, "removed");
+            },
+            &["push", "origin", "main"],
+            to_upstream,
+        ),
+        (
+            "forced",
+            |case, at| {
+                case.sandbox.write(&at.folder, "a.txt", "a\n");
+                case.sandbox.commit(&at.folder, "there");
+                run(&at.folder, &["-c", "core.hooksPath=/dev/null", "push", "--quiet", "origin", "main"]);
+                run(&at.folder, &["reset", "--quiet", "--hard", "HEAD~1"]);
+                case.commit(at, 1002);
+            },
+            &["push", "--force", "origin", "main"],
+            replaces,
+        ),
+        (
+            "with-tags",
+            |case, at| {
+                case.commit(at, 1002);
+                run(&at.folder, &["tag", "-a", "-m", "x", "v1"]);
+                case.commit(at, 1003);
+                run(&at.folder, &["config", "push.followTags", "true"]);
+            },
+            &["push", "origin", "main"],
+            to_upstream,
+        ),
+        (
+            "tag-of-another-way",
+            |case, at| {
+                // (the tag's commit is in the branch's history: Git sends no other)
+                run(&at.folder, &["switch", "--quiet", "-c", "way"]);
+                case.commit(at, 1002);
+                run(&at.folder, &["tag", "-a", "-m", "x", "v1"]);
+                run(&at.folder, &["switch", "--quiet", "main"]);
+                run(&at.folder, &["merge", "--quiet", "--no-ff", "--no-edit", "way"]);
+                run(&at.folder, &["config", "push.followTags", "true"]);
+            },
+            &["push", "origin", "main"],
+            to_upstream,
+        ),
+        (
+            "other-name",
+            |case, at| {
+                run(&at.folder, &["config", "branch.main.merge", "refs/heads/there"]);
+                case.commit(at, 1002);
+            },
+            &["push", "origin", "main:refs/heads/there"],
+            to_upstream,
+        ),
+        (
+            "no-large-file",
+            |case, at| {
+                case.sandbox.write(&at.folder, "a.txt", "a\n");
+                case.sandbox.commit(&at.folder, "small");
+            },
+            &["push", "origin", "main"],
+            to_upstream,
+        ),
+    ];
+    for (name, prepare, by_git, by_us) in rows {
+        let (theirs, ours) = (case.place(&format!("{name}-theirs")), case.place(&format!("{name}-ours")));
+        prepare(&case, &theirs);
+        prepare(&case, &ours);
+        uploads_with_git_lfs(&theirs.folder);
+        case.server.with(|shared| (shared.objects.clear(), shared.asked.clear()));
+        run(&theirs.folder, by_git);
+        let (asked, arrived) = (case.server.asked(), case.server.lengths());
+        case.server.with(|shared| shared.objects.clear());
+        by_us(&git, &ours.folder).unwrap_or_else(|error| panic!("{name}: {error:#}"));
+        assert_eq!(case.server.asked(), asked, "{name}");
+        assert_eq!(case.server.lengths(), arrived, "{name}");
+        assert_eq!(asked.is_empty(), matches!(name, "nothing-new" | "no-large-file"), "{name}: the premise");
+        assert_eq!(names_of(&ours), names_of(&theirs), "{name}");
+    }
+    assert!(git.cli_attempts().is_empty());
+}
+
+fn names_of(place: &Place) -> String {
+    run(&place.remote, &["for-each-ref", "--format=%(refname) %(contents:subject)"])
+}
+
+/// The remote's branch went on without us, so ours is refused, and Git sends the tags that go with it all the same. Their large
+/// files go with them.
+#[test]
+fn tags_that_go_without_their_branch_take_their_large_files_with_them() {
+    let case = case("lfs_upload_tags_alone");
+    let git = engine();
+    let mut seen = Vec::new();
+    for who in ["theirs", "ours"] {
+        let at = case.place(who);
+        case.sandbox.write(&at.folder, "a.txt", "a\n");
+        case.sandbox.commit(&at.folder, "there");
+        run(&at.folder, &["push", "--quiet", "origin", "main"]);
+        run(&at.folder, &["reset", "--quiet", "--hard", "HEAD~1"]);
+        case.commit(&at, 1002);
+        run(&at.folder, &["tag", "-a", "-m", "x", "v1"]);
+        run(&at.folder, &["config", "push.followTags", "true"]);
+        case.server.with(|shared| (shared.objects.clear(), shared.asked.clear()));
+        if who == "theirs" {
+            uploads_with_git_lfs(&at.folder);
+            let mut command = common::command();
+            let out = command.current_dir(&at.folder).args(["push", "--quiet", "origin", "main"]).output().unwrap();
+            assert!(!out.status.success(), "the premise");
+        } else {
+            push(&git, &at.folder).expect_err("the branch is refused");
+        }
+        seen.push((case.server.asked(), case.server.lengths(), names_of(&at)));
+    }
+    assert_eq!(seen[0], seen[1]);
+    assert!(seen[0].1 == [1002] && seen[0].2.contains("refs/tags/v1"), "the premise: {:?}", seen[0]);
+}
+
+/// A shortened clone has no parent of its first commit: only what is new is asked for. And a submodule pushes to its own remote.
+#[test]
+fn a_shortened_folder_and_a_submodule_upload_as_with_git_lfs() {
+    let case = case("lfs_upload_places");
+    let git = engine();
+    for kind in ["shortened", "submodule"] {
+        let mut seen = Vec::new();
+        for who in ["theirs", "ours"] {
+            let from = case.place(&format!("{kind}-{who}-seed"));
+            let url = format!("file://{}{}", if cfg!(windows) { "/" } else { "" }, text(&from.remote));
+            let folder = case.sandbox.path(&[&format!("{kind}-{who}")]);
+            let plain = ["-c", "filter.lfs.process=", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.required=false"];
+            let folder = if kind == "shortened" {
+                let more = ["clone", "--quiet", "--depth", "1", &url, &text(&folder)];
+                run(&case.sandbox.root, &[&plain[..], &more[..]].concat());
+                folder
+            } else {
+                let above = case.sandbox.init(&format!("{kind}-{who}"));
+                run(&above, &[&plain[..], &["submodule", "--quiet", "add", &url, "part"][..]].concat());
+                above.join("part")
+            };
+            uses_git_lfs(&folder);
+            run(&folder, &["config", "lfs.url", &case.server.url("lfs")]);
+            let at = Place { folder, remote: from.remote };
+            case.commit(&at, 1002);
+            case.server.with(|shared| (shared.objects.clear(), shared.asked.clear()));
+            if who == "theirs" {
+                let hooks = case.sandbox.path(&["hooks-of-git-lfs"]);
+                std::fs::create_dir_all(&hooks).unwrap();
+                common::write_hook(
+                    hooks.join("pre-push"),
+                    format!("#!/bin/sh\n{} lfs pre-push \"$@\"\n", common::git_in_sh()),
+                )
+                .unwrap();
+                run(&at.folder, &["config", "core.hooksPath", &text(&hooks)]);
+                run(&at.folder, &["push", "--quiet", "origin", "main"]);
+            } else {
+                push(&git, &at.folder).unwrap();
+            }
+            seen.push((case.server.asked(), case.server.lengths(), names_of(&at)));
+        }
+        assert_eq!(seen[0], seen[1], "{kind}");
+        assert_eq!(seen[0].1, [1002], "{kind}: the premise");
+    }
+}
+
+/// Which setting decides where the large files of a push go.
+#[test]
+fn a_push_asks_the_server_that_git_lfs_asks() {
+    let case = case("lfs_upload_address");
+    let git = engine();
+    const URL: &str = "lfs.url";
+    const PUSH: &str = "lfs.pushurl";
+    const OF_REMOTE: &str = "remote.origin.lfsurl";
+    const PUSH_OF_REMOTE: &str = "remote.origin.lfspushurl";
+    const FILE: &str = ".lfsconfig ";
+    let rows: [&[(&str, &str)]; 16] = [
+        &[(URL, "a")],
+        &[(URL, "a"), (PUSH, "b")],
+        &[(PUSH, "b")],
+        &[(OF_REMOTE, "c")],
+        &[(OF_REMOTE, "c"), (PUSH_OF_REMOTE, "d")],
+        &[(PUSH_OF_REMOTE, "d")],
+        &[(URL, "a"), (PUSH_OF_REMOTE, "d")],
+        &[(PUSH, "b"), (PUSH_OF_REMOTE, "d")],
+        &[(URL, "a"), (OF_REMOTE, "c")],
+        &[(URL, "a"), (PUSH, "b"), (OF_REMOTE, "c"), (PUSH_OF_REMOTE, "d")],
+        &[(".lfsconfig lfs.url", "e"), (".lfsconfig lfs.pushurl", "f")],
+        &[(".lfsconfig lfs.url", "e"), (".lfsconfig lfs.pushurl", "f"), (URL, "a")],
+        &[(".lfsconfig lfs.url", "e"), (PUSH_OF_REMOTE, "d")],
+        &[(".lfsconfig remote.origin.lfspushurl", "g"), (OF_REMOTE, "c")],
+        &[(PUSH, "alias:x")],
+        &[(OF_REMOTE, "alias:x")],
+    ];
+    for (number, row) in rows.iter().enumerate() {
+        let mut seen = Vec::new();
+        for who in ["theirs", "ours"] {
+            let at = case.place(&format!("address{number}-{who}"));
+            run(&at.folder, &["config", "--unset", "lfs.url"]);
+            run(&at.folder, &["config", &format!("url.{}.pushInsteadOf", case.server.url("push/")), "alias:"]);
+            run(&at.folder, &["config", &format!("url.{}.insteadOf", case.server.url("fetch/")), "alias:"]);
+            for (key, value) in *row {
+                let value = if value.starts_with("alias:") { value.to_string() } else { case.server.url(value) };
+                match key.strip_prefix(FILE) {
+                    Some(key) => run(&at.folder, &["config", "--file", ".lfsconfig", key, &value]),
+                    None => run(&at.folder, &["config", key, &value]),
+                };
+            }
+            case.commit(&at, 1002);
+            case.server.with(|shared| (shared.objects.clear(), shared.asked.clear()));
+            if who == "theirs" {
+                uploads_with_git_lfs(&at.folder);
+                run(&at.folder, &["push", "--quiet", "origin", "main"]);
+            } else {
+                push(&git, &at.folder).unwrap_or_else(|error| panic!("{row:?}: {error:#}"));
+            }
+            let asked: Vec<String> = case.server.asked().into_iter().map(|(path, _)| path).collect();
+            seen.push((asked, case.server.lengths()));
+        }
+        assert_eq!(seen[0], seen[1], "{row:?}");
+        assert_eq!((seen[0].0.len(), &seen[0].1[..]), (1, &[1002][..]), "{row:?}: the premise");
+    }
+}
+
+/// One of two does not arrive: nothing is pushed, the other one stays there, and the next push sends only the rest.
+#[test]
+fn an_upload_that_ends_halfway_pushes_nothing_and_the_next_one_goes_on() {
+    let case = alone("lfs_upload_halfway");
+    let git = engine();
+    let at = case.place("ours");
+    case.commit(&at, 1002);
+    case.commit(&at, 1003);
+    case.server.with(|shared| shared.refuses.insert(1003, 403));
+    let host = format!("127.0.0.1:{}", case.server.port);
+    let names = ["1 file: 1003.bin", "HTTP 403", "Nothing was pushed", "One file arrived there", host.as_str()];
+    let said = stops(&git, &at, &names);
+    assert!(!said.contains("1002.bin"), "{said}");
+    assert_eq!(case.server.lengths(), [1002]);
+    case.server.with(|shared| shared.refuses.clear());
+    case.server.with(|shared| shared.sent.clear());
+    push(&git, &at.folder).unwrap();
+    assert_eq!(case.server.with(|shared| shared.sent.clone()), [1003]);
+    assert_eq!(case.server.lengths(), [1002, 1003]);
+    assert_eq!(run(&at.remote, &["rev-parse", "main"]), run(&at.folder, &["rev-parse", "main"]));
+}
+
+#[test]
+fn a_content_that_is_nowhere_stops_the_push_unless_the_person_allows_it() {
+    let case = alone("lfs_upload_nowhere");
+    let git = engine();
+    let at = case.place("ours");
+    case.commit(&at, 1002);
+    case.commit(&at, 1003);
+    let objects = at.folder.join(".git").join("lfs").join("objects");
+    let id = run(&at.folder, &["show", "HEAD:1003.bin"]).lines().nth(1).unwrap()["oid sha256:".len()..].to_string();
+    let lost = objects.join(&id[..2]).join(&id[2..4]).join(&id);
+    let content = std::fs::read(&lost).unwrap();
+    std::fs::remove_file(&lost).unwrap();
+    stops(&git, &at, &["1 file", "1003.bin", "neither in this repository nor on", "Nothing was pushed"]);
+    // (nothing went out before that was known; a repository can't allow it)
+    assert!(case.server.lengths().is_empty());
+    run(&at.folder, &["config", "--file", ".lfsconfig", "lfs.allowincompletepush", "true"]);
+    case.record(&at, "allows it");
+    assert!(!lost.exists(), "the premise");
+    stops(&git, &at, &["1003.bin"]);
+    // where the server has it, nothing is missing
+    case.server.with(|shared| shared.objects.insert(id.clone(), content));
+    push(&git, &at.folder).unwrap();
+    assert_eq!(case.server.lengths(), [1002, 1003]);
+    // the person's own setting
+    case.commit(&at, 1004);
+    std::fs::remove_dir_all(&objects).unwrap();
+    run(&at.folder, &["config", "lfs.allowincompletepush", "true"]);
+    let location = git.open(&at.folder).unwrap();
+    let notices = git.push_noticing(&location, "main", None, None, &Cancel::new(), None).unwrap();
+    assert!(notices.len() == 1 && notices[0].contains("1004.bin"), "{notices:?}");
+    assert_eq!(run(&at.remote, &["rev-parse", "main"]), run(&at.folder, &["rev-parse", "main"]));
+}
+
+/// The write lock is free while the files go out: a commit is made, and goes with the push, whose second run finds its large
+/// file. When that goes on for ever, the push ends.
+#[test]
+fn a_commit_made_during_the_upload_goes_with_it_and_not_for_ever() {
+    let case = alone("lfs_upload_meanwhile");
+    let git = engine();
+    for (commits, goes) in [(1, true), (2, false)] {
+        let at = case.place(&format!("meanwhile{commits}"));
+        case.server.with(|shared| (shared.objects.clear(), shared.asked.clear()));
+        case.commit(&at, 1002);
+        for number in 0..commits {
+            let (git, folder) = (git.clone(), at.folder.clone());
+            let length = 2000 + number;
+            let commits: Once = Box::new(move || {
+                std::fs::write(folder.join(format!("{length}.bin")), big(length)).unwrap();
+                let location = git.open(&folder).unwrap();
+                let changes = git.status(&location).unwrap().changes;
+                git.stage(&location, &changes).unwrap();
+                git.commit(&location, "meanwhile", None, None, &Cancel::new()).unwrap();
+            });
+            case.server.with(|shared| shared.meanwhile.push(commits));
+        }
+        let before = at.references();
+        let done = push(&git, &at.folder);
+        let asked = case.server.asked();
+        // (each content is asked for once)
+        let ids: Vec<&str> = asked.iter().map(|(_, what)| what.split(": ").nth(1).unwrap()).collect();
+        assert!(ids.iter().all(|ids| ids.len() == 64), "{asked:?}");
+        assert_eq!(asked.len(), if goes { 2 } else { 3 }, "{asked:?}");
+        if goes {
+            done.unwrap();
+            assert_eq!(case.server.lengths(), [1002, 2000]);
+            assert_eq!(run(&at.remote, &["log", "-1", "--format=%s", "main"]).trim(), "meanwhile");
+        } else {
+            let said = format!("{:#}", done.expect_err("two uploads are enough"));
+            assert!(said.contains("2001.bin") && said.contains("Nothing was pushed"), "{said}");
+            assert_eq!(at.references(), before);
+        }
+    }
+}
+
+/// Exact texts, as they are in docs/REFUSALS.md.
+#[test]
+fn what_is_not_done_yet_is_refused_by_name_before_anybody_is_asked() {
+    let case = alone("lfs_upload_not_yet");
+    let git = engine();
+    let at = case.place("ours");
+    case.commit(&at, 1002);
+    for (key, value, what) in [
+        ("lfs.storage", "elsewhere", "keeps them in another folder"),
+        ("lfs.standalonetransferagent", "mine", "sends them in another way"),
+        ("lfs.transfer.enablehrefrewrite", "true", "sends them in another way"),
+        ("lfs.locksverify", "true", "asks to look first whether somebody has locked them"),
+    ] {
+        run(&at.folder, &["config", key, value]);
+        let said = stops(&git, &at, &[]);
+        assert_eq!(
+            said,
+            format!(
+                "The commits to push hold large files (Git LFS), and {key} {what}, which Simple Git Desktop does not do \
+                 yet. Nothing was pushed."
+            )
+        );
+        assert!(case.server.asked().is_empty() && case.server.lengths().is_empty());
+        run(&at.folder, &["config", "lfs.locksverify", "false"]);
+        if key != "lfs.locksverify" {
+            run(&at.folder, &["config", "--unset", key]);
+        }
+    }
+    push(&git, &at.folder).unwrap();
+    // a remote that is a folder, and no server named
+    case.commit(&at, 1003);
+    run(&at.folder, &["config", "--unset", "lfs.url"]);
+    let said = stops(&git, &at, &[]);
+    assert!(
+        said.starts_with("The commits to push hold Git LFS pointers for 1 file (1003.bin). ")
+            && said.contains(
+                "Simple Git Desktop can't put them into a remote that is a folder yet. So nothing was pushed."
+            ),
+        "{said}"
+    );
+}
+
+#[test]
+fn files_that_have_to_be_looked_up_for_locks_are_not_pushed() {
+    let case = alone("lfs_upload_locks");
+    let git = engine();
+    let at = case.place("ours");
+    case.commit(&at, 1002);
+    let host = case.server.url("");
+    let host = host.trim_end_matches('/');
+    let of_host = format!("lfs.{host}.locksverify");
+    for (key, value, refused) in
+        [("lfs.locksverify", "true", true), (of_host.as_str(), "true", true), (of_host.as_str(), "false", false)]
+    {
+        run(&at.folder, &["config", "lfs.locksverify", "false"]);
+        run(&at.folder, &["config", key, value]);
+        if refused {
+            stops(&git, &at, &[key, "locked them", "Nothing was pushed"]);
+            assert!(case.server.asked().is_empty() && case.server.lengths().is_empty());
+        } else {
+            run(&at.folder, &["config", "lfs.locksverify", "true"]);
+            push(&git, &at.folder).unwrap();
+        }
+    }
+    // the repository's own wish counts where the person says nothing
+    run(&at.folder, &["config", "--unset", "lfs.locksverify"]);
+    run(&at.folder, &["config", "--unset", &of_host]);
+    run(&at.folder, &["config", "--file", ".lfsconfig", "lfs.locksverify", "true"]);
+    case.commit(&at, 1003);
+    stops(&git, &at, &["lfs.locksverify in .lfsconfig"]);
+}
+
+/// Only the repository's `.lfsconfig` names the server: the person sees where the files go, and at a failure too.
+#[test]
+fn a_server_that_only_the_repository_names_is_shown() {
+    let case = alone("lfs_upload_stranger");
+    let git = engine();
+    for (is_strange, setting) in [(true, ".lfsconfig"), (false, "own")] {
+        let at = case.place(setting.trim_start_matches('.'));
+        if is_strange {
+            run(&at.folder, &["config", "--unset", "lfs.url"]);
+            run(&at.folder, &["config", "--file", ".lfsconfig", "lfs.url", &case.server.url("lfs")]);
+        }
+        case.commit(&at, 1002);
+        let phases = RefCell::new(Vec::new());
+        let told = |progress: Progress| phases.borrow_mut().push((progress.phase, progress.can_cancel));
+        let location = git.open(&at.folder).unwrap();
+        git.push_with_progress(&location, "main", None, Some(&told), &Cancel::new(), None).unwrap();
+        let host = format!("127.0.0.1:{}", case.server.port);
+        let expected = match is_strange {
+            true => format!("{} to {host}", Progress::UPLOADING_LARGE_FILES),
+            false => Progress::UPLOADING_LARGE_FILES.to_string(),
+        };
+        assert!(phases.borrow().contains(&(expected, true)), "{:?}", phases.borrow());
+        case.server.with(|shared| shared.objects.clear());
+    }
+}
+
+#[test]
+fn a_cancel_during_the_upload_pushes_nothing() {
+    let case = alone("lfs_upload_cancel");
+    let git = engine();
+    let at = case.place("ours");
+    case.commit(&at, 1002);
+    let cancel = Cancel::new();
+    let theirs = cancel.clone();
+    let stops: Once = Box::new(move || {
+        theirs.cancel();
+        std::thread::sleep(Duration::from_millis(300));
+    });
+    case.server.with(|shared| shared.meanwhile.push(stops));
+    let before = at.references();
+    let location = git.open(&at.folder).unwrap();
+    let error = git.push_with_progress(&location, "main", None, None, &cancel, None).unwrap_err();
+    assert!(sgd_core::is_cancelled(&error), "{error:#}");
+    assert_eq!(at.references(), before);
+    assert!(!git.write_in_progress(&location));
+}
+
+/// The question for a sign-in is the server's of the large files, and it is asked before anything is pushed.
+#[test]
+fn a_server_that_asks_for_a_sign_in_gets_one_before_anything_is_pushed() {
+    let case = alone("lfs_upload_sign_in");
+    let git = engine();
+    let at = case.place("ours");
+    case.commit(&at, 1002);
+    case.server.with(|shared| shared.asks_for_a_sign_in = true);
+    let before = at.references();
+    let error = push(&git, &at.folder).unwrap_err();
+    let asks = sgd_core::needs_sign_in(&error).unwrap_or_else(|| panic!("{error:#}")).clone();
+    assert!(asks.large_files.is_some() && asks.host.contains(&case.server.port.to_string()));
+    assert_eq!(at.references(), before);
+    git.set_session_credential(&asks.url, "ann", "not-a-real-password");
+    push(&git, &at.folder).unwrap();
+    assert_eq!(case.server.lengths(), [1002]);
+}

@@ -54,6 +54,8 @@ pub(crate) enum Lost {
     Unsure(Oid),
     /// It is here and cannot be read; why.
     Damaged(Oid, String),
+    /// A folder that lies deeper than folders are read; how deep that is.
+    TooDeep(Oid, String),
 }
 
 struct Commit {
@@ -715,11 +717,12 @@ impl<'r> Walk<'r> {
     fn folders(&mut self, tree: Oid, before: Vec<Oid>) -> Step<()> {
         let raw = self.rules.format.raw_len();
         // (a list and not a function that calls itself: the depth is the server's choice)
-        let mut open = vec![(tree, before)];
-        while let Some((id, before)) = open.pop() {
+        let mut open = vec![(tree, before, 0)];
+        while let Some((id, before, depth)) = open.pop() {
             if before.contains(&id) || self.is_promised(id) || !self.seen.insert(id) {
                 continue;
             }
+            crate::native::check_tree_depth(depth).map_err(|why| End::Lost(Lost::TooDeep(id, why)))?;
             let Some(object) = self.read(id)? else { continue };
             if object.kind() != ObjectType::Tree {
                 return Err(Walk::damaged(id, "folder"));
@@ -751,7 +754,7 @@ impl<'r> Walk<'r> {
                 }
                 let child = self.rules.format.id_of(entry.id).map_err(|_| Walk::damaged(id, "folder"))?;
                 if entry.is_folder() {
-                    open.push((child, before));
+                    open.push((child, before, depth + 1));
                 } else if !self.known_files.contains(&child) && self.seen.insert(child) {
                     self.step()?;
                     let source = self.rules.replaced.get(&child).copied().unwrap_or(child);

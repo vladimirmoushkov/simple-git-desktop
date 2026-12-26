@@ -189,7 +189,7 @@ pub(crate) fn refused_source(source: &Path) -> Option<anyhow::Error> {
 pub(crate) fn format_of_source(source: &Path) -> Option<Format> {
     // the path a file holds after `prefix`, from the folder `base`
     let path_in = |file: &Path, prefix: &[u8], base: &Path| -> Option<PathBuf> {
-        let text = std::fs::read(file).ok()?;
+        let text = crate::held_file::read(file).ok()?;
         let end = text.iter().rposition(|byte| !matches!(byte, b'\n' | b'\r'))? + 1;
         Some(base.join(crate::paths::from_bytes(text[..end].strip_prefix(prefix)?)?))
     };
@@ -207,7 +207,7 @@ pub(crate) fn format_of_source(source: &Path) -> Option<Format> {
     let shared = git_directory.join("commondir");
     let common = if shared.exists() { path_in(&shared, b"", &git_directory)? } else { git_directory };
     let config = common.join("config");
-    std::fs::read(&config).ok()?; // (a missing file is an empty one for libgit2)
+    crate::held_file::read(&config).ok()?; // (a missing file is an empty one for libgit2)
     let config = git2::Config::open(&config).ok()?;
     match config.get_entry("extensions.objectformat") {
         // Git takes an extension from this file only, not from one it includes

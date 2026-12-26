@@ -219,6 +219,11 @@ fn a_file_with_its_times_put_back_stops_git_as_the_sheet_says_and_the_engine_los
 
 /// The name of a step without the numbers of the process and of the file in it, which are others in each run.
 fn plain(step: &str) -> String {
+    // (`sgd-switch-owner.<process>-<8 random characters>.new`)
+    let step = match step.split_once("sgd-switch-owner.") {
+        Some((before, name)) if name.ends_with(".new") => format!("{before}sgd-switch-owner.new"),
+        _ => step.to_string(),
+    };
     step.chars().filter(|letter| !letter.is_ascii_digit()).collect()
 }
 

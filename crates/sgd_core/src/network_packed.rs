@@ -73,7 +73,7 @@ fn parse(bytes: &[u8]) -> Packed {
         if let Some(rest) = line.strip_prefix(b"# pack-refs with:") {
             traits = String::from_utf8_lossy(rest).split_whitespace().map(String::from).collect();
         } else if line[0] == b'#' {
-            // a comment of some other writer: dropped, as Git drops it when it rewrites the file
+            // (a comment: a file that has one is not rewritten, `packed_order::refuse`)
         } else if line[0] == b'^' {
             if let Some(name) = &last
                 && let Some(entry) = entries.get_mut(name)
@@ -106,16 +106,13 @@ pub(crate) type Set = (String, Oid, Option<Oid>);
 
 /// The bytes of `packed-refs`; `None` only when there is none. One that cannot be read is never taken for an empty one.
 pub(crate) fn read_file(common: &Path) -> Result<Option<Vec<u8>>> {
-    there(patiently(|| std::fs::read(common.join("packed-refs"))))
+    there(crate::held_file::read(common.join("packed-refs")))
 }
 
 /// The error of [`read_file`], without reading it all.
 pub(crate) fn can_be_read(common: &Path) -> Result<()> {
-    let one_byte = || {
-        let mut file = std::fs::File::open(common.join("packed-refs"))?;
-        std::io::Read::read(&mut file, &mut [0; 1])
-    };
-    there(patiently(one_byte)).map(drop)
+    let file = crate::held_file::open(common.join("packed-refs"));
+    there(file.and_then(|mut file| std::io::Read::read(&mut file, &mut [0; 1]))).map(drop)
 }
 
 fn there<T>(read: std::io::Result<T>) -> Result<Option<T>> {
@@ -124,19 +121,6 @@ fn there<T>(read: std::io::Result<T>) -> Result<Option<T>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(git_error(format!("fatal: cannot read packed-refs: {error}"), 128)),
     }
-}
-
-/// `read`, again after a growing pause while another program holds the file (one second in all).
-pub(crate) fn patiently<T>(read: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
-    for pause in crate::native_patch::BUSY_PAUSES_MS {
-        match read() {
-            Err(error) if crate::native_patch::held_by_another(&error) => {
-                std::thread::sleep(std::time::Duration::from_millis(pause));
-            }
-            other => return other,
-        }
-    }
-    read()
 }
 
 /// Whether `oid` and `name` can be an entry of `packed-refs`: a name a reference can have, and an id of this repository's
@@ -164,7 +148,7 @@ pub(crate) fn update(repo: &Repository, set: &[Set]) -> Result<()> {
     let common = repo.commondir();
     let held = lock_packed(common, "fetch")?;
     let path = common.join("packed-refs");
-    let old = match std::fs::read(&path) {
+    let old = match crate::held_file::read(&path) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(git_error(format!("error: cannot read {}: {error}", path.display()), 1)),

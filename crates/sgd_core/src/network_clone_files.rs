@@ -149,7 +149,8 @@ fn write_files(
     let mut owner = SwitchOwner::claim(repo.path(), OP)?;
     let mut txn = IndexTxn::begin(workdir, OP)?;
     owner.locked_index(txn.lock_path())?;
-    let proof = worktree_guard::prove_first_checkout(git, &txn.repo, &txn.index, changes, "clone", DURING, None)?;
+    let proof =
+        worktree_guard::prove_first_checkout(git, &txn.repo, &txn.index, (changes, &[]), "clone", DURING, None)?;
     let report = |completed: usize, total: usize| {
         if let Some(report) = progress {
             report(Progress {
@@ -329,7 +330,13 @@ fn examine(git: &Git, repo: &Repository) -> Result<Vec<String>, String> {
         index.write().map_err(|error| crate::config_value::said(&error))?;
     }
     let mut lines = Vec::new();
-    lines.extend(collision_notice(&tree_paths(repo), &mut disk));
+    match tree_paths(repo) {
+        Ok(paths) => lines.extend(collision_notice(&paths, &mut disk)),
+        Err(error) => lines.push(format!(
+            "Whether two names differ only in capitals could not be checked ({}).",
+            crate::config_value::said(&error)
+        )),
+    }
     lines.extend(left_notice(&left));
     if !kept.is_empty() {
         lines.push(format!(
@@ -689,17 +696,21 @@ fn inject_rewrite_panic(at: u8) {
 
 /// The paths (files, links and submodules) of HEAD's tree: what the repository holds, whether or not the checkout could
 /// write every one of them.
-fn tree_paths(repo: &Repository) -> Vec<String> {
+fn tree_paths(repo: &Repository) -> Result<Vec<String>, git2::Error> {
     let mut paths = Vec::new();
-    if let Ok(tree) = repo.head().and_then(|head| head.peel_to_tree()) {
-        let _ = tree.walk(git2::TreeWalkMode::PreOrder, |folder, entry| {
-            if entry.kind() != Some(git2::ObjectType::Tree) {
-                paths.push(format!("{folder}{}", String::from_utf8_lossy(entry.name_bytes())));
-            }
-            git2::TreeWalkResult::Ok
-        });
-    }
-    paths
+    let head = match repo.head() {
+        Err(error) if matches!(error.code(), git2::ErrorCode::UnbornBranch | git2::ErrorCode::NotFound) => {
+            return Ok(paths);
+        }
+        head => head?,
+    };
+    head.peel_to_tree()?.walk(git2::TreeWalkMode::PreOrder, |folder, entry| {
+        if entry.kind() != Some(git2::ObjectType::Tree) {
+            paths.push(format!("{folder}{}", String::from_utf8_lossy(entry.name_bytes())));
+        }
+        git2::TreeWalkResult::Ok
+    })?;
+    Ok(paths)
 }
 
 /// Git's clone warning for paths that differ only in capitals, on a disk that cannot hold both: one line naming each
@@ -826,6 +837,32 @@ mod tests {
     fn names_list_the_first_three_and_count_the_rest() {
         assert_eq!(names(["a", "b"].into_iter()), " (a, b)");
         assert_eq!(names(["a", "b", "c", "d", "e"].into_iter()), " (a, b, c and 2 more)");
+    }
+
+    /// The names are compared after a clone: a folder that cannot be read is not one without files.
+    #[test]
+    fn the_names_of_a_tree_are_all_or_an_error() {
+        let folder = std::env::temp_dir().join(format!("simplegit-clone-names-{}", crate::revisions::unique_name()));
+        let repo = Repository::init(&folder).unwrap();
+        assert_eq!(tree_paths(&repo).unwrap(), [""; 0], "no commit yet");
+        let tree = |name: &str, id: git2::Oid, mode: i32| {
+            let mut builder = repo.treebuilder(None).unwrap();
+            builder.insert(name, id, mode).unwrap();
+            builder.write().unwrap()
+        };
+        let inner = tree("file", repo.blob(b"x").unwrap(), 0o100644);
+        let root = repo.find_tree(tree("folder", inner, 0o040000)).unwrap();
+        let person = git2::Signature::new("P", "p@example.com", &git2::Time::new(1_000_000_000, 0)).unwrap();
+        repo.commit(Some("HEAD"), &person, &person, "m", &root, &[]).unwrap();
+        assert_eq!(tree_paths(&repo).unwrap(), ["folder/file"]);
+        let name = inner.to_string();
+        std::fs::remove_file(repo.path().join("objects").join(&name[..2]).join(&name[2..])).unwrap();
+        let again = Repository::open(&folder).unwrap();
+        let error = tree_paths(&again).unwrap_err();
+        assert!(error.message().contains(&name), "{error}");
+        drop((again, root));
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

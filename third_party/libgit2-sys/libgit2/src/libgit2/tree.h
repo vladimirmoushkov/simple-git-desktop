@@ -15,6 +15,16 @@
 #include "vector.h"
 #include "pool.h"
 
+/*
+ * Simple Git Desktop: README.md, patch 99. How many folders deep a tree is read
+ * and written: a file under so many is read, one folder more is refused. It is
+ * the default of Git's core.maxTreeDepth, and `MAX_TREE_DEPTH` in sgd_core.
+ */
+#define GIT_TREE_MAX_DEPTH 2048
+
+/* Sets the error and returns -1 for a tree that lies `depth` folders deep, when that is too deep. */
+extern int git_tree__check_depth(size_t depth);
+
 struct git_tree_entry {
 	uint16_t attr;
 	uint16_t filename_len;

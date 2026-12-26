@@ -206,7 +206,7 @@ pub(crate) fn files_digest<'a>(files: impl IntoIterator<Item = &'a Path>) -> u64
     let mut digest = std::collections::hash_map::DefaultHasher::new();
     for file in files {
         file.hash(&mut digest);
-        std::fs::read(file).ok().hash(&mut digest);
+        crate::held_file::read(file).ok().hash(&mut digest);
     }
     digest.finish()
 }

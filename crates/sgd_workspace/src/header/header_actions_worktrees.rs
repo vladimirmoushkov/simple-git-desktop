@@ -11,7 +11,7 @@ use super::header_actions::{HeaderActions, parts};
 use super::header_dialogs::{DeleteWorktreeDialog, LockWorktreeDialog, MoveWorktreeDialog, NewWorktreeDialog};
 use super::repository_registry::WorktreeRules;
 use super::sync_rules::n0;
-use crate::operations::{OperationError, OperationHandle, OperationOptions};
+use crate::operations::{Download, OperationError, OperationHandle, OperationOptions};
 use crate::selectors::WorktreeItem;
 use crate::settings::PathKeys;
 use crate::workflow::{WorkspaceSession, display, unknown_state};
@@ -141,6 +141,7 @@ impl HeaderActions {
                     OperationOptions::UNCANCELLABLE_WRITE,
                     move |handle: OperationHandle| {
                         let reporter = handle.clone();
+                        handle.downloads_for(Some(Download::Checkout));
                         Self::with_progress(&*clock, handle, "Creating worktree", false, false, |progress, cancel| {
                             git.add_worktree(&location, &work_folder, &name, start.as_deref(), Some(progress), cancel)
                         })?;

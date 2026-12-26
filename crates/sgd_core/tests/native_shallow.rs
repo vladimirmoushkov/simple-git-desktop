@@ -578,7 +578,7 @@ fn a_fetch_from_a_shallow_folder_does_not_cut_a_full_history_off() {
         let git = engine();
         let said = git.fetch_noticing(&git.open(&ours).unwrap(), None, &Cancel::new(), None).unwrap();
         assert!(
-            said.len() == 1 && said[0].contains("shallow repository") && said[0].contains(": refs/heads/main"),
+            said.len() == 1 && said[0].contains("only recent history") && said[0].contains(": refs/heads/main"),
             "{said:?}"
         );
         assert_eq!(state(&ours), before, "{when}");
@@ -651,7 +651,7 @@ fn a_fetch_from_a_cut_off_folder_brings_the_rest() {
     let folder = source.to_str().unwrap().replace('\\', "/");
     let (all_wrong, brought) = (Mutex::new(Vec::new()), AtomicUsize::new(0));
     let mut rows = Vec::new();
-    for url in [folder.clone(), remote.file().replace(remote.bare.to_str().unwrap(), &folder)] {
+    for url in [folder.clone(), address(&source, "file")] {
         for rules in [
             &[all][..],
             &[main],
@@ -715,7 +715,7 @@ fn a_fetch_from_a_cut_off_folder_brings_the_rest() {
     assert!(!went && said.contains("no such ref was fetched"), "{said}");
     let git = engine();
     let error = format!("{:#}", git.pull(&git.open(&ours).unwrap(), None).unwrap_err());
-    assert!(error.contains("'refs/heads/main', was not fetched") && error.contains("shallow repository"), "{error}");
+    assert!(error.contains("'refs/heads/main' was not fetched") && error.contains("only recent history"), "{error}");
     assert_eq!(look(&ours), look(&theirs));
     // a known difference: a reference two rules store stops Git's fetch, with no reference changed. Here it is left out.
     let twice = format!("\tfetch = {all}\n\tfetch = +refs/heads/main:refs/remotes/origin/twice\n");

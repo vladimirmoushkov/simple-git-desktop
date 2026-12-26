@@ -126,6 +126,6 @@ pub(crate) fn is_checked_out(folder: &Path, gitdir: &Path, pointer: &str, branch
             .is_none_or(|branch| head.name().ok() == Some(&format!("refs/heads/{branch}")))
     };
     std::fs::read(folder.join(".git")).is_ok_and(|text| text == pointer.as_bytes())
-        && ["index.lock", "HEAD.lock"].iter().all(|lock| gitdir.join(lock).symlink_metadata().is_err())
+        && ["index.lock", "HEAD.lock"].iter().all(|lock| !crate::native_write::left_name::is_held(&gitdir.join(lock)))
         && crate::other_repository::open(folder).is_ok_and(|repo| on_branch(&repo) && has_every_file(&repo))
 }

@@ -223,8 +223,10 @@ fn end_of(done: bool, said: &str) -> String {
     } else if said.contains("maxRetryTime") {
         "too long".into()
     } else {
+        // (the port in the address may have the same digits)
+        let words: Vec<&str> = said.split_whitespace().filter(|word| !word.contains("://")).collect();
         for status in ["429", "503"] {
-            if said.contains(status) {
+            if words.iter().any(|word| word.contains(status)) {
                 return status.into();
             }
         }

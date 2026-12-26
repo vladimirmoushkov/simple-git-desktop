@@ -8,23 +8,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::anyhow;
-use gpui::{AppContext as _, Context};
+use gpui::{AppContext as _, Context, SharedString};
 use sgd_core::{Cancel, Git, Progress, RepositoryLocation, StashApplyResult, StashEntry, StoppedSwitch};
 
 use super::header_actions::{HeaderActions, parts};
-use super::header_actions_branches::noted;
+use super::header_actions_branches::{noted, short_notice};
 use super::header_actions_switch_downloads::CANCELLED_AND_BACK;
 use super::header_dialogs::SwitchWithChangesDialog;
-use crate::operations::{NoticeAction, OperationError, OperationHandle, OperationOptions};
+use crate::operations::{Download, NoticeAction, OperationError, OperationHandle, OperationOptions};
 use crate::workflow::{StashActions, WorkspaceSession, finish_switch_text, stopped_switch_text};
 
 /// The files a switch left as they were, each with its reason. They show as changed, and a commit of them would undo what
 /// the branch says.
 type Notes = Arc<Mutex<Vec<String>>>;
 
-fn with_notes(done: String, left: &Notes) -> String {
+fn with_notes(done: String, left: &Notes) -> (String, Option<SharedString>) {
     let notes = std::mem::take(&mut *left.lock().expect("the notes are not poisoned"));
-    if notes.is_empty() { done } else { noted(&done, &notes) }
+    let short = short_notice(0, 0, &notes);
+    (if notes.is_empty() { done } else { noted(&done, &notes) }, short)
 }
 
 fn current_of(session: &WorkspaceSession) -> String {
@@ -157,8 +158,8 @@ impl HeaderActions {
         );
         cx.spawn(async move |this, cx| {
             if task.await {
-                let notice = with_notes(done, &left);
-                this.update(cx, |this, cx| this.show_notice(&notice, cx)).ok();
+                let (notice, short) = with_notes(done, &left);
+                this.update(cx, |this, cx| this.show_shortened(&notice, short, cx)).ok();
             }
         })
         .detach();
@@ -203,6 +204,7 @@ impl HeaderActions {
             let (stashed, left, target, message) = (stashed.clone(), left.clone(), target.clone(), message.clone());
             let kept = kept.clone();
             move |handle: OperationHandle| {
+                handle.downloads_for(Some(Download::Stashed));
                 Self::bring_large_files(&*clock, &git, &location, &target, true, &handle)?;
                 let reporter = handle.clone();
                 let pushed = Self::with_progress(
@@ -290,8 +292,8 @@ impl HeaderActions {
             } else {
                 format!("Switched to {target}")
             };
-            let notice = with_notes(done, &left);
-            this.update(cx, |this, cx| this.show_notice(&notice, cx)).ok();
+            let (notice, short) = with_notes(done, &left);
+            this.update(cx, |this, cx| this.show_shortened(&notice, short, cx)).ok();
         })
         .detach();
     }
@@ -332,6 +334,7 @@ impl HeaderActions {
             let applied = applied.clone();
             move |handle: OperationHandle| {
                 handle.say_when_cancelled(&format!("Cancelled. Your changes are in the stash “{}”", entry.message));
+                handle.downloads_for(Some(Download::Stashed));
                 let result = Self::with_progress(
                     &*clock,
                     handle,
@@ -360,7 +363,8 @@ impl HeaderActions {
             let result = applied.lock().expect("the result is not poisoned").take();
             if let Some(result) = result {
                 let notice = StashActions::apply_notice(&title, true, &result);
-                this.update(cx, |this, cx| this.show_notice(&notice, cx)).ok();
+                let short = StashActions::apply_short(&result);
+                this.update(cx, |this, cx| this.show_shortened(&notice, short, cx)).ok();
             }
         })
         .detach();
@@ -383,6 +387,7 @@ impl HeaderActions {
         let work = {
             let (refused, left, target) = (refused.clone(), left.clone(), target.clone());
             move |handle: OperationHandle| {
+                handle.downloads_for(Some(Download::Checkout));
                 Self::bring_large_files(&*clock, &git, &location, &target, false, &handle)?;
                 let result = Self::with_progress(
                     &*clock,
@@ -420,8 +425,8 @@ impl HeaderActions {
             }
             let refusal = refused.lock().expect("the refusal is not poisoned").take();
             let Some(refusal) = refusal else {
-                let notice = with_notes(format!("Switched to {target}"), &left);
-                this.update(cx, |this, cx| this.show_notice(&notice, cx)).ok();
+                let (notice, short) = with_notes(format!("Switched to {target}"), &left);
+                this.update(cx, |this, cx| this.show_shortened(&notice, short, cx)).ok();
                 return;
             };
             let files = Self::overwritten_files(&refusal);

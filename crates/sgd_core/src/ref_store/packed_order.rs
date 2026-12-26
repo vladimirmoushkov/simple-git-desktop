@@ -11,6 +11,38 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
+/// The lines that Git reads no further at ("unexpected line in .git/packed-refs", "unterminated line"), and changes no reference:
+/// - `^<id>`, what a tag leads to, without a reference right before it, or with an id of another length;
+/// - a comment. Only the first line can begin with `#`, and has to say what `git pack-refs` says there;
+/// - the last line when it has no line break: the file was cut off, maybe in the middle of a name.
+fn out_of_place(packed: &[u8]) -> Vec<&[u8]> {
+    let mut found = Vec::new();
+    // the length of the id in the line before, when that is a reference
+    let mut before = None;
+    let mut rest = packed;
+    while !rest.is_empty() {
+        let end = rest.iter().position(|byte| *byte == b'\n');
+        let line = &rest[..end.unwrap_or(rest.len())];
+        let is_right = match line.first() {
+            Some(b'^') => before == Some(line.len() - 1) && line[1..].iter().all(u8::is_ascii_hexdigit),
+            Some(b'#') => rest.len() == packed.len() && line.starts_with(HEADER),
+            _ => true,
+        };
+        if !is_right || end.is_none() {
+            found.push(line);
+        }
+        before = match line.first() {
+            Some(b'^' | b'#') => None,
+            _ => line.iter().position(|byte| *byte == b' '),
+        };
+        rest = end.map_or(&[], |end| &rest[end + 1..]);
+    }
+    found
+}
+
+/// How the first line begins.
+const HEADER: &[u8] = b"# pack-refs with:";
+
 /// The names on both sides of each place where the order ends, in the order of the file; or a name that is there twice; or one
 /// that ends with a carriage return: another program changed the line breaks, and Git finds none of these references then.
 fn out_of_order(packed: &[u8]) -> Vec<&[u8]> {
@@ -18,7 +50,7 @@ fn out_of_order(packed: &[u8]) -> Vec<&[u8]> {
     // (Git's own way to read the first line: words, one blank between them)
     let sorted = lines
         .peek()
-        .and_then(|line| line.strip_prefix(b"# pack-refs with:"))
+        .and_then(|line| line.strip_prefix(HEADER))
         .is_some_and(|traits| traits.split(|byte| *byte == b' ').any(|word| word == b"sorted"));
     let names = lines
         .filter(|line| !matches!(line.first(), None | Some(b'#' | b'^')))
@@ -44,7 +76,8 @@ fn out_of_order(packed: &[u8]) -> Vec<&[u8]> {
 
 /// Refuses to go on from the text of a `packed-refs` that is not in order. `path` is the file.
 pub(crate) fn refuse(packed: &[u8], path: &Path) -> Result<()> {
-    let names = out_of_order(packed);
+    let mut names = out_of_order(packed);
+    names.extend(out_of_place(packed));
     if names.is_empty() {
         return Ok(());
     }
@@ -81,7 +114,7 @@ pub(crate) fn check(common: &Path) -> Result<()> {
     if stamp.is_some() && known().as_ref().and_then(|good| good.get(&path)).copied() == stamp {
         return Ok(());
     }
-    let packed = match std::fs::read(&path) {
+    let packed = match crate::held_file::read(&path) {
         Ok(packed) => packed,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(unread(error)),
@@ -119,6 +152,35 @@ mod tests {
         for head in ["", "# pack-refs with: peeled fully-peeled \n"] {
             assert!(names(&format!("{head}{body}5 refs/heads/b\n")).is_empty());
             assert_eq!(names(&format!("{head}{body}5 refs/heads/a\n")), ["refs/heads/a"]);
+        }
+    }
+
+    #[test]
+    fn a_line_that_git_reads_no_further_at_is_out_of_place() {
+        const HEAD: &str = "# pack-refs with: peeled fully-peeled sorted \n";
+        const GOOD: &str = "12 refs/heads/a\n34 refs/tags/t\n^aB\n";
+        for (text, found) in [
+            (String::new(), &[] as &[&str]),
+            (HEAD.to_string(), &[]),
+            (GOOD.to_string(), &[]),
+            (format!("{HEAD}{GOOD}"), &[]),
+            (format!("{HEAD}^12\n{GOOD}^56\n"), &["^12", "^56"]),
+            (format!("{HEAD}{GOOD}78 refs/tags/u\n^123\n"), &["^123"]),
+            (format!("{HEAD}{GOOD}78 refs/tags/u\n^1x\n"), &["^1x"]),
+            (format!("{HEAD}{GOOD}78 refs/tags/u\n^12 \n"), &["^12 "]),
+            (format!("{HEAD}{GOOD}78 refs/tags/u\n^\n"), &["^"]),
+            (format!("# mine\n{GOOD}"), &["# mine"]),
+            (format!("{HEAD}# mine\n{GOOD}#\n"), &["# mine", "#"]),
+            (format!("{HEAD}{HEAD}{GOOD}"), &[HEAD.trim_end_matches('\n')]),
+            (HEAD.trim_end().to_string(), &[HEAD.trim_end()]),
+            (format!("{HEAD}{GOOD}78 refs/ta"), &["78 refs/ta"]),
+            (format!("{HEAD}{GOOD}7"), &["7"]),
+            (format!("{HEAD}{}", GOOD.trim_end()), &["^aB"]),
+        ] {
+            let is: Vec<_> =
+                out_of_place(text.as_bytes()).iter().map(|line| std::str::from_utf8(line).unwrap()).collect();
+            assert_eq!(is, found, "{text:?}");
+            assert_eq!(refuse(text.as_bytes(), Path::new("packed-refs")).is_ok(), found.is_empty(), "{text:?}");
         }
     }
 

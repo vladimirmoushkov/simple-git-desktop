@@ -8,29 +8,35 @@
 //! 2. The folder is set aside with one rename, into this checkout's Git folder (`sgd-removed-<random>`), or beside itself
 //!    when that is another volume.
 //! 3. `core.worktree` leaves the configuration of the submodule's repository, the section leaves `.git/config`, then
-//!    `.gitmodules`; the index is committed without the submodule and with the new `.gitmodules`.
+//!    `.gitmodules`. Then the folder is counted again where it is now: a program that had a file of it open can have written
+//!    it since the first count, and what the person did not confirm is not deleted. Last the index is committed without
+//!    the submodule and with the new `.gitmodules`.
 //! 4. The folder that was set aside is deleted. What cannot be deleted is a notice that names it: the removal is done.
 //!
 //! A step before 4 that fails puts everything back, byte for byte, and the folder under its name. A crash leaves the whole
-//! folder where step 2 put it, and the next removal names it. The repository in `modules/<name>` stays, with its HEAD, its
+//! folder where step 2 put it, and the next removal names it. What a program puts at the folder's old path meanwhile (an
+//! editor that saves by a rename) is never deleted: the removal says that it is there; putting back does not replace it. The repository in `modules/<name>` stays, with its HEAD, its
 //! branches, reflogs and stashes.
 //!
 //! Two refusals differ from Git, which goes on: a `.git` that is a folder (Git moves it into `.git/modules` first), and
 //! another repository inside the folder (Git deletes it with its commits).
 
 use crate::Git;
-use crate::lfs::only_here;
-use crate::model::RepositoryLocation;
+use crate::errors::Decline;
+use crate::lfs::only_here::{self, Folder};
+use crate::model::{RepositoryLocation, RepositoryStatus};
 use crate::native_write::config_text::{ConfigEdit, remove_sections, unset_all};
 use crate::native_write::index_txn::IndexTxn;
 use crate::native_write::path_removal::remove_untracked_in;
 use crate::native_write::path_rules::is_dot_git_anywhere;
 use crate::native_write::{failpoint, fatal};
 use crate::process::{git_error, unsupported_error};
+use crate::set_aside::{self, has_something, is_link, put_back};
 use crate::submodule_config::Modules;
 use crate::submodules::submodule_git_directory;
 use anyhow::Result;
 use git2::Status;
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -51,10 +57,53 @@ impl LostWithSubmodule {
     }
 }
 
+/// Which files are lost, by their paths from the submodule's folder. One that is gone is another than one that is there.
+#[derive(Default)]
+struct Lost {
+    changed: Vec<String>,
+    large: Vec<String>,
+}
+
+impl Lost {
+    fn names(&self) -> impl Iterator<Item = &String> {
+        self.changed.iter().chain(&self.large)
+    }
+
+    /// The names that `before` does not have, or has less often.
+    fn more_than(&self, before: &Lost) -> Vec<String> {
+        set_aside::more_than(self.names(), before.names())
+    }
+}
+
+/// A look at what is lost with the folder `goes`.
+struct Look<'a> {
+    goes: &'a Path,
+    /// The repositories of the folder and of those inside it, by their paths from it: found by the look at the folder's
+    /// own place, needed by the one after it was set aside, where no `.git` file leads to its repository.
+    repositories: HashMap<String, RepositoryLocation>,
+    set_aside: bool,
+}
+
 const OP: &str = "remove a submodule";
 const GITLINK: u32 = 0o160000;
 /// How a folder that was set aside is called, with something random after it.
 const ASIDE: &str = "sgd-removed-";
+
+/// Every entry of `folder` (`set_aside::entries`).
+fn entries(folder: &Path) -> Result<Vec<(PathBuf, std::fs::Metadata)>> {
+    set_aside::entries(folder).map_err(|(path, error)| cannot_look(&path, &error))
+}
+
+/// Folders that an earlier removal, stopped half-way, set aside here.
+fn left_aside(places: &[&Path]) -> Vec<String> {
+    let note = |path: &PathBuf| {
+        format!(
+            "{} is the folder of a submodule whose earlier removal did not finish. Look into it, then delete it.",
+            path.display()
+        )
+    };
+    set_aside::left(places, ASIDE).iter().map(note).collect()
+}
 
 fn refused(text: impl std::fmt::Display) -> anyhow::Error {
     unsupported_error(OP, format!("{text}; nothing was changed"))
@@ -63,6 +112,8 @@ fn refused(text: impl std::fmt::Display) -> anyhow::Error {
 fn cannot_look(path: &Path, error: &std::io::Error) -> anyhow::Error {
     refused(format!("{} could not be looked at ({error})", path.display()))
 }
+
+type StatusOf = fn(&Git, &RepositoryLocation) -> Result<RepositoryStatus, Decline>;
 
 type Edited = std::result::Result<Option<String>, String>;
 
@@ -120,43 +171,17 @@ impl Done {
             }
         }
         if let Some((folder, aside)) = &self.aside
-            && let Err(why) = std::fs::rename(aside, folder)
+            && let Err(why) = put_back(aside, folder)
         {
-            left.push(format!("The submodule's folder is whole, but it is still at {} ({why}).", aside.display()));
+            left.push(format!(
+                "The submodule's folder is whole, but it is still at {} ({why}). Move it back to {} yourself.",
+                aside.display(),
+                folder.display()
+            ));
         }
         let end = if left.is_empty() { "Nothing was changed.".to_string() } else { left.join("\n") };
         git_error(format!("{error:#}\nThe submodule was not removed. {end}"), 1)
     }
-}
-
-/// Every entry of `folder`, links not followed. An entry that cannot be read is an error: it could hide what is asked for.
-fn entries(folder: &Path) -> Result<Vec<(PathBuf, std::fs::Metadata)>> {
-    let read = std::fs::read_dir(folder).map_err(|error| cannot_look(folder, &error))?;
-    read.map(|entry| {
-        let path = entry.map_err(|error| cannot_look(folder, &error))?.path();
-        let meta = path.symlink_metadata().map_err(|error| cannot_look(&path, &error))?;
-        Ok((path, meta))
-    })
-    .collect()
-}
-
-fn is_link(path: &Path, meta: &std::fs::Metadata) -> bool {
-    meta.file_type().is_symlink() || crate::native::is_reparse_point(path)
-}
-
-/// How many files are below `folder`; a link is one.
-fn files_in(folder: &Path) -> Result<usize> {
-    let mut count = 0;
-    let mut folders = vec![folder.to_path_buf()];
-    while let Some(folder) = folders.pop() {
-        for (path, meta) in entries(&folder)? {
-            match meta.is_dir() && !is_link(&path, &meta) {
-                true => folders.push(path),
-                false => count += 1,
-            }
-        }
-    }
-    Ok(count)
 }
 
 /// Refuses a repository inside `folder` that is not a submodule of the submodule: it would go with its commits. The
@@ -204,27 +229,6 @@ fn refuse_foreign_repositories(folder: &Path, repository: Option<&Path>, path: &
     Ok(())
 }
 
-/// Folders that an earlier removal, stopped half-way, set aside here.
-fn left_aside(places: &[&Path]) -> Vec<String> {
-    let mut found: Vec<PathBuf> = places
-        .iter()
-        .filter_map(|place| std::fs::read_dir(place).ok())
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(ASIDE))
-        .map(|entry| entry.path())
-        .collect();
-    found.sort();
-    found.dedup();
-    let note = |path: &PathBuf| {
-        format!(
-            "{} is the folder of a submodule whose earlier removal did not finish. Look into it, then delete it.",
-            path.display()
-        )
-    };
-    found.iter().map(note).collect()
-}
-
 impl Git {
     /// How many files [`Git::lost_with_submodule`] names.
     pub fn count_lost_with_submodule(&self, checkout: &RepositoryLocation, path: &str) -> Result<usize> {
@@ -236,36 +240,57 @@ impl Git {
         let relative = crate::submodules::submodule_path(path)?;
         let worktree = checkout.worktree_path.clone().unwrap_or_default();
         let folder = worktree.join(relative);
-        self.lost_in(&folder, &folder)
+        let lost = self.lost_in("", &mut Look { goes: &folder, repositories: HashMap::new(), set_aside: false })?;
+        Ok(LostWithSubmodule { changed: lost.changed.len(), large: lost.large })
     }
 
-    /// The part of `folder`, which is `goes` or a submodule somewhere in it.
-    fn lost_in(&self, folder: &Path, goes: &Path) -> Result<LostWithSubmodule> {
-        let changed = |changed| LostWithSubmodule { changed, large: Vec::new() };
+    /// The part of the folder `inside`, which is "" or the path of a submodule somewhere in it.
+    fn lost_in(&self, inside: &str, look: &mut Look<'_>) -> Result<Lost> {
+        let below = |name: &str| if inside.is_empty() { name.to_string() } else { format!("{inside}/{name}") };
+        let changed = |changed| Lost { changed, large: Vec::new() };
+        let folder = &if inside.is_empty() { look.goes.to_path_buf() } else { look.goes.join(inside) };
         match folder.symlink_metadata() {
-            Err(error) if crate::not_there::is_missing(&error) => return Ok(changed(0)),
+            Err(error) if crate::not_there::is_missing(&error) => return Ok(Lost::default()),
             Err(error) => return Err(cannot_look(folder, &error)),
-            Ok(meta) if !meta.is_dir() || is_link(folder, &meta) => return Ok(changed(1)),
+            Ok(meta) if !meta.is_dir() || is_link(folder, &meta) => return Ok(changed(vec![inside.to_string()])),
             Ok(_) => {}
         }
         if folder.join(".git").symlink_metadata().is_err() {
             // not checked out: Git deletes what is in the folder all the same
-            return files_in(folder).map(changed);
+            let files = set_aside::files_in(folder).map_err(|(path, error)| cannot_look(&path, &error))?;
+            return Ok(changed(files.iter().map(|file| below(&set_aside::shown(file))).collect()));
         }
         let unread =
             |why: String| refused(format!("what changed inside {} cannot be counted ({why})", folder.display()));
-        let location = self.open(folder).map_err(|error| unread(format!("{error:#}")))?;
-        let (status, pointers) = only_here::beside(folder, || crate::native::whole_status(self, &location));
+        let found = match look.repositories.get(inside) {
+            Some(known) if look.set_aside => {
+                Ok(RepositoryLocation { worktree_path: Some(folder.clone()), ..known.clone() })
+            }
+            _ => self.open(folder),
+        };
+        let location = found.map_err(|error| unread(format!("{error:#}")))?;
+        let (place, status) = match look.set_aside {
+            true => {
+                (Folder::set_aside(folder, &location.git_directory), crate::native::whole_status_set_aside as StatusOf)
+            }
+            false => (Folder::at(folder), crate::native::whole_status as StatusOf),
+        };
+        let (status, pointers) = only_here::beside(place, || status(self, &location));
         let status = status.map_err(|decline| unread(decline.reason().to_string()))?;
         // (a submodule in it that only changed inside is counted by its own files below)
-        let own = status.changes.iter().filter(|change| !change.is_submodule || change.commit_moved).count();
-        let mut lost = changed(own);
+        let own = status.changes.iter().filter(|change| !change.is_submodule || change.commit_moved);
         let listed = status.changes.iter().map(|change| change.path.as_str()).collect();
-        lost.large = pointers
-            .and_then(|pointers| only_here::only_here(&location, folder, goes, pointers, &listed, true))
+        let large = pointers
+            .and_then(|pointers| only_here::only_here(&location, place, look.goes, pointers, &listed, true))
             .map_err(unread)?;
         // (a file that cannot be read may be named already; each counts once)
-        lost.changed += status.unread.iter().filter(|unread| !lost.large.contains(&unread.path)).count();
+        let unclear = status.unread.iter().map(|unread| &unread.path).filter(|path| !large.contains(path));
+        let shown = |path: &String| match folder.join(path).symlink_metadata() {
+            Ok(_) => below(path),
+            Err(_) => format!("{} (deleted)", below(path)),
+        };
+        let mut lost = changed(own.map(|change| &change.path).chain(unclear).map(shown).collect());
+        lost.large = large.iter().map(|path| below(path)).collect();
         // (also one that Git was told not to look at; what is not there counts nothing)
         let index = location.git_directory.join("index");
         let index = self.format_at(&location.git_directory).and_then(|ids| crate::index::read_index(&index, ids));
@@ -273,10 +298,11 @@ impl Git {
         for path in
             index.entries.iter().filter(|entry| entry.mode == GITLINK && entry.stage == 0).map(|entry| &entry.path)
         {
-            let inside = self.lost_in(&folder.join(path), goes)?;
-            lost.changed += inside.changed;
-            lost.large.extend(inside.large.into_iter().map(|file| format!("{path}/{file}")));
+            let more = self.lost_in(&below(path), look)?;
+            lost.changed.extend(more.changed);
+            lost.large.extend(more.large);
         }
+        look.repositories.insert(inside.to_string(), location);
         Ok(lost)
     }
 
@@ -350,9 +376,12 @@ impl Git {
         }
         let repository = if there { own_repository(&folder, &git_directory, path)? } else { None };
         let mut notes = left_aside(&[&git_directory, folder.parent().unwrap_or(&worktree)]);
+        let mut look = Look { goes: &folder, repositories: HashMap::new(), set_aside: false };
+        let mut known = Lost::default();
         if there {
             refuse_foreign_repositories(&folder, repository.as_deref(), path)?;
-            let lost = self.lost_in(&folder, &folder)?.count();
+            known = self.lost_in("", &mut look)?;
+            let lost = known.names().count();
             if lost > confirmed {
                 return Err(git_error(
                     format!(
@@ -380,7 +409,11 @@ impl Git {
         let outcome = (|| -> Result<()> {
             if there {
                 failpoint("submodule-remove:aside").map_err(|error| not_aside(path, &error))?;
-                done.aside = Some((folder.clone(), set_aside(&folder, &git_directory, path)?));
+                done.aside = Some((
+                    folder.clone(),
+                    set_aside::to(&folder, &git_directory, &set_aside::name(ASIDE))
+                        .map_err(|error| not_aside(path, &error))?,
+                ));
             }
             for (step, mut edit) in edits.drain(..).enumerate() {
                 failpoint(&format!("submodule-remove:edit-{step}"))
@@ -395,6 +428,10 @@ impl Git {
             crate::native_write::staging::smudge_racy_entries(&mut txn, self, OP).map_err(|error| fatal(&error))?;
             failpoint("submodule-remove:index")
                 .map_err(|error| git_error(format!("fatal: unable to write the index: {error}"), 128))?;
+            if let Some((_, aside)) = &done.aside {
+                let mut look = Look { goes: aside, set_aside: true, ..look };
+                refuse_more(path, &self.lost_in("", &mut look)?.more_than(&known))?;
+            }
             txn.commit().map_err(|error| fatal(&error))
         })();
         if let Err(error) = outcome {
@@ -417,8 +454,30 @@ impl Git {
                 ));
             }
         }
+        if there && has_something(&folder) {
+            notes.push(format!(
+                "The submodule is removed, but a program has put something at {path} again meanwhile. It was left there; \
+                 look whether you still need it."
+            ));
+        }
         Ok(notes)
     }
+}
+
+/// Refuses to delete `more`, the files that are lost now and were not when the person's number was compared.
+fn refuse_more(path: &str, more: &[String]) -> Result<()> {
+    if more.is_empty() {
+        return Ok(());
+    }
+    let more: Vec<&str> = more.iter().map(|name| if name.is_empty() { path } else { name }).collect();
+    Err(git_error(
+        format!(
+            "error: the submodule '{path}' changed while it was being removed, and this would be lost without your \
+             consent: {}. Look at it and remove the submodule again.",
+            set_aside::named(&more)
+        ),
+        1,
+    ))
 }
 
 /// Whether the submodule's folder is there. A link or a file on the way or in its place is refused, as by Git.
@@ -473,18 +532,4 @@ fn not_aside(path: &str, error: &std::io::Error) -> anyhow::Error {
     refused(format!(
         "the folder {path} could not be moved ({error}). Close the programs that have a file or folder in it open"
     ))
-}
-
-/// Renames the submodule's folder to a new name in the Git folder, or beside itself when that is another volume.
-fn set_aside(folder: &Path, git_directory: &Path, path: &str) -> Result<PathBuf> {
-    let name = format!("{ASIDE}{}", crate::revisions::unique_name());
-    let aside = git_directory.join(&name);
-    match std::fs::rename(folder, &aside) {
-        Ok(()) => Ok(aside),
-        Err(error) if error.kind() == ErrorKind::CrossesDevices => {
-            let aside = folder.with_file_name(name);
-            std::fs::rename(folder, &aside).map(|()| aside).map_err(|error| not_aside(path, &error))
-        }
-        Err(error) => Err(not_aside(path, &error)),
-    }
 }

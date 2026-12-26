@@ -23,15 +23,21 @@ type Unknown<'a> = &'a dyn Fn(&[u8], std::io::Error) -> Result<()>;
 /// The places of the entries under `top` that something is there for.
 pub(super) fn places(top: &Path, entries: &[LeftOut<'_>], unknown: Unknown) -> Result<Vec<usize>> {
     let mut found = Vec::new();
-    visit(top, entries, 0, unknown, &mut found)?;
+    visit(top, entries, unknown, &mut found)?;
     Ok(found)
 }
 
-/// Goes down the folders that exist. `entries` all lie in the folder that the first `depth` bytes of their paths name;
-/// those of one folder follow each other in an index, so all that is below a missing folder is passed over at once.
-fn visit(top: &Path, entries: &[LeftOut<'_>], depth: usize, unknown: Unknown, found: &mut Vec<usize>) -> Result<()> {
-    let mut rest = entries;
-    while let Some(first) = rest.first() {
+/// Goes down the folders that exist. Those of one folder follow each other in an index, so all that is below a missing
+/// folder is passed over at once. (A list and no function that calls itself: a path has any number of folders.)
+fn visit(top: &Path, entries: &[LeftOut<'_>], unknown: Unknown, found: &mut Vec<usize>) -> Result<()> {
+    // the folders from the top down: what is left of each, and how many bytes of the paths name it
+    let mut open = vec![(entries, 0)];
+    while let Some((rest, depth)) = open.last_mut() {
+        let depth = *depth;
+        let Some(first) = rest.first() else {
+            open.pop();
+            continue;
+        };
         let slash = first.path[depth..].iter().position(|byte| *byte == b'/');
         let (name, group, is_entry) = match slash {
             // (more than one entry when it is unmerged)
@@ -42,14 +48,14 @@ fn visit(top: &Path, entries: &[LeftOut<'_>], depth: usize, unknown: Unknown, fo
             }
         };
         let (here, behind) = rest.split_at(group);
-        rest = behind;
+        *rest = behind;
         // (a name that ends in a slash is a whole folder of a sparse index, and no file)
         if name.len() == depth {
             continue;
         }
         match look(top, name, unknown)? {
             Found::Folder | Found::Other if is_entry => found.extend(here.iter().map(|entry| entry.place)),
-            Found::Folder => visit(top, here, name.len() + 1, unknown, found)?,
+            Found::Folder => open.push((here, name.len() + 1)),
             _ => {}
         }
     }

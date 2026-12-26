@@ -410,7 +410,9 @@ static int rehash(git_packbuilder *pb)
 	return 0;
 }
 
-static int insert_with_hash(git_packbuilder *pb, const git_oid *oid, unsigned int hash)
+/* Simple Git Desktop: `known` (may be NULL) has the type and the size of an object that was read */
+static int insert_with_hash(
+	git_packbuilder *pb, const git_oid *oid, unsigned int hash, const git_rawobj *known)
 {
 	git_pobject *po;
 	size_t newsize;
@@ -446,8 +448,12 @@ static int insert_with_hash(git_packbuilder *pb, const git_oid *oid, unsigned in
 	po = pb->object_list + pb->nr_objects;
 	memset(po, 0x0, sizeof(*po));
 
-	if ((ret = git_odb_read_header(&po->size, &po->type, pb->odb, oid)) < 0)
+	if (known) {
+		po->size = known->len;
+		po->type = known->type;
+	} else if ((ret = git_odb_read_header(&po->size, &po->type, pb->odb, oid)) < 0) {
 		return ret;
+	}
 
 	pb->nr_objects++;
 	git_oid_cpy(&po->id, oid);
@@ -2681,7 +2687,7 @@ int git_packbuilder_insert_tree(git_packbuilder *pb, const git_oid *oid)
 
 int git_packbuilder_insert_recur(git_packbuilder *pb, const git_oid *id, const char *name)
 {
-	git_object *obj;
+	git_object *obj, *target;
 	int error;
 
 	GIT_ASSERT_ARG(pb);
@@ -2689,6 +2695,18 @@ int git_packbuilder_insert_recur(git_packbuilder *pb, const git_oid *id, const c
 
 	if ((error = git_object_lookup(&obj, pb->repo, id, GIT_OBJECT_ANY)) < 0)
 		return error;
+
+	/* Simple Git Desktop: README.md, patch 99. A tag of a tag, as long as it goes on */
+	while (git_object_type(obj) == GIT_OBJECT_TAG) {
+		if ((error = git_packbuilder_insert(pb, git_object_id(obj), name)) < 0 ||
+		    (error = git_object_lookup(&target, pb->repo, git_tag_target_id((git_tag *)obj), GIT_OBJECT_ANY)) < 0)
+			goto cleanup;
+
+		git_object_free(obj);
+		obj = target;
+		id = git_object_id(obj);
+		name = NULL;
+	}
 
 	switch (git_object_type(obj)) {
 	case GIT_OBJECT_BLOB:
@@ -2700,12 +2718,6 @@ int git_packbuilder_insert_recur(git_packbuilder *pb, const git_oid *id, const c
 	case GIT_OBJECT_COMMIT:
 		error = git_packbuilder_insert_commit(pb, id);
 		break;
-	case GIT_OBJECT_TAG:
-		if ((error = git_packbuilder_insert(pb, id, name)) < 0)
-			goto cleanup;
-		error = git_packbuilder_insert_recur(pb, git_tag_target_id((git_tag *) obj), NULL);
-		break;
-
 	default:
 		git_error_set(GIT_ERROR_INVALID, "unknown object type");
 		error = -1;
@@ -2745,7 +2757,7 @@ static int lookup_walk_object(struct walk_object **out, git_packbuilder *pb, con
 int git_packbuilder_insert(git_packbuilder *pb, const git_oid *oid,
 			   const char *name)
 {
-	return insert_with_hash(pb, oid, name_hash(name));
+	return insert_with_hash(pb, oid, name_hash(name), NULL);
 }
 
 static int retrieve_object(struct walk_object **out, git_packbuilder *pb, const git_oid *id)
@@ -2777,14 +2789,18 @@ static int retrieve_object(struct walk_object **out, git_packbuilder *pb, const 
  * Simple Git Desktop: each tree is read once and dropped after it, so nothing is
  * kept in the caches (README.md, patch 66). `tree` is for release_tree only.
  */
-static int read_tree(git_tree *tree, git_packbuilder *pb, const git_oid *id)
+static int read_tree(git_tree *tree, git_packbuilder *pb, const git_oid *id, bool check)
 {
 	git_odb_object *object;
 	int error;
 
 	memset(tree, 0, sizeof(*tree));
 
-	if ((error = git_odb__read_once(&object, pb->odb, id)) < 0)
+	error = check ? git_odb__read_once(&object, pb->odb, id) :
+		git_odb__read_unchecked(&object, pb->odb, id);
+	if (error < 0 && error != GIT_ENOTFOUND && error != GIT_EUSER && pb->list_any_copy)
+		error = git_odb__read_any_copy(&object, pb->odb, id);
+	if (error < 0)
 		return error;
 
 	if (git_odb_object_type(object) != GIT_OBJECT_TREE) {
@@ -2828,10 +2844,22 @@ struct candidate {
 	struct walk_object *obj;
 	unsigned int hash; /* of its name */
 	size_t end; /* what is in a tree ends before this one */
+	size_t size; /* of a tree, which was read */
+	unsigned int is_tree:1;
+};
+
+/* A tree whose entries are being listed (README.md, patch 99) */
+struct open_tree {
+	git_tree tree;
+	struct known_folder *folder;
+	size_t next; /* the entry to look at */
+	size_t first; /* its candidate */
+	size_t length; /* of the path without its name */
 };
 
 struct listing {
 	git_packbuilder *pb;
+	git_array_t(struct open_tree) open; /* from the root down */
 	git_hashmap_str folders;
 	git_pool paths;
 	git_str path;
@@ -2890,7 +2918,7 @@ static int mark_entries(struct listing *all, const git_tree *tree)
 /* `is_there` says whether it could be read; when not, more is sent. */
 static int read_known_tree(git_tree *out, bool *is_there, struct listing *all, struct walk_object *obj)
 {
-	int error = read_tree(out, all->pb, &obj->id);
+	int error = read_tree(out, all->pb, &obj->id, true);
 
 	*is_there = !error;
 
@@ -3015,15 +3043,25 @@ static int add_candidate(struct listing *all, struct walk_object *obj, const cha
 	found->obj = obj;
 	found->hash = name_hash(name);
 	found->end = all->found.size;
+	found->size = 0;
+	found->is_tree = 0;
 	return 0;
 }
 
-static int list_tree(struct listing *all, const git_oid *id, struct known_folder *folder)
+static void close_tree(struct listing *all)
+{
+	struct open_tree *last = git_array_pop(all->open);
+
+	release_tree(&last->tree);
+	git_str_truncate(&all->path, last->length);
+}
+
+/* Adds the tree to those that are open, unless it is listed or known already. */
+static int open_tree(struct listing *all, const git_oid *id, struct known_folder *folder, size_t length)
 {
 	struct walk_object *obj;
-	struct known_folder *child;
+	struct open_tree *at;
 	git_tree tree;
-	size_t i, first, length;
 	int error;
 
 	if ((error = retrieve_object(&obj, all->pb, id)) < 0)
@@ -3031,63 +3069,106 @@ static int list_tree(struct listing *all, const git_oid *id, struct known_folder
 
 	/* (most trees of a commit are those of its parent: that is known before one is read) */
 	if (obj->is_tree && (obj->seen || obj->uninteresting))
-		return 0;
+		goto skip;
 
-	if ((error = read_tree(&tree, all->pb, id)) < 0)
+	if ((error = git_tree__check_depth(all->open.size)) < 0 ||
+	    (error = read_tree(&tree, all->pb, id, !all->pb->list_unchecked)) < 0)
 		return error;
 
 	/* (what was named as a blob that is there already) */
 	if (obj->uninteresting) {
 		release_tree(&tree);
-		return 0;
+		goto skip;
+	}
+
+	if ((at = git_array_alloc(all->open)) == NULL) {
+		release_tree(&tree);
+		return -1;
 	}
 
 	obj->seen = 1;
 	obj->is_tree = 1;
-	first = all->found.size;
+	at->tree = tree;
+	at->folder = folder;
+	at->next = 0;
+	at->first = all->found.size;
+	at->length = length;
 
-	if ((error = add_candidate(all, obj, NULL)) == 0)
-		error = read_folder(all, folder);
+	if ((error = add_candidate(all, obj, NULL)) < 0)
+		return error;
 
-	for (i = 0; !error && i < tree.entries.size; i++) {
-		const git_tree_entry *entry = git_array_get(tree.entries, i);
-		git_object_t type = git_tree_entry_type(entry);
+	all->found.ptr[at->first].size = git_odb_object_size(tree.odb_obj);
+	all->found.ptr[at->first].is_tree = 1;
+	return read_folder(all, folder);
 
-		/* (a submodule or something unknown: we don't want it) */
-		if (type != GIT_OBJECT_TREE && type != GIT_OBJECT_BLOB)
-			continue;
+skip:
+	git_str_truncate(&all->path, length);
+	return 0;
+}
 
-		if ((error = retrieve_object(&obj, all->pb, &entry->oid)) < 0)
-			break;
+/* The next entry of the tree that was opened last. */
+static int list_entry(struct listing *all, struct open_tree *at)
+{
+	const git_tree_entry *entry = git_array_get(at->tree.entries, at->next);
+	git_object_t type = git_tree_entry_type(entry);
+	struct known_folder *child = at->folder;
+	struct walk_object *obj;
+	size_t length = git_str_len(&all->path);
+	int error;
 
-		if (type == GIT_OBJECT_BLOB) {
-			if (obj->is_added || obj->uninteresting)
-				continue;
+	at->next++;
 
-			obj->is_added = 1;
-			error = add_candidate(all, obj, entry->filename);
-		} else {
-			if (obj->is_tree && (obj->seen || obj->uninteresting))
-				continue;
+	/* (a submodule or something unknown: we don't want it) */
+	if (type != GIT_OBJECT_TREE && type != GIT_OBJECT_BLOB)
+		return 0;
 
-			length = git_str_len(&all->path);
+	if ((error = retrieve_object(&obj, all->pb, &entry->oid)) < 0)
+		return error;
 
-			if ((error = git_str_putc(&all->path, '/')) == 0 &&
-			    (error = git_str_puts(&all->path, entry->filename)) == 0 &&
-			    (error = folder_in(&child, all, folder, entry->filename)) == 0)
-				error = list_tree(all, &entry->oid, child);
+	if (type == GIT_OBJECT_BLOB ? (obj->is_added || obj->uninteresting) :
+	    (obj->is_tree && (obj->seen || obj->uninteresting)))
+		return 0;
 
-			git_str_truncate(&all->path, length);
-		}
+	/* (when nothing is known, as in a clone, there is no folder to compare with) */
+	if (all->known.size && is_new_name(at->folder, entry->filename))
+		all->new_names++;
 
-		if (is_new_name(folder, entry->filename))
-			all->new_names++;
+	if (type == GIT_OBJECT_BLOB) {
+		obj->is_added = 1;
+		return add_candidate(all, obj, entry->filename);
 	}
 
-	release_tree(&tree);
+	if (all->known.size &&
+	    ((error = git_str_putc(&all->path, '/')) < 0 ||
+	     (error = git_str_puts(&all->path, entry->filename)) < 0 ||
+	     (error = folder_in(&child, all, at->folder, entry->filename)) < 0))
+		return error;
 
-	if (!error)
-		all->found.ptr[first].end = all->found.size;
+	/* (`at` may move with this) */
+	return open_tree(all, &entry->oid, child, length);
+}
+
+/*
+ * The candidates in the order of a walk that goes into each folder where it
+ * stands. A list and no function that calls itself: a worker's stack is small.
+ */
+static int list_tree(struct listing *all, const git_oid *id, struct known_folder *folder)
+{
+	int error = open_tree(all, id, folder, git_str_len(&all->path));
+
+	while (!error && all->open.size) {
+		struct open_tree *at = git_array_last(all->open);
+
+		if (at->next < at->tree.entries.size) {
+			error = list_entry(all, at);
+		} else {
+			all->found.ptr[at->first].end = all->found.size;
+			close_tree(all);
+		}
+	}
+
+	while (all->open.size)
+		close_tree(all);
 
 	return error;
 }
@@ -3183,6 +3264,7 @@ static void free_listing(struct listing *all)
 	git_str_dispose(&all->path);
 	git_array_clear(all->found);
 	git_array_clear(all->known);
+	git_array_clear(all->open);
 }
 
 /*
@@ -3227,13 +3309,90 @@ done:
 	return error;
 }
 
+/*
+ * Simple Git Desktop: README.md, patch 98. The tree of a commit that the walk has
+ * read. The walk doesn't look at the first line, and not for an author.
+ */
+static int tree_of_commit(git_oid *tree, git_packbuilder *pb, const git_oid *id)
+{
+	git_odb_object *object;
+	git_oid parent;
+	const char *at, *end;
+	int error;
+
+	if ((error = git_odb_read(&object, pb->odb, id)) < 0)
+		return error;
+
+	at = git_odb_object_data(object);
+	end = at + git_odb_object_size(object);
+
+	if (git_odb_object_type(object) == GIT_OBJECT_COMMIT &&
+	    git_object__parse_oid_header(tree, &at, end, "tree ", pb->oid_type) == 0) {
+		while (git_object__parse_oid_header(&parent, &at, end, "parent ", pb->oid_type) == 0)
+			/* the next line */;
+
+		if (git__prefixncmp(at, end - at, "author ") == 0) {
+			git_odb_object_free(object);
+			return 0;
+		}
+	}
+
+	git_odb_object_free(object);
+	git_error_set(GIT_ERROR_OBJECT, "failed to parse bad commit object");
+	return GIT_EINVALID;
+}
+
+GIT_HASHMAP_OID_FUNCTIONS(git_revwalk_oidmap, GIT_HASHMAP_INLINE, git_commit_list_node *);
+
+/*
+ * Simple Git Desktop: README.md, patch 98. The walk ended with `error` at a commit
+ * that it could not read, and its words needn't say which. When a good copy of it
+ * is found, that is in the cache from now on.
+ */
+static int find_damaged_commit(git_packbuilder *pb, git_revwalk *walk, int error)
+{
+	git_hashmap_iter_t iter = GIT_HASHMAP_ITER_INIT;
+	git_commit_list_node *node;
+	git_odb_object *object;
+	git_error *said;
+	int found = 0;
+
+	if (git_error_save(&said) < 0)
+		return error;
+
+	while (git_revwalk_oidmap_iterate(&iter, NULL, &node, &walk->commits) == 0) {
+		if (node->parsed)
+			continue;
+
+		if ((found = git_odb__read_once(&object, pb->odb, &node->oid)) == GIT_ENOTFOUND)
+			continue;
+
+		if (found < 0) {
+			found = git_odb__read_any_copy(&object, pb->odb, &node->oid);
+			if (!found)
+				git_odb_object_free(object);
+			break;
+		}
+
+		git_odb_object_free(object);
+	}
+
+	if (found < 0 && found != GIT_ENOTFOUND) {
+		git_error_free(said);
+		return found;
+	}
+
+	git_error_restore(said);
+	return error;
+}
+
 int git_packbuilder_insert_walk(git_packbuilder *pb, git_revwalk *walk)
 {
 	struct listing all = { pb };
 	struct known_folder *root;
 	git_array_t(struct walk_object *) commits = GIT_ARRAY_INIT;
 	struct walk_object *obj, **at;
-	git_commit *commit;
+	git_odb_object *object;
 	git_oid id;
 	size_t i;
 	int error;
@@ -3272,8 +3431,11 @@ int git_packbuilder_insert_walk(git_packbuilder *pb, git_revwalk *walk)
 		*at = obj;
 	}
 
-	if (error != GIT_ITEROVER)
+	if (error != GIT_ITEROVER) {
+		if (pb->list_any_copy && error != GIT_ENOTFOUND && error != GIT_EUSER)
+			error = find_damaged_commit(pb, walk, error);
 		goto done;
+	}
 
 	for (i = 0; i < commits.size; i++) {
 		obj = commits.ptr[i];
@@ -3284,13 +3446,8 @@ int git_packbuilder_insert_walk(git_packbuilder *pb, git_revwalk *walk)
 		obj->seen = 1;
 
 		if ((error = add_candidate(&all, obj, NULL)) < 0 ||
-		    (error = git_commit_lookup(&commit, pb->repo, &obj->id)) < 0)
-			goto done;
-
-		error = list_tree(&all, git_commit_tree_id(commit), root);
-		git_commit_free(commit);
-
-		if (error < 0)
+		    (error = tree_of_commit(&id, pb, &obj->id)) < 0 ||
+		    (error = list_tree(&all, &id, root)) < 0)
 			goto done;
 	}
 
@@ -3302,9 +3459,23 @@ int git_packbuilder_insert_walk(git_packbuilder *pb, git_revwalk *walk)
 		struct candidate *found = &all.found.ptr[i];
 
 		if (found->obj->uninteresting) {
-			i = found->end;
+			size_t end = found->end;
+
+			/* (these are not sent, but what they list was left out of other trees) */
+			for (; !error && pb->list_unchecked && i < end; i++) {
+				found = &all.found.ptr[i];
+
+				if (found->is_tree &&
+				    (error = git_odb__read_once(&object, pb->odb, &found->obj->id)) == 0)
+					git_odb_object_free(object);
+			}
+
+			i = end;
 		} else {
-			error = insert_with_hash(pb, &found->obj->id, found->hash);
+			git_rawobj tree = { NULL, found->size, GIT_OBJECT_TREE };
+
+			error = insert_with_hash(pb, &found->obj->id, found->hash,
+				found->is_tree ? &tree : NULL);
 			i++;
 		}
 	}

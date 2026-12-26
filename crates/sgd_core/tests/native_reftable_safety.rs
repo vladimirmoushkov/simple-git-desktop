@@ -583,6 +583,16 @@ fn a_batch_that_stops_between_the_stores_says_what_is_written() {
     let mut turn = 0;
     while partly < 3 && turn < 5_000 {
         turn += 1;
+        // (macOS can keep the lock's name after it was renamed, see `native_left_lock_names.rs`: to the thread below that would
+        // be a lock before the write has one)
+        if shared_lock.exists() {
+            let list = shared_lock.with_extension("");
+            println!("turn {turn}: the system kept the name of a lock that nobody holds");
+            assert!(cfg!(target_os = "macos") && locks_in(&store_of(&main)).is_empty(), "turn {turn}");
+            let other = list.with_extension("other");
+            std::fs::hard_link(&list, &other).and_then(|()| std::fs::remove_file(&other)).unwrap();
+            assert!(!shared_lock.exists(), "turn {turn}");
+        }
         let (old, new) = (ids[(turn - 1) % ids.len()], ids[turn % ids.len()]);
         let (before, lines) = (own_list(), head_log());
         let edits = [

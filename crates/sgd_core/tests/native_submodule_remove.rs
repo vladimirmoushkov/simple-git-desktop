@@ -524,6 +524,228 @@ fn a_step_that_fails_puts_everything_back() {
     }
 }
 
+/// Where the submodule's folder is while it is set aside.
+fn set_aside_in(dir: &Path) -> Vec<PathBuf> {
+    let found = std::fs::read_dir(dir.join(".git")).unwrap().map(|entry| entry.unwrap().path());
+    found.filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("sgd-removed-")).collect()
+}
+
+/// Removes `PATH`, of which `confirmed` files are known to be lost, while `meanwhile` runs at the step. It gets the folder
+/// where it is at that moment.
+fn remove_while(dir: &Path, confirmed: usize, step: &str, meanwhile: fn(&Path)) -> anyhow::Result<Vec<String>> {
+    let hit = std::rc::Rc::new(std::cell::Cell::new(false));
+    let (seen, name, at) = (hit.clone(), format!("submodule-remove:{step}"), dir.to_path_buf());
+    set_failpoint(Some(Box::new(move |now| {
+        if now == name {
+            seen.set(true);
+            meanwhile(&set_aside_in(&at).pop().unwrap_or_else(|| at.join(PATH)));
+        }
+        None
+    })));
+    let outcome = native().remove_submodule(&location(dir), PATH, confirmed);
+    set_failpoint(None);
+    assert!(hit.get(), "{step}: the step was not reached");
+    outcome
+}
+
+/// A program that has a file open, or works in the folder, writes on after the folder was counted and set aside. Git 2.56.1
+/// deletes such an edit without a word. Here the folder is counted again before the index is written: everything is put
+/// back, and the answer names what is new.
+#[test]
+fn what_changes_while_the_folder_is_set_aside_is_named_and_kept() {
+    type Edit = fn(&Path);
+    let edits: [(&str, usize, &str, Edit); 9] = [
+        ("a tracked file", 1, "consent: o.txt.", |sub| write(sub, "o.txt", "EDIT\n")),
+        ("a new file", 1, "consent: folder/new.txt.", |sub| write(sub, "folder/new.txt", "EDIT\n")),
+        ("another file than the confirmed one", 1, "consent: o.txt.", |sub| {
+            std::fs::remove_file(sub.join("mine.txt")).unwrap();
+            write(sub, "o.txt", "EDIT\n");
+        }),
+        ("fewer than were confirmed", 4, "consent: o.txt.", |sub| write(sub, "o.txt", "EDIT\n")),
+        ("a file of the submodule inside", 1, "consent: deep/inner/i.txt.", |sub| {
+            write(sub, "deep/inner/i.txt", "EDIT\n")
+        }),
+        ("a new file there", 1, "consent: deep/inner/new.txt.", |sub| write(sub, "deep/inner/new.txt", "EDIT\n")),
+        ("a file in the place of the submodule inside", 1, "consent: deep/inner.", |sub| {
+            std::fs::remove_dir_all(sub.join("deep/inner")).unwrap();
+            write(sub, "deep/inner", "EDIT\n");
+        }),
+        ("a deleted file that is there again", 2, "consent: gone.txt.", |sub| write(sub, "gone.txt", "EDIT\n")),
+        ("seven files", 1, "a4.txt, 2 more.", |sub| (0..7).for_each(|n| write(sub, &format!("a{n}.txt"), "EDIT\n"))),
+    ];
+    let mut failures = Vec::new();
+    for (label, confirmed, word, edit) in edits {
+        for step in ["aside", "edit-0", "edit-2", "index"] {
+            let run = || {
+                let t = twins("sub_remove_again", |dir| {
+                    let sub = dir.join(PATH);
+                    if label.starts_with("a deleted file") {
+                        write(&sub, "gone.txt", "gone\n");
+                        commit_all(&sub, T0 + 9);
+                        std::fs::remove_file(sub.join("gone.txt")).unwrap();
+                        git_ok(dir, &["add", PATH]);
+                        git_dated_ok(dir, T0 + 10, &["commit", "-q", "-m", "more"]);
+                    }
+                    write(&sub, "mine.txt", "mine\n");
+                });
+                // (what a removal that changes nothing but the edit leaves)
+                copy(&t.ours, &t.sb.path("right"));
+                edit(&t.sb.path("right").join(PATH));
+                let error = remove_while(&t.ours, confirmed, step, edit).expect_err("it was removed");
+                let after = bytes(&t.ours);
+                let right = bytes(&t.sb.path("right"));
+                let is_new = |line: &&String| right.contains(line) || !line.starts_with(".git/objects/");
+                assert_lines(&after.iter().filter(is_new).cloned().collect::<Vec<_>>(), &right, "not put back");
+                let error = format!("{error:#}");
+                assert!(error.contains(word) && error.contains("Nothing was changed"), "{error}");
+                git_ok(&t.ours.join(PATH), &["status"]);
+            };
+            if let Err(cause) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+                let why = cause.downcast_ref::<String>().cloned().unwrap_or_default();
+                failures.push(format!("{label}, {step}: {}", why.chars().take(600).collect::<String>()));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} cases failed:\n{}", failures.len(), failures.join("\n=====\n"));
+}
+
+/// The second count sees what the first one saw, whatever the folder holds: nothing is taken for new because its repository
+/// says that the folder is elsewhere.
+#[test]
+fn a_folder_that_did_not_change_is_removed_whatever_it_holds() {
+    type Step = fn(&Path);
+    let cases: [(&str, Step); 8] = [
+        ("edits in both, staged, deleted, untracked and ignored files", |sub| {
+            write(sub, "o.txt", "edited\n");
+            write(sub, "staged.txt", "staged\n");
+            git_ok(sub, &["add", "staged.txt"]);
+            write(sub, "folder/new.txt", "x\n");
+            write(sub, "build.log", "x\n");
+            std::fs::remove_file(sub.join("deep/inner/i.txt")).unwrap();
+            write(sub, "deep/inner/new.txt", "x\n");
+        }),
+        ("another commit in the submodule inside", |sub| {
+            write(sub, "deep/inner/new.txt", "x\n");
+            commit_all(&sub.join("deep/inner"), T0 + 9);
+        }),
+        ("the submodule inside out of the index, its folder there", |sub| {
+            git_ok(sub, &["rm", "-q", "--cached", "deep/inner"]);
+        }),
+        ("the submodule inside not checked out", |sub| {
+            git_ok(sub, &["submodule", "--quiet", "deinit", "--force", "deep/inner"]);
+            write(sub, "deep/inner/mine.txt", "x\n");
+        }),
+        ("the folder of the submodule inside gone", |sub| std::fs::remove_dir_all(sub.join("deep/inner")).unwrap()),
+        ("a file that Git was told not to look at", |sub| {
+            git_ok(sub, &["update-index", "--assume-unchanged", "o.txt"]);
+            write(sub, "o.txt", "edited\n");
+        }),
+        ("rules in the repository and attributes in the folder", |sub| {
+            let git_dir = PathBuf::from(git_ok(sub, &["rev-parse", "--absolute-git-dir"]).trim());
+            write(&git_dir, "info/exclude", "*.tmp\n");
+            write(sub, "a.tmp", "x\n");
+            write(sub, ".gitattributes", "*.txt text eol=crlf\n");
+            write(sub, "o.txt", "one\r\n");
+        }),
+        ("not checked out, with files in it", |sub| {
+            let dir = sub.parent().unwrap().parent().unwrap();
+            git_ok(dir, &["submodule", "--quiet", "deinit", "--force", PATH]);
+            write(sub, "folder/mine.txt", "x\n");
+        }),
+    ];
+    let mut failures = Vec::new();
+    for (label, before) in cases {
+        let t = twins("sub_remove_same", |dir| before(&dir.join(PATH)));
+        match remove(&native(), &t.ours, PATH) {
+            Ok(notes) if notes.is_empty() && !t.ours.join(PATH).exists() && set_aside_in(&t.ours).is_empty() => {}
+            other => failures.push(format!("{label}: {other:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "{} cases failed:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// An editor that saves by writing a new file and renaming it works with the path, so its file comes to the old place after
+/// the folder was set aside. (Git 2.56.1 leaves such a file too, and its `git rm` then refuses with the rest gone.)
+#[test]
+fn what_is_put_at_the_old_path_meanwhile_is_never_deleted() {
+    fn save(dir: &Path) {
+        write(dir, "libs/one/o.txt.new", "EDIT\n");
+        std::fs::rename(dir.join("libs/one/o.txt.new"), dir.join("libs/one/o.txt")).unwrap();
+    }
+    fn a_file(dir: &Path) {
+        write(dir, PATH, "EDIT\n");
+    }
+    // the folder from the `.git/sgd-removed-...` that a step is given
+    fn checkout(aside: &Path) -> &Path {
+        aside.parent().unwrap().parent().unwrap()
+    }
+    type Edit = fn(&Path);
+    let places: [(&str, &str, Edit, Edit); 2] = [
+        (
+            "a folder",
+            "libs/one/o.txt",
+            |aside| save(checkout(aside)),
+            |aside| {
+                save(checkout(aside));
+                write(aside, "o.txt", "OPEN\n");
+            },
+        ),
+        (
+            "a file",
+            PATH,
+            |aside| a_file(checkout(aside)),
+            |aside| {
+                a_file(checkout(aside));
+                write(aside, "o.txt", "OPEN\n");
+            },
+        ),
+    ];
+    for (label, file, alone, with_an_edit) in places {
+        for step in ["edit-0", "index"] {
+            // nothing else is new: the removal is done, and the file stays
+            let t = twins("sub_remove_saved", |_| {});
+            let notes = remove_while(&t.ours, 0, step, alone).unwrap();
+            assert!(notes.len() == 1 && notes[0].contains("at libs/one again"), "{label}, {step}: {notes:?}");
+            assert_eq!(std::fs::read_to_string(t.ours.join(file)).unwrap(), "EDIT\n", "{label}, {step}");
+            assert!(set_aside_in(&t.ours).is_empty(), "{label}, {step}");
+            assert_eq!(git_ok(&t.ours, &["ls-files", PATH]), "", "{label}, {step}");
+
+            // the folder has an edit of its own, and cannot go back: both are whole, and the answer says where it is
+            let t = twins("sub_remove_saved_both", |_| {});
+            let index = git_ok(&t.ours, &["ls-files", "--stage"]);
+            let settings = |dir: &Path| {
+                [".git/config", ".gitmodules", ".git/modules/first/config"]
+                    .map(|file| std::fs::read(dir.join(file)).unwrap())
+            };
+            let before = settings(&t.ours);
+            let error = format!("{:#}", remove_while(&t.ours, 0, step, with_an_edit).unwrap_err());
+            let aside = set_aside_in(&t.ours);
+            assert_eq!(aside.len(), 1, "{label}, {step}: {error}");
+            assert!(error.contains(aside[0].file_name().unwrap().to_str().unwrap()), "{label}, {step}: {error}");
+            assert!(
+                error.contains("consent: o.txt.") && error.contains("has put something"),
+                "{label}, {step}: {error}"
+            );
+            assert!(!error.contains("Nothing was changed"), "{label}, {step}: {error}");
+            assert_eq!(std::fs::read_to_string(t.ours.join(file)).unwrap(), "EDIT\n", "{label}, {step}");
+            assert_eq!(std::fs::read_to_string(aside[0].join("o.txt")).unwrap(), "OPEN\n", "{label}, {step}");
+            assert!(aside[0].join("deep/inner/i.txt").exists(), "{label}, {step}");
+            assert_eq!(git_ok(&t.ours, &["ls-files", "--stage"]), index, "{label}, {step}");
+            assert!(settings(&t.ours) == before, "{label}, {step}: the settings are not as they were");
+        }
+    }
+
+    // an empty folder there is in nobody's way
+    let t = twins("sub_remove_empty", |_| {});
+    let error = remove_while(&t.ours, 0, "index", |aside| {
+        std::fs::create_dir(checkout(aside).join(PATH)).unwrap();
+        write(aside, "o.txt", "OPEN\n");
+    });
+    assert!(format!("{:#}", error.unwrap_err()).contains("Nothing was changed"));
+    assert_eq!(std::fs::read_to_string(t.ours.join("libs/one/o.txt")).unwrap(), "OPEN\n");
+    assert!(set_aside_in(&t.ours).is_empty());
+}
+
 /// What cannot be deleted at the end is a notice: the removal is done, and the next one names what is still there.
 #[test]
 fn a_folder_that_cannot_be_deleted_is_named_and_the_removal_is_done() {
@@ -950,4 +1172,11 @@ fn an_edit_that_no_time_tells_is_counted_and_kept() {
     assert!(engine.status(&location(&sub)).unwrap().changes.is_empty(), "Git LFS: the premise");
     assert_eq!(engine.count_lost_with_submodule(&at, PATH).unwrap(), 1, "Git LFS");
     refused(&t.ours, "Git LFS", "1 files would be lost, not 0", || engine.remove_submodule(&at, PATH, 0));
+    // and one that is edited while the folder is set aside
+    write(&sub, "a.bin", "hello\n");
+    let error = remove_while(&t.ours, 0, "index", |sub| write(sub, "a.bin", "HELLO\n")).unwrap_err();
+    assert!(format!("{error:#}").contains("consent: a.bin."), "Git LFS: {error:#}");
+    assert_eq!(std::fs::read_to_string(sub.join("a.bin")).unwrap(), "HELLO\n", "Git LFS");
+    write(&sub, "a.bin", "hello\n");
+    assert_eq!(engine.remove_submodule(&at, PATH, 0).unwrap(), Vec::<String>::new(), "Git LFS");
 }

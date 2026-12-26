@@ -14,7 +14,7 @@ pub fn locate(checkout: &Path) -> Option<RepositoryLocation> {
     let git_directory = if dot_git.is_dir() {
         dot_git
     } else if dot_git.is_file() {
-        let text = std::fs::read_to_string(&dot_git).ok()?;
+        let text = crate::held_file::read_to_string(&dot_git).ok()?;
         let text = text.trim_end_matches(['\r', '\n']);
         let target = text.strip_prefix("gitdir: ")?;
         if text.contains('\n') {
@@ -31,7 +31,7 @@ pub fn locate(checkout: &Path) -> Option<RepositoryLocation> {
     let mut common = git_directory.clone();
     let common_file = git_directory.join("commondir");
     if common_file.is_file() {
-        let text = std::fs::read_to_string(&common_file).ok()?;
+        let text = crate::held_file::read_to_string(&common_file).ok()?;
         let text = text.trim_end_matches(['\r', '\n']);
         if text.is_empty() || text.contains('\n') {
             return None;

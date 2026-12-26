@@ -683,7 +683,8 @@ fn writes(trace: &Path) -> (usize, usize) {
 
 /// Pushes of 1 and 100 objects to a repository that has the rest, and of all of `SGD_PUSH_FROM` (bare repositories) to an empty
 /// one, by Git, by this build and, with `SGD_PUSH_OTHER=<this program of another build>`, by that one, in turns. The objects are
-/// loose or in one pack; `SGD_PUSH_WAYS` (http,https,ssh,file), `SGD_PUSH_DELAYS` (milliseconds each way: 0), `SGD_PUSH_ROUNDS` (5).
+/// loose or in one pack (`SGD_PUSH_KINDS`); `SGD_PUSH_WAYS` (http,https,ssh,file), `SGD_PUSH_DELAYS` (milliseconds each way: 0),
+/// `SGD_PUSH_ROUNDS` (5). With `SGD_PUSH_ONTO=<repository>` only its branch `one` goes, to a server that has its branch `tip`.
 /// Printed: median, least and most seconds, the engine's peak memory in MB, and, when `strace` is there, how many times the
 /// line was written to, with how many bytes. The time of Git is that of its process, the engine's that of the call:
 /// `start` is the time of `git --version` in the same turns, the median, to take off.
@@ -736,11 +737,26 @@ fn where_the_time_of_a_push_goes() {
         cases.push((name, work, None));
     }
 
+    // a repository with the branches `tip`, which the server has, and `one`, which goes: only this case then
+    if let Some(from) = std::env::var_os("SGD_PUSH_ONTO") {
+        cases.clear();
+        let (there, work) = (scratch.path("there"), scratch.path("one"));
+        for (branch, to) in [("tip", &there), ("one", &work)] {
+            let from = from.to_str().unwrap();
+            run_git(
+                &scratch.dir,
+                &["clone", "--quiet", "--no-checkout", "--single-branch", "-b", branch, from, to.to_str().unwrap()],
+            );
+            run_git(to, &["branch", "-M", "main"]);
+        }
+        cases.push(("one".to_string(), work, Some(there)));
+    }
+
     println!("{}", run_git(&base, &["--version"]));
     println!(
         "PUSH|objects|kind  |way  |delay|who   |  median (least-most)      |start|peak MB|writes|bytes a write|load"
     );
-    for kind in ["loose", "packed"] {
+    for kind in list("SGD_PUSH_KINDS", "loose,packed") {
         for (name, work, before) in &cases {
             if kind == "packed" {
                 run_git(work, &["repack", "-a", "-d", "-q"]);

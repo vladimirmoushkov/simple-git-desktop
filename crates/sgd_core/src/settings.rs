@@ -199,8 +199,9 @@ impl Git {
         }
         let url = remote_url_with_account(&remote.url, &remote.account)?;
         if self.is_native() {
+            let name = self.remote_name(location, &remote.name, add);
             return self.in_write_lock(location, WriteKind::SaveRemote, &Cancel::new(), None, || {
-                crate::native_remote_config::save_remote(self, location, &remote.name, &url, add)
+                crate::native_remote_config::save_remote(self, location, &name, &url, add)
             });
         }
         let args = ["remote", if add { "add" } else { "set-url" }, "--", &remote.name, &url];

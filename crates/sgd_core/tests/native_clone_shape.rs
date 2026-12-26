@@ -217,7 +217,7 @@ fn references(clone: &Path) -> Vec<(String, String)> {
 #[test]
 fn the_references_of_a_clone_are_gits_byte_for_byte() {
     type Change = fn(&Sandbox, &Path);
-    let cases: [(&str, Change); 7] = [
+    let cases: [(&str, Change); 8] = [
         ("few", |_, _| {}),
         ("every_kind", |sandbox, server| {
             run(server, &["tag", "light"]);
@@ -242,6 +242,23 @@ fn the_references_of_a_clone_are_gits_byte_for_byte() {
                 _ => format!("create refs/tags/annotated/{n} {}\n", tag.trim()),
             };
             common::run_input(server, &(0..3000).map(line).collect::<String>(), &["update-ref", "--stdin"]);
+        }),
+        // (as many tag objects, also of tags, folders and files)
+        ("many_objects", |_, server| {
+            let [commit, folder, file] =
+                ["HEAD", "HEAD^{tree}", "HEAD:a.txt"].map(|name| run(server, &["rev-parse", name]));
+            let mut import = String::new();
+            for n in 1..=1500 {
+                let on = match n % 5 {
+                    0 => folder.trim().to_string(),
+                    1 => file.trim().to_string(),
+                    2 => commit.trim().to_string(),
+                    _ => format!(":{}", n - 1),
+                };
+                let who = "tagger T <t@example.com> 1700000000 +0000";
+                import += &format!("tag objects/{n}\nmark :{n}\nfrom {on}\n{who}\ndata 2\nm\n\n");
+            }
+            common::run_input(server, &import, &["fast-import", "--quiet"]);
         }),
         // (the branch at the same commit is taken for the remote's, as Git does with this protocol)
         ("detached_at_a_branch", |_, server| _ = run(server, &["checkout", "--quiet", "--detach"])),

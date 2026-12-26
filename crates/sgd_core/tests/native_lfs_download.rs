@@ -191,11 +191,18 @@ struct Case {
     server: Server,
 }
 
+/// Every test here begins with this. A submodule is cloned from a folder, which Git and the engine allow only by the global
+/// configuration.
+fn sandbox(name: &str) -> Sandbox {
+    common::begin_with("[protocol \"file\"]\n\tallow = always\n");
+    Sandbox::new(name)
+}
+
 /// The server has the large files of `side`, two of which have one content; `main` has none.
 fn case(name: &str) -> Case {
+    let sandbox = sandbox(name);
     let version = common::command().args(["lfs", "version"]).output();
     assert!(version.is_ok_and(|out| out.status.success()), "git-lfs is needed on the PATH for these tests");
-    let sandbox = Sandbox::new(name);
     let seed = sandbox.init("seed");
     uses_git_lfs(&seed);
     sandbox.write(&seed, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
@@ -1835,4 +1842,995 @@ fn a_rule_that_comes_and_goes_within_the_list_stops_at_its_commit() {
     assert!(done.stop.is_none(), "{}", done.message);
     assert_eq!(run(&ours, &["log", "-3", "--format=%s"]), "c3\nc2\nc1\n");
     assert_eq!(std::fs::read(ours.join("folder/x.dat")).unwrap(), big(3, 40_000));
+}
+
+/// `a.bin` has another content on `main` than on `side`, and the server has both.
+fn conflict_case(name: &str) -> Case {
+    let case = case(name);
+    case.sandbox.write_bytes(&case.seed, "a.bin", &big(21, 2_000_000));
+    case.sandbox.commit(&case.seed, "main's");
+    for (name, bytes) in stored(&case.seed) {
+        case.server.with(|shared| shared.objects.insert(name.rsplit('/').next().unwrap().to_string(), Arc::new(bytes)));
+    }
+    case
+}
+
+/// A clone without any content, stopped at the conflict in `a.bin` by Git: `command` is `merge` or `cherry-pick`.
+fn stopped_without_contents(case: &Case, name: &str, command: &str) -> PathBuf {
+    let folder = case.clone(name);
+    run(&folder, &["branch", "--quiet", "side", "origin/side"]);
+    let plain = ["-c", "filter.lfs.process=", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.clean="];
+    let mut git = common::command();
+    git.current_dir(&folder).args(plain).args(["-c", "filter.lfs.required=false", command, "side"]);
+    assert!(!git.output().unwrap().status.success(), "the premise: a conflict");
+    assert!(run(&folder, &["status", "--porcelain"]).contains("AA a.bin"));
+    let _ = std::fs::remove_dir_all(folder.join(".git/lfs/objects"));
+    folder
+}
+
+type Told<'a> = Option<&'a dyn Fn(Progress)>;
+type Commands = &'static [&'static [&'static str]];
+type WayOut = (&'static str, &'static str, Commands, End, Vec<u8>);
+type End = fn(&Git, &Path, Told<'_>, &Cancel) -> anyhow::Result<Vec<String>>;
+
+/// The ways out of a conflict: how it began, Git's commands, the engine's, and whose content `a.bin` has then.
+fn ends() -> [WayOut; 5] {
+    let (mains, sides) = (big(21, 2_000_000), big(1, 3_000_000));
+    [
+        (
+            "abort",
+            "merge",
+            &[&["merge", "--abort"]],
+            |git, at, told, cancel| git.abort_merge(&git.open(at)?, &[], told, cancel),
+            mains.clone(),
+        ),
+        (
+            "ours",
+            "merge",
+            &[&["checkout", "--ours", "--", "a.bin"], &["add", "a.bin"]],
+            |git, at, told, cancel| {
+                let side = sgd_core::ConflictSide::Ours;
+                git.take_conflict_side_with_progress(&git.open(at)?, "a.bin", side, told, cancel)
+            },
+            mains.clone(),
+        ),
+        (
+            "theirs",
+            "merge",
+            &[&["checkout", "--theirs", "--", "a.bin"], &["add", "a.bin"]],
+            |git, at, told, cancel| {
+                let side = sgd_core::ConflictSide::Theirs;
+                git.take_conflict_side_with_progress(&git.open(at)?, "a.bin", side, told, cancel)
+            },
+            sides,
+        ),
+        (
+            "abort a pick",
+            "cherry-pick",
+            &[&["cherry-pick", "--abort"]],
+            |git, at, told, cancel| git.abort_cherry_pick_noticing(&git.open(at)?, told, cancel),
+            mains.clone(),
+        ),
+        (
+            "skip",
+            "cherry-pick",
+            &[&["cherry-pick", "--skip"]],
+            |git, at, told, cancel| Ok(git.skip_cherry_pick(&git.open(at)?, told, cancel)?.notices),
+            mains,
+        ),
+    ]
+}
+
+/// Whether the end of a conflict is still to come, and everything that one that stops leaves as it was.
+fn conflict_state(folder: &Path) -> (State, Vec<Option<Vec<u8>>>) {
+    let names = ["MERGE_HEAD", "MERGE_MSG", "CHERRY_PICK_HEAD", "ORIG_HEAD", "AUTO_MERGE"];
+    (state(folder), names.iter().map(|name| std::fs::read(folder.join(".git").join(name)).ok()).collect())
+}
+
+#[test]
+fn the_end_of_a_conflict_downloads_what_git_lfs_downloads() {
+    let case = conflict_case("lfs_download_conflict");
+    for (what, command, theirs_by, end, content) in ends() {
+        let name = what.replace(' ', "-");
+        let theirs = stopped_without_contents(&case, &format!("{name}-theirs"), command);
+        let ours = stopped_without_contents(&case, &format!("{name}-ours"), command);
+        for by_git in theirs_by {
+            run(&theirs, by_git);
+        }
+        case.server.asked();
+        let notices = end(&engine(), &ours, None, &Cancel::new()).unwrap();
+        assert_eq!(notices, Vec::<String>::new(), "{what}");
+        assert!(std::fs::read(ours.join("a.bin")).unwrap() == content, "{what}");
+        assert!(files(&ours) == files(&theirs), "{what}: the files differ");
+        assert_eq!(run(&ours, &["ls-files", "--stage"]), run(&theirs, &["ls-files", "--stage"]), "{what}");
+        assert_eq!(run(&ours, &["status", "--porcelain"]), run(&theirs, &["status", "--porcelain"]), "{what}");
+        assert_eq!(batches(&case.server.asked()).len(), 1, "{what}");
+    }
+}
+
+/// No server keeps a person in a conflict: the file gets its pointer, and the notice says why.
+#[test]
+fn a_conflict_ends_also_when_the_download_fails() {
+    let case = conflict_case("lfs_download_conflict_fails");
+    type Trouble = (&'static str, fn(&Case), &'static str);
+    let faults: [Trouble; 3] = [
+        (
+            "not-there",
+            |case| {
+                let objects: Vec<String> = case.server.with(|shared| shared.objects.keys().cloned().collect());
+                case.server.with(|shared| shared.faults.extend(objects.into_iter().map(|oid| (oid, Fault::NotThere))));
+            },
+            "could not be downloaded from",
+        ),
+        ("sign-in", |case| case.server.with(|shared| shared.asks_for_a_sign_in = true), "asks for a sign-in"),
+        ("nobody", |_| {}, "the connection to it was lost"),
+    ];
+    for (fault, set, words) in faults {
+        set(&case);
+        for (what, command, _, end, _) in ends() {
+            let ours = stopped_without_contents(&case, &format!("{fault}-{}", what.replace(' ', "-")), command);
+            if fault == "nobody" {
+                run(&ours, &["remote", "set-url", "origin", "http://127.0.0.1:1/r.git"]);
+            }
+            let notices =
+                end(&engine(), &ours, None, &Cancel::new()).unwrap_or_else(|e| panic!("{fault} {what}: {e:#}"));
+            let said = notices.join("\n");
+            assert!(
+                said.contains("a.bin") && said.contains(words) && said.contains("Download LFS files"),
+                "{fault} {what}: {said}"
+            );
+            assert!(!said.to_lowercase().contains("nothing was changed"), "{fault} {what}: {said}");
+            assert!(text(&ours.join("a.bin")).len() > 1);
+            let there = std::fs::read_to_string(ours.join("a.bin")).unwrap();
+            assert!(there.starts_with("version https://git-lfs") && !there.contains("<<<<"), "{fault} {what}: {there}");
+            assert!(!run(&ours, &["status", "--porcelain"]).contains("AA "), "{fault} {what}");
+        }
+        case.server.with(|shared| {
+            shared.faults.clear();
+            shared.asks_for_a_sign_in = false;
+        });
+    }
+}
+
+#[test]
+fn a_cancel_in_the_download_leaves_the_conflict_as_it_was() {
+    let case = conflict_case("lfs_download_conflict_cancel");
+    for (what, command, _, end, content) in ends() {
+        let ours = stopped_without_contents(&case, &what.replace(' ', "-"), command);
+        let objects: Vec<String> = case.server.with(|shared| shared.objects.keys().cloned().collect());
+        case.server.with(|shared| shared.faults.extend(objects.into_iter().map(|oid| (oid, Fault::Stalls))));
+        let before = conflict_state(&ours);
+        let cancel = Cancel::new();
+        let stop = cancel.clone();
+        let told = move |progress: Progress| {
+            if progress.phase == Progress::LARGE_FILES && progress.percent.is_some_and(|percent| percent > 0) {
+                stop.cancel();
+            }
+        };
+        let error = end(&engine(), &ours, Some(&told), &cancel).expect_err("cancelled");
+        assert!(sgd_core::is_cancelled(&error), "{what}: {error:#}");
+        assert!(before == conflict_state(&ours), "{what}: something changed");
+        case.server.with(|shared| shared.faults.clear());
+        end(&engine(), &ours, None, &Cancel::new()).unwrap();
+        assert!(std::fs::read(ours.join("a.bin")).unwrap() == content, "{what}");
+    }
+}
+
+/// The way back from a switch that stopped halfway, in a clone whose own large file was never downloaded.
+#[test]
+fn the_way_back_from_a_stopped_switch_needs_no_server() {
+    let case = conflict_case("lfs_download_way_back");
+    // before the index is saved, and after it
+    let steps = ["worktree:index", "switch:head"];
+    for (step, is_there) in steps.iter().flat_map(|step| [(*step, true), (*step, false)]) {
+        let ours = case.clone(&format!("{}-{is_there}", step.replace(':', "-")));
+        let git = engine();
+        let before = files(&ours);
+        sgd_core::native_write::set_failpoint(Some(Box::new(move |now| (now == step).then_some(false))));
+        let stopped = switch(&git, &ours);
+        sgd_core::native_write::set_failpoint(None);
+        let error = format!("{:#}", stopped.expect_err("it stops halfway"));
+        let at = git.open(&ours).unwrap();
+        assert!(git.stopped_switch(&at, &Cancel::new()).unwrap().is_some(), "the premise: {error}");
+        assert!(std::fs::read(ours.join("a.bin")).unwrap() == big(1, 3_000_000), "the premise: {error}");
+        if !is_there {
+            run(&ours, &["remote", "set-url", "origin", "http://127.0.0.1:1/r.git"]);
+        }
+        let said = git.leave_stopped_switch(&at, &Cancel::new()).unwrap().join("\n");
+        assert_eq!(run(&ours, &["status", "--porcelain"]), "", "{said}");
+        if is_there {
+            assert!(std::fs::read(ours.join("a.bin")).unwrap() == big(21, 2_000_000), "{said}");
+        } else {
+            assert!(files(&ours) == before && said.contains("a.bin") && said.contains("Download LFS files"), "{said}");
+        }
+    }
+}
+
+/// An abort stopped after its first file, and the content of the next one is gone since: the second try downloads that,
+/// and doesn't take the first file for a change of the person's.
+#[test]
+fn the_second_try_of_an_abort_downloads_what_is_not_here() {
+    let case = conflict_case("lfs_download_second_abort");
+    let ours = case.clone("ours");
+    run(&ours, &["branch", "--quiet", "side", "origin/side"]);
+    // (clean in the merge, and before a.bin in the order of the paths)
+    run(&ours, &["checkout", "--quiet", "side"]);
+    std::fs::write(ours.join("a-first.txt"), "side's\n").unwrap();
+    run(&ours, &["add", "a-first.txt"]);
+    run(&ours, &["commit", "--quiet", "-m", "first"]);
+    run(&ours, &["checkout", "--quiet", "main"]);
+    std::fs::write(ours.join("a-first.txt"), "main's\n").unwrap();
+    std::fs::write(ours.join("b-main.txt"), "main's\n").unwrap();
+    run(&ours, &["add", "."]);
+    run(&ours, &["commit", "--quiet", "-m", "main's first"]);
+    let mut git = common::command();
+    git.current_dir(&ours).args(["merge", "side"]);
+    assert!(!git.output().unwrap().status.success(), "the premise: a conflict");
+    // the merge's own result for a file without a conflict, which the abort takes back
+    std::fs::write(ours.join("b-main.txt"), "merged\n").unwrap();
+    run(&ours, &["add", "b-main.txt"]);
+    let git = engine();
+    let at = git.open(&ours).unwrap();
+    let confirmed = ["b-main.txt".to_string()];
+    // the first try brings every file back and doesn't save the index
+    sgd_core::native_write::set_failpoint(Some(Box::new(|now| (now == "worktree:index").then_some(false))));
+    let stopped = git.abort_merge(&at, &confirmed, None, &Cancel::new());
+    sgd_core::native_write::set_failpoint(None);
+    let error = format!("{:#}", stopped.expect_err("it stops halfway"));
+    assert_eq!(std::fs::read_to_string(ours.join("b-main.txt")).unwrap(), "main's\n", "the premise: {error}");
+    std::fs::remove_file(ours.join("a.bin")).unwrap();
+    let _ = std::fs::remove_dir_all(ours.join(".git/lfs/objects"));
+    git.abort_merge(&at, &confirmed, None, &Cancel::new()).unwrap();
+    assert!(std::fs::read(ours.join("a.bin")).unwrap() == big(21, 2_000_000));
+    assert_eq!(run(&ours, &["status", "--porcelain"]), "");
+}
+
+/// The way back has saved the index, and a content that it had is gone: too late to begin again. The file gets its pointer,
+/// and nobody is asked a second time.
+#[test]
+fn the_way_back_asks_nobody_again_once_the_index_is_saved() {
+    let case = conflict_case("lfs_download_way_back_once");
+    let ours = case.clone("ours");
+    let git = engine();
+    let pointer = std::fs::read(ours.join("a.bin")).unwrap();
+    sgd_core::native_write::set_failpoint(Some(Box::new(|now| (now == "switch:head").then_some(false))));
+    let stopped = switch(&git, &ours);
+    sgd_core::native_write::set_failpoint(None);
+    let error = format!("{:#}", stopped.expect_err("it stops halfway"));
+    let at = git.open(&ours).unwrap();
+    assert!(git.stopped_switch(&at, &Cancel::new()).unwrap().is_some(), "the premise: {error}");
+    case.server.asked();
+    let objects = ours.join(".git").join("lfs").join("objects");
+    let is_gone = std::rc::Rc::new(std::cell::Cell::new(false));
+    let (gone, mut is_saved) = (is_gone.clone(), false);
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |now| {
+        if now == "index:locked" && is_saved && !gone.replace(true) {
+            std::fs::remove_dir_all(&objects).unwrap();
+        }
+        is_saved |= now == "index:install";
+        None
+    })));
+    let said = git.leave_stopped_switch(&at, &Cancel::new());
+    sgd_core::native_write::set_failpoint(None);
+    let said = said.unwrap().join("\n");
+    assert!(is_gone.get(), "the premise: the index was saved first");
+    assert_eq!(batches(&case.server.asked()).len(), 1, "{said}");
+    assert!(std::fs::read(ours.join("a.bin")).unwrap() == pointer && said.contains("a.bin"), "{said}");
+    assert_eq!(run(&ours, &["status", "--porcelain"]), "", "{said}");
+}
+
+/// A clone on `side` whose large files hold their pointers, as after `GIT_LFS_SKIP_SMUDGE=1 git clone`.
+fn with_pointers(case: &Case, name: &str) -> PathBuf {
+    let folder = case.clone(name);
+    let plain = ["-c", "filter.lfs.process=", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.required=false"];
+    run(&folder, &[&plain[..], &["switch", "--quiet", "side"]].concat());
+    let _ = std::fs::remove_dir_all(folder.join(".git/lfs/objects"));
+    assert_eq!(engine().large_files_not_here(&engine().open(&folder).unwrap(), &Cancel::new()).unwrap(), NAMES);
+    folder
+}
+
+fn contents(git: &Git, folder: &Path) -> anyhow::Result<sgd_core::LargeFilesDownloaded> {
+    git.download_large_files(&git.open(folder)?, None, &Cancel::new())
+}
+
+fn not_here(folder: &Path) -> Vec<String> {
+    let git = engine();
+    git.large_files_not_here(&git.open(folder).unwrap(), &Cancel::new()).unwrap()
+}
+
+fn is_a_pointer(file: &Path) -> bool {
+    std::fs::read(file).unwrap().starts_with(b"version https://git-lfs")
+}
+
+#[test]
+fn the_large_files_of_a_checkout_are_downloaded_as_git_lfs_does() {
+    let case = case("lfs_contents");
+    let (ours, theirs) = (with_pointers(&case, "ours"), with_pointers(&case, "theirs"));
+    // (a setting that leaves pointers is not meant for one who asks for the contents)
+    for folder in [&ours, &theirs] {
+        run(folder, &["config", "filter.lfs.process", "git-lfs filter-process --skip"]);
+        run(folder, &["config", "filter.lfs.smudge", "git-lfs smudge --skip -- %f"]);
+    }
+    run(&theirs, &["lfs", "pull"]);
+    case.server.asked();
+    let git = engine();
+    let told = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let hears = told.clone();
+    let progress = move |progress: Progress| {
+        hears.borrow_mut().push((progress.phase.clone(), progress.percent, progress.can_cancel));
+    };
+    let done = git.download_large_files(&git.open(&ours).unwrap(), Some(&progress), &Cancel::new()).unwrap();
+    assert_eq!((done.written, done.not_downloaded, done.notices), (NAMES.map(String::from).to_vec(), vec![], vec![]));
+    assert!(files(&ours) == files(&theirs), "the files differ");
+    assert_eq!(run(&ours, &["ls-files", "--stage"]), run(&theirs, &["ls-files", "--stage"]));
+    assert_eq!(run(&ours, &["status", "--porcelain"]), "");
+    assert_eq!(batches(&case.server.asked()).len(), 1);
+    let told = told.borrow();
+    assert!(told.iter().any(|(phase, ..)| phase == Progress::LARGE_FILES), "{told:?}");
+    assert!(told.iter().any(|(phase, percent, _)| phase == "Updating files" && *percent == Some(100)), "{told:?}");
+    assert!(told.iter().all(|(.., can_cancel)| *can_cancel), "{told:?}");
+    drop(told);
+    // there is nothing more to do
+    assert_eq!(not_here(&ours), Vec::<String>::new());
+    let before = state(&ours);
+    assert_eq!(contents(&git, &ours).unwrap(), sgd_core::LargeFilesDownloaded::default());
+    assert!(before == state(&ours) && case.server.asked().is_empty());
+}
+
+#[test]
+fn what_a_person_changed_or_deleted_gets_no_content() {
+    let case = case("lfs_contents_changed");
+    let ours = with_pointers(&case, "ours");
+    std::fs::write(ours.join("a.bin"), "mine\n").unwrap();
+    std::fs::remove_file(ours.join("folder/b.bin")).unwrap();
+    std::fs::write(ours.join("0.txt"), "mine too\n").unwrap();
+    let status = run(&ours, &["status", "--porcelain"]);
+    let done = contents(&engine(), &ours).unwrap();
+    assert_eq!(done.written, ["folder/same.bin"]);
+    assert_eq!(std::fs::read(ours.join("folder/same.bin")).unwrap(), big(2, 5_000));
+    assert_eq!(std::fs::read_to_string(ours.join("a.bin")).unwrap(), "mine\n");
+    assert!(!ours.join("folder/b.bin").exists(), "it was deleted");
+    assert_eq!(run(&ours, &["status", "--porcelain"]), status);
+    // what comes while the files are downloaded is the person's as well
+    let ours = with_pointers(&case, "meanwhile");
+    let file = ours.join("a.bin");
+    let progress = move |progress: Progress| {
+        if progress.phase == Progress::LARGE_FILES {
+            std::fs::write(&file, "mine\n").unwrap();
+        }
+    };
+    let git = engine();
+    let done = git.download_large_files(&git.open(&ours).unwrap(), Some(&progress), &Cancel::new()).unwrap();
+    assert_eq!(done.written, &NAMES[1..]);
+    assert_eq!(std::fs::read_to_string(ours.join("a.bin")).unwrap(), "mine\n");
+}
+
+/// Changed after the list was made: the proof sees it, and no file is written.
+#[test]
+fn a_change_after_the_list_refuses_the_download() {
+    let case = case("lfs_contents_late_change");
+    let ours = with_pointers(&case, "ours");
+    contents(&engine(), &ours).unwrap();
+    // (all contents are in the store, and the files are pointers again)
+    let pointers = with_pointers(&case, "pointers");
+    std::fs::create_dir_all(pointers.join(".git/lfs")).unwrap();
+    std::fs::rename(ours.join(".git/lfs/objects"), pointers.join(".git/lfs/objects")).unwrap();
+    let file = pointers.join("folder/b.bin");
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |now| {
+        if now == "contents:listed" {
+            std::fs::write(&file, "mine\n").unwrap();
+        }
+        None
+    })));
+    let error = contents(&engine(), &pointers);
+    sgd_core::native_write::set_failpoint(None);
+    let error = format!("{:#}", error.expect_err("a change"));
+    assert!(error.contains("folder/b.bin"), "{error}");
+    assert_eq!(std::fs::read_to_string(pointers.join("folder/b.bin")).unwrap(), "mine\n");
+    assert!(is_a_pointer(&pointers.join("a.bin")), "{error}");
+}
+
+/// A file behind a link is not in this repository, and one that is executable now is the person's change.
+#[cfg(unix)]
+#[test]
+fn a_pointer_behind_a_link_or_with_other_rights_stays() {
+    use std::os::unix::fs::PermissionsExt;
+    let case = case("lfs_contents_link");
+    let ours = with_pointers(&case, "ours");
+    let elsewhere = case.sandbox.path(&["elsewhere"]);
+    std::fs::rename(ours.join("folder"), &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, ours.join("folder")).unwrap();
+    std::fs::set_permissions(ours.join("a.bin"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let done = contents(&engine(), &ours).unwrap();
+    assert_eq!(done.written, Vec::<String>::new());
+    assert!(done.notices.len() == 1 && done.notices[0].contains("a.bin"), "{:?}", done.notices);
+    assert!(is_a_pointer(&elsewhere.join("b.bin")) && is_a_pointer(&ours.join("a.bin")));
+    assert!(case.server.asked().is_empty(), "nobody has to be asked");
+}
+
+#[test]
+fn a_sparse_checkout_gets_the_contents_inside_only() {
+    let case = case("lfs_contents_sparse");
+    let ours = with_pointers(&case, "ours");
+    run(&ours, &["sparse-checkout", "set", "folder"]);
+    run(&ours, &["sparse-checkout", "set", "--no-cone", "/folder/"]);
+    assert!(!ours.join("a.bin").exists(), "the premise");
+    assert_eq!(contents(&engine(), &ours).unwrap().written, &NAMES[1..]);
+    assert!(!ours.join("a.bin").exists());
+    assert_eq!(run(&ours, &["status", "--porcelain"]), "");
+    // outside the patterns, and there all the same: it counts for Git, and stays with its content
+    std::fs::write(ours.join("a.bin"), run(&ours, &["show", ":a.bin"])).unwrap();
+    assert_eq!(not_here(&ours), ["a.bin"]);
+    assert_eq!(contents(&engine(), &ours).unwrap().written, ["a.bin"]);
+    assert_eq!(std::fs::read(ours.join("a.bin")).unwrap(), big(1, 3_000_000));
+    assert_eq!(run(&ours, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_content_that_cannot_be_had_does_not_stop_the_others() {
+    let case = case("lfs_contents_partly");
+    let git = engine();
+    let ours = with_pointers(&case, "ours");
+    case.server.with(|shared| shared.faults.insert(case.oid("a.bin"), Fault::NotThere));
+    let done = contents(&git, &ours).unwrap();
+    assert_eq!(
+        (done.written, done.not_downloaded),
+        (NAMES[1..].iter().map(|n| n.to_string()).collect(), vec!["a.bin".to_string()])
+    );
+    let said = done.notices.join("\n");
+    assert!(
+        said.contains("a.bin") && said.contains("could not be downloaded from") && said.contains("Download LFS files"),
+        "{said}"
+    );
+    assert!(!said.to_lowercase().contains("nothing was changed"), "{said}");
+    assert!(is_a_pointer(&ours.join("a.bin")));
+    assert_eq!(run(&ours, &["status", "--porcelain"]), "");
+    assert_eq!(not_here(&ours), ["a.bin"]);
+    // nothing else is missing now: the same is an error, and nothing changes
+    let before = state(&ours);
+    let error = format!("{:#}", contents(&git, &ours).expect_err("nothing could be had"));
+    assert!(error.contains("a.bin") && error.contains("could not be downloaded from"), "{error}");
+    assert!(before == state(&ours), "{error}");
+    // the server has it again
+    case.server.with(|shared| shared.faults.clear());
+    assert_eq!(contents(&git, &ours).unwrap().written, ["a.bin"]);
+    assert_eq!(not_here(&ours), Vec::<String>::new());
+}
+
+#[test]
+fn a_sign_in_for_the_contents_is_asked_for_with_nothing_changed() {
+    let case = case("lfs_contents_sign_in");
+    let git = engine();
+    let ours = with_pointers(&case, "ours");
+    case.server.with(|shared| shared.asks_for_a_sign_in = true);
+    let before = state(&ours);
+    let error = contents(&git, &ours).expect_err("a question");
+    assert!(sgd_core::needs_sign_in(&error).is_some(), "{error:#}");
+    assert!(before == state(&ours));
+    // the question comes first also where some contents are here
+    let some = with_pointers(&case, "some");
+    let oid = case.oid("folder/b.bin");
+    let folder = some.join(".git/lfs/objects").join(&oid[..2]).join(&oid[2..4]);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(&oid), big(2, 5_000)).unwrap();
+    let untouched = state(&some);
+    let error = contents(&git, &some).expect_err("a question");
+    assert!(sgd_core::needs_sign_in(&error).is_some() && untouched == state(&some), "{error:#}");
+    // no server at all, and no remote
+    case.server.with(|shared| shared.asks_for_a_sign_in = false);
+    run(&ours, &["remote", "set-url", "origin", "http://127.0.0.1:1/r.git"]);
+    let error = format!("{:#}", contents(&git, &ours).expect_err("nobody answers"));
+    assert!(error.contains("the connection to it was lost"), "{error}");
+    run(&ours, &["remote", "remove", "origin"]);
+    let error = format!("{:#}", contents(&git, &ours).expect_err("no remote"));
+    assert!(error.contains("there is no remote to get it from") && error.contains("a.bin"), "{error}");
+    let after = state(&ours);
+    assert!((before.2, before.3, before.4) == (after.2, after.3, after.4), "{error}");
+}
+
+#[test]
+fn a_cancel_leaves_every_file_whole_and_the_next_try_goes_on() {
+    let case = case("lfs_contents_cancel");
+    let git = engine();
+    // in the download
+    let ours = with_pointers(&case, "download");
+    case.server.with(|shared| shared.faults.insert(case.oid("a.bin"), Fault::Stalls));
+    let before = state(&ours);
+    let cancel = Cancel::new();
+    let stop = cancel.clone();
+    let progress = move |progress: Progress| {
+        if progress.phase == Progress::LARGE_FILES && progress.percent.is_some_and(|percent| percent > 0) {
+            stop.cancel();
+        }
+    };
+    let error = git.download_large_files(&git.open(&ours).unwrap(), Some(&progress), &cancel).expect_err("cancelled");
+    assert!(sgd_core::is_cancelled(&error) && before == state(&ours), "{error:#}");
+    case.server.with(|shared| shared.faults.clear());
+    // while the files are written: the one that is done has its entry, so that Git sees no change
+    let ours = with_pointers(&case, "write");
+    let cancel = Cancel::new();
+    let (stop, mut count) = (cancel.clone(), 0);
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |step| {
+        count += usize::from(step.starts_with("worktree:create:"));
+        if count == 2 {
+            stop.cancel();
+        }
+        None
+    })));
+    let done = git.download_large_files(&git.open(&ours).unwrap(), None, &cancel);
+    sgd_core::native_write::set_failpoint(None);
+    let left = not_here(&ours);
+    if let Err(error) = done {
+        assert!(sgd_core::is_cancelled(&error), "{error:#}");
+        assert!(!left.is_empty() && left.len() < NAMES.len(), "the premise: halfway, {left:?}");
+    } else {
+        panic!("the premise: it was cancelled halfway, {left:?}");
+    }
+    assert_eq!(run(&ours, &["status", "--porcelain"]), "");
+    assert_eq!(contents(&git, &ours).unwrap().written, left);
+    assert_eq!((not_here(&ours), run(&ours, &["status", "--porcelain"])), (vec![], String::new()));
+}
+
+/// The files are written and the index can't be saved: Git takes them for changed by their size, and the next try finds
+/// them.
+#[test]
+fn files_without_their_entries_get_them_with_the_next_try() {
+    let case = case("lfs_contents_killed");
+    let git = engine();
+    let ours = with_pointers(&case, "ours");
+    sgd_core::native_write::set_failpoint(Some(Box::new(|now| (now == "index:install").then_some(false))));
+    let stopped = contents(&git, &ours);
+    sgd_core::native_write::set_failpoint(None);
+    assert!(stopped.is_err());
+    assert!(run(&ours, &["status", "--porcelain"]).contains("M a.bin"), "the premise");
+    contents(&git, &ours).unwrap();
+    assert_eq!(run(&ours, &["status", "--porcelain"]), "");
+    assert_eq!(std::fs::read(ours.join("a.bin")).unwrap(), big(1, 3_000_000));
+}
+
+/// With the content in the store, so that neither asks a server.
+#[test]
+fn a_repository_with_sha256_names_gets_its_contents_as_with_git_lfs() {
+    let sandbox = sandbox("lfs_contents_sha256");
+    let [ours, theirs] = ["ours", "theirs"].map(|name| {
+        let folder = sandbox.path(&[name]);
+        std::fs::create_dir_all(&folder).unwrap();
+        run(&folder, &["init", "--quiet", "--initial-branch=main", "--object-format=sha256"]);
+        uses_git_lfs(&folder);
+        sandbox.write(&folder, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
+        sandbox.write_bytes(&folder, "a.bin", &big(1, 2_000_000));
+        run(&folder, &["add", "."]);
+        run(&folder, &["commit", "--quiet", "-m", "one"]);
+        std::fs::remove_file(folder.join("a.bin")).unwrap();
+        let plain = ["-c", "filter.lfs.process=", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.required=false"];
+        run(&folder, &[&plain[..], &["checkout", "--quiet", "--", "a.bin"]].concat());
+        assert!(is_a_pointer(&folder.join("a.bin")), "the premise");
+        folder
+    });
+    run(&theirs, &["lfs", "checkout"]);
+    assert_eq!(contents(&engine(), &ours).unwrap().written, ["a.bin"]);
+    assert!(files(&ours) == files(&theirs));
+    assert_eq!(run(&ours, &["ls-files", "--stage"]), run(&theirs, &["ls-files", "--stage"]));
+    assert_eq!(run(&ours, &["status", "--porcelain"]), "");
+}
+
+/// Its record would be lost, and with it the way back.
+#[test]
+fn the_contents_wait_for_a_switch_that_stopped() {
+    let case = conflict_case("lfs_contents_stopped");
+    let ours = case.clone("ours");
+    let git = engine();
+    sgd_core::native_write::set_failpoint(Some(Box::new(|now| (now == "switch:head").then_some(false))));
+    let stopped = switch(&git, &ours);
+    sgd_core::native_write::set_failpoint(None);
+    assert!(stopped.is_err());
+    std::fs::write(ours.join("folder/b.bin"), run(&ours, &["show", "side:folder/b.bin"])).unwrap();
+    let at = git.open(&ours).unwrap();
+    let told = git.stopped_switch(&at, &Cancel::new()).unwrap().map(|stopped| format!("{stopped:?}"));
+    assert!(told.is_some(), "the premise");
+    let before = state(&ours);
+    let error = format!("{:#}", contents(&git, &ours).expect_err("a switch has stopped"));
+    assert!(before == state(&ours), "{error}");
+    assert_eq!(git.stopped_switch(&at, &Cancel::new()).unwrap().map(|stopped| format!("{stopped:?}")), told, "{error}");
+}
+
+/// Nothing is set up for Git LFS in the clone: `.gitattributes` alone says which files are its.
+#[test]
+fn a_clone_names_its_large_files_and_the_contents_come_after_it() {
+    let case = case("lfs_contents_clone");
+    let ours = case.sandbox.path(&["ours"]);
+    let git = engine();
+    let from = text(&case.seed);
+    let (at, notices) = git.clone_repository_noticing(&from, &ours, None, &Cancel::new(), None).unwrap();
+    assert!(!notices.join("\n").contains("Git LFS"), "main has no large file: {notices:?}");
+    assert_eq!(git.large_files_not_here(&at, &Cancel::new()).unwrap(), Vec::<String>::new());
+    run(&case.seed, &["switch", "--quiet", "side"]);
+    let ours = case.sandbox.path(&["side"]);
+    let (at, notices) = git.clone_repository_noticing(&from, &ours, None, &Cancel::new(), None).unwrap();
+    let said = notices.join("\n");
+    assert!(NAMES.iter().all(|name| said.contains(name)) && said.contains("Download LFS files"), "{said}");
+    assert_eq!(git.large_files_not_here(&at, &Cancel::new()).unwrap(), NAMES);
+    run(&ours, &["remote", "set-url", "origin", &case.server.remote()]);
+    assert_eq!(contents(&git, &ours).unwrap().written, NAMES);
+    assert!(files(&ours) == files(&case.seed));
+    uses_git_lfs(&ours);
+    assert_eq!(run(&ours, &["status", "--porcelain"]), "");
+}
+
+/// Chosen: the record of a download that stopped can't tell a file that the person deleted after it from one that it left
+/// missing. It brings the file back once.
+#[test]
+fn a_file_deleted_after_a_stopped_download_comes_back_once() {
+    let case = case("lfs_contents_deleted_after");
+    let git = engine();
+    let ours = with_pointers(&case, "ours");
+    sgd_core::native_write::set_failpoint(Some(Box::new(|now| (now == "index:install").then_some(false))));
+    let stopped = contents(&git, &ours);
+    sgd_core::native_write::set_failpoint(None);
+    assert!(stopped.is_err(), "the premise");
+    std::fs::remove_file(ours.join("a.bin")).unwrap();
+    contents(&git, &ours).unwrap();
+    assert_eq!(std::fs::read(ours.join("a.bin")).unwrap(), big(1, 3_000_000));
+    std::fs::remove_file(ours.join("a.bin")).unwrap();
+    assert_eq!(contents(&git, &ours).unwrap(), sgd_core::LargeFilesDownloaded::default());
+    assert!(!ours.join("a.bin").exists(), "it was deleted");
+}
+
+/// What comes from a server and what is kept of a working file that goes, in a repository that a group shares. The working
+/// files are the person's alone.
+#[cfg(unix)]
+#[test]
+fn in_a_shared_repository_the_group_gets_the_contents_too() {
+    use std::os::unix::fs::PermissionsExt;
+    fn modes(folder: &Path, found: &mut Vec<(bool, u32)>) {
+        for entry in std::fs::read_dir(folder).unwrap().flatten() {
+            let meta = entry.metadata().unwrap();
+            found.push((meta.is_dir(), meta.permissions().mode() & 0o777));
+            if meta.is_dir() {
+                modes(&entry.path(), found);
+            }
+        }
+    }
+    let shared = |folder: &Path, what: &str| {
+        let mut found = Vec::new();
+        modes(&folder.join(".git/lfs"), &mut found);
+        assert!(found.iter().any(|(is_folder, _)| !is_folder), "{what}: the premise");
+        for (is_folder, mode) in found {
+            assert_eq!(format!("{mode:o}"), if is_folder { "770" } else { "660" }, "{what}");
+        }
+    };
+    let case = case("lfs_shared");
+    let git = engine();
+    let ours = with_pointers(&case, "ours");
+    let _ = std::fs::remove_dir_all(ours.join(".git/lfs"));
+    run(&ours, &["config", "core.sharedRepository", "group"]);
+    contents(&git, &ours).unwrap();
+    shared(&ours, "a download");
+    std::fs::write(ours.join("other"), "x").unwrap();
+    let mode = |name: &str| std::fs::metadata(ours.join(name)).unwrap().permissions().mode();
+    assert_eq!(mode("a.bin"), mode("other"), "a working file");
+    std::fs::remove_dir_all(ours.join(".git/lfs")).unwrap();
+    // (two threads store them; each has to know the setting)
+    sgd_core::native_write::worktree_writer::set_workers(Some(2));
+    let switched = git.switch(&git.open(&ours).unwrap(), "main", None, &Cancel::new());
+    sgd_core::native_write::worktree_writer::set_workers(None);
+    switched.unwrap();
+    assert_eq!(stored(&ours).len(), 2, "the premise: they were kept");
+    shared(&ours, "files that went");
+}
+
+fn add_worktree(git: &Git, at: &Path, folder: &Path, start: Option<&str>) -> anyhow::Result<()> {
+    let branch = if start.is_some() { "mine" } else { "side" };
+    git.add_worktree(&git.open(at)?, folder, branch, start, None, &Cancel::new())
+}
+
+/// What a new worktree adds to the repository: its branches, its folders, and the settings.
+fn worktrees_of(git_folder: &Path) -> (String, bool, String) {
+    let has_one = std::fs::read_dir(git_folder.join("worktrees")).is_ok_and(|mut entries| entries.next().is_some());
+    (run(git_folder, &["for-each-ref"]), has_one, std::fs::read_to_string(git_folder.join("config")).unwrap())
+}
+
+#[test]
+fn a_new_worktree_downloads_what_git_lfs_downloads_before_it_is_made() {
+    let case = case("lfs_download_worktree");
+    let git = engine();
+    // (of a branch of the remote, and of a branch that is there)
+    for (name, start) in [("new", Some("origin/side")), ("existing", None)] {
+        let [theirs, ours] = ["theirs", "ours"].map(|side| {
+            let folder = case.clone(&format!("{name}-{side}"));
+            if start.is_none() {
+                run(&folder, &["branch", "--quiet", "side", "origin/side"]);
+            }
+            (folder.clone(), folder.join(".git"))
+        });
+        let (oracle, folder) = (case.sandbox.path(&["oracle", name]), case.sandbox.path(&["new", name]));
+        case.server.asked();
+        let there = text(&oracle);
+        match start {
+            Some(start) => run(&theirs.0, &["worktree", "add", "--quiet", "-b", "mine", &there, start]),
+            None => run(&theirs.0, &["worktree", "add", "--quiet", &there, "side"]),
+        };
+        let wanted = ids_of(&batches(&case.server.asked()).iter().map(|asked| asked.body.clone()).collect::<String>());
+        // (and no hook hears of a branch or a HEAD that is taken back for the download)
+        let hooks = case.sandbox.path(&[&format!("{name}-hooks")]);
+        std::fs::create_dir_all(&hooks).unwrap();
+        let heard = hooks.join("heard");
+        let hook = format!("#!/bin/sh\n[ \"$1\" = prepared ] && echo once >> '{}'\nexit 0\n", text(&heard));
+        common::write_hook(hooks.join("reference-transaction"), hook).unwrap();
+        run(&ours.0, &["config", "core.hooksPath", &text(&hooks)]);
+        // nothing is made while it downloads
+        let before = worktrees_of(&ours.1);
+        let seen = Arc::new(Mutex::new(None));
+        let (tell, at, new) = (seen.clone(), ours.1.clone(), folder.clone());
+        case.server.with(|shared| {
+            shared.meanwhile.push(Box::new(move || *tell.lock().unwrap() = Some((worktrees_of(&at), new.exists()))));
+        });
+        add_worktree(&git, &ours.0, &folder, start).unwrap();
+        assert_eq!(seen.lock().unwrap().take(), Some((before, false)), "{name}");
+        let times = std::fs::read_to_string(&heard).unwrap().lines().count();
+        assert_eq!(times, if start.is_some() { 2 } else { 1 }, "{name}: the new branch, and HEAD");
+        let asked = case.server.asked();
+        assert_eq!(batches(&asked).len(), 1, "{name}");
+        assert_eq!(ids_of(&batches(&asked)[0].body), wanted, "{name}");
+        assert_eq!(files(&folder), files(&oracle), "{name}");
+        assert_eq!(files(&ours.1.join("lfs/objects")), files(&theirs.1.join("lfs/objects")), "{name}");
+        assert_eq!(run(&folder, &["status", "--porcelain"]), "", "{name}");
+    }
+}
+
+#[test]
+fn a_new_worktree_without_its_large_files_is_not_made() {
+    let case = case("lfs_download_worktree_not");
+    let git = engine();
+    let (ours, folder) = (case.clone("ours"), case.sandbox.path(&["new"]));
+    let before = (state(&ours), worktrees_of(&ours.join(".git")));
+    let unchanged = |what: &str| {
+        assert!(!folder.exists() && before == (state(&ours), worktrees_of(&ours.join(".git"))), "{what}");
+    };
+    let long = case.oid(NAMES[0]);
+    case.server.with(|shared| shared.faults.insert(long.clone(), Fault::NotThere));
+    let error =
+        format!("{:#}", add_worktree(&git, &ours, &folder, Some("origin/side")).expect_err("not on the server"));
+    assert!(error.contains(NAMES[0]), "{error}");
+    unchanged(&error);
+
+    case.server.with(|shared| {
+        shared.faults.clear();
+        shared.asks_for_a_sign_in = true;
+    });
+    let error = add_worktree(&git, &ours, &folder, Some("origin/side")).expect_err("a question");
+    assert!(sgd_core::needs_sign_in(&error).is_some(), "{error:#}");
+    unchanged("a sign-in");
+
+    case.server.with(|shared| {
+        shared.asks_for_a_sign_in = false;
+        shared.faults.insert(long.clone(), Fault::Stalls);
+    });
+    let cancel = Cancel::new();
+    let stop = cancel.clone();
+    let told = move |progress: Progress| {
+        if progress.phase == Progress::LARGE_FILES && progress.percent.is_some_and(|percent| percent > 0) {
+            stop.cancel();
+        }
+    };
+    let location = git.open(&ours).unwrap();
+    let error = git.add_worktree(&location, &folder, "mine", Some("origin/side"), Some(&told), &cancel);
+    let error = error.expect_err("cancelled");
+    assert!(sgd_core::is_cancelled(&error), "{error:#}");
+    unchanged("a Cancel");
+
+    // the next try goes on with the part
+    case.server.with(|shared| shared.faults.clear());
+    case.server.asked();
+    add_worktree(&git, &ours, &folder, Some("origin/side")).unwrap();
+    let asked = case.server.asked();
+    assert!(asked.iter().find(|asked| asked.path.ends_with(&long)).unwrap().headers.contains_key("range"));
+    assert!(std::fs::read(folder.join(NAMES[0])).unwrap() == big(1, 3_000_000));
+    assert_eq!(run(&folder, &["status", "--porcelain"]), "");
+}
+
+/// The look ahead goes by the size of an object. One that is damaged is found when its file is written: the worktree is
+/// taken back, and made again with the content from the server.
+#[test]
+fn a_damaged_object_is_downloaded_again_for_a_new_worktree() {
+    let case = case("lfs_download_worktree_damaged");
+    let git = engine();
+    let (ours, folder) = (case.clone("ours"), case.sandbox.path(&["new"]));
+    let oid = case.oid(NAMES[1]);
+    let below = ours.join(".git/lfs/objects").join(&oid[..2]).join(&oid[2..4]);
+    std::fs::create_dir_all(&below).unwrap();
+    std::fs::write(below.join(&oid), big(9, 5_000)).unwrap();
+    add_worktree(&git, &ours, &folder, Some("origin/side")).unwrap();
+    assert_eq!(std::fs::read(folder.join(NAMES[1])).unwrap(), big(2, 5_000));
+    assert_eq!(run(&folder, &["status", "--porcelain"]), "");
+    assert_eq!(std::fs::read_dir(ours.join(".git/worktrees")).unwrap().count(), 1);
+}
+
+/// A repository with the submodule `part`, whose recorded commit is `side`'s; `side` names the server in `.lfsconfig`. The
+/// submodule is at `main`, or not there at all.
+fn with_a_submodule(case: &Case, name: &str, populated: bool) -> PathBuf {
+    if !run(&case.seed, &["ls-tree", "--name-only", "side"]).contains(".lfsconfig") {
+        run(&case.seed, &["switch", "--quiet", "side"]);
+        let server = format!("[lfs]\n\turl = http://127.0.0.1:{}/large\n", case.server.port);
+        case.sandbox.write(&case.seed, ".lfsconfig", &server);
+        case.sandbox.commit(&case.seed, "where the large files are");
+        run(&case.seed, &["switch", "--quiet", "main"]);
+    }
+    let first = case.sandbox.init(&format!("{name}-first"));
+    let allow = ["-c", "protocol.file.allow=always"];
+    run(&first, &[&allow[..], &["submodule", "add", "--quiet", &text(&case.seed), "part"]].concat());
+    run_with(&[("GIT_LFS_SKIP_SMUDGE", "1")], &first.join("part"), &["checkout", "--quiet", "--detach", "origin/side"]);
+    case.sandbox.commit(&first, "with the submodule");
+    if populated {
+        run(&first.join("part"), &["checkout", "--quiet", "--detach", "origin/main"]);
+        return first;
+    }
+    let folder = case.sandbox.path(&[name]);
+    run(first.parent().unwrap(), &["clone", "--quiet", &text(&first), &text(&folder)]);
+    folder
+}
+
+fn update(
+    git: &Git,
+    folder: &Path,
+    cancel: &Cancel,
+    progress: Option<&dyn Fn(Progress)>,
+) -> anyhow::Result<Vec<String>> {
+    git.initialize_submodules(&git.open(folder)?, &["part".to_string()], progress, cancel)
+}
+
+/// The files of the submodule's folder, its HEAD, and what is in the folder of the submodules' repositories.
+#[derive(PartialEq)]
+struct Submodule(Vec<(String, Vec<u8>)>, Option<String>, Vec<String>);
+
+fn submodule(outer: &Path) -> Submodule {
+    let modules = outer.join(".git/modules");
+    let head = std::fs::read_to_string(modules.join("part/HEAD")).ok();
+    let names = std::fs::read_dir(&modules).into_iter().flatten().flatten();
+    Submodule(
+        files(&outer.join("part")),
+        head,
+        names.map(|entry| entry.file_name().to_string_lossy().into_owned()).collect(),
+    )
+}
+
+#[test]
+fn a_submodule_gets_its_large_files_from_its_own_server() {
+    let case = case("lfs_download_submodule");
+    let git = engine();
+    for populated in [true, false] {
+        let ours = with_a_submodule(&case, &format!("ours-{populated}"), populated);
+        case.server.asked();
+        update(&git, &ours, &Cancel::new(), None).unwrap();
+        let part = ours.join("part");
+        for (name, bytes) in NAMES.iter().zip([big(1, 3_000_000), big(2, 5_000), big(2, 5_000)]) {
+            assert!(std::fs::read(part.join(name)).unwrap() == bytes, "{name}, {populated}");
+        }
+        let asked = case.server.asked();
+        assert_eq!(batches(&asked).len(), 1, "{populated}");
+        assert_eq!(batches(&asked)[0].path, "/large/objects/batch");
+        assert_eq!(files(&ours.join(".git/modules/part/lfs/objects")).len(), 2);
+        uses_git_lfs(&part);
+        assert_eq!(run(&part, &["status", "--porcelain"]) + &run(&ours, &["status", "--porcelain"]), "", "{populated}");
+    }
+}
+
+#[test]
+fn a_submodule_without_its_large_files_stays_as_it_was() {
+    let case = case("lfs_download_submodule_not");
+    let git = engine();
+    let long = case.oid(NAMES[0]);
+    for populated in [true, false] {
+        let ours = with_a_submodule(&case, &format!("ours-{populated}"), populated);
+        let before = submodule(&ours);
+        case.server.with(|shared| shared.faults.insert(long.clone(), Fault::NotThere));
+        let error = format!("{:#}", update(&git, &ours, &Cancel::new(), None).expect_err("not on the server"));
+        assert!(error.contains(NAMES[0]) && !error.contains("nothing was changed"), "{error}");
+        assert!(before == submodule(&ours), "{populated}: {error}");
+
+        case.server.with(|shared| {
+            shared.faults.insert(long.clone(), Fault::Stalls);
+            shared.asks_for_a_sign_in = true;
+        });
+        let error = update(&git, &ours, &Cancel::new(), None).expect_err("a question");
+        let asks = sgd_core::needs_sign_in(&error).unwrap_or_else(|| panic!("{error:#}"));
+        assert_eq!(asks.large_files, Some(sgd_core::LargeFiles::AskedByTheRepository));
+        assert!(before == submodule(&ours), "{populated}: a sign-in");
+
+        case.server.with(|shared| shared.asks_for_a_sign_in = false);
+        let cancel = Cancel::new();
+        let stop = cancel.clone();
+        let told = move |progress: Progress| {
+            if progress.phase == Progress::LARGE_FILES && progress.percent.is_some_and(|percent| percent > 0) {
+                stop.cancel();
+            }
+        };
+        let error = update(&git, &ours, &cancel, Some(&told)).expect_err("cancelled");
+        assert!(sgd_core::is_cancelled(&error), "{populated}: {error:#}");
+        assert!(before == submodule(&ours), "{populated}: a Cancel");
+
+        case.server.with(|shared| shared.faults.clear());
+        update(&git, &ours, &Cancel::new(), None).unwrap();
+        assert!(std::fs::read(ours.join("part").join(NAMES[0])).unwrap() == big(1, 3_000_000), "{populated}");
+    }
+}
+
+/// The look for waiting files leaves out the folders where nothing can say `filter=lfs`. A rule counts wherever it stands, and
+/// a pointer without one is a file like any other.
+#[test]
+fn a_waiting_file_is_found_wherever_its_rule_stands() {
+    let case = case("lfs_waiting_rules");
+    let pointer = run(&case.seed, &["show", "side:a.bin"]);
+    let named = ["a.bin", "folder/b.bin", "folder/deep/c.bin", "other/d.bin", "z.txt"];
+    let personal = case.sandbox.path(&["personal"]);
+    std::fs::write(&personal, "deep/*.bin filter=lfs\n**/other/* filter=lfs\n").unwrap();
+    type Prepare<'a> = &'a dyn Fn(&Path);
+    let write = |folder: &Path, name: &str, said: &str| drop(case.sandbox.write(folder, name, said));
+    let rows: [(&str, Prepare, &[&str]); 11] = [
+        ("no rule", &|_| {}, &[]),
+        (
+            "other rules",
+            &|at| write(at, ".gitattributes", "*.bin -text filter\n* filter=lfsx\n[attr]lfs diff=lfs\n"),
+            &[],
+        ),
+        ("the top's", &|at| write(at, ".gitattributes", "*.bin filter=lfs\n"), &named[..4]),
+        ("one folder's", &|at| write(at, "folder/.gitattributes", "*.bin filter=lfs\n"), &named[1..3]),
+        ("a deep folder's", &|at| write(at, "folder/deep/.gitattributes", "* filter=lfs\n"), &named[2..3]),
+        (
+            "a macro",
+            &|at| {
+                write(at, ".gitattributes", "[attr]large filter=lfs\n");
+                write(at, "other/.gitattributes", "d.bin large\n");
+            },
+            &named[3..4],
+        ),
+        (
+            "a macro of the repository's own file",
+            &|at| {
+                std::fs::create_dir_all(at.join(".git/info")).unwrap();
+                write(at, ".git/info/attributes", "[attr]large filter=lfs\n");
+                write(at, "folder/.gitattributes", "b.bin large\n");
+            },
+            &named[1..2],
+        ),
+        (
+            "taken back below",
+            &|at| {
+                write(at, ".gitattributes", "*.bin filter=lfs\n");
+                write(at, "folder/.gitattributes", "b.bin !filter\n");
+            },
+            &[named[0], named[2], named[3]],
+        ),
+        (
+            "the repository's own file",
+            &|at| {
+                std::fs::create_dir_all(at.join(".git/info")).unwrap();
+                write(at, ".git/info/attributes", "z.txt filter=lfs\n");
+            },
+            &named[4..],
+        ),
+        ("the person's file", &|at| drop(run(at, &["config", "core.attributesFile", &text(&personal)])), &named[3..4]),
+        (
+            "only in the index",
+            &|at| {
+                write(at, "folder/.gitattributes", "*.bin filter=lfs\n");
+                run(at, &["add", "folder/.gitattributes"]);
+                std::fs::remove_file(at.join("folder/.gitattributes")).unwrap();
+            },
+            &named[1..3],
+        ),
+    ];
+    for (at, (what, prepare, wanted)) in rows.into_iter().enumerate() {
+        let folder = case.sandbox.init(&format!("r{at}"));
+        for name in named {
+            case.sandbox.write(&folder, name, &pointer);
+        }
+        case.sandbox.commit(&folder, "pointers without a rule");
+        prepare(&folder);
+        // (from the disk first and then the index, as Git reads them for a file that it looks at)
+        let said = run(&folder, &[&["check-attr", "filter", "--"], &named[..]].concat());
+        let of_git: Vec<&str> = said.lines().filter_map(|line| line.strip_suffix(": filter: lfs")).collect();
+        assert_eq!(of_git, wanted, "{what}: the premise");
+        assert_eq!(not_here(&folder), wanted, "{what}");
+    }
 }

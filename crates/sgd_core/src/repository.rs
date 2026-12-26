@@ -225,13 +225,13 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<()> {
-        self.commit_checked(location, message, default_identity, None, progress, cancel)
+        self.commit_checked(location, message, default_identity, None, progress, cancel).map(drop)
     }
 
     /// As `commit`, for what a person asks for while looking at `seen`: refused, with nothing changed, when the merge or
     /// other operation in progress is not the one `seen` has any more (ended, begun or another), or when the checkout is
     /// on another branch (the built-in engine). A merge committed as an ordinary commit would lose its side, and the
-    /// other way round.
+    /// other way round. Returns what the person should know afterwards: a state file that could not be removed.
     pub fn commit_as_seen(
         &self,
         location: &RepositoryLocation,
@@ -240,7 +240,7 @@ impl Git {
         seen: &RepositoryStatus,
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         self.commit_checked(location, message, default_identity, Some(seen), progress, cancel)
     }
 
@@ -252,7 +252,7 @@ impl Git {
         seen: Option<&RepositoryStatus>,
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         if message.trim().is_empty() {
             anyhow::bail!("A commit message is required.");
         }
@@ -279,13 +279,14 @@ impl Git {
             };
             return self.in_write_lock_with_progress(location, WriteKind::Commit, cancel, progress, None, || {
                 crate::native_write::commit::commit_with_progress(self, location, &request, seen, progress, cancel)
-                    .map(drop)
+                    .map(|made| made.notices)
             });
         }
         let args: Vec<String> = ["commit".to_string(), "--message".to_string(), message.to_string()].into();
         self.in_write_lock_with_progress(location, WriteKind::Commit, cancel, progress, None, || {
             seen.map_or(Ok(()), |seen| refuse_other_operation(&location.git_directory, seen))?;
             self.run_local_write(location, &require_worktree(location)?, &args, progress, &identity_environment)
+                .map(|()| Vec::new())
         })
     }
 
@@ -347,6 +348,7 @@ impl Git {
         if !self.is_native() {
             return Ok(false);
         }
+        let branch = &*self.branch_name(location, branch);
         let mut looks = 0;
         self.in_write_lock_with_large_files(location, WriteKind::Switch, cancel, progress, |round| {
             looks += 1;
@@ -365,6 +367,7 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<Vec<String>> {
         if self.is_native() {
+            let branch = &*self.branch_name(location, branch);
             return self.in_write_lock_with_large_files(location, WriteKind::Switch, cancel, progress, |round| {
                 crate::native_write::switch_branch_in_round(self, location, branch, progress, cancel, round)
             });
@@ -414,6 +417,7 @@ impl Git {
     pub fn create_branch(&self, location: &RepositoryLocation, name: &str) -> Result<()> {
         ensure_branch_name(name)?;
         if self.is_native() {
+            let name = &*self.new_branch_name(location, name);
             // The branch at HEAD and HEAD on it: no file changes, so nothing can be left half-done.
             return self.in_write_lock(location, WriteKind::CreateBranch, &Cancel::new(), None, || {
                 crate::native_write::create_branch(self, location, name, &Cancel::new())
@@ -425,6 +429,7 @@ impl Git {
     /// `git branch --delete -- <name>`. C#: `DeleteBranchAsync`.
     pub fn delete_branch(&self, location: &RepositoryLocation, name: &str) -> Result<()> {
         if self.is_native() {
+            let name = &*self.branch_name(location, name);
             return self.in_write_lock(location, WriteKind::DeleteBranch, &Cancel::new(), None, || {
                 crate::native_write::delete_branch(self, location, name, false, &Cancel::new()).map(drop)
             });
@@ -453,9 +458,13 @@ impl Git {
         ensure_branch_name(branch)?;
         if self.is_native() {
             crate::native_worktrees::refuse_unmakeable_name(path)?;
-            let folder = full_path(path);
-            return self.in_write_lock_with_progress(location, WriteKind::AddWorktree, cancel, progress, None, || {
-                crate::native_worktrees::add(self, location, &folder, branch, start_point, cancel)
+            let folder = self.new_folder(location, full_path(path));
+            let branch = &*match start_point {
+                Some(_) => self.new_branch_name(location, branch),
+                None => self.branch_name(location, branch),
+            };
+            return self.in_write_lock_with_large_files(location, WriteKind::AddWorktree, cancel, progress, |round| {
+                crate::native_worktrees::add(self, location, &folder, branch, start_point, cancel, round)
             });
         }
         let path = text(&full_path(path));
@@ -472,9 +481,10 @@ impl Git {
     pub fn move_worktree(&self, location: &RepositoryLocation, worktree: &Worktree, destination: &Path) -> Result<()> {
         if self.is_native() {
             linked_path(worktree)?;
+            let destination = self.new_folder(location, full_path(destination));
             return self.in_write_lock(location, WriteKind::MoveWorktree, &Cancel::new(), None, || {
                 self.release_readers(location);
-                crate::native_worktrees::relocate(self, location, worktree, &full_path(destination))
+                crate::native_worktrees::relocate(self, location, worktree, &destination)
             });
         }
         let args = strings(&["worktree", "move", "--", &linked_path(worktree)?, &text(&full_path(destination))]);

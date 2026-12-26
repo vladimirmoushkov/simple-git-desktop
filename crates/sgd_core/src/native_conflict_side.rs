@@ -20,6 +20,7 @@
 use crate::Git;
 use crate::cancel::Cancel;
 use crate::file_mode;
+use crate::lfs::bring;
 use crate::model::{ConflictSide, RepositoryLocation};
 use crate::native_patch::attributes::ReadOrder;
 use crate::native_patch::convert::{Converter, Stopped};
@@ -56,7 +57,7 @@ fn step(name: &str) -> Result<()> {
     failpoint(name).map_err(nothing_changed)
 }
 
-/// Resolves `path` with `side`'s version and stages it, under the repository's write lock (taken by the caller). The
+/// One run of [`bring::rounds`]: resolves `path` with `side`'s version and stages it, under the repository's write lock (taken by the caller). The
 /// sentences for the person.
 pub(crate) fn take(
     git: &Git,
@@ -64,6 +65,7 @@ pub(crate) fn take(
     path: &str,
     side: ConflictSide,
     cancel: &Cancel,
+    round: bring::Round<'_>,
 ) -> Result<Vec<String>> {
     cancel.check()?;
     let repo = native_write::open_for_write(git, location, OP)?;
@@ -187,9 +189,14 @@ pub(crate) fn take(
         if current == target { Vec::new() } else { vec![Change { path: path.to_string(), old: current, new: target }] };
     let opened = git.open(&workdir)?;
     let request = MoveRequest { git, location: &opened, operation: OP, wording: WORDING, changes: &moves, reading };
-    let token = prove_move_with(&request, &txn.repo, &scratch, Some(&cleaner.view()), None)?;
+    // (the server is that of the branch the person is on)
+    let head = txn.repo.head().and_then(|head| head.peel_to_commit()).map_or_else(|_| ids.zero(), |head| head.id());
+    let from = bring::From { commit: head, reference: None, remote: None, stays: bring::NOTHING };
+    let mut token = bring::listed_or_pointers(&request.reading, &from, round, || {
+        prove_move_with(&request, &txn.repo, &scratch, Some(&cleaner.view()), None)
+    })?;
     step("conflict:proved")?;
-    cancel.check()?;
+    round.last_look(cancel, &mut token)?;
 
     step("conflict:files")?;
     let applied = match worktree_writer::apply(token, &mut scratch) {

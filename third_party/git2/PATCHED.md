@@ -60,6 +60,7 @@ Windows thread pool for WinHTTP). A panic there aborts the process. The changes:
 - `src/index.rs`: `Index::views`, `IndexViews` and `IndexEntryView` (new) go over the entries of an index without a copy of
   each path. They use `git_index_iterator_new` and its companions, whose declarations are added to libgit2-sys's `lib.rs`;
   no C source changes for this.
+- `src/repo.rs`: `Repository::read_index` (new) reads the index file once and makes it the repository's; no C source changes for this.
 - `src/index.rs`: `Index::cmp_path_at` (new) compares the path of the entry at a position without a copy of the entry.
 
 Everything else, the licences (`LICENSE-MIT`, `LICENSE-APACHE`) included, is as published. `.github`, `ci`, `.gitmodules`,

@@ -1382,3 +1382,210 @@ fn a_submodule_that_is_named_in_pieces_is_added_in_one() {
         assert_eq!(run(&repo, &["config", "-f", ".gitmodules", "submodule.\u{e9}t.path"]).trim(), "\u{e9}t");
     });
 }
+
+/// What a person types for a branch, a remote and a worktree has the name Git gives it on a Mac: with its accents in one piece
+/// where `core.precomposeunicode` is on, and as it is typed elsewhere (`tests/native_typed_names.rs` compares with Git there).
+#[cfg(unix)]
+#[test]
+fn a_typed_name_counts_as_the_setting_says() {
+    use crate::same_names::AS_A_MAC;
+    if !crate::same_names::has_a_made_up_disk() {
+        return;
+    }
+    let name = "native_walk_tests::a_typed_name_counts_as_the_setting_says";
+    crate::network_stage::in_own_process(name, || {
+        let (pieces, whole) = ("the\u{65}\u{301}me/x", "the\u{e9}me/x");
+        let cancel = crate::Cancel::new();
+        for (is_a_mac, setting) in
+            [(true, Some("true")), (true, Some("false")), (true, None), (false, Some("true")), (false, None)]
+        {
+            let what = format!("mac {is_a_mac}, setting {setting:?}");
+            let sandbox = Sandbox::new("walk_typed_names");
+            let repo = sandbox.init("repo");
+            run(&repo, &["commit", "--quiet", "--allow-empty", "-m", "one"]);
+            let bare = sandbox.root.join("bare.git");
+            run(&sandbox.root, &["init", "--quiet", "--bare", "bare.git"]);
+            if let Some(setting) = setting {
+                run(&repo, &["config", "core.precomposeunicode", setting]);
+            }
+            let is_whole = is_a_mac && setting == Some("true");
+            let name = if is_whole { whole } else { pieces };
+            let git = common::native([]);
+            let location = git.open(&repo).unwrap();
+            let refs = |repo: &Path| run(repo, &["for-each-ref", "--format=%(refname)"]);
+            AS_A_MAC.set(is_a_mac);
+            git.create_branch(&location, pieces).unwrap();
+            assert_eq!(run(&repo, &["symbolic-ref", "HEAD"]).trim(), format!("refs/heads/{name}"), "{what}");
+            assert!(git.create_branch(&location, pieces).unwrap_err().to_string().contains("already exists"));
+            git.switch(&location, "main", None, &cancel).unwrap();
+            git.switch(&location, pieces, None, &cancel).unwrap();
+            assert_eq!(run(&repo, &["symbolic-ref", "HEAD"]).trim(), format!("refs/heads/{name}"), "{what}");
+            let url = bare.to_str().unwrap().to_string();
+            let remote = crate::Remote { name: "re\u{301}m".to_string(), url, account: String::new() };
+            git.save_remote(&location, &remote, true).unwrap();
+            let kept = if is_whole { "r\u{e9}m" } else { "re\u{301}m" };
+            assert_eq!(git.list_remotes(&location).unwrap(), [kept], "{what}");
+            assert_eq!(git.remote_name(&location, "re\u{301}m", true), kept);
+            git.push(&location, pieces, Some("re\u{301}m"), None).unwrap();
+            assert_eq!(refs(&bare), format!("refs/heads/{name}\n"), "{what}");
+            let folder = |name: &str| sandbox.root.join(name);
+            git.add_worktree(&location, &folder("tre\u{301}"), "ne\u{301}w", Some("HEAD"), None, &cancel).unwrap();
+            let made = git.worktrees(&location).unwrap().remove(1);
+            assert_eq!(made.path, folder(if is_whole { "tr\u{e9}" } else { "tre\u{301}" }), "{what}");
+            git.move_worktree(&location, &made, &folder("ne\u{301}xt")).unwrap();
+            let moved = git.worktrees(&location).unwrap().remove(1);
+            assert_eq!(moved.path, folder(if is_whole { "n\u{e9}xt" } else { "ne\u{301}xt" }), "{what}");
+            git.switch(&location, "main", None, &cancel).unwrap();
+            git.delete_branch(&location, pieces).unwrap();
+            AS_A_MAC.set(false);
+            assert!(!refs(&repo).contains(&format!("refs/heads/{name}\n")), "{what}: {}", refs(&repo));
+        }
+    });
+}
+
+/// A name that was read is never changed: a branch that the files have in pieces is found, shown as the current one and deleted
+/// as it is, its line in `packed-refs` with its file, also when a list gives its name in one piece. Of two spellings, which one
+/// file of a Mac would be, none is deleted or made over the other.
+#[cfg(unix)]
+#[test]
+fn a_branch_that_is_stored_in_pieces_is_found_and_goes_as_a_whole() {
+    use crate::same_names::AS_A_MAC;
+    if !crate::same_names::has_a_made_up_disk() {
+        return;
+    }
+    let name = "native_walk_tests::a_branch_that_is_stored_in_pieces_is_found_and_goes_as_a_whole";
+    crate::network_stage::in_own_process(name, || {
+        let (pieces, whole) = ("ce\u{301}/be\u{301}", "c\u{e9}/b\u{e9}");
+        let cancel = crate::Cancel::new();
+        let sandbox = Sandbox::new("walk_stored_names");
+        let refs = |repo: &Path| run(repo, &["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"]);
+        for (at, (packs, again, given)) in [
+            (false, false, pieces),
+            (true, false, pieces),
+            (true, true, pieces),
+            (false, false, whole),
+            (true, false, whole),
+            (true, true, whole),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let what = format!("packed {packs}, and loose {again}, asked for {given:?}");
+            let repo = sandbox.init(&format!("one-{at}"));
+            run(&repo, &["commit", "--quiet", "--allow-empty", "-m", "one"]);
+            run(&repo, &["branch", pieces]);
+            if packs {
+                run(&repo, &["pack-refs", "--all"]);
+            }
+            if again {
+                let id = run(&repo, &["commit-tree", "-m", "x", "HEAD^{tree}"]);
+                run(&repo, &["update-ref", &format!("refs/heads/{pieces}"), id.trim()]);
+                run(&repo, &["reset", "--quiet", "--soft", id.trim()]);
+            }
+            run(&repo, &["config", &format!("branch.{whole}.description"), "x"]);
+            run(&repo, &["config", "core.precomposeunicode", "true"]);
+            let git = common::native([]);
+            let location = git.open(&repo).unwrap();
+            // (the branch that is checked out, whichever way HEAD spells it)
+            let head = std::fs::read(repo.join(".git/HEAD")).unwrap();
+            std::fs::write(repo.join(".git/HEAD"), format!("ref: refs/heads/{whole}\n")).unwrap();
+            AS_A_MAC.set(true);
+            let used = git.delete_branch(&location, given).unwrap_err().to_string();
+            let listed = git.branches(&location).unwrap();
+            assert!(used.contains("used by worktree"), "{what}: {used}");
+            let is_shown = |branch: &crate::BranchReference| branch.name == pieces && branch.worktree_path.is_some();
+            assert!(listed.iter().any(is_shown), "{what}: {listed:?}");
+            std::fs::write(repo.join(".git/HEAD"), head).unwrap();
+            git.delete_branch(&location, given).unwrap();
+            AS_A_MAC.set(false);
+            assert_eq!(refs(&repo), "main\n", "{what}");
+            if given == whole {
+                assert!(!std::fs::read_to_string(repo.join(".git/config")).unwrap().contains("description"));
+            }
+        }
+        let repo = sandbox.init("two");
+        run(&repo, &["commit", "--quiet", "--allow-empty", "-m", "one"]);
+        run(&repo, &["branch", pieces]);
+        run(&repo, &["pack-refs", "--all"]);
+        let git = common::native([]);
+        let location = git.open(&repo).unwrap();
+        AS_A_MAC.set(true);
+        assert!(git.create_branch(&location, whole).unwrap_err().to_string().contains("already exists"));
+        run(&repo, &["branch", whole]);
+        let before = refs(&repo);
+        for given in [pieces, whole] {
+            let said = git.delete_branch(&location, given).unwrap_err().to_string();
+            assert!(said.contains("two spellings"), "{said}");
+            let said =
+                crate::native_write::rename_branch(&git, &location, given, "new", &cancel).unwrap_err().to_string();
+            assert!(said.contains("two spellings"), "{said}");
+        }
+        AS_A_MAC.set(false);
+        assert_eq!(refs(&repo), before);
+        run(&repo, &["branch", "--quiet", "--delete", whole]);
+        AS_A_MAC.set(true);
+        crate::native_write::rename_branch(&git, &location, whole, "new", &cancel).unwrap();
+        AS_A_MAC.set(false);
+        assert_eq!(refs(&repo), "main\nnew\n");
+    });
+}
+
+/// Two branches of a server that differ only in how an accent is written: a disk of a Mac has one file for them, so they are kept
+/// in `packed-refs`, each with its commit. Into a folder that has one of them, the other is not pushed.
+#[cfg(unix)]
+#[test]
+fn two_spellings_of_a_branch_are_not_written_over_each_other() {
+    use crate::same_names::AS_A_MAC;
+    if !crate::same_names::has_a_made_up_disk() {
+        return;
+    }
+    let name = "native_walk_tests::two_spellings_of_a_branch_are_not_written_over_each_other";
+    crate::network_stage::in_own_process(name, || {
+        let (pieces, whole) = ("ce\u{301}", "c\u{e9}");
+        let cancel = crate::Cancel::new();
+        let sandbox = Sandbox::new("walk_two_spellings");
+        let [server, here] = ["server", "here"].map(|name| sandbox.init(name));
+        for name in [pieces, whole] {
+            run(&server, &["commit", "--quiet", "--allow-empty", "-m", name]);
+            run(&server, &["branch", name]);
+        }
+        run(&here, &["remote", "add", "origin", server.to_str().unwrap()]);
+        run(&here, &["config", "core.ignorecase", "false"]);
+        let git = common::native([]);
+        let location = git.open(&here).unwrap();
+        let id = |repo: &Path, name: &str| run(repo, &["rev-parse", name]).trim().to_string();
+        AS_A_MAC.set(true);
+        let told = git.fetch_noticing(&location, None, &cancel, None).unwrap();
+        AS_A_MAC.set(false);
+        assert!(told.is_empty(), "{told:?}");
+        for name in [pieces, whole] {
+            assert_eq!(id(&here, &format!("origin/{name}")), id(&server, name));
+            assert!(!here.join(".git/refs/remotes/origin").join(name).exists(), "{name:?} is a file");
+        }
+        // one of them alone, whose file has the other spelling, is that file's reference
+        run(&here, &["update-ref", "-d", &format!("refs/remotes/origin/{pieces}")]);
+        run(&here, &["update-ref", &format!("refs/remotes/origin/{whole}"), "refs/remotes/origin/main"]);
+        run(&server, &["branch", "--quiet", "-D", pieces]);
+        run(&server, &["commit", "--quiet", "--allow-empty", "-m", "more"]);
+        run(&server, &["branch", "--force", whole]);
+        AS_A_MAC.set(true);
+        let told = git.fetch_noticing(&location, None, &cancel, None).unwrap();
+        AS_A_MAC.set(false);
+        assert!(told.is_empty(), "{told:?}");
+        assert_eq!(id(&here, &format!("origin/{whole}")), id(&server, whole));
+
+        run(&sandbox.root, &["init", "--quiet", "--bare", "bare.git"]);
+        let bare = sandbox.root.join("bare.git");
+        run(&server, &["push", "--quiet", bare.to_str().unwrap(), whole]);
+        run(&bare, &["pack-refs", "--all"]);
+        run(&server, &["branch", pieces]);
+        run(&server, &["remote", "add", "bare", bare.to_str().unwrap()]);
+        let server = git.open(&server).unwrap();
+        let before = run(&bare, &["show-ref"]);
+        AS_A_MAC.set(true);
+        let refused = git.push(&server, pieces, Some("bare"), None).unwrap_err().to_string();
+        AS_A_MAC.set(false);
+        assert!(refused.contains("accents written in another way"), "{refused}");
+        assert_eq!(run(&bare, &["show-ref"]), before);
+    });
+}

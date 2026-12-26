@@ -1135,6 +1135,18 @@ impl Repository {
         }
     }
 
+    /// The index file as it is now, read once; it becomes the index of this repository (added by Simple Git Desktop).
+    ///
+    /// [`Repository::index`] reads the file when it is asked for the first time and may answer with an older reading after
+    /// that, and [`Index::read`] behind it reads the file a second time. An `Index` that was handed out before keeps what it has
+    /// and belongs to no repository any more.
+    pub fn read_index(&self) -> Result<Index, Error> {
+        unsafe {
+            try_call!(raw::git_repository_set_index(self.raw(), ptr::null_mut()));
+        }
+        self.index()
+    }
+
     /// Set the Index file for this repository.
     pub fn set_index(&self, index: &mut Index) -> Result<(), Error> {
         unsafe {

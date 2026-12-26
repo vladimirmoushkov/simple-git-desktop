@@ -590,6 +590,11 @@ impl Token {
         self
     }
 
+    /// What the proof has to tell the person already. [`Applied::notices`] begins with it.
+    pub(crate) fn notices(&self) -> &[String] {
+        &self.0.notices
+    }
+
     /// Whether the index under the lock is what the proof saw, for every path of the move (nothing was staged or
     /// committed in between).
     pub fn still_valid(&self, index: &Index) -> bool {
@@ -642,6 +647,8 @@ pub struct Stopped {
     pub created_folders: Vec<PathBuf>,
     /// The person's Cancel stopped it.
     pub cancelled: bool,
+    /// The entries of the files that were written whole before it stopped.
+    pub written: Box<[IndexEntry]>,
 }
 
 impl Stopped {
@@ -1766,9 +1773,14 @@ impl Worker<'_> {
         }
         let was_gitlink = job.old.is_some_and(|(_, mode)| mode == GITLINK);
         if was_gitlink {
-            // a submodule's folder goes only when it is empty (or is gone already); the proof refused anything else
-            let _ = std::fs::remove_dir(&path);
-            return Outcome::Removed;
+            // a submodule's folder goes only when it is empty (or is gone already), and stays with what it holds, as with Git
+            let removed = std::fs::remove_dir(&path);
+            return match removed {
+                Err(_) if see(&path).kind == Kind::Dir => {
+                    Outcome::Kept(format!("{} was left in place: it is a submodule, and it holds files", job.path))
+                }
+                _ => Outcome::Removed,
+            };
         }
         // the second look and the delete on one handle (see `write_in_place_with`)
         let (now, meta, held) = second_look(&path);
@@ -2801,6 +2813,13 @@ fn apply_into(
     result
 }
 
+/// Those of `entries` that are of files in `written`.
+fn whole(mut entries: Vec<IndexEntry>, written: &[Vec<u8>]) -> Box<[IndexEntry]> {
+    let written: HashSet<&[u8]> = written.iter().map(Vec::as_slice).collect();
+    entries.retain(|entry| written.contains(entry.path.as_slice()));
+    entries.into_boxed_slice()
+}
+
 fn apply_counting(
     token: Token,
     index: &mut Index,
@@ -2812,7 +2831,15 @@ fn apply_counting(
     let stop = AtomicBool::new(false);
     let stopped = |notices: Vec<String>, cause: String, changed: bool| {
         let Made { files, folders, .. } = Made::take(made);
-        Stopped { notices, cause, changed, created: files, created_folders: folders, cancelled: false }
+        Stopped {
+            notices,
+            cause,
+            changed,
+            created: files,
+            created_folders: folders,
+            cancelled: false,
+            written: Box::default(),
+        }
     };
     let mut notices: Vec<String> = prepared.notices.clone();
     let mut changed = false;
@@ -3109,7 +3136,10 @@ fn apply_counting(
         record_written(&prepared.git_dir, &written);
     }
     if let Some(cause) = full {
-        return Err(stopped(notices, format!("the disk is full ({cause})"), true));
+        return Err(Stopped {
+            written: whole(entries, &written),
+            ..stopped(notices, format!("the disk is full ({cause})"), true)
+        });
     }
     if cancelled || object_changed.is_some() {
         let cause = object_changed.map_or("it was cancelled".to_string(), |path| {
@@ -3122,10 +3152,13 @@ fn apply_counting(
                 let _ = std::fs::remove_dir(folder);
             }
         }
-        return Err(Stopped { cancelled, ..stopped });
+        return Err(Stopped { cancelled, written: whole(entries, &written), ..stopped });
     }
     if entries.len() < writes.len() {
-        return Err(stopped(notices, "the move was stopped".to_string(), true));
+        return Err(Stopped {
+            written: whole(entries, &written),
+            ..stopped(notices, "the move was stopped".to_string(), true)
+        });
     }
 
     injected("worktree:index", true, notices.clone()).inspect_err(|_| {

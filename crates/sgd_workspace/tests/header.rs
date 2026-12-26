@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{AppContext as _, Entity, Task, TestAppContext};
-use sgd_core::{Git, Worktree};
+use sgd_core::{Cancel, Git, Worktree};
 use sgd_workspace::commands::{CommandRegistry, repository_commands as ids};
 use sgd_workspace::dialogs::form::edit;
 use sgd_workspace::dialogs::{AnyDialog, ConfirmationDialog, DialogModel, DialogService, FieldId, FormModel};
@@ -29,7 +29,7 @@ use sgd_workspace::header::{
     NoHeaderHooks, PublishDialog, RepositoryRegistry, RewriteRemoteDialog, RowTarget, SwitchWithChangesDialog,
     SyncRules, SyncVerb,
 };
-use sgd_workspace::operations::OperationTracker;
+use sgd_workspace::operations::{OperationHandle, OperationOptions, OperationTracker};
 use sgd_workspace::platform::{FileFilter, FilePicker, OsInfo};
 use sgd_workspace::selectors::{BranchItem, RepositoryItem, SelectorRow, SelectorViewModel, WorktreeItem};
 use sgd_workspace::settings::{
@@ -96,6 +96,7 @@ struct Header {
     commands: Entity<CommandRegistry>,
     dialogs: Entity<DialogService>,
     title: Entity<TitleBarViewModel>,
+    actions: Entity<sgd_workspace::header::HeaderActions>,
     files: Rc<TestFiles>,
     _settings_folder: Sandbox,
 }
@@ -143,9 +144,10 @@ impl Header {
             )
         });
         let files = Rc::new(TestFiles::default());
-        shell.update(cx, |shell, cx| {
-            shell.attach_header_actions(files.clone(), Rc::new(NoHeaderHooks), cx);
+        let actions = shell.update(cx, |shell, cx| {
+            let actions = shell.attach_header_actions(files.clone(), Rc::new(NoHeaderHooks), cx);
             shell.start(None, cx);
+            actions
         });
         let (controller, operations, settings, commands, dialogs, title) = shell.read_with(cx, |shell, _| {
             (
@@ -165,6 +167,7 @@ impl Header {
             commands,
             dialogs,
             title,
+            actions,
             files,
             _settings_folder: folder,
         };
@@ -2607,4 +2610,234 @@ fn a_switch_that_fails_after_the_stash_brings_the_changes_back(cx: &mut TestAppC
     assert!(said.contains("my.local") && !said.contains("stash"), "{said}");
     assert_eq!(as_left(&main), before);
     assert_eq!(std::fs::read_to_string(main.join("my.local")).unwrap(), "mine\n");
+}
+
+// ---------------------------------------------------------------------------------------------- Download LFS files
+
+/// A checkout whose `big.bin` holds only its pointer, as after a clone without the contents.
+fn a_checkout_with_a_pointer(sandbox: &Sandbox, port: u16) -> PathBuf {
+    let main = init(sandbox, "pointer");
+    sandbox.write(&main, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
+    cli(&main, &["add", ".gitattributes"]);
+    // (no filter is set up yet, so the pointer is stored as it is written)
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{LARGE_ID}\nsize {}\n", LARGE.len());
+    commit(sandbox, &main, "big.bin", &pointer, "Big");
+    cli(&main, &["remote", "add", "origin", &format!("http://127.0.0.1:{port}/r.git")]);
+    for (key, value) in [("filter.lfs.process", "git-lfs filter-process"), ("filter.lfs.required", "true")] {
+        cli(&main, &["config", key, value]);
+    }
+    main
+}
+
+fn buttons(header: &Header, cx: &mut TestAppContext) -> Vec<String> {
+    header.operations.read_with(cx, |o, _| o.notice_actions().iter().map(|action| action.label.to_string()).collect())
+}
+
+/// The button is there while a file holds only its pointer; it and the command download, can be cancelled and ask to sign
+/// in: this is what a person uses after "asks for a sign-in".
+#[gpui::test]
+fn download_lfs_files_has_a_button_while_there_is_something_to_get(cx: &mut TestAppContext) {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Case {
+        Gives,
+        Gone,
+        Cancelled,
+        SignInRefused,
+        SignInGiven,
+    }
+    for case in [Case::Gives, Case::Gone, Case::Cancelled, Case::SignInRefused, Case::SignInGiven] {
+        let what = format!("{case:?}");
+        let sandbox = Sandbox::new(&format!("lfsdownload{what}"));
+        let (port, asked) = large_file_server(match case {
+            Case::Gives => LargeServer::Gives,
+            Case::Gone => LargeServer::Gone,
+            Case::Cancelled => LargeServer::Stalls,
+            _ => LargeServer::SignIn,
+        });
+        let main = a_checkout_with_a_pointer(&sandbox, port);
+        let held = || std::fs::read_to_string(main.join("big.bin")).unwrap();
+        let pointer = held();
+        let (header, _git) = Header::opened_on(cx, &main, true);
+        assert!(pump(cx, |cx| buttons(&header, cx) == ["Download LFS files"]), "{what}: no button");
+        assert_eq!(header.notice(cx), None, "{what}: the path stays");
+        let _cancel =
+            (case == Case::Cancelled).then(|| large::cancel_once_asked(&header.operations, cx, asked, "Download"));
+        if case == Case::Gives {
+            let operations = header.operations.clone();
+            let window = cx.add_empty_window();
+            window.update(|window, cx| {
+                operations.update(cx, |tracker, cx| tracker.run_notice_action("Download LFS files", window, cx))
+            });
+        } else {
+            assert!(header.execute(cx, ids::DOWNLOAD_LFS), "{what}");
+        }
+        if matches!(case, Case::SignInRefused | Case::SignInGiven) {
+            let dialog = header.dialog::<sgd_workspace::signin::CredentialsDialog>(cx);
+            assert_eq!(held(), pointer, "{what}: while the question is open");
+            if case == Case::SignInRefused {
+                header.cancel(cx, &dialog);
+            } else {
+                dialog.update(cx, |dialog, _| {
+                    dialog.set_username("ann");
+                    dialog.set_secret(sgd_workspace::secret::Secret::from_text("not-a-real-password"));
+                    dialog.set_save(false);
+                });
+                header.accept(cx, &dialog);
+            }
+        }
+        header.settle(cx);
+        drain(cx, 20);
+        let got = matches!(case, Case::Gives | Case::SignInGiven);
+        assert_eq!(held(), if got { LARGE.to_string() } else { pointer.clone() }, "{what}");
+        assert_eq!(header.has_error(cx), case == Case::Gone, "{what}: {}", header.error_details(cx));
+        match case {
+            Case::Gives | Case::SignInGiven => {
+                assert_eq!(header.notice(cx).as_deref(), Some("Downloaded 1 LFS file"), "{what}")
+            }
+            Case::Cancelled => {
+                assert_eq!(header.notice(cx).as_deref(), Some("Cancelled. The files that arrived stay."), "{what}")
+            }
+            _ => {}
+        }
+        let left: &[&str] = if got { &[] } else { &["Download LFS files"] };
+        assert!(pump(cx, |cx| buttons(&header, cx) == left), "{what}: {:?}", buttons(&header, cx));
+    }
+}
+
+/// Without large files there is no button, and the command says that there is nothing to get.
+#[gpui::test]
+fn download_lfs_files_with_nothing_to_get_says_so(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("lfsnothing");
+    let checkout = sandbox.repository("plain", &[("a.txt", "one\n")]);
+    let (header, _git) = Header::opened_on(cx, &checkout, true);
+    drain(cx, 20);
+    assert_eq!(buttons(&header, cx), Vec::<String>::new());
+    assert!(header.execute(cx, ids::DOWNLOAD_LFS));
+    header.settle(cx);
+    assert_eq!(header.notice(cx).as_deref(), Some("No LFS files to download"));
+}
+
+/// Closing the repository takes the button away.
+#[gpui::test]
+fn closing_the_repository_takes_the_download_button_away(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("lfsclose");
+    let main = a_checkout_with_a_pointer(&sandbox, 9);
+    let (header, _git) = Header::opened_on(cx, &main, true);
+    assert!(pump(cx, |cx| buttons(&header, cx) == ["Download LFS files"]), "no button");
+    header.controller.update(cx, |controller, cx| controller.close(cx));
+    drain(cx, 20);
+    assert_eq!(buttons(&header, cx), Vec::<String>::new());
+}
+
+/// A look for pointer files that a test holds back: what each was asked to look at, its Cancel and the answer it waits
+/// for.
+#[derive(Default, Clone)]
+struct HeldLooks(Arc<std::sync::Mutex<Vec<HeldLook>>>);
+
+struct HeldLook {
+    folder: String,
+    cancel: Cancel,
+    answer: Option<futures::channel::oneshot::Sender<anyhow::Result<Vec<String>>>>,
+}
+
+impl HeldLooks {
+    fn set_on(&self, header: &Header, cx: &mut TestAppContext) {
+        let held = self.0.clone();
+        let look: sgd_workspace::header::LargeFilesLook = Arc::new(move |_, location, cancel| {
+            let (answer, waits) = futures::channel::oneshot::channel();
+            let folder = name_of(location.worktree_path.as_deref().expect("a checkout"));
+            held.lock().unwrap().push(HeldLook { folder, cancel, answer: Some(answer) });
+            Box::pin(async move { waits.await.unwrap_or_else(|_| Ok(Vec::new())) })
+        });
+        header.actions.update(cx, |actions, _| actions.set_large_files_look(look));
+    }
+
+    fn folders(&self) -> Vec<String> {
+        self.0.lock().unwrap().iter().map(|look| look.folder.clone()).collect()
+    }
+
+    fn cancelled(&self, index: usize) -> bool {
+        self.0.lock().unwrap()[index].cancel.is_cancelled()
+    }
+
+    /// The look finds that many files. (It may be gone by now.)
+    fn found(&self, index: usize, count: usize) {
+        let answer = self.0.lock().unwrap()[index].answer.take().expect("not answered yet");
+        let _ = answer.send(Ok(vec!["big.bin".to_string(); count]));
+    }
+}
+
+fn write_begins(header: &Header, cx: &mut TestAppContext) -> OperationHandle {
+    let write = header.operations.update(cx, |o, cx| o.start("Writing…", OperationOptions::WRITE, cx));
+    drain(cx, 20);
+    write.expect("no other write runs")
+}
+
+fn write_ends(header: &Header, cx: &mut TestAppContext, write: OperationHandle) {
+    header.operations.update(cx, |o, cx| o.complete(write.id(), None, Vec::new(), cx));
+    drain(cx, 20);
+}
+
+/// A look that runs is cancelled when a write begins, so that it takes nothing from the write; the write's end looks
+/// again.
+#[gpui::test]
+fn a_look_for_large_files_is_cancelled_when_a_write_begins(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("lfslookwrite");
+    let main = a_checkout_with_a_pointer(&sandbox, 9);
+    let (header, _git) = Header::opened_on(cx, &main, true);
+    let looks = HeldLooks::default();
+    looks.set_on(&header, cx);
+    let write = write_begins(&header, cx);
+    write_ends(&header, cx, write);
+    assert_eq!(looks.folders(), ["pointer"]);
+    assert!(!looks.cancelled(0));
+    let write = write_begins(&header, cx);
+    assert!(looks.cancelled(0), "the look runs beside the write");
+    assert_eq!(looks.folders().len(), 1, "no look while the write runs");
+    write_ends(&header, cx, write);
+    assert_eq!(looks.folders().len(), 2);
+    assert!(!looks.cancelled(1));
+}
+
+/// Opening another checkout cancels the look of the first, and what it found never shows there.
+#[gpui::test]
+fn what_a_look_found_never_shows_in_another_checkout(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("lfslookother");
+    let first = a_checkout_with_a_pointer(&sandbox, 9);
+    let second = sandbox.repository("second", &[("a.txt", "one\n")]);
+    let (header, _git) = Header::opened_on(cx, &first, true);
+    let looks = HeldLooks::default();
+    looks.set_on(&header, cx);
+    let write = write_begins(&header, cx);
+    write_ends(&header, cx, write);
+    header.open(cx, &second);
+    drain(cx, 20);
+    assert_eq!(looks.folders(), ["pointer", "second"]);
+    assert!(looks.cancelled(0), "the first look goes on");
+    looks.found(0, 3);
+    drain(cx, 20);
+    assert_eq!(buttons(&header, cx), Vec::<String>::new(), "the first checkout's count");
+    looks.found(1, 1);
+    drain(cx, 20);
+    assert_eq!(buttons(&header, cx), ["Download LFS files"]);
+}
+
+/// A repository that is only read has the files, but no button for what cannot be done there.
+#[gpui::test]
+fn no_download_button_where_the_repository_is_only_read(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("lfsreadonly");
+    let main = a_checkout_with_a_pointer(&sandbox, 9);
+    cli(&main, &["refs", "migrate", "--ref-format=reftable"]);
+    let (header, git) = Header::opened_on(cx, &main, true);
+    let git = git.expect("the built-in engine");
+    let location = git.open(&main).unwrap();
+    assert_eq!(git.large_files_not_here(&location, &Cancel::new()).unwrap(), ["big.bin"]);
+    header.settle(cx);
+    drain(cx, 100);
+    assert_eq!(buttons(&header, cx), Vec::<String>::new());
+    assert!(!header.execute(cx, ids::DOWNLOAD_LFS));
+    let reason = header
+        .commands
+        .read_with(cx, |commands, _| commands.get(ids::DOWNLOAD_LFS).map(|command| command.tooltip().to_string()));
+    assert_eq!(reason.as_deref(), git.write_blocked(&location, sgd_core::WriteKind::DownloadLargeFiles));
 }

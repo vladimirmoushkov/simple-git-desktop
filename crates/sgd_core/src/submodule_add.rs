@@ -22,9 +22,9 @@ use crate::native_write::config_text::Written;
 use crate::native_write::hooks::{HookSet, index_changed};
 use crate::native_write::index_txn::IndexTxn;
 use crate::native_write::sharing;
-use crate::process::git_error;
+use crate::process::{full_path, git_error};
 use crate::progress::Progress;
-use crate::submodule_clone::{Created, Place, checked_git_dir};
+use crate::submodule_clone::{Created, Place, checked_git_dir, pointer_to};
 use crate::submodule_config::{check_submodule_name, starts_with_dot_dot_slash, starts_with_dot_slash, unsupported};
 use anyhow::Result;
 use git2::Config;
@@ -41,7 +41,8 @@ fn fatal(error: &git2::Error) -> anyhow::Error {
 }
 
 impl Git {
-    /// The native `add_submodule`; the caller holds the write lock. The answer: what the clone left out.
+    /// The native `add_submodule`; the caller holds the write lock. The answer: the files that could not be
+    /// written, and what the clone left out.
     pub(crate) fn native_add_submodule(
         &self,
         checkout: &RepositoryLocation,
@@ -111,7 +112,26 @@ Choose another folder, or change that rule and add the submodule again."
             _ => {}
         }
         let folder = worktree.join(relative);
-        if let Ok(metadata) = folder.symlink_metadata() {
+        let gitdir = checked_git_dir(&checkout.git_directory, name)?;
+        // what a killed add of the same submodule left: it is gone on with
+        let unfinished = crate::submodule_unfinished::is_ours(&gitdir, &realrepo);
+        let mut placed = false;
+        if unfinished && folder.symlink_metadata().is_ok_and(|metadata| metadata.is_dir()) {
+            let (folder, gitdir) = (full_path(&folder), full_path(&gitdir));
+            let pointer = pointer_to(&gitdir, &folder);
+            crate::submodule_unfinished::clear_pointer(&folder, &pointer, true);
+            placed = crate::submodule_unfinished::is_checked_out(&folder, &gitdir, &pointer, branch);
+            if !placed && std::fs::read_dir(&folder).is_ok_and(|mut entries| entries.next().is_some()) {
+                return Err(git_error(
+                    format!(
+                        "fatal: Adding this submodule was interrupted while its files were written to '{relative}'. Take what you \
+want to keep out of that folder, remove the folder, and add the submodule again: what was downloaded is used."
+                    ),
+                    128,
+                ));
+            }
+        }
+        if !placed && let Ok(metadata) = folder.symlink_metadata() {
             if folder.join(".git").symlink_metadata().is_ok() {
                 return Err(unsupported(
                     "add a submodule",
@@ -125,8 +145,7 @@ Choose another folder, or change that rule and add the submodule again."
                 return Err(git_error(format!("fatal: '{relative}' already exists and is not a valid git repo"), 128));
             }
         }
-        let gitdir = checked_git_dir(&checkout.common_directory, name)?;
-        if gitdir.symlink_metadata().is_ok() {
+        if !unfinished && gitdir.symlink_metadata().is_ok() {
             let remotes = Config::open(&gitdir.join("config"))
                 .ok()
                 .map(|config| {
@@ -173,8 +192,16 @@ submodule; the kept repository is in .git/modules.",
         hooks.ensure_runnable(OP, &["post-index-change"])?;
         // 3. the repository and its files
         let mut created = Created::default();
+        if unfinished {
+            if !placed {
+                crate::submodule_unfinished::clear_locks(&gitdir, &folder);
+            }
+            crate::submodule_unfinished::mark(&gitdir).map_err(|error| {
+                git_error(format!("fatal: could not write in '{}': {error}", gitdir.display()), 128)
+            })?;
+        }
         let place = Place { name, path: relative, url: &realrepo, recorded: None, branch, config: &config };
-        if let Err(error) = self.place_submodule(checkout, &place, progress, cancel, None, &mut created) {
+        if !placed && let Err(error) = self.place_submodule(checkout, &place, progress, cancel, None, &mut created) {
             return Err(created.undo_after(error));
         }
         // a test's chance to be the other program that writes while the clone runs
@@ -215,8 +242,9 @@ submodule; the kept repository is in .git/modules.",
         })();
         match outcome {
             Ok(()) => {
+                crate::submodule_unfinished::unmark(&gitdir);
                 index_changed(&mut hooks, false);
-                Ok(created.left_out)
+                Ok(created.notices.into_iter().chain(created.left_out).collect())
             }
             Err(error) => {
                 // back to what was there: the two settings, `.gitmodules`, and the folders and files this call made

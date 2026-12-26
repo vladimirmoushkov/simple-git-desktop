@@ -12,7 +12,7 @@
 //! - **Git refuses or fails:** the engine has to end with an error too, with nothing changed or with what Git leaves.
 //!
 //! The `..._can_be_met` tests run without our engine: Git stands in for it. Merges, cherry-picks, conflicts, submodule
-//! updates, the squash and the undo work already. The others wait for the code (`refuse_sparse_checkout`) and are ignored until then; each group goes with its own step. The generated ones read
+//! updates, the squash, the undo and the stash work already. The others wait for the code (`refuse_sparse_checkout`) and are ignored until then; each group goes with its own step. The generated ones read
 //! `SPARSE_WRITES_SEED` and `SPARSE_WRITES_ROUNDS`.
 #![cfg(unix)]
 
@@ -590,6 +590,33 @@ fn stash_cases() -> Vec<Case> {
             ],
         ),
         case(
+            "staged inside and edited outside",
+            |d| {
+                sparse(d);
+                stage_text(d, "in/a.txt");
+                mine(d, &["out/c.txt"]);
+            },
+            there_and_back(),
+        ),
+        case(
+            "staged outside and edited to another text",
+            |d| {
+                sparse(d);
+                stage_text(d, "out/c.txt");
+                mine(d, &["out/c.txt"]);
+            },
+            there_and_back(),
+        ),
+        case(
+            "staged outside, and the old text is there",
+            |d| {
+                sparse(d);
+                stage_text(d, "out/c.txt");
+                write(d, "out/c.txt", "c\n");
+            },
+            there_and_back(),
+        ),
+        case(
             "a left-out file is there again, clean",
             |d| {
                 sparse(d);
@@ -619,6 +646,14 @@ fn stash_cases() -> Vec<Case> {
             "an untracked file outside stays",
             |d| (sparse(d), mine(d, &["out/own.txt", "in/a.txt"])).1,
             [there_and_back(), with_untracked()].concat(),
+        ),
+        case(
+            "untracked files, and other patterns before they come back",
+            |d| (sparse(d), mine(d, &["in/own.txt"])).1,
+            vec![
+                vec![Stash(true), By("wider patterns", |d| patterns(d, true, WIDE)), Apply],
+                vec![Stash(true), By("narrower patterns", |d| patterns(d, true, NARROW)), Apply],
+            ],
         ),
         case("staged outside without its file", |d| (sparse(d), staged_only(d, "out/c.txt")).1, there_and_back()),
         case("staged outside with its file", |d| (sparse(d), stage_text(d, "out/c.txt")).1, there_and_back()),
@@ -1011,18 +1046,15 @@ fn switch_with_submodules() -> Vec<Case> {
     let to = |names: &[&'static str]| names.iter().map(|name| vec![Switch(name)]).collect::<Vec<_>>();
     vec![
         case("both checked out", sparse, to(&["same", "moved", "added"])),
-        // Git leaves the folder and drops the entry. Not done yet in either kind of checkout: the refusal is the same one
-        refused_by_us("in/sub", case("both checked out, one is dropped", sparse, to(&["removed"]))),
+        // Git leaves the folder and drops the entry
+        case("both checked out, one is dropped", sparse, to(&["removed"])),
         // Git deletes the folder with the repository in it, and commits that are only there go with it
         refused_by_us("in/sub", case("both checked out, a file takes the place", sparse, to(&["replaced"]))),
         case("edited inside", |d| (sparse(d), mine(d, &["in/sub/f.txt", "out/sub/f.txt"])).1, to(&["same", "moved"])),
-        refused_by_us(
-            "in/sub",
-            case(
-                "edited inside, and it is dropped",
-                |d| (sparse(d), mine(d, &["in/sub/f.txt", "out/sub/f.txt"])).1,
-                to(&["removed"]),
-            ),
+        case(
+            "edited inside, and it is dropped",
+            |d| (sparse(d), mine(d, &["in/sub/f.txt", "out/sub/f.txt"])).1,
+            to(&["removed"]),
         ),
         loses(
             &["in/sub/f.txt"],
@@ -1626,6 +1658,21 @@ fn write_what_git_forgot(pair: &Pair, hidden: &[String]) {
     }
 }
 
+/// What Git does not bring back from a stash, shown by `what_a_stash_changes_outside_is_never_dropped`: the text of a file
+/// outside that is neither in a file nor in the index. It is written in Git's copy too, but only when ours has it.
+fn write_what_git_dropped(pair: &Pair) {
+    let text = |name: &str, d: &Path| git_try(d, &["show", name]).stdout;
+    let changed = git_ok(&pair.git, &["diff", "--name-only", "--diff-filter=AM", "stash@{0}^1", "stash@{0}"]);
+    let ours = disk(&pair.native);
+    for name in changed.lines().filter(|name| gone(&pair.git, name)) {
+        let stashed = text(&format!("stash@{{0}}:{name}"), &pair.git);
+        if text(&format!(":{name}"), &pair.git) != stashed && ours.get(name) == Some(&format!("{stashed:?}")) {
+            git_ok(&pair.git, &["update-index", "--no-skip-worktree", "--", name]);
+            write(&pair.git, name, &stashed);
+        }
+    }
+}
+
 /// Does `act` in both copies and compares.
 fn compare(pair: &Pair, mover: Mover, act: &Act, time: i64) -> Result<End, String> {
     let before = [false, true].map(|empty| state(&pair.native, empty));
@@ -1680,6 +1727,9 @@ fn compare(pair: &Pair, mover: Mover, act: &Act, time: i64) -> Result<End, Strin
     if ours.is_ok() || act.stopped(&pair.git, &git) {
         write_what_git_forgot(pair, &hidden);
     }
+    if matches!(act, Apply) && ours.is_ok() {
+        write_what_git_dropped(pair);
+    }
     let want = [false, true].map(|empty| state(&pair.git, empty));
     if !git.ok() && !act.stopped(&pair.git, &git) {
         let fault = |said: &String| refusal_fault(&pair.native, act, said, unchanged, want[1] == after[1]);
@@ -1700,10 +1750,28 @@ fn compare(pair: &Pair, mover: Mover, act: &Act, time: i64) -> Result<End, Strin
     {
         return Err(format!("giving up the merge loses {file}, which was not said: {told:?}"));
     }
-    // A merge that is up to date changes nothing with us. Git saves then which files outside are there again: the bits differ,
+    // A merge that is up to date and a stash with nothing to save change nothing with us. Git saves then which files outside are there again: the bits differ,
     // and the file shows as deleted once it is gone.
-    let idle = matches!(act, Merge(_)) && git.text().contains("Already up to date");
+    let idle = matches!(act, Merge(_)) && git.text().contains("Already up to date")
+        || matches!(act, Stash(_)) && git.text().contains("No local changes to save");
     if idle && unchanged && want[1].replace(" -S- ", " --- ") == after[1].replace(" -S- ", " --- ") {
+        return Ok(End::AsGit);
+    }
+    // Git does not clean an empty folder away when files that are left out belong to it. We do, and lose nothing.
+    let folders = |state: &str| -> Vec<String> {
+        state.lines().filter(|line| line.ends_with(" = empty folder")).map(str::to_string).collect()
+    };
+    let more = folders(&want[1]);
+    if matches!(act, Stash(true))
+        && want[0] == after[0]
+        && folders(&after[1]).iter().all(|folder| more.contains(folder))
+    {
+        let ours = folders(&after[1]);
+        for folder in
+            more.iter().filter(|line| !ours.contains(line)).filter_map(|line| line.strip_suffix("/ = empty folder"))
+        {
+            std::fs::create_dir_all(pair.native.join(folder)).unwrap();
+        }
         return Ok(End::AsGit);
     }
     if want[1] != after[1] {
@@ -1771,6 +1839,105 @@ fn edited_in_conflict(d: &Path) -> Vec<String> {
     unmerged.lines().filter(|name| read(d, name) == MINE).map(str::to_string).collect()
 }
 
+/// Git 2.56.1 leaves a change outside in the stash without a word when it stages again what was staged, or when the old text
+/// of the file is there; a pop deletes the stash then. The engine writes the file.
+#[test]
+fn what_a_stash_changes_outside_is_never_dropped() {
+    type Make = fn(&Path);
+    let nothing: Make = |_| {};
+    let cases: [(&str, Make, Make, &str, &str, &str); 5] = [
+        (
+            "one inside is staged",
+            |d| (stage_text(d, "in/a.txt"), mine(d, &["out/c.txt"])).1,
+            nothing,
+            "out/c.txt",
+            "c\n",
+            "M  in/a.txt\n M out/c.txt\n",
+        ),
+        (
+            "staged and edited",
+            |d| (stage_text(d, "out/c.txt"), mine(d, &["out/c.txt"])).1,
+            nothing,
+            "out/c.txt",
+            "staged\n",
+            "MM out/c.txt\n",
+        ),
+        (
+            "a new file is staged and edited",
+            |d| (stage_text(d, "out/new.txt"), mine(d, &["out/new.txt"])).1,
+            nothing,
+            "out/new.txt",
+            "staged\n",
+            "AM out/new.txt\n",
+        ),
+        (
+            "another one outside is staged",
+            |d| (stage_text(d, "out/d.txt"), mine(d, &["out/c.txt"])).1,
+            nothing,
+            "out/c.txt",
+            "c\n",
+            " M out/c.txt\nM  out/d.txt\n",
+        ),
+        (
+            "the old text is there",
+            |d| mine(d, &["out/c.txt"]),
+            |d| write(d, "out/c.txt", "c\n"),
+            "out/c.txt",
+            "c\n",
+            " M out/c.txt\n",
+        ),
+    ];
+    for (name, change, between, path, entry, status) in cases {
+        let sb = Sandbox::new("sparse-stash-dropped");
+        let pair = empty_pair(&sb);
+        pair.both(|d| {
+            plain_base(d);
+            sparse(d);
+            change(d);
+            assert!(git_act(d, &Stash(false), START).ok(), "{name}");
+            between(d);
+        });
+        assert!(git_dated_try(&pair.git, START + 1, &["stash", "pop", "-q", "--index"]).ok(), "{name}");
+        assert!(gone(&pair.git, path), "{name}: Git brings {path} back, and this test is not needed");
+        assert_ne!(git_try(&pair.git, &["show", &format!(":{path}")]).stdout, MINE, "{name}");
+        assert_eq!(git_ok(&pair.git, &["stash", "list"]), "", "{name}: Git has deleted the stash");
+        let (git, at, d) = (native_dated(START + 1), location(&pair.native), &pair.native);
+        let list = git.stashes(&at).unwrap();
+        let result = git.apply_stash(&at, &list[0], true, &Cancel::new()).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        assert!(result.dropped && result.index_restored, "{name}: {result:?}");
+        let said = format!(
+            "'{path}' is outside the sparse checkout and was written all the same, because its change is not staged"
+        );
+        assert_eq!(result.notices, [said], "{name}");
+        assert_eq!(read(d, path), MINE, "{name}");
+        assert_eq!(git_ok(d, &["show", &format!(":{path}")]), entry, "{name}");
+        assert_eq!(git_ok(d, &["status", "--porcelain"]), status, "{name}");
+    }
+}
+
+/// With `sparse.expectFilesOutsideOfPatterns` the index can say of a file inside that it is left out while it is there. Git
+/// does not look at it, writes HEAD's text over it, and the stash does not have what was in it.
+#[test]
+fn a_stash_that_would_write_over_an_unseen_file_is_refused() {
+    let sb = Sandbox::new("sparse-stash-unseen");
+    let pair = empty_pair(&sb);
+    pair.both(|d| {
+        plain_base(d);
+        sparse(d);
+        expect_files(d);
+        git_ok(d, &["update-index", "--skip-worktree", "in/deep/b.txt"]);
+        mine(d, &["in/a.txt", "in/deep/b.txt"]);
+    });
+    assert!(git_act(&pair.git, &Stash(false), START).ok());
+    assert_ne!(read(&pair.git, "in/deep/b.txt"), MINE, "Git keeps the file, and the refusal is not needed");
+    assert_ne!(git_try(&pair.git, &["show", "stash@{0}:in/deep/b.txt"]).stdout, MINE);
+    let d = &pair.native;
+    let before = state(d, true);
+    let said = native_dated(START).stash(&location(d), None, false, &Cancel::new()).unwrap_err().to_string();
+    assert!(said.contains("'in/deep/b.txt' is marked as left out"), "{said}");
+    assert_eq!(state(d, true), before);
+}
+
 macro_rules! twins {
     ($(($cases:ident, $base:ident, $least:expr, $met:ident, $ours:ident $(, $waits:literal)? $(,)?)),+ $(,)?) => {$(
         #[test]
@@ -1795,14 +1962,7 @@ twins![
         resolved_conflicts_can_be_met,
         a_conflict_outside_marked_as_resolved_ends_as_gits_with_sparse,
     ),
-    (
-        stash_cases,
-        plain_base,
-        35,
-        stashes_can_be_met,
-        a_stash_ends_as_gits_or_loses_nothing,
-        "waits for the stash in a sparse checkout"
-    ),
+    (stash_cases, plain_base, 35, stashes_can_be_met, a_stash_ends_as_gits_or_loses_nothing,),
     (undo_cases, undo_base, 12, undos_can_be_met, an_undo_ends_as_gits),
     (
         worktree_cases,
@@ -2497,7 +2657,6 @@ fn generated_merges_end_as_gits_or_lose_nothing() {
 }
 
 #[test]
-#[ignore = "waits for the stash in a sparse checkout"]
 fn generated_stashes_end_as_gits_or_lose_nothing() {
     generated(engine, "stash", 60);
 }

@@ -509,24 +509,121 @@ fn a_pack_of_the_same_name_is_whole_afterwards() {
     }
 }
 
-/// A person stops it while it is sent: it is not said that the folder may have changed, and nothing stays there.
+/// A person stops a push of a branch and two tags, at each thing it tells and at times in between (while objects are read,
+/// compared, written, looked at). The references are written by this program itself, so it knows: either it was cancelled and the
+/// folder is as before, with nothing left in it, or all went.
 #[test]
-fn a_push_that_is_cancelled_while_it_is_sent_leaves_nothing() {
+fn a_cancelled_push_did_nothing_or_all() {
     let world = World::new("push-cancelled");
-    let (folder, _) = one_behind(&world);
+    let (folder, work) = (world.folder(0), world.work());
+    git_ok(&work, &["config", "push.followTags", "true"]);
+    let text = |turn: usize, file: usize| -> String {
+        (0..3000).map(|line| format!("{file} {line} {}\n", if line % 40 == turn { turn } else { 9 })).collect()
+    };
+    for turn in 0..3 {
+        (0..30).for_each(|file| write(&work, &format!("big{file}"), &text(turn, file)));
+        git_ok(&work, &["add", "-A"]);
+        git_dated_ok(&work, T0, &["commit", "-q", "-m", "big"]);
+        if turn > 0 {
+            git_dated_ok(&work, T0, &["tag", "-a", "-m", "x", &format!("t{turn}")]);
+        }
+    }
+    let kept = world.sandbox.path("kept.git");
+    copy(&folder, &kept);
     let before = state(&folder);
-    let cancel = Cancel::new();
-    let progress = |now: Progress| {
-        if now.phase == "Writing objects" && now.completed.is_some() {
-            cancel.cancel();
+    let push = |cancel: &Cancel, progress: &dyn Fn(Progress)| {
+        std::fs::remove_dir_all(&folder).unwrap();
+        copy(&kept, &folder);
+        let _ = git_try(&work, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        let start = std::time::Instant::now();
+        let done = native().push_with_progress(&location(&work), "main", Some("origin"), Some(progress), cancel, None);
+        (done, start.elapsed())
+    };
+    let phases = std::cell::RefCell::new(Vec::new());
+    let (done, whole) = push(&Cancel::new(), &|now| phases.borrow_mut().push(now.phase));
+    done.unwrap();
+    let after = state(&folder);
+    assert_eq!(after.references.lines().count(), before.references.lines().count() + 2);
+    let phases = phases.into_inner();
+
+    let mut cancelled = 0;
+    let mut check = |when: String, done: anyhow::Result<()>| {
+        let now = state(&folder);
+        match done {
+            Ok(()) => {
+                assert_eq!((now.references, now.others), (after.references.clone(), after.others.clone()), "{when}")
+            }
+            Err(error) => {
+                cancelled += 1;
+                assert!(sgd_core::is_cancelled(&error), "{when}: {error:#}");
+                assert!(sgd_core::push_unsure(&error).is_none(), "{when}: {error:#}");
+                assert_eq!(now, before, "{when}");
+            }
         }
     };
-    let error = native()
-        .push_with_progress(&location(&world.work()), "main", Some("origin"), Some(&progress), &cancel, None)
-        .unwrap_err();
-    assert!(sgd_core::is_cancelled(&error), "{error:#}");
-    assert!(sgd_core::push_unsure(&error).is_none(), "{error:#}");
-    assert_eq!(state(&folder), before);
+    let steps = phases.len();
+    for step in (0..steps).step_by(steps.div_ceil(25)) {
+        let (cancel, count) = (Cancel::new(), std::cell::Cell::new(0));
+        let (done, _) = push(&cancel, &|_| {
+            if count.replace(count.get() + 1) == step {
+                cancel.cancel();
+            }
+        });
+        check(format!("at {step} of {steps}, {}", phases[step]), done);
+    }
+    for part in 0..40u32 {
+        let cancel = Cancel::new();
+        let other = cancel.clone();
+        let timer = std::thread::spawn(move || {
+            std::thread::sleep(whole * part / 36);
+            other.cancel();
+        });
+        let (done, _) = push(&cancel, &|_| {});
+        timer.join().unwrap();
+        check(format!("after {part} parts of 36 of {whole:?}"), done);
+    }
+    phases.iter().collect::<BTreeSet<_>>().iter().for_each(|phase| println!("EVIDENCE|{phase}"));
+    println!("EVIDENCE|{steps} steps, {whole:?}, {cancelled} cancelled");
+    assert!(cancelled > 10, "{cancelled}");
+}
+
+/// Of a branch and two tags the folder can't take one, because its lock is held: the others are written, and the person is told
+/// which went and which didn't, not that something may have arrived.
+#[test]
+fn what_went_of_several_is_said() {
+    for (held, went) in [("refs/tags/t1", "main"), ("refs/heads/main", "t1")] {
+        let world = World::new("push-some");
+        let (folder, work) = (world.folder(1), world.work());
+        git_ok(&work, &["config", "push.followTags", "true"]);
+        commit(&work, "more");
+        for tag in ["t1", "t2"] {
+            git_dated_ok(&work, T0, &["tag", "-a", "-m", "x", tag]);
+        }
+        let before = state(&folder);
+        let lock = folder.join(format!("{held}.lock"));
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, "").unwrap();
+        let error = native()
+            .push_with_progress(&location(&work), "main", Some("origin"), None, &Cancel::new(), None)
+            .unwrap_err();
+        let said = format!("{error:#}");
+        println!(
+            "EVIDENCE|{held} is held: {}",
+            said.replace(&world.sandbox.path("").display().to_string(), "").replace('\n', " / ")
+        );
+        let id = |repo: &Path, name: &str| git_try(repo, &["rev-parse", "-q", "--verify", name]).stdout;
+        for name in ["refs/heads/main", "refs/tags/t1", "refs/tags/t2"] {
+            let took = id(&folder, name) == id(&work, name);
+            assert_eq!(took, name != held, "{name}");
+        }
+        assert!(sgd_core::push_unsure(&error).is_none(), "{said}");
+        assert!(said.contains(&format!("-> {held} (")), "{said}");
+        assert!(
+            said.lines().any(|line| !line.contains("rejected") && line.contains(went) && line.contains("t2")),
+            "{said}"
+        );
+        assert_eq!(state(&folder).others, [before.others, vec![]].concat(), "{said}");
+    }
 }
 
 /// The folder is a partial clone. What it lacks is excused when an object from its promisor remote names it: files always, but
@@ -646,8 +743,7 @@ fn what_is_deleted_in_the_folder_meanwhile_is_missed() {
 }
 
 /// The other direction: a fetch from a shallow folder. When the cut is not in the history here, it must not become ours, also not
-/// in a repository without any reference. (A known difference: Git leaves such a branch out with a warning and brings the
-/// others, the engine refuses the fetch.) Only a clone takes the cut over.
+/// in a repository without any reference: the branch is left out, and that is said. Only a clone takes the cut over.
 #[test]
 fn a_fetch_from_a_shallow_folder_takes_no_cut_over() {
     let mut differ = Vec::new();
@@ -680,12 +776,12 @@ fn a_fetch_from_a_shallow_folder_takes_no_cut_over() {
             (refs, shallow, git_try(at, &["fsck"]).code)
         };
         let git = git_try(&theirs, &["fetch"]);
-        let done = native().fetch(&location(&ours), &Cancel::new(), None).map_err(|error| format!("{error:#}"));
+        let done = native().fetch_noticing(&location(&ours), None, &Cancel::new(), None);
+        let done = done.map(|said| said.join("\n")).map_err(|error| format!("{error:#}"));
         println!("EVIDENCE|{case}: Git {}, ours {done:?}", git.text());
         assert_eq!(git.text().contains("shallow"), case != "a whole clone", "{case}: {}", git.text());
         match &done {
-            Ok(()) if case == "a whole clone" => {}
-            Err(text) if case != "a whole clone" && text.contains(SHALLOW) => {}
+            Ok(said) if said.contains("shallow repository") == (case != "a whole clone") => {}
             _ => differ.push(format!("{case}: {done:?}")),
         }
         if look(&ours) != look(&theirs) || look(&ours).1.is_some() {
@@ -715,4 +811,47 @@ fn one_push() {
         start.elapsed().as_secs_f64() * 1000.0,
         done.map_or_else(|e| format!("{e:#}"), |()| "ok".into())
     );
+}
+
+/// The folder has more tags than the push reads the folders of, each on a commit of its own, half of them with a text of their
+/// own. The new commits have files that only a tag leads to, the newest and the oldest one, and go on from a third.
+#[test]
+fn beside_many_tags() {
+    let sides = [false, true].map(|ours| {
+        let world = World::new("push-tags");
+        let (folder, work) = (world.folder(0), world.work());
+        let mut text = String::new();
+        for number in 0..250 {
+            let when = 1_500_000_000 + number * 60;
+            text += &format!("commit refs/heads/aside\ncommitter P <p@example.com> {when} +0000\ndata 1\nm\n");
+            text += &format!("from {}\nM 100644 inline tagged/{number}\ndata 9\ntext {number:03}\n\n", world.ids[1]);
+            text += &if number % 2 == 0 {
+                format!("reset refs/tags/t{number}\nfrom refs/heads/aside\n\n")
+            } else {
+                format!(
+                    "tag t{number}\nfrom refs/heads/aside\ntagger P <p@example.com> {when} +0000\ndata 1\nt\nreset refs/heads/aside\n\n"
+                )
+            };
+        }
+        feed(&work, &["fast-import", "--quiet", "--force"], text.as_bytes());
+        git_ok(&work, &["push", "-q", "origin", "--tags"]);
+        for tag in ["t0", "t249"] {
+            let name = format!("tagged/{}", &tag[1..]);
+            git_ok(&work, &["checkout", "-q", tag, "--", &name]);
+            git_ok(&work, &["mv", &name, &format!("again-{tag}")]);
+        }
+        commit(&work, "c5");
+        git_dated_ok(&work, T0, &["merge", "-q", "--no-ff", "-m", "merge", "t77"]);
+        if ours {
+            native().push(&location(&work), "main", Some("origin"), None).unwrap();
+        } else {
+            git_ok(&work, &["push", "-q", "origin", "main"]);
+        }
+        git_ok(&folder, &["fsck", "--strict"]);
+        assert_eq!(at(&folder, "main"), at(&work, "main"));
+        let State { references, objects, .. } = state(&folder);
+        (references, objects)
+    });
+    assert_eq!(sides[0].0.lines().count(), 251);
+    assert_eq!(sides[0], sides[1]);
 }

@@ -955,3 +955,80 @@ fn the_conflict_tools_are_not_drawn_over_the_lists_in_the_smallest_window(cx: &m
     let resolve = view.bounds("conflict:mark-resolved").unwrap();
     assert_eq!(open.top(), resolve.top(), "two that fit share a row");
 }
+
+/// A merge in a sparse checkout stopped on `count` files outside it, which the person then deleted; `in/a.txt` is changed
+/// too.
+fn conflicts_outside(sandbox: &Sandbox, count: usize) -> PathBuf {
+    let outside: Vec<String> = (1..=count).map(|n| format!("out/plot-{n:02}.txt")).collect();
+    let mut files: Vec<(&str, &str)> = outside.iter().map(|path| (path.as_str(), "base\n")).collect();
+    files.push(("in/a.txt", "one\n"));
+    let checkout = sandbox.repository("sparse", &files);
+    common::run(&checkout, &["switch", "-c", "side"]);
+    for path in &outside {
+        sandbox.write(&checkout, path, "side\n");
+    }
+    sandbox.commit(&checkout, "side");
+    common::run(&checkout, &["switch", "main"]);
+    for path in &outside {
+        sandbox.write(&checkout, path, "main\n");
+    }
+    sandbox.commit(&checkout, "main");
+    assert!(common::try_run(&checkout, &["merge", "side"]).is_err(), "the merge should stop on conflicts");
+    common::run(&checkout, &["config", "core.sparseCheckout", "true"]);
+    std::fs::create_dir_all(checkout.join(".git/info")).unwrap();
+    std::fs::write(checkout.join(".git/info/sparse-checkout"), "/in/\n").unwrap();
+    for path in &outside {
+        std::fs::remove_file(checkout.join(path)).unwrap();
+    }
+    sandbox.write(&checkout, "in/a.txt", "two\n");
+    checkout
+}
+
+/// Marked as resolved, a file in conflict that is not there is recorded as deleted: asked first, with nothing staged.
+#[sgd_selfcheck_macros::view_test]
+fn resolving_a_conflict_outside_a_sparse_checkout_asks_before_it_records_a_deletion(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_sparse_delete");
+    let checkout = conflicts_outside(&sandbox, 7);
+    let mut view = ViewHarness::open(cx, &checkout);
+    let dialogs = view.shell.read_with(&view.cx, |shell, _| shell.dialogs().clone());
+    let commands = view.shell.read_with(&view.cx, |shell, _| shell.commands().clone());
+    let held = || common::run(&checkout, &["status", "--porcelain"]);
+    let before = held();
+    for agree in [false, true] {
+        view.cx.update(|window, cx| {
+            assert!(sgd_workspace::commands::CommandRegistry::execute(
+                &commands,
+                changes_commands::STAGE_ALL,
+                window,
+                cx
+            ));
+        });
+        assert!(view.wait_until(|_, cx| dialogs.read(cx).is_open()), "not asked");
+        let dialog = dialogs.read_with(&view.cx, |dialogs, _| dialogs.current().cloned()).unwrap();
+        let confirmation = dialog.downcast::<sgd_workspace::dialogs::ConfirmationDialog>().expect("a confirmation");
+        confirmation.read_with(&view.cx, |dialog, _| {
+            use sgd_workspace::dialogs::DialogModel as _;
+            assert_eq!(dialog.dialog().title.as_ref(), "Mark as resolved and record as deleted?");
+            assert_eq!(dialog.dialog().primary_text.as_ref(), "Record as deleted");
+            assert!(dialog.dialog().destructive);
+            assert!(dialog.message.contains("recorded as deleted.\nNothing was staged yet."), "{}", dialog.message);
+            assert_eq!(
+                dialog.target.as_deref(),
+                Some("out/plot-01.txt\nout/plot-02.txt\nout/plot-03.txt\nout/plot-04.txt\nout/plot-05.txt\nand 2 more")
+            );
+        });
+        assert_eq!(held(), before, "while the question is open");
+        if !agree {
+            view.cx.update(|_, cx| dialog.cancel(cx));
+            wait_idle(&mut view);
+            assert_eq!(held(), before);
+            continue;
+        }
+        view.cx.update(|_, cx| dialog.accept(cx));
+        assert!(view.wait_until(|_, _| !held().contains("UU")), "not staged: {}", held());
+        wait_idle(&mut view);
+        let now = held();
+        assert_eq!(now.lines().filter(|line| line.starts_with("D  out/")).count(), 7, "{now}");
+        assert!(now.lines().any(|line| line == "M  in/a.txt"), "{now}");
+    }
+}

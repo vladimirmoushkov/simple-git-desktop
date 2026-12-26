@@ -550,3 +550,259 @@ fn what_a_shallow_history_leaves_out_is_not_looked_for() {
         }
     }
 }
+
+struct Numbers(u64);
+
+impl Numbers {
+    fn below(&mut self, most: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as usize % most
+    }
+}
+
+/// A small history of any shape: forks, merges, several beginnings; commits that are older than the ones before them; files
+/// that come back; a shallow list. One object is missing.
+struct Shape {
+    repo: Repository,
+    _folder: Folder,
+    gone_behind_a_tip: bool,
+    tips: HashSet<Oid>,
+    near: HashSet<Oid>,
+    wanted: Vec<Oid>,
+    what: String,
+}
+
+fn stored(odb: &Odb<'_>, files: &BTreeMap<String, usize>, all: &mut Vec<Oid>) -> Oid {
+    let (mut entries, mut folders) = (Entries::new(), BTreeMap::<String, BTreeMap<String, usize>>::new());
+    for (name, content) in files {
+        match name.split_once('/') {
+            Some((folder, rest)) => drop(folders.entry(folder.into()).or_default().insert(rest.into(), *content)),
+            None => {
+                let id = odb.write(ObjectType::Blob, format!("content {content}\n").as_bytes()).unwrap();
+                all.push(id);
+                entries.push(("100644", name.clone(), id));
+            }
+        }
+    }
+    for (name, files) in folders {
+        entries.push(("40000", name, stored(odb, &files, all)));
+    }
+    // (no name here is the beginning of another)
+    entries.sort_by(|one, other| one.1.cmp(&other.1));
+    let id = odb.write(ObjectType::Tree, &tree(&entries)).unwrap();
+    all.push(id);
+    id
+}
+
+impl Shape {
+    fn new(seed: u64) -> Shape {
+        let mut numbers = Numbers(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        for _ in 0..5 {
+            numbers.below(2);
+        }
+        let (repo, folder) = repository();
+        let (mut commits, mut all) = (Vec::<Oid>::new(), Vec::new());
+        let mut files: Vec<BTreeMap<String, usize>> = Vec::new();
+        let (dates, count) = (numbers.below(3), 2 + numbers.below(9));
+        let mut parents_of = Vec::new();
+        for number in 0..count {
+            let mut parents = Vec::new();
+            for _ in 0..[0, 1, 1, 1, 1, 2, 2, 2][numbers.below(8)] {
+                let parent = number.saturating_sub(1 + numbers.below(4));
+                if number > 0 && !parents.contains(&parent) {
+                    parents.push(parent);
+                }
+            }
+            let mut own = parents.first().map(|parent: &usize| files[*parent].clone()).unwrap_or_default();
+            for _ in 0..=numbers.below(3) {
+                let name = ["a", "b", "d/c", "d/e/f", "d/e/g", "h/i"][numbers.below(6)];
+                own.insert(name.into(), numbers.below(12));
+            }
+            let root = stored(&repo.odb().unwrap(), &own, &mut all);
+            let date = 1_000_000_000 + [number, numbers.below(20), 0][dates];
+            let who = format!("P <p@example.com> {date} +0000");
+            let lines: String = parents.iter().map(|parent| format!("parent {}\n", commits[*parent])).collect();
+            let text = format!("tree {root}\n{lines}author {who}\ncommitter {who}\n\nnumber {number}\n");
+            let id = repo.odb().unwrap().write(ObjectType::Commit, text.as_bytes()).unwrap();
+            files.push(own);
+            commits.push(id);
+            all.push(id);
+            parents_of.push(parents);
+        }
+        let tips: HashSet<Oid> = (0..=numbers.below(3)).map(|_| commits[numbers.below(count)]).collect();
+        for (number, tip) in tips.iter().enumerate() {
+            repo.reference(&format!("refs/heads/r{number}"), *tip, true, "").unwrap();
+        }
+        let mut near: Vec<Oid> = tips.iter().copied().collect();
+        near.sort_unstable();
+        near.truncate(numbers.below(near.len() + 1));
+        let wanted: Vec<Oid> =
+            (0..=numbers.below(2)).map(|_| commits[count - 1 - numbers.below(count.min(3))]).collect();
+        let cut = (numbers.below(4) == 0).then(|| numbers.below(count));
+        if let Some(cut) = cut {
+            std::fs::write(repo.path().join("shallow"), format!("{}\n", commits[cut])).unwrap();
+        }
+        let gone = (numbers.below(6) > 0).then(|| all[numbers.below(all.len())]);
+        // (what a reference is at is always there)
+        let gone = gone.filter(|id| !tips.contains(id) && !wanted.contains(id));
+        let kind = gone.map(|id| repo.odb().unwrap().read_header(id).unwrap().1);
+        if let Some(id) = gone {
+            let name = id.to_string();
+            std::fs::remove_file(repo.path().join("objects").join(&name[..2]).join(&name[2..])).unwrap();
+        }
+        let mut reached: Vec<usize> = (0..count).filter(|number| tips.contains(&commits[*number])).collect();
+        let mut next = 0;
+        while let Some(number) = reached.get(next).copied() {
+            reached.extend(&parents_of[number]);
+            next += 1;
+        }
+        let gone_behind_a_tip = reached.iter().any(|number| gone == Some(commits[*number]));
+        let at = |id: &Oid| commits.iter().position(|commit| commit == id).unwrap();
+        let what = format!(
+            "seed {seed}: parents {parents_of:?}, dates {dates}, tips {:?}, near {:?}, wanted {:?}, cut {cut:?}, gone {kind:?} {}",
+            tips.iter().map(at).collect::<Vec<_>>(),
+            near.iter().map(at).collect::<Vec<_>>(),
+            wanted.iter().map(at).collect::<Vec<_>>(),
+            gone.map_or(String::new(), |id| commits
+                .iter()
+                .position(|commit| *commit == id)
+                .map_or(id.to_string()[..7].to_string(), |at| at.to_string())),
+        );
+        let repo = Repository::open(repo.path()).unwrap();
+        Shape { repo, _folder: folder, gone_behind_a_tip, tips, near: near.into_iter().collect(), wanted, what }
+    }
+
+    fn lost(&self) -> Option<Lost> {
+        lost(&self.repo, &self.wanted, None, &self.near, &|| Ok(self.tips.clone()), &Cancel::new()).unwrap()
+    }
+
+    /// What a push or a fetch of Git asks (`GIT_TRACE` shows it).
+    fn by_git(&self) -> (bool, String) {
+        let git = std::env::var_os("SIMPLE_GIT_DESKTOP_TEST_GIT").unwrap_or_else(|| "git".into());
+        let mut git = std::process::Command::new(git)
+            .arg("-C")
+            .arg(self.repo.path())
+            .args(["rev-list", "--objects", "--stdin", "--not", "--all", "--quiet"])
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let names: String = self.wanted.iter().map(|id| format!("{id}\n")).collect();
+        git.stdin.take().unwrap().write_all(names.as_bytes()).unwrap();
+        let done = git.wait_with_output().unwrap();
+        (done.status.success(), String::from_utf8_lossy(&done.stderr).into_owned())
+    }
+}
+
+/// `SGD_WALK_SEEDS`: how many histories.
+#[test]
+fn a_history_of_any_shape_is_whole_when_git_says_so() {
+    let seeds = std::env::var("SGD_WALK_SEEDS").ok().and_then(|text| text.parse().ok()).unwrap_or(500);
+    let (mut wrong, mut good, mut bad, mut behind) = (Vec::new(), 0, 0, 0);
+    for seed in 1..=seeds {
+        let shape = Shape::new(seed);
+        let ours = shape.lost();
+        let (git, said) = shape.by_git();
+        match (git, ours.is_none()) {
+            (true, true) => good += 1,
+            (false, false) => bad += 1,
+            // (a commit that a reference reaches is gone: Git stops there or not, depending on what it reads first)
+            (false, true) if shape.gone_behind_a_tip => behind += 1,
+            _ => wrong.push(format!("{}\n  Git: {git} {}\n  ours: {ours:?}", shape.what, said.trim())),
+        }
+    }
+    println!("{good} whole, {bad} not, {behind} where Git reads a commit that is missing behind a reference");
+    assert!(wrong.is_empty(), "{} of {seeds}:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(good > seeds / 2 && bad > seeds / 20 && behind <= seeds / 50, "{good} {bad} {behind}");
+}
+
+/// Branches that began behind the tip are merged: of what was there before, nothing is looked at but what the new
+/// folders are compared with. `other`: only a reference that stays where it is reaches where they began.
+#[test]
+fn merges_of_older_branches_cost_what_is_new() {
+    for other in [false, true] {
+        let (repo, _folder) = repository();
+        let odb = repo.odb().unwrap();
+        let mut commits = Vec::new();
+        let mut commit = |files: &BTreeMap<String, usize>, parents: &[Oid]| {
+            let root = stored(&odb, files, &mut Vec::new());
+            let who = format!("P <p@example.com> {} +0000", 1_000_000_000 + commits.len());
+            let lines: String = parents.iter().map(|parent| format!("parent {parent}\n")).collect();
+            let text = format!("tree {root}\n{lines}author {who}\ncommitter {who}\n\nm\n");
+            commits.push(odb.write(ObjectType::Commit, text.as_bytes()).unwrap());
+            *commits.last().unwrap()
+        };
+        let mut files: BTreeMap<String, usize> = (0..2_000).map(|n| (format!("d{:02}/f{n}", n % 40), n)).collect();
+        let first = commit(&files, &[]);
+        let base = files.clone();
+        files.insert("d00/f0".into(), 5_000);
+        let tip = commit(&files, &[first]);
+        let mut last = tip;
+        for number in 0..20 {
+            let (name, mut side) = (format!("d{number:02}/new"), base.clone());
+            side.insert(name.clone(), 6_000 + number);
+            let side = commit(&side, &[first]);
+            files.insert(name, 6_000 + number);
+            last = commit(&files, &[last, side]);
+        }
+        let none = commit(&BTreeMap::new(), &[]);
+        let near = HashSet::from([if other { none } else { tip }]);
+        let before = STEPS.get();
+        let found = lost(&repo, &[last], None, &near, &|| Ok(HashSet::from([tip, none])), &Cancel::new()).unwrap();
+        let steps = STEPS.get() - before;
+        println!("{steps} steps");
+        assert_eq!(found, None);
+        // (40 commits, 80 folders, 20 files, and some again for each way that does not tell)
+        assert!(steps < 400, "{steps}");
+    }
+}
+
+struct After(Cell<usize>);
+
+impl Stop for After {
+    fn is_stopped(&self) -> bool {
+        self.0.set(self.0.get().saturating_sub(1));
+        self.0.get() == 0
+    }
+}
+
+/// Before something is called lost, all that the references reach is read. That can be long, and ends when it is told to.
+#[test]
+fn the_last_look_can_be_cancelled() {
+    let history = History::new(3_000);
+    let (repo, _folder) = repository();
+    let odb = repo.odb().unwrap();
+    store(&odb, &history.objects.iter().collect::<Vec<_>>(), &history);
+    let gone = named(ObjectType::Blob, b"not here\n");
+    let root = odb.write(ObjectType::Tree, &tree(&vec![("100644", "new".into(), gone)])).unwrap();
+    let tip = *history.commits.last().unwrap();
+    let who = "P <p@example.com> 1100000000 +0000";
+    let text = format!("tree {root}\nparent {tip}\nauthor {who}\ncommitter {who}\n\nm\n");
+    let new = odb.write(ObjectType::Commit, text.as_bytes()).unwrap();
+    let near = HashSet::from([tip]);
+    let look = |stop: &dyn Stop| lost(&repo, &[new], None, &near, &|| Ok(near.clone()), stop);
+    let before = STEPS.get();
+    assert_eq!(look(&Cancel::new()).unwrap(), Some(Lost::Missing(gone)));
+    let all = STEPS.get() - before;
+    assert!(all > 3_000, "{all}");
+    let before = STEPS.get();
+    let error = look(&After(Cell::new(4))).unwrap_err();
+    assert!(error.is::<Cancelled>(), "{error:#}");
+    let steps = STEPS.get() - before;
+    assert!(steps <= 4 * 256, "{steps}");
+}
+
+/// `SGD_WALK_AT`: a repository, `SGD_WALK_NEW`: a commit in it. How long the answer takes; `main` is where the push goes.
+#[test]
+#[ignore = "a measurement"]
+fn how_long_the_answer_takes() {
+    let repo = Repository::open(std::env::var("SGD_WALK_AT").unwrap()).unwrap();
+    let new = std::env::var("SGD_WALK_NEW").unwrap().parse().unwrap();
+    let near = HashSet::from([repo.refname_to_id("refs/heads/main").unwrap()]);
+    let tips = || Ok(repo.references().unwrap().filter_map(|found| found.unwrap().target()).collect());
+    let (start, before) = (std::time::Instant::now(), STEPS.get());
+    let found = lost(&repo, &[new], None, &near, &tips, &Cancel::new()).unwrap();
+    println!("ANSWER {:.3} s, {} steps, {found:?}", start.elapsed().as_secs_f64(), STEPS.get() - before);
+}

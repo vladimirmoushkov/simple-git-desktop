@@ -192,10 +192,13 @@ impl Git {
         holder: Option<&str>,
         action: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        self.check_write(location, write)?;
         let state = &self.inner.state;
         let key = key_of(&location.common_directory.to_string_lossy());
         let gate = state.gates.lock().unwrap().entry(key.clone()).or_default().clone();
+        // (what is refused does not wait first; with nothing to wait for, the check under the lock is this one)
+        if gate.is_busy() {
+            self.check_write(location, write)?;
+        }
         if let Some(progress) = progress
             && gate.is_busy()
         {

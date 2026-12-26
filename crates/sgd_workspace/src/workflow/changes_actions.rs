@@ -20,16 +20,21 @@
 //! - New: line staging. `lines` holds the lines picked in the Changes comparison (`LineStaging`); Stage and Unstage
 //!   selected lines, Stage and Unstage hunk and Clear line selection are its commands, and `apply_lines` its write
 //!   (`Git::apply_lines`), through the same tracker path as the file writes.
+//! - New: in a sparse checkout the built-in engine asks before a file in conflict that is not there is recorded as
+//!   deleted (`ask_record_deleted`).
 
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use gpui::{AppContext as _, Context, Entity, SharedString, Subscription, Task, WeakEntity};
+use gpui::{AppContext as _, AsyncApp, Context, Entity, SharedString, Subscription, Task, WeakEntity};
 use sgd_core::{
-    Cancel, Change, Git, Identity, Progress, RepositoryLocation, UndoCommitResult, UndoLeavesOut, WriteKind,
+    Cancel, Change, Git, Identity, Progress, RepositoryLocation, StageDeletes, UndoCommitResult, UndoLeavesOut,
+    WriteKind, stage_deletes,
 };
 
+use super::cherry_pick_actions::lost_files;
 use super::line_staging::WriteSelection;
 use super::{
     AfterWrite, ChangeSection, ChangeSelection, ChangesEvent, ChangesWorkflow, CommitEditorDialog, FileItem,
@@ -37,6 +42,7 @@ use super::{
 };
 use crate::commands::{CommandHandler, CommandRegistry, changes_commands};
 use crate::dialogs::{Completion, DialogService};
+use crate::header::{CHECKOUT_CHANGED, noted};
 use crate::operations::{GitOperationProgress, OperationHandle, OperationOptions, OperationTracker};
 use crate::settings::PathKeys;
 use crate::shell::{ComposerEvent, ComposerViewModel};
@@ -285,6 +291,17 @@ impl ChangesActions {
     }
 
     fn move_files(&mut self, from: ChangeSection, items: &[Arc<FileItem>], cx: &mut Context<Self>) -> Task<bool> {
+        self.move_agreed(from, items, None, cx)
+    }
+
+    /// `move_files`; `agreed`: the deletions the person has said yes to.
+    fn move_agreed(
+        &mut self,
+        from: ChangeSection,
+        items: &[Arc<FileItem>],
+        agreed: Option<StageDeletes>,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
         let changes = Self::changes_for(from, items);
         let Some(session) = self.workspace.read(cx).session().cloned() else { return Task::ready(false) };
         if changes.is_empty() || self.operations.read(cx).is_writing() {
@@ -300,11 +317,20 @@ impl ChangesActions {
             _ => format!("{} files", super::group(changes.len())),
         };
         let text = if staging { format!("Staging {noun}…") } else { format!("Unstaging {noun}…") };
+        // Set when nothing was done because a question comes first: the selection stays then.
+        let asked: Arc<AtomicBool> = Arc::default();
+        let asking = asked.clone();
+        let selection = workflow.selection().clone();
         let select: AfterWrite = Box::new(move |unstaged, staged| {
-            ChangeSelection::after_move(from, &before, &moved, primary.as_deref(), unstaged, staged)
+            if asking.load(Ordering::SeqCst) {
+                ChangeSelection::restore(&selection, unstaged, staged)
+            } else {
+                ChangeSelection::after_move(from, &before, &moved, primary.as_deref(), unstaged, staged)
+            }
         });
         // The built-in engine stops a large selection between two files; a Git program cannot be stopped half-way.
         let cancellable = session.git.is_native();
+        let items = items.to_vec();
         let clock = self.workspace.read(cx).clock().clone();
         let said = format!("Staging {noun}");
         let write = self.write_with(
@@ -313,20 +339,72 @@ impl ChangesActions {
             cancellable,
             move |git, location, handle| {
                 let cancel = handle.cancel();
-                if staging {
-                    handle.say_when_cancelled("Cancelled. Nothing was staged.");
-                    // (the row changes only where contents of Git LFS files are stored)
-                    let progress = GitOperationProgress::new(&*clock, handle.clone(), &said, false, false, None);
-                    let report = |value: Progress| progress.report(value);
-                    git.stage_with_progress(&location, &changes, None, Some(&report), cancel)
-                } else {
-                    git.unstage_cancellable(&location, &changes, cancel)
+                if !staging {
+                    return git.unstage_cancellable(&location, &changes, cancel).map(|()| None);
+                }
+                handle.say_when_cancelled("Cancelled. Nothing was staged.");
+                // (the row changes only where contents of Git LFS files are stored)
+                let progress = GitOperationProgress::new(&*clock, handle.clone(), &said, false, false, None);
+                let report = |value: Progress| progress.report(value);
+                match git.stage_with_progress(&location, &changes, agreed.as_ref(), Some(&report), cancel) {
+                    Ok(()) => Ok(None),
+                    // nothing was staged: the person decides
+                    Err(error) => match stage_deletes(&error) {
+                        Some(question) => {
+                            asked.store(true, Ordering::SeqCst);
+                            Ok(Some((question.to_string(), question.clone())))
+                        }
+                        None => Err(error),
+                    },
                 }
             },
             Some(select),
             cx,
         );
-        cx.spawn(async move |_, _| write.await.is_some())
+        cx.spawn(async move |this, cx| match write.await {
+            None => false,
+            Some(None) => true,
+            Some(Some((said, question))) => Self::ask_record_deleted(this, session, items, said, question, cx).await,
+        })
+    }
+
+    /// In a sparse checkout: files in conflict that are not there are recorded as deleted when they are marked as
+    /// resolved. After a yes the same files are staged, with what was shown; the engine asks again if they are others.
+    async fn ask_record_deleted(
+        this: WeakEntity<Self>,
+        session: Rc<WorkspaceSession>,
+        items: Vec<Arc<FileItem>>,
+        said: String,
+        question: StageDeletes,
+        cx: &mut AsyncApp,
+    ) -> bool {
+        let message = said.split("\n\t").next().unwrap_or_default().to_string();
+        let files = SharedString::from(lost_files(&question.files));
+        let shown = this.update(cx, |this, cx| {
+            this.dialogs.update(cx, |dialogs, cx| {
+                let title = "Mark as resolved and record as deleted?";
+                dialogs.confirm(title, message, Some(files), "Record as deleted", true, cx)
+            })
+        });
+        let Ok(shown) = shown else { return false };
+        if !shown.await {
+            return false;
+        }
+        let again = this.update(cx, |this, cx| {
+            let same =
+                this.workspace.read(cx).session().is_some_and(|current| {
+                    PathKeys::same(Some(&current.checkout_path()), Some(&session.checkout_path()))
+                });
+            if !same || this.operations.read(cx).is_writing() {
+                this.show_notice(CHECKOUT_CHANGED.to_string(), cx);
+                return None;
+            }
+            Some(this.move_agreed(ChangeSection::Unstaged, &items, Some(question), cx))
+        });
+        match again {
+            Ok(Some(again)) => again.await,
+            _ => false,
+        }
     }
 
     // ------------------------------------------------------------------ commit
@@ -372,8 +450,9 @@ impl ChangesActions {
                 // Core's tracked commit: a stopped Git's lock files are reported.
                 let cancel = if cancellable { handle.cancel().clone() } else { Cancel::new() };
                 let report = handle.signing_progress("Committing…");
-                git.commit_as_seen(&location, &write_message, identity.as_ref(), &seen, Some(&report), &cancel)?;
-                git.resolve_tip(&location)
+                let notes =
+                    git.commit_as_seen(&location, &write_message, identity.as_ref(), &seen, Some(&report), &cancel)?;
+                Ok((git.resolve_tip(&location)?, notes))
             },
             Some(select),
             cx,
@@ -382,7 +461,7 @@ impl ChangesActions {
             let result = write.await;
             this.update(cx, |this, cx| {
                 this.composer.update(cx, |composer, cx| composer.set_committing(false, cx));
-                let Some(tip) = result else { return false };
+                let Some((tip, notes)) = result else { return false };
                 this.composer.update(cx, |composer, cx| composer.clear_submitted_draft(&key, &submitted, revision, cx));
                 let still_open = this.workspace.read(cx).session().is_some_and(|current| {
                     PathKeys::same(Some(&current.location.git_directory.to_string_lossy()), Some(&key))
@@ -395,6 +474,7 @@ impl ChangesActions {
                     Some(tip) if tip.len() >= 8 => format!("Committed {} · {summary}", &tip[..8]),
                     _ => format!("Committed · {summary}"),
                 };
+                let notice = if notes.is_empty() { notice } else { noted(&notice, &notes) };
                 this.show_notice(notice, cx);
                 true
             })

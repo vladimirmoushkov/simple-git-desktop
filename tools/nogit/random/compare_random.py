@@ -548,7 +548,7 @@ def ask(program, who, work):
 
 def by_git(program, op, folder):
     """Git's own command where the Git edition has none or says other things, else that edition."""
-    direct = {"merge": ["merge", "--no-edit", "refs/heads/side"], "merge-abort": ["merge", "--abort"],
+    direct = {"merge": ["merge", "--no-edit", "side"], "merge-abort": ["merge", "--abort"],
               "stash-apply": ["stash", "apply", "--index"], "stash-pop": ["stash", "pop", "--index"]}.get(op)
     if direct is None:
         return ask(program, "git", [(op, folder)])[0]

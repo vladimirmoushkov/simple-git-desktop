@@ -675,3 +675,251 @@ fn a_folder_that_differs_from_one_that_lacks_a_file() {
         |folder: &Path| command().current_dir(folder).args(["cat-file", "-e", &file]).status().unwrap().success();
     assert_eq!(there(ours), there(theirs));
 }
+
+/// A commit of `FORKS`: its name, those before it, its minute, and what it changes: `name=text`, or `-name`.
+type Made = (&'static str, &'static [&'static str], usize, &'static [&'static str]);
+
+struct Fork {
+    name: &'static str,
+    commits: &'static [Made],
+    /// The branches of the folder that gets something, before and after. (`""`: not there)
+    branches: &'static [(&'static str, &'static str, &'static str)],
+    /// What that folder lacks.
+    gone: &'static str,
+    /// Its history is cut off at this commit.
+    cut: &'static str,
+    /// The sending side is told by `info/grafts` that this commit has none before it.
+    hidden: &'static str,
+    /// What Git does.
+    good: bool,
+}
+
+const FORK: Fork = Fork { name: "", commits: &[], branches: &[], gone: "", cut: "", hidden: "", good: true };
+
+/// `one` alone has the first text of `old`. `side` begins there.
+const BEHIND: &[Made] = &[
+    ("one", &[], 1, &["old=1", "d/a=1", "d/b=1"]),
+    ("two", &["one"], 2, &["old=2", "d/b=2"]),
+    ("side", &["one"], 3, &["side=1"]),
+    ("merge", &["two", "side"], 4, &[]),
+];
+const LONGER: &[Made] = &[
+    ("first", &[], 1, &["old=0", "d/a=1"]),
+    ("one", &["first"], 2, &["old=1"]),
+    ("two", &["one"], 3, &["old=2"]),
+    ("three", &["two"], 4, &["old=3"]),
+    ("side", &["two"], 5, &["side=1"]),
+    ("merge", &["three", "side"], 6, &[]),
+];
+
+const FORKS: &[Fork] = &[
+    Fork { name: "nothing is gone", commits: BEHIND, branches: &[("main", "two", "merge")], ..FORK },
+    Fork {
+        name: "a file behind the tip",
+        commits: BEHIND,
+        branches: &[("main", "two", "merge")],
+        gone: "one:old",
+        ..FORK
+    },
+    Fork {
+        name: "a folder behind the tip",
+        commits: BEHIND,
+        branches: &[("main", "two", "merge")],
+        gone: "one:d",
+        ..FORK
+    },
+    Fork {
+        name: "a new branch from behind the tip",
+        commits: BEHIND,
+        branches: &[("main", "two", "two"), ("new", "", "side")],
+        gone: "one:old",
+        ..FORK
+    },
+    Fork {
+        name: "only another branch reaches where it began",
+        commits: LONGER,
+        branches: &[("main", "first", "side"), ("other", "three", "three")],
+        gone: "two:old",
+        ..FORK
+    },
+    Fork {
+        name: "a second branch that moves is behind where it began",
+        commits: LONGER,
+        branches: &[("main", "three", "merge"), ("other", "first", "one")],
+        gone: "two:old",
+        ..FORK
+    },
+    Fork {
+        name: "a branch with a beginning of its own",
+        commits: &[
+            ("one", &[], 1, &["old=1"]),
+            ("two", &["one"], 2, &["old=2"]),
+            ("side", &[], 3, &["side=1"]),
+            ("merge", &["two", "side"], 4, &[]),
+        ],
+        branches: &[("main", "two", "merge")],
+        gone: "one:old",
+        ..FORK
+    },
+    Fork {
+        name: "each commit is older than the one before it",
+        commits: &[
+            ("first", &[], 9, &["old=0"]),
+            ("one", &["first"], 8, &["old=1"]),
+            ("two", &["one"], 7, &["old=2"]),
+            ("three", &["two"], 6, &["old=3"]),
+            ("side", &["one"], 5, &["side=1"]),
+            ("merge", &["three", "side"], 4, &[]),
+        ],
+        branches: &[("main", "three", "merge")],
+        gone: "one:old",
+        ..FORK
+    },
+    Fork {
+        name: "the history is cut off before where it began",
+        commits: LONGER,
+        branches: &[("main", "three", "merge")],
+        gone: "two:old",
+        cut: "one",
+        ..FORK
+    },
+    Fork {
+        name: "a commit is not sent",
+        commits: &[
+            ("one", &[], 1, &["old=1"]),
+            ("two", &["one"], 2, &["old=2"]),
+            ("lost", &["one"], 3, &["side=1"]),
+            ("side", &["lost"], 4, &["side=2"]),
+            ("merge", &["two", "side"], 5, &[]),
+        ],
+        branches: &[("main", "two", "merge")],
+        hidden: "side",
+        good: false,
+        ..FORK
+    },
+];
+
+fn forked(at: &Path, commits: &[Made]) -> Vec<(&'static str, String)> {
+    let mut ids: Vec<(&str, String)> = Vec::new();
+    for (name, before, minute, changes) in commits {
+        let id = |name: &str| ids.iter().find(|(known, _)| *known == name).unwrap().1.clone();
+        // (the first one's files go on; those of the others are added)
+        match before.split_first() {
+            Some((first, others)) => {
+                run(at, &["read-tree", "--reset", "-u", &id(first)]);
+                for other in others {
+                    let added = run(at, &["diff", "--name-only", "--diff-filter=A", &id(first), &id(other)]);
+                    added.lines().for_each(|name| drop(run(at, &["checkout", "-q", &id(other), "--", name])));
+                }
+            }
+            None => drop(run(at, &["rm", "-r", "-q", "-f", "--ignore-unmatch", "."])),
+        }
+        for change in *changes {
+            let (file, text) = change.split_once('=').unwrap();
+            let file = at.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, format!("{change} {text}\n")).unwrap();
+        }
+        run(at, &["add", "-A"]);
+        let tree = run(at, &["write-tree"]);
+        let mut text = format!("tree {}\n", tree.trim());
+        before.iter().for_each(|name| text += &format!("parent {}\n", id(name)));
+        let who = format!("P <p@example.com> {} +0000", 1_000_000_000 + minute * 60);
+        text += &format!("author {who}\ncommitter {who}\n\n{name}\n");
+        let id = run_input(at, &text, &["hash-object", "-t", "commit", "-w", "--stdin"]).trim().to_string();
+        ids.push((name, id));
+    }
+    ids
+}
+
+/// The folder that gets something lacks an object of its past. Git takes for whole what its references reach, and so the
+/// push and the fetch of a branch that began there go on. What is new has to be whole. Each case by Git and by us, as a push
+/// into a folder and as a fetch.
+#[test]
+fn a_branch_that_began_behind_a_tip() {
+    let mut wrong = Vec::new();
+    for (number, case) in FORKS.iter().enumerate() {
+        let sandbox = Sandbox::new(&format!("whole_forks_{number}"));
+        let source = sandbox.path(&["source"]);
+        run(&sandbox.root, &["init", "--quiet", "--initial-branch=unborn", source.to_str().unwrap()]);
+        run(&source, &["config", "gc.auto", "0"]);
+        let ids = forked(&source, case.commits);
+        let id = |name: &str| ids.iter().find(|(known, _)| *known == name).unwrap().1.clone();
+        let place = |at: &Path, which: &dyn Fn(&(&str, &'static str, &'static str)) -> &'static str| {
+            for branch in case.branches {
+                let (name, commit) = (format!("refs/heads/{}", branch.0), which(branch));
+                if commit.is_empty() {
+                    run(at, &["update-ref", "-d", &name]);
+                } else {
+                    run(at, &["update-ref", &name, &id(commit)]);
+                }
+            }
+        };
+        place(&source, &|(_, before, _)| before);
+        let gone = (!case.gone.is_empty()).then(|| {
+            let (commit, path) = case.gone.split_once(':').unwrap();
+            run(&source, &["rev-parse", &format!("{}:{path}", id(commit))]).trim().to_string()
+        });
+        let folders = ["pushed-by-git", "pushed-by-us", "fetched-by-git", "fetched-by-us"].map(|name| {
+            let folder = sandbox.path(&[name]);
+            run(&sandbox.root, &["init", "--quiet", "--bare", "--initial-branch=unborn", folder.to_str().unwrap()]);
+            run(&folder, &["config", "gc.auto", "0"]);
+            run(&folder, &["config", "fetch.unpackLimit", "1000"]);
+            run(&folder, &["remote", "add", "origin", source.to_str().unwrap()]);
+            run(&source, &["remote", "add", name, folder.to_str().unwrap()]);
+            run(&folder, &["config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*"]);
+            run(&folder, &["fetch", "--quiet", "origin"]);
+            run(&folder, &["config", "--unset", "fetch.unpackLimit"]);
+            if !case.cut.is_empty() {
+                std::fs::write(folder.join("shallow"), format!("{}\n", id(case.cut))).unwrap();
+            }
+            if let Some(id) = &gone {
+                std::fs::remove_file(folder.join("objects").join(&id[..2]).join(&id[2..])).unwrap();
+            }
+            folder
+        });
+        place(&source, &|(_, _, after)| after);
+        if !case.hidden.is_empty() {
+            std::fs::create_dir_all(source.join(".git/info")).unwrap();
+            std::fs::write(source.join(".git/info/grafts"), format!("{}\n", id(case.hidden))).unwrap();
+        }
+        for (folder, name) in folders.iter().zip(["push, Git", "push", "fetch, Git", "fetch"]) {
+            let before = refs(folder);
+            let steps = sgd_core::connectivity_steps_for_tests();
+            let done = match name {
+                "push, Git" => {
+                    let names = case.branches.iter().map(|branch| branch.0);
+                    let args: Vec<&str> = ["push", "--quiet", "pushed-by-git"].into_iter().chain(names).collect();
+                    let done = command().current_dir(&source).args(args).output().unwrap();
+                    done.status.success().then_some(()).ok_or(format!("{done:?}"))
+                }
+                "fetch, Git" => {
+                    let done = git_fetch(folder);
+                    done.status.success().then_some(()).ok_or(format!("{done:?}"))
+                }
+                "push" => case.branches.iter().filter(|branch| branch.1 != branch.2).try_for_each(|branch| {
+                    let git = native(Vec::new());
+                    let place = git.open(&source).unwrap();
+                    let done =
+                        git.push_with_progress(&place, branch.0, Some("pushed-by-us"), None, &Cancel::new(), None);
+                    done.map(|_| ()).map_err(|error| format!("{error:#}"))
+                }),
+                _ => fetch(folder).map_err(|error| format!("{error:#}")),
+            };
+            let steps = sgd_core::connectivity_steps_for_tests() - steps;
+            println!("{}, {name}: {done:?}, {steps} steps", case.name);
+            let expected = if case.good {
+                let mut lines: Vec<String> =
+                    case.branches.iter().map(|branch| format!("refs/heads/{} {} \n", branch.0, id(branch.2))).collect();
+                lines.sort();
+                lines.concat()
+            } else {
+                before
+            };
+            if done.is_ok() != case.good || refs(folder) != expected {
+                wrong.push(format!("{}, {name}: {done:?}\n{}", case.name, refs(folder)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

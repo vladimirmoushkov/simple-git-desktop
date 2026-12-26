@@ -27,7 +27,8 @@ Modes
   stall       speaks to one point and then says nothing more, keeping the connection. --at connect: reads and sends
               nothing; --at tls (with --cert/--key): after the TLS handshake; --at request: after the whole request;
               --at middle (with --git): answers as `git http-backend` would until the middle of an answer (half of the
-              pack of a fetch or clone, half of the advertisement with --middle-of advertisement), and reads only the
+              pack of a fetch or clone, half of the advertisement with --middle-of advertisement, half of
+              what a push is answered with --middle-of report; in chunks with --chunked), and reads only the
               start of a push's pack. Logs `STALL` when it stops.
   hang        answers the first request's headers and then stops sending the body (a stalled transfer).
 
@@ -302,7 +303,7 @@ def serve_git(connection, stream):
             connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-git-receive-pack-result\r\n"
                                b"Content-Length: 0\r\n\r\n")
             continue
-        elif service == "receive-pack":
+        elif service == "receive-pack" and ARGS.middle_of != "report":
             log("the first bytes of the push are awaited")
             stream.read(1024)
             stall_here("in the pack that is sent")
@@ -314,11 +315,15 @@ def serve_git(connection, stream):
             body = subprocess.run(command + [repository], input=sent, capture_output=True, check=True).stdout
             log(f"Git has ended: {len(body)} bytes")
             kind = f"application/x-git-{service}-result"
-        connection.sendall(
-            f"HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {len(body)}\r\n\r\n".encode()
-        )
-        if ARGS.middle_of == "advertisement" or method == "POST":
-            connection.sendall(body[: len(body) // 2])
+        to_the_middle = ARGS.middle_of == "advertisement" or method == "POST"
+        half = body[: len(body) // 2]
+        length = f"Content-Length: {len(body)}"
+        if to_the_middle and ARGS.chunked:
+            # (silent after a whole chunk, before the size of the next)
+            length, half = "Transfer-Encoding: chunked", b"%x\r\n%s\r\n" % (len(half), half)
+        connection.sendall(f"HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\n{length}\r\n\r\n".encode())
+        if to_the_middle:
+            connection.sendall(half)
             stall_here("in the middle of the answer")
         connection.sendall(body)
 
@@ -366,7 +371,8 @@ def main():
     p.add_argument("--key", action="append", default=[])
     p.add_argument("--at", choices=["connect", "tls", "request", "middle"])
     p.add_argument("--git")
-    p.add_argument("--middle-of", dest="middle_of", default="pack")
+    p.add_argument("--middle-of", dest="middle_of", choices=["pack", "advertisement", "report"], default="pack")
+    p.add_argument("--chunked", action="store_true", help="with middle: the answer comes in chunks")
     ARGS = p.parse_args()
     watch_parent()
     if ARGS.mode == "silent":

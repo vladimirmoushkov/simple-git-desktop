@@ -13,7 +13,7 @@ mod replaced;
 pub(crate) mod stash_log;
 
 pub(crate) use batch::{Batch, ref_error, update, update_ref};
-pub(crate) use listing::{branches_below, is_a_name};
+pub(crate) use listing::{branches_below, is_a_name, meets_another, one_spelling, stored_alike};
 pub(crate) use logs::{
     StagedLog, log_file, log_identity, logs_head, record_orig_head, record_reset_line, record_reset_to_head,
     remove_log, take_back_ref,

@@ -30,6 +30,7 @@ const THE_SAME: &[&str] = &[
     "stage_with_progress",
     "unstage_cancellable",
     "take_conflict_side_noticing",
+    "take_conflict_side_with_progress",
     "commit_as_seen",
     "switch_noticing",
     "bring_large_files_for_switch",
@@ -306,8 +307,14 @@ fn killed_at_each_step(row: &Row) -> Vec<String> {
             lines_of(&output, "ANSWER|").pop().unwrap_or_else(|| format!("no answer: {output:?}"))
         };
         let mut again = try_again();
-        // The person does what the message says: the locks of a program that is gone are removed.
-        if again != "done" && !locked.is_empty() {
+        // The person does what the message says: the folder of a submodule that was half written is removed.
+        if again.contains("remove the folder, and") {
+            let named = again.split('\'').find(|part| scene.fixture.repo.join(part).join(".git").exists()).unwrap();
+            std::fs::remove_dir_all(scene.fixture.repo.join(named)).unwrap();
+            again = format!("{} THEN {}", again.chars().take(60).collect::<String>(), try_again());
+        }
+        // And the locks of a program that is gone are removed.
+        if !again.ends_with("done") && !locked.is_empty() {
             for lock in locks(&folder) {
                 std::fs::remove_file(folder.join(lock)).unwrap();
             }
@@ -362,6 +369,8 @@ const TOLD: &[(&str, &str)] = &[
     ("cherry_pick", "docs/neu.txt"),
     ("cherry_pick", "your local changes would be overwritten by cherry-pick"),
     ("cherry_pick", "Cherry-pick in progress. Finish it first."),
+    // (the commit was made: picked again it is empty)
+    ("cherry_pick", "is now empty"),
     ("continue_cherry_pick", "You are currently cherry-picking"),
     // (HEAD has moved: the table asks for the undo of the commit that is the last one now)
     ("undo_commit", "done"),
@@ -372,13 +381,8 @@ const TOLD: &[(&str, &str)] = &[
     ("apply_stash", "Your local changes to the following files would be overwritten by merge"),
     ("add_worktree", "a branch named 'added' already exists"),
     ("move_worktree", "cannot move working tree"),
-    // (Git ends with success as well: the submodule shows the files that are missing as deleted)
-    ("initialize_submodules", "done"),
-    ("initialize_submodules", "already exists"),
     ("check_out_recorded_submodules", "Your local changes to the following files would be overwritten by checkout"),
     ("check_out_latest_submodule", "Your local changes to the following files would be overwritten by checkout"),
-    ("add_submodule", "already holds a repository"),
-    ("add_submodule", "already exists and is not a valid git repo"),
     ("remove_submodule", "please stage your changes to .gitmodules"),
 ];
 

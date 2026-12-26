@@ -125,7 +125,8 @@ fn recursing_from(error: anyhow::Error, path: &str) -> anyhow::Error {
 
 /// The failed checkout of `commit` in the submodule at `path`, with the line `git submodule update` adds.
 pub(crate) fn unable_to_check_out(error: anyhow::Error, commit: Oid, path: &str) -> anyhow::Error {
-    if crate::process::unsupported(&error).is_some() || crate::cancel::is_cancelled(&error) {
+    // (the server of the large files asks who the person is, or whether they trust it)
+    if crate::process::unsupported(&error).is_some() || crate::lfs::bring::is_a_question(&error) {
         return error;
     }
     let said = format!("fatal: Unable to checkout '{commit}' in submodule path '{path}'");
@@ -159,11 +160,12 @@ fn named(folder: &Path) -> String {
 
 /// The repository `submodule deinit` left in `.git/modules/<name>` is used again by an update, so one the engine cannot
 /// read is refused with the populated ones, before the first write. Any other fault of it is `place_submodule`'s to say.
-fn refuse_unread_left_behind(location: &RepositoryLocation, name: &str) -> Result<()> {
-    let Ok(gitdir) = crate::submodule_clone::checked_git_dir(&location.common_directory, name) else { return Ok(()) };
+fn refuse_unread_left_behind(location: &RepositoryLocation, name: &str, folder: &Path) -> Result<()> {
+    let Ok(gitdir) = crate::submodule_clone::checked_git_dir(&location.git_directory, name) else { return Ok(()) };
     if !gitdir.join("HEAD").is_file() {
         return Ok(());
     }
+    crate::submodule_clone::refuse_used_by_another(&gitdir, folder)?;
     crate::write_guard::refuse_replaced(&gitdir, "update submodules", &named(&gitdir))?;
     match other_repository::open(&gitdir) {
         Err(error @ NotOpened::Format(_)) => Err(error.into_error("update submodules", &named(&gitdir))),
@@ -206,15 +208,13 @@ impl Git {
             .map_err(|error| error.into_error("update submodules", &named(folder)))?;
         // what is done in it moves its files and HEAD by the commits it has
         crate::write_guard::refuse_replaced(repo.commondir(), "update submodules", &named(folder))?;
-        let workdir = repo.workdir().map(Path::to_path_buf);
-        let same = workdir.as_ref().is_some_and(|workdir| {
-            matches!((std::fs::canonicalize(workdir), std::fs::canonicalize(folder)), (Ok(a), Ok(b)) if a == b)
-        });
-        if !same || repo.is_bare() {
+        if !Self::works_in(&repo, folder) {
+            let other = repo.workdir().map(|other| format!(", but '{}' (core.worktree)", other.display()));
             return Err(git_error(
                 format!(
-                    "fatal: the repository of the submodule '{}' does not have that folder as its working folder",
-                    folder.display()
+                    "fatal: the repository of the submodule '{}' does not have that folder as its working folder{}",
+                    folder.display(),
+                    other.unwrap_or_default()
                 ),
                 128,
             ));
@@ -229,6 +229,11 @@ impl Git {
             worktree_path: Some(trim(folder)?),
             is_bare: false,
         })
+    }
+
+    fn works_in(repo: &Repository, folder: &Path) -> bool {
+        let real = |path: &Path| std::fs::canonicalize(path).ok();
+        !repo.is_bare() && repo.workdir().and_then(real).is_some_and(|workdir| Some(workdir) == real(folder))
     }
 
     /// `update --init --recursive` or `update --recursive` for `paths` (all when empty), in the repository at `location`.
@@ -629,7 +634,7 @@ impl Git {
             }
             let folder = worktree.join(&link.path);
             if !Self::is_populated(&folder) {
-                refuse_unread_left_behind(location, &entry.name)?;
+                refuse_unread_left_behind(location, &entry.name, &folder)?;
                 continue;
             }
             // the commit this submodule is recorded at when the update gets to it (None: not known)
@@ -743,6 +748,7 @@ impl Git {
         }
         let worktree = location.worktree_path.clone().unwrap_or_default();
         let folder = worktree.join(&link.path);
+        self.resume_initialize(location, &entry.name, link, &folder)?;
         let nested_location = if Self::is_populated(&folder) {
             let nested = self.open_submodule(&folder)?;
             // decided here, after the superproject moved: the commit it recorded is the one of the tree it is at now
@@ -790,6 +796,39 @@ impl Git {
         self.update_in(&nested_location, &[], call).map_err(|error| recursing_from(error, &link.path))
     }
 
+    /// Clears the way after a process that was killed while it initialized this submodule. When it had written no file yet, the
+    /// folder is made new; when all of them are there, or the checkout that follows writes them, nothing is to do. Otherwise
+    /// the folder is named: Git ends with success there, and the missing files show as deleted.
+    fn resume_initialize(&self, location: &RepositoryLocation, name: &str, link: &Link, folder: &Path) -> Result<()> {
+        use crate::submodule_unfinished as unfinished;
+        let gitdir = crate::submodule_clone::checked_git_dir(&location.git_directory, name)?;
+        if !unfinished::is_half_initialized(&gitdir) {
+            return Ok(());
+        }
+        let (whole_folder, whole_gitdir) = (full_path(folder), full_path(&gitdir));
+        let pointer = crate::submodule_clone::pointer_to(&whole_gitdir, &whole_folder);
+        if Self::is_populated(folder) {
+            unfinished::clear_pointer(&whole_folder, &pointer, true);
+        }
+        if !Self::is_populated(folder) {
+            unfinished::clear_locks(&gitdir, folder);
+            return Ok(());
+        }
+        let whole = other_repository::open(folder).is_ok_and(|repo| unfinished::has_every_file(&repo));
+        if Self::head_of(folder)? == Some(link.recorded) && !whole {
+            return Err(git_error(
+                format!(
+                    "error: Initializing the submodule '{0}' was interrupted while its files were written. Take what you want to \
+keep out of the folder '{0}', remove the folder, and initialize the submodule again: what was downloaded is used.",
+                    link.path
+                ),
+                1,
+            ));
+        }
+        unfinished::unmark_initializing(&gitdir);
+        Ok(())
+    }
+
     /// `git checkout -q <commit>` in the populated submodule, after a fetch when it does not have the commit (Git's
     /// `update_submodule`). Nothing is done when HEAD is there already.
     fn bring_to(&self, nested: &RepositoryLocation, path: &str, commit: Oid, call: &Call<'_>) -> Result<()> {
@@ -812,9 +851,11 @@ impl Git {
                 return Err(crate::submodule_clone::missing_commit(path, commit));
             }
         }
-        crate::submodule_checkout::check_out_detached(self, nested, commit, None, call.cancel)
-            .map(|notices| call.note(notices))
-            .map_err(|error| unable_to_check_out(error, commit, path))
+        crate::lfs::bring::rounds(self, nested, call.progress, call.cancel, |round| {
+            crate::submodule_checkout::check_out_detached(self, nested, commit, None, call.cancel, round)
+        })
+        .map(|notices| call.note(notices))
+        .map_err(|error| unable_to_check_out(error, commit, path))
     }
 
     /// Git's `init_submodule` for one path.
@@ -885,7 +926,12 @@ impl Git {
                     Self::default_remote_of(&nested_repo, &config).unsupported("sync submodules")?;
                     self.refuse_unread_before_sync(&nested, &[])?
                 }
-                Err(error) if crate::process::unsupported(&error).is_some() => return Err(error),
+                Err(error)
+                    if crate::process::unsupported(&error).is_some()
+                        || other_repository::open(&folder).is_ok_and(|repo| !Self::works_in(&repo, &folder)) =>
+                {
+                    return Err(error);
+                }
                 // any other fault is the sync's own to report, when it gets there
                 Err(_) => {}
             }

@@ -10,8 +10,13 @@ fn app() -> PathBuf {
     std::env::var_os("CARGO_BIN_EXE_simple-git-desktop").expect("run this test with `cargo test`").into()
 }
 
+/// Held by each test: a program that one of them has just copied cannot be started ("text file busy") while a process that the
+/// other one starts at that moment still has the copy open for writing.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn the_app_started_as_the_helper_without_a_valid_token_prints_nothing_and_touches_nothing() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = std::env::temp_dir().join(format!("sgd-ssh-helper-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
     for (channel, token) in [
@@ -73,6 +78,7 @@ static STAND_IN: extern "C" fn() = {
 
 #[test]
 fn the_apps_answer_reaches_the_ssh_that_asked() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let folder = tempfile::tempdir().unwrap();
     let repository = folder.path().join("work");
     for name in ["objects", "refs/heads"] {

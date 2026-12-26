@@ -52,11 +52,23 @@ pub(crate) struct Round<'a> {
     arrived: Option<&'a Arrived>,
     /// Says that Cancel ends. None: nothing was downloaded, so none was offered for that.
     ends_cancel: Option<&'a dyn Fn()>,
+    /// Why a content could not be had that the end of a conflict asked for ([`listed_or_pointers`]).
+    could_not: Option<&'a str>,
 }
 
 impl Round<'_> {
     /// For an operation outside [`rounds`].
-    pub(crate) const ONLY: Round<'static> = Round { may_ask: false, arrived: None, ends_cancel: None };
+    pub(crate) const ONLY: Round<'static> = Round { may_ask: false, arrived: None, ends_cancel: None, could_not: None };
+
+    /// Why what is missing could not be had, once that was tried ([`listed_or_partly`]).
+    pub(crate) fn could_not_have(&self) -> Option<&str> {
+        self.could_not
+    }
+
+    /// The same after a change was made, when it is too late to begin again.
+    pub(crate) fn without_asking(self) -> Self {
+        Round { may_ask: false, ..self }
+    }
 
     /// Before the first file is written, for an operation that shows nothing more after the download: the last look at
     /// `cancel`. After a download the person is told that Cancel ends ([`Progress::FINISHING`]), and the move and what
@@ -82,6 +94,28 @@ pub(crate) struct From<'a> {
     pub stays: &'static str,
 }
 
+/// What becomes of an operation whose large files can't be had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Without {
+    Stops,
+    /// It goes on, whatever the reason is.
+    GoesOn,
+    /// The person is asked what the server asks; otherwise it goes on with what is here.
+    AsksOrGoesOn,
+}
+
+/// The end of a run of [`listed_or_partly`] that has nothing to go on with. The person hears why the download failed.
+#[derive(Debug)]
+pub(crate) struct NothingWithoutIt;
+
+impl std::fmt::Display for NothingWithoutIt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Git LFS: no content could be downloaded; nothing was changed")
+    }
+}
+
+impl std::error::Error for NothingWithoutIt {}
+
 /// An operation ended before its first change, as these contents are not here. It never leaves [`rounds`].
 #[derive(Debug)]
 struct NotHere {
@@ -92,6 +126,7 @@ struct NotHere {
     reference: Option<String>,
     remote: Option<String>,
     stays: &'static str,
+    without: Without,
 }
 
 impl std::fmt::Display for NotHere {
@@ -165,10 +200,45 @@ pub(crate) fn listed<T>(
             reference: from.reference.map(String::from),
             remote: from.remote.map(String::from),
             stays: from.stays,
+            without: Without::Stops,
         }
         .into()),
         proved => proved,
     }
+}
+
+/// [`listed`] for the end of a conflict ([`Reading::that_ends_a_conflict`]), which is not to fail because of a server. What
+/// can't be downloaded gets its pointer in the next run, and the notice says why.
+pub(crate) fn listed_or_pointers<T>(
+    reading: &Reading,
+    from: &From<'_>,
+    round: Round<'_>,
+    proof: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if let Some(why) = round.could_not {
+        reading.could_not_have(why);
+    }
+    let round = Round { may_ask: round.may_ask && round.could_not.is_none(), ..round };
+    otherwise(Without::GoesOn, listed(reading, from, round, proof))
+}
+
+/// [`listed`] for the download that the person asked for by itself. When some of it can't be had, the next run knows why
+/// ([`Round::could_not_have`]) and goes on with what is here; or it ends with [`NothingWithoutIt`].
+pub(crate) fn listed_or_partly<T>(
+    reading: &Reading,
+    from: &From<'_>,
+    round: Round<'_>,
+    proof: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let round = Round { may_ask: round.may_ask && round.could_not.is_none(), ..round };
+    otherwise(Without::AsksOrGoesOn, listed(reading, from, round, proof))
+}
+
+fn otherwise<T>(without: Without, proved: Result<T>) -> Result<T> {
+    proved.map_err(|error| match error.downcast::<NotHere>() {
+        Ok(lacks) => NotHere { without, ..lacks }.into(),
+        Err(error) => error,
+    })
 }
 
 /// Runs `operation`; when it ends with a list of what is not here, gets that and runs it again from its start.
@@ -181,18 +251,31 @@ pub(crate) fn rounds<T>(
 ) -> Result<T> {
     let mut done = 0;
     let mut arrived = Arrived::default();
+    let mut could_not: Option<String> = None;
+    let mut failed: Option<anyhow::Error> = None;
     let finishes = || {
         progress.inspect(|progress| progress(Progress::phase(Progress::FINISHING, false)));
     };
     loop {
         let ends_cancel = (done > 0).then_some(&finishes as &dyn Fn());
-        let lacks = match operation(Round { may_ask: true, arrived: Some(&arrived), ends_cancel }) {
+        let lacks = match operation(Round {
+            may_ask: true,
+            arrived: Some(&arrived),
+            ends_cancel,
+            could_not: could_not.as_deref(),
+        }) {
             Ok(done) => return Ok(done),
+            Err(error) if error.is::<NothingWithoutIt>() => return Err(failed.unwrap_or(error)),
             Err(error) => error.downcast::<NotHere>()?,
         };
         cancel.check()?;
         let paths: Vec<String> = lacks.files.iter().map(|missing| missing.path.clone()).collect();
         let files = if paths.len() == 1 { "1 file".to_string() } else { format!("{} files", paths.len()) };
+        let goes_on = lacks.without != Without::Stops;
+        if done == MOST_ROUNDS && goes_on {
+            could_not = Some("more was asked for each time the download was done".to_string());
+            continue;
+        }
         if done == MOST_ROUNDS {
             return Err(git_error(
                 format!(
@@ -208,37 +291,84 @@ pub(crate) fn rounds<T>(
         let repo = Repository::open(&location.git_directory).map_err(|error| fatal(&error))?;
         let config = repo.config().and_then(|mut config| config.snapshot()).map_err(|error| fatal(&error))?;
         sharing::read(&repo, &config, &lacks.refusal.operation)?;
+        // (a refusal of the connection speaks of a setting or a server: the person has to hear for which file)
+        let stays = lacks.stays;
+        let worded = |error: anyhow::Error| match crate::network_refused(&error) {
+            Some(why) => refused(
+                why.setting.clone(),
+                format!(
+                    "Git LFS: the content of {files} is not in this repository yet ({}). {} {}.",
+                    named(&paths),
+                    why.message,
+                    capital(stays)
+                ),
+            ),
+            None => error,
+        };
         let error = match download(git, &repo, &config, &lacks, &mut arrived, progress, cancel) {
             Ok(true) => continue,
             // (there is nobody to ask: the proof has said what is not here)
+            Ok(false) if goes_on => {
+                let asked_for = lacks.without == Without::AsksOrGoesOn;
+                could_not = Some(if asked_for { "there is no remote to get it from" } else { "" }.to_string());
+                let Unsupported { operation, requirement } = lacks.refusal;
+                failed = Some(unsupported_error(operation, requirement));
+                continue;
+            }
             Ok(false) => {
                 let Unsupported { operation, requirement } = lacks.refusal;
                 unsupported_error(operation, requirement.replacen(NOTHING, lacks.stays, 1))
             }
-            // (a refusal of the connection speaks of a setting or a server: the person has to hear for which file)
-            Err(error) => match crate::network_refused(&error) {
-                Some(why) => refused(
-                    why.setting.clone(),
-                    format!(
-                        "Git LFS: the content of {files} is not in this repository yet ({}). {} {}.",
-                        named(&paths),
-                        why.message,
-                        capital(lacks.stays)
-                    ),
-                ),
-                None => error,
-            },
+            Err(error)
+                if match lacks.without {
+                    Without::Stops => false,
+                    Without::GoesOn => !crate::is_cancelled(&error),
+                    Without::AsksOrGoesOn => !is_a_question(&error),
+                } =>
+            {
+                could_not = Some(cause_of(&error, lacks.stays));
+                failed = Some(worded(error));
+                continue;
+            }
+            Err(error) => worded(error),
         };
         // `lfs.skipdownloaderrors`: such a file gets its pointer. A question to the person is asked all the same.
-        let is_a_question = crate::is_cancelled(&error)
-            || crate::needs_sign_in(&error).is_some()
-            || crate::untrusted_certificate(&error).is_some()
-            || crate::certificate_changed(&error).is_some();
-        if is_a_question || !settings::leaves_pointers(git, &config) {
+        if is_a_question(&error) || !settings::leaves_pointers(git, &config) {
             return Err(error);
         }
-        return operation(Round { may_ask: false, arrived: Some(&arrived), ends_cancel: Some(&finishes) });
+        return operation(Round {
+            may_ask: false,
+            arrived: Some(&arrived),
+            ends_cancel: Some(&finishes),
+            could_not: None,
+        });
     }
+}
+
+/// Whether the person has to answer something, or has ended it.
+pub(crate) fn is_a_question(error: &anyhow::Error) -> bool {
+    crate::is_cancelled(error)
+        || crate::needs_sign_in(error).is_some()
+        || crate::untrusted_certificate(error).is_some()
+        || crate::certificate_changed(error).is_some()
+}
+
+/// Why a download failed, for the notice of an operation that went on without it. (`stays`, which the error says, is not true
+/// any more then.)
+fn cause_of(error: &anyhow::Error, stays: &str) -> String {
+    if crate::needs_sign_in(error).is_some() {
+        return "the server asks for a sign-in".to_string();
+    }
+    if crate::untrusted_certificate(error).is_some() || crate::certificate_changed(error).is_some() {
+        return "the server's certificate is not trusted".to_string();
+    }
+    let said = match crate::network_refused(error) {
+        Some(why) => why.message.clone(),
+        None => error.to_string(),
+    };
+    let said = said.replace(&format!(" {}.", capital(stays)), "").replace(&format!("; {stays}"), "");
+    let said = said.trim_start_matches("fatal: ").trim_start_matches("Git LFS: ");
+    said.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches('.').to_string()
 }
 
 /// Puts the contents that `lacks` names into the store. False: there is no remote to ask.

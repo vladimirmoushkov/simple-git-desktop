@@ -1010,10 +1010,10 @@ fn down_on_the_sync_button_opens_the_menu_with_its_first_enabled_item_focused(cx
     view.cx.run_until_parked();
     view.press("down");
     assert!(menu_open(&mut view), "Down on the sync button opens the menu");
-    // Four items (and the separator before the last); the keyboard is in the menu: Down highlights the first.
+    // Five items (and the separator before the last); the keyboard is in the menu: Down highlights the first.
     let menu = title_bar.read_with(&view.cx, |title_bar, _| title_bar.sync_menu.clone());
     let labels: Vec<_> = menu.read_with(&view.cx, |menu, _| menu.items().iter().map(|i| i.label.to_string()).collect());
-    assert_eq!(labels, ["Fetch", "Pull", "Push", "Rewrite remote branch…"]);
+    assert_eq!(labels, ["Fetch", "Pull", "Push", "Download LFS files", "Rewrite remote branch…"]);
     // The first enabled item is highlighted as the menu opens (no extra Down).
     let tree = tree(&mut view);
     assert_eq!(tree.expect(Role::Menu, "Sync options").value.as_deref(), Some("Fetch"));
@@ -1105,6 +1105,28 @@ fn the_sync_menu_names_its_access_keys_and_typing_a_letter_chooses_the_item(cx: 
             workspace.shell().read(cx).operations().read(cx).notice().is_some_and(|notice| notice == "Fetch completed")
         }),
         "Fetch did not run"
+    );
+}
+
+/// "Download LFS files" is in the sync menu; its letter runs it, also where there is nothing to get.
+#[sgd_selfcheck_macros::view_test]
+fn the_sync_menu_offers_download_lfs_files(cx: &mut TestAppContext) {
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let header = Header::new("sync_menu_lfs");
+    let mut view = header.open(cx, &header.main);
+    view.click("sync:menu-button");
+    let help = tree(&mut view).expect(Role::MenuItem, "Download LFS files").description.clone().unwrap_or_default();
+    assert!(help.ends_with("(Alt+D)"), "{help}");
+    view.press("d");
+    assert!(!menu_open(&mut view), "the letter chose it");
+    assert!(
+        view.wait_until(|workspace, cx| {
+            let operations = workspace.shell().read(cx).operations().read(cx);
+            operations.notice().is_some_and(|notice| notice == "No LFS files to download")
+        }),
+        "the download did not run"
     );
 }
 

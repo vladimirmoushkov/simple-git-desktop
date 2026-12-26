@@ -118,6 +118,13 @@ pub(crate) fn follows(
         origin.follows = followed_by(config, branch, operation)?;
     }
     let follows = decide(wishes, new, origin);
+    if wishes.copies && follows.as_ref().is_some_and(|follows| follows.merges.iter().any(String::is_empty)) {
+        // (Git writes an empty `merge`, which names nothing: a8)
+        let why = format!(
+            "the fetch rule that writes {reference} names no branch of the remote (':{reference}'); nothing was changed"
+        );
+        return Err(unsupported_error(operation, why));
+    }
     if follows.as_ref().is_some_and(|follows| follows.rebase && follows.merges.len() > 1) {
         // (Git's words; it leaves a branch behind)
         let said = "fatal: cannot inherit upstream tracking configuration of multiple refs when rebasing is requested";

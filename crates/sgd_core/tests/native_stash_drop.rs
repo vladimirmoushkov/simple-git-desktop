@@ -155,6 +155,73 @@ fn a_stash_in_packed_refs_is_refused_by_name() {
     assert_eq!(before, dump::dump(&s.native, &s.native_root));
 }
 
+/// A process killed between the list and `refs/stash` leaves the list one stash ahead: Git goes on from the list, and so
+/// must a drop of each entry and a new stash.
+#[test]
+fn a_list_one_ahead_of_its_reference_is_used_as_by_git() {
+    for position in [Some(0), Some(1), Some(2), None] {
+        let s = sides("stash_one_ahead", 3);
+        for repo in [&s.git, &s.native] {
+            let older = git_ok(repo, &["rev-parse", "stash@{1}"]);
+            std::fs::write(git_dir(repo).join("refs/stash"), format!("{}\n", older.trim())).unwrap();
+        }
+        assert_eq!(entries(&s).len(), 3);
+        match position {
+            Some(position) => drop_both(&s, position),
+            None => {
+                for repo in [&s.git, &s.native] {
+                    write(repo, "a.txt", "one more\n");
+                }
+                git_dated_ok(&s.git, T0 + 900, &["stash", "push", "-q", "-m", "after the kill"]);
+                native_dated(T0 + 900)
+                    .stash(&location(&s.native), Some("after the kill"), false, &Cancel::new())
+                    .unwrap_or_else(|e| panic!("{e:#}"));
+                same_state(&s, "after a new stash");
+            }
+        }
+    }
+}
+
+/// The drop itself, stopped between `refs/stash` and the list: the stash is still shown, and the next drop takes it.
+#[test]
+fn a_drop_stopped_between_the_reference_and_the_list_can_be_made_again() {
+    let s = sides("stash_drop_stopped", 3);
+    let entry = entries(&s)[0].clone();
+    sgd_core::native_write::set_failpoint(Some(Box::new(|step| (step == "stash:drop-list").then_some(false))));
+    let stopped = native().drop_stash(&location(&s.native), &entry, &Cancel::new());
+    sgd_core::native_write::set_failpoint(None);
+    stopped.expect_err("the drop was stopped");
+    let list = entries(&s);
+    assert_eq!((list.len(), &list[0].id), (3, &entry.id));
+    drop_both(&s, 0);
+}
+
+/// The first stash of all, killed between the list and `refs/stash`: Git shows no stash, and the changes are still in the
+/// files. The next stash brings the first one back into the list.
+#[test]
+fn a_first_stash_without_its_reference_is_no_stash_until_the_next_one() {
+    let s = sides("stash_first_stopped", 1);
+    let entry = entries(&s)[0].clone();
+    for repo in [&s.git, &s.native] {
+        std::fs::remove_file(git_dir(repo).join("refs/stash")).unwrap();
+        write(repo, "a.txt", "the changes that are still there\n");
+    }
+    assert_eq!(git_ok(&s.git, &["stash", "list"]), "");
+    assert!(entries(&s).is_empty());
+    let before = dump::dump(&s.native, &s.native_root);
+    let error = native().drop_stash(&location(&s.native), &entry, &Cancel::new()).unwrap_err();
+    assert!(format!("{error:#}").contains(STASH_LIST_CHANGED), "{error:#}");
+    let applied = native().apply_stash(&location(&s.native), &entry, false, &Cancel::new());
+    assert!(applied.is_err(), "{applied:?}");
+    assert_eq!(before, dump::dump(&s.native, &s.native_root));
+    git_dated_ok(&s.git, T0 + 900, &["stash", "push", "-q", "-m", "again"]);
+    native_dated(T0 + 900).stash(&location(&s.native), Some("again"), false, &Cancel::new()).unwrap();
+    same_state(&s, "after the next stash");
+    assert_eq!(entries(&s).len(), 2);
+    drop_both(&s, 0);
+    drop_both(&s, 0);
+}
+
 #[test]
 fn with_sha256_names() {
     common::again_with_sha256_names(&[]);

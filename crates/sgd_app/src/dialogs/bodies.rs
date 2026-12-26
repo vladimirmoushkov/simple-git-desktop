@@ -66,7 +66,7 @@ pub fn build_body(dialog: &AnyDialog, scroll: &gpui::ScrollHandle, cx: &mut Cont
                         &model,
                         move |_, cx| {
                             let model = reader.read(cx);
-                            confirmation(model.message.clone(), model.target.clone(), Palette::get(cx))
+                            confirmation(model.message.clone(), model.target.clone(), None, Palette::get(cx))
                         },
                         cx,
                     )
@@ -75,7 +75,22 @@ pub fn build_body(dialog: &AnyDialog, scroll: &gpui::ScrollHandle, cx: &mut Cont
             }
         )*};
     }
-    confirmations!(ConfirmationDialog, DeleteWorktreeDialog, SwitchWithChangesDialog);
+    confirmations!(DeleteWorktreeDialog, SwitchWithChangesDialog);
+    if let Some(model) = dialog.downcast::<ConfirmationDialog>() {
+        let reader = model.clone();
+        let view = cx.new(|cx| {
+            FnBody::new(
+                &model,
+                move |_, cx| {
+                    let model = reader.read(cx);
+                    let (message, target, also) = (model.message.clone(), model.target.clone(), model.also.clone());
+                    confirmation(message, target, also, Palette::get(cx))
+                },
+                cx,
+            )
+        });
+        return Some(DialogBody::plain(view));
+    }
     if let Some(model) = dialog.downcast::<AbortMergeDialog>() {
         let view = cx.new(|cx| AbortMergeView::new(model, cx));
         return Some(DialogBody::plain(view));

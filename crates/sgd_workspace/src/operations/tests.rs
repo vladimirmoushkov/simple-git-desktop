@@ -500,6 +500,54 @@ mod git_operation_progress {
         assert!(!can_cancel(cx));
     }
 
+    /// "Download LFS files" says what it does itself: only the amount follows, behind the last " · ".
+    #[gpui::test]
+    fn the_download_of_large_files_says_it_once(cx: &mut TestAppContext) {
+        let clock = ManualClock::new();
+        let tracker = new_tracker(cx);
+        let operation = start(&tracker, "Downloading LFS files…", OperationOptions::WRITE, cx);
+        let progress =
+            GitOperationProgress::new(clock.as_ref(), operation.clone(), "Downloading LFS files", false, false, None)
+                .of_large_files();
+        progress.report(phase(Progress::LARGE_FILES, None, true, false));
+        settle(cx);
+        assert_eq!(text(&tracker, &operation, cx), "Downloading LFS files");
+        let mut download = phase(Progress::LARGE_FILES, Some(53), true, false);
+        download.detail = Some("8 of 15 MB".into());
+        progress.report(download);
+        settle(cx);
+        assert_eq!(text(&tracker, &operation, cx), "Downloading LFS files · 8 of 15 MB");
+        progress.report(phase("Updating files", Some(100), true, false));
+        settle(cx);
+        assert_eq!(text(&tracker, &operation, cx), "Downloading LFS files · Updating files");
+    }
+
+    /// When the downloads are over the engine says so: no Cancel and no bar from then on, also for a stash, which has no
+    /// transfer of its own.
+    #[gpui::test]
+    fn after_the_downloads_the_row_is_finishing_without_cancel(cx: &mut TestAppContext) {
+        for (text, transfer) in [("Applying “x”…", false), ("Pulling main…", true)] {
+            let clock = ManualClock::new();
+            let tracker = new_tracker(cx);
+            let operation = start(&tracker, text, OperationOptions::UNCANCELLABLE_WRITE, cx);
+            let subject = text.trim_end_matches('…');
+            let progress = GitOperationProgress::new(clock.as_ref(), operation.clone(), subject, transfer, false, None);
+            operation.enter_finishing(None);
+            let mut download = phase(Progress::LARGE_FILES, Some(100), true, false);
+            download.detail = Some("80 of 80 MB".into());
+            progress.report(download);
+            settle(cx);
+            progress.report(phase(Progress::FINISHING, None, false, false));
+            settle(cx);
+            read(&tracker, cx, |t| {
+                let shown = t.get(operation.id()).unwrap();
+                assert!(!shown.can_cancel(), "{text}");
+                assert_eq!(shown.text().as_ref(), "Finishing…", "{text}");
+                assert_eq!(shown.progress(), None, "{text}");
+            });
+        }
+    }
+
     /// The same while a stash stores them. What follows has the operation's own text, no bar and no Cancel.
     #[gpui::test]
     fn cancel_is_offered_while_large_files_are_stored(cx: &mut TestAppContext) {

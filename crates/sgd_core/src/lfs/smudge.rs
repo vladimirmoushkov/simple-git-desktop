@@ -68,6 +68,11 @@ impl Smudge {
         })
     }
 
+    /// The same for a person who asked for the contents: `git lfs pull` follows neither of these two.
+    pub(crate) fn with_contents(self) -> Smudge {
+        Smudge { pointers_only: false, pointer_when_missing: false, ..self }
+    }
+
     /// Whether a file gets the content of its pointer.
     pub(crate) fn wants_contents(&self) -> bool {
         !self.pointers_only

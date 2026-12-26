@@ -34,6 +34,9 @@ static int index_apply_to_wd_diff(git_index *index, int action, const git_strarr
 				  unsigned int flags,
 				  git_index_matched_path_cb cb, void *payload);
 
+/* An index file of this size is read faster with a thread for its checksum. */
+#define CHECKSUM_THREAD_FROM (256 * 1024)
+
 static const size_t INDEX_HEADER_SIZE = 12;
 
 static const unsigned int INDEX_VERSION_NUMBER_DEFAULT = 2;
@@ -3052,12 +3055,89 @@ static git_hash_algorithm_t checksum_algorithm(const git_index *index)
 		git_oid_algorithm(index->oid_type);
 }
 
-static int parse_index(git_index *index, const char *buffer, size_t buffer_size)
+/*
+ * Simple Git Desktop: the checksum of an index file is made by a thread of its
+ * own while this one reads the entries, see third_party/libgit2-sys/README.md,
+ * patch 93. The thread only reads the bytes of the file and writes into this.
+ */
+struct index_checksum {
+	const char *buffer;
+	size_t size;
+	git_hash_algorithm_t algorithm;
+	unsigned char value[GIT_HASH_MAX_SIZE];
+	int error;
+#ifdef GIT_THREADS
+	git_thread thread;
+#endif
+	bool in_thread;
+};
+
+/* From this size of the file on; a test sets it. */
+size_t git_index__checksum_thread_from = CHECKSUM_THREAD_FROM;
+/* How many threads can be started from now on: a test counts them, and lets none start. */
+int git_index__checksum_threads_to_be_had = INT_MAX;
+
+#ifdef GIT_THREADS
+static void *checksum_work(void *payload)
+{
+	struct index_checksum *sum = payload;
+
+	sum->error = git_hash_buf(sum->value, sum->buffer, sum->size, sum->algorithm);
+	return NULL;
+}
+
+static bool checksum_thread(struct index_checksum *sum)
+{
+	if (git_index__checksum_threads_to_be_had <= 0)
+		return false;
+
+	if (git_index__checksum_threads_to_be_had != INT_MAX)
+		git_index__checksum_threads_to_be_had--;
+
+	return git_thread_create(&sum->thread, checksum_work, sum) == 0;
+}
+#endif
+
+static void checksum_begin(struct index_checksum *sum)
+{
+	sum->in_thread = false;
+
+#ifdef GIT_THREADS
+	if (sum->size >= git_index__checksum_thread_from &&
+	    checksum_thread(sum)) {
+		sum->in_thread = true;
+		return;
+	}
+#endif
+
+	git_hash_buf(sum->value, sum->buffer, sum->size, sum->algorithm);
+}
+
+/* Waits for the thread, if there is one. The value counts only after this. */
+static void checksum_end(struct index_checksum *sum)
+{
+	if (!sum->in_thread)
+		return;
+
+	sum->in_thread = false;
+#ifdef GIT_THREADS
+	git_thread_join(&sum->thread, NULL);
+#endif
+
+	/* (what went wrong is told in the thread it went wrong in) */
+	if (sum->error < 0)
+		git_hash_buf(sum->value, sum->buffer, sum->size, sum->algorithm);
+}
+
+static int parse_index_with(
+	git_index *index,
+	const char *buffer,
+	size_t buffer_size,
+	struct index_checksum *sum)
 {
 	int error = 0;
 	unsigned int i;
 	struct index_header header = { 0 };
-	unsigned char checksum[GIT_HASH_MAX_SIZE];
 	unsigned char zero_checksum[GIT_HASH_MAX_SIZE] = { 0 };
 	size_t checksum_size = git_hash_size(git_oid_algorithm(index->oid_type));
 	const char *last = NULL;
@@ -3071,16 +3151,6 @@ static int parse_index(git_index *index, const char *buffer, size_t buffer_size)
 	buffer += _increase; \
 	buffer_size -= _increase;\
 }
-
-	if (buffer_size < INDEX_HEADER_SIZE + checksum_size)
-		return index_error_invalid("insufficient buffer space");
-
-	/*
-	 * Precalculate the hash of the files's contents -- we'll match
-	 * it to the provided checksum in the footer.
-	 */
-	git_hash_buf(checksum, buffer, buffer_size - checksum_size,
-		checksum_algorithm(index));
 
 	/* Parse header */
 	if ((error = read_header(&header, buffer)) < 0)
@@ -3153,14 +3223,16 @@ static int parse_index(git_index *index, const char *buffer, size_t buffer_size)
 	 * Note: checksum may be 0 if the index was written by a client
 	 * where index.skipHash was set to true.
 	 */
+	checksum_end(sum);
+
 	if (memcmp(zero_checksum, buffer, checksum_size) != 0 &&
-	    memcmp(checksum, buffer, checksum_size) != 0) {
+	    memcmp(sum->value, buffer, checksum_size) != 0) {
 		error = index_error_invalid(
 			"calculated checksum does not match expected");
 		goto done;
 	}
 
-	memcpy(index->checksum, checksum, checksum_size);
+	memcpy(index->checksum, sum->value, checksum_size);
 
 #undef seek_forward
 
@@ -3172,6 +3244,31 @@ static int parse_index(git_index *index, const char *buffer, size_t buffer_size)
 
 	index->dirty = 0;
 done:
+	return error;
+}
+
+static int parse_index(git_index *index, const char *buffer, size_t buffer_size)
+{
+	struct index_checksum sum = { 0 };
+	size_t checksum_size = git_hash_size(git_oid_algorithm(index->oid_type));
+	int error;
+
+	if (buffer_size < INDEX_HEADER_SIZE + checksum_size)
+		return index_error_invalid("insufficient buffer space");
+
+	/*
+	 * Precalculate the hash of the files's contents -- we'll match
+	 * it to the provided checksum in the footer.
+	 */
+	sum.buffer = buffer;
+	sum.size = buffer_size - checksum_size;
+	sum.algorithm = checksum_algorithm(index);
+	checksum_begin(&sum);
+
+	error = parse_index_with(index, buffer, buffer_size, &sum);
+
+	/* (also when the entries were refused: the thread reads `buffer`) */
+	checksum_end(&sum);
 	return error;
 }
 

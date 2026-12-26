@@ -45,7 +45,6 @@ use crate::model::{RepositoryLocation, StashApplyResult, StashEntry};
 use crate::native_write::checkout_guards::{self, Change};
 use crate::native_write::commit::transaction_line;
 use crate::native_write::declined;
-use crate::native_write::guards;
 use crate::native_write::hooks::{HookSet, RefTransaction, forget_auto_merge, index_changed};
 use crate::native_write::identity::{self, Role};
 use crate::native_write::index_txn::{IndexTxn, PushedOut};
@@ -53,7 +52,8 @@ use crate::native_write::integrate::{set_stages, stage_paths, worked_tree};
 use crate::native_write::merge_compute::{self, MergedEntry};
 use crate::native_write::merge_state::{self, Labels};
 use crate::native_write::refs::HeadState;
-use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move};
+use crate::native_write::sparse_move::{self, Border, Conflicts};
+use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move_across};
 use crate::native_write::worktree_writer;
 use crate::native_write::{self, failpoint, partial_error};
 use crate::object_id::Format;
@@ -69,7 +69,6 @@ const WORDING: Wording = Wording {
     keep_advice: "Please commit your changes or stash them before you merge.",
     move_advice: "Please move or remove them before you merge.",
     during: "the stash was being applied",
-    submodule_gone: "is not in the stash",
     ..Wording::SWITCH
 };
 const GITLINK: u32 = 0o160000;
@@ -362,6 +361,27 @@ fn in_both_halves(
     Ok(found)
 }
 
+/// The paths whose file comes to the disk in a sparse checkout, wherever it is: conflicts, untracked files, and each file whose
+/// text the index does not hold afterwards. `staged`: what the index gets back; None: the merge stopped, and what it made
+/// without a conflict is staged.
+///
+/// Git 2.56.1 keeps to that without `--index`. With it, a file outside whose change is not staged gets neither a file nor an
+/// entry, and a pop deletes the stash (`native_sparse_writes`, `what_a_stash_changes_outside_is_never_dropped`).
+fn comes_to_the_disk<'a>(
+    moves: &'a [Change],
+    stages: &[&'a MergedEntry],
+    restored: &'a BTreeMap<String, (Oid, u32)>,
+    over: &'a BTreeMap<String, (IndexEntry, (Oid, u32))>,
+    staged: Option<&BTreeMap<String, Option<(Oid, u32)>>>,
+) -> Conflicts<'a> {
+    let is_only_a_change = |change: &&Change| {
+        change.new.is_some() && staged.is_some_and(|staged| staged.get(&change.path) != Some(&change.new))
+    };
+    let changed = moves.iter().filter(is_only_a_change).map(|change| change.path.as_bytes());
+    let untracked = restored.keys().chain(over.keys()).map(|path| path.as_bytes());
+    Conflicts::at(stages.iter().map(|entry| &entry.path[..]).chain(untracked).chain(changed))
+}
+
 /// The working file `path` is as the index has it.
 fn unchanged(txn: &IndexTxn, path: &str) -> Result<bool> {
     let mut options = git2::DiffOptions::new();
@@ -552,7 +572,6 @@ pub(crate) fn apply(
     cancel.check()?;
     // (what the engine cannot do is said before what is wrong with the entry)
     let repo = declined::before_any_change(native_write::open_for_write(git, location, OP))?;
-    guards::refuse_sparse_checkout(&repo, OP)?;
     // (Git runs both for the files and ORIG_HEAD, and again for the entry of a pop, which goes last)
     HookSet::locate(git, &repo, OP)?.ensure_runnable(OP, &["reference-transaction", "post-index-change"])?;
     std::mem::drop(repo);
@@ -590,7 +609,6 @@ pub(crate) fn apply_commit(
     let repo = native_write::open_for_write(git, location, OP)?;
     native_write::interrupted_merge::before_write(&repo, OP)?;
     native_write::stopped_switch::refuse(git, &repo, cancel)?;
-    guards::refuse_sparse_checkout(&repo, OP)?;
     let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &["reference-transaction", "post-index-change"])?;
     let work_id = native_write::format_of(&repo)?.parse(id).map_err(|e| native_write::fatal(&e))?;
@@ -604,6 +622,7 @@ pub(crate) fn apply_commit(
     let b_tree = base_commit.tree_id();
     let i_tree = index_commit.tree_id();
     let mut w_tree = work.tree_id();
+    let is_only_untracked = w_tree == b_tree;
     let untracked_tree = match parents.get(2) {
         Some(id) => Some(repo.find_commit(*id).map_err(|e| native_write::fatal(&e))?.tree_id()),
         None => None,
@@ -615,8 +634,12 @@ pub(crate) fn apply_commit(
     if txn.index.has_conflicts() {
         return Err(git_error("Resolve the conflicts in this checkout before applying a stash.", 1));
     }
+    let is_sparse = sparse_move::is_on(&txn.repo, OP)?;
     for entry in txn.index.iter() {
-        if entry.flags & 0x8000 != 0 || entry.flags_extended & 0x4000 != 0 || entry.flags_extended & 0x2000 != 0 {
+        if entry.flags & 0x8000 != 0
+            || (entry.flags_extended & 0x4000 != 0 && !is_sparse)
+            || entry.flags_extended & 0x2000 != 0
+        {
             return Err(unsupported_error(
                 OP,
                 format!(
@@ -626,6 +649,8 @@ pub(crate) fn apply_commit(
             ));
         }
     }
+    // (what is made from here on is on the disk before the index names it)
+    let batch = native_write::flush::batch(&txn.repo);
     let c_tree = txn.write_tree().map_err(|e| native_write::fatal(&e))?;
 
     // the untracked files of the stash: written first by Git, and never over a file that is there
@@ -772,6 +797,7 @@ pub(crate) fn apply_commit(
         }
     }
     let with_staged_state = bring_back && index_restored;
+    let nothing_staged = BTreeMap::new();
     step("stash-apply:checked")?;
 
     // the merge: the index's tree and the stash's, over the stash's base
@@ -827,6 +853,7 @@ pub(crate) fn apply_commit(
     } else {
         computed.write_tree(&txn.repo)?
     };
+    batch.finish()?;
     let stages: Vec<&MergedEntry> = conflict_stages.iter().collect();
     let stage_names = stage_paths(&stages)?;
     cancel.check()?;
@@ -850,6 +877,11 @@ pub(crate) fn apply_commit(
         return Err(in_the_way(&in_folders));
     }
     let kept_folders = settle_submodules(&workdir, &mut moves)?;
+    let staged_state = match (conflicting, with_staged_state) {
+        (true, _) => None,
+        (false, true) => Some(&staged_paths),
+        (false, false) => Some(&nothing_staged),
+    };
     for (path, (entry, target)) in &over {
         if (entry.id, entry.mode) != *target {
             moves.push(Change { path: path.clone(), old: Some((entry.id, entry.mode)), new: Some(*target) });
@@ -884,6 +916,16 @@ pub(crate) fn apply_commit(
     for (path, target) in &restored {
         moves.push(Change { path: path.clone(), old: None, new: Some(*target) });
     }
+    let mut border =
+        Border::plan(&txn, &moves, &comes_to_the_disk(&moves, &stages, &restored, &over, staged_state), OP)?;
+    // (a stash with nothing but untracked files is up to date for Git: no other file comes or goes, although the patterns are
+    // others by now)
+    if let Some(border) = border.as_mut().filter(|_| is_only_untracked) {
+        border.keep_to(&moves);
+    }
+    if let Some(border) = border.as_ref().filter(|_| conflicting) {
+        border.refuse_conflicts_without_a_file(&txn, OP)?;
+    }
     let opened = git.open(&workdir)?;
     let request = MoveRequest {
         git,
@@ -895,7 +937,7 @@ pub(crate) fn apply_commit(
     };
     // (it may end here with a list of large files to download, and begins again then)
     let from = bring::From { commit: work_id, reference: None, remote: None, stays: bring::NOTHING };
-    let proof = || prove_move(&request, &txn.repo, &txn.index);
+    let proof = || prove_move_across(&request, &txn.repo, &txn.index, border.as_ref());
     let proved = bring::listed(&request.reading, &from, round, proof).map_err(with_index_note);
     cancel.check()?;
     // Git resets the index first, whatever its merge says then; a decline of this engine changes nothing, the log neither
@@ -929,6 +971,7 @@ pub(crate) fn apply_commit(
         None
     };
     let cancel = &round.last_look(cancel, &mut token)?;
+    let mut notices = token.notices().to_vec();
     let applied = match txn.move_files(token, None) {
         Ok(applied) => applied,
         Err(stopped) => {
@@ -945,13 +988,15 @@ pub(crate) fn apply_commit(
             return Err(stopped.unchanged(nothing_changed(&stopped.cause)));
         }
     };
-    if !applied.notices.is_empty() {
+    // (the ones that were known before, of files outside a sparse checkout that stay, are no failure)
+    let not_written = applied.notices.get(notices.len()..).unwrap_or_default();
+    if !not_written.is_empty() {
         return Err(partial_error(
             OP,
             format!(
                 "These files could not be written and were left as they are: {}. The other files of the stash are in \
                  the working folder, the index was not changed, and the stash is kept.",
-                applied.notices.join("; ")
+                not_written.join("; ")
             ),
         ));
     }
@@ -982,6 +1027,9 @@ pub(crate) fn apply_commit(
     // state comes back where it could
     let restored_paths: BTreeSet<&String> = restored.keys().collect();
     let saved = failpoint("stash-apply:index").map_err(|e| e.to_string()).and_then(|()| {
+        if let Some(border) = &border {
+            border.settle(&mut txn).map_err(|e| e.message().to_string())?;
+        }
         for change in &moves {
             let path = Path::new(&change.path);
             if conflicting && !restored_paths.contains(&change.path) && !over.contains_key(&change.path) {
@@ -999,18 +1047,21 @@ pub(crate) fn apply_commit(
                 // a file the stash only changes or deletes keeps the entry it had (id and mode, as Git reads it back
                 // from the tree, without the file's stat): the change is not staged
                 let _ = txn.index.remove_path(path);
-                txn.index
-                    .add(&entry_of(&change.path, original.id, original.mode))
-                    .map_err(|e| e.message().to_string())?;
+                let mut entry = entry_of(&change.path, original.id, original.mode);
+                // (one whose file was left out, and has to go for an untracked file in the place of its folder, stays left out)
+                if change.new.is_none() && original.flags_extended & 0x4000 != 0 {
+                    (entry.flags, entry.flags_extended) = (entry.flags | 0x4000, 0x4000);
+                }
+                txn.index.add(&entry).map_err(|e| e.message().to_string())?;
             } else if with_staged_state {
                 // a file the stash adds is staged only if the stash's index had it (below)
                 let _ = txn.index.remove_path(path);
             }
             // otherwise the file is new, and the writer's entry (staged, with the file's stat) stays
         }
-        for entry in set_aside.values() {
-            txn.index.add(entry).map_err(|e| e.message().to_string())?;
-        }
+        // (as they were, with the mark of a file that is left out)
+        txn.without_repository(|index| set_aside.values().try_for_each(|entry| index.add(entry)))
+            .map_err(|e| e.message().to_string())?;
         if conflicting {
             for path in &kept_folders {
                 let _ = txn.index.remove_path(Path::new(path));
@@ -1030,6 +1081,17 @@ pub(crate) fn apply_commit(
                 }
             }
         }
+        if border.is_some() {
+            let new = moves.iter().filter(|change| change.old.is_none()).map(|change| change.path.as_str());
+            sparse_move::show_what_is_there(&mut txn, new).map_err(|e| e.message().to_string())?;
+            // (above a file that is staged again and stays left out, Git removes the empty folders)
+            let is_left_out = |path: &&str| {
+                let entry = txn.index.get_path(Path::new(path), 0);
+                entry.is_some_and(|entry| entry.flags_extended & 0x4000 != 0)
+            };
+            let staged_again = staged_paths.keys().filter(|_| with_staged_state).map(String::as_str);
+            sparse_move::remove_empty_folders(&workdir, staged_again.filter(is_left_out));
+        }
         if !conflicting {
             txn.write_tree().map_err(|e| e.message().to_string())?;
         }
@@ -1048,8 +1110,15 @@ pub(crate) fn apply_commit(
     index_changed(&mut hooks, true);
     worktree_writer::forget_record(location.git_directory.as_path());
     if conflicting {
-        return Ok(StashApplyResult { index_restored: !staged, conflicts, dropped: false });
+        return Ok(StashApplyResult { index_restored: !staged, conflicts, dropped: false, notices });
     }
+    // (the person did not ask for these files to come, and a later switch does not take them away while they are changed)
+    let is_change = |path: &&String| !restored.contains_key(*path) && !over.contains_key(*path);
+    notices.extend(border.iter().flat_map(|border| border.brought()).filter(is_change).map(|path| {
+        format!(
+            "'{path}' is outside the sparse checkout and was written all the same, because its change is not staged"
+        )
+    }));
     // everything is in place: a failure to take the entry out of the list is not "nothing was changed"
     let dropped = if let Some(stash) = drop {
         match git
@@ -1074,5 +1143,5 @@ pub(crate) fn apply_commit(
     } else {
         false
     };
-    Ok(StashApplyResult { index_restored: index_restored || !staged, conflicts: Vec::new(), dropped })
+    Ok(StashApplyResult { index_restored: index_restored || !staged, conflicts: Vec::new(), dropped, notices })
 }

@@ -238,6 +238,19 @@ const ACTS: &[Act] = &[
             let _ = git.abort_cherry_pick(&location(d), None, &Cancel::new());
         },
     },
+    // (here the wrong cache says that the index is HEAD's tree)
+    Act {
+        name: "merge with a staged file",
+        staged: true,
+        git: |d| dated_git(d, &["merge", "-q", "--no-edit", "side"]),
+        ours: |git, d| merge(git, d, "side"),
+    },
+    Act {
+        name: "pick with a staged file",
+        staged: true,
+        git: |d| dated_git(d, &["cherry-pick", "side"]),
+        ours: |git, d| pick(git, d, "side"),
+    },
     // (no command of Git does these two: the engine in a copy whose cache is right says what is right)
     Act { name: "undo a commit", staged: false, git: |d| undo(&native_dated(LATER), d), ours: undo },
     Act { name: "undo a commit with a staged file", staged: true, git: |d| undo(&native_dated(LATER), d), ours: undo },

@@ -401,7 +401,7 @@ pub(crate) fn upstream(
         return Ok(Some(crate::revisions::Upstream { tracking_ref: merge.clone(), remote, remote_ref: merge }));
     }
     let ids = crate::object_id::Format::of(&repo).or_decline("the object format cannot be read")?;
-    let followed = crate::native_write::remote_rules::Upstreams::of_one(&config, ids).of(branch);
+    let followed = crate::native_write::remote_rules::Upstreams::of_one(&repo, &config, ids).of(branch);
     let tracking_ref = followed.map_err(|why| Decline::new(why.to_string()))?.unwrap_or_default();
     Ok(Some(crate::revisions::Upstream { tracking_ref, remote, remote_ref: merge }))
 }

@@ -65,6 +65,7 @@ mod network_certificates;
 mod network_clone_files;
 mod network_conn;
 mod network_current;
+mod network_cuts;
 mod network_error;
 mod network_native;
 mod network_packed;
@@ -120,6 +121,7 @@ mod submodule_config;
 mod submodule_details;
 mod submodule_native;
 mod submodule_remove;
+mod submodule_unfinished;
 mod submodule_update;
 mod submodules;
 mod sync_commits;
@@ -178,6 +180,7 @@ pub use native_write::abort::MergeToAbort;
 pub use native_write::interrupted_merge::{
     InterruptedMerge, InterruptedMergeChanged, InterruptedMergeState, interrupted_merge_changed,
 };
+pub use native_write::lfs_contents::LargeFilesDownloaded;
 pub use native_write::merge_cancelled_before_commit;
 pub use native_write::rewrite::{UndoLeavesOut, undo_leaves_out};
 pub use native_write::staging::{StageDeletes, stage_deletes};

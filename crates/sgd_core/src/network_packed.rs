@@ -29,6 +29,17 @@ pub(crate) fn ignores_case(repo: &Repository) -> bool {
         .unwrap_or(cfg!(any(windows, target_os = "macos")))
 }
 
+/// Whether two names can be one file here: with other capitals, or on macOS with an accent in one piece and in two.
+pub(crate) fn merges_names(repo: &Repository) -> bool {
+    ignores_case(repo) || crate::same_names::both_accents()
+}
+
+/// What the names have in common that such a file system has one file for. `folds`: other capitals count as the same.
+pub(crate) fn file_key(name: &str, folds: bool) -> String {
+    let whole = if crate::same_names::both_accents() { crate::same_names::composed(name) } else { name.into() };
+    if folds { whole.to_lowercase() } else { whole.into_owned() }
+}
+
 /// What the file system has for the loose reference `name`: `None` when no file resolves for it, `Some(true)` when the file
 /// has exactly this name, `Some(false)` when a file of another capitalisation answers for it.
 pub(crate) fn loose_file(common: &Path, name: &str) -> Option<bool> {

@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 /// File below `src`, function, reason.
 const HARMLESS: &[(&str, &str, &str)] = &[
+    ("lfs/ahead.rs", "place", "nothing is written: only the date of the file is set"),
     ("lfs/part.rs", "hold", PART),
     ("lfs/part.rs", "open", PART),
     ("lfs/store.rs", "open_to_flush", "nothing is written: Windows flushes only what is open for writing"),

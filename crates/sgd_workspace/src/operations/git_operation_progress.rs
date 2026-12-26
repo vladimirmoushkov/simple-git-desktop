@@ -25,12 +25,16 @@ pub struct GitOperationProgress {
     sign_in: SignInWatch,
     mirror: Option<Mirror>,
     transfer: bool,
+    /// The subject already says that large files are downloaded: only the amount follows it.
+    of_large_files: bool,
     finishing: AtomicBool,
     transferring: AtomicBool,
     /// The row says that the signing program is waited for.
     signing: AtomicBool,
     /// It says how far the contents of large files are.
     storing: AtomicBool,
+    /// It says how far large files have come from a server.
+    downloading: AtomicBool,
 }
 
 impl GitOperationProgress {
@@ -56,11 +60,19 @@ impl GitOperationProgress {
             sign_in,
             mirror,
             transfer,
+            of_large_files: false,
             finishing: AtomicBool::new(false),
             transferring: AtomicBool::new(false),
             signing: AtomicBool::new(false),
             storing: AtomicBool::new(false),
+            downloading: AtomicBool::new(false),
         }
+    }
+
+    /// For "Download LFS files": "Downloading LFS files · 8 of 15 MB", without the phase saying it a second time.
+    pub fn of_large_files(mut self) -> Self {
+        self.of_large_files = true;
+        self
     }
 
     /// The phase in which the working files are written.
@@ -82,6 +94,17 @@ impl GitOperationProgress {
         }
         let signed = self.signing.swap(false, Ordering::SeqCst);
         let stored = self.storing.swap(value.phase == Progress::STORING_LARGE_FILES, Ordering::SeqCst);
+        // The downloads are over and the files are written now: Cancel ends here
+        let downloaded = self.downloading.swap(value.phase == Progress::LARGE_FILES, Ordering::SeqCst)
+            && value.phase == Progress::FINISHING
+            && !value.can_cancel;
+        if downloaded {
+            self.finishing.store(true, Ordering::SeqCst);
+            self.sign_in.stop();
+            self.operation.enter_finishing(Some(Self::FINISHING_TEXT));
+            self.operation.clear_progress();
+            return self.mirror(Self::FINISHING_TEXT);
+        }
         if !value.can_cancel && !self.finishing.swap(true, Ordering::SeqCst) {
             self.sign_in.stop();
             if self.transfer {
@@ -148,7 +171,12 @@ impl GitOperationProgress {
         } else {
             value.phase.clone()
         };
-        if is_of_large_files(&value.phase) {
+        if self.of_large_files && value.phase == Progress::LARGE_FILES {
+            match value.detail.as_deref() {
+                Some(size) => format!("{} · {size}", self.subject),
+                None => self.subject.clone(),
+            }
+        } else if is_of_large_files(&value.phase) {
             // "12 of 80 MB"
             let size = value.detail.as_deref().map(|size| format!(", {size}")).unwrap_or_default();
             format!("{} · {phase}{size}", self.subject)

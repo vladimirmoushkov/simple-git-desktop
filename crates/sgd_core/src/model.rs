@@ -311,6 +311,9 @@ pub struct StashApplyResult {
     pub index_restored: bool,
     pub conflicts: Vec<String>,
     pub dropped: bool,
+    /// Files outside a sparse checkout that were written because their change is not staged, or left as they are, each in a
+    /// sentence. Empty with Git, which says nothing of the first.
+    pub notices: Vec<String>,
 }
 
 impl StashApplyResult {

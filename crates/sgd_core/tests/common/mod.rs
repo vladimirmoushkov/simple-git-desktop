@@ -21,6 +21,17 @@ pub const MIRROR: &str = "sgd-test-mirror://";
 struct Environment {
     root: PathBuf,
     git: PathBuf,
+    /// What [`begin_with`] added to the global configuration.
+    added: &'static str,
+}
+
+static ADDED: OnceLock<&'static str> = OnceLock::new();
+
+/// Adds `settings` to the global configuration of the whole program, before its file is written for the first and only time.
+/// Every test of the program has to call this before anything else here: one that comes too late fails, on every system.
+pub fn begin_with(settings: &'static str) {
+    let _ = ADDED.set(settings);
+    assert_eq!(environment().added, settings, "a test of this program began without these settings");
 }
 
 /// C#: `TestEnvironment.Initialize` (a module initializer). HOME, USERPROFILE and XDG_CONFIG_HOME point into a private
@@ -49,13 +60,14 @@ fn environment() -> &'static Environment {
         // The global file is read by every test's Git and engine at once, so nothing writes it after this point (on
         // Windows a reader meets "Permission denied" while `git config --global` replaces it): what a test needs there
         // is here, such as the address rewrite of `MIRROR`.
+        let added = ADDED.get().copied().unwrap_or_default();
         let mirror_base = format!("{}/", root.to_string_lossy().replace('\\', "/"));
         std::fs::write(
             home.join(".gitconfig"),
             format!(
                 "[user]\n\tname = Core Tests\n\temail = core-tests@example.invalid\n[init]\n\tdefaultBranch = main\n\
                  [advice]\n\tdetachedHead = false\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n\
-                 [url \"{mirror_base}\"]\n\tinsteadOf = {MIRROR}\n"
+                 [url \"{mirror_base}\"]\n\tinsteadOf = {MIRROR}\n{added}"
             ),
         )
         .expect("write the test .gitconfig");
@@ -92,7 +104,7 @@ fn environment() -> &'static Environment {
                 .expect("a command Git")
                 .to_path_buf(),
         };
-        Environment { root, git }
+        Environment { root, git, added }
     })
 }
 

@@ -428,8 +428,13 @@ pub struct OperationTracker {
     current: Option<OperationId>,
     error: Option<OperationError>,
     notice: Option<SharedString>,
+    /// The buttons shown: the notice's own and the standing one.
     notice_actions: Vec<NoticeAction>,
+    own_actions: Vec<NoticeAction>,
+    /// A button that stays, beside a notice or the idle text, while what it does is there to do.
+    standing_action: Option<NoticeAction>,
     error_action: Option<NoticeAction>,
+    said: u64,
     progress_visible: bool,
     reveal: Task<()>,
     next_id: u64,
@@ -462,7 +467,10 @@ impl OperationTracker {
             error: None,
             notice: None,
             notice_actions: Vec::new(),
+            own_actions: Vec::new(),
+            standing_action: None,
             error_action: None,
+            said: 0,
             progress_visible: false,
             reveal: Task::ready(()),
             next_id: 1,
@@ -798,13 +806,21 @@ impl OperationTracker {
         self.raise_state(cx);
     }
 
-    /// What the person can do about the error, or about the notice of a cancelled operation, that is shown now: one button
-    /// beside it. It goes with it.
+    /// Another number whenever an error or a notice came or went: who looks something up for the one that is shown now asks
+    /// before [`Self::offer`] whether it still is.
+    pub fn said(&self) -> u64 {
+        self.said
+    }
+
+    /// What the person can do about the error, or about the notice, that is shown now: a button beside it (after a
+    /// notice's own, at most two in all). It goes with it.
     pub fn offer(&mut self, action: NoticeAction, cx: &mut Context<Self>) {
         if self.error.is_some() {
             self.error_action = Some(action);
         } else if self.notice.is_some() {
-            self.notice_actions = vec![action];
+            self.own_actions.truncate(1);
+            self.own_actions.push(action);
+            self.arrange_buttons();
         }
         self.raise_state(cx);
     }
@@ -817,6 +833,7 @@ impl OperationTracker {
     }
 
     fn set_error(&mut self, error: Option<OperationError>) {
+        self.said += 1;
         self.error = error;
         self.error_action = None;
     }
@@ -833,6 +850,13 @@ impl OperationTracker {
         self.raise_state(cx);
     }
 
+    /// The button that stays until it is taken away with None. A notice with two buttons of its own hides it.
+    pub fn set_standing_action(&mut self, action: Option<NoticeAction>, cx: &mut Context<Self>) {
+        self.standing_action = action;
+        self.arrange_buttons();
+        self.raise_state(cx);
+    }
+
     /// A notice button was pressed: the notice goes, then the action runs. Ignored once the notice was replaced
     /// (`label` no longer among the shown buttons).
     pub fn run_notice_action(&mut self, label: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -843,9 +867,21 @@ impl OperationTracker {
     }
 
     fn set_notice(&mut self, notice: Option<SharedString>, actions: Vec<NoticeAction>) {
+        self.said += 1;
         assert!(actions.len() <= 2, "A notice has at most two buttons.");
-        self.notice_actions = if notice.is_none() { Vec::new() } else { actions };
+        self.own_actions = if notice.is_none() { Vec::new() } else { actions };
         self.notice = notice;
+        self.arrange_buttons();
+    }
+
+    fn arrange_buttons(&mut self) {
+        self.notice_actions = self.own_actions.clone();
+        if let Some(standing) = &self.standing_action
+            && self.notice_actions.len() < 2
+            && self.notice_actions.iter().all(|action| action.label != standing.label)
+        {
+            self.notice_actions.push(standing.clone());
+        }
     }
 
     fn end(

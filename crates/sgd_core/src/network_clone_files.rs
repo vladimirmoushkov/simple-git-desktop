@@ -793,7 +793,7 @@ fn left_notice(left: &[Left]) -> Vec<String> {
     if !lfs.is_empty() {
         lines.push(format!(
             "{} {} Git LFS{}: their content was not downloaded, so they hold the small pointer files Git LFS stores in \
-             the repository.",
+             the repository. To get it, use “Download LFS files”.",
             count_of_files(lfs.len()),
             if lfs.len() == 1 { "uses" } else { "use" },
             names(lfs.iter().map(|file| file.path.as_str()))

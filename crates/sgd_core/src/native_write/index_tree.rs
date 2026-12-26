@@ -177,6 +177,68 @@ pub(crate) fn forget_if_wrong(repo: &Repository, index: &mut Index) -> Result<()
     if right { Ok(()) } else { index.set_tree_cache(&[]) }
 }
 
+/// Whether `index` holds what the tree `id` does, by the trees that it remembers, which are known to be right
+/// ([`forget_if_wrong`]): a remembered folder with the id that `id` has for it is not looked into. `false` is no answer (an
+/// index that remembers nothing, a conflict, a file added with `git add -N`): the caller compares each entry then.
+pub(crate) fn is_known_as(repo: &Repository, index: &Index, id: Oid) -> Result<bool, Error> {
+    let remembered = index.tree_cache()?;
+    let ids = Format::of(repo)?;
+    let Some(root) = whole(&remembered, ids).filter(Node::has_valid) else { return Ok(false) };
+    if root.entries >= 0 {
+        return Ok(root.id == id.as_bytes());
+    }
+    holds(&repo.odb()?, ids, id.as_bytes(), &entries_of(&mut index.views()?), 0, &root, 0)
+}
+
+/// Whether `entries`, all below one folder whose path (with its slash) takes `cut` bytes, are what the tree `id` holds.
+fn holds(
+    odb: &Odb,
+    ids: Format,
+    id: &[u8],
+    entries: &[Entry<'_>],
+    cut: usize,
+    node: &Node,
+    depth: usize,
+) -> Result<bool, Error> {
+    let Ok(tree) = odb.read(ids.id_of(id)?) else { return Ok(false) };
+    if tree.kind() != ObjectType::Tree || depth > MAX_DEPTH {
+        return Ok(false);
+    }
+    let (mut rest, mut at, mut folders) = (tree.data(), 0, 0);
+    while !rest.is_empty() {
+        let Some((mode, name_and_id)) = next_in_tree(&mut rest, ids.raw_len()) else { return Ok(false) };
+        let (name, id) = name_and_id.split_at(name_and_id.len() - ids.raw_len());
+        let name = &name[..name.len() - 1];
+        let Some(entry) = entries.get(at) else { return Ok(false) };
+        let below = &entry.path[cut..];
+        if mode != 0o040000 {
+            let same = below == name && entry.mode == mode && entry.id.as_bytes() == id;
+            if !same || entry.stage != 0 || entry.later {
+                return Ok(false);
+            }
+            at += 1;
+            continue;
+        }
+        if !below.strip_prefix(name).is_some_and(|below| below.starts_with(b"/")) {
+            return Ok(false);
+        }
+        let cut = cut + name.len() + 1;
+        let end = at + count_below(&entries[at..], &entry.path[..cut]);
+        let same = match node.child(name, folders) {
+            Some(child) if child.entries >= 0 => child.id == id,
+            Some(child) => holds(odb, ids, id, &entries[at..end], cut, child, depth + 1)?,
+            // (a new folder, or one that was forgotten: the index knows nothing below it)
+            None => return Ok(false),
+        };
+        if !same {
+            return Ok(false);
+        }
+        folders += 1;
+        at = end;
+    }
+    Ok(at == entries.len())
+}
+
 /// The entries in the order of the file (an index in memory can be sorted without regard to case).
 fn entries_of<'v>(views: &'v mut IndexViews<'_>) -> Vec<Entry<'v>> {
     let mut entries: Vec<Entry<'v>> = views
@@ -369,19 +431,22 @@ fn has_early_modes(odb: &Odb, ids: Format, id: &[u8], text: &[u8]) -> Result<boo
     Ok(tree.kind() == ObjectType::Tree && same_but_for_modes(tree.data(), text, id.len()))
 }
 
+/// The first entry of a tree's content, which is taken off `rest`: the mode as an index has it, and the name, a zero byte
+/// and the id.
+fn next_in_tree<'t>(rest: &mut &'t [u8], id_len: usize) -> Option<(u32, &'t [u8])> {
+    let space = rest.iter().position(|byte| *byte == b' ')?;
+    let mode = u32::from_str_radix(std::str::from_utf8(&rest[..space]).ok()?, 8).ok()?;
+    let name = space + 1;
+    let end = name + rest[name..].iter().position(|byte| *byte == 0)? + 1 + id_len;
+    let name_and_id = rest.get(name..end)?;
+    *rest = &rest[end..];
+    Some((file_mode::recorded(mode), name_and_id))
+}
+
 /// Whether two trees have the same names with the same objects, of the same kinds.
 fn same_but_for_modes(mut a: &[u8], mut b: &[u8], id_len: usize) -> bool {
-    fn next<'t>(rest: &mut &'t [u8], id_len: usize) -> Option<(u32, &'t [u8])> {
-        let space = rest.iter().position(|byte| *byte == b' ')?;
-        let mode = u32::from_str_radix(std::str::from_utf8(&rest[..space]).ok()?, 8).ok()?;
-        let name = space + 1;
-        let end = name + rest[name..].iter().position(|byte| *byte == 0)? + 1 + id_len;
-        let name_and_id = rest.get(name..end)?;
-        *rest = &rest[end..];
-        Some((file_mode::recorded(mode), name_and_id))
-    }
     while !a.is_empty() && !b.is_empty() {
-        match (next(&mut a, id_len), next(&mut b, id_len)) {
+        match (next_in_tree(&mut a, id_len), next_in_tree(&mut b, id_len)) {
             (Some(one), Some(other)) if one == other => {}
             _ => return false,
         }
@@ -523,6 +588,140 @@ mod tests {
                 assert_eq!(format!("{:?}", view.to_entry()), format!("{copy:?}"));
             }
         }
+    }
+
+    /// Where the remembered trees say that the index is HEAD's, the comparison of every entry says so too; and they say it
+    /// wherever they can.
+    #[test]
+    fn an_index_is_known_as_a_tree_only_when_every_entry_is() {
+        use super::super::integrate::staged_in;
+        type Edit = fn(&Repository, &mut Index);
+        fn entry(index: &Index, path: &str) -> git2::IndexEntry {
+            index.get_path(std::path::Path::new(path), 0).unwrap()
+        }
+        let nothing: Edit = |_, _| {};
+        // (the edit, whether something is staged then, whether the trees say that nothing is)
+        let cases: [(&str, Edit, bool, bool); 13] = [
+            ("nothing", nothing, false, true),
+            ("a folder forgotten", |_, index| index.add(&entry(index, "dir/sub/c")).unwrap(), false, true),
+            ("a file at the top forgotten", |_, index| index.add(&entry(index, "a")).unwrap(), false, true),
+            ("no trees", |_, index| index.set_tree_cache(&[]).unwrap(), false, false),
+            (
+                "another content",
+                |repo, index| {
+                    let id = repo.blob(b"new").unwrap();
+                    index.add(&git2::IndexEntry { id, ..entry(index, "dir/sub/c") }).unwrap()
+                },
+                true,
+                false,
+            ),
+            (
+                "another mode",
+                |_, index| index.add(&git2::IndexEntry { mode: 0o100755, ..entry(index, "dir/b") }).unwrap(),
+                true,
+                false,
+            ),
+            (
+                "a new file",
+                |_, index| index.add(&git2::IndexEntry { path: b"dir/new".to_vec(), ..entry(index, "a") }).unwrap(),
+                true,
+                false,
+            ),
+            (
+                "a new last file",
+                |_, index| index.add(&git2::IndexEntry { path: b"zz".to_vec(), ..entry(index, "a") }).unwrap(),
+                true,
+                false,
+            ),
+            ("a file gone", |_, index| index.remove(std::path::Path::new("dir/b"), 0).unwrap(), true, false),
+            ("a folder gone", |_, index| index.remove(std::path::Path::new("dir/sub/c"), 0).unwrap(), true, false),
+            (
+                "a conflict",
+                |_, index| {
+                    let entry = entry(index, "dir/b");
+                    index.remove(std::path::Path::new("dir/b"), 0).unwrap();
+                    index.add(&git2::IndexEntry { flags: 2 << 12, ..entry }).unwrap()
+                },
+                true,
+                false,
+            ),
+            (
+                "a file added with -N",
+                |_, index| {
+                    let new = git2::IndexEntry { path: b"dir/new".to_vec(), ..entry(index, "a") };
+                    index.add(&git2::IndexEntry { flags_extended: INTENT_TO_ADD, ..new }).unwrap()
+                },
+                true,
+                false,
+            ),
+            (
+                "a skipped entry with another content",
+                |repo, index| {
+                    let id = repo.blob(b"new").unwrap();
+                    index.add(&git2::IndexEntry { id, flags_extended: 0x4000, ..entry(index, "dir/b") }).unwrap()
+                },
+                true,
+                false,
+            ),
+        ];
+        let folder = std::env::temp_dir().join(format!("simplegit-known-tree-{}", crate::revisions::unique_name()));
+        let repo = Repository::init(&folder).unwrap();
+        let blob = repo.blob(b"text").unwrap();
+        // (`dir.x` comes before `dir/` in an index and in a tree; one mode is that of an early Git)
+        let mut index = Format::Sha1.new_index().unwrap();
+        for path in ["a", "dir.x", "dir/b", "dir/sub/c", "dir0", "other/d"] {
+            index.add(&git2::IndexEntry { path: path.into(), ..plain_entry(blob) }).unwrap();
+        }
+        let usual = write(&repo, &mut index, false).unwrap();
+        let early = {
+            // (libgit2 makes no such tree)
+            let odb = repo.odb().unwrap();
+            let mut text = odb.read(usual).unwrap().data().to_vec();
+            assert!(text.starts_with(b"100644 a\0"));
+            text[..6].copy_from_slice(b"100664");
+            odb.write(ObjectType::Tree, &text).unwrap()
+        };
+        for tree in [usual, early] {
+            for (name, edit, staged, known) in &cases {
+                let mut index = Format::Sha1.new_index().unwrap();
+                index.read_tree(&repo.find_tree(tree).unwrap()).unwrap();
+                let entries: Vec<_> = index.iter().collect();
+                for entry in entries.iter().filter(|entry| entry.mode == 0o100664) {
+                    let trees = index.tree_cache().unwrap();
+                    index.add(&git2::IndexEntry { mode: 0o100644, ..copy_of(entry) }).unwrap();
+                    index.set_tree_cache(&trees).unwrap();
+                }
+                edit(&repo, &mut index);
+                forget_if_wrong(&repo, &mut index).unwrap();
+                let compared = staged_in(&repo, &index, tree).unwrap();
+                assert_eq!(!compared.is_empty(), *staged, "{name}: {compared:?}");
+                assert_eq!(is_known_as(&repo, &index, tree).unwrap(), *known, "{name}, early mode {}", tree == early);
+            }
+        }
+        drop(repo);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    fn plain_entry(id: Oid) -> git2::IndexEntry {
+        let time = git2::IndexTime::new(1, 0);
+        git2::IndexEntry {
+            ctime: time,
+            mtime: time,
+            dev: 0,
+            ino: 0,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            file_size: 4,
+            id,
+            flags: 0,
+            flags_extended: 0,
+            path: Vec::new(),
+        }
+    }
+
+    fn copy_of(entry: &git2::IndexEntry) -> git2::IndexEntry {
+        git2::IndexEntry { path: entry.path.clone(), ..plain_entry(entry.id) }
     }
 
     /// Another handle of the same index takes all entries out while they are looked at: they stay where they are.

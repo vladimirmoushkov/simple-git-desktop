@@ -73,6 +73,7 @@ const WRITES: &[&str] = &[
     repository::PULL,
     repository::PUSH,
     repository::REWRITE_REMOTE,
+    repository::DOWNLOAD_LFS,
     submodule::INITIALIZE,
     submodule::INITIALIZE_ALL,
     submodule::UPDATE_ALL,
@@ -86,7 +87,7 @@ const WRITES: &[&str] = &[
 
 /// The writes that are offered with SHA-256 names too: staging and unstaging files and lines, committing, undoing and
 /// squashing commits, creating, switching and deleting branches, making, applying and deleting stashes, taking a side of a
-/// conflict, merging, cherry-picking, and fetching, pulling and pushing.
+/// conflict, merging, cherry-picking, fetching, pulling and pushing, and downloading LFS files.
 const PROVEN: &[&str] = &[
     changes::STAGE_ALL,
     changes::UNSTAGE_ALL,
@@ -126,6 +127,7 @@ const PROVEN: &[&str] = &[
     pick::SKIP,
     pick::ABORT,
     merge::ABORT,
+    repository::DOWNLOAD_LFS,
 ];
 
 struct NoPicker;

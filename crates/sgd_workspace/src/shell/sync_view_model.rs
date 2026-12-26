@@ -64,11 +64,12 @@ impl SyncViewModel {
     }
 
     /// Menu items in order (`None` is a separator).
-    pub fn menu_items() -> [Option<&'static str>; 5] {
+    pub fn menu_items() -> [Option<&'static str>; 6] {
         [
             Some(repository_commands::FETCH),
             Some(repository_commands::PULL),
             Some(repository_commands::PUSH),
+            Some(repository_commands::DOWNLOAD_LFS),
             None,
             Some(repository_commands::REWRITE_REMOTE),
         ]

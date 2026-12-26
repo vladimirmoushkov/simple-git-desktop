@@ -281,6 +281,19 @@ static int enqueue_tag(git_object **out, git_push *push, git_oid *id)
 	return error;
 }
 
+/*
+ * Simple Git Desktop: whether the reference after this one is what this one, an
+ * annotated tag, leads to ("refs/tags/v1^{}" after "refs/tags/v1").
+ */
+static bool is_followed_by_its_target(const git_vector *refs, size_t i)
+{
+	const git_remote_head *tag = git_vector_get(refs, i);
+	const git_remote_head *next = i + 1 < refs->length ? git_vector_get(refs, i + 1) : NULL;
+	size_t len = strlen(tag->name);
+
+	return next && !strncmp(next->name, tag->name, len) && !strcmp(next->name + len, "^{}");
+}
+
 static int queue_objects(git_push *push)
 {
 	git_remote_head *head;
@@ -364,7 +377,8 @@ static int queue_objects(git_push *push)
 	}
 
 	git_vector_foreach(&push->remote->refs, i, head) {
-		if (git_oid_is_zero(&head->oid))
+		if (git_oid_is_zero(&head->oid) ||
+		    is_followed_by_its_target(&push->remote->refs, i))
 			continue;
 
 		if ((error = git_revwalk_hide(rw, &head->oid)) < 0 &&

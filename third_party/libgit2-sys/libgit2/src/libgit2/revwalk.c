@@ -49,6 +49,23 @@ int git_revwalk__push_commit(git_revwalk *walk, const git_oid *oid, const git_re
 	git_object *obj, *oobj;
 	git_commit_list_node *commit;
 	git_commit_list *list;
+	git_object_t type;
+	size_t size;
+
+	/*
+	 * Simple Git Desktop: a commit that is hidden is not read here. The walk
+	 * reads it when it begins; with 20,000 of them each was read twice. See
+	 * third_party/libgit2-sys/README.md, patch 95.
+	 */
+	if (opts->uninteresting) {
+		if ((error = git_odb_read_header(&size, &type, walk->odb, oid)) < 0)
+			return error;
+
+		if (type == GIT_OBJECT_COMMIT) {
+			git_oid_cpy(&commit_id, oid);
+			goto found;
+		}
+	}
 
 	if ((error = git_object_lookup(&oobj, walk->repo, oid, GIT_OBJECT_ANY)) < 0)
 		return error;
@@ -70,6 +87,7 @@ int git_revwalk__push_commit(git_revwalk *walk, const git_oid *oid, const git_re
 	git_oid_cpy(&commit_id, git_object_id(obj));
 	git_object_free(obj);
 
+found:
 	commit = git_revwalk__commit_lookup(walk, &commit_id);
 	if (commit == NULL)
 		return -1; /* error already reported by failed lookup */
@@ -495,7 +513,22 @@ static int add_parents_to_list(git_revwalk *walk, git_commit_list_node *commit, 
 /* How many uninteresting commits we want to look at after we run out of interesting ones */
 #define SLOP 5
 
-static int still_interesting(git_commit_list *list, int64_t time, int slop)
+/*
+ * Simple Git Desktop: whether a commit in the list keeps the walk going.
+ */
+static bool keeps_going(const git_commit_list_node *commit, int64_t time)
+{
+	return !commit->uninteresting || commit->time > time;
+}
+
+/*
+ * Simple Git Desktop: `last` is the commit that kept the walk going when the
+ * list was last gone through, as long as it is in the list. While it still does,
+ * the answer is known. With 20,000 hidden commits in front of a new one the
+ * whole list was gone through for each of them. See
+ * third_party/libgit2-sys/README.md, patch 95.
+ */
+static int still_interesting(git_commit_list *list, int64_t time, int slop, git_commit_list_node **last)
 {
 	/* The empty list is pretty boring */
 	if (!list)
@@ -508,13 +541,20 @@ static int still_interesting(git_commit_list *list, int64_t time, int slop)
 	if (time <= list->item->time)
 		return SLOP;
 
+	if (*last && keeps_going(*last, time))
+		return SLOP;
+
+	*last = NULL;
+
 	for (; list; list = list->next) {
 		/*
 		 * If the destination list still contains interesting commits we
 		 * want to continue looking.
 		 */
-		if (!list->item->uninteresting || list->item->time > time)
+		if (keeps_going(list->item, time)) {
+			*last = list->item;
 			return SLOP;
+		}
 	}
 
 	/* Everything's uninteresting, reduce the count */
@@ -691,9 +731,13 @@ static int limit_list(git_commit_list **out, git_revwalk *walk, git_commit_list 
 	git_commit_list *list = commits;
 	git_commit_list *newlist = NULL;
 	git_commit_list **p = &newlist;
+	git_commit_list_node *last = NULL;
 
 	while (list) {
 		git_commit_list_node *commit = git_commit_list_pop(&list);
+
+		if (commit == last)
+			last = NULL;
 
 		if ((error = add_parents_to_list(walk, commit, &list)) < 0)
 			return error;
@@ -701,7 +745,7 @@ static int limit_list(git_commit_list **out, git_revwalk *walk, git_commit_list 
 		if (commit->uninteresting) {
 			mark_parents_uninteresting(commit);
 
-			slop = still_interesting(list, time, slop);
+			slop = still_interesting(list, time, slop, &last);
 			if (slop)
 				continue;
 

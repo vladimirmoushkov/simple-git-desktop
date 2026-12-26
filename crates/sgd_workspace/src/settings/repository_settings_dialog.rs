@@ -1390,11 +1390,16 @@ impl DialogModel for RepositorySettingsDialog {
                 })?;
                 return Ok(false);
             }
-            let updated = Remote { name: name.clone(), url, account };
+            let mut updated = Remote { name, url, account };
             if remote.is_new || saved_remote.as_ref() != Some(&updated) {
                 let (writer, place, written, add) = (git, repository.clone(), updated.clone(), remote.is_new);
-                cx.background_executor()
-                    .spawn(crate::threading::guarded(async move { writer.save_remote(&place, &written, add) }))
+                // (the sign-in below is kept under the name that the remote has in the repository)
+                updated.name = cx
+                    .background_executor()
+                    .spawn(crate::threading::guarded(async move {
+                        let name = writer.remote_name(&place, &written.name, add);
+                        writer.save_remote(&place, &written, add).map(|()| name)
+                    }))
                     .await?;
             }
             this.update(cx, |dialog, cx| {
@@ -1402,7 +1407,7 @@ impl DialogModel for RepositorySettingsDialog {
                 let stored = authentication.clone();
                 dialog.host.settings.update(cx, |store, cx| {
                     store.update_in(cx, |settings| {
-                        RemoteAuthenticationStore::set(settings, &common, &name, stored.as_ref())
+                        RemoteAuthenticationStore::set(settings, &common, &updated.name, stored.as_ref())
                     })
                 });
                 dialog.saved_remote = Some(updated);

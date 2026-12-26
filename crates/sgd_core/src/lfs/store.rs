@@ -8,8 +8,8 @@ use super::part::{self, Identity};
 use super::pointer::Pointer;
 use crate::Cancel;
 use crate::native_lfs::{Stamp, is_settled, stamp_of};
-use crate::native_write::failpoint;
 use crate::native_write::flush::{self, Own};
+use crate::native_write::{failpoint, sharing};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result, Write};
@@ -47,6 +47,8 @@ pub struct Reading {
     /// The operation ends a conflict: a file whose content is not in the store gets its pointer, as it had it before.
     ends_conflict: bool,
     conflict: Mutex<Conflict>,
+    /// The person asked for the contents: a setting that leaves pointers is not followed.
+    wants_contents: bool,
     /// Whether what is missing can still be downloaded, and what that is ([`super::bring`]).
     asks: AtomicBool,
     missing: Mutex<Vec<Missing>>,
@@ -70,6 +72,8 @@ struct Conflict {
     /// Files whose content no version of the conflict names.
     unnamed: HashSet<String>,
     pointers: BTreeSet<String>,
+    /// Why their content could not be downloaded, if it was tried.
+    why: String,
     /// Where the store has the content of a file.
     kept: BTreeMap<String, String>,
 }
@@ -81,6 +85,7 @@ impl Reading {
             whole: Mutex::default(),
             ends_conflict: false,
             conflict: Mutex::default(),
+            wants_contents: false,
             asks: AtomicBool::new(false),
             missing: Mutex::default(),
             settled: Mutex::default(),
@@ -91,6 +96,15 @@ impl Reading {
     /// For an operation that ends a conflict: it is not to fail because a content was never downloaded.
     pub(crate) fn that_ends_a_conflict(cancel: &Cancel) -> Reading {
         Reading { ends_conflict: true, ..Reading::new(cancel) }
+    }
+
+    /// For the download that the person asked for by itself.
+    pub(crate) fn that_wants_contents(cancel: &Cancel) -> Reading {
+        Reading { wants_contents: true, ..Reading::new(cancel) }
+    }
+
+    pub(crate) fn wants_contents(&self) -> bool {
+        self.wants_contents
     }
 
     /// These need no second look at their content while they are the files that arrived, and no flush: they and their
@@ -115,6 +129,10 @@ impl Reading {
 
     pub(crate) fn take_missing(&self) -> Vec<Missing> {
         std::mem::take(&mut *self.missing.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    pub(crate) fn could_not_have(&self, why: &str) {
+        self.conflict().why = why.to_string();
     }
 
     /// `path` gets its pointer because its content could not be had, as the person's setting says.
@@ -161,9 +179,10 @@ impl Reading {
         let mut notices = Vec::new();
         if !conflict.pointers.is_empty() {
             let files: Vec<String> = conflict.pointers.iter().cloned().collect();
+            let why = if conflict.why.is_empty() { String::new() } else { format!(" ({})", conflict.why) };
             notices.push(format!(
-                "The content of {} is not downloaded, so only the Git LFS pointer is there. To get it, run “git lfs pull” \
-                 in a terminal",
+                "The content of {} is not downloaded{why}, so only the Git LFS pointer is there. To get it, use \
+                 “Download LFS files”",
                 named(&files)
             ));
         }
@@ -339,13 +358,14 @@ impl Store {
         let target = self.path(&expected.oid);
         let folder = target.parent().expect("a folder above");
         let waiting = self.root.join("tmp");
-        std::fs::create_dir_all(folder)?;
-        std::fs::create_dir_all(&waiting)?;
+        sharing::create_lfs_folders(folder)?;
+        sharing::create_lfs_folders(&waiting)?;
         let number = NUMBER.fetch_add(1, Ordering::Relaxed);
-        let temporary = waiting.join(format!("sgd-{}-{number}-{}", std::process::id(), &expected.oid[..16]));
+        let temporary = waiting.join(super::owner::name(&format!("{number}-{}", &expected.oid[..16])));
         let source = File::open(file)?;
         let mut object = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
-        let written = failpoint("lfs:copy").and_then(|()| {
+        let shared = sharing::lfs_file(&object, &temporary);
+        let written = shared.and_then(|()| failpoint("lfs:copy")).and_then(|()| {
             copy(one_more(source, expected.size), &mut Written(&mut object), &|| reading.is_cancelled())
         });
         let written = written.and_then(|found| failpoint("lfs:full").map(|()| found));

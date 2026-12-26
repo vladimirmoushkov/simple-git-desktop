@@ -62,6 +62,7 @@ pub enum WriteKind {
     ApplySpeedUp,
     RemoveSpeedUp,
     TurnOffGitSpeedUps,
+    DownloadLargeFiles,
 }
 
 /// The writes a twin test has shown to leave a SHA-256 repository as Git 2.56 leaves it
@@ -90,6 +91,7 @@ const PROVEN_WITH_SHA256: &[WriteKind] = &[
     WriteKind::ContinueCherryPick,
     WriteKind::SkipCherryPick,
     WriteKind::AbortCherryPick,
+    WriteKind::DownloadLargeFiles,
 ];
 
 /// The writes a twin test has shown to leave a repository with a reftable as Git 2.56 leaves it. None yet.
@@ -128,6 +130,7 @@ const PROVEN_WITH_GRAFTS: &[WriteKind] = &[
     WriteKind::SkipCherryPick,
     WriteKind::AbortCherryPick,
     WriteKind::AbortMerge,
+    WriteKind::DownloadLargeFiles,
     WriteKind::Stash,
     WriteKind::ApplyStash,
     WriteKind::AddWorktree,
@@ -270,6 +273,7 @@ impl WriteKind {
             WriteKind::ApplySpeedUp => "speed up Git",
             WriteKind::RemoveSpeedUp => "undo the speed-up of Git",
             WriteKind::TurnOffGitSpeedUps => "turn off Git's speed-ups",
+            WriteKind::DownloadLargeFiles => "download LFS files",
         }
     }
 

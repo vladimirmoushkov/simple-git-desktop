@@ -416,9 +416,16 @@ def stop_each(run, name, modes, tell):
     text = run.ours(trace=True)
     steps = run.steps()
     whole, whole_quiet, gone = state(run.work), quiet_state(run.work), had - held(run.work)
-    if not text.startswith("DONE"):
+    if not text.startswith(("DONE", "STOP")) or not steps:
         tell(f"{name}: does not run: {text[:300]}")
         return
+    if text.startswith("STOP"):
+        print(f"-- {name} ends with: {text[:200]}")
+
+    # (a merge that ends in a conflict stops with the same words each time)
+    def done(said, end=text):
+        return said.startswith("DONE") or said == end
+
     print(f"-- {name}: {len(steps)} steps, {len(set(plain(s[2]) for s in steps))} names; changes {differing(before, whole)}",
           flush=True)
     for call, at, path in steps:
@@ -437,13 +444,13 @@ def stop_each(run, name, modes, tell):
             if mode == "error":
                 if re.search("nothing was changed|did not go ahead", text, re.I) and changed:
                     tell(f"{label} | CLAIM {changed} | {text[:400]}")
-                if text.startswith("DONE") and not text.startswith(("DONE NOTICE", "DONE stopped")) and unlike:
+                if done(text) and not text.startswith(("DONE NOTICE", "DONE stopped")) and unlike:
                     tell(f"{label} | QUIET {unlike} | {text[:200]}")
-                elif text.startswith("DONE") and differing({"": quiet_state(run.work)}, {"": whole_quiet}):
+                elif done(text) and differing({"": quiet_state(run.work)}, {"": whole_quiet}):
                     tell(f"{label} | QUIET-LOG {differing({'': quiet_state(run.work)}, {'': whole_quiet})}")
                 if text.startswith(("DIED", "HANGS")):
                     tell(f"{label} | {text[:400]}")
-                if changed and unlike and not text.startswith("DONE"):
+                if changed and unlike and not done(text):
                     tell(f"{label} | HALF changed {changed}, missing {unlike} | {text[:400]}")
                 # (a file whose own removal is what fails cannot but stay)
                 left = [p for p in left if not (call.startswith("unlink") and p in path)]
@@ -465,7 +472,7 @@ def stop_each(run, name, modes, tell):
             again = run.ours()
             after = state(run.work)
             missing = differing(after, whole)
-            if missing or not again.startswith("DONE"):
+            if missing or not done(again):
                 tell(f"{label} | AGAIN after {changed or 'nothing'}: {missing} | {again[:300]}")
             lost = (had - held(run.work)) - gone
             if lost:

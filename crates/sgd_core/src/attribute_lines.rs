@@ -47,6 +47,12 @@ impl AttributeLines {
         self.paths.iter().rev().filter(|(rule, _)| rule.matches(asked)).map(|(_, states)| states.as_slice())
     }
 
+    /// Whether a line of the file, for paths or for a macro, gives `name` this setting. Which paths it is for is not asked.
+    pub(crate) fn can_give(&self, name: &str, setting: &Setting) -> bool {
+        let gives = |states: &States| states.iter().any(|(said, value)| said == name && value == setting);
+        self.paths.iter().any(|(_, states)| gives(states)) || self.macros.values().any(gives)
+    }
+
     /// What the macro `name` stands for, where this file defines it.
     pub(crate) fn meaning(&self, name: &str) -> Option<&[(String, Setting)]> {
         self.macros.get(name).map(Vec::as_slice)

@@ -46,7 +46,7 @@ pub(super) const MERGE_WORDING: Wording = Wording {
     move_advice: "Please move or remove them before you merge.",
     spelling_advice: crate::native_write::worktree_guard::RENAME_IT,
     during: "the merge was being made",
-    submodule_gone: "is not part of the merge result",
+    submodule_gone: None,
     working_file_attributes_first: false,
     whole_folder: false,
 };
@@ -494,21 +494,33 @@ pub(super) struct NothingStaged {
 }
 
 impl NothingStaged {
-    /// None: something is staged. `kept`: the index as the write before left it, which saves a reading while the file still
+    /// Or the paths that are staged. `kept`: the index as the write before left it, which saves a reading while the file still
     /// has those bytes.
     pub(super) fn read(
         repo: &Repository,
         head_tree: Oid,
         operation: &str,
         kept: Option<SeenIndex>,
-    ) -> Result<Option<NothingStaged>> {
-        let seen = match kept.filter(|kept| kept.is_still_there(repo)) {
+    ) -> Result<std::result::Result<NothingStaged, Vec<String>>> {
+        let mut seen = match kept.filter(|kept| kept.is_still_there(repo)) {
             Some(kept) => kept,
             None => SeenIndex::read(repo, operation)?,
         };
-        let nothing = staged_in(repo, seen.index(), head_tree)?.is_empty();
-        Ok(nothing.then_some(NothingStaged { seen, head_tree }))
+        // (comparing `head_tree` with each entry takes longer than proving the trees, which saving the index needs anyway)
+        let staged = match seen.is_known_as(repo, head_tree).map_err(|e| super::fatal(&e))? {
+            true => Vec::new(),
+            false => staged_in(repo, seen.index(), head_tree)?,
+        };
+        Ok(if staged.is_empty() { Ok(NothingStaged { seen, head_tree }) } else { Err(staged) })
     }
+}
+
+/// The words of Git's merge for the staged `paths`, without its last line ([`merge_failed`]).
+fn staged_before_the_merge(paths: &[String]) -> anyhow::Error {
+    let list: String = paths.iter().map(|path| format!("  {path}\n")).collect();
+    let text =
+        format!("error: Your local changes to the following files would be overwritten by merge:\n{}", list.trim_end());
+    git_error(text, 2)
 }
 
 /// The words of Git's sequencer for staged changes.
@@ -564,7 +576,7 @@ pub(super) fn land_changes(
     let compared_with = nothing_staged.as_ref().map(|nothing| nothing.head_tree);
     // (not in a sparse checkout, as in a switch)
     let (first, seen) = match sparse_move::is_on(repo, operation)? {
-        true => (None, None),
+        true => (None, nothing_staged.map(|nothing| nothing.seen)),
         false => {
             let seen = match nothing_staged {
                 Some(nothing) => nothing.seen,
@@ -583,9 +595,15 @@ pub(super) fn land_changes(
     let mut txn = IndexTxn::begin_seen(&super::resolved_folder(repo.path()), operation, seen)?;
     if let Some(head_tree) = compared_with
         && !txn.is_as_seen()
-        && !staged_in(&txn.repo, &txn.index, head_tree)?.is_empty()
     {
-        return Err(staged_changes_in_the_way());
+        let staged = staged_in(&txn.repo, &txn.index, head_tree)?;
+        if !staged.is_empty() {
+            return Err(if operation == "merge" {
+                staged_before_the_merge(&staged)
+            } else {
+                staged_changes_in_the_way()
+            });
+        }
     }
     let conflicts = Conflicts::at(stages.iter().map(|entry| &entry.path[..]));
     let border = Border::plan(&txn, changes, &conflicts, operation)?;
@@ -629,9 +647,6 @@ pub(super) fn land_changes(
             128,
         ));
     }
-    if let Some(note) = note.as_deref_mut() {
-        note.begin(&txn.repo, &txn.index)?;
-    }
     let applied = match txn.move_files(token, progress.map(|_| &files_done as &dyn Fn(usize, usize))) {
         Ok(applied) => applied,
         Err(stopped) => {
@@ -664,7 +679,12 @@ pub(super) fn land_changes(
     txn.without_repository(|index| set_stages(index, stages, &paths)).map_err(|e| super::fatal(&e))?;
     // `AUTO_MERGE` is there before the index is saved, as Git has it
     if let Some(tree) = auto_merge {
-        write_state_file(&git_dir, "AUTO_MERGE", format!("{tree}\n").as_bytes())?;
+        write_state_file(&git_dir, "AUTO_MERGE", format!("{tree}\n").as_bytes()).map_err(|error| {
+            super::partial_error(
+                operation,
+                format!("The files were written, but the index was not saved ({}). Try again.", super::why(&error)),
+            )
+        })?;
         if let Some(question) = question {
             question.done();
         }
@@ -710,12 +730,12 @@ pub(super) fn land_changes(
 fn git_brings_back_its_stash(git: &Git, repo: &Repository, operation: &str) -> bool {
     use crate::native_patch::convert::Converter;
     let stuck = || -> Result<bool> {
-        let mut index = repo.index()?;
+        let mut index = repo.read_index()?;
         // (Git writes the index as a tree for its stash too; the folders the index remembers are taken as they are)
         let head = repo.head()?.peel_to_tree()?;
         if let Ok(staged) = super::index_tree::write(repo, &mut index, false)
             && staged != head.id()
-            && staged_paths(repo, head.id())?.is_empty()
+            && staged_in(repo, &index, head.id())?.is_empty()
         {
             return Ok(true);
         }
@@ -964,15 +984,18 @@ fn merge_branch_run(
         (committer, author)
     };
     // a true merge needs the index to be HEAD's (Git: "Your local changes ... would be overwritten by merge")
-    let staged = staged_paths(&repo, head_tree)?;
-    if !staged.is_empty() {
+    let nothing_staged = NothingStaged::read(&repo, head_tree, OP, None)?;
+    if let Err(staged) = &nothing_staged {
         // Git has written AUTO_MERGE (the tree the merge made) by the time it finds the staged changes in the way; its
         // tree there is not the engine's (see `land_changes`), only that the file is there is the same
         if git_brings_back_its_stash(git, &repo, OP)
+            && let batch = super::flush::batch(&repo)
             && let Ok(Ok(computed)) = compute(&repo, head_id, theirs)
         {
             let labels = Labels::for_merge(&their_name, computed.bases.first().copied(), computed.bases.len() > 1, 7);
-            if let Ok(worked) = worked_tree(&repo, &computed, &labels, merge_state::conflict_style(&repo), OP) {
+            if let Ok(worked) = worked_tree(&repo, &computed, &labels, merge_state::conflict_style(&repo), OP)
+                && batch.finish().is_ok()
+            {
                 let _ = RefTransaction::creation(worked.tree, "AUTO_MERGE").around(&mut hooks, cancel, || {
                     write_state_file(repo.path(), "AUTO_MERGE", format!("{}\n", worked.tree).as_bytes())
                 });
@@ -987,16 +1010,10 @@ fn merge_branch_run(
                 message: &format!("merge {their_name}: updating HEAD"),
             });
         }
-        let list: String = staged.iter().map(|p| format!("  {p}\n")).collect();
-        return Err(git_error(
-            format!(
-                "error: Your local changes to the following files would be overwritten by merge:\n{}\
-                 Merge with strategy ort failed.",
-                list.trim_end().to_string() + "\n"
-            ),
-            2,
-        ));
+        return Err(merge_failed(staged_before_the_merge(staged)));
     }
+    // (what the merge makes is on the disk before the note, the index or a state file names it)
+    let batch = super::flush::batch(&repo);
     let computed = match compute(&repo, head_id, theirs)? {
         Ok(computed) => computed,
         Err(refusal) if refusal.reason == "unrelated" => {
@@ -1012,6 +1029,7 @@ fn merge_branch_run(
     let base_short = computed.bases.first().copied();
     let labels = Labels::for_merge(&their_name, base_short, several, 7);
     let worked = worked_tree(&repo, &computed, &labels, style, OP)?;
+    batch.finish()?;
     let stages: Vec<&MergedEntry> = worked.stages.iter().collect();
     cancel.check()?;
     if !computed.is_clean() {
@@ -1057,7 +1075,7 @@ fn merge_branch_run(
         OP,
         MERGE_WORDING,
         asks,
-        None,
+        nothing_staged.ok(),
         progress,
         cancel,
     )
@@ -1114,8 +1132,8 @@ fn refuse_autostash(repo: &Repository, head: Oid, operation: &str) -> Result<()>
     let head_tree = repo.find_commit(head).map_err(|e| super::fatal(&e))?.tree_id();
     let mut options = git2::DiffOptions::new();
     options.ignore_submodules(true);
-    let index = repo.index().map_err(|e| super::fatal(&e))?;
-    if staged_paths(repo, head_tree)?.is_empty() {
+    let index = repo.read_index().map_err(|e| super::fatal(&e))?;
+    if staged_in(repo, &index, head_tree)?.is_empty() {
         let diff = repo.diff_index_to_workdir(Some(&index), Some(&mut options)).map_err(|e| super::fatal(&e))?;
         if diff.deltas().len() == 0 {
             return Ok(());
@@ -1128,10 +1146,9 @@ fn refuse_autostash(repo: &Repository, head: Oid, operation: &str) -> Result<()>
     ))
 }
 
-/// The paths where the index differs from `head_tree`.
+/// The paths where the index file, as it is now, differs from `head_tree`.
 pub(super) fn staged_paths(repo: &Repository, head_tree: Oid) -> Result<Vec<String>> {
-    let mut index = repo.index().map_err(|e| super::fatal(&e))?;
-    index.read(true).map_err(|e| super::fatal(&e))?;
+    let index = repo.read_index().map_err(|e| super::fatal(&e))?;
     staged_in(repo, &index, head_tree)
 }
 
@@ -1212,9 +1229,13 @@ fn fast_forward(
     Ok(landed.notices.into_iter().chain(left).collect())
 }
 
-/// A lock met by the branch when the files are written already, which "nothing was changed" would deny.
+/// What stopped the branch when the files are written already: a lock, whose words are "nothing was changed", or an error that
+/// says nothing of the files.
 fn not_moved(error: anyhow::Error, state: &str) -> anyhow::Error {
-    let Some(held) = super::lock_held(&error) else { return error };
+    let Some(held) = super::lock_held(&error) else {
+        let why = super::why(&error);
+        return super::partial_error("merge", format!("The branch was not moved ({why}); {state}."));
+    };
     let detail = format!(
         "Another program is using this repository ({}), so the branch was not moved; {state}. {}",
         held.what(),
@@ -1270,12 +1291,11 @@ fn not_committed(git_dir: &std::path::Path, error: &anyhow::Error) -> anyhow::Er
     staged_only(git_dir, error, "Commit it, or abort it")
 }
 
-/// The merge is over. What is to be said when the hook keeps `AUTO_MERGE`.
-fn clear_merge_files(repo: &Repository, hooks: &mut HookSet, cancel: &Cancel) -> Result<Option<String>> {
-    for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_RR", "MERGE_LABELS"] {
-        let _ = std::fs::remove_file(repo.path().join(name));
-    }
-    Ok(super::hooks::end_auto_merge(repo.path(), super::format_of(repo)?, hooks, cancel))
+/// The merge is over. What is to be said of files that stay, and when the hook keeps `AUTO_MERGE`.
+fn clear_merge_files(repo: &Repository, hooks: &mut HookSet, cancel: &Cancel) -> Result<Vec<String>> {
+    let left = super::state_files::end_merge(repo.path());
+    let kept = super::hooks::end_auto_merge(repo.path(), super::format_of(repo)?, hooks, cancel);
+    Ok(left.into_iter().chain(kept).collect())
 }
 
 /// HEAD's branch moves from `old` to `new`, with HEAD's own lock held and checked.
@@ -1316,7 +1336,7 @@ fn finish_merge(
     signer: Option<&Signer>,
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
-) -> Result<Option<String>> {
+) -> Result<Vec<String>> {
     let git_dir = repo.path().to_path_buf();
     let environment = super::commit::commit_environment(repo);
     let shown = git_path(repo, "MERGE_MSG");

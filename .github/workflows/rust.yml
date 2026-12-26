@@ -277,11 +277,18 @@ jobs:
         timeout-minutes: 5
         run: bash tools/gpui/check-titlebar.sh
 
-      - name: Native title bar (Linux X11 and Wayland)
+      # (a limit of its own: the package server has been slow enough to use up the check's)
+      - name: Desktop for the title bar check (Linux)
+        id: title_bar_desktop
         if: ${{ !cancelled() && runner.os == 'Linux' }}
-        timeout-minutes: 8
+        timeout-minutes: 20
         run: |
           sudo apt-get install -y --no-install-recommends xvfb xauth xdotool x11-utils xfwm4 dbus-daemon weston mesa-vulkan-drivers
+
+      - name: Native title bar (Linux X11 and Wayland)
+        if: ${{ !cancelled() && steps.title_bar_desktop.outcome == 'success' }}
+        timeout-minutes: 8
+        run: |
           xvfb-run -a -s '-screen 0 1920x1080x24' dbus-run-session -- bash tools/gpui/check-titlebar.sh
 
   # No Git program on the machine the app can find. A `git` that records every call and fails is first on PATH; nothing

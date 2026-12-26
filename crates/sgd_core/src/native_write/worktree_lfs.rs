@@ -109,6 +109,7 @@ pub(super) fn settle(
         let coming = written.iter().map(size).chain(going.iter().map(|(_, pointer)| pointer.size));
         reading.copies.allow(&store, workdir, coming.fold(0u64, u64::saturating_add));
         let smudge = Smudge::of(git, repo, &config).map_err(|reason| refuse(format!("Git LFS: {reason}")))?;
+        let smudge = if reading.wants_contents() { smudge.with_contents() } else { smudge };
         let decided = parallel_with(
             &written,
             &stop,
@@ -135,7 +136,7 @@ pub(super) fn settle(
                     arriving = arriving.saturating_add(source.pointer.size);
                     job.lfs = Some(source);
                 }
-                Err(Unwritable::Missing(_)) if reading.gets_a_pointer(&job.path) => {}
+                Err(Unwritable::Missing(_)) if !reading.can_ask() && reading.gets_a_pointer(&job.path) => {}
                 Err(Unwritable::Missing(_)) if smudge.pointer_when_missing && !reading.can_ask() => {
                     reading.stays_a_pointer(&job.path);
                 }
@@ -214,10 +215,14 @@ pub(super) fn settle(
     if !missing.is_empty() {
         return Err(not_here(missing));
     }
+    let shares = super::sharing::here();
     let kept = parallel_with(
         &only,
         &stop,
-        || flushes.follow(),
+        || {
+            flushes.follow();
+            shares.follow();
+        },
         |(), (at, pointer)| {
             let path = &jobs[*at].path;
             leaving::keep(&store, &workdir.join(path), pointer, reading).map_err(|reason| format!("{path} ({reason})"))
@@ -319,7 +324,8 @@ pub(super) fn missing_ahead(
     reading: &Reading,
 ) -> Vec<Missing> {
     let rules = PickRules { repo, tree: worktree_guard::TreeRules::of_tree(repo, tree) };
-    let _ = look_ahead_by(git, repo, &rules, operation, changes, reading);
+    let workdir = repo.workdir().expect("a pick has a working folder");
+    let _ = look_ahead_by(git, repo, workdir, &rules, operation, changes, reading);
     reading.take_missing()
 }
 
@@ -357,18 +363,32 @@ pub(super) fn look_ahead(
     changes: &[Change],
     reading: &Reading,
 ) -> Result<()> {
-    look_ahead_by(git, repo, &worktree_guard::TreeRules::of_tree(repo, tree), operation, changes, reading)
+    let workdir = repo.workdir().expect("a switch has a working folder");
+    look_ahead_by(git, repo, workdir, &worktree_guard::TreeRules::of_tree(repo, tree), operation, changes, reading)
+}
+
+/// The same for the files of a worktree that is still to be made, somewhere below `place`.
+pub(crate) fn look_ahead_of_a_new_folder(
+    git: &Git,
+    repo: &Repository,
+    place: &Path,
+    tree: &git2::Tree<'_>,
+    operation: &str,
+    changes: &[Change],
+    reading: &Reading,
+) -> Result<()> {
+    look_ahead_by(git, repo, place, &worktree_guard::TreeRules::of_tree(repo, tree), operation, changes, reading)
 }
 
 fn look_ahead_by(
     git: &Git,
     repo: &Repository,
+    workdir: &Path,
     rules: &dyn IndexBlobs,
     operation: &str,
     changes: &[Change],
     reading: &Reading,
 ) -> Result<()> {
-    let workdir = repo.workdir().expect("a switch has a working folder");
     let refuse =
         |what: String| unsupported_error(operation.to_string(), format!("Git LFS: {what}; nothing was changed"));
     let stop = AtomicBool::new(false);
@@ -393,10 +413,11 @@ fn look_ahead_by(
             named_large.push((path, id));
         }
     }
+    let git_dir = repo.path();
     let pointers = parallel_with(
         &named_large,
         &stop,
-        || Repository::open(workdir).ok(),
+        || Repository::open(git_dir).ok(),
         |repo, (_, id)| {
             let odb = repo.as_ref()?.odb().ok()?;
             let is_small = odb.read_header(*id).is_ok_and(|(size, _)| size < pointer::LIMIT);

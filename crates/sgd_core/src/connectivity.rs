@@ -16,7 +16,8 @@
 //! as they were. The parents that `shallow` cuts off do not count. Where that does not settle it, the walk does.
 //!
 //! The references that the fetch moves are asked first, by where they are now: that settles most fetches. Only then are all
-//! listed. Which commits they reach is found by date. A wrong date can only make the walk look at more than it has to.
+//! listed. Which commits they reach is found by date. A wrong date can only make the walk look at more than it has to: before
+//! something is called lost, all that the references reach is known.
 
 use crate::ancestry::Ancestry;
 use crate::cancel::{Cancelled, Stop};
@@ -80,10 +81,24 @@ struct Walk<'r> {
     commits: HashMap<Oid, Rc<Commit>>,
     /// Folders and files that were looked at.
     seen: HashSet<Oid>,
+    /// Files that known commits have. (Not in `seen`: a new folder can name one of them as a folder.)
+    known_files: HashSet<Oid>,
     missing: Vec<Oid>,
     /// In a partial clone: a folder that a new one goes on from is not here, so nobody can tell what is new in that one.
     undecided: bool,
     steps: usize,
+}
+
+/// How the new commits are found.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// From `wanted` on, until each line ends at a tip.
+    Straight,
+    /// By date, together with what the tips reach, as long as few are new.
+    Few,
+    Date,
+    /// All that the tips reach.
+    Whole,
 }
 
 /// A folder to look at, and those of the commits before.
@@ -237,6 +252,7 @@ impl<'r> Walk<'r> {
             rules,
             commits: HashMap::new(),
             seen: HashSet::new(),
+            known_files: HashSet::new(),
             missing: Vec::new(),
             undecided: false,
             steps: 0,
@@ -305,26 +321,58 @@ impl<'r> Walk<'r> {
         Some(Commit { date: found.date, tree: self.rules.format.parse(tree).ok()?, parents })
     }
 
-    /// The new commits' folders, when a few steps lead from `wanted` to `near`. `None` says nothing.
-    fn few(&mut self, wanted: &[Oid], near: &HashSet<Oid>) -> Option<Vec<Job>> {
-        let (mut met, mut starts) = (HashSet::new(), Vec::new());
-        for id in wanted {
-            self.start(*id, near, &mut met, &mut starts).ok()?;
-        }
-        let new = self.straight_to_the_tips(&starts, near).ok()??;
-        if self.missing.is_empty() { self.jobs(new).ok() } else { None }
-    }
-
-    fn new_commits(&mut self, wanted: &[Oid], tips: &HashSet<Oid>) -> Step<Vec<Job>> {
+    /// Looks at the commits that `wanted` has and `tips` do not, found in this `way`, and at their folders. `None`: this way
+    /// does not tell which they are.
+    fn try_way(&mut self, wanted: &[Oid], tips: &HashSet<Oid>, way: Way) -> Step<Option<()>> {
         let (mut met, mut starts) = (HashSet::new(), Vec::new());
         for id in wanted {
             self.start(*id, tips, &mut met, &mut starts)?;
         }
-        let new = match self.straight_to_the_tips(&starts, tips)? {
-            Some(new) => new,
-            None => self.by_date(&starts, tips)?,
+        let new = match way {
+            Way::Straight => self.straight_to_the_tips(&starts, tips)?,
+            _ => self.by_date(&starts, tips, way)?,
         };
-        self.jobs(new)
+        let Some(new) = new else { return Ok(None) };
+        if way == Way::Whole {
+            self.pass_what_known_commits_have(&new)?;
+        }
+        for (tree, before) in self.jobs(new)? {
+            self.folders(tree, before)?;
+        }
+        Ok(Some(()))
+    }
+
+    /// All that is in the commits which the `new` ones go on from counts as whole, also where a new commit has it under
+    /// another name. (These commits are known. What of them is not here says nothing.)
+    fn pass_what_known_commits_have(&mut self, new: &[Oid]) -> Step<()> {
+        let among: HashSet<Oid> = new.iter().copied().collect();
+        let mut open = Vec::new();
+        for id in new {
+            let Some(commit) = self.commit(*id)? else { continue };
+            let known = commit.parents.iter().filter(|parent| !among.contains(*parent));
+            open.extend(known.filter_map(|parent| Some(self.try_commit(*parent)?.tree)).collect::<Vec<_>>());
+        }
+        while let Some(id) = open.pop() {
+            if !self.seen.insert(id) {
+                continue;
+            }
+            self.step()?;
+            let source = self.rules.replaced.get(&id).copied().unwrap_or(id);
+            let Ok(object) = self.odb.read(source) else { continue };
+            if object.kind() != ObjectType::Tree {
+                continue;
+            }
+            let mut entries = Entries { rest: object.data(), raw: self.rules.format.raw_len() };
+            while let Some(entry) = entries.next() {
+                let Ok(id) = self.rules.format.id_of(entry.id) else { continue };
+                if entry.is_folder() {
+                    open.push(id);
+                } else {
+                    self.known_files.insert(id);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The folder of each commit with those of its parents, the oldest commit first: what it is compared with was read just
@@ -341,24 +389,29 @@ impl<'r> Walk<'r> {
         Ok(jobs)
     }
 
-    /// The walk from `wanted` to what the references reach.
+    /// The walk from `wanted` to what the references reach. The quick ways can take a commit for new that a reference reaches
+    /// (one that a merged branch began at). When all is there, that changes nothing. So they can say that nothing is
+    /// lost, and only the last way can say what is.
     fn look(mut self, wanted: &[Oid], known: &Known<'_>) -> Result<Option<Lost>> {
-        let settled = if known.near.is_empty() { None } else { self.few(wanted, known.near) };
-        let found = match settled {
-            Some(jobs) => Ok(jobs),
-            None => {
-                let tips = known.all()?;
-                let wanted: Vec<Oid> = wanted.iter().filter(|id| !tips.contains(*id)).copied().collect();
-                self = Walk { commits: self.commits, steps: self.steps, ..Walk::new(self.odb, self.rules) };
-                self.new_commits(&wanted, tips)
+        let near = [Way::Straight, Way::Few].map(|way| (false, way));
+        let all = [Way::Straight, Way::Date, Way::Whole].map(|way| (true, way));
+        let mut found = None;
+        for (all, way) in near.into_iter().filter(|_| !known.near.is_empty()).chain(all) {
+            let tips = if all { known.all()? } else { known.near };
+            let wanted: Vec<Oid> = wanted.iter().filter(|id| !tips.contains(*id)).copied().collect();
+            // (what was read stays; what was looked at is looked at again)
+            self = Walk { commits: self.commits, steps: self.steps, ..Walk::new(self.odb, self.rules) };
+            found = match self.try_way(&wanted, tips, way) {
+                Ok(None) => continue,
+                Ok(Some(())) => self.answer()?,
+                Err(End::Lost(lost)) => Some(lost),
+                Err(End::Failed(error)) => return Err(error),
+            };
+            if found.is_none() || tips.is_empty() {
+                break;
             }
-        };
-        let done = found.and_then(|jobs| jobs.into_iter().try_for_each(|(tree, before)| self.folders(tree, before)));
-        match done {
-            Ok(()) => self.answer(),
-            Err(End::Lost(lost)) => Ok(Some(lost)),
-            Err(End::Failed(error)) => Err(error),
         }
+        Ok(found)
     }
 
     /// Whether `wanted` is whole because all is that the packs that came do not have. `false` says nothing.
@@ -508,8 +561,9 @@ impl<'r> Walk<'r> {
         Ok(())
     }
 
-    /// The new commits, newest first in each line, when they all go on from tips, or from nothing. `None`: there are more
-    /// than a few. (With no reference at all there is nothing else to know.)
+    /// The new commits, newest first in each line, when every line ends at a tip. `None`: there are more than a few, or a
+    /// line ends elsewhere, at a commit without one before it: it can have gone past a tip, along what that one reaches.
+    /// (With no reference at all there is nothing else to know.)
     fn straight_to_the_tips(&mut self, starts: &[Oid], tips: &HashSet<Oid>) -> Step<Option<Vec<Oid>>> {
         let mut new = Vec::new();
         let mut open: Vec<Oid> = starts.to_vec();
@@ -524,6 +578,9 @@ impl<'r> Walk<'r> {
                 return Ok(None);
             }
             let Some(commit) = self.commit(id)? else { continue };
+            if commit.parents.is_empty() && !tips.is_empty() {
+                return Ok(None);
+            }
             new.push(id);
             for parent in &commit.parents {
                 if !tips.contains(parent) && !self.is_promised(*parent) && met.insert(*parent) {
@@ -534,8 +591,10 @@ impl<'r> Walk<'r> {
         Ok(Some(new))
     }
 
-    /// The commits that `starts` reach and no tip does, newest first.
-    fn by_date(&mut self, starts: &[Oid], tips: &HashSet<Oid>) -> Step<Vec<Oid>> {
+    /// The commits that `starts` reach and no tip does, newest first. By their dates the walk knows when nothing new can
+    /// follow; `Way::Whole` does not trust them. `None`, only with `Way::Few`: these tips do not settle it soon.
+    fn by_date(&mut self, starts: &[Oid], tips: &HashSet<Oid>, way: Way) -> Step<Option<Vec<Oid>>> {
+        let few = way == Way::Few;
         let mut state: HashMap<Oid, u8> = HashMap::new();
         let mut open: BinaryHeap<(u64, Oid)> = BinaryHeap::new();
         // new commits in the line, and those that are missing and not known to be behind a tip
@@ -575,7 +634,7 @@ impl<'r> Walk<'r> {
             }
         }
         // (when one is missing, all that the tips reach has to be known)
-        while (waiting > 0 || !gone.is_empty())
+        while (waiting > 0 || !gone.is_empty() || way == Way::Whole)
             && let Some((_, id)) = open.pop()
         {
             self.step()?;
@@ -590,6 +649,9 @@ impl<'r> Walk<'r> {
                 Some(commit) => commit.clone(),
                 None => continue,
             };
+            if few && side == NEW && (order.len() > FEW || commit.parents.is_empty()) {
+                return Ok(None);
+            }
             for parent in &commit.parents {
                 let before = state.get(parent).copied().unwrap_or(0);
                 let after = before | side;
@@ -610,6 +672,9 @@ impl<'r> Walk<'r> {
                     Some(read) => read,
                     None => {
                         if after & KNOWN == 0 {
+                            if few {
+                                return Ok(None);
+                            }
                             gone.push(*parent);
                         }
                         continue;
@@ -629,7 +694,7 @@ impl<'r> Walk<'r> {
         order.retain(|id| state.get(id).is_some_and(|state| state & KNOWN == 0));
         let mut once = HashSet::new();
         order.retain(|id| once.insert(*id));
-        Ok(order)
+        Ok(Some(order))
     }
 
     fn try_commit(&mut self, id: Oid) -> Option<Rc<Commit>> {
@@ -687,7 +752,7 @@ impl<'r> Walk<'r> {
                 let child = self.rules.format.id_of(entry.id).map_err(|_| Walk::damaged(id, "folder"))?;
                 if entry.is_folder() {
                     open.push((child, before));
-                } else if self.seen.insert(child) {
+                } else if !self.known_files.contains(&child) && self.seen.insert(child) {
                     self.step()?;
                     let source = self.rules.replaced.get(&child).copied().unwrap_or(child);
                     if !self.odb.exists_ext(source, OdbLookupFlags::NO_REFRESH) && !self.is_promised(source) {
@@ -700,7 +765,7 @@ impl<'r> Walk<'r> {
     }
 
     /// In a partial clone: whether what is missing is named by an object from the promisor remote, which then has it.
-    fn answer(self) -> Result<Option<Lost>> {
+    fn answer(&self) -> Result<Option<Lost>> {
         if self.missing.is_empty() {
             return Ok(None);
         }
@@ -743,7 +808,7 @@ impl<'r> Walk<'r> {
             }
         }
         let lost = if self.undecided { Lost::Unsure } else { Lost::Missing };
-        Ok(self.missing.into_iter().find(|id| missing.contains(id)).map(lost))
+        Ok(self.missing.iter().copied().find(|id| missing.contains(id)).map(lost))
     }
 }
 

@@ -342,7 +342,9 @@ fn compare_upstreams(bench: &Bench, cases: &[(&str, &[&str], &str)]) {
     for &(case, rules, record) in cases {
         let [theirs, ours] = bench.pair(&OLD, &(remote("two", rules) + follows));
         let asked = git_try(&theirs, &["rev-parse", "--abbrev-ref", "main@{upstream}"]);
-        assert_eq!((asked.ok(), asked.stdout.trim()), (!record.is_empty(), record), "{case}: {}", asked.text());
+        // (Git may repeat the question when there is none)
+        let answer = if asked.ok() { asked.stdout.trim() } else { "" };
+        assert_eq!((asked.ok(), answer), (!record.is_empty(), record), "{case}: {}", asked.text());
         let status = git_ok(&theirs, &["status", "--porcelain=v2", "--branch"]);
         let line = status.lines().find_map(|line| line.strip_prefix("# branch.upstream ")).unwrap_or_default();
         assert_eq!(line, record, "{case}: git status");
@@ -1433,4 +1435,516 @@ fn a_new_branch_honours_auto_setup_rebase() {
 #[test]
 fn a_new_branch_is_set_to_rebase() {
     compare_rebases(&Bench::new("tracking_rebase_set"), true);
+}
+
+/// g2: which branch FETCH_HEAD marks for a merge when the branch that is checked out follows none, and so what a pull merges:
+/// the one the first rule names, of the remote the pull fetches from.
+#[test]
+fn a_pull_without_a_followed_branch_merges_what_the_first_rule_names() {
+    let bench = Bench::new("tracking_first_rule");
+    let third = bench.sandbox.path("third");
+    copy_tree(&bench.sandbox.path("server"), &third);
+    git_ok(&third, &["switch", "-q", "side"]);
+    git_dated_ok(&third, T0, &["commit", "-q", "--allow-empty", "-m", "third"]);
+    let three = |name: &str, rules: &[&str]| remote(name, rules).replace("../server", "../third");
+    let all_three = "+refs/heads/*:refs/remotes/three/*";
+    let on = |remote: &str| format!("[branch \"main\"]\n\tremote = {remote}\n");
+    let to_s = "+refs/heads/side:refs/remotes/two/s";
+    let to_main = "+refs/heads/main:refs/remotes/two/main";
+    let mut differences = Differences::default();
+    for (case, rules, more, goes) in [
+        ("one remote", &[to_s][..], String::new(), true),
+        ("one remote, named", &[to_s], on("two"), true),
+        ("two remotes, none named", &[to_s], three("three", &[all_three]), false),
+        ("two remotes, this one", &[to_s], three("three", &[all_three]) + &on("two"), true),
+        ("two remotes, the other, a pattern", &[to_s], three("three", &[all_three]) + &on("three"), false),
+        ("two remotes, the other, a name", &[to_s], three("three", &["refs/heads/side"]) + &on("three"), true),
+        ("two remotes, one is origin", &[to_s], three("origin", &["refs/heads/side"]), true),
+        ("left out", &[to_s, OUT], String::new(), false),
+        ("left out by a pattern", &[to_s, "^refs/heads/s*"], on("two"), false),
+        ("left out, and one that is not", &[to_s, OUT, to_main], String::new(), false),
+        ("a negative rule is the first", &["^refs/heads/main", to_s], String::new(), false),
+        ("no right side", &["refs/heads/side"], String::new(), true),
+        ("an empty right side", &["refs/heads/side:"], String::new(), true),
+        ("a pattern after it", &[to_s, ALL], String::new(), true),
+        ("a pattern before it", &[ALL, to_s], String::new(), false),
+        ("the same twice", &[ALL, ALL], String::new(), false),
+        ("followed", &[to_s, ALL], FETCHES.to_string(), false),
+        ("merge without a remote", &[to_s], "[branch \"main\"]\n\tmerge = refs/heads/main\n".to_string(), true),
+        ("no rule", &[], String::new(), false),
+    ] {
+        let [theirs, ours] = bench.pair(&[], &(remote("two", rules) + &more));
+        let before = head_id(&theirs);
+        let out = git_try(&theirs, &["pull", "-q", "--ff-only", "--no-rebase"]);
+        assert_eq!(head_id(&theirs) != before, goes, "{case}: Git: {}", out.text());
+        let done = native().pull(&location(&ours), None);
+        if done.is_ok() != out.ok() || head_id(&ours) != head_id(&theirs) {
+            differences.add(case, format!("{done:?}, at {}; Git {} {}", head_id(&ours), head_id(&theirs), out.text()));
+        }
+        let [mut ours, mut theirs] = [ours, theirs].map(|folder| fetched(&folder));
+        if out.ok() || !theirs[1].is_empty() {
+            let _ = [&mut ours, &mut theirs]
+                .map(|both| both[0] = both[0].lines().filter(|line| !line.starts_with("refs/heads/")).collect());
+            if ours != theirs {
+                differences.add(case, format!("{ours:#?}\nin Git {theirs:#?}"));
+            }
+        }
+    }
+    differences.none();
+}
+
+/// Two branches of the remote that would be stored in one reference: refused before anything is written.
+#[test]
+fn two_branches_for_one_reference_are_not_fetched() {
+    let bench = Bench::new("tracking_two_for_one");
+    let words = "Cannot fetch both";
+    let main = "+refs/heads/main:refs/remotes/two/side";
+    compare_stopped_fetches(
+        &bench,
+        &[
+            ("two names", &[OWN, main], words),
+            ("a pattern and a name", &[ALL, "refs/heads/other:refs/remotes/two/side"], words),
+            (
+                "two patterns",
+                &["+refs/heads/s*:refs/remotes/two/*", "+refs/heads/o*:refs/remotes/two/*", ALL, main],
+                words,
+            ),
+        ],
+    );
+    // (not when one of them is left out)
+    compare_fetches(&bench, &[("one is left out", &[OWN, main, OUT], "two/side")]);
+}
+
+/// g1: `pruneTags` is a rule for the tags: it fetches them with every `tagOpt`, and removes some only with `prune`.
+#[test]
+fn prune_tags_fetches_the_tags_too() {
+    let bench = Bench::new("tracking_prune_tags");
+    let server = bench.sandbox.path("server");
+    git_ok(&server, &["tag", "on-side", "side"]);
+    git_dated_ok(&server, T0, &["tag", "-a", "-m", "x", "noted", "main"]);
+    let mut differences = Differences::default();
+    let main = "+refs/heads/main:refs/remotes/two/main";
+    for rules in [&[main][..], &["refs/heads/main"], &[], &[ALL, "^refs/tags/*"], &["refs/tags/*:refs/tags/*", main]] {
+        for tags in ["", "\ttagOpt = --no-tags\n", "\ttagOpt = --tags\n"] {
+            for prune in ["", "\tprune = true\n"] {
+                let case = format!("{rules:?} {tags:?} {prune:?}");
+                let config = remote("two", rules) + tags + prune + "\tpruneTags = true\n" + FETCHES;
+                let [theirs, ours] = bench.pair(&["refs/tags/old"], &config);
+                git_ok(&theirs, &["fetch", "-q"]);
+                let done = fetch(&native(), &ours);
+                let git = fetched(&theirs);
+                let has = |name: &str| git[0].contains(&format!("refs/tags/{name} "));
+                let left_out = rules.contains(&"^refs/tags/*");
+                assert_eq!(has("old"), prune.is_empty() || left_out, "{case}: Git");
+                if !left_out {
+                    assert!(has("on-side") && has("noted"), "{case}: Git");
+                }
+                if done.is_err() || fetched(&ours) != git {
+                    differences.add(&case, format!("{done:?} {:#?}\nin Git {git:#?}", fetched(&ours)));
+                }
+            }
+        }
+    }
+    differences.none();
+}
+
+/// A push of a branch that a negative fetch rule leaves out: what is on the server, the reference that follows it, the
+/// upstream, and whether a rewrite may go when the reference is where the server is.
+#[test]
+fn a_push_beside_a_negative_rule() {
+    let bench = Bench::new("tracking_push");
+    let mut differences = Differences::default();
+    let moved = "+refs/heads/side:refs/remotes/two/moved";
+    let to_x = "+refs/heads/*:refs/remotes/x/*";
+    let follows = "[branch \"side\"]\n\tremote = two\n\tmerge = refs/heads/side\n";
+    for (case, rules, stored) in [
+        ("p01", &[ALL][..], Some("two/side")),
+        ("p02", &[ALL, OUT], Some("two/side")),
+        ("p03", &[OUT, ALL], Some("two/side")),
+        ("p04", &[ALL, "^refs/heads/s*"], Some("two/side")),
+        ("p05", &[OWN, OUT], None),
+        ("p06", &[ALL, OWN, OUT], None),
+        ("p07", &[to_x, OUT], Some("x/side")),
+        ("p08", &[moved, OUT], None),
+        ("p09", &[OUT], None),
+        ("p10", &[ALL, to_x], Some("two/side")),
+        ("p11", &["refs/heads/side", ALL], Some("two/side")),
+        ("p12", &["refs/heads/side", ALL, OUT], None),
+        ("p13", &[moved, ALL], Some("two/moved")),
+        ("p14", &[ALL, "^"], None),
+    ] {
+        for (way, there) in
+            [("first", false), ("first", true), ("followed", true), ("rewrite", true), ("rewrite", false)]
+        {
+            let case = format!("{case} {way}, reference there: {there}");
+            let refs = ["refs/remotes/two/side", "refs/remotes/two/moved", "refs/remotes/x/side"];
+            let config = remote("two", rules) + if way == "first" { "" } else { follows };
+            let folders = bench.pair(if there { &refs } else { &[] }, &config);
+            for folder in &folders {
+                // (this engine pushes to a bare repository only)
+                let server = folder.with_extension("server");
+                copy_tree(&bench.sandbox.path("server").join(".git"), &server);
+                git_ok(&server, &["config", "core.bare", "true"]);
+                let own = format!("../{}.server", folder.file_name().unwrap().to_str().unwrap());
+                git_ok(folder, &["config", "remote.two.url", &own]);
+                git_ok(folder, &["update-ref", "refs/heads/side", &bench.side]);
+                git_ok(folder, &["symbolic-ref", "HEAD", "refs/heads/side"]);
+                git_ok(folder, &["reset", "-q", "--hard"]);
+                let change = if way == "rewrite" { ["--amend", "-m"] } else { ["--allow-empty", "-m"] };
+                git_dated_ok(folder, T0 + 60, &[&["commit", "-q"][..], &change, &["new"]].concat());
+            }
+            let [theirs, ours] = folders;
+            let (git, at, cancel) = (native(), location(&ours), Cancel::new());
+            let (out, done) = match way {
+                "first" => {
+                    (git_try(&theirs, &["push", "-q", "-u", "two", "side"]), git.push(&at, "side", Some("two"), None))
+                }
+                "followed" => (git_try(&theirs, &["push", "-q", "two", "side"]), git.push(&at, "side", None, None)),
+                _ => (
+                    git_try(&theirs, &["push", "-q", "--force-with-lease", "two", "side"]),
+                    git.prepare_remote_rewrite(&at, "side", &head_id(&ours), &cancel)
+                        .and_then(|rewrite| git.rewrite_remote(&at, &rewrite, None, &cancel, None)),
+                ),
+            };
+            let is_rule = !rules.contains(&"^");
+            let goes = is_rule && (way != "rewrite" || (there && stored.is_some()));
+            assert_eq!(out.ok(), goes, "{case}: Git: {}", out.text());
+            if done.is_ok() != goes {
+                differences.add(&case, format!("{done:?}, in Git {}", out.text()));
+            }
+            let after = |folder: &Path| {
+                let server = git_ok(&folder.with_extension("server"), &["for-each-ref"]);
+                [server, git_ok(folder, &["for-each-ref"]), followed(folder, "side").join(" ")]
+            };
+            let (theirs, ours) = (after(&theirs), after(&ours));
+            if goes && let Some(stored) = stored {
+                assert!(theirs[1].contains(&format!("refs/remotes/{stored}\n")), "{case}: Git: {}", theirs[1]);
+            }
+            if ours != theirs {
+                differences.add(&case, format!("{ours:#?}\nin Git {theirs:#?}"));
+            }
+        }
+    }
+    differences.none();
+}
+
+/// h1: a fetch or push rule that is none, of any remote, stops everything that looks at the remotes, also for a branch that
+/// follows nothing. The status goes on without an upstream and names the rule.
+#[test]
+fn a_rule_that_is_no_rule_stops_beside_another_remote() {
+    let bench = Bench::new("tracking_other_remote");
+    let mut differences = Differences::default();
+    let cancel = Cancel::new();
+    let on_main = "[branch \"main\"]\n\tremote = two\n\tmerge = refs/heads/side\n";
+    for (key, value, shown) in [
+        ("fetch", "^", "'^'"),
+        ("push", "^", "'^'"),
+        ("push", "side:", "'side:'"),
+        ("push", "+", "'+'"),
+        ("push", "a:b c", "'a:b c'"),
+        ("push", "side:https://me:secret@host.invalid/a b", "host.invalid/a b"),
+    ] {
+        for (which, follows) in [("follows", on_main), ("follows nothing", "")] {
+            let case = format!("{key} = {value}, {which}");
+            let other = format!("[remote \"three\"]\n\turl = ../server\n\t{key} = {value}\n");
+            let [theirs, ours] = bench.pair(&STARTS, &(remote("two", &[ALL]) + follows + &other));
+            let before = (state(&ours), fetched(&ours));
+            let (git, at) = (native(), location(&ours));
+            for args in [
+                &["rev-parse", "@{upstream}"][..],
+                &["status", "-sb"],
+                &["branch", "-d", "local"],
+                &["fetch", "two"],
+                &["pull", "--ff-only"],
+                &["push", "two", "local:refs/heads/new"],
+            ] {
+                let out = git_try(&theirs, args);
+                assert!(!out.ok() && out.text().contains("invalid refspec"), "{case}: Git {args:?}: {}", out.text());
+            }
+            let mut stopped = |what: &str, done: Result<(), String>| match done {
+                Ok(()) => differences.add(&case, format!("{what} was done")),
+                Err(error)
+                    if !error.contains("invalid refspec") || !error.contains(shown) || error.contains("secret") =>
+                {
+                    differences.add(&case, format!("{what}: {error}"));
+                }
+                Err(_) => (),
+            };
+            let said = |error: anyhow::Error| format!("{error:#}");
+            stopped("deleting a branch", git.delete_branch(&at, "local").map_err(said));
+            stopped("a new branch", git.create_branch(&at, "new").map_err(said));
+            stopped("a fetch", fetch(&git, &ours));
+            stopped("a pull", git.pull(&at, None).map_err(said));
+            stopped("a push", git.push(&at, "local", Some("two"), None).map_err(said));
+            if (state(&ours), fetched(&ours)) != before {
+                differences.add(&case, "something changed");
+            }
+            let status = git.status(&at).unwrap();
+            let notes = status.notes.join("\n");
+            assert_eq!((status.branch.as_deref(), status.upstream), (Some("main"), None), "{case}");
+            assert_eq!(notes.contains("three") && notes.contains(shown), which == "follows", "{case}: {notes}");
+            assert!(!notes.contains("secret"), "{notes}");
+            assert!(git.read_branch_details(&at, &cancel).unwrap().tracking.is_empty(), "{case}");
+            // (Git moves HEAD, and then stops at the rule: here that is a switch)
+            let out = git_try(&theirs, &["switch", "local"]);
+            assert!(!out.ok() && out.text().contains("invalid refspec"), "{case}: Git: {}", out.text());
+            git.switch(&at, "local", None, &cancel).unwrap();
+            for folder in [&theirs, &ours] {
+                assert_eq!(git_ok(folder, &["symbolic-ref", "HEAD"]).trim(), "refs/heads/local", "{case}");
+            }
+        }
+    }
+    // (a new branch that is to follow nothing does not ask)
+    let other = "[remote \"three\"]\n\turl = ../server\n\tfetch = ^\n";
+    let [theirs, ours] = bench.pair(&[], &(remote("two", &[ALL]) + &setup_merge(" = false") + other));
+    git_ok(&theirs, &["branch", "new"]);
+    native().create_branch(&location(&ours), "new").unwrap();
+    differences.none();
+}
+
+/// The values of `remote.<name>.push` that Git takes and those that stop it.
+#[test]
+fn a_push_rule_is_checked_as_git_checks_it() {
+    let bench = Bench::new("tracking_push_rules");
+    let mut differences = Differences::default();
+    let ids = ["1", "a"].map(|digit| digit.repeat(40));
+    for value in [
+        "^",
+        ":",
+        "+:",
+        "+",
+        "",
+        "side",
+        "HEAD",
+        "@",
+        "HEAD~1:refs/heads/x",
+        "x:",
+        "x:y",
+        ":x",
+        "refs/heads/*",
+        "refs/heads/*:refs/heads/*",
+        "refs/heads/*:refs/x",
+        "a*b*:c*d*",
+        "a b:c",
+        "a:b c",
+        "a:b..c",
+        "a..b:c",
+        "^refs/heads/x",
+        "^refs/heads/*",
+        "^a:b",
+        "x:@",
+        "@:x",
+        "x.lock",
+        "x:y.lock",
+        "x:refs/heads/",
+        "x:y:z",
+        "+x:y",
+        "a~1:b",
+        "a~1",
+        "/x",
+        "x:/y",
+        "-x",
+        "tag v1",
+        "a?:b",
+        &format!("^{}", ids[0]),
+        &format!("{}:x", ids[1]),
+    ] {
+        let config = remote("two", &[ALL])
+            + &format!("\tpush = {value}\n[branch \"main\"]\n\tremote = two\n\tmerge = refs/heads/side\n");
+        let [theirs, ours] = bench.pair(&OLD, &config);
+        let takes = git_try(&theirs, &["rev-parse", "@{upstream}"]).ok();
+        let status = native().status(&location(&ours)).unwrap();
+        if status.upstream.is_some() != takes {
+            differences
+                .add(value, format!("upstream {:?}, notes {:?}; Git takes it: {takes}", status.upstream, status.notes));
+        }
+    }
+    differences.none();
+}
+
+/// h2: `refs/heads/side:` is the answer for `side`, before a pattern that would store it.
+#[test]
+fn a_rule_with_an_empty_right_side_stores_nothing() {
+    let bench = Bench::new("tracking_empty_side");
+    let empty = "refs/heads/side:";
+    compare_upstreams(
+        &bench,
+        &[("empty first", &[empty, ALL], ""), ("empty last", &[ALL, empty], "two/side"), ("empty alone", &[empty], "")],
+    );
+    let mut differences = Differences::default();
+    let refs = ["refs/remotes/two/side"];
+    differences.branch(&bench, "a switch", &refs, &remote("two", &[empty, ALL]), Switch, UNKNOWN);
+    differences.branch(&bench, "a switch, empty last", &refs, &remote("two", &[ALL, empty]), Switch, SIDE);
+    differences.none();
+}
+
+/// h3: with `.` a `merge` can be short.
+#[test]
+fn a_short_name_of_a_branch_of_this_repository_is_an_upstream() {
+    let bench = Bench::new("tracking_dot");
+    let mut differences = Differences::default();
+    let refs = ["refs/remotes/two/main", "refs/tags/v1", "refs/heads/both", "refs/tags/both"];
+    for (merge, record) in [
+        ("main", "main"),
+        ("heads/main", "main"),
+        ("refs/heads/main", "main"),
+        ("v1", "v1"),
+        ("refs/tags/v1", "v1"),
+        ("two/main", "two/main"),
+        ("remotes/two/main", "two/main"),
+        ("gone", "gone"),
+        ("refs/heads/gone", "gone"),
+        ("both", "both"),
+    ] {
+        let config = remote("two", &[ALL]) + &format!("[branch \"local\"]\n\tremote = .\n\tmerge = {merge}\n");
+        let [theirs, ours] = bench.pair(&[&refs[..], &["refs/heads/local"]].concat(), &config);
+        let format = "--format=%(upstream:lstrip=2)|%(upstream)|%(upstream:track)";
+        let shown = git_ok(&theirs, &["for-each-ref", format, "refs/heads/local"]);
+        let details = native().read_branch_details(&location(&ours), &Cancel::new()).unwrap();
+        let tracking = details.tracking.get("local");
+        let gone = shown.contains("[gone]");
+        if tracking.is_none_or(|tracking| tracking.upstream != record || tracking.is_gone() != gone) {
+            differences.add(merge, format!("{tracking:?}, in Git {shown}"));
+        }
+        for folder in [&theirs, &ours] {
+            git_ok(folder, &["symbolic-ref", "HEAD", "refs/heads/local"]);
+        }
+        let line = git_ok(&theirs, &["status", "-sb"]).lines().next().unwrap().to_string();
+        let status = native().status(&location(&ours)).unwrap();
+        let ours = status.upstream.unwrap_or_default();
+        if !line.starts_with(&format!("## local...{ours}")) || ours.is_empty() {
+            differences.add(merge, format!("the status shows {ours:?}, Git {line:?}"));
+        }
+    }
+    differences.none();
+}
+
+/// h4: `@` is HEAD on the left side of a rule and no name on the right one. A rule without a left side names no branch to
+/// follow: Git writes an empty `merge`, and here it is a refusal.
+#[test]
+fn a_rule_for_head_can_be_written_with_an_at_sign() {
+    let bench = Bench::new("tracking_at");
+    let mut differences = Differences::default();
+    let refs = ["refs/remotes/two/x"];
+    let start = Worktree("new", "two/x");
+    for (rule, record) in [
+        ("@:refs/remotes/two/x", Follows("HEAD", "two")),
+        ("+@:refs/remotes/two/x", Follows("HEAD", "two")),
+        ("HEAD:refs/remotes/two/x", Follows("HEAD", "two")),
+        ("refs/heads/x:@", Refused("invalid refspec")),
+        ("^@", Nothing),
+    ] {
+        // (beside a failed worktree Git leaves the branch)
+        if !matches!(record, Refused(_)) {
+            differences.branch(&bench, rule, &refs, &remote("two", &[rule]), start, record);
+        }
+        let [theirs, ours] = bench.pair(&refs, &remote("two", &[rule]));
+        // (`HEAD:` without `+` moves nothing back: refused, and this engine's fetch is the atomic one)
+        let out = git_try(&theirs, &["fetch", "-q", "--atomic"]);
+        let done = fetch(&native(), &ours);
+        if done.is_ok() != out.ok() || fetched(&ours) != fetched(&theirs) {
+            differences
+                .add(rule, format!("{done:?} {:#?}\nin Git {} {:#?}", fetched(&ours), out.text(), fetched(&theirs)));
+        }
+    }
+    let [_, ours] = bench.pair(&refs, &remote("two", &[":refs/remotes/two/x"]));
+    let before = state(&ours);
+    let place = ours.with_extension("worktree");
+    let refused = native().add_worktree(&location(&ours), &place, "new", Some("two/x"), None, &Cancel::new());
+    let error = format!("{:#}", refused.unwrap_err());
+    assert!(error.contains("names no branch") && error.contains(":refs/remotes/two/x"), "{error}");
+    assert!(state(&ours) == before && !place.exists());
+    differences.none();
+}
+
+/// h5: a remote without a fetch rule stores nothing, so no `refs/remotes/two/HEAD` is made beside an old `two/main` either.
+#[test]
+fn a_remote_without_a_fetch_rule_gets_no_head() {
+    let bench = Bench::new("tracking_no_rule");
+    for (rules, made) in [(&[][..], false), (&["refs/heads/main"], true), (&[ALL], true)] {
+        let [theirs, ours] = bench.pair(&["refs/remotes/two/main"], &(remote("two", rules) + FETCHES));
+        git_ok(&theirs, &["fetch", "-q"]);
+        fetch(&native(), &ours).unwrap();
+        assert_eq!(fetched(&theirs)[0].contains("refs/remotes/two/HEAD"), made, "{rules:?}: Git");
+        assert_eq!(fetched(&ours), fetched(&theirs), "{rules:?}");
+    }
+    // (a known difference: Git takes the beginning of the server's branch for the branch)
+    git_ok(&bench.sandbox.path("server"), &["branch", "mai"]);
+    let config = remote("two", &["+refs/heads/mai:refs/remotes/two/mai"]) + &FETCHES.replace("heads/main", "heads/mai");
+    let [theirs, ours] = bench.pair(&["refs/remotes/two/main"], &config);
+    git_ok(&theirs, &["fetch", "-q"]);
+    fetch(&native(), &ours).unwrap();
+    let made = [&theirs, &ours].map(|folder| fetched(folder)[0].contains("refs/remotes/two/HEAD"));
+    assert_eq!(made, [true, false]);
+}
+
+/// The list of 2,000 branches, each beside what `for-each-ref` says of it: the upstream, ahead and behind, and gone.
+#[test]
+fn a_long_list_of_branches_shows_what_git_shows() {
+    let bench = Bench::new("tracking_long_list");
+    let rules = [ALL, OUT, "+refs/tags/*:refs/tags/*", "refs/heads/odd:"];
+    let [folder, _] = bench.pair(&[], &remote("two", &rules));
+    let mut commits = vec![head_id(&folder)];
+    for number in 0..12 {
+        // (two lines of history from the same commit)
+        if number == 6 {
+            git_ok(&folder, &["switch", "-q", "--detach", &commits[2]]);
+        }
+        git_dated_ok(&folder, T0 + number, &["commit", "-q", "--allow-empty", "-m", &format!("{number}")]);
+        commits.push(head_id(&folder));
+    }
+    let (mut refs, mut settings) = (String::new(), read(&folder, ".git/config"));
+    for number in 0..2000_usize {
+        refs += &format!("create refs/heads/b{number} {}\n", commits[number % commits.len()]);
+        if number % 7 != 3 {
+            refs += &format!("create refs/remotes/two/b{number} {}\n", commits[number / 3 % commits.len()]);
+        }
+        let (from, merge) = match number % 11 {
+            0 => continue,
+            1 => (".", format!("refs/heads/b{}", number - 1)),
+            2 => (".", format!("b{}", number / 2)),
+            3 => ("two", "refs/heads/side".to_string()),
+            4 => ("two", "refs/heads/odd".to_string()),
+            5 => ("gone", format!("refs/heads/b{number}")),
+            6 => ("two", "refs/tags/v1".to_string()),
+            _ => ("two", format!("refs/heads/b{number}")),
+        };
+        settings += &format!("[branch \"b{number}\"]\n\tremote = {from}\n\tmerge = {merge}\n");
+    }
+    refs += &format!("create refs/tags/v1 {}\n", commits[4]);
+    std::fs::write(folder.join(".git/config"), settings).unwrap();
+    std::fs::write(folder.join("refs.txt"), refs).unwrap();
+    let mut command = common::command();
+    let input = std::fs::File::open(folder.join("refs.txt")).unwrap();
+    assert!(command.current_dir(&folder).args(["update-ref", "--stdin"]).stdin(input).status().unwrap().success());
+    git_ok(&folder, &["pack-refs", "--all"]);
+
+    let details = native().read_branch_details(&location(&folder), &Cancel::new()).unwrap();
+    let format = "--format=%(refname:lstrip=2)|%(upstream:short)|%(upstream:track,nobracket)";
+    let listed = git_ok(&folder, &["for-each-ref", format, "refs/heads"]);
+    let (mut differences, mut kinds) = (Differences::default(), std::collections::BTreeMap::new());
+    for line in listed.lines() {
+        let (branch, git) = line.split_once('|').unwrap();
+        let shown = match details.tracking.get(branch) {
+            None => "|".to_string(),
+            Some(tracking) => {
+                let counts = match (tracking.ahead, tracking.behind) {
+                    (Some(0), Some(0)) => String::new(),
+                    (Some(ahead), Some(0)) => format!("ahead {ahead}"),
+                    (Some(0), Some(behind)) => format!("behind {behind}"),
+                    (Some(ahead), Some(behind)) => format!("ahead {ahead}, behind {behind}"),
+                    _ => "gone".to_string(),
+                };
+                format!("{}|{counts}", tracking.upstream)
+            }
+        };
+        if shown != git {
+            differences.add(branch, format!("{shown}, in Git {git}"));
+        }
+        let kind: String = git.split('|').nth(1).unwrap().chars().filter(|c| !c.is_ascii_digit()).collect();
+        *kinds.entry(if git == "|" { "none".to_string() } else { kind }).or_insert(0) += 1;
+    }
+    println!("EVIDENCE|{kinds:?}");
+    assert!(listed.lines().count() >= 2000 && kinds.len() == 6 && kinds.values().all(|count| *count > 20), "{kinds:?}");
+    differences.none();
 }

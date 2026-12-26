@@ -297,7 +297,12 @@ impl HeaderActions {
     }
 
     /// "Bring them back" beside what the status row says about a switch that left the changes in the stash `entry`.
-    fn offer_changes_back(&mut self, session: Rc<WorkspaceSession>, entry: StashEntry, cx: &mut Context<Self>) {
+    pub(crate) fn offer_changes_back(
+        &mut self,
+        session: Rc<WorkspaceSession>,
+        entry: StashEntry,
+        cx: &mut Context<Self>,
+    ) {
         if !self.same_checkout(&session, cx) {
             return;
         }

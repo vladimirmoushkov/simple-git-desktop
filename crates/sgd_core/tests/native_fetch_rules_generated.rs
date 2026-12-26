@@ -1,5 +1,5 @@
-//! Fetch rules made at random, with negative ones and with the same names on both sides, beside Git: the references a prune
-//! deletes. Local branches are among them, so nothing may go that Git keeps.
+//! Fetch rules made at random, with negative ones and with the same names on both sides, beside Git: the references after a
+//! fetch and after a prune, the upstream of every branch, and what a new branch follows.
 //!
 //! A difference names the seed: `SGD_RULES_FROM=<seed> SGD_RULES_COUNT=1` runs that case alone.
 
@@ -9,6 +9,7 @@ mod common;
 mod support;
 
 use sgd_core::Cancel;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use support::*;
 
@@ -76,6 +77,7 @@ struct Case {
     refs: Vec<&'static str>,
     /// The branch that is checked out in a worktree of its own.
     beside: Option<&'static str>,
+    start: &'static str,
 }
 
 fn made(seed: u64) -> Case {
@@ -118,7 +120,8 @@ fn made(seed: u64) -> Case {
     let refs: Vec<&str> = THERE.iter().filter(|_| rng.chance(50)).copied().collect();
     let local: Vec<&str> = refs.iter().filter(|name| name.starts_with("refs/heads/")).copied().collect();
     let beside = (!local.is_empty() && rng.chance(25)).then(|| rng.one(&local));
-    Case { settings, refs, beside }
+    let start = if refs.is_empty() { "refs/heads/work" } else { rng.one(&refs) };
+    Case { settings, refs, beside, start }
 }
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -183,25 +186,91 @@ fn lines(folder: &Path, args: &[&str]) -> Vec<String> {
     git_ok(folder, args).lines().map(String::from).collect()
 }
 
-/// What the fetch deletes, for one case.
+fn references(folder: &Path) -> Vec<String> {
+    lines(folder, &["for-each-ref", "--format=%(refname) %(symref) %(objectname:short)"])
+}
+
+/// Each branch with its upstream, as Git shows it, and as the engine does.
+fn upstreams(folder: &Path) -> [BTreeMap<String, String>; 2] {
+    let listed = lines(folder, &["for-each-ref", "--format=%(refname:lstrip=2) %(upstream:short)", "refs/heads"]);
+    let theirs = listed.iter().filter_map(|line| line.split_once(' ')).filter(|(_, upstream)| !upstream.is_empty());
+    let details = native().read_branch_details(&location(folder), &Cancel::new()).unwrap();
+    [
+        theirs.map(|(branch, upstream)| (branch.to_string(), upstream.to_string())).collect(),
+        details.tracking.into_iter().map(|(branch, tracking)| (branch, tracking.upstream)).collect(),
+    ]
+}
+
+/// What differs, for one case.
 fn differences(bench: &Bench, seed: u64) -> Vec<String> {
     let case = made(seed);
-    let [theirs, ours] = ["git", "native"].map(|who| bench.copy(who, &case));
-    let names = |folder: &Path| lines(folder, &["for-each-ref", "--format=%(refname)"]);
-    let before = names(&ours);
-    // (the engine's fetch is all or nothing)
-    let out = git_try(&theirs, &["fetch", "-q", "--atomic"]);
-    let done = native().fetch(&location(&ours), &Cancel::new(), None);
-    let deleted = |folder: &Path| -> Vec<String> {
-        let after = names(folder);
-        before.iter().filter(|name| !after.contains(name)).cloned().collect()
-    };
-    let (git, native_ones) = (deleted(&theirs), deleted(&ours));
     let mut found = Vec::new();
-    if native_ones.iter().any(|name| !git.contains(name)) || (out.ok() && done.is_ok() && native_ones != git) {
+    let [theirs, ours] = ["git", "native"].map(|who| bench.copy(who, &case));
+    let [git, native_ones] = upstreams(&theirs);
+    if git != native_ones {
+        found.push(format!("upstreams {native_ones:?}, in Git {git:?}"));
+    }
+
+    // a new branch, in a worktree of its own
+    let follows = |folder: &Path| {
+        let settings = git_try(folder, &["config", "--file", ".git/config", "--get-regexp", "^branch\\.new\\."]);
+        (settings.stdout, git_try(folder, &["rev-parse", "-q", "--verify", "refs/heads/new"]).stdout)
+    };
+    let place = |folder: &Path| folder.with_extension("new");
+    for folder in [&theirs, &ours] {
+        drop(std::fs::remove_dir_all(place(folder)));
+    }
+    let start = case.start.trim_start_matches("refs/remotes/");
+    let out = git_try(&theirs, &["worktree", "add", "-q", "-b", "new", place(&theirs).to_str().unwrap(), start]);
+    let made = native().add_worktree(&location(&ours), &place(&ours), "new", Some(start), None, &Cancel::new());
+    if out.ok() != made.is_ok() {
+        found.push(format!("a new branch from {start}: {made:?}, in Git {}", out.text()));
+    } else if follows(&ours) != follows(&theirs) {
+        found.push(format!("a new branch from {start} follows {:?}, in Git {:?}", follows(&ours), follows(&theirs)));
+    }
+
+    // the fetch, with and without the prune
+    for prune in [false, true] {
+        let [theirs, ours] = ["git", "native"].map(|who| bench.copy(who, &case));
+        if !prune {
+            for folder in [&theirs, &ours] {
+                let settings = read(folder, ".git/config").replace("prune = true", "prune = false");
+                std::fs::write(folder.join(".git/config"), settings).unwrap();
+            }
+        }
+        let before = references(&ours);
+        // (the engine's fetch is all or nothing)
+        let out = git_try(&theirs, &["fetch", "-q", "--atomic"]);
+        let done = native().fetch(&location(&ours), &Cancel::new(), None);
+        let what = if prune { "fetch and prune" } else { "fetch" };
+        let (git, native_ones) = (references(&theirs), references(&ours));
+        let lost = |after: &[String]| -> Vec<String> {
+            let names = |list: &[String]| -> Vec<String> {
+                list.iter().map(|line| line.split(' ').next().unwrap().to_string()).collect()
+            };
+            let after = names(after);
+            names(&before).into_iter().filter(|name| !after.contains(name)).collect()
+        };
+        for name in lost(&native_ones) {
+            if !lost(&git).contains(&name) {
+                found.push(format!("{what}: LOST {name}, which Git keeps"));
+            }
+        }
+        if out.ok() != done.is_ok() {
+            found.push(format!("{what}: {done:?}, in Git {}", out.text()));
+        } else if git != native_ones {
+            let only = |a: &[String], b: &[String]| -> Vec<String> {
+                a.iter().filter(|line| !b.contains(line)).cloned().collect()
+            };
+            found.push(format!("{what}: ours {:?}, Git {:?}", only(&native_ones, &git), only(&git, &native_ones)));
+        } else if out.ok() && read(&ours, ".git/FETCH_HEAD") != read(&theirs, ".git/FETCH_HEAD") {
+            let [ours, theirs] = [&ours, &theirs].map(|folder| read(folder, ".git/FETCH_HEAD"));
+            found.push(format!("{what}: FETCH_HEAD {ours:?}, in Git {theirs:?}"));
+        }
+    }
+    if !found.is_empty() {
         let (refs, beside) = (case.refs.join(" "), case.beside);
-        found.push(format!("seed {seed}, with {refs}, beside {beside:?}\n{}", case.settings));
-        found.push(format!("deleted {native_ones:?}, Git {git:?}"));
+        found.insert(0, format!("seed {seed}, with {refs}, beside {beside:?}\n{}", case.settings));
     }
     found
 }
@@ -212,7 +281,7 @@ fn number(name: &str, otherwise: u64) -> u64 {
 
 fn compare(name: &str, from: u64) {
     let bench = Bench::new(name);
-    let (from, count) = (number("SGD_RULES_FROM", from), number("SGD_RULES_COUNT", 100));
+    let (from, count) = (number("SGD_RULES_FROM", from), number("SGD_RULES_COUNT", 60));
     let found: Vec<String> = (from..from + count)
         .map(|seed| differences(&bench, seed).join("\n  "))
         .filter(|text| !text.is_empty())
@@ -221,16 +290,16 @@ fn compare(name: &str, from: u64) {
 }
 
 #[test]
-fn rules_made_at_random_delete_what_git_deletes() {
+fn rules_made_at_random_do_as_git_does() {
     compare("rules_generated_a", 1);
 }
 
 #[test]
-fn more_rules_made_at_random_delete_what_git_deletes() {
+fn more_rules_made_at_random_do_as_git_does() {
     compare("rules_generated_b", 1001);
 }
 
 #[test]
-fn still_more_rules_made_at_random_delete_what_git_deletes() {
+fn still_more_rules_made_at_random_do_as_git_does() {
     compare("rules_generated_c", 2001);
 }

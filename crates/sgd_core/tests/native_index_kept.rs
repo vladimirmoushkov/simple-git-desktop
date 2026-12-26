@@ -155,3 +155,35 @@ fn a_status_after_each_of_many_quick_writes_is_the_new_one() {
         }
     }
 }
+
+/// `Repository::read_index` answers with the file as it is now, whatever the repository read before and however alike the two
+/// files are; what asks the repository for its index afterwards gets the same one.
+#[test]
+fn the_index_that_is_read_anew_is_the_repositorys_from_then_on() {
+    let sandbox = Sandbox::new("index_kept_anew");
+    for (name, options) in [("checksum", &[][..]), ("none", &["-c", "index.skipHash=true"])] {
+        let folder = repo(&sandbox, name);
+        run(&folder, &["config", "core.ignorecase", "true"]);
+        run(&folder, &[options, &["add", "a.txt"]].concat());
+        let repo = git2::Repository::open(&folder).unwrap();
+        let head = repo.head().unwrap().peel_to_tree().unwrap();
+        let staged = |index: &git2::Index| -> Vec<String> {
+            let diff = repo.diff_tree_to_index(Some(&head), Some(index), None).unwrap();
+            diff.deltas().map(|delta| delta.new_file().path().unwrap().display().to_string()).collect()
+        };
+        let before = repo.index().unwrap();
+        assert_eq!(staged(&before), ["a.txt"], "{name}");
+        write_alike(&folder, options);
+        let now = repo.read_index().unwrap();
+        assert_eq!(staged(&now), ["b.txt"], "{name}: read anew");
+        assert_eq!(staged(&repo.index().unwrap()), ["b.txt"], "{name}: the repository's");
+        assert_eq!(staged(&before), ["a.txt"], "{name}: what was handed out before");
+        // the settings of the repository count for it, as for the one that `index` reads
+        assert!(now.get_path(Path::new("A.TXT"), 0).is_some(), "{name}: core.ignorecase");
+        std::fs::remove_file(folder.join(".git/index")).unwrap();
+        assert_eq!(repo.read_index().unwrap().len(), 0, "{name}: no file");
+        std::fs::write(folder.join(".git/index"), "not an index").unwrap();
+        assert!(repo.read_index().is_err(), "{name}: a damaged file");
+        assert!(repo.index().is_err(), "{name}: a damaged file is not forgotten");
+    }
+}

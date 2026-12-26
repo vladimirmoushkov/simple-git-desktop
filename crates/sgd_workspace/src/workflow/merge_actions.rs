@@ -249,7 +249,11 @@ impl MergeActions {
                         Ok(Outcome::AskAgain(MORE_TO_LOSE))
                     }
                     Err(error) if error.to_string().starts_with(NOT_AS_SHOWN) => Ok(Outcome::AskAgain(CHANGED_SINCE)),
-                    Err(error) => Err(error),
+                    Err(error) => {
+                        // (said only after a Cancel, which the engine hears only before it changes anything)
+                        handle.say_when_cancelled("Abort cancelled. Nothing was changed.");
+                        Err(error)
+                    }
                 }
             },
         ))

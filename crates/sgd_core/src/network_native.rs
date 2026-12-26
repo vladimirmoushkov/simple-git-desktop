@@ -23,11 +23,11 @@ use crate::connectivity::Lost;
 use crate::model::{RemoteRewrite, RepositoryLocation};
 use crate::native_write::commit::transaction_line;
 use crate::native_write::config_text::ConfigEdit;
-use crate::native_write::guards::{UseKind, UsesOf, folder_of, used_branches};
+use crate::native_write::guards::{UseKind, UsesOf, folder_of, used_branches, uses_of};
 use crate::native_write::hooks::{HookSet, RefTransaction, Strength};
 use crate::native_write::init::{Made, check_formats};
 use crate::native_write::lock_held;
-use crate::native_write::remote_rules::Table;
+use crate::native_write::remote_rules::{self, Found, Table};
 use crate::network_conn::Link;
 use crate::network_current::Current;
 use crate::network_error::{PushEnd, PushUnsure};
@@ -70,6 +70,8 @@ struct Engine<'a> {
     notices: std::cell::RefCell<Vec<String>>,
     /// What the last fetch saw of the remote: its HEAD and its branches (for a clone made by this engine).
     seen: std::cell::RefCell<Option<Seen>>,
+    /// The references that the last fetch left out, because the history of the remote is cut off there (`network_cuts.rs`).
+    behind_an_end: std::cell::RefCell<HashSet<String>>,
     /// A clone's own fetch takes every tag in the first transfer, as `git clone` does (no later request for tags the pack
     /// did not carry), whatever `remote.<name>.tagopt` says.
     all_tags: std::cell::Cell<bool>,
@@ -92,7 +94,7 @@ struct Seen {
     total: usize,
 }
 
-fn open_repository(git: &Git, location: &RepositoryLocation) -> Result<Repository> {
+pub(crate) fn open_repository(git: &Git, location: &RepositoryLocation) -> Result<Repository> {
     git.config_context()
         .activate()
         .map_err(|reason| unsupported_error("reach a remote", reason.reason().to_string()))?;
@@ -374,6 +376,7 @@ impl<'a> Engine<'a> {
             progress,
             notices: Default::default(),
             seen: Default::default(),
+            behind_an_end: Default::default(),
             all_tags: Default::default(),
             from_user: None,
             follow_format: false,
@@ -460,6 +463,17 @@ impl<'a> Engine<'a> {
                 ));
             };
             if let Some(merge) = merge_values(&self.config, &name).refused()?.first() {
+                if let Ok(merge) = merge.text()
+                    && self.behind_an_end.borrow().contains(merge)
+                {
+                    return Err(git_error(
+                        format!(
+                            "The branch that this one follows, '{merge}', was not fetched: the remote is a shallow repository, \
+and its history begins after what is here. Your branch was left as it is. Pull from a repository with the whole history."
+                        ),
+                        1,
+                    ));
+                }
                 return Err(git_error(
                     format!(
                         "The branch that this one follows, '{}', is not on the remote any more, or never was: it may have been deleted or \
@@ -540,6 +554,8 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
     // ---- fetch --------------------------------------------------------------------------------------------------
 
     fn fetch(&self, remote: Option<&str>, profiles: Option<&AuthenticationProfiles>) -> Result<()> {
+        // (a rule that is none, of any remote, comes before the question which remote is meant)
+        remote_rules::check_all(&self.config, Format::of(&self.repo)?)?;
         let name = match remote {
             Some(name) => name.to_string(),
             None => default_remote(&self.repo, &self.config)?.ok_or_else(|| {
@@ -619,6 +635,8 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         };
         let (prune, prune_tags) =
             (flag("prune", "fetch.prune").refused()?, flag("pruneTags", "fetch.pruneTags").refused()?);
+        // (it is about a saved remote)
+        let prune_tags = prune_tags && saved;
         crate::network_policy::check_protocol_allowed_as(self.git, &self.config, &url, self.from_user)?;
         crate::network_policy::check_transfer_settings(&self.config, false, true)?;
         crate::network_policy::check_remote_side_program(&self.config, &name, &url, false)?;
@@ -629,12 +647,19 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         let anonymous_merges = self.repo.find_remote(&name).is_err() && !merges_of.is_empty();
         let mut rules: Vec<&[u8]> = specs.iter().map(|text| text.as_bytes()).collect();
         if prune_tags {
-            rules.push(b"refs/tags/*:refs/tags/*");
+            rules.push(TAGS.as_bytes());
         }
         // (one that is no rule stops the fetch, as Git's: what it was meant to leave out would be fetched)
         let table = Table::read(rules, Format::of(&self.repo)?)?;
-        let mut specs: Vec<Spec> = specs.iter().filter_map(|text| Spec::parse(text)).collect();
-        if specs.is_empty() {
+        let has_rules = !specs.is_empty();
+        let mut specs: Vec<Spec> = specs.iter().filter_map(|text| Spec::of_fetch(text)).collect();
+        // `pruneTags` is a rule for the tags like any other: it fetches them, too, whatever `tagOpt` says and also without
+        // `prune` (`native_tracking_behaviour`, g1)
+        if prune_tags {
+            specs.push(Spec::parse(TAGS).expect("a refspec"));
+        }
+        // (without a rule it is what the branch follows, or else HEAD)
+        if specs.is_empty() && merges_of.is_empty() {
             specs.push(Spec::parse("HEAD").expect("HEAD is a refspec"));
         }
         // (Git finds it after the download, and has emptied FETCH_HEAD by then)
@@ -662,11 +687,17 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
         // (only a clone begins where a shallow remote does: a fetch would make a whole repository shallow)
         anonymous.take_cuts(self.all_tags.get());
+        // (a new repository without any object: all is asked for, with no look for each)
+        if self.all_tags.get() && has_no_object(self.repo.commondir()) {
+            anonymous.ask_for_all(true);
+        }
         // A merge reference the fetch refspecs do not cover is fetched into FETCH_HEAD only, as Git does, unless a negative
         // one leaves it out.
         let covers = |spec: &Spec, merge: &str| spec.excludes(merge) || (!spec.negative && spec.selects(merge));
         let extra_merges: Vec<&String> =
             merges_of.iter().filter(|merge| !specs.iter().any(|spec| covers(spec, merge))).collect();
+        // (what is on a branch that is left out: its tags are followed all the same)
+        let all_merges: Vec<&String> = merges_of.iter().collect();
         // (tags are followed when something is stored)
         let tags = match tags {
             TagMode::Auto if !specs.iter().any(|spec| spec.dst.is_some()) => TagMode::No,
@@ -689,14 +720,25 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         // is for nothing: it brings the list of the server's references, and the names are chosen from that, on the same
         // connection. Every other fetch asks at once.
         let mut chosen = None;
-        if specs.iter().any(|spec| spec.negative) {
+        let source = if self.all_tags.get() { None } else { crate::network_policy::local_path(&url) };
+        let ends = source.as_deref().map(crate::network_cuts::ends_of).unwrap_or_default();
+        // The rules, and a negative one for each reference that is left out because the source's history ends before what is here.
+        // (A prune goes by the rules alone: such a reference is on the remote, and stays here.)
+        let mut open_specs = specs.clone();
+        let mut behind = HashSet::new();
+        if specs.iter().any(|spec| spec.negative) || !ends.is_empty() {
             self.download(&mut anonymous, &link, &[NO_REFERENCE.to_string()], AutotagOption::None)?;
             let current = Current::read(&self.repo)?;
             let heads = remote_heads(&anonymous)?;
             unreadable(&heads)?;
             let heads: Vec<RemoteRef> = heads.into_iter().filter(|head| head.valid_text).collect();
+            if let Some(source) = source.as_deref().filter(|_| !ends.is_empty()) {
+                behind = crate::network_cuts::behind_an_end(source, &ends, &heads, &self.repo, self.cancel)?;
+                open_specs.extend(behind.iter().map(|name| Spec::without(name)));
+            }
             let has_ref = |name: &str| current.has(name);
-            chosen = network_refs::names_to_ask(&specs, &heads, &extra_merges, tags, &is_here, &has_ref);
+            let by_name = !behind.is_empty();
+            chosen = network_refs::names_to_ask(&open_specs, &heads, &all_merges, tags, &is_here, &has_ref, by_name);
         }
         match chosen {
             Some(names) if names.is_empty() => {}
@@ -764,6 +806,33 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             self.notices.borrow_mut().push(text);
         };
         leave_out(&left_out, "is not valid text");
+        let open_merges: Vec<&String> =
+            extra_merges.iter().copied().filter(|merge| !behind.contains(merge.as_str())).collect();
+        let open_heads: Vec<RemoteRef> = heads.iter().filter(|head| !behind.contains(&head.name)).cloned().collect();
+        let named = |name: &str| network_refs::selects(&specs, &all_merges, name);
+        // (a tag is followed when what it is on was asked for)
+        let with_tags = tags == TagMode::All || (tags == TagMode::Auto && behind.iter().any(|name| named(name)));
+        let mut wanted: Vec<&str> = behind
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !name.ends_with("^{}") && !specs.iter().any(|spec| spec.excludes(name)))
+            .filter(|name| named(name) || (with_tags && name.starts_with("refs/tags/")))
+            .collect();
+        wanted.sort_unstable();
+        if !wanted.is_empty() {
+            let count = if wanted.len() == 1 {
+                "1 reference was".to_string()
+            } else {
+                format!("{} references were", wanted.len())
+            };
+            let text = format!(
+                "{count} not fetched, because the remote is a shallow repository and its history begins after what is here: {}.",
+                wanted.join(", ")
+            );
+            self.report(Progress { detail: Some(format!("warning: {text}")), ..Progress::phase("Fetching", true) });
+            self.notices.borrow_mut().push(text);
+        }
+        *self.behind_an_end.borrow_mut() = behind.clone();
         // A merge reference the remote does not have is skipped as long as another one is there (Git's own rule).
         if anonymous_merges && specs.iter().any(|spec| heads.iter().any(|head| head.name == spec.src)) {
             specs.retain(|spec| heads.iter().any(|head| head.name == spec.src));
@@ -777,7 +846,7 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         if !typed_address && network_refs::is_a_name(&remote_head) {
             crate::network_current::found(&self.repo, &remote_head)?;
         }
-        let mut plan = plan(&specs, &heads, tags, &|name| current.is_symbolic(name))
+        let mut plan = plan(&open_specs, &open_merges, &heads, tags, &|name| current.is_symbolic(name))
             .map_err(|why| git_error(format!("fatal: {why}"), 128))?;
         // What a refspec would store under a name no reference can have (`a~b`) is left out ("* Ignoring funny ref ...
         // locally"). A tag that is followed below is not, and stops the fetch where the references are written, as Git's.
@@ -788,13 +857,6 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             .collect();
         plan.fetched.retain(|fetched| fetched.local.as_deref().is_none_or(network_refs::is_a_name));
         leave_out(&odd, "is not one a reference can have");
-        for &merge in &extra_merges {
-            if let Some(head) = heads.iter().find(|head| &head.name == merge)
-                && !plan.fetched.iter().any(|fetched| fetched.source == head.name)
-            {
-                plan.fetched.push(network_refs::Fetched { source: head.name.clone(), oid: head.oid, local: None });
-            }
-        }
         if self.all_tags.get()
             && let Some(head) = heads.iter().find(|head| head.name == "HEAD")
             && !plan.fetched.iter().any(|fetched| fetched.source == "HEAD")
@@ -813,10 +875,10 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                 let has_ref = |name: &str| current.has(name);
                 // (a negative rule does not count here: it left the tag out of what was asked for, and its target is there
                 // now)
-                let mut followed = followed_tags(&heads, &plan, &exists, &has_ref);
+                let mut followed = followed_tags(&open_heads, &plan, &exists, &has_ref);
                 // (only for new tags: it looks at every tag of the server)
                 if followed.len() > 1 {
-                    let first = network_refs::first_tags(&specs, &heads, &extra_merges, &is_here);
+                    let first = network_refs::first_tags(&open_specs, &open_heads, &all_merges, &is_here);
                     followed.sort_by_key(|update| !first.contains(update.source.as_str()));
                 }
                 let missing: Vec<String> = followed
@@ -899,17 +961,20 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         self.cancel.check()?;
         self.guard_current_branch(&plan)?;
         self.report(Progress::phase(Progress::FINISHING, false));
-        // `pruneTags` only adds the tags to what `prune` removes: alone it removes nothing (Git's own rule).
+        // (`pruneTags` alone removes nothing)
         let deletes = if prune {
-            let mut prune_specs = specs.clone();
-            if prune_tags {
-                prune_specs.push(Spec::parse("refs/tags/*:refs/tags/*").expect("a refspec"));
-            }
             let locals = self.local_references(&current)?;
             let planned: HashSet<&str> = plan.updates.iter().map(|update| update.local.as_str()).collect();
             let keeps = |name: &str| table.keeps(name.as_bytes());
-            let mut deletes = stale(&prune_specs, &heads, &locals, &keeps);
+            let mut deletes = stale(&specs, &heads, &locals, &keeps);
             deletes.retain(|name| !planned.contains(name.as_str()));
+            // (a list can give a stored name with its accents put together: that is a branch of the remote, not an old one)
+            let common = self.repo.commondir();
+            let is_planned = |name: &str| {
+                planned.iter().any(|new| crate::same_names::is_one_file(new, name))
+                    && crate::ref_store::stored_alike(common, name).is_ok_and(|all| !all.iter().any(|one| one == name))
+            };
+            deletes.retain(|name| name.is_ascii() || !crate::same_names::both_accents() || !is_planned(name));
             // (one that cannot be read stops the fetch before anything is written; Git deletes none then, either)
             deletes.iter().try_for_each(|name| current.id(name).map(drop))?;
             deletes
@@ -924,7 +989,12 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             crate::network_conn::anonymize_url(&written)
         };
         let write_head = self.config.get_bool("fetch.writeFetchHEAD").unwrap_or(true);
-        let mut entries = fetch_head_entries(&shown, &plan, &merges_of);
+        // With no followed branch it is the first rule's that is merged, when that rule names one (a pull merges it, too)
+        let first = specs.first().filter(|first| followed.is_empty() && !first.negative && !first.is_glob());
+        // (a tag that is followed can still come as a tag when a negative rule leaves it out: that is not to merge it)
+        let mut to_merge = first.map_or_else(|| merges_of.clone(), |first| vec![first.src.clone()]);
+        to_merge.retain(|merge| !open_specs.iter().any(|spec| spec.excludes(merge)));
+        let mut entries = fetch_head_entries(&shown, &plan, &to_merge);
         // A followed tag whose name no reference can have: Git asks for it when it has something to bring, does not find such
         // a reference, and is not yet at FETCH_HEAD. With everything there already it goes on to the references.
         let odd: Vec<Update> = plan.updates.extract_if(.., |update| !network_refs::is_a_name(&update.local)).collect();
@@ -988,11 +1058,16 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         };
         if !applied.unkept.is_empty() {
             let text = format!(
-                "{} not kept, because a reference whose name differs only in capitals already has the file: {}.",
+                "{} not kept, because a reference whose name differs only in {} already has the file: {}.",
                 if applied.unkept.len() == 1 {
                     "1 reference was".to_string()
                 } else {
                     format!("{} references were", applied.unkept.len())
+                },
+                if cfg!(target_os = "macos") && applied.unkept.iter().any(|name| !name.is_ascii()) {
+                    "capitals or in how an accent is written"
+                } else {
+                    "capitals"
                 },
                 applied.unkept.join(", ")
             );
@@ -1009,8 +1084,10 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         }
         // `refs/remotes/<name>/HEAD` leads to the remote's HEAD branch, when a rule or the followed branch asks for that one
         // (also when another rule leaves it out) and `refs/remotes/<name>/<branch>` is there. Where the rules store the
-        // branches in another place there is no such reference, and no HEAD is made (`native_tracking_behaviour`, n13).
+        // branches in another place there is no such reference, and no HEAD is made (`native_tracking_behaviour`, n13). None is
+        // made either for a remote without any rule.
         if !self.all_tags.get()
+            && has_rules
             && !typed_address
             && self.repo.find_remote(&name).is_ok()
             && let Some(branch) = heads
@@ -1118,7 +1195,7 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                 Some(used) => used,
                 None => used.insert(used_branches(&self.repo, true, UsesOf::Branch)?),
             };
-            let Some(mut uses) = used.remove(branch.as_bytes()) else { continue };
+            let mut uses = uses_of(used, branch);
             if self.action.is_some() {
                 // Git's pull passes --update-head-ok and goes on after "fetch updated the current branch head"
                 uses.retain(|found| found.kind == UseKind::CheckedOut);
@@ -1332,8 +1409,9 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             ));
         }
         let url = addresses.pop().ok_or_else(|| is_missing_remote(remote_name))?;
-        let fetch_specs: Vec<Spec> =
-            fetch_refspecs(&remote, remote_name)?.iter().filter_map(|text| Spec::parse(text)).collect();
+        remote_rules::check_all(&self.config, Format::of(&self.repo)?)?;
+        let rules = fetch_refspecs(&remote, remote_name)?;
+        let table = Table::read(rules.iter().map(|text| text.as_bytes()), Format::of(&self.repo)?)?;
         drop(remote);
         let spec = Spec::parse(refspec).ok_or_else(|| invalid_argument("The refspec is not valid."))?;
         // (what the pre-push hook is given: the address after `insteadOf` and `pushInsteadOf`, a relative folder still relative)
@@ -1440,7 +1518,7 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                         local_target
                             .as_ref()
                             .filter(|_| moves)
-                            .and_then(|target| target.denies(&dst))
+                            .and_then(|target| target.denies(&dst, old.is_some()))
                             .map(|why| remote_rejected(&display, &src, &dst, why))
                     };
                     if branch_rejected.is_some() {
@@ -1491,7 +1569,8 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                 }
                 for update in updates.iter().filter(|update| update.src() != update.dst()) {
                     let name = update.dst_refname().unwrap_or("");
-                    if let Some(why) = local_target.as_ref().and_then(|target| target.denies(name)) {
+                    let is_listed = !update.src().is_zero();
+                    if let Some(why) = local_target.as_ref().and_then(|target| target.denies(name, is_listed)) {
                         *rejection.borrow_mut() = Some(remote_rejected(&display, &src, name, why));
                         return Err(git2::Error::from_str("denied by the remote's worktrees"));
                     }
@@ -1675,9 +1754,10 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         let mut hook_refused: Option<anyhow::Error> = None;
         let mut hooks = hooks.into_inner();
         'updated: for (name, _, new) in updated.iter().filter(|(name, ..)| accepted.contains(name)) {
-            // (of several refspecs that fit, Git takes the first; a reference that is there and cannot be read stays as it
-            // is, as after Git's push, and the hook is not told of it)
-            if let Some(named) = fetch_specs.iter().find_map(|fetch_spec| fetch_spec.local_name(name))
+            // (of several refspecs that fit, Git takes the first, and none for a branch that one names and a negative one leaves
+            // out; a reference that is there and cannot be read stays as it is, as after Git's push, and the hook is not told)
+            if let Found::At(named) = table.stored(name.as_bytes())
+                && let Ok(named) = String::from_utf8(named)
                 && let Some(local) = written_through(&self.repo, &named)
                 && crate::network_current::id_of(&self.repo, &local).is_ok()
             {
@@ -1917,6 +1997,8 @@ fn push_outcome(reference: &str, accepted: &[String]) -> Option<String> {
         Some(format!("the remote did not report an update of {reference}"))
     }
 }
+
+const TAGS: &str = "refs/tags/*:refs/tags/*";
 
 /// A name that is asked for only to be told the server's references.
 const NO_REFERENCE: &str = "refs/none/asked-for";
@@ -2348,6 +2430,20 @@ impl Git {
     }
 }
 
+/// Whether the repository in `common` has no object at all, nor another place to look for one: its folder of objects has
+/// nothing but an empty `info` and an empty `pack`. (A template can bring some.) What can't be read is no such folder.
+fn has_no_object(common: &Path) -> bool {
+    let entries = |folder: &Path| -> std::io::Result<Vec<std::ffi::OsString>> {
+        std::fs::read_dir(folder)?.map(|entry| Ok(entry?.file_name())).collect()
+    };
+    let objects = common.join("objects");
+    entries(&objects).is_ok_and(|names| {
+        names.iter().all(|name| {
+            (name == "info" || name == "pack") && entries(&objects.join(name)).is_ok_and(|inside| inside.is_empty())
+        })
+    })
+}
+
 /// The ids in FETCH_HEAD that are to be merged. What stands behind them is of any bytes (a branch, an address).
 fn heads_to_merge(entries: &[u8], ids: Format) -> Vec<Oid> {
     let id_of = |line: &[u8]| {
@@ -2758,6 +2854,30 @@ fn written_through(repo: &Repository, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repository_has_no_object_only_while_nothing_can_bring_one() {
+        let root = std::env::temp_dir().join(format!("simplegit-no-object-{}", crate::revisions::unique_name()));
+        let repo = Repository::init_bare(&root).unwrap();
+        let objects = root.join("objects");
+        assert!(has_no_object(&root));
+        for path in ["pack/pack-1.pack", "info/alternates", "ab/1", "anything"] {
+            let path = objects.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            crate::written::write(&path, b"x").unwrap();
+            assert!(!has_no_object(&root), "{}", path.display());
+            std::fs::remove_file(&path).unwrap();
+            if path.parent().unwrap().ends_with("ab") {
+                assert!(!has_no_object(&root), "a folder for loose objects");
+                std::fs::remove_dir(path.parent().unwrap()).unwrap();
+            }
+            assert!(has_no_object(&root));
+        }
+        std::fs::remove_dir_all(&objects).unwrap();
+        assert!(!has_no_object(&root), "it can't be read");
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_branch_name_that_is_not_text_hides_no_head_to_merge() {

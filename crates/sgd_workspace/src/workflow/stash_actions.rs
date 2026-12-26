@@ -435,7 +435,13 @@ impl StashActions {
     }
 
     /// The notice after an apply: applied (and deleted), with conflicts, and whether the staged state came back.
+    /// Then what was written or left as it is outside a sparse checkout.
     pub fn apply_notice(title: &str, drop: bool, result: &StashApplyResult) -> String {
+        let done = Self::applied(title, drop, result);
+        if result.notices.is_empty() { done } else { noted(&done, &result.notices) }
+    }
+
+    fn applied(title: &str, drop: bool, result: &StashApplyResult) -> String {
         let staged = if result.index_restored { "" } else { " (staged state not restored)" };
         if result.has_conflicts() {
             let files = if result.conflicts.len() == 1 {
@@ -614,8 +620,17 @@ mod tests {
                 index_restored,
                 conflicts: conflicts.iter().map(|path| path.to_string()).collect(),
                 dropped,
+                notices: Vec::new(),
             };
             assert_eq!(StashActions::apply_notice("Fix it", drop, &result), expected);
         }
+        let result = StashApplyResult {
+            index_restored: true,
+            conflicts: Vec::new(),
+            dropped: true,
+            notices: vec!["'out/b.txt' stays".to_string()],
+        };
+        let text = "Applied and deleted “Fix it”. 'out/b.txt' stays.";
+        assert_eq!(StashActions::apply_notice("Fix it", true, &result), text);
     }
 }

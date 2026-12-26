@@ -138,7 +138,7 @@ pub struct Wording {
     pub during: &'static str,
     /// Why a submodule's folder is going: "the folder of the submodule X <this>, and it holds files" ("is not part of
     /// the branch you are switching to").
-    pub submodule_gone: &'static str,
+    pub submodule_gone: Option<&'static str>,
     /// A refusal for local changes or untracked files is one sentence that names the working folder
     /// (`fatal: '<folder>' contains modified or untracked files, use --force to delete it`), as `git worktree remove`
     /// says it, not Git's lists of files.
@@ -161,7 +161,7 @@ impl Wording {
         move_advice: "Please move or remove them before you go back.",
         spelling_advice: RENAME_IT,
         during: "the switch was being taken back",
-        submodule_gone: "is not part of the branch you are going back to",
+        submodule_gone: None,
         whole_folder: false,
         working_file_attributes_first: false,
     };
@@ -172,7 +172,7 @@ impl Wording {
         move_advice: "Please move or remove them before you switch branches.",
         spelling_advice: RENAME_IT,
         during: "the branch was being switched",
-        submodule_gone: "is not part of the branch you are switching to",
+        submodule_gone: None,
         whole_folder: false,
         working_file_attributes_first: false,
     };
@@ -185,7 +185,7 @@ impl Wording {
         move_advice: "Please move or remove them before you remove the worktree.",
         spelling_advice: RENAME_IT,
         during: "the worktree was being removed",
-        submodule_gone: "belongs to the worktree you are removing",
+        submodule_gone: Some("belongs to the worktree you are removing"),
         whole_folder: true,
         working_file_attributes_first: false,
     };
@@ -1268,7 +1268,8 @@ pub(crate) fn prove_move_with(
         let staged = checkout_guards::exact_entry(index, path)
             .filter(|_| border.is_none_or(|border| !border.arrives(path)))
             .map(|entry| (entry.id, entry.mode));
-        if change.new.is_some() && staged == change.new {
+        // (unless it is to be written again: a pointer that gets its content)
+        if change.new.is_some() && staged == change.new && change.old != change.new {
             return Gate::Skip;
         }
         // a removal inside a folder that becomes a file, or of a file that becomes a folder, whose index entry is not

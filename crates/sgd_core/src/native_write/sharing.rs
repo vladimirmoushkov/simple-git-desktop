@@ -227,6 +227,67 @@ pub(crate) fn folder_as_in(_: &Path, _: &Path) -> io::Result<()> {
 
 /// `create_dir_all`, where each folder that is made gets its mode.
 pub(crate) fn create_folders(path: &Path) -> io::Result<()> {
+    create_folders_as(path, folder)
+}
+
+/// [`create_folders`] for the folder of Git LFS, where git-lfs gives the rights of the setting and none of the umask's (770
+/// and 660 for `group`: `native_shared_repository`, `the_objects_of_git_lfs_have_its_modes`).
+pub(crate) fn create_lfs_folders(path: &Path) -> io::Result<()> {
+    create_folders_as(path, |new| lfs_mode(new, new, true))
+}
+
+/// The same for a new file there.
+pub(crate) fn lfs_file(file: &File, path: &Path) -> io::Result<()> {
+    lfs_mode(file, path, false)
+}
+
+#[cfg(unix)]
+fn lfs_mode(new: impl Settable, path: &Path, is_folder: bool) -> io::Result<()> {
+    let Some(Rule::Add(bits) | Rule::Exactly(bits)) = rule_at(path) else { return Ok(()) };
+    // (the group's bit of the folder around it is passed on by the system, and stays)
+    let rule = Rule::Exactly(bits);
+    let mode = new.mode()?;
+    let wanted = if is_folder { mode & 0o7000 | (rule.mode(0o700, true) & 0o777) } else { rule.mode(mode, false) };
+    if wanted == mode { Ok(()) } else { new.set_mode(wanted) }
+}
+
+#[cfg(not(unix))]
+fn lfs_mode<T>(_: T, _: &Path, _: bool) -> io::Result<()> {
+    Ok(())
+}
+
+/// An open file, or a folder by its path.
+#[cfg(unix)]
+trait Settable {
+    fn mode(&self) -> io::Result<u32>;
+    fn set_mode(&self, mode: u32) -> io::Result<()>;
+}
+
+#[cfg(unix)]
+impl Settable for &File {
+    fn mode(&self) -> io::Result<u32> {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(self.metadata()?.permissions().mode() & 0o7777)
+    }
+
+    fn set_mode(&self, mode: u32) -> io::Result<()> {
+        self.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))
+    }
+}
+
+#[cfg(unix)]
+impl Settable for &Path {
+    fn mode(&self) -> io::Result<u32> {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(std::fs::symlink_metadata(self)?.permissions().mode() & 0o7777)
+    }
+
+    fn set_mode(&self, mode: u32) -> io::Result<()> {
+        std::fs::set_permissions(self, std::os::unix::fs::PermissionsExt::from_mode(mode))
+    }
+}
+
+fn create_folders_as(path: &Path, share: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
     if rule_at(path).is_none() {
         return std::fs::create_dir_all(path);
     }
@@ -238,7 +299,7 @@ pub(crate) fn create_folders(path: &Path) -> io::Result<()> {
     }
     for new in missing.into_iter().rev() {
         match std::fs::create_dir(new) {
-            Ok(()) => folder(new)?,
+            Ok(()) => share(new)?,
             // (another program was faster)
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists && new.is_dir() => {}
             Err(error) => return Err(error),

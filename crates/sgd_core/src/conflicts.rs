@@ -33,13 +33,25 @@ impl Git {
         side: ConflictSide,
         cancel: &Cancel,
     ) -> Result<Vec<String>> {
+        self.take_conflict_side_with_progress(location, path, side, None, cancel)
+    }
+
+    /// The same, and `progress` hears how far the download of a large file is.
+    pub fn take_conflict_side_with_progress(
+        &self,
+        location: &RepositoryLocation,
+        path: &str,
+        side: ConflictSide,
+        progress: Option<&dyn Fn(crate::progress::Progress)>,
+        cancel: &Cancel,
+    ) -> Result<Vec<String>> {
         if path.is_empty() {
             anyhow::bail!("A path is required.");
         }
-        self.in_write_lock(location, WriteKind::TakeConflictSide, cancel, None, || {
+        self.in_write_lock_with_large_files(location, WriteKind::TakeConflictSide, cancel, progress, |round| {
             let directory = require_worktree(location)?;
             if self.is_native() {
-                return crate::native_conflict_side::take(self, location, path, side, cancel);
+                return crate::native_conflict_side::take(self, location, path, side, cancel, round);
             }
             let args: Vec<String> =
                 ["ls-files", "--unmerged", "-z", "--", path].iter().map(|s| s.to_string()).collect();

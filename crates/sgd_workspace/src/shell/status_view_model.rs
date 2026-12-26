@@ -38,7 +38,7 @@ struct Shown {
     can_cancel: bool,
     error_text: SharedString,
     error_tooltip: SharedString,
-    notice_labels: Vec<SharedString>,
+    notice_labels: Vec<(SharedString, Option<SharedString>)>,
     error_label: Option<SharedString>,
     show_back: bool,
     back_text: SharedString,
@@ -160,7 +160,7 @@ impl StatusViewModel {
     }
 
     pub fn has_notice_actions(&self) -> bool {
-        self.shown.mode == StatusMode::Idle && self.shown.has_notice && !self.notice_actions.is_empty()
+        self.shown.mode == StatusMode::Idle && !self.notice_actions.is_empty()
     }
 
     /// What assistive technology announces when it changes.
@@ -232,7 +232,11 @@ impl StatusViewModel {
             can_cancel: busy && current.is_some_and(|operation| operation.can_cancel()),
             error_text: error.map(|error| SharedString::from(error.summary.clone())).unwrap_or_default(),
             error_tooltip: error.map(|error| SharedString::from(error.details.clone())).unwrap_or_default(),
-            notice_labels: tracker.notice_actions().iter().map(|action| action.label.clone()).collect(),
+            notice_labels: tracker
+                .notice_actions()
+                .iter()
+                .map(|action| (action.label.clone(), action.tooltip.clone()))
+                .collect(),
             error_label: tracker.error_action().map(|action| action.label.clone()),
             show_back: mode == StatusMode::Idle && session.is_some_and(|session| session.superproject.is_some()),
             back_text: match session.and_then(|session| session.superproject.as_ref()) {

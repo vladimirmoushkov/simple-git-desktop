@@ -148,13 +148,20 @@ pub(crate) fn lock_packed(common: &Path, operation: &str) -> Result<RemoveOnDrop
     }
 }
 
-/// The new text of `packed-refs` in `packed-refs.new`, for [`put_packed`]. The lock file itself stays what it is: renaming
+/// The new text of `packed-refs` in `packed-refs.new`, for [`put_packed`]. Whoever writes that file holds `packed-refs.lock`,
+/// as the caller does, so one that is there is what a killed process left; with it there Git deletes no packed branch and
+/// `git gc` ends with an error. The lock file itself stays what it is: renaming
 /// that one would let the next writer in before the loose files are gone.
 fn stage_packed(common: &Path, text: &[u8]) -> Result<RemoveOnDrop> {
     let failed = |e: std::io::Error| git_error(format!("fatal: cannot write packed-refs.new: {e}"), 128);
     super::failpoint("packed-refs:write").map_err(failed)?;
     let path = common.join("packed-refs.new");
-    let mut file = super::lock_file::create_exclusive(&path).map_err(failed)?;
+    let mut created = super::lock_file::create_exclusive(&path);
+    if created.as_ref().is_err_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists) {
+        std::fs::remove_file(&path).map_err(failed)?;
+        created = super::lock_file::create_exclusive(&path);
+    }
+    let mut file = created.map_err(failed)?;
     let new = RemoveOnDrop(path);
     std::io::Write::write_all(&mut file, text)
         .and_then(|()| flush::file(&file, flush::Own::PackedRefs))

@@ -34,12 +34,15 @@ use gpui::{App, AppContext as _, AsyncApp, Context, Entity, SharedString, Task, 
 use sgd_core::{Cancel, Git, Progress, RepositoryLocation, WriteKind};
 
 use super::close_guard::CloseGuard;
+use super::header_actions_large_files::LargeFilesLook;
 use super::header_cache::HeaderCache;
 use super::hooks::HeaderHooks;
 use super::repository_registry::WorktreeRules;
 use crate::commands::{CommandHandler, CommandRegistry, repository_commands as ids};
 use crate::dialogs::{DialogModel, DialogService};
-use crate::operations::{GitOperationProgress, OperationError, OperationHandle, OperationOptions, OperationTracker};
+use crate::operations::{
+    GitOperationProgress, OperationError, OperationEvent, OperationHandle, OperationOptions, OperationTracker,
+};
 use crate::platform::{FilePicker, OsFamily};
 use crate::selectors::{BranchItem, RepositoryItem, WorktreeItem};
 use crate::settings::{PathKeys, SettingsStore};
@@ -115,7 +118,13 @@ pub struct HeaderActions {
     pub(super) pending_open: Option<PendingOpen>,
     /// The network engine's sign-in side for a `Git` (the built-in engine; tests and renders hand out a fake).
     pub(super) sign_in_engine: SignInEngines,
-    _subscription: gpui::Subscription,
+    _subscriptions: [gpui::Subscription; 3],
+    /// The look for files that hold only their Git LFS pointer, and the checkout it was for.
+    pub(super) large_files_look: gpui::Task<()>,
+    /// Cancels the work of that look; dropping the task alone does not.
+    pub(super) large_files_cancel: sgd_core::Cancel,
+    pub(super) large_files_of: Option<String>,
+    pub(super) large_files_engine: LargeFilesLook,
 }
 
 /// The enable rules of the header's commands. It reads the workspace, the operation tracker and the sync state only, so
@@ -209,6 +218,7 @@ impl HeaderGates {
             ids::PULL => WriteKind::Pull,
             ids::PUSH => WriteKind::Push,
             ids::REWRITE_REMOTE => WriteKind::RewriteRemote,
+            ids::DOWNLOAD_LFS => WriteKind::DownloadLargeFiles,
             _ => return None,
         };
         self.session(cx)?.write_blocked(write)
@@ -258,6 +268,7 @@ impl HeaderGates {
             ids::PULL => self.ready(cx) && sync.can_pull(),
             ids::PUSH => self.ready(cx) && sync.can_push(),
             ids::REWRITE_REMOTE => self.ready(cx) && sync.can_rewrite(),
+            ids::DOWNLOAD_LFS => self.ready(cx) && self.session(cx).is_some_and(|session| !session.location.is_bare),
             _ => false,
         }
     }
@@ -287,6 +298,11 @@ impl HeaderGates {
             ids::PULL => self.not_ready_reason(cx).or_else(|| sync.pull_blocked.clone()),
             ids::PUSH => self.not_ready_reason(cx).or_else(|| sync.push_blocked.clone()),
             ids::REWRITE_REMOTE => self.not_ready_reason(cx).or_else(|| sync.rewrite_blocked.clone()),
+            ids::DOWNLOAD_LFS => self.not_ready_reason(cx).or_else(|| {
+                self.session(cx)
+                    .is_some_and(|session| session.location.is_bare)
+                    .then(|| "A bare repository has no files".to_string())
+            }),
             _ => None,
         }
     }
@@ -317,8 +333,21 @@ impl HeaderActions {
         let subscription = cx.subscribe(&workspace, |this, _, event: &WorkspaceEvent, cx| {
             if matches!(event, WorkspaceEvent::Opened) {
                 this.on_opened(cx);
+                this.look_for_large_files(cx);
             }
         });
+        // (after every write: it may have left pointers, or filled them)
+        let mut writing = false;
+        let writes = cx.subscribe(&operations, move |this, _, event: &OperationEvent, cx| {
+            let OperationEvent::StateChanged { writing: now } = *event;
+            match (std::mem::replace(&mut writing, now), now) {
+                (false, true) => this.stop_large_files_look(),
+                (true, false) => this.look_for_large_files(cx),
+                _ => {}
+            }
+        });
+        // (closing has no event of its own)
+        let left = cx.observe(&workspace, |this, _, cx| this.leave_other_checkout(cx));
         Self {
             workspace,
             commands,
@@ -335,7 +364,11 @@ impl HeaderActions {
             close_guard,
             pending_open: None,
             sign_in_engine: Rc::new(adapter::engine_for),
-            _subscription: subscription,
+            _subscriptions: [subscription, writes, left],
+            large_files_look: gpui::Task::ready(()),
+            large_files_cancel: sgd_core::Cancel::new(),
+            large_files_of: None,
+            large_files_engine: super::header_actions_large_files::engine_look(),
         }
     }
 
@@ -362,8 +395,11 @@ impl HeaderActions {
             (ids::FETCH, |this, cx| this.fetch(cx)),
             (ids::PULL, |this, cx| this.pull(cx)),
         ];
-        let more: [(&'static str, Run); 2] =
-            [(ids::PUSH, |this, cx| this.push(cx)), (ids::REWRITE_REMOTE, |this, cx| this.rewrite_remote(cx))];
+        let more: [(&'static str, Run); 3] = [
+            (ids::PUSH, |this, cx| this.push(cx)),
+            (ids::REWRITE_REMOTE, |this, cx| this.rewrite_remote(cx)),
+            (ids::DOWNLOAD_LFS, |this, cx| this.download_large_files(cx)),
+        ];
         let handlers: Vec<(&'static str, CommandHandler)> = table
             .into_iter()
             .chain(more)

@@ -234,6 +234,11 @@ pub(crate) fn relative_path(target: &Path, base: &Path) -> String {
     parts.join("/")
 }
 
+/// What the `.git` file in `folder` says.
+pub(crate) fn pointer_to(gitdir: &Path, folder: &Path) -> String {
+    format!("gitdir: {}\n", relative_path(gitdir, folder))
+}
+
 fn is_link(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|metadata| metadata.file_type().is_symlink())
         || crate::native::is_reparse_point(path)
@@ -300,15 +305,17 @@ fn not_empty(folder: &Path) -> anyhow::Error {
 }
 
 /// Git's `validate_submodule_git_dir`: the repository of a submodule must not be inside the repository of another one
-/// (CVE-2024-32002, the name `a/modules/b` while `a` exists), and nothing on the way may be a link.
-pub(crate) fn checked_git_dir(common: &Path, name: &str) -> Result<PathBuf> {
+/// (CVE-2024-32002, the name `a/modules/b` while `a` exists), and nothing on the way may be a link. `git_directory`: that of
+/// the worktree. A linked one has repositories of its own for its submodules (in `worktrees/<id>/modules`), as with Git: one
+/// that two folders share knows only the files of the one that came last.
+pub(crate) fn checked_git_dir(git_directory: &Path, name: &str) -> Result<PathBuf> {
     if !crate::submodule_config::name_is_a_safe_folder(name)
         || name.split(['/', '\\']).any(is_dot_git_anywhere)
         || cannot_be_held(&name.replace('\\', "/"), System::here())
     {
         return Err(git_error(format!("fatal: refusing to use the submodule name '{name}'"), 128));
     }
-    let modules = common.join("modules");
+    let modules = git_directory.join("modules");
     // `modules` itself replaced by a link would take the staging folder, the rename and the removal elsewhere
     if is_link(&modules) {
         return Err(git_error(
@@ -338,6 +345,32 @@ pub(crate) fn checked_git_dir(common: &Path, name: &str) -> Result<PathBuf> {
         }
     }
     Ok(modules.join(parts.join("/")))
+}
+
+/// Another folder than `folder` whose `.git` file leads to the repository `gitdir` and which that repository names as its
+/// working folder.
+pub(crate) fn used_by_another(gitdir: &Path, folder: &Path) -> Option<PathBuf> {
+    let config = git2::Config::open(&gitdir.join("config")).ok()?;
+    let named = crate::config_value::bytes(&config, "core.worktree").ok()??;
+    let other = std::fs::canonicalize(gitdir.join(crate::paths::from_bytes(&named)?)).ok()?;
+    let leads_to = std::fs::canonicalize(crate::submodules::submodule_git_directory(&other)?).ok()?;
+    let differs = std::fs::canonicalize(folder).ok().is_none_or(|folder| folder != other);
+    (differs && Some(leads_to) == std::fs::canonicalize(gitdir).ok()).then_some(other)
+}
+
+/// Refuses to put `folder` in the place of the folder that uses the repository `gitdir`: that one would then show the changes of
+/// the wrong folder.
+pub(crate) fn refuse_used_by_another(gitdir: &Path, folder: &Path) -> Result<()> {
+    let Some(other) = used_by_another(gitdir, folder) else { return Ok(()) };
+    Err(git_error(
+        format!(
+            "fatal: the repository for the submodule '{}' ({}) is in use by the folder '{}' (its core.worktree)",
+            folder.display(),
+            gitdir.display(),
+            other.display()
+        ),
+        128,
+    ))
 }
 
 /// What the call needs to put a submodule in place.
@@ -372,8 +405,17 @@ impl Git {
             .worktree_path
             .as_ref()
             .ok_or_else(|| git_error("fatal: this operation must be run in a work tree", 128))?;
-        let folder = checked_folder(worktree, place.path)?;
-        let gitdir = checked_git_dir(&location.common_directory, place.name)?;
+        let gitdir = checked_git_dir(&location.git_directory, place.name)?;
+        let folder = match checked_folder(worktree, place.path) {
+            Ok(folder) => folder,
+            Err(_) => {
+                let folder = full_path(worktree.join(place.path));
+                if !is_link(&folder) {
+                    crate::submodule_unfinished::clear_pointer(&folder, &pointer_to(&gitdir, &folder), false);
+                }
+                checked_folder(worktree, place.path)?
+            }
+        };
         let reuse = match gitdir.symlink_metadata() {
             Ok(metadata) if metadata.is_dir() && gitdir.join("HEAD").is_file() => true,
             Ok(_) => {
@@ -383,11 +425,13 @@ impl Git {
         };
         let io = |what: &str, error: std::io::Error| git_error(format!("fatal: {what}: {error}"), 128);
         let mut stage_dir: Option<PathBuf> = None;
+        let mut initializing = false;
         let outcome = (|| -> Result<()> {
             if reuse {
+                refuse_used_by_another(&gitdir, &folder)?;
                 // (its `core.worktree` can name this folder, and it only opens when that is there)
                 created.create_dirs(&folder).map_err(|error| io("could not create the submodule folder", error))?;
-                self.refuse_staged_changes(&gitdir)?;
+                self.refuse_staged_changes(&gitdir, place.recorded)?;
             } else {
                 let parent = gitdir.parent().expect("a folder below modules").to_path_buf();
                 {
@@ -400,6 +444,7 @@ impl Git {
                 }
                 // a short name: the clone lives at `<stage>/.git/` and a submodule of a submodule of a submodule sits deep
                 // in a long path, where every character counts
+                crate::submodule_unfinished::sweep_stages(&parent);
                 let stage = {
                     let mut tries = 0;
                     loop {
@@ -412,6 +457,10 @@ impl Git {
                     }
                 };
                 stage_dir = Some(stage.clone());
+                let marked = |folder| {
+                    crate::submodule_unfinished::mark(folder).map_err(|error| io("could not prepare a clone", error))
+                };
+                marked(&stage)?;
                 let left_out = self.clone_to_stage(
                     place.url,
                     worktree,
@@ -436,16 +485,30 @@ impl Git {
                 if gitdir.symlink_metadata().is_ok() {
                     return Err(git_error(format!("fatal: '{}' was created meanwhile", gitdir.display()), 128));
                 }
+                if place.recorded.is_none() {
+                    // (a new submodule: until it is staged only the mark says whose this repository is)
+                    marked(&stage.join(".git"))?;
+                } else {
+                    crate::submodule_unfinished::mark_initializing(&stage.join(".git"))
+                        .map_err(|error| io("could not prepare a clone", error))?;
+                }
                 std::fs::rename(stage.join(".git"), &gitdir)
                     .map_err(|error| io("could not move the repository into place", error))?;
+                initializing = place.recorded.is_some();
                 created.adopt_tree(&gitdir);
+                crate::submodule_unfinished::unmark(&stage);
                 let _ = std::fs::remove_dir(&stage);
                 stage_dir = None;
+            }
+            if reuse && place.recorded.is_some() {
+                crate::submodule_unfinished::mark_initializing(&gitdir)
+                    .map_err(|error| io("could not write in the submodule's repository", error))?;
+                initializing = true;
             }
             created.create_dirs(&folder).map_err(|error| io("could not create the submodule folder", error))?;
             let worktree_setting = relative_path(&folder, &gitdir);
             let pointer = folder.join(".git");
-            let text = format!("gitdir: {}\n", relative_path(&gitdir, &folder));
+            let text = pointer_to(&gitdir, &folder);
             // (whole or not there: Git takes an empty one for damage, in the repository around it too)
             if pointer.symlink_metadata().is_ok() {
                 return Err(git_error(format!("fatal: '{}' was created meanwhile", pointer.display()), 128));
@@ -471,13 +534,16 @@ impl Git {
                 if reuse {
                     return self
                         .check_out_files(&folder, created, |git, location, written| {
-                            crate::submodule_checkout::check_out_detached(
-                                git,
-                                location,
-                                recorded,
-                                Some(written),
-                                cancel,
-                            )
+                            crate::lfs::bring::rounds(git, location, progress, cancel, |round| {
+                                crate::submodule_checkout::check_out_detached(
+                                    git,
+                                    location,
+                                    recorded,
+                                    Some(&mut *written),
+                                    cancel,
+                                    round,
+                                )
+                            })
                         })
                         .map_err(|error| crate::submodule_native::unable_to_check_out(error, recorded, place.path));
                 }
@@ -502,11 +568,16 @@ impl Git {
                 config.set_str(&format!("branch.{branch}.merge"), &format!("refs/heads/{branch}")).map_err(fatal)?;
                 repo.set_head(&format!("refs/heads/{branch}")).map_err(fatal)?;
             }
-            self.check_out_new_files(&folder, &repo, cancel, created)
+            self.check_out_new_files(&folder, &repo, progress, cancel, created)
         })();
         if let Some(stage) = stage_dir {
             crate::network::remove_clone(&stage.join(".git"));
+            crate::submodule_unfinished::unmark(&stage);
             let _ = std::fs::remove_dir(&stage);
+        }
+        // (an error is the caller's to take back, or says what is left)
+        if initializing {
+            crate::submodule_unfinished::unmark_initializing(&gitdir);
         }
         outcome.map(|()| (folder, gitdir))
     }
@@ -517,12 +588,15 @@ impl Git {
         &self,
         folder: &Path,
         repo: &Repository,
+        progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
         created: &mut Created,
     ) -> Result<()> {
         let Some(commit) = repo.head().ok().and_then(|head| head.target()) else { return Ok(()) };
         self.check_out_files(folder, created, |git, location, written| {
-            crate::submodule_checkout::write_new_files(git, location, commit, written, cancel)
+            crate::lfs::bring::rounds(git, location, progress, cancel, |round| {
+                crate::submodule_checkout::write_new_files(git, location, commit, written, cancel, round)
+            })
         })
     }
 
@@ -586,8 +660,9 @@ impl Git {
     }
 
     /// A submodule repository that was left behind by `deinit` may have a staged change in its index; checking out
-    /// the recorded commit would carry it away, so it is refused.
-    fn refuse_staged_changes(&self, gitdir: &Path) -> Result<()> {
+    /// the recorded commit would carry it away, so it is refused. An initialize that was killed between the index and HEAD
+    /// staged nothing of the person's: its index is the `recorded` commit.
+    fn refuse_staged_changes(&self, gitdir: &Path, recorded: Option<Oid>) -> Result<()> {
         let index = gitdir.join("index");
         if !index.is_file() {
             return Ok(());
@@ -601,8 +676,14 @@ impl Git {
                 Err(error) if error.code() == git2::ErrorCode::UnbornBranch => None,
                 Err(error) => return Err(error),
             };
-            let diff = repo.diff_tree_to_index(tree.as_ref(), None, None)?;
-            Ok(diff.deltas().len() > 0)
+            if repo.diff_tree_to_index(tree.as_ref(), None, None)?.deltas().len() == 0 {
+                return Ok(false);
+            }
+            let Some(recorded) = recorded.filter(|_| crate::submodule_unfinished::is_half_initialized(gitdir)) else {
+                return Ok(true);
+            };
+            let target = repo.find_commit(recorded)?.tree()?;
+            Ok(repo.diff_tree_to_index(Some(&target), None, None)?.deltas().len() > 0)
         })();
         if staged.unwrap_or(true) {
             return Err(unsupported_error(

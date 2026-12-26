@@ -58,7 +58,7 @@ SECONDS = {
     "native_merge_generated": 149, "native_file_to_submodule": 146, "native_many_files": 145, "native_abort": 184,
     "native_lfs_conflicts": 137, "native_broken_loose": 135, "native_hook_files": 219, "native_commit_walks": 128,
     "native_status_wave2": 124, "native_pick_message": 122, "native_write_safety": 120, "native_rename_scores": 115,
-    "native_push_connection": 300, "native_conflict_attrs": 111, "native_submodule_remove": 110,
+    "native_push_connection": 150, "native_conflict_attrs": 111, "native_submodule_remove": 110,
     "native_stash_staged_state": 108, "native_sheet_trailers": 108, "native_abort_table": 108, "native_refresh": 106,
     "native_reflog_subject": 105, "native_sha256_writes": 101, "native_fetch_prune": 99,
     "native_sheet_submodule_url": 92, "native_clone_random": 86, "native_unreadable_text": 85, "native_slow_server": 83,
@@ -72,7 +72,7 @@ SECONDS = {
     "native_integrate_racy": 39, "native_stopped_switch": 39, "native_worktree_remove": 39, "native_worktree_add": 37,
     "native_first_https": 37, "native_reflog_setting": 36, "native_push_worktrees": 36, "native_cancel_waits": 34,
     "native_same_names": 34, "native_http_settings": 33, "native_config_unset": 32, "native_move_objects": 32,
-    "native_silent_server": 300, "native_kill": 300,
+    "native_silent_server": 60, "native_kill": 300,
     "native_reftable_reads": 31, "native_remote_save": 31, "native_g2": 30, "native_conflict_side": 30,
 }
 DEFAULT_SECONDS = 10

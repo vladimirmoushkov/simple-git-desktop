@@ -63,11 +63,11 @@ impl Digest {
     /// The entries of an index: path, stage, mode and id. The times and sizes, which `git status` refreshes, are not in
     /// it.
     pub(super) fn add_entries(&mut self, index: &Index) -> Result<(), git2::Error> {
-        for entry in index.iter() {
-            self.add(&entry.path)?;
-            self.add(&[0, ((entry.flags >> 12) & 3) as u8])?;
-            self.add(&entry.mode.to_be_bytes())?;
-            self.add(entry.id.as_bytes())?;
+        for entry in index.views()?.iter() {
+            self.add(entry.path())?;
+            self.add(&[0, ((entry.flags() >> 12) & 3) as u8])?;
+            self.add(&entry.mode().to_be_bytes())?;
+            self.add(entry.id().as_bytes())?;
         }
         Ok(())
     }

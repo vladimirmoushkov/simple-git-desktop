@@ -225,3 +225,50 @@ fn behind_the_cuts(source: &Path, format: Format, cancel: &Cancel) -> Result<Has
     }
     Ok(behind)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use git2::{PushOptions, RemoteCallbacks, Signature};
+
+    /// The callback stays for the whole process: a push of other code, that nobody announced, is checked by it as well.
+    #[test]
+    fn a_push_that_nobody_announced_is_checked_too() {
+        let root = std::env::temp_dir().join(format!("simplegit-push-check-{}", crate::revisions::unique_name()));
+        let work = Repository::init(root.join("work")).unwrap();
+        let someone = Signature::new("A", "a@example.com", &git2::Time::new(1_700_000_000, 0)).unwrap();
+        let tree = work.find_tree(work.treebuilder(None).unwrap().write().unwrap()).unwrap();
+        let first = work.commit(None, &someone, &someone, "1", &tree, &[]).unwrap();
+        let parent = work.find_commit(first).unwrap();
+        let second = work.commit(None, &someone, &someone, "2", &tree, &[&parent]).unwrap();
+        // what the folder says of the push of `id`, and what it has then
+        let push = |work: &Repository, id: Oid, name: &str| {
+            let to = Repository::init_bare(root.join(name)).unwrap();
+            work.reference("refs/heads/x", id, true, "").unwrap();
+            let said = RefCell::new(None);
+            let mut callbacks = RemoteCallbacks::new();
+            callbacks.push_update_reference(|_, status| {
+                *said.borrow_mut() = status.map(String::from);
+                Ok(())
+            });
+            let mut options = PushOptions::new();
+            options.remote_callbacks(callbacks);
+            let mut remote = work.remote_anonymous(to.path().to_str().unwrap()).unwrap();
+            remote.push(&["refs/heads/x"], Some(&mut options)).unwrap();
+            drop((remote, options));
+            (said.into_inner(), to.refname_to_id("refs/heads/x").ok())
+        };
+        {
+            let checks = begin(&work, &Cancel::new());
+            assert_eq!(push(&work, second, "announced.git"), (None, Some(second)));
+            assert!(checks.began_to_write());
+        }
+        assert_eq!(push(&work, second, "whole.git"), (None, Some(second)));
+        // (the history is cut off here, so the parent stays behind)
+        std::fs::write(work.path().join("shallow"), format!("{second}\n")).unwrap();
+        let work = Repository::open(work.path()).unwrap();
+        assert!(work.is_shallow());
+        assert_eq!(push(&work, second, "cut.git"), (Some("missing necessary objects".to_string()), None));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

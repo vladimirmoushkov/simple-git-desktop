@@ -1480,11 +1480,12 @@ fn branch_state(
         && config_has(config, &format!("branch.{branch_name}.merge"))
         && let Some(full) = {
             let ids = Format::of(repo).or_decline("the object format cannot be read")?;
-            match Upstreams::of_one(config, ids).of(head_name.strip_prefix("refs/heads/").unwrap_or(branch_name)) {
+            match Upstreams::of_one(repo, config, ids).of(head_name.strip_prefix("refs/heads/").unwrap_or(branch_name))
+            {
                 Ok(followed) => followed,
-                Err(Unclear::Rule { remote, rule }) => {
+                Err(Unclear::Rule { remote, what, rule }) => {
                     bad_rule = Some(format!(
-                        "The upstream of {branch_name} can't be shown: a fetch rule of the remote {remote} can't be used \
+                        "The upstream of {branch_name} can't be shown: a {what} rule of the remote {remote} can't be used \
                          ({rule}). Git stops at it too. Correct it in the repository's configuration, or remove it."
                     ));
                     None
@@ -1558,9 +1559,10 @@ pub(crate) fn read_status_basics(
     })
 }
 
-/// `refs/remotes/origin/main` as `origin/main`, `refs/heads/main` as `main` (a tracking branch's short name).
+/// `refs/remotes/origin/main` as `origin/main`, `refs/heads/main` as `main`, `refs/tags/v1` as `v1` (an upstream's short name).
 fn short_reference(full: &str) -> String {
-    full.strip_prefix("refs/remotes/").or_else(|| full.strip_prefix("refs/heads/")).unwrap_or(full).to_string()
+    let places = ["refs/remotes/", "refs/heads/", "refs/tags/"];
+    places.iter().find_map(|place| full.strip_prefix(place)).unwrap_or(full).to_string()
 }
 
 /// How the stat data of the index entries are compared (`native_stale`).
@@ -2897,6 +2899,10 @@ struct IndexExceptions {
     notes: Vec<String>,
 }
 
+/// The reason of a file that has the skip-worktree bit in a sparse checkout and is there all the same. (A write takes the bit
+/// off it under the lock and compares the file then: `sparse::clear_present`.)
+pub(crate) const OUTSIDE_AND_THERE: &str = "it is outside the sparse checkout but present in the working folder";
+
 /// An index entry Git's status treats in a way only its own code reproduces, with the reason. A refusal covers the
 /// file it concerns, never the whole status (a refused status leaves the user no Changes list, and a wrong row is
 /// acted on by "Stage all").
@@ -2950,10 +2956,7 @@ fn index_exceptions(index: &IndexFile, ignore_case: bool, sparse_present: Option
             && sparse_present.is_some_and(|folder| std::fs::symlink_metadata(folder.join(&entry.path)).is_ok())
         {
             // Git compares a file that is there like any other; libgit2 does not look at skip-worktree entries.
-            found.unread.push(UnreadPath {
-                path: entry.path.clone(),
-                reason: "it is outside the sparse checkout but present in the working folder".to_string(),
-            });
+            found.unread.push(UnreadPath { path: entry.path.clone(), reason: OUTSIDE_AND_THERE.to_string() });
         } else if entry.assume_valid || entry.skip_worktree {
             unchecked.insert(entry.path.clone());
         }

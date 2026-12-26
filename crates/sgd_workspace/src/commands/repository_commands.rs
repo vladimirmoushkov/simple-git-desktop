@@ -32,6 +32,7 @@ pub const FETCH: &str = "sync.fetch";
 pub const PULL: &str = "sync.pull";
 pub const PUSH: &str = "sync.push";
 pub const REWRITE_REMOTE: &str = "sync.rewriteRemote";
+pub const DOWNLOAD_LFS: &str = "repository.downloadLargeFiles";
 
 /// C#: `SyncRules.FetchDefault`.
 pub const FETCH_DEFAULT: &str = "Fetch from the branch's remote";
@@ -162,6 +163,17 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
             .gesture("Primary+Shift+P")
             .access_key('u')
             .access_scope("sync"),
+    )?;
+    registry.register(
+        spec(
+            DOWNLOAD_LFS,
+            "Download LFS files",
+            "Download the contents of the Git LFS files that only have their pointer",
+            "IconFetch",
+            write,
+        )
+        .access_key('D')
+        .access_scope("sync"),
     )?;
     registry.register(
         CommandSpec::new(REWRITE_REMOTE, "Rewrite remote branch…")

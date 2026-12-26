@@ -2327,6 +2327,89 @@ fn what_is_staged_between_the_look_and_the_lock_refuses_the_pick() {
     }
 }
 
+/// The same for a merge, and for both in a sparse checkout: one reading there too, and what comes after it is found.
+#[test]
+fn what_is_staged_between_the_look_and_the_lock_refuses_the_merge_too() {
+    use sgd_core::native_write::index_txn::set_before_lock_hook;
+    for (merge, sparse) in [(true, false), (true, true), (false, true)] {
+        for (kind, refused) in [("staged", true), ("staged_edit", true), ("refreshed", false)] {
+            let name = format!("{kind}_merge_{merge}_sparse_{sparse}");
+            let sb = Sandbox::new(&format!("t5dp_look_{name}"));
+            let pair = history(&sb, false);
+            let d = pair.native.clone();
+            git_ok(&d, &["branch", "adds-c", "side~1"]);
+            if sparse {
+                write(&d, "left/out.txt", "out\n");
+                git_ok(&d, &["add", "left/out.txt"]);
+                git_dated_ok(&d, T0 + 250, &["commit", "-q", "-m", "out"]);
+                git_ok(&d, &["sparse-checkout", "set", "--cone", "--no-sparse-index", "in"]);
+                assert!(!d.join("left").exists(), "{name}");
+            }
+            let (before, seen) = (head_id(&d), index_bytes(&d));
+            let work = d.clone();
+            let mut left = 1;
+            set_before_lock_hook(Some(Box::new(move || {
+                if left == 0 {
+                    return;
+                }
+                left -= 1;
+                match kind {
+                    "staged" => {
+                        write(&work, "late.txt", "late\n");
+                        git_ok(&work, &["add", "late.txt"]);
+                    }
+                    "staged_edit" => {
+                        write(&work, "m.txt", "edited and staged\n");
+                        git_ok(&work, &["add", "m.txt"]);
+                    }
+                    _ => {
+                        let file = std::fs::File::options().write(true).open(work.join("m.txt")).unwrap();
+                        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(T0 as u64)).unwrap();
+                        git_ok(&work, &["update-index", "-q", "--refresh"]);
+                    }
+                }
+            })));
+            let git = native_dated(T0 + 300);
+            let answer = match merge {
+                true => git.merge_branch(&pair.location(), "main", &before, "adds-c", None, &Cancel::new()),
+                false => {
+                    let ids = [git_ok(&d, &["rev-parse", "side~1"]).trim().to_string()];
+                    let answer = git.cherry_pick(&pair.location(), &ids, &options(true), None, &Cancel::new());
+                    answer.map(|result| assert!(result.completed(), "{name}"))
+                }
+            };
+            set_before_lock_hook(None);
+            if refused {
+                let error = answer.expect_err(&name).to_string();
+                let file = if kind == "staged" { "late.txt" } else { "m.txt" };
+                let words = match merge {
+                    true => format!(
+                        "error: Your local changes to the following files would be overwritten by merge:\n  {file}\n\
+                         Merge with strategy ort failed."
+                    ),
+                    false => "your local changes would be overwritten by cherry-pick".to_string(),
+                };
+                assert!(error.contains(&words), "{name}: {error}");
+                assert_eq!(head_id(&d), before, "{name}");
+                assert!(!d.join("c.txt").exists(), "{name}: no file was written");
+                assert_eq!(git_ok(&d, &["diff", "--cached", "--name-only"]).trim(), file, "{name}");
+                for left in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "AUTO_MERGE", "sgd-merging"] {
+                    assert!(!git_dir(&d).join(left).exists(), "{name}: {left}");
+                }
+            } else {
+                assert_ne!(index_bytes(&d), seen, "{name}: the hook changed the file");
+                answer.unwrap_or_else(|error| panic!("{name}: {error}"));
+                assert_eq!(read(&d, "c.txt"), "c\n");
+                assert_eq!(git_ok(&d, &["status", "--porcelain"]), "", "{name}");
+            }
+            if sparse {
+                assert_eq!(git_ok(&d, &["ls-files", "-t", "left"]).trim(), "S left/out.txt", "{name}");
+            }
+            assert!(lock_files(&d).is_empty(), "{name}: {:?}", lock_files(&d));
+        }
+    }
+}
+
 /// What `refs/heads/main` holds, read from its file: cheap enough to ask at each step.
 fn tip(d: &Path) -> String {
     std::fs::read_to_string(git_dir(d).join("refs").join("heads").join("main")).unwrap_or_default()

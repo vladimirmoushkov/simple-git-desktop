@@ -201,11 +201,11 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<Vec<String>> {
-        self.in_write_lock_with_progress(location, WriteKind::AbortCherryPick, cancel, progress, None, || {
+        self.in_write_lock_with_large_files(location, WriteKind::AbortCherryPick, cancel, progress, |round| {
             refuse_other_pick(&location.git_directory, seen, true)?;
             if self.is_native() {
                 require_worktree(location)?;
-                return crate::native_write::pick::abort_cherry_pick(self, location, seen, progress, cancel);
+                return crate::native_write::pick::abort_cherry_pick(self, location, seen, progress, cancel, round);
             }
             let directory = require_worktree(location)?;
             let result = self.run_local(&directory, &["cherry-pick".into(), "--abort".into()], progress)?;

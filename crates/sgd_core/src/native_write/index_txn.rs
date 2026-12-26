@@ -327,6 +327,8 @@ pub(crate) struct SeenIndex {
     /// None: there is no such file.
     bytes: Option<Vec<u8>>,
     index: Index,
+    /// What the index remembers of its trees was proved since it was read.
+    trees_proved: bool,
 }
 
 impl SeenIndex {
@@ -334,13 +336,23 @@ impl SeenIndex {
     pub(crate) fn read(repo: &Repository, operation: &str) -> Result<SeenIndex> {
         let ids = super::format_of(repo)?;
         Ok(match read_whole(&repo.path().join("index"), ids, operation)? {
-            Some((bytes, index)) => SeenIndex { bytes: Some(bytes), index },
-            None => SeenIndex { bytes: None, index: ids.new_index().map_err(|e| super::fatal(&e))? },
+            Some((bytes, index)) => SeenIndex { bytes: Some(bytes), index, trees_proved: false },
+            None => {
+                SeenIndex { bytes: None, index: ids.new_index().map_err(|e| super::fatal(&e))?, trees_proved: false }
+            }
         })
     }
 
     pub(crate) fn index(&self) -> &Index {
         &self.index
+    }
+
+    /// Whether the index is known to hold what `tree` does ([`super::index_tree::is_known_as`]). What it remembers of its trees
+    /// is proved here; the transaction that goes on with this reading does not prove it again when it saves the index.
+    pub(super) fn is_known_as(&mut self, repo: &Repository, tree: git2::Oid) -> Result<bool, Error> {
+        super::index_tree::forget_if_wrong(repo, &mut self.index)?;
+        self.trees_proved = true;
+        super::index_tree::is_known_as(repo, &self.index, tree)
     }
 
     /// Whether the index file of `repo` holds these bytes, every one of them. (Its size and its times would not do.)
@@ -424,9 +436,9 @@ impl IndexTxn {
         let lock = git_dir.join("index.lock");
         let unreadable = |e: &Error| unreadable(operation, e);
         // A first look, before any file is created: an index this engine cannot read is declined without a trace.
-        let first = match seen {
-            Some(SeenIndex { bytes, index }) => bytes.map(|bytes| (bytes, index)),
-            None => read_whole(&target, ids, operation)?,
+        let (first, mut trees_proved) = match seen {
+            Some(SeenIndex { bytes, index, trees_proved }) => (bytes.map(|bytes| (bytes, index)), trees_proved),
+            None => (read_whole(&target, ids, operation)?, false),
         };
         run_before_lock_hook();
         match super::lock_file::create_exclusive_with(&lock, create_new) {
@@ -455,6 +467,7 @@ impl IndexTxn {
             Some(read) if as_seen => Some(read),
             first => {
                 drop(first);
+                trees_proved = false;
                 read_whole(&target, ids, operation)?
             }
         };
@@ -483,7 +496,10 @@ impl IndexTxn {
         }
         let mut index = match parsed {
             Some(mut index) if cleared.is_none() => index.set_path(&work, false).map(|()| index),
-            _ => ids.open_index(&work),
+            _ => {
+                trees_proved = false;
+                ids.open_index(&work)
+            }
         }
         .map_err(|e| unreadable(&e))?;
         repo.set_index(&mut index).map_err(|e| unreadable(&e))?;
@@ -505,7 +521,7 @@ impl IndexTxn {
             fresh: Default::default(),
             unsure: None,
             young: Vec::new(),
-            trees_proved: false,
+            trees_proved,
             in_place: InPlace::Unknown,
             as_seen,
         };
@@ -1021,6 +1037,7 @@ impl IndexTxn {
             cancelled: false,
             created: done.created,
             created_folders: done.created_folders,
+            written: Box::default(),
         };
         match (answer, given_back) {
             (Some(Ok(done)), Err(error)) => Err(stopped(&error, done, true)),
@@ -1086,7 +1103,7 @@ impl IndexTxn {
         drop(repo);
         drop(guard);
         let kept = !matches!(in_place, InPlace::Unknown) && before.is_some();
-        let kept = kept.then_some(SeenIndex { bytes: before, index });
+        let kept = kept.then_some(SeenIndex { bytes: before, index, trees_proved: false });
         if cfg!(debug_assertions) || super::failpoint_armed() {
             let same = kept.as_ref().is_none_or(|kept| kept.is_what_its_bytes_say(ids));
             assert!(same, "the index that is kept is not the one in the file");
@@ -1147,6 +1164,14 @@ impl IndexTxn {
         if !self.trees_proved {
             super::index_tree::forget_if_wrong(&self.repo, &mut self.index)?;
             self.trees_proved = true;
+        } else if cfg!(debug_assertions) || super::failpoint_armed() {
+            // (whatever changes an entry takes the trees above it out of what the index remembers)
+            let remembered = self.index.tree_cache()?;
+            super::index_tree::forget_if_wrong(&self.repo, &mut self.index)?;
+            assert!(
+                self.index.tree_cache()? == remembered,
+                "an edit of the index left a tree that is not right any more"
+            );
         }
         Ok(())
     }
@@ -1381,13 +1406,13 @@ pub fn rename_with_retry(from: &Path, to: &Path, budget: Duration) -> Result<(),
 }
 
 #[cfg(windows)]
-fn sharing_violation(error: &std::io::Error) -> bool {
+pub(super) fn sharing_violation(error: &std::io::Error) -> bool {
     // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
     error.kind() == std::io::ErrorKind::PermissionDenied || matches!(error.raw_os_error(), Some(5 | 32 | 33))
 }
 
 #[cfg(not(windows))]
-fn sharing_violation(_: &std::io::Error) -> bool {
+pub(super) fn sharing_violation(_: &std::io::Error) -> bool {
     false
 }
 

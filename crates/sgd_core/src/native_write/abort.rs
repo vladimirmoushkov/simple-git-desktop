@@ -22,6 +22,7 @@ use super::worktree_guard::{self, MoveRequest};
 use super::worktree_writer::{self, GITLINK};
 use crate::Git;
 use crate::cancel::Cancel;
+use crate::lfs::bring::{self, Round};
 use crate::lfs::store::Reading;
 use crate::model::RepositoryLocation;
 use crate::object_id::Format;
@@ -202,6 +203,7 @@ pub(super) struct GoBack<'a> {
     pub target: Oid,
     pub progress: Option<&'a dyn Fn(Progress)>,
     pub cancel: &'a Cancel,
+    pub round: Round<'a>,
 }
 
 /// What [`go_back`] did.
@@ -217,6 +219,9 @@ pub(super) struct WentBack {
 /// working file is still what the index has, otherwise Git refuses before it writes anything, and so does this. A file
 /// that an earlier try, stopped before it saved the index, already brought to the target is done (Git refuses there).
 /// Unstaged changes stay, and so does what a submodule's folder holds.
+///
+/// One run of [`bring::rounds`]: large files that are not here are asked for before anything changes, and get their pointers
+/// when they can't be had.
 ///
 /// `allowed` is asked under the index lock before anything changes. The index file is still the one with the conflicts.
 pub(super) fn go_back(how: &GoBack<'_>, repo: &Repository, allowed: &dyn Fn() -> Result<()>) -> Result<WentBack> {
@@ -288,7 +293,14 @@ pub(super) fn go_back(how: &GoBack<'_>, repo: &Repository, allowed: &dyn Fn() ->
     // (the files that were in conflict stay on the disk, outside the patterns too)
     let conflicts = Conflicts::at(unmerged.iter().map(|(path, _)| path.as_bytes()));
     let border = Border::plan(&txn, &changes, &conflicts, how.operation)?;
-    let proof = worktree_guard::prove_move_across(&request, &txn.repo, &txn.index, border.as_ref());
+    let from = bring::From { commit: how.target, reference: None, remote: None, stays: bring::NOTHING };
+    let proof = match bring::listed_or_pointers(&request.reading, &from, how.round, || {
+        worktree_guard::prove_move_across(&request, &txn.repo, &txn.index, border.as_ref())
+    }) {
+        // (it says nothing about the files in the way: the next run does)
+        Err(lacks) if bring::ends_with_a_list(&lacks) => return Err(lacks),
+        proof => proof,
+    };
     how.cancel.check()?;
     let mut blocking = proof.as_ref().err().map(blockers).unwrap_or_default();
     let judged = proof.is_ok() || !blocking.is_empty();
@@ -637,7 +649,7 @@ fn put_back(
             crate::native_stash_apply::OnConflict::Refuse,
             None,
             cancel,
-            crate::lfs::bring::Round::ONLY,
+            Round::ONLY,
         )
     });
     let cause = match applied {
@@ -698,6 +710,7 @@ fn abort_merge(
     seen: Option<&MergeToAbort>,
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
+    round: Round<'_>,
 ) -> Result<Vec<String>> {
     cancel.check()?;
     let repo = super::open_for_write(git, location, MERGE)?;
@@ -714,7 +727,7 @@ fn abort_merge(
     head_lock.verify(&state)?;
 
     super::state_files_free(repo.path(), MERGE, &["ORIG_HEAD"])?;
-    let how = GoBack { git, location, operation: MERGE, label: "HEAD", target: head, progress, cancel };
+    let how = GoBack { git, location, operation: MERGE, label: "HEAD", target: head, progress, cancel, round };
     let went = go_back(&how, &repo, &|| {
         if seen.is_some_and(|seen| !seen.is_there(repo.path())) {
             return Err(git_error(
@@ -723,8 +736,7 @@ fn abort_merge(
                 1,
             ));
         }
-        let mut index = repo.index().map_err(|e| super::fatal(&e))?;
-        index.read(true).map_err(|e| super::fatal(&e))?;
+        let index = repo.read_index().map_err(|e| super::fatal(&e))?;
         let mut more = lost_with_merge(git, &repo, &index)?;
         more.retain(|path| !confirmed.contains(path));
         if more.is_empty() {
@@ -823,8 +835,7 @@ impl Git {
         only_built_in(self)?;
         let repo = super::open_for_write(self, location, MERGE)?;
         must_be_merging(repo.path())?;
-        let mut index = repo.index().map_err(|e| super::fatal(&e))?;
-        index.read(true).map_err(|e| super::fatal(&e))?;
+        let index = repo.read_index().map_err(|e| super::fatal(&e))?;
         lost_with_merge(self, &repo, &index)
     }
 
@@ -840,9 +851,9 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<Vec<String>> {
         only_built_in(self)?;
-        self.in_write_lock_with_progress(location, WriteKind::AbortMerge, cancel, progress, None, || {
+        self.in_write_lock_with_large_files(location, WriteKind::AbortMerge, cancel, progress, |round| {
             require_worktree(location)?;
-            abort_merge(self, location, confirmed, None, progress, cancel).map_err(with_advice)
+            abort_merge(self, location, confirmed, None, progress, cancel, round).map_err(with_advice)
         })
     }
 
@@ -865,9 +876,9 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<Vec<String>> {
         only_built_in(self)?;
-        self.in_write_lock_with_progress(location, WriteKind::AbortMerge, cancel, progress, None, || {
+        self.in_write_lock_with_large_files(location, WriteKind::AbortMerge, cancel, progress, |round| {
             require_worktree(location)?;
-            abort_merge(self, location, &seen.lost, Some(seen), progress, cancel).map_err(with_advice)
+            abort_merge(self, location, &seen.lost, Some(seen), progress, cancel, round).map_err(with_advice)
         })
     }
 }

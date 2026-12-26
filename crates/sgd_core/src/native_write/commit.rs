@@ -63,6 +63,8 @@ pub struct CommitOutcome {
     pub branch: Option<String>,
     /// What the hooks that only report did (a failing `post-commit` is here, the commit stands).
     pub hooks: Vec<HookRun>,
+    /// The state files that could not be removed, and what follows. The commit stands.
+    pub notices: Vec<String>,
 }
 
 pub const ALL_HOOKS: [&str; 6] =
@@ -425,8 +427,7 @@ fn commit_cleaning(
     {
         tree
     } else {
-        let mut index = repo.index().map_err(|e| super::fatal(&e))?;
-        index.read(true).map_err(|e| super::fatal(&e))?;
+        let mut index = repo.read_index().map_err(|e| super::fatal(&e))?;
         if index.has_conflicts() {
             return Err(unmerged());
         }
@@ -564,17 +565,16 @@ fn commit_cleaning(
     // `sequencer_post_commit_cleanup` does: the folder goes with the pick head. Git's test is on the bytes of the todo
     // list: no line feed, or only one that ends the file (a blank line after it, or a todo that cannot be read, keeps
     // the folder)
+    let mut notices = Vec::new();
     if pseudo_is_set(repo.path(), Pseudo::CherryPickHead).unwrap_or(false) && repo.path().join("sequencer").is_dir() {
         let finished = std::fs::read(repo.path().join("sequencer").join("todo"))
             .is_ok_and(|todo| todo.iter().position(|byte| *byte == b'\n').is_none_or(|eol| eol + 1 == todo.len()));
         if finished {
-            let _ = std::fs::remove_dir_all(repo.path().join("sequencer"));
+            notices.extend(super::state_files::end_sequence(repo.path()));
         }
     }
-    for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_RR", "MERGE_LABELS"] {
-        let _ = std::fs::remove_file(repo.path().join(name));
-    }
-    let _ = std::fs::remove_file(repo.path().join("SQUASH_MSG"));
+    notices.extend(super::state_files::end_merge(repo.path()));
+    notices.extend(super::state_files::end_message(repo.path(), "SQUASH_MSG", "commit"));
     // (one that the hook keeps stays, and the commit stands, as with Git)
     for which in [Pseudo::CherryPickHead, Pseudo::AutoMerge] {
         let ended = end_pseudo(repo.path(), which, ids, &mut hooks, cancel);
@@ -591,6 +591,7 @@ fn commit_cleaning(
             HeadState::Detached(_) => None,
         },
         hooks: reported,
+        notices,
     })
 }
 

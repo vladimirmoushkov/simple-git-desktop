@@ -495,15 +495,19 @@ fn each_write_flushes_what_it_must_and_nothing_twice() {
         ("stash", "object 4, the batch 1, StashLog 2", "object 4, the batch 1, StashLog 2, PseudoReference 1"),
         (
             "a clean merge",
-            "object 2, MergeNote 1, the batch 1, reference 1",
-            "PseudoReference 2, object 2, MergeNote 1, the batch 1, reference 1",
+            "object 2, the batch 2, MergeNote 1, reference 1",
+            "PseudoReference 2, object 2, the batch 2, MergeNote 1, reference 1",
         ),
         (
             "a merge with a conflict",
-            "object 2, MergeNote 1, MergeState 3",
-            "PseudoReference 4, object 2, MergeNote 1, MergeState 3",
+            "object 2, the batch 1, MergeNote 1, MergeState 3",
+            "PseudoReference 4, object 2, the batch 1, MergeNote 1, MergeState 3",
         ),
-        ("a pick with a conflict", "object 2, PickHead 1", "object 2, PseudoReference 2, PickHead 1"),
+        (
+            "a pick with a conflict",
+            "object 2, the batch 1, PickHead 1",
+            "object 2, the batch 1, PseudoReference 2, PickHead 1",
+        ),
         ("fetch", "", "reference 4"),
     ];
     let mut wrong = Vec::new();
@@ -728,9 +732,88 @@ fn a_flush_that_fails_stops_the_write_and_the_next_one_makes_up_for_it() {
         }
         assert!(!case.folder.join(".git/index.lock").exists(), "{label}");
         let notes = write().unwrap();
-        let batches = if what == "commit" && which == 1 { 2 } else { 1 };
+        // (the commit of the failed try is another one when the clock has gone on)
+        let batches = if what == "commit" { 1 + count(&notes, "written out") } else { 1 };
         assert_eq!(count(&notes, "the batch"), batches, "{label}: {notes:?}");
         run(&case.folder, &["fsck", "--strict"]);
+    }
+}
+
+/// The same for what a merge, a cherry-pick and a stash that comes back work out: one flush, before the note of the merge, the
+/// index or a state file names an object. When it fails nothing is changed, and the next try, which finds the objects there,
+/// flushes them. (The commit of a clean merge or pick has the second flush.)
+#[test]
+fn the_objects_of_a_merge_are_on_the_disk_before_anything_names_them() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let long = |first: &str, last: &str| format!("{first}\n2\n3\n4\n5\n6\n{last}\n");
+    for what in ["merge", "pick", "stash apply"] {
+        for conflict in [false, true] {
+            let case = Case::new("flush_merge", &[TOGETHER]);
+            let write = |text: String| std::fs::write(case.folder.join("a.txt"), text).unwrap();
+            write(long("1", "7"));
+            run(&case.folder, &["commit", "-qam", "long"]);
+            if what == "stash apply" {
+                write(long("theirs", "7"));
+                run(&case.folder, &["stash", "-q"]);
+            } else {
+                run(&case.folder, &["checkout", "-qb", "side"]);
+                write(long("theirs", "7"));
+                run(&case.folder, &["commit", "-qam", "side"]);
+                run(&case.folder, &["checkout", "-q", "main"]);
+            }
+            write(if conflict { long("ours", "7") } else { long("1", "ours") });
+            run(&case.folder, &["commit", "-qam", "main"]);
+            let id = |name: &str| run(&case.folder, &["rev-parse", name]).trim().to_string();
+            let (git, head, cancel) = (&case.git, id("HEAD"), Cancel::new());
+            let said = std::cell::RefCell::new(String::new());
+            let run_it = || {
+                case.flushes(|at| {
+                    *said.borrow_mut() = match what {
+                        "merge" => format!("{:?}", git.merge_branch(at, "main", &head, "side", None, &cancel)),
+                        "pick" => {
+                            let options = CherryPickOptions::default();
+                            format!("{:?}", git.cherry_pick(at, &[id("side")], &options, None, &cancel))
+                        }
+                        _ => {
+                            let stash = git.stashes(at)?.remove(0);
+                            format!("{:?}", git.apply_stash(at, &stash, false, &cancel))
+                        }
+                    };
+                    Ok(())
+                })
+                .unwrap()
+            };
+            let before = case.state();
+            let names = || {
+                let files = std::fs::read_dir(case.folder.join(".git")).unwrap().flatten();
+                let mut names: Vec<_> = files.map(|file| file.file_name().into_string().unwrap()).collect();
+                // (Git's merge leaves it whatever becomes of the merge)
+                names.retain(|name| name != "ORIG_HEAD");
+                names.sort();
+                names
+            };
+            let files = names();
+            fail_the_batch(1);
+            run_it();
+            set_failpoint(None);
+            assert!(said.borrow().contains("cannot flush the objects"), "{what} {conflict}: {said:?}");
+            assert_eq!(case.state(), before, "{what} {conflict}");
+            assert_eq!(names(), files, "{what} {conflict}");
+            let notes = run_it();
+            let label = format!("{what}, conflict {conflict}: {notes:?}");
+            let commits = usize::from(!conflict && what != "stash apply");
+            // (one that is there is asked for too, and not written)
+            assert_eq!((count(&notes, "written out"), count(&notes, "the batch")), (commits, 1 + commits), "{label}");
+            let naming = ["MergeNote", "the index is in its place", "MergeState", "PickHead", "reference"];
+            let named = notes.iter().position(|note| naming.contains(&note.as_str())).expect("something names them");
+            assert!(notes.iter().position(|note| note == "the batch").unwrap() < named, "{label}");
+            run(&case.folder, &["fsck", "--strict"]);
+            let text = std::fs::read_to_string(case.folder.join("a.txt")).unwrap();
+            assert!(
+                text.contains("theirs") && text.contains("ours") && text.contains("<<<") == conflict,
+                "{label} {text}"
+            );
+        }
     }
 }
 

@@ -356,6 +356,21 @@ fn a_delete_whose_config_cannot_be_read_keeps_the_branch() {
     });
 }
 
+/// `packed-refs.new` is what a killed process left: whoever writes it holds `packed-refs.lock`. (`git branch -D` fails on it.)
+#[test]
+fn a_packed_branch_is_deleted_although_a_killed_process_left_packed_refs_new() {
+    let (_sb, pair) = fixture("g2fix2_packed_left");
+    let d = &pair.native;
+    git_ok(d, &["switch", "-q", "main"]);
+    git_ok(d, &["pack-refs", "--all"]);
+    let admin = git_dir(d);
+    std::fs::write(admin.join("packed-refs.new"), "# pack-refs with: peeled\nhalf").unwrap();
+    delete_branch(&native(), &pair.location(), "other", true, &Cancel::new()).unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(!ledger_refs(d).contains("refs/heads/other"));
+    assert!(ledger_refs(d).contains("refs/heads/main"));
+    assert!(!admin.join("packed-refs.new").exists() && !admin.join("packed-refs.lock").exists());
+}
+
 fn ledger_refs(dir: &Path) -> String {
     git_ok(dir, &["for-each-ref", "--format=%(refname)"])
 }

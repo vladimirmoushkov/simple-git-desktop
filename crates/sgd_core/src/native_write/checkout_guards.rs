@@ -314,37 +314,53 @@ pub fn staged_conflicts(index: &Index, changes: &[Change]) -> Vec<String> {
     found
 }
 
-/// A submodule folder the branch being entered does not have: libgit2 removes the folder with its files, ignored
-/// files and uncommitted work; Git keeps it. Refused while the folder holds anything. `gone` says why the folder is
-/// going, in the caller's words (`Wording::submodule_gone`).
-pub fn refuse_submodule_removal(workdir: &Path, operation: &str, gone: &str, changes: &[Change]) -> Result<()> {
-    let mut held = Vec::new();
-    for change in changes {
-        let leaves = matches!(change.old, Some((_, mode)) if mode == GITLINK)
-            && !matches!(change.new, Some((_, mode)) if mode == GITLINK);
-        if !leaves {
-            continue;
-        }
+/// A submodule whose folder holds something is left where it is when the target does not have it, as Git leaves it (the
+/// writer does that and says so). Refused: a file or a folder of files that takes its place, for which Git deletes the
+/// submodule with ignored files, uncommitted work and commits that are nowhere else; something else than a folder at that
+/// path; and with `gone` every such submodule, because the folder around it goes as well. `gone` says why, in the caller's
+/// words (`Wording::submodule_gone`).
+pub fn refuse_submodule_removal(workdir: &Path, operation: &str, gone: Option<&str>, changes: &[Change]) -> Result<()> {
+    let is_submodule = |leaf: Leaf| leaf.is_some_and(|(_, mode)| mode == GITLINK);
+    let (mut held, mut replaced) = (Vec::new(), Vec::new());
+    for change in changes.iter().filter(|change| is_submodule(change.old) && !is_submodule(change.new)) {
         let folder = workdir.join(&change.path);
         let has_content = match std::fs::read_dir(&folder) {
             Ok(mut entries) => entries.next().is_some(),
             Err(_) => std::fs::symlink_metadata(&folder).is_ok(),
         };
-        if has_content {
-            held.push(change.path.clone());
+        if !has_content {
+            continue;
+        }
+        let below = format!("{}/", change.path);
+        let is_taken =
+            change.new.is_some() || changes.iter().any(|other| other.new.is_some() && other.path.starts_with(&below));
+        if is_taken {
+            replaced.push(change.path.as_str());
+        } else if gone.is_some() || !std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir()) {
+            held.push(change.path.as_str());
         }
     }
-    if held.is_empty() {
-        return Ok(());
-    }
-    Err(unsupported_error(
-        operation,
-        format!(
-            "the folder of the submodule {} {gone}, and it holds files; Git \
-             leaves such a folder in place, and this engine would remove it with everything in it. Nothing was changed",
-            held.join(", ")
+    let reason = match (replaced.is_empty(), held.is_empty()) {
+        (true, true) => return Ok(()),
+        (false, _) => format!(
+            "files take the place of the submodule {}, and its folder holds files, which would be deleted. Move the folder \
+             away and try again. Nothing was changed",
+            replaced.join(", ")
         ),
-    ))
+        (true, false) => match gone {
+            Some(gone) => {
+                format!(
+                    "the folder of the submodule {} {gone}, and it holds files. Nothing was changed",
+                    held.join(", ")
+                )
+            }
+            None => format!(
+                "something else is in the place of the folder of the submodule {}. Nothing was changed",
+                held.join(", ")
+            ),
+        },
+    };
+    Err(unsupported_error(operation, reason))
 }
 
 #[cfg(test)]

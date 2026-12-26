@@ -167,6 +167,8 @@ pub(crate) struct Border {
     refused: Vec<String>,
     /// In conflict and outside, and the file is there without the bit.
     there_in_conflict: Vec<String>,
+    /// Outside, and it has a file afterwards all the same, because [`Conflicts`] holds it.
+    brought: Vec<String>,
 }
 
 impl Border {
@@ -192,6 +194,7 @@ impl Border {
             there_already: Vec::new(),
             refused: Vec::new(),
             there_in_conflict: Vec::new(),
+            brought: Vec::new(),
         };
         // without a pattern file Git leaves every bit as it is and writes what the target changes
         if matches!(rules, Rules::NoFile) {
@@ -230,6 +233,9 @@ impl Border {
                 border.there_in_conflict.push(path.to_string());
             }
             let change = open.take(path);
+            if in_conflict && outside {
+                border.brought.push(path.to_string());
+            }
             let now = (entry.id(), entry.mode());
             let target = change.map_or(Some(now), |change| change.new);
             match (inside, has_bit) {
@@ -278,9 +284,11 @@ impl Border {
         // what the target brings and the index does not have
         for change in open.left() {
             let path = change.path.as_bytes();
-            if change.new.is_some() && !rules.contains(path) && !conflicts.hold(path) {
+            let outside = change.new.is_some() && !rules.contains(path);
+            if outside && !conflicts.hold(path) {
                 border.settled.push((change.path.clone(), change.new, true));
             } else {
+                border.brought.extend(outside.then(|| change.path.clone()));
                 border.changes.push(change.clone());
             }
         }
@@ -291,7 +299,7 @@ impl Border {
     /// For a move that leaves conflicts behind: Git takes the file of such a path away and the person has a conflict with
     /// nothing to look at, so it is refused before anything changes. A file that is changed stays, with Git too, and
     /// the proof refuses the move if it would write there.
-    pub(super) fn refuse_conflicts_without_a_file(&self, txn: &IndexTxn, operation: &str) -> Result<()> {
+    pub(crate) fn refuse_conflicts_without_a_file(&self, txn: &IndexTxn, operation: &str) -> Result<()> {
         if self.there_in_conflict.is_empty() {
             return Ok(());
         }
@@ -316,6 +324,28 @@ impl Border {
                  the sparse checkout, or remove the file, and try again"
             ),
         ))
+    }
+
+    /// Leaves every file alone that `changes` does not name: for a move after which the files are not laid out by the patterns.
+    pub(crate) fn keep_to(&mut self, changes: &[Change]) {
+        let named: HashSet<&str> = changes.iter().map(|change| change.path.as_str()).collect();
+        self.changes.retain(|change| named.contains(change.path.as_str()));
+        self.leaving.retain(|(path, _)| named.contains(path.as_str()));
+        self.may_stay.clear();
+        self.arriving.retain(|path| named.contains(path.as_str()));
+        self.settled.retain(|(path, _, _)| named.contains(path.as_str()));
+        self.there_already.clear();
+    }
+
+    /// Files inside that the index marks as left out although they are there (`sparse.expectFilesOutsideOfPatterns`). Nobody
+    /// has looked at them.
+    pub(crate) fn there_already(&self) -> &[String] {
+        &self.there_already
+    }
+
+    /// Files outside that the move puts on the disk because it was told to.
+    pub(crate) fn brought(&self) -> &[String] {
+        &self.brought
     }
 
     /// The entries that the move changes without a look at the disk, with what each becomes.
@@ -392,6 +422,24 @@ impl Border {
     }
 }
 
+/// Takes the bit off those of `paths` whose file is there. A stash that comes back leaves a file of the person where it is
+/// when it only stages a new one of that name outside.
+pub(crate) fn show_what_is_there<'a>(
+    txn: &mut IndexTxn,
+    paths: impl Iterator<Item = &'a str>,
+) -> Result<(), git2::Error> {
+    let Some(workdir) = txn.repo.workdir().map(Path::to_path_buf) else { return Ok(()) };
+    let there: Vec<&str> = paths.filter(|path| is_there(&workdir, path)).collect();
+    txn.without_repository(|index| {
+        for path in there {
+            if let Some(entry) = exact_entry(index, path) {
+                set_bit(index, entry, false)?;
+            }
+        }
+        Ok(())
+    })
+}
+
 /// The paths a move touches: the target's changes, and what goes or comes with the patterns.
 pub(crate) fn touched<'a>(changes: &'a [Change], border: Option<&'a Border>) -> impl Iterator<Item = &'a str> {
     let more = border.map_or(&[][..], |border| border.changes());
@@ -411,7 +459,7 @@ fn is_there(workdir: &Path, path: &str) -> bool {
 
 /// Removes the folders above `paths`, whose entries the target drops, where they are empty: Git does so although the files
 /// were not there. Only real folders below real folders, never through a link.
-fn remove_empty_folders<'a>(workdir: &Path, paths: impl Iterator<Item = &'a str>) {
+pub(crate) fn remove_empty_folders<'a>(workdir: &Path, paths: impl Iterator<Item = &'a str>) {
     let folders: BTreeSet<&str> =
         paths.flat_map(|path| path.match_indices('/').map(move |(at, _)| &path[..at])).collect();
     let mut real: HashSet<&str> = HashSet::new();

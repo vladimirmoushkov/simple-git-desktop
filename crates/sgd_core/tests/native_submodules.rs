@@ -242,6 +242,200 @@ fn initialize_matches_git_for_a_submodule_with_a_submodule_of_its_own() {
 
 // ---- sync: the same bytes as Git ------------------------------------------------------------------------------------
 
+// ---- linked worktrees: each has repositories of its own for its submodules --------------------------------------------
+
+const ALLOW: [&str; 2] = ["-c", "protocol.file.allow=always"];
+
+/// How the submodule at `folder`, and the one inside it, stand: files, HEAD, address, working folder, repository.
+fn standing(root: &Path, folder: &Path) -> String {
+    let mut seen = String::new();
+    for place in [folder.to_path_buf(), folder.join("deep/inner")] {
+        if !place.join(".git").exists() {
+            seen += "none\n";
+            continue;
+        }
+        for args in [
+            &["status", "--porcelain", "--branch"] as &[&str],
+            &["rev-parse", "HEAD"],
+            &["config", "remote.origin.url"],
+            &["config", "core.worktree"],
+            &["rev-parse", "--absolute-git-dir"],
+            &["rev-parse", "--show-toplevel"],
+        ] {
+            seen += &run(&place, args);
+        }
+    }
+    // (the two copies differ in their names alone)
+    let root = text(&std::fs::canonicalize(root).unwrap()).replace("//?/", "");
+    seen.replace(&root, "").replace("copy-a", "copy").replace("copy-b", "copy")
+}
+
+/// A copy with `libs/lib` in place (unless `bare_main`), files of the person's in it, and a linked worktree beside it.
+fn with_linked(fixture: &Fixture, name: &str, initialized: bool) -> (PathBuf, PathBuf) {
+    let copy = fixture.copy(name);
+    if initialized {
+        run_with(
+            &NO_SYSTEM,
+            &copy,
+            &[&ALLOW[..], &["submodule", "--quiet", "update", "--init", "--recursive"]].concat(),
+        );
+        for file in ["libs/lib/lib.txt", "libs/lib/new.txt", "libs/lib/deep/inner/inner.txt"] {
+            std::fs::write(copy.join(file), "mine\n").unwrap();
+        }
+    }
+    let linked = fixture.sandbox.path(&[&format!("{name}-linked")]);
+    run(&copy, &["worktree", "add", "--quiet", "-b", "other", &text(&linked)]);
+    (copy, linked)
+}
+
+/// Every action on a submodule in a linked worktree works on the repository that belongs to that worktree, and what the
+/// person changed in the main worktree's submodule still shows after each of them.
+#[test]
+fn the_submodules_of_a_linked_worktree_are_its_own_as_with_git() {
+    for initialized in [true, false] {
+        let fixture = fixture(&format!("sm_linked_{initialized}"));
+        let root = &fixture.sandbox.root;
+        let (by_git, by_ours) =
+            (with_linked(&fixture, "copy-a", initialized), with_linked(&fixture, "copy-b", initialized));
+        let git = native();
+        let (never, lib) = (Cancel::new(), ["libs/lib".to_string()]);
+        let main_before = standing(root, &by_ours.0.join("libs/lib"));
+        assert_eq!(main_before.contains(" M lib.txt"), initialized, "{main_before}");
+        let oracle = |args: &[&str]| {
+            let (went, said) = try_git(&by_git.1, &[&ALLOW[..], args].concat());
+            assert!(went, "{args:?}: {said}");
+        };
+        let same = |what: &str| {
+            let (left, right) =
+                (standing(root, &by_git.1.join("libs/lib")), standing(root, &by_ours.1.join("libs/lib")));
+            assert_eq!(left, right, "{what}, {initialized}");
+            assert!(
+                what == "remove" || right.contains(".git/worktrees/copy-linked/modules/libs/lib"),
+                "{what}: {right}"
+            );
+            assert_eq!(
+                run(&by_git.1, &["status", "--porcelain"]),
+                run(&by_ours.1, &["status", "--porcelain"]),
+                "{what}"
+            );
+            for main in [&by_git.0, &by_ours.0] {
+                assert_eq!(standing(root, &main.join("libs/lib")), main_before, "{what}, {initialized}, {main:?}");
+            }
+        };
+        let at = location(&git, &by_ours.1);
+
+        oracle(&["submodule", "--quiet", "update", "--init", "--recursive", "--", "libs/lib"]);
+        git.initialize_submodules(&at, &lib, None, &never).unwrap();
+        same("initialize");
+
+        for linked in [&by_git.1, &by_ours.1] {
+            run(&linked.join("libs/lib"), &["checkout", "--quiet", "--detach", "HEAD~1"]);
+        }
+        oracle(&["submodule", "--quiet", "update", "--recursive"]);
+        git.check_out_recorded_submodules(&at, &[], None, &never).unwrap();
+        same("update all");
+
+        let library = root.join("lib");
+        fixture.sandbox.write(&library, "later.txt", "later\n");
+        fixture.sandbox.commit(&library, "lib three");
+        oracle(&["submodule", "--quiet", "update", "--remote", "--", "libs/lib"]);
+        git.check_out_latest_submodule(&at, "libs/lib", None, &never).unwrap();
+        same("latest");
+
+        let elsewhere = text(&root.join("elsewhere"));
+        for linked in [&by_git.1, &by_ours.1] {
+            run(linked, &["config", "-f", ".gitmodules", "submodule.libs/lib.url", &elsewhere]);
+        }
+        oracle(&["submodule", "--quiet", "sync", "--recursive", "--", "libs/lib"]);
+        git.sync_submodule_url(&at, "libs/lib").unwrap();
+        same("sync");
+
+        for linked in [&by_git.1, &by_ours.1] {
+            run(linked, &["checkout", "--quiet", ".gitmodules"]);
+        }
+        let inner = text(&root.join("inner"));
+        oracle(&["submodule", "--quiet", "add", &inner, "second"]);
+        git.add_submodule(&at, &inner, "second", None, None, &never).unwrap();
+        same("add");
+        let added = |linked: &Path| standing(root, &linked.join("second"));
+        assert_eq!(added(&by_git.1), added(&by_ours.1));
+        assert!(!by_ours.0.join(".git/modules/second").exists());
+
+        // a worktree with a submodule stays, and so do the repositories of both
+        for linked in [&by_git.1, &by_ours.1] {
+            run(linked, &["reset", "--quiet", "--hard"]);
+        }
+        let (went, said) = try_git(&by_git.0, &["worktree", "remove", &text(&by_git.1)]);
+        assert!(!went && said.contains("containing submodules"), "{said}");
+        let main = location(&git, &by_ours.0);
+        let worktree = git.worktrees(&main).unwrap().into_iter().find(|w| text(&w.path).ends_with("-linked")).unwrap();
+        let error = git.remove_worktree(&main, &worktree).unwrap_err().to_string();
+        assert!(error.contains("containing submodules"), "{error}");
+        same("worktree remove");
+
+        oracle(&["submodule", "--quiet", "update", "--recursive"]);
+        git.check_out_recorded_submodules(&at, &[], None, &never).unwrap();
+        same("recorded");
+        oracle(&["submodule", "--quiet", "deinit", "--force", "--", "libs/lib"]);
+        oracle(&["rm", "--quiet", "--", "libs/lib"]);
+        git.remove_submodule(&at, "libs/lib", 0).unwrap();
+        same("remove");
+
+        // with force it goes, and takes only its own repositories along
+        assert!(try_git(&by_git.0, &["worktree", "remove", "--force", &text(&by_git.1)]).0);
+        git.remove_worktree_with(&main, &worktree, 1).unwrap();
+        for (main, linked) in [&by_git, &by_ours] {
+            assert!(!linked.exists() && !main.join(".git/worktrees/copy-b-linked/modules").exists());
+            assert_eq!(standing(root, &main.join("libs/lib")), main_before, "{initialized}, {main:?}");
+        }
+    }
+}
+
+/// The repository of the main worktree's submodule names the folder in the linked worktree as its own. Every write is refused
+/// by name, before the first change.
+#[test]
+fn a_submodule_repository_that_another_folder_uses_is_refused_by_name() {
+    let fixture = fixture("sm_taken");
+    let (main, linked) = with_linked(&fixture, "copy-a", true);
+    let (folder, taken) = (main.join("libs/lib"), linked.join("libs/lib"));
+    let gitdir = main.join(".git/modules/libs/lib");
+    std::fs::create_dir_all(&taken).unwrap();
+    std::fs::write(taken.join(".git"), format!("gitdir: {}\n", text(&gitdir))).unwrap();
+    run(&main, &["config", "-f", &text(&gitdir.join("config")), "core.worktree", &text(&taken)]);
+    run(&taken, &["reset", "--quiet", "--hard"]);
+    assert_eq!(run(&folder, &["status", "--porcelain"]), "", "Git shows the other folder too");
+    // (an address that Sync would write)
+    run(
+        &main,
+        &["config", "-f", ".gitmodules", "submodule.libs/lib.url", &text(&fixture.sandbox.root.join("elsewhere"))],
+    );
+    let git = native();
+    let (at, never, lib) = (location(&git, &main), Cancel::new(), ["libs/lib".to_string()]);
+    let all = || (dump(&main.join(".git")), dump(&gitdir), files_of(&main), files_of(&linked));
+    let refused = |what: &str, done: anyhow::Result<Vec<String>>| {
+        let error = format!("{:#}", done.expect_err(what));
+        assert!(error.contains("lib") && error.contains("core.worktree"), "{what}: {error}");
+    };
+    let before = all();
+    refused("initialize", git.initialize_submodules(&at, &lib, None, &never));
+    refused("recorded", git.check_out_recorded_submodules(&at, &lib, None, &never));
+    refused("update all", git.check_out_recorded_submodules(&at, &[], None, &never));
+    refused("latest", git.check_out_latest_submodule(&at, "libs/lib", None, &never));
+    refused("sync", git.sync_submodule_url(&at, "libs/lib").map(|()| Vec::new()));
+    run(&main, &["checkout", "--quiet", ".gitmodules"]);
+    refused("count", git.lost_with_submodule(&at, "libs/lib").map(|_| Vec::new()));
+    refused("remove", git.remove_submodule(&at, "libs/lib", 0));
+    let after = all();
+    assert_eq!((&before.0, &before.1, &before.3), (&after.0, &after.1, &after.3));
+    assert_eq!(std::fs::read_to_string(folder.join("lib.txt")).unwrap(), "mine\n");
+    // the folder of the main worktree is not in place: it does not take the repository back from the other one
+    std::fs::remove_dir_all(&folder).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    let before = all();
+    refused("initialize an empty folder", git.initialize_submodules(&at, &lib, None, &never));
+    assert_eq!(before, all());
+}
+
 /// Replaces the address in the working `.gitmodules` of `copy` (the file `sync` reads).
 fn point_gitmodules_at(copy: &Path, address: &str) {
     let file = copy.join(".gitmodules");
@@ -1204,6 +1398,34 @@ fn a_file_the_update_could_not_write_is_named_and_nothing_is_written_through_a_l
     assert!(said.contains("docs/new.txt") || said.contains("docs\\new.txt"), "{said}");
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "something was written through the link");
     drop(m.fixture);
+}
+
+/// A new submodule with a file that could not be written is added, and the file is named.
+#[cfg(unix)]
+#[test]
+fn a_file_that_a_new_submodule_lacks_is_named() {
+    let fixture = fixture("sm_add_unwritten");
+    let copy = fixture.copy("ours");
+    let outside = fixture.sandbox.path(&["outside"]);
+    std::fs::create_dir_all(&outside).unwrap();
+    let inner = fixture.sandbox.path(&["inner"]);
+    fixture.sandbox.write(&inner, "docs/new.txt", "new\n");
+    fixture.sandbox.commit(&inner, "inner two");
+    let (link, target) = (copy.join("second/docs"), outside.clone());
+    let mut made = false;
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |name| {
+        if name == "worktree:writes" && !made {
+            made = true;
+            link_folder(&link, &target);
+        }
+        None
+    })));
+    let git = native();
+    let told = git.add_submodule(&location(&git, &copy), &text(&inner), "second", None, None, &Cancel::new());
+    sgd_core::native_write::set_failpoint(None);
+    let told = told.unwrap().join("\n");
+    assert!(told.contains("docs/new.txt"), "{told}");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "something was written through the link");
 }
 
 /// N4: a hook of the library that refuses `prepared` for the move of its HEAD stops the update with exit code 128, as

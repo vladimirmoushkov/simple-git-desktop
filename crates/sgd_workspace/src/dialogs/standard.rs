@@ -10,6 +10,8 @@ pub struct ConfirmationDialog {
     pub message: SharedString,
     /// The exact thing affected, in monospace (a path, a branch name, a commit).
     pub target: Option<SharedString>,
+    /// A second thing to say, with its own list under it.
+    pub also: Option<(SharedString, SharedString)>,
     /// What the message has to say is still being read: the action waits for it.
     pub waiting: bool,
 }
@@ -25,7 +27,7 @@ impl ConfirmationDialog {
         let mut state = DialogState::new(title);
         state.primary_text = primary_text.into();
         state.destructive = destructive;
-        Self { state, message: message.into(), target, waiting: false }
+        Self { state, message: message.into(), target, also: None, waiting: false }
     }
 
     pub fn has_target(&self) -> bool {

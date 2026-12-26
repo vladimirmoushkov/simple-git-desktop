@@ -96,6 +96,13 @@ fn read_log(log: &Path, ids: Format) -> Result<Vec<(String, String, String)>> {
     Ok(lines)
 }
 
+/// Whether the list has one stash more than `refs/stash` knows: what a process killed between the two files leaves, both of an
+/// add and of a drop. The list is right then, for Git as well (test `a_list_one_ahead_of_its_reference_is_used_as_by_git`).
+fn is_one_ahead(lines: &[(String, String, String)], reference: Option<&str>) -> bool {
+    let before = lines.iter().rev().nth(1).map(|(_, new, _)| new.as_str());
+    before.is_some() && before == reference
+}
+
 /// What the file of `refs/stash` holds, `None` when there is none. One that cannot be read stops the write.
 fn read_reference(reference: &Path) -> Result<Option<String>> {
     let bytes = read_if_there(reference, "refs/stash", "stash:read-ref")?;
@@ -156,7 +163,7 @@ fn add_entry(
         return Err(git_error("The stash list changed. Try again.", 1));
     }
     match (lines.last(), &current) {
-        (Some((_, last, _)), Some(now)) if last != now => {
+        (Some((_, last, _)), Some(now)) if last != now && !is_one_ahead(&lines, Some(now)) => {
             return Err(unsupported_error(OP, "refs/stash and its reflog do not agree; nothing was changed"));
         }
         (None, Some(_)) if !without_log => {
@@ -205,9 +212,7 @@ pub(crate) fn drop_entry(
     let repo = super::failpoint("stash:open")
         .map_err(|e| e.to_string())
         .and_then(|()| git2::Repository::open(folder).map_err(|e| e.message().to_string()))
-        .map_err(|e| {
-            git_error(format!("fatal: cannot open the repository {}: {e}; nothing was changed", folder.display()), 128)
-        })?;
+        .map_err(|e| git_error(format!("fatal: cannot open the repository {}: {e}", folder.display()), 128))?;
     let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &["reference-transaction"])?;
     let config = repo.config().map_err(|e| crate::native_write::fatal(&e))?;
@@ -223,7 +228,11 @@ fn drop_line(common: &Path, ids: Format, index: usize, id: &str, hooks: &mut Hoo
     let mut log_lock = Held::take(&log, "logs/refs/stash")?;
     let lines = read_log(&log, ids)?;
     let current = read_reference(&reference)?;
-    if current.as_deref() != lines.last().map(|(_, new, _)| new.as_str()) {
+    if current.is_none() {
+        // (no stash for Git either, whatever the list says: the caller's is an old one)
+        return Ok(false);
+    }
+    if current.as_deref() != lines.last().map(|(_, new, _)| new.as_str()) && !is_one_ahead(&lines, current.as_deref()) {
         // the reference and its reflog disagree: Git would answer by its own rules
         return Err(unsupported_error(OP, "refs/stash and its reflog do not agree"));
     }
@@ -260,10 +269,14 @@ fn drop_line(common: &Path, ids: Format, index: usize, id: &str, hooks: &mut Hoo
             .map_err(|e| git_error(format!("fatal: cannot delete the stash list: {e}"), 128))?;
         return Ok(true);
     }
-    log_lock.replace(&log, &kept)?;
+    // The reference first: stopped after it, the list still shows the stash and can be used (`is_one_ahead`). The other way round
+    // the reference would name a stash that no list shows, and nothing could be dropped or added.
     if current.as_deref() != Some(last_new.as_str()) {
         ref_lock.replace(&reference, &format!("{last_new}\n"))?;
     }
+    super::failpoint("stash:drop-list")
+        .map_err(|e| git_error(format!("fatal: cannot write the stash list: {e}"), 128))?;
+    log_lock.replace(&log, &kept)?;
     Ok(true)
 }
 

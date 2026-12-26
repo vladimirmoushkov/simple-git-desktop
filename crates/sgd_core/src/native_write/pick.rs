@@ -27,7 +27,7 @@ use super::identity::{self, Ident, Role};
 use super::index_txn::SeenIndex;
 use super::integrate::{
     MERGE_WORDING, NothingStaged, Question, land, move_branch, said_with, says_all, staged_changes_in_the_way,
-    staged_paths, worked_tree, write_state_file,
+    staged_in, staged_paths, worked_tree, write_state_file,
 };
 use super::merge_compute::{MergedEntry, compute_with_base};
 use super::merge_state::{self, Labels};
@@ -349,6 +349,8 @@ impl<'a> Run<'a> {
     /// after a conflict, or when nothing is left of the commit. None when it can't be told.
     fn worked_out(&self, ours: Oid, picked: Oid) -> Option<(Oid, Vec<Vec<u8>>, bool)> {
         let commit = self.repo.find_commit(picked).ok()?;
+        // (nothing names these objects yet: the pick itself, which finds them there, flushes them)
+        let _batch = super::flush::batch(&self.repo);
         let computed = compute_with_base(&self.repo, self.parent_ahead(&commit)?, ours, picked).ok()?.ok()?;
         let (labels, style) = (Labels::for_pick(&commit, 7), merge_state::conflict_style(&self.repo));
         let worked = worked_tree(&self.repo, &computed, &labels, style, OP).ok()?;
@@ -375,8 +377,7 @@ impl<'a> Run<'a> {
     }
 
     fn staged_tree(&self) -> Result<Oid> {
-        let mut index = self.repo.index().map_err(|e| super::fatal(&e))?;
-        index.read(true).map_err(|e| super::fatal(&e))?;
+        let mut index = self.repo.read_index().map_err(|e| super::fatal(&e))?;
         if index.has_conflicts() {
             return Err(git_error("error: your index file is unmerged.\nfatal: cherry-pick failed", 128));
         }
@@ -385,8 +386,8 @@ impl<'a> Run<'a> {
 
     /// Whether anything is staged apart from the files in conflict.
     fn staged_beside_conflicts(&self) -> Result<bool> {
-        let staged = staged_paths(&self.repo, self.head_tree()?)?;
-        let index = self.repo.index().map_err(|e| super::fatal(&e))?;
+        let index = self.repo.read_index().map_err(|e| super::fatal(&e))?;
+        let staged = staged_in(&self.repo, &index, self.head_tree()?)?;
         let mut open = std::collections::BTreeSet::new();
         for conflict in index.conflicts().map_err(|e| super::fatal(&e))? {
             let conflict = conflict.map_err(|e| super::fatal(&e))?;
@@ -465,10 +466,12 @@ impl<'a> Run<'a> {
         let nothing_staged = match self.no_commit {
             true => None,
             false => match NothingStaged::read(&self.repo, head_tree, OP, self.kept.take())? {
-                Some(nothing) => Some(nothing),
-                None => return Err(pick_failed(staged_changes_in_the_way())),
+                Ok(nothing) => Some(nothing),
+                Err(_) => return Err(pick_failed(staged_changes_in_the_way())),
             },
         };
+        // (what the merge makes is on the disk before the index or a state file names it)
+        let batch = super::flush::batch(&self.repo);
         let computed =
             match compute_with_base(&self.repo, parent, if self.no_commit { head_tree } else { self.head }, picked)? {
                 Ok(computed) => computed,
@@ -481,6 +484,7 @@ impl<'a> Run<'a> {
         let labels = Labels::for_pick(&commit, 7);
         let style = merge_state::conflict_style(&self.repo);
         let worked = worked_tree(&self.repo, &computed, &labels, style, OP)?;
+        batch.finish()?;
         // what the commit will need and may be refused for: asked before the files are written
         let author = if computed.is_clean() && !self.no_commit && worked.tree != head_tree {
             Some(super::commit::picked_author(&commit, OP)?)
@@ -609,7 +613,7 @@ impl<'a> Run<'a> {
                     let message = not_ended(&super::why(&error));
                     return Ok(Step::Stopped { kind: CherryPickStop::Other, paths: Vec::new(), message });
                 }
-                let _ = std::fs::remove_file(git_dir.join("MERGE_MSG"));
+                self.notices.extend(super::state_files::end_message(&git_dir, "MERGE_MSG", "cherry-pick"));
                 Ok(Step::Committed)
             }
             Err(error) => match hook_failed(&error) {
@@ -1095,7 +1099,8 @@ pub(crate) fn cherry_pick(
     let original = run.head;
     let outcome = run.run_picks(original, &picked, picked.len() > 1, false, false)?;
     if matches!(outcome, Outcome::Done) && picked.len() > 1 {
-        let _ = std::fs::remove_dir_all(run.repo.path().join("sequencer"));
+        let left = super::state_files::end_sequence(run.repo.path());
+        run.notices.extend(left);
     }
     let summary = run.summary();
     let created = run.created_texts();
@@ -1403,6 +1408,7 @@ fn step(
                     || is_other_pick(&error)
                     || super::partial_write(&error).is_some()
                     || super::lock_held(&error).is_some()
+                    || bring::ends_with_a_list(&error)
                 {
                     return error;
                 }
@@ -1465,8 +1471,7 @@ fn step(
         return Err(git_error(text, 128));
     } else {
         // the person committed the pick themselves, or it commits nothing; what is staged now must be nothing
-        let mut index = run.repo.index()?;
-        index.read(true)?;
+        let index = run.repo.read_index()?;
         if index.has_conflicts() {
             let mut text = "error: Cherry-picking is not possible because you have unmerged files.".to_string();
             if run.repo.config()?.get_bool("advice.resolveConflict").unwrap_or(true) {
@@ -1479,7 +1484,7 @@ fn step(
             return Err(git_error(text, 128));
         }
         let head_tree = run.head_tree()?;
-        if !staged_paths(&run.repo, head_tree)?.is_empty() {
+        if !staged_in(&run.repo, &index, head_tree)?.is_empty() {
             return Err(git_error(
                 "error: your local changes would be overwritten by cherry-pick.\nhint: commit your changes or stash \
                  them to proceed.\nfatal: cherry-pick failed",
@@ -1512,7 +1517,7 @@ fn step(
         picked.map_err(|error| with_notices(error, &run.notices))?
     };
     if matches!(outcome, Outcome::Done) {
-        let _ = std::fs::remove_dir_all(git_dir.join("sequencer"));
+        run.notices.extend(super::state_files::end_sequence(&git_dir));
     }
     let created = created_since(&run.repo, Some(start), run.head);
     let summary = run.summary();
@@ -1560,13 +1565,14 @@ fn clear_pick_files(git_dir: &Path) {
 // ------------------------------------------------------------------------------------------------------- abort
 
 /// `git cherry-pick --abort`: back to where the sequence began (several commits) or to HEAD (one commit). Returns what Git
-/// warns of: the files left as they are, or that nothing was taken back.
+/// warns of: the files left as they are, or that nothing was taken back. One run of [`bring::rounds`].
 pub(crate) fn abort_cherry_pick(
     git: &Git,
     location: &RepositoryLocation,
     seen: Option<&CherryPickState>,
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
+    round: bring::Round<'_>,
 ) -> Result<Vec<String>> {
     cancel.check()?;
     let git_dir = location.git_directory.clone();
@@ -1583,8 +1589,7 @@ pub(crate) fn abort_cherry_pick(
         });
     }
     let options = CherryPickOptions { record_origin: false, no_commit: false, mainline: None };
-    let mut run =
-        super::declined::before_any_change(Run::open(git, location, &options, progress, cancel, bring::Round::ONLY))?;
+    let mut run = super::declined::before_any_change(Run::open(git, location, &options, progress, cancel, round))?;
     run.seen = seen;
     let target = if sequenced {
         let original = start_of_sequence(&run.repo, &git_dir)?;
@@ -1628,8 +1633,7 @@ pub(crate) fn abort_cherry_pick(
 /// [`super::abort::staged_lost_with_pick`] and [`super::abort::edited_lost_with_pick`] for a checkout.
 pub(crate) fn lost(git: &Git, location: &RepositoryLocation) -> Result<LostWithPick> {
     let repo = super::open_for_write(git, location, OP)?;
-    let mut index = repo.index().map_err(|e| super::fatal(&e))?;
-    index.read(true).map_err(|e| super::fatal(&e))?;
+    let index = repo.read_index().map_err(|e| super::fatal(&e))?;
     Ok(LostWithPick {
         staged: super::abort::staged_lost_with_pick(&repo, &index)?,
         in_conflict: super::abort::edited_lost_with_pick(git, &repo, &index)?,
@@ -1670,6 +1674,7 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
         target,
         progress: run.progress,
         cancel: run.cancel,
+        round: run.round,
     };
     super::state_files_free(repo.path(), "abort or skip the cherry-pick", &["ORIG_HEAD"])?;
     // (asked before, too; now nothing gets in between: a file saved from here on is not what was taken over)

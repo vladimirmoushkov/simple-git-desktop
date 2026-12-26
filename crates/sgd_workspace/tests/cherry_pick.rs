@@ -11,10 +11,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use gpui::{AppContext as _, TestAppContext};
-use sgd_workspace::commands::{CommandRegistry, cherry_pick_commands as ids};
+use sgd_workspace::commands::{CommandRegistry, cherry_pick_commands as ids, merge_commands};
 use sgd_workspace::dialogs::{AnyDialog, ConfirmationDialog, DialogModel};
 use sgd_workspace::workflow::{
-    CherryPickActions, CherryPickBanner, CherryPickDialog, CherryPickStepKind, CommitItem, HistoryBranch, WorkspaceView,
+    AbortMergeDialog, CherryPickActions, CherryPickBanner, CherryPickDialog, CherryPickStepKind, CommitItem,
+    HistoryBranch, WorkspaceView,
 };
 
 use common::{Harness, Sandbox, pump, run};
@@ -1546,4 +1547,275 @@ fn an_error_that_names_the_stash_asks_no_question(cx: &mut TestAppContext) {
     assert!(named.to_string().contains("safe in the stash “Mine”"), "{named}");
     assert!(sgd_core::needs_sign_in(&named).is_none());
     assert_eq!(named.chain().count(), 1, "no cause survives: {named:#}");
+}
+
+fn labels(h: &Harness, cx: &mut TestAppContext) -> Vec<String> {
+    h.operations.read_with(cx, |o, _| o.notice_actions().iter().map(|action| action.label.to_string()).collect())
+}
+
+/// Presses the button of the notice.
+fn press(h: &Harness, cx: &mut TestAppContext, label: &'static str) {
+    let operations = h.operations.clone();
+    let window = cx.add_empty_window();
+    window.update(|window, cx| operations.update(cx, |tracker, cx| tracker.run_notice_action(label, window, cx)));
+}
+
+/// After "Stash and cherry-pick" that stopped, the changes can't come back while the pick is in progress: the button is
+/// there once it has been continued, skipped or aborted.
+#[gpui::test]
+fn the_end_of_a_stopped_pick_offers_to_bring_the_changes_back(cx: &mut TestAppContext) {
+    for way in ["continue", "skip", "abort"] {
+        let sandbox = Sandbox::new(&format!("cp_bring_{way}"));
+        let checkout = sandbox.repository("bring", &[("f.txt", "one\n"), ("g.txt", "one\n")]);
+        run(&checkout, &["switch", "--quiet", "-c", "side"]);
+        sandbox.write(&checkout, "f.txt", "side\n");
+        run(&checkout, &["commit", "--quiet", "-am", "Clash"]);
+        run(&checkout, &["switch", "--quiet", "main"]);
+        sandbox.write(&checkout, "f.txt", "main\n");
+        run(&checkout, &["commit", "--quiet", "-am", "Main"]);
+        sandbox.write(&checkout, "g.txt", "mine\n");
+        let h = Harness::open(cx, &checkout);
+        attach_header(&h.shell, cx);
+        show_branch(&h, cx, "side", true);
+        select(&h, cx, &["Clash"]);
+        open_dialog(&h, cx);
+        accept_open(&h, cx);
+        wait_notice(&h, cx, "Cherry-pick stopped: 1 file has conflicts · changes stashed");
+        wait_idle(&h, cx);
+        assert_eq!(labels(&h, cx), Vec::<String>::new(), "{way}: not while the pick is in the way");
+        let banner = banner(&h, cx);
+        if way == "continue" {
+            sandbox.write(&checkout, "f.txt", "both\n");
+            run(&checkout, &["add", "f.txt"]);
+            refresh_and_wait(&h, cx);
+            assert!(pump(cx, |cx| banner.read_with(cx, |banner, _| banner.can_continue())));
+            assert!(execute(&h, cx, ids::CONTINUE));
+        } else if way == "skip" {
+            assert!(pump(cx, |cx| banner.read_with(cx, |banner, _| banner.is_visible())));
+            assert!(execute(&h, cx, ids::SKIP));
+        } else {
+            assert!(pump(cx, |cx| banner.read_with(cx, |banner, _| banner.is_visible())));
+            assert!(execute(&h, cx, ids::ABORT));
+            h.wait_dialog::<ConfirmationDialog>(cx);
+            let dialog = h.dialog::<ConfirmationDialog>(cx).unwrap();
+            assert!(pump(cx, |cx| dialog.read_with(cx, |dialog, _| !dialog.waiting)));
+            accept_open(&h, cx);
+        }
+        assert!(
+            pump(cx, |cx| labels(&h, cx).iter().any(|label| label == "Bring them back")),
+            "{way}: {:?}",
+            h.notice(cx)
+        );
+        wait_idle(&h, cx);
+        press(&h, cx, "Bring them back");
+        assert!(pump(cx, |_| run(&checkout, &["stash", "list"]).is_empty()), "{way}: {:?}", h.notice(cx));
+        wait_idle(&h, cx);
+        assert_eq!(std::fs::read_to_string(checkout.join("g.txt")).unwrap(), "mine\n", "{way}");
+    }
+}
+
+/// The pick did not happen and the changes could not come back by themselves (a file appeared meanwhile): the button.
+#[gpui::test]
+fn changes_that_stay_in_the_stash_have_a_button(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_bring_kept");
+    let (port, asked) = large_file_server(LargeServer::Stalls);
+    let main = large_pick(&sandbox, port, false);
+    let before = as_left(&main);
+    let h = Harness::open(cx, &main);
+    attach_header(&h.shell, cx);
+    let changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (flag, meanwhile) = (changed.clone(), main.join("meanwhile.txt"));
+    std::thread::spawn(move || {
+        while !asked.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::fs::write(meanwhile, "x\n").unwrap();
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let _cancel = cancel_once_asked(&h.operations, cx, changed, "ick");
+    stash_and_pick(&h, cx);
+    assert!(pump(cx, |cx| labels(&h, cx) == ["Bring them back"]), "{:?}", h.notice(cx));
+    wait_idle(&h, cx);
+    assert!(h.notice(cx).unwrap().starts_with("Cancelled. Your changes are in the stash"));
+    press(&h, cx, "Bring them back");
+    assert!(pump(cx, |_| run(&main, &["stash", "list"]).is_empty()), "{:?}", h.notice(cx));
+    wait_idle(&h, cx);
+    std::fs::remove_file(main.join("meanwhile.txt")).unwrap();
+    assert_eq!(as_left(&main), before);
+}
+
+/// A file in conflict edited while the question of Skip or Abort is open: nothing is done, and the question comes again
+/// with the file.
+#[gpui::test]
+fn a_file_in_conflict_edited_under_the_question_is_asked_about_again(cx: &mut TestAppContext) {
+    for way in [ids::SKIP, ids::ABORT] {
+        let sandbox = Sandbox::new("cp_lost_edited");
+        let checkout = sandbox.repository("edited", &[("f.txt", "one\n")]);
+        run(&checkout, &["switch", "--quiet", "-c", "side"]);
+        sandbox.write(&checkout, "f.txt", "side\n");
+        run(&checkout, &["commit", "--quiet", "-am", "Clash"]);
+        run(&checkout, &["switch", "--quiet", "main"]);
+        sandbox.write(&checkout, "f.txt", "main\n");
+        run(&checkout, &["commit", "--quiet", "-am", "Main"]);
+        let stopped = common::command().current_dir(&checkout).args(["cherry-pick", "side"]).output().unwrap();
+        assert!(!stopped.status.success(), "the pick should stop");
+        sandbox.write(&checkout, "staged.txt", "x\n");
+        run(&checkout, &["add", "staged.txt"]);
+        let h = Harness::open(cx, &checkout);
+        let banner = banner(&h, cx);
+        assert!(pump(cx, |cx| banner.read_with(cx, |banner, _| banner.is_visible())));
+        wait_idle(&h, cx);
+        let ready = |cx: &mut TestAppContext| {
+            h.wait_dialog::<ConfirmationDialog>(cx);
+            let dialog = h.dialog::<ConfirmationDialog>(cx).unwrap();
+            assert!(pump(cx, |cx| dialog.read_with(cx, |dialog, _| !dialog.waiting)));
+            dialog
+        };
+        assert!(execute(&h, cx, way));
+        let dialog = ready(cx);
+        // Git wrote the conflict and nobody touched it: not listed.
+        dialog.read_with(cx, |dialog, _| {
+            assert_eq!((dialog.target.as_deref(), dialog.also.is_none()), (Some("staged.txt"), true), "{way}");
+        });
+        sandbox.write(&checkout, "f.txt", "resolved meanwhile\n");
+        accept_open(&h, cx);
+        assert!(
+            pump(cx, |cx| h.dialog::<ConfirmationDialog>(cx).is_some_and(|dialog| {
+                dialog.read_with(cx, |dialog, _| dialog.also.as_ref().is_some_and(|(_, files)| files == "f.txt"))
+            })),
+            "{way}: {:?}",
+            h.notice(cx)
+        );
+        assert!(checkout.join(".git/CHERRY_PICK_HEAD").exists(), "{way} went through");
+        assert_eq!(std::fs::read_to_string(checkout.join("f.txt")).unwrap(), "resolved meanwhile\n");
+        ready(cx);
+        accept_open(&h, cx);
+        assert!(pump(cx, |_| !checkout.join(".git/CHERRY_PICK_HEAD").exists()), "{way}: {:?}", h.notice(cx));
+        wait_idle(&h, cx);
+    }
+}
+
+/// A clone stopped by Git at a conflict in `big.bin`, without any large content: main has one large file and `side`
+/// another. `mains_large`: main's is the one the server is asked for, else side's.
+fn large_conflict(sandbox: &Sandbox, port: u16, command: &str, mains_large: bool) -> PathBuf {
+    let main = sandbox.repository("large", &[("README.md", "# readme\n")]);
+    sandbox.write(&main, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
+    run(&main, &["add", ".gitattributes"]);
+    run(&main, &["commit", "--quiet", "-m", "Large files"]);
+    // (no filter is set up yet, so the pointers are stored as they are written)
+    let pointer =
+        |id: &str, size: usize| format!("version https://git-lfs.github.com/spec/v1\noid sha256:{id}\nsize {size}\n");
+    let (wanted, other) = (pointer(LARGE_ID, LARGE.len()), pointer(MINE_ID, MINE.len()));
+    let (mains, sides) = if mains_large { (wanted, other) } else { (other, wanted) };
+    for (branch, content) in [("side", sides), ("main", mains)] {
+        if branch == "side" {
+            run(&main, &["switch", "--quiet", "-c", "side"]);
+        } else {
+            run(&main, &["switch", "--quiet", "main"]);
+        }
+        sandbox.write(&main, "big.bin", &content);
+        run(&main, &["add", "big.bin"]);
+        run(&main, &["commit", "--quiet", "-m", branch]);
+    }
+    let stopped = common::command().current_dir(&main).args([command, "side"]).output().unwrap();
+    assert!(!stopped.status.success(), "the premise: a conflict");
+    run(&main, &["remote", "add", "origin", &format!("http://127.0.0.1:{port}/r.git")]);
+    for (key, value) in [("filter.lfs.process", "git-lfs filter-process"), ("filter.lfs.required", "true")] {
+        run(&main, &["config", key, value]);
+    }
+    main
+}
+
+fn select_the_conflict(h: &Harness, cx: &mut TestAppContext) {
+    let changes = h.changes.clone();
+    assert!(pump(cx, |cx| changes.read_with(cx, |changes, _| changes.unstaged().iter().any(|item| item.is_conflict()))));
+    changes.update(cx, |changes, cx| {
+        let item = changes.unstaged().iter().find(|item| item.is_conflict()).cloned();
+        changes.select(item.as_ref(), cx);
+    });
+    wait_idle(h, cx);
+}
+
+/// Taking a side downloads the large file first; Cancel leaves the conflict and the selection as they were.
+#[gpui::test]
+fn taking_a_side_downloads_the_large_file_and_can_be_cancelled(cx: &mut TestAppContext) {
+    for (name, mode) in [("gives", LargeServer::Gives), ("stalls", LargeServer::Stalls)] {
+        let sandbox = Sandbox::new(&format!("cp_take_{name}"));
+        let (port, asked) = large_file_server(mode);
+        let main = large_conflict(&sandbox, port, "merge", false);
+        let held = std::fs::read(main.join("big.bin")).unwrap();
+        let h = Harness::open(cx, &main);
+        select_the_conflict(&h, cx);
+        let _cancel =
+            (mode == LargeServer::Stalls).then(|| cancel_once_asked(&h.operations, cx, asked, "version for big.bin"));
+        assert!(execute(&h, cx, ids::USE_THEIRS));
+        if mode == LargeServer::Gives {
+            wait_notice(&h, cx, "Resolved big.bin");
+            wait_idle(&h, cx);
+            assert_eq!(std::fs::read_to_string(main.join("big.bin")).unwrap(), LARGE);
+            assert_eq!(run(&main, &["ls-files", "--unmerged"]), "");
+        } else {
+            wait_notice(&h, cx, "Cancelled. Nothing was changed.");
+            wait_idle(&h, cx);
+            assert!(!h.operations.read_with(cx, |o, _| o.has_error()));
+            assert_eq!(std::fs::read(main.join("big.bin")).unwrap(), held);
+            assert_ne!(run(&main, &["ls-files", "--unmerged"]), "");
+            let changes = h.changes.clone();
+            assert!(changes.read_with(cx, |changes, _| changes.selected().is_some_and(|item| item.path == "big.bin")));
+        }
+    }
+}
+
+/// An Abort that has to download a large file first shows it with Cancel. A server that wants a sign-in does not keep
+/// the person in the conflict: the pointer is there, and the notice says why.
+#[gpui::test]
+fn abort_downloads_the_large_file_first_and_can_be_cancelled(cx: &mut TestAppContext) {
+    for command in ["cherry-pick", "merge"] {
+        for (name, mode) in
+            [("gives", LargeServer::Gives), ("stalls", LargeServer::Stalls), ("sign_in", LargeServer::SignIn)]
+        {
+            let case = format!("{command}, {name}");
+            let sandbox = Sandbox::new(&format!("cp_abort_{command}_{name}"));
+            let (port, asked) = large_file_server(mode);
+            let main = large_conflict(&sandbox, port, command, true);
+            let held = std::fs::read(main.join("big.bin")).unwrap();
+            let pending = main.join(".git").join(if command == "merge" { "MERGE_HEAD" } else { "CHERRY_PICK_HEAD" });
+            let h = Harness::open(cx, &main);
+            attach_header(&h.shell, cx);
+            let abort = if command == "merge" { merge_commands::ABORT } else { ids::ABORT };
+            assert!(
+                pump(cx, |cx| registry(&h, cx).read_with(cx, |commands, cx| commands.can_execute(abort, cx))),
+                "{case}"
+            );
+            wait_idle(&h, cx);
+            let _cancel = (mode == LargeServer::Stalls).then(|| cancel_once_asked(&h.operations, cx, asked, "Abort"));
+            assert!(execute(&h, cx, abort));
+            if command == "merge" {
+                h.wait_dialog::<AbortMergeDialog>(cx);
+                let dialog = h.dialog::<AbortMergeDialog>(cx).unwrap();
+                assert!(pump(cx, |cx| dialog.read_with(cx, |dialog, cx| dialog.can_accept(cx))));
+            } else {
+                h.wait_dialog::<ConfirmationDialog>(cx);
+                let dialog = h.dialog::<ConfirmationDialog>(cx).unwrap();
+                assert!(pump(cx, |cx| dialog.read_with(cx, |dialog, _| !dialog.waiting)));
+            }
+            accept_open(&h, cx);
+            match mode {
+                LargeServer::Stalls => wait_notice(&h, cx, "Abort cancelled. Nothing was changed."),
+                _ => assert!(pump(cx, |_| !pending.exists()), "{case}: {:?}", h.notice(cx)),
+            }
+            wait_idle(&h, cx);
+            let said = h.notice(cx).unwrap_or_default();
+            if mode == LargeServer::Gives {
+                assert_eq!(std::fs::read_to_string(main.join("big.bin")).unwrap(), LARGE, "{case}");
+                assert!(said.contains("aborted"), "{case}: {said}");
+            } else if mode == LargeServer::SignIn {
+                assert!(said.contains("asks for a sign-in") && said.contains("Download LFS files"), "{case}: {said}");
+                assert!(std::fs::read_to_string(main.join("big.bin")).unwrap().contains(LARGE_ID), "{case}");
+            } else {
+                assert!(pending.exists(), "{case}");
+                assert_eq!(std::fs::read(main.join("big.bin")).unwrap(), held, "{case}");
+            }
+        }
+    }
 }

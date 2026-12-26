@@ -61,10 +61,11 @@ pub fn target_box(text: impl Into<SharedString>, palette: &Palette) -> gpui::Div
         .child(a11y::text(text_id("target", &text), text))
 }
 
-/// [`target_box`] for several targets, one a line: a long one is cut in the middle, so that each stays a line.
+/// [`target_box`] for several targets, one a line: a long one is cut in the middle, so that each stays a line; a
+/// file name stays whole where it fits, so that paths of one folder can be told apart.
 fn target_list(text: SharedString, palette: &Palette) -> gpui::Div {
     let lines = text.split('\n').map(|line| {
-        let line = middle_text(line.to_string(), palette.text).family(crate::assets::MONO_FONT).size(12.5);
+        let line = middle_text(line.to_string(), palette.text).path().family(crate::assets::MONO_FONT).size(12.5);
         div().flex().flex_row().min_w(px(0.)).child(line)
     });
     div()
@@ -75,17 +76,26 @@ fn target_list(text: SharedString, palette: &Palette) -> gpui::Div {
         .child(div().id(text_id("target", &text)).a11y(A11y::text(text.clone())).flex().flex_col().children(lines))
 }
 
-/// A message and, when there is one, its target: the body of a confirmation.
-pub fn confirmation(message: SharedString, target: Option<SharedString>, palette: &Palette) -> AnyElement {
+/// A message and, when there is one, its target: the body of a confirmation. `also`: a second message with its list.
+pub fn confirmation(
+    message: SharedString,
+    target: Option<SharedString>,
+    also: Option<(SharedString, SharedString)>,
+    palette: &Palette,
+) -> AnyElement {
+    let list = |target: SharedString| match target.contains('\n') {
+        true => target_list(target, palette),
+        false => target_box(target, palette),
+    };
+    let (more, more_list) = also.unzip();
     div()
         .flex()
         .flex_col()
         .gap(px(10.))
         .child(div().child(a11y::text("message", message)))
-        .children(target.filter(|target| !target.is_empty()).map(|target| match target.contains('\n') {
-            true => target_list(target, palette),
-            false => target_box(target, palette),
-        }))
+        .children(target.filter(|target| !target.is_empty()).map(list))
+        .children(more.map(|more| div().child(a11y::text("also", more))))
+        .children(more_list.map(list))
         .into_any_element()
 }
 

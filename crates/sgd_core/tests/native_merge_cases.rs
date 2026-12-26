@@ -1368,6 +1368,38 @@ fn merge_or_pick(dir: &Path, main: &str, side: &str, pick: bool) -> anyhow::Resu
     }
 }
 
+/// The files are written and then `AUTO_MERGE`, or the branch of a fast-forward, cannot be: the message says what was changed.
+#[test]
+fn a_merge_that_stops_after_its_files_says_that_they_were_written() {
+    let base = [("a.txt", "a\n"), ("b.txt", "b\n")];
+    for (case, ours, pick) in [
+        ("merge", vec![("a.txt", Some("ours\n"))], false),
+        ("pick", vec![("a.txt", Some("ours\n"))], true),
+        ("fast-forward", vec![], false),
+    ] {
+        let (_sandbox, dir, o, t) =
+            history_of_trees("stops_after_files", false, &base, &ours, &[("b.txt", Some("theirs\n"))]);
+        let forward = ours.is_empty();
+        // (`history_of_trees` commits both sides on the base)
+        let main = if forward { git_ok(&dir, &["rev-parse", &format!("{t}^")]).trim().to_string() } else { o };
+        git_ok(&dir, &["checkout", "-q", "-f", "-B", "main", &main]);
+        git_ok(&dir, &["branch", "-q", "side", &t]);
+        // a folder that is not empty stands where the file belongs
+        let blocked = git_dir(&dir).join(if forward { "logs/refs/heads/main" } else { "AUTO_MERGE" });
+        if blocked.is_file() {
+            std::fs::remove_file(&blocked).unwrap();
+        }
+        write(&blocked, "in/the/way", "x");
+        let error = merge_or_pick(&dir, &main, &t, pick).expect_err(case);
+        let said = format!("{error:#}");
+        assert_eq!(read(&dir, "b.txt"), "theirs\n", "{case}: {said}");
+        assert_eq!(git_ok(&dir, &["rev-parse", "main"]).trim(), main, "{case}: {said}");
+        assert!(sgd_core::native_write::partial_write(&error).is_some(), "{case}: {said}");
+        let words = if forward { "the files and the index are already" } else { "The files were written" };
+        assert!(said.contains(words), "{case}: {said}");
+    }
+}
+
 /// The loose object of `id` in the repository at `dir`.
 fn loose(dir: &Path, id: &str) -> std::path::PathBuf {
     git_dir(dir).join("objects").join(&id[..2]).join(&id[2..])

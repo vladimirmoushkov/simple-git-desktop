@@ -590,3 +590,55 @@ fn a_new_repository_and_a_clone_are_shared_from_the_start() {
     }
     assert!(different.is_empty(), "{} modes differ:\n{}", different.len(), different.join("\n"));
 }
+
+/// git-lfs gives the rights of the setting and none of the umask's; Git adds them.
+#[test]
+fn the_objects_of_git_lfs_have_its_modes() {
+    let _one = UMASK.lock().unwrap_or_else(|held| held.into_inner());
+    let sandbox = common::Sandbox::new("shared_lfs");
+    let global = global_file("[gc]\n\tauto = 0\n");
+    let mut different = Vec::new();
+    for (value, mask) in [
+        ("umask", 0o027),
+        ("group", 0o022),
+        ("group", 0o077),
+        ("all", 0o077),
+        ("0660", 0o022),
+        ("0640", 0o022),
+        ("0600", 0o022),
+    ] {
+        let [theirs, ours] = ["git", "ours"].map(|side| {
+            let place = sandbox.path(&[side]);
+            let _ = std::fs::remove_dir_all(&place);
+            std::fs::create_dir_all(&place).unwrap();
+            with_umask(mask, || {
+                ok(&place, &global, &["init", "-q", "-b", "main"]);
+                for (key, set) in [("clean", "git-lfs clean -- %f"), ("smudge", "git-lfs smudge -- %f")] {
+                    ok(&place, &global, &["config", &format!("filter.lfs.{key}"), set]);
+                }
+                ok(&place, &global, &["config", "core.sharedRepository", value]);
+                write(&place, ".gitattributes", "*.bin filter=lfs -text\n");
+                write(&place, "a.bin", &"large\n".repeat(1000));
+                if side == "git" {
+                    ok(&place, &global, &["add", "."]);
+                } else {
+                    let git = engine(&global);
+                    let at = git.open(&place).unwrap();
+                    let paths = git.status(&at).unwrap().changes;
+                    git.stage(&at, &paths).unwrap();
+                }
+            });
+            modes(&place.join(".git").join("lfs"))
+        });
+        let names = |side: &Modes| side.keys().filter(|name| name.starts_with("objects")).cloned().collect::<Vec<_>>();
+        assert_eq!((names(&theirs), names(&ours).len()), (names(&ours), 4), "{value}, {mask:03o}");
+        for (name, (mode, _)) in &theirs {
+            if let Some((mine, _)) = ours.get(name)
+                && mine != mode
+            {
+                different.push(format!("{value}, {mask:03o}: {name}: git-lfs {mode:o}, ours {mine:o}"));
+            }
+        }
+    }
+    assert!(different.is_empty(), "{}", different.join("\n"));
+}

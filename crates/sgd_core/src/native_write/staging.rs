@@ -113,9 +113,48 @@ fn zero_entry(path: &str, mode: u32, id: git2::Oid) -> IndexEntry {
     }
 }
 
+thread_local! {
+    /// Where [`lower_bound`] ended last. Only a place to begin at: it may be wrong, or of another index.
+    static NEAR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// First position whose path is not before `key` (entries are sorted by path, then stage).
+///
+/// The paths of a request are asked for in the index's order, several times each. So the search begins where the last one
+/// ended and goes away from there in steps that double, until it has the place between two entries that it looked at.
 fn lower_bound(index: &Index, key: &[u8]) -> usize {
+    let found = lower_bound_from(index, key, NEAR.get());
+    NEAR.set(found);
+    found
+}
+
+fn lower_bound_from(index: &Index, key: &[u8], near: usize) -> usize {
+    let is_before = |at: usize| index.cmp_path_at(at, key).is_some_and(std::cmp::Ordering::is_lt);
+    let near = near.min(index.len());
+    // everything below `low` is before `key`, nothing from `high` on is
     let (mut low, mut high) = (0, index.len());
+    let mut step = 1;
+    if near < high && is_before(near) {
+        low = near + 1;
+        while low + step <= high {
+            if !is_before(low + step - 1) {
+                high = low + step - 1;
+                break;
+            }
+            low += step;
+            step *= 2;
+        }
+    } else {
+        high = near;
+        while step <= high {
+            if is_before(high - step) {
+                low = high - step + 1;
+                break;
+            }
+            high -= step;
+            step *= 2;
+        }
+    }
     while low < high {
         let middle = (low + high) / 2;
         if index.cmp_path_at(middle, key).is_some_and(std::cmp::Ordering::is_lt) {
@@ -1872,13 +1911,13 @@ pub fn stage(
 
 // ------------------------------------------------------------------------------------------------ unstage
 
-/// The blobs and pointers of HEAD's tree at `path` (a file, or everything below a folder): `(path, mode, id)`.
 /// Whether the index holds exactly one entry for `name`, at stage 0, with HEAD's mode and id.
 fn equals_head(index: &Index, name: &str, mode: u32, id: git2::Oid) -> bool {
     let named = entries_named(index, name);
     named.len() == 1 && entry_stage(&named[0]) == 0 && named[0].mode == mode && named[0].id == id
 }
 
+/// The blobs and pointers of HEAD's tree at `path` (a file, or everything below a folder): `(path, mode, id)`.
 fn tree_entries_at(repo: &Repository, tree: &git2::Tree<'_>, path: &str) -> Result<Vec<(String, u32, git2::Oid)>> {
     let found = match tree.get_path(Path::new(path)) {
         Ok(found) => found,
@@ -2303,6 +2342,29 @@ mod tests {
         assert!(closed.holds("in/close\u{301}/a") && closed.holds("in/clos\u{e9}/deeper/a"));
         assert!(!closed.holds("in/clos\u{e9}") && !closed.holds("in/close/a"));
         assert!(!Closed::new(listed.into_iter(), false).holds("in/close\u{301}/a"));
+    }
+
+    /// A search in the index finds the same place wherever it begins.
+    #[test]
+    fn a_place_in_the_index_does_not_depend_on_where_the_search_begins() {
+        for count in [0usize, 1, 2, 3, 7, 40] {
+            let mut index = Index::new().unwrap();
+            let id = git2::Oid::hash_object(ObjectType::Blob, b"x").unwrap();
+            for n in 0..count {
+                // (every third path has the three sides of a conflict)
+                for stage in if n % 3 == 2 { 1..4u16 } else { 0..1 } {
+                    let entry = zero_entry(&format!("f{:02}", 2 * n + 1), 0o100644, id);
+                    index.add(&IndexEntry { flags: stage << 12, ..entry }).unwrap();
+                }
+            }
+            for asked in 0..2 * count + 2 {
+                let key = format!("f{asked:02}");
+                let place = index.iter().filter(|entry| entry.path.as_slice() < key.as_bytes()).count();
+                for near in 0..index.len() + 3 {
+                    assert_eq!(lower_bound_from(&index, key.as_bytes(), near), place, "{key} of {count} from {near}");
+                }
+            }
+        }
     }
 
     #[test]

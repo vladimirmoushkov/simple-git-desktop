@@ -4,6 +4,11 @@
 
 ### Added
 
+- "Download LFS files" in the sync menu, and as a button in the status row while files have only their Git LFS pointer.
+- A new worktree and a submodule get their Git LFS files, without the git-lfs program, with progress and Cancel. They are downloaded before the worktree or its branch is made; when a file can't be had, no worktree is made, and a submodule that was there stays as it was.
+- In a repository that a group shares (`core.sharedRepository`), the Git LFS files that the app stores or downloads can be used by the group too.
+- After a "Stash and cherry-pick" that stopped, the status row has a button "Bring them back" once the changes can come back.
+- In a sparse checkout, marking a conflict as resolved whose file is not there asks first: the file is then recorded as deleted.
 - Stashing changes takes changed and new Git LFS files along, without the git-lfs program: their contents go into the repository's Git LFS store first, and the status row shows how far it is and offers Cancel. Before, the stash was refused.
 - Stashed changes that come back after a switch or a cherry-pick that did not happen download their large files with progress and a Cancel of their own.
 - A cherry-pick, its Continue and its Skip ask for a sign-in when the server of their large files wants one, and go on where they were.
@@ -39,7 +44,9 @@
 - A push, and a fetch or clone from a folder, with the built-in engine finds the objects of a long history faster: what a pack's deltas need is kept until something newer needs the room.
 - A push, and a fetch or clone from a folder, with the built-in engine reads each folder of the history once: the list of what has to go is ready sooner and needs a quarter of the memory in a large repository.
 - A push of objects that are not in a pack yet is quicker with the built-in engine: several threads read them at the same time.
+- Cloning a repository with many tags is quicker with the built-in engine.
 - A small push from a repository with many tags is quicker with the built-in engine: 0.03 s instead of 0.18 with 20,000 tags.
+- A push with the built-in engine to a repository that has many tags or branches on different commits is much faster: into a local folder with 20,000 tags, one commit takes 0.8 s instead of 3.9 (Git: 0.7).
 - A push of many changed files to a repository in a folder is quicker with the built-in engine: its pack is taken in by several threads there, as with a fetch. `pack.threads` is followed.
 - A push from a repository whose commits are already packed is a little quicker with the built-in engine: files that go out as they are stored are no longer compared again with those that have to be compressed anew.
 - A push with the built-in engine, and a fetch from a folder, no longer send files again that the other side has from the commit a merged branch started from: 50 pushes in a row from a history with many merges sent 8.5 MB instead of 13.9.
@@ -58,10 +65,14 @@
 - Removing a worktree with a large ignored folder is faster: on Windows each folder being emptied is held open (so it cannot be swapped for a link meanwhile) and its files are removed in parallel. 20,000 ignored files take about 0.7-0.8 of the time `git worktree remove` takes.
 - Removing a worktree with many tracked files is faster with the built-in engine: 20,000 files took 364 ms instead of 664 on Linux (Git: 264). For a few hundred files nothing changes.
 - A cherry-pick is refused, with nothing changed, when another program stages a file in the moment before it locks the index. Before, it went on beside the staged file.
+- Merging and cherry-picking are faster in a large repository: the index is read once instead of up to three times, and what it remembers of its folders says whether anything is staged (100,000 files, one changed: a merge 424 to 196 ms, a pick 244 to 170; in a sparse checkout 462 to 211 and 350 to 188).
+- A merge refuses a change that another program stages while the merge begins. Before, that change went into the index of the merge without a word.
 - Picking several commits is faster in a large repository: the next pick starts from the index as the last one left it, once the file is seen to hold the same bytes.
 - Large repositories with deep folders: the index is read faster (100,000 files in folders six deep: 92 to 67 ms).
+- The index of a large repository is read faster: its checksum is made while the entries are read (100,000 files: 47 to 35 ms, in a SHA-256 repository 62 to 35). An index with a wrong checksum is refused as before.
 - When a switch, merge or cherry-pick is refused because an object cannot be read, the message says whether its file is damaged, or which file or folder cannot be opened. Before, it said that the object is not in the repository.
-- A commit of very many new files is faster (20,000 files: 249 to 106 ms). When the object of a staged file is missing or of the wrong type, the commit is refused as before, but now no object is left behind and the message names the whole path.
+- A merge in a large repository is faster: the index is read once less (100,000 files: 386 to 331 ms).
+- A commit of very many new files is faster (20,000 files: 237 to 90 ms). When the object of a staged file is missing or of the wrong type, the commit is refused as before, but now no object is left behind and the message names the whole path.
 - A conflict in a file that the last commit does not have cannot be unstaged any more, as with Git: the conflict was gone without a word.
 - Undoing a commit keeps the skip-worktree marks of files the commit did not change, and the record of resolved conflicts. Before, both were lost without a word. It is also faster (a commit of 5 files among 20,000: 49 to 26 ms).
 - Staging and unstaging very many files at once is much faster (staging 20,000 new files: 2.2 to 1.2 s; staging 60,000 whose contents were stored before: 12 to 2 s; unstaging 20,000: 0.9 to 0.1 s).
@@ -106,11 +117,34 @@
 
 ### Fixed
 
+- Stashing and applying a stash work in a sparse checkout. A change to a file outside it is brought back as a file, also where Git would leave it out and delete it with the stash, and a notice names it. Where Git would overwrite a file of yours, the app refuses and names it.
+- Switching to a branch without a submodule, and merging, pulling or cherry-picking its removal, works while the submodule is checked out: its folder stays with everything in it, as with Git, and a notice says so. Before, this was refused. Where a file would take the folder's place it is still refused, because the folder would be deleted.
+- Initializing or adding a submodule in a linked worktree makes a repository of its own for it, as Git does. It took over the one of the main worktree, where the submodule then showed no changes although files in it were edited.
+- Windows: a fetch, a clone or a push over http or https ends at the time limit when the server stops in the middle of a short answer. Before, it waited until it was cancelled.
+- Taking a side of a conflict and aborting a cherry-pick show the download of large files with Cancel.
+- Skip and Abort of a cherry-pick name the files in conflict whose edits they remove.
+- When the large files of a pull or a stash have arrived, the status row says "Finishing…" and offers no Cancel any more.
+- A fetch with the built-in engine from a shallow folder brings the branches it can, as with Git, and names those it leaves out because their history begins after what is here.
+- With the built-in engine, a branch that follows another local branch or a tag by its short name shows it as its upstream.
+- With the built-in engine, a fetch or push rule that Git can't read stops fetch, pull, push and a new branch beside any remote, as in Git, and the status row says which rule it is.
+- After a push with the built-in engine, a branch that one fetch rule names and another leaves out has no remote-tracking branch, as with Git.
+- Fetch with the built-in engine brings all tags of the remote when `pruneTags` is on, as Git does, also with `--no-tags` and without `prune`.
+- Fetch with the built-in engine refuses rules that would store two branches in one reference, as Git does, before anything is written.
+- Pull with the built-in engine works on a branch that follows none when the first fetch rule of its remote names one branch, as in Git: that branch is merged.
+- Fetch, pull and push into a local folder with the built-in engine take a branch that began behind another branch's tip, and its merge, also when the receiving repository lacks an old file there, as Git does. Before, they were refused, and in a large repository with a short history they took longer.
 - A push to a folder with a shallow or partial repository is refused, as with Git, when the folder lacks a part of the history that the branch needs.
 - A push to a folder at the same moment as somebody else's is refused, as with Git.
 - Pushing to a shallow repository over HTTP or SSH works.
 - With the built-in engine, clone, fetch, pull and push go on when a server or a proxy says "not yet" (HTTP 100 or 103) before its answer, and read an answer that ends with its connection. A large push that had arrived could end with "it may have arrived" before. When the answer to a large push is an error (HTTP 403, 413, 502), the message now says which.
 - Windows: discarding a new folder also removes a file that another program turns into a folder at the same moment. Before, the folder stayed, with a message.
+- With the built-in engine, a stash can be deleted or added again after the application was killed between the two files of the stash list. Every delete and every new stash was refused from then on.
+- With the built-in engine, the first stash of a repository can be made again after the application was killed while it made it. The list of stashes was refused as unusual; now it is empty, as with Git, and the next stash brings the first one back.
+- When a merge or a cherry-pick is done and one of the files that say it is in progress (`MERGE_HEAD`, `MERGE_MSG`, `.git/sequencer`) cannot be removed, the status row names the file and what follows. It was passed over without a word.
+- With the built-in engine, adding a submodule goes on after the application was killed while it did so: what was downloaded is used. When files were being written into the submodule's folder, the message names the folder to remove. What a killed add or initialize left in `.git/modules` is removed at the next try.
+- With the built-in engine, initializing a submodule goes on after the application was killed while it did so. It ended without a word, and the files that were missing showed as deleted, as with Git. When some files were written already, the message names the folder to remove.
+- With the built-in engine, a packed branch can be deleted after a killed program left `packed-refs.new` in the repository. The delete was refused until somebody removed the file.
+- An application killed while it makes a worktree no longer leaves an empty `commondir` file, with which `git fsck` and `git gc` stop in the whole repository.
+- A merge, pull or cherry-pick that stops after its files were written, because `AUTO_MERGE` or the branch could not be written, says that they were. The message named only the file that failed.
 - A long stash or branch name no longer pushes "Downloading large files" and its megabytes out of the status row.
 - A cherry-pick that stops between two commits says how many were picked.
 - With the built-in engine, a fetch, clone or push with a folder as the remote no longer fails when a symbolic branch there leads to no branch. It is left out, as with Git. A clone gets the right branch when the HEAD there leads to it over another name.
@@ -144,6 +178,8 @@
 - On Windows and macOS, Changes no longer shows a tracked file as deleted when the disk has its name with another capital of an accented letter (`É.txt` in the repository, `é.txt` on the disk): it is compared and staged as Git does, and the disk's name is listed as new, also as Git does.
 - On macOS, staging or unstaging a folder by the name the disk gives it, with its accents in pieces, takes the edited and new files in it.
 - On macOS, a submodule whose folder is given with its accents in pieces, as when it is pasted from the Finder, is added under the name with its accents in one piece.
+- On macOS, a branch, a remote and a worktree whose name is typed or pasted with its accents in pieces get the name that Git gives them: in one piece where `core.precomposeunicode` is on. A branch that is stored in pieces is deleted as a whole, also when it is packed.
+- On macOS, a push to a repository in a folder keeps the spelling of the branch's name, and a branch that is packed with its accents in pieces is found. A fetch or such a push that brings a branch with both spellings, which this disk has one file for, does not write one over the other.
 - A stash with new files, with the built-in engine, no longer removes a tracked file that the disk lists under another spelling than Git's (`É.txt` in the repository, `é.txt` on a disk that takes both for one): the disk is asked, and such a stash is refused with both names.
 - On macOS, a worktree with an accent in the name of a file can be deleted, and a switch that puts a file in the place of a folder with such a file is no longer refused. A stash with new files leaves an empty ignored folder with an accent in its name where it is.
 - On macOS, staging a folder and stashing with the built-in engine take a file whose accents the disk spells otherwise for the tracked one: it is no longer staged as deleted, and the stash is no longer refused.

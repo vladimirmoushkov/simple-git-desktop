@@ -37,6 +37,21 @@ pub(crate) struct Spec {
 }
 
 impl Spec {
+    /// The negative rule for one reference.
+    pub fn without(name: &str) -> Spec {
+        Spec { force: false, src: name.to_string(), dst: None, negative: true }
+    }
+
+    /// A fetch rule: `@` is HEAD there, and so is an empty left side when there is a right one.
+    pub fn of_fetch(text: &str) -> Option<Spec> {
+        let (mark, rest) = text.split_at(usize::from(text.starts_with(['+', '^'])));
+        match rest.split_once(':') {
+            Some(("" | "@", place)) if !place.is_empty() => Spec::parse(&format!("{mark}HEAD:{place}")),
+            None if rest == "@" => Spec::parse(&format!("{mark}HEAD")),
+            _ => Spec::parse(text),
+        }
+    }
+
     pub fn parse(text: &str) -> Option<Spec> {
         if let Some(rest) = text.strip_prefix('^') {
             // a negative refspec has a source only, which may contain one `*`
@@ -155,7 +170,8 @@ pub(crate) fn without_peeled(heads: &[RemoteRef]) -> Vec<&RemoteRef> {
 /// The names to ask the server for beside negative rules, which libgit2 does not know: what the rules, `merges` and the tags
 /// select and no negative rule leaves out. A tag on a branch that is left out is asked for all the same, as Git does (all
 /// of it in `tests/native_tracking_behaviour.rs`, `compare_arrivals`). `is_here` tells whether an object is there, `has_ref`
-/// whether a local reference is. `None` where nothing is left out: the rules can be asked for as they are.
+/// whether a local reference is. `None` where nothing is left out: the rules can be asked for as they are,
+/// if it need not be `by_name`.
 pub(crate) fn names_to_ask(
     specs: &[Spec],
     heads: &[RemoteRef],
@@ -163,12 +179,13 @@ pub(crate) fn names_to_ask(
     tags: TagMode,
     is_here: &dyn Fn(Oid) -> bool,
     has_ref: &dyn Fn(&str) -> bool,
+    by_name: bool,
 ) -> Option<Vec<String>> {
     let left_out = |name: &str| specs.iter().any(|spec| spec.excludes(name));
     let asked = |name: &str| selects(specs, merges, name) || (tags == TagMode::All && name.starts_with("refs/tags/"));
     let visible = without_peeled(heads);
     let (chosen, others): (Vec<&RemoteRef>, Vec<&RemoteRef>) = visible.into_iter().partition(|head| asked(&head.name));
-    if !chosen.iter().any(|head| left_out(&head.name)) {
+    if !by_name && !chosen.iter().any(|head| left_out(&head.name)) {
         return None;
     }
     let first = if tags == TagMode::Auto { first_tags(specs, heads, merges, is_here) } else { HashSet::new() };
@@ -179,7 +196,7 @@ pub(crate) fn names_to_ask(
 }
 
 /// Whether a rule or `merges` names this reference, left out or not.
-fn selects(specs: &[Spec], merges: &[&String], name: &str) -> bool {
+pub(crate) fn selects(specs: &[Spec], merges: &[&String], name: &str) -> bool {
     specs.iter().any(|spec| !spec.negative && spec.selects(name)) || merges.iter().any(|merge| *merge == name)
 }
 
@@ -242,24 +259,31 @@ fn targets_of_tags(heads: &[RemoteRef]) -> HashMap<&str, Oid> {
     heads.iter().filter_map(|head| head.name.strip_suffix("^{}").map(|name| (name, head.oid))).collect()
 }
 
-/// What the specs ask for, from the advertisement. `Err` is what Git says of a reference the remote does not have. `is_symbolic` tells whether a local reference is a symbolic one: a `*` never selects a remote
+/// What the specs ask for, from the advertisement. `Err` is what Git says of a reference the remote does not have, and of
+/// two that would be stored in one. `is_symbolic` tells whether a local reference is a symbolic one: a `*` never selects a remote
 /// reference for it, as with Git (`tests/native_fetch_unchanged.rs`), so `refs/remotes/<name>/HEAD` stays what it is when
 /// the remote has a branch `HEAD`.
 pub(crate) fn plan(
     specs: &[Spec],
+    merges: &[&String],
     heads: &[RemoteRef],
     tags: TagMode,
     is_symbolic: &dyn Fn(&str) -> bool,
 ) -> std::result::Result<Plan, String> {
     let visible = without_peeled(heads);
+    let mut comes_from: HashMap<String, String> = HashMap::new();
     let negatives: Vec<&Spec> = specs.iter().filter(|spec| spec.negative).collect();
     let left_out = |name: &str| negatives.iter().any(|spec| spec.excludes(name));
     let mut plan = Plan::default();
     let mut seen_local = HashSet::new();
     // one entry per refspec that asks for the reference, as Git's reference map has: FETCH_HEAD holds a reference once for
     // each refspec that matches it (the later ones as `not-for-merge`)
-    let add_fetched = |plan: &mut Plan, head: &RemoteRef, local: Option<String>| {
-        plan.fetched.push(Fetched { source: head.name.clone(), oid: head.oid, local });
+    // (and one that is stored twice in one place by two of them is there once)
+    let mut stored: HashSet<(String, String)> = HashSet::new();
+    let mut add_fetched = |plan: &mut Plan, head: &RemoteRef, local: Option<String>| {
+        if local.as_ref().is_none_or(|local| stored.insert((head.name.clone(), local.clone()))) {
+            plan.fetched.push(Fetched { source: head.name.clone(), oid: head.oid, local });
+        }
     };
     for spec in specs.iter().filter(|spec| !spec.negative) {
         let mut matched = false;
@@ -276,6 +300,12 @@ pub(crate) fn plan(
             if spec.is_glob() && local.as_deref().is_some_and(is_symbolic) {
                 continue;
             }
+            if let Some(local) = &local
+                && let Some(other) = comes_from.insert(local.clone(), head.name.clone())
+                && other != head.name
+            {
+                return Err(format!("Cannot fetch both {other} and {} to {local}", head.name));
+            }
             add_fetched(&mut plan, head, local.clone());
             if let Some(local) = local
                 && seen_local.insert(local.clone())
@@ -285,6 +315,12 @@ pub(crate) fn plan(
         }
         if !matched && !spec.is_glob() {
             return Err(format!("couldn't find remote ref {}", spec.src));
+        }
+    }
+    // (what the branch follows and no rule brings; a tag comes once more with the tags)
+    for merge in merges {
+        if let Some(head) = visible.iter().find(|head| head.name == **merge) {
+            add_fetched(&mut plan, head, None);
         }
     }
     if tags == TagMode::All {
@@ -583,12 +619,12 @@ pub(crate) fn apply(
         &sound
     };
     let common = repo.commondir().to_path_buf();
-    let folds = packed::ignores_case(repo);
+    let (folds, merges) = (packed::ignores_case(repo), packed::merges_names(repo));
     // The names there are, by their folded form: what a new name could be confused with.
     let mut known: std::collections::HashMap<String, std::collections::HashSet<String>> = Default::default();
-    if folds {
+    if merges {
         let mut note = |name: &str| {
-            known.entry(name.to_lowercase()).or_default().insert(name.to_string());
+            known.entry(packed::file_key(name, folds)).or_default().insert(name.to_string());
         };
         for update in updates {
             note(&update.local);
@@ -609,7 +645,15 @@ pub(crate) fn apply(
             }
         }
     }
-    let confusable = |name: &str| folds && known.get(&name.to_lowercase()).is_some_and(|names| names.len() > 1);
+    let confusable =
+        |name: &str| merges && known.get(&packed::file_key(name, folds)).is_some_and(|names| names.len() > 1);
+    // the only name of its kind that is fetched, whose file has the other spelling of an accent: the disk finds it for this one
+    let is_its_file = |name: &str| {
+        !name.is_ascii()
+            && crate::same_names::both_accents()
+            && !updates.iter().any(|other| other.local != name && crate::same_names::is_one_file(&other.local, name))
+            && crate::ref_store::stored_alike(&common, name).is_ok_and(|stored| !stored.is_empty())
+    };
     let mut unkept: Vec<String> = Vec::new();
     let mut by_libgit2: Vec<&Update> = Vec::new();
     let mut by_file: Vec<&Update> = Vec::new();
@@ -623,7 +667,8 @@ pub(crate) fn apply(
             match packed::loose_file(&common, &update.local) {
                 // its own loose file: libgit2 writes it (and the other capitalisation goes to `packed-refs`)
                 Some(true) => by_libgit2.push(update),
-                // the file of another capitalisation answers for this name: it cannot be kept here
+                Some(false) if is_its_file(&update.local) => by_libgit2.push(update),
+                // the file of another spelling answers for this name: it cannot be kept here
                 Some(false) => unkept.push(update.local.clone()),
                 None => by_file.push(update),
             }
@@ -979,7 +1024,7 @@ pub(crate) fn apply_with_hooks(
     let all_entries = fetched_order.len();
     let stop = |error: anyhow::Error, entries_written: usize| Stopped { error, entries_written };
     let common = repo.commondir().to_path_buf();
-    let folds = packed::ignores_case(repo);
+    let (folds, merges) = (packed::ignores_case(repo), packed::merges_names(repo));
     let mut names: Vec<&str> = updates.iter().map(|update| update.local.as_str()).collect();
     names.extend(deletes.iter().map(String::as_str));
     if let Some(name) = names.iter().find(|name| packed::is_not_a_file_name(name)) {
@@ -994,16 +1039,19 @@ pub(crate) fn apply_with_hooks(
             0,
         ));
     }
-    if folds {
+    if merges {
         let mut seen: std::collections::HashMap<String, String> = Default::default();
         let mut note = |name: &str| -> bool {
-            match seen.insert(name.to_lowercase(), name.to_string()) {
+            match seen.insert(packed::file_key(name, folds), name.to_string()) {
                 Some(other) => other != name,
                 None => false,
             }
         };
         let mut clash = names.iter().any(|name| note(name));
-        if !clash && let Ok(references) = repo.references() {
+        if folds
+            && !clash
+            && let Ok(references) = repo.references()
+        {
             clash = references.flatten().any(|reference| {
                 reference
                     .name()
@@ -1014,7 +1062,8 @@ pub(crate) fn apply_with_hooks(
             return Err(stop(
                 crate::process::unsupported_error(
                     "fetch",
-                    "two references differ only in capitals and a reference-transaction hook is active, which this engine \
+                    "two references differ only in capitals or in how an accent is written, which can be one file here, and a \
+                     reference-transaction hook is active, which this engine \
                      does not announce as Git does; nothing was changed",
                 ),
                 0,
@@ -1385,20 +1434,22 @@ mod tests {
             head("refs/tags/v1", 3),
             head("refs/tags/v1^{}", 4),
         ];
-        let found = plan(&specs(&["+refs/heads/*:refs/remotes/origin/*"]), &heads, TagMode::Auto, &|_| false).unwrap();
+        let found =
+            plan(&specs(&["+refs/heads/*:refs/remotes/origin/*"]), &[], &heads, TagMode::Auto, &|_| false).unwrap();
         let names: Vec<&str> = found.updates.iter().map(|update| update.local.as_str()).collect();
         assert_eq!(names, ["refs/remotes/origin/main", "refs/remotes/origin/topic"]);
         assert!(found.updates.iter().all(|update| update.force));
         assert_eq!(found.fetched.len(), 2);
-        let all = plan(&specs(&["+refs/heads/*:refs/remotes/origin/*"]), &heads, TagMode::All, &|_| false).unwrap();
+        let all =
+            plan(&specs(&["+refs/heads/*:refs/remotes/origin/*"]), &[], &heads, TagMode::All, &|_| false).unwrap();
         assert!(
             all.updates.iter().any(|update| update.local == "refs/tags/v1" && update.oid == oid(3) && !update.force)
         );
         assert_eq!(
-            plan(&specs(&["refs/heads/missing:refs/remotes/o/missing"]), &heads, TagMode::No, &|_| false),
+            plan(&specs(&["refs/heads/missing:refs/remotes/o/missing"]), &[], &heads, TagMode::No, &|_| false),
             Err("couldn't find remote ref refs/heads/missing".to_string())
         );
-        let head_only = plan(&specs(&["HEAD"]), &heads, TagMode::No, &|_| false).unwrap();
+        let head_only = plan(&specs(&["HEAD"]), &[], &heads, TagMode::No, &|_| false).unwrap();
         assert!(head_only.updates.is_empty());
         assert_eq!(head_only.fetched, vec![Fetched { source: "HEAD".into(), oid: oid(1), local: None }]);
     }
@@ -1410,7 +1461,7 @@ mod tests {
         assert!(
             list[1].negative && list[1].dst.is_none() && Spec::parse("^a:b").is_none() && Spec::parse("^").is_none()
         );
-        let found = plan(&list, &heads, TagMode::All, &|_| false).unwrap();
+        let found = plan(&list, &[], &heads, TagMode::All, &|_| false).unwrap();
         let names: Vec<&str> = found.updates.iter().map(|update| update.local.as_str()).collect();
         assert_eq!(names, ["refs/remotes/origin/main"]);
         assert_eq!(found.fetched.len(), 1);

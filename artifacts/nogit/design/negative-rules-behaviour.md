@@ -127,7 +127,7 @@ was not written, even with an old `refs/remotes/two/main`; with only `side` it w
 **A followed branch without an upstream** (`git status --branch` exits 0 and names none): `merge` without `remote`, `remote`
 without `merge`, a remote that is not there, a `merge` that no rule takes (`side`, `refs/tags/v1`).
 
-Not looked at: a push, `remote.<name>.push`, a negative rule on the command line of `git fetch`.
+Not looked at: a negative rule on the command line of `git fetch`.
 
 ## What a prune keeps (24 December, Git 2.56.1, Linux)
 
@@ -160,3 +160,41 @@ Local branches `side`, `copy`, `s1`, `gone` and `refs/remotes/two/side` are ther
 
 (short for `+refs/heads/…`.) Twins: `a_prune_leaves_the_local_branches_that_git_leaves` and, with rules made at random,
 `tests/native_fetch_rules_generated.rs`.
+
+## Tags, FETCH_HEAD and a pull, a push, and odd rules (25 December, Git 2.56.1, Linux)
+
+**g1. `pruneTags`** (`remote.<name>.pruneTags`, `fetch.pruneTags`) is one more rule, `refs/tags/*:refs/tags/*`. All tags come with
+every `tagOpt`, also with `--no-tags`, and without `prune`. A tag the server lacks goes only with `prune`. `^refs/tags/*` keeps the
+tags out of both. Without any other rule only the tags are fetched, and not HEAD.
+
+**g2. The branch a pull merges when the current branch follows none** of the remote it fetches from: the one the first rule names.
+FETCH_HEAD has it without `not-for-merge`. There is none when the first rule is a pattern or a negative one, or when a negative
+rule leaves its branch out, also when a second rule names another branch. Of several remotes the pull asks `branch.<name>.remote`,
+then `origin`; without either it stops. A branch that two rules store in the same reference has one line in FETCH_HEAD, one that
+they store in two references, or nowhere, has two.
+
+**Two branches for one reference** stop the fetch (exit 128, "Cannot fetch both"), and nothing is written. When a negative rule
+leaves one of them out, the other is stored.
+
+**p. A push of `side`** updates the reference in which the first rule stores `side`, a pattern or a name; the ones of later rules
+stay (`p10`, `p13`). A negative rule changes nothing beside patterns (`p02` to `p04`, `p07`). When a rule names `side` and a
+negative one leaves it out, no reference is updated (`p05`, `p06`, `p08`, `p12`). `-u` writes what the branch follows in every
+case. `--force-with-lease` is refused where there is no such reference. A value that is no rule stops the push (`p14`).
+
+**h1. A value of `remote.<name>.fetch` or `.push` that is no rule**, of any remote, stops `rev-parse @{upstream}`, `status -sb`,
+`branch -d`, a new branch, `fetch`, `pull` and `push` (exit 128, "invalid refspec"), also for a branch that follows nothing. With
+`branch.autoSetupMerge = false` a new branch is made. `git switch old` moves HEAD first and then ends with 128.
+
+**h2. `refs/heads/side:`** (an empty right side) is the answer for `side`: when it stands before a pattern, `side` has no upstream,
+and `git switch side` finds no branch. After the pattern it changes nothing.
+
+**h3. With `remote = .`** a short `merge` stands for the one reference of this repository that it names (`main`, `heads/main`, `v1`,
+`two/main`). When there is none, or two, the upstream is shown as it is written, and is gone.
+
+**h4. `@`** on the left side is HEAD; on the right side it makes the value no rule. For `:refs/remotes/two/x` a new branch from
+`two/x` gets `remote = two` and an empty `merge`.
+
+**h5. A remote without a fetch rule:** a fetch brings what the branch follows, or else HEAD, and makes no `refs/remotes/two/HEAD`,
+also beside an old `refs/remotes/two/main`.
+
+Twins: `tests/native_tracking_behaviour.rs`, by these letters.

@@ -137,7 +137,16 @@ impl Git {
         }
         // Git walks the reflog of an existing refs/stash only.
         if !common.join("refs").join("stash").is_file() && !packed_has(|line| line.ends_with(" refs/stash")) {
-            return None;
+            // Without the reference Git lists none: a stash that was being made when the process was killed (its changes are
+            // still in the working folder), or the last one, being dropped. `packed-refs` is read again, for a `git gc` that
+            // has packed the reference since.
+            let missing =
+                |path: &Path| path.symlink_metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            let packed_since = match std::fs::read(&packed) {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).lines().any(|line| line.ends_with(" refs/stash")),
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            };
+            return (missing(&common.join("refs").join("stash")) && !packed_since).then(String::new);
         }
         let text = String::from_utf8(std::fs::read(&log).ok()?).ok()?;
         let entries: Vec<&str> = text.split('\n').filter(|line| !line.is_empty()).collect();
@@ -282,10 +291,20 @@ impl Git {
                     result.ensure_success(&[])?;
                 }
                 // With conflicts Git does not restore the index ("Index was not unstashed").
-                return Ok(StashApplyResult { index_restored: !staged, conflicts, dropped: false });
+                return Ok(StashApplyResult {
+                    index_restored: !staged,
+                    conflicts,
+                    dropped: false,
+                    notices: Vec::new(),
+                });
             }
             let dropped = drop && self.drop_if_current(&directory, stash, cancel)?;
-            Ok(StashApplyResult { index_restored: index_restored || !staged, conflicts: Vec::new(), dropped })
+            Ok(StashApplyResult {
+                index_restored: index_restored || !staged,
+                conflicts: Vec::new(),
+                dropped,
+                notices: Vec::new(),
+            })
         })
     }
 

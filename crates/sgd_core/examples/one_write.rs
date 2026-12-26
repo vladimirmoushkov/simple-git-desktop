@@ -79,7 +79,7 @@ fn run(git: &Git, operation: &str, folder: &str) -> anyhow::Result<String> {
         }
         "commit-merge" => {
             let request = CommitRequest { message: "joined".to_string(), default_identity: None };
-            native_write::commit(git, &at, &request, &cancel)?;
+            return Ok(noticed(native_write::commit(git, &at, &request, &cancel)?.notices));
         }
         "pull" => return Ok(noticed(git.pull_noticing(&at, None, &cancel, None)?)),
         "fetch" => git.fetch(&at, &cancel, None)?,
@@ -115,7 +115,8 @@ fn run(git: &Git, operation: &str, folder: &str) -> anyhow::Result<String> {
         "worktree-move" => git.move_worktree(&at, &linked(git, &at)?, &beside("moved"))?,
         "worktree-remove" => git.remove_worktree(&at, &linked(git, &at)?)?,
         "submodule-add" => {
-            git.add_submodule(&at, &beside("library").to_string_lossy(), "library", None, None, &cancel)?;
+            let address = beside("library");
+            return Ok(noticed(git.add_submodule(&at, &address.to_string_lossy(), "library", None, None, &cancel)?));
         }
         "submodule-initialize" => drop(git.initialize_submodules(&at, &["library".to_string()], None, &cancel)?),
         "submodule-recorded" => {

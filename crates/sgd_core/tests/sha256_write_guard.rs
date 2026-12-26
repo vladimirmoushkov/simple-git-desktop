@@ -123,7 +123,9 @@ const PROVEN_WITH_SHA256: &[&str] = &[
     "drop_stash",
     "take_conflict_side",
     "take_conflict_side_noticing",
+    "take_conflict_side_with_progress",
     "abort_merge",
+    "download_large_files",
     "abort_merge_as_seen",
     "merge_branch",
     "merge_branch_noticing",
@@ -172,6 +174,7 @@ fn reads() -> Vec<Row> {
         }),
         row("read_cherry_pick_for_show", |git, on| done(git.read_cherry_pick_for_show(&on.stopped))),
         row("interrupted_merge", |git, on| done(git.interrupted_merge(&on.side))),
+        row("large_files_not_here", |git, on| done(git.large_files_not_here(&on.repo, &Cancel::new()))),
         row("stopped_switch", |git, on| done(git.stopped_switch(&on.side, &Cancel::new()))),
         row("read_merge_message", |git, on| done(git.read_merge_message(&on.stopped))),
         row("merge_to_abort", |git, on| done(git.merge_to_abort(&on.side))),
@@ -861,6 +864,7 @@ const PROVEN_WITH_REPLACED: &[&str] = &[
 /// switch that stopped.
 const NOT_BY_COMMANDS: &[&str] = &[
     "abort_merge",
+    "download_large_files",
     "abort_merge_as_seen",
     "finish_interrupted_merge",
     "forget_interrupted_merge",

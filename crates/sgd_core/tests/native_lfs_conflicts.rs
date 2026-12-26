@@ -216,7 +216,7 @@ fn a_conflict_ends_with_pointers_where_the_content_is_not_there() {
         pair.assert_same(what);
         let there = text(&pair.ours.seed, "a.bin");
         assert!(there.starts_with("version https://git-lfs") && !there.contains("<<<<"), "{what}: {there}");
-        assert!(notices.contains("a.bin") && notices.contains("git lfs pull"), "{what}: {notices}");
+        assert!(notices.contains("a.bin") && notices.contains("Download LFS files"), "{what}: {notices}");
         assert!(!notices.contains("prune"), "{what}: {notices}");
     }
 }

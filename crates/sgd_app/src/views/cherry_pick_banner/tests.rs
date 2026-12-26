@@ -277,28 +277,19 @@ fn a_cherry_pick_cancelled_in_a_hook_shows_its_band_and_says_so(cx: &mut TestApp
     assert!(said.contains("It was cancelled. The picked changes are in the files and staged"), "{said}");
 }
 
-/// A file in conflict edited since the banner read the state: Skip is refused and nothing is thrown away; the banner reads
-/// again, so the next press works.
+/// A file in conflict edited since the banner read the state: Skip reads again and asks, naming it; nothing is thrown
+/// away before the yes.
 #[sgd_selfcheck_macros::view_test]
-fn skip_after_an_edit_is_refused_once_and_works_when_pressed_again(cx: &mut TestAppContext) {
+fn skip_after_an_edit_asks_about_the_file(cx: &mut TestAppContext) {
     let (_sandbox, checkout, _tip) = stopped("cp_skip_edited");
     let (mut view, banner) = open(cx, &checkout);
-    let operations = view.shell.read_with(&view.cx, |shell, _| shell.operations().clone());
-    let work = banner.read_with(&view.cx, |banner, _| banner.state().and_then(|state| state.work.clone()));
     std::fs::write(checkout.join("f.txt"), "half resolved\n").unwrap();
-    view.click("cherry-pick:skip");
-    assert!(view.wait_until(|_, cx| operations.read(cx).has_error()), "Skip was not refused");
+    let (dialog, confirmation) = question(&mut view, "cherry-pick:skip");
+    confirmation.read_with(&view.cx, |dialog, _| assert_eq!(dialog.target.as_deref(), Some("f.txt")));
     assert!(checkout.join(".git/CHERRY_PICK_HEAD").exists());
     assert_eq!(std::fs::read_to_string(checkout.join("f.txt")).unwrap(), "half resolved\n");
-    assert!(
-        view.wait_until(|_, cx| banner.read(cx).state().is_some_and(|state| state.work != work)),
-        "the banner did not read again"
-    );
-    view.settle();
-    let said = operations.read_with(&view.cx, |tracker, _| tracker.error().map(|error| error.details.clone()));
-    assert!(said.as_deref().is_some_and(|said| said.contains("not where it was")), "{said:?}");
-    view.click("cherry-pick:skip");
-    assert!(view.wait_until(|_, cx| !banner.read(cx).is_visible()), "the second Skip did not work");
+    view.cx.update(|_, cx| dialog.accept(cx));
+    assert!(view.wait_until(|_, cx| !banner.read(cx).is_visible()), "the Skip did not work");
     assert!(!checkout.join(".git/CHERRY_PICK_HEAD").exists());
 }
 
@@ -420,5 +411,76 @@ fn a_list_that_grew_while_the_question_was_open_is_asked_about_again(cx: &mut Te
             "{button}: not asked again"
         );
         assert!(checkout.join(".git/CHERRY_PICK_HEAD").exists(), "{button} went through");
+    }
+}
+
+/// What a question says and lists, both parts.
+fn said(view: &ViewHarness, confirmation: &Entity<ConfirmationDialog>) -> [String; 4] {
+    confirmation.read_with(&view.cx, |dialog, _| {
+        let (also, more) = dialog.also.clone().unzip();
+        [Some(dialog.message.clone()), dialog.target.clone(), also, more]
+            .map(|text| text.map(|text| text.to_string()).unwrap_or_default())
+    })
+}
+
+/// Git takes an edited file in conflict away without a word: Skip and Abort name it, beside what is staged.
+#[sgd_selfcheck_macros::view_test]
+fn skip_and_abort_name_the_edited_files_in_conflict(cx: &mut TestAppContext) {
+    for (button, staged) in
+        [("cherry-pick:skip", 0), ("cherry-pick:skip", 2), ("cherry-pick:abort", 0), ("cherry-pick:abort", 2)]
+    {
+        let case = format!("{button}, {staged} staged");
+        let (_sandbox, checkout) = staged_and_stopped("cp_lost_conflict", staged);
+        std::fs::write(checkout.join("f.txt"), "half resolved\n").unwrap();
+        let (mut view, banner) = open(cx, &checkout);
+        let (dialog, confirmation) = question(&mut view, button);
+        let [message, files, also, more] = said(&view, &confirmation);
+        let conflicts = "which are in conflict, is removed too";
+        if staged == 0 {
+            assert!(message.contains(conflicts) && !message.contains("staged changes"), "{case}: {message}");
+            assert_eq!((files.as_str(), also.as_str()), ("f.txt", ""), "{case}");
+        } else {
+            assert!(message.contains("staged changes of these files"), "{case}: {message}");
+            assert_eq!(files, "file-1.txt\nfile-2.txt", "{case}");
+            assert!(also.contains(conflicts), "{case}: {also}");
+            assert_eq!(more, "f.txt", "{case}");
+        }
+        view.settle();
+        let shown = A11yTree::of(&mut view.cx).outline();
+        assert!(shown.contains(conflicts), "{case}: {shown}");
+        // Cancel loses nothing; the yes goes through.
+        view.cx.update(|_, cx| dialog.cancel(cx));
+        view.settle();
+        assert_eq!(std::fs::read_to_string(checkout.join("f.txt")).unwrap(), "half resolved\n", "{case}");
+        let (dialog, _) = question(&mut view, button);
+        view.cx.update(|_, cx| dialog.accept(cx));
+        assert!(view.wait_until(|_, cx| !banner.read(cx).is_visible()), "{case}: not done");
+        assert_ne!(std::fs::read_to_string(checkout.join("f.txt")).unwrap(), "half resolved\n", "{case}");
+    }
+}
+
+/// A cherry-pick whose details cannot be read is never aborted in silence: the files that can be listed are, and else
+/// the question says that they could not be.
+#[sgd_selfcheck_macros::view_test]
+fn abort_of_an_unreadable_pick_says_what_would_be_lost(cx: &mut TestAppContext) {
+    for index_readable in [true, false] {
+        let (_sandbox, checkout, _) = stopped("cp_abort_unread");
+        std::fs::write(checkout.join("f.txt"), "half resolved\n").unwrap();
+        let (mut view, _banner) = open(cx, &checkout);
+        let todo = checkout.join(".git").join("sequencer");
+        std::fs::create_dir_all(&todo).unwrap();
+        std::fs::write(todo.join("todo"), "not a line of a todo list\n").unwrap();
+        if !index_readable {
+            std::fs::write(checkout.join(".git/index"), "not an index").unwrap();
+        }
+        let (_dialog, confirmation) = question(&mut view, "cherry-pick:abort");
+        let [message, files, ..] = said(&view, &confirmation);
+        if index_readable {
+            assert!(message.contains("which are in conflict"), "{message}");
+            assert_eq!(files, "f.txt");
+        } else {
+            assert!(message.contains("What would be lost could not be read."), "{message}");
+            assert_eq!(files, "");
+        }
     }
 }

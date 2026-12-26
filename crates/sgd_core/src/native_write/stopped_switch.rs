@@ -14,6 +14,7 @@ use super::refs::HeadState;
 use super::sparse_move::{Border, Conflicts, SKIP_WORKTREE, entry_without_stat};
 use super::worktree_guard::{self, MoveRequest, Wording};
 use super::worktree_writer::{GITLINK, Record, Token, Told, forget_record};
+use crate::lfs::bring;
 use crate::object_id::Format;
 use crate::process::git_error;
 use crate::{Cancel, Git, RepositoryLocation, WriteKind};
@@ -263,7 +264,14 @@ const BACK: &str = "go back from a switch that stopped";
 /// again, what it added goes, and what it removed comes back where nothing is now. What was changed since stays and is
 /// named in the answer, and so is a file the person has staged something else for. After that there is no stopped switch any
 /// more; where a file could not be put back, it is an error and can be tried again.
-pub(crate) fn go_back(git: &Git, location: &RepositoryLocation, cancel: &Cancel) -> Result<Vec<String>> {
+///
+/// One run of [`bring::rounds`]. A large file whose content can't be had gets its pointer.
+pub(crate) fn go_back(
+    git: &Git,
+    location: &RepositoryLocation,
+    cancel: &Cancel,
+    round: bring::Round<'_>,
+) -> Result<Vec<String>> {
     cancel.check()?;
     let repo = super::open_for_write(git, location, BACK)?;
     super::interrupted_merge::before_write(&repo, BACK)?;
@@ -276,8 +284,8 @@ pub(crate) fn go_back(git: &Git, location: &RepositoryLocation, cancel: &Cancel)
     owner.locked_index(&repo.path().join("index.lock"))?;
     checkout_guards::refuse_unmerged(&txn.index)?;
     let git_dir = repo.path().to_path_buf();
-    let record = Record::load(&git_dir, Format::of(&repo).map_err(|e| super::fatal(&e))?)
-        .filter(|record| matches!(record.told, Told::Switch(_)));
+    let ids = Format::of(&repo).map_err(|e| super::fatal(&e))?;
+    let record = Record::load(&git_dir, ids).filter(|record| matches!(record.told, Told::Switch(_)));
     let Some(record) = record else {
         return Err(git_error("fatal: no switch has stopped halfway here; nothing was changed", 1));
     };
@@ -353,17 +361,25 @@ pub(crate) fn go_back(git: &Git, location: &RepositoryLocation, cancel: &Cancel)
         operation: BACK,
         wording: Wording::WAY_BACK,
         changes: &changes,
-        reading: crate::lfs::store::Reading::new(cancel),
+        reading: crate::lfs::store::Reading::that_ends_a_conflict(cancel),
     };
     // The proof is that of any move: the index it sees is as the switch leaves it for the files that go back, and as HEAD
     // has it for the others. (That index is not saved.)
-    let prove = |txn: &mut IndexTxn| -> Result<(Token, Option<Border>)> {
+    let from = bring::From {
+        commit: head.commit().unwrap_or_else(|| ids.zero()),
+        reference: None,
+        remote: None,
+        stays: bring::NOTHING,
+    };
+    let prove = |txn: &mut IndexTxn, round: bring::Round<'_>| -> Result<(Token, Option<Border>)> {
         set_entries(txn, &entries, &outside)?;
         let border = Border::plan(txn, &changes, &Conflicts::nothing_is_merged(), BACK)?;
-        let token = worktree_guard::prove_move_across(&request, &txn.repo, &txn.index, border.as_ref())?;
+        let token = bring::listed_or_pointers(&request.reading, &from, round, || {
+            worktree_guard::prove_move_across(&request, &txn.repo, &txn.index, border.as_ref())
+        })?;
         Ok((token.of_way_back(), border))
     };
-    let (mut token, mut border) = prove(&mut txn)?;
+    let (mut token, mut border) = prove(&mut txn, round)?;
     if is_saved {
         // The switch had saved its index. HEAD's is saved before the first file goes back: a stop on the way then leaves what
         // a switch leaves that stopped among the files, and both ways stay open.
@@ -374,7 +390,8 @@ pub(crate) fn go_back(git: &Git, location: &RepositoryLocation, cancel: &Cancel)
         })?;
         txn = IndexTxn::begin(&super::resolved_folder(repo.path()), BACK)?;
         owner.locked_index(&repo.path().join("index.lock"))?;
-        (token, border) = prove(&mut txn)?;
+        // (the index is saved: too late to begin again)
+        (token, border) = prove(&mut txn, round.without_asking())?;
     }
     cancel.check()?;
     let again = |what: String| {
@@ -412,6 +429,7 @@ pub(crate) fn go_back(git: &Git, location: &RepositoryLocation, cancel: &Cancel)
         }
     }
     left.extend(applied.notices);
+    left.extend(request.reading.notices());
     if !stuck.is_empty() {
         return Err(again(format!(
             "These files could not be put back: {}. A program may be using them ({}).",
@@ -427,7 +445,9 @@ impl Git {
     /// Goes back from the switch that stopped halfway to the branch the person is on ([`Git::stopped_switch`]). The answer
     /// names the files that stay as they are.
     pub fn leave_stopped_switch(&self, location: &RepositoryLocation, cancel: &Cancel) -> Result<Vec<String>> {
-        self.in_write_lock(location, WriteKind::Switch, cancel, None, || go_back(self, location, cancel))
+        self.in_write_lock_with_large_files(location, WriteKind::Switch, cancel, None, |round| {
+            go_back(self, location, cancel, round)
+        })
     }
 
     /// The switch of this checkout that stopped halfway, or None. No file of the person's is changed; the record of a switch

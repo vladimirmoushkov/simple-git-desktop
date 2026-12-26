@@ -337,6 +337,27 @@ fn owner_gone(owner: &Owner) -> bool {
     matches!((start, process_start(pid)), (Some(recorded), Some(now)) if recorded != now)
 }
 
+/// This process, for the mark on something that it makes and that a kill would leave.
+pub(crate) fn mark() -> String {
+    let pid = std::process::id();
+    let (head_lock, index_lock) = (None, None);
+    Owner { host: host_name(), pid, start: process_start(pid), nonce: new_nonce(), head_lock, index_lock }.text()
+}
+
+/// Whether the process that wrote the mark `text`, found at `place`, is provably gone, or is this one.
+pub(crate) fn mark_is_left(text: &str, place: &Path) -> bool {
+    Owner::parse(text).is_some_and(|owner| {
+        let own =
+            owner.pid == std::process::id() && owner.host == host_name() && owner.start == process_start(owner.pid);
+        own || (volume_allows_recovery(place) && owner_gone(&owner))
+    })
+}
+
+/// The same for a file whose name holds only the process id.
+pub(crate) fn pid_is_left(pid: u32, place: &Path) -> bool {
+    pid == std::process::id() || (volume_allows_recovery(place) && !super::worktree_writer::process_alive(pid))
+}
+
 /// 32 hexadecimal characters nobody can guess from the time or the process id.
 fn new_nonce() -> String {
     use std::hash::{BuildHasher, Hasher};

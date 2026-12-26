@@ -68,7 +68,7 @@ impl Git {
         }
         let config = repo.config().ok()?;
         let ids = crate::object_id::Format::of(repo).ok()?;
-        let followed = match Upstreams::of_one(&config, ids).of(head.shorthand().ok()?) {
+        let followed = match Upstreams::of_one(repo, &config, ids).of(head.shorthand().ok()?) {
             Ok(followed) => followed,
             // (the status names the rule)
             Err(Unclear::Rule { .. }) => None,

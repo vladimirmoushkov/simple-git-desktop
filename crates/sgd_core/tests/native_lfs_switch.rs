@@ -407,14 +407,23 @@ fn a_large_object_is_read_once_for_its_file() {
     let case = huge_case("lfs_once");
     let copies = std::rc::Rc::new(std::cell::Cell::new(0));
     let counted = copies.clone();
+    let begins = std::rc::Rc::new(std::cell::Cell::new(std::time::SystemTime::UNIX_EPOCH));
+    let begin = begins.clone();
     let (done, reads) = second_reads(&case, move |step| {
         counted.set(counted.get() + usize::from(step == "lfs:full"));
+        if step == "worktree:create:sub/huge.bin" {
+            // (a disk's clock goes in steps)
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            begin.set(std::time::SystemTime::now() - std::time::Duration::from_millis(20));
+        }
         None
     });
     done.unwrap();
     assert_eq!((reads, copies.get()), (WITHOUT_A_COPY, 1), "and none is made for the executable file");
     case.assert_huge(30);
     let meta = |name: &str| std::fs::metadata(case.seed.join(name)).unwrap();
+    // a build that ran while the objects were read is older than the file, as with one that is written now
+    assert!(meta("sub/huge.bin").modified().unwrap() >= begins.get(), "it has the date of the proof");
     // (the text beside it was written in its folder)
     std::fs::write(case.seed.join("sub/other"), "x").unwrap();
     let (large, other) = (meta("sub/huge.bin"), meta("sub/other"));

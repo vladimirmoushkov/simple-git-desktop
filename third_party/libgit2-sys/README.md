@@ -16888,16 +16888,17 @@ are still read to the bottom, and the work follows the push. There is no setting
 What isn't found goes again. It can't be the other way round: only an entry of a tree that the other side has is ever marked, and
 only what is marked is left out. A known tree that is missing here or can't be read means that more is sent, too; it stopped the push before.
 
-A push to a folder (Git 2.56.1, before, now):
+A push to a folder. "Before" and "now" are this patch alone; "with the check" has the look at the receiver's objects too that patch 84
+leaves to the engine and that Git makes as well (measured again, Git 2.56.1 beside it):
 
-| | Git | before | now |
-|---|---|---|---|
-| 100,000 files, a commit on the tip | 0.075 s | 0.093 s | 0.007 s |
-| a commit on a branch from an older commit, all folders changed since | 0.075 s | 0.167 s | 0.009 s |
-| 20 such branches merged | 0.181 s | 0.249 s | 0.125 s |
-| 1,000,000 files, a commit on the tip | 0.71 s | 1.14 s | 0.032 s |
-| a commit on a branch from an older commit | 0.72 s | 1.96 s | 0.040 s |
-| 20 such branches merged | 1.61 s | 2.86 s | 0.84 s |
+| | Git | before | now | Git | with the check |
+|---|---|---|---|---|---|
+| 100,000 files, a commit on the tip | 0.075 s | 0.093 s | 0.007 s | 0.072 s | 0.010 s |
+| a commit on a branch from an older commit, all folders changed since | 0.075 s | 0.167 s | 0.009 s | 0.074 s | 0.011 s |
+| 20 such branches merged | 0.181 s | 0.249 s | 0.125 s | 0.174 s | 0.158 s |
+| 1,000,000 files, a commit on the tip | 0.71 s | 1.14 s | 0.032 s | 0.72 s | 0.052 s |
+| a commit on a branch from an older commit | 0.72 s | 1.96 s | 0.040 s | 0.73 s | 0.052 s |
+| 20 such branches merged | 1.61 s | 2.86 s | 0.84 s | 1.65 s | 1.14 s |
 
 The 50 pushes of patch 85 send the same 9,704 objects, 8.46 MB.
 
@@ -17540,6 +17541,253 @@ that are moved and copied, commits that are undone, and merges; `git fsck` finds
  	return error;
  }
  
+```
+
+### 95. revwalk.c, pack-objects.c and push.c (a push beside many tags)
+
+A push tells the walk to hide what the other side has. With 20,000 tags there, each on a commit of its own, a push of one commit into a
+folder took 3.9 s (Git 2.56.1: 0.69 s). Four things were done for each tag:
+
+- After every hidden commit the walk asks whether anything in its list can still be new, and went through the list until it found one.
+  The pushed commit comes last there. Now it remembers the commit that kept it going: as long as that one is in the list and still
+  counts, the answer is the same. The list, its order and when the walk ends are unchanged.
+- A commit to hide was read and parsed as an object, and once more by the walk. Now only its type is looked up first.
+- An annotated tag was followed to its commit, though the list of the other side names that commit next (`refs/tags/v1^{}`).
+- The root folder of every hidden commit was read, to find what need not be sent. Now it is that of the 100 newest and, as before, of all
+  parents of the new commits. A file that only an older tag has is sent again, as Git sends what only another tag or branch has.
+
+| into a folder with 20,000 commits and tags | Git | before | now |
+|---|---|---|---|
+| one commit | 0.69 s | 3.94 s | 0.77 s |
+| the merge of a branch that began 100 commits ago | 0.71 s | 3.68 s | 0.78 s |
+| the merge of one that began 19,000 commits ago | 0.79 s | 3.88 s | 1.02 s |
+| a new branch that began 19,000 commits ago | 0.70 s | 3.73 s | 0.86 s |
+
+The rest is mostly the list of the references and the order in which tagged objects are written.
+
+200,000 walks through 20,000 generated histories (merges, several beginnings, equal and wrong dates, many hidden commits, five orders)
+give the same commits in the same order before and after. Test: `native_push_into_folder.rs`, `beside_many_tags`: 250 tags, files that only
+the newest or the oldest one has, beside Git.
+
+```diff
+--- a/libgit2/src/libgit2/revwalk.c
++++ b/libgit2/src/libgit2/revwalk.c
+@@ -49,6 +49,23 @@
+ 	git_object *obj, *oobj;
+ 	git_commit_list_node *commit;
+ 	git_commit_list *list;
++	git_object_t type;
++	size_t size;
++
++	/*
++	 * Simple Git Desktop: a commit that is hidden is not read here. The walk
++	 * reads it when it begins; with 20,000 of them each was read twice. See
++	 * third_party/libgit2-sys/README.md, patch 95.
++	 */
++	if (opts->uninteresting) {
++		if ((error = git_odb_read_header(&size, &type, walk->odb, oid)) < 0)
++			return error;
++
++		if (type == GIT_OBJECT_COMMIT) {
++			git_oid_cpy(&commit_id, oid);
++			goto found;
++		}
++	}
+ 
+ 	if ((error = git_object_lookup(&oobj, walk->repo, oid, GIT_OBJECT_ANY)) < 0)
+ 		return error;
+@@ -70,6 +87,7 @@
+ 	git_oid_cpy(&commit_id, git_object_id(obj));
+ 	git_object_free(obj);
+ 
++found:
+ 	commit = git_revwalk__commit_lookup(walk, &commit_id);
+ 	if (commit == NULL)
+ 		return -1; /* error already reported by failed lookup */
+@@ -495,7 +513,22 @@
+ /* How many uninteresting commits we want to look at after we run out of interesting ones */
+ #define SLOP 5
+ 
+-static int still_interesting(git_commit_list *list, int64_t time, int slop)
++/*
++ * Simple Git Desktop: whether a commit in the list keeps the walk going.
++ */
++static bool keeps_going(const git_commit_list_node *commit, int64_t time)
++{
++	return !commit->uninteresting || commit->time > time;
++}
++
++/*
++ * Simple Git Desktop: `last` is the commit that kept the walk going when the
++ * list was last gone through, as long as it is in the list. While it still does,
++ * the answer is known. With 20,000 hidden commits in front of a new one the
++ * whole list was gone through for each of them. See
++ * third_party/libgit2-sys/README.md, patch 95.
++ */
++static int still_interesting(git_commit_list *list, int64_t time, int slop, git_commit_list_node **last)
+ {
+ 	/* The empty list is pretty boring */
+ 	if (!list)
+@@ -508,13 +541,20 @@
+ 	if (time <= list->item->time)
+ 		return SLOP;
+ 
++	if (*last && keeps_going(*last, time))
++		return SLOP;
++
++	*last = NULL;
++
+ 	for (; list; list = list->next) {
+ 		/*
+ 		 * If the destination list still contains interesting commits we
+ 		 * want to continue looking.
+ 		 */
+-		if (!list->item->uninteresting || list->item->time > time)
++		if (keeps_going(list->item, time)) {
++			*last = list->item;
+ 			return SLOP;
++		}
+ 	}
+ 
+ 	/* Everything's uninteresting, reduce the count */
+@@ -691,17 +731,21 @@
+ 	git_commit_list *list = commits;
+ 	git_commit_list *newlist = NULL;
+ 	git_commit_list **p = &newlist;
++	git_commit_list_node *last = NULL;
+ 
+ 	while (list) {
+ 		git_commit_list_node *commit = git_commit_list_pop(&list);
+ 
++		if (commit == last)
++			last = NULL;
++
+ 		if ((error = add_parents_to_list(walk, commit, &list)) < 0)
+ 			return error;
+ 
+ 		if (commit->uninteresting) {
+ 			mark_parents_uninteresting(commit);
+ 
+-			slop = still_interesting(list, time, slop);
++			slop = still_interesting(list, time, slop, &last);
+ 			if (slop)
+ 				continue;
+ 
+--- a/libgit2/src/libgit2/pack-objects.c
++++ b/libgit2/src/libgit2/pack-objects.c
+@@ -3158,13 +3158,54 @@
+ 	git_array_clear(all->known);
+ }
+ 
++/*
++ * Simple Git Desktop: the trees of the newest commits that the walk was told to
++ * hide. The parents of the new commits are looked at in any case; these find
++ * what another branch of the other side has. With 20,000 tags there, all their
++ * trees took longer than the rest of a push. See
++ * third_party/libgit2-sys/README.md, patch 95.
++ */
++#define HIDDEN_COMMITS_TO_READ 100
++
++static int add_hidden_commits(struct listing *all, struct known_folder *root, git_revwalk *walk)
++{
++	git_vector hidden = GIT_VECTOR_INIT;
++	git_commit_list_node *node;
++	git_commit_list *list;
++	size_t i;
++	int error;
++
++	if ((error = git_vector_init(&hidden, 0, git_commit_list_time_cmp)) < 0)
++		return error;
++
++	for (list = walk->user_input; list; list = list->next) {
++		if (list->item->uninteresting &&
++		    (error = git_vector_insert(&hidden, list->item)) < 0)
++			goto done;
++	}
++
++	if (hidden.length > HIDDEN_COMMITS_TO_READ)
++		git_vector_sort(&hidden);
++
++	git_vector_foreach(&hidden, i, node) {
++		if (i == HIDDEN_COMMITS_TO_READ)
++			break;
++
++		if ((error = add_known_commit(all, root, &node->oid)) < 0)
++			goto done;
++	}
++
++done:
++	git_vector_dispose(&hidden);
++	return error;
++}
++
+ int git_packbuilder_insert_walk(git_packbuilder *pb, git_revwalk *walk)
+ {
+ 	struct listing all = { pb };
+ 	struct known_folder *root;
+ 	git_array_t(struct walk_object *) commits = GIT_ARRAY_INIT;
+ 	struct walk_object *obj, **at;
+-	git_commit_list *list;
+ 	git_commit *commit;
+ 	git_oid id;
+ 	size_t i;
+@@ -3181,13 +3222,6 @@
+ 		goto done;
+ 	}
+ 
+-	/* what the walk was told to hide: the commits are marked in it, their trees are not */
+-	for (list = walk->user_input; list; list = list->next) {
+-		if (list->item->uninteresting &&
+-		    (error = add_known_commit(&all, root, &list->item->oid)) < 0)
+-			goto done;
+-	}
+-
+ 	/*
+ 	 * Simple Git Desktop: all commits first, for what the other side has must
+ 	 * be known before the first tree. (At its end the walk forgets what is hidden.)
+@@ -3196,6 +3230,10 @@
+ 		if ((commits.size % 1024) == 0 && (error = git_server_wait__check(0, 0)) < 0)
+ 			goto done;
+ 
++		/* (the walk has read the dates now) */
++		if (commits.size == 0 && (error = add_hidden_commits(&all, root, walk)) < 0)
++			goto done;
++
+ 		if ((error = add_known_parents(&all, root, walk, &id)) < 0 ||
+ 		    (error = retrieve_object(&obj, pb, &id)) < 0)
+ 			goto done;
+--- a/libgit2/src/libgit2/push.c
++++ b/libgit2/src/libgit2/push.c
+@@ -281,6 +281,19 @@
+ 	return error;
+ }
+ 
++/*
++ * Simple Git Desktop: whether the reference after this one is what this one, an
++ * annotated tag, leads to ("refs/tags/v1^{}" after "refs/tags/v1").
++ */
++static bool is_followed_by_its_target(const git_vector *refs, size_t i)
++{
++	const git_remote_head *tag = git_vector_get(refs, i);
++	const git_remote_head *next = i + 1 < refs->length ? git_vector_get(refs, i + 1) : NULL;
++	size_t len = strlen(tag->name);
++
++	return next && !strncmp(next->name, tag->name, len) && !strcmp(next->name + len, "^{}");
++}
++
+ static int queue_objects(git_push *push)
+ {
+ 	git_remote_head *head;
+@@ -364,7 +377,8 @@
+ 	}
+ 
+ 	git_vector_foreach(&push->remote->refs, i, head) {
+-		if (git_oid_is_zero(&head->oid))
++		if (git_oid_is_zero(&head->oid) ||
++		    is_followed_by_its_target(&push->remote->refs, i))
+ 			continue;
+ 
+ 		if ((error = git_revwalk_hide(rw, &head->oid)) < 0 &&
 ```
 
 ## Licence
@@ -23580,6 +23828,8 @@ index c739372e..ce0174f9 100644
 A fetch from a shallow folder whose history begins after what is here is refused. "What is here" was read from the references, so a
 repository with a detached HEAD and no reference took the cut over and became shallow without being asked. Git takes it over for a clone only, and
 so does this now: `git_remote_set_take_cuts` says that the download is one; without it the fetch is refused.
+The application asks only for references that do not need such a cut (`network_cuts.rs` in `sgd_core`), so the refusal is for a source that
+changes meanwhile.
 
 Test: `cargo test -p sgd_core --test native_push_into_folder a_fetch_from`, compared with Git's fetch and clone.
 
@@ -23905,6 +24155,397 @@ Test: as for patch 90 (`a_fetch_and_a_clone_read_the_whole_answer`, `a_report_th
  
  	return ret;
  }
+```
+
+### 93. index.c (the checksum of a large index is made by a thread of its own)
+
+Reading an index made the checksum of the whole file first and read the entries after that. The two need nothing from each
+other, so a thread makes the checksum while the calling thread reads the entries. The comparison stands where it stood, after
+the last entry, and waits for the thread. So the answers are the same: when the entries are wrong, that is what is said, whether
+or not the checksum fits too, and an index counts as read only after its checksum was compared.
+
+- `parse_index` waits for the thread on every way out, also when the entries are refused: the thread reads the caller's bytes.
+- The thread writes nothing but the checksum. It does not ask whether the work is to stop (patch 89 stops only the thread that
+  began the work, and only around objects); at the end of a refusal the caller waits for the rest of one pass over the file.
+- Where no thread can be started, and in a build without threads, the calling thread makes the checksum first, as before.
+- Files under 256 KiB (about 2,700 entries) have no thread. A test sets that size (`git_index__checksum_thread_from`)
+  and how many threads there are to be had (`git_index__checksum_threads_to_be_had`).
+
+Reading by itself, median of 61, with the thread it gets faster from about 30 KiB on (Linux; a thread costs more on Windows):
+
+| entries | SHA-1 before | after | SHA-256 before | after |
+|---|---|---|---|---|
+| 3,000 | 0.93 ms | 0.64 ms | 1.42 ms | 0.86 ms |
+| 20,000 | 6.8 ms | 4.5 ms | 10.3 ms | 5.7 ms |
+| 100,000 | 46.6 ms | 34.9 ms | 62.5 ms | 35.0 ms |
+
+Tests: `cargo test -p sgd_core --test native_index_checksum_thread`: a wrong checksum is refused in the same words on both
+sides of 256 KiB and where no thread can be started; 2,000 damaged indexes of both formats get the same answer, word for word,
+with the thread and without; no thread is left behind. ThreadSanitizer and AddressSanitizer report nothing
+for 1,600 readings from four threads, half of them damaged; they do report it when the wait after a refusal is taken out.
+
+```diff
+diff --git a/libgit2/src/libgit2/index.c b/libgit2/src/libgit2/index.c
+index 1d70e185..6e2f3ac5 100644
+--- a/libgit2/src/libgit2/index.c
++++ b/libgit2/src/libgit2/index.c
+@@ -34,6 +34,9 @@ static int index_apply_to_wd_diff(git_index *index, int action, const git_strarr
+ 				  unsigned int flags,
+ 				  git_index_matched_path_cb cb, void *payload);
+ 
++/* An index file of this size is read faster with a thread for its checksum. */
++#define CHECKSUM_THREAD_FROM (256 * 1024)
++
+ static const size_t INDEX_HEADER_SIZE = 12;
+ 
+ static const unsigned int INDEX_VERSION_NUMBER_DEFAULT = 2;
+@@ -3052,12 +3055,89 @@ static git_hash_algorithm_t checksum_algorithm(const git_index *index)
+ 		git_oid_algorithm(index->oid_type);
+ }
+ 
+-static int parse_index(git_index *index, const char *buffer, size_t buffer_size)
++/*
++ * Simple Git Desktop: the checksum of an index file is made by a thread of its
++ * own while this one reads the entries, see third_party/libgit2-sys/README.md,
++ * patch 93. The thread only reads the bytes of the file and writes into this.
++ */
++struct index_checksum {
++	const char *buffer;
++	size_t size;
++	git_hash_algorithm_t algorithm;
++	unsigned char value[GIT_HASH_MAX_SIZE];
++	int error;
++#ifdef GIT_THREADS
++	git_thread thread;
++#endif
++	bool in_thread;
++};
++
++/* From this size of the file on; a test sets it. */
++size_t git_index__checksum_thread_from = CHECKSUM_THREAD_FROM;
++/* How many threads can be started from now on: a test counts them, and lets none start. */
++int git_index__checksum_threads_to_be_had = INT_MAX;
++
++#ifdef GIT_THREADS
++static void *checksum_work(void *payload)
++{
++	struct index_checksum *sum = payload;
++
++	sum->error = git_hash_buf(sum->value, sum->buffer, sum->size, sum->algorithm);
++	return NULL;
++}
++
++static bool checksum_thread(struct index_checksum *sum)
++{
++	if (git_index__checksum_threads_to_be_had <= 0)
++		return false;
++
++	if (git_index__checksum_threads_to_be_had != INT_MAX)
++		git_index__checksum_threads_to_be_had--;
++
++	return git_thread_create(&sum->thread, checksum_work, sum) == 0;
++}
++#endif
++
++static void checksum_begin(struct index_checksum *sum)
++{
++	sum->in_thread = false;
++
++#ifdef GIT_THREADS
++	if (sum->size >= git_index__checksum_thread_from &&
++	    checksum_thread(sum)) {
++		sum->in_thread = true;
++		return;
++	}
++#endif
++
++	git_hash_buf(sum->value, sum->buffer, sum->size, sum->algorithm);
++}
++
++/* Waits for the thread, if there is one. The value counts only after this. */
++static void checksum_end(struct index_checksum *sum)
++{
++	if (!sum->in_thread)
++		return;
++
++	sum->in_thread = false;
++#ifdef GIT_THREADS
++	git_thread_join(&sum->thread, NULL);
++#endif
++
++	/* (what went wrong is told in the thread it went wrong in) */
++	if (sum->error < 0)
++		git_hash_buf(sum->value, sum->buffer, sum->size, sum->algorithm);
++}
++
++static int parse_index_with(
++	git_index *index,
++	const char *buffer,
++	size_t buffer_size,
++	struct index_checksum *sum)
+ {
+ 	int error = 0;
+ 	unsigned int i;
+ 	struct index_header header = { 0 };
+-	unsigned char checksum[GIT_HASH_MAX_SIZE];
+ 	unsigned char zero_checksum[GIT_HASH_MAX_SIZE] = { 0 };
+ 	size_t checksum_size = git_hash_size(git_oid_algorithm(index->oid_type));
+ 	const char *last = NULL;
+@@ -3072,16 +3152,6 @@ static int parse_index(git_index *index, const char *buffer, size_t buffer_size)
+ 	buffer_size -= _increase;\
+ }
+ 
+-	if (buffer_size < INDEX_HEADER_SIZE + checksum_size)
+-		return index_error_invalid("insufficient buffer space");
+-
+-	/*
+-	 * Precalculate the hash of the files's contents -- we'll match
+-	 * it to the provided checksum in the footer.
+-	 */
+-	git_hash_buf(checksum, buffer, buffer_size - checksum_size,
+-		checksum_algorithm(index));
+-
+ 	/* Parse header */
+ 	if ((error = read_header(&header, buffer)) < 0)
+ 		return error;
+@@ -3153,14 +3223,16 @@ static int parse_index(git_index *index, const char *buffer, size_t buffer_size)
+ 	 * Note: checksum may be 0 if the index was written by a client
+ 	 * where index.skipHash was set to true.
+ 	 */
++	checksum_end(sum);
++
+ 	if (memcmp(zero_checksum, buffer, checksum_size) != 0 &&
+-	    memcmp(checksum, buffer, checksum_size) != 0) {
++	    memcmp(sum->value, buffer, checksum_size) != 0) {
+ 		error = index_error_invalid(
+ 			"calculated checksum does not match expected");
+ 		goto done;
+ 	}
+ 
+-	memcpy(index->checksum, checksum, checksum_size);
++	memcpy(index->checksum, sum->value, checksum_size);
+ 
+ #undef seek_forward
+ 
+@@ -3175,6 +3247,31 @@ done:
+ 	return error;
+ }
+ 
++static int parse_index(git_index *index, const char *buffer, size_t buffer_size)
++{
++	struct index_checksum sum = { 0 };
++	size_t checksum_size = git_hash_size(git_oid_algorithm(index->oid_type));
++	int error;
++
++	if (buffer_size < INDEX_HEADER_SIZE + checksum_size)
++		return index_error_invalid("insufficient buffer space");
++
++	/*
++	 * Precalculate the hash of the files's contents -- we'll match
++	 * it to the provided checksum in the footer.
++	 */
++	sum.buffer = buffer;
++	sum.size = buffer_size - checksum_size;
++	sum.algorithm = checksum_algorithm(index);
++	checksum_begin(&sum);
++
++	error = parse_index_with(index, buffer, buffer_size, &sum);
++
++	/* (also when the entries were refused: the thread reads `buffer`) */
++	checksum_end(&sum);
++	return error;
++}
++
+ static bool is_index_extended(git_index *index)
+ {
+ 	size_t i, extended;
+```
+
+### 94. refs.c (the name of a reference keeps its spelling)
+
+With `core.precomposeunicode` on, which only macOS has a use for, every name of a reference that libgit2 was given had its accents
+put into one piece: when it was looked up, made, renamed or the target of a symbolic one. So a branch in `packed-refs` with its accents in
+pieces could not be found, and a push into a folder with the setting on made the branch there under another name than it was sent. Now
+the name is taken as it is given. What a person types is put into one piece by the app where the setting says so
+(`same_names::typed`). The list of the loose references still puts the names together, as Git's list does.
+
+Test: `cargo test -p sgd_core --test native_typed_names`, compared with Git. Only macOS compiles the part that made the difference; elsewhere
+the test shows that nothing changes. Written and compiled on Linux, and proved by the run of that test on macOS.
+
+```diff
+diff --git a/libgit2/src/libgit2/refs.c b/libgit2/src/libgit2/refs.c
+index cf81b961..5aa1298a 100644
+--- a/libgit2/src/libgit2/refs.c
++++ b/libgit2/src/libgit2/refs.c
+@@ -200,12 +200,11 @@ static int reference_normalize_for_repo(
+ 	const char *name,
+ 	bool validate)
+ {
+-	int precompose;
+ 	unsigned int flags = GIT_REFERENCE_FORMAT_ALLOW_ONELEVEL;
+ 
+-	if (!git_repository__configmap_lookup(&precompose, repo, GIT_CONFIGMAP_PRECOMPOSE) &&
+-		precompose)
+-		flags |= GIT_REFERENCE_FORMAT__PRECOMPOSE_UNICODE;
++	/* Simple Git Desktop: README.md, patch 94. The name keeps its spelling,
++	 * whatever core.precomposeunicode says. */
++	GIT_UNUSED(repo);
+ 
+ 	if (!validate)
+ 		flags |= GIT_REFERENCE_FORMAT__VALIDATION_DISABLE;
+```
+
+### 96. transports/winhttp.c (the bytes of an answer are taken as they come)
+
+`WinHttpReadData` ends when all it was asked for has come, or the answer is over. It was asked for all the room there was, up to
+64 KB, so what a server had sent was not seen until there was more. With patches 32 and 44 that was a wait without an end: a server
+that works may be silent before the first byte of its answer, and one that had stopped inside a short answer to a fetch or a clone
+looked like one that had not begun. The time limit didn't end it; Cancel did. What a server says of its work came late, too.
+
+Now WinHTTP is asked first whether anything is there (`WinHttpQueryDataAvailable`), which ends with the first bytes, and then for no
+more than that. That question waits as the read does: in slices, with the limit and Cancel, and what WinHTTP writes goes into the
+block of patch 44, never into the caller's memory. "0 bytes are there" is not taken for the end: it is read once more all the same,
+and only that says how the answer ended, as before. That a server may work in silence before its first byte (patch 32) stays.
+Every answer is read there: the list, a pack, the report of a push. `http.c` had always taken what was there.
+
+Test, on Windows: `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1 cargo test -p sgd_core --test native_silent_server` (`Middle`, `Chunk`,
+`Report`). On Windows, with a limit of 3 s, five rows had no end without the patch (a fetch and a clone, with a length and in chunks,
+and the report of a push) and end after 3.00 to 3.05 s with it; Cancel ends every row within 60 ms; an answer that is cut short stays
+an error (`native_push_connection`). One more call for each read: a fetch of 50 MB took 0.89 of Git's time before and 0.87 after, the
+medians of two machines (`a_fetch_of_a_large_pack`).
+
+```diff
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -633,6 +633,33 @@ static int winhttp_receive_response(winhttp_stream *s)
+ 	return winhttp_wait(s, WinHttpReceiveResponse(s->request, 0), true);
+ }
+ 
++/*
++ * Simple Git Desktop: the next bytes of the answer, as soon as there are any
++ * (README.md, patch 96). WinHttpReadData ends when all it was asked for has
++ * come, so it is asked for what is there. At the end of the answer nothing is
++ * there; it is asked all the same, and says whether that is the end.
++ */
++static int winhttp_receive_some(winhttp_stream *s, size_t wanted)
++{
++	winhttp_exchange *x = s->exchange;
++	int error;
++
++	/* (without the number of bytes: an asynchronous request says it in winhttp_status) */
++	if ((error = winhttp_begin(s)) < 0 ||
++	    (error = winhttp_wait(s, WinHttpQueryDataAvailable(s->request, moved_bytes(s)), true)) < 0)
++		return error;
++
++	wanted = min(wanted, EXCHANGE_BUFFER_SIZE);
++
++	if (x->bytes > 0)
++		wanted = min(wanted, x->bytes);
++
++	if ((error = winhttp_begin(s)) < 0)
++		return error;
++
++	return winhttp_wait(s, WinHttpReadData(s->request, x->buffer, (DWORD)wanted, moved_bytes(s)), true);
++}
++
+ static int apply_credentials(
+ 	HINTERNET request,
+ 	git_net_url *url,
+@@ -1323,6 +1350,7 @@ static void CALLBACK winhttp_status(
+ 			SetEvent(x->completed);
+ 			break;
+ 
++		case WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE:
+ 		case WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE:
+ 			x->bytes = *((DWORD *)info);
+ 			SetEvent(x->completed);
+@@ -2167,12 +2195,7 @@ received:
+ 		s->received_response = 1;
+ 	}
+ 
+-	/* (without the number of bytes: an asynchronous request says it in winhttp_status) */
+-	if ((error = winhttp_begin(s)) < 0 ||
+-	    (error = winhttp_wait(s, WinHttpReadData(s->request,
+-			s->exchange->buffer,
+-			(DWORD)min(buf_size, EXCHANGE_BUFFER_SIZE),
+-			moved_bytes(s)), true)) < 0)
++	if ((error = winhttp_receive_some(s, buf_size)) < 0)
+ 		return winhttp_failure(error, "failed to read data", GetLastError());
+ 
+ 	memcpy(buffer, s->exchange->buffer, s->exchange->bytes);
+```
+
+### 97. pack-objects.c (the order of a pack takes the ids of the tags from their list)
+
+The objects of a pack go out in an order that begins with the tagged ones. For each tag whose object is in the pack the name was looked
+up once more after the list had been read, which for a clone from a folder is every tag. Now the id in the list counts where a look
+would give the same. The name is still looked up for a tag that leads to another name, one whose name can't be a reference, one
+whose file could not be read (the list marks it, patch 72), and on macOS one with a letter beyond ASCII. The order stays as it was.
+
+Tests: `cargo test -p sgd_core --test native_pack_reuse` (`tags_decide_the_order_of_a_pack` has every kind of tag,
+`tags_that_change_meanwhile_do_no_harm` changes them during a push).
+
+```diff
+diff --git a/libgit2/src/libgit2/pack-objects.c b/libgit2/src/libgit2/pack-objects.c
+index 99f448ba..e6e32832 100644
+--- a/libgit2/src/libgit2/pack-objects.c
++++ b/libgit2/src/libgit2/pack-objects.c
+@@ -20,6 +20,8 @@
+ #include "tree.h"
+ #include "util.h"
+ #include "revwalk.h"
++#include "refs.h"
++#include "fs_path.h"
+ #include "commit_list.h"
+ #include "streams/socket.h"
+ 
+@@ -941,10 +943,33 @@ static void add_family_to_write_order(git_pobject **wo, size_t *endp,
+ 	add_descendants_to_write_order(wo, endp, root);
+ }
+ 
++/*
++ * Simple Git Desktop: README.md, patch 97. Whether the list has what a look at
++ * the name would give: not for one that leads to another name, one that can't be
++ * a name, and one that the list marks.
++ */
++static bool listed_is_enough(const git_reference *ref)
++{
++	const char *name = git_reference_name(ref);
++	int valid = 0;
++
++#ifdef GIT_I18N_ICONV
++	/* (a look can take the other spelling of an accent) */
++	if (git_fs_path_has_non_ascii(name, strlen(name)))
++		return false;
++#endif
++
++	if (git_reference_type(ref) != GIT_REFERENCE_DIRECT || ref->by_name)
++		return false;
++	if (git_reference_name_is_valid(&valid, name) < 0)
++		git_error_clear();
++	return valid != 0;
++}
++
+ /*
+  * Simple Git Desktop: the tags only say in which order the objects go out, so one
+- * that leads nowhere is left out. Their ids are read once, with the list; only for
+- * a tag whose object is in the pack the name is looked up, which decides.
++ * that leads nowhere is left out. Their ids are read once, with the list; the name
++ * is looked up, and decides, only where the list doesn't say it all.
+  */
+ static int mark_tagged(git_packbuilder *pb)
+ {
+@@ -962,7 +987,9 @@ static int mark_tagged(git_packbuilder *pb)
+ 
+ 		/* (a symbolic one has no id of its own) */
+ 		if (!target || git_packbuilder_pobjectmap_get(&po, &pb->object_ix, target) == 0) {
+-			if (git_reference_name_to_id(&id, pb->repo, git_reference_name(ref)) < 0)
++			if (target && listed_is_enough(ref))
++				po->tagged = 1;
++			else if (git_reference_name_to_id(&id, pb->repo, git_reference_name(ref)) < 0)
+ 				git_error_clear();
+ 			else if (git_packbuilder_pobjectmap_get(&po, &pb->object_ix, &id) == 0)
+ 				po->tagged = 1;
 ```
 
 ## Upgrading libgit2-sys

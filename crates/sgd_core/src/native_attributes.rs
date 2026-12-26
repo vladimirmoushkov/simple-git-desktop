@@ -425,21 +425,23 @@ impl Attributes {
         {
             return Err(Decline::new("the path is not a plain path inside the checkout"));
         }
+        let directory = path.rfind('/').map_or("", |slash| &path[..slash]);
+        Ok(self.of_folder(directory, index)?.resolve(path))
+    }
+
+    /// What decides for the files directly in `directory` ("" for the top): for a caller with many files of one folder.
+    pub fn of_folder(&self, directory: &str, index: &dyn IndexBlobs) -> Result<FolderRules, Decline> {
         let mut frames: Vec<Frame> = Vec::new();
         if let Some(rules) = self.outside_file("info", &self.sources.info)? {
             frames.push(Frame { base: String::new(), rules });
         }
-        let mut directories = vec![String::new()];
-        let mut at = 0;
-        while let Some(slash) = path[at..].find('/') {
-            at += slash;
-            directories.push(path[..at].to_string());
-            at += 1;
+        let mut above = Some(directory).filter(|directory| !directory.is_empty());
+        while let Some(folder) = above {
+            let rules = self.directory_file(folder, index)?;
+            frames.push(Frame { base: folder.to_string(), rules });
+            above = folder.rfind('/').map(|slash| &folder[..slash]);
         }
-        for directory in directories.iter().rev() {
-            let rules = self.directory_file(directory, index)?;
-            frames.push(Frame { base: directory.clone(), rules });
-        }
+        frames.push(Frame { base: String::new(), rules: self.directory_file("", index)? });
         if let Some(rules) = self.outside_file("global", &self.sources.global)? {
             frames.push(Frame { base: String::new(), rules });
         }
@@ -447,7 +449,38 @@ impl Attributes {
             frames.push(Frame { base: String::new(), rules });
         }
         frames.push(Frame { base: String::new(), rules: builtin_rules() });
-        Ok(evaluate(&frames, path))
+        Ok(FolderRules(frames))
+    }
+}
+
+/// See [`Attributes::of_folder`].
+pub(crate) struct FolderRules(Vec<Frame>);
+
+impl FolderRules {
+    /// Whether any line can give a file `name` this setting, whatever the file is called. If not, no file here has it.
+    pub fn can_give(&self, name: &str, setting: &Setting) -> bool {
+        self.0.iter().any(|frame| frame.rules.can_give(name, setting))
+    }
+
+    /// Whether a line for `path` gives it, or names a macro. If not, `path` does not have it. If so, [`FolderRules::resolve`]
+    /// says whether another line counts more.
+    pub fn may_give(&self, path: &str, name: &str, setting: &Setting) -> bool {
+        let is_macro = |said: &str| self.0.iter().any(|frame| frame.rules.meaning(said).is_some());
+        let asked = Asked::new(path.as_bytes(), false);
+        self.0.iter().any(|frame| {
+            let asked = asked.within(frame.base.as_bytes());
+            let mut lines = frame.rules.matching(&asked);
+            lines.any(|states| {
+                states
+                    .iter()
+                    .any(|(said, value)| said == name && value == setting || *value == Setting::Set && is_macro(said))
+            })
+        })
+    }
+
+    /// The settings of `path`, a file directly in the folder.
+    pub fn resolve(&self, path: &str) -> Resolved {
+        evaluate(&self.0, path)
     }
 }
 

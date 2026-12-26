@@ -5,8 +5,8 @@
 use super::digest::Hasher;
 use super::pointer::Pointer;
 use super::store::{Seen, Store, Written, seen};
-use crate::native_write::failpoint;
 use crate::native_write::flush::{self, Own};
+use crate::native_write::{failpoint, sharing};
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -29,13 +29,14 @@ impl Part {
     /// The part of `wanted` with what an earlier try left, or an empty one when another process holds it.
     pub(crate) fn open(store: &Store, wanted: &Pointer, stop: &dyn Fn() -> bool) -> Result<Part> {
         let folder = store.root().join(FOLDER);
-        std::fs::create_dir_all(&folder)?;
+        sharing::create_lfs_folders(&folder)?;
         let shared = folder.join(format!("sgd-{}.part", wanted.oid));
         let (file, path) = match hold(&shared)? {
             Some(file) => (file, shared),
             None => {
                 let own = folder.join(format!("sgd-{}-{}.part", wanted.oid, crate::revisions::unique_name()));
                 let file = File::options().read(true).write(true).create_new(true).open(&own)?;
+                sharing::lfs_file(&file, &own)?;
                 let _ = file.try_lock();
                 (file, own)
             }
@@ -114,7 +115,7 @@ impl Part {
         }
         let target = store.path(&self.wanted.oid);
         let folder = target.parent().expect("a folder above");
-        std::fs::create_dir_all(folder)?;
+        sharing::create_lfs_folders(folder)?;
         flush::file(&self.file, Own::LargeFile)?;
         let (whole, held) = (self.file.metadata()?, known(&self.file));
         failpoint("lfs:rename")?;
@@ -155,6 +156,10 @@ fn hold(path: &Path) -> Result<Option<File>> {
         }
         failpoint("lfs:part-held")?;
         if is_named(&file, path) {
+            // (one that another person began is that person's, and has its mode)
+            if file.metadata()?.len() == 0 {
+                let _ = sharing::lfs_file(&file, path);
+            }
             return Ok(Some(file));
         }
     }

@@ -253,6 +253,32 @@ fn the_note_knows_the_index_whatever_is_compared_for_it() {
     }
 }
 
+/// A file changed here and deleted there is in conflict, and the merge leaves it as HEAD has it: the index before the merge has
+/// it as the merge made it, too. Killed before the index is replaced, nothing was changed since; with something else staged
+/// afterwards it was.
+#[test]
+fn a_conflict_that_keeps_the_file_of_head_is_not_a_changed_index() {
+    for staged in [false, true] {
+        let (_sb, pair) = begin(&format!("imk_kept_{staged}"), false);
+        let d = pair.native.as_path();
+        git_ok(d, &["switch", "-q", "other"]);
+        git_ok(d, &["rm", "-q", "a.txt"]);
+        git_dated_ok(d, T0 + 40, &["commit", "-q", "-m", "gone"]);
+        git_ok(d, &["switch", "-q", "main"]);
+        assert!(die_at(d, "other", "index:install"), "staged={staged}");
+        let _ = std::fs::remove_file(folder(d).join("index.lock"));
+        if staged {
+            write(d, "later.txt", "later\n");
+            git_ok(d, &["add", "later.txt"]);
+        }
+        let found = seen(d).expect("an interrupted merge").state;
+        match staged {
+            false => assert!(matches!(found, State::NothingToRestore { .. }), "{found:?}"),
+            true => assert_eq!(found, State::IndexChanged),
+        }
+    }
+}
+
 #[test]
 fn a_commit_in_a_terminal_that_did_not_join_the_branches_is_named() {
     for conflict in [false, true] {

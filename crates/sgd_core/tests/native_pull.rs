@@ -606,6 +606,37 @@ fn a_submodule_pointer_and_a_new_one_are_moved_as_git_moves_them() {
     drop(pair.sandbox);
 }
 
+/// A submodule that the branch no longer has: its folder stays while it holds something, and goes when it is empty.
+#[test]
+fn a_submodule_that_is_dropped_keeps_its_folder_as_with_git() {
+    for held in [true, false] {
+        let name = format!("pull_ff_dropped_{held}");
+        let on_server = |_: &Sandbox, server: &Path| {
+            let head = run(server, &["rev-parse", "HEAD"]);
+            run(server, &["update-index", "--add", "--cacheinfo", &format!("160000,{},mod0", head.trim())]);
+            run(server, &["commit", "--quiet", "-m", "pointer"]);
+        };
+        let on_clone = |clone: &Path| {
+            run(clone, &["pull", "--quiet", "--ff-only"]);
+            if held {
+                std::fs::write(clone.join("mod0").join("mine.txt"), "mine\n").unwrap();
+            }
+        };
+        let pair = pair(&name, on_server, on_clone);
+        run(&pair.server, &["update-index", "--force-remove", "mod0"]);
+        run(&pair.server, &["commit", "--quiet", "-m", "dropped"]);
+        let (worked, said) = git_pull_stderr(&pair.oracle);
+        assert!(worked, "{said}");
+        let (_, outcome) = engine_pull(&pair.ours);
+        outcome.expect("the engine's pull");
+        assert_same_clones(&name, &pair.oracle, &pair.ours);
+        assert_eq!(pair.ours.join("mod0").join("mine.txt").exists(), held);
+        assert_eq!(pair.ours.join("mod0").exists(), held);
+        no_leftovers(&name, &pair.ours);
+        drop(pair.sandbox);
+    }
+}
+
 /// Git stops before the fetch for unmerged files and for an unfinished merge; the engine too, in the same words.
 #[test]
 fn unmerged_files_and_an_unfinished_merge_stop_the_pull_before_the_fetch() {

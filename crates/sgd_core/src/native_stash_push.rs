@@ -8,7 +8,7 @@
 //!
 //! Here the files are never removed or rewritten by this module. The reset is a *move* from `W` to HEAD, and the
 //! untracked files are removals of paths that the index (the locked copy) holds as `U` has them. That is exactly what
-//! the proof of a move needs ([`prove_move`](crate::native_write::worktree_guard::prove_move)): every path the move
+//! the proof of a move needs ([`prove_move_across`](crate::native_write::worktree_guard::prove_move_across)): every path the move
 //! changes must hold, on the disk, what the index says, and now the index says what the stash commits will hold. So a
 //! file is only ever overwritten or removed when the stash has its exact content, and the writer
 //! ([`apply`](crate::native_write::worktree_writer::apply)) looks at each file once more before it writes.
@@ -27,8 +27,11 @@
 //!
 //! Refused by name, before anything changes: no commit yet (Git says so as well), a conflicted index, a submodule that
 //! was added or removed or whose folder is gone, files that name another filter than Git LFS's, an assume-unchanged
-//! or skip-worktree file, a checkout with sparse rules, names that are not text,
+//! file, a skip-worktree file without a sparse checkout, names that are not text,
 //! and a status that could not be read exactly.
+//!
+//! In a sparse checkout the way back to HEAD ends as the patterns say ([`Border`]): files outside go, those inside that
+//! were left out come. What is edited outside is in the stash like anything else.
 
 use crate::Git;
 use crate::cancel::Cancel;
@@ -37,13 +40,13 @@ use crate::errors::Decline;
 use crate::model::{RepositoryLocation, StashPushResult};
 use crate::native_ignore::IgnoreSetup;
 use crate::native_write::checkout_guards::{self, Change};
-use crate::native_write::guards;
 use crate::native_write::hooks::HookSet;
 use crate::native_write::identity::{self, Ident, Role};
-use crate::native_write::index_txn::IndexTxn;
+use crate::native_write::index_txn::{IndexTxn, PushedOut};
 use crate::native_write::refs::HeadState;
+use crate::native_write::sparse_move::{self, Border, Conflicts};
 use crate::native_write::staging::{StashRules, Storing};
-use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move};
+use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move_across};
 use crate::native_write::worktree_writer;
 use crate::native_write::{self, failpoint, partial_error};
 use crate::object_id::Format;
@@ -189,7 +192,6 @@ pub(crate) fn push(
     let repo = native_write::open_for_write(git, location, OP)?;
     native_write::interrupted_merge::before_write(&repo, OP)?;
     native_write::stopped_switch::refuse(git, &repo, cancel)?;
-    guards::refuse_sparse_checkout(&repo, OP)?;
     let head = HeadState::read(&repo)?;
     let Some(head_id) = head.commit() else {
         return Err(git_error("You do not have the initial commit yet", 1));
@@ -203,9 +205,13 @@ pub(crate) fn push(
     if let Some(reason) = &status.refused {
         return Err(unsupported_error(OP, format!("the status could not be read ({reason}); nothing was changed")));
     }
-    if let Some(first) = status.unread.first() {
+    // (files outside a sparse checkout that are there again are compared below, once the lock has taken their mark off)
+    let (outside, unread): (Vec<_>, Vec<_>) =
+        status.unread.iter().partition(|file| file.reason == crate::native::OUTSIDE_AND_THERE);
+    let outside: Vec<&str> = outside.into_iter().map(|file| file.path.as_str()).collect();
+    if let Some(first) = unread.first() {
         let folded = first.path.to_lowercase();
-        if let Some(other) = status.unread.iter().skip(1).find(|other| other.path.to_lowercase() == folded) {
+        if let Some(other) = unread.iter().skip(1).find(|other| other.path.to_lowercase() == folded) {
             let (one, two) = if first.path < other.path { (first, other) } else { (other, first) };
             return Err(unsupported_error(
                 OP,
@@ -253,7 +259,8 @@ pub(crate) fn push(
     };
     let left: Vec<String> = left.into_iter().map(str::to_string).collect();
     // (Git makes a stash without files when such a folder is all there is)
-    if tracked.is_empty() && untracked.is_empty() && left.is_empty() {
+    let is_nothing_listed = tracked.is_empty() && untracked.is_empty() && left.is_empty();
+    if is_nothing_listed && outside.is_empty() {
         return Ok(StashPushResult { created: false, id: None, left });
     }
 
@@ -309,10 +316,15 @@ pub(crate) fn push(
     if txn.index.has_conflicts() {
         return Err(git_error("error: could not write index; resolve the conflicts first (needs merge)", 1));
     }
+    // (in a sparse checkout the mark is what leaves a file out, and the transaction has taken it off those that are there)
+    let is_sparse = sparse_move::is_on(&txn.repo, OP)?;
     for entry in txn.index.iter() {
         // assume-unchanged and skip-worktree files are not looked at by Git, so what it would save is not what the
         // working folder holds
-        if entry.flags & 0x8000 != 0 || entry.flags_extended & 0x4000 != 0 || entry.flags_extended & 0x2000 != 0 {
+        if entry.flags & 0x8000 != 0
+            || (entry.flags_extended & 0x4000 != 0 && !is_sparse)
+            || entry.flags_extended & 0x2000 != 0
+        {
             return Err(unsupported_error(
                 OP,
                 format!(
@@ -348,6 +360,10 @@ pub(crate) fn push(
     // Everything the stash holds is flushed once, before its reference names it. (The app asks nobody anything meanwhile.)
     let batch = native_write::flush::batch(&txn.repo);
     let index_tree = txn.write_tree().map_err(|e| native_write::fatal(&e))?;
+    let outside = changed_among(&txn, &outside)?;
+    if is_nothing_listed && outside.is_empty() && index_tree == head_tree {
+        return Ok(StashPushResult { created: false, id: None, left });
+    }
     // what Git's `diff-index HEAD` names: the paths where HEAD and the working folder differ. A path taken out of the
     // index (`git rm --cached`) and still on the disk is one of them, and its bytes go into the stash. A path that is
     // in the index but not in HEAD and is gone from the disk is not (HEAD and the folder agree), so the stash keeps it
@@ -372,8 +388,10 @@ pub(crate) fn push(
         })
         .map(|c| c.path.as_str())
         .chain(moved_from.filter(|path| on_disk(path)))
+        .chain(outside.iter().map(String::as_str))
         .collect();
     changed.sort_unstable();
+    changed.dedup();
     let gone = tracked.iter().filter(|c| c.worktree_code == 'D').map(|c| c.path.as_str());
     let gone: Vec<&str> = gone.filter(|path| *path == ".gitattributes" || path.ends_with("/.gitattributes")).collect();
     let reading = crate::lfs::store::Reading::new(cancel);
@@ -387,7 +405,7 @@ pub(crate) fn push(
     refuse_file_and_folder(&txn, &changed)?;
     // Git refreshes the index first, while the files and the attributes are still the ones that go into the stash: see
     // `native_write::refresh`. The changed files are staged or removed below.
-    let replaced = tracked.iter().map(|change| change.path.as_str());
+    let replaced = tracked.iter().map(|change| change.path.as_str()).chain(outside.iter().map(String::as_str));
     native_write::refresh::refresh_index(&mut txn, git, OP, replaced)
         .map_err(|e| nothing_changed(format!("the index could not be compared with the files ({})", e.message())))?;
     txn.stage_paths_with(git, OP, &changed, StashRules::IndexWithout(&gone), &storing, cancel)
@@ -414,8 +432,15 @@ pub(crate) fn push(
     // the tree of the stash itself (they are in `U`)
     let mut taken: Vec<Change> = Vec::new();
     let mut untracked_tree: Option<Oid> = None;
+    // entries of files that are left out, below the name of an untracked file or link (which has their folder's place)
+    let mut set_aside: Vec<IndexEntry> = Vec::new();
+    let left_out = |entry: &IndexEntry| entry.flags_extended & 0x4000 != 0;
     // with --include-untracked the commit of the untracked files is made even when there are none (an empty tree)
     if include_untracked {
+        if is_sparse {
+            let mut pushed_out = PushedOut::default();
+            set_aside = untracked.iter().flat_map(|path| pushed_out.by(&txn.index, path)).filter(left_out).collect();
+        }
         txn.stage_paths_with(git, OP, new, StashRules::None, &storing, cancel)
             .map_err(|e| with_note(e, "Cannot save the untracked files"))?;
         let mut only = Format::of_id(head_id).new_index().map_err(|e| native_write::fatal(&e))?;
@@ -454,7 +479,18 @@ pub(crate) fn push(
         ));
     }
     let request = MoveRequest { git, location, operation: OP, wording: WORDING, changes: &moves, reading };
-    let token = prove_move(&request, &txn.repo, &txn.index)?;
+    let border = Border::plan(&txn, &moves, &Conflicts::nothing_is_merged(), OP)?;
+    // Git writes HEAD's version over such a file, and what the person did there is not in the stash
+    if let Some(path) = border.as_ref().and_then(|border| border.there_already().first()) {
+        return Err(unsupported_error(
+            OP,
+            format!(
+                "'{path}' is marked as left out (skip-worktree), and it is there, so its changes would not be in the stash; \
+                 nothing was changed. Take the mark off with `git update-index --no-skip-worktree` and try again"
+            ),
+        ));
+    }
+    let token = prove_move_across(&request, &txn.repo, &txn.index, border.as_ref())?;
     // Git cleans before it resets, by the rules as they are now: what a stashed `.gitignore` ignores stays
     let mut folders = Vec::new();
     if include_untracked {
@@ -540,6 +576,18 @@ pub(crate) fn push(
         remove_empty_folders(&workdir, &folders);
     }
     let saved = failpoint("stash:index").map_err(|e| e.to_string()).and_then(|()| {
+        if let Some(border) = &border {
+            border.settle(&mut txn).map_err(|e| e.message().to_string())?;
+        }
+        txn.without_repository(|index| set_aside.iter().try_for_each(|entry| index.add(entry)))
+            .map_err(|e| e.message().to_string())?;
+        if border.is_some() {
+            // (a file outside that was missing is left out now, and Git removes the empty folders above it)
+            let missing = tracked.iter().filter(|c| c.worktree_code == 'D').map(|c| c.path.as_str());
+            let is_left_out =
+                |path: &&str| txn.index.get_path(Path::new(path), 0).is_some_and(|entry| left_out(&entry));
+            sparse_move::remove_empty_folders(&workdir, missing.filter(is_left_out));
+        }
         txn.write_tree().map_err(|e| e.message().to_string())?;
         txn.commit_if_changed().map(|_| ()).map_err(|e| e.message().to_string())
     });
@@ -572,6 +620,22 @@ pub(crate) fn push(
         ));
     }
     Ok(StashPushResult { created: true, id: Some(work_commit.to_string()), left })
+}
+
+/// Those of the tracked files `paths` that are not as the index has them.
+fn changed_among(txn: &IndexTxn, paths: &[&str]) -> Result<Vec<String>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut options = git2::DiffOptions::new();
+    options.disable_pathspec_match(true).include_typechange(true);
+    for path in paths {
+        options.pathspec(path).map_err(|e| native_write::fatal(&e))?;
+    }
+    let changed =
+        txn.repo.diff_index_to_workdir(Some(&txn.index), Some(&mut options)).map_err(|e| native_write::fatal(&e))?;
+    let names = changed.deltas().filter_map(|delta| delta.old_file().path()?.to_str().map(str::to_string));
+    Ok(names.filter(|name| paths.contains(&name.as_str())).collect())
 }
 
 /// What is true of a stash whose files or index could not all be put back to HEAD.

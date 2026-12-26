@@ -20,6 +20,8 @@
 #include "tree.h"
 #include "util.h"
 #include "revwalk.h"
+#include "refs.h"
+#include "fs_path.h"
 #include "commit_list.h"
 #include "streams/socket.h"
 
@@ -942,9 +944,32 @@ static void add_family_to_write_order(git_pobject **wo, size_t *endp,
 }
 
 /*
+ * Simple Git Desktop: README.md, patch 97. Whether the list has what a look at
+ * the name would give: not for one that leads to another name, one that can't be
+ * a name, and one that the list marks.
+ */
+static bool listed_is_enough(const git_reference *ref)
+{
+	const char *name = git_reference_name(ref);
+	int valid = 0;
+
+#ifdef GIT_I18N_ICONV
+	/* (a look can take the other spelling of an accent) */
+	if (git_fs_path_has_non_ascii(name, strlen(name)))
+		return false;
+#endif
+
+	if (git_reference_type(ref) != GIT_REFERENCE_DIRECT || ref->by_name)
+		return false;
+	if (git_reference_name_is_valid(&valid, name) < 0)
+		git_error_clear();
+	return valid != 0;
+}
+
+/*
  * Simple Git Desktop: the tags only say in which order the objects go out, so one
- * that leads nowhere is left out. Their ids are read once, with the list; only for
- * a tag whose object is in the pack the name is looked up, which decides.
+ * that leads nowhere is left out. Their ids are read once, with the list; the name
+ * is looked up, and decides, only where the list doesn't say it all.
  */
 static int mark_tagged(git_packbuilder *pb)
 {
@@ -962,7 +987,9 @@ static int mark_tagged(git_packbuilder *pb)
 
 		/* (a symbolic one has no id of its own) */
 		if (!target || git_packbuilder_pobjectmap_get(&po, &pb->object_ix, target) == 0) {
-			if (git_reference_name_to_id(&id, pb->repo, git_reference_name(ref)) < 0)
+			if (target && listed_is_enough(ref))
+				po->tagged = 1;
+			else if (git_reference_name_to_id(&id, pb->repo, git_reference_name(ref)) < 0)
 				git_error_clear();
 			else if (git_packbuilder_pobjectmap_get(&po, &pb->object_ix, &id) == 0)
 				po->tagged = 1;
@@ -3158,13 +3185,54 @@ static void free_listing(struct listing *all)
 	git_array_clear(all->known);
 }
 
+/*
+ * Simple Git Desktop: the trees of the newest commits that the walk was told to
+ * hide. The parents of the new commits are looked at in any case; these find
+ * what another branch of the other side has. With 20,000 tags there, all their
+ * trees took longer than the rest of a push. See
+ * third_party/libgit2-sys/README.md, patch 95.
+ */
+#define HIDDEN_COMMITS_TO_READ 100
+
+static int add_hidden_commits(struct listing *all, struct known_folder *root, git_revwalk *walk)
+{
+	git_vector hidden = GIT_VECTOR_INIT;
+	git_commit_list_node *node;
+	git_commit_list *list;
+	size_t i;
+	int error;
+
+	if ((error = git_vector_init(&hidden, 0, git_commit_list_time_cmp)) < 0)
+		return error;
+
+	for (list = walk->user_input; list; list = list->next) {
+		if (list->item->uninteresting &&
+		    (error = git_vector_insert(&hidden, list->item)) < 0)
+			goto done;
+	}
+
+	if (hidden.length > HIDDEN_COMMITS_TO_READ)
+		git_vector_sort(&hidden);
+
+	git_vector_foreach(&hidden, i, node) {
+		if (i == HIDDEN_COMMITS_TO_READ)
+			break;
+
+		if ((error = add_known_commit(all, root, &node->oid)) < 0)
+			goto done;
+	}
+
+done:
+	git_vector_dispose(&hidden);
+	return error;
+}
+
 int git_packbuilder_insert_walk(git_packbuilder *pb, git_revwalk *walk)
 {
 	struct listing all = { pb };
 	struct known_folder *root;
 	git_array_t(struct walk_object *) commits = GIT_ARRAY_INIT;
 	struct walk_object *obj, **at;
-	git_commit_list *list;
 	git_commit *commit;
 	git_oid id;
 	size_t i;
@@ -3181,19 +3249,16 @@ int git_packbuilder_insert_walk(git_packbuilder *pb, git_revwalk *walk)
 		goto done;
 	}
 
-	/* what the walk was told to hide: the commits are marked in it, their trees are not */
-	for (list = walk->user_input; list; list = list->next) {
-		if (list->item->uninteresting &&
-		    (error = add_known_commit(&all, root, &list->item->oid)) < 0)
-			goto done;
-	}
-
 	/*
 	 * Simple Git Desktop: all commits first, for what the other side has must
 	 * be known before the first tree. (At its end the walk forgets what is hidden.)
 	 */
 	while ((error = git_revwalk_next(&id, walk)) == 0) {
 		if ((commits.size % 1024) == 0 && (error = git_server_wait__check(0, 0)) < 0)
+			goto done;
+
+		/* (the walk has read the dates now) */
+		if (commits.size == 0 && (error = add_hidden_commits(&all, root, walk)) < 0)
 			goto done;
 
 		if ((error = add_known_parents(&all, root, walk, &id)) < 0 ||

@@ -156,23 +156,24 @@ fn a_submodule_folder_that_is_going_says_why_in_the_callers_words() {
     let sb = Sandbox::new("g2fix7_submodule_words");
     let pair = Pair::new(&sb);
     write(&pair.native, "sub/loose.txt", "a loose file\n");
-    let change = sgd_core::native_write::checkout_guards::Change {
+    let mut change = sgd_core::native_write::checkout_guards::Change {
         path: "sub".into(),
         old: Some((git2::Oid::from_str("1111111111111111111111111111111111111111").unwrap(), 0o160000)),
         new: None,
     };
-    for (wording, said, not) in [
-        (Wording::SWITCH, "is not part of the branch you are switching to", "removing"),
-        (Wording::REMOVE_WORKTREE, "belongs to the worktree you are removing", "switching"),
-    ] {
-        let error = sgd_core::native_write::checkout_guards::refuse_submodule_removal(
+    let ask = |wording: Wording, change: &sgd_core::native_write::checkout_guards::Change| {
+        sgd_core::native_write::checkout_guards::refuse_submodule_removal(
             &pair.native,
             "do it",
             wording.submodule_gone,
-            std::slice::from_ref(&change),
+            std::slice::from_ref(change),
         )
-        .expect_err("a folder with files is refused");
-        let text = error.to_string();
-        assert!(text.contains(said) && !text.contains(not), "{text}");
-    }
+    };
+    // (a switch leaves the folder where it is: g2_f01_submodule.rs)
+    ask(Wording::SWITCH, &change).unwrap();
+    let text = ask(Wording::REMOVE_WORKTREE, &change).expect_err("a folder with files is refused").to_string();
+    assert!(text.contains("belongs to the worktree you are removing") && !text.contains("switching"), "{text}");
+    change.new = Some((change.old.unwrap().0, 0o100644));
+    let text = ask(Wording::SWITCH, &change).expect_err("a file would take its place").to_string();
+    assert!(text.contains("files take the place of the submodule sub"), "{text}");
 }

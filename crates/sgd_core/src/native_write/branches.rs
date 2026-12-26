@@ -83,7 +83,10 @@ fn branch_ref(name: &str) -> String {
 }
 
 fn exists(repo: &Repository, name: &str) -> bool {
-    repo.find_reference(&branch_ref(name)).is_ok()
+    let full = branch_ref(name);
+    // (a disk of a Mac has one file for both spellings of an accent, so the new branch would hide a packed one)
+    repo.find_reference(&full).is_ok()
+        || crate::ref_store::stored_alike(repo.commondir(), &full).is_ok_and(|names| !names.is_empty())
 }
 
 fn committer(git: &Git, repo: &Repository) -> Result<Ident> {
@@ -383,7 +386,7 @@ fn create_on_unborn_head(
 /// The commit of the branch's upstream; None where it has none, or that is gone.
 fn upstream_of(repo: &Repository, name: &str, operation: &str) -> Result<Option<Oid>> {
     let config = repo.config()?;
-    let followed = Upstreams::of_one(&config, super::format_of(repo)?).of(name);
+    let followed = Upstreams::of_one(repo, &config, super::format_of(repo)?).of(name);
     // (not "it has none": the branch would be compared with HEAD instead, and can be lost)
     let followed = followed.map_err(|why| unsupported_error(operation, format!("{why}; nothing was changed")))?;
     match followed {
@@ -405,6 +408,8 @@ pub fn delete_branch(
     const OP: &str = "delete a branch";
     cancel.check()?;
     let repo = super::open_for_write(git, location, OP)?;
+    let given = name;
+    let name = &*crate::ref_store::one_spelling(&repo, given, OP)?;
     let reference = repo
         .find_reference(&branch_ref(name))
         .map_err(|_| git_error(format!("error: branch '{name}' not found"), 1))?;
@@ -437,7 +442,12 @@ pub fn delete_branch(
     // the settings are read and `config.lock` taken before the branch goes: a config that cannot be edited stops the
     // delete with nothing changed, and nobody can change it between the two steps
     let config = config_text::ConfigEdit::begin(&location.common_directory, OP)?;
-    let without = config_text::remove_branch_sections(config.text(), name);
+    let mut without = config_text::remove_branch_sections(config.text(), name);
+    if given != name {
+        // (settings that were made for the listed name)
+        let text = without.as_deref().unwrap_or(config.text());
+        without = config_text::remove_branch_sections(text, given).or(without);
+    }
     super::failpoint("delete:ref").map_err(|e| git_error(format!("fatal: cannot remove the ref: {e}"), 128))?;
     drop_ref(&repo, &mut hooks, &branch_ref(name), tip, OP, cancel)?;
     // the branch is gone; its settings go with it. A failure here leaves settings of a branch that no longer exists.
@@ -489,6 +499,7 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     cancel.check()?;
     validate(new)?;
     let repo = super::open_for_write(git, location, OP)?;
+    let (old, new) = (&*crate::ref_store::one_spelling(&repo, old, OP)?, &*git.new_branch_name(location, new));
     let head = HeadState::read(&repo)?;
     let old_ref = repo.find_reference(&branch_ref(old)).ok();
     let Some(tip) = old_ref.as_ref().and_then(|r| r.target()) else {

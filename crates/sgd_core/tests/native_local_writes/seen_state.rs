@@ -674,3 +674,134 @@ fn a_conflict_edited_while_a_pick_is_given_up_stays() {
         }
     }
 }
+
+/// A file in conflict whose folder has the name of a file (or a link) in HEAD, and the other way round. With HEAD's file at the
+/// folder's name Git does not give up the pick at all (`Entry 'f/a' not uptodate`, edited or not). This engine does, and asks
+/// the person first: the edited file is named, a call that was made before the edit changes nothing, and one that names it
+/// takes the file. A file that Git does not know, in the folder that has to make room, stays whatever was agreed to.
+#[test]
+fn an_edited_conflict_is_named_where_a_file_and_a_folder_have_one_name() {
+    let git = native_dated(T0 + 100);
+    let cancel = Cancel::new();
+    let kinds: &[&str] =
+        if cfg!(unix) { &["nothing", "file", "link", "folder"] } else { &["nothing", "file", "folder"] };
+    let mut tried = std::collections::BTreeMap::<(&str, &str), usize>::new();
+    for &head in kinds {
+        for what in ["skip", "abort", "merge"] {
+            for by_git in [true, false] {
+                // (the built-in engine does not begin such a pick or merge, so the others were stopped by Git)
+                if !by_git && head != "nothing" {
+                    continue;
+                }
+                let begin = |d: &Path, place: &sgd_core::RepositoryLocation| {
+                    let conflict = if head == "folder" { "f" } else { "f/a" };
+                    write(d, conflict, "1\n2\n3\n4\n5\n");
+                    write(d, "k", "k\n");
+                    git_ok(d, &["add", "-A"]);
+                    git_dated_ok(d, T0, &["commit", "-q", "-m", "base"]);
+                    git_ok(d, &["switch", "-q", "-c", "side"]);
+                    write(d, conflict, "1\n2\n3\n4\n5\npicked\n");
+                    git_dated_ok(d, T0 + 10, &["commit", "-q", "-a", "-m", "side"]);
+                    git_ok(d, &["switch", "-q", "main"]);
+                    git_ok(d, &["rm", "-q", conflict]);
+                    match head {
+                        "file" => write(d, "f", "own\n"),
+                        "folder" => write(d, "f/own", "own\n"),
+                        #[cfg(unix)]
+                        "link" => std::os::unix::fs::symlink("k", d.join("f")).unwrap(),
+                        _ => {}
+                    }
+                    git_ok(d, &["add", "-A"]);
+                    git_dated_ok(d, T0 + 20, &["commit", "-q", "-m", "main"]);
+                    if by_git {
+                        let verb = if what == "merge" { "merge" } else { "cherry-pick" };
+                        assert!(!git_dated_try(d, T0 + 30, &[verb, "side"]).ok());
+                    } else if what == "merge" {
+                        git.merge_branch(place, "main", &head_id(d), "side", None, &cancel).unwrap_err();
+                    } else {
+                        let side = [git_ok(d, &["rev-parse", "side"]).trim().to_string()];
+                        let options = CherryPickOptions { record_origin: false, no_commit: false, mainline: None };
+                        assert!(!git.cherry_pick(place, &side, &options, None, &cancel).unwrap().completed());
+                    }
+                };
+                // the files in conflict that are on the disk, each edited in a repository of its own
+                let sb = Sandbox::new(&format!("seen_one_name_{head}_{what}_{by_git}"));
+                let unmerged = |d: &Path| -> Vec<String> {
+                    let mut names: Vec<String> =
+                        git_ok(d, &["diff", "--name-only", "--diff-filter=U"]).lines().map(str::to_string).collect();
+                    names.retain(|name| std::fs::symlink_metadata(d.join(name)).is_ok_and(|meta| meta.is_file()));
+                    names.dedup();
+                    names
+                };
+                let first = Pair::empty(&sb).native;
+                begin(&first, &location(&first));
+                for (at, edited) in unmerged(&first).iter().enumerate() {
+                    let label = format!("HEAD has {head}, {what}, stopped by Git {by_git}, {edited}");
+                    let sb = Sandbox::new(&format!("seen_one_name_{head}_{what}_{by_git}_{at}"));
+                    let d = &Pair::empty(&sb).native;
+                    let place = location(d);
+                    begin(d, &place);
+                    let start = snapshot(d);
+                    // what is lost, and the call of a person who saw that
+                    type Call<'a> = Box<dyn Fn() -> Result<(), String> + 'a>;
+                    let look = || -> (Vec<String>, Call<'_>) {
+                        let said = |error: anyhow::Error| format!("{error:#}");
+                        if what == "merge" {
+                            let seen = git.merge_to_abort(&place).unwrap();
+                            let (git, place, cancel) = (&git, &place, &cancel);
+                            let lost = seen.lost.clone();
+                            let call =
+                                move || git.abort_merge_as_seen(place, &seen, None, cancel).map(drop).map_err(said);
+                            return (lost, Box::new(call));
+                        }
+                        let seen = git.read_cherry_pick_state(&place).unwrap().unwrap();
+                        let lost = git.lost_with_pick(&place, &seen).unwrap();
+                        assert!(lost.staged.is_empty(), "{label}: {:?}", lost.staged);
+                        let (git, place, cancel) = (&git, &place, &cancel);
+                        let call = move || match what {
+                            "skip" => git.skip_cherry_pick_as_seen(place, &seen, None, cancel).map(drop).map_err(said),
+                            _ => git.abort_cherry_pick_as_seen(place, &seen, None, cancel).map(drop).map_err(said),
+                        };
+                        (lost.in_conflict, Box::new(call))
+                    };
+                    let (lost, before_the_edit) = look();
+                    assert!(lost.is_empty(), "{label}: {lost:?}");
+                    write(d, edited, &format!("{}my edit\n", read(d, edited)));
+                    let edit = snapshot(d);
+                    before_the_edit().expect_err(&label);
+                    assert_eq!(snapshot(d), edit, "{label}: refused, and something changed");
+                    if what == "merge" {
+                        git.abort_merge(&place, &[], None, &cancel).expect_err(&label);
+                        assert_eq!(snapshot(d), edit, "{label}: refused, and something changed");
+                    }
+                    let (lost, _) = look();
+                    assert_eq!(lost, std::slice::from_ref(edited), "{label}");
+
+                    // the person's own file, in the folder that has to make room for HEAD's file, or that just goes
+                    if head != "folder" {
+                        write(d, "f/mine", "mine\n");
+                        let mine = snapshot(d);
+                        let (lost, agreed) = look();
+                        assert_eq!(lost, std::slice::from_ref(edited), "{label}");
+                        let done = agreed();
+                        assert_eq!(done.is_ok(), head == "nothing", "{label}: {done:?}");
+                        assert_eq!(read(d, "f/mine"), "mine\n", "{label}");
+                        if done.is_err() {
+                            assert_eq!(snapshot(d), mine, "{label}: refused, and something changed");
+                            std::fs::remove_file(d.join("f/mine")).unwrap();
+                        }
+                    }
+                    if head != "nothing" {
+                        look().1().unwrap_or_else(|error| panic!("{label}: {error}"));
+                        assert_eq!(git_ok(d, &["status", "--porcelain"]), "", "{label}");
+                    }
+                    assert_ne!(snapshot(d), start, "{label}");
+                    assert!(lock_files(d).is_empty(), "{label}: {:?}", lock_files(d));
+                    *tried.entry((head, what)).or_default() += 1;
+                }
+            }
+        }
+    }
+    println!("tried: {tried:?}");
+    assert_eq!(tried.len(), kinds.len() * 3, "{tried:?}");
+}

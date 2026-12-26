@@ -660,7 +660,7 @@ fn empty_pinned(
     for (position, (name, kind)) in listed.iter().enumerate() {
         let child_rel = format!("{rel}/{}", name.to_string_lossy());
         if let Some(Some((gone, lines))) = done.get_mut(position).map(Option::take) {
-            if !gone && !empty_what_became_a_folder(anchor, &path.join(name), &child_rel, lines, notes) {
+            if !gone && !remove_what_it_became(anchor, &path.join(name), &child_rel, lines, notes) {
                 all_gone = false;
             }
             continue;
@@ -679,7 +679,7 @@ fn empty_pinned(
             other => {
                 let mut local = Notes::new();
                 remove_entry(held, &child, name, *other, &child_rel, &mut local)
-                    || empty_what_became_a_folder(anchor, &child, &child_rel, local.lines, notes)
+                    || remove_what_it_became(anchor, &child, &child_rel, local.lines, notes)
             }
         };
         if !gone {
@@ -707,18 +707,17 @@ fn empty_pinned(
 }
 
 /// For an entry that did not go as the file or link that the listing said: a folder can have come in its place since, and goes
-/// as one. Whether it is gone; if not, `lines` says why when it is no folder.
+/// as one, or a link to a folder, which goes as the link (never what it leads to). Whether it is gone; if not, `lines` says
+/// why when it is neither.
 #[cfg(windows)]
-fn empty_what_became_a_folder(
-    anchor: &Rc<Anchor>,
-    path: &Path,
-    rel: &str,
-    lines: Vec<String>,
-    notes: &mut Notes,
-) -> bool {
-    if !std::fs::symlink_metadata(wide(path)).is_ok_and(|meta| meta.is_dir() && !link_like(&meta)) {
-        lines.into_iter().for_each(|line| notes.add(line));
-        return false;
+fn remove_what_it_became(anchor: &Rc<Anchor>, path: &Path, rel: &str, lines: Vec<String>, notes: &mut Notes) -> bool {
+    match std::fs::symlink_metadata(wide(path)) {
+        Ok(meta) if link_like(&meta) => return remove_kind(path, Kind::Link, rel, notes),
+        Ok(meta) if meta.is_dir() => {}
+        _ => {
+            lines.into_iter().for_each(|line| notes.add(line));
+            return false;
+        }
     }
     match pin_folder(path, rel, notes) {
         Pin::Held(pin) => empty_pinned(anchor, pin, path, rel, notes, None),

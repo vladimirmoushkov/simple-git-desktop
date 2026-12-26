@@ -9,6 +9,8 @@ use super::space;
 use super::store::{Reading, Seen, Store, one_more, seen};
 use super::waiting::{self, Waiting};
 use crate::native_write::failpoint;
+use crate::native_write::lock_owner::volume_allows_recovery;
+use crate::native_write::sharing;
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
 use std::path::Path;
@@ -46,15 +48,23 @@ impl Copies {
     /// Copies are made from here on, if `workdir` is on the disk of `store` and that has room for all of them: until the
     /// move begins they are there beside every old file. `needed`: what they and the objects that are kept need at most.
     pub(crate) fn allow(&self, store: &Store, workdir: &Path, needed: u64) {
-        // (most folders are like the top one, so a copy that can't be used is rarely made)
+        // (`lfs/tmp` itself is asked: it may be a link to another disk)
+        let waiting = store.root().join(waiting::FOLDER);
         let is_possible = needed >= LEAST
-            && std::fs::create_dir_all(store.root().join(waiting::FOLDER)).is_ok()
-            && makes_files_as(workdir, &store.root().join(waiting::FOLDER))
-            && space::same_disk(workdir, store.root())
-            && failpoint("lfs:ahead").is_ok()
-            && space::free(store.root()).is_some_and(|free| free >= needed.saturating_add(SPARE));
-        if is_possible && self.all().is_none() {
-            waiting::sweep(store, SystemTime::now());
+            && self.all().is_none()
+            && sharing::create_lfs_folders(&waiting).is_ok()
+            // (a network disk doesn't always say that its server has access lists)
+            && volume_allows_recovery(&waiting)
+            && space::same_disk(workdir, &waiting)
+            // (most folders are like the top one, so a copy that can't be used is rarely made)
+            && makes_files_as(workdir, &waiting)
+            && failpoint("lfs:ahead").is_ok();
+        if !is_possible {
+            return;
+        }
+        // (before the look at the room: the copies of a killed process may have taken it)
+        waiting::sweep(store, SystemTime::now());
+        if space::free(&waiting).is_some_and(|free| free >= needed.saturating_add(SPARE)) {
             *self.all() = Some(HashMap::new());
         }
     }
@@ -108,12 +118,16 @@ impl Ahead {
         if seen(copy.path()) != Some(known) || !makes_files_as(to.parent()?, copy.path().parent()?) {
             return None;
         }
+        // The date of the move, as a file has that is written now: with the earlier one of the copy, what a build made
+        // meanwhile of the old file would look newer than this one.
+        File::options().write(true).open(copy.path()).and_then(|file| file.set_modified(SystemTime::now())).ok()?;
+        let dated = seen(copy.path()).filter(|dated| dated.0 == known.0 && dated.1.0 == known.1.0)?;
         moves(copy.path(), to).ok()?;
         // (its old name is gone, so nothing is removed by it)
         drop(copy);
         let meta = std::fs::symlink_metadata(to).ok();
         // the new name changes one of the times; the rest is that of the file which was hashed
-        let is_it = seen(to).is_some_and(|now| now.0 == known.0 && now.1.0 == known.1.0 && now.1.1 == known.1.1);
+        let is_it = seen(to).is_some_and(|now| now.0 == dated.0 && now.1.0 == dated.1.0 && now.1.1 == dated.1.1);
         if !is_it {
             let _ = std::fs::remove_file(to);
             return None;
@@ -143,8 +157,105 @@ fn makes_files_as(_: &Path, _: &Path) -> bool {
 fn has_rules_for_new_files(folder: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(name) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else { return true };
-    // SAFETY: two NUL-terminated names; without room for the answer the call only gives its size.
-    let size = unsafe { libc::getxattr(name.as_ptr(), c"system.posix_acl_default".as_ptr(), std::ptr::null_mut(), 0) };
-    // (a disk without such lists has none)
-    size >= 0 || !matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ENODATA | libc::ENOTSUP))
+    has_a_list(|kind| {
+        // SAFETY: two NUL-terminated names; without room for the answer the call only gives its size.
+        let size = unsafe { libc::getxattr(name.as_ptr(), kind.as_ptr(), std::ptr::null_mut(), 0) };
+        if size >= 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    })
+}
+
+/// Whether `ask` finds an access list of any kind. True where it can't tell. (The kinds of NFSv4 have no part that is only
+/// for new files, so any list of theirs counts.)
+#[cfg(target_os = "linux")]
+fn has_a_list(ask: impl Fn(&std::ffi::CStr) -> std::io::Result<()>) -> bool {
+    [c"system.posix_acl_default", c"system.nfs4_acl", c"system.nfs4_acl_xdr"].into_iter().any(|kind| match ask(kind) {
+        Ok(()) => true,
+        // (none, or a disk without lists of this kind)
+        Err(error) => !matches!(error.raw_os_error(), Some(libc::ENODATA | libc::ENOTSUP)),
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::native_write::lock_owner::set_volume_allows_recovery;
+    use std::path::PathBuf;
+
+    fn folder(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("sgd-lfs-ahead-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("lfs")).unwrap();
+        folder
+    }
+
+    #[test]
+    fn an_access_list_of_any_kind_counts() {
+        let none = |code: i32| Err(std::io::Error::from_raw_os_error(code));
+        assert!(!has_a_list(|_| none(libc::ENOTSUP)));
+        assert!(!has_a_list(|_| none(libc::ENODATA)));
+        assert!(has_a_list(|_| none(libc::EACCES)), "it can't be told");
+        for there in [c"system.posix_acl_default", c"system.nfs4_acl", c"system.nfs4_acl_xdr"] {
+            assert!(has_a_list(|kind| if kind == there { Ok(()) } else { none(libc::ENOTSUP) }), "{there:?}");
+        }
+    }
+
+    #[test]
+    fn copies_are_made_only_where_the_move_can_use_them() {
+        let folder = folder("allow");
+        let store = Store::of(&folder);
+        let is_allowed = |is_local: bool| {
+            set_volume_allows_recovery(Some(is_local));
+            let copies = Copies::default();
+            copies.allow(&store, &folder, LEAST);
+            set_volume_allows_recovery(None);
+            copies.all().is_some()
+        };
+        assert!(is_allowed(true), "the premise");
+        assert!(!is_allowed(false), "a network disk");
+        // `lfs/tmp` is on another disk, which has room (nothing is written there)
+        std::fs::remove_dir(folder.join("lfs/tmp")).unwrap();
+        std::os::unix::fs::symlink("/dev", folder.join("lfs/tmp")).unwrap();
+        assert!(!is_allowed(true), "another disk");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// The disk is full of the copies of killed processes: they go before it is asked for room.
+    #[test]
+    fn what_a_killed_process_left_goes_also_without_room() {
+        let folder = folder("room");
+        let waiting = folder.join("lfs/tmp");
+        std::fs::create_dir(&waiting).unwrap();
+        let left = File::create(waiting.join("sgd-4194301-1")).unwrap();
+        left.set_modified(SystemTime::now() - std::time::Duration::from_secs(25 * 60 * 60)).unwrap();
+        set_volume_allows_recovery(Some(true));
+        let copies = Copies::default();
+        copies.allow(&Store::of(&folder), &folder, u64::MAX);
+        set_volume_allows_recovery(None);
+        assert!(copies.all().is_none(), "the premise: no disk has this room");
+        assert_eq!(std::fs::read_dir(&waiting).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_copy_that_is_changed_while_it_gets_its_name_is_not_taken() {
+        use std::io::Write;
+        let folder = folder("changed");
+        let store = Store::of(&folder);
+        let to = folder.join("file");
+        for is_changed in [false, true] {
+            let mut copy = Waiting::copy(&store, &b"content"[..], &|| false, &|_| {}).unwrap();
+            copy.rest().unwrap();
+            let known = seen(copy.path()).unwrap();
+            let ahead = Ahead(Arc::new(Mutex::new(Some((copy, known)))));
+            let placed = ahead.place(&to, |from, to| {
+                if is_changed {
+                    File::options().write(true).open(from)?.write_all(b"another")?;
+                }
+                std::fs::rename(from, to)
+            });
+            assert_eq!((placed.is_some(), to.exists()), (!is_changed, !is_changed));
+            let _ = std::fs::remove_file(&to);
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }

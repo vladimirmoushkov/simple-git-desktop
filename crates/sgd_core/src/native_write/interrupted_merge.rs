@@ -5,7 +5,7 @@
 //! A merge therefore leaves a note of its own, `sgd-merging` in the worktree's Git folder. It is written and flushed under
 //! `index.lock` just before the index is replaced. It goes when the merge is committed, or, where the merge stops, when
 //! `MERGE_HEAD`, `MERGE_MODE` and `MERGE_MSG` are on the disk: a merge that is committed at once flushes none of them. The
-//! note holds what those three files are made of, the commit HEAD was at, and a digest of the index before and after. A
+//! note holds what those three files are made of, the commit HEAD was at, and a digest of the index that the merge saves. A
 //! hook does not see `MERGE_HEAD` earlier than with Git, and Git takes no notice of the file.
 //!
 //! [`interrupted_merge`] reads and writes nothing. [`before_write`] is called by every write that changes the index, the
@@ -134,8 +134,11 @@ struct Note {
     host: Option<String>,
     pid: u32,
     start: Option<u64>,
-    /// The digests of the index, before and after.
+    /// The digest of the index the merge started from; zero says that it held what the tree of `plan.head` does. (An
+    /// earlier version knows only digests. It takes zero for an index that was changed since, where a conflict kept the file
+    /// of HEAD.)
     before: Oid,
+    /// The digest of the index that the merge saves.
     after: Oid,
     plan: Plan,
 }
@@ -231,7 +234,6 @@ fn running() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
 pub(crate) struct Pending {
     plan: Plan,
     file: PathBuf,
-    before: Option<Oid>,
     written: bool,
 }
 
@@ -247,25 +249,21 @@ impl Pending {
     /// Refuses when a note is there that must not be replaced; nothing is changed yet.
     pub(crate) fn new(repo: &Repository, plan: Plan) -> Result<Pending> {
         may_replace(repo, plan.theirs)?;
-        Ok(Pending { file: super::resolved_folder(repo.path()).join(NOTE), plan, before: None, written: false })
+        Ok(Pending { file: super::resolved_folder(repo.path()).join(NOTE), plan, written: false })
     }
 
-    /// `index` is the one the merge starts from; its lock is held.
-    pub(crate) fn begin(&mut self, repo: &Repository, index: &Index) -> Result<()> {
-        self.before = Some(digest(super::format_of(repo)?, index)?);
-        Ok(())
-    }
-
-    /// The note is on the disk when this returns; `index` is what the merge is about to save.
+    /// The note is on the disk when this returns; `index` is what the merge is about to save. It started from an index with
+    /// nothing staged (`integrate::NothingStaged`, asked again under the lock).
     pub(crate) fn write(&mut self, repo: &Repository, index: &Index) -> Result<()> {
         super::failpoint("merge-note:write").map_err(|e| cannot_write(&e))?;
-        let after = digest(super::format_of(repo)?, index)?;
+        let ids = super::format_of(repo)?;
+        let after = digest(ids, index)?;
         let pid = std::process::id();
         let note = Note {
             host: lock_owner::host_name(),
             pid,
             start: lock_owner::process_start(pid),
-            before: self.before.unwrap_or(after),
+            before: ids.zero(),
             after,
             plan: self.plan.clone(),
         };
@@ -436,6 +434,15 @@ fn look(repo: &Repository) -> Result<Option<Seen>> {
     Ok(Some(Seen::Interrupted(seen, Some(Box::new(note)))))
 }
 
+/// Whether `index`, whose digest is `now`, holds what the one did that the merge started from.
+fn was_there_before(repo: &Repository, note: &Note, index: &Index, now: Oid) -> Result<bool> {
+    if !note.before.is_zero() {
+        return Ok(now == note.before);
+    }
+    let head = repo.find_commit(note.plan.head).map_err(|e| super::fatal(&e))?;
+    Ok(super::integrate::staged_in(repo, index, head.tree_id())?.is_empty())
+}
+
 fn state_of(
     repo: &Repository,
     ids: Format,
@@ -459,7 +466,7 @@ fn state_of(
     let staged = made.staged(&index);
     if head == Some(note.plan.head)
         && !other_merge
-        && now != note.before
+        && !was_there_before(repo, note, &index, now)?
         && (made.changed.is_empty() || !staged.is_empty())
     {
         return Ok(InterruptedMergeState::IndexChanged);

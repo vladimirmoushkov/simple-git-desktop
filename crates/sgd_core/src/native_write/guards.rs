@@ -334,7 +334,19 @@ const MAIN_PLACE: &str = "main worktree";
 /// does not know about rebase or bisect). `include_own` also reports the worktree of `repo` itself (wanted for delete and
 /// rename, not for switch).
 pub fn branch_uses(repo: &Repository, branch: &str, include_own: bool, asked: UsesOf) -> Result<Vec<BranchUse>> {
-    Ok(used_branches(repo, include_own, asked)?.remove(branch.as_bytes()).unwrap_or_default())
+    Ok(uses_of(&used_branches(repo, include_own, asked)?, branch))
+}
+
+/// The uses of `branch` among all, also under the other spelling of an accent where the disk has one file for both: HEAD can
+/// name a branch otherwise than its file.
+pub fn uses_of(used: &HashMap<Vec<u8>, Vec<BranchUse>>, branch: &str) -> Vec<BranchUse> {
+    let is_it = |name: &[u8]| {
+        name == branch.as_bytes()
+            || std::str::from_utf8(name).is_ok_and(|name| crate::same_names::is_one_file(name, branch))
+    };
+    let mut found: Vec<_> = used.iter().filter(|(name, _)| is_it(name)).collect();
+    found.sort_by_key(|(name, _)| *name);
+    found.into_iter().flat_map(|(_, uses)| uses.iter().cloned()).collect()
 }
 
 /// Every branch in use, by its name without `refs/heads/`, with its uses (see [`branch_uses`]): the files are read once,
@@ -536,6 +548,15 @@ impl FilterCheck {
         self.attributes.resolve(path, index)
     }
 
+    /// The rules for the files directly in `folder`.
+    pub(crate) fn of_folder(
+        &self,
+        folder: &str,
+        index: &dyn IndexBlobs,
+    ) -> Result<crate::native_patch::attributes::FolderRules, Decline> {
+        self.attributes.of_folder(folder, index)
+    }
+
     /// Whether Git would convert `path` in a way this engine does not apply: with a `filter` driver (Git LFS is the common case)
     /// or a `working-tree-encoding`. libgit2 writes such a file as it is in the repository.
     fn names_conversion(&self, path: &str, index: &dyn IndexBlobs) -> Result<bool, Decline> {
@@ -596,24 +617,41 @@ impl IndexBlobs for IndexView<'_> {
                 .or_else(|| self.index.get_path(Path::new(path), 2))
                 .map(|entry| (entry.id, entry.mode)),
         };
-        let Some((id, mode)) = found else { return Ok(IndexBlob::Absent) };
-        if mode & 0o170000 != 0o100000 {
-            return Ok(IndexBlob::Other);
-        }
-        let (size, kind) = self
-            .repo
-            .odb()
-            .and_then(|odb| odb.read_header(id))
-            .map_err(|error| Decline::new(format!("the index's {path} could not be read ({error})")))?;
-        if kind != ObjectType::Blob || size as u64 > SMALL_WORKING_FILE_LIMIT {
-            return Err(Decline::new(format!("the index's {path} is not a small file")));
-        }
-        let blob = self
-            .repo
-            .find_blob(id)
-            .map_err(|error| Decline::new(format!("the index's {path} could not be read ({error})")))?;
-        Ok(IndexBlob::Regular(blob.content().to_vec()))
+        attribute_blob_of(self.repo, path, found)
     }
+}
+
+/// The same for the engine's own reading of the index file.
+pub(crate) struct FileView<'a>(pub &'a Repository, pub &'a crate::index::IndexFile);
+
+impl IndexBlobs for FileView<'_> {
+    fn attribute_blob(&self, path: &str) -> Result<IndexBlob, Decline> {
+        let FileView(repo, index) = self;
+        let first = index.entries.partition_point(|entry| entry.path.as_bytes() < path.as_bytes());
+        let mut of_path = index.entries[first..].iter().take_while(|entry| entry.path == path);
+        let found = match of_path.find(|entry| matches!(entry.stage, 0 | 2)) {
+            Some(entry) => Some((index.oid(entry).map_err(|error| Decline::new(error.to_string()))?, entry.mode)),
+            None => None,
+        };
+        attribute_blob_of(repo, path, found)
+    }
+}
+
+fn attribute_blob_of(repo: &Repository, path: &str, found: Option<(Oid, u32)>) -> Result<IndexBlob, Decline> {
+    let Some((id, mode)) = found else { return Ok(IndexBlob::Absent) };
+    if mode & 0o170000 != 0o100000 {
+        return Ok(IndexBlob::Other);
+    }
+    let (size, kind) = repo
+        .odb()
+        .and_then(|odb| odb.read_header(id))
+        .map_err(|error| Decline::new(format!("the index's {path} could not be read ({error})")))?;
+    if kind != ObjectType::Blob || size as u64 > SMALL_WORKING_FILE_LIMIT {
+        return Err(Decline::new(format!("the index's {path} is not a small file")));
+    }
+    let blob =
+        repo.find_blob(id).map_err(|error| Decline::new(format!("the index's {path} could not be read ({error})")))?;
+    Ok(IndexBlob::Regular(blob.content().to_vec()))
 }
 
 pub(crate) fn refuse_named(operation: &str, found: &[String]) -> Result<()> {

@@ -184,6 +184,20 @@ pub fn done<T>(result: anyhow::Result<T>) -> anyhow::Result<()> {
     result.map(|_| ())
 }
 
+/// A file that holds its Git LFS pointer, whose content is in the store.
+pub fn pointer_here(scene: &Scene) {
+    const OID: &str = "2c8b08da5ce60398e1f19af0e5dccc744df274b826abe585eaba68c525434806"; // of "one\n"
+    let (sandbox, repo) = (&scene.fixture.sandbox, &scene.fixture.repo);
+    sandbox.write(repo, ".gitattributes", "large.bin filter=lfs -text\n");
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{OID}\nsize 4\n");
+    sandbox.write(repo, "large.bin", &pointer);
+    run(repo, &["add", ".gitattributes", "large.bin"]);
+    run(repo, &["commit", "--quiet", "-m", "a large file"]);
+    let folder = scene.repo.common_directory.join("lfs/objects/2c/8b");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(OID), "one\n").unwrap();
+}
+
 pub fn resolved(scene: &Scene) {
     scene.fixture.sandbox.write(&scene.fixture.stopped, "shared.txt", "resolved\n");
     run(&scene.fixture.stopped, &["add", "shared.txt"]);
@@ -295,9 +309,18 @@ pub fn writes() -> Vec<Row> {
         row("take_conflict_side_noticing", |git, on| {
             done(git.take_conflict_side_noticing(&on.stopped, "shared.txt", ConflictSide::Ours, &Cancel::new()))
         }),
+        row("take_conflict_side_with_progress", |git, on| {
+            let side = ConflictSide::Ours;
+            done(git.take_conflict_side_with_progress(&on.stopped, "shared.txt", side, None, &Cancel::new()))
+        }),
+        after(pointer_here, "download_large_files", |git, on| {
+            let done = git.download_large_files(&on.repo, None, &Cancel::new())?;
+            assert_eq!(done.written, ["large.bin"]);
+            Ok(())
+        }),
         row("commit", |git, on| git.commit(&on.repo, "a commit", None, None, &Cancel::new())),
         row("commit_as_seen", |git, on| {
-            git.commit_as_seen(&on.repo, "a commit", None, &gits().status(&on.repo)?, None, &Cancel::new())
+            git.commit_as_seen(&on.repo, "a commit", None, &gits().status(&on.repo)?, None, &Cancel::new()).map(|_| ())
         }),
         row("switch", |git, on| git.switch(&on.side, "feature/größe", None, &Cancel::new())),
         row("switch_noticing", |git, on| done(git.switch_noticing(&on.side, "feature/größe", None, &Cancel::new()))),
@@ -339,7 +362,9 @@ pub fn writes() -> Vec<Row> {
         }),
         row("cherry_pick", |git, on| {
             let commits = [on.id("feature/größe")];
-            done(git.cherry_pick(&on.side, &commits, &CherryPickOptions::default(), None, &Cancel::new()))
+            let picked = git.cherry_pick(&on.side, &commits, &CherryPickOptions::default(), None, &Cancel::new())?;
+            anyhow::ensure!(picked.stop != Some(CherryPickStop::Empty), "the previous cherry-pick is now empty");
+            Ok(())
         }),
         after(resolved, "continue_cherry_pick", |git, on| {
             done(git.continue_cherry_pick(&on.stopped, None, &Cancel::new()))

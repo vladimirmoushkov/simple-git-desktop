@@ -23,6 +23,7 @@
 
 use crate::Git;
 use crate::cancel::Cancel;
+use crate::lfs::bring;
 use crate::lfs::store::Reading;
 use crate::model::{RepositoryLocation, Worktree};
 use crate::native_write::checkout_guards::{self, Change};
@@ -33,6 +34,7 @@ use crate::native_write::identity::{self, Ident};
 use crate::native_write::index_txn::IndexTxn;
 use crate::native_write::new_branch::{self, Follows};
 use crate::native_write::sharing;
+use crate::native_write::worktree_lfs::look_ahead_of_a_new_folder;
 use crate::native_write::{worktree_guard, worktree_writer};
 use crate::object_id::{Format, zero_beside};
 use crate::process::{git_error, unsupported_error};
@@ -578,6 +580,7 @@ pub(crate) fn add(
     branch: &str,
     start: Option<&str>,
     cancel: &Cancel,
+    round: bring::Round<'_>,
 ) -> Result<()> {
     cancel.check()?;
     let ctx = context(git, location, ADD)?;
@@ -625,7 +628,9 @@ pub(crate) fn add(
             }
             return Err(git_error(message, 255));
         }
-        if ctx.repo.find_reference(&full_branch).is_ok() {
+        let is_there = ctx.repo.find_reference(&full_branch).is_ok()
+            || !crate::ref_store::stored_alike(&ctx.common, &full_branch)?.is_empty();
+        if is_there {
             return Err(git_error(format!("fatal: a branch named '{branch}' already exists"), 255));
         }
     }
@@ -674,6 +679,19 @@ pub(crate) fn add(
         None => None,
     };
     let who = identity::reflog_committer(git, &ctx.repo.config()?, None)?;
+    // Large files are downloaded before the branch and the folder are made. (The settings of a new branch are not written yet;
+    // git-lfs asks the remote that they will name.)
+    let reading = Reading::new(cancel);
+    let from = bring::From {
+        commit: target,
+        reference: new_start.is_none().then_some(full_branch.as_str()),
+        remote: follows.as_ref().map(|follows| follows.remote.as_str()).filter(|remote| *remote != "."),
+        stays: bring::NOTHING,
+    };
+    let place = path.ancestors().find(|folder| folder.is_dir()).unwrap_or(&ctx.common);
+    bring::listed(&reading, &from, round, || {
+        look_ahead_of_a_new_folder(git, &ctx.repo, place, &tree, ADD, &changes, &reading)
+    })?;
     cancel.check()?;
 
     // nothing has been touched so far
@@ -697,6 +715,9 @@ pub(crate) fn add(
                 new_start: new_start.as_ref(),
                 follows: follows.as_ref(),
                 who: &who,
+                reading: &reading,
+                from: &from,
+                round,
                 cancel,
             },
         )
@@ -753,6 +774,9 @@ struct BuildRequest<'a> {
     new_start: Option<&'a Start>,
     follows: Option<&'a Follows>,
     who: &'a Ident,
+    reading: &'a Reading,
+    from: &'a bring::From<'a>,
+    round: bring::Round<'a>,
     cancel: &'a Cancel,
 }
 
@@ -859,9 +883,13 @@ fn build(
     let work_text = written_path(path, ADD)?;
     let admin_text = written_path(&admin, ADD)?;
     write(&path.join(".git"), &format!("gitdir: {admin_text}\n"))?;
-    // (these two keep the mode of the umask in a shared repository, as with Git)
-    crate::written::write(admin.join("gitdir"), format!("{work_text}/.git\n")).map_err(|e| io_fatal(&e))?;
-    crate::written::write(admin.join("commondir"), "../..\n").map_err(|e| io_fatal(&e))?;
+    // (These two keep the mode of the umask in a shared repository, as with Git. They are never there empty: with an empty
+    // `commondir`, which a kill between its making and its writing would leave, `git fsck`, `git gc` and `git worktree list` end
+    // with an error in the whole repository.)
+    for (name, text) in [("gitdir", format!("{work_text}/.git\n")), ("commondir", "../..\n".to_string())] {
+        sharing::as_umask(|| crate::native_write::lock_file::write_whole(&admin.join(name), text.as_bytes(), None))
+            .map_err(|e| io_fatal(&e))?;
+    }
     // (Git asks about HEAD before there is a file, too)
     RefTransaction::symbolic(Format::of_id(target), full_branch.as_bytes(), "HEAD")
         .around(hooks, cancel, || write(&admin.join("HEAD"), &format!("ref: {full_branch}\n")))?;
@@ -870,9 +898,19 @@ fn build(
     // the files and the index, under an `index.lock` of ours: nobody else's index write is overwritten, and a failure or
     // a kill leaves no half-written index (the lock file is all that is left, as with Git)
     let mut txn = IndexTxn::begin(path, ADD)?;
-    let reading = Reading::new(cancel);
-    let proof =
-        worktree_guard::prove_first_checkout(git, &txn.repo, &txn.index, request.changes, ADD, DURING, Some(&reading));
+    // (An object that is damaged, or has gone since the look ahead: what was made is taken back, and it all begins again with
+    // the download.)
+    let proof = bring::listed(request.reading, request.from, request.round, || {
+        worktree_guard::prove_first_checkout(
+            git,
+            &txn.repo,
+            &txn.index,
+            request.changes,
+            ADD,
+            DURING,
+            Some(request.reading),
+        )
+    });
     let proof = match proof {
         Ok(proof) => proof,
         Err(error) => {

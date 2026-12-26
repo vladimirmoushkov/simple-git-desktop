@@ -56,7 +56,8 @@ impl Git {
         let mut walk = Ancestry::open(&repository, cancel).ok();
         let config = repository.config().and_then(|mut config| config.snapshot()).ok();
         let ids = Format::of(&repository).ok();
-        let mut upstreams = config.as_ref().zip(ids).and_then(|(config, ids)| Upstreams::of_all(config, ids).ok());
+        let mut upstreams =
+            config.as_ref().zip(ids).and_then(|(config, ids)| Upstreams::of_all(&repository, config, ids).ok());
         for branch in branches {
             cancel.check()?;
             let Ok((branch, kind)) = branch else { continue };
@@ -79,7 +80,8 @@ impl Git {
             };
             let upstream_ref = upstream_ref.as_str();
             // (an upstream can be a local branch)
-            let short = upstream_ref.strip_prefix("refs/remotes/").or_else(|| upstream_ref.strip_prefix("refs/heads/"));
+            let places = ["refs/remotes/", "refs/heads/", "refs/tags/"];
+            let short = places.iter().find_map(|place| upstream_ref.strip_prefix(place));
             let upstream = short.unwrap_or(upstream_ref).to_string();
             let tip = branch.get().peel_to_commit().ok().map(|commit| commit.id());
             let upstream_tip = repository.find_reference(upstream_ref).ok().and_then(|r| r.peel_to_commit().ok());

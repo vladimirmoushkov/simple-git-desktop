@@ -12,6 +12,7 @@
 //! - [`write_new_files`]: the folder of a new submodule is empty and its repository has no index yet (an initial
 //!   checkout): the files of the commit HEAD already names are written, nothing else changes.
 
+use crate::lfs::bring;
 use crate::native_write::checkout_guards::{self, Change};
 use crate::native_write::commit::transaction_line;
 use crate::native_write::head::LogEntry;
@@ -31,6 +32,8 @@ use std::path::{Path, PathBuf};
 
 const OP: &str = "update submodules";
 const GITLINK: u32 = 0o160000;
+/// What is true when the large files of one submodule can't be had: others may be done.
+const STAYS: &str = "this submodule was not changed";
 
 /// `git checkout -q <commit>` words its refusals as a branch switch does.
 const CHECKOUT: Wording = Wording { during: "the submodule was being updated", ..Wording::SWITCH };
@@ -88,6 +91,7 @@ pub(crate) fn write_new_files(
     commit: Oid,
     written: &mut Written,
     cancel: &Cancel,
+    round: bring::Round<'_>,
 ) -> Result<Vec<String>> {
     cancel.check()?;
     let repo = native_write::open_for_write(git, location, OP)?;
@@ -102,7 +106,8 @@ pub(crate) fn write_new_files(
         changes: &changes,
         reading: crate::lfs::store::Reading::new(cancel),
     };
-    let first = worktree_guard::prove_move(&request, &repo, &repo.index().map_err(|e| native_write::fatal(&e))?)?;
+    let wanted_by = bring::From { commit, reference: None, remote: None, stays: STAYS };
+    let first = bring::prove(&request, &repo, &repo.index().map_err(|e| native_write::fatal(&e))?, &wanted_by, round)?;
     cancel.check()?;
     let mut txn = IndexTxn::begin(&native_write::resolved_folder(&workdir), OP)?;
     let token = if first.still_valid(&txn.index) {
@@ -153,6 +158,7 @@ pub(crate) fn check_out_detached(
     target: Oid,
     mut emptied: Option<&mut Written>,
     cancel: &Cancel,
+    round: bring::Round<'_>,
 ) -> Result<Vec<String>> {
     cancel.check()?;
     let repo = native_write::open_for_write(git, location, OP)?;
@@ -185,7 +191,8 @@ pub(crate) fn check_out_detached(
         Some(_) => native_write::format_of(&repo)?.new_index(),
         None => repo.index(),
     };
-    let first = worktree_guard::prove_move(&request, &repo, &index.map_err(|e| native_write::fatal(&e))?)?;
+    let wanted_by = bring::From { commit: target, reference: None, remote: None, stays: STAYS };
+    let first = bring::prove(&request, &repo, &index.map_err(|e| native_write::fatal(&e))?, &wanted_by, round)?;
     cancel.check()?;
 
     let mut owner = SwitchOwner::claim(repo.path(), OP)?;

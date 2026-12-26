@@ -330,13 +330,6 @@ pub fn write_hook(bare: &Path, name: &str, script: &str) {
 
 /// A certificate in DER form.
 pub fn der_of(cert: &Path) -> Vec<u8> {
-    // (asked again for the same one by every row of a table; by content: a test may write another one to the same path)
-    static KNOWN: Mutex<Vec<(Vec<u8>, Vec<u8>)>> = Mutex::new(Vec::new());
-    let content = fs::read(cert).unwrap();
-    let mut known = KNOWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((_, der)) = known.iter().find(|(known, _)| *known == content) {
-        return der.clone();
-    }
     let openssl = find_program(&["openssl.exe", "openssl"]).expect("openssl");
     let output = Command::new(openssl)
         .args(["x509", "-outform", "der", "-in"])
@@ -345,7 +338,6 @@ pub fn der_of(cert: &Path) -> Vec<u8> {
         .output()
         .expect("run openssl");
     assert!(output.status.success(), "openssl x509 (leaf der)");
-    known.push((content, output.stdout.clone()));
     output.stdout
 }
 
@@ -977,58 +969,6 @@ fn clear_read_only(path: &Path) {
                 let _ = fs::set_permissions(entry.path(), permissions);
             }
         }
-    }
-}
-
-/// Copies a folder. A repository that many rows of a table begin with is made once and copied: on Windows each start of Git
-/// costs more than such a copy.
-pub fn copy_all(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap().map(Result::unwrap) {
-        let (from, to) = (entry.path(), to.join(entry.file_name()));
-        if entry.file_type().unwrap().is_dir() {
-            copy_all(&from, &to);
-        } else {
-            fs::copy(&from, &to).unwrap();
-        }
-    }
-}
-
-/// The folder `name` that `make` fills the first time it is asked for in this run. Only to be copied from.
-pub fn made_once(name: &str, make: impl FnOnce(&Path)) -> PathBuf {
-    static MADE: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let folder = init().root.join("made-once").join(name);
-    let mut made = MADE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !made.iter().any(|known| known == name) {
-        remove_all(&folder);
-        fs::create_dir_all(&folder).unwrap();
-        make(&folder);
-        made.push(name.to_string());
-    }
-    folder
-}
-
-/// Runs `row` for every one of `rows`, a few at a time. For rows that share nothing (each with a server and folders of its
-/// own); the test still has its turn (`serial`), so nothing else runs beside them. Every row is run, also when one fails, and the
-/// test fails with the first failure; each has printed its own.
-pub fn side_by_side<T: Sync>(rows: &[T], row: impl Fn(&T) + Sync) {
-    const AT_ONCE: usize = 4;
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let failed = Mutex::new(None);
-    std::thread::scope(|scope| {
-        for _ in 0..AT_ONCE.min(rows.len()) {
-            scope.spawn(|| {
-                while let Some(one) = rows.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| row(one)));
-                    if let Err(why) = ended {
-                        failed.lock().unwrap().get_or_insert(why);
-                    }
-                }
-            });
-        }
-    });
-    if let Some(why) = failed.into_inner().unwrap() {
-        std::panic::resume_unwind(why);
     }
 }
 

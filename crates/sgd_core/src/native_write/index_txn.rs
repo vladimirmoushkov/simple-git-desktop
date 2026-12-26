@@ -428,6 +428,7 @@ impl IndexTxn {
             Some(SeenIndex { bytes, index }) => bytes.map(|bytes| (bytes, index)),
             None => read_whole(&target, ids, operation)?,
         };
+        super::probe::mark("index: first reading");
         run_before_lock_hook();
         match super::lock_file::create_exclusive_with(&lock, create_new) {
             Ok(file) => drop(file),
@@ -450,6 +451,7 @@ impl IndexTxn {
         // of what we edit, and nobody can change the file until we are done.
         // (The same bytes as at the first look, every one of them, need not be read as an index again. Its size, its times and
         // its checksum would not do: with `index.skipHash` the checksum is zero in every index.)
+        super::probe::mark("index: lock file, old copies looked for");
         let as_seen = first.as_ref().is_some_and(|(bytes, _)| holds_exactly(&target, bytes));
         let read = match first {
             Some(read) if as_seen => Some(read),
@@ -469,6 +471,7 @@ impl IndexTxn {
             // data still match.
             crate::written::finish(file, bytes, &work).map_err(|e| io_anyhow(&e))?;
         }
+        super::probe::mark("index: same bytes under the lock, private copy");
         let index_seconds = before
             .as_ref()
             .and_then(|_| std::fs::metadata(&target).and_then(|m| m.modified()).ok())
@@ -897,7 +900,10 @@ impl IndexTxn {
         let (trust_ctime, check_stat) = stat_settings(&self.repo);
         let counts =
             Counts { change_time: trust_ctime && check_stat, executable: self.settings.filemode && !cfg!(windows) };
+        super::probe::mark("files as new as the index found");
+        super::probe::count("files as new as the index", candidates.len());
         warm_up(workdir, &candidates);
+        super::probe::mark("their files read ahead by threads");
         let mut smudge: Vec<IndexEntry> = Vec::new();
         for entry in candidates {
             // (where no file can have the name, its content cannot be compared)
@@ -916,6 +922,7 @@ impl IndexTxn {
                 smudge.push(entry);
             }
         }
+        super::probe::mark("their contents read and hashed one by one");
         if smudge.is_empty() {
             return Ok(());
         }
@@ -1156,9 +1163,13 @@ impl IndexTxn {
         if self.before.is_none() && self.index.is_empty() {
             return Ok(false);
         }
+        super::probe::mark("(before the index is written)");
         self.smudge_racy_raw()?;
+        super::probe::mark("files as new as the index compared, again");
         self.prove_trees()?;
+        super::probe::mark("trees in the index proved");
         self.write_unscanned()?;
+        super::probe::mark("index: written into the copy");
         let work = &self.guard.work;
         let after = keep.then(|| std::fs::read(work)).transpose().map_err(|e| io_error(&e))?;
         let same = match (&self.before, &after) {
@@ -1166,11 +1177,13 @@ impl IndexTxn {
             (Some(before), None) => compare_with(work, before).map_err(|e| io_error(&e))?,
             (None, _) => false,
         };
+        super::probe::mark("index: copy read back, compared");
         if same {
             self.in_place = InPlace::Same;
             return Ok(false);
         }
         self.install()?;
+        super::probe::mark("index: renamed twice into place");
         self.before = after;
         self.in_place = InPlace::Written;
         Ok(true)

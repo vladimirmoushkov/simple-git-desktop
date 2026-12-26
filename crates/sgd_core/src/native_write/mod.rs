@@ -452,3 +452,36 @@ pub(crate) fn failpoint(name: &str) -> std::io::Result<()> {
         Some(true) => panic!("the process died at {name}"),
     }
 }
+
+/// PROBE ONLY: the time of each step of a write, on the thread that runs it.
+pub mod probe {
+    use std::cell::RefCell;
+    use std::time::Instant;
+    type Steps = (Instant, Vec<(String, f64)>);
+    thread_local! {
+        static STEPS: RefCell<Option<Steps>> = const { RefCell::new(None) };
+    }
+    pub fn begin() {
+        STEPS.with(|steps| *steps.borrow_mut() = Some((Instant::now(), Vec::new())));
+    }
+    /// What ran since the last mark was `step`.
+    pub fn mark(step: &str) {
+        STEPS.with(|steps| {
+            if let Some((last, done)) = steps.borrow_mut().as_mut() {
+                done.push((step.to_string(), last.elapsed().as_secs_f64() * 1000.0));
+                *last = Instant::now();
+            }
+        });
+    }
+    /// A number instead of a time.
+    pub fn count(what: &str, number: usize) {
+        STEPS.with(|steps| {
+            if let Some((_, done)) = steps.borrow_mut().as_mut() {
+                done.push((format!("(number of) {what}"), number as f64));
+            }
+        });
+    }
+    pub fn take() -> Vec<(String, f64)> {
+        STEPS.with(|steps| steps.borrow_mut().take()).map_or_else(Vec::new, |(_, done)| done)
+    }
+}

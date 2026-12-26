@@ -30,6 +30,7 @@ use super::head::HeadLock;
 use super::hooks::{HookRun, HookSet, RefTransaction, Strength, end_pseudo};
 use super::identity::{self, Ident, Role};
 use super::index_txn::IndexTxn;
+use super::probe;
 use super::refs::{HeadState, moved, subject};
 use super::signing::{self, NewCommit, Signer, Waiting};
 use crate::ancestry::leads_to;
@@ -314,13 +315,16 @@ fn commit_cleaning(
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
 ) -> Result<CommitOutcome> {
+    probe::mark("write lock of the app");
     cancel.check()?;
     // 1. everything that can refuse, before a file is touched
     let repo = super::open_for_write(git, location, "commit")?;
+    probe::mark("repository opened");
     super::interrupted_merge::before_write(&repo, "commit")?;
     super::stopped_switch::before_write(git, &repo, cancel)?;
     guards::refuse_commit_settings(&repo, "commit", cleanup.is_some())?;
     guards::refuse_state_for_commit(&repo)?;
+    probe::mark("guards");
     // Inside a cherry-pick: the picked commit's author, and without a message of the caller's the one Git kept
     let pick = pick_in_progress(&repo)?;
     let ids = super::format_of(&repo)?;
@@ -345,6 +349,7 @@ fn commit_cleaning(
         None => identity::signature(git, Role::Author, &author_id)?,
     };
     let committer = identity::signature(git, Role::Committer, &committer_id)?;
+    probe::mark("identity");
     // Git strips comments from a message it takes from MERGE_MSG, as it does from one that is edited
     let mode = if let Some(cleanup) = cleanup {
         cleanup
@@ -356,6 +361,7 @@ fn commit_cleaning(
     let mut hooks = HookSet::locate(git, &repo, "commit")?;
     hooks.ensure_runnable("commit", &ALL_HOOKS)?;
     let signer = Signer::from_config(git, &repo, "commit")?;
+    probe::mark("hooks looked for, signing asked");
     let hook_environment = commit_environment(&repo);
     // Git exports the author (and, with an identity of the application, the committer) to every hook from
     // `pre-commit` on, whatever the environment held: the first `post-index-change` does not see them.
@@ -374,10 +380,12 @@ fn commit_cleaning(
     // 2. the index lock: tree objects, the cache tree, post-index-change
     let (rewritten, repo, made) = {
         let mut txn = IndexTxn::begin_in(repo, "commit")?;
+        probe::mark("index: settings, the rest of its opening");
         if txn.index.has_conflicts() {
             return Err(unmerged());
         }
         refresh_sparse(&mut txn, git)?;
+        probe::mark("sparse asked");
         // (flushed before the index names them, and before the first hook runs)
         let batch = super::flush::batch(&txn.repo);
         // An intent-to-add path has no content yet: the cache tree Git stores must not hold it, so none is written.
@@ -385,16 +393,20 @@ fn commit_cleaning(
             true => None,
             false => Some(txn.write_tree_unless(cancel)?),
         };
+        probe::mark("trees made and stored");
         batch.finish()?;
+        probe::mark("batch of the trees ended");
         let idle = txn.only_bits_cleared(false).map_err(|e| super::fatal(&e))?;
         // racily clean entries are compared with their files as `git add` would read them (line-end conversion included),
         // not as the bytes are: a converted file that did not change keeps its size, as in Git's index
         if !idle {
             super::staging::smudge_racy_entries(&mut txn, git, "commit").map_err(|e| super::fatal(&e))?;
         }
+        probe::mark("files as new as the index compared");
         let (rewritten, repo, bytes) =
             if idle { txn.into_handle().map(|repo| (false, repo, None)) } else { txn.commit_if_changed_in() }
                 .map_err(|e| super::fatal(&e))?;
+        probe::mark("index: given back");
         (rewritten, repo, tree.zip(bytes))
     };
     cancel.check()?;
@@ -419,6 +431,7 @@ fn commit_cleaning(
         hooks.set_environment(key, value);
     }
     hooks.run("pre-commit", &[], None, &hook_environment, Strength::Aborts, cancel)?;
+    probe::mark("HEAD read, pre-commit asked");
     // (the file whose tree was made above need not be read again; a hook that stages leaves another one)
     let index_file = repo.path().join("index");
     let tree_id = if let Some((tree, _)) = made.filter(|(_, bytes)| super::index_txn::holds_exactly(&index_file, bytes))
@@ -435,6 +448,7 @@ fn commit_cleaning(
         batch.finish()?;
         tree
     };
+    probe::mark("index: same bytes as written");
     // the text Git starts the message from: the caller's, or the one it kept (`MERGE_MSG`)
     let start_text = if from_merge_msg { kept_message(&repo)? } else { request.message.clone().into_bytes() };
     let empty_tree = ids.empty_tree();
@@ -485,6 +499,7 @@ fn commit_cleaning(
         cancel,
     )?;
     hooks.run("commit-msg", &[shown], None, &hook_environment, Strength::Aborts, cancel)?;
+    probe::mark("message file and its hooks");
     let raw = std::fs::read(&message_path)
         .map_err(|e| git_error(format!("fatal: could not read COMMIT_EDITMSG: {e}"), 128))?;
     let message = cleaned(&repo, &text_as_recorded(&raw), mode)?;
@@ -514,9 +529,11 @@ fn commit_cleaning(
         tree: &tree,
         parents: &parent_refs,
     };
+    probe::mark("parents and tree found");
     let waiting = Waiting { progress, cancellable_after: true, cancel };
     let new_id =
         signing::create_commit(&repo, signer.as_ref(), &new, true, waiting).map_err(signing::fatal_if_not_signed)?;
+    probe::mark("commit object: batch ended");
     let label = if parents.is_empty() {
         "commit (initial)"
     } else if pick.is_some() {
@@ -537,6 +554,7 @@ fn commit_cleaning(
         HeadState::Detached(_) => RefTransaction::new(transaction_line(ids, old, Some(new_id), "HEAD")),
     };
     transaction.prepare(&mut hooks, cancel)?;
+    probe::mark("reference hook asked");
     // On a branch, HEAD must still be what it was when the commit started: its lock is held for the update, so
     // nobody can point it elsewhere between the check and the write.
     let batch = Batch::new("commit", &committer_id, &reflog).set(&ref_name, new_id, old);
@@ -549,6 +567,7 @@ fn commit_cleaning(
         (HeadState::Detached(_), Some(_)) => ref_store::update(&repo, &batch),
         (HeadState::Detached(_), None) => Err(moved("HEAD")),
     });
+    probe::mark("reference moved, reflogs");
     if let Err(error) = updated {
         transaction.aborted(&mut hooks);
         return Err(error);
@@ -580,10 +599,12 @@ fn commit_cleaning(
         let ended = end_pseudo(repo.path(), which, ids, &mut hooks, cancel);
         reported.extend(ended.err().as_ref().and_then(super::hooks::hook_failed).cloned().map(HookRun::from));
     }
+    probe::mark("state files removed");
     let _ = step("commit:end");
     if let Ok(Some(run)) = hooks.run("post-commit", &[], None, &hook_environment, Strength::Reports, cancel) {
         reported.push(run);
     }
+    probe::mark("post-commit asked");
     Ok(CommitOutcome {
         id: new_id.to_string(),
         branch: match head {

@@ -319,8 +319,15 @@ impl Drop for Batch {
     }
 }
 
-#[cfg(unix)]
 extern "C" fn flush(file: isize, how: c_int) -> c_int {
+    super::probe::mark("(before a flush)");
+    let done = flush_it(file, how);
+    super::probe::mark(if how & WRITEOUT != 0 { "flush: written out" } else { "flush: whole" });
+    done
+}
+
+#[cfg(unix)]
+fn flush_it(file: isize, how: c_int) -> c_int {
     unsafe extern "C" {
         fn fsync(fd: c_int) -> c_int;
         #[cfg(target_vendor = "apple")]
@@ -361,7 +368,7 @@ extern "C" fn flush(file: isize, how: c_int) -> c_int {
 }
 
 #[cfg(windows)]
-extern "C" fn flush(file: isize, how: c_int) -> c_int {
+fn flush_it(file: isize, how: c_int) -> c_int {
     use std::ffi::{c_char, c_void};
     type FlushEx = unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut [usize; 2]) -> i32;
     #[link(name = "kernel32")]

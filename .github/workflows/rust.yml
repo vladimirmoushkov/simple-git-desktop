@@ -30,11 +30,9 @@ defaults:
 
 jobs:
   after:
-    name: "Windows x64, a silent server, each step of a push"
+    name: "Windows x64, the time of small writes"
     runs-on: windows-latest
-    timeout-minutes: 150
-    env:
-      SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS: "1"
+    timeout-minutes: 75
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,11 +49,7 @@ jobs:
           rustc --version
           git --version
 
-      - name: Python packages for the fixture servers
-        run: |
-          python -m pip install --only-binary :all: --require-hashes -r tools/ci/transport-tests-requirements.txt
-
-      - name: A silent server
+      - name: Small writes, one after the other
         timeout-minutes: 60
         run: |
-          cargo test -p sgd_core --locked --profile dev-opt --test native_silent_server -- --nocapture --test-threads=1 probe_of
+          cargo test -p sgd_core --locked --profile dev-opt --test small_writes_speed -- --ignored --nocapture --test-threads=1

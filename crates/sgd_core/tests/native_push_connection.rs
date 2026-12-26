@@ -10,7 +10,7 @@
 #[path = "native_transport/harness.rs"]
 mod harness;
 
-use harness::{PASSWORD, Scratch, Server, USER, copy_all, init, made_once, run_git, serial, side_by_side};
+use harness::{PASSWORD, Scratch, Server, USER, init, run_git, serial};
 use sgd_core::{Cancel, Git, PushEnd, push_unsure};
 use std::path::{Path, PathBuf};
 
@@ -40,26 +40,7 @@ struct Place {
 
 impl Place {
     fn new(name: &str, secure: bool, options: &[&str]) -> Place {
-        Place::from(&Place::made(), name, secure, options)
-    }
-
-    /// What every place begins with: made once, and copied.
-    fn made() -> PathBuf {
-        made_once("place", |folder| {
-            let made = Scratch::new("place_made");
-            let work = made.work("work");
-            run_git(folder, &["init", "--quiet", "--bare", "--initial-branch=main", "a.git"]);
-            run_git(&work, &["push", "--quiet", folder.join("a.git").to_str().unwrap(), "main"]);
-            harness::commit(&work, "new.txt", "new", "to push");
-            copy_all(&work, &folder.join("work"));
-        })
-    }
-
-    /// With copies of the `a.git` and the `work` in `made`. Rows run beside each other, so each has folders of its own.
-    fn from(made: &Path, name: &str, secure: bool, options: &[&str]) -> Place {
-        static NUMBER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let number = NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let name = format!("{name}-{}-{number}", if secure { "https" } else { "http" });
+        let name = format!("{name}-{}", if secure { "https" } else { "http" });
         let scratch = Scratch::new(&name);
         let tls = init().root.join("tls");
         let (cert, key) = (tls.join("cert.pem"), tls.join("key.pem"));
@@ -68,9 +49,10 @@ impl Place {
             all.extend(["--tls-cert", cert.to_str().unwrap(), "--tls-key", key.to_str().unwrap()]);
         }
         let server = harness::backend(&name, &all);
-        let (bare, work) = (server.root.join("a.git"), scratch.path("work"));
-        copy_all(&made.join("a.git"), &bare);
-        copy_all(&made.join("work"), &work);
+        let bare = server.bare("a");
+        let work = scratch.work("work");
+        run_git(&work, &["push", "--quiet", bare.to_str().unwrap(), "main"]);
+        harness::commit(&work, "new.txt", "new", "to push");
         let scheme = if secure { "https" } else { "http" };
         run_git(&work, &["remote", "add", "origin", &format!("{scheme}://127.0.0.1:{}/a.git", server.port)]);
         let git = harness::git(harness::engine_variables());
@@ -190,20 +172,21 @@ fn a_push_opens_a_connection_when_the_one_before_is_in_doubt() {
 #[test]
 fn a_connection_that_ends_with_the_list_never_leads_to_a_second_push() {
     gated!();
-    let rows: Vec<_> = (0..10).flat_map(|round| [(false, round), (true, round)]).collect();
-    side_by_side(&rows, |&(secure, round)| {
-        let place = Place::new(&format!("pc-at-once-{round}"), secure, &["--idle-ms", "0"]);
-        let pushed = place.push();
-        // (WinHTTP may send the head of a request again by itself, and never what comes after it)
-        let as_wanted = |posts: usize| cfg!(windows) || place.posts() == posts;
-        match pushed {
-            Ok(()) => assert!(as_wanted(1) && place.arrived(), "{:?}", place.served()),
-            Err(error) => {
-                assert!(as_wanted(0) && !place.arrived(), "{error:#}: {:?}", place.served());
-                println!("not seen in time, https {secure}: unsure {}: {error:#}", push_unsure(&error).is_some());
+    for secure in [false, true] {
+        for round in 0..10 {
+            let place = Place::new(&format!("pc-at-once-{round}"), secure, &["--idle-ms", "0"]);
+            let pushed = place.push();
+            // (WinHTTP may send the head of a request again by itself, and never what comes after it)
+            let as_wanted = |posts: usize| cfg!(windows) || place.posts() == posts;
+            match pushed {
+                Ok(()) => assert!(as_wanted(1) && place.arrived(), "{:?}", place.served()),
+                Err(error) => {
+                    assert!(as_wanted(0) && !place.arrived(), "{error:#}: {:?}", place.served());
+                    println!("not seen in time, https {secure}: unsure {}: {error:#}", push_unsure(&error).is_some());
+                }
             }
         }
-    });
+    }
 }
 
 /// The server took the push and the connection ended without an answer: the person is told that it is not known, and the server
@@ -322,9 +305,8 @@ fn closing_a_connection_does_not_replace_what_went_wrong() {
         let location = git.open(&place.work).unwrap();
         git.fetch(&location, &Cancel::new(), None).unwrap_err()
     };
-    let all = std::sync::Mutex::new(Vec::new());
-    side_by_side(&Vec::from_iter(0..30), |&round| {
-        let mut wrong = Vec::new();
+    let mut wrong = Vec::new();
+    for round in 0..30 {
         // (an engine that was not told to trust the certificate)
         let at_once = place("connection", round);
         let error = fetch(&harness::git(harness::engine_variables()), &at_once);
@@ -344,8 +326,6 @@ fn closing_a_connection_does_not_replace_what_went_wrong() {
         if said.contains("Broken pipe") || said.contains("unknown error") {
             wrong.push(format!("no answer: {said}"));
         }
-        all.lock().unwrap().extend(wrong);
-    });
-    let wrong = all.into_inner().unwrap();
+    }
     assert!(wrong.is_empty(), "{} of 90:\n{}", wrong.len(), wrong.join("\n"));
 }

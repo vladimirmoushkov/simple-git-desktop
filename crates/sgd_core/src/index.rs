@@ -189,7 +189,7 @@ impl IndexFile {
 
 /// Version and entry count from the 12-byte header of `.git/index` (C#: `GitIndexFile.ReadHeader`).
 pub(crate) fn read_index_header(path: &Path) -> Option<(u32, usize)> {
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = crate::held_file::open(path).ok()?;
     let mut header = [0u8; 12];
     file.read_exact(&mut header).ok()?;
     if &header[..4] != b"DIRC" {
@@ -236,7 +236,7 @@ impl IndexStamp {
 /// One opening of the file and one read of its last bytes. None when it is not there or cannot be read.
 pub(crate) fn index_stamp(path: &Path) -> Option<IndexStamp> {
     use std::io::{Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = crate::held_file::open(path).ok()?;
     let metadata = file.metadata().ok()?;
     let length = metadata.len();
     let mut end = [0u8; IndexStamp::END];
@@ -271,8 +271,13 @@ pub(crate) fn read_offset_varint(data: &[u8], offset: &mut usize) -> Option<u64>
 
 /// Reads every entry of an index whose repository has ids of the format (the file does not say it). None for unknown formats or a torn read (C#: `GitIndexFile.Read`).
 pub(crate) fn read_index(path: &Path, ids: Format) -> Option<IndexFile> {
+    read_index_unless(path, ids, &|| false)
+}
+
+/// The same; None also as soon as `stops` says so, which is asked all along (a million entries take most of a second).
+pub(crate) fn read_index_unless(path: &Path, ids: Format, stops: &dyn Fn() -> bool) -> Option<IndexFile> {
     let before = std::fs::metadata(path).ok()?;
-    let data = std::fs::read(path).ok()?;
+    let data = crate::held_file::read(path).ok()?;
     let after = std::fs::metadata(path).ok()?;
     if before.len() != data.len() as u64
         || after.len() != before.len()
@@ -281,10 +286,10 @@ pub(crate) fn read_index(path: &Path, ids: Format) -> Option<IndexFile> {
         return None;
     }
     let mut index = match ids {
-        Format::Sha1 => parse::<{ Format::Sha1.raw_len() }>(&data, ids),
-        Format::Sha256 => parse::<{ Format::Sha256.raw_len() }>(&data, ids),
+        Format::Sha1 => parse::<{ Format::Sha1.raw_len() }>(&data, ids, stops),
+        Format::Sha256 => parse::<{ Format::Sha256.raw_len() }>(&data, ids, stops),
     }?;
-    index.is_whole = checksum_is_right(&data, ids);
+    index.is_whole = checksum_is_right(&data, ids, stops)?;
     index.timestamp = before
         .modified()
         .ok()
@@ -293,13 +298,13 @@ pub(crate) fn read_index(path: &Path, ids: Format) -> Option<IndexFile> {
     Some(index)
 }
 
-fn checksum_is_right(data: &[u8], ids: Format) -> bool {
+fn checksum_is_right(data: &[u8], ids: Format, stops: &dyn Fn() -> bool) -> Option<bool> {
     let (content, sum) = data.split_at(data.len() - ids.raw_len());
-    sum.iter().all(|byte| *byte == 0) || *ids.file_digest(content) == *sum
+    Some(sum.iter().all(|byte| *byte == 0) || *ids.file_digest_unless(content, stops)? == *sum)
 }
 
 /// `ID` is the format's raw length, decided once for the whole file and not for each entry.
-fn parse<const ID: usize>(data: &[u8], ids: Format) -> Option<IndexFile> {
+fn parse<const ID: usize>(data: &[u8], ids: Format, stops: &dyn Fn() -> bool) -> Option<IndexFile> {
     if data.len() < 12 + ID || &data[..4] != b"DIRC" {
         return None;
     }
@@ -313,7 +318,10 @@ fn parse<const ID: usize>(data: &[u8], ids: Format) -> Option<IndexFile> {
     let mut id_tails = Vec::with_capacity(if ID > size_of::<IdHead>() { count.min(1 << 22) } else { 0 });
     let mut offset = 12usize;
     let mut previous: Vec<u8> = Vec::new();
-    for _ in 0..count {
+    for at in 0..count {
+        if at % 4096 == 0 && stops() {
+            return None;
+        }
         let start = offset;
         if offset + 40 + ID + 2 > end {
             return None;
@@ -404,11 +412,26 @@ pub(crate) struct IndexCache {
 
 impl IndexCache {
     pub fn read(&self, path: &Path, ids: Format) -> Option<Arc<IndexFile>> {
-        self.read_at(path, ids, index_stamp(path)?)
+        self.read_unless(path, ids, &|| false)
+    }
+
+    /// The same for one who may be told to stop meanwhile: None then, too.
+    pub fn read_unless(&self, path: &Path, ids: Format, stops: &dyn Fn() -> bool) -> Option<Arc<IndexFile>> {
+        self.read_at_unless(path, ids, index_stamp(path)?, stops)
     }
 
     /// The same for a file whose stamp was taken just now. None when the file is not that one any more.
     pub fn read_at(&self, path: &Path, ids: Format, stamp: IndexStamp) -> Option<Arc<IndexFile>> {
+        self.read_at_unless(path, ids, stamp, &|| false)
+    }
+
+    fn read_at_unless(
+        &self,
+        path: &Path,
+        ids: Format,
+        stamp: IndexStamp,
+        stops: &dyn Fn() -> bool,
+    ) -> Option<Arc<IndexFile>> {
         let begun = SystemTime::now();
         if let Some((cached, index)) = self.entries.lock().unwrap().get(path)
             && *cached == stamp
@@ -416,7 +439,7 @@ impl IndexCache {
         {
             return Some(index.clone());
         }
-        let index = Arc::new(read_index(path, ids)?);
+        let index = Arc::new(read_index_unless(path, ids, stops)?);
         // The stamp must not have moved while parsing (read_index checks the file too).
         if index_stamp(path)? != stamp {
             return None;

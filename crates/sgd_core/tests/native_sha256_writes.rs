@@ -807,7 +807,7 @@ fn a_write_that_stops_at_a_step_leaves_a_whole_index() {
                         // as after a Git that died: the lock is named, and gone only when somebody removes it
                         let error = write(&git, &place, &to_stage(&[path]), &Cancel::new()).unwrap_err();
                         assert!(lock_held(&error).is_some(), "{kind:?}, {what}: {error:#}");
-                        said.push_str(&format!("{what}, next: {error:#}\n"));
+                        said.push_str(&fixture.neutral(&format!("{what}, next: {error:#}\n")));
                         std::fs::remove_file(&lock).unwrap();
                     }
                     write(&git, &place, &to_stage(&[path]), &Cancel::new()).unwrap();
@@ -1044,7 +1044,7 @@ fn a_commit_that_stops_at_a_step_can_be_made_again() {
                     assert!(dies, "{kind:?}, {what}: {} is left", lock.display());
                     let error = engine_commit(&git, repo, "stopped").unwrap_err();
                     assert!(lock_held(&error).is_some(), "{kind:?}, {what}: {error:#}");
-                    said.push_str(&format!("{what}, next: {error:#}\n"));
+                    said.push_str(&fixture.neutral(&format!("{what}, next: {error:#}\n")));
                     std::fs::remove_file(lock).unwrap();
                 }
                 let next = engine_commit(&git, repo, "stopped");

@@ -48,14 +48,19 @@ fn flag(repo: &Repository, key: &str) -> std::result::Result<bool, String> {
 
 impl Rules {
     pub(crate) fn read(repo: &Repository, operation: &str) -> Result<Rules> {
+        Ok(Rules::read_with_file(repo, operation)?.0)
+    }
+
+    /// The rules, and the pattern file they were read from (None when the sparse checkout is off or there is no file).
+    pub(crate) fn read_with_file(repo: &Repository, operation: &str) -> Result<(Rules, Option<Vec<u8>>)> {
         if !setting(repo, operation, "core.sparsecheckout")? {
-            return Ok(Rules::Off);
+            return Ok((Rules::Off, None));
         }
         const FILE: &str = "info/sparse-checkout";
         let bytes = match std::fs::read(repo.path().join(FILE)) {
             Ok(bytes) => bytes,
             Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                return Ok(Rules::NoFile);
+                return Ok((Rules::NoFile, None));
             }
             Err(error) => return Err(refused(operation, format!("{FILE} cannot be read ({error})"))),
         };
@@ -66,8 +71,14 @@ impl Rules {
             return Err(refused(operation, format!("{FILE} has a NUL byte")));
         }
         let fold = setting(repo, operation, "core.ignorecase")?;
-        Rules::parse(&bytes, setting(repo, operation, "core.sparsecheckoutcone")?, fold)
-            .map_err(|reason| refused(operation, format!("{FILE} {reason}")))
+        let rules = Rules::parse(&bytes, setting(repo, operation, "core.sparsecheckoutcone")?, fold)
+            .map_err(|reason| refused(operation, format!("{FILE} {reason}")))?;
+        Ok((rules, Some(bytes)))
+    }
+
+    /// Whether both are of one kind: the same rules when their pattern files hold the same.
+    pub(crate) fn is_alike(&self, other: &Rules) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
     }
 
     fn parse(bytes: &[u8], cone: bool, fold: bool) -> std::result::Result<Rules, String> {

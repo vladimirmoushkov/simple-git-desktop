@@ -358,10 +358,12 @@ fn a_clone_with_an_impossible_name_of_its_own_fetches_nothing_as_git() {
                         let file = folder.join(".git/packed-refs");
                         let content = std::fs::read_to_string(&file).unwrap();
                         let (head, rest) = content.split_once('\n').unwrap();
-                        let mut lines: Vec<String> = rest.lines().map(str::to_string).collect();
+                        // (the line `^...` of an annotated tag belongs to the one before it)
+                        let mut lines: Vec<String> = rest.replace("\n^", "^").lines().map(str::to_string).collect();
                         lines.push(format!("{tip} {name}"));
                         lines.sort_by_key(|line| line.split_once(' ').map(|(_, name)| name.to_string()));
-                        std::fs::write(&file, format!("{head}\n{}\n", lines.join("\n"))).unwrap();
+                        let lines = lines.join("\n").replace('^', "\n^");
+                        std::fs::write(&file, format!("{head}\n{lines}\n")).unwrap();
                     } else {
                         std::fs::write(folder.join(".git").join(name), format!("{tip}\n")).unwrap();
                     }
@@ -390,4 +392,31 @@ fn a_clone_with_an_impossible_name_of_its_own_fetches_nothing_as_git() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A line of `packed-refs` that says the commit of an annotated tag, and no tag before it: Git reads nothing of such a file.
+#[test]
+fn a_packed_refs_with_a_line_out_of_its_place_stops_a_fetch_as_it_stops_git() {
+    let sandbox = Sandbox::new("odd_packed_refs");
+    let server = serve(&sandbox);
+    let folders = ["git", "ours"].map(|side| {
+        let folder = sandbox.path(&[side]);
+        run(&sandbox.root, &["clone", "--quiet", &text(&server), &text(&folder)]);
+        run(&folder, &["pack-refs", "--all"]);
+        let file = folder.join(".git/packed-refs");
+        let content = std::fs::read_to_string(&file).unwrap();
+        let line = content.lines().find(|line| line.starts_with('^')).expect("the annotated tag").to_string();
+        let (head, rest) = content.split_once('\n').unwrap();
+        std::fs::write(&file, format!("{head}\n{line}\n{}", rest.replace(&format!("{line}\n"), ""))).unwrap();
+        folder
+    });
+    run(&server, &["commit", "--quiet", "--allow-empty", "-m", "more"]);
+    let [git, ours] = folders;
+    let before = references(&ours);
+    let (done, said) = theirs(&git, &["fetch"]);
+    assert!(!done && said.contains("packed-refs"), "{said}");
+    let engine = native();
+    let error = engine.fetch(&engine.open(&ours).unwrap(), &Cancel::new(), None).expect_err("it was fetched");
+    assert!(format!("{error:#}").contains("packed"), "{error:#}");
+    assert_eq!(references(&ours), before);
 }

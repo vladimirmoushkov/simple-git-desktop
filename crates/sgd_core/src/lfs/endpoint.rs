@@ -54,7 +54,20 @@ enum Named {
 /// The server for `remote`, whose address (after `insteadOf`) is `remote_url`. `lfsconfig` is the text of the
 /// `.lfsconfig` that belongs to the files that are wanted.
 pub(crate) fn of(config: &Config, lfsconfig: Option<&[u8]>, remote: &str, remote_url: &str) -> Result<Endpoint> {
-    let from_remote = made_of(remote_url);
+    match named(config, lfsconfig, remote, Some(remote_url))? {
+        Some(endpoint) => Ok(endpoint),
+        None => made_of(remote_url),
+    }
+}
+
+/// The server that `lfs.url` or `remote.<name>.lfsurl` names. None: neither is set. `remote_url` is None where no remote has
+/// an address: git-lfs goes by these settings all the same. An address of the `.lfsconfig` is then always a stranger's.
+pub(crate) fn named(
+    config: &Config,
+    lfsconfig: Option<&[u8]>,
+    remote: &str,
+    remote_url: Option<&str>,
+) -> Result<Option<Endpoint>> {
     let mut named = None;
     for key in ["lfs.url".to_string(), format!("remote.{remote}.lfsurl")] {
         if let Some(value) = config_value::text(config, &key).refused()? {
@@ -70,7 +83,7 @@ pub(crate) fn of(config: &Config, lfsconfig: Option<&[u8]>, remote: &str, remote
             break;
         }
     }
-    let Some((key, value, by)) = named else { return from_remote };
+    let Some((key, value, by)) = named else { return Ok(None) };
     let setting = if by == Named::ByTheRepository { format!("{key} in {FILE}") } else { key };
     // (a message shows this address, and a person may copy it from there: what it shows has to be what it is)
     if by == Named::ByTheRepository && !value.bytes().all(is_plain) {
@@ -99,7 +112,7 @@ pub(crate) fn of(config: &Config, lfsconfig: Option<&[u8]>, remote: &str, remote
     };
     if by == Named::ByTheRepository {
         let encrypted = |url: &str| is_ssh(url) || Url::parse(url).is_some_and(|url| url.scheme == "https");
-        if endpoint.url.starts_with("http://") && encrypted(remote_url) {
+        if endpoint.url.starts_with("http://") && remote_url.is_some_and(encrypted) {
             return Err(refused(
                 setting.clone(),
                 format!(
@@ -116,10 +129,10 @@ pub(crate) fn of(config: &Config, lfsconfig: Option<&[u8]>, remote: &str, remote
             .map(|url| crate::network_native::instead_of(config, &url).refused())
             .transpose()?
             .and_then(|url| made_or_parsed(&url));
-        let known = [from_remote.ok(), of_the_person];
+        let known = [remote_url.and_then(|url| made_of(url).ok()), of_the_person];
         endpoint.asked_by_repository = !known.iter().flatten().any(|known| known.origin == endpoint.origin);
     }
-    Ok(endpoint)
+    Ok(Some(endpoint))
 }
 
 /// The server of an address that the person set for large files.
@@ -336,6 +349,13 @@ mod tests {
         let own = of(&own, Some(&lfsconfig("https://d.example/x")), "origin", REMOTE).unwrap();
         assert!(own.url == "http://c.example/x" && !own.asked_by_repository);
         assert!(of(&none, Some(b"[lfs\nurl = x\n"), "origin", REMOTE).is_err());
+        // without a remote there is nothing that it could be the same as
+        let alone = |asked: &str| named(&none, Some(&lfsconfig(asked)), "origin", None);
+        for asked in ["https://c.example/x", "http://c.example/x"] {
+            assert!(alone(asked).unwrap().unwrap().asked_by_repository, "{asked}");
+        }
+        assert!(alone("file:///tmp/x").is_err() && alone("ssh://git@c.example/x").is_err());
+        assert!(named(&none, None, "origin", None).unwrap().is_none());
     }
 
     #[test]

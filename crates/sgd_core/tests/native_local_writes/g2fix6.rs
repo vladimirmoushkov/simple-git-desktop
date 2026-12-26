@@ -7,7 +7,7 @@ use super::g2fix5::{Sleeper, killed_switch, only_locks_left, owner_text, set_own
 use super::support::*;
 use sgd_core::Cancel;
 use sgd_core::native_write::lock_owner::{host_name, process_start, set_volume_allows_recovery};
-use sgd_core::native_write::switch_branch;
+use sgd_core::native_write::{set_failpoint, switch_branch};
 use std::path::Path;
 use std::process::Stdio;
 
@@ -118,6 +118,81 @@ fn the_refusal_names_the_owner_file_and_an_identity_alone_is_not_enough_off_a_st
     refused_with_everything_left(&pair, "identity on an unstable volume");
 }
 
+/// The owner file has its name only when it is whole: at none of the steps before is there one, and what a kill there leaves
+/// is swept. Where the disk gives no second name to a file, it is written in its place as before.
+#[test]
+fn a_switch_killed_while_it_writes_its_owner_file_leaves_none() {
+    let sb = Sandbox::new("g2fix6_whole");
+    let pair = Pair::new(&sb);
+    add_edit_branch(&pair);
+    let git = git_dir(&pair.native);
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (note, folder) = (seen.clone(), git.clone());
+    set_failpoint(Some(Box::new(move |step| {
+        if step.starts_with("switch-owner") {
+            let text = std::fs::read_to_string(folder.join("sgd-switch-owner")).ok();
+            note.borrow_mut().push((step.to_string(), text.map(|text| text.contains("\nnonce "))));
+        }
+        (step == "switch-owner-second-name" && folder.join("no-second-names").exists()).then_some(false)
+    })));
+    let there = switch_branch(&native(), &pair.location(), "edit", &Cancel::new());
+    std::fs::write(git.join("no-second-names"), "").unwrap();
+    let back = switch_branch(&native(), &pair.location(), "main", &Cancel::new());
+    set_failpoint(None);
+    there.expect("the switch");
+    back.expect("the switch where no file has two names");
+    let before = [("switch-owner-made", None), ("switch-owner-written", None), ("switch-owner-second-name", None)];
+    let after = [("switch-owner:HEAD.lock", Some(true)), ("switch-owner:index.lock", Some(true))];
+    let wanted: Vec<_> = [&before[..], &after, &before, &after].concat();
+    let wanted: Vec<_> = wanted.into_iter().map(|(step, whole)| (step.to_string(), whole)).collect();
+    assert_eq!(*seen.borrow(), wanted);
+    let left: Vec<_> = std::fs::read_dir(&git).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(!left.iter().any(|name| name.to_string_lossy().starts_with("sgd-switch-owner")), "{left:?}");
+}
+
+/// An owner file that is empty or cut off (an older version was killed while it wrote it): nobody can be asked for. It goes when
+/// it is not new, no lock is about and the disk is this computer's; otherwise it stays, and the message says what to do.
+#[test]
+fn a_cut_off_owner_file_goes_only_when_nothing_shows_a_living_owner() {
+    let whole =
+        format!("sgd-owner 1\nhost {}\npid {}\nstart 1\nnonce 0011", host_name().unwrap_or_default(), dead_pid());
+    for text in ["", "sgd-owner 1\nho", &whole] {
+        for (age, lock, own_disk, goes) in
+            [(60, false, true, true), (0, false, true, false), (60, true, true, false), (60, false, false, false)]
+        {
+            let case = format!("{text:?} {age} s, a lock {lock}, own disk {own_disk}");
+            let sb = Sandbox::new("g2fix6_cut");
+            let pair = Pair::new(&sb);
+            add_edit_branch(&pair);
+            let git = git_dir(&pair.native);
+            let owner = git.join("sgd-switch-owner");
+            std::fs::write(&owner, text).unwrap();
+            let file = std::fs::File::options().write(true).open(&owner).unwrap();
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age)).unwrap();
+            drop(file);
+            if lock {
+                std::fs::write(git.join("index.lock"), "").unwrap();
+            }
+            let _volume = VolumeAnswer::set(own_disk);
+            let result = switch_branch(&native(), &pair.location(), "edit", &Cancel::new());
+            if goes {
+                result.unwrap_or_else(|error| panic!("{case}: {error:#}"));
+                assert!(!owner.exists(), "{case}");
+                continue;
+            }
+            let error = result.expect_err(&case);
+            assert!(is_lock(&error), "{case}: {error:#}");
+            assert_eq!(std::fs::read_to_string(&owner).unwrap(), text, "{case}");
+            assert_eq!(git.join("index.lock").exists(), lock, "{case}");
+            // following the message is enough
+            std::fs::remove_file(&owner).unwrap();
+            let _ = std::fs::remove_file(git.join("index.lock"));
+            switch_branch(&native(), &pair.location(), "edit", &Cancel::new())
+                .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+        }
+    }
+}
+
 /// Item 5: what a killed recovery or save leaves is swept by exact name when its process is gone.
 #[test]
 fn the_litter_of_a_killed_recovery_is_swept_by_exact_name() {
@@ -130,6 +205,8 @@ fn the_litter_of_a_killed_recovery_is_swept_by_exact_name() {
     let names = [
         (format!("sgd-switch-owner.{dead}.stale"), false),
         (format!("sgd-switch-owner.{dead}.new"), false),
+        (format!("sgd-switch-owner.{dead}-0011aabb.new"), false),
+        (format!("sgd-switch-owner.{live}-0011aabb.new"), true),
         (format!("sgd-switch-owner.{live}.stale"), true),
         (format!("sgd-switch-owner.{live}.new"), true),
         ("sgd-switch-owner.notapid.stale".to_string(), true),

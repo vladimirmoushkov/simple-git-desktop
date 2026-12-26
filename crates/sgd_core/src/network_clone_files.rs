@@ -149,7 +149,8 @@ fn write_files(
     let mut owner = SwitchOwner::claim(repo.path(), OP)?;
     let mut txn = IndexTxn::begin(workdir, OP)?;
     owner.locked_index(txn.lock_path())?;
-    let proof = worktree_guard::prove_first_checkout(git, &txn.repo, &txn.index, changes, "clone", DURING, None)?;
+    let proof =
+        worktree_guard::prove_first_checkout(git, &txn.repo, &txn.index, (changes, &[]), "clone", DURING, None)?;
     let report = |completed: usize, total: usize| {
         if let Some(report) = progress {
             report(Progress {

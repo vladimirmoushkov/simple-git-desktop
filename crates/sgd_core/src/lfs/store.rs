@@ -4,6 +4,7 @@
 
 use super::digest::Hasher;
 use super::fetch::Missing;
+use super::not_had::NotHad;
 use super::part::{self, Identity};
 use super::pointer::Pointer;
 use crate::Cancel;
@@ -73,7 +74,7 @@ struct Conflict {
     unnamed: HashSet<String>,
     pointers: BTreeSet<String>,
     /// Why their content could not be downloaded, if it was tried.
-    why: String,
+    why: NotHad,
     /// Where the store has the content of a file.
     kept: BTreeMap<String, String>,
 }
@@ -131,8 +132,8 @@ impl Reading {
         std::mem::take(&mut *self.missing.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
-    pub(crate) fn could_not_have(&self, why: &str) {
-        self.conflict().why = why.to_string();
+    pub(crate) fn could_not_have(&self, why: &NotHad) {
+        self.conflict().why = why.clone();
     }
 
     /// `path` gets its pointer because its content could not be had, as the person's setting says.
@@ -179,12 +180,11 @@ impl Reading {
         let mut notices = Vec::new();
         if !conflict.pointers.is_empty() {
             let files: Vec<String> = conflict.pointers.iter().cloned().collect();
-            let why = if conflict.why.is_empty() { String::new() } else { format!(" ({})", conflict.why) };
-            notices.push(format!(
-                "The content of {} is not downloaded{why}, so only the Git LFS pointer is there. To get it, use \
-                 “Download LFS files”",
-                named(&files)
-            ));
+            let said = match conflict.why == NotHad::default() {
+                true => format!("The content of {} is not downloaded", named(&files)),
+                false => conflict.why.said(&files),
+            };
+            notices.push(format!("{said}. Only the Git LFS pointer is there. To get it, use “Download LFS files”"));
         }
         drop(conflict);
         notices.extend(self.kept());

@@ -43,12 +43,15 @@ impl<'a> Current<'a> {
         has_tables(self.repo.commondir())
     }
 
-    /// A loose reference with a name that no reference can have. Git fetches nothing while there is one, and names it. A file or
-    /// folder that begins with a dot or ends with `.lock` is none of its references. (`tests/native_offered_names.rs`)
+    /// The first reference with a name that no reference can have. Git fetches nothing while there is one, and names it. A file or
+    /// folder that begins with a dot or ends with `.lock` is none of its references; a line of `packed-refs` with such a name
+    /// is one. (`tests/native_offered_names.rs`)
     pub fn impossible(&self) -> Option<&str> {
+        let listed = self.listed.as_ref()?;
         let ignored = |name: &str| name.split('/').any(|part| part.starts_with('.') || part.ends_with(".lock"));
-        let mut names = self.listed.iter().flat_map(|listed| &listed.loose).map(String::as_str);
-        names.find(|name| !git2::Reference::is_valid_name(name) && !ignored(name))
+        let loose = listed.loose.iter().map(String::as_str).filter(|name| !ignored(name));
+        let names = loose.chain(listed.packed.keys().map(String::as_str));
+        names.filter(|name| !git2::Reference::is_valid_name(name)).min()
     }
 
     /// The object the reference `name` leads to; `None` when there is no such reference. One that cannot be read is an error.
@@ -116,7 +119,7 @@ pub(crate) fn broken(repo: &Repository) -> Option<String> {
     names.sort_unstable();
     let (ids, odb) = (Format::of(repo).ok()?, repo.odb().ok()?);
     names.into_iter().find(|name| {
-        let content = match std::fs::read(common.join(name)) {
+        let content = match crate::held_file::read(common.join(name)) {
             Ok(content) => content,
             // deleted or packed meanwhile: no loose one any more
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
@@ -217,7 +220,7 @@ fn asked<T>(repo: &Repository, name: &str, ask: impl Fn() -> std::result::Result
     if answer.is_err() && !has_tables(common) {
         // (waits for a program that holds one of the files for a moment, as Windows allows; then once more)
         packed::can_be_read(common)?;
-        if !file.is_dir() && packed::patiently(|| std::fs::read(&file)).is_ok() {
+        if !file.is_dir() && crate::held_file::read(&file).is_ok() {
             answer = ask();
         }
     }

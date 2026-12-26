@@ -102,7 +102,7 @@ fn create_lock(path: &Path, operation: &str, shown: &str) -> Result<RemoveOnDrop
 /// The file at `path`, `None` when there is none. Any other failure stops the caller: a file that cannot be read is not an
 /// empty one. `step` is the failpoint of the read.
 pub(super) fn read_if_there(path: &Path, shown: &str, step: &str) -> Result<Option<Vec<u8>>> {
-    match super::failpoint(step).and_then(|()| std::fs::read(path)) {
+    match super::failpoint(step).and_then(|()| crate::held_file::read(path)) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(git_error(format!("fatal: cannot read {shown}: {e}"), 128)),
@@ -290,7 +290,7 @@ fn take_packed(common: &Path, operation: &str) -> Result<(RemoveOnDrop, Vec<u8>)
 /// changed yet, and the error says so. (A lock can still appear afterwards.)
 pub fn refuse_held(repo: &Repository, full: &str, operation: &str) -> Result<()> {
     for lock in [format!("{full}.lock"), "packed-refs.lock".to_string()] {
-        if repo.commondir().join(&lock).symlink_metadata().is_ok() {
+        if crate::native_write::left_name::is_held(&repo.commondir().join(&lock)) {
             return Err(crate::native_write::lock_error(operation, lock));
         }
     }
@@ -310,7 +310,7 @@ pub fn delete_ref(repo: &Repository, full: &str, expected: Oid, operation: &str)
     let loose = common.join(full);
     let ref_lock = lock_ref(common, full, operation)?;
     // `None`: there is no loose file, so the packed line is the value
-    let current = match std::fs::read_to_string(&loose) {
+    let current = match crate::held_file::read_to_string(&loose) {
         Ok(text) => {
             let text = text.trim();
             if text.starts_with("ref:") {

@@ -43,7 +43,9 @@ static int verify_last_error(git_filebuf *file)
 
 static int lock_file(git_filebuf *file, int flags, mode_t mode)
 {
-	if (git_fs_path_exists(file->path_lock) == true) {
+	/* Simple Git Desktop: README.md, patch 101 */
+	if (git_fs_path_exists(file->path_lock) == true &&
+	    !p_lock_refused(file->path_lock)) {
 		git_error_clear(); /* actual OS error code just confuses */
 		git_error_set(GIT_ERROR_OS,
 			"failed to lock file '%s' for writing", file->path_lock);

@@ -6,7 +6,6 @@
 
 use crate::object_id::Format;
 use git2::{ObjectType, OdbLookupFlags, Repository};
-use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Result, Seek, SeekFrom};
 use std::path::Path;
 
@@ -88,7 +87,7 @@ fn has_file(folder: &Path) -> Result<bool> {
 }
 
 fn is_packed(path: &Path) -> Result<bool> {
-    let Some(file) = if_there(File::open(path))? else { return Ok(false) };
+    let Some(file) = if_there(crate::held_file::open(path))? else { return Ok(false) };
     let end = file.metadata()?.len();
     let mut file = BufReader::with_capacity(1024, file);
     let mut line = Vec::new();

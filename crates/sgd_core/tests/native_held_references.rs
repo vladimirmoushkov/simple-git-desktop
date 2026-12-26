@@ -1,0 +1,110 @@
+//! Windows: another program holds `packed-refs` or a remote-tracking branch's file open and shares nothing (an editor, a virus
+//! scanner). Held for a moment, a fetch waits and succeeds; held for good, it is refused, and nothing has changed. The same moment
+//! for `HEAD`, the configuration and the index, with reads and small writes.
+#![cfg(windows)]
+
+#[path = "common/mod.rs"]
+mod common;
+#[path = "native_local_writes/support.rs"]
+mod support;
+
+use sgd_core::Cancel;
+use sgd_core::native_write::{self, CommitRequest};
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use support::*;
+
+/// As long as a virus scanner looks at a small file.
+const MOMENT: Duration = Duration::from_millis(30);
+
+/// Opens the file without sharing it, and closes it after `time` on a thread of its own.
+fn hold(file: &Path, time: Duration) -> std::thread::JoinHandle<()> {
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(file).unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(time);
+        drop(held);
+    })
+}
+
+/// A clone whose references are packed, but `main` and `origin/main`, which have files of their own; the server is ahead.
+fn behind(sandbox: &Sandbox) -> PathBuf {
+    let (server, clone) = (sandbox.path("server"), sandbox.path("clone"));
+    std::fs::create_dir_all(&server).unwrap();
+    git_ok(&server, &["init", "-q", "--initial-branch=main"]);
+    write(&server, "f", "one\n");
+    git_ok(&server, &["add", "f"]);
+    git_dated_ok(&server, T0, &["commit", "-q", "-m", "one"]);
+    git_ok(server.parent().unwrap(), &["clone", "-q", "server", "clone"]);
+    git_ok(&clone, &["pack-refs", "--all"]);
+    write(&server, "f", "two\n");
+    git_dated_ok(&server, T0 + 60, &["commit", "-q", "-a", "-m", "two"]);
+    let id = git_ok(&clone, &["rev-parse", "HEAD"]);
+    for name in ["refs/heads/main", "refs/remotes/origin/main"] {
+        let file = clone.join(".git").join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, &id).unwrap();
+    }
+    clone
+}
+
+fn references(d: &Path) -> String {
+    git_ok(d, &["for-each-ref", "--format=%(refname) %(objectname)"])
+}
+
+#[test]
+fn a_fetch_waits_for_a_file_held_for_a_moment_and_is_refused_when_it_stays_held() {
+    let mut wrong = Vec::new();
+    for name in ["packed-refs", "refs/remotes/origin/main"] {
+        for (time, works) in [(MOMENT, true), (Duration::from_secs(8), false)] {
+            let sandbox = Sandbox::new("held_fetch");
+            let clone = behind(&sandbox);
+            let before = references(&clone);
+            let (git, at) = (native(), location(&clone));
+            let holder = hold(&clone.join(".git").join(name), time);
+            let answer = git.fetch(&at, &Cancel::new(), None).map_err(|error| format!("{error:#}"));
+            holder.join().unwrap();
+            let (same, locks) = (references(&clone) == before, lock_files(&clone));
+            evidence("held references", format!("fetch, {name}, {time:?}: {answer:?}"));
+            if answer.is_ok() != works || same == works || !locks.is_empty() {
+                wrong.push(format!("{name}, {time:?}: {answer:?}, references unchanged: {same}, {locks:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Each file of the Git folder, held when the operation begins.
+#[test]
+fn reads_and_writes_wait_for_a_file_held_for_a_moment() {
+    let mut wrong = Vec::new();
+    for name in ["packed-refs", "refs/heads/main", "HEAD", "config", "index"] {
+        for operation in ["open", "status", "branches", "new branch", "commit"] {
+            let sandbox = Sandbox::new("held_moment");
+            let clone = behind(&sandbox);
+            git_ok(&clone, &["config", "user.name", COMMITTER.0]);
+            git_ok(&clone, &["config", "user.email", COMMITTER.1]);
+            write(&clone, "f", "mine\n");
+            git_ok(&clone, &["add", "f"]);
+            let (git, at, cancel) = (native(), location(&clone), Cancel::new());
+            let holder = hold(&clone.join(".git").join(name), MOMENT);
+            let answer = match operation {
+                "open" => git.open(&clone).map(drop),
+                "status" => git.status(&at).map(|status| assert_eq!(status.changes.len(), 1)),
+                "branches" => git.read_inventory(&at, None).map(drop),
+                "new branch" => native_write::create_branch(&git, &at, "new", &cancel),
+                _ => {
+                    let request = CommitRequest { message: "mine".into(), default_identity: None };
+                    native_write::commit(&git, &at, &request, &cancel).map(drop)
+                }
+            };
+            holder.join().unwrap();
+            let (answer, locks) = (answer.map_err(|error| format!("{error:#}")), lock_files(&clone));
+            evidence("held references", format!("{operation}, {name}: {answer:?}"));
+            if answer.is_err() || !locks.is_empty() {
+                wrong.push(format!("{operation}, {name}: {answer:?}, {locks:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

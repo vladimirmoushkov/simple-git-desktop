@@ -309,6 +309,20 @@ pub(crate) fn remote_for_large_files(
     })
 }
 
+/// Without a remote that has an address: the names under which the configuration can still say where the large files are
+/// (`remote.<name>.lfsurl`), in the order of [`remote_for_large_files`].
+pub(crate) fn names_for_large_files(repo: &Repository, config: &Config, wanted: Option<&str>) -> Result<Vec<String>> {
+    let mut names: Vec<String> = wanted.map(String::from).into_iter().collect();
+    if let Some(branch) = current_branch(repo)
+        && let Some(remote) = remote_of(config, &branch).refused()?
+    {
+        names.push(remote.text().refused()?.to_string());
+    }
+    names.extend(config_value::text(config, "remote.lfsdefault").refused()?);
+    names.push("origin".to_string());
+    Ok(names)
+}
+
 /// `branch.<name>.remote` of a branch here, as text.
 pub(crate) fn remote_of_branch(config: &Config, branch: &str) -> Result<Option<String>> {
     remote_of(config, branch.as_bytes()).refused()?.map(|remote| remote.text().map(String::from).refused()).transpose()
@@ -468,8 +482,7 @@ impl<'a> Engine<'a> {
                 {
                     return Err(git_error(
                         format!(
-                            "The branch that this one follows, '{merge}', was not fetched: the remote is a shallow repository, \
-and its history begins after what is here. Your branch was left as it is. Pull from a repository with the whole history."
+                            "'{merge}' was not fetched: the remote has only recent history. Your branch was left as it is. Pull from a repository with the whole history."
                         ),
                         1,
                     ));
@@ -820,13 +833,8 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             .collect();
         wanted.sort_unstable();
         if !wanted.is_empty() {
-            let count = if wanted.len() == 1 {
-                "1 reference was".to_string()
-            } else {
-                format!("{} references were", wanted.len())
-            };
             let text = format!(
-                "{count} not fetched, because the remote is a shallow repository and its history begins after what is here: {}.",
+                "Not fetched: {}. The remote has only recent history; fetch from a repository with the whole history.",
                 wanted.join(", ")
             );
             self.report(Progress { detail: Some(format!("warning: {text}")), ..Progress::phase("Fetching", true) });
@@ -1058,7 +1066,7 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         };
         if !applied.unkept.is_empty() {
             let text = format!(
-                "{} not kept, because a reference whose name differs only in {} already has the file: {}.",
+                "{} not kept, because another one whose name differs only in {} already has the file: {}.",
                 if applied.unkept.len() == 1 {
                     "1 reference was".to_string()
                 } else {

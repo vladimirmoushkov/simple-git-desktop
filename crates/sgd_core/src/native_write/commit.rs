@@ -570,7 +570,7 @@ fn commit_cleaning(
         let finished = std::fs::read(repo.path().join("sequencer").join("todo"))
             .is_ok_and(|todo| todo.iter().position(|byte| *byte == b'\n').is_none_or(|eol| eol + 1 == todo.len()));
         if finished {
-            notices.extend(super::state_files::end_sequence(repo.path()));
+            notices.extend(super::state_files::end_sequence(repo.path(), super::state_files::PICK));
         }
     }
     notices.extend(super::state_files::end_merge(repo.path()));

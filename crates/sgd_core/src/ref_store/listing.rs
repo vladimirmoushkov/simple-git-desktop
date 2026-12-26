@@ -93,7 +93,10 @@ fn files_alike(common: &Path, full: &str) -> anyhow::Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let unreadable = |error: std::io::Error| {
-        crate::process::git_error(format!("fatal: the references cannot be read ({error}); nothing was changed"), 128)
+        crate::process::git_error(
+            format!("fatal: the branches and tags cannot be read ({error}); nothing was changed"),
+            128,
+        )
     };
     let mut found = vec![String::new()];
     for part in full.split('/') {
@@ -181,7 +184,7 @@ fn from_files(repo: &Repository, folders: &[&str]) -> Option<Vec<Found>> {
         }
         found.push((name, target));
     }
-    let packed = match std::fs::read(common.join("packed-refs")) {
+    let packed = match crate::held_file::read(common.join("packed-refs")) {
         Ok(packed) => packed,
         Err(error) if error.kind() == ErrorKind::NotFound => return Some(found),
         Err(_) => return None,

@@ -20,7 +20,7 @@ use crate::lfs::bring::{self, Round};
 use crate::lfs::leaving::State;
 use crate::lfs::pointer::{self, Pointer};
 use crate::lfs::settings;
-use crate::lfs::store::{Held, Reading, Store, named};
+use crate::lfs::store::{Held, Reading, Store};
 use crate::native_patch::attributes::{FolderRules, IndexBlobs, ReadOrder, Setting};
 use crate::native_patch::convert::Converter;
 use crate::object_id::Format;
@@ -37,7 +37,7 @@ const WORDING: Wording = Wording {
     verb: "the download",
     keep_advice: "They were changed while the files were downloaded. Try again.",
     move_advice: "",
-    during: "its content was being written",
+    during: "it was still being written",
     working_file_attributes_first: true,
     ..Wording::SWITCH
 };
@@ -186,7 +186,8 @@ fn waiting<'a>(
             continue;
         }
         let Ok(plan) = converter.plan(&resolved) else {
-            left.push(format!("{path} has a working-tree-encoding as well and keeps its pointer"));
+            // (what the file holds is not known here)
+            left.push(format!("{path} also has a text encoding set, so “Download LFS files” leaves it as it is"));
             continue;
         };
         let is_waiting = match worktree_lfs::state(repo, &converter, &file, entry.id, plan, reading) {
@@ -199,11 +200,13 @@ fn waiting<'a>(
             continue;
         }
         if pointer.extended {
-            left.push(format!("The pointer of {path} names an extension, a program that is not run; it stays"));
+            left.push(format!(
+                "{path} needs a Git LFS extension program, which this app does not run; its pointer stays"
+            ));
         } else if entry.is_assumed {
-            left.push(format!("{path} is marked “assume unchanged” and keeps its pointer"));
+            left.push(format!("{path} is marked “assume unchanged” and keeps its Git LFS pointer"));
         } else if filemode && is_executable(&meta) != (entry.mode & 0o100 != 0) {
-            left.push(format!("You changed whether {path} is executable; it keeps its pointer"));
+            left.push(format!("You changed whether {path} is executable; its Git LFS pointer stays"));
         } else {
             found.push(Waiting { path: path.to_string(), id: entry.id, mode: entry.mode, pointer });
         }
@@ -262,9 +265,8 @@ fn download(
             done.notices.insert(
                 0,
                 format!(
-                    "The content of {} could not be downloaded ({why}), so only the Git LFS pointer is there. To try \
-                     again, use “Download LFS files”",
-                    named(&done.not_downloaded)
+                    "{}. Only the Git LFS pointer is there. To try again, use “Download LFS files”",
+                    why.said(&done.not_downloaded)
                 ),
             );
         }
@@ -303,6 +305,7 @@ fn download(
             });
         }
     };
+    let all = changes.len() + done.not_downloaded.len();
     let (written, stop) = match txn.move_files(token, Some(&told)) {
         Ok(applied) => {
             done.notices.extend(applied.notices);
@@ -332,7 +335,8 @@ fn download(
         let count = done.written.len();
         let files =
             if count == 1 { "1 file has its content".to_string() } else { format!("{count} files have their content") };
-        super::partial_error(OP, format!("{files} now, and the others keep their pointers. Cause: {cause}. Try again."))
+        let others = if count < all { ", and the others keep their Git LFS pointers" } else { "" };
+        super::partial_error(OP, format!("{files} now{others}. Cause: {cause}. Try again."))
     };
     if let Err(error) = saved {
         return Err(tell(&format!("the index could not be saved ({})", error.message())));
@@ -389,7 +393,8 @@ impl Git {
         // (the status has read the index after the same write, and keeps what it read. A split index names another file, and a
         // sparse one has folders for entries.)
         let ids = Format::of(&repo).map_err(|error| fatal(&error))?;
-        let read = self.engine().indexes.read(&location.git_directory.join("index"), ids);
+        let read =
+            self.engine().indexes.read_unless(&location.git_directory.join("index"), ids, &|| cancel.is_cancelled());
         let whole = read.filter(|index| !index.has_extension("link") && !index.has_extension("sdir"));
         cancel.check()?;
         let (files, _) = match &whole {

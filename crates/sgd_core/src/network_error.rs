@@ -24,7 +24,8 @@ pub enum LargeFiles {
     Expected,
     /// The remote is reached by SSH. For the large files its server is asked over HTTPS, where the SSH key counts for nothing.
     OfAnSshRemote,
-    /// The repository's `.lfsconfig` leads to this server, and the remote is on another one. That file is a stranger's: the
+    /// The repository's `.lfsconfig` leads to this server. The remote, if there is one, is on another, and the person's own
+    /// settings name none or another for the large files of this remote. That file is a stranger's: the
     /// person has to be told that it is the repository that asks, and for which server, before a password is typed.
     AskedByTheRepository,
 }
@@ -69,8 +70,8 @@ impl std::fmt::Display for NeedsSignIn {
             )?,
             Some(LargeFiles::AskedByTheRepository) => write!(
                 f,
-                "The repository's .lfsconfig asks for its large files at {}, which is another server than the remote's. Sign \
-                 in only if you trust that server. ",
+                "The repository's .lfsconfig asks for its large files at {}, which neither the remote nor your own \
+                 settings name for them. Sign in only if you trust that server. ",
                 self.host
             )?,
         }

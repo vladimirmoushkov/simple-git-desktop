@@ -319,7 +319,7 @@ pub(crate) fn worked_tree(
                 }
                 if !marker_size_asked {
                     marker_size_asked = true;
-                    if let Some(file) = super::merge_compute::marker_size_attribute(repo, computed) {
+                    if let Some(file) = super::merge_compute::marker_size_attribute(repo, computed)? {
                         return Err(refuse(format!(
                             "'{name}' conflicts, and {file} sets conflict-marker-size, which is not followed here"
                         )));
@@ -682,7 +682,10 @@ pub(super) fn land_changes(
         write_state_file(&git_dir, "AUTO_MERGE", format!("{tree}\n").as_bytes()).map_err(|error| {
             super::partial_error(
                 operation,
-                format!("The files were written, but the index was not saved ({}). Try again.", super::why(&error)),
+                format!(
+                    "The files were written, but what is staged could not be saved ({}). Try again.",
+                    super::why(&error)
+                ),
             )
         })?;
         if let Some(question) = question {
@@ -696,7 +699,7 @@ pub(super) fn land_changes(
     {
         return Err(super::partial_error(
             operation,
-            format!("The files were written, but the index was not saved ({error}). Try again."),
+            format!("The files were written, but what is staged could not be saved ({error}). Try again."),
         ));
     }
     // (one that asks whether anything is staged may be one of several)

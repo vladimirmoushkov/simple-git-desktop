@@ -379,12 +379,14 @@ impl ChangesActions {
         cx: &mut AsyncApp,
     ) -> bool {
         let message = said.split("\n\t").next().unwrap_or_default().to_string();
+        let title = match question.files.len() {
+            1 => "Record the missing file as deleted?",
+            _ => "Record missing files as deleted?",
+        };
         let files = SharedString::from(lost_files(&question.files));
         let shown = this.update(cx, |this, cx| {
-            this.dialogs.update(cx, |dialogs, cx| {
-                let title = "Mark as resolved and record as deleted?";
-                dialogs.confirm(title, message, Some(files), "Record as deleted", true, cx)
-            })
+            this.dialogs
+                .update(cx, |dialogs, cx| dialogs.confirm(title, message, Some(files), "Record as deleted", true, cx))
         });
         let Ok(shown) = shown else { return false };
         if !shown.await {

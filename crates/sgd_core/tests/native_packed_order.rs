@@ -125,6 +125,9 @@ fn packed_refs_that_are_not_in_order_are_not_rewritten() {
         ("upstream-twice", true, "refs/remotes/origin/main", false),
         // (Git counts a line whose name no reference can have in the order, too)
         ("broken-name", true, "refs/heads/odd~name", true),
+        // (what a tag leads to, without the tag: before the first name, and after the one that v1 has)
+        ("peeled-first", true, "^", false),
+        ("peeled-twice", true, "^", true),
     ] {
         let (server, ours) = pair(&sandbox, name);
         run(&ours, &["pack-refs", "--all"]);
@@ -135,9 +138,14 @@ fn packed_refs_that_are_not_in_order_are_not_rewritten() {
         let which = if line.contains("remotes") { "HEAD" } else { "origin/HEAD" };
         let other = run(&ours, &["rev-parse", which]).trim().to_string();
         let mut text = std::fs::read_to_string(packed(&ours)).unwrap();
-        let added = format!("{other} {line}\n");
+        let (added, line) = match line {
+            "^" => (format!("^{other}\n"), format!("^{other}")),
+            _ => (format!("{other} {line}\n"), line.to_string()),
+        };
         if at_end {
             text += &added;
+        } else if line.starts_with('^') {
+            text.insert_str(text.find('\n').unwrap() + 1, &added);
         } else {
             let own = format!(" {line}\n");
             let after = text.find(&own).unwrap() + own.len();
@@ -198,7 +206,7 @@ fn packed_refs_that_are_not_in_order_are_not_rewritten() {
         ];
         for (what, answer) in answers {
             let said = format!("{:#}", answer.expect_err(what));
-            assert!(said.contains(REFUSED) && said.contains(line), "{name}, {what}: {said}");
+            assert!(said.contains(REFUSED) && said.contains(&line), "{name}, {what}: {said}");
             assert!(said.contains("Nothing was changed."), "{name}, {what}: {said}");
         }
         assert!(state() == before, "{name}: something changed");
@@ -213,7 +221,7 @@ fn packed_refs_that_are_not_in_order_are_not_rewritten() {
         git.status(&location).unwrap();
         assert_eq!(git.write_blocked(&location, WriteKind::Fetch), None, "{name}");
         git.fetch(&location, &never, None).unwrap();
-        let now = common::command().current_dir(&ours).args(["rev-parse", "-q", "--verify", line]).output().unwrap();
+        let now = common::command().current_dir(&ours).args(["rev-parse", "-q", "--verify", &line]).output().unwrap();
         assert_ne!(String::from_utf8(now.stdout).unwrap().trim(), other, "{name}");
     }
 }

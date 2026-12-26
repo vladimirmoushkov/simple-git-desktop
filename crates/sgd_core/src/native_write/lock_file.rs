@@ -9,6 +9,8 @@
 //! [`create_exclusive`] believes "already exists" only when the file can be seen. When it cannot, it creates the file
 //! through the resolved folder (still exclusively); when even that is refused for a file that is not there, the error
 //! says so and is not `AlreadyExists`.
+//!
+//! macOS can show a lock that nobody holds: [`super::left_name`].
 
 use std::fs::File;
 use std::io;
@@ -37,7 +39,8 @@ fn create_new_with(path: &Path, create: impl Fn(&Path) -> io::Result<File>) -> i
         other => return other,
     };
     if std::fs::symlink_metadata(path).is_ok() {
-        return Err(error);
+        // (once more, when it was only a name that the system kept)
+        return if super::left_name::given_back(path) { create(path) } else { Err(error) };
     }
     let resolved = path.parent().and_then(|parent| std::fs::canonicalize(parent).ok());
     let (Some(resolved), Some(name)) = (resolved, path.file_name()) else { return Err(error) };

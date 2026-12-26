@@ -11,6 +11,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
+/// The lines `^<id>` that do not come right after a reference: they say what a tag leads to, and here there is no tag. Git reads no
+/// further there ("unexpected line in .git/packed-refs"), and changes no reference.
+fn without_a_tag(packed: &[u8]) -> Vec<&[u8]> {
+    let mut found = Vec::new();
+    let mut after_a_name = false;
+    for line in packed.split(|byte| *byte == b'\n') {
+        if line.starts_with(b"^") && !after_a_name {
+            found.push(line);
+        }
+        after_a_name = !matches!(line.first(), None | Some(b'#' | b'^'));
+    }
+    found
+}
+
 /// The names on both sides of each place where the order ends, in the order of the file; or a name that is there twice; or one
 /// that ends with a carriage return: another program changed the line breaks, and Git finds none of these references then.
 fn out_of_order(packed: &[u8]) -> Vec<&[u8]> {
@@ -44,7 +58,8 @@ fn out_of_order(packed: &[u8]) -> Vec<&[u8]> {
 
 /// Refuses to go on from the text of a `packed-refs` that is not in order. `path` is the file.
 pub(crate) fn refuse(packed: &[u8], path: &Path) -> Result<()> {
-    let names = out_of_order(packed);
+    let mut names = out_of_order(packed);
+    names.extend(without_a_tag(packed));
     if names.is_empty() {
         return Ok(());
     }
@@ -81,7 +96,7 @@ pub(crate) fn check(common: &Path) -> Result<()> {
     if stamp.is_some() && known().as_ref().and_then(|good| good.get(&path)).copied() == stamp {
         return Ok(());
     }
-    let packed = match std::fs::read(&path) {
+    let packed = match crate::held_file::read(&path) {
         Ok(packed) => packed,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(unread(error)),
@@ -119,6 +134,19 @@ mod tests {
         for head in ["", "# pack-refs with: peeled fully-peeled \n"] {
             assert!(names(&format!("{head}{body}5 refs/heads/b\n")).is_empty());
             assert_eq!(names(&format!("{head}{body}5 refs/heads/a\n")), ["refs/heads/a"]);
+        }
+    }
+
+    #[test]
+    fn a_line_for_a_tag_comes_after_one() {
+        for head in ["", "# pack-refs with: peeled fully-peeled sorted \n"] {
+            let found = |body: &str| {
+                let text = format!("{head}{body}");
+                without_a_tag(text.as_bytes()).iter().map(|line| String::from_utf8_lossy(line).into_owned()).collect()
+            };
+            let (good, bad): (Vec<String>, Vec<String>) =
+                (found("1 refs/heads/a\n2 refs/tags/t\n^3\n"), found("^1\n2 refs/tags/t\n^3\n^4\n"));
+            assert_eq!((good.len(), bad.as_slice()), (0, ["^1".to_string(), "^4".to_string()].as_slice()));
         }
     }
 

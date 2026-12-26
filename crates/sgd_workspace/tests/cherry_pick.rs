@@ -172,6 +172,11 @@ fn wait_notice(h: &Harness, cx: &mut TestAppContext, text: &str) {
     );
 }
 
+/// What a row without room says in place of the notice.
+fn short(h: &Harness, cx: &mut TestAppContext) -> Option<String> {
+    h.operations.read_with(cx, |operations, _| operations.notice_short().map(ToString::to_string))
+}
+
 fn wait_idle(h: &Harness, cx: &mut TestAppContext) {
     assert!(pump(cx, |cx| h.operations.read_with(cx, |operations, _| !operations.is_busy())));
     common::drain(cx, 20);
@@ -332,6 +337,7 @@ fn the_dialog_applies_oldest_first_with_x_and_leaves_out_what_is_there(cx: &mut 
     });
     accept_open(&h, cx);
     wait_notice(&h, cx, "Cherry-picked 2 commits to feature");
+    assert_eq!(short(&h, cx).as_deref(), Some("2 picked"));
 
     assert_eq!(subjects(&checkout, 3), ["Add g.txt", "Log the sensor that timed out", "Feature edits line a"]);
     assert!(message_of(&checkout, "HEAD").ends_with(&format!("(cherry picked from commit {add})")));
@@ -472,6 +478,7 @@ fn one_commit_staged_without_committing_that_conflicts_is_said_to_have_stopped(c
     dialog.update(cx, |dialog, cx| dialog.set_no_commit(true, cx));
     accept_open(&h, cx);
     wait_notice(&h, cx, "Cherry-pick stopped: 1 file has conflicts");
+    assert_eq!(short(&h, cx).as_deref(), Some("Conflicts in 1 file"));
     assert_eq!(id(&checkout, "HEAD"), head);
     assert_eq!(status(&checkout), "UU f.txt");
     assert!(!banner_visible(&h, cx));
@@ -1011,6 +1018,7 @@ fn a_failure_after_the_stash_says_the_changes_are_in_it_whatever_the_failure() {
     let held = anyhow::Error::new(sgd_core::native_write::LockHeld {
         operation: "cherry-pick".into(),
         lock: "index.lock".into(),
+        folder: None,
     });
     let text = CherryPickActions::after_stash(held, stash).to_string();
     assert!(text.contains(&format!("safe in the stash “{stash}”")), "{text}");
@@ -1581,12 +1589,15 @@ fn the_end_of_a_stopped_pick_offers_to_bring_the_changes_back(cx: &mut TestAppCo
         open_dialog(&h, cx);
         accept_open(&h, cx);
         wait_notice(&h, cx, "Cherry-pick stopped: 1 file has conflicts · changes stashed");
+        assert_eq!(short(&h, cx).as_deref(), Some("Conflicts in 1 file"), "{way}: after the stash");
         wait_idle(&h, cx);
         assert_eq!(labels(&h, cx), Vec::<String>::new(), "{way}: not while the pick is in the way");
         let banner = banner(&h, cx);
         if way == "continue" {
             sandbox.write(&checkout, "f.txt", "both\n");
-            run(&checkout, &["add", "f.txt"]);
+            // (the stashed change of g.txt then conflicts when it comes back)
+            sandbox.write(&checkout, "g.txt", "of the pick\n");
+            run(&checkout, &["add", "f.txt", "g.txt"]);
             refresh_and_wait(&h, cx);
             assert!(pump(cx, |cx| banner.read_with(cx, |banner, _| banner.can_continue())));
             assert!(execute(&h, cx, ids::CONTINUE));
@@ -1608,6 +1619,12 @@ fn the_end_of_a_stopped_pick_offers_to_bring_the_changes_back(cx: &mut TestAppCo
         );
         wait_idle(&h, cx);
         press(&h, cx, "Bring them back");
+        if way == "continue" {
+            assert!(pump(cx, |cx| short(&h, cx).as_deref() == Some("Conflicts in 1 file")), "{:?}", h.notice(cx));
+            wait_idle(&h, cx);
+            assert_eq!(run(&checkout, &["stash", "list"]).lines().count(), 1);
+            continue;
+        }
         assert!(pump(cx, |_| run(&checkout, &["stash", "list"]).is_empty()), "{way}: {:?}", h.notice(cx));
         wait_idle(&h, cx);
         assert_eq!(std::fs::read_to_string(checkout.join("g.txt")).unwrap(), "mine\n", "{way}");

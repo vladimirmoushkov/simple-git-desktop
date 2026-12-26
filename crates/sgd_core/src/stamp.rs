@@ -368,7 +368,7 @@ pub(crate) fn includes(file: &Path) -> Vec<PathBuf> {
     if !metadata.is_file() || metadata.len() > 1 << 20 {
         return found;
     }
-    let Ok(bytes) = std::fs::read(file) else { return found };
+    let Ok(bytes) = crate::held_file::read(file) else { return found };
     let text = String::from_utf8_lossy(&bytes);
     let mut in_include = false;
     for raw in text.lines() {

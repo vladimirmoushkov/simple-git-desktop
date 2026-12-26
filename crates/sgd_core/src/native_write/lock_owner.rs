@@ -432,7 +432,7 @@ fn read_owner(path: &Path) -> Option<Owner> {
     Owner::parse(&std::fs::read_to_string(path).ok()?)
 }
 
-/// Removes `sgd-switch-owner.<pid>.stale` and `.<pid>.new` files (what a switch killed during a recovery or a save leaves)
+/// Removes `sgd-switch-owner.<pid>.stale`, `.<pid>.new` and `.<pid>-<8 characters>.new` files (what a switch killed during a recovery or a save leaves)
 /// whose process is provably gone. By exact name; only where recovery is allowed (a local volume, so that the process
 /// ids are this computer's).
 fn sweep_litter(git_dir: &Path) {
@@ -444,6 +444,10 @@ fn sweep_litter(git_dir: &Path) {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(rest) = name.strip_prefix(&format!("{OWNER}.")) else { continue };
         let Some(pid) = rest.strip_suffix(".stale").or_else(|| rest.strip_suffix(".new")) else { continue };
+        let pid = match pid.split_once('-') {
+            Some((pid, own)) if own.len() == 8 && own.bytes().all(|b| b.is_ascii_hexdigit()) => pid,
+            _ => pid,
+        };
         let Ok(pid) = pid.parse::<u32>() else { continue };
         if pid != std::process::id() && !super::worktree_writer::process_alive(pid) {
             let _ = std::fs::remove_file(entry.path());
@@ -467,7 +471,7 @@ fn lock_names(existing: &[&str]) -> String {
 }
 
 fn existing_locks(git_dir: &Path) -> Vec<&'static str> {
-    [HEAD_LOCK, INDEX_LOCK].into_iter().filter(|name| std::fs::symlink_metadata(git_dir.join(name)).is_ok()).collect()
+    [HEAD_LOCK, INDEX_LOCK].into_iter().filter(|name| super::left_name::is_held(&git_dir.join(name))).collect()
 }
 
 /// Whether the lock `name` in `git_dir` is the one `owner` made: the recorded identity, and for `HEAD.lock` the nonce.
@@ -495,6 +499,36 @@ pub(super) fn is_running(git_dir: &Path) -> bool {
     read_owner(&git_dir.join(OWNER)).is_some_and(|owner| !owner_gone(&owner))
 }
 
+/// Puts the owner file at `path`, whole or not at all, and only when nothing is there (`AlreadyExists`): it is written
+/// beside its place and then gets its name as a second one, which no system gives twice. A file that was cut off by a kill
+/// has no owner that can be asked for: it kept every switch away (test `a_switch_killed_while_it_writes_its_owner_file_leaves_none`).
+///
+/// (Not flushed: what a power cut leaves of a switch is its locks, which no program can tell from a running one's by an owner
+/// file that was cut off.)
+fn place(path: &Path, owner: &Owner) -> std::io::Result<()> {
+    let temporary = path.with_file_name(format!("{OWNER}.{}-{}.new", std::process::id(), &owner.nonce[..8]));
+    let text = owner.text();
+    let linked = super::lock_file::create_exclusive(&temporary).and_then(|file| {
+        super::failpoint("switch-owner-made")?;
+        crate::written::finish(file, text.as_bytes(), &temporary)?;
+        super::failpoint("switch-owner-written")?;
+        Ok(super::failpoint("switch-owner-second-name").and_then(|()| std::fs::hard_link(&temporary, path)))
+    });
+    let _ = std::fs::remove_file(&temporary);
+    if linked?.is_ok() {
+        return Ok(());
+    }
+    // (a network disk can make the name and lose the answer)
+    if read_owner(path).is_some_and(|there| there == *owner) {
+        return Ok(());
+    }
+    // Something is there, or the disk gives no second names (FAT, some network disks): then as a file of its own.
+    let file = super::lock_file::create_exclusive(path)?;
+    crate::written::finish(file, text.as_bytes(), path).inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })
+}
+
 impl SwitchOwner {
     /// Writes the owner file before any lock is taken. A live owner, or locks that are not provably a dead switch's own,
     /// are `LockHeld`, naming the locks; the locks of a dead switch of ours are removed here, and the old owner file
@@ -511,30 +545,24 @@ impl SwitchOwner {
         };
         sweep_litter(git_dir);
         for _ in 0..2 {
-            match super::lock_file::create_exclusive(&path) {
-                Ok(file) => {
-                    // (not flushed: what a power cut leaves of a switch is its locks, which no program can tell from a
-                    // running one's by an owner file that was cut off)
-                    if let Err(error) = crate::written::finish(file, mine.text().as_bytes(), &path) {
-                        let _ = std::fs::remove_file(&path);
-                        return Err(crate::process::git_error(format!("fatal: cannot write {OWNER}: {error}"), 128));
-                    }
+            match place(&path, &mine) {
+                Ok(()) => {
                     let owner = SwitchOwner { path, git_dir: git_dir.to_path_buf(), owner: mine };
                     // locks with no owner file are nobody's we know: named together, before any is taken
                     let existing = existing_locks(git_dir);
                     if !existing.is_empty() {
-                        return Err(super::lock_error(operation, existing.join(" and ")));
+                        return Err(super::lock_error_in(git_dir, operation, existing.join(" and ")));
                     }
                     return Ok(owner);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => {
-                    return Err(crate::process::git_error(format!("fatal: cannot create {OWNER}: {error}"), 128));
+                    return Err(crate::process::git_error(format!("fatal: cannot write {OWNER}: {error}"), 128));
                 }
             }
             Self::recover(git_dir, &path, operation)?;
         }
-        Err(super::lock_error(operation, OWNER))
+        Err(super::lock_error_in(git_dir, operation, OWNER))
     }
 
     /// The owner file is there: it is a live switch's (refused), or a dead one's, whose locks are removed when they
@@ -542,7 +570,8 @@ impl SwitchOwner {
     fn recover(git_dir: &Path, path: &Path, operation: &str) -> Result<()> {
         let existing = existing_locks(git_dir);
         let Some(old) = read_owner(path) else {
-            // A file nobody can read: a switch that died while it wrote it, or something else. With no lock about, and
+            // A file nobody can read: a switch that died while it wrote it (an older version, or a disk without second names),
+            // or something else. With no lock about, and
             // not just written (another switch may be in the middle of it), it is removed; otherwise it stays.
             let old_enough = std::fs::metadata(path)
                 .and_then(|meta| meta.modified())
@@ -553,20 +582,20 @@ impl SwitchOwner {
                 let _ = std::fs::remove_file(path);
                 return Ok(());
             }
-            return Err(super::lock_error(operation, lock_names(&existing)));
+            return Err(super::lock_error_in(git_dir, operation, lock_names(&existing)));
         };
         if !volume_allows_recovery(git_dir) || !owner_gone(&old) {
-            return Err(super::lock_error(operation, lock_names(&existing)));
+            return Err(super::lock_error_in(git_dir, operation, lock_names(&existing)));
         }
         // the owner is gone: its locks go when each of them is provably its own, and none else is there
         let ours = |old: &Owner| existing.iter().all(|name| lock_is_owners(git_dir, name, old));
         if !ours(&old) {
-            return Err(super::lock_error(operation, lock_names(&existing)));
+            return Err(super::lock_error_in(git_dir, operation, lock_names(&existing)));
         }
         // claim the recovery: of two switches that find the same dead owner, one moves the file away
         let claimed = git_dir.join(format!("{OWNER}.{}.stale", std::process::id()));
         if std::fs::rename(path, &claimed).is_err() {
-            return Err(super::lock_error(operation, lock_names(&existing)));
+            return Err(super::lock_error_in(git_dir, operation, lock_names(&existing)));
         }
         // once more, now that nobody else can be recovering
         let existing_now = existing_locks(git_dir);
@@ -574,18 +603,20 @@ impl SwitchOwner {
             for name in &existing_now {
                 if std::fs::remove_file(git_dir.join(name)).is_err() {
                     let _ = std::fs::rename(&claimed, path);
-                    return Err(super::lock_error(operation, lock_names(&existing_now)));
+                    return Err(super::lock_error_in(git_dir, operation, lock_names(&existing_now)));
                 }
             }
             let _ = std::fs::remove_file(&claimed);
             Ok(())
         } else {
             let _ = std::fs::rename(&claimed, path);
-            Err(super::lock_error(operation, lock_names(&existing_now)))
+            Err(super::lock_error_in(git_dir, operation, lock_names(&existing_now)))
         }
     }
 
-    fn save(&self) -> std::io::Result<()> {
+    /// `lock`: the one that was just made (a kill here leaves it unrecorded, and it is a person's to remove).
+    fn save(&self, lock: &str) -> std::io::Result<()> {
+        super::failpoint(&format!("switch-owner:{lock}"))?;
         let temporary = self.git_dir.join(format!("{OWNER}.{}.new", std::process::id()));
         crate::written::write(&temporary, self.owner.text())
             .and_then(|()| std::fs::rename(&temporary, &self.path))
@@ -603,13 +634,15 @@ impl SwitchOwner {
             return Err(crate::process::git_error(format!("fatal: cannot write HEAD.lock: {error}"), 128));
         }
         self.owner.head_lock = file_identity(lock);
-        self.save().map_err(|error| crate::process::git_error(format!("fatal: cannot write {OWNER}: {error}"), 128))
+        self.save(HEAD_LOCK)
+            .map_err(|error| crate::process::git_error(format!("fatal: cannot write {OWNER}: {error}"), 128))
     }
 
     /// `index.lock` was just made by this switch: its identity goes into the owner file.
     pub(crate) fn locked_index(&mut self, lock: &Path) -> Result<()> {
         self.owner.index_lock = file_identity(lock);
-        self.save().map_err(|error| crate::process::git_error(format!("fatal: cannot write {OWNER}: {error}"), 128))
+        self.save(INDEX_LOCK)
+            .map_err(|error| crate::process::git_error(format!("fatal: cannot write {OWNER}: {error}"), 128))
     }
 }
 

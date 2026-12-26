@@ -1400,6 +1400,57 @@ fn a_file_the_update_could_not_write_is_named_and_nothing_is_written_through_a_l
     drop(m.fixture);
 }
 
+/// After a killed add or initialize the app takes its own `.git` file out of the submodule's folder, but not one behind a link
+/// that is on the way to the folder by now.
+#[test]
+fn what_a_killed_add_or_initialize_left_is_not_taken_away_behind_a_link() {
+    use sgd_core::native_write::lock_owner::{host_name, process_start};
+    let me = std::process::id();
+    let mark = format!(
+        "sgd-owner 1\nhost {}\npid {me}\nstart {}\nnonce 00112233445566778899aabbccddeeff\n",
+        host_name().unwrap_or("-".into()),
+        process_start(me).map_or("-".into(), |start| start.to_string())
+    );
+    let mut wrong = Vec::new();
+    for (adds, begun) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("add {adds}, only begun {begun}");
+        let fixture = fixture("sm_left_behind_a_link");
+        let copy = fixture.copy("ours");
+        let git = native();
+        let address = text(&fixture.sandbox.path(&["lib"]));
+        let folder = if adds { "deep/second" } else { "libs/lib" };
+        let run_it = || match adds {
+            true => git.add_submodule(&location(&git, &copy), &address, folder, None, None, &Cancel::new()).map(|_| ()),
+            false => git
+                .initialize_submodules(&location(&git, &copy), &[folder.to_string()], None, &Cancel::new())
+                .map(|_| ()),
+        };
+        run_it().unwrap_or_else(|error| panic!("{case}: {error:#}"));
+        if adds {
+            run(&copy, &["rm", "--quiet", "--cached", folder]);
+            run(&copy, &["checkout", "--quiet", "HEAD", "--", ".gitmodules"]);
+        }
+        let gitdir = copy.join(".git/modules").join(folder);
+        std::fs::write(gitdir.join(if adds { "sgd-adding" } else { "sgd-initializing" }), &mark).unwrap();
+        let pointer = std::fs::read(copy.join(folder).join(".git")).unwrap();
+        let (top, last) = folder.split_once('/').unwrap();
+        std::fs::remove_dir_all(copy.join(top)).unwrap();
+        let outside = fixture.sandbox.path(&["outside"]);
+        let name = if begun { format!(".git.sgd-{me}-0") } else { ".git".to_string() };
+        let bytes = if begun { &pointer[..9] } else { &pointer[..] };
+        std::fs::create_dir_all(outside.join(last)).unwrap();
+        std::fs::write(outside.join(last).join(&name), bytes).unwrap();
+        link_folder(&copy.join(top), &outside);
+        let result = run_it();
+        if std::fs::read(outside.join(last).join(&name)).ok().as_deref() != Some(bytes) {
+            wrong.push(format!("{case}: {result:?}"));
+            continue;
+        }
+        assert_eq!(std::fs::read_dir(outside.join(last)).unwrap().count(), 1, "{case}: {result:?}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A new submodule with a file that could not be written is added, and the file is named.
 #[cfg(unix)]
 #[test]
@@ -1627,4 +1678,125 @@ fn a_failed_add_leaves_a_file_it_did_not_make() {
     assert!(made.get(), "the file was never made");
     assert_eq!(std::fs::read_to_string(&note).ok().as_deref(), Some("mine\n"), "{error:#}");
     assert!(!folder.join("inner.txt").exists(), "what the call wrote is taken back");
+}
+
+/// The next commit's `.gitmodules`; None when it has none or cannot be made.
+fn next_gitmodules(copy: &Path) -> Option<String> {
+    let answer = |args: &[&str]| {
+        let output = common::command().current_dir(copy).args(args).output().unwrap();
+        output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let tree = answer(&["write-tree"])?;
+    answer(&["cat-file", "blob", &format!("{}:.gitmodules", tree.trim())])
+}
+
+/// The settings, the file, the index, the folders with repositories, and what the next commit has.
+fn standing_of(copy: &Path) -> [String; 5] {
+    let file = |name: &str| read(&copy.join(name)).map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+    [
+        format!("{:?}", file(".git/config")),
+        format!("{:?}", file(".gitmodules")),
+        run(copy, &["ls-files", "--stage"]),
+        format!("{:?}", ["another", ".git/modules/another"].map(|name| copy.join(name).exists())),
+        format!("{:?}", next_gitmodules(copy)),
+    ]
+}
+
+/// Without `.gitmodules` on the disk the new section would stand alone, and the next commit would lose the addresses of the
+/// other submodules. Git refuses that before the clone, and so does the engine. In conflict Git goes on and records it as
+/// resolved; the engine refuses (a known difference).
+#[test]
+fn add_never_loses_the_sections_of_the_other_submodules() {
+    let conflict = |copy: &Path| {
+        let blob = run(copy, &["rev-parse", ":.gitmodules"]);
+        run(copy, &["update-index", "--force-remove", ".gitmodules"]);
+        let lines: String = (1..=3).map(|stage| format!("100644 {} {stage}\t.gitmodules\n", blob.trim())).collect();
+        common::run_input(copy, &lines, &["update-index", "--index-info"]);
+    };
+    let missing = |copy: &Path| std::fs::remove_file(copy.join(".gitmodules")).unwrap();
+    type Prepare<'a> = &'a dyn Fn(&Path);
+    let cases: [(&str, Prepare, bool, &str); 6] = [
+        ("missing", &|_| (), true, "make sure that the .gitmodules file is in the working tree"),
+        (
+            "its deletion is staged",
+            &|copy| _ = run(copy, &["rm", "--quiet", "--cached", ".gitmodules"]),
+            true,
+            "Its deletion is staged",
+        ),
+        (
+            "missing and marked skip-worktree",
+            &|copy| _ = run(copy, &["update-index", "--skip-worktree", ".gitmodules"]),
+            true,
+            "make sure that the .gitmodules file is in the working tree",
+        ),
+        ("in conflict and missing", &conflict, true, "It is in conflict"),
+        ("in conflict", &conflict, false, "is in conflict"),
+        ("only in the index", &|copy| _ = run(copy, &["update-ref", "-d", "HEAD"]), true, "Bring the file back"),
+    ];
+    for (name, prepare, goes, words) in cases {
+        let fixture = fixture_with(&format!("add_sections_{}", name.replace(' ', "_")), true);
+        let twins = ["oracle", "ours"].map(|side| fixture.copy(side));
+        let [oracle, ours] = &twins;
+        for copy in &twins {
+            prepare(copy);
+            if goes {
+                missing(copy);
+            }
+        }
+        let address = text(&fixture.sandbox.path(&["inner"]));
+        let before = [oracle, ours].map(|copy| standing_of(copy));
+        let (by_git, said) =
+            try_git(oracle, &["-c", "protocol.file.allow=always", "submodule", "add", &address, "another"]);
+        assert_eq!(by_git, !goes, "{name}: {said}");
+        if goes {
+            assert!(
+                said.contains("please make sure that the .gitmodules file is in the working tree"),
+                "{name}: {said}"
+            );
+            assert_eq!(standing_of(oracle), before[0], "{name}: Git");
+        } else {
+            assert!(run(oracle, &["ls-files", "--unmerged"]).is_empty(), "{name}: Git records it as resolved");
+        }
+        let git = native();
+        // (refused before anything is downloaded, not taken back afterwards)
+        let was_cloned = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = was_cloned.clone();
+        sgd_core::native_write::set_failpoint(Some(Box::new(move |step| {
+            seen.set(seen.get() || step == "submodule-add:placed");
+            None
+        })));
+        let answer = git.add_submodule(&location(&git, ours), &address, "another", None, None, &Cancel::new());
+        sgd_core::native_write::set_failpoint(None);
+        assert!(!was_cloned.get(), "{name}: it was cloned first");
+        let error = format!("{:#}", answer.expect_err(name));
+        assert!(error.contains(words), "{name}: {error}");
+        assert_eq!(standing_of(ours), before[1], "{name}");
+        assert!(!ours.join("another").exists(), "{name}");
+    }
+}
+
+/// The file goes while the clone runs: what was made is taken back.
+#[test]
+fn add_looks_for_gitmodules_again_after_the_clone() {
+    let fixture = fixture_with("add_sections_later", true);
+    let ours = fixture.copy("ours");
+    let file = ours.join(".gitmodules");
+    let (gone, was) = (file.clone(), std::fs::read(&file).unwrap());
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |step| {
+        if step == "submodule-add:placed" {
+            std::fs::remove_file(&gone).unwrap();
+        }
+        None
+    })));
+    let before = standing_of(&ours);
+    let git = native();
+    let address = text(&fixture.sandbox.path(&["inner"]));
+    let answer = git.add_submodule(&location(&git, &ours), &address, "another", None, None, &Cancel::new());
+    sgd_core::native_write::set_failpoint(None);
+    let error = format!("{:#}", answer.expect_err("the file is gone"));
+    assert!(error.contains("make sure that the .gitmodules file is in the working tree"), "{error}");
+    assert!(!file.exists() && !ours.join("another").exists());
+    assert!(!ours.join(".git/modules/another").exists());
+    std::fs::write(&file, was).unwrap();
+    assert_eq!(standing_of(&ours), before);
 }

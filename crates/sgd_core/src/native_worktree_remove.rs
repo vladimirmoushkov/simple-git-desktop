@@ -30,7 +30,7 @@
 //! removed again.
 
 use crate::Git;
-use crate::lfs::only_here;
+use crate::lfs::only_here::{self, Folder};
 use crate::model::{RepositoryLocation, Worktree};
 use crate::native_ignore::IgnoreAnswer;
 use crate::native_worktrees::{
@@ -474,7 +474,7 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
     let plan_it = || plan_leftovers(git, &opened, &resolved, &tracked, fold, composes);
     let (plan, (proof, pointers)) = std::thread::scope(|scope| {
         let planning = std::thread::Builder::new().spawn_scoped(scope, plan_it);
-        let done = only_here::beside(&resolved, || prove_move(&request, &repo, &index));
+        let done = only_here::beside(Folder::at(&resolved), || prove_move(&request, &repo, &index));
         let plan = match planning {
             Ok(planning) => planning.join().unwrap_or_else(|_| Err(nothing_changed("the look at the folder stopped"))),
             // (no thread to be had)
@@ -502,7 +502,9 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
     // (Git lets them go: they are unchanged)
     let told = |why: String| unsupported_error(REMOVE.to_string(), format!("{why}; nothing was changed"));
     let only = pointers
-        .and_then(|pointers| only_here::only_here(&opened, &resolved, &resolved, pointers, &HashSet::new(), false))
+        .and_then(|pointers| {
+            only_here::only_here(&opened, Folder::at(&resolved), &resolved, pointers, &HashSet::new(), false)
+        })
         .map_err(told)?;
     if let Some(first) = only.first() {
         return Err(told(format!(

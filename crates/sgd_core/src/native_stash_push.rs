@@ -485,8 +485,8 @@ pub(crate) fn push(
         return Err(unsupported_error(
             OP,
             format!(
-                "'{path}' is marked as left out (skip-worktree), and it is there, so its changes would not be in the stash; \
-                 nothing was changed. Take the mark off with `git update-index --no-skip-worktree` and try again"
+                "'{path}' is marked as left out (skip-worktree) but is there, so the stash would miss its changes; nothing \
+                 was changed.\n\nTake the mark off with `git update-index --no-skip-worktree` and try again."
             ),
         ));
     }

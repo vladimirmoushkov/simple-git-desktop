@@ -205,7 +205,7 @@ async fn run_reports_failures_and_cancellations(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(failed.await, None);
     read(&tracker, cx, |t| {
-        assert_eq!(t.error().unwrap().summary, "fatal: could not read from remote");
+        assert_eq!(t.error().unwrap().summary, "could not read from remote");
         assert_eq!(t.error().unwrap().operation.as_deref(), Some("Fetching…"));
     });
 
@@ -320,12 +320,27 @@ fn a_notice_with_three_buttons_is_refused(cx: &mut TestAppContext) {
 }
 
 #[test]
+fn an_error_is_headed_without_gits_prefix_and_its_details_keep_it() {
+    for (text, summary) in [
+        ("fatal: could not write the index", "could not write the index"),
+        ("error: pathspec 'x' did not match", "pathspec 'x' did not match"),
+        ("fatal: error: said twice", "said twice"),
+        ("The push said fatal: no.", "The push said fatal: no."),
+        ("fatal:", "fatal:"),
+    ] {
+        let error = OperationError::from_text(text, None);
+        assert_eq!((error.summary.as_str(), error.details.as_str()), (summary, text));
+        assert_eq!(OperationError::headline(text), summary);
+    }
+}
+
+#[test]
 fn the_headline_is_the_first_fatal_line_else_the_first_error_line_else_the_first_line() {
     let worktree = OperationError::from_text(
         "Preparing worktree (new branch 'qa-wt2')\nfatal: could not create leading directories of 'x': Invalid argument\n",
         None,
     );
-    assert_eq!(worktree.summary, "fatal: could not create leading directories of 'x': Invalid argument");
+    assert_eq!(worktree.summary, "could not create leading directories of 'x': Invalid argument");
     assert!(worktree.details.starts_with("Preparing worktree"));
 
     assert_eq!(
@@ -334,11 +349,11 @@ fn the_headline_is_the_first_fatal_line_else_the_first_error_line_else_the_first
             None
         )
         .summary,
-        "error: failed to push some refs to 'origin'"
+        "failed to push some refs to 'origin'"
     );
     assert_eq!(
         OperationError::from_text("Cloning into 'x'...\r\nerror: first\r\nfatal: second\r\n", None).summary,
-        "fatal: second"
+        "second"
     );
     assert_eq!(
         OperationError::from_text("Choose a remote to publish this branch.", None).summary,
@@ -358,7 +373,7 @@ fn the_headline_is_the_first_fatal_line_else_the_first_error_line_else_the_first
             None
         )
         .summary,
-        "error: Entry 'a.txt' not uptodate. Cannot merge."
+        "Entry 'a.txt' not uptodate. Cannot merge."
     );
     // A refused Abort or Skip that says what to do, after Git's words: that is the headline, Git's words the details.
     let refused = OperationError::from_text(

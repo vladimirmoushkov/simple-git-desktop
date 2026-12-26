@@ -408,6 +408,7 @@ pub(crate) fn start() {
     // SAFETY: a plain C function that keeps two functions which live as long as the process.
     ONCE.call_once(|| unsafe { p_fsync_set_policy(wanted, flush) });
     super::sharing::start();
+    super::left_name::start();
 }
 
 // ------------------------------------------------------------------------------------------ the engine's own files

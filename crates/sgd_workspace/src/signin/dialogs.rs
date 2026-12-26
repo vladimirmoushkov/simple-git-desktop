@@ -483,7 +483,7 @@ impl CredentialsDialog {
                 "This is for the repository's large files (Git LFS): {server} is asked for them over HTTPS, where your SSH key does not count. {asks}"
             ),
             Some(LargeFilesServer::NamedByRepository) => format!(
-                "The repository's .lfsconfig asks for its large files at {server}, which is another server than the remote's. Sign in only if you trust that server. {asks}"
+                "The repository's .lfsconfig asks for its large files at {server}, which neither the remote nor your own settings name for them. Sign in only if you trust that server. {asks}"
             ),
         }
     }

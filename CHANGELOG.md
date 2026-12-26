@@ -4,7 +4,9 @@
 
 ### Added
 
-- "Download LFS files" in the sync menu, and as a button in the status row while files have only their Git LFS pointer.
+- A narrow status row says in short what has to be acted on, such as "Conflicts in 2 files" or "2 files left as is"; the tooltip has the whole notice.
+- "Download LFS files" in the sync menu, and as a button in the status row while files have only their Git LFS pointer. In a narrow status row its result is said in short, such as "1 not downloaded".
+- A new worktree can be made in a sparse checkout with the built-in engine: it leaves out the same files, and large files outside are not downloaded. `extensions.worktreeConfig` is followed too. Before, both were refused.
 - A new worktree and a submodule get their Git LFS files, without the git-lfs program, with progress and Cancel. They are downloaded before the worktree or its branch is made; when a file can't be had, no worktree is made, and a submodule that was there stays as it was.
 - In a repository that a group shares (`core.sharedRepository`), the Git LFS files that the app stores or downloads can be used by the group too.
 - After a "Stash and cherry-pick" that stopped, the status row has a button "Bring them back" once the changes can come back.
@@ -45,6 +47,7 @@
 - A push, and a fetch or clone from a folder, with the built-in engine reads each folder of the history once: the list of what has to go is ready sooner and needs a quarter of the memory in a large repository.
 - A push of objects that are not in a pack yet is quicker with the built-in engine: several threads read them at the same time.
 - Cloning a repository with many tags is quicker with the built-in engine.
+- A clone or fetch from a folder reads each commit and folder of the history once before it starts, so one with many branches is quicker. A damaged object there is named in the message, and a good second copy of it is used.
 - A small push from a repository with many tags is quicker with the built-in engine: 0.03 s instead of 0.18 with 20,000 tags.
 - A push with the built-in engine to a repository that has many tags or branches on different commits is much faster: into a local folder with 20,000 tags, one commit takes 0.8 s instead of 3.9 (Git: 0.7).
 - A push of many changed files to a repository in a folder is quicker with the built-in engine: its pack is taken in by several threads there, as with a fetch. `pack.threads` is followed.
@@ -100,6 +103,7 @@
 - After a folder with very many files is moved and the move is staged, Changes shows it at once with the built-in engine. With 20,000 files in 200 folders that took 3.1 s and takes 0.14 s (`git status`: 0.11 s); with all of them in one folder it took more than five minutes and takes 0.2 s.
 - Staging in a repository with very many files is faster with the built-in engine: one of 100,000 files takes 0.15 s instead of 0.21 (Git: 0.09), and the first status after the start 0.15 s instead of 0.19 (Git: 0.17).
 - Switching between branches that differ in some files is faster with the built-in engine: 200 changed files of 4,000 take about 42 ms instead of 48 (Git: 27 to 29). In a sparse checkout with 4,000 of 100,000 files, a switch that changes 200 takes about 213 ms instead of 239 (Git: 139).
+- Staging a file and committing right after a switch that changed many files are faster with the built-in engine: after a switch of 2,000 files, on Linux, a commit takes about 16 ms instead of 85 (Git: 36 to 45), and staging about 16 instead of 57 (Git: 30 to 40).
 - When Git's index (its list of what is staged) is damaged, the built-in engine still refuses to work on it, and now says what helps: the command that writes it anew and keeps what is staged, or, when its entries can't be read, how to make a new one. Your files are not touched.
 - A merge or cherry-pick with the built-in engine that conflicts in one file while the other branch, or yours, moved another file that both changed is laid out as Git does. It was refused, with the wrong file named as moved.
 - Merge with the built-in engine asks for a setting only where it matters: `rerere.enabled` (or an `rr-cache` folder) no longer stops a merge without a conflict, `merge.log` and signing settings no longer stop a fast-forward or an "Already up to date", and `merge.autostash` no longer stops a merge when you have no changes to tracked files.
@@ -117,6 +121,11 @@
 
 ### Fixed
 
+- Windows: with the built-in engine, an operation waits up to a second for a file of the Git folder that another program holds for a moment, such as a virus scanner: the list of branches, a branch, `HEAD`, the configuration or the index. Some of them failed at once. A file that stays held is named, as before.
+- macOS: with the built-in engine, "Another program is using this repository" no longer stays when no program does. macOS can keep the name of a lock file after two programs wanted it at the same moment, and then Git and the app were refused until the file was replaced. The app proves that nobody holds the lock, clears the name and tries once more.
+- A `.git/packed-refs` (the list of packed branches and tags) that Git would not read is refused by name in two more cases: a line with a name that no branch can have stops a fetch, and a line that belongs to a tag but has none before it stops everything that changes a branch.
+- Removing a submodule keeps what another program writes into its folder while the removal runs: the folder is counted again before anything is deleted, and when there is more to lose than you confirmed, everything is put back and the new files are named. A file that an editor saves at the old place meanwhile stays, and a notice says so.
+- Adding a submodule with the built-in engine while the file `.gitmodules` was missing in the working folder wrote a new one with only the new submodule: the next commit lost the addresses of all others, in any checkout. It is refused now before anything is downloaded, as with Git, and also while `.gitmodules` is in conflict.
 - Stashing and applying a stash work in a sparse checkout. A change to a file outside it is brought back as a file, also where Git would leave it out and delete it with the stash, and a notice names it. Where Git would overwrite a file of yours, the app refuses and names it.
 - Switching to a branch without a submodule, and merging, pulling or cherry-picking its removal, works while the submodule is checked out: its folder stays with everything in it, as with Git, and a notice says so. Before, this was refused. Where a file would take the folder's place it is still refused, because the folder would be deleted.
 - Initializing or adding a submodule in a linked worktree makes a repository of its own for it, as Git does. It took over the one of the main worktree, where the submodule then showed no changes although files in it were edited.
@@ -141,6 +150,10 @@
 - With the built-in engine, the first stash of a repository can be made again after the application was killed while it made it. The list of stashes was refused as unusual; now it is empty, as with Git, and the next stash brings the first one back.
 - When a merge or a cherry-pick is done and one of the files that say it is in progress (`MERGE_HEAD`, `MERGE_MSG`, `.git/sequencer`) cannot be removed, the status row names the file and what follows. It was passed over without a word.
 - With the built-in engine, adding a submodule goes on after the application was killed while it did so: what was downloaded is used. When files were being written into the submodule's folder, the message names the folder to remove. What a killed add or initialize left in `.git/modules` is removed at the next try.
+- With the built-in engine, a switch that was killed at its very beginning no longer leaves an empty `sgd-switch-owner` in the Git folder, which kept the next switches away: for ten seconds, and on a network drive until somebody removed it.
+- With the built-in engine, "Another program is using this repository" names the folder of the lock file. In a linked worktree that is not the `.git` folder one would look in.
+- With the built-in engine, aborting or skipping a cherry-pick says so when another program holds one of its files (an antivirus scan or an editor on Windows): the file, whether the cherry-pick still shows as in progress, and how to end that. Before, nothing was said.
+- With the built-in engine, the end of a cherry-pick of several commits removes nothing behind a link in the place of `.git/sequencer`, and the next try after a killed add or initialize of a submodule nothing behind a link on the way to its folder.
 - With the built-in engine, initializing a submodule goes on after the application was killed while it did so. It ended without a word, and the files that were missing showed as deleted, as with Git. When some files were written already, the message names the folder to remove.
 - With the built-in engine, a packed branch can be deleted after a killed program left `packed-refs.new` in the repository. The delete was refused until somebody removed the file.
 - An application killed while it makes a worktree no longer leaves an empty `commondir` file, with which `git fsck` and `git gc` stop in the whole repository.

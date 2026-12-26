@@ -466,7 +466,7 @@ impl Git {
                 relative = links.iter().find(|(path, _)| is_full(path))?.0.clone();
             }
             if metadata.len() > 1 << 20
-                || !String::from_utf8_lossy(&std::fs::read(&gitmodules).ok()?).contains(&relative)
+                || !String::from_utf8_lossy(&crate::held_file::read(&gitmodules).ok()?).contains(&relative)
             {
                 return None;
             }
@@ -515,7 +515,7 @@ fn read_head(git_directory: &Path) -> Option<(Option<String>, Option<String>)> {
     }
     let packed = common.join("packed-refs");
     if packed.is_file() {
-        let text = std::fs::read(&packed).ok()?;
+        let text = crate::held_file::read(&packed).ok()?;
         for line in text.split(|byte| *byte == b'\n') {
             // (a comment and the id of a tag's commit begin with `#` and `^`, which no id has)
             if let Some(space) = line.iter().position(|byte| *byte == b' ')

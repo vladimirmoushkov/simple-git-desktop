@@ -14,7 +14,7 @@ use super::pointer::{self, Pointer};
 use crate::Cancel;
 use anyhow::Result;
 use git2::{ErrorCode, ObjectType, Oid, Repository};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 /// Files named in a message.
 const NAMED: usize = 3;
@@ -77,30 +77,41 @@ pub(crate) fn pointers(
         )
     };
     let mut search = Search { repo, cancel, trees: HashSet::new(), blobs: HashSet::new(), found: Vec::new() };
-    let mut walk = repo.revwalk().map_err(failed)?;
-    let mut any = false;
+    let mut tips = Vec::new();
     for (_, new) in updates.iter().filter(|(old, new)| !new.is_zero() && old != new) {
         let object = repo.find_object(*new, None).map_err(failed)?;
         if let Ok(commit) = object.peel_to_commit() {
-            walk.push(commit.id()).map_err(failed)?;
-            any = true;
+            tips.push(commit.id());
         } else if let Ok(tree) = object.peel_to_tree() {
             // (a tag of a tree: no history to compare with)
             search.tree(tree.id(), &[], &mut Vec::new())?;
         }
     }
-    if any {
-        crate::network_current::hide_tracking(repo, &mut walk, remote).map_err(failed)?;
-        // (the remote's old value may be a commit this repository does not have)
-        for (old, _) in updates.iter().filter(|(old, _)| !old.is_zero()) {
-            if repo.find_commit(*old).is_ok() {
-                walk.hide(*old).map_err(failed)?;
+    let new = match near(repo, remote, updates, &tips, cancel)? {
+        Some(commits) => commits,
+        None => {
+            let mut walk = repo.revwalk().map_err(failed)?;
+            for tip in &tips {
+                walk.push(*tip).map_err(failed)?;
             }
+            crate::network_current::hide_tracking(repo, &mut walk, remote).map_err(failed)?;
+            // (the remote's old value may be a commit this repository does not have)
+            for (old, _) in updates.iter().filter(|(old, _)| !old.is_zero()) {
+                if repo.find_commit(*old).is_ok() {
+                    walk.hide(*old).map_err(failed)?;
+                }
+            }
+            let mut commits = Vec::new();
+            for id in walk {
+                cancel.check()?;
+                commits.push(id.map_err(failed)?);
+            }
+            commits
         }
-    }
-    for id in walk {
+    };
+    for id in new {
         cancel.check()?;
-        let commit = repo.find_commit(id.map_err(failed)?).map_err(failed)?;
+        let commit = repo.find_commit(id).map_err(failed)?;
         // (the parent of a shallow clone's last commit is not there: all its files count then)
         let mut trees = Vec::new();
         for parent in commit.parent_ids() {
@@ -122,6 +133,47 @@ pub(crate) fn pointers(
     known.history(remote, updates)?;
     found.retain(|file| known.wanted.contains(&file.blob));
     Ok(found)
+}
+
+/// So many commits are looked at before the walk that knows everything the remote has.
+const NEAR: usize = 256;
+
+/// The commits from `tips` back to those that a tracking branch or an old value of the remote names, when that is not far.
+/// None: it is, or something could not be read.
+///
+/// The walk that leaves out all that the remote has reads the history of every tracking branch first, for one new commit too.
+/// This one can say too many, where a way leads past those names into the remote's history; never too few. A pointer in a
+/// commit too many is in that history, and is taken off with the others of it.
+fn near(
+    repo: &Repository,
+    remote: &str,
+    updates: &[(Oid, Oid)],
+    tips: &[Oid],
+    cancel: &Cancel,
+) -> Result<Option<Vec<Oid>>> {
+    if tips.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let Ok(references) = repo.references_glob(&format!("refs/remotes/{remote}/*")) else { return Ok(None) };
+    // (a symbolic one names a branch that is among them, or is passed over)
+    let mut ends: HashSet<Oid> = references.flatten().filter_map(|reference| reference.target()).collect();
+    ends.extend(updates.iter().map(|(old, _)| *old));
+    let mut commits = Vec::new();
+    let mut seen: HashSet<Oid> = HashSet::new();
+    let mut next: VecDeque<Oid> = tips.iter().copied().collect();
+    while let Some(id) = next.pop_front() {
+        if ends.contains(&id) || !seen.insert(id) {
+            continue;
+        }
+        cancel.check()?;
+        if commits.len() == NEAR {
+            return Ok(None);
+        }
+        let Ok(commit) = repo.find_commit(id) else { return Ok(None) };
+        next.extend(commit.parent_ids());
+        commits.push(id);
+    }
+    Ok(Some(commits))
 }
 
 const TREE: i32 = 0o040000;

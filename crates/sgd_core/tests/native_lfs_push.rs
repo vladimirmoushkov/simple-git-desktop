@@ -483,6 +483,55 @@ fn a_pointer_that_comes_back_from_the_history_the_remote_has_is_pushed() {
     }
 }
 
+/// The new commits begin behind the branch that the remote has, so that the way back goes past its name into its history. A
+/// pointer there is published.
+#[test]
+fn a_branch_that_begins_behind_the_remote_s_is_looked_at_from_there() {
+    let case = case("lfs_push_behind");
+    let git = engine();
+    case.commit("old.bin", &pointer("a"));
+    case.commit("c.txt", "c\n");
+    case.commit("d.txt", "d\n");
+    run(&case.seed, &["push", "--quiet", "origin", "main"]);
+    run(&case.seed, &["switch", "--quiet", "-c", "feature", "main~1"]);
+    let push = || git.push(&git.open(&case.seed).unwrap(), "feature", Some("origin"), None);
+    case.commit("new.bin", &pointer("b"));
+    let error = format!("{:#}", push().unwrap_err());
+    assert!(error.contains("1 file (new.bin)"), "{error}");
+    run(&case.seed, &["rm", "--quiet", "new.bin"]);
+    run(&case.seed, &["commit", "--quiet", "--amend", "--allow-empty", "-m", "nothing large"]);
+    push().unwrap();
+    assert_eq!(run(&case.remote, &["rev-parse", "feature"]), run(&case.seed, &["rev-parse", "feature"]));
+}
+
+/// However many commits are new, each is looked at; beside branches that lead elsewhere, too.
+#[test]
+fn a_pointer_far_back_in_a_long_push_is_found() {
+    let case = case("lfs_push_long");
+    let git = engine();
+    for commits in [200, 700] {
+        run(&case.seed, &["reset", "--quiet", "--hard", "origin/main"]);
+        let mut stream = String::new();
+        for at in 0..commits {
+            let (name, content) = match at {
+                3 => ("big.bin", pointer("a")),
+                4 => ("big.bin", "no pointer any more\n".to_string()),
+                _ => ("n.txt", format!("{at}\n")),
+            };
+            let from = if at == 0 { "from refs/heads/main^0\n" } else { "" };
+            stream += &format!(
+                "commit refs/heads/long\ncommitter T <t@example.invalid> {} +0000\ndata 1\nx\n{from}M 100644 inline \
+                 {name}\ndata {}\n{content}\n",
+                1_700_000_000 + at,
+                content.len()
+            );
+        }
+        common::run_input(&case.seed, &stream, &["fast-import", "--quiet", "--force"]);
+        run(&case.seed, &["reset", "--quiet", "--hard", "long"]);
+        case.assert_refused(&git, "1 file (big.bin)");
+    }
+}
+
 /// The same with SHA-256 names.
 #[test]
 fn with_sha256_names() {

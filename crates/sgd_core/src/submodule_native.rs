@@ -507,7 +507,7 @@ impl Git {
     /// the index, or in the last commit when its deletion is staged, as with Git. While it is in conflict the file on the
     /// disk may hold the address of one side, so nothing is taken from it (Git ends with success then, and has done
     /// nothing; a known difference).
-    fn modules_of(repo: &Repository, location: &RepositoryLocation) -> Result<Modules> {
+    pub(crate) fn modules_of(repo: &Repository, location: &RepositoryLocation) -> Result<Modules> {
         let Some(worktree) = &location.worktree_path else { return Ok(Modules::default()) };
         let file = worktree.join(".gitmodules");
         let recorded = recorded_gitmodules(repo).map_err(|error| fatal(&error))?;

@@ -9,13 +9,14 @@
 //! remote has and that the remote's own old value does not have. A pointer that is anywhere in that older history was
 //! published before and does not count.
 
+use super::locks;
 use super::pointer::{self, Pointer};
 use crate::Cancel;
 use crate::native::check_tree_depth;
 use crate::native_write::worktree_writer::parallel_chunked;
 use anyhow::Result;
 use git2::{ErrorCode, ObjectType, Oid, Repository};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A pointer among the new objects, with the first path it was found at.
@@ -34,14 +35,17 @@ fn failed(error: git2::Error) -> anyhow::Error {
 }
 
 /// The pointers among the objects that are new to `remote`. `updates` are the old and the new value of each reference
-/// pushed (zero: none).
+/// pushed (zero: none). With `sees_paths` the answer has the paths of all files too that the commits add or change. (The quick
+/// list of commits may have some that the remote has, so these can be too many; of two equal folders in one commit it is one.)
 pub(crate) fn pointers(
     repo: &Repository,
     remote: &str,
     updates: &[(Oid, Oid)],
+    sees_paths: bool,
     cancel: &Cancel,
-) -> Result<Vec<Outgoing>> {
+) -> Result<(Vec<Outgoing>, BTreeSet<String>)> {
     let mut found: Vec<Outgoing> = Vec::new();
+    let mut changed = BTreeSet::new();
     let known = known_tips(repo, remote).map_err(failed)?;
     let mut tips = Vec::new();
     for (_, new) in updates.iter().filter(|(old, new)| !new.is_zero() && old != new) {
@@ -57,28 +61,7 @@ pub(crate) fn pointers(
     }
     let new = match near(repo, &known, updates, &tips, cancel)? {
         Some(commits) => commits,
-        None => {
-            let mut walk = repo.revwalk().map_err(failed)?;
-            for tip in &tips {
-                walk.push(*tip).map_err(failed)?;
-            }
-            // (one that leads to nothing that is here, or to a tree, leaves out nothing)
-            for tip in known.iter().filter(|tip| repo.find_object(**tip, None).is_ok()) {
-                let _ = walk.hide(*tip);
-            }
-            // (the remote's old value may be a commit this repository does not have)
-            for (old, _) in updates.iter().filter(|(old, _)| !old.is_zero()) {
-                if repo.find_commit(*old).is_ok() {
-                    walk.hide(*old).map_err(failed)?;
-                }
-            }
-            let mut commits = Vec::new();
-            for id in walk {
-                cancel.check()?;
-                commits.push(id.map_err(failed)?);
-            }
-            commits
-        }
+        None => all_new(repo, &known, updates, &tips, cancel)?,
     };
     // Each commit is a job of its own and its answer does not depend on the others, so that the message is the same whichever
     // thread is quicker. (The calling thread begins alone; the others come only where there is enough to do.)
@@ -89,7 +72,7 @@ pub(crate) fn pointers(
         || Repository::open(folder),
         |own, id| {
             let answer = match own {
-                Ok(own) => of_commit(own, *id, cancel),
+                Ok(own) => of_commit(own, *id, sees_paths, cancel),
                 Err(error) => Err(failed(git2::Error::from_str(error.message()))),
             };
             if answer.is_err() {
@@ -103,7 +86,11 @@ pub(crate) fn pointers(
     let mut is_whole = true;
     for answer in answers {
         match answer {
-            Some(files) => found.append(&mut files?),
+            Some(files) => {
+                let (mut files, paths) = files?;
+                found.append(&mut files);
+                changed.extend(paths);
+            }
             None => is_whole = false,
         }
     }
@@ -115,14 +102,87 @@ pub(crate) fn pointers(
     let mut blobs = HashSet::new();
     found.retain(|file| blobs.insert(file.blob));
     if found.is_empty() {
-        return Ok(found);
+        return Ok((found, changed));
     }
     // A pointer that only moved to another path, or came back, is in the history the remote has.
     let wanted = found.iter().map(|file| file.blob).collect();
     let mut published = Known { repo, cancel, trees: HashSet::new(), wanted };
     published.history(&known, updates)?;
     found.retain(|file| published.wanted.contains(&file.blob));
-    Ok(found)
+    Ok((found, changed))
+}
+
+/// Exactly the commits that the remote does not have, as far as it is known here.
+fn all_new(
+    repo: &Repository,
+    known: &[Oid],
+    updates: &[(Oid, Oid)],
+    tips: &[Oid],
+    cancel: &Cancel,
+) -> Result<Vec<Oid>> {
+    let mut walk = repo.revwalk().map_err(failed)?;
+    for tip in tips {
+        walk.push(*tip).map_err(failed)?;
+    }
+    // (one that leads to nothing that is here, or to a tree, leaves out nothing)
+    for tip in known.iter().filter(|tip| repo.find_object(**tip, None).is_ok()) {
+        let _ = walk.hide(*tip);
+    }
+    // (the remote's old value may be a commit this repository does not have)
+    for (old, _) in updates.iter().filter(|(old, _)| !old.is_zero()) {
+        if repo.find_commit(*old).is_ok() {
+            walk.hide(*old).map_err(failed)?;
+        }
+    }
+    let mut commits = Vec::new();
+    for id in walk {
+        cancel.check()?;
+        commits.push(id.map_err(failed)?);
+    }
+    Ok(commits)
+}
+
+/// The newest commits of the push.
+fn new_tips(repo: &Repository, updates: &[(Oid, Oid)]) -> Vec<Oid> {
+    let moved = updates.iter().filter(|(old, new)| !new.is_zero() && old != new);
+    let tip = |new: Oid| repo.find_object(new, None).ok()?.peel_to_commit().ok().map(|commit| commit.id());
+    moved.filter_map(|(_, new)| tip(*new)).collect()
+}
+
+/// The paths that the commits of the push can change. (The quick list may have commits that the remote has: these can be too
+/// many.)
+pub(crate) fn may_change(
+    repo: &Repository,
+    remote: &str,
+    updates: &[(Oid, Oid)],
+    cancel: &Cancel,
+) -> Result<HashSet<String>> {
+    let known = known_tips(repo, remote).map_err(failed)?;
+    let tips = new_tips(repo, updates);
+    let commits = match near(repo, &known, updates, &tips, cancel)? {
+        Some(commits) => commits,
+        None => all_new(repo, &known, updates, &tips, cancel)?,
+    };
+    let changed = locks::changed_by(repo, &commits, None, cancel).map_err(failed)?;
+    cancel.check()?;
+    Ok(changed)
+}
+
+/// Which of the `locked` files the commits of the push add or change, in the order of their paths.
+pub(crate) fn changes_to(
+    repo: &Repository,
+    remote: &str,
+    updates: &[(Oid, Oid)],
+    locked: &BTreeMap<String, String>,
+    cancel: &Cancel,
+) -> Result<Vec<String>> {
+    let known = known_tips(repo, remote).map_err(failed)?;
+    let commits = all_new(repo, &known, updates, &new_tips(repo, updates), cancel)?;
+    let changed = locks::changed_by(repo, &commits, Some(locked), cancel).map_err(failed)?;
+    cancel.check()?;
+    let mut changed: Vec<String> = changed.into_iter().collect();
+    changed.sort();
+    Ok(changed)
 }
 
 /// What the branches of `remote` were when they were last seen. `up/stream` can be a remote beside `up` (`git remote add` refuses
@@ -146,7 +206,7 @@ fn known_tips(repo: &Repository, remote: &str) -> Result<Vec<Oid>, git2::Error> 
 }
 
 /// The pointers that a commit has and none of its parents has at the same path.
-fn of_commit(repo: &Repository, id: Oid, cancel: &Cancel) -> Result<Vec<Outgoing>> {
+fn of_commit(repo: &Repository, id: Oid, sees_paths: bool, cancel: &Cancel) -> Result<(Vec<Outgoing>, Vec<String>)> {
     cancel.check()?;
     let commit = repo.find_commit(id).map_err(failed)?;
     // (the parent of a shallow clone's last commit is not there: all its files count then)
@@ -159,8 +219,9 @@ fn of_commit(repo: &Repository, id: Oid, cancel: &Cancel) -> Result<Vec<Outgoing
         }
     }
     let mut search = Search::new(repo, cancel);
+    search.sees_paths = sees_paths;
     search.tree(commit.tree_id(), &trees)?;
-    Ok(search.found)
+    Ok((search.found, search.changed))
 }
 
 /// A thread takes so many commits at a time.
@@ -217,6 +278,8 @@ struct Search<'a> {
     trees: HashSet<Oid>,
     blobs: HashSet<Oid>,
     found: Vec<Outgoing>,
+    sees_paths: bool,
+    changed: Vec<String>,
 }
 
 /// A folder that is being looked at.
@@ -232,7 +295,15 @@ struct Open<'a> {
 
 impl<'a> Search<'a> {
     fn new(repo: &'a Repository, cancel: &'a Cancel) -> Search<'a> {
-        Search { repo, cancel, trees: HashSet::new(), blobs: HashSet::new(), found: Vec::new() }
+        Search {
+            repo,
+            cancel,
+            trees: HashSet::new(),
+            blobs: HashSet::new(),
+            found: Vec::new(),
+            sees_paths: false,
+            changed: Vec::new(),
+        }
     }
 
     /// Looks at what `id` has and none of `parents` has at the same path. (The folders are a list and no function that calls
@@ -257,14 +328,18 @@ impl<'a> Search<'a> {
                 drop(entry);
                 let inner = self.open(id, &folders, path.len(), open.len())?;
                 open.extend(inner);
-            } else if is_file(entry.filemode())
-                && !same_name().any(|old| old.id() == entry.id())
-                && self.blobs.insert(entry.id())
-                && let Some(pointer) = self.pointer(entry.id())?
-            {
-                let path = [path.as_slice(), entry.name_bytes()].concat();
-                let path = String::from_utf8_lossy(&path).into_owned();
-                self.found.push(Outgoing { path, blob: entry.id(), pointer });
+            } else if is_file(entry.filemode()) && !same_name().any(|old| old.id() == entry.id()) {
+                let path = || [path.as_slice(), entry.name_bytes()].concat();
+                // (the name of a lock is text)
+                if self.sees_paths {
+                    self.changed.extend(String::from_utf8(path()).ok());
+                }
+                if self.blobs.insert(entry.id())
+                    && let Some(pointer) = self.pointer(entry.id())?
+                {
+                    let path = String::from_utf8_lossy(&path()).into_owned();
+                    self.found.push(Outgoing { path, blob: entry.id(), pointer });
+                }
             }
         }
         Ok(())
@@ -395,9 +470,9 @@ mod tests {
         let new = Oid::from_str(run(&folder, &["rev-parse", "long"]).trim()).unwrap();
         let updates = [(crate::object_id::Format::Sha1.zero(), new)];
         let begun = std::time::Instant::now();
-        let whole = pointers(&repo, "origin", &updates, &Cancel::new()).unwrap();
+        let whole = pointers(&repo, "origin", &updates, false, &Cancel::new()).unwrap();
         let took = begun.elapsed();
-        assert_eq!(whole.len(), 1);
+        assert_eq!(whole.0.len(), 1);
         for workers in [1, 4] {
             set_workers(Some(workers));
             let mut stopped = 0;
@@ -409,7 +484,7 @@ mod tests {
                         std::thread::sleep(took * part / 20);
                         theirs.cancel();
                     });
-                    pointers(&repo, "origin", &updates, &cancel)
+                    pointers(&repo, "origin", &updates, false, &cancel)
                 });
                 match answer {
                     Ok(found) => assert_eq!(found, whole),

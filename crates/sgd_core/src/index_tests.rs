@@ -164,3 +164,22 @@ fn a_reading_stops_when_it_is_told_to() {
     assert!(cache.read_unless(&path, Format::Sha1, &|| true).is_none());
     assert_eq!(cache.read(&path, Format::Sha1).map(|index| index.entries.len()), Some(ENTRIES));
 }
+
+/// Who asks about the ignore rules again gets the places of the left-out `.gitignore` files that were found the first time.
+#[test]
+fn the_left_out_ignore_files_are_looked_for_once() {
+    let sandbox = Sandbox::new("left_out_rules");
+    let repo = sandbox.init("repo");
+    for name in [".gitignore", "a.gitignore", "out/.gitignore", "out/deep/.gitignore", "out/x.gitignore", "out/z"] {
+        sandbox.write(&repo, name, "x\n");
+    }
+    run(&repo, &["add", "."]);
+    run(&repo, &["update-index", "--skip-worktree", "a.gitignore", "out/.gitignore", "out/x.gitignore", "out/z"]);
+    let cache = IndexCache::default();
+    let path = repo.join(".git/index");
+    let first = cache.read(&path, Format::Sha1).unwrap();
+    let found: Vec<&str> = first.left_out_ignore_files().iter().map(|at| first.entries[*at].path.as_str()).collect();
+    assert_eq!(found, ["out/.gitignore"]);
+    let again = cache.read(&path, Format::Sha1).unwrap();
+    assert!(std::ptr::eq(first.left_out_ignore_files(), again.left_out_ignore_files()));
+}

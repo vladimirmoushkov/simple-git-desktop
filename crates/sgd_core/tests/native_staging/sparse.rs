@@ -171,6 +171,114 @@ fn a_commit_keeps_what_is_outside_the_checkout() {
     assert!(!commit(&rig, "nothing is staged", T0 + 4000));
 }
 
+/// What a commit leaves in the index beside Git's: which entries still say what their files are, whether the index was written
+/// at all, and the status straight after. With files that were touched and not changed, in and outside the checkout, and with
+/// hooks that touch or stage.
+#[cfg(unix)]
+#[test]
+fn a_commit_in_a_sparse_checkout_leaves_the_entries_that_git_leaves() {
+    fn touch(d: &Path, name: &str) {
+        let file = std::fs::File::options().write(true).open(d.join(name)).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000)).unwrap();
+    }
+    fn stage_one(d: &Path) {
+        write(d, "in/a.txt", "a changed\n");
+        git_ok(d, &["add", "in/a.txt"]);
+    }
+    fn outside(d: &Path) {
+        write(d, "out/c.txt", "c\n");
+        git_ok(d, &["update-index", "--skip-worktree", "out/c.txt"]);
+    }
+    fn hook(d: &Path, text: &str) {
+        let hooks = git_dir(d).join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        crate::common::write_hook(hooks.join("pre-commit"), format!("#!/bin/sh\n{text}\n")).unwrap();
+    }
+    type Prepare = fn(&Path);
+    let rows: [(&str, Prepare); 11] = [
+        ("one file is staged", |d| stage_one(d)),
+        ("a file in it is touched", |d| (stage_one(d), touch(d, "in/deep/b.txt")).1),
+        ("a file in it is touched, nothing is staged", |d| touch(d, "in/deep/b.txt")),
+        ("a file in it is changed and not staged", |d| (stage_one(d), write(d, "top.txt", "top changed\n")).1),
+        ("a file outside is there", |d| (stage_one(d), outside(d)).1),
+        ("a file outside is there, nothing is staged", |d| outside(d)),
+        ("a file outside is there and touched", |d| (stage_one(d), outside(d), touch(d, "out/c.txt")).2),
+        ("a file outside is there, one in it is touched, nothing is staged", |d| {
+            outside(d);
+            touch(d, "in/deep/b.txt");
+        }),
+        ("the hook touches a file in it", |d| (stage_one(d), hook(d, "touch -t 201707140240 in/deep/b.txt")).1),
+        ("the hook stages a file in it", |d| (stage_one(d), hook(d, "echo hook > top.txt; git add top.txt")).1),
+        ("the hook makes a file outside", |d| (stage_one(d), hook(d, "mkdir -p out; echo c > out/c.txt")).1),
+    ];
+    let mut wrong = Vec::new();
+    for (what, prepare) in rows {
+        let rig = cone_rig("sp_after_commit");
+        rig.both(|d| {
+            prepare(d);
+            // (older than every file, so that none counts as written in the same second)
+            let index = std::fs::File::options().write(true).open(git_dir(d).join("index")).unwrap();
+            index.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+        });
+        let before = [&rig.pair.git, &rig.pair.native].map(|d| index_bytes(d));
+        let (git, native) = commit_pair(&rig.pair, what, T0 + 2000);
+        assert_eq!(git.ok(), native.is_ok(), "{what}: {}\n{:?}", git.text(), native.err());
+        let left = |d: &Path, before: &Vec<u8>| {
+            let is_written = index_bytes(d) != *before;
+            // (this one renews nothing, so it names the touched files too)
+            let stale = git_ok(d, &["diff-files", "--name-only"]);
+            (is_written, stale, git_ok(d, &["status", "--porcelain"]))
+        };
+        let (git, native) = (left(&rig.pair.git, &before[0]), left(&rig.pair.native, &before[1]));
+        println!("EVIDENCE|{what}|written {}|{:?}|{:?}", git.0, git.1, git.2);
+        if git != native {
+            wrong.push(format!("{what}: Git {git:?}, the engine {native:?}"));
+        }
+        assert_same_entries(&rig, what);
+        assert_same_state(&rig.pair, what);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Staging in a sparse checkout renews the entries of the files that are asked for, also through their folder, and of no others,
+/// as `git add` does: every file in the checkout is touched and none is changed.
+#[cfg(unix)]
+#[test]
+fn a_stage_in_a_sparse_checkout_renews_the_entries_that_git_renews() {
+    let rows: [(&str, bool, &[&str]); 7] = [
+        ("one file", false, &["in/a.txt"]),
+        ("a folder", false, &["in"]),
+        ("a folder and a file", false, &["in/deep", "top.txt"]),
+        ("a new file", false, &["in/new.txt"]),
+        ("a new file and a tracked one", false, &["in/new.txt", "in/a.txt"]),
+        ("a file in other capitals", true, &["in/A.txt"]),
+        ("a file in its own capitals, where they do not count", true, &["in/a.txt"]),
+    ];
+    let mut wrong = Vec::new();
+    for (what, folds, files) in rows {
+        let rig = cone_rig("sp_renewed");
+        rig.config("core.ignorecase", if folds { "true" } else { "false" });
+        rig.both(|d| {
+            write(d, "in/new.txt", "new\n");
+            for name in ["top.txt", "in/a.txt", "in/deep/b.txt"] {
+                let file = std::fs::File::options().write(true).open(d.join(name)).unwrap();
+                file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000)).unwrap();
+            }
+        });
+        let (git, native) = run_stage(&rig, &paths(files));
+        let [git_left, native_left] = [&rig.pair.git, &rig.pair.native].map(|d| {
+            // (this one renews nothing itself)
+            (git_ok(d, &["diff-files", "--name-only"]), git_ok(d, &["status", "--porcelain"]))
+        });
+        println!("EVIDENCE|{what}|{git:?}|{git_left:?}");
+        if (&git, &git_left) != (&native, &native_left) {
+            wrong.push(format!("{what}: Git {git:?} {git_left:?}, the engine {native:?} {native_left:?}"));
+        }
+        assert_same_entries(&rig, what);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Files outside that the person edits, deletes, adds: none is staged by "Stage all", and Git's list of them comes back.
 #[test]
 fn stage_all_leaves_what_is_outside_alone() {

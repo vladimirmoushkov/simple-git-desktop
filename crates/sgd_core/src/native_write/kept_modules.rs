@@ -7,7 +7,10 @@
 //! Any repository there is a reason to refuse, whatever it holds. Nothing is opened: where a folder has a file in it, its
 //! repository begins, also one that is damaged. What cannot be looked at counts as one.
 
+use crate::Cancel;
+use crate::kept_commits::{AtMost, count_kept_commits};
 use crate::set_aside::{self, is_link, named, shown};
+use anyhow::Result as Outcome;
 use std::path::{Path, PathBuf};
 
 /// So many folders are looked into above the repositories. (A name with slashes has one for each.)
@@ -70,6 +73,63 @@ pub(crate) fn reason(registration: &Path) -> Option<String> {
          \"config\" in the copy, not in the original: now the new folder opens in this app, and in Git, as a repository with \
          everything in it. When you need nothing more of the original, delete it and try again"
     ))
+}
+
+/// The same with what would be lost, for a person who wants the registration gone. That is counted before anything is set aside
+/// or deleted, and does not decide: a repository with nothing to count can have staged changes. The error: `cancel`.
+pub(crate) fn counted_reason(registration: &Path, cancel: &Cancel) -> Outcome<Option<String>> {
+    let Some(reason) = reason(registration) else { return Ok(None) };
+    let counted = in_all_of(&registration.join("modules"), cancel);
+    cancel.check()?;
+    let what = match counted {
+        Ok(counts) => said(&counts),
+        Err(why) => format!("How many commits and stashes these are could not be counted: {why}"),
+    };
+    Ok(Some(format!("{reason}. {what}")))
+}
+
+/// More than that is "more than".
+const COUNTED: usize = 1_000;
+
+/// Commits, stashes, and commits that only a reflog names, of every repository below `modules`, also of those inside others.
+fn in_all_of(modules: &Path, cancel: &Cancel) -> Result<[AtMost; 3], String> {
+    let mut sum = [AtMost { number: 0, more: false }; 3];
+    let mut folders = vec![modules.to_path_buf()];
+    while let Some(modules) = folders.pop() {
+        for name in repositories(&modules)? {
+            let repository = modules.join(name);
+            let kept = count_kept_commits(&repository, COUNTED, cancel).map_err(|error| format!("{error:#}"))?;
+            for (sum, one) in sum.iter_mut().zip([kept.commits, kept.stashes, kept.only_in_reflogs]) {
+                *sum = AtMost { number: sum.number + one.number, more: sum.more || one.more };
+            }
+            folders.push(repository.join("modules"));
+        }
+    }
+    Ok(sum)
+}
+
+fn said([commits, stashes, only_in_reflogs]: &[AtMost; 3]) -> String {
+    let number = |count: &AtMost, one: &str, many: &str| match count {
+        AtMost { number: 1, more: false } => format!("1 {one}"),
+        AtMost { number, more } => format!("{}{number} {many}", if *more { "more than " } else { "" }),
+    };
+    let mut found = Vec::new();
+    if commits.number > 0 {
+        found.push(number(commits, "commit that no remote branch has", "commits that no remote branch has"));
+    }
+    if stashes.number > 0 {
+        found.push(number(stashes, "stash", "stashes"));
+    }
+    if only_in_reflogs.number > 0 {
+        let many = "older commits that only a reflog still names";
+        found.push(number(only_in_reflogs, "older commit that only a reflog still names", many));
+    }
+    let known = "as far as the last fetch tells";
+    match found.pop() {
+        None => format!("Every commit there is on a remote branch, {known}, and there is no stash"),
+        Some(last) if found.is_empty() => format!("Counted there, {known}: {last}"),
+        Some(last) => format!("Counted there, {known}: {} and {last}", found.join(", ")),
+    }
 }
 
 /// For a message whose way out is a command of Git that deletes the registration.

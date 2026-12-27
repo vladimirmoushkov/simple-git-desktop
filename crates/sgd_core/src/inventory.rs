@@ -13,7 +13,7 @@ use crate::ref_store::{BRANCHES, Found, branches_below};
 use anyhow::Result;
 use git2::{Config, ReferenceType, Repository};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -30,13 +30,6 @@ fn core_worktree_allows_the_checkout(config: &git2::Config, location: &Repositor
         ),
         None => !config_has(config, "core.worktree"),
     }
-}
-
-/// The worktree that has the reference `name` checked out. Its HEAD can have the other spelling of an accent, where the disk
-/// has one file for both.
-fn occupied_by(occupied: &HashMap<&str, &Path>, name: &str) -> Option<PathBuf> {
-    let alike = || occupied.iter().find(|(head, _)| crate::same_names::is_one_file(head, name)).map(|(_, path)| path);
-    occupied.get(name).or_else(|| if name.is_ascii() { None } else { alike() }).map(full_path)
 }
 
 /// What a view shows of the branches besides the inventory.
@@ -58,25 +51,41 @@ pub struct BranchesRead {
     pub tips: Option<Vec<BranchTip>>,
 }
 
-/// The worktree that has each branch checked out, by the branch's full name.
-fn occupied(worktrees: &[NativeWorktree]) -> HashMap<&str, &Path> {
-    let mut occupied: HashMap<&str, &Path> = HashMap::new();
-    for item in worktrees {
-        if let Some(head) = &item.head_ref {
-            occupied.entry(head.as_str()).or_insert(&item.worktree.path);
+/// The branches that the worktrees have checked out, by the names of the list `found`: a HEAD can name its branch in other
+/// capitals, or with the other spelling of an accent, where the disk has one file for both.
+struct InUse<'a> {
+    folders: HashMap<&'a str, &'a Path>,
+    /// The one of the checkout that is read.
+    current: Option<&'a str>,
+}
+
+impl<'a> InUse<'a> {
+    fn read(common: &Path, found: &'a [Found], worktrees: &'a [NativeWorktree], own: Option<&Path>) -> InUse<'a> {
+        let listed: HashSet<&str> = found.iter().map(|(name, _)| name.as_str()).collect();
+        let mut in_use = InUse { folders: HashMap::new(), current: None };
+        for item in worktrees {
+            let Some(head) = &item.head_ref else { continue };
+            let Some(name) = crate::ref_store::own_names::listed_for_head(common, &listed, head) else { continue };
+            in_use.folders.entry(name).or_insert(&item.worktree.path);
+            if own.is_some_and(|own| same_path(own, &item.worktree.path)) {
+                in_use.current = Some(name);
+            }
         }
+        in_use
     }
-    occupied
+
+    fn folder(&self, name: &str) -> Option<PathBuf> {
+        self.folders.get(name).map(full_path)
+    }
 }
 
 /// for-each-ref --sort=refname refs/heads/ with %(worktreepath): byte order, symbolic refs left to Git.
-fn branches_of(found: &[Found], occupied: &HashMap<&str, &Path>) -> Vec<BranchReference> {
+fn branches_of(found: &[Found], in_use: &InUse<'_>) -> Vec<BranchReference> {
     let mut branches: Vec<BranchReference> = Vec::new();
     for (name, target) in found {
         // (a symbolic branch: that entry only is left out)
         if let (Some(short), Some(_)) = (name.strip_prefix("refs/heads/"), target) {
-            branches
-                .push(BranchReference { name: short.to_string(), worktree_path: occupied_by(occupied, name.as_str()) });
+            branches.push(BranchReference { name: short.to_string(), worktree_path: in_use.folder(name) });
         }
     }
     branches.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
@@ -107,7 +116,7 @@ fn remotes_of(config: &Config) -> Option<Vec<String>> {
 }
 
 /// The local branches, then the remote-tracking ones, each sorted by name; symbolic ones (`origin/HEAD`) are left out.
-fn tips_of(found: &[Found], occupied: &HashMap<&str, &Path>) -> Vec<BranchTip> {
+fn tips_of(found: &[Found], in_use: &InUse<'_>) -> Vec<BranchTip> {
     let mut branches: Vec<BranchTip> = Vec::new();
     for (name, target) in found {
         let (short, is_remote) = if let Some(short) = name.strip_prefix("refs/remotes/") {
@@ -123,7 +132,7 @@ fn tips_of(found: &[Found], occupied: &HashMap<&str, &Path>) -> Vec<BranchTip> {
             reference: name.clone(),
             tip: tip.to_string(),
             is_remote,
-            worktree_path: if is_remote { None } else { occupied_by(occupied, name) },
+            worktree_path: if is_remote { None } else { in_use.folder(name) },
         });
     }
     branches.sort_by(|left, right| {
@@ -215,8 +224,14 @@ impl Git {
             let remotes = scope.spawn(|| self.remote_names(location));
             (branches.join(), worktrees.join(), remotes.join())
         });
+        let branches = joined(branches)?;
+        let is_own = |branch: &&BranchReference| match (&branch.worktree_path, &location.worktree_path) {
+            (Some(path), Some(own)) => same_path(path, own),
+            _ => false,
+        };
         Ok(RepositoryInventory {
-            branches: Arc::new(joined(branches)?),
+            current: branches.iter().find(is_own).map(|branch| branch.name.clone()),
+            branches: Arc::new(branches),
             worktrees: Arc::new(joined(worktrees)?),
             remotes: Arc::new(joined(remotes)?),
             stamp,
@@ -279,10 +294,12 @@ impl Git {
         } else {
             None
         };
-        let occupied = occupied(&worktrees);
-        let branches = branches_of(&found, &occupied);
-        let tips = parts.tips.then(|| tips_of(&found, &occupied));
+        let in_use = InUse::read(repo.commondir(), &found, &worktrees, location.worktree_path.as_deref());
+        let current = in_use.current.and_then(|name| name.strip_prefix("refs/heads/")).map(str::to_string);
+        let branches = branches_of(&found, &in_use);
+        let tips = parts.tips.then(|| tips_of(&found, &in_use));
         let inventory = RepositoryInventory {
+            current,
             branches: Arc::new(branches),
             remotes: Arc::new(remotes_of(&config)?),
             worktrees: Arc::new(worktrees.into_iter().map(|item| item.worktree).collect()),
@@ -312,7 +329,9 @@ impl Git {
         let repo = lease.repository();
         let config = repo.config().ok()?;
         let worktrees = read_worktrees(repo, location, &config)?;
-        Some(tips_of(&branches_below(repo, &BRANCHES)?, &occupied(&worktrees)))
+        let found = branches_below(repo, &BRANCHES)?;
+        let in_use = InUse::read(repo.commondir(), &found, &worktrees, None);
+        Some(tips_of(&found, &in_use))
     }
 }
 

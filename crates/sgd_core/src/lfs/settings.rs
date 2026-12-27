@@ -71,14 +71,24 @@ pub(crate) fn transfers_at_once(config: &Config) -> Option<usize> {
     usize::try_from(set.number().ok()?).ok().filter(|number| *number > 0)
 }
 
-/// The setting by which git-lfs stops a push of files that somebody else has locked (`lfs.locksverify`), when it says yes:
-/// its name. One for the address `url` counts before the general one, and that before the repository's `.lfsconfig`.
-pub(crate) fn verifies_locks(config: &Config, lfsconfig: Option<&[u8]>, url: &str) -> Result<Option<String>> {
+/// Whether [`verifies_locks`] can say yes for any address.
+pub(crate) fn may_verify_locks(config: &Config, lfsconfig: Option<&[u8]>) -> bool {
+    // (one that can't be read is refused by its name, where it counts)
+    let own = config_value::settings(config, "lfs", "locksverify");
+    own.is_ok_and(|all| all.iter().any(|set| set.flag().is_ok_and(|set| set) || set.flag().is_err()))
+        || lfsconfig
+            .and_then(|text| config_text::value_of(text, "lfs.locksverify").ok().flatten())
+            .is_some_and(|value| is_true(&value))
+}
+
+/// The setting by which git-lfs stops a push of files that somebody else has locked (`lfs.locksverify`), when it says yes.
+/// One for the address `url` counts before the general one, and that before the repository's `.lfsconfig`.
+pub(crate) fn verifies_locks(config: &Config, lfsconfig: Option<&[u8]>, url: &str) -> Result<bool> {
     if let Some(set) = crate::network_policy::lfs_settings(config, url, "locksverify")?.pop() {
-        return Ok(set.flag().refused()?.then(|| set.name.clone()));
+        return set.flag().refused();
     }
     let of_repository = lfsconfig.and_then(|text| config_text::value_of(text, "lfs.locksverify").ok().flatten());
-    Ok(of_repository.filter(|value| is_true(value)).map(|_| "lfs.locksverify in .lfsconfig".to_string()))
+    Ok(of_repository.is_some_and(|value| is_true(&value)))
 }
 
 /// `lfs.sshtransfer` of `always`: git-lfs then asks for no sign-in over SSH, and sends no large file in another way.

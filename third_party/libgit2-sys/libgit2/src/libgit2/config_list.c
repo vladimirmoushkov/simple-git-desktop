@@ -261,6 +261,13 @@ int git_config_list_iterator_new(git_config_iterator **out, git_config_list *con
 	return 0;
 }
 
+/* Simple Git Desktop: README.md, patch 114 */
+git_config_list *git_config_list_of_iterator(git_config_iterator *iter)
+{
+	return iter->next == config_iterator_next ?
+		((config_list_iterator *) iter)->list : NULL;
+}
+
 /* release the map containing the entry as an equivalent to freeing it */
 void git_config_list_entry_free(git_config_backend_entry *e)
 {

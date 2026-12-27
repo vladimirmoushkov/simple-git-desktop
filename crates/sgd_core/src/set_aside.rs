@@ -27,7 +27,7 @@ pub(crate) fn entries(folder: &Path) -> std::result::Result<Vec<(PathBuf, std::f
     .collect()
 }
 
-/// The files below `folder`, by their paths from it; a link is one.
+/// The files below `folder`, by their paths from it and in the order of these; a link is one.
 pub(crate) fn files_in(folder: &Path) -> std::result::Result<Vec<PathBuf>, NotSeen> {
     let mut files = Vec::new();
     let mut folders = vec![folder.to_path_buf()];
@@ -39,6 +39,8 @@ pub(crate) fn files_in(folder: &Path) -> std::result::Result<Vec<PathBuf>, NotSe
             }
         }
     }
+    // (a disk lists a folder in any order, and a person is shown the first of these)
+    files.sort();
     Ok(files)
 }
 

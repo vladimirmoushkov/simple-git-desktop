@@ -47,6 +47,7 @@ const THE_SAME: &[&str] = &[
     "stash_with_progress",
     "apply_stash_with_progress",
     "remove_worktree_with",
+    "remove_worktree_with_cancel",
     "fetch_with_progress",
     "fetch_noticing",
     "pull_with_progress",

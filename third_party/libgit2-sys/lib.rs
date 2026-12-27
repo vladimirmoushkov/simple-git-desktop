@@ -152,6 +152,7 @@ pub enum git_refspec {}
 pub enum git_remote {}
 pub enum git_repository {}
 pub enum git_revwalk {}
+pub enum git_merge_base_search {}
 pub enum git_submodule {}
 pub enum git_tag {}
 pub enum git_tree {}
@@ -4314,6 +4315,15 @@ extern "C" {
         length: size_t,
         input_array: *const git_oid,
     ) -> c_int;
+
+    pub fn git_merge_base_search_new(out: *mut *mut git_merge_base_search, repo: *mut git_repository) -> c_int;
+    pub fn git_merge_base_search_many(
+        out: *mut git_oidarray,
+        search: *mut git_merge_base_search,
+        length: size_t,
+        input_array: *const git_oid,
+    ) -> c_int;
+    pub fn git_merge_base_search_free(search: *mut git_merge_base_search);
 
     pub fn git_merge_file_from_index(
         out: *mut git_merge_file_result,

@@ -150,9 +150,33 @@ pub(crate) fn registered(ctx: &Context) -> Vec<Registered> {
     found
 }
 
-pub(crate) fn find<'a>(ctx: &Context, all: &'a [Registered], arg: &str) -> Option<&'a Registered> {
+/// The worktree in the folder `arg`: the one that is written exactly so, else the only one that differs in capitals. With
+/// `core.ignorecase` on a disk that tells `wt` and `WT` apart, Git takes one of the two for either name.
+pub(crate) fn find<'a>(ctx: &Context, all: &'a [Registered], arg: &str) -> Result<Option<&'a Registered>> {
     let wanted = real_text(Path::new(arg));
-    all.iter().find(|r| same_place(&real_text(Path::new(&r.path)), &wanted, ctx.ignorecase))
+    let places: Vec<(String, &Registered)> = all.iter().map(|r| (real_text(Path::new(&r.path)), r)).collect();
+    if let Some((_, exact)) = places.iter().find(|(place, _)| *place == wanted) {
+        return Ok(Some(exact));
+    }
+    let alike: Vec<_> = places.iter().filter(|(place, _)| is_the_place(place, &wanted, ctx.ignorecase)).collect();
+    if alike.len() > 1 {
+        let names: Vec<String> = alike.iter().map(|(place, _)| format!("'{place}'")).collect();
+        return Err(git_error(
+            format!(
+                "fatal: '{arg}' is no worktree as it is written, and more than one differs from it only in capitals: {}; \
+                 nothing was changed",
+                names.join(", ")
+            ),
+            128,
+        ));
+    }
+    Ok(alike.first().map(|(_, only)| *only))
+}
+
+/// [`same_place`] where the disk does not have two folders for the two spellings.
+pub(crate) fn is_the_place(place: &str, wanted: &str, ignorecase: bool) -> bool {
+    same_place(place, wanted, ignorecase)
+        && (place == wanted || !crate::same_names::is_another_file(Path::new(place), Path::new(wanted)))
 }
 
 /// Why the worktree is locked: `None` when it is not (the `locked` file is not there). A file that is there and cannot
@@ -174,7 +198,10 @@ pub(crate) fn lock_reason(admin: &Path) -> Result<Option<String>> {
 /// Git's `check_candidate_path`, after "already exists": `path` is the folder of a registered worktree (whose folder is
 /// missing), locked or not, and `command` is what Git's message tells to override with.
 fn refuse_registered(ctx: &Context, all: &[Registered], path_text: &str, command: &str) -> Result<()> {
-    let Some(known) = find(ctx, all, path_text) else { return Ok(()) };
+    // (any spelling is in the way here, as with Git)
+    let wanted = real_text(Path::new(path_text));
+    let is_it = |ignorecase| all.iter().find(|r| same_place(&real_text(Path::new(&r.path)), &wanted, ignorecase));
+    let Some(known) = is_it(false).or_else(|| is_it(ctx.ignorecase)) else { return Ok(()) };
     if known.main {
         return Err(git_error(format!("fatal: '{path_text}' already exists"), 128));
     }
@@ -212,7 +239,7 @@ pub(crate) fn lock(git: &Git, location: &RepositoryLocation, worktree: &Worktree
     let ctx = context(git, location, LOCK)?;
     let arg = worktree.path.to_string_lossy().into_owned();
     let all = registered(&ctx);
-    let Some(found) = find(&ctx, &all, &arg) else {
+    let Some(found) = find(&ctx, &all, &arg)? else {
         return Err(git_error(format!("fatal: '{arg}' is not a working tree"), 128));
     };
     if found.main {
@@ -229,7 +256,7 @@ pub(crate) fn unlock(git: &Git, location: &RepositoryLocation, worktree: &Worktr
     let ctx = context(git, location, LOCK)?;
     let arg = worktree.path.to_string_lossy().into_owned();
     let all = registered(&ctx);
-    let Some(found) = find(&ctx, &all, &arg) else {
+    let Some(found) = find(&ctx, &all, &arg)? else {
         return Err(git_error(format!("fatal: '{arg}' is not a working tree"), 128));
     };
     if found.main {
@@ -253,7 +280,7 @@ pub(crate) fn relocate(
     let ctx = context(git, location, MOVE)?;
     let arg = worktree.path.to_string_lossy().into_owned();
     let all = registered(&ctx);
-    let Some(found) = find(&ctx, &all, &arg) else {
+    let Some(found) = find(&ctx, &all, &arg)? else {
         return Err(git_error(format!("fatal: '{arg}' is not a working tree"), 128));
     };
     if found.main {
@@ -638,6 +665,10 @@ pub(crate) fn add(
             || !crate::ref_store::stored_alike(&ctx.common, &full_branch)?.is_empty();
         if is_there {
             return Err(git_error(format!("fatal: a branch named '{branch}' already exists"), 255));
+        }
+        if let Some(stored) = crate::ref_store::refs::packed_in_place_of(&ctx.repo, &full_branch)?.first() {
+            let stored = stored.strip_prefix("refs/heads/").unwrap_or(stored);
+            return Err(crate::ref_store::refs::has_the_place(stored, branch, 255));
         }
     }
 

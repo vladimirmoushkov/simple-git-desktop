@@ -152,13 +152,8 @@ impl Ignore {
     pub(crate) fn with_left_out(mut self, repo: &git2::Repository, index: Option<&IndexFile>) -> Ignore {
         const NAME: &str = ".gitignore";
         let Some(index) = index else { return self };
-        for entry in index.entries.iter().filter(|entry| entry.skip_worktree) {
-            let Some(folder) =
-                entry.path.strip_suffix(NAME).filter(|folder| folder.is_empty() || folder.ends_with('/'))
-            else {
-                continue;
-            };
-            let folder = folder.trim_end_matches('/');
+        for entry in index.left_out_ignore_files().iter().map(|place| &index.entries[*place]) {
+            let folder = entry.path.strip_suffix(NAME).unwrap_or_default().trim_end_matches('/');
             if entry.stage != 0 {
                 continue;
             }
@@ -1057,12 +1052,10 @@ impl Git {
     /// The rule files are read once for the whole call, the answers come in the order of `paths`.
     pub fn paths_ignored(&self, location: &RepositoryLocation, paths: &[&str]) -> Vec<IgnoreAnswer> {
         let everything = |reason: String| vec![IgnoreAnswer::CannotTell(reason); paths.len()];
-        let setup = match IgnoreSetup::new(self, location) {
-            Ok(setup) => setup,
-            Err(decline) => return everything(decline.to_string()),
-        };
-        let tracked = Tracked::new(setup.index.as_deref(), setup.fold);
-        paths.iter().map(|path| setup.answer(path, &tracked)).collect()
+        match IgnoreSetup::new(self, location) {
+            Ok(setup) => setup.answers(paths),
+            Err(decline) => everything(decline.to_string()),
+        }
     }
 
     /// [`paths_ignored`](Self::paths_ignored) for paths that may not be text: Git matches the bytes. (The index of this
@@ -1114,6 +1107,12 @@ impl IgnoreSetup {
             .with_left_out(lease.repository(), index.as_deref());
         let fold = config.get_bool("core.ignorecase").unwrap_or(false);
         Ok(IgnoreSetup { worktree: worktree.clone(), ignore, index, fold })
+    }
+
+    /// [`Git::paths_ignored`] by these rules.
+    pub(crate) fn answers(&self, paths: &[&str]) -> Vec<IgnoreAnswer> {
+        let tracked = Tracked::new(self.index.as_deref(), self.fold);
+        paths.iter().map(|path| self.answer(path, &tracked)).collect()
     }
 
     /// The untracked files at and below the folder `path`, as the status lists them. None below a link.

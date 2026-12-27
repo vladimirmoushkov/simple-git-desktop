@@ -264,6 +264,10 @@ fn reads() -> Vec<Row> {
         row("history_arguments", |git, on| done(git.history_arguments(&on.repo, &on.id("main"), None))),
         row("read_speed_up", |git, on| done(git.read_speed_up(&on.repo, &Cancel::new()))),
         row("read_native_refresh", |git, on| done(git.read_native_refresh(&on.repo))),
+        row("wait_for_held_files_again", |git, on| {
+            git.wait_for_held_files_again(&on.repo);
+            Ok(())
+        }),
         row("read_repository_stamp", |git, on| {
             git.read_repository_stamp(&on.repo);
             Ok(())
@@ -317,7 +321,7 @@ fn reads() -> Vec<Row> {
 
 /// The reads of submodules, in a repository that has one.
 fn submodule_reads() -> Vec<Row> {
-    let calls: [(&'static str, Call); 12] = [
+    let calls: [(&'static str, Call); 13] = [
         ("list_submodules", |git, on| {
             let _ = git.list_submodules(&on.repo);
             Ok(())
@@ -329,6 +333,7 @@ fn submodule_reads() -> Vec<Row> {
         ("read_submodule_declarations", |git, on| done(git.read_submodule_declarations(&on.repo, &Cancel::new()))),
         ("count_lost_with_submodule", |git, on| done(git.count_lost_with_submodule(&on.repo, "library"))),
         ("lost_with_submodule", |git, on| done(git.lost_with_submodule(&on.repo, "library"))),
+        ("stays_with_submodule", |git, on| done(git.stays_with_submodule(&on.repo, "library", 1, &Cancel::new()))),
         ("count_changes_inside", |git, on| done(git.count_changes_inside(&submodule(on), 10, &Cancel::new()))),
         ("has_changes_inside", |git, on| done(git.has_changes_inside(&submodule(on), &Cancel::new()))),
         ("compare_submodule_commits", |git, on| {

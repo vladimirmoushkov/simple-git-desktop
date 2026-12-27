@@ -76,6 +76,12 @@ pub(crate) fn typed<'a>(name: &'a str, composes: bool, is_stored: impl Fn(&str) 
     composed(name)
 }
 
+/// Whether there can be a disk that has one file for these two names. Which letters are one to it only the disk knows, but of two
+/// names in ASCII none takes more for one than capitals. For a question that is dear.
+pub(crate) fn can_be_one_file(one: &str, other: &str) -> bool {
+    !one.is_ascii() || !other.is_ascii() || one.eq_ignore_ascii_case(other)
+}
+
 /// Whether the disk can have one file for the references `one` and `other`.
 pub(crate) fn is_one_file(one: &str, other: &str) -> bool {
     one == other || (both_accents() && !one.is_ascii() && !other.is_ascii() && composed(one) == composed(other))
@@ -146,7 +152,7 @@ impl crate::Git {
 }
 
 /// Whether both are there, as two files.
-fn is_another_file(one: &std::path::Path, other: &std::path::Path) -> bool {
+pub(crate) fn is_another_file(one: &std::path::Path, other: &std::path::Path) -> bool {
     let is_there = |path: &std::path::Path| std::fs::symlink_metadata(path).is_ok();
     is_there(one) && is_there(other) && !same_file(one, other)
 }

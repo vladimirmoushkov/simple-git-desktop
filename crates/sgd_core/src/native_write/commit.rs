@@ -321,6 +321,7 @@ fn commit_cleaning(
     let repo = super::open_for_write(git, location, "commit")?;
     super::interrupted_merge::before_write(&repo, "commit")?;
     super::stopped_switch::before_write(git, &repo, cancel)?;
+    let head = HeadState::read_to_write(&repo)?;
     guards::refuse_commit_settings(&repo, "commit", cleanup.is_some())?;
     guards::refuse_state_for_commit(&repo)?;
     // Inside a cherry-pick: the picked commit's author, and without a message of the caller's the one Git kept
@@ -329,7 +330,7 @@ fn commit_cleaning(
     let merge_heads = merge_heads(&repo)?;
     if let Some(seen) = seen {
         refuse_other_operation(repo.path(), seen)?;
-        refuse_other_branch(&HeadState::read(&repo)?, seen)?;
+        refuse_other_branch(&head, seen)?;
     }
     let from_merge_msg = holds_nothing(&request.message);
     if from_merge_msg && !(pick.is_some() && repo.path().join("MERGE_MSG").is_file()) {
@@ -375,11 +376,12 @@ fn commit_cleaning(
 
     // 2. the index lock: tree objects, the cache tree, post-index-change
     let (rewritten, repo, made) = {
-        let mut txn = IndexTxn::begin_in(repo, "commit")?;
+        let mut txn = IndexTxn::begin_index_only(repo, "commit")?;
         if txn.index.has_conflicts() {
             return Err(unmerged());
         }
         refresh_sparse(&mut txn, git)?;
+        super::marks::mark("files of a sparse checkout compared");
         // (flushed before the index names them, and before the first hook runs)
         let batch = super::flush::batch(&txn.repo);
         // An intent-to-add path has no content yet: the cache tree Git stores must not hold it, so none is written.
@@ -388,6 +390,7 @@ fn commit_cleaning(
             false => Some(txn.write_tree_unless(cancel)?),
         };
         batch.finish()?;
+        super::marks::mark("trees made");
         let idle = txn.only_bits_cleared(false).map_err(|e| super::fatal(&e))?;
         // racily clean entries are compared with their files as `git add` would read them (line-end conversion included),
         // not as the bytes are: a converted file that did not change keeps its size, as in Git's index
@@ -607,12 +610,18 @@ fn git_date(time: &git2::Time) -> String {
     format!("@{} {sign}{:02}{:02}", time.seconds(), offset.abs() / 60, offset.abs() % 60)
 }
 
+const INTENT_TO_ADD: u16 = 1 << 13;
+
 fn is_intent_to_add(entry: &git2::IndexEntry) -> bool {
-    entry.flags_extended & (1 << 13) != 0
+    entry.flags_extended & INTENT_TO_ADD != 0
 }
 
 fn has_intent_to_add(index: &git2::Index) -> bool {
-    index.iter().any(|entry| is_intent_to_add(&entry))
+    // (looked at in their places: `iter` copies the path of each)
+    match index.views() {
+        Ok(mut views) => views.iter().any(|entry| entry.flags_extended() & INTENT_TO_ADD != 0),
+        Err(_) => index.iter().any(|entry| is_intent_to_add(&entry)),
+    }
 }
 
 /// In a sparse checkout: compares every entry with its file, as Git does before each commit. Whether that renews one decides

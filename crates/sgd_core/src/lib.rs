@@ -33,6 +33,7 @@ mod hunk_name;
 mod ignore_lines;
 mod index;
 mod inventory;
+pub mod kept_commits;
 pub mod layout;
 mod lfs;
 mod line_staging;
@@ -218,7 +219,7 @@ pub use stamp::{file_state, index_state};
 pub use startup::{StartupRead, StartupResult, start_read};
 pub use stash::STASH_LIST_CHANGED;
 pub use submodule_details::parse_declarations;
-pub use submodule_remove::LostWithSubmodule;
+pub use submodule_remove::{LostWithSubmodule, StayingRepository, StaysWithSubmodule};
 pub use submodules::{SUBMODULE_STATUS_ARGUMENTS, submodule_path};
 pub use sync_commits::SYNC_COMMIT_LIMIT;
 pub use transport::{

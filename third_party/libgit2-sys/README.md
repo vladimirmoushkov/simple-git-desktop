@@ -26098,7 +26098,8 @@ entries have come since the reading (`NAMES_ASKED_SHARE`), the map is made and a
   reading a file has the map, too.
 - Several threads may look names up in one index while nobody changes it, as before. The thread whose lookup is the first over
   the number makes the map. The others go on in the list until the map is whole, and nobody waits.
-- Without the memory for the map the list goes on giving the answers.
+- When memory runs out while the map is made, it is emptied: it never holds some of the names only, and the list goes on
+  giving the answers.
 - A known difference: when a program changes the case setting of an index back and forth and adds names in between, a lookup can
   find another spelling than before. No caller here does that; `git_repository_index` sets it once, after the reading.
 
@@ -26161,7 +26162,7 @@ UndefinedBehaviorSanitizer nothing for 20,000 random indexes at each of three nu
 
 ```diff
 diff --git a/libgit2/src/libgit2/index.c b/libgit2/src/libgit2/index.c
-index 4bf98352..de2500e8 100644
+index 4bf98352..5df7882e 100644
 --- a/libgit2/src/libgit2/index.c
 +++ b/libgit2/src/libgit2/index.c
 @@ -37,6 +37,9 @@ static int index_apply_to_wd_diff(git_index *index, int action, const git_strarr
@@ -26174,7 +26175,7 @@ index 4bf98352..de2500e8 100644
  static const size_t INDEX_HEADER_SIZE = 12;
  
  static const unsigned int INDEX_VERSION_NUMBER_DEFAULT = 2;
-@@ -387,8 +390,126 @@ GIT_INLINE(int) index_find(
+@@ -387,8 +390,128 @@ GIT_INLINE(int) index_find(
  		out, &index->entries, index->entries_search, path, path_len, stage);
  }
  
@@ -26202,21 +26203,24 @@ index 4bf98352..de2500e8 100644
 +	return git_atomic32_get(&index->names_state) == NAMES_IN_MAP;
 +}
 +
++/* When memory runs out the map is empty: it never holds some of the names only. */
 +static int names_into_map(git_index *index, const git_vector *entries)
 +{
 +	git_index_entry *entry;
 +	size_t i;
 +	int error;
 +
-+	if ((error = git_index_entrymap_resize(&index->entries_map, entries->length)) < 0)
-+		return error;
++	error = git_index_entrymap_resize(&index->entries_map, entries->length);
 +
-+	git_vector_foreach(entries, i, entry) {
-+		if ((error = git_index_entrymap_put(&index->entries_map, entry)) < 0)
-+			return error;
++	for (i = 0; !error && i < entries->length; i++) {
++		entry = git_vector_get(entries, i);
++		error = git_index_entrymap_put(&index->entries_map, entry);
 +	}
 +
-+	return 0;
++	if (error < 0)
++		git_index_entrymap_clear(&index->entries_map);
++
++	return error;
 +}
 +
 +/* Whether two entries have the same stage and, as names are compared here, the same name. The list is sorted. */
@@ -26269,7 +26273,6 @@ index 4bf98352..de2500e8 100644
 +		} else {
 +			/* (out of memory: the list has every answer) */
 +			git_error_clear();
-+			git_index_entrymap_clear(&index->entries_map);
 +			git_atomic32_set(&index->names_asked, 0);
 +			git_atomic32_set(&index->names_makers, 0);
 +		}
@@ -26301,7 +26304,7 @@ index 4bf98352..de2500e8 100644
  	index->ignore_case = ignore_case;
  	index->entries_map.ignore_case = ignore_case;
  
-@@ -408,6 +529,18 @@ void git_index__set_ignore_case(git_index *index, bool ignore_case)
+@@ -408,6 +531,16 @@ void git_index__set_ignore_case(git_index *index, bool ignore_case)
  		ignore_case ? git_index_entry_icmp : git_index_entry_cmp);
  	git_vector_sort(&index->entries);
  
@@ -26311,8 +26314,6 @@ index 4bf98352..de2500e8 100644
 +
 +		if (names_into_map_as_in_file(index) == 0)
 +			git_atomic32_set(&index->names_state, NAMES_IN_MAP);
-+		else
-+			git_index_entrymap_clear(&index->entries_map);
 +
 +		index->entries_map.ignore_case = ignore_case;
 +	}
@@ -27614,6 +27615,678 @@ index 475ce9ba2..725a640e0 100644
  		} else {
  			/* NO OP */
  		}
+```
+
+### 111. index.c (when memory runs out, an add leaves the index as it was)
+
+An entry that is added can push others out: a file in the place of a folder, or the files of a folder in the place of a file. The
+memory for the longer list, for the map of the names, and, while somebody goes through the entries, for the list of those that are
+freed later, is asked for before the first of them is removed. After that no step of the insertion needs memory. The list grows by
+the same share as before, and the map as it does by itself.
+
+This is about the insertion of one entry. A call that adds several (the three sides of a conflict, a folder) can stop between two of
+them, and an add that also takes a conflict of the same name away can stop before that is done; the index is valid then.
+
+Test: `cargo test -p sgd_core --test native_index_names`, which refuses each piece of memory in turn. The diff is on top of patches
+102, 104 and 107.
+
+```diff
+diff --git a/libgit2/src/libgit2/index.c b/libgit2/src/libgit2/index.c
+index 2af27c97..89544110 100644
+--- a/libgit2/src/libgit2/index.c
++++ b/libgit2/src/libgit2/index.c
+@@ -1723,6 +1723,46 @@ static void index_existing_and_best(
+ 	}
+ }
+ 
++/*
++ * Simple Git Desktop: README.md, patch 111. Asks for the memory that an entry
++ * and the removal of those it pushes out need, before anything is changed.
++ * Afterwards the insertion can't fail for want of it.
++ */
++static int room_for_insert(
++	git_index *index,
++	git_index_entry *entry,
++	size_t position,
++	bool is_new,
++	int replace)
++{
++	git_vector *entries = &index->entries;
++	git_index_entrymap *map = &index->entries_map;
++
++	/* (what is removed while somebody reads is kept until later) */
++	if (replace && git_atomic32_get(&index->readers) > 0 &&
++	    check_file_directory_collision(index, entry, position, 0) < 0) {
++		git_error_clear();
++
++		if (git_vector_size_hint(&index->deleted,
++				index->deleted.length + entries->length) < 0)
++			return -1;
++	}
++
++	if (!is_new)
++		return 0;
++
++	if (entries->length >= entries->_alloc_size &&
++	    git_vector_size_hint(entries, entries->length + entries->length / 2 + 8) < 0)
++		return -1;
++
++	/* (as the map would do it itself: anew without the removed ones, or larger) */
++	if (git_index__names_are_mapped(index) && map->n_occupied >= map->upper_bound)
++		return git_index_entrymap_resize(map,
++			(size_t)map->n_buckets + (map->n_buckets > (map->size << 1) ? -1 : 1));
++
++	return 0;
++}
++
+ /* index_insert takes ownership of the new entry - if it can't insert
+  * it, then it will return an error **and also free the entry**.  When
+  * it replaces an existing entry, it will update the entry_ptr with the
+@@ -1788,6 +1828,10 @@ static int index_insert(
+ 		}
+ 	}
+ 
++	/* Simple Git Desktop: README.md, patch 111 */
++	if ((error = room_for_insert(index, entry, position, !existing, replace)) < 0)
++		goto out;
++
+ 	/* Look for tree / blob name collisions, removing conflicts if requested */
+ 	if ((error = check_file_directory_collision(index, entry, position, replace)) < 0)
+ 		goto out;
+```
+
+### 113. odb.c (an object that is written makes nobody look for new packs)
+
+Before `git_odb_write` stores an object it looks whether the object is there already, and gives its file a new time then. When it
+was not there, all packs were looked for again, which means that the folder of the packs was listed, and then the object was looked
+up once more. For an object that is new, the usual case, that is work for nothing, once for each object of a commit, a merge or a
+stage. Now the object is looked for where libgit2 knows of it. When it is only in a pack that another program made since then, it is
+stored a second time, which Git allows: both copies are the same, and the next `git gc` keeps one. The copy that was just written is
+also the one that nothing clears away soon. During a commit of seven new objects with Git 2.56.1 each of its processes lists the
+folder once.
+
+Only this look has changed. Reading an object, and asking whether one is there, still look for new packs when they do not find it,
+and so does the end of a stream (`git_odb_stream_finalize_write`).
+
+Test: `cargo test -p sgd_core --test native_object_cache` (`an_object_that_a_new_pack_has_is_stored_a_second_time`, also with
+borrowed objects, fails without this change; `an_object_that_is_there_already_is_made_young_again` holds what stays).
+
+```diff
+diff --git a/libgit2/src/libgit2/odb.c b/libgit2/src/libgit2/odb.c
+index d42e44bf..cf8fba68 100644
+--- a/libgit2/src/libgit2/odb.c
++++ b/libgit2/src/libgit2/odb.c
+@@ -1593,7 +1593,8 @@ int git_odb_write(
+ 	if (git_oid_is_zero(oid))
+ 		return error_null_oid(GIT_EINVALID, "cannot write object");
+ 
+-	if (git_odb__freshen(db, oid))
++	/* Simple Git Desktop: README.md, patch 113. No look for new packs. */
++	if (odb_freshen_1(db, oid, false))
+ 		return 0;
+ 
+ 	if ((error = git_mutex_lock(&db->lock)) < 0) {
+```
+
+### 114. config_file.c, config_snapshot.c, config_list.c and config_list.h (a pass over the settings copies nothing)
+
+Each pass over the settings (`git_config_iterator_new` and all that use it) copied the whole list first, and a snapshot made two
+copies: that of the pass, and its own from it. With thousands of `[branch]` sections these copies were the largest part of a switch
+and of a commit. Now the pass holds the list, and a snapshot holds the list of the pass.
+
+That is right as long as nobody changes a list that others can see. All places that change one (`git_config_list_append`,
+`git_config_list_add_string`, `git_config_list_dup_entry`), and whose list it is there:
+
+- `config_file.c`, `read_on_variable` and `config_condition_undecided`: only in `config_file_read` and `config_file_read_buffer`. These
+  fill the list of a file that is being opened and that no configuration has yet (`config_file_open`), a new one
+  (`config_file_refresh`, `config_file_refresh_from_buffer`), or one that is thrown away (`config_hasconfig_scan`). A new one takes the
+  place of the old one in `config_file_set_entries`, under the lock; from then on nobody adds to it. A write and a deletion change
+  the file and make a new list from it.
+- `config_mem.c`, `parse_config` and `parse_values`: into the list that the backend keeps, when it is opened. Its pass still makes a copy,
+  which nobody else has, and a snapshot holds that copy.
+- `config_snapshot.c`: a source whose passes are not libgit2's own is still copied, into a new list.
+- `config_list.c`: `git_config_list_dup`, into a new list.
+- `config.c` changes none.
+
+A list has a reference count, which is atomic as before. A pass, a snapshot and each entry that was handed out hold the list, so it stays
+when the file is read again, when something is set or deleted, and when the handle is freed. What a pass and a snapshot show is what they
+showed as copies. A failed copy for want of memory was reported as a success
+without a list; for a file there is no copy any more.
+
+Test: `cargo test -p sgd_core --test native_settings_shared`.
+
+```diff
+--- a/libgit2/src/libgit2/config_file.c
++++ b/libgit2/src/libgit2/config_file.c
+@@ -393,19 +393,20 @@ static int config_file_iterator(
+ 	struct git_config_backend *backend)
+ {
+ 	config_file_backend *b = GIT_CONTAINER_OF(backend, config_file_backend, parent);
+-	git_config_list *dupped = NULL, *config_list = NULL;
++	git_config_list *config_list = NULL;
+ 	int error;
+ 
+ 	if ((error = config_file_refresh(backend)) < 0 ||
+ 	    (error = config_file_take_list(&config_list, b)) < 0 ||
+-	    (error = git_config_list_dup(&dupped, config_list)) < 0 ||
+-	    (error = git_config_list_iterator_new(iter, dupped)) < 0)
++	    (error = git_config_list_iterator_new(iter, config_list)) < 0)
+ 		goto out;
+ 
+ out:
+-	/* Let iterator delete duplicated config_list when it's done */
++	/*
++	 * Simple Git Desktop: README.md, patch 114. The iterator holds the
++	 * list itself: once it is the backend's, nobody changes it.
++	 */
+ 	git_config_list_free(config_list);
+-	git_config_list_free(dupped);
+ 	return error;
+ }
+ 
+--- a/libgit2/src/libgit2/config_list.c
++++ b/libgit2/src/libgit2/config_list.c
+@@ -261,6 +261,13 @@ int git_config_list_iterator_new(git_config_iterator **out, git_config_list *con
+ 	return 0;
+ }
+ 
++/* Simple Git Desktop: README.md, patch 114 */
++git_config_list *git_config_list_of_iterator(git_config_iterator *iter)
++{
++	return iter->next == config_iterator_next ?
++		((config_list_iterator *) iter)->list : NULL;
++}
++
+ /* release the map containing the entry as an equivalent to freeing it */
+ void git_config_list_entry_free(git_config_backend_entry *e)
+ {
+--- a/libgit2/src/libgit2/config_list.h
++++ b/libgit2/src/libgit2/config_list.h
+@@ -26,7 +26,13 @@ void git_config_list_free(git_config_list *list);
+ int git_config_list_append(git_config_list *list, git_config_list_entry *entry);
+ int git_config_list_get(git_config_list_entry **out, git_config_list *list, const char *key);
+ int git_config_list_get_unique(git_config_list_entry **out, git_config_list *list, const char *key);
++/*
++ * Simple Git Desktop: README.md, patch 114. The iterator holds `list` and does
++ * not copy it: nobody may change the list from here on.
++ */
+ int git_config_list_iterator_new(git_config_iterator **out, git_config_list *list);
++/* The list of such an iterator, which keeps its reference; NULL for any other. */
++git_config_list *git_config_list_of_iterator(git_config_iterator *iter);
+ const char *git_config_list_add_string(git_config_list *list, const char *str);
+ 
+ void git_config_list_entry_free(git_config_backend_entry *entry);
+--- a/libgit2/src/libgit2/config_snapshot.c
++++ b/libgit2/src/libgit2/config_snapshot.c
+@@ -28,17 +28,9 @@ static int config_snapshot_iterator(
+ 	struct git_config_backend *backend)
+ {
+ 	config_snapshot_backend *b = GIT_CONTAINER_OF(backend, config_snapshot_backend, parent);
+-	git_config_list *config_list = NULL;
+-	int error;
+-
+-	if ((error = git_config_list_dup(&config_list, b->config_list)) < 0 ||
+-	    (error = git_config_list_iterator_new(iter, config_list)) < 0)
+-		goto out;
+ 
+-out:
+-	/* Let iterator delete duplicated config_list when it's done */
+-	git_config_list_free(config_list);
+-	return error;
++	/* Simple Git Desktop: README.md, patch 114. The list of a snapshot never changes. */
++	return git_config_list_iterator_new(iter, b->config_list);
+ }
+ 
+ static int config_snapshot_get(
+@@ -145,8 +137,20 @@ static int config_snapshot_open(git_config_backend *cfg, git_config_level_t leve
+ 	GIT_UNUSED(level);
+ 	GIT_UNUSED(repo);
+ 
+-	if ((error = git_config_list_new(&config_list)) < 0 ||
+-	    (error = b->source->iterator(&it, b->source)) < 0)
++	if ((error = b->source->iterator(&it, b->source)) < 0)
++		goto out;
++
++	/*
++	 * Simple Git Desktop: README.md, patch 114. The list of an iterator
++	 * of our own does not change any more: the snapshot holds it, too.
++	 */
++	if ((config_list = git_config_list_of_iterator(it)) != NULL) {
++		git_config_list_incref(config_list);
++		b->config_list = config_list;
++		goto out;
++	}
++
++	if ((error = git_config_list_new(&config_list)) < 0)
+ 		goto out;
+ 
+ 	while ((error = git_config_next(&entry, it)) == 0)
+```
+
+### 115. transports/local.c (after a push into a folder its references are listed when somebody asks)
+
+A push into a folder closed the connection at its end and opened it again, which listed every reference of the folder a second time.
+Nothing in a push reads that list. Beside many branches it took longer than writing the new one. Now the push only marks the list as
+old, and whoever asks for it next (`git_remote_ls`, and with it a fetch or another push on the same connection) gets it read again.
+That is the folder's own state then, also after a branch that was refused or deleted, and with what somebody else changed since.
+
+- Each reader goes through `local_ls`, the only place that gives the list away. A new connection lists for itself, as before.
+- After the connection is closed the list is still given, as it was: the folder is opened for it once more.
+- What an earlier `git_remote_ls` gave stays valid until the next one after a push, or a new connection. Before, it ended with the
+  push.
+- When the folder can't be listed again, the old list stays marked and is not given to anybody: the one who asks gets the error, and
+  the next question tries again. This differs from before, where the error was dropped at the end of the push and the list was empty.
+
+Test: `cargo test -p sgd_core --test native_push_list`.
+
+```diff
+diff --git a/libgit2/src/libgit2/transports/local.c b/libgit2/src/libgit2/transports/local.c
+index 560da219..a465e78d 100644
+--- a/libgit2/src/libgit2/transports/local.c
++++ b/libgit2/src/libgit2/transports/local.c
+@@ -50,6 +50,9 @@ typedef struct {
+ 	git_vector refs;
+ 	unsigned connected : 1,
+ 		have_refs : 1;
++	/* Simple Git Desktop: README.md, patch 115. Where a push changed the list
++	 * since it was read; NULL while it was not. */
++	char *renew_from;
+ 	git_oid_t oid_type;
+ 	/* Simple Git Desktop: README.md, patch 38 */
+ 	git_array_oid_t shallow_roots;
+@@ -341,6 +344,58 @@ done:
+ 	return 0;
+ }
+ 
++static int open_folder(git_repository **out, const char *url)
++{
++	git_str path = GIT_STR_INIT;
++	int error;
++
++	/* 'url' may be a url or path; convert to a path */
++	if ((error = git_fs_path_from_url_or_path(&path, url)) == 0)
++		error = git_repository_open(out, git_str_cstr(&path));
++
++	git_str_dispose(&path);
++	return error;
++}
++
++/*
++ * Simple Git Desktop: README.md, patch 115. A push does not list the references
++ * again, whoever asks for them after it does. The list is the old one until the
++ * new one is whole, and nobody is given the old one.
++ */
++static int renew_refs(transport_local *t)
++{
++	git_repository *before = t->repo;
++	git_vector old = t->refs;
++	int error;
++
++	if (!t->renew_from)
++		return 0;
++	if ((error = open_folder(&t->repo, t->renew_from)) < 0) {
++		t->repo = before;
++		return error;
++	}
++
++	memset(&t->refs, 0, sizeof(t->refs));
++	if ((error = store_refs(t)) < 0) {
++		t->refs = old;
++		git_repository_free(t->repo);
++		t->repo = before;
++		return error;
++	}
++
++	/* (a transport that was closed has no repository) */
++	if (t->connected)
++		git_repository_free(before);
++	else {
++		git_repository_free(t->repo);
++		t->repo = before;
++	}
++	free_heads(&old);
++	git__free(t->renew_from);
++	t->renew_from = NULL;
++	return 0;
++}
++
+ /*
+  * Try to open the url as a git directory. The direction doesn't
+  * matter in this case because we're calculating the heads ourselves.
+@@ -366,6 +421,8 @@ static int local_connect(
+ 		return -1;
+ 
+ 	free_heads(&t->refs);
++	git__free(t->renew_from);
++	t->renew_from = NULL;
+ 
+ 	t->url = git__strdup(url);
+ 	GIT_ERROR_CHECK_ALLOC(t->url);
+@@ -441,12 +498,16 @@ static int local_oid_type(git_oid_t *out, git_transport *transport)
+ static int local_ls(const git_remote_head ***out, size_t *size, git_transport *transport)
+ {
+ 	transport_local *t = (transport_local *)transport;
++	int error;
+ 
+ 	if (!t->have_refs) {
+ 		git_error_set(GIT_ERROR_NET, "the transport has not yet loaded the refs");
+ 		return -1;
+ 	}
+ 
++	if ((error = renew_refs(t)) < 0)
++		return error;
++
+ 	*out = (const git_remote_head **)t->refs.contents;
+ 	*size = t->refs.length;
+ 
+@@ -814,7 +875,6 @@ static int local_push(
+ 	git_remote_callbacks *cbs = &t->connect_opts.callbacks;
+ 	git_repository *remote_repo = NULL;
+ 	push_spec *spec;
+-	char *url = NULL;
+ 	const char *path;
+ 	git_str buf = GIT_STR_INIT;
+ 	incoming_push in = INCOMING_PUSH_INIT;
+@@ -857,6 +917,13 @@ static int local_push(
+ 
+ 	push->unpack_ok = 1;
+ 
++	/* Simple Git Desktop: README.md, patch 115. From here on the list is old. */
++	if (push->specs.length && !t->renew_from &&
++	    (t->renew_from = git__strdup(t->url)) == NULL) {
++		error = -1;
++		goto on_error;
++	}
++
+ 	git_vector_foreach(&push->specs, j, spec) {
+ 		push_status *status;
+ 		const git_error *last;
+@@ -917,21 +984,17 @@ static int local_push(
+ 		}
+ 	}
+ 
+-	if (push->specs.length) {
+-		url = git__strdup(t->url);
+-
+-		if (!url || t->parent.close(&t->parent) < 0 ||
+-			t->parent.connect(&t->parent, url,
+-			GIT_DIRECTION_PUSH, NULL))
+-			goto on_error;
+-	}
++	/* The callbacks were for this push. (They are gone also when a setting
++	 * can't be read then, and the references have moved: no error.) */
++	if (push->specs.length &&
++	    git_remote_connect_options_normalize(&t->connect_opts, t->owner->repo, NULL) < 0)
++		git_error_clear();
+ 
+ 	error = 0;
+ 
+ on_error:
+ 	free_incoming(&in);
+ 	git_repository_free(remote_repo);
+-	git__free(url);
+ 
+ 	return error;
+ }
+@@ -1532,6 +1595,7 @@ static void local_free(git_transport *transport)
+ 	transport_local *t = (transport_local *)transport;
+ 
+ 	free_heads(&t->refs);
++	git__free(t->renew_from);
+ 
+ 	/* Close the transport, if it's still open. */
+ 	local_close(transport);
+```
+
+### 116. push.c, revwalk.c and revwalk.h (a push looks at the newest of the server's branches first)
+
+A push goes through the history from what it sends and from every branch that the server has, and stops when all that is left is on
+the server. It began with the branches in the order of their names. When an old one came first, its whole history was read before a
+newer one showed that nothing more is new. Now the starting points are sorted by date once, the newest first, by the function of
+patch 21. The walk itself is the same as before.
+
+- Everything that the other side needs is sent, as before.
+- Where dates go backwards in the history, a few objects that the other side has already can be sent. Git does the same, and it
+  can be more than before this change. With dates in order it is the same as before.
+- A commit in the old part that can't be read here no longer stops a push that has no need to read it, as with Git. Damage in what is
+  sent stops the push before a branch moves.
+
+Test: `cargo test -p sgd_core --test native_push_sent`, compared with Git's push.
+
+```diff
+diff --git a/libgit2/src/libgit2/push.c b/libgit2/src/libgit2/push.c
+index acbf6ae03..528092a88 100644
+--- a/libgit2/src/libgit2/push.c
++++ b/libgit2/src/libgit2/push.c
+@@ -14,6 +14,7 @@
+ #include "remote.h"
+ #include "vector.h"
+ #include "tree.h"
++#include "revwalk.h"
+ 
+ static int push_spec_rref_cmp(const void *a, const void *b)
+ {
+@@ -386,6 +387,11 @@ static int queue_objects(git_push *push)
+ 			goto on_error;
+ 	}
+ 
++	/* Simple Git Desktop: README.md, patch 116. The walk ends when only hidden
++	 * commits are left, which it sees sooner from the newest on. */
++	if ((error = git_revwalk__sort_input_by_date(rw)) < 0)
++		goto on_error;
++
+ 	error = git_packbuilder_insert_walk(push->pb, rw);
+ 
+ on_error:
+diff --git a/libgit2/src/libgit2/revwalk.c b/libgit2/src/libgit2/revwalk.c
+index b7448c95d..b132abc5e 100644
+--- a/libgit2/src/libgit2/revwalk.c
++++ b/libgit2/src/libgit2/revwalk.c
+@@ -164,7 +164,7 @@ int git_revwalk__push_ref(git_revwalk *walk, const char *refname, const git_revw
+  * insert_by_date puts them one by one. See third_party/libgit2-sys/README.md,
+  * patch 21.
+  */
+-static int sort_user_input_by_date(git_revwalk *walk)
++int git_revwalk__sort_input_by_date(git_revwalk *walk)
+ {
+ 	git_vector commits = GIT_VECTOR_INIT;
+ 	git_commit_list *list;
+@@ -250,7 +250,7 @@ int git_revwalk__push_glob(git_revwalk *walk, const char *glob, const git_revwal
+ 	git_reference_iterator_free(iter);
+ 
+ 	if (error == GIT_ITEROVER)
+-		error = by_date ? sort_user_input_by_date(walk) : 0;
++		error = by_date ? git_revwalk__sort_input_by_date(walk) : 0;
+ out:
+ 	git_str_dispose(&buf);
+ 	return error;
+diff --git a/libgit2/src/libgit2/revwalk.h b/libgit2/src/libgit2/revwalk.h
+index 44c716706..ba8bfeee9 100644
+--- a/libgit2/src/libgit2/revwalk.h
++++ b/libgit2/src/libgit2/revwalk.h
+@@ -61,6 +61,9 @@ typedef struct {
+ 
+ #define GIT_REVWALK__PUSH_OPTIONS_INIT { 0 }
+ 
++/* Simple Git Desktop: README.md, patch 21. The newest starting point first. */
++int git_revwalk__sort_input_by_date(git_revwalk *walk);
++
+ int git_revwalk__push_commit(git_revwalk *walk,
+ 	const git_oid *oid,
+ 	const git_revwalk__push_options *opts);
+```
+
+### 112. merge.c and merge.h (the searches for merge bases of one merge read each commit once)
+
+A merge with many merge bases merges them one after the other, and asks each time for the merge bases of those that are done and the
+next one. Each search began with an empty walk and read the same commits again. `git_merge_base_search_new`, `_many` and `_free` keep
+the walk with the commits it has read; between two searches only the marks on them are cleared, by the functions that clear them within
+a search. The search itself is the one of `git_merge_bases_many` and is not changed, nor is its answer or the order in it.
+
+- The commits are freed with the search, at the end of the merge. A walk with more than 1,000,000 commits is not kept for the next
+  search.
+- The highest use of memory of a merge is the same as before: a single search can already read the whole history.
+- After a failed search the next one begins with an empty walk.
+- One search belongs to one thread and ends before its repository.
+
+Test: `cargo test -p sgd_core --test native_merge_bases searches_that_keep_their_commits_answer_like_searches_of_their_own`.
+
+```diff
+diff --git a/libgit2/include/git2/merge.h b/libgit2/include/git2/merge.h
+index 6dfdb4536..4d8e01205 100644
+--- a/libgit2/include/git2/merge.h
++++ b/libgit2/include/git2/merge.h
+@@ -541,6 +541,28 @@ GIT_EXTERN(int) git_merge_bases_many(
+ 	size_t length,
+ 	const git_oid input_array[]);
+ 
++/**
++ * Simple Git Desktop (README.md, patch 112): several searches for merge
++ * bases that read each commit once. The answers are those of
++ * `git_merge_bases_many`. Not for several threads at once.
++ */
++typedef struct git_merge_base_search git_merge_base_search;
++
++/** Prepares searches in `repo`, which has to outlive them. */
++GIT_EXTERN(int) git_merge_base_search_new(
++	git_merge_base_search **out,
++	git_repository *repo);
++
++/** As `git_merge_bases_many`. */
++GIT_EXTERN(int) git_merge_base_search_many(
++	git_oidarray *out,
++	git_merge_base_search *search,
++	size_t length,
++	const git_oid input_array[]);
++
++/** Frees the search and the commits it kept. */
++GIT_EXTERN(void) git_merge_base_search_free(git_merge_base_search *search);
++
+ /**
+  * Find a merge base in preparation for an octopus merge
+  *
+diff --git a/libgit2/src/libgit2/merge.c b/libgit2/src/libgit2/merge.c
+index 1b5101695..ed885e4b5 100644
+--- a/libgit2/src/libgit2/merge.c
++++ b/libgit2/src/libgit2/merge.c
+@@ -586,6 +586,117 @@ int git_merge__bases_many(
+ 
+ /* MERGE_HEAD handling */
+ 
++/*
++ * Simple Git Desktop: README.md, patch 112. The walk of a search stays, with
++ * the commits it has read; only their marks are cleared before the next one.
++ */
++struct git_merge_base_search {
++	git_repository *repo;
++	git_revwalk *walk;
++};
++
++/* With more commits than this a walk is not kept for the next search. */
++#define KEPT_COMMITS_MAX 1000000
++
++int git_merge_base_search_new(git_merge_base_search **out, git_repository *repo)
++{
++	git_merge_base_search *search;
++
++	GIT_ASSERT_ARG(out);
++	GIT_ASSERT_ARG(repo);
++
++	search = git__calloc(1, sizeof(*search));
++	GIT_ERROR_CHECK_ALLOC(search);
++
++	search->repo = repo;
++	*out = search;
++	return 0;
++}
++
++void git_merge_base_search_free(git_merge_base_search *search)
++{
++	if (!search)
++		return;
++
++	git_revwalk_free(search->walk);
++	git__free(search);
++}
++
++int git_merge_base_search_many(
++	git_oidarray *out,
++	git_merge_base_search *search,
++	size_t length,
++	const git_oid input_array[])
++{
++	git_vector others = GIT_VECTOR_INIT;
++	git_commit_list *result = NULL, *item;
++	git_commit_list_node *one, *commit;
++	git_array_oid_t array = GIT_ARRAY_INIT;
++	git_oid *id;
++	size_t i;
++	int error = -1;
++
++	GIT_ASSERT_ARG(out);
++	GIT_ASSERT_ARG(search);
++	GIT_ASSERT_ARG(input_array);
++
++	if (length < 2) {
++		git_error_set(GIT_ERROR_INVALID, "at least two commits are required to find an ancestor");
++		return -1;
++	}
++
++	if (!search->walk && git_revwalk_new(&search->walk, search->repo) < 0)
++		goto done;
++
++	if ((one = git_revwalk__commit_lookup(search->walk, &input_array[0])) == NULL)
++		goto done;
++
++	for (i = 1; i < length; i++) {
++		if ((commit = git_revwalk__commit_lookup(search->walk, &input_array[i])) == NULL ||
++		    git_vector_insert(&others, commit) < 0)
++			goto done;
++	}
++
++	if (git_merge__bases_many(&result, search->walk, one, &others, 0) < 0)
++		goto done;
++
++	for (item = result; item; item = item->next) {
++		if ((id = git_array_alloc(array)) == NULL)
++			goto done;
++
++		git_oid_cpy(id, &item->item->oid);
++	}
++
++	if (clear_commit_marks(one, ALL_FLAGS) < 0 ||
++	    clear_commit_marks_many(&others, ALL_FLAGS) < 0)
++		goto done;
++
++	if (!result) {
++		git_error_set(GIT_ERROR_MERGE, "no merge base found");
++		error = GIT_ENOTFOUND;
++		goto done;
++	}
++
++	git_oidarray__from_array(out, &array);
++	error = 0;
++
++done:
++	if (error < 0)
++		git_array_clear(array);
++
++	/* after a failure some marks may be left */
++	if (search->walk &&
++	    ((error < 0 && error != GIT_ENOTFOUND) ||
++	     search->walk->commits.size > KEPT_COMMITS_MAX)) {
++		git_revwalk_free(search->walk);
++		search->walk = NULL;
++	}
++
++	git_commit_list_free(&result);
++	git_vector_dispose(&others);
++	return error;
++}
++
+ int git_repository_mergehead_foreach(
+ 	git_repository *repo,
+ 	git_repository_mergehead_foreach_cb cb,
 ```
 
 ## Upgrading libgit2-sys

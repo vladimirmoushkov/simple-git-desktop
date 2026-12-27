@@ -19,7 +19,7 @@
 //!   a racily clean one gets size 0, which only makes later reads look at the file.
 
 use super::guards::IndexView;
-use super::index_txn::{IndexTxn, file_is_executable, stat_entry, stat_settings};
+use super::index_txn::{IndexTxn, LookAgain, file_is_executable, stat_entry, stat_settings};
 use super::leading_link::leading_link;
 use super::staging::ConversionNames;
 use super::worktree_guard::content_id;
@@ -137,36 +137,71 @@ pub fn refresh_index<'p>(
     replaced: impl IntoIterator<Item = &'p str>,
 ) -> Result<Refreshed, Error> {
     let replaced: HashSet<&[u8]> = replaced.into_iter().map(str::as_bytes).collect();
-    refresh_where(txn, git, operation, |path| !replaced.contains(path))
-}
-
-/// [`refresh_index`] for the entries `asked` names. The write of the index looks at the others itself.
-pub(super) fn refresh_where(
-    txn: &mut IndexTxn,
-    git: &Git,
-    operation: &str,
-    asked: impl Fn(&[u8]) -> bool,
-) -> Result<Refreshed, Error> {
-    let mut done = Refreshed::default();
-    let Some(workdir) = txn.repo.workdir().map(Path::to_path_buf) else { return Ok(done) };
-    let rules = rules_of(txn);
-    // the entries the write of the index has to look at itself
     let mut unsure: HashSet<Vec<u8>> = HashSet::new();
     let mut entries: Vec<IndexEntry> = Vec::new();
     for entry in txn.index.views()?.iter() {
-        if (entry.flags() >> 12) & 3 != 0
-            || entry.mode() & 0o170000 == GITLINK
-            || entry.flags() & ASSUME_VALID != 0
-            || entry.flags_extended() & (SKIP_WORKTREE | INTENT_TO_ADD) != 0
-        {
+        if !is_compared(entry.flags(), entry.flags_extended(), entry.mode()) {
             continue;
         }
-        if !asked(entry.path()) || std::str::from_utf8(entry.path()).is_err() {
+        if replaced.contains(entry.path()) || std::str::from_utf8(entry.path()).is_err() {
             unsure.insert(entry.path().to_vec());
         } else {
             entries.push(entry.to_entry());
         }
     }
+    let (done, more) = compare(txn, git, operation, entries)?;
+    unsure.extend(more);
+    txn.refreshed(LookAgain::Only(unsure));
+    Ok(done)
+}
+
+/// [`refresh_index`] for the entries of these names alone, each as the index spells it: they are looked up, and no other entry is
+/// gone through. The write of the index looks at the others itself.
+pub(super) fn refresh_named(
+    txn: &mut IndexTxn,
+    git: &Git,
+    operation: &str,
+    names: &HashSet<Vec<u8>>,
+) -> Result<Refreshed, Error> {
+    let mut entries: Vec<IndexEntry> = Vec::new();
+    for name in names {
+        let Ok(path) = std::str::from_utf8(name) else { continue };
+        // (with `core.ignoreCase` the answer can be an entry in other capitals, which was not asked about)
+        if let Some(entry) = txn.index.get_path(Path::new(path), 0)
+            && entry.path == *name
+            && is_compared(entry.flags, entry.flags_extended, entry.mode)
+        {
+            entries.push(entry);
+        }
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut settled: HashSet<Vec<u8>> = entries.iter().map(|entry| entry.path.clone()).collect();
+    let (done, unsure) = compare(txn, git, operation, entries)?;
+    settled.retain(|path| !unsure.contains(path));
+    txn.refreshed(LookAgain::AllBut(settled));
+    Ok(done)
+}
+
+/// Whether a refresh compares such an entry with its file.
+fn is_compared(flags: u16, flags_extended: u16, mode: u32) -> bool {
+    (flags >> 12) & 3 == 0
+        && mode & 0o170000 != GITLINK
+        && flags & ASSUME_VALID == 0
+        && flags_extended & (SKIP_WORKTREE | INTENT_TO_ADD) == 0
+}
+
+/// Compares `entries` with their files, renews those that are clean, and returns the names of the ones that the write of the index
+/// has to look at itself.
+fn compare(
+    txn: &mut IndexTxn,
+    git: &Git,
+    operation: &str,
+    entries: Vec<IndexEntry>,
+) -> Result<(Refreshed, HashSet<Vec<u8>>), Error> {
+    let mut done = Refreshed::default();
+    let mut unsure: HashSet<Vec<u8>> = HashSet::new();
+    let Some(workdir) = txn.repo.workdir().map(Path::to_path_buf) else { return Ok((done, unsure)) };
+    let rules = rules_of(txn);
     let started = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(0));
@@ -277,8 +312,8 @@ pub(super) fn refresh_where(
         }
     }
     txn.replace_entries(renewed)?;
-    txn.refreshed(unsure, young);
-    Ok(done)
+    txn.look_at_young(young);
+    Ok((done, unsure))
 }
 
 /// The path of an entry (checked to be text before).

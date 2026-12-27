@@ -135,7 +135,7 @@ impl<'a> Run<'a> {
         let repo = super::open_for_write(git, location, OP)?;
         super::interrupted_merge::before_write(&repo, OP)?;
         // (each reason says that nothing was changed: this comes before the first write)
-        let (branch, head) = match HeadState::read(&repo)? {
+        let (branch, head) = match HeadState::read_to_write(&repo)? {
             HeadState::Branch { name, target: Some(tip) } => (name, tip),
             _ => {
                 return Err(unsupported_error(

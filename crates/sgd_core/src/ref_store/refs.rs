@@ -49,6 +49,27 @@ impl HeadState {
         }
     }
 
+    /// [`HeadState::read`] for a write that goes on HEAD's branch, or begins it. HEAD can say `topic` where the branch is `Topic`,
+    /// in `packed-refs` alone: on a disk that has one file for both names a second branch would begin there, and answer for the
+    /// first as well. (Git 2.56.1 does that.) Refused, before anything is written.
+    pub(crate) fn read_to_write(repo: &Repository) -> Result<HeadState> {
+        let head = HeadState::read(repo)?;
+        if let HeadState::Branch { name, target: None } = &head
+            && let Some(stored) = packed_in_place_of(repo, &format!("refs/heads/{name}"))?.first()
+        {
+            let stored = stored.strip_prefix("refs/heads/").unwrap_or(stored);
+            // (no "not yet": Git in a terminal would begin the second branch)
+            return Err(git_error(
+                format!(
+                    "fatal: HEAD names the branch '{name}', but the branch is stored as '{stored}', and this disk has one file for \
+                     both names; switch to '{stored}' first; nothing was changed"
+                ),
+                128,
+            ));
+        }
+        Ok(head)
+    }
+
     /// The commit HEAD resolves to, None when unborn.
     pub fn commit(&self) -> Option<Oid> {
         match self {
@@ -583,6 +604,67 @@ pub(crate) fn share_a_name(common: &Path, old: &str, new: &str, operation: &str)
     drop(lock);
     remove_empty_folders(common, old);
     Ok(is_one)
+}
+
+/// Whether the disk has one file for the two names, of which neither has one now: asked with the lock of `other`. (One that
+/// another program holds answers as well.)
+pub(crate) fn have_one_file(common: &Path, one: &str, other: &str) -> Result<bool> {
+    let lock = lock_ref(common, other, "look whether a branch is in use");
+    let is_one = same_file(&lock_path(common, one), &lock_path(common, other));
+    let is_told = lock.map(drop).or_else(|error| match crate::native_write::lock_held(&error) {
+        Some(_) => Ok(()),
+        None => Err(error),
+    });
+    remove_empty_folders(common, other);
+    is_told.map(|()| is_one)
+}
+
+/// The refusal of the new branch `name`, whose place on this disk is the one of the branch `stored`.
+pub(crate) fn has_the_place(stored: &str, name: &str, code: i32) -> anyhow::Error {
+    git_error(
+        format!(
+            "fatal: a branch named '{stored}' already exists, and on this disk '{name}' cannot have a file of its own beside it; use \
+             '{stored}' or another name; nothing was changed"
+        ),
+        code,
+    )
+}
+
+/// The branches that are only in `packed-refs` and whose place on the disk a new file for the branch `full` would take (`Topic`
+/// for `topic`), sorted. None where `full` is there already, or the disk keeps the names apart.
+pub(crate) fn packed_in_place_of(repo: &Repository, full: &str) -> Result<Vec<String>> {
+    packed_in_place_below(repo.commondir(), crate::native_write::format_of(repo)?, full)
+}
+
+/// The same for a repository that is not open: `common` is its folder.
+pub(crate) fn packed_in_place_below(common: &Path, ids: Format, full: &str) -> Result<Vec<String>> {
+    if crate::ref_store::has_tables(common) || !OwnNames::of_refs(common).merges() || common.join(full).is_file() {
+        return Ok(Vec::new());
+    }
+    let text = crate::network_packed::read_file(common)?.unwrap_or_default();
+    let packed = packed_ids(ids, &text);
+    if packed.contains_key(full.as_bytes()) {
+        return Ok(Vec::new());
+    }
+    let mut found: Vec<String> = packed
+        .into_keys()
+        .filter_map(|name| std::str::from_utf8(name).ok())
+        .filter(|name| name.starts_with("refs/heads/") && crate::same_names::can_be_one_file(full, name))
+        .map(str::to_string)
+        .collect();
+    if found.is_empty() {
+        return Ok(found);
+    }
+    // (as in `have_one_file`: the lock is the file that the disk is asked about; one of another program answers as well)
+    let lock = lock_ref(common, full, "look whether a branch has this name in other capitals");
+    found.retain(|name| same_file(&lock_path(common, full), &lock_path(common, name)));
+    found.sort();
+    let is_told = lock.map(drop).or_else(|error| match crate::native_write::lock_held(&error) {
+        Some(_) => Ok(()),
+        None => Err(error),
+    });
+    remove_empty_folders(common, full);
+    is_told.map(|()| found)
 }
 
 /// The commit of the branch or tag that is listed as `full`; not that of another one whose file answers for this name.

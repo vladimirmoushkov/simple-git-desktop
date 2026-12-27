@@ -22,9 +22,14 @@
 //!
 //! Two refusals differ from Git, which goes on: a `.git` that is a folder (Git moves it into `.git/modules` first), and
 //! another repository inside the folder (Git deletes it with its commits).
+//!
+//! In a sparse checkout a submodule outside is removed as one inside, folder and all, where `git rm` wants `--sparse`: the
+//! person has named it, and what is in its folder was counted. With `.gitmodules` outside nothing is removed, since its section
+//! could not be taken out.
 
 use crate::Git;
 use crate::errors::Decline;
+use crate::kept_commits::{KeptCommits, count_kept_commits, repositories_in};
 use crate::lfs::only_here::{self, Folder};
 use crate::model::{RepositoryLocation, RepositoryStatus};
 use crate::native_write::config_text::{ConfigEdit, remove_sections, unset_all};
@@ -32,10 +37,11 @@ use crate::native_write::index_txn::IndexTxn;
 use crate::native_write::leftovers;
 use crate::native_write::path_removal::remove_untracked_in;
 use crate::native_write::path_rules::is_dot_git_anywhere;
+use crate::native_write::sparse::Rules;
 use crate::native_write::{failpoint, fatal};
 use crate::process::{git_error, unsupported_error};
 use crate::set_aside::{self, has_something, is_link, put_back};
-use crate::submodule_config::Modules;
+use crate::submodule_config::{Modules, Recorded, check_submodule_name, name_is_a_safe_folder, recorded_gitmodules};
 use crate::submodules::submodule_git_directory;
 use anyhow::Result;
 use git2::Status;
@@ -52,6 +58,22 @@ pub struct LostWithSubmodule {
     /// The unchanged files of Git LFS whose content is nowhere else: the submodule's repository, which stays, does not
     /// have it. Paths from the submodule's folder.
     pub large: Vec<String>,
+}
+
+/// What stays when a submodule is removed, and holds commits that may be nowhere else.
+#[derive(Debug, Default)]
+pub struct StaysWithSubmodule {
+    /// The submodule's repository first, then those of the submodules inside it. Empty when there is none.
+    pub repositories: Vec<StayingRepository>,
+    /// The checkout is a linked worktree, whose own Git folder has these repositories: they go when it is removed.
+    pub until_the_worktree_is_removed: bool,
+}
+
+#[derive(Debug)]
+pub struct StayingRepository {
+    pub directory: PathBuf,
+    /// Or why it could not be counted, which is not the same as nothing.
+    pub kept: std::result::Result<KeptCommits, String>,
 }
 
 impl LostWithSubmodule {
@@ -187,6 +209,22 @@ impl Done {
     }
 }
 
+/// Refuses when `.gitmodules` is there, or recorded, and outside the sparse checkout: the section could not be taken out of it.
+fn refuse_modules_outside(repo: &git2::Repository, worktree: &Path) -> Result<()> {
+    if Rules::read(repo, OP)?.contains(b".gitmodules") {
+        return Ok(());
+    }
+    let is_nowhere = matches!(recorded_gitmodules(repo).map_err(|error| fatal(&error))?, Recorded::Nowhere)
+        && !has_something(&worktree.join(".gitmodules"));
+    if is_nowhere {
+        return Ok(());
+    }
+    Err(refused(
+        "the file .gitmodules is outside the sparse checkout, so the submodule's section could not be taken out of it. Add it \
+         to the patterns of the sparse checkout first, then remove the submodule again",
+    ))
+}
+
 /// Refuses a repository inside `folder` that is not a submodule of the submodule: it would go with its commits. The
 /// repositories of its submodules are in `repository/modules`, and stay.
 fn refuse_foreign_repositories(folder: &Path, repository: Option<&Path>, path: &str) -> Result<()> {
@@ -245,6 +283,48 @@ impl Git {
         let folder = worktree.join(relative);
         let lost = self.lost_in("", &mut Look { goes: &folder, repositories: HashMap::new(), set_aside: false })?;
         Ok(LostWithSubmodule { changed: lost.changed.len(), large: lost.large })
+    }
+
+    /// Where the repository of the submodule at `path` stays when it is removed, and what is in it that no remote branch has,
+    /// each number up to `limit`. Also when the submodule is not checked out, or its folder is gone. By itself, since it can
+    /// take long in a large repository; `cancel` ends it. An error when the removal would refuse the submodule's repository.
+    pub fn stays_with_submodule(
+        &self,
+        checkout: &RepositoryLocation,
+        path: &str,
+        limit: usize,
+        cancel: &crate::Cancel,
+    ) -> Result<StaysWithSubmodule> {
+        let relative = crate::submodules::submodule_path(path)?;
+        let worktree = checkout.worktree_path.clone().unwrap_or_default();
+        let git_directory = crate::native_write::resolved_folder(&checkout.git_directory);
+        let checked_out = match is_there(&worktree, &relative)? {
+            true => own_repository(&worktree.join(&relative), &git_directory, &relative)?,
+            false => None,
+        };
+        let first = match checked_out {
+            Some(repository) => repository,
+            None => {
+                let repo = self.open_for_submodules(checkout)?;
+                let modules = Self::modules_of(&repo, checkout)?;
+                // (without a section the path is the name that Git gave it)
+                let name = modules.by_path(relative.as_bytes()).map_or(relative.as_str(), |entry| entry.name.as_str());
+                if !check_submodule_name(name) || !name_is_a_safe_folder(name) {
+                    return Err(refused(format!("the name of the submodule '{path}' is no name for a folder")));
+                }
+                git_directory.join("modules").join(name)
+            }
+        };
+        let mut repositories = Vec::new();
+        for directory in repositories_in(&first)? {
+            let kept = match count_kept_commits(&directory, limit, cancel) {
+                Err(error) if crate::is_cancelled(&error) => return Err(error),
+                counted => counted.map_err(|error| format!("{error:#}")),
+            };
+            repositories.push(StayingRepository { directory, kept });
+        }
+        let until_the_worktree_is_removed = checkout.git_directory != checkout.common_directory;
+        Ok(StaysWithSubmodule { repositories, until_the_worktree_is_removed })
     }
 
     /// The part of the folder `inside`, which is "" or the path of a submodule somewhere in it.
@@ -326,11 +406,11 @@ impl Git {
         let git_directory = crate::native_write::resolved_folder(&checkout.git_directory);
         // 1. what refuses, with every lock held
         let repo = self.open_for_submodules(checkout)?;
-        crate::native_write::sparse::refuse(&repo, OP)?;
         crate::native_write::interrupted_merge::before_write(&repo, OP)?;
         crate::native_write::stopped_switch::before_write(self, &repo, &crate::Cancel::new())?;
         drop(repo);
         let mut txn = IndexTxn::begin(&worktree, OP)?;
+        refuse_modules_outside(&txn.repo, &worktree)?;
         let entry = txn.index.get_path(Path::new(path), 0).filter(|entry| {
             // (with `core.ignorecase` the look finds other capitals too)
             entry.mode == GITLINK && entry.path == path.as_bytes()
@@ -523,8 +603,9 @@ fn own_repository(folder: &Path, git_directory: &Path, path: &str) -> Result<Opt
         Ok(_) => {
             return Err(refused(format!(
                 "the submodule '{path}' has its repository in its own folder ({path}/.git), so its commits would be \
-                 deleted with it. Run `git submodule absorbgitdirs -- {path}` first, which moves the repository to \
-                 .git/modules"
+                 deleted with it. Move the folder {path} to a place outside this repository, which keeps its commits and \
+                 stashes, and then remove the submodule here. With Git installed, `git submodule absorbgitdirs -- {path}` \
+                 moves the repository to .git/modules instead"
             )));
         }
     }

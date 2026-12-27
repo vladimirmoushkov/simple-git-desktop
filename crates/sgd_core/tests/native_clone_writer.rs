@@ -303,16 +303,37 @@ fn twin(sandbox: &Sandbox, name: &str, remote: &Path) -> Vec<String> {
 
 fn twin_by(sandbox: &Sandbox, name: &str, remote: &Path, state: &dyn Fn(&Path) -> State) -> Vec<String> {
     let oracle = sandbox.path(&[&format!("{name}-git")]);
-    git_clone(sandbox, remote, &oracle);
+    // `converted` has two names of one file with other contents of one size. The first shows as changed when the clock of the
+    // files did not tick between the file and the index, in Git's clone and in ours: both are made until it did.
+    let is_by_the_clock = |record: &(String, Vec<String>)| {
+        cfg!(windows)
+            && name.starts_with("converted")
+            && !record.0.is_empty()
+            && record.0.lines().all(|line| line.ends_with("\tW.txt"))
+    };
+    let until_it_ticks = |to: &Path, clone: &dyn Fn()| {
+        clone();
+        for early in 0..20 {
+            if !is_by_the_clock(&not_as_recorded(to)) {
+                break;
+            }
+            std::fs::rename(to, to.with_extension(format!("early{early}"))).unwrap();
+            clone();
+        }
+    };
+    until_it_ticks(&oracle, &|| git_clone(sandbox, remote, &oracle));
     let their_record = not_as_recorded(&oracle);
     let theirs = state(&oracle);
     let mut notes = Vec::new();
     for writers in [1, 8] {
         let ours = sandbox.path(&[&format!("{name}-ours-{writers}")]);
         set_workers(Some(writers));
-        let answer = clone(remote, &ours);
+        let answer = std::cell::RefCell::new(Vec::new());
+        until_it_ticks(&ours, &|| {
+            answer.replace(clone(remote, &ours).unwrap_or_else(|error| panic!("{name}, {writers} writers: {error:#}")));
+        });
         set_workers(None);
-        notes = answer.unwrap_or_else(|error| panic!("{name}, {writers} writers: {error:#}"));
+        notes = answer.into_inner();
         // (before the status, which refreshes the index)
         let mut mine = not_as_recorded(&ours);
         if cfg!(windows) && name.starts_with("equal") && mine.0.is_empty() {

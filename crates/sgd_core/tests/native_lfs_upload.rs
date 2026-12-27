@@ -23,9 +23,15 @@ const PAIR: &str = "Basic YW5uOm5vdC1hLXJlYWwtcGFzc3dvcmQ=";
 const SETTINGS: &str = "[protocol \"file\"]\n\tallow = always\n";
 
 type Once = Box<dyn FnOnce() + Send>;
+type MakesPage = Box<dyn FnMut(&str) -> String + Send>;
 
 #[derive(Default)]
 struct Shared {
+    /// The answers about locks by the cursor that asks for them. Without one there is no such address.
+    locks: HashMap<String, (u16, String)>,
+    /// Makes the page for a cursor, where there is one.
+    pages_of_locks: Option<MakesPage>,
+    asked_for_locks: Vec<String>,
     objects: BTreeMap<String, Vec<u8>>,
     /// Contents of this length are answered with this status.
     refuses: HashMap<usize, u16>,
@@ -123,8 +129,18 @@ fn serve(stream: TcpStream, port: u16, shared: &Mutex<Shared>) -> Option<()> {
             answer("200 OK", "", "")?;
             continue;
         }
+        if path.ends_with("/locks/verify") {
+            let body = String::from_utf8(body.clone()).ok()?;
+            let cursor = body.split("\"cursor\":\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap_or_default();
+            let page = shared.lock().unwrap().pages_of_locks.as_mut().map(|page| (200, page(cursor)));
+            let page = page.or_else(|| shared.lock().unwrap().locks.get(cursor).cloned());
+            shared.lock().unwrap().asked_for_locks.push(body.clone());
+            if let Some((status, page)) = page {
+                answer(&format!("{status} x"), "WWW-Authenticate: Basic realm=\"x\"\r\n", &page)?;
+                continue;
+            }
+        }
         if !path.ends_with("/objects/batch") {
-            // (git-lfs asks for locks as well)
             answer("404 Not Found", "", "{\"message\":\"no\"}")?;
             continue;
         }
@@ -647,7 +663,6 @@ fn what_is_not_done_yet_is_refused_by_name_before_anybody_is_asked() {
         ("lfs.storage", "elsewhere", "keeps them in another folder"),
         ("lfs.standalonetransferagent", "mine", "sends them in another way"),
         ("lfs.transfer.enablehrefrewrite", "true", "sends them in another way"),
-        ("lfs.locksverify", "true", "asks to look first whether somebody has locked them"),
     ] {
         run(&at.folder, &["config", key, value]);
         let said = stops(&git, &at, &[]);
@@ -659,10 +674,7 @@ fn what_is_not_done_yet_is_refused_by_name_before_anybody_is_asked() {
             )
         );
         assert!(case.server.asked().is_empty() && case.server.lengths().is_empty());
-        run(&at.folder, &["config", "lfs.locksverify", "false"]);
-        if key != "lfs.locksverify" {
-            run(&at.folder, &["config", "--unset", key]);
-        }
+        run(&at.folder, &["config", "--unset", key]);
     }
     push(&git, &at.folder).unwrap();
     // half a list of settings can say something else than the whole
@@ -672,34 +684,332 @@ fn what_is_not_done_yet_is_refused_by_name_before_anybody_is_asked() {
     assert!(case.server.asked().iter().all(|(_, body)| !body.contains(&oid_of(&at, "1003.bin"))));
 }
 
+/// One page of locks of others.
+fn theirs(paths: &[&str]) -> (u16, String) {
+    let one = |path: &&str| format!("{{\"id\":\"1\",\"path\":\"{path}\",\"owner\":{{\"name\":\"Bob\"}}}}");
+    (200, format!("{{\"ours\":[],\"theirs\":[{}]}}", paths.iter().map(one).collect::<Vec<_>>().join(",")))
+}
+
+impl Case {
+    /// The answer to the first question about locks.
+    fn locks(&self, answer: (u16, String)) {
+        self.server.with(|shared| shared.locks = HashMap::from([(String::new(), answer)]));
+    }
+}
+
+/// `lfs.locksverify`: ours and git-lfs stop at the same locks. What ours stops was not uploaded either.
 #[test]
-fn files_that_have_to_be_looked_up_for_locks_are_not_pushed() {
+fn locked_files_stop_the_pushes_that_git_lfs_stops() {
+    let case = case("lfs_upload_locked");
+    let git = engine();
+    type Change = fn(&Path);
+    let table: [(&str, &str, Change, &str, bool); 9] = [
+        ("changed", "2000.bin", |_| {}, "2000.bin", true),
+        ("not in the push", "2000.bin", |_| {}, "1001.bin", false),
+        ("a small file", "2000.bin", |at| std::fs::write(at.join("notes.txt"), "2").unwrap(), "notes.txt", true),
+        ("deleted", "2000.bin", |at| std::fs::remove_file(at.join("1001.bin")).unwrap(), "1001.bin", false),
+        (
+            "renamed",
+            "2000.bin",
+            |at| std::fs::rename(at.join("1001.bin"), at.join("n.bin")).unwrap(),
+            "1001.bin",
+            false,
+        ),
+        ("gone again", "2000.bin", |at| std::fs::remove_file(at.join("2000.bin")).unwrap(), "2000.bin", true),
+        ("other capitals", "2000.bin", |_| {}, "2000.BIN", false),
+        ("in a folder", "d/x.bin", |_| {}, "d/x.bin", true),
+        ("a name with a blank", "a b.bin", |_| {}, "a b.bin", true),
+    ];
+    for (at_row, (name, file, change, locked, stops_it)) in table.into_iter().enumerate() {
+        for side in ["theirs", "ours"] {
+            let at = case.place(&format!("{side}{at_row}"));
+            run(&at.folder, &["config", "lfs.locksverify", "true"]);
+            case.sandbox.write_bytes(&at.folder, file, &big(2_000 + at_row));
+            case.record(&at, "a large file");
+            change(&at.folder);
+            if !run(&at.folder, &["status", "--porcelain"]).is_empty() {
+                case.record(&at, "a change");
+            }
+            case.locks(theirs(&[locked]));
+            case.server.with(|shared| shared.objects.clear());
+            case.server.with(|shared| shared.asked_for_locks.clear());
+            let before = at.references();
+            if side == "theirs" {
+                uploads_with_git_lfs(&at.folder);
+                let mut command = common::command();
+                let done = command.current_dir(&at.folder).args(["push", "origin", "main"]).output().unwrap();
+                assert_eq!(done.status.success(), !stops_it, "{name}: {}", String::from_utf8_lossy(&done.stderr));
+            } else if stops_it {
+                stops(&git, &at, &["somebody else has locked", &format!("{locked} (by Bob)"), "Nothing was pushed"]);
+                assert!(case.server.lengths().is_empty(), "{name}: something was uploaded");
+            } else {
+                push(&git, &at.folder).unwrap();
+            }
+            assert_eq!(at.references() == before, stops_it, "{name}, {side}");
+            let asked = case.server.with(|shared| std::mem::take(&mut shared.asked_for_locks));
+            assert!(
+                asked.iter().all(|body| body == "{\"ref\":{\"name\":\"refs/heads/main\"}}"),
+                "{name}, {side}: {asked:?}"
+            );
+            // (ours looks again after the upload)
+            assert_eq!(asked.len(), if side == "ours" && !stops_it { 2 } else { 1 }, "{name}, {side}");
+        }
+    }
+}
+
+/// A push without a new large file: the server is asked where a file that it changes has the attribute `lockable`, by the
+/// commit that is pushed, and in no other case. A setting for all repositories says nothing about one without Git LFS.
+#[test]
+fn a_push_without_large_files_asks_for_locks_where_a_file_can_be_locked() {
+    let case = alone("lfs_upload_lockable");
+    let git = engine();
+    const LARGE: &str = "*.bin filter=lfs -text\n";
+    const LOCKABLE: &str = "*.bin filter=lfs -text\n*.psd lockable\n";
+    for (row, (name, rules, on_disk, file, asks)) in [
+        ("lockable", LOCKABLE, LOCKABLE, "x.psd", true),
+        ("lockable, in a folder", LOCKABLE, LARGE, "d/x.psd", true),
+        ("another file", LOCKABLE, LOCKABLE, "x.txt", false),
+        ("lockable on the disk only", LARGE, LOCKABLE, "x.psd", false),
+        ("lockable by the person's own rules only", LARGE, LARGE, "x.psd", false),
+        ("no Git LFS", "", "", "x.psd", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = case.place(&format!("ours{row}"));
+        case.sandbox.write(&at.folder, ".gitattributes", rules);
+        case.sandbox.write(&at.folder, file, "1\n");
+        run(&at.folder, &["add", "--all"]);
+        run(&at.folder, &["commit", "--quiet", "-m", "rules"]);
+        push(&git, &at.folder).unwrap();
+        run(&at.folder, &["config", "lfs.locksverify", "true"]);
+        case.sandbox.write(&at.folder, file, "2\n");
+        run(&at.folder, &["commit", "--quiet", "-a", "-m", "a change"]);
+        case.sandbox.write(&at.folder, ".gitattributes", on_disk);
+        if name.contains("own rules") {
+            case.sandbox.write(&at.folder, ".git/info/attributes", "*.psd lockable\n");
+        }
+        case.server.with(|shared| shared.asked_for_locks.clear());
+        case.locks(theirs(&[file]));
+        if asks {
+            stops(&git, &at, &[&format!("{file} (by Bob)"), "Nothing was pushed"]);
+            // one's own lock, and a server that has none
+            let ours = theirs(&[file]).1.replace("ours", "x").replace("theirs", "ours");
+            case.locks((200, ours));
+            push(&git, &at.folder).unwrap_or_else(|error| panic!("{name}: {error:#}"));
+            case.sandbox.write(&at.folder, file, "3\n");
+            run(&at.folder, &["commit", "--quiet", "-m", "once more", "--", file]);
+            case.locks((404, "{}".to_string()));
+        }
+        push(&git, &at.folder).unwrap_or_else(|error| panic!("{name}: {error:#}"));
+        let asked = case.server.with(|shared| shared.asked_for_locks.len());
+        assert_eq!(asked, if asks { 3 } else { 0 }, "{name}");
+        assert!(case.server.asked().is_empty(), "{name}: it was asked for contents");
+    }
+}
+
+/// The setting for the address counts before the general one, and the repository's own where the person says nothing.
+#[test]
+fn whether_locks_are_looked_at_is_the_setting_that_counts() {
     let case = alone("lfs_upload_locks");
     let git = engine();
     let at = case.place("ours");
     case.commit(&at, 1002);
+    case.locks(theirs(&["1002.bin", "1003.bin"]));
     let host = case.server.url("");
-    let host = host.trim_end_matches('/');
-    let of_host = format!("lfs.{host}.locksverify");
-    for (key, value, refused) in
-        [("lfs.locksverify", "true", true), (of_host.as_str(), "true", true), (of_host.as_str(), "false", false)]
+    let of_host = format!("lfs.{}.locksverify", host.trim_end_matches('/'));
+    for (general, own, stops_it) in
+        [("true", None, true), ("false", Some("true"), true), ("true", Some("false"), false)]
     {
-        run(&at.folder, &["config", "lfs.locksverify", "false"]);
-        run(&at.folder, &["config", key, value]);
-        if refused {
-            stops(&git, &at, &[key, "locked them", "Nothing was pushed"]);
-            assert!(case.server.asked().is_empty() && case.server.lengths().is_empty());
+        run(&at.folder, &["config", "lfs.locksverify", general]);
+        if let Some(own) = own {
+            run(&at.folder, &["config", &of_host, own]);
+        }
+        if stops_it {
+            stops(&git, &at, &["1002.bin (by Bob)"]);
         } else {
-            run(&at.folder, &["config", "lfs.locksverify", "true"]);
             push(&git, &at.folder).unwrap();
         }
     }
-    // the repository's own wish counts where the person says nothing
     run(&at.folder, &["config", "--unset", "lfs.locksverify"]);
     run(&at.folder, &["config", "--unset", &of_host]);
     run(&at.folder, &["config", "--file", ".lfsconfig", "lfs.locksverify", "true"]);
     case.commit(&at, 1003);
-    stops(&git, &at, &["lfs.locksverify in .lfsconfig"]);
+    stops(&git, &at, &["1003.bin (by Bob)"]);
+}
+
+/// A server without locks lets the push pass. Any other answer that is no whole list stops it, before anything is uploaded.
+#[test]
+fn a_push_waits_for_a_whole_list_of_locks() {
+    let case = alone("lfs_upload_lock_answers");
+    let git = engine();
+    let at = case.place("ours");
+    run(&at.folder, &["config", "lfs.locksverify", "true"]);
+    case.commit(&at, 1002);
+    let before = at.references();
+    let page = |next: &str| (200, format!("{{\"theirs\":[],\"next_cursor\":\"{next}\"}}"));
+    let said = |status: u16| (status, "{\"message\":\"words of the server\"}".to_string());
+    let pages = |all: &[(&str, (u16, String))]| {
+        let all = all.iter().map(|(cursor, page)| (cursor.to_string(), page.clone())).collect();
+        case.server.with(|shared| shared.locks = all);
+    };
+    for (name, answers, parts) in [
+        ("second page", vec![("", page("2")), ("2", theirs(&["1002.bin"]))], ["1002.bin (by Bob)", ""]),
+        ("no second page", vec![("", page("2")), ("2", said(404))], ["did not say which files are locked", "HTTP 404"]),
+        ("a circle", vec![("", page("2")), ("2", page("2"))], ["did not say which", "has no end"]),
+        ("refused", vec![("", said(403))], ["HTTP 403", "words of the server"]),
+        ("broken", vec![("", said(500))], ["HTTP 500", "words of the server"]),
+        ("a web page", vec![("", (200, "<html>".to_string()))], ["did not say which", "no list of locks"]),
+        ("empty", vec![("", (200, String::new()))], ["did not say which", "no list of locks"]),
+    ] {
+        pages(&answers);
+        case.server.with(|shared| shared.asked_for_locks.clear());
+        let error = stops(&git, &at, &parts);
+        // (a circle is seen when it closes)
+        assert_eq!(case.server.with(|shared| shared.asked_for_locks.len()), answers.len(), "{name}");
+        assert!(error.contains("Nothing was pushed"), "{name}: {error}");
+        assert_eq!(at.references(), before, "{name}");
+        assert!(case.server.asked().is_empty() && case.server.lengths().is_empty(), "{name}");
+    }
+    pages(&[("", said(401))]);
+    let error = push(&git, &at.folder).unwrap_err();
+    assert!(sgd_core::needs_sign_in(&error).is_some(), "{error:#}");
+    assert_eq!(at.references(), before);
+    pages(&[("", said(501))]);
+    push(&git, &at.folder).unwrap();
+    case.commit(&at, 1003);
+    pages(&[("", said(404))]);
+    push(&git, &at.folder).unwrap();
+    assert_eq!(case.server.lengths(), [1002, 1003]);
+}
+
+/// Page number `cursor` of a very long list of locks: 4 MB, with one lock on `1002.bin` at the end of page `last`.
+fn full_page(cursor: &str, last: usize) -> String {
+    let page: usize = cursor.parse().unwrap_or(0);
+    let mut text = String::from("{\"theirs\":[");
+    for lock in 0..3_900 {
+        let name = format!("{page}/{lock}/");
+        text.push_str(&format!("{{\"id\":\"1\",\"path\":\"{name}{}\"}},", "p".repeat(1_030 - name.len())));
+    }
+    text.push_str("{\"id\":\"1\",\"path\":\"");
+    text.push_str(if page == last { "1002.bin\"}]}" } else { "other.bin\"}]" });
+    if page != last {
+        text.push_str(&format!(",\"next_cursor\":\"{}\"}}", page + 1));
+    }
+    text
+}
+
+/// A very long list of locks is read to its end, page by page, up to 256 MiB.
+#[test]
+fn a_very_long_list_of_locks_has_a_bound() {
+    let case = alone("lfs_upload_many_locks");
+    let git = engine();
+    let at = case.place("ours");
+    run(&at.folder, &["config", "lfs.locksverify", "true"]);
+    case.commit(&at, 1002);
+    let before = at.references();
+    let bytes = full_page("1", 9).len();
+    assert!(bytes > 4_000_000, "{bytes}");
+    let most = 256 * 1024 * 1024 / full_page("10", 99).len();
+    for (pages, says) in [(most, "1002.bin. Nothing was pushed"), (most + 1, "its list of locks is too long")] {
+        case.server.with(|shared| {
+            shared.asked_for_locks.clear();
+            shared.pages_of_locks = Some(Box::new(move |cursor| full_page(cursor, pages - 1)));
+        });
+        stops(&git, &at, &[says, "Nothing was pushed"]);
+        assert_eq!(case.server.with(|shared| shared.asked_for_locks.len()), pages);
+        assert_eq!(at.references(), before);
+        assert!(case.server.asked().is_empty() && case.server.lengths().is_empty());
+    }
+    // a circle of several pages, and a cancel in the middle
+    case.server.with(|shared| {
+        shared.asked_for_locks.clear();
+        shared.pages_of_locks = Some(Box::new(|cursor| {
+            let page: usize = cursor.parse().unwrap_or(0);
+            format!("{{\"theirs\":[],\"next_cursor\":\"{}\"}}", if page == 7 { 3 } else { page + 1 })
+        }));
+    });
+    stops(&git, &at, &["its list of locks has no end", "Nothing was pushed"]);
+    assert!(case.server.with(|shared| shared.asked_for_locks.len()) < 30);
+    let cancel = Cancel::new();
+    let theirs = cancel.clone();
+    case.server.with(|shared| {
+        shared.asked_for_locks.clear();
+        shared.pages_of_locks = Some(Box::new(move |cursor| {
+            if cursor == "5" {
+                theirs.cancel();
+            }
+            full_page(cursor, usize::MAX)
+        }));
+    });
+    let location = git.open(&at.folder).unwrap();
+    let error = git.push_noticing(&location, "main", Some("origin"), None, &cancel, None).unwrap_err();
+    assert!(sgd_core::is_cancelled(&error), "{error:#}");
+    assert_eq!(case.server.with(|shared| shared.asked_for_locks.len()), 6);
+    assert_eq!(at.references(), before);
+    assert!(case.server.asked().is_empty() && case.server.lengths().is_empty());
+}
+
+/// The path of a lock is compared as it is, and shown without what would change the text around it.
+#[test]
+fn the_path_of_a_lock_is_shown_clean() {
+    let case = alone("lfs_upload_lock_path");
+    let git = engine();
+    let at = case.place("ours");
+    run(&at.folder, &["config", "lfs.locksverify", "true"]);
+    // (Windows has no file with a control character in its name)
+    let (name, sent) = match cfg!(windows) {
+        true => ("x\u{202e}y.txt", "x\\u202ey.txt"),
+        false => ("x\u{1b}[31m\u{202e}\ny.txt", "x\\u001b[31m\\u202e\\ny.txt"),
+    };
+    case.sandbox.write(&at.folder, name, "1\n");
+    case.commit(&at, 1002);
+    case.locks(theirs(&["xy.txt", "x y.txt"]));
+    push(&git, &at.folder).unwrap();
+    case.sandbox.write(&at.folder, name, "2\n");
+    case.commit(&at, 1003);
+    case.locks(theirs(&[sent]));
+    let said = format!("{:#}", stops(&git, &at, &["y.txt (by Bob)", "Nothing was pushed"]));
+    assert!(said.contains(if cfg!(windows) { ": xy.txt" } else { ": x y.txt" }), "{said:?}");
+    assert!(!said.contains(['\u{1b}', '\u{202e}']), "{said:?}");
+}
+
+/// The upload can take hours: the locks are looked at again behind it.
+#[test]
+fn a_file_that_is_locked_during_the_upload_stops_the_push() {
+    let case = alone("lfs_upload_locked_meanwhile");
+    let git = engine();
+    let at = case.place("ours");
+    run(&at.folder, &["config", "lfs.locksverify", "true"]);
+    case.commit(&at, 1002);
+    case.locks(theirs(&[]));
+    let shared = case.server.shared.clone();
+    let locks: Once = Box::new(move || {
+        shared.lock().unwrap().locks = HashMap::from([(String::new(), theirs(&["1002.bin"]))]);
+    });
+    case.server.with(|shared| shared.meanwhile.push(locks));
+    let before = at.references();
+    stops(&git, &at, &["1002.bin (by Bob)", "Nothing was pushed"]);
+    assert_eq!(at.references(), before);
+    case.locks(theirs(&[]));
+    push(&git, &at.folder).unwrap();
+}
+
+/// What the remote has already is no change of this push, also where the way to it leads past the branches that are known.
+#[test]
+fn a_change_that_the_remote_has_already_does_not_count_for_a_lock() {
+    let case = alone("lfs_upload_lock_history");
+    let git = engine();
+    let at = case.place("ours");
+    case.commit(&at, 1002);
+    case.commit(&at, 1003);
+    push(&git, &at.folder).unwrap();
+    run(&at.folder, &["config", "lfs.locksverify", "true"]);
+    case.locks(theirs(&["1002.bin"]));
+    run(&at.folder, &["checkout", "--quiet", "-f", "-b", "topic", "HEAD~1"]);
+    case.commit(&at, 1004);
+    git.push(&git.open(&at.folder).unwrap(), "topic", Some("origin"), None).unwrap();
+    assert!(at.references().contains("refs/heads/topic"));
 }
 
 /// Only the repository's `.lfsconfig` names the server: the person sees where the files go, and at a failure too.

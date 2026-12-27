@@ -393,19 +393,20 @@ static int config_file_iterator(
 	struct git_config_backend *backend)
 {
 	config_file_backend *b = GIT_CONTAINER_OF(backend, config_file_backend, parent);
-	git_config_list *dupped = NULL, *config_list = NULL;
+	git_config_list *config_list = NULL;
 	int error;
 
 	if ((error = config_file_refresh(backend)) < 0 ||
 	    (error = config_file_take_list(&config_list, b)) < 0 ||
-	    (error = git_config_list_dup(&dupped, config_list)) < 0 ||
-	    (error = git_config_list_iterator_new(iter, dupped)) < 0)
+	    (error = git_config_list_iterator_new(iter, config_list)) < 0)
 		goto out;
 
 out:
-	/* Let iterator delete duplicated config_list when it's done */
+	/*
+	 * Simple Git Desktop: README.md, patch 114. The iterator holds the
+	 * list itself: once it is the backend's, nobody changes it.
+	 */
 	git_config_list_free(config_list);
-	git_config_list_free(dupped);
 	return error;
 }
 

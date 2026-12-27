@@ -27,6 +27,7 @@ use crate::native_write::config_text::edit_config;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::{ConfigLevel, Repository};
+use std::collections::BTreeSet;
 
 const OPERATION: &str = "save the remote";
 
@@ -60,6 +61,9 @@ pub(crate) fn save_remote(git: &Git, location: &RepositoryLocation, name: &str, 
     if add && configured {
         return Err(git_error(format!("error: remote {shown} already exists."), 3));
     }
+    if add {
+        refuse_the_folder_of_another(git, location, name)?;
+    }
     if !add && !configured {
         return Err(git_error(format!("error: No such remote '{shown}'"), 2));
     }
@@ -84,6 +88,11 @@ pub(crate) fn save_remote(git: &Git, location: &RepositoryLocation, name: &str, 
 /// repository's configuration (its `config` or `config.worktree`, or what they include), not from the user's or the
 /// system's files.
 fn configured_in_repository(git: &Git, location: &RepositoryLocation, name: &str) -> Result<bool> {
+    Ok(remotes_configured(git, location)?.contains(&(name.to_string(), true)))
+}
+
+/// Every name with a `remote.<name>.*` variable, sorted, and whether that is in the repository's configuration.
+fn remotes_configured(git: &Git, location: &RepositoryLocation) -> Result<BTreeSet<(String, bool)>> {
     git.standard_attribute_files_reason().map_err(|decline| unsupported_error(OPERATION, decline.to_string()))?;
     let repo = Repository::open(location.command_directory())
         .map_err(|e| git_error(format!("fatal: {}", crate::config_value::said(&e)), 128))?;
@@ -95,17 +104,43 @@ fn configured_in_repository(git: &Git, location: &RepositoryLocation, name: &str
     let entries = config
         .entries(Some("^remote\\."))
         .map_err(|e| unsupported_error(OPERATION, format!("the configuration cannot be read ({e})")))?;
-    let mut found = false;
+    let mut found = BTreeSet::new();
     entries
         .for_each(|entry| {
             let Ok(key) = entry.name() else { return };
             let Some((sub, _)) = key.strip_prefix("remote.").and_then(|rest| rest.rsplit_once('.')) else { return };
-            if sub == name && matches!(entry.level(), ConfigLevel::Local | ConfigLevel::Worktree) {
-                found = true;
-            }
+            found.insert((sub.to_string(), matches!(entry.level(), ConfigLevel::Local | ConfigLevel::Worktree)));
         })
         .map_err(|e| unsupported_error(OPERATION, format!("the configuration cannot be read ({e})")))?;
     Ok(found)
+}
+
+/// Refuses a new remote whose folder in `refs/remotes` would be another one's (`Origin` beside `origin`): a fetch of one would write
+/// over the branches of the other, and prune them. Git 2.56.1 lets that happen. A pair that is there already stays as it is.
+fn refuse_the_folder_of_another(git: &Git, location: &RepositoryLocation, name: &str) -> Result<()> {
+    let common = &location.common_directory;
+    if crate::ref_store::has_tables(common) {
+        return Ok(());
+    }
+    for (other, _) in remotes_configured(git, location)? {
+        let [one, new] = [&other, name].map(|remote| format!("refs/remotes/{remote}/HEAD"));
+        if other != name
+            && valid_remote_name(&other)
+            && crate::same_names::can_be_one_file(&other, name)
+            && (crate::same_names::is_one_file(&other, name)
+                || crate::ref_store::refs::have_one_file(common, &one, &new)?)
+        {
+            let [other, name] = [&other, name].map(crate::config_value::shown_address);
+            return Err(git_error(
+                format!(
+                    "error: a remote named '{other}' already exists, and on this disk '{name}' cannot have a folder of its own beside \
+                     it for what is fetched; choose another name; nothing was changed"
+                ),
+                3,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Git's `valid_remote_name`: `refs/remotes/<name>/test` passes `check_refname_format`.

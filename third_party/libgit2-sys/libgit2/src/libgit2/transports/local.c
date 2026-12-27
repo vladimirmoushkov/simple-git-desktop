@@ -50,6 +50,9 @@ typedef struct {
 	git_vector refs;
 	unsigned connected : 1,
 		have_refs : 1;
+	/* Simple Git Desktop: README.md, patch 115. Where a push changed the list
+	 * since it was read; NULL while it was not. */
+	char *renew_from;
 	git_oid_t oid_type;
 	/* Simple Git Desktop: README.md, patch 38 */
 	git_array_oid_t shallow_roots;
@@ -341,6 +344,58 @@ done:
 	return 0;
 }
 
+static int open_folder(git_repository **out, const char *url)
+{
+	git_str path = GIT_STR_INIT;
+	int error;
+
+	/* 'url' may be a url or path; convert to a path */
+	if ((error = git_fs_path_from_url_or_path(&path, url)) == 0)
+		error = git_repository_open(out, git_str_cstr(&path));
+
+	git_str_dispose(&path);
+	return error;
+}
+
+/*
+ * Simple Git Desktop: README.md, patch 115. A push does not list the references
+ * again, whoever asks for them after it does. The list is the old one until the
+ * new one is whole, and nobody is given the old one.
+ */
+static int renew_refs(transport_local *t)
+{
+	git_repository *before = t->repo;
+	git_vector old = t->refs;
+	int error;
+
+	if (!t->renew_from)
+		return 0;
+	if ((error = open_folder(&t->repo, t->renew_from)) < 0) {
+		t->repo = before;
+		return error;
+	}
+
+	memset(&t->refs, 0, sizeof(t->refs));
+	if ((error = store_refs(t)) < 0) {
+		t->refs = old;
+		git_repository_free(t->repo);
+		t->repo = before;
+		return error;
+	}
+
+	/* (a transport that was closed has no repository) */
+	if (t->connected)
+		git_repository_free(before);
+	else {
+		git_repository_free(t->repo);
+		t->repo = before;
+	}
+	free_heads(&old);
+	git__free(t->renew_from);
+	t->renew_from = NULL;
+	return 0;
+}
+
 /*
  * Try to open the url as a git directory. The direction doesn't
  * matter in this case because we're calculating the heads ourselves.
@@ -366,6 +421,8 @@ static int local_connect(
 		return -1;
 
 	free_heads(&t->refs);
+	git__free(t->renew_from);
+	t->renew_from = NULL;
 
 	t->url = git__strdup(url);
 	GIT_ERROR_CHECK_ALLOC(t->url);
@@ -441,11 +498,15 @@ static int local_oid_type(git_oid_t *out, git_transport *transport)
 static int local_ls(const git_remote_head ***out, size_t *size, git_transport *transport)
 {
 	transport_local *t = (transport_local *)transport;
+	int error;
 
 	if (!t->have_refs) {
 		git_error_set(GIT_ERROR_NET, "the transport has not yet loaded the refs");
 		return -1;
 	}
+
+	if ((error = renew_refs(t)) < 0)
+		return error;
 
 	*out = (const git_remote_head **)t->refs.contents;
 	*size = t->refs.length;
@@ -814,7 +875,6 @@ static int local_push(
 	git_remote_callbacks *cbs = &t->connect_opts.callbacks;
 	git_repository *remote_repo = NULL;
 	push_spec *spec;
-	char *url = NULL;
 	const char *path;
 	git_str buf = GIT_STR_INIT;
 	incoming_push in = INCOMING_PUSH_INIT;
@@ -856,6 +916,13 @@ static int local_push(
 		goto on_error;
 
 	push->unpack_ok = 1;
+
+	/* Simple Git Desktop: README.md, patch 115. From here on the list is old. */
+	if (push->specs.length && !t->renew_from &&
+	    (t->renew_from = git__strdup(t->url)) == NULL) {
+		error = -1;
+		goto on_error;
+	}
 
 	git_vector_foreach(&push->specs, j, spec) {
 		push_status *status;
@@ -917,21 +984,17 @@ static int local_push(
 		}
 	}
 
-	if (push->specs.length) {
-		url = git__strdup(t->url);
-
-		if (!url || t->parent.close(&t->parent) < 0 ||
-			t->parent.connect(&t->parent, url,
-			GIT_DIRECTION_PUSH, NULL))
-			goto on_error;
-	}
+	/* The callbacks were for this push. (They are gone also when a setting
+	 * can't be read then, and the references have moved: no error.) */
+	if (push->specs.length &&
+	    git_remote_connect_options_normalize(&t->connect_opts, t->owner->repo, NULL) < 0)
+		git_error_clear();
 
 	error = 0;
 
 on_error:
 	free_incoming(&in);
 	git_repository_free(remote_repo);
-	git__free(url);
 
 	return error;
 }
@@ -1532,6 +1595,7 @@ static void local_free(git_transport *transport)
 	transport_local *t = (transport_local *)transport;
 
 	free_heads(&t->refs);
+	git__free(t->renew_from);
 
 	/* Close the transport, if it's still open. */
 	local_close(transport);

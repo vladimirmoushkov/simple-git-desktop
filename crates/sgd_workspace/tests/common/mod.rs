@@ -315,6 +315,9 @@ pub struct Harness {
     pub dialogs: Entity<DialogService>,
     pub settings: Entity<SettingsStore>,
     pub settings_folder: Rc<Sandbox>,
+    /// The app's waits end when this is advanced.
+    #[allow(dead_code)]
+    pub clock: Arc<sgd_workspace::threading::ManualClock>,
 }
 
 impl Harness {
@@ -405,16 +408,11 @@ impl Harness {
         let mut settings = SettingsStore::new(SettingsLocation::new(settings_folder.path(&["settings.json"])));
         settings.load();
         settings.update(configure);
+        let clock = sgd_workspace::threading::ManualClock::new();
+        let app_clock = clock.clone();
         let shell = cx.new(|cx| {
             ShellViewModel::new(
-                ShellOptions {
-                    git,
-                    watcher,
-                    settings,
-                    comparisons: None,
-                    os: OsInfo::current(),
-                    clock: sgd_workspace::threading::ManualClock::new(),
-                },
+                ShellOptions { git, watcher, settings, comparisons: None, os: OsInfo::current(), clock: app_clock },
                 cx,
             )
         });
@@ -446,6 +444,7 @@ impl Harness {
             dialogs,
             settings,
             settings_folder,
+            clock,
         }
     }
 

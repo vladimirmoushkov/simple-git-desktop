@@ -84,3 +84,6 @@ callback (patch 84 of `third_party/libgit2-sys`); it doesn't free the database.
 
 `src/remote.rs`: `Remote::take_cuts` (new) lets a clone take over where the history of a shallow remote begins; it calls
 `git_remote_set_take_cuts` (patch 88 of `third_party/libgit2-sys`).
+
+`src/repo.rs`: `Repository::merge_base_search` and `MergeBaseSearch` (new) make several searches for merge bases that read each
+commit once; they call `git_merge_base_search_new`, `_many` and `_free` (patch 112 of `third_party/libgit2-sys`).

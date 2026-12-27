@@ -19,6 +19,7 @@ pub(crate) mod hook;
 pub(crate) mod http;
 pub(crate) mod leaving;
 pub(crate) mod left_out;
+pub(crate) mod locks;
 pub(crate) mod net;
 pub(crate) mod not_had;
 pub(crate) mod only_here;

@@ -542,6 +542,28 @@ GIT_EXTERN(int) git_merge_bases_many(
 	const git_oid input_array[]);
 
 /**
+ * Simple Git Desktop (README.md, patch 112): several searches for merge
+ * bases that read each commit once. The answers are those of
+ * `git_merge_bases_many`. Not for several threads at once.
+ */
+typedef struct git_merge_base_search git_merge_base_search;
+
+/** Prepares searches in `repo`, which has to outlive them. */
+GIT_EXTERN(int) git_merge_base_search_new(
+	git_merge_base_search **out,
+	git_repository *repo);
+
+/** As `git_merge_bases_many`. */
+GIT_EXTERN(int) git_merge_base_search_many(
+	git_oidarray *out,
+	git_merge_base_search *search,
+	size_t length,
+	const git_oid input_array[]);
+
+/** Frees the search and the commits it kept. */
+GIT_EXTERN(void) git_merge_base_search_free(git_merge_base_search *search);
+
+/**
  * Find a merge base in preparation for an octopus merge
  *
  * @param out the OID of a merge base considering all the commits

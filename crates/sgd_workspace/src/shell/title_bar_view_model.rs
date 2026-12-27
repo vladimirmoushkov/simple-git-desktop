@@ -150,6 +150,7 @@ impl TitleBarViewModel {
                     }
                 }
                 WorkspaceEvent::Refreshed { .. } => {
+                    this.sync_card.update(cx, |card, cx| card.read_again_if_busy(cx));
                     if let Some(session) = workspace.read(cx).session().cloned() {
                         // (a refresh that changes nothing does not tell the observers: remotes that could not be
                         // read yet are asked for here)
@@ -423,7 +424,7 @@ impl TitleBarViewModel {
                             let session = open_session(&read_workspace, cx)?;
                             let cache = read_cache.clone();
                             let (git, location) = (session.git.clone(), session.location.clone());
-                            let (current, checkout) = (session.status.branch.clone(), session.checkout_path());
+                            let (head_names, checkout) = (session.status.branch.clone(), session.checkout_path());
                             let is_busy = read_workspace
                                 .upgrade()
                                 .is_some_and(|workspace| workspace.read(cx).takes_busy_list_read());
@@ -434,6 +435,8 @@ impl TitleBarViewModel {
                                     return Err(anyhow::Error::new(busy));
                                 }
                                 let (inventory, details) = cache.read_branches(&git, &location, cancel)?;
+                                // Which entry HEAD leads to is the core's answer: no names are compared here.
+                                let current = inventory.current;
                                 let branches = inventory.branches;
                                 let mut list: Vec<BranchItem> = branches
                                     .iter()
@@ -445,11 +448,12 @@ impl TitleBarViewModel {
                                             Some(&checkout),
                                             details.tracking.get(&branch.name).cloned(),
                                         );
+                                        item.head_spells_it_otherwise = is_current && head_names != current;
                                         if !is_current {
                                             // Merge needs a current branch; delete only a branch no worktree has
                                             // checked out (R32).
                                             let mut actions: Vec<&str> = Vec::with_capacity(2);
-                                            if current.is_some() {
+                                            if head_names.is_some() {
                                                 actions.push(repository_commands::MERGE_BRANCH);
                                             }
                                             if branch.worktree_path.is_none() {
@@ -462,7 +466,7 @@ impl TitleBarViewModel {
                                     .collect();
                                 // An unborn current branch is not listed by for-each-ref: show it first (R32
                                 // behaviour).
-                                if let Some(current) = &current
+                                if let Some(current) = &head_names
                                     && !list.iter().any(|item| item.item.is_current)
                                 {
                                     list.insert(
@@ -484,7 +488,7 @@ impl TitleBarViewModel {
                         })),
                         accept: Rc::new(move |item: Arc<BranchItem>, cx: &mut App| {
                             let Some(session) = accept_workspace.read(cx).session().cloned() else { return };
-                            if item.item.is_current {
+                            if !item.can_be_switched_to() {
                                 return;
                             }
                             let actions = accept_title.upgrade().and_then(|title| title.read(cx).actions.clone());

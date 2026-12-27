@@ -737,3 +737,23 @@ fn up_to_date_reads_the_last_fetch_and_whether_the_upstream_resolves() {
     assert!(after.fetched_at.is_some());
     assert_eq!(reads.range_reads(), 0);
 }
+
+/// A card whose reading finds the repository busy does not say that the commits could not be read: its rows go on
+/// being read, and it reads again after the next refresh.
+#[gpui::test]
+fn a_busy_reading_of_the_card_is_done_again(cx: &mut TestAppContext) {
+    let card = Card::new(cx);
+    card._harness.controller.read_with(cx, |controller, _| controller.find_reading_busy_next("card"));
+    card.card.update(cx, |c, cx| c.keyboard_focus_entered(cx));
+    card.advance(cx, 600);
+    card.settle(cx);
+    assert!(card.is_open(cx));
+    assert_eq!(card.read_count(), 0);
+    let lines = |cx: &mut TestAppContext| card.card.read_with(cx, |c, _| format!("{:?}", c.content()));
+    assert!(!lines(cx).contains(SyncCardRules::READ_FAILED), "{}", lines(cx));
+
+    card.card.update(cx, |c, cx| c.read_again_if_busy(cx));
+    card.settle(cx);
+    assert_eq!(card.read_count(), 1);
+    assert_eq!(card.rows(cx).len(), 2);
+}

@@ -14,6 +14,7 @@
 #include "remote.h"
 #include "vector.h"
 #include "tree.h"
+#include "revwalk.h"
 
 static int push_spec_rref_cmp(const void *a, const void *b)
 {
@@ -385,6 +386,11 @@ static int queue_objects(git_push *push)
 		    error != GIT_ENOTFOUND && error != GIT_EINVALIDSPEC && error != GIT_EPEEL)
 			goto on_error;
 	}
+
+	/* Simple Git Desktop: README.md, patch 116. The walk ends when only hidden
+	 * commits are left, which it sees sooner from the newest on. */
+	if ((error = git_revwalk__sort_input_by_date(rw)) < 0)
+		goto on_error;
 
 	error = git_packbuilder_insert_walk(push->pb, rw);
 

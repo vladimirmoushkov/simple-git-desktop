@@ -234,6 +234,9 @@ pub struct BranchItem {
     pub item: SelectorItem,
     pub branch: BranchReference,
     pub tracking: Option<BranchTracking>,
+    /// The current branch, where HEAD spells its name in other capitals than it is stored in: it can be switched to,
+    /// which gives HEAD the stored name (the core refuses a commit until then).
+    pub head_spells_it_otherwise: bool,
 }
 
 impl BranchItem {
@@ -269,7 +272,12 @@ impl BranchItem {
             lines.push(format!("Checked out in {path}"));
         }
         item.tooltip = Some(lines.join("\n"));
-        Self { item, branch, tracking }
+        Self { item, branch, tracking, head_spells_it_otherwise: false }
+    }
+
+    /// Whether choosing the row switches to the branch or opens its worktree.
+    pub fn can_be_switched_to(&self) -> bool {
+        !self.item.is_current || self.head_spells_it_otherwise
     }
 
     /// The path of the worktree that has the branch checked out.

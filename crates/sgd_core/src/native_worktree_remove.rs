@@ -29,7 +29,6 @@
 //! Unlike Git, a folder that could not be deleted completely keeps its registration, so the worktree can still be
 //! removed again.
 
-use crate::Git;
 use crate::lfs::only_here::{self, Folder};
 use crate::model::{RepositoryLocation, Worktree};
 use crate::native_ignore::IgnoreAnswer;
@@ -42,6 +41,7 @@ use crate::native_write::worktree_writer::{self, Token};
 use crate::native_write::{self, failpoint, partial_error};
 use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
+use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{ObjectType, Oid, Repository, TreeWalkMode, TreeWalkResult};
 use std::collections::HashSet;
@@ -97,11 +97,17 @@ fn step(name: &str, changed: bool) -> Result<()> {
 }
 
 /// `git worktree remove [-f [-f]] -- <worktree>`, run from `location` (a checkout other than the worktree itself).
-pub(crate) fn remove(git: &Git, location: &RepositoryLocation, worktree: &Worktree, force: u8) -> Result<()> {
+pub(crate) fn remove(
+    git: &Git,
+    location: &RepositoryLocation,
+    worktree: &Worktree,
+    force: u8,
+    cancel: &Cancel,
+) -> Result<()> {
     let ctx = context(git, location, REMOVE)?;
     let arg = worktree.path.to_string_lossy().into_owned();
     let all = crate::native_worktrees::registered(&ctx);
-    let Some(found) = find(&ctx, &all, &arg) else {
+    let Some(found) = find(&ctx, &all, &arg)? else {
         return Err(git_error(format!("fatal: '{arg}' is not a working tree"), 128));
     };
     if found.main {
@@ -160,7 +166,7 @@ pub(crate) fn remove(git: &Git, location: &RepositoryLocation, worktree: &Worktr
     // (Git lets them go with the registration when the folder is missing. With `--force` and the folder there the caller says
     // that the submodules go too)
     let submodules_go = present && force > 0;
-    if !submodules_go && let Some(reason) = native_write::kept_modules::reason(&found.admin) {
+    if !submodules_go && let Some(reason) = native_write::kept_modules::counted_reason(&found.admin, cancel)? {
         return Err(unsupported_error(REMOVE, format!("{reason}. Nothing was changed")));
     }
     step("worktree-remove:checked", false)?;
@@ -210,7 +216,7 @@ fn validate(ctx: &Context, found: &Registered, location: &RepositoryLocation, fo
     if !target_path.join("HEAD").is_file() {
         return Err(fail(format!("'{dotgit}' is not a .git file, error code 7")));
     }
-    if !crate::native_worktrees::same_place(&real_text(&target_path), &real_text(&found.admin), ctx.ignorecase) {
+    if !crate::native_worktrees::is_the_place(&real_text(&target_path), &real_text(&found.admin), ctx.ignorecase) {
         let id = found.admin.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         // Git prints the registration relative to where it was started, which is the main checkout's own folder
         let main_folder = ctx.common.parent().map(real_text).unwrap_or_default();
@@ -405,7 +411,7 @@ pub(crate) fn removal_pending(git: &Git, location: &RepositoryLocation, worktree
     let Ok(ctx) = context(git, location, REMOVE) else { return false };
     let all = crate::native_worktrees::registered(&ctx);
     let arg = worktree.path.to_string_lossy().into_owned();
-    let Some(found) = find(&ctx, &all, &arg) else { return false };
+    let Ok(Some(found)) = find(&ctx, &all, &arg) else { return false };
     if found.main {
         return false;
     }

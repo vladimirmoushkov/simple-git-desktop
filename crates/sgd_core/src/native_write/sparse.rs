@@ -143,15 +143,6 @@ pub(super) fn is_on(repo: &Repository, operation: &str) -> Result<bool> {
     setting(repo, operation, "core.sparsecheckout")
 }
 
-/// For a write that does not know the rules yet. (`core.sparseCheckoutCone` alone says nothing: Git does not
-/// look at it then.)
-pub(crate) fn refuse(repo: &Repository, operation: &str) -> Result<()> {
-    match is_on(repo, operation)? {
-        true => Err(refused(operation, "core.sparseCheckout is on in this repository, which is not supported here")),
-        false => Ok(()),
-    }
-}
-
 /// The index file `bytes` without the skip-worktree bit on the entries whose file is there. None when there is nothing to
 /// do: no such entry, no sparse checkout, or `sparse.expectFilesOutsideOfPatterns`.
 pub(crate) fn clear_present(repo: &Repository, ids: Format, bytes: &[u8], operation: &str) -> Result<Option<Vec<u8>>> {

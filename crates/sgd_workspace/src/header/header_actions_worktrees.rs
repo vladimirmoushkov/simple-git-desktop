@@ -571,13 +571,14 @@ impl HeaderActions {
                         this.run_write(
                             "Deleting worktree…",
                             Some(notice),
-                            OperationOptions::UNCANCELLABLE_WRITE,
-                            move |_| {
+                            // Cancel ends the count of what submodules would lose; what has begun to delete goes on.
+                            OperationOptions::WRITE,
+                            move |handle| {
                                 let location = match (&target, is_active) {
                                     (Some(target), true) => git.open(&target.path)?,
                                     _ => location,
                                 };
-                                git.remove_worktree(&location, &tree)
+                                git.remove_worktree_with_cancel(&location, &tree, 0, handle.cancel())
                             },
                             after_target.filter(|_| is_active).map(|target| {
                                 Box::new(move |this: &mut HeaderActions, cx: &mut Context<HeaderActions>| {

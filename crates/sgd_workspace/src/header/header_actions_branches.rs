@@ -26,7 +26,7 @@ impl HeaderActions {
     pub fn switch_branch(&mut self, item: Option<Arc<BranchItem>>, cx: &mut Context<Self>) {
         let Some(item) = item else { return };
         let Some(session) = self.session(cx) else { return };
-        if item.item.is_current {
+        if !item.can_be_switched_to() {
             return;
         }
         if item.is_checked_out_elsewhere(Some(&session.checkout_path())) {
@@ -35,7 +35,8 @@ impl HeaderActions {
             return;
         }
         let name = item.branch.name.clone();
-        if !session.status.changes.is_empty() {
+        // Only HEAD's spelling of the name changes: there is nothing to ask about the changes.
+        if !item.head_spells_it_otherwise && !session.status.changes.is_empty() {
             self.switch_with_changes(session, name, cx);
             return;
         }

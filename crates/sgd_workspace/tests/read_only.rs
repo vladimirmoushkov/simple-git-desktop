@@ -408,8 +408,11 @@ fn repository(sandbox: &Sandbox, format: &str) -> PathBuf {
     let admin = path.join(".git").join("worktrees").join("half");
     std::fs::remove_file(admin.join("index")).unwrap();
     std::fs::write(admin.join("locked"), "initializing\n").unwrap();
-    let mut ended =
-        std::process::Command::new("git").arg("--version").stdout(std::process::Stdio::null()).spawn().unwrap();
+    let mut ended = std::process::Command::new(common::git_executable())
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
     ended.wait().unwrap();
     let host = sgd_core::native_write::lock_owner::host_name().unwrap();
     let record =

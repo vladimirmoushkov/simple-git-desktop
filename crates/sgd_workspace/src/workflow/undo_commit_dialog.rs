@@ -11,7 +11,8 @@ use crate::dialogs::{DialogEvent, DialogModel, DialogState};
 
 /// What Undo and Squash add to their question when the commits they replace are on the remote: the next push would have
 /// to replace them there, over what others may have built on them. `oldest` and `newest` are the replaced commits (the
-/// same one for Undo). `None` when they are not there, and when nothing is known: no upstream on a remote, or an error.
+/// same one for Undo). `None` when they are not there, and without an
+/// upstream on a remote.
 pub(super) fn published_note(
     git: &Git,
     location: &RepositoryLocation,
@@ -27,13 +28,35 @@ pub(super) fn published_note(
         .into_iter()
         .filter(|remote| upstream.strip_prefix(remote.as_str()).is_some_and(|rest| rest.starts_with('/')))
         .max_by_key(String::len)?;
-    if git.is_on_upstream(location, oldest).ok()? != Some(true) {
-        return None;
-    }
+    note_of(&remote, oldest, newest, |commit| git.is_on_upstream(location, commit))
+}
+
+/// [`published_note`] once the remote is known; `is_there` asks whether a commit is on it.
+fn note_of(
+    remote: &str,
+    oldest: &str,
+    newest: &str,
+    is_there: impl Fn(&str) -> anyhow::Result<Option<bool>>,
+) -> Option<String> {
     let what = if oldest == newest { "it" } else { "them" };
-    let all = oldest == newest || git.is_on_upstream(location, newest).ok()? == Some(true);
+    match is_there(oldest) {
+        Ok(Some(true)) => {}
+        Ok(_) => return None,
+        Err(error) => return Some(unchecked_note(&error, remote, what)),
+    }
+    // The oldest one is there, so some are: a second question without an answer does not take the warning away.
+    let all = oldest == newest || matches!(is_there(newest), Ok(Some(true)));
     let which = if all { "Already" } else { "Some are already" };
     Some(format!("{which} on {remote}: the next push must replace {what}."))
+}
+
+/// A question without an answer must not read as "not on the remote": it says that it was not looked at.
+fn unchecked_note(error: &anyhow::Error, remote: &str, what: &str) -> String {
+    let why = match sgd_core::busy(error) {
+        Some(_) => ": another program is using the repository",
+        None => "",
+    };
+    format!("Whether {remote} already has {what} could not be checked{why}.")
 }
 
 /// C#: `UndoCommitDialog`.
@@ -107,5 +130,39 @@ impl DialogModel for UndoCommitDialog {
 
     fn dialog_mut(&mut self) -> &mut DialogState {
         &mut self.state
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn busy() -> anyhow::Error {
+        anyhow::Error::new(sgd_core::Busy { operation: "undo".into(), reason: "a file is in use".into() })
+    }
+
+    #[test]
+    fn a_first_question_without_an_answer_says_that_the_remote_was_not_looked_at() {
+        assert_eq!(
+            note_of("origin", "a", "a", |_| Err(busy())).as_deref(),
+            Some("Whether origin already has it could not be checked: another program is using the repository.")
+        );
+        assert_eq!(
+            note_of("origin", "a", "b", |_| Err(anyhow::anyhow!("an object is missing"))).as_deref(),
+            Some("Whether origin already has them could not be checked.")
+        );
+        assert_eq!(note_of("origin", "a", "b", |_| Ok(Some(false))), None);
+    }
+
+    #[test]
+    fn a_second_question_without_an_answer_keeps_the_warning() {
+        for error in [busy as fn() -> anyhow::Error, || anyhow::anyhow!("an object is missing")] {
+            let note = note_of("origin", "a", "b", |commit| if commit == "a" { Ok(Some(true)) } else { Err(error()) });
+            assert_eq!(note.as_deref(), Some("Some are already on origin: the next push must replace them."));
+        }
+        assert_eq!(
+            note_of("origin", "a", "b", |_| Ok(Some(true))).as_deref(),
+            Some("Already on origin: the next push must replace them.")
+        );
     }
 }

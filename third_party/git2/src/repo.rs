@@ -116,6 +116,37 @@ pub struct Repository {
 // even shared among threads in a mutex.
 unsafe impl Send for Repository {}
 
+/// Searches for merge bases that keep the commits they read. See [`Repository::merge_base_search`].
+pub struct MergeBaseSearch<'repo> {
+    raw: *mut raw::git_merge_base_search,
+    _repo: std::marker::PhantomData<&'repo Repository>,
+}
+
+impl MergeBaseSearch<'_> {
+    /// The answer of [`Repository::merge_bases_many`].
+    pub fn many(&mut self, oids: &[Oid]) -> Result<OidArray, Error> {
+        let mut arr = raw::git_oidarray {
+            ids: ptr::null_mut(),
+            count: 0,
+        };
+        unsafe {
+            try_call!(raw::git_merge_base_search_many(
+                &mut arr,
+                self.raw,
+                oids.len() as size_t,
+                oids.as_ptr() as *const raw::git_oid
+            ));
+            Ok(Binding::from_raw(arr))
+        }
+    }
+}
+
+impl Drop for MergeBaseSearch<'_> {
+    fn drop(&mut self) {
+        unsafe { raw::git_merge_base_search_free(self.raw) }
+    }
+}
+
 /// Options which can be used to configure how a repository is initialized
 pub struct RepositoryInitOptions {
     flags: u32,
@@ -2759,6 +2790,18 @@ impl Repository {
             ));
             Ok(Binding::from_raw(arr))
         }
+    }
+
+    /// Several searches for merge bases that read each commit once.
+    pub fn merge_base_search(&self) -> Result<MergeBaseSearch<'_>, Error> {
+        let mut raw = ptr::null_mut();
+        unsafe {
+            try_call!(raw::git_merge_base_search_new(&mut raw, self.raw));
+        }
+        Ok(MergeBaseSearch {
+            raw,
+            _repo: std::marker::PhantomData,
+        })
     }
 
     /// Merge two files as they exist in the index, using the given common ancestor

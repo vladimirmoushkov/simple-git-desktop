@@ -3576,7 +3576,7 @@ fn what_a_folder_does_not_have_stops_the_switch_before_the_first_change() {
             None => std::fs::remove_file(&object).unwrap(),
         }
         let ours = clone_of(&case, name, &text(&remote));
-        stops(&git, &ours, &[NAMES[0], &text(&remote), why, "Nothing was changed", "One file arrived"]);
+        stops(&git, &ours, &[NAMES[0], remote.to_str().unwrap(), why, "Nothing was changed", "One file arrived"]);
         assert!(!object_in(&ours.join(".git"), &long).exists() && object_in(&ours.join(".git"), &short).exists());
         assert_eq!(files(&ours.join(".git/lfs/incomplete")), [], "{name}");
         // it is there again: only that one is missing
@@ -3598,7 +3598,8 @@ fn what_a_folder_does_not_have_stops_the_switch_before_the_first_change() {
     set(&ours, &[("protocol.file.allow", "never")]);
     stops(&git, &ours, &["file"]);
     // a folder that only the repository names
-    lfsconfig(&case, &format!("[lfs]\n\turl = file://{}\n", text(&bare(&case, "named.git"))));
+    let slash = if cfg!(windows) { "/" } else { "" };
+    lfsconfig(&case, &format!("[lfs]\n\turl = file://{slash}{}\n", text(&bare(&case, "named.git"))));
     stops(&git, &case.clone("named"), &["lfs.url in .lfsconfig", "a folder", "set lfs.url in your own configuration"]);
     assert!(case.server.asked().is_empty());
 }

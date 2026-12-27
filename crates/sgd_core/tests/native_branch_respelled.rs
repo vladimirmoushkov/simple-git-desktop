@@ -505,7 +505,8 @@ fn picture(dir: &Path) -> String {
 type Act = fn(&Git, &RepositoryLocation) -> anyhow::Result<()>;
 
 /// What a person does with the branch `Topic` after `git checkout topic`: HEAD says `topic`, and there is one branch only. Every
-/// action goes on with the file that the disk finds, as Git does.
+/// action goes on with the file that the disk finds, as Git does. Where the branch is only packed, HEAD leads nowhere, and Git
+/// begins another branch with a commit and with a rename: refused here, with nothing changed (native_second_branch.rs).
 #[test]
 fn with_one_branch_only_every_action_goes_on_under_the_typed_name() {
     if !one_file("HEAD in other capitals than its branch") {
@@ -563,16 +564,23 @@ fn with_one_branch_only_every_action_goes_on_under_the_typed_name() {
                     variables.extend(dated(T0 + 100));
                     Git::with_environment(common::git_executable(), variables)
                 };
+                let before = picture(&dir);
                 let done = act(&git, &location(&dir)).map_err(|error| format!("{error:#}"));
+                let is_refused = done.as_ref().is_err_and(|error| error.contains("switch to 'Topic' first"));
+                let is_unchanged = is_refused && picture(&dir) == before;
                 let log = dir.join(".git/logs/refs/heads/Topic").is_file();
                 if is_ours && branches(&dir).iter().any(|line| line.starts_with("Topic ")) {
                     assert!(log, "{kept:?} {what}: the reflog of Topic is gone");
                 } else if !is_ours {
                     println!("TYPED {kept:?} {what}: Git keeps the reflog of Topic: {log}");
                 }
-                (done, picture(&dir))
+                (done, picture(&dir), is_unchanged)
             });
-            let is_right = ours.0.is_ok() == git.0.is_ok() && ours.1 == git.1;
+            let begins_another = kept == Kept::Packed && ["commit", "rename to a third name"].contains(what);
+            let is_right = match begins_another {
+                true => ours.2,
+                false => ours.0.is_ok() == git.0.is_ok() && ours.1 == git.1,
+            };
             println!(
                 "TYPED {kept:?} {what}: {}\n  ours {:?}\n  Git  {:?}",
                 if is_right { "same" } else { "DIFFERS" },

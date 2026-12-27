@@ -192,7 +192,7 @@ pub(crate) fn push(
     let repo = native_write::open_for_write(git, location, OP)?;
     native_write::interrupted_merge::before_write(&repo, OP)?;
     native_write::stopped_switch::refuse(git, &repo, cancel)?;
-    let head = HeadState::read(&repo)?;
+    let head = HeadState::read_to_write(&repo)?;
     let Some(head_id) = head.commit() else {
         return Err(git_error("You do not have the initial commit yet", 1));
     };

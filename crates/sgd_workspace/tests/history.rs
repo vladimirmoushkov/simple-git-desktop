@@ -3,11 +3,14 @@
 
 mod common;
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::TestAppContext;
 use sgd_model::Status;
-use sgd_workspace::workflow::{CommitItem, HistoryWorkflow, WorkspaceView};
+use sgd_workspace::workflow::{CommitItem, HistoryEvent, HistoryWorkflow, WorkspaceView};
 
 use common::{Harness, Sandbox, drain, pump, run};
 
@@ -490,4 +493,162 @@ fn marks_follow_rev_list_including_the_side_commits_of_a_merge_and_arrive_after_
             .read_with(cx, |h, _| !h.commits().is_empty() && h.commits().iter().all(|i| !i.is_unpushed()))),
         "Marks stayed after the push."
     );
+}
+
+// ---------------------------------------------------------------------------- readings that find the repository busy
+
+/// What History showed at the moment a reading of it found the repository busy.
+struct Shown {
+    commits: Vec<String>,
+    unpushed: Vec<String>,
+    files: usize,
+    summary: String,
+    error: Option<String>,
+}
+
+/// Records [`Shown`] at every busy reading.
+fn record_busy(harness: &Harness, cx: &mut TestAppContext) -> Rc<RefCell<Vec<Shown>>> {
+    let seen: Rc<RefCell<Vec<Shown>>> = Rc::default();
+    let (record, operations, history) = (seen.clone(), harness.operations.clone(), harness.history.clone());
+    cx.update(|cx| {
+        cx.subscribe(&history, move |history, event: &HistoryEvent, cx| {
+            if matches!(event, HistoryEvent::ReadBusy) {
+                let history = history.read(cx);
+                record.borrow_mut().push(Shown {
+                    commits: commit_ids(history),
+                    unpushed: history
+                        .commits()
+                        .iter()
+                        .filter(|item| item.is_unpushed())
+                        .map(|item| item.commit.id.clone())
+                        .collect(),
+                    files: history.visible_files().len(),
+                    summary: history.summary().to_string(),
+                    error: operations.read(cx).error().map(|error| error.details.clone()),
+                });
+            }
+        })
+        .detach();
+    });
+    seen
+}
+
+fn find_busy(harness: &Harness, cx: &mut TestAppContext, what: &'static str) {
+    harness.controller.read_with(cx, |controller, _| controller.find_reading_busy_next(what));
+}
+
+/// Waits for `done`, letting the planned readings of a busy repository come due.
+fn once_read_again(harness: &Harness, cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+    let read = pump(cx, |cx| {
+        harness.clock.advance(Duration::from_secs(1));
+        done(cx)
+    });
+    assert!(read, "the busy reading was not done again");
+}
+
+/// A busy page keeps the rows of the last reading and a busy list of files says that it is read again; neither puts
+/// anything on the status row, and both are read with a refresh that the app plans itself.
+#[gpui::test]
+fn a_busy_page_keeps_its_rows_and_busy_files_are_read_again(cx: &mut TestAppContext) {
+    let git = Sandbox::new("busy-page");
+    let repo = git.init("repo");
+    git.write(&repo, "a.txt", "one\n");
+    let first = git.commit(&repo, "first");
+    git.write(&repo, "a.txt", "one\ntwo\n");
+    let second = git.commit(&repo, "second");
+    let harness = Harness::open(cx, &repo);
+    harness.enter_history(cx);
+    let seen = record_busy(&harness, cx);
+    let history = harness.history.clone();
+
+    git.write(&repo, "a.txt", "one\ntwo\nthree\n");
+    let third = git.commit(&repo, "third");
+    find_busy(&harness, cx, "page");
+    harness.refresh_history(cx);
+    once_read_again(&harness, cx, |cx| history.read_with(cx, |h, _| h.commits().len() == 3));
+    {
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].commits, [second.clone(), first.clone()]);
+        assert_eq!(seen[0].error, None);
+    }
+    history.read_with(cx, |h, _| assert_eq!(h.commits()[0].commit.id, third));
+    harness.wait_commits(cx);
+
+    seen.borrow_mut().clear();
+    find_busy(&harness, cx, "files");
+    let older = history.read_with(cx, |h, _| find_commit(h, &first));
+    history.update(cx, |h, cx| h.select_commit(Some(older), cx));
+    once_read_again(&harness, cx, |cx| {
+        !seen.borrow().is_empty() && history.read_with(cx, |h, _| !h.visible_files().is_empty())
+    });
+    assert_eq!((seen.borrow()[0].files, seen.borrow()[0].error.clone()), (0, None));
+}
+
+/// A commit that came in with a merge is marked only from what was read: a busy reading leaves the mark where it is.
+#[gpui::test]
+fn a_busy_reading_leaves_the_marks_of_unpushed_commits(cx: &mut TestAppContext) {
+    let git = Sandbox::new("busy-marks");
+    let repo = git.init("repo");
+    git.write(&repo, "a.txt", "one\n");
+    git.commit(&repo, "first");
+    run(&git.root, &["init", "--bare", "--quiet", "--initial-branch=main", "origin.git"]);
+    let origin = git.path(&["origin.git"]).display().to_string();
+    run(&repo, &["remote", "add", "origin", &origin]);
+    run(&repo, &["push", "--quiet", "-u", "origin", "main"]);
+    run(&repo, &["switch", "--quiet", "-c", "side"]);
+    git.write(&repo, "s.txt", "s\n");
+    let side = git.commit(&repo, "side");
+    run(&repo, &["switch", "--quiet", "main"]);
+    run(&repo, &["merge", "--quiet", "--no-ff", "-m", "merged", "side"]);
+    let harness = Harness::open(cx, &repo);
+    harness.enter_history(cx);
+    let history = harness.history.clone();
+    let marked = |cx: &mut TestAppContext| history.read_with(cx, |h, _| find_commit(h, &side).is_unpushed());
+    assert!(pump(cx, &marked));
+    let seen = record_busy(&harness, cx);
+
+    find_busy(&harness, cx, "marks");
+    harness.refresh_history(cx);
+    assert!(pump(cx, |_| !seen.borrow().is_empty()));
+    assert!(seen.borrow()[0].unpushed.contains(&side));
+    assert_eq!(seen.borrow()[0].error, None);
+    harness.when_idle(cx);
+    assert!(marked(cx));
+}
+
+/// The total of a long history and the composer's strip are read again as well.
+#[gpui::test]
+fn a_busy_total_and_strip_are_read_again(cx: &mut TestAppContext) {
+    let git = Sandbox::new("busy-count");
+    let repo = git.init("repo");
+    git.import(&repo, 250, "Commit");
+    run(&repo, &["reset", "--quiet", "--hard"]);
+    let harness = Harness::open(cx, &repo);
+    harness.enter_history(cx);
+    let history = harness.history.clone();
+    let summary = |cx: &mut TestAppContext| history.read_with(cx, |h, _| h.summary().to_string());
+    assert!(pump(cx, |cx| summary(cx) == "1–200 of 250"));
+    let seen = record_busy(&harness, cx);
+    // a new commit is a new total; it is asked for more than once, and only the last asking is waited for
+    git.write(&repo, "total.txt", "total\n");
+    git.commit(&repo, "one more");
+    for _ in 0..12 {
+        find_busy(&harness, cx, "count");
+    }
+    harness.refresh_history(cx);
+    assert!(pump(cx, |_| !seen.borrow().is_empty()));
+    assert!(!seen.borrow()[0].summary.contains("251"), "{}", seen.borrow()[0].summary);
+    once_read_again(&harness, cx, |cx| summary(cx) == "1–200 of 251");
+
+    git.write(&repo, "new.txt", "new\n");
+    let head = git.commit(&repo, "newest");
+    find_busy(&harness, cx, "pending");
+    harness.refresh(cx);
+    let composer = harness.composer.clone();
+    let shows = |cx: &mut TestAppContext| {
+        composer.read_with(cx, |c, _| c.pending_commit().is_some_and(|pending| pending.commit.id == head))
+    };
+    once_read_again(&harness, cx, shows);
+    assert_eq!(harness.operations.read_with(cx, |o, _| o.error().map(|e| e.details.clone())), None);
 }

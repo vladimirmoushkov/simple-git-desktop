@@ -70,6 +70,7 @@ pub(crate) struct IndexFile {
     pub timestamp: i64,
     /// The checksum at its end is right, or left out (`index.skipHash`). Git does not look at it when it reads.
     pub is_whole: bool,
+    left_out_rules: std::sync::OnceLock<Vec<usize>>,
 }
 
 /// A sparse index keeps a folder outside the sparse checkout as one entry (mode 040000, a path ending in `/`, the id
@@ -138,6 +139,7 @@ pub(crate) fn expand_sparse_dirs(
         extensions: index.extensions.clone(),
         timestamp: index.timestamp,
         is_whole: index.is_whole,
+        left_out_rules: Default::default(),
     }))
 }
 
@@ -152,7 +154,23 @@ impl IndexFile {
     /// The index of a repository where nothing was staged yet: there is no file.
     pub fn empty(ids: Format) -> IndexFile {
         let (entries, id_tails, extensions) = (Vec::new(), Vec::new(), Vec::new());
-        IndexFile { version: 2, ids, entries, id_tails, extensions, timestamp: 0, is_whole: true }
+        let left_out_rules = Default::default();
+        IndexFile { version: 2, ids, entries, id_tails, extensions, timestamp: 0, is_whole: true, left_out_rules }
+    }
+
+    /// The places of the `.gitignore` files that a sparse checkout left out. Looked for once: who asks about the ignore rules
+    /// again, and has the same file from the [`IndexCache`], need not go through the entries again.
+    pub fn left_out_ignore_files(&self) -> &[usize] {
+        self.left_out_rules.get_or_init(|| {
+            let is_one = |entry: &IndexEntry| {
+                entry.skip_worktree
+                    && entry
+                        .path
+                        .strip_suffix(".gitignore")
+                        .is_some_and(|folder| folder.is_empty() || folder.ends_with('/'))
+            };
+            (0..self.entries.len()).filter(|at| is_one(&self.entries[*at])).collect()
+        })
     }
 
     /// The object id of an entry of this file.
@@ -401,7 +419,10 @@ fn parse<const ID: usize>(data: &[u8], ids: Format, stops: &dyn Fn() -> bool) ->
         }
         offset += 8 + size;
     }
-    (offset == end).then_some(IndexFile { version, ids, entries, id_tails, extensions, timestamp: 0, is_whole: false })
+    let left_out_rules = Default::default();
+    let index =
+        IndexFile { version, ids, entries, id_tails, extensions, timestamp: 0, is_whole: false, left_out_rules };
+    (offset == end).then_some(index)
 }
 
 /// Parsed indexes by path, reused while the file is the same (`index_stamp`; C#: `IndexCache`).

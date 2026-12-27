@@ -478,9 +478,11 @@ fn the_question_is_the_one_of_git_lfs() {
     // (git-lfs looks for a program with a path in it at that place only where the path has the system's own separator. On Windows
     // it would go through PATH for `C:/.../ssh.exe`.)
     let program = case.ssh.program().replace('/', std::path::MAIN_SEPARATOR_STR);
-    for address in
-        [case.address(), format!("ssh://ann@{HOST}:2222/o/b's/$(x).git"), format!("ssh://ann@{HOST}:2222/o/r.git")]
-    {
+    let mut addresses = vec![case.address()];
+    // (which characters go without quotes is a rule of git-lfs: a server may compare the text)
+    let paths = ["r.git", "b's/$(x).git", "A-z_0@.git", "C:/r.git", "a+b", "a!b", "a~b", "a=b", "a,b", "a%b", "é"];
+    addresses.extend(paths.map(|path| format!("ssh://ann@{HOST}:2222/o/{}", path.replace('%', "%25"))));
+    for address in addresses {
         run(&folder, &["config", "lfs.url", &address]);
         push(&git, &folder, &Cancel::new()).unwrap_err();
         let ours = case.ssh.asked();
@@ -525,6 +527,7 @@ fn a_program_that_fails_changes_nothing_and_is_gone() {
     for (name, out, err, code, does, wanted) in [
         ("denied", "", "ann@lfs.test: Permission denied (publickey).\n", 255, "", "Permission denied (publickey)"),
         ("not allowed", "", "ERROR: no such repository\n", 1, "", "no such repository"),
+        ("a tool of its own is missing", "", "ssh: line 4: env: command not found\nno key\n", 1, "", "no key"),
         ("no sign-in", not_json.as_str(), "", 0, "", "something that is no sign-in"),
         ("without encryption", plain.as_str(), "", 0, "", "without encryption"),
         ("a header of ours", bad.as_str(), "", 0, "", "a header that can't be sent"),
@@ -639,6 +642,26 @@ fn without_a_sign_in_over_ssh_the_server_is_asked_over_https() {
         }
         case.ssh.has_ended(&name);
     }
+    // the server can't be reached over https either: the reason of the program is told too
+    let nobody = listens(drop);
+    run(&copy, &["config", "http.proxy", &format!("http://127.0.0.1:{nobody}")]);
+    let _ = std::fs::remove_dir_all(copy.join(".git/lfs"));
+    run(&copy, &["checkout", "--quiet", "-f", "HEAD"]);
+    std::fs::write(copy.join("a.bin"), run(&copy, &["show", "HEAD:a.bin"])).unwrap();
+    for (by, err, code, says) in [
+        (By::TheBuiltIn, denied, 255, Some("your ssh program was not let in")),
+        (By::TheProgram, "sh: other-ssh: not found\n", 127, Some("ended with \"sh: other-ssh: not found\"")),
+        (By::TheProgram, none, 127, None),
+    ] {
+        case.ssh.says("", err, code, "");
+        let git = case.engine(by);
+        let error = git.download_large_files(&git.open(&copy).unwrap(), None, &Cancel::new()).unwrap_err();
+        let said = format!("{error:#}");
+        assert!(sgd_core::needs_sign_in(&error).is_none(), "{said}");
+        assert!(says.is_none_or(|says| said.contains(says)), "{said}");
+        assert_eq!(said.contains("no sign-in for them over SSH"), says.is_some(), "{said}");
+    }
+    case.uses_the_server(&copy);
     // a computer without an ssh program
     let nothing = case.sandbox.path(&["nothing"]);
     std::fs::create_dir(&nothing).unwrap();

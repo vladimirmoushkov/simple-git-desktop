@@ -131,8 +131,21 @@ const ACTIONS: &[Action] = &[
     ("app: a packed branch deleted", &[0, 20_000], |folder, limit| {
         app(folder, limit, |engine, place| engine.delete_branch(place, "many/5"))
     }),
-    ("app: commit", &[0], |folder, limit| {
+    ("app: commit", &[0, 20_000], |folder, limit| {
         app(folder, limit, |engine, place| engine.commit(place, "x", None, None, &sgd_core::Cancel::new()).map(|_| ()))
+    }),
+    ("app: unstage", &[0, 20_000], |folder, limit| {
+        app(folder, limit, |engine, place| {
+            let mut changes = engine.status(place)?.changes;
+            changes.retain(|change| change.path == "staged");
+            engine.unstage(place, &changes)
+        })
+    }),
+    // (the file of the other branch would have room: it is the index that stops the switch, before the file is written)
+    ("app: switch, the index", &[20_000], |folder, limit| {
+        app(folder, limit, |engine, place| {
+            sgd_core::native_write::switch_branch(engine, place, "other", &sgd_core::Cancel::new())
+        })
     }),
 ];
 
@@ -148,6 +161,11 @@ fn fixture(sandbox: &Sandbox) -> PathBuf {
     common::run_input(&folder, &names, &["update-ref", "--stdin"]);
     common::run(&folder, &["pack-refs", "--all"]);
     common::run(&folder, &["branch", "side"]);
+    let tree = format!("100644 blob {}\tof other\n", blob.trim());
+    let kept = common::run(&folder, &["ls-tree", "HEAD"]);
+    let tree = common::run_input(&folder, &(kept + &tree), &["mktree"]);
+    let other = common::run(&folder, &["commit-tree", "-p", "HEAD", "-m", "other", tree.trim()]);
+    common::run(&folder, &["branch", "other", other.trim()]);
     common::run(&folder, &["switch", "-q", "-C", "main"]);
     // a file of settings that is longer than the buffer
     let config = folder.join(".git/config");

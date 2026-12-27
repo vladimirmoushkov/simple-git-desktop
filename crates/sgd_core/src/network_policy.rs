@@ -13,7 +13,7 @@ mod url_settings;
 
 use crate::Git;
 use crate::config_value::{self, Choose, Setting, Unusable, Why};
-use crate::native_write::guards::{UsesOf, used_branches};
+use crate::native_write::guards::{UsedBranches, UsesOf, used_branches};
 use crate::native_write::hooks::{Configured, configured_folder};
 use crate::network_error::refused;
 pub(crate) use crate::network_ssh_address::is_ssh;
@@ -22,7 +22,6 @@ use crate::other_repository::NotOpened;
 use crate::process::git_error;
 use anyhow::Result;
 use git2::{Config, Repository};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// What the settings of a remote ask for that the engine can honour.
@@ -645,47 +644,59 @@ pub(crate) fn check_local_push_target(git: &Git, path: &Path, name: &str, ids: F
             format!("It is not known which branches of {name} are checked out ({reason}). Nothing was sent."),
         )
     })?;
-    Ok(LocalTarget { instead, checked_out, common: target.commondir().to_path_buf() })
+    Ok(LocalTarget { instead, checked_out, common: target.commondir().to_path_buf(), ids })
 }
 
 /// A local repository a push may go to.
 pub(crate) struct LocalTarget {
     /// For a linked worktree: the address of the repository it belongs to, which is the one to connect to.
     pub instead: Option<String>,
-    /// The branches in use in a worktree, without `refs/heads/`.
-    checked_out: HashSet<Vec<u8>>,
+    /// The branches in use in a worktree.
+    checked_out: UsedBranches,
     /// The folder with the references.
     common: PathBuf,
+    ids: crate::object_id::Format,
 }
 
 impl LocalTarget {
     /// Why Git's `receive-pack` takes no update of `reference`, in its words (`receive.denyCurrentBranch` and
     /// `receive.denyDeleteCurrent` have their defaults here: a repository that sets them is refused as a whole).
     /// `is_listed`: the other side has the reference in its list.
-    pub(crate) fn denies(&self, reference: &str, is_listed: bool) -> Option<&'static str> {
+    pub(crate) fn denies(&self, reference: &str, is_listed: bool) -> Option<String> {
         if let Some(branch) = reference.strip_prefix("refs/heads/") {
-            // (a HEAD can name it with the other spelling of an accent)
-            let is_it = |used: &Vec<u8>| {
-                std::str::from_utf8(used).is_ok_and(|used| crate::same_names::is_one_file(used, branch))
+            let Ok(uses) = self.checked_out.of(branch) else {
+                return Some("it is not known whether the branch is checked out".to_string());
             };
-            let is_used = self.checked_out.contains(branch.as_bytes()) || self.checked_out.iter().any(is_it);
+            let is_used = !uses.is_empty();
             // (a disk of a Mac has one file for both spellings of an accent)
             let is_another = crate::ref_store::meets_another(&self.common, reference, is_listed).unwrap_or(false);
-            return match (is_used, is_another) {
-                (true, _) => Some("branch is currently checked out"),
-                (_, true) => Some("reference already exists, with its accents written in another way"),
-                _ => None,
+            if is_used {
+                return Some("branch is currently checked out".to_string());
+            }
+            if is_another {
+                return Some("reference already exists, with its accents written in another way".to_string());
+            }
+            if is_listed {
+                return None;
+            }
+            // (a new file would answer for a branch that only `packed-refs` has there; Git 2.56.1 lets that happen)
+            return match crate::ref_store::refs::packed_in_place_below(&self.common, self.ids, reference) {
+                Ok(there) => there.first().map(|stored| {
+                    let stored = stored.strip_prefix("refs/heads/").unwrap_or(stored);
+                    format!("a branch named '{stored}' already exists there, and '{branch}' cannot have a file of its own beside it")
+                }),
+                Err(error) => Some(format!("it is not known whether another branch has this name: {error}")),
             };
         }
         // these belong to one worktree, and the connection goes to the repository
         let own = ["refs/bisect/", "refs/worktree/", "refs/rewritten/"].iter().any(|own| reference.starts_with(own));
         (self.instead.is_some() && (own || !reference.starts_with("refs/")))
-            .then_some("Simple Git Desktop does not push to a reference of one worktree")
+            .then(|| "Simple Git Desktop does not push to a reference of one worktree".to_string())
     }
 }
 
 /// The branches in use in any worktree of `target`, one whose folder is missing included, or why that can't be told.
-fn checked_out_in(target: &Repository) -> std::result::Result<HashSet<Vec<u8>>, String> {
+fn checked_out_in(target: &Repository) -> std::result::Result<UsedBranches, String> {
     let worktrees = target.commondir().join("worktrees");
     let said = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
     match std::fs::read_dir(&worktrees) {
@@ -705,7 +716,7 @@ fn checked_out_in(target: &Repository) -> std::result::Result<HashSet<Vec<u8>>, 
             }
         }
     }
-    Ok(used_branches(target, true, UsesOf::Head).map_err(|error| error.to_string())?.into_keys().collect())
+    used_branches(target, true, UsesOf::Head).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

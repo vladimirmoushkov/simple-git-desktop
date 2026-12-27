@@ -77,6 +77,8 @@ pub struct SyncCardViewModel {
     reading: bool,
     show_reading: bool,
     failed: bool,
+    /// The last reading found the repository busy: it is read again with the next refresh.
+    was_busy: bool,
     content: SyncCardContent,
     request: Option<Task<()>>,
     cancel: Option<Cancel>,
@@ -114,6 +116,7 @@ impl SyncCardViewModel {
             reading: false,
             show_reading: false,
             failed: false,
+            was_busy: false,
             content: SyncCardContent::empty(),
             request: None,
             cancel: None,
@@ -252,6 +255,13 @@ impl SyncCardViewModel {
         }
     }
 
+    /// A refresh is done: an open card whose reading found the repository busy reads again.
+    pub fn read_again_if_busy(&mut self, cx: &mut Context<Self>) {
+        if self.was_busy && self.is_open && !self.reading {
+            self.load(cx);
+        }
+    }
+
     // ------------------------------------------------------------------ open, close, read
 
     fn show(&mut self, cx: &mut Context<Self>) {
@@ -330,9 +340,14 @@ impl SyncCardViewModel {
         let generation = self.workspace.read(cx).generation();
         let (git, location) = (session.git.clone(), session.location.clone());
         let read = self.read.clone();
+        let seam = self.workspace.read(cx).busy_readings();
+        self.was_busy = false;
         let job = cx.background_spawn({
             let cancel = cancel.clone();
-            crate::threading::guarded_read(async move { read(&git, &location, needs, generation, &cancel) })
+            crate::threading::guarded_read(async move {
+                seam.check("card")?;
+                read(&git, &location, needs, generation, &cancel)
+            })
         });
         self.request = Some(cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -356,6 +371,17 @@ impl SyncCardViewModel {
                             return;
                         }
                         log::debug!("reading the sync card failed: {error:#}");
+                        if sgd_core::busy(&error).is_some() {
+                            // (what fits the status stays; else the rows go on saying that they are read)
+                            this.was_busy = true;
+                            this.failed = false;
+                            this.reading = false;
+                            this.stop(Delay::ReadingNote);
+                            this.show_reading = true;
+                            this.rebuild(cx);
+                            this.workspace.update(cx, |workspace, cx| workspace.read_again_later(cx));
+                            return;
+                        }
                         this.failed = true;
                     }
                 }

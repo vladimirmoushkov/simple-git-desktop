@@ -13,8 +13,9 @@ use super::endpoint::{self, Place};
 use super::fetch::MOST_AT_ONCE;
 use super::folder::{self, Folder};
 use super::http::Client;
+use super::locks;
 use super::net::Net;
-use super::outgoing::Outgoing;
+use super::outgoing::{self, Outgoing};
 use super::send::{self, Count, Wanted};
 use super::settings;
 use super::ssh_sign_in::{Asker, Reached, SignIns};
@@ -50,11 +51,15 @@ pub(crate) struct Uploads {
     without: RefCell<BTreeSet<String>>,
     /// Both the question what the server lacks and the uploads go with the same sign-in.
     sign_ins: SignIns,
+    /// The server was asked for the locked files, and is asked again in the next run: an upload may take long.
+    verifies_locks: Cell<bool>,
 }
 
 /// The push that is about to send pointers.
 pub(crate) struct Pushes<'a> {
     pub remote: &'a str,
+    /// The old and the new value of each reference.
+    pub updates: &'a [(Oid, Oid)],
     /// Where it goes, after `insteadOf` and `pushInsteadOf`.
     pub address: &'a str,
     /// The commit whose `.lfsconfig` counts.
@@ -105,12 +110,19 @@ impl Uploads {
         git: &Git,
         repo: &Repository,
         config: &Config,
-        mut files: Vec<Outgoing>,
         pushes: &Pushes<'_>,
         cancel: &Cancel,
     ) -> Result<()> {
+        let lfsconfig = lfsconfig_of(repo, pushes.tip);
+        let own = lfsconfig.as_ref().ok().and_then(|text| text.as_deref());
+        let may_verify_locks = settings::may_verify_locks(config, own);
+        // (nothing but the pointers of the new commits is read, and mostly there are none)
+        let (mut files, changed) = outgoing::pointers(repo, pushes.remote, pushes.updates, may_verify_locks, cancel)?;
         files.retain(|file| !self.settled.borrow().contains(&file.pointer.oid));
-        if files.is_empty() {
+        let is_done = files.is_empty();
+        let looks_at_locks =
+            || self.verifies_locks.get() || may_verify_locks && locks::any_lockable(git, repo, pushes.tip, &changed);
+        if is_done && !looks_at_locks() {
             return Ok(());
         }
         let mut sizes: HashMap<String, (u64, String)> = HashMap::new();
@@ -126,8 +138,7 @@ impl Uploads {
         let mut seen = HashSet::new();
         files.retain(|file| seen.insert(file.pointer.oid.clone()));
 
-        let lfsconfig = lfsconfig_of(repo, pushes.tip)
-            .map_err(|reason| refused("Git LFS", format!("{reason}. Nothing was pushed.")))?;
+        let lfsconfig = lfsconfig.map_err(|reason| refused("Git LFS", format!("{reason}. Nothing was pushed.")))?;
         let place = endpoint::place(Way::Up, config, lfsconfig.as_deref(), pushes.remote, Some(pushes.address))?;
         let Some(place) = place else {
             let why = "It is not known where the large files of this remote are. Nothing was pushed.";
@@ -142,32 +153,49 @@ impl Uploads {
                 ),
             ))
         };
-        if let Some(name) = settings::other_transfer(config) {
+        if let Some(name) = settings::other_transfer(config).filter(|_| !is_done) {
             return not_yet(name, "sends them in another way");
         }
-        if let Some(name) = settings::other_store(config) {
+        if let Some(name) = settings::other_store(config).filter(|_| !is_done) {
             return not_yet(name.to_string(), "keeps them in another folder");
         }
         let store = Store::of(repo.commondir());
         let (host, not_taken, lacking, to) = match place {
             Place::Server(endpoint) => {
-                if let Some(name) = settings::verifies_locks(config, lfsconfig.as_deref(), &endpoint.url)? {
-                    return not_yet(name, "asks to look first whether somebody has locked them");
+                let verifies = |url: &str| settings::verifies_locks(config, lfsconfig.as_deref(), url);
+                let mut verifies_locks = verifies(&endpoint.url)?;
+                if is_done && !verifies_locks {
+                    return Ok(());
                 }
                 let asker = Asker { git, repo, profile: pushes.profile, key: pushes.key.clone(), cancel };
                 let reached = self.sign_ins.reached(endpoint, Way::Up, asker.over_ssh(Way::Up))?;
+                verifies_locks |= verifies(&reached.endpoint.url)?;
                 let git_dir = repo.path().to_path_buf();
                 let open = || Ok(Repository::open(&git_dir)?.config()?);
                 let net = Net::new(git, cancel);
                 let client = Client::new(git, &open, pushes.remote, &reached.endpoint, &net)?;
                 let client = client.that_sends().signed_in(&reached);
-                let asked = send::ask(&client, &store, &files, pushes.reference, cancel);
+                let locked = match verifies_locks {
+                    true => {
+                        self.verifies_locks.set(true);
+                        let may_change = || outgoing::may_change(repo, pushes.remote, pushes.updates, cancel);
+                        locks::verify(&client, pushes.reference, cancel, may_change, |locked| {
+                            outgoing::changes_to(repo, pushes.remote, pushes.updates, locked, cancel)
+                        })
+                    }
+                    false => Ok(()),
+                };
+                let asked = locked.and_then(|()| match is_done {
+                    true => Ok(None),
+                    false => send::ask(&client, &store, &files, pushes.reference, cancel).map(Some),
+                });
                 client.stop();
                 cancel.check()?;
-                let asked = asked?;
+                let Some(asked) = asked? else { return Ok(()) };
                 (client.host().to_string(), asked.refused, asked.lacking, To::Server(reached, asked.wanted))
             }
             // (nobody locks a file there, and git-lfs pushes whatever `lfs.locksverify` says)
+            Place::Folder(_) if is_done => return Ok(()),
             Place::Folder(address) => {
                 let (path, shown) = folder::of_address(git, repo, config, &address)?;
                 let there = Folder::open(&path, &shown)

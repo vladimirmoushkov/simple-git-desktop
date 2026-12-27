@@ -88,10 +88,39 @@ fn the_command_for_the_server_is_one_word_of_ours_the_path_and_the_direction() {
         ("~ann/r", "git-lfs-authenticate '~ann/r' upload"),
         ("a;b", "git-lfs-authenticate 'a;b' upload"),
         ("a\nb", "git-lfs-authenticate 'a\nb' upload"),
+        ("/C:/r.git", "git-lfs-authenticate '/C:/r.git' upload"),
+        ("a+b", "git-lfs-authenticate 'a+b' upload"),
+        ("a!b", "git-lfs-authenticate 'a!b' upload"),
+        ("é", "git-lfs-authenticate 'é' upload"),
+        ("", "git-lfs-authenticate '' upload"),
+        ("/A-z_0/@.git", "git-lfs-authenticate /A-z_0/@.git upload"),
     ] {
         assert_eq!(of(path, Way::Up).unwrap(), wanted);
     }
     assert!(crate::network_refused(&of("-x", Way::Up).unwrap_err()).is_some());
+}
+
+/// Only the server's word about this command leads to https in silence. Everything else is a reason that the person hears.
+#[test]
+fn a_command_that_is_missing_is_told_from_everything_else() {
+    for (words, is_missing) in [
+        ("sh: 1: git-lfs-authenticate: not found", true),
+        ("bash: line 1: git-lfs-authenticate: command not found", true),
+        ("zsh:1: command not found: git-lfs-authenticate", true),
+        ("git-lfs-authenticate: Command not found.", true),
+        ("exec: git-lfs-authenticate: No such file or directory", true),
+        ("'git-lfs-authenticate' is not recognized as an internal or external command,", true),
+        ("Welcome\nfatal: unrecognized command 'git-lfs-authenticate '/r.git' upload'", true),
+        ("Unknown command", true),
+        ("ssh: line 4: env: command not found\nwords of the program", false),
+        ("sh: 1: env: not found", false),
+        ("git-lfs-authenticate: repository not found", false),
+        ("git-lfs-authenticate /r.git: not allowed", false),
+        ("command not found: ssh", false),
+        ("", false),
+    ] {
+        assert_eq!(names_no_command(words), is_missing, "{words}");
+    }
 }
 
 #[test]

@@ -482,6 +482,58 @@ struct Settings {
     algorithm: Algorithm,
 }
 
+/// What decides how a merge goes, read once before its first step: also the merges of merge bases, however many they are,
+/// follow what was set then. (Each attributes file is read when a file is asked for that it may name, and not again.)
+struct Rules<'a> {
+    /// See [`compute_without`].
+    skip: &'a [&'a str],
+    route: Route,
+    settings: Settings,
+    drivers: Drivers,
+    attributes: MergeAttributes<'a>,
+    /// How the conflicts of merge bases are marked.
+    style: super::merge_state::Style,
+    /// [`MOST_MARKED_LEVELS`], or fewer in a test.
+    most_marked_levels: usize,
+}
+
+impl<'a> Rules<'a> {
+    fn read(
+        repo: &'a Repository,
+        skip: &'a [&'a str],
+        route: Route,
+    ) -> Result<std::result::Result<Rules<'a>, Refusal>> {
+        let settings = match read_settings(repo, skip) {
+            Ok(settings) => settings,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(Rules {
+            skip,
+            route,
+            settings,
+            drivers: Drivers::read(repo)?,
+            attributes: MergeAttributes::new(repo),
+            style: super::merge_state::conflict_style(repo),
+            most_marked_levels: MOST_MARKED_LEVELS,
+        }))
+    }
+
+    /// Whether libgit2, which has just merged and reads these for itself, still finds what the merge began with: for the
+    /// files of `paths`, and with `renames` for a search of moved files.
+    fn are_libgit2s(&self, repo: &Repository, paths: &BTreeSet<Vec<u8>>, renames: bool) -> Result<bool> {
+        let now = Drivers::read(repo)?;
+        Ok((&now.default, now.broken) == (&self.drivers.default, self.drivers.broken)
+            && (!renames
+                || read_settings(repo, self.skip)
+                    .is_ok_and(|settings| settings.rename_limit == self.settings.rename_limit))
+            && (self.skip.contains(&"attributes")
+                || paths.iter().all(|path| match self.attributes.of(path) {
+                    Ok(_) => self.attributes.of_both(path).is_ok(),
+                    Err(_) => true,
+                })))
+    }
+}
+
 /// A Git boolean: `Some` for the spellings Git knows, `None` for anything else.
 fn git_bool(value: &str) -> Option<bool> {
     match value {
@@ -2406,18 +2458,22 @@ fn compute_inner(
         Some(base) => vec![base],
         None => merge_bases(repo, &[ours, theirs])?,
     };
+    if bases.is_empty() {
+        return Ok(refuse("unrelated", "the two histories have no commit in common"));
+    }
+    let rules = match Rules::read(repo, skip, route)? {
+        Ok(rules) => rules,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     let tree = |id: Oid| -> Result<Tree<'_>> { Ok(repo.find_object(id, None)?.peel_to_tree()?) };
     let base = match bases.as_slice() {
-        [] => return Ok(refuse("unrelated", "the two histories have no commit in common")),
         [one] => tree(*one)?,
-        several => {
-            match merged_bases(repo, several, [&Tip::Commit(ours), &Tip::Commit(theirs)], skip, route, cancel)? {
-                Ok(tree) => tree,
-                Err(refusal) => return Ok(Err(refusal)),
-            }
-        }
+        several => match merged_bases(repo, several, [&Tip::Commit(ours), &Tip::Commit(theirs)], &rules, cancel)? {
+            Ok(tree) => tree,
+            Err(refusal) => return Ok(Err(refusal)),
+        },
     };
-    let mut answer = compute_trees(repo, bases, [&base, &tree(ours)?, &tree(theirs)?], skip, route)?;
+    let mut answer = compute_trees(repo, bases, [&base, &tree(ours)?, &tree(theirs)?], &rules)?;
     if let Ok(computed) = &mut answer {
         computed.meetings.their_commit = Some(theirs);
     }
@@ -2426,7 +2482,11 @@ fn compute_inner(
 
 /// The best common ancestors of the first commit and a merge of the others.
 fn merge_bases(repo: &Repository, commits: &[Oid]) -> Result<Vec<Oid>> {
-    match repo.merge_bases_many(commits) {
+    found_bases(repo.merge_bases_many(commits))
+}
+
+fn found_bases(found: std::result::Result<git2::oid_array::OidArray, git2::Error>) -> Result<Vec<Oid>> {
+    match found {
         Ok(bases) => Ok(bases.iter().copied().collect()),
         Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(Vec::new()),
         Err(error) => Err(error.into()),
@@ -2448,11 +2508,12 @@ fn merged_bases<'r>(
     repo: &'r Repository,
     bases: &[Oid],
     tips: [&Tip; 2],
-    skip: &[&str],
-    route: Route,
+    rules: &Rules<'_>,
     cancel: &Cancel,
 ) -> Result<std::result::Result<Tree<'r>, Refusal>> {
     let mut levels = Vec::new();
+    // (each search meets the commits of the ones before it)
+    let mut search = repo.merge_base_search()?;
     match Level::new(repo, bases, tips)? {
         Ok(level) => levels.push(level),
         Err(refusal) => return Ok(Err(refusal)),
@@ -2467,12 +2528,12 @@ fn merged_bases<'r>(
             return base.map(Ok).ok_or_else(|| anyhow::anyhow!("no merge bases"));
         };
         if let Some(base) = base.take()
-            && let Err(refusal) = level.merge_next(repo, &base, depth, skip, route)?
+            && let Err(refusal) = level.merge_next(repo, &base, depth, rules)?
         {
             return Ok(Err(refusal));
         }
         if let Some(next) = level.orders[level.turn].get(level.done.len()).copied() {
-            level.below = merge_bases(repo, &[&[next][..], &level.done].concat())?;
+            level.below = found_bases(search.many(&[&[next][..], &level.done].concat()))?;
             match level.below.as_slice() {
                 [] => {
                     return Ok(refuse(
@@ -2509,6 +2570,10 @@ fn merged_bases<'r>(
 /// The most levels of merge bases below which a conflict is marked: the markers grow by two with each, and their length is a
 /// number of 16 bits. (Clean merges have any number of levels.)
 const MOST_MARKED_LEVELS: usize = 30_000;
+
+fn changed_meanwhile<T>() -> std::result::Result<T, Refusal> {
+    refuse("settings: changed", "the settings or an attributes file changed while the merge was made; try again")
+}
 
 fn tree_of(repo: &Repository, commit: Oid) -> Result<Tree<'_>> {
     Ok(repo.find_commit(commit)?.tree()?)
@@ -2551,12 +2616,11 @@ impl<'r> Level<'r> {
         repo: &'r Repository,
         base: &Tree<'r>,
         depth: usize,
-        skip: &[&str],
-        route: Route,
+        rules: &Rules<'_>,
     ) -> Result<std::result::Result<(), Refusal>> {
         let next = self.orders[self.turn][self.done.len()];
         let below = std::mem::take(&mut self.below);
-        let answer = compute_trees(repo, below, [base, &self.merged, &tree_of(repo, next)?], skip, route)?;
+        let answer = compute_trees(repo, below, [base, &self.merged, &tree_of(repo, next)?], rules)?;
         let made_tree = match answer {
             Ok(computed) if computed.is_clean() => match computed.write_tree(repo) {
                 Ok(written) => written,
@@ -2565,16 +2629,16 @@ impl<'r> Level<'r> {
                 }
                 Err(error) => return Err(error),
             },
-            Ok(_) if depth > MOST_MARKED_LEVELS => {
+            Ok(_) if depth > rules.most_marked_levels => {
                 return Ok(refuse(
                     "criss-cross: too many levels",
                     format!(
-                        "they were merged into each other before, more than {MOST_MARKED_LEVELS} times in a row, and conflict \
-                         there"
+                        "they were merged into each other before, more than {} times in a row, and conflict there",
+                        rules.most_marked_levels
                     ),
                 ));
             }
-            Ok(computed) => match conflicting_bases(repo, &computed, depth as u16)? {
+            Ok(computed) => match conflicting_bases(repo, &computed, depth as u16, rules)? {
                 Ok(tree) => tree,
                 Err(refusal) => return Ok(Err(refusal)),
             },
@@ -2719,14 +2783,18 @@ fn orders_by_date(mut dated: Vec<(i64, Oid)>) -> Option<Vec<Vec<Oid>>> {
 /// with its markers, which is what Git takes as the base above. Only where the text of regular files conflicts. Git has a
 /// rule of its own for each of the others (the version of the base below for a deleted, a binary or a replaced file, new
 /// names for a move): those are refused.
-fn conflicting_bases(repo: &Repository, computed: &Computed, depth: u16) -> Result<std::result::Result<Oid, Refusal>> {
+fn conflicting_bases(
+    repo: &Repository,
+    computed: &Computed,
+    depth: u16,
+    rules: &Rules<'_>,
+) -> Result<std::result::Result<Oid, Refusal>> {
     let refused = |path: &[u8], what: &str| {
         Ok(refuse(
             "criss-cross: bases conflict",
             format!("they were merged into each other before, and in those merges '{}' {what}", path_text(path)),
         ))
     };
-    let mut rules: Option<ContentRules<'_>> = None;
     for path in &computed.conflicts {
         if computed
             .moves
@@ -2743,16 +2811,7 @@ fn conflicting_bases(repo: &Repository, computed: &Computed, depth: u16) -> Resu
         if stages.iter().any(|entry| entry.stage == 0 || kind_of(entry.mode) != 0) {
             return refused(path, "conflicts and is not a file on every side");
         }
-        let way = match computed.way(path) {
-            Some(known) => Ok(known),
-            None => {
-                if rules.is_none() {
-                    rules = Some(ContentRules::read(repo)?);
-                }
-                rules.as_ref().map_or(Ok(BuiltIn::Text), |rules| rules.way(path))
-            }
-        };
-        match way {
+        match rules.attributes.of(path).map(|setting| BuiltIn::of(&setting, rules.drivers.default.as_deref())) {
             Ok(BuiltIn::Binary) => return refused(path, "conflicts and is not merged as text"),
             Ok(BuiltIn::Text | BuiltIn::Union) => {}
             Err(why) => return refused(path, &format!("conflicts, and its attributes cannot be read: {why}")),
@@ -2770,8 +2829,7 @@ fn conflicting_bases(repo: &Repository, computed: &Computed, depth: u16) -> Resu
         return refused(path, &format!("conflicts, and {file} sets conflict-marker-size, which is not followed here"));
     }
     let labels = Labels::for_bases(depth, computed.bases.first().copied(), computed.bases.len() > 1, 7);
-    let style = super::merge_state::conflict_style(repo);
-    Ok(Ok(super::integrate::worked_tree(repo, computed, &labels, style, "merge")?.tree))
+    Ok(Ok(super::integrate::worked_tree(repo, computed, &labels, rules.style, "merge")?.tree))
 }
 
 /// The merge of two trees with the tree of their merge base; `bases` are the commits that one is made from.
@@ -2779,15 +2837,14 @@ fn compute_trees(
     repo: &Repository,
     bases: Vec<Oid>,
     trees: [&Tree<'_>; 3],
-    skip: &[&str],
-    route: Route,
+    rules: &Rules<'_>,
 ) -> Result<std::result::Result<Computed, Refusal>> {
-    if route == Route::Changed
-        && let Some(answer) = compute_reading(repo, &bases, trees, skip, route, true)?
+    if rules.route == Route::Changed
+        && let Some(answer) = compute_reading(repo, &bases, trees, rules, true)?
     {
         return Ok(answer);
     }
-    compute_reading(repo, &bases, trees, skip, route, false)?
+    compute_reading(repo, &bases, trees, rules, false)?
         .ok_or_else(|| anyhow::anyhow!("the merge was not answered with every folder read"))
 }
 
@@ -2797,14 +2854,13 @@ fn compute_reading(
     repo: &Repository,
     bases: &[Oid],
     [base_tree, our_tree, their_tree]: [&Tree<'_>; 3],
-    skip: &[&str],
-    route: Route,
+    rules: &Rules<'_>,
     whole: bool,
 ) -> Result<Option<std::result::Result<Computed, Refusal>>> {
-    let settings = match read_settings(repo, skip) {
-        Ok(settings) => settings,
-        Err(refusal) => return Ok(Some(Err(refusal))),
-    };
+    let Rules { skip, route, settings, drivers, attributes, .. } = rules;
+    let route = *route;
+    // (the answers are listed in the result: those of the merge of other trees do not belong there)
+    attributes.known.borrow_mut().clear();
     // (what that setting does depends on files in every folder that changed: see `refuse_renormalized_changes`)
     if whole && settings.renormalize {
         return Ok(None);
@@ -2815,8 +2871,6 @@ fn compute_reading(
             "the setting merge.renormalize is on, and they were merged into each other before",
         )));
     }
-    let drivers = Drivers::read(repo)?;
-    let attributes = MergeAttributes::new(repo);
     let trees = [base_tree, our_tree, their_tree];
     // The two sides first: the checks of case and submodules read only what changed from them. A side that cannot
     // be read is refused as before, after the checks that came first then (they read every folder).
@@ -2882,7 +2936,7 @@ fn compute_reading(
         })
         .map(|(path, _)| path.clone())
         .collect();
-    if let Err(refusal) = refuse_attribute_of(&drivers, &attributes, &by_content, &at_their_name, settings.renormalize)
+    if let Err(refusal) = refuse_attribute_of(drivers, attributes, &by_content, &at_their_name, settings.renormalize)
         && !skip.contains(&refusal.reason)
     {
         return Ok(Some(Err(refusal)));
@@ -2897,7 +2951,7 @@ fn compute_reading(
         )));
     }
     if settings.renormalize
-        && let Err(refusal) = refuse_renormalized_changes(repo, &attributes, &trees, &mine, &theirs_side)
+        && let Err(refusal) = refuse_renormalized_changes(repo, attributes, &trees, &mine, &theirs_side)
         && !skip.contains(&refusal.reason)
     {
         return Ok(Some(Err(refusal)));
@@ -2906,7 +2960,7 @@ fn compute_reading(
         Ok(found) => found,
         Err(refusal) => return Ok(Some(Err(refusal))),
     };
-    if let Err(refusal) = meetings.check(repo, &attributes, drivers.default.as_deref()) {
+    if let Err(refusal) = meetings.check(repo, attributes, drivers.default.as_deref()) {
         return Ok(Some(Err(refusal)));
     }
     if settings.renames && settings.directory_renames {
@@ -2937,7 +2991,7 @@ fn compute_reading(
             theirs: &theirs_side,
             opens,
             algorithm: settings.algorithm,
-            attributes: &attributes,
+            attributes,
             default: drivers.default.is_some() || drivers.broken,
         };
         merge.settle_opened_folders(settings.renames);
@@ -2985,6 +3039,9 @@ fn compute_reading(
     if !skip.contains(&"attributes") {
         for path in &by_content {
             if let Err(why) = attributes.of_both(path) {
+                if MergeAttributes::new(repo).of(path) != attributes.of(path) {
+                    return Ok(Some(changed_meanwhile()));
+                }
                 return Ok(Some(refuse("attributes", format!("how '{}' is to be merged: {why}", path_text(path)))));
             }
         }
@@ -2999,6 +3056,9 @@ fn compute_reading(
     let mut options = settings.algorithm.merge_options();
     options.find_renames(detect_renames).rename_threshold(50);
     let mut index = repo.merge_trees(base_tree, our_tree, their_tree, Some(&options))?;
+    if !rules.are_libgit2s(repo, &by_content, detect_renames)? && !skip.contains(&"settings: changed") {
+        return Ok(Some(changed_meanwhile()));
+    }
     added_with_two_modes(&mut index, &mine, &theirs_side)?;
     if !lifted.is_empty()
         && (index.has_conflicts() || lifted.iter().any(|l| l.2))
@@ -3130,6 +3190,46 @@ mod tests {
         ] {
             assert_eq!(count(ties), expected, "{ties:?}");
         }
+    }
+
+    /// A conflict of merge bases deeper than its markers can be counted is refused by name; one level less is marked. (The limit
+    /// is the test's: Git itself merges 30,000 levels, which take long to make.)
+    #[test]
+    fn a_conflict_of_merge_bases_below_the_deepest_marked_level_is_refused() {
+        let root = std::env::temp_dir().join(format!("simplegit-markedlevels-{}", crate::revisions::unique_name()));
+        let repo = Repository::init(&root).unwrap();
+        let commit = |text: &str, parents: &[Oid], when: i64| {
+            let who = git2::Signature::new("A", "a@example.com", &git2::Time::new(1_700_000_000 + when, 0)).unwrap();
+            let files = BTreeMap::from([("f".to_string(), (0o100644, repo.blob(text.as_bytes()).unwrap()))]);
+            let tree = repo.find_tree(write_tree(&repo, &files)).unwrap();
+            let parents: Vec<_> = parents.iter().map(|id| repo.find_commit(*id).unwrap()).collect();
+            repo.commit(None, &who, &who, "c", &tree, &parents.iter().collect::<Vec<_>>()).unwrap()
+        };
+        let root_commit = commit("0\n", &[], 0);
+        let mut tips = [commit("x\n", &[root_commit], 1), commit("y\n", &[root_commit], 2)];
+        // three levels of two bases each, and the bases of every level conflict
+        for level in 1..=3 {
+            let [a, b] = tips;
+            tips = [
+                commit(&format!("x{level}\n"), &[a, b], 3 * level),
+                commit(&format!("y{level}\n"), &[b, a], 3 * level + 1),
+            ];
+        }
+        let merged = |most_marked_levels: usize| {
+            let rules = Rules { most_marked_levels, ..Rules::read(&repo, &[], Route::configured()).unwrap().unwrap() };
+            let bases = merge_bases(&repo, &tips).unwrap();
+            assert_eq!(bases.len(), 2);
+            let tips = tips.map(Tip::Commit);
+            let tree = merged_bases(&repo, &bases, [&tips[0], &tips[1]], &rules, &Cancel::new()).unwrap()?;
+            let blob = tree.get_name("f").unwrap().to_object(&repo).unwrap().peel_to_blob().unwrap();
+            Ok::<_, Refusal>(String::from_utf8(blob.content().to_vec()).unwrap())
+        };
+        assert!(merged(3).unwrap().starts_with("<<<<<<<<< Temporary merge branch 1\n"));
+        let refused = merged(2).unwrap_err();
+        assert_eq!(refused.reason, "criss-cross: too many levels");
+        assert!(refused.detail.contains("more than 2 times in a row"), "{}", refused.detail);
+        drop(repo);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Twin A of S6 phase 1: `side()`, built from the changed walk, against the side libgit2's tree diff gives (the code

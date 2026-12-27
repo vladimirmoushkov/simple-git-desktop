@@ -65,8 +65,10 @@ fn by_us(git: &Git, checkout: &Path) -> Shown {
 
 fn branches_in_use(checkout: &Path) -> anyhow::Result<Vec<String>> {
     let repo = git2::Repository::open(checkout)?;
-    let mut names: Vec<String> =
-        used_branches(&repo, true, UsesOf::Head)?.into_keys().map(|name| String::from_utf8(name).unwrap()).collect();
+    let mut names: Vec<String> = used_branches(&repo, true, UsesOf::Head)?
+        .names()
+        .map(|name| String::from_utf8(name.to_vec()).unwrap())
+        .collect();
     names.sort();
     Ok(names)
 }
@@ -289,7 +291,7 @@ fn a_branch_whose_name_is_not_utf8_is_in_use() {
     std::fs::write(admin(&fixture, &fixture.side).join("HEAD"), head).unwrap();
     let repo = git2::Repository::open(&fixture.repo).unwrap();
     let used = used_branches(&repo, true, UsesOf::Head).unwrap();
-    assert!(used.contains_key(b"gr\xf6sse".as_slice()), "{:?}", used.keys());
+    assert!(used.names().any(|name| name == b"gr\xf6sse"), "{:?}", used.names().collect::<Vec<_>>());
 }
 
 // ----------------------------------------------------------------------------------------------- operation in progress

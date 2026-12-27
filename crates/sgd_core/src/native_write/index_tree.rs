@@ -12,7 +12,7 @@ use crate::Cancel;
 use crate::cache_tree::{MAX_DEPTH, Node, Nodes, parse};
 use crate::file_mode;
 use crate::object_id::Format;
-use git2::{Error, Index, IndexViews, ObjectType, Odb, OdbObject, Oid, Repository};
+use git2::{Error, Index, IndexViews, ObjectType, Odb, OdbLookupFlags, OdbObject, Oid, Repository};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -749,7 +749,9 @@ impl Walk<'_> {
         self.fits &= right == complete && node.is_some_and(|node| node.folders() == made.folders);
         // (as Git: a file whose object is missing ends the write where its folder's tree is made, and is not looked at
         // where the tree is known; a submodule's commit is never looked at)
-        let there = self.odb.exists(id);
+        // (a tree that is written needs no look for packs that came just now: at worst it is stored twice. Where the index is
+        // right about it, and that decides whether the files are looked at, there is one)
+        let there = self.odb.exists_ext(id, OdbLookupFlags::NO_REFRESH) || (right && self.odb.exists(id));
         // (those of a folder that is not remembered were looked at before)
         if remembered.is_some() && !(right && there) {
             let mut files = entries.iter().filter(|entry| !entry.path[cut..].contains(&b'/') && entry.mode != GITLINK);
@@ -1033,6 +1035,60 @@ mod tests {
             assert_ne!(write(&repo, &mut index, false).unwrap(), id);
         });
         done.unwrap().join().unwrap();
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// A tree that the index is right about counts as stored when it is in a pack that came just now: its files are not looked at.
+    #[test]
+    fn a_remembered_tree_in_a_pack_that_came_just_now_is_there() {
+        let folder = std::env::temp_dir().join(format!("simplegit-new-pack-{}", crate::revisions::unique_name()));
+        {
+            let (made, repo) = (Repository::init(folder.join("made")), Repository::init(folder.join("used")));
+            let (made, repo) = (made.unwrap(), repo.unwrap());
+            let ids = Format::of(&repo).unwrap();
+            let time = git2::IndexTime::new(0, 0);
+            let mut index = ids.new_index().unwrap();
+            index
+                .add(&git2::IndexEntry {
+                    ctime: time,
+                    mtime: time,
+                    dev: 0,
+                    ino: 0,
+                    mode: 0o100644,
+                    uid: 0,
+                    gid: 0,
+                    file_size: 0,
+                    id: made.blob(b"text\n").unwrap(),
+                    flags: 0,
+                    flags_extended: 0,
+                    path: b"f".to_vec(),
+                })
+                .unwrap();
+            let id = write(&made, &mut index, false).unwrap();
+            let mut pack = made.packbuilder().unwrap();
+            pack.insert_object(id, None).unwrap();
+            let mut bytes = git2::Buf::new();
+            pack.write_buf(&mut bytes).unwrap();
+            // the store is open when the pack comes, which has the tree and not its file
+            let odb = repo.odb().unwrap();
+            assert!(!odb.exists(id));
+            let other = Repository::open(repo.path()).unwrap();
+            let other = other.odb().unwrap();
+            let mut writer = other.packwriter().unwrap();
+            std::io::Write::write_all(&mut writer, &bytes).unwrap();
+            writer.commit().unwrap();
+            assert!(!odb.exists_ext(id, OdbLookupFlags::NO_REFRESH), "fixture: the pack is known already");
+
+            let remembered = index.tree_cache().unwrap();
+            let nodes = whole(&remembered, ids).unwrap();
+            let mut views = index.views().unwrap();
+            let entries = entries_of(&mut views);
+            let mut tree = TreeOf::new(&entries, 0);
+            assert!(tree.next_folder(|_| true).is_ok_and(|folder| folder.is_none()));
+            let making = Making { name: b"", node: Some(nodes.root()), made: tree, below: Vec::new(), complete: true };
+            let mut walk = Walk { repo: &repo, ids, odb: &odb, fits: true };
+            assert_eq!(walk.end(making).ok().map(|made| made.id), Some(id));
+        }
         let _ = std::fs::remove_dir_all(folder);
     }
 

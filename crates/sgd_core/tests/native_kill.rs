@@ -363,7 +363,7 @@ fn folders_that_stay(scene: &Scene, is_final: bool) -> Vec<String> {
     let mut wrong = Vec::new();
     for left in engine.half_made_worktrees(&scene.repo).unwrap() {
         if left.kind == sgd_core::HalfMadeKind::Leftover {
-            match engine.remove_half_made_worktree(&scene.repo, &left.id, &[], false) {
+            match engine.remove_half_made_worktree(&scene.repo, &left.id, &Default::default(), false) {
                 Ok(notes) if notes.is_empty() => {}
                 other => wrong.push(format!("{left:?}: {other:?}")),
             }

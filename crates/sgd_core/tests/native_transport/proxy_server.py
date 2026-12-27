@@ -11,7 +11,7 @@ request that carries one (the scheme only, never the value), so a test can tell 
 With --open-list it asks only for the sign-in of a push. With --cert and --key it speaks TLS itself (an https proxy). With --log-heads every request head goes to `<log>.heads`, one
 JSON list a line: the number of the connection, then the lines as they came (with the sign-in: test values only). With
 --keep-alive a connection stays open after a forwarded request and after a 407; with --close-silently it is closed, and the
-answer does not say so. --map-port FROM:TO sends a fictional name's port
+answer does not say so; with --close-late MS too, that long after the answer. --map-port FROM:TO sends a fictional name's port
 elsewhere, so an address without a port (80, 443) can be served. Forwarded requests get a `Via` line: a server that sees none
 was reached without the proxy.
 Targets are limited to loopback. Names given with --map-host (fictional, e.g. git.example.test) and 127.0.0.2 are
@@ -26,6 +26,7 @@ import socket
 import ssl
 import sys
 import threading
+import time
 
 ARGS = None
 LOCK = threading.Lock()
@@ -189,6 +190,7 @@ def handle_one(conn, number, data):
         if not ARGS.close_silently:
             reply += ["Connection: close"]
         conn.sendall(("\r\n".join(reply) + "\r\n\r\n").encode("latin-1"))
+        time.sleep(ARGS.close_late / 1000)
         conn.close()
         return None
     method, target, _ = first.split(" ", 2)
@@ -243,6 +245,7 @@ def handle_one(conn, number, data):
     conn.sendall(b"\r\n".join(kept) + b"\r\n\r\n" + payload)
     if ARGS.keep_alive:
         return rest
+    time.sleep(ARGS.close_late / 1000)
     conn.close()
     return None
 
@@ -271,6 +274,7 @@ def main():
     p.add_argument("--open-list", action="store_true")
     p.add_argument("--keep-alive", action="store_true")
     p.add_argument("--close-silently", action="store_true")
+    p.add_argument("--close-late", type=float, default=0)
     p.add_argument("--interim", action="store_true")
     ARGS = p.parse_args()
     watch_parent()

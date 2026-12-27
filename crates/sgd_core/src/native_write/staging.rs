@@ -65,6 +65,7 @@ use crate::object_id::Format;
 use crate::other_repository::{self, NotOpened};
 use crate::process::{Decline, busy_error, git_error, unsupported_error};
 use crate::progress::Progress;
+use crate::submodule_folder::SubmoduleFolder;
 use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Index, IndexEntry, IndexTime, ObjectType, Repository, Status, StatusOptions, TreeWalkMode, TreeWalkResult};
@@ -470,10 +471,14 @@ pub struct StageDeletes {
 
 impl std::fmt::Display for StageDeletes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (these, they, files) = match self.files.len() {
+            1 => ("This file is", "it is", "The file"),
+            _ => ("These files are", "they are", "The files"),
+        };
         write!(
             f,
-            "These files are in conflict, outside this sparse checkout, and not in the working folder. Marked as resolved, they \
-             are recorded as deleted.\nNothing was staged yet. The files:"
+            "{these} in conflict, outside this sparse checkout, and not in the working folder. Marked as resolved, {they} \
+             recorded as deleted.\nNothing was staged yet. {files}:"
         )?;
         self.files.iter().try_for_each(|file| write!(f, "\n\t{file}"))
     }
@@ -653,7 +658,7 @@ fn refuse_beyond_link(workdir: &Path, paths: &[String]) -> Result<()> {
     }
 }
 
-/// Git's `die_path_inside_submodule`: a path below a submodule pointer of the index is refused, nothing is staged.
+/// As with `git add`, a path below a submodule pointer of the index is refused, nothing is staged.
 fn refuse_inside_submodule(index: &Index, paths: &[String]) -> Result<()> {
     for path in paths {
         for (at, _) in path.match_indices('/') {
@@ -1161,6 +1166,19 @@ fn junction_files(workdir: &Path, folder: &str, depth: usize, found: &mut Vec<St
     }
 }
 
+/// A junction above a submodule, or in its place, is a folder for the files behind it, but no way to a submodule: the commit
+/// that would be staged is that of another repository, while the patch shows the submodule as deleted. (A symbolic link above
+/// it is refused before, as with Git.) A repository that is no submodule yet is staged as Git for Windows does.
+fn refuse_submodules_behind_a_link(index: &Index, workdir: &Path, paths: &[String]) -> Result<()> {
+    for path in paths {
+        if entries_named(index, path).iter().any(|entry| entry.mode == MODE_GITLINK) {
+            SubmoduleFolder::of(workdir, path)
+                .map_err(|error| git_error(format!("{error:#}; nothing was changed"), 128))?;
+        }
+    }
+    Ok(())
+}
+
 /// The repositories a pointer is staged for, opened before anything is written: one with other object names than this
 /// repository is refused as Git refuses it.
 fn open_embedded<'a>(workdir: &Path, ids: Format, paths: &'a [String]) -> Result<Vec<(&'a str, Repository)>> {
@@ -1206,7 +1224,7 @@ fn refuse_unreadable_head(path: &str, inner: &Repository) -> Result<()> {
     }
 }
 
-/// Git's `add_to_index` of a folder that is a repository: a pointer at its HEAD commit.
+/// What `git add` records for a folder that is a repository: a pointer at its HEAD commit.
 fn stage_pointer(txn: &mut IndexTxn, workdir: &Path, path: &str, inner: &Repository) -> Result<()> {
     let head = inner.head().and_then(|head| head.peel_to_commit()).map_err(|_| {
         // Git 2.56 adds the `unable to index file` line between the two
@@ -1380,6 +1398,7 @@ fn cannot_add(path: &str) -> anyhow::Error {
 
 /// Reads `path`, converts it as Git does and stores the blob (unless it is there). A file that Git does not convert
 /// is streamed into the object store without being held.
+#[allow(clippy::too_many_arguments)]
 fn store_file(
     repo: &Repository,
     workdir: &Path,
@@ -1388,6 +1407,7 @@ fn store_file(
     existing: Option<&IndexEntry>,
     left: bool,
     converter: &Converter,
+    cancel: &Cancel,
 ) -> Result<Added> {
     if left {
         return Ok(Added::LeftToLibgit2);
@@ -1413,7 +1433,7 @@ fn store_file(
                 ),
             ));
         }
-        let id = stream_blob(&odb, &full, meta.len())?;
+        let id = stream_blob(&odb, &full, meta.len(), cancel)?;
         return Ok(Added::Stored(id, Box::new(meta)));
     }
     let bytes = match crate::plain_file::read(&full) {
@@ -1453,19 +1473,89 @@ fn pointer_ahead(file: &Path, size: u64) -> Option<Vec<u8>> {
 }
 
 /// The blob of a large file that is stored as it is: copied in pieces, never held.
-fn stream_blob(odb: &git2::Odb<'_>, file: &Path, len: u64) -> Result<git2::Oid> {
+///
+/// While it is compressed, another thread reads it and looks whether its content is there: that takes much less time, and ends
+/// the writing. (Git looks first, up to its `core.bigFileThreshold`; a new file would wait for it.) What is there is made
+/// young.
+///
+/// Each of the two names only what it has read itself, and that is whole in the store: what the look found there, or what was
+/// written. So the file may change meanwhile. The look is over when this returns or panics: the file is not open then. (Tests:
+/// `native_large_contents`.)
+fn stream_blob(odb: &git2::Odb<'_>, file: &Path, len: u64, cancel: &Cancel) -> Result<git2::Oid> {
     use std::io::{Read, Write};
-    let mut input = crate::plain_file::open(file)?;
-    let mut writer = odb.writer(len as usize, ObjectType::Blob).map_err(|e| super::fatal(&e))?;
-    let mut buffer = vec![0u8; 1024 * 1024];
-    loop {
-        let count = input.read(&mut buffer)?;
-        if count == 0 {
-            break;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let look = |stops: &dyn Fn() -> bool| -> Result<Option<git2::Oid>> {
+        let mut input = crate::plain_file::open(file)?;
+        let mut read = |buffer: &mut [u8]| if stops() { Ok(0) } else { input.read(buffer) };
+        Ok(odb.freshen_content(ObjectType::Blob, len, &mut read).map_err(|e| super::fatal(&e))??)
+    };
+    // (the store could not take it, as on a full disk)
+    let is_stuck = std::cell::Cell::new(false);
+    let stuck = |error: anyhow::Error| {
+        is_stuck.set(true);
+        error
+    };
+    let write = |there: &dyn Fn() -> Option<git2::Oid>| -> Result<git2::Oid> {
+        let mut input = crate::plain_file::open(file)?;
+        let mut writer = odb.writer(len as usize, ObjectType::Blob).map_err(|e| stuck(super::fatal(&e)))?;
+        let mut buffer = vec![0u8; 1024 * 1024];
+        let mut left = len;
+        let changed = || git_error(format!("fatal: '{}' changed while it was read", file.display()), 128);
+        loop {
+            cancel.check()?;
+            if let Some(id) = there() {
+                return Ok(id);
+            }
+            let count = input.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            left = left.checked_sub(count as u64).ok_or_else(changed)?;
+            writer.write_all(&buffer[..count]).map_err(|e| stuck(git_error(format!("fatal: {e}"), 128)))?;
         }
-        writer.write_all(&buffer[..count])?;
+        if left > 0 {
+            return Err(changed());
+        }
+        writer.finalize().map_err(|e| stuck(super::fatal(&e)))
+    };
+    if super::failpoint_armed() {
+        // (a test, which wants one after the other)
+        super::failpoint("stage:hash")?;
+        let there = look(&|| cancel.is_cancelled())?;
+        cancel.check()?;
+        if let Some(id) = there {
+            super::failpoint("stage:found")?;
+            return Ok(id);
+        }
+        super::failpoint("stage:write")?;
+        return write(&|| None);
     }
-    writer.finalize().map_err(|e| super::fatal(&e))
+    struct Over<'a>(&'a AtomicBool);
+    impl Drop for Over<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let (is_over, found) = (AtomicBool::new(false), std::sync::OnceLock::new());
+    std::thread::scope(|scope| {
+        let _over = Over(&is_over); // (also after a panic: the scope waits for the thread)
+        // (what goes wrong there, or no thread to be had, leaves it to the writing)
+        let looking = std::thread::Builder::new().spawn_scoped(scope, || {
+            if let Ok(Some(id)) = look(&|| is_over.load(Ordering::Relaxed) || cancel.is_cancelled()) {
+                let _ = found.set(id);
+            }
+        });
+        let written = write(&|| found.get().copied());
+        if written.is_err() && is_stuck.get() {
+            // (a content that is there needs no room: as with Git, which looks first)
+            let _ = looking.map(|thread| thread.join());
+            cancel.check()?;
+            if let Some(id) = found.get() {
+                return Ok(*id);
+            }
+        }
+        written
+    })
 }
 
 /// Adds the files of `paths`: each is read, converted as Git does and its blob stored by a few worker threads (what
@@ -1550,7 +1640,7 @@ fn add_files(
             }
             let (Way::AsGit(plan) | Way::Large(plan)) = plans[at];
             let outcome = cancel.check().map_err(anyhow::Error::from).and_then(|()| {
-                store_file(repo, workdir, &paths[at], plan, jobs[at].0.as_ref(), jobs[at].1, &converter)
+                store_file(repo, workdir, &paths[at], plan, jobs[at].0.as_ref(), jobs[at].1, &converter, cancel)
             });
             let failed = outcome.is_err();
             *results[at].lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
@@ -1784,6 +1874,7 @@ pub fn stage(
     refuse_inside_submodule(&txn.index, &paths)?;
     let plan = plan_stage(git, location, &txn, &workdir, &paths, cancel)?;
     phase("planned");
+    refuse_submodules_behind_a_link(&txn.index, &workdir, &plan.embedded)?;
     let embedded = open_embedded(&workdir, txn.ids, &plan.embedded)?;
     let (converter, plans) = {
         let names = ConversionNames::new(git, &txn.repo, STAGE)?;

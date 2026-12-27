@@ -128,8 +128,8 @@ fn waiting<'a>(
 ) -> Result<(Vec<Waiting>, Vec<String>)> {
     let (mut found, mut left) = (Vec::new(), Vec::new());
     let Some(workdir) = repo.workdir() else { return Ok((found, left)) };
-    let filemode = Settings::read(repo).filemode;
     let config = repo.config().and_then(|mut config| config.snapshot()).map_err(|error| fatal(&error))?;
+    let filemode = Settings::of(&config).filemode;
     let converter = Converter::from_config(&config).map_err(|reason| unsupported_error(OP, reason))?;
     let rules = FilterCheck::new(git, repo, OP, ReadOrder::FileThenIndex)?;
     // (there a file outside the patterns that is there all the same counts for Git)

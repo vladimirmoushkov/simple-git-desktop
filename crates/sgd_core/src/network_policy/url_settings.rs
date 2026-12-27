@@ -181,6 +181,7 @@ mod tests {
                 name: String::new(),
                 middle: (!pattern.is_empty()).then(|| pattern.as_bytes().to_vec()),
                 value: None,
+                file: None,
             };
             let counting = fitting(patterns.iter().map(setting).collect(), url).into_iter();
             counting.map(|setting| String::from_utf8(setting.middle.unwrap_or_default()).unwrap()).collect()
@@ -304,6 +305,7 @@ mod tests {
                 name: number.to_string(),
                 middle: Some(pattern.as_bytes().to_vec()),
                 value: None,
+                file: None,
             });
             let ours: Option<usize> = fitting(settings.collect(), &url).pop().map(|last| last.name.parse().unwrap());
             chosen += usize::from(theirs.is_some());
@@ -322,8 +324,9 @@ mod tests {
         let whole = b"https://b%6fb:p%77@[::1].*.ex:0443/a%2f/%2e%2e/..//./\xff?q=%41/..#f%";
         for from in 0..whole.len() {
             for to in from..=whole.len() {
-                let setting = Setting { name: String::new(), middle: Some(whole[from..to].to_vec()), value: None };
-                let general = Setting { name: "general".to_string(), middle: None, value: None };
+                let setting =
+                    Setting { name: String::new(), middle: Some(whole[from..to].to_vec()), value: None, file: None };
+                let general = Setting { name: "general".to_string(), middle: None, value: None, file: None };
                 let text = String::from_utf8_lossy(&whole[from..to]).to_string();
                 assert_eq!(fitting(vec![general, setting], &text)[0].name, "general");
             }

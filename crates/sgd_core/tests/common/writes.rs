@@ -493,7 +493,9 @@ pub fn writes() -> Vec<Row> {
             let address = slashed(&on.fixture.sandbox.path(&["library"]));
             done(git.add_submodule(&on.repo, &address, "second", None, None, &Cancel::new()))
         }),
-        after(Scene::with_submodule, "remove_submodule", |git, on| done(git.remove_submodule(&on.repo, "library", 0))),
+        after(Scene::with_submodule, "remove_submodule", |git, on| {
+            done(git.remove_submodule(&on.repo, "library", &Default::default()))
+        }),
         row("apply_speed_up", |git, on| done(git.apply_speed_up(&on.repo, &Cancel::new()))),
         row("remove_speed_up", |git, on| git.remove_speed_up(&on.repo, &Cancel::new())),
         row("turn_off_git_speed_ups", |git, on| git.turn_off_git_speed_ups(&on.repo, &Cancel::new())),

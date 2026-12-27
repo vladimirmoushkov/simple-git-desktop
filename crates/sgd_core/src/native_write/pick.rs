@@ -91,8 +91,10 @@ struct Run<'a> {
     /// Continue or Skip: the sequence is there already.
     continued: bool,
     comment: u8,
-    /// `commit.cleanup` as it was before the first pick: Git asks it once, and what a hook changes counts for the next
-    /// cherry-pick (tests/native_pick_settings.rs).
+    /// As they were before the first pick: who commits and how a message is cleaned Git asks once, and what a hook changes
+    /// counts for the next cherry-pick (tests/native_pick_settings.rs).
+    settings: git2::Config,
+    /// `commit.cleanup` of them.
     cleanup: Option<String>,
     advice: bool,
     created: Vec<Oid>,
@@ -149,12 +151,11 @@ impl<'a> Run<'a> {
         };
         merge_state::refuse_pick_settings(&repo, OP)?;
         // (one state of the settings, for all picks of this run)
-        let config = repo.config()?.snapshot()?;
+        let config = crate::config_value::as_they_are(&repo)?;
         guards::refuse_valueless(&config, OP, &["commit.cleanup", "advice.mergeconflict"])?;
         let cleanup = crate::config_value::bytes(&config, "commit.cleanup").unsupported(OP)?;
         let advice = config.get_bool("advice.mergeConflict").unwrap_or(true);
         let who = identity::reflog_committer(git, &config, None)?;
-        drop(config);
         let mut hooks = HookSet::locate(git, &repo, OP)?;
         hooks.ensure_runnable(OP, &HOOKS)?;
         // a pick that will commit needs a committer date this engine reads: found out now, not after the files are written
@@ -176,6 +177,7 @@ impl<'a> Run<'a> {
             would_sign: false,
             continued: false,
             comment,
+            settings: config,
             // (a value that is not text is a word that is none)
             cleanup: cleanup.and_then(|word| String::from_utf8(word).ok()),
             advice,
@@ -195,7 +197,7 @@ impl<'a> Run<'a> {
 
     /// Finds the settings and the program of the signature: before the first write, like everything that can refuse.
     fn with_signer(mut self, asked: Option<&str>) -> Result<Run<'a>> {
-        self.signer = Signer::for_picks(self.git, &self.repo, asked, OP)?;
+        self.signer = Signer::for_picks(self.git, &self.repo, &self.settings, asked, OP)?;
         Ok(self)
     }
 
@@ -745,13 +747,8 @@ impl<'a> Run<'a> {
         };
         // (a message that is empty then is recorded as well)
         let text = cleaned(&self.repo, &text, self.cleanup())?;
-        let config = self.repo.config()?;
-        let committer = identity::signature(
-            self.git,
-            Role::Committer,
-            &identity::resolve(self.git, &config, None, Role::Committer)?,
-        )?;
-        drop(config);
+        let committer = identity::resolve(self.git, &self.settings, None, Role::Committer)?;
+        let committer = identity::signature(self.git, Role::Committer, &committer)?;
         let tree = self.repo.find_tree(tree_id).map_err(|e| super::fatal(&e))?;
         let parent = self.repo.find_commit(self.head).map_err(|e| super::fatal(&e))?;
         if let (Some(_), Some((original, todo))) = (&self.signer, &self.rest) {

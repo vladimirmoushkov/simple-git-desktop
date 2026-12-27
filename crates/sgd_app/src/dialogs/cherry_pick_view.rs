@@ -48,11 +48,6 @@ impl CherryPickView {
             _subscriptions: subscriptions,
         }
     }
-
-    /// The first control a keyboard user reaches: the options link (the commit rows are not controls).
-    pub fn first_focus(&self) -> Option<FocusHandle> {
-        Some(self.options_toggle.clone())
-    }
 }
 
 impl Render for CherryPickView {

@@ -269,11 +269,11 @@ impl CherryPickDialog {
             )
         } else if self.changed_files == 1 {
             format!(
-                "{files} uncommitted on {target}, staged. Git cherry-picks only over a clean index, so it is stashed first."
+                "{files} uncommitted on {target}, staged. A cherry-pick needs a clean index, so it is stashed first."
             )
         } else {
             format!(
-                "{files} uncommitted on {target}, some of them staged. Git cherry-picks only over a clean index, so they are stashed first."
+                "{files} uncommitted on {target}, some of them staged. A cherry-pick needs a clean index, so they are stashed first."
             )
         })
     }

@@ -67,7 +67,7 @@ pub fn build_body(dialog: &AnyDialog, scroll: &gpui::ScrollHandle, cx: &mut Cont
                         &model,
                         move |_, cx| {
                             let model = reader.read(cx);
-                            confirmation(model.message.clone(), model.target.clone(), None, Palette::get(cx))
+                            confirmation(model.message.clone(), model.target.clone(), None, None, Palette::get(cx))
                         },
                         cx,
                     )
@@ -85,7 +85,8 @@ pub fn build_body(dialog: &AnyDialog, scroll: &gpui::ScrollHandle, cx: &mut Cont
                 move |_, cx| {
                     let model = reader.read(cx);
                     let (message, target, also) = (model.message.clone(), model.target.clone(), model.also.clone());
-                    confirmation(message, target, also, Palette::get(cx))
+                    let also_whole = model.also_whole.clone();
+                    confirmation(message, target, also, also_whole, Palette::get(cx))
                 },
                 cx,
             )
@@ -100,7 +101,8 @@ pub fn build_body(dialog: &AnyDialog, scroll: &gpui::ScrollHandle, cx: &mut Cont
         let reader = model.clone();
         let view = cx.new(|cx| {
             let copy = cx.focus_handle().tab_stop(true);
-            FnBody::new(&model, move |window, cx| message_body(&reader, &copy, window, cx), cx)
+            let toggle = cx.focus_handle().tab_stop(true);
+            FnBody::new(&model, move |window, cx| message_body(&reader, &copy, &toggle, window, cx), cx)
         });
         return Some(DialogBody::plain(view));
     }
@@ -119,7 +121,8 @@ pub fn build_body(dialog: &AnyDialog, scroll: &gpui::ScrollHandle, cx: &mut Cont
     }
     if let Some(model) = dialog.downcast::<CherryPickDialog>() {
         let view = cx.new(|cx| CherryPickView::new(model, cx));
-        return Some(DialogBody::new(view, |view: &CherryPickView, _| view.first_focus()));
+        // No field to fill in: it starts on its primary button.
+        return Some(DialogBody::new(view, |_: &CherryPickView, _| None));
     }
     if let Some(model) = dialog.downcast::<SettingsDialog>() {
         let view = cx.new(|cx| SettingsView::new(model, scroll, cx));

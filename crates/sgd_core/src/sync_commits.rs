@@ -5,7 +5,7 @@ use crate::Git;
 use crate::cancel::{Cancel, invalid_argument};
 use crate::model::*;
 use crate::native::{RangeExclude, ReadRoute};
-use crate::native_write::remote_rules::{Unclear, Upstreams};
+use crate::native_write::remote_rules::Upstreams;
 use anyhow::Result;
 use std::path::Path;
 use std::time::SystemTime;
@@ -74,9 +74,9 @@ impl Git {
         let ids = crate::object_id::Format::of(repo).ok()?;
         let followed = match Upstreams::of_one(repo, &config, ids).of(head.shorthand().ok()?) {
             Ok(followed) => followed,
-            // (the status names the rule)
-            Err(Unclear::Rule { .. }) => None,
-            Err(Unclear::Setting(_)) => return None,
+            // (the status says why)
+            Err(unclear) if unclear.shown().is_some() => None,
+            Err(_) => return None,
         };
         let mut commit = None;
         if let Some(name) = followed {

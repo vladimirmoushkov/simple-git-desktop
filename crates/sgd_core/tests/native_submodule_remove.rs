@@ -8,7 +8,7 @@ mod common;
 mod support;
 
 use sgd_core::native_write::set_failpoint;
-use sgd_core::{Cancel, Git, HalfMadeKind, HalfMadeRefusal, half_made_refusal};
+use sgd_core::{Cancel, Git, HalfMadeKind, HalfMadeRefusal, LostWithSubmodule, half_made_refusal};
 use std::path::{Path, PathBuf};
 use support::*;
 
@@ -145,8 +145,17 @@ fn assert_lines(ours: &[String], right: &[String], label: &str) {
 }
 
 fn remove(git: &Git, dir: &Path, path: &str) -> anyhow::Result<Vec<String>> {
-    let lost = git.count_lost_with_submodule(&location(dir), path)?;
-    git.remove_submodule(&location(dir), path, lost)
+    let lost = git.lost_with_submodule(&location(dir), path)?;
+    git.remove_submodule(&location(dir), path, &lost)
+}
+
+/// All that is lost in the submodule at `path` now, as a person confirms it. (Nothing where it cannot be told.)
+fn all_of(dir: &Path, path: &str) -> LostWithSubmodule {
+    native().lost_with_submodule(&location(dir), path).unwrap_or_default()
+}
+
+fn nothing() -> LostWithSubmodule {
+    LostWithSubmodule::default()
 }
 
 fn by_git(dir: &Path, path: &str) {
@@ -332,12 +341,12 @@ fn what_cannot_be_removed_is_refused_before_anything_changes() {
     for (label, word, before) in cases {
         let t = twins("sub_remove_refused", |_| {});
         before(&t.ours);
-        refused(&t.ours, label, word, || native().remove_submodule(&location(&t.ours), PATH, 100));
+        refused(&t.ours, label, word, || native().remove_submodule(&location(&t.ours), PATH, &all_of(&t.ours, PATH)));
     }
     for lock in [".git/config.lock", ".gitmodules.lock", ".git/modules/first/config.lock"] {
         let t = twins("sub_remove_locked", |_| {});
         std::fs::write(t.ours.join(lock), "").unwrap();
-        refused(&t.ours, lock, ".lock", || native().remove_submodule(&location(&t.ours), PATH, 100));
+        refused(&t.ours, lock, ".lock", || native().remove_submodule(&location(&t.ours), PATH, &all_of(&t.ours, PATH)));
     }
 }
 
@@ -408,9 +417,9 @@ fn an_edit_that_git_was_told_not_to_look_at_counts_as_lost() {
             assert_eq!(count(), 4, "{flag}: the executable bit");
             std::fs::set_permissions(sub.join("touched.txt"), std::fs::Permissions::from_mode(0o644)).unwrap();
         }
-        let word = "3 files would be lost, not 0";
-        refused(&t.ours, flag, word, || engine.remove_submodule(&at, PATH, 0));
-        engine.remove_submodule(&at, PATH, 3).unwrap();
+        let word = "without your consent: ";
+        refused(&t.ours, flag, word, || engine.remove_submodule(&at, PATH, &nothing()));
+        engine.remove_submodule(&at, PATH, &all_of(&t.ours, PATH)).unwrap();
         assert!(!sub.exists());
         // Git lets them go without a word
         git_ok(&t.git, &["rm", "-q", PATH]);
@@ -531,21 +540,22 @@ fn with_gitmodules_outside_nothing_is_removed() {
             std::fs::write(t.ours.join(".gitmodules"), text).unwrap();
         }
         refused(&t.ours, "outside", ".gitmodules is outside the sparse checkout", || {
-            native().remove_submodule(&location(&t.ours), PATH, 100)
+            native().remove_submodule(&location(&t.ours), PATH, &all_of(&t.ours, PATH))
         });
     }
 }
 
-/// A number of changes that was confirmed counts outside as inside, in a submodule of the submodule too.
+/// What was confirmed counts outside as inside, in a submodule of the submodule too.
 #[test]
 fn more_changes_than_were_confirmed_stop_the_removal_outside_too() {
     let t = twins("sub_remove_count_outside", |_| {});
     git_ok(&t.ours, &["sparse-checkout", "set", "--cone", "elsewhere"]);
     write(&t.ours.join(PATH), "o.txt", "edited\n");
+    let first = all_of(&t.ours, PATH);
     write(&t.ours.join(PATH).join("deep/inner"), "i.txt", "edited\n");
-    let remove = |confirmed| native().remove_submodule(&location(&t.ours), PATH, confirmed);
-    refused(&t.ours, "one more, deep inside", "changed since you confirmed: 2 files", || remove(1));
-    remove(2).unwrap();
+    let remove = |confirmed: &LostWithSubmodule| native().remove_submodule(&location(&t.ours), PATH, confirmed);
+    refused(&t.ours, "one more, deep inside", "consent: deep/inner/i.txt.", || remove(&first));
+    remove(&all_of(&t.ours, PATH)).unwrap();
     assert!(!t.ours.join(PATH).exists());
 }
 
@@ -576,13 +586,13 @@ fn a_repository_in_the_submodules_own_folder_is_never_deleted() {
         assert_eq!(git_ok(sub, &["show", "HEAD:mine.txt"]), "mine\n");
     };
     let word = "Move the folder libs/one to a place outside this repository";
-    refused(&t.ours, "removing", word, || native().remove_submodule(&location(&t.ours), PATH, 100));
+    refused(&t.ours, "removing", word, || native().remove_submodule(&location(&t.ours), PATH, &all_of(&t.ours, PATH)));
     let asked = native().stays_with_submodule(&location(&t.ours), PATH, 10, &Cancel::new()).unwrap_err();
     assert!(format!("{asked:#}").contains(word), "{asked:#}");
     holds_all(&sub);
     let moved = t.sb.path("moved");
     std::fs::rename(&sub, &moved).unwrap();
-    native().remove_submodule(&location(&t.ours), PATH, 0).unwrap();
+    native().remove_submodule(&location(&t.ours), PATH, &nothing()).unwrap();
     holds_all(&moved);
     assert_eq!(git_ok(&moved, &["status", "--porcelain", "--ignore-submodules=all"]), "");
     let staged = git_ok(&t.ours, &["diff", "--cached", "--name-status"]);
@@ -688,7 +698,9 @@ fn a_link_on_the_way_is_not_followed() {
     std::fs::rename(t.ours.join("libs"), &away).unwrap();
     std::os::unix::fs::symlink(&away, t.ours.join("libs")).unwrap();
     let there = bytes(&away);
-    refused(&t.ours, "a link", "symbolic link", || native().remove_submodule(&location(&t.ours), PATH, 100));
+    refused(&t.ours, "a link", "symbolic link", || {
+        native().remove_submodule(&location(&t.ours), PATH, &all_of(&t.ours, PATH))
+    });
     assert_eq!(bytes(&away), there);
 }
 
@@ -705,17 +717,74 @@ fn more_changes_than_were_confirmed_stop_the_removal() {
     assert_eq!(count(), 3, "each untracked file, and no ignored one");
     write(&sub.join("deep/inner"), "i.txt", "edited\n");
     assert_eq!(count(), 4, "a file of the submodule inside");
+    let before = all_of(&t.ours, PATH);
     write(&sub.join("deep/inner"), "more.txt", "x\n");
-    let word = "changed since you confirmed";
-    refused(&t.ours, "one more, deep inside", word, || engine.remove_submodule(&at, PATH, 4));
-    engine.remove_submodule(&at, PATH, 5).unwrap();
+    let word = "changed since you confirmed, and this would be lost without your consent: ";
+    refused(&t.ours, "one more, deep inside", word, || engine.remove_submodule(&at, PATH, &before));
+    engine.remove_submodule(&at, PATH, &all_of(&t.ours, PATH)).unwrap();
     assert!(!sub.exists());
     // files in the folder of one that is not checked out
     git_ok(&t.ours, &["submodule", "--quiet", "deinit", "--force", "other"]);
     write(&t.ours, "other/mine/file.txt", "mine\n");
     git_dated_ok(&t.ours, T0 + 20, &["commit", "-q", "-m", "one is gone"]);
-    refused(&t.ours, "not checked out", word, || engine.remove_submodule(&at, "other", 0));
-    engine.remove_submodule(&at, "other", 1).unwrap();
+    refused(&t.ours, "not checked out", word, || engine.remove_submodule(&at, "other", &nothing()));
+    engine.remove_submodule(&at, "other", &all_of(&t.ours, "other")).unwrap();
+}
+
+/// The person agreed to a list of files as they were. Another file is not on it, however many there are, and neither is one of
+/// them that was written once more.
+#[test]
+fn what_was_confirmed_is_a_list_and_no_number() {
+    let t = twins("sub_remove_list", |_| {});
+    let (engine, at, sub) = (native(), location(&t.ours), t.ours.join(PATH));
+    let word = "changed since you confirmed, and this would be lost without your consent: ";
+    write(&sub, "o.txt", "mine\n");
+    let first = all_of(&t.ours, PATH);
+    git_ok(&sub, &["checkout", "-q", "--", "o.txt"]);
+    write(&sub, "same.txt", "another\n");
+    let told = format!("{word}same.txt.");
+    refused(&t.ours, "another file", &told, || engine.remove_submodule(&at, PATH, &first));
+    // the same length, some moments later
+    let (second, before) = (all_of(&t.ours, PATH), sub.join("same.txt").metadata().unwrap().modified().unwrap());
+    while sub.join("same.txt").metadata().unwrap().modified().unwrap() == before {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write(&sub, "same.txt", "written\n");
+    }
+    let told = format!("{word}same.txt (written again).");
+    refused(&t.ours, "written again", &told, || engine.remove_submodule(&at, PATH, &second));
+    // while it is set aside
+    let error = remove_while(&t.ours, 1, "index", |sub| write(sub, "same.txt", "once more\n")).unwrap_err();
+    assert!(format!("{error:#}").contains("consent: same.txt (written again)."), "{error:#}");
+    // what was agreed to and is gone again is no reason to stop
+    write(&sub, "o.txt", "mine\n");
+    let both = all_of(&t.ours, PATH);
+    git_ok(&sub, &["checkout", "-q", "--", "o.txt"]);
+    engine.remove_submodule(&at, PATH, &both).unwrap();
+    assert!(!sub.exists());
+}
+
+/// A file or a link in the place of the submodule inside is on the list like any other: setting the whole folder aside is no
+/// other write to it.
+#[test]
+fn what_stands_in_the_place_of_the_submodule_inside_goes_once_it_is_confirmed() {
+    type Make = fn(&Path);
+    let place = |t: &Twins| t.ours.join(PATH).join("deep/inner");
+    let kinds: &[(&str, Make)] = &[
+        ("a file", |at| std::fs::write(at, "mine\n").unwrap()),
+        #[cfg(unix)]
+        ("a link", |at| std::os::unix::fs::symlink("nowhere", at).unwrap()),
+    ];
+    for (what, make) in kinds {
+        let t = twins("sub_remove_place", |_| {});
+        clear(&place(&t));
+        make(&place(&t));
+        let none = &Default::default();
+        refused(&t.ours, what, "without your consent: deep/inner", || {
+            native().remove_submodule(&location(&t.ours), PATH, none)
+        });
+        native().remove_submodule(&location(&t.ours), PATH, &all_of(&t.ours, PATH)).unwrap();
+        assert!(!t.ours.join(PATH).exists() && set_aside_in(&t.ours).is_empty(), "{what}");
+    }
 }
 
 /// Each step that fails: everything is put back, byte for byte, and Git still works in the submodule and the one in it.
@@ -726,9 +795,10 @@ fn a_step_that_fails_puts_everything_back() {
         let status = |dir: &Path| git_ok(dir, &["status", "--porcelain=v2"]);
         let hit = std::rc::Rc::new(std::cell::Cell::new(false));
         let (seen, name) = (hit.clone(), format!("submodule-remove:{step}"));
+        let lost = all_of(&t.ours, PATH);
         refused(&t.ours, step, "not", || {
             set_failpoint(Some(Box::new(move |at| (at == name).then(|| seen.set(true)).map(|()| false))));
-            let outcome = native().remove_submodule(&location(&t.ours), PATH, 1);
+            let outcome = native().remove_submodule(&location(&t.ours), PATH, &lost);
             set_failpoint(None);
             outcome
         });
@@ -744,9 +814,16 @@ fn set_aside_in(dir: &Path) -> Vec<PathBuf> {
     found.filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("sgd-removed-")).collect()
 }
 
-/// Removes `PATH`, of which `confirmed` files are known to be lost, while `meanwhile` runs at the step. It gets the folder
+/// Removes `PATH`, of which all that is lost was confirmed (`confirmed` files, some of which may be gone again), while `meanwhile` runs at the step. It gets the folder
 /// where it is at that moment.
 fn remove_while(dir: &Path, confirmed: usize, step: &str, meanwhile: fn(&Path)) -> anyhow::Result<Vec<String>> {
+    let gone_again = |n: &usize| dir.join(PATH).join(format!("gone-again-{n}.txt"));
+    let others: Vec<PathBuf> =
+        (all_of(dir, PATH).count()..confirmed).collect::<Vec<_>>().iter().map(gone_again).collect();
+    others.iter().for_each(|file| std::fs::write(file, "x\n").unwrap());
+    let lost = all_of(dir, PATH);
+    assert_eq!(lost.count(), confirmed, "the premise");
+    others.iter().for_each(|file| std::fs::remove_file(file).unwrap());
     let hit = std::rc::Rc::new(std::cell::Cell::new(false));
     let (seen, name, at) = (hit.clone(), format!("submodule-remove:{step}"), dir.to_path_buf());
     set_failpoint(Some(Box::new(move |now| {
@@ -756,7 +833,7 @@ fn remove_while(dir: &Path, confirmed: usize, step: &str, meanwhile: fn(&Path)) 
         }
         None
     })));
-    let outcome = native().remove_submodule(&location(dir), PATH, confirmed);
+    let outcome = native().remove_submodule(&location(dir), PATH, &lost);
     set_failpoint(None);
     assert!(hit.get(), "{step}: the step was not reached");
     outcome
@@ -966,7 +1043,7 @@ fn a_folder_that_cannot_be_deleted_is_named_and_the_removal_is_done() {
     let t = twins("sub_remove_left", |_| {});
     by_git(&t.git, PATH);
     set_failpoint(Some(Box::new(|at| at.starts_with("remove-untracked:sgd-gone-submodule-").then_some(false))));
-    let notes = native().remove_submodule(&location(&t.ours), PATH, 0);
+    let notes = native().remove_submodule(&location(&t.ours), PATH, &nothing());
     set_failpoint(None);
     let notes = notes.unwrap();
     assert!(notes.len() == 1 && !notes[0].contains("shows as untracked"), "{notes:?}");
@@ -976,7 +1053,7 @@ fn a_folder_that_cannot_be_deleted_is_named_and_the_removal_is_done() {
     assert_eq!(left.len(), 1);
     assert!(left[0].join("o.txt").exists() && notes[0].contains(left[0].file_name().unwrap().to_str().unwrap()));
     git_dated_ok(&t.ours, T0 + 20, &["commit", "-q", "-m", "one is gone"]);
-    let next = native().remove_submodule(&location(&t.ours), "other", 0).unwrap();
+    let next = native().remove_submodule(&location(&t.ours), "other", &nothing()).unwrap();
     assert_eq!((next, left[0].exists()), (Vec::new(), false));
 }
 
@@ -990,14 +1067,14 @@ fn a_folder_that_keeps_its_first_name_is_left_to_the_person() {
         set_failpoint(Some(Box::new(move |at| {
             steps[usize::from(renames)..].iter().any(|step| at.starts_with(step)).then_some(false)
         })));
-        let notes = native().remove_submodule(&location(&t.ours), PATH, 0);
+        let notes = native().remove_submodule(&location(&t.ours), PATH, &nothing());
         set_failpoint(None);
         let notes = notes.unwrap();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(notes[0].contains("The next removal tries again"), renames, "{notes:?}");
         assert_eq!(notes[0].contains("the next removal only names it"), !renames, "{notes:?}");
         git_dated_ok(&t.ours, T0 + 20, &["commit", "-q", "-m", "one is gone"]);
-        let next = native().remove_submodule(&location(&t.ours), "other", 0).unwrap();
+        let next = native().remove_submodule(&location(&t.ours), "other", &nothing()).unwrap();
         assert_eq!(next.len(), usize::from(!renames), "{next:?}");
         let name = |path: &Path| path.file_name().unwrap().to_string_lossy().starts_with("sgd-");
         let left =
@@ -1021,7 +1098,7 @@ fn what_a_removal_that_died_at_its_end_leaves_is_deleted_only_when_it_was_final(
             let at = location(&t.ours);
             set_failpoint(Some(Box::new(move |now| now.starts_with(step).then_some(true))));
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                native().remove_submodule(&at, PATH, 0).map(|notes| assert!(notes.is_empty(), "{notes:?}"))
+                native().remove_submodule(&at, PATH, &nothing()).map(|notes| assert!(notes.is_empty(), "{notes:?}"))
             }));
             set_failpoint(None);
             // (a deletion catches it, and says that it was not complete)
@@ -1035,7 +1112,7 @@ fn what_a_removal_that_died_at_its_end_leaves_is_deleted_only_when_it_was_final(
             let real = |path: &Path| std::fs::canonicalize(path).unwrap();
             assert_eq!(real(folder.parent().unwrap()), real(&t.ours.join(".git")), "{step}");
             if by_the_list {
-                let done = native().remove_half_made_worktree(&at, &left[0].id, &[], true);
+                let done = native().remove_half_made_worktree(&at, &left[0].id, &Default::default(), true);
                 match done {
                     Ok(notes) => assert!(is_final && notes.is_empty(), "{step}: {notes:?}"),
                     Err(error) => {
@@ -1046,7 +1123,7 @@ fn what_a_removal_that_died_at_its_end_leaves_is_deleted_only_when_it_was_final(
                 }
             } else {
                 git_dated_ok(&t.ours, T0 + 20, &["commit", "-q", "--allow-empty", "-m", "one is gone"]);
-                let Ok(notes) = native().remove_submodule(&at, "other", 0) else {
+                let Ok(notes) = native().remove_submodule(&at, "other", &nothing()) else {
                     // (stopped before the index: `.gitmodules` is changed, and Git asks for that first)
                     assert_eq!(step, "submodule-remove:index");
                     continue;
@@ -1142,7 +1219,7 @@ fn a_git_folder_on_another_volume_changes_nothing_about_the_removal() {
                     false
                 })
             })));
-            let outcome = native().remove_submodule(&location(&work), PATH, 0);
+            let outcome = native().remove_submodule(&location(&work), PATH, &nothing());
             set_failpoint(None);
             outcome
         });
@@ -1157,7 +1234,7 @@ fn a_git_folder_on_another_volume_changes_nothing_about_the_removal() {
     // a deletion that fails: done, the notice names the folder beside itself, and it is not in the index
     again();
     set_failpoint(Some(Box::new(|at| at.starts_with("remove-untracked:sgd-removed-").then_some(false))));
-    let notes = native().remove_submodule(&location(&work), PATH, 0);
+    let notes = native().remove_submodule(&location(&work), PATH, &nothing());
     set_failpoint(None);
     let notes = notes.unwrap();
     let left = aside(&work.join("libs"));
@@ -1205,7 +1282,7 @@ fn the_only_copy_of_a_git_lfs_content_counts_as_lost() {
     }
     let count = || engine.count_lost_with_submodule(&at, PATH).unwrap();
     assert_eq!(count(), 2, "the submodule's own and the one inside");
-    refused(&t.ours, "not confirmed", "2 files would be lost, not 0", || engine.remove_submodule(&at, PATH, 0));
+    refused(&t.ours, "not confirmed", "consent: ", || engine.remove_submodule(&at, PATH, &nothing()));
     let object = |folder: &Path| {
         let git_dir = PathBuf::from(git_ok(folder, &["rev-parse", "--absolute-git-dir"]).trim());
         git_dir.join("lfs/objects").join(&HELLO[..2]).join(&HELLO[2..4]).join(HELLO)
@@ -1225,9 +1302,9 @@ fn the_only_copy_of_a_git_lfs_content_counts_as_lost() {
     git_ok(&sub, &["config", "lfs.storage", "elsewhere"]);
     let error = format!("{:#}", engine.count_lost_with_submodule(&at, PATH).expect_err("not known"));
     assert!(error.contains("lfs.storage") && error.contains("a.bin"), "{error}");
-    refused(&t.ours, "another store", "lfs.storage", || engine.remove_submodule(&at, PATH, 100));
+    refused(&t.ours, "another store", "lfs.storage", || engine.remove_submodule(&at, PATH, &all_of(&t.ours, PATH)));
     git_ok(&sub, &["config", "--unset", "lfs.storage"]);
-    engine.remove_submodule(&at, PATH, 1).unwrap();
+    engine.remove_submodule(&at, PATH, &all_of(&t.ours, PATH)).unwrap();
     assert!(!sub.exists());
     assert_eq!(std::fs::read_to_string(&own).unwrap(), "hello\n");
 }
@@ -1291,7 +1368,9 @@ fn an_only_copy_counts_whatever_size_its_pointer_names() {
     assert_eq!(git_ok(&sub, &["status", "--porcelain"]), "", "the premise: Git calls them unchanged");
     let lost = || engine.lost_with_submodule(&at, PATH).unwrap().large;
     assert_eq!(lost(), ["extended.bin", "wrong.bin"]);
-    refused(&t.ours, "not confirmed", "would be lost", || engine.remove_submodule(&at, PATH, 0));
+    refused(&t.ours, "not confirmed", "consent: extended.bin, wrong.bin.", || {
+        engine.remove_submodule(&at, PATH, &nothing())
+    });
     let git_dir = PathBuf::from(git_ok(&sub, &["rev-parse", "--absolute-git-dir"]).trim());
     let stored = git_dir.join("lfs/objects").join(&oid[..2]).join(&oid[2..4]).join(oid);
     std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
@@ -1443,9 +1522,10 @@ fn an_edit_that_no_time_tells_is_counted_and_kept() {
         assert_eq!(git_ok(&sub, &["--no-optional-locks", "status", "--porcelain"]), "", "{name}: the premise, Git");
         assert!(engine.status(&location(&sub)).unwrap().changes.is_empty(), "{name}: the premise, ours");
         assert_eq!(engine.count_lost_with_submodule(&at, PATH).unwrap(), 1, "{name}");
-        refused(&t.ours, name, "1 files would be lost, not 0", || engine.remove_submodule(&at, PATH, 0));
+        let word = format!("consent: {}.", Path::new(folder).strip_prefix(PATH).unwrap().join(file).display());
+        refused(&t.ours, name, &word.replace('\\', "/"), || engine.remove_submodule(&at, PATH, &nothing()));
         assert_eq!(std::fs::read_to_string(sub.join(file)).unwrap(), text, "{name}");
-        engine.remove_submodule(&at, PATH, 1).unwrap();
+        engine.remove_submodule(&at, PATH, &all_of(&t.ours, PATH)).unwrap();
         assert!(!sub.exists(), "{name}: confirmed");
     }
 
@@ -1467,12 +1547,12 @@ fn an_edit_that_no_time_tells_is_counted_and_kept() {
     step(&sub.join("a.bin"), &git_dir.join("index"), &edit("HELLO\n"), true);
     assert!(engine.status(&location(&sub)).unwrap().changes.is_empty(), "Git LFS: the premise");
     assert_eq!(engine.count_lost_with_submodule(&at, PATH).unwrap(), 1, "Git LFS");
-    refused(&t.ours, "Git LFS", "1 files would be lost, not 0", || engine.remove_submodule(&at, PATH, 0));
+    refused(&t.ours, "Git LFS", "consent: a.bin.", || engine.remove_submodule(&at, PATH, &nothing()));
     // and one that is edited while the folder is set aside
     write(&sub, "a.bin", "hello\n");
     let error = remove_while(&t.ours, 0, "index", |sub| write(sub, "a.bin", "HELLO\n")).unwrap_err();
     assert!(format!("{error:#}").contains("consent: a.bin."), "Git LFS: {error:#}");
     assert_eq!(std::fs::read_to_string(sub.join("a.bin")).unwrap(), "HELLO\n", "Git LFS");
     write(&sub, "a.bin", "hello\n");
-    assert_eq!(engine.remove_submodule(&at, PATH, 0).unwrap(), Vec::<String>::new(), "Git LFS");
+    assert_eq!(engine.remove_submodule(&at, PATH, &nothing()).unwrap(), Vec::<String>::new(), "Git LFS");
 }

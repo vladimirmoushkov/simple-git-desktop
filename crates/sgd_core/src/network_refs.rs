@@ -1,5 +1,5 @@
-//! Reference updates of the built-in fetch: which local references a fetch changes and why a change is refused
-//! (`fetch.c` of Git: `get_ref_map`, `update_local_ref`, `prune_refs`), and the one atomic transaction that applies
+//! Reference updates of the built-in fetch: which local references a fetch changes and why a change is refused,
+//! as `git fetch` does it, and the one atomic transaction that applies
 //! them. libgit2 only downloads the objects; this is the part that decides what the references become.
 
 use crate::ancestry::Forward;
@@ -395,8 +395,7 @@ pub(crate) fn bad_name(name: &str) -> anyhow::Error {
     crate::process::git_error(format!("error: refusing to update ref with bad name '{}'", name.escape_debug()), 1)
 }
 
-/// What Git says for those that are not; its transaction ends without a change then (`refs.c`,
-/// `transaction_refname_valid`).
+/// What Git says for those that are not; its transaction ends without a change then.
 pub(crate) fn bad_names(updates: &[Update]) -> Option<anyhow::Error> {
     let bad: Vec<String> = updates
         .iter()
@@ -590,7 +589,7 @@ pub(crate) struct Applied {
     /// A plain fetch writes what it can and then fails for the references it refused (a branch that is not a
     /// fast-forward) or could not write (one somebody holds a lock of): the error to return after FETCH_HEAD is written.
     pub rejected: Option<anyhow::Error>,
-    /// One of them was refused by the rules. Git then leaves the remote's HEAD alone (`fetch.c`, `do_fetch`), and follows it
+    /// One of them was refused by the rules. Git then leaves the remote's HEAD alone, and follows it
     /// when references only could not be written.
     pub refused: bool,
 }
@@ -836,8 +835,7 @@ pub(crate) fn apply(
             return Err(half_done(repo, error, &all, deletes));
         }
     }
-    // A reference that is what the remote has takes no part, as in Git (`fetch.c`, `update_local_ref`: it returns before it
-    // adds the update to the transaction): no lock, no write, no line in the reflog.
+    // A reference that is what the remote has takes no part, as in Git: no lock, no write, no line in the reflog.
     let current = Current::read(repo)?;
     let mut unread = Ok(());
     let mut changes = |update: &&Update| match current.id(&update.local) {
@@ -1018,9 +1016,9 @@ fn finish_pruned(repo: &Repository, deletion: Deletion, moves: &[Move<'_>]) -> R
     Ok(())
 }
 
-/// Locks a reference that is to be written. With `leave_out` (a plain fetch) one that is locked by somebody else, or that
-/// another one is in the way of, is left out: the answer is why. Git writes the others then, and fails at the end
-/// (`fetch.c`, `commit_ref_transaction`; `refs.c`, `ref_transaction_maybe_set_rejected`). An atomic fetch stops.
+/// Locks a reference that is to be written. With `leave_out` (a plain fetch) one that is locked by somebody else, or
+/// that another one is in the way of, is left out: the answer is why. Git writes the others then, and fails at the end
+/// of the fetch. An atomic fetch stops.
 fn lock(
     transaction: &mut git2::Transaction<'_>,
     current: &Current<'_>,

@@ -3,7 +3,7 @@
 //! nothing is deleted before the index without the submodule is in place:
 //!
 //! 1. Everything that can refuse is asked first, with `index.lock` and the locks of the configuration files held: what
-//!    Git's two commands refuse, what is inside the folder and not in the number the person confirmed, a repository that
+//!    Git's two commands refuse, what is inside the folder and not in the list the person confirmed, a repository that
 //!    would go with the folder, a link on the way.
 //! 2. The folder is set aside with one rename, into this checkout's Git folder (`sgd-removed-<random>`), or beside itself
 //!    when that is another volume.
@@ -31,6 +31,7 @@ use crate::Git;
 use crate::errors::Decline;
 use crate::kept_commits::{KeptCommits, count_kept_commits, repositories_in};
 use crate::lfs::only_here::{self, Folder};
+use crate::links::is_link;
 use crate::model::{RepositoryLocation, RepositoryStatus};
 use crate::native_write::config_text::{ConfigEdit, remove_sections, unset_all};
 use crate::native_write::index_txn::IndexTxn;
@@ -40,7 +41,7 @@ use crate::native_write::path_rules::is_dot_git_anywhere;
 use crate::native_write::sparse::Rules;
 use crate::native_write::{failpoint, fatal};
 use crate::process::{git_error, unsupported_error};
-use crate::set_aside::{self, has_something, is_link, put_back};
+use crate::set_aside::{self, LostFile, has_something, put_back};
 use crate::submodule_config::{Modules, Recorded, check_submodule_name, name_is_a_safe_folder, recorded_gitmodules};
 use crate::submodule_folder::{Stands, SubmoduleFolder};
 use crate::submodules::submodule_git_directory;
@@ -59,6 +60,8 @@ pub struct LostWithSubmodule {
     /// The unchanged files of Git LFS whose content is nowhere else: the submodule's repository, which stays, does not
     /// have it. Paths from the submodule's folder.
     pub large: Vec<String>,
+    /// All of them as they stood: what the person agrees to is this list, and not how long it is.
+    files: Lost,
 }
 
 /// What stays when a submodule is removed, and holds commits that may be nowhere else.
@@ -83,21 +86,21 @@ impl LostWithSubmodule {
     }
 }
 
-/// Which files are lost, by their paths from the submodule's folder. One that is gone is another than one that is there.
-#[derive(Default)]
+/// Which files are lost.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Lost {
-    changed: Vec<String>,
-    large: Vec<String>,
+    changed: Vec<LostFile>,
+    large: Vec<LostFile>,
 }
 
 impl Lost {
-    fn names(&self) -> impl Iterator<Item = &String> {
+    fn files(&self) -> impl Iterator<Item = &LostFile> {
         self.changed.iter().chain(&self.large)
     }
 
-    /// The names that `before` does not have, or has less often.
-    fn more_than(&self, before: &Lost) -> Vec<String> {
-        set_aside::more_than(self.names(), before.names())
+    /// [`set_aside::beyond`].
+    fn beyond(&self, agreed: &Lost) -> Vec<String> {
+        set_aside::beyond(self.files(), agreed.files())
     }
 }
 
@@ -248,7 +251,7 @@ fn refuse_foreign_repositories(folder: &Path, repository: Option<&Path>, path: &
             return foreign();
         }
         for (entry, meta) in &found {
-            if is_link(entry, meta) {
+            if is_link(meta) {
                 continue;
             }
             if !entry.file_name().is_some_and(|name| is_dot_git_anywhere(&name.to_string_lossy())) {
@@ -283,7 +286,8 @@ impl Git {
         let worktree = checkout.worktree_path.clone().unwrap_or_default();
         let folder = SubmoduleFolder::of(&worktree, &relative)?;
         let lost = self.lost_in("", &mut Look { goes: &folder, repositories: HashMap::new(), set_aside: false })?;
-        Ok(LostWithSubmodule { changed: lost.changed.len(), large: lost.large })
+        let large = lost.large.iter().map(|file| file.name.clone()).collect();
+        Ok(LostWithSubmodule { changed: lost.changed.len(), large, files: lost })
     }
 
     /// Where the repository of the submodule at `path` stays when it is removed, and what is in it that no remote branch has,
@@ -341,13 +345,16 @@ impl Git {
         match folder.symlink_metadata() {
             Err(error) if crate::not_there::is_missing(&error) => return Ok(Lost::default()),
             Err(error) => return Err(cannot_look(folder, &error)),
-            Ok(meta) if !meta.is_dir() || is_link(folder, &meta) => return Ok(changed(vec![inside.to_string()])),
+            Ok(meta) if !meta.is_dir() || is_link(&meta) => {
+                return Ok(changed(vec![LostFile::at(folder, inside.to_string())]));
+            }
             Ok(_) => {}
         }
         if folder.join(".git").symlink_metadata().is_err() {
             // not checked out: Git deletes what is in the folder all the same
             let files = set_aside::files_in(folder).map_err(|(path, error)| cannot_look(&path, &error))?;
-            return Ok(changed(files.iter().map(|file| below(&set_aside::shown(file))).collect()));
+            let lost = files.iter().map(|file| LostFile::at(&folder.join(file), below(&set_aside::shown(file))));
+            return Ok(changed(lost.collect()));
         }
         let unread =
             |why: String| refused(format!("what changed inside {} cannot be counted ({why})", folder.display()));
@@ -374,12 +381,12 @@ impl Git {
             .map_err(unread)?;
         // (a file that cannot be read may be named already; each counts once)
         let unclear = status.unread.iter().map(|unread| &unread.path).filter(|path| !large.contains(path));
-        let shown = |path: &String| match folder.join(path).symlink_metadata() {
-            Ok(_) => below(path),
-            Err(_) => format!("{} (deleted)", below(path)),
+        let shown = |path: &String| match LostFile::at(&folder.join(path), below(path)) {
+            LostFile { name, stands: None } => LostFile { name: format!("{name} (deleted)"), stands: None },
+            there => there,
         };
         let mut lost = changed(own.map(|change| &change.path).chain(unclear).map(shown).collect());
-        lost.large = large.iter().map(|path| below(path)).collect();
+        lost.large = large.iter().map(|path| LostFile::at(&folder.join(path), below(path))).collect();
         // (also one that Git was told not to look at; what is not there counts nothing)
         let index = location.git_directory.join("index");
         let index = self.format_at(&location.git_directory).and_then(|ids| crate::index::read_index(&index, ids));
@@ -396,12 +403,12 @@ impl Git {
     }
 
     /// The native `remove_submodule`; the caller holds the write lock. `confirmed`: what the person was told is lost
-    /// (`count_lost_with_submodule`). The answer is what they should know afterwards.
+    /// (`lost_with_submodule`). The answer is what they should know afterwards.
     pub(crate) fn native_remove_submodule(
         &self,
         checkout: &RepositoryLocation,
         path: &str,
-        confirmed: usize,
+        confirmed: &LostWithSubmodule,
     ) -> Result<Vec<String>> {
         let worktree = checkout
             .worktree_path
@@ -448,7 +455,7 @@ impl Git {
         let declared = match modules_file.symlink_metadata() {
             Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(cannot_look(&modules_file, &error)),
-            Ok(meta) if !meta.is_file() || is_link(&modules_file, &meta) => {
+            Ok(meta) if !meta.is_file() || is_link(&meta) => {
                 return Err(refused(".gitmodules is not a plain file"));
             }
             Ok(_) => {
@@ -470,12 +477,14 @@ impl Git {
         if there {
             refuse_foreign_repositories(&folder, repository.as_deref(), path)?;
             known = self.lost_in("", &mut look)?;
-            let lost = known.names().count();
-            if lost > confirmed {
+            let more = known.beyond(&confirmed.files);
+            if !more.is_empty() {
+                let more: Vec<&str> = more.iter().map(String::as_str).collect();
                 return Err(git_error(
                     format!(
-                        "error: the submodule '{path}' has changed since you confirmed: {lost} files would be \
-                         lost, not {confirmed}. Nothing was changed; look at them and remove it again."
+                        "error: the submodule '{path}' has changed since you confirmed, and this would be lost without your \
+                         consent: {}. Nothing was changed; look at it and remove the submodule again.",
+                        set_aside::named(&more)
                     ),
                     1,
                 ));
@@ -520,7 +529,7 @@ impl Git {
                 .map_err(|error| git_error(format!("fatal: unable to write the index: {error}"), 128))?;
             if let Some((_, aside)) = &done.aside {
                 let mut look = Look { goes: aside, set_aside: true, ..look };
-                refuse_more(path, &self.lost_in("", &mut look)?.more_than(&known))?;
+                refuse_more(path, &self.lost_in("", &mut look)?.beyond(&known))?;
             }
             txn.commit().map_err(|error| fatal(&error))
         })();
@@ -601,7 +610,7 @@ fn own_repository(folder: &Path, git_directory: &Path, path: &str) -> Result<Opt
     match dot_git.symlink_metadata() {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(cannot_look(&dot_git, &error)),
-        Ok(meta) if meta.is_file() && !is_link(&dot_git, &meta) => {}
+        Ok(meta) if meta.is_file() && !is_link(&meta) => {}
         Ok(_) => {
             return Err(refused(format!(
                 "the submodule '{path}' has its repository in its own folder ({path}/.git), so its commits would be \

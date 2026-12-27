@@ -1,5 +1,5 @@
-//! What the references of a repository are now, read once for a whole fetch, as Git's fetch does (`fetch.c`,
-//! `get_ref_map`: one walk over all references into a table). libgit2 looks a reference up by opening its file and then
+//! What the references of a repository are now, read once for a whole fetch, as Git's fetch does
+//! (one walk over all references into a table). libgit2 looks a reference up by opening its file and then
 //! searching `packed-refs`, which for thousands of references that are where they should be is most of a fetch.
 //!
 //! The answer is exactly libgit2's: only a name that surely has no loose file is answered from `packed-refs` here, any
@@ -273,23 +273,27 @@ fn list(repo: &Repository) -> Result<Option<Listed>> {
 
 /// Adds the names of the files below `folder`. `None` when something is there that is neither a folder nor a file.
 fn walk(folder: &Path, prefix: &str, folds: bool, loose: &mut HashSet<String>) -> Option<()> {
-    let entries = match std::fs::read_dir(folder) {
-        Ok(entries) => entries,
-        // (somebody else removed the empty folder meanwhile)
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(()),
-        Err(_) => return None,
-    };
-    for entry in entries {
-        let entry = entry.ok()?;
-        let kind = entry.file_type().ok()?;
-        // a name that is not text is no name anybody asks for here
-        let Some(name) = entry.file_name().to_str().map(|name| format!("{prefix}/{name}")) else { continue };
-        if kind.is_dir() {
-            walk(&entry.path(), &name, folds, loose)?;
-        } else if kind.is_file() {
-            loose.insert(if folds { name.to_lowercase() } else { name });
-        } else {
-            return None;
+    // (a list and no call for each folder: names come from other people, and a stack is small)
+    let mut left = vec![(folder.to_path_buf(), prefix.to_string())];
+    while let Some((folder, prefix)) = left.pop() {
+        let entries = match std::fs::read_dir(folder) {
+            Ok(entries) => entries,
+            // (somebody else removed the empty folder meanwhile)
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        for entry in entries {
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
+            // a name that is not text is no name anybody asks for here
+            let Some(name) = entry.file_name().to_str().map(|name| format!("{prefix}/{name}")) else { continue };
+            if kind.is_dir() {
+                left.push((entry.path(), name));
+            } else if kind.is_file() {
+                loose.insert(if folds { name.to_lowercase() } else { name });
+            } else {
+                return None;
+            }
         }
     }
     Some(())

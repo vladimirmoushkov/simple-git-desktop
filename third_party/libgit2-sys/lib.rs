@@ -1872,6 +1872,8 @@ git_enum! {
     }
 }
 
+pub type git_odb_content_cb = extern "C" fn(*mut c_char, size_t, *mut c_void) -> c_int;
+
 #[repr(C)]
 pub struct git_odb_backend {
     pub version: c_uint,
@@ -3775,6 +3777,13 @@ extern "C" {
         buffer: *const c_char,
         len: size_t,
     ) -> c_int;
+    // Simple Git Desktop: defined in index.c; see README.md, section 119.
+    pub fn git_index__write_into(
+        index: *mut git_index,
+        room: Option<extern "C" fn(size: size_t, payload: *mut c_void) -> *mut c_void>,
+        payload: *mut c_void,
+        written: *mut size_t,
+    ) -> c_int;
     // Simple Git Desktop: defined in index.c; see README.md, section 70.
     pub fn git_index__read_buffer(index: *mut git_index, buffer: *const c_char, len: size_t) -> c_int;
     pub fn git_index__set_path(index: *mut git_index, path: *const c_char, moved: c_int) -> c_int;
@@ -4879,6 +4888,16 @@ extern "C" {
 
     pub fn git_odb_exists(odb: *mut git_odb, oid: *const git_oid) -> c_int;
     pub fn git_odb_exists_ext(odb: *mut git_odb, oid: *const git_oid, flags: c_uint) -> c_int;
+
+    pub fn git_odb_freshen_content(
+        out: *mut git_oid,
+        found: *mut c_int,
+        odb: *mut git_odb,
+        size: git_object_size_t,
+        otype: git_object_t,
+        read_cb: git_odb_content_cb,
+        payload: *mut c_void,
+    ) -> c_int;
 
     pub fn git_odb_refresh(odb: *mut git_odb) -> c_int;
 

@@ -102,7 +102,7 @@ fn refuse_the_place_of_another(repo: &Repository, name: &str, renamed: Option<&s
 }
 
 fn committer(git: &Git, repo: &Repository) -> Result<Ident> {
-    let config = repo.config()?;
+    let config = crate::config_value::as_they_are(repo)?;
     identity::reflog_committer(git, &config, None)
 }
 
@@ -111,7 +111,7 @@ fn symbolic_line(ids: Format, new_branch: &str) -> Vec<u8> {
     format!("{} ref:refs/heads/{new_branch} HEAD\n", ids.zero_hex()).into_bytes()
 }
 
-/// What Git clears after it moves HEAD (`remove_branch_state`): the message and mode of a merge that was never
+/// What Git clears after it moves HEAD: the message and mode of a merge that was never
 /// committed, a squash message, the recorded resolutions' pointer and the `AUTO_MERGE` tree. `ORIG_HEAD`, `FETCH_HEAD`
 /// and `COMMIT_EDITMSG` stay. A merge, cherry-pick or revert in progress has already stopped the move.
 pub(super) fn clear_branch_state(git_dir: &Path) {
@@ -130,7 +130,7 @@ you switch again: choose \"Bring changes\" there to finish.";
 const AUTOSTASH_NOTICE: &str = "Autostash exists; creating a new stash entry. Your changes are safe in the stash. \
 You can run \"git stash pop\" or \"git stash drop\" at any time.";
 
-/// `clear_branch_state`, and what else Git's `remove_branch_state` does: a `MERGE_AUTOSTASH` (the stash a merge with
+/// `clear_branch_state`, and what else Git does then: a `MERGE_AUTOSTASH` (the stash a merge with
 /// `--autostash` made and could not apply again) goes into the stash list as `autostash`, as `git stash store` does,
 /// instead of staying for the next commit to apply to the wrong branch. The sentences Git prints are returned.
 pub(super) fn leave_branch_state(git: &Git, repo: &Repository, hooks: &mut HookSet, cancel: &Cancel) -> Vec<String> {
@@ -317,7 +317,13 @@ pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
         HeadState::Branch { name, .. } => Some(branch_ref(name)),
         _ => None,
     };
-    let follows = new_branch::follows(&repo.config()?, super::format_of(&repo)?, name, current.as_deref(), OP)?;
+    let follows = new_branch::follows(
+        &crate::config_value::as_they_are(&repo)?,
+        super::format_of(&repo)?,
+        name,
+        current.as_deref(),
+        OP,
+    )?;
     let target = branch_ref(name);
     let lock = HeadLock::take(&repo, OP)?;
     lock.verify(&head)?;
@@ -399,7 +405,8 @@ fn point_unborn_head(
 
 /// The commit of the branch's upstream; None where it has none, or that is gone.
 fn upstream_of(repo: &Repository, name: &str, operation: &str) -> Result<Option<Oid>> {
-    let config = repo.config()?;
+    // (its remote, its name there and the rules of that remote belong together)
+    let config = crate::config_value::as_they_are(repo)?;
     let followed = Upstreams::of_one(repo, &config, super::format_of(repo)?).of(name);
     // (not "it has none": the branch would be compared with HEAD instead, and can be lost)
     let followed = followed.map_err(|why| unsupported_error(operation, format!("{why}; nothing was changed")))?;
@@ -1077,7 +1084,7 @@ fn resolve_target(repo: &Repository, name: &str) -> Result<Target> {
         return Ok(Target::Local { id });
     }
     let invalid = || git_error(format!("fatal: invalid reference: {name}"), 128);
-    let config = repo.config()?;
+    let config = crate::config_value::as_they_are(repo)?;
     if config.get_bool("checkout.guess") == Ok(false) {
         return Err(invalid());
     }

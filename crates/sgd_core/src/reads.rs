@@ -15,7 +15,7 @@ use std::path::Path;
 /// `--ignore-submodules=dirty`: a submodule whose recorded commit moved is still a change, but Git does not run a
 /// status inside each submodule (seconds per large submodule); `has_changes_inside` reads that afterwards.
 /// `status.showUntrackedFiles=all` (for this command only): Git uses the untracked cache for `--untracked-files=all`
-/// only when the configured mode is "all" too (dir.c, validate_untracked_cache). It is not set on the recursive read:
+/// only when the configured mode is "all" too. It is not set on the recursive read:
 /// Git passes `-c` options on to the status it runs inside each submodule.
 pub fn status_arguments(submodule_content: bool) -> &'static [&'static str] {
     if submodule_content {

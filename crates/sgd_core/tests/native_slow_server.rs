@@ -361,8 +361,12 @@ impl CredentialStore for Saved {
         Ok((service == self.0).then(|| StoredCredential { username: USER.into(), secret: self.1.into() }))
     }
 
-    fn list(&self, _: &str) -> Result<Vec<(String, StoredCredential)>, String> {
+    fn names(&self, _: &str) -> Result<Vec<(String, String)>, String> {
         Ok(Vec::new())
+    }
+
+    fn read(&self, _: &str, _: &str) -> Result<Option<StoredCredential>, String> {
+        Ok(None)
     }
 }
 

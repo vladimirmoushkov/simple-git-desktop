@@ -62,6 +62,7 @@ pub mod path_removal;
 pub mod path_rules;
 pub mod pick;
 mod present;
+mod proved_trees;
 pub mod refresh;
 pub(crate) mod remote_rules;
 pub mod rewrite;

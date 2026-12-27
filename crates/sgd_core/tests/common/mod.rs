@@ -6,7 +6,10 @@
 #![allow(dead_code)]
 
 pub mod cache_tree;
+#[cfg(windows)]
+pub mod marked;
 pub mod no_ssh;
+pub mod oracle;
 
 use sgd_core::Git;
 use std::path::{Path, PathBuf};

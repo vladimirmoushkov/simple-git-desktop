@@ -1,4 +1,4 @@
-//! Signed commits: the person's own signing program, as Git runs it (Git 2.56.1: gpg-interface.c, commit.c).
+//! Signed commits: the person's own signing program, as Git 2.56.1 runs it.
 //!
 //! [`Signer::prepare`] reads every setting and finds the program before the caller writes anything. [`create_commit`]
 //! makes the commit's bytes, has them signed and writes the object only after a good signature: a program that fails, a
@@ -186,10 +186,17 @@ fn invalid(setting: &str, value: &str) -> anyhow::Error {
 
 impl Signer {
     /// The signer that `commit.gpgSign` asks for; None when it is off. Nothing was written yet when this refuses.
-    pub(crate) fn from_config(git: &Git, repo: &Repository, operation: &str) -> Result<Option<Signer>> {
-        let config = repo.config()?;
-        match config_value::flag(&config, "commit.gpgSign").unsupported(operation)? {
-            Some(true) => Signer::prepare(git, repo, &config, None, operation).map(Some),
+    ///
+    /// `config`: a snapshot, for all of them belong together: Git takes them before the operation's first hook
+    /// (tests/native_settings_one_state.rs).
+    pub(crate) fn of_settings(
+        git: &Git,
+        repo: &Repository,
+        config: &git2::Config,
+        operation: &str,
+    ) -> Result<Option<Signer>> {
+        match config_value::flag(config, "commit.gpgSign").unsupported(operation)? {
+            Some(true) => Signer::prepare(git, repo, config, None, operation).map(Some),
             _ => Ok(None),
         }
     }
@@ -199,12 +206,13 @@ impl Signer {
     pub(crate) fn for_picks(
         git: &Git,
         repo: &Repository,
+        config: &git2::Config,
         asked: Option<&str>,
         operation: &str,
     ) -> Result<Option<Signer>> {
         match asked {
-            Some(key) => Signer::prepare(git, repo, &repo.config()?, Some(key), operation).map(Some),
-            None => Signer::from_config(git, repo, operation),
+            Some(key) => Signer::prepare(git, repo, config, Some(key), operation).map(Some),
+            None => Signer::of_settings(git, repo, config, operation),
         }
     }
 
@@ -710,8 +718,8 @@ impl Place {
         }
     }
 
-    /// A path of a setting (`interpolate_path`). None: it is optional and not there. `real`: links in the home folder
-    /// are followed.
+    /// A path of a setting (the type `pathname` of git-config(1)). None: it is optional and not there. `real`: links in
+    /// the home folder are followed.
     fn expanded(&self, value: &str, real: bool) -> std::result::Result<Option<String>, String> {
         // (`user.signingKey` is no path setting: it has no such prefix)
         let (value, optional) = match value.strip_prefix(":(optional)") {

@@ -97,7 +97,7 @@ fn own_worktree_value(
     Ok(value)
 }
 
-/// The folder an absolute or relative `core.worktree` names as Git reports it (`strbuf_realpath`): links are followed,
+/// The folder an absolute or relative `core.worktree` names as Git reports it: links are followed,
 /// every other part is spelled as written, which on a disk that ignores capitals need not be the disk's spelling. None
 /// when a link cannot be read or they go in a circle.
 #[cfg(unix)]

@@ -91,9 +91,14 @@ fn a_submodule_pointer_is_shown_in_commits_and_staged_changes() {
     repo.run(&["commit", "--quiet", "-m", "add it back"]);
     repo.run(&["update-index", "--cacheinfo", &pointer(&second)]);
     staged(&repo, "pointer moved", &repo.request(DiffKind::Index, "libs/sub"), Expect::Match);
-    // A repository that ignores submodule changes prints nothing for them: not this route's answer.
+    // A repository that ignores submodule changes prints nothing for them. The lists of the working folder show the row
+    // all the same, so it has its text (the other words, and Git beside them: tests/native_ignored_submodules.rs).
+    let request = repo.request(DiffKind::Index, "libs/sub");
+    let text = || try_staged_patch(&repo.git, &repo.location(), &request, &Purpose::display(&repo.git)).unwrap();
+    let before = text();
     repo.config("diff.ignoreSubmodules", "all");
-    staged(&repo, "diff.ignoreSubmodules=all", &repo.request(DiffKind::Index, "libs/sub"), Expect::NotHandled(false));
+    assert!(repo.command_route(&request).is_empty());
+    assert!(!before.is_empty() && text() == before);
 }
 
 // @@section P3

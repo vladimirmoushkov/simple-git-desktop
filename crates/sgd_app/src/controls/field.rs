@@ -120,6 +120,7 @@ pub fn text_field(input: &Entity<TextInput>, mono: bool, window: &Window, cx: &A
         .when(mono, |d| d.font_family(crate::assets::MONO_FONT).text_size(px(12.5)))
         .when(!mono, |d| d.text_size(px(13.)))
         .child(input.clone())
+        .children(focused.then(crate::kit::reveal))
 }
 
 /// A thin overlay scroll thumb for a scrolling `div` (not draggable); nothing while the content fits. Put it beside

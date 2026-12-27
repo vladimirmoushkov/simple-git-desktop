@@ -30,6 +30,7 @@
 //! removed again.
 
 use crate::lfs::only_here::{self, Folder};
+use crate::links::is_link;
 use crate::model::{RepositoryLocation, Worktree};
 use crate::native_ignore::IgnoreAnswer;
 use crate::native_worktrees::{
@@ -59,7 +60,7 @@ const WORDING: Wording = Wording {
     ..Wording::REMOVE_WORKTREE
 };
 
-/// What the disk has at a path, looked at without following a link, a junction or any other reparse point.
+/// What the disk has at a path, looked at without following a link or a junction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Missing,
@@ -74,7 +75,7 @@ fn see(path: &Path) -> Kind {
     match std::fs::symlink_metadata(path) {
         Err(error) if crate::not_there::is_absent(&error) => Kind::Missing,
         Err(_) => Kind::Unreadable,
-        Ok(meta) if worktree_writer::is_link(&meta, path) => Kind::Link,
+        Ok(meta) if is_link(&meta) => Kind::Link,
         Ok(meta) if meta.is_dir() => Kind::Dir,
         Ok(_) => Kind::File,
     }
@@ -186,7 +187,7 @@ pub(crate) fn remove(
     remove_registration(git, location, &ctx, found, submodules_go)
 }
 
-/// Git's `validate_worktree` for a worktree whose folder is there: the `.git` file must be a file that points back to
+/// What Git checks of a worktree whose folder is there: the `.git` file must be a file that points back to
 /// the registration.
 fn validate(ctx: &Context, found: &Registered, location: &RepositoryLocation, folder: &Path) -> Result<()> {
     let dotgit = format!("{}/.git", found.path);
@@ -231,7 +232,8 @@ fn validate(ctx: &Context, found: &Registered, location: &RepositoryLocation, fo
     Ok(())
 }
 
-/// Git's `check_clean_worktree`: `git status --porcelain` says nothing (ignored files do not count).
+/// Git removes a worktree without `--force` only when `git status --porcelain` says nothing there (ignored files do not
+/// count).
 fn refuse_unclean(git: &Git, folder: &Path, arg: &str) -> Result<()> {
     let opened = git.open(folder)?;
     // The app's status lists untracked files whatever `status.showUntrackedFiles` says (Git would not look for them
@@ -999,8 +1001,8 @@ fn remove_everything(folder: &Path) -> Result<()> {
 
 // ------------------------------------------------------------------------------------------- the registration
 
-/// `delete_git_dir` and `delete_worktrees_dir_if_empty`. A reader of ours may still hold a file in the entry for a
-/// moment (Windows): another try after a short wait, about two seconds at most.
+/// Deletes the registration, and the folder `worktrees` when it was the last. A reader of ours may still hold a file in
+/// the entry for a moment (Windows): another try after a short wait, about two seconds at most.
 fn remove_registration(
     git: &Git,
     location: &RepositoryLocation,

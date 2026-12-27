@@ -190,8 +190,12 @@ impl CredentialStore for Empty {
         Ok(None)
     }
 
-    fn list(&self, _: &str) -> Result<Vec<(String, StoredCredential)>, String> {
+    fn names(&self, _: &str) -> Result<Vec<(String, String)>, String> {
         Ok(Vec::new())
+    }
+
+    fn read(&self, _: &str, _: &str) -> Result<Option<StoredCredential>, String> {
+        Ok(None)
     }
 }
 

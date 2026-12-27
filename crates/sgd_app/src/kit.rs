@@ -12,6 +12,38 @@ use gpui::{
 use crate::assets::UI_FONT;
 use crate::palette::Palette;
 
+/// A wish to bring the control the keyboard just moved to into sight: its scrolled body asks, and the control, painted
+/// between the body's two ends, answers with where it is.
+#[derive(Default)]
+pub struct Reveal {
+    pub wanted: bool,
+    pub inside: bool,
+    pub found: Option<Bounds<Pixels>>,
+}
+
+impl Global for Reveal {}
+
+/// A child of the focused control's (relative) box: says where the control is, when that was asked.
+pub fn reveal() -> impl IntoElement {
+    canvas(
+        |bounds, _, cx| {
+            // (whole, not cut to what shows: the keyboard test compares it with the body)
+            crate::views::probe::UiBounds::of(cx).record("dialog:focused".into(), bounds);
+            if let Some(reveal) = cx.try_global::<Reveal>()
+                && reveal.wanted
+                && reveal.inside
+            {
+                cx.global_mut::<Reveal>().found = Some(bounds);
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 /// Lucide icon paths (served by `assets::Assets`).
 pub mod ic {
     pub const REPOSITORY: &str = "icons/folder-git-2.svg";

@@ -271,7 +271,7 @@ pub(crate) fn index_stamp(path: &Path) -> Option<IndexStamp> {
     Some(IndexStamp { length, modified: metadata.modified().ok()?, changed, number, end })
 }
 
-/// Git's "offset" varint (varint.c): big-endian groups of seven bits with an implicit +1 per continuation.
+/// The "offset encoding" of gitformat-pack(5): big-endian groups of seven bits with an implicit +1 per continuation.
 pub(crate) fn read_offset_varint(data: &[u8], offset: &mut usize) -> Option<u64> {
     let mut value = (*data.get(*offset)? & 0x7F) as u64;
     loop {

@@ -357,10 +357,13 @@ impl TitleBar {
         // Escape and a choice give the focus back to the chip that opens this flyout (C#: `SelectorFlyout` on
         // `Closed`), unless something took it meanwhile (the dialog an action opened). A chip that cannot be used
         // now leaves it to the window.
+        let chip = &self.chip_focus[flyout.kind as usize];
+        let target = if self.can_open(flyout.kind, cx) { chip } else { &self.return_focus }.clone();
         if flyout.view.holds_focus(window, cx) {
-            let chip = &self.chip_focus[flyout.kind as usize];
-            let target = if self.can_open(flyout.kind, cx) { chip } else { &self.return_focus }.clone();
             window.focus(&target, cx);
+        } else if crate::dialogs::modal_open(cx) {
+            // The dialog remembers a place in this flyout, which is gone now.
+            cx.set_global(crate::dialogs::ReturnFocusInstead(Some(target)));
         }
         cx.notify();
     }

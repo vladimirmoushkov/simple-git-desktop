@@ -1,7 +1,6 @@
-//! `git submodule init`, `update --init --recursive`, `update --recursive` and `sync --recursive` without a Git program,
-//! for a submodule that is not in the working folder yet (and for the ones that are, as long as nothing in their
-//! folder has to change). What these commands write is decided by Git's own code (`submodule--helper.c`), and is
-//! reproduced here, in Git's order:
+//! `git submodule init`, `update --init --recursive`, `update --recursive` and `sync --recursive` without a Git
+//! program, for a submodule that is not in the working folder yet (and for the ones that are, as long as nothing in
+//! their folder has to change). What these commands write is decided by Git, and is reproduced here, in Git's order:
 //!
 //! 1. `init` writes `submodule.<name>.active`, then `.url` (a relative address resolved against the remote of the
 //!    superproject), then `.update`, each only when it is not set yet. A failure leaves what was written, as Git does.
@@ -547,7 +546,8 @@ impl Git {
         Ok(())
     }
 
-    /// Git's `is_submodule_active`: `submodule.<name>.active` when set, else whether the address is configured.
+    /// Whether a submodule is active (gitsubmodules(7)): `submodule.<name>.active` when set, else whether the address
+    /// is configured.
     pub(crate) fn is_active(config: &Config, name: &str) -> bool {
         match config.get_bool(&format!("submodule.{name}.active")) {
             Ok(value) => value,
@@ -556,7 +556,7 @@ impl Git {
         }
     }
 
-    /// `branch.<HEAD>.remote` of the repository, else `origin` (Git's `get_default_remote`).
+    /// `branch.<HEAD>.remote` of the repository, else `origin`.
     fn default_remote_of(repo: &Repository, config: &Config) -> config_value::Read<String> {
         let Ok(head) = repo.find_reference("HEAD") else { return Ok("origin".to_string()) };
         let Some(branch) = head.symbolic_target_bytes().and_then(|target| target.strip_prefix(b"refs/heads/")) else {
@@ -569,7 +569,7 @@ impl Git {
         Ok(remote.filter(|remote| !remote.is_empty()).unwrap_or_else(|| "origin".to_string()))
     }
 
-    /// Git's `resolve_relative_url(rel, up_path)`: against the address of the default remote, or, without one, against
+    /// A relative address resolved as Git does it: against the address of the default remote, or, without one, against
     /// this folder (and Git says so).
     pub(crate) fn resolve_relative(
         location: &RepositoryLocation,
@@ -924,8 +924,8 @@ keep out of the folder '{0}', remove the folder, and initialize the submodule ag
         Ok(())
     }
 
-    /// `git checkout -q <commit>` in the populated submodule, after a fetch when it does not have the commit (Git's
-    /// `update_submodule`). Nothing is done when HEAD is there already.
+    /// `git checkout -q <commit>` in the populated submodule, after a fetch when it does not have the commit. Nothing
+    /// is done when HEAD is there already.
     fn bring_to(
         &self,
         nested: &RepositoryLocation,
@@ -961,7 +961,7 @@ keep out of the folder '{0}', remove the folder, and initialize the submodule ag
         .map_err(|error| unable_to_check_out(error, commit, path))
     }
 
-    /// Git's `init_submodule` for one path.
+    /// `git submodule init` for one path.
     fn init_one(&self, location: &RepositoryLocation, repo: &Repository, modules: &Modules, link: &Link) -> Result<()> {
         let missing = |modules: &Modules| {
             git_error(

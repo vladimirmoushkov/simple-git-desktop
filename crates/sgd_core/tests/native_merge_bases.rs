@@ -1648,7 +1648,7 @@ fn a_setting_that_changes_between_the_merges_of_the_bases_does_not_count() {
     let cases: [(&str, Set<'_>, Set<'_>, bool); 6] = [
         ("conflict style", ("merge.conflictstyle", "diff3"), ("merge.conflictstyle", "merge"), false),
         ("a setting that is refused", ("merge.renames", "true"), ("merge.renames", "no such value"), false),
-        ("merge.default", ("merge.default", "text"), ("merge.default", "union"), true),
+        ("merge.default", ("merge.default", "text"), ("merge.default", "union"), false),
         (".gitattributes", (".gitattributes", "d/f merge\n"), (".gitattributes", "d/f merge=union\n"), true),
         ("info/attributes", (INFO, "d/f merge\n"), (INFO, "d/f merge=union\n"), true),
         ("a first attribute", (INFO, "other merge\n"), (INFO, "d/f merge=union\n"), false),

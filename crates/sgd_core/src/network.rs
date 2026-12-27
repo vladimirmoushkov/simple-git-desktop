@@ -36,6 +36,15 @@ fn refuse_a_place_that_is_not_text(path: &Path) -> Result<()> {
     ))
 }
 
+/// What to say about an http address that carries a password, or (`password` false) a query: neither is kept in a remote.
+pub fn address_with_a_secret(password: bool) -> &'static str {
+    if password {
+        "Leave the password out of the address. The app asks for it when the server does."
+    } else {
+        "Leave everything from \"?\" on out of the address."
+    }
+}
+
 /// Plain or with progress: the two C# overload families share their steps.
 #[derive(Clone, Copy)]
 enum Flavour<'a> {
@@ -614,7 +623,7 @@ impl Git {
             && matches!(url.scheme.as_str(), "http" | "https")
             && (url.user_info.contains(':') || !url.query.is_empty())
         {
-            return Err(invalid_argument("Enter the repository URL and sign in through Git Credential Manager."));
+            return Err(invalid_argument(address_with_a_secret(url.user_info.contains(':'))));
         }
         let path = full_path(directory);
         let parent = path.parent().ok_or_else(|| invalid_argument("Choose a parent folder."))?.to_path_buf();

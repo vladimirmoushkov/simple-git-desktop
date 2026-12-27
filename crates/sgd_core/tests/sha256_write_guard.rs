@@ -208,6 +208,16 @@ fn reads() -> Vec<Row> {
         row("history_command", |git, on| done(git.history_command(&on.repo, &on.id("main"), 0, 50))),
         row("history_search_page", |git, on| done(git.history_search_page(&on.repo, &on.id("main"), "merge", 0, 50))),
         row("commit_files", |git, on| done(git.commit_files(&on.repo, &on.id("main"), None))),
+        row("commit_files_to_keep", |git, on| done(git.commit_files_to_keep(&on.repo, &on.id("main"), None))),
+        row("compare_commits", |git, on| {
+            done(git.compare_commits(&on.repo, &on.id("main"), &on.id("side"), &Cancel::new()))
+        }),
+        row("list_changed_files", |git, on| {
+            done(git.list_changed_files(&on.repo, &on.id("main"), &on.id("side"), &Cancel::new()))
+        }),
+        row("list_commits_without", |git, on| {
+            done(git.list_commits_without(&on.repo, &on.id("main"), &on.id("side"), 0, 50, 50, &Cancel::new()))
+        }),
         row("commit_files_command", |git, on| done(git.commit_files_command(&on.repo, &on.id("main"), None))),
         row("read_inventory", |git, on| done(git.read_inventory(&on.repo, None))),
         row("try_read_inventory", |git, on| {
@@ -355,6 +365,7 @@ fn submodule_reads() -> Vec<Row> {
                 head: Some(head),
                 branch: Some("main".to_string()),
                 stamp: None,
+                linked: false,
             };
             done(git.count_unreferenced_commits(&entry, &Cancel::new()))
         }),

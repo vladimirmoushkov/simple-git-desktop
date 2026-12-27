@@ -514,7 +514,8 @@ impl Program {
         for (key, value) in self.git.instance_variables() {
             command.env(key, value);
         }
-        // Git's `local_repo_env`: what is about this repository is not for the other side
+        // as with Git (the variables of `git rev-parse --local-env-vars`): what is about this repository is not for the
+        // other side
         for name in [
             "GIT_ALTERNATE_OBJECT_DIRECTORIES",
             "GIT_CONFIG",

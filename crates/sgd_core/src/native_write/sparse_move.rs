@@ -8,6 +8,7 @@
 
 use super::checkout_guards::{Change, exact_entry};
 use super::index_txn::IndexTxn;
+use super::present::Walk;
 use super::sparse::{InOrder, Rules};
 use crate::process::unsupported_error;
 use anyhow::Result;
@@ -18,7 +19,7 @@ use std::path::Path;
 const GITLINK: u32 = 0o160000;
 
 pub(super) const EXTENDED: u16 = 0x4000;
-pub(super) const SKIP_WORKTREE: u16 = 0x4000;
+pub(crate) const SKIP_WORKTREE: u16 = 0x4000;
 
 /// Refuses while a link stands in the place of a folder above a left-out file and something behind it has the file's
 /// name. Git follows such a link, takes the file for one that is there again and shows it as deleted; here a link is
@@ -26,34 +27,46 @@ pub(super) const SKIP_WORKTREE: u16 = 0x4000;
 ///
 /// `index` is the one of the transaction, whose entries have lost the bit where their file is there.
 pub(super) fn refuse_names_behind_a_link(workdir: &Path, index: &Index, operation: &str) -> Result<()> {
-    // the entries of a folder follow each other
-    let mut last: Option<(String, Option<String>)> = None;
-    for entry in index
-        .views()
-        .map_err(|error| super::fatal(&error))?
-        .iter()
-        .filter(|entry| entry.flags_extended() & SKIP_WORKTREE != 0)
-    {
-        let Ok(path) = std::str::from_utf8(entry.path()) else { continue };
-        let Some((folder, _)) = path.rsplit_once('/') else { continue };
-        if last.as_ref().is_none_or(|(known, _)| known != folder) {
-            last = Some((folder.to_string(), super::leading_link::leading_link(workdir, path)));
+    let mut links = Links::new(workdir, operation);
+    for entry in index.views().map_err(|error| super::fatal(&error))?.iter() {
+        if entry.flags_extended() & SKIP_WORKTREE != 0 {
+            links.refuse_a_name_behind_one(entry.path())?;
         }
-        let Some((_, Some(link))) = &last else { continue };
-        let why = match std::fs::symlink_metadata(workdir.join(path)) {
+    }
+    Ok(())
+}
+
+/// The links in the place of folders above left-out files, for one pass over the entries: a folder that is not there is
+/// looked at once, however many folders and files the index has below it.
+struct Links<'a> {
+    workdir: &'a Path,
+    operation: &'a str,
+    /// (a folder that cannot be looked at is no link that can be told, and has no part in this question)
+    walk: Walk<'a>,
+}
+
+impl<'a> Links<'a> {
+    fn new(workdir: &'a Path, operation: &'a str) -> Links<'a> {
+        Links { workdir, operation, walk: Walk::new(workdir, &|_, _| Ok(())) }
+    }
+
+    /// [`refuse_names_behind_a_link`] for the left-out entry `path`.
+    fn refuse_a_name_behind_one(&mut self, path: &[u8]) -> Result<()> {
+        let Ok(path) = std::str::from_utf8(path) else { return Ok(()) };
+        let Some(link) = self.walk.link_above(path.as_bytes())?.map(|link| &path[..link.len()]) else { return Ok(()) };
+        let why = match std::fs::symlink_metadata(self.workdir.join(path)) {
             Ok(_) => format!("something behind it has the name of '{path}'"),
-            Err(error) if crate::not_there::is_absent(&error) => continue,
+            Err(error) if crate::not_there::is_absent(&error) => return Ok(()),
             Err(error) => format!("whether '{path}' is behind it cannot be told ({error})"),
         };
-        return Err(unsupported_error(
-            operation,
+        Err(unsupported_error(
+            self.operation,
             format!(
                 "the link '{link}' stands in the place of a folder outside the sparse checkout, and {why}; nothing was \
                  changed. Move the link away and try again"
             ),
-        ));
+        ))
     }
-    Ok(())
 }
 
 /// Whether `core.sparseCheckout` is on: the move then has a [`Border`], made under the index lock.
@@ -184,7 +197,6 @@ impl Border {
             return Ok(None);
         }
         let Some(workdir) = txn.repo.workdir() else { return Ok(None) };
-        refuse_names_behind_a_link(workdir, &txn.index, operation)?;
         let mut border = Border {
             changes: Vec::new(),
             leaving: Vec::new(),
@@ -198,21 +210,21 @@ impl Border {
         };
         // without a pattern file Git leaves every bit as it is and writes what the target changes
         if matches!(rules, Rules::NoFile) {
+            refuse_names_behind_a_link(workdir, &txn.index, operation)?;
             border.changes = changes.to_vec();
             return Ok(Some(border));
         }
         let mut open = Open::new(changes);
         let mut in_order = InOrder::new(&rules);
-        // the bits that the index file has, read when a submodule outside asks for them
-        let mut before: Option<Index> = None;
-        for entry in txn
-            .index
-            .views()
-            .map_err(|error| super::fatal(&error))?
-            .iter()
-            .filter(|entry| (entry.flags() >> 12) & 3 == 0)
-        {
+        let mut links = Links::new(workdir, operation);
+        for entry in txn.index.views().map_err(|error| super::fatal(&error))?.iter() {
             let has_bit = entry.flags_extended() & SKIP_WORKTREE != 0;
+            if has_bit {
+                links.refuse_a_name_behind_one(entry.path())?;
+            }
+            if (entry.flags() >> 12) & 3 != 0 {
+                continue;
+            }
             // (the person has to see a file in conflict, so it comes to the disk wherever it is)
             let in_conflict = conflicts.hold(entry.path());
             let outside = !in_order.contains(entry.path());
@@ -261,16 +273,8 @@ impl Border {
                     }
                 },
                 (false, false) if entry.mode() == GITLINK && holds_something(&workdir.join(path)) => {
-                    // the folder of a submodule stays with all it holds; the entry has the bit when it had it in the file
-                    if before.is_none() {
-                        let ids = super::format_of(&txn.repo)?;
-                        before = Some(ids.open_index(txn.index_path()).map_err(|error| super::fatal(&error))?);
-                    }
-                    let had_bit = before
-                        .as_ref()
-                        .and_then(|index| exact_entry(index, path))
-                        .is_some_and(|entry| entry.flags_extended & SKIP_WORKTREE != 0);
-                    border.settled.push((path.to_string(), target, had_bit));
+                    // the folder of a submodule stays with all it holds, and the entry has the bit all the same
+                    border.settled.push((path.to_string(), target, true));
                 }
                 (false, false) => {
                     border.changes.push(Change { path: path.to_string(), old: Some(now), new: None });
@@ -349,12 +353,12 @@ impl Border {
     }
 
     /// The entries that the move changes without a look at the disk, with what each becomes.
-    pub(super) fn outside(&self) -> Vec<(String, Option<Target>)> {
+    pub(crate) fn outside(&self) -> Vec<(String, Option<Target>)> {
         self.settled.iter().map(|(path, target, _)| (path.clone(), *target)).collect()
     }
 
     /// What the move does to files.
-    pub(super) fn changes(&self) -> &[Change] {
+    pub(crate) fn changes(&self) -> &[Change] {
         &self.changes
     }
 

@@ -318,7 +318,7 @@ impl Render for RepositorySettingsView {
                     if loading_accounts {
                         "Reading GitHub accounts…"
                     } else {
-                        "Stored as the user name in the remote URL so Git Credential Manager picks this account. No password is stored."
+                        "Stored as the user name in the remote URL. The app uses the sign-in saved for this account. No password is stored."
                     },
                     false,
                     false,
@@ -338,14 +338,14 @@ impl Render for RepositorySettingsView {
                 Button::marked("repo-check", "Chec_k connection")
                     .focus(&self.check)
                     .enabled(can_check)
-                    .tooltip("Run git ls-remote with the saved URL and authentication")
+                    .tooltip("Connect to the saved URL with the saved authentication. Nothing is changed.")
                     .on_press(move |_, cx| check_dialog.update(cx, |dialog, cx| dialog.check_connection(cx))),
             )
             .children(show_github.then(|| {
                 Button::marked("repo-github-accounts", "_GitHub accounts…")
                     .focus(&self.accounts)
                     .enabled(can_edit)
-                    .tooltip("Sign in to or forget GitHub accounts in Git Credential Manager")
+                    .tooltip("Sign in to or forget the saved GitHub accounts")
                     .on_press(move |_, cx| {
                         RepositorySettingsDialog::show_github_accounts_dialog(&accounts_dialog, cx).detach()
                     })

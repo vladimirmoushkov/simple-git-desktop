@@ -68,6 +68,9 @@ impl Render for SplitGhost {
     }
 }
 
+/// What is selected, by name: a reading may make new items for the same files.
+type SelectedPaths = (ChangeSection, Vec<String>);
+
 /// The height the two sections share is measured one frame late (the probe `changes:sections`).
 const SPLITTER: f32 = 7.;
 /// A section never gets less than this (C#: the rows' `MinHeight` while both show).
@@ -84,6 +87,8 @@ pub struct ChangesTab {
     /// The window's focus handle of the lists (the root owns it, docs/RUST.md "Focus and keys").
     focus: FocusHandle,
     unstaged_scroll: UniformListScrollHandle,
+    /// What was selected when the file menu opened, while it is open.
+    menu_for: Option<SelectedPaths>,
     staged_scroll: UniformListScrollHandle,
     selection_shown: SelectionShown,
     /// The row a Shift range starts from (Avalonia's anchor).
@@ -160,6 +165,7 @@ impl ChangesTab {
             cherry_pick,
             focus,
             unstaged_scroll: UniformListScrollHandle::new(),
+            menu_for: None,
             staged_scroll: UniformListScrollHandle::new(),
             selection_shown,
             anchor: None,
@@ -320,6 +326,9 @@ impl ChangesTab {
         } else {
             by_count
         };
+        // In a short window the unstaged files keep four rows, whatever is staged.
+        let four_rows = (HEADER + unstaged.min(4) as f32 * ROW) / available.max(1.);
+        let share = if self.short_pane { share.max(four_rows) } else { share };
         share.clamp(0.15, 0.85)
     }
 
@@ -379,6 +388,7 @@ impl Render for ChangesTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.watch_focus(window, cx);
         self.follow_pane_focus(window, cx);
+        self.close_the_menu_of_another_selection(window, cx);
         let palette = *Palette::get(cx);
         let changes = self.changes.read(cx);
         let has_unstaged = changes.has_unstaged();
@@ -410,6 +420,7 @@ impl Render for ChangesTab {
         let short = short > 0. && short < SHORT_PANE;
         if short != self.short_pane {
             self.short_pane = short;
+            self.composer.update(cx, |composer, cx| composer.set_short_pane(short, cx));
             let this = cx.entity();
             cx.defer(move |cx| this.update(cx, |_, cx| cx.notify()));
         }

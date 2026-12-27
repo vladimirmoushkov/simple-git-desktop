@@ -108,6 +108,7 @@ fn ringed_stop(
                     .border_color(color)
                     .child(crate::kit::probe("button:focus-ring")),
             )
+            .child(crate::kit::reveal())
         })
 }
 
@@ -397,6 +398,7 @@ impl RenderOnce for Button {
                         .border_color(palette.focus_ring)
                         .child(crate::kit::probe("button:focus-ring")),
                 )
+                .child(crate::kit::reveal())
             })
             .child(match self.content {
                 Some(content) => content,
@@ -477,6 +479,7 @@ pub fn icon_button(
                     .border(px(1.5))
                     .border_color(palette.focus_ring),
             )
+            .child(crate::kit::reveal())
         })
         .child(icon(path, 15., fg).group_hover("icon-button", move |s| s.text_color(hover_fg)))
 }

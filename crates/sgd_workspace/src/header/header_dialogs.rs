@@ -21,7 +21,7 @@ use futures::FutureExt as _;
 use futures::channel::oneshot;
 use futures::future::Shared;
 use gpui::{App, AppContext as _, Context, EventEmitter, SharedString, Task};
-use sgd_core::{BranchReference, Cancel, GitAuthentication, HalfMadeWorktree, RemoteRewrite, Worktree};
+use sgd_core::{BranchReference, Cancel, GitAuthentication, HalfMadeWorktree, LostFiles, RemoteRewrite, Worktree};
 
 use super::hooks::AuthenticationChoice;
 use super::repository_registry::{RepositoryRegistry, WorktreeRules};
@@ -264,7 +264,8 @@ fn validate_url(text: &str) -> Option<String> {
         && matches!(uri.scheme(), "http" | "https")
         && (uri.password().is_some() || uri.query().is_some_and(|query| !query.is_empty()))
     {
-        return Some("Enter the URL without a password or query; sign in through Git Credential Manager.".into());
+        let password = uri.password().is_some();
+        return Some(sgd_core::address_with_a_secret(password).into());
     }
     None
 }
@@ -606,7 +607,7 @@ pub struct RemoveLeftDialog {
     lost: FieldId,
     /// "No other program is still creating this worktree", where that is a question.
     pub nobody: Option<FieldId>,
-    files: Option<Vec<String>>,
+    files: Option<LostFiles>,
 }
 
 dialog_events!(RemoveLeftDialog);
@@ -635,24 +636,25 @@ impl RemoveLeftDialog {
     }
 
     /// The files that would be lost, once they are read: what the person agrees to.
-    pub fn files(&self) -> Option<&[String]> {
-        self.files.as_deref()
+    pub fn files(&self) -> Option<&LostFiles> {
+        self.files.as_ref()
     }
 
     pub fn lost_text(&self) -> Option<String> {
-        let files = self.files.as_ref()?;
-        if files.is_empty() {
+        let files = self.files.as_ref()?.names();
+        if files.len() == 0 {
             return Some("No file is lost with it.".to_string());
         }
-        let named: Vec<&str> = files.iter().take(FILES_NAMED).map(String::as_str).collect();
-        let rest = match files.len() - named.len() {
+        let all = files.len();
+        let named: Vec<&str> = files.take(FILES_NAMED).collect();
+        let rest = match all - named.len() {
             0 => String::new(),
             more => format!("\nand {} more", n0(more as i64)),
         };
         Some(format!("Lost with it, not complete or changed:\n{}{rest}", named.join("\n")))
     }
 
-    pub fn loaded(&mut self, files: Vec<String>, cx: &mut Context<Self>) {
+    pub fn loaded(&mut self, files: LostFiles, cx: &mut Context<Self>) {
         self.files = Some(files);
         let text = self.lost_text().unwrap_or_default();
         self.form.set_note(self.lost, text);
@@ -1337,6 +1339,18 @@ impl DialogModel for SwitchWithChangesDialog {
 #[cfg(test)]
 mod url_tests {
     use super::validate_url;
+
+    #[test]
+    fn an_address_with_a_password_or_a_query_says_what_to_leave_out() {
+        let leave = "Leave the password out of the address. The app asks for it when the server does.";
+        for url in ["https://ann:x@example.com/r.git", "http://ann:x@example.com/r.git?y=1"] {
+            assert_eq!(validate_url(url).as_deref(), Some(leave), "{url}");
+        }
+        assert_eq!(
+            validate_url("https://example.com/r.git?y=1").as_deref(),
+            Some("Leave everything from \"?\" on out of the address.")
+        );
+    }
 
     #[test]
     fn an_address_without_a_host_is_said_so_while_it_is_typed() {

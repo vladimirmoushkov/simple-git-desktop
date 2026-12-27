@@ -84,7 +84,7 @@ pub(crate) fn save_remote(git: &Git, location: &RepositoryLocation, name: &str, 
     }
 }
 
-/// Whether Git's `remote_is_configured(remote, in_repo = 1)` holds: some `remote.<name>.*` variable comes from the
+/// Whether Git takes a remote as configured in this repository: some `remote.<name>.*` variable comes from the
 /// repository's configuration (its `config` or `config.worktree`, or what they include), not from the user's or the
 /// system's files.
 fn configured_in_repository(git: &Git, location: &RepositoryLocation, name: &str) -> Result<bool> {
@@ -143,7 +143,7 @@ fn refuse_the_folder_of_another(git: &Git, location: &RepositoryLocation, name: 
     Ok(())
 }
 
-/// Git's `valid_remote_name`: `refs/remotes/<name>/test` passes `check_refname_format`.
+/// Whether Git takes `name` for a remote: `refs/remotes/<name>/test` has to be a valid name (git-check-ref-format(1)).
 pub(crate) fn valid_remote_name(name: &str) -> bool {
     let full = format!("refs/remotes/{name}/test");
     if full.ends_with('.') || full.contains("..") || full.contains("@{") || full == "@" {
@@ -223,7 +223,7 @@ fn escape_subsection(name: &str) -> String {
     name.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// A value as Git's `write_pair` spells it.
+/// A value as `git config set` spells it in the file.
 fn written_value(value: &str) -> String {
     let quote = value.starts_with(' ') || value.ends_with(' ') || value.contains([';', '#']);
     let mut out = String::with_capacity(value.len() + 2);

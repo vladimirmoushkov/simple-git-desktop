@@ -565,6 +565,8 @@ fn a_rows_actions_stay_while_the_pointer_goes_to_them_and_until_it_enters_anothe
         shell.workspace().read(cx).session().map(|session| name_of(Path::new(&session.checkout_path())))
     });
     assert_eq!(open, Some(name_of(&header.main)), "the click did not open the row's worktree");
+    // The dialog gives the focus back to the chip of the flyout that opened it: the flyout's row is gone.
+    assert_eq!(view.focused_name().as_deref(), Some("Worktree"));
 }
 
 #[sgd_selfcheck_macros::view_test]

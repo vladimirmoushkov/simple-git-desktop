@@ -11,6 +11,7 @@
 //! hook has heard of it.
 
 use super::identity::Ident;
+use super::logs::{BegunLog, first_line};
 use super::refs::moved;
 use anyhow::Result;
 use git2::{ErrorClass, ErrorCode, Oid, Repository, Signature};
@@ -94,10 +95,26 @@ fn set_all<'a>(
             return Err(of_this(git2::Error::new(code, ErrorClass::Reference, text)));
         }
     }
+    // (under the locks, so nobody else writes these references or their logs)
+    let new_ones = edits.iter().filter(|edit| edit.expected.is_none());
+    let begun: Vec<(&str, BegunLog)> = new_ones
+        .filter_map(|edit| {
+            let line = first_line(edit.new, &signature, message);
+            BegunLog::before(repo.commondir(), edit.name, line).map(|log| (edit.name, log))
+        })
+        .collect();
     for Edit { name, new, .. } in edits {
         transaction.set_target(name, *new, Some(&signature), message).map_err(|error| (*name, error))?;
     }
-    transaction.commit().map_err(of_first)
+    transaction.commit().map_err(|error| {
+        // A log is written before its reference. One without a reference stands in the way of a branch below that name.
+        for (name, log) in begun {
+            if repo.find_reference(name).is_err_and(|error| error.code() == ErrorCode::NotFound) {
+                log.take_back();
+            }
+        }
+        of_first(error)
+    })
 }
 
 /// A refused ref update in Git's words.

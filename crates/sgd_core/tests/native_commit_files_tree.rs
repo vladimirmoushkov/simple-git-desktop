@@ -423,7 +423,7 @@ fn commit_tree(dir: &Path, tree: &str, parent: Option<&str>, time: i64) -> Strin
     git_dated_ok(dir, time, &args).trim().to_string()
 }
 
-/// H2 and H3: a file stored with the legacy mode 100664 is a plain file (Git's `canon_mode`): it pairs as a rename with
+/// H2 and H3: a file stored with the legacy mode 100664 is a plain file to Git: it pairs as a rename with
 /// a 100644 file, and a change of the mode bits that canonicalize alike is no change at all.
 #[test]
 fn a_legacy_file_mode_is_read_as_git_reads_it() {

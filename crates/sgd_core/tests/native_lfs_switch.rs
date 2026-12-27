@@ -461,8 +461,10 @@ fn a_copy_that_cannot_be_made_or_used_is_no_loss() {
     let (done, reads) = second_reads(&case, move |step| {
         if step == "worktree:create:sub/huge.bin" {
             for entry in std::fs::read_dir(&folder).unwrap().flatten() {
-                if entry.metadata().unwrap().len() == 1_500_000 {
-                    let time = entry.metadata().unwrap().modified().unwrap();
+                // (the file itself is asked: on Windows a folder tells its size only when it is closed)
+                let data = std::fs::metadata(entry.path()).unwrap();
+                if data.len() == 1_500_000 {
+                    let time = data.modified().unwrap();
                     let mut file = std::fs::File::options().write(true).open(entry.path()).unwrap();
                     file.write_all(b"theirs").unwrap();
                     file.set_modified(time).unwrap();

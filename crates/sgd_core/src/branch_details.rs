@@ -85,9 +85,9 @@ fn as_far_as_readable(repository: &Repository) -> Vec<Found> {
 /// `repository`: that of the checkout, whose configuration names the upstreams.
 pub(crate) fn details_of(repository: &Repository, listed: &[Found], cancel: &Cancel) -> Result<BranchDetails> {
     let mut details = BranchDetails::default();
+    let config = crate::config_value::as_they_are(repository).ok();
     // (one for all: branches share most of their history)
-    let mut walk = Ancestry::open(repository, cancel).ok();
-    let config = repository.config().and_then(|mut config| config.snapshot()).ok();
+    let mut walk = config.as_ref().and_then(|config| Ancestry::open_with(repository, config, cancel).ok());
     let ids = Format::of(repository).ok();
     let mut upstreams =
         config.as_ref().zip(ids).and_then(|(config, ids)| Upstreams::of_all(repository, config, ids).ok());

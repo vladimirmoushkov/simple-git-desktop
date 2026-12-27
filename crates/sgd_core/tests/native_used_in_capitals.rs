@@ -225,6 +225,10 @@ fn a_rename_that_stops_leaves_head_as_with_the_stored_name() {
         common::not_run("a killed rename under a HEAD in other capitals: this disk has two files for two names");
         return;
     }
+    // (the first engine of the process writes a file for the settings, which is no step of the rename)
+    let sb = Sandbox::new("used_first");
+    let (dir, _) = make(&sb, Kept::Loose, false);
+    native_dated(T0 + 100).open(&dir).unwrap();
     rows(|kept, there| {
         let mut wrong = Vec::new();
         for what in ["rename", "rename below itself", "rename to other capitals"] {

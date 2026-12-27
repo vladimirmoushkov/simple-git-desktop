@@ -4,6 +4,7 @@
 //! person reads is true of this file (a file that is busy or cannot be read is `Busy` or `Failed`, never "not supported").
 
 use crate::Git;
+use crate::ignored_submodules::{self, Ignore};
 use crate::index::IndexFile;
 use crate::index::index_stamp;
 use crate::model::*;
@@ -176,7 +177,7 @@ fn diff_options(path: &str, config: &git2::Config) -> DiffOptions {
 // context (`patchformat::rebuild`). Every guard that fails answers None, and a text the guards cannot vouch for is never
 // returned (an empty answer would be a wrong diff, not "not handled"): `Some("")` only where Git itself prints nothing.
 
-/// Git's own test (xdiff-interface.c `buffer_is_binary`): a NUL byte in the first 8000 bytes.
+/// Whether Git takes a content as binary (gitattributes(5), an unspecified `diff`): a NUL byte in the first 8000 bytes.
 fn git_treats_as_binary(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(8000)].contains(&0)
 }
@@ -282,7 +283,7 @@ struct Side {
     size: u64,
 }
 
-/// What Git looks at to tell binary from text (`buffer_is_binary`).
+/// What Git looks at to tell binary from text.
 const PREFIX_BYTES: usize = 8000;
 
 /// The most a large packed blob is read whole when the object store cannot stream it (only loose objects stream).
@@ -433,8 +434,11 @@ fn render_pair(
     {
         return unsupported("the path changed between a file, a link and a submodule");
     }
-    if old.is_some_and(|side| side.mode == 0o160000) || new.is_some_and(|side| side.mode == 0o160000) {
-        submodule_display_problem(location, prepared)?;
+    let is_pointer = |side: Option<&Side>| side.is_some_and(|side| side.mode == 0o160000);
+    if request.kind != DiffKind::Worktree && (is_pointer(old) || is_pointer(new)) {
+        // (what Git cannot read stops it; a change that `ignore = all` hides is shown, as its row in the lists of the
+        // working folder and of a stash is)
+        prepared.submodule_rule(location, path)?;
     }
     if rename.is_none()
         && let (Some(old), Some(new)) = (old, new)
@@ -532,28 +536,6 @@ fn render_pair(
         .or_stop("libgit2's hunks have a shape the patch text cannot be rebuilt from")
 }
 
-/// Settings that change how Git prints a submodule's change (`diff.submodule`, `diff.ignoreSubmodules`, a
-/// `submodule.<name>.ignore` or an `ignore` in `.gitmodules`): the in-process pointer lines are Git's default only.
-fn submodule_display_problem(location: &RepositoryLocation, prepared: &Prepared<'_>) -> Route<()> {
-    let config = &prepared.config;
-    // `diff.submodule` (log, diff) is overridden by the `--submodule=short` of every request.
-    let mut ignored = config_has(config, "diff.ignoresubmodules");
-    if let Ok(mut entries) = config.entries(Some(r"^submodule\..*\.ignore$")) {
-        ignored |= entries.next().is_some();
-    }
-    if let Some(worktree) = &location.worktree_path
-        && let Ok(text) = std::fs::read(worktree.join(".gitmodules"))
-    {
-        ignored |= text.to_ascii_lowercase().windows(b"ignore".len()).any(|word| word == b"ignore");
-    }
-    if ignored {
-        return unsupported(
-            "a setting changes how Git prints a submodule's change (diff.ignoreSubmodules or an ignore setting)",
-        );
-    }
-    Ok(())
-}
-
 /// A request that names another old path: Git's rename detection (`-M`) pairs the deleted old path with the created new
 /// one when they are alike enough (50 %, `native_similarity`), and otherwise prints the two as a deletion and an
 /// addition, in path order. `old`/`new` are the sides at the old and new path; `others_absent`: the other side holds
@@ -634,6 +616,7 @@ fn request_file_path(path: &str) -> Option<()> {
 /// What every file-pair route needs: the parsed index, the leased handle, the configuration and the guards that are the
 /// same for all of them.
 struct Prepared<'a> {
+    git: &'a Git,
     lease: Lease<'a>,
     config: git2::Config,
     drivers: std::cell::OnceCell<DiffDrivers>,
@@ -690,6 +673,13 @@ impl attributes::IndexBlobs for IndexAccess<'_> {
 impl Prepared<'_> {
     fn repo(&self) -> &Repository {
         self.lease.repository()
+    }
+
+    /// How much of the submodule at `path` Git looks at.
+    fn submodule_rule(&self, location: &RepositoryLocation, path: &str) -> Route<Option<Ignore>> {
+        let config = ignored_submodules::settings_of(self.git, location, self.repo())
+            .or_stop("the configuration could not be read")?;
+        ignored_submodules::rule_of(self.git, location, &config, path).map_err(Stop::Failed)
     }
 
     /// The index's copy of an attribute file, for the attributes read.
@@ -897,6 +887,7 @@ fn prepare<'a>(
     let limit =
         if git.is_native() { limit.max(big_file_threshold.unwrap_or(DEFAULT_BIG_FILE_THRESHOLD)) } else { limit };
     Ok(Prepared {
+        git,
         lease,
         config,
         ids,
@@ -924,8 +915,8 @@ enum Working {
     Large { prefix: Vec<u8>, size: u64, modified: Option<std::time::SystemTime>, executable: bool },
 }
 
-/// The working file of `request` as Git reads it: a file below a symbolic link is not read through it (Git's
-/// `has_symlink_leading_path`: `git diff` shows such a tracked file as deleted), so it is missing here too.
+/// The working file of `request` as Git reads it: a file below a symbolic link is not read through it
+/// (`git diff` shows such a tracked file as deleted), so it is missing here too.
 fn read_working_of(prepared: &Prepared<'_>, request: &DiffRequest) -> Route<Working> {
     if crate::native_write::leading_link::leading_link(&request.directory, &request.path).is_some() {
         return Ok(Working::Missing);
@@ -941,7 +932,7 @@ fn read_working(file: &Path, limit: u64) -> Route<Working> {
         Err(error) if crate::not_there::is_missing(&error) => return Ok(Working::Missing),
         Err(error) => return Err(io_stop(file, &error)),
     };
-    if !metadata.is_file() || is_reparse_point(file) {
+    if !metadata.is_file() {
         return unsupported("the working file is a link or a folder");
     }
     #[cfg(windows)]
@@ -1063,7 +1054,8 @@ pub(crate) fn try_small_working_patch(
 }
 
 /// The unstaged change of a submodule: the commit the index records against the one that is checked out, with Git's
-/// `-dirty` when a tracked file inside changed. A folder that is no repository, or one without a commit, is no change.
+/// `-dirty` when a tracked file inside changed; an `ignore` setting says whether that counts, and untracked files too.
+/// A folder that is no repository, or one without a commit, is no change.
 fn pointer_patch(
     git: &Git,
     location: &RepositoryLocation,
@@ -1072,6 +1064,7 @@ fn pointer_patch(
 ) -> Route<Vec<u8>> {
     let old = index_side(prepared.repo(), &prepared.index, &request.path, prepared.limit, true)?
         .or_stop("the file is not in the index")?;
+    let rule = prepared.submodule_rule(location, &request.path)?;
     let folder = request.directory.join(&request.path);
     // (Git shows one behind a link as deleted)
     let is_behind_a_link =
@@ -1088,7 +1081,15 @@ fn pointer_patch(
         if folder.join(".git").symlink_metadata().is_err() {
             return Ok(Vec::new());
         }
-        let (head, dirty) = checked_out(git, &folder)?;
+        let (head, dirty) = match rule {
+            // (without a look at the files: such a setting is there to spare it)
+            Some(Ignore::Dirty) => (commit_in(git, &folder)?, false),
+            Some(Ignore::None) => match checked_out(git, &folder)? {
+                (head, false) => (head, has_changes_inside(git, &folder)?),
+                found => found,
+            },
+            Some(Ignore::All | Ignore::Untracked) | None => checked_out(git, &folder)?,
+        };
         let Some(head) = head else { return Ok(Vec::new()) };
         let mut side = gitlink_side(head);
         if dirty {
@@ -1100,10 +1101,29 @@ fn pointer_patch(
     render_pair(location, prepared, request, &request.path, None, Some(&old), new.as_ref())
 }
 
+fn untold(why: impl std::fmt::Display) -> Stop {
+    Stop::Unsupported(format!("what changed inside the submodule cannot be told ({why})"))
+}
+
+/// The commit checked out in the submodule at `folder`; None: no commit yet.
+fn commit_in(git: &Git, folder: &Path) -> Route<Option<Oid>> {
+    let inside = git.open(folder).map_err(|error| untold(format!("{error:#}")))?;
+    let head =
+        crate::native::try_resolve_commit(git, &inside, "HEAD").ok_or_else(|| untold("its HEAD cannot be read"))?;
+    let ids = git.format_for(&inside).map_err(|error| untold(format!("{error:#}")))?;
+    head.map(|head| ids.parse(&head)).transpose().map_err(|error| untold(error.message()))
+}
+
+/// Whether anything changed in it, untracked files too.
+fn has_changes_inside(git: &Git, folder: &Path) -> Route<bool> {
+    let count = crate::native::count_changes_inside(git, folder).map_err(|decline| untold(decline.reason()))?;
+    Ok(count > 0)
+}
+
 /// The commit checked out in the submodule at `folder` (None: no commit yet), and whether Git calls it `-dirty`: a
 /// tracked file changed in it or in a submodule inside it. Untracked files do not count.
 fn checked_out(git: &Git, folder: &Path) -> Route<(Option<Oid>, bool)> {
-    let refuse = |why: String| Stop::Unsupported(format!("what changed inside the submodule cannot be told ({why})"));
+    let refuse = |why: String| untold(why);
     let inside = git.open(folder).map_err(|error| refuse(format!("{error:#}")))?;
     let status = tracked_status(git, &inside).map_err(|decline| refuse(decline.reason().to_string()))?;
     let only_inside = |change: &Change| {
@@ -1158,11 +1178,9 @@ pub(crate) fn try_small_commit_patch(
     let after = read_tree(&after_commit)?;
     let before = match request.parent.as_deref() {
         Some(parent) => {
-            // The parent must be one of the commit's parents: anything else is not "the actual selected parent".
+            // Any commit, as for `git diff <parent> <commit>`: "Compare branches" names a base further back, or the
+            // other branch's tip (tests/branch_compare.rs, `a_file_is_shown_between_any_two_commits_as_git_shows_it`).
             let parent = prepared.ids.parse(parent).map_err(|e| Stop::Unsupported(e.to_string()))?;
-            if !after_commit.parent_ids().any(|id| id == parent) {
-                return unsupported("the chosen parent is not a parent of the commit");
-            }
             Some(read_tree(&read_commit(parent)?)?)
         }
         None => match after_commit.parent_count() {
@@ -1277,10 +1295,10 @@ pub(crate) fn try_conflict_patch(
 
 /// `git diff --no-index -- /dev/null <path>`: a file that is in neither the index nor the repository's history, as a
 /// new file, in-process. Regular files only (no links), plain text, an empty file or binary by Git's test; the content
-/// is converted as Git converts it on its way in (`native_convert`: Git does that for `--no-index` too). Unsupported for
-/// a file over the byte limit, a quoted path, a tracked path, or a configuration or attribute the in-process diff does
-/// not reproduce. The mode is Git's `canon_mode` of the file (executable where the file system has the bit; Windows
-/// files are 100644).
+/// is converted as Git converts it on its way in (`native_convert`: Git does that for `--no-index` too). Unsupported
+/// for a file over the byte limit, a quoted path, a tracked path, or a configuration or attribute the in-process diff
+/// does not reproduce. The mode is the one Git would record for the file (executable where the file system has the bit;
+/// Windows files are 100644).
 pub(crate) fn try_untracked_patch(
     git: &Git,
     location: &RepositoryLocation,

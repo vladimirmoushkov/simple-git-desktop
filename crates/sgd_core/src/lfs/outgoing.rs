@@ -230,6 +230,9 @@ const JOBS_AT_ONCE: usize = 16;
 /// So many commits are looked at before the walk that knows everything the remote has.
 const NEAR: usize = 256;
 
+/// So many commits of the remote's history are read when the way back came to a beginning.
+const FAR: usize = 2048;
+
 /// The commits from `tips` back to those that a tracking branch or an old value of the remote names, when that is not far.
 /// None: it is, or something could not be read.
 ///
@@ -243,27 +246,66 @@ fn near(
     tips: &[Oid],
     cancel: &Cancel,
 ) -> Result<Option<Vec<Oid>>> {
+    near_within(repo, known, updates, tips, (NEAR, FAR), cancel)
+}
+
+fn near_within(
+    repo: &Repository,
+    known: &[Oid],
+    updates: &[(Oid, Oid)],
+    tips: &[Oid],
+    (most, far): (usize, usize),
+    cancel: &Cancel,
+) -> Result<Option<Vec<Oid>>> {
     if tips.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    let mut ends: HashSet<Oid> = known.iter().copied().collect();
-    ends.extend(updates.iter().map(|(old, _)| *old));
+    let named: Vec<Oid> = updates.iter().map(|(old, _)| *old).chain(known.iter().copied()).collect();
+    let ends: HashSet<Oid> = named.iter().copied().collect();
     let mut commits = Vec::new();
     let mut seen: HashSet<Oid> = HashSet::new();
     let mut next: VecDeque<Oid> = tips.iter().copied().collect();
+    let mut is_at_a_beginning = false;
     while let Some(id) = next.pop_front() {
         if ends.contains(&id) || !seen.insert(id) {
             continue;
         }
         cancel.check()?;
-        if commits.len() == NEAR {
+        if commits.len() == most {
             return Ok(None);
         }
         let Ok(commit) = repo.find_commit(id) else { return Ok(None) };
+        is_at_a_beginning |= commit.parent_count() == 0;
         next.extend(commit.parent_ids());
         commits.push(id);
     }
+    // Of a commit without parents (the first one of a history, the last one of a shallow repository) every file is looked at,
+    // which may be all files of the repository, and the remote often has it. Such a history is mostly short, so that it is
+    // read. In a long one the branch may as well have a beginning of its own: what was not met is looked at.
+    if is_at_a_beginning {
+        let had = history(repo, &named, far, cancel)?;
+        commits.retain(|id| !had.contains(id));
+    }
     Ok(Some(commits))
+}
+
+/// Commits that `tips` lead to, `most` of them at the most. One that is not here, or is none, leads to nothing.
+fn history(repo: &Repository, tips: &[Oid], most: usize, cancel: &Cancel) -> Result<HashSet<Oid>> {
+    let mut found = HashSet::new();
+    let mut next: VecDeque<Oid> = tips.iter().copied().collect();
+    while let Some(id) = next.pop_front() {
+        cancel.check()?;
+        if found.len() == most {
+            break;
+        }
+        if !found.contains(&id)
+            && let Ok(commit) = repo.find_commit(id)
+        {
+            next.extend(commit.parent_ids());
+            found.insert(id);
+        }
+    }
+    Ok(found)
 }
 
 const TREE: i32 = 0o040000;
@@ -446,6 +488,205 @@ mod tests {
     use super::*;
     use crate::index_tests::common::{Sandbox, run, run_input};
     use crate::native_write::worktree_writer::set_workers;
+
+    /// What a commit is made of: its number, the ones it comes from, its time, and the files that it writes.
+    type Made = (usize, Vec<usize>, i64, Vec<(String, String)>);
+
+    /// Makes the commits with these numbers and gives their ids by number.
+    fn import(folder: &std::path::Path, commits: &[Made]) -> std::collections::HashMap<usize, Oid> {
+        let mut input = String::new();
+        for (number, parents, time, files) in commits {
+            input += &format!("reset refs/heads/c{number}\n");
+            input +=
+                &format!("commit refs/heads/c{number}\nmark :{number}\ncommitter T <t@example.invalid> {time} +0000\n");
+            input += "data 1\nx\n";
+            for (at, parent) in parents.iter().enumerate() {
+                input += &format!("{} :{parent}\n", if at == 0 { "from" } else { "merge" });
+            }
+            for (path, content) in files {
+                input += &format!("M 100644 inline {path}\ndata {}\n{content}\n", content.len());
+            }
+            input += "\n";
+        }
+        let marks = folder.join(".git").join("made");
+        run_input(folder, &input, &["fast-import", "--quiet", &format!("--export-marks={}", marks.display())]);
+        let line = |line: &str| {
+            let (number, id) = line.split_once(' ')?;
+            Some((number[1..].parse().unwrap(), Oid::from_str(id).unwrap()))
+        };
+        std::fs::read_to_string(marks).unwrap().lines().filter_map(line).collect()
+    }
+
+    fn pointer_text(digit: usize) -> String {
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 5000\n", digit.to_string().repeat(64))
+    }
+
+    /// How many folders are opened to look at `commits`, the folders of their parents left out.
+    fn folders_opened(repo: &Repository, commits: &[Oid]) -> usize {
+        let opened = |id: &Oid| {
+            let commit = repo.find_commit(*id).unwrap();
+            let parents: Vec<Oid> = commit.parents().map(|parent| parent.tree_id()).collect();
+            let cancel = Cancel::new();
+            let mut search = Search::new(repo, &cancel);
+            search.tree(commit.tree_id(), &parents).unwrap();
+            search.trees.len()
+        };
+        commits.iter().map(opened).sum()
+    }
+
+    /// A branch from the first commit, which has 40 folders, while the remote's branch has changed each of them since. Only what
+    /// the branch adds is looked at, whether the remote's branch is known by its name here or as the old value.
+    #[test]
+    fn the_files_of_the_first_commit_are_not_looked_at_when_the_remote_has_it() {
+        let sandbox = Sandbox::new("outgoing_first");
+        let folder = sandbox.init("repo");
+        let all = |what: &str| (0..40).map(|at| (format!("d{at}/f"), format!("{what} {at}\n"))).collect::<Vec<_>>();
+        let one = |name: &str| vec![(name.to_string(), format!("{name}\n"))];
+        let time = 1_700_000_000;
+        let ids = import(
+            &folder,
+            &[
+                (1, vec![], time, all("first")),
+                (2, vec![1], time + 1, all("second")),
+                (3, vec![1], time + 2, one("d1/side")),
+                (4, vec![2, 3], time + 3, one("d1/side")),
+                (5, vec![], time + 4, all("another beginning")),
+            ],
+        );
+        let repo = Repository::open(&folder).unwrap();
+        let zero = crate::object_id::Format::Sha1.zero();
+        let look = |known: &[Oid], old: Oid, new: Oid| {
+            let commits = near(&repo, known, &[(old, new)], &[new], &Cancel::new()).unwrap().unwrap();
+            (folders_opened(&repo, &commits), commits.into_iter().collect::<HashSet<Oid>>())
+        };
+        // (the side and the merge each have two folders of their own: the uppermost one and d1)
+        assert_eq!(look(&[], ids[&2], ids[&4]), (4, HashSet::from([ids[&3], ids[&4]])));
+        assert_eq!(look(&[ids[&2]], zero, ids[&4]), (4, HashSet::from([ids[&3], ids[&4]])));
+        assert_eq!(look(&[ids[&2]], zero, ids[&3]), (2, HashSet::from([ids[&3]])));
+        // a remote that has nothing, or something else, gets all
+        assert_eq!(look(&[], zero, ids[&3]), (43, HashSet::from([ids[&1], ids[&3]])));
+        assert_eq!(look(&[ids[&5]], zero, ids[&3]), (43, HashSet::from([ids[&1], ids[&3]])));
+        assert_eq!(look(&[ids[&2]], zero, ids[&5]), (41, HashSet::from([ids[&5]])));
+    }
+
+    /// A branch with a beginning of its own beside a long history, which is older or newer than it: so much of the history is
+    /// read and no more, and the branch is looked at.
+    #[test]
+    fn a_branch_with_a_beginning_of_its_own_does_not_read_a_long_history() {
+        let sandbox = Sandbox::new("outgoing_own_beginning");
+        let folder = sandbox.init("repo");
+        let time = 1_700_000_000;
+        let length = 2 * FAR;
+        let mut commits: Vec<Made> = (1..=length)
+            .map(|at| (at, if at == 1 { vec![] } else { vec![at - 1] }, time + at as i64, vec![]))
+            .collect();
+        for (number, begun) in [(length + 1, time - 1000), (length + 3, time + 1_000_000)] {
+            commits.push((number, vec![], begun, vec![("big.bin".into(), pointer_text(number % 10))]));
+            commits.push((number + 1, vec![number], begun + 1, vec![("big.bin".into(), "none\n".into())]));
+        }
+        let ids = import(&folder, &commits);
+        let repo = Repository::open(&folder).unwrap();
+        let cancel = Cancel::new();
+        let known = [ids[&length]];
+        assert_eq!(history(&repo, &known, FAR, &cancel).unwrap().len(), FAR);
+        let zero = crate::object_id::Format::Sha1.zero();
+        for first in [length + 1, length + 3] {
+            let new = ids[&(first + 1)];
+            let commits = near(&repo, &known, &[(zero, new)], &[new], &cancel).unwrap().unwrap();
+            assert_eq!(commits, [new, ids[&first]]);
+            run(&folder, &["update-ref", "refs/remotes/origin/main", &known[0].to_string()]);
+            let (found, _) = pointers(&repo, "origin", &[(zero, new)], false, &cancel).unwrap();
+            assert_eq!(found.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["big.bin"], "{first}");
+        }
+    }
+
+    /// Histories by chance, with several beginnings, merges, times that go backwards, tracking branches of any of the commits
+    /// and one that names nothing. What is found is what a plain comparison of all files finds, and the quick list never lacks a
+    /// commit that the remote does not have, however soon it gives up.
+    #[test]
+    fn no_pointer_is_left_out_in_histories_by_chance() {
+        let sandbox = Sandbox::new("outgoing_by_chance");
+        let folder = sandbox.init("repo");
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut chance = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as usize
+        };
+        let (rounds, length) = (150, 18);
+        let mut commits: Vec<Made> = Vec::new();
+        for round in 0..rounds {
+            for at in 0..length {
+                let number = round * length + at + 1;
+                let mut parents: Vec<usize> = match (at, chance(8)) {
+                    (0, _) | (_, 0) => vec![],
+                    (_, 1..=5) => vec![1 + chance(at.min(3))],
+                    _ => vec![1 + chance(at), 1 + chance(at)],
+                };
+                parents.dedup();
+                let parents = parents.into_iter().map(|back| number - back).collect();
+                let path = ["a", "b", "d/a", "d/e/b"][chance(4)].to_string();
+                let content = if chance(2) == 0 { pointer_text(chance(10)) } else { format!("{}\n", chance(5)) };
+                commits.push((number, parents, 1_700_000_000 + chance(50) as i64, vec![(path, content)]));
+            }
+        }
+        let ids = import(&folder, &commits);
+        let repo = Repository::open(&folder).unwrap();
+        let (cancel, zero) = (Cancel::new(), crate::object_id::Format::Sha1.zero());
+        let reached = |tips: &[Oid]| history(&repo, tips, usize::MAX, &cancel).unwrap();
+        let blobs = |commits: &HashSet<Oid>| {
+            let mut blobs = HashSet::new();
+            for commit in commits {
+                let tree = repo.find_commit(*commit).unwrap().tree().unwrap();
+                tree.walk(git2::TreeWalkMode::PreOrder, |_, entry| {
+                    let is_pointer = || pointer::decode(repo.find_blob(entry.id()).unwrap().content()).is_some();
+                    if entry.kind() == Some(ObjectType::Blob) && is_pointer() {
+                        blobs.insert(entry.id());
+                    }
+                    git2::TreeWalkResult::Ok
+                })
+                .unwrap();
+            }
+            blobs
+        };
+        let (mut some, mut quick, mut too_many) = (0, 0, 0);
+        for round in 0..rounds {
+            let one = |at: usize| ids[&(round * length + at + 1)];
+            let new = one(length - 1 - chance(4));
+            let old = if chance(2) == 0 { zero } else { one(chance(length)) };
+            let known: Vec<Oid> = (0..chance(3)).map(|_| one(chance(length))).collect();
+            let remotes = folder.join(".git/refs/remotes").join(format!("r{round}"));
+            std::fs::create_dir_all(&remotes).unwrap();
+            for (at, id) in known.iter().enumerate() {
+                std::fs::write(remotes.join(format!("k{at}")), format!("{id}\n")).unwrap();
+            }
+            if chance(4) == 0 {
+                std::fs::write(remotes.join("gone"), format!("{}\n", "12".repeat(20))).unwrap();
+            }
+            let updates = [(old, new)];
+            if old == new {
+                continue;
+            }
+            let theirs = reached(&[known.as_slice(), &[old]].concat());
+            let lacks: HashSet<Oid> = reached(&[new]).difference(&theirs).copied().collect();
+            let wanted: HashSet<Oid> = blobs(&lacks).difference(&blobs(&theirs)).copied().collect();
+            let (found, _) = pointers(&repo, &format!("r{round}"), &updates, false, &cancel).unwrap();
+            assert_eq!(found.iter().map(|file| file.blob).collect::<HashSet<_>>(), wanted, "{round}");
+            some += usize::from(!wanted.is_empty());
+            for limits in [(NEAR, FAR), (NEAR, 0), (NEAR, 3), (4, FAR), (8, 2)] {
+                let Some(list) = near_within(&repo, &known, &updates, &[new], limits, &cancel).unwrap() else {
+                    continue;
+                };
+                let list: HashSet<Oid> = list.into_iter().collect();
+                assert!(list.is_superset(&lacks), "{round}, {limits:?}");
+                quick += 1;
+                too_many += usize::from(list != lacks);
+            }
+        }
+        // (the premise: there was something to find, and both kinds of answers were seen)
+        assert!(some > rounds / 4 && quick > rounds && too_many > 0, "{some} {quick} {too_many}");
+    }
 
     /// 3,000 commits, of which one brings a pointer; the thread that looks at them is told to stop at many moments. What it
     /// says is then that, or the whole answer; never that there is no pointer.

@@ -93,6 +93,57 @@ impl<'repo> Odb<'repo> {
         }
     }
 
+    /// Reads a content of `size` bytes from `read`, which fills the buffer and says how much it gave (0 at the end). When the
+    /// database has it as an object, that one is made young (its file or its pack) and its id returned. Nothing is written.
+    ///
+    /// The outer error is the database's, the inner one what `read` answered.
+    pub fn freshen_content(
+        &self,
+        obj_type: ObjectType,
+        size: u64,
+        read: &mut dyn FnMut(&mut [u8]) -> io::Result<usize>,
+    ) -> Result<io::Result<Option<Oid>>, Error> {
+        struct Content<'a> {
+            read: &'a mut dyn FnMut(&mut [u8]) -> io::Result<usize>,
+            failed: Option<io::Error>,
+        }
+        extern "C" fn read_cb(buffer: *mut c_char, len: size_t, payload: *mut c_void) -> c_int {
+            panic::wrap(|| unsafe {
+                let content = &mut *(payload as *mut Content<'_>);
+                let buffer = slice::from_raw_parts_mut(buffer as *mut u8, len);
+                buffer.fill(0);
+                match (content.read)(buffer) {
+                    Ok(count) => count as c_int,
+                    Err(error) => {
+                        content.failed = Some(error);
+                        -1
+                    }
+                }
+            })
+            .unwrap_or(-1)
+        }
+        let mut content = Content { read, failed: None };
+        let mut out = crate::util::zeroed_raw_oid();
+        let mut found = 0;
+        let done = crate::call::c_try(unsafe {
+            raw::git_odb_freshen_content(
+                &mut out,
+                &mut found,
+                self.raw,
+                size as raw::git_object_size_t,
+                obj_type.raw(),
+                read_cb,
+                &mut content as *mut _ as *mut c_void,
+            )
+        });
+        panic::check();
+        if let Some(error) = content.failed {
+            return Ok(Err(error));
+        }
+        done?;
+        Ok(Ok((found != 0).then(|| unsafe { Oid::from_raw(&out) })))
+    }
+
     /// Create object database writing stream.
     ///
     /// The type and final length of the object must be specified when opening the stream.
@@ -553,7 +604,7 @@ impl<'repo> io::Write for OdbWriter<'repo> {
         let len = buf.len();
         let res = unsafe { raw::git_odb_stream_write(self.raw, ptr, len) };
         if res < 0 {
-            Err(io::Error::other("Write error"))
+            Err(io::Error::other(Error::last_error(res).message()))
         } else {
             Ok(buf.len())
         }

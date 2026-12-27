@@ -2,6 +2,7 @@
 //! antivirus scan or an editor on Windows) stays, and the operation goes on showing although it is done: that is said, with
 //! the file and what follows, and never fails what is done already.
 
+use crate::links::is_link_at;
 use std::io::{Error, ErrorKind, Result};
 use std::path::Path;
 
@@ -56,10 +57,6 @@ fn is_folder(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
 }
 
-fn is_link(path: &Path) -> bool {
-    path.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink())
-}
-
 /// Takes away the file or the link `path`, and never what a link leads to.
 fn remove_entry(path: &Path) -> Result<()> {
     #[cfg(windows)]
@@ -112,7 +109,7 @@ pub(super) fn sequencer_folder(git_dir: &Path) -> String {
 
 /// Whether a link has the name of the folder of a cherry-pick of several commits: its files would be written behind it.
 pub(super) fn sequence_is_a_link(git_dir: &Path) -> bool {
-    is_link(&git_dir.join("sequencer"))
+    is_link_at(&git_dir.join("sequencer"))
 }
 
 /// Takes away the folder of a cherry-pick that could not be written whole. What is left of it: nothing, something that shows
@@ -138,7 +135,7 @@ fn clear_sequence(git_dir: &Path) -> Left {
     // there of everything, says "could not remove '.git/sequencer'", fails, and leaves the link (test
     // `nothing_goes_behind_a_link_in_the_place_of_the_sequencer_folder`).
     if !is_folder(&folder) {
-        let gone = if is_link(&folder) { retried(&folder, remove_entry) } else { Ok(()) };
+        let gone = if is_link_at(&folder) { retried(&folder, remove_entry) } else { Ok(()) };
         return gone
             .err()
             .map(|error| Stays { name: "sequencer".to_string(), error, is_folder: false })

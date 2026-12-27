@@ -14,10 +14,6 @@ use git2::{Config, ErrorCode, Index, ObjectType, Oid, Repository, RepositoryStat
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-fn flag(config: &Config, key: &str) -> bool {
-    config.get_bool(key).unwrap_or(false)
-}
-
 /// `commit.gpgSign` that cannot be read as a boolean (Git stops for it) is refused, so that an operation never produces
 /// an unsigned commit that was to be signed. Then [`unsupported_text_setting`].
 pub fn unsupported_commit_setting(config: &Config) -> Option<(String, String)> {
@@ -143,26 +139,12 @@ pub const COMMIT_STRING_SETTINGS: [&str; 6] =
 /// Signing is not asked here: `signing::Signer` answers for it. `strips`: the message loses its comments whatever
 /// `commit.cleanup` says.
 pub fn refuse_commit_settings(repo: &Repository, operation: &str, strips: bool) -> Result<()> {
-    let config = repo.config()?;
+    let config = crate::config_value::as_they_are(repo)?;
     refuse_valueless(&config, operation, &COMMIT_STRING_SETTINGS)?;
     match unsupported_text_setting_of(&config, strips) {
         Some((_, reason)) => Err(unsupported_error(operation.to_string(), reason)),
         None => Ok(()),
     }
-}
-
-/// libgit2's checkout has no sparse-checkout code: it writes files outside the cone that `git switch` does not.
-pub fn refuse_sparse_checkout(repo: &Repository, operation: &str) -> Result<()> {
-    let config = repo.config()?;
-    for key in ["core.sparsecheckout", "core.sparsecheckoutcone"] {
-        if flag(&config, key) {
-            return Err(unsupported_error(
-                operation.to_string(),
-                "core.sparseCheckout is on in this repository, which is not supported here; nothing was changed",
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// A commit is only made in a clean state or in the middle of a merge, a bisect or a single cherry-pick (the commit
@@ -242,7 +224,7 @@ pub fn sequencer_action(repo: &Repository) -> Option<Sequenced> {
     }
 }
 
-/// How a worktree uses a branch (`enum branch_checkout_kind` in Git's branch.c).
+/// How a worktree uses a branch.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum UseKind {
     CheckedOut,
@@ -277,9 +259,9 @@ impl BranchUse {
 /// What the caller's Git command takes for a use.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum UsesOf {
-    /// Everything (`branch_checked_out`: a delete, a fetch into the branch).
+    /// Everything (asked by a delete and a fetch into the branch).
     Branch,
-    /// HEAD on it, or detached while a rebase or a bisect of it runs (`is_shared_symref`: a switch, `worktree add`; a
+    /// HEAD on it, or detached while a rebase or a bisect of it runs (asked by a switch and `worktree add`; a
     /// rename asks the same). A branch that a rebase only takes along may be checked out.
     Head,
 }
@@ -295,7 +277,7 @@ fn same_folder(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// The branch a state file names, as Git's `get_branch` reads it (bytes, line ends off): `refs/heads/x`, or `x` alone.
+/// The branch a state file names, as Git reads it (bytes, line ends off): `refs/heads/x`, or `x` alone.
 fn branch_named_in(file: &Path) -> Option<Vec<u8>> {
     let bytes = std::fs::read(file).ok()?;
     let end = bytes.iter().rposition(|b| *b != b'\n').map_or(0, |last| last + 1);
@@ -304,7 +286,7 @@ fn branch_named_in(file: &Path) -> Option<Vec<u8>> {
 }
 
 /// The branches `rebase-merge/update-refs` lists: three lines for each reference, its name and two ids. Git takes
-/// nothing from a file that is not made so (`sequencer_get_update_refs_state`).
+/// nothing from a file that is not made so.
 fn branches_to_update(file: &Path) -> Vec<Vec<u8>> {
     let Ok(bytes) = std::fs::read(file) else { return Vec::new() };
     let mut lines: Vec<&[u8]> = bytes.split(|b| *b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l)).collect();
@@ -318,7 +300,7 @@ fn branches_to_update(file: &Path) -> Vec<Vec<u8>> {
     lines.chunks(3).filter_map(|record| record[0].strip_prefix(b"refs/heads/")).map(<[u8]>::to_vec).collect()
 }
 
-/// Whether the main worktree is no checkout (`get_main_worktree`): then its HEAD uses no branch.
+/// Whether the main worktree is no checkout: then its HEAD uses no branch.
 fn main_is_bare(repo: &Repository) -> bool {
     let bare = |config: std::result::Result<Config, git2::Error>| {
         config.and_then(|config| config.get_bool("core.bare")).unwrap_or(false)
@@ -332,10 +314,9 @@ fn main_is_bare(repo: &Repository) -> bool {
 /// The main worktree in [`BranchUse::place`]; the others have the name of their registration.
 const MAIN_PLACE: &str = "main worktree";
 
-/// Who uses `branch`? Reads the main worktree's and every `worktrees/<id>/` folder's own files the way Git does
-/// (`prepare_checked_out_branches`), instead of opening the worktrees (libgit2 skips a worktree whose folder is missing and
-/// does not know about rebase or bisect). `include_own` also reports the worktree of `repo` itself (wanted for delete and
-/// rename, not for switch).
+/// Who uses `branch`? Reads the main worktree's and every `worktrees/<id>/` folder's own files, as Git does, instead of
+/// opening the worktrees (libgit2 skips a worktree whose folder is missing and does not know about rebase or bisect).
+/// `include_own` also reports the worktree of `repo` itself (wanted for delete and rename, not for switch).
 pub fn branch_uses(repo: &Repository, branch: &str, include_own: bool, asked: UsesOf) -> Result<Vec<BranchUse>> {
     used_branches(repo, include_own, asked)?.of(branch)
 }

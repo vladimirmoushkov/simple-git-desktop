@@ -3,11 +3,12 @@
 //! certificate, a verification switch), so each is refused with a message that names the setting. The settings that name an
 //! SSH program are followed (`network_ssh_program`).
 //!
-//! Refused: `http.sslVerify=false` (and `GIT_SSL_NO_VERIFY`), client certificates (`http.sslCert`, `http.sslKey`),
-//! `http.sslCAInfo` and `http.sslCAPath` on Windows and macOS (WinHTTP and SecureTransport read the system store only),
-//! custom remote helpers (`ext::`, `name::address`), and a push to a local repository that has a working tree, hooks or `receive.*`
-//! settings (libgit2's local push runs none of them), or to a branch one of its worktrees has checked out. The proxy is in `proxy`.
+//! Refused: `http.sslVerify=false` (and `GIT_SSL_NO_VERIFY`), client certificates (`http.sslCert`, `http.sslKey`), other
+//! authorities than the ones of this computer (`http.sslCAInfo`, `http.sslCAPath`, see `authorities`), custom remote helpers
+//! (`ext::`, `name::address`), and a push to a local repository that has a working tree, hooks or `receive.*` settings
+//! (libgit2's local push runs none of them), or to a branch one of its worktrees has checked out. The proxy is in `proxy`.
 
+mod authorities;
 pub(crate) mod proxy;
 mod url_settings;
 
@@ -391,28 +392,7 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
                 ));
             }
         }
-        let mut authority = None;
-        for (key, name) in [("sslCAInfo", "GIT_SSL_CAINFO"), ("sslCAPath", "GIT_SSL_CAPATH")] {
-            let set = match http_settings(config, url, key)?.pop() {
-                Some(found) => (!found.text().refused()?.is_empty()).then(|| format!("http.{key}")),
-                None => None,
-            };
-            let set = set.or_else(|| env_set(git, name).then(|| name.to_string()));
-            authority = authority.or(set);
-        }
-        // Git's http.sslCAInfo / sslCAPath REPLACE the trusted authorities for that remote. libgit2 can only add to one
-        // process-wide set (every later connection of the process would trust the file too), and so can the system
-        // store: neither is the setting's meaning, so it is refused on every system, never silently left out.
-        if let Some(setting) = authority {
-            return Err(refused(
-                setting.clone(),
-                format!(
-                    "{setting} is set. The connection is checked against the system certificate store \
-                     only, so a separate certificate file would silently trust more (or other) authorities than the \
-                     setting says. Add the authority to the system store, or remove the setting."
-                ),
-            ));
-        }
+        authorities::check(git, config, url)?;
         settings.retries = crate::network_retry::Retries::read(git, |key| http_settings(config, url, key))?;
         for found in &extra_header_settings(config, url)? {
             settings.extra_headers.extend(extra_header(found.text().refused()?)?.map(String::from));

@@ -59,7 +59,17 @@ pub(crate) fn addresses(
             return Err(NoAddresses::Over);
         }
     };
-    batch::answers(way, &text, objects, SystemTime::now()).or_else(|why| end(said(client, why)))
+    let mut answers = match batch::answers(way, &text, objects, SystemTime::now()) {
+        Ok(answers) => answers,
+        Err(why) => return end(said(client, why)),
+    };
+    for answer in &mut answers {
+        if let Answer::Go { action, verify } = answer {
+            client.ends_with_the_sign_in(action);
+            verify.iter_mut().for_each(|verify| client.ends_with_the_sign_in(verify));
+        }
+    }
+    Ok(answers)
 }
 
 /// What the server of the large files did, for the person.

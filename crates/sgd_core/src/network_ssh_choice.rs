@@ -67,6 +67,24 @@ pub(crate) fn choose(
     Ok(Some(Choice { command, is_command_line, own: Vec::new(), variant }))
 }
 
+/// The program for a command of its own on the server, where the built-in ssh makes the connections: the one that `choose` takes
+/// when something needs OpenSSH. None: it is not on this computer.
+pub(crate) fn beside_the_built_in(
+    git: &Git,
+    config: &Config,
+    profile: Option<&GitAuthentication>,
+) -> Result<Option<Choice>> {
+    let usual = match profile.and_then(of_profile) {
+        Some((_, choice)) if !choice.command.is_empty() => None,
+        Some((usual, _)) => Some(usual),
+        None => Some("ssh"),
+    };
+    if usual.is_some_and(|name| find(git, name, None).is_none()) {
+        return Ok(None);
+    }
+    choose(git, config, profile, Some(crate::network_error::refused("ssh", "OpenSSH is needed")))
+}
+
 /// The client of a profile with its key, and the name of the usual client for a profile that names none. (Whether the key
 /// is there is checked with the rest of the profile.)
 fn of_profile(profile: &GitAuthentication) -> Option<(&'static str, Choice)> {

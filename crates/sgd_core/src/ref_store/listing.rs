@@ -8,7 +8,10 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 /// A reference's full name and its id, or None for a symbolic one.
-type Found = (String, Option<Oid>);
+pub(crate) type Found = (String, Option<Oid>);
+
+/// Where the local and the remote-tracking branches are.
+pub(crate) const BRANCHES: [&str; 2] = ["refs/heads/", "refs/remotes/"];
 
 /// Whether a reference can have this name.
 pub(crate) fn is_a_name(name: &str) -> bool {
@@ -40,10 +43,17 @@ fn listed(name: &str) -> Listed {
 /// they cannot be listed, or one has a name that is not text or not safe. A name that no reference can have is left out
 /// (tests/native_broken_names.rs compares the lists with Git's).
 ///
+/// None as well while another program holds the file of one of them (Windows): libgit2 leaves out what it cannot read, as Git
+/// does, and a branch that is only held would look deleted.
+///
 /// The answer is libgit2's: what is not as Git writes it, or could be the same name twice, is left to libgit2.
 pub(crate) fn branches_below(repo: &Repository, folders: &[&str]) -> Option<Vec<Found>> {
     if let Some(found) = from_files(repo, folders) {
         return Some(found);
+    }
+    let is_held = || crate::held_file::one_is_held(repo.commondir(), folders);
+    if is_held() {
+        return None;
     }
     let mut found = Vec::new();
     for reference in repo.references().ok()? {
@@ -60,7 +70,7 @@ pub(crate) fn branches_below(repo: &Repository, folders: &[&str]) -> Option<Vec<
             }
         }
     }
-    Some(found)
+    (!is_held()).then_some(found)
 }
 
 /// The names under which the files hold the reference `full`, with its accents in one piece or in several, as they are written:
@@ -207,6 +217,15 @@ fn from_files(repo: &Repository, folders: &[&str]) -> Option<Vec<Found>> {
     }
     found.append(&mut kept);
     Some(found)
+}
+
+/// The references below `folders` that have a file of their own, as far as they can be listed.
+pub(crate) fn loose_below(common: &Path, folders: &[&str]) -> Vec<String> {
+    let mut names = Vec::new();
+    for folder in folders {
+        let _ = walk(&common.join(folder.trim_end_matches('/')), folder, &mut names);
+    }
+    names
 }
 
 /// Adds the names of the files below `folder`, without the locks and what else no reference can be called.

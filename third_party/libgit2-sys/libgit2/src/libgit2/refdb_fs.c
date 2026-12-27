@@ -229,6 +229,8 @@ parse_failed:
 	git_error_set(GIT_ERROR_REFERENCE, "corrupted packed references file");
 
 	GIT_UNUSED(git_sortedcache_clear(backend->refcache, false));
+	/* Simple Git Desktop: README.md, patch 107 */
+	git_futils_filestamp_set(&backend->refcache->stamp, NULL);
 	git_sortedcache_wunlock(backend->refcache);
 	git_str_dispose(&packedrefs);
 
@@ -683,6 +685,8 @@ static int packed_map_check(refdb_fs_backend *backend)
 #endif
 	p_close(fd);
 	if (error < 0) {
+		/* Simple Git Desktop: README.md, patch 107 */
+		packed_map_free(backend);
 		git_mutex_unlock(&backend->prlock);
 		return error;
 	}

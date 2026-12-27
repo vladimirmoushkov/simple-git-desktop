@@ -7,13 +7,16 @@ use super::pointer::Pointer;
 use super::store::{Seen, Store, Written, seen};
 use crate::native_write::flush::{self, Own};
 use crate::native_write::{failpoint, sharing};
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const FOLDER: &str = "incomplete";
 const BUFFER: usize = 256 * 1024;
+/// How long a part is asked for that is locked. A program which this process is just starting has a copy of every open file,
+/// and the lock with it, until its own program begins: the part that was closed a moment ago looks as if somebody had it.
+const STARTING: Duration = Duration::from_millis(200);
 /// A part that nobody continued for so long goes.
 const FORGOTTEN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
@@ -31,7 +34,7 @@ impl Part {
         let folder = store.root().join(FOLDER);
         sharing::create_lfs_folders(&folder)?;
         let shared = folder.join(format!("sgd-{}.part", wanted.oid));
-        let (file, path) = match hold(&shared)? {
+        let (file, path) = match hold(&shared, STARTING, stop)? {
             Some(file) => (file, shared),
             None => {
                 let own = folder.join(format!("sgd-{}-{}.part", wanted.oid, crate::revisions::unique_name()));
@@ -142,7 +145,8 @@ impl Part {
 ///
 /// Whoever finishes a part renames it to the object. A process that opened it just before and gets the lock just after
 /// holds the object, which must never be written to again. So the name has to be this file's still once it is locked.
-fn hold(path: &Path) -> Result<Option<File>> {
+fn hold(path: &Path, patience: Duration, stop: &dyn Fn() -> bool) -> Result<Option<File>> {
+    let start = Instant::now();
     for _ in 0..3 {
         let mut options = File::options();
         options.read(true).write(true).create(true).truncate(false);
@@ -151,8 +155,17 @@ fn hold(path: &Path) -> Result<Option<File>> {
         #[cfg(windows)]
         std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
         let Ok(file) = options.open(path) else { return Ok(None) };
-        if !file.metadata()?.is_file() || file.try_lock().is_err() {
+        if !file.metadata()?.is_file() {
             return Ok(None);
+        }
+        while let Err(refused) = file.try_lock() {
+            if !matches!(refused, TryLockError::WouldBlock) || start.elapsed() >= patience {
+                return Ok(None);
+            }
+            if stop() {
+                return Err(Error::other(crate::Cancelled));
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
         failpoint("lfs:part-held")?;
         if is_named(&file, path) {
@@ -224,7 +237,7 @@ pub(crate) fn sweep(store: &Store, now: SystemTime) {
             let modified = entry.metadata().ok().filter(|meta| meta.is_file()).and_then(|meta| meta.modified().ok());
             modified.and_then(|at| now.duration_since(at).ok()).is_some_and(|age| age > FORGOTTEN)
         };
-        if is_ours && is_old() && matches!(hold(&entry.path()), Ok(Some(_))) {
+        if is_ours && is_old() && matches!(hold(&entry.path(), Duration::ZERO, &|| false), Ok(Some(_))) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -288,6 +301,62 @@ mod tests {
         std::fs::remove_dir_all(folder).unwrap();
     }
 
+    /// A program that this process starts has a copy of every open file until its own program begins, and with the copy
+    /// the lock. A download that is stopped and started again in that moment goes on with its part all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_is_just_starting_does_not_cost_the_part() {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+        let (store, folder) = store("starting");
+        let content = vec![7u8; 700_000];
+        let wanted = of(&content);
+        let mut part = open(&store, &wanted);
+        part.add(&content[..300_000]).unwrap();
+        let (mut begun, tell) = std::io::pipe().unwrap();
+        let starting = std::thread::spawn(move || {
+            let mut program = std::process::Command::new("true");
+            // SAFETY: only write and usleep, which a child may call before its program begins.
+            unsafe {
+                program.pre_exec(move || {
+                    let fd = std::os::fd::AsRawFd::as_raw_fd(&tell);
+                    libc::write(fd, b"x".as_ptr().cast(), 1);
+                    libc::usleep(60_000);
+                    Ok(())
+                });
+            }
+            program.status().unwrap()
+        });
+        begun.read_exact(&mut [0u8; 1]).unwrap();
+        drop(part);
+        let part = open(&store, &wanted);
+        assert_eq!(part.have(), 300_000);
+        drop(part);
+        assert!(starting.join().unwrap().success());
+        assert_eq!(parts(&folder), 1);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// One that somebody really has is waited for a moment only, and a stop ends that wait.
+    #[test]
+    fn a_part_that_is_held_is_not_waited_for_for_long() {
+        let (store, folder) = store("held");
+        let wanted = of(&[7u8; 1_000]);
+        let mut first = open(&store, &wanted);
+        first.add(&[7u8; 300]).unwrap();
+        let start = Instant::now();
+        let second = open(&store, &wanted);
+        assert!(start.elapsed() >= STARTING && second.have() == 0 && parts(&folder) == 2);
+        second.discard();
+        let asked = std::cell::Cell::new(0);
+        let stops = || asked.replace(asked.get() + 1) == 2;
+        let error = Part::open(&store, &wanted, &stops).err().expect("it was stopped");
+        assert!(error.get_ref().is_some_and(|why| why.is::<crate::Cancelled>()), "{error}");
+        assert!(asked.get() == 3 && parts(&folder) == 1);
+        drop(first);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
     /// What arrived is not read again, until anything about the file is different: here its content, with the size and the
     /// time of the last write as they were.
     #[test]
@@ -302,7 +371,7 @@ mod tests {
         let path = store.path(&wanted.oid);
         let reads = |expected: usize| {
             let reading = Reading::new(&crate::Cancel::new());
-            reading.knows(&Arrived([(path.clone(), seen)].into()));
+            reading.knows(&Arrived { objects: [(path.clone(), seen)].into(), ..Arrived::default() });
             let count = std::rc::Rc::new(std::cell::Cell::new(0));
             let counted = count.clone();
             crate::native_write::set_failpoint(Some(Box::new(move |step| {

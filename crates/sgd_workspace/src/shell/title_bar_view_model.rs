@@ -103,6 +103,17 @@ pub struct TitleBarViewModel {
 
 impl EventEmitter<TitleBarEvent> for TitleBarViewModel {}
 
+/// The worktrees whose making was stopped. (What removals left in the Git folder is no row of this list.)
+fn unfinished_worktrees(
+    git: &sgd_core::Git,
+    location: &sgd_core::RepositoryLocation,
+) -> Vec<sgd_core::HalfMadeWorktree> {
+    let mut found = git.half_made_worktrees(location).unwrap_or_default();
+    // (what a finished removal left is deleted by the next one, without a word)
+    found.retain(|one| one.kind != sgd_core::HalfMadeKind::Leftover);
+    found
+}
+
 impl TitleBarViewModel {
     pub fn new(
         workspace: Entity<WorkspaceController>,
@@ -130,6 +141,11 @@ impl TitleBarViewModel {
                 }
                 WorkspaceEvent::Refreshed { .. } => {
                     if let Some(session) = workspace.read(cx).session().cloned() {
+                        // (a refresh that changes nothing does not tell the observers: remotes that could not be
+                        // read yet are asked for here)
+                        if this.remotes(cx).is_none() {
+                            this.read_remotes(Some(session.clone()), false, cx);
+                        }
                         this.read_lists(session, cx);
                     }
                 }
@@ -288,8 +304,13 @@ impl TitleBarViewModel {
                             let session = open_session(&stamp_workspace, cx)?;
                             let (git, location, checkout) =
                                 (session.git.clone(), session.location.clone(), session.checkout_path());
-                            let job: Job<String> =
-                                Box::new(move |_| Ok(row_stamp(&checkout, &git.read_repository_stamp(&location))));
+                            // (a making that stops changes no file the repository's stamp has: it is looked for
+                            // each time the list opens)
+                            let job: Job<String> = Box::new(move |_| {
+                                let half_made = unfinished_worktrees(&git, &location);
+                                let repository = git.read_repository_stamp(&location);
+                                Ok(format!("{}\n{half_made:?}", row_stamp(&checkout, &repository)))
+                            });
                             Ok(job)
                         })),
                         prepare_read: Some(Rc::new(move |cx: &App| {
@@ -299,9 +320,26 @@ impl TitleBarViewModel {
                             let cache = read_cache.clone();
                             let job: Job<Vec<Arc<WorktreeItem>>> = Box::new(move |_| {
                                 let trees = cache.read_inventory(&git, &location)?.worktrees;
-                                Ok(trees
+                                // (a list of them is worth showing also where these cannot be looked for)
+                                let mut half_made = unfinished_worktrees(&git, &location);
+                                let mut rows: Vec<Arc<WorktreeItem>> = trees
                                     .iter()
                                     .map(|tree| {
+                                        let listed = half_made.iter().position(|half| {
+                                            let unfinished = half.kind == sgd_core::HalfMadeKind::Worktree;
+                                            half.folder.as_deref().filter(|_| unfinished).is_some_and(|folder| {
+                                                let folder = crate::workflow::display(folder);
+                                                let tree = crate::workflow::display(&tree.path);
+                                                PathKeys::same(Some(&folder), Some(&tree))
+                                            })
+                                        });
+                                        if let Some(at) = listed {
+                                            // (an Unlock would leave it half-made and no longer found)
+                                            let half = half_made.remove(at);
+                                            let item =
+                                                WorktreeItem::unfinished(half, Some(tree), &location.common_directory);
+                                            return Arc::new(item);
+                                        }
                                         let current = PathKeys::same(
                                             Some(&crate::workflow::display(&tree.path)),
                                             Some(&checkout),
@@ -327,7 +365,17 @@ impl TitleBarViewModel {
                                         item.item.set_actions(actions);
                                         Arc::new(item)
                                     })
-                                    .collect())
+                                    .collect();
+                                // those that the list of the worktrees does not have
+                                rows.extend(half_made.into_iter().map(|half| {
+                                    let common = &location.common_directory;
+                                    let item = match half.kind {
+                                        sgd_core::HalfMadeKind::Unproven => WorktreeItem::left_behind(half, common),
+                                        _ => WorktreeItem::unfinished(half, None, common),
+                                    };
+                                    Arc::new(item)
+                                }));
+                                Ok(rows)
                             });
                             Ok(job)
                         })),
@@ -427,11 +475,7 @@ impl TitleBarViewModel {
                                 let path = item.worktree_path().unwrap_or_default();
                                 match actions {
                                     Some(actions) => actions.update(cx, |actions, cx| {
-                                        actions.open_with_notice(
-                                            &path,
-                                            &format!("{} is already checked out in {path}.", item.branch.name),
-                                            cx,
-                                        )
+                                        actions.open_branch_worktree(item.branch.name.clone(), path, cx)
                                     }),
                                     None => accept_workspace
                                         .update(cx, |workspace, cx| workspace.open(Path::new(&path), cx)),
@@ -804,7 +848,12 @@ impl TitleBarViewModel {
             self.cache.forget_inventory();
         }
         let (git, location, cache) = (session.git.clone(), session.location.clone(), self.cache.clone());
+        let is_busy = self.workspace.read(cx).takes_busy_remote_read();
         let read = cx.background_spawn(crate::threading::guarded_read(async move {
+            if is_busy {
+                let reason = "the file of a branch is in use".into();
+                return Err(anyhow::Error::new(sgd_core::Busy { operation: "remotes".into(), reason }));
+            }
             cache.read_inventory(&git, &location).map(|inventory| inventory.remotes)
         }));
         self.remote_task = Some(cx.spawn(async move |this, cx| {
@@ -819,6 +868,9 @@ impl TitleBarViewModel {
                 if !PathKeys::same(Some(&current.location.common_directory.to_string_lossy()), Some(&common)) {
                     return;
                 }
+                // A busy repository does not say "no remotes": the button stays pending until a reading succeeds.
+                let busy = result.as_ref().is_err_and(|error| sgd_core::busy(error).is_some());
+                this.workspace.update(cx, |workspace, cx| workspace.remotes_read(busy, cx));
                 match result {
                     Ok(names) => {
                         this.cache.set_remotes(&common, names.clone());
@@ -832,7 +884,7 @@ impl TitleBarViewModel {
                             this.operations.update(cx, |tracker, cx| {
                                 tracker.report_error(internal.operation_error(Some("Reading the remotes")), cx)
                             });
-                        } else if this.cache.remotes(&common).is_none() {
+                        } else if !busy && this.cache.remotes(&common).is_none() {
                             log::warn!("reading the remotes failed: {error:#}");
                             this.cache.set_remotes(&common, Arc::default());
                             this.apply_sync(Some(current), Some(&[]), cx);
@@ -921,10 +973,19 @@ impl TitleBarViewModel {
             let (git, location) = (git.clone(), location.clone());
             crate::threading::guarded_read(async move { git.worktrees(&location) })
         });
-        let branches = cx.background_spawn(crate::threading::guarded_read(async move { git.branches(&location) }));
+        let workspace = self.workspace.clone();
+        let is_busy = workspace.read(cx).takes_busy_list_read();
+        let branches = cx.background_spawn(crate::threading::guarded_read(async move {
+            if is_busy {
+                let reason = "the file of a branch is in use".into();
+                return Err(anyhow::Error::new(sgd_core::Busy { operation: "branches".into(), reason }));
+            }
+            git.branches(&location)
+        }));
         self.reading = true;
         self.read_task = Some(cx.spawn(async move |this, cx| {
             let worktrees = worktrees.await;
+            let mut busy = worktrees.as_ref().is_err_and(|error| sgd_core::busy(error).is_some());
             crate::latency::draw_main_soon();
             this.update(cx, |this, cx| match worktrees {
                 Ok(list) if *this.worktrees != list => {
@@ -936,6 +997,7 @@ impl TitleBarViewModel {
             })
             .ok();
             let branches = branches.await;
+            busy |= branches.as_ref().is_err_and(|error| sgd_core::busy(error).is_some());
             crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {
                 this.reading = false;
@@ -949,6 +1011,7 @@ impl TitleBarViewModel {
                 }
             })
             .ok();
+            workspace.update(cx, |workspace, cx| workspace.lists_read(busy, cx));
         }));
     }
 }

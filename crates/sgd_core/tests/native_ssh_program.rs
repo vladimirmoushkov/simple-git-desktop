@@ -671,6 +671,46 @@ fn a_clone_a_fetch_and_a_push_through_openssh_end_as_with_git() {
     reset_ssh_config("");
 }
 
+/// The large files are asked for as the account that the commits are pushed as: where the built-in connection signed in with a
+/// key file, the program that asks for their sign-in is offered that one first.
+#[test]
+fn the_key_file_that_signed_in_is_the_first_one_for_large_files() {
+    gated!();
+    if harness::pageant_is_running() {
+        println!("NOT RUN: a Pageant window exists");
+        return;
+    }
+    let scratch = Scratch::new("ssh_program_lfs_key");
+    let servers = &init().servers;
+    let (port, key) = (servers.ssh_ed25519.port, servers.keys.ed25519.display().to_string());
+    reset_ssh_config(&format!("Host *\n  IdentityFile \"{key}\"\n  IdentitiesOnly yes\n"));
+    let known = init().root.join("home").join(".ssh").join("known_hosts");
+    std::fs::write(&known, format!("[127.0.0.1]:{port} {}\n", servers.host_public_key(false))).unwrap();
+    // (it connects to nothing: it writes down what it is given)
+    let folder = scratch.path("bin");
+    script(&folder.join("ssh"), RECORDER);
+    let record = scratch.path("record");
+    let git = engine(&[("PATH", folder.to_str().unwrap()), ("RECORD", record.to_str().unwrap()), ("KNOWS_G", "1")]);
+    let (bare, _, address) = served(&scratch, "lfs-key");
+    let work = scratch.work("work");
+    run_git(&work, &["remote", "add", "origin", &address]);
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 5\n", "a".repeat(64));
+    commit(&work, ".gitattributes", "*.bin filter=lfs -text\n", "attributes");
+    commit(&work, "a.bin", &pointer, "a large file");
+    run_git(&work, &["branch", "-M", "large"]);
+    let error = git.push(&git.open(&work).unwrap(), "large", Some("origin"), None).unwrap_err();
+    let _ = std::fs::remove_file(&known);
+    reset_ssh_config("");
+    assert!(format!("{error:#}").contains("words of the program"), "{error:#}");
+    let said = std::fs::read_to_string(&record).unwrap();
+    let asked = said.split("end\n").find(|call| call.contains("git-lfs-authenticate")).expect(&said);
+    let arguments: Vec<&str> = asked.lines().filter_map(|line| line.strip_prefix("argument ")).collect();
+    assert_eq!(arguments[..2], ["[-i]", &format!("[{key}]")], "{asked}");
+    assert!(!asked.contains("IdentitiesOnly"), "{asked}");
+    assert!(asked.contains("[git-lfs-authenticate /lfs-key.git upload]"), "{asked}");
+    assert_eq!(run_git(&bare, &["for-each-ref", "refs/heads/large"]), "");
+}
+
 /// The built-in connection asks the server for the path that Git asks for, byte for byte. (Git goes through OpenSSH.)
 #[test]
 fn the_built_in_connection_asks_for_the_path_git_asks_for() {

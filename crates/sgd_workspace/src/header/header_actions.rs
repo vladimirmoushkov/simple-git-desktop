@@ -24,6 +24,7 @@
 //!
 //! UI thread.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
@@ -31,7 +32,7 @@ use std::sync::Arc;
 
 use anyhow::anyhow;
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, SharedString, Task, WeakEntity};
-use sgd_core::{Cancel, Git, Progress, RepositoryLocation, WriteKind};
+use sgd_core::{Cancel, Git, HalfMadeKind, Progress, RepositoryLocation, WriteKind};
 
 use super::close_guard::CloseGuard;
 use super::header_actions_large_files::LargeFilesLook;
@@ -43,7 +44,7 @@ use crate::dialogs::{DialogModel, DialogService};
 use crate::operations::{
     Beside, GitOperationProgress, OperationError, OperationEvent, OperationHandle, OperationOptions, OperationTracker,
 };
-use crate::platform::{FilePicker, OsFamily};
+use crate::platform::{FilePicker, OsFamily, ShellLauncher};
 use crate::selectors::{BranchItem, RepositoryItem, WorktreeItem};
 use crate::settings::{PathKeys, SettingsStore};
 use crate::shell::{SyncCell, TitleBarViewModel, TitleSelectors};
@@ -134,11 +135,24 @@ pub struct HeaderGates {
     workspace: WeakEntity<WorkspaceController>,
     operations: WeakEntity<OperationTracker>,
     sync: SyncCell,
+    /// Opens folders, once the app has handed it over ([`HeaderActions::set_launcher`]).
+    launcher: Launcher,
 }
+
+type Launcher = Rc<RefCell<Option<Arc<dyn ShellLauncher>>>>;
 
 impl HeaderGates {
     pub fn new(workspace: &Entity<WorkspaceController>, operations: &Entity<OperationTracker>, sync: SyncCell) -> Self {
-        Self { workspace: workspace.downgrade(), operations: operations.downgrade(), sync }
+        Self {
+            workspace: workspace.downgrade(),
+            operations: operations.downgrade(),
+            sync,
+            launcher: Launcher::default(),
+        }
+    }
+
+    pub(super) fn launcher(&self) -> Option<Arc<dyn ShellLauncher>> {
+        self.launcher.borrow().clone()
     }
 
     pub fn session(&self, cx: &App) -> Option<Rc<WorkspaceSession>> {
@@ -228,6 +242,7 @@ impl HeaderGates {
             ids::NEW_WORKTREE => WriteKind::AddWorktree,
             ids::LOCK_WORKTREE => WriteKind::LockWorktree,
             ids::UNLOCK_WORKTREE => WriteKind::UnlockWorktree,
+            ids::REMOVE_LEFT_WORKTREE => WriteKind::RemoveWorktree,
             ids::MOVE_WORKTREE => WriteKind::MoveWorktree,
             ids::DELETE_WORKTREE => WriteKind::RemoveWorktree,
             ids::FETCH => WriteKind::Fetch,
@@ -273,6 +288,13 @@ impl HeaderGates {
             ids::NEW_WORKTREE => self.ready(cx),
             ids::LOCK_WORKTREE => self.ready(cx) && worktree.is_none_or(|item| WorktreeRules::can_lock(&item.tree)),
             ids::UNLOCK_WORKTREE => self.ready(cx) && worktree.is_none_or(|item| WorktreeRules::can_unlock(&item.tree)),
+            ids::REMOVE_LEFT_WORKTREE => {
+                self.ready(cx) && worktree.is_some_and(|item| item.left_of(HalfMadeKind::Worktree).is_some())
+            }
+            ids::OPEN_LEFT_FOLDER => {
+                self.launcher.borrow().is_some()
+                    && worktree.is_some_and(|item| item.left_of(HalfMadeKind::Unproven).is_some())
+            }
             ids::MOVE_WORKTREE => self.ready(cx) && worktree.is_none_or(|item| WorktreeRules::can_move(&item.tree)),
             ids::DELETE_WORKTREE => self.ready(cx) && worktree.is_none_or(|item| WorktreeRules::can_delete(&item.tree)),
             ids::ADD_EXISTING | ids::CLONE | ids::INITIALIZE => !self.is_writing(cx),
@@ -306,6 +328,7 @@ impl HeaderGates {
             ids::NEW_WORKTREE
             | ids::LOCK_WORKTREE
             | ids::UNLOCK_WORKTREE
+            | ids::REMOVE_LEFT_WORKTREE
             | ids::MOVE_WORKTREE
             | ids::DELETE_WORKTREE => self.not_ready_reason(cx),
             ids::REMOVE_REPOSITORY => {
@@ -389,13 +412,19 @@ impl HeaderActions {
         }
     }
 
+    /// The platform's opener of folders.
+    pub fn set_launcher(&mut self, launcher: Arc<dyn ShellLauncher>, cx: &mut Context<Self>) {
+        *self.gates.launcher.borrow_mut() = Some(launcher);
+        cx.notify();
+    }
+
     /// Registers the command handlers (C#: `AttachRegistry`, `AttachWorktrees`, `AttachBranches`, `AttachSync`).
     pub fn attach(&self, cx: &mut Context<Self>) {
         self.answer_signing_questions(cx);
         let this = cx.weak_entity();
         let gates = self.gates.clone();
         type Run = fn(&mut HeaderActions, &mut Context<HeaderActions>);
-        let table: [(&'static str, Run); 15] = [
+        let table: [(&'static str, Run); 17] = [
             (ids::ADD_EXISTING, |this, cx| this.add_existing(cx)),
             (ids::CLONE, |this, cx| this.clone_repository(cx)),
             (ids::INITIALIZE, |this, cx| this.initialize(cx)),
@@ -405,6 +434,8 @@ impl HeaderActions {
             (ids::UNLOCK_WORKTREE, |this, cx| this.unlock_worktree(None, cx)),
             (ids::MOVE_WORKTREE, |this, cx| this.move_worktree(None, cx)),
             (ids::DELETE_WORKTREE, |this, cx| this.delete_worktree(None, cx)),
+            (ids::REMOVE_LEFT_WORKTREE, |this, cx| this.remove_left_worktree(None, cx)),
+            (ids::OPEN_LEFT_FOLDER, |this, cx| this.open_left_folder(None, cx)),
             (ids::SWITCH_BRANCH, |this, cx| this.switch_branch(None, cx)),
             (ids::NEW_BRANCH, |this, cx| this.new_branch(cx)),
             (ids::MERGE_BRANCH, |this, cx| this.merge_branch(None, cx)),
@@ -460,6 +491,8 @@ impl HeaderActions {
             (ids::UNLOCK_WORKTREE, RowTarget::Worktree(item)) => self.unlock_worktree(Some(item), cx),
             (ids::MOVE_WORKTREE, RowTarget::Worktree(item)) => self.move_worktree(Some(item), cx),
             (ids::DELETE_WORKTREE, RowTarget::Worktree(item)) => self.delete_worktree(Some(item), cx),
+            (ids::REMOVE_LEFT_WORKTREE, RowTarget::Worktree(item)) => self.remove_left_worktree(Some(item), cx),
+            (ids::OPEN_LEFT_FOLDER, RowTarget::Worktree(item)) => self.open_left_folder(Some(item), cx),
             (ids::REMOVE_REPOSITORY, RowTarget::Repository(item)) => self.remove_repository(Some(item), cx),
             (ids::REPOSITORY_SETTINGS, RowTarget::Repository(item)) => {
                 self.hooks.open_repository_settings(Some(item.entry.clone()), cx);

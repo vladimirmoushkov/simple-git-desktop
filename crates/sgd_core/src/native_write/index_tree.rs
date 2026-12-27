@@ -9,10 +9,11 @@
 
 use super::worktree_writer;
 use crate::Cancel;
-use crate::cache_tree::{MAX_DEPTH, Node, parse};
+use crate::cache_tree::{MAX_DEPTH, Node, Nodes, parse};
 use crate::file_mode;
 use crate::object_id::Format;
-use git2::{Error, Index, IndexViews, ObjectType, Odb, Oid, Repository};
+use git2::{Error, Index, IndexViews, ObjectType, Odb, OdbObject, Oid, Repository};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const LINK: u32 = 0o120000;
@@ -87,16 +88,16 @@ fn write_with_what_is_known(repo: &Repository, index: &mut Index, proved: bool, 
     let odb = repo.odb()?;
     let mut views = index.views()?;
     let entries = entries_of(&mut views);
-    let mut node = whole(&remembered, ids);
+    let nodes = whole(&remembered, ids);
+    let mut node = nodes.as_ref().map(Nodes::root);
     if !proved
-        && let Some(root) = &node
+        && let Some(root) = node
         && !are_right(&entries, root, ids, &odb)?
     {
         node = None;
     }
-    let mut walk = Walk { repo, ids, odb: &odb, fits: true, depth: 0 };
-    let made = files_are_there(repo, &odb, &entries, node.as_ref(), cancel)
-        .and_then(|()| walk.folder(b"", &entries, 0, node.as_ref()));
+    let mut walk = Walk { repo, ids, odb: &odb, fits: true };
+    let made = files_are_there(repo, &odb, &entries, node, cancel).and_then(|()| walk.whole(&entries, node));
     // (the entries are the index's own, which is changed below)
     drop(entries);
     drop(views);
@@ -114,11 +115,10 @@ fn files_are_there(
     repo: &Repository,
     odb: &Odb,
     entries: &[Entry<'_>],
-    root: Option<&Node>,
+    root: Option<Node<'_>>,
     cancel: &Cancel,
 ) -> Result<(), Stop> {
-    let mut files = Vec::new();
-    files_to_make(entries, 0, root, 0, &mut files);
+    let files = files_to_make(entries, root);
     if files.iter().any(|entry| entry.stage != 0 || entry.id.is_zero()) {
         return Err(Stop::NotATree);
     }
@@ -155,18 +155,20 @@ fn files_are_there(
 }
 
 /// The files in the folders whose trees `node` does not remember. (A remembered tree has remembered ones below it.)
-fn files_to_make<'e>(
-    entries: &'e [Entry<'e>],
-    cut: usize,
-    node: Option<&Node>,
-    depth: usize,
-    files: &mut Vec<&'e Entry<'e>>,
-) {
-    if depth > MAX_DEPTH || node.is_some_and(|node| node.entries >= 0) {
-        return;
-    }
+fn files_to_make<'e>(entries: &'e [Entry<'e>], root: Option<Node<'_>>) -> Vec<&'e Entry<'e>> {
+    let mut files = Vec::new();
+    // the folders that the next entry is in: where the entries of each end, what its path takes, and what is remembered
+    let mut open = vec![(entries.len(), 0, root)];
     let mut at = 0;
-    while let Some(entry) = entries.get(at) {
+    if root.is_some_and(|node| node.entries() >= 0) {
+        return files;
+    }
+    while let Some((end, cut, node)) = open.last().copied() {
+        if at == end {
+            open.pop();
+            continue;
+        }
+        let entry = &entries[at];
         let Some(slash) = entry.path[cut..].iter().position(|byte| *byte == b'/') else {
             if entry.mode != GITLINK {
                 files.push(entry);
@@ -175,11 +177,15 @@ fn files_to_make<'e>(
             continue;
         };
         let (folder, name) = (&entry.path[..cut + slash + 1], &entry.path[cut..cut + slash]);
-        let end = at + count_below(&entries[at..], folder);
+        let end = at + count_below(&entries[at..end], folder);
         let node = node.and_then(|node| node.child(name, usize::MAX));
-        files_to_make(&entries[at..end], folder.len(), node, depth + 1, files);
-        at = end;
+        if open.len() > MAX_DEPTH || node.is_some_and(|node| node.entries() >= 0) {
+            at = end;
+        } else {
+            open.push((end, folder.len(), node));
+        }
     }
+    files
 }
 
 /// Makes `index` forget its trees when one of them is not what the entries give. For a write of the index that makes no
@@ -191,7 +197,10 @@ pub(crate) fn forget_if_wrong(repo: &Repository, index: &mut Index) -> Result<()
     }
     let ids = Format::of(repo)?;
     let right = match whole(&remembered, ids) {
-        Some(root) => !root.has_valid() || are_right(&entries_of(&mut index.views()?), &root, ids, &repo.odb()?)?,
+        Some(nodes) => {
+            let root = nodes.root();
+            !root.has_valid() || are_right(&entries_of(&mut index.views()?), root, ids, &repo.odb()?)?
+        }
         None => false,
     };
     if right { Ok(()) } else { index.set_tree_cache(&[]) }
@@ -202,10 +211,10 @@ pub(crate) fn forget_if_wrong(repo: &Repository, index: &mut Index) -> Result<()
 pub(crate) fn remember(repo: &Repository, index: &mut Index, id: Oid) -> Result<(), Error> {
     let remembered = index.tree_cache()?;
     let ids = Format::of(repo)?;
-    let node = whole(&remembered, ids);
+    let nodes = whole(&remembered, ids);
     let known = {
         let mut views = index.views()?;
-        match known_from(&repo.odb()?, ids, Some(id), b"", &entries_of(&mut views), 0, node.as_ref(), 0) {
+        match known_from(&repo.odb()?, ids, id, &entries_of(&mut views), nodes.as_ref().map(Nodes::root)) {
             Ok(known) => known,
             Err(Stop::NotATree) => return Ok(()),
             Err(Stop::Missing(error) | Stop::Failed(error)) => return Err(error),
@@ -222,26 +231,100 @@ struct Known {
     node: Vec<u8>,
 }
 
-/// What is known of the folder `name` with `entries`, by `node` and by the tree `id`, if there is one: the tree is right when
-/// it holds, byte for byte, what the entries give. (The trees of an early Git, with other modes, are not remembered after a
-/// switch by Git either: its next commit makes them anew.)
-#[allow(clippy::too_many_arguments)]
-fn known_from(
-    odb: &Odb,
-    ids: Format,
+/// A folder that [`known_from`] looks through.
+struct Looked<'e, 'n, 'o> {
+    name: &'e [u8],
+    entries: &'e [Entry<'e>],
+    node: Option<Node<'n>>,
     id: Option<Oid>,
-    name: &[u8],
-    entries: &[Entry<'_>],
+    /// The tree `id`, when there is one.
+    object: Option<OdbObject<'o>>,
+    /// The folders in it: where the name is, and the id.
+    folders: Vec<(Range<usize>, Range<usize>)>,
+    /// Where the search for the next folder goes on: both are in the order of a tree.
+    from: usize,
+    made: TreeOf<'e>,
+    below: Vec<u8>,
+    all_known: bool,
+}
+
+impl<'e, 'n> Looked<'e, 'n, '_> {
+    fn next_folder(&mut self, ids: Format) -> Result<Option<Below<'e, 'n>>, Stop> {
+        let Some((name, entries, cut)) = self.made.next_folder(|_| true)? else { return Ok(None) };
+        let text = self.object.as_ref().map_or(&b""[..], |object| object.data());
+        let found = self.folders[self.from..].iter().position(|(other, _)| text[other.clone()] == *name);
+        let found = found.map(|at| self.from + at);
+        self.from = found.map_or(self.from, |at| at + 1);
+        let id = found.map(|at| ids.id_of(&text[self.folders[at].1.clone()])).transpose()?;
+        let node = self.node.and_then(|node| node.child(name, self.made.tree.folders));
+        Ok(Some(Below { name, entries, cut, node, id }))
+    }
+
+    fn end(self) -> Known {
+        let text = self.object.as_ref().map_or(&b""[..], |object| object.data());
+        let made = self.made.tree;
+        let is_known = self.object.is_some() && self.all_known && made.complete && made.text == text;
+        let id = self.id.filter(|_| is_known);
+        let node = as_node(self.name, self.entries, made.folders, id, &self.below);
+        Known { id, node }
+    }
+}
+
+/// A folder to go into: its name, its entries, what its path (with its slash) takes, what is remembered of it, and its tree in
+/// the one that the index is compared with.
+struct Below<'e, 'n> {
+    name: &'e [u8],
+    entries: &'e [Entry<'e>],
     cut: usize,
-    node: Option<&Node>,
-    depth: usize,
-) -> Result<Known, Stop> {
-    if let Some(node) = node.filter(|node| node.entries >= 0) {
+    node: Option<Node<'n>>,
+    id: Option<Oid>,
+}
+
+/// A folder as the extension holds it, with `below`, those in it. Without an id it is not valid.
+fn as_node(name: &[u8], entries: &[Entry<'_>], folders: usize, id: Option<Oid>, below: &[u8]) -> Vec<u8> {
+    let mut node = [name, b"\0"].concat();
+    let count = if id.is_some() { entries.len() as i64 } else { -1 };
+    node.extend_from_slice(format!("{count} {folders}\n").as_bytes());
+    if let Some(id) = id {
+        node.extend_from_slice(id.as_bytes());
+    }
+    node.extend_from_slice(below);
+    node
+}
+
+/// What is known of the folder with `entries`, by `root` and by the tree `id`: the tree of a folder is right when it holds,
+/// byte for byte, what the entries give. (The trees of an early Git, with other modes, are not remembered after a switch by Git
+/// either: its next commit makes them anew.)
+fn known_from(odb: &Odb, ids: Format, id: Oid, entries: &[Entry<'_>], root: Option<Node<'_>>) -> Result<Known, Stop> {
+    let mut open = Vec::new();
+    let mut known = look(odb, ids, Below { name: b"", entries, cut: 0, node: root, id: Some(id) }, &mut open)?;
+    loop {
+        if let Some(known) = known.take() {
+            let Some(last) = open.last_mut() else { return Ok(known) };
+            last.below.extend_from_slice(&known.node);
+            last.all_known &= known.id.is_some();
+            last.made.give(known.id.unwrap_or(ids.zero()), |_| true)?;
+        }
+        known = match open.last_mut().map(|last| last.next_folder(ids)).transpose()?.flatten() {
+            Some(folder) => look(odb, ids, folder, &mut open)?,
+            None => open.pop().map(Looked::end),
+        };
+    }
+}
+
+/// What is known of a folder without a look into it, or it is put on the list.
+fn look<'e, 'n, 'o>(
+    odb: &'o Odb,
+    ids: Format,
+    Below { name, entries, cut, node, id }: Below<'e, 'n>,
+    open: &mut Vec<Looked<'e, 'n, 'o>>,
+) -> Result<Option<Known>, Stop> {
+    if let Some(node) = node.filter(|node| node.entries() >= 0) {
         let mut out = Vec::new();
         node.write(&mut out);
-        return Ok(Known { id: Some(ids.id_of(node.id)?), node: out });
+        return Ok(Some(Known { id: Some(ids.id_of(node.id())?), node: out }));
     }
-    if depth > MAX_DEPTH {
+    if open.len() > MAX_DEPTH {
         return Err(Stop::NotATree);
     }
     let object = id.and_then(|id| odb.read(id).ok()).filter(|object| object.kind() == ObjectType::Tree);
@@ -249,36 +332,14 @@ fn known_from(
     let (mut folders, mut rest) = (Vec::new(), text);
     while let Some((mode, name_and_id)) = next_in_tree(&mut rest, ids.raw_len()) {
         if mode == 0o040000 {
-            let (name, id) = name_and_id.split_at(name_and_id.len() - ids.raw_len());
-            folders.push((&name[..name.len() - 1], id));
+            let end = text.len() - rest.len();
+            let id = end - ids.raw_len();
+            folders.push((end - name_and_id.len()..id - 1, id..end));
         }
     }
-    let (mut below, mut all_known, mut from) = (Vec::new(), true, 0);
-    let made = tree(
-        entries,
-        cut,
-        |_| true,
-        |name, place, entries, cut| {
-            // (both are in the order of a tree, so the search goes on where the last folder was)
-            let found = folders[from..].iter().position(|(other, _)| *other == name).map(|at| from + at);
-            from = found.map_or(from, |at| at + 1);
-            let id = found.map(|at| ids.id_of(folders[at].1)).transpose()?;
-            let child = node.and_then(|node| node.child(name, place));
-            let known = known_from(odb, ids, id, name, entries, cut, child, depth + 1)?;
-            below.extend_from_slice(&known.node);
-            all_known &= known.id.is_some();
-            Ok(known.id.unwrap_or(ids.zero()))
-        },
-    )?;
-    let id = id.filter(|_| object.is_some() && all_known && made.complete && made.text == text);
-    let mut node = [name, b"\0"].concat();
-    let count = if id.is_some() { entries.len() as i64 } else { -1 };
-    node.extend_from_slice(format!("{count} {}\n", made.folders).as_bytes());
-    if let Some(id) = id {
-        node.extend_from_slice(id.as_bytes());
-    }
-    node.extend_from_slice(&below);
-    Ok(Known { id, node })
+    let made = TreeOf::new(entries, cut);
+    open.push(Looked { name, entries, node, id, object, folders, from: 0, made, below: Vec::new(), all_known: true });
+    Ok(None)
 }
 
 /// Whether `index` holds what the tree `id` does, by the trees that it remembers, which are known to be right
@@ -287,60 +348,80 @@ fn known_from(
 pub(crate) fn is_known_as(repo: &Repository, index: &Index, id: Oid) -> Result<bool, Error> {
     let remembered = index.tree_cache()?;
     let ids = Format::of(repo)?;
-    let Some(root) = whole(&remembered, ids).filter(Node::has_valid) else { return Ok(false) };
-    if root.entries >= 0 {
-        return Ok(root.id == id.as_bytes());
+    let Some(nodes) = whole(&remembered, ids).filter(|nodes| nodes.root().has_valid()) else { return Ok(false) };
+    let root = nodes.root();
+    if root.entries() >= 0 {
+        return Ok(root.id() == id.as_bytes());
     }
-    holds(&repo.odb()?, ids, id.as_bytes(), &entries_of(&mut index.views()?), 0, &root, 0)
+    holds(&repo.odb()?, ids, id, &entries_of(&mut index.views()?), root)
 }
 
-/// Whether `entries`, all below one folder whose path (with its slash) takes `cut` bytes, are what the tree `id` holds.
-fn holds(
-    odb: &Odb,
-    ids: Format,
-    id: &[u8],
-    entries: &[Entry<'_>],
+/// A folder that [`holds`] compares.
+struct Compared<'e, 'n, 'o> {
+    tree: OdbObject<'o>,
+    /// How much of the tree was compared, how many entries, and how many folders there were.
+    read: usize,
+    at: usize,
+    folders: usize,
+    /// All below the folder, whose path (with its slash) takes `cut` bytes.
+    entries: &'e [Entry<'e>],
     cut: usize,
-    node: &Node,
-    depth: usize,
-) -> Result<bool, Error> {
-    let Ok(tree) = odb.read(ids.id_of(id)?) else { return Ok(false) };
-    if tree.kind() != ObjectType::Tree || depth > MAX_DEPTH {
-        return Ok(false);
-    }
-    let (mut rest, mut at, mut folders) = (tree.data(), 0, 0);
-    while !rest.is_empty() {
+    node: Node<'n>,
+}
+
+/// Whether `entries` are what the tree `id` holds.
+fn holds(odb: &Odb, ids: Format, id: Oid, entries: &[Entry<'_>], root: Node<'_>) -> Result<bool, Error> {
+    let mut open: Vec<Compared> = Vec::new();
+    let mut next = Some((id, entries, 0, root));
+    loop {
+        if let Some((id, entries, cut, node)) = next.take() {
+            let Ok(tree) = odb.read(id) else { return Ok(false) };
+            if tree.kind() != ObjectType::Tree || open.len() > MAX_DEPTH {
+                return Ok(false);
+            }
+            open.push(Compared { tree, read: 0, at: 0, folders: 0, entries, cut, node });
+        }
+        let Some(last) = open.last_mut() else { return Ok(true) };
+        let mut rest = &last.tree.data()[last.read..];
+        if rest.is_empty() {
+            if last.at != last.entries.len() {
+                return Ok(false);
+            }
+            open.pop();
+            continue;
+        }
         let Some((mode, name_and_id)) = next_in_tree(&mut rest, ids.raw_len()) else { return Ok(false) };
+        last.read = last.tree.data().len() - rest.len();
         let (name, id) = name_and_id.split_at(name_and_id.len() - ids.raw_len());
         let name = &name[..name.len() - 1];
-        let Some(entry) = entries.get(at) else { return Ok(false) };
-        let below = &entry.path[cut..];
+        let Some(entry) = last.entries.get(last.at) else { return Ok(false) };
+        let below = &entry.path[last.cut..];
         if mode != 0o040000 {
             let same = below == name && entry.mode == mode && entry.id.as_bytes() == id;
             if !same || entry.stage != 0 || entry.later {
                 return Ok(false);
             }
-            at += 1;
+            last.at += 1;
             continue;
         }
         if !below.strip_prefix(name).is_some_and(|below| below.starts_with(b"/")) {
             return Ok(false);
         }
-        let cut = cut + name.len() + 1;
-        let end = at + count_below(&entries[at..], &entry.path[..cut]);
-        let same = match node.child(name, folders) {
-            Some(child) if child.entries >= 0 => child.id == id,
-            Some(child) => holds(odb, ids, id, &entries[at..end], cut, child, depth + 1)?,
+        let cut = last.cut + name.len() + 1;
+        let end = last.at + count_below(&last.entries[last.at..], &entry.path[..cut]);
+        match last.node.child(name, last.folders) {
+            Some(child) if child.entries() >= 0 => {
+                if child.id() != id {
+                    return Ok(false);
+                }
+            }
+            Some(child) => next = Some((ids.id_of(id)?, &last.entries[last.at..end], cut, child)),
             // (a new folder, or one that was forgotten: the index knows nothing below it)
             None => return Ok(false),
-        };
-        if !same {
-            return Ok(false);
         }
-        folders += 1;
-        at = end;
+        last.folders += 1;
+        last.at = end;
     }
-    Ok(at == entries.len())
 }
 
 /// The entries in the order of the file (an index in memory can be sorted without regard to case).
@@ -361,11 +442,9 @@ fn entries_of<'v>(views: &'v mut IndexViews<'_>) -> Vec<Entry<'v>> {
     entries
 }
 
-fn whole(remembered: &[u8], ids: Format) -> Option<Node<'_>> {
+fn whole(remembered: &[u8], ids: Format) -> Option<Nodes<'_>> {
     let mut at = 0;
-    let mut root = parse(remembered, &mut at, ids.raw_len()).filter(|_| at == remembered.len())?;
-    root.sort_as_trees();
-    Some(root)
+    parse(remembered, &mut at, ids.raw_len()).filter(|_| at == remembered.len())
 }
 
 /// How many of `entries`, the first of which is below `folder` (with its slash), are below it.
@@ -381,22 +460,35 @@ struct Tree {
     complete: bool,
 }
 
-/// The tree of `entries`, all below one folder whose path (with its slash) takes `cut` bytes. `may_stand` says whether a
-/// name may be in it, and `id_of` gives the id of a
-/// subfolder: its name, how many came before it, its entries, and what its path takes.
-fn tree<'e>(
+/// The tree of `entries` while it is made, all below one folder whose path (with its slash) takes `cut` bytes. `may_stand` says
+/// whether a name may be in it.
+struct TreeOf<'e> {
     entries: &'e [Entry<'e>],
     cut: usize,
-    may_stand: impl Fn(&[u8]) -> bool,
-    mut id_of: impl FnMut(&'e [u8], usize, &'e [Entry<'e>], usize) -> Result<Oid, Stop>,
-) -> Result<Tree, Stop> {
-    let mut tree = Tree { text: Vec::with_capacity(entries.len().min(1 << 12) * 48), folders: 0, complete: true };
-    let mut at = 0;
-    while let Some(entry) = entries.get(at) {
-        let rest = &entry.path[cut..];
-        let (mode, name, id) = match rest.iter().position(|byte| *byte == b'/') {
-            None => {
-                let twice = entries.get(at + 1).is_some_and(|next| next.path == entry.path);
+    at: usize,
+    tree: Tree,
+    /// The name of the folder that was told last.
+    folder: &'e [u8],
+}
+
+impl<'e> TreeOf<'e> {
+    fn new(entries: &'e [Entry<'e>], cut: usize) -> Self {
+        let tree = Tree { text: Vec::with_capacity(entries.len().min(1 << 12) * 48), folders: 0, complete: true };
+        TreeOf { entries, cut, at: 0, tree, folder: b"" }
+    }
+
+    /// Takes in the files up to the next folder in it, and tells that one: its name, its entries, and what its path takes. Its
+    /// id has to come next ([`TreeOf::give`]). `None`: the tree is whole.
+    #[allow(clippy::type_complexity)]
+    fn next_folder(
+        &mut self,
+        may_stand: impl Fn(&[u8]) -> bool,
+    ) -> Result<Option<(&'e [u8], &'e [Entry<'e>], usize)>, Stop> {
+        let entries = self.entries;
+        while let Some(entry) = entries.get(self.at) {
+            let rest = &entry.path[self.cut..];
+            let Some(slash) = rest.iter().position(|byte| *byte == b'/') else {
+                let twice = entries.get(self.at + 1).is_some_and(|next| next.path == entry.path);
                 if entry.stage != 0 || twice || rest.is_empty() || entry.id.is_zero() {
                     return Err(Stop::NotATree);
                 }
@@ -407,47 +499,53 @@ fn tree<'e>(
                     GITLINK => b"160000 ",
                     _ => return Err(Stop::NotATree),
                 };
-                tree.complete &= !entry.later;
-                at += 1;
-                (mode, rest, entry.id)
+                self.tree.complete &= !entry.later;
+                self.at += 1;
+                self.push(mode, rest, entry.id, &may_stand)?;
+                continue;
+            };
+            let (folder, name) = (&entry.path[..self.cut + slash + 1], &rest[..slash]);
+            let file = &folder[..folder.len() - 1];
+            if name.is_empty() || entries[..self.at].binary_search_by(|other| other.path.cmp(file)).is_ok() {
+                return Err(Stop::NotATree);
             }
-            Some(slash) => {
-                let (folder, name) = (&entry.path[..cut + slash + 1], &rest[..slash]);
-                let file = &folder[..folder.len() - 1];
-                if name.is_empty() || entries[..at].binary_search_by(|other| other.path.cmp(file)).is_ok() {
-                    return Err(Stop::NotATree);
-                }
-                let end = at + count_below(&entries[at..], folder);
-                let id = id_of(name, tree.folders, &entries[at..end], folder.len())?;
-                tree.folders += 1;
-                at = end;
-                (&b"40000 "[..], name, id)
-            }
-        };
+            let from = self.at;
+            self.at += count_below(&entries[from..], folder);
+            self.folder = name;
+            return Ok(Some((name, &entries[from..self.at], folder.len())));
+        }
+        Ok(None)
+    }
+
+    /// The id of the folder that was told last.
+    fn give(&mut self, id: Oid, may_stand: impl Fn(&[u8]) -> bool) -> Result<(), Stop> {
+        self.tree.folders += 1;
+        self.push(b"40000 ", self.folder, id, may_stand)
+    }
+
+    fn push(&mut self, mode: &[u8], name: &[u8], id: Oid, may_stand: impl Fn(&[u8]) -> bool) -> Result<(), Stop> {
         if !may_stand(name) {
             return Err(Stop::NotATree);
         }
-        tree.text.extend_from_slice(mode);
-        tree.text.extend_from_slice(name);
-        tree.text.push(0);
-        tree.text.extend_from_slice(id.as_bytes());
+        let text = &mut self.tree.text;
+        text.extend_from_slice(mode);
+        text.extend_from_slice(name);
+        text.push(0);
+        text.extend_from_slice(id.as_bytes());
+        Ok(())
     }
-    Ok(tree)
 }
 
 /// A valid node and the entries below its folder, whose path (with its slash) takes `cut` bytes.
 struct Claim<'a> {
-    node: &'a Node<'a>,
+    node: Node<'a>,
     entries: &'a [Entry<'a>],
     cut: usize,
 }
 
 /// Whether every valid node in `root` is what the entries give.
-fn are_right(entries: &[Entry<'_>], root: &Node, ids: Format, odb: &Odb) -> Result<bool, Error> {
-    let mut claims = Vec::new();
-    if !claims_of(root, entries, 0, &mut claims) {
-        return Ok(false);
-    }
+fn are_right(entries: &[Entry<'_>], root: Node<'_>, ids: Format, odb: &Odb) -> Result<bool, Error> {
+    let Some(claims) = claims_of(root, entries) else { return Ok(false) };
     let threads = match entries.len() {
         ..ONE_THREAD => 1,
         _ => std::thread::available_parallelism().map_or(1, |count| count.get().min(4)),
@@ -469,7 +567,7 @@ fn are_right(entries: &[Entry<'_>], root: &Node, ids: Format, odb: &Odb) -> Resu
     for answer in answers {
         let Some(others) = answer? else { return Ok(false) };
         for (node, text) in others {
-            if !has_early_modes(odb, ids, node.id, &text)? {
+            if !has_early_modes(odb, ids, node.id(), &text)? {
                 return Ok(false);
             }
         }
@@ -477,51 +575,61 @@ fn are_right(entries: &[Entry<'_>], root: &Node, ids: Format, odb: &Odb) -> Resu
     Ok(true)
 }
 
-/// Collects the valid nodes in and below `node`. `false`: one of them is for a folder that has no entries, or for another
-/// number of them.
-fn claims_of<'a>(node: &'a Node<'a>, entries: &'a [Entry<'a>], cut: usize, claims: &mut Vec<Claim<'a>>) -> bool {
-    if node.entries >= 0 {
-        if node.entries != entries.len() as i64 {
-            return false;
+/// The valid nodes in and below `root`, in the order of their paths. `None`: one of them is for a folder that has no entries, or
+/// for another number of them.
+fn claims_of<'a>(root: Node<'a>, entries: &'a [Entry<'a>]) -> Option<Vec<Claim<'a>>> {
+    let mut claims = Vec::new();
+    let mut next = vec![Claim { node: root, entries, cut: 0 }];
+    while let Some(Claim { node, entries, cut }) = next.pop() {
+        if let Some(first) = entries.first() {
+            for child in node.children().rev() {
+                let folder = [&first.path[..cut], child.name(), b"/"].concat();
+                let from = entries.partition_point(|entry| entry.path < folder.as_slice());
+                let below = &entries[from..from + count_below(&entries[from..], &folder)];
+                if !below.is_empty() {
+                    next.push(Claim { node: child, entries: below, cut: folder.len() });
+                } else if child.has_valid() {
+                    return None;
+                }
+            }
+        } else if node.children().any(Node::has_valid) {
+            return None;
         }
-        claims.push(Claim { node, entries, cut });
+        if node.entries() >= 0 {
+            if node.entries() != entries.len() as i64 {
+                return None;
+            }
+            claims.push(Claim { node, entries, cut });
+        }
     }
-    let Some(first) = entries.first() else { return !node.children.iter().any(Node::has_valid) };
-    let above = &first.path[..cut];
-    node.children.iter().all(|child| {
-        let folder = [above, child.name, b"/"].concat();
-        let from = entries.partition_point(|entry| entry.path < folder.as_slice());
-        let below = &entries[from..from + count_below(&entries[from..], &folder)];
-        if below.is_empty() { !child.has_valid() } else { claims_of(child, below, folder.len(), claims) }
-    })
+    Some(claims)
 }
 
 /// A node, and the tree that the entries give for it when that has another id.
-type Other<'a> = (&'a Node<'a>, Vec<u8>);
+type Other<'a> = (Node<'a>, Vec<u8>);
 
 /// Of `claims`, those whose tree has another id than the node says, with that tree. `None`: one of them is no tree.
 fn other_ids<'a>(claims: &[Claim<'a>], ids: Format) -> Result<Option<Vec<Other<'a>>>, Error> {
     let mut others = Vec::new();
     for claim in claims {
         // (whether a name may stand in a tree is asked where one is made: this one was made already)
-        let made = tree(
-            claim.entries,
-            claim.cut,
-            |_| true,
-            |name, place, _, _| {
-                let child = claim.node.child(name, place).filter(|child| child.entries >= 0);
-                Ok(ids.id_of(child.ok_or(Stop::NotATree)?.id)?)
-            },
-        );
+        let made = (|| {
+            let mut made = TreeOf::new(claim.entries, claim.cut);
+            while let Some((name, ..)) = made.next_folder(|_| true)? {
+                let child = claim.node.child(name, made.tree.folders).filter(|child| child.entries() >= 0);
+                made.give(ids.id_of(child.ok_or(Stop::NotATree)?.id())?, |_| true)?;
+            }
+            Ok(made.tree)
+        })();
         let made = match made {
             Ok(made) => made,
             Err(Stop::NotATree) => return Ok(None),
             Err(Stop::Missing(error) | Stop::Failed(error)) => return Err(error),
         };
-        if !made.complete || made.folders != claim.node.children.len() {
+        if !made.complete || made.folders != claim.node.folders() {
             return Ok(None);
         }
-        if ids.hash(ObjectType::Tree, &made.text)?.as_bytes() != claim.node.id {
+        if ids.hash(ObjectType::Tree, &made.text)?.as_bytes() != claim.node.id() {
             others.push((claim.node, made.text));
         }
     }
@@ -565,8 +673,6 @@ struct Walk<'a> {
     odb: &'a Odb<'a>,
     /// Whether the index remembers exactly what the entries give.
     fits: bool,
-    /// How many folders the one being made is in.
-    depth: usize,
 }
 
 struct Made {
@@ -577,39 +683,70 @@ struct Made {
     node: Vec<u8>,
 }
 
+/// A folder whose tree is being made.
+struct Making<'e, 'n> {
+    name: &'e [u8],
+    /// What the index remembers of it, and is right.
+    node: Option<Node<'n>>,
+    made: TreeOf<'e>,
+    below: Vec<u8>,
+    complete: bool,
+}
+
 impl Walk<'_> {
-    /// The tree of `entries`, as in [`tree`]. `node` is what the index remembers of it, and is right.
-    fn folder(&mut self, name: &[u8], entries: &[Entry<'_>], cut: usize, node: Option<&Node>) -> Result<Made, Stop> {
-        if self.depth > MAX_DEPTH {
+    /// The tree of `entries`. `root` is what the index remembers of it, and is right.
+    fn whole(&mut self, entries: &[Entry<'_>], root: Option<Node<'_>>) -> Result<Made, Stop> {
+        let repo = self.repo;
+        let may_stand = |name: &[u8]| repo.is_tree_entry_name(name);
+        let mut open = Vec::new();
+        let mut made = self.begin(b"", entries, 0, root, &mut open)?;
+        loop {
+            if let Some(made) = made.take() {
+                let Some(last) = open.last_mut() else { return Ok(made) };
+                last.complete &= made.complete;
+                last.below.extend_from_slice(&made.node);
+                last.made.give(made.id, may_stand)?;
+            }
+            made = match open.last_mut().map(|last| last.made.next_folder(may_stand)).transpose()?.flatten() {
+                Some((name, entries, cut)) => {
+                    let node = open.last().and_then(|last| last.node?.child(name, last.made.tree.folders));
+                    self.begin(name, entries, cut, node, &mut open)?
+                }
+                None => open.pop().map(|last| self.end(last)).transpose()?,
+            };
+        }
+    }
+
+    /// The folder as it is remembered, when its trees are stored, or it is put on the list.
+    fn begin<'e, 'n>(
+        &self,
+        name: &'e [u8],
+        entries: &'e [Entry<'e>],
+        cut: usize,
+        node: Option<Node<'n>>,
+        open: &mut Vec<Making<'e, 'n>>,
+    ) -> Result<Option<Made>, Stop> {
+        if open.len() > MAX_DEPTH {
             return Err(Stop::NotATree);
         }
-        let remembered = node.filter(|node| node.entries >= 0);
-        if let Some(node) = remembered
+        if let Some(node) = node.filter(|node| node.entries() >= 0)
             && self.are_stored(node)?
         {
             let mut out = Vec::new();
             node.write(&mut out);
-            return Ok(Made { id: self.ids.id_of(node.id)?, complete: true, node: out });
+            return Ok(Some(Made { id: self.ids.id_of(node.id())?, complete: true, node: out }));
         }
-        self.depth += 1;
-        let (mut below, mut complete) = (Vec::new(), true);
-        let repo = self.repo;
-        let made = tree(
-            entries,
-            cut,
-            |name| repo.is_tree_entry_name(name),
-            |name, place, entries, cut| {
-                let made = self.folder(name, entries, cut, node.and_then(|node| node.child(name, place)))?;
-                complete &= made.complete;
-                below.extend_from_slice(&made.node);
-                Ok(made.id)
-            },
-        )?;
-        self.depth -= 1;
-        complete &= made.complete;
+        open.push(Making { name, node, made: TreeOf::new(entries, cut), below: Vec::new(), complete: true });
+        Ok(None)
+    }
+
+    fn end(&mut self, Making { name, node, made, below, complete }: Making<'_, '_>) -> Result<Made, Stop> {
+        let TreeOf { entries, cut, tree: made, .. } = made;
+        let remembered = node.filter(|node| node.entries() >= 0);
+        let complete = complete && made.complete;
         let id = self.ids.hash(ObjectType::Tree, &made.text)?;
-        let right = remembered.is_some_and(|node| node.id == id.as_bytes());
-        self.fits &= right == complete && node.is_some_and(|node| node.children.len() == made.folders);
+        let right = remembered.is_some_and(|node| node.id() == id.as_bytes());
+        self.fits &= right == complete && node.is_some_and(|node| node.folders() == made.folders);
         // (as Git: a file whose object is missing ends the write where its folder's tree is made, and is not looked at
         // where the tree is known; a submodule's commit is never looked at)
         let there = self.odb.exists(id);
@@ -623,22 +760,13 @@ impl Walk<'_> {
         if !there {
             self.odb.write(ObjectType::Tree, &made.text)?;
         }
-        let mut node = [name, b"\0"].concat();
-        let count = if complete { entries.len() as i64 } else { -1 };
-        node.extend_from_slice(format!("{count} {}\n", made.folders).as_bytes());
-        if complete {
-            node.extend_from_slice(id.as_bytes());
-        }
-        node.extend_from_slice(&below);
+        let node = as_node(name, entries, made.folders, complete.then_some(id), &below);
         Ok(Made { id, complete, node })
     }
 
-    fn are_stored(&self, node: &Node) -> Result<bool, Error> {
-        if !self.odb.exists(self.ids.id_of(node.id)?) {
-            return Ok(false);
-        }
-        for child in &node.children {
-            if !self.are_stored(child)? {
+    fn are_stored(&self, node: Node<'_>) -> Result<bool, Error> {
+        for node in node.with_all_below() {
+            if !self.odb.exists(self.ids.id_of(node.id())?) {
                 return Ok(false);
             }
         }
@@ -854,6 +982,57 @@ mod tests {
         assert_eq!((index.len(), other.len()), (500, 500));
         assert!(index.iter().all(|entry| entry.path.starts_with(b"other")));
         drop((index, other, repo));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// What the trees of an index take of the stack does not grow with the depth of its folders. (More than this one has would end
+    /// the whole program.)
+    #[test]
+    fn deep_folders_need_no_more_of_the_stack() {
+        let folder = std::env::temp_dir().join(format!("simplegit-deep-stack-{}", crate::revisions::unique_name()));
+        let at = folder.clone();
+        let small = std::thread::Builder::new().stack_size(160 * 1024);
+        let done = small.spawn(move || {
+            let repo = Repository::init(at).unwrap();
+            let blob = repo.blob(b"text\n").unwrap();
+            let mut index = Index::new().unwrap();
+            let time = git2::IndexTime::new(0, 0);
+            let mut entry = git2::IndexEntry {
+                ctime: time,
+                mtime: time,
+                dev: 0,
+                ino: 0,
+                mode: 0o100644,
+                uid: 0,
+                gid: 0,
+                file_size: 0,
+                id: blob,
+                flags: 0,
+                flags_extended: 0,
+                path: [&b"a/".repeat(MAX_DEPTH)[..], b"f"].concat(),
+            };
+            index.add(&entry).unwrap();
+            // (a folder that stays known: without one nothing is compared)
+            let deep = std::mem::replace(&mut entry.path, b"z/f".to_vec());
+            index.add(&entry).unwrap();
+            entry.path = deep;
+            let id = write(&repo, &mut index, false).unwrap();
+            // (all of them are remembered now)
+            assert_eq!(write(&repo, &mut index, false).unwrap(), id);
+            index.set_tree_cache(&[]).unwrap();
+            remember(&repo, &mut index, id).unwrap();
+            forget_if_wrong(&repo, &mut index).unwrap();
+            assert!(is_known_as(&repo, &index, id).unwrap());
+            // a change in the deepest folder: each one is looked into, and compared
+            index.add(&entry).unwrap();
+            assert!(!is_known_as(&repo, &index, repo.blob(b"other").unwrap()).unwrap());
+            assert!(is_known_as(&repo, &index, id).unwrap());
+            entry.id = repo.blob(b"other\n").unwrap();
+            index.add(&entry).unwrap();
+            assert!(!is_known_as(&repo, &index, id).unwrap());
+            assert_ne!(write(&repo, &mut index, false).unwrap(), id);
+        });
+        done.unwrap().join().unwrap();
         let _ = std::fs::remove_dir_all(folder);
     }
 

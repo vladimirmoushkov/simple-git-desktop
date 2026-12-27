@@ -11,12 +11,13 @@
 //!
 //! **The order** ([`Git::remove_half_made_worktree`]): the files are counted, a note says where the folder will be, the
 //! folder is set aside with one rename and counted again, the registration is renamed out of `worktrees` (from there on the
-//! worktree is gone), both are deleted. A stop before leaves the mark and the note, and the next removal puts the folder back
+//! worktree is gone), both are deleted; a stop there leaves what [`leftovers`] finds. A stop before leaves the mark and the note, and the next removal puts the folder back
 //! and begins again. What is new since the person's yes puts everything back too. The branch stays.
 //!
 //! No link is followed. A folder whose `.git` file does not lead to the registration is somebody else's and stays.
 
-use super::path_removal::remove_untracked_in;
+use super::kept_modules;
+use super::leftovers::{self, Note};
 use super::worktree_guard::AsWritten;
 use super::{failpoint, lock_file, lock_owner};
 use crate::Git;
@@ -37,16 +38,25 @@ const LOCKED: &str = "locked";
 const INITIALIZING: &[u8] = b"initializing";
 /// This engine's record of a making.
 const RECORD: &str = "sgd-making";
-/// The name that the working folder has while it is set aside, for the removal after one that was stopped.
-const NOTE: &str = "sgd-removing";
-const ASIDE: &str = "sgd-half-made-";
 /// So long nothing may have changed where nobody can tell whether a process still makes the worktree.
 const QUIET: Duration = Duration::from_secs(600);
 
-/// A worktree whose making was stopped.
+/// What a [`HalfMadeWorktree`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HalfMadeKind {
+    /// A worktree whose making was stopped.
+    Worktree,
+    /// What a removal that was stopped at its end left: nobody needs it, and the removal deletes it without a question.
+    Leftover,
+    /// A folder that a removal set aside, and nothing proves that it was finished. It is only named: `folder` can hold work.
+    Unproven,
+}
+
+/// A worktree whose making was stopped, or what a removal left in the Git folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HalfMadeWorktree {
-    /// The name of its registration, which the calls about it take.
+    pub kind: HalfMadeKind,
+    /// The name of its registration, or of what is left in the Git folder, which the calls about it take.
     pub id: String,
     /// The folder that was made for it, when that is known. It can be gone, or somebody else's by now.
     pub folder: Option<PathBuf>,
@@ -71,6 +81,8 @@ pub enum HalfMadeRefusal {
     NotConfirmed,
     /// These files would be lost and were not confirmed.
     MoreLost(Vec<String>),
+    /// A folder that an earlier removal set aside, without a proof that nobody needs it ([`HalfMadeKind::Unproven`]).
+    Unproven(PathBuf),
 }
 
 impl std::fmt::Display for HalfMadeRefusal {
@@ -93,6 +105,12 @@ impl std::fmt::Display for HalfMadeRefusal {
                 let files: Vec<&str> = files.iter().map(String::as_str).collect();
                 write!(f, "This would be lost without your consent: {}.", set_aside::named(&files))
             }
+            HalfMadeRefusal::Unproven(folder) => write!(
+                f,
+                "{} is a folder that an earlier removal moved there and did not finish. It may hold work that is nowhere \
+                 else. Look into it, then delete it yourself.",
+                folder.display()
+            ),
         }?;
         write!(f, " Nothing was changed.")
     }
@@ -289,18 +307,9 @@ fn branch_of(admin: &Path) -> Option<String> {
 }
 
 /// The folder set aside by a removal that was stopped, when it is there. Only a name that such a removal gives is followed.
-fn set_aside_before(common: &Path, admin: &Path, folder: Option<&Path>) -> Result<Option<PathBuf>> {
-    let name = match std::fs::read_to_string(admin.join(NOTE)) {
-        Ok(name) => name,
-        Err(error) if crate::not_there::is_missing(&error) => return Ok(None),
-        Err(error) => return Err(not_seen((admin.join(NOTE), error))),
-    };
-    let name = name.trim_end();
-    if !name.starts_with(ASIDE) || Path::new(name).components().count() != 1 {
-        return Ok(None);
-    }
-    let beside = folder.map(|folder| folder.with_file_name(name));
-    Ok([Some(common.join(name)), beside].into_iter().flatten().find(|at| at.symlink_metadata().is_ok()))
+fn set_aside_before(common: &Path, admin: &Path) -> Result<Option<PathBuf>> {
+    let note = Note::read(admin).map_err(not_seen)?;
+    Ok(note.map(|note| note.place(common).map_err(not_seen)).transpose()?.flatten())
 }
 
 /// What becomes of the folder.
@@ -407,6 +416,15 @@ fn tree_of<'a>(repo: &'a Repository, admin: &Path) -> Option<git2::Tree<'a>> {
     repo.find_commit(id).ok()?.tree().ok()
 }
 
+/// What an earlier removal left under the name `id`, unless that is a worktree's.
+fn leftover(common: &Path, id: &str) -> Result<Option<leftovers::Leftover>> {
+    if !leftovers::is_one(id) || common.join("worktrees").join(id).symlink_metadata().is_ok() {
+        return Ok(None);
+    }
+    let left = leftovers::found(common).into_iter().find(|left| left.name == id);
+    left.map(Some).ok_or_else(|| HalfMadeRefusal::Gone.into())
+}
+
 /// The registration `id`, which is one name in `worktrees` and no link.
 fn registration(common: &Path, id: &str) -> Result<PathBuf> {
     let is_a_name =
@@ -453,7 +471,7 @@ impl Begun<'_> {
             ))
         });
         if self.noted && stays.is_none() {
-            let _ = std::fs::remove_file(self.admin.join(NOTE));
+            Note::remove(self.admin);
         }
         if self.locked {
             let _ = std::fs::remove_file(self.admin.join("index.lock"));
@@ -466,17 +484,18 @@ impl Begun<'_> {
 }
 
 impl Git {
-    /// The worktrees whose making was stopped, also those that no list of worktrees shows. It costs one look into
-    /// `worktrees` and one for each worktree there.
+    /// The worktrees whose making was stopped, also those that no list of worktrees shows, and what removals that were
+    /// stopped left in the Git folder. It costs one look into the Git folder, one into `worktrees` and one for each worktree
+    /// there.
     pub fn half_made_worktrees(&self, location: &RepositoryLocation) -> Result<Vec<HalfMadeWorktree>> {
         let common = &location.common_directory;
         let entries = match std::fs::read_dir(common.join("worktrees")) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(not_seen((common.join("worktrees"), error))),
         };
         let mut found = Vec::new();
-        for entry in entries.flatten() {
+        for entry in entries.into_iter().flatten().flatten() {
             let admin = entry.path();
             let Ok(id) = entry.file_name().into_string() else { continue };
             if !is_found(&admin) {
@@ -490,6 +509,7 @@ impl Git {
                 Maker::Unknown => false,
             };
             found.push(HalfMadeWorktree {
+                kind: HalfMadeKind::Worktree,
                 folder: folder_of(common, &admin),
                 branch: branch_of(&admin),
                 id,
@@ -497,6 +517,13 @@ impl Git {
             });
         }
         found.sort_by(|a, b| a.id.cmp(&b.id));
+        found.extend(leftovers::found(common).into_iter().map(|left| HalfMadeWorktree {
+            kind: if left.is_proven { HalfMadeKind::Leftover } else { HalfMadeKind::Unproven },
+            id: left.name,
+            folder: Some(left.folder),
+            branch: None,
+            is_abandoned: left.is_proven,
+        }));
         Ok(found)
     }
 
@@ -504,9 +531,14 @@ impl Git {
     /// no files of its commit. Ignored files count too. Nothing of a folder that stays is named.
     pub fn lost_with_half_made_worktree(&self, location: &RepositoryLocation, id: &str) -> Result<Vec<String>> {
         let common = &location.common_directory;
+        if let Some(left) = leftover(common, id)? {
+            let files =
+                if left.is_proven { Vec::new() } else { set_aside::files_in(&left.folder).map_err(not_seen)? };
+            return Ok(files.iter().map(|file| set_aside::shown(file)).collect());
+        }
         let admin = registration(common, id)?;
         let folder = folder_of(common, &admin);
-        let now = set_aside_before(common, &admin, folder.as_deref())?.or(folder);
+        let now = set_aside_before(common, &admin)?.or(folder);
         match now {
             Some(now) if fate(&now, &admin, common)? == Fate::Goes => lost_in(self, common, &admin, &now),
             _ => Ok(Vec::new()),
@@ -537,11 +569,21 @@ impl Git {
         nobody_makes_it: bool,
     ) -> Result<Vec<String>> {
         let common = &super::resolved_folder(&location.common_directory);
+        if let Some(left) = leftover(common, id)? {
+            if !left.is_proven {
+                return Err(HalfMadeRefusal::Unproven(left.folder).into());
+            }
+            self.release_readers(location);
+            return Ok(leftovers::clean(common));
+        }
         let admin = &registration(common, id)?;
+        if let Some(reason) = kept_modules::reason(admin) {
+            return Err(refused(reason));
+        }
         let folder = folder_of(common, admin);
         let branch = branch_of(admin);
         // 1. nobody makes it
-        let stopped = set_aside_before(common, admin, folder.as_deref())?;
+        let stopped = set_aside_before(common, admin)?;
         match maker(admin) {
             Maker::Gone => {}
             Maker::Running => return Err(HalfMadeRefusal::BeingMade.into()),
@@ -577,6 +619,8 @@ impl Git {
             if more.is_empty() { Ok(()) } else { Err(HalfMadeRefusal::MoreLost(more).into()) }
         };
         goes.map_or(Ok(()), more)?;
+        let (aside_name, gone_name) =
+            (set_aside::name(leftovers::WORKTREE_ASIDE), set_aside::name(leftovers::WORKTREE_GONE));
         let mut begun = Begun { admin, locked: false, noted: false, aside: None };
         let outcome = (|| -> Result<PathBuf> {
             step("half-made:lock")?;
@@ -584,12 +628,11 @@ impl Git {
             begun.locked = lock_file::create_exclusive(&admin.join("index.lock")).is_ok();
             if let Some(folder) = goes {
                 // 4. the note first: a stop after the rename must not leave a folder that nobody finds
-                let name = set_aside::name(ASIDE);
                 begun.noted = true;
-                lock_file::write_whole(&admin.join(NOTE), format!("{name}\n").as_bytes(), None)
+                Note::write(admin, &aside_name, folder)
                     .map_err(|error| refused(format!("a note could not be written ({error})")))?;
                 step("half-made:aside")?;
-                let aside = set_aside::to(folder, common, &name).map_err(|error| {
+                let aside = set_aside::to(folder, common, &aside_name).map_err(|error| {
                     refused(format!(
                         "the folder {} could not be moved ({error}). Close the programs that have a file or folder in it open",
                         folder.display()
@@ -598,10 +641,16 @@ impl Git {
                 begun.aside = Some((folder, aside));
                 step("half-made:count")?;
                 more(&begun.aside.as_ref().unwrap().1)?;
+            } else {
+                // (one of an earlier removal, whose folder is back)
+                Note::remove(admin);
             }
-            // 5. from here on the worktree is gone
+            // 5. from here on the worktree is gone, which the new name says, and the note in it for the folder
             step("half-made:registration")?;
-            let away = common.join(set_aside::name(ASIDE));
+            if let Some(reason) = kept_modules::reason(admin) {
+                return Err(refused(reason));
+            }
+            let away = common.join(&*gone_name);
             super::index_txn::rename_with_retry(admin, &away, Duration::from_secs(2))
                 .map_err(|error| refused(format!("its registration could not be moved ({})", error.message())))?;
             Ok(away)
@@ -610,24 +659,19 @@ impl Git {
             Ok(away) => away,
             Err(error) => return Err(begun.undo_after(error)),
         };
-        let aside = begun.aside.map(|(_, aside)| aside);
         let worktrees = common.join("worktrees");
         if !set_aside::has_something(&worktrees) {
             let _ = std::fs::remove_dir(&worktrees);
         }
         let mut notes = Vec::new();
-        for place in aside.iter().chain([&away]) {
-            step("half-made:delete").ok();
-            let (Some(parent), Some(name)) = (place.parent(), place.file_name()) else { continue };
-            let removal = remove_untracked_in(parent, &[PathBuf::from(name)], None);
-            if !removal.notices.is_empty() {
-                notes.push(format!(
-                    "The worktree is removed, but not everything of it could be deleted. The rest is in {}: {}.",
-                    place.display(),
-                    removal.notices.join("; ")
-                ));
-            }
+        if let Err(rest) = leftovers::finish(common, &away) {
+            notes.push(format!(
+                "The worktree is removed, but not everything of it could be deleted. {rest} The next removal tries again."
+            ));
         }
+        // (and what earlier removals left; not this one's again)
+        notes.extend(leftovers::clean(common));
+        drop((aside_name, gone_name));
         // 6. what stays
         match (folder, &fate) {
             (Some(folder), Some(Fate::Stays(why))) => {

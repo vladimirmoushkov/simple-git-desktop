@@ -437,8 +437,12 @@ pub fn writes() -> Vec<Row> {
         after(locked_side, "unlock_worktree", |git, on| git.unlock_worktree(&on.repo, &on.worktree(&on.fixture.side))),
         row("remove_worktree", |git, on| git.remove_worktree(&on.repo, &on.worktree(&on.fixture.side))),
         after(half_made, "remove_half_made_worktree", |git, on| {
-            let lost = git.lost_with_half_made_worktree(&on.repo, "half")?;
-            done(git.remove_half_made_worktree(&on.repo, "half", &lost, false))
+            // (what an earlier one left is in the list too)
+            for half in git.half_made_worktrees(&on.repo)? {
+                let lost = git.lost_with_half_made_worktree(&on.repo, &half.id)?;
+                git.remove_half_made_worktree(&on.repo, &half.id, &lost, false)?;
+            }
+            Ok(())
         }),
         row("remove_worktree_with", |git, on| git.remove_worktree_with(&on.repo, &on.worktree(&on.fixture.side), 1)),
         after(absolute_remote, "fetch", |git, on| git.fetch(&on.repo, &Cancel::new(), None)),
@@ -460,6 +464,9 @@ pub fn writes() -> Vec<Row> {
         }),
         after(one_behind, "rewrite_remote", |git, on| {
             git.rewrite_remote(&on.repo, &rewrite(on), None, &Cancel::new(), None)
+        }),
+        after(one_behind, "rewrite_remote_noticing", |git, on| {
+            done(git.rewrite_remote_noticing(&on.repo, &rewrite(on), None, &Cancel::new(), None))
         }),
         row("save_remote", |git, on| {
             let remote = Remote {

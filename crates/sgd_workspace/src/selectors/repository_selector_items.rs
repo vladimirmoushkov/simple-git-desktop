@@ -2,9 +2,10 @@
 
 use std::path::Path;
 
-use sgd_core::{BranchReference, BranchTracking, Worktree};
+use sgd_core::{BranchReference, BranchTracking, HalfMadeKind, HalfMadeRefusal, HalfMadeWorktree, Worktree};
 
 use super::selector_item::SelectorItem;
+use crate::commands::repository_commands;
 use crate::header::{WorktreeRules, n0};
 use crate::settings::{PathKeys, RecentRepository};
 use crate::workflow::display;
@@ -104,6 +105,8 @@ impl AsRef<SelectorItem> for RepositoryItem {
 pub struct WorktreeItem {
     pub item: SelectorItem,
     pub tree: Worktree,
+    /// Its making was stopped: the row offers to remove what is left, and nothing else.
+    pub half_made: Option<HalfMadeWorktree>,
 }
 
 impl WorktreeItem {
@@ -135,7 +138,70 @@ impl WorktreeItem {
         } else {
             path
         });
-        Self { item, tree }
+        Self { item, tree, half_made: None }
+    }
+
+    /// The stopped making or removal of this row, when it is of `kind`.
+    pub fn left_of(&self, kind: HalfMadeKind) -> Option<&HalfMadeWorktree> {
+        self.half_made.as_ref().filter(|half| half.kind == kind)
+    }
+
+    /// The row of a folder that a removal set aside and did not finish. Nothing removes it here.
+    pub fn left_behind(half: HalfMadeWorktree, common: &Path) -> Self {
+        let folder = half.folder.clone().unwrap_or_else(|| common.join(&half.id));
+        let shown = display(&folder);
+        let tree = Worktree {
+            path: folder.clone(),
+            head: None,
+            branch: None,
+            is_main: false,
+            is_bare: false,
+            is_detached: false,
+            is_locked: false,
+            lock_reason: None,
+            is_prunable: false,
+            prune_reason: None,
+            removal_pending: false,
+        };
+        let mut item = SelectorItem::new(shown.clone(), tree.name(), None, Some(shown));
+        item.is_enabled = false;
+        item.set_actions([repository_commands::OPEN_LEFT_FOLDER]);
+        item.tags = vec!["Left behind".to_string()];
+        // (the engine's words, without what it says after a refusal)
+        let words = HalfMadeRefusal::Unproven(folder).to_string();
+        item.tooltip = Some(words.trim_end_matches(" Nothing was changed.").to_string());
+        Self { item, tree, half_made: Some(half) }
+    }
+
+    /// The row of a worktree whose making was stopped. `listed`: what the list of the worktrees has for it, if it has.
+    pub fn unfinished(half: HalfMadeWorktree, listed: Option<&Worktree>, common: &Path) -> Self {
+        let tree = listed.cloned().unwrap_or_else(|| Worktree {
+            path: half.folder.clone().unwrap_or_else(|| common.join("worktrees").join(&half.id)),
+            head: None,
+            branch: half.branch.clone(),
+            is_main: false,
+            is_bare: false,
+            is_detached: false,
+            is_locked: true,
+            lock_reason: None,
+            is_prunable: false,
+            prune_reason: None,
+            removal_pending: false,
+        });
+        let path = half.folder.as_deref().map(display);
+        let shown = path.clone().unwrap_or_else(|| "Its folder was not recorded".to_string());
+        let key = path.unwrap_or_else(|| format!("unfinished:{}", half.id));
+        let name = if half.folder.is_some() { tree.name() } else { half.id.clone() };
+        let mut item = SelectorItem::new(key, name, half.branch.clone(), Some(shown.clone()));
+        item.is_enabled = false;
+        item.set_actions([repository_commands::REMOVE_LEFT_WORKTREE]);
+        // ("Remove what is left of <name>")
+        for action in &mut item.actions {
+            action.item_title = format!("of {}", item.title);
+        }
+        item.tags = vec!["Unfinished".to_string()];
+        item.tooltip = Some(format!("Creating this worktree was interrupted.\n{shown}"));
+        Self { item, tree, half_made: Some(half) }
     }
 
     /// Lock, move and delete apply to linked worktrees only.

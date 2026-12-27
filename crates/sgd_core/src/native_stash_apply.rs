@@ -1109,6 +1109,7 @@ pub(crate) fn apply_commit(
     // (once, as the index is written once; Git writes it several times on the way)
     index_changed(&mut hooks, true);
     worktree_writer::forget_record(location.git_directory.as_path());
+    notices.extend(request.reading.of_the_download());
     if conflicting {
         return Ok(StashApplyResult { index_restored: !staged, conflicts, dropped: false, notices });
     }

@@ -6,7 +6,10 @@
 #![allow(dead_code)]
 
 pub mod cache_tree;
+#[cfg(windows)]
+pub mod marked;
 pub mod no_ssh;
+pub mod oracle;
 
 use sgd_core::Git;
 use std::path::{Path, PathBuf};
@@ -145,7 +148,17 @@ pub fn git_in_sh() -> String {
 /// folder, as [`run`] requires. `command` leaves the environment alone beyond the configuration: a test that compares
 /// what a hook sees needs it equal.
 pub fn command() -> Command {
-    let mut command = Command::new(&environment().git);
+    command_of(&environment().git)
+}
+
+/// As [`command`], with the Git 2.98.0 that the variable `SGD_GIT_NEWER` names, for what that version does otherwise. None
+/// without the variable.
+pub fn newer_command() -> Option<Command> {
+    std::env::var_os("SGD_GIT_NEWER").map(|program| command_of(Path::new(&program)))
+}
+
+fn command_of(program: &Path) -> Command {
+    let mut command = Command::new(program);
     command
         .current_dir(&environment().root)
         .env("LC_ALL", "C")

@@ -904,7 +904,7 @@ fn uncommitted_changes_are_stashed_first_or_kept_and_staged_ones_must_be_stashed
         assert_eq!(dialog.dialog().secondary_text, None);
         assert_eq!(
             dialog.changes_note().as_deref(),
-            Some("1 changed file uncommitted on feature, staged. Git cherry-picks only over a clean index, so it is stashed first.")
+            Some("1 changed file uncommitted on feature, staged. A cherry-pick needs a clean index, so it is stashed first.")
         );
     });
     dialog.update(cx, |dialog, cx| dialog.set_no_commit(true, cx));
@@ -929,7 +929,7 @@ fn an_untracked_file_in_the_way_offers_the_stash(cx: &mut TestAppContext) {
     accept_open(&h, cx);
     let offer = h.wait_dialog::<ConfirmationDialog>(cx);
     offer.read_with(cx, |offer, _| {
-        assert_eq!(offer.dialog().title.as_ref(), "Git did not cherry-pick to feature");
+        assert_eq!(offer.dialog().title.as_ref(), "Could not cherry-pick to feature");
         assert_eq!(offer.target.as_deref(), Some("g.txt"));
         assert_eq!(offer.dialog().primary_text.as_ref(), "Stash and cherry-pick");
     });
@@ -1028,7 +1028,7 @@ fn a_failure_after_the_stash_says_the_changes_are_in_it_whatever_the_failure() {
     let wrapped = CherryPickActions::after_stash(refused, stash);
     assert_eq!(
         wrapped.to_string(),
-        format!("Git did not cherry-pick. Your changes are safe in the stash “{stash}”.\n\nfatal: refused")
+        format!("Could not cherry-pick. Your changes are safe in the stash “{stash}”.\n\nfatal: refused")
     );
     assert_eq!(wrapped.downcast_ref::<sgd_core::GitError>().map(|e| e.exit_code), Some(128));
 }
@@ -1620,7 +1620,11 @@ fn the_end_of_a_stopped_pick_offers_to_bring_the_changes_back(cx: &mut TestAppCo
         wait_idle(&h, cx);
         press(&h, cx, "Bring them back");
         if way == "continue" {
-            assert!(pump(cx, |cx| short(&h, cx).as_deref() == Some("Conflicts in 1 file")), "{:?}", h.notice(cx));
+            assert!(
+                pump(cx, |cx| short(&h, cx).as_deref() == Some("Conflicts in 1 file · stash kept")),
+                "{:?}",
+                h.notice(cx)
+            );
             wait_idle(&h, cx);
             assert_eq!(run(&checkout, &["stash", "list"]).lines().count(), 1);
             continue;

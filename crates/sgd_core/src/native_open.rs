@@ -97,7 +97,7 @@ fn own_worktree_value(
     Ok(value)
 }
 
-/// The folder an absolute or relative `core.worktree` names as Git reports it (`strbuf_realpath`): links are followed,
+/// The folder an absolute or relative `core.worktree` names as Git reports it: links are followed,
 /// every other part is spelled as written, which on a disk that ignores capitals need not be the disk's spelling. None
 /// when a link cannot be read or they go in a circle.
 #[cfg(unix)]
@@ -267,7 +267,12 @@ pub(crate) fn open(git: &Git, path: &Path) -> Result<RepositoryLocation> {
     }
     git.look_for_substituted(&common_directory, Some(&repository));
     match crate::other_repository::formats_of(&repository) {
-        Ok(kept) => git.remember_formats(&git_directory, kept),
+        Ok(kept) => {
+            if let Some(reason) = context.other_references(kept.tables) {
+                return Err(unsupported_error("open this repository", format!("{reason}; nothing was changed")));
+            }
+            git.remember_formats(&git_directory, kept);
+        }
         Err(error) => {
             return Err(unsupported_error(
                 "open this repository",

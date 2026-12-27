@@ -42,7 +42,13 @@ typedef enum {
 	/** descend into symlinked directories */
 	GIT_ITERATOR_DESCEND_SYMLINKS = (1u << 7),
 	/** hash files in workdir or filesystem iterators */
-	GIT_ITERATOR_INCLUDE_HASH = (1u << 8)
+	GIT_ITERATOR_INCLUDE_HASH = (1u << 8),
+	/**
+	 * Simple Git Desktop: README.md, patch 123. The files of references:
+	 * folders of any depth, and a link that leads nowhere is an entry and
+	 * not the end of the walk.
+	 */
+	GIT_ITERATOR_REFERENCES = (1u << 9)
 } git_iterator_flag_t;
 
 typedef enum {

@@ -1,4 +1,4 @@
-//! `git stash drop` without a Git program: `refs/stash` and its reflog `logs/refs/stash`, as Git's `reflog_delete`
+//! `git stash drop` without a Git program: `refs/stash` and its reflog `logs/refs/stash`, as Git
 //! changes them (the oracle tests in `tests/native_stash_drop.rs` compare the files).
 //!
 //! The list is the reflog, newest line last: `stash@{0}` is the last line. Dropping a line removes it, the line after it

@@ -209,6 +209,11 @@ impl TextArea {
         self
     }
 
+    pub fn set_height(&mut self, height: AreaHeight, cx: &mut Context<Self>) {
+        self.height = height;
+        cx.notify();
+    }
+
     pub fn text(&self) -> &str {
         &self.content
     }
@@ -956,6 +961,7 @@ impl Render for TextArea {
             .bg(bg)
             .border_1()
             .border_color(border)
+            .children(focused.then(crate::kit::reveal))
             .overflow_hidden()
             .text_size(px(self.font_size))
             .when(self.mono, |d| d.font_family(MONO_FONT))

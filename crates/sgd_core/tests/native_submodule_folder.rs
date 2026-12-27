@@ -377,6 +377,26 @@ fn the_lists_show_a_submodule_behind_a_link_as_one_that_is_not_checked_out() {
     }
 }
 
+#[test]
+fn the_list_says_which_submodule_is_reached_through_a_link() {
+    let made = made("submodule_folder_linked", Place::At);
+    let far = made.sb.path("far");
+    link(&far, &made.dir.join("above"));
+    std::fs::create_dir(made.dir.join("plain")).unwrap();
+    repository(&made.dir.join("there"));
+    write(&made.dir.join("there"), "a.txt", "a\n");
+    let there = commit_all(&made.dir.join("there"), T0, "one");
+    for (name, path, commit) in [("a", "above/other", &made.one), ("p", "plain", &made.one), ("t", "there", &there)] {
+        declare(&made.dir, name, path, "/nowhere", commit);
+    }
+    let listed = native().list_submodules(&location(&made.dir)).unwrap();
+    let said: Vec<(&str, bool, bool)> =
+        listed.iter().map(|one| (one.path.as_str(), one.linked, one.is_initialized())).collect();
+    let expected =
+        [("above/other", true, false), ("plain", false, false), ("sub", true, false), ("there", false, true)];
+    assert_eq!(said, expected);
+}
+
 type Other = fn(&Git, &Made, &[Change]) -> anyhow::Result<()>;
 
 /// The other calls that meet a submodule in the checkout, and whether they work with a link above it.
@@ -385,7 +405,11 @@ const OTHERS: [(&str, Other, bool); 7] = [
     ("unstage", |git, made, changes| git.unstage(&location(&made.dir), changes), true),
     ("stash", |git, made, _| git.stash(&location(&made.dir), None, false, &Cancel::new()).map(drop), false),
     ("switch", |git, made, _| git.switch(&location(&made.dir), "before", None, &Cancel::new()), false),
-    ("remove", |git, made, _| git.remove_submodule(&location(&made.dir), &made.path, 100).map(drop), false),
+    (
+        "remove",
+        |git, made, _| git.remove_submodule(&location(&made.dir), &made.path, &Default::default()).map(drop),
+        false,
+    ),
     (
         "count what a removal loses",
         |git, made, _| git.lost_with_submodule(&location(&made.dir), &made.path).map(drop),
@@ -400,6 +424,7 @@ const OTHERS: [(&str, Other, bool); 7] = [
 
 #[test]
 fn the_other_calls_leave_what_is_behind_the_link_alone() {
+    let mut wrong = Vec::new();
     for place in PLACES {
         for (what, call, works) in OTHERS {
             let what = format!("{what}, {place:?}");
@@ -410,15 +435,83 @@ fn the_other_calls_leave_what_is_behind_the_link_alone() {
             git_try(&made.dir, &["commit", "-q", "-m", "with the submodule"]);
             let git = native();
             let status = git.status(&location(&made.dir));
-            let changes: Vec<Change> = status
+            let mut changes: Vec<Change> = status
                 .map(|status| status.changes.into_iter().filter(|change| change.path == made.path).collect())
                 .unwrap_or_default();
+            let listed = changes.clone();
+            if changes.is_empty() {
+                // (its removal, as the patch shows it)
+                changes.push(deleted(&made.path));
+            }
+            let index = std::fs::read(made.dir.join(".git/index")).unwrap();
             let other = whole(&made.other);
             let answer = call(&git, &made, &changes);
             assert_unchanged(&other, &made.other, &what);
             if matches!(place, Place::Above | Place::Inside) {
-                assert_eq!(answer.is_ok(), works, "{what}: {answer:?}");
+                if answer.is_ok() != works {
+                    wrong.push(format!("{what}: {answer:?}, listed as {listed:?}"));
+                } else if !works && std::fs::read(made.dir.join(".git/index")).unwrap() != index {
+                    wrong.push(format!("{what}: the index changed"));
+                }
             }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+fn deleted(path: &str) -> Change {
+    Change {
+        path: path.to_string(),
+        old_path: None,
+        index_code: '.',
+        worktree_code: 'D',
+        is_untracked: false,
+        is_unmerged: false,
+        is_submodule: true,
+        changed_inside: false,
+        commit_moved: false,
+        head_object: None,
+        index_object: None,
+    }
+}
+
+/// With a junction in the submodule's own place it is refused as well, and a new repository behind one is staged as Git does.
+#[cfg(windows)]
+#[test]
+fn staging_takes_no_commit_from_behind_a_junction_for_a_submodule() {
+    let made = made("submodule_folder_junction", Place::At);
+    let recorded = || git_ok(&made.dir, &["ls-files", "-s", "--", &made.path]);
+    let before = recorded();
+    let error = native().stage(&location(&made.dir), &[deleted(&made.path)]).expect_err("it was staged").to_string();
+    assert!(error.contains(REFUSED) && error.contains("nothing was changed"), "{error}");
+    assert_eq!(recorded(), before);
+    // (`-f`: Git for Windows looks through the junction, and finds another commit there than the one that is staged)
+    git_ok(&made.dir, &["rm", "-q", "-f", "--cached", &made.path]);
+    let new = Change { is_untracked: true, index_code: '?', worktree_code: '?', ..deleted(&made.path) };
+    native().stage(&location(&made.dir), &[new]).unwrap();
+    assert!(recorded().contains(&head_id(&made.other)), "{}", recorded());
+}
+
+/// Git for Windows beside it, for the record.
+#[cfg(windows)]
+#[test]
+#[ignore = "says what this Git does; for the probe"]
+fn what_git_does_with_a_submodule_behind_a_junction() {
+    println!("{}", git_ok(Path::new("."), &["--version"]));
+    for place in PLACES {
+        let made = made("submodule_folder_git", place);
+        register(&made.dir, "s");
+        println!("{place:?}: recorded {}, there {}", made.one, head_id(&made.other));
+        println!("ours: {:?}", native().status(&location(&made.dir)).map(|status| status.changes));
+        for args in [
+            &["status", "--porcelain=v2"][..],
+            &["diff", "--", &made.path],
+            &["submodule", "update"],
+            &["add", "--", &made.path],
+            &["ls-files", "-s", "--", &made.path],
+        ] {
+            let said = git_try(&made.dir, args);
+            println!("git {args:?}: {}\n{}{}", said.code, said.stdout, said.stderr);
         }
     }
 }
@@ -469,7 +562,7 @@ fn a_removal_counts_nothing_behind_a_link_inside_the_submodule() {
     let names = git_ok(&top.join("m"), &["status", "--porcelain", "--ignore-submodules=none"]);
     let lost = git.lost_with_submodule(&location(&top), "m").unwrap();
     assert!(lost.changed <= names.lines().count(), "{lost:?}\n{names}");
-    git.remove_submodule(&location(&top), "m", lost.count()).unwrap();
+    git.remove_submodule(&location(&top), "m", &lost).unwrap();
     assert!(top.join("m").symlink_metadata().is_err());
     assert_unchanged(&other, &made.other, "remove");
 }

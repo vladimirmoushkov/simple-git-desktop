@@ -20,6 +20,7 @@
 #define GIT_HTTP_PERMANENT_REDIRECT                   308
 #define GIT_HTTP_STATUS_UNAUTHORIZED                  401
 #define GIT_HTTP_STATUS_PROXY_AUTHENTICATION_REQUIRED 407
+#define GIT_HTTP_STATUS_REQUEST_TIMEOUT               408
 #define GIT_HTTP_STATUS_TOO_MANY_REQUESTS             429
 
 /* Simple Git Desktop: the longest text of a Retry-After header that is kept */
@@ -53,6 +54,8 @@ typedef struct {
 	         expect_continue : 1,      /**< Use expect/continue negotiation */
 	         new_connection : 1,       /**< Simple Git Desktop: not on a used one */
 	         after_the_list : 1,       /**< ... but for the one the list has just come on */
+	         after_a_question : 1,     /**< ... or a small request, on one that has stayed open */
+	         is_question : 1,          /**< Simple Git Desktop: small, and may go twice */
 	         is_push : 1;              /**< Simple Git Desktop: it carries what is pushed */
 } git_http_request;
 
@@ -140,6 +143,13 @@ extern bool git_http_client_has_response(git_http_client *client);
  * @return true if the request can be sent again, false otherwise
  */
 extern bool git_http_client_was_closed(git_http_client *client);
+
+/*
+ * Simple Git Desktop: whether an answer that a server also sends unasked, before
+ * it closes an idle connection, can be that and not the answer to the push. The
+ * connection had a request before it, and all of the push is out.
+ */
+extern bool git_http_client_may_be_unasked(git_http_client *client);
 
 /*
  * Simple Git Desktop: the connection is not used again. The sign-in stays.

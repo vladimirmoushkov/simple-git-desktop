@@ -72,7 +72,7 @@ fn what_a_proxy_says_before_its_answer_is_not_the_answer() {
     }
 }
 
-/// The status is read after a push in chunks as after a small one. Whoever answers 403 has not taken it; after the others it is
+/// The status is read after a push in chunks as after a small one. Whoever answers 4xx has not taken it; after the others it is
 /// open, and the message says why. It goes out once.
 #[test]
 fn the_status_counts_however_the_push_was_sent() {
@@ -90,9 +90,12 @@ fn the_status_counts_however_the_push_was_sent() {
         let place = Place::with_size("pa-status", secure, &options, size);
         let error = place.push().unwrap_err();
         let said = format!("{error:#}");
-        if status == "403" {
+        if status.starts_with('4') {
             is_no_push(&place, &error);
-            assert!(said.contains("HTTP 403") && said.contains("The remote was not changed."), "{what}: {said}");
+            assert!(
+                said.contains(&format!("HTTP {status}")) && said.contains("The remote was not changed."),
+                "{what}: {said}"
+            );
         } else {
             assert!(push_unsure(&error).is_some() && said.contains("may have arrived"), "{what}: {said}");
             assert!(said.contains(&format!("status code: {status}")), "{what}: {said}");

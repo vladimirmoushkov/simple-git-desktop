@@ -182,10 +182,9 @@ fn verdicts(
         .filter_map(|name| repo.find_reference(std::str::from_utf8(name).ok()?).ok()?.resolve().ok()?.target())
         .collect();
     let tips = || {
-        let mut tips = HashSet::new();
-        for reference in repo.references().map_err(failed)? {
-            tips.extend(reference.ok().and_then(|reference| reference.target()));
-        }
+        // (one that is missing here makes the walk longer)
+        let known = crate::ref_store::as_far_as_readable(&repo, "refs/").unwrap_or_default();
+        let mut tips: HashSet<Oid> = known.into_iter().filter_map(|(_, id)| id).collect();
         tips.extend(repo.refname_to_id("HEAD").ok());
         Ok(tips)
     };

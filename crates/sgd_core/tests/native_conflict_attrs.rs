@@ -1,5 +1,5 @@
 //! A value of the `text`, `crlf` or `eol` attribute that Git does not know, or knows only in another case, is
-//! "unspecified" to Git (`git_path_check_crlf` compares `input` and `auto` exactly), and "take ours / theirs" then goes
+//! "unspecified" to Git (which compares `input` and `auto` exactly), and "take ours / theirs" then goes
 //! on to the next rule. Each case is the same repository twice, the command side done by Git, the other by this engine,
 //! and the whole of both (Git folder files, status, index) must be the same.
 

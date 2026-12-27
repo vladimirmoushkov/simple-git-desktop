@@ -78,7 +78,7 @@ pub(crate) struct ParsedProgress {
     pub done: bool,
 }
 
-/// Parses Git's progress output (progress.c: "Phase:  45% (450/1000), 1.20 MiB | 2.00 MiB/s" or "Phase: 1234").
+/// Parses Git's progress output ("Phase:  45% (450/1000), 1.20 MiB | 2.00 MiB/s" or "Phase: 1234").
 /// C#: `GitProgressParser.Parse`, the regex
 /// `^(?<remote>remote: )?(?<phase>[A-Z][A-Za-z ]+?):\s+(?:(?<percent>\d{1,3})% \((?<done>\d+)/(?<total>\d+)\)|(?<done>\d+))(?:,|\s|$)`.
 pub(crate) fn parse_progress(line: &str) -> Option<ParsedProgress> {

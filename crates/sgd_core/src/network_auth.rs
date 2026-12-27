@@ -5,6 +5,7 @@
 //! Manager program is ever started.
 
 use crate::Git;
+use crate::network_policy::percent_decode;
 use anyhow::Result;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -30,8 +31,11 @@ pub trait CredentialStore: Send + Sync + std::fmt::Debug {
     /// The sign-in saved under `service`, or None. An error is a store that cannot be read.
     fn find(&self, service: &str) -> std::result::Result<Option<StoredCredential>, String>;
 
-    /// Every sign-in whose service starts with `prefix` (for the accounts list).
-    fn list(&self, prefix: &str) -> std::result::Result<Vec<(String, StoredCredential)>, String>;
+    /// The name of every sign-in whose service starts with `prefix`, as (service, user name). No secret is read.
+    fn names(&self, prefix: &str) -> std::result::Result<Vec<(String, String)>, String>;
+
+    /// The sign-in saved under `service` for `username`, or None.
+    fn read(&self, service: &str, username: &str) -> std::result::Result<Option<StoredCredential>, String>;
 
     /// Whether this store can be written at all on this system (the dialog offers "Save" only then).
     fn writable(&self) -> bool {
@@ -76,8 +80,12 @@ impl CredentialStore for SystemCredentialStore {
         system::find(service)
     }
 
-    fn list(&self, prefix: &str) -> std::result::Result<Vec<(String, StoredCredential)>, String> {
-        system::list(prefix)
+    fn names(&self, prefix: &str) -> std::result::Result<Vec<(String, String)>, String> {
+        system::names(prefix)
+    }
+
+    fn read(&self, service: &str, username: &str) -> std::result::Result<Option<StoredCredential>, String> {
+        system::read(service, username)
     }
 
     fn writable(&self) -> bool {
@@ -138,9 +146,20 @@ mod system {
         }
     }
 
+    /// The target and the user name of a credential: its blob is not looked at.
+    ///
     /// # Safety
     /// `credential` points to a CREDENTIALW the system returned.
-    unsafe fn read(credential: *const CREDENTIALW) -> (String, Result<StoredCredential, String>) {
+    unsafe fn name_of(credential: *const CREDENTIALW) -> (String, String) {
+        // SAFETY: see above.
+        let credential = unsafe { &*credential };
+        // SAFETY: both strings are terminated or null.
+        unsafe { (from_wide(credential.TargetName), from_wide(credential.UserName)) }
+    }
+
+    /// # Safety
+    /// `credential` points to a CREDENTIALW the system returned.
+    unsafe fn sign_in_of(credential: *const CREDENTIALW) -> Result<StoredCredential, String> {
         // SAFETY: see above.
         let credential = unsafe { &*credential };
         let blob = if credential.CredentialBlob.is_null() || credential.CredentialBlobSize == 0 {
@@ -149,12 +168,9 @@ mod system {
             // SAFETY: the blob is `CredentialBlobSize` bytes long.
             unsafe { std::slice::from_raw_parts(credential.CredentialBlob, credential.CredentialBlobSize as usize) }
         };
-        (
-            // SAFETY: both strings are terminated or null.
-            unsafe { from_wide(credential.TargetName) },
-            decode_secret(blob)
-                .map(|secret| StoredCredential { username: unsafe { from_wide(credential.UserName) }, secret }),
-        )
+        // SAFETY: the string is terminated or null.
+        decode_secret(blob)
+            .map(|secret| StoredCredential { username: unsafe { from_wide(credential.UserName) }, secret })
     }
 
     pub(super) fn find(service: &str) -> Result<Option<StoredCredential>, String> {
@@ -172,7 +188,7 @@ mod system {
             };
         }
         // SAFETY: `found` was returned by CredReadW.
-        let (_, credential) = unsafe { read(found) };
+        let credential = unsafe { sign_in_of(found) };
         // SAFETY: `found` came from CredReadW.
         unsafe { CredFree(found.cast()) };
         credential.map(Some)
@@ -228,7 +244,12 @@ mod system {
         true
     }
 
-    pub(super) fn list(prefix: &str) -> Result<Vec<(String, StoredCredential)>, String> {
+    /// The sign-in `git:<service>` when it belongs to `username`.
+    pub(super) fn read(service: &str, username: &str) -> Result<Option<StoredCredential>, String> {
+        Ok(find(service)?.filter(|found| found.username == username))
+    }
+
+    pub(super) fn names(prefix: &str) -> Result<Vec<(String, String)>, String> {
         let filter = wide(&format!("git:{prefix}*"));
         let mut count = 0u32;
         let mut found: *mut *mut CREDENTIALW = std::ptr::null_mut();
@@ -246,11 +267,12 @@ mod system {
         let mut entries = Vec::new();
         for index in 0..count as usize {
             // SAFETY: `found` holds `count` valid pointers.
-            let (target, credential) = unsafe { read(*found.add(index)) };
+            let (target, username) = unsafe { name_of(*found.add(index)) };
+            // (one without a user name is left out, as on the other systems)
             if let Some(service) = target.strip_prefix("git:")
-                && let Ok(credential) = credential
+                && !username.is_empty()
             {
-                entries.push((service.to_string(), credential));
+                entries.push((service.to_string(), username));
             }
         }
         // SAFETY: `found` came from CredEnumerateW.
@@ -281,7 +303,11 @@ mod system {
         Err(WHY.to_string())
     }
 
-    pub(super) fn list(_prefix: &str) -> Result<Vec<(String, StoredCredential)>, String> {
+    pub(super) fn names(_prefix: &str) -> Result<Vec<(String, String)>, String> {
+        Err(WHY.to_string())
+    }
+
+    pub(super) fn read(_service: &str, _username: &str) -> Result<Option<StoredCredential>, String> {
         Err(WHY.to_string())
     }
 
@@ -387,12 +413,40 @@ pub(crate) fn service_of(url: &str) -> Option<(String, Option<String>)> {
     if !matches!(parsed.scheme.as_str(), "http" | "https") {
         return None;
     }
-    let user = (!parsed.user_info.is_empty()).then(|| parsed.user_info.split(':').next().unwrap_or("").to_string());
+    // decoded once, as the stores and the server have it (a name that is not text stays as written)
+    let user = (!parsed.user_info.is_empty()).then(|| {
+        let written = parsed.user_info.split(':').next().unwrap_or("");
+        String::from_utf8(percent_decode(written)).unwrap_or_else(|_| written.to_string())
+    });
     let host = match parsed.port.filter(|port| Some(*port) != parsed.default_port()) {
         Some(port) => format!("{}:{port}", parsed.host),
         None => parsed.host.clone(),
     };
     Some((format!("{}://{host}", parsed.scheme), user))
+}
+
+/// The names the sign-in of `user` at `service` (`scheme://host[:port]`) can be saved under with the account in it:
+/// the name as it is and, where that differs, percent-escaped.
+fn account_services(service: &str, user: &str) -> Vec<String> {
+    let Some((scheme, rest)) = service.split_once("://") else { return Vec::new() };
+    let mut names = vec![format!("{scheme}://{user}@{rest}")];
+    let escaped = crate::settings::escape_user(user);
+    if escaped != user {
+        names.push(format!("{scheme}://{escaped}@{rest}"));
+    }
+    names
+}
+
+/// Whether `saved` is, as a whole, `scheme://user@host[:port]` of `service` for the account `user`: nothing may stand
+/// before or after.
+fn is_account_of(saved: &str, service: &str, user: &str) -> bool {
+    let Some((scheme, rest)) = service.split_once("://") else { return false };
+    saved
+        .strip_prefix(scheme)
+        .and_then(|tail| tail.strip_prefix("://"))
+        .and_then(|tail| tail.strip_suffix(rest))
+        .and_then(|tail| tail.strip_suffix('@'))
+        .is_some_and(|written| written == user || percent_decode(written) == user.as_bytes())
 }
 
 /// Asks the person a question that keeps a commit from being signed: [`crate::NeedsPassphrase`], or a
@@ -492,10 +546,8 @@ impl NetworkSettings {
     pub(crate) fn is_saved(&self, url: &str, credential: &StoredCredential) -> bool {
         let Some((service, _)) = service_of(url) else { return false };
         let store = self.store();
-        let mut names = vec![service.clone()];
-        if let Some((scheme, rest)) = service.split_once("://") {
-            names.push(format!("{scheme}://{}@{rest}", credential.username));
-        }
+        let mut names = account_services(&service, &credential.username);
+        names.push(service);
         names.iter().any(|name| matches!(store.find(name), Ok(Some(found)) if found == *credential))
     }
 
@@ -532,12 +584,7 @@ impl NetworkSettings {
         }
         let store = self.store();
         let mut error = None;
-        let mut services = Vec::new();
-        if let Some(user) = &wanted
-            && let Some((scheme, rest)) = service.split_once("://")
-        {
-            services.push(format!("{scheme}://{user}@{rest}"));
-        }
+        let mut services = wanted.as_deref().map(|user| account_services(&service, user)).unwrap_or_default();
         services.push(service.clone());
         for name in services {
             match store.find(&name) {
@@ -548,16 +595,21 @@ impl NetworkSettings {
         }
         // no account named: the ones saved with their user name (`https://user@host`) are candidates too
         if wanted.is_none()
-            && let Some((scheme, rest)) = service.split_once("://")
-            && let Ok(all) = store.list(&format!("{scheme}://"))
+            && let Some((scheme, _)) = service.split_once("://")
+            && let Ok(all) = store.names(&format!("{scheme}://"))
         {
-            for (saved, credential) in all {
-                if saved
-                    .split_once("://")
-                    .and_then(|(_, tail)| tail.rsplit_once('@'))
-                    .is_some_and(|(_, host)| host == rest)
-                {
-                    add(credential);
+            // by the names first: only the secrets of this server's entries are read
+            for (saved, username) in all {
+                if !is_account_of(&saved, &service, &username) {
+                    continue;
+                }
+                match store.read(&saved, &username) {
+                    Ok(Some(credential)) => add(credential),
+                    Ok(None) => {}
+                    // one that can't be read, or that the person does not allow, hides no other one
+                    Err(reason) => {
+                        error.get_or_insert(reason);
+                    }
                 }
             }
         }
@@ -614,12 +666,15 @@ impl NetworkSettings {
         }
     }
 
-    pub(crate) fn accounts(&self, prefix: &str) -> Result<Vec<String>, String> {
+    /// The names of the accounts saved for the server `service` (`scheme://host[:port]`). No secret is read.
+    pub(crate) fn accounts(&self, service: &str) -> Result<Vec<String>, String> {
+        let Some((scheme, _)) = service.split_once("://") else { return Ok(Vec::new()) };
         let mut names: Vec<String> = self
             .store()
-            .list(prefix)?
+            .names(&format!("{scheme}://"))?
             .into_iter()
-            .map(|(_, credential)| credential.username)
+            .filter(|(saved, username)| saved == service || is_account_of(saved, service, username))
+            .map(|(_, username)| username)
             .filter(|name| !name.is_empty())
             .collect();
         names.sort();
@@ -882,12 +937,10 @@ impl Git {
         let Some((service, _)) = service_of(url) else {
             return Err(crate::cancel::invalid_argument("Only http and https addresses have saved sign-ins."));
         };
-        let named = match service.split_once("://") {
-            Some((scheme, rest)) => format!("{scheme}://{username}@{rest}"),
-            None => service.clone(),
-        };
         let store = self.network().store();
-        for target in [named, service] {
+        let mut targets = account_services(&service, username);
+        targets.push(service);
+        for target in targets {
             store.erase(&target, username).map_err(|reason| {
                 crate::process::git_error(format!("The sign-in could not be removed: {reason}."), -1)
             })?;
@@ -976,6 +1029,27 @@ mod tests {
     #[derive(Debug, Default)]
     struct Memory {
         entries: Mutex<Vec<(String, StoredCredential)>>,
+        /// The names whose secret was handed out or asked for.
+        secrets_read: Mutex<Vec<String>>,
+        /// The names whose secret cannot be read (the person refused, or it is not text).
+        unreadable: Mutex<Vec<String>>,
+    }
+
+    impl Memory {
+        fn secret_of(&self, service: &str) -> std::result::Result<(), String> {
+            self.secrets_read.lock().unwrap().push(service.to_string());
+            if self.unreadable.lock().unwrap().iter().any(|name| name == service) {
+                return Err("refused".to_string());
+            }
+            Ok(())
+        }
+
+        fn secrets_read(&self) -> Vec<String> {
+            let mut read = self.secrets_read.lock().unwrap().clone();
+            read.sort();
+            read.dedup();
+            read
+        }
     }
 
     impl CredentialStore for Memory {
@@ -984,11 +1058,23 @@ mod tests {
         }
 
         fn find(&self, service: &str) -> std::result::Result<Option<StoredCredential>, String> {
-            Ok(self.entries.lock().unwrap().iter().find(|(known, _)| known == service).map(|(_, c)| c.clone()))
+            let found = self.entries.lock().unwrap().iter().find(|(known, _)| known == service).map(|(_, c)| c.clone());
+            if found.is_some() {
+                self.secret_of(service)?;
+            }
+            Ok(found)
         }
 
-        fn list(&self, prefix: &str) -> std::result::Result<Vec<(String, StoredCredential)>, String> {
-            Ok(self.entries.lock().unwrap().iter().filter(|(known, _)| known.starts_with(prefix)).cloned().collect())
+        fn names(&self, prefix: &str) -> std::result::Result<Vec<(String, String)>, String> {
+            let entries = self.entries.lock().unwrap();
+            let fitting = entries.iter().filter(|(known, _)| known.starts_with(prefix));
+            Ok(fitting.map(|(known, c)| (known.clone(), c.username.clone())).collect())
+        }
+
+        fn read(&self, service: &str, username: &str) -> std::result::Result<Option<StoredCredential>, String> {
+            self.secret_of(service)?;
+            let entries = self.entries.lock().unwrap();
+            Ok(entries.iter().find(|(known, c)| known == service && c.username == username).map(|(_, c)| c.clone()))
         }
 
         fn save(&self, service: &str, credential: &StoredCredential) -> std::result::Result<(), String> {
@@ -1012,8 +1098,12 @@ mod tests {
             Ok(None)
         }
 
-        fn list(&self, _: &str) -> std::result::Result<Vec<(String, StoredCredential)>, String> {
+        fn names(&self, _: &str) -> std::result::Result<Vec<(String, String)>, String> {
             Ok(Vec::new())
+        }
+
+        fn read(&self, _: &str, _: &str) -> std::result::Result<Option<StoredCredential>, String> {
+            Ok(None)
         }
     }
 
@@ -1035,6 +1125,105 @@ mod tests {
         assert_eq!(found, vec![StoredCredential { username: "ann".into(), secret: "pw".into() }]);
         assert!(git.save_sign_in("ssh://example.com/r.git", "ann", "pw").is_err());
         assert!(git.save_sign_in("https://example.com/r.git", " ", "pw").is_err());
+    }
+
+    fn names(git: &Git, url: &str, wanted: Option<&str>) -> Vec<String> {
+        git.network().candidates(url, wanted).unwrap().into_iter().map(|found| found.username).collect()
+    }
+
+    fn holding(entries: &[(&str, &str)]) -> Arc<Memory> {
+        let store = Arc::new(Memory::default());
+        for (service, user) in entries {
+            let credential = StoredCredential { username: user.to_string(), secret: format!("pw-of-{user}") };
+            store.save(service, &credential).unwrap();
+        }
+        store
+    }
+
+    #[test]
+    fn only_a_saved_name_that_is_the_servers_as_a_whole_counts() {
+        let git = engine(holding(&[
+            ("https://corp.example/x@host.example", "ann"),
+            ("https://ann@host.example/team/r.git", "ann"),
+            ("https://ann@other.host.example", "ann"),
+            ("https://ann@host.example:8443", "ann"),
+            ("https://bob@host.example", "carol"),
+        ]));
+        assert_eq!(names(&git, "https://host.example/team/r.git", None), Vec::<String>::new());
+        let git = engine(holding(&[("https://bob@host.example", "bob")]));
+        assert_eq!(names(&git, "https://host.example/r.git", None), ["bob"]);
+    }
+
+    #[test]
+    fn an_account_with_an_at_sign_is_found_however_it_is_written() {
+        for saved in ["https://bob@corp.example@host.example", "https://bob%40corp.example@host.example"] {
+            let git = engine(holding(&[(saved, "bob@corp.example")]));
+            for (url, wanted) in [
+                ("https://host.example/r.git", None),
+                ("https://bob%40corp.example@host.example/r.git", None),
+                ("https://host.example/r.git", Some("bob@corp.example")),
+            ] {
+                assert_eq!(names(&git, url, wanted), ["bob@corp.example"], "{saved} {url}");
+                let credential = git.network().candidates(url, wanted).unwrap().remove(0);
+                assert!(git.network().is_saved(url, &credential), "{saved} {url}");
+            }
+            git.forget_saved_sign_in("https://host.example/", "bob@corp.example").unwrap();
+            assert_eq!(names(&git, "https://host.example/r.git", None), Vec::<String>::new(), "{saved}");
+        }
+    }
+
+    #[test]
+    fn the_github_accounts_are_those_of_github_alone() {
+        let git = engine(holding(&[
+            ("https://github.com", "ann"),
+            ("https://bob@github.com", "bob"),
+            ("https://github.com.other.example", "eve"),
+            ("https://eve@github.com.other.example", "eve"),
+            ("https://github.com/org/repo", "pat"),
+            ("https://pat@github.com/org/repo", "pat"),
+            ("https://corp.example/x@github.com", "pat"),
+        ]));
+        assert_eq!(git.saved_github_accounts().unwrap(), ["ann", "bob"]);
+    }
+
+    #[test]
+    fn the_github_accounts_are_listed_without_reading_a_secret() {
+        let store = holding(&[
+            ("https://github.com", "ann"),
+            ("https://bob@github.com", "bob"),
+            ("https://ann@other.example", "ann"),
+        ]);
+        let git = engine(store.clone());
+        assert_eq!(git.saved_github_accounts().unwrap(), ["ann", "bob"]);
+        assert_eq!(store.secrets_read(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_question_reads_only_the_secrets_of_the_server_asked_about() {
+        let store = holding(&[
+            ("https://a.example", "ann"),
+            ("https://bob@a.example", "bob"),
+            ("https://b.example", "ann"),
+            ("https://bob@b.example", "bob"),
+            ("https://cid@c.example", "cid"),
+            ("https://cid@a.example:8443", "cid"),
+        ]);
+        let git = engine(store.clone());
+        assert_eq!(names(&git, "https://a.example/r.git", None), ["ann", "bob"]);
+        assert_eq!(store.secrets_read(), ["https://a.example", "https://bob@a.example"]);
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_read_does_not_hide_the_others() {
+        let store = holding(&[("https://bad@a.example", "bad"), ("https://bob@a.example", "bob")]);
+        store.unreadable.lock().unwrap().push("https://bad@a.example".to_string());
+        let git = engine(store.clone());
+        assert_eq!(names(&git, "https://a.example/r.git", None), ["bob"]);
+        // nothing else there: the reason it could not be read is told
+        let store = holding(&[("https://bad@a.example", "bad")]);
+        store.unreadable.lock().unwrap().push("https://bad@a.example".to_string());
+        let git = engine(store);
+        assert_eq!(git.network().candidates("https://a.example/r.git", None), Err("refused".to_string()));
     }
 
     #[test]

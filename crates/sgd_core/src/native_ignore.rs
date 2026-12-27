@@ -204,24 +204,37 @@ impl Ignore {
 
     /// The folder `directory` (relative, `""` is the top one), read once.
     fn folder(&self, directory: &[u8]) -> Result<Arc<Folder>, Decline> {
-        if let Some(known) = self.folders.lock().expect("the folder table is not poisoned").get(directory) {
-            return Ok(known.clone());
-        }
-        let built = if directory.is_empty() {
-            Folder { excluded: false, stack: self.own_file(b"")?.into_iter().collect() }
-        } else {
-            let parent = self.folder(parent_of(directory))?;
-            if parent.excluded || self.last_match(&parent.stack, directory, true).unwrap_or(false) {
-                Folder { excluded: true, stack: Vec::new() }
-            } else {
-                let mut stack = parent.stack.clone();
-                stack.extend(self.own_file(directory)?);
-                Folder { excluded: false, stack }
+        let known =
+            |directory: &[u8]| self.folders.lock().expect("the folder table is not poisoned").get(directory).cloned();
+        // up to one that is known, and down again
+        let mut last = known(directory);
+        let mut unknown = Vec::new();
+        let mut at = directory;
+        while last.is_none() {
+            unknown.push(at);
+            if at.is_empty() {
+                break;
             }
-        };
-        let built = Arc::new(built);
-        self.folders.lock().expect("the folder table is not poisoned").insert(directory.to_vec(), built.clone());
-        Ok(built)
+            at = parent_of(at);
+            last = known(at);
+        }
+        for directory in unknown.into_iter().rev() {
+            let built = match last {
+                None => Folder { excluded: false, stack: self.own_file(b"")?.into_iter().collect() },
+                Some(parent) if parent.excluded || self.last_match(&parent.stack, directory, true).unwrap_or(false) => {
+                    Folder { excluded: true, stack: Vec::new() }
+                }
+                Some(parent) => {
+                    let mut stack = parent.stack.clone();
+                    stack.extend(self.own_file(directory)?);
+                    Folder { excluded: false, stack }
+                }
+            };
+            let built = Arc::new(built);
+            self.folders.lock().expect("the folder table is not poisoned").insert(directory.to_vec(), built.clone());
+            last = Some(built);
+        }
+        Ok(last.expect("known, or just built"))
     }
 
     /// The `.gitignore` of a folder, when it has one with a line in it.
@@ -626,7 +639,7 @@ pub(crate) fn is_special(kind: &std::fs::FileType) -> bool {
     }
 }
 
-/// What the index holds, asked the way Git asks it (`index_file_exists`, `directory_exists_in_index`): with
+/// What the index holds, asked the way Git asks it, for a file and for a folder: with
 /// `core.ignorecase` a name is found whatever the case of its letters.
 pub(crate) struct Tracked<'a> {
     index: Option<&'a IndexFile>,
@@ -973,7 +986,7 @@ fn read_file(file: &Path, no_follow: bool) -> Result<Option<Vec<u8>>, Decline> {
         Err(error) if crate::not_there::is_absent(&error) => return Ok(None),
         Err(error) => return Err(transient(error)),
     };
-    let metadata = if metadata.file_type().is_symlink() || crate::native::is_reparse_point(file) {
+    let metadata = if crate::links::is_link(&metadata) {
         if no_follow {
             return Err(Decline::new(format!("{} is a link, which Git does not read", file.display())));
         }

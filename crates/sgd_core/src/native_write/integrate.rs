@@ -303,7 +303,7 @@ pub(crate) fn worked_tree(
                 };
                 let base_text = base.map(|base| computed.text(repo, base.id)).transpose()?;
                 let texts = [base_text.unwrap_or_default(), computed.text(repo, o.id)?, computed.text(repo, t.id)?];
-                // Git takes a file with a NUL in its first 8,000 bytes as binary (xdiff-interface.c, `buffer_is_binary`)
+                // Git takes a file with a NUL in its first 8,000 bytes as binary
                 let nuls = texts.each_ref().map(|text| text.iter().position(|byte| *byte == 0));
                 if way == BuiltIn::Binary || nuls.iter().flatten().any(|at| *at < 8000) {
                     let warning =
@@ -679,6 +679,10 @@ pub(super) fn land_changes(
     txn.without_repository(|index| set_stages(index, stages, &paths)).map_err(|e| super::fatal(&e))?;
     // `AUTO_MERGE` is there before the index is saved, as Git has it
     if let Some(tree) = auto_merge {
+        // (a cherry-pick without a conflict leaves them, as Git does)
+        if operation == "merge" || !stages.is_empty() {
+            super::state_files::forget_labels(&git_dir);
+        }
         write_state_file(&git_dir, "AUTO_MERGE", format!("{tree}\n").as_bytes()).map_err(|error| {
             super::partial_error(
                 operation,
@@ -908,7 +912,7 @@ fn merge_branch_run(
     merge_state::refuse_settings_of_every_merge(&repo, OP, Some(branch))?;
     guards::refuse_valueless(&repo.config()?, OP, &["merge.ff", "commit.cleanup", "merge.stat", "merge.renamelimit"])?;
     // Git reads the cleanup mode first, whatever the merge turns out to be (a fast-forward and "Already up to date." too)
-    super::commit::check_cleanup_value(&repo)?;
+    super::commit::check_cleanup_value(&config_value::as_they_are(&repo)?)?;
     // so it does an unknown `diff.algorithm`
     if let Err(refusal) = super::merge_compute::Algorithm::of_merges(&repo.config()?) {
         return Err(unsupported_error(OP.to_string(), refusal.to_string()));
@@ -934,13 +938,13 @@ fn merge_branch_run(
     refuse_autostash(&repo, head_id, OP)?;
     let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &HOOKS)?;
-    let config = repo.config()?;
+    // (who commits and how it is signed Git reads before the first hook, that for ORIG_HEAD: tests/native_settings_one_state.rs)
+    let config = config_value::as_they_are(&repo)?;
     let who = identity::reflog_committer(git, &config, None)?;
-    drop(config);
     let head_commit = repo.find_commit(head_id).map_err(|e| super::fatal(&e))?;
     let head_tree = head_commit.tree_id();
 
-    let remote = crate::network_native::remote_of_branch(&repo.config()?, source)?;
+    let remote = crate::network_native::remote_of_branch(&config, source)?;
     let from =
         bring::From { commit: theirs, reference: Some(&their_ref), remote: remote.as_deref(), stays: bring::NOTHING };
     let asks = Some((&from, round));
@@ -966,7 +970,7 @@ fn merge_branch_run(
     // the message of a merge commit is cleaned of white space only (what Git does without an editor, and what
     // `default` means then); `strip`, `scissors` and `verbatim` are not done here. A fast-forward and an up-to-date
     // branch make no message, so they are not asked
-    if let Ok(value) = repo.config()?.get_string("commit.cleanup")
+    if let Ok(value) = config_value::as_they_are(&repo)?.get_string("commit.cleanup")
         && value != "whitespace"
         && value != "default"
     {
@@ -982,7 +986,6 @@ fn merge_branch_run(
     // missing identity or a date this engine cannot read stops the merge here, with the files and the index untouched (ORIG_HEAD
     // stays, as Git leaves it; a decline by name puts it back, see `merge_branch`). Both signatures are made now, date included.
     let (committer, author) = {
-        let config = repo.config()?;
         let committer =
             identity::signature(git, Role::Committer, &identity::resolve(git, &config, None, Role::Committer)?)?;
         let author = identity::signature(git, Role::Author, &identity::resolve(git, &config, None, Role::Author)?)?;
@@ -1054,7 +1057,7 @@ fn merge_branch_run(
         merge_state::conflicts_hint(&complete_line(&message), &worked.conflicted, comment, false)
     };
     // (a merge that stops at a conflict signs nothing: the commit that ends it does)
-    let signer = if computed.is_clean() { Signer::from_config(git, &repo, OP)? } else { None };
+    let signer = if computed.is_clean() { Signer::of_settings(git, &repo, &config, OP)? } else { None };
     let mut note = Pending::new(
         &repo,
         Plan {
@@ -1345,7 +1348,7 @@ fn finish_merge(
     let git_dir = repo.path().to_path_buf();
     let environment = super::commit::commit_environment(repo);
     let shown = git_path(repo, "MERGE_MSG");
-    // Git's `abort_commit`: a merge that a hook or an empty message stops stays a merge in progress, so the commit
+    // as with Git, a merge that a hook or an empty message stops stays a merge in progress, so the commit
     // the person makes next has both parents
     const NOT_COMMITTING: &str = "Not committing merge; use 'git commit' to complete the merge.";
     let keep_merge = |why: Option<&str>, error: anyhow::Error| -> anyhow::Error {

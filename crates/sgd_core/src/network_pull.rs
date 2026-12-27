@@ -235,7 +235,7 @@ fn write_orig_head(repo: &Repository, hooks: &mut HookSet, who: &Ident, head: Oi
 /// cannot write to is left as it was: the pull is "up to date" as before.
 pub(crate) fn record_up_to_date(git: &Git, location: &RepositoryLocation, head: Oid, cancel: &Cancel) -> Result<()> {
     let Ok(repo) = native_write::open_for_write(git, location, OP) else { return Ok(()) };
-    let who: Ident = identity::reflog_committer(git, &repo.config()?, None)?;
+    let who: Ident = identity::reflog_committer(git, &config_value::as_they_are(&repo)?, None)?;
     let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &HOOKS)?;
     write_orig_head(&repo, &mut hooks, &who, head, cancel)?;
@@ -291,7 +291,7 @@ pub(crate) fn fast_forward(m: &Move<'_>, round: bring::Round<'_>) -> Result<Vec<
         return Err(moved("HEAD"));
     }
     let who: Ident = {
-        let config = repo.config()?;
+        let config = config_value::as_they_are(&repo)?;
         identity::reflog_committer(git, &config, None)?
     };
     let mut hooks = HookSet::locate(git, &repo, OP)?;
@@ -390,7 +390,7 @@ pub(crate) fn fast_forward(m: &Move<'_>, round: bring::Round<'_>) -> Result<Vec<
             ),
         )
     };
-    // Git's fast-forward refreshes the index first (`checkout_fast_forward`), while the files and the attributes are still
+    // Git's fast-forward refreshes the index first, while the files and the attributes are still
     // those of the old commit: see `native_write::refresh`.
     let replaced = touched(&changes, border.as_ref());
     if let Err(error) = native_write::refresh::refresh_index(&mut txn, git, OP, replaced) {

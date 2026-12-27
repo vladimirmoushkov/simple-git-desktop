@@ -1,6 +1,7 @@
 //! Initialise and configure.
 
 use super::support::*;
+use sgd_core::Cancel;
 use sgd_core::native_write::{ConfigScope, get_config, init, init_with_step, set_config};
 
 fn config_list(dir: &std::path::Path) -> Vec<String> {
@@ -205,5 +206,68 @@ fn a_format_that_cannot_be_created_is_refused_by_name() {
         let again =
             crate::common::command().current_dir(&sb.root).env(name, value).arg("init").arg(&old).output().unwrap();
         assert_eq!(init(&engine, &old, "main").is_ok(), again.status.success(), "{label}: again");
+    }
+}
+
+/// The names that Git 2.98.0 has for the format of the references of a new repository count like the older ones, and so do the
+/// variables that say it for every repository. With `SGD_GIT_NEWER=<a Git 2.98.0>` that Git is asked what it makes.
+#[test]
+fn a_reftable_asked_for_by_a_newer_name_is_refused_by_name() {
+    const NEWER: &str = "GIT_DEFAULT_REF_STORAGE_FORMAT";
+    const OLDER: &str = "GIT_DEFAULT_REF_FORMAT";
+    const BACKEND: &str = "GIT_REFERENCE_BACKEND";
+    const STORAGE: &str = "GIT_REF_STORAGE_FORMAT";
+    // the variables, which one a refusal names (none: the repository is made), and whether one that exists opens
+    type Case<'a> = (&'a [(&'a str, &'a str)], &'a str, bool);
+    let cases: [Case<'_>; 15] = [
+        (&[(NEWER, "files")], "", true),
+        (&[(NEWER, "reftable")], NEWER, true),
+        (&[(NEWER, "zz")], NEWER, true),
+        (&[(NEWER, "")], NEWER, true),
+        (&[(NEWER, "reftable"), (OLDER, "files")], NEWER, true),
+        (&[(NEWER, "files"), (OLDER, "files")], "", true),
+        (&[(NEWER, "files"), (OLDER, "reftable")], OLDER, true),
+        (&[(STORAGE, "files")], "", true),
+        (&[(STORAGE, "reftable")], STORAGE, false),
+        (&[(STORAGE, "zz")], STORAGE, false),
+        (&[(STORAGE, "")], STORAGE, false),
+        (&[(BACKEND, "files")], "", true),
+        (&[(BACKEND, "reftable")], BACKEND, false),
+        (&[(BACKEND, "zz")], BACKEND, false),
+        (&[(BACKEND, "files"), (STORAGE, "reftable")], STORAGE, false),
+    ];
+    for (variables, named, opens) in cases {
+        let sb = Sandbox::new("init_newer_names");
+        let old = sb.path("old");
+        git_ok(&sb.root, &["init", "-q", "--ref-format=files", "--", old.to_str().unwrap()]);
+        let engine = native_with(variables);
+        // (Git 2.98.0 takes the newer name where the two disagree, and makes files)
+        let is_strict = variables == [(NEWER, "files"), (OLDER, "reftable")];
+        let made = init(&engine, &sb.path("n"), "main").map(drop);
+        let cloned = engine.clone_repository(old.to_str().unwrap(), &sb.path("n-copy"), &Cancel::new(), None);
+        let calls: [(&str, anyhow::Result<()>, &[&str]); 2] =
+            [("n", made, &["init", "-q", "newer"]), ("n-copy", cloned.map(drop), &["clone", "-q", "old", "newer"])];
+        for (folder, ours, by_git) in calls {
+            let what = format!("{variables:?}, {}", by_git[0]);
+            assert_eq!(ours.is_ok(), named.is_empty(), "{what}: {ours:?}");
+            assert_eq!(sb.path(folder).exists(), named.is_empty(), "{what}: a folder was left or is missing");
+            if let Err(error) = &ours {
+                assert!(error.to_string().contains(named), "{what}: {error:#}");
+            }
+            if let Some(mut newer) = crate::common::newer_command().filter(|_| !is_strict) {
+                let _ = std::fs::remove_dir_all(sb.path("newer"));
+                let output = newer.current_dir(&sb.root).envs(variables.iter().copied()).args(by_git).output().unwrap();
+                let same = output.status.success()
+                    && !config_list(&sb.path("newer")).iter().any(|line| line.starts_with("extensions."));
+                assert_eq!(same, named.is_empty(), "{what}: Git 2.98.0: {output:?}");
+            }
+        }
+        let again = init(&engine, &old, "main");
+        assert_eq!(again.is_ok(), opens, "{variables:?}, again: {again:?}");
+        if let Some(mut newer) = crate::common::newer_command() {
+            let output =
+                newer.current_dir(&sb.root).envs(variables.iter().copied()).args(["init", "-q", "old"]).output();
+            assert_eq!(output.unwrap().status.success(), opens, "{variables:?}: Git 2.98.0, again");
+        }
     }
 }

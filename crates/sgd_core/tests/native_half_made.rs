@@ -9,10 +9,14 @@ mod support;
 
 use sgd_core::native_write::half_made::set_needed_quiet;
 use sgd_core::native_write::{lock_owner, set_failpoint};
-use sgd_core::{Cancel, Git, HalfMadeKind, HalfMadeRefusal, half_made_refusal};
+use sgd_core::{Cancel, Git, HalfMadeKind, HalfMadeRefusal, LostFiles, half_made_refusal};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use support::*;
+
+fn names(lost: &LostFiles) -> Vec<String> {
+    lost.names().map(String::from).collect()
+}
 
 fn address(of: &Path) -> String {
     of.to_str().unwrap().replace('\\', "/")
@@ -208,13 +212,16 @@ fn what_is_left_at_each_step_is_found_and_removed() {
                 assert_eq!(found[0].branch.is_some(), by == By::Us || whole == 4, "{found:?}");
                 assert_eq!(found[0].is_abandoned, by == By::Us);
                 let nothing = git.lost_with_half_made_worktree(&location(&dir), "added").unwrap();
-                assert!(nothing.is_empty(), "{nothing:?}");
+                assert!(names(&nothing).is_empty(), "{nothing:?}");
                 if by == By::Git {
                     let at = location(&dir);
-                    let outcome = refused(&sb, || git.remove_half_made_worktree(&at, "added", &[], false));
+                    let outcome =
+                        refused(&sb, || git.remove_half_made_worktree(&at, "added", &LostFiles::default(), false));
                     assert_eq!(outcome, HalfMadeRefusal::NotConfirmed);
                 }
-                let notes = git.remove_half_made_worktree(&location(&dir), "added", &[], by == By::Git).unwrap();
+                let notes = git
+                    .remove_half_made_worktree(&location(&dir), "added", &LostFiles::default(), by == By::Git)
+                    .unwrap();
                 assert_eq!(
                     notes.iter().any(|note| note.contains("branch 'added' was kept")),
                     found[0].branch.is_some()
@@ -253,7 +260,8 @@ fn only_what_is_not_the_commits_is_lost() {
     git_ok(&dir, &["branch", "-f", "added"]);
     let Half { folder, admin } = checked_out(&dir);
     let (git, at) = (native(), location(&dir));
-    let lost = || git.lost_with_half_made_worktree(&at, "added").unwrap();
+    let list = || git.lost_with_half_made_worktree(&at, "added").unwrap();
+    let lost = || names(&list());
     assert_eq!(std::fs::read(folder.join("crlf.txt")).unwrap(), b"one\r\ntwo\r\n", "the premise");
     assert_eq!(lost(), Vec::<String>::new(), "a pointer");
     let store = dir.join(".git/lfs/objects").join(&HELLO[..2]).join(&HELLO[2..4]);
@@ -266,21 +274,25 @@ fn only_what_is_not_the_commits_is_lost() {
 
     write(&folder, "sub/deep/long.txt", "a long line\na lo");
     write(&folder, "new.txt", "new\n");
+    let some = list();
     write(&folder, "sub/ignored.log", "new\n");
-    let mut named = lost();
+    let (all, mut named) = (list(), lost());
     named.sort();
     assert_eq!(named, ["new.txt", "sub/deep/long.txt", "sub/ignored.log"]);
-    let some = ["new.txt".to_string(), "sub/deep/long.txt".to_string()];
     let more = refused(&sb, || git.remove_half_made_worktree(&at, "added", &some, false));
     assert_eq!(more, HalfMadeRefusal::MoreLost(vec!["sub/ignored.log".into()]));
-    git.remove_half_made_worktree(&at, "added", &named, false).unwrap();
+    // a file on the list that is written again
+    write(&folder, "new.txt", "new, and more\n");
+    let more = refused(&sb, || git.remove_half_made_worktree(&at, "added", &all, false));
+    assert_eq!(more, HalfMadeRefusal::MoreLost(vec!["new.txt (written again)".into()]));
+    git.remove_half_made_worktree(&at, "added", &list(), false).unwrap();
     assert!(!folder.exists() && !admin.exists() && set_aside_in(&dir).is_empty());
 
     // killed while `.git` was written, which has another name until it is whole
     let Half { folder, .. } = half(&dir, By::Us, 0, false);
     write(&folder, ".git.sgd-4711-3", "gitdir: ");
     assert_eq!(lost(), Vec::<String>::new());
-    git.remove_half_made_worktree(&at, "added", &[], false).unwrap();
+    git.remove_half_made_worktree(&at, "added", &LostFiles::default(), false).unwrap();
     assert!(!folder.exists());
 
     // no HEAD: no checkout had begun, so every file is somebody's
@@ -300,7 +312,7 @@ fn remove_while(dir: &Path, step: &'static str, mut meanwhile: impl FnMut() + 's
         }
         None
     })));
-    let outcome = native().remove_half_made_worktree(&location(dir), "added", &[], false);
+    let outcome = native().remove_half_made_worktree(&location(dir), "added", &LostFiles::default(), false);
     set_failpoint(None);
     assert!(hit.get(), "{step}: the step was not reached");
     outcome
@@ -342,7 +354,7 @@ fn what_changes_during_the_removal_is_kept() {
     assert_eq!(std::fs::read_to_string(aside[0].join("a.txt")).unwrap(), "OPEN\n");
     assert_eq!(bytes(&folder), ["a.txt: SAVED\\n"]);
     assert!(admin.exists());
-    assert_eq!(native().lost_with_half_made_worktree(&location(&dir), "added").unwrap(), ["a.txt"]);
+    assert_eq!(names(&native().lost_with_half_made_worktree(&location(&dir), "added").unwrap()), ["a.txt"]);
     let again = remove(&native(), &dir).unwrap_err();
     assert!(format!("{again:#}").contains("Move away what is there"), "{again:#}");
     std::fs::rename(&folder, sb.path("mine")).unwrap();
@@ -361,9 +373,10 @@ fn a_step_that_fails_changes_nothing_and_a_stop_can_be_finished() {
             write(&folder, "mine.txt", "mine\n");
             let before = bytes(&sb.path(""));
             let (at, name, mine) = (location(&dir), format!("half-made:{step}"), ["mine.txt".to_string()]);
+            let agreed = native().lost_with_half_made_worktree(&at, "added").unwrap();
             set_failpoint(Some(Box::new(move |now| (now == name).then_some(stops))));
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                native().remove_half_made_worktree(&at, "added", &mine, false)
+                native().remove_half_made_worktree(&at, "added", &agreed, false)
             }));
             set_failpoint(None);
             if stops {
@@ -372,15 +385,15 @@ fn a_step_that_fails_changes_nothing_and_a_stop_can_be_finished() {
                 assert_eq!(folder.exists(), matches!(step, "lock" | "aside"), "{step}");
                 let found = native().half_made_worktrees(&at).unwrap();
                 assert_eq!(found[0].folder.as_deref().map(whole), Some(whole(&folder)), "{step}");
-                assert_eq!(native().lost_with_half_made_worktree(&at, "added").unwrap(), mine, "{step}");
-                let refused = why(native().remove_half_made_worktree(&at, "added", &[], false));
+                assert_eq!(native().lost_with_half_made_worktree(&at, "added").unwrap(), agreed, "{step}");
+                let refused = why(native().remove_half_made_worktree(&at, "added", &LostFiles::default(), false));
                 assert_eq!(refused, HalfMadeRefusal::MoreLost(mine.to_vec()), "{step}");
                 assert!(folder.join("mine.txt").exists(), "{step}: not put back");
             } else {
                 assert!(outcome.unwrap().is_err(), "{step}");
                 assert_eq!(bytes(&sb.path("")), before, "{step}");
             }
-            native().remove_half_made_worktree(&at, "added", &mine, false).unwrap();
+            native().remove_half_made_worktree(&at, "added", &agreed, false).unwrap();
             assert!(!admin.exists() && !folder.exists() && set_aside_in(&dir).is_empty(), "{step}");
         }
     }
@@ -427,7 +440,7 @@ fn a_folder_that_is_somebody_elses_stays() {
             bytes(&sb.path("")).into_iter().filter(|line| !line.starts_with("repo/")).collect::<Vec<_>>()
         };
         let before = others(&sb);
-        assert!(native().lost_with_half_made_worktree(&location(&dir), "added").unwrap().is_empty(), "{label}");
+        assert!(names(&native().lost_with_half_made_worktree(&location(&dir), "added").unwrap()).is_empty(), "{label}");
         let notes = remove(&native(), &dir).unwrap();
         assert!(notes.iter().any(|note| note.contains("was left as it is")), "{label}: {notes:?}");
         assert_eq!(others(&sb), before, "{label}");
@@ -440,7 +453,7 @@ fn a_worktree_that_is_being_made_or_is_whole_is_not_touched() {
     let sb = Sandbox::new("half_made_who");
     let dir = repository(&sb);
     let (git, at) = (native(), location(&dir));
-    let nothing: &[String] = &[];
+    let nothing = &LostFiles::default();
     let ask = |id: &str| refused(&sb, || git.remove_half_made_worktree(&at, id, nothing, true));
     for id in ["added", "", "..", "../..", "a/b", "."] {
         assert_eq!(ask(id), HalfMadeRefusal::Gone, "{id:?}");
@@ -591,16 +604,19 @@ fn what_a_removal_that_died_while_it_deleted_leaves_goes_with_the_next() {
             let before = bytes(&sb.path(""));
             let [(HalfMadeKind::Leftover, id, rest)] = &left(&dir)[..] else { panic!("{step}: {:?}", left(&dir)) };
             assert!(rest.is_dir(), "{step}");
-            assert_eq!(native().lost_with_half_made_worktree(&at, id).unwrap(), Vec::<String>::new());
+            assert_eq!(native().lost_with_half_made_worktree(&at, id).unwrap(), LostFiles::default());
             assert_eq!(bytes(&sb.path("")), before, "{step}: looking changed something");
             if by_itself {
-                assert_eq!(native().remove_half_made_worktree(&at, id, &[], false).unwrap(), Vec::<String>::new());
+                assert_eq!(
+                    native().remove_half_made_worktree(&at, id, &LostFiles::default(), false).unwrap(),
+                    Vec::<String>::new()
+                );
             } else {
                 checked_out(&dir);
                 remove(&native(), &dir).unwrap();
             }
             assert_eq!(set_aside_in(&dir), Vec::<PathBuf>::new(), "{step}");
-            let again = why(native().remove_half_made_worktree(&at, id, &[], false));
+            let again = why(native().remove_half_made_worktree(&at, id, &LostFiles::default(), false));
             assert_eq!(again, HalfMadeRefusal::Gone);
         }
     }
@@ -613,10 +629,12 @@ fn a_folder_without_the_proof_is_named_and_kept() {
     let dir = repository(&sb);
     let Half { admin, folder } = checked_out(&dir);
     write(&folder, "mine.txt", "mine\n");
-    let (at, mine) = (location(&dir), ["mine.txt".to_string()]);
+    let (at, mine) = (location(&dir), "mine.txt");
+    let agreed = native().lost_with_half_made_worktree(&at, "added").unwrap();
+    assert_eq!(names(&agreed), [mine]);
     set_failpoint(Some(Box::new(|now| (now == "half-made:count").then_some(true))));
     let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        native().remove_half_made_worktree(&at, "added", &mine, false)
+        native().remove_half_made_worktree(&at, "added", &agreed, false)
     }));
     set_failpoint(None);
     assert!(stopped.is_err());
@@ -628,7 +646,7 @@ fn a_folder_without_the_proof_is_named_and_kept() {
     std::fs::create_dir(&gone).unwrap();
     std::fs::copy(admin.join("sgd-removing"), gone.join("sgd-removing")).unwrap();
     let gone_id = gone.file_name().unwrap().to_str().unwrap();
-    let notes = native().remove_half_made_worktree(&at, gone_id, &[], false).unwrap();
+    let notes = native().remove_half_made_worktree(&at, gone_id, &LostFiles::default(), false).unwrap();
     assert!(notes.len() == 1 && notes[0].contains("a worktree still needs it"), "{notes:?}");
     assert!(aside.join("mine.txt").exists() && gone.exists());
     std::fs::remove_dir_all(&gone).unwrap();
@@ -636,8 +654,8 @@ fn a_folder_without_the_proof_is_named_and_kept() {
     // the registration goes by hand
     std::fs::remove_dir_all(&admin).unwrap();
     assert_eq!(left(&dir), [(HalfMadeKind::Unproven, id.clone(), whole(&aside))]);
-    assert!(native().lost_with_half_made_worktree(&at, &id).unwrap().contains(&mine[0]));
     let everything = native().lost_with_half_made_worktree(&at, &id).unwrap();
+    assert!(names(&everything).contains(&mine.to_string()));
     let refused = refused(&sb, || native().remove_half_made_worktree(&at, &id, &everything, true));
     assert!(matches!(&refused, HalfMadeRefusal::Unproven(at) if whole(at) == whole(&aside)), "{refused:?}");
     // nor does the removal of another worktree take it
@@ -681,12 +699,15 @@ fn what_only_looks_like_a_leftover_stays() {
         &format!("{other}\n{}\n", address(&sb.path("drive/added"))),
     );
     let away = format!("sgd-gone-worktree-{HEX}3");
-    let notes = native().remove_half_made_worktree(&location(&dir), &away, &[], false).unwrap();
+    let notes = native().remove_half_made_worktree(&location(&dir), &away, &LostFiles::default(), false).unwrap();
     assert!(notes.len() == 1 && notes[0].contains("is not there now") && notes[0].contains(&away), "{notes:?}");
     assert!(sb.path("elsewhere/a.txt").exists() && !git.join(format!("sgd-gone-worktree-{HEX}2")).exists());
     write(&sb.path(""), &format!("drive/{other}/a.txt"), "gone\n");
     assert_eq!(left(&dir), [(HalfMadeKind::Leftover, away.clone(), whole(&sb.path("drive").join(&other)))]);
-    assert_eq!(native().remove_half_made_worktree(&location(&dir), &away, &[], false).unwrap(), Vec::<String>::new());
+    assert_eq!(
+        native().remove_half_made_worktree(&location(&dir), &away, &LostFiles::default(), false).unwrap(),
+        Vec::<String>::new()
+    );
     assert!(sb.path("drive").exists() && !sb.path("drive").join(&other).exists() && left(&dir).is_empty());
 }
 
@@ -706,7 +727,7 @@ fn another_path_to_the_same_folder_is_the_same_worktree() {
             let half = half(&made, By::Us, whole, false);
             write(&half.folder, "mine.txt", "mine\n");
             let lost = native().lost_with_half_made_worktree(&location(&open), "added").unwrap();
-            assert_eq!(lost, ["mine.txt"], "{made_by} {open_by} {whole}");
+            assert_eq!(names(&lost), ["mine.txt"], "{made_by} {open_by} {whole}");
             remove(&native(), &open).unwrap();
             assert!(!half.folder.exists() && !half.admin.exists(), "{made_by} {open_by} {whole}");
         }

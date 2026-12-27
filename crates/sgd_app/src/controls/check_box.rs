@@ -175,6 +175,7 @@ impl RenderOnce for CheckBox {
                             .border(px(1.5))
                             .border_color(palette.focus_ring),
                     )
+                    .child(crate::kit::reveal())
                 }),
         )
         .child(match self.content {

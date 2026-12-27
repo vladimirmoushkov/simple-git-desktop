@@ -245,11 +245,11 @@ fn a_leftover_with_one_is_only_named() {
     let found = git.half_made_worktrees(&at).unwrap();
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!((found[0].kind, found[0].id.as_str()), (HalfMadeKind::Unproven, name));
-    let error = git.remove_half_made_worktree(&at, name, &[], true).unwrap_err();
+    let error = git.remove_half_made_worktree(&at, name, &Default::default(), true).unwrap_err();
     assert!(matches!(half_made_refusal(&error), Some(HalfMadeRefusal::Unproven(_))), "{error:#}");
     assert!(made.has_the_commit_in(&kept));
     // the next removal cleans up what others left, and names this
-    let notes = git.remove_submodule(&at, NAME, 0).unwrap();
+    let notes = git.remove_submodule(&at, NAME, &Default::default()).unwrap();
     assert_eq!(notes.len(), 1, "{notes:?}");
     made.is_named(&notes[0]);
     assert!(made.has_the_commit_in(&kept));
@@ -282,8 +282,8 @@ fn removing_the_submodule_leaves_its_repository() {
     let sb = Sandbox::new("kept_modules_submodule");
     let made = made(&sb);
     let (git, at) = (native(), location(&made.folder));
-    let lost = git.count_lost_with_submodule(&at, NAME).unwrap();
-    git.remove_submodule(&at, NAME, lost).unwrap();
+    let lost = git.lost_with_submodule(&at, NAME).unwrap();
+    git.remove_submodule(&at, NAME, &lost).unwrap();
     assert!(!made.folder.join(NAME).exists() && made.has_the_commit_in(&made.repository));
 }
 
@@ -409,6 +409,19 @@ fn the_refusal_counts_what_would_be_lost() {
         git_ok(&from, &["clone", "-q", "--bare", ".", inner.to_str().unwrap()]);
     });
     assert!(nested.contains("2 commits that no remote branch has"), "{nested}");
+
+    // (what a file manager leaves in a folder above is not the submodule `libs`)
+    let shown_once = refused(&|_, made| {
+        std::fs::write(made.repository.parent().unwrap().join(".DS_Store"), "x").unwrap();
+    });
+    assert!(shown_once.contains("1 commit that no remote branch has"), "{shown_once}");
+
+    let rest = refused(&|_, made| {
+        let other = made.admin.join("modules/rest");
+        std::fs::create_dir_all(other.join("objects")).unwrap();
+        std::fs::write(other.join("index"), "x").unwrap();
+    });
+    assert!(rest.contains("submodules") && rest.contains("rest") && rest.contains("could not be counted"), "{rest}");
 
     let damaged = refused(&|_, made| {
         std::fs::write(made.repository.join("refs/heads/broken"), "no id\n").unwrap();

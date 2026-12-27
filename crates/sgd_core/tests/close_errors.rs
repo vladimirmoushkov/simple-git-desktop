@@ -5,20 +5,29 @@
 //! counts the files that were written and not flushed (after an `fsync` that succeeded nothing is left to fail), and for
 //! the one a test chooses it cuts the file off in the middle, closes it and answers ENOSPC.
 //!
-//! `every_written_file_is_closed_with_its_error` runs each operation again and again, with the first such file failing,
-//! then the second, until all had their turn. The outcome must name the reason every time, except for `UNTOLD`.
+//! `every_written_file_is_closed_with_its_error` runs each write of the engine again and again, with the first such file
+//! failing, then the second, until all had their turn. The outcome must name the reason every time, except for `UNTOLD`, and
+//! what a person had is there, before and after the next try.
 
 #![cfg(target_os = "linux")]
 
 mod common;
+#[path = "common/formats.rs"]
+mod formats;
+#[path = "common/stands.rs"]
+mod stands;
+#[path = "common/writes.rs"]
+mod writes;
 
 use common::{Sandbox, native, run};
 use sgd_core::{Cancel, CherryPickOptions, Git, RepositoryLocation};
+use stands::Looks;
 use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_void};
+use std::mem::ManuallyDrop;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Files whose error is not told, by a part of the path, and why.
@@ -253,37 +262,209 @@ const OPERATIONS: &[Operation] = &[
     }),
 ];
 
+/// The write, which file fails (none: past the last one), and the folder it happens in.
+const TASK: &str = "SGD_CLOSE_TASK";
+/// In the place of the number: only the scene is made.
+const BEFORE: &str = "before";
+
+/// Where a write happens, and the checkouts there are or can come to be.
+struct Place {
+    root: PathBuf,
+    checkouts: Vec<PathBuf>,
+}
+
+/// Every write of the engine with the scene it works in (`common/writes.rs`), except those that are the same one by another
+/// name.
+fn table() -> Vec<writes::Row> {
+    let mut rows = writes::writes();
+    let is_same = |name: &str| {
+        let ends = ["_noticing", "_with_progress", "_cancellable", "_agreed", "_as_seen", "_with", "_with_cancel"];
+        ends.iter().any(|end| name.ends_with(end)) || name.ends_with("_with_placement")
+    };
+    // (the two of the speed-up are Git's alone, and the checks before a switch write nothing)
+    let not_here = ["apply_speed_up", "remove_speed_up", "bring_large_files_for_switch", "check_switch_before_stash"];
+    // (a push that arrived ends well, and what it could not note here is told by these only)
+    let telling = ["push_noticing", "rewrite_remote_noticing"];
+    let is_silent = |name: &str| telling.iter().any(|telling| telling.strip_suffix("_noticing") == Some(name));
+    rows.retain(|row| {
+        telling.contains(&row.name) || !is_same(row.name) && !is_silent(row.name) && !not_here.contains(&row.name)
+    });
+    rows
+}
+
+impl Place {
+    fn of(name: &str, root: &Path) -> Place {
+        let names: &[&str] = match OPERATIONS.iter().any(|it| it.0 == name) {
+            true => &["work", "linked", "moved", "cloned"],
+            false => &["repo", "side", "stopped", "added", "moved"],
+        };
+        Place { root: root.to_path_buf(), checkouts: names.iter().map(|name| root.join(name)).collect() }
+    }
+
+    fn make(name: &str, sandbox: &Sandbox) -> Place {
+        match OPERATIONS.iter().find(|it| it.0 == name) {
+            Some((_, prepare, _)) => prepare(sandbox, &repository(sandbox)),
+            None => unreachable!("the scene of the table makes its own folder"),
+        }
+        Place::of(name, &sandbox.root)
+    }
+
+    /// `name` once, by an engine that has done nothing yet.
+    fn call(&self, name: &str) -> String {
+        let git = native(writes::dated());
+        let Some((_, _, operation)) = OPERATIONS.iter().find(|it| it.0 == name) else {
+            let scene = ManuallyDrop::new(writes::Scene::there(formats::Kind::FilesSha1, &self.root));
+            let row = table().into_iter().find(|row| row.name == name).unwrap();
+            return said((row.call)(&git, &scene));
+        };
+        let sandbox = ManuallyDrop::new(Sandbox { root: self.root.clone() });
+        operation(&git, &sandbox, &self.checkouts[0])
+    }
+
+    fn look(&self) -> Looks {
+        Looks::at(&self.root, &self.checkouts)
+    }
+}
+
+/// The other process: one write with one file failing, how things are then, the same write again, and how they are at the end.
+#[test]
+fn does_one_write_with_a_failing_file() {
+    let Ok(task) = std::env::var(TASK) else { return };
+    let parts: Vec<&str> = task.split('\n').collect();
+    let (name, fails) = (parts[0], parts[1].parse().unwrap_or(usize::MAX));
+    if parts[1] == BEFORE {
+        let scene = ManuallyDrop::new(writes::Scene::there(formats::Kind::FilesSha1, Path::new(parts[2])));
+        return (table().into_iter().find(|row| row.name == name).unwrap().before)(&scene);
+    }
+    let place = Place::of(name, Path::new(parts[2]));
+    common::git_executable();
+    let (answer, failed) = with_failing(&place.root, fails, || place.call(name));
+    let line = |text: String| text.replace('\n', " / ");
+    println!("ANSWER|{}", line(answer.clone()));
+    place.look().print("FIRST");
+    let Some(failed) = failed else { return };
+    println!("FILE|{}", failed.strip_prefix(place.root.canonicalize().unwrap()).unwrap().display());
+    if answer.starts_with("error") {
+        println!("AGAIN|{}", line(place.call(name)));
+        place.look().print("SECOND");
+    }
+}
+
+/// One line for each file that `name` writes; each begins with `!` where something is wrong.
+fn with_each_file_failing(name: &str) -> Vec<String> {
+    let (sandbox, place);
+    if OPERATIONS.iter().any(|it| it.0 == name) {
+        sandbox = Sandbox::new("close-errors");
+        place = Place::make(name, &sandbox);
+    } else {
+        let scene = writes::Scene::new(formats::Kind::FilesSha1, "closed");
+        // (in a process of its own, whose end is what the note of an interrupted merge is about)
+        let task = format!("{name}\n{BEFORE}\n{}", scene.fixture.sandbox.root.display());
+        let output = stands::in_a_process("does_one_write_with_a_failing_file", TASK, &task);
+        assert!(output.status.success(), "{name}: {output:?}");
+        place = Place::of(name, &scene.fixture.sandbox.root);
+        sandbox = scene.fixture.sandbox;
+    }
+    let kept = Sandbox::new("kept");
+    let kept = kept.path(&["scene"]);
+    stands::copy(&sandbox.root, &kept);
+    let run = |fails: &str| {
+        let task = format!("{name}\n{fails}\n{}", place.root.display());
+        let output = stands::in_a_process("does_one_write_with_a_failing_file", TASK, &task);
+        let answer = stands::lines_of(&output, "ANSWER|").pop();
+        (answer.unwrap_or_else(|| panic!("{name}, {fails}: no answer: {output:?}")), output)
+    };
+    let before = place.look();
+    let (whole, output) = run("none");
+    let after = Looks::read(&output, "FIRST");
+    if !whole.starts_with("ok") && !name.ends_with("with a conflict") {
+        return vec![format!("! {name}: the write itself: {whole}")];
+    }
+    let mut report = Vec::new();
+    for fails in 0.. {
+        stands::copy(&kept, &place.root);
+        let (answer, output) = run(&fails.to_string());
+        let Some(file) = stands::lines_of(&output, "FILE|").pop() else {
+            report.push(format!("  {name}: {fails} written files"));
+            break;
+        };
+        let first = Looks::read(&output, "FIRST");
+        let is_told = answer.contains("No space left");
+        // libgit2 writes an object a second time, by another way, when the first did not work. Then it must be whole.
+        let is_untold = UNTOLD.iter().any(|(part, _)| file.contains(part));
+        let is_no_matter = file.contains("/objects/tmp_object") || is_untold;
+        let mut wrong = first.is_wrong(&before, &after);
+        let mut end = String::new();
+        if let Some(again) = stands::lines_of(&output, "AGAIN|").pop() {
+            let second = Looks::read(&output, "SECOND");
+            wrong.extend(second.is_wrong(&before, &after));
+            let stands = second.is(&before, &after);
+            let is_done = stands == "as after" && (again.starts_with("ok") || name.ends_with("with a conflict"));
+            if !is_done && !NEXT_TRY.iter().any(|(write, words)| *write == name && again.contains(words)) {
+                wrong.push("the next try does not end it".to_string());
+            }
+            end = format!(" | again: {} | {stands}", again.chars().take(300).collect::<String>());
+        } else if first.stands != after.stands && !is_untold {
+            wrong.push("reported as done, and is not".to_string());
+        }
+        if !is_told && !is_no_matter {
+            wrong.push("nobody was told".to_string());
+        }
+        let mark = if wrong.is_empty() { " " } else { "!" };
+        let answer: String = answer.chars().take(300).collect();
+        report.push(format!("{mark} {name} | {file} | {answer} | {}{end} | {wrong:?}", first.is(&before, &after)));
+    }
+    report
+}
+
+/// What the next try says where it does not do the rest by itself: the first one told what is done already and how it goes on.
+const NEXT_TRY: &[(&str, &str)] = &[
+    ("merge", "Git has an operation in progress"),
+    ("merge_branch", "Git has an operation in progress"),
+    ("cherry-pick", "Cherry-pick in progress. Finish it first."),
+    ("cherry-pick with a conflict", "Cherry-pick in progress. Finish it first."),
+    ("cherry_pick", "Cherry-pick in progress. Finish it first."),
+    // (each file of the stash is in the stash that was made)
+    ("stash", "already holds everything that is left in the working folder"),
+    // (the files are there, and the stash stays)
+    ("apply a stash", "already exists, no checkout"),
+    ("clone", "The destination is no longer empty"),
+    // (as with Git, whose lock with a cut-off reason stays)
+    ("lock a worktree", "is already locked"),
+    ("lock_worktree", "is already locked"),
+];
+
+/// Whichever file it is: the reason is told, the repository is whole, nothing that a person had is gone, no lock and no
+/// half-written file stays, and the same write once more does it all.
 #[test]
 fn every_written_file_is_closed_with_its_error() {
-    let _turn = turn();
-    let only = std::env::var("CLOSE_ERRORS_ONLY").ok();
-    let mut silent = Vec::new();
-    for (name, prepare, operation) in OPERATIONS.iter().filter(|it| only.as_deref().is_none_or(|only| only == it.0)) {
-        for fails in 0.. {
-            let sandbox = Sandbox::new("close-errors");
-            let checkout = repository(&sandbox);
-            prepare(&sandbox, &checkout);
-            let git = engine();
-            let (answer, failed) = with_failing(&sandbox.root, fails, || operation(&git, &sandbox, &checkout));
-            let Some(failed) = failed else {
-                println!("{name}: {fails} written files; without a failure: {}", answer.lines().next().unwrap_or(""));
-                assert!(fails > 0, "{name} wrote nothing: {answer}");
-                break;
-            };
-            let path = failed.strip_prefix(sandbox.root.canonicalize().unwrap()).unwrap().display().to_string();
-            let told = answer.contains("No space left");
-            println!("{name}, {path}: {}", answer.lines().next().unwrap_or(""));
-            // libgit2 writes an object a second time, by another way, when the first did not work. Then it must be whole.
-            if !told && path.contains("/objects/tmp_object") {
-                run(&checkout, &["fsck", "--strict"]);
-                continue;
-            }
-            if !told && !UNTOLD.iter().any(|(part, _)| path.contains(part)) {
-                silent.push(format!("{name}, {path}: {answer}"));
-            }
-        }
+    if std::env::var(TASK).is_ok() {
+        return;
     }
-    assert!(silent.is_empty(), "a file was cut off and nobody was told:\n{}", silent.join("\n"));
+    let only = std::env::var("CLOSE_ERRORS_ONLY").ok();
+    // (the first scene of the process, before there are threads: it sets the environment)
+    drop(writes::Scene::new(formats::Kind::FilesSha1, "first"));
+    let mut names: Vec<&str> = OPERATIONS.iter().map(|it| it.0).collect();
+    names.extend(table().iter().map(|row| row.name));
+    names.retain(|name| only.as_ref().is_none_or(|only| only.split(',').any(|only| only == *name)));
+    assert!(!names.is_empty());
+    let next = AtomicUsize::new(0);
+    let report = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let lines = with_each_file_failing(name);
+                    lines.iter().for_each(|line| println!("CLOSE{line}"));
+                    report.lock().unwrap().extend(lines);
+                }
+            });
+        }
+    });
+    let report = report.into_inner().unwrap();
+    let wrong: Vec<&String> = report.iter().filter(|line| line.starts_with('!')).collect();
+    assert!(wrong.is_empty(), "{} of {}:\n{wrong:#?}", wrong.len(), report.len());
+    assert!(only.is_some() || report.len() > names.len() * 3, "{} files", report.len());
 }
 
 /// The file that was cut off is taken back, and the index must not take it for the one the branch has: not at once, and not

@@ -1,7 +1,7 @@
 //! Git's patch text around hunks computed by libgit2 (ports of `GitPatchFormat.cs` and `GitAbbreviation.cs`).
 //!
 //! libgit2's xdiff produces the same hunks as Git's. Git and libgit2 differ in two places that this module
-//! reproduces: the "index" line abbreviations (diff.c, object-name.c) and the name in a hunk header (`hunk_name`; Git
+//! reproduces: the "index" line abbreviations and the name in a hunk header (`hunk_name`; Git
 //! cuts the line to 80 bytes and then takes the blanks off its end, libgit2 does it the other way round).
 //! Paths that Git writes in quotes are quoted here the same way (`quote_c_style`).
 
@@ -59,8 +59,8 @@ pub(crate) enum Body {
     Nothing,
 }
 
-/// The extended header of one file pair with any regular-file or symbolic-link modes (diff.c `fill_metainfo`,
-/// `builtin_diff`): `new file mode` / `deleted file mode` / `old mode` + `new mode`, an `index` line when the objects
+/// The extended header of one file pair with any regular-file or symbolic-link modes (git-diff(1), "Generating patch
+/// text with -p"): `new file mode` / `deleted file mode` / `old mode` + `new mode`, an `index` line when the objects
 /// differ (with the mode only when it did not change), then the file lines. `old_mode` or `new_mode` None: that side
 /// does not exist. The abbreviations are those of `abbreviate` (the absent side's is the zero id's).
 pub(crate) struct PairHeader<'a> {
@@ -288,7 +288,7 @@ fn inspect_counts(common_directory: &Path, ids: Format) -> Result<(i64, Arc<Vec<
             if !index.with_extension("pack").exists() {
                 continue;
             }
-            // A pack the multi-pack index lists is counted by it (Git: `approximate_object_count`).
+            // A pack the multi-pack index lists is counted by it, as in Git.
             let name = index.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             if in_multi_pack_index.contains(&name) {
                 covered += read_count(&index).map_or(0, i64::from);

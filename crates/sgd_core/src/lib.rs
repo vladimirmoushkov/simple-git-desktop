@@ -12,6 +12,7 @@
 mod address_above;
 mod ancestry;
 mod attribute_lines;
+mod branch_compare;
 mod branch_details;
 mod cache_tree;
 mod cancel;
@@ -31,12 +32,14 @@ mod history;
 mod history_search;
 mod hunk_name;
 mod ignore_lines;
+mod ignored_submodules;
 mod index;
 mod inventory;
 pub mod kept_commits;
 pub mod layout;
 mod lfs;
 mod line_staging;
+mod links;
 pub mod locations;
 mod message_text;
 mod model;
@@ -75,6 +78,7 @@ mod network_packed;
 mod network_policy;
 mod network_pull;
 mod network_push_check;
+mod network_push_notes;
 mod network_refs;
 mod network_retry;
 mod network_ssh;
@@ -149,6 +153,7 @@ mod route_selector_tests;
 #[cfg(test)]
 extern crate self as sgd_core;
 
+pub use branch_compare::{BranchComparison, CommonCommit};
 pub use branch_details::{BranchDetails, BranchTracking};
 pub use cancel::{Cancel, CancelOnDrop, Cancelled, InvalidArgument, Linked, Registration, is_cancelled};
 pub use cherry_pick::{CHERRY_PICK_IN_PROGRESS, MISSING_COMMITS_LIMIT};
@@ -192,6 +197,7 @@ pub use native_write::merge_cancelled_before_commit;
 pub use native_write::rewrite::{UndoLeavesOut, undo_leaves_out};
 pub use native_write::staging::{StageDeletes, stage_deletes};
 pub use native_write::stopped_switch::StoppedSwitch;
+pub use network::address_with_a_secret;
 pub use network_auth::{
     CredentialStore, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, SaveOutcome, SigningPassphrases, SigningQuestion,
     StoredCredential, SystemCredentialStore, normalize_origin, origin_of,
@@ -212,6 +218,7 @@ pub use process::{Busy, GitError, GitResult, RunOptions, Unsupported, busy, obse
 pub use progress::Progress;
 pub use reads::status_arguments;
 pub use revisions::{MAXIMUM_REWRITE_DIVERGENCE, is_small_remote_rewrite};
+pub use set_aside::LostFiles;
 pub use settings::looks_like_commit_id;
 pub use speed_up::{FILE_MONITOR_MINIMUM_VERSION, PathTest, SPEED_UP_WRITE, SpeedUpPlatform, parse_git_build};
 pub use ssh_askpass::answer_ssh_question;

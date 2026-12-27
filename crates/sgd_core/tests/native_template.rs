@@ -500,3 +500,61 @@ fn a_template_that_is_the_git_folder_around_a_submodule_comes_to_an_end() {
     let again = std::fs::read_dir(&inside).map(|found| found.map(|entry| entry.unwrap().file_name()).collect());
     assert_eq!(again.unwrap_or_else(|_| Vec::new()), Vec::<std::ffi::OsString>::new(), "the copy went into itself");
 }
+
+/// With `core.sparseCheckout` on for every repository, the first checkout of a submodule follows the pattern file that its
+/// repository has from the template folder; without one it has every file.
+#[test]
+fn a_new_submodule_is_laid_out_by_the_patterns_of_the_template() {
+    let (_turn, global) = settings("");
+    let sandbox = common::Sandbox::new("template_submodule_sparse");
+    for (name, patterns, wanted) in [
+        ("cone", Some("/*\n!/*/\n/in/\n"), "H in/a.txt\nS out/b.txt\nH top.txt\n"),
+        ("none", None, "H in/a.txt\nH out/b.txt\nH top.txt\n"),
+    ] {
+        let place = sandbox.path(&[name]);
+        std::fs::create_dir_all(&place).unwrap();
+        set(&global, "[protocol \"file\"]\n\tallow = always\n[user]\n\tname = A\n\temail = a@example.com\n");
+        let git = Side { ours: false, place: place.clone(), global: global.clone(), variable: None };
+        let run =
+            |folder: &Path, args: &[&str]| git.git(folder, args).unwrap_or_else(|said| panic!("{args:?}: {said}"));
+        let (lib, base) = (place.join("lib"), place.join("base"));
+        for folder in [&lib, &base] {
+            std::fs::create_dir_all(folder).unwrap();
+            run(folder, &["init", "-q"]);
+        }
+        for file in ["in/a.txt", "out/b.txt", "top.txt"] {
+            std::fs::create_dir_all(lib.join(file).parent().unwrap()).unwrap();
+            std::fs::write(lib.join(file), "text\n").unwrap();
+        }
+        run(&lib, &["add", "."]);
+        run(&lib, &["commit", "-qm", "lib"]);
+        run(&base, &["submodule", "--quiet", "add", &slashes(&lib), "sub"]);
+        run(&base, &["commit", "-qm", "base"]);
+        run(&place, &["clone", "-q", "base", "git"]);
+        run(&place, &["clone", "-q", "base", "ours"]);
+        let template = place.join("template");
+        std::fs::create_dir_all(template.join("info")).unwrap();
+        if let Some(patterns) = patterns {
+            std::fs::write(template.join("info/sparse-checkout"), patterns).unwrap();
+        }
+        set(
+            &global,
+            &format!(
+                "\ttemplateDir = {}\n[protocol \"file\"]\n\tallow = always\n[core]\n\tsparseCheckout = true\n",
+                slashes(&template)
+            ),
+        );
+        run(&place.join("git"), &["submodule", "--quiet", "update", "--init", "--", "sub"]);
+        let engine = Side { ours: true, place: place.clone(), global: global.clone(), variable: None }.engine();
+        let at = engine.open(&place.join("ours")).unwrap();
+        let left_out = engine.initialize_submodules(&at, &["sub".to_string()], None, &Cancel::new()).unwrap();
+        assert!(left_out.is_empty(), "{left_out:?}");
+        for side in ["git", "ours"] {
+            let sub = place.join(side).join("sub");
+            assert_eq!(run(&sub, &["ls-files", "-t"]), wanted, "{name}, {side}");
+            assert_eq!(sub.join("out/b.txt").exists(), patterns.is_none(), "{name}, {side}");
+            assert_eq!(run(&sub, &["status", "--porcelain"]), "", "{name}, {side}");
+            assert_eq!(run(&place.join(side), &["status", "--porcelain"]), "", "{name}, {side}");
+        }
+    }
+}

@@ -11,6 +11,7 @@
 #include "odb.h"
 #include "pathspec.h"
 #include "pool.h"
+#include "refs.h"
 
 #include "git2/revparse.h"
 #include "merge.h"
@@ -224,7 +225,11 @@ int git_revwalk__push_glob(git_revwalk *walk, const char *glob, const git_revwal
 	if (!glob[wildcard])
 		git_str_put(&buf, "/*", 2);
 
-	if ((error = git_reference_iterator_glob_new(&iter, walk->repo, buf.ptr)) < 0)
+	/* Simple Git Desktop: README.md, patch 123 */
+	error = opts.readable_only ?
+		git_reference__iterator_readable(&iter, walk->repo, buf.ptr) :
+		git_reference_iterator_glob_new(&iter, walk->repo, buf.ptr);
+	if (error < 0)
 		goto out;
 
 	/*

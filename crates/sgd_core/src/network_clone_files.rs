@@ -498,19 +498,6 @@ struct Disk {
     listings: HashMap<PathBuf, Option<HashSet<OsString>>>,
 }
 
-/// A link, a junction or any other reparse point (what `native::is_reparse_point` says of a path, from its metadata).
-fn is_link_metadata(metadata: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0 || metadata.file_type().is_symlink()
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.file_type().is_symlink()
-    }
-}
-
 impl Disk {
     fn new(root: &Path) -> Disk {
         Disk { root: root.to_path_buf(), listings: HashMap::new() }
@@ -541,7 +528,7 @@ impl Disk {
     }
 
     /// Whether `path` (relative, `/`) exists spelled exactly so, every folder above it a real folder. No link is
-    /// followed: a link, a junction or any other reparse point above the path says no.
+    /// followed: a link or a junction above the path says no.
     fn exact(&mut self, path: &str, want_file: bool) -> bool {
         self.walk(path, if want_file { Want::File } else { Want::Anything }).is_ok()
     }
@@ -568,7 +555,7 @@ impl Disk {
             let last = at + 1 == parts.len();
             // one system call for each component: whether it is there, whether it is a link, and what it is
             let Ok(metadata) = current.symlink_metadata() else { return Err("missing") };
-            if (!last || want == Want::File) && is_link_metadata(&metadata) {
+            if (!last || want == Want::File) && crate::links::is_link(&metadata) {
                 return Err("a link");
             }
             if last {
@@ -614,13 +601,6 @@ fn rewrite(file: &Path, written: &Stat, expected: &[u8]) -> Rewrite {
     let Ok(metadata) = handle.metadata() else { return Rewrite::Failed };
     if !metadata.is_file() {
         return Rewrite::Kept;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return Rewrite::Kept;
-        }
     }
     #[cfg(unix)]
     {

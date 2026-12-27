@@ -889,3 +889,67 @@ fn the_folder_that_a_refusal_names_can_be_copied_into_safe_directory() {
         }
     }
 }
+
+/// `hook.<event>.enabled` with a plain no turns off every hook of the event, the file of the hooks folder too, as Git 2.98.0
+/// has it. Git 2.56.1 runs that file all the same: a known difference. With `SGD_GIT_NEWER=<a Git 2.98.0>` that Git is asked.
+#[test]
+fn an_event_that_is_off_runs_no_hook_file_either() {
+    const EVENTS: [&str; 6] =
+        ["commit-msg", "post-commit", "post-index-change", "pre-commit", "prepare-commit-msg", "reference-transaction"];
+    let own = Own::with("");
+    let sb = Sandbox::new("event_off");
+    let pre_commit = |lines: &str| format!("[hook \"pre-commit\"]\n{lines}");
+    // the settings of the repository, those of the person, and the event that is off
+    let mut cases = vec![
+        (String::new(), String::new(), ""),
+        (pre_commit("enabled = true\n"), String::new(), ""),
+        (pre_commit("enabled = 2\n"), String::new(), ""),
+        (pre_commit("enabled = maybe\n"), String::new(), ""),
+        (pre_commit("enabled = false\nenabled = true\n"), String::new(), ""),
+        (pre_commit("enabled = false\nenabled = maybe\n"), String::new(), "pre-commit"),
+        (String::new(), pre_commit("enabled = false\n"), "pre-commit"),
+        (pre_commit("enabled = true\n"), pre_commit("enabled = false\n"), ""),
+        ("[hook \"Pre-Commit\"]\nenabled = false\n".into(), String::new(), ""),
+        ("[hook \"a\"]\nevent = pre-commit\ncommand = exit 1\nenabled = false\n".into(), String::new(), ""),
+    ];
+    cases.extend(
+        ["no", "OFF", "0", ""].map(|no| (pre_commit(&format!("enabled = {no}\n")), String::new(), "pre-commit")),
+    );
+    cases.extend(EVENTS.map(|event| (format!("[hook \"{event}\"]\nenabled = false\n"), String::new(), event)));
+    for (number, (here, persons, off)) in cases.into_iter().enumerate() {
+        let run = |side: &str, act: &dyn Fn(&Path)| -> Vec<String> {
+            let dir = sb.path(&format!("{side}{number}")).join("work");
+            own.set("");
+            repository(&dir);
+            let note = dir.with_file_name("note");
+            for event in EVENTS {
+                hook_file(&dir, event, &format!("echo {event} >> '{}'", slashes(&note)));
+            }
+            let config = git_dir(&dir).join("config");
+            let before = std::fs::read_to_string(&config).unwrap();
+            std::fs::write(&config, format!("{before}{here}")).unwrap();
+            own.set(&persons);
+            act(&dir);
+            let text = std::fs::read_to_string(&note).unwrap_or_default();
+            let mut ran: Vec<String> = text.lines().map(str::to_string).collect();
+            ran.sort();
+            ran.dedup();
+            ran
+        };
+        let what = format!("{here}{persons}");
+        let expected: Vec<&str> = EVENTS.into_iter().filter(|event| *event != off).collect();
+        assert_eq!(run("engine", &|dir| commit(dir).unwrap()), expected, "{what}");
+        let by_git = |mut git: std::process::Command, dir: &Path| {
+            git.current_dir(dir).env("GIT_CONFIG_GLOBAL", &environment().global);
+            let output = git.args(["commit", "-q", "-m", "two"]).output().unwrap();
+            assert!(output.status.success(), "{what}: {output:?}");
+        };
+        if common::newer_command().is_some() {
+            let ran = run("newer", &|dir| by_git(common::newer_command().unwrap(), dir));
+            assert_eq!(ran, expected, "{what}: Git 2.98.0");
+        }
+        if !off.is_empty() && common::git_version() < (2, 98) {
+            assert_eq!(run("git", &|dir| by_git(common::command(), dir)), EVENTS, "{what}: the Git of the tests");
+        }
+    }
+}

@@ -9,7 +9,7 @@ use crate::native::{Lease, ReadRoute, config_has, same_path};
 use crate::object_id::Format;
 use crate::parse::lines;
 use crate::process::full_path;
-use crate::ref_store::{BRANCHES, Found, branches_below};
+use crate::ref_store::{BRANCHES, Found, branches_to_show};
 use anyhow::Result;
 use git2::{Config, ReferenceType, Repository};
 use std::cmp::Ordering;
@@ -214,9 +214,11 @@ impl Git {
         }
 
         self.no_command_route("read the branches, worktrees and remotes", || {
-            "the repository's layout or configuration (an included configuration file, a remotes folder, a symbolic \
-             branch or a link in its path) is not one that is read exactly yet"
-                .to_string()
+            crate::ref_store::why_not_all(&location.common_directory).unwrap_or_else(|| {
+                "the repository's layout or configuration (an included configuration file, a remotes folder, a \
+                 symbolic branch or a link in its path) is not one that is read exactly yet"
+                    .to_string()
+            })
         })?;
         let (branches, worktrees, remotes) = std::thread::scope(|scope| {
             let branches = scope.spawn(|| self.branches(location));
@@ -276,7 +278,7 @@ impl Git {
         }
         let worktrees = read_worktrees(repo, location, &config)?;
         let folders = if parts == BranchParts::default() { &BRANCHES[..1] } else { &BRANCHES[..] };
-        let found = branches_below(repo, folders)?;
+        let found = branches_to_show(repo, folders)?;
         #[cfg(test)]
         if let Some(change) = tests::MEANWHILE.take() {
             change();
@@ -329,7 +331,7 @@ impl Git {
         let repo = lease.repository();
         let config = repo.config().ok()?;
         let worktrees = read_worktrees(repo, location, &config)?;
-        let found = branches_below(repo, &BRANCHES)?;
+        let found = branches_to_show(repo, &BRANCHES)?;
         let in_use = InUse::read(repo.commondir(), &found, &worktrees, None);
         Some(tips_of(&found, &in_use))
     }
@@ -345,10 +347,10 @@ struct NativeWorktree {
     head_ref: Option<String>,
 }
 
-/// `git worktree list --porcelain -z` (builtin/worktree.c, worktree.c): the main worktree first, then the linked
-/// ones with a readable gitdir file, sorted by path with core.ignorecase's rule; prunable when the recorded location
-/// no longer exists (unless locked). None for anything unusual of the repository itself; a linked worktree that cannot be
-/// read is listed as far as it can be (see [`linked_worktree`]). C#: `ReadWorktrees`.
+/// `git worktree list --porcelain -z`: the main worktree first, then the linked ones with a readable gitdir file,
+/// sorted by path with core.ignorecase's rule; prunable when the recorded location no longer exists (unless locked).
+/// None for anything unusual of the repository itself; a linked worktree that cannot be read is listed as far as it can
+/// be (see [`linked_worktree`]). C#: `ReadWorktrees`.
 fn read_worktrees(repo: &Repository, location: &RepositoryLocation, config: &Config) -> Option<Vec<NativeWorktree>> {
     let common = real_path(Path::new(location.common_directory.to_string_lossy().trim_end_matches(['\\', '/'])));
     let bare = config.get_bool("core.bare").ok() == Some(true);

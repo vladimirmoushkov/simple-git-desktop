@@ -252,22 +252,29 @@ impl Git {
         self.in_write_lock(checkout, WriteKind::TurnOffGitSpeedUps, cancel, Some(SPEED_UP_WRITE), || {
             cancel.check()?;
             let state = self.read_native_refresh(checkout)?;
-            for (on, key) in
-                [(state.git_file_monitor, "core.fsmonitor"), (state.git_untracked_cache, "core.untrackedcache")]
-            {
-                if !on {
-                    continue;
+            let is_on =
+                [("core.fsmonitor", state.git_file_monitor), ("core.untrackedcache", state.git_untracked_cache)];
+            let keys: Vec<&str> = is_on.into_iter().filter(|(_, on)| *on).map(|(key, _)| key).collect();
+            if keys.is_empty() {
+                return Ok(());
+            }
+            // (both in one write: an error is one with nothing changed)
+            let mut refused = None;
+            edit_config(&checkout.common_directory, OPERATION, |text| {
+                let mut edited = None;
+                for key in keys {
+                    match unset_all(edited.as_deref().unwrap_or(text), key) {
+                        Ok(without) => edited = without.or(edited),
+                        Err(reason) => {
+                            refused = Some(reason);
+                            return None;
+                        }
+                    }
                 }
-                let mut refused = None;
-                edit_config(&checkout.common_directory, OPERATION, |text| {
-                    unset_all(text, key).unwrap_or_else(|reason| {
-                        refused = Some(reason);
-                        None
-                    })
-                })?;
-                if let Some(reason) = refused {
-                    return Err(crate::process::unsupported_error(OPERATION, format!("{reason}; nothing was changed")));
-                }
+                edited
+            })?;
+            if let Some(reason) = refused {
+                return Err(crate::process::unsupported_error(OPERATION, format!("{reason}; nothing was changed")));
             }
             Ok(())
         })

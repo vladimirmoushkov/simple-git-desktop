@@ -2,8 +2,8 @@
 //!
 //! `git status` compares the stat data stored in an index entry (change and modification time, size, and
 //! on Unix the inode and owner) with the file. A file that looks the same is clean, without being read; a file whose
-//! size differs is modified, without being read; any other difference makes Git read the file, convert it as
-//! `convert_to_git` does and compare it with the entry's blob. So does a "racy" entry, whose file was written in
+//! size differs is modified, without being read; any other difference makes Git read the file, convert it as `git add`
+//! does and compare it with the entry's blob. So does a "racy" entry, whose file was written in
 //! the second the index was (or later), because the stat data cannot tell then.
 //!
 //! libgit2 decides the same question with its own reading of the conversion attributes, which differs from Git's in
@@ -226,7 +226,7 @@ pub(crate) const ASK_AT_MOST: usize = 1000;
 /// times as long, with 10,000 (on a local and on a network disk) shares of 2,000 and more took longer than those of 1,000.
 const ENTRIES_PER_THREAD: usize = 1000;
 
-/// Looks at the tracked files alone, by the paths of the index, as `git diff` does (`run_diff_files`), and compares the
+/// Looks at the tracked files alone, by the paths of the index, as `git diff` does, and compares the
 /// index with HEAD without the working folder. Files that are not tracked cost nothing. None: a full scan answers (a
 /// folder of the index is a link or a file now, a name is not text, too much is different).
 pub(crate) fn look(

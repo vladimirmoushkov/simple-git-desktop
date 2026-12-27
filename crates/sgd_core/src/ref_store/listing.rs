@@ -3,12 +3,28 @@
 
 use crate::object_id::Format;
 use git2::{Oid, ReferenceType, Repository};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 /// A reference's full name and its id, or None for a symbolic one.
 pub(crate) type Found = (String, Option<Oid>);
+
+/// The same with a name that need not be text.
+pub(crate) type Known = (Vec<u8>, Option<Oid>);
+
+/// A folder that cannot be opened, and why.
+type Shut = (PathBuf, std::io::Error);
+
+/// What a list goes without, as Git's does.
+#[derive(Default)]
+struct Without {
+    /// `None`: such a folder ends the list.
+    shut: Option<Vec<Shut>>,
+    /// The references that have a file and no id in it, or a file that cannot be read, and why. Git warns of each.
+    broken: Vec<(String, String)>,
+}
 
 /// Where the local and the remote-tracking branches are.
 pub(crate) const BRANCHES: [&str; 2] = ["refs/heads/", "refs/remotes/"];
@@ -48,13 +64,35 @@ fn listed(name: &str) -> Listed {
 ///
 /// The answer is libgit2's: what is not as Git writes it, or could be the same name twice, is left to libgit2.
 pub(crate) fn branches_below(repo: &Repository, folders: &[&str]) -> Option<Vec<Found>> {
-    if let Some(found) = from_files(repo, folders) {
+    list(repo, folders, &mut Without::default())
+}
+
+fn list(repo: &Repository, folders: &[&str], without: &mut Without) -> Option<Vec<Found>> {
+    if let Some(found) = from_files(repo, folders, without) {
         return Some(found);
     }
     let is_held = || crate::held_file::one_is_held(repo.commondir(), folders);
     if is_held() {
         return None;
     }
+    let mut found = of_libgit2(repo, folders)?;
+    let mut left = left_out(repo, folders, &found)?;
+    // (a file that was held while libgit2 read, and is free again; or a branch that was just made)
+    for _ in 0..2 {
+        if left.good.is_empty() {
+            break;
+        }
+        found = of_libgit2(repo, folders)?;
+        left = left_out(repo, folders, &found)?;
+    }
+    without.broken = left.broken;
+    without.broken.extend(left.good.into_iter().map(|name| (name, "it is not in the list of the others".to_string())));
+    (!is_held()).then_some(found)
+}
+
+fn of_libgit2(repo: &Repository, folders: &[&str]) -> Option<Vec<Found>> {
+    #[cfg(test)]
+    tests::around(true);
     let mut found = Vec::new();
     for reference in repo.references().ok()? {
         let reference = reference.ok()?;
@@ -70,7 +108,139 @@ pub(crate) fn branches_below(repo: &Repository, folders: &[&str]) -> Option<Vec<
             }
         }
     }
-    (!is_held()).then_some(found)
+    #[cfg(test)]
+    tests::around(false);
+    Some(found)
+}
+
+/// The references with a file of their own that libgit2's list does not have, though a reference can have the name.
+#[derive(Default)]
+struct LeftOut {
+    /// Those that no list can have, and why.
+    broken: Vec<(String, String)>,
+    /// Those that can be read: the list is short.
+    good: Vec<String>,
+}
+
+/// `None` while another program holds one of the files.
+fn left_out(repo: &Repository, folders: &[&str], found: &[Found]) -> Option<LeftOut> {
+    let common = repo.commondir();
+    let mut left = LeftOut::default();
+    if super::has_tables(common) {
+        return Some(left);
+    }
+    // (a list can spell the accents of a name in another way than the file)
+    let spelled = |name: &str| match crate::same_names::both_accents() {
+        true => crate::same_names::composed(name).into_owned(),
+        false => name.to_string(),
+    };
+    let found: HashSet<String> = found.iter().map(|one| spelled(&one.0)).collect();
+    let ids = Format::of(repo).ok()?;
+    for name in loose_below(common, folders).into_iter().filter(|name| !found.contains(&spelled(name))) {
+        match crate::held_file::read(common.join(&name)) {
+            Ok(content) if !id_of(&content, ids).is_some_and(|id| id.is_zero()) => left.good.push(name),
+            Ok(_) => left.broken.push((name, NO_ID.to_string())),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) if crate::native_patch::held_by_another(&error) => return None,
+            Err(error) => left.broken.push((name, error.to_string())),
+        }
+    }
+    Some(left)
+}
+
+/// [`branches_below`] for whoever says what only this repository has: every reference, or the reason why they are not all
+/// known, which names the first that is broken or the folder. `None` when they cannot be listed here at all.
+pub(crate) fn all_below(repo: &Repository, folders: &[&str]) -> Option<Result<Vec<Found>, String>> {
+    let mut without = Without::default();
+    let Some(found) = list(repo, folders, &mut without) else {
+        return why_not_all(repo.commondir()).map(Err);
+    };
+    Some(match without.broken.into_iter().min() {
+        Some((name, why)) => Err(format!("bad object {name}: {why}")),
+        None => Ok(found),
+    })
+}
+
+/// [`branches_below`] for a list that is only shown: what is in a folder that cannot be opened is left out, as Git does, and
+/// the log says so, once. So it does of a broken reference. Nothing that is deleted or overwritten may be decided by this
+/// list, and no count of what would be lost.
+pub(crate) fn branches_to_show(repo: &Repository, folders: &[&str]) -> Option<Vec<Found>> {
+    static TOLD: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    let is_new = |what: PathBuf| TOLD.lock().unwrap_or_else(PoisonError::into_inner).insert(what);
+    let mut without = Without::default();
+    let found = list(repo, folders, &mut without).or_else(|| {
+        without.shut = Some(Vec::new());
+        let found = from_files(repo, folders, &mut without)?;
+        // (held by another program for a moment: the branches in it would look deleted)
+        let is_held = |shut: &[Shut]| shut.iter().any(|(_, error)| crate::native_patch::held_by_another(error));
+        without.shut.as_ref().is_some_and(|shut| !shut.is_empty() && !is_held(shut)).then_some(found)
+    })?;
+    for (folder, error) in without.shut.into_iter().flatten() {
+        if is_new(folder.clone()) {
+            log::warn!("the branches in {} are not shown: {error}", folder.display());
+        }
+    }
+    for (name, why) in without.broken {
+        if is_new(repo.commondir().join(&name)) {
+            log::warn!("the reference {name} is not shown: {why}");
+        }
+    }
+    Some(found)
+}
+
+/// The references below `folder` that can be read, each with its id or `None` for a symbolic one. Only for a caller to whom
+/// one that is missing makes something slower or larger, and never wrong: what both sides of a connection have, or where a
+/// walk may end. Whoever decides about a loss takes [`all_below`] or the library's own list, which is an error then. An
+/// error here: a folder cannot be opened, and what is beside it is not as Git writes it.
+pub(crate) fn as_far_as_readable(repo: &Repository, folder: &str) -> Result<Vec<Known>, git2::Error> {
+    let error = match repo.references_glob(&format!("{folder}*")) {
+        Ok(all) => return Ok(all.flatten().map(|one| (one.name_bytes().to_vec(), one.target())).collect()),
+        Err(error) => error,
+    };
+    let mut without = Without { shut: Some(Vec::new()), ..Default::default() };
+    let found = from_files(repo, &[folder], &mut without).ok_or(error)?;
+    Ok(found.into_iter().map(|(name, id)| (name.into_bytes(), id)).collect())
+}
+
+/// The names of the references, and the folders of references that cannot be opened (`refs/heads/x/`): for a caller that
+/// compares names, and can tell whether such a folder matters to it.
+pub(crate) fn names_and_shut(repo: &Repository) -> Result<(Vec<String>, Vec<String>), git2::Error> {
+    let error = match repo.references() {
+        Ok(mut all) => {
+            let names = all.names().filter_map(Result::ok).map(String::from).collect();
+            return Ok((names, Vec::new()));
+        }
+        Err(error) => error,
+    };
+    let common = repo.commondir();
+    let (mut names, mut shut) = (Vec::new(), Some(Vec::new()));
+    let is_read =
+        !super::has_tables(common) && walk(&common.join("refs"), "refs/", &mut names, &mut shut, true).is_some();
+    let place = |(folder, _): Shut| {
+        let below = folder.strip_prefix(common).ok()?.to_str()?.replace('\\', "/");
+        Some(format!("{below}/"))
+    };
+    let shut: Option<Vec<String>> = shut.into_iter().flatten().map(place).collect();
+    let (Some(shut), Ok(packed)) = (shut, crate::network_packed::read_file(common)) else { return Err(error) };
+    if !is_read || shut.is_empty() {
+        return Err(error);
+    }
+    if crate::same_names::both_accents() {
+        // (as libgit2 lists them)
+        names.iter_mut().for_each(|name| *name = crate::same_names::composed(name).into_owned());
+    }
+    let packed = packed.unwrap_or_default();
+    // (a name that is no text is left out, as above)
+    let lines = packed.split(|byte| *byte == b'\n').filter_map(|line| std::str::from_utf8(line).ok());
+    let lines = lines.filter(|line| !line.starts_with(['#', '^']));
+    names.extend(lines.filter_map(|line| line.split_once(' ')).map(|(_, name)| name.to_string()));
+    Ok((names, shut))
+}
+
+/// Why the references cannot all be listed, when that is so: it names the folder that cannot be opened.
+pub(crate) fn why_not_all(common: &Path) -> Option<String> {
+    let repo = Repository::open(common).ok()?;
+    repo.references().err().map(|error| crate::config_value::said(&error))
 }
 
 /// The names under which the files hold the reference `full`, with its accents in one piece or in several, as they are written:
@@ -165,7 +335,7 @@ pub(crate) fn one_spelling(repo: &Repository, name: &str, operation: &str) -> an
     Ok(only.and_then(|full| full.strip_prefix("refs/heads/").map(str::to_string)).unwrap_or_else(|| name.to_string()))
 }
 
-fn from_files(repo: &Repository, folders: &[&str]) -> Option<Vec<Found>> {
+fn from_files(repo: &Repository, folders: &[&str], without: &mut Without) -> Option<Vec<Found>> {
     let common = repo.commondir();
     if super::has_tables(common) {
         return None;
@@ -173,7 +343,7 @@ fn from_files(repo: &Repository, folders: &[&str]) -> Option<Vec<Found>> {
     // (first the files: `git pack-refs` writes the packed line before it deletes the file)
     let mut names = Vec::new();
     for folder in folders {
-        walk(&common.join(folder.trim_end_matches('/')), folder, &mut names)?;
+        walk(&common.join(folder.trim_end_matches('/')), folder, &mut names, &mut without.shut, true)?;
     }
     let folds = crate::network_packed::ignores_case(repo) || cfg!(any(windows, target_os = "macos"));
     if folds && !names.iter().all(|name| name.is_ascii()) {
@@ -181,26 +351,42 @@ fn from_files(repo: &Repository, folders: &[&str]) -> Option<Vec<Found>> {
     }
     let mut found = Vec::with_capacity(names.len());
     let mut loose = HashSet::with_capacity(names.len());
+    let mut broken = Vec::new();
+    let ids = Format::of(repo).ok()?;
     for name in names {
-        let reference = repo.find_reference(&name).ok()?;
-        let target = match reference.kind()? {
-            ReferenceType::Direct => Some(reference.target()?),
-            ReferenceType::Symbolic => None,
+        let known = if name.len() < TOO_LONG { repo.find_reference(&name).ok() } else { None };
+        let target = match known {
+            Some(reference) => match reference.kind()? {
+                ReferenceType::Direct => Ok(Some(reference.target()?)),
+                ReferenceType::Symbolic => Ok(None),
+            },
+            None => match crate::held_file::read(common.join(&name)) {
+                Ok(content) => match id_of(&content, ids) {
+                    // (it is a good one now: libgit2 is asked once more, for all)
+                    target if name.len() < TOO_LONG && target.is_none_or(|id| !id.is_zero()) => return None,
+                    target => Ok(target),
+                },
+                Err(error) if error.kind() == ErrorKind::NotFound => return None,
+                Err(error) if crate::native_patch::held_by_another(&error) => return None,
+                Err(error) => Err(error.to_string()),
+            },
         };
         loose.insert(if folds { name.to_lowercase() } else { name.clone() });
         // (a file with zeros is a broken reference, and hides a packed one of its name, as for Git)
-        if target.is_some_and(|id| id.is_zero()) {
-            continue;
+        match target {
+            Ok(target) if !target.is_some_and(|id| id.is_zero()) => found.push((name, target)),
+            Ok(_) => broken.push((name, NO_ID.to_string())),
+            Err(why) => broken.push((name, why)),
         }
-        found.push((name, target));
     }
+    without.broken = broken;
     let packed = match crate::held_file::read(common.join("packed-refs")) {
         Ok(packed) => packed,
         Err(error) if error.kind() == ErrorKind::NotFound => return Some(found),
         Err(_) => return None,
     };
     let files = found.len();
-    add_packed(&packed, Format::of(repo).ok()?, folders, &mut found)?;
+    add_packed(&packed, ids, folders, &mut found)?;
     if loose.is_empty() {
         return Some(found);
     }
@@ -219,32 +405,70 @@ fn from_files(repo: &Repository, folders: &[&str]) -> Option<Vec<Found>> {
     Some(found)
 }
 
-/// The references below `folders` that have a file of their own, as far as they can be listed.
+/// libgit2 opens no reference with a name of so many bytes (tests/native_deep_disk.rs).
+pub(crate) const TOO_LONG: usize = 1024;
+
+const NO_ID: &str = "its file holds no object id";
+
+/// The id in the file of a reference: zeros when there is none, `None` when it leads to another reference.
+fn id_of(content: &[u8], ids: Format) -> Option<Oid> {
+    if content.starts_with(b"ref:") {
+        return None;
+    }
+    let id = || {
+        let (id, rest) = content.split_at_checked(ids.hex_len())?;
+        let is_whole = rest.first().is_none_or(u8::is_ascii_whitespace);
+        ids.parse(&std::str::from_utf8(id).ok()?.to_ascii_lowercase()).ok().filter(|_| is_whole)
+    };
+    Some(id().unwrap_or(ids.zero()))
+}
+
+/// The references below `folders` that have a file of their own, as far as they can be listed: without a link, and without a
+/// name that is no text.
 pub(crate) fn loose_below(common: &Path, folders: &[&str]) -> Vec<String> {
     let mut names = Vec::new();
     for folder in folders {
-        let _ = walk(&common.join(folder.trim_end_matches('/')), folder, &mut names);
+        let _ = walk(&common.join(folder.trim_end_matches('/')), folder, &mut names, &mut Some(Vec::new()), false);
     }
     names
 }
 
-/// Adds the names of the files below `folder`, without the locks and what else no reference can be called.
-fn walk(folder: &Path, prefix: &str, names: &mut Vec<String>) -> Option<()> {
-    let entries = match std::fs::read_dir(folder) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Some(()),
-        Err(_) => return None,
-    };
-    for entry in entries {
-        let entry = entry.ok()?;
-        let name = format!("{prefix}{}", entry.file_name().to_str()?);
-        let kind = entry.file_type().ok()?;
-        if kind.is_dir() {
-            walk(&entry.path(), &format!("{name}/"), names)?;
-        } else if !kind.is_file() {
-            return None;
-        } else if is_a_name(&name) {
-            names.push(name); // (a lock is none; and a file's name is always a safe one)
+/// Adds the names of the files below `folder`, without the locks and what else no reference can be called. A link and a name
+/// that is no text end a walk that `is_whole`; another one goes on without them.
+fn walk(
+    folder: &Path,
+    prefix: &str,
+    names: &mut Vec<String>,
+    shut: &mut Option<Vec<Shut>>,
+    is_whole: bool,
+) -> Option<()> {
+    // (a list and no call for each folder: names come from other people, and a stack is small)
+    let mut left = vec![(folder.to_path_buf(), prefix.to_string())];
+    while let Some((folder, prefix)) = left.pop() {
+        let entries = match crate::held_file::patiently(&folder, || std::fs::read_dir(&folder)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => {
+                shut.as_mut()?.push((folder, error));
+                continue;
+            }
+        };
+        for entry in entries {
+            let known = entry.ok().and_then(|entry| {
+                let name = format!("{prefix}{}", entry.file_name().to_str()?);
+                let kind = entry.file_type().ok().filter(|kind| kind.is_dir() || kind.is_file())?;
+                Some((entry, name, kind))
+            });
+            let (entry, name, kind) = match known {
+                Some(known) => known,
+                None if is_whole => return None,
+                None => continue,
+            };
+            if kind.is_dir() {
+                left.push((entry.path(), format!("{name}/")));
+            } else if is_a_name(&name) {
+                names.push(name); // (a lock is none; and a file's name is always a safe one)
+            }
         }
     }
     Some(())
@@ -282,6 +506,59 @@ fn add_packed(packed: &[u8], ids: Format, folders: &[&str], found: &mut Vec<Foun
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    type Around = Box<dyn FnMut(bool)>;
+
+    thread_local! {
+        /// Done before (`true`) and after libgit2 lists the references.
+        static AROUND: RefCell<Option<Around>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn around(is_before: bool) {
+        AROUND.with_borrow_mut(|around| around.iter_mut().for_each(|around| around(is_before)));
+    }
+
+    /// Another program holds the file of a branch just as long as libgit2 reads, once or each time, and before and after it
+    /// is free. (The link is what makes libgit2 list them.) The branch is in the list, or the list says it is not whole.
+    #[cfg(unix)]
+    #[test]
+    fn a_branch_that_libgit2_could_not_read_for_a_moment_is_not_left_out_in_silence() {
+        use crate::index_tests::common;
+        use std::os::unix::fs::PermissionsExt;
+        for times in [0, 1, 2, 9] {
+            let sandbox = common::Sandbox::new("held_while_listed");
+            let folder = sandbox.init("r");
+            sandbox.write(&folder, "f", "one\n");
+            sandbox.commit(&folder, "one");
+            common::run(&folder, &["branch", "side"]);
+            let place = folder.join(".git/refs/heads");
+            std::os::unix::fs::symlink(place.join("side"), place.join("link")).unwrap();
+            let file = place.join("side");
+            std::fs::set_permissions(&file, PermissionsExt::from_mode(0o000)).unwrap();
+            let is_shut = std::fs::read(&file).is_err();
+            std::fs::set_permissions(&file, PermissionsExt::from_mode(0o600)).unwrap();
+            if !is_shut {
+                return; // (as root)
+            }
+            let mut left = 2 * times;
+            AROUND.set(Some(Box::new(move |is_before| {
+                let is_held = is_before && left > 0;
+                left = (left - 1).max(0);
+                std::fs::set_permissions(&file, PermissionsExt::from_mode(if is_held { 0o000 } else { 0o600 }))
+                    .unwrap();
+            })));
+            let repo = Repository::open(&folder).unwrap();
+            let mut without = Without::default();
+            let found = list(&repo, &BRANCHES[..1], &mut without).unwrap();
+            let all = all_below(&repo, &BRANCHES[..1]).unwrap();
+            AROUND.set(None);
+            let has_it = found.iter().any(|one| one.0 == "refs/heads/side");
+            assert_eq!(has_it, times < 3, "{times}: {found:?}");
+            assert_eq!(without.broken.iter().any(|one| one.0 == "refs/heads/side"), !has_it, "{times}");
+            assert_eq!(all.is_ok(), has_it, "{times}: {all:?}");
+        }
+    }
 
     #[test]
     fn a_write_does_not_hide_the_branch_with_the_other_spelling() {

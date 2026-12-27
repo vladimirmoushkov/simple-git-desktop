@@ -22,7 +22,7 @@ use std::rc::Rc;
 use gpui::{
     Anchor, App, Bounds, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
     KeyDownEvent, ParentElement as _, Pixels, Point, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, actions, anchored, deferred, div, point, prelude::*, px,
+    Styled as _, Subscription, Window, actions, anchored, deferred, div, point, prelude::*, px,
 };
 
 use super::a11y::{A11y, AccessibleExt as _};
@@ -127,6 +127,8 @@ struct Open {
     anchor: Anchor,
     rows: Vec<Row>,
     highlighted: Option<usize>,
+    /// Watches the commands: what a command offers can change while the menu is open.
+    _commands: Option<Subscription>,
 }
 
 pub struct CommandMenu {
@@ -316,9 +318,26 @@ impl CommandMenu {
         }
         // As C#'s `MenuFlyout`: the first enabled item has the keyboard at once.
         let highlighted = rows.iter().position(|row| matches!(row, Row::Item { enabled: true, .. }));
-        self.open = Some(Open { position, anchor, rows, highlighted });
+        let commands = command::registry(cx).map(|registry| cx.observe(&registry, |this, _, cx| this.reread(cx)));
+        self.open = Some(Open { position, anchor, rows, highlighted, _commands: commands });
         set_popup_open(cx.entity_id(), true, cx);
         window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Takes over what the commands of the open menu offer now: some learn it after the menu opened, such as whether
+    /// the file under the pointer is there.
+    fn reread(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.open else { return };
+        for row in &mut open.rows {
+            let Row::Item { id, enabled, tooltip, run: None, .. } = row else { continue };
+            let now = command::command(id, cx);
+            (*enabled, *tooltip) = (now.enabled, now.tooltip);
+        }
+        // (every line was greyed when the menu opened: the keys get their first line now)
+        if open.highlighted.is_none() {
+            open.highlighted = open.rows.iter().position(|row| matches!(row, Row::Item { enabled: true, .. }));
+        }
         cx.notify();
     }
 
@@ -704,6 +723,50 @@ mod tests {
         drop(menu);
         cx.update(|_| {}); // the release runs when an update ends
         assert!(!cx.update(|cx| popup_hides_tooltip(outside, cx)));
+    }
+
+    #[gpui::test]
+    fn an_open_menu_gives_enter_no_greyed_line_and_the_first_line_that_comes(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+
+        use sgd_workspace::commands::{CommandHandler, CommandRegistry, CommandSpec};
+
+        let (ready, ran) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+        let registry = cx.new(|_| CommandRegistry::new(sgd_workspace::platform::OsFamily::Linux));
+        registry.update(cx, |registry, cx| {
+            registry.register(CommandSpec::new("test.later", "Later")).unwrap();
+            let (ready, ran) = (ready.clone(), ran.clone());
+            let handler = CommandHandler::new(move |_, _| ran.set(ran.get() + 1)).when(move |_| ready.get());
+            registry.set_handler("test.later", handler, cx);
+        });
+        cx.update(|cx| {
+            cx.set_global(Palette::light());
+            cx.set_global(crate::dialogs::DialogCommands(registry.clone()));
+        });
+        let (menu, window) = cx.add_window_view(|_, cx| CommandMenu::new("Actions", cx));
+        let refresh = |ready_now: bool, window: &mut gpui::VisualTestContext| {
+            ready.set(ready_now);
+            registry.update(window, |registry, cx| registry.refresh("test.later", cx));
+            window.run_until_parked();
+        };
+        let enter = |window: &mut gpui::VisualTestContext| {
+            menu.update_in(window, |menu, window, cx| menu.on_pick(&Pick, window, cx));
+            window.run_until_parked();
+        };
+
+        menu.update_in(window, |menu, window, cx| {
+            menu.open_at(point(px(100.), px(80.)), &[MenuEntry::Command("test.later")], window, cx)
+        });
+        window.run_until_parked();
+        assert_eq!(menu.read_with(window, |menu, _| menu.open.as_ref().unwrap().highlighted), None);
+        refresh(true, window);
+        assert_eq!(menu.read_with(window, |menu, _| menu.open.as_ref().unwrap().highlighted), Some(0));
+        refresh(false, window);
+        enter(window);
+        assert_eq!(ran.get(), 0, "Enter on a line that has just been greyed");
+        refresh(true, window);
+        enter(window);
+        assert_eq!(ran.get(), 1);
     }
 
     #[test]

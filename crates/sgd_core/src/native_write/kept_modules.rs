@@ -5,16 +5,24 @@
 //! that (`native_kept_modules.rs`).
 //!
 //! Any repository there is a reason to refuse, whatever it holds. Nothing is opened: where a folder has a file in it, its
-//! repository begins, also one that is damaged. What cannot be looked at counts as one.
+//! repository begins, also one that is damaged. What cannot be looked at counts as one. (`kept_commits::repositories_in` asks for
+//! a repository that can be counted, and so passes by one of which only objects and an index are left.)
 
 use crate::Cancel;
 use crate::kept_commits::{AtMost, count_kept_commits};
-use crate::set_aside::{self, is_link, named, shown};
+use crate::links::is_link;
+use crate::set_aside::{self, named, shown};
 use anyhow::Result as Outcome;
 use std::path::{Path, PathBuf};
 
 /// So many folders are looked into above the repositories. (A name with slashes has one for each.)
 const FOLDERS: usize = 1_000;
+
+/// What file managers leave in any folder: it makes none a repository. (No file of a repository has such a name.)
+fn is_of_a_file_manager(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default();
+    [".DS_Store", "desktop.ini", "Thumbs.db"].iter().any(|one| name.eq_ignore_ascii_case(one))
+}
 
 /// The topmost folders below `modules` that hold a file, by their paths from it: the names of the submodules.
 fn repositories(modules: &Path) -> Result<Vec<PathBuf>, String> {
@@ -22,7 +30,7 @@ fn repositories(modules: &Path) -> Result<Vec<PathBuf>, String> {
         Err(error) if crate::not_there::is_missing(&error) => return Ok(Vec::new()),
         Err(error) => return Err(format!("{} could not be looked at ({error})", modules.display())),
         // (a link goes as a link: what it leads to stays)
-        Ok(meta) if !meta.is_dir() || is_link(modules, &meta) => return Ok(Vec::new()),
+        Ok(meta) if !meta.is_dir() || is_link(&meta) => return Ok(Vec::new()),
         Ok(_) => {}
     }
     let mut found = Vec::new();
@@ -35,8 +43,8 @@ fn repositories(modules: &Path) -> Result<Vec<PathBuf>, String> {
         }
         let entries = set_aside::entries(&at)
             .map_err(|(path, error)| format!("{} could not be looked at ({error})", path.display()))?;
-        let is_folder = |(path, meta): &(PathBuf, std::fs::Metadata)| meta.is_dir() && !is_link(path, meta);
-        if at != modules && entries.iter().any(|entry| !is_folder(entry)) {
+        let is_folder = |(_, meta): &(PathBuf, std::fs::Metadata)| meta.is_dir() && !is_link(meta);
+        if at != modules && entries.iter().any(|entry| !is_folder(entry) && !is_of_a_file_manager(&entry.0)) {
             found.push(at.strip_prefix(modules).unwrap_or(&at).to_path_buf());
             continue;
         }

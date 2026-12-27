@@ -378,7 +378,8 @@ fn a_merge_taken_back_in_a_terminal_is_not_restored() {
 
 #[test]
 fn a_file_of_that_name_that_is_not_ours_is_left_alone() {
-    let kinds: &[&str] = if cfg!(unix) { &["text", "folder", "link", "broken"] } else { &["text", "folder"] };
+    let kinds: &[&str] =
+        if cfg!(unix) { &["text", "folder", "link", "broken"] } else { &["text", "folder", "junction"] };
     for kind in kinds {
         let (sb, pair) = begin(&format!("im_foreign_{kind}"), false);
         let d = &pair.native;
@@ -392,6 +393,14 @@ fn a_file_of_that_name_that_is_not_ours_is_left_alone() {
                 }
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(&target, note(d)).unwrap();
+                #[cfg(windows)]
+                {
+                    std::fs::create_dir(&target).unwrap();
+                    let mut made = std::process::Command::new("cmd");
+                    let name = PathBuf::from(note(d).to_string_lossy().replace('/', "\\"));
+                    made.args(["/C", "mklink", "/J"]).args([&name, &target]);
+                    assert!(made.stdout(std::process::Stdio::null()).status().unwrap().success(), "mklink");
+                }
             }
         }
         let look = || {
@@ -434,6 +443,80 @@ fn a_note_that_is_cut_off_is_reported_and_never_restored() {
     assert_eq!(head_id(d), tip);
     native().forget_interrupted_merge(&at(d), &seen(d).unwrap()).unwrap();
     assert!(!note(d).exists());
+}
+
+/// Makes the note a file that can't be read, and on Unix one that can again. On Windows it gets the mark that files of OneDrive
+/// have too, which was taken for a link (and nobody answers for this one, so that it can't be read: `common::marked`).
+fn hide(note: &Path, hidden: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if hidden { 0 } else { 0o644 };
+        std::fs::set_permissions(note, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(windows)]
+    if hidden {
+        crate::common::marked::mark(note, crate::common::marked::NOBODYS);
+    }
+    assert_eq!(std::fs::read(note).is_err(), hidden, "otherwise this shows nothing");
+}
+
+/// A note that is there and can't be read is no reason to go on as if there were none.
+#[test]
+fn a_note_that_cannot_be_read_stops_what_an_interrupted_merge_stops() {
+    let (sb, pair) = begin("im_unread", false);
+    let d = &pair.native;
+    let linked = sb.path("linked");
+    git_ok(d, &["switch", "-q", "--detach"]);
+    git_ok(d, &["worktree", "add", "-q", linked.to_str().unwrap(), "main"]);
+    assert!(die_at(&linked, "side", "merge:index-saved"));
+    let (tip, before) = (head_id(&linked), index(&linked));
+    hide(&note(&linked), true);
+    let found = seen(&linked).expect("it is shown");
+    assert_eq!(found.state, State::Unreadable);
+    let commits = commit(&linked).expect_err("it was committed").to_string();
+    let merges = merge(&linked, "other").expect_err("it was merged").to_string();
+    let forgets = native().forget_interrupted_merge(&at(&linked), &found).expect_err("it was forgotten").to_string();
+    for error in [commits, merges, forgets] {
+        assert!(error.replace('\\', "/").contains("worktrees/linked/sgd-merging"), "the file is named: {error}");
+        assert!(error.contains("Make that file readable"), "the way out: {error}");
+        assert!(error.contains("Nothing was changed"), "{error}");
+    }
+    assert_eq!((head_id(&linked), index(&linked)), (tip, before));
+    assert!(note(&linked).symlink_metadata().is_ok() && linked.join("new.txt").exists());
+    if cfg!(unix) {
+        hide(&note(&linked), false);
+        let error = commit(&linked).expect_err("it was committed").to_string();
+        assert!(error.contains("It is in progress again"), "{error}");
+        commit(&linked).unwrap();
+        assert_eq!(parents(&linked), 2);
+    }
+}
+
+/// A virus scanner has the note for a moment: it is waited for. One that stays held is named, with nothing changed.
+#[cfg(windows)]
+#[test]
+fn a_note_that_another_program_holds_is_waited_for() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (_sb, pair) = begin("im_held", false);
+    let d = &pair.native;
+    assert!(die_at(d, "side", "merge:index-saved"));
+    let before = (snapshot(d), files(d));
+    let hold = || std::fs::OpenOptions::new().read(true).share_mode(0).open(note(d)).unwrap();
+    let held = hold();
+    let error = commit(d).expect_err("it was committed").to_string();
+    drop(held);
+    assert!(error.contains("sgd-merging") && error.contains("Make that file readable"), "{error}");
+    assert_eq!((snapshot(d), files(d)), before);
+    // (the wait of the write before does not count)
+    let held = hold();
+    let freed = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(held);
+    });
+    let error = commit(d).expect_err("it was committed").to_string();
+    freed.join().unwrap();
+    assert!(error.contains("It is in progress again"), "{error}");
 }
 
 /// The note `d` has, as another process or another computer would have written it.
@@ -513,6 +596,23 @@ fn a_merge_that_could_not_be_recorded_can_be_continued() {
     git_ok(d, &["add", "a.txt"]);
     commit(d).unwrap();
     assert_eq!(parents(d), 2);
+}
+
+#[test]
+fn removing_a_worktree_names_a_note_that_cannot_be_read() {
+    let (sb, pair) = begin("im_remove_unread", false);
+    let d = &pair.native;
+    git_ok(d, &["switch", "-q", "--detach"]);
+    let linked = sb.path("linked");
+    git_ok(d, &["worktree", "add", "-q", linked.to_str().unwrap(), "main"]);
+    assert!(die_at(&linked, "side", "merge:index-saved"));
+    // (nothing else speaks against the removal)
+    git_dated_ok(&linked, T0 + 110, &["commit", "-q", "-m", "by hand"]);
+    hide(&note(&linked), true);
+    let worktree = native().worktrees(&at(d)).unwrap().into_iter().nth(1).unwrap();
+    let error = native().remove_worktree(&at(d), &worktree).expect_err("it was lost").to_string();
+    assert!(error.contains("interrupted merge") && error.contains("cannot be read"), "{error}");
+    assert!(linked.join("new.txt").exists());
 }
 
 #[test]

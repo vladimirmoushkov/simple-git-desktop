@@ -87,6 +87,9 @@ struct FileState {
     path: Option<PathBuf>,
     folder: Option<PathBuf>,
     exists: bool,
+    /// A bare repository: there are no files, and one in its own folder that is named like a file of a commit (`config`)
+    /// is not that file.
+    is_bare: bool,
     /// What the state was last computed for (the request and the checkout), so a notification that changed neither
     /// does no work.
     key: Option<(Option<DiffRequest>, Option<String>)>,
@@ -94,11 +97,19 @@ struct FileState {
 
 impl FileState {
     fn reason(&self) -> &'static str {
-        if self.path.is_none() { "Select a file" } else { "The file's folder is not in this checkout" }
+        self.without_a_path().unwrap_or("The file's folder is not in this checkout")
     }
 
     fn missing_reason(&self) -> &'static str {
-        if self.path.is_none() { "Select a file" } else { "The file does not exist in this checkout" }
+        self.without_a_path().unwrap_or("The file does not exist in this checkout")
+    }
+
+    fn without_a_path(&self) -> Option<&'static str> {
+        match self.path {
+            Some(_) => None,
+            None if self.is_bare => Some("A bare repository has no working files"),
+            None => Some("Select a file"),
+        }
     }
 }
 
@@ -612,8 +623,9 @@ impl HistoryActions {
         if !force && self.shared.file.borrow().key.as_ref() == Some(&key) {
             return;
         }
+        let is_bare = self.workspace.read(cx).session().is_some_and(|session| session.location.is_bare);
         let path = match (&request, &root) {
-            (Some(request), Some(root)) => full_path(root, request),
+            (Some(request), Some(root)) if !is_bare => full_path(root, request),
             _ => None,
         };
         let generation = {
@@ -623,6 +635,7 @@ impl HistoryActions {
             state.path = path.clone();
             state.folder = None;
             state.exists = false;
+            state.is_bare = is_bare;
             state.generation
         };
         self.refresh_file_commands(cx);

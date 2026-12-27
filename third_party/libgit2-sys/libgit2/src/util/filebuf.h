@@ -51,6 +51,8 @@ struct git_filebuf {
 	bool created_lock;
 	bool did_rename;
 	bool do_not_buffer;
+	/* Simple Git Desktop: `buffer` is the caller's (README.md, patch 119) */
+	bool lent;
 	/* Simple Git Desktop: the system's reason for a write that failed (README.md, patch 100) */
 	int write_errno;
 	unsigned long write_os_error;
@@ -92,6 +94,16 @@ struct git_filebuf {
  */
 int git_filebuf_write(git_filebuf *lock, const void *buff, size_t len);
 int git_filebuf_reserve(git_filebuf *file, void **buff, size_t len);
+
+/*
+ * Simple Git Desktop: README.md, patch 119. Gathers all that is written from now
+ * on in `block`, which belongs to the caller. Nothing of it goes to the file by
+ * itself: git_filebuf_write_lent does that. What does not fit is an error.
+ */
+void git_filebuf_lend(git_filebuf *file, void *block, size_t size);
+
+/* Writes `len` bytes of a lent block to the file, and leaves them in the block. */
+int git_filebuf_write_lent(git_filebuf *file, const void *from, size_t len);
 int git_filebuf_printf(git_filebuf *file, const char *format, ...) GIT_FORMAT_PRINTF(2, 3);
 
 int git_filebuf_open(git_filebuf *lock, const char *path, int flags, mode_t mode);

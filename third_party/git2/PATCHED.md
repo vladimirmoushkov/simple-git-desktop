@@ -1,6 +1,6 @@
 # git2, patched
 
-This folder is the published crate **git2 0.22.0** with changes in seven source files and one new one (and its lines in `src/lib.rs`), so that text from a server (or a file name in a checkout) that is not
+This folder is the published crate **git2 0.22.0** with changes in the source files that the list below names (one of them is new), so that text from a server (or a file name in a checkout) that is not
 UTF-8 cannot panic, so that the SSH agent can be asked for one key, so that several references can be written at once in a reftable repository, and so that a merge can use Git's histogram diff. git2 turns the bytes a server sends (reference names, push refusal reasons, the host name of a
 certificate) into `&str` with `from_utf8(..).unwrap()` inside callbacks that libgit2 calls from its own threads (the
 Windows thread pool for WinHTTP). A panic there aborts the process. The changes:
@@ -57,11 +57,15 @@ Windows thread pool for WinHTTP). A panic there aborts the process. The changes:
   remembers of its trees, and `Repository::is_tree_entry_name` (new) says whether a tree may have an entry of a name; they call the functions that the patched libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 59).
 - `src/index.rs`: `Index::read_from` and `Index::set_path` (new) read an index from the bytes of its file and name that file; they
   call the functions the patched libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 70).
+- `src/index.rs`: `Index::write_into` (new) writes the index and gives back the bytes of its file; it calls the function that the
+  patched libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 119).
 - `src/index.rs`: `Index::views`, `IndexViews` and `IndexEntryView` (new) go over the entries of an index without a copy of
   each path. They use `git_index_iterator_new` and its companions, whose declarations are added to libgit2-sys's `lib.rs`;
   no C source changes for this.
 - `src/repo.rs`: `Repository::read_index` (new) reads the index file once and makes it the repository's; no C source changes for this.
 - `src/index.rs`: `Index::cmp_path_at` (new) compares the path of the entry at a position without a copy of the entry.
+- `src/merge.rs`: `MergeOptions::default_driver` (new) sets the field of that name, so that libgit2 does not read `merge.default` itself;
+  no C source changes for this.
 
 Everything else, the licences (`LICENSE-MIT`, `LICENSE-APACHE`) included, is as published. `.github`, `ci`, `.gitmodules`,
 `.gitignore`, `FUNDING.json`, `triagebot.toml`, `.cargo_vcs_info.json` and `Cargo.lock` were left out. The workspace
@@ -87,3 +91,8 @@ callback (patch 84 of `third_party/libgit2-sys`); it doesn't free the database.
 
 `src/repo.rs`: `Repository::merge_base_search` and `MergeBaseSearch` (new) make several searches for merge bases that read each
 commit once; they call `git_merge_base_search_new`, `_many` and `_free` (patch 112 of `third_party/libgit2-sys`).
+
+`src/odb.rs`: `Odb::freshen_content` (new) reads a content in pieces, says whether the database has it and makes that object
+young; it calls `git_odb_freshen_content` (patch 118 of `third_party/libgit2-sys`).
+
+`src/odb.rs`: a write into an `OdbWriter` that fails gives libgit2's reason (such as a full disk) and no longer "Write error".

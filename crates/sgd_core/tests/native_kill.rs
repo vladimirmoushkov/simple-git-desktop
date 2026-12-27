@@ -6,18 +6,20 @@
 mod common;
 #[path = "common/formats.rs"]
 mod formats;
+#[path = "common/stands.rs"]
+mod stands;
 #[path = "common/writes.rs"]
 mod writes;
 
-use common::{native, run, run_input};
+use common::{native, run};
 use formats::Kind;
 use sgd_core::Cancel;
 use sgd_core::native_write::set_failpoint;
+use stands::{ask, copy, difference, files, lines_of, locks, newest_stash_is_there_twice};
 use std::collections::BTreeSet;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Output;
 use writes::{Row, Scene, after, dated, done, writes};
 
 /// The write, the step it is killed at (none: it only says its steps), and the folder of the scene.
@@ -144,134 +146,19 @@ fn said(result: &anyhow::Result<()>) -> String {
 
 /// `at`: the number or the name of the step it is killed at.
 fn in_a_process(name: &str, at: &str, folder: &Path) -> Output {
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "does_one_write", "--nocapture", "--test-threads=1"])
-        .env(TASK, format!("{name}\n{at}\n{}", folder.display()))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let begun = Instant::now();
-    while child.try_wait().unwrap().is_none() {
-        if begun.elapsed() > Duration::from_secs(60) {
-            child.kill().unwrap();
-            panic!("{name} {at}: no answer in a minute: {:?}", child.wait_with_output());
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    child.wait_with_output().unwrap()
-}
-
-fn lines_of(output: &Output, start: &str) -> Vec<String> {
-    let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    // (the test program's own words can stand before the first)
-    text.lines().filter_map(|line| line.split_once(start)).map(|(_, rest)| rest.to_string()).collect()
-}
-
-fn copy(from: &Path, to: &Path) {
-    let _ = std::fs::remove_dir_all(to);
-    assert!(Command::new("cp").arg("-a").args([from, to]).status().unwrap().success());
-}
-
-/// What Git says of a checkout, without a word that stops the test.
-fn ask(folder: &Path, args: &[&str]) -> String {
-    let Ok(output) = common::command().current_dir(folder).args(args).output() else {
-        return format!("[no folder {}]", folder.display());
-    };
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    if !output.status.success() {
-        text.push_str(&format!("[{:?}] {}", output.status.code(), String::from_utf8_lossy(&output.stderr)));
-    }
-    text
+    stands::in_a_process("does_one_write", TASK, &format!("{name}\n{at}\n{}", folder.display()))
 }
 
 fn checkouts(scene: &Scene) -> [PathBuf; 3] {
     [&scene.fixture.repo, &scene.fixture.side, &scene.fixture.stopped].map(PathBuf::clone)
 }
 
-/// Files below `folder`, by their path in it; not those in a `.git`.
-fn files(folder: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut open = vec![folder.to_path_buf()];
-    while let Some(next) = open.pop() {
-        for entry in std::fs::read_dir(&next).into_iter().flatten().flatten() {
-            match entry.file_type().unwrap() {
-                kind if kind.is_dir() && entry.file_name() != ".git" && !entry.path().join("HEAD").exists() => {
-                    open.push(entry.path())
-                }
-                kind if kind.is_file() && entry.file_name() != ".git" => found.push(entry.path()),
-                _ => (),
-            }
-        }
-    }
-    found
-}
-
-/// What a person has: the commits that names and logs lead to, what is staged, and the contents of the files.
 fn belongings(scene: &Scene) -> BTreeSet<String> {
-    let repo = &scene.fixture.repo;
-    let mut held = BTreeSet::new();
-    let reached = ask(repo, &["rev-list", "--objects", "--no-object-names", "--all", "--reflog", "--indexed-objects"]);
-    held.extend(reached.lines().map(String::from));
-    let mut paths = String::new();
-    for checkout in checkouts(scene).iter().filter(|folder| folder.exists()) {
-        held.extend(ask(checkout, &["ls-files", "-s"]).lines().filter_map(|l| l.split(' ').nth(1)).map(String::from));
-        held.extend(ask(checkout, &["rev-parse", "HEAD"]).lines().map(String::from));
-        for file in files(checkout) {
-            paths.push_str(&format!("{}\n", file.display()));
-        }
-    }
-    held.extend(run_input(repo, &paths, &["hash-object", "--no-filters", "--stdin-paths"]).lines().map(String::from));
-    // the contents that pointers name
-    for file in files(&repo.join(".git/lfs/objects")) {
-        held.extend(ask(repo, &["hash-object", "--no-filters", &file.to_string_lossy()]).lines().map(String::from));
-    }
-    held
+    stands::belongings(&scene.fixture.repo, &checkouts(scene))
 }
 
-/// How things stand: names, checkouts, what is changed there, what is in progress.
 fn standing(scene: &Scene) -> String {
-    let repo = &scene.fixture.repo;
-    let mut text = ask(repo, &["for-each-ref", "--format=%(refname) %(objectname) %(symref)"]);
-    text += &ask(repo, &["stash", "list", "--format=%gd %gs %T"]);
-    text += &ask(repo, &["config", "--local", "--list"]);
-    text += &ask(repo, &["worktree", "list", "--porcelain"]);
-    for checkout in checkouts(scene).iter().filter(|folder| folder.exists()) {
-        text += &ask(checkout, &["status", "--porcelain=v2", "--branch", "--untracked-files=all"]);
-        for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "MERGE_MSG", "sequencer", "sgd-merging", "sgd-switching"] {
-            let place = ask(checkout, &["rev-parse", "--path-format=absolute", "--git-path", name]);
-            if Path::new(place.trim()).exists() {
-                text += &format!("{name}\n");
-            }
-        }
-    }
-    text
-}
-
-/// What the second has otherwise.
-fn difference(wanted: &str, found: &str) -> String {
-    let (a, b): (BTreeSet<&str>, BTreeSet<&str>) = (wanted.lines().collect(), found.lines().collect());
-    let missing = a.difference(&b).map(|line| format!("-{line}"));
-    missing.chain(b.difference(&a).map(|line| format!("+{line}"))).collect::<Vec<_>>().join(" ; ")
-}
-
-fn locks(folder: &Path) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut open = vec![folder.to_path_buf()];
-    while let Some(next) = open.pop() {
-        for entry in std::fs::read_dir(&next).into_iter().flatten().flatten() {
-            let path = entry.path();
-            match entry.file_type().unwrap().is_dir() {
-                true => open.push(path),
-                false if path.extension().is_some_and(|end| end == "lock") => {
-                    found.push(path.strip_prefix(folder).unwrap().display().to_string())
-                }
-                false => (),
-            }
-        }
-    }
-    found.sort();
-    found
+    stands::standing(&scene.fixture.repo, &checkouts(scene))
 }
 
 /// What is wrong with a killed making of a worktree: `git gc` has to work in the repository, the other checkouts are as they
@@ -363,7 +250,7 @@ fn folders_that_stay(scene: &Scene, is_final: bool) -> Vec<String> {
     let mut wrong = Vec::new();
     for left in engine.half_made_worktrees(&scene.repo).unwrap() {
         if left.kind == sgd_core::HalfMadeKind::Leftover {
-            match engine.remove_half_made_worktree(&scene.repo, &left.id, &[], false) {
+            match engine.remove_half_made_worktree(&scene.repo, &left.id, &Default::default(), false) {
                 Ok(notes) if notes.is_empty() => {}
                 other => wrong.push(format!("{left:?}: {other:?}")),
             }
@@ -401,8 +288,11 @@ fn killed_at_each_step(row: &Row) -> Vec<String> {
         return vec![format!("! {name}: the write itself: {whole:?}")];
     }
     let (after, left) = (standing(&scene), belongings(&scene));
-    if steps.is_empty() {
-        report.push(format!("  {name}: has no steps"));
+    // (a write without steps is killed nowhere: that must be known, and still be so)
+    let is_known = NO_STEPS.iter().any(|(write, _)| *write == name);
+    if steps.is_empty() || is_known {
+        let mark = if steps.is_empty() == is_known { " " } else { "!" };
+        report.push(format!("{mark} {name}: {} steps, and in the list of those without any: {is_known}", steps.len()));
     }
     for at in chosen {
         copy(&kept, &folder);
@@ -480,16 +370,6 @@ fn killed_at_each_step(row: &Row) -> Vec<String> {
     report
 }
 
-/// The two newest stashes have the same files, staged files and untracked files.
-fn newest_stash_is_there_twice(repo: &Path) -> bool {
-    let trees = |stash: &str| {
-        let tree = |part: &str| ask(repo, &["rev-parse", "--verify", "--quiet", &format!("{stash}{part}^{{tree}}")]);
-        ["", "^2", "^3"].map(tree)
-    };
-    let newest = trees("stash@{0}");
-    !newest[0].contains("[Some(") && newest == trees("stash@{1}")
-}
-
 /// What the second try says where it does not do the rest by itself. Git says the same after it was killed there, unless the
 /// words are about a stop of ours.
 const TOLD: &[(&str, &str)] = &[
@@ -515,10 +395,17 @@ const TOLD: &[(&str, &str)] = &[
     ("apply_stash", "Your local changes to the following files would be overwritten by merge"),
     ("add_worktree", "a branch named 'added' already exists"),
     ("add_worktree beside a sparse checkout", "a branch named 'added' already exists"),
-    ("move_worktree", "cannot move working tree"),
     ("check_out_recorded_submodules", "Your local changes to the following files would be overwritten by checkout"),
     ("check_out_latest_submodule", "Your local changes to the following files would be overwritten by checkout"),
     ("remove_submodule", "please stage your changes to .gitmodules"),
+];
+
+/// The writes that are killed nowhere, and why there is no step in them.
+const NO_STEPS: &[(&str, &str)] = &[
+    ("forget_interrupted_merge", "one file is removed"),
+    ("unlock_worktree", "one file is removed"),
+    ("rewrite_remote", "one reference of the other repository is replaced, by the server's side"),
+    ("rewrite_remote_noticing", "as rewrite_remote"),
 ];
 
 /// One step of each kind; with `SGD_KILL_ALL` every step. `SGD_KILL_ONLY` names the writes.

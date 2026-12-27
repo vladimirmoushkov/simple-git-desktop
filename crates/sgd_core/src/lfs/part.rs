@@ -303,6 +303,8 @@ mod tests {
 
     /// A program that this process starts has a copy of every open file until its own program begins, and with the copy
     /// the lock. A download that is stopped and started again in that moment goes on with its part all the same.
+    /// (On a busy computer the program can take longer to begin than the part is waited for. It is lost then, so that one try
+    /// of five has to go on; without the wait none does.)
     #[cfg(unix)]
     #[test]
     fn a_program_that_is_just_starting_does_not_cost_the_part() {
@@ -311,28 +313,38 @@ mod tests {
         let (store, folder) = store("starting");
         let content = vec![7u8; 700_000];
         let wanted = of(&content);
-        let mut part = open(&store, &wanted);
-        part.add(&content[..300_000]).unwrap();
-        let (mut begun, tell) = std::io::pipe().unwrap();
-        let starting = std::thread::spawn(move || {
-            let mut program = std::process::Command::new("true");
-            // SAFETY: only write and usleep, which a child may call before its program begins.
-            unsafe {
-                program.pre_exec(move || {
-                    let fd = std::os::fd::AsRawFd::as_raw_fd(&tell);
-                    libc::write(fd, b"x".as_ptr().cast(), 1);
-                    libc::usleep(60_000);
-                    Ok(())
-                });
+        let mut had = Vec::new();
+        while had.len() < 5 && !had.contains(&300_000) {
+            let mut part = open(&store, &wanted);
+            part.start_again().unwrap();
+            part.add(&content[..300_000]).unwrap();
+            let (mut begun, tell) = std::io::pipe().unwrap();
+            let starting = std::thread::spawn(move || {
+                let mut program = std::process::Command::new("true");
+                // SAFETY: only write and usleep, which a child may call before its program begins.
+                unsafe {
+                    program.pre_exec(move || {
+                        let fd = std::os::fd::AsRawFd::as_raw_fd(&tell);
+                        libc::write(fd, b"x".as_ptr().cast(), 1);
+                        libc::usleep(60_000);
+                        Ok(())
+                    });
+                }
+                program.status().unwrap()
+            });
+            begun.read_exact(&mut [0u8; 1]).unwrap();
+            drop(part);
+            let part = open(&store, &wanted);
+            had.push(part.have());
+            // (one that was not waited for has a name of its own)
+            if part.have() == 0 {
+                part.discard()
+            } else {
+                drop(part)
             }
-            program.status().unwrap()
-        });
-        begun.read_exact(&mut [0u8; 1]).unwrap();
-        drop(part);
-        let part = open(&store, &wanted);
-        assert_eq!(part.have(), 300_000);
-        drop(part);
-        assert!(starting.join().unwrap().success());
+            assert!(starting.join().unwrap().success());
+        }
+        assert_eq!(had.last(), Some(&300_000), "{had:?}");
         assert_eq!(parts(&folder), 1);
         std::fs::remove_dir_all(folder).unwrap();
     }

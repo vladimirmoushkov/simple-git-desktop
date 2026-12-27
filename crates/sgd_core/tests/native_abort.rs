@@ -6,8 +6,8 @@ mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
-use sgd_core::Cancel;
 use sgd_core::native_write::set_failpoint;
+use sgd_core::{Cancel, CherryPickResult};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use support::*;
@@ -58,6 +58,23 @@ fn kinds(d: &Path) -> String {
 #[cfg(not(unix))]
 fn kinds(_: &Path) -> String {
     String::new()
+}
+
+/// A copy of the folder `from` in the place of `to`.
+fn copy(from: &Path, to: &Path) {
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let (kind, target) = (entry.file_type().unwrap(), to.join(entry.file_name()));
+        match () {
+            _ if kind.is_dir() => copy(&entry.path(), &target),
+            #[cfg(unix)]
+            _ if kind.is_symlink() => {
+                std::os::unix::fs::symlink(std::fs::read_link(entry.path()).unwrap(), target).unwrap()
+            }
+            _ => drop(std::fs::copy(entry.path(), target).unwrap()),
+        }
+    }
 }
 
 fn assert_whole(what: &str, pair: &Pair) {
@@ -199,6 +216,127 @@ fn a_skip_and_an_abort_of_several_picks_can_be_run_again() {
         back(&pair.native).expect(step);
         assert_whole(step, &pair);
         assert_eq!(pair.native.join("clean.txt").exists(), skip);
+    }
+}
+
+/// A continue makes the commit and takes the commits that are left. Stopped at any of its steps, by a kill or by a disk that
+/// refuses, it is finished by the next one; or what comes next is what Git answers and does with the same folder.
+#[test]
+fn a_continue_of_a_pick_that_stopped_anywhere_can_be_finished() {
+    let answer = |result: anyhow::Result<CherryPickResult>| match result {
+        Ok(result) if result.completed() && result.notices.is_empty() => "done".to_string(),
+        Ok(result) if result.completed() => format!("done, but {:?}", result.notices),
+        Ok(result) => format!("stopped: {}", result.message),
+        Err(error) => format!("{error:#}"),
+    };
+    let goes_on = |dir: &Path| {
+        let folder = git_dir(dir);
+        folder.join("CHERRY_PICK_HEAD").exists() || folder.join("sequencer").exists()
+    };
+    // (what is left in the list: nothing, a commit that goes on without a conflict)
+    for more in [false, true] {
+        let sb = Sandbox::new("continue_pick_again");
+        let pair = Pair::empty(&sb);
+        pair.both(|d| {
+            two_branches(d);
+            git_ok(d, &["switch", "-q", "-c", "clean", "side~1"]);
+            write(d, "clean.txt", "picked last\n");
+            git_ok(d, &["add", "-A"]);
+            git_dated_ok(d, T0 + 25, &["commit", "-q", "-m", "clean"]);
+            git_ok(d, &["switch", "-q", "main"]);
+            let picks: &[&str] = if more { &["cherry-pick", "side", "clean"] } else { &["cherry-pick", "side"] };
+            assert_eq!(git_dated_try(d, T0 + 30, picks).code, 1);
+            write(d, "a.txt", "1\nmain and side\n3\n");
+            git_ok(d, &["add", "a.txt"]);
+        });
+        let (kept, by_git) = (sb.path("kept"), sb.path("by-git"));
+        copy(&pair.native, &kept);
+        assert_eq!(git_dated_try(&pair.git, T0 + 40, &["cherry-pick", "--continue"]).code, 0);
+        let whole_pick = whole(&pair.git);
+        let go_on = || {
+            let git = native_dated(T0 + 40);
+            answer(git.continue_cherry_pick(&location(&pair.native), None, &Cancel::new()))
+        };
+        assert_eq!(go_on(), "done");
+        assert_whole("not stopped", &pair);
+        let (mut wrong, mut as_git) = (Vec::new(), Vec::new());
+        let mut at = 0;
+        'steps: loop {
+            for dies in [true, false] {
+                copy(&kept, &pair.native);
+                let stopped = std::rc::Rc::new(std::cell::RefCell::new(None));
+                let (seen, mut count) = (stopped.clone(), 0);
+                set_failpoint(Some(Box::new(move |name| {
+                    count += 1;
+                    (count == at + 1).then(|| {
+                        *seen.borrow_mut() = Some(name.to_string());
+                        dies
+                    })
+                })));
+                let outcome = catch_unwind(AssertUnwindSafe(go_on));
+                set_failpoint(None);
+                let Some(name) = stopped.take() else { break 'steps };
+                let first = outcome.unwrap_or_else(|_| "died".to_string());
+                let mut story = vec![format!("{more}, {at} {name}, dies {dies}: {first}")];
+                let checked = git_ok(&pair.native, &["fsck", "--no-dangling", "--no-progress"]);
+                for lock in ["index.lock", "HEAD.lock", "refs/heads/main.lock"] {
+                    let _ = std::fs::remove_file(git_dir(&pair.native).join(lock));
+                }
+                copy(&pair.native, &by_git);
+                let mut is_like_git = true;
+                let mut last = first.clone();
+                for _ in 0..3 {
+                    if goes_on(&pair.native) != goes_on(&by_git) {
+                        is_like_git = false;
+                    }
+                    if !goes_on(&pair.native) {
+                        break;
+                    }
+                    // (a file that the kill cut off is in the way: the person removes it, as the refusal says)
+                    if last.contains("clean.txt\nPlease move or remove them") {
+                        [&pair.native, &by_git]
+                            .iter()
+                            .for_each(|dir| std::fs::remove_file(dir.join("clean.txt")).unwrap());
+                    }
+                    // (the commit was made and only its state is left: what is said then asks for a skip)
+                    let step = if last.contains("is now empty") { "--skip" } else { "--continue" };
+                    last = match step {
+                        "--skip" => {
+                            let git = native_dated(T0 + 40);
+                            answer(git.skip_cherry_pick(&location(&pair.native), None, &Cancel::new()))
+                        }
+                        _ => go_on(),
+                    };
+                    let gits = git_dated_try(&by_git, T0 + 40, &["cherry-pick", step]);
+                    let is_same = whole(&pair.native) == whole(&by_git) && (gits.code == 0) == (last == "done");
+                    is_like_git &= is_same;
+                    story.push(format!("{step}: {last} | Git: {} | the same: {is_same}", gits.text()));
+                }
+                let now = whole(&pair.native);
+                // (a file that could not be made is named)
+                let is_told = first.contains("done, but") && first.contains("clean.txt");
+                if name == "close:MERGE_MSG" && !dies {
+                    assert!(first.contains("its message could not be saved: commit with a message"), "{first}");
+                }
+                // (the prepared message could not be deleted: it is offered for the next commit)
+                let stays = "[MERGE_MSG] clean\n\n";
+                let is_whole =
+                    now == whole_pick || name == "state-file:MERGE_MSG" && now.replace(stays, "") == whole_pick;
+                let missing: Vec<&str> = whole_pick.lines().filter(|line| !now.contains(line)).collect();
+                let more: Vec<&str> = now.lines().filter(|line| !whole_pick.contains(line)).collect();
+                let story = format!("{}{checked}\n    -{missing:?} +{more:?}", story.join("\n    "));
+                match () {
+                    _ if !checked.is_empty() => wrong.push(story),
+                    _ if is_whole || is_told => (),
+                    _ if is_like_git && first != "done" => as_git.push(story),
+                    _ => wrong.push(story),
+                }
+            }
+            at += 1;
+        }
+        println!("AS GIT, {}: {}", as_git.len(), as_git.join("\n"));
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+        assert!(at > 10, "{at}");
     }
 }
 
@@ -470,6 +608,109 @@ fn the_labels_of_a_merge_go_with_its_other_files() {
         end(&pair.native);
         assert!(!labels.exists(), "{what}: MERGE_LABELS stayed");
     }
+}
+
+/// The names of an earlier stop, as Git 2.98.0 leaves them, never stand beside a stop that the engine writes down: not at any
+/// step on the way, so not after a kill either. As with Git 2.98.0 a cherry-pick or a stash without a conflict leaves them,
+/// and so does a merge that is refused. With `SGD_GIT_NEWER=<a Git 2.98.0>` that Git then makes the conflict again.
+#[test]
+fn an_older_labels_file_is_gone_before_a_stop_is_written_down() {
+    type Act = fn(&Path) -> anyhow::Result<()>;
+    fn merge(d: &Path, branch: &str) -> anyhow::Result<()> {
+        let (git, cancel) = (native_dated(T0 + 30), Cancel::new());
+        sgd_core::native_write::merge_branch(&git, &location(d), "main", &head_id(d), branch, None, &cancel)
+    }
+    fn pick(d: &Path, branch: &str) -> anyhow::Result<()> {
+        let commit = git_ok(d, &["rev-parse", branch]).trim().to_string();
+        let options = sgd_core::CherryPickOptions { record_origin: false, ..Default::default() };
+        native_dated(T0 + 30).cherry_pick(&location(d), &[commit], &options, None, &Cancel::new()).map(drop)
+    }
+    fn apply(d: &Path) -> anyhow::Result<()> {
+        let (git, at) = (native_dated(T0 + 30), location(d));
+        let stash = git.stashes(&at)?.remove(0);
+        git.apply_stash(&at, &stash, false, &Cancel::new()).map(drop)
+    }
+    let refusing_hook = |d: &Path| {
+        let folder = git_dir(d).join("hooks");
+        std::fs::create_dir_all(&folder).unwrap();
+        common::write_hook(folder.join("pre-merge-commit"), "#!/bin/sh\nexit 1\n").unwrap();
+    };
+    let stashed = |d: &Path, path: &str| {
+        write(d, path, "1\nstash\n3\n");
+        git_dated_ok(d, T0 + 20, &["stash", "-q"]);
+        write(d, "a.txt", "1\nother\n3\n");
+        git_dated_ok(d, T0 + 21, &["commit", "-q", "-am", "other"]);
+    };
+    let nothing = |_: &Path| {};
+    // what is done before, the operation, the file that shows it, and whether the old names go
+    type Case<'a> = (&'a str, &'a dyn Fn(&Path), Act, &'a str, bool);
+    let cases: [Case<'_>; 8] = [
+        ("a merge", &nothing, |d| merge(d, "side"), "MERGE_HEAD", true),
+        ("a merge that its hook refuses", &refusing_hook, |d| merge(d, "apart"), "MERGE_HEAD", true),
+        (
+            "a merge put back after a kill",
+            &|d| {
+                assert!(stopped_at("merge:index-saved", true, || merge(d, "side")), "not reached");
+                assert!(!git_dir(d).join("MERGE_HEAD").exists());
+            },
+            |d| {
+                let (git, at) = (native_dated(T0 + 30), location(d));
+                let seen = git.interrupted_merge(&at)?.expect("an interrupted merge");
+                git.finish_interrupted_merge(&at, &seen)
+            },
+            "MERGE_HEAD",
+            true,
+        ),
+        ("a cherry-pick", &nothing, |d| pick(d, "side"), "CHERRY_PICK_HEAD", true),
+        ("a stash", &|d| stashed(d, "a.txt"), apply, "AUTO_MERGE", true),
+        ("a cherry-pick without a conflict", &nothing, |d| pick(d, "apart"), "HEAD", false),
+        ("a stash without a conflict", &|d| stashed(d, "keep.txt"), apply, "AUTO_MERGE", false),
+        ("a merge that is refused", &|d| write(d, "a.txt", "mine\n"), |d| merge(d, "side"), "ORIG_HEAD", false),
+    ];
+    const OLD: &str = "old-ours\nold-theirs\nold-base\n";
+    let mut wrong = Vec::new();
+    for (what, prepare, act, shown, go) in cases {
+        let sb = Sandbox::new("older_labels");
+        let pair = Pair::empty(&sb);
+        let d = pair.native.clone();
+        two_branches(&d);
+        git_ok(&d, &["switch", "-q", "-c", "apart", "main~1"]);
+        write(&d, "apart.txt", "apart\n");
+        git_ok(&d, &["add", "apart.txt"]);
+        git_dated_ok(&d, T0 + 15, &["commit", "-q", "-m", "apart"]);
+        git_ok(&d, &["switch", "-q", "main"]);
+        prepare(&d);
+        let git = git_dir(&d);
+        for name in ["AUTO_MERGE", "MERGE_HEAD", "CHERRY_PICK_HEAD"] {
+            let _ = std::fs::remove_file(git.join(name));
+        }
+        write(&git, "MERGE_LABELS", OLD);
+        let beside = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (found, at) = (beside.clone(), git.clone());
+        set_failpoint(Some(Box::new(move |step| {
+            let is_stopped = ["AUTO_MERGE", "MERGE_HEAD", "CHERRY_PICK_HEAD"].iter().any(|name| at.join(name).exists());
+            if go && is_stopped && at.join("MERGE_LABELS").exists() {
+                found.borrow_mut().push(step.to_string());
+            }
+            None
+        })));
+        let outcome = act(&d);
+        set_failpoint(None);
+        assert!(git.join(shown).exists(), "{what}: {outcome:?}");
+        let kept = std::fs::read_to_string(git.join("MERGE_LABELS")).ok();
+        if kept.as_deref() != (!go).then_some(OLD) || !beside.borrow().is_empty() {
+            wrong.push(format!("{what}: {kept:?} is left; beside a stop at {:?}", beside.borrow()));
+            continue;
+        }
+        let conflict = !git_ok(&d, &["ls-files", "-u"]).is_empty();
+        if let Some(mut newer) = common::newer_command().filter(|_| go && conflict) {
+            let made = newer.current_dir(&d).args(["checkout", "-q", "-m", "--", "a.txt"]).output().unwrap();
+            assert!(made.status.success(), "{what}: {made:?}");
+            let text = read(&d, "a.txt");
+            assert!(text.contains("<<<<<<<") && !text.contains("old-"), "{what}: {text}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]

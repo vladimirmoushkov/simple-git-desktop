@@ -219,12 +219,25 @@ fn add_and_set_url_write_the_bytes_git_writes() {
         "http://example.com/x",
     ];
     let pair = Pair::new("remote_matrix");
+    // (where capitals do not count: `o` beside `O` would share its folder in refs/remotes. Git adds it, this engine does not.)
+    std::fs::write(pair.git.join("probe"), "").unwrap();
+    let one_name = pair.git.join("PROBE").exists();
     for (label, config) in &configs {
         for name in names {
             for add in [true, false] {
                 for (i, url) in urls.iter().enumerate() {
                     // every URL on the first name of the first configuration, a few elsewhere keeps the run short
                     if (name != "o" || *label != "plain") && i % 4 != 0 {
+                        continue;
+                    }
+                    if one_name && add && (*label, name) == ("subsection by case", "o") {
+                        pair.reset(config);
+                        let said = native_outcome(&pair.native, add, name, url);
+                        assert!(
+                            matches!(&said, Outcome::Failed(3, text) if text.contains("a remote named 'O' already exists")),
+                            "{said:?}"
+                        );
+                        assert_eq!(config_bytes(&pair.native), config.as_bytes(), "a refusal changed the file");
                         continue;
                     }
                     compare(&pair, &format!("{label} / {name}"), config, &[(add, name, url)], false, &no_extra);
@@ -388,4 +401,9 @@ fn no_error_shows_an_address_with_a_password() {
     let remote = Remote { name: "o".into(), url: secret.into(), account: String::new() };
     let error = native().save_remote(&location(&dir), &remote, true).unwrap_err();
     assert!(!format!("{error:#}").contains("hunter2"), "{error:#}");
+}
+
+#[test]
+fn where_capitals_do_not_count() {
+    common::again_where_capitals_do_not_count(&[]);
 }

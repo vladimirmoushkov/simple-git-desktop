@@ -201,8 +201,12 @@ impl CredentialStore for Saved {
         Ok(Some(StoredCredential { username: "alice".to_string(), secret: "saved".to_string() }))
     }
 
-    fn list(&self, _: &str) -> Result<Vec<(String, StoredCredential)>, String> {
+    fn names(&self, _: &str) -> Result<Vec<(String, String)>, String> {
         Ok(Vec::new())
+    }
+
+    fn read(&self, _: &str, _: &str) -> Result<Option<StoredCredential>, String> {
+        Ok(None)
     }
 }
 
@@ -521,6 +525,73 @@ fn the_certificate_check_is_off_where_git_has_it_off() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `GIT_SSL_NO_VERIFY` turns the check off for Git whatever its value says, also `false` and an empty one. The engine refuses
+/// the variable, and with an empty one it checks.
+#[test]
+fn the_variable_that_turns_the_check_off_counts_whatever_it_says() {
+    gated!();
+    let scratch = Scratch::new("http_no_verify");
+    let (cert, key, _) = harness::certificate("http-settings");
+    let (cert, key) = (cert.to_str().unwrap(), key.to_str().unwrap());
+    for (index, value) in ["1", "0", "false", ""].into_iter().enumerate() {
+        let fixture = |side: &str| {
+            harness::fixture(
+                &format!("no-verify-{side}-{index}"),
+                &["--mode", "certswap", "--cert", cert, "--key", key],
+            )
+        };
+        let place = |side: &str, server: &Server| {
+            repository(&scratch, &format!("{side}-{index}"), &format!("https://localhost:{}/a.git", server.port), "")
+        };
+        let server = fixture("git");
+        let mut command = harness::oracle_command(&place("git", &server));
+        command.args(["-c", "credential.helper=", "fetch"]).env("GIT_SSL_NO_VERIFY", value).output().unwrap();
+        let is_off = !requests(&server).is_empty();
+        println!("EVIDENCE|GIT_SSL_NO_VERIFY|{value:?}|Git asks without a check: {is_off}");
+        assert!(is_off, "{value:?}: what Git does");
+        let server = fixture("ours");
+        let git = engine(&[("GIT_SSL_NO_VERIFY", value)]);
+        let error = git.fetch(&git.open(&place("ours", &server)).unwrap(), &Cancel::new(), None).unwrap_err();
+        assert!(requests(&server).is_empty(), "{value:?}: a request was sent: {error:#}");
+        let refused = network_refused(&error).is_some_and(|refused| refused.setting == "GIT_SSL_NO_VERIFY");
+        assert_eq!(
+            (refused, untrusted_certificate(&error).is_some()),
+            (!value.is_empty(), value.is_empty()),
+            "{value:?}: {error:#}"
+        );
+    }
+}
+
+/// What the refusal of `http.sslCAInfo` advises for a server's own self-signed certificate, which most often says that it is
+/// an authority too: without the setting the certificate is shown, and once the person trusts it the server is asked.
+#[test]
+fn a_self_signed_certificate_is_shown_once_the_setting_for_it_is_gone() {
+    gated!();
+    let scratch = Scratch::new("http_self_signed");
+    let (cert, key) = harness::self_signed_certificate("http-self-signed");
+    let (cert_text, key) = (cert.to_str().unwrap().replace('\\', "/"), key.to_str().unwrap());
+    let server = harness::fixture("self-signed", &["--mode", "certswap", "--cert", &cert_text, "--key", key]);
+    let address = format!("https://localhost:{}/a.git", server.port);
+    let work = repository(&scratch, "work", &address, &format!("[http]\nsslCAInfo = \"{cert_text}\"\n"));
+    let git = engine(&[]);
+    let fetch = || git.fetch(&git.open(&work).unwrap(), &Cancel::new(), None).unwrap_err();
+    let error = fetch();
+    let refused = network_refused(&error).unwrap_or_else(|| panic!("{error:#}"));
+    assert!(
+        refused.message.contains(&cert_text) && refused.message.contains("shows the certificate"),
+        "{}",
+        refused.message
+    );
+    run_git(&work, &["config", "--unset", "http.sslCAInfo"]);
+    let error = fetch();
+    let shown = untrusted_certificate(&error).unwrap_or_else(|| panic!("not asked about: {error:#}"));
+    assert_eq!(shown.der, harness::der_of(&cert));
+    assert!(requests(&server).is_empty());
+    git.trust_certificate(&shown.host, shown.port, &shown.der);
+    let error = fetch();
+    assert!(untrusted_certificate(&error).is_none() && !requests(&server).is_empty(), "{error:#}");
 }
 
 /// `GIT_SSL_CAINFO` counts beside an `http.sslCAInfo` of any value: Git trusts that file's authorities, which this engine

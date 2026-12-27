@@ -216,13 +216,14 @@ impl SettingsDialog {
         cx.notify();
     }
 
+    /// What "Sign-in and trust" says while it lists no server.
     pub fn trust_hint(&self) -> &'static str {
         match self.host.os() {
             OsFamily::Windows => {
-                "Servers you approve for your Windows account, or whose certificate you trust, are listed here. The app asks again after you remove one."
+                "No server is trusted. Servers you approve for your Windows account, or whose certificate you trust, are listed here."
             }
             OsFamily::MacOs | OsFamily::Linux => {
-                "Servers whose certificate you trust are listed here. The app asks again after you remove one."
+                "No server is trusted. Servers whose certificate you trust are listed here."
             }
         }
     }

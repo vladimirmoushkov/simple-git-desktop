@@ -1,7 +1,7 @@
-//! The index refresh before a move of the working files (`native_write::refresh`, Git's `refresh_index`): the same move
-//! through Git and through this engine in two copies, each with files touched, copied back, edited, marked and removed
-//! beforehand, where the move takes away the attributes the files were written by. Compared are the status, what
-//! `git diff-files` names, and for every index entry its size, its flags and whether its stat data are its file's.
+//! The index refresh before a move of the working files (`native_write::refresh`, as `git update-index --refresh`): the
+//! same move through Git and through this engine in two copies, each with files touched, copied back, edited, marked
+//! and removed beforehand, where the move takes away the attributes the files were written by. Compared are the status,
+//! what `git diff-files` names, and for every index entry its size, its flags and whether its stat data are its file's.
 
 #[path = "common/mod.rs"]
 mod common;

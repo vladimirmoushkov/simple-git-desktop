@@ -11,8 +11,8 @@ use crate::native;
 use crate::object_id::Format;
 use crate::parse::{ensure_object_id, is_object_id, lines};
 use crate::process::{RunOptions, full_path};
-use crate::submodule_folder::SubmoduleFolder;
-use crate::submodules::{read_trimmed, submodule_git_directory, submodule_stamp, trim_separator};
+use crate::submodule_folder::{Stands, SubmoduleFolder};
+use crate::submodules::{Gitlink, read_trimmed, submodule_git_directory, submodule_stamp, trim_separator};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::path::Path;
@@ -20,21 +20,23 @@ use std::path::Path;
 impl Git {
     /// Every submodule of the checkout, initialized or not, in path order: the index's gitlinks with their recorded
     /// commits, and each initialized one's HEAD read from its files. No Git process. Empty without `.gitmodules` or
-    /// for a bare repository; `None` when the index cannot be read here (missing, split, an unknown format).
+    /// for a bare repository; `None` when the index cannot be read here (missing, split, an unknown format). One outside
+    /// a sparse checkout is in the list only while it is checked out all the same: there is nothing to do for the others.
     /// C#: `ListSubmodules`.
     pub fn list_submodules(&self, checkout: &RepositoryLocation) -> Option<Vec<SubmoduleEntry>> {
         let Some(worktree) = &checkout.worktree_path else { return Some(Vec::new()) };
-        if !worktree.join(".gitmodules").is_file() {
-            return Some(Vec::new());
-        }
-        let links = self.gitlinks(&checkout.git_directory.join("index"))?;
-        let mut ordered: Vec<&(String, String)> = links.iter().collect();
-        ordered.sort_by(|left, right| left.0.cmp(&right.0));
+        let found = self.declared_gitlinks(checkout, worktree)?;
+        let mut ordered: Vec<&Gitlink> = found.links.iter().collect();
+        ordered.sort_by(|left, right| left.path.cmp(&right.path));
         let mut entries = Vec::with_capacity(ordered.len());
-        for (path, recorded) in ordered {
+        for Gitlink { path, recorded, is_left_out } in ordered {
             let directory = full_path(worktree.join(path));
             // (one behind a link is not this checkout's: it is shown as not checked out)
             let folder = SubmoduleFolder::to_read(worktree, path);
+            // (asked only where that gave nothing: the usual submodule is not looked at twice)
+            let linked = folder.is_none()
+                && !is_left_out
+                && matches!(SubmoduleFolder::look(worktree, path), Ok(Stands::Link | Stands::BehindALink));
             entries.push(match folder.and_then(|folder| submodule_git_directory(&folder)) {
                 Some(git_directory) => {
                     let (head, branch) = read_submodule_head(&git_directory);
@@ -47,8 +49,10 @@ impl Git {
                         head,
                         branch,
                         stamp,
+                        linked,
                     }
                 }
+                None if *is_left_out => continue,
                 None => SubmoduleEntry {
                     path: path.clone(),
                     recorded: recorded.clone(),
@@ -57,6 +61,7 @@ impl Git {
                     head: None,
                     branch: None,
                     stamp: None,
+                    linked,
                 },
             });
         }
@@ -306,9 +311,13 @@ impl Git {
             if ahead > 0 { commits(walk.range(to_id, &[from_id], limit).ok()?.ids)? } else { Vec::new() };
         let behind_commits =
             if behind > 0 { commits(walk.range(from_id, &[to_id], limit).ok()?.ids)? } else { Vec::new() };
-        // Asked only when `to` has commits of its own: no remote-tracking branch containing it is an empty range.
-        let to_on_remote =
-            if ahead > 0 { Some(walk.range(to_id, &native::remote_tips(repo)?, 1).ok()?.total == 0) } else { None };
+        // Asked only when `to` has commits of its own: no remote-tracking branch containing it is an empty range. (Not known
+        // when one of them cannot be read.)
+        let tips = if ahead > 0 { native::remote_tips(repo)?.ok() } else { None };
+        let to_on_remote = match tips {
+            Some(tips) => Some(walk.range(to_id, &tips, 1).ok()?.total == 0),
+            None => None,
+        };
         if cancel.check().is_err() {
             return Some(Err(anyhow::Error::new(cancel.check().unwrap_err())));
         }
@@ -455,8 +464,8 @@ impl Git {
             let gitmodules = folder.join(".gitmodules");
             let metadata = std::fs::metadata(&gitmodules).ok().filter(|metadata| metadata.is_file())?;
             let git_directory = submodule_git_directory(folder)?;
-            let links = self.gitlinks(&git_directory.join("index"))?;
-            if !links.iter().any(|(path, _)| *path == relative) {
+            let found = self.gitlinks(&git_directory.join("index"))?;
+            if !found.links.iter().any(|link| link.path == relative) {
                 // The folder may be spelled another way than the index has it (the setting `core.worktree` in other
                 // capitals, on a disk that ignores them): the entry that is this very folder names the submodule.
                 let same = std::fs::canonicalize(&full).ok()?;
@@ -466,7 +475,7 @@ impl Git {
                     path.rsplit('/').next().is_some_and(|last| last.to_lowercase() == name)
                         && std::fs::canonicalize(folder.join(path)).is_ok_and(|found| found == same)
                 };
-                relative = links.iter().find(|(path, _)| is_full(path))?.0.clone();
+                relative = found.links.iter().find(|link| is_full(&link.path))?.path.clone();
             }
             if metadata.len() > 1 << 20
                 || !String::from_utf8_lossy(&crate::held_file::read(&gitmodules).ok()?).contains(&relative)

@@ -316,7 +316,9 @@ done:
 
 static git_iterator_flag_t refdb_fs_get_iterator_flags(refdb_fs_backend *backend)
 {
-	git_iterator_flag_t flags = GIT_ITERATOR_DESCEND_SYMLINKS;
+	/* Simple Git Desktop: README.md, patch 123 */
+	git_iterator_flag_t flags = GIT_ITERATOR_DESCEND_SYMLINKS |
+	                            GIT_ITERATOR_REFERENCES;
 	int t;
 
 	if (!git_repository__configmap_lookup(&t, backend->repo, GIT_CONFIGMAP_IGNORECASE) && t)
@@ -977,6 +979,29 @@ static void iter_load_optimize_prefix(struct iter_load_context *ctx)
 	}
 }
 
+/* Simple Git Desktop: README.md, patch 123. The first reason is kept. */
+static int list_is_incomplete(refdb_fs_iter *iter, const char *folder)
+{
+	const git_error *last = git_error_last();
+	git_str why = GIT_STR_INIT;
+	int error = 0;
+
+	if (iter->parent.incomplete)
+		return 0;
+
+	if (folder)
+		error = git_str_printf(&why, "the folder '%s' cannot be opened", folder);
+	else
+		error = git_str_puts(&why, last ? last->message : "the walk ended early");
+
+	if (!error &&
+	    (iter->parent.incomplete = git_pool_strdup(&iter->pool, why.ptr)) == NULL)
+		error = -1;
+
+	git_str_dispose(&why);
+	return error;
+}
+
 static int iter_load_paths(
 	struct iter_load_context *ctx,
 	const char *root_path,
@@ -1003,6 +1028,12 @@ static int iter_load_paths(
 		 */
 		if ((worktree || ctx->iter->glob) && error == GIT_ENOTFOUND)
 			error = 0;
+
+		/* Simple Git Desktop: README.md, patch 123. It is there, and
+		 * could not be opened. */
+		if (!error && git_fs_path_isdir(ctx->path.ptr) &&
+		    !(error = git_str_put(&ctx->ref_name, ctx->ref_prefix, ctx->ref_prefix_len)))
+			error = list_is_incomplete(ctx->iter, ctx->ref_name.ptr);
 
 		goto done;
 	}
@@ -1038,9 +1069,12 @@ static int iter_load_paths(
 			goto done;
 	}
 
-	/* Simple Git Desktop: README.md, patch 79 */
-	if (error != GIT_ITEROVER)
+	/* Simple Git Desktop: README.md, patches 79 and 123 */
+	if (error != GIT_ITEROVER) {
 		ctx->iter->incomplete = true;
+		if ((error = list_is_incomplete(ctx->iter, NULL)) < 0)
+			goto done;
+	}
 	error = 0;
 
 	git_vector_foreach(&fsit->unopened, i, folder) {
@@ -1054,7 +1088,8 @@ static int iter_load_paths(
 		name = git_pool_strdup(&ctx->iter->pool, ctx->ref_name.ptr);
 		GIT_ERROR_CHECK_ALLOC(name);
 
-		if ((error = git_vector_insert(&ctx->iter->unopened, name)) < 0)
+		if ((error = git_vector_insert(&ctx->iter->unopened, name)) < 0 ||
+		    (error = list_is_incomplete(ctx->iter, name)) < 0)
 			goto done;
 	}
 

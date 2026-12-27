@@ -248,20 +248,27 @@ fn a_question_in_the_middle_of_a_large_pack_is_a_refusal() {
     }
 }
 
-/// A broken connection: ordinary while nothing of the pack is out, and open after that. Never sent again.
+/// A broken connection: ordinary while nothing of the pack is out, and open after that. One that was taken is never sent again.
 #[test]
 fn only_a_request_with_the_pack_can_have_arrived() {
     gated!();
     both(|secure, size| {
         let place = Place::with_size("dropped", secure, &["--drop-push"], size);
-        let error = place.push().unwrap_err();
+        let pushed = place.push();
         let posts = place.posts();
         if size == Size::Large {
-            is_no_push(&place, &error);
+            is_no_push(&place, &pushed.unwrap_err());
             println!("EVIDENCE|push requests|dropped, https {secure}|the small one went {posts} times");
             assert!(cfg!(windows) || posts <= 2, "the small request may go twice: {posts}");
         } else {
-            assert!(push_unsure(&error).is_some(), "{error:#}");
+            // (on the connection of the list, the server's list says afterwards that it arrived: `once_more`)
+            if cfg!(windows) || place.served()[1] != "0 POST" {
+                let error = pushed.unwrap_err();
+                assert!(push_unsure(&error).is_some(), "{error:#}");
+            } else {
+                assert!(pushed.is_ok(), "{pushed:?}");
+            }
+            assert!(place.arrived());
             assert_eq!(posts, 1);
         }
     });
@@ -474,6 +481,62 @@ fn a_proxy_that_asks_at_the_push() {
             }
         },
     );
+}
+
+/// A server or a proxy may close the connection after any answer without saying so, and the end gets here a moment later than the
+/// answer. The small request before a large push has its answer then, a look at the connection shows nothing, and the push would
+/// go into it: some of it is out, and nobody knows whether it arrived. So it goes on a connection of its own.
+/// (WinHTTP looks after its connections itself.)
+#[cfg(not(windows))]
+#[test]
+fn a_large_push_does_not_meet_a_connection_that_is_about_to_end() {
+    gated!();
+    let rows: Vec<_> = ["0", "1", "10", "50", "300"]
+        .iter()
+        .flat_map(|late| [(false, false), (true, false), (false, true)].map(|(secure, proxy)| (*late, secure, proxy)))
+        .flat_map(|(late, secure, proxy)| [false, true].map(|asks| (late, secure, proxy, asks)))
+        .collect();
+    side_by_side(&rows, |&(late, secure, by_proxy, asks)| {
+        let what = format!("closed {late} ms after an answer, https {secure}, by a proxy {by_proxy}, sign-in {asks}");
+        let closing = ["--close-silently", "--close-late", late];
+        let mut options = if by_proxy { vec![] } else { closing.to_vec() };
+        options.extend(if asks { &ASKS[..] } else { &[] });
+        let place = Place::with_size("ends-late", secure, &options, Size::Large);
+        let proxy = by_proxy.then(|| harness::proxy(&format!("ps-late-{late}"), &closing));
+        if let Some(proxy) = &proxy {
+            through(&place, proxy, None);
+        }
+        if asks {
+            place.sign_in(PASSWORD);
+        }
+        place.push().unwrap_or_else(|error| panic!("{what}: {error:#}"));
+        assert!(place.arrived(), "{what}");
+        let wanted = if asks { "ask 401, ask+ 200, chunked+ 200" } else { "ask 200, chunked 200" };
+        assert_eq!(place.story(), wanted, "{what}");
+        let sent = place.sent();
+        assert_ne!(sent[sent.len() - 2].port, sent[sent.len() - 1].port, "{what}");
+    });
+}
+
+/// A server that has answered another request on its connection keeps it open, so a large push pays for no connection. The small
+/// request may wait for longer than a second on the one of the list, as it can go again.
+#[cfg(not(windows))]
+#[test]
+fn a_large_push_stays_on_a_connection_that_is_kept_open() {
+    gated!();
+    for secure in [false, true] {
+        for hook in ["0", "1.2"] {
+            let place = Place::with_size(&format!("kept-{hook}"), secure, &[], Size::Large).slow_hook(hook);
+            place.push().unwrap_or_else(|error| panic!("{error:#}"));
+            assert!(place.arrived());
+            assert_eq!(place.served(), ["0 GET", "0 POST", "0 POST"], "https {secure}, {hook} s after the list");
+        }
+        // (and where the list's connection has ended meanwhile, nothing shows that this server keeps one)
+        let place = Place::with_size("kept-not", secure, &["--idle-ms", "100"], Size::Large).slow_hook("0.4");
+        place.push().unwrap_or_else(|error| panic!("{error:#}"));
+        assert!(place.arrived());
+        assert_eq!(place.served(), ["0 GET", "1 POST", "2 POST"], "https {secure}");
+    }
 }
 
 /// Cancel while the small request waits: nothing of the pack is out, and nothing goes out. While the whole push waits for its

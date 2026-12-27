@@ -676,6 +676,93 @@ fn the_file_commands_follow_the_visible_comparison(cx: &mut TestAppContext) {
     assert!(normalized(&editor[0].1).ends_with("src/a.txt"));
 }
 
+/// The history of a bare repository: the lines of each file, and its patch to save. Nothing opens or copies a file that is not
+/// there, also when the repository's own folder has one of the same name (`config`, `HEAD`, a hook).
+#[gpui::test]
+fn the_history_of_a_bare_repository_shows_the_lines_and_offers_no_files(cx: &mut TestAppContext) {
+    const OWN_NAMES: [&str; 3] = ["HEAD", "config", "hooks/pre-commit"];
+    let sandbox = Sandbox::new("bare_history");
+    let first: Vec<(&str, &str)> =
+        OWN_NAMES.iter().map(|name| (*name, "one\n")).chain([("image.bin", "a\0b")]).collect();
+    let repo = sandbox.repository("repo", &first);
+    for name in OWN_NAMES {
+        sandbox.write(&repo, name, "one\ntwo\n");
+    }
+    sandbox.write(&repo, "image.bin", "a\0c");
+    sandbox.commit(&repo, "second");
+    let bare = sandbox.path(&["bare.git"]);
+    run(&sandbox.root, &["clone", "--quiet", "--bare", &repo.display().to_string(), &bare.display().to_string()]);
+    std::fs::create_dir_all(bare.join("hooks")).unwrap();
+    std::fs::write(bare.join("hooks/pre-commit"), "the repository's own\n").unwrap();
+    std::fs::write(bare.join("image.bin"), "the repository's own\n").unwrap();
+
+    let (h, git) = Harness::open_native(cx, &bare);
+    assert!(h.controller.read_with(cx, |c, _| c.session().unwrap().location.is_bare));
+    let patch = sandbox.path(&["saved.patch"]);
+    let fakes = install(&h, cx, true, Some(patch.clone()));
+    h.enter_history(cx);
+    let comparison = h.history.read_with(cx, |history, _| history.comparison().clone());
+    let shown = |cx: &mut TestAppContext, path: &str| {
+        pump(cx, |cx| comparison.read_with(cx, |c, _| c.is_idle() && c.is_current()));
+        comparison.read_with(cx, |c, cx| {
+            let request = c.request().expect("a file is selected");
+            assert_eq!(request.path, path);
+            let document = &c.document().unwrap_or_else(|| panic!("{path}: {}", c.state().read(cx).message())).document;
+            (document.error.clone(), document.row_count(sgd_model::Layout::Split), c.state().read(cx).has_action())
+        })
+    };
+    let select = |cx: &mut TestAppContext, path: &str| {
+        let file = h.history.read_with(cx, |history, _| history.files().iter().find(|f| f.path == path).cloned());
+        h.history.update(cx, |history, cx| history.select_file(Some(file.expect("listed")), cx));
+    };
+    let offers_no_file = |cx: &mut TestAppContext, path: &str| {
+        assert!(bare.join(path).is_file(), "the repository's own {path}");
+        for id in [
+            history_commands::REVEAL_FILE,
+            history_commands::OPEN_FILE_EXTERNALLY,
+            history_commands::OPEN_IN_EDITOR,
+            history_commands::OPEN_TERMINAL_HERE,
+            history_commands::COPY_PATH,
+        ] {
+            assert!(!can_execute(&h, cx, id) && !execute(&h, cx, id), "{path}: {id}");
+            assert_eq!(blocked(&h, cx, id).as_deref(), Some("A bare repository has no working files"), "{path}: {id}");
+        }
+    };
+    // the first file of the newest commit is selected by itself
+    for (n, name) in OWN_NAMES.into_iter().enumerate() {
+        if n > 0 {
+            select(cx, name);
+        }
+        let (error, rows, has_action) = shown(cx, name);
+        assert_eq!((error, has_action), (None, false), "{name}");
+        assert!(rows >= 2, "{name}: {rows} rows");
+        offers_no_file(cx, name);
+        assert!(execute(&h, cx, history_commands::COPY_RELATIVE_PATH));
+        assert_eq!(fakes.clipboard.texts.borrow().last().map(String::as_str), Some(name));
+    }
+    select(cx, "config");
+    shown(cx, "config");
+    assert!(execute(&h, cx, history_commands::EXPORT_PATCH));
+    assert!(pump(cx, |_| patch.exists()));
+    let whole = run(&bare, &["show", "--format=", "main", "--", "config"]);
+    assert_eq!(std::fs::read_to_string(&patch).unwrap(), whole);
+
+    // a binary file says so, without "Open externally"
+    select(cx, "image.bin");
+    let (error, _, has_action) = shown(cx, "image.bin");
+    assert_eq!((error, has_action), (None, false));
+    offers_no_file(cx, "image.bin");
+
+    // the root commit
+    let root = h.history.read_with(cx, |history, _| history.commits()[1].clone());
+    h.history.update(cx, |history, cx| history.select_commit(Some(root), cx));
+    assert!(pump(cx, |cx| h.history.read_with(cx, |history, _| !history.is_loading_files())));
+    let (error, rows, _) = shown(cx, "HEAD");
+    assert_eq!(error, None);
+    assert!(rows >= 1);
+    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
+}
+
 #[gpui::test]
 fn a_deleted_file_reveals_its_nearest_existing_folder_and_cannot_open(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("files_deleted");

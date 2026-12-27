@@ -480,6 +480,9 @@ int git_smart__negotiate_fetch(
 		goto on_error;
 
 	opts.insert_by_date = 1;
+	/* Simple Git Desktop: README.md, patch 123. What is not said to be here
+	 * comes once more. */
+	opts.readable_only = 1;
 	if ((error = git_revwalk__push_glob(walk, "refs/*", &opts)) < 0)
 		goto on_error;
 

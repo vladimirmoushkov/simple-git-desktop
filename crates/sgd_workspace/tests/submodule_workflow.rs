@@ -784,14 +784,14 @@ fn add_and_remove_stage_what_git_stages(cx: &mut TestAppContext) {
     assert_eq!(AddSubmoduleDialog::default_path("git@example.com:acme/tool.git"), "tool");
 }
 
-/// The question before a removal counts file by file, says that ignored files go too, and waits for the count; a file
-/// more after it was read stops the built-in engine, and the next question has the new number.
+/// The question before a removal counts file by file, says that ignored files go too, and waits for the count; another
+/// file after it was read stops the built-in engine, also when there are no more of them, and the next question counts anew.
 #[gpui::test]
-fn remove_says_what_is_lost_and_stops_when_there_is_more_by_then(cx: &mut TestAppContext) {
+fn remove_says_what_is_lost_and_stops_when_it_is_something_else_by_then(cx: &mut TestAppContext) {
     let fixture = fixture("sm-remove-count");
-    std::fs::create_dir(fixture.api.join("drafts")).unwrap();
-    std::fs::write(fixture.api.join("drafts").join("a.txt"), "a\n").unwrap();
-    std::fs::write(fixture.api.join("drafts").join("b.txt"), "b\n").unwrap();
+    std::fs::create_dir(fixture.api.join("notes")).unwrap();
+    std::fs::write(fixture.api.join("notes").join("a.txt"), "a\n").unwrap();
+    std::fs::write(fixture.api.join("notes").join("b.txt"), "b\n").unwrap();
     let harness = Header::opened_with(cx, &fixture.root, Git::native(Vec::<(String, String)>::new()));
     harness.open_list(cx);
     harness.select_in_list(cx, "libs/api");
@@ -810,16 +810,18 @@ fn remove_says_what_is_lost_and_stops_when_there_is_more_by_then(cx: &mut TestAp
     let (message, confirm) = ask(cx, true);
     assert!(message.contains("Its 4 changed files inside are discarded."), "{message}");
     assert!(message.contains("Files in it that Git ignores are deleted too."), "{message}");
-    std::fs::write(fixture.api.join("drafts").join("c.txt"), "c\n").unwrap();
+    std::fs::remove_file(fixture.api.join("notes").join("b.txt")).unwrap();
+    std::fs::write(fixture.api.join("notes").join("c.txt"), "c\n").unwrap();
     harness.accept(cx, &confirm);
     harness.settle(cx);
     let error = harness.error(cx).expect("the removal stops");
-    assert!(error.contains("changed since you confirmed"), "{error}");
-    assert!(fixture.api.join("drafts").join("c.txt").exists());
+    assert!(error.contains("changed since you confirmed") && error.contains("notes/c.txt"), "{error}");
+    assert!(!error.contains("a.txt"), "{error}");
+    assert!(fixture.api.join("notes").join("c.txt").exists());
     assert_ne!(run(&fixture.root, &["ls-files", "--", "libs/api"]), "");
     cx.update_entity(&harness.operations, |operations, cx| operations.dismiss_error(cx));
     let (message, confirm) = ask(cx, false);
-    assert!(message.contains("Its 5 changed files inside are discarded."), "{message}");
+    assert!(message.contains("Its 4 changed files inside are discarded."), "{message}");
     harness.accept(cx, &confirm);
     harness.settle(cx);
     assert_eq!(harness.error(cx), None);
@@ -845,11 +847,36 @@ fn remove_says_where_the_commits_stay(cx: &mut TestAppContext) {
     let (head, lines) = confirm.read_with(cx, |confirm, _| confirm.also.clone()).unwrap();
     assert_eq!(head.as_ref(), "The commits stay, in:");
     let lines: Vec<&str> = lines.lines().collect();
-    assert!(lines[0].ends_with("api") && lines[0].contains("modules"), "{lines:?}");
+    let inside = Path::new(".git").join("modules").join("libs").join("api");
+    assert_eq!(Path::new(lines[0]), inside, "{lines:?}");
     assert_eq!(lines[1..], ["  1 commit on no remote branch, 1 stash"]);
+    let whole = confirm.read_with(cx, |confirm, _| confirm.also_whole.clone()).expect("the whole paths");
+    let first = Path::new(whole.lines().next().unwrap_or_default());
+    assert!(first.is_absolute() && first.ends_with(&inside), "{whole}");
     harness.cancel(cx, &confirm);
     harness.settle(cx);
     assert!(fixture.api.join("kept.txt").exists());
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_submodule_behind_a_link_is_offered_neither_initialize_nor_remove(cx: &mut TestAppContext) {
+    let fixture = fixture("sm-linked");
+    // (the one that is not initialized: its empty folder gives way to a link)
+    std::fs::remove_dir(&fixture.lint).unwrap();
+    let elsewhere = fixture.sandbox.path(&["elsewhere"]);
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &fixture.lint).unwrap();
+    let harness = Header::opened_with(cx, &fixture.root, Git::native(Vec::<(String, String)>::new()));
+    harness.open_list(cx);
+    harness.select_in_list(cx, "tools/lint");
+    harness.until_list(cx, "the linked entry", |list| list.entries().iter().any(|entry| entry.linked));
+    harness.settle(cx);
+    let why = "lint's folder is reached through a link and is left alone";
+    for id in [ids::INITIALIZE, ids::REMOVE, ids::INITIALIZE_ALL] {
+        assert!(!harness.can_execute(cx, id), "{id}");
+        assert_eq!(harness.tooltip(cx, id), why, "{id}");
+    }
 }
 
 // C#: SubmoduleWorkflowTests.A_detached_checkout_with_commits_on_no_branch_names_them_before_it_moves.
@@ -994,4 +1021,24 @@ fn a_submodule_write_asks_what_the_server_of_large_files_asks(cx: &mut TestAppCo
             }
         }
     }
+}
+
+#[test]
+fn a_submodule_behind_a_link_says_so_and_not_that_it_is_to_be_cloned() {
+    let entry = |linked| sgd_core::SubmoduleEntry {
+        path: "libs/web".to_string(),
+        recorded: "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0".to_string(),
+        directory: std::path::PathBuf::from("libs/web"),
+        git_directory: None,
+        head: None,
+        branch: None,
+        stamp: None,
+        linked,
+    };
+    let said = |linked| sgd_workspace::workflow::SubmoduleItem::new(entry(linked), None, false, None).tooltip;
+    assert_eq!(
+        said(true),
+        "libs/web\nIts folder is reached through a link and is left alone. The superproject records a1b2c3d4."
+    );
+    assert!(said(false).starts_with("libs/web\nNot initialized"), "{}", said(false));
 }

@@ -226,6 +226,46 @@ fn a_real_other_branch_and_a_shared_folder_are_refused() {
     }
 }
 
+/// A folder of branches that cannot be opened: refused, by name, only when it lies in the one that would get other capitals.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_opened_stops_a_rename_only_where_the_folder_is_shared() {
+    use std::os::unix::fs::PermissionsExt;
+    let is_one = one_file("a rename beside a folder that cannot be opened");
+    for (shut, new, is_shared) in [
+        ("apart", "feature/x", false),
+        ("Feature/deep", "feature/x", true),
+        ("Feature/deep", "Feature/X", false),
+        ("Feature/deep", "Feature/z", false),
+    ] {
+        let sb = Sandbox::new("respelled_shut");
+        let dir = make(&sb, "Feature/x", Kept::Loose, true, false);
+        git_ok(&dir, &["branch", &format!("{shut}/in")]);
+        let folder = dir.join(".git/refs/heads").join(shut);
+        let mode = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        let before = whole(&dir);
+        mode(0);
+        let is_shut = std::fs::read_dir(&folder).is_err();
+        let done = rename(&dir, "Feature/x", new).map_err(|error| format!("{error:#}"));
+        mode(0o700);
+        if !is_shut {
+            return common::not_run("this account opens every folder");
+        }
+        println!("EVIDENCE|{shut} is shut, Feature/x to {new}|one file for two names: {is_one}|{done:?}");
+        if is_shared && is_one {
+            assert!(
+                done.is_err_and(|text| text.contains("refs/heads/Feature/deep/' cannot be opened")),
+                "{shut}, {new}"
+            );
+            assert_eq!(whole(&dir), before, "{shut}, {new}");
+        } else {
+            done.unwrap();
+            let listed: Vec<String> = branches(&dir).iter().map(|l| l.split(' ').next().unwrap().into()).collect();
+            assert!(listed.iter().any(|name| name == new), "{shut}, {new}: {listed:?}");
+        }
+    }
+}
+
 /// Dies or fails at every step. The commit always has a name, each HEAD has a branch, and deleting one of two names leaves the
 /// other.
 #[test]

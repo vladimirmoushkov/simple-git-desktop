@@ -48,6 +48,11 @@ const CHANGING: [&str; 10] = [
     "GIT_GRAFT_FILE",
 ];
 
+/// The variables that tell Git where the references of a repository are, and in which format, whatever its configuration
+/// says. Git 2.56.1 follows the first, Git 2.98.0 both. They are for every repository of the process, so what they may say
+/// depends on the one that is opened ([`ConfigContext::other_references`]).
+const REFERENCE_STORES: [&str; 2] = ["GIT_REFERENCE_BACKEND", "GIT_REF_STORAGE_FORMAT"];
+
 /// The folder name under the temporary folder for generated include files.
 const GENERATED: &str = "SimpleGitDesktop-config";
 
@@ -63,6 +68,8 @@ pub struct ConfigContext {
     ceilings: Vec<PathBuf>,
     /// A variable that keeps configuration-dependent reads from being answered in-process, with the reason.
     blocked: Option<Decline>,
+    /// Those of [`REFERENCE_STORES`] that are set, with their values.
+    reference_stores: Vec<(&'static str, String)>,
 }
 
 /// The Git for Windows install roots found at the two standard places (owner decision 2 and 4): `%ProgramFiles%\Git`
@@ -312,6 +319,10 @@ impl ConfigContext {
             attribute_global,
             ceilings,
             blocked,
+            reference_stores: REFERENCE_STORES
+                .into_iter()
+                .filter_map(|name| variable(name).map(|value| (name, value)))
+                .collect(),
         }
     }
 
@@ -319,6 +330,19 @@ impl ConfigContext {
     pub(crate) fn refusing(mut self, reason: String) -> ConfigContext {
         self.blocked = Some(Decline::new(reason));
         self
+    }
+
+    /// Why Git, started as this application was, would look for the references of a repository elsewhere than the engine
+    /// does, which reads those that the configuration of the repository names. `in_tables`: that is a reftable. The name of
+    /// that same format says nothing new, also as `files://`, without a place. An empty value stops Git, so it counts.
+    pub(crate) fn other_references(&self, in_tables: bool) -> Option<String> {
+        let (own, words) = if in_tables { ("reftable", "a reftable") } else { ("files", "files") };
+        let is_other = |value: &str| value.strip_suffix("://").unwrap_or(value) != own;
+        let (name, value) = self.reference_stores.iter().find(|(_, value)| is_other(value))?;
+        Some(format!(
+            "it was started with the variable {name} set to '{value}', which it does not follow: the references are in \
+             {words} in the repository's own folder. Start it without that variable"
+        ))
     }
 
     /// What `GitLocationResolver::fixed` answers in native mode: the files configuration and attributes come from.
@@ -480,7 +504,7 @@ fn generated_root() -> PathBuf {
 
 /// A folder holding `file_name` with `[include] path = <target>`, so libgit2 (which reads a fixed file name per search
 /// folder) reads `target` under any name. The folder is named by a hash of the target's path and rewritten only when
-/// its content differs.
+/// its content differs. Other threads and other copies of the app use the same file: it is there as a whole or not at all.
 fn include_directory(kind: &str, target: &Path, file_name: &str) -> std::io::Result<PathBuf> {
     let target = std::path::absolute(target).unwrap_or_else(|_| target.to_path_buf());
     let text = target.to_string_lossy().replace('\\', "/");
@@ -492,9 +516,18 @@ fn include_directory(kind: &str, target: &Path, file_name: &str) -> std::io::Res
     let quoted = text.replace('\\', "\\\\").replace('"', "\\\"");
     let content = format!("[include]\n\tpath = \"{quoted}\"\n");
     let file = folder.join(file_name);
-    if std::fs::read_to_string(&file).ok().as_deref() != Some(content.as_str()) {
+    let is_there = || std::fs::read_to_string(&file).ok().as_deref() == Some(content.as_str());
+    if !is_there() {
         std::fs::create_dir_all(&folder)?;
-        crate::written::write(&file, content)?;
+        let new = folder.join(format!("{file_name}-{}", crate::revisions::unique_name()));
+        let placed = crate::written::write(&new, &content).and_then(|()| std::fs::rename(&new, &file));
+        if let Err(error) = placed {
+            let _ = std::fs::remove_file(&new);
+            // (somebody else may have placed the same one meanwhile, which Windows can answer with a refusal)
+            if !is_there() {
+                return Err(error);
+            }
+        }
     }
     Ok(folder)
 }
@@ -520,6 +553,35 @@ pub(crate) fn home_directory(variable: Variables<'_>) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The file that leads to `GIT_CONFIG_GLOBAL` is never there in part: at a full disk there is none, and the next try makes it.
+    #[test]
+    fn the_file_that_names_the_configuration_is_there_as_a_whole_or_not_at_all() {
+        let target = std::env::temp_dir().join(format!("sgd-named-{}", crate::revisions::unique_name()));
+        let steps = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = steps.clone();
+        let folder = generated_root();
+        let there = move || -> Vec<PathBuf> {
+            let text =
+                std::fs::read_dir(&folder).into_iter().flatten().flatten().map(|entry| entry.path().join("named"));
+            text.filter(|file| file.exists()).collect()
+        };
+        let before = there();
+        let look = there.clone();
+        crate::native_write::set_failpoint(Some(Box::new(move |step| {
+            seen.borrow_mut().push((step.to_string(), look()));
+            Some(false)
+        })));
+        let failed = include_directory("test", &target, "named");
+        crate::native_write::set_failpoint(None);
+        assert!(failed.is_err());
+        assert_eq!(steps.borrow().len(), 1);
+        assert_eq!((&steps.borrow()[0].1, there()), (&before, before.clone()), "{:?}", steps.borrow()[0].0);
+        let made = include_directory("test", &target, "named").unwrap();
+        assert!(std::fs::read_to_string(made.join("named")).unwrap().starts_with("[include]"));
+        assert_eq!(std::fs::read_dir(&made).unwrap().count(), 1, "a file was left behind");
+        std::fs::remove_dir_all(made).unwrap();
+    }
 
     #[test]
     fn the_folders_of_git_for_windows_come_in_its_order() {

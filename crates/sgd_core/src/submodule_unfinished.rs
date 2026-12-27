@@ -6,6 +6,7 @@
 //! A submodule that is being initialized has a mark of its own in its repository, until its files are there.
 
 use crate::native_write::lock_owner;
+use crate::native_write::sparse_move::SKIP_WORKTREE;
 use std::path::Path;
 
 const MARK: &str = "sgd-adding";
@@ -48,12 +49,20 @@ pub(crate) fn clear_locks(gitdir: &Path, folder: &Path) {
 }
 
 /// Whether the files of HEAD and its index are all there: the process was killed after its last file. (What the person
-/// changed since counts as missing: the folder is named then, and nothing in it is touched.)
+/// changed since counts as missing: the folder is named then, and nothing in it is touched. What the submodule's own sparse
+/// checkout leaves out is not missing.)
 pub(crate) fn has_every_file(repo: &git2::Repository) -> bool {
     let same = || {
         let tree = repo.head()?.peel_to_tree()?;
         let staged = repo.diff_tree_to_index(Some(&tree), None, None)?.deltas().len();
-        Ok::<_, git2::Error>(staged + repo.diff_tree_to_workdir(Some(&tree), None)?.deltas().len() == 0)
+        let index = repo.index()?;
+        let left_out = |delta: &git2::DiffDelta<'_>| {
+            let path = delta.old_file().path().filter(|_| delta.status() == git2::Delta::Deleted);
+            let entry = path.and_then(|path| index.get_path(path, 0));
+            entry.is_some_and(|entry| entry.flags_extended & SKIP_WORKTREE != 0)
+        };
+        let differs = repo.diff_tree_to_workdir(Some(&tree), None)?.deltas().filter(|delta| !left_out(delta)).count();
+        Ok::<_, git2::Error>(staged + differs == 0)
     };
     repo.path().join("index").is_file() && same().unwrap_or(false)
 }

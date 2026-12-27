@@ -25,7 +25,7 @@
 //!    overwrite it). An earlier attempt's files are accepted when their content is the target's (see the record).
 //! 4. A **folder that becomes a file**, a link or a submodule: everything below it must be a file the move removes
 //!    (rule 2). Anything else in it, ignored files and embedded repositories included, is refused and listed.
-//! 5. A parent that is a **link, a junction or another reparse point** is refused: nothing is written or deleted
+//! 5. A parent that is a **link or a junction** is refused: nothing is written or deleted
 //!    through it.
 //! 6. Paths stay **bytes**: a path that is not UTF-8, or that Windows cannot hold (reserved names, a trailing dot or
 //!    space, `:` and the like), and a `.git` component, are refused, never skipped. A folder that cannot be read is
@@ -51,6 +51,7 @@ use super::worktree_writer::{
 use crate::Git;
 use crate::lfs::leaving::State;
 pub use crate::lfs::store::Reading;
+use crate::links::is_link;
 use crate::model::RepositoryLocation;
 use crate::native_ignore::{IgnoreAnswer, IgnoreSetup};
 use crate::native_patch::attributes::{IndexBlob, IndexBlobs, ReadOrder};
@@ -67,7 +68,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const SPELLING: &str = "a name on the disk is spelled differently from the name in the repository";
 pub(crate) const RENAME_IT: &str = "Rename it on the disk to the repository's name and try again";
 const CASE_RENAME: &str = "the branch renames a file in capitals only, and the disk already has it spelled the new way, which this engine does not do yet (Git does)";
-const LINKED: &str = "a folder in the path is a link, a junction or another reparse point";
+const LINKED: &str = "a folder in the path is a link or a junction";
 const BYTES: &str = "a path that this system cannot hold exactly or that is not text";
 const IGNORED: &str = "an ignored file would be overwritten (Git overwrites it, this engine does not yet)";
 const SWAP: &str = "the move turns a folder into a file (or the reverse) at a name that an ignore rule matches, and this engine and Git may decide differently there";
@@ -339,7 +340,7 @@ enum Look {
     OtherSpelling,
     /// The same, and the entry differs only in ASCII capitals: this is the name the disk has (relative path).
     CaseOnly(String),
-    /// A part above is a link or reparse point; its path.
+    /// A part above is a link or a junction; its path.
     Linked(String),
     /// A part above is a file where a folder would be needed; its path.
     FileAbove(String),
@@ -479,7 +480,7 @@ impl<'a> Disk<'a> {
                     let judged = match std::fs::symlink_metadata(&next) {
                         Err(error) if crate::not_there::is_absent(&error) => return Look::Missing,
                         Err(_) => return Look::Unreadable(self.relative(&next)),
-                        Ok(meta) if writer::is_link(&meta, &next) => Part::Linked,
+                        Ok(meta) if is_link(&meta) => Part::Linked,
                         Ok(meta) if meta.is_dir() => Part::Dir,
                         Ok(_) => Part::File,
                     };
@@ -691,7 +692,7 @@ fn on_disk_spelling(workdir: &Path, relative: &str) -> Option<String> {
         current.push(&name);
         if at + 1 < parts.len() {
             let meta = std::fs::symlink_metadata(&current).ok()?;
-            if writer::is_link(&meta, &current) || !meta.is_dir() {
+            if is_link(&meta) || !meta.is_dir() {
                 return None;
             }
         }
@@ -748,7 +749,7 @@ fn uncovered_below(
                 continue;
             }
         };
-        if meta.is_dir() && !writer::is_link(&meta, &entry.path()) {
+        if meta.is_dir() && !is_link(&meta) {
             if std::fs::symlink_metadata(entry.path().join(".git")).is_ok() {
                 out.push((path, true));
             } else {
@@ -1070,7 +1071,7 @@ impl<'a> AsWritten<'a> {
             repo,
             workdir: repo.workdir().ok_or_else(|| refused("the repository has no working folder".to_string()))?,
             converter: Converter::from_config(&config).map_err(|reason| refused(reason.to_string()))?,
-            symlinks: Settings::read(repo).symlinks,
+            symlinks: Settings::of(&config).symlinks,
             rules: FilterCheck::new(git, repo, operation, ReadOrder::FileThenIndex)?,
             view: IndexView::new(repo, index),
             lfs_is_ours: crate::lfs::settings::foreign(&config).is_none(),
@@ -1230,8 +1231,8 @@ pub(crate) fn prove_move_with(
             format!("{}: {}; nothing was changed", BYTES, shown(&named)),
         ));
     }
-    let settings = Settings::read(repo);
     let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|e| super::fatal(&e))?;
+    let settings = Settings::of(&config);
     // Windows cannot create a long path unless `core.longpaths` is on: Git for Windows stops there ("Filename too
     // long"), so this refuses before a file is written
     {
@@ -2398,7 +2399,7 @@ pub(crate) fn prove_first_checkout(
     let token = Token(Prepared {
         workdir: workdir.to_path_buf(),
         git_dir: repo.path().to_path_buf(),
-        settings: Settings::read(repo),
+        settings: Settings::of(&config),
         converter,
         jobs,
         prints: changes.iter().map(|change| (change.path.clone(), None)).collect(),

@@ -119,6 +119,8 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    /// How far the line is moved left, so that the caret of a text longer than the field stays in sight.
+    scroll: Pixels,
     is_selecting: bool,
     /// A disabled field shows its text in the disabled colour and takes no input and no focus by Tab.
     disabled: bool,
@@ -144,6 +146,7 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            scroll: px(0.),
             is_selecting: false,
             disabled: false,
             label: SharedString::default(),
@@ -454,7 +457,7 @@ impl TextInput {
         let (Some(bounds), Some(line)) = (self.last_bounds.as_ref(), self.last_layout.as_ref()) else {
             return 0;
         };
-        self.text_offset(line.closest_index_for_x(position.x - bounds.left()))
+        self.text_offset(line.closest_index_for_x(position.x - bounds.left() + self.scroll))
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -640,8 +643,8 @@ impl EntityInputHandler for TextInput {
         }
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
-            point(bounds.left() + last_layout.x_for_index(range.start), bounds.top()),
-            point(bounds.left() + last_layout.x_for_index(range.end), bounds.bottom()),
+            point(bounds.left() + last_layout.x_for_index(range.start) - self.scroll, bounds.top()),
+            point(bounds.left() + last_layout.x_for_index(range.end) - self.scroll, bounds.bottom()),
         ))
     }
 
@@ -669,7 +672,7 @@ impl EntityInputHandler for TextInput {
         if last_layout.text != self.content {
             return None;
         }
-        let utf8_index = last_layout.closest_index_for_x(line_point.x);
+        let utf8_index = last_layout.closest_index_for_x(line_point.x + self.scroll);
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -682,6 +685,7 @@ struct PrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
+    scroll: Pixels,
 }
 
 impl gpui::Element for TextElement {
@@ -761,14 +765,21 @@ impl gpui::Element for TextElement {
         let line = window.text_system().shape_line(display_text, font_size, &runs, None);
 
         let cursor_pos = line.x_for_index(cursor);
+        // Room for the caret itself at the end of the text.
+        let width = (bounds.size.width - px(1.)).max(px(0.));
+        let end = line.x_for_index(line.len());
+        // (a field without the keyboard shows the start of its text)
+        let scroll = if input.focus_handle.is_focused(window) {
+            input.scroll.min(end - width).max(cursor_pos - width).min(cursor_pos).max(px(0.))
+        } else {
+            px(0.)
+        };
+        let left = bounds.left() - scroll;
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
                 Some(fill(
-                    Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top()),
-                        size(px(1.), bounds.bottom() - bounds.top()),
-                    ),
+                    Bounds::new(point(left + cursor_pos, bounds.top()), size(px(1.), bounds.bottom() - bounds.top())),
                     palette.accent,
                 )),
             )
@@ -776,15 +787,15 @@ impl gpui::Element for TextElement {
             (
                 Some(fill(
                     Bounds::from_corners(
-                        point(bounds.left() + line.x_for_index(selected_range.start), bounds.top()),
-                        point(bounds.left() + line.x_for_index(selected_range.end), bounds.bottom()),
+                        point(left + line.x_for_index(selected_range.start), bounds.top()),
+                        point(left + line.x_for_index(selected_range.end), bounds.bottom()),
                     ),
                     palette.selection_bg,
                 )),
                 None,
             )
         };
-        PrepaintState { line: Some(line), cursor, selection }
+        PrepaintState { line: Some(line), cursor, selection, scroll }
     }
 
     fn paint(
@@ -803,7 +814,9 @@ impl gpui::Element for TextElement {
             window.paint_quad(selection)
         }
         let line = prepaint.line.take().unwrap();
-        line.paint(bounds.origin, px(18.), gpui::TextAlign::Left, None, window, cx).unwrap();
+        let scroll = prepaint.scroll;
+        line.paint(point(bounds.left() - scroll, bounds.top()), px(18.), gpui::TextAlign::Left, None, window, cx)
+            .unwrap();
         if focus_handle.is_focused(window)
             && let Some(cursor) = prepaint.cursor.take()
         {
@@ -812,6 +825,7 @@ impl gpui::Element for TextElement {
         self.input.update(cx, |input, _cx| {
             input.last_layout = Some(line);
             input.last_bounds = Some(bounds);
+            input.scroll = scroll;
         });
     }
 }
@@ -902,6 +916,7 @@ pub fn field_frame(input: &Entity<TextInput>, leading: Option<&'static str>, win
         .text_size(px(13.))
         .children(leading.map(|path| crate::kit::icon(path, 14., palette.text_subtle)))
         .child(input.clone())
+        .children(focused.then(crate::kit::reveal))
 }
 
 #[cfg(any(test, feature = "selfcheck"))]
@@ -1034,6 +1049,26 @@ mod secret_tests {
             assert_eq!(secret.len(), sgd_workspace::secret::SECRET_CAPACITY);
             assert_eq!(secret.expose().as_ptr(), before);
         });
+    }
+
+    #[sgd_selfcheck_macros::view_test]
+    fn the_caret_of_a_text_longer_than_the_field_stays_in_sight(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx, false);
+        cx.simulate_input(&"a long folder name/".repeat(40));
+        let caret = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            input.read_with(cx, |input, _| {
+                let line = input.last_layout.as_ref().unwrap();
+                let at = line.x_for_index(input.cursor_offset()) - input.scroll;
+                (at, input.scroll, input.last_bounds.unwrap().size.width)
+            })
+        };
+        let (at, scroll, width) = caret(cx);
+        assert!(scroll > px(0.), "the line did not move");
+        assert!(at >= px(0.) && at <= width, "the caret is at {at:?} of {width:?}");
+        cx.simulate_keystrokes("home");
+        let (at, scroll, _) = caret(cx);
+        assert_eq!((at, scroll), (px(0.), px(0.)));
     }
 
     #[sgd_selfcheck_macros::view_test]

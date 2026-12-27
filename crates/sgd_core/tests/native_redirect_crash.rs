@@ -96,8 +96,12 @@ impl sgd_core::CredentialStore for NoSignIns {
     fn find(&self, _: &str) -> Result<Option<sgd_core::StoredCredential>, String> {
         Ok(None)
     }
-    fn list(&self, _: &str) -> Result<Vec<(String, sgd_core::StoredCredential)>, String> {
+    fn names(&self, _: &str) -> Result<Vec<(String, String)>, String> {
         Ok(Vec::new())
+    }
+
+    fn read(&self, _: &str, _: &str) -> Result<Option<sgd_core::StoredCredential>, String> {
+        Ok(None)
     }
 }
 

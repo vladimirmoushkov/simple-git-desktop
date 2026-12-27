@@ -12,6 +12,8 @@ pub struct ConfirmationDialog {
     pub target: Option<SharedString>,
     /// A second thing to say, with its own list under it.
     pub also: Option<(SharedString, SharedString)>,
+    /// The second list with its paths whole, where it names them shorter: its tooltip.
+    pub also_whole: Option<SharedString>,
     /// What the message has to say is still being read: the action waits for it.
     pub waiting: bool,
 }
@@ -27,7 +29,7 @@ impl ConfirmationDialog {
         let mut state = DialogState::new(title);
         state.primary_text = primary_text.into();
         state.destructive = destructive;
-        Self { state, message: message.into(), target, also: None, waiting: false }
+        Self { state, message: message.into(), target, also: None, also_whole: None, waiting: false }
     }
 
     pub fn has_target(&self) -> bool {

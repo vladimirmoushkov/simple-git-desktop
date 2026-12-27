@@ -51,6 +51,10 @@ them); the C# app stays at 0.34.3 and gets no further release.
   (dropping cancels) plus a generation number; a result is applied in `this.update(cx, ...)` right after
   `sgd_workspace::latency::draw_main_soon()`, so it is drawn at once instead of at the next vsync tick. Pure rules
   and formatting are plain functions.
+- The task that ends a tracked operation is never owned by a dialog, a menu or a view: such an owner can go while the
+  operation runs, its task is dropped with it, and the operation then never ends (writing and closing the window stay
+  blocked). Let the work run detached and let the owner only wait for its result (`run_clone`, Repository settings'
+  `run_work`). Ending the operation before a stored task is replaced or dropped is the other way (the list reads).
 - Architecture rules from AGENTS.md carry over unchanged: nothing blocks the UI thread; caches are bounded; writes go
   through the operation tracker and re-check `same_checkout` / `can_still_write` after a dialog; dialogs open in the
   same frame (load behind them); commands carry a label, tooltip and gesture; OS code sits behind traits; the update

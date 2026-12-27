@@ -308,29 +308,28 @@ fn add_tree(hash: &mut Fnv, root: &Path) {
     }
     let mut entries: Vec<(String, Look)> = Vec::new();
     let mut reads = READS_IN_A_TREE;
-    collect_files(root, root, SystemTime::now(), &mut reads, &mut entries);
+    collect_files(root, SystemTime::now(), &mut reads, &mut entries);
     entries.sort_by(|left, right| left.0.cmp(&right.0));
     for (name, look) in entries {
         hash.add(&name).add_look(&look);
     }
 }
 
-fn collect_files(
-    root: &Path,
-    directory: &Path,
-    begun: SystemTime,
-    reads: &mut usize,
-    entries: &mut Vec<(String, Look)>,
-) {
-    let Ok(read) = std::fs::read_dir(directory) else { return };
-    for entry in read.flatten() {
-        let path = entry.path();
-        let Ok(metadata) = std::fs::metadata(&path) else { continue };
-        if metadata.is_dir() {
-            collect_files(root, &path, begun, reads, entries);
-        } else {
-            let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
-            entries.push((relative, Look::at(&path, &metadata, begun, reads)));
+/// Every file below `root`, with its path from there. (The folders are a list, and no function that calls itself: they can
+/// be as deep as a path is long, and a stack is small.)
+fn collect_files(root: &Path, begun: SystemTime, reads: &mut usize, entries: &mut Vec<(String, Look)>) {
+    let mut left = vec![root.to_path_buf()];
+    while let Some(directory) = left.pop() {
+        let Ok(read) = std::fs::read_dir(directory) else { continue };
+        for entry in read.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = std::fs::metadata(&path) else { continue };
+            if metadata.is_dir() {
+                left.push(path);
+            } else {
+                let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
+                entries.push((relative, Look::at(&path, &metadata, begun, reads)));
+            }
         }
     }
 }

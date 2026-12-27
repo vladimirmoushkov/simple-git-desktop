@@ -18,7 +18,7 @@ use std::path::Path;
 const GITLINK: u32 = 0o160000;
 
 pub(super) const EXTENDED: u16 = 0x4000;
-pub(super) const SKIP_WORKTREE: u16 = 0x4000;
+pub(crate) const SKIP_WORKTREE: u16 = 0x4000;
 
 /// Refuses while a link stands in the place of a folder above a left-out file and something behind it has the file's
 /// name. Git follows such a link, takes the file for one that is there again and shows it as deleted; here a link is
@@ -203,8 +203,6 @@ impl Border {
         }
         let mut open = Open::new(changes);
         let mut in_order = InOrder::new(&rules);
-        // the bits that the index file has, read when a submodule outside asks for them
-        let mut before: Option<Index> = None;
         for entry in txn
             .index
             .views()
@@ -261,16 +259,8 @@ impl Border {
                     }
                 },
                 (false, false) if entry.mode() == GITLINK && holds_something(&workdir.join(path)) => {
-                    // the folder of a submodule stays with all it holds; the entry has the bit when it had it in the file
-                    if before.is_none() {
-                        let ids = super::format_of(&txn.repo)?;
-                        before = Some(ids.open_index(txn.index_path()).map_err(|error| super::fatal(&error))?);
-                    }
-                    let had_bit = before
-                        .as_ref()
-                        .and_then(|index| exact_entry(index, path))
-                        .is_some_and(|entry| entry.flags_extended & SKIP_WORKTREE != 0);
-                    border.settled.push((path.to_string(), target, had_bit));
+                    // the folder of a submodule stays with all it holds, and the entry has the bit all the same
+                    border.settled.push((path.to_string(), target, true));
                 }
                 (false, false) => {
                     border.changes.push(Change { path: path.to_string(), old: Some(now), new: None });
@@ -349,12 +339,12 @@ impl Border {
     }
 
     /// The entries that the move changes without a look at the disk, with what each becomes.
-    pub(super) fn outside(&self) -> Vec<(String, Option<Target>)> {
+    pub(crate) fn outside(&self) -> Vec<(String, Option<Target>)> {
         self.settled.iter().map(|(path, target, _)| (path.clone(), *target)).collect()
     }
 
     /// What the move does to files.
-    pub(super) fn changes(&self) -> &[Change] {
+    pub(crate) fn changes(&self) -> &[Change] {
         &self.changes
     }
 

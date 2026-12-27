@@ -345,10 +345,10 @@ struct NativeWorktree {
     head_ref: Option<String>,
 }
 
-/// `git worktree list --porcelain -z` (builtin/worktree.c, worktree.c): the main worktree first, then the linked
-/// ones with a readable gitdir file, sorted by path with core.ignorecase's rule; prunable when the recorded location
-/// no longer exists (unless locked). None for anything unusual of the repository itself; a linked worktree that cannot be
-/// read is listed as far as it can be (see [`linked_worktree`]). C#: `ReadWorktrees`.
+/// `git worktree list --porcelain -z`: the main worktree first, then the linked ones with a readable gitdir file,
+/// sorted by path with core.ignorecase's rule; prunable when the recorded location no longer exists (unless locked).
+/// None for anything unusual of the repository itself; a linked worktree that cannot be read is listed as far as it can
+/// be (see [`linked_worktree`]). C#: `ReadWorktrees`.
 fn read_worktrees(repo: &Repository, location: &RepositoryLocation, config: &Config) -> Option<Vec<NativeWorktree>> {
     let common = real_path(Path::new(location.common_directory.to_string_lossy().trim_end_matches(['\\', '/'])));
     let bare = config.get_bool("core.bare").ok() == Some(true);

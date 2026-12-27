@@ -201,8 +201,12 @@ impl CredentialStore for Saved {
         Ok(Some(StoredCredential { username: "alice".to_string(), secret: "saved".to_string() }))
     }
 
-    fn list(&self, _: &str) -> Result<Vec<(String, StoredCredential)>, String> {
+    fn names(&self, _: &str) -> Result<Vec<(String, String)>, String> {
         Ok(Vec::new())
+    }
+
+    fn read(&self, _: &str, _: &str) -> Result<Option<StoredCredential>, String> {
+        Ok(None)
     }
 }
 

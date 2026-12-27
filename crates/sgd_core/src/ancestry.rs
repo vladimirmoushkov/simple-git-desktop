@@ -166,6 +166,13 @@ impl<'r> Forward<'r> {
 
 impl<'r> Ancestry<'r> {
     pub(crate) fn open(repo: &'r Repository, stop: &'r dyn Stop) -> Result<Ancestry<'r>> {
+        let config =
+            config_value::as_they_are(repo).map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+        Ancestry::open_with(repo, &config, stop)
+    }
+
+    /// [`Ancestry::open`] for a caller that has a snapshot of the settings.
+    pub(crate) fn open_with(repo: &'r Repository, config: &git2::Config, stop: &'r dyn Stop) -> Result<Ancestry<'r>> {
         let fatal = |error: git2::Error| git_error(format!("fatal: {}", error.message()), 128);
         let common = repo.commondir();
         let mut walk = Ancestry {
@@ -188,9 +195,8 @@ impl<'r> Ancestry<'r> {
             steps: 0,
             single: 0,
         };
-        let config = repo.config().and_then(|mut config| config.snapshot()).map_err(fatal)?;
         // (with a value that says neither yes nor no the replacements count, and the graph is not used)
-        if !matches!(config_value::flag(&config, "core.usereplacerefs"), Ok(Some(false))) {
+        if !matches!(config_value::flag(config, "core.usereplacerefs"), Ok(Some(false))) {
             let replacements = crate::ref_store::branches_below(repo, &["refs/replace/"])
                 .ok_or_else(|| git_error("fatal: the replaced objects (refs/replace) could not be read", 128))?;
             for (name, target) in replacements {
@@ -205,7 +211,7 @@ impl<'r> Ancestry<'r> {
         walk.read_grafts(&common.join("shallow"), true)?;
         if walk.replaced.is_empty() && walk.grafts.is_empty() {
             // (Git, too, does not use the graph where a commit has other parents than it was written with)
-            if matches!(config_value::flag(&config, "core.commitgraph"), Ok(None | Some(true)))
+            if matches!(config_value::flag(config, "core.commitgraph"), Ok(None | Some(true)))
                 && let Some(graph) =
                     CommitGraph::open(&walk.objects).filter(|graph| graph.hash_len() == walk.format.raw_len())
             {

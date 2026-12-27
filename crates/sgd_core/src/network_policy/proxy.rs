@@ -1,6 +1,6 @@
-//! Which proxy a connection uses, read as Git reads it (`http.c`, `urlmatch.c`, `connect.c`) and libcurl's `no_proxy`.
-//! libgit2 is given the answer and never looks for a proxy by itself: it reads fewer of the settings, and where it cannot
-//! use a value it may connect directly.
+//! Which proxy a connection uses, read as Git reads it (`http.proxy` and `http.<url>.*` of git-config(1)) and libcurl's
+//! `no_proxy`. libgit2 is given the answer and never looks for a proxy by itself: it reads fewer of the settings, and
+//! where it cannot use a value it may connect directly.
 //!
 //! **A proxy that is set and cannot be used is a refusal that names the setting, never a direct connection**: that would
 //! show the address, and perhaps a sign-in, to a network the person wanted to avoid.
@@ -132,7 +132,7 @@ fn proxy_of_the_environment(git: &Git, encrypted: bool) -> Result<Option<Found>>
     Ok(None)
 }
 
-/// A proxy's address in parts, as Git splits it (`credential_from_url`).
+/// A proxy's address in parts, as Git splits it.
 struct Parts<'a> {
     scheme: &'a str,
     /// The user name and the password, decoded.

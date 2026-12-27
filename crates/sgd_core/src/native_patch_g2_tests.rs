@@ -42,8 +42,9 @@ fn a_setting_without_a_value_is_true() {
     unstaged(&repo, "a bare core.autocrlf", &repo.request(DiffKind::Worktree, "tracked.txt"), Expect::Match);
 }
 
-/// `has_crlf_in_index` is "the index blob has CRLF and does not look binary", not "has a CR": a blob that looks binary
-/// (here a control character, and UTF-16 text) does not stop the conversion of the working file's line endings.
+/// What stops a conversion is an index blob that has CRLF and does not look binary, not one that has a CR: a blob that
+/// looks binary (here a control character, and UTF-16 text) does not stop the conversion of the working file's line
+/// endings.
 #[test]
 fn a_binary_looking_index_blob_does_not_stop_the_conversion() {
     let repo = Repo::new("index-blob-binary");

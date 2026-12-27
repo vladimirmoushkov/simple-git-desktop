@@ -10,7 +10,7 @@
 //!   `apply` takes at each of its deletes.
 //!   Outside Windows the folders on the way are held open and every delete is made by name below the last of them
 //!   (`held_walk`): the look compares what each folder is, and a folder that is exchanged after it leads nowhere else.
-//! - A **link** (a symbolic link, a junction, any other reparse point) is removed as a link: the target is not opened.
+//! - A **link** (a symbolic link, a junction) is removed as a link: the target is not opened.
 //!   A **folder** is emptied entry by entry, each entry looked at without following links, so nothing inside a folder
 //!   is reached through a link; a folder goes only when everything in it did.
 //! - What cannot be removed (held open by another program, denied, read-only that cannot be cleared, a folder that
@@ -31,6 +31,7 @@
 use super::worktree_writer::HELD_OPEN;
 #[cfg(windows)]
 use super::worktree_writer::clear_readonly;
+use crate::links::is_link;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -74,7 +75,7 @@ pub fn remove_untracked_in(workdir: &Path, paths: &[PathBuf], identity: Option<&
     // A working folder that is itself a link (a junction put under its name after the caller looked at it) is not
     // somewhere to delete in: canonicalizing it below would make its target the root, and every listed name there
     // would go. The caller's own path is looked at before it is resolved.
-    if std::fs::symlink_metadata(workdir).is_ok_and(|meta| super::worktree_writer::is_link(&meta, workdir)) {
+    if std::fs::symlink_metadata(workdir).is_ok_and(|meta| is_link(&meta)) {
         return Removal {
             removed: Vec::new(),
             notices: paths
@@ -268,7 +269,7 @@ fn verified_folder(
         }
         current.push(part);
         match std::fs::symlink_metadata(wide(&current)) {
-            Ok(meta) if link_like(&meta) => {
+            Ok(meta) if is_link(&meta) => {
                 return Err(vec![format!(
                     "{rel} was left as it is ({} is a link, which is not followed)",
                     shown(workdir, &current)
@@ -327,7 +328,7 @@ fn delete_entry(root: &Path, parent: &Folder, name: &OsStr, rel: &str, notes: &m
             return false;
         }
     };
-    let removed = if link_like(&meta) {
+    let removed = if is_link(&meta) {
         // the link itself: never its target
         std::fs::remove_file(&path).or_else(|first| std::fs::remove_dir(&path).map_err(|_| first))
     } else if meta.is_dir() {
@@ -562,7 +563,7 @@ impl Pin {
 /// Opens `path` as a folder to hold, without following a reparse point, and looks at what was opened.
 #[cfg(windows)]
 fn pin_folder(path: &Path, rel: &str, notes: &mut Notes) -> Pin {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::fs::OpenOptionsExt;
     let opened = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(3) // read | write: no delete, so the folder cannot be moved or replaced while it is held
@@ -578,11 +579,15 @@ fn pin_folder(path: &Path, rel: &str, notes: &mut Notes) -> Pin {
             return Pin::Failed;
         }
     };
-    let attributes = file.metadata().map(|meta| meta.file_attributes()).unwrap_or(0);
-    if attributes & 0x400 != 0 || attributes & 0x10 == 0 {
-        return Pin::Link;
+    match file.metadata() {
+        Ok(meta) if meta.is_dir() => Pin::Held(file),
+        // a link, or a file by now
+        Ok(_) => Pin::Link,
+        Err(error) => {
+            notes.add(format!("{rel} could not be looked at ({}) and was left as it is", reason(&error)));
+            Pin::Failed
+        }
     }
-    Pin::Held(file)
 }
 
 /// Empties the pinned folder `pin` (at `path`), then removes it.
@@ -618,7 +623,7 @@ fn empty_pinned(
         };
         // the listing's own answer (on Windows it comes with the names, nothing is looked at again)
         let kind = match entry.metadata() {
-            Ok(meta) if link_like(&meta) => Kind::Link,
+            Ok(meta) if is_link(&meta) => Kind::Link,
             Ok(meta) if meta.is_dir() || meta.file_attributes() & 0x10 != 0 => Kind::Folder,
             Ok(_) => Kind::File,
             Err(error) => {
@@ -712,7 +717,7 @@ fn empty_pinned(
 #[cfg(windows)]
 fn remove_what_it_became(anchor: &Rc<Anchor>, path: &Path, rel: &str, lines: Vec<String>, notes: &mut Notes) -> bool {
     match std::fs::symlink_metadata(wide(path)) {
-        Ok(meta) if link_like(&meta) => return remove_kind(path, Kind::Link, rel, notes),
+        Ok(meta) if is_link(&meta) => return remove_kind(path, Kind::Link, rel, notes),
         Ok(meta) if meta.is_dir() => {}
         _ => {
             lines.into_iter().for_each(|line| notes.add(line));
@@ -855,18 +860,6 @@ fn remove_file(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// A link of any kind: a symbolic link, a junction or another reparse point.
-#[cfg(windows)]
-fn link_like(meta: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0
-}
-
-#[cfg(not(windows))]
-fn link_like(meta: &std::fs::Metadata) -> bool {
-    meta.file_type().is_symlink()
-}
-
 fn shown(workdir: &Path, path: &Path) -> String {
     path.strip_prefix(workdir).unwrap_or(path).to_string_lossy().replace('\\', "/")
 }
@@ -975,11 +968,7 @@ mod pin_tests {
         std::fs::create_dir_all(&leaf).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         let held = hold(&leaf).expect("open the leaf");
-        {
-            use std::os::windows::fs::MetadataExt;
-            let attributes = held.metadata().unwrap().file_attributes();
-            assert!(attributes & 0x10 != 0 && attributes & 0x400 == 0, "a directory, not a reparse point");
-        }
+        assert!(held.metadata().unwrap().is_dir(), "a folder, not a link");
         for (what, folder) in [("the held folder", &leaf), ("its parent", &mid), ("its parent's parent", &top)] {
             let moved = base.join(format!("moved-{}", what.len()));
             assert!(std::fs::rename(folder, &moved).is_err(), "{what} can be renamed while the leaf is held");

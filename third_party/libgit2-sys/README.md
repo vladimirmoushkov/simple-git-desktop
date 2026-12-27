@@ -8614,7 +8614,8 @@ Otherwise it gets a new one, as before: after a hook that took its time, or afte
 
 Nothing pushed is sent again. `http_stream_write` repeats a request that failed on a used connection only when it asks for
 objects; before this patch a push never came there. When a server closes the connection just after that look, the push fails,
-where a new connection would have worked: as "may have reached the remote" once a part of the pack was sent. That is the price.
+where a new connection would have worked: as "may have reached the remote" once a part of the pack was sent. That was the price;
+since patch 122 the engine reads the server's list then, and may send the push once more.
 
 A push of one object, median seconds of 11 rounds in turns, a line of 30 ms each way, Git 2.56.1 and the engine both reading
 the system's certificates and checking the server's (the load of the machine was 16 to 18). "Charged": the TCP handshake costs
@@ -28339,6 +28340,1283 @@ index a991d51c..37fbe31f 100644
  
  	return error;
  }
+```
+
+### 118. odb.c (asks whether a content is there, piece by piece, and makes its object young)
+
+A large file that is staged goes through a stream (`git_odb_open_wstream`), so that it is never held in memory. The stream compresses
+all of it, and only at its end looks whether the object is there already. To stage a large file a second time took as long as the
+first time. Git 2.56.1 hashes first and is much faster there, up to its `core.bigFileThreshold`.
+
+`git_odb_freshen_content` (new) takes the content from a callback, a megabyte at a time, hashes it as the database does (so a content
+made to collide is noticed) and gives the object a new time when it is there: its file or its pack. Nothing is written and nothing is
+kept. It answers "there" or "not there"; a content of another length than was announced, and an object that is there and cannot be
+given a new time, are "not there", and the caller writes the object as before. When the callback stops it, that is an error.
+
+No function that was there before has changed.
+
+Test: `cargo test -p sgd_core --test native_large_contents` (`a_large_content_that_is_there_is_not_compressed_again`, with SHA-1 and
+SHA-256, and the rows for a file that changes meanwhile and for Cancel).
+
+```diff
+diff --git a/libgit2/include/git2/odb.h b/libgit2/include/git2/odb.h
+index 4880f03d..103b9b38 100644
+--- a/libgit2/include/git2/odb.h
++++ b/libgit2/include/git2/odb.h
+@@ -369,6 +369,33 @@ GIT_EXTERN(int) git_odb_foreach(
+  */
+ GIT_EXTERN(int) git_odb_write(git_oid *out, git_odb *odb, const void *data, size_t len, git_object_t type);
+ 
++/**
++ * Simple Git Desktop: README.md, patch 118. Reads the content of an object
++ * from a callback, piece by piece. When the database has that object it is
++ * freshened. Nothing is written.
++ *
++ * @param out the id of the content
++ * @param found set to 1 when the object is there and was freshened, else 0;
++ *        also 0 when the content has another length than `size`
++ * @param db the object database
++ * @param size length of the content
++ * @param type type of the object
++ * @param read_cb fills the buffer and returns how much it gave: 0 at the
++ *        end, less than 0 to stop
++ * @param payload handed to `read_cb`
++ * @return 0, the negative answer of the callback, or an error code
++ */
++typedef int GIT_CALLBACK(git_odb_content_cb)(char *buffer, size_t len, void *payload);
++
++GIT_EXTERN(int) git_odb_freshen_content(
++	git_oid *out,
++	int *found,
++	git_odb *db,
++	git_object_size_t size,
++	git_object_t type,
++	git_odb_content_cb read_cb,
++	void *payload);
++
+ /**
+  * Open a stream to write an object into the ODB
+  *
+diff --git a/libgit2/src/libgit2/odb.c b/libgit2/src/libgit2/odb.c
+index cf8fba68..76a0bb54 100644
+--- a/libgit2/src/libgit2/odb.c
++++ b/libgit2/src/libgit2/odb.c
+@@ -1644,6 +1644,72 @@ static int hash_header(git_hash_ctx *ctx, git_object_size_t size, git_object_t t
+ 	return git_hash_update(ctx, header, hdrlen);
+ }
+ 
++/* Simple Git Desktop: README.md, patch 118 */
++int git_odb_freshen_content(
++	git_oid *out,
++	int *found,
++	git_odb *db,
++	git_object_size_t size,
++	git_object_t type,
++	git_odb_content_cb read_cb,
++	void *payload)
++{
++	const int piece = 1024 * 1024;
++	git_object_size_t total = 0;
++	git_hash_ctx ctx;
++	char *buffer;
++	int got, error;
++
++	GIT_ASSERT_ARG(out);
++	GIT_ASSERT_ARG(found);
++	GIT_ASSERT_ARG(db);
++	GIT_ASSERT_ARG(read_cb);
++
++	*found = 0;
++
++	buffer = git__malloc(piece);
++	GIT_ERROR_CHECK_ALLOC(buffer);
++
++	if ((error = git_hash_ctx_init(&ctx, git_oid_algorithm(db->options.oid_type))) < 0) {
++		git__free(buffer);
++		return error;
++	}
++
++	if ((error = hash_header(&ctx, size, type)) < 0)
++		goto done;
++
++	while ((got = read_cb(buffer, piece, payload)) > 0) {
++		if (got > piece) {
++			git_error_set(GIT_ERROR_INVALID, "more content than was asked for");
++			error = -1;
++			goto done;
++		}
++		if ((error = git_hash_update(&ctx, buffer, got)) < 0)
++			goto done;
++		total += got;
++		if (total > size)
++			break;
++	}
++
++	if (got < 0) {
++		error = git_error_set_after_callback_function(got, "git_odb_freshen_content");
++		goto done;
++	}
++
++	memset(out, 0, sizeof(git_oid));
++	if ((error = git_hash_final(out->id, &ctx)) < 0)
++		goto done;
++	out->type = db->options.oid_type;
++
++	if (total == size)
++		*found = git_odb__freshen(db, out) > 0;
++
++done:
++	git_hash_ctx_cleanup(&ctx);
++	git__free(buffer);
++	return error;
++}
++
+ int git_odb_open_wstream(
+ 	git_odb_stream **stream, git_odb *db, git_object_size_t size, git_object_t type)
+ {
+```
+
+### 119. index.c, util/filebuf.c, util/filebuf.h and lib.rs (an index is made in memory, with its checksum beside it)
+
+Writing an index put 8 KiB at a time into the file and into the checksum, one after the other. `git_index__write_into` makes the
+whole file in a block of memory that the caller lends. A thread makes the checksum of the part that is there already, while the
+calling thread goes on with the entries and then writes the file. The caller has the bytes of the file afterwards and need not read it
+back. `git_index_write` and the other callers of an index writer do what they did.
+
+- The block is asked for once, with a size that no index file can exceed (`size_of_file`). Without it (no memory) the file is written
+  piece by piece as before, and the caller is told that there are no bytes. An index that did not fit would be an error, not a file.
+- The thread only reads what it was told of (`block_tell`), and nothing before that point is changed any more. Every way out waits for
+  it (`block_end`): the block is the caller's.
+- The threads are those of patch 93: a file under 256 KiB has none, and where none can be started the calling thread makes the
+  checksum itself. The checksum is that of patch 63.
+- The file is written in pieces of 1 MiB. A write that fails, the close and the rename are reported as before (patch 100), and the
+  lock file goes.
+
+Tests: `cargo test -p sgd_core --test native_index_names`: `an_index_made_in_memory_first_is_the_file_that_was_always_written` compares
+the two ways byte by byte (both formats, versions 2, 3 and 4, with extensions, with and without a thread), and
+`without_memory_the_index_is_the_old_file_or_the_new_one` refuses each piece of memory in turn. The diff is on top of patches 93, 100
+and 111.
+
+```diff
+diff --git a/lib.rs b/lib.rs
+index ea6c8c0b..0ef6f3bc 100644
+--- a/lib.rs
++++ b/lib.rs
+@@ -3775,6 +3775,13 @@ extern "C" {
+         buffer: *const c_char,
+         len: size_t,
+     ) -> c_int;
++    // Simple Git Desktop: defined in index.c; see README.md, section 119.
++    pub fn git_index__write_into(
++        index: *mut git_index,
++        room: Option<extern "C" fn(size: size_t, payload: *mut c_void) -> *mut c_void>,
++        payload: *mut c_void,
++        written: *mut size_t,
++    ) -> c_int;
+     // Simple Git Desktop: defined in index.c; see README.md, section 70.
+     pub fn git_index__read_buffer(index: *mut git_index, buffer: *const c_char, len: size_t) -> c_int;
+     pub fn git_index__set_path(index: *mut git_index, path: *const c_char, moved: c_int) -> c_int;
+diff --git a/libgit2/src/libgit2/index.c b/libgit2/src/libgit2/index.c
+index 89544110..f9b6c9ae 100644
+--- a/libgit2/src/libgit2/index.c
++++ b/libgit2/src/libgit2/index.c
+@@ -139,7 +139,8 @@ static int read_header(struct index_header *dest, const void *buffer);
+ 
+ static int parse_index(git_index *index, const char *buffer, size_t buffer_size);
+ static bool is_index_extended(git_index *index);
+-static int write_index(unsigned char checksum[GIT_HASH_MAX_SIZE], size_t *checksum_size, git_index *index, git_filebuf *file);
++struct index_block;
++static int write_index(unsigned char checksum[GIT_HASH_MAX_SIZE], size_t *checksum_size, git_index *index, git_filebuf *file, struct index_block *block);
+ 
+ static void index_entry_free(git_index_entry *entry);
+ static void index_entry_reuc_free(git_index_reuc_entry *reuc);
+@@ -981,6 +982,12 @@ int git_index_set_version(git_index *index, unsigned int version)
+ 	return 0;
+ }
+ 
++static int indexwriter_commit(
++	git_indexwriter *writer,
++	void *(*room)(size_t size, void *payload),
++	void *payload,
++	size_t *written);
++
+ int git_index_write(git_index *index)
+ {
+ 	git_indexwriter writer = GIT_INDEXWRITER_INIT;
+@@ -999,6 +1006,33 @@ int git_index_write(git_index *index)
+ 	return error;
+ }
+ 
++/*
++ * Simple Git Desktop: git_index_write, which leaves the bytes of the file in a
++ * block of the caller. See third_party/libgit2-sys/README.md, patch 119.
++ */
++int git_index__write_into(
++	git_index *index,
++	void *(*room)(size_t size, void *payload),
++	void *payload,
++	size_t *written)
++{
++	git_indexwriter writer = GIT_INDEXWRITER_INIT;
++	int error;
++
++	*written = 0;
++
++	if ((error = truncate_racily_clean(index)) == GIT_EMATCHLIMIT)
++		return error;
++
++	if ((error = git_indexwriter_init(&writer, index)) == 0 &&
++	    (error = indexwriter_commit(&writer, room, payload, written)) == 0)
++		index->dirty = 0;
++
++	git_indexwriter_cleanup(&writer);
++
++	return error;
++}
++
+ bool git_index__optional_locks_enabled(git_repository *repo)
+ {
+ 	git_str value = GIT_STR_INIT;
+@@ -3291,7 +3325,7 @@ static void *checksum_work(void *payload)
+ 	return NULL;
+ }
+ 
+-static bool checksum_thread(struct index_checksum *sum)
++static bool start_checksum_thread(git_thread *thread, void *(*work)(void *), void *payload)
+ {
+ 	if (git_index__checksum_threads_to_be_had <= 0)
+ 		return false;
+@@ -3299,7 +3333,7 @@ static bool checksum_thread(struct index_checksum *sum)
+ 	if (git_index__checksum_threads_to_be_had != INT_MAX)
+ 		git_index__checksum_threads_to_be_had--;
+ 
+-	return git_thread_create(&sum->thread, checksum_work, sum) == 0;
++	return git_thread_create(thread, work, payload) == 0;
+ }
+ #endif
+ 
+@@ -3309,7 +3343,7 @@ static void checksum_begin(struct index_checksum *sum)
+ 
+ #ifdef GIT_THREADS
+ 	if (sum->size >= git_index__checksum_thread_from &&
+-	    checksum_thread(sum)) {
++	    start_checksum_thread(&sum->thread, checksum_work, sum)) {
+ 		sum->in_thread = true;
+ 		return;
+ 	}
+@@ -3511,6 +3545,137 @@ static bool is_index_extended(git_index *index)
+ 	return (extended > 0);
+ }
+ 
++/*
++ * Simple Git Desktop: an index file that is made in a block of the caller, and
++ * the checksum of it, which a thread makes of the part that is there already.
++ * See third_party/libgit2-sys/README.md, patch 119. The thread only reads what
++ * it was told of, and nothing before that point is changed any more.
++ */
++struct index_block {
++	const unsigned char *bytes;
++	size_t told;
++	git_hash_algorithm_t algorithm;
++	git_hash_ctx digest;
++	unsigned char value[GIT_HASH_MAX_SIZE];
++	int error;
++#ifdef GIT_THREADS
++	git_thread thread;
++	git_mutex lock;
++	git_cond more;
++#endif
++	size_t ready;
++	bool ended;
++	bool in_thread;
++	bool is_over;
++};
++
++/* The thread is told of parts of this size. */
++#define BLOCK_PART (256 * 1024)
++
++#ifdef GIT_THREADS
++static void *block_work(void *payload)
++{
++	struct index_block *block = payload;
++	size_t done = 0, ready;
++	bool ended;
++
++	do {
++		git_mutex_lock(&block->lock);
++		while (block->ready == done && !block->ended)
++			git_cond_wait(&block->more, &block->lock);
++		ready = block->ready;
++		ended = block->ended;
++		git_mutex_unlock(&block->lock);
++
++		if (!block->error)
++			block->error = git_hash_update(&block->digest, block->bytes + done, ready - done);
++		done = ready;
++	} while (!ended);
++
++	if (!block->error)
++		block->error = git_hash_final(block->value, &block->digest);
++
++	return NULL;
++}
++
++static bool block_thread(struct index_block *block)
++{
++	if (git_mutex_init(&block->lock) != 0)
++		return false;
++
++	if (git_cond_init(&block->more) != 0) {
++		git_mutex_free(&block->lock);
++		return false;
++	}
++
++	if (start_checksum_thread(&block->thread, block_work, block))
++		return true;
++
++	git_cond_free(&block->more);
++	git_mutex_free(&block->lock);
++	return false;
++}
++#endif
++
++static int block_begin(struct index_block *block, const void *bytes, size_t size, git_hash_algorithm_t algorithm)
++{
++	memset(block, 0, sizeof(*block));
++	block->bytes = bytes;
++	block->algorithm = algorithm;
++
++	if (git_hash_ctx_init(&block->digest, algorithm) < 0)
++		return -1;
++
++#ifdef GIT_THREADS
++	block->in_thread = size >= git_index__checksum_thread_from && block_thread(block);
++#else
++	GIT_UNUSED(size);
++#endif
++	return 0;
++}
++
++/* The first `ready` bytes are as they stay. */
++static void block_tell(struct index_block *block, size_t ready, bool ended)
++{
++	if (!block->in_thread) {
++		if (!block->error)
++			block->error = git_hash_update(&block->digest, block->bytes + block->told, ready - block->told);
++		if (ended && !block->error)
++			block->error = git_hash_final(block->value, &block->digest);
++	} else {
++#ifdef GIT_THREADS
++		git_mutex_lock(&block->lock);
++		block->ready = ready;
++		block->ended = ended;
++		git_cond_signal(&block->more);
++		git_mutex_unlock(&block->lock);
++#endif
++	}
++
++	block->told = ready;
++}
++
++/* Waits for the thread, if there is one. To be called on every way out. */
++static int block_end(struct index_block *block)
++{
++	block->is_over = true;
++
++#ifdef GIT_THREADS
++	if (block->in_thread) {
++		if (!block->ended)
++			block_tell(block, block->told, true);
++		git_thread_join(&block->thread, NULL);
++		git_cond_free(&block->more);
++		git_mutex_free(&block->lock);
++		block->in_thread = false;
++	}
++#endif
++	git_hash_ctx_cleanup(&block->digest);
++
++	/* (what went wrong is told in the thread it went wrong in) */
++	return block->error ? git_hash_buf(block->value, block->bytes, block->told, block->algorithm) : 0;
++}
++
+ static int write_disk_entry(
+ 	git_index *index,
+ 	git_filebuf *file,
+@@ -3666,7 +3831,7 @@ static int write_disk_entry(
+ 	return 0;
+ }
+ 
+-static int write_entries(git_index *index, git_filebuf *file)
++static int write_entries(git_index *index, git_filebuf *file, struct index_block *block)
+ {
+ 	int error = 0;
+ 	size_t i;
+@@ -3694,6 +3859,8 @@ static int write_entries(git_index *index, git_filebuf *file)
+ 			break;
+ 		if (index->version >= INDEX_VERSION_NUMBER_COMP)
+ 			last = entry->path;
++		if (block && file->buf_pos - block->told >= BLOCK_PART)
++			block_tell(block, file->buf_pos, false);
+ 	}
+ 
+ done:
+@@ -3856,7 +4023,8 @@ static int write_index(
+ 	unsigned char checksum[GIT_HASH_MAX_SIZE],
+ 	size_t *checksum_size,
+ 	git_index *index,
+-	git_filebuf *file)
++	git_filebuf *file,
++	struct index_block *block)
+ {
+ 	struct index_header header;
+ 	struct index_extension *ext;
+@@ -3885,7 +4053,7 @@ static int write_index(
+ 	if (git_filebuf_write(file, &header, sizeof(struct index_header)) < 0)
+ 		return -1;
+ 
+-	if (write_entries(index, file) < 0)
++	if (write_entries(index, file, block) < 0)
+ 		return -1;
+ 
+ 	/* write the tree cache extension */
+@@ -3908,12 +4076,28 @@ static int write_index(
+ 			return -1;
+ 	}
+ 
+-	/* get out the hash for all the contents we've appended to the file */
+-	git_filebuf_hash(checksum, file);
++	if (block) {
++		/* Simple Git Desktop: README.md, patch 119. The thread has the last part while the file is written */
++		size_t size = file->buf_pos;
+ 
+-	/* write it at the end of the file */
+-	if (git_filebuf_write(file, checksum, *checksum_size) < 0)
+-		return -1;
++		block_tell(block, size, true);
++
++		if (git_filebuf_write_lent(file, file->buffer, size) < 0 || block_end(block) < 0)
++			return -1;
++
++		memcpy(checksum, block->value, *checksum_size);
++
++		if (git_filebuf_write(file, checksum, *checksum_size) < 0 ||
++		    git_filebuf_write_lent(file, checksum, *checksum_size) < 0)
++			return -1;
++	} else {
++		/* get out the hash for all the contents we've appended to the file */
++		git_filebuf_hash(checksum, file);
++
++		/* write it at the end of the file */
++		if (git_filebuf_write(file, checksum, *checksum_size) < 0)
++			return -1;
++	}
+ 
+ 	/* file entries are no longer up to date */
+ 	clear_uptodate(index);
+@@ -3921,6 +4105,50 @@ static int write_index(
+ 	return 0;
+ }
+ 
++/*
++ * Simple Git Desktop: README.md, patch 119. At least the size that the file of
++ * `index` will have, or 0 when that cannot be told.
++ */
++static size_t size_of_file(git_index *index)
++{
++	size_t fixed = index->oid_type == GIT_OID_SHA1 ?
++		offsetof(index_entry_long_sha1, path) : offsetof(index_entry_long_sha256, path);
++	size_t size = INDEX_HEADER_SIZE + GIT_HASH_MAX_SIZE + 1, i;
++	const git_index_entry *entry;
++	const git_index_name_entry *name;
++	const git_index_reuc_entry *reuc;
++	const struct index_extension *ext;
++	git_str tree = GIT_STR_INIT;
++
++	/* (up to 8 zeros after a path, or up to 10 bytes of a number before it and one zero) */
++	git_vector_foreach(&index->entries, i, entry)
++		size += fixed + ((const struct entry_internal *)entry)->pathlen + 11;
++
++	if (index->tree != NULL) {
++		if (git_tree_cache_write(&tree, index->tree) < 0) {
++			git_error_clear();
++			git_str_dispose(&tree);
++			return 0;
++		}
++		size += sizeof(struct index_extension_header) + tree.size;
++		git_str_dispose(&tree);
++	}
++
++	size += 2 * sizeof(struct index_extension_header);
++	git_vector_foreach(&index->names, i, name)
++		size += (name->ancestor ? strlen(name->ancestor) : 0) + (name->ours ? strlen(name->ours) : 0) +
++			(name->theirs ? strlen(name->theirs) : 0) + 3;
++
++	/* (three modes in octal digits and three names of objects) */
++	git_vector_foreach(&index->reuc, i, reuc)
++		size += strlen(reuc->path) + 1 + 3 * (12 + GIT_OID_MAX_SIZE);
++
++	git_vector_foreach(&index->extensions, i, ext)
++		size += sizeof(struct index_extension_header) + ext->header.extension_size;
++
++	return size;
++}
++
+ int git_index_entry_stage(const git_index_entry *entry)
+ {
+ 	return GIT_INDEX_ENTRY_STAGE(entry);
+@@ -4552,10 +4780,22 @@ int git_indexwriter_init_for_operation(
+ 	return 0;
+ }
+ 
+-int git_indexwriter_commit(git_indexwriter *writer)
++/*
++ * Simple Git Desktop: README.md, patch 119. With `room`, which gives a block of
++ * at least the size it is asked for or NULL, the file is made in that block, and
++ * `written` is how much of it was used. 0: there was no room, and the file was
++ * written piece by piece, as without `room`.
++ */
++static int indexwriter_commit(
++	git_indexwriter *writer,
++	void *(*room)(size_t size, void *payload),
++	void *payload,
++	size_t *written)
+ {
+ 	unsigned char checksum[GIT_HASH_MAX_SIZE];
+-	size_t checksum_size;
++	size_t checksum_size, size = 0, used = 0;
++	struct index_block block, *in_block = NULL;
++	void *bytes = NULL;
+ 	int error;
+ 
+ 	if (!writer->should_write)
+@@ -4564,14 +4804,41 @@ int git_indexwriter_commit(git_indexwriter *writer)
+ 	git_vector_sort(&writer->index->entries);
+ 	git_vector_sort(&writer->index->reuc);
+ 
+-	if ((error = write_index(checksum, &checksum_size, writer->index, &writer->file)) < 0) {
++	if (room && (size = size_of_file(writer->index)) > 0)
++		bytes = room(size, payload);
++
++	if (bytes) {
++		if ((error = block_begin(&block, bytes, size, checksum_algorithm(writer->index))) < 0) {
++			git_indexwriter_cleanup(writer);
++			return error;
++		}
++
++		in_block = &block;
++		git_hash_ctx_cleanup(&writer->file.digest);
++		writer->file.compute_digest = 0;
++		git_filebuf_lend(&writer->file, bytes, size);
++	}
++
++	if ((error = write_index(checksum, &checksum_size, writer->index, &writer->file, in_block)) < 0) {
++		/* (the thread reads the caller's block) */
++		if (in_block && !block.is_over)
++			(void)block_end(&block);
+ 		git_indexwriter_cleanup(writer);
+ 		return error;
+ 	}
+ 
++	if (in_block) {
++		/* (all of it is in the file already) */
++		used = writer->file.buf_pos;
++		writer->file.buf_pos = 0;
++	}
++
+ 	if ((error = git_filebuf_commit(&writer->file)) < 0)
+ 		return error;
+ 
++	if (written)
++		*written = used;
++
+ 	if ((error = git_futils_filestamp_check(
+ 		&writer->index->stamp, writer->index->index_file_path)) < 0) {
+ 		git_error_set(GIT_ERROR_OS, "could not read index timestamp");
+@@ -4588,6 +4855,11 @@ int git_indexwriter_commit(git_indexwriter *writer)
+ 	return 0;
+ }
+ 
++int git_indexwriter_commit(git_indexwriter *writer)
++{
++	return indexwriter_commit(writer, NULL, NULL, NULL);
++}
++
+ void git_indexwriter_cleanup(git_indexwriter *writer)
+ {
+ 	git_filebuf_cleanup(&writer->file);
+diff --git a/libgit2/src/util/filebuf.c b/libgit2/src/util/filebuf.c
+index 3b79a761..9f7a72ae 100644
+--- a/libgit2/src/util/filebuf.c
++++ b/libgit2/src/util/filebuf.c
+@@ -144,7 +144,7 @@ void git_filebuf_cleanup(git_filebuf *file)
+ 		file->compute_digest = 0;
+ 	}
+ 
+-	if (file->buffer)
++	if (file->buffer && !file->lent)
+ 		git__free(file->buffer);
+ 
+ 	/* use the presence of z_buf to decide if we need to deflateEnd */
+@@ -506,6 +506,49 @@ on_error:
+ 	return -1;
+ }
+ 
++/* Simple Git Desktop: README.md, patch 119 */
++void git_filebuf_lend(git_filebuf *file, void *block, size_t size)
++{
++	GIT_ASSERT_WITH_CLEANUP(!file->buf_pos && !file->z_buf, return);
++
++	if (!file->lent)
++		git__free(file->buffer);
++
++	file->buffer = block;
++	file->buf_size = size;
++	file->lent = true;
++}
++
++/* (a network folder of Windows can refuse a large block in one piece) */
++#define LENT_PIECE (1024 * 1024)
++
++int git_filebuf_write_lent(git_filebuf *file, const void *from, size_t len)
++{
++	const char *at = from;
++
++	ENSURE_BUF_OK(file);
++
++	while (len) {
++		size_t piece = min(len, LENT_PIECE);
++
++		if (p_write(file->fd, at, piece) < 0) {
++			write_failed(file);
++			return verify_last_error(file);
++		}
++
++		at += piece;
++		len -= piece;
++	}
++
++	return 0;
++}
++
++static int no_room_in_lent(git_filebuf *file)
++{
++	file->last_error = BUFERR_MEM;
++	return verify_last_error(file);
++}
++
+ GIT_INLINE(void) add_to_cache(git_filebuf *file, const void *buf, size_t len)
+ {
+ 	memcpy(file->buffer + file->buf_pos, buf, len);
+@@ -530,6 +573,9 @@ int git_filebuf_write(git_filebuf *file, const void *buff, size_t len)
+ 			return 0;
+ 		}
+ 
++		if (file->lent)
++			return no_room_in_lent(file);
++
+ 		add_to_cache(file, buf, space_left);
+ 		if (flush_buffer(file) < 0)
+ 			return -1;
+@@ -576,6 +622,9 @@ int git_filebuf_reserve(git_filebuf *file, void **buffer, size_t len)
+ 
+ 	ENSURE_BUF_OK(file);
+ 
++	if (file->lent && file->buf_size - file->buf_pos <= len)
++		return no_room_in_lent(file);
++
+ 	/* (an entry of an index is as long as its path) */
+ 	if (len > file->buf_size && grow_buffer(file, len) < 0)
+ 		return -1;
+diff --git a/libgit2/src/util/filebuf.h b/libgit2/src/util/filebuf.h
+index f745548f..34f3dfb0 100644
+--- a/libgit2/src/util/filebuf.h
++++ b/libgit2/src/util/filebuf.h
+@@ -51,6 +51,8 @@ struct git_filebuf {
+ 	bool created_lock;
+ 	bool did_rename;
+ 	bool do_not_buffer;
++	/* Simple Git Desktop: `buffer` is the caller's (README.md, patch 119) */
++	bool lent;
+ 	/* Simple Git Desktop: the system's reason for a write that failed (README.md, patch 100) */
+ 	int write_errno;
+ 	unsigned long write_os_error;
+@@ -92,6 +94,16 @@ struct git_filebuf {
+  */
+ int git_filebuf_write(git_filebuf *lock, const void *buff, size_t len);
+ int git_filebuf_reserve(git_filebuf *file, void **buff, size_t len);
++
++/*
++ * Simple Git Desktop: README.md, patch 119. Gathers all that is written from now
++ * on in `block`, which belongs to the caller. Nothing of it goes to the file by
++ * itself: git_filebuf_write_lent does that. What does not fit is an error.
++ */
++void git_filebuf_lend(git_filebuf *file, void *block, size_t size);
++
++/* Writes `len` bytes of a lent block to the file, and leaves them in the block. */
++int git_filebuf_write_lent(git_filebuf *file, const void *from, size_t len);
+ int git_filebuf_printf(git_filebuf *file, const char *format, ...) GIT_FORMAT_PRINTF(2, 3);
+ 
+ int git_filebuf_open(git_filebuf *lock, const char *path, int flags, mode_t mode);
+```
+
+### 120. repository.c, repository.h, config_file.c, config.c and config.h (the settings of a repository are read once when it is opened)
+
+To open a repository, its own configuration file was read twice: once for the format, and once more with the user's and the system's
+files. With thousands of `[branch]` sections each reading took about 3.5 ms. Now the second one takes the list of the first (it has a
+reference count, and nobody changes a list that is published: patch 114).
+
+It is taken only when it says what a second reading would say:
+
+- It is the same path, at the same level (`GIT_CONFIG_LEVEL_LOCAL`).
+- The file names no other file. For the format, `include.path` and `includeIf` are read without a repository, so a condition gives
+  another answer there. Such a file is read again, as before.
+- The file is still the same: its time, size and number are looked at once more, the check that each later question makes, too. When
+  they differ, the content decides, and a changed file is read again. A file that became unreadable is left out, and one with a
+  mistake stops the opening, as before.
+
+The time and the checksum come along, so the first question afterwards doesn't read the file again. The configuration of the format
+is freed when the opening ends, also when it fails. A repository that is opened as bare (`git_repository_open_bare`) reads its
+settings later, when somebody asks; that is as before. Without `repo`, for the file of a submodule and all others, nothing changes.
+
+Tests: `cargo test -p sgd_core --test native_opening_settings`. The row that counts what is read fails without this change (Linux
+only); the rows that compare the settings with those of `git config list` pass without it too.
+
+```diff
+diff --git a/libgit2/src/libgit2/config.c b/libgit2/src/libgit2/config.c
+index d2b9821f..62364654 100644
+--- a/libgit2/src/libgit2/config.c
++++ b/libgit2/src/libgit2/config.c
+@@ -179,6 +179,17 @@ int git_config_open_ondisk(git_config **out, const char *path)
+ 	return error;
+ }
+ 
++git_config_backend *git_config__only_backend(const git_config *config)
++{
++	backend_entry *entry;
++
++	if (git_vector_length(&config->readers) != 1)
++		return NULL;
++
++	entry = git_vector_get(&config->readers, 0);
++	return entry->instance->backend;
++}
++
+ int git_config_snapshot(git_config **out, git_config *in)
+ {
+ 	int error = 0;
+diff --git a/libgit2/src/libgit2/config.h b/libgit2/src/libgit2/config.h
+index 69a6196b..7a24bb71 100644
+--- a/libgit2/src/libgit2/config.h
++++ b/libgit2/src/libgit2/config.h
+@@ -105,6 +105,12 @@ int git_config_lookup_map_enum(git_configmap_t *type_out,
+ 	const char **str_out, const git_configmap *maps,
+ 	size_t map_n, int enum_val);
+ 
++/**
++ * Simple Git Desktop: README.md, patch 120. The only backend of a configuration
++ * that `git_config_open_ondisk` has opened, or NULL.
++ */
++extern git_config_backend *git_config__only_backend(const git_config *config);
++
+ /**
+  * Unlock the given backend that was previously locked.
+  *
+diff --git a/libgit2/src/libgit2/config_file.c b/libgit2/src/libgit2/config_file.c
+index 41aa20c0..4a7281aa 100644
+--- a/libgit2/src/libgit2/config_file.c
++++ b/libgit2/src/libgit2/config_file.c
+@@ -32,6 +32,9 @@ typedef struct config_file {
+ 	/* Simple Git Desktop: a file read for the URLs of `hasconfig:` is
+ 	 * watched like an included one, also while it is not there */
+ 	bool watched, absent;
++	/* Simple Git Desktop: README.md, patch 120. The file names others to be
++	 * included, and which ones are depends on the repository */
++	bool names_others;
+ 	git_futils_filestamp stamp;
+ 	unsigned char checksum[GIT_HASH_SHA256_SIZE];
+ 	char *path;
+@@ -206,6 +209,42 @@ static bool config_file_readable(const char *path)
+ 	return git_fs_path_exists(path) && p_access(path, R_OK) == 0;
+ }
+ 
++static int config_file_is_modified(int *modified, config_file *file);
++
++/*
++ * Simple Git Desktop: README.md, patch 120. The settings of the repository's own
++ * file as they were read for the format of the repository, if the file is
++ * still the same. `false`: it is to be read.
++ */
++static bool config_file_take_read(config_file_backend *b, const git_repository *repo)
++{
++	git_config_backend *backend;
++	config_file_backend *from;
++	git_config_list *list;
++	int modified;
++
++	if (b->level != GIT_CONFIG_LEVEL_LOCAL || !repo || !repo->format_config ||
++	    (backend = git_config__only_backend(repo->format_config)) == NULL)
++		return false;
++
++	from = GIT_CONTAINER_OF(backend, config_file_backend, parent);
++
++	if (from->file.names_others || strcmp(from->file.path, b->file.path) != 0)
++		return false;
++
++	if (config_file_is_modified(&modified, &from->file) < 0 || modified ||
++	    config_file_take_list(&list, from) < 0) {
++		git_error_clear();
++		return false;
++	}
++
++	git_config_list_free(b->config_list);
++	b->config_list = list;
++	git_futils_filestamp_set(&b->file.stamp, &from->file.stamp);
++	memcpy(b->file.checksum, from->file.checksum, sizeof(b->file.checksum));
++	return true;
++}
++
+ static int config_file_open(git_config_backend *cfg, git_config_level_t level, const git_repository *repo)
+ {
+ 	config_file_backend *b = GIT_CONTAINER_OF(cfg, config_file_backend, parent);
+@@ -230,6 +269,9 @@ static int config_file_open(git_config_backend *cfg, git_config_level_t level, c
+ 	if (p_access(b->file.path, R_OK) < 0)
+ 		return GIT_ENOTFOUND;
+ 
++	if (config_file_take_read(b, repo))
++		return 0;
++
+ 	res = config_file_read(b->config_list, repo, &b->file, level, 0, &hasconfig);
+ 	config_hasconfig_dispose(&hasconfig);
+ 
+@@ -1245,6 +1287,11 @@ static int read_on_variable(
+ 
+ 	result = 0;
+ 
++	/* Simple Git Desktop: README.md, patch 120 */
++	if (!git__strcmp(entry->base.entry.name, "include.path") ||
++	    !git__prefixcmp(entry->base.entry.name, "includeif."))
++		parse_data->file->names_others = true;
++
+ 	/* Add or append the new config option */
+ 	if (!git__strcmp(entry->base.entry.name, "include.path"))
+ 		result = parse_include(parse_data, entry->base.entry.value);
+diff --git a/libgit2/src/libgit2/repository.c b/libgit2/src/libgit2/repository.c
+index 37fbe31f..dcfc5441 100644
+--- a/libgit2/src/libgit2/repository.c
++++ b/libgit2/src/libgit2/repository.c
+@@ -1079,11 +1079,25 @@ static int read_repository_format(git_repository *repo)
+ out:
+ 	git_str_dispose(&config_path);
+ 	git_config_free(config);
+-	git_config_free(file);
++
++	/* Simple Git Desktop: README.md, patch 120 */
++	if (error < 0)
++		git_config_free(file);
++	else
++		repo->format_config = file;
+ 
+ 	return error;
+ }
+ 
++static void forget_format_config(git_repository *repo)
++{
++	if (!repo)
++		return;
++
++	git_config_free(repo->format_config);
++	repo->format_config = NULL;
++}
++
+ int git_repository_open_bare(
+ 	git_repository **repo_ptr,
+ 	const char *bare_path)
+@@ -1120,6 +1134,7 @@ int git_repository_open_bare(
+ 	if ((error = read_repository_format(repo)) < 0)
+ 		goto cleanup;
+ 
++	forget_format_config(repo);
+ 	*repo_ptr = repo;
+ 
+ cleanup:
+@@ -1249,6 +1264,7 @@ int git_repository_open_ext(
+ cleanup:
+ 	repo_paths_dispose(&paths);
+ 	git_config_free(config);
++	forget_format_config(repo);
+ 
+ 	if (error < 0)
+ 		git_repository_free(repo);
+diff --git a/libgit2/src/libgit2/repository.h b/libgit2/src/libgit2/repository.h
+index a83b0ba8..af8ab8e9 100644
+--- a/libgit2/src/libgit2/repository.h
++++ b/libgit2/src/libgit2/repository.h
+@@ -138,6 +138,9 @@ struct git_repository {
+ 	git_odb *_odb;
+ 	git_refdb *_refdb;
+ 	git_config *_config;
++	/* Simple Git Desktop: README.md, patch 120. The repository's own file as it
++	 * was read for the format; only while the repository is being opened */
++	git_config *format_config;
+ 	git_index *_index;
+ 
+ 	git_cache objects;
+```
+
+### 121. util/tsort.c (when memory runs out, a list is sorted all the same)
+
+Two sorted parts of a list are merged with room for the shorter one. Without memory for it they are merged where they are: the longer
+part is cut in the middle, the other one where that element belongs, the two inner pieces change places, and both halves are merged in
+the same way. What is at most 256 entries long goes through a buffer on the stack. Equal entries keep their order, as with memory. A
+list of 1,000,000 random entries takes 21.3 million comparisons so, and 21.1 million with memory. No error is left behind, since the list is sorted.
+
+With memory nothing changes.
+
+Test: `cargo test -p sgd_core --test native_index_names a_list_is_sorted`, which refuses each piece of memory in turn, and all of them.
+
+```diff
+diff --git a/libgit2/src/util/tsort.c b/libgit2/src/util/tsort.c
+index 2ef03d03..28fe6beb 100644
+--- a/libgit2/src/util/tsort.c
++++ b/libgit2/src/util/tsort.c
+@@ -186,11 +186,7 @@ static int resize(struct tsort_store *store, size_t new_size)
+ 
+ 		tempstore = git__reallocarray(store->storage, new_size, sizeof(void *));
+ 
+-		/**
+-		 * Do not propagate on OOM; this will abort the sort and
+-		 * leave the array unsorted, but no error code will be
+-		 * raised
+-		 */
++		/* Simple Git Desktop: README.md, patch 121. The caller goes on without */
+ 		if (tempstore == NULL)
+ 			return -1;
+ 
+@@ -201,20 +197,11 @@ static int resize(struct tsort_store *store, size_t new_size)
+ 	return 0;
+ }
+ 
+-static void merge(void **dst, const struct tsort_run *stack, ssize_t stack_curr, struct tsort_store *store)
++/* Merges two runs that follow each other, with room for the shorter one in `storage` */
++GIT_INLINE(void) merge_with(void **dst, const ssize_t curr, const ssize_t A, const ssize_t B, void **storage, struct tsort_store *store)
+ {
+-	const ssize_t A = stack[stack_curr - 2].length;
+-	const ssize_t B = stack[stack_curr - 1].length;
+-	const ssize_t curr = stack[stack_curr - 2].start;
+-
+-	void **storage;
+ 	ssize_t i, j, k;
+ 
+-	if (resize(store, MIN(A, B)) < 0)
+-		return;
+-
+-	storage = store->storage;
+-
+ 	/* left merge */
+ 	if (A < B) {
+ 		memcpy(storage, &dst[curr], A * sizeof(void *));
+@@ -251,6 +238,105 @@ static void merge(void **dst, const struct tsort_run *stack, ssize_t stack_curr,
+ 	}
+ }
+ 
++/*
++ * Simple Git Desktop: README.md, patch 121. How a list is sorted when memory
++ * runs out: two runs are merged where they are. The longer one is cut in the
++ * middle and the other where that element belongs, the two inner parts change
++ * places, and both halves are merged in the same way. What fits into a small
++ * buffer is merged through that.
++ */
++#define MERGE_BUFFER 256
++
++static void merge_small(void **dst, ssize_t curr, ssize_t A, ssize_t B, struct tsort_store *store)
++{
++	void *buffer[MERGE_BUFFER];
++
++	merge_with(dst, curr, A, B, buffer, store);
++}
++
++static void reverse(void **dst, ssize_t from, ssize_t to)
++{
++	while (from < --to) {
++		void *other = dst[from];
++		dst[from++] = dst[to];
++		dst[to] = other;
++	}
++}
++
++/* Where `key` belongs in a run: before its equals, or after them. */
++static ssize_t place_of(void **dst, ssize_t from, ssize_t to, const void *key, bool after, struct tsort_store *store)
++{
++	while (from < to) {
++		ssize_t middle = from + (to - from) / 2;
++		int order = store->cmp(dst[middle], key, store->payload);
++
++		if (order < 0 || (after && order == 0))
++			from = middle + 1;
++		else
++			to = middle;
++	}
++
++	return from;
++}
++
++static void merge_in_place(void **dst, ssize_t curr, ssize_t A, ssize_t B, struct tsort_store *store)
++{
++	/* (each half is at most three quarters of the whole; the larger one is done by the loop) */
++	while (A > 0 && B > 0) {
++		ssize_t first, second, middle, end;
++
++		if (MIN(A, B) <= MERGE_BUFFER) {
++			merge_small(dst, curr, A, B, store);
++			return;
++		}
++
++		middle = curr + A;
++		end = middle + B;
++
++		/* equal ones of the first run stay before those of the second */
++		if (A >= B) {
++			first = curr + A / 2;
++			second = place_of(dst, middle, end, dst[first], false, store);
++		} else {
++			second = middle + B / 2;
++			first = place_of(dst, curr, middle, dst[second], true, store);
++		}
++
++		reverse(dst, first, middle);
++		reverse(dst, middle, second);
++		reverse(dst, first, second);
++
++		/* [curr, first) with what came forward, and what went back with [second, end) */
++		A = first - curr;
++		B = second - middle;
++
++		if (A + B < end - curr - A - B) {
++			merge_in_place(dst, curr, A, B, store);
++			curr += A + B;
++			A = middle - first;
++			B = end - second;
++		} else {
++			merge_in_place(dst, curr + A + B, middle - first, end - second, store);
++		}
++	}
++}
++
++static void merge(void **dst, const struct tsort_run *stack, ssize_t stack_curr, struct tsort_store *store)
++{
++	const ssize_t A = stack[stack_curr - 2].length;
++	const ssize_t B = stack[stack_curr - 1].length;
++	const ssize_t curr = stack[stack_curr - 2].start;
++
++	if (resize(store, MIN(A, B)) < 0) {
++		/* (the list is sorted all the same: nothing went wrong) */
++		git_error_clear();
++		merge_in_place(dst, curr, A, B, store);
++		return;
++	}
++
++	merge_with(dst, curr, A, B, store->storage, store);
++}
++
+ static ssize_t collapse(void **dst, struct tsort_run *stack, ssize_t stack_curr, struct tsort_store *store, ssize_t size)
+ {
+ 	ssize_t A, B, C;
+```
+
+### 122. transports/http.c, httpclient.c, httpclient.h, streams/openssl.c and socket.h (a push and a connection that ends after the answer)
+
+A server or a proxy may close a connection after any answer and not say so. The small request that comes before a large push (patch
+54) has its answer then, and the push follows at once. The look of patch 51 shows nothing yet, as the end of the connection comes a
+moment after the answer, so the push went into it: a part of it was out, and it ended as "may have arrived". With an end 1 ms after
+the answer that happened in most rounds, and with 10 or 50 ms in every one. Git 2.56.1 fails there as often.
+
+The push stays on that connection only when this server has shown that it keeps one: it has answered another request on a
+connection after the first (`has_stayed_open`). Otherwise the push gets a new one. A server that keeps its connections has shown it
+with the list and the small request, so a push to it needs no more connections than before.
+
+For that the small request may go on the connection of the list after more than a second too, up to 30 seconds. It changes nothing and
+goes once more when that connection is closed (patches 14 and 54). A sign-in that belongs to a connection (NTLM, Negotiate) keeps its
+connection, as before.
+
+`bio_write` clears what a look that didn't wait (`has_answer`) left behind. OpenSSL took a write that failed after such a look for one
+that has to wait for bytes, and the message was "unrecoverable internal error: 'err != 2'" and not the reason.
+
+What was sent in part is never sent again by libgit2.
+
+A push that goes as one request (patch 54) and follows the list on its connection can meet the same end. Git sends it again there.
+libgit2 doesn't, as it cannot know whether the server took it, but it tells the application now that the request went on a used
+connection which ended without a byte of an answer (`GIT_SERVER_WAIT_PUSH_CLOSED`). The engine reads the server's list on a new
+connection (`push_once_more` in `network_native.rs`). Every reference has the new value: the push has arrived. Every one has the
+old value: the same push goes once more, and only once, on a connection that had no request before it
+(`GIT_SERVER_WAIT_PUSH_ALONE`; the one of the list could end in the same way). The server compares the old values, so of the two at
+most one changes a reference. Anything else stays "may have arrived". A push that meets an open connection costs what it did.
+
+WinHTTP looks after its connections itself, and `winhttp.c` is as it was.
+
+Tests: `native_push_connection`, `a_large_push_does_not_meet_a_connection_that_is_about_to_end` (fails without this patch) and
+`a_large_push_stays_on_a_connection_that_is_kept_open`; `native_push_connection/once_more.rs` for the push that goes as one request.
+
+```diff
+diff --git a/libgit2/src/libgit2/streams/openssl.c b/libgit2/src/libgit2/streams/openssl.c
+index 0f670b66..d282bf13 100644
+--- a/libgit2/src/libgit2/streams/openssl.c
++++ b/libgit2/src/libgit2/streams/openssl.c
+@@ -293,7 +293,12 @@ static int bio_read(BIO *b, char *buf, int len)
+ static int bio_write(BIO *b, const char *buf, int len)
+ {
+ 	openssl_stream *st = (openssl_stream *) BIO_get_data(b);
+-	int ret = (int) git_stream_write(st->io, buf, len, 0);
++	int ret;
++
++	/* Simple Git Desktop: those of a look that did not wait (patch 122) */
++	BIO_clear_retry_flags(b);
++
++	ret = (int) git_stream_write(st->io, buf, len, 0);
+ 
+ 	if (ret < 0)
+ 		st->io_error = ret;
+diff --git a/libgit2/src/libgit2/streams/socket.h b/libgit2/src/libgit2/streams/socket.h
+index 68a4fe37..8f6cce4a 100644
+--- a/libgit2/src/libgit2/streams/socket.h
++++ b/libgit2/src/libgit2/streams/socket.h
+@@ -46,7 +46,12 @@ enum {
+ 	GIT_SERVER_WAIT_PUSH_SENT = 6,
+ 	/* Asked: how many bytes of a push may be kept in memory, so that they can go
+ 	 * again after a sign-in? `value` is the usual limit. */
+-	GIT_SERVER_WAIT_PUSH_KEEP = 7
++	GIT_SERVER_WAIT_PUSH_KEEP = 7,
++	/* News of a push (patch 122): it went as one request on a connection that
++	 * had been used before, which ended without a byte of an answer. */
++	GIT_SERVER_WAIT_PUSH_CLOSED = 8,
++	/* Asked: must a push go on a connection of its own? `value` is 0, for no. */
++	GIT_SERVER_WAIT_PUSH_ALONE = 9
+ };
+ 
+ typedef int (*git_server_wait_cb)(int what, int value);
+diff --git a/libgit2/src/libgit2/transports/http.c b/libgit2/src/libgit2/transports/http.c
+index 2e9ba15e..09c75198 100644
+--- a/libgit2/src/libgit2/transports/http.c
++++ b/libgit2/src/libgit2/transports/http.c
+@@ -445,8 +445,9 @@ static int generate_request(
+ 		 * of references has only just come on it).
+ 		 */
+ 		request->new_connection = stream->service->chunked && !needs_probe(stream);
+-		request->after_the_list = transport->last_service == &receive_pack_ls_service ||
+-		                          transport->last_service == &receive_pack_service;
++		request->after_the_list = transport->last_service == &receive_pack_ls_service &&
++		                          !git_server_wait__ask(GIT_SERVER_WAIT_PUSH_ALONE, 0);
++		request->after_a_question = transport->last_service == &receive_pack_service;
+ 	}
+ 
+ 	transport->last_service = stream->service;
+@@ -808,6 +809,13 @@ static int push_ask(http_stream *stream)
+ 		request.chunked = 0;
+ 		request.content_length = 4;
+ 
++		/*
++		 * It may go on a connection that was idle for longer (patch 122):
++		 * where that is closed, it goes once more.
++		 */
++		request.new_connection = 0;
++		request.is_question = 1;
++
+ 		if ((error = git_http_client_send_request(client, &request)) < 0 ||
+ 		    (error = git_http_client_send_body(client, "0000", 4)) < 0 ||
+ 		    (error = git_http_client_read_response(&response, client)) < 0) {
+@@ -941,6 +949,10 @@ static int push_start(http_stream *stream, bool whole)
+ 	error = push_too_many();
+ 
+ done:
++	/* (whoever pushes can look at the server's list, and send it again) */
++	if (error < 0 && whole && git_http_client_was_closed(client))
++		git_server_wait__tell(GIT_SERVER_WAIT_PUSH_CLOSED);
++
+ 	git_http_response_dispose(&response);
+ 	git_net_url_dispose(&url);
+ 	return error;
+diff --git a/libgit2/src/libgit2/transports/httpclient.c b/libgit2/src/libgit2/transports/httpclient.c
+index 6d102423..91badb9b 100644
+--- a/libgit2/src/libgit2/transports/httpclient.c
++++ b/libgit2/src/libgit2/transports/httpclient.c
+@@ -148,6 +148,12 @@ struct git_http_client {
+ 	/* Simple Git Desktop: when the last byte came (git_time_monotonic) */
+ 	uint64_t last_read;
+ 
++	/*
++	 * Simple Git Desktop: README.md, patch 122. This server has answered
++	 * another request on a connection after the first.
++	 */
++	unsigned has_stayed_open : 1;
++
+ 	/* Temporary buffers to avoid extra mallocs */
+ 	git_str request_msg;
+ 	git_str read_buf;
+@@ -1066,6 +1072,7 @@ static int setup_hosts(
+ 		free_auth_context(&client->server);
+ 
+ 		client->connected = 0;
++		client->has_stayed_open = 0;
+ 
+ 		/* Simple Git Desktop: a tunnel leads to one server only */
+ 		client->proxy_connected = 0;
+@@ -1278,21 +1285,29 @@ static void close_stream(git_http_server *server)
+  * Simple Git Desktop: may this request go on the connection of the one before?
+  * What is pushed may only when the list of references has just come on it, and
+  * a look at it shows neither its end nor anything waiting (README.md, patch 51).
++ * After the small request before a large push the look comes too early to see an
++ * end that follows the answer. So the server must have shown that it does not end
++ * its connections with an answer: it has answered two requests on one (patch 122).
+  */
+ #define GIT_HTTP_PUSH_IDLE_MAX 1000 /* milliseconds */
+ 
++/* The small request can go again, but on a connection that is gone it could wait for the time limit first. */
++#define GIT_HTTP_QUESTION_IDLE_MAX 30000 /* milliseconds */
++
+ static bool may_reuse_connection(
+ 	git_http_client *client,
+ 	git_http_request *request)
+ {
+ 	git_stream *stream = client->server.stream;
++	uint64_t idle = git_time_monotonic() - client->last_read;
+ 
+ 	if (!request->new_connection)
+-		return true;
++		return !request->is_question || idle <= GIT_HTTP_QUESTION_IDLE_MAX;
+ 
+-	return request->after_the_list && client->is_1_1 &&
+-	       !client->read_buf.size &&
+-	       git_time_monotonic() - client->last_read <= GIT_HTTP_PUSH_IDLE_MAX &&
++	return (request->after_the_list ||
++	        (request->after_a_question && client->has_stayed_open)) &&
++	       client->is_1_1 && !client->read_buf.size &&
++	       idle <= GIT_HTTP_PUSH_IDLE_MAX &&
+ 	       stream && stream->is_quiet && stream->is_quiet(stream);
+ }
+ 
+@@ -1396,6 +1411,10 @@ GIT_INLINE(int) client_read(git_http_client *client)
+ 	read_len = git_stream_read(stream, buf, max_len);
+ 
+ 	if (read_len > 0) {
++		/* Simple Git Desktop: README.md, patch 122 */
++		if (client->reused)
++			client->has_stayed_open = 1;
++
+ 		client->answered = 1;
+ 		client->last_read = git_time_monotonic();
+ 	} else
+diff --git a/libgit2/src/libgit2/transports/httpclient.h b/libgit2/src/libgit2/transports/httpclient.h
+index 49cdc671..d7ce16ef 100644
+--- a/libgit2/src/libgit2/transports/httpclient.h
++++ b/libgit2/src/libgit2/transports/httpclient.h
+@@ -53,6 +53,8 @@ typedef struct {
+ 	         expect_continue : 1,      /**< Use expect/continue negotiation */
+ 	         new_connection : 1,       /**< Simple Git Desktop: not on a used one */
+ 	         after_the_list : 1,       /**< ... but for the one the list has just come on */
++	         after_a_question : 1,     /**< ... or a small request, on one that has stayed open */
++	         is_question : 1,          /**< Simple Git Desktop: small, and may go twice */
+ 	         is_push : 1;              /**< Simple Git Desktop: it carries what is pushed */
+ } git_http_request;
+ 
 ```
 
 ## Upgrading libgit2-sys

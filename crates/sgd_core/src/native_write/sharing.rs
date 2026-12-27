@@ -347,14 +347,17 @@ pub(crate) fn new_repository(git_dir: &Path, operation: &str) -> Result<()> {
 }
 
 fn everything(folder_at: &Path) -> io::Result<()> {
-    folder(folder_at)?;
-    for entry in std::fs::read_dir(folder_at)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            everything(&entry.path())?;
-        } else if kind.is_file() {
-            file(&File::open(entry.path())?, &entry.path())?;
+    let mut left = vec![folder_at.to_path_buf()];
+    while let Some(folder_at) = left.pop() {
+        folder(&folder_at)?;
+        for entry in std::fs::read_dir(folder_at)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                left.push(entry.path());
+            } else if kind.is_file() {
+                file(&File::open(entry.path())?, &entry.path())?;
+            }
         }
     }
     Ok(())

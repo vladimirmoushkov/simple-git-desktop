@@ -22,7 +22,7 @@
 //! the command. Git can run some side by side (`hook.jobs`, `hook.<name>.parallel`); this does not read those settings.
 //!
 //! Working folder, standard input, arguments and environment follow githooks(5) and what a real hook sees (the oracle
-//! tests dump both). Standard output goes where standard error does (Git's `stdout_to_stderr`); both are captured
+//! tests dump both). Standard output goes where standard error does, as with Git; both are captured
 //! together and shown when the hook fails. Cancelling kills the hook's whole process tree: a Job object on Windows, the
 //! process group elsewhere. A hook that runs `git` itself is the user's own code; its descendants are the user's
 //! processes, not ours.
@@ -338,7 +338,7 @@ pub struct HookSet {
     stopped: bool,
 }
 
-/// `core.hooksPath` as Git reads it (`git_config_pathname`): `None` when it is not set. The error says why its folder
+/// `core.hooksPath` as Git reads it: `None` when it is not set. The error says why its folder
 /// cannot be told; hooks may be there that Git runs, so no write goes on without them.
 pub(crate) fn configured_folder(git: &Git, repo: &Repository) -> std::result::Result<Option<PathBuf>, String> {
     let config = repo.config().map_err(|error| error.message().to_string())?;

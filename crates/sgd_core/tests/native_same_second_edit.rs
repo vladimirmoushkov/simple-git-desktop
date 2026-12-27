@@ -371,6 +371,69 @@ fn an_edit_with_every_time_of_the_staged_file_is_kept() {
     evidence("same tick", "the edit was kept");
 }
 
+/// A file that is edited in the second in which the index was written, to the same size and with the time it had, still shows as
+/// changed: right after the write, and after each further write of the index in a later second, which has to look at the file. By our
+/// status and by Git's, for an index of version 2 and 4, and for one without a checksum (`index.skipHash`).
+#[test]
+fn an_edit_in_the_second_of_a_write_of_the_index_is_seen_afterwards() {
+    type Write = fn(&Git, &Path) -> Result<()>;
+    fn change(d: &Path, git: &Git, path: &str) -> Vec<sgd_core::Change> {
+        let changes = git.status(&location(d)).unwrap().changes;
+        changes.into_iter().filter(|change| change.path == path).collect()
+    }
+    let writes: [(&str, Write); 4] = [
+        ("no other write", |_, _| Ok(())),
+        ("a file is staged", |git, d| {
+            write(d, "g.txt", "g changed\n");
+            git.stage(&location(d), &change(d, git, "g.txt"))
+        }),
+        ("a file is unstaged", |git, d| git.unstage(&location(d), &change(d, git, "f.txt"))),
+        ("a commit", |git, d| git.commit(&location(d), "made", None, None, &Cancel::new()).map(drop)),
+    ];
+    let sandbox = Sandbox::new("same_second_index");
+    for (index, settings) in [
+        ("version 2", &[][..]),
+        ("version 4", &["update-index", "--index-version", "4"][..]),
+        ("no checksum", &["config", "index.skipHash", "true"][..]),
+    ] {
+        for (what, later) in writes {
+            let d = sandbox.path(&format!("{index}-{what}").replace(' ', "-"));
+            std::fs::create_dir_all(&d).unwrap();
+            let (file, _) = two_branches(&d);
+            if !settings.is_empty() {
+                git_ok(&d, settings);
+            }
+            let git = native();
+            let is_in_time = (0..50).any(|attempt| {
+                // (at the start of a second there is time for all three)
+                let now = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+                std::thread::sleep(Duration::from_nanos(1_000_000_000 - u64::from(now.subsec_nanos())));
+                std::fs::write(&file, format!("st{:02}\n", attempt)).unwrap();
+                let staged = std::fs::metadata(&file).unwrap();
+                git.stage(&location(&d), &change(&d, &git, "f.txt")).unwrap();
+                let written = std::fs::metadata(d.join(".git/index")).unwrap();
+                std::fs::write(&file, EDIT).unwrap();
+                let open = std::fs::File::options().write(true).open(&file).unwrap();
+                open.set_modified(staged.modified().unwrap()).unwrap();
+                let edit = std::fs::metadata(&file).unwrap();
+                assert_eq!((edit.len(), edit.mtime()), (staged.len(), staged.mtime()));
+                [staged.ctime(), written.mtime(), edit.ctime()].iter().all(|second| *second == staged.mtime())
+            });
+            assert!(is_in_time, "{index}, {what}: never all in one second");
+            if what != "no other write" {
+                std::thread::sleep(Duration::from_millis(1100));
+            }
+            later(&git, &d).unwrap_or_else(|error| panic!("{index}, {what}: {error:#}"));
+            let ours = change(&d, &git, "f.txt");
+            let gits = git_ok(&d, &["status", "--porcelain", "--", "f.txt"]);
+            assert_eq!(read(&d, "f.txt"), EDIT);
+            assert!(ours.iter().any(|change| change.worktree_code == 'M'), "{index}, {what}: {ours:?}");
+            assert_eq!(gits.chars().nth(1), Some('M'), "{index}, {what}: {gits}");
+            evidence("the second of the index", format!("{index}, {what}: {}", gits.trim_end()));
+        }
+    }
+}
+
 /// Taking a side gives the file up on purpose, whatever its times are.
 #[test]
 fn a_side_that_is_taken_replaces_the_file() {
@@ -402,7 +465,7 @@ fn the_removal_of_a_submodule_counts_the_edit() {
     let (d, file, _) = edited(&sandbox, "repo", recorded);
     let git = native();
     assert_eq!(git.count_lost_with_submodule(&location(&d), "sub").unwrap(), 1);
-    let answer = git.remove_submodule(&location(&d), "sub", 0);
+    let answer = git.remove_submodule(&location(&d), "sub", &Default::default());
     assert!(answer.is_err() && std::fs::read_to_string(&file).unwrap() == EDIT, "{answer:?}");
 }
 

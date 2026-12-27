@@ -14,6 +14,7 @@
 
 use super::path_removal::remove_untracked_in;
 use super::{failpoint, kept_modules, lock_file};
+use crate::links::is_link;
 use crate::set_aside;
 use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -108,7 +109,7 @@ fn named(git_directory: &Path, prefixes: &[&str]) -> Vec<(String, PathBuf)> {
             continue;
         }
         let path = entry.path();
-        if path.symlink_metadata().is_ok_and(|meta| meta.is_dir() && !set_aside::is_link(&path, &meta)) {
+        if path.symlink_metadata().is_ok_and(|meta| meta.is_dir() && !is_link(&meta)) {
             found.push((name, path));
         }
     }

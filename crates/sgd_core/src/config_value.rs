@@ -200,6 +200,12 @@ fn unreadable(name: &str, error: git2::Error) -> Unusable {
     Unusable { setting: shown(name.as_bytes()), why: Why::Unreadable(said(&error)) }
 }
 
+/// The settings as they are now, for several questions: what another program writes meanwhile changes no answer, and no question
+/// looks at the files again. (What a hook can change is asked anew after it.)
+pub(crate) fn as_they_are(repo: &git2::Repository) -> std::result::Result<Config, git2::Error> {
+    repo.config()?.snapshot()
+}
+
 /// The setting `name` that counts (the last one), or None when it is not set. The name is reported as the caller wrote it.
 pub(crate) fn setting(config: &Config, name: &str) -> Read<Option<Setting>> {
     match config.get_entry(name) {
@@ -313,7 +319,8 @@ pub(crate) fn first_variable(git: &Git, names: &[&str]) -> Read<Option<String>> 
     names.iter().find(set).map_or(Ok(None), |name| variable(git, name))
 }
 
-/// Git's `git_parse_maybe_bool`: the words in any capitals, nothing at all for false, or a number (with `k`, `m`, `g`).
+/// A value that Git reads as a boolean where it may also be something else: the words in any capitals, nothing at all
+/// for false, or a number (with `k`, `m`, `g`).
 pub(crate) fn boolean(text: &str) -> Option<bool> {
     match text.to_ascii_lowercase().as_str() {
         "true" | "yes" | "on" => return Some(true),

@@ -14,6 +14,9 @@ pub(crate) const MOST_OBJECTS: usize = 100;
 /// No answer for so many objects is longer.
 pub(crate) const LONGEST_ANSWER: u64 = 4 * 1024 * 1024;
 pub(crate) const MEDIA_TYPE: &str = "application/vnd.git-lfs+json";
+/// No answer for so many objects has more commas and opening brackets. Each may begin a value, and a tiny one takes a hundred times
+/// its length once it is read. (Those inside a text are counted too, which only makes this stricter.)
+const MOST_VALUES: usize = 100_000;
 const MOST_HEADERS: usize = 32;
 const LONGEST_SECRET: usize = 16 * 1024;
 const LONGEST_MESSAGE: usize = 1024;
@@ -95,6 +98,9 @@ pub(crate) fn question(way: Way, objects: &[Pointer], reference: Option<&str>) -
 /// The answers for `asked`, in their order. Err: the text as a whole is no answer.
 pub(crate) fn answers(way: Way, text: &[u8], asked: &[Pointer], now: SystemTime) -> Result<Vec<Answer>, &'static str> {
     const NONE: &str = "it answered with something that is not Git LFS";
+    if text.iter().filter(|byte| b",[{".contains(byte)).count() > MOST_VALUES {
+        return Err(NONE);
+    }
     let body: Value = serde_json::from_slice(text).map_err(|_| NONE)?;
     let objects = body.get("objects").and_then(Value::as_array).ok_or(NONE)?;
     if body.get("transfer").and_then(Value::as_str).is_some_and(|name| !name.is_empty() && name != "basic") {
@@ -251,18 +257,9 @@ pub(crate) fn message_of(text: &[u8]) -> String {
     cleaned(body.as_ref().and_then(|body| body.get("message")).and_then(Value::as_str).unwrap_or_default())
 }
 
-/// A server's words on one line.
-fn cleaned(message: &str) -> String {
-    message.split(|c: char| c.is_whitespace() || c.is_control()).filter(|word| !word.is_empty()).fold(
-        String::new(),
-        |mut line, word| {
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            line.push_str(word);
-            line
-        },
-    )
+/// A server's words on one line, without what would change the text around them.
+pub(super) fn cleaned(words: &str) -> String {
+    crate::network_ssh_program::showable(words).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Not more of a message than a person reads. (Only after the look for a secret in it: half of one is one too.)
@@ -293,7 +290,7 @@ mod tests {
         let at = |digit: char| json!({"download": {"href": format!("https://h.example/{digit}?token=x"), "header": {"X-A": "1"}}});
         let text = json!({"transfer": "basic", "objects": [
             {"oid": "f".repeat(64), "size": 1, "actions": at('f')},
-            {"oid": asked[2].oid, "size": 3, "error": {"code": 404, "message": "not\n\u{1b}[31m here"}},
+            {"oid": asked[2].oid, "size": 3, "error": {"code": 404, "message": "not\r\n\u{1b}[31m \u{202e}he\u{2066}re\u{7}"}},
             {"oid": asked[1].oid, "size": 2},
             {"oid": asked[0].oid, "size": 99, "actions": at('a'), "authenticated": true},
             {"oid": asked[0].oid, "size": 1, "actions": at('z')},
@@ -305,7 +302,7 @@ mod tests {
             matches!(&found[0], Answer::Go { action, .. } if action.href.ends_with("/a?token=x") && action.authenticated)
         );
         assert!(matches!(found[1], Answer::Unusable(_)) && matches!(found[3], Answer::Unusable(_)));
-        assert_eq!(found[2], Answer::Refused { code: 404, message: "not [31m here".to_string() });
+        assert_eq!(found[2], Answer::Refused { code: 404, message: "not here".to_string() });
         assert!(matches!(found[4], Answer::Unusable(_)));
         assert!(!format!("{found:?}").contains("token"));
     }
@@ -340,6 +337,12 @@ mod tests {
             assert!(read(&text, &[]).is_err(), "{text}");
         }
         assert!(answers(Way::Down, b"<html>", &[], SystemTime::now()).is_err());
+        let with = |count: usize| format!(r#"{{"objects":[],"x":[{}{{}}]}}"#, "{},".repeat(count));
+        let of = |text: &str| answers(Way::Up, text.as_bytes(), &[], SystemTime::now());
+        // (a comma and a bracket for each, and five around them)
+        assert_eq!(of(&with(MOST_VALUES / 2 - 3)), Ok(Vec::new()));
+        let long = with(LONGEST_ANSWER as usize / 3 - 10);
+        assert!(long.len() as u64 <= LONGEST_ANSWER && of(&long).is_err());
         assert!(read(&json!({"transfer": "tus", "objects": []}), &[]).is_err());
         assert!(read(&json!({"hash_algo": "sha512", "objects": []}), &[]).is_err());
         assert_eq!(read(&json!({"objects": [], "transfer": ""}), &[]), Ok(Vec::new()));

@@ -16,6 +16,8 @@
 - "Download LFS files" in the sync menu, and as a button in the status row while files have only their Git LFS pointer. In a narrow status row its result is said in short, such as "1 not downloaded".
 - A submodule can be added in a sparse checkout with the built-in engine. When its folder or `.gitmodules` is outside, this is said before anything is downloaded.
 - A submodule can be removed in a sparse checkout with the built-in engine, also one that is outside it.
+- A submodule that has a sparse checkout of its own can be initialized and updated with the built-in engine: only the files that its own patterns hold are written. Before, this was refused.
+- A submodule outside a sparse checkout that is checked out all the same is in the list of submodules, and its edits and another commit in it are shown, also when `.gitmodules` itself is outside. Before, the list left it out and the status named it as unread, or, inside another submodule, said nothing.
 - A new worktree can be made in a sparse checkout with the built-in engine: it leaves out the same files, and large files outside are not downloaded. `extensions.worktreeConfig` is followed too. Before, both were refused.
 - A new worktree and a submodule get their Git LFS files, without the git-lfs program, with progress and Cancel. They are downloaded before the worktree or its branch is made; when a file can't be had, no worktree is made, and a submodule that was there stays as it was.
 - In a repository that a group shares (`core.sharedRepository`), the Git LFS files that the app stores or downloads can be used by the group too.
@@ -52,6 +54,8 @@
 
 ### Changed
 
+- In a small window a long commit message no longer leaves only two of the changed files in view: the message box scrolls sooner, and four unstaged rows stay.
+- Settings says that no server is trusted while "Sign-in and trust" lists none.
 - Fetching from a repository in another folder is faster when it has many branches and tags: each one is read once instead of twice.
 - An address whose server can be read in two ways is refused by the built-in engine before anything is sent, and the message says how to write it: in a user name or a password `?` is %3F, `#` is %23 and `\` is %5C; the name of the server has no `%` in it, and its port is at most 65535. For SSH, only an address that looks like one for another server is refused.
 - A push with the built-in engine is several times faster when its commits are already packed, as after a clone or `git gc`: what the repository's pack has ready goes out as it is, as with Git, instead of being compressed again. Every part is checked before it goes: a damaged object is taken from another good copy, and when there is none, the push stops, names the object and leaves the remote unchanged.
@@ -90,6 +94,7 @@
 - When a switch, merge or cherry-pick is refused because an object cannot be read, the message says whether its file is damaged, or which file or folder cannot be opened. Before, it said that the object is not in the repository.
 - Opening a repository with a long configuration is faster, as it is read once less (settings for 2,000 branches: 40 to 25 ms).
 - Switching branches and committing copy a long configuration no more while they read it.
+- Opening a repository reads its own settings once instead of twice, which counts where they name thousands of branches.
 - A merge in a large repository is faster: the index is read once less (100,000 files: 386 to 331 ms).
 - A commit of very many new files is faster (20,000 files: 237 to 90 ms). When the object of a staged file is missing or of the wrong type, the commit is refused as before, but now no object is left behind and the message names the whole path. An object that is missing from a folder with no change since the last commit does not stop the commit.
 - A conflict in a file that the last commit does not have cannot be unstaged any more, as with Git: the conflict was gone without a word.
@@ -137,9 +142,38 @@
 
 ### Fixed
 
+- Questions and errors no longer say that Git does what Simple Git Desktop does itself (merge, switch, cherry-pick, a refused force push).
+- In a dialog longer than the window, Tab scrolls to the control it moves to; before, the focus could be out of sight. A dialog keeps its place while another one is over it.
+- A long path or address in a one-line field moves with the caret; before, what you typed past the edge could not be seen.
+- Closing a dialog that was opened from the repository, worktree or branch list returns the focus to its chip.
+- A short branch name in the list of worktrees stays whole beside a long folder name.
+- A checkout is shown, and can be worked in, also when what its branch follows can't be said because `remote.<name>.fetch`, `remote.<name>.push` or `branch.<name>.remote` has no value or one that is not text. The status says which setting it is. Before, the status, staging and commit were refused.
+- A clone goes through whatever `merge.conflictStyle` says, as with Git.
+- A merge, cherry-pick or stash with moved files goes through when their number is just within a small `merge.renameLimit` or `diff.renameLimit`, as with Git.
+- With `GIT_CONFIG_GLOBAL` set, a copy of the app that starts while another one does always finds that configuration. Before, it could be missing for an instant.
+- A commit takes what was staged when it began, as Git does, also when another program or a `post-index-change` hook replaces the index meanwhile. After a `pre-commit` hook it takes what is staged then.
+- The password store is asked only for the sign-ins of the server concerned.
+- The list of GitHub accounts has the accounts saved for github.com, also those saved with their name in the entry. A sign-in of an account with an at sign in its name is found when the address names the account.
+- A new branch that could not be made on a full disk left its log behind, and then no branch could be made below that name.
+- A repository with a branch, a template or empty folders that are very many folders deep no longer ends the program. A branch whose name is longer than 1,023 bytes is in the list of branches.
+- When a file has to go where only empty folders are, and another program puts a file into one of them at that moment, none of the folders is removed. Some were.
 - A submodule whose folder is reached through a link is refused, as with Git, and nothing is changed. This is so for initializing, checking out the recorded or the latest commit, taking over the address, adding and removing; the list shows such a submodule as not initialized.
+- Staging a file of more than 256 MB whose content was stored before, such as after unstaging it, no longer compresses it again: 1.2 seconds instead of 11.5 for one of 300 MB here.
+- Cancel is heard while a file of more than 256 MB is staged; it waited for the end of the file.
+- When such a file cannot be stored, the message says why, such as a full disk, or that the file changed while it was read. It was only "Write error".
 - Staging a file whose content was stored before keeps that content when Git clears old data away at the same moment (`git gc`, `git prune`), as Git's own staging does. Before, the staging could be refused, or say that it was done while the content was gone from the repository; the file itself was never touched.
+- Closing the Clone dialog (Cancel or Escape) while a clone runs no longer leaves it "Cloning…" for good, with every other change refused and the window not closing.
+- After a stash is applied with conflicts, the short status says that the stash is kept too.
+- A submodule whose folder is reached through a link says so in its row's tooltip and in its details, and Initialize and Remove are greyed with that reason.
+- The question before a submodule is removed names the folders that stay from the checkout down, with the whole path in a tooltip.
+- The tooltip of a commit in History starts with its whole subject, which the row may cut.
+- A transfer that has not started after two seconds says "Waiting for the server…", not "Waiting for sign-in…".
+- A Git LFS server that cannot be reached is reported as "could not connect to it, or the connection was lost".
+- The sparse checkout question about one missing file speaks of one file, and the paths in a confirmation are whole in a tooltip.
 - A right click on a file of the other list offers Stage or Unstage for that file, not the other verb greyed out.
+- A merge with the built-in engine takes your name, and whether and how it signs, from the settings as they are before its first hook, as Git does. A `reference-transaction` hook could change them for the merge that was running.
+- Deleting a branch while another program changes the branch it follows compares it with the old one or the new one, never with a mixture of both.
+- A `merge.default` without a value is taken as Git takes it: a merge, cherry-pick or stash that merges no file by content goes through, and one that does is refused with nothing changed.
 - A merge of two branches that were merged into each other many times reads each commit once, and no longer again for each of their common ancestors.
 - A push no longer reads the whole old history of the server's branches before it sees which commits are new. A commit in that old part that is missing or damaged here no longer stops the push, as with Git.
 - A push into a folder no longer lists all branches of the folder a second time at its end.
@@ -203,6 +237,7 @@
 - A push to a folder with a shallow or partial repository is refused, as with Git, when the folder lacks a part of the history that the branch needs.
 - A push to a folder at the same moment as somebody else's is refused, as with Git.
 - Pushing to a shallow repository over HTTP or SSH works.
+- On macOS and Linux, a push with the built-in engine arrives when a server or a proxy closes its connections after each answer without saying so. It could end with "it may have arrived" before. When the connection ends without an answer, the engine looks at the server's branches: a push that is there is reported as done, and one that is not there is sent once more.
 - With the built-in engine, clone, fetch, pull and push go on when a server or a proxy says "not yet" (HTTP 100 or 103) before its answer, and read an answer that ends with its connection. A large push that had arrived could end with "it may have arrived" before. When the answer to a large push is an error (HTTP 403, 413, 502), the message now says which.
 - Windows: discarding a new folder also removes a file that another program turns into a folder at the same moment. Before, the folder stayed, with a message.
 - With the built-in engine, a stash can be deleted or added again after the application was killed between the two files of the stash list. Every delete and every new stash was refused from then on.
@@ -245,7 +280,7 @@
 - With the built-in engine, a new repository, a clone and a submodule take from your own template folder (`init.templateDir`, `GIT_TEMPLATE_DIR`) what Git takes: folders without files too, no names that begin with a dot, and execute permission wherever the template gives it to anybody. A template file that cannot be read is named, and no half of a repository is left. "Initialize" in a folder that is a repository already adds the template files it lacks.
 - With the built-in engine, a new repository no longer gets the sample hooks of a Git that happens to be installed.
 - Cherry-pick with the built-in engine records the message as Git does: blanks and Windows line ends stay where `commit.cleanup` keeps them, a commit without a message can be picked, and with `commit.cleanup=scissors` a pick that stopped can be continued.
-- Cherry-pick with the built-in engine asks `commit.cleanup` once, before the first commit, as Git does. What a hook changes in the settings counts for the next cherry-pick.
+- Cherry-pick with the built-in engine asks `commit.cleanup` and the committer's name and address once, before the first commit, as Git does. What a hook changes in the settings counts for the next cherry-pick.
 - With the built-in engine, a fetch or pull that stops at a lock file, such as one that a killed program left, says that the file exists and what to do. The message ended where the reason belongs.
 - Removing a submodule with the built-in engine reads every tracked file before it is deleted. An edit of the same size, made in the same instant in which Git had written the file, was not counted among the changes that would be lost.
 - On Windows and macOS, Changes no longer shows a tracked file as deleted when the disk has its name with another capital of an accented letter (`É.txt` in the repository, `é.txt` on the disk): it is compared and staged as Git does, and the disk's name is listed as new, also as Git does.
@@ -360,6 +395,10 @@
 - A merge with the built-in engine that is cancelled while a hook runs, or that cannot write one of its files at the end, stays in progress, and the message says so. The merged files were staged without a word and the merge was forgotten, so the next commit left out the other branch's history. Git itself forgets it when it is interrupted in `pre-merge-commit`. A cherry-pick cancelled in a hook says that it is in progress.
 - Continue, Skip and Abort of a cherry-pick, and the commit of a merge, notice when the same commit was picked or merged again on another commit or branch since it was shown. Skip and Abort also notice another resolution, so that one made after the question was opened is not thrown away. Abort of a merge asks again when the merge is no longer the one it counted.
 - A merge that was interrupted before Git's files say that it is in progress (the application killed, or the computer down, while a `pre-merge-commit` hook ran) is no longer lost with the built-in engine: the next change puts it back in progress and says so, instead of making an ordinary commit without the other branch.
+- When the note of an interrupted merge can't be read (another program holds the file, or OneDrive has marked it), the next commit or merge stops, names the file and says what to do, and "Delete worktree" names the merge. Until now they went on as if no merge had been interrupted.
+- Windows: staging a submodule whose folder is reached through a junction is refused, like every other action on it. Until now the commit of the repository behind the junction was staged.
+- Files and folders that OneDrive or Windows' deduplication marks are no longer taken for links, in opening, the file list, staging, switching, stashing and removals. What is in such a folder is looked at before a removal, like in any other.
+- "Remove submodule…" and "Remove what is left…" delete only the files that the question counted, as they were then. A file that was changed again after the question, or another one in place of one that is gone, stops the removal with nothing changed, and is named or asked about again. Until now "Remove submodule…" compared only how many files there were.
 - Renaming a branch with the built-in engine while another Git program holds the branch or `packed-refs` changes nothing, as with Git, and can be repeated. The branch was there under both names, its settings had moved to the new one, and the message said that nothing was changed. When the old name cannot be removed for another reason, the new name and the settings are taken back.
 - A long path in the status row keeps its last folder, a long branch name in the list keeps both ends, the message for a file too large to show wraps, History of an empty repository names the branch, the legend about marks shows only when there are marks, and menus with radio marks have no wide empty column.
 - Where the system has no folder dialog (Linux without a desktop portal), "Add existing…" and "Initialize…" ask for the folder's path instead of only saying that file dialogs are not available.

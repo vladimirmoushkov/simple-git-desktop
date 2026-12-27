@@ -175,10 +175,15 @@ impl Git {
     /// Removes a submodule from the superproject: `git submodule deinit --force` (its checkout is emptied, changes
     /// inside it are discarded), then `git rm` (the gitlink and its `.gitmodules` section, staged). Git keeps the
     /// submodule's own repository under `.git/modules`, so its commits stay. C#: `RemoveSubmoduleAsync`.
-    /// `confirmed` is how many changed files the person agreed to lose (`count_lost_with_submodule`): the built-in engine
-    /// refuses when there are more by now. The answer is what the person should know afterwards (a folder that could not
+    /// `confirmed` is what the person agreed to lose (`lost_with_submodule`): the built-in engine refuses when another file
+    /// would be lost by now, or one of these was written again. The answer is what the person should know afterwards (a folder that could not
     /// be deleted, for example).
-    pub fn remove_submodule(&self, checkout: &RepositoryLocation, path: &str, confirmed: usize) -> Result<Vec<String>> {
+    pub fn remove_submodule(
+        &self,
+        checkout: &RepositoryLocation,
+        path: &str,
+        confirmed: &crate::LostWithSubmodule,
+    ) -> Result<Vec<String>> {
         let relative = submodule_path(path)?;
         self.in_write_lock(checkout, WriteKind::RemoveSubmodule, &Cancel::new(), None, || {
             if self.is_native() {

@@ -253,7 +253,7 @@ pub(super) fn go_back(how: &GoBack<'_>, repo: &Repository, allowed: &dyn Fn() ->
     failpoint("abort:settled").map_err(|e| fatal_io("nothing was changed", &e))?;
 
     // What Git refuses first: a staged path whose working file is not what the index has. A file that is not there is
-    // accepted, as Git's `verify_uptodate` does, and a submodule may be at any commit: Git does not look.
+    // accepted, as by Git, and a submodule may be at any commit: Git does not look.
     let staged = changes.iter().filter(|change| !unmerged.iter().any(|(path, _)| *path == change.path));
     let staged: Vec<&str> = staged.map(|change| change.path.as_str()).collect();
     let mut dirty: Vec<String> = Vec::new();
@@ -722,7 +722,8 @@ fn abort_merge(
     hooks.ensure_runnable(MERGE, &["post-index-change", "reference-transaction"])?;
     let ids = super::format_of(&repo)?;
     let stash = autostash(&repo)?;
-    let who = identity::reflog_committer(git, &repo.config().map_err(|e| super::fatal(&e))?, None)?;
+    let who =
+        identity::reflog_committer(git, &crate::config_value::as_they_are(&repo).map_err(|e| super::fatal(&e))?, None)?;
     let head_lock = HeadLock::take(&repo, MERGE)?;
     head_lock.verify(&state)?;
 

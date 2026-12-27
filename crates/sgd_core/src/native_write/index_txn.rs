@@ -51,7 +51,7 @@ pub struct Settings {
 
 impl Settings {
     pub fn read(repo: &Repository) -> Settings {
-        let config = repo.config().ok();
+        let config = crate::config_value::as_they_are(repo).ok();
         let get = |key: &str, default: bool| config.as_ref().and_then(|c| c.get_bool(key).ok()).unwrap_or(default);
         Settings {
             filemode: get("core.filemode", true),
@@ -63,7 +63,7 @@ impl Settings {
 
 /// `core.trustctime`, and whether `core.checkstat` is not `minimal` (the change time, the owner and the inode count).
 pub(super) fn stat_settings(repo: &Repository) -> (bool, bool) {
-    let config = repo.config().ok();
+    let config = crate::config_value::as_they_are(repo).ok();
     let trust_ctime = config.as_ref().and_then(|c| c.get_bool("core.trustctime").ok()).unwrap_or(true);
     let check_stat = config.as_ref().and_then(|c| c.get_string("core.checkstat").ok());
     (trust_ctime, !check_stat.is_some_and(|value| value.eq_ignore_ascii_case("minimal")))
@@ -375,8 +375,12 @@ impl SeenIndex {
     /// An index this engine cannot read is refused in the words of `operation`.
     pub(crate) fn read(repo: &Repository, operation: &str) -> Result<SeenIndex> {
         let ids = super::format_of(repo)?;
-        Ok(match read_whole(&repo.path().join("index"), ids, operation)? {
-            Some((bytes, index)) => SeenIndex { bytes: Some(bytes), index, trees_proved: false },
+        let file = repo.path().join("index");
+        Ok(match read_whole(&file, ids, operation)? {
+            Some((bytes, index)) => {
+                let trees_proved = super::proved_trees::holds(&file, ids, &bytes);
+                SeenIndex { bytes: Some(bytes), index, trees_proved }
+            }
             None => {
                 SeenIndex { bytes: None, index: ids.new_index().map_err(|e| super::fatal(&e))?, trees_proved: false }
             }
@@ -390,8 +394,10 @@ impl SeenIndex {
     /// Whether the index is known to hold what `tree` does ([`super::index_tree::is_known_as`]). What it remembers of its trees
     /// is proved here; the transaction that goes on with this reading does not prove it again when it saves the index.
     pub(super) fn is_known_as(&mut self, repo: &Repository, tree: git2::Oid) -> Result<bool, Error> {
-        super::index_tree::forget_if_wrong(repo, &mut self.index)?;
-        self.trees_proved = true;
+        if !self.trees_proved {
+            super::index_tree::forget_if_wrong(repo, &mut self.index)?;
+            self.trees_proved = true;
+        }
         super::index_tree::is_known_as(repo, &self.index, tree)
     }
 
@@ -527,6 +533,7 @@ impl IndexTxn {
         };
         mark("index compared under the lock");
         let (before, parsed) = read.unzip();
+        trees_proved |= before.as_ref().is_some_and(|bytes| super::proved_trees::holds(&target, ids, bytes));
         // (a file with the name of the copy is not ours to write over: making the copy says so)
         let is_copied = first_copy == FirstCopy::Made || work.symlink_metadata().is_ok();
         if let Some(bytes) = before.as_ref().filter(|_| is_copied) {
@@ -586,8 +593,8 @@ impl IndexTxn {
             as_seen,
         };
         if cleared.is_some() {
-            txn.write_unscanned().map_err(|e| unreadable(&e))?;
-            txn.cleared = Some(std::fs::read(&txn.guard.work).map_err(|e| io_anyhow(&e))?);
+            let kept = txn.write_unscanned().map_err(|e| unreadable(&e))?;
+            txn.cleared = Some(txn.bytes_of_copy(kept).map_err(|e| unreadable(&e))?);
         }
         Ok(txn)
     }
@@ -803,9 +810,9 @@ impl IndexTxn {
         Ok(())
     }
 
-    /// Marks `paths` up to date: entries the caller has just filled from the files it wrote and stat-ed itself (a switch's
-    /// writer), as Git marks the entries of a checkout (`update_ce_after_write`). The write does not look at them again,
-    /// so a file whose content Git converts on its way in (line ends, filters) keeps the size the file has.
+    /// Marks `paths` up to date: entries the caller has just filled from the files it wrote and stat-ed itself (a
+    /// switch's writer), as Git marks the entries of a checkout. The write does not look at them again, so a file whose
+    /// content Git converts on its way in (line ends, filters) keeps the size the file has.
     pub fn mark_fresh(&mut self, paths: impl IntoIterator<Item = Vec<u8>>) {
         self.fresh.extend(paths);
     }
@@ -997,7 +1004,7 @@ impl IndexTxn {
         if smudge.is_empty() {
             return Ok(());
         }
-        // Git only writes `sd_size = 0`. An index that belongs to a repository looks the entry's blob up in the object
+        // Git only writes the size 0. An index that belongs to a repository looks the entry's blob up in the object
         // store when it is added and refuses it when the blob is not there, which would leave the entry "clean" with an
         // edit behind it: the entries are replaced in an index with no repository (the same one the write uses), and a
         // failure is the write's failure, never a clean entry.
@@ -1126,9 +1133,19 @@ impl IndexTxn {
     /// belongs to a repository smudges its racily clean entries on every write by comparing each of them with its
     /// file through the diff machinery (`truncate_racily_clean`): for 6,000 files dated after the index that was
     /// 24 times what Git took, and it is the work [`IndexTxn::smudge_racy`] does already, the way Git does it. The
-    /// repository is given back, as the callers go on adding by path.
-    fn write_unscanned(&mut self) -> Result<(), Error> {
-        self.without_repository(|index| index.write())
+    /// repository is given back, as the callers go on adding by path. The bytes of the file, unless there was no memory for them.
+    fn write_unscanned(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        let mut bytes = Vec::new();
+        let is_kept = self.without_repository(|index| index.write_into(&mut bytes))?;
+        if is_kept && (cfg!(debug_assertions) || super::failpoint_armed()) {
+            assert!(holds_exactly(&self.guard.work, &bytes), "the bytes that are kept are not those of the file");
+        }
+        Ok(is_kept.then_some(bytes))
+    }
+
+    /// The bytes of the copy that was just written.
+    fn bytes_of_copy(&self, kept: Option<Vec<u8>>) -> Result<Vec<u8>, Error> {
+        kept.map_or_else(|| std::fs::read(&self.guard.work).map_err(|e| io_error(&e)), Ok)
     }
 
     /// [`IndexTxn::smudge_racy`] with the bytes of a file taken as they are, unless it was done already.
@@ -1276,21 +1293,29 @@ impl IndexTxn {
         mark("files as new as the index compared");
         self.prove_trees()?;
         mark("trees proved");
-        self.write_unscanned()?;
+        let kept = self.write_unscanned()?;
         mark("new index written, flushed if asked, moved over the copy");
+        // (without memory for the bytes the copy is read only when the caller wants them, and compared piece by piece otherwise)
+        let after = if keep || kept.is_some() { Some(self.bytes_of_copy(kept)?) } else { None };
         let work = &self.guard.work;
-        let after = keep.then(|| std::fs::read(work)).transpose().map_err(|e| io_error(&e))?;
         let same = match (&self.before, &after) {
             (Some(before), Some(after)) => before == after,
             (Some(before), None) => compare_with(work, before).map_err(|e| io_error(&e))?,
             (None, _) => false,
         };
         mark("compared with the old one");
+        // (its trees were proved above, and these are the bytes that are in the index's place from here on)
         if same {
+            if let Some(bytes) = &self.before {
+                super::proved_trees::remember(&self.target, self.ids, bytes);
+            }
             self.in_place = InPlace::Same;
             return Ok(false);
         }
         self.install()?;
+        if let Some(bytes) = &after {
+            super::proved_trees::remember(&self.target, self.ids, bytes);
+        }
         self.before = after;
         self.in_place = InPlace::Written;
         Ok(true)
@@ -1301,8 +1326,12 @@ impl IndexTxn {
     pub fn commit(mut self) -> Result<(), Error> {
         self.smudge_racy_raw()?;
         self.prove_trees()?;
-        self.write_unscanned()?;
-        self.install()
+        let written = self.write_unscanned()?;
+        self.install()?;
+        if let Some(bytes) = written {
+            super::proved_trees::remember(&self.target, self.ids, &bytes);
+        }
+        Ok(())
     }
 
     /// The written copy becomes the lock file, and that the index.
@@ -1780,6 +1809,7 @@ mod smudge_tests {
         let ahead = SystemTime::now() + Duration::from_secs(10);
         let mut index = repo.index().unwrap();
         for (file, text) in files {
+            std::fs::create_dir_all(top.join(file).parent().unwrap()).unwrap();
             std::fs::write(top.join(file), text).unwrap();
             std::fs::File::options().write(true).open(top.join(file)).unwrap().set_modified(ahead).unwrap();
             index.add_path(Path::new(file)).unwrap();
@@ -2062,6 +2092,39 @@ mod smudge_tests {
         }
     }
 
+    /// The trees in the index of our last write are not proved a second time, and those in any other index are.
+    #[test]
+    fn only_the_index_that_was_left_has_its_trees_proved() {
+        let (top, _) = racy_repository("trees-proved", &[("a.txt", "aaaa"), ("dir/b.txt", "bbbb")]);
+        let path = top.join(".git").join("index");
+        let proved = || IndexTxn::begin(&top, "test").unwrap().trees_proved;
+        assert!(!proved(), "nobody has looked at this index");
+        let mut txn = IndexTxn::begin(&top, "test").unwrap();
+        txn.write_tree().unwrap();
+        assert!(txn.commit_if_changed().unwrap());
+        assert!(proved());
+        // (a write that changes nothing leaves the index that was proved)
+        assert!(!IndexTxn::begin(&top, "test").unwrap().commit_if_changed().unwrap());
+        assert!(proved());
+        let ours = std::fs::read(&path).unwrap();
+        let mut theirs = ours.clone();
+        let (end, tree) = (ours.len() - 20, ours.windows(4).rposition(|name| name == b"TREE").unwrap());
+        // (the last byte of the extension is one of an id)
+        assert!(tree + 8 < end);
+        theirs[end - 1] ^= 1;
+        let sum = Format::Sha1.file_digest(&theirs[..end]);
+        theirs[end..].copy_from_slice(&sum);
+        std::fs::write(&path, &theirs).unwrap();
+        assert!(!proved(), "an index with another tree");
+        // (the end of our file under another content: the index is refused)
+        theirs[end..].copy_from_slice(&ours[end..]);
+        std::fs::write(&path, &theirs).unwrap();
+        assert!(IndexTxn::begin(&top, "test").is_err());
+        std::fs::write(&path, &ours).unwrap();
+        assert!(proved());
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
     /// A racy entry whose file has another size is left as it is, and nothing is read for it: the size shows the
     /// change.
     #[test]
@@ -2205,7 +2268,7 @@ mod smudge_tests {
     }
 
     /// An edit must never turn into "clean": an entry whose blob is not in the object store is smudged all the same
-    /// (Git only writes `sd_size = 0`), not left with its size because the index refused the replacement.
+    /// (Git only writes the size 0), not left with its size because the index refused the replacement.
     #[test]
     fn a_racy_entry_whose_blob_is_missing_is_still_smudged() {
         let (top, ahead) = racy_repository("smudge-missing", &[("a.txt", "aaaa")]);

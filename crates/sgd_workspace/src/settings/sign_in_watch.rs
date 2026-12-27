@@ -1,8 +1,9 @@
 //! Port of `Settings/SignInWatch.cs`.
 //!
 //! For a remote command that can open a credential prompt (a browser sign-in, a passphrase, a security-key touch):
-//! when it has not finished after `DELAY`, the operation text becomes "Waiting for sign-in…" so the user knows the
-//! window is not stuck, and Cancel stays available (the prompt belongs to Git's helper process, which Cancel stops).
+//! when it has not finished after `DELAY`, the operation text becomes "Waiting for the server…" so the user knows the
+//! window is not stuck (C# says "Waiting for sign-in…"; the app's own questions are dialogs, so while the text shows,
+//! the app has asked nothing), and Cancel stays available (the prompt belongs to Git's helper process, which Cancel stops).
 //! It cannot know whether a prompt is really open, so it says what is likely; dropping it (the transfer started)
 //! stops the hint. One thing it does know: while a security key waits for a touch, the text says so. Use: `let _watch = SignInWatch::start(&handle, clock, may_prompt, None);`
 //!
@@ -29,7 +30,7 @@ pub struct SignInWatch {
 
 impl SignInWatch {
     pub const DELAY: Duration = Duration::from_secs(2);
-    pub const TEXT: &'static str = "Waiting for sign-in…";
+    pub const TEXT: &'static str = "Waiting for the server…";
     pub const TOUCH_TEXT: &'static str = "Touch your security key to continue.";
 
     /// `mirror` also receives the text (a dialog that shows the operation's progress).
@@ -110,7 +111,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_transfer_that_does_not_start_says_it_waits_for_sign_in(cx: &mut TestAppContext) {
+    fn a_transfer_that_does_not_start_says_it_waits_for_the_server(cx: &mut TestAppContext) {
         let clock = ManualClock::new();
         let tracker = cx.new(OperationTracker::new);
         let handle = start(&tracker, OperationOptions::WRITE, cx);

@@ -10,11 +10,12 @@ use crate::model::*;
 use crate::native_diff_drivers::{ContentRule, DiffDrivers};
 use crate::native_renames::{Candidate, Files, pair_renames};
 use crate::native_rows::{Found, Row};
-use crate::native_write::remote_rules::{Unclear, Upstreams};
+use crate::native_write::remote_rules::Upstreams;
 use crate::object_id::{Format, IdSet};
 use crate::parse::{InProgress, in_progress};
 use crate::paths::trim_separators;
 use crate::process::{Decline, OrDecline, full_path};
+use crate::submodule_folder::{Stands, SubmoduleFolder};
 use git2::{Delta, Oid, Repository, StatusOptions};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -396,12 +397,13 @@ pub(crate) fn align_search_paths(locations: &crate::locations::GitLocations) -> 
 // NativeRepositoryPool.cs
 
 const MAX_IDLE_PER_DIRECTORY: usize = 2;
-/// The watcher closes the handles of the checkout on screen as soon as Git touches its packs (`release_objects`). Without one
-/// (a network drive, a checkout that is not shown) an old pack is held for up to this long after the last read. Git for Windows
-/// deletes a pack it has replaced with a plain `unlink`, which fails while the file is mapped: by its source (`mingw_unlink`, not
-/// checked in a test) it tries again for about 70 ms, then asks "Should I try again?" in a terminal and otherwise leaves the old pack
-/// where it is. Nothing is lost by that; the next `git gc` deletes it. With 5 s instead, a refresh after a longer pause would open
-/// the handle again: 0.8 ms more with 50 files, 12 with 5,000 and 117 with 50,000 (`a_refresh_after_the_handles_were_closed`).
+/// The watcher closes the handles of the checkout on screen as soon as Git touches its packs (`release_objects`).
+/// Without one (a network drive, a checkout that is not shown) an old pack is held for up to this long after the last
+/// read. Git for Windows deletes a pack it has replaced with a plain `unlink`, which fails while the file is mapped.
+/// It is said (not checked in a test) to try again for about 70 ms, then to ask "Should I try again?" in a terminal and
+/// otherwise to leave the old pack where it is. Nothing is lost by that; the next `git gc` deletes it. With 5 s instead,
+/// a refresh after a longer pause would open the handle again: 0.8 ms more with 50 files, 12 with 5,000 and 117 with
+/// 50,000 (`a_refresh_after_the_handles_were_closed`).
 const IDLE_LIFETIME: Duration = Duration::from_secs(30);
 
 struct Handle {
@@ -663,23 +665,6 @@ pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
 
 // ---------------------------------------------------------------------------------------------------------------
 // Attributes (GitRepository.Preview.cs HasSimpleAttributes)
-
-pub(crate) fn is_reparse_point(path: &Path) -> bool {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                metadata.file_attributes() & 0x400 != 0 || metadata.file_type().is_symlink()
-            }
-            #[cfg(not(windows))]
-            {
-                metadata.file_type().is_symlink()
-            }
-        }
-        Err(_) => false,
-    }
-}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Status (GitRepository.WorkspaceStatus.cs)
@@ -1174,7 +1159,7 @@ fn read_status_from(
     {
         return Err(Decline::new("the repository is bare or opened somewhere else than it was found"));
     }
-    let config = repo.config().or_decline("the configuration cannot be read")?;
+    let config = crate::config_value::as_they_are(repo).or_decline("the configuration cannot be read")?;
     if let Some(decline) = unreadable_include(&config) {
         return Err(decline);
     }
@@ -1202,14 +1187,14 @@ fn read_status_from(
     );
     match &index {
         Some(index) => {
-            // (the whole status compares what is there beside a sparse checkout itself, below)
-            let sparse = !matches!(rows, Rows::Whole | Rows::Read | Rows::ReadSetAside)
-                && config_bool(&config, "core.sparsecheckout") == Some(true)
+            let sparse = config_bool(&config, "core.sparsecheckout") == Some(true)
                 && config_bool(&config, "sparse.expectfilesoutsideofpatterns") != Some(true);
             exceptions = index_exceptions(
                 index,
                 config_bool(&config, "core.ignorecase").unwrap_or(false),
                 sparse.then_some(directory.as_path()),
+                // (the whole status compares the files that are there beside a sparse checkout itself, below)
+                !matches!(rows, Rows::Whole | Rows::Read | Rows::ReadSetAside),
             );
         }
         None => {
@@ -1510,14 +1495,17 @@ fn branch_state(
             match Upstreams::of_one(repo, config, ids).of(head_name.strip_prefix("refs/heads/").unwrap_or(branch_name))
             {
                 Ok(followed) => followed,
-                Err(Unclear::Rule { remote, what, rule }) => {
+                Err(unclear) => {
+                    // (Git's `status --porcelain`, `add` and `commit` work: tests/native_unclear_upstream.rs)
+                    let Some(why) = unclear.shown() else {
+                        return Err(Decline::new(format!("the upstream branch name cannot be read ({unclear})")));
+                    };
                     bad_rule = Some(format!(
-                        "The upstream of {branch_name} can't be shown: the remote {remote} has an invalid {what} setting \
-                         ({rule}). Correct or remove it in the repository's configuration."
+                        "The upstream of {branch_name} can't be shown: {why}. Correct or remove it in the repository's \
+                         configuration."
                     ));
                     None
                 }
-                Err(why) => return Err(Decline::new(format!("the upstream branch name cannot be read ({why})"))),
             }
         }
     {
@@ -1533,7 +1521,8 @@ fn branch_state(
                 {
                     // The same count as `rev-list --left-right --count`: commits on either side of the merge base.
                     let stop = StopWhen(stop);
-                    let counted = Ancestry::open(repo, &stop).and_then(|mut walk| walk.apart(tip, upstream_tip));
+                    let counted =
+                        Ancestry::open_with(repo, config, &stop).and_then(|mut walk| walk.apart(tip, upstream_tip));
                     let (left, right) = match counted {
                         Ok(counted) => counted,
                         Err(error) if error.is::<Cancelled>() => {
@@ -1572,7 +1561,7 @@ pub(crate) fn read_status_basics(
     let directory = location.worktree_path.as_ref().or_decline("the repository has no working folder")?;
     let lease = git.engine().open(git, directory, location).or_decline("the repository cannot be opened")?;
     let repo = lease.repository();
-    let config = repo.config().or_decline("the configuration cannot be read")?;
+    let config = crate::config_value::as_they_are(repo).or_decline("the configuration cannot be read")?;
     let BranchState { tip, branch, upstream, ahead, behind, bad_rule } =
         branch_state(repo, &config, true, without_packed, &|| false)?;
     // (an operation that is not known keeps the actions off, as one in progress does)
@@ -1901,6 +1890,21 @@ fn collect_changes(
     if let Some(index) = index {
         answered.extend(crate::native_rows::additions_left_out(index, repo, head_tree.as_ref(), &answered, journal)?);
     }
+    let beside = exceptions.submodules_there.clone();
+    if !beside.is_empty() {
+        let mut missing: HashMap<&String, git2::Status> = beside
+            .iter()
+            .filter(|(path, _)| journal.is_none_or(|area| area.covers(path)))
+            .map(|(path, state)| (path, *state))
+            .collect();
+        for row in &mut answered {
+            if let Some(state) = row.path.as_ref().ok().and_then(|path| missing.remove(path)) {
+                row.state |= state; // (it is staged as well)
+            }
+        }
+        let missing = missing.into_iter();
+        answered.extend(missing.map(|(path, state)| Row { path: Ok(path.clone()), state, staged: None }));
+    }
     let mut conflicts: HashSet<&str> = HashSet::new();
     let mut changes: Vec<Change> = Vec::with_capacity(answered.len() + walked.files.len() + walked.nested.len());
     for (position, row) in answered.iter().enumerate() {
@@ -2004,6 +2008,7 @@ fn collect_changes(
         }
         // (with another executable bit or as another type it is changed, whatever its content)
         if verdict.is_none()
+            && !beside.contains_key(path)
             && state.intersects(git2::Status::WT_MODIFIED | git2::Status::WT_TYPECHANGE)
             && !walked.known.changed.contains_key(path)
         {
@@ -2160,7 +2165,7 @@ fn collect_changes(
                 continue;
             }
         }
-        if walked.known.there.contains(&path) {
+        if walked.known.there.contains(&path) || beside.get(&path) == Some(&git2::Status::WT_MODIFIED) {
             changes[row].worktree_code = '.'; // (nothing is known of it yet)
         }
         let mut change = std::mem::replace(&mut changes[row], plain_change(&path));
@@ -2183,6 +2188,12 @@ fn collect_changes(
             exceptions.unread.push(UnreadPath { path, reason: reason.to_string() });
             gone[row] = true;
             continue;
+        }
+        if exceptions.unchecked.contains(&path) {
+            // (it is staged, and Git was told not to look at its folder)
+            change.worktree_code = '.';
+            change.commit_moved = false;
+            change.changed_inside = false;
         }
         if change.index_code == '.' && change.worktree_code == '.' {
             // only what changed inside it: with the content left out, Git does not list the submodule
@@ -2938,6 +2949,9 @@ struct IndexExceptions {
     /// Assume-unchanged and skip-worktree entries: Git trusts the index and does not compare their working files.
     /// Shared: a sparse checkout can have a hundred thousand, and the exceptions are copied before each comparison.
     unchecked: std::sync::Arc<HashSet<String>>,
+    /// The submodules outside a sparse checkout that are there all the same, with what the look at the place alone tells.
+    /// libgit2 has no word on them; Git compares them like those inside.
+    submodules_there: HashMap<String, git2::Status>,
     /// Where the answer differs from Git's on purpose (see `RepositoryStatus::notes`).
     notes: Vec<String>,
 }
@@ -2951,8 +2965,13 @@ pub(crate) const OUTSIDE_AND_THERE: &str = "it is outside the sparse checkout bu
 /// acted on by "Stage all").
 ///
 /// `sparse_present` is the folder to look in when a sparse checkout is on: Git clears the skip-worktree bit of an entry
-/// whose file is there (`clear_skip_worktree_from_present_files`) and then compares it like any other.
-fn index_exceptions(index: &IndexFile, ignore_case: bool, sparse_present: Option<&Path>) -> IndexExceptions {
+/// whose file is there and then compares it like any other. `files`: such a file is named as unread (a submodule never is).
+fn index_exceptions(
+    index: &IndexFile,
+    ignore_case: bool,
+    sparse_present: Option<&Path>,
+    files: bool,
+) -> IndexExceptions {
     let mut found = IndexExceptions::default();
     if ignore_case {
         // Two tracked names that differ only in capitals are one file where the file system ignores case: Git's status
@@ -2977,6 +2996,8 @@ fn index_exceptions(index: &IndexFile, ignore_case: bool, sparse_present: Option
         }
     }
     let mut folders = sparse_present.map(crate::native_stale::Folders::new);
+    let is_named =
+        |path: &str| sparse_present.is_some_and(|folder| std::fs::symlink_metadata(folder.join(path)).is_ok());
     let mut unchecked =
         HashSet::with_capacity(index.entries.iter().filter(|entry| entry.assume_valid || entry.skip_worktree).count());
     for entry in &index.entries {
@@ -2996,8 +3017,32 @@ fn index_exceptions(index: &IndexFile, ignore_case: bool, sparse_present: Option
         if let Some(reason) = reason {
             found.unread.push(UnreadPath { path: entry.path.clone(), reason });
         } else if entry.skip_worktree
+            && entry.mode == 0o160000
+            && !entry.assume_valid
             && folders.as_mut().is_some_and(|folders| folders.may_hold(&entry.path))
-            && sparse_present.is_some_and(|folder| std::fs::symlink_metadata(folder.join(&entry.path)).is_ok())
+            && let Some(stands) = sparse_present.map(|folder| SubmoduleFolder::look(folder, &entry.path))
+        {
+            let state = match stands {
+                Ok(Stands::Folder) => git2::Status::WT_MODIFIED, // (or not: `describe_submodule` asks it)
+                Ok(Stands::File | Stands::Link) => git2::Status::WT_TYPECHANGE,
+                // (Git asks for the name through the link, and then takes what it found there for no part of the checkout)
+                Ok(Stands::BehindALink) if is_named(&entry.path) => git2::Status::WT_DELETED,
+                Ok(Stands::Nothing | Stands::BehindALink) => {
+                    unchecked.insert(entry.path.clone());
+                    continue;
+                }
+                Err(error) => {
+                    let reason = format!("it cannot be looked at ({error:#})");
+                    found.unread.push(UnreadPath { path: entry.path.clone(), reason });
+                    continue;
+                }
+            };
+            found.submodules_there.insert(entry.path.clone(), state);
+        } else if entry.skip_worktree
+            && files
+            && entry.mode != 0o160000
+            && folders.as_mut().is_some_and(|folders| folders.may_hold(&entry.path))
+            && is_named(&entry.path)
         {
             // Git compares a file that is there like any other; libgit2 does not look at skip-worktree entries.
             found.unread.push(UnreadPath { path: entry.path.clone(), reason: OUTSIDE_AND_THERE.to_string() });
@@ -3084,8 +3129,8 @@ pub(crate) fn iso_date(seconds: i64, offset_minutes: i32, zulu: bool) -> String 
     )
 }
 
-/// pretty.c `format_subject` for `%s`: skip blank lines, then join the lines of the first paragraph with one space,
-/// each without trailing white space (C#: `GitSubject`).
+/// The subject of a message as `%s` prints it: skip blank lines, then join the lines of the first paragraph with one
+/// space, each without trailing white space (C#: `GitSubject`).
 pub(crate) fn git_subject(message: &str) -> String {
     const WHITESPACE: [char; 5] = [' ', '\t', '\r', '\u{b}', '\u{c}'];
     let lines: Vec<&str> = message.split('\n').collect();
@@ -3179,7 +3224,7 @@ fn commit_texts_shown(commit: &git2::Commit) -> Option<(String, String)> {
     Some((lossy(commit.author().name_bytes()), format!("{subject} {note}")))
 }
 
-/// The commit IDs of History in Git's default order (revision.c, no limiting options): pop the newest commit from a
+/// The commit IDs of History in Git's default order (no limiting options): pop the newest commit from a
 /// list sorted by committer date, where a parent is inserted after every queued commit with the same or a newer date;
 /// parents are queued once. Returns the `wanted` IDs after the first `skip` that `keep` (a test of the message)
 /// accepts, fewer when the history ends; `within` limits the walk to a set of commits (the commits of a range). None
@@ -3738,8 +3783,8 @@ pub(crate) fn try_open(git: &Git, path: &Path) -> Option<RepositoryLocation> {
     let git_directory = directory.join(".git");
     if !git_directory.is_dir()
         || git_directory.join("commondir").exists()
-        || is_reparse_point(&directory)
-        || is_reparse_point(&git_directory)
+        || crate::links::is_link_at(&directory)
+        || crate::links::is_link_at(&git_directory)
     {
         return None;
     }

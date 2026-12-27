@@ -576,7 +576,15 @@ fn generated(count: usize) -> Vec<Vec<u8>> {
     all
 }
 
-/// `git checkout-index` for `in/<name>` of all `names`. Where a signal ends Git, the halves are asked one after the other;
+/// Whether the system ended the program: by a signal, or on Windows with one of its own error numbers (0xC.......).
+fn gave_no_answer(status: std::process::ExitStatus) -> bool {
+    match status.code() {
+        None => cfg!(unix),
+        Some(code) => cfg!(windows) && code as u32 >> 28 == 0xC,
+    }
+}
+
+/// `git checkout-index` for `in/<name>` of all `names`. Where Git ends without an answer, the halves are asked one after the other;
 /// returned are the names it gave no answer for even alone.
 fn write_out(root: &Path, names: &[String]) -> Vec<String> {
     use std::io::Write;
@@ -595,8 +603,12 @@ fn write_out(root: &Path, names: &[String]) -> Vec<String> {
     if output.status.success() {
         return Vec::new();
     }
-    let by_signal = cfg!(unix) && output.status.code().is_none();
-    assert!(by_signal, "git checkout-index: {}: {}", output.status, String::from_utf8_lossy(&output.stderr));
+    assert!(
+        gave_no_answer(output.status),
+        "git checkout-index: {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
     if let [name] = names {
         return vec![name.clone()];
     }

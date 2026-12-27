@@ -369,7 +369,7 @@ fn replace_user_info(text: &str, user: Option<&str>) -> String {
 }
 
 /// A user name as it is written into a URL: everything but unreserved characters is escaped.
-fn escape_user(user: &str) -> String {
+pub(crate) fn escape_user(user: &str) -> String {
     let mut escaped = String::new();
     for byte in user.bytes() {
         if byte.is_ascii_alphanumeric()

@@ -514,7 +514,7 @@ fn read_checked(file: &Path) -> Result<Option<Vec<u8>>, Decline> {
         Err(error) if crate::not_there::is_absent(&error) => return Ok(None),
         Err(error) => return Err(Decline::transient(format!("{} could not be read ({error})", file.display()))),
     };
-    if metadata.file_type().is_symlink() || crate::native::is_reparse_point(file) {
+    if crate::links::is_link(&metadata) {
         return Err(Decline::new(format!("{} is a link, which Git does not read", file.display())));
     }
     if !metadata.is_file() {
@@ -545,7 +545,7 @@ pub(crate) fn check_attribute_files_are_files(repo: &git2::Repository, path: &st
     loop {
         let file = root.join(directory.unwrap_or(Path::new(""))).join(".gitattributes");
         if let Ok(metadata) = std::fs::symlink_metadata(&file)
-            && (metadata.file_type().is_symlink() || crate::native::is_reparse_point(&file))
+            && crate::links::is_link(&metadata)
         {
             return Err(Decline::new(format!("{} is a link, which Git does not read", file.display())));
         }

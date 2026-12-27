@@ -442,9 +442,7 @@ impl<'a> Folders<'a> {
         let (parent, name) = folder.rsplit_once('/').unwrap_or(("", folder));
         match above {
             Kind::Folder => match std::fs::symlink_metadata(self.directory.join(folder)) {
-                Ok(found) if found.is_dir() && !crate::native::is_reparse_point(&self.directory.join(folder)) => {
-                    Kind::Folder
-                }
+                Ok(found) if found.is_dir() => Kind::Folder,
                 Err(error) if crate::not_there::is_missing(&error) => {
                     // (where the disk tells capitals apart, the folder can be there under another spelling)
                     if self.fold && self.has(parent, name) != Some(false) { Kind::Unknown } else { Kind::Gone }

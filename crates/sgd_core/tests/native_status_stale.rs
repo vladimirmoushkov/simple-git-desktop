@@ -1,5 +1,5 @@
 //! G2 recheck finding 3 (with N7): a tracked file whose stat data no longer fits its index entry is looked at again by
-//! Git, converted as `convert_to_git` does (`text`, `eol`, `crlf`, `ident`, `core.autocrlf`) and compared with the
+//! Git, converted as `git add` does (`text`, `eol`, `crlf`, `ident`, `core.autocrlf`) and compared with the
 //! entry's blob. libgit2 decides with its own reading of those attributes, which differs from Git's, so the built-in
 //! status answers this question itself (`native_stale`, with the shared converter) and names what it cannot do. What it
 //! lists must equal `git status --porcelain=v2 --untracked-files=all` through the command Git (the oracle).

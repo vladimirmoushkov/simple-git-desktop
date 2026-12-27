@@ -37,6 +37,7 @@ pub mod kept_commits;
 pub mod layout;
 mod lfs;
 mod line_staging;
+mod links;
 pub mod locations;
 mod message_text;
 mod model;
@@ -212,6 +213,7 @@ pub use process::{Busy, GitError, GitResult, RunOptions, Unsupported, busy, obse
 pub use progress::Progress;
 pub use reads::status_arguments;
 pub use revisions::{MAXIMUM_REWRITE_DIVERGENCE, is_small_remote_rewrite};
+pub use set_aside::LostFiles;
 pub use settings::looks_like_commit_id;
 pub use speed_up::{FILE_MONITOR_MINIMUM_VERSION, PathTest, SPEED_UP_WRITE, SpeedUpPlatform, parse_git_build};
 pub use ssh_askpass::answer_ssh_question;

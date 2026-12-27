@@ -53,6 +53,8 @@ typedef struct {
 	         expect_continue : 1,      /**< Use expect/continue negotiation */
 	         new_connection : 1,       /**< Simple Git Desktop: not on a used one */
 	         after_the_list : 1,       /**< ... but for the one the list has just come on */
+	         after_a_question : 1,     /**< ... or a small request, on one that has stayed open */
+	         is_question : 1,          /**< Simple Git Desktop: small, and may go twice */
 	         is_push : 1;              /**< Simple Git Desktop: it carries what is pushed */
 } git_http_request;
 

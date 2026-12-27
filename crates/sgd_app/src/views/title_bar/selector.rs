@@ -355,10 +355,13 @@ impl<T: FlyoutRow> SelectorPanel<T> {
                                 ),
                             )
                             .children(data.detail.clone().filter(|detail| !detail.is_empty()).map(|detail| {
+                                // A short detail ("main") stays whole; the long name beside it gives way.
+                                let short = detail.chars().count() <= 20;
                                 div()
                                     .min_w(px(0.))
                                     .max_w(px(200.))
                                     .truncate()
+                                    .when(short, |d| d.flex_none())
                                     .text_color(palette.text_muted)
                                     .child(detail)
                             }))

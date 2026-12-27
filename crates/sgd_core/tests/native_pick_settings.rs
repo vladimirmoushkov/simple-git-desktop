@@ -1,5 +1,5 @@
-//! A hook that changes `commit.cleanup` while several commits are picked, with Git as the oracle: Git asks the setting once,
-//! before the first pick, so the change counts for the next cherry-pick and not for the rest of this one.
+//! A hook that changes `commit.cleanup` or `user.name` while several commits are picked, with Git as the oracle: Git asks for them
+//! once, before the first pick, so the change counts for the next cherry-pick and not for the rest of this one.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -35,22 +35,43 @@ fn messages(dir: &Path) -> Vec<String> {
     ids.lines().map(raw).collect()
 }
 
+/// The names in the newest commits and in the newest lines of HEAD's reflog.
+fn committers(dir: &Path) -> String {
+    git_ok(dir, &["log", "-3", "--format=%an, %cn, %ce"]) + &git_ok(dir, &["log", "-g", "-3", "--format=%gn", "HEAD"])
+}
+
+/// The dates of a test's commit, without the name of the committer: that is what the settings say.
+fn only_the_date() -> Vec<(String, String)> {
+    dated(T0 + 100)
+        .into_iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "GIT_COMMITTER_NAME" | "GIT_COMMITTER_EMAIL"))
+        .collect()
+}
+
 #[test]
-fn a_hook_that_changes_the_cleanup_is_heard_by_the_next_cherry_pick() {
+fn a_hook_that_changes_the_settings_is_heard_by_the_next_cherry_pick() {
+    let env = only_the_date();
+    let refs: Vec<(&str, &str)> = env.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
     let mut different = Vec::new();
     for event in ["prepare-commit-msg", "post-commit", "reference-transaction"] {
-        for (before, after) in [("", "strip"), ("strip", "verbatim"), ("whitespace", "no-such-word")] {
+        for (key, before, after) in [
+            ("commit.cleanup", "", "strip"),
+            ("commit.cleanup", "strip", "verbatim"),
+            ("commit.cleanup", "whitespace", "no-such-word"),
+            ("user.name", "First Name", "Another Name"),
+        ] {
             for record_origin in [false, true] {
-                let name = format!("{event}, from {before:?} to {after:?}, -x {record_origin}");
+                let name = format!("{event}, {key} from {before:?} to {after:?}, -x {record_origin}");
                 let sb = Sandbox::new("pick-settings");
                 let pair = Pair::empty(&sb);
                 pair.both(prepared);
                 pair.both(|dir| {
                     if !before.is_empty() {
-                        git_ok(dir, &["config", "commit.cleanup", before]);
+                        git_ok(dir, &["config", key, before]);
                     }
+                    let program = common::git_in_sh();
                     let hook = format!(
-                        "#!/bin/sh\n[ -e .git/done ] && exit 0\n: > .git/done\ngit config commit.cleanup {after}\nexit 0\n"
+                        "#!/bin/sh\n[ -e .git/done ] && exit 0\n: > .git/done\n{program} config {key} '{after}'\nexit 0\n"
                     );
                     std::fs::create_dir_all(git_dir(dir).join("hooks")).unwrap();
                     common::write_hook(git_dir(dir).join("hooks").join(event), hook).unwrap();
@@ -60,20 +81,16 @@ fn a_hook_that_changes_the_cleanup_is_heard_by_the_next_cherry_pick() {
                     let start = git_ok(&pair.git, &["rev-parse", "main"]).trim().to_string();
                     let picks = ["cherry-pick", "-x", "main..side"];
                     let picks: Vec<&str> = picks.into_iter().filter(|word| record_origin || *word != "-x").collect();
-                    let theirs = git_dated_try(&pair.git, T0 + 100, &picks);
+                    let theirs = git_try_env(&pair.git, &env, &picks);
                     let ids = git_ok(&pair.native, &["rev-list", "--reverse", "main..side"]);
                     let ids: Vec<String> = ids.lines().map(String::from).collect();
                     let options = CherryPickOptions { record_origin, ..CherryPickOptions::default() };
-                    let ours = native_dated(T0 + 100).cherry_pick(
-                        &location(&pair.native),
-                        &ids,
-                        &options,
-                        None,
-                        &Cancel::new(),
-                    );
+                    let ours =
+                        native_with(&refs).cherry_pick(&location(&pair.native), &ids, &options, None, &Cancel::new());
                     assert!(theirs.ok(), "{name}: {}", theirs.text());
-                    assert_eq!(git_ok(&pair.git, &["config", "commit.cleanup"]).trim(), after, "{name}");
-                    let (git, mine) = (messages(&pair.git), messages(&pair.native));
+                    assert_eq!(git_ok(&pair.git, &["config", key]).trim(), after, "{name}");
+                    let seen = |dir: &Path| (messages(dir), committers(dir));
+                    let (git, mine) = (seen(&pair.git), seen(&pair.native));
                     if ours.is_err() || git != mine {
                         different.push(format!("{name}, {time}: {ours:?}\n  git  {git:?}\n  ours {mine:?}"));
                     }

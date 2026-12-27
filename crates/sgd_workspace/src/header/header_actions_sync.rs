@@ -106,7 +106,7 @@ impl HeaderActions {
     }
 
     /// Runs a transport of the open repository as a write: the saved authentication of `remote` (`None`: the remote
-    /// Git picks), Git's phase and percent in the status row, "Waiting for sign-in…" while a prompt may be open, and
+    /// Git picks), Git's phase and percent in the status row, "Waiting for the server…" while a prompt may be open, and
     /// Cancel until Core says the operation must finish. C#: `RunTransportAsync`.
     #[allow(clippy::too_many_arguments)] // C#'s `RunTransportAsync` takes the same
     fn run_transport(
@@ -413,7 +413,7 @@ impl HeaderActions {
                         let profile = transport.single.as_ref();
                         match git.rewrite_remote_noticing(location, &rewrite, Some(progress), cancel, profile) {
                             Err(error) if SyncTransport::is_stale_lease(&error) => Err(anyhow!(
-                                "{remote}/{shown_branch} moved after your last fetch, so Git refused to replace it. Fetch, review the new commits and try again.\n\n{error}"
+                                "{remote}/{shown_branch} moved after your last fetch, so it was not replaced. Fetch, review the new commits and try again.\n\n{error}"
                             )),
                             other => {
                                 *sink.lock().expect("the notes are not poisoned") = other?;

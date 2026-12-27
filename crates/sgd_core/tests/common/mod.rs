@@ -6,6 +6,8 @@
 #![allow(dead_code)]
 
 pub mod cache_tree;
+#[cfg(windows)]
+pub mod marked;
 pub mod no_ssh;
 
 use sgd_core::Git;

@@ -76,11 +76,15 @@ fn if_there<T>(result: Result<T>) -> Result<Option<T>> {
 /// Anything but a folder counts, at any depth: a file under a name Git would not take for a reference only makes the answer
 /// more careful.
 fn has_file(folder: &Path) -> Result<bool> {
-    let Some(entries) = if_there(std::fs::read_dir(folder))? else { return Ok(false) };
-    for entry in entries {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() || has_file(&entry.path())? {
-            return Ok(true);
+    let mut left = vec![folder.to_path_buf()];
+    while let Some(folder) = left.pop() {
+        let Some(entries) = if_there(std::fs::read_dir(folder))? else { continue };
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                return Ok(true);
+            }
+            left.push(entry.path());
         }
     }
     Ok(false)

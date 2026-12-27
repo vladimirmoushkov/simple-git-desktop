@@ -100,6 +100,13 @@ pub struct ModalOpen(pub bool);
 
 impl gpui::Global for ModalOpen {}
 
+/// Where the keyboard goes when the open dialog closes, in place of where it was: set by who removes that place while
+/// the dialog is open (a flyout that closes behind the dialog its row opened).
+#[derive(Default)]
+pub struct ReturnFocusInstead(pub Option<gpui::FocusHandle>);
+
+impl gpui::Global for ReturnFocusInstead {}
+
 pub fn modal_open(cx: &gpui::App) -> bool {
     cx.try_global::<ModalOpen>().is_some_and(|open| open.0)
 }

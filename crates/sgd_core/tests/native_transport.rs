@@ -115,8 +115,15 @@ impl CredentialStore for FakeStore {
         Ok(self.entries.lock().unwrap().iter().find(|(known, _)| known == service).map(|(_, c)| c.clone()))
     }
 
-    fn list(&self, prefix: &str) -> Result<Vec<(String, StoredCredential)>, String> {
-        Ok(self.entries.lock().unwrap().iter().filter(|(known, _)| known.starts_with(prefix)).cloned().collect())
+    fn names(&self, prefix: &str) -> Result<Vec<(String, String)>, String> {
+        let entries = self.entries.lock().unwrap();
+        let fitting = entries.iter().filter(|(known, _)| known.starts_with(prefix));
+        Ok(fitting.map(|(known, c)| (known.clone(), c.username.clone())).collect())
+    }
+
+    fn read(&self, service: &str, username: &str) -> Result<Option<StoredCredential>, String> {
+        let entries = self.entries.lock().unwrap();
+        Ok(entries.iter().find(|(known, c)| known == service && c.username == username).map(|(_, c)| c.clone()))
     }
 }
 
@@ -383,6 +390,71 @@ fn http_basic_authentication_uses_the_saved_sign_in_and_asks_at_most_twice() {
     session.set_credential_store(Arc::new(FakeStore::default()));
     session.set_session_credential(&service, USER, PASSWORD);
     no_launch(|| session.fetch(&location, &Cancel::new(), None)).unwrap();
+}
+
+/// An entry whose name only ends in this server's name belongs to the server it starts with.
+#[test]
+fn a_saved_entry_with_a_path_is_no_sign_in_of_the_server() {
+    gated!();
+    let scratch = Scratch::new("http_entry_with_path");
+    let servers = &init().servers;
+    let (_bare, _) = seeded(&servers.http_auth, &scratch, "a");
+    let address = url(&servers.http_auth, "http", "127.0.0.1", "a");
+    let other = format!("http://corp.example/x@127.0.0.1:{}", servers.http_auth.port);
+    let git = engine();
+    git.set_credential_store(FakeStore::with(&other, USER, PASSWORD));
+    let before = authorised_requests(&servers.http_auth);
+    let error = no_launch(|| git.clone_repository(&address, &scratch.path("clone"), &Cancel::new(), None)).unwrap_err();
+    assert_eq!(needs_sign_in(&error).map(|n| n.reason), Some(SignInReason::NothingStored), "{error:#}");
+    assert_eq!(authorised_requests(&servers.http_auth), before, "a sign-in was sent");
+}
+
+/// An account name with an at sign: escaped in the address, as it is in the store (or escaped there too).
+#[test]
+fn an_account_with_an_at_sign_is_found() {
+    gated!();
+    let scratch = Scratch::new("http_at_sign");
+    let user = "bob@corp.example";
+    let server = harness::start_http_with(&scratch.path("server"), &["--user", user, "--password", PASSWORD]);
+    let (bare, seed) = seeded(&server, &scratch, "a");
+    for (number, saved_as) in ["bob@corp.example", "bob%40corp.example"].into_iter().enumerate() {
+        let service = format!("http://{saved_as}@127.0.0.1:{}", server.port);
+        for address in [
+            format!("http://127.0.0.1:{}/a.git", server.port),
+            format!("http://bob%40corp.example@127.0.0.1:{}/a.git", server.port),
+        ] {
+            let git = engine();
+            git.set_credential_store(FakeStore::with(&service, user, PASSWORD));
+            let target = scratch.path(&format!("clone-{number}-{}", usize::from(address.contains('@'))));
+            let location = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None))
+                .unwrap_or_else(|error| panic!("saved as {saved_as}, {address}: {error:#}"));
+            commit(&seed, &format!("{number}-{}.txt", usize::from(address.contains('@'))), "x\n", "more");
+            run_git(&seed, &["push", "--quiet", bare.to_str().unwrap(), "main"]);
+            no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap();
+            assert_eq!(rev(&target, "origin/main"), rev(&seed, "main"));
+        }
+    }
+}
+
+/// The GitHub accounts are the entries of github.com itself: not of a server whose name starts like it, and not of an
+/// entry with a path.
+#[test]
+fn the_github_list_has_only_github() {
+    gated!();
+    let store = FakeStore::default();
+    for (service, user) in [
+        ("https://github.com", "ann"),
+        ("https://bob@github.com", "bob"),
+        ("https://github.com.other.example", "eve"),
+        ("https://github.com/org/repo", "pat"),
+        ("https://corp.example/x@github.com", "pat"),
+    ] {
+        let credential = StoredCredential { username: user.to_string(), secret: PASSWORD.to_string() };
+        store.entries.lock().unwrap().push((service.to_string(), credential));
+    }
+    let git = engine();
+    git.set_credential_store(Arc::new(store));
+    assert_eq!(no_launch(|| git.list_github_accounts(&Cancel::new())).unwrap(), ["ann", "bob"]);
 }
 
 /// "Test connection" in Repository settings: the engine connects, reads the references and sends nothing else. The

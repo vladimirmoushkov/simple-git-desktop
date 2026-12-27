@@ -122,7 +122,7 @@ fn run(git: &Git, operation: &str, folder: &str) -> anyhow::Result<String> {
         "submodule-recorded" => {
             git.check_out_recorded_submodules(&at, &["library".to_string()], None, &cancel)?;
         }
-        "submodule-remove" => drop(git.remove_submodule(&at, "library", 0)?),
+        "submodule-remove" => drop(git.remove_submodule(&at, "library", &Default::default())?),
         "submodule-sync" => git.sync_submodule_url(&at, "library")?,
         other => anyhow::bail!("no operation {other}"),
     }

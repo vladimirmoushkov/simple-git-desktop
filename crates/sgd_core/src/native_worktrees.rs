@@ -195,7 +195,7 @@ pub(crate) fn lock_reason(admin: &Path) -> Result<Option<String>> {
     }
 }
 
-/// Git's `check_candidate_path`, after "already exists": `path` is the folder of a registered worktree (whose folder is
+/// What Git looks at after "already exists": whether `path` is the folder of a registered worktree (whose folder is
 /// missing), locked or not, and `command` is what Git's message tells to override with.
 fn refuse_registered(ctx: &Context, all: &[Registered], path_text: &str, command: &str) -> Result<()> {
     // (any spelling is in the way here, as with Git)
@@ -295,7 +295,7 @@ pub(crate) fn relocate(
         };
         target = format!("{}{}", target.trim_end_matches(['/', '\\']), &name[at..]);
     }
-    // Git's `check_candidate_path`: an existing folder is in the way unless it is empty
+    // as with Git, an existing folder is in the way unless it is empty
     let target_path = Path::new(&target);
     if target_path.exists() {
         let empty_folder = target_path.is_dir() && std::fs::read_dir(target_path).is_ok_and(|mut e| e.next().is_none());
@@ -365,7 +365,7 @@ pub(crate) fn clean_os(error: &std::io::Error) -> String {
     text.split(" (os error").next().unwrap_or(&text).to_string()
 }
 
-/// `validate_no_submodules`: a worktree with a checked-out submodule is neither moved nor removed.
+/// A worktree with a checked-out submodule is neither moved nor removed.
 ///
 /// Git looks at `<admin>/modules` first (the Git directories of the submodules, kept after a deinitialisation too), then
 /// at the index. An index that is there but that this engine cannot read does not say "no submodules": the move is
@@ -416,7 +416,7 @@ struct Start {
     reference: Option<String>,
 }
 
-/// Git's `sanitize_refname_component` for the folder's name.
+/// The name of the folder in `worktrees/`, made a valid part of a reference name as Git makes it.
 pub(crate) fn sanitized_name(raw: &str) -> String {
     let mut out = String::new();
     let mut last = '\0';
@@ -711,11 +711,17 @@ pub(crate) fn add(
     let follows = match &new_start {
         Some(start) => {
             let ids = Format::of(&ctx.repo).map_err(|e| crate::native_write::fatal(&e))?;
-            new_branch::follows(&ctx.repo.config()?, ids, branch, start.reference.as_deref(), ADD)?
+            new_branch::follows(
+                &crate::config_value::as_they_are(&ctx.repo)?,
+                ids,
+                branch,
+                start.reference.as_deref(),
+                ADD,
+            )?
         }
         None => None,
     };
-    let who = identity::reflog_committer(git, &ctx.repo.config()?, None)?;
+    let who = identity::reflog_committer(git, &crate::config_value::as_they_are(&ctx.repo)?, None)?;
     // Large files are downloaded before the branch and the folder are made. (The settings of a new branch are not written yet;
     // git-lfs asks the remote that they will name.)
     let reading = Reading::new(cancel);

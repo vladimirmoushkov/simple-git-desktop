@@ -6,6 +6,9 @@
 //! `IndexTxn`, the owner file and the lock files are the switch's. What cannot be proven safe is refused by name before
 //! any file, reference or log changes, in Git's words for a checkout.
 //!
+//! The submodule can have a sparse checkout of its own: its patterns decide then which files are there, as in a switch
+//! (`native_write::sparse_move`); those of the repository around it have no part in this.
+//!
 //! Two cases share the proof and the writer:
 //! - [`check_out_detached`]: a submodule that is populated moves from its HEAD to another commit and HEAD is detached
 //!   there, with `reference-transaction`, `post-index-change` and `post-checkout`, as Git's checkout runs them;
@@ -21,8 +24,9 @@ use crate::native_write::identity;
 use crate::native_write::index_txn::IndexTxn;
 use crate::native_write::lock_owner::SwitchOwner;
 use crate::native_write::refs::HeadState;
+use crate::native_write::sparse_move::{self, Border, Conflicts, touched};
 use crate::native_write::worktree_guard::{self, MoveRequest, Wording};
-use crate::native_write::{self, guards, head::HeadLock, worktree_writer};
+use crate::native_write::{self, head::HeadLock, worktree_writer};
 use crate::object_id::{Format, zero_beside};
 use crate::process::{git_error, unsupported_error};
 use crate::{Cancel, Git, model::RepositoryLocation};
@@ -87,6 +91,25 @@ fn with_those_of_the_download(mut notices: Vec<String>, request: &MoveRequest<'_
     notices
 }
 
+/// The proof that counts, under the index lock: `first` when the index is what it saw, and in a sparse checkout the only one,
+/// since which files go and come is known from this index alone. It may end with a list of large files to download.
+fn proved(
+    request: &MoveRequest<'_>,
+    txn: &IndexTxn,
+    first: Option<worktree_writer::Token>,
+    from: &bring::From<'_>,
+    round: bring::Round<'_>,
+) -> Result<(worktree_writer::Token, Option<Border>)> {
+    let border = Border::plan(txn, request.changes, &Conflicts::nothing_is_merged(), OP)?;
+    let token = match (&border, first.filter(|first| first.still_valid(&txn.index))) {
+        (Some(border), _) => bring::prove_across(request, &txn.repo, &txn.index, border, from, round)?,
+        (None, Some(first)) => first,
+        (None, None) => worktree_guard::prove_move(request, &txn.repo, &txn.index)?,
+    };
+    let outside = border.as_ref().map(Border::outside).unwrap_or_default();
+    Ok((token.with_outside(outside), border))
+}
+
 /// The files of the commit HEAD names, into the working folder of `location` that is empty, whose repository has no
 /// index: Git's initial checkout. `written` receives what the move creates (nothing when the proof refuses it), so that
 /// the caller can take it back if a later step fails.
@@ -100,7 +123,6 @@ pub(crate) fn write_new_files(
 ) -> Result<Vec<String>> {
     cancel.check()?;
     let repo = native_write::open_for_write(git, location, OP)?;
-    guards::refuse_sparse_checkout(&repo, OP)?;
     let workdir = location.worktree_path.clone().expect("checked by open_for_write");
     let changes = changes_between(&repo, None, commit)?;
     let request = MoveRequest {
@@ -112,18 +134,20 @@ pub(crate) fn write_new_files(
         reading: crate::lfs::store::Reading::new(cancel),
     };
     let wanted_by = bring::From { commit, reference: None, remote: None, stays: STAYS };
-    let first = bring::prove(&request, &repo, &repo.index().map_err(|e| native_write::fatal(&e))?, &wanted_by, round)?;
+    let first = match sparse_move::is_on(&repo, OP)? {
+        true => None,
+        false => {
+            let index = repo.index().map_err(|e| native_write::fatal(&e))?;
+            Some(bring::prove(&request, &repo, &index, &wanted_by, round)?)
+        }
+    };
     cancel.check()?;
     let mut txn = IndexTxn::begin(&native_write::resolved_folder(&workdir), OP)?;
-    let token = if first.still_valid(&txn.index) {
-        first
-    } else {
-        worktree_guard::prove_move(&request, &txn.repo, &txn.index)?
-    };
+    let (token, border) = proved(&request, &txn, first, &wanted_by, round)?;
     // Recorded only now, after the proof: a path the proof refused (a file another program made in the folder while the clone
     // ran) was never this call's, and the take-back must not remove it. Before the proof the plan was recorded, and a refusal
     // took back files the engine had not written (G3 H2).
-    written.record(&workdir, &changes);
+    written.record(&workdir, border.as_ref().map_or(&changes[..], Border::changes));
     let git_dir = repo.path().to_path_buf();
     let applied = txn.move_files_recording(token, &written.made).map_err(|stopped| {
         if stopped.changed {
@@ -138,7 +162,7 @@ pub(crate) fn write_new_files(
             stopped.unchanged(git_error(format!("fatal: {}; no file was changed", stopped.cause), 128))
         }
     })?;
-    txn.commit_if_changed().map_err(|error| {
+    let not_saved = |error: git2::Error| {
         native_write::partial_error(
             OP,
             format!(
@@ -146,7 +170,9 @@ pub(crate) fn write_new_files(
                 error.message()
             ),
         )
-    })?;
+    };
+    border.iter().try_for_each(|border| border.settle(&mut txn)).map_err(not_saved)?;
+    txn.commit_if_changed().map_err(not_saved)?;
     worktree_writer::forget_record(&git_dir);
     Ok(with_those_of_the_download(applied.notices, &request))
 }
@@ -167,7 +193,6 @@ pub(crate) fn check_out_detached(
 ) -> Result<Vec<String>> {
     cancel.check()?;
     let repo = native_write::open_for_write(git, location, OP)?;
-    guards::refuse_sparse_checkout(&repo, OP)?;
     refuse_state(&repo)?;
     native_write::interrupted_merge::before_write(&repo, OP)?;
     native_write::stopped_switch::before_write(git, &repo, cancel)?;
@@ -177,7 +202,7 @@ pub(crate) fn check_out_detached(
         return Ok(Vec::new());
     }
     let who = {
-        let config = repo.config()?;
+        let config = crate::config_value::as_they_are(&repo)?;
         identity::reflog_committer(git, &config, None)?
     };
     let mut hooks = HookSet::locate(git, &repo, OP)?;
@@ -191,13 +216,18 @@ pub(crate) fn check_out_detached(
         changes: &changes,
         reading: crate::lfs::store::Reading::new(cancel),
     };
-    let index = match emptied {
-        // (its entries would say that the files are there)
-        Some(_) => native_write::format_of(&repo)?.new_index(),
-        None => repo.index(),
-    };
     let wanted_by = bring::From { commit: target, reference: None, remote: None, stays: STAYS };
-    let first = bring::prove(&request, &repo, &index.map_err(|e| native_write::fatal(&e))?, &wanted_by, round)?;
+    let first = match sparse_move::is_on(&repo, OP)? {
+        true => None,
+        false => {
+            let index = match emptied {
+                // (its entries would say that the files are there)
+                Some(_) => native_write::format_of(&repo)?.new_index(),
+                None => repo.index(),
+            };
+            Some(bring::prove(&request, &repo, &index.map_err(|e| native_write::fatal(&e))?, &wanted_by, round)?)
+        }
+    };
     cancel.check()?;
 
     let mut owner = SwitchOwner::claim(repo.path(), OP)?;
@@ -238,13 +268,9 @@ pub(crate) fn check_out_detached(
         {
             return Err(stop(&mut hooks, native_write::fatal(&error)));
         }
-        let token = if first.still_valid(&txn.index) {
-            first
-        } else {
-            match worktree_guard::prove_move(&request, &txn.repo, &txn.index) {
-                Ok(token) => token,
-                Err(error) => return Err(stop(&mut hooks, error)),
-            }
+        let (token, border) = match proved(&request, &txn, first, &wanted_by, round) {
+            Ok(proved) => proved,
+            Err(error) => return Err(stop(&mut hooks, error)),
         };
         let git_dir = repo.path().to_path_buf();
         let old_label = head.reflog_name();
@@ -266,11 +292,14 @@ pub(crate) fn check_out_detached(
             )
         };
         if let Some(written) = emptied.as_deref_mut() {
-            written.record(location.worktree_path.as_deref().expect("checked by open_for_write"), &changes);
+            written.record(
+                location.worktree_path.as_deref().expect("checked by open_for_write"),
+                border.as_ref().map_or(&changes[..], Border::changes),
+            );
         }
         // Git's checkout refreshes the index first, while the files and the attributes are still those of the old commit:
         // see `native_write::refresh`.
-        let replaced = changes.iter().map(|change| change.path.as_str());
+        let replaced = touched(&changes, border.as_ref());
         if let Err(error) = native_write::refresh::refresh_index(&mut txn, git, OP, replaced) {
             let cause = error.message();
             let text = format!("fatal: the index could not be compared with the files ({cause}); nothing was changed");
@@ -293,7 +322,8 @@ pub(crate) fn check_out_detached(
         };
         // the refresh left the paths of the move out; the write has just filled the entries of the files it made
         txn.mark_fresh(applied.written.iter().cloned());
-        if let Err(error) = txn.commit_if_changed() {
+        let settled = border.iter().try_for_each(|border| border.settle(&mut txn));
+        if let Err(error) = settled.and_then(|()| txn.commit_if_changed()) {
             return Err(stop(&mut hooks, halfway(format!("the index could not be saved ({})", error.message()))));
         }
         if let Some(written) = emptied {

@@ -1,12 +1,12 @@
 //! What `.gitmodules` and the configuration say about submodules, read as Git reads them, and the checks Git makes on
 //! what it finds there. A name, a path and an address that come from `.gitmodules` are untrusted input: the repository
-//! may be somebody else's. The rules here are Git's own (`submodule-config.c`, `submodule--helper.c`), each with the
+//! may be somebody else's. The rules here are Git's own, each with the
 //! warning Git prints, so that a refusal reads the same:
 //!
 //! - a name with a `..` component (or nothing at all) is ignored with a warning, so the submodule is "not found";
 //! - an address or a path that begins with `-` is ignored with a warning (it could be read as an option);
 //! - `update = !command` in `.gitmodules` is fatal, as is any other unknown value;
-//! - a relative address is resolved against the remote of the superproject, as Git's `relative_url` does.
+//! - a relative address is resolved against the remote of the superproject, as Git does (git-submodule(1), `add`).
 
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
@@ -70,7 +70,7 @@ pub(crate) fn is_dir_sep(c: char) -> bool {
     c == '/' || (cfg!(windows) && c == '\\')
 }
 
-/// Git's `check_submodule_name`: no empty name, no `..` component (both separators count on Windows).
+/// Whether Git takes a name for a submodule: no empty name, no `..` component (both separators count on Windows).
 pub(crate) fn check_submodule_name(name: &str) -> bool {
     !name.is_empty() && !name.split(['/', '\\']).any(|part| part == "..")
 }
@@ -106,7 +106,7 @@ fn has_dos_drive_prefix(value: &str) -> bool {
         && value.as_bytes().get(1) == Some(&b':')
 }
 
-/// Git's `url_is_local_not_ssh`: a path, not `host:path` and not an address with a scheme.
+/// Whether Git takes an address for a path: not `host:path` and not an address with a scheme.
 pub(crate) fn url_is_local_not_ssh(url: &str) -> bool {
     let colon = url.find(':');
     let slash = url.find('/');
@@ -120,7 +120,7 @@ pub(crate) fn is_absolute_path(path: &str) -> bool {
     path.starts_with('/') || (cfg!(windows) && (path.starts_with('\\') || has_dos_drive_prefix(path)))
 }
 
-/// `../` for every folder of `path` (Git's `get_up_path`).
+/// `../` for every folder of `path`.
 pub(crate) fn up_path(path: &str) -> String {
     let count = path.trim_end_matches('/').split('/').filter(|part| !part.is_empty()).count();
     "../".repeat(count)
@@ -240,7 +240,7 @@ impl Modules {
         read
     }
 
-    /// The section that declares `path` (Git's `submodule_from_path`).
+    /// The section that declares `path`.
     pub(crate) fn by_path(&self, path: &[u8]) -> Option<&Entry> {
         self.entries.iter().find(|entry| entry.path.as_deref() == Some(path))
     }

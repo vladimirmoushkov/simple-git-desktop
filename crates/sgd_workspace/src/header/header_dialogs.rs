@@ -21,7 +21,7 @@ use futures::FutureExt as _;
 use futures::channel::oneshot;
 use futures::future::Shared;
 use gpui::{App, AppContext as _, Context, EventEmitter, SharedString, Task};
-use sgd_core::{BranchReference, Cancel, GitAuthentication, HalfMadeWorktree, RemoteRewrite, Worktree};
+use sgd_core::{BranchReference, Cancel, GitAuthentication, HalfMadeWorktree, LostFiles, RemoteRewrite, Worktree};
 
 use super::hooks::AuthenticationChoice;
 use super::repository_registry::{RepositoryRegistry, WorktreeRules};
@@ -606,7 +606,7 @@ pub struct RemoveLeftDialog {
     lost: FieldId,
     /// "No other program is still creating this worktree", where that is a question.
     pub nobody: Option<FieldId>,
-    files: Option<Vec<String>>,
+    files: Option<LostFiles>,
 }
 
 dialog_events!(RemoveLeftDialog);
@@ -635,24 +635,25 @@ impl RemoveLeftDialog {
     }
 
     /// The files that would be lost, once they are read: what the person agrees to.
-    pub fn files(&self) -> Option<&[String]> {
-        self.files.as_deref()
+    pub fn files(&self) -> Option<&LostFiles> {
+        self.files.as_ref()
     }
 
     pub fn lost_text(&self) -> Option<String> {
-        let files = self.files.as_ref()?;
-        if files.is_empty() {
+        let files = self.files.as_ref()?.names();
+        if files.len() == 0 {
             return Some("No file is lost with it.".to_string());
         }
-        let named: Vec<&str> = files.iter().take(FILES_NAMED).map(String::as_str).collect();
-        let rest = match files.len() - named.len() {
+        let all = files.len();
+        let named: Vec<&str> = files.take(FILES_NAMED).collect();
+        let rest = match all - named.len() {
             0 => String::new(),
             more => format!("\nand {} more", n0(more as i64)),
         };
         Some(format!("Lost with it, not complete or changed:\n{}{rest}", named.join("\n")))
     }
 
-    pub fn loaded(&mut self, files: Vec<String>, cx: &mut Context<Self>) {
+    pub fn loaded(&mut self, files: LostFiles, cx: &mut Context<Self>) {
         self.files = Some(files);
         let text = self.lost_text().unwrap_or_default();
         self.form.set_note(self.lost, text);

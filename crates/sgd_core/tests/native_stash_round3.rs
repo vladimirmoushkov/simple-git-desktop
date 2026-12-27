@@ -207,7 +207,7 @@ fn s1_a_file_removed_from_the_index_but_on_disk_is_stashed_as_git_does() {
 
 // ------------------------------------------------------------------------------------------------------------- S2
 
-/// S2: the message in the reflog is cleaned as Git's `copy_reflog_msg` does (runs of white space become one space, the
+/// S2: the message in the reflog is cleaned as Git does it (runs of white space become one space, the
 /// ends are trimmed), so a pasted line break never reaches the stash list.
 #[test]
 fn s2_a_message_is_cleaned_for_the_reflog_as_git_does() {

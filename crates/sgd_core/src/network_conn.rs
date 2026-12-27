@@ -694,6 +694,16 @@ impl<'a> Link<'a> {
         self.state.pack_sent.get()
     }
 
+    /// The push went out as one request on a connection that had been used before, and that ended without a byte of an answer.
+    pub(crate) fn was_push_closed(&self) -> bool {
+        self.is_http() && self.waits.push_request() == crate::network_wait::PushRequest::Closed
+    }
+
+    /// From here on a push doesn't go on the connection of the list.
+    pub(crate) fn push_goes_alone(&self) {
+        self.waits.push_goes_alone();
+    }
+
     pub(crate) fn is_ssh(&self) -> bool {
         self.ssh.is_some()
     }
@@ -1654,8 +1664,12 @@ mod tests {
             Ok(None)
         }
 
-        fn list(&self, _: &str) -> Result<Vec<(String, StoredCredential)>, String> {
+        fn names(&self, _: &str) -> Result<Vec<(String, String)>, String> {
             Ok(Vec::new())
+        }
+
+        fn read(&self, _: &str, _: &str) -> Result<Option<StoredCredential>, String> {
+            Ok(None)
         }
     }
 
@@ -1708,8 +1722,12 @@ mod tests {
                 if service == "https://example.test" { Err("not text".into()) } else { self.0.find(service) }
             }
 
-            fn list(&self, prefix: &str) -> Result<Vec<(String, StoredCredential)>, String> {
-                self.0.list(prefix)
+            fn names(&self, prefix: &str) -> Result<Vec<(String, String)>, String> {
+                self.0.names(prefix)
+            }
+
+            fn read(&self, service: &str, username: &str) -> Result<Option<StoredCredential>, String> {
+                self.0.read(service, username)
             }
 
             fn save(&self, service: &str, credential: &StoredCredential) -> Result<(), String> {
@@ -1746,8 +1764,15 @@ mod tests {
             Ok(self.entries.lock().unwrap().iter().find(|(known, _)| known == service).map(|(_, c)| c.clone()))
         }
 
-        fn list(&self, prefix: &str) -> Result<Vec<(String, StoredCredential)>, String> {
-            Ok(self.entries.lock().unwrap().iter().filter(|(known, _)| known.starts_with(prefix)).cloned().collect())
+        fn names(&self, prefix: &str) -> Result<Vec<(String, String)>, String> {
+            let entries = self.entries.lock().unwrap();
+            let fitting = entries.iter().filter(|(known, _)| known.starts_with(prefix));
+            Ok(fitting.map(|(known, c)| (known.clone(), c.username.clone())).collect())
+        }
+
+        fn read(&self, service: &str, username: &str) -> Result<Option<StoredCredential>, String> {
+            let entries = self.entries.lock().unwrap();
+            Ok(entries.iter().find(|(known, c)| known == service && c.username == username).map(|(_, c)| c.clone()))
         }
 
         fn save(&self, service: &str, credential: &StoredCredential) -> Result<(), String> {

@@ -445,8 +445,9 @@ static int generate_request(
 		 * of references has only just come on it).
 		 */
 		request->new_connection = stream->service->chunked && !needs_probe(stream);
-		request->after_the_list = transport->last_service == &receive_pack_ls_service ||
-		                          transport->last_service == &receive_pack_service;
+		request->after_the_list = transport->last_service == &receive_pack_ls_service &&
+		                          !git_server_wait__ask(GIT_SERVER_WAIT_PUSH_ALONE, 0);
+		request->after_a_question = transport->last_service == &receive_pack_service;
 	}
 
 	transport->last_service = stream->service;
@@ -808,6 +809,13 @@ static int push_ask(http_stream *stream)
 		request.chunked = 0;
 		request.content_length = 4;
 
+		/*
+		 * It may go on a connection that was idle for longer (patch 122):
+		 * where that is closed, it goes once more.
+		 */
+		request.new_connection = 0;
+		request.is_question = 1;
+
 		if ((error = git_http_client_send_request(client, &request)) < 0 ||
 		    (error = git_http_client_send_body(client, "0000", 4)) < 0 ||
 		    (error = git_http_client_read_response(&response, client)) < 0) {
@@ -941,6 +949,10 @@ static int push_start(http_stream *stream, bool whole)
 	error = push_too_many();
 
 done:
+	/* (whoever pushes can look at the server's list, and send it again) */
+	if (error < 0 && whole && git_http_client_was_closed(client))
+		git_server_wait__tell(GIT_SERVER_WAIT_PUSH_CLOSED);
+
 	git_http_response_dispose(&response);
 	git_net_url_dispose(&url);
 	return error;

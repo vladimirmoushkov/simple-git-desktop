@@ -652,3 +652,18 @@ fn a_busy_total_and_strip_are_read_again(cx: &mut TestAppContext) {
     once_read_again(&harness, cx, shows);
     assert_eq!(harness.operations.read_with(cx, |o, _| o.error().map(|e| e.details.clone())), None);
 }
+
+#[test]
+fn a_commit_tooltip_starts_with_the_whole_subject() {
+    let subject = "Describe drip irrigation across every block of the orchard, the north slope included";
+    let commit = sgd_core::Commit {
+        id: "2cb551ccab9c82ac5de0b0ee03885dc4185eafa7".into(),
+        parents: Vec::new(),
+        author: "Ada Example".into(),
+        date: "2026-12-27T07:53:00+00:00".into(),
+        subject: subject.into(),
+    };
+    let item = sgd_workspace::workflow::CommitItem::new(commit, chrono::Utc::now());
+    let lines: Vec<&str> = item.tooltip.lines().collect();
+    assert_eq!(lines[..3], [subject, "2cb551ccab9c82ac5de0b0ee03885dc4185eafa7", "Ada Example"]);
+}

@@ -188,6 +188,7 @@ const LOSSY: &[Place] = &[
     ("native_write/half_made.rs", "fmt", 1, SHOWN),
     ("native_write/half_made.rs", "remove_half_made", 2, SHOWN),
     ("native_write/half_made.rs", "undo_after", 2, SHOWN),
+    ("native_write/interrupted_merge.rs", "unread", 1, SHOWN),
     ("native_write/hooks.rs", "configured_folder", 1, SHOWN),
     ("native_write/leftovers.rs", "finish", 4, SHOWN),
     ("native_write/hooks.rs", "index_environment", 1, OPENED),
@@ -493,7 +494,6 @@ const SETTINGS: &[Place] = &[
     ("native_write/commit.rs", "cleanup_mode", 1, KEYWORD),
     ("native_write/commit.rs", "commit_cleaning", 1, KEYWORD),
     ("native_write/config.rs", "target", 1, "`config_context` has refused a variable that is not text"),
-    ("native_write/guards.rs", "flag", 1, KEYWORD),
     ("native_write/guards.rs", "main_is_bare", 1, KEYWORD),
     ("native_write/guards.rs", "unsupported_commit_setting", 1, ERROR),
     (
@@ -512,6 +512,12 @@ const SETTINGS: &[Place] = &[
     ("native_write/index_txn.rs", "read", 1, KEYWORD),
     ("native_write/index_txn.rs", "stat_settings", 2, KEYWORD),
     ("native_write/integrate.rs", "merge_branch_run", 1, KEYWORD),
+    (
+        "native_write/merge_compute.rs",
+        "as_libgit2_reads",
+        1,
+        "the rename limits: what is no number counts as not set, as for libgit2",
+    ),
     ("native_write/merge_compute.rs", "config_flag", 1, KEYWORD),
     ("native_write/merge_compute.rs", "configured", 1, OWN),
     (

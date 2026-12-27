@@ -480,7 +480,7 @@ fn generated_root() -> PathBuf {
 
 /// A folder holding `file_name` with `[include] path = <target>`, so libgit2 (which reads a fixed file name per search
 /// folder) reads `target` under any name. The folder is named by a hash of the target's path and rewritten only when
-/// its content differs.
+/// its content differs. Other threads and other copies of the app use the same file: it is there as a whole or not at all.
 fn include_directory(kind: &str, target: &Path, file_name: &str) -> std::io::Result<PathBuf> {
     let target = std::path::absolute(target).unwrap_or_else(|_| target.to_path_buf());
     let text = target.to_string_lossy().replace('\\', "/");
@@ -492,9 +492,18 @@ fn include_directory(kind: &str, target: &Path, file_name: &str) -> std::io::Res
     let quoted = text.replace('\\', "\\\\").replace('"', "\\\"");
     let content = format!("[include]\n\tpath = \"{quoted}\"\n");
     let file = folder.join(file_name);
-    if std::fs::read_to_string(&file).ok().as_deref() != Some(content.as_str()) {
+    let is_there = || std::fs::read_to_string(&file).ok().as_deref() == Some(content.as_str());
+    if !is_there() {
         std::fs::create_dir_all(&folder)?;
-        crate::written::write(&file, content)?;
+        let new = folder.join(format!("{file_name}-{}", crate::revisions::unique_name()));
+        let placed = crate::written::write(&new, &content).and_then(|()| std::fs::rename(&new, &file));
+        if let Err(error) = placed {
+            let _ = std::fs::remove_file(&new);
+            // (somebody else may have placed the same one meanwhile, which Windows can answer with a refusal)
+            if !is_there() {
+                return Err(error);
+            }
+        }
     }
     Ok(folder)
 }
@@ -520,6 +529,35 @@ pub(crate) fn home_directory(variable: Variables<'_>) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The file that leads to `GIT_CONFIG_GLOBAL` is never there in part: at a full disk there is none, and the next try makes it.
+    #[test]
+    fn the_file_that_names_the_configuration_is_there_as_a_whole_or_not_at_all() {
+        let target = std::env::temp_dir().join(format!("sgd-named-{}", crate::revisions::unique_name()));
+        let steps = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = steps.clone();
+        let folder = generated_root();
+        let there = move || -> Vec<PathBuf> {
+            let text =
+                std::fs::read_dir(&folder).into_iter().flatten().flatten().map(|entry| entry.path().join("named"));
+            text.filter(|file| file.exists()).collect()
+        };
+        let before = there();
+        let look = there.clone();
+        crate::native_write::set_failpoint(Some(Box::new(move |step| {
+            seen.borrow_mut().push((step.to_string(), look()));
+            Some(false)
+        })));
+        let failed = include_directory("test", &target, "named");
+        crate::native_write::set_failpoint(None);
+        assert!(failed.is_err());
+        assert_eq!(steps.borrow().len(), 1);
+        assert_eq!((&steps.borrow()[0].1, there()), (&before, before.clone()), "{:?}", steps.borrow()[0].0);
+        let made = include_directory("test", &target, "named").unwrap();
+        assert!(std::fs::read_to_string(made.join("named")).unwrap().starts_with("[include]"));
+        assert_eq!(std::fs::read_dir(&made).unwrap().count(), 1, "a file was left behind");
+        std::fs::remove_dir_all(made).unwrap();
+    }
 
     #[test]
     fn the_folders_of_git_for_windows_come_in_its_order() {

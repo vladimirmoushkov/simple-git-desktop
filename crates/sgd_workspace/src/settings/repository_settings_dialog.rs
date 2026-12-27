@@ -83,6 +83,8 @@ struct SpeedUpReading {
 pub struct WorkContext {
     pub cancel: Cancel,
     pub handle: Option<OperationHandle>,
+    /// Which work this is: other work that replaced it speaks for the dialog since.
+    id: u64,
 }
 
 /// The work running now (C#: `_work`, `_workOperation`).
@@ -708,7 +710,7 @@ impl RepositorySettingsDialog {
         let url = self.saved_remote.as_ref().map(|saved| saved.url.clone());
         let host = self.host.clone();
         self.run_work(format!("Checking {}…", remote.name), true, false, cx, async move |this, cx, work| {
-            let handle = work.handle.expect("a tracked operation");
+            let (handle, work_id) = (work.handle.expect("a tracked operation"), work.id);
             let may_prompt = AuthenticationRules::may_prompt(authentication.as_ref(), url.as_deref());
             let _watch = SignInWatch::start(&handle, host.clock.as_ref(), may_prompt, None);
             let core_authentication = match authentication.as_ref() {
@@ -728,11 +730,21 @@ impl RepositorySettingsDialog {
                 .run(&token.clone(), &still_valid, cx, async |cx| {
                     let (git, repository, name, token, authentication) =
                         (git.clone(), repository.clone(), name.clone(), token.clone(), core_authentication.clone());
-                    cx.background_executor()
+                    let asked = token.clone();
+                    let answered = cx
+                        .background_executor()
                         .spawn(crate::threading::guarded(async move {
                             git.check_remote(&repository, &name, &token, authentication.as_ref())
                         }))
-                        .await
+                        .await;
+                    match answered {
+                        // A question for a person who has closed the dialog is not asked: the check ends as cancelled.
+                        Err(error) if !still_valid(cx) && flow.would_ask(&error) => {
+                            asked.cancel();
+                            Err(anyhow::Error::new(sgd_core::Cancelled))
+                        }
+                        answered => answered,
+                    }
                 })
                 .await;
             if let Err(error) = checked {
@@ -745,6 +757,10 @@ impl RepositorySettingsDialog {
             // A sign-in the person asked to save that could not be saved is told here, beside the success.
             let notice = flow.take_warnings().into_iter().next();
             this.update(cx, |dialog, cx| {
+                // (other work has taken this check's place: the dialog's status is that work's)
+                if dialog.work.as_ref().is_none_or(|running| running.id != work_id) {
+                    return;
+                }
                 let text = if unsaved {
                     "Connection succeeded with the saved settings. Save to use your changes."
                 } else {
@@ -1059,8 +1075,10 @@ impl RepositorySettingsDialog {
             })
         });
         let operations = self.host.operations.clone();
-        self.work_task = cx.spawn(async move |this, cx| {
+        let ends_an_operation = handle.is_some();
+        let task = cx.spawn(async move |this, cx| {
             let context = WorkContext {
+                id,
                 cancel: handle.as_ref().map_or_else(|| token.clone(), |h| h.cancel().clone()),
                 handle: handle.clone(),
             };
@@ -1102,6 +1120,14 @@ impl RepositorySettingsDialog {
                 cx.notify();
             });
         });
+        // The task that ends a tracked operation is not the dialog's: closing the dialog, or other work in this one's
+        // place, cancels it and must not drop it before it has said how it ended.
+        if ends_an_operation {
+            task.detach();
+            self.work_task = Task::ready(());
+        } else {
+            self.work_task = task;
+        }
     }
 
     fn set_working(&mut self, working: bool, cx: &mut Context<Self>) {

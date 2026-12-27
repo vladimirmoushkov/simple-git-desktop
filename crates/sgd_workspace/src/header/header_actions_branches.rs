@@ -123,7 +123,7 @@ impl HeaderActions {
         .detach();
     }
 
-    /// "Merge into current…": the row is the source; confirms naming both branches; Git fast-forwards when it can.
+    /// "Merge into current…": the row is the source; confirms naming both branches; fast-forwarded when it can be.
     pub fn merge_branch(&mut self, item: Option<Arc<BranchItem>>, cx: &mut Context<Self>) {
         self.close_flyouts(cx);
         let Some(item) = item else { return };
@@ -137,7 +137,7 @@ impl HeaderActions {
         let confirmed = self.dialogs.update(cx, |dialogs, cx| {
             dialogs.confirm(
                 format!("Merge {source} into {current}?"),
-                "Git fast-forwards when it can and otherwise creates a merge commit. If there are conflicts, the merge stops for you to resolve them.",
+                "The branch is fast-forwarded when it can be, and otherwise a merge commit is created. If there are conflicts, the merge stops for you to resolve them.",
                 Some(format!("{source} → {current}").into()),
                 "Merge",
                 false,

@@ -223,6 +223,12 @@ impl SubmoduleItem {
 
     fn sentence(&self) -> String {
         let entry = &self.entry;
+        if entry.linked {
+            return format!(
+                "Its folder is reached through a link and is left alone. The superproject records {}.",
+                short(&entry.recorded)
+            );
+        }
         if !entry.is_initialized() {
             return format!(
                 "Not initialized: its files are not checked out. The superproject records {}.",
@@ -512,7 +518,7 @@ impl SubmodulesWorkflow {
     }
 
     pub fn can_initialize_all(&self) -> bool {
-        self.not_initialized() > 0
+        self.items.iter().any(|item| !item.is_initialized() && !item.entry.linked)
     }
 
     /// "1 not initialized" (accent, before the row's chevron), or empty.
@@ -988,6 +994,7 @@ impl SubmodulesWorkflow {
             head: None,
             branch: None,
             stamp: None,
+            linked: false,
         })
     }
 
@@ -1032,6 +1039,8 @@ impl SubmodulesWorkflow {
             self.detail.commits = Vec::new();
             self.detail.summary = if entry.directory.as_os_str().is_empty() {
                 format!("{} is no longer in the index: committing removes the submodule.", entry.name())
+            } else if entry.linked {
+                format!("{}'s folder is reached through a link and is left alone.", entry.name())
             } else {
                 format!(
                     "Not initialized: {}'s files are not checked out. Initialize clones it and checks out the \

@@ -1,5 +1,5 @@
-//! What one file costs, call by call, on the paths the switch's writer, its proof and a worktree's removal take, next to
-//! the calls Git for Windows makes for the same file (compat/mingw.c: `lstat` is one `GetFileAttributesExW`, `unlink` one
+//! What one file costs, call by call, on the paths the switch's writer, its proof and a worktree's removal take, next
+//! to the calls Git for Windows makes for the same file (`lstat` is one `GetFileAttributesExW`, `unlink` one
 //! `DeleteFileW`, `open(O_CREAT|O_EXCL)` one `CreateFileW`, `fstat` one `GetFileInformationByHandle`), and Git itself
 //! (`git switch`, `git clean`) on the same fixture in the same rounds. Windows only; a measurement, not a check.
 //!
@@ -730,7 +730,7 @@ fn delete_variant(name: &str, items: &[Item], folders: &[PathBuf]) -> Steps {
                 assert!(unsafe { DeleteFileW(item.wide.as_ptr()) } != 0);
                 steps.add("delete", &mut t);
             }
-            // Git's remove_dir_recurse: lstat, then unlink
+            // as Git removes a folder's files: lstat, then unlink
             "delete-git" => {
                 let mut data = AttributeData::default();
                 // SAFETY: as above.

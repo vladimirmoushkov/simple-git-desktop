@@ -138,8 +138,8 @@ fn url_rules(config: &Config, suffix: &str) -> Read<Vec<(Vec<u8>, Vec<Setting>)>
     Ok(rules)
 }
 
-/// The replacement of the longest `url.<base>.<suffix>` prefix that `address` starts with, as Git's `alias_url` does it: of
-/// two equally long prefixes the one whose base was named first wins, and an empty value starts every address. Git goes on
+/// The replacement of the longest `url.<base>.<suffix>` prefix that `address` starts with, as Git does it: of two
+/// equally long prefixes the one whose base was named first wins, and an empty value starts every address. Git goes on
 /// with the bytes this gives; when they are not text, the setting they come from is refused by name (`from` is the
 /// address's own).
 fn replace_prefix(config: &Config, address: &[u8], from: &str, suffix: &str) -> Read<Option<String>> {
@@ -197,7 +197,7 @@ fn rewritten(config: &Config, setting: &Setting) -> Read<String> {
     }
 }
 
-/// The address Git fetches from: the first of `remote.<name>.url`, after `insteadOf` (`remote.c`, `alias_all_urls`). The
+/// The address Git fetches from: the first of `remote.<name>.url`, after `insteadOf`. The
 /// others, and the ones to push to, do not matter to a fetch. (libgit2 reports the last one.)
 pub(crate) fn fetch_address(config: &Config, name: &str) -> Read<Option<String>> {
     let urls = address_list(config, &format!("remote.{name}.url"))?;
@@ -1718,7 +1718,23 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             options.follow_redirects(link.redirects());
             options.custom_headers(&link.headers()).map_err(|error| link.map_error(error))?;
             let checks = local_target.is_some().then(|| crate::network_push_check::begin(&self.repo, self.cancel));
-            let sent = remote.push(&refspecs, Some(&mut options));
+            let mut sent = remote.push(&refspecs, Some(&mut options));
+            if link.was_push_closed()
+                && let Err(error) = sent
+            {
+                let failure = link.map_error(error);
+                let asked = updated.borrow().clone();
+                self.report(Progress::phase(Progress::CONNECTING, true));
+                if let Err(refusal) = self.push_once_more(&link, &refspecs, &asked) {
+                    let end = match self.cancel.is_cancelled() {
+                        true => PushEnd::Cancelled,
+                        false => PushEnd::Interrupted(refusal.unwrap_or_else(|| failure.to_string())),
+                    };
+                    return Err(push_unsure(&link.display_url, &dst, end));
+                }
+                accepted_by_remote.borrow_mut().extend(asked.into_iter().map(|(name, ..)| name));
+                sent = Ok(());
+            }
             if let Err(error) = sent {
                 // (a folder's references are written after all was looked at)
                 let unchanged = checks.as_ref().is_some_and(|checks| !checks.began_to_write());
@@ -1854,6 +1870,95 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             ));
         }
         Ok(hook_refused)
+    }
+
+    /// After a push that went on a used connection and ended without a byte of an answer: the server may have closed the
+    /// connection before the push came, or after it took it. Its list says which. Where all of it is as before, the push goes
+    /// once more, on a connection of its own; the server compares the old values, so that of the two at most one changes a
+    /// reference. Ok: the server has all of it. Err: nobody knows, or the server refused the second one, in its words.
+    fn push_once_more(
+        &self,
+        link: &Link<'_>,
+        refspecs: &[String],
+        asked: &[(String, Oid, Oid)],
+    ) -> std::result::Result<(), Option<String>> {
+        let unknown = |_| None;
+        self.cancel.check().map_err(|_| None)?;
+        link.new_connection();
+        let mut remote = self.repo.remote_anonymous_exact(&link.connect_url).map_err(unknown)?;
+        let mut connected = remote
+            .connect_with(
+                git2::Direction::Push,
+                link.callbacks(),
+                link.proxy().map_err(|_| None)?,
+                link.redirects(),
+                &link.headers(),
+            )
+            .map_err(unknown)?;
+        let heads = remote_heads(connected.remote()).map_err(|_| None)?;
+        let is_at = |name: &str, id: Oid| match heads.iter().find(|head| head.valid_text && head.name == name) {
+            Some(head) => head.oid == id,
+            None => id.is_zero(),
+        };
+        if asked.is_empty() {
+            return Err(None);
+        }
+        if asked.iter().all(|(name, _, new)| is_at(name, *new)) {
+            return Ok(());
+        }
+        if !asked.iter().all(|(name, old, _)| is_at(name, *old)) {
+            return Err(None);
+        }
+        let refused: RefCell<Option<String>> = RefCell::new(None);
+        let accepted: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let mut callbacks = link.callbacks();
+        callbacks.sideband_progress(|data| {
+            self.on_sideband(data);
+            true
+        });
+        // (the hooks have seen this push; it is the same one or none)
+        callbacks.push_negotiation(|updates| {
+            let same = updates.len() == asked.len()
+                && updates.iter().all(|update| {
+                    let name = update.dst_refname().unwrap_or("");
+                    asked
+                        .iter()
+                        .any(|(asked, old, new)| (asked.as_str(), *old, *new) == (name, update.src(), update.dst()))
+                });
+            match same && !self.cancel.is_cancelled() {
+                true => Ok(()),
+                false => Err(git2::Error::from_str("this is not the same push")),
+            }
+        });
+        callbacks.push_update_reference(|name, status| {
+            match status {
+                Some(why) => {
+                    refused.borrow_mut().get_or_insert_with(|| {
+                        format!("sent once more, the push to {name} was refused by the remote: {why}")
+                    });
+                }
+                None => accepted.borrow_mut().push(name.to_string()),
+            }
+            Ok(())
+        });
+        let mut options = PushOptions::new();
+        options.remote_callbacks(callbacks);
+        options.packbuilder_parallelism(0);
+        options.proxy_options(link.proxy().map_err(|_| None)?);
+        options.follow_redirects(link.redirects());
+        options.custom_headers(&link.headers()).map_err(unknown)?;
+        link.push_goes_alone();
+        self.report(Progress::phase("Writing objects", true));
+        let sent = connected.remote().push(refspecs, Some(&mut options));
+        drop(options);
+        if let Some(why) = refused.take() {
+            return Err(Some(why));
+        }
+        let accepted = accepted.take();
+        match sent.is_ok() && asked.iter().all(|(name, ..)| accepted.contains(name)) {
+            true => Ok(()),
+            false => Err(None),
+        }
     }
 
     /// The commit an object stands for; itself where it stands for none.
@@ -2431,7 +2536,9 @@ impl Git {
                     return Ok((location, notes));
                 }
                 let mut options = CheckoutBuilder::new();
-                options.safe().recreate_missing(true);
+                // (a new clone has no conflicts to write. Without a style libgit2 would look for `merge.conflictStyle`, which Git
+                // does not in a clone)
+                options.safe().recreate_missing(true).conflict_style_merge(true);
                 options.progress(|_, current, total| {
                     if let Some(report) = progress {
                         report(Progress {

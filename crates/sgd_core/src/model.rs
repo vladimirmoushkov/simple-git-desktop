@@ -699,6 +699,8 @@ pub struct SubmoduleEntry {
     pub head: Option<String>,
     pub branch: Option<String>,
     pub stamp: Option<String>,
+    /// Its folder is reached through a link: it is left alone, and shown as not initialized.
+    pub linked: bool,
 }
 
 impl SubmoduleEntry {

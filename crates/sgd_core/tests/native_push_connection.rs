@@ -26,6 +26,9 @@ macro_rules! gated {
 
 #[path = "native_push_connection/answers.rs"]
 mod answers;
+#[cfg(not(windows))]
+#[path = "native_push_connection/once_more.rs"]
+mod once_more;
 #[path = "native_push_connection/sign_in.rs"]
 mod sign_in;
 
@@ -186,7 +189,7 @@ fn a_push_opens_a_connection_when_the_one_before_is_in_doubt() {
 }
 
 /// The server closes the connection right after the list and does not say so. Seen in time: a new connection. Not seen in time:
-/// the push is not sent again, and does not claim to have arrived.
+/// the server's list shows that nothing arrived, and the push goes once more (`once_more`).
 #[test]
 fn a_connection_that_ends_with_the_list_never_leads_to_a_second_push() {
     gated!();
@@ -199,15 +202,15 @@ fn a_connection_that_ends_with_the_list_never_leads_to_a_second_push() {
         match pushed {
             Ok(()) => assert!(as_wanted(1) && place.arrived(), "{:?}", place.served()),
             Err(error) => {
-                assert!(as_wanted(0) && !place.arrived(), "{error:#}: {:?}", place.served());
+                assert!(cfg!(windows) && !place.arrived(), "{error:#}: {:?}", place.served());
                 println!("not seen in time, https {secure}: unsure {}: {error:#}", push_unsure(&error).is_some());
             }
         }
     });
 }
 
-/// The server took the push and the connection ended without an answer: the person is told that it is not known, and the server
-/// got it once.
+/// The server took the push and the connection ended without an answer, and it got the push once. On a connection of its own the
+/// person is told that it is not known; on the list's, which may have ended before the push came, the server's list says it.
 #[test]
 fn a_push_without_an_answer_is_unsure_and_is_not_sent_again() {
     gated!();
@@ -216,10 +219,15 @@ fn a_push_without_an_answer_is_unsure_and_is_not_sent_again() {
             let place = Place::new(&format!("pc-dropped-{hook}"), secure, &["--drop-push"]);
             #[cfg(not(windows))]
             let place = place.slow_hook(hook);
-            let error = place.push().unwrap_err();
-            let unsure = push_unsure(&error).unwrap_or_else(|| panic!("{error:#}"));
-            assert!(matches!(unsure.end, PushEnd::Interrupted(_)), "{unsure:?}");
+            let pushed = place.push();
             assert!(place.arrived(), "this server gave it to Git");
+            if cfg!(not(windows)) && place.served()[1] == "0 POST" {
+                assert!(pushed.is_ok(), "{pushed:?}");
+            } else {
+                let error = pushed.unwrap_err();
+                let unsure = push_unsure(&error).unwrap_or_else(|| panic!("{error:#}"));
+                assert!(matches!(unsure.end, PushEnd::Interrupted(_)), "{unsure:?}");
+            }
             assert_eq!(place.posts(), 1, "{:?}", place.served());
         }
     }

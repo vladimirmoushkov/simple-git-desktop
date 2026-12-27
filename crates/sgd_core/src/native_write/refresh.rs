@@ -137,18 +137,53 @@ pub fn refresh_index<'p>(
     replaced: impl IntoIterator<Item = &'p str>,
 ) -> Result<Refreshed, Error> {
     let replaced: HashSet<&[u8]> = replaced.into_iter().map(str::as_bytes).collect();
-    let mut unsure: HashSet<Vec<u8>> = HashSet::new();
-    let mut entries: Vec<IndexEntry> = Vec::new();
+    let chosen = look_through(txn, true, &replaced)?.chosen;
+    refresh_chosen(txn, git, operation, chosen)
+}
+
+/// The entries that a refresh compares with their files, and the names of those that it leaves to the write of the index.
+#[derive(Default)]
+pub(super) struct Chosen {
+    entries: Vec<IndexEntry>,
+    unsure: HashSet<Vec<u8>>,
+}
+
+/// What one pass over the entries of an index says.
+#[derive(Default)]
+pub(super) struct LookedThrough {
+    pub(super) has_conflicts: bool,
+    pub(super) has_intent_to_add: bool,
+    /// For [`refresh_chosen`]; empty when it was not asked for.
+    pub(super) chosen: Chosen,
+}
+
+/// Goes over the entries once, for all that a write asks of them before it begins. `choose`: what to compare as well.
+pub(super) fn look_through(txn: &IndexTxn, choose: bool, replaced: &HashSet<&[u8]>) -> Result<LookedThrough, Error> {
+    let mut found = LookedThrough::default();
     for entry in txn.index.views()?.iter() {
-        if !is_compared(entry.flags(), entry.flags_extended(), entry.mode()) {
+        let (flags, extended) = (entry.flags(), entry.flags_extended());
+        found.has_conflicts |= (flags >> 12) & 3 != 0;
+        found.has_intent_to_add |= extended & INTENT_TO_ADD != 0;
+        if !choose || !is_compared(flags, extended, entry.mode()) {
             continue;
         }
         if replaced.contains(entry.path()) || std::str::from_utf8(entry.path()).is_err() {
-            unsure.insert(entry.path().to_vec());
+            found.chosen.unsure.insert(entry.path().to_vec());
         } else {
-            entries.push(entry.to_entry());
+            found.chosen.entries.push(entry.to_entry());
         }
     }
+    Ok(found)
+}
+
+/// [`refresh_index`] for the entries that [`look_through`] chose, with no edit of the index in between.
+pub(super) fn refresh_chosen(
+    txn: &mut IndexTxn,
+    git: &Git,
+    operation: &str,
+    chosen: Chosen,
+) -> Result<Refreshed, Error> {
+    let Chosen { entries, mut unsure } = chosen;
     let (done, more) = compare(txn, git, operation, entries)?;
     unsure.extend(more);
     txn.refreshed(LookAgain::Only(unsure));

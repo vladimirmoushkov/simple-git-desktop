@@ -342,7 +342,7 @@ fn a_linked_worktree_whose_git_file_goes_through_a_junction_is_switched_like_git
     assert!(only_locks_left(&pair.native).is_empty());
 }
 
-/// What a finished switch clears (`remove_branch_state`): the merge message and mode, a squash message, the merge
+/// What a finished switch clears: the merge message and mode, a squash message, the merge
 /// recorder's pointer and the `AUTO_MERGE` tree; and what it leaves (`ORIG_HEAD`, `FETCH_HEAD`, `COMMIT_EDITMSG`).
 #[test]
 fn a_switch_clears_the_merge_state_that_git_clears_and_no_other() {

@@ -385,8 +385,12 @@ impl sgd_core::CredentialStore for NoStoredSignIns {
         Ok(None)
     }
 
-    fn list(&self, _prefix: &str) -> Result<Vec<(String, sgd_core::StoredCredential)>, String> {
+    fn names(&self, _: &str) -> Result<Vec<(String, String)>, String> {
         Ok(Vec::new())
+    }
+
+    fn read(&self, _: &str, _: &str) -> Result<Option<sgd_core::StoredCredential>, String> {
+        Ok(None)
     }
 }
 
@@ -748,6 +752,18 @@ fn start(python: &str, script: &Path, root: &Path, extra: &[&str]) -> Server {
         panic!("{} did not start: {line:?} (needs Python 3 and, for SSH, paramiko)", script.display())
     });
     Server { port, root: root.to_path_buf(), log, process: Mutex::new(process) }
+}
+
+/// An HTTP server of one test's own (`http_backend_server.py` with `extra` options), serving below `root`.
+pub fn start_http_with(root: &Path, extra: &[&str]) -> Server {
+    let init = init();
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("native_transport").join("http_backend_server.py");
+    let mut options = vec!["--git", init.server_git.to_str().unwrap()];
+    options.extend_from_slice(extra);
+    let python = std::env::var("SGD_TEST_PYTHON")
+        .unwrap_or_else(|_| if cfg!(windows) { "python".into() } else { "python3".into() });
+    start(&python, &script, root, &options)
 }
 
 /// The proxy script takes no `--root`: only `--log` and the names it maps to loopback.

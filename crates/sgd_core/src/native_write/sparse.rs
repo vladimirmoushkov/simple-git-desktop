@@ -10,7 +10,7 @@
 //! read the way Git reads it is refused by name before anything is written.
 
 use super::cone::Cone;
-use super::present::{self, LeftOut};
+use super::present::Walk;
 use crate::index::IndexFile;
 use crate::object_id::Format;
 use crate::process::unsupported_error;
@@ -149,27 +149,24 @@ pub(crate) fn clear_present(repo: &Repository, ids: Format, bytes: &[u8], operat
     let looks = looks_for_files(repo).map_err(|why| refused(operation, why))?;
     let (Some(top), true) = (repo.workdir(), looks) else { return Ok(None) };
     let Some(end) = bytes.len().checked_sub(ids.raw_len()) else { return Ok(None) };
-    // (their paths, one after another: an allocation for each of 100,000 took longer than the looks at the folders)
-    let (mut names, mut ends): (Vec<u8>, Vec<(usize, usize)>) = Default::default();
-    let is_read = for_each_flagged(bytes, end, ids.raw_len(), |path, place| {
-        names.extend_from_slice(path);
-        ends.push((names.len(), place));
-        Ok(())
-    })?;
-    let mut start = 0;
-    let left_out: Vec<LeftOut<'_>> = ends
-        .into_iter()
-        .map(|(end, place)| LeftOut { path: &names[std::mem::replace(&mut start, end)..end], place })
-        .collect();
     let stops = |name: &[u8], error: std::io::Error| {
         Err(refused(
             operation,
             format!("it cannot be told whether {} is there: {error}", String::from_utf8_lossy(name)),
         ))
     };
+    // One pass without a list of the entries: in 100,000 of them the copies of the names took longer than the looks. The
+    // entries that libgit2 has read would not help, going through them takes longer than the bytes.
+    let mut walk = Walk::new(top, &stops);
+    let mut places = Vec::new();
+    let is_read = for_each_flagged(bytes, end, ids.raw_len(), |path, place| {
+        if walk.is_there(path)? {
+            places.push(place);
+        }
+        Ok(())
+    })?;
     // (what cannot be read is refused where the index is opened)
-    let places = if is_read.is_some() { present::places(top, &left_out, &stops)? } else { Vec::new() };
-    if places.is_empty() {
+    if is_read.is_none() || places.is_empty() {
         return Ok(None);
     }
     let mut cleared = bytes.to_vec();
@@ -189,14 +186,14 @@ pub(crate) fn clear_present(repo: &Repository, ids: Format, bytes: &[u8], operat
 pub(crate) fn present_in(repo: &Repository, index: &IndexFile, operation: &str) -> Result<Vec<usize>> {
     let looks = looks_for_files(repo).map_err(|why| unsupported_error(operation.to_string(), why))?;
     let (Some(top), true) = (repo.workdir(), looks) else { return Ok(Vec::new()) };
-    let left_out: Vec<LeftOut<'_>> = index
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| entry.skip_worktree && !entry.invalid_text)
-        .map(|(place, entry)| LeftOut { path: entry.path.as_bytes(), place })
-        .collect();
-    present::places(top, &left_out, &|_, _| Ok(()))
+    let mut walk = Walk::new(top, &|_, _| Ok(()));
+    let mut places = Vec::new();
+    for (place, entry) in index.entries.iter().enumerate() {
+        if entry.skip_worktree && !entry.invalid_text && walk.is_there(entry.path.as_bytes())? {
+            places.push(place);
+        }
+    }
+    Ok(places)
 }
 
 /// Whether Git looks for the files of the entries outside the checkout at all.
@@ -206,12 +203,8 @@ fn looks_for_files(repo: &Repository) -> std::result::Result<bool, String> {
 
 /// Whether Git would take the bit off the entry of `path`, as [`clear_present`] does. False when it cannot be told.
 pub(crate) fn is_present(repo: &Repository, path: &str) -> bool {
-    let entry = LeftOut { path: path.as_bytes(), place: 0 };
     looks_for_files(repo).unwrap_or(false)
-        && repo
-            .workdir()
-            .and_then(|top| present::places(top, &[entry], &|_, _| Ok(())).ok())
-            .is_some_and(|places| !places.is_empty())
+        && repo.workdir().is_some_and(|top| Walk::new(top, &|_, _| Ok(())).is_there(path.as_bytes()).unwrap_or(false))
 }
 
 /// The skip-worktree bit in the first byte of an entry's extended flags.
@@ -253,12 +246,15 @@ fn for_each_entry(
         return Ok(None);
     };
     let mut at = 12;
-    let mut path: Vec<u8> = Vec::new();
+    // (version 4: a name continues the one before)
+    let mut continued: Vec<u8> = Vec::new();
     for _ in 0..count {
         let start = at;
         at += 40 + raw_len;
         let Some(flags) = data[..end].get(at..at + 2) else { return Ok(None) };
         let extended = flags[0] & 0x40 != 0;
+        // (the length of the name; twelve ones are for all that are longer)
+        let stated = usize::from(flags[0] & 0x0f) << 8 | usize::from(flags[1]);
         at += 2;
         let flags_at = at;
         let mut skipped = false;
@@ -270,18 +266,28 @@ fn for_each_entry(
         let mut keep = 0;
         if version == 4 {
             let Some(strip) = crate::index::read_offset_varint(data, &mut at) else { return Ok(None) };
-            let Some(kept) = usize::try_from(strip).ok().and_then(|strip| path.len().checked_sub(strip)) else {
+            let Some(kept) = usize::try_from(strip).ok().and_then(|strip| continued.len().checked_sub(strip)) else {
                 return Ok(None);
             };
             keep = kept;
         }
-        let Some(length) = data[..end].get(at..).and_then(|rest| rest.iter().position(|byte| *byte == 0)) else {
-            return Ok(None);
+        let Some(rest) = data[..end].get(at..) else { return Ok(None) };
+        // The stated length saves the search for the zero byte that ends the name. It holds when that byte is there.
+        let length = match stated.checked_sub(keep) {
+            Some(length) if stated < 0xfff && rest.get(length) == Some(&0) => length,
+            _ => match rest.iter().position(|byte| *byte == 0) {
+                Some(length) => length,
+                None => return Ok(None),
+            },
         };
-        path.truncate(keep);
-        path.extend_from_slice(&data[at..at + length]);
+        let mut path = &rest[..length];
+        if version == 4 {
+            continued.truncate(keep);
+            continued.extend_from_slice(path);
+            path = &continued;
+        }
         at = if version == 4 { at + length + 1 } else { start + ((at - start + length + 8) & !7) };
-        found(RawEntry { path: &path, is_left_out: skipped, flags_at })?;
+        found(RawEntry { path, is_left_out: skipped, flags_at })?;
     }
     Ok((at <= end).then_some(at))
 }

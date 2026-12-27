@@ -447,7 +447,9 @@ impl StashActions {
 
     /// What a row without room says in place of [`Self::apply_notice`].
     pub fn apply_short(result: &StashApplyResult) -> Option<SharedString> {
-        short_notice(result.conflicts.len(), 0, &result.notices)
+        let said = short_notice(result.conflicts.len(), 0, &result.notices)?;
+        // (after conflicts the person has to know that nothing of the stash is gone)
+        Some(if result.has_conflicts() { format!("{said} · stash kept").into() } else { said })
     }
 
     fn applied(title: &str, drop: bool, result: &StashApplyResult) -> String {

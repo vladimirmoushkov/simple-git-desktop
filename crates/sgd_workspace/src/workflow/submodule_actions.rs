@@ -11,7 +11,7 @@
 //! hand calls the public methods with that row's entry (and asks `*_blocked` for the button's state and tooltip with
 //! `Some(entry)`: C#'s command parameter). A dialog opens in the same frame as the action.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -235,7 +235,7 @@ impl SubmoduleActions {
                     .read(cx)
                     .entries()
                     .iter()
-                    .filter(|entry| !entry.is_initialized())
+                    .filter(|entry| !entry.is_initialized() && !entry.linked)
                     .cloned()
                     .collect();
                 actions.initialize(entries, cx).detach()
@@ -736,8 +736,8 @@ impl SubmoduleActions {
             dialog.waiting = true;
             dialog
         });
-        // The number the person agrees to, file by file; the engine counts again before it removes anything.
-        let agreed = Rc::new(Cell::new(0));
+        // The files the person agrees to, as they are now; the engine looks again before it removes anything.
+        let agreed = Rc::new(RefCell::new(LostWithSubmodule::default()));
         dialog.update(cx, |dialog, cx| {
             let (git, location, path) = (session.git.clone(), session.location.clone(), entry.path.clone());
             let (told, inside) = (agreed.clone(), entry.path.clone());
@@ -745,11 +745,11 @@ impl SubmoduleActions {
                 "Counting what changed inside…",
                 move |_| async move { git.lost_with_submodule(&location, &path) },
                 move |dialog, lost, cx| {
-                    told.set(lost.count());
                     if !lost.large.is_empty() {
                         dialog.target = Some(SharedString::from(large_files(&inside, &lost.large)));
                     }
-                    dialog.message = removal_message(&lost_files(&lost), ignored).into();
+                    dialog.message = removal_message(&lost_files(lost.changed, &lost.large), ignored).into();
+                    told.replace(lost);
                     dialog.waiting = false;
                     cx.notify();
                 },
@@ -772,10 +772,11 @@ impl SubmoduleActions {
                 git.stays_with_submodule(&location, &path, KEPT_LIMIT, &cancel)
             }));
             let dialog = dialog.downgrade();
+            let checkout = session.checkout_path();
             cx.spawn(async move |_, cx| {
                 let stays = read.await;
                 let _ = dialog.update(cx, |dialog, cx| {
-                    stays_answered(dialog, stays);
+                    stays_answered(dialog, stays, &checkout);
                     cx.notify();
                 });
             })
@@ -789,7 +790,7 @@ impl SubmoduleActions {
             if !(accepted && this.update(cx, |this, cx| this.can_still_write(&session, cx)).unwrap_or(false)) {
                 return false;
             }
-            let agreed = agreed.get();
+            let agreed = agreed.take();
             let Ok(write) = this.update(cx, |this, cx| {
                 let (work_path, notice) = (path.clone(), format!("Removed {path} · commit to record it"));
                 this.write(
@@ -797,7 +798,7 @@ impl SubmoduleActions {
                     format!("Removing {path}…"),
                     format!("Removing {path}"),
                     false,
-                    move |git, _, _, _| git.remove_submodule(&location, &work_path, agreed),
+                    move |git, _, _, _| git.remove_submodule(&location, &work_path, &agreed),
                     notice,
                     cx,
                 )
@@ -912,16 +913,36 @@ const KEPT_LIMIT: usize = 1000;
 
 /// Puts the answer about what stays under the question's message, which the count of the changes writes: neither of the
 /// two takes the other's words away, in whichever order they arrive. A refusal of the core is shown whole.
-fn stays_answered(dialog: &mut ConfirmationDialog, stays: anyhow::Result<StaysWithSubmodule>) {
+fn stays_answered(dialog: &mut ConfirmationDialog, stays: anyhow::Result<StaysWithSubmodule>, checkout: &str) {
+    dialog.also_whole = None;
     dialog.also = match stays {
-        Ok(stays) => staying(&stays),
+        Ok(stays) => staying(&stays, |directory| directory.to_string()).map(|(head, whole)| {
+            let (_, said) = staying(&stays, |directory| inside_checkout(directory, checkout)).unwrap_or_default();
+            if said != whole {
+                dialog.also_whole = Some(whole);
+            }
+            (head, said)
+        }),
         Err(error) => Some(("Where its commits stay could not be read:".into(), format!("{error:#}").into())),
     };
 }
 
+/// A folder as the question names it: from the checkout down where it is inside it, otherwise whole.
+fn inside_checkout(directory: &str, checkout: &str) -> String {
+    match std::path::Path::new(directory).strip_prefix(checkout) {
+        Ok(rest) if !rest.as_os_str().is_empty() => rest.to_string_lossy().into_owned(),
+        _ => directory.to_string(),
+    }
+}
+
+/// Why Initialize and Remove leave a submodule alone whose folder is reached through a link.
+fn left_alone(entry: &SubmoduleEntry) -> String {
+    format!("{}'s folder is reached through a link and is left alone", entry.name())
+}
+
 /// What the question before a removal says under its message about the repositories that stay: a sentence, and a line
 /// or two for each.
-fn staying(stays: &StaysWithSubmodule) -> Option<(SharedString, SharedString)> {
+fn staying(stays: &StaysWithSubmodule, named: impl Fn(&str) -> String) -> Option<(SharedString, SharedString)> {
     if stays.repositories.is_empty() {
         return None;
     }
@@ -929,12 +950,12 @@ fn staying(stays: &StaysWithSubmodule) -> Option<(SharedString, SharedString)> {
         true => "The commits stay until this worktree is removed, in:",
         false => "The commits stay, in:",
     };
-    let lines: Vec<String> = stays.repositories.iter().map(staying_line).collect();
+    let lines: Vec<String> = stays.repositories.iter().map(|repository| staying_line(repository, &named)).collect();
     Some((head.into(), lines.join("\n").into()))
 }
 
-fn staying_line(repository: &StayingRepository) -> String {
-    let directory = crate::workflow::display(&repository.directory);
+fn staying_line(repository: &StayingRepository, named: impl Fn(&str) -> String) -> String {
+    let directory = named(&crate::workflow::display(&repository.directory));
     let kept = match &repository.kept {
         Err(reason) => return format!("{directory}\n  could not be counted: {reason}"),
         Ok(kept) => kept,
@@ -967,13 +988,13 @@ fn removal_message(lost: &str, ignored: bool) -> String {
     )
 }
 
-fn lost_files(lost: &LostWithSubmodule) -> String {
-    let changed = match lost.changed {
+fn lost_files(changed: usize, large: &[String]) -> String {
+    let changed = match changed {
         0 => String::new(),
         1 => "Its 1 changed file inside is discarded.".to_string(),
         many => format!("Its {} changed files inside are discarded.", group(many)),
     };
-    let large = match lost.large.len() {
+    let large = match large.len() {
         0 => return changed,
         1 => "The content of the Git LFS file below is only in this folder and is lost.".to_string(),
         many => format!("The content of the {} Git LFS files below is only in this folder and is lost.", group(many)),
@@ -1056,6 +1077,7 @@ impl Handles {
     fn initialize_blocked(&self, entry: Option<&SubmoduleEntry>, cx: &App) -> Option<String> {
         self.write_blocked(WriteKind::InitializeSubmodules, cx).or_else(|| match self.resolve(entry, cx) {
             None => Some("Select a submodule".into()),
+            Some(entry) if entry.linked => Some(left_alone(&entry)),
             Some(entry) if entry.is_initialized() => Some(format!("{} is initialized", entry.name())),
             Some(entry) if entry.directory.as_os_str().is_empty() => {
                 Some(format!("{} is no longer in the index", entry.name()))
@@ -1100,7 +1122,12 @@ impl Handles {
 
     fn initialize_all_blocked(&self, cx: &App) -> Option<String> {
         self.write_blocked(WriteKind::InitializeSubmodules, cx).or_else(|| {
-            (!self.list.read(cx).can_initialize_all()).then(|| "Every submodule is initialized".to_string())
+            let list = self.list.read(cx);
+            (!list.can_initialize_all()).then(|| match list.entries().iter().find(|entry| entry.linked) {
+                Some(entry) if list.not_initialized() == 1 => left_alone(entry),
+                Some(_) => "Every submodule left to initialize is reached through a link".to_string(),
+                None => "Every submodule is initialized".to_string(),
+            })
         })
     }
 
@@ -1135,6 +1162,7 @@ impl Handles {
             .resolve(entry, cx)
         {
             None => Some("Select a submodule".into()),
+            Some(entry) if entry.linked => Some(left_alone(&entry)),
             Some(entry) if entry.directory.as_os_str().is_empty() => {
                 Some(format!("{} is no longer in the index", entry.name()))
             }
@@ -1226,7 +1254,7 @@ mod tests {
     #[test]
     fn the_question_names_the_large_files_that_are_nowhere_else() {
         let said = |changed: usize, large: &[&str]| {
-            lost_files(&LostWithSubmodule { changed, large: large.iter().map(|path| path.to_string()).collect() })
+            lost_files(changed, &large.iter().map(|path| path.to_string()).collect::<Vec<_>>())
         };
         assert_eq!(said(0, &[]), "");
         assert_eq!(said(2, &[]), "Its 2 changed files inside are discarded.");
@@ -1242,9 +1270,20 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_inside_the_checkout_is_named_from_it_down() {
+        assert_eq!(inside_checkout("/w/app/.git/modules/libs/api", "/w/app"), ".git/modules/libs/api");
+        assert_eq!(inside_checkout("/w/app-2/.git/modules/api", "/w/app"), "/w/app-2/.git/modules/api");
+        assert_eq!(
+            inside_checkout("/w/main/.git/worktrees/x/modules/api", "/w/x"),
+            "/w/main/.git/worktrees/x/modules/api"
+        );
+        assert_eq!(inside_checkout("/w/app", "/w/app"), "/w/app");
+    }
+
+    #[test]
     fn a_refusal_about_what_stays_is_not_lost_when_the_count_ends_after_it() {
         let mut dialog = ConfirmationDialog::new("Remove?", removal_message("Counting…", true), None, "Remove", true);
-        stays_answered(&mut dialog, Err(anyhow::anyhow!("the folder is a link; nothing was changed")));
+        stays_answered(&mut dialog, Err(anyhow::anyhow!("the folder is a link; nothing was changed")), "");
         // the count, second: it writes the message anew
         dialog.message = removal_message("Its 1 changed file inside is discarded.", true).into();
         let (head, words) = dialog.also.expect("the refusal is still there");

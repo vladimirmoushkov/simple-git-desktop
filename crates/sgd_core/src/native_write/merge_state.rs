@@ -33,7 +33,7 @@ fn is_true(value: &str) -> bool {
 /// reproduced here. (The `merge.*` settings of messages and `merge.autostash` are for `git merge` alone. What matters at a
 /// conflict is asked for there: [`refuse_conflict_settings`].)
 pub fn refuse_pick_settings(repo: &Repository, operation: &str) -> Result<()> {
-    let config = repo.config()?;
+    let config = config_value::as_they_are(repo)?;
     guards::refuse_valueless(&config, operation, &["merge.conflictstyle", "core.commentchar"])?;
     refuse_conflict_style(&config, operation)?;
     if guards::comment_char(&config).is_none() {
@@ -50,7 +50,7 @@ fn refused(operation: &str, what: String) -> anyhow::Error {
 /// here: this part Git reads before it knows what the merge will be. A fast-forward makes no message and has no conflict, so
 /// the other two are asked for where Git comes to them.
 pub fn refuse_settings_of_every_merge(repo: &Repository, operation: &str, current_branch: Option<&str>) -> Result<()> {
-    let config = repo.config()?;
+    let config = config_value::as_they_are(repo)?;
     guards::refuse_valueless(&config, operation, &["merge.conflictstyle", "core.commentchar"])?;
     refuse_conflict_style(&config, operation)?;
     if setting(&config, "merge.verifysignatures").is_some_and(|v| is_true(&v)) {
@@ -75,7 +75,7 @@ fn refuse_conflict_style(config: &git2::Config, operation: &str) -> Result<()> {
 
 /// The part for a merge that makes a commit: what is in its message, and its signature.
 pub fn refuse_message_settings(repo: &Repository, operation: &str) -> Result<()> {
-    let config = repo.config()?;
+    let config = config_value::as_they_are(repo)?;
     guards::refuse_valueless(&config, operation, &["merge.suppressdest", "merge.branchdesc"])?;
     if config_value::setting(&config, "merge.suppressDest").unsupported(operation)?.is_some() {
         return Err(refused(operation, "merge.suppressDest is set".into()));
@@ -98,7 +98,7 @@ pub fn refuse_message_settings(repo: &Repository, operation: &str) -> Result<()>
 /// The part for a merge that conflicts, a stash apply's too: how a conflict is laid out, and `rerere`, which records it
 /// and may resolve it. Git does nothing of that for a merge without a conflict.
 pub fn refuse_conflict_settings(repo: &Repository, operation: &str) -> Result<()> {
-    let config = repo.config()?;
+    let config = config_value::as_they_are(repo)?;
     guards::refuse_valueless(&config, operation, &["merge.conflictstyle", "rerere.enabled"])?;
     refuse_conflict_style(&config, operation)?;
     // on when asked for, or when its folder is there and nothing says otherwise
@@ -152,10 +152,10 @@ pub fn merge_message(source: &str, current_branch: Option<&str>) -> String {
     }
 }
 
-/// How many commits `merge.log`, or its older name `merge.summary`, puts into the message of a merge (fmt-merge-msg.c,
-/// `fmt_merge_msg_config`): the last one that is set counts, `true` means 20.
+/// How many commits `merge.log`, or its older name `merge.summary`, puts into the message of a merge
+/// (git-fmt-merge-msg(1)): the last one that is set counts, `true` means 20.
 pub fn merged_commits_listed(repo: &Repository, operation: &str) -> Result<usize> {
-    let config = repo.config()?;
+    let config = config_value::as_they_are(repo)?;
     let mut listed = 0;
     for setting in config_value::any_of(&config, &["merge.log", "merge.summary"]).unsupported(operation)? {
         let value = if setting.value.is_none() { "true" } else { setting.text().unsupported(operation)? };
@@ -174,7 +174,7 @@ pub fn merged_commits_listed(repo: &Repository, operation: &str) -> Result<usize
     Ok(listed)
 }
 
-/// The list `merge.log` adds below the title (fmt-merge-msg.c, `shortlog`): the subjects of the commits the merge brings,
+/// The list `merge.log` adds below the title: the subjects of the commits the merge brings,
 /// newest first and without the merges among them, `limit` of them at most.
 pub fn merged_commits(
     repo: &Repository,
@@ -258,7 +258,7 @@ pub enum Style {
 
 /// `merge.conflictStyle`, which `refuse_conflict_settings` has checked.
 pub fn conflict_style(repo: &Repository) -> Style {
-    match repo.config().ok().and_then(|c| setting(&c, "merge.conflictstyle")).as_deref() {
+    match config_value::as_they_are(repo).ok().and_then(|c| setting(&c, "merge.conflictstyle")).as_deref() {
         Some("diff3") => Style::Diff3,
         Some("zdiff3") => Style::Zdiff3,
         _ => Style::Merge,

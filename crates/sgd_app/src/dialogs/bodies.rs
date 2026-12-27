@@ -67,7 +67,7 @@ pub fn build_body(dialog: &AnyDialog, scroll: &gpui::ScrollHandle, cx: &mut Cont
                         &model,
                         move |_, cx| {
                             let model = reader.read(cx);
-                            confirmation(model.message.clone(), model.target.clone(), None, Palette::get(cx))
+                            confirmation(model.message.clone(), model.target.clone(), None, None, Palette::get(cx))
                         },
                         cx,
                     )
@@ -85,7 +85,8 @@ pub fn build_body(dialog: &AnyDialog, scroll: &gpui::ScrollHandle, cx: &mut Cont
                 move |_, cx| {
                     let model = reader.read(cx);
                     let (message, target, also) = (model.message.clone(), model.target.clone(), model.also.clone());
-                    confirmation(message, target, also, Palette::get(cx))
+                    let also_whole = model.also_whole.clone();
+                    confirmation(message, target, also, also_whole, Palette::get(cx))
                 },
                 cx,
             )

@@ -5270,6 +5270,7 @@ dependencies = [
  "rustls-platform-verifier",
  "security-framework",
  "security-framework-sys",
+ "serde",
  "serde_json",
  "sgd_core",
  "sha1",

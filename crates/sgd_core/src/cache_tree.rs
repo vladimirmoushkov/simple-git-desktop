@@ -156,11 +156,11 @@ fn parse_as_written<'a>(bytes: &'a [u8], at: &mut usize, id_len: usize) -> Optio
     }
 }
 
-/// Puts the subfolders of the index's cache-tree extension (TREE) in the order Git writes them (`subtree_name_cmp`:
-/// the shorter name first, then by bytes; libgit2 keeps the order of the tree objects) and renews the checksum, so
-/// that the new worktree's index is the file `git worktree add` leaves. Anything it does not understand leaves the
-/// file as libgit2 wrote it: the cache-tree is an optimisation, and nobody here believes it (`native_write::index_tree`). `index` is the locked private
-/// copy; after an error it may be cut off, and must not become the index.
+/// Puts the subfolders of the index's cache-tree extension (TREE) in the order Git writes them (the shorter name
+/// first, then by bytes; libgit2 keeps the order of the tree objects) and renews the checksum, so that the new
+/// worktree's index is the file `git worktree add` leaves. Anything it does not understand leaves the file as libgit2
+/// wrote it: the cache-tree is an optimisation, and nobody here believes it (`native_write::index_tree`). `index` is
+/// the locked private copy; after an error it may be cut off, and must not become the index.
 pub(crate) fn reorder(index: &Path, ids: Format) -> std::io::Result<()> {
     let mut bytes = crate::held_file::read(index)?;
     if reorder_bytes(&mut bytes, ids).is_some() {

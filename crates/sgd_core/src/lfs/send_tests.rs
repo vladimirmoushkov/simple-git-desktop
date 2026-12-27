@@ -32,6 +32,10 @@ enum Fault {
     Old,
     /// The request is given up after so many bytes, and its thread reads the rest only when the next content is there.
     GivenUp(usize),
+    /// Somebody else has sent the first object of the question meanwhile.
+    ThereByNow,
+    /// The first object of the question is refused.
+    RefusedByNow,
     /// It takes the content whole and leads on to the same path on another server.
     LedOn(&'static str),
     Trouble(Trouble),
@@ -93,7 +97,17 @@ impl Server {
         assert_eq!(asked["operation"], "upload");
         let objects = asked["objects"].as_array().unwrap();
         self.batches.lock().unwrap().push(objects.len());
+        let first = objects[0]["oid"].as_str().unwrap();
+        let mut refused = None;
         let seconds = match self.fault("batch") {
+            Some(Fault::ThereByNow) => {
+                self.objects.lock().unwrap().insert(first.to_string(), vec![]);
+                3600
+            }
+            Some(Fault::RefusedByNow) => {
+                refused = Some(first);
+                3600
+            }
             Some(Fault::Status(status, headers)) => return answer(status, headers, String::new()),
             Some(Fault::Trouble(trouble)) => return Err(trouble),
             Some(Fault::Old) => -10,
@@ -105,7 +119,7 @@ impl Server {
         }
         let given = objects.iter().map(|object| {
             let oid = object["oid"].as_str().unwrap();
-            if self.unwanted.iter().any(|one| one == oid) {
+            if refused == Some(oid) || self.unwanted.iter().any(|one| one == oid) {
                 return serde_json::json!({"oid": oid, "error": {"code": 422, "message": "too odd"}});
             }
             if self.has(oid) {
@@ -265,7 +279,7 @@ impl Case {
         let count = Count::default();
         let sent = self.with(|client| {
             let asked = ask(client, &self.store, &self.files, None, &Cancel::new())?;
-            send(client, &self.store, asked.wanted, None, 4, &Cancel::new(), &count)
+            send(client, &self.store, asked, None, 4, &Cancel::new(), &count)
         })?;
         Ok((sent, count.have.load(Ordering::Relaxed)))
     }
@@ -313,9 +327,68 @@ fn everything_is_asked_before_anything_is_sent() {
     let case = Case::new("order", &contents(MOST_OBJECTS + 30, 10), no_faults());
     let (sent, _) = case.send().unwrap();
     assert_eq!(sent.arrived.len(), MOST_OBJECTS + 30);
-    assert_eq!(*case.server.batches.lock().unwrap(), [MOST_OBJECTS, 30]);
+    // (the last 30 are asked for again when it is their turn)
+    assert_eq!(*case.server.batches.lock().unwrap(), [MOST_OBJECTS, 30, 30]);
     let log = case.server.log.lock().unwrap();
     assert!(log[..2].iter().all(|(method, ..)| *method == Method::Post));
+    drop(log);
+    let mut case = Case::new("order-refused", &contents(MOST_OBJECTS + 30, 10), no_faults());
+    case.server.unwanted = vec![case.oid(MOST_OBJECTS + 29).to_string()];
+    let asked = case.ask().unwrap();
+    assert_eq!((asked.refused.len(), asked.wanted.len(), case.puts()), (1, MOST_OBJECTS + 29, 0));
+}
+
+/// Addresses are asked for again only when almost all of those before are used, so that never many are kept.
+#[test]
+fn addresses_are_kept_for_one_portion_only() {
+    let begun = Arc::new(Mutex::new((0, Vec::new())));
+    let seen = begun.clone();
+    let counts = move |what: &str, _| {
+        let mut begun = seen.lock().unwrap();
+        let now = begun.0;
+        if what == "batch" {
+            begun.1.push(now)
+        } else {
+            begun.0 += 1
+        }
+        None
+    };
+    let case = Case::new("portions", &contents(3 * MOST_OBJECTS + 50, 10), Box::new(counts));
+    let (sent, count) = case.send().unwrap();
+    assert_eq!((sent.arrived.len(), sent.failed.len(), case.puts()), (350, 0, 350));
+    assert_eq!(count, 350 * 18);
+    assert_eq!(*case.server.batches.lock().unwrap(), [100, 100, 100, 50, 100, 100, 50]);
+    let at_question = begun.lock().unwrap().1.clone();
+    assert_eq!(at_question[..4], [0; 4]);
+    // (fewer than eight wait then, and three more are at the start of their way)
+    for (number, begun) in at_question[4..].iter().enumerate() {
+        let had = MOST_OBJECTS * (number + 1);
+        assert!((had - 10..=had).contains(begun), "{at_question:?}");
+    }
+}
+
+/// The server's second word about an object may be another one than its first.
+#[test]
+fn what_the_server_says_the_second_time_counts() {
+    type Row = (&'static str, fn() -> Fault, usize, usize, &'static [usize]);
+    let rows: [Row; 3] = [
+        ("there", || Fault::ThereByNow, 150, 149, &[100, 50, 50]),
+        ("refused", || Fault::RefusedByNow, 149, 149, &[100, 50, 50]),
+        ("too-many", || Fault::Status(413, vec![]), 150, 150, &[100, 50, 50, 25, 25]),
+    ];
+    for (name, fault, arrived, puts, questions) in rows {
+        let faults = move |what: &str, times| (what == "batch" && times == 2).then(fault);
+        let case = Case::new(&format!("second-{name}"), &contents(150, 10), Box::new(faults));
+        let (sent, count) = case.send().unwrap();
+        assert_eq!((sent.arrived.len(), case.puts(), count), (arrived, puts, arrived as u64 * 18), "{name}");
+        assert_eq!(*case.server.batches.lock().unwrap(), questions, "{name}");
+        let failed: Vec<&str> = sent.failed.iter().map(|(_, why)| why.as_str()).collect();
+        assert!(if name == "refused" { failed.len() == 1 && failed[0].contains("too odd") } else { failed.is_empty() });
+    }
+    let faults = |what: &str, times| (what == "batch" && times == 3).then(|| Fault::Status(403, vec![]));
+    let case = Case::new("second-forbidden", &contents(250, 10), Box::new(faults));
+    assert!(case.send().unwrap_err().to_string().contains("does not let you add"));
+    assert!(case.puts() <= MOST_OBJECTS && case.server.times("batch") == 4, "{}", case.puts());
 }
 
 #[test]
@@ -323,7 +396,8 @@ fn a_server_that_takes_fewer_at_once_is_asked_for_half() {
     let too_many = |what: &str, times| (what == "batch" && times == 0).then(|| Fault::Status(413, vec![]));
     let case = Case::new("half", &contents(80, 10), Box::new(too_many));
     assert_eq!(case.send().unwrap().0.arrived.len(), 80);
-    assert_eq!(*case.server.batches.lock().unwrap(), [80, 40, 40]);
+    // (the second half is asked for again when it is its turn)
+    assert_eq!(*case.server.batches.lock().unwrap(), [80, 40, 40, 40]);
 }
 
 #[test]
@@ -558,8 +632,27 @@ fn what_concerns_every_file_ends_the_upload() {
     let lost = |what: &str, _| (what == "batch").then_some(Fault::Trouble(Trouble::Lost));
     let case = Case::new("lost-question", &contents(2, 100), Box::new(lost));
     let error = case.ask().unwrap_err();
-    assert!(error.to_string().contains("connection to it was lost"), "{error:#}");
+    assert!(error.to_string().contains("could not connect to it, or the connection was lost"), "{error:#}");
     assert_eq!((case.server.times("batch"), case.puts()), (3, 0));
+}
+
+#[test]
+fn a_cancel_between_two_portions_ends_the_upload() {
+    let cancel = Cancel::new();
+    let theirs = cancel.clone();
+    let faults = move |what: &str, times| {
+        if what == "batch" && times == 3 {
+            theirs.cancel();
+        }
+        None
+    };
+    let case = Case::new("cancel-portions", &contents(250, 10), Box::new(faults));
+    let error = case.with(|client| {
+        let asked = ask(client, &case.store, &case.files, None, &Cancel::new()).unwrap();
+        send(client, &case.store, asked, None, 4, &cancel, &Count::default()).unwrap_err()
+    });
+    assert!(crate::is_cancelled(&error));
+    assert!(case.server.times("batch") == 4 && case.puts() <= MOST_OBJECTS, "{}", case.puts());
 }
 
 #[test]
@@ -575,7 +668,7 @@ fn a_cancel_ends_the_upload() {
     let count = Count { have: Arc::default(), all: Arc::default() };
     let error = case.with(|client| {
         let asked = ask(client, &case.store, &case.files, None, &Cancel::new()).unwrap();
-        send(client, &case.store, asked.wanted, None, 1, &cancel, &count).unwrap_err()
+        send(client, &case.store, asked, None, 1, &cancel, &count).unwrap_err()
     });
     assert!(crate::is_cancelled(&error));
     assert!(case.puts() == 1);

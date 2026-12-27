@@ -355,6 +355,7 @@ fn submodule_reads() -> Vec<Row> {
                 head: Some(head),
                 branch: Some("main".to_string()),
                 stamp: None,
+                linked: false,
             };
             done(git.count_unreferenced_commits(&entry, &Cancel::new()))
         }),

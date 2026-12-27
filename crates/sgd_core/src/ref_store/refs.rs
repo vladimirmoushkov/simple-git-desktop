@@ -225,10 +225,10 @@ fn without(packed: &[u8], names: &[String]) -> Option<Vec<u8>> {
 /// References that are deleted together, locked and ready: everything that can be refused has been, and nothing is changed
 /// until [`finish`](Deletion::finish). Dropped before that, it changes nothing.
 ///
-/// In Git's order (`files_transaction_prepare`): the lock of each reference, `packed-refs.lock`, `packed-refs` read under it and
-/// its new text written beside it, once for all names; then the packed lines go, the loose files, the locks, the empty
-/// folders. `packed-refs.lock` is held to the end also when no name is packed: a `git gc` could pack one before its loose
-/// file is gone, and it would be back.
+/// In the same order as Git: the lock of each reference, `packed-refs.lock`, `packed-refs` read under it and its new
+/// text written beside it, once for all names; then the packed lines go, the loose files, the locks, the empty folders.
+/// `packed-refs.lock` is held to the end also when no name is packed: a `git gc` could pack one before its loose file
+/// is gone, and it would be back.
 pub(crate) struct Deletion {
     common: PathBuf,
     pub loose: Vec<String>,

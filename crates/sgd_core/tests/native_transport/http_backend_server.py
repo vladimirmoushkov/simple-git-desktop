@@ -108,9 +108,20 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return user == ARGS.user and password == ARGS.password
 
+    # (how many pushes came: for what happens to the first ones only)
+    pushes = 0
+
+    def _hang_up(self):
+        self.close_connection = True
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
     def handle(self):
         if ARGS.reset != "connection":
             super().handle()
+            time.sleep(ARGS.close_late / 1000)
 
     def _push(self, status, body=None):
         """Writes a request with a push down."""
@@ -215,6 +226,20 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "POST" and parts.path.endswith("/git-upload-pack"):
             # what the client says it has, one request a line
             log(" ".join(have.decode() for have in re.findall(rb"have ([0-9a-f]{40,64})\n", body)), ".haves")
+        if push and len(body) > 4:
+            with LOG_LOCK:
+                Handler.pushes += 1
+                number = Handler.pushes
+            if number <= ARGS.lose_push:
+                self._push(599, body)  # (nobody gets it)
+                return self._hang_up()
+            if number == 1 and ARGS.late_push:
+                self._hang_up()
+                time.sleep(ARGS.late_push)
+            if number > 1:
+                time.sleep(ARGS.next_push_waits)
+        if self.command == "GET" and Handler.pushes:
+            time.sleep(ARGS.next_list_waits)
         if push and ARGS.slow_push:
             time.sleep(ARGS.slow_push)
         if ARGS.hang_post and self.command == "POST":
@@ -292,6 +317,10 @@ class Handler(BaseHTTPRequestHandler):
         for before, after in REWRITES:
             # same length, so no length field of the Git protocol changes (R3: text from a server that is not UTF-8)
             payload = payload.replace(before, after)
+        if push and ARGS.one_byte:
+            self._push(0, body)
+            self.wfile.write(b"H")
+            return self._hang_up()
         # (before the answer: a client that has it may read the log at once)
         log(f"{self.command} {parts.path} {status} {authed}")
         if push:
@@ -358,6 +387,12 @@ def main():
     p.add_argument("--tls-key")
     p.add_argument("--log")
     p.add_argument("--close-silently", action="store_true")
+    p.add_argument("--close-late", type=float, default=0, help="milliseconds between the last answer and the close")
+    p.add_argument("--lose-push", type=int, default=0, help="so many pushes are read, get no answer, and Git gets none of them")
+    p.add_argument("--late-push", type=float, default=0, help="the first push gets no answer, and Git gets it so many seconds later")
+    p.add_argument("--next-push-waits", type=float, default=0, help="seconds before Git gets a push after the first")
+    p.add_argument("--next-list-waits", type=float, default=0, help="seconds before a list after a push")
+    p.add_argument("--one-byte", action="store_true", help="the answer to a push that was taken is one byte")
     p.add_argument("--hang-post", action="store_true")
     p.add_argument("--idle-ms", type=int)
     p.add_argument("--push-status", type=int, help="the answer to every request that carries a push")

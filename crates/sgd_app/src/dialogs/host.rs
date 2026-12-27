@@ -20,16 +20,17 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, AnyView, App, Context, Entity, EntityId, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Window, actions, div, point, px,
+    AnyElement, AnyView, App, Bounds, Context, Entity, EntityId, FocusHandle, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, actions, canvas, div, point, px,
 };
 use sgd_workspace::dialogs::{AnyDialog, DialogDefault, DialogService, DialogServiceEvent};
 
-use super::ModalOpen;
+use super::{ModalOpen, ReturnFocusInstead};
 use crate::controls::a11y::{self, A11y, AccessibleExt as _, LiveSetting};
 use crate::controls::button::{clear_host_ring, focus_with_ring};
 use crate::controls::{Button, ButtonKind, scroll_thumb};
+use crate::kit::Reveal;
 use crate::palette::Palette;
 
 actions!(sg_dialog, [Cancel, Activate, FocusNext, FocusPrevious]);
@@ -80,6 +81,8 @@ pub struct DialogHost {
     secondary_button: FocusHandle,
     primary_button: FocusHandle,
     scroll: ScrollHandle,
+    /// Where a dialog with another one over it was scrolled to.
+    covered_scroll: HashMap<EntityId, Point<Pixels>>,
     _subscription: Subscription,
 }
 
@@ -99,6 +102,7 @@ impl DialogHost {
             secondary_button: cx.focus_handle().tab_stop(true),
             primary_button: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
+            covered_scroll: HashMap::new(),
             _subscription: subscription,
         };
         if host.service.read(cx).is_open() {
@@ -121,18 +125,23 @@ impl DialogHost {
         let next = self.service.read(cx).current().cloned();
         let focused = window.focused(cx);
         match (&self.shown, &next) {
-            (None, Some(_)) => self.return_focus = focused,
+            (None, Some(_)) => {
+                self.return_focus = focused;
+                cx.set_global(ReturnFocusInstead(None));
+            }
             (Some(previous), Some(next))
                 if previous.entity_id() != next.entity_id() && !previous.state(cx).is_closed() =>
             {
                 // A dialog opened over this one: remember where its focus was.
                 self.covered_focus.insert(previous.entity_id(), focused);
+                self.covered_scroll.insert(previous.entity_id(), self.scroll.offset());
             }
             _ => {}
         }
         // Another dialog starts at its top, not where the last one was scrolled to.
         if next.as_ref().map(|d| d.entity_id()) != self.shown.as_ref().map(|d| d.entity_id()) {
-            self.scroll.set_offset(point(px(0.), px(0.)));
+            let was = next.as_ref().and_then(|next| self.covered_scroll.remove(&next.entity_id()));
+            self.scroll.set_offset(was.unwrap_or_default());
         }
         cx.set_global(ModalOpen(next.is_some()));
         if next.as_ref().map(|d| d.entity_id()) != self.shown.as_ref().map(|d| d.entity_id()) {
@@ -141,6 +150,7 @@ impl DialogHost {
         self.shown = next.clone();
         self.bodies.retain(|_, (dialog, _)| !dialog.state(cx).is_closed());
         self.covered_focus.retain(|id, _| self.bodies.contains_key(id));
+        self.covered_scroll.retain(|id, _| self.bodies.contains_key(id));
         match next {
             Some(dialog) => {
                 if !self.bodies.contains_key(&dialog.entity_id())
@@ -154,7 +164,8 @@ impl DialogHost {
                 }
             }
             None => {
-                if let Some(handle) = self.return_focus.take() {
+                let instead = cx.try_global::<ReturnFocusInstead>().and_then(|instead| instead.0.clone());
+                if let Some(handle) = self.return_focus.take().map(|handle| instead.unwrap_or(handle)) {
                     window.focus(&handle, cx);
                 }
             }
@@ -194,6 +205,7 @@ impl DialogHost {
                 window.focus_next(cx);
             }
             if self.surface.contains_focused(window, cx) {
+                cx.default_global::<Reveal>().wanted = true;
                 return;
             }
         }
@@ -263,6 +275,36 @@ impl DialogHost {
             }))
             .into_any_element()
     }
+}
+
+/// Painted before the body's controls: the ones after it may answer a [`Reveal`].
+fn reveal_start() -> impl IntoElement {
+    canvas(|_, _, cx| cx.default_global::<Reveal>().inside = true, |_, _, _, _| {}).absolute()
+}
+
+/// Painted after them: scrolls the body so that the control that answered is in sight.
+fn reveal_end(scroll: ScrollHandle, host: EntityId) -> impl IntoElement {
+    let prepaint = move |_: Bounds<Pixels>, _: &mut Window, cx: &mut App| {
+        let reveal = cx.default_global::<Reveal>();
+        let found = reveal.found.take();
+        reveal.wanted = false;
+        reveal.inside = false;
+        let Some(control) = found else { return };
+        // (room for the focus ring around it)
+        let margin = px(6.);
+        let view = scroll.bounds();
+        let below = (control.bottom() + margin - view.bottom()).max(px(0.));
+        // A control taller than the body shows its top.
+        let move_up = below.min(control.top() - margin - view.top());
+        if move_up.abs() < px(0.5) {
+            return;
+        }
+        let offset = scroll.offset();
+        let y = (offset.y - move_up).max(-scroll.max_offset().y).min(px(0.));
+        scroll.set_offset(point(offset.x, y));
+        cx.defer(move |cx| cx.notify(host));
+    };
+    canvas(prepaint, |_, _, _, _| {}).absolute()
 }
 
 impl Render for DialogHost {
@@ -389,7 +431,9 @@ impl Render for DialogHost {
                             .min_h(px(0.))
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
-                            .child(div().mx(px(20.)).mt(px(2.)).mb(px(14.)).children(body)),
+                            .child(reveal_start())
+                            .child(div().mx(px(20.)).mt(px(2.)).mb(px(14.)).children(body))
+                            .child(reveal_end(self.scroll.clone(), cx.entity_id())),
                     )
                     .children(scroll_thumb(&self.scroll, &palette)),
             )
@@ -595,6 +639,25 @@ mod tests {
         assert!(buttons.bottom() <= px(608.), "the buttons are below the window: {buttons:?}");
         let hidden = f.host.read_with(f.cx, |host, _| host.scroll.max_offset().y);
         assert!(hidden > px(1000.), "the list does not scroll: {hidden:?}");
+    }
+
+    /// (a small window: the lower fields of a dialog are under the edge of its body until the keyboard reaches them)
+    #[sgd_selfcheck_macros::view_test]
+    fn the_body_scrolls_to_the_control_the_keyboard_moved_to(cx: &mut TestAppContext) {
+        let mut f = fixture(cx);
+        f.cx.simulate_resize(gpui::size(px(1040.), px(200.)));
+        new_branch(&mut f);
+        f.cx.run_until_parked();
+        let (at, hidden) = f.host.read_with(f.cx, |host, _| (host.scroll.offset().y, host.scroll.max_offset().y));
+        assert_eq!(at, px(0.));
+        assert!(hidden > px(30.), "the body does not scroll: {hidden:?}");
+        let mut lowest = px(0.);
+        for _ in 0..6 {
+            f.cx.simulate_keystrokes("tab");
+            f.cx.run_until_parked();
+            lowest = lowest.min(f.host.read_with(f.cx, |host, _| host.scroll.offset().y));
+        }
+        assert!(lowest < px(-10.), "the body did not follow the keyboard down: {lowest:?}");
     }
 
     #[sgd_selfcheck_macros::view_test]

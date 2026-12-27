@@ -176,7 +176,7 @@ fn diff_options(path: &str, config: &git2::Config) -> DiffOptions {
 // context (`patchformat::rebuild`). Every guard that fails answers None, and a text the guards cannot vouch for is never
 // returned (an empty answer would be a wrong diff, not "not handled"): `Some("")` only where Git itself prints nothing.
 
-/// Git's own test (xdiff-interface.c `buffer_is_binary`): a NUL byte in the first 8000 bytes.
+/// Whether Git takes a content as binary (gitattributes(5), an unspecified `diff`): a NUL byte in the first 8000 bytes.
 fn git_treats_as_binary(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(8000)].contains(&0)
 }
@@ -282,7 +282,7 @@ struct Side {
     size: u64,
 }
 
-/// What Git looks at to tell binary from text (`buffer_is_binary`).
+/// What Git looks at to tell binary from text.
 const PREFIX_BYTES: usize = 8000;
 
 /// The most a large packed blob is read whole when the object store cannot stream it (only loose objects stream).
@@ -924,8 +924,8 @@ enum Working {
     Large { prefix: Vec<u8>, size: u64, modified: Option<std::time::SystemTime>, executable: bool },
 }
 
-/// The working file of `request` as Git reads it: a file below a symbolic link is not read through it (Git's
-/// `has_symlink_leading_path`: `git diff` shows such a tracked file as deleted), so it is missing here too.
+/// The working file of `request` as Git reads it: a file below a symbolic link is not read through it
+/// (`git diff` shows such a tracked file as deleted), so it is missing here too.
 fn read_working_of(prepared: &Prepared<'_>, request: &DiffRequest) -> Route<Working> {
     if crate::native_write::leading_link::leading_link(&request.directory, &request.path).is_some() {
         return Ok(Working::Missing);
@@ -941,7 +941,7 @@ fn read_working(file: &Path, limit: u64) -> Route<Working> {
         Err(error) if crate::not_there::is_missing(&error) => return Ok(Working::Missing),
         Err(error) => return Err(io_stop(file, &error)),
     };
-    if !metadata.is_file() || is_reparse_point(file) {
+    if !metadata.is_file() {
         return unsupported("the working file is a link or a folder");
     }
     #[cfg(windows)]
@@ -1277,10 +1277,10 @@ pub(crate) fn try_conflict_patch(
 
 /// `git diff --no-index -- /dev/null <path>`: a file that is in neither the index nor the repository's history, as a
 /// new file, in-process. Regular files only (no links), plain text, an empty file or binary by Git's test; the content
-/// is converted as Git converts it on its way in (`native_convert`: Git does that for `--no-index` too). Unsupported for
-/// a file over the byte limit, a quoted path, a tracked path, or a configuration or attribute the in-process diff does
-/// not reproduce. The mode is Git's `canon_mode` of the file (executable where the file system has the bit; Windows
-/// files are 100644).
+/// is converted as Git converts it on its way in (`native_convert`: Git does that for `--no-index` too). Unsupported
+/// for a file over the byte limit, a quoted path, a tracked path, or a configuration or attribute the in-process diff
+/// does not reproduce. The mode is the one Git would record for the file (executable where the file system has the bit;
+/// Windows files are 100644).
 pub(crate) fn try_untracked_patch(
     git: &Git,
     location: &RepositoryLocation,

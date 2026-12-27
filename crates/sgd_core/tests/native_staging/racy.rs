@@ -211,9 +211,9 @@ fn make_racy_assume_unchanged(dir: &Path) {
     }
 }
 
-/// A racy entry that is marked assume-unchanged is smudged too when its file changed: Git's
-/// `ce_smudge_racily_clean_entry` compares the stat data with `ce_match_stat_basic`, which does not look at the flag.
-/// With the entry skipped, `git update-index --no-assume-unchanged` showed no edit where Git shows ` M f`.
+/// A racy entry that is marked assume-unchanged is smudged too when its file changed: Git compares the stat data and
+/// does not look at the flag. With the entry skipped, `git update-index --no-assume-unchanged` showed no edit where Git
+/// shows ` M f`.
 #[test]
 fn a_racy_assume_unchanged_entry_is_smudged_like_git_does() {
     let rig = Rig::based("racy-assume");
@@ -254,8 +254,8 @@ fn index_sizes(dir: &Path) -> Vec<(String, u64)> {
     sizes
 }
 
-/// Git marks every file a checkout writes as up to date, with the stat of the file as written
-/// (`checkout_entry` -> `update_ce_after_write`), so its index write never looks at it again. Under line-end conversion
+/// Git marks every file a checkout writes as up to date, with the stat of the file as written,
+/// so its index write never looks at it again. Under line-end conversion
 /// the file is longer than the content the entry names: an index write that reads such a file back and hashes it as it
 /// is finds another blob and smudges the entry (size 0), which Git's index does not show, and every later status then
 /// reads the file again.

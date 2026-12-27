@@ -39,7 +39,9 @@ pub(crate) fn addresses(
         let (error, wait) = match client.batch(&body) {
             Ok(text) => break text,
             Err(NoBatch::Trouble(Trouble::Cancelled)) => return Err(NoAddresses::Over),
-            Err(NoBatch::Trouble(Trouble::Lost)) => (said(client, "the connection to it was lost"), None),
+            Err(NoBatch::Trouble(Trouble::Lost)) => {
+                (said(client, "could not connect to it, or the connection was lost"), None)
+            }
             Err(NoBatch::Trouble(Trouble::Silent)) => return end(said(client, "it does not answer")),
             Err(NoBatch::Trouble(Trouble::Final(error))) => return end(error),
             Err(NoBatch::Failed(failed)) => match (failed.status, failed.wait) {

@@ -182,10 +182,14 @@ fn from_files(repo: &Repository, folders: &[&str]) -> Option<Vec<Found>> {
     let mut found = Vec::with_capacity(names.len());
     let mut loose = HashSet::with_capacity(names.len());
     for name in names {
-        let reference = repo.find_reference(&name).ok()?;
-        let target = match reference.kind()? {
-            ReferenceType::Direct => Some(reference.target()?),
-            ReferenceType::Symbolic => None,
+        let target = if name.len() < TOO_LONG {
+            let reference = repo.find_reference(&name).ok()?;
+            match reference.kind()? {
+                ReferenceType::Direct => Some(reference.target()?),
+                ReferenceType::Symbolic => None,
+            }
+        } else {
+            of_long_name(&common.join(&name), Format::of(repo).ok()?)?
         };
         loose.insert(if folds { name.to_lowercase() } else { name.clone() });
         // (a file with zeros is a broken reference, and hides a packed one of its name, as for Git)
@@ -219,6 +223,23 @@ fn from_files(repo: &Repository, folders: &[&str]) -> Option<Vec<Found>> {
     Some(found)
 }
 
+/// libgit2 opens no reference with a name of so many bytes (tests/native_deep_disk.rs).
+const TOO_LONG: usize = 1024;
+
+/// What the file of such a reference holds; zeros when that is no id (a broken reference). `None` when it can't be read.
+fn of_long_name(file: &Path, ids: Format) -> Option<Option<Oid>> {
+    let content = crate::held_file::read(file).ok()?;
+    if content.starts_with(b"ref:") {
+        return Some(None);
+    }
+    let id = || {
+        let (id, rest) = content.split_at_checked(ids.hex_len())?;
+        let is_whole = rest.first().is_none_or(u8::is_ascii_whitespace);
+        ids.parse(&std::str::from_utf8(id).ok()?.to_ascii_lowercase()).ok().filter(|_| is_whole)
+    };
+    Some(Some(id().unwrap_or(ids.zero())))
+}
+
 /// The references below `folders` that have a file of their own, as far as they can be listed.
 pub(crate) fn loose_below(common: &Path, folders: &[&str]) -> Vec<String> {
     let mut names = Vec::new();
@@ -230,21 +251,25 @@ pub(crate) fn loose_below(common: &Path, folders: &[&str]) -> Vec<String> {
 
 /// Adds the names of the files below `folder`, without the locks and what else no reference can be called.
 fn walk(folder: &Path, prefix: &str, names: &mut Vec<String>) -> Option<()> {
-    let entries = match std::fs::read_dir(folder) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Some(()),
-        Err(_) => return None,
-    };
-    for entry in entries {
-        let entry = entry.ok()?;
-        let name = format!("{prefix}{}", entry.file_name().to_str()?);
-        let kind = entry.file_type().ok()?;
-        if kind.is_dir() {
-            walk(&entry.path(), &format!("{name}/"), names)?;
-        } else if !kind.is_file() {
-            return None;
-        } else if is_a_name(&name) {
-            names.push(name); // (a lock is none; and a file's name is always a safe one)
+    // (a list and no call for each folder: names come from other people, and a stack is small)
+    let mut left = vec![(folder.to_path_buf(), prefix.to_string())];
+    while let Some((folder, prefix)) = left.pop() {
+        let entries = match std::fs::read_dir(folder) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        for entry in entries {
+            let entry = entry.ok()?;
+            let name = format!("{prefix}{}", entry.file_name().to_str()?);
+            let kind = entry.file_type().ok()?;
+            if kind.is_dir() {
+                left.push((entry.path(), format!("{name}/")));
+            } else if !kind.is_file() {
+                return None;
+            } else if is_a_name(&name) {
+                names.push(name); // (a lock is none; and a file's name is always a safe one)
+            }
         }
     }
     Some(())

@@ -342,7 +342,7 @@ impl HeaderActions {
                     return None;
                 }
                 let dialog = dialog.read(cx);
-                let (confirmed, nobody) = (dialog.files()?.to_vec(), dialog.says_nobody_makes_it());
+                let (confirmed, nobody) = (dialog.files()?.clone(), dialog.says_nobody_makes_it());
                 let (git, location) = parts(&session);
                 let (id, folder) = (half.id.clone(), half.folder.clone());
                 let answer: Arc<Mutex<Option<Removed>>> = Arc::default();

@@ -378,7 +378,7 @@ fn the_submodules_of_a_linked_worktree_are_its_own_as_with_git() {
         same("recorded");
         oracle(&["submodule", "--quiet", "deinit", "--force", "--", "libs/lib"]);
         oracle(&["rm", "--quiet", "--", "libs/lib"]);
-        git.remove_submodule(&at, "libs/lib", 0).unwrap();
+        git.remove_submodule(&at, "libs/lib", &Default::default()).unwrap();
         same("remove");
 
         // with force it goes, and takes only its own repositories along
@@ -424,7 +424,7 @@ fn a_submodule_repository_that_another_folder_uses_is_refused_by_name() {
     refused("sync", git.sync_submodule_url(&at, "libs/lib").map(|()| Vec::new()));
     run(&main, &["checkout", "--quiet", ".gitmodules"]);
     refused("count", git.lost_with_submodule(&at, "libs/lib").map(|_| Vec::new()));
-    refused("remove", git.remove_submodule(&at, "libs/lib", 0));
+    refused("remove", git.remove_submodule(&at, "libs/lib", &Default::default()));
     let after = all();
     assert_eq!((&before.0, &before.1, &before.3), (&after.0, &after.1, &after.3));
     assert_eq!(std::fs::read_to_string(folder.join("lib.txt")).unwrap(), "mine\n");

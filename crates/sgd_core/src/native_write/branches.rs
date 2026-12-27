@@ -20,9 +20,10 @@
 //!
 //! **Rename (owner decision 7)** never loses the branch: the new name is created first (create-only, with the old
 //! reflog copied byte for byte and Git's rename entry added), then `branch.<old>.*` moves to `branch.<new>.*` (the
-//! text of the `[branch "<old>"]` sections, as `git config --rename-section` does), then every worktree that has the
-//! old branch checked out gets its HEAD pointed at the new name, and only then is the old name deleted. A failure after
-//! the first step leaves both names, and the error says so. A name that is a folder of the other (`x` to `x/y`) goes
+//! text of the `[branch "<old>"]` sections, as `git config --rename-section` does), then the old name is
+//! deleted, and last every worktree that had the old branch checked out gets its HEAD pointed at the new name, as in Git. A
+//! failure before the deletion leaves both names, and the error says so. A process that dies between the last two steps leaves
+//! a HEAD that leads nowhere; the commits are under the new name. A name that is a folder of the other (`x` to `x/y`) goes
 //! through a temporary name. Two names that the disk has one file for (`Topic` and `topic`, `É` and `é`; the disk is
 //! asked, see `share_a_name`) are both in `packed-refs` until each HEAD has moved ([`Respelling`]). A rebase or bisect in progress on the old name is refused. Before the first commit only HEAD and the
 //! settings move.
@@ -54,6 +55,7 @@ use crate::ancestry::leads_to;
 use crate::lfs::bring;
 use crate::object_id::{Format, zero_beside};
 use crate::process::{git_error, unsupported_error};
+use crate::ref_store::own_names::OneBranch;
 use crate::ref_store::{
     Batch, Pseudo, StagedLog, files, log_file, log_identity, remove_log, remove_pseudo, stash_log, update,
 };
@@ -530,11 +532,20 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     // name (each lock held until its HEAD is moved), `config.lock`, the new settings, the old reflog (one that cannot
     // be read stops the rename; one that does not exist is empty) and the new reflog in a file of its own.
     let mut head_locks: Vec<(HeadLock, bool)> = Vec::new();
+    // the HEADs that name the branch otherwise than it is stored (`topic` for `Topic`, where the disk has one file for both)
+    let mut otherwise: Vec<(PathBuf, HeadLock, bool)> = Vec::new();
     for used in uses.iter().filter(|u| u.kind == UseKind::CheckedOut) {
         let admin = admin_folder(&repo, &used.place);
         let lock = HeadLock::take_in(&admin, OP, log_all)?;
-        lock.verify_symref(&old_ref_name)?;
-        head_locks.push((lock, admin.components().eq(repo.path().components())));
+        let is_own = admin.components().eq(repo.path().components());
+        let named = lock.content();
+        match named.strip_prefix("ref: ").filter(|name| *name != old_ref_name) {
+            Some(name) if OneBranch::read(&repo)?.is_one(name, &old_ref_name)? => otherwise.push((admin, lock, is_own)),
+            _ => {
+                lock.verify_symref(&old_ref_name)?;
+                head_locks.push((lock, is_own));
+            }
+        }
     }
     super::failpoint("rename:config-lock")
         .map_err(|e| git_error(format!("fatal: unable to create config.lock: {e}"), 128))?;
@@ -559,6 +570,16 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     let mut staged = StagedLog::write(repo.commondir(), &text, &old_log_path)?;
     cancel.check()?;
     refs::refuse_held(&repo, &old_ref_name, OP)?;
+    // These get the stored name first, which leads to the same commit: from here on this is a rename like any other, also for
+    // what goes on with it after this process died.
+    for (admin, lock, is_own) in otherwise {
+        super::failpoint("rename:stored-name")
+            .map_err(|e| git_error(format!("fatal: cannot write HEAD: {e}; nothing was changed"), 128))?;
+        lock.write_symref(old, None)?;
+        let lock = HeadLock::take_in(&admin, OP, log_all)?;
+        lock.verify_symref(&old_ref_name)?;
+        head_locks.push((lock, is_own));
+    }
     if is_one_file {
         let change = Respelling::lock(&repo, &old_ref_name, &new_ref, tip, OP)?;
         let renamed = Renamed { new, tip, found: tip, who: &who, message: &message };

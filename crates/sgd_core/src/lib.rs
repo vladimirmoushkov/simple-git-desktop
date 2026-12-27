@@ -33,6 +33,7 @@ mod hunk_name;
 mod ignore_lines;
 mod index;
 mod inventory;
+pub mod kept_commits;
 pub mod layout;
 mod lfs;
 mod line_staging;

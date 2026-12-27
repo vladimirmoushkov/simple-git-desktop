@@ -404,6 +404,12 @@ impl Git {
     pub fn read_repository_stamp(&self, location: &RepositoryLocation) -> RepositoryStamp {
         read_stamp(location, &self.shared_config_files())
     }
+
+    /// The person asks for a read again (F5): it waits its second for a file that another program holds, also when a read a
+    /// moment ago waited for it in vain. Without this, such a file gets one try from each read for a few seconds.
+    pub fn wait_for_held_files_again(&self, location: &RepositoryLocation) {
+        crate::held_file::ask_anew(location);
+    }
 }
 
 #[cfg(test)]

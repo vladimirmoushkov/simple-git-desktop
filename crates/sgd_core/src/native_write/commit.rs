@@ -375,7 +375,7 @@ fn commit_cleaning(
 
     // 2. the index lock: tree objects, the cache tree, post-index-change
     let (rewritten, repo, made) = {
-        let mut txn = IndexTxn::begin_in(repo, "commit")?;
+        let mut txn = IndexTxn::begin_index_only(repo, "commit")?;
         if txn.index.has_conflicts() {
             return Err(unmerged());
         }

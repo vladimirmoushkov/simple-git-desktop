@@ -146,7 +146,7 @@ impl crate::Git {
 }
 
 /// Whether both are there, as two files.
-fn is_another_file(one: &std::path::Path, other: &std::path::Path) -> bool {
+pub(crate) fn is_another_file(one: &std::path::Path, other: &std::path::Path) -> bool {
     let is_there = |path: &std::path::Path| std::fs::symlink_metadata(path).is_ok();
     is_there(one) && is_there(other) && !same_file(one, other)
 }

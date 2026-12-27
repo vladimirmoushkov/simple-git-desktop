@@ -1767,7 +1767,7 @@ pub fn stage(
     if let Err(beyond) = refuse_beyond_link(&workdir, &paths) {
         return Err(behind_a_link(&workdir, &paths)?.unwrap_or(beyond));
     }
-    let mut txn = IndexTxn::begin_in(repo, STAGE)?;
+    let mut txn = IndexTxn::begin_index_only(repo, STAGE)?;
     phase("lock taken");
     let paths = as_they_count(&txn, &workdir, None, paths);
     refuse_inside_submodule(&txn.index, &paths)?;
@@ -1959,7 +1959,7 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
     // (`git restore --staged` runs it, with the same commit twice)
     hooks.ensure_runnable(UNSTAGE, &["post-checkout"])?;
     phase("prepared");
-    let mut txn = IndexTxn::begin_in(repo, UNSTAGE)?;
+    let mut txn = IndexTxn::begin_index_only(repo, UNSTAGE)?;
     phase("lock taken");
     // First what each path means, then the changes: a path that matches nothing stops the call with nothing done.
     let mut restore: Vec<(String, u32, git2::Oid)> = Vec::new();
@@ -2243,7 +2243,7 @@ pub fn apply_lines(
             format!("{path} is beyond the symbolic link {link}, which Git does not read through; nothing was changed"),
         ));
     }
-    let mut txn = IndexTxn::begin_in(repo, LINES)?;
+    let mut txn = IndexTxn::begin_index_only(repo, LINES)?;
     if let Some(reason) = blocker_in(git, &txn.repo, &txn.index, &path)? {
         return Err(git_error(reason, -1));
     }

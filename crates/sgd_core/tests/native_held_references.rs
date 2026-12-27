@@ -269,3 +269,70 @@ fn a_file_that_stays_held_is_not_called_damaged() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// What History and the sync card ask, in words.
+const QUESTIONS: [&str; 8] =
+    ["history", "files", "tips", "outgoing", "unpublished", "unpushed", "on the upstream", "pending"];
+
+fn ask(git: &sgd_core::Git, at: &sgd_core::RepositoryLocation, id: &str, what: &str) -> anyhow::Result<String> {
+    fn said<T: std::fmt::Debug>(answer: anyhow::Result<T>) -> anyhow::Result<String> {
+        answer.map(|answer| format!("{answer:?}"))
+    }
+    match what {
+        "history" => said(git.history_page(at, "main", 0, 9).map(|page| page.items)),
+        "files" => said(git.commit_files(at, "main", None)),
+        "tips" => said(git.read_sync_tips(at)),
+        "outgoing" => said(git.list_outgoing_commits(at, 9)),
+        "unpublished" => said(git.list_unpublished_commits(at, 9)),
+        "unpushed" => said(git.list_unpushed_commits(at, 9)),
+        "on the upstream" => said(git.is_on_upstream(at, id)),
+        _ => said(git.read_pending_tip(at, id, true, &Cancel::new())),
+    }
+}
+
+/// History and the commits that are not pushed: a file that is held for less than a second is waited for, one that stays held
+/// is named, and neither makes a pushed commit an unpushed one or the other way round.
+#[test]
+fn a_held_file_never_changes_what_is_not_pushed() {
+    let mut wrong = Vec::new();
+    for name in ["packed-refs", "refs/heads/main", "refs/remotes/origin/main", "HEAD", "config"] {
+        let sandbox = Sandbox::new("held_history");
+        let clone = behind(&sandbox);
+        write(&clone, "f", "mine\n");
+        git_dated_ok(&clone, T0 + 90, &["commit", "-q", "-a", "-m", "mine"]);
+        let id = head_id(&clone);
+        let at = location(&clone);
+        let good: Vec<String> = QUESTIONS.iter().map(|what| ask(&native(), &at, &id, what).unwrap()).collect();
+        assert!(good[3].contains("mine") && good[4].contains("mine") && good[6] == "Some(false)", "{good:?}");
+        for (what, good) in QUESTIONS.into_iter().zip(&good) {
+            // (each with an engine that remembers nothing, and the file held anew)
+            let git = native();
+            let holder = hold(&clone.join(".git").join(name), LONGER);
+            let begun = std::time::Instant::now();
+            let answer = ask(&git, &at, &id, what);
+            let took = begun.elapsed();
+            holder.join().unwrap();
+            evidence("held references", format!("{what}, {name}, {LONGER:?}, {took:?}: {answer:?}"));
+            if !answer.as_ref().is_ok_and(|answer| answer == good) {
+                wrong.push(format!("{what}, {name}: {answer:?} for {good}"));
+            }
+            let git = native();
+            let held =
+                std::fs::OpenOptions::new().read(true).share_mode(0).open(clone.join(".git").join(name)).unwrap();
+            let begun = std::time::Instant::now();
+            let answer = ask(&git, &at, &id, what);
+            let took = begun.elapsed();
+            drop(held);
+            evidence("held references", format!("for good: {what}, {name}, {took:?}: {answer:?}"));
+            let is_right = match &answer {
+                Ok(answer) => answer == good,
+                Err(error) => sgd_core::busy(error).is_some_and(|busy| busy.reason.contains(name)),
+            };
+            let again = ask(&git, &at, &id, what);
+            if !is_right || !again.as_ref().is_ok_and(|again| again == good) {
+                wrong.push(format!("for good: {what}, {name}: {answer:?}, then {again:?}, for {good}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

@@ -102,6 +102,62 @@ impl OwnNames {
     }
 }
 
+/// Which names lead to one branch: `topic`, that HEAD says, and `Topic`, whose file or packed line it is. Two branches that are
+/// both there are two, whatever the disk does with their names. Kept for one operation, for many questions.
+pub(crate) struct OneBranch {
+    common: PathBuf,
+    /// `None`: the disk keeps all names apart, or the references are in tables.
+    names: Option<(OwnNames, HashSet<Vec<u8>>)>,
+}
+
+impl OneBranch {
+    pub fn read(repo: &Repository) -> Result<OneBranch> {
+        let common = repo.commondir().to_path_buf();
+        let files = OwnNames::of_refs(&common);
+        let names = if files.merges() && !crate::ref_store::has_tables(&common) {
+            let text = crate::network_packed::read_file(&common)?.unwrap_or_default();
+            let ids = crate::native_write::format_of(repo)?;
+            let packed = super::refs::packed_ids(ids, &text).into_keys().map(<[u8]>::to_vec).collect();
+            Some((files, packed))
+        } else {
+            None
+        };
+        Ok(OneBranch { common, names })
+    }
+
+    /// Whether `one` and `other` (with `refs/heads/`) are one branch.
+    pub fn is_one(&mut self, one: &str, other: &str) -> Result<bool> {
+        if crate::same_names::is_one_file(one, other) {
+            return Ok(true);
+        }
+        let ((is_own, file), (is_other_own, other_file)) = (self.look(one)?, self.look(other)?);
+        if self.names.is_none() || is_own && is_other_own {
+            return Ok(false);
+        }
+        match (file, other_file) {
+            (Some(file), Some(other_file)) => Ok(file == other_file),
+            // (packed only, or not made yet)
+            (None, None) => super::refs::have_one_file(&self.common, one, other),
+            _ => Ok(false),
+        }
+    }
+
+    /// The name that the branch is stored under for which `full` stands; `full` where that can't be told.
+    pub fn stored(&mut self, full: &str) -> Result<String> {
+        Ok(self.look(full)?.1.unwrap_or_else(|| full.to_string()))
+    }
+
+    /// Whether `full` is a branch by exactly this name, and the file that is its, or answers for it.
+    fn look(&mut self, full: &str) -> Result<(bool, Option<String>)> {
+        let Some((files, packed)) = &mut self.names else { return Ok((false, None)) };
+        let file = files.listed(full)?;
+        let has_file = file.as_deref() == Some(full);
+        let is_own = has_file || packed.contains(full.as_bytes());
+        // (what answers for a packed branch in place of a file of its own is another branch's)
+        Ok((is_own, file.filter(|_| has_file || !is_own)))
+    }
+}
+
 /// The commits of many references, each by exactly its name; `packed-refs` is read once.
 pub(crate) struct ExactValues<'a> {
     repo: &'a Repository,

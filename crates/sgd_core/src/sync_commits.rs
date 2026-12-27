@@ -20,6 +20,10 @@ impl Git {
     /// when libgit2 cannot open the repository. No Git process on the usual path, so a caller can check a cache keyed
     /// by the two IDs before it reads anything else.
     pub fn read_sync_tips(&self, location: &RepositoryLocation) -> Result<GitSyncTips> {
+        crate::held_file::one_answer(self, location, "HEAD and its upstream", || self.read_sync_tips_once(location))
+    }
+
+    fn read_sync_tips_once(&self, location: &RepositoryLocation) -> Result<GitSyncTips> {
         if self.read_options().sync_tips != ReadRoute::Command
             && let Some(tips) = self.try_read_sync_tips(location)
         {
@@ -74,7 +78,18 @@ impl Git {
             Err(Unclear::Rule { .. }) => None,
             Err(Unclear::Setting(_)) => return None,
         };
-        let commit = followed.and_then(|name| repo.find_reference(&name).ok()?.peel_to_commit().ok());
+        let mut commit = None;
+        if let Some(name) = followed {
+            let mut found = repo.find_reference(&name);
+            if found.as_ref().is_err_and(|error| error.class() == git2::ErrorClass::Os) {
+                // (an upstream that another program holds for the moment is not a missing one)
+                if crate::held_file::hides(repo.commondir(), &name) {
+                    return None;
+                }
+                found = repo.find_reference(&name);
+            }
+            commit = found.ok().and_then(|found| found.peel_to_commit().ok());
+        }
         let upstream = commit.map(|commit| commit.id().to_string());
         Some(GitSyncTips { head: Some(tip), upstream })
     }
@@ -89,6 +104,17 @@ impl Git {
 
     /// `list_incoming_commits`, which ends with `Cancelled` when `cancel` says so.
     pub fn list_incoming_commits_cancellable(
+        &self,
+        location: &RepositoryLocation,
+        limit: usize,
+        cancel: &Cancel,
+    ) -> Result<GitCommitRange> {
+        crate::held_file::one_answer(self, location, "the commits to sync", || {
+            self.list_incoming_commits_cancellable_once(location, limit, cancel)
+        })
+    }
+
+    fn list_incoming_commits_cancellable_once(
         &self,
         location: &RepositoryLocation,
         limit: usize,
@@ -123,6 +149,17 @@ impl Git {
         limit: usize,
         cancel: &Cancel,
     ) -> Result<GitCommitRange> {
+        crate::held_file::one_answer(self, location, "the commits to sync", || {
+            self.list_outgoing_commits_cancellable_once(location, limit, cancel)
+        })
+    }
+
+    fn list_outgoing_commits_cancellable_once(
+        &self,
+        location: &RepositoryLocation,
+        limit: usize,
+        cancel: &Cancel,
+    ) -> Result<GitCommitRange> {
         check_limit(limit)?;
         let tips = self.read_sync_tips(location)?;
         let (Some(head), Some(upstream)) = (tips.head.clone(), tips.upstream.clone()) else {
@@ -148,6 +185,17 @@ impl Git {
 
     /// `list_unpublished_commits`, which ends with `Cancelled` when `cancel` says so.
     pub fn list_unpublished_commits_cancellable(
+        &self,
+        location: &RepositoryLocation,
+        limit: usize,
+        cancel: &Cancel,
+    ) -> Result<GitCommitRange> {
+        crate::held_file::one_answer(self, location, "the commits to sync", || {
+            self.list_unpublished_commits_cancellable_once(location, limit, cancel)
+        })
+    }
+
+    fn list_unpublished_commits_cancellable_once(
         &self,
         location: &RepositoryLocation,
         limit: usize,
@@ -289,5 +337,97 @@ mod tests {
         ] {
             assert_eq!(Git::is_missing_upstream(error), missing, "{error}");
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod held_tests {
+    use super::*;
+    use crate::index_tests::common;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Everything that History and the sync card ask, in words.
+    fn answers(git: &Git, location: &RepositoryLocation, id: &str) -> Vec<(&'static str, Result<String>)> {
+        fn said<T: std::fmt::Debug>(answer: Result<T>) -> Result<String> {
+            answer.map(|answer| format!("{answer:?}"))
+        }
+        let head = "main";
+        vec![
+            ("tips", said(git.read_sync_tips(location))),
+            ("incoming", said(git.list_incoming_commits(location, 9))),
+            ("outgoing", said(git.list_outgoing_commits(location, 9))),
+            ("unpublished", said(git.list_unpublished_commits(location, 9))),
+            ("unpushed", said(git.list_unpushed_commits(location, 9))),
+            ("on the upstream", said(git.is_on_upstream(location, id))),
+            ("history", said(git.history_page(location, head, 0, 9).map(|page| page.items))),
+            ("search", said(git.history_search_page(location, id, "ours", 0, 9).map(|page| page.items))),
+            ("files", said(git.commit_files(location, head, None))),
+            ("pending", said(git.read_pending_tip(location, id, true, &Cancel::new()))),
+            ("count", said(git.count_commits(location, id))),
+        ]
+    }
+
+    /// A held file is no missing upstream and no unpublished commit: each answer is the right one or `Busy` with the file's
+    /// name, and nothing of that moment is remembered.
+    #[test]
+    fn a_held_file_never_changes_what_is_not_pushed() {
+        let test = "sync_commits::held_tests::a_held_file_never_changes_what_is_not_pushed";
+        crate::network_stage::in_own_process(test, || {
+            let sandbox = common::Sandbox::new("held_history");
+            let folder = sandbox.init("r");
+            let run = |arguments: &[&str]| drop(common::run(&folder, arguments));
+            sandbox.write(&folder, "f", "one\n");
+            sandbox.commit(&folder, "both");
+            run(&["branch", "-M", "main"]);
+            run(&["remote", "add", "origin", "https://example.invalid/r"]);
+            run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+            run(&["config", "branch.main.remote", "origin"]);
+            run(&["config", "branch.main.merge", "refs/heads/main"]);
+            run(&["tag", "packed"]);
+            run(&["pack-refs"]);
+            sandbox.write(&folder, "f", "two\n");
+            let id = sandbox.commit(&folder, "ours");
+            for name in ["refs/remotes/origin/main", "refs/heads/main", "packed-refs"] {
+                let git = common::native(Vec::new());
+                let location = git.open(&folder).unwrap();
+                let good: Vec<String> =
+                    answers(&git, &location, &id).into_iter().map(|(_, one)| one.unwrap()).collect();
+                assert!(good[2].contains("ours") && good[3].contains("ours") && good[5] == "Some(false)", "{good:?}");
+                // (an engine that remembers nothing)
+                let git = common::native(Vec::new());
+                let file = folder.join(".git").join(name);
+                let mode = |mode| std::fs::set_permissions(&file, PermissionsExt::from_mode(mode)).unwrap();
+                mode(0o000);
+                if std::fs::File::open(&file).is_ok() {
+                    return; // (as root)
+                }
+                crate::held_file::HELD.set(Some(file.clone()));
+                let held = answers(&git, &location, &id);
+                crate::held_file::HELD.set(None);
+                mode(0o600);
+                let mut refused = 0;
+                for ((what, answer), good) in held.into_iter().zip(&good) {
+                    match answer {
+                        Ok(answer) => assert_eq!(&answer, good, "{name}, {what}"),
+                        Err(error) => {
+                            let busy = crate::errors::busy(&error);
+                            assert!(busy.is_some_and(|busy| busy.reason.contains(name)), "{name}, {what}: {error:#}");
+                            refused += 1;
+                        }
+                    }
+                }
+                assert!(refused > 0, "{name}");
+                let again: Vec<String> =
+                    answers(&git, &location, &id).into_iter().map(|(_, one)| one.unwrap()).collect();
+                assert_eq!(again, good, "{name}, afterwards");
+            }
+            // a file that nobody holds and that cannot be read: the upstream is not there, as for Git
+            let git = common::native(Vec::new());
+            let location = git.open(&folder).unwrap();
+            let file = folder.join(".git/refs/remotes/origin/main");
+            std::fs::set_permissions(&file, PermissionsExt::from_mode(0o000)).unwrap();
+            assert_eq!(git.read_sync_tips(&location).unwrap().upstream, None);
+            std::fs::set_permissions(&file, PermissionsExt::from_mode(0o600)).unwrap();
+        });
     }
 }

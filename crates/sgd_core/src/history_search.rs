@@ -21,6 +21,19 @@ impl Git {
         page: usize,
         page_size: usize,
     ) -> Result<StreamPage<Commit>> {
+        crate::held_file::one_answer(self, location, "the history", || {
+            self.history_search_page_once(location, tip, search, page, page_size)
+        })
+    }
+
+    fn history_search_page_once(
+        &self,
+        location: &RepositoryLocation,
+        tip: &str,
+        search: &str,
+        page: usize,
+        page_size: usize,
+    ) -> Result<StreamPage<Commit>> {
         let search = search.trim();
         if search.is_empty() {
             return self.history_page(location, tip, page, page_size);

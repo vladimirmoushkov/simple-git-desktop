@@ -101,7 +101,7 @@ pub(crate) fn remove(git: &Git, location: &RepositoryLocation, worktree: &Worktr
     let ctx = context(git, location, REMOVE)?;
     let arg = worktree.path.to_string_lossy().into_owned();
     let all = crate::native_worktrees::registered(&ctx);
-    let Some(found) = find(&ctx, &all, &arg) else {
+    let Some(found) = find(&ctx, &all, &arg)? else {
         return Err(git_error(format!("fatal: '{arg}' is not a working tree"), 128));
     };
     if found.main {
@@ -210,7 +210,7 @@ fn validate(ctx: &Context, found: &Registered, location: &RepositoryLocation, fo
     if !target_path.join("HEAD").is_file() {
         return Err(fail(format!("'{dotgit}' is not a .git file, error code 7")));
     }
-    if !crate::native_worktrees::same_place(&real_text(&target_path), &real_text(&found.admin), ctx.ignorecase) {
+    if !crate::native_worktrees::is_the_place(&real_text(&target_path), &real_text(&found.admin), ctx.ignorecase) {
         let id = found.admin.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         // Git prints the registration relative to where it was started, which is the main checkout's own folder
         let main_folder = ctx.common.parent().map(real_text).unwrap_or_default();
@@ -405,7 +405,7 @@ pub(crate) fn removal_pending(git: &Git, location: &RepositoryLocation, worktree
     let Ok(ctx) = context(git, location, REMOVE) else { return false };
     let all = crate::native_worktrees::registered(&ctx);
     let arg = worktree.path.to_string_lossy().into_owned();
-    let Some(found) = find(&ctx, &all, &arg) else { return false };
+    let Ok(Some(found)) = find(&ctx, &all, &arg) else { return false };
     if found.main {
         return false;
     }

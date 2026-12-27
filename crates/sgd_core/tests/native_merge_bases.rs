@@ -9,7 +9,7 @@ mod common;
 mod support;
 
 use git2::{ObjectType, Oid, Repository};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use support::merges::{act, state};
 use support::*;
 
@@ -1591,6 +1591,85 @@ fn bases_that_conflict_at_many_levels_have_gits_markers() {
         let longest = format!("\n{} Temporary merge branch 1\n", "<".repeat(7 + 2 * levels));
         assert!(base.contains(&longest), "{style}: {base}");
     }
+}
+
+/// What is set when a merge begins counts for all of it: a setting or an attributes file that changes between the merges of
+/// its merge bases does not give some of them another way. Where libgit2 merges, which reads some of it again, the merge is
+/// refused instead.
+#[test]
+fn a_setting_that_changes_between_the_merges_of_the_bases_does_not_count() {
+    let write = |path: PathBuf, text: &str| std::fs::write(path, text).unwrap();
+    // what is there when the merge begins, and what it becomes between two levels
+    type Set<'a> = (&'a str, &'a str);
+    const INFO: &str = ".git/info/attributes";
+    let cases: [(&str, Set<'_>, Set<'_>, bool); 6] = [
+        ("conflict style", ("merge.conflictstyle", "diff3"), ("merge.conflictstyle", "merge"), false),
+        ("a setting that is refused", ("merge.renames", "true"), ("merge.renames", "no such value"), false),
+        ("merge.default", ("merge.default", "text"), ("merge.default", "union"), true),
+        (".gitattributes", (".gitattributes", "d/f merge\n"), (".gitattributes", "d/f merge=union\n"), true),
+        ("info/attributes", (INFO, "d/f merge\n"), (INFO, "d/f merge=union\n"), true),
+        ("a first attribute", (INFO, "other merge\n"), (INFO, "d/f merge=union\n"), false),
+    ];
+    let mut wrong = Vec::new();
+    for (what, before, after, refused) in cases {
+        let sb = Sandbox::new("merge_rules_change");
+        let work = Pair::empty(&sb).native;
+        let repo = Repository::open(&work).unwrap();
+        let with = |text: String| files(&[("d/f", &ten(&[(1, &text)]))]);
+        let mut tips = plain(&repo, &with("below".into()), &with("x0".into()), &with("y0".into()));
+        for level in 1..=6 {
+            let sides = [with(format!("x{level}")), with(format!("y{level}"))];
+            tips = crossed(&repo, [tips.0, tips.1], &sides[0], &sides[1], 3 * level);
+        }
+        let folder = work.clone();
+        let set = move |(name, value): Set<'_>| match name.contains("attributes") {
+            true => {
+                std::fs::create_dir_all(folder.join(".git/info")).unwrap();
+                write(folder.join(name), value);
+            }
+            false => drop(git_ok(&folder, &["config", name, value])),
+        };
+        let gits = || {
+            let out = common::command()
+                .current_dir(&work)
+                .args(["merge-tree", "--write-tree", &tips.0.to_string(), &tips.1.to_string()])
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        set(before);
+        let right = gits();
+        // (the base of the whole merge shows what the levels gave: with the later setting it is another one, or none)
+        set(after);
+        assert_ne!(gits(), right, "fixture: {what}");
+        set(before);
+        let steps = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = steps.clone();
+        sgd_core::native_write::set_failpoint(Some(Box::new(move |step| {
+            steps.set(steps.get() + usize::from(step == "merge:bases"));
+            // (the levels were gone down, and the deepest ones are merged)
+            if step == "merge:bases" && steps.get() == 9 {
+                set(after);
+            }
+            None
+        })));
+        let merged = sgd_core::native_write::merge_compute::compute(&Repository::open(&work).unwrap(), tips.0, tips.1);
+        sgd_core::native_write::set_failpoint(None);
+        assert!(seen.get() >= 9, "fixture: {what}: nothing was changed, {} steps", seen.get());
+        let base = |merged: &sgd_core::native_write::merge_compute::Computed| {
+            merged.entries.iter().find(|entry| entry.stage == 1).map(|entry| entry.id)
+        };
+        match merged.unwrap() {
+            Err(refusal) if refused && refusal.reason == "settings: changed" => {}
+            Err(refusal) => wrong.push(format!("{what}: {}: {}", refusal.reason, refusal.detail)),
+            Ok(merged) => {
+                if refused || !base(&merged).is_some_and(|base| right.contains(&format!("100644 {base} 1\td/f"))) {
+                    wrong.push(format!("{what}: another merge"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// A cancel between the merges of the bases ends the merge, with the branch, the index and the files as they were.

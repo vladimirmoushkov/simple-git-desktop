@@ -26,18 +26,6 @@ fn engine() -> Git {
     harness::git(harness::engine_variables())
 }
 
-/// The engine for a repository with a hook: on Windows it runs that with the `sh` of Git for Windows, whose own settings stay out.
-fn engine_with_hooks() -> Git {
-    init();
-    let mut variables = vec![("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string())];
-    for name in ["ProgramFiles", "LOCALAPPDATA"] {
-        if let Ok(value) = std::env::var(name) {
-            variables.push((name.to_string(), value));
-        }
-    }
-    harness::git(variables)
-}
-
 fn no_launch<T>(body: impl FnOnce() -> T) -> T {
     let attempts = Git::cli_attempts_total();
     let (value, launched) = count_launches(body);
@@ -162,7 +150,7 @@ fn with_a_hook_only_the_names_that_cannot_be_files_are_left_out() {
     let (server, bare) = serve_odd("refnames-hook", &scratch);
     run_git(&bare, &["update-ref", "refs/heads/plain", "main"]);
     let address = format!("http://127.0.0.1:{}/refnames-hook.git", server.port);
-    let git = engine_with_hooks();
+    let git = engine();
     let work = scratch.work("work");
     run_git(&work, &["remote", "add", "origin", &address]);
     let hook = work.join(".git").join("hooks").join("reference-transaction");

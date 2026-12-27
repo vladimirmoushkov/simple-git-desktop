@@ -264,6 +264,10 @@ fn reads() -> Vec<Row> {
         row("history_arguments", |git, on| done(git.history_arguments(&on.repo, &on.id("main"), None))),
         row("read_speed_up", |git, on| done(git.read_speed_up(&on.repo, &Cancel::new()))),
         row("read_native_refresh", |git, on| done(git.read_native_refresh(&on.repo))),
+        row("wait_for_held_files_again", |git, on| {
+            git.wait_for_held_files_again(&on.repo);
+            Ok(())
+        }),
         row("read_repository_stamp", |git, on| {
             git.read_repository_stamp(&on.repo);
             Ok(())

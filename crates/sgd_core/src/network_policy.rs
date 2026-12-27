@@ -13,7 +13,7 @@ mod url_settings;
 
 use crate::Git;
 use crate::config_value::{self, Choose, Setting, Unusable, Why};
-use crate::native_write::guards::{UsesOf, used_branches};
+use crate::native_write::guards::{UsedBranches, UsesOf, used_branches};
 use crate::native_write::hooks::{Configured, configured_folder};
 use crate::network_error::refused;
 pub(crate) use crate::network_ssh_address::is_ssh;
@@ -22,7 +22,6 @@ use crate::other_repository::NotOpened;
 use crate::process::git_error;
 use anyhow::Result;
 use git2::{Config, Repository};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// What the settings of a remote ask for that the engine can honour.
@@ -652,8 +651,8 @@ pub(crate) fn check_local_push_target(git: &Git, path: &Path, name: &str, ids: F
 pub(crate) struct LocalTarget {
     /// For a linked worktree: the address of the repository it belongs to, which is the one to connect to.
     pub instead: Option<String>,
-    /// The branches in use in a worktree, without `refs/heads/`.
-    checked_out: HashSet<Vec<u8>>,
+    /// The branches in use in a worktree.
+    checked_out: UsedBranches,
     /// The folder with the references.
     common: PathBuf,
 }
@@ -664,11 +663,10 @@ impl LocalTarget {
     /// `is_listed`: the other side has the reference in its list.
     pub(crate) fn denies(&self, reference: &str, is_listed: bool) -> Option<&'static str> {
         if let Some(branch) = reference.strip_prefix("refs/heads/") {
-            // (a HEAD can name it with the other spelling of an accent)
-            let is_it = |used: &Vec<u8>| {
-                std::str::from_utf8(used).is_ok_and(|used| crate::same_names::is_one_file(used, branch))
+            let Ok(uses) = self.checked_out.of(branch) else {
+                return Some("it is not known whether the branch is checked out");
             };
-            let is_used = self.checked_out.contains(branch.as_bytes()) || self.checked_out.iter().any(is_it);
+            let is_used = !uses.is_empty();
             // (a disk of a Mac has one file for both spellings of an accent)
             let is_another = crate::ref_store::meets_another(&self.common, reference, is_listed).unwrap_or(false);
             return match (is_used, is_another) {
@@ -685,7 +683,7 @@ impl LocalTarget {
 }
 
 /// The branches in use in any worktree of `target`, one whose folder is missing included, or why that can't be told.
-fn checked_out_in(target: &Repository) -> std::result::Result<HashSet<Vec<u8>>, String> {
+fn checked_out_in(target: &Repository) -> std::result::Result<UsedBranches, String> {
     let worktrees = target.commondir().join("worktrees");
     let said = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
     match std::fs::read_dir(&worktrees) {
@@ -705,7 +703,7 @@ fn checked_out_in(target: &Repository) -> std::result::Result<HashSet<Vec<u8>>, 
             }
         }
     }
-    Ok(used_branches(target, true, UsesOf::Head).map_err(|error| error.to_string())?.into_keys().collect())
+    used_branches(target, true, UsesOf::Head).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

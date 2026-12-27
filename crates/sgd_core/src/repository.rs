@@ -676,6 +676,18 @@ impl Git {
         local_only: bool,
         cancel: &Cancel,
     ) -> Result<Option<Commit>> {
+        crate::held_file::one_answer(self, location, "the newest commit", || {
+            self.read_pending_tip_once(location, tip, local_only, cancel)
+        })
+    }
+
+    fn read_pending_tip_once(
+        &self,
+        location: &RepositoryLocation,
+        tip: &str,
+        local_only: bool,
+        cancel: &Cancel,
+    ) -> Result<Option<Commit>> {
         ensure_object_id(tip)?;
         cancel.check()?;
         if let Some(found) = crate::native::try_pending_tip(self, location, tip, local_only, cancel)? {
@@ -722,6 +734,12 @@ impl Git {
 
     /// `count_commits`, which ends with `Cancelled` when `cancel` says so.
     pub fn count_commits_cancellable(&self, location: &RepositoryLocation, tip: &str, cancel: &Cancel) -> Result<u64> {
+        crate::held_file::one_answer(self, location, "the number of commits", || {
+            self.count_commits_cancellable_once(location, tip, cancel)
+        })
+    }
+
+    fn count_commits_cancellable_once(&self, location: &RepositoryLocation, tip: &str, cancel: &Cancel) -> Result<u64> {
         ensure_object_id(tip)?;
         if let Some(count) = crate::native::try_count_commits(self, location, tip, cancel)? {
             self.used("count_commits", true);

@@ -585,6 +585,19 @@ pub(crate) fn share_a_name(common: &Path, old: &str, new: &str, operation: &str)
     Ok(is_one)
 }
 
+/// Whether the disk has one file for the two names, of which neither has one now: asked with the lock of `other`. (One that
+/// another program holds answers as well.)
+pub(crate) fn have_one_file(common: &Path, one: &str, other: &str) -> Result<bool> {
+    let lock = lock_ref(common, other, "look whether a branch is in use");
+    let is_one = same_file(&lock_path(common, one), &lock_path(common, other));
+    let is_told = lock.map(drop).or_else(|error| match crate::native_write::lock_held(&error) {
+        Some(_) => Ok(()),
+        None => Err(error),
+    });
+    remove_empty_folders(common, other);
+    is_told.map(|()| is_one)
+}
+
 /// The commit of the branch or tag that is listed as `full`; not that of another one whose file answers for this name.
 pub(crate) fn exactly(repo: &Repository, full: &str) -> Result<Option<Oid>> {
     if !crate::ref_store::has_tables(repo.commondir()) && OwnNames::of_refs(repo.commondir()).is_anothers(full)? {

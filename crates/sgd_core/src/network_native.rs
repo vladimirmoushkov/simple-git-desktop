@@ -23,7 +23,7 @@ use crate::connectivity::Lost;
 use crate::model::{RemoteRewrite, RepositoryLocation};
 use crate::native_write::commit::transaction_line;
 use crate::native_write::config_text::ConfigEdit;
-use crate::native_write::guards::{UseKind, UsesOf, folder_of, used_branches, uses_of};
+use crate::native_write::guards::{UseKind, UsesOf, folder_of, used_branches};
 use crate::native_write::hooks::{HookSet, RefTransaction, Strength};
 use crate::native_write::init::{Made, check_formats};
 use crate::native_write::lock_held;
@@ -1228,7 +1228,7 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                 Some(used) => used,
                 None => used.insert(used_branches(&self.repo, true, UsesOf::Branch)?),
             };
-            let mut uses = uses_of(used, branch);
+            let mut uses = used.of(branch)?;
             if self.action.is_some() {
                 // Git's pull passes --update-head-ok and goes on after "fetch updated the current branch head"
                 uses.retain(|found| found.kind == UseKind::CheckedOut);

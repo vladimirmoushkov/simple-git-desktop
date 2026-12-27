@@ -544,23 +544,30 @@ impl<'r> Ancestry<'r> {
         self.count_use_of_the_graph();
         self.forget_marks();
         let tip = self.start(tip)?;
-        self.known.state[tip as usize] |= LEFT;
-        self.touched.push(tip);
-        let (mut open, mut parents) = (vec![tip], Vec::new());
-        while let Some(number) = open.pop() {
+        self.reach(vec![tip], usize::MAX)
+    }
+
+    /// How many commits can be reached from these; the walk ends when there are more than `limit`. No commit has a mark yet.
+    fn reach(&mut self, tips: Vec<u32>, limit: usize) -> Result<usize> {
+        let (mut open, mut parents) = (Vec::new(), tips);
+        loop {
+            for number in &parents {
+                let state = &mut self.known.state[*number as usize];
+                if *state & LEFT == 0 {
+                    *state |= LEFT;
+                    self.touched.push(*number);
+                    open.push(*number);
+                }
+            }
+            if self.touched.len() > limit {
+                break;
+            }
+            let Some(number) = open.pop() else { break };
             self.step()?;
             if self.known.state[number as usize] & UNREADABLE != 0 {
                 return Err(self.unreadable(number));
             }
             self.parents(number, &mut parents);
-            for parent in &parents {
-                let state = &mut self.known.state[*parent as usize];
-                if *state & LEFT == 0 {
-                    *state |= LEFT;
-                    self.touched.push(*parent);
-                    open.push(*parent);
-                }
-            }
         }
         Ok(self.touched.len())
     }
@@ -599,6 +606,22 @@ impl<'r> Ancestry<'r> {
             }
         }
         Ok(Range { ids, total, heavy: self.is_heavy() })
+    }
+
+    /// How many commits `tips` reach that `others` do not; a number above `limit` only says that there are more than that. Without
+    /// others the walk ends there; with them it goes on, since a counted commit can still turn out to be one of theirs.
+    pub(crate) fn count_up_to(&mut self, tips: &[Oid], others: &[Oid], limit: usize) -> Result<usize> {
+        let tips = tips.iter().map(|tip| self.start(*tip)).collect::<Result<Vec<u32>>>()?;
+        let others = others.iter().map(|other| self.start(*other)).collect::<Result<Vec<u32>>>()?;
+        if tips.is_empty() {
+            return Ok(0);
+        }
+        if !others.is_empty() {
+            return Ok(self.compare(&tips, &others, false, None)?.0);
+        }
+        self.count_use_of_the_graph();
+        self.forget_marks();
+        self.reach(tips, limit)
     }
 
     /// `git merge-base --is-ancestor <old> <new>`.

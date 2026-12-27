@@ -26098,7 +26098,8 @@ entries have come since the reading (`NAMES_ASKED_SHARE`), the map is made and a
   reading a file has the map, too.
 - Several threads may look names up in one index while nobody changes it, as before. The thread whose lookup is the first over
   the number makes the map. The others go on in the list until the map is whole, and nobody waits.
-- Without the memory for the map the list goes on giving the answers.
+- When memory runs out while the map is made, it is emptied: it never holds some of the names only, and the list goes on
+  giving the answers.
 - A known difference: when a program changes the case setting of an index back and forth and adds names in between, a lookup can
   find another spelling than before. No caller here does that; `git_repository_index` sets it once, after the reading.
 
@@ -26161,7 +26162,7 @@ UndefinedBehaviorSanitizer nothing for 20,000 random indexes at each of three nu
 
 ```diff
 diff --git a/libgit2/src/libgit2/index.c b/libgit2/src/libgit2/index.c
-index 4bf98352..de2500e8 100644
+index 4bf98352..5df7882e 100644
 --- a/libgit2/src/libgit2/index.c
 +++ b/libgit2/src/libgit2/index.c
 @@ -37,6 +37,9 @@ static int index_apply_to_wd_diff(git_index *index, int action, const git_strarr
@@ -26174,7 +26175,7 @@ index 4bf98352..de2500e8 100644
  static const size_t INDEX_HEADER_SIZE = 12;
  
  static const unsigned int INDEX_VERSION_NUMBER_DEFAULT = 2;
-@@ -387,8 +390,126 @@ GIT_INLINE(int) index_find(
+@@ -387,8 +390,128 @@ GIT_INLINE(int) index_find(
  		out, &index->entries, index->entries_search, path, path_len, stage);
  }
  
@@ -26202,21 +26203,24 @@ index 4bf98352..de2500e8 100644
 +	return git_atomic32_get(&index->names_state) == NAMES_IN_MAP;
 +}
 +
++/* When memory runs out the map is empty: it never holds some of the names only. */
 +static int names_into_map(git_index *index, const git_vector *entries)
 +{
 +	git_index_entry *entry;
 +	size_t i;
 +	int error;
 +
-+	if ((error = git_index_entrymap_resize(&index->entries_map, entries->length)) < 0)
-+		return error;
++	error = git_index_entrymap_resize(&index->entries_map, entries->length);
 +
-+	git_vector_foreach(entries, i, entry) {
-+		if ((error = git_index_entrymap_put(&index->entries_map, entry)) < 0)
-+			return error;
++	for (i = 0; !error && i < entries->length; i++) {
++		entry = git_vector_get(entries, i);
++		error = git_index_entrymap_put(&index->entries_map, entry);
 +	}
 +
-+	return 0;
++	if (error < 0)
++		git_index_entrymap_clear(&index->entries_map);
++
++	return error;
 +}
 +
 +/* Whether two entries have the same stage and, as names are compared here, the same name. The list is sorted. */
@@ -26269,7 +26273,6 @@ index 4bf98352..de2500e8 100644
 +		} else {
 +			/* (out of memory: the list has every answer) */
 +			git_error_clear();
-+			git_index_entrymap_clear(&index->entries_map);
 +			git_atomic32_set(&index->names_asked, 0);
 +			git_atomic32_set(&index->names_makers, 0);
 +		}
@@ -26301,7 +26304,7 @@ index 4bf98352..de2500e8 100644
  	index->ignore_case = ignore_case;
  	index->entries_map.ignore_case = ignore_case;
  
-@@ -408,6 +529,18 @@ void git_index__set_ignore_case(git_index *index, bool ignore_case)
+@@ -408,6 +531,16 @@ void git_index__set_ignore_case(git_index *index, bool ignore_case)
  		ignore_case ? git_index_entry_icmp : git_index_entry_cmp);
  	git_vector_sort(&index->entries);
  
@@ -26311,8 +26314,6 @@ index 4bf98352..de2500e8 100644
 +
 +		if (names_into_map_as_in_file(index) == 0)
 +			git_atomic32_set(&index->names_state, NAMES_IN_MAP);
-+		else
-+			git_index_entrymap_clear(&index->entries_map);
 +
 +		index->entries_map.ignore_case = ignore_case;
 +	}
@@ -27614,6 +27615,117 @@ index 475ce9ba2..725a640e0 100644
  		} else {
  			/* NO OP */
  		}
+```
+
+### 111. index.c (when memory runs out, an add leaves the index as it was)
+
+An entry that is added can push others out: a file in the place of a folder, or the files of a folder in the place of a file. The
+memory for the longer list, for the map of the names, and, while somebody goes through the entries, for the list of those that are
+freed later, is asked for before the first of them is removed. After that no step of the insertion needs memory. The list grows by
+the same share as before, and the map as it does by itself.
+
+This is about the insertion of one entry. A call that adds several (the three sides of a conflict, a folder) can stop between two of
+them, and an add that also takes a conflict of the same name away can stop before that is done; the index is valid then.
+
+Test: `cargo test -p sgd_core --test native_index_names`, which refuses each piece of memory in turn. The diff is on top of patches
+102, 104 and 107.
+
+```diff
+diff --git a/libgit2/src/libgit2/index.c b/libgit2/src/libgit2/index.c
+index 2af27c97..89544110 100644
+--- a/libgit2/src/libgit2/index.c
++++ b/libgit2/src/libgit2/index.c
+@@ -1723,6 +1723,46 @@ static void index_existing_and_best(
+ 	}
+ }
+ 
++/*
++ * Simple Git Desktop: README.md, patch 111. Asks for the memory that an entry
++ * and the removal of those it pushes out need, before anything is changed.
++ * Afterwards the insertion can't fail for want of it.
++ */
++static int room_for_insert(
++	git_index *index,
++	git_index_entry *entry,
++	size_t position,
++	bool is_new,
++	int replace)
++{
++	git_vector *entries = &index->entries;
++	git_index_entrymap *map = &index->entries_map;
++
++	/* (what is removed while somebody reads is kept until later) */
++	if (replace && git_atomic32_get(&index->readers) > 0 &&
++	    check_file_directory_collision(index, entry, position, 0) < 0) {
++		git_error_clear();
++
++		if (git_vector_size_hint(&index->deleted,
++				index->deleted.length + entries->length) < 0)
++			return -1;
++	}
++
++	if (!is_new)
++		return 0;
++
++	if (entries->length >= entries->_alloc_size &&
++	    git_vector_size_hint(entries, entries->length + entries->length / 2 + 8) < 0)
++		return -1;
++
++	/* (as the map would do it itself: anew without the removed ones, or larger) */
++	if (git_index__names_are_mapped(index) && map->n_occupied >= map->upper_bound)
++		return git_index_entrymap_resize(map,
++			(size_t)map->n_buckets + (map->n_buckets > (map->size << 1) ? -1 : 1));
++
++	return 0;
++}
++
+ /* index_insert takes ownership of the new entry - if it can't insert
+  * it, then it will return an error **and also free the entry**.  When
+  * it replaces an existing entry, it will update the entry_ptr with the
+@@ -1788,6 +1828,10 @@ static int index_insert(
+ 		}
+ 	}
+ 
++	/* Simple Git Desktop: README.md, patch 111 */
++	if ((error = room_for_insert(index, entry, position, !existing, replace)) < 0)
++		goto out;
++
+ 	/* Look for tree / blob name collisions, removing conflicts if requested */
+ 	if ((error = check_file_directory_collision(index, entry, position, replace)) < 0)
+ 		goto out;
+```
+
+### 113. odb.c (an object that is written makes nobody look for new packs)
+
+Before `git_odb_write` stores an object it looks whether the object is there already, and gives its file a new time then. When it
+was not there, all packs were looked for again, which means that the folder of the packs was listed, and then the object was looked
+up once more. For an object that is new, the usual case, that is work for nothing, once for each object of a commit, a merge or a
+stage. Now the object is looked for where libgit2 knows of it. When it is only in a pack that another program made since then, it is
+stored a second time, which Git allows: both copies are the same, and the next `git gc` keeps one. The copy that was just written is
+also the one that nothing clears away soon. During a commit of seven new objects with Git 2.56.1 each of its processes lists the
+folder once.
+
+Only this look has changed. Reading an object, and asking whether one is there, still look for new packs when they do not find it,
+and so does the end of a stream (`git_odb_stream_finalize_write`).
+
+Test: `cargo test -p sgd_core --test native_object_cache` (`an_object_that_a_new_pack_has_is_stored_a_second_time`, also with
+borrowed objects, fails without this change; `an_object_that_is_there_already_is_made_young_again` holds what stays).
+
+```diff
+diff --git a/libgit2/src/libgit2/odb.c b/libgit2/src/libgit2/odb.c
+index d42e44bf..cf8fba68 100644
+--- a/libgit2/src/libgit2/odb.c
++++ b/libgit2/src/libgit2/odb.c
+@@ -1593,7 +1593,8 @@ int git_odb_write(
+ 	if (git_oid_is_zero(oid))
+ 		return error_null_oid(GIT_EINVALID, "cannot write object");
+ 
+-	if (git_odb__freshen(db, oid))
++	/* Simple Git Desktop: README.md, patch 113. No look for new packs. */
++	if (odb_freshen_1(db, oid, false))
+ 		return 0;
+ 
+ 	if ((error = git_mutex_lock(&db->lock)) < 0) {
 ```
 
 ## Upgrading libgit2-sys

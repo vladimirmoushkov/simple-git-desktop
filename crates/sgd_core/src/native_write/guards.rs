@@ -8,6 +8,7 @@ use crate::config_value;
 use crate::native::SMALL_WORKING_FILE_LIMIT;
 use crate::native_patch::attributes::{Attributes, IndexBlob, IndexBlobs, IndexFallback, ReadOrder, Sources};
 use crate::process::{Decline, git_error, unsupported_error};
+use crate::ref_store::own_names::OneBranch;
 use anyhow::Result;
 use git2::{Config, ErrorCode, Index, ObjectType, Oid, Repository, RepositoryState};
 use std::collections::HashMap;
@@ -258,6 +259,8 @@ pub struct BranchUse {
     /// The worktree's folder, when it can be told.
     pub path: Option<PathBuf>,
     pub kind: UseKind,
+    /// The branch as it is stored.
+    pub branch: String,
 }
 
 impl BranchUse {
@@ -334,25 +337,52 @@ const MAIN_PLACE: &str = "main worktree";
 /// does not know about rebase or bisect). `include_own` also reports the worktree of `repo` itself (wanted for delete and
 /// rename, not for switch).
 pub fn branch_uses(repo: &Repository, branch: &str, include_own: bool, asked: UsesOf) -> Result<Vec<BranchUse>> {
-    Ok(uses_of(&used_branches(repo, include_own, asked)?, branch))
+    used_branches(repo, include_own, asked)?.of(branch)
 }
 
-/// The uses of `branch` among all, also under the other spelling of an accent where the disk has one file for both: HEAD can
-/// name a branch otherwise than its file.
-pub fn uses_of(used: &HashMap<Vec<u8>, Vec<BranchUse>>, branch: &str) -> Vec<BranchUse> {
-    let is_it = |name: &[u8]| {
-        name == branch.as_bytes()
-            || std::str::from_utf8(name).is_ok_and(|name| crate::same_names::is_one_file(name, branch))
-    };
-    let mut found: Vec<_> = used.iter().filter(|(name, _)| is_it(name)).collect();
-    found.sort_by_key(|(name, _)| *name);
-    found.into_iter().flat_map(|(_, uses)| uses.iter().cloned()).collect()
+/// The branches in use (see [`used_branches`]).
+pub struct UsedBranches {
+    uses: HashMap<Vec<u8>, Vec<BranchUse>>,
+    names: std::cell::RefCell<OneBranch>,
+}
+
+impl UsedBranches {
+    /// The names as the worktrees have them.
+    pub fn names(&self) -> impl Iterator<Item = &[u8]> {
+        self.uses.keys().map(Vec::as_slice)
+    }
+
+    /// The uses of `branch`, also under another name that leads to it on this disk: HEAD can name a branch otherwise than its file.
+    /// A name that is a branch of its own is no other one's.
+    pub fn of(&self, branch: &str) -> Result<Vec<BranchUse>> {
+        let full = format!("refs/heads/{branch}");
+        let mut names = self.names.borrow_mut();
+        let mut keys: Vec<_> = self.uses.keys().collect();
+        keys.sort();
+        let mut found = Vec::new();
+        for key in keys {
+            let is_it = key == branch.as_bytes()
+                || match std::str::from_utf8(key) {
+                    Ok(name) => names.is_one(&format!("refs/heads/{name}"), &full)?,
+                    Err(_) => false,
+                };
+            if is_it {
+                found.extend(self.uses[key].iter().cloned());
+            }
+        }
+        if !found.is_empty() {
+            let stored = names.stored(&full)?;
+            let stored = stored.strip_prefix("refs/heads/").unwrap_or(branch);
+            found.iter_mut().for_each(|found| found.branch = stored.to_string());
+        }
+        Ok(found)
+    }
 }
 
 /// Every branch in use, by its name without `refs/heads/`, with its uses (see [`branch_uses`]): the files are read once,
 /// for a caller that asks about many branches. A HEAD that cannot be read is an error: its branch may be the one asked for.
 /// (Git goes on, and would delete that branch.)
-pub fn used_branches(repo: &Repository, include_own: bool, asked: UsesOf) -> Result<HashMap<Vec<u8>, Vec<BranchUse>>> {
+pub fn used_branches(repo: &Repository, include_own: bool, asked: UsesOf) -> Result<UsedBranches> {
     let common = repo.commondir().to_path_buf();
     let mut places: Vec<(String, PathBuf, Option<PathBuf>)> = Vec::new();
     if !main_is_bare(repo) {
@@ -389,7 +419,12 @@ pub fn used_branches(repo: &Repository, include_own: bool, asked: UsesOf) -> Res
             continue;
         }
         let mut note = |branch: Vec<u8>, kind| {
-            found.entry(branch).or_default().push(BranchUse { place: place.clone(), path: path.clone(), kind });
+            found.entry(branch).or_default().push(BranchUse {
+                place: place.clone(),
+                path: path.clone(),
+                kind,
+                branch: String::new(),
+            });
         };
         let head = match crate::ref_store::head_bytes(&admin) {
             Ok(head) => Some(head),
@@ -428,7 +463,7 @@ pub fn used_branches(repo: &Repository, include_own: bool, asked: UsesOf) -> Res
             }
         }
     }
-    Ok(found)
+    Ok(UsedBranches { uses: found, names: OneBranch::read(repo)?.into() })
 }
 
 /// The refusal while the branch of a worktree is not known, with the way out. (`git worktree remove --force` is none: it
@@ -477,6 +512,7 @@ pub(crate) fn folder_of(found: Option<&BranchUse>) -> String {
 /// Git's refusal for a branch in use elsewhere: `fatal: 'x' is already used by worktree at '<path>'` (switch) or
 /// `error: cannot delete branch 'x' used by worktree at '<path>'` (delete), exit 128 or 1.
 pub fn branch_in_use_error(uses: &[BranchUse], branch: &str, verb: BranchVerb) -> anyhow::Error {
+    let branch = uses.first().map_or(branch, |found| &found.branch);
     // Git keeps the last use it finds for a delete, and says a bisect first
     let bisect = uses.iter().find(|u| u.kind == UseKind::Bisect).filter(|_| verb == BranchVerb::Delete);
     let at = folder_of(bisect.or(if verb == BranchVerb::Delete { uses.last() } else { uses.first() }));

@@ -10,6 +10,9 @@
 //!   repository if a kill landed inside its write. The copy's own `.lock` has our name, never blocks Git, and files of
 //!   that name older than an hour are swept at the next start. At the end the copy replaces `index.lock` and then
 //!   `index`, so the lock file exists without a gap.
+//! - A write that changes files of the checkout too makes that copy at its start: where the disk has no room for the index,
+//!   it ends before the first file is changed. One that changes the index alone (stage, unstage, the index of a commit) edits
+//!   in memory, and the file of that name is there from its end on (`begin_index_only`).
 //! - It uses a fresh `Repository` per write, so no long-lived handle keeps an `Index` that points at a temporary file.
 //! - The copy keeps the modification time of the index it was copied from: libgit2 judges "racily clean" entries
 //!   against the file it opened.
@@ -223,6 +226,13 @@ pub struct IndexTxn {
     as_seen: bool,
 }
 
+/// Whether a transaction writes the index into its private copy when it begins.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FirstCopy {
+    Made,
+    LeftOut,
+}
+
 /// What the write knows of the file in the index's place.
 enum InPlace {
     Unknown,
@@ -427,16 +437,27 @@ impl IndexTxn {
             let config = repo.config().map_err(|e| super::fatal(&e))?;
             super::sharing::read(&repo, &config, operation)?;
         }
-        IndexTxn::begin_with(repo, operation, seen)
+        IndexTxn::begin_with(repo, operation, seen, FirstCopy::Made)
     }
 
     /// [`IndexTxn::begin`] with a handle that this write has opened already (by the folder the checkout really is in, as
     /// `open_for_write` does), so that the configuration is not read again. What it holds of the index is not used.
     pub(crate) fn begin_in(repo: Repository, operation: &str) -> Result<IndexTxn> {
-        IndexTxn::begin_with(repo, operation, None)
+        IndexTxn::begin_with(repo, operation, None, FirstCopy::Made)
     }
 
-    fn begin_with(repo: Repository, operation: &str, seen: Option<SeenIndex>) -> Result<IndexTxn> {
+    /// [`IndexTxn::begin_in`] for a write that changes no file of the checkout. The index is copied to the disk only when it is
+    /// written: without room for it nothing has changed by then. (A write that moves files has to know that before the first.)
+    pub(crate) fn begin_index_only(repo: Repository, operation: &str) -> Result<IndexTxn> {
+        IndexTxn::begin_with(repo, operation, None, FirstCopy::LeftOut)
+    }
+
+    fn begin_with(
+        repo: Repository,
+        operation: &str,
+        seen: Option<SeenIndex>,
+        first_copy: FirstCopy,
+    ) -> Result<IndexTxn> {
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let ids = super::format_of(&repo)?;
         let git_dir = repo.path().to_path_buf();
@@ -484,7 +505,9 @@ impl IndexTxn {
         };
         mark("index compared under the lock");
         let (before, parsed) = read.unzip();
-        if let Some(bytes) = &before {
+        // (a file with the name of the copy is not ours to write over: making the copy says so)
+        let is_copied = first_copy == FirstCopy::Made || work.symlink_metadata().is_ok();
+        if let Some(bytes) = before.as_ref().filter(|_| is_copied) {
             let file = super::lock_file::create_exclusive(&work).map_err(|e| io_anyhow(&e))?;
             // The copy is as new as this moment on purpose. libgit2 smudges the racily clean entries when it writes an index
             // that belongs to a repository, and it does so by comparing each of their files with its object through the
@@ -508,7 +531,8 @@ impl IndexTxn {
             crate::written::write(&work, bytes).map_err(|e| io_anyhow(&e))?;
         }
         let mut index = match parsed {
-            Some(mut index) if cleared.is_none() => index.set_path(&work, false).map(|()| index),
+            // (without the file libgit2 has no time of it, and takes no entry for as new as the index: `smudge_racy` does that)
+            Some(mut index) if cleared.is_none() => index.set_path(&work, !is_copied).map(|()| index),
             _ => {
                 trees_proved = false;
                 ids.open_index(&work)
@@ -2230,6 +2254,39 @@ mod smudge_tests {
                 .is_some_and(|s| s < ahead.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64)
         );
         drop(txn);
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// A write that changes no file of the checkout has no copy before its end, and none stays. libgit2, which has no time of a
+    /// file that is not there, leaves the entries as they are, also those as new as the index.
+    #[test]
+    fn a_write_of_the_index_alone_has_no_copy_before_its_end() {
+        let (top, _) = racy_repository("index-alone", &[("a.txt", "aaaa"), ("b.txt", "bbbb")]);
+        std::fs::write(top.join("a.txt"), "cccc").unwrap();
+        set_time(&top.join("a.txt"), SystemTime::now() + Duration::from_secs(10));
+        let git_dir = top.join(".git");
+        let names = || {
+            let all = std::fs::read_dir(&git_dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+            let mut names: Vec<String> = all.filter(|name| name.starts_with("index")).collect();
+            names.sort();
+            names
+        };
+        let before = std::fs::read(git_dir.join("index")).unwrap();
+        let mut txn = IndexTxn::begin_index_only(Repository::open(&top).unwrap(), "test").unwrap();
+        assert_eq!(names(), ["index", "index.lock"]);
+        txn.index.write().unwrap();
+        assert_eq!((size_of(&txn, "a.txt"), size_of(&txn, "b.txt")), (4, 4));
+        assert_eq!(names().len(), 3, "{:?}", names());
+        drop(txn);
+        assert_eq!(names(), ["index"]);
+        assert_eq!(std::fs::read(git_dir.join("index")).unwrap(), before);
+        // and the write itself marks what has changed behind the index's back
+        let mut txn = IndexTxn::begin_index_only(Repository::open(&top).unwrap(), "test").unwrap();
+        txn.index.remove_path(Path::new("b.txt")).unwrap();
+        assert!(txn.commit_if_changed().unwrap());
+        let index = Repository::open(&top).unwrap().index().unwrap();
+        assert_eq!((index.len(), index.get(0).unwrap().file_size), (1, 0));
+        assert_eq!(names(), ["index"]);
         let _ = std::fs::remove_dir_all(&top);
     }
 

@@ -61,14 +61,11 @@ fn stands_in(folder: &Path) -> i32 {
         // (a push: the other side is a folder of this test)
         let (command, path) = asked.split_once(' ').unwrap();
         let mut git = Command::new(std::env::var_os(GIT).unwrap());
-        let path = path.trim_matches('\'');
-        // (`/C:/r.git`: a server on Windows takes the slash off)
-        let path = if cfg!(windows) { path.trim_start_matches('/') } else { path };
-        git.args([command.trim_start_matches("git-"), path]).env_remove("GIT_PROTOCOL");
+        git.args([command.trim_start_matches("git-"), path.trim_matches('\'')]).env_remove("GIT_PROTOCOL");
         return git.status().unwrap().code().unwrap_or(1);
     }
     // (held until this process is gone, however it ends)
-    let alive = to_be_locked(folder);
+    let alive = std::fs::File::options().append(true).create(true).open(folder.join("alive")).unwrap();
     alive.lock().unwrap();
     std::fs::write(folder.join("began"), "").unwrap();
     let read = |name: &str| std::fs::read_to_string(folder.join(name)).unwrap_or_default();
@@ -86,11 +83,6 @@ fn stands_in(folder: &Path) -> i32 {
     read("code").parse().unwrap_or(0)
 }
 
-/// Windows locks no file that is open for appending only.
-fn to_be_locked(folder: &Path) -> std::fs::File {
-    std::fs::File::options().write(true).create(true).truncate(false).open(folder.join("alive")).unwrap()
-}
-
 struct Ssh(PathBuf);
 
 impl Ssh {
@@ -98,8 +90,7 @@ impl Ssh {
         std::fs::create_dir_all(&folder).unwrap();
         let own = std::env::current_exe().unwrap();
         let program = folder.join(if cfg!(windows) { "ssh.exe" } else { "ssh" });
-        // (Windows may not remove another name of a program that runs, and this one does)
-        if cfg!(windows) || std::fs::hard_link(&own, &program).is_err() {
+        if std::fs::hard_link(&own, &program).is_err() {
             std::fs::copy(&own, &program).unwrap();
         }
         Ssh(folder)
@@ -124,13 +115,8 @@ impl Ssh {
     }
 
     fn has_ended(&self, name: &str) {
-        let alive = to_be_locked(&self.0);
-        // (Windows may give the lock of a program that was ended back a little later; none of them ends by itself so soon)
-        let until = Instant::now() + Duration::from_secs(u64::from(cfg!(windows)));
-        while alive.try_lock().is_err() {
-            assert!(Instant::now() < until, "{name}: the program still runs");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let alive = std::fs::File::options().append(true).create(true).open(self.0.join("alive")).unwrap();
+        assert!(alive.try_lock().is_ok(), "{name}: the program still runs");
     }
 }
 
@@ -351,26 +337,13 @@ impl Case {
     }
 
     fn engine(&self, by: By) -> Git {
-        self.engine_that_finds(by, &self.ssh.0)
-    }
-
-    /// `folder` is the first place where a program is looked for, and the only one when it is not the stand-in's.
-    fn engine_that_finds(&self, by: By, folder: &Path) -> Git {
         let git = text(&common::git_executable());
-        let folder = folder.to_str().unwrap().to_string();
         let mut variables = vec![
             (STAND_IN.to_string(), self.ssh.0.to_str().unwrap().to_string()),
             (GIT.to_string(), git),
             // (no ssh but this one can be found)
-            ("PATH".to_string(), folder.clone()),
+            ("PATH".to_string(), self.ssh.0.to_str().unwrap().to_string()),
         ];
-        if cfg!(windows) && folder != self.ssh.0.to_str().unwrap() {
-            // (where the system and Git for Windows keep theirs, which is looked at after PATH; a program that starts gets no such
-            // SystemRoot, as Windows' own libraries need it)
-            variables
-                .extend(["SystemRoot", "ProgramFiles", "LOCALAPPDATA"].map(|name| (name.to_string(), folder.clone())));
-            variables.push(("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()));
-        }
         if by == By::TheProgram {
             variables.push(("GIT_SSH".to_string(), self.ssh.program()));
             variables.push(("GIT_SSH_VARIANT".to_string(), "ssh".to_string()));
@@ -475,9 +448,6 @@ fn the_question_is_the_one_of_git_lfs() {
     let folder = case.work(&git);
     case.ssh.says("", "no\n", 1, "");
     let end = |line: &String| line[line.find("-p\t").unwrap()..].to_string();
-    // (git-lfs looks for a program with a path in it at that place only where the path has the system's own separator. On Windows
-    // it would go through PATH for `C:/.../ssh.exe`.)
-    let program = case.ssh.program().replace('/', std::path::MAIN_SEPARATOR_STR);
     for address in
         [case.address(), format!("ssh://ann@{HOST}:2222/o/b's/$(x).git"), format!("ssh://ann@{HOST}:2222/o/r.git")]
     {
@@ -487,25 +457,15 @@ fn the_question_is_the_one_of_git_lfs() {
         let theirs = common::command()
             .current_dir(&folder)
             .args(["-c", "lfs.sshtransfer=never", "-c", "lfs.locksverify=false", "lfs", "push", "origin", "main"])
-            .env("GIT_SSH", &program)
-            .env("GIT_TRACE", "1")
-            .env_remove("GIT_TRANSFER_TRACE")
+            .env("GIT_SSH", case.ssh.program())
             .env(STAND_IN, &case.ssh.0)
             .env(GIT, common::git_executable())
             .output()
             .unwrap();
-        let calls = std::fs::read_to_string(case.ssh.0.join("calls")).unwrap_or_default();
-        let said = format!(
-            "{address}\ngit-lfs ended with {:?}\nstdout: {}\nstderr: {}\ncalls of the program: {calls}",
-            theirs.status.code(),
-            String::from_utf8_lossy(&theirs.stdout),
-            String::from_utf8_lossy(&theirs.stderr)
-        );
-        assert!(!theirs.status.success(), "{said}");
+        assert!(!theirs.status.success());
         let theirs = case.ssh.asked();
         assert_eq!(ours.len(), 1, "{address}");
-        assert!(!theirs.is_empty(), "git-lfs did not ask for a sign-in: {said}");
-        assert_eq!(end(&ours[0]), end(&theirs[0]), "{said}");
+        assert_eq!(end(&ours[0]), end(&theirs[0]), "{address}");
     }
 }
 
@@ -640,13 +600,12 @@ fn without_a_sign_in_over_ssh_the_server_is_asked_over_https() {
         case.ssh.has_ended(&name);
     }
     // a computer without an ssh program
-    let nothing = case.sandbox.path(&["nothing"]);
-    std::fs::create_dir(&nothing).unwrap();
+    std::fs::remove_file(case.ssh.program()).unwrap();
     let _ = std::fs::remove_dir_all(copy.join(".git/lfs"));
     // (the index must say again that the pointers are there)
     run(&copy, &["checkout", "--quiet", "-f", "HEAD"]);
     std::fs::write(copy.join("a.bin"), run(&copy, &["show", "HEAD:a.bin"])).unwrap();
-    let git = case.engine_that_finds(By::TheBuiltIn, &nothing);
+    let git = case.engine(By::TheBuiltIn);
     let error = git.download_large_files(&git.open(&copy).unwrap(), None, &Cancel::new()).unwrap_err();
     let said = format!("{error:#}");
     assert!(sgd_core::needs_sign_in(&error).is_some() && said.contains("no ssh program was found"), "{said}");

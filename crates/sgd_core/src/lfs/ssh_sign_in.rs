@@ -10,7 +10,6 @@ use super::endpoint::{self, Endpoint};
 use super::http::Headers;
 use crate::network_conn::{ForACommand, program_for_a_command};
 use crate::network_error::refused;
-use crate::network_ssh_address::remote_command;
 use crate::network_ssh_program::Said;
 use crate::process::git_error;
 use crate::{Cancel, Git, GitAuthentication};
@@ -23,6 +22,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
+/// What the server is asked for.
+const PROGRAM: &str = "git-lfs-authenticate";
 /// No sign-in is longer.
 const MOST_SAID: usize = 64 * 1024;
 /// A sign-in that ends so soon is renewed before the next question. (Longer than what counts as run out for an object, which
@@ -59,8 +60,9 @@ pub(crate) enum Went {
     Given(Given),
     /// The server has no such command: it is asked over https, and nobody has to hear of it.
     NoCommand,
-    /// The connection itself was the built-in one's, and the ssh program can't make the same. Why, for a notice.
-    Not(&'static str),
+    /// The person's ssh program can't ask, though the connection itself was possible. The server is asked over https, and this
+    /// says why.
+    Not(String),
 }
 
 /// Asks the server. It gets the secrets of the answers before, which no message may repeat.
@@ -237,7 +239,7 @@ impl Asker<'_> {
                     ));
                 }
                 let found = program_for_a_command(&git, &config, &address, profile.as_ref(), key.as_deref(), &cancel)?;
-                let Some(found) = found else { return Ok(Went::Not("no ssh program was found")) };
+                let Some(found) = found else { return Ok(Went::Not("no ssh program was found".to_string())) };
                 ask(&git, &found, repo.workdir().unwrap_or(repo.path()), way, secrets)
             })
         }
@@ -264,17 +266,24 @@ fn ask(git: &Git, found: &ForACommand, folder: &Path, way: Way, secrets: &[Strin
             )),
             Err(NotUsed::Because(what)) => Err(over(what)),
         },
-        // (nobody knows the command: 127 is the shell's word, the others say it themselves)
-        Said::Ended { code: Some(code), words, .. } if code == 127 || code != 255 && names_no_command(&words) => {
-            Ok(Went::NoCommand)
+        Said::Ended { code: Some(code), words, .. } if code != 255 && names_no_command(&words) => Ok(Went::NoCommand),
+        // (a shell's word for a command that it does not find: the server's, or the one that starts the person's program)
+        Said::Ended { code: Some(127), words, text } => match shown(&words, &text, secrets) {
+            words if words.is_empty() || words.contains(PROGRAM) => Ok(Went::NoCommand),
+            words => {
+                let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+                Ok(Went::Not(format!("your ssh program ended with \"{words}\"")))
+            }
+        },
+        Said::Ended { code: Some(255), .. } if *beside_the_built_in => {
+            Ok(Went::Not("your ssh program was not let in".to_string()))
         }
-        Said::Ended { code: Some(255), .. } if *beside_the_built_in => Ok(Went::Not("your ssh program was not let in")),
         Said::Ended { words, text, .. } => {
             let words = shown(&words, &text, secrets);
             let what = if words.is_empty() { "gave none".to_string() } else { format!("gave none.\n{words}") };
             Err(over(what.trim_end_matches('.')))
         }
-        Said::NotStarted(_) if *beside_the_built_in => Ok(Went::Not("your ssh program does not start")),
+        Said::NotStarted(_) if *beside_the_built_in => Ok(Went::Not("your ssh program does not start".to_string())),
         Said::NotStarted(error) => Err(error),
         Said::TooMuch => Err(over("answered with far more than a sign-in")),
         Said::Silent => Err(over("did not answer in time")),
@@ -292,25 +301,49 @@ fn shown(words: &str, text: &[u8], secrets: &[String]) -> String {
     batch::shortened(words.trim().to_string())
 }
 
-/// Servers that let a person run some commands only end with a code of their own.
+/// Whether the server says that it has no such command. A shell names what it did not find, and it has to be this one: a script
+/// that is the person's ssh program says the same of a tool that it misses, and that is a reason the person has to hear.
+/// Servers that let a person run some commands only have words of their own.
 fn names_no_command(words: &str) -> bool {
-    let words = words.to_ascii_lowercase();
-    words.contains("command")
-        && ["unknown", "unrecognized", "not found", "invalid", "not a valid"].iter().any(|word| words.contains(word))
+    words.to_ascii_lowercase().lines().any(|line| {
+        let has = |parts: &[&str]| parts.iter().any(|part| line.contains(part));
+        let behind = line.split(PROGRAM).skip(1).any(|rest| {
+            let rest = rest.trim_start_matches(['\'', '"']);
+            [": not found", ": command not found", ": no such file", " is not recognized"]
+                .iter()
+                .any(|words| rest.starts_with(words))
+        });
+        behind
+            || line.contains("command not found: git-lfs-authenticate")
+            || line.contains("command") && has(&["unknown", "unrecognized", "invalid", "not a valid"])
+    })
 }
 
-/// The one argument for the server's shell. A plain path stands as it is, as git-lfs writes it: some servers compare the text.
+/// The one argument for the server's shell, in the very words of git-lfs, since some servers compare the text: a path of these
+/// characters stands as it is, any other in single quotes (its `ShellQuoteSingle`).
 fn command(path: &[u8], way: Way) -> Result<OsString> {
-    const PROGRAM: &str = "git-lfs-authenticate";
     if path.starts_with(b"-") {
         return Err(refused("remote URL", "its path begins with -, which the server would take for an option"));
     }
-    let mut command = match std::str::from_utf8(path) {
-        Ok(plain) if plain.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/._-+@:".contains(&byte)) => {
-            OsString::from(format!("{PROGRAM} {plain}"))
+    let is_plain = !path.is_empty() && path.iter().all(|byte| byte.is_ascii_alphanumeric() || b"_@/.-".contains(byte));
+    let mut word = Vec::with_capacity(path.len() + 2);
+    if is_plain {
+        word.extend(path);
+    } else {
+        word.push(b'\'');
+        for byte in path {
+            match byte {
+                b'\'' => word.extend(br"'\''"),
+                _ => word.push(*byte),
+            }
         }
-        _ => remote_command(PROGRAM, path)?,
-    };
+        word.push(b'\'');
+    }
+    let word = crate::paths::from_bytes(&word).ok_or_else(|| {
+        refused("remote URL", "its path is not valid text, which this system cannot hand to a program")
+    })?;
+    let mut command = OsString::from(format!("{PROGRAM} "));
+    command.push(word);
     command.push(if way == Way::Up { " upload" } else { " download" });
     Ok(command)
 }

@@ -12,6 +12,7 @@ use crate::native_diff_drivers::{ContentRule, DiffDrivers};
 use crate::object_id::{Format, zero_beside};
 use crate::patchformat as format;
 use crate::process::{Decline, full_path};
+use crate::submodule_folder::{Stands, SubmoduleFolder};
 use git2::{DiffOptions, Oid, Repository};
 use std::path::{Path, PathBuf};
 
@@ -1072,7 +1073,11 @@ fn pointer_patch(
     let old = index_side(prepared.repo(), &prepared.index, &request.path, prepared.limit, true)?
         .or_stop("the file is not in the index")?;
     let folder = request.directory.join(&request.path);
+    // (Git shows one behind a link as deleted)
+    let is_behind_a_link =
+        SubmoduleFolder::look(&request.directory, &request.path).is_ok_and(|stands| stands == Stands::BehindALink);
     let there = match folder.symlink_metadata() {
+        Ok(_) if is_behind_a_link => false,
         Ok(found) if found.is_dir() => true,
         Ok(_) => return unsupported("the path changed between a file, a link and a submodule"),
         Err(error) if crate::not_there::is_absent(&error) => false,

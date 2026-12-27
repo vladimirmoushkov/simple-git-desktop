@@ -278,7 +278,8 @@ impl Workspace {
                 HistoryEvent::UnpushedApplied
                 | HistoryEvent::PagingChanged
                 | HistoryEvent::MissingApplied
-                | HistoryEvent::BranchesApplied => {}
+                | HistoryEvent::BranchesApplied
+                | HistoryEvent::ReadBusy => {}
             }),
         ];
         // C#: `MainWindow.OnActivated`/`OnDeactivated` (the activation refresh).

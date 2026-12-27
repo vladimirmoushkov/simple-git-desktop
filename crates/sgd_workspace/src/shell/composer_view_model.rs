@@ -1015,6 +1015,7 @@ impl ComposerViewModel {
                     this.read_pending(session, head, key, cx);
                 }
                 Err(error) if sgd_core::is_cancelled(&error) => {}
+                Err(error) if sgd_core::busy(&error).is_some() => this.pending_busy(cx),
                 Err(_) => this.forget_pending(cx),
             })
             .ok();
@@ -1026,6 +1027,13 @@ impl ComposerViewModel {
         self.pending_task = None;
         self.pending_key = None;
         self.set_pending(None, cx);
+    }
+
+    /// The repository was busy: the strip stays as it is (it shows the commit at HEAD or nothing) and is read again
+    /// with the next refresh.
+    fn pending_busy(&mut self, cx: &mut Context<Self>) {
+        self.pending_key = None;
+        self.workspace.update(cx, |workspace, cx| workspace.read_again_later(cx));
     }
 
     /// Reads the strip's commit, unless `key` says that it is read or being read.
@@ -1043,7 +1051,9 @@ impl ComposerViewModel {
         // (a walk through a long history ends when the task is given up)
         let cancel = Cancel::new();
         let given_up = CancelOnDrop(cancel.clone());
+        let seam = self.workspace.read(cx).busy_readings();
         let read = cx.background_spawn(crate::threading::guarded_read(async move {
+            seam.check("pending")?;
             if tracked {
                 // (an error hides the strip: "Not pushed" is said only when that was read)
                 if git.is_on_upstream_cancellable(&checkout, &read_head, &cancel)? != Some(false) {
@@ -1071,6 +1081,7 @@ impl ComposerViewModel {
                         }
                     }
                     Err(error) if sgd_core::is_cancelled(&error) => {}
+                    Err(error) if sgd_core::busy(&error).is_some() => this.pending_busy(cx),
                     Err(_) => {
                         this.pending_key = None;
                         this.set_pending(None, cx);

@@ -2,6 +2,9 @@
 //! names were asked for. Every lookup has to get the answer it got when the map was made with the reading. This is a program
 //! of its own because it sets what counts for the whole process.
 
+#[path = "common/allocator.rs"]
+mod allocator;
+
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::sync::Mutex;
 
@@ -43,6 +46,8 @@ unsafe extern "C" {
     fn git_index_entrycount(index: Raw) -> usize;
     fn git_index_add(index: Raw, entry: *const Entry) -> c_int;
     fn git_index_remove(index: Raw, path: *const c_char, stage: c_int) -> c_int;
+    fn git_index_iterator_new(iterator: *mut Raw, index: Raw) -> c_int;
+    fn git_index_iterator_free(iterator: Raw);
 }
 
 /// (what counts for the process is set by one test at a time)
@@ -265,4 +270,58 @@ fn the_map_is_made_when_many_names_are_looked_up() {
         assert!(index.ask(name, 0).is_some());
     }
     assert!(index.is_mapped());
+}
+
+/// When memory runs out, an add leaves the index as it was (patch 111): with every piece of memory refused in turn, for lists of
+/// many lengths, in the list and in the map, also where the new name takes the place of a file or of a folder, and while somebody
+/// goes through the entries.
+#[test]
+fn without_memory_an_add_leaves_the_index_as_it_was() {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let first = ["both", "file", "folder/a", "folder/b/c", "folder/d"];
+    let adds = [("zz", 0), ("file/under/it", 1), ("folder", 3), ("both", 0)];
+    let (mut refused, mut added) = (0, 0);
+    let ways = (0..adds.len() * 4).map(|way| (adds[way / 4], way & 1 == 1, way & 2 == 2));
+    for ((new, pushed_out), is_mapped, is_read) in ways {
+        for more in 0..40 {
+            let names = first.iter().map(|name| name.to_string()).chain((0..more).map(|n| format!("n{n:04}")));
+            let bytes = file(&names.clone().map(|name| (name, 0, 1)).collect::<Vec<_>>());
+            for piece in 1.. {
+                let (index, error) = Index::read(&bytes, if is_mapped { 0 } else { c_int::MAX }, false);
+                assert_eq!(error, 0);
+                let mut reader = std::ptr::null_mut();
+                if is_read {
+                    // SAFETY: the index lives longer than what goes through its entries
+                    assert_eq!(unsafe { git_index_iterator_new(&mut reader, index.0) }, 0);
+                }
+                let before = index.all();
+                let (error, refusal) = allocator::without_piece(piece, None, || true, || index.add(new, 0, 2));
+                let what = format!("{new}, {more} more, map {is_mapped}, reader {is_read}, piece {piece}");
+                let after = index.all();
+                if error < 0 {
+                    assert!(refusal.is_some(), "{what}");
+                    assert_eq!(after, before, "{what}");
+                } else {
+                    let is_new = usize::from(!before.iter().any(|entry| entry.starts_with(&format!("{new} "))));
+                    assert_eq!(after.len(), before.len() + is_new - pushed_out, "{what}");
+                    assert!(after.contains(&format!("{new} 0 02")), "{what}");
+                }
+                for entry in &after {
+                    let (name, _) = entry.split_once(' ').unwrap();
+                    assert_eq!(index.ask(name, 0).as_ref(), Some(entry), "{what}");
+                }
+                if !reader.is_null() {
+                    // SAFETY: as above
+                    unsafe { git_index_iterator_free(reader) };
+                }
+                if refusal.is_none() {
+                    added += 1;
+                    break;
+                }
+                refused += 1;
+            }
+        }
+    }
+    println!("EVIDENCE|{added} adds, {refused} pieces of memory refused, one at a time");
+    assert!(refused > added);
 }

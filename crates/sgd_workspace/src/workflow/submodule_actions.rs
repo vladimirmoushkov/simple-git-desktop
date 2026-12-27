@@ -17,7 +17,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, SharedString, Subscription, Task, WeakEntity};
-use sgd_core::{Cancel, Git, LostWithSubmodule, Progress, RepositoryLocation, SubmoduleEntry, WriteKind};
+use sgd_core::{
+    Cancel, CancelOnDrop, Git, LostWithSubmodule, Progress, RepositoryLocation, StayingRepository, StaysWithSubmodule,
+    SubmoduleEntry, WriteKind, kept_commits::AtMost,
+};
 
 use super::submodule_dialogs::AddSubmoduleDialog;
 use super::submodules_workflow::short;
@@ -760,10 +763,30 @@ impl SubmoduleActions {
                 cx,
             );
         });
+        // What stays is read beside the count and holds nothing back: the commits are not lost with the removal.
+        let cancel = Cancel::new();
+        let given_up = CancelOnDrop(cancel.clone());
+        let stays = {
+            let (git, location, path) = (session.git.clone(), session.location.clone(), entry.path.clone());
+            let read = cx.background_spawn(crate::threading::guarded_read(async move {
+                git.stays_with_submodule(&location, &path, KEPT_LIMIT, &cancel)
+            }));
+            let dialog = dialog.downgrade();
+            cx.spawn(async move |_, cx| {
+                let stays = read.await;
+                let _ = dialog.update(cx, |dialog, cx| {
+                    stays_answered(dialog, stays);
+                    cx.notify();
+                });
+            })
+        };
         let completion = self.dialogs.update(cx, |dialogs, cx| dialogs.show(dialog, cx));
         let path = entry.path.clone();
         cx.spawn(async move |this, cx| {
-            if !(completion.await && this.update(cx, |this, cx| this.can_still_write(&session, cx)).unwrap_or(false)) {
+            let accepted = completion.await;
+            // closing the dialog ends the reading
+            drop((stays, given_up));
+            if !(accepted && this.update(cx, |this, cx| this.can_still_write(&session, cx)).unwrap_or(false)) {
                 return false;
             }
             let agreed = agreed.get();
@@ -812,13 +835,13 @@ impl SubmoduleActions {
         self.operations.update(cx, |tracker, cx| tracker.show_notice(Some(SharedString::from(notice)), Vec::new(), cx));
     }
 
-    /// One exclusive write with Git's progress in the status row and, for a transfer (`may_prompt`), Cancel while data
-    /// moves (Core says when the write must finish); then a background refresh (after a failure too: a stopped update
-    /// may have moved some submodules). A local write (Sync URL, Remove) has nothing to cancel once it runs. What `work`
-    /// answers is said after `notice`: the write is done, and the person should know it.
+    /// One exclusive write through the tracker, with Git's progress in the status row and, for a transfer
+    /// (`may_prompt`), Cancel while data moves (Core says when the write must finish); then a background refresh (after
+    /// a failure too: a stopped update may have moved some submodules). A local write (Sync URL, Remove) has nothing to
+    /// cancel once it runs. When large files or a clone need an answer (a sign-in, a server nobody has trusted yet, a
+    /// passphrase) it is asked for and `work` runs again: what it had done already it finds done. What `work` answers
+    /// is said after `notice`: the write is done, and the person should know it.
     #[allow(clippy::too_many_arguments)]
-    /// One write through the tracker. When large files or a clone need an answer (a sign-in, a server nobody has
-    /// trusted yet, a passphrase) it is asked for and `work` runs again: what it had done already it finds done.
     fn write(
         &mut self,
         session: &Rc<WorkspaceSession>,
@@ -882,6 +905,56 @@ impl SubmoduleActions {
             ok
         })
     }
+}
+
+/// Up to how many commits and stashes the removal's question counts.
+const KEPT_LIMIT: usize = 1000;
+
+/// Puts the answer about what stays under the question's message, which the count of the changes writes: neither of the
+/// two takes the other's words away, in whichever order they arrive. A refusal of the core is shown whole.
+fn stays_answered(dialog: &mut ConfirmationDialog, stays: anyhow::Result<StaysWithSubmodule>) {
+    dialog.also = match stays {
+        Ok(stays) => staying(&stays),
+        Err(error) => Some(("Where its commits stay could not be read:".into(), format!("{error:#}").into())),
+    };
+}
+
+/// What the question before a removal says under its message about the repositories that stay: a sentence, and a line
+/// or two for each.
+fn staying(stays: &StaysWithSubmodule) -> Option<(SharedString, SharedString)> {
+    if stays.repositories.is_empty() {
+        return None;
+    }
+    let head = match stays.until_the_worktree_is_removed {
+        true => "The commits stay until this worktree is removed, in:",
+        false => "The commits stay, in:",
+    };
+    let lines: Vec<String> = stays.repositories.iter().map(staying_line).collect();
+    Some((head.into(), lines.join("\n").into()))
+}
+
+fn staying_line(repository: &StayingRepository) -> String {
+    let directory = crate::workflow::display(&repository.directory);
+    let kept = match &repository.kept {
+        Err(reason) => return format!("{directory}\n  could not be counted: {reason}"),
+        Ok(kept) => kept,
+    };
+    let number = |count: AtMost| format!("{}{}", if count.more { "more than " } else { "" }, group(count.number));
+    let one = |count: AtMost| count.number == 1 && !count.more;
+    let none = |count: AtMost| count.number == 0 && !count.more;
+    let mut parts = Vec::new();
+    if !none(kept.commits) {
+        let noun = if one(kept.commits) { "commit" } else { "commits" };
+        parts.push(format!("{} {noun} on no remote branch", number(kept.commits)));
+    }
+    if !none(kept.stashes) {
+        let noun = if one(kept.stashes) { "stash" } else { "stashes" };
+        parts.push(format!("{} {noun}", number(kept.stashes)));
+    }
+    if parts.is_empty() {
+        parts.push("every commit is on a remote branch".to_string());
+    }
+    format!("{directory}\n  {}", parts.join(", "))
 }
 
 /// The text of the question before a removal; `lost` is what is known about the changes inside.
@@ -1166,5 +1239,16 @@ mod tests {
         let files: Vec<String> = (1..=7).map(|number| format!("{number}.bin")).collect();
         assert_eq!(large_files("lib", &files[..2]), "lib/1.bin\nlib/2.bin");
         assert_eq!(large_files("lib", &files), "lib/1.bin\nlib/2.bin\nlib/3.bin\nlib/4.bin\nlib/5.bin\nand 2 more");
+    }
+
+    #[test]
+    fn a_refusal_about_what_stays_is_not_lost_when_the_count_ends_after_it() {
+        let mut dialog = ConfirmationDialog::new("Remove?", removal_message("Counting…", true), None, "Remove", true);
+        stays_answered(&mut dialog, Err(anyhow::anyhow!("the folder is a link; nothing was changed")));
+        // the count, second: it writes the message anew
+        dialog.message = removal_message("Its 1 changed file inside is discarded.", true).into();
+        let (head, words) = dialog.also.expect("the refusal is still there");
+        assert_eq!(head.as_ref(), "Where its commits stay could not be read:");
+        assert_eq!(words.as_ref(), "the folder is a link; nothing was changed");
     }
 }

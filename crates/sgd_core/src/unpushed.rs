@@ -26,6 +26,17 @@ impl Git {
         commit: &str,
         cancel: &Cancel,
     ) -> Result<Option<bool>> {
+        crate::held_file::one_answer(self, location, "the upstream", || {
+            self.is_on_upstream_cancellable_once(location, commit, cancel)
+        })
+    }
+
+    fn is_on_upstream_cancellable_once(
+        &self,
+        location: &RepositoryLocation,
+        commit: &str,
+        cancel: &Cancel,
+    ) -> Result<Option<bool>> {
         ensure_object_id(commit)?;
         let Some(upstream) = self.read_sync_tips(location)?.upstream else { return Ok(None) };
         if self.read_options().sync_tips != crate::native::ReadRoute::Command
@@ -56,6 +67,17 @@ impl Git {
 
     /// `list_unpushed_commits`, which ends with `Cancelled` when `cancel` says so.
     pub fn list_unpushed_commits_cancellable(
+        &self,
+        location: &RepositoryLocation,
+        limit: usize,
+        cancel: &Cancel,
+    ) -> Result<Arc<UnpushedCommits>> {
+        crate::held_file::one_answer(self, location, "the commits that are not pushed", || {
+            self.list_unpushed_commits_cancellable_once(location, limit, cancel)
+        })
+    }
+
+    fn list_unpushed_commits_cancellable_once(
         &self,
         location: &RepositoryLocation,
         limit: usize,

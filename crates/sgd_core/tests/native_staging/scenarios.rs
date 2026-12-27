@@ -792,3 +792,46 @@ fn staging_a_racily_clean_entry_again_runs_gits_hook_once_more() {
     assert_eq!(ran(&rig.pair.native), "0 0\n", "the engine has nothing to do");
     assert_same_state(&rig.pair, "the second time");
 }
+
+/// The index file itself: one that was not there, or one that another program made for its owner alone, has the rights and the
+/// format that Git gives it, and nothing else is left beside it.
+#[cfg(unix)]
+#[test]
+fn an_index_that_was_not_there_is_made_as_git_makes_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let of_index = |d: &Path| {
+        let path = git_dir(d).join("index");
+        let bytes = std::fs::read(&path).unwrap();
+        (format!("{:o}", path.metadata().unwrap().permissions().mode()), bytes[..12].to_vec())
+    };
+    let beside = |d: &Path| {
+        let names = std::fs::read_dir(git_dir(d)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+        names.filter(|name| name.starts_with("index")).collect::<Vec<_>>()
+    };
+    for (at, shared) in ["", "group", "0640"].into_iter().enumerate() {
+        for was in ["no commit", "deleted", "for its owner"] {
+            let what = format!("shared {shared:?}, {was}");
+            let name = format!("sc_new_index_{at}_{}", was.len());
+            let rig = if was == "no commit" { Rig::empty(&name) } else { Rig::based(&name) };
+            if !shared.is_empty() {
+                rig.config("core.sharedRepository", shared);
+            }
+            rig.both(|d| {
+                let index = git_dir(d).join("index");
+                match was {
+                    "deleted" => std::fs::remove_file(&index).unwrap(),
+                    "for its owner" => {
+                        std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o600)).unwrap();
+                    }
+                    _ => assert!(!index.exists()),
+                }
+                write(d, "new.txt", "new\n");
+            });
+            let (git, native) = rig.run_stage(&rig.changes(&["new.txt"]));
+            assert_eq!((git, native), (Outcome::Done, Outcome::Done), "{what}");
+            assert_eq!(of_index(&rig.pair.git), of_index(&rig.pair.native), "{what}");
+            assert_eq!(beside(&rig.pair.native), ["index"], "{what}");
+            assert_same_state(&rig.pair, &what);
+        }
+    }
+}

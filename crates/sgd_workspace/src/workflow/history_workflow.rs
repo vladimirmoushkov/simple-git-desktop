@@ -26,6 +26,7 @@ use sgd_core::{Cancel, CancelOnDrop, Commit, DiffKind, DiffRequest, WriteKind};
 
 use super::change_selection::group;
 use super::history_rules::offered;
+use super::workspace_controller::{BUSY_IN_SHORT, BusyReadings};
 use super::{CommitItem, ComparisonWorkflow, Eligibility, FileItem, HistoryRules, SquashPlan, WorkspaceSession};
 use crate::caching::LruCache;
 use crate::comparison::ComparisonService;
@@ -81,6 +82,8 @@ pub enum HistoryEvent {
     MissingApplied,
     /// The branch list was read (C#: `BranchesApplied`).
     BranchesApplied,
+    /// A reading found the repository busy and kept what it showed.
+    ReadBusy,
 }
 
 pub use branches::HistoryBranch;
@@ -96,6 +99,8 @@ type FileListKey = (PathBuf, String, Option<String>);
 
 /// C#: `HistoryWorkflow`.
 pub struct HistoryWorkflow {
+    /// For tests: which readings find the repository busy.
+    busy_readings: BusyReadings,
     session: Option<Rc<WorkspaceSession>>,
     operations: Entity<OperationTracker>,
     comparison: Entity<ComparisonWorkflow>,
@@ -163,13 +168,19 @@ impl HistoryWorkflow {
     pub const PAGE_CACHE_BYTES: i64 = 24 * 1024 * 1024;
     pub const FILE_LIST_CACHE_BYTES: i64 = 48 * 1024 * 1024;
 
-    pub fn new(operations: Entity<OperationTracker>, service: Arc<ComparisonService>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        operations: Entity<OperationTracker>,
+        service: Arc<ComparisonService>,
+        busy_readings: BusyReadings,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let comparison = cx.new(|cx| ComparisonWorkflow::new(service, FILES_PLACEHOLDER, cx));
         let commits_state = cx.new(|_| ViewState::new());
         let files_state = cx.new(|_| ViewState::new());
         let subscriptions =
             vec![cx.subscribe(&operations, |this, _, _: &OperationEvent, cx| this.refresh_eligibility(cx))];
         HistoryWorkflow {
+            busy_readings,
             session: None,
             operations,
             comparison,
@@ -645,7 +656,16 @@ impl HistoryWorkflow {
         }
         let chain = self.loaded_chain(session);
         let unpushed = HistoryRules::unpushed(&chain, &session.status);
-        let exact = self.unpushed.as_ref().filter(|(known, _)| Rc::ptr_eq(known, session)).map(|(_, ids)| ids);
+        // (those of an earlier reading stay while HEAD and its upstream are the same, until a newer one arrives: a
+        // busy repository may make that wait)
+        let same = |known: &Rc<WorkspaceSession>| {
+            Rc::ptr_eq(known, session)
+                || known.location.git_directory == session.location.git_directory
+                    && known.status.head == session.status.head
+                    && known.status.upstream == session.status.upstream
+                    && known.status.ahead == session.status.ahead
+        };
+        let exact = self.unpushed.as_ref().filter(|(known, _)| same(known)).map(|(_, ids)| ids);
         let mut changed = missing_changed;
         for item in self.commits.iter() {
             let id = item.commit.id.to_lowercase();
@@ -679,15 +699,25 @@ impl HistoryWorkflow {
         // (a walk through a long history ends when the task is given up)
         let cancel = Cancel::new();
         let given_up = CancelOnDrop(cancel.clone());
+        let seam = self.busy_readings.clone();
         self.unpushed_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(crate::threading::guarded_read(async move {
+                    seam.check("marks")?;
                     git.list_unpushed_commits_cancellable(&location, sgd_core::UNPUSHED_COMMIT_LIMIT, &cancel)
                 }))
                 .await;
             drop(given_up);
-            // The first-parent marks stay on failure; the next refresh (a new session) asks again.
-            let Ok(result) = result else { return };
+            // The marks stay as they are on failure; the next refresh (a new session) asks again.
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    if sgd_core::busy(&error).is_some() {
+                        this.update(cx, |_, cx| cx.emit(HistoryEvent::ReadBusy)).ok();
+                    }
+                    return;
+                }
+            };
             let ids: HashSet<String> = result.ids.iter().map(|id| id.to_lowercase()).collect();
             crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {
@@ -1083,8 +1113,10 @@ impl HistoryWorkflow {
         let read_query = query.clone();
         let read_tip = tip.clone();
         let now = Utc::now();
+        let seam = self.busy_readings.clone();
         self.commits_task = Some(cx.spawn(async move |this, cx| {
             let read = cx.background_spawn(crate::threading::guarded_read(async move {
+                seam.check("page")?;
                 let page = match &read_query {
                     None => git.history_page(&location, &read_tip, number, PAGE_SIZE),
                     Some(query) => git.history_search_page(&location, &read_tip, query, number, PAGE_SIZE),
@@ -1184,6 +1216,10 @@ impl HistoryWorkflow {
         self.reading = None;
         self.is_loading_commits = false;
         self.is_searching = false;
+        if sgd_core::busy(error).is_some() {
+            self.commits_busy(query, error, cx);
+            return;
+        }
         let summary = if query.is_none() { "Unable to read history" } else { "Unable to search history" };
         let reason = crate::operations::OperationError::from_error(error, None).summary;
         self.set_summary(summary, Some(format!("{summary}: {reason}")));
@@ -1333,6 +1369,34 @@ impl HistoryWorkflow {
         }
     }
 
+    /// The repository was busy: the rows of the last reading of the same list stay, and it is read again with the
+    /// next refresh. Nothing is said in the status row.
+    fn commits_busy(&mut self, query: Option<String>, error: &anyhow::Error, cx: &mut Context<Self>) {
+        self.end_commits_operation(false, cx);
+        match (self.page.clone().filter(|page| page.query == query), self.session.clone()) {
+            (Some(page), Some(session)) => {
+                self.commits = page.commits.clone();
+                let shown = self.selected_commit.as_ref().map(|item| item.commit.id.clone());
+                self.selected_commits =
+                    page.commits.iter().filter(|item| Some(&item.commit.id) == shown.as_ref()).cloned().collect();
+                self.commits_state.update(cx, |state, cx| state.show_content(cx));
+                self.update_summary(&session, &page);
+            }
+            _ => {
+                self.page = None;
+                let this = cx.entity().downgrade();
+                let again: crate::Handler = Rc::new(move |_, cx| {
+                    this.update(cx, |this, cx| this.retry_commits(cx)).ok();
+                });
+                self.set_summary("Not read yet", Some(error.to_string()));
+                self.commits_state
+                    .update(cx, |state, cx| state.show_empty(BUSY_IN_SHORT, Some("Try again".into()), Some(again), cx));
+            }
+        }
+        cx.emit(HistoryEvent::ReadBusy);
+        self.raise_paging(cx);
+    }
+
     fn set_summary(&mut self, summary: impl Into<SharedString>, tooltip: Option<String>) {
         let summary = summary.into();
         self.summary_tooltip = tooltip.map(SharedString::from).unwrap_or_else(|| summary.clone());
@@ -1347,15 +1411,25 @@ impl HistoryWorkflow {
         let (git, location, tip) = (session.git.clone(), session.location.clone(), tip.to_string());
         let cancel = Cancel::new();
         let given_up = CancelOnDrop(cancel.clone());
+        let seam = self.busy_readings.clone();
         self.count_task = Some(cx.spawn(async move |this, cx| {
             let count = cx
                 .background_spawn(crate::threading::guarded_read(async move {
+                    seam.check("count")?;
                     git.count_commits_cancellable(&location, &tip, &cancel)
                 }))
                 .await;
             drop(given_up);
             // The range shows without a total when the count fails.
-            let Ok(count) = count else { return };
+            let count = match count {
+                Ok(count) => count,
+                Err(error) => {
+                    if sgd_core::busy(&error).is_some() {
+                        this.update(cx, |_, cx| cx.emit(HistoryEvent::ReadBusy)).ok();
+                    }
+                    return;
+                }
+            };
             crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {
                 this.counts.set(key.clone(), count);
@@ -1416,8 +1490,10 @@ impl HistoryWorkflow {
         let (git, location) = (session.git.clone(), session.location.clone());
         let id = commit.commit.id.clone();
         let read_parent = parent.clone();
+        let seam = self.busy_readings.clone();
         self.files_task = Some(cx.spawn(async move |this, cx| {
             let read = cx.background_spawn(crate::threading::guarded_read(async move {
+                seam.check("files")?;
                 let files = git.commit_files(&location, &id, read_parent.as_deref())?;
                 anyhow::Ok(Arc::new(
                     files.iter().map(|file| Arc::new(FileItem::from_commit_file(file))).collect::<Vec<_>>(),
@@ -1472,6 +1548,17 @@ impl HistoryWorkflow {
 
     fn files_failed(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
         self.is_loading_files = false;
+        if sgd_core::busy(error).is_some() {
+            // (read again with the next refresh; nothing is said in the status row)
+            self.end_files_operation(false, cx);
+            self.set_files_summary("Not read yet", cx);
+            let again = self.reload_files_handler(cx);
+            self.files_state
+                .update(cx, |state, cx| state.show_empty(BUSY_IN_SHORT, Some("Try again".into()), Some(again), cx));
+            cx.emit(HistoryEvent::ReadBusy);
+            cx.notify();
+            return;
+        }
         self.set_files_summary("Unable to load changed files", cx);
         let again = self.reload_files_handler(cx);
         let reason = crate::operations::OperationError::from_error(error, None).summary;

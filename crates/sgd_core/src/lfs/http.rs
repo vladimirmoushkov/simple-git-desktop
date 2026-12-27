@@ -28,6 +28,9 @@ const MOST_REDIRECTS: usize = 3;
 /// As many sign-ins are offered to a server in one operation, as by our transport.
 const MOST_SIGN_INS: usize = 2;
 const AUTHORIZATION: &str = "authorization";
+/// The questions, as they stand behind the address of the server.
+const BATCH: &str = "objects/batch";
+const LOCKS: &str = "locks/verify";
 
 pub(crate) type Headers = Vec<(String, String)>;
 
@@ -312,12 +315,26 @@ impl<'a> Client<'a> {
     }
 
     fn said(&self, url: &str, what: &str) -> anyhow::Error {
-        git_error(format!("fatal: Git LFS: {} {what}.", host_of(url)), 128)
+        git_error(format!("fatal: Git LFS: {} {what}.{}", host_of(url), self.not_over_ssh()), 128)
+    }
+
+    /// Why there was no sign-in over SSH, as a sentence behind the words of a failure: it can be the real reason.
+    pub(crate) fn not_over_ssh(&self) -> String {
+        self.note.as_ref().map(|note| format!(" {}.", capital(note))).unwrap_or_default()
     }
 
     /// Asks for the addresses of objects. The answer is one with status 200; anything else is an error in our words, and
     /// [`NeedsSignIn`] when the person has to sign in.
     pub(crate) fn batch(&self, body: &str) -> std::result::Result<Vec<u8>, NoBatch> {
+        self.asks(BATCH, body)
+    }
+
+    /// The same for a page of the list of locked files.
+    pub(crate) fn locks(&self, body: &str) -> std::result::Result<Vec<u8>, NoBatch> {
+        self.asks(LOCKS, body)
+    }
+
+    fn asks(&self, question: &str, body: &str) -> std::result::Result<Vec<u8>, NoBatch> {
         let plain = vec![
             ("Accept".to_string(), MEDIA_TYPE.to_string()),
             ("Content-Type".to_string(), format!("{MEDIA_TYPE}; charset=utf-8")),
@@ -329,7 +346,7 @@ impl<'a> Client<'a> {
         let mut is_second = false;
         loop {
             let base = given.as_ref().map_or(&self.endpoint.url, |given| &given.url);
-            let url = format!("{base}/objects/batch");
+            let url = format!("{base}/{question}");
             let secret = given.as_ref().map_or_else(|| self.secret(current.as_ref()), |given| given.headers.clone());
             if let Some(credential) = &current {
                 self.git.network().note_sent(&self.endpoint.url, credential);
@@ -371,7 +388,7 @@ impl<'a> Client<'a> {
                     return Err(Failed {
                         status,
                         wait,
-                        error: self.refusal(status, kept_back, &self.without_secrets(message, &tried)),
+                        error: self.refusal(question, status, kept_back, &self.without_secrets(message, &tried)),
                     }
                     .into());
                 }
@@ -521,9 +538,14 @@ impl<'a> Client<'a> {
         secret
     }
 
-    fn refusal(&self, status: u16, kept_back: Option<String>, message: &str) -> anyhow::Error {
+    fn refusal(&self, question: &str, status: u16, kept_back: Option<String>, message: &str) -> anyhow::Error {
         let host = host_of(&self.endpoint.url);
         let what = match status {
+            _ if question == LOCKS => {
+                format!(
+                    "{host} did not say which files are locked (lfs.locksverify is set; HTTP {status}). Nothing was pushed"
+                )
+            }
             403 if self.way == Way::Up => format!("{host} does not let you add large files to this repository"),
             403 => format!("{host} does not let you read the large files of this repository"),
             404 => format!("{host} has no large files for this repository, or does not show them to you"),
@@ -540,7 +562,7 @@ impl<'a> Client<'a> {
         };
         let what = kept_back.map_or(what.clone(), |note| format!("{what}; {note}"));
         let said = if message.is_empty() { String::new() } else { format!("\nThe server says: {message}") };
-        git_error(format!("fatal: Git LFS: {what}.{said}"), 128)
+        git_error(format!("fatal: Git LFS: {what}.{}{said}", self.not_over_ssh()), 128)
     }
 
     /// Why the server does not give one object: our words by its `code`, and its own behind them.

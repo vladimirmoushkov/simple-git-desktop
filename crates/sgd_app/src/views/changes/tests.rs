@@ -157,6 +157,21 @@ fn shift_arrows_extend_the_selection_and_the_comparison_follows(cx: &mut TestApp
 }
 
 #[sgd_selfcheck_macros::view_test]
+fn a_right_click_on_a_row_of_the_other_list_offers_that_lists_verb(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_context_other");
+    let checkout = fixture(&sandbox, "repo");
+    let mut view = ViewHarness::open(cx, &checkout);
+    for (other, row, verb) in [("unstaged:0", "staged:0", "Unstage 1 file"), ("staged:0", "unstaged:0", "Stage 1 file")]
+    {
+        view.click(other);
+        right_click(&mut view, row);
+        let first = menu_items(&mut view).first().cloned();
+        assert_eq!(first, Some((verb.to_string(), true)), "{row} with {other} selected");
+        view.press("escape");
+    }
+}
+
+#[sgd_selfcheck_macros::view_test]
 fn the_context_menu_keeps_a_multi_selection_and_selects_an_unselected_row(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_context");
     let checkout = fixture(&sandbox, "repo");

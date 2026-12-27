@@ -445,6 +445,9 @@ pub fn writes() -> Vec<Row> {
             Ok(())
         }),
         row("remove_worktree_with", |git, on| git.remove_worktree_with(&on.repo, &on.worktree(&on.fixture.side), 1)),
+        row("remove_worktree_with_cancel", |git, on| {
+            git.remove_worktree_with_cancel(&on.repo, &on.worktree(&on.fixture.side), 1, &Cancel::new())
+        }),
         after(absolute_remote, "fetch", |git, on| git.fetch(&on.repo, &Cancel::new(), None)),
         after(absolute_remote, "fetch_with_progress", |git, on| {
             git.fetch_with_progress(&on.repo, None, &Cancel::new(), None)

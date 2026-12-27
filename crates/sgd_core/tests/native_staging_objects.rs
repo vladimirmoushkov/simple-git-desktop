@@ -1,0 +1,336 @@
+//! The objects that staging writes, or finds there already, while another program packs or clears objects away. That one
+//! works in the middle of the staging: a large file is staged with the small one, and while it is written there is time.
+
+mod common;
+#[path = "native_local_writes/support.rs"]
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+use support::*;
+
+const SMALL: &str = "the content of the small file\n";
+const DAY: u64 = 24 * 3600;
+
+/// A repository with one commit.
+fn small_work(sb: &Sandbox, name: &str) -> PathBuf {
+    let work = sb.path(name);
+    std::fs::create_dir(&work).unwrap();
+    git_ok(&work, &["init", "-q", "-b", "main"]);
+    let settings =
+        [("user.name", "T"), ("user.email", "t@example.com"), ("gc.auto", "0"), ("core.looseCompression", "9")];
+    for (key, value) in settings {
+        git_ok(&work, &["config", key, value]);
+    }
+    write(&work, "first", "first\n");
+    git_ok(&work, &["add", "first"]);
+    git_ok(&work, &["commit", "-q", "-m", "first"]);
+    work
+}
+
+/// The same, and beside the commit a small file and a large one that is written before or after it.
+fn work_with(sb: &Sandbox, name: &str, large: &str) -> PathBuf {
+    let work = small_work(sb, name);
+    write(&work, "m-small", SMALL);
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let content: Vec<u8> = std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    })
+    .take(6 * 1024 * 1024)
+    .flatten()
+    .collect();
+    std::fs::write(work.join(large), content).unwrap();
+    work
+}
+
+/// Whether a large object is being written.
+fn is_writing(work: &Path) -> bool {
+    let objects = work.join(".git/objects");
+    let folders = std::fs::read_dir(&objects).unwrap().flatten().map(|entry| entry.path()).filter(|path| path.is_dir());
+    let files =
+        folders.chain([objects.clone()]).flat_map(|folder| std::fs::read_dir(folder).into_iter().flatten().flatten());
+    files
+        .filter(|file| file.file_name().to_string_lossy().starts_with("tmp_obj"))
+        .any(|file| file.metadata().is_ok_and(|data| data.len() > 100_000))
+}
+
+/// Stages both files, with the engine or with `git add`, and does `meanwhile` while the large one is written.
+fn stage(work: &Path, with_git: bool, meanwhile: impl FnOnce() + Send) -> Result<(), String> {
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            while !is_writing(work) {
+                assert!(std::time::Instant::now() < until, "the large file was not seen");
+                std::thread::yield_now();
+            }
+            meanwhile();
+            assert!(is_writing(work), "fixture: it was over before the other program was done");
+        });
+        let done = if with_git {
+            let out = git_try(work, &["add", "-A"]);
+            if out.ok() { Ok(()) } else { Err(out.text()) }
+        } else {
+            let (engine, at) = (native(), location(work));
+            let changes = engine.status(&at).unwrap().changes;
+            assert_eq!(changes.len(), 2);
+            engine.stage(&at, &changes).map_err(|error| format!("{error:#}"))
+        };
+        other.join().unwrap();
+        done
+    })
+}
+
+fn who(with_git: bool) -> &'static str {
+    if with_git { "Git" } else { "the engine" }
+}
+
+fn loose(work: &Path, id: &str) -> PathBuf {
+    work.join(".git/objects").join(&id[..2]).join(&id[2..])
+}
+
+fn make_writable(file: &Path) {
+    let mut rights = std::fs::metadata(file).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    rights.set_readonly(false);
+    std::fs::set_permissions(file, rights).unwrap();
+}
+
+/// The file is a hundred days old.
+fn make_old(file: &Path) {
+    make_writable(file);
+    let old = SystemTime::now() - Duration::from_secs(100 * DAY);
+    std::fs::File::options().write(true).open(file).unwrap().set_modified(old).unwrap();
+}
+
+fn is_young(file: &Path) -> bool {
+    std::fs::metadata(file).unwrap().modified().unwrap() > SystemTime::now() - Duration::from_secs(DAY)
+}
+
+/// What is staged is there, right and whole.
+fn assert_staged(work: &Path, what: &str) {
+    assert_eq!(git_ok(work, &["cat-file", "blob", ":m-small"]), SMALL, "{what}");
+    git_ok(work, &["fsck", "--full", "--strict"]);
+    git_ok(work, &["commit", "-q", "-m", "second"]);
+    assert_eq!(git_ok(work, &["status", "--porcelain"]), "", "{what}");
+}
+
+/// Another branch has the content as a file of its own, and it goes into a pack after the staging began.
+#[test]
+fn a_repack_during_the_staging_does_no_harm() {
+    let sb = Sandbox::new("staging_repack");
+    for with_git in [true, false] {
+        let work = work_with(&sb, who(with_git), "a-large");
+        git_ok(&work, &["switch", "-q", "-c", "other"]);
+        git_ok(&work, &["add", "m-small"]);
+        git_ok(&work, &["commit", "-q", "-m", "other"]);
+        let id = git_ok(&work, &["rev-parse", "HEAD:m-small"]);
+        git_ok(&work, &["switch", "-q", "main"]);
+        write(&work, "m-small", SMALL);
+        assert!(loose(&work, id.trim()).exists(), "fixture");
+        let done = stage(&work, with_git, || {
+            git_ok(&work, &["repack", "-adq"]);
+            assert!(!loose(&work, id.trim()).exists(), "fixture");
+        });
+        assert_eq!(done, Ok(()), "{}", who(with_git));
+        assert_staged(&work, who(with_git));
+        evidence(
+            "staged during a repack",
+            format!("{}: stored again {}", who(with_git), loose(&work, id.trim()).exists()),
+        );
+    }
+}
+
+/// The content is there already, in an old file or an old pack that nothing names. From the staging on it is young, so that
+/// what clears old objects away meanwhile leaves it.
+#[test]
+fn an_old_object_that_is_staged_is_young_again() {
+    let sb = Sandbox::new("staging_old");
+    let mut wrong = Vec::new();
+    for with_git in [true, false] {
+        for packed in [false, true] {
+            for clears in [&["prune", "--expire=30.days.ago"][..], &["gc", "--quiet", "--prune=30.days.ago"]] {
+                let what = format!("{}, packed {packed}, {}", who(with_git), clears[0]);
+                let work = work_with(&sb, &what.replace([' ', ','], "_"), "z-large");
+                let id = git_ok(&work, &["hash-object", "-w", "m-small"]).trim().to_string();
+                let mut file = loose(&work, &id);
+                if packed {
+                    file = into_pack(&work, std::slice::from_ref(&id));
+                }
+                make_old(&file);
+                let mut young = false;
+                let done = stage(&work, with_git, || {
+                    young = is_young(&file);
+                    git_ok(&work, clears);
+                });
+                let there = git_try(&work, &["cat-file", "-e", &id]).ok();
+                evidence("staged an old object", format!("{what}: young {young}, still there {there}, {done:?}"));
+                if !young || !there || done.is_err() {
+                    wrong.push(format!("{what}: young {young}, still there {there}, {done:?}"));
+                    continue;
+                }
+                assert_staged(&work, &what);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The object is written and gone again before the index names it. The staging is refused, and the index is as it was.
+#[test]
+fn an_object_that_vanishes_before_the_index_names_it_stops_the_staging() {
+    let sb = Sandbox::new("staging_vanished");
+    for with_git in [true, false] {
+        let work = work_with(&sb, who(with_git), "z-large");
+        let id = git_ok(&work, &["hash-object", "m-small"]).trim().to_string();
+        let before = index_bytes(&work);
+        let done = stage(&work, with_git, || {
+            let file = loose(&work, &id);
+            make_writable(&file);
+            std::fs::remove_file(&file).unwrap();
+        });
+        evidence("the object vanished", format!("{}: {done:?}", who(with_git)));
+        if !with_git {
+            assert!(done.is_err());
+            assert!(index_bytes(&work) == before, "the index changed");
+            assert!(lock_files(&work).is_empty());
+            // (and it goes when it is tried again)
+            let (engine, at) = (native(), location(&work));
+            engine.stage(&at, &engine.status(&at).unwrap().changes).unwrap();
+            assert_staged(&work, "again");
+        }
+    }
+}
+
+/// Puts the objects into a pack of their own and removes their files; the pack.
+fn into_pack(work: &Path, ids: &[String]) -> PathBuf {
+    let list = work.join(".git/list");
+    std::fs::write(&list, ids.join("\n") + "\n").unwrap();
+    let mut pack = common::command();
+    pack.current_dir(work).args(["pack-objects", "-q", ".git/objects/pack/pack"]);
+    let name = pack.stdin(std::fs::File::open(&list).unwrap()).output().unwrap();
+    assert!(name.status.success());
+    std::fs::remove_file(&list).unwrap();
+    git_ok(work, &["prune-packed", "-q"]);
+    assert!(ids.iter().all(|id| !loose(work, id).exists()), "fixture");
+    work.join(format!(".git/objects/pack/pack-{}.pack", String::from_utf8(name.stdout).unwrap().trim()))
+}
+
+/// The trees of a commit or a stash are there already, in old files or an old pack that nothing names.
+#[test]
+fn an_old_tree_that_is_committed_is_young_again() {
+    let sb = Sandbox::new("committing_old");
+    let mut wrong = Vec::new();
+    for with_git in [true, false] {
+        for in_pack in [false, true] {
+            for stash in [false, true] {
+                let what = format!("{}, packed {in_pack}, stash {stash}", who(with_git));
+                let work = small_work(&sb, &what.replace([' ', ','], "_"));
+                write(&work, "dir/a", "changed\n");
+                write(&work, "dir/sub/new", "new\n");
+                git_ok(&work, &["add", "-A"]);
+                // (the index does not remember them)
+                let index = index_bytes(&work);
+                let root = git_ok(&work, &["write-tree"]).trim().to_string();
+                std::fs::write(work.join(".git/index"), index).unwrap();
+                let below = |path: &str| git_ok(&work, &["rev-parse", &format!("{root}:{path}")]).trim().to_string();
+                let trees = [root.clone(), below("dir"), below("dir/sub")];
+                let files = match in_pack {
+                    true => vec![into_pack(&work, &trees)],
+                    false => trees.iter().map(|id| loose(&work, id)).collect(),
+                };
+                files.iter().for_each(|file| make_old(file));
+                let (engine, at) = (native(), location(&work));
+                let tree = match (stash, with_git) {
+                    (false, true) => {
+                        git_ok(&work, &["commit", "-q", "-m", "second"]);
+                        "HEAD^{tree}"
+                    }
+                    (false, false) => {
+                        engine.commit(&at, "second", None, None, &sgd_core::Cancel::new()).unwrap();
+                        "HEAD^{tree}"
+                    }
+                    (true, true) => {
+                        git_ok(&work, &["stash", "push", "-q"]);
+                        "stash@{0}^2^{tree}"
+                    }
+                    (true, false) => {
+                        engine.stash(&at, None, false, &sgd_core::Cancel::new()).unwrap();
+                        "stash@{0}^2^{tree}"
+                    }
+                };
+                assert_eq!(git_ok(&work, &["rev-parse", tree]).trim(), root, "{what}");
+                let young: Vec<bool> = files.iter().map(|file| is_young(file)).collect();
+                evidence("committed old trees", format!("{what}: young {young:?}"));
+                if young.contains(&false) {
+                    wrong.push(format!("{what}: young {young:?}"));
+                }
+                git_ok(&work, &["fsck", "--full", "--strict"]);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Nothing can be written into the object folder, and the content is there already: here, or where the objects are borrowed
+/// from. Staging it goes on. A new content is refused, and the message names the folder and the reason. (So is one that is
+/// there and that this account may not make young. That takes a file of another account, which a test cannot make.)
+#[cfg(unix)]
+#[test]
+fn a_content_that_is_there_is_staged_without_the_right_to_write_objects() {
+    use std::os::unix::fs::PermissionsExt;
+    fn rights(folder: &Path, mode: u32) {
+        for below in std::fs::read_dir(folder).unwrap().flatten().filter(|entry| entry.path().is_dir()) {
+            rights(&below.path(), mode);
+        }
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let sb = Sandbox::new("staging_no_right");
+    for with_git in [true, false] {
+        for (borrowed, new) in [(false, false), (true, false), (false, true)] {
+            let what = format!("{}, borrowed {borrowed}, new {new}", who(with_git));
+            let work = small_work(&sb, &what.replace([' ', ','], "_"));
+            write(&work, "m-small", SMALL);
+            let id = git_ok(&work, &["hash-object", "-w", "m-small"]).trim().to_string();
+            if borrowed {
+                let lender = small_work(&sb, &format!("{}_lender", who(with_git)));
+                write(&lender, "m-small", SMALL);
+                git_ok(&lender, &["hash-object", "-w", "m-small"]);
+                std::fs::remove_file(loose(&work, &id)).unwrap();
+                let named = format!("{}\n", lender.join(".git/objects").display());
+                std::fs::write(work.join(".git/objects/info/alternates"), named).unwrap();
+            }
+            if new {
+                std::fs::remove_file(loose(&work, &id)).unwrap();
+            }
+            let before = index_bytes(&work);
+            let objects = work.join(".git/objects");
+            rights(&objects, 0o555);
+            let may_write = std::fs::write(objects.join("probe"), "").is_ok();
+            let done = if with_git {
+                let out = git_try(&work, &["add", "-A"]);
+                if out.ok() { Ok(()) } else { Err(out.text()) }
+            } else {
+                let (engine, at) = (native(), location(&work));
+                let changes = engine.status(&at).unwrap().changes;
+                engine.stage(&at, &changes).map_err(|error| format!("{error:#}"))
+            };
+            rights(&objects, 0o755);
+            assert!(!may_write, "not run: this account may write everywhere");
+            if new {
+                let said = done.unwrap_err();
+                evidence("no right to write objects", format!("{what}: {said}"));
+                assert!(said.contains("ermission"), "{said}");
+                assert!(with_git || said.contains(".git/objects/"), "{said}");
+                assert!(index_bytes(&work) == before, "{what}: the index changed");
+                assert!(lock_files(&work).is_empty(), "{what}");
+                continue;
+            }
+            assert_eq!(done, Ok(()), "{what}");
+            assert_eq!(loose(&work, &id).exists(), !borrowed, "{what}");
+            assert_staged(&work, &what);
+        }
+    }
+}

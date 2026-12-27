@@ -665,6 +665,9 @@ impl RepositoryStamp {
 /// The vectors are shared, so a reused inventory is the same allocation (`Arc::ptr_eq`).
 #[derive(Debug, Clone)]
 pub struct RepositoryInventory {
+    /// The entry of `branches` that HEAD of this checkout leads to, by its name there. HEAD itself, and so
+    /// `RepositoryStatus::branch`, can have other capitals. None for a detached HEAD, and for a branch without a commit.
+    pub current: Option<String>,
     pub branches: std::sync::Arc<Vec<BranchReference>>,
     pub worktrees: std::sync::Arc<Vec<Worktree>>,
     pub remotes: std::sync::Arc<Vec<String>>,

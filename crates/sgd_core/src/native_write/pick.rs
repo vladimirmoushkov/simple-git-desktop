@@ -91,6 +91,9 @@ struct Run<'a> {
     /// Continue or Skip: the sequence is there already.
     continued: bool,
     comment: u8,
+    /// `commit.cleanup` as it was before the first pick: Git asks it once, and what a hook changes counts for the next
+    /// cherry-pick (tests/native_pick_settings.rs).
+    cleanup: Option<String>,
     advice: bool,
     created: Vec<Oid>,
     /// The files that could not be handled and were left as they are (Git prints a warning for each).
@@ -135,7 +138,7 @@ impl<'a> Run<'a> {
         let repo = super::open_for_write(git, location, OP)?;
         super::interrupted_merge::before_write(&repo, OP)?;
         // (each reason says that nothing was changed: this comes before the first write)
-        let (branch, head) = match HeadState::read(&repo)? {
+        let (branch, head) = match HeadState::read_to_write(&repo)? {
             HeadState::Branch { name, target: Some(tip) } => (name, tip),
             _ => {
                 return Err(unsupported_error(
@@ -145,8 +148,10 @@ impl<'a> Run<'a> {
             }
         };
         merge_state::refuse_pick_settings(&repo, OP)?;
-        let config = repo.config()?;
+        // (one state of the settings, for all picks of this run)
+        let config = repo.config()?.snapshot()?;
         guards::refuse_valueless(&config, OP, &["commit.cleanup", "advice.mergeconflict"])?;
+        let cleanup = crate::config_value::bytes(&config, "commit.cleanup").unsupported(OP)?;
         let advice = config.get_bool("advice.mergeConflict").unwrap_or(true);
         let who = identity::reflog_committer(git, &config, None)?;
         drop(config);
@@ -171,6 +176,8 @@ impl<'a> Run<'a> {
             would_sign: false,
             continued: false,
             comment,
+            // (a value that is not text is a word that is none)
+            cleanup: cleanup.and_then(|word| String::from_utf8(word).ok()),
             advice,
             created: Vec::new(),
             notices: Vec::new(),
@@ -566,7 +573,7 @@ impl<'a> Run<'a> {
         };
         let shown = (!self.no_commit).then_some(picked);
         if !computed.is_clean() {
-            let scissors = self.cleanup_word()?.as_deref() == Some("scissors");
+            let scissors = self.cleanup.as_deref() == Some("scissors");
             let with_hint = merge_state::conflicts_hint(&message, &worked.conflicted, self.comment, scissors);
             begin(&mut self.hooks, self.cancel, &git_dir, shown, &with_hint, || {
                 merge_state::write_pick_stop(&self.repo, shown, &with_hint, Some(worked.tree))
@@ -600,7 +607,7 @@ impl<'a> Run<'a> {
         if worked.tree == head_tree {
             // nothing left to commit: Git stops, as it does after a resolution that leaves nothing
             // (Git's attempt to commit it showed the message in COMMIT_EDITMSG)
-            let shown_text = match self.cleanup()? {
+            let shown_text = match self.cleanup() {
                 Cleanup::Verbatim => message.as_bytes().to_vec(),
                 tidy => super::commit::editmsg_text(message.as_bytes(), tidy),
             };
@@ -701,21 +708,16 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// (a value that is not text is a word that is none)
-    fn cleanup_word(&self) -> Result<Option<String>> {
-        Ok(self.repo.config()?.get_string("commit.cleanup").ok())
-    }
-
     /// How the message of a pick that commits at once is cleaned. Without a setting, or with a word that is none, it is
     /// recorded as it is, and tidied when `-x` added to it (tests/native_pick_message.rs).
-    fn cleanup(&self) -> Result<Cleanup> {
-        Ok(match self.cleanup_word()?.as_deref() {
+    fn cleanup(&self) -> Cleanup {
+        match self.cleanup.as_deref() {
             Some("strip") => Cleanup::Strip,
             Some("whitespace" | "scissors") => Cleanup::Whitespace,
             Some("verbatim") => Cleanup::Verbatim,
             _ if self.record_origin => Cleanup::Whitespace,
             _ => Cleanup::Verbatim,
-        })
+        }
     }
 
     /// The commit of a clean pick: the message, `prepare-commit-msg`, the commit, the branch and `post-commit`.
@@ -742,7 +744,7 @@ impl<'a> Run<'a> {
             message.to_string()
         };
         // (a message that is empty then is recorded as well)
-        let text = cleaned(&self.repo, &text, self.cleanup()?)?;
+        let text = cleaned(&self.repo, &text, self.cleanup())?;
         let config = self.repo.config()?;
         let committer = identity::signature(
             self.git,

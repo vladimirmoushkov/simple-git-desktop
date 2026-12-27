@@ -1035,7 +1035,7 @@ static int read_repository_format(git_repository *repo)
 {
 	int error;
 	git_str config_path = GIT_STR_INIT;
-	git_config *config = NULL;
+	git_config *file = NULL, *config = NULL;
 	int version = 0;
 
 	if ((error = git_repository__item_path(&config_path, repo,
@@ -1052,8 +1052,12 @@ static int read_repository_format(git_repository *repo)
 	 * between reading the format and evaluating the conditionals. This is
 	 * for example the case with "onbranch" conditions.
 	 */
-	error = git_config_open_ondisk(&config, config_path.ptr);
+	error = git_config_open_ondisk(&file, config_path.ptr);
 	if (error < 0 && error != GIT_ENOTFOUND)
+		goto out;
+
+	/* Simple Git Desktop: README.md, patch 117. One state of the file. */
+	if (file && (error = git_config_snapshot(&config, file)) < 0)
 		goto out;
 
 	if (config &&
@@ -1075,6 +1079,7 @@ static int read_repository_format(git_repository *repo)
 out:
 	git_str_dispose(&config_path);
 	git_config_free(config);
+	git_config_free(file);
 
 	return error;
 }

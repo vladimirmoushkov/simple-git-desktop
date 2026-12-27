@@ -9,6 +9,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Result;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 /// `std::fs::read`.
 pub(crate) fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
@@ -30,6 +32,28 @@ const PATIENCE_MS: u64 = {
     let pauses = crate::native_patch::BUSY_PAUSES_MS;
     pauses[0] + pauses[1] + pauses[2] + pauses[3] + pauses[4]
 };
+
+/// For how long a file that a read has waited for in vain gets one try from each further read: an opening is several reads,
+/// one after the other, and each would wait its second for the same file.
+const IN_VAIN: Duration = Duration::from_secs(5);
+
+/// When a read gave up a file.
+static GIVEN_UP: Mutex<Vec<(PathBuf, Instant)>> = Mutex::new(Vec::new());
+
+fn given_up() -> MutexGuard<'static, Vec<(PathBuf, Instant)>> {
+    let mut files = GIVEN_UP.lock().unwrap_or_else(PoisonError::into_inner);
+    files.retain(|(_, when)| when.elapsed() < IN_VAIN);
+    files
+}
+
+/// The person asks again (F5): the next read waits its second for every file of the repository, whatever was given up.
+pub(crate) fn ask_anew(location: &RepositoryLocation) {
+    given_up().retain(|(file, _)| !is_of(location, file));
+}
+
+fn is_of(location: &RepositoryLocation, file: &Path) -> bool {
+    file.starts_with(&location.common_directory) || file.starts_with(&location.git_directory)
+}
 
 /// What the operation of this thread has waited already.
 struct Waited {
@@ -101,6 +125,16 @@ pub(crate) fn one_read<T>(
 ) -> anyhow::Result<T> {
     let _wait = one_wait(true);
     let mut answer = ask();
+    if answer.is_ok() {
+        // (one that is free again is waited for the next time; the files are looked at without the lock)
+        let files: Vec<PathBuf> = given_up().iter().map(|(file, _)| file.clone()).collect();
+        if !files.is_empty() {
+            let at = location();
+            let is_free_again = |file: &PathBuf| at.as_ref().is_some_and(|at| is_of(at, file)) && !is_held(file);
+            let free: Vec<PathBuf> = files.into_iter().filter(is_free_again).collect();
+            given_up().retain(|(file, _)| !free.contains(file));
+        }
+    }
     for _ in 0..crate::native_patch::BUSY_PAUSES_MS.len() {
         let Err(error) = &answer else { return answer };
         if !can_follow(error) || !cfg!(any(windows, test)) {
@@ -122,9 +156,13 @@ fn is_free(file: &Path) -> bool {
 
 /// `read`, again after a growing pause while another program holds the file (one second in all, and what is left of it in an
 /// operation that has waited before).
-fn patiently<T>(path: &Path, read: impl Fn() -> Result<T>) -> Result<T> {
+pub(crate) fn patiently<T>(path: &Path, read: impl Fn() -> Result<T>) -> Result<T> {
+    let is_read = WAITED.with_borrow(|waited| waited.as_ref().is_some_and(|waited| waited.together));
     let before = WAITED.with_borrow(|waited| match waited {
-        Some(waited) if waited.together => waited.files.values().sum(),
+        Some(waited) if waited.together => {
+            let in_vain = given_up().iter().any(|(file, _)| file == path);
+            if in_vain { PATIENCE_MS } else { waited.files.values().sum() }
+        }
         Some(waited) => waited.files.get(path).copied().unwrap_or(0),
         None => 0,
     });
@@ -145,6 +183,11 @@ fn patiently<T>(path: &Path, read: impl Fn() -> Result<T>) -> Result<T> {
             *waited.files.entry(path.to_path_buf()).or_insert(0) += now;
         }
     });
+    if !is_given_up {
+        given_up().retain(|(file, _)| file != path);
+    } else if is_read && now > 0 {
+        given_up().push((path.to_path_buf(), Instant::now()));
+    }
     answer
 }
 
@@ -201,6 +244,30 @@ pub(crate) fn no_branches(location: &RepositoryLocation) -> Option<anyhow::Error
 
 fn held_branches(name: &str) -> anyhow::Error {
     busy_error("the branches", format!("{IT_HOLDS}{name} in the repository's folder open"))
+}
+
+/// [`one_read`] of the built-in engine for what is no list of branches: `Busy` when it failed while a file that names a commit is
+/// held. `what`: in words that a person reads ("the history").
+pub(crate) fn one_answer<T>(
+    git: &crate::Git,
+    location: &RepositoryLocation,
+    what: &str,
+    mut ask: impl FnMut() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    if !git.is_native() {
+        return ask();
+    }
+    one_read(|| Some(location.clone()), ask).map_err(|error| {
+        let held =
+            if can_follow(&error) && !error.is::<crate::errors::Busy>() { held_in_a_read(location) } else { None };
+        // (a real fault is told by the next read, when nothing is held)
+        held.map_or(error, |(_, name)| busy_error(what, format!("{IT_HOLDS}{name} in the repository's folder open")))
+    })
+}
+
+/// Whether a held file is why the reference `name` could not be read.
+pub(crate) fn hides(common: &Path, name: &str) -> bool {
+    cfg!(any(windows, test)) && (is_held(&common.join(name)) || is_held(&common.join("packed-refs")))
 }
 
 /// Whether a held file can be behind the error: a cancellation, a question to the person and the like are no failures.
@@ -361,10 +428,10 @@ mod tests {
         drop(inside);
         assert_eq!(tries(&["c"]), (vec![1], PATIENCE_MS));
         drop(read);
-        // what a file took that was free in the end is gone from the second, too
+        // what a file took that was free in the end is gone from the second, too (not "a", which has just been given up)
         let read = one_wait(true);
         let count = AtomicUsize::new(0);
-        let answer = patiently(Path::new("a"), || match count.fetch_add(1, Ordering::Relaxed) {
+        let answer = patiently(Path::new("d"), || match count.fetch_add(1, Ordering::Relaxed) {
             0..4 => Err(ErrorKind::ResourceBusy.into()),
             _ => Ok(()),
         });
@@ -379,6 +446,73 @@ mod tests {
         assert_eq!(tries(&["a"]), (vec![1], PATIENCE_MS));
         drop(read);
         assert!(WAITED.with_borrow(Option::is_none));
+    }
+
+    /// An opening is several reads: only the first waits for a file that stays held. A write waits all the same.
+    #[test]
+    fn a_file_given_up_is_not_waited_for_by_the_next_read() {
+        let (_, location) = checkout("given-up");
+        let file = location.git_directory.join("HEAD");
+        let tries = |file: &Path, together: bool| {
+            let count = AtomicUsize::new(0);
+            let wait = one_wait(together);
+            let read = || {
+                count.fetch_add(1, Ordering::Relaxed);
+                Err::<(), _>(ErrorKind::ResourceBusy.into())
+            };
+            assert!(patiently(file, read).is_err());
+            drop(wait);
+            count.into_inner()
+        };
+        let waits = |together: bool| tries(&file, together);
+        assert_eq!((waits(true), waits(true), waits(false), waits(true)), (6, 1, 6, 1));
+        // another file has its own second
+        assert_eq!(tries(&location.git_directory.join("config"), true), 6);
+        assert_eq!(waits(true), 1);
+        // F5 is a new question
+        ask_anew(&location);
+        assert_eq!((waits(true), waits(true)), (6, 1));
+        // one read of the file that works ends it
+        assert!(patiently(&file, || Ok(())).is_ok());
+        assert_eq!((waits(true), waits(true)), (6, 1));
+        // a read that works while the file is still held does not make it free
+        hold(&location, Some("HEAD"));
+        assert!(one_read(|| Some(location.clone()), || Ok(())).is_ok());
+        assert_eq!(waits(true), 1);
+        hold(&location, None);
+        assert!(one_read(|| Some(location.clone()), || Ok(())).is_ok());
+        assert_eq!(waits(true), 6, "it was free in between");
+        ask_anew(&location);
+        let _ = std::fs::remove_dir_all(location.worktree_path.unwrap());
+    }
+
+    /// The status reads of one opening, as the app makes them: each says that HEAD is held, and only the first waits for it.
+    /// (The index is broken so that the reads fail.)
+    #[test]
+    fn only_the_first_status_of_an_opening_waits() {
+        let test = "held_file::tests::only_the_first_status_of_an_opening_waits";
+        crate::network_stage::in_own_process(test, || {
+            const MANY: usize = 1_000_000;
+            let (git, location) = checkout("opening");
+            let index = location.git_directory.join("index");
+            let good = std::fs::read(&index).unwrap();
+            std::fs::write(&index, "no index").unwrap();
+            hold(&location, Some("HEAD"));
+            let looks = || {
+                FREE_AFTER.set(MANY);
+                let error = git.status_or_refusal(&location).unwrap_err();
+                assert!(crate::busy(&error).is_some_and(|busy| busy.reason.contains("HEAD")), "{error:#}");
+                MANY - FREE_AFTER.replace(usize::MAX)
+            };
+            let (first, second) = (looks(), looks());
+            assert_eq!(first - second, crate::native_patch::BUSY_PAUSES_MS.len(), "{first}, {second}");
+            git.wait_for_held_files_again(&location);
+            assert_eq!(looks(), first, "F5");
+            hold(&location, None);
+            std::fs::write(&index, good).unwrap();
+            assert!(git.status(&location).is_ok());
+            let _ = std::fs::remove_dir_all(location.worktree_path.unwrap());
+        });
     }
 
     /// A write begins when what it needs is free, and not before a second is over when it stays held.

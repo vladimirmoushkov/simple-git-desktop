@@ -586,6 +586,117 @@ int git_merge__bases_many(
 
 /* MERGE_HEAD handling */
 
+/*
+ * Simple Git Desktop: README.md, patch 112. The walk of a search stays, with
+ * the commits it has read; only their marks are cleared before the next one.
+ */
+struct git_merge_base_search {
+	git_repository *repo;
+	git_revwalk *walk;
+};
+
+/* With more commits than this a walk is not kept for the next search. */
+#define KEPT_COMMITS_MAX 1000000
+
+int git_merge_base_search_new(git_merge_base_search **out, git_repository *repo)
+{
+	git_merge_base_search *search;
+
+	GIT_ASSERT_ARG(out);
+	GIT_ASSERT_ARG(repo);
+
+	search = git__calloc(1, sizeof(*search));
+	GIT_ERROR_CHECK_ALLOC(search);
+
+	search->repo = repo;
+	*out = search;
+	return 0;
+}
+
+void git_merge_base_search_free(git_merge_base_search *search)
+{
+	if (!search)
+		return;
+
+	git_revwalk_free(search->walk);
+	git__free(search);
+}
+
+int git_merge_base_search_many(
+	git_oidarray *out,
+	git_merge_base_search *search,
+	size_t length,
+	const git_oid input_array[])
+{
+	git_vector others = GIT_VECTOR_INIT;
+	git_commit_list *result = NULL, *item;
+	git_commit_list_node *one, *commit;
+	git_array_oid_t array = GIT_ARRAY_INIT;
+	git_oid *id;
+	size_t i;
+	int error = -1;
+
+	GIT_ASSERT_ARG(out);
+	GIT_ASSERT_ARG(search);
+	GIT_ASSERT_ARG(input_array);
+
+	if (length < 2) {
+		git_error_set(GIT_ERROR_INVALID, "at least two commits are required to find an ancestor");
+		return -1;
+	}
+
+	if (!search->walk && git_revwalk_new(&search->walk, search->repo) < 0)
+		goto done;
+
+	if ((one = git_revwalk__commit_lookup(search->walk, &input_array[0])) == NULL)
+		goto done;
+
+	for (i = 1; i < length; i++) {
+		if ((commit = git_revwalk__commit_lookup(search->walk, &input_array[i])) == NULL ||
+		    git_vector_insert(&others, commit) < 0)
+			goto done;
+	}
+
+	if (git_merge__bases_many(&result, search->walk, one, &others, 0) < 0)
+		goto done;
+
+	for (item = result; item; item = item->next) {
+		if ((id = git_array_alloc(array)) == NULL)
+			goto done;
+
+		git_oid_cpy(id, &item->item->oid);
+	}
+
+	if (clear_commit_marks(one, ALL_FLAGS) < 0 ||
+	    clear_commit_marks_many(&others, ALL_FLAGS) < 0)
+		goto done;
+
+	if (!result) {
+		git_error_set(GIT_ERROR_MERGE, "no merge base found");
+		error = GIT_ENOTFOUND;
+		goto done;
+	}
+
+	git_oidarray__from_array(out, &array);
+	error = 0;
+
+done:
+	if (error < 0)
+		git_array_clear(array);
+
+	/* after a failure some marks may be left */
+	if (search->walk &&
+	    ((error < 0 && error != GIT_ENOTFOUND) ||
+	     search->walk->commits.size > KEPT_COMMITS_MAX)) {
+		git_revwalk_free(search->walk);
+		search->walk = NULL;
+	}
+
+	git_commit_list_free(&result);
+	git_vector_dispose(&others);
+	return error;
+}
+
 int git_repository_mergehead_foreach(
 	git_repository *repo,
 	git_repository_mergehead_foreach_cb cb,

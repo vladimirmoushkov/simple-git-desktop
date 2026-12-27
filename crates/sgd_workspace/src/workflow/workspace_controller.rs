@@ -35,8 +35,8 @@ use sgd_core::{
 
 use super::submodule_scan::SubmoduleScanEvent;
 use super::{
-    ChangesWorkflow, CheckoutWatch, HistoryWorkflow, StartupRead, StashEvent, StashWorkflow, SubmoduleScan,
-    SubmodulesEvent, SubmodulesWorkflow,
+    ChangesWorkflow, CheckoutWatch, HistoryEvent, HistoryWorkflow, StartupRead, StashEvent, StashWorkflow,
+    SubmoduleScan, SubmodulesEvent, SubmodulesWorkflow,
 };
 use crate::comparison::ComparisonService;
 use crate::operations::{OperationError, OperationEvent, OperationHandle, OperationOptions, OperationTracker};
@@ -145,7 +145,22 @@ fn list_submodules(
 type BusyReads = Arc<std::sync::Mutex<std::collections::VecDeque<String>>>;
 
 /// What the status row says of a busy reading that is planned again.
-const BUSY_IN_SHORT: &str = "Another program is using this repository. Reading again shortly.";
+pub(crate) const BUSY_IN_SHORT: &str = "Another program is using this repository. Reading again shortly.";
+
+/// For tests: which of the other readings find the repository busy next.
+#[derive(Clone, Default)]
+pub(crate) struct BusyReadings(Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+impl BusyReadings {
+    /// The answer of a busy repository if this reading of `what` is to find it so.
+    pub(crate) fn check(&self, what: &'static str) -> anyhow::Result<()> {
+        let mut planned = self.0.lock().expect("not poisoned");
+        let Some(at) = planned.iter().position(|planned| *planned == what) else { return Ok(()) };
+        planned.remove(at);
+        let reason = "the file of a branch is in use".into();
+        Err(anyhow::Error::new(sgd_core::Busy { operation: what.into(), reason }))
+    }
+}
 
 /// How long after a busy read the next one is made; the last one repeats. A program that only reads a file (a virus
 /// scanner) changes nothing, so no watcher would ask again.
@@ -167,6 +182,9 @@ struct BusyState {
     /// How many readings have been planned since everything was last read.
     asked: usize,
     timer: Option<(TimerHandle, Task<()>)>,
+    /// A reading beside the refresh's (History, the sync card, the composer) asked for another refresh: it reads again
+    /// when that is done.
+    readers: bool,
     /// The error that the status row shows for it.
     said: Option<String>,
 }
@@ -271,6 +289,10 @@ pub struct WorkspaceController {
     /// Like `busy_reads`, for the header's reading of the branches.
     busy_lists: std::sync::atomic::AtomicUsize,
     busy_remotes: std::sync::atomic::AtomicUsize,
+    /// For tests: how often the person has asked for a read.
+    asked_anew: usize,
+    /// For tests: the same for the other readings.
+    busy_readings: BusyReadings,
     window_active: bool,
     startup: Option<Arc<StartupRead>>,
     session: Option<Rc<WorkspaceSession>>,
@@ -306,11 +328,19 @@ impl WorkspaceController {
     ) -> Self {
         let comparisons = comparisons.unwrap_or_default();
         let changes = cx.new(|cx| ChangesWorkflow::new(comparisons.clone(), cx));
+        let busy_readings = BusyReadings::default();
         let history = {
             let operations = operations.clone();
             let comparisons = comparisons.clone();
-            cx.new(|cx| HistoryWorkflow::new(operations, comparisons, cx))
+            let busy_readings = busy_readings.clone();
+            cx.new(|cx| HistoryWorkflow::new(operations, comparisons, busy_readings, cx))
         };
+        cx.subscribe(&history, |this, _, event: &HistoryEvent, cx| {
+            if matches!(event, HistoryEvent::ReadBusy) {
+                this.read_again_later(cx);
+            }
+        })
+        .detach();
         let stashes = {
             let (operations, changes, comparisons) = (operations.clone(), changes.clone(), comparisons.clone());
             cx.new(|cx| StashWorkflow::new(operations, changes, comparisons, cx))
@@ -396,6 +426,8 @@ impl WorkspaceController {
             busy: BusyState::default(),
             busy_lists: Default::default(),
             busy_remotes: Default::default(),
+            asked_anew: 0,
+            busy_readings,
             window_active: true,
             startup: None,
             session: None,
@@ -507,6 +539,12 @@ impl WorkspaceController {
         reads.extend(reasons.iter().map(ToString::to_string));
     }
 
+    /// For tests: how often the person has asked for a read, which waits anew for a held file.
+    #[doc(hidden)]
+    pub fn asked_anew(&self) -> usize {
+        self.asked_anew
+    }
+
     /// For tests: how many of those reads have not been made.
     #[doc(hidden)]
     pub fn busy_reads_left(&self) -> usize {
@@ -540,7 +578,24 @@ impl WorkspaceController {
 
     /// Something shown is older than a reading that found the checkout busy.
     fn is_behind(&self) -> bool {
-        self.busy.status || self.busy.lists || self.busy.remotes
+        self.busy.status || self.busy.lists || self.busy.remotes || self.busy.readers
+    }
+
+    /// One of the other readings found the checkout busy and keeps what it shows: a refresh is planned as after a busy
+    /// one, and it reads again when that is done. Nothing is said in the status row.
+    pub fn read_again_later(&mut self, cx: &mut Context<Self>) {
+        self.busy.readers = true;
+        self.ask_again_later(cx);
+    }
+
+    /// For tests: the next reading of this kind finds the repository busy.
+    #[doc(hidden)]
+    pub fn find_reading_busy_next(&self, what: &'static str) {
+        self.busy_readings.0.lock().expect("not poisoned").push(what);
+    }
+
+    pub(crate) fn busy_readings(&self) -> BusyReadings {
+        self.busy_readings.clone()
     }
 
     /// Plans the next reading of a busy checkout, unless one is planned.
@@ -855,6 +910,9 @@ impl WorkspaceController {
         let ticket = self.refresh_ticket;
         self.generation += 1;
         if !background {
+            // the person asked: a file that stays held is waited for again
+            session.git.wait_for_held_files_again(&session.location);
+            self.asked_anew += 1;
             // F5 reads what can change without a commit ID changing (a push, a new branch) again.
             self.submodule_list.update(cx, |list, _| list.forget());
         }
@@ -973,7 +1031,12 @@ impl WorkspaceController {
         }
         self.baseline = baseline;
         self.busy.status = false;
+        // (the other readings ask again if they still have to: until then the waits go on growing)
+        let (asked, waited) = (self.busy.asked, std::mem::take(&mut self.busy.readers));
         self.settle_busy(cx);
+        if waited {
+            self.busy.asked = asked;
+        }
         let changes_view = self.view == WorkspaceView::Changes;
         let current = self.changes.read(cx).unstaged().clone();
         self.submodule_list.update(cx, |list, cx| list.apply(next.clone(), entries, current, cx));

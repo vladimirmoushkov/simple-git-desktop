@@ -4,15 +4,18 @@
 
 ### Added
 
+- Where `HEAD` spells the current branch in other capitals than the branch is stored in, the branch list offers to switch to it, which puts that right.
+- While another program uses the repository, History, the sync card and the last commit under the message keep what they showed and are read again by themselves.
 - A worktree whose creation was interrupted shows as "Unfinished" in the list of worktrees, also when Git's own list does not have it, with "Remove what is left…". It names the folder, the branch, which stays, and the files that would be lost. Its branch does not open it.
 - A folder that an interrupted removal left, and that may hold work, is listed as "Left behind" with a button that opens it.
 - A push, and "Rewrite remote branch", that left out large files, as `lfs.allowincompletepush` allows, say which.
 - A narrow status row says in short what has to be acted on, such as "Conflicts in 2 files" or "2 files left as is"; the tooltip has the whole notice.
 - While Git LFS files are downloaded for a switch, a new worktree or "Download LFS files", you can stage, commit, make a branch and fetch. Applying a stash leaves New branch and Fetch free, a merge or a cherry-pick Fetch; the others say why they wait.
-- Push uploads new Git LFS files first, without the git-lfs program, where no `pre-push` hook calls git-lfs. The status row shows how far it is and offers Cancel. No branch moves on the server until every file is there; when one can't be sent, nothing is pushed and the message names it. A remote that is a folder on this computer or a network disk gets them into its own Git LFS store, before its branch moves. Before, such a push was refused. Still refused: `lfs.locksverify` with a server.
+- Push uploads new Git LFS files first, without the git-lfs program, where no `pre-push` hook calls git-lfs. The status row shows how far it is and offers Cancel. No branch moves on the server until every file is there; when one can't be sent, nothing is pushed and the message names it. A remote that is a folder on this computer or a network disk gets them into its own Git LFS store, before its branch moves. Before, such a push was refused. With `lfs.locksverify` the server is asked first, and a push that changes a file somebody else has locked is refused by name.
 - With an SSH remote the Git LFS files need no second sign-in where the server gives one over SSH (`git-lfs-authenticate`). Your own ssh program is asked, for downloads and pushes. A server without it is asked over HTTPS, as before.
 - "Download LFS files" in the sync menu, and as a button in the status row while files have only their Git LFS pointer. In a narrow status row its result is said in short, such as "1 not downloaded".
 - A submodule can be added in a sparse checkout with the built-in engine. When its folder or `.gitmodules` is outside, this is said before anything is downloaded.
+- A submodule can be removed in a sparse checkout with the built-in engine, also one that is outside it.
 - A new worktree can be made in a sparse checkout with the built-in engine: it leaves out the same files, and large files outside are not downloaded. `extensions.worktreeConfig` is followed too. Before, both were refused.
 - A new worktree and a submodule get their Git LFS files, without the git-lfs program, with progress and Cancel. They are downloaded before the worktree or its branch is made; when a file can't be had, no worktree is made, and a submodule that was there stays as it was.
 - In a repository that a group shares (`core.sharedRepository`), the Git LFS files that the app stores or downloads can be used by the group too.
@@ -58,6 +61,7 @@
 - Cloning a repository with many tags is quicker with the built-in engine.
 - A clone or fetch from a folder reads each commit and folder of the history once before it starts, so one with many branches is quicker. A damaged object there is named in the message, and a good second copy of it is used.
 - Staging a file, a small commit, a small switch and a small merge are a little quicker with the built-in engine in a large repository: each about 0.02 s with 100,000 files.
+- Staging or unstaging one file, staging single lines and a small commit are a little faster once more with the built-in engine in a very large repository.
 - A small push from a repository with many tags is quicker with the built-in engine: 0.03 s instead of 0.18 with 20,000 tags.
 - A push with the built-in engine to a repository that has many tags or branches on different commits is much faster: into a local folder with 20,000 tags, one commit takes 0.8 s instead of 3.9 (Git: 0.7).
 - A push of many changed files to a repository in a folder is quicker with the built-in engine: its pack is taken in by several threads there, as with a fetch. `pack.threads` is followed.
@@ -85,6 +89,7 @@
 - The index of a large repository is read faster: its checksum is made while the entries are read (100,000 files: 47 to 35 ms, in a SHA-256 repository 62 to 35). An index with a wrong checksum is refused as before.
 - When a switch, merge or cherry-pick is refused because an object cannot be read, the message says whether its file is damaged, or which file or folder cannot be opened. Before, it said that the object is not in the repository.
 - Opening a repository with a long configuration is faster, as it is read once less (settings for 2,000 branches: 40 to 25 ms).
+- Switching branches and committing copy a long configuration no more while they read it.
 - A merge in a large repository is faster: the index is read once less (100,000 files: 386 to 331 ms).
 - A commit of very many new files is faster (20,000 files: 237 to 90 ms). When the object of a staged file is missing or of the wrong type, the commit is refused as before, but now no object is left behind and the message names the whole path. An object that is missing from a folder with no change since the last commit does not stop the commit.
 - A conflict in a file that the last commit does not have cannot be unstaged any more, as with Git: the conflict was gone without a word.
@@ -132,8 +137,21 @@
 
 ### Fixed
 
+- A submodule whose folder is reached through a link is refused, as with Git, and nothing is changed. This is so for initializing, checking out the recorded or the latest commit, taking over the address, adding and removing; the list shows such a submodule as not initialized.
+- Staging a file whose content was stored before keeps that content when Git clears old data away at the same moment (`git gc`, `git prune`), as Git's own staging does. Before, the staging could be refused, or say that it was done while the content was gone from the repository; the file itself was never touched.
+- A right click on a file of the other list offers Stage or Unstage for that file, not the other verb greyed out.
+- A merge of two branches that were merged into each other many times reads each commit once, and no longer again for each of their common ancestors.
+- A push no longer reads the whole old history of the server's branches before it sees which commits are new. A commit in that old part that is missing or damaged here no longer stops the push, as with Git.
+- A push into a folder no longer lists all branches of the folder a second time at its end.
 - Renaming a branch to other capitals (`Topic` to `topic`) works on Windows and macOS. It was refused, and with a letter beyond ASCII (`Ét` to `ét`) it could say that it was done while the name and its reflog were gone.
 - On macOS, a branch that another program stored with an accent in two pieces can be renamed to the usual spelling. It was refused with "already exists" although there was no other branch.
+- Of two worktrees whose folders differ only in capitals (`wt` and `WT`, with `core.ignorecase` on), removing, moving, locking or unlocking one no longer takes the other.
+- On Windows and macOS, a branch that was checked out under other capitals (`topic` for `Topic`) counts as in use: it can no longer be deleted or checked out a second time, and a rename takes the worktree along.
+- On Windows and macOS, a commit, a new branch or a renamed one no longer makes a second branch (`topic`) in the place of one that is stored as `Topic`, whose commits it would hide. The message says which name to use.
+- On Windows and macOS, the lists show a branch as checked out also where HEAD has its name in other capitals.
+- A worktree that is not removed because a submodule has its only repository in it: the message now says how many commits and stashes would be lost.
+- On Windows and macOS, a remote that differs from another one only in capitals (`Origin` beside `origin`) is no longer added: both would write the same branches, and a fetch of one could remove those of the other.
+- On Windows and macOS, a push into a local folder no longer makes a branch (`topic`) in the place of one that is stored there as `Topic`.
 - Of two branches whose names differ only in capitals, deleting or renaming one no longer touches the other on Windows and macOS.
 - When a branch or tag was renamed on the server so that only its capitals changed (`Topic` to `topic`), a fetch that prunes no longer loses it on Windows and macOS. The remote branch was missing until the next fetch, or, in a folder (`Feature/x`), every fetch failed. A repository in that state is put right by the next fetch.
 - A fetch that prunes no longer deletes a remote branch that another program has updated in the meantime.
@@ -147,7 +165,8 @@
 - What the removal of a submodule left in the Git folder, because the app was stopped while it deleted, is deleted by the next removal once the first one was recorded. Before, it stayed there.
 - With the built-in engine, after a moment in which another program held the file `packed-refs`, branches and tags could be missing from the lists until that file changed or the app had left the repository alone for half a minute. They were only not shown: nothing was lost. The file is read again now, and while it is held, the message says so each time.
 - Windows: with the built-in engine, a branch no longer disappears from the lists while another program holds its file: the last list stays, and the message names the file.
-- Windows: with the built-in engine, an operation waits up to a second for a file of the Git folder that another program holds for a moment, such as a virus scanner: the list of branches, a branch, `HEAD`, the configuration or the index. Some of them failed at once. A read, such as a refresh, waits a second at most in all, also when it needs the file more than once. A file that stays held is named, as before.
+- Windows: with the built-in engine, the commits to push, to pull and not yet published are no longer wrong for a moment when another program holds the file of the upstream: the branch looked as if it had none. History and these lists wait for the file, up to a second, and name one that stays held.
+- Windows: with the built-in engine, an operation waits up to a second for a file of the Git folder that another program holds for a moment, such as a virus scanner: the list of branches, a branch, `HEAD`, the configuration or the index. Some of them failed at once. A read, such as a refresh, waits a second at most in all, also when it needs the file more than once. Reads that follow within five seconds, such as those of one opening, do not wait for the same file again. A file that stays held is named, as before.
 - Windows: while another program keeps the index or `packed-refs` open, a repository opens with its branch and without changes, and says why. A refresh at such a moment leaves the lists as they were.
 - While another program is using the repository, the lists stay as they are and the app reads again by itself after a few seconds, until it succeeds.
 - macOS: with the built-in engine, "Another program is using this repository" no longer stays when no program does. macOS can keep the name of a lock file after two programs wanted it at the same moment, and then Git and the app were refused until the file was replaced. The app proves that nobody holds the lock, clears the name and tries once more.
@@ -159,6 +178,8 @@
 - SSH with the built-in engine: a setting with a value that OpenSSH refuses (`Port abc`, `IdentitiesOnly maybe`, a setting without a value) is refused with the file, the line and the setting's name; it was passed over before. `Port` takes the name of a service as well (on Windows a number only).
 - SSH with the built-in engine reads `Include` in your SSH settings as OpenSSH does: patterns with `[...]`, hidden files, the order of the files. Where OpenSSH stops (a file that cannot be read, or that includes itself), the app says so with the file and the line; it went on without those settings before.
 - Merge with the built-in engine, where two histories were merged into each other many times (hundreds): the app could close before.
+- Merge with the built-in engine, where two histories were merged into each other: the settings and the attributes files count as they are when the merge begins, for all of its steps. A change in between could count for a part of them.
+- Committing, staging and merging with the built-in engine in a repository with many packs: the folder of the packs is not listed again for each object that is written.
 - A repository with very deep folders (more than 2,048 inside each other, the most that Git reads) is refused with a message where the folders have to be read; the app could close before. Its index can still be read and staged to.
 - An index of version 4 with a path of more than 4,095 bytes is no longer called damaged: the message says what is in the way and the command that helps.
 - When the disk is full, the app says so ("No space left on device") also where it said "no error".
@@ -224,6 +245,7 @@
 - With the built-in engine, a new repository, a clone and a submodule take from your own template folder (`init.templateDir`, `GIT_TEMPLATE_DIR`) what Git takes: folders without files too, no names that begin with a dot, and execute permission wherever the template gives it to anybody. A template file that cannot be read is named, and no half of a repository is left. "Initialize" in a folder that is a repository already adds the template files it lacks.
 - With the built-in engine, a new repository no longer gets the sample hooks of a Git that happens to be installed.
 - Cherry-pick with the built-in engine records the message as Git does: blanks and Windows line ends stay where `commit.cleanup` keeps them, a commit without a message can be picked, and with `commit.cleanup=scissors` a pick that stopped can be continued.
+- Cherry-pick with the built-in engine asks `commit.cleanup` once, before the first commit, as Git does. What a hook changes in the settings counts for the next cherry-pick.
 - With the built-in engine, a fetch or pull that stops at a lock file, such as one that a killed program left, says that the file exists and what to do. The message ended where the reason belongs.
 - Removing a submodule with the built-in engine reads every tracked file before it is deleted. An edit of the same size, made in the same instant in which Git had written the file, was not counted among the changes that would be lost.
 - On Windows and macOS, Changes no longer shows a tracked file as deleted when the disk has its name with another capital of an accented letter (`É.txt` in the repository, `é.txt` on the disk): it is compared and staged as Git does, and the disk's name is listed as new, also as Git does.

@@ -636,8 +636,20 @@ fn new_worktree_lock_move_unlock_and_delete_with_real_git(cx: &mut TestAppContex
     );
     assert_eq!(name_of(Path::new(confirm.read_with(cx, |d, _| d.target.clone()).unwrap().as_ref())), "wt-one");
     assert!(pump(cx, |cx| confirm.read_with(cx, |d, _| d.is_checked())));
+    // The removal counts first what submodules would lose, so the window's Cancel is offered for it.
+    let cancellable = Rc::new(std::cell::Cell::new(None));
+    let seen = cancellable.clone();
+    cx.update(|cx| {
+        cx.observe(&header.operations, move |operations, cx| {
+            if let Some(operation) = operations.read(cx).current().filter(|op| op.is_running()) {
+                seen.set(seen.get().or(Some(operation.can_cancel())));
+            }
+        })
+        .detach();
+    });
     header.accept(cx, &confirm);
     header.settle(cx);
+    assert_eq!(cancellable.get(), Some(true));
     assert!(!moved.exists());
     assert!(!cli(&main, &["worktree", "list"]).contains("wt-one"));
 }
@@ -1716,6 +1728,95 @@ fn later(cx: &mut TestAppContext, header: &Header, seconds: u64) {
     header.settle(cx);
 }
 
+/// Whether this program runs where names that differ only in capitals are one, as on the disks of Windows and macOS.
+/// On Linux `row` is run once more in such a folder (`sgd_core`'s `one_name.c`), and false is answered here.
+fn on_a_disk_that_ignores_capitals(row: &str) -> bool {
+    if !cfg!(target_os = "linux") || std::env::var_os("SGD_ONE_NAME").is_some() {
+        return true;
+    }
+    let sandbox = Sandbox::new("one-name");
+    let library = sandbox.path(&["one_name.so"]);
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sgd_core/tests/common/one_name.c");
+    let mut compiler = std::process::Command::new("cc");
+    compiler.args(["-shared", "-fPIC", "-w", "-o"]).arg(&library).arg(source).arg("-ldl");
+    let built = compiler.output().expect("a C compiler builds the disk that ignores capitals");
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let place = sandbox.path(&["disk"]);
+    std::fs::create_dir_all(&place).unwrap();
+    let mut program = std::process::Command::new(std::env::current_exe().expect("this program"));
+    program.env("LD_PRELOAD", &library).env("SGD_ONE_NAME", &place).env("TMPDIR", &place);
+    let output = program.args(["--exact", row, "--nocapture"]).output().expect("start this program again");
+    let said = String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned();
+    assert!(output.status.success() && said.contains("test result: ok. 1 passed"), "{said}");
+    false
+}
+
+/// `HEAD` says `topic` for the packed branch `Topic`: the core refuses a commit until HEAD has the stored name, so the
+/// current entry of the branch list keeps its switch, and only that one.
+#[gpui::test]
+fn a_current_branch_that_head_spells_otherwise_can_be_switched_to(cx: &mut TestAppContext) {
+    if !on_a_disk_that_ignores_capitals("a_current_branch_that_head_spells_otherwise_can_be_switched_to") {
+        return;
+    }
+    let sandbox = Sandbox::new("spelled");
+    let main = init(&sandbox, "spelled");
+    cli(&main, &["switch", "--quiet", "-c", "Topic"]);
+    commit(&sandbox, &main, "topic.txt", "topic\n", "On Topic");
+    cli(&main, &["pack-refs", "--all", "--prune"]);
+    std::fs::write(main.join(".git").join("HEAD"), "ref: refs/heads/topic\n").unwrap();
+    std::fs::write(main.join("staged.txt"), "staged\n").unwrap();
+    cli(&main, &["add", "staged.txt"]);
+    let (header, _git) = Header::opened_on(cx, &main, true);
+    // (Git itself cannot resolve the HEAD written above: the branch is named by its stored name)
+    let at = || cli(&main, &["rev-parse", "refs/heads/Topic"]);
+    let tip = at();
+    let composer = header.shell.read_with(cx, |shell, _| shell.composer().clone());
+    composer.update(cx, |composer, cx| composer.set_message("Under the stored name", cx));
+    header.settle(cx);
+
+    assert!(header.execute(cx, changes_commands::COMMIT));
+    header.settle(cx);
+    assert!(header.error_details(cx).contains("switch to 'Topic' first"), "{}", header.error_details(cx));
+    assert_eq!(at(), tip);
+    cx.update_entity(&header.operations, |operations, cx| operations.dismiss_error(cx));
+
+    let row = header.branch_row(cx, "Topic");
+    assert!(row.item.is_current && row.head_spells_it_otherwise);
+    assert_eq!(row.item.tags, ["Current"]);
+    assert!(row.item.actions.is_empty());
+    assert_eq!(header.branch_rows(cx).len(), 2);
+    let selector = header.title.read_with(cx, |title, _| title.branch_selector().clone());
+    cx.update(|cx| SelectorViewModel::accept(&selector, Some(row), cx));
+    header.settle(cx);
+    assert!(!header.has_error(cx), "{}", header.error_details(cx));
+    assert_eq!(std::fs::read_to_string(main.join(".git").join("HEAD")).unwrap(), "ref: refs/heads/Topic\n");
+    let row = header.branch_row(cx, "Topic");
+    assert!(row.item.is_current && !row.head_spells_it_otherwise);
+
+    assert!(header.execute(cx, changes_commands::COMMIT));
+    header.settle(cx);
+    assert!(!header.has_error(cx), "{}", header.error_details(cx));
+    assert_ne!(at(), tip);
+}
+
+/// Only a read that the person asks for waits anew for a held file: not the readings that the app plans itself.
+#[gpui::test]
+fn only_f5_waits_anew_for_a_held_file(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("asked-anew");
+    let main = init(&sandbox, "asked-anew");
+    let header = Header::opened(cx, &main);
+    let asked = |cx: &mut TestAppContext| header.controller.read_with(cx, |c, _| c.asked_anew());
+    let before = asked(cx);
+    header.controller.read_with(cx, |controller, _| controller.find_busy_next(&[RACE]));
+    header.controller.update(cx, |controller, cx| controller.refresh(false, cx));
+    header.settle(cx);
+    assert_eq!(asked(cx), before + 1);
+    later(cx, &header, 2);
+    assert_eq!(header.controller.read_with(cx, |c, _| c.busy_reads_left()), 0);
+    assert!(!header.has_error(cx), "{}", header.error_details(cx));
+    assert_eq!(asked(cx), before + 1);
+}
+
 /// A program that only reads a file changes nothing, so no watcher says that it is free again.
 #[gpui::test]
 fn a_busy_checkout_is_read_again_without_a_change_or_a_click(cx: &mut TestAppContext) {
@@ -1956,7 +2057,7 @@ fn an_upload_before_a_push_can_be_cancelled_and_nothing_is_pushed(cx: &mut TestA
 
 /// The id of a process that has ended.
 fn ended_process() -> u32 {
-    let mut child = std::process::Command::new("git")
+    let mut child = std::process::Command::new(common::git_executable())
         .arg("--version")
         .stdout(std::process::Stdio::null())
         .spawn()

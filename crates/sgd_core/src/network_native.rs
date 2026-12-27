@@ -23,7 +23,7 @@ use crate::connectivity::Lost;
 use crate::model::{RemoteRewrite, RepositoryLocation};
 use crate::native_write::commit::transaction_line;
 use crate::native_write::config_text::ConfigEdit;
-use crate::native_write::guards::{UseKind, UsesOf, folder_of, used_branches, uses_of};
+use crate::native_write::guards::{UseKind, UsesOf, folder_of, used_branches};
 use crate::native_write::hooks::{HookSet, RefTransaction, Strength};
 use crate::native_write::init::{Made, check_formats};
 use crate::native_write::lock_held;
@@ -1228,7 +1228,7 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                 Some(used) => used,
                 None => used.insert(used_branches(&self.repo, true, UsesOf::Branch)?),
             };
-            let mut uses = uses_of(used, branch);
+            let mut uses = used.of(branch)?;
             if self.action.is_some() {
                 // Git's pull passes --update-head-ok and goes on after "fetch updated the current branch head"
                 uses.retain(|found| found.kind == UseKind::CheckedOut);
@@ -1556,7 +1556,7 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                             .as_ref()
                             .filter(|_| moves)
                             .and_then(|target| target.denies(&dst, old.is_some()))
-                            .map(|why| remote_rejected(&display, &src, &dst, why))
+                            .map(|why| remote_rejected(&display, &src, &dst, &why))
                     };
                     if branch_rejected.is_some() {
                         refspecs.clear();
@@ -1608,7 +1608,7 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                     let name = update.dst_refname().unwrap_or("");
                     let is_listed = !update.src().is_zero();
                     if let Some(why) = local_target.as_ref().and_then(|target| target.denies(name, is_listed)) {
-                        *rejection.borrow_mut() = Some(remote_rejected(&display, &src, name, why));
+                        *rejection.borrow_mut() = Some(remote_rejected(&display, &src, name, &why));
                         return Err(git2::Error::from_str("denied by the remote's worktrees"));
                     }
                 }
@@ -1627,26 +1627,19 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                 // Git LFS: pointers go out only when something uploads their content
                 if crate::lfs::hook::missing(self.git, &self.repo, &hooks.borrow()).is_some() {
                     let values: Vec<(Oid, Oid)> = updates.iter().map(|update| (update.src(), update.dst())).collect();
-                    let error = match crate::lfs::outgoing::pointers(&self.repo, remote_name, &values, self.cancel) {
-                        // (nothing but the pointers of the new commits was read so far, and mostly there are none)
-                        Ok(found) if found.is_empty() => None,
-                        Ok(found) => {
-                            let moved = || updates.iter().filter(|update| !update.dst().is_zero());
-                            let reference = moved().find_map(|update| update.dst_refname().ok());
-                            let tip = moved().map(|update| self.commit_of(update.dst())).next();
-                            let pushes = crate::lfs::upload::Pushes {
-                                remote: remote_name,
-                                address: &url,
-                                tip: tip.unwrap_or_else(|| updates[0].dst()),
-                                profile,
-                                key: link.signed_in_with(),
-                                reference,
-                            };
-                            let (repo, config) = (&self.repo, &self.config);
-                            uploads.look(self.git, repo, config, found, &pushes, self.cancel).err()
-                        }
-                        Err(error) => Some(error),
-                    };
+                    let moved = || updates.iter().filter(|update| !update.dst().is_zero());
+                    let error = moved().map(|update| self.commit_of(update.dst())).next().and_then(|tip| {
+                        let pushes = crate::lfs::upload::Pushes {
+                            remote: remote_name,
+                            updates: &values,
+                            address: &url,
+                            tip,
+                            profile,
+                            key: link.signed_in_with(),
+                            reference: moved().find_map(|update| update.dst_refname().ok()),
+                        };
+                        uploads.look(self.git, &self.repo, &self.config, &pushes, self.cancel).err()
+                    });
                     if let Some(error) = error {
                         let cancelled = crate::cancel::is_cancelled(&error);
                         *rejection.borrow_mut() = Some(error);
@@ -2171,6 +2164,7 @@ impl Git {
         engine.action = Some(format!("pull{} --ff-only --no-rebase", if tracked { " --progress" } else { "" }));
         // Git compares the branch before and after its fetch (a fetch into the checked-out branch, or another program
         // moving it, is "fetch updated the current branch head"); this engine does not go on in that case
+        crate::ref_store::refs::HeadState::read_to_write(&engine.repo)?;
         let tip_before = engine.repo.head().ok().and_then(|head| head.target());
         engine.fetch(None, profiles)?;
         let notes = engine.notices.take();

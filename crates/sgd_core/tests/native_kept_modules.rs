@@ -372,3 +372,58 @@ fn no_message_sends_the_person_to_a_command_that_deletes_it() {
         }
     }
 }
+
+/// The refusal says how much would be lost, in the submodules of submodules too; what cannot be counted is never "nothing".
+#[test]
+fn the_refusal_counts_what_would_be_lost() {
+    let refused = |prepare: &dyn Fn(&Sandbox, &Made)| {
+        let sb = Sandbox::new("kept_modules_count");
+        let made = made(&sb);
+        prepare(&sb, &made);
+        std::fs::remove_dir_all(&made.folder).unwrap();
+        let error = native().remove_worktree(&location(&made.dir), &made.tree()).unwrap_err();
+        made.is_named(&format!("{error:#}"));
+        assert!(made.has_the_commit_in(&made.repository));
+        format!("{error:#}")
+    };
+    let one = refused(&|_, _| {});
+    assert!(one.contains("1 commit that no remote branch has"), "{one}");
+    assert!(!one.contains("stash that") && one.contains("as far as the last fetch tells"), "{one}");
+
+    let stash = refused(&|_, made| {
+        write(&made.folder.join(NAME), "new.txt", "changed\n");
+        git_ok(&made.folder.join(NAME), &["stash", "-q"]);
+    });
+    assert!(stash.contains("1 commit that no remote branch has and 1 stash"), "{stash}");
+
+    let nothing = refused(&|_, made| {
+        let inside = made.folder.join(NAME);
+        git_ok(&inside, &["update-ref", "refs/remotes/origin/more", "HEAD"]);
+    });
+    assert!(nothing.contains("Every commit there is on a remote branch"), "{nothing}");
+
+    let nested = refused(&|sb, made| {
+        let inner = made.repository.join("modules/inner");
+        std::fs::create_dir_all(inner.parent().unwrap()).unwrap();
+        let from = repository(sb, "inner");
+        git_ok(&from, &["clone", "-q", "--bare", ".", inner.to_str().unwrap()]);
+    });
+    assert!(nested.contains("2 commits that no remote branch has"), "{nested}");
+
+    let damaged = refused(&|_, made| {
+        std::fs::write(made.repository.join("refs/heads/broken"), "no id\n").unwrap();
+    });
+    assert!(damaged.contains("could not be counted") && !damaged.contains("Every commit"), "{damaged}");
+}
+
+/// Cancelled while it counts: nothing is deleted.
+#[test]
+fn a_cancelled_count_deletes_nothing() {
+    let sb = Sandbox::new("kept_modules_cancel");
+    let made = made(&sb);
+    std::fs::remove_dir_all(&made.folder).unwrap();
+    let cancel = Cancel::new();
+    cancel.cancel();
+    native().remove_worktree_with_cancel(&location(&made.dir), &made.tree(), 0, &cancel).unwrap_err();
+    assert!(made.has_the_commit_in(&made.repository));
+}

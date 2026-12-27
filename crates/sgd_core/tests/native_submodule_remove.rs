@@ -8,7 +8,7 @@ mod common;
 mod support;
 
 use sgd_core::native_write::set_failpoint;
-use sgd_core::{Git, HalfMadeKind, HalfMadeRefusal, half_made_refusal};
+use sgd_core::{Cancel, Git, HalfMadeKind, HalfMadeRefusal, half_made_refusal};
 use std::path::{Path, PathBuf};
 use support::*;
 
@@ -43,7 +43,6 @@ const SETTINGS: &str = "[protocol \"file\"]\n\tallow = always\n[maintenance]\n\t
 
 /// Deletes `folder`. On a network disk a file that somebody has open stays in it under another name (`.nfs...`) until it is
 /// closed, and each Git that another test starts at that moment has this program's open files for an instant.
-#[cfg(unix)]
 fn clear(folder: &Path) {
     let begun = std::time::Instant::now();
     while let Err(error) = std::fs::remove_dir_all(folder) {
@@ -445,29 +444,240 @@ fn what_is_there_beside_a_sparse_checkout_is_counted_by_its_content() {
     assert_eq!(count(), 1);
 }
 
-/// Removing does not know the sparse rules yet, and adding refuses what is outside them: by name, with every byte as it was.
-/// `git sparse-checkout set` puts the setting into the worktree's own file. After `disable` both work everywhere, with
-/// `core.sparseCheckoutCone` still on too. (native_sparse_writes compares what is added inside with Git's.)
+/// Adding refuses what is outside the sparse checkout by name, with every byte as it was. `git sparse-checkout set` puts the
+/// setting into the worktree's own file. After `disable` it works everywhere, with `core.sparseCheckoutCone` still on too.
+/// (native_sparse_writes compares what is added inside with Git's.)
 #[test]
-fn in_a_sparse_checkout_removing_and_adding_outside_are_refused() {
+fn in_a_sparse_checkout_adding_outside_is_refused() {
     let t = twins("sub_remove_sparse", |_| {});
     let inner = address(&t.sb.path("inner"));
     let add = |path: &str| {
         let git = native();
-        git.add_submodule(&location(&t.ours), &inner, path, None, None, &sgd_core::Cancel::new())
+        git.add_submodule(&location(&t.ours), &inner, path, None, None, &Cancel::new())
     };
     git_ok(&t.ours, &["sparse-checkout", "set", "--cone", "libs"]);
-    refused(&t.ours, "removing", "core.sparseCheckout", || native().remove_submodule(&location(&t.ours), PATH, 100));
     refused(&t.ours, "adding outside", "'fresh' is outside the sparse checkout", || add("fresh"));
     add("libs/fresh").expect("added inside");
-    refused(&t.ours, "removing what was added", "core.sparseCheckout", || {
-        native().remove_submodule(&location(&t.ours), "libs/fresh", 100)
-    });
 
     git_ok(&t.ours, &["sparse-checkout", "disable"]);
     git_ok(&t.ours, &["config", "--worktree", "core.sparseCheckoutCone", "true"]);
     remove(&native(), &t.ours, PATH).expect("removed");
     add("fresh").expect("added");
+}
+
+/// A submodule outside the sparse checkout is removed whole, as Git does with `rm --sparse`; without it Git empties the folder
+/// and then refuses.
+#[test]
+fn in_a_sparse_checkout_a_removed_submodule_leaves_what_git_leaves() {
+    type Step = fn(&Path);
+    let cone = |dir: &Path, folder: &str| drop(git_ok(dir, &["sparse-checkout", "set", "--cone", folder]));
+    let cases: [(&str, &str, bool, Step); 9] = [
+        ("inside", PATH, true, |_| {}),
+        ("at the top of a cone", "other", true, |_| {}),
+        ("outside", PATH, false, |_| {}),
+        ("outside, edited, untracked and with new commits", PATH, false, |dir| {
+            let sub = dir.join(PATH);
+            write(&sub, "new.txt", "new\n");
+            commit_all(&sub, T0 + 9);
+            write(&sub, "o.txt", "edited\n");
+            write(&sub.join("deep/inner"), "untracked.txt", "x\n");
+        }),
+        ("outside, not checked out", PATH, false, |dir| {
+            git_ok(dir, &["submodule", "--quiet", "deinit", "--force", PATH]);
+        }),
+        ("outside, its folder gone", PATH, false, |dir| std::fs::remove_dir_all(dir.join("libs")).unwrap()),
+        ("outside, with its own sparse checkout", PATH, false, |dir| {
+            git_ok(&dir.join(PATH), &["sparse-checkout", "set", "--no-cone", "/.gitignore", "/.gitmodules", "/deep/"]);
+        }),
+        ("outside by lines", PATH, false, |dir| {
+            git_ok(dir, &["sparse-checkout", "set", "--no-cone", "/*", "!/libs/"]);
+        }),
+        ("another file outside is there and edited", PATH, true, |dir| {
+            git_ok(dir, &["sparse-checkout", "set", "--no-cone", "/libs/", "/other", "/.gitmodules"]);
+            write(dir, "a.txt", "mine\n");
+        }),
+    ];
+    for (label, path, inside, before) in cases {
+        let t = twins("sub_remove_in_sparse", |dir| {
+            cone(dir, if inside { "libs" } else { "elsewhere" });
+            before(dir);
+        });
+        git_ok(&t.git, &["submodule", "--quiet", "deinit", "--force", "--", path]);
+        let plain = git_try(&t.git, &["rm", "--quiet", "--", path]);
+        if !plain.ok() {
+            assert!(plain.text().contains("outside of your sparse-checkout"), "{label}: {}", plain.text());
+            git_ok(&t.git, &["rm", "--quiet", "--sparse", "--", path]);
+        }
+        println!("{label}: git rm {}", if plain.ok() { "does it" } else { "wants --sparse" });
+        let notes = remove(&native(), &t.ours, path).unwrap_or_else(|error| panic!("{label}: {error:#}"));
+        assert_eq!(notes, Vec::<String>::new(), "{label}");
+        assert_lines(&state(&t.ours, &t.ours.join(".git")), &state(&t.git, &t.git.join(".git")), label);
+        let flags = |dir: &Path| git_ok(dir, &["ls-files", "-t"]);
+        assert_eq!(flags(&t.ours), flags(&t.git), "{label}");
+        git_ok(&t.ours, &["fsck", "--strict"]);
+    }
+}
+
+/// The section could not be taken out of a `.gitmodules` that is outside. Git empties the folder first and then refuses.
+#[test]
+fn with_gitmodules_outside_nothing_is_removed() {
+    for left_out in [false, true] {
+        let t = twins("sub_remove_modules_outside", |dir| {
+            git_ok(dir, &["sparse-checkout", "set", "--no-cone", "/libs/"]);
+        });
+        assert!(!t.ours.join(".gitmodules").exists(), "the premise");
+        if !left_out {
+            let text = git_ok(&t.ours, &["show", "HEAD:.gitmodules"]);
+            std::fs::write(t.ours.join(".gitmodules"), text).unwrap();
+        }
+        refused(&t.ours, "outside", ".gitmodules is outside the sparse checkout", || {
+            native().remove_submodule(&location(&t.ours), PATH, 100)
+        });
+    }
+}
+
+/// A number of changes that was confirmed counts outside as inside, in a submodule of the submodule too.
+#[test]
+fn more_changes_than_were_confirmed_stop_the_removal_outside_too() {
+    let t = twins("sub_remove_count_outside", |_| {});
+    git_ok(&t.ours, &["sparse-checkout", "set", "--cone", "elsewhere"]);
+    write(&t.ours.join(PATH), "o.txt", "edited\n");
+    write(&t.ours.join(PATH).join("deep/inner"), "i.txt", "edited\n");
+    let remove = |confirmed| native().remove_submodule(&location(&t.ours), PATH, confirmed);
+    refused(&t.ours, "one more, deep inside", "changed since you confirmed: 2 files", || remove(1));
+    remove(2).unwrap();
+    assert!(!t.ours.join(PATH).exists());
+}
+
+/// A commit and a stash of its own in the submodule at `sub`.
+fn work_in(sub: &Path) -> String {
+    git_ok(sub, &["config", "user.name", COMMITTER.0]);
+    git_ok(sub, &["config", "user.email", COMMITTER.1]);
+    write(sub, "mine.txt", "mine\n");
+    commit_all(sub, T0 + 9);
+    write(sub, "mine.txt", "stashed\n");
+    git_dated_ok(sub, T0 + 10, &["stash", "push", "-q"]);
+    head_id(sub)
+}
+
+/// The submodule's own repository goes with its folder: refused, and the way out that needs no Git keeps all of it.
+#[test]
+fn a_repository_in_the_submodules_own_folder_is_never_deleted() {
+    let t = twins("sub_remove_own_folder", |_| {});
+    let sub = t.ours.join(PATH);
+    let id = work_in(&sub);
+    std::fs::remove_file(sub.join(".git")).unwrap();
+    copy(&t.ours.join(".git/modules/first"), &sub.join(".git"));
+    git_ok(&sub.join(".git"), &["config", "--file", "config", "--unset", "core.worktree"]);
+    clear(&t.ours.join(".git/modules/first"));
+    let holds_all = |sub: &Path| {
+        assert_eq!(git_ok(sub, &["rev-parse", "HEAD"]).trim(), id);
+        assert_eq!(git_ok(sub, &["show", "stash@{0}:mine.txt"]), "stashed\n");
+        assert_eq!(git_ok(sub, &["show", "HEAD:mine.txt"]), "mine\n");
+    };
+    let word = "Move the folder libs/one to a place outside this repository";
+    refused(&t.ours, "removing", word, || native().remove_submodule(&location(&t.ours), PATH, 100));
+    let asked = native().stays_with_submodule(&location(&t.ours), PATH, 10, &Cancel::new()).unwrap_err();
+    assert!(format!("{asked:#}").contains(word), "{asked:#}");
+    holds_all(&sub);
+    let moved = t.sb.path("moved");
+    std::fs::rename(&sub, &moved).unwrap();
+    native().remove_submodule(&location(&t.ours), PATH, 0).unwrap();
+    holds_all(&moved);
+    assert_eq!(git_ok(&moved, &["status", "--porcelain", "--ignore-submodules=all"]), "");
+    let staged = git_ok(&t.ours, &["diff", "--cached", "--name-status"]);
+    assert_eq!(staged, "M\t.gitmodules\nD\tlibs/one\n");
+}
+
+/// `told` is the folder `is`, and written as a person writes it.
+fn is_told(told: &Path, is: &Path) {
+    assert!(!told.to_string_lossy().starts_with(r"\\?\"), "{told:?}");
+    assert_eq!(told.canonicalize().unwrap(), is.canonicalize().unwrap());
+}
+
+/// Where the commits stay, and how many are on no remote branch: checked out, not checked out, with the folder gone, inside and
+/// outside a sparse checkout, for a submodule of the submodule too.
+#[test]
+fn what_stays_of_a_submodule_is_told_with_its_place() {
+    type Step = fn(&Path);
+    let cases: [(&str, Step); 5] = [
+        ("checked out", |_| {}),
+        ("not checked out", |dir| {
+            git_ok(dir, &["submodule", "--quiet", "deinit", "--force", PATH]);
+        }),
+        ("its folder gone", |dir| std::fs::remove_dir_all(dir.join("libs")).unwrap()),
+        ("outside a sparse checkout", |dir| {
+            git_ok(dir, &["sparse-checkout", "set", "--cone", "elsewhere"]);
+        }),
+        ("outside, its folder and .gitmodules gone", |dir| {
+            // (Git leaves a file in place while the index has other times for it)
+            git_ok(dir, &["update-index", "-q", "--refresh", "--ignore-submodules"]);
+            git_ok(dir, &["sparse-checkout", "set", "--no-cone", "/other"]);
+            assert!(!dir.join(".gitmodules").exists(), "the premise");
+            std::fs::remove_dir_all(dir.join("libs")).unwrap();
+        }),
+    ];
+    for (label, change) in cases {
+        let t = twins("sub_stays", |_| {});
+        let (at, first) = (location(&t.ours), t.ours.join(".git/modules/first"));
+        let told = |limit| native().stays_with_submodule(&at, PATH, limit, &Cancel::new()).unwrap();
+        let inner = first.join("modules/deep/inner");
+        let numbers = |limit| -> Vec<(usize, bool, usize)> {
+            let told = told(limit).repositories;
+            assert_eq!(told.len(), 2, "{label}");
+            is_told(&told[0].directory, &first);
+            is_told(&told[1].directory, &inner);
+            let of = |one: &sgd_core::StayingRepository| {
+                let kept = one.kept.as_ref().unwrap_or_else(|why| panic!("{label}: {why}"));
+                (kept.commits.number, kept.commits.more, kept.stashes.number)
+            };
+            told.iter().map(of).collect()
+        };
+        assert_eq!(numbers(10), [(0, false, 0), (0, false, 0)], "{label}: nothing yet");
+        work_in(&t.ours.join(PATH));
+        work_in(&t.ours.join(PATH).join("deep/inner"));
+        write(&t.ours.join(PATH).join("deep/inner"), "more.txt", "more\n");
+        commit_all(&t.ours.join(PATH).join("deep/inner"), T0 + 12);
+        change(&t.ours);
+        let before = bytes(&t.ours);
+        assert_eq!(numbers(10), [(1, false, 1), (2, false, 1)], "{label}");
+        assert_eq!(numbers(1), [(1, false, 1), (1, true, 1)], "{label}, with a limit");
+        assert!(!told(1).until_the_worktree_is_removed);
+        assert_lines(&bytes(&t.ours), &before, label);
+        // what cannot be counted has its own answer, and its place
+        std::fs::write(first.join("HEAD"), "nonsense\n").unwrap();
+        let first_told = native().stays_with_submodule(&at, PATH, 1, &Cancel::new());
+        if let Ok(told) = first_told {
+            let why = told.repositories[0].kept.as_ref().unwrap_err();
+            assert!(why.contains("could not be counted"), "{label}: {why}");
+        }
+    }
+    let t = twins("sub_stays_never", |_| {});
+    std::fs::remove_dir_all(t.ours.join(PATH)).unwrap();
+    clear(&t.ours.join(".git/modules/first"));
+    let told = native().stays_with_submodule(&location(&t.ours), PATH, 1, &Cancel::new()).unwrap();
+    assert!(told.repositories.is_empty(), "{told:?}");
+}
+
+/// In a linked worktree the repository stays only as long as the worktree does.
+#[test]
+fn what_stays_in_a_linked_worktree_stays_until_it_is_removed() {
+    let t = twins("sub_stays_linked", |_| {});
+    let place = t.ours.join("linked");
+    git_ok(&t.ours, &["worktree", "add", "-q", "-b", "side", place.to_str().unwrap()]);
+    git_ok(&place, &["submodule", "--quiet", "update", "--init", PATH]);
+    work_in(&place.join(PATH));
+    git_ok(&place, &["add", PATH]);
+    git_dated_ok(&place, T0 + 20, &["commit", "-q", "-m", "recorded"]);
+    let engine = native();
+    let told = || engine.stays_with_submodule(&location(&place), PATH, 10, &Cancel::new()).unwrap();
+    let repository = t.ours.join(".git/worktrees/linked/modules/first");
+    assert!(told().until_the_worktree_is_removed);
+    is_told(&told().repositories[0].directory, &repository);
+    assert_eq!(told().repositories[0].kept.as_ref().unwrap().commits.number, 1);
+    remove(&engine, &place, PATH).unwrap();
+    assert_eq!(git_ok(&repository, &["show", "HEAD:mine.txt"]), "mine\n");
+    assert_eq!(git_ok(&repository, &["show", "stash@{0}:mine.txt"]), "stashed\n");
 }
 
 #[cfg(unix)]

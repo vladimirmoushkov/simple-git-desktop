@@ -61,6 +61,9 @@ typedef struct {
 
 #define GIT_REVWALK__PUSH_OPTIONS_INIT { 0 }
 
+/* Simple Git Desktop: README.md, patch 21. The newest starting point first. */
+int git_revwalk__sort_input_by_date(git_revwalk *walk);
+
 int git_revwalk__push_commit(git_revwalk *walk,
 	const git_oid *oid,
 	const git_revwalk__push_options *opts);

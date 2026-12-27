@@ -33,7 +33,7 @@ impl AddSubmoduleDialog {
     pub fn new(superproject: &str, worktree: &str, listed: HashSet<String>) -> Self {
         let mut state = DialogState::new("Add submodule");
         state.subtitle =
-            Some(format!("Into {superproject}: the submodule and .gitmodules are staged, ready to commit").into());
+            Some(format!("Into {superproject}: the submodule and .gitmodules are staged, ready to commit.").into());
         state.primary_text = "Add submodule".into();
         state.width = 520.0;
         let mut form = Form::new();

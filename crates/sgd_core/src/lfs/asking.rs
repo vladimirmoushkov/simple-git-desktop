@@ -74,5 +74,5 @@ pub(crate) fn addresses(
 
 /// What the server of the large files did, for the person.
 pub(crate) fn said(client: &Client<'_>, what: &str) -> anyhow::Error {
-    git_error(format!("fatal: Git LFS: {}: {what}.", client.host()), 128)
+    git_error(format!("fatal: Git LFS: {}: {what}.{}", client.host(), client.not_over_ssh()), 128)
 }

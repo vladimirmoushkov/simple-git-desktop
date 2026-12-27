@@ -535,13 +535,25 @@ impl Git {
     /// there, `force` also deletes the repositories of its submodules, with commits that are nowhere else: whoever offers
     /// this to a person has to name them first. (When the folder is gone they are kept, whatever `force` says.)
     pub fn remove_worktree_with(&self, location: &RepositoryLocation, worktree: &Worktree, force: u8) -> Result<()> {
+        self.remove_worktree_with_cancel(location, worktree, force, &Cancel::new())
+    }
+
+    /// The same. `cancel` ends it while it counts what a refusal would name: nothing is deleted then. What has begun to delete
+    /// goes on.
+    pub fn remove_worktree_with_cancel(
+        &self,
+        location: &RepositoryLocation,
+        worktree: &Worktree,
+        force: u8,
+        cancel: &Cancel,
+    ) -> Result<()> {
         let path = linked_path(worktree)?;
         if self.is_native() {
-            return self.in_write_lock(location, WriteKind::RemoveWorktree, &Cancel::new(), None, || {
+            return self.in_write_lock(location, WriteKind::RemoveWorktree, cancel, None, || {
                 self.refuse_while_getting(Path::new(&path))?;
                 let from = self.checkout_outside(location, worktree)?;
                 self.release_readers(location);
-                crate::native_worktree_remove::remove(self, &from, worktree, force)
+                crate::native_worktree_remove::remove(self, &from, worktree, force, cancel)
             });
         }
         let mut args = strings(&["worktree", "remove"]);
@@ -676,6 +688,18 @@ impl Git {
         local_only: bool,
         cancel: &Cancel,
     ) -> Result<Option<Commit>> {
+        crate::held_file::one_answer(self, location, "the newest commit", || {
+            self.read_pending_tip_once(location, tip, local_only, cancel)
+        })
+    }
+
+    fn read_pending_tip_once(
+        &self,
+        location: &RepositoryLocation,
+        tip: &str,
+        local_only: bool,
+        cancel: &Cancel,
+    ) -> Result<Option<Commit>> {
         ensure_object_id(tip)?;
         cancel.check()?;
         if let Some(found) = crate::native::try_pending_tip(self, location, tip, local_only, cancel)? {
@@ -722,6 +746,12 @@ impl Git {
 
     /// `count_commits`, which ends with `Cancelled` when `cancel` says so.
     pub fn count_commits_cancellable(&self, location: &RepositoryLocation, tip: &str, cancel: &Cancel) -> Result<u64> {
+        crate::held_file::one_answer(self, location, "the number of commits", || {
+            self.count_commits_cancellable_once(location, tip, cancel)
+        })
+    }
+
+    fn count_commits_cancellable_once(&self, location: &RepositoryLocation, tip: &str, cancel: &Cancel) -> Result<u64> {
         ensure_object_id(tip)?;
         if let Some(count) = crate::native::try_count_commits(self, location, tip, cancel)? {
             self.used("count_commits", true);

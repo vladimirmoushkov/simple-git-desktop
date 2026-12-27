@@ -49,7 +49,7 @@ fn changed() -> anyhow::Error {
 
 /// HEAD is on `refs/heads/<branch>` at `expected` and no operation is in progress.
 pub(super) fn verify_checkout(repo: &Repository, branch: &str, expected: Oid) -> Result<()> {
-    let head = HeadState::read(repo)?;
+    let head = HeadState::read_to_write(repo)?;
     match head {
         HeadState::Branch { name, target: Some(tip) } if name == branch && tip == expected => {}
         _ => return Err(changed()),

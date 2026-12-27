@@ -26,7 +26,13 @@ void git_config_list_free(git_config_list *list);
 int git_config_list_append(git_config_list *list, git_config_list_entry *entry);
 int git_config_list_get(git_config_list_entry **out, git_config_list *list, const char *key);
 int git_config_list_get_unique(git_config_list_entry **out, git_config_list *list, const char *key);
+/*
+ * Simple Git Desktop: README.md, patch 114. The iterator holds `list` and does
+ * not copy it: nobody may change the list from here on.
+ */
 int git_config_list_iterator_new(git_config_iterator **out, git_config_list *list);
+/* The list of such an iterator, which keeps its reference; NULL for any other. */
+git_config_list *git_config_list_of_iterator(git_config_iterator *iter);
 const char *git_config_list_add_string(git_config_list *list, const char *str);
 
 void git_config_list_entry_free(git_config_backend_entry *entry);

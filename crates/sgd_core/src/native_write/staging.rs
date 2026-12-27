@@ -706,21 +706,7 @@ fn folded_tracked(txn: &IndexTxn, path: &str, folded: &mut Option<HashSet<Vec<u8
 /// call reads the rule files once. The index it reads is the one on disk, which is the one `txn` holds locked and has
 /// not changed yet. A path it cannot decide is refused by name.
 fn ignored_by_git(git: &Git, location: &RepositoryLocation, operation: &str, paths: &[&str]) -> Result<Vec<bool>> {
-    if paths.is_empty() {
-        return Ok(Vec::new());
-    }
-    git.paths_ignored(location, paths)
-        .into_iter()
-        .zip(paths)
-        .map(|(answer, path)| match answer {
-            IgnoreAnswer::Ignored => Ok(true),
-            IgnoreAnswer::NotIgnored => Ok(false),
-            IgnoreAnswer::CannotTell(reason) => Err(unsupported_error(
-                operation.to_string(),
-                format!("whether Git ignores {path} cannot be decided here ({reason}); nothing was changed"),
-            )),
-        })
-        .collect()
+    Rules::new(git, location).ignored(operation, paths)
 }
 
 /// The index as the attribute reader asks about it while `git add` goes through its files: the `.gitattributes` files
@@ -739,10 +725,41 @@ impl IndexBlobs for StagedView<'_> {
     }
 }
 
-/// What the ignore questions need: the engine and the checkout.
+/// The ignore rules of the checkout for all questions of one call: they are read when the first is asked.
 struct Rules<'a> {
     git: &'a Git,
     location: &'a RepositoryLocation,
+    setup: std::cell::OnceCell<std::result::Result<IgnoreSetup, Decline>>,
+}
+
+impl<'a> Rules<'a> {
+    fn new(git: &'a Git, location: &'a RepositoryLocation) -> Self {
+        Rules { git, location, setup: Default::default() }
+    }
+
+    fn setup(&self) -> std::result::Result<&IgnoreSetup, &Decline> {
+        self.setup.get_or_init(|| IgnoreSetup::new(self.git, self.location)).as_ref()
+    }
+
+    /// [`ignored_by_git`]
+    fn ignored(&self, operation: &str, paths: &[&str]) -> Result<Vec<bool>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let undecided = |path: &str, reason: &str| {
+            unsupported_error(
+                operation.to_string(),
+                format!("whether Git ignores {path} cannot be decided here ({reason}); nothing was changed"),
+            )
+        };
+        let setup = self.setup().map_err(|decline| undecided(paths[0], &decline.to_string()))?;
+        let answer = |(answer, path): (IgnoreAnswer, &&str)| match answer {
+            IgnoreAnswer::Ignored => Ok(true),
+            IgnoreAnswer::NotIgnored => Ok(false),
+            IgnoreAnswer::CannotTell(reason) => Err(undecided(path, &reason)),
+        };
+        setup.answers(paths).into_iter().zip(paths).map(answer).collect()
+    }
 }
 
 /// `a/`, `a/b/` for `a/b/c`: the folders above a path, topmost first.
@@ -759,11 +776,10 @@ fn plan_stage(
     cancel: &Cancel,
 ) -> Result<StagePlan> {
     let mut plan = StagePlan::default();
-    let rules = Rules { git, location };
+    let rules = Rules::new(git, location);
     let outside = Outside { rules: SparseRules::read(&txn.repo, STAGE)?, index: &txn.index };
     let mut folded: Option<HashSet<Vec<u8>>> = None;
-    // (read when the first folder is met, and used for all of them)
-    let setup = std::cell::OnceCell::new();
+    // (made when the first folder is met, and used for all of them)
     let tracked = std::cell::OnceCell::new();
     let compared = std::cell::OnceCell::new();
     // Another repository that a path of the request goes into: Git stages nothing for it, not even its pointer.
@@ -802,7 +818,7 @@ fn plan_stage(
     let asked: Vec<String> = asked.into_iter().collect();
     let asked_refs: Vec<&str> = asked.iter().map(String::as_str).collect();
     let answers: std::collections::HashMap<&str, bool> =
-        asked_refs.iter().copied().zip(ignored_by_git(git, location, STAGE, &asked_refs)?).collect();
+        asked_refs.iter().copied().zip(rules.ignored(STAGE, &asked_refs)?).collect();
     // The name Git reports for a named path: the topmost folder above it (or the folder itself) that its rules
     // exclude, even when the index holds files in it; else, for an untracked file the rules ignore, the file itself.
     let reported = |path: &str, folder: bool| -> Option<String> {
@@ -850,10 +866,7 @@ fn plan_stage(
             Ok(meta) if super::leading_link::is_folder(&workdir.join(path), &meta) => {
                 // An ignored folder is named in Git's hint, and what is tracked in it is still staged.
                 plan.ignored.extend(reported(path, true));
-                let setup: &IgnoreSetup = setup
-                    .get_or_init(|| IgnoreSetup::new(git, location))
-                    .as_ref()
-                    .map_err(|decline: &Decline| undecided_rules(path, decline))?;
+                let setup = rules.setup().map_err(|decline| undecided_rules(path, decline))?;
                 let tracked = tracked.get_or_init(|| setup.tracked().naming_closed_folders());
                 if compared.get().is_none() {
                     // (another repository is not looked into)
@@ -1034,7 +1047,7 @@ fn plan_folder(
     let closed = Closed::new(new.closed.iter().map(|(folder, _)| folder.as_str()), accents);
     plan.passed_over.extend(new.closed.iter().map(|(folder, reason)| format!("{folder}/ ({reason})")));
     let asked: Vec<&str> = inside.iter().map(String::as_str).collect();
-    let answers = ignored_by_git(rules.git, rules.location, STAGE, &asked)?;
+    let answers = rules.ignored(STAGE, &asked)?;
     let mut adds = new.files;
     adds.extend(inside.into_iter().zip(answers).filter(|(_, ignored)| !ignored).map(|(file, _)| file));
 
@@ -1412,7 +1425,9 @@ fn store_file(
     Ok(Added::Stored(id, Box::new(meta)))
 }
 
-/// Converts `bytes`, the content of `path`, and stores the blob (unless it is there).
+/// Converts `bytes`, the content of `path`, and stores the blob. One that is there already is made young instead (its file or
+/// its pack), so that a `git prune` or `git gc` before the index names it leaves it
+/// (test `an_old_object_that_is_staged_is_young_again`).
 fn store_content(
     repo: &Repository,
     path: &str,
@@ -1423,11 +1438,7 @@ fn store_content(
 ) -> Result<git2::Oid> {
     let odb = repo.odb().map_err(|e| super::fatal(&e))?;
     let content = converter.to_git(plan, path, bytes, &mut index_copy(repo, existing)).map_err(stopped_error)?;
-    let id = super::format_of(repo)?.hash(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))?;
-    if !odb.exists(id) {
-        odb.write(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))?;
-    }
-    Ok(id)
+    odb.write(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))
 }
 
 /// What Git LFS makes of `file`, as far as the line ends of it go: the answer to `core.safecrlf` before anything is stored.
@@ -1767,7 +1778,7 @@ pub fn stage(
     if let Err(beyond) = refuse_beyond_link(&workdir, &paths) {
         return Err(behind_a_link(&workdir, &paths)?.unwrap_or(beyond));
     }
-    let mut txn = IndexTxn::begin_in(repo, STAGE)?;
+    let mut txn = IndexTxn::begin_index_only(repo, STAGE)?;
     phase("lock taken");
     let paths = as_they_count(&txn, &workdir, None, paths);
     refuse_inside_submodule(&txn.index, &paths)?;
@@ -1826,8 +1837,7 @@ pub fn stage(
         [&plan.adds, &plan.replaced, &plan.deletes, &plan.embedded].into_iter().flatten().filter(|_| in_part).collect();
     let touched: Vec<_> = touched.into_iter().map(|name| (name, recorded(&txn.index, name))).collect();
     if !plan.entered.is_empty() {
-        super::refresh::refresh_where(&mut txn, git, STAGE, |path| plan.entered.contains(path))
-            .map_err(|e| super::fatal(&e))?;
+        super::refresh::refresh_named(&mut txn, git, STAGE, &plan.entered).map_err(|e| super::fatal(&e))?;
     }
     // What stood below a folder that is now a file, a link or a pointer goes before the new entry comes in.
     for name in &plan.replaced {
@@ -1959,7 +1969,7 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
     // (`git restore --staged` runs it, with the same commit twice)
     hooks.ensure_runnable(UNSTAGE, &["post-checkout"])?;
     phase("prepared");
-    let mut txn = IndexTxn::begin_in(repo, UNSTAGE)?;
+    let mut txn = IndexTxn::begin_index_only(repo, UNSTAGE)?;
     phase("lock taken");
     // First what each path means, then the changes: a path that matches nothing stops the call with nothing done.
     let mut restore: Vec<(String, u32, git2::Oid)> = Vec::new();
@@ -2243,7 +2253,7 @@ pub fn apply_lines(
             format!("{path} is beyond the symbolic link {link}, which Git does not read through; nothing was changed"),
         ));
     }
-    let mut txn = IndexTxn::begin_in(repo, LINES)?;
+    let mut txn = IndexTxn::begin_index_only(repo, LINES)?;
     if let Some(reason) = blocker_in(git, &txn.repo, &txn.index, &path)? {
         return Err(git_error(reason, -1));
     }

@@ -8,6 +8,7 @@ use crate::index::{IndexStamp, index_stamp, read_index};
 use crate::model::{RepositoryLocation, SubmoduleCheckout};
 use crate::process::{StreamOptions, full_path};
 use crate::stamp::{file_stamp_of, includes, index_stamp_of};
+use crate::submodule_folder::SubmoduleFolder;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -69,8 +70,10 @@ impl Git {
         let links = self.gitlinks(&checkout.git_directory.join("index"))?;
         let mut submodules = Vec::new();
         for (path, _) in links.iter() {
-            let directory = full_path(worktree.join(path));
-            if let Some(git_directory) = submodule_git_directory(&directory) {
+            // (one behind a link is not this checkout's)
+            let Some(folder) = SubmoduleFolder::to_read(worktree, path) else { continue };
+            if let Some(git_directory) = submodule_git_directory(&folder) {
+                let directory = folder.to_path_buf();
                 let stamp = submodule_stamp(&git_directory);
                 submodules.push(SubmoduleCheckout { path: path.clone(), directory, git_directory, stamp });
             }

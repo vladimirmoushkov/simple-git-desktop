@@ -9,8 +9,11 @@ use std::sync::Mutex;
 /// Why a path could not be looked at.
 pub(crate) type NotSeen = (PathBuf, Error);
 
-pub(crate) fn is_link(path: &Path, meta: &std::fs::Metadata) -> bool {
-    meta.file_type().is_symlink() || crate::native::is_reparse_point(path)
+/// Whether what `meta` describes leads somewhere else: a symbolic link or a junction. Windows gives the attribute of these to
+/// folders of OneDrive and to deduplicated files too; the standard library doesn't call them links, and they are looked into
+/// like any other: a folder passed by as a link would be deleted with what nobody counted.
+pub(crate) fn is_link(_path: &Path, meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
 }
 
 /// Every entry of `folder`, links not followed. An entry that cannot be read is an error: it could hide what is asked for.
@@ -27,7 +30,7 @@ pub(crate) fn entries(folder: &Path) -> std::result::Result<Vec<(PathBuf, std::f
     .collect()
 }
 
-/// The files below `folder`, by their paths from it; a link is one.
+/// The files below `folder`, by their paths from it and in the order of these; a link is one.
 pub(crate) fn files_in(folder: &Path) -> std::result::Result<Vec<PathBuf>, NotSeen> {
     let mut files = Vec::new();
     let mut folders = vec![folder.to_path_buf()];
@@ -39,6 +42,8 @@ pub(crate) fn files_in(folder: &Path) -> std::result::Result<Vec<PathBuf>, NotSe
             }
         }
     }
+    // (a disk lists a folder in any order, and a person is shown the first of these)
+    files.sort();
     Ok(files)
 }
 

@@ -465,7 +465,7 @@ pub(crate) fn reflog_message(label: &str, local: &str, change: Change) -> String
 /// `user.email`, then `EMAIL` for the address, then the account the program runs as. (One that cannot be recorded was
 /// refused by [`check_committer`] before anything was sent.)
 pub(crate) fn committer(repo: &Repository) -> std::result::Result<Signature<'static>, git2::Error> {
-    let config = repo.config().ok();
+    let config = repo.config().and_then(|mut config| config.snapshot()).ok();
     let text = |key: &str| config.as_ref().and_then(|config| config.get_string(key).ok());
     let from_config = |part: &str| {
         text(&format!("committer.{part}")).filter(|own| !own.is_empty()).or_else(|| text(&format!("user.{part}")))

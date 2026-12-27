@@ -164,7 +164,7 @@ int git_revwalk__push_ref(git_revwalk *walk, const char *refname, const git_revw
  * insert_by_date puts them one by one. See third_party/libgit2-sys/README.md,
  * patch 21.
  */
-static int sort_user_input_by_date(git_revwalk *walk)
+int git_revwalk__sort_input_by_date(git_revwalk *walk)
 {
 	git_vector commits = GIT_VECTOR_INIT;
 	git_commit_list *list;
@@ -250,7 +250,7 @@ int git_revwalk__push_glob(git_revwalk *walk, const char *glob, const git_revwal
 	git_reference_iterator_free(iter);
 
 	if (error == GIT_ITEROVER)
-		error = by_date ? sort_user_input_by_date(walk) : 0;
+		error = by_date ? git_revwalk__sort_input_by_date(walk) : 0;
 out:
 	git_str_dispose(&buf);
 	return error;

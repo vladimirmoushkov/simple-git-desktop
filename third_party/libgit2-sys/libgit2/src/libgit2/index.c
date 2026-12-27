@@ -414,21 +414,24 @@ int git_index__names_are_mapped(git_index *index)
 	return git_atomic32_get(&index->names_state) == NAMES_IN_MAP;
 }
 
+/* When memory runs out the map is empty: it never holds some of the names only. */
 static int names_into_map(git_index *index, const git_vector *entries)
 {
 	git_index_entry *entry;
 	size_t i;
 	int error;
 
-	if ((error = git_index_entrymap_resize(&index->entries_map, entries->length)) < 0)
-		return error;
+	error = git_index_entrymap_resize(&index->entries_map, entries->length);
 
-	git_vector_foreach(entries, i, entry) {
-		if ((error = git_index_entrymap_put(&index->entries_map, entry)) < 0)
-			return error;
+	for (i = 0; !error && i < entries->length; i++) {
+		entry = git_vector_get(entries, i);
+		error = git_index_entrymap_put(&index->entries_map, entry);
 	}
 
-	return 0;
+	if (error < 0)
+		git_index_entrymap_clear(&index->entries_map);
+
+	return error;
 }
 
 /* Whether two entries have the same stage and, as names are compared here, the same name. The list is sorted. */
@@ -481,7 +484,6 @@ static git_index_entry *name_in_list(git_index *index, const char *path, int sta
 		} else {
 			/* (out of memory: the list has every answer) */
 			git_error_clear();
-			git_index_entrymap_clear(&index->entries_map);
 			git_atomic32_set(&index->names_asked, 0);
 			git_atomic32_set(&index->names_makers, 0);
 		}
@@ -535,8 +537,6 @@ void git_index__set_ignore_case(git_index *index, bool ignore_case)
 
 		if (names_into_map_as_in_file(index) == 0)
 			git_atomic32_set(&index->names_state, NAMES_IN_MAP);
-		else
-			git_index_entrymap_clear(&index->entries_map);
 
 		index->entries_map.ignore_case = ignore_case;
 	}
@@ -1723,6 +1723,46 @@ static void index_existing_and_best(
 	}
 }
 
+/*
+ * Simple Git Desktop: README.md, patch 111. Asks for the memory that an entry
+ * and the removal of those it pushes out need, before anything is changed.
+ * Afterwards the insertion can't fail for want of it.
+ */
+static int room_for_insert(
+	git_index *index,
+	git_index_entry *entry,
+	size_t position,
+	bool is_new,
+	int replace)
+{
+	git_vector *entries = &index->entries;
+	git_index_entrymap *map = &index->entries_map;
+
+	/* (what is removed while somebody reads is kept until later) */
+	if (replace && git_atomic32_get(&index->readers) > 0 &&
+	    check_file_directory_collision(index, entry, position, 0) < 0) {
+		git_error_clear();
+
+		if (git_vector_size_hint(&index->deleted,
+				index->deleted.length + entries->length) < 0)
+			return -1;
+	}
+
+	if (!is_new)
+		return 0;
+
+	if (entries->length >= entries->_alloc_size &&
+	    git_vector_size_hint(entries, entries->length + entries->length / 2 + 8) < 0)
+		return -1;
+
+	/* (as the map would do it itself: anew without the removed ones, or larger) */
+	if (git_index__names_are_mapped(index) && map->n_occupied >= map->upper_bound)
+		return git_index_entrymap_resize(map,
+			(size_t)map->n_buckets + (map->n_buckets > (map->size << 1) ? -1 : 1));
+
+	return 0;
+}
+
 /* index_insert takes ownership of the new entry - if it can't insert
  * it, then it will return an error **and also free the entry**.  When
  * it replaces an existing entry, it will update the entry_ptr with the
@@ -1787,6 +1827,10 @@ static int index_insert(
 			goto out;
 		}
 	}
+
+	/* Simple Git Desktop: README.md, patch 111 */
+	if ((error = room_for_insert(index, entry, position, !existing, replace)) < 0)
+		goto out;
 
 	/* Look for tree / blob name collisions, removing conflicts if requested */
 	if ((error = check_file_directory_collision(index, entry, position, replace)) < 0)

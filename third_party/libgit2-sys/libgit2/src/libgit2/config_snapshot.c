@@ -28,17 +28,9 @@ static int config_snapshot_iterator(
 	struct git_config_backend *backend)
 {
 	config_snapshot_backend *b = GIT_CONTAINER_OF(backend, config_snapshot_backend, parent);
-	git_config_list *config_list = NULL;
-	int error;
 
-	if ((error = git_config_list_dup(&config_list, b->config_list)) < 0 ||
-	    (error = git_config_list_iterator_new(iter, config_list)) < 0)
-		goto out;
-
-out:
-	/* Let iterator delete duplicated config_list when it's done */
-	git_config_list_free(config_list);
-	return error;
+	/* Simple Git Desktop: README.md, patch 114. The list of a snapshot never changes. */
+	return git_config_list_iterator_new(iter, b->config_list);
 }
 
 static int config_snapshot_get(
@@ -145,8 +137,20 @@ static int config_snapshot_open(git_config_backend *cfg, git_config_level_t leve
 	GIT_UNUSED(level);
 	GIT_UNUSED(repo);
 
-	if ((error = git_config_list_new(&config_list)) < 0 ||
-	    (error = b->source->iterator(&it, b->source)) < 0)
+	if ((error = b->source->iterator(&it, b->source)) < 0)
+		goto out;
+
+	/*
+	 * Simple Git Desktop: README.md, patch 114. The list of an iterator
+	 * of our own does not change any more: the snapshot holds it, too.
+	 */
+	if ((config_list = git_config_list_of_iterator(it)) != NULL) {
+		git_config_list_incref(config_list);
+		b->config_list = config_list;
+		goto out;
+	}
+
+	if ((error = git_config_list_new(&config_list)) < 0)
 		goto out;
 
 	while ((error = git_config_next(&entry, it)) == 0)

@@ -2208,13 +2208,13 @@ type EntryAt<'a> = Box<dyn Fn(&str) -> Option<(Oid, u32)> + 'a>;
 /// The `.gitattributes` files of the tree that a first checkout writes, or that a switch goes to, as Git's checkout reads them:
 /// from the index, by their exact names. Git doesn't look at the mode there, so the target of a link of that name is read as
 /// its rules; a submodule has none. What is on the disk is not read.
-pub(super) struct TreeRules<'a> {
+pub(crate) struct TreeRules<'a> {
     repo: &'a Repository,
     entry: EntryAt<'a>,
 }
 
 impl<'a> TreeRules<'a> {
-    pub(super) fn of_tree(repo: &'a Repository, tree: &'a git2::Tree<'_>) -> TreeRules<'a> {
+    pub(crate) fn of_tree(repo: &'a Repository, tree: &'a git2::Tree<'_>) -> TreeRules<'a> {
         let entry = |path: &str| {
             let found = tree.get_path(Path::new(path)).ok()?;
             Some((found.id(), found.filemode().cast_unsigned()))

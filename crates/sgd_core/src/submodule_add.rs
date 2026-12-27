@@ -32,6 +32,7 @@ use crate::submodule_clone::{Created, Place, checked_git_dir, pointer_to};
 use crate::submodule_config::{
     Recorded, check_submodule_name, recorded_gitmodules, starts_with_dot_dot_slash, starts_with_dot_slash, unsupported,
 };
+use crate::submodule_folder::SubmoduleFolder;
 use anyhow::Result;
 use git2::Config;
 use std::path::Path;
@@ -187,16 +188,13 @@ Choose another folder, or change that rule and add the submodule again."
             }
             _ => {}
         }
-        let folder = worktree.join(relative);
+        let folder = SubmoduleFolder::of(&worktree, relative)?;
         let gitdir = checked_git_dir(&checkout.git_directory, name)?;
         // what a killed add of the same submodule left: it is gone on with
         let unfinished = crate::submodule_unfinished::is_ours(&gitdir, &realrepo);
         let mut placed = false;
-        if unfinished
-            && folder.symlink_metadata().is_ok_and(|metadata| metadata.is_dir())
-            && !crate::submodule_clone::behind_a_link(&worktree, relative)
-        {
-            let (folder, gitdir) = (full_path(&folder), full_path(&gitdir));
+        if unfinished && folder.symlink_metadata().is_ok_and(|metadata| metadata.is_dir()) {
+            let gitdir = full_path(&gitdir);
             let pointer = pointer_to(&gitdir, &folder);
             crate::submodule_unfinished::clear_pointer(&folder, &pointer, true);
             placed = crate::submodule_unfinished::is_checked_out(&folder, &gitdir, &pointer, branch);
@@ -280,7 +278,15 @@ submodule; the kept repository is in .git/modules.",
                 git_error(format!("fatal: could not write in '{}': {error}", gitdir.display()), 128)
             })?;
         }
-        let place = Place { name, path: relative, url: &realrepo, recorded: None, branch, config: &config };
+        let place = Place {
+            name,
+            path: relative,
+            folder: folder.clone(),
+            url: &realrepo,
+            recorded: None,
+            branch,
+            config: &config,
+        };
         if !placed && let Err(error) = self.place_submodule(checkout, &place, progress, cancel, None, &mut created) {
             return Err(created.undo_after(error));
         }

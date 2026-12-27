@@ -35,8 +35,10 @@ fn prepared(dir: &Path) {
 
 /// The hook does its work once, at the state or moment `when`.
 fn hook(dir: &Path, event: &str, when: &str, settings: &str) {
+    // (the Git of the tests by its path: in one run on GitHub a `git` on the PATH is an alarm for what the app starts)
+    let program = common::git_executable().display().to_string().replace('\\', "/");
     let text = format!(
-        "#!/bin/sh\ndone=$(git rev-parse --git-dir)/meanwhile\n[ -e \"$done\" ] && exit 0\n\
+        "#!/bin/sh\ngit() {{ '{program}' \"$@\"; }}\ndone=$(git rev-parse --git-dir)/meanwhile\n[ -e \"$done\" ] && exit 0\n\
          [ -z \"{when}\" ] || [ \"$1\" = \"{when}\" ] || exit 0\n: > \"$done\"\n{settings}\nexit 0\n"
     );
     let folder = git_dir(dir).join("hooks");

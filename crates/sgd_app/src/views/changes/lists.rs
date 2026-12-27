@@ -289,7 +289,11 @@ impl ChangesTab {
             MenuEntry::Command(history_commands::OPEN_FILE_EXTERNALLY),
             MenuEntry::Command(history_commands::COPY_PATH),
         ];
-        self.menu.update(cx, |menu, cx| menu.open_at(position, &entries, window, cx));
+        // The menu reads what the commands offer: it opens once they have heard of the selection made above. Without
+        // the wait, a row of the other list would get that list's verb, greyed out.
+        cx.defer_in(window, move |this, window, cx| {
+            this.menu.update(cx, |menu, cx| menu.open_at(position, &entries, window, cx));
+        });
         // The menu has the focus now: the window's own click-to-focus must not take it back.
         window.prevent_default();
     }

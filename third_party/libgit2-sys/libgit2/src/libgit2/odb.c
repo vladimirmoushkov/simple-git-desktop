@@ -1593,7 +1593,8 @@ int git_odb_write(
 	if (git_oid_is_zero(oid))
 		return error_null_oid(GIT_EINVALID, "cannot write object");
 
-	if (git_odb__freshen(db, oid))
+	/* Simple Git Desktop: README.md, patch 113. No look for new packs. */
+	if (odb_freshen_1(db, oid, false))
 		return 0;
 
 	if ((error = git_mutex_lock(&db->lock)) < 0) {

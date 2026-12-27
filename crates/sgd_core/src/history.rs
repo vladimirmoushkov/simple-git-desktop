@@ -19,6 +19,18 @@ impl Git {
         page: usize,
         page_size: usize,
     ) -> Result<StreamPage<Commit>> {
+        crate::held_file::one_answer(self, location, "the history", || {
+            self.history_page_once(location, tip, page, page_size)
+        })
+    }
+
+    fn history_page_once(
+        &self,
+        location: &RepositoryLocation,
+        tip: &str,
+        page: usize,
+        page_size: usize,
+    ) -> Result<StreamPage<Commit>> {
         let page_size = page_size.max(1);
         let tip = self.resolve_commit(location, tip)?;
         let skip = page * page_size;
@@ -106,6 +118,17 @@ impl Git {
 
     /// Files changed by `commit` against `parent` (None = first parent). C#: `ListCommitFilesAsync`.
     pub fn commit_files(
+        &self,
+        location: &RepositoryLocation,
+        commit: &str,
+        parent: Option<&str>,
+    ) -> Result<Vec<CommitFile>> {
+        crate::held_file::one_answer(self, location, "the files of a commit", || {
+            self.commit_files_once(location, commit, parent)
+        })
+    }
+
+    fn commit_files_once(
         &self,
         location: &RepositoryLocation,
         commit: &str,

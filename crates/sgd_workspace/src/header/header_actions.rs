@@ -276,7 +276,7 @@ impl HeaderGates {
         let sync = self.sync.borrow();
         match command {
             ids::SWITCH_BRANCH => {
-                self.ready(cx) && self.can_use_branches(cx) && branch.is_none_or(|item| !item.item.is_current)
+                self.ready(cx) && self.can_use_branches(cx) && branch.is_none_or(|item| item.can_be_switched_to())
             }
             ids::NEW_BRANCH => self.ready_beside(Beside::NewBranch, cx) && self.can_use_branches(cx),
             ids::MERGE_BRANCH => self.can_edit_history(cx) && branch.is_none_or(|item| !item.item.is_current),

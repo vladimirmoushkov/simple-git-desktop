@@ -736,7 +736,7 @@ fn add_and_remove_stage_what_git_stages(cx: &mut TestAppContext) {
     let path_text = |cx: &mut TestAppContext| dialog.read_with(cx, |d, _| d.form().text(path).to_string());
     assert_eq!(
         dialog.read_with(cx, |d, _| d.dialog().subtitle.as_ref().map(|s| s.to_string())).as_deref(),
-        Some("Into platform: the submodule and .gitmodules are staged, ready to commit")
+        Some("Into platform: the submodule and .gitmodules are staged, ready to commit.")
     );
     harness.set_text(cx, &dialog, url, &docs.display().to_string());
     // The folder follows the URL until it is edited.
@@ -825,6 +825,31 @@ fn remove_says_what_is_lost_and_stops_when_there_is_more_by_then(cx: &mut TestAp
     assert_eq!(harness.error(cx), None);
     assert!(!fixture.api.exists());
     assert_eq!(run(&fixture.root, &["ls-files", "--", "libs/api"]), "");
+}
+
+/// The question before a removal says where the submodule's repository stays and what in it is on no remote branch.
+#[gpui::test]
+fn remove_says_where_the_commits_stay(cx: &mut TestAppContext) {
+    let fixture = fixture("sm-remove-stays");
+    std::fs::write(fixture.api.join("kept.txt"), "kept\n").unwrap();
+    run(&fixture.api, &["add", "kept.txt"]);
+    run(&fixture.api, &["commit", "--quiet", "-m", "Only here"]);
+    std::fs::write(fixture.api.join("kept.txt"), "stashed\n").unwrap();
+    run(&fixture.api, &["stash", "push", "--quiet"]);
+    let harness = Header::opened_with(cx, &fixture.root, Git::native(Vec::<(String, String)>::new()));
+    harness.open_list(cx);
+    harness.select_in_list(cx, "libs/api");
+    assert!(harness.execute(cx, ids::REMOVE));
+    let confirm = harness.current_dialog(cx).and_then(|dialog| dialog.downcast::<ConfirmationDialog>()).unwrap();
+    assert!(pump(cx, |cx| confirm.read_with(cx, |confirm, _| confirm.also.is_some())), "nothing about what stays");
+    let (head, lines) = confirm.read_with(cx, |confirm, _| confirm.also.clone()).unwrap();
+    assert_eq!(head.as_ref(), "The commits stay, in:");
+    let lines: Vec<&str> = lines.lines().collect();
+    assert!(lines[0].ends_with("api") && lines[0].contains("modules"), "{lines:?}");
+    assert_eq!(lines[1..], ["  1 commit on no remote branch, 1 stash"]);
+    harness.cancel(cx, &confirm);
+    harness.settle(cx);
+    assert!(fixture.api.join("kept.txt").exists());
 }
 
 // C#: SubmoduleWorkflowTests.A_detached_checkout_with_commits_on_no_branch_names_them_before_it_moves.

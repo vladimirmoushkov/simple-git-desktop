@@ -76,6 +76,7 @@ const LOSSY: &[Place] = &[
     ("inventory.rs", "linked_worktree", 1, SHOWN),
     ("inventory.rs", "read_worktrees", 1, OPENED),
     ("inventory.rs", "real_path", 1, OPENED),
+    ("kept_commits.rs", "named", 1, SHOWN),
     ("lfs/folder.rs", "of_address", 1, "the folder is named in a message only"),
     ("lfs/only_here.rs", "only_here", 1, "named in a question or a refusal only"),
     ("lfs/outgoing.rs", "tree", 1, "named in the refusal of a push only"),
@@ -389,6 +390,7 @@ const LOSSY: &[Place] = &[
         "compared with names of an index and shown; nothing is opened by it",
     ),
     ("submodule_details.rs", "read_head", 1, SHOWN),
+    ("submodule_folder.rs", "refuse_unless_new", 1, SHOWN),
     (
         "submodule_native.rs",
         "index_links",
@@ -425,7 +427,7 @@ const LOSSY: &[Place] = &[
     ("submodule_update.rs", "add_submodule", 1, SHOWN),
     ("submodules.rs", "sets_submodule_ignore", 1, ASCII),
     ("tracked.rs", "run_tracked_command", 1, SHOWN),
-    ("unpushed.rs", "list_unpushed_commits_cancellable", 1, OPENED),
+    ("unpushed.rs", "list_unpushed_commits_cancellable_once", 1, OPENED),
     ("written.rs", "close", 1, "the name of a point where a test makes it fail"),
 ];
 
@@ -526,7 +528,6 @@ const SETTINGS: &[Place] = &[
     ("native_write/merge_state.rs", "setting", 1, KEYWORD),
     ("native_write/path_removal.rs", "relative_deletes", 1, OWN),
     ("native_write/path_rules.rs", "from_config", 2, KEYWORD),
-    ("native_write/pick.rs", "cleanup_word", 1, KEYWORD),
     ("native_write/pick.rs", "open", 1, KEYWORD),
     ("native_write/pick.rs", "started_with", 1, "a value that is not text is refused by the file's name"),
     ("native_write/pick.rs", "step", 2, KEYWORD),

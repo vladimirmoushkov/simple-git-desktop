@@ -11,6 +11,7 @@ use crate::native;
 use crate::object_id::Format;
 use crate::parse::{ensure_object_id, is_object_id, lines};
 use crate::process::{RunOptions, full_path};
+use crate::submodule_folder::SubmoduleFolder;
 use crate::submodules::{read_trimmed, submodule_git_directory, submodule_stamp, trim_separator};
 use anyhow::Result;
 use std::collections::HashMap;
@@ -32,7 +33,9 @@ impl Git {
         let mut entries = Vec::with_capacity(ordered.len());
         for (path, recorded) in ordered {
             let directory = full_path(worktree.join(path));
-            entries.push(match submodule_git_directory(&directory) {
+            // (one behind a link is not this checkout's: it is shown as not checked out)
+            let folder = SubmoduleFolder::to_read(worktree, path);
+            entries.push(match folder.and_then(|folder| submodule_git_directory(&folder)) {
                 Some(git_directory) => {
                     let (head, branch) = read_submodule_head(&git_directory);
                     let stamp = Some(submodule_stamp(&git_directory));

@@ -9,6 +9,7 @@ use gpui::Context;
 use sgd_core::{Cancel, Git, LargeFilesDownloaded, RepositoryLocation, WriteKind};
 
 use super::header_actions::{HeaderActions, parts};
+use super::header_actions_branches::noted;
 use crate::commands::repository_commands as ids;
 use crate::operations::{Download, GitOperationProgress, NoticeAction, OperationOptions};
 use crate::settings::PathKeys;
@@ -164,9 +165,8 @@ fn downloaded_notice(answer: &LargeFilesDownloaded) -> (String, Option<String>) 
     };
     // (a count alone fits, or says as little cut as whole)
     let short = (missing > 0 || !answer.notices.is_empty()).then_some(short);
-    for notice in &answer.notices {
-        said.push_str(". ");
-        said.push_str(notice.trim_end_matches('.'));
+    if !answer.notices.is_empty() {
+        said = noted(&said, &answer.notices);
     }
     (said, short)
 }
@@ -184,14 +184,14 @@ mod tests {
         };
         for (answer, said, short) in [
             (answer(0, 0, &[]), "No LFS files to download", None),
-            (answer(0, 0, &["x was left."]), "No LFS file was downloaded. x was left", Some("None downloaded")),
+            (answer(0, 0, &["x was left."]), "No LFS file was downloaded. x was left.", Some("None downloaded")),
             (answer(1, 0, &[]), "Downloaded 1 LFS file", None),
-            (answer(8, 0, &["x was left"]), "Downloaded 8 LFS files. x was left", Some("8 LFS files downloaded")),
-            (answer(0, 1, &["gone"]), "1 LFS file not downloaded. gone", Some("1 not downloaded")),
+            (answer(8, 0, &["x was left"]), "Downloaded 8 LFS files. x was left.", Some("8 LFS files downloaded")),
+            (answer(0, 1, &["gone"]), "1 LFS file not downloaded. gone.", Some("1 not downloaded")),
             (answer(0, 3, &[]), "3 LFS files not downloaded", Some("3 not downloaded")),
             (
                 answer(1, 2, &["gone.", "kept"]),
-                "Downloaded 1 LFS file, 2 not downloaded. gone. kept",
+                "Downloaded 1 LFS file, 2 not downloaded. gone. kept.",
                 Some("2 not downloaded"),
             ),
         ] {

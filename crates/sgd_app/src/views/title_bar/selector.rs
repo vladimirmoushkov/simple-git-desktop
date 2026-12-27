@@ -151,6 +151,7 @@ impl<T: FlyoutRow> SelectorPanel<T> {
             }),
             cx.subscribe(&model, |_, _, event: &SelectorEvent, cx| match event {
                 SelectorEvent::CloseRequested => cx.emit(DismissEvent),
+                SelectorEvent::ReadBusy => {}
             }),
             // Row actions follow the operations (a write disables them).
             cx.observe(&title, |_, _, cx| cx.notify()),

@@ -542,7 +542,12 @@ impl<'a> Run<'a> {
         )
         .map_err(pick_failed)?;
         drop(question);
-        self.notices.extend(landed.notices);
+        for said in landed.notices {
+            // (of the download it is said already when others were committed before)
+            if !self.round.of_the_download().contains(&said) || !self.notices.contains(&said) {
+                self.notices.push(said);
+            }
+        }
         self.kept = landed.kept;
         if landed.rewritten {
             let _ = self.hooks.run(
@@ -1421,6 +1426,7 @@ fn step(
     if ahead.len() > usize::from(again) {
         let start = if skip { run.head_tree() } else { run.staged_tree() };
         run.large_files_ahead(start, &ahead, "no further commit was picked, and nothing was changed")?;
+        run.notices.extend(run.round.of_the_download().iter().cloned());
     }
     // a pick that was refused before it began leaves no pick head, but HEAD where the sequence left it and the item
     // first in the list: skipping it is a `reset --merge` to HEAD, and the item goes (below)

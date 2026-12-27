@@ -31,7 +31,7 @@ impl HeaderActions {
         }
         if item.is_checked_out_elsewhere(Some(&session.checkout_path())) {
             let path = item.worktree_path().unwrap_or_default();
-            self.open_with_notice(&path, &format!("{} is already checked out in {path}.", item.branch.name), cx);
+            self.open_branch_worktree(item.branch.name.clone(), path, cx);
             return;
         }
         let name = item.branch.name.clone();
@@ -161,11 +161,13 @@ impl HeaderActions {
                 // As a switch: the files the built-in engine left as they are, said beside the result.
                 let notes: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
                 let (sink, merged) = (notes.clone(), format!("Merged {source} into {current}"));
-                let task = this.run_write(
+                let engine_git = git.clone();
+                let task = this.run_write_with_sign_in(
                     format!("{subject}…"),
                     Some(merged.clone()),
                     OperationOptions::UNCANCELLABLE_WRITE,
-                    move |handle| {
+                    &engine_git,
+                    Arc::new(move |handle: crate::operations::OperationHandle| {
                         let row = handle.clone();
                         handle.downloads_for(Some(Download::Merge));
                         Self::with_progress(&*clock, handle, &subject, false, false, |progress, cancel| {
@@ -181,7 +183,7 @@ impl HeaderActions {
                                 })?;
                             Ok(())
                         })
-                    },
+                    }),
                     None,
                     cx,
                 );

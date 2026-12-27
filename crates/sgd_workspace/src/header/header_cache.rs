@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use sgd_core::{BranchDetails, Cancel, Git, RepositoryInventory, RepositoryLocation};
+use sgd_core::{BranchDetails, BranchParts, Cancel, Git, RepositoryInventory, RepositoryLocation};
 
 use crate::settings::PathKeys;
 
@@ -73,16 +73,20 @@ impl HeaderCache {
         Ok(inventory)
     }
 
-    /// Reads upstreams and remote-tracking branches again (worker threads) and caches them. C#:
-    /// `ReadBranchDetailsAsync`.
-    pub fn read_branch_details(
+    /// The branches with their upstreams and the remote-tracking ones, all from one read of the references, and caches
+    /// them. Worker threads. C#: `ReadBranchDetailsAsync`.
+    pub fn read_branches(
         &self,
         git: &Git,
         location: &RepositoryLocation,
         cancel: &Cancel,
-    ) -> anyhow::Result<BranchDetails> {
-        let details = git.read_branch_details(location, cancel)?;
-        *self.details.lock().expect("the details cache is not poisoned") = Some((common_of(location), details.clone()));
-        Ok(details)
+    ) -> anyhow::Result<(RepositoryInventory, BranchDetails)> {
+        let read = git.read_branches(location, BranchParts { details: true, tips: false }, cancel)?;
+        let details = read.details.expect("the details were asked for");
+        let common = common_of(location);
+        *self.inventory.lock().expect("the inventory cache is not poisoned") =
+            Some((common.clone(), read.inventory.clone()));
+        *self.details.lock().expect("the details cache is not poisoned") = Some((common, details.clone()));
+        Ok((read.inventory, details))
     }
 }

@@ -7,6 +7,7 @@
 //!    already holds a repository, which Git adopts, is refused by name: that is not done here yet);
 //!    `.gitmodules` must be on the disk when the repository has one (without it the new section would stand alone, and
 //!    the other submodules lose their addresses with the next commit), and must not be in conflict;
+//!    in a sparse checkout the path and `.gitmodules` must be inside it (Git clones first and then cannot stage them);
 //! 3. the repository is cloned into `.git/modules/<path>` (the path is the name), `core.worktree` and the `.git` file
 //!    connect it, and the files of its default branch (or of `origin/<branch>`, as a branch that follows it) are written;
 //! 4. `.gitmodules` gets `path`, `url` (as typed) and `branch`; `.git/config` gets `submodule.<name>.url` and then
@@ -17,19 +18,22 @@
 //! `.gitmodules` as it was (or no file), and the two settings it wrote.
 use crate::Git;
 use crate::cancel::Cancel;
-use crate::config_value::shown_address;
+use crate::config_value::{self, Choose, shown_address};
 use crate::model::RepositoryLocation;
 use crate::native_ignore::IgnoreAnswer;
 use crate::native_write::config_text::Written;
 use crate::native_write::hooks::{HookSet, index_changed};
 use crate::native_write::index_txn::IndexTxn;
 use crate::native_write::sharing;
+use crate::native_write::sparse::Rules;
 use crate::process::{full_path, git_error};
 use crate::progress::Progress;
 use crate::submodule_clone::{Created, Place, checked_git_dir, pointer_to};
-use crate::submodule_config::{check_submodule_name, starts_with_dot_dot_slash, starts_with_dot_slash, unsupported};
+use crate::submodule_config::{
+    Recorded, check_submodule_name, recorded_gitmodules, starts_with_dot_dot_slash, starts_with_dot_slash, unsupported,
+};
 use anyhow::Result;
-use git2::{Config, ErrorCode};
+use git2::Config;
 use std::path::Path;
 
 const OP: &str = "add a submodule";
@@ -47,54 +51,64 @@ fn fatal(error: &git2::Error) -> anyhow::Error {
 /// as resolved (Git does; a known difference).
 fn refuse_without_gitmodules(repo: &git2::Repository, modules_file: &Path) -> Result<()> {
     const FILE: &str = ".gitmodules";
-    let mut index = repo.index().map_err(|error| fatal(&error))?;
-    index.read(true).map_err(|error| fatal(&error))?;
-    let stages: Vec<u16> =
-        index.iter().filter(|entry| entry.path == FILE.as_bytes()).map(|entry| entry.flags >> 12 & 3).collect();
-    let is_there = match modules_file.symlink_metadata() {
-        Ok(_) => true,
-        Err(error) if crate::not_there::is_absent(&error) => false,
+    let recorded = recorded_gitmodules(repo).map_err(|error| fatal(&error))?;
+    match modules_file.symlink_metadata() {
+        Ok(_) if matches!(recorded, Recorded::InConflict) => {
+            return Err(git_error(
+                format!(
+                    "fatal: {FILE} is in conflict, and adding a submodule would record it as resolved. Resolve it first."
+                ),
+                128,
+            ));
+        }
+        Ok(_) => return Ok(()),
+        Err(error) if crate::not_there::is_absent(&error) => {}
         Err(error) => return Err(git_error(format!("fatal: could not read {FILE}: {error}"), 128)),
-    };
-    if !is_there {
-        let committed = || -> std::result::Result<bool, git2::Error> {
-            let tree = match repo.head() {
-                Ok(head) => head.peel_to_tree()?,
-                // (no commit yet)
-                Err(error) if matches!(error.code(), ErrorCode::UnbornBranch | ErrorCode::NotFound) => {
-                    return Ok(false);
-                }
-                Err(error) => return Err(error),
-            };
-            Ok(tree.get_name(FILE).is_some())
-        };
-        let way_out = match stages.is_empty() {
-            false if stages.iter().any(|stage| *stage != 0) => {
-                "It is in conflict: resolve that first, with the file in its place, and add the submodule again"
-            }
-            false => {
-                "Bring the file back (discard its deletion), or commit its deletion first, and add the submodule again"
-            }
-            true if committed().map_err(|error| fatal(&error))? => {
-                "Its deletion is staged: commit that first, or bring the file back, and add the submodule again"
-            }
-            true => return Ok(()),
-        };
-        return Err(git_error(
-            format!(
-                "fatal: please make sure that the {FILE} file is in the working tree\n{way_out}. Otherwise the addresses of \
-the other submodules would be lost."
-            ),
-            128,
-        ));
     }
-    if stages.iter().any(|stage| *stage != 0) {
-        return Err(git_error(
+    let way_out = match recorded {
+        Recorded::Nowhere => return Ok(()),
+        Recorded::Commit(_) => {
+            "Its deletion is staged: commit that first, or bring the file back, and add the submodule again"
+        }
+        Recorded::InConflict => {
+            "It is in conflict: resolve that first, with the file in its place, and add the submodule again"
+        }
+        Recorded::Index(_) => {
+            "Bring the file back (discard its deletion), or commit its deletion first, and add the submodule again"
+        }
+    };
+    Err(git_error(
+        format!(
+            "fatal: please make sure that the {FILE} file is in the working tree\n{way_out}. Otherwise the addresses of \
+the other submodules would be lost."
+        ),
+        128,
+    ))
+}
+
+/// Refuses what could not be staged in a sparse checkout: the new submodule, or `.gitmodules`, is outside it. Git finds out
+/// after the clone and leaves the folder and a setting behind.
+///
+/// The path is asked about as the folder it is, as Git's add does: in a cone, a new folder beside the cone's own is outside,
+/// though a file of that name would be inside (and so is the submodule's entry, once it is in the index).
+/// `end`: what is said last (after the clone something was made, and taking it back can fail).
+fn refuse_outside(repo: &git2::Repository, relative: &str, end: &str) -> Result<()> {
+    let rules = Rules::read(repo, OP)?;
+    let outside = |what: &str, way_out: &str| {
+        Err(git_error(
             format!(
-                "fatal: {FILE} is in conflict, and adding a submodule would record it as resolved. Resolve it first."
+                "fatal: {what} is outside the sparse checkout, so it could not be staged. {way_out}, then add the submodule again{end}."
             ),
             128,
-        ));
+        ))
+    };
+    if !rules.contains(format!("{relative}/").as_bytes()) {
+        let way_out =
+            "Choose a folder inside it, or add this one to the sparse checkout first (git sparse-checkout add)";
+        return outside(&format!("the folder '{relative}'"), way_out);
+    }
+    if !rules.contains(b".gitmodules") {
+        return outside("the file .gitmodules", "Add it to the patterns of the sparse checkout first");
     }
     Ok(())
 }
@@ -117,7 +131,6 @@ impl Git {
             .clone()
             .ok_or_else(|| git_error("fatal: this operation must be run in a work tree", 128))?;
         let repo = self.open_for_submodules(checkout)?;
-        crate::native_write::sparse::refuse(&repo, OP)?;
         let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
         Self::refuse_active_pathspecs(&config)?;
         crate::native_write::interrupted_merge::before_write(&repo, OP)?;
@@ -139,7 +152,8 @@ impl Git {
         if !check_submodule_name(name) {
             return Err(git_error(format!("fatal: '{name}' is not a valid submodule name"), 128));
         }
-        // 2. the path: the index, the ignore rules, the folder
+        // 2. the path: the sparse checkout, the index, the ignore rules, the folder
+        refuse_outside(&repo, relative, "; nothing was changed")?;
         {
             let index = repo.index().map_err(|error| fatal(&error))?;
             let below = format!("{relative}/");
@@ -154,6 +168,9 @@ impl Git {
             if index.iter().any(|entry| entry.path.starts_with(below.as_bytes())) {
                 return Err(git_error(format!("fatal: '{relative}' already exists in the index"), 128));
             }
+        }
+        if config_value::flag(&config, "core.ignorecase").unsupported(OP)?.unwrap_or(false) {
+            refuse_other_capitals(&repo, relative)?;
         }
         match self.paths_ignored(checkout, &[&format!("{relative}/")]).into_iter().next() {
             Some(IgnoreAnswer::Ignored) => {
@@ -274,6 +291,8 @@ submodule; the kept repository is in .git/modules.",
         let mut settings_written = None;
         let outcome = (|| -> Result<()> {
             cancel.check()?;
+            // (the patterns can be others since the clone began)
+            refuse_outside(&repo, relative, "")?;
             // (each file is read, changed and replaced under one lock: what another program saved during the clone is in it)
             let section = |key: &str| format!("submodule.{name}.{key}");
             let (path_key, url_key, branch_key) = (section("path"), section("url"), section("branch"));
@@ -339,4 +358,31 @@ submodule; the kept repository is in .git/modules.",
             }
         }
     }
+}
+
+/// Refuses a path whose folder, or the path itself as a folder, is in the index in other capitals, where `core.ignorecase` says
+/// that they do not count. The new entry would get the spelling of the index and `.gitmodules` the one that was typed, as
+/// with Git 2.56.1: then the submodule is under a path that `.gitmodules` does not have.
+fn refuse_other_capitals(repo: &git2::Repository, relative: &str) -> Result<()> {
+    let index = repo.index().map_err(|error| fatal(&error))?;
+    let whole = format!("{relative}/");
+    // (as the staging chooses: the deepest folder that is there counts, in the spelling of its first entry)
+    let found = whole.match_indices('/').rev().find_map(|(end, _)| {
+        let same = |path: &[u8]| path.get(..=end).is_some_and(|it| it.eq_ignore_ascii_case(&whole.as_bytes()[..=end]));
+        index.iter().find(|entry| same(&entry.path)).map(|entry| (end, entry.path))
+    });
+    let Some((end, path)) = found.filter(|(end, path)| path[..*end] != whole.as_bytes()[..*end]) else { return Ok(()) };
+    let there = String::from_utf8_lossy(&path[..end]);
+    let advice = match end == relative.len() {
+        true => "Choose another name".to_string(),
+        false => format!("Use the path '{there}{}'", whole[end..].trim_end_matches('/')),
+    };
+    Err(unsupported(
+        OP,
+        format!(
+            "the folder '{}' is in the repository as '{there}', and capitals do not count here (core.ignorecase); \
+             nothing was changed. {advice}.",
+            &whole[..end]
+        ),
+    ))
 }

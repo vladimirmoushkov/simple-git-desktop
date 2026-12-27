@@ -366,6 +366,19 @@ impl Git {
         cancel: &Cancel,
         authentication: Option<&GitAuthentication>,
     ) -> Result<()> {
+        self.rewrite_remote_noticing(location, rewrite, progress, cancel, authentication).map(drop)
+    }
+
+    /// The same, and says what the person has to know after it: large files that were pushed without their content, as
+    /// `lfs.allowincompletepush` allows.
+    pub fn rewrite_remote_noticing(
+        &self,
+        location: &RepositoryLocation,
+        rewrite: &RemoteRewrite,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+        authentication: Option<&GitAuthentication>,
+    ) -> Result<Vec<String>> {
         let uploads = crate::lfs::upload::Uploads::default();
         crate::network_retry::repeating(cancel, progress, |progress| {
             crate::lfs::upload::rounds(self, location, progress, cancel, &uploads, || {
@@ -404,7 +417,8 @@ impl Git {
                     )
                 })
             })
-        })
+        })?;
+        Ok(uploads.notices())
     }
 
     /// One command of a network operation: tracked (progress, phase-aware cancellation) or plain (`RunMutationAsync`).

@@ -64,6 +64,7 @@ const WRITES: &[&str] = &[
     repository::UNLOCK_WORKTREE,
     repository::MOVE_WORKTREE,
     repository::DELETE_WORKTREE,
+    repository::REMOVE_LEFT_WORKTREE,
     repository::SWITCH_BRANCH,
     repository::NEW_BRANCH,
     repository::MERGE_BRANCH,
@@ -345,6 +346,7 @@ impl App {
                     repository::UNLOCK_WORKTREE,
                     repository::MOVE_WORKTREE,
                     repository::DELETE_WORKTREE,
+                    repository::REMOVE_LEFT_WORKTREE,
                 ],
             };
             let can = self.header.read_with(cx, |header, cx| {
@@ -372,7 +374,7 @@ fn text_of(path: &Path) -> String {
 }
 
 /// A checkout on main, one commit ahead of its remote, with a staged, a changed and a new file, a stash, the branches
-/// `other` (free) and `side` (in a worktree), and a submodule at a newer commit.
+/// `other` (free) and `side` (in a worktree), a worktree whose making was stopped, and a submodule at a newer commit.
 fn repository(sandbox: &Sandbox, format: &str) -> PathBuf {
     let library = sandbox.path(&["library"]);
     init(&library, format, false);
@@ -400,6 +402,19 @@ fn repository(sandbox: &Sandbox, format: &str) -> PathBuf {
     run(&path, &["add", "second.txt"]);
     sandbox.commit_staged(&path, "Second");
     run(&path, &["worktree", "add", "--quiet", "-b", "side", &text_of(&sandbox.path(&["side"]))]);
+    // as a killed making leaves it, with the record of a process that has ended
+    let half = sandbox.path(&["half"]);
+    run(&path, &["worktree", "add", "--quiet", "-b", "half", &text_of(&half)]);
+    let admin = path.join(".git").join("worktrees").join("half");
+    std::fs::remove_file(admin.join("index")).unwrap();
+    std::fs::write(admin.join("locked"), "initializing\n").unwrap();
+    let mut ended =
+        std::process::Command::new("git").arg("--version").stdout(std::process::Stdio::null()).spawn().unwrap();
+    ended.wait().unwrap();
+    let host = sgd_core::native_write::lock_owner::host_name().unwrap();
+    let record =
+        format!("sgd-owner 1\nhost {host}\npid {}\nstart -\nnonce {}\n", ended.id(), "0123456789abcdef".repeat(2));
+    std::fs::write(admin.join("sgd-making"), record).unwrap();
     sandbox.write(&path, "stashed.txt", "stashed\n");
     run(&path, &["stash", "push", "--quiet", "-m", "a stash"]);
     sandbox.commit(&path.join("library"), "Newer");
@@ -557,6 +572,8 @@ fn every_other_write_is_disabled_with_the_reason(cx: &mut TestAppContext, other:
             // a branch behind its upstream, and one that differs from it
             repository::PULL,
             repository::REWRITE_REMOTE,
+            // only on the row of a half-made worktree: the rows' menus below
+            repository::REMOVE_LEFT_WORKTREE,
             // a submodule that is not initialized
             submodule::INITIALIZE,
             submodule::INITIALIZE_ALL,
@@ -569,13 +586,17 @@ fn every_other_write_is_disabled_with_the_reason(cx: &mut TestAppContext, other:
 
     let sha1: BTreeSet<&str> = sides[0].1.values().flatten().copied().collect();
     assert!(sha1.contains(repository::DELETE_BRANCH) && sha1.contains(repository::MOVE_WORKTREE), "{sha1:?}");
+    assert!(sha1.contains(repository::REMOVE_LEFT_WORKTREE), "{sha1:?}");
     let offered: Vec<_> = sides[1].1.iter().filter(|(_, can)| !can.is_empty()).collect();
     // what is proven of what SHA-1 has there; a branch that is checked out in another worktree is opened there: no write
     let proven = |(row, can): (&String, &BTreeSet<&'static str>)| {
         let kept: BTreeSet<&str> = can
             .iter()
             .copied()
-            .filter(|id| other.1.contains(id) || (row == "branch side" && *id == repository::SWITCH_BRANCH))
+            .filter(|id| {
+                let elsewhere = row == "branch side" || row == "branch half";
+                other.1.contains(id) || (elsewhere && *id == repository::SWITCH_BRANCH)
+            })
             .collect();
         (!kept.is_empty()).then(|| (row.clone(), kept))
     };

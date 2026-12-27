@@ -433,5 +433,55 @@ fn cancelling_kills_the_hook_and_everything_it_started() {
     assert_eq!((head_id(&pair.native), staged(&pair.native)), before);
 }
 
+/// A hook that refuses deletions (a new value of zeros) is asked at both of its chances, whatever keeps the branch: a file,
+/// `packed-refs`, or both. (Git tells it of a packed one in two more steps; the answer is the same.)
+#[test]
+fn a_hook_that_refuses_deletions_keeps_a_loose_and_a_packed_branch_as_with_git() {
+    let zero = "0".repeat(40);
+    for kept in ["loose", "packed", "both"] {
+        for state in ["preparing", "prepared"] {
+            for action in ["delete", "rename"] {
+                let [ours, git] = [true, false].map(|is_ours| {
+                    let sb = Sandbox::new("hook_refuses_deletions");
+                    let dir = sb.path("repo");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+                    git_ok(&dir, &["config", "user.name", COMMITTER.0]);
+                    git_ok(&dir, &["config", "user.email", COMMITTER.1]);
+                    git_dated_ok(&dir, T0, &["commit", "-q", "--allow-empty", "-m", "one"]);
+                    git_dated_ok(&dir, T0 + 1, &["commit", "-q", "--allow-empty", "-m", "two"]);
+                    git_ok(&dir, &["branch", "side", "main~1"]);
+                    if kept != "loose" {
+                        git_ok(&dir, &["pack-refs", "--all"]);
+                    }
+                    if kept == "both" {
+                        git_ok(&dir, &["update-ref", "refs/heads/side", "main"]);
+                    }
+                    let before = git_ok(&dir, &["for-each-ref"]);
+                    install(
+                        &dir,
+                        "reference-transaction",
+                        &format!(
+                            "[ \"$1\" = {state} ] || exit 0\nwhile read old new ref; do\n[ \"$new\" = {zero} ] && exit 1\ndone\nexit 0\n"
+                        ),
+                    );
+                    let is_done = match (is_ours, action) {
+                        (true, "delete") => delete_branch(&native(), &location(&dir), "side", true, &Cancel::new()).is_ok(),
+                        (true, _) => rename_branch(&native(), &location(&dir), "side", "other", &Cancel::new()).is_ok(),
+                        (false, "delete") => git_try(&dir, &["branch", "-D", "side"]).ok(),
+                        (false, _) => git_try(&dir, &["branch", "-m", "side", "other"]).ok(),
+                    };
+                    (is_done, git_ok(&dir, &["for-each-ref"]) == before)
+                });
+                assert_eq!(
+                    (ours, git),
+                    ((false, true), (false, true)),
+                    "{action}, {kept}, refused at {state}: ours, Git"
+                );
+            }
+        }
+    }
+}
+
 #[allow(dead_code)]
 fn unused(_: &Git) {}

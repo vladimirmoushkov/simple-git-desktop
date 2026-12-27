@@ -289,7 +289,7 @@ fn a_certificate_trusted_for_a_server_does_not_count_for_a_proxy() {
 }
 
 fn endpoint(url: String) -> Endpoint {
-    Endpoint { origin: origin_of(&url).unwrap(), url, user_info: None, asked_by_repository: false, by_ssh: false }
+    Endpoint { origin: origin_of(&url).unwrap(), url, user_info: None, asked_by_repository: false, ssh: None }
 }
 
 fn batch(git: &Git, folder: &Path, endpoint: &Endpoint, net: &Net) -> Result<Vec<u8>, String> {

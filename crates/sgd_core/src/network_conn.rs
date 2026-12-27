@@ -441,6 +441,91 @@ pub(crate) fn anonymize_url(url: &str) -> String {
     format!("{scheme}{shown}")
 }
 
+/// How the server of the SSH address `url` is reached: the address, what `ssh_config` says for the built-in ssh, and the program
+/// when it is not the built-in one.
+fn way_of_ssh(
+    git: &Git,
+    config: &Config,
+    url: &str,
+    profile: Option<&GitAuthentication>,
+    home: Option<&Path>,
+) -> Result<(SshAddress, SshSettings, Option<network_ssh_choice::Choice>)> {
+    let address = parse_ssh_address(url)?;
+    let files = DiskFiles;
+    // (a name that is not text stands in the context as one no rule means, and is refused where it is needed)
+    let local = local_user(git).unwrap_or_else(|_| Some(char::REPLACEMENT_CHARACTER.into())).unwrap_or_default();
+    let context = Context {
+        home,
+        host: &address.host,
+        user: address.user.as_deref(),
+        local_user: &local,
+        user_config: home.map(|home| home.join(".ssh").join("config")),
+        system_config: system_ssh_directory(git.variable("ProgramData").as_deref())
+            .map(|folder| folder.join("ssh_config")),
+        files: &files,
+    };
+    let (resolved, needs_openssh) = match resolve(&context) {
+        Ok(resolved) => (resolved, None),
+        Err(error) if crate::network_error::network_refused(&error).is_some() => (SshSettings::default(), Some(error)),
+        Err(error) => return Err(error),
+    };
+    // (without an `ssh` the other keys are still tried, and this one is refused when its turn comes)
+    let needs_openssh = needs_openssh.or_else(|| {
+        let methods = ssh_methods(profile, Some(&resolved), home);
+        let key = |method: &SshMethod| match method {
+            SshMethod::Key { private, .. } => only_openssh_can_use(private),
+            _ => None,
+        };
+        let (refusal, _) = methods.iter().find_map(key)?;
+        network_ssh_program::is_installed(git).then_some(refusal)
+    });
+    let choice = network_ssh_choice::choose(git, config, profile, needs_openssh)?;
+    Ok((address, resolved, choice))
+}
+
+/// The person's ssh program for a command of its own on the server of a remote.
+pub(crate) struct ForACommand {
+    pub program: std::sync::Arc<Program>,
+    /// The server, for a message.
+    pub host: String,
+    /// The connections to that server are the built-in ssh's: the program may know less than that one did.
+    pub beside_the_built_in: bool,
+}
+
+/// The program that a connection to `url` starts, or where the built-in ssh makes it, the person's OpenSSH: that one is offered
+/// `key` first, which signed in, and it asks through the app. None: there is none.
+pub(crate) fn program_for_a_command(
+    git: &Git,
+    config: &Config,
+    url: &str,
+    profile: Option<&GitAuthentication>,
+    key: Option<&Path>,
+    cancel: &Cancel,
+) -> Result<Option<ForACommand>> {
+    check_remote(git, config, url)?;
+    let home = home_directory(git);
+    let (address, _, choice) = way_of_ssh(git, config, url, profile, home.as_deref())?;
+    let beside_the_built_in = choice.is_none();
+    let choice = match choice {
+        Some(choice) => choice,
+        None => {
+            let Some(mut choice) = network_ssh_choice::beside_the_built_in(git, config, profile)? else {
+                return Ok(None);
+            };
+            // (a profile that names a key has it already)
+            if let Some(key) = key.and_then(Path::to_str).filter(|_| choice.own.is_empty()) {
+                choice.own = vec!["-i".to_string(), key.to_string()];
+            }
+            choice
+        }
+    };
+    let program = Program::new(git, choice, url, &address.host, cancel)?;
+    if beside_the_built_in {
+        program.asks_through_the_app();
+    }
+    Ok(Some(ForACommand { program, host: address.host, beside_the_built_in }))
+}
+
 impl<'a> Link<'a> {
     /// Checks the settings for `url` and works out the connection. Fails, naming the setting, for what the engine
     /// refuses.
@@ -482,39 +567,8 @@ impl<'a> Link<'a> {
             link.connect_url = address;
         }
         if is_ssh(url) && folder.is_none() {
-            let address = parse_ssh_address(url)?;
-            let files = DiskFiles;
-            // (a name that is not text stands in the context as one no rule means, and is refused where it is needed)
-            let local =
-                local_user(git).unwrap_or_else(|_| Some(char::REPLACEMENT_CHARACTER.into())).unwrap_or_default();
-            let context = Context {
-                home: link.home.as_deref(),
-                host: &address.host,
-                user: address.user.as_deref(),
-                local_user: &local,
-                user_config: link.home.as_ref().map(|home| home.join(".ssh").join("config")),
-                system_config: system_ssh_directory(git.variable("ProgramData").as_deref())
-                    .map(|folder| folder.join("ssh_config")),
-                files: &files,
-            };
-            let (resolved, needs_openssh) = match resolve(&context) {
-                Ok(resolved) => (resolved, None),
-                Err(error) if crate::network_error::network_refused(&error).is_some() => {
-                    (SshSettings::default(), Some(error))
-                }
-                Err(error) => return Err(error),
-            };
-            // (without an `ssh` the other keys are still tried, and this one is refused when its turn comes)
-            let needs_openssh = needs_openssh.or_else(|| {
-                let methods = ssh_methods(link.profile, Some(&resolved), link.home.as_deref());
-                let key = |method: &SshMethod| match method {
-                    SshMethod::Key { private, .. } => only_openssh_can_use(private),
-                    _ => None,
-                };
-                let (refusal, _) = methods.iter().find_map(key)?;
-                network_ssh_program::is_installed(git).then_some(refusal)
-            });
-            if let Some(choice) = network_ssh_choice::choose(git, config, link.profile, needs_openssh)? {
+            let (address, resolved, choice) = way_of_ssh(git, config, url, profile, link.home.as_deref())?;
+            if let Some(choice) = choice {
                 // (ssh reads its own settings: it gets the address as it is written)
                 let program = Program::new(git, choice, url, &address.host, cancel)?;
                 link.connect_url = program.connect_url();
@@ -606,6 +660,12 @@ impl<'a> Link<'a> {
             self.waits.keep_of_a_push(crate::network_policy::push_kept_in_memory(config, &self.connect_url)?);
         }
         Ok(())
+    }
+
+    /// The key file that the server let in, when the built-in ssh made the connection with one. (An agent's key has no file that
+    /// is known here.)
+    pub(crate) fn signed_in_with(&self) -> Option<PathBuf> {
+        self.state.last_key.borrow().as_ref().map(|(file, _)| file.clone())
     }
 
     fn is_http(&self) -> bool {

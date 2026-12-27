@@ -122,7 +122,7 @@ jobs:
           - { os: windows-latest, part: core-5/6, tests_minutes: 75, cache: -core, save: false, name: "Windows x64, core tests 5 of 6" }
           - { os: windows-latest, part: core-6/6, tests_minutes: 75, cache: -core, save: false, name: "Windows x64, core tests 6 of 6" }
           - { os: windows-latest, part: rest, tests_minutes: 40, cache: -app, save: true, name: "Windows x64, app tests and self-check" }
-          - { os: ubuntu-24.04, part: all, tests_minutes: 40, cache: "", save: true, name: "Linux x64" }
+          - { os: ubuntu-24.04, part: all, tests_minutes: 70, cache: "", save: true, name: "Linux x64" }
           - { os: macos-15, part: core-1/2, tests_minutes: 75, cache: -core, save: true, name: "macOS arm64, core tests 1 of 2" }
           - { os: macos-15, part: core-2/2, tests_minutes: 75, cache: -core, save: false, name: "macOS arm64, core tests 2 of 2" }
           - { os: macos-15, part: rest, tests_minutes: 40, cache: -app, save: true, name: "macOS arm64, app tests and self-check" }

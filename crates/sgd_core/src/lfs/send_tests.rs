@@ -249,7 +249,7 @@ impl Case {
             origin: HOME.to_string(),
             user_info: None,
             asked_by_repository: false,
-            by_ssh: false,
+            ssh: None,
         };
         let file = self.folder.join("config");
         let config = || Ok(git2::Config::open(&file)?);

@@ -155,6 +155,7 @@ pub(crate) use comparison::display_arguments;
 pub(crate) use comparison::patch_arguments;
 pub use config_context::{git_for_windows_roots, git_for_windows_roots_for};
 pub use config_value::shown_address;
+pub use inventory::{BranchParts, BranchesRead};
 pub use line_staging::{LinePick, PickedLine};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
@@ -180,7 +181,7 @@ pub fn pack_commits_read_for_tests() -> usize {
 pub use native_ignore::IgnoreAnswer;
 pub use native_incremental::WatchJournal;
 pub use native_write::abort::MergeToAbort;
-pub use native_write::half_made::{HalfMadeRefusal, HalfMadeWorktree, half_made_refusal};
+pub use native_write::half_made::{HalfMadeKind, HalfMadeRefusal, HalfMadeWorktree, half_made_refusal};
 pub use native_write::interrupted_merge::{
     InterruptedMerge, InterruptedMergeChanged, InterruptedMergeState, interrupted_merge_changed,
 };

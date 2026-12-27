@@ -515,6 +515,24 @@ mod git_operation_progress {
         assert!(!can_cancel(cx));
     }
 
+    /// The upload before a push, also where the phase names the server: Cancel stays and the amount follows.
+    #[gpui::test]
+    fn an_upload_of_large_files_says_how_much_and_keeps_cancel(cx: &mut TestAppContext) {
+        let clock = ManualClock::new();
+        let tracker = new_tracker(cx);
+        let operation = start(&tracker, "Pushing main…", OperationOptions::WRITE, cx);
+        let progress = GitOperationProgress::new(clock.as_ref(), operation.clone(), "Pushing main", true, false, None);
+        for name in [Progress::UPLOADING_LARGE_FILES.to_string(), "Uploading large files to lfs.example".to_string()] {
+            let mut upload = phase(&name, Some(15), true, false);
+            upload.detail = Some("12 of 80 MB".into());
+            progress.report(upload);
+            settle(cx);
+            assert_eq!(text(&tracker, &operation, cx), format!("Pushing main · {name}, 12 of 80 MB"));
+            assert!(read(&tracker, cx, |t| t.get(operation.id()).unwrap().can_cancel()));
+            assert!(!read(&tracker, cx, |t| t.is_downloading()), "an upload frees nothing");
+        }
+    }
+
     /// "Download LFS files" says what it does itself: only the amount follows, behind the last " · ".
     #[gpui::test]
     fn the_download_of_large_files_says_it_once(cx: &mut TestAppContext) {

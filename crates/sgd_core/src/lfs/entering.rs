@@ -287,7 +287,7 @@ impl<'a> Entering<'a> {
             let path = waiting.into_object(&self.store)?;
             self.reading.is_placed(&path);
             if let Some(seen) = seen(&path) {
-                self.arrived().0.insert(path, seen);
+                self.arrived().objects.insert(path, seen);
             }
         } else {
             drop(copy);
@@ -312,7 +312,7 @@ impl<'a> Entering<'a> {
         if self.store.settle(&pointer.oid, Some(&object), self.reading).is_err() || seen(&path) != Some(known) {
             return Ok(false);
         }
-        self.arrived().0.insert(path, known);
+        self.arrived().objects.insert(path, known);
         Ok(true)
     }
 

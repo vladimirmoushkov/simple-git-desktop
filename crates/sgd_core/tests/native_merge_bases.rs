@@ -1513,3 +1513,119 @@ fn after_a_conflict_of_a_moved_file_a_side_a_commit_and_an_abort_are_gits() {
         }
     }
 }
+
+/// `levels` times two commits are merged into each other, each time with a change of either side.
+fn merged_many_times(repo: &Repository, levels: usize) -> (Oid, Oid) {
+    let with = |a: usize, b: usize| files(&[("a", &format!("{a}\n")), ("b", &format!("{b}\n"))]);
+    let mut tips = plain(repo, &with(0, 0), &with(1, 0), &with(0, 1));
+    for level in 1..=levels {
+        let sides = [with(level + 1, level), with(level, level + 1)];
+        tips = crossed(repo, [tips.0, tips.1], &sides[0], &sides[1], 3 * level as i64);
+    }
+    tips
+}
+
+/// Two commits that merge the same `count` commits.
+fn with_many_bases(repo: &Repository, count: usize) -> (Oid, Oid) {
+    let with = |a: &str, b: &str| files(&[("a", a), ("b", b)]);
+    let below = commit(repo, &with("0\n", "0\n"), &[], 0);
+    let bases: Vec<Oid> = (1..=count).map(|n| commit(repo, &with("0\n", "0\n"), &[below], n as i64)).collect();
+    let late = count as i64 + 1;
+    (commit(repo, &with("1\n", "0\n"), &bases, late), commit(repo, &with("0\n", "1\n"), &bases, late + 1))
+}
+
+/// The merge on a thread with half a megabyte of stack, and Git's.
+fn merges_on_a_small_stack(what: &str, make: impl Fn(&Repository) -> (Oid, Oid)) {
+    let sb = Sandbox::new("merge_small_stack");
+    let work = Pair::empty(&sb).native;
+    let repo = Repository::open(&work).unwrap();
+    let (ours, theirs) = make(&repo);
+    let right = git_ok(&work, &["merge-tree", "--write-tree", &ours.to_string(), &theirs.to_string()]);
+    let merge = move || {
+        let merged = sgd_core::native_write::merge_compute::compute(&repo, ours, theirs).unwrap().unwrap();
+        assert!(merged.is_clean());
+        merged.write_tree(&repo).unwrap()
+    };
+    let merged = std::thread::Builder::new().stack_size(512 * 1024).spawn(merge).unwrap().join().unwrap();
+    assert_eq!(merged.to_string(), right.trim(), "{what}");
+}
+
+/// Histories that are merged into each other many times are merged as Git merges them, on a small stack too. (More than there
+/// is would end the whole program.)
+#[test]
+fn histories_merged_into_each_other_many_times_are_merged_on_a_small_stack() {
+    for levels in [1_000, 3_000] {
+        merges_on_a_small_stack(&format!("{levels} levels"), |repo| merged_many_times(repo, levels));
+    }
+    merges_on_a_small_stack("300 bases", |repo| with_many_bases(repo, 300));
+}
+
+#[test]
+#[ignore = "takes long: 3,000 merge bases on one level"]
+fn very_many_bases_are_merged_on_a_small_stack() {
+    merges_on_a_small_stack("3,000 bases", |repo| with_many_bases(repo, 3_000));
+}
+
+/// The bases conflict at each of twelve levels: each has its markers in the base of the one above, two longer a level.
+#[test]
+fn bases_that_conflict_at_many_levels_have_gits_markers() {
+    for style in ["merge", "diff3", "zdiff3"] {
+        let sb = Sandbox::new("merge_many_levels");
+        let pair = pair_of(&sb, |repo| {
+            let with = |text: String| files(&[("d/f", &ten(&[(1, &text)]))]);
+            let mut tips = plain(repo, &with("below".into()), &with("x0".into()), &with("y0".into()));
+            for level in 1..=12 {
+                let sides = [with(format!("x{level}")), with(format!("y{level}"))];
+                tips = crossed(repo, [tips.0, tips.1], &sides[0], &sides[1], 3 * level);
+            }
+            tips
+        });
+        pair.both(|d| {
+            git_ok(d, &["config", "merge.conflictstyle", style]);
+        });
+        assert_eq!(act(&pair, false), Ok(false), "{style}");
+        let stages = git_ok(&pair.native, &["ls-files", "-u"]);
+        let base = stages.lines().find(|line| line.contains(" 1\t")).expect("a conflict with a base");
+        let base = git_ok(&pair.native, &["cat-file", "blob", base.split(' ').nth(1).unwrap()]);
+        let levels = if style == "merge" { 1 } else { 12 };
+        let longest = format!("\n{} Temporary merge branch 1\n", "<".repeat(7 + 2 * levels));
+        assert!(base.contains(&longest), "{style}: {base}");
+    }
+}
+
+/// A cancel between the merges of the bases ends the merge, with the branch, the index and the files as they were.
+#[test]
+fn a_cancel_between_the_merges_of_the_bases_ends_the_merge() {
+    let sb = Sandbox::new("merge_bases_cancel");
+    let pair = pair_of(&sb, |repo| merged_many_times(repo, 200));
+    let before = snapshot(&pair.native);
+    let head = head_id(&pair.native);
+    let cancel = sgd_core::Cancel::new();
+    let (theirs, seen) = (cancel.clone(), std::rc::Rc::new(std::cell::Cell::new(0)));
+    let steps = seen.clone();
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |step| {
+        steps.set(steps.get() + usize::from(step == "merge:bases"));
+        if steps.get() == 100 {
+            theirs.cancel();
+        }
+        None
+    })));
+    let merge = |cancel: &sgd_core::Cancel| {
+        sgd_core::native_write::merge_branch(
+            &native_dated(T0 + 9),
+            &pair.location(),
+            "main",
+            &head,
+            "side",
+            None,
+            cancel,
+        )
+    };
+    let ended = merge(&cancel);
+    sgd_core::native_write::set_failpoint(None);
+    assert!(sgd_core::is_cancelled(&ended.expect_err("cancelled")));
+    assert_eq!(seen.get(), 100, "nothing more is merged");
+    assert_eq!(snapshot(&pair.native), before);
+    assert!(!git_dir(&pair.native).join("MERGE_HEAD").exists());
+    assert_eq!(act(&pair, false), Ok(false));
+}

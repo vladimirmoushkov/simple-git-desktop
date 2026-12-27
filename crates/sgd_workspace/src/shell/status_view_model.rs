@@ -38,6 +38,7 @@ struct Shown {
     can_cancel: bool,
     error_text: SharedString,
     error_tooltip: SharedString,
+    error_is_quiet: bool,
     notice_labels: Vec<(SharedString, Option<SharedString>)>,
     error_label: Option<SharedString>,
     show_back: bool,
@@ -145,6 +146,11 @@ impl StatusViewModel {
         &self.shown.error_text
     }
 
+    /// The error that is shown passes by itself: it is not drawn as a failure.
+    pub fn error_is_quiet(&self) -> bool {
+        self.shown.error_is_quiet
+    }
+
     pub fn error_tooltip(&self) -> &SharedString {
         &self.shown.error_tooltip
     }
@@ -235,6 +241,7 @@ impl StatusViewModel {
             can_cancel: busy && current.is_some_and(|operation| operation.can_cancel()),
             error_text: error.map(|error| SharedString::from(error.summary.clone())).unwrap_or_default(),
             error_tooltip: error.map(|error| SharedString::from(error.details.clone())).unwrap_or_default(),
+            error_is_quiet: error.is_some() && tracker.error_is_quiet(),
             notice_labels: tracker
                 .notice_actions()
                 .iter()

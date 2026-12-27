@@ -38,7 +38,11 @@ pub(super) fn seen(path: &Path) -> Option<Seen> {
 
 /// The objects that an operation downloaded itself, by their paths. Their digests were right when they got their names.
 #[derive(Default)]
-pub(crate) struct Arrived(pub HashMap<PathBuf, Seen>);
+pub(crate) struct Arrived {
+    pub objects: HashMap<PathBuf, Seen>,
+    /// What the person has to hear of the download when the operation is done.
+    pub said: Vec<String>,
+}
 
 /// What one operation knows while it reads large files: the person's Cancel, and the objects that it has read whole. The
 /// second proof of the same move only looks whether such an object is still the file that was read.
@@ -77,6 +81,8 @@ struct Conflict {
     why: NotHad,
     /// Where the store has the content of a file.
     kept: BTreeMap<String, String>,
+    /// About the download itself.
+    said: Vec<String>,
 }
 
 impl Reading {
@@ -111,8 +117,9 @@ impl Reading {
     /// These need no second look at their content while they are the files that arrived, and no flush: they and their
     /// folders had it.
     pub(crate) fn knows(&self, arrived: &Arrived) {
-        self.settled().objects.extend(arrived.0.iter().map(|(path, seen)| (path.clone(), *seen)));
-        self.whole().extend(arrived.0.iter().map(|(path, seen)| (path.clone(), *seen)));
+        self.conflict().said.clone_from(&arrived.said);
+        self.settled().objects.extend(arrived.objects.iter().map(|(path, seen)| (path.clone(), *seen)));
+        self.whole().extend(arrived.objects.iter().map(|(path, seen)| (path.clone(), *seen)));
     }
 
     pub(crate) fn asks_for_missing(&self, asks: bool) {
@@ -187,8 +194,14 @@ impl Reading {
             notices.push(format!("{said}. Only the Git LFS pointer is there. To get it, use “Download LFS files”"));
         }
         drop(conflict);
+        notices.extend(self.of_the_download());
         notices.extend(self.kept());
         notices
+    }
+
+    /// Those of them that are about the download itself.
+    pub(crate) fn of_the_download(&self) -> Vec<String> {
+        self.conflict().said.clone()
     }
 
     /// Those of them that are true as soon as the first file is written: where the content is that a file had.
@@ -359,6 +372,18 @@ impl Store {
     /// on the disk, and its name is after [`Reading::settle_folders`]; on an error only a temporary file was made, and it is
     /// removed again.
     pub(crate) fn keep(&self, file: &Path, expected: &Pointer, reading: &Reading) -> Result<()> {
+        self.keep_telling(file, expected, reading, &|| reading.is_cancelled(), &|_| {})
+    }
+
+    /// The same until `stop` says yes, and `has` hears of each part how many bytes it had.
+    pub(crate) fn keep_telling(
+        &self,
+        file: &Path,
+        expected: &Pointer,
+        reading: &Reading,
+        stop: &dyn Fn() -> bool,
+        has: &dyn Fn(u64),
+    ) -> Result<()> {
         static NUMBER: AtomicU32 = AtomicU32::new(0);
         let target = self.path(&expected.oid);
         let folder = target.parent().expect("a folder above");
@@ -370,9 +395,9 @@ impl Store {
         let source = File::open(file)?;
         let mut object = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
         let shared = sharing::lfs_file(&object, &temporary);
-        let written = shared.and_then(|()| failpoint("lfs:copy")).and_then(|()| {
-            copy(one_more(source, expected.size), &mut Written(&mut object), &|| reading.is_cancelled())
-        });
+        let written = shared
+            .and_then(|()| failpoint("lfs:copy"))
+            .and_then(|()| copy(one_more(source, expected.size), &mut Told(Written(&mut object), has), stop));
         let written = written.and_then(|found| failpoint("lfs:full").map(|()| found));
         let written = written.and_then(|found| flush::file(&object, Own::LargeFile).map(|()| found));
         // (a network disk tells a full quota here at the latest)
@@ -444,6 +469,20 @@ impl Write for Written<'_> {
     fn write(&mut self, bytes: &[u8]) -> Result<usize> {
         failpoint("lfs:part")?;
         self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.0.flush()
+    }
+}
+
+struct Told<'a>(Written<'a>, &'a dyn Fn(u64));
+
+impl Write for Told<'_> {
+    fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+        let count = self.0.write(bytes)?;
+        (self.1)(count as u64);
+        Ok(count)
     }
 
     fn flush(&mut self) -> Result<()> {

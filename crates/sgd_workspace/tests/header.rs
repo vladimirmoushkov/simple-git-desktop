@@ -17,23 +17,24 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{AppContext as _, Entity, Task, TestAppContext};
-use sgd_core::{Cancel, Git, Worktree};
+use sgd_core::{Cancel, Git, HalfMadeKind, HalfMadeWorktree, Worktree};
 use sgd_workspace::commands::changes_commands;
 use sgd_workspace::commands::{CommandRegistry, repository_commands as ids};
 use sgd_workspace::dialogs::form::edit;
 use sgd_workspace::dialogs::{AnyDialog, ConfirmationDialog, DialogModel, DialogService, FieldId, FormModel};
 use sgd_workspace::header::{
     CloneDialog, FolderPathDialog, LockWorktreeDialog, MoveWorktreeDialog, NewBranchDialog, NewWorktreeDialog,
-    NoHeaderHooks, PublishDialog, RepositoryRegistry, RewriteRemoteDialog, RowTarget, SwitchWithChangesDialog,
-    SyncRules, SyncVerb,
+    NoHeaderHooks, PublishDialog, RemoveLeftDialog, RepositoryRegistry, RewriteRemoteDialog, RowTarget,
+    SwitchWithChangesDialog, SyncRules, SyncVerb,
 };
 use sgd_workspace::operations::{
     Download, GitOperationProgress, OperationHandle, OperationOptions, OperationTracker, WAIT_FOR_WRITE,
 };
 use sgd_workspace::platform::{FileFilter, FilePicker, OsInfo};
+use sgd_workspace::platform::{ShellLaunchError, ShellLauncher};
 use sgd_workspace::selectors::{BranchItem, RepositoryItem, SelectorRow, SelectorViewModel, WorktreeItem};
 use sgd_workspace::settings::{
     GitAuthentication, GitAuthenticationKind, PathKeys, SavedRemoteAuthentication, SettingsLocation, SettingsStore,
@@ -101,6 +102,7 @@ struct Header {
     title: Entity<TitleBarViewModel>,
     actions: Entity<sgd_workspace::header::HeaderActions>,
     files: Rc<TestFiles>,
+    clock: Arc<sgd_workspace::threading::ManualClock>,
     _settings_folder: Sandbox,
 }
 
@@ -125,6 +127,7 @@ impl Header {
     }
 
     fn new_over(cx: &mut TestAppContext, git: Git) -> Header {
+        let clock = sgd_workspace::threading::ManualClock::new();
         let folder = Sandbox::new("header-settings");
         let mut settings = SettingsStore::new(SettingsLocation::new(folder.path(&["settings.json"])));
         settings.load();
@@ -141,7 +144,7 @@ impl Header {
                     settings,
                     comparisons: None,
                     os: OsInfo::current(),
-                    clock: sgd_workspace::threading::ManualClock::new(),
+                    clock: clock.clone(),
                 },
                 cx,
             )
@@ -173,6 +176,7 @@ impl Header {
             actions,
             files,
             _settings_folder: folder,
+            clock,
         };
         header.settle(cx);
         header
@@ -916,7 +920,7 @@ fn cancel_next_write(
                 done.set(true);
                 let token = operation.cancel_token().clone();
                 std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(after_ms));
+                    std::thread::sleep(Duration::from_millis(after_ms));
                     token.cancel();
                 });
             }
@@ -1567,6 +1571,587 @@ fn a_missing_row_left_by_a_stopped_removal_has_delete_and_another_missing_row_do
     assert!(remaining.iter().all(|tree| name_of(&tree.path) != "missing_rows-stopped"), "{remaining:?}");
     assert!(remaining.iter().any(|tree| name_of(&tree.path) == "missing_rows-lost"));
     assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
+}
+
+/// Records the folders it is asked to open.
+#[derive(Default)]
+struct OpenedFolders(std::sync::Mutex<Vec<String>>);
+
+impl ShellLauncher for OpenedFolders {
+    fn open_folder(&self, path: &str) -> Result<(), ShellLaunchError> {
+        self.0.lock().unwrap().push(path.to_string());
+        Ok(())
+    }
+    fn reveal_file(&self, _: &str) -> Result<(), ShellLaunchError> {
+        unreachable!("only folders are opened here")
+    }
+    fn open_terminal(&self, _: &str) -> Result<(), ShellLaunchError> {
+        unreachable!("only folders are opened here")
+    }
+    fn open_file(&self, _: &str) -> Result<(), ShellLaunchError> {
+        unreachable!("only folders are opened here")
+    }
+    fn open_uri(&self, _: &str) -> Result<(), ShellLaunchError> {
+        unreachable!("only folders are opened here")
+    }
+}
+
+/// What removals left in the Git folder: the finished one gets no row, the other one a row that only opens its folder.
+#[gpui::test]
+fn a_folder_that_a_removal_did_not_finish_is_named_and_only_opened(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("leftovers");
+    let main = init(&sandbox, "leftovers");
+    let unproven = main.join(".git").join("sgd-half-made-0123456789abcdef");
+    let finished = main.join(".git").join("sgd-gone-worktree-0123456789abcdef");
+    std::fs::create_dir_all(&unproven).unwrap();
+    std::fs::create_dir_all(&finished).unwrap();
+    std::fs::write(unproven.join("work.txt"), "mine\n").unwrap();
+
+    let (header, _git) = Header::opened_on(cx, &main, true);
+    let opened = Arc::new(OpenedFolders::default());
+    let actions = header.title.read_with(cx, |title, _| title.actions().cloned()).expect("attached");
+    actions.update(cx, |actions, cx| actions.set_launcher(opened.clone(), cx));
+    let rows = header.worktree_rows(cx);
+    assert_eq!(rows.len(), 2, "the checkout and the folder that may hold work");
+    let row = header.worktree_row(cx, &unproven);
+    assert_eq!(row.item.tags, ["Left behind"]);
+    assert!(!row.item.is_enabled);
+    let tooltip = row.item.tooltip.clone().unwrap();
+    assert!(tooltip.ends_with("Look into it, then delete it yourself."), "{tooltip}");
+    let commands: Vec<&str> = row.item.actions.iter().map(|action| action.command.as_ref()).collect();
+    assert_eq!(commands, [ids::OPEN_LEFT_FOLDER]);
+    assert!(!header.row_action(cx, ids::REMOVE_LEFT_WORKTREE, RowTarget::Worktree(row.clone())));
+    assert!(header.row_action(cx, ids::OPEN_LEFT_FOLDER, RowTarget::Worktree(row)));
+    header.settle(cx);
+    let opened = opened.0.lock().unwrap().clone();
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert_eq!(name_of(Path::new(&opened[0])), "sgd-half-made-0123456789abcdef");
+    assert!(unproven.join("work.txt").exists());
+}
+
+/// The engine refuses to delete what an earlier removal may not have finished, and the dialog's answer keeps its words.
+/// (No row offers it: the item is made as if the registration had become such a folder while the list was open.)
+#[gpui::test]
+fn removing_what_may_hold_work_is_refused_in_the_engines_words(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("unproven-refused");
+    let main = init(&sandbox, "unproven-refused");
+    let name = "sgd-half-made-0123456789abcdef";
+    let folder = main.join(".git").join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("work.txt"), "mine\n").unwrap();
+    let (header, git) = Header::opened_on(cx, &main, true);
+    let common = git.expect("native").open(&main).unwrap().common_directory;
+    let half = HalfMadeWorktree {
+        kind: HalfMadeKind::Worktree,
+        id: name.to_string(),
+        folder: Some(folder.clone()),
+        branch: None,
+        is_abandoned: true,
+    };
+    let item = Arc::new(WorktreeItem::unfinished(half, None, &common));
+    assert!(header.row_action(cx, ids::REMOVE_LEFT_WORKTREE, RowTarget::Worktree(item)));
+    let dialog = header.shown_at_once::<RemoveLeftDialog>(cx);
+    assert!(pump(cx, |cx| dialog.read_with(cx, |d, _| d.files().is_some())), "the files were not read");
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    let said = header.error_details(cx);
+    assert!(said.ends_with("Look into it, then delete it yourself. Nothing was changed."), "{said}");
+    assert!(folder.join("work.txt").exists());
+}
+
+// ---------------------------------------------------------------------------------------------- a busy repository
+
+/// What a status says when a program changes the index while it is read.
+const RACE: &str = "the index changed while it was read";
+
+/// Refreshes and waits.
+fn refreshed(cx: &mut TestAppContext, header: &Header) {
+    header.controller.update(cx, |controller, cx| controller.refresh(false, cx));
+    header.settle(cx);
+}
+
+/// The changed paths and the branches that are shown.
+fn shown(cx: &mut TestAppContext, header: &Header) -> (Vec<String>, Vec<String>) {
+    let changed = header.controller.read_with(cx, |controller, _| {
+        let session = controller.session().expect("open");
+        session.status.changes.iter().map(|change| change.path.to_string()).collect()
+    });
+    let branches = header.title.read_with(cx, |title, _| title.branches().iter().map(|b| b.name.clone()).collect());
+    (changed, branches)
+}
+
+#[gpui::test]
+fn a_busy_refresh_keeps_the_lists_until_one_succeeds(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("busy-refresh");
+    let main = init(&sandbox, "busy-refresh");
+    cli(&main, &["branch", "gone"]);
+    std::fs::write(main.join("first.txt"), "1\n").unwrap();
+    let header = Header::opened(cx, &main);
+    let before = shown(cx, &header);
+    assert_eq!(before, (vec!["first.txt".to_string()], vec!["gone".to_string(), "main".to_string()]));
+
+    cli(&main, &["branch", "--quiet", "-D", "gone"]);
+    std::fs::write(main.join("later.txt"), "2\n").unwrap();
+    // two refreshes in a row find the repository busy: each reads once
+    header.controller.read_with(cx, |controller, _| controller.find_busy_next(&[RACE, RACE]));
+    for left in [1, 0] {
+        refreshed(cx, &header);
+        assert_eq!(header.controller.read_with(cx, |controller, _| controller.busy_reads_left()), left);
+        assert_eq!(shown(cx, &header), before);
+        assert!(header.error_details(cx).contains(RACE), "{}", header.error_details(cx));
+        let said = header.operations.read_with(cx, |o, _| (o.error().map(|e| e.summary.clone()), o.error_is_quiet()));
+        assert_eq!(said, (Some("Another program is using this repository. Reading again shortly.".to_string()), true));
+    }
+
+    refreshed(cx, &header);
+    let (changed, branches) = shown(cx, &header);
+    assert_eq!(changed, ["first.txt", "later.txt"]);
+    assert_eq!(branches, ["main"], "the removed branch goes");
+    assert!(!header.has_error(cx), "{}", header.error_details(cx));
+}
+
+/// Advances the clock and lets what it started finish.
+fn later(cx: &mut TestAppContext, header: &Header, seconds: u64) {
+    header.clock.advance(Duration::from_secs(seconds));
+    header.settle(cx);
+}
+
+/// A program that only reads a file changes nothing, so no watcher says that it is free again.
+#[gpui::test]
+fn a_busy_checkout_is_read_again_without_a_change_or_a_click(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("busy-again");
+    let main = init(&sandbox, "busy-again");
+    let header = Header::opened(cx, &main);
+    let left = |cx: &mut TestAppContext| header.controller.read_with(cx, |c, _| c.busy_reads_left());
+    std::fs::write(main.join("later.txt"), "2\n").unwrap();
+    header.controller.read_with(cx, |controller, _| controller.find_busy_next(&[RACE; 6]));
+    refreshed(cx, &header);
+    assert_eq!(left(cx), 5);
+    // after 2, 5, 15, then every 30 seconds, and not before
+    for (early, rest, remaining) in [(1, 1, 4), (4, 1, 3), (14, 1, 2), (29, 1, 1), (29, 1, 0)] {
+        later(cx, &header, early);
+        assert_eq!(left(cx), remaining + 1);
+        later(cx, &header, rest);
+        assert_eq!(left(cx), remaining);
+        assert!(shown(cx, &header).0.is_empty());
+        assert!(header.error_details(cx).contains(RACE), "{}", header.error_details(cx));
+    }
+    later(cx, &header, 30);
+    assert_eq!(shown(cx, &header).0, ["later.txt"]);
+    assert!(!header.has_error(cx), "{}", header.error_details(cx));
+
+    // and the next time the waits begin again
+    header.controller.read_with(cx, |controller, _| controller.find_busy_next(&[RACE]));
+    std::fs::write(main.join("third.txt"), "3\n").unwrap();
+    refreshed(cx, &header);
+    later(cx, &header, 2);
+    assert_eq!(shown(cx, &header).0, ["later.txt", "third.txt"]);
+}
+
+#[gpui::test]
+fn busy_lists_of_branches_are_read_again_and_an_inactive_window_waits(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("busy-lists");
+    let main = init(&sandbox, "busy-lists");
+    let header = Header::opened(cx, &main);
+    cli(&main, &["branch", "new"]);
+    header.controller.read_with(cx, |controller, _| controller.find_lists_busy_next(1));
+    refreshed(cx, &header);
+    assert_eq!(shown(cx, &header).1, ["main"]);
+    header.shell.update(cx, |shell, cx| shell.window_deactivated(cx));
+    later(cx, &header, 60);
+    assert_eq!(shown(cx, &header).1, ["main"]);
+    header.shell.update(cx, |shell, cx| shell.window_activated(cx));
+    // (the activation reads half a second later)
+    cx.executor().advance_clock(Duration::from_millis(600));
+    header.settle(cx);
+    assert_eq!(shown(cx, &header).1, ["main", "new"]);
+}
+
+#[gpui::test]
+fn closing_or_opening_another_repository_forgets_the_planned_reading(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("busy-left");
+    let first = init(&sandbox, "busy-left");
+    let second = init(&sandbox, "busy-left-other");
+    let header = Header::opened(cx, &first);
+    // (one reason is taken by the refresh; the other shows whether anything reads again)
+    for closes in [true, false] {
+        header.open(cx, &first);
+        header.controller.read_with(cx, |controller, _| controller.find_busy_next(&[RACE, RACE]));
+        refreshed(cx, &header);
+        let left = |cx: &mut TestAppContext| header.controller.read_with(cx, |c, _| c.busy_reads_left());
+        assert_eq!(left(cx), 1);
+        if closes {
+            header.controller.update(cx, |controller, cx| controller.close(cx));
+            later(cx, &header, 60);
+        } else {
+            // (the open takes the second reason itself, and reads once more)
+            header.open(cx, &second);
+            header.controller.read_with(cx, |controller, _| controller.find_busy_next(&[RACE]));
+            later(cx, &header, 60);
+        }
+        assert_eq!(left(cx), 1, "closes: {closes}");
+        // the rest must not meet the next round
+        header.controller.update(cx, |controller, cx| controller.open(&second, cx));
+        header.settle(cx);
+        assert_eq!(left(cx), 0);
+    }
+}
+
+#[gpui::test]
+fn a_busy_branch_list_keeps_its_rows_and_is_read_again(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("busy-rows");
+    let main = init(&sandbox, "busy-rows");
+    let header = Header::opened(cx, &main);
+    let selector = header.title.read_with(cx, |title, _| title.branch_selector().clone());
+    let titles = |cx: &mut TestAppContext| {
+        selector.read_with(cx, |s, _| s.items().iter().map(|row| row.item.title.clone()).collect::<Vec<_>>())
+    };
+    cx.update(|cx| SelectorViewModel::opened(&selector, cx));
+    header.settle(cx);
+    assert_eq!(titles(cx), ["main"]);
+    selector.update(cx, |s, cx| s.closed(cx));
+
+    cli(&main, &["branch", "new"]);
+    header.controller.read_with(cx, |controller, _| controller.find_lists_busy_next(1));
+    cx.update(|cx| SelectorViewModel::opened(&selector, cx));
+    header.settle(cx);
+    assert_eq!(titles(cx), ["main"]);
+    later(cx, &header, 2);
+    assert!(pump(cx, |cx| titles(cx) == ["main", "new"]), "{:?}", titles(cx));
+}
+
+#[gpui::test]
+fn busy_remotes_leave_the_sync_button_pending_until_they_are_read(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("busy-remotes");
+    let (_origin, main) = published(&sandbox, "busy-remotes");
+    let (header, _git) = Header::new_on(cx, true);
+    header.controller.read_with(cx, |controller, _| controller.find_remotes_busy_next(1));
+    header.controller.update(cx, |controller, cx| controller.open(&main, cx));
+    assert!(pump(cx, |cx| header.controller.read_with(cx, |c, _| c.has_session())));
+    drain(cx, 150);
+    assert!(header.title.read_with(cx, |title, cx| title.remotes(cx).is_none()), "not \"no remotes\"");
+    later(cx, &header, 2);
+    assert_eq!(header.verb(cx), SyncVerb::Fetch);
+}
+
+#[gpui::test]
+fn a_first_open_that_stays_busy_says_why(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("busy-open");
+    let main = init(&sandbox, "busy-open");
+    std::fs::write(main.join("first.txt"), "1\n").unwrap();
+    let (header, _git) = Header::new_on(cx, true);
+    header.controller.read_with(cx, |controller, _| controller.find_busy_next(&[RACE, RACE]));
+    header.controller.update(cx, |controller, cx| controller.open(&main, cx));
+    header.settle(cx);
+    assert_eq!(header.controller.read_with(cx, |controller, _| controller.busy_reads_left()), 0);
+    assert!(header.controller.read_with(cx, |controller, _| controller.session().is_none()));
+    assert!(header.error_details(cx).contains(RACE), "{}", header.error_details(cx));
+}
+
+/// (The reason is the one for an index that Windows lets another program hold: the engine then tells the branch.)
+#[gpui::test]
+fn a_first_open_beside_a_held_index_shows_the_branch_and_why(cx: &mut TestAppContext) {
+    const HELD: &str = "it holds index in the repository's folder open";
+    let sandbox = Sandbox::new("held-open");
+    let main = init(&sandbox, "held-open");
+    std::fs::write(main.join("first.txt"), "1\n").unwrap();
+    let (header, _git) = Header::new_on(cx, true);
+    header.controller.read_with(cx, |controller, _| controller.find_busy_next(&[HELD, HELD]));
+    header.controller.update(cx, |controller, cx| controller.open(&main, cx));
+    header.settle(cx);
+    let (branch, changes, refused) = header.controller.read_with(cx, |controller, _| {
+        let session = controller.session().expect("open");
+        (session.branch_name.clone(), session.status.changes.len(), session.status.refused.clone())
+    });
+    assert_eq!((branch.as_str(), changes), ("main", 0));
+    assert!(refused.as_deref().is_some_and(|reason| reason.contains(HELD)), "{refused:?}");
+
+    later(cx, &header, 2);
+    assert_eq!(shown(cx, &header).0, ["first.txt"]);
+}
+
+// ---------------------------------------------------------------------------------------------- large files of a push
+
+/// A checkout one commit ahead of its remote, a folder, with a large file in that commit; the large files' server is
+/// at `port`.
+fn a_push_of_a_large_file(sandbox: &Sandbox, port: u16) -> (PathBuf, PathBuf) {
+    let (origin, main) = published(sandbox, "largepush");
+    sandbox.write(&main, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
+    cli(&main, &["add", ".gitattributes"]);
+    // (no filter is set up, so the pointer is stored as it is written)
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{LARGE_ID}\nsize {}\n", LARGE.len());
+    commit(sandbox, &main, "big.bin", &pointer, "Big");
+    cli(&main, &["config", "lfs.url", &format!("http://127.0.0.1:{port}/r.git/info/lfs")]);
+    (origin, main)
+}
+
+#[gpui::test]
+fn a_push_without_a_large_files_content_says_so(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("lfs-push-without");
+    let (port, _asked) = large_file_server(LargeServer::Lacks);
+    let (origin, main) = a_push_of_a_large_file(&sandbox, port);
+    cli(&main, &["config", "lfs.allowincompletepush", "true"]);
+    let (header, _git) = Header::opened_on(cx, &main, true);
+    assert!(header.execute(cx, ids::PUSH));
+    header.settle(cx);
+    assert_eq!(
+        cli(&origin, &["rev-parse", "main"]),
+        cli(&main, &["rev-parse", "main"]),
+        "{}",
+        header.error_details(cx)
+    );
+    let notice = header.notice(cx).expect("a notice");
+    assert!(notice.starts_with("Push completed. "), "{notice}");
+    assert!(notice.contains("big.bin") && notice.contains("lfs.allowincompletepush"), "{notice}");
+    assert!(notice.ends_with('.'), "{notice}");
+}
+
+#[gpui::test]
+fn a_rewrite_without_a_large_files_content_says_so(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("lfs-rewrite-without");
+    let (port, _asked) = large_file_server(LargeServer::Lacks);
+    let (origin, main) = a_push_of_a_large_file(&sandbox, port);
+    cli(&main, &["config", "lfs.allowincompletepush", "true"]);
+    // the remote has a commit that the checkout does not: the branch can only be rewritten
+    let other = clone_of(&sandbox, &origin, "lfs-rewrite-other");
+    commit(&sandbox, &other, "r.txt", "r", "Remote work");
+    cli(&other, &["push", "--quiet", "origin", "main"]);
+    cli(&main, &["fetch", "--quiet"]);
+    let (header, _git) = Header::opened_on(cx, &main, true);
+    assert!(header.execute(cx, ids::REWRITE_REMOTE));
+    let dialog = header.dialog::<RewriteRemoteDialog>(cx);
+    let confirmation = dialog.read_with(cx, |d, _| d.confirmation);
+    header.set_text(cx, &dialog, confirmation, "main");
+    assert!(pump(cx, |cx| dialog.read_with(cx, |d, _| d.rewrite().is_some())));
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    assert_eq!(
+        cli(&origin, &["rev-parse", "main"]),
+        cli(&main, &["rev-parse", "main"]),
+        "{}",
+        header.error_details(cx)
+    );
+    let notice = header.notice(cx).expect("a notice");
+    assert!(notice.starts_with("Remote branch rewritten. "), "{notice}");
+    assert!(notice.contains("big.bin") && notice.contains("lfs.allowincompletepush"), "{notice}");
+}
+
+#[gpui::test]
+fn an_upload_before_a_push_can_be_cancelled_and_nothing_is_pushed(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("lfs-push-cancel");
+    let (port, asked) = large_file_server(LargeServer::UploadStalls);
+    let (origin, main) = a_push_of_a_large_file(&sandbox, port);
+    let store = main.join(".git").join("lfs").join("objects").join(&LARGE_ID[..2]).join(&LARGE_ID[2..4]);
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join(LARGE_ID), LARGE).unwrap();
+    let before = cli(&origin, &["rev-parse", "main"]);
+    let (header, _git) = Header::opened_on(cx, &main, true);
+    let _cancel = large::cancel_once_asked(&header.operations, cx, asked, "Upload");
+    assert!(header.execute(cx, ids::PUSH));
+    header.settle(cx);
+    assert_eq!(cli(&origin, &["rev-parse", "main"]), before);
+}
+
+// ---------------------------------------------------------------------------------------------- half-made worktrees
+
+/// The id of a process that has ended.
+fn ended_process() -> u32 {
+    let mut child = std::process::Command::new("git")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("git starts");
+    child.wait().expect("git ends");
+    child.id()
+}
+
+/// A worktree of `branch` in `folder` as a killed making leaves it: whole but for the index, and marked. `dead`: with
+/// the record of a process that has ended, which proves that nobody makes it.
+fn half_made(main: &Path, folder: &Path, branch: &str, dead: bool) -> PathBuf {
+    cli(main, &["worktree", "add", "--quiet", "-b", branch, &text_of(folder)]);
+    let admin = main.join(".git").join("worktrees").join(name_of(folder));
+    std::fs::remove_file(admin.join("index")).unwrap();
+    std::fs::write(admin.join("locked"), "initializing\n").unwrap();
+    if dead {
+        use sgd_core::native_write::lock_owner;
+        let pid = ended_process();
+        let record = format!(
+            "sgd-owner 1\nhost {}\npid {pid}\nstart {}\nnonce {}\nfolder {}\nbranch refs/heads/{branch}\n",
+            lock_owner::host_name().unwrap(),
+            lock_owner::process_start(pid).map_or("-".to_string(), |start| start.to_string()),
+            "0123456789abcdef".repeat(2),
+            text_of(folder).replace('\\', "/")
+        );
+        std::fs::write(admin.join("sgd-making"), record).unwrap();
+    } else {
+        make_old(&admin);
+    }
+    admin
+}
+
+/// Long quiet, `at` and everything in it: what the engine asks where nothing else tells whether a making still runs.
+fn make_old(at: &Path) {
+    let is_folder = at.symlink_metadata().unwrap().is_dir();
+    if is_folder {
+        for entry in std::fs::read_dir(at).unwrap().map(Result::unwrap) {
+            make_old(&entry.path());
+        }
+    }
+    let mut options = std::fs::File::options();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_BACKUP_SEMANTICS, which opens a folder
+        options.write(true).custom_flags(0x0200_0000);
+    }
+    #[cfg(not(windows))]
+    options.read(true).write(!is_folder);
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    options.open(at).unwrap().set_modified(long_ago).unwrap();
+}
+
+fn open_remove_left(header: &Header, cx: &mut TestAppContext, folder: &Path) -> Entity<RemoveLeftDialog> {
+    let row = header.worktree_row(cx, folder);
+    assert!(header.row_action(cx, ids::REMOVE_LEFT_WORKTREE, RowTarget::Worktree(row)));
+    let dialog = header.shown_at_once::<RemoveLeftDialog>(cx);
+    assert!(pump(cx, |cx| dialog.read_with(cx, |d, _| d.files().is_some())), "the files were not read");
+    dialog
+}
+
+#[gpui::test]
+fn a_half_made_worktree_offers_only_the_removal_of_what_is_left(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("half");
+    let main = init(&sandbox, "half");
+    let folder = sibling(&main, "half-made");
+    half_made(&main, &folder, "half", true);
+    std::fs::write(folder.join("notes.txt"), "mine\n").unwrap();
+
+    let (header, git) = Header::opened_on(cx, &main, true);
+    let row = header.worktree_row(cx, &folder);
+    assert_eq!(row.item.tags, ["Unfinished"]);
+    assert!(!row.item.is_enabled);
+    let actions: Vec<&str> = row.item.actions.iter().map(|action| action.command.as_ref()).collect();
+    assert_eq!(actions, [ids::REMOVE_LEFT_WORKTREE]);
+    assert_eq!(row.item.actions[0].item_title, "of half-made");
+
+    let dialog = open_remove_left(&header, cx, &folder);
+    dialog.read_with(cx, |d, cx| {
+        assert_eq!(d.files(), Some(&["notes.txt".to_string()][..]));
+        assert_eq!(d.lost_text().as_deref(), Some("Lost with it, not complete or changed:\nnotes.txt"));
+        assert!(d.nobody.is_none(), "the process that made it is gone: nothing to ask");
+        assert!(d.can_accept(cx));
+    });
+    // a file that the person was not asked about appears before the answer
+    std::fs::write(folder.join("later.txt"), "later\n").unwrap();
+    header.accept(cx, &dialog);
+    let again = header.dialog::<RemoveLeftDialog>(cx);
+    assert!(pump(cx, |cx| again.read_with(cx, |d, _| d.files().is_some())));
+    assert_eq!(
+        again.read_with(cx, |d, _| d.lost_text()).as_deref(),
+        Some("Lost with it, not complete or changed:\nlater.txt\nnotes.txt")
+    );
+    assert!(folder.join("later.txt").exists(), "nothing was removed");
+    header.accept(cx, &again);
+    header.settle(cx);
+    assert!(!folder.exists(), "{}", header.error_details(cx));
+    assert!(!cli(&main, &["worktree", "list", "--porcelain"]).contains("half-made"));
+    assert!(cli(&main, &["branch", "--list", "half"]).contains("half"), "the branch stays");
+    assert_eq!(header.notice(cx).as_deref(), Some("Removed what was left of half-made. The branch 'half' was kept."));
+    assert!(git.expect("native").cli_attempts().is_empty());
+}
+
+/// No way that opens a branch's worktree opens a half-made one.
+#[gpui::test]
+fn the_branch_of_a_half_made_worktree_is_not_opened(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("half-branch");
+    let main = init(&sandbox, "half-branch");
+    let folder = sibling(&main, "half-branch-made");
+    half_made(&main, &folder, "half", true);
+    let (header, _git) = Header::opened_on(cx, &main, true);
+    let refused = |header: &Header, cx: &mut TestAppContext, way: &str| {
+        header.settle(cx);
+        let open = header.controller.read_with(cx, |c, _| c.session().map(|session| session.checkout_path()));
+        assert_eq!(name_of(Path::new(&open.expect("open"))), name_of(&main), "{way}: the folder was opened");
+        let notice = header.notice(cx).unwrap_or_default();
+        assert!(notice.starts_with("half is checked out in "), "{way}: {notice}");
+        assert!(notice.ends_with("remove what is left of it in the list of worktrees."), "{way}: {notice}");
+        header.operations.update(cx, |o, cx| o.show_notice(None, Vec::new(), cx));
+    };
+    // the button of the row
+    let row = header.branch_row(cx, "half");
+    assert!(header.row_action(cx, ids::SWITCH_BRANCH, RowTarget::Branch(row)));
+    refused(&header, cx, "the row's Switch");
+    // the row itself: a click, or Enter
+    let selector = header.title.read_with(cx, |title, _| title.branch_selector().clone());
+    let row = header.branch_row(cx, "half");
+    cx.update(|cx| SelectorViewModel::accept(&selector, Some(row), cx));
+    refused(&header, cx, "the row");
+    // New worktree with that branch
+    assert!(header.execute(cx, ids::NEW_WORKTREE));
+    let create = header.dialog::<NewWorktreeDialog>(cx);
+    let branch = create.read_with(cx, |d, _| d.branch);
+    header.set_text(cx, &create, branch, "half");
+    header.accept(cx, &create);
+    refused(&header, cx, "New worktree");
+}
+
+#[gpui::test]
+fn where_nothing_proves_it_abandoned_the_person_says_that_no_program_is_making_it(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("unproven");
+    let main = init(&sandbox, "unproven");
+    let folder = sibling(&main, "unproven-made");
+    half_made(&main, &folder, "unproven", false);
+
+    let (header, _git) = Header::opened_on(cx, &main, true);
+    let answer = |header: &Header, cx: &mut TestAppContext| {
+        let dialog = open_remove_left(header, cx, &folder);
+        let nobody = dialog.read_with(cx, |d, cx| {
+            assert_eq!(d.lost_text().as_deref(), Some("No file is lost with it."));
+            assert!(!d.can_accept(cx), "the check mark has to be set");
+            d.nobody.expect("it is asked")
+        });
+        dialog.update(cx, |d, cx| edit(d, cx, |form| form.set_checked(nobody, true)));
+        header.accept(cx, &dialog);
+        header.settle(cx);
+    };
+    // its files are new, so it may still be at work
+    answer(&header, cx);
+    assert!(folder.exists());
+    assert_eq!(
+        header.error_details(cx),
+        "Something in this worktree changed in the last ten minutes, so another program may still be creating it. \
+         Try again later. Nothing was changed."
+    );
+    make_old(&folder);
+    answer(&header, cx);
+    assert!(!folder.exists(), "{}", header.error_details(cx));
+}
+
+#[gpui::test]
+fn a_refusal_says_the_engines_words_and_a_finished_worktree_offers_unlock(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("finished");
+    let main = init(&sandbox, "finished");
+    let folder = sibling(&main, "finished-made");
+    let admin = half_made(&main, &folder, "finished", true);
+
+    let (header, _git) = Header::opened_on(cx, &main, true);
+    let dialog = open_remove_left(&header, cx, &folder);
+    // another program finishes it before the answer
+    cli(&folder, &["reset", "--quiet"]);
+    assert!(admin.join("index").exists());
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    assert!(folder.exists());
+    assert_eq!(
+        header.error_details(cx),
+        "This worktree is complete. Unlock it: then it can be used, or removed like any other. Nothing was changed."
+    );
+    let label = header.operations.read_with(cx, |o, _| o.error_action().map(|action| action.label.to_string()));
+    assert_eq!(label.as_deref(), Some("Unlock"));
+    let window = cx.add_empty_window();
+    window.update(|window, cx| header.operations.update(cx, |o, cx| o.run_error_action(window, cx)));
+    header.settle(cx);
+    assert!(!cli(&main, &["worktree", "list", "--porcelain"]).contains("locked"));
 }
 
 #[gpui::test]
@@ -3032,5 +3617,93 @@ fn while_large_files_come_the_controls_that_cannot_stop_the_operation_work(cx: &
         assert_eq!(tooltip(cx, ids::SWITCH_BRANCH), WAIT_FOR_WRITE, "{kind:?}");
         header.operations.update(cx, |tracker, cx| tracker.complete(download.id(), None, Vec::new(), cx));
         header.settle(cx);
+    }
+}
+
+// ---------------------------------------------------------------------------- a new worktree and a merge that ask
+
+/// A repository on main with a branch "big" whose one file is large and is not here; its server is at `port`.
+fn a_large_file_on_another_branch(sandbox: &Sandbox, port: u16) -> PathBuf {
+    let main = init(sandbox, "asks");
+    cli(&main, &["switch", "--quiet", "-c", "big"]);
+    sandbox.write(&main, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
+    cli(&main, &["add", ".gitattributes"]);
+    // (no filter is set up yet, so the pointer is stored as it is written)
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{LARGE_ID}\nsize {}\n", LARGE.len());
+    commit(sandbox, &main, "big.bin", &pointer, "Big");
+    cli(&main, &["switch", "--quiet", "main"]);
+    cli(&main, &["config", "lfs.url", &format!("http://127.0.0.1:{port}/r.git/info/lfs")]);
+    for (key, value) in [("filter.lfs.process", "git-lfs filter-process"), ("filter.lfs.required", "true")] {
+        cli(&main, &["config", key, value]);
+    }
+    main
+}
+
+/// A new worktree and a merge download large files: what the server asks is asked, and then they are done; a dialog
+/// that is cancelled leaves everything as it was.
+#[gpui::test]
+fn a_new_worktree_and_a_merge_ask_what_the_server_of_large_files_asks(cx: &mut TestAppContext) {
+    #[derive(Debug, PartialEq)]
+    enum Question {
+        SignIn,
+        HostKey,
+        Cancelled,
+    }
+    for merge in [false, true] {
+        for question in [Question::SignIn, Question::HostKey, Question::Cancelled] {
+            if merge && question != Question::SignIn {
+                continue;
+            }
+            let what = format!("merge {merge}, {question:?}");
+            let sandbox = Sandbox::new(&format!("asks{merge}{question:?}"));
+            let server = if question == Question::HostKey { LargeServer::AsksOnce } else { LargeServer::SignIn };
+            let (port, _asked) = large_file_server(server);
+            let main = a_large_file_on_another_branch(&sandbox, port);
+            let before = (cli(&main, &["rev-parse", "HEAD"]), cli(&main, &["worktree", "list", "--porcelain"]));
+            let (header, _git) = Header::opened_on(cx, &main, true);
+            if question == Question::HostKey {
+                large::ask_about_the_host_key(&header.title, cx);
+            }
+            let folder;
+            if merge {
+                let actions = header.title.read_with(cx, |title, _| title.actions().cloned()).expect("actions");
+                actions.update(cx, |actions, cx| actions.merge_named("big".into(), cx));
+                let confirm = header.dialog::<ConfirmationDialog>(cx);
+                header.accept(cx, &confirm);
+                folder = main.clone();
+            } else {
+                assert!(header.execute(cx, ids::NEW_WORKTREE));
+                let create = header.dialog::<NewWorktreeDialog>(cx);
+                let branch = create.read_with(cx, |d, _| d.branch);
+                assert!(pump(cx, |cx| create.read_with(cx, |d, _| !d.dialog().is_loading())));
+                header.set_text(cx, &create, branch, "big");
+                folder = PathBuf::from(create.read_with(cx, |d, _| d.folder_text()));
+                header.accept(cx, &create);
+            }
+            match question {
+                Question::HostKey => {
+                    let dialog = header.dialog::<sgd_workspace::signin::UnknownHostDialog>(cx);
+                    header.accept(cx, &dialog);
+                }
+                _ => {
+                    let dialog = header.dialog::<sgd_workspace::signin::CredentialsDialog>(cx);
+                    if question == Question::Cancelled {
+                        header.cancel(cx, &dialog);
+                    } else {
+                        large::type_the_sign_in(&dialog, cx);
+                        header.accept(cx, &dialog);
+                    }
+                }
+            }
+            header.settle(cx);
+            assert!(!header.has_error(cx), "{what}: {}", header.error_details(cx));
+            if question == Question::Cancelled {
+                assert!(!folder.exists(), "{what}");
+                let after = (cli(&main, &["rev-parse", "HEAD"]), cli(&main, &["worktree", "list", "--porcelain"]));
+                assert_eq!(after, before, "{what}");
+            } else {
+                assert_eq!(std::fs::read_to_string(folder.join("big.bin")).unwrap(), LARGE, "{what}");
+            }
+        }
     }
 }

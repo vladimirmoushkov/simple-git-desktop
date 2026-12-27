@@ -15,6 +15,7 @@ pub(crate) const MOST_OBJECTS: usize = 100;
 pub(crate) const LONGEST_ANSWER: u64 = 4 * 1024 * 1024;
 pub(crate) const MEDIA_TYPE: &str = "application/vnd.git-lfs+json";
 const MOST_HEADERS: usize = 32;
+const LONGEST_SECRET: usize = 16 * 1024;
 const LONGEST_MESSAGE: usize = 1024;
 
 /// Headers that belong to the connection, or to what we ask for: a server's are not passed on.
@@ -179,8 +180,21 @@ fn headers(given: Option<&Value>) -> Option<Vec<(String, String)>> {
     Some(headers)
 }
 
+/// The headers of a sign-in that a server gave over SSH. None: one can't be sent, belongs to the connection, or is longer than
+/// any token.
+pub(super) fn headers_of_a_sign_in(given: Option<&Value>) -> Option<Vec<(String, String)>> {
+    let wanted = match given {
+        None | Some(Value::Null) => 0,
+        Some(given) => given.as_object()?.len(),
+    };
+    // (what belongs to the connection is missing in the second list)
+    let headers = headers(given).filter(|headers| headers.len() == wanted)?;
+    let fits = |(name, value): &(String, String)| name.len() <= 256 && value.len() <= LONGEST_SECRET;
+    headers.iter().all(fits).then_some(headers)
+}
+
 /// `expires_in` (seconds from now) counts before `expires_at`. A time that can't be read is none.
-fn until(action: &Value, now: SystemTime) -> Option<SystemTime> {
+pub(super) fn until(action: &Value, now: SystemTime) -> Option<SystemTime> {
     if let Some(seconds) = action.get("expires_in").and_then(Value::as_i64).filter(|seconds| *seconds != 0) {
         let length = Duration::from_secs(seconds.unsigned_abs().min(i32::MAX as u64));
         return if seconds > 0 { now.checked_add(length) } else { now.checked_sub(length) };

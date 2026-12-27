@@ -156,7 +156,8 @@ impl ShellViewModel {
         let submodule_actions = {
             let (workspace, operations, changes_actions, commands, dialogs) =
                 (workspace.clone(), operations.clone(), changes_actions.clone(), commands.clone(), dialogs.clone());
-            cx.new(|cx| SubmoduleActions::new(workspace, operations, changes_actions, commands, dialogs, cx))
+            let title = title.downgrade();
+            cx.new(|cx| SubmoduleActions::new(workspace, operations, changes_actions, commands, dialogs, title, cx))
         };
         let history_actions = {
             let (workspace, operations, composer, changes_actions, commands, dialogs, settings) = (
@@ -335,7 +336,8 @@ impl ShellViewModel {
             return feature.clone();
         }
         let SettingsOptions { platform, discovery, running, packaged } = options;
-        self.attach_platform_commands(platform.shell.clone(), cx);
+        let launcher = platform.shell.clone();
+        self.attach_platform_commands(launcher.clone(), cx);
         let clock = self.workspace.read(cx).clock().clone();
         let updates = {
             let (settings, operations, shell, clock) =
@@ -371,7 +373,8 @@ impl ShellViewModel {
         }));
         self.updates = Some(updates);
         self.settings_feature = Some(feature.clone());
-        self.attach_header_actions(files, feature.clone(), cx);
+        let actions = self.attach_header_actions(files, feature.clone(), cx);
+        actions.update(cx, |actions, cx| actions.set_launcher(launcher, cx));
         feature
     }
 
@@ -449,13 +452,15 @@ impl ShellViewModel {
     }
 
     /// The window lost activation: the next activation refreshes (R32's focus refresh).
-    pub fn window_deactivated(&mut self) {
+    pub fn window_deactivated(&mut self, cx: &mut Context<Self>) {
         self.was_deactivated = true;
+        self.workspace.update(cx, |workspace, _| workspace.set_window_active(false));
     }
 
     /// The window was activated again: after 500 ms (so a quick Alt+Tab does not read twice) the open checkout is
     /// re-read as background work, unless the watcher and the stamps show nothing changed (`refresh_if_changed`).
     pub fn window_activated(&mut self, cx: &mut Context<Self>) {
+        self.workspace.update(cx, |workspace, _| workspace.set_window_active(true));
         if !std::mem::take(&mut self.was_deactivated) {
             return;
         }

@@ -584,6 +584,10 @@ fn a_commit_after_a_switch_between_unlike_trees_has_what_is_staged() {
         ("a folder of the same files elsewhere", &[("one/a", "1"), ("one/b", "2")], &[("two/a", "1"), ("two/b", "2")]),
     ];
     for (name, from, to) in cases {
+        // (macOS has one folder for both spellings, and Git takes the files in it for untracked ones and does not switch)
+        if cfg!(target_os = "macos") && name == "a folder with another accent" {
+            continue;
+        }
         for staged in [false, true] {
             let prepare = |d: &Path| {
                 let commit = |branch: &str, files: &[(&str, &str)]| {

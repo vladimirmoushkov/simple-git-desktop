@@ -157,6 +157,12 @@ pub(crate) fn remove(git: &Git, location: &RepositoryLocation, worktree: &Worktr
             refuse_submodules(&found.admin, &folder, git.format_for(location)?, REMOVE)?;
         }
     }
+    // (Git lets them go with the registration when the folder is missing. With `--force` and the folder there the caller says
+    // that the submodules go too)
+    let submodules_go = present && force > 0;
+    if !submodules_go && let Some(reason) = native_write::kept_modules::reason(&found.admin) {
+        return Err(unsupported_error(REMOVE, format!("{reason}. Nothing was changed")));
+    }
     step("worktree-remove:checked", false)?;
     if present {
         if force == 0 {
@@ -171,7 +177,7 @@ pub(crate) fn remove(git: &Git, location: &RepositoryLocation, worktree: &Worktr
         git.release_readers(location);
         step("worktree-remove:folder-gone", true)?;
     }
-    remove_registration(git, location, &ctx, found)
+    remove_registration(git, location, &ctx, found, submodules_go)
 }
 
 /// Git's `validate_worktree` for a worktree whose folder is there: the `.git` file must be a file that points back to
@@ -989,8 +995,18 @@ fn remove_everything(folder: &Path) -> Result<()> {
 
 /// `delete_git_dir` and `delete_worktrees_dir_if_empty`. A reader of ours may still hold a file in the entry for a
 /// moment (Windows): another try after a short wait, about two seconds at most.
-fn remove_registration(git: &Git, location: &RepositoryLocation, ctx: &Context, found: &Registered) -> Result<()> {
+fn remove_registration(
+    git: &Git,
+    location: &RepositoryLocation,
+    ctx: &Context,
+    found: &Registered,
+    submodules_go: bool,
+) -> Result<()> {
     step("worktree-remove:registration", true)?;
+    // (once more: the deletion of the folder can have taken long)
+    if !submodules_go && let Some(reason) = native_write::kept_modules::reason(&found.admin) {
+        return Err(partial_error(REMOVAL, format!("The worktree's registration was kept: {reason}")));
+    }
     let mut last: Option<std::io::Error> = None;
     for attempt in 0..10 {
         if attempt > 0 {

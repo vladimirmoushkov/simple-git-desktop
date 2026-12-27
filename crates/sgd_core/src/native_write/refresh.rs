@@ -23,11 +23,11 @@ use super::index_txn::{IndexTxn, file_is_executable, stat_entry, stat_settings};
 use super::leading_link::leading_link;
 use super::staging::ConversionNames;
 use super::worktree_guard::content_id;
-use super::worktree_writer::{Stat, parallel_chunked, parallel_sized, stat_of};
+use super::worktree_writer::{Reader, Stat, parallel_chunked, parallel_lent, stat_of};
 use crate::Git;
 use crate::native_patch::convert::Plan;
 use crate::object_id::Format;
-use git2::{Error, IndexEntry, ObjectType, Oid, Repository};
+use git2::{Error, IndexEntry, ObjectType, Oid};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -237,11 +237,12 @@ pub(super) fn refresh_where(
                 .map_err(|why| Error::from_str(&why))?,
         };
         let symlinks = rules.symlinks;
-        let answers = parallel_sized(
+        let answers = parallel_lent(
             to_read.iter().map(|(_, stat, ..)| u64::from(stat.size)).sum(),
             &to_read,
             &never,
-            || Repository::open(&workdir).ok(),
+            Some(Some(Reader::Lent(&txn.repo))),
+            || Reader::open(&workdir),
             |repo, (entry, before, _, plan)| {
                 let path = name_of(entry);
                 let id = repo

@@ -1,0 +1,154 @@
+//! Which file of a reference is another one's. A disk that ignores capitals (or takes the two forms of an accent for one) opens
+//! `Topic` for `topic` as well. With one branch only that is right: HEAD says `topic` after `git checkout topic`, and every action
+//! goes on with the file of `Topic`, as Git does. But where `topic` is a branch of its own beside it, in `packed-refs`, whoever
+//! deletes or moves `topic` by its name takes the other branch. So there the disk is asked for its own list of names, each
+//! folder once.
+
+use super::refs::disk_ignores_case;
+use crate::process::git_error;
+use crate::same_names::{both_accents, composed, same_file};
+use anyhow::Result;
+use git2::{Oid, Repository};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+/// Made for one operation, under its locks: the lists are not read again.
+pub(crate) struct OwnNames {
+    root: PathBuf,
+    /// Whether a file can answer for another name here at all.
+    merges: bool,
+    lists: HashMap<PathBuf, HashSet<OsString>>,
+}
+
+impl OwnNames {
+    /// The references of the repository.
+    pub fn of_refs(common: &Path) -> OwnNames {
+        Self::below(common, common.to_path_buf())
+    }
+
+    /// Their reflogs.
+    pub fn of_logs(common: &Path) -> OwnNames {
+        Self::below(common, common.join("logs"))
+    }
+
+    fn below(common: &Path, root: PathBuf) -> OwnNames {
+        OwnNames { root, merges: both_accents() || disk_ignores_case(common), lists: HashMap::new() }
+    }
+
+    /// Whether the disk can open one file for two names at all.
+    pub fn merges(&self) -> bool {
+        self.merges
+    }
+
+    /// The name that the disk lists for the file that it opens for `full`; `None` without a file.
+    pub fn listed(&mut self, full: &str) -> Result<Option<String>> {
+        if !self.root.join(full).is_file() {
+            return Ok(None);
+        }
+        if !self.merges {
+            return Ok(Some(full.to_string()));
+        }
+        let (mut folder, mut found) = (self.root.clone(), Vec::new());
+        for part in full.split('/') {
+            let names = self.list(&folder)?;
+            // (what cannot be found in the list has no other name)
+            let name = if names.contains(&key(part)) {
+                part.to_string()
+            } else {
+                let other = names.iter().find(|name| same_file(&folder.join(name), &folder.join(part)));
+                other.and_then(|name| name.to_str()).unwrap_or(part).to_string()
+            };
+            folder.push(&name);
+            found.push(name);
+        }
+        Ok(Some(found.join("/")))
+    }
+
+    /// Whether a file has the name `full`, each folder on the way included.
+    pub fn has(&mut self, full: &str) -> Result<bool> {
+        Ok(self.listed(full)?.is_some_and(|listed| listed == full))
+    }
+
+    /// Whether the file that answers for the reference `full` is another one's, and `full` is one of its own in `packed-refs`.
+    pub fn is_anothers(&mut self, full: &str) -> Result<bool> {
+        if !self.merges || self.listed(full)?.is_none_or(|listed| listed == full) {
+            return Ok(false);
+        }
+        is_packed(&self.root, full)
+    }
+
+    fn list(&mut self, folder: &Path) -> Result<&HashSet<OsString>> {
+        if !self.lists.contains_key(folder) {
+            let failed = |e: std::io::Error| {
+                let shown = folder.strip_prefix(&self.root).unwrap_or(folder).display();
+                git_error(format!("fatal: the folder '{shown}' of the references cannot be read: {e}"), 128)
+            };
+            let mut names = HashSet::new();
+            match std::fs::read_dir(folder) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let name = entry.map_err(failed)?.file_name();
+                        names.insert(name.to_str().map_or(name.clone(), key));
+                    }
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+                Err(e) => return Err(failed(e)),
+            }
+            self.lists.insert(folder.to_path_buf(), names);
+        }
+        Ok(&self.lists[folder])
+    }
+}
+
+/// The commits of many references, each by exactly its name; `packed-refs` is read once.
+pub(crate) struct ExactValues<'a> {
+    repo: &'a Repository,
+    files: OwnNames,
+    packed: HashMap<Vec<u8>, Oid>,
+}
+
+impl<'a> ExactValues<'a> {
+    pub fn read(repo: &'a Repository) -> Result<ExactValues<'a>> {
+        let ids = crate::native_write::format_of(repo)?;
+        let text = crate::network_packed::read_file(repo.commondir())?.unwrap_or_default();
+        let packed = super::refs::packed_ids(ids, &text).into_iter().map(|(name, id)| (name.to_vec(), id)).collect();
+        Ok(ExactValues { repo, files: OwnNames::of_refs(repo.commondir()), packed })
+    }
+
+    /// Whether a file has exactly this name.
+    pub fn has_file(&mut self, full: &str) -> Result<bool> {
+        self.files.has(full)
+    }
+
+    /// What `packed-refs` has for the name. (No look at the disk.)
+    pub fn packed_id(&self, full: &str) -> Option<Oid> {
+        self.packed.get(full.as_bytes()).copied()
+    }
+
+    /// `None`: no reference is listed as `full`, or it leads nowhere.
+    pub fn id(&mut self, full: &str) -> Result<Option<Oid>> {
+        if crate::ref_store::has_tables(self.repo.commondir()) || self.files.has(full)? {
+            return Ok(self.repo.refname_to_id(full).ok());
+        }
+        Ok(self.packed.get(full.as_bytes()).copied())
+    }
+}
+
+/// Whether `packed-refs` has a line for exactly this name.
+pub(crate) fn is_packed(common: &Path, full: &str) -> Result<bool> {
+    let packed = crate::network_packed::read_file(common)?.unwrap_or_default();
+    Ok(packed.split(|byte| *byte == b'\n').filter(|line| !line.starts_with(b"#") && !line.starts_with(b"^")).any(
+        |line| {
+            line.iter()
+                .position(|byte| *byte == b' ')
+                .is_some_and(|space| line[space + 1..].trim_ascii_end() == full.as_bytes())
+        },
+    ))
+}
+
+/// (On a Mac the two forms of an accent are no other name: `one_spelling` has found the stored one.)
+fn key(name: &str) -> OsString {
+    if both_accents() { composed(name).into_owned().into() } else { name.into() }
+}

@@ -131,8 +131,27 @@ pub(crate) struct Program {
     was_kept_quiet: AtomicBool,
     /// The app named no helper for the questions, or it does not start.
     has_no_helper: AtomicBool,
+    /// Questions go to the app's helper, also where the person has one ([`Program::asks_through_the_app`]).
+    has_the_apps_helper: AtomicBool,
+    did_not_start: AtomicBool,
     /// It cannot be told that: nothing is known of its options.
     is_simple: AtomicBool,
+}
+
+/// What a command on the server printed ([`Program::ask`]).
+pub(crate) enum Said {
+    /// It ended well.
+    Answer(Vec<u8>),
+    /// It ended with an error; `words` is what it and the program said of it.
+    Ended {
+        code: Option<i32>,
+        text: Vec<u8>,
+        words: String,
+    },
+    TooMuch,
+    Silent,
+    /// The program itself did not start.
+    NotStarted(anyhow::Error),
 }
 
 /// Those that are being asked whether they are a master.
@@ -172,6 +191,8 @@ impl Program {
             questions: Mutex::new(None),
             was_kept_quiet: AtomicBool::new(false),
             has_no_helper: AtomicBool::new(false),
+            has_the_apps_helper: AtomicBool::new(false),
+            did_not_start: AtomicBool::new(false),
             is_simple: AtomicBool::new(false),
         });
         end_with_the_app();
@@ -246,7 +267,86 @@ impl Program {
         Some(git_error(text, 128))
     }
 
+    /// The person's own helper for questions is passed over: the app has asked them already.
+    pub(crate) fn asks_through_the_app(&self) {
+        self.has_the_apps_helper.store(true, Ordering::Relaxed);
+    }
+
+    /// Runs a command of its own on the server, given the path of the address, and says what it printed. It gets no input. At
+    /// most `most` bytes are taken, and it may be silent for `limit`. With `may_ask_a_person` that begins with its first output, as
+    /// for a connection ([`Stream::go_on`]). No process is left when this returns. A question that has no answer yet is the error
+    /// that the transport has for it.
+    pub(crate) fn ask(
+        &self,
+        command: impl FnOnce(&[u8]) -> Result<OsString>,
+        most: usize,
+        limit: Duration,
+        may_ask_a_person: bool,
+    ) -> Result<Said> {
+        let mut since = (!may_ask_a_person).then(Instant::now);
+        let process = match self.start_command(command(&self.address.path)?, false) {
+            Err(error) if self.did_not_start.load(Ordering::Relaxed) => return Ok(Said::NotStarted(error)),
+            started => started?,
+        };
+        *self.process.lock().unwrap() = Some(process.clone());
+        process.input.close();
+        let (mut text, mut bytes) = (Vec::new(), [0; 4096]);
+        let (mut is_read, mut ended) = (false, None);
+        let early = loop {
+            if self.cancel.is_cancelled() || since.is_some_and(|since| since.elapsed() > limit) {
+                break Some(Said::Silent);
+            }
+            if text.len() > most {
+                break Some(Said::TooMuch);
+            }
+            if is_read {
+                ended = process.ended_within(SLICE);
+                if ended.is_some() {
+                    break None;
+                }
+            } else {
+                match process.output.take(&mut bytes, SLICE) {
+                    Some(0) => {}
+                    Some(count) => {
+                        text.extend(&bytes[..count]);
+                        since = Some(Instant::now());
+                    }
+                    None => {
+                        is_read = true;
+                        since = Some(Instant::now());
+                    }
+                }
+            }
+        };
+        if early.is_some() {
+            process.kill();
+            process.ended_within(GRACE);
+        }
+        self.cancel.check()?;
+        let questions = self.questions.lock().unwrap();
+        if let Some(question) = questions.as_ref().and_then(|questions| questions.unanswered()) {
+            return Err(question);
+        }
+        if let Some(early) = early {
+            return Ok(early);
+        }
+        if ended.is_some_and(|status| status.success()) {
+            return Ok(Said::Answer(text));
+        }
+        let words = process.said();
+        if let Some(questions) = &*questions
+            && words.contains("Permission denied")
+        {
+            questions.was_refused();
+        }
+        Ok(Said::Ended { code: ended.and_then(|status| status.code()), text, words })
+    }
+
     fn start(&self, service: &str) -> Result<Arc<Process>> {
+        self.start_command(remote_command(service, &self.address.path)?, service == "git-receive-pack")
+    }
+
+    fn start_command(&self, command: OsString, is_push: bool) -> Result<Arc<Process>> {
         self.cancel.check()?;
         let variant = match self.choice.variant {
             Some(variant) => variant,
@@ -257,7 +357,7 @@ impl Program {
         arguments.extend(self.no_questions(variant).iter().map(OsString::from));
         arguments.extend(options(variant, self.address.port.as_deref())?.into_iter().map(OsString::from));
         arguments.push(OsString::from(&self.address.host));
-        arguments.push(remote_command(service, &self.address.path)?);
+        arguments.push(command);
         let mut command = self.command(&arguments)?;
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let questions = self.questions.lock().unwrap();
@@ -275,7 +375,7 @@ impl Program {
                 }
             });
         }
-        let _ = process.bad_end.set((self.bad_end.clone(), service == "git-receive-pack"));
+        let _ = process.bad_end.set((self.bad_end.clone(), is_push));
         Ok(process)
     }
 
@@ -324,7 +424,7 @@ impl Program {
 
     /// Whether OpenSSH would start the person's own `SSH_ASKPASS` for a question.
     fn has_a_helper(&self) -> bool {
-        crate::ssh_askpass::person_has_a_helper(&self.git)
+        !self.has_the_apps_helper.load(Ordering::Relaxed) && crate::ssh_askpass::person_has_a_helper(&self.git)
     }
 
     /// Whether other sessions may go through the program with this number, by the settings `ssh -G` names. (`-G` never
@@ -370,6 +470,7 @@ impl Program {
     }
 
     fn not_started(&self, error: &std::io::Error) -> anyhow::Error {
+        self.did_not_start.store(true, Ordering::Relaxed);
         let name = &self.choice.command;
         // Git's words: without Rust's " (os error 2)", and other ones for a path than for a name that PATH does not have
         let error = error.to_string();

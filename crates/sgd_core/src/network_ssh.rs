@@ -6,7 +6,8 @@
 //! What is read, as OpenSSH reads it (`ssh -G` is the oracle in the tests): the user's `~/.ssh/config`, then the
 //! system-wide file (`/etc/ssh/ssh_config`, `%ProgramData%\ssh\ssh_config`); `Host` blocks (`*`, `?`, `!`),
 //! `Match all|host|originalhost|user|localuser` (evaluated against the host name and user known at that line, the user
-//! falling back to the local one), `Include` (patterns in every part of the path, `~`, tokens); quotes and backslash
+//! falling back to the local one), `Include` (patterns in every part of the path, `~`, tokens; where OpenSSH ends at one, it
+//! is refused); quotes and backslash
 //! escapes; tokens (`%h %n %p %r %u %d %k %L %l %C %%`) in `HostName`, `IdentityFile`, `UserKnownHostsFile`,
 //! `GlobalKnownHostsFile` and `Include`; `HostName`, `User`, `Port`, `IdentityFile`, `IdentitiesOnly`,
 //! `UserKnownHostsFile`, `GlobalKnownHostsFile`, `HostKeyAlias` and `StrictHostKeyChecking`. The first value wins and
@@ -14,6 +15,7 @@
 //! the host: `ProxyJump`, `ProxyCommand`, `Match exec|canonical|final|tagged|localnetwork`, `CertificateFile`,
 //! `PKCS11Provider`, `SecurityKeyProvider`, `CanonicalizeHostname`, `IdentityAgent` (`none` or a socket other than
 //! `SSH_AUTH_SOCK`), `RevokedHostKeys` and `KnownHostsCommand`.
+//! A setting that is read here with a value that OpenSSH ends at is refused by name too, also in a line for another host.
 //! `network_ssh_program` takes such a refusal as its reason to use the person's own ssh program, when there is one.
 
 use crate::network_error::refused;
@@ -54,6 +56,11 @@ pub(crate) struct SshSettings {
 /// Reads files for the parser (a seam for the tests).
 pub(crate) trait FileSource {
     fn read(&self, path: &Path) -> Option<String>;
+    /// [`FileSource::read`] for a file that another one includes: `Ok(None)` when it is not there, or is a folder. An
+    /// error is one that OpenSSH ends with.
+    fn read_included(&self, path: &Path) -> std::io::Result<Option<String>> {
+        Ok(self.read(path))
+    }
     /// The entries of `dir` (files and folders), by name.
     fn list(&self, dir: &Path) -> Vec<PathBuf>;
     fn is_dir(&self, path: &Path) -> bool;
@@ -64,6 +71,18 @@ pub(crate) struct DiskFiles;
 impl FileSource for DiskFiles {
     fn read(&self, path: &Path) -> Option<String> {
         std::fs::read(path).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn read_included(&self, path: &Path) -> std::io::Result<Option<String>> {
+        // (what is in a folder that cannot be entered is not found, and is passed over)
+        if std::fs::symlink_metadata(path).is_err() || path.is_dir() {
+            return Ok(None);
+        }
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     fn list(&self, dir: &Path) -> Vec<PathBuf> {
@@ -106,6 +125,128 @@ pub(crate) fn wildcard(pattern: &str, text: &str, ignore_case: bool) -> bool {
     p == pattern.len()
 }
 
+/// Whether a part of a path has a `*`, a `?` or a whole `[...]`: another `[` is only a letter.
+fn is_glob(part: &str) -> bool {
+    let mut rest = part;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        match c {
+            '*' | '?' => return true,
+            '[' if set(rest, ' ').is_some() => return true,
+            '\\' if cfg!(not(windows)) => rest = rest.chars().next().map_or("", |next| &rest[next.len_utf8()..]),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `part` without the backslashes that take a letter's meaning away. (On Windows a backslash separates folders.)
+fn unescaped(part: &str) -> String {
+    let mut out = String::new();
+    let mut chars = part.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if cfg!(not(windows)) => out.push(chars.next().unwrap_or('\\')),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Whether `name` is one that `pattern` names, as in the patterns of files of OpenSSH: `*`, `?`, `[...]`, and a dot at the
+/// start only where the pattern has it too (`tests::include_follows_what_openssh_follows`).
+fn glob(pattern: &str, name: &str) -> bool {
+    if name.starts_with('.') && !unescaped(pattern).starts_with('.') {
+        return false;
+    }
+    let (mut pattern, mut name) = (pattern, name);
+    // (where the last `*` ends, and the name from where it was tried)
+    let mut star: Option<(&str, &str)> = None;
+    loop {
+        if let Some(after) = pattern.strip_prefix('*') {
+            pattern = after;
+            star = Some((after, name));
+            continue;
+        }
+        let matched = match (pattern.chars().next(), name.chars().next()) {
+            (None, None) => return true,
+            (Some(first), Some(c)) => {
+                let after = &pattern[first.len_utf8()..];
+                let after = match first {
+                    '?' => Some(after),
+                    '[' => match set(after, c) {
+                        Some((holds, after)) => holds.then_some(after),
+                        None => (c == '[').then_some(after),
+                    },
+                    '\\' if cfg!(not(windows)) => match after.chars().next() {
+                        Some(next) => (c == next).then(|| &after[next.len_utf8()..]),
+                        None => (c == '\\').then_some(after),
+                    },
+                    _ => (c == first).then_some(after),
+                };
+                after.map(|after| (after, &name[c.len_utf8()..]))
+            }
+            _ => None,
+        };
+        if let Some(next) = matched {
+            (pattern, name) = next;
+            continue;
+        }
+        let Some((after, tried)) = star else { return false };
+        let Some(skipped) = tried.chars().next() else { return false };
+        star = Some((after, &tried[skipped.len_utf8()..]));
+        (pattern, name) = (after, &tried[skipped.len_utf8()..]);
+    }
+}
+
+/// Whether the set that begins after its `[` holds `c`, and what follows it. `None`: it has no end, so it is none.
+fn set(text: &str, c: char) -> Option<(bool, &str)> {
+    let (is_not, mut rest) = text.strip_prefix('!').map_or((false, text), |rest| (true, rest));
+    let mut holds = false;
+    let mut is_first = true;
+    let next = |rest: &mut &str| -> Option<char> {
+        let mut one = rest.chars().next()?;
+        *rest = &rest[one.len_utf8()..];
+        if one == '\\' && cfg!(not(windows)) {
+            one = rest.chars().next()?;
+            *rest = &rest[one.len_utf8()..];
+        }
+        Some(one)
+    };
+    loop {
+        if let Some(after) = rest.strip_prefix(']').filter(|_| !is_first) {
+            return Some((holds != is_not, after));
+        }
+        is_first = false;
+        if let Some((class, after)) = rest.strip_prefix("[:").and_then(|class| class.split_once(":]")) {
+            holds |= match class {
+                "alnum" => c.is_ascii_alphanumeric(),
+                "alpha" => c.is_ascii_alphabetic(),
+                "blank" => matches!(c, ' ' | '\t'),
+                "cntrl" => c.is_ascii_control(),
+                "digit" => c.is_ascii_digit(),
+                "graph" => c.is_ascii_graphic(),
+                "lower" => c.is_ascii_lowercase(),
+                "print" => c.is_ascii_graphic() || c == ' ',
+                "punct" => c.is_ascii_punctuation(),
+                "space" => c.is_ascii_whitespace() || c == '\u{b}',
+                "upper" => c.is_ascii_uppercase(),
+                "xdigit" => c.is_ascii_hexdigit(),
+                _ => false,
+            };
+            rest = after;
+            continue;
+        }
+        let low = next(&mut rest)?;
+        let mut high = low;
+        if let Some(mut after) = rest.strip_prefix('-').filter(|after| !after.starts_with(']')) {
+            high = next(&mut after)?;
+            rest = after;
+        }
+        holds |= (low..=high).contains(&c);
+    }
+}
+
 /// A pattern list (`a,b,!c` or `a b !c`): true when a positive pattern matches and no negated one does.
 fn pattern_list(patterns: &[String], host: &str) -> bool {
     let mut positive = false;
@@ -121,8 +262,8 @@ fn pattern_list(patterns: &[String], host: &str) -> bool {
 
 /// Splits a line into its keyword and arguments as OpenSSH's `argv_split` does: blanks (and one `=` after the keyword)
 /// separate; single and double quotes group; a backslash escapes a quote, a blank or a backslash; `#` at the start of
-/// an argument ends the line.
-fn tokens(line: &str) -> Vec<String> {
+/// an argument ends the line. And whether a quote was left open.
+fn tokens(line: &str) -> (Vec<String>, bool) {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut started = false;
@@ -164,7 +305,7 @@ fn tokens(line: &str) -> Vec<String> {
     if started {
         out.push(current);
     }
-    out
+    (out, quote.is_some())
 }
 
 pub(crate) struct Context<'a> {
@@ -327,7 +468,7 @@ pub(crate) fn resolve(context: &Context<'_>) -> Result<SshSettings> {
     for config in [&context.user_config, &context.system_config].into_iter().flatten() {
         if let Some(text) = context.files.read(config) {
             let base = config.parent().map(Path::to_path_buf);
-            apply_file(&text, context, &mut state, true, 0, base.as_deref())?;
+            apply_file(config, &text, context, &mut state, true, 0, base.as_deref())?;
         }
     }
     for (keyword, value) in
@@ -386,7 +527,117 @@ fn refuse_keyword(keyword: &str, host: &str, hint: &str) -> anyhow::Error {
     )
 }
 
+/// Why OpenSSH ends at a line with a setting that is read here. `None`: it takes the line, or the setting is not known here.
+/// (What only some versions of OpenSSH refuse is taken as before. The commands of `ProxyCommand` and `KnownHostsCommand`
+/// are not looked into.)
+fn refused_value(key: &str, args: &[String], has_open_quote: bool) -> Option<&'static str> {
+    const NO_VALUE: &str = "has no value";
+    let is_one_of = |words: &[&str]| words.iter().any(|word| args[0].eq_ignore_ascii_case(word));
+    match key {
+        "proxycommand" | "knownhostscommand" => return args.is_empty().then_some(NO_VALUE),
+        "host"
+        | "match"
+        | "proxyjump"
+        | "userknownhostsfile"
+        | "globalknownhostsfile"
+        | "hostname"
+        | "user"
+        | "port"
+        | "hostkeyalias"
+        | "identityfile"
+        | "identitiesonly"
+        | "stricthostkeychecking"
+        | "canonicalizehostname"
+        | "identityagent"
+        | "certificatefile"
+        | "revokedhostkeys"
+        | "pkcs11provider"
+        | "securitykeyprovider" => {}
+        _ => return None,
+    }
+    if has_open_quote {
+        return Some("has a quote with no end");
+    }
+    if args.is_empty() {
+        return Some(NO_VALUE);
+    }
+    match key {
+        "match" => return (!is_whole_match(args)).then_some("has a condition that is not whole"),
+        "host" | "proxyjump" | "userknownhostsfile" | "globalknownhostsfile" => return None,
+        _ if args[0].is_empty() => return Some(NO_VALUE),
+        _ if args.len() > 1 => return Some("has more than one value"),
+        _ => {}
+    }
+    let is_taken = match key {
+        "port" => port_of(&args[0]).is_some(),
+        "identitiesonly" => is_one_of(&["yes", "true", "no", "false"]),
+        "stricthostkeychecking" => is_one_of(&["yes", "true", "no", "false", "off", "ask", "accept-new"]),
+        "canonicalizehostname" => is_one_of(&["yes", "true", "no", "false", "always"]),
+        _ => true,
+    };
+    (!is_taken).then_some("has a value that it can't have")
+}
+
+/// Whether each condition of a `Match` line that takes a value has one, and `all` stands alone (or after `canonical` or
+/// `final`).
+fn is_whole_match(criteria: &[String]) -> bool {
+    let mut left = criteria.iter().map(|word| word.trim_start_matches('!').to_ascii_lowercase());
+    let mut before: Option<String> = None;
+    while let Some(word) = left.next() {
+        match word.as_str() {
+            "all" => return left.next().is_none() && before.is_none_or(|word| word == "canonical" || word == "final"),
+            "canonical" | "final" => {}
+            "host" | "originalhost" | "user" | "localuser" | "exec" => {
+                if left.next().is_none_or(|value| value.is_empty()) {
+                    return false;
+                }
+            }
+            // (one that is not known here: refused by its name)
+            _ => return true,
+        }
+        before = Some(word);
+    }
+    true
+}
+
+/// A port as a number, or as the name of a service that the system knows.
+fn port_of(text: &str) -> Option<u16> {
+    match text.parse::<i64>() {
+        Ok(number) => u16::try_from(number).ok().filter(|port| *port != 0),
+        Err(_) => port_of_service(text),
+    }
+}
+
+#[cfg(unix)]
+fn port_of_service(name: &str) -> Option<u16> {
+    let name = std::ffi::CString::new(name).ok()?;
+    // SAFETY: all fields may be zero.
+    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
+    (hints.ai_family, hints.ai_socktype) = (libc::AF_INET, libc::SOCK_STREAM);
+    let mut found = std::ptr::null_mut();
+    // SAFETY: the name ends with a zero, and what is found is given back below.
+    if unsafe { libc::getaddrinfo(std::ptr::null(), name.as_ptr(), &hints, &mut found) } != 0 || found.is_null() {
+        return None;
+    }
+    // SAFETY: for this family each address is of this kind.
+    let port = unsafe { (*(*found).ai_addr.cast::<libc::sockaddr_in>()).sin_port };
+    // SAFETY: as above, once.
+    unsafe { libc::freeaddrinfo(found) };
+    Some(u16::from_be(port)).filter(|port| *port != 0)
+}
+
+/// (Names need more than what is linked here: they are refused.)
+#[cfg(not(unix))]
+fn port_of_service(_: &str) -> Option<u16> {
+    None
+}
+
+/// The most files that include each other, as in OpenSSH.
+const MOST_INCLUDES: usize = 16;
+
+#[allow(clippy::too_many_arguments)]
 fn apply_file(
+    file: &Path,
     text: &str,
     context: &Context<'_>,
     state: &mut State,
@@ -395,30 +646,67 @@ fn apply_file(
     base: Option<&Path>,
 ) -> Result<()> {
     let mut active = parent_active;
-    for line in text.lines() {
-        let parts = tokens(line);
+    for (number, line) in (1..).zip(text.lines()) {
+        let (parts, is_open) = tokens(line);
         let Some(keyword) = parts.first() else { continue };
         let args = &parts[1..];
         let key = keyword.to_ascii_lowercase();
+        // (OpenSSH ends there for a line of another host too; the value is not told, it could be a secret)
+        if let Some(why) = refused_value(&key, args, is_open) {
+            return Err(refused(
+                keyword.clone(),
+                format!(
+                    "Line {number} of {}: the SSH setting {keyword} {why}. OpenSSH stops there as well. Nothing was sent. \
+                     Correct the line, or remove it.",
+                    file.display()
+                ),
+            ));
+        }
         match key.as_str() {
             "host" => active = parent_active && pattern_list(args, context.host),
             "match" => active = parent_active && matches_block(args, context, state)?,
-            "include" if active && depth < 16 => {
+            // (OpenSSH looks at what is included for another host too, and ends there; none of it applies)
+            "include" => {
+                let refused = |why: &str| {
+                    refused(
+                        "Include",
+                        format!(
+                            "Line {number} of {} includes other SSH settings, and {why}. OpenSSH stops there as well. \
+                             Nothing was sent. Correct the line, or remove it.",
+                            file.display()
+                        ),
+                    )
+                };
+                if is_open {
+                    return Err(refused("a quote in it has no end"));
+                }
+                if args.is_empty() || args.iter().any(String::is_empty) {
+                    return Err(refused("it names no file, or an empty one"));
+                }
                 for pattern in args {
-                    refuse_not_text("Include", pattern, context.host)?;
+                    if active {
+                        refuse_not_text("Include", pattern, context.host)?;
+                    }
                     for path in include_files(pattern, context, base) {
-                        if let Some(included) = context.files.read(&path) {
-                            // OpenSSH resolves every relative `Include` from `~/.ssh` (user file) or `/etc/ssh` (system
-                            // file), also inside an included file: the base never changes.
-                            apply_file(&included, context, state, active, depth + 1, base)?;
+                        let included = context.files.read_included(&path);
+                        let included = included
+                            .map_err(|error| refused(&format!("{} cannot be read: {error}", path.display())))?;
+                        let Some(included) = included else { continue };
+                        if depth == MOST_INCLUDES {
+                            return Err(refused(&format!(
+                                "this is more than {MOST_INCLUDES} files that include each other"
+                            )));
                         }
+                        // OpenSSH resolves every relative `Include` from `~/.ssh` (user file) or `/etc/ssh` (system file),
+                        // also inside an included file: the base never changes.
+                        apply_file(&path, &included, context, state, active, depth + 1, base)?;
                     }
                 }
             }
             _ if !active => {}
             "hostname" if state.host_name.is_none() => state.host_name = args.first().cloned(),
             "user" if state.user.is_none() => state.user = args.first().cloned(),
-            "port" if state.port.is_none() => state.port = args.first().and_then(|port| port.parse().ok()),
+            "port" if state.port.is_none() => state.port = args.first().and_then(|port| port_of(port)),
             "identitiesonly" if state.identities_only.is_none() => {
                 state.identities_only =
                     Some(args.first().is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "yes" | "true")));
@@ -592,20 +880,27 @@ fn include_files(pattern: &str, context: &Context<'_>, base: Option<&Path>) -> V
         let last = index + 1 == components.len();
         let mut next = Vec::new();
         for candidate in &candidates {
-            if matches!(component, std::path::Component::Normal(_)) && part.contains(['*', '?']) {
+            if matches!(component, std::path::Component::Normal(_)) && is_glob(&part) {
                 for entry in context.files.list(candidate) {
-                    let name = entry.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    if wildcard(&part, name, false) && (last || context.files.is_dir(&entry)) {
+                    // (a byte that is no text is some letter, which only a `*` or a `?` can mean)
+                    let name = entry.file_name().unwrap_or_default().to_string_lossy();
+                    if glob(&part, &name) && (last || context.files.is_dir(&entry)) {
                         next.push(entry);
                     }
                 }
+            } else if cfg!(not(windows)) && part.contains('\\') {
+                next.push(candidate.join(unescaped(&part)));
             } else {
                 next.push(candidate.join(component.as_os_str()));
             }
         }
         candidates = next;
     }
-    candidates.sort();
+    // (by the bytes of the whole path, in every language of the system)
+    candidates.sort_by_cached_key(|path| {
+        let slash = |byte: &u8| if cfg!(windows) && *byte == b'\\' { b'/' } else { *byte };
+        path.as_os_str().as_encoded_bytes().iter().map(slash).collect::<Vec<u8>>()
+    });
     candidates.retain(|path| !context.files.is_dir(path));
     candidates
 }
@@ -1093,6 +1388,354 @@ mod tests {
         assert_eq!(plain.port, Some(7), "without User the local user counts");
         let typed = resolved("Match user localuser\n  Port 7\n", &[], "plain", Some("typed")).unwrap();
         assert_eq!(typed.port, None, "the user typed in the address counts as set");
+    }
+
+    /// A home folder whose name is no text. (`ssh -G` cannot be asked: ssh takes the home folder from the system's list of
+    /// accounts, not from what it is told. macOS has no such names.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn include_finds_files_below_a_home_folder_whose_name_is_no_text() {
+        use std::os::unix::ffi::OsStrExt;
+        let top = std::env::temp_dir().join(format!("simplegit-include-home-{}", crate::revisions::unique_name()));
+        let home = top.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        let ssh = home.join(".ssh");
+        std::fs::create_dir_all(ssh.join("conf.d")).unwrap();
+        std::fs::write(ssh.join("conf.d/a.conf"), "User from-a\n").unwrap();
+        for line in [
+            "~/.ssh/conf.d/a.conf",
+            "~/.ssh/conf.d/*.conf",
+            "~/.ssh/c*/a.conf",
+            "conf.d/a.conf",
+            "conf.d/*.conf",
+            r"conf.d/\\a.conf",
+        ] {
+            std::fs::write(ssh.join("config"), format!("Include {line}\n")).unwrap();
+            let found = resolve(&Context {
+                home: Some(&home),
+                host: "h.invalid",
+                user: None,
+                local_user: "nobody-named",
+                user_config: Some(ssh.join("config")),
+                system_config: None,
+                files: &DiskFiles,
+            });
+            assert_eq!(found.unwrap().user.as_deref(), Some("from-a"), "{line}");
+        }
+        std::fs::remove_dir_all(top).unwrap();
+    }
+
+    /// Every row is asked of OpenSSH too: the settings are the same, or both end there.
+    #[cfg(unix)]
+    #[test]
+    fn include_follows_what_openssh_follows() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let Some(ssh) = crate::index_tests::common::no_ssh::real_ssh() else {
+            println!("SKIPPED: no ssh program");
+            return;
+        };
+        let folder = std::env::temp_dir().join(format!("simplegit-include-{}", crate::revisions::unique_name()));
+        let write = |name: &str, text: &str| {
+            let path = folder.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text.replace("%BASE%", folder.to_str().unwrap())).unwrap();
+        };
+        for (first, count) in [("a", 16), ("b", 17)] {
+            for n in 1..count {
+                write(&format!("{first}{n}"), &format!("Include %BASE%/{first}{}\n", n + 1));
+            }
+            write(&format!("{first}{count}"), "User deep\n");
+        }
+        for n in 1..17 {
+            write(&format!("m{n}"), &format!("Include %BASE%/m{}\n", n + 1));
+        }
+        for name in
+            ["good", "go[od", "d/.x.conf", "d/x.conf", "o/a/z", "o/a-b/z", "r/B", "r/a", "s/[x]", "s/]", "s/^", "s/-"]
+        {
+            write(name, &format!("User {}\n", name.replace(['/', '[', ']', '^'], "_")));
+        }
+        write("s/x", "User x\n");
+        // (macOS has no such names)
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            write("n/a", "");
+            let name = std::ffi::OsStr::from_bytes(b"caf\xe9.conf");
+            std::fs::write(folder.join("n").join(name), "User bytes\n").unwrap();
+        }
+        write("unreadable", "User nobody\n");
+        write("closed/x", "User nobody\n");
+        symlink("nowhere", folder.join("dangling")).unwrap();
+        symlink("loop", folder.join("loop")).unwrap();
+        let mode =
+            |name: &str, mode| std::fs::set_permissions(folder.join(name), PermissionsExt::from_mode(mode)).unwrap();
+        mode("unreadable", 0o000);
+        mode("closed", 0o000);
+        // (nothing is closed to the system's administrator)
+        let is_closed = std::fs::read(folder.join("unreadable")).is_err();
+        let local = "nobody-named";
+        let (mut same, mut ended) = (0, 0);
+        for (line, ends) in [
+            ("Include %BASE%/a1", false),
+            ("Include %BASE%/b1", true),
+            ("Include %BASE%/m1", false),
+            ("Include %BASE%/case", true),
+            ("Include %BASE%/none", false),
+            ("Include %BASE%/none %BASE%/good", false),
+            ("Include %BASE%/d", false),
+            ("Include %BASE%/dangling", false),
+            ("Include %BASE%/good/x", false),
+            ("Include %BASE%/unreadable", is_closed),
+            ("Include %BASE%/unread*", is_closed),
+            ("Include %BASE%/closed/x", false),
+            ("Include %BASE%/clo*/x", false),
+            ("Include %BASE%/loop", true),
+            ("Include \"%BASE%/good", true),
+            ("Include '%BASE%/good", true),
+            ("Include", true),
+            ("Include \"\"", true),
+            ("Include %BASE%/good \"\"", true),
+            ("Include \"%BASE%/good\"", false),
+            ("Include=%BASE%/good", false),
+            ("Include %BASE%/d/*", false),
+            ("Include %BASE%/d/.*.conf", false),
+            ("Include %BASE%/d/?x.conf", false),
+            ("Include %BASE%/d/[.]x.conf", false),
+            ("Include %BASE%/o/a*/z", false),
+            ("Include %BASE%/r/*", false),
+            ("Include %BASE%/n/*.conf", false),
+            ("Include %BASE%/go[od", false),
+            ("Include %BASE%/go[o]d", false),
+            ("Include %BASE%/goo\\\\d", false),
+            ("Include %BASE%/s/[x]", false),
+            ("Include %BASE%/s/\\\\[x]", false),
+            ("Include %BASE%/s/[!x]", false),
+            ("Include %BASE%/s/[^x]", false),
+            ("Include %BASE%/s/[]]", false),
+            ("Include %BASE%/s/[w-y]", false),
+            ("Include %BASE%/s/[y-w]", false),
+            ("Include %BASE%/s/[z-]", false),
+            ("Include %BASE%/s/[]", false),
+            ("Include %BASE%/s/[[:alpha:]]", false),
+            ("Include %BASE%/s/[[:digit:]]", false),
+        ] {
+            for before in ["", "Host other\n", "Match host other\n"] {
+                write("case", &format!("Port 7\n{before}{line}\nHost *\n  User last\n"));
+                let (case, number) = (folder.join("case"), 2 + before.lines().count());
+                let ours = resolve(&Context {
+                    home: Some(&folder),
+                    host: "h.invalid",
+                    user: None,
+                    local_user: local,
+                    user_config: Some(case.clone()),
+                    system_config: None,
+                    files: &DiskFiles,
+                });
+                let theirs =
+                    std::process::Command::new(&ssh).args(["-G", "-F"]).arg(&case).arg("h.invalid").output().unwrap();
+                let said = String::from_utf8_lossy(&theirs.stdout).into_owned();
+                let what = format!("{before:?} {line}");
+                assert_eq!(!theirs.status.success(), ends, "{what}: {}", String::from_utf8_lossy(&theirs.stderr));
+                match ours {
+                    Ok(ours) => {
+                        assert!(!ends, "{what}: OpenSSH ends here");
+                        let user = said.lines().find_map(|line| line.strip_prefix("user ")).unwrap();
+                        assert_eq!(ours.user.as_deref(), Some(user), "{what}");
+                        assert_eq!(ours.port, Some(7), "{what}");
+                        same += 1;
+                    }
+                    Err(error) => {
+                        assert!(ends, "{what}: OpenSSH goes on, and we say {error:#}");
+                        let refusal = crate::network_refused(&error).unwrap();
+                        assert_eq!(refusal.setting, "Include", "{what}");
+                        // (the line that counts is in the file where it ends: for the 17th, in the one before)
+                        let text = format!("{error:#}");
+                        assert!(text.contains(folder.to_str().unwrap()), "{what}: {text}");
+                        let is_deeper = line.ends_with("/b1") || line.ends_with("/case");
+                        assert!(
+                            is_deeper || text.contains(&format!("Line {} of {}", number, case.display())),
+                            "{what}: {text}"
+                        );
+                        ended += 1;
+                    }
+                }
+            }
+        }
+        mode("closed", 0o700);
+        std::fs::remove_dir_all(&folder).unwrap();
+        println!("EVIDENCE|{same} times the same settings|{ended} times both end");
+        assert!(same > 0 && ended > 0);
+    }
+
+    /// Every row is asked of OpenSSH too, for our host and for lines that are for another.
+    #[test]
+    fn a_value_that_openssh_refuses_is_refused_by_the_name_of_its_setting() {
+        let Some(ssh) = crate::index_tests::common::no_ssh::real_ssh() else {
+            println!("SKIPPED: no ssh program");
+            return;
+        };
+        let folder = std::env::temp_dir().join(format!("simplegit-values-{}", crate::revisions::unique_name()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let config = folder.join("config");
+        let (mut same, mut ended) = (0, 0);
+        for (line, ends) in [
+            ("Port abc", true),
+            ("Port 0", true),
+            ("Port 65535", false),
+            ("Port 65536", true),
+            ("Port 22x", true),
+            ("Port -1", true),
+            ("Port 5 6", true),
+            ("Port", true),
+            ("Port \"\"", true),
+            ("Port 5 # don't", false),
+            #[cfg(unix)]
+            ("Port ssh", false),
+            ("Port no-such-service", true),
+            ("IdentitiesOnly YES", false),
+            ("IdentitiesOnly true", false),
+            ("IdentitiesOnly false", false),
+            ("IdentitiesOnly on", true),
+            ("IdentitiesOnly 1", true),
+            ("IdentitiesOnly maybe", true),
+            ("IdentitiesOnly", true),
+            ("IdentitiesOnly yes no", true),
+            ("StrictHostKeyChecking yes", false),
+            ("StrictHostKeyChecking ask", false),
+            ("StrictHostKeyChecking no", false),
+            ("StrictHostKeyChecking off", false),
+            ("StrictHostKeyChecking accept-new", false),
+            ("StrictHostKeyChecking on", true),
+            ("StrictHostKeyChecking 1", true),
+            ("StrictHostKeyChecking maybe", true),
+            ("StrictHostKeyChecking", true),
+            ("CanonicalizeHostname no", false),
+            ("CanonicalizeHostname maybe", true),
+            ("User a b", true),
+            ("User", true),
+            ("User \"\"", true),
+            ("User \"a", true),
+            ("User \"a\"", false),
+            ("HostName a b", true),
+            ("HostName", true),
+            ("HostKeyAlias", true),
+            ("IdentityFile a b", true),
+            ("IdentityFile", true),
+            ("UserKnownHostsFile", true),
+            ("UserKnownHostsFile a b", false),
+            ("GlobalKnownHostsFile", true),
+            ("ProxyJump", true),
+            ("ProxyCommand", true),
+            ("IdentityAgent", true),
+            ("CertificateFile", true),
+            ("RevokedHostKeys", true),
+            ("PKCS11Provider", true),
+            ("SecurityKeyProvider", true),
+            ("KnownHostsCommand", true),
+            ("Host", true),
+            ("Host \"a", true),
+            ("Match", true),
+            ("Match host", true),
+            ("Match host a user", true),
+            ("Match all host a", true),
+            ("Match all", false),
+        ] {
+            for before in ["", "Host other\n", "Match host other\n"] {
+                std::fs::write(&config, format!("{before}{line}\nHost *\n  Port 99\n  User last\n")).unwrap();
+                let ours = resolve(&Context {
+                    home: Some(&folder),
+                    host: "h.invalid",
+                    user: None,
+                    local_user: "nobody-named",
+                    user_config: Some(config.clone()),
+                    system_config: None,
+                    files: &DiskFiles,
+                });
+                let theirs =
+                    std::process::Command::new(&ssh).args(["-G", "-F"]).arg(&config).arg("h.invalid").output().unwrap();
+                let what = format!("{before:?} {line}");
+                let said = String::from_utf8_lossy(&theirs.stderr);
+                if theirs.status.success() == ends && said.contains("ad configuration option") {
+                    println!("SKIPPED: this ssh does not know {line}");
+                    continue;
+                }
+                assert_eq!(!theirs.status.success(), ends, "{what}: {said}");
+                match ours {
+                    Ok(ours) => {
+                        assert!(!ends, "{what}: OpenSSH ends here");
+                        let theirs = String::from_utf8_lossy(&theirs.stdout).into_owned();
+                        let one = |key: &str| {
+                            theirs.lines().find_map(|line| line.strip_prefix(key)).unwrap_or("").to_string()
+                        };
+                        assert_eq!(ours.port.unwrap().to_string(), one("port "), "{what}");
+                        assert_eq!(ours.user.unwrap(), one("user "), "{what}");
+                        assert_eq!(ours.identities_only, one("identitiesonly ") == "yes", "{what}");
+                        assert_eq!(ours.strict == Strict::Yes, one("stricthostkeychecking ") == "true", "{what}");
+                        same += 1;
+                    }
+                    Err(error) => {
+                        assert!(ends, "{what}: OpenSSH goes on, and we say {error:#}");
+                        let keyword = line.split(' ').next().unwrap();
+                        assert_eq!(crate::network_refused(&error).unwrap().setting, keyword, "{what}");
+                        let place = format!("Line {} of {}", 1 + before.lines().count(), config.display());
+                        assert!(format!("{error:#}").contains(&place), "{what}: {error:#}");
+                        ended += 1;
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+        println!("EVIDENCE|{same} times the same settings|{ended} times both end");
+        assert!(same > 0 && ended > 0);
+    }
+
+    /// The command of a setting is not told, and a quote in it is not looked at.
+    #[test]
+    fn a_refused_value_is_not_shown() {
+        for line in
+            ["User secret-1 secret-2", "HostName \"secret-1", "Port secret-1", "ProxyCommand x --token secret-1 'y"]
+        {
+            let error = resolved(&format!("Host *\n{line}\n"), &[], "h", None).unwrap_err();
+            assert!(!format!("{error:#}").contains("secret-1"), "{error:#}");
+        }
+    }
+
+    /// (what Windows adds to it; no ssh is needed)
+    #[cfg(windows)]
+    #[test]
+    fn include_takes_the_paths_of_windows() {
+        let files = Memory(
+            [
+                (r"C:\Users\me\.ssh\conf.d\a.conf", "User from-a\n"),
+                (r"C:\Users\me\.ssh\conf.d\.b.conf", "Port 1\n"),
+                (r"D:\ssh\x-y\z", "Port 2\n"),
+                (r"D:\ssh\x\z", "Port 3\n"),
+            ]
+            .map(|(path, text)| (PathBuf::from(path), text.to_string()))
+            .into(),
+        );
+        let home = PathBuf::from(r"C:\Users\me");
+        let context = Context {
+            home: Some(&home),
+            host: "h",
+            user: None,
+            local_user: "me",
+            user_config: None,
+            system_config: None,
+            files: &files,
+        };
+        let base = home.join(".ssh");
+        let found = |pattern: &str| include_files(pattern, &context, Some(&base));
+        for pattern in [
+            r"conf.d\*.conf",
+            "conf.d/*.conf",
+            r"~\.ssh\conf.d\*.conf",
+            "~/.ssh/conf.d/*.conf",
+            r"C:\Users\me\.ssh\conf.d\[a-c].conf",
+            "C:/Users/me/.ssh/conf.d/a.conf",
+        ] {
+            assert_eq!(found(pattern), [home.join(r".ssh\conf.d\a.conf")], "{pattern}");
+        }
+        assert_eq!(found("D:/ssh/x*/z"), [PathBuf::from(r"D:\ssh\x-y\z"), PathBuf::from(r"D:\ssh\x\z")]);
     }
 
     /// OpenSSH resolves every relative `Include` from `~/.ssh` (or `/etc/ssh`), also in a file that is included itself.

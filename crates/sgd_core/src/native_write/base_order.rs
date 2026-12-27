@@ -88,7 +88,7 @@ fn read(repo: &Repository, bases: &[Oid], tip: &Tip) -> Result<Commit> {
             let parents = commit.parent_ids().map(Tip::Commit).collect();
             (commit.time().seconds(), parents, bases.contains(id).then_some(*id))
         }
-        Tip::Merged(parents) => (0, parents.to_vec(), None),
+        Tip::Merged(parents) => (0, parents.0.clone(), None),
     };
     Ok(Commit { date, parents, base, led_to_by: [false; 2], is_waiting: false })
 }

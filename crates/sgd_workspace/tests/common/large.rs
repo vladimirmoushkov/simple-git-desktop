@@ -31,8 +31,14 @@ pub enum LargeServer {
     SignInThenStalls,
     /// It gives the file.
     Gives,
+    /// It answers the first request by asking for a sign-in, and gives the file after that.
+    AsksOnce,
     /// It does not have the file, and begins to send [`MINE`] and stops.
     GoneAndMineStalls,
+    /// It lacks the file and takes an upload of it.
+    Lacks,
+    /// It lacks the file, begins to take an upload of it and never answers.
+    UploadStalls,
 }
 
 /// A Git LFS server on this machine. The flag says that the file itself has been asked for.
@@ -42,9 +48,10 @@ pub fn large_file_server(mode: LargeServer) -> (u16, Arc<std::sync::atomic::Atom
     let port = listener.local_addr().unwrap().port();
     let asked: Arc<std::sync::atomic::AtomicBool> = Arc::default();
     let flag = asked.clone();
+    let has_asked: Arc<AtomicBool> = Arc::default();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let flag = flag.clone();
+            let (flag, has_asked) = (flag.clone(), has_asked.clone());
             std::thread::spawn(move || -> Option<()> {
                 let mut to = stream.try_clone().ok()?;
                 let mut from = BufReader::new(stream);
@@ -71,9 +78,11 @@ pub fn large_file_server(mode: LargeServer) -> (u16, Arc<std::sync::atomic::Atom
                         write!(to, "HTTP/1.1 {status}\r\n{extra}Content-Length: {length}\r\n\r\n{body}").ok()
                     };
                     let json = "Content-Type: application/vnd.git-lfs+json\r\n";
-                    if matches!(mode, LargeServer::SignIn | LargeServer::SignInThenStalls)
-                        && !signed_in
-                        && !is_about_mine
+                    let asks_now = mode == LargeServer::AsksOnce && !has_asked.swap(true, Ordering::SeqCst);
+                    if asks_now
+                        || matches!(mode, LargeServer::SignIn | LargeServer::SignInThenStalls)
+                            && !signed_in
+                            && !is_about_mine
                     {
                         let extra = format!("{json}WWW-Authenticate: Basic realm=\"x\"\r\n");
                         answer("401 No", &extra, "{}", 2)?;
@@ -86,6 +95,9 @@ pub fn large_file_server(mode: LargeServer) -> (u16, Arc<std::sync::atomic::Atom
                             LargeServer::Gone | LargeServer::GoneAndMineStalls if !is_about_mine => {
                                 "\"error\":{\"code\":404,\"message\":\"gone\"}".to_string()
                             }
+                            LargeServer::Lacks | LargeServer::UploadStalls => format!(
+                                "\"size\":{size},\"actions\":{{\"upload\":{{\"href\":\"http://127.0.0.1:{port}/{place}\"}}}}"
+                            ),
                             _ => format!(
                                 "\"size\":{size},\"actions\":{{\"download\":{{\"href\":\"http://127.0.0.1:{port}/{place}\"}}}}"
                             ),
@@ -101,6 +113,10 @@ pub fn large_file_server(mode: LargeServer) -> (u16, Arc<std::sync::atomic::Atom
                         return None;
                     } else if path == "/object" {
                         flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        if mode == LargeServer::UploadStalls {
+                            std::thread::sleep(std::time::Duration::from_secs(20));
+                            return None;
+                        }
                         if matches!(mode, LargeServer::Stalls | LargeServer::SignInThenStalls) {
                             answer("200 OK", "", &LARGE[..3], LARGE.len())?;
                             std::thread::sleep(std::time::Duration::from_secs(20));
@@ -179,4 +195,67 @@ pub fn cancel_once_asked(
             }
         })
     })
+}
+
+/// A sign-in engine that takes the server's refusal for an SSH server nobody has trusted yet: what the app does with
+/// that question, without an SSH server to ask it.
+#[allow(dead_code)]
+pub struct AsksAboutTheHostKey;
+
+impl sgd_workspace::signin::SignInEngine for AsksAboutTheHostKey {
+    fn classify(&self, error: &anyhow::Error) -> Option<sgd_workspace::signin::SignInRequest> {
+        sgd_core::needs_sign_in(error)?;
+        Some(sgd_workspace::signin::SignInRequest::UnknownHostKey(sgd_workspace::signin::UnknownHostPrompt {
+            host: "large.example.com".into(),
+            port: 22,
+            key_type: "ssh-ed25519".into(),
+            fingerprint: "SHA256:not-a-real-fingerprint".into(),
+            known_key_types: Vec::new(),
+            known_hosts_file: "known_hosts".into(),
+            alias: None,
+            strict: false,
+            token: sgd_workspace::signin::EngineToken::none(),
+        }))
+    }
+
+    fn can_save_credentials(&self) -> bool {
+        false
+    }
+
+    fn apply(
+        &self,
+        _: &sgd_workspace::signin::SignInRequest,
+        _: sgd_workspace::signin::SignInAnswer,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn save_accepted(&self, _: &str, _: &str, _: bool) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn forget_windows_account(&self, _: &str) {}
+
+    fn forget_certificate(&self, _: &str, _: u16) {}
+}
+
+/// Makes the header actions of `title` ask with [`AsksAboutTheHostKey`].
+#[allow(dead_code)]
+pub fn ask_about_the_host_key(title: &Entity<sgd_workspace::shell::TitleBarViewModel>, cx: &mut TestAppContext) {
+    let actions = title.read_with(cx, |title, _| title.actions().cloned()).expect("header actions");
+    actions.update(cx, |actions, _| {
+        actions.set_sign_in_engine(Rc::new(|_| {
+            Arc::new(AsksAboutTheHostKey) as Arc<dyn sgd_workspace::signin::SignInEngine>
+        }))
+    });
+}
+
+/// What the person types into the sign-in dialog of this server.
+#[allow(dead_code)]
+pub fn type_the_sign_in(dialog: &Entity<sgd_workspace::signin::CredentialsDialog>, cx: &mut TestAppContext) {
+    dialog.update(cx, |dialog, _| {
+        dialog.set_username("ann");
+        dialog.set_secret(sgd_workspace::secret::Secret::from_text("not-a-real-password"));
+        dialog.set_save(false);
+    });
 }

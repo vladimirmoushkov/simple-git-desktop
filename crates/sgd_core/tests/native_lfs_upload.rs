@@ -6,11 +6,12 @@ mod common;
 
 use common::{Sandbox, run};
 use sgd_core::{Cancel, Git, Progress};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -208,11 +209,12 @@ fn has_no_hook(folder: &Path) {
 
 /// The hook of git-lfs, for Git.
 fn uploads_with_git_lfs(folder: &Path) {
-    let hooks = folder.join("..").join(format!("{}-hooks", folder.file_name().unwrap().to_string_lossy()));
+    // (its plain name: Git for Windows starts no hook whose folder is named with `\\?\`)
+    let hooks = folder.with_file_name(format!("{}-hooks", folder.file_name().unwrap().to_string_lossy()));
     std::fs::create_dir_all(&hooks).unwrap();
     common::write_hook(hooks.join("pre-push"), format!("#!/bin/sh\n{} lfs pre-push \"$@\"\n", common::git_in_sh()))
         .unwrap();
-    run(folder, &["config", "core.hooksPath", &text(&hooks.canonicalize().unwrap())]);
+    run(folder, &["config", "core.hooksPath", &text(&hooks)]);
 }
 
 impl Case {
@@ -663,17 +665,11 @@ fn what_is_not_done_yet_is_refused_by_name_before_anybody_is_asked() {
         }
     }
     push(&git, &at.folder).unwrap();
-    // a remote that is a folder, and no server named
+    // half a list of settings can say something else than the whole
+    std::fs::write(at.folder.join(".lfsconfig"), "#\n".repeat(600_000)).unwrap();
     case.commit(&at, 1003);
-    run(&at.folder, &["config", "--unset", "lfs.url"]);
-    let said = stops(&git, &at, &[]);
-    assert!(
-        said.starts_with("The commits to push hold Git LFS pointers for 1 file (1003.bin). ")
-            && said.contains(
-                "Simple Git Desktop can't put them into a remote that is a folder yet. So nothing was pushed."
-            ),
-        "{said}"
-    );
+    stops(&git, &at, &[".lfsconfig is longer than 1048576 bytes", "Nothing was pushed"]);
+    assert!(case.server.asked().iter().all(|(_, body)| !body.contains(&oid_of(&at, "1003.bin"))));
 }
 
 #[test]
@@ -769,4 +765,265 @@ fn a_server_that_asks_for_a_sign_in_gets_one_before_anything_is_pushed() {
     git.set_session_credential(&asks.url, "ann", "not-a-real-password");
     push(&git, &at.folder).unwrap();
     assert_eq!(case.server.lengths(), [1002]);
+}
+
+fn oid_of(at: &Place, path: &str) -> String {
+    let pointer = run(&at.folder, &["show", &format!("HEAD:{path}")]);
+    pointer.lines().nth(1).unwrap().trim_start_matches("oid sha256:").to_string()
+}
+
+/// The files below `folder`, by their paths there.
+fn files(folder: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    let mut open = vec![folder.to_path_buf()];
+    while let Some(next) = open.pop() {
+        for entry in std::fs::read_dir(&next).into_iter().flatten().flatten() {
+            match entry.path() {
+                path if path.is_dir() => open.push(path),
+                path => drop(found.insert(text(path.strip_prefix(folder).unwrap()), std::fs::read(&path).unwrap())),
+            }
+        }
+    }
+    found
+}
+
+impl Case {
+    /// A place whose large files go where the commits go, into the folder of the remote. (It has none yet, also not that of
+    /// the first commit, which Git pushed.)
+    fn of_a_folder(&self, name: &str) -> Place {
+        let at = self.place(name);
+        run(&at.folder, &["config", "--unset", "lfs.url"]);
+        at
+    }
+}
+
+impl Place {
+    fn store(&self) -> PathBuf {
+        self.remote.join("lfs").join("objects")
+    }
+
+    fn own_store(&self) -> PathBuf {
+        self.folder.join(".git").join("lfs").join("objects")
+    }
+
+    fn object(&self, path: &str) -> PathBuf {
+        let oid = oid_of(self, path);
+        self.store().join(&oid[..2]).join(&oid[2..4]).join(&oid)
+    }
+
+    /// Everything that has the name of an object is that object.
+    fn assert_whole(&self, step: &str) {
+        let own = files(&self.own_store());
+        for (name, bytes) in files(&self.store()) {
+            assert!(own.get(&name) == Some(&bytes), "{step}: {name}");
+        }
+    }
+}
+
+/// The contents, and on Unix the rights: the setting of the remote's repository counts, not that of the one who pushes. (The
+/// files of git-lfs keep the rights they had here, as they are the same files; ours have those that git-lfs gives to what
+/// it writes itself.)
+#[test]
+fn a_push_into_a_folder_puts_there_what_git_lfs_puts() {
+    let case = case("lfs_upload_folder");
+    let git = engine();
+    for (name, there, here, rights) in [
+        ("plain", None, None, None),
+        ("group", Some("group"), None, Some(0o660)),
+        ("own", Some("0600"), Some("group"), Some(0o600)),
+        ("read", Some("0640"), None, Some(0o640)),
+    ] {
+        let [theirs, ours] = ["theirs", "ours"].map(|side| {
+            let at = case.of_a_folder(&format!("{name}-{side}"));
+            for (folder, value) in [(&at.remote, there), (&at.folder, here)] {
+                if let Some(value) = value {
+                    run(folder, &["config", "core.sharedRepository", value]);
+                }
+            }
+            run(&at.folder, &["config", "lfs.locksverify", "true"]);
+            case.commit(&at, 1002);
+            case.commit(&at, 1003);
+            at
+        });
+        uploads_with_git_lfs(&theirs.folder);
+        run(&theirs.folder, &["push", "--quiet", "origin", "main"]);
+        push(&git, &ours.folder).unwrap();
+        assert_eq!(run(&ours.remote, &["rev-parse", "main"]), run(&ours.folder, &["rev-parse", "main"]), "{name}");
+        assert!(files(&ours.store()) == files(&theirs.store()), "{name}");
+        assert_eq!(files(&ours.store()).len(), 2, "{name}");
+        assert!(files(&ours.remote.join("lfs/tmp")).is_empty(), "{name}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            let (own, other) = (ours.object("1002.bin"), theirs.object("1002.bin"));
+            for up in 1..=4 {
+                let folder = |object: &Path| mode(object.ancestors().nth(up).unwrap());
+                assert_eq!(folder(&own), folder(&other), "{name}: {up} above the object");
+            }
+            if let Some(rights) = rights {
+                assert_eq!(mode(&own), rights, "{name}");
+            }
+            assert_eq!(std::fs::metadata(&own).unwrap().nlink(), 1, "{name}: a copy");
+        }
+        #[cfg(not(unix))]
+        let _ = rights;
+    }
+    assert!(case.server.asked().is_empty());
+}
+
+/// The process dies at each step in turn. The branch has not moved, and whatever has the name of an object is whole. The next
+/// push does the rest.
+#[test]
+fn a_push_into_a_folder_that_is_killed_leaves_nothing_half_made() {
+    let case = alone("lfs_upload_folder_killed");
+    let git = engine();
+    let at = case.of_a_folder("ours");
+    // (one at a time, in the thread that hears of the steps)
+    run(&at.folder, &["config", "lfs.concurrenttransfers", "1"]);
+    case.commit(&at, 1002);
+    case.commit(&at, 700_000);
+    let (before, mut steps) = (at.references(), Vec::new());
+    loop {
+        let (counted, die_at) = (Rc::new(Cell::new(0)), steps.len());
+        let last = Rc::new(RefCell::new(String::new()));
+        let (count, name) = (counted.clone(), last.clone());
+        sgd_core::native_write::set_failpoint(Some(Box::new(move |step| {
+            if !step.starts_with("lfs:") {
+                return None;
+            }
+            *name.borrow_mut() = step.to_string();
+            (count.replace(count.get() + 1) == die_at).then_some(true)
+        })));
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| push(&git, &at.folder)));
+        sgd_core::native_write::set_failpoint(None);
+        if let Ok(done) = done {
+            done.unwrap();
+            break;
+        }
+        let step = last.borrow().clone();
+        assert_eq!(at.references(), before, "{step}");
+        at.assert_whole(&step);
+        steps.push(step);
+        // (every second time the next push meets what this one left)
+        if steps.len() % 2 == 1 {
+            let _ = std::fs::remove_dir_all(at.remote.join("lfs"));
+        }
+    }
+    for step in ["lfs:copy", "lfs:part", "lfs:full", "lfs:rename", "lfs:folder"] {
+        assert!(steps.iter().any(|seen| seen == step), "{step} was not reached: {steps:?}");
+    }
+    assert_eq!(run(&at.remote, &["rev-parse", "main"]), run(&at.folder, &["rev-parse", "main"]));
+    at.assert_whole("the end");
+    assert!(at.object("1002.bin").exists() && at.object("700000.bin").exists());
+}
+
+/// Several go at a time. One that can't be put there stops the others: nothing half-made stays, no branch moves, and the next
+/// push sends the rest.
+#[test]
+fn one_file_that_a_folder_does_not_take_stops_the_others() {
+    let case = alone("lfs_upload_folder_one_fails");
+    let git = engine();
+    let at = case.of_a_folder("ours");
+    // (long enough that the others are in the middle of theirs)
+    let sizes: Vec<usize> = (0..8).map(|number| 5_000_000 + number).collect();
+    for size in &sizes {
+        case.commit(&at, *size);
+    }
+    // (a file stands where one of them needs a folder)
+    let refused = at.object("5000005.bin");
+    let in_the_way = refused.parent().unwrap();
+    std::fs::create_dir_all(in_the_way.parent().unwrap()).unwrap();
+    std::fs::write(in_the_way, "").unwrap();
+    let before = at.references();
+    let said = stops(&git, &at, &["5000005.bin", "could not be written there", "Nothing was pushed"]);
+    assert_eq!(said.matches(".bin").count(), 1, "{said}");
+    assert_eq!(at.references(), before);
+    assert!(files(&at.remote.join("lfs/tmp")).is_empty());
+    std::fs::remove_file(in_the_way).unwrap();
+    at.assert_whole("one failed");
+    push(&git, &at.folder).unwrap();
+    at.assert_whole("the end");
+    assert_eq!(files(&at.store()).len(), sizes.len());
+    assert!(files(&at.remote.join("lfs/tmp")).is_empty());
+}
+
+/// What is known before is looked at before: the folder of the remote gets nothing.
+#[test]
+fn a_push_into_a_folder_that_is_refused_puts_nothing_there() {
+    let case = alone("lfs_upload_folder_refused");
+    let git = engine();
+    let nothing_there = |at: &Place| assert!(!at.remote.join("lfs").exists(), "{:?}", files(&at.remote.join("lfs")));
+
+    let at = case.of_a_folder("behind");
+    case.commit(&at, 1002);
+    let tree = run(&at.remote, &["rev-parse", "main^{tree}"]);
+    let other = run(&at.folder, &["commit-tree", "-m", "other", tree.trim()]);
+    run(&at.folder, &["push", "--quiet", "--force", "origin", &format!("{}:refs/heads/main", other.trim())]);
+    stops(&git, &at, &["fast-forward"]);
+    nothing_there(&at);
+
+    let at = case.of_a_folder("used");
+    run(&at.remote, &["config", "core.bare", "false"]);
+    case.commit(&at, 1002);
+    stops(&git, &at, &[]);
+    nothing_there(&at);
+
+    let at = case.of_a_folder("elsewhere");
+    run(&at.remote, &["config", "lfs.storage", "other"]);
+    case.commit(&at, 1002);
+    stops(&git, &at, &["lfs.storage", "elsewhere.git", "Nothing was pushed"]);
+    nothing_there(&at);
+
+    let at = case.of_a_folder("lacks");
+    case.commit(&at, 1002);
+    let own = at.own_store().join(at.object("1002.bin").strip_prefix(at.store()).unwrap());
+    std::fs::remove_file(&own).unwrap();
+    stops(&git, &at, &["1002.bin", "neither in this repository nor on", "Nothing was pushed"]);
+    nothing_there(&at);
+    // it is here, but another content has its name
+    std::fs::write(&own, vec![7; 1002]).unwrap();
+    stops(&git, &at, &["1002.bin", "not the file that the pointer names", "Nothing was pushed"]);
+    assert!(files(&at.remote.join("lfs")).is_empty());
+
+    // what is there under the name is not written over, whatever it is
+    let at = case.of_a_folder("other");
+    case.commit(&at, 1002);
+    let there = at.object("1002.bin");
+    std::fs::create_dir_all(there.parent().unwrap()).unwrap();
+    for other in [vec![7; 1002], vec![7; 10]] {
+        std::fs::write(&there, &other).unwrap();
+        stops(&git, &at, &["1002.bin", "something else under its name", "Nothing was pushed"]);
+        assert!(std::fs::read(&there).unwrap() == other && files(&at.remote.join("lfs")).len() == 1);
+    }
+    std::fs::write(&there, big(1002)).unwrap();
+    let time = std::time::SystemTime::now() - Duration::from_secs(1000);
+    std::fs::File::options().write(true).open(&there).unwrap().set_modified(time).unwrap();
+    push(&git, &at.folder).unwrap();
+    assert_eq!(std::fs::metadata(&there).unwrap().modified().unwrap(), time, "it was right, and stays");
+}
+
+#[test]
+fn a_cancel_during_the_copy_into_a_folder_pushes_nothing() {
+    let case = alone("lfs_upload_folder_cancel");
+    let git = engine();
+    let at = case.of_a_folder("ours");
+    case.commit(&at, 3_000_000);
+    let cancel = Cancel::new();
+    let seen = RefCell::new(Vec::new());
+    let told = |progress: Progress| {
+        if progress.phase == Progress::UPLOADING_LARGE_FILES {
+            cancel.cancel();
+            seen.borrow_mut().push((progress.percent, progress.can_cancel));
+        }
+    };
+    let before = at.references();
+    let location = git.open(&at.folder).unwrap();
+    let error = git.push_with_progress(&location, "main", None, Some(&told), &cancel, None).unwrap_err();
+    assert!(sgd_core::is_cancelled(&error), "{error:#}");
+    assert_eq!(seen.borrow().first(), Some(&(Some(0), true)));
+    assert_eq!(at.references(), before);
+    assert!(files(&at.remote.join("lfs")).is_empty());
+    push(&git, &at.folder).unwrap();
+    at.assert_whole("the end");
 }

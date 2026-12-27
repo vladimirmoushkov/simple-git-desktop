@@ -82,6 +82,11 @@ fn changes_between(repo: &Repository, from: Option<Oid>, to: Oid) -> Result<Vec<
     checkout_guards::changes_for(repo, old.as_ref(), &new, OP)
 }
 
+fn with_those_of_the_download(mut notices: Vec<String>, request: &MoveRequest<'_>) -> Vec<String> {
+    notices.extend(request.reading.of_the_download());
+    notices
+}
+
 /// The files of the commit HEAD names, into the working folder of `location` that is empty, whose repository has no
 /// index: Git's initial checkout. `written` receives what the move creates (nothing when the proof refuses it), so that
 /// the caller can take it back if a later step fails.
@@ -143,7 +148,7 @@ pub(crate) fn write_new_files(
         )
     })?;
     worktree_writer::forget_record(&git_dir);
-    Ok(applied.notices)
+    Ok(with_those_of_the_download(applied.notices, &request))
 }
 
 /// `git checkout -q <target>` in the populated submodule at `location`: the files, the index and HEAD (detached) move from
@@ -316,7 +321,7 @@ pub(crate) fn check_out_detached(
                 ),
             ));
         }
-        Ok(applied.notices)
+        Ok(with_those_of_the_download(applied.notices, &request))
     }));
     let notices = match moved_on {
         Ok(result) => result?,

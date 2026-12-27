@@ -30,7 +30,7 @@ NETWORK = {
     "native_redirect_crash", "native_savesignin", "native_submodule_net", "native_refnames", "native_http_proxy",
     "native_http_settings", "native_http_retries", "native_first_https", "native_shallow",
     "native_slow_server", "native_silent_server", "native_cancel_waits", "native_server_at_work",
-    "native_push_connection",
+    "native_push_connection", "native_deep_folders_net",
     "native_ssh_questions_windows",  # (builds empty elsewhere)
     "native_ssh_behaviour", "native_ssh_program",  # (both build empty on Windows: their stand-ins are sh scripts)
 }

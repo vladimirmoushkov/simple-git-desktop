@@ -12,10 +12,12 @@ use crate::ancestry::Ancestry;
 use crate::cancel::{Cancel, Cancelled};
 use crate::model::RepositoryLocation;
 use crate::native_write::remote_rules::Upstreams;
+use crate::network_packed::file_key;
 use crate::object_id::Format;
+use crate::ref_store::{BRANCHES, Found, branches_below};
 use anyhow::Result;
-use git2::{BranchType, Repository};
-use std::collections::HashMap;
+use git2::{Oid, Repository};
+use std::collections::{HashMap, HashSet};
 
 /// A local branch's upstream and its ahead/behind counts at the last fetch. C#: `BranchTracking`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,61 +43,98 @@ pub struct BranchDetails {
 }
 
 impl Git {
-    /// Reads the details; a repository libgit2 cannot read gives the empty details. Cancelling stops between
+    /// Reads the details; a repository libgit2 cannot read gives the empty details, and one of
+    /// whose files another program holds is an error. Cancelling stops between
     /// branches (`Cancelled`). C#: `BranchInventory.Read`.
     pub fn read_branch_details(&self, location: &RepositoryLocation, cancel: &Cancel) -> Result<BranchDetails> {
+        let read = crate::held_file::one_read(|| Some(location.clone()), || self.branch_details(location, cancel));
+        read.map_err(|error| crate::held_file::told_branches(location, error))
+    }
+
+    fn branch_details(&self, location: &RepositoryLocation, cancel: &Cancel) -> Result<BranchDetails> {
         cancel.check()?;
         if let Err(reason) = self.activate_search_paths() {
             return Err(crate::process::unsupported_error("read the branches", reason.reason().to_string()));
         }
-        let Ok(repository) = Repository::open(&location.git_directory) else { return Ok(BranchDetails::default()) };
+        let Ok(repository) = Repository::open(&location.git_directory) else {
+            return crate::held_file::no_branches(location).map_or_else(|| Ok(BranchDetails::default()), Err);
+        };
         crate::ref_store::packed_order::check(repository.commondir())?;
-        let mut details = BranchDetails::default();
-        let Ok(branches) = repository.branches(None) else { return Ok(details) };
-        // (one for all: branches share most of their history)
-        let mut walk = Ancestry::open(&repository, cancel).ok();
-        let config = repository.config().and_then(|mut config| config.snapshot()).ok();
-        let ids = Format::of(&repository).ok();
-        let mut upstreams =
-            config.as_ref().zip(ids).and_then(|(config, ids)| Upstreams::of_all(&repository, config, ids).ok());
-        for branch in branches {
-            cancel.check()?;
-            let Ok((branch, kind)) = branch else { continue };
-            if !branch.get().name().is_ok_and(crate::ref_store::is_a_name) {
-                continue; // (the branch list has no such name either)
-            }
-            let Ok(name) = branch.name() else { continue };
-            let name = name.to_string();
-            if kind == BranchType::Remote {
-                if !name.ends_with("/HEAD") {
-                    details.remote_branches.push(name);
-                }
-                continue;
-            }
-            let Ok(reference_name) = branch.get().name() else { continue };
-            // The configured upstream, even when its remote-tracking ref is gone (then there are no counts).
-            let Some(local) = reference_name.strip_prefix("refs/heads/") else { continue };
-            let Some(Ok(Some(upstream_ref))) = upstreams.as_mut().map(|upstreams| upstreams.of(local)) else {
-                continue;
-            };
-            let upstream_ref = upstream_ref.as_str();
-            // (an upstream can be a local branch)
-            let places = ["refs/remotes/", "refs/heads/", "refs/tags/"];
-            let short = places.iter().find_map(|place| upstream_ref.strip_prefix(place));
-            let upstream = short.unwrap_or(upstream_ref).to_string();
-            let tip = branch.get().peel_to_commit().ok().map(|commit| commit.id());
-            let upstream_tip = repository.find_reference(upstream_ref).ok().and_then(|r| r.peel_to_commit().ok());
-            let (ahead, behind) = match (tip, upstream_tip) {
-                (Some(tip), Some(upstream_tip)) => match walk.as_mut().map(|walk| walk.apart(tip, upstream_tip.id())) {
-                    Some(Ok((ahead, behind))) => (Some(ahead as i64), Some(behind as i64)),
-                    Some(Err(error)) if error.is::<Cancelled>() => return Err(error),
-                    _ => (None, None),
-                },
-                _ => (None, None),
-            };
-            details.tracking.insert(name, BranchTracking { upstream, ahead, behind });
-        }
-        details.remote_branches.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
-        Ok(details)
+        let listed = match branches_below(&repository, &BRANCHES) {
+            Some(listed) => listed,
+            None => match crate::held_file::no_branches(location) {
+                Some(error) => return Err(error),
+                None => as_far_as_readable(&repository),
+            },
+        };
+        details_of(&repository, &listed, cancel)
     }
+}
+
+/// The branches one after the other, without those that cannot be read.
+fn as_far_as_readable(repository: &Repository) -> Vec<Found> {
+    let Ok(branches) = repository.branches(None) else { return Vec::new() };
+    let found = branches.flatten().filter_map(|(branch, _)| {
+        let name = branch.get().name().ok().filter(|name| crate::ref_store::is_a_name(name))?;
+        Some((name.to_string(), branch.get().target()))
+    });
+    found.collect()
+}
+
+/// The details of the branches `listed`, and of no other moment's: an upstream that is a branch has the tip it has there.
+/// `repository`: that of the checkout, whose configuration names the upstreams.
+pub(crate) fn details_of(repository: &Repository, listed: &[Found], cancel: &Cancel) -> Result<BranchDetails> {
+    let mut details = BranchDetails::default();
+    // (one for all: branches share most of their history)
+    let mut walk = Ancestry::open(repository, cancel).ok();
+    let config = repository.config().and_then(|mut config| config.snapshot()).ok();
+    let ids = Format::of(repository).ok();
+    let mut upstreams =
+        config.as_ref().zip(ids).and_then(|(config, ids)| Upstreams::of_all(repository, config, ids).ok());
+    let tips: HashMap<&str, Option<Oid>> = listed.iter().map(|(name, target)| (name.as_str(), *target)).collect();
+    let folds = crate::network_packed::merges_names(repository);
+    let keys: HashSet<String> = match folds {
+        true => listed.iter().map(|(name, _)| file_key(name, true)).collect(),
+        false => HashSet::new(),
+    };
+    let read = |name: &str| Some(repository.find_reference(name).ok()?.peel_to_commit().ok()?.id());
+    let commit_of = |name: &str| match tips.get(name) {
+        Some(Some(id)) => Some(repository.find_object(*id, None).ok()?.peel_to_commit().ok()?.id()),
+        Some(None) => read(name), // (symbolic)
+        // a branch that is not in the list is not there, but under another spelling that the disk has one file for
+        None if BRANCHES.iter().any(|folder| name.starts_with(folder)) && !keys.contains(&file_key(name, folds)) => {
+            None
+        }
+        None => read(name),
+    };
+    for (full, _) in listed {
+        cancel.check()?;
+        if let Some(name) = full.strip_prefix("refs/remotes/") {
+            if !name.ends_with("/HEAD") {
+                details.remote_branches.push(name.to_string());
+            }
+            continue;
+        }
+        // The configured upstream, even when its remote-tracking ref is gone (then there are no counts).
+        let Some(local) = full.strip_prefix("refs/heads/") else { continue };
+        let Some(Ok(Some(upstream_ref))) = upstreams.as_mut().map(|upstreams| upstreams.of(local)) else {
+            continue;
+        };
+        let upstream_ref = upstream_ref.as_str();
+        // (an upstream can be a local branch)
+        let places = ["refs/remotes/", "refs/heads/", "refs/tags/"];
+        let short = places.iter().find_map(|place| upstream_ref.strip_prefix(place));
+        let upstream = short.unwrap_or(upstream_ref).to_string();
+        let (ahead, behind) = match (commit_of(full), commit_of(upstream_ref)) {
+            (Some(tip), Some(upstream_tip)) => match walk.as_mut().map(|walk| walk.apart(tip, upstream_tip)) {
+                Some(Ok((ahead, behind))) => (Some(ahead as i64), Some(behind as i64)),
+                Some(Err(error)) if error.is::<Cancelled>() => return Err(error),
+                _ => (None, None),
+            },
+            _ => (None, None),
+        };
+        details.tracking.insert(local.to_string(), BranchTracking { upstream, ahead, behind });
+    }
+    details.remote_branches.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+    Ok(details)
 }

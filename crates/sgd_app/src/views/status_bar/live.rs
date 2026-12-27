@@ -34,6 +34,8 @@ struct Busy {
 struct Failure {
     text: SharedString,
     tooltip: SharedString,
+    /// It passes by itself: drawn as a notice is.
+    quiet: bool,
     action: Option<ChromeButton>,
     details: ChromeButton,
     dismiss: ChromeButton,
@@ -74,6 +76,7 @@ impl Right {
         let error = status.is_error().then(|| Failure {
             text: status.error_text().clone(),
             tooltip: status.error_tooltip().clone(),
+            quiet: status.error_is_quiet(),
             // (the notice's first button is never drawn beside an error: they share the focus handle)
             action: status.error_action().map(|action| {
                 let mut a11y = A11y::button(action.label.clone());
@@ -205,7 +208,7 @@ fn error_row(error: Failure, palette: &Palette) -> gpui::Div {
         .flex_row()
         .items_center()
         .gap(px(8.))
-        .child(icon(ic::ERROR, 13., palette.chrome_danger))
+        .child(icon(ic::ERROR, 13., if error.quiet { palette.chrome_muted } else { palette.chrome_danger }))
         .child(
             div()
                 .id("error-text")
@@ -213,7 +216,7 @@ fn error_row(error: Failure, palette: &Palette) -> gpui::Div {
                 .min_w(px(0.))
                 .max_w(px(640.))
                 .truncate()
-                .text_color(palette.chrome_danger)
+                .text_color(if error.quiet { palette.chrome_text } else { palette.chrome_danger })
                 .tooltip(tip(error.tooltip))
                 .child(probe("status:error"))
                 .child(error.text),

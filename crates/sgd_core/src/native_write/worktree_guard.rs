@@ -13,7 +13,9 @@
 //!    spelling a directory listing gives, or not exist at all. Another spelling (`docs` for `Docs`, `c.txt` for `C.TXT`,
 //!    a composed `é` for a decomposed one) is refused. The one exception is a name that differs only in capitals from
 //!    a tracked, unchanged file (or a folder of such files) that the same move removes: with `core.ignorecase` the old
-//!    name goes first and the new one is written after it. (On macOS a listing gives a decomposed name as a composed one
+//!    name goes first and the new one is written after it. And a folder that the index has in two spellings (`D/y` and
+//!    `d/X`) is one folder where the disk ignores capitals, listed under one of them: that is a path's folder too
+//!    ([`Spellings`]). (On macOS a listing gives a decomposed name as a composed one
 //!    when `core.precomposeunicode` is on, as Git reads it.)
 //! 2. A path that is **removed or replaced** must hold, on the disk, nothing, or a file of the same kind whose content
 //!    is the index's: the stat the index has (not racy), else the content through Git's conversion.
@@ -43,8 +45,8 @@ use super::path_rules::{self, System};
 use super::sparse_move::Border;
 use super::worktree_lfs;
 use super::worktree_writer::{
-    self as writer, GITLINK, Job, Kind, Looked, Prepared, Replace, SYMLINK, Seen, Token, can_replace, look_once,
-    parallel, parallel_with, print_of, see,
+    self as writer, GITLINK, Job, Kind, Looked, Prepared, Reader, Replace, SYMLINK, Seen, Token, can_replace,
+    look_once, parallel, parallel_with, print_of, see,
 };
 use crate::Git;
 use crate::lfs::leaving::State;
@@ -409,11 +411,17 @@ impl<'a> Disk<'a> {
 
     /// `replacing`: the change removes or replaces a file there, so the look's open also asks whether it can be deleted.
     fn look(&mut self, relative: &str, replacing: bool) -> Look {
+        self.look_through(relative, replacing, None)
+    }
+
+    /// `spellings`: a folder may be listed under another spelling that the index has for it.
+    fn look_through(&mut self, relative: &str, replacing: bool, spellings: Option<&Spellings>) -> Look {
         let parts: Vec<&str> = relative.split('/').collect();
         let mut current = self.workdir.to_path_buf();
         for (at, part) in parts.iter().enumerate() {
             let last = at + 1 == parts.len();
             let ignorecase = self.ignorecase;
+            let mut listed_as = None;
             let exact = match self.listing(&current) {
                 Err(name) => return Look::Unreadable(name),
                 Ok(None) => return Look::Missing,
@@ -431,16 +439,24 @@ impl<'a> Disk<'a> {
                                     .collect()
                             });
                             if let Some(actual) = folded.get(&part.to_ascii_lowercase()) {
+                                if !last
+                                    && spellings.is_some_and(|known| known.has(&parts[..at], actual))
+                                    && is_one_folder(&current, part, actual)
+                                {
+                                    listed_as = Some(actual.clone());
+                                }
                                 let mut spelled: Vec<&str> = parts[..at].to_vec();
                                 spelled.push(actual);
-                                return Look::CaseOnly(spelled.join("/"));
+                                if listed_as.is_none() {
+                                    return Look::CaseOnly(spelled.join("/"));
+                                }
                             }
                         }
-                        false
+                        listed_as.is_some()
                     }
                 }
             };
-            let next = current.join(part);
+            let next = current.join(listed_as.as_deref().unwrap_or(part));
             if !exact {
                 return match std::fs::symlink_metadata(&next) {
                     Ok(_) => Look::OtherSpelling,
@@ -479,6 +495,56 @@ impl<'a> Disk<'a> {
         }
         Look::Missing
     }
+}
+
+/// The spellings that the index has for its folders, and the files that have one name but for capitals (ASCII, as Git counts with
+/// `core.ignorecase`). Made only when a folder of a path is listed in other capitals.
+struct Spellings {
+    /// The folder above in small letters, and the name.
+    folders: HashSet<(Vec<u8>, Vec<u8>)>,
+    /// A path in small letters, where more than one spelling of it is in the index or in the changes.
+    shared: HashSet<Vec<u8>>,
+}
+
+impl Spellings {
+    fn of(index: &Index, changes: &[Change]) -> Spellings {
+        let (mut folders, mut shared) = (HashSet::new(), HashSet::new());
+        let mut files: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+        let mut add = |path: &[u8], is_tracked: bool| {
+            let small = path.to_ascii_lowercase();
+            let mut start = 0;
+            for end in path.iter().enumerate().filter(|(_, byte)| **byte == b'/').map(|(end, _)| end) {
+                if is_tracked {
+                    folders.insert((small[..start].to_vec(), path[start..end].to_vec()));
+                }
+                start = end + 1;
+            }
+            if files.entry(small).or_insert_with(|| path.to_vec()) != path {
+                shared.insert(path.to_ascii_lowercase());
+            }
+        };
+        index.iter().for_each(|entry| add(&entry.path, true));
+        changes.iter().for_each(|change| add(change.path.as_bytes(), false));
+        Spellings { folders, shared }
+    }
+
+    /// Whether the index has a folder `name` in the folder `above`, whatever the capitals of that one are.
+    fn has(&self, above: &[&str], name: &str) -> bool {
+        let above: String = above.iter().map(|part| format!("{}/", part.to_ascii_lowercase())).collect();
+        self.folders.contains(&(above.into_bytes(), name.as_bytes().to_vec()))
+    }
+
+    /// Whether no other path means the same file.
+    fn is_alone(&self, path: &str) -> bool {
+        !self.shared.contains(&path.as_bytes().to_ascii_lowercase())
+    }
+}
+
+/// Whether the two names in `above` open the same folder. (Two folders of a disk that tells capitals apart are not, and a name that
+/// opens nothing is none.)
+fn is_one_folder(above: &Path, one: &str, other: &str) -> bool {
+    let identity = |name: &str| super::lock_owner::file_identity(&above.join(name));
+    identity(one).is_some_and(|one| identity(other) == Some(one))
 }
 
 /// What a change meets before the disk is looked at (see `prove_move_with`).
@@ -1316,6 +1382,7 @@ pub(crate) fn prove_move_with(
         })
     };
     // the disk looked at ahead of the loop, by several threads, for a long list of paths
+    let mut spellings: Option<Spellings> = None;
     let mut ahead = prelook(&gate, changes, workdir, (settings.ignorecase, composes), &stale);
 
     for (position, change) in changes.iter().enumerate() {
@@ -1348,6 +1415,17 @@ pub(crate) fn prove_move_with(
                 look
             }
             None => disk.look(path, replacing(change)),
+        };
+        // the folder has the other of two spellings that the index has for it: no name for it would be right for both
+        let looked = match looked {
+            Look::CaseOnly(there) if there.split('/').count() < path.split('/').count() => {
+                let known = spellings.get_or_insert_with(|| Spellings::of(index, changes));
+                match known.is_alone(path) {
+                    true => disk.look_through(path, replacing(change), Some(known)),
+                    false => Look::CaseOnly(there),
+                }
+            }
+            looked => looked,
         };
         let seen = match looked {
             Look::Missing => None,
@@ -1646,8 +1724,10 @@ pub(crate) fn prove_move_with(
     // first, then the working file), and how each file it replaces is compared, by the rules the files have now
     let written_order =
         if request.wording.working_file_attributes_first { ReadOrder::FileThenIndex } else { ReadOrder::IndexThenFile };
-    let written = FilterCheck::new(request.git, repo, operation, written_order)?;
-    let mut leaving = FilterCheck::new(request.git, repo, operation, ReadOrder::FileThenIndex)?;
+    // (all the rules of one proof are of the same moment)
+    let rules = |order| FilterCheck::with_settings(request.git, repo, &config, operation, order);
+    let written = rules(written_order)?;
+    let mut leaving = rules(ReadOrder::FileThenIndex)?;
     let after = IndexView::after_switch(repo, index, request.changes);
     let own_index = IndexView::new(repo, index);
     let now: &dyn IndexBlobs = attributes.unwrap_or(&own_index);
@@ -1664,7 +1744,7 @@ pub(crate) fn prove_move_with(
                 .collect();
             // the file replaced is compared by the same rules, so that it and the entry recorded for it agree
             leaving = leaving.unlinked(own.clone());
-            Some(FilterCheck::new(request.git, repo, operation, ReadOrder::FileThenIndex)?.unlinked(own))
+            Some(rules(ReadOrder::FileThenIndex)?.unlinked(own))
         }
         _ => None,
     };
@@ -1767,11 +1847,12 @@ pub(crate) fn prove_move_with(
             }
         }
     }
-    let verdicts = writer::parallel_sized(
+    let verdicts = writer::parallel_lent(
         hashed.iter().map(|(_, entry, _)| u64::from(entry.size)).sum(),
         &hashed,
         &stop,
-        || Repository::open(workdir).ok(),
+        Some(Some(Reader::Lent(repo))),
+        || Reader::open(workdir),
         |worker_repo, (at, entry, plan)| {
             let Some(worker_repo) = worker_repo.as_ref() else {
                 return Err("the repository could not be opened".to_string());
@@ -1794,11 +1875,12 @@ pub(crate) fn prove_move_with(
             None => {}
         }
     }
-    let states = writer::parallel_sized(
+    let states = writer::parallel_lent(
         hashed_lfs.iter().map(|(_, entry, _)| u64::from(entry.size)).sum(),
         &hashed_lfs,
         &stop,
-        || Repository::open(workdir).ok(),
+        Some(Some(Reader::Lent(repo))),
+        || Reader::open(workdir),
         |worker_repo, (at, entry, plan)| match worker_repo.as_ref() {
             Some(repo) => {
                 worktree_lfs::state(repo, &converter, &workdir.join(&jobs[*at].path), entry.id, *plan, &request.reading)

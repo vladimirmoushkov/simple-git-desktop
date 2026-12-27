@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{App, AppContext as _, Context, Entity, SharedString, Subscription, Task, WeakEntity};
+use gpui::{App, AppContext as _, AsyncApp, Context, Entity, SharedString, Subscription, Task, WeakEntity};
 use sgd_core::{Cancel, Git, LostWithSubmodule, Progress, RepositoryLocation, SubmoduleEntry, WriteKind};
 
 use super::submodule_dialogs::AddSubmoduleDialog;
@@ -28,8 +28,10 @@ use super::{
 use crate::commands::{CommandHandler, CommandRegistry, submodule_commands as ids};
 use crate::dialogs::{ConfirmationDialog, DialogModel, DialogService};
 use crate::header::{BLOCKED_BY_WRITE, CHECKOUT_CHANGED};
-use crate::operations::{GitOperationProgress, OperationOptions, OperationTracker};
+use crate::operations::{GitOperationProgress, OperationError, OperationHandle, OperationOptions, OperationTracker};
 use crate::settings::PathKeys;
+use crate::shell::TitleBarViewModel;
+use crate::signin::run_asking;
 
 const REFLOG_NOTE: &str = "Commits checked out on no branch are left behind; Git's reflog keeps them for a while.";
 
@@ -53,6 +55,8 @@ struct Handles {
 pub struct SubmoduleActions {
     handles: Handles,
     operations: Entity<OperationTracker>,
+    /// Its header actions have the dialogs that a sign-in is asked with.
+    title: WeakEntity<TitleBarViewModel>,
     changes_actions: Entity<ChangesActions>,
     commands: Entity<CommandRegistry>,
     dialogs: Entity<DialogService>,
@@ -69,6 +73,7 @@ impl SubmoduleActions {
         changes_actions: Entity<ChangesActions>,
         commands: Entity<CommandRegistry>,
         dialogs: Entity<DialogService>,
+        title: WeakEntity<TitleBarViewModel>,
         cx: &mut Context<Self>,
     ) -> Self {
         let handles = {
@@ -99,6 +104,7 @@ impl SubmoduleActions {
         let this = Self {
             handles,
             operations,
+            title,
             changes_actions,
             commands,
             dialogs,
@@ -518,7 +524,7 @@ impl SubmoduleActions {
                         format!("Checking out {recorded} in {name}"),
                         true,
                         move |git, location, progress, cancel| {
-                            git.check_out_recorded_submodules(location, &[path], progress, cancel)
+                            git.check_out_recorded_submodules(location, std::slice::from_ref(&path), progress, cancel)
                         },
                         format!("{name} is at the recorded commit {recorded}"),
                         cx,
@@ -811,14 +817,17 @@ impl SubmoduleActions {
     /// may have moved some submodules). A local write (Sync URL, Remove) has nothing to cancel once it runs. What `work`
     /// answers is said after `notice`: the write is done, and the person should know it.
     #[allow(clippy::too_many_arguments)]
+    /// One write through the tracker. When large files or a clone need an answer (a sign-in, a server nobody has
+    /// trusted yet, a passphrase) it is asked for and `work` runs again: what it had done already it finds done.
     fn write(
         &mut self,
         session: &Rc<WorkspaceSession>,
         text: String,
         subject: String,
         may_prompt: bool,
-        work: impl FnOnce(&Git, &RepositoryLocation, Option<&dyn Fn(Progress)>, &Cancel) -> anyhow::Result<Vec<String>>
+        work: impl Fn(&Git, &RepositoryLocation, Option<&dyn Fn(Progress)>, &Cancel) -> anyhow::Result<Vec<String>>
         + Send
+        + Sync
         + 'static,
         notice: String,
         cx: &mut Context<Self>,
@@ -827,29 +836,43 @@ impl SubmoduleActions {
         let session = session.clone();
         let options = if may_prompt { OperationOptions::WRITE } else { OperationOptions::UNCANCELLABLE_WRITE };
         let clock = self.handles.workspace.read(cx).clock().clone();
-        let run = OperationTracker::run(
-            &self.operations,
-            text,
-            options,
-            Some(SharedString::from(notice.clone())),
-            cx,
-            move |handle| {
-                if !may_prompt {
-                    handle.enter_finishing(None);
-                }
-                async move {
-                    let cancel = handle.cancel().clone();
-                    let progress = GitOperationProgress::new(&*clock, handle, &subject, may_prompt, may_prompt, None);
-                    work(&git, &location, Some(&|value| progress.report(value)), &cancel)
-                }
-            },
-        );
+        let tracker = self.operations.clone();
+        let started = tracker.update(cx, |tracker, cx| {
+            let started = tracker.start(text.clone(), options, cx);
+            if let Err(error) = &started {
+                tracker.report_error(OperationError::from_error(error, Some(&text)), cx);
+            }
+            started
+        });
+        let Ok(handle) = started else { return Task::ready(false) };
+        if !may_prompt {
+            handle.enter_finishing(None);
+        }
+        let flow = self
+            .title
+            .upgrade()
+            .and_then(|title| title.read(cx).actions().cloned())
+            .map(|actions| actions.read(cx).sign_in_flow(&git));
+        let done = Some(SharedString::from(notice.clone()));
+        let attempt = Arc::new(move |handle: OperationHandle| {
+            let cancel = handle.cancel().clone();
+            let progress = GitOperationProgress::new(&*clock, handle, &subject, may_prompt, may_prompt, None);
+            work(&git, &location, Some(&|value| progress.report(value)), &cancel)
+        });
         cx.spawn(async move |this, cx| {
-            let notes = run.await;
-            let ok = notes.is_some();
+            let still_valid = {
+                let (this, session) = (this.clone(), session.clone());
+                move |cx: &mut AsyncApp| this.update(cx, |this, cx| this.same_checkout(&session, cx)).unwrap_or(false)
+            };
+            let asked = run_asking(flow, tracker, handle, done, &still_valid, attempt, cx).await;
+            let ok = asked.value.is_some();
             this.update(cx, |this, cx| {
-                if let Some(notes) = notes.filter(|notes| !notes.is_empty()) {
+                if asked.checkout_changed {
+                    this.show_notice(CHECKOUT_CHANGED.to_string(), cx);
+                } else if let Some(notes) = asked.value.filter(|notes| !notes.is_empty()) {
                     this.show_notice(format!("{notice}. {}", notes.join(" ")), cx);
+                } else if let Some(warning) = asked.warning {
+                    this.show_notice(warning, cx);
                 }
                 if this.same_checkout(&session, cx) {
                     this.handles.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx));

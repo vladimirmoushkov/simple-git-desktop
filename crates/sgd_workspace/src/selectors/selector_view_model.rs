@@ -49,6 +49,8 @@ pub struct SelectorSource<T> {
 /// What a selector tells its flyout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectorEvent {
+    /// A read of the rows found the repository busy: what was shown stays, and who asks again is told.
+    ReadBusy,
     /// The selector asks its flyout to close (after a choice, or before an action opens a dialog).
     CloseRequested,
 }
@@ -76,6 +78,8 @@ pub struct SelectorViewModel<T: SelectorRow> {
     is_loading: bool,
     is_loading_visible: bool,
     error: Option<String>,
+    /// The last read failed because the repository was busy.
+    was_busy: bool,
     is_open: bool,
     generation: u64,
     cancel: Option<Cancel>,
@@ -109,6 +113,7 @@ impl<T: SelectorRow> SelectorViewModel<T> {
             is_loading: false,
             is_loading_visible: false,
             error: None,
+            was_busy: false,
             is_open: false,
             generation: 0,
             cancel: None,
@@ -309,6 +314,7 @@ impl<T: SelectorRow> SelectorViewModel<T> {
 
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.cancel_load();
+        self.was_busy = false;
         let generation = self.generation;
         let cancel = Cancel::new();
         self.cancel = Some(cancel.clone());
@@ -372,7 +378,18 @@ impl<T: SelectorRow> SelectorViewModel<T> {
         cx.notify();
     }
 
+    /// Reads the rows again where the last read found the repository busy.
+    pub fn read_again_if_busy(&mut self, cx: &mut Context<Self>) {
+        if self.was_busy && !self.is_loading {
+            self.reload(cx);
+        }
+    }
+
     fn failed(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
+        self.was_busy = sgd_core::busy(error).is_some();
+        if self.was_busy {
+            cx.emit(SelectorEvent::ReadBusy);
+        }
         self.error = Some(OperationError::from_error(error, None).summary);
         self.is_loading = false;
         self.is_loading_visible = false;

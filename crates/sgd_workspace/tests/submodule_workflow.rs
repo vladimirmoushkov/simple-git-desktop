@@ -9,6 +9,8 @@
 //! detached: the test waits for the operation to end (`settle`) where C# awaited `Finish`.
 
 mod common;
+#[path = "common/large.rs"]
+mod large;
 #[path = "../../sgd_core/tests/common/renaming_server.rs"]
 mod renaming;
 
@@ -872,4 +874,99 @@ fn a_submodule_is_added_with_a_notice_about_a_name_that_was_left_out(cx: &mut Te
     assert_eq!(harness.error(cx), None);
     let notice = harness.notice(cx).expect("a notice");
     assert!(notice.starts_with("Added docs · commit to record it. ") && notice.contains("bad~name"), "{notice}");
+}
+
+// ---------------------------------------------------------------------------- submodule writes that ask
+
+/// A submodule write downloads large files: what their server asks is asked, and then it is done; a dialog that is
+/// cancelled leaves nothing of the submodule.
+#[gpui::test]
+fn a_submodule_write_asks_what_the_server_of_large_files_asks(cx: &mut TestAppContext) {
+    #[derive(Debug, PartialEq)]
+    enum Question {
+        SignIn,
+        HostKey,
+        Cancelled,
+    }
+    for adds in [false, true] {
+        for question in [Question::SignIn, Question::HostKey, Question::Cancelled] {
+            if adds && question == Question::HostKey {
+                continue;
+            }
+            let what = format!("adds {adds}, {question:?}");
+            let sandbox = Sandbox::new(&format!("sm-asks{adds}{question:?}"));
+            let server = match question {
+                Question::HostKey => large::LargeServer::AsksOnce,
+                _ => large::LargeServer::SignIn,
+            };
+            let (port, _asked) = large::large_file_server(server);
+            let upstream = sandbox.init("upstreams/big");
+            sandbox.write(&upstream, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
+            // (no filter is set up there, so the pointer is stored as it is written)
+            let pointer = format!(
+                "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {}\n",
+                large::LARGE_ID,
+                large::LARGE.len()
+            );
+            sandbox.write(&upstream, "big.bin", &pointer);
+            let address = format!("[lfs]\n\turl = http://127.0.0.1:{port}/r.git/info/lfs\n");
+            commit(&sandbox, &upstream, ".lfsconfig", &address, "Big");
+            let root = sandbox.init("super");
+            commit(&sandbox, &root, "README.md", "# Super\n", "Start");
+            let url = upstream.display().to_string();
+            if !adds {
+                run(&root, &["submodule", "add", "--quiet", &url, "big"]);
+                run(&root, &["commit", "--quiet", "-am", "Add big"]);
+                run(&root, &["submodule", "deinit", "--quiet", "--force", "--", "big"]);
+                std::fs::remove_dir_all(root.join(".git").join("modules")).unwrap();
+            }
+            // (the checkout of a clone asks the filter that the person has set up for every repository)
+            for (key, value) in [("filter.lfs.process", "git-lfs filter-process"), ("filter.lfs.required", "true")] {
+                run(&root, &["config", key, value]);
+            }
+            let harness = Header::opened(cx, &root);
+            if question == Question::HostKey {
+                large::ask_about_the_host_key(&harness.title, cx);
+            }
+            if adds {
+                assert!(harness.execute(cx, ids::ADD));
+                let dialog = harness.dialog::<AddSubmoduleDialog>(cx);
+                let (url_field, path_field) = dialog.read_with(cx, |d, _| (d.url, d.path));
+                harness.set_text(cx, &dialog, url_field, &url);
+                harness.set_text(cx, &dialog, path_field, "big");
+                harness.accept(cx, &dialog);
+            } else {
+                harness.open_list(cx);
+                harness.select_in_list(cx, "big");
+                assert!(harness.execute(cx, ids::INITIALIZE));
+            }
+            match question {
+                Question::HostKey => {
+                    let dialog = harness.dialog::<sgd_workspace::signin::UnknownHostDialog>(cx);
+                    harness.accept(cx, &dialog);
+                }
+                _ => {
+                    let dialog = harness.dialog::<sgd_workspace::signin::CredentialsDialog>(cx);
+                    if question == Question::Cancelled {
+                        harness.cancel(cx, &dialog);
+                    } else {
+                        large::type_the_sign_in(&dialog, cx);
+                        harness.accept(cx, &dialog);
+                    }
+                }
+            }
+            harness.settle(cx);
+            assert_eq!(harness.error(cx), None, "{what}");
+            let file = root.join("big").join("big.bin");
+            if question == Question::Cancelled {
+                assert!(!file.exists(), "{what}");
+                if adds {
+                    assert_eq!(cli(&root, &["status", "--porcelain"]), "", "{what}");
+                    assert!(!root.join("big").exists() && !root.join(".git").join("modules").join("big").exists());
+                }
+            } else {
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), large::LARGE, "{what}");
+            }
+        }
+    }
 }

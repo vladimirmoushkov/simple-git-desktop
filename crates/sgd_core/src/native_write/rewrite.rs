@@ -106,8 +106,7 @@ fn move_branch(
         None => step(failpoint, "cannot delete the branch").and_then(|()| {
             refs::delete_ref(repo, &full, old, "undo the last commit")?;
             head_lock.append_log(&LogEntry { old, new: zero_beside(old), who, message: "" });
-            let log = repo.commondir().join("logs").join(&full);
-            let _ = std::fs::remove_file(log);
+            crate::ref_store::remove_log(repo, &full);
             Ok(())
         }),
     };

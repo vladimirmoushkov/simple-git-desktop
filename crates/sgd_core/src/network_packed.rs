@@ -154,29 +154,39 @@ pub(crate) fn update(repo: &Repository, set: &[Set]) -> Result<()> {
         Err(error) => return Err(git_error(format!("error: cannot read {}: {error}", path.display()), 1)),
     };
     crate::ref_store::packed_order::refuse(old.as_deref().unwrap_or_default(), &path)?;
-    let mut packed = old
-        .as_deref()
-        .map(parse)
-        .unwrap_or_else(|| Packed { traits: vec!["peeled".into(), "fully-peeled".into()], entries: BTreeMap::new() });
+    let packed = parse(old.as_deref().unwrap_or_default());
     for (name, _, before) in set {
         let now = id_in(&packed, ids, name);
         if now != *before {
             return Err(git_error(crate::network_refs::moved(name, now, *before), 1));
         }
     }
+    let text = with_entries(repo, old.as_deref(), set.iter().map(|(name, oid, _)| (name.as_str(), *oid)));
+    rewrite_packed(common, &text, &held)
+}
+
+/// The text of `packed-refs` (`old`, `None`: there is none) with `set` added or replaced, each at its place in the order.
+pub(crate) fn with_entries<'a>(
+    repo: &Repository,
+    old: Option<&[u8]>,
+    set: impl Iterator<Item = (&'a str, Oid)>,
+) -> Vec<u8> {
+    let mut packed = old
+        .map(parse)
+        .unwrap_or_else(|| Packed { traits: vec!["peeled".into(), "fully-peeled".into()], entries: BTreeMap::new() });
     // (thousands of references often lead to a few objects)
     let mut known: HashMap<Oid, Option<Vec<u8>>> = HashMap::new();
-    for (name, oid, _) in set {
+    for (name, oid) in set {
         // `fully-peeled`: a reference that points at a tag object has its line, whatever its name (Git's `pack-refs` does
         // the same for `refs/remotes/origin/t/v1` as for `refs/tags/v1`)
         let peel = || {
-            repo.find_object(*oid, None)
+            repo.find_object(oid, None)
                 .ok()
                 .filter(|object| object.kind() == Some(ObjectType::Tag))
                 .and_then(|object| object.peel(ObjectType::Any).ok())
                 .map(|target| format!("^{}", target.id()).into_bytes())
         };
-        let peeled = known.entry(*oid).or_insert_with(peel).clone();
+        let peeled = known.entry(oid).or_insert_with(peel).clone();
         packed.entries.insert(name.as_bytes().to_vec(), Entry { line: format!("{oid} {name}").into_bytes(), peeled });
     }
     if !packed.traits.iter().any(|name| name == "sorted") {
@@ -191,7 +201,7 @@ pub(crate) fn update(repo: &Repository, set: &[Set]) -> Result<()> {
             text.push(b'\n');
         }
     }
-    rewrite_packed(common, &text, &held)
+    text
 }
 
 #[cfg(test)]

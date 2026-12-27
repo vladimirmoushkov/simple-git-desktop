@@ -290,7 +290,7 @@ impl Workspace {
                     if active {
                         shell.window_activated(cx);
                     } else {
-                        shell.window_deactivated();
+                        shell.window_deactivated(cx);
                     }
                 });
             })

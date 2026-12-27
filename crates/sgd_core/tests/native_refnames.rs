@@ -26,6 +26,18 @@ fn engine() -> Git {
     harness::git(harness::engine_variables())
 }
 
+/// The engine for a repository with a hook: on Windows it runs that with the `sh` of Git for Windows, whose own settings stay out.
+fn engine_with_hooks() -> Git {
+    init();
+    let mut variables = vec![("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string())];
+    for name in ["ProgramFiles", "LOCALAPPDATA"] {
+        if let Ok(value) = std::env::var(name) {
+            variables.push((name.to_string(), value));
+        }
+    }
+    harness::git(variables)
+}
+
 fn no_launch<T>(body: impl FnOnce() -> T) -> T {
     let attempts = Git::cli_attempts_total();
     let (value, launched) = count_launches(body);
@@ -139,4 +151,49 @@ fn a_reference_that_cannot_be_kept_is_named() {
         assert!(list.contains(&format!("refs/remotes/origin/{odd} ")), "refs/remotes/origin/{odd} is missing:\n{list}");
     }
     assert!(list.contains("refs/remotes/origin/main "), "{list}");
+}
+
+/// With a `reference-transaction` hook a fetch leaves out only what the hook cannot be told of: names that no file can have here,
+/// and `Main` beside `main` where they are one file. All of them are named, and a fetch without the hook brings them.
+#[test]
+fn with_a_hook_only_the_names_that_cannot_be_files_are_left_out() {
+    gated!();
+    let scratch = Scratch::new("refnames_hook");
+    let (server, bare) = serve_odd("refnames-hook", &scratch);
+    run_git(&bare, &["update-ref", "refs/heads/plain", "main"]);
+    let address = format!("http://127.0.0.1:{}/refnames-hook.git", server.port);
+    let git = engine_with_hooks();
+    let work = scratch.work("work");
+    run_git(&work, &["remote", "add", "origin", &address]);
+    let hook = work.join(".git").join("hooks").join("reference-transaction");
+    harness::write_hook(
+        &work.join(".git"),
+        "reference-transaction",
+        "#!/bin/sh\ncat >>\"$(dirname \"$0\")/../heard\"\n",
+    );
+    let location = git.open(&work).unwrap();
+    let said = git
+        .fetch_noticing(&location, None, &Cancel::new(), None)
+        .unwrap_or_else(|error| panic!("the fetch failed: {error:#}"))
+        .join("\n");
+    let mut left_out: Vec<&str> = if cfg!(windows) { vec!["a<b", "aux", "x|y"] } else { Vec::new() };
+    if work.join(".GIT").exists() {
+        left_out.extend(["Main", "main"]);
+    }
+    let heard = std::fs::read_to_string(work.join(".git").join("heard")).unwrap();
+    let list = refs_of(&work);
+    for name in ODD.iter().chain(&["plain"]) {
+        let full = format!("refs/remotes/origin/{name}");
+        let is_left_out = left_out.contains(name);
+        assert_eq!(said.contains(&full), is_left_out, "{name}: {said}");
+        assert_eq!(list.contains(&format!("{full} ")), !is_left_out, "{name}:\n{list}");
+        assert_eq!(heard.contains(&format!(" {full}\n")), !is_left_out, "{name}:\n{heard}");
+    }
+    std::fs::remove_file(&hook).unwrap();
+    let said = git.fetch_noticing(&location, None, &Cancel::new(), None).unwrap();
+    assert!(said.is_empty(), "{said:?}");
+    let list = refs_of(&work);
+    for name in ODD.iter().chain(&["plain"]) {
+        assert!(list.contains(&format!("refs/remotes/origin/{name} ")), "{name} is missing:\n{list}");
+    }
 }

@@ -178,6 +178,7 @@ pub fn of_area(area: &str) -> Vec<Scene> {
                 "move-worktree",
                 "lock-worktree",
                 "delete-worktree",
+                "remove-left-worktree",
                 "new-branch",
                 "long-branch",
                 "publish",

@@ -36,6 +36,14 @@ struct git_index {
 	git_vector entries;
 	git_index_entrymap entries_map;
 
+	/*
+	 * Simple Git Desktop: where a name is looked up, and how often one was
+	 * since the index was read (README.md, patch 102). Zero: in the map.
+	 */
+	git_atomic32 names_state;
+	git_atomic32 names_asked;
+	git_atomic32 names_makers;
+
 	git_vector deleted; /* deleted entries if readers > 0 */
 	git_atomic32 readers; /* number of active iterators */
 

@@ -73,10 +73,21 @@ fn fill(d: &Path) {
     assert!(std::fs::read(d.join("keep.id")).unwrap().starts_with(b"$Id: "), "fixture: ident");
 }
 
-/// Every working file as Git writes it.
+/// Every working file as Git writes it. All of them within half a second, however busy the computer is: `index_time` goes by the
+/// time of one of them.
 fn rewrite(d: &Path) {
-    git_ok(d, &["rm", "-q", "--cached", "-r", "."]);
-    git_ok(d, &["reset", "-q", "--hard"]);
+    for _ in 0..50 {
+        git_ok(d, &["rm", "-q", "--cached", "-r", "."]);
+        git_ok(d, &["reset", "-q", "--hard"]);
+        let files = git_ok(d, &["ls-files"]);
+        let times: Vec<SystemTime> =
+            files.lines().map(|file| std::fs::symlink_metadata(d.join(file)).unwrap().modified().unwrap()).collect();
+        let (first, last) = (times.iter().min().unwrap(), times.iter().max().unwrap());
+        if last.duration_since(*first).unwrap() < Duration::from_millis(500) {
+            return;
+        }
+    }
+    panic!("fixture: Git never wrote the files within half a second");
 }
 
 /// What people and programs do to files between two moves. `trouble` false: only what leaves the content as it was.
@@ -257,6 +268,35 @@ fn a_switch_refreshes_the_index_as_git_does() {
             }
         }
     }
+}
+
+/// A tracked file that lies beyond a link now and is newer than the index: the switch marks it, so that the next status reads it.
+/// Beside it one that nobody changed, which keeps its size.
+#[cfg(unix)]
+#[test]
+fn a_file_beyond_a_link_that_is_newer_than_the_index_is_marked_as_git_does() {
+    let sb = Sandbox::new("refresh_newer");
+    let pair = Pair::empty(&sb);
+    pair.both(|d| {
+        two_branches(d);
+        let later = time_of(&d.join("keep.txt")) + Duration::from_secs(2);
+        for file in ["linked/inside.txt", "touched.txt"] {
+            set_time(&d.join(file), later);
+        }
+        git_ok(d, &["update-index", "-q", "--refresh"]);
+        std::fs::rename(d.join("linked"), d.join("moved")).unwrap();
+        std::os::unix::fs::symlink("moved", d.join("linked")).unwrap();
+        index_time(d, false);
+    });
+    assert!(switch("newer", &pair, "other"), "Git switches");
+    for d in [&pair.git, &pair.native] {
+        let found = entries(d);
+        let size = |file: &str| {
+            found.iter().find(|line| line.starts_with(file)).unwrap().split(' ').nth(3).unwrap().to_string()
+        };
+        assert_eq!((size("linked/inside.txt").as_str(), size("touched.txt") == "0"), ("0", false), "{found:?}");
+    }
+    compare("newer", &pair.git, &pair.native);
 }
 
 /// The same size and the time put back: the change time tells, and where the settings leave it out and the index is newer,

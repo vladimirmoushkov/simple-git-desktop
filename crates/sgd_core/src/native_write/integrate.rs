@@ -22,7 +22,7 @@ use super::hooks::{HookSet, RefTransaction, Strength};
 use super::identity::{self, Ident, Role};
 use super::index_txn::{IndexTxn, SeenIndex};
 use super::interrupted_merge::{Pending, Plan};
-use super::merge_compute::{BuiltIn, Computed, MergedEntry, compute};
+use super::merge_compute::{BuiltIn, Computed, MergedEntry, compute_unless};
 use super::merge_state::{self, Labels, MergeStop, Style};
 use super::refs::{HeadState, subject};
 use super::signing::{self, ChangedMeanwhile, NewCommit, NotSigned, Signer, Waiting};
@@ -720,7 +720,9 @@ pub(super) fn land_changes(
         }
     };
     worktree_writer::forget_record(&git_dir);
-    Ok(Landed { rewritten, notices: applied.notices, kept })
+    let mut notices = applied.notices;
+    notices.extend(request.reading.of_the_download());
+    Ok(Landed { rewritten, notices, kept })
 }
 
 /// Whether a merge refused for local changes leaves `AUTO_MERGE`, as `git merge` does. Two cases are recognised in
@@ -993,7 +995,7 @@ fn merge_branch_run(
         // tree there is not the engine's (see `land_changes`), only that the file is there is the same
         if git_brings_back_its_stash(git, &repo, OP)
             && let batch = super::flush::batch(&repo)
-            && let Ok(Ok(computed)) = compute(&repo, head_id, theirs)
+            && let Ok(Ok(computed)) = compute_unless(&repo, head_id, theirs, cancel)
         {
             let labels = Labels::for_merge(&their_name, computed.bases.first().copied(), computed.bases.len() > 1, 7);
             if let Ok(worked) = worked_tree(&repo, &computed, &labels, merge_state::conflict_style(&repo), OP)
@@ -1017,7 +1019,7 @@ fn merge_branch_run(
     }
     // (what the merge makes is on the disk before the note, the index or a state file names it)
     let batch = super::flush::batch(&repo);
-    let computed = match compute(&repo, head_id, theirs)? {
+    let computed = match compute_unless(&repo, head_id, theirs, cancel)? {
         Ok(computed) => computed,
         Err(refusal) if refusal.reason == "unrelated" => {
             return Err(git_error("fatal: refusing to merge unrelated histories", 128));

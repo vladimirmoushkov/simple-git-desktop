@@ -1,5 +1,6 @@
 //! The files of the reflogs that a deleted or a renamed branch leaves or takes along.
 
+use super::own_names::OwnNames;
 use super::refs;
 use crate::native_write::flush;
 use crate::process::git_error;
@@ -13,9 +14,29 @@ pub(crate) fn log_file(common: &Path, full_name: &str) -> PathBuf {
 }
 
 pub(crate) fn remove_log(repo: &Repository, full_name: &str) {
-    let logs = repo.commondir().join("logs");
-    let _ = std::fs::remove_file(logs.join(full_name));
-    refs::remove_empty_folders(&logs, full_name);
+    // (the reference is deleted: a file that still answers for it is another one's, and so is the log)
+    if !repo.commondir().join(full_name).is_file() {
+        remove_logs(repo, std::iter::once(full_name));
+    }
+}
+
+/// The reflogs of references. One that is listed under the name of another reference stays with that.
+pub(crate) fn remove_logs<'a>(repo: &Repository, names: impl Iterator<Item = &'a str>) {
+    let common = repo.commondir();
+    let logs = common.join("logs");
+    let mut in_logs = OwnNames::of_logs(common);
+    for name in names {
+        let is_anothers = match in_logs.listed(name) {
+            Ok(None) => false,
+            Ok(Some(listed)) => listed != name && refs::is_listed(repo, &listed).unwrap_or(true),
+            // (what cannot be told stays)
+            Err(_) => true,
+        };
+        if !is_anothers {
+            let _ = std::fs::remove_file(logs.join(name));
+            refs::remove_empty_folders(&logs, name);
+        }
+    }
 }
 
 /// Takes back the reference `full_name` that this program has just made with the value `id`, and its log. When it has another

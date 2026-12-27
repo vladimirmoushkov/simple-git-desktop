@@ -541,6 +541,8 @@ pub struct OperationTracker {
     /// A button that stays, beside a notice or the idle text, while what it does is there to do.
     standing_action: Option<NoticeAction>,
     error_action: Option<NoticeAction>,
+    /// The error passes by itself and is no failure of the person's: it is not shown as one.
+    error_is_quiet: bool,
     said: u64,
     ended_downloads_for: Option<Download>,
     progress_visible: bool,
@@ -573,6 +575,7 @@ impl OperationTracker {
             running: Vec::new(),
             current: None,
             error: None,
+            error_is_quiet: false,
             notice: None,
             notice_actions: Vec::new(),
             own_actions: Vec::new(),
@@ -843,6 +846,17 @@ impl OperationTracker {
         self.end(id, OperationState::Failed, None, Some(error), Vec::new(), cx);
     }
 
+    /// Ends the operation with something that is said as an error is, but in the colours of a notice: it passes by
+    /// itself.
+    pub fn fail_quietly(&mut self, id: OperationId, error: OperationError, cx: &mut Context<Self>) {
+        self.fail(id, error, cx);
+        self.error_is_quiet = true;
+    }
+
+    pub fn error_is_quiet(&self) -> bool {
+        self.error_is_quiet
+    }
+
     /// Ends the operation with `error`'s message; the operation's text becomes the Details dialog's title.
     pub fn fail_with(&mut self, id: OperationId, error: &anyhow::Error, cx: &mut Context<Self>) {
         let text = self.get(id).map(|operation| operation.text.to_string());
@@ -980,6 +994,7 @@ impl OperationTracker {
         self.said += 1;
         self.error = error;
         self.error_action = None;
+        self.error_is_quiet = false;
     }
 
     /// Reports an error that did not come from a tracked operation (a launch, a clipboard write).

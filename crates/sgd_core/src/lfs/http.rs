@@ -8,6 +8,7 @@
 use super::batch::{self, Action, MEDIA_TYPE, Way};
 use super::endpoint::Endpoint;
 use super::pointer::Pointer;
+use super::ssh_sign_in::{Reached, SignIn};
 use crate::Git;
 use crate::network_auth::{StoredCredential, origin_of};
 use crate::network_error::{LargeFiles, NeedsSignIn, SignInReason, refused};
@@ -125,6 +126,10 @@ pub(crate) struct Client<'a> {
     accepted: Mutex<Option<StoredCredential>>,
     /// Large files go there and do not come from there: what is refused is something else.
     way: Way,
+    /// The server gave this one over SSH: nothing of the person's goes with it.
+    sign_in: Option<Arc<SignIn>>,
+    /// Why there is none, where the person has to hear it.
+    note: Option<String>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -160,6 +165,8 @@ impl<'a> Client<'a> {
             tried: Mutex::default(),
             accepted: Mutex::default(),
             way: Way::Down,
+            sign_in: None,
+            note: None,
         };
         client.route(&endpoint.url)?;
         Ok(client)
@@ -167,6 +174,28 @@ impl<'a> Client<'a> {
 
     pub(crate) fn that_sends(self) -> Client<'a> {
         Client { way: Way::Up, ..self }
+    }
+
+    /// With what the server gave over SSH for `self.endpoint`. The headers that the person set for it are left out then: one of
+    /// them may be a sign-in, and the server has given its own.
+    pub(crate) fn signed_in(mut self, reached: &Reached) -> Client<'a> {
+        self.sign_in = reached.sign_in.clone();
+        self.note = reached.note.clone();
+        if self.sign_in.is_some() {
+            self.holds_back = !self.extra.is_empty();
+            self.extra.clear();
+        }
+        self
+    }
+
+    /// Objects that rely on the sign-in of the server run out with it.
+    pub(crate) fn ends_with_the_sign_in(&self, action: &mut Action) {
+        let Some(until) = self.sign_in.as_ref().and_then(|sign_in| sign_in.current().until) else { return };
+        let is_theirs = origin_of(&action.href).as_deref() == Some(self.endpoint.origin.as_str());
+        let has_one = action.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(AUTHORIZATION));
+        if is_theirs && !has_one && !action.authenticated {
+            action.until = Some(action.until.map_or(until, |own| own.min(until)));
+        }
     }
 
     pub(crate) fn stop(&self) {
@@ -268,6 +297,10 @@ impl<'a> Client<'a> {
 
     /// Of the headers for every server, where the server of the large files was sent none.
     fn headers_not_sent(&self) -> Option<String> {
+        if self.sign_in.is_some() {
+            let what = "the headers that you set for it (http.extraHeader) were not sent, as the server gave a sign-in over SSH";
+            return self.holds_back.then(|| what.to_string());
+        }
         self.holds_back.then(|| {
             format!(
                 "the headers that you set for every server (http.extraHeader) were not sent to {}, as only the repository's \
@@ -285,7 +318,6 @@ impl<'a> Client<'a> {
     /// Asks for the addresses of objects. The answer is one with status 200; anything else is an error in our words, and
     /// [`NeedsSignIn`] when the person has to sign in.
     pub(crate) fn batch(&self, body: &str) -> std::result::Result<Vec<u8>, NoBatch> {
-        let url = format!("{}/objects/batch", self.endpoint.url);
         let plain = vec![
             ("Accept".to_string(), MEDIA_TYPE.to_string()),
             ("Content-Type".to_string(), format!("{MEDIA_TYPE}; charset=utf-8")),
@@ -293,8 +325,12 @@ impl<'a> Client<'a> {
         // (one question at a time, held by this lock: a second one would offer the same sign-ins beside the first)
         let mut tried = lock(&self.tried);
         let mut current = lock(&self.accepted).clone();
+        let mut given = self.sign_in.as_ref().map(|sign_in| sign_in.fresh()).transpose().map_err(Failed::for_good)?;
+        let mut is_second = false;
         loop {
-            let secret = self.secret(current.as_ref());
+            let base = given.as_ref().map_or(&self.endpoint.url, |given| &given.url);
+            let url = format!("{base}/objects/batch");
+            let secret = given.as_ref().map_or_else(|| self.secret(current.as_ref()), |given| given.headers.clone());
             if let Some(credential) = &current {
                 self.git.network().note_sent(&self.endpoint.url, credential);
             }
@@ -319,6 +355,13 @@ impl<'a> Client<'a> {
                         *lock(&self.accepted) = current;
                     }
                     return Ok(text);
+                }
+                401 if let (Some(sign_in), Some(refused)) = (&self.sign_in, &given) => {
+                    if std::mem::replace(&mut is_second, true) {
+                        let what = "did not accept the sign-in for the large files that it gave over SSH";
+                        return Err(Failed::for_good(self.said(&url, &with_note(what, &response))).into());
+                    }
+                    given = Some(sign_in.after(refused).map_err(Failed::for_good)?);
                 }
                 401 => current = Some(self.next(&mut tried, current, &response)?),
                 status => {
@@ -397,7 +440,7 @@ impl<'a> Client<'a> {
         }
         let refused_one = last.or_else(|| tried.last().cloned());
         let reason = if refused_one.is_some() { SignInReason::Rejected } else { SignInReason::NothingStored };
-        let (large_files, url) = match (self.endpoint.asked_by_repository, self.endpoint.by_ssh) {
+        let (large_files, url) = match (self.endpoint.asked_by_repository, self.endpoint.ssh.is_some()) {
             (true, _) => (LargeFiles::AskedByTheRepository, &self.endpoint.origin),
             (false, true) => (LargeFiles::OfAnSshRemote, &self.endpoint.url),
             (false, false) => (LargeFiles::Expected, &self.endpoint.url),
@@ -411,7 +454,7 @@ impl<'a> Client<'a> {
             saved_refused: refused_one.is_some_and(|sent| network.is_saved(&self.endpoint.url, &sent)),
             password_allowed: true,
             large_files: Some(large_files),
-            header_kept_back: self.headers_not_sent().map(|note| capital(&note) + "."),
+            header_kept_back: self.note.clone().or(self.headers_not_sent()).map(|note| capital(&note) + "."),
         })))
     }
 
@@ -464,7 +507,10 @@ impl<'a> Client<'a> {
         let has_one = action.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(AUTHORIZATION));
         if is_theirs {
             let accepted = lock(&self.accepted).clone();
-            let mut own = self.secret(accepted.as_ref());
+            let mut own = match &self.sign_in {
+                Some(sign_in) => sign_in.current().headers.clone(),
+                None => self.secret(accepted.as_ref()),
+            };
             if has_one || action.authenticated {
                 own.retain(|(name, _)| !name.eq_ignore_ascii_case(AUTHORIZATION));
             }
@@ -529,7 +575,12 @@ impl<'a> Client<'a> {
         let sent = tried.iter().flat_map(|credential| [credential.secret.clone(), encoded(credential)]);
         let extra = self.extra.iter().flat_map(|(_, value)| value.split_whitespace().map(str::to_string));
         let has = |secret: &String| secret.len() > 3 && message.contains(secret.as_str());
-        if sent.chain(extra).any(|secret| has(&secret)) { String::new() } else { batch::shortened(message) }
+        let given = self.sign_in.iter().flat_map(|sign_in| sign_in.secrets());
+        if sent.chain(extra).chain(given).any(|secret| has(&secret)) {
+            String::new()
+        } else {
+            batch::shortened(message)
+        }
     }
 }
 

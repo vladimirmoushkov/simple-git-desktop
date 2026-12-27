@@ -1,5 +1,6 @@
-//! A push never publishes Git LFS pointers that nothing uploads the content for: where no `pre-push` hook calls git-lfs,
-//! the engine looks at what it is about to send and refuses. (Git itself sends the pointers without a word: the first
+//! A push never publishes Git LFS pointers whose content the remote does not get: where no `pre-push` hook calls git-lfs,
+//! the engine looks at what it is about to send. Here the contents are nowhere, so that each push that sees a pointer
+//! refuses; `native_lfs_upload` has those that upload. (Git itself sends the pointers without a word: the first
 //! test shows it.) No git-lfs is started by a push here: where a hook calls it, a stand-in `git` records the call.
 
 mod common;
@@ -54,7 +55,7 @@ impl Case {
         let before = self.there();
         let error = self.push(git).unwrap_err();
         let text = format!("{error:#}");
-        assert!(text.contains("Git LFS") && text.contains(names) && text.contains("nothing was pushed"), "{text}");
+        assert!(text.contains("Git LFS") && names_files(&text, names) && text.contains("Nothing was pushed"), "{text}");
         assert_eq!(self.there(), before, "the remote moved");
         assert_eq!(run(&self.seed, &["rev-parse", "origin/main"]).trim(), before);
     }
@@ -62,6 +63,16 @@ impl Case {
     fn assert_pushed(&self, git: &Git) {
         self.push(git).unwrap();
         assert_eq!(self.there(), run(&self.seed, &["rev-parse", "main"]).trim());
+    }
+}
+
+/// Whether `said` names the files: `big.bin`, or with their number, `1 file (big.bin)`.
+fn names_files(said: &str, files: &str) -> bool {
+    match files.strip_suffix(')').and_then(|files| files.split_once(" (")) {
+        Some((count, names)) => {
+            said.contains(&format!("content of {count} ")) && said.contains(&format!(": {names}. "))
+        }
+        None => said.contains(files),
     }
 }
 
@@ -384,8 +395,6 @@ fn a_hook_of_ones_own_that_calls_git_lfs_is_run_and_its_exit_code_decides() {
     case.assert_refused(&git, "lefthook.bin");
     install(&checkout("lefthook.yml"), "skip_lfs: false\n");
     case.assert_refused(&git, "lefthook.bin");
-    let said = format!("{:#}", case.push(&git).unwrap_err());
-    assert!(said.contains("leaves LFS files to lefthook") && said.contains("git lfs push origin main"), "{said}");
     std::fs::remove_file(checkout("lefthook.yml")).unwrap();
     for (at, name) in ["c", "d"].into_iter().zip(["lefthook.yml", ".config/lefthook-local.jsonc"]) {
         case.commit(&format!("command{at}.bin"), &pointer(at));
@@ -420,26 +429,22 @@ fn a_hook_that_uploads_nothing_does_not_count() {
         println!("SKIPPED: no sh");
         return;
     }
-    let refused = |why: &str| {
-        case.assert_refused(&git, "big.bin");
-        let text = format!("{:#}", case.push(&git).unwrap_err());
-        assert!(text.contains(why) && text.contains("git lfs push origin main"), "{text}");
-    };
+    let refused = || case.assert_refused(&git, "1 file (big.bin)");
     let hook = case.seed.join(".git").join("hooks").join("pre-push");
     case.commit("big.bin", &pointer("a"));
-    refused("has no pre-push hook");
+    refused();
     for other in ["#!/bin/sh\nexit 0\n", "#!/bin/sh\n# git lfs pre-push \"$@\"\necho no git lfs here\n"] {
         install_hook(&case, &hook, other);
-        refused("doesn't seem to upload LFS files");
+        refused();
     }
     install_hook(&case, &hook, LENIENT_HOOK);
-    refused("git-lfs was not found");
+    refused();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         install_hook(&case, &hook, HOOK);
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).unwrap();
-        refused("is not executable");
+        refused();
     }
     assert!(!record.exists(), "a hook ran although the push was refused");
     // with the program found, the older text uploads
@@ -497,7 +502,7 @@ fn a_branch_that_begins_behind_the_remote_s_is_looked_at_from_there() {
     let push = || git.push(&git.open(&case.seed).unwrap(), "feature", Some("origin"), None);
     case.commit("new.bin", &pointer("b"));
     let error = format!("{:#}", push().unwrap_err());
-    assert!(error.contains("1 file (new.bin)"), "{error}");
+    assert!(error.contains("content of 1 file ") && error.contains(": new.bin. "), "{error}");
     run(&case.seed, &["rm", "--quiet", "new.bin"]);
     run(&case.seed, &["commit", "--quiet", "--amend", "--allow-empty", "-m", "nothing large"]);
     push().unwrap();
@@ -547,7 +552,7 @@ fn a_pointer_far_back_in_a_long_push_is_found() {
             sgd_core::native_write::worktree_writer::set_workers(None);
             error
         });
-        assert!(said[0].contains("2 files (") && said[0].contains("other.bin"), "{commits}: {}", said[0]);
+        assert!(said[0].contains("content of 2 files ") && said[0].contains("other.bin"), "{commits}: {}", said[0]);
         assert!(said[0] == said[1] && said[0] == said[2], "{commits}: {said:#?}");
     }
 }
@@ -571,7 +576,7 @@ fn a_pointer_with_many_names_is_named_the_same_by_any_number_of_threads() {
         error
     };
     let alone = said(1);
-    assert!(alone.contains("for 1 file ("), "{alone}");
+    assert!(alone.contains("content of 1 file "), "{alone}");
     for _ in 0..10 {
         assert_eq!(said(8), alone);
     }

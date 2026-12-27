@@ -97,6 +97,7 @@ const PROVEN_WITH_SHA256: &[&str] = &[
     "push_with_progress",
     "push_noticing",
     "rewrite_remote",
+    "rewrite_remote_noticing",
     "squash_commits",
     "squash_commits_with",
     "stage",
@@ -162,6 +163,10 @@ fn reads() -> Vec<Row> {
         row("close_repository", |git, on| {
             git.close_repository(&on.repo);
             Ok(())
+        }),
+        row("read_branches", |git, on| {
+            let parts = sgd_core::BranchParts { details: true, tips: true };
+            done(git.read_branches(&on.repo, parts, &Cancel::new()))
         }),
         row("read_branch_details", |git, on| done(git.read_branch_details(&on.repo, &Cancel::new()))),
         row("read_cherry_pick_state", |git, on| done(git.read_cherry_pick_state(&on.stopped))),
@@ -229,6 +234,10 @@ fn reads() -> Vec<Row> {
         row("status_or_refusal", |git, on| done(git.status_or_refusal(&on.repo))),
         row("status_since_or_refusal", |git, on| {
             done(git.status_since_or_refusal(&on.repo, &WatchJournal { since: 0, now: 1, paths: None }))
+        }),
+        row("status_without_changes", |git, on| {
+            let _ = git.status_without_changes(&on.repo, anyhow::anyhow!("no status"));
+            Ok(())
         }),
         row("status_command", |git, on| done(git.status_command(&on.repo))),
         row("status_recursive", |git, on| done(git.status_recursive(&on.repo))),

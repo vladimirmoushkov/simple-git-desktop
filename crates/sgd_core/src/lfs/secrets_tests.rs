@@ -97,7 +97,7 @@ impl Case {
             origin: HOME.to_string(),
             user_info: None,
             asked_by_repository: false,
-            by_ssh: false,
+            ssh: None,
         };
         Case { git: test_git(&folder), folder, endpoint, table: Table { answers, sent: Mutex::default() } }
     }
@@ -625,4 +625,112 @@ fn the_settings_of_each_server_count_not_only_those_of_the_first() {
     let Err(Trouble::Final(error)) = client.object(&action(there, vec![]), 0, 1) else { panic!("it was asked") };
     assert!(format!("{error:#}").contains("http.sslVerify"), "{error:#}");
     assert_eq!(case.sent().len(), before);
+}
+
+/// The answer of a server over SSH: `HOME` with this header, or with the next one of the list.
+fn over_ssh(endpoint: &Endpoint, tokens: &'static [&'static str]) -> super::ssh_sign_in::Reached {
+    use super::ssh_sign_in::{Ask, Given, SignIns, Went};
+    let endpoint = Endpoint { ssh: Some("ssh://ann@home.test/r.git".to_string()), ..endpoint.clone() };
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let ask = move |_: String| -> Ask {
+        Box::new(move |_| {
+            let at = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let headers = vec![header("Authorization", &format!("RemoteAuth {}", tokens[at]))];
+            Ok(Went::Given(Given::new(&format!("{HOME}/given"), headers, None)))
+        })
+    };
+    SignIns::default().reached(endpoint, super::batch::Way::Down, ask).unwrap()
+}
+
+const GIVEN: &str = "https://home.test/given/objects/batch";
+
+/// Takes the sign-in that ends with `token`.
+fn takes(token: &'static str) -> Reply {
+    Box::new(move |headers| match authorization(headers) {
+        Some(value) if value.ends_with(token) => {
+            (200, vec![header("Content-Type", "application/vnd.git-lfs+json")], "{\"objects\":[]}")
+        }
+        _ => (401, vec![header("WWW-Authenticate", "Basic realm=\"x\"")], ""),
+    })
+}
+
+/// What a server gave over SSH goes to that server alone, and nothing of the person's goes with it.
+#[test]
+fn a_sign_in_from_ssh_goes_to_its_server_and_alone() {
+    const THERE: &str = "https://there.test/x";
+    let answers = vec![
+        (GIVEN, takes(TOKEN)),
+        ("https://home.test/o/1", moved(THERE)),
+        ("https://home.test/o/2", always((200, vec![], "x"))),
+        (THERE, always((200, vec![], "x"))),
+    ];
+    let case = Case::new("ssh", answers);
+    case.git.set_session_credential(&case.endpoint.url, "ann", PASSWORD);
+    let key = format!("http.{HOME}/.extraHeader");
+    let config = case.config(&[(key.as_str(), "X-Own: not-a-real-key"), ("http.extraHeader", "X-All: not-a-real-key")]);
+    let reached = over_ssh(&case.endpoint, &[TOKEN]);
+    let client = Client::new(&case.git, &config, "origin", &reached.endpoint, &case.table).unwrap().signed_in(&reached);
+    assert!(client.batch("{}").is_ok());
+    for href in ["https://home.test/o/1", "https://home.test/o/2", THERE] {
+        client.object(&action(href, vec![]), 0, 1).unwrap();
+    }
+    client.object(&action("https://home.test/o/2", vec![header("authorization", "Its own")]), 0, 1).unwrap();
+    let sent: Vec<(String, Option<String>)> =
+        case.sent().iter().map(|(url, headers)| (url.clone(), authorization(headers).map(String::from))).collect();
+    let given = Some(format!("RemoteAuth {TOKEN}"));
+    let of = |url: &str, value: &Option<String>| (url.to_string(), value.clone());
+    let wanted = [
+        of(GIVEN, &given),
+        of("https://home.test/o/1", &given),
+        of(THERE, &None),
+        of("https://home.test/o/2", &given),
+        of(THERE, &None),
+        of("https://home.test/o/2", &Some("Its own".to_string())),
+    ];
+    assert_eq!(sent, wanted);
+    let all = format!("{:?}", case.sent());
+    assert!(!all.contains("not-a-real-key") && !all.contains(PASSWORD), "{all}");
+    case.nothing_went_elsewhere(&[TOKEN]);
+}
+
+/// One that the server does not take any more is replaced once; the person is not asked for a password then.
+#[test]
+fn a_sign_in_from_ssh_that_is_refused_is_renewed_once() {
+    let case = Case::new("ssh-again", vec![(GIVEN, takes("second-token"))]);
+    let config = case.config(&[]);
+    let asks = |tokens: &'static [&'static str]| {
+        let reached = over_ssh(&case.endpoint, tokens);
+        let client = Client::new(&case.git, &config, "origin", &reached.endpoint, &case.table).unwrap();
+        client.signed_in(&reached).batch("{}").map(|_| ()).map_err(|failed| match failed {
+            NoBatch::Failed(failed) => {
+                assert!(crate::needs_sign_in(&failed.error).is_none());
+                format!("{:#}", failed.error)
+            }
+            NoBatch::Trouble(trouble) => panic!("{trouble:?}"),
+        })
+    };
+    asks(&["first-token", "second-token"]).unwrap();
+    assert_eq!(case.sent().len(), 2);
+    let said = asks(&["first-token", "third-token"]).unwrap_err();
+    assert!(said.contains("gave over SSH") && !said.contains("-token"), "{said}");
+    assert_eq!(case.sent().len(), 4);
+}
+
+/// The message of a server that repeats what it gave over SSH is left out, and so is a way without encryption.
+#[test]
+fn a_sign_in_from_ssh_is_in_no_message() {
+    const REPEATS: &str = "{\"message\":\"no such token: not-a-real-token\"}";
+    let case = Case::new("ssh-said", vec![(GIVEN, always((403, vec![], REPEATS)))]);
+    let config = case.config(&[]);
+    let reached = over_ssh(&case.endpoint, &[TOKEN]);
+    let client = Client::new(&case.git, &config, "origin", &reached.endpoint, &case.table).unwrap().signed_in(&reached);
+    let said = text_of(client.batch("{}").unwrap_err());
+    assert!(said.contains("home.test") && !said.contains(TOKEN), "{said}");
+
+    let case = Case::new("ssh-plain", vec![(GIVEN, moved("http://home.test/given/objects/batch"))]);
+    let config = case.config(&[]);
+    let client = Client::new(&case.git, &config, "origin", &reached.endpoint, &case.table).unwrap().signed_in(&reached);
+    let said = text_of(client.batch("{}").unwrap_err());
+    assert!(said.contains("without encryption") && !said.contains(TOKEN), "{said}");
+    assert_eq!(case.sent().len(), 1);
 }

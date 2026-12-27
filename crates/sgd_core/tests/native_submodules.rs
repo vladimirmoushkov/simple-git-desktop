@@ -1800,3 +1800,292 @@ fn add_looks_for_gitmodules_again_after_the_clone() {
     std::fs::write(&file, was).unwrap();
     assert_eq!(standing_of(&ours), before);
 }
+
+/// Commits everything at a fixed time: the same commit in both copies, also when a second passes between them.
+fn commit_with_one_name(folder: &Path) {
+    let at = "1700000000 +0000";
+    run(folder, &["add", "--all"]);
+    let args = ["commit", "--quiet", "--allow-empty", "-m", "a commit of its own"];
+    run_with(&[("GIT_AUTHOR_DATE", at), ("GIT_COMMITTER_DATE", at)], folder, &args);
+}
+
+/// What a write to the submodule `libs/two` leaves: its address in the settings and in its own repository, its commit, and the
+/// index of the superproject.
+fn two_of(copy: &Path) -> [String; 4] {
+    let folder = copy.join("libs/two");
+    let of = |at: &Path, args: &[&str]| {
+        let output = common::command().current_dir(at).args(args).output().unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    let inside = |args: &[&str]| if folder.join(".git").exists() { of(&folder, args) } else { "not there".into() };
+    [
+        of(copy, &["config", "--get-regexp", r"^submodule\.libs/two\."]),
+        inside(&["config", "--get", "remote.origin.url"]),
+        inside(&["rev-parse", "HEAD"]),
+        of(copy, &["ls-files", "--stage"]),
+    ]
+}
+
+/// Initialize, check out the recorded and the latest commit, and sync the address: when `.gitmodules` is not on the disk
+/// they go by the index, then by the last commit, as with Git. While it is in conflict the disk may have one side's address:
+/// nothing changes with either program, and the engine says why.
+#[test]
+fn the_writes_read_gitmodules_where_git_does_and_never_take_one_side_of_a_conflict() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Write {
+        Initialize,
+        Recorded,
+        Latest,
+        Sync,
+    }
+    use Write::*;
+    let stages = |copy: &Path, addresses: [&str; 3], was: &str| {
+        let file = std::fs::read_to_string(copy.join(".gitmodules")).unwrap();
+        assert!(file.contains(was), "{file}");
+        let mut lines = String::new();
+        for (stage, address) in (1..).zip(addresses) {
+            let blob = common::run_input(copy, &file.replace(was, address), &["hash-object", "-w", "--stdin"]);
+            lines += &format!("100644 {} {stage}\t.gitmodules\n", blob.trim());
+        }
+        run(copy, &["update-index", "--force-remove", ".gitmodules"]);
+        common::run_input(copy, &lines, &["update-index", "--index-info"]);
+        std::fs::write(copy.join(".gitmodules"), file.replace(was, addresses[2])).unwrap();
+    };
+    let cases =
+        ["there", "missing", "its deletion is staged", "three addresses", "one address", "in conflict and missing"];
+    for write in [Initialize, Recorded, Latest, Sync] {
+        for name in cases {
+            let what = format!("{write:?}, {name}");
+            let fixture = fixture_with(&format!("sm_reads_{write:?}_{}", name.replace(' ', "_")), true);
+            let two = fixture.sandbox.path(&["two"]);
+            let other = fixture.sandbox.path(&["other"]);
+            run(&fixture.sandbox.root, &["clone", "--quiet", "--no-hardlinks", &text(&two), &text(&other)]);
+            let twins = ["oracle", "ours"].map(|side| fixture.copy(side));
+            let allow = ["-c", "protocol.file.allow=always"];
+            for copy in &twins {
+                if write != Initialize {
+                    run(copy, &[&allow[..], &["submodule", "--quiet", "update", "--init", "libs/two"]].concat());
+                    run(&copy.join("libs/two"), &["update-ref", "refs/heads/empty", "HEAD"]);
+                }
+                if write == Recorded {
+                    let folder = copy.join("libs/two");
+                    std::fs::write(folder.join("more.txt"), "more\n").unwrap();
+                    commit_with_one_name(&folder);
+                }
+                if write == Sync {
+                    run(copy, &["config", "submodule.libs/two.url", "/elsewhere"]);
+                }
+                let was = text(&two);
+                match name {
+                    "there" => {}
+                    "its deletion is staged" => drop(run(copy, &["rm", "--quiet", "--cached", ".gitmodules"])),
+                    "one address" => stages(copy, [was.as_str(); 3], &was),
+                    "three addresses" | "in conflict and missing" => {
+                        stages(copy, ["/base", "/ours", &text(&other)], &was)
+                    }
+                    _ => {}
+                }
+                if ["missing", "its deletion is staged", "in conflict and missing"].contains(&name) {
+                    std::fs::remove_file(copy.join(".gitmodules")).unwrap();
+                }
+            }
+            if write == Latest {
+                fixture.sandbox.write(&two, "newer.txt", "newer\n");
+                fixture.sandbox.commit(&two, "two, newer");
+            }
+            let [oracle, ours] = &twins;
+            let before = two_of(ours);
+            let args: &[&str] = match write {
+                Initialize => &["submodule", "update", "--init", "libs/two"],
+                Recorded => &["submodule", "update", "libs/two"],
+                Latest => &["submodule", "update", "--remote", "libs/two"],
+                Sync => &["submodule", "sync", "libs/two"],
+            };
+            let by_git = try_git(oracle, &[&allow[..], args].concat());
+            let git = native();
+            let (at, one, cancel) = (location(&git, ours), ["libs/two".to_string()], Cancel::new());
+            let answer = match write {
+                Initialize => git.initialize_submodules(&at, &one, None, &cancel).map(drop),
+                Recorded => git.check_out_recorded_submodules(&at, &one, None, &cancel).map(drop),
+                Latest => git.check_out_latest_submodule(&at, "libs/two", None, &cancel).map(drop),
+                Sync => git.sync_submodule_url(&at, "libs/two"),
+            };
+            let now = two_of(ours);
+            assert_eq!(two_of(oracle), now, "{what}: Git said {by_git:?}, the engine {answer:?}");
+            if name.contains("conflict") || name.contains("address") {
+                let error = format!("{:#}", answer.expect_err(&what));
+                assert!(error.contains(".gitmodules is in conflict"), "{what}: {error}");
+                assert_eq!(now, before, "{what}");
+            } else {
+                answer.unwrap_or_else(|error| panic!("{what}: {error:#}"));
+                assert_ne!(now, before, "{what}: something had to change");
+            }
+        }
+    }
+}
+
+/// A submodule's own `.gitmodules`: its working folder, its index and its last commit are asked, not the superproject's. While
+/// it is in conflict nothing is changed, above it neither.
+#[test]
+fn the_gitmodules_of_a_submodule_is_read_in_the_submodule_as_git_does() {
+    let allow = ["-c", "protocol.file.allow=always"];
+    for write in ["initialize", "recorded", "sync"] {
+        for name in ["there", "missing", "its deletion is staged", "in conflict", "in conflict and moving"] {
+            if name.ends_with("moving") && write != "recorded" {
+                continue;
+            }
+            let what = format!("{write}, {name}");
+            let fixture = fixture(&format!("sm_nested_{write}_{}", name.replace(' ', "_")));
+            let inner = text(&fixture.sandbox.path(&["inner"]));
+            let twins = ["oracle", "ours"].map(|side| fixture.copy(side));
+            for copy in &twins {
+                let init: &[&str] = &["submodule", "--quiet", "update", "--init"];
+                run(copy, &[&allow[..], init, if write == "initialize" { &[] } else { &["--recursive"] }].concat());
+                let lib = copy.join("libs/lib");
+                if write == "recorded" {
+                    let folder = lib.join("deep/inner");
+                    std::fs::write(folder.join("more.txt"), "more\n").unwrap();
+                    commit_with_one_name(&folder);
+                }
+                if write == "sync" {
+                    run(copy, &["config", "submodule.libs/lib.url", "/elsewhere"]);
+                    run(&lib, &["config", "submodule.deep/inner.url", "/elsewhere"]);
+                }
+                let file = lib.join(".gitmodules");
+                let was = std::fs::read_to_string(&file).unwrap();
+                match name {
+                    "missing" => std::fs::remove_file(&file).unwrap(),
+                    "its deletion is staged" => drop(run(&lib, &["rm", "--quiet", "-f", ".gitmodules"])),
+                    "in conflict" | "in conflict and moving" => {
+                        if name.ends_with("moving") {
+                            // (the library itself is at another commit than the recorded one)
+                            commit_with_one_name(&lib);
+                        }
+                        let theirs = was.replace(&inner, "/theirs");
+                        let mut lines = String::new();
+                        for (stage, side) in (1..).zip([&was, &was, &theirs]) {
+                            let blob = common::run_input(&lib, side, &["hash-object", "-w", "--stdin"]);
+                            lines += &format!("100644 {} {stage}\t.gitmodules\n", blob.trim());
+                        }
+                        run(&lib, &["update-index", "--force-remove", ".gitmodules"]);
+                        common::run_input(&lib, &lines, &["update-index", "--index-info"]);
+                        std::fs::write(&file, theirs).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            let [oracle, ours] = &twins;
+            let state = |copy: &Path| {
+                let lib = copy.join("libs/lib");
+                let folder = lib.join("deep/inner");
+                let of = |at: &Path, args: &[&str]| {
+                    let output = common::command().current_dir(at).args(args).output().unwrap();
+                    String::from_utf8_lossy(&output.stdout).trim().to_string()
+                };
+                let there = folder.join(".git").exists();
+                let inside = |args: &[&str]| if there { of(&folder, args) } else { "not there".to_string() };
+                [
+                    of(copy, &["config", "--get-regexp", r"^submodule\."]),
+                    of(&lib, &["config", "--get-regexp", r"^(submodule|remote)\."]),
+                    of(&lib, &["ls-files", "--stage"]),
+                    inside(&["config", "--get", "remote.origin.url"]),
+                    inside(&["rev-parse", "HEAD"]),
+                ]
+            };
+            // the settings of both repositories and the superproject's own files, to the byte
+            let raw = |copy: &Path| {
+                let names = [".git/config", ".gitmodules", ".git/index", ".git/modules/libs/lib/config"];
+                names.map(|name| read(&copy.join(name)).unwrap())
+            };
+            let (before, bytes) = (state(ours), raw(ours));
+            let args: &[&str] = match write {
+                "initialize" => &["submodule", "update", "--init", "--recursive", "libs/lib"],
+                "recorded" => &["submodule", "update", "--recursive", "libs/lib"],
+                _ => &["submodule", "sync", "--recursive", "libs/lib"],
+            };
+            let by_git = try_git(oracle, &[&allow[..], args].concat());
+            let git = native();
+            let (at, one, cancel) = (location(&git, ours), ["libs/lib".to_string()], Cancel::new());
+            let answer = match write {
+                "initialize" => git.initialize_submodules(&at, &one, None, &cancel).map(drop),
+                "recorded" => git.check_out_recorded_submodules(&at, &one, None, &cancel).map(drop),
+                _ => git.sync_submodule_url(&at, "libs/lib"),
+            };
+            let now = state(ours);
+            if name.starts_with("in conflict") {
+                let error = format!("{:#}", answer.expect_err(&what));
+                assert!(error.contains(".gitmodules of the submodule 'libs/lib' is in conflict"), "{what}: {error}");
+                assert_eq!(now, before, "{what}");
+                assert!(raw(ours) == bytes, "{what}: the superproject changed");
+                if !name.ends_with("moving") {
+                    assert_eq!(state(oracle)[1..], before[1..], "{what}: Git leaves the submodule in it alone too");
+                }
+            } else {
+                answer.unwrap_or_else(|error| panic!("{what}: {error:#}"));
+                assert_ne!(now, before, "{what}: something had to change");
+                assert_eq!(state(oracle), now, "{what}: Git said {by_git:?}");
+            }
+        }
+    }
+}
+
+/// A link in the place of `.gitmodules` is followed by these writes, as by Git; one that leads nowhere, and a folder, declare
+/// nothing.
+#[cfg(unix)]
+#[test]
+fn the_writes_do_as_git_where_gitmodules_is_a_link_or_a_folder() {
+    let allow = ["-c", "protocol.file.allow=always"];
+    for write in ["initialize", "recorded", "latest", "sync"] {
+        for name in ["a link", "a link to nothing", "a folder"] {
+            let what = format!("{write}, {name}");
+            let fixture = fixture_with(&format!("sm_link_{write}_{}", name.replace(' ', "_")), true);
+            let two = fixture.sandbox.path(&["two"]);
+            let twins = ["oracle", "ours"].map(|side| fixture.copy(side));
+            for copy in &twins {
+                if write != "initialize" {
+                    run(copy, &[&allow[..], &["submodule", "--quiet", "update", "--init", "libs/two"]].concat());
+                }
+                if write == "recorded" {
+                    let folder = copy.join("libs/two");
+                    std::fs::write(folder.join("more.txt"), "more\n").unwrap();
+                    commit_with_one_name(&folder);
+                }
+                if write == "sync" {
+                    run(copy, &["config", "submodule.libs/two.url", "/elsewhere"]);
+                }
+                let file = copy.join(".gitmodules");
+                std::fs::rename(&file, copy.join("real")).unwrap();
+                match name {
+                    "a link" => std::os::unix::fs::symlink("real", &file).unwrap(),
+                    "a link to nothing" => std::os::unix::fs::symlink("nowhere", &file).unwrap(),
+                    _ => std::fs::create_dir(&file).unwrap(),
+                }
+            }
+            if write == "latest" {
+                fixture.sandbox.write(&two, "newer.txt", "newer\n");
+                fixture.sandbox.commit(&two, "two, newer");
+            }
+            let [oracle, ours] = &twins;
+            let before = two_of(ours);
+            let args: &[&str] = match write {
+                "initialize" => &["submodule", "update", "--init", "libs/two"],
+                "recorded" => &["submodule", "update", "libs/two"],
+                "latest" => &["submodule", "update", "--remote", "libs/two"],
+                _ => &["submodule", "sync", "libs/two"],
+            };
+            let by_git = try_git(oracle, &[&allow[..], args].concat());
+            let git = native();
+            let (at, one, cancel) = (location(&git, ours), ["libs/two".to_string()], Cancel::new());
+            let answer = match write {
+                "initialize" => git.initialize_submodules(&at, &one, None, &cancel).map(drop),
+                "recorded" => git.check_out_recorded_submodules(&at, &one, None, &cancel).map(drop),
+                "latest" => git.check_out_latest_submodule(&at, "libs/two", None, &cancel).map(drop),
+                _ => git.sync_submodule_url(&at, "libs/two"),
+            };
+            let now = two_of(ours);
+            assert_eq!(two_of(oracle), now, "{what}: Git said {by_git:?}, the engine {answer:?}");
+            assert_eq!(now != before, name == "a link", "{what}: {answer:?}");
+            assert!(name != "a folder" || answer.is_err(), "{what}: {answer:?}");
+        }
+    }
+}

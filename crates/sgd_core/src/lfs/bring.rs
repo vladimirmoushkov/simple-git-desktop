@@ -10,13 +10,16 @@
 //! The proof under the lock never uses the network. When something can't be had, the operation ends with nothing changed; what
 //! did arrive stays in the store.
 
-use super::endpoint;
+use super::batch::Way;
+use super::endpoint::{self, Place};
 use super::fetch::{self, MOST_AT_ONCE, Missing};
+use super::folder::{self, Folder};
 use super::http::{Client, capital};
 use super::net::Net;
 use super::not_had::NotHad;
 use super::part;
 use super::settings;
+use super::ssh_sign_in::{Asker, SignIns};
 use super::store::{Arrived, Reading, Store, named};
 use crate::config_value::Choose;
 use crate::model::RepositoryLocation;
@@ -37,7 +40,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, SystemTime};
 
 const LOOK: Duration = Duration::from_millis(100);
-const LONGEST_LFSCONFIG: usize = 1024 * 1024;
+pub(super) const LONGEST_LFSCONFIG: usize = 1024 * 1024;
 
 /// How often one operation downloads. More can be missing the second time, as when the branch moved meanwhile.
 const MOST_ROUNDS: u32 = 2;
@@ -65,6 +68,11 @@ impl Round<'_> {
     /// Why what is missing could not be had, once that was tried ([`listed_or_partly`]).
     pub(crate) fn could_not_have(&self) -> Option<&'_ NotHad> {
         self.could_not
+    }
+
+    /// What the person has to hear of the download before this run.
+    pub(crate) fn of_the_download(&self) -> &[String] {
+        self.arrived.map_or(&[], |arrived| &arrived.said)
     }
 
     /// The same after a change was made, when it is too late to begin again.
@@ -252,7 +260,7 @@ pub(crate) fn rounds<T>(
     mut operation: impl FnMut(Round<'_>) -> Result<T>,
 ) -> Result<T> {
     let mut done = 0;
-    let mut arrived = Arrived::default();
+    let mut kept = Kept::default();
     let mut could_not: Option<NotHad> = None;
     let mut failed: Option<anyhow::Error> = None;
     let finishes = || {
@@ -262,7 +270,7 @@ pub(crate) fn rounds<T>(
         let ends_cancel = (done > 0).then_some(&finishes as &dyn Fn());
         let lacks = match operation(Round {
             may_ask: true,
-            arrived: Some(&arrived),
+            arrived: Some(&kept.arrived),
             ends_cancel,
             could_not: could_not.as_ref(),
         }) {
@@ -310,7 +318,7 @@ pub(crate) fn rounds<T>(
             ),
             None => error,
         };
-        let error = match download(git, &repo, &config, &lacks, &mut arrived, progress, cancel) {
+        let error = match download(git, &repo, &config, &lacks, &mut kept, progress, cancel) {
             Ok(Got::All) => continue,
             // (there is nobody to ask: the proof has said what is not here)
             Ok(Got::NoServer) if goes_on => {
@@ -353,7 +361,7 @@ pub(crate) fn rounds<T>(
         }
         return operation(Round {
             may_ask: false,
-            arrived: Some(&arrived),
+            arrived: Some(&kept.arrived),
             ends_cancel: Some(&finishes),
             could_not: None,
         });
@@ -366,6 +374,14 @@ pub(crate) fn is_a_question(error: &anyhow::Error) -> bool {
         || crate::needs_sign_in(error).is_some()
         || crate::untrusted_certificate(error).is_some()
         || crate::certificate_changed(error).is_some()
+        || is_a_question_of_ssh(error)
+}
+
+fn is_a_question_of_ssh(error: &anyhow::Error) -> bool {
+    crate::unknown_host_key(error).is_some()
+        || crate::host_key_changed(error).is_some()
+        || crate::needs_passphrase(error).is_some()
+        || crate::ssh_question(error).is_some()
 }
 
 /// Why a download failed, for the notice of an operation that went on without it. (`stays`, which the error says, is not true
@@ -373,6 +389,9 @@ pub(crate) fn is_a_question(error: &anyhow::Error) -> bool {
 fn cause_of(error: &anyhow::Error, stays: &str) -> String {
     if crate::needs_sign_in(error).is_some() {
         return "the server asks for a sign-in".to_string();
+    }
+    if is_a_question_of_ssh(error) {
+        return "the ssh program has a question".to_string();
     }
     if crate::untrusted_certificate(error).is_some() || crate::certificate_changed(error).is_some() {
         return "the server's certificate is not trusted".to_string();
@@ -398,13 +417,20 @@ enum Got {
     NoServer,
 }
 
+/// What the downloads of one operation leave for its next run.
+#[derive(Default)]
+struct Kept {
+    arrived: Arrived,
+    sign_ins: SignIns,
+}
+
 /// Puts the contents that `lacks` names into the store.
 fn download(
     git: &Git,
     repo: &Repository,
     config: &Config,
     lacks: &NotHere,
-    known: &mut Arrived,
+    kept: &mut Kept,
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
 ) -> Result<Got> {
@@ -425,44 +451,54 @@ fn download(
     if let Some(name) = settings::other_transfer(config) {
         return Err(refuse(format!("{name} is set, which is not followed here yet")));
     }
-    let lfsconfig = lfsconfig_of(repo, lacks.commit);
-    if let Some(name) = lfsconfig.as_deref().and_then(settings::unread_in) {
-        return Err(refuse(format!("lfs.{name} in .lfsconfig is set, which is not followed here yet")));
-    }
+    let lfsconfig = lfsconfig_of(repo, lacks.commit).map_err(&refuse)?;
     let found = match remote_for_large_files(repo, config, lacks.remote.as_deref())? {
         Some(remote) => {
             let address = fetch_address(config, &remote).refused()?.unwrap_or_default();
-            let endpoint = endpoint::of(config, lfsconfig.as_deref(), &remote, &address)?;
-            Some((remote, endpoint))
+            let place = endpoint::place(Way::Down, config, lfsconfig.as_deref(), &remote, Some(&address))?;
+            place.map(|place| (remote, place))
         }
         None => {
             let mut found = None;
             for name in names_for_large_files(repo, config, lacks.remote.as_deref())? {
-                if let Some(endpoint) = endpoint::named(config, lfsconfig.as_deref(), &name, None)? {
-                    found = Some((name, endpoint));
+                if let Some(place) = endpoint::place(Way::Down, config, lfsconfig.as_deref(), &name, None)? {
+                    found = Some((name, place));
                     break;
                 }
             }
             found
         }
     };
-    let Some((remote, endpoint)) = found else { return Ok(Got::NoServer) };
-    let git_dir = repo.path().to_path_buf();
-    let settings = || Ok(Repository::open(&git_dir)?.config()?);
-    let at_once = settings::transfers_at_once(config).unwrap_or(MOST_AT_ONCE);
-
-    let net = Net::new(git, cancel);
-    let client = Client::new(git, &settings, &remote, &endpoint, &net)?;
+    let Some((remote, place)) = found else { return Ok(Got::NoServer) };
     let store = Store::of(repo.commondir());
     part::sweep(&store, SystemTime::now());
-    let fetched = relayed(progress, |told| {
-        fetch::fetch(&client, &store, &wanted, lacks.reference.as_deref(), at_once, cancel, told)
-    });
-    // (nothing of this operation is asked for later)
-    client.stop();
+    let (from, fetched) = match place {
+        Place::Server(endpoint) => {
+            let git_dir = repo.path().to_path_buf();
+            let settings = || Ok(Repository::open(&git_dir)?.config()?);
+            let at_once = settings::transfers_at_once(config).unwrap_or(MOST_AT_ONCE);
+            let net = Net::new(git, cancel);
+            // (how the connection of a clone or a pull signed in is not known here)
+            let asker = Asker { git, repo, profile: None, key: None, cancel };
+            let reached = kept.sign_ins.reached(endpoint, Way::Down, asker.over_ssh(Way::Down))?;
+            kept.arrived.said = kept.sign_ins.notes();
+            let client = Client::new(git, &settings, &remote, &reached.endpoint, &net)?.signed_in(&reached);
+            let fetched = relayed(progress, |told| {
+                fetch::fetch(&client, &store, &wanted, lacks.reference.as_deref(), at_once, cancel, told)
+            });
+            // (nothing of this operation is asked for later)
+            client.stop();
+            (client.host().to_string(), fetched)
+        }
+        Place::Folder(address) => {
+            let (path, shown) = folder::of_address(git, repo, config, &address)?;
+            let folder = Folder::open(&path, &shown).map_err(&refuse)?;
+            (shown, relayed(progress, |told| folder.fetch(&store, &wanted, cancel, told)))
+        }
+    };
     cancel.check()?;
     let mut fetched = fetched?;
-    known.0.extend(std::mem::take(&mut fetched.seen));
+    kept.arrived.objects.extend(std::mem::take(&mut fetched.seen));
     if fetched.failed.is_empty() {
         return Ok(Got::All);
     }
@@ -476,7 +512,7 @@ fn download(
     let by_file = by_file
         .filter_map(|missing| Some((missing.path.clone(), why.get(missing.pointer.oid.as_str())?.to_string())))
         .collect();
-    let not_had = NotHad { host: Some(client.host().to_string()), by_file, reason: String::new() };
+    let not_had = NotHad { host: Some(from.clone()), by_file, reason: String::new() };
     let failed: Vec<String> = fetched.failed.iter().map(|(path, why)| format!("{path} ({why})")).collect();
     let arrived = match fetched.arrived {
         0 => String::new(),
@@ -487,7 +523,7 @@ fn download(
         format!(
             "fatal: Git LFS: the content of {} could not be downloaded from {}: {}. {}.{arrived}",
             if failed.len() == 1 { "1 file".to_string() } else { format!("{} files", failed.len()) },
-            client.host(),
+            from,
             named(&failed),
             capital(lacks.stays)
         ),
@@ -540,9 +576,26 @@ fn relayed<T: Send>(
 }
 
 /// The `.lfsconfig` of the commit whose files are wanted. (It says where the contents of those files are.)
-pub(super) fn lfsconfig_of(repo: &Repository, commit: Oid) -> Option<Vec<u8>> {
-    let tree = repo.find_commit(commit).ok()?.tree().ok()?;
-    let entry = tree.get_name(".lfsconfig").filter(|entry| matches!(entry.filemode(), 0o100644 | 0o100755))?;
-    let blob = repo.find_blob(entry.id()).ok()?;
-    (blob.size() <= LONGEST_LFSCONFIG).then(|| blob.content().to_vec())
+pub(super) fn lfsconfig_of(repo: &Repository, commit: Oid) -> Result<Option<Vec<u8>>, String> {
+    let tree = repo.find_commit(commit).and_then(|commit| commit.tree()).ok();
+    let entry = tree.as_ref().and_then(|tree| tree.get_name(".lfsconfig"));
+    entry.map_or(Ok(None), |entry| lfsconfig_in(repo, entry.id(), entry.filemode() as u32))
+}
+
+/// The text of a `.lfsconfig` that Git has. Only a plain file counts. A part of a file can say something else than the whole,
+/// so a file that is too long is an error.
+pub(super) fn lfsconfig_in(repo: &Repository, blob: Oid, mode: u32) -> Result<Option<Vec<u8>>, String> {
+    if mode & 0o170000 != 0o100000 {
+        return Ok(None);
+    }
+    let failed = |error: git2::Error| format!(".lfsconfig can't be read ({})", error.message());
+    let odb = repo.odb().map_err(failed)?;
+    if odb.read_header(blob).map_err(failed)?.0 > LONGEST_LFSCONFIG {
+        return Err(too_long());
+    }
+    Ok(Some(odb.read(blob).map_err(failed)?.data().to_vec()))
+}
+
+pub(super) fn too_long() -> String {
+    format!(".lfsconfig is longer than {LONGEST_LFSCONFIG} bytes, which is not followed here")
 }

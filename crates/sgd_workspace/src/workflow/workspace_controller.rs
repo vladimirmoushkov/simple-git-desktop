@@ -42,7 +42,7 @@ use crate::comparison::ComparisonService;
 use crate::operations::{OperationEvent, OperationHandle, OperationOptions, OperationTracker};
 use crate::platform::FileWatcher;
 use crate::settings::{PathKeys, RecentRepository, SettingsStore};
-use crate::threading::{Clock, unless_cancelled};
+use crate::threading::{Clock, TimerHandle, unless_cancelled};
 
 /// C#: `WorkspaceView`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -139,6 +139,33 @@ fn list_submodules(
     (entries, scan)
 }
 
+/// Reasons with which the next status reads find the repository busy. Empty except in tests
+/// ([`WorkspaceController::find_busy_next`]): a real one is a race with a program that writes, which no test can time, or
+/// a file that Windows lets another program hold.
+type BusyReads = Arc<std::sync::Mutex<std::collections::VecDeque<String>>>;
+
+/// How long after a busy read the next one is made; the last one repeats. A program that only reads a file (a virus
+/// scanner) changes nothing, so no watcher would ask again.
+const ASK_AGAIN_AFTER: [std::time::Duration; 4] = [
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(15),
+    std::time::Duration::from_secs(30),
+];
+
+/// What of the open checkout is older than a reading that found it busy, and when it is read again.
+#[derive(Default)]
+struct BusyState {
+    status: bool,
+    /// The branches or the worktrees (the header reads them).
+    lists: bool,
+    /// How many readings have been planned since everything was last read.
+    asked: usize,
+    timer: Option<(TimerHandle, Task<()>)>,
+    /// The error that the status row shows for it.
+    said: Option<String>,
+}
+
 /// The status for an open or a refresh: read again only where the checkout's watch saw a change since the last one
 /// (`Git::status_since`; the design note `speedup-native`, 3.3), and in full when the watch cannot vouch for the rest
 /// (not running yet, lost events, a network drive, another index or HEAD). The answer is the full read's either way.
@@ -149,7 +176,11 @@ fn read_status(
     watch: &CheckoutWatch,
     location: &RepositoryLocation,
     full_refresh: &[String],
+    busy: &BusyReads,
 ) -> anyhow::Result<RepositoryStatus> {
+    if let Some(reason) = busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop_front() {
+        return Err(anyhow::Error::new(sgd_core::Busy { operation: "status".into(), reason }));
+    }
     let common = location.common_directory.to_string_lossy();
     if full_refresh.iter().any(|off| PathKeys::same(Some(off.as_str()), Some(&common))) {
         return git.status_or_refusal(location);
@@ -211,6 +242,8 @@ struct OpenRead {
     entries: Vec<SubmoduleEntry>,
     scan: Vec<SubmoduleCheckout>,
     remember: bool,
+    /// Opened without the changes because a file was held.
+    busy: bool,
 }
 
 /// C#: `WorkspaceController`.
@@ -228,6 +261,11 @@ pub struct WorkspaceController {
     submodule_scan: Entity<SubmoduleScan>,
     submodule_list: Entity<SubmodulesWorkflow>,
     watch: Arc<CheckoutWatch>,
+    busy_reads: BusyReads,
+    busy: BusyState,
+    /// Like `busy_reads`, for the header's reading of the branches.
+    busy_lists: std::sync::atomic::AtomicUsize,
+    window_active: bool,
     startup: Option<Arc<StartupRead>>,
     session: Option<Rc<WorkspaceSession>>,
     view: WorkspaceView,
@@ -348,6 +386,10 @@ impl WorkspaceController {
             submodule_scan,
             submodule_list,
             watch,
+            busy_reads: BusyReads::default(),
+            busy: BusyState::default(),
+            busy_lists: Default::default(),
+            window_active: true,
             startup: None,
             session: None,
             view: WorkspaceView::Changes,
@@ -452,6 +494,102 @@ impl WorkspaceController {
     }
 
     /// The first open adopts `startup` (started from `main`) when it opens the same checkout. Call before `prepare`.
+    /// For tests: the next status reads, of an open or a refresh, find the repository busy for these reasons.
+    #[doc(hidden)]
+    pub fn find_busy_next(&self, reasons: &[&str]) {
+        let mut reads = self.busy_reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        reads.extend(reasons.iter().map(ToString::to_string));
+    }
+
+    /// For tests: how many of those reads have not been made.
+    #[doc(hidden)]
+    pub fn busy_reads_left(&self) -> usize {
+        self.busy_reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
+    }
+
+    /// The window has the keyboard or lost it: a busy checkout is read again only while it has it.
+    pub fn set_window_active(&mut self, active: bool) {
+        self.window_active = active;
+    }
+
+    /// The header read the branches and the worktrees; `busy`: it could not read one of them for that reason.
+    pub fn lists_read(&mut self, busy: bool, cx: &mut Context<Self>) {
+        self.busy.lists = busy;
+        if busy {
+            self.ask_again_later(cx);
+        } else {
+            self.settle_busy(cx);
+        }
+    }
+
+    /// Plans the next reading of a busy checkout, unless one is planned.
+    fn ask_again_later(&mut self, cx: &mut Context<Self>) {
+        if self.busy.timer.is_some() {
+            return;
+        }
+        let delay = ASK_AGAIN_AFTER[self.busy.asked.min(ASK_AGAIN_AFTER.len() - 1)];
+        self.busy.asked += 1;
+        self.arm(delay, cx);
+    }
+
+    fn arm(&mut self, delay: std::time::Duration, cx: &mut Context<Self>) {
+        let (fire, fired) = futures::channel::oneshot::channel::<()>();
+        let timer = self.clock.timer(
+            delay,
+            Box::new(move || {
+                let _ = fire.send(());
+            }),
+        );
+        let wait = cx.spawn(async move |this, cx| {
+            if fired.await.is_ok() {
+                this.update(cx, |this, cx| this.ask_again(delay, cx)).ok();
+            }
+        });
+        self.busy.timer = Some((timer, wait));
+    }
+
+    /// For tests: the next readings of the branches find the repository busy.
+    #[doc(hidden)]
+    pub fn find_lists_busy_next(&self, readings: usize) {
+        self.busy_lists.fetch_add(readings, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether this reading of the branches is one of those.
+    pub(crate) fn takes_busy_list_read(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.busy_lists.try_update(SeqCst, SeqCst, |left| left.checked_sub(1)).is_ok()
+    }
+
+    fn ask_again(&mut self, delay: std::time::Duration, cx: &mut Context<Self>) {
+        self.busy.timer = None;
+        // (in the background: the activation reads, see `refresh_if_changed`)
+        if !(self.busy.status || self.busy.lists) || !self.window_active {
+            return;
+        }
+        // A running write or read is not disturbed; what it finds decides.
+        let operations = self.operations.read(cx);
+        if self.is_opening || self.refresh_task.is_some() || (operations.is_writing() && !operations.is_downloading()) {
+            self.arm(delay, cx);
+            return;
+        }
+        self.refresh(true, cx);
+    }
+
+    /// Everything has been read: nothing is planned any more, and the reason leaves the status row.
+    fn settle_busy(&mut self, cx: &mut Context<Self>) {
+        if self.busy.status || self.busy.lists {
+            return;
+        }
+        let said = std::mem::take(&mut self.busy).said;
+        if said.is_some() {
+            self.operations.update(cx, |tracker, cx| {
+                if tracker.error().map(|error| &error.details) == said.as_ref() {
+                    tracker.dismiss_error(cx);
+                }
+            });
+        }
+    }
+
     pub fn use_startup_read(&mut self, startup: Arc<StartupRead>) {
         self.startup = Some(startup);
     }
@@ -471,6 +609,7 @@ impl WorkspaceController {
         self.open_ticket += 1;
         let ticket = self.open_ticket;
         self.cancel_refresh(cx);
+        self.busy = BusyState::default();
         self.set_opening(true, cx);
         if let Some(previous) = self.opening.take() {
             self.operations.update(cx, |tracker, cx| tracker.complete(previous.id(), None, Vec::new(), cx));
@@ -485,6 +624,7 @@ impl WorkspaceController {
         let own = self.git.clone();
         let startup = self.startup.clone();
         let watch = self.watch.clone();
+        let busy_reads = self.busy_reads.clone();
         let busy_cancel = cancel.clone();
         let recent: Vec<RecentRepository> = self.settings.read(cx).current().recent.clone();
         let full_refresh = self.settings.read(cx).current().refresh_from_file_changes_off.clone();
@@ -496,7 +636,7 @@ impl WorkspaceController {
                 let location = git.open(&full)?;
                 // The watcher starts while the status is read.
                 watch.watch(&location);
-                let status = read_status(&git, &watch, &location, &full_refresh)?;
+                let status = read_status(&git, &watch, &location, &full_refresh, &busy_reads)?;
                 anyhow::Ok((git, location, status))
             };
             // The first open reuses the read `main` started for the same checkout (StartupRead).
@@ -505,14 +645,26 @@ impl WorkspaceController {
                 None => fresh(),
             };
             // A checkout another program is writing at that moment (Busy) is read once more after a pause, so the
-            // open is not lost to a race; if it is still busy the failure says "try again" and the user opens it again.
-            let (git, location, status) = match first {
+            // open is not lost to a race. If it is still busy and only the index or packed-refs is held, the checkout opens
+            // with its branch and no changes, saying why; otherwise the failure says "try again".
+            let second = match first {
                 Err(error) if sgd_core::busy(&error).is_some() => retry_when_busy(
                     Err(error),
                     OPEN_BUSY_PAUSE,
                     || busy_cancel.as_ref().is_some_and(|token| token.is_cancelled()),
                     fresh,
-                )?,
+                ),
+                other => other,
+            };
+            let mut busy = false;
+            let (git, location, status) = match second {
+                Err(error) if sgd_core::busy(&error).is_some() => {
+                    let git = own.clone();
+                    let Ok(location) = git.open(&full) else { return Err(error) };
+                    let status = git.status_without_changes(&location, error)?;
+                    busy = true;
+                    (git, location, status)
+                }
                 other => other?,
             };
             watch.watch(&location);
@@ -545,7 +697,7 @@ impl WorkspaceController {
             let remember = superproject.is_none();
             let session =
                 WorkspaceSession::new(git, location, status, main, alias.as_deref()).with_superproject(superproject);
-            anyhow::Ok(OpenRead { session, unstaged, staged, entries, scan, remember })
+            anyhow::Ok(OpenRead { session, unstaged, staged, entries, scan, remember, busy })
         }));
         self.open_task = Some(cx.spawn(async move |this, cx| {
             let outcome = unless_cancelled(read, cancel).await;
@@ -605,7 +757,7 @@ impl WorkspaceController {
     }
 
     fn apply_opened(&mut self, read: OpenRead, cx: &mut Context<Self>) {
-        let OpenRead { session, mut unstaged, mut staged, entries, scan, remember } = read;
+        let OpenRead { session, mut unstaged, mut staged, entries, scan, remember, busy } = read;
         let session = Rc::new(session);
         self.generation += 1;
         let previous = self.session.replace(session.clone());
@@ -651,6 +803,10 @@ impl WorkspaceController {
         }
         // After the lists: the stash row is not on the path to the first usable frame.
         self.stashes.update(cx, |stashes, cx| stashes.read(session.clone(), cx));
+        if busy {
+            self.busy.status = true;
+            self.ask_again_later(cx);
+        }
     }
 
     /// Re-reads the status of the open checkout (F5, after writes, or automatically with `background`) and applies
@@ -676,12 +832,15 @@ impl WorkspaceController {
         cx.emit(WorkspaceEvent::RefreshStarted { background });
         let (git, location) = (session.git.clone(), session.location.clone());
         let watch = self.watch.clone();
+        let busy_reads = self.busy_reads.clone();
         let full_refresh = self.settings.read(cx).current().refresh_from_file_changes_off.clone();
+        // A busy repository ends the refresh: the engine has waited, and the lists stay as the last one that succeeded
+        // left them until the next one.
         let read = cx.background_spawn(crate::threading::guarded_read(async move {
             // What the read starts from: an unchanged signal and stamps later mean this status is still Git's answer.
             let sequence = watch.sequence();
             let before = watch.is_watching(&location).then(|| Baseline::read(&git, &location, sequence));
-            let status = read_status(&git, &watch, &location, &full_refresh)?;
+            let status = read_status(&git, &watch, &location, &full_refresh, &busy_reads)?;
             // Kept only when nothing moved during the read: a stamp that changed meanwhile leaves the next activation
             // to read again.
             let baseline = before.filter(|before| *before == Baseline::read(&git, &location, sequence));
@@ -707,14 +866,25 @@ impl WorkspaceController {
                         }
                     }
                     Some(Err(error)) => {
-                        if let Some(operation) = operation {
+                        let said = operation.and_then(|operation| {
                             this.operations.update(cx, |tracker, cx| {
                                 if current {
                                     tracker.fail_with(operation.id(), &error, cx);
+                                    tracker.error().map(|error| error.details.clone())
                                 } else {
                                     tracker.complete(operation.id(), None, Vec::new(), cx);
+                                    None
                                 }
-                            });
+                            })
+                        });
+                        if current {
+                            this.busy.status = sgd_core::busy(&error).is_some();
+                            if this.busy.status {
+                                this.busy.said = said;
+                                this.ask_again_later(cx);
+                            } else {
+                                this.busy = BusyState::default();
+                            }
                         }
                     }
                     Some(Ok((status, baseline, unstaged, staged, entries, scan))) => {
@@ -760,6 +930,8 @@ impl WorkspaceController {
             cx.notify();
         }
         self.baseline = baseline;
+        self.busy.status = false;
+        self.settle_busy(cx);
         let changes_view = self.view == WorkspaceView::Changes;
         let current = self.changes.read(cx).unstaged().clone();
         self.submodule_list.update(cx, |list, cx| list.apply(next.clone(), entries, current, cx));
@@ -795,6 +967,10 @@ impl WorkspaceController {
     pub fn refresh_if_changed(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else { return };
         if self.is_opening {
+            return;
+        }
+        if self.busy.status || self.busy.lists {
+            self.refresh(true, cx);
             return;
         }
         let Some(baseline) = self.baseline.clone().filter(|baseline| {
@@ -854,6 +1030,7 @@ impl WorkspaceController {
             self.operations.update(cx, |tracker, cx| tracker.complete(operation.id(), None, Vec::new(), cx));
         }
         self.set_opening(false, cx);
+        self.busy = BusyState::default();
         let Some(closed) = self.session.take() else { return };
         self.generation += 1;
         self.history.update(cx, |history, cx| {

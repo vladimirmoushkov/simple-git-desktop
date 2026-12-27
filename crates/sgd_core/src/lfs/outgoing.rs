@@ -9,7 +9,6 @@
 //! remote has and that the remote's own old value does not have. A pointer that is anywhere in that older history was
 //! published before and does not count.
 
-use super::hook::Missing;
 use super::pointer::{self, Pointer};
 use crate::Cancel;
 use crate::native::check_tree_depth;
@@ -19,47 +18,12 @@ use git2::{ErrorCode, ObjectType, Oid, Repository};
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Files named in a message.
-const NAMED: usize = 3;
-
 /// A pointer among the new objects, with the first path it was found at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Outgoing {
     pub path: String,
     pub blob: Oid,
     pub pointer: Pointer,
-}
-
-/// The refusal of a push to a folder, where nothing uploads the content of these pointers, or None: there are none. `target`
-/// is the remote and the branch. The folder may have the content already, so the text does not say that it is missing.
-pub(crate) fn refusal(found: &[Outgoing], why: Missing, target: &str) -> Option<anyhow::Error> {
-    let mut paths: Vec<&str> = found.iter().map(|file| file.path.as_str()).collect();
-    paths.sort_unstable();
-    paths.dedup();
-    if paths.is_empty() {
-        return None;
-    }
-    let more = paths.len().saturating_sub(NAMED);
-    let named = paths.iter().take(NAMED).copied().collect::<Vec<_>>().join(", ");
-    let named = if more > 0 { format!("{named} and {more} more") } else { named };
-    let files = if paths.len() == 1 { "1 file" } else { &format!("{} files", paths.len()) };
-    let why = match why {
-        Missing::NoHook => "This repository has no pre-push hook, which is what uploads LFS files",
-        Missing::NotExecutable => {
-            "Your pre-push hook is not executable, so Git ignores it and LFS files are not uploaded"
-        }
-        Missing::OtherHook => "Your pre-push hook doesn't seem to upload LFS files",
-        Missing::Lefthook => "Your pre-push hook leaves LFS files to lefthook, which may not say when an upload fails",
-        Missing::NoProgram => "Your pre-push hook uploads no LFS files, because git-lfs was not found",
-    };
-    Some(crate::network_error::refused(
-        "Git LFS",
-        format!(
-            "The commits to push hold Git LFS pointers for {files} ({named}). {why}, and Simple Git Desktop can't put \
-             them into a remote that is a folder yet. So nothing was pushed. To go on, run “git lfs push {target}” \
-             and then “git push {target}” in a terminal."
-        ),
-    ))
 }
 
 fn failed(error: git2::Error) -> anyhow::Error {

@@ -453,6 +453,10 @@ fn unknown_branch_of(place: &str, admin: &Path, folder: Option<&Path>, why: &str
             (format!("worktree '{place}'"), "Repair it, or run 'git worktree prune' if its folder is gone.".to_string())
         }
     };
+    let way_out = match super::kept_modules::warning(admin).filter(|_| place != MAIN_PLACE) {
+        Some(warning) => format!("Repair it. {warning}"),
+        None => way_out,
+    };
     git_error(
         format!(
             "fatal: HEAD of the {name} cannot be read ({why}), so the branch it uses is not known; nothing was \
@@ -535,11 +539,34 @@ impl FilterCheck {
         order: ReadOrder,
     ) -> Result<FilterCheck> {
         let config = repo.config().and_then(|mut config| config.snapshot()).map_err(|e| super::fatal(&e))?;
+        FilterCheck::made(repo, &config, operation, system, xdg, order)
+    }
+
+    /// [`FilterCheck::new`] with the settings the caller has read for this step (never from before a hook ran).
+    pub(crate) fn with_settings(
+        git: &Git,
+        repo: &Repository,
+        settings: &Config,
+        operation: &str,
+        order: ReadOrder,
+    ) -> Result<FilterCheck> {
+        let locations = git.standard_attribute_locations().map_err(|decline| undecided(operation, &decline))?;
+        FilterCheck::made(repo, settings, operation, locations.system, locations.xdg, order)
+    }
+
+    fn made(
+        repo: &Repository,
+        settings: &Config,
+        operation: &str,
+        system: Option<PathBuf>,
+        xdg: Option<PathBuf>,
+        order: ReadOrder,
+    ) -> Result<FilterCheck> {
         let workdir = repo.workdir().ok_or_else(|| {
             unsupported_error(operation.to_string(), "the repository has no working folder".to_string())
         })?;
         let info = Some(repo.commondir().join("info").join("attributes"));
-        let sources = Sources::new(&config, system, xdg, info, workdir.to_path_buf(), IndexFallback::Use)
+        let sources = Sources::new(settings, system, xdg, info, workdir.to_path_buf(), IndexFallback::Use)
             .map_err(|decline| undecided(operation, &decline))?
             .with_order(order);
         Ok(FilterCheck { attributes: Attributes::new(sources), lfs_is_done: false })

@@ -2621,6 +2621,49 @@ pub(crate) fn parallel_sized<T: Sync, R: Send, S>(
     tick: &dyn Fn(),
     chunk: usize,
 ) -> Vec<Option<R>> {
+    parallel_lent(bytes, items, stop, None, init, work, tick, chunk)
+}
+
+/// The repository that a worker reads objects from: the caller's own, which only the calling thread can use, or one that was
+/// opened for a thread. It answers no question about a setting: those are read before, from the caller's.
+pub(crate) enum Reader<'a> {
+    Lent(&'a Repository),
+    Own(Box<Repository>),
+}
+
+impl Reader<'_> {
+    pub(crate) fn open(workdir: &Path) -> Option<Self> {
+        Repository::open(workdir).ok().map(|repo| Reader::Own(Box::new(repo)))
+    }
+}
+
+impl std::ops::Deref for Reader<'_> {
+    type Target = Repository;
+
+    fn deref(&self) -> &Repository {
+        match self {
+            Reader::Lent(repo) => repo,
+            Reader::Own(repo) => repo,
+        }
+    }
+}
+
+/// [`parallel_sized`] where the calling thread begins with what the caller has already (`lent`) and makes its own (`init`)
+/// only when the work looks as if it would pay for threads: they each need one, and its price is known only then.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parallel_lent<T: Sync, R: Send, S>(
+    bytes: u64,
+    items: &[T],
+    stop: &AtomicBool,
+    mut lent: Option<S>,
+    init: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, &T) -> R + Sync,
+    tick: &dyn Fn(),
+    chunk: usize,
+) -> Vec<Option<R>> {
+    if items.is_empty() {
+        return Vec::new();
+    }
     let mut out: Vec<Option<R>> = Vec::with_capacity(items.len());
     out.resize_with(items.len(), || None);
     let most = most_workers(items.len());
@@ -2630,9 +2673,11 @@ pub(crate) fn parallel_sized<T: Sync, R: Send, S>(
     let mut first_left = 0;
     if workers <= 1 {
         let begun = Instant::now();
-        let mut state = init();
+        let mut is_lent = lent.is_some();
+        let mut state = lent.take().unwrap_or_else(&init);
         let started = Instant::now();
-        let price = A_WORKERS_PRICE + (started - begun);
+        let mut price = A_WORKERS_PRICE + (started - begun);
+        let mut waited = Duration::ZERO;
         for (at, item) in items.iter().enumerate() {
             if stop.load(Ordering::Relaxed) {
                 return out;
@@ -2642,7 +2687,16 @@ pub(crate) fn parallel_sized<T: Sync, R: Send, S>(
             first_left = at + 1;
             let left = items.len() - first_left;
             if given.is_none() && left > 1 {
-                workers = worth(left, first_left, started.elapsed(), price).min(left).min(most);
+                let taken = started.elapsed() - waited;
+                workers = worth(left, first_left, taken, price).min(left).min(most);
+                if workers > 1 && is_lent {
+                    let begun = Instant::now();
+                    state = init();
+                    is_lent = false;
+                    waited = begun.elapsed();
+                    price += waited;
+                    workers = worth(left, first_left, taken, price).min(left).min(most);
+                }
                 if workers > 1 {
                     break;
                 }
@@ -3499,6 +3553,44 @@ mod in_place_tests {
         assert!(own == 0 && others > 1, "{own} by the caller, {others} workers");
         assert_eq!(who(0, 0, Duration::ZERO), (0, 0, true));
         assert_eq!(who(1 << 30, 1, Duration::ZERO), (1, 0, true));
+    }
+
+    /// What the caller lends stays on its thread; short work makes nothing of its own, and no work makes nothing at all.
+    #[test]
+    fn what_is_lent_is_used_by_the_caller_alone() {
+        use std::sync::atomic::AtomicUsize;
+        let caller = std::thread::current().id();
+        let run = |bytes, items: usize, one| {
+            let made = AtomicUsize::new(0);
+            let numbers: Vec<usize> = (0..items).collect();
+            let answers = parallel_lent(
+                bytes,
+                &numbers,
+                &AtomicBool::new(false),
+                Some("lent"),
+                || {
+                    made.fetch_add(1, Ordering::Relaxed);
+                    "own"
+                },
+                |state, _| {
+                    std::thread::sleep(one);
+                    (*state, std::thread::current().id())
+                },
+                &|| {},
+                1,
+            );
+            let answers: Vec<_> = answers.into_iter().map(Option::unwrap).collect();
+            assert!(answers.iter().all(|(state, thread)| *state == "own" || *thread == caller));
+            (answers.iter().filter(|(state, _)| *state == "lent").count(), made.into_inner())
+        };
+        assert_eq!(run(0, 0, Duration::ZERO), (0, 0));
+        assert_eq!(run(0, 5, Duration::ZERO), (5, 0));
+        assert_eq!(run(1 << 30, 1, Duration::ZERO), (1, 0));
+        if most_workers(90) > 1 {
+            let (lent, made) = run(0, 90, Duration::from_millis(5));
+            assert!((1..90).contains(&lent) && made > 2, "{lent} with what was lent, {made} made");
+            assert_eq!(run(90 * 10 * 1024 * 1024, 90, Duration::from_millis(1)).0, 0);
+        }
     }
 
     /// A stop while the caller is alone and one while the workers are busy: no further item is begun.

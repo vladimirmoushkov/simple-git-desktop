@@ -68,6 +68,8 @@ enum Act {
     /// `git submodule update`, with `--init` for the named ones.
     Submodules(&'static [&'static str]),
     LatestSubmodule(&'static str),
+    /// A submodule at this path, of the repository of this name beside both copies.
+    AddSubmodule(&'static str, &'static str),
     /// What a person does, in both copies; the words are for the printed run.
     #[allow(dead_code)]
     By(&'static str, fn(&Path)),
@@ -1232,6 +1234,127 @@ fn submodule_cases() -> Vec<Case> {
     ]
 }
 
+/// A repository `nest` beside the library, which has the library as its submodule.
+fn nest(d: &Path) {
+    let (lib, _) = library(d);
+    let nest = lib.with_file_name("nest");
+    if nest.exists() {
+        return;
+    }
+    std::fs::create_dir_all(&nest).unwrap();
+    git_ok(&nest, &["init", "-q", "--initial-branch=main"]);
+    git_ok(&nest, &["submodule", "--quiet", "add", lib.to_str().unwrap(), "inner"]);
+    commit_all(&nest, "nest", T0);
+}
+
+/// Inside as Git; where the path or `.gitmodules` is outside, Git fails after the clone and leaves it there, and the engine
+/// refuses before it.
+fn added_submodules() -> Vec<Case> {
+    let add = |path: &'static str| vec![AddSubmodule(path, "lib")];
+    vec![
+        case(
+            "in a cone",
+            sparse,
+            vec![add("in/new"), add("in/deep/new"), add("new"), add("out/new"), add("other/new")],
+        ),
+        case("in a narrow cone", |d| (sparse(d), patterns(d, true, NARROW)).1, vec![add("in/new"), add("in/deep/new")]),
+        case("with a submodule of its own", |d| (sparse(d), nest(d)).1, vec![vec![AddSubmodule("in/new", "nest")]]),
+        case(
+            "in a cone that names it",
+            |d| (sparse(d), patterns(d, true, "/*\n!/*/\n/in/\n/new/\n")).1,
+            vec![add("new")],
+        ),
+        case("by lines", |d| (sparse(d), patterns(d, false, "/*\n!/out/\n")).1, vec![add("in/new"), add("out/new")]),
+        // (the path is a folder to the lines, whatever its entry in the index is)
+        case("a line leaves the folder out", |d| (sparse(d), patterns(d, false, "/*\n!/new/\n")).1, vec![add("new")]),
+        case("a line leaves the name out", |d| (sparse(d), patterns(d, false, "/*\n!/new\n")).1, vec![add("new")]),
+        case("a line leaves its files out", |d| (sparse(d), patterns(d, false, "/*\n!/new/*\n")).1, vec![add("new")]),
+        case(
+            "a line names the folder",
+            |d| (sparse(d), patterns(d, false, "/.gitmodules\n/new/\n")).1,
+            vec![add("new")],
+        ),
+        case(
+            "a line names its files",
+            |d| (sparse(d), patterns(d, false, "/.gitmodules\n/new/*\n")).1,
+            vec![add("new")],
+        ),
+        case(".gitmodules is outside and there", |d| (sparse(d), patterns(d, false, "/in/\n")).1, vec![add("in/new")]),
+        case(
+            ".gitmodules is left out",
+            |d| {
+                sparse(d);
+                patterns(d, false, "/in/\n");
+                git_ok(d, &["read-tree", "-mu", "HEAD"]);
+            },
+            vec![add("in/new")],
+        ),
+    ]
+}
+
+/// What would be outside is refused before anything is downloaded, with the way out; when the patterns change during the
+/// clone, what was made is taken back.
+#[test]
+fn a_submodule_outside_is_refused_before_the_clone() {
+    for (name, before, during, path, words) in [
+        ("the folder", CONE, None, "out/new", "the folder 'out/new' is outside the sparse checkout"),
+        ("beside the cone's folders", CONE, None, "new", "the folder 'new' is outside the sparse checkout"),
+        (".gitmodules", "/in/\n", None, "in/new", "the file .gitmodules is outside the sparse checkout"),
+        (
+            "changed during the clone",
+            WIDE,
+            Some(CONE),
+            "out/new",
+            "the folder 'out/new' is outside the sparse checkout",
+        ),
+    ] {
+        let sb = Sandbox::new("sparse-submodule-outside");
+        let pair = empty_pair(&sb);
+        let d = &pair.native;
+        submodule_base(d);
+        sparse(d);
+        patterns(d, before != "/in/\n", before);
+        let standing = || (snapshot(d), disk(d), git_dir(d).join("modules/out/new").exists());
+        let was = standing();
+        let cloned = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (seen, file) = (cloned.clone(), git_dir(d).join("info/sparse-checkout"));
+        sgd_core::native_write::set_failpoint(Some(Box::new(move |step| {
+            if step == "submodule-add:placed" {
+                seen.set(true);
+                during.iter().for_each(|patterns| std::fs::write(&file, patterns).unwrap());
+            }
+            None
+        })));
+        let done = engine(d, &AddSubmodule(path, "lib"), START, None);
+        sgd_core::native_write::set_failpoint(None);
+        let error = done.expect_err(name);
+        assert!(error.contains(words), "{name}: {error}");
+        assert_eq!(error.contains("nothing was changed"), during.is_none(), "{name}: {error}");
+        assert_eq!(cloned.get(), during.is_some(), "{name}: cloned");
+        assert_eq!(standing(), was, "{name}");
+    }
+}
+
+/// An `includeIf` that holds for the new worktree alone can give it other rules than those that were read: it is taken back.
+#[test]
+fn a_worktree_that_a_condition_gives_other_rules_is_taken_back() {
+    let sb = Sandbox::new("sparse-worktree-condition");
+    let pair = empty_pair(&sb);
+    let d = &pair.native;
+    plain_base(d);
+    sparse(d);
+    let more = beside(d, "more");
+    std::fs::write(&more, "[core]\n\tsparseCheckout = false\n").unwrap();
+    git_ok(d, &["config", "includeIf.gitdir:**/worktrees/wt.path", more.to_str().unwrap()]);
+    let was = snapshot(d);
+    let made =
+        native_dated(START).add_worktree(&location(d), &beside(d, "wt"), "fresh", Some("HEAD"), None, &Cancel::new());
+    let error = format!("{:#}", made.expect_err("other rules"));
+    assert!(error.contains("other rules for its sparse checkout"), "{error}");
+    assert!(!beside(d, "wt").exists() && !git_dir(d).join("worktrees/wt").exists());
+    assert_eq!(snapshot(d), was);
+}
+
 /// `.gitmodules` is outside the patterns and not on the disk: Git reads it from the index.
 fn left_out_gitmodules() -> Vec<Case> {
     vec![case(
@@ -1594,6 +1717,10 @@ fn git_act(d: &Path, act: &Act, time: i64) -> Out {
         Submodules([]) => git(&["submodule", "update", "--recursive"]),
         Submodules(paths) => git(&[&["submodule", "update", "--init", "--recursive", "--"], *paths].concat()),
         LatestSubmodule(path) => git(&["submodule", "update", "--remote", "--", path]),
+        AddSubmodule(path, from) => {
+            let from = library(d).0.with_file_name(from);
+            git(&["submodule", "add", "--", from.to_str().unwrap(), path])
+        }
         By(_, change) => {
             change(d);
             Out { code: 0, stdout: String::new(), stderr: String::new() }
@@ -1649,6 +1776,10 @@ fn engine(d: &Path, act: &Act, time: i64, _: Option<&str>) -> Result<Vec<String>
             git.initialize_submodules(&at, &paths, None, &cancel).map(nothing_left_out)
         }
         LatestSubmodule(path) => git.check_out_latest_submodule(&at, path, None, &cancel).map(nothing_left_out),
+        AddSubmodule(path, from) => {
+            let from = library(d).0.with_file_name(from);
+            git.add_submodule(&at, from.to_str().unwrap(), path, None, None, &cancel).map(nothing_left_out)
+        }
         By(_, change) => {
             change(d);
             Ok(())
@@ -2187,8 +2318,8 @@ twins![
         2,
         left_out_gitmodules_can_be_met,
         a_left_out_gitmodules_is_read_from_the_index,
-        "waits for .gitmodules read from the index when it is not on the disk"
     ),
+    (added_submodules, submodule_base, 18, added_submodules_can_be_met, a_submodule_added_ends_as_gits),
     (
         switch_with_submodules,
         submodule_base,

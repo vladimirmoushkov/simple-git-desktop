@@ -12,7 +12,7 @@ use crate::native_write::config_text;
 use crate::network_auth::origin_of;
 use crate::network_conn::anonymize_url;
 use crate::network_error::refused;
-use crate::network_policy::is_ssh;
+use crate::network_policy::{is_ssh, local_path};
 use crate::transport::Url;
 use anyhow::Result;
 use git2::Config;
@@ -61,6 +61,47 @@ pub(crate) fn of(config: &Config, lfsconfig: Option<&[u8]>, remote: &str, remote
     }
 }
 
+/// `url` as the person's `insteadOf`, and `pushInsteadOf` for a push, make it.
+fn rewritten(way: Way, config: &Config, url: &str) -> Result<String> {
+    match way {
+        Way::Down => crate::network_native::instead_of(config, url).refused(),
+        Way::Up => crate::network_native::push_instead_of(config, url).refused(),
+    }
+}
+
+/// Where the large files of a remote are.
+#[derive(Debug)]
+pub(crate) enum Place {
+    Server(Endpoint),
+    /// The address of a folder, a path or `file://`: the remote's own, or one that the person's settings name. One that only
+    /// the repository's `.lfsconfig` names is refused: on Windows it can be another computer, which would get a sign-in.
+    Folder(String),
+}
+
+/// The place for `remote`, whose address (after `insteadOf`, and `pushInsteadOf` for a push) is `remote_url`. None: it has none, and no setting names one.
+pub(crate) fn place(
+    way: Way,
+    config: &Config,
+    lfsconfig: Option<&[u8]>,
+    remote: &str,
+    remote_url: Option<&str>,
+) -> Result<Option<Place>> {
+    let folder = match setting_for(way, config, lfsconfig, remote)? {
+        Some((_, value, Named::ByThePerson)) => Some(rewritten(way, config, &value)?),
+        Some((.., Named::ByTheRepository)) => None,
+        None => remote_url.map(String::from),
+    };
+    if let Some(folder) = folder.filter(|address| !address.is_empty() && local_path(address).is_some()) {
+        return Ok(Some(Place::Folder(folder)));
+    }
+    let endpoint = match remote_url {
+        Some(url) if matches!(way, Way::Up) => for_push(config, lfsconfig, remote, url)?,
+        Some(url) => Some(of(config, lfsconfig, remote, url)?),
+        None => named(config, lfsconfig, remote, None)?,
+    };
+    Ok(endpoint.map(Place::Server))
+}
+
 /// The server that `lfs.url` or `remote.<name>.lfsurl` names. None: neither is set. `remote_url` is None where no remote has
 /// an address: git-lfs goes by these settings all the same. An address of the `.lfsconfig` is then always a stranger's.
 pub(crate) fn named(
@@ -75,17 +116,42 @@ pub(crate) fn named(
 /// The server that gets the large files of a push to `address`, which is `remote`'s after `pushInsteadOf` and `insteadOf`.
 /// None: that is a folder, and no setting names a server. (Measured with the pushes of git-lfs 3.8.1; the tests have the
 /// table: `lfs.url` counts before `remote.<name>.lfspushurl`.)
-pub(crate) fn for_push(
-    config: &Config,
-    lfsconfig: Option<&[u8]>,
-    remote: &str,
-    address: &str,
-) -> Result<Option<Endpoint>> {
+fn for_push(config: &Config, lfsconfig: Option<&[u8]>, remote: &str, address: &str) -> Result<Option<Endpoint>> {
     if let Some(endpoint) = named_for(Way::Up, config, lfsconfig, remote, Some(address))? {
         return Ok(Some(endpoint));
     }
     let is_folder = !is_ssh(address) && Url::parse(address).is_none_or(|url| url.scheme == "file");
     if is_folder { Ok(None) } else { made_of(address).map(Some) }
+}
+
+/// The setting that counts, its value, and whose it is.
+fn setting_for(
+    way: Way,
+    config: &Config,
+    lfsconfig: Option<&[u8]>,
+    remote: &str,
+) -> Result<Option<(String, String, Named)>> {
+    let of_remote = format!("remote.{remote}.lfsurl");
+    let of_remote_for_a_push = format!("remote.{remote}.lfspushurl");
+    let keys = match way {
+        Way::Down => vec!["lfs.url", of_remote.as_str()],
+        Way::Up => vec!["lfs.pushurl", "lfs.url", of_remote_for_a_push.as_str(), of_remote.as_str()],
+    };
+    for key in keys.into_iter().map(String::from) {
+        if let Some(value) = config_value::text(config, &key).refused()? {
+            return Ok(Some((key, value, Named::ByThePerson)));
+        }
+        // (git-lfs takes this one from no `.lfsconfig` either)
+        let lfsconfig = lfsconfig.filter(|_| key != of_remote_for_a_push);
+        let of_repository = lfsconfig.map(|text| config_text::value_of(text, &key)).transpose();
+        let of_repository = of_repository.map_err(|reason| {
+            refused(FILE, format!("The repository's {FILE} can't be read ({reason}), so it is not known where its large files are. Nothing was sent."))
+        })?;
+        if let Some(value) = of_repository.flatten() {
+            return Ok(Some((key, value, Named::ByTheRepository)));
+        }
+    }
+    Ok(None)
 }
 
 fn named_for(
@@ -97,31 +163,8 @@ fn named_for(
 ) -> Result<Option<Endpoint>> {
     let of_remote = format!("remote.{remote}.lfsurl");
     let of_remote_for_a_push = format!("remote.{remote}.lfspushurl");
-    let keys = match way {
-        Way::Down => vec!["lfs.url", of_remote.as_str()],
-        Way::Up => vec!["lfs.pushurl", "lfs.url", of_remote_for_a_push.as_str(), of_remote.as_str()],
-    };
-    let rewritten = |url: &str| match way {
-        Way::Down => crate::network_native::instead_of(config, url).refused(),
-        Way::Up => crate::network_native::push_instead_of(config, url).refused(),
-    };
-    let mut named = None;
-    for key in keys.into_iter().map(String::from) {
-        if let Some(value) = config_value::text(config, &key).refused()? {
-            named = Some((key, value, Named::ByThePerson));
-            break;
-        }
-        // (git-lfs takes this one from no `.lfsconfig` either)
-        let lfsconfig = lfsconfig.filter(|_| key != of_remote_for_a_push);
-        let of_repository = lfsconfig.map(|text| config_text::value_of(text, &key)).transpose();
-        let of_repository = of_repository.map_err(|reason| {
-            refused(FILE, format!("The repository's {FILE} can't be read ({reason}), so it is not known where its large files are. Nothing was sent."))
-        })?;
-        if let Some(value) = of_repository.flatten() {
-            named = Some((key, value, Named::ByTheRepository));
-            break;
-        }
-    }
+    let rewritten = |url: &str| rewritten(way, config, url);
+    let named = setting_for(way, config, lfsconfig, remote)?;
     let Some((key, value, by)) = named else { return Ok(None) };
     let setting = if by == Named::ByTheRepository { format!("{key} in {FILE}") } else { key };
     // (a message shows this address, and a person may copy it from there: what it shows has to be what it is)
@@ -135,6 +178,16 @@ fn named_for(
         ));
     }
     let address = rewritten(&value)?;
+    if by == Named::ByTheRepository && Url::parse(&address).is_some_and(|url| url.scheme == "file") {
+        return Err(refused(
+            setting.clone(),
+            format!(
+                "{setting} is {}, a folder. Simple Git Desktop takes no large files from a folder that only the repository \
+                 names. Nothing was read. If you trust it, set lfs.url in your own configuration.",
+                anonymize_url(&value)
+            ),
+        ));
+    }
     let mut endpoint = if is_ssh(&address) && by == Named::ByThePerson {
         made_of(&address)?
     } else {
@@ -399,6 +452,55 @@ mod tests {
         }
         assert!(alone("file:///tmp/x").is_err() && alone("ssh://git@c.example/x").is_err());
         assert!(named(&none, None, "origin", None).unwrap().is_none());
+    }
+
+    /// A repository names no folder: neither here nor on another computer. That is known from the text alone.
+    #[test]
+    fn no_spelling_of_a_folder_is_taken_from_the_repository() {
+        let none = config("folder-none", &[]);
+        for spelling in [
+            r"\\\\server\\share\\lfs",
+            "//server/share/lfs",
+            "file://server/share/lfs",
+            "file:////server/share/lfs",
+            "file:///srv/lfs",
+            "FILE:///srv/lfs",
+            "C:/lfs",
+            r"C:\\lfs",
+            "c:lfs",
+            "file:///C:/lfs",
+            "/srv/lfs",
+            "../lfs",
+            "./lfs",
+            "lfs",
+            ".",
+            "~/lfs",
+            "~other/lfs",
+            r"..\\lfs",
+            r"\\\\?\\C:\\lfs",
+            r"\\\\.\\pipe\\lfs",
+        ] {
+            for key in ["[lfs]\n\turl", "[remote \"origin\"]\n\tlfsurl"] {
+                let text = format!("{key} = {spelling}\n");
+                for (way, remote) in [Way::Down, Way::Up]
+                    .into_iter()
+                    .flat_map(|way| [Some(REMOTE), Some("/srv/r.git"), None].map(|remote| (way, remote)))
+                {
+                    if matches!(way, Way::Up) && remote.is_none() {
+                        continue;
+                    }
+                    let place = place(way, &none, Some(text.as_bytes()), "origin", remote);
+                    let error = format!("{:#}", place.expect_err(spelling));
+                    assert!(error.contains(".lfsconfig"), "{spelling}: {error}");
+                }
+            }
+        }
+        // the person's own setting may
+        for (way, folder) in [(Way::Down, "file:///srv/lfs"), (Way::Up, "../lfs")] {
+            let own = config("folder-own", &[("lfs.url", folder)]);
+            let found = place(way, &own, None, "origin", Some(REMOTE)).unwrap();
+            assert!(matches!(found, Some(Place::Folder(address)) if address == folder), "{folder}");
+        }
     }
 
     /// The order of the settings is compared with git-lfs in `native_lfs_upload.rs`; here is what needs no server.

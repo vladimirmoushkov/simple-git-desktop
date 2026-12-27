@@ -996,9 +996,19 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             deletes.retain(|name| name.is_ascii() || !crate::same_names::both_accents() || !is_planned(name));
             // (one that cannot be read stops the fetch before anything is written; Git deletes none then, either)
             deletes.iter().try_for_each(|name| current.id(name).map(drop))?;
-            deletes
+            // (the exact name's: the disk can answer with the file of another one)
+            let mut were = HashMap::new();
+            if !deletes.is_empty() {
+                let mut here = crate::ref_store::own_names::ExactValues::read(&self.repo)?;
+                for name in &deletes {
+                    if let Some(id) = here.id(name)? {
+                        were.insert(name.clone(), id);
+                    }
+                }
+            }
+            network_refs::Pruned { names: deletes, were }
         } else {
-            Vec::new()
+            network_refs::Pruned::default()
         };
         let label = self.action.clone().unwrap_or_else(|| format!("fetch {}", config_value::shown_address(&name)));
         // what FETCH_HEAD gets, in the order Git writes it and updates the references
@@ -1075,6 +1085,10 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                 }
             }
         };
+        if let Some(text) = &applied.note {
+            self.report(Progress { detail: Some(format!("warning: {text}")), ..Progress::phase("Fetching", true) });
+            self.notices.borrow_mut().push(text.clone());
+        }
         if !applied.unkept.is_empty() {
             let text = format!(
                 "{} not kept, because another one whose name differs only in {} already has the file: {}.",
@@ -1611,20 +1625,12 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                     }
                 }
                 // Git LFS: pointers go out only when something uploads their content
-                if let Some(why) = crate::lfs::hook::missing(self.git, &self.repo, &hooks.borrow()) {
+                if crate::lfs::hook::missing(self.git, &self.repo, &hooks.borrow()).is_some() {
                     let values: Vec<(Oid, Oid)> = updates.iter().map(|update| (update.src(), update.dst())).collect();
                     let error = match crate::lfs::outgoing::pointers(&self.repo, remote_name, &values, self.cancel) {
                         // (nothing but the pointers of the new commits was read so far, and mostly there are none)
                         Ok(found) if found.is_empty() => None,
                         Ok(found) => {
-                            let branch = updates
-                                .iter()
-                                .find_map(|update| update.dst_refname().ok()?.strip_prefix("refs/heads/"));
-                            let target = format!(
-                                "{} {}",
-                                config_value::shown_address(remote_name),
-                                branch.unwrap_or("<branch>")
-                            );
                             let moved = || updates.iter().filter(|update| !update.dst().is_zero());
                             let reference = moved().find_map(|update| update.dst_refname().ok());
                             let tip = moved().map(|update| self.commit_of(update.dst())).next();
@@ -1635,12 +1641,7 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                                 reference,
                             };
                             let (repo, config) = (&self.repo, &self.config);
-                            match uploads.look(self.git, repo, config, found.clone(), &pushes, self.cancel) {
-                                Ok(true) => None,
-                                // (a folder: git-lfs copies them there, which is not done here yet)
-                                Ok(false) => crate::lfs::outgoing::refusal(&found, why, &target),
-                                Err(error) => Some(error),
-                            }
+                            uploads.look(self.git, repo, config, found, &pushes, self.cancel).err()
                         }
                         Err(error) => Some(error),
                     };

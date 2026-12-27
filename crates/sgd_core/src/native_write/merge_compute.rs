@@ -54,6 +54,7 @@ mod moved_names;
 
 use super::checkout_guards::Change;
 use super::merge_state::Labels;
+use crate::Cancel;
 use crate::native_patch::attributes::{Attributes, NoIndex, Setting};
 use anyhow::Result;
 use git2::{Delta, DiffFindOptions, DiffOptions, Index, MergeFileOptions, MergeOptions, Oid, Repository, Tree};
@@ -816,7 +817,7 @@ pub(super) enum BuiltIn {
 }
 
 impl BuiltIn {
-    /// merge-ll.c, `find_ll_merge_driver`.
+    /// What the `merge` attribute says of it, and `merge.default` where it says nothing.
     fn of(setting: &Setting, default: Option<&[u8]>) -> BuiltIn {
         let name = match setting {
             Setting::Set => return BuiltIn::Text,
@@ -1212,7 +1213,7 @@ fn changed_in(
     below
 }
 
-/// The mode Git reads for an entry of a tree (tree-walk.c, `decode_tree_entry`): an early Git wrote others for files.
+/// The mode Git reads for an entry of a tree: an early Git wrote others for files.
 fn as_git_reads(mode: u32) -> u32 {
     match mode & 0o170000 {
         0o100000 if mode & 0o100 != 0 => 0o100755,
@@ -2343,7 +2344,17 @@ fn entries_of(index: &Index) -> Vec<MergedEntry> {
 
 /// Merges `theirs` into `ours` in memory. The outer error is a failure of the repository; the inner one is a refusal.
 pub fn compute(repo: &Repository, ours: Oid, theirs: Oid) -> Result<std::result::Result<Computed, Refusal>> {
-    compute_inner(repo, None, ours, theirs, &[], Route::configured())
+    compute_unless(repo, ours, theirs, &Cancel::new())
+}
+
+/// [`compute`], which ends with an error when it is cancelled between the merges of merge bases.
+pub(super) fn compute_unless(
+    repo: &Repository,
+    ours: Oid,
+    theirs: Oid,
+    cancel: &Cancel,
+) -> Result<std::result::Result<Computed, Refusal>> {
+    compute_inner(repo, None, ours, theirs, &[], Route::configured(), cancel)
 }
 
 /// [`compute`] with the merge base given instead of found (`git merge-tree --write-tree --merge-base=<base>`): the same
@@ -2355,7 +2366,7 @@ pub fn compute_with_base(
     ours: Oid,
     theirs: Oid,
 ) -> Result<std::result::Result<Computed, Refusal>> {
-    compute_inner(repo, Some(base), ours, theirs, &[], Route::configured())
+    compute_inner(repo, Some(base), ours, theirs, &[], Route::configured(), &Cancel::new())
 }
 
 /// [`compute`] (or, with `base`, [`compute_with_base`]) by the route given: for the comparison of the two routes.
@@ -2367,7 +2378,7 @@ pub fn compute_by(
     theirs: Oid,
     route: Route,
 ) -> Result<std::result::Result<Computed, Refusal>> {
-    compute_inner(repo, base, ours, theirs, &[], route)
+    compute_inner(repo, base, ours, theirs, &[], route, &Cancel::new())
 }
 
 /// [`compute`] without the rules named in `skip`: for measuring, in the generated comparison, what each rule costs and
@@ -2379,7 +2390,7 @@ pub fn compute_without(
     theirs: Oid,
     skip: &[&str],
 ) -> Result<std::result::Result<Computed, Refusal>> {
-    compute_inner(repo, None, ours, theirs, skip, Route::configured())
+    compute_inner(repo, None, ours, theirs, skip, Route::configured(), &Cancel::new())
 }
 
 fn compute_inner(
@@ -2389,6 +2400,7 @@ fn compute_inner(
     theirs: Oid,
     skip: &[&str],
     route: Route,
+    cancel: &Cancel,
 ) -> Result<std::result::Result<Computed, Refusal>> {
     let bases = match given_base {
         Some(base) => vec![base],
@@ -2398,10 +2410,12 @@ fn compute_inner(
     let base = match bases.as_slice() {
         [] => return Ok(refuse("unrelated", "the two histories have no commit in common")),
         [one] => tree(*one)?,
-        several => match merged_bases(repo, several, [&Tip::Commit(ours), &Tip::Commit(theirs)], 1, skip, route)? {
-            Ok(tree) => tree,
-            Err(refusal) => return Ok(Err(refusal)),
-        },
+        several => {
+            match merged_bases(repo, several, [&Tip::Commit(ours), &Tip::Commit(theirs)], skip, route, cancel)? {
+                Ok(tree) => tree,
+                Err(refusal) => return Ok(Err(refusal)),
+            }
+        }
     };
     let mut answer = compute_trees(repo, bases, [&base, &tree(ours)?, &tree(theirs)?], skip, route)?;
     if let Ok(computed) = &mut answer {
@@ -2420,40 +2434,164 @@ fn merge_bases(repo: &Repository, commits: &[Oid]) -> Result<Vec<Oid>> {
 }
 
 /// The one tree several merge bases are merged into before the two sides are merged over it: the first two over their
-/// own merge base, that result with the third, and so on; a base that is not one commit is made the same way. Where the
-/// text of a file conflicts, the merge goes on with the markers in it; another conflict is refused (see
-/// [`conflicting_bases`]). `depth` counts the levels, from 1.
+/// own merge base, that result with the third, and so on; a base that is not one commit is made the same way, a level
+/// below. Where the text of a file conflicts, the merge goes on with the markers in it; another conflict is refused (see
+/// [`conflicting_bases`]).
 ///
 /// The bases are taken in the order [`orders_of_bases`] gives. Where it gives several, each must lead to the same tree,
 /// or the merge is refused: the order can show in the result, which has to be that of `git merge` (test
 /// `bases_of_one_date_are_merged_in_gits_order_or_refused`).
+///
+/// The levels are a list and not calls: histories can be merged into each other many times, and a thread's stack is small
+/// (test `histories_merged_into_each_other_many_times_are_merged_on_a_small_stack`).
 fn merged_bases<'r>(
     repo: &'r Repository,
     bases: &[Oid],
     tips: [&Tip; 2],
-    depth: u16,
     skip: &[&str],
     route: Route,
+    cancel: &Cancel,
 ) -> Result<std::result::Result<Tree<'r>, Refusal>> {
-    let ordered = |detail: &str| {
-        Ok(refuse(
-            "criss-cross: order of the bases",
-            format!("they were merged into each other before, in commits of the same second, and {detail}"),
-        ))
-    };
-    let Some(orders) = orders_of_bases(repo, bases, tips)? else { return ordered("there are too many of those") };
-    let mut found: Option<Tree<'r>> = None;
-    for order in &orders {
-        let tree = match merged_in_order(repo, order, depth, skip, route)? {
-            Ok(tree) => tree,
-            refused => return Ok(refused),
-        };
-        if found.as_ref().is_some_and(|other| other.id() != tree.id()) {
-            return ordered("the result depends on which of them comes first");
-        }
-        found = Some(tree);
+    let mut levels = Vec::new();
+    match Level::new(repo, bases, tips)? {
+        Ok(level) => levels.push(level),
+        Err(refusal) => return Ok(Err(refusal)),
     }
-    found.map(Ok).ok_or_else(|| anyhow::anyhow!("no order of the merge bases"))
+    // the base of the merge that the last level waits for
+    let mut base: Option<Tree<'r>> = None;
+    loop {
+        super::failpoint("merge:bases")?;
+        cancel.check()?;
+        let depth = levels.len();
+        let Some(level) = levels.last_mut() else {
+            return base.map(Ok).ok_or_else(|| anyhow::anyhow!("no merge bases"));
+        };
+        if let Some(base) = base.take()
+            && let Err(refusal) = level.merge_next(repo, &base, depth, skip, route)?
+        {
+            return Ok(Err(refusal));
+        }
+        if let Some(next) = level.orders[level.turn].get(level.done.len()).copied() {
+            level.below = merge_bases(repo, &[&[next][..], &level.done].concat())?;
+            match level.below.as_slice() {
+                [] => {
+                    return Ok(refuse(
+                        "criss-cross: bases conflict",
+                        "they were merged into each other before, and those merges have no commit in common",
+                    ));
+                }
+                [one] => base = Some(tree_of(repo, *one)?),
+                several => {
+                    let below = Level::new(repo, several, [&level.made, &Tip::Commit(next)])?;
+                    match below {
+                        Ok(below) => levels.push(below),
+                        Err(refusal) => return Ok(Err(refusal)),
+                    }
+                }
+            }
+            continue;
+        }
+        // the bases are merged in this order
+        if level.found.as_ref().is_some_and(|other| other.id() != level.merged.id()) {
+            return Ok(no_one_order("the result depends on which of them comes first"));
+        }
+        level.turn += 1;
+        if let Some(order) = level.orders.get(level.turn) {
+            let first = order[0];
+            level.found = Some(std::mem::replace(&mut level.merged, tree_of(repo, first)?));
+            (level.done, level.made) = (vec![first], Tip::Commit(first));
+            continue;
+        }
+        base = levels.pop().map(|level| level.merged);
+    }
+}
+
+/// The most levels of merge bases below which a conflict is marked: the markers grow by two with each, and their length is a
+/// number of 16 bits. (Clean merges have any number of levels.)
+const MOST_MARKED_LEVELS: usize = 30_000;
+
+fn tree_of(repo: &Repository, commit: Oid) -> Result<Tree<'_>> {
+    Ok(repo.find_commit(commit)?.tree()?)
+}
+
+fn no_one_order<T>(detail: &str) -> std::result::Result<T, Refusal> {
+    refuse(
+        "criss-cross: order of the bases",
+        format!("they were merged into each other before, in commits of the same second, and {detail}"),
+    )
+}
+
+/// Several merge bases while they are merged into one tree.
+struct Level<'r> {
+    orders: Vec<Vec<Oid>>,
+    /// The order they are merged in now, and what the one before gave.
+    turn: usize,
+    found: Option<Tree<'r>>,
+    /// Those that are merged in this order, their tree, and what stands for their merge.
+    done: Vec<Oid>,
+    merged: Tree<'r>,
+    made: Tip,
+    /// The merge bases of those and the next one.
+    below: Vec<Oid>,
+}
+
+impl<'r> Level<'r> {
+    fn new(repo: &'r Repository, bases: &[Oid], tips: [&Tip; 2]) -> Result<std::result::Result<Self, Refusal>> {
+        let Some(orders) = orders_of_bases(repo, bases, tips)? else {
+            return Ok(no_one_order("there are too many of those"));
+        };
+        let first = *orders.first().and_then(|order| order.first()).ok_or_else(|| anyhow::anyhow!("no merge bases"))?;
+        let (merged, made) = (tree_of(repo, first)?, Tip::Commit(first));
+        Ok(Ok(Level { orders, turn: 0, found: None, done: vec![first], merged, made, below: Vec::new() }))
+    }
+
+    /// Merges the next one over `base`. `depth` counts the levels, from 1.
+    fn merge_next(
+        &mut self,
+        repo: &'r Repository,
+        base: &Tree<'r>,
+        depth: usize,
+        skip: &[&str],
+        route: Route,
+    ) -> Result<std::result::Result<(), Refusal>> {
+        let next = self.orders[self.turn][self.done.len()];
+        let below = std::mem::take(&mut self.below);
+        let answer = compute_trees(repo, below, [base, &self.merged, &tree_of(repo, next)?], skip, route)?;
+        let made_tree = match answer {
+            Ok(computed) if computed.is_clean() => match computed.write_tree(repo) {
+                Ok(written) => written,
+                Err(error) if error.is::<BothNames>() => {
+                    return Ok(refuse("criss-cross: a file and a folder", format!("of the bases' own merge, {error}")));
+                }
+                Err(error) => return Err(error),
+            },
+            Ok(_) if depth > MOST_MARKED_LEVELS => {
+                return Ok(refuse(
+                    "criss-cross: too many levels",
+                    format!(
+                        "they were merged into each other before, more than {MOST_MARKED_LEVELS} times in a row, and conflict \
+                         there"
+                    ),
+                ));
+            }
+            Ok(computed) => match conflicting_bases(repo, &computed, depth as u16)? {
+                Ok(tree) => tree,
+                Err(refusal) => return Ok(Err(refusal)),
+            },
+            Err(Refusal { reason, detail, advice }) => {
+                const BEFORE: &str = "they were merged into each other before, and in those merges";
+                let detail = match detail.starts_with(BEFORE) {
+                    true => detail,
+                    false => format!("{BEFORE} {detail}"),
+                };
+                return Ok(Err(Refusal { reason, detail, advice }));
+            }
+        };
+        self.merged = repo.find_tree(made_tree)?;
+        self.done.push(next);
+        self.made = Tip::merged(std::mem::replace(&mut self.made, Tip::Commit(next)), Tip::Commit(next));
+        Ok(Ok(()))
+    }
 }
 
 /// The orders in which Git may take `bases`: by commit date, oldest first
@@ -2490,7 +2628,45 @@ const READABLE_DATES: std::ops::Range<i64> = 1..1 << 34;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum Tip {
     Commit(Oid),
-    Merged(std::rc::Rc<[Tip; 2]>),
+    Merged(std::rc::Rc<StandIn>),
+}
+
+impl Tip {
+    fn merged(ours: Tip, theirs: Tip) -> Tip {
+        Tip::Merged(std::rc::Rc::new(StandIn(vec![ours, theirs])))
+    }
+}
+
+/// The parents of a merge that is not written. Each one is only itself, as a commit of its own would be. (One can lead to
+/// another, and that to a third, as many as there are bases: nothing here goes through them by calls.)
+#[derive(Debug)]
+pub(super) struct StandIn(pub(super) Vec<Tip>);
+
+impl PartialEq for StandIn {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for StandIn {}
+
+impl std::hash::Hash for StandIn {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::from_ref(self).hash(state);
+    }
+}
+
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        let mut left = std::mem::take(&mut self.0);
+        while let Some(tip) = left.pop() {
+            if let Tip::Merged(parents) = tip
+                && let Some(mut last) = std::rc::Rc::into_inner(parents)
+            {
+                left.append(&mut last.0);
+            }
+        }
+    }
 }
 
 /// Whether a commit-graph is there that Git may read: in the repository or in one it borrows objects from.
@@ -2537,63 +2713,6 @@ fn orders_by_date(mut dated: Vec<(i64, Oid)>) -> Option<Vec<Vec<Oid>>> {
         }
     }
     Some(orders)
-}
-
-/// [`merged_bases`] in the order given.
-fn merged_in_order<'r>(
-    repo: &'r Repository,
-    order: &[Oid],
-    depth: u16,
-    skip: &[&str],
-    route: Route,
-) -> Result<std::result::Result<Tree<'r>, Refusal>> {
-    let tree = |commit: Oid| -> Result<Tree<'r>> { Ok(repo.find_commit(commit)?.tree()?) };
-    let mut done = vec![order[0]];
-    let mut made = Tip::Commit(order[0]);
-    let mut merged = tree(order[0])?;
-    for next in &order[1..] {
-        let tip = Tip::Commit(*next);
-        let below = merge_bases(repo, &[&[*next][..], &done].concat())?;
-        let base = match below.as_slice() {
-            [] => {
-                return Ok(refuse(
-                    "criss-cross: bases conflict",
-                    "they were merged into each other before, and those merges have no commit in common",
-                ));
-            }
-            [one] => tree(*one)?,
-            several => match merged_bases(repo, several, [&made, &tip], depth + 1, skip, route)? {
-                Ok(tree) => tree,
-                refused => return Ok(refused),
-            },
-        };
-        let answer = compute_trees(repo, below, [&base, &merged, &tree(*next)?], skip, route)?;
-        let made_tree = match answer {
-            Ok(computed) if computed.is_clean() => match computed.write_tree(repo) {
-                Ok(written) => written,
-                Err(error) if error.is::<BothNames>() => {
-                    return Ok(refuse("criss-cross: a file and a folder", format!("of the bases' own merge, {error}")));
-                }
-                Err(error) => return Err(error),
-            },
-            Ok(computed) => match conflicting_bases(repo, &computed, depth)? {
-                Ok(tree) => tree,
-                Err(refusal) => return Ok(Err(refusal)),
-            },
-            Err(Refusal { reason, detail, advice }) => {
-                const BEFORE: &str = "they were merged into each other before, and in those merges";
-                let detail = match detail.starts_with(BEFORE) {
-                    true => detail,
-                    false => format!("{BEFORE} {detail}"),
-                };
-                return Ok(Err(Refusal { reason, detail, advice }));
-            }
-        };
-        merged = repo.find_tree(made_tree)?;
-        done.push(*next);
-        made = Tip::Merged(std::rc::Rc::new([made, tip]));
-    }
-    Ok(Ok(merged))
 }
 
 /// The tree of a merge of two merge bases that conflicts, `depth` levels below the merge asked for: each conflicting file

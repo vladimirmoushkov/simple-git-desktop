@@ -9,6 +9,7 @@ use gpui::{AppContext as _, Context};
 use sgd_core::{AuthenticationProfiles, Cancel, Git, GitAuthentication, Progress, RemoteRewrite, RepositoryLocation};
 
 use super::header_actions::{CHECKOUT_CHANGED, HeaderActions, parts};
+use super::header_actions_branches::noted;
 use super::header_dialogs::{PublishDialog, RewriteRemoteDialog};
 use super::sync_rules::longest_remote;
 use crate::operations::{Beside, Download, OperationError, OperationOptions};
@@ -35,6 +36,8 @@ impl SyncTransport {
 type Work = Arc<
     dyn Fn(&Git, &RepositoryLocation, &SyncTransport, &dyn Fn(Progress), &Cancel) -> anyhow::Result<()> + Send + Sync,
 >;
+
+type PushNotes = Arc<std::sync::Mutex<Vec<String>>>;
 
 /// Which of the three transfers runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +222,22 @@ impl HeaderActions {
         .detach();
     }
 
+    /// What a push has to say beside its result: large files that went without their content.
+    fn say_push_notes(task: gpui::Task<bool>, notes: PushNotes, done: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            if !task.await {
+                return;
+            }
+            let notes = std::mem::take(&mut *notes.lock().expect("the notes are not poisoned"));
+            if notes.is_empty() {
+                return;
+            }
+            let text = noted(&done, &notes);
+            this.update(cx, |this, cx| this.show_shortened(&text, Some("Some LFS files not sent".into()), cx)).ok();
+        })
+        .detach();
+    }
+
     /// Push, or Publish for a branch without an upstream: choose the remote (origin or the first one), push and track
     /// it. Cancellable to the end: once a part was sent the message says that it may have arrived. With no remote it goes to
     /// "Add remote…" instead of pointing to a terminal (inconsistency 21).
@@ -228,19 +247,24 @@ impl HeaderActions {
         if let Some(upstream) = session.status.upstream.clone() {
             let remote = self.remote_of(&session, &upstream);
             let pushed = branch.clone();
-            self.run_transport(
+            let notes: PushNotes = Arc::default();
+            let sink = notes.clone();
+            let task = self.run_transport(
                 &session,
                 remote,
                 format!("Pushing {branch}…"),
                 format!("Pushing {branch}"),
                 Arc::new(move |git, location, transport, progress, cancel| {
-                    git.push_with_progress(location, &pushed, None, Some(progress), cancel, Some(&transport.profiles))
+                    let profiles = Some(&transport.profiles);
+                    *sink.lock().expect("the notes are not poisoned") =
+                        git.push_noticing(location, &pushed, None, Some(progress), cancel, profiles)?;
+                    Ok(())
                 }),
                 "Push completed".into(),
                 Transport::Push,
                 cx,
-            )
-            .detach();
+            );
+            Self::say_push_notes(task, notes, "Push completed".into(), cx);
             return;
         }
         let common = session.location.common_directory.to_string_lossy().into_owned();
@@ -294,26 +318,25 @@ impl HeaderActions {
                 }
                 let pushed = branch.clone();
                 let target = remote.clone();
-                this.run_transport(
+                let notes: PushNotes = Arc::default();
+                let sink = notes.clone();
+                let done = format!("Published {branch} to {remote}");
+                let task = this.run_transport(
                     &session,
                     Some(remote.clone()),
                     format!("Publishing {branch} to {remote}…"),
                     format!("Publishing {branch}"),
                     Arc::new(move |git, location, transport, progress, cancel| {
-                        git.push_with_progress(
-                            location,
-                            &pushed,
-                            Some(&target),
-                            Some(progress),
-                            cancel,
-                            Some(&transport.profiles),
-                        )
+                        let (target, profiles) = (Some(target.as_str()), Some(&transport.profiles));
+                        *sink.lock().expect("the notes are not poisoned") =
+                            git.push_noticing(location, &pushed, target, Some(progress), cancel, profiles)?;
+                        Ok(())
                     }),
-                    format!("Published {branch} to {remote}"),
+                    done.clone(),
                     Transport::Push,
                     cx,
-                )
-                .detach();
+                );
+                Self::say_push_notes(task, notes, done, cx);
             })
             .ok();
         })
@@ -379,24 +402,30 @@ impl HeaderActions {
                 }
                 let subject = format!("Rewriting {}/{remote_branch}", rewrite.remote);
                 let (remote, shown_branch) = (rewrite.remote.clone(), remote_branch.clone());
-                this.run_transport(
+                let notes: PushNotes = Arc::default();
+                let sink = notes.clone();
+                let task = this.run_transport(
                     &session,
                     Some(rewrite.remote.clone()),
                     format!("{subject}…"),
                     subject,
                     Arc::new(move |git, location, transport, progress, cancel| {
-                        match git.rewrite_remote(location, &rewrite, Some(progress), cancel, transport.single.as_ref()) {
+                        let profile = transport.single.as_ref();
+                        match git.rewrite_remote_noticing(location, &rewrite, Some(progress), cancel, profile) {
                             Err(error) if SyncTransport::is_stale_lease(&error) => Err(anyhow!(
                                 "{remote}/{shown_branch} moved after your last fetch, so Git refused to replace it. Fetch, review the new commits and try again.\n\n{error}"
                             )),
-                            other => other,
+                            other => {
+                                *sink.lock().expect("the notes are not poisoned") = other?;
+                                Ok(())
+                            }
                         }
                     }),
                     "Remote branch rewritten".into(),
                     Transport::Push,
                     cx,
-                )
-                .detach();
+                );
+                Self::say_push_notes(task, notes, "Remote branch rewritten".into(), cx);
             })
             .ok();
         })

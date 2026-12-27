@@ -355,6 +355,29 @@ fn tried(folder: &Path, args: &[&str]) -> Result<(), String> {
     if output.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&output.stderr).replace('\n', " / ")) }
 }
 
+/// What is wrong with the folders that a killed removal of a submodule or of a half-made worktree leaves in the Git folder: each
+/// is in the list, and what a finished removal left goes. `is_final`: the removal was, so that nothing may stay.
+fn folders_that_stay(scene: &Scene, is_final: bool) -> Vec<String> {
+    let engine = native(dated());
+    let mut wrong = Vec::new();
+    for left in engine.half_made_worktrees(&scene.repo).unwrap() {
+        if left.kind == sgd_core::HalfMadeKind::Leftover {
+            match engine.remove_half_made_worktree(&scene.repo, &left.id, &[], false) {
+                Ok(notes) if notes.is_empty() => {}
+                other => wrong.push(format!("{left:?}: {other:?}")),
+            }
+        }
+    }
+    let listed = engine.half_made_worktrees(&scene.repo).unwrap();
+    for entry in std::fs::read_dir(&scene.repo.common_directory).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        if name.starts_with("sgd-") && (is_final || !listed.iter().any(|left| left.id == name)) {
+            wrong.push(format!("{name} is still there"));
+        }
+    }
+    wrong
+}
+
 /// One line for each step of one write; each begins with `!` where something is wrong.
 fn killed_at_each_step(row: &Row) -> Vec<String> {
     let name = row.name;
@@ -396,7 +419,7 @@ fn killed_at_each_step(row: &Row) -> Vec<String> {
         let holds = belongings(&scene);
         // (what the write itself lets go is not missed)
         let lost: Vec<&String> = had.intersection(&left).filter(|id| !holds.contains(*id)).collect();
-        let stays_in_the_way = match name.starts_with("add_worktree") {
+        let mut stays_in_the_way = match name.starts_with("add_worktree") {
             true => half_made_worktree_that_stays(&scene, &folder, &before),
             false => Vec::new(),
         };
@@ -418,6 +441,11 @@ fn killed_at_each_step(row: &Row) -> Vec<String> {
                 std::fs::remove_file(folder.join(lock)).unwrap();
             }
             again = format!("{} THEN {}", again.chars().take(60).collect::<String>(), try_again());
+        }
+        if matches!(name, "remove_submodule" | "remove_half_made_worktree") {
+            // (between the index and the new name nothing proves that the folder of a submodule is of no use)
+            let is_final = name == "remove_half_made_worktree" || step.starts_with("remove-untracked:");
+            stays_in_the_way = folders_that_stay(&scene, is_final);
         }
         let stands = standing(&scene);
         let then = match () {

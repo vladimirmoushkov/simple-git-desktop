@@ -352,8 +352,11 @@ fn a_merge_goes_as_deep_as_git() {
             assert_eq!(*id, tree(two, two));
         }
         check("merge", depth, merged.map(|_| ()), &mut wrong);
-        let theirs = git(&work, &["merge-tree", "--write-tree", "ours", "theirs"]);
-        check("git merge-tree", depth, theirs.map(|_| ()), &mut wrong);
+        // (Git for Windows 2.56.1 gives no answer at either depth)
+        if !cfg!(windows) {
+            let theirs = git(&work, &["merge-tree", "--write-tree", "ours", "theirs"]);
+            check("git merge-tree", depth, theirs.map(|_| ()), &mut wrong);
+        }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -365,4 +368,54 @@ fn the_limit_is_one_number() {
     assert!(header.lines().any(|line| line == format!("#define GIT_TREE_MAX_DEPTH {DEEPEST}")));
     let engine = include_str!("../src/native.rs");
     assert!(engine.contains("const MAX_TREE_DEPTH: usize = 2048;"));
+}
+
+/// A walk goes through the folders as `git ls-tree -r -t` lists them, or with each folder after what is in it; a folder can be
+/// left out, a walk can be stopped, and it ends with an error where a folder's tree is missing.
+#[test]
+fn a_walk_has_the_order_of_git() {
+    use git2::{TreeWalkMode, TreeWalkResult};
+    let sandbox = Sandbox::new("deep_order");
+    let work = sandbox.init("work");
+    for path in ["a", "b/c/d", "b/c/e/f", "b/g", "b-h", "i/j/k", "l"] {
+        std::fs::create_dir_all(work.join(path).parent().unwrap()).unwrap();
+        std::fs::write(work.join(path), path).unwrap();
+    }
+    git(&work, &["add", "."]).unwrap();
+    let id = git(&work, &["write-tree"]).unwrap();
+    let repo = Repository::open(&work).unwrap();
+    let tree = repo.find_tree(common::oid(id.trim())).unwrap();
+    let walked = |mode, answer: &dyn Fn(&str) -> TreeWalkResult| {
+        let mut paths = Vec::new();
+        let ended = tree.walk(mode, |folder, entry| {
+            paths.push(format!("{folder}{}", entry.name().unwrap()));
+            answer(paths.last().unwrap())
+        });
+        (paths, ended.is_ok())
+    };
+    let go_on = |_: &str| TreeWalkResult::Ok;
+    let listed = git(&work, &["ls-tree", "-r", "-t", "--name-only", id.trim()]).unwrap();
+    let listed: Vec<String> = listed.lines().map(String::from).collect();
+    assert_eq!(walked(TreeWalkMode::PreOrder, &go_on), (listed.clone(), true));
+    let after = ["a", "b-h", "b/c/d", "b/c/e/f", "b/c/e", "b/c", "b/g", "b", "i/j/k", "i/j", "i", "l"];
+    assert_eq!(walked(TreeWalkMode::PostOrder, &go_on), (after.map(String::from).to_vec(), true));
+    let skip = |path: &str| if path == "b/c" { TreeWalkResult::Skip } else { TreeWalkResult::Ok };
+    let without: Vec<String> = listed.iter().filter(|path| !path.starts_with("b/c/")).cloned().collect();
+    assert_eq!(walked(TreeWalkMode::PreOrder, &skip), (without, true));
+    for mode in [TreeWalkMode::PreOrder, TreeWalkMode::PostOrder] {
+        let stop = |path: &str| if path == "b/c/e/f" { TreeWalkResult::Abort } else { TreeWalkResult::Ok };
+        assert_eq!(walked(mode, &stop).0.last().unwrap(), "b/c/e/f");
+    }
+    let lost = git(&work, &["rev-parse", &format!("{}:b/c/e", id.trim())]).unwrap();
+    std::fs::remove_file(work.join(".git/objects").join(&lost[..2]).join(lost[2..].trim())).unwrap();
+    for mode in [TreeWalkMode::PreOrder, TreeWalkMode::PostOrder] {
+        // (opened again: what was read once stays in the memory of the other)
+        let repo = Repository::open(&work).unwrap();
+        let mut paths = Vec::new();
+        let ended = repo.find_tree(common::oid(id.trim())).unwrap().walk(mode, |folder, entry| {
+            paths.push(format!("{folder}{}", entry.name().unwrap()));
+            TreeWalkResult::Ok
+        });
+        assert!(ended.is_err() && paths.iter().any(|path| path == "b/c/d") && !paths.iter().any(|path| path == "l"));
+    }
 }

@@ -195,11 +195,8 @@ static void *cache_store(git_cache *cache, git_cached_obj *entry)
 			if (git_cache_oidmap_put(&cache->map, &entry->oid, entry) == 0) {
 				git_cached_obj_decref(stored_entry);
 				git_cached_obj_incref(entry);
-			} else {
-				git_cached_obj_decref(entry);
-				git_cached_obj_incref(stored_entry);
-				entry = stored_entry;
 			}
+			/* Simple Git Desktop: README.md, patch 108. Else the caller has it, and it is not kept. */
 		} else {
 			/* NO OP */
 		}

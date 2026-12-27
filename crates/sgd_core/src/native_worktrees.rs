@@ -178,16 +178,19 @@ fn refuse_registered(ctx: &Context, all: &[Registered], path_text: &str, command
     if known.main {
         return Err(git_error(format!("fatal: '{path_text}' already exists"), 128));
     }
+    // (Git's advice deletes what a submodule has only there)
+    let warning = crate::native_write::kept_modules::warning(&known.admin);
+    let warning = warning.map(|warning| format!("\n{warning}")).unwrap_or_default();
     Err(match lock_reason(&known.admin)? {
         Some(_) => git_error(
             format!(
-                "fatal: '{path_text}' is a missing but locked worktree;\nuse '{command} -f -f' to override, or 'unlock' and 'prune' or 'remove' to clear"
+                "fatal: '{path_text}' is a missing but locked worktree;\nuse '{command} -f -f' to override, or 'unlock' and 'prune' or 'remove' to clear{warning}"
             ),
             128,
         ),
         None => git_error(
             format!(
-                "fatal: '{path_text}' is a missing but already registered worktree;\nuse '{command} -f' to override, or 'prune' or 'remove' to clear"
+                "fatal: '{path_text}' is a missing but already registered worktree;\nuse '{command} -f' to override, or 'prune' or 'remove' to clear{warning}"
             ),
             128,
         ),
@@ -457,7 +460,12 @@ impl Journal {
         for folder in self.folders.drain(..).rev() {
             let _ = std::fs::remove_dir(&folder);
         }
-        if let Some(admin) = self.admin.take() {
+        // (a hook, or another program, can have put a submodule into it by now)
+        let kept = self.admin.as_ref().and_then(|admin| crate::native_write::kept_modules::reason(admin));
+        if let (Some(admin), Some(kept)) = (&self.admin, &kept) {
+            notes.push(format!("The registration {} was left: {kept}.", admin.display()));
+        }
+        if let Some(admin) = self.admin.take().filter(|_| kept.is_none()) {
             let _ = std::fs::remove_dir_all(&admin);
             let parent = admin.parent().map(Path::to_path_buf);
             if let Some(parent) = parent

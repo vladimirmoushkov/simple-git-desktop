@@ -3,11 +3,14 @@
 //! delete); `force` is never used for an update. A mismatch is a [`LockHeld`](crate::native_write::LockHeld)-free, plain error
 //! "the branch moved", so a competing writer that won is never overwritten.
 
+use super::own_names::OwnNames;
 use crate::native_write::flush;
 use crate::object_id::Format;
 use crate::process::git_error;
+use crate::same_names::same_file;
 use anyhow::Result;
 use git2::{ErrorCode, Oid, Repository};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -207,22 +210,64 @@ fn without(packed: &[u8], names: &[String]) -> Option<Vec<u8>> {
 /// file is gone, and it would be back.
 pub(crate) struct Deletion {
     common: PathBuf,
-    /// The names that have a file of their own.
     pub loose: Vec<String>,
+    /// Whether their file is theirs. (The one that answers for a packed `topic` can be that of `Topic`: it stays.)
+    own: Vec<bool>,
+    packed_only: Vec<String>,
+    /// `packed-refs` as it is under the lock.
+    packed: Vec<u8>,
     new: Option<RemoveOnDrop>,
     packed_lock: RemoveOnDrop,
     locks: Vec<RemoveOnDrop>,
 }
 
 impl Deletion {
-    /// `loose` and `packed_only` (names that are never files here, see `network_packed`), whatever their values are.
-    pub fn lock(common: &Path, loose: &[String], packed_only: &[String], operation: &str) -> Result<Deletion> {
+    /// `loose` and `packed_only` (names that are never files here, see `network_packed`). `were`: what they were when the caller
+    /// chose them. One that is something else by now belongs to whoever wrote it, and stays.
+    pub fn lock(
+        common: &Path,
+        ids: Format,
+        loose: &[String],
+        packed_only: &[String],
+        were: &HashMap<String, Oid>,
+        operation: &str,
+    ) -> Result<Deletion> {
         let mut locks = Vec::with_capacity(loose.len());
         for name in loose {
             locks.push(lock_ref(common, name, operation)?);
         }
         let (packed_lock, packed) = take_packed(common, operation)?;
-        Self::ready(common, loose, packed_only, locks, packed_lock, &packed)
+        let packed_ids = (loose.len() + packed_only.len() > 8).then(|| packed_ids(ids, &packed));
+        let mut names = OwnNames::of_refs(common);
+        let mut is_as_it_was = |name: &String, can_have_file: bool| -> Result<bool> {
+            let Some(was) = were.get(name) else { return Ok(true) };
+            if can_have_file && !names.is_anothers(name)? {
+                match crate::held_file::read_to_string(common.join(name)) {
+                    // (a link to another reference has no value of its own)
+                    Ok(text) => return Ok(ids.parse(text.trim()).map_or(true, |now| now == *was)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    // (a folder has the place of a name that is only packed)
+                    Err(_) if common.join(name).is_dir() => {}
+                    Err(e) => return Err(git_error(format!("fatal: cannot read {name}: {e}"), 128)),
+                }
+            }
+            let now = match &packed_ids {
+                Some(all) => all.get(name.as_bytes()).copied(),
+                None => packed_entry(ids, &packed, name),
+            };
+            Ok(now.is_none_or(|now| now == *was))
+        };
+        let mut keep = |names: &[String], can_have_file: bool| -> Result<Vec<String>> {
+            let mut left = Vec::with_capacity(names.len());
+            for name in names {
+                if is_as_it_was(name, can_have_file)? {
+                    left.push(name.clone());
+                }
+            }
+            Ok(left)
+        };
+        let (loose, packed_only) = (keep(loose, true)?, keep(packed_only, false)?);
+        Self::ready(common, &loose, &packed_only, locks, packed_lock, &packed)
     }
 
     fn ready(
@@ -233,19 +278,75 @@ impl Deletion {
         packed_lock: RemoveOnDrop,
         packed: &[u8],
     ) -> Result<Deletion> {
+        let mut names = OwnNames::of_refs(common);
+        let own = loose.iter().map(|name| Ok(!names.is_anothers(name)?)).collect::<Result<Vec<bool>>>()?;
         let edited = without(packed, &[loose, packed_only].concat());
         let new = edited.map(|text| stage_packed(common, &text)).transpose()?;
-        Ok(Deletion { common: common.to_path_buf(), loose: loose.to_vec(), new, packed_lock, locks })
+        Ok(Deletion {
+            common: common.to_path_buf(),
+            loose: loose.to_vec(),
+            packed_only: packed_only.to_vec(),
+            own,
+            packed: packed.to_vec(),
+            new,
+            packed_lock,
+            locks,
+        })
     }
 
-    pub fn finish(self) -> Result<()> {
-        let Deletion { common, loose, new, packed_lock, locks } = self;
-        if let Some(new) = new {
-            put_packed(&common, new)?;
+    /// The names of `loose` whose file, and so whose log, is not another one's.
+    pub fn own_names(&self) -> impl Iterator<Item = &str> {
+        self.loose.iter().zip(&self.own).filter(|(_, is_own)| **is_own).map(|(name, _)| name.as_str())
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        if let Some(new) = self.new.take() {
+            put_packed(&self.common, new)?;
         }
         super::failpoint("delete-ref:loose").map_err(|e| git_error(format!("fatal: cannot remove a ref: {e}"), 128))?;
-        for name in &loose {
-            let file = common.join(name);
+        self.remove_files()?;
+        self.end();
+        Ok(())
+    }
+
+    /// As [`finish`](Deletion::finish), where some of the names are only spelled in another way from now on: `moved` has the old name,
+    /// the new one and its commit. One file answers for both, so the new name is not safe in a file before the old one is gone. It
+    /// is packed first, beside the old one; so a process that dies leaves one of them, or both, and the next fetch
+    /// deletes what is too much.
+    pub fn finish_moving(mut self, repo: &Repository, moved: &[(&str, &str, Oid)]) -> Result<()> {
+        if moved.is_empty() {
+            return self.finish();
+        }
+        self.new = None;
+        let failed = |e: std::io::Error| git_error(format!("fatal: cannot write packed-refs: {e}"), 128);
+        let is_old: std::collections::HashSet<&str> = moved.iter().map(|(old, ..)| *old).collect();
+        let (last, first): (Vec<String>, Vec<String>) =
+            self.loose.iter().chain(&self.packed_only).cloned().partition(|name| is_old.contains(name.as_str()));
+        let others_gone = without(&self.packed, &first);
+        let packed = others_gone.as_ref().unwrap_or(&self.packed);
+        let news = moved.iter().map(|(_, new, id)| (*new, *id));
+        let with_new = crate::network_packed::with_entries(repo, (!packed.is_empty()).then_some(packed), news);
+        super::failpoint("prune:both").map_err(failed)?;
+        rewrite_packed(&self.common, &with_new, &self.packed_lock)?;
+        super::failpoint("prune:files").map_err(failed)?;
+        self.remove_files()?;
+        super::failpoint("prune:old").map_err(failed)?;
+        if let Some(after) = without(&with_new, &last) {
+            rewrite_packed(&self.common, &after, &self.packed_lock)?;
+        }
+        let common = self.common.clone();
+        self.end();
+        if super::failpoint("prune:loose").is_ok() {
+            for (_, new, id) in moved {
+                make_loose(&common, new, *id);
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_files(&self) -> Result<()> {
+        for name in self.own_names() {
+            let file = self.common.join(name);
             match std::fs::remove_file(&file) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -254,13 +355,39 @@ impl Deletion {
                 Err(e) => return Err(git_error(format!("fatal: cannot remove {name}: {e}"), 128)),
             }
         }
+        Ok(())
+    }
+
+    fn end(self) {
+        let Deletion { common, loose, packed_lock, locks, .. } = self;
         drop(packed_lock);
         drop(locks);
         for name in &loose {
             remove_empty_folders(&common, name);
         }
-        Ok(())
     }
+}
+
+/// A file for a reference that is packed at `id`. With it the disk still finds the branch for what names it in the old capitals (the
+/// remote's HEAD, the upstream of a local branch), as after Git's fetch. It is only that: without the file the reference is there
+/// all the same, so what fails here stops nothing.
+fn make_loose(common: &Path, name: &str, id: Oid) {
+    let Ok(_lock) = lock_ref(common, name, "fetch") else { return };
+    let is_there = common.join(name).symlink_metadata().is_ok();
+    let packed = crate::network_packed::read_packed(common, Format::of_id(id), name);
+    if !is_there && packed.is_ok_and(|packed| packed == Some(id)) {
+        let _ = crate::native_write::lock_file::write_whole(&common.join(name), format!("{id}\n").as_bytes(), None);
+    }
+}
+
+/// All of `packed-refs` by name, for many looks at it.
+pub(super) fn packed_ids(ids: Format, packed: &[u8]) -> HashMap<&[u8], Oid> {
+    let entry = |line: &[u8]| -> Option<(usize, Oid)> {
+        let space = line.iter().position(|byte| *byte == b' ')?;
+        Some((space, ids.parse(std::str::from_utf8(&line[..space]).ok()?).ok()?))
+    };
+    let lines = packed.split(|byte| *byte == b'\n').map(<[u8]>::trim_ascii_end);
+    lines.filter_map(|line| entry(line).map(|(space, id)| (&line[space + 1..], id))).collect()
 }
 
 /// The empty folders a name such as `refs/heads/feature/x` leaves, up to `refs/heads`.
@@ -309,8 +436,10 @@ pub fn delete_ref(repo: &Repository, full: &str, expected: Oid, operation: &str)
     let common = repo.commondir();
     let loose = common.join(full);
     let ref_lock = lock_ref(common, full, operation)?;
-    // `None`: there is no loose file, so the packed line is the value
+    // `None`: there is no loose file of its own, so the packed line is the value
+    let is_anothers = OwnNames::of_refs(common).is_anothers(full)?;
     let current = match crate::held_file::read_to_string(&loose) {
+        _ if is_anothers => None,
         Ok(text) => {
             let text = text.trim();
             if text.starts_with("ref:") {
@@ -334,6 +463,139 @@ pub fn delete_ref(repo: &Repository, full: &str, expected: Oid, operation: &str)
         return Err(moved(full));
     }
     Deletion::ready(common, &[full.to_string()], &[], vec![ref_lock], packed_lock, &packed)?.finish()
+}
+
+/// A branch whose name gets other capitals on a disk where both names are one file. `packed-refs` has both names in between, so
+/// at every step each of the two has the commit, and whatever `HEAD` says is a branch:
+/// [`begin`](Respelling::begin) writes both, [`remove_file`](Respelling::remove_file) takes the loose file away, and
+/// [`finish`](Respelling::finish) takes the old name out. All of it is under the lock of the loose file, which is one for both names,
+/// and `packed-refs.lock`: no other program can commit on the branch meanwhile.
+///
+/// The old name is packed as well, and its file goes early, because of a process that dies: with a loose `Topic` beside a packed
+/// `topic`, deleting `topic` deletes that file too, and both names would be gone. As it is, either can be deleted and the other
+/// stays. Nothing marks a rename that died: both names are there at one commit, and the person deletes the one they don't want.
+pub(crate) struct Respelling {
+    common: PathBuf,
+    old: String,
+    before: Option<Vec<u8>>,
+    both: Vec<u8>,
+    after: Vec<u8>,
+    packed_lock: RemoveOnDrop,
+    locks: Vec<RemoveOnDrop>,
+}
+
+impl Respelling {
+    /// Refused when `old` (as the files spell it) is no longer at `tip`, or `new` is a branch of its own.
+    pub fn lock(repo: &Repository, old: &str, new: &str, tip: Oid, operation: &str) -> Result<Respelling> {
+        let ids = crate::native_write::format_of(repo)?;
+        let common = repo.commondir();
+        let mut locks = vec![lock_ref(common, new, operation)?];
+        // (a second file where only a folder on the way is one for both)
+        if !same_file(&lock_path(common, old), &lock_path(common, new)) {
+            locks.push(lock_ref(common, old, operation)?);
+        }
+        let there = common.join("packed-refs").exists();
+        let (packed_lock, packed) = take_packed(common, operation)?;
+        let mut names = OwnNames::of_refs(common);
+        if names.has(new)? || packed_entry(ids, &packed, new).is_some() {
+            let new = new.strip_prefix("refs/heads/").unwrap_or(new);
+            return Err(git_error(format!("fatal: a branch named '{new}' already exists"), 128));
+        }
+        let now = if names.has(old)? {
+            let text = crate::held_file::read_to_string(common.join(old))
+                .map_err(|e| git_error(format!("fatal: cannot read {old}: {e}"), 128))?;
+            ids.parse(text.trim()).ok()
+        } else {
+            packed_entry(ids, &packed, old)
+        };
+        if now != Some(tip) {
+            return Err(moved(old));
+        }
+        let before = there.then_some(packed);
+        let both = crate::network_packed::with_entries(repo, before.as_deref(), [(old, tip), (new, tip)].into_iter());
+        let after = without(&both, &[old.to_string()]).unwrap_or_else(|| both.clone());
+        Ok(Respelling { common: common.to_path_buf(), old: old.to_string(), before, both, after, packed_lock, locks })
+    }
+
+    pub fn old(&self) -> &str {
+        &self.old
+    }
+
+    pub fn begin(&self) -> Result<()> {
+        super::failpoint("respell:both")
+            .map_err(|e| git_error(format!("fatal: cannot write packed-refs: {e}"), 128))?;
+        rewrite_packed(&self.common, &self.both, &self.packed_lock)
+    }
+
+    /// Before the file went: `packed-refs` as it was.
+    pub fn take_back(&self) -> Result<()> {
+        match &self.before {
+            Some(before) => rewrite_packed(&self.common, before, &self.packed_lock),
+            None => match std::fs::remove_file(self.common.join("packed-refs")) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    Err(git_error(format!("fatal: cannot remove packed-refs: {e}"), 128))
+                }
+                _ => Ok(()),
+            },
+        }
+    }
+
+    pub fn remove_file(&self) -> Result<()> {
+        let failed = |e: std::io::Error| git_error(format!("fatal: cannot remove {}: {e}", self.old), 128);
+        super::failpoint("respell:file").map_err(failed)?;
+        let file = self.common.join(&self.old);
+        match std::fs::remove_file(&file) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            // (an empty folder that another name left there)
+            Err(_) if file.is_dir() => Ok(()),
+            Err(e) => Err(failed(e)),
+        }
+    }
+
+    pub fn finish(self) -> Result<()> {
+        super::failpoint("respell:old").map_err(|e| git_error(format!("fatal: cannot write packed-refs: {e}"), 128))?;
+        rewrite_packed(&self.common, &self.after, &self.packed_lock)?;
+        drop(self.packed_lock);
+        drop(self.locks);
+        // (a folder in the old spelling would give the next commit's file that name)
+        remove_empty_folders(&self.common, &self.old);
+        Ok(())
+    }
+}
+
+fn lock_path(common: &Path, full: &str) -> PathBuf {
+    common.join(format!("{full}.lock"))
+}
+
+/// Whether the disk has one file for both names, or one folder for two spellings on the way to them. No table of letters says that:
+/// NTFS, APFS and HFS+ each have their own. The lock of `old` is made, and the disk is asked what it finds under the other name;
+/// so it is known also for a branch that has no file.
+pub(crate) fn share_a_name(common: &Path, old: &str, new: &str, operation: &str) -> Result<bool> {
+    let lock = lock_ref(common, old, operation)?;
+    let folders = |name: &str| -> Vec<usize> { name.match_indices('/').map(|(at, _)| at).collect() };
+    let is_one = same_file(&lock_path(common, old), &lock_path(common, new))
+        || folders(old).into_iter().zip(folders(new)).any(|(one, other)| {
+            old[..one] != new[..other] && same_file(&common.join(&old[..one]), &common.join(&new[..other]))
+        });
+    drop(lock);
+    remove_empty_folders(common, old);
+    Ok(is_one)
+}
+
+/// The commit of the branch or tag that is listed as `full`; not that of another one whose file answers for this name.
+pub(crate) fn exactly(repo: &Repository, full: &str) -> Result<Option<Oid>> {
+    if !crate::ref_store::has_tables(repo.commondir()) && OwnNames::of_refs(repo.commondir()).is_anothers(full)? {
+        return crate::network_packed::read_packed(repo.commondir(), crate::native_write::format_of(repo)?, full);
+    }
+    Ok(repo.find_reference(full).ok().and_then(|reference| reference.target()))
+}
+
+/// Whether the reference `full` is there under exactly this name, as a file or packed.
+pub(crate) fn is_listed(repo: &Repository, full: &str) -> Result<bool> {
+    let common = repo.commondir();
+    let packed = crate::network_packed::read_packed(common, crate::native_write::format_of(repo)?, full)?;
+    Ok(packed.is_some() || OwnNames::of_refs(common).has(full)?)
 }
 
 /// A ref update lost to a competing writer, in Git's words.

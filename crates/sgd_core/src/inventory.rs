@@ -2,11 +2,14 @@
 //! `GitRepository.Inventory.cs`.
 
 use crate::Git;
+use crate::branch_details::{BranchDetails, details_of};
+use crate::cancel::Cancel;
 use crate::model::*;
-use crate::native::{ReadRoute, config_has, same_path};
+use crate::native::{Lease, ReadRoute, config_has, same_path};
 use crate::object_id::Format;
 use crate::parse::lines;
 use crate::process::full_path;
+use crate::ref_store::{BRANCHES, Found, branches_below};
 use anyhow::Result;
 use git2::{Config, ReferenceType, Repository};
 use std::cmp::Ordering;
@@ -36,7 +39,137 @@ fn occupied_by(occupied: &HashMap<&str, &Path>, name: &str) -> Option<PathBuf> {
     occupied.get(name).or_else(|| if name.is_ascii() { None } else { alike() }).map(full_path)
 }
 
+/// What a view shows of the branches besides the inventory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BranchParts {
+    /// `Git::read_branch_details`.
+    pub details: bool,
+    /// `Git::list_branch_tips`.
+    pub tips: bool,
+}
+
+/// The answer of `Git::read_branches`: all of it is about the branches of the same moment.
+#[derive(Debug, Clone)]
+pub struct BranchesRead {
+    pub inventory: RepositoryInventory,
+    /// None when it was not asked for.
+    pub details: Option<BranchDetails>,
+    /// None when they were not asked for.
+    pub tips: Option<Vec<BranchTip>>,
+}
+
+/// The worktree that has each branch checked out, by the branch's full name.
+fn occupied(worktrees: &[NativeWorktree]) -> HashMap<&str, &Path> {
+    let mut occupied: HashMap<&str, &Path> = HashMap::new();
+    for item in worktrees {
+        if let Some(head) = &item.head_ref {
+            occupied.entry(head.as_str()).or_insert(&item.worktree.path);
+        }
+    }
+    occupied
+}
+
+/// for-each-ref --sort=refname refs/heads/ with %(worktreepath): byte order, symbolic refs left to Git.
+fn branches_of(found: &[Found], occupied: &HashMap<&str, &Path>) -> Vec<BranchReference> {
+    let mut branches: Vec<BranchReference> = Vec::new();
+    for (name, target) in found {
+        // (a symbolic branch: that entry only is left out)
+        if let (Some(short), Some(_)) = (name.strip_prefix("refs/heads/"), target) {
+            branches
+                .push(BranchReference { name: short.to_string(), worktree_path: occupied_by(occupied, name.as_str()) });
+        }
+    }
+    branches.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
+    branches
+}
+
+/// `git remote`: every subsection name of remote.<name>.<key> at any level, sorted by bytes.
+fn remotes_of(config: &Config) -> Option<Vec<String>> {
+    let mut remotes: Vec<String> = Vec::new();
+    let entries = config.entries(None).ok()?;
+    entries
+        .for_each(|entry| {
+            let Ok(key) = entry.name() else { return };
+            if key.len() >= "remote.".len()
+                && key[.."remote.".len()].eq_ignore_ascii_case("remote.")
+                && let Some(last) = key.rfind('.')
+                && last > "remote.".len()
+            {
+                let name = &key["remote.".len()..last];
+                if !remotes.iter().any(|seen| seen == name) {
+                    remotes.push(name.to_string());
+                }
+            }
+        })
+        .ok()?;
+    remotes.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+    Some(remotes)
+}
+
+/// The local branches, then the remote-tracking ones, each sorted by name; symbolic ones (`origin/HEAD`) are left out.
+fn tips_of(found: &[Found], occupied: &HashMap<&str, &Path>) -> Vec<BranchTip> {
+    let mut branches: Vec<BranchTip> = Vec::new();
+    for (name, target) in found {
+        let (short, is_remote) = if let Some(short) = name.strip_prefix("refs/remotes/") {
+            (short, true)
+        } else if let Some(short) = name.strip_prefix("refs/heads/") {
+            (short, false)
+        } else {
+            continue;
+        };
+        let Some(tip) = target else { continue };
+        branches.push(BranchTip {
+            name: short.to_string(),
+            reference: name.clone(),
+            tip: tip.to_string(),
+            is_remote,
+            worktree_path: if is_remote { None } else { occupied_by(occupied, name) },
+        });
+    }
+    branches.sort_by(|left, right| {
+        left.is_remote.cmp(&right.is_remote).then_with(|| left.name.as_bytes().cmp(right.name.as_bytes()))
+    });
+    branches
+}
+
 impl Git {
+    /// The inventory and the wanted parts from one read of the references: a branch that is changed, made or deleted
+    /// meanwhile is in all of them as it was, or in none, and the next read has it as it is. Nothing is kept. A file of a
+    /// reference that another program holds is the error of all of them.
+    pub fn read_branches(
+        &self,
+        location: &RepositoryLocation,
+        parts: BranchParts,
+        cancel: &Cancel,
+    ) -> Result<BranchesRead> {
+        cancel.check()?;
+        let ask = || self.branches_read(location, parts, cancel);
+        let read = crate::held_file::one_read(|| Some(location.clone()), ask);
+        read.map_err(|error| crate::held_file::told_branches(location, error))
+    }
+
+    fn branches_read(
+        &self,
+        location: &RepositoryLocation,
+        parts: BranchParts,
+        cancel: &Cancel,
+    ) -> Result<BranchesRead> {
+        // (first, as in `inventory`)
+        let stamp = self.read_repository_stamp(location);
+        crate::ref_store::packed_order::check(&location.common_directory)?;
+        if self.read_options().inventory != ReadRoute::Command
+            && (self.is_native() || !parts.tips)
+            && let Some(read) = self.try_read_branches(location, &stamp, parts, cancel)
+        {
+            return read;
+        }
+        // (what is not read exactly in-process: each part answers for itself)
+        let inventory = self.inventory(location, None)?;
+        let details = if parts.details { Some(self.read_branch_details(location, cancel)?) } else { None };
+        let tips = if parts.tips { Some(self.list_branch_tips(location)?) } else { None };
+        Ok(BranchesRead { inventory, details, tips })
+    }
+
     /// Branches, worktrees and remotes, equal to `branches`, `worktrees` and the remote names. Read in-process (no Git
     /// process) when the repository's layout and configuration are ones whose answer this library reproduces
     /// exactly; otherwise with the three Git commands in parallel. C#: `ReadInventoryAsync`.
@@ -44,6 +177,15 @@ impl Git {
     /// With `previous`, returns it (with the new stamp, the same shared lists) when nothing that affects the
     /// inventory changed since it was read.
     pub fn read_inventory(
+        &self,
+        location: &RepositoryLocation,
+        previous: Option<&RepositoryInventory>,
+    ) -> Result<RepositoryInventory> {
+        let read = crate::held_file::one_read(|| Some(location.clone()), || self.inventory(location, previous));
+        read.map_err(|error| crate::held_file::told_branches(location, error))
+    }
+
+    fn inventory(
         &self,
         location: &RepositoryLocation,
         previous: Option<&RepositoryInventory>,
@@ -97,121 +239,80 @@ impl Git {
         location: &RepositoryLocation,
         stamp: &RepositoryStamp,
     ) -> Option<RepositoryInventory> {
-        self.standard_attribute_files()?;
-        // Opened on the common directory: a handle on a linked worktree lacks the repository configuration.
-        let common = RepositoryLocation { git_directory: location.common_directory.clone(), ..location.clone() };
-        let lease = self.engine().open(self, &location.common_directory, &common)?;
+        let read = self.try_read_branches(location, stamp, BranchParts::default(), &Cancel::new())?;
+        read.ok().map(|read| read.inventory)
+    }
+
+    /// None when a guard fails; an error is only the cancellation.
+    fn try_read_branches(
+        &self,
+        location: &RepositoryLocation,
+        stamp: &RepositoryStamp,
+        parts: BranchParts,
+        cancel: &Cancel,
+    ) -> Option<Result<BranchesRead>> {
+        let lease = self.common_handle(location)?;
         let repo = lease.repository();
         let config = repo.config().ok()?;
-        if !same_path(repo.path(), &location.common_directory)
-            || !core_worktree_allows_the_checkout(&config, location)
-            || crate::native::unreadable_include(&config).is_some()
-            || has_entries(&location.common_directory.join("remotes"))
+        if has_entries(&location.common_directory.join("remotes"))
             || has_entries(&location.common_directory.join("branches"))
         {
             return None;
         }
-
         let worktrees = read_worktrees(repo, location, &config)?;
-
-        // for-each-ref --sort=refname refs/heads/ with %(worktreepath): byte order, symbolic refs left to Git.
-        let mut occupied: HashMap<&str, &Path> = HashMap::new();
-        for item in &worktrees {
-            if let Some(head) = &item.head_ref {
-                occupied.entry(head.as_str()).or_insert(&item.worktree.path);
-            }
+        let folders = if parts == BranchParts::default() { &BRANCHES[..1] } else { &BRANCHES[..] };
+        let found = branches_below(repo, folders)?;
+        #[cfg(test)]
+        if let Some(change) = tests::MEANWHILE.take() {
+            change();
         }
-        let mut branches: Vec<(Vec<u8>, BranchReference)> = Vec::new();
-        for (name, target) in crate::ref_store::branches_below(repo, &["refs/heads/"])? {
-            let name = name.as_str();
-            let short = name.strip_prefix("refs/heads/")?;
-            if target.is_none() {
-                continue; // a symbolic branch: that entry only is left out
+        let details = if parts.details {
+            // (a linked worktree can have settings of its own)
+            let own = match same_path(&location.git_directory, &location.common_directory) {
+                true => None,
+                false => Some(Repository::open(&location.git_directory).ok()?),
+            };
+            match details_of(own.as_ref().unwrap_or(repo), &found, cancel) {
+                Ok(details) => Some(details),
+                Err(error) => return Some(Err(error)),
             }
-            branches.push((
-                name.as_bytes().to_vec(),
-                BranchReference { name: short.to_string(), worktree_path: occupied_by(&occupied, name) },
-            ));
-        }
-        branches.sort_by(|left, right| left.0.cmp(&right.0));
-
-        // `git remote`: every subsection name of remote.<name>.<key> at any level, sorted by bytes.
-        let mut remotes: Vec<String> = Vec::new();
-        let entries = config.entries(None).ok()?;
-        entries
-            .for_each(|entry| {
-                let Ok(key) = entry.name() else { return };
-                if key.len() >= "remote.".len()
-                    && key[.."remote.".len()].eq_ignore_ascii_case("remote.")
-                    && let Some(last) = key.rfind('.')
-                    && last > "remote.".len()
-                {
-                    let name = &key["remote.".len()..last];
-                    if !remotes.iter().any(|seen| seen == name) {
-                        remotes.push(name.to_string());
-                    }
-                }
-            })
-            .ok()?;
-        remotes.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
-
-        Some(RepositoryInventory {
-            branches: Arc::new(branches.into_iter().map(|item| item.1).collect()),
+        } else {
+            None
+        };
+        let occupied = occupied(&worktrees);
+        let branches = branches_of(&found, &occupied);
+        let tips = parts.tips.then(|| tips_of(&found, &occupied));
+        let inventory = RepositoryInventory {
+            branches: Arc::new(branches),
+            remotes: Arc::new(remotes_of(&config)?),
             worktrees: Arc::new(worktrees.into_iter().map(|item| item.worktree).collect()),
-            remotes: Arc::new(remotes),
             stamp: *stamp,
-        })
+        };
+        Some(Ok(BranchesRead { inventory, details, tips }))
+    }
+
+    /// The repository, opened on the common directory (a handle on a linked worktree lacks the repository configuration), or
+    /// None when its layout or configuration is not one that is read exactly.
+    fn common_handle(&self, location: &RepositoryLocation) -> Option<Lease<'_>> {
+        self.standard_attribute_files()?;
+        let common = RepositoryLocation { git_directory: location.common_directory.clone(), ..location.clone() };
+        let lease = self.engine().open(self, &location.common_directory, &common)?;
+        let config = lease.repository().config().ok()?;
+        let is_exact = same_path(lease.repository().path(), &location.common_directory)
+            && core_worktree_allows_the_checkout(&config, location)
+            && crate::native::unreadable_include(&config).is_none();
+        is_exact.then_some(lease)
     }
 
     /// Local and remote-tracking branches with their tips, as `for-each-ref --sort=refname refs/heads/ refs/remotes/`
     /// lists them (symbolic references such as `origin/HEAD` left out), or None when a guard of the inventory read
     /// fails.
     pub(crate) fn try_branch_tips(&self, location: &RepositoryLocation) -> Option<Vec<BranchTip>> {
-        self.standard_attribute_files()?;
-        let common = RepositoryLocation { git_directory: location.common_directory.clone(), ..location.clone() };
-        let lease = self.engine().open(self, &location.common_directory, &common)?;
+        let lease = self.common_handle(location)?;
         let repo = lease.repository();
         let config = repo.config().ok()?;
-        if !same_path(repo.path(), &location.common_directory)
-            || !core_worktree_allows_the_checkout(&config, location)
-            || crate::native::unreadable_include(&config).is_some()
-        {
-            return None;
-        }
         let worktrees = read_worktrees(repo, location, &config)?;
-        let mut occupied: HashMap<&str, &Path> = HashMap::new();
-        for item in &worktrees {
-            if let Some(head) = &item.head_ref {
-                occupied.entry(head.as_str()).or_insert(&item.worktree.path);
-            }
-        }
-        let mut found: Vec<(Vec<u8>, BranchTip)> = Vec::new();
-        for (name, target) in crate::ref_store::branches_below(repo, &["refs/heads/", "refs/remotes/"])? {
-            let name = name.as_str();
-            let (short, is_remote) = if let Some(short) = name.strip_prefix("refs/remotes/") {
-                (short, true)
-            } else if let Some(short) = name.strip_prefix("refs/heads/") {
-                (short, false)
-            } else {
-                continue;
-            };
-            // origin/HEAD and other symbolic references; a symbolic branch is left out the same way
-            let Some(tip) = target else { continue };
-            found.push((
-                name.as_bytes().to_vec(),
-                BranchTip {
-                    name: short.to_string(),
-                    reference: name.to_string(),
-                    tip: tip.to_string(),
-                    is_remote,
-                    worktree_path: if is_remote { None } else { occupied_by(&occupied, name) },
-                },
-            ));
-        }
-        found.sort_by(|left, right| left.0.cmp(&right.0));
-        let mut branches: Vec<BranchTip> = found.into_iter().map(|item| item.1).collect();
-        branches.sort_by_key(|branch| branch.is_remote);
-        Some(branches)
+        Some(tips_of(&branches_below(repo, &BRANCHES)?, &occupied(&worktrees)))
     }
 }
 
@@ -472,5 +573,266 @@ mod real_path_tests {
         let _ = std::fs::remove_dir_all(&folder);
         assert_eq!(said.file_name().unwrap(), "MixedCase", "{}", said.display());
         assert!(!said.to_string_lossy().starts_with(r"\\?\"), "{}", said.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index_tests::common;
+    use std::cell::RefCell;
+
+    type Change = Box<dyn FnOnce()>;
+
+    thread_local! {
+        /// Done once, when a read has the list of the references and none of its parts yet.
+        pub(super) static MEANWHILE: RefCell<Option<Change>> = const { RefCell::new(None) };
+    }
+
+    const ALL: BranchParts = BranchParts { details: true, tips: true };
+
+    /// `main` is one behind `origin/main`, `side` follows `main`, `old` follows a branch that is not there; the name is made
+    /// for a change.
+    fn repository(sandbox: &common::Sandbox, is_packed: bool) -> PathBuf {
+        let folder = sandbox.init("r");
+        let git = |arguments: &[&str]| common::run(&folder, arguments);
+        for text in ["one\n", "two\n"] {
+            sandbox.write(&folder, "f", text);
+            sandbox.commit(&folder, text.trim());
+        }
+        git(&["branch", "-M", "main"]);
+        git(&["remote", "add", "origin", "https://example.invalid/r"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&["update-ref", "refs/remotes/origin/work", "HEAD"]);
+        git(&["reset", "-q", "--hard", "HEAD^"]);
+        for name in ["side", "old", "work"] {
+            git(&["branch", "-q", name]);
+        }
+        for (name, remote, merge) in
+            [("main", "origin", "main"), ("work", "origin", "work"), ("side", ".", "main"), ("old", "origin", "gone")]
+        {
+            git(&["config", &format!("branch.{name}.remote"), remote]);
+            git(&["config", &format!("branch.{name}.merge"), &format!("refs/heads/{merge}")]);
+        }
+        if is_packed {
+            git(&["pack-refs", "--all"]);
+        }
+        folder
+    }
+
+    /// The parts, in the words of `git for-each-ref`: name, and for a local branch its upstream with the counts.
+    fn told(read: &BranchesRead) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let details = read.details.as_ref().unwrap();
+        let tips = read.tips.as_ref().unwrap();
+        let names = read.inventory.branches.iter().map(|branch| {
+            let follows =
+                details.tracking.get(&branch.name).map_or(String::new(), |one| match (one.ahead, one.behind) {
+                    (Some(ahead), Some(behind)) => format!("{} {ahead} {behind}", one.upstream),
+                    _ => format!("{} gone", one.upstream),
+                });
+            format!("{} {follows}", branch.name)
+        });
+        let locals = names.collect();
+        (
+            locals,
+            details.remote_branches.clone(),
+            tips.iter().map(|tip| format!("{} {}", tip.reference, tip.tip)).collect(),
+        )
+    }
+
+    /// The same from Git.
+    fn gits(folder: &Path) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let lines = |arguments: &[&str]| -> Vec<String> {
+            common::run(folder, arguments).lines().map(str::to_string).collect()
+        };
+        let listed = lines(&[
+            "for-each-ref",
+            "--format=%(refname:lstrip=2)|%(upstream:lstrip=2)|%(upstream:track,nobracket)",
+            "refs/heads/",
+        ]);
+        let locals = listed.iter().map(|line| {
+            let fields: Vec<&str> = line.split('|').collect();
+            let count = |word: &str| {
+                let found = fields[2].split(", ").find_map(|part| part.strip_prefix(word));
+                found.map_or("0", str::trim).to_string()
+            };
+            let follows = match (fields[1], fields[2]) {
+                ("", _) => String::new(),
+                (upstream, "gone") => format!("{upstream} gone"),
+                (upstream, _) => format!("{upstream} {} {}", count("ahead"), count("behind")),
+            };
+            format!("{} {follows}", fields[0])
+        });
+        (
+            locals.collect(),
+            lines(&["for-each-ref", "--format=%(refname:lstrip=2)", "refs/remotes/"]),
+            lines(&["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/", "refs/remotes/"]),
+        )
+    }
+
+    /// Whatever happens to a branch while the parts are made, they agree, and the next read has the change.
+    #[test]
+    fn the_parts_of_one_read_are_of_one_moment() {
+        crate::network_stage::in_own_process("inventory::tests::the_parts_of_one_read_are_of_one_moment", || {
+            let changes: [(&str, &[&str]); 6] = [
+                ("a branch moves", &["update-ref", "refs/heads/work", "refs/remotes/origin/main"]),
+                ("an upstream moves", &["update-ref", "refs/remotes/origin/main", "refs/heads/work"]),
+                ("a branch appears", &["update-ref", "refs/heads/new", "refs/remotes/origin/main"]),
+                ("an upstream appears", &["update-ref", "refs/remotes/origin/gone", "refs/heads/work"]),
+                ("a branch goes", &["update-ref", "-d", "refs/heads/work"]),
+                ("an upstream goes", &["update-ref", "-d", "refs/remotes/origin/main"]),
+            ];
+            for is_packed in [false, true] {
+                for (what, arguments) in changes {
+                    let sandbox = common::Sandbox::new("one_moment");
+                    let folder = repository(&sandbox, is_packed);
+                    let git = common::native(Vec::new());
+                    let location = git.open(&folder).unwrap();
+                    let before = gits(&folder);
+                    let at = folder.clone();
+                    let arguments = arguments.to_vec();
+                    MEANWHILE.set(Some(Box::new(move || drop(common::run(&at, &arguments)))));
+                    let read = git.read_branches(&location, ALL, &Cancel::new()).unwrap();
+                    let after = gits(&folder);
+                    assert_ne!(before, after, "{what}");
+                    assert_eq!(told(&read), before, "{what}, packed: {is_packed}");
+                    let next = git.read_branches(&location, ALL, &Cancel::new()).unwrap();
+                    assert_eq!(told(&next), after, "{what}, packed: {is_packed}, the next read");
+                    // an inventory that is compared with the first one's stamp sees the change as well
+                    let inventory = git.read_inventory(&location, Some(&read.inventory)).unwrap();
+                    assert_eq!(inventory.branches, next.inventory.branches, "{what}");
+                    // each part alone says the same
+                    assert_eq!(next.details, Some(git.read_branch_details(&location, &Cancel::new()).unwrap()));
+                    assert_eq!(next.tips, Some(git.list_branch_tips(&location).unwrap()));
+                }
+            }
+        });
+    }
+
+    /// A linked worktree has its own settings, a cancellation is one, and what was not asked for is not there.
+    #[test]
+    fn one_read_answers_for_the_checkout() {
+        crate::network_stage::in_own_process("inventory::tests::one_read_answers_for_the_checkout", || {
+            let sandbox = common::Sandbox::new("one_read_linked");
+            let folder = repository(&sandbox, false);
+            common::run(&folder, &["worktree", "add", "-q", "../linked", "side"]);
+            common::run(&folder, &["config", "extensions.worktreeConfig", "true"]);
+            let linked = folder.parent().unwrap().join("linked");
+            common::run(&linked, &["config", "--worktree", "branch.work.merge", "refs/heads/main"]);
+            let git = common::native(Vec::new());
+            for at in [&folder, &linked] {
+                let location = git.open(at).unwrap();
+                let read = git.read_branches(&location, ALL, &Cancel::new()).unwrap();
+                assert_eq!(told(&read), gits(at), "{}", at.display());
+                assert_eq!(read.inventory.worktrees, git.read_inventory(&location, None).unwrap().worktrees);
+                let bare = git.read_branches(&location, BranchParts::default(), &Cancel::new()).unwrap();
+                assert!(bare.details.is_none() && bare.tips.is_none());
+                assert_eq!(bare.inventory.branches, read.inventory.branches);
+                let cancel = Cancel::new();
+                let at_once = cancel.clone();
+                MEANWHILE.set(Some(Box::new(move || at_once.cancel())));
+                let error = git.read_branches(&location, ALL, &cancel).unwrap_err();
+                assert!(error.is::<crate::cancel::Cancelled>(), "{error:#}");
+            }
+        });
+    }
+
+    /// A file that nobody holds and that is no good takes no list away: that branch is left out, as Git leaves it out.
+    #[cfg(unix)]
+    #[test]
+    fn a_bad_file_takes_no_list_away() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::network_stage::in_own_process("inventory::tests::a_bad_file_takes_no_list_away", || {
+            for name in ["refs/heads/work", "refs/remotes/origin/work"] {
+                for (what, content, mode) in [("empty", "", 0o600), ("junk", "junk\n", 0o600), ("locked", "x", 0o000)] {
+                    let sandbox = common::Sandbox::new("one_read_bad");
+                    let folder = repository(&sandbox, false);
+                    let git = common::native(Vec::new());
+                    let location = git.open(&folder).unwrap();
+                    let file = folder.join(".git").join(name);
+                    std::fs::write(&file, content).unwrap();
+                    std::fs::set_permissions(&file, PermissionsExt::from_mode(mode)).unwrap();
+                    let read = git.read_branches(&location, ALL, &Cancel::new()).unwrap();
+                    assert_eq!(told(&read), gits(&folder), "{name}, {what}");
+                    assert_eq!(read.tips, Some(git.list_branch_tips(&location).unwrap()), "{name}, {what}");
+                    assert_eq!(read.details, Some(git.read_branch_details(&location, &Cancel::new()).unwrap()));
+                }
+            }
+        });
+    }
+
+    /// A file that is held ends every one of the reads, by its name. (Here it cannot be read, and counts as held.)
+    #[cfg(unix)]
+    #[test]
+    fn a_held_file_is_the_answer_of_every_part() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::network_stage::in_own_process("inventory::tests::a_held_file_is_the_answer_of_every_part", || {
+            let names = [
+                "refs/heads/work",
+                "refs/heads/main",
+                "refs/remotes/origin/work",
+                "refs/remotes/origin/main",
+                "packed-refs",
+            ];
+            for name in names {
+                let sandbox = common::Sandbox::new("one_read_held");
+                let folder = repository(&sandbox, false);
+                common::run(&folder, &["tag", "packed"]);
+                common::run(&folder, &["pack-refs"]);
+                let git = common::native(Vec::new());
+                let location = git.open(&folder).unwrap();
+                let file = folder.join(".git").join(name);
+                let mode = |mode| std::fs::set_permissions(&file, PermissionsExt::from_mode(mode)).unwrap();
+                mode(0o000);
+                if std::fs::File::open(&file).is_ok() {
+                    return; // (as root)
+                }
+                crate::held_file::HELD.set(Some(file.clone()));
+                let mut said = vec![
+                    ("all", git.read_branches(&location, ALL, &Cancel::new()).map(drop)),
+                    ("details", git.read_branch_details(&location, &Cancel::new()).map(drop)),
+                    ("tips", git.list_branch_tips(&location).map(drop)),
+                ];
+                // (the inventory has only the local branches)
+                if !name.starts_with("refs/remotes/") {
+                    said.push(("inventory", git.read_inventory(&location, None).map(drop)));
+                }
+                for (part, answer) in said {
+                    let error = answer.expect_err(&format!("{name}, {part}"));
+                    let busy = crate::errors::busy(&error).unwrap_or_else(|| panic!("{name}, {part}: {error:#}"));
+                    assert!(busy.reason.contains(name), "{name}, {part}: {error:#}");
+                }
+                // the first opening: there is no list from before, and the checkout opens as far as it can
+                let opened = git.open(&folder).unwrap();
+                let shown = match git.status(&opened) {
+                    // (that branch has no part in the status)
+                    Ok(status) if name.ends_with("/work") => Some(status),
+                    Ok(status) => panic!("{name}: {status:?}"),
+                    Err(error) => {
+                        assert!(
+                            crate::errors::busy(&error).is_some_and(|busy| busy.reason.contains(name)),
+                            "{error:#}"
+                        );
+                        git.status_without_changes(&opened, error).ok()
+                    }
+                };
+                match shown {
+                    // (a branch whose commit is not known must not look like one without commits)
+                    None => assert_eq!(name, "refs/heads/main"),
+                    Some(shown) => {
+                        assert_eq!((shown.branch.as_deref(), shown.head.is_some()), (Some("main"), true), "{name}");
+                        assert_eq!(shown.upstream.as_deref(), Some("origin/main"), "{name}");
+                        assert_eq!(
+                            shown.refused.is_some_and(|why| why.contains(name)),
+                            !name.ends_with("/work"),
+                            "{name}"
+                        );
+                    }
+                }
+                crate::held_file::HELD.set(None);
+                mode(0o600);
+                assert_eq!(told(&git.read_branches(&location, ALL, &Cancel::new()).unwrap()), gits(&folder), "{name}");
+            }
+        });
     }
 }

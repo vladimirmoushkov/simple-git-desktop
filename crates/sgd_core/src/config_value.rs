@@ -225,6 +225,10 @@ pub(crate) fn flag(config: &Config, name: &str) -> Read<Option<bool>> {
 
 /// Every value of `name`, in the order Git reads them (the system's file first, the repository's last).
 pub(crate) fn all(config: &Config, name: &str) -> Read<Vec<Setting>> {
+    // (a look at one name is quick; the list of a name's values goes through a copy of all settings)
+    if config.get_entry(name).is_err_and(|error| error.code() == ErrorCode::NotFound) {
+        return Ok(Vec::new());
+    }
     let mut entries = match config.multivar(name, None) {
         Ok(entries) => entries,
         Err(error) if error.code() == ErrorCode::NotFound => return Ok(Vec::new()),

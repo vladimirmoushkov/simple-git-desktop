@@ -37,6 +37,9 @@ static int index_apply_to_wd_diff(git_index *index, int action, const git_strarr
 /* An index file of this size is read faster with a thread for its checksum. */
 #define CHECKSUM_THREAD_FROM (256 * 1024)
 
+/* The map of the names is made when more than one lookup came for this many entries (names_are_due). */
+#define NAMES_ASKED_SHARE 4
+
 static const size_t INDEX_HEADER_SIZE = 12;
 
 static const unsigned int INDEX_VERSION_NUMBER_DEFAULT = 2;
@@ -387,8 +390,126 @@ GIT_INLINE(int) index_find(
 		out, &index->entries, index->entries_search, path, path_len, stage);
 }
 
+/*
+ * Simple Git Desktop: the map of the names is made when many are looked up, see
+ * third_party/libgit2-sys/README.md, patch 102. An index that was read keeps its
+ * entries in the sorted list only (NAMES_IN_LIST), where each name with its stage
+ * is there once. All else has the map (NAMES_IN_MAP).
+ *
+ * Several threads may look names up in one index while nobody changes it. So the
+ * thread that makes the map (the first that counts itself in `names_makers`) is the
+ * only one that touches it, and the others go on in the list until it's whole.
+ */
+enum {
+	NAMES_IN_MAP = 0,
+	NAMES_IN_LIST
+};
+
+/* After how many lookups the map is made: a test sets it. Below zero, by the number of entries; zero, at the reading. */
+int git_index__map_after = -1;
+
+/* For a test: whether the names are in the map. */
+int git_index__names_are_mapped(git_index *index)
+{
+	return git_atomic32_get(&index->names_state) == NAMES_IN_MAP;
+}
+
+static int names_into_map(git_index *index, const git_vector *entries)
+{
+	git_index_entry *entry;
+	size_t i;
+	int error;
+
+	if ((error = git_index_entrymap_resize(&index->entries_map, entries->length)) < 0)
+		return error;
+
+	git_vector_foreach(entries, i, entry) {
+		if ((error = git_index_entrymap_put(&index->entries_map, entry)) < 0)
+			return error;
+	}
+
+	return 0;
+}
+
+/* Whether two entries have the same stage and, as names are compared here, the same name. The list is sorted. */
+static bool names_are_doubled(const git_index *index)
+{
+	size_t i;
+
+	for (i = 1; i < index->entries.length; i++) {
+		if (index->entries._cmp(index->entries.contents[i - 1], index->entries.contents[i]) == 0)
+			return true;
+	}
+
+	return false;
+}
+
+/* The map as a reading makes it, with the entries in the order that they have in the file. */
+static int names_into_map_as_in_file(git_index *index)
+{
+	git_vector in_file = GIT_VECTOR_INIT;
+	int error;
+
+	if ((error = git_vector_dup(&in_file, &index->entries, git_index_entry_cmp)) < 0)
+		return error;
+
+	git_vector_set_sorted(&in_file, false);
+	git_vector_sort(&in_file);
+	error = names_into_map(index, &in_file);
+	git_vector_dispose(&in_file);
+	return error;
+}
+
+static bool names_are_due(git_index *index)
+{
+	int asked = git_atomic32_inc(&index->names_asked);
+
+	if (git_index__map_after >= 0)
+		return asked > git_index__map_after;
+
+	return (size_t)asked > index->entries.length / NAMES_ASKED_SHARE;
+}
+
+/* A lookup in an index that was read. It changes nothing that another lookup sees before it's done. */
+static git_index_entry *name_in_list(git_index *index, const char *path, int stage)
+{
+	size_t pos;
+
+	if (names_are_due(index) && git_atomic32_inc(&index->names_makers) == 1) {
+		if (names_into_map(index, &index->entries) == 0) {
+			git_atomic32_set(&index->names_state, NAMES_IN_MAP);
+		} else {
+			/* (out of memory: the list has every answer) */
+			git_error_clear();
+			git_index_entrymap_clear(&index->entries_map);
+			git_atomic32_set(&index->names_asked, 0);
+			git_atomic32_set(&index->names_makers, 0);
+		}
+	}
+
+	if (index_find(&pos, index, path, 0, stage) < 0)
+		return NULL;
+
+	return git_vector_get(&index->entries, pos);
+}
+
+/* For the changes, which have the index to themselves. */
+static int name_put(git_index *index, git_index_entry *entry)
+{
+	return git_index__names_are_mapped(index) ?
+		git_index_entrymap_put(&index->entries_map, entry) : 0;
+}
+
+static void name_remove(git_index *index, git_index_entry *entry)
+{
+	if (git_index__names_are_mapped(index))
+		git_index_entrymap_remove(&index->entries_map, entry);
+}
+
 void git_index__set_ignore_case(git_index *index, bool ignore_case)
 {
+	bool before = index->entries_map.ignore_case;
+
 	index->ignore_case = ignore_case;
 	index->entries_map.ignore_case = ignore_case;
 
@@ -407,6 +528,18 @@ void git_index__set_ignore_case(git_index *index, bool ignore_case)
 	git_vector_set_cmp(&index->entries,
 		ignore_case ? git_index_entry_icmp : git_index_entry_cmp);
 	git_vector_sort(&index->entries);
+
+	/* (such an index has the map from here on, the one that the reading would have made) */
+	if (ignore_case && !git_index__names_are_mapped(index) && names_are_doubled(index)) {
+		index->entries_map.ignore_case = before;
+
+		if (names_into_map_as_in_file(index) == 0)
+			git_atomic32_set(&index->names_state, NAMES_IN_MAP);
+		else
+			git_index_entrymap_clear(&index->entries_map);
+
+		index->entries_map.ignore_case = ignore_case;
+	}
 
 	git_vector_set_cmp(&index->reuc, ignore_case ? reuc_icmp : reuc_cmp);
 	git_vector_sort(&index->reuc);
@@ -551,7 +684,7 @@ static int index_remove_entry(git_index *index, size_t pos)
 
 	if (entry != NULL) {
 		git_tree_cache_invalidate_path(index->tree, entry->path);
-		git_index_entrymap_remove(&index->entries_map, entry);
+		name_remove(index, entry);
 	}
 
 	error = git_vector_remove(&index->entries, pos);
@@ -580,6 +713,9 @@ int git_index_clear(git_index *index)
 	git_pool_clear(&index->tree_pool);
 
 	git_index_entrymap_clear(&index->entries_map);
+	git_atomic32_set(&index->names_state, NAMES_IN_MAP);
+	git_atomic32_set(&index->names_asked, 0);
+	git_atomic32_set(&index->names_makers, 0);
 
 	while (!error && index->entries.length > 0)
 		error = index_remove_entry(index, index->entries.length - 1);
@@ -731,6 +867,13 @@ int git_index_read(git_index *index, int force)
 	if (!error) {
 		git_futils_filestamp_set(&index->stamp, &stamp);
 		index->dirty = 0;
+	} else {
+		/*
+		 * Simple Git Desktop: README.md, patch 107. The entries are gone, so
+		 * the file they came from has to be read again too. (Zeros are what
+		 * a file without a checksum has.)
+		 */
+		memset(index->checksum, 0xff, sizeof(index->checksum));
 	}
 
 	git_str_dispose(&buffer);
@@ -1066,7 +1209,12 @@ const git_index_entry *git_index_get_bypath(
 	key.path = path;
 	GIT_INDEX_ENTRY_STAGE_SET(&key, stage);
 
-	if (git_index_entrymap_get(&value, &index->entries_map, &key) != 0) {
+	if (!git_index__names_are_mapped(index))
+		value = name_in_list(index, path, stage);
+	else if (git_index_entrymap_get(&value, &index->entries_map, &key) != 0)
+		value = NULL;
+
+	if (value == NULL) {
 		git_error_set(GIT_ERROR_INDEX, "index does not contain '%s'", path);
 		return NULL;
 	}
@@ -1290,7 +1438,7 @@ static int index_entry_dup(
  * after `before`, as in an index that is in order; none of it otherwise. See
  * third_party/libgit2-sys/README.md, patch 80.
  */
-static size_t checked_before(const char *before, const char *path)
+static size_t checked_before(bool *in_order, const char *before, const char *path)
 {
 	size_t i, folders = 0;
 
@@ -1299,7 +1447,8 @@ static size_t checked_before(const char *before, const char *path)
 			folders = i + 1;
 	}
 
-	return (unsigned char)path[i] > (unsigned char)before[i] ? folders : 0;
+	*in_order = (unsigned char)path[i] > (unsigned char)before[i];
+	return *in_order ? folders : 0;
 }
 
 /*
@@ -1312,12 +1461,13 @@ static int index_entry_dup_read(
 	git_index_entry **out,
 	git_index *index,
 	const git_index_entry *src,
-	const char *before)
+	const char *before,
+	bool *in_order)
 {
 	const char *rest = src->path;
 
 	if (before)
-		rest += checked_before(before, src->path);
+		rest += checked_before(in_order, before, src->path);
 
 	if (!git_path_is_valid(INDEX_OWNER(index), rest, 0, GIT_PATH_REJECT_INDEX_DEFAULTS)) {
 		git_error_set(GIT_ERROR_INDEX, "invalid path: '%s'", src->path);
@@ -1663,7 +1813,7 @@ static int index_insert(
 		 * check for dups, this is actually cheaper in the long run.)
 		 */
 		if ((error = git_vector_insert_sorted(&index->entries, entry, index_no_dups)) < 0 ||
-		    (error = git_index_entrymap_put(&index->entries_map, entry)) < 0)
+		    (error = name_put(index, entry)) < 0)
 			goto out;
 	}
 
@@ -1891,6 +2041,13 @@ int git_index__fill(git_index *index, const git_vector *source_entries)
 	if (!source_entries->length)
 		return 0;
 
+	/* (its names go into the map here, those that are there already too) */
+	if (!git_index__names_are_mapped(index)) {
+		if (names_into_map(index, &index->entries) < 0)
+			return -1;
+		git_atomic32_set(&index->names_state, NAMES_IN_MAP);
+	}
+
 	if (git_vector_size_hint(&index->entries, source_entries->length) < 0 ||
 	    git_index_entrymap_resize(&index->entries_map, (size_t)(source_entries->length * 1.3)) < 0)
 		return -1;
@@ -1949,7 +2106,7 @@ int git_index_remove(git_index *index, const char *path, int stage)
 	remove_key.path = path;
 	GIT_INDEX_ENTRY_STAGE_SET(&remove_key, stage);
 
-	git_index_entrymap_remove(&index->entries_map, &remove_key);
+	name_remove(index, &remove_key);
 
 	if (index_find(&position, index, path, 0, stage) < 0) {
 		git_error_set(
@@ -2835,7 +2992,8 @@ static int read_entry(
 	const void *buffer,
 	size_t buffer_size,
 	const char *last,
-	const char *before)
+	const char *before,
+	bool *in_order)
 {
 	size_t path_length, path_offset, entry_size;
 	const char *path_ptr;
@@ -2946,8 +3104,11 @@ static int read_entry(
 		GIT_ERROR_CHECK_ALLOC_ADD(&path_len, prefix_len, suffix_len);
 		GIT_ERROR_CHECK_ALLOC_ADD(&path_len, path_len, 1);
 
-		if (path_len > GIT_PATH_MAX)
-			return index_error_invalid("unreasonable path length");
+		/* Simple Git Desktop: README.md, patch 104. The one reason that the caller keeps */
+		if (path_len > GIT_PATH_MAX) {
+			index_error_invalid("unreasonable path length");
+			return GIT_EBUFS;
+		}
 
 		tmp_path = git__malloc(path_len);
 		GIT_ERROR_CHECK_ALLOC(tmp_path);
@@ -2967,7 +3128,7 @@ static int read_entry(
 		return -1;
 	}
 
-	if (index_entry_dup_read(out, index, &entry, before) < 0) {
+	if (index_entry_dup_read(out, index, &entry, before, in_order) < 0) {
 		git__free(tmp_path);
 		return -1;
 	}
@@ -3142,6 +3303,8 @@ static int parse_index_with(
 	size_t checksum_size = git_hash_size(git_oid_algorithm(index->oid_type));
 	const char *last = NULL;
 	const char *before = NULL;
+	const git_index_entry *previous = NULL;
+	bool ordered = true;
 	const char *empty = "";
 
 #define seek_forward(_increase) { \
@@ -3164,16 +3327,14 @@ static int parse_index_with(
 
 	GIT_ASSERT(!index->entries.length);
 
-	if ((error = git_index_entrymap_resize(&index->entries_map, header.entry_count)) < 0)
-		return error;
-
 	/* Parse all the entries */
 	for (i = 0; i < header.entry_count && buffer_size > checksum_size; ++i) {
 		git_index_entry *entry = NULL;
 		size_t entry_size;
+		bool in_order = true;
 
-		if ((error = read_entry(&entry, &entry_size, index, checksum_size, buffer, buffer_size, last, before)) < 0) {
-			error = index_error_invalid("invalid entry");
+		if ((error = read_entry(&entry, &entry_size, index, checksum_size, buffer, buffer_size, last, before, &in_order)) < 0) {
+			error = error == GIT_EBUFS ? -1 : index_error_invalid("invalid entry");
 			goto done;
 		}
 
@@ -3182,15 +3343,14 @@ static int parse_index_with(
 			goto done;
 		}
 
-		if ((error = git_index_entrymap_put(&index->entries_map, entry)) < 0) {
-			index_entry_free(entry);
-			goto done;
-		}
-		error = 0;
+		/* (the stages of one name follow each other) */
+		if (!in_order && git_index_entry_cmp(previous, entry) >= 0)
+			ordered = false;
 
 		if (index->version >= INDEX_VERSION_NUMBER_COMP)
 			last = entry->path;
 		before = entry->path;
+		previous = entry;
 
 		seek_forward(entry_size);
 	}
@@ -3236,14 +3396,31 @@ static int parse_index_with(
 
 #undef seek_forward
 
+	/* Simple Git Desktop: an index out of order has the map that it always had. */
+	if ((!ordered || git_index__map_after == 0) &&
+	    (error = names_into_map(index, &index->entries)) < 0)
+		goto done;
+
 	/* Entries are stored case-sensitively on disk, so re-sort now if
 	 * in-memory index is supposed to be case-insensitive
 	 */
 	git_vector_set_sorted(&index->entries, !index->ignore_case);
 	git_vector_sort(&index->entries);
 
+	if (ordered && git_index__map_after != 0) {
+		if (index->ignore_case && names_are_doubled(index)) {
+			if ((error = names_into_map_as_in_file(index)) < 0)
+				goto done;
+		} else {
+			git_atomic32_set(&index->names_state, NAMES_IN_LIST);
+		}
+	}
+
 	index->dirty = 0;
 done:
+	/* (what was read before the fault is found as it always was) */
+	if (error < 0 && git_index__names_are_mapped(index))
+		(void)names_into_map(index, &index->entries);
 	return error;
 }
 
@@ -3936,6 +4113,7 @@ static int git_index_read_iterator(
 
 	git_vector_swap(&new_entries, &index->entries);
 	git_index_entrymap_swap(&index->entries_map, &new_entries_map);
+	git_atomic32_set(&index->names_state, NAMES_IN_MAP);
 
 	git_vector_foreach(&remove_entries, i, entry) {
 		if (index->tree)

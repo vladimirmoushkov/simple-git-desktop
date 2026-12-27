@@ -23,8 +23,8 @@
 //! text of the `[branch "<old>"]` sections, as `git config --rename-section` does), then every worktree that has the
 //! old branch checked out gets its HEAD pointed at the new name, and only then is the old name deleted. A failure after
 //! the first step leaves both names, and the error says so. A name that is a folder of the other (`x` to `x/y`) goes
-//! through a temporary name. Two names that differ only in capitals on a case-insensitive disk are refused (they would
-//! be one file). A rebase or bisect in progress on the old name is refused. Before the first commit only HEAD and the
+//! through a temporary name. Two names that the disk has one file for (`Topic` and `topic`, `É` and `é`; the disk is
+//! asked, see `share_a_name`) are both in `packed-refs` until each HEAD has moved ([`Respelling`]). A rebase or bisect in progress on the old name is refused. Before the first commit only HEAD and the
 //! settings move.
 //!
 //! **Switch** takes `HEAD.lock` first (HEAD must still be what was read), announces the ref updates to
@@ -45,7 +45,7 @@ use super::identity::{self, Ident};
 use super::index_txn::{IndexTxn, SeenIndex};
 use super::lock_owner::SwitchOwner;
 use super::new_branch::{self, Follows};
-use super::refs::{self, HeadState};
+use super::refs::{self, HeadState, Respelling};
 use super::remote_rules::{self, Mapped, Upstreams};
 use super::sparse_move::{self, Border, Conflicts, touched};
 use super::worktree_guard::{self, MoveRequest, Wording};
@@ -410,13 +410,9 @@ pub fn delete_branch(
     let repo = super::open_for_write(git, location, OP)?;
     let given = name;
     let name = &*crate::ref_store::one_spelling(&repo, given, OP)?;
-    let reference = repo
-        .find_reference(&branch_ref(name))
-        .map_err(|_| git_error(format!("error: branch '{name}' not found"), 1))?;
-    let Some(tip) = reference.target() else {
+    let Some(tip) = refs::exactly(&repo, &branch_ref(name))? else {
         return Err(git_error(format!("error: branch '{name}' not found"), 1));
     };
-    drop(reference);
     let uses = branch_uses(&repo, name, true, UsesOf::Branch)?;
     if !uses.is_empty() {
         return Err(branch_in_use_error(&uses, name, BranchVerb::Delete));
@@ -478,14 +474,10 @@ fn admin_folder(repo: &Repository, place: &str) -> PathBuf {
 }
 
 /// Re-points one worktree's HEAD (its `HEAD.lock` already held) to the new name, and logs it.
-fn repoint_head(lock: HeadLock, new: &str, tip: Oid, who: &Ident, message: &str) -> Result<()> {
+fn repoint_head(lock: HeadLock, new: &str, old: Oid, tip: Oid, who: &Ident, message: &str) -> Result<()> {
     super::failpoint("rename:head").map_err(|e| git_error(format!("fatal: cannot write HEAD: {e}"), 128))?;
     // Git re-points each HEAD with a symbolic-ref update whose old value is unknown: zeros in every worktree's log
-    lock.write_symref(new, Some(LogEntry { old: zero_beside(tip), new: tip, who, message }))
-}
-
-fn fold(name: &str) -> String {
-    name.to_ascii_lowercase()
+    lock.write_symref(new, Some(LogEntry { old, new: tip, who, message }))
 }
 
 /// One name is a folder of the other (`x` and `x/y`): both cannot be loose files at once.
@@ -501,24 +493,21 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     let repo = super::open_for_write(git, location, OP)?;
     let (old, new) = (&*crate::ref_store::one_spelling(&repo, old, OP)?, &*git.new_branch_name(location, new));
     let head = HeadState::read(&repo)?;
-    let old_ref = repo.find_reference(&branch_ref(old)).ok();
-    let Some(tip) = old_ref.as_ref().and_then(|r| r.target()) else {
+    let Some(tip) = refs::exactly(&repo, &branch_ref(old))? else {
         return rename_unborn(git, location, &repo, &head, old, new, cancel);
     };
-    drop(old_ref);
     if old == new {
         return Ok(());
     }
-    if old != new && fold(old) == fold(new) && refs::disk_ignores_case(repo.commondir()) {
-        return Err(unsupported_error(
-            OP,
-            format!(
-                "'{old}' and '{new}' differ only in capitals, and this file system treats them as one file, so the \
-                 new name cannot be created beside the old one; rename the branch to another name first. Nothing was changed"
-            ),
-        ));
-    }
-    if exists(&repo, new) {
+    let common = repo.commondir();
+    let is_there = exists(&repo, new);
+    let has_files = !crate::ref_store::has_tables(common);
+    // (the file of the old name answers for the new one where the disk has one for both)
+    let is_another = is_there && !(has_files && !refs::is_listed(&repo, &branch_ref(new))?);
+    let is_one_file = !is_another && has_files && refs::share_a_name(common, &branch_ref(old), &branch_ref(new), OP)?;
+    if is_one_file {
+        refuse_shared_folder(&repo, old, new, OP)?;
+    } else if is_there {
         return Err(git_error(format!("fatal: a branch named '{new}' already exists"), 128));
     }
     let uses = branch_uses(&repo, old, true, UsesOf::Head)?;
@@ -568,6 +557,11 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     let mut staged = StagedLog::write(repo.commondir(), &text, &old_log_path)?;
     cancel.check()?;
     refs::refuse_held(&repo, &old_ref_name, OP)?;
+    if is_one_file {
+        let change = Respelling::lock(&repo, &old_ref_name, &new_ref, tip, OP)?;
+        let renamed = Renamed { new, tip, found: tip, who: &who, message: &message };
+        return respell(&repo, &mut hooks, change, &renamed, head_locks, (config, new_config), staged, cancel);
+    }
 
     let new_log = log_file(repo.commondir(), &new_ref);
     let conflict = names_conflict(old, new);
@@ -656,6 +650,11 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
         drop(config);
     }
 
+    // (asked once more now that the new name has its file: when the old one's is the same, it is never deleted, nor undone)
+    let common = repo.commondir();
+    if !conflict && crate::same_names::same_file(&common.join(&old_ref_name), &common.join(&new_ref)) {
+        return Err(report(false, "this disk has one file for both names"));
+    }
     // 4. the old name, only if it is still where it was (already gone when a temporary name was used)
     if !conflict
         && let Err(error) = super::failpoint("rename:old-ref")
@@ -687,28 +686,173 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     // one transaction each, with no old value, announced before the write. A hook that refuses `preparing` or `prepared`
     // stops here with the branch renamed and that HEAD (and the ones after it) still naming the old name, as it does in
     // Git (the lock of each HEAD was taken before anything changed, so what is refused is only the hook).
-    let moved = format!("{} ref:{} HEAD\n", zero_beside(tip), new_ref);
-    // The worktree Git runs in also logs the removal of the old name on its HEAD, with the removal itself (so it is there
-    // even when a hook refuses the HEAD move that follows).
-    for (lock, is_own) in &head_locks {
-        if *is_own {
-            lock.append_log(&LogEntry { old: tip, new: zero_beside(tip), who: &who, message: &message });
-        }
-    }
-    for (lock, _) in head_locks {
-        prepared(&mut hooks, moved.as_bytes(), cancel)?;
-        match repoint_head(lock, new, tip, &who, &message) {
-            Ok(()) => ended(&mut hooks, "committed", moved.as_bytes()),
-            Err(error) => {
-                ended(&mut hooks, "aborted", moved.as_bytes());
-                problems.push(format!("the HEAD of a working folder could not be moved to it ({error})"));
-            }
-        }
-    }
+    let renamed = Renamed { new, tip, found: zero_beside(tip), who: &who, message: &message };
+    renamed.move_heads(head_locks, &mut hooks, &mut problems, cancel)?;
     if !problems.is_empty() {
         return Err(report(true, &problems.join("; ")));
     }
     Ok(())
+}
+
+/// What each HEAD is told when it follows a branch to its new name.
+struct Renamed<'a> {
+    new: &'a str,
+    tip: Oid,
+    /// What HEAD leads to under the old name by then, for its reflog: nothing, or the branch where the disk has one name for both.
+    found: Oid,
+    who: &'a Ident,
+    message: &'a str,
+}
+
+impl Renamed<'_> {
+    /// Points every HEAD that had the branch at the new name. An error is a hook that refused; what could not be written is one
+    /// of the `problems`.
+    fn move_heads(
+        &self,
+        head_locks: Vec<(HeadLock, bool)>,
+        hooks: &mut HookSet,
+        problems: &mut Vec<String>,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        let Renamed { new, tip, who, message, .. } = *self;
+        let moved = format!("{} ref:{} HEAD\n", zero_beside(tip), branch_ref(new));
+        // The worktree Git runs in also logs the removal of the old name on its HEAD, with the removal itself (so it is there
+        // even when a hook refuses the HEAD move that follows).
+        for (lock, is_own) in &head_locks {
+            if *is_own {
+                lock.append_log(&LogEntry { old: tip, new: zero_beside(tip), who, message });
+            }
+        }
+        for (lock, _) in head_locks {
+            prepared(hooks, moved.as_bytes(), cancel)?;
+            match repoint_head(lock, new, self.found, tip, who, message) {
+                Ok(()) => ended(hooks, "committed", moved.as_bytes()),
+                Err(error) => {
+                    ended(hooks, "aborted", moved.as_bytes());
+                    problems.push(format!("the HEAD of a working folder could not be moved to it ({error})"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Where the disk has one folder for two spellings, it has one of them for all branches in it: with `Feature/y` beside it,
+/// `Feature/x` cannot become `feature/x`, the next commit's file would be `Feature/x` again.
+fn refuse_shared_folder(repo: &Repository, old: &str, new: &str, operation: &str) -> Result<()> {
+    use crate::same_names::{composed, same_file};
+    let (common, old, new) = (repo.commondir(), branch_ref(old), branch_ref(new));
+    let mut references = repo.references()?;
+    for name in references.names() {
+        let Ok(name) = name else { continue };
+        if name == old {
+            continue;
+        }
+        for ((one, _), (other, _)) in name.match_indices('/').zip(new.match_indices('/')) {
+            let (one, other) = (&name[..one], &new[..other]);
+            // (a packed branch has no folder to ask, so the letters count as well: that refuses more, and loses nothing)
+            let is_alike = || {
+                composed(one).to_lowercase() == composed(other).to_lowercase()
+                    || same_file(&common.join(one), &common.join(other))
+            };
+            if composed(one) != composed(other) && is_alike() {
+                return Err(unsupported_error(
+                    operation,
+                    format!(
+                        "the branch '{}' is in the folder '{}' too, and this file system has one folder for both \
+                         spellings; rename the branches of that folder to another folder first. Nothing was changed",
+                        name.trim_start_matches("refs/heads/"),
+                        one.trim_start_matches("refs/heads/")
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The rename where the two names are one file. The hook hears what it hears of every rename, the old name's removal first: that
+/// is refused with nothing changed. ("committed" comes when the new name is there; the old one leaves `packed-refs` last.)
+#[allow(clippy::too_many_arguments)]
+fn respell(
+    repo: &Repository,
+    hooks: &mut HookSet,
+    change: Respelling,
+    renamed: &Renamed<'_>,
+    head_locks: Vec<(HeadLock, bool)>,
+    (config, new_config): (config_text::ConfigEdit, Option<String>),
+    mut staged: StagedLog,
+    cancel: &Cancel,
+) -> Result<()> {
+    const OP: &str = "rename a branch";
+    let (new, tip) = (renamed.new, renamed.tip);
+    let old_ref = change.old().to_string();
+    let old = old_ref.strip_prefix("refs/heads/").unwrap_or(&old_ref);
+    let line = transaction_line(Format::of_id(tip), Some(tip), None, &old_ref);
+    RefTransaction::deletion(tip, &old_ref).prepare_deletion(hooks, cancel)?;
+    // until the file is gone everything can go back
+    let mut settings = None;
+    let begun = change.begin().and_then(|()| {
+        if let Some(edited) = new_config {
+            super::failpoint("rename:config")
+                .map_err(|e| git_error(format!("fatal: cannot write config.lock: {e}"), 128))?;
+            settings = Some(config.commit_kept(&edited)?);
+        }
+        change.remove_file()
+    });
+    if let Err(error) = begun {
+        ended(hooks, "aborted", &line);
+        let left = settings.and_then(|s| s.take_back_whole(OP, "the settings of the new name"));
+        let taken_back = change.take_back();
+        let cause = error.to_string().trim_start_matches("fatal: ").trim_end_matches('.').to_string();
+        let error = match taken_back {
+            Ok(()) if left.is_none() => {
+                git_error(format!("fatal: cannot rename the branch: {cause}. Nothing was changed."), 128)
+            }
+            Ok(()) => git_error(format!("error: the branch is still '{old}': {cause}. No commit was lost."), 128),
+            Err(_) => git_error(
+                format!(
+                    "error: both '{old}' and '{new}' may be there now, at the same commit: {cause}. No commit was lost."
+                ),
+                128,
+            ),
+        };
+        return Err(config_text::with_left(error, &Vec::from_iter(left)));
+    }
+    ended(hooks, "committed", &line);
+    let mut problems = Vec::new();
+    let new_log = log_file(repo.commondir(), &branch_ref(new));
+    if let Err(error) = staged.install(&new_log) {
+        // (the old log is still in its place, which is this name's too)
+        problems.push(format!("the rename could not be written to its reflog ({error})"));
+    } else {
+        let old_log = log_file(repo.commondir(), &old_ref);
+        if crate::same_names::same_file(&old_log, &new_log) {
+            // a file that is put over one in another spelling keeps that one's name on some disks
+            let _ = std::fs::rename(&old_log, &new_log);
+        } else {
+            remove_log(repo, &old_ref);
+        }
+    }
+    let refused = renamed.move_heads(head_locks, hooks, &mut problems, cancel);
+    if refused.is_ok() && problems.iter().any(|problem| problem.starts_with("the HEAD")) {
+        // a HEAD that still has the old name keeps its branch
+        return Err(git_error(
+            format!(
+                "error: the branch is now '{new}', and '{old}' is still there: {}. No commit was lost.",
+                problems.join("; ")
+            ),
+            128,
+        ));
+    }
+    if let Err(error) = change.finish() {
+        problems.push(format!("'{old}' is still there too ({error})"));
+    }
+    refused?;
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(git_error(format!("error: the branch is now '{new}', but {}. No commit was lost.", problems.join("; ")), 128))
 }
 
 /// `x` to `x/y` (or back): the loose ref of one is a file where the other needs a folder. The branch is kept as a
@@ -1782,7 +1926,7 @@ pub fn finish_interrupted_rename(
         if admin.components().eq(repo.path().components()) && log_message(logged) != message.as_bytes() {
             lock.append_log(&LogEntry { old: tip, new: zero_beside(tip), who: &who, message: &message });
         }
-        repoint_head(lock, new, tip, &who, &message)?;
+        repoint_head(lock, new, zero_beside(tip), tip, &who, &message)?;
     }
     drop_ref(&repo, &mut hooks, &current.temporary, tip, OP, cancel)?;
     Ok(notes)

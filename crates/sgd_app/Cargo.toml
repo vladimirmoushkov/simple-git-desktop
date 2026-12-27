@@ -9,6 +9,11 @@ license.workspace = true
 name = "simple-git-desktop"
 path = "src/main.rs"
 
+# Has its own `main`: macOS makes the executor on the main thread only.
+[[test]]
+name = "background_stack"
+harness = false
+
 [features]
 # `--selfcheck` and `--shots` (src/selfcheck): the real window runs on GPUI's test platform (no window is shown) and the
 # view tests' own steps run from the binary. On by default, so every build (the packages too) has them: the packages'

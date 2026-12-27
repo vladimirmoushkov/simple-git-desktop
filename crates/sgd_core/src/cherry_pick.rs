@@ -509,6 +509,11 @@ impl Git {
     /// Local and remote-tracking branches with their tips (`git for-each-ref`), locals first, each sorted by name
     /// (C#: `ListBranchTipsAsync`).
     pub fn list_branch_tips(&self, location: &RepositoryLocation) -> Result<Vec<BranchTip>> {
+        let read = crate::held_file::one_read(|| Some(location.clone()), || self.branch_tips(location));
+        read.map_err(|error| crate::held_file::told_branches(location, error))
+    }
+
+    fn branch_tips(&self, location: &RepositoryLocation) -> Result<Vec<BranchTip>> {
         crate::ref_store::packed_order::check(&location.common_directory)?;
         if self.is_native() {
             if let Some(tips) = self.try_branch_tips(location) {

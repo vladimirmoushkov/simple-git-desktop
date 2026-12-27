@@ -241,6 +241,13 @@ int git_sortedcache_lockandload(git_sortedcache *sc, git_str *buf)
 	return 1; /* return 1 -> file needs reload and was successfully loaded */
 
 unlock:
+	/*
+	 * Simple Git Desktop: README.md, patch 107. The stamp is that of a
+	 * file that was not read.
+	 */
+	if (error < 0)
+		git_futils_filestamp_set(&sc->stamp, NULL);
+
 	git_sortedcache_wunlock(sc);
 	return error;
 }

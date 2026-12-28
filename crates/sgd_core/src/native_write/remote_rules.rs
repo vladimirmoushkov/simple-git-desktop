@@ -281,6 +281,24 @@ pub(crate) enum Unclear {
     Setting(Unusable),
 }
 
+impl Unclear {
+    /// What a person is told who sees a checkout without its upstream. None where the settings cannot be read at all.
+    pub fn shown(&self) -> Option<String> {
+        match self {
+            Unclear::Rule { remote, what, rule } => {
+                Some(format!("the remote {remote} has an invalid {what} setting ({rule})"))
+            }
+            Unclear::Setting(Unusable { setting, why: Why::NoValue }) => {
+                Some(format!("the setting {setting} has no value"))
+            }
+            Unclear::Setting(Unusable { setting, why: Why::NotText }) => {
+                Some(format!("the value of the setting {setting} is not UTF-8 text"))
+            }
+            Unclear::Setting(_) => None,
+        }
+    }
+}
+
 impl From<Unusable> for Unclear {
     fn from(setting: Unusable) -> Unclear {
         Unclear::Setting(setting)

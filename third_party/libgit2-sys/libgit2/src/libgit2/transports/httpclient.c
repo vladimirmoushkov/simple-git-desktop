@@ -139,7 +139,8 @@ struct git_http_client {
 	 */
 	unsigned is_push : 1,
 	         has_kept : 1,
-	         request_ended : 1;
+	         request_ended : 1,
+	         is_all_out : 1; /* all of the push went out */
 	http_client_state kept_state;
 
 	/* Simple Git Desktop: "not yet", so often for this request (patch 90) */
@@ -147,6 +148,12 @@ struct git_http_client {
 
 	/* Simple Git Desktop: when the last byte came (git_time_monotonic) */
 	uint64_t last_read;
+
+	/*
+	 * Simple Git Desktop: README.md, patch 122. This server has answered
+	 * another request on a connection after the first.
+	 */
+	unsigned has_stayed_open : 1;
 
 	/* Temporary buffers to avoid extra mallocs */
 	git_str request_msg;
@@ -1066,6 +1073,7 @@ static int setup_hosts(
 		free_auth_context(&client->server);
 
 		client->connected = 0;
+		client->has_stayed_open = 0;
 
 		/* Simple Git Desktop: a tunnel leads to one server only */
 		client->proxy_connected = 0;
@@ -1278,21 +1286,29 @@ static void close_stream(git_http_server *server)
  * Simple Git Desktop: may this request go on the connection of the one before?
  * What is pushed may only when the list of references has just come on it, and
  * a look at it shows neither its end nor anything waiting (README.md, patch 51).
+ * After the small request before a large push the look comes too early to see an
+ * end that follows the answer. So the server must have shown that it does not end
+ * its connections with an answer: it has answered two requests on one (patch 122).
  */
 #define GIT_HTTP_PUSH_IDLE_MAX 1000 /* milliseconds */
+
+/* The small request can go again, but on a connection that is gone it could wait for the time limit first. */
+#define GIT_HTTP_QUESTION_IDLE_MAX 30000 /* milliseconds */
 
 static bool may_reuse_connection(
 	git_http_client *client,
 	git_http_request *request)
 {
 	git_stream *stream = client->server.stream;
+	uint64_t idle = git_time_monotonic() - client->last_read;
 
 	if (!request->new_connection)
-		return true;
+		return !request->is_question || idle <= GIT_HTTP_QUESTION_IDLE_MAX;
 
-	return request->after_the_list && client->is_1_1 &&
-	       !client->read_buf.size &&
-	       git_time_monotonic() - client->last_read <= GIT_HTTP_PUSH_IDLE_MAX &&
+	return (request->after_the_list ||
+	        (request->after_a_question && client->has_stayed_open)) &&
+	       client->is_1_1 && !client->read_buf.size &&
+	       idle <= GIT_HTTP_PUSH_IDLE_MAX &&
 	       stream && stream->is_quiet && stream->is_quiet(stream);
 }
 
@@ -1396,8 +1412,15 @@ GIT_INLINE(int) client_read(git_http_client *client)
 	read_len = git_stream_read(stream, buf, max_len);
 
 	if (read_len > 0) {
+		/* Simple Git Desktop: README.md, patch 122 */
+		if (client->reused)
+			client->has_stayed_open = 1;
+
 		client->answered = 1;
 		client->last_read = git_time_monotonic();
+
+		/* Sending failed first, but this server had the request (patch 122) */
+		client->was_closed = 0;
 	} else
 		connection_failed(client, (int)read_len);
 
@@ -1554,6 +1577,7 @@ int git_http_client_send_request(
 
 	client->was_closed = 0;
 	client->is_push = request->is_push;
+	client->is_all_out = 0;
 	client->request_ended = 0;
 	client->interim_answers = 0;
 
@@ -1630,6 +1654,12 @@ bool git_http_client_was_closed(git_http_client *client)
 	client->state = NONE;
 	git_str_clear(&client->read_buf);
 	return true;
+}
+
+/* Simple Git Desktop: README.md, patch 122 */
+bool git_http_client_may_be_unasked(git_http_client *client)
+{
+	return client->reused && client->is_all_out;
 }
 
 /* Simple Git Desktop: the next request goes on a new connection */
@@ -1795,6 +1825,7 @@ int git_http_client_read_response(
 			git_error_clear();
 		} else if (client->is_push) {
 			/* Simple Git Desktop: now the server has it all, and checks it */
+			client->is_all_out = 1;
 			git_server_wait__tell(GIT_SERVER_WAIT_PUSH_SENT);
 			git_server_wait__tell(GIT_SERVER_WAIT_WORKS);
 		}

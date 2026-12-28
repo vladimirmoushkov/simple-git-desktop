@@ -155,3 +155,61 @@ fn turn_off_with_nothing_on_does_not_touch_the_file() {
     git.turn_off_git_speed_ups(&location, &Cancel::new()).expect("turn off");
     assert_eq!((std::fs::read(&file).unwrap(), std::fs::metadata(&file).unwrap().modified().unwrap()), before);
 }
+
+/// Both are on and the write fails at one of its steps, or finds another program's lock: neither is off, as the error says, and
+/// the next try turns off both. (A kill: `native_kill`.)
+#[test]
+fn a_turn_off_that_fails_changes_neither_and_can_be_made_again() {
+    use sgd_core::native_write::set_failpoint;
+    common::git_executable();
+    let sandbox = Sandbox::new("turn_off_stopped");
+    let git = common::native(Vec::new());
+    let checkout = sandbox.init("repo");
+    let file = checkout.join(".git").join("config");
+    let plain = std::fs::read(&file).unwrap();
+    for key in ["core.fsmonitor", "core.untrackedCache"] {
+        run(&checkout, &["config", key, "true"]);
+    }
+    let both = std::fs::read(&file).unwrap();
+    let location = git.open(&checkout).expect("open");
+    let steps = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = steps.clone();
+    set_failpoint(Some(Box::new(move |name| {
+        seen.borrow_mut().push(name.to_string());
+        None
+    })));
+    let done = git.turn_off_git_speed_ups(&location, &Cancel::new());
+    set_failpoint(None);
+    done.expect("turn off");
+    assert_eq!(std::fs::read(&file).unwrap(), plain);
+    let steps = steps.take();
+    println!("{steps:?}");
+    assert!(!steps.is_empty());
+    for (at, name) in steps.iter().enumerate() {
+        let what = format!("{at} {name}");
+        std::fs::write(&file, &both).unwrap();
+        let mut count = 0;
+        set_failpoint(Some(Box::new(move |_| {
+            count += 1;
+            (count == at + 1).then_some(false)
+        })));
+        let outcome = git.turn_off_git_speed_ups(&location, &Cancel::new());
+        set_failpoint(None);
+        let error = outcome.expect_err("a step failed");
+        assert!(!checkout.join(".git").join("config.lock").exists(), "{what}");
+        assert!(std::fs::read(&file).unwrap() == both, "{what}: one is off already: {error:#}");
+        git.turn_off_git_speed_ups(&location, &Cancel::new()).unwrap_or_else(|error| panic!("{what}: {error:#}"));
+        assert_eq!(std::fs::read(&file).unwrap(), plain, "{what}");
+    }
+    // another program holds the file
+    std::fs::write(&file, &both).unwrap();
+    let lock = checkout.join(".git").join("config.lock");
+    std::fs::write(&lock, "somebody else's").unwrap();
+    let error = git.turn_off_git_speed_ups(&location, &Cancel::new()).expect_err("locked").to_string();
+    assert!(error.contains("nothing was changed (config.lock exists)"), "{error}");
+    assert_eq!(std::fs::read(&file).unwrap(), both);
+    assert_eq!(std::fs::read(&lock).unwrap(), b"somebody else's");
+    std::fs::remove_file(&lock).unwrap();
+    git.turn_off_git_speed_ups(&location, &Cancel::new()).expect("the next try");
+    assert_eq!(std::fs::read(&file).unwrap(), plain);
+}

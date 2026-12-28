@@ -68,12 +68,15 @@ fn publishing_says_that_somebody_holds_the_configuration_and_changes_nothing_of_
     }
     let output =
         common::command().current_dir(&git).args(["push", "--quiet", "-u", "origin", "topic"]).output().unwrap();
-    // (Git ends with success all the same; the engine's error is what the person gets to see)
-    assert!(String::from_utf8_lossy(&output.stderr).contains("could not lock config file"));
+    // (Git ends with success all the same, and so does the engine, which says it beside the result)
+    assert!(output.status.success() && String::from_utf8_lossy(&output.stderr).contains("could not lock config file"));
     let engine = native();
-    let error = engine.push(&engine.open(&ours).unwrap(), "topic", Some("origin"), None).unwrap_err();
-    let said = format!("{error:#}");
-    assert!(said.contains("topic was pushed") && said.contains("config.lock exists"), "{said}");
+    let at = engine.open(&ours).unwrap();
+    let said = engine.push_noticing(&at, "topic", Some("origin"), None, &sgd_core::Cancel::new(), None).unwrap();
+    assert!(
+        said.len() == 1 && said[0].contains("topic was pushed") && said[0].contains("config.lock exists"),
+        "{said:?}"
+    );
     assert_eq!(config(&ours), before);
     for (clone, name) in [(&git, "git"), (&ours, "ours")] {
         assert_eq!(std::fs::read(clone.join(".git/config.lock")).unwrap(), b"", "it is not ours to remove");

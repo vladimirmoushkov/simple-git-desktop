@@ -95,7 +95,7 @@ impl HeadLock {
         if self.content() == format!("ref: {target}") { Ok(()) } else { Err(moved("HEAD")) }
     }
 
-    /// `symref`: HEAD is pointed at a branch (Git: `create_symref`), otherwise detached (`update_ref`); the two fail in
+    /// `symref`: HEAD is pointed at a branch, otherwise detached (`update_ref`); the two fail in
     /// different words.
     fn replace(&mut self, text: &str, symref: bool) -> Result<()> {
         let mut file = std::fs::OpenOptions::new()

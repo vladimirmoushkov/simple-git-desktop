@@ -10,61 +10,58 @@ Simple Git Desktop
 
 ## Short description
 
-A native desktop Git client built around worktrees: one window, the change in front of you, and the next sync step on
-a single button. Requires Git for Windows.
+A desktop Git client built around worktrees: one window, the change in front of you, and the next sync step on a single
+button. Git does not have to be installed.
 
 ## Description
 
-Simple Git Desktop is a desktop Git client for engineers. It keeps GitHub Desktop's simplicity, one window with the
-change in front of you, and adds what engineers reach for every day: worktrees side by side, stashes, a diff that
-stays readable and fast on very large files, history search, squash, and per-repository sign-in.
+Simple Git Desktop is a desktop Git client for engineers: one window with the change in front of you, worktrees side by
+side, stashes, line-by-line staging, history search, cherry-pick, squash, submodules and a sign-in per remote.
 
 Git worktrees let one repository keep several branches checked out side by side: a feature in one folder, a hotfix in
-another, a review in a third. Simple Git Desktop is built around them. The title bar holds three selectors,
-repository, worktree and branch, so moving between checkouts is one click. Everything below them is about the
-change: what is modified, what is staged, and what the diff says.
+another, a review in a third. The title bar holds three selectors, repository, worktree and branch. Everything below
+them is about the change: what is modified, what is staged, and what the diff says.
 
-It stays responsive on large repositories. Every Git read runs in the background, the latest request always wins,
-and the diff is drawn directly rather than built from controls, so a 60,000-line comparison scrolls as smoothly as a
-short one. It is a native .NET app, not a bundled browser.
+The app reads and writes repositories with its own built-in engine, so you do not need to install Git. It follows your
+Git configuration. It runs your repository's hooks; on Windows these are shell scripts and need Git for Windows.
+Signed commits need your signing program (gpg or ssh-keygen). Where the engine cannot do something the way Git does it,
+the app says so and leaves it undone.
 
-Simple Git Desktop works with the Git you install. It requires Git for Windows 2.36 or later, free from
-https://git-scm.com/downloads/win. Without it, the app says so on its first screen and links to the download.
+The app collects no data and has no account or server of its own. It is open source under the GNU General Public
+License, version 3 or later.
 
-The app collects no data and has no account or server: it reaches the network only through the Git commands you run.
-It is open source under the GNU General Public License, version 3 or later.
+## What's new in this version
 
-## What's new in this version (0.34.3)
+- No Git installation is needed: the app has its own engine.
+- Stage or unstage single lines: click a changed line number, or pick several.
+- Find in the comparison (Ctrl+F), select and copy text from it, and copy a file's path relative to the repository.
+- Syntax colors for about 100 languages.
+- Git LFS without the git-lfs program: large files are downloaded and uploaded by the app.
+- A merge that stopped can be finished or aborted in the app; before aborting, it lists what would be lost.
+- The app asks in its own windows for a password or token, an SSH passphrase, or whether to trust a server.
+- Tab reaches what the mouse reaches.
+- Rewritten in Rust. Your settings, repositories, identities and commit drafts carry over.
+- Gone: the Git path setting, "Speed up Git" and the Plink choice for SSH.
 
-- A new app icon: four commits on a main line and a branch that splits off and merges back. It also sits in the window's top-left corner and opens the project's page on GitHub.
-- Open the checkout's folder or a terminal from right under the repository button.
-- Rows in the repository, worktree and branch lists keep their height when their actions appear.
-
-From 0.34.1, the first Store version:
-
-- Now in the Microsoft Store, which installs and updates it.
-- Cherry-pick commits from another branch's history; each copy records where it came from.
-- Submodules as sub-repositories: see what moved and what changed inside, open a submodule, and add, update or remove submodules.
-- Much faster refresh on large repositories with submodules, and an optional "Speed up Git" that turns on Git's own file monitor and untracked-files cache.
-- Copy diagnostics in Settings, for bug reports without names, emails or repository paths.
-- Without Git, the first screen says Git is required and links to the download.
+Speed: to be filled in after the measurements.
 
 ## Product features
 
 1. Repository, worktree and branch selectors in the title bar: switch checkouts in one click.
-2. Add, move, lock, unlock and delete worktrees; a worktree with changes is never deleted by accident.
-3. Stage and unstage from the row, the context menu or the keyboard; commit to the branch named on the button.
-4. Unified, side-by-side and stacked diffs with syntax colors and word-level marks, fast on very large files.
+2. Add, move, lock, unlock and delete worktrees; a worktree with changes is never deleted without a question.
+3. Stage and unstage files, hunks and single lines; commit to the branch named on the button.
+4. Unified, side-by-side and stacked diffs with syntax colors, word-level marks and Find.
 5. Stashes: stash and switch branches, see a stash's files and diffs, apply or delete it.
-6. History with search by commit ID or message, a file filter, merge comparison and squash.
+6. History with search by commit ID or message, a file filter, merge comparison, cherry-pick and squash.
 7. One sync button for the next step (fetch, pull or push), with the commits it will move.
-8. Per-repository sign-in through Git Credential Manager, OpenSSH or Pageant; the app stores no secrets.
-9. Light and dark themes, full keyboard access, and screen reader names on every control.
-10. Runs your own Git for Windows; no account, no telemetry.
+8. Sign-in per remote: a password or token, an SSH key or agent, or the Windows account.
+9. Light and dark themes, keyboard access, and screen reader names on controls.
+10. Built-in Git engine; no account, no telemetry.
 
 ## Additional system requirements
 
-- Minimum: Git for Windows 2.36 or later (https://git-scm.com/downloads/win); Windows 10 version 1809 or later, x64.
+- Minimum: Windows 10 version 1809 or later, x64.
+- Optional: Git for Windows, for repositories with hooks.
 - Recommended: keyboard and mouse.
 
 ## Search terms (keywords)
@@ -115,30 +112,25 @@ caption.
 - Restricted capability **runFullTrust** (the package's only capability; every packaged desktop app declares it).
   The answer to "Why do you need the runFullTrust capability, and how will it be used in your product?":
 
-> Simple Git Desktop is a Win32 desktop application (.NET 10 with the Avalonia UI framework), not a UWP app. It is
-> packaged as MSIX for the Store with the desktop bridge, and runFullTrust is the capability every packaged desktop
-> app needs in order to run. It is the only capability the package declares.
+> Simple Git Desktop is a Win32 desktop application written in Rust, not a UWP app. It is packaged as MSIX for the
+> Store with the desktop bridge, and runFullTrust is the capability every packaged desktop app needs in order to run.
+> It is the only capability the package declares.
 >
 > How the app uses it:
-> - It is a Git client: to read and change repositories it starts the user's own installed Git for Windows (git.exe)
->   as child processes. Git in turn runs the user's credential helpers (Git Credential Manager, OpenSSH, Pageant)
->   when the user fetches, pulls or pushes.
-> - It opens repositories wherever the user keeps them on their drives (folders the user chooses), and Git reads and
->   writes the working files and the .git folders there.
-> - At the user's request it opens a repository folder in File Explorer, a file in the user's chosen editor, or a
->   terminal in the repository folder.
+> - It is a Git client: it reads and changes repositories in folders the user chooses, wherever they are on their
+>   drives.
+> - It starts other programs only where the user's repository or settings ask for it: the repository's hooks, the
+>   user's signing program and SSH program, and, at the user's request, File Explorer, an editor or a terminal.
 >
 > The app runs as the signed-in user without elevation. It installs no services, drivers or startup tasks and does
-> not change system settings. It collects no data and has no account or server; the Store edition makes no network
-> requests of its own, and all network traffic is Git talking to the remotes the user configured. The source code is
-> public under the GNU General Public License, version 3 or later: https://github.com/vladimirmoushkov/simple-git-desktop
+> not change system settings. It collects no data and has no account or server; the Store edition does not check for
+> updates, and it connects to the servers of the repositories the user works with. The source code is public under
+> the GNU General Public License, version 3 or later: https://github.com/vladimirmoushkov/simple-git-desktop
 
 ## Notes for certification
 
 Paste into the submission's "Notes for certification":
 
-> Simple Git Desktop is a Git client and runs the user's installed Git. Please install Git for Windows
-> (https://git-scm.com/downloads/win, default options) before testing. Without Git the first screen shows "Git is
-> required" with a link to the download and a Check again button. To try the app: choose Clone, enter
-> https://github.com/vladimirmoushkov/simple-git-desktop.git and a folder, then open the cloned repository, edit a
-> file and see it under Changes. No account or sign-in is needed. The app uses the network only through Git.
+> Simple Git Desktop is a Git client with its own engine; nothing else has to be installed. To try the app: choose
+> Clone, enter https://github.com/vladimirmoushkov/simple-git-desktop.git and a folder, then open the cloned
+> repository, edit a file and see it under Changes. No account or sign-in is needed.

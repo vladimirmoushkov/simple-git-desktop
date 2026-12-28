@@ -10,6 +10,10 @@
 #![allow(dead_code)]
 
 use std::cell::Cell;
+/// Git's own answers, read by the same readers as the engine's twin tests use.
+#[path = "../../../sgd_core/tests/common/oracle.rs"]
+pub mod oracle;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;

@@ -2,6 +2,7 @@
 //! behaviour.
 
 use crate::Git;
+use crate::ignored_submodules::{Hidden, Submodules};
 use crate::model::*;
 use crate::native::{self, ReadRoute};
 use crate::parse::*;
@@ -123,8 +124,30 @@ impl Git {
         commit: &str,
         parent: Option<&str>,
     ) -> Result<Vec<CommitFile>> {
+        Ok(self.commit_files_listed(location, commit, parent, Hidden::LeftOut)?.0)
+    }
+
+    /// [`Git::commit_files`], and whether the list may be kept: with a submodule among the changes it may not, since a
+    /// setting or another `.gitmodules` in the checkout can hide its row or bring it back.
+    pub fn commit_files_to_keep(
+        &self,
+        location: &RepositoryLocation,
+        commit: &str,
+        parent: Option<&str>,
+    ) -> Result<(Vec<CommitFile>, bool)> {
+        let (files, submodules) = self.commit_files_listed(location, commit, parent, Hidden::LeftOut)?;
+        Ok((files, submodules.changed.is_empty()))
+    }
+
+    pub(crate) fn commit_files_listed(
+        &self,
+        location: &RepositoryLocation,
+        commit: &str,
+        parent: Option<&str>,
+        hidden: Hidden,
+    ) -> Result<(Vec<CommitFile>, Submodules)> {
         crate::held_file::one_answer(self, location, "the files of a commit", || {
-            self.commit_files_once(location, commit, parent)
+            self.commit_files_once(location, commit, parent, hidden)
         })
     }
 
@@ -133,7 +156,8 @@ impl Git {
         location: &RepositoryLocation,
         commit: &str,
         parent: Option<&str>,
-    ) -> Result<Vec<CommitFile>> {
+        hidden: Hidden,
+    ) -> Result<(Vec<CommitFile>, Submodules)> {
         let commit = self.resolve_commit(location, commit)?;
         let parent = match parent {
             Some(parent) => Some(self.resolve_commit(location, parent)?),
@@ -141,10 +165,10 @@ impl Git {
         };
         let options = self.read_options();
         if options.commit_files != ReadRoute::Command && is_object_id(&commit) {
-            match native::try_list_commit_files(self, location, &commit, parent.as_deref()) {
-                Ok(Some(files)) => {
+            match native::try_list_commit_files(self, location, &commit, parent.as_deref(), hidden) {
+                Ok(Some(found)) => {
                     self.used("commit_files", true);
-                    return Ok(files);
+                    return Ok(found);
                 }
                 // an object that cannot be read is an error of the read, named, and not a reason to ask another route
                 Err(message) => return Err(git_error(message, 128)),
@@ -156,11 +180,11 @@ impl Git {
             native::other_objects_in(self, location)
                 .unwrap_or(
                     "the comparison has renames that could pair either way, more candidates than the rename limit, or a \
-                     setting (diff.orderFile, diff.relative, a submodule ignore rule) that is not reproduced yet",
+                     setting (diff.orderFile) that is not reproduced yet",
                 )
                 .to_string()
         })?;
-        self.commit_files_command(location, &commit, parent.as_deref())
+        Ok((self.commit_files_command(location, &commit, parent.as_deref())?, Submodules::default()))
     }
 
     /// C#: `ListCommitFilesWithProcessAsync`. Without a parent, a root commit is compared with the empty tree and any

@@ -25,6 +25,7 @@
 #define iterator__honor_ignores(I)     iterator__flag(I,HONOR_IGNORES)
 #define iterator__ignore_dot_git(I)    iterator__flag(I,IGNORE_DOT_GIT)
 #define iterator__descend_symlinks(I)  iterator__flag(I,DESCEND_SYMLINKS)
+#define iterator__of_references(I)     iterator__flag(I,REFERENCES)
 
 static void iterator_set_ignore_case(git_iterator *iter, bool ignore_case)
 {
@@ -1369,7 +1370,9 @@ static int filesystem_iterator_frame_push(
 	size_t path_len;
 	int error, tries = 0;
 
-	if (iter->frames.size == FILESYSTEM_MAX_DEPTH) {
+	/* Simple Git Desktop: README.md, patch 123 */
+	if (iter->frames.size == FILESYSTEM_MAX_DEPTH &&
+	    !iterator__of_references(iter)) {
 		git_error_set(GIT_ERROR_REPOSITORY,
 			"directory nesting too deep (%"PRIuZ")", iter->frames.size);
 		return -1;
@@ -1621,9 +1624,17 @@ static int filesystem_iterator_is_dir(
 	}
 
 	if ((error = git_str_joinpath(&fullpath, iter->root, entry->path)) < 0 ||
-	    (error = git_path_validate_str_length(iter->base.repo, &fullpath)) < 0 ||
-	    (error = p_stat(fullpath.ptr, &st)) < 0)
+	    (error = git_path_validate_str_length(iter->base.repo, &fullpath)) < 0)
 		goto done;
+
+	if ((error = p_stat(fullpath.ptr, &st)) < 0) {
+		/* Simple Git Desktop: README.md, patch 123 */
+		if (iterator__of_references(iter)) {
+			*is_dir = 0;
+			error = 0;
+		}
+		goto done;
+	}
 
 	*is_dir = S_ISDIR(st.st_mode);
 

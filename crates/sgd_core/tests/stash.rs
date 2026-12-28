@@ -81,7 +81,7 @@ fn stashes_list_newest_first_with_branch_message_and_time() {
 }
 
 #[test]
-fn the_native_and_the_command_route_list_the_same_stashes() {
+fn the_stash_list_is_the_one_git_lists() {
     let sandbox = Sandbox::new("the_native_and_the_command_route_list_the_same_stashes");
     let repo = sandbox.init("repo");
     sandbox.write(&repo, "a.txt", "a\n");
@@ -91,19 +91,14 @@ fn the_native_and_the_command_route_list_the_same_stashes() {
         sandbox.write(&repo, "a.txt", &format!("{name}\n"));
         assert!(git.stash(&location, Some(name), true, &Cancel::new()).unwrap().created);
     }
-    let routed = |route| {
-        git.set_read_options(sgd_core::ReadOptions { stash: route, ..Default::default() });
-        let stashes = git.stashes(&location).unwrap();
-        (stashes, git.last_route("stash"))
-    };
-    let (command, used) = routed(sgd_core::ReadRoute::Command);
-    assert_eq!(used, Some("command"));
-    let (native, used) = routed(sgd_core::ReadRoute::Auto);
-    assert_eq!(command, native);
-    assert_eq!(command.len(), 3);
+    let stashes = git.stashes(&location).unwrap();
+    let read: Vec<(String, String, i64)> =
+        stashes.iter().map(|e| (e.id.clone(), e.subject.clone(), e.created)).collect();
+    assert_eq!(read, common::oracle::stashes(&repo));
+    assert_eq!(stashes.len(), 3);
     // Windows reads the reflog in-process; elsewhere the route depends on Git's locations, so only the answers must agree.
     if cfg!(windows) {
-        assert_eq!(used, Some("native"));
+        assert_eq!(git.last_route("stash"), Some("native"));
     }
 }
 

@@ -544,6 +544,8 @@ impl Render for Dropdown {
                     .bg(bg)
                     .border_1()
                     .border_color(border)
+                    .relative()
+                    .children(focused.then(crate::kit::reveal))
                     .text_size(px(13.))
                     .text_color(fg)
                     .when(enabled, |d| d.cursor_pointer())

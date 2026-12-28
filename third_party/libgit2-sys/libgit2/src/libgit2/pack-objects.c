@@ -985,7 +985,8 @@ static int mark_tagged(git_packbuilder *pb)
 	git_oid id;
 	int error;
 
-	if ((error = git_reference_iterator_glob_new(&iter, pb->repo, GIT_REFS_TAGS_DIR "*")) < 0)
+	/* (README.md, patch 123) */
+	if ((error = git_reference__iterator_readable(&iter, pb->repo, GIT_REFS_TAGS_DIR "*")) < 0)
 		return error;
 
 	while (!(error = git_reference_next(&ref, iter))) {

@@ -61,7 +61,7 @@ pub(super) fn verify_checkout(repo: &Repository, branch: &str, expected: Oid) ->
 }
 
 fn committer(git: &Git, repo: &Repository) -> Result<Ident> {
-    let config = repo.config()?;
+    let config = crate::config_value::as_they_are(repo)?;
     identity::reflog_committer(git, &config, None)
 }
 
@@ -604,16 +604,15 @@ pub fn squash_with_progress(
             next = commit.parent_id(0).map_err(|e| super::fatal(&e))?;
         }
     }
-    let config = repo.config()?;
+    let config = crate::config_value::as_they_are(&repo)?;
     let author_ident = identity::resolve(git, &config, identity, Role::Author)?;
     let committer_ident = identity::resolve(git, &config, identity, Role::Committer)?;
     let author = identity::signature(git, Role::Author, &author_ident)?;
     let committer = identity::signature(git, Role::Committer, &committer_ident)?;
     let who = identity::reflog_committer(git, &config, None)?;
-    drop(config);
     let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &["reference-transaction"])?;
-    let signer = Signer::from_config(git, &repo, OP)?;
+    let signer = Signer::of_settings(git, &repo, &config, OP)?;
     let waiting = Waiting { progress, cancellable_after: false, cancel };
 
     // the objects: they are only reachable after the branch moves, so a failure here leaves nothing but unreferenced

@@ -14,7 +14,7 @@ use crate::model::RepositoryLocation;
 use crate::native_write::remote_rules::Upstreams;
 use crate::network_packed::file_key;
 use crate::object_id::Format;
-use crate::ref_store::{BRANCHES, Found, branches_below};
+use crate::ref_store::{BRANCHES, Found, branches_to_show};
 use anyhow::Result;
 use git2::{Oid, Repository};
 use std::collections::{HashMap, HashSet};
@@ -60,34 +60,34 @@ impl Git {
             return crate::held_file::no_branches(location).map_or_else(|| Ok(BranchDetails::default()), Err);
         };
         crate::ref_store::packed_order::check(repository.commondir())?;
-        let listed = match branches_below(&repository, &BRANCHES) {
+        let listed = match branches_to_show(&repository, &BRANCHES) {
             Some(listed) => listed,
             None => match crate::held_file::no_branches(location) {
                 Some(error) => return Err(error),
-                None => as_far_as_readable(&repository),
+                None => of_the_library(&repository)?,
             },
         };
         details_of(&repository, &listed, cancel)
     }
 }
 
-/// The branches one after the other, without those that cannot be read.
-fn as_far_as_readable(repository: &Repository) -> Vec<Found> {
-    let Ok(branches) = repository.branches(None) else { return Vec::new() };
+/// The branches one after the other, without those that cannot be read. An error when they cannot all be listed.
+fn of_the_library(repository: &Repository) -> Result<Vec<Found>> {
+    let branches = repository.branches(None).map_err(|error| crate::native_write::fatal(&error))?;
     let found = branches.flatten().filter_map(|(branch, _)| {
         let name = branch.get().name().ok().filter(|name| crate::ref_store::is_a_name(name))?;
         Some((name.to_string(), branch.get().target()))
     });
-    found.collect()
+    Ok(found.collect())
 }
 
 /// The details of the branches `listed`, and of no other moment's: an upstream that is a branch has the tip it has there.
 /// `repository`: that of the checkout, whose configuration names the upstreams.
 pub(crate) fn details_of(repository: &Repository, listed: &[Found], cancel: &Cancel) -> Result<BranchDetails> {
     let mut details = BranchDetails::default();
+    let config = crate::config_value::as_they_are(repository).ok();
     // (one for all: branches share most of their history)
-    let mut walk = Ancestry::open(repository, cancel).ok();
-    let config = repository.config().and_then(|mut config| config.snapshot()).ok();
+    let mut walk = config.as_ref().and_then(|config| Ancestry::open_with(repository, config, cancel).ok());
     let ids = Format::of(repository).ok();
     let mut upstreams =
         config.as_ref().zip(ids).and_then(|(config, ids)| Upstreams::of_all(repository, config, ids).ok());

@@ -387,7 +387,7 @@ pub(crate) fn upstream(
     branch: &str,
 ) -> Result<Option<crate::revisions::Upstream>, Decline> {
     let (_, repo) = config_handle(git, directory)?;
-    let config = repo.config().or_decline("the configuration cannot be read")?;
+    let config = crate::config_value::as_they_are(&repo).or_decline("the configuration cannot be read")?;
     // libgit2 loads the remote below, and ends the process on an address rule without a value
     crate::network_policy::check_values_present(&config).map_err(|error| Decline::new(error.to_string()))?;
     let text = |key: String| config.get_string(&key).ok();
@@ -461,7 +461,7 @@ pub(crate) fn directory_of(location: &RepositoryLocation) -> std::path::PathBuf 
 pub(crate) fn line_staging_blocker(git: &Git, worktree: &Path, path: &str) -> Result<Option<String>, Decline> {
     use crate::native_patch::attributes::{Attributes, Git2Index, IndexFallback, Setting, Sources};
     let (_, repo) = config_handle(git, worktree)?;
-    let config = repo.config().or_decline("the configuration cannot be read")?;
+    let config = crate::config_value::as_they_are(&repo).or_decline("the configuration cannot be read")?;
     let locations = git.standard_attribute_locations()?;
     let workdir = repo.workdir().or_decline("the repository has no working folder")?.to_path_buf();
     let info = Some(repo.commondir().join("info").join("attributes"));

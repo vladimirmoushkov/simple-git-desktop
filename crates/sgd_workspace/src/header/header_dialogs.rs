@@ -21,7 +21,10 @@ use futures::FutureExt as _;
 use futures::channel::oneshot;
 use futures::future::Shared;
 use gpui::{App, AppContext as _, Context, EventEmitter, SharedString, Task};
-use sgd_core::{BranchReference, Cancel, GitAuthentication, HalfMadeWorktree, RemoteRewrite, Worktree};
+use sgd_core::{
+    BranchReference, Cancel, Git, GitAuthentication, HalfMadeWorktree, LostFiles, RemoteRewrite, RepositoryLocation,
+    Worktree,
+};
 
 use super::hooks::AuthenticationChoice;
 use super::repository_registry::{RepositoryRegistry, WorktreeRules};
@@ -264,7 +267,8 @@ fn validate_url(text: &str) -> Option<String> {
         && matches!(uri.scheme(), "http" | "https")
         && (uri.password().is_some() || uri.query().is_some_and(|query| !query.is_empty()))
     {
-        return Some("Enter the URL without a password or query; sign in through Git Credential Manager.".into());
+        let password = uri.password().is_some();
+        return Some(sgd_core::address_with_a_secret(password).into());
     }
     None
 }
@@ -467,11 +471,14 @@ impl FormModel for NewWorktreeDialog {
 
 // ------------------------------------------------------------------------------------------------ move, lock
 
-/// "Move worktree": a new folder, or a parent folder to move it into (R32 rule). C#: `MoveWorktreeDialog`.
+/// "Move worktree": a new folder, or a parent folder to move it into (R32 rule). For a Missing worktree: the folder where it
+/// is now ([`MoveWorktreeDialog::of_missing`]). C#: `MoveWorktreeDialog`.
 pub struct MoveWorktreeDialog {
     state: DialogState,
     form: Form,
     tree: Worktree,
+    /// Who looks for the folder of a Missing worktree.
+    missing_in: Option<(Git, RepositoryLocation)>,
     pub target: FieldId,
     /// The resolved destination, set when the dialog is accepted.
     pub destination: Option<std::path::PathBuf>,
@@ -481,16 +488,31 @@ dialog_events!(MoveWorktreeDialog);
 
 impl MoveWorktreeDialog {
     pub fn new(tree: Worktree) -> Self {
+        Self::asking(tree, None)
+    }
+
+    /// The folder of `tree` is not at its place: the dialog asks where it is now, and takes no other folder.
+    pub fn of_missing(tree: Worktree, git: Git, location: RepositoryLocation) -> Self {
+        Self::asking(tree, Some((git, location)))
+    }
+
+    fn asking(tree: Worktree, missing_in: Option<(Git, RepositoryLocation)>) -> Self {
+        let (place, label, hint) = match missing_in {
+            None => ("Current folder", "New folder", "Choose a parent folder or type the new checkout path."),
+            Some(_) => (
+                "Not found",
+                "Folder where it is now",
+                "If the folder was moved, choose it here. Its files stay as they are.",
+            ),
+        };
         let mut state = DialogState::new(format!("Move worktree {}", tree.name()));
-        state.subtitle = Some(format!("Current folder: {}", display(&tree.path)).into());
+        state.subtitle = Some(format!("{place}: {}", display(&tree.path)).into());
         state.primary_text = "Move".into();
         let mut form = Form::new();
         let parent = tree.path.parent().map(display).unwrap_or_default();
-        let target = form.add(
-            FormField::from(PathField::new("New folder", PathPickMode::Folder).text(parent).required())
-                .with_hint("Choose a parent folder or type the new checkout path."),
-        );
-        Self { state, form, tree, target, destination: None }
+        let target = form
+            .add(FormField::from(PathField::new(label, PathPickMode::Folder).text(parent).required()).with_hint(hint));
+        Self { state, form, tree, missing_in, target, destination: None }
     }
 
     pub fn tree(&self) -> &Worktree {
@@ -513,20 +535,17 @@ impl DialogModel for MoveWorktreeDialog {
 
     fn on_accepting(&mut self, _cancel: &Cancel, cx: &mut Context<Self>) -> Accepting {
         let input = self.form.text(self.target).to_string();
-        let tree = self.tree.clone();
+        let (tree, missing_in) = (self.tree.clone(), self.missing_in.clone());
         Accepting::Wait(cx.spawn(async move |this, cx| {
-            let resolved = cx
-                .background_spawn(crate::threading::caught(
-                    async move { WorktreeRules::move_destination(&tree, &input) },
-                ))
-                .await?;
-            match resolved {
-                Ok(destination) => {
-                    this.update(cx, |dialog, _| dialog.destination = Some(destination))?;
-                    Ok(true)
+            let resolved = cx.background_spawn(crate::threading::caught(async move {
+                match missing_in {
+                    Some((git, location)) => WorktreeRules::found_folder(&git, &location, &tree, &input),
+                    None => Ok(WorktreeRules::move_destination(&tree, &input)?),
                 }
-                Err(error) => Err(anyhow!(error.to_string())),
-            }
+            }));
+            let destination = resolved.await??;
+            this.update(cx, |dialog, _| dialog.destination = Some(destination))?;
+            Ok(true)
         }))
     }
 }
@@ -606,7 +625,7 @@ pub struct RemoveLeftDialog {
     lost: FieldId,
     /// "No other program is still creating this worktree", where that is a question.
     pub nobody: Option<FieldId>,
-    files: Option<Vec<String>>,
+    files: Option<LostFiles>,
 }
 
 dialog_events!(RemoveLeftDialog);
@@ -635,24 +654,25 @@ impl RemoveLeftDialog {
     }
 
     /// The files that would be lost, once they are read: what the person agrees to.
-    pub fn files(&self) -> Option<&[String]> {
-        self.files.as_deref()
+    pub fn files(&self) -> Option<&LostFiles> {
+        self.files.as_ref()
     }
 
     pub fn lost_text(&self) -> Option<String> {
-        let files = self.files.as_ref()?;
-        if files.is_empty() {
+        let files = self.files.as_ref()?.names();
+        if files.len() == 0 {
             return Some("No file is lost with it.".to_string());
         }
-        let named: Vec<&str> = files.iter().take(FILES_NAMED).map(String::as_str).collect();
-        let rest = match files.len() - named.len() {
+        let all = files.len();
+        let named: Vec<&str> = files.take(FILES_NAMED).collect();
+        let rest = match all - named.len() {
             0 => String::new(),
             more => format!("\nand {} more", n0(more as i64)),
         };
         Some(format!("Lost with it, not complete or changed:\n{}{rest}", named.join("\n")))
     }
 
-    pub fn loaded(&mut self, files: Vec<String>, cx: &mut Context<Self>) {
+    pub fn loaded(&mut self, files: LostFiles, cx: &mut Context<Self>) {
         self.files = Some(files);
         let text = self.lost_text().unwrap_or_default();
         self.form.set_note(self.lost, text);
@@ -1337,6 +1357,18 @@ impl DialogModel for SwitchWithChangesDialog {
 #[cfg(test)]
 mod url_tests {
     use super::validate_url;
+
+    #[test]
+    fn an_address_with_a_password_or_a_query_says_what_to_leave_out() {
+        let leave = "Leave the password out of the address. The app asks for it when the server does.";
+        for url in ["https://ann:x@example.com/r.git", "http://ann:x@example.com/r.git?y=1"] {
+            assert_eq!(validate_url(url).as_deref(), Some(leave), "{url}");
+        }
+        assert_eq!(
+            validate_url("https://example.com/r.git?y=1").as_deref(),
+            Some("Leave everything from \"?\" on out of the address.")
+        );
+    }
 
     #[test]
     fn an_address_without_a_host_is_said_so_while_it_is_typed() {

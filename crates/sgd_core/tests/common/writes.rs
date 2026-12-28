@@ -184,6 +184,13 @@ pub fn done<T>(result: anyhow::Result<T>) -> anyhow::Result<()> {
     result.map(|_| ())
 }
 
+/// For a write that ends well and says what is left open: here that is not done.
+pub fn all_done(result: anyhow::Result<Vec<String>>) -> anyhow::Result<()> {
+    let notes = result?;
+    anyhow::ensure!(notes.is_empty(), "{}", notes.join("\n"));
+    Ok(())
+}
+
 /// A file that holds its Git LFS pointer, whose content is in the store.
 pub fn pointer_here(scene: &Scene) {
     const OID: &str = "2c8b08da5ce60398e1f19af0e5dccc744df274b826abe585eaba68c525434806"; // of "one\n"
@@ -295,6 +302,12 @@ pub fn clean(scene: &Scene) {
     absolute_remote(scene);
     run(&scene.fixture.repo, &["reset", "--quiet", "--hard"]);
     std::fs::remove_file(scene.fixture.repo.join("new file ü.txt")).unwrap();
+}
+
+/// Git's untracked cache is on. (With its file monitor on, the Git that looks at the scene would start one that stays: both are
+/// on in `native_turn_off_speed_ups`.)
+pub fn gits_speed_up(scene: &Scene) {
+    run(&scene.fixture.repo, &["config", "core.untrackedCache", "true"]);
 }
 
 pub fn writes() -> Vec<Row> {
@@ -463,13 +476,13 @@ pub fn writes() -> Vec<Row> {
             git.push_with_progress(&on.repo, "main", None, None, &Cancel::new(), None)
         }),
         after(absolute_remote, "push_noticing", |git, on| {
-            done(git.push_noticing(&on.repo, "main", None, None, &Cancel::new(), None))
+            all_done(git.push_noticing(&on.repo, "main", None, None, &Cancel::new(), None))
         }),
         after(one_behind, "rewrite_remote", |git, on| {
             git.rewrite_remote(&on.repo, &rewrite(on), None, &Cancel::new(), None)
         }),
         after(one_behind, "rewrite_remote_noticing", |git, on| {
-            done(git.rewrite_remote_noticing(&on.repo, &rewrite(on), None, &Cancel::new(), None))
+            all_done(git.rewrite_remote_noticing(&on.repo, &rewrite(on), None, &Cancel::new(), None))
         }),
         row("save_remote", |git, on| {
             let remote = Remote {
@@ -493,10 +506,12 @@ pub fn writes() -> Vec<Row> {
             let address = slashed(&on.fixture.sandbox.path(&["library"]));
             done(git.add_submodule(&on.repo, &address, "second", None, None, &Cancel::new()))
         }),
-        after(Scene::with_submodule, "remove_submodule", |git, on| done(git.remove_submodule(&on.repo, "library", 0))),
+        after(Scene::with_submodule, "remove_submodule", |git, on| {
+            done(git.remove_submodule(&on.repo, "library", &Default::default()))
+        }),
         row("apply_speed_up", |git, on| done(git.apply_speed_up(&on.repo, &Cancel::new()))),
         row("remove_speed_up", |git, on| git.remove_speed_up(&on.repo, &Cancel::new())),
-        row("turn_off_git_speed_ups", |git, on| git.turn_off_git_speed_ups(&on.repo, &Cancel::new())),
+        after(gits_speed_up, "turn_off_git_speed_ups", |git, on| git.turn_off_git_speed_ups(&on.repo, &Cancel::new())),
     ]
 }
 

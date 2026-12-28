@@ -16,7 +16,7 @@ use super::http::Client;
 use super::locks;
 use super::net::Net;
 use super::outgoing::{self, Outgoing};
-use super::send::{self, Count, Wanted};
+use super::send::{self, Asked, Count};
 use super::settings;
 use super::ssh_sign_in::{Asker, Reached, SignIns};
 use super::store::{Reading, Store, named};
@@ -81,7 +81,7 @@ struct Lacks {
 
 #[derive(Debug)]
 enum To {
-    Server(Reached, Vec<Wanted>),
+    Server(Reached, Asked),
     /// The address of the folder.
     Folder(String, Vec<Outgoing>),
 }
@@ -89,7 +89,7 @@ enum To {
 impl To {
     fn files(&self) -> Vec<&Outgoing> {
         match self {
-            To::Server(_, wanted) => wanted.iter().map(|one| &one.file).collect(),
+            To::Server(_, asked) => asked.wanted.iter().map(|one| &one.file).collect(),
             To::Folder(_, wanted) => wanted.iter().collect(),
         }
     }
@@ -191,8 +191,9 @@ impl Uploads {
                 });
                 client.stop();
                 cancel.check()?;
-                let Some(asked) = asked? else { return Ok(()) };
-                (client.host().to_string(), asked.refused, asked.lacking, To::Server(reached, asked.wanted))
+                let Some(mut asked) = asked? else { return Ok(()) };
+                let (refused, lacking) = (std::mem::take(&mut asked.refused), std::mem::take(&mut asked.lacking));
+                (client.host().to_string(), refused, lacking, To::Server(reached, asked))
             }
             // (nobody locks a file there, and git-lfs pushes whatever `lfs.locksverify` says)
             Place::Folder(_) if is_done => return Ok(()),
@@ -302,7 +303,7 @@ fn upload(
     let store = Store::of(repo.commondir());
     let Lacks { to, remote, reference } = lacks;
     let (host, sent) = match to {
-        To::Server(reached, wanted) => {
+        To::Server(reached, asked) => {
             let open = || Ok(Repository::open(&location.git_directory)?.config()?);
             let at_once = settings::transfers_at_once(&config).unwrap_or(MOST_AT_ONCE);
             let net = Net::new(git, cancel);
@@ -315,7 +316,7 @@ fn upload(
             };
             let count = Count::default();
             let sent = relayed(progress, &phase, &count, || {
-                send::send(&client, &store, wanted, reference.as_deref(), at_once, cancel, &count)
+                send::send(&client, &store, asked, reference.as_deref(), at_once, cancel, &count)
             });
             client.stop();
             (host, sent)

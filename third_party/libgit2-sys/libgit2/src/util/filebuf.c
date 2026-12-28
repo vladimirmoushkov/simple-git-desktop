@@ -144,7 +144,7 @@ void git_filebuf_cleanup(git_filebuf *file)
 		file->compute_digest = 0;
 	}
 
-	if (file->buffer)
+	if (file->buffer && !file->lent)
 		git__free(file->buffer);
 
 	/* use the presence of z_buf to decide if we need to deflateEnd */
@@ -506,6 +506,49 @@ on_error:
 	return -1;
 }
 
+/* Simple Git Desktop: README.md, patch 119 */
+void git_filebuf_lend(git_filebuf *file, void *block, size_t size)
+{
+	GIT_ASSERT_WITH_CLEANUP(!file->buf_pos && !file->z_buf, return);
+
+	if (!file->lent)
+		git__free(file->buffer);
+
+	file->buffer = block;
+	file->buf_size = size;
+	file->lent = true;
+}
+
+/* (a network folder of Windows can refuse a large block in one piece) */
+#define LENT_PIECE (1024 * 1024)
+
+int git_filebuf_write_lent(git_filebuf *file, const void *from, size_t len)
+{
+	const char *at = from;
+
+	ENSURE_BUF_OK(file);
+
+	while (len) {
+		size_t piece = min(len, LENT_PIECE);
+
+		if (p_write(file->fd, at, piece) < 0) {
+			write_failed(file);
+			return verify_last_error(file);
+		}
+
+		at += piece;
+		len -= piece;
+	}
+
+	return 0;
+}
+
+static int no_room_in_lent(git_filebuf *file)
+{
+	file->last_error = BUFERR_MEM;
+	return verify_last_error(file);
+}
+
 GIT_INLINE(void) add_to_cache(git_filebuf *file, const void *buf, size_t len)
 {
 	memcpy(file->buffer + file->buf_pos, buf, len);
@@ -529,6 +572,9 @@ int git_filebuf_write(git_filebuf *file, const void *buff, size_t len)
 			add_to_cache(file, buf, len);
 			return 0;
 		}
+
+		if (file->lent)
+			return no_room_in_lent(file);
 
 		add_to_cache(file, buf, space_left);
 		if (flush_buffer(file) < 0)
@@ -575,6 +621,9 @@ int git_filebuf_reserve(git_filebuf *file, void **buffer, size_t len)
 	*buffer = NULL;
 
 	ENSURE_BUF_OK(file);
+
+	if (file->lent && file->buf_size - file->buf_pos <= len)
+		return no_room_in_lent(file);
 
 	/* (an entry of an index is as long as its path) */
 	if (len > file->buf_size && grow_buffer(file, len) < 0)

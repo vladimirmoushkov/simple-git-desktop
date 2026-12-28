@@ -186,11 +186,7 @@ static int resize(struct tsort_store *store, size_t new_size)
 
 		tempstore = git__reallocarray(store->storage, new_size, sizeof(void *));
 
-		/**
-		 * Do not propagate on OOM; this will abort the sort and
-		 * leave the array unsorted, but no error code will be
-		 * raised
-		 */
+		/* Simple Git Desktop: README.md, patch 121. The caller goes on without */
 		if (tempstore == NULL)
 			return -1;
 
@@ -201,19 +197,10 @@ static int resize(struct tsort_store *store, size_t new_size)
 	return 0;
 }
 
-static void merge(void **dst, const struct tsort_run *stack, ssize_t stack_curr, struct tsort_store *store)
+/* Merges two runs that follow each other, with room for the shorter one in `storage` */
+GIT_INLINE(void) merge_with(void **dst, const ssize_t curr, const ssize_t A, const ssize_t B, void **storage, struct tsort_store *store)
 {
-	const ssize_t A = stack[stack_curr - 2].length;
-	const ssize_t B = stack[stack_curr - 1].length;
-	const ssize_t curr = stack[stack_curr - 2].start;
-
-	void **storage;
 	ssize_t i, j, k;
-
-	if (resize(store, MIN(A, B)) < 0)
-		return;
-
-	storage = store->storage;
 
 	/* left merge */
 	if (A < B) {
@@ -249,6 +236,105 @@ static void merge(void **dst, const struct tsort_run *stack, ssize_t stack_curr,
 				dst[k] = dst[j--];
 		}
 	}
+}
+
+/*
+ * Simple Git Desktop: README.md, patch 121. How a list is sorted when memory
+ * runs out: two runs are merged where they are. The longer one is cut in the
+ * middle and the other where that element belongs, the two inner parts change
+ * places, and both halves are merged in the same way. What fits into a small
+ * buffer is merged through that.
+ */
+#define MERGE_BUFFER 256
+
+static void merge_small(void **dst, ssize_t curr, ssize_t A, ssize_t B, struct tsort_store *store)
+{
+	void *buffer[MERGE_BUFFER];
+
+	merge_with(dst, curr, A, B, buffer, store);
+}
+
+static void reverse(void **dst, ssize_t from, ssize_t to)
+{
+	while (from < --to) {
+		void *other = dst[from];
+		dst[from++] = dst[to];
+		dst[to] = other;
+	}
+}
+
+/* Where `key` belongs in a run: before its equals, or after them. */
+static ssize_t place_of(void **dst, ssize_t from, ssize_t to, const void *key, bool after, struct tsort_store *store)
+{
+	while (from < to) {
+		ssize_t middle = from + (to - from) / 2;
+		int order = store->cmp(dst[middle], key, store->payload);
+
+		if (order < 0 || (after && order == 0))
+			from = middle + 1;
+		else
+			to = middle;
+	}
+
+	return from;
+}
+
+static void merge_in_place(void **dst, ssize_t curr, ssize_t A, ssize_t B, struct tsort_store *store)
+{
+	/* (each half is at most three quarters of the whole; the larger one is done by the loop) */
+	while (A > 0 && B > 0) {
+		ssize_t first, second, middle, end;
+
+		if (MIN(A, B) <= MERGE_BUFFER) {
+			merge_small(dst, curr, A, B, store);
+			return;
+		}
+
+		middle = curr + A;
+		end = middle + B;
+
+		/* equal ones of the first run stay before those of the second */
+		if (A >= B) {
+			first = curr + A / 2;
+			second = place_of(dst, middle, end, dst[first], false, store);
+		} else {
+			second = middle + B / 2;
+			first = place_of(dst, curr, middle, dst[second], true, store);
+		}
+
+		reverse(dst, first, middle);
+		reverse(dst, middle, second);
+		reverse(dst, first, second);
+
+		/* [curr, first) with what came forward, and what went back with [second, end) */
+		A = first - curr;
+		B = second - middle;
+
+		if (A + B < end - curr - A - B) {
+			merge_in_place(dst, curr, A, B, store);
+			curr += A + B;
+			A = middle - first;
+			B = end - second;
+		} else {
+			merge_in_place(dst, curr + A + B, middle - first, end - second, store);
+		}
+	}
+}
+
+static void merge(void **dst, const struct tsort_run *stack, ssize_t stack_curr, struct tsort_store *store)
+{
+	const ssize_t A = stack[stack_curr - 2].length;
+	const ssize_t B = stack[stack_curr - 1].length;
+	const ssize_t curr = stack[stack_curr - 2].start;
+
+	if (resize(store, MIN(A, B)) < 0) {
+		/* (the list is sorted all the same: nothing went wrong) */
+		git_error_clear();
+		merge_in_place(dst, curr, A, B, store);
+		return;
+	}
+
+	merge_with(dst, curr, A, B, store->storage, store);
 }
 
 static ssize_t collapse(void **dst, struct tsort_run *stack, ssize_t stack_curr, struct tsort_store *store, ssize_t size)

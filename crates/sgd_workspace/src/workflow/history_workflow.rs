@@ -1494,10 +1494,9 @@ impl HistoryWorkflow {
         self.files_task = Some(cx.spawn(async move |this, cx| {
             let read = cx.background_spawn(crate::threading::guarded_read(async move {
                 seam.check("files")?;
-                let files = git.commit_files(&location, &id, read_parent.as_deref())?;
-                anyhow::Ok(Arc::new(
-                    files.iter().map(|file| Arc::new(FileItem::from_commit_file(file))).collect::<Vec<_>>(),
-                ))
+                let (files, may_be_kept) = git.commit_files_to_keep(&location, &id, read_parent.as_deref())?;
+                let items: Vec<_> = files.iter().map(|file| Arc::new(FileItem::from_commit_file(file))).collect();
+                anyhow::Ok((Arc::new(items), may_be_kept))
             }));
             let outcome = unless_cancelled(read, cancel).await;
             crate::latency::draw_main_soon();
@@ -1508,8 +1507,10 @@ impl HistoryWorkflow {
                 match outcome {
                     None => this.files_cancelled(cx),
                     Some(Err(error)) => this.files_failed(&error, cx),
-                    Some(Ok(items)) => {
-                        this.files.set(key, items.clone());
+                    Some(Ok((items, may_be_kept))) => {
+                        if may_be_kept {
+                            this.files.set(key, items.clone());
+                        }
                         let current =
                             this.selected_commit.as_ref().is_some_and(|selected| Arc::ptr_eq(selected, &commit));
                         if current && this.parent_id() == parent {

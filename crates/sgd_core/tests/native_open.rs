@@ -237,6 +237,83 @@ fn an_object_storage_setting_is_refused_on_every_way_in() {
     }
 }
 
+/// `GIT_REFERENCE_BACKEND` (Git 2.56) and `GIT_REF_STORAGE_FORMAT` (Git 2.98.0) send Git to other references than those the
+/// repository's configuration names, or stop it. The opening is refused by name then, with nothing changed. The name of the
+/// repository's own format, without a place, changes nothing. With `SGD_GIT_NEWER=<a Git 2.98.0>` that Git is asked too.
+#[test]
+fn a_variable_that_names_other_references_is_refused_at_the_opening() {
+    common::require_git_at_least(2, 56);
+    let sandbox = Sandbox::new("open_other_references");
+    for (own, other) in [("files", "reftable"), ("reftable", "files")] {
+        let repo = sandbox.path(&[own]);
+        run(
+            &sandbox.root,
+            &["init", "-q", "--initial-branch=main", "--ref-format", own, "--", &repo.to_string_lossy()],
+        );
+        sandbox.write(&repo, "a.txt", "a\n");
+        sandbox.commit(&repo, "one");
+        let place = |folder: &Path| format!("{own}://{}", folder.display().to_string().replace('\\', "/"));
+        // the value, whether the repository opens, and whether Git finds its branch
+        let cases = [
+            (own.to_string(), true, true),
+            (format!("{own}://"), true, true),
+            (other.to_string(), false, false),
+            (String::new(), false, false),
+            ("zz".to_string(), false, false),
+            (format!("{own}:"), false, false),
+            (own.to_uppercase(), false, false),
+            (place(&repo.join(".git")), false, true),
+            (place(&sandbox.path(&["elsewhere"])), false, false),
+        ];
+        for name in ["GIT_REFERENCE_BACKEND", "GIT_REF_STORAGE_FORMAT"] {
+            for (value, opens, found) in &cases {
+                let what = format!("{own}: {name}='{value}'");
+                let old = (name == "GIT_REFERENCE_BACKEND").then(common::command);
+                for mut asked in old.into_iter().chain(common::newer_command()) {
+                    let asked = asked.current_dir(&repo).env(name, value).args(["for-each-ref", "refs/heads"]);
+                    let output = asked.output().unwrap();
+                    let lists = output.status.success() && !output.stdout.is_empty();
+                    assert_eq!(lists, *found, "{what}: the premise about {asked:?}: {output:?}");
+                }
+                let git = common::native([(name.to_string(), value.clone())]);
+                let before = git_folder(&repo);
+                let ours = [("opened", git.open(&repo)), ("made again", git.initialize(&repo))];
+                for (how, ours) in ours {
+                    if *opens {
+                        let location = ours.unwrap_or_else(|error| panic!("{what}, {how}: {error:#}"));
+                        assert_eq!(git.status(&location).unwrap().branch.as_deref(), Some("main"), "{what}");
+                        continue;
+                    }
+                    let error = ours.map(drop).expect_err(&what);
+                    let reason = &unsupported(&error).unwrap_or_else(|| panic!("{what}, {how}: {error:#}")).requirement;
+                    let says = ["was started with", name, &format!("'{value}'"), "nothing was changed"];
+                    assert!(says.iter().all(|words| reason.contains(words)), "{what}, {how}: {reason}");
+                }
+                assert_eq!(git_folder(&repo), before, "{what}");
+                assert!(git.cli_attempts().is_empty());
+            }
+        }
+    }
+}
+
+/// Every file of the Git folder, with its bytes.
+fn git_folder(repo: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut folders = vec![repo.join(".git")];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                found.insert(path, bytes);
+            }
+        }
+    }
+    found
+}
+
 #[test]
 fn a_repository_with_sha256_object_names_opens() {
     let sandbox = Sandbox::new("open_sha256");

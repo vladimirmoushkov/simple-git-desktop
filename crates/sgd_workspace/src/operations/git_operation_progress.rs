@@ -1,7 +1,7 @@
 //! Port of `Operations/GitOperationProgress.cs`. The sign-in hint is `settings::SignInWatch` (`Settings/SignInWatch.cs`).
 //!
 //! Shows Core's `Progress` for a long Git operation in the status row: Git's phase and percent while data moves
-//! ("Fetching origin · Receiving objects" 45%), "Waiting for sign-in…" when a transfer that may prompt has not started
+//! ("Fetching origin · Receiving objects" 45%), "Waiting for the server…" when a transfer that may prompt has not started
 //! after 2 s (`SignInWatch`), and "Finishing…" without Cancel once Core says the operation must run to completion. For
 //! a local write that never offered Cancel (switch, merge, new worktree) the operation keeps its own text and only
 //! Git's phase is added ("Switching to main · Updating files" 45%). Reports arrive on Git's reader threads; the

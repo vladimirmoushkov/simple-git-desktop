@@ -370,6 +370,33 @@ GIT_EXTERN(int) git_odb_foreach(
 GIT_EXTERN(int) git_odb_write(git_oid *out, git_odb *odb, const void *data, size_t len, git_object_t type);
 
 /**
+ * Simple Git Desktop: README.md, patch 118. Reads the content of an object
+ * from a callback, piece by piece. When the database has that object it is
+ * freshened. Nothing is written.
+ *
+ * @param out the id of the content
+ * @param found set to 1 when the object is there and was freshened, else 0;
+ *        also 0 when the content has another length than `size`
+ * @param db the object database
+ * @param size length of the content
+ * @param type type of the object
+ * @param read_cb fills the buffer and returns how much it gave: 0 at the
+ *        end, less than 0 to stop
+ * @param payload handed to `read_cb`
+ * @return 0, the negative answer of the callback, or an error code
+ */
+typedef int GIT_CALLBACK(git_odb_content_cb)(char *buffer, size_t len, void *payload);
+
+GIT_EXTERN(int) git_odb_freshen_content(
+	git_oid *out,
+	int *found,
+	git_odb *db,
+	git_object_size_t size,
+	git_object_t type,
+	git_odb_content_cb read_cb,
+	void *payload);
+
+/**
  * Open a stream to write an object into the ODB
  *
  * The type and final length of the object must be specified

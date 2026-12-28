@@ -195,7 +195,7 @@ pub(crate) fn lock_reason(admin: &Path) -> Result<Option<String>> {
     }
 }
 
-/// Git's `check_candidate_path`, after "already exists": `path` is the folder of a registered worktree (whose folder is
+/// What Git looks at after "already exists": whether `path` is the folder of a registered worktree (whose folder is
 /// missing), locked or not, and `command` is what Git's message tells to override with.
 fn refuse_registered(ctx: &Context, all: &[Registered], path_text: &str, command: &str) -> Result<()> {
     // (any spelling is in the way here, as with Git)
@@ -287,6 +287,19 @@ pub(crate) fn relocate(
         return Err(git_error(format!("fatal: '{arg}' is a main working tree"), 128));
     }
     written_path(destination, MOVE)?;
+    let is_gone = is_gone_from_its_place(found);
+    if let Some(now) = moved_folder(found, destination) {
+        refuse_locked(&found.admin)?;
+        refuse_submodules(&found.admin, &now, git.format_for(location)?, MOVE)?;
+        let now = written_path(&now, MOVE)?;
+        let is_there = |other: &&Registered| is_the_place(&real_text(Path::new(&other.path)), &now, ctx.ignorecase);
+        if let Some(other) = all.iter().filter(|other| other.admin != found.admin).find(is_there) {
+            let id = other.admin.file_name().unwrap_or_default().to_string_lossy();
+            let why = format!("'{now}' is registered as the folder of another worktree, '{id}'; nothing was changed");
+            return Err(unsupported_error(MOVE, why));
+        }
+        return register_at(&found.admin, &now).map_err(|error| io_fatal(&error));
+    }
     let mut target = destination.to_string_lossy().into_owned();
     if destination.is_dir() {
         let name = arg.trim_end_matches(['/', '\\']);
@@ -295,7 +308,7 @@ pub(crate) fn relocate(
         };
         target = format!("{}{}", target.trim_end_matches(['/', '\\']), &name[at..]);
     }
-    // Git's `check_candidate_path`: an existing folder is in the way unless it is empty
+    // as with Git, an existing folder is in the way unless it is empty
     let target_path = Path::new(&target);
     if target_path.exists() {
         let empty_folder = target_path.is_dir() && std::fs::read_dir(target_path).is_ok_and(|mut e| e.next().is_none());
@@ -308,25 +321,17 @@ pub(crate) fn relocate(
     refuse_registered(&ctx, &all, &target, "move")?;
     let source = PathBuf::from(&found.path);
     if !source.join(".git").is_file() || !source.is_dir() {
-        return Err(git_error(
-            format!(
-                "fatal: validation failed, cannot move working tree: '{}' does not exist",
-                source.join(".git").display()
-            )
-            .replace('\\', "/"),
-            128,
-        ));
+        let mut said = format!(
+            "fatal: validation failed, cannot move working tree: '{}' does not exist",
+            source.join(".git").display()
+        )
+        .replace('\\', "/");
+        if is_gone {
+            said.push_str("\nThe folder is not at its place. If it was moved, choose the folder where it is now.");
+        }
+        return Err(git_error(said, 128));
     }
-    if let Some(reason) = lock_reason(&found.admin)? {
-        let tail = if reason.is_empty() {
-            "cannot move a locked working tree;\nuse 'move -f -f' to override or unlock first".to_string()
-        } else {
-            format!(
-                "cannot move a locked working tree, lock reason: {reason}\nuse 'move -f -f' to override or unlock first"
-            )
-        };
-        return Err(git_error(format!("fatal: {tail}"), 128));
-    }
+    refuse_locked(&found.admin)?;
     refuse_submodules(&found.admin, &source, git.format_for(location)?, MOVE)?;
     if let Some(parent) = Path::new(&target).parent().filter(|p| !p.as_os_str().is_empty()) {
         // Git does not create the destination's parents
@@ -340,23 +345,80 @@ pub(crate) fn relocate(
     let moved_to = written_path(Path::new(&target), MOVE)?;
     std::fs::rename(&source, &target)
         .map_err(|e| git_error(format!("fatal: failed to move '{arg}' to '{target}': {}", clean_os(&e)), 128))?;
-    let gitdir = found.admin.join("gitdir");
-    let gitdir_text = format!("{moved_to}/.git\n");
+    if let Err(error) = register_at(&found.admin, &moved_to) {
+        // (the file is as it was)
+        let back = crate::native_write::failpoint("worktree-move:back");
+        let Err(stays) = back.and_then(|()| std::fs::rename(&target, &source)) else { return Err(io_fatal(&error)) };
+        let why = format!(
+            "The folder is now at '{target}': its new place could not be registered ({}), and it could not be moved back ({}). \
+             Its files are whole. Moving the worktree to '{target}' again finishes it.",
+            clean_os(&error),
+            clean_os(&stays)
+        );
+        return Err(crate::native_write::partial_error(MOVE, why));
+    }
+    Ok(())
+}
+
+fn refuse_locked(admin: &Path) -> Result<()> {
+    let Some(reason) = lock_reason(admin)? else { return Ok(()) };
+    let why = if reason.is_empty() { ";".to_string() } else { format!(", lock reason: {reason}") };
+    let said = format!("fatal: cannot move a locked working tree{why}\nuse 'move -f -f' to override or unlock first");
+    Err(git_error(said, 128))
+}
+
+/// Writes that the worktree of the registration `admin` is in `folder` ([`written_path`]).
+fn register_at(admin: &Path, folder: &str) -> std::io::Result<()> {
+    let gitdir = admin.join("gitdir");
+    let text = format!("{folder}/.git\n");
     let before = std::fs::metadata(&gitdir).map(|file| file.permissions());
-    let written =
-        sharing::as_umask(|| crate::native_write::lock_file::write_whole(&gitdir, gitdir_text.as_bytes(), None));
+    sharing::as_umask(|| crate::native_write::lock_file::write_whole(&gitdir, text.as_bytes(), None))?;
     // (Git writes into the file that is there, so it keeps its mode)
-    if let (Ok(()), Ok(before)) = (&written, before)
+    if let Ok(before) = before
         && std::fs::metadata(&gitdir).is_ok_and(|now| now.permissions() != before)
     {
         let _ = std::fs::set_permissions(&gitdir, before);
     }
-    if let Err(error) = written {
-        // (the file is as it was)
-        let _ = std::fs::rename(&target, &source);
-        return Err(io_fatal(&error));
-    }
     Ok(())
+}
+
+fn is_gone_from_its_place(found: &Registered) -> bool {
+    std::fs::symlink_metadata(&found.path).is_err_and(|error| crate::not_there::is_missing(&error))
+}
+
+/// Where the folder of the worktree is now, when it is gone from its place: `chosen`, or the folder of its name in it. The
+/// proof is its `.git` file. A move leaves this that was stopped before it wrote the registration, and so does a person
+/// who moved the folder. (`git worktree repair` also takes a copy of a folder that is still at its place, and a locked one.)
+fn moved_folder(found: &Registered, chosen: &Path) -> Option<PathBuf> {
+    let inside = Path::new(&found.path).file_name().map(|name| chosen.join(name));
+    let mut places = std::iter::once(chosen.to_path_buf()).chain(inside);
+    if !is_gone_from_its_place(found) { None } else { places.find(|folder| names(folder, &found.admin)) }
+}
+
+/// Whether the `.git` file of `folder` names the registration `admin`, by a whole path as every worktree made here has it.
+/// (Where it is relative, `git worktree repair` writes that file too.)
+fn names(folder: &Path, admin: &Path) -> bool {
+    let file = folder.join(".git");
+    if !std::fs::symlink_metadata(&file).is_ok_and(|file| file.is_file()) {
+        return false;
+    }
+    let text = crate::plain_file::read(&file).unwrap_or_default();
+    let named = text.strip_prefix(b"gitdir: ").and_then(|path| crate::paths::from_bytes(path.trim_ascii_end()));
+    let whole = named.filter(|path| path.is_absolute()).and_then(|path| std::fs::canonicalize(path).ok());
+    whole.is_some() && whole == std::fs::canonicalize(admin).ok()
+}
+
+/// [`Git::moved_worktree_folder`]
+pub(crate) fn moved_worktree_folder(
+    git: &Git,
+    location: &RepositoryLocation,
+    worktree: &Worktree,
+    chosen: &Path,
+) -> Result<Option<PathBuf>> {
+    let ctx = context(git, location, MOVE)?;
+    let all = registered(&ctx);
+    let found = find(&ctx, &all, &worktree.path.to_string_lossy())?.filter(|found| !found.main);
+    Ok(found.and_then(|found| moved_folder(found, chosen)))
 }
 
 pub(crate) fn clean_os(error: &std::io::Error) -> String {
@@ -365,7 +427,7 @@ pub(crate) fn clean_os(error: &std::io::Error) -> String {
     text.split(" (os error").next().unwrap_or(&text).to_string()
 }
 
-/// `validate_no_submodules`: a worktree with a checked-out submodule is neither moved nor removed.
+/// A worktree with a checked-out submodule is neither moved nor removed.
 ///
 /// Git looks at `<admin>/modules` first (the Git directories of the submodules, kept after a deinitialisation too), then
 /// at the index. An index that is there but that this engine cannot read does not say "no submodules": the move is
@@ -416,7 +478,7 @@ struct Start {
     reference: Option<String>,
 }
 
-/// Git's `sanitize_refname_component` for the folder's name.
+/// The name of the folder in `worktrees/`, made a valid part of a reference name as Git makes it.
 pub(crate) fn sanitized_name(raw: &str) -> String {
     let mut out = String::new();
     let mut last = '\0';
@@ -711,11 +773,17 @@ pub(crate) fn add(
     let follows = match &new_start {
         Some(start) => {
             let ids = Format::of(&ctx.repo).map_err(|e| crate::native_write::fatal(&e))?;
-            new_branch::follows(&ctx.repo.config()?, ids, branch, start.reference.as_deref(), ADD)?
+            new_branch::follows(
+                &crate::config_value::as_they_are(&ctx.repo)?,
+                ids,
+                branch,
+                start.reference.as_deref(),
+                ADD,
+            )?
         }
         None => None,
     };
-    let who = identity::reflog_committer(git, &ctx.repo.config()?, None)?;
+    let who = identity::reflog_committer(git, &crate::config_value::as_they_are(&ctx.repo)?, None)?;
     // Large files are downloaded before the branch and the folder are made. (The settings of a new branch are not written yet;
     // git-lfs asks the remote that they will name.)
     let reading = Reading::new(cancel);

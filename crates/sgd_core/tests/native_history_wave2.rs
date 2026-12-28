@@ -5,23 +5,13 @@
 
 mod common;
 
-use common::{Sandbox, run, run_input};
-use sgd_core::{Git, ReadOptions, ReadRoute};
+use common::{Sandbox, oracle, run, run_input};
+use sgd_core::Git;
 use std::path::{Path, PathBuf};
 
 fn native() -> Git {
     common::git_executable(); // the shared test environment (HOME, XDG_CONFIG_HOME) is in place first
     common::native(Vec::new())
-}
-
-fn oracle() -> Git {
-    let git = common::git();
-    git.set_read_options(ReadOptions {
-        history: ReadRoute::Command,
-        commit_files: ReadRoute::Command,
-        ..ReadOptions::default()
-    });
-    git
 }
 
 /// A history of `count` commits written through `git fast-import`: dates that repeat (several commits per second,
@@ -95,22 +85,62 @@ fn pages(git: &Git, checkout: &Path, tip: &str, search: Option<&str>, page_size:
     text
 }
 
+/// The same pages as `git log` lists them.
+fn gits_pages(checkout: &Path, tip: &str, search: Option<&str>, page_size: usize) -> Vec<String> {
+    let criteria = match search.map(str::trim) {
+        None => vec![tip.to_string()],
+        // A commit ID names the one commit.
+        Some(search) if sgd_core::looks_like_commit_id(search) => {
+            let id = oracle::id(checkout, &format!("{search}^{{commit}}")).expect("the searched commit");
+            vec!["--max-count=1".to_string(), id]
+        }
+        // History-search patterns from the engine (history_arguments): to be written out at the removal.
+        Some(search) => {
+            let git = native();
+            git.history_arguments(&git.open(checkout).expect("open"), tip, Some(search)).expect("the search")
+        }
+    };
+    let mut text = Vec::new();
+    for page in 0..40 {
+        let (max, skip) = (format!("--max-count={}", page_size + 1), format!("--skip={}", page * page_size));
+        let mut args = vec![max.as_str(), skip.as_str()];
+        args.extend(criteria.iter().map(String::as_str));
+        let mut commits = oracle::log(checkout, &args).expect("git log");
+        let has_next = commits.len() > page_size;
+        commits.truncate(page_size);
+        text.push(format!(
+            "{page}:{has_next}:{}",
+            commits.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join("|")
+        ));
+        if !has_next {
+            break;
+        }
+    }
+    text
+}
+
+/// A page that lists no commit compares nothing.
+fn holds_commits(pages: &[String]) -> bool {
+    pages.first().is_some_and(|page| page.contains("Commit {"))
+}
+
 #[test]
 fn pages_past_256_commits_match_git_including_merges_and_equal_dates() {
     let sandbox = Sandbox::new("w2_history_paging");
     let path = long_history(&sandbox, 900);
     let tip = run(&path, &["rev-parse", "HEAD"]).trim().to_string();
     let built_in = native();
-    let want = pages(&oracle(), &path, &tip, None, 200);
+    let want = gits_pages(&path, &tip, None, 200);
+    assert!(holds_commits(&want), "{want:?}");
     let got = pages(&built_in, &path, &tip, None, 200);
     assert!(want.len() >= 4, "{}", want.len());
     assert_eq!(want, got);
     assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
     // Another page size, so the boundaries fall elsewhere.
-    assert_eq!(pages(&oracle(), &path, &tip, None, 77), pages(&built_in, &path, &tip, None, 77));
+    assert_eq!(gits_pages(&path, &tip, None, 77), pages(&built_in, &path, &tip, None, 77));
     // From the side branch's tip as well.
     let side = run(&path, &["rev-parse", "side"]).trim().to_string();
-    assert_eq!(pages(&oracle(), &path, &side, None, 150), pages(&built_in, &path, &side, None, 150));
+    assert_eq!(gits_pages(&path, &side, None, 150), pages(&built_in, &path, &side, None, 150));
 }
 
 #[test]
@@ -140,14 +170,17 @@ fn the_message_search_matches_what_git_log_grep_finds() {
         "ada@example.com",
         "the body of commit 22",
     ] {
-        let want = pages(&oracle(), &path, &tip, Some(query), 50);
+        let want = gits_pages(&path, &tip, Some(query), 50);
+        // (the search reads messages only: two of the queries are no words of any, two name the author)
+        let found = !matches!(query, "zzzz nothing" | "!!" | "Ada" | "ada@example.com");
+        assert_eq!(holds_commits(&want), found, "{query:?}");
         let got = pages(&built_in, &path, &tip, Some(query), 50);
         assert_eq!(want, got, "the search {query:?}");
     }
     // A commit ID, whole and shortened.
     let id = run(&path, &["rev-parse", "HEAD~5"]).trim().to_string();
     for query in [id.clone(), id[..10].to_string()] {
-        assert_eq!(pages(&oracle(), &path, &tip, Some(&query), 50), pages(&built_in, &path, &tip, Some(&query), 50));
+        assert_eq!(gits_pages(&path, &tip, Some(&query), 50), pages(&built_in, &path, &tip, Some(&query), 50));
     }
     assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
@@ -162,7 +195,9 @@ fn files(git: &Git, checkout: &Path, commit: &str, parent: Option<&str>) -> Stri
 
 fn assert_files_same(checkout: &Path, commit: &str, parent: Option<&str>, what: &str) {
     let built_in = native();
-    let want = files(&oracle(), checkout, commit, parent);
+    let files_of_git = oracle::commit_files(checkout, commit, parent).expect("git diff-tree");
+    assert!(!files_of_git.is_empty(), "{what}: nothing to compare");
+    let want = files_of_git.iter().map(|f| format!("{f:?}")).collect::<Vec<_>>().join("\n");
     let got = files(&built_in, checkout, commit, parent);
     assert_eq!(want, got, "{what}");
     assert!(!got.starts_with("error"), "{what}: {got}");
@@ -209,7 +244,9 @@ fn the_files_of_a_commit_match_git_for_roots_merges_renames_and_type_changes() {
     // A type change and a submodule pointer.
     let id = common::run_input(&path, "plain.txt", &["hash-object", "-w", "--stdin"]);
     run(&path, &["update-index", "--cacheinfo", &format!("120000,{},plain.txt", id.trim())]);
-    let typed = sandbox.commit(&path, "a link");
+    // (without `add -A`, which would put the file back)
+    run(&path, &["commit", "--quiet", "-m", "a link"]);
+    let typed = run(&path, &["rev-parse", "HEAD"]).trim().to_string();
     assert_files_same(&path, &typed, None, "a type change");
     run(&path, &["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", origin.to_str().unwrap(), "sub"]);
     let with_submodule = sandbox.commit(&path, "submodule");
@@ -228,13 +265,13 @@ fn bare_and_shallow_repositories_are_read_like_git_reads_them() {
     let bare = sandbox.path(&["bare.git"]);
     run(&sandbox.root, &["clone", "--quiet", "--bare", path.to_str().unwrap(), bare.to_str().unwrap()]);
     let tip = run(&bare, &["rev-parse", "main"]).trim().to_string();
-    assert_eq!(pages(&oracle(), &bare, &tip, None, 25), pages(&native(), &bare, &tip, None, 25));
+    assert_eq!(gits_pages(&bare, &tip, None, 25), pages(&native(), &bare, &tip, None, 25));
     assert_files_same(&bare, &tip, None, "a commit of a bare repository");
     let shallow = sandbox.path(&["shallow"]);
     let url = format!("file://{}", path.to_str().unwrap().replace('\\', "/"));
     run(&sandbox.root, &["clone", "--quiet", "--depth", "5", &url, shallow.to_str().unwrap()]);
     let tip = run(&shallow, &["rev-parse", "HEAD"]).trim().to_string();
-    assert_eq!(pages(&oracle(), &shallow, &tip, None, 3), pages(&native(), &shallow, &tip, None, 3));
+    assert_eq!(gits_pages(&shallow, &tip, None, 3), pages(&native(), &shallow, &tip, None, 3));
     let boundary = run(&shallow, &["rev-list", "--max-count=1", "--skip=4", "HEAD"]).trim().to_string();
     assert_files_same(&shallow, &boundary, None, "the commit at the shallow boundary");
 }
@@ -247,7 +284,8 @@ fn tip_names_resolve_like_rev_parse_and_unknown_names_fail() {
     run(&path, &["tag", "-a", "-m", "annotated", "v2", "HEAD~4"]);
     let built_in = native();
     for name in ["main", "HEAD", "side", "v1", "v2", "heads/main", "main~2"] {
-        let want = pages(&oracle(), &path, name, None, 10);
+        let want = gits_pages(&path, name, None, 10);
+        assert!(holds_commits(&want), "{name}");
         let got = pages(&built_in, &path, name, None, 10);
         assert_eq!(want, got, "{name}");
     }
@@ -258,5 +296,5 @@ fn tip_names_resolve_like_rev_parse_and_unknown_names_fail() {
     // HEAD of a linked worktree is its own.
     let linked = sandbox.path(&["linked"]);
     run(&path, &["worktree", "add", "--quiet", "-b", "other", linked.to_str().unwrap(), "HEAD~10"]);
-    assert_eq!(pages(&oracle(), &linked, "HEAD", None, 10), pages(&native(), &linked, "HEAD", None, 10));
+    assert_eq!(gits_pages(&linked, "HEAD", None, 10), pages(&native(), &linked, "HEAD", None, 10));
 }

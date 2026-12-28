@@ -1390,3 +1390,42 @@ fn a_command_that_fails_is_reported_in_the_status_row_under_its_label(cx: &mut T
     assert_eq!(error.summary, "The browser could not be started.");
     assert_eq!(error.operation.as_deref(), Some("Simple Git Desktop on GitHub"));
 }
+
+#[gpui::test(iterations = 16)]
+fn closing_repository_settings_ends_its_connection_check(cx: &mut TestAppContext) {
+    // A server of ours that takes the connection and never answers (this computer only).
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}/a.git", listener.local_addr().unwrap().port());
+    let sandbox = Sandbox::new("check-closed");
+    let repo = repository(&sandbox, "checked");
+    run(&repo, &["remote", "add", "origin", &url]);
+    let rig = Rig::command(cx, |_| {});
+    rig.start(cx, None);
+    rig.open(cx, &repo);
+    assert!(rig.execute(cx, repository_commands::REPOSITORY_SETTINGS));
+    let dialog = rig.dialog::<RepositorySettingsDialog>(cx);
+    assert!(pump(cx, |cx| dialog.read_with(cx, |dialog, _| dialog.can_check())));
+    dialog.update(cx, |dialog, cx| dialog.check_connection(cx));
+    let token = rig.operations.read_with(cx, |operations, _| {
+        operations.running().iter().find(|op| op.text().starts_with("Checking")).map(|op| op.cancel_token().clone())
+    });
+    let token = token.expect("the check is an operation");
+    // (the test's own way out of a check that has begun to wait on the test's thread)
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        token.cancel();
+    });
+    drop(dialog);
+    let any = rig.dialogs.read_with(cx, |dialogs, _| dialogs.current().cloned()).expect("the dialog is open");
+    cx.update(|cx| any.cancel(cx));
+    drop(any);
+    cx.update(|_| {});
+    // (one task at a time, each followed by an update as in the window, so that the closed dialog is released)
+    while cx.executor().tick() {
+        cx.update(|_| {});
+    }
+    assert!(
+        pump(cx, |cx| rig.operations.read_with(cx, |operations, _| operations.running().is_empty())),
+        "the check never ends"
+    );
+}

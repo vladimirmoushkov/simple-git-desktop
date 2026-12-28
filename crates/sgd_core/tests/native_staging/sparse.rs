@@ -195,7 +195,7 @@ fn a_commit_in_a_sparse_checkout_leaves_the_entries_that_git_leaves() {
         crate::common::write_hook(hooks.join("pre-commit"), format!("#!/bin/sh\n{text}\n")).unwrap();
     }
     type Prepare = fn(&Path);
-    let rows: [(&str, Prepare); 11] = [
+    let rows: [(&str, Prepare); 13] = [
         ("one file is staged", |d| stage_one(d)),
         ("a file in it is touched", |d| (stage_one(d), touch(d, "in/deep/b.txt")).1),
         ("a file in it is touched, nothing is staged", |d| touch(d, "in/deep/b.txt")),
@@ -207,8 +207,21 @@ fn a_commit_in_a_sparse_checkout_leaves_the_entries_that_git_leaves() {
             outside(d);
             touch(d, "in/deep/b.txt");
         }),
+        ("a file outside is there without the bit, touched, and is to stay", |d| {
+            stage_one(d);
+            outside(d);
+            git_ok(d, &["update-index", "--no-skip-worktree", "out/c.txt"]);
+            touch(d, "out/c.txt");
+        }),
+        ("a new file in it is only announced", |d| {
+            stage_one(d);
+            write(d, "in/new.txt", "later\n");
+            git_ok(d, &["add", "-N", "in/new.txt"]);
+        }),
         ("the hook touches a file in it", |d| (stage_one(d), hook(d, "touch -t 201707140240 in/deep/b.txt")).1),
-        ("the hook stages a file in it", |d| (stage_one(d), hook(d, "echo hook > top.txt; git add top.txt")).1),
+        ("the hook stages a file in it", |d| {
+            (stage_one(d), hook(d, &format!("echo hook > top.txt; {} add top.txt", crate::common::git_in_sh()))).1
+        }),
         ("the hook makes a file outside", |d| (stage_one(d), hook(d, "mkdir -p out; echo c > out/c.txt")).1),
     ];
     let mut wrong = Vec::new();
@@ -238,6 +251,31 @@ fn a_commit_in_a_sparse_checkout_leaves_the_entries_that_git_leaves() {
         assert_same_state(&rig.pair, what);
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A conflict ends a commit in a sparse checkout before anything is renewed: the index is the same file, byte for byte, although
+/// another entry has old times that a commit would renew, and HEAD is where it was. The words are Git's.
+#[cfg(unix)]
+#[test]
+fn a_commit_with_a_conflict_in_a_sparse_checkout_changes_nothing() {
+    for name in ["in/a.txt", "out/c.txt"] {
+        let rig = cone_rig("sp_commit_conflict");
+        rig.both(|d| {
+            unmerge(d, name);
+            write(d, "top.txt", "top changed\n");
+            git_ok(d, &["add", "top.txt"]);
+            let file = std::fs::File::options().write(true).open(d.join("in/deep/b.txt")).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000)).unwrap();
+        });
+        let native = &rig.pair.native;
+        let before = (index_bytes(native), head_id(native), worktree_files(native));
+        let (git, ours) = commit_pair(&rig.pair, name, T0 + 2000);
+        let why = format!("{:#}", ours.expect_err("a commit with a conflict"));
+        assert!(!git.ok() && git.text().contains("because you have unmerged files"), "{name}: {}", git.text());
+        assert!(why.contains("because you have unmerged files"), "{name}: {why}");
+        assert!(before == (index_bytes(native), head_id(native), worktree_files(native)), "{name}: something changed");
+        assert!(!git_dir(native).join("index.lock").exists(), "{name}: the lock was left");
+    }
 }
 
 /// Staging in a sparse checkout renews the entries of the files that are asked for, also through their folder, and of no others,
@@ -586,16 +624,21 @@ fn another_spelling_of_a_file_outside_counts_as_the_disk_says() {
     }
 }
 
+/// Puts the three stages of a conflict in the place of the entry of `path`.
+fn unmerge(d: &Path, path: &str) {
+    let id = git_ok(d, &["rev-parse", &format!("HEAD:{path}")]);
+    let zero = "0".repeat(id.trim().len());
+    let stages: String = (1..=3).map(|stage| format!("100644 {} {stage}\t{path}\n", id.trim())).collect();
+    crate::common::run_input(d, &format!("0 {zero}\t{path}\n{stages}"), &["update-index", "--index-info"]);
+}
+
 /// An unmerged entry with the bit: all its stages keep it without a file, and lose it with one.
 #[test]
 fn an_unmerged_entry_outside_loses_its_bit_on_every_stage() {
     for is_there in [false, true] {
         let rig = cone_rig(&format!("sp_unmerged_{is_there}"));
         rig.both(|d| {
-            let id = git_ok(d, &["rev-parse", "HEAD:out/c.txt"]);
-            let zero = "0".repeat(id.trim().len());
-            let stages: String = (1..=3).map(|stage| format!("100644 {} {stage}\tout/c.txt\n", id.trim())).collect();
-            crate::common::run_input(d, &format!("0 {zero}\tout/c.txt\n{stages}"), &["update-index", "--index-info"]);
+            unmerge(d, "out/c.txt");
             leave_out_unmerged(d, "out/c.txt");
             if is_there {
                 write(d, "out/c.txt", "mine\n");

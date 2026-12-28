@@ -210,10 +210,10 @@ fn disk(root: &Path) -> Vec<String> {
     out
 }
 
-/// The index's entries with their sizes and flags. Left out: the times, the inode, (on Windows, where the writer records 0
-/// for it) the size of a link, and the size of a submodule whose folder went to another name or was shared with one on a
-/// disk that ignores capitals. Git records the size the empty folder had when it was made, and never looks at it again: of a
-/// submodule it only compares whether a folder is there and its commit (`ce_match_stat_basic`).
+/// The index's entries with their sizes and flags. Left out: the times, the inode, (on Windows, where the writer
+/// records 0 for it) the size of a link, and the size of a submodule whose folder went to another name or was shared
+/// with one on a disk that ignores capitals. Git records the size the empty folder had when it was made, and never
+/// looks at it again: of a submodule it only compares whether a folder is there and its commit.
 fn index(clone: &Path) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut left_out = false;

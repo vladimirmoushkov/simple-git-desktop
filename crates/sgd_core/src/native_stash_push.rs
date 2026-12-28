@@ -1,6 +1,6 @@
 //! `git stash push [--include-untracked] [--message <m>]` without a Git program.
 //!
-//! What Git does (`builtin/stash.c`): the changes of the tracked files, staged and not, become a commit `W` whose
+//! What Git does: the changes of the tracked files, staged and not, become a commit `W` whose
 //! tree is the working files as `git add -u` would record them, with the parents HEAD, an *index commit* `I` (the
 //! index as it was) and, with `--include-untracked`, an *untracked-files commit* `U` (a root commit of the untracked,
 //! not ignored files). `refs/stash` moves to `W` with a reflog line whose message is the stash message. Then
@@ -199,7 +199,8 @@ pub(crate) fn push(
     let head_commit = repo.find_commit(head_id).map_err(|e| native_write::fatal(&e))?;
     let head_tree = head_commit.tree_id();
 
-    let repo_config_flag = repo.config().ok().and_then(|c| c.get_string("core.logallrefupdates").ok());
+    let repo_config_flag =
+        crate::config_value::as_they_are(&repo).ok().and_then(|c| c.get_string("core.logallrefupdates").ok());
     // what there is to save, as the status says it (a status that is not exact is refused, never guessed)
     let status = git.status(location)?;
     if let Some(reason) = &status.refused {
@@ -789,7 +790,7 @@ fn folders_not_ignored(
 }
 
 fn is_plain_folder(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) && !crate::native::is_reparse_point(path)
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
 /// Removes those of `folders` that hold nothing (the ones an untracked file left empty, and the ones that were empty), the

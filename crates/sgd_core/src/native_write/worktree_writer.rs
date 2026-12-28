@@ -11,7 +11,7 @@
 //! proof), the old file is removed, the new one is created at its own name with `create_new` (a file somebody made in
 //! between is never replaced) and written, and its stat is taken from the open handle. A hard link keeps its other name's
 //! content, because the old name is removed, not written into. A link and a gitlink keep the older way (a temporary
-//! name, then a rename). A parent that is a link, a junction or any other reparse point is never followed: each worker
+//! name, then a rename). A parent that is a link or a junction is never followed: each worker
 //! looks at the folders above its files again at least every 16 files and at each look at the working folder's root.
 //!
 //! **When one file fails,** the move goes on, as Git's does, and the file is named in a notice; a file that changed
@@ -26,6 +26,7 @@ use crate::lfs::leaving::{self, State};
 use crate::lfs::pointer;
 use crate::lfs::smudge::Source;
 use crate::lfs::store::Reading;
+use crate::links::is_link;
 use crate::native_patch::convert::{Converter, Plan};
 use crate::object_id::Format;
 use git2::{Index, IndexEntry, IndexTime, Oid, Repository};
@@ -77,24 +78,9 @@ impl PartialEq for Seen {
     }
 }
 
-/// Whether what `meta` describes is a link, a junction or any other reparse point. The metadata says it by itself (its
-/// attributes carry the reparse bit), so no second look at the path is made.
-pub(crate) fn is_link(meta: &std::fs::Metadata, _path: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const REPARSE_POINT: u32 = 0x400;
-        meta.file_attributes() & REPARSE_POINT != 0 || meta.file_type().is_symlink()
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
-}
-
 /// What [`see`] makes of the metadata of `path`: the kind (from the metadata's own attributes), the size and the time.
 fn seen_of(meta: &std::fs::Metadata, path: &Path) -> Seen {
-    let kind = if is_link(meta, path) {
+    let kind = if is_link(meta) {
         Kind::Link
     } else if meta.is_dir() {
         Kind::Dir
@@ -109,7 +95,10 @@ fn seen_of(meta: &std::fs::Metadata, path: &Path) -> Seen {
             .and_then(|time| Some((i64::try_from(time).ok()?, number)))
     };
     #[cfg(not(unix))]
-    let stamp = None;
+    let stamp = {
+        let _ = path;
+        None
+    };
     Seen { kind, len: meta.len(), modified: meta.modified().ok(), stamp }
 }
 
@@ -795,7 +784,7 @@ pub(super) struct Stat {
 }
 
 impl Stat {
-    /// Gives `entry` these stat data (`fill_stat_data`).
+    /// Gives `entry` these stat data.
     pub(super) fn fill(&self, entry: &mut IndexEntry) {
         entry.ctime = IndexTime::new(self.ctime.0, self.ctime.1);
         entry.mtime = IndexTime::new(self.mtime.0, self.mtime.1);
@@ -1039,7 +1028,7 @@ pub(super) fn remove_stale_temps(workdir: &Path, names: &[String], index: &Index
         for (at, part) in parts.iter().enumerate() {
             current.push(part);
             let Ok(meta) = std::fs::symlink_metadata(&current) else { continue 'names };
-            if is_link(&meta, &current) {
+            if is_link(&meta) {
                 continue 'names;
             }
             let last = at + 1 == parts.len();
@@ -1574,7 +1563,7 @@ fn walk_folders_cached(
         loop {
             match look(&current) {
                 Ok(meta) => {
-                    if is_link(&meta, &current) {
+                    if is_link(&meta) {
                         return Err(format!("{} is a link, which is not followed", rel(workdir, &current)));
                     }
                     if !meta.is_dir() {
@@ -2380,7 +2369,7 @@ pub(super) fn folder_without_following_outside(path: &Path, root: &Path) -> bool
         }
         let next = resolved.join(&name);
         let Ok(meta) = std::fs::symlink_metadata(&next) else { return false };
-        if is_link(&meta, &next) {
+        if is_link(&meta) {
             links += 1;
             if links > 40 {
                 return false;
@@ -2499,18 +2488,25 @@ fn holds_only_a_part_of(path: &Path, content: &[u8]) -> std::io::Result<bool> {
     Ok(content.starts_with(&found))
 }
 
-/// Removes a folder that holds only empty folders; refuses (and changes only the empty ones) when a file is in it.
+/// Removes a folder that holds only empty folders; refuses, and changes nothing, when a file is in it.
 pub(super) fn remove_empty_tree(path: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        let meta = std::fs::symlink_metadata(entry.path())?;
-        if meta.is_dir() && !is_link(&meta, &entry.path()) {
-            remove_empty_tree(&entry.path())?;
-        } else {
-            return Err(std::io::Error::other("not empty"));
+    // each folder before those in it
+    let mut folders = vec![path.to_path_buf()];
+    let mut looked_into = 0;
+    while let Some(folder) = folders.get(looked_into) {
+        let mut below = Vec::new();
+        for entry in std::fs::read_dir(folder)? {
+            let entry = entry?;
+            let meta = std::fs::symlink_metadata(entry.path())?;
+            if !meta.is_dir() || is_link(&meta) {
+                return Err(std::io::Error::other("not empty"));
+            }
+            below.push(entry.path());
         }
+        folders.append(&mut below);
+        looked_into += 1;
     }
-    std::fs::remove_dir(path)
+    folders.iter().rev().try_for_each(std::fs::remove_dir)
 }
 
 // ---------------------------------------------------------------------------------------------- parallel run

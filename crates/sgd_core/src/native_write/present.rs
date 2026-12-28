@@ -10,66 +10,105 @@ use anyhow::Result;
 use std::io::ErrorKind;
 use std::path::Path;
 
-/// An entry that the index leaves out of the checkout.
-pub(super) struct LeftOut<'p> {
-    pub(super) path: &'p [u8],
-    /// Where its bit is: in the index file, or the entry's position in an index that is open.
-    pub(super) place: usize,
-}
-
 /// Called with a name that cannot be looked at, and why. Ok: it counts as not there.
 type Unknown<'a> = &'a dyn Fn(&[u8], std::io::Error) -> Result<()>;
 
-/// The places of the entries under `top` that something is there for.
-pub(super) fn places(top: &Path, entries: &[LeftOut<'_>], unknown: Unknown) -> Result<Vec<usize>> {
-    let mut found = Vec::new();
-    visit(top, entries, unknown, &mut found)?;
-    Ok(found)
+/// Asked for one entry after another that the index leaves out. Those of one folder follow each other in an index, so all
+/// that is below a missing folder is answered by the one look at that folder. (In another order the answers are the same,
+/// with more looks.)
+pub(super) struct Walk<'a> {
+    top: &'a Path,
+    unknown: Unknown<'a>,
+    /// The folder last found missing, or with something else in its place; with its slash. Empty: none.
+    missing: Vec<u8>,
+    /// What is in the place of `missing` is a link.
+    is_link: bool,
+    /// The folder last found there, with its slash. Empty: `top`.
+    known: Vec<u8>,
+    /// The path last looked at, and its answer: an unmerged one has several entries.
+    last: (Vec<u8>, bool),
+    #[cfg(test)]
+    looks: usize,
 }
 
-/// Goes down the folders that exist. Those of one folder follow each other in an index, so all that is below a missing
-/// folder is passed over at once. (A list and no function that calls itself: a path has any number of folders.)
-fn visit(top: &Path, entries: &[LeftOut<'_>], unknown: Unknown, found: &mut Vec<usize>) -> Result<()> {
-    // the folders from the top down: what is left of each, and how many bytes of the paths name it
-    let mut open = vec![(entries, 0)];
-    while let Some((rest, depth)) = open.last_mut() {
-        let depth = *depth;
-        let Some(first) = rest.first() else {
-            open.pop();
-            continue;
-        };
-        let slash = first.path[depth..].iter().position(|byte| *byte == b'/');
-        let (name, group, is_entry) = match slash {
-            // (more than one entry when it is unmerged)
-            None => (first.path, count(rest, |path| path == first.path), true),
-            Some(slash) => {
-                let folder = &first.path[..depth + slash + 1];
-                (&folder[..depth + slash], count(rest, |path| path.starts_with(folder)), false)
-            }
-        };
-        let (here, behind) = rest.split_at(group);
-        *rest = behind;
-        // (a name that ends in a slash is a whole folder of a sparse index, and no file)
-        if name.len() == depth {
-            continue;
-        }
-        match look(top, name, unknown)? {
-            Found::Folder | Found::Other if is_entry => found.extend(here.iter().map(|entry| entry.place)),
-            Found::Folder => open.push((here, name.len() + 1)),
-            _ => {}
+impl<'a> Walk<'a> {
+    pub(super) fn new(top: &'a Path, unknown: Unknown<'a>) -> Walk<'a> {
+        Walk {
+            top,
+            unknown,
+            missing: Vec::new(),
+            is_link: false,
+            known: Vec::new(),
+            last: Default::default(),
+            #[cfg(test)]
+            looks: 0,
         }
     }
-    Ok(())
-}
 
-fn count(entries: &[LeftOut<'_>], is_same: impl Fn(&[u8]) -> bool) -> usize {
-    entries.iter().take_while(|entry| is_same(entry.path)).count()
+    /// The link that stands in the place of a folder above the entry `path`.
+    pub(super) fn link_above(&mut self, path: &[u8]) -> Result<Option<&[u8]>> {
+        let is_below_a_link = !self.has_folders(path)? && self.is_link;
+        Ok(is_below_a_link.then(|| &self.missing[..self.missing.len() - 1]))
+    }
+
+    /// Whether every folder above the entry `path` is there. If not, `missing` is the first one that is not.
+    fn has_folders(&mut self, path: &[u8]) -> Result<bool> {
+        if !self.missing.is_empty() && path.starts_with(&self.missing) {
+            return Ok(false);
+        }
+        while !path.starts_with(&self.known) {
+            let above = &self.known[..self.known.len() - 1];
+            let end = above.iter().rposition(|byte| *byte == b'/').map_or(0, |slash| slash + 1);
+            self.known.truncate(end);
+        }
+        while let Some(slash) = path[self.known.len()..].iter().position(|byte| *byte == b'/') {
+            let end = self.known.len() + slash;
+            // (a folder without a name is on no disk)
+            let found = if slash > 0 { self.look(&path[..end])? } else { Found::Nothing };
+            let is_folder = matches!(found, Found::Folder);
+            let folder = if is_folder { &mut self.known } else { &mut self.missing };
+            folder.clear();
+            folder.extend_from_slice(&path[..=end]);
+            if !is_folder {
+                self.is_link = matches!(found, Found::Link);
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether something is there for the entry `path`.
+    pub(super) fn is_there(&mut self, path: &[u8]) -> Result<bool> {
+        if !self.has_folders(path)? {
+            return Ok(false);
+        }
+        // (a name that ends in a slash is a whole folder of a sparse index, and no file)
+        if path.len() == self.known.len() {
+            return Ok(false);
+        }
+        if self.last.0 != path {
+            let there = !matches!(self.look(path)?, Found::Nothing);
+            self.last.0.clear();
+            self.last.0.extend_from_slice(path);
+            self.last.1 = there;
+        }
+        Ok(self.last.1)
+    }
+
+    fn look(&mut self, name: &[u8]) -> Result<Found> {
+        #[cfg(test)]
+        {
+            self.looks += 1;
+        }
+        look(self.top, name, self.unknown)
+    }
 }
 
 enum Found {
     Nothing,
     /// A junction of Windows too, which Git goes into, but no link.
     Folder,
+    Link,
     Other,
 }
 
@@ -78,7 +117,8 @@ fn look(top: &Path, name: &[u8], unknown: Unknown) -> Result<Found> {
     let Some(relative) = crate::paths::from_bytes(name) else { return Ok(Found::Nothing) };
     let full = top.join(relative);
     match std::fs::symlink_metadata(&full) {
-        Ok(thing) => Ok(if leading_link::is_folder(&full, &thing) { Found::Folder } else { Found::Other }),
+        Ok(thing) if leading_link::is_folder(&full, &thing) => Ok(Found::Folder),
+        Ok(thing) => Ok(if thing.file_type().is_symlink() { Found::Link } else { Found::Other }),
         // (and a name that this system cannot give to a file is not there either)
         Err(error) if crate::not_there::is_absent(&error) || error.kind() == ErrorKind::InvalidFilename => {
             Ok(Found::Nothing)
@@ -285,6 +325,120 @@ mod tests {
         put(&root, FILE);
         put(&root, "Zed.txt");
         assert_eq!(read_places(&root), ["Zed.txt", FILE]);
+    }
+
+    /// The names in an index file have three forms: with their length, too long for that, and shortened by the one before.
+    #[test]
+    fn a_name_of_any_length_is_found_in_each_version_of_the_index_file() {
+        let sandbox = common::Sandbox::new("present_versions");
+        // (twelve bits hold the length, and 4,095 stands for all from there on; it is the longest that libgit2 takes)
+        let long = |length: usize| {
+            let folders = format!("long/{}", format!("{}/", "n".repeat(200)).repeat(19));
+            format!("{folders}{}", "z".repeat(length - folders.len()))
+        };
+        for (version, length) in [("2", 4094), ("2", 4095), ("4", 4094), ("4", 4095)] {
+            let also = long(length);
+            let root = checkout(&sandbox, &format!("{version} {length}"), Some(&also), true);
+            git(&root, &["update-index", "--index-version", version]);
+            assert_eq!(lost(&root).unwrap(), [""; 0], "{version}, {length}");
+            put(&root, FILE);
+            put(&root, "out/sub/own.txt");
+            let wanted = ["out/c.txt 1", "out/c.txt 2", "out/c.txt 3", "out/sub 0"];
+            assert_eq!(lost(&root).unwrap(), wanted, "{version}, {length}");
+        }
+    }
+
+    /// The stated length of a name is used only when the name ends there, so a wrong one leads past nothing.
+    #[test]
+    fn a_wrong_length_of_a_name_leads_past_no_entry() {
+        let sandbox = common::Sandbox::new("present_lengths");
+        let root = checkout(&sandbox, "lengths", None, false);
+        put(&root, FILE);
+        let repo = git2::Repository::open(&root).unwrap();
+        let ids = crate::object_id::Format::Sha1;
+        let right = std::fs::read(root.join(".git/index")).unwrap();
+        let place_of = |name: &str| {
+            let name = format!("{name}\0");
+            right.windows(name.len()).position(|part| part == name.as_bytes()).expect("in the index")
+        };
+        // (before the name: the length with its flags, and the extended flags with the bit)
+        let (length, bit) = (place_of(FAR) - 4, place_of(FILE) - 2);
+        for stated in [0, 1, 8, 10, 0xffe, 0xfff] {
+            let mut bytes = right.clone();
+            bytes[length] = bytes[length] & 0xf0 | (stated >> 8) as u8;
+            bytes[length + 1] = stated as u8;
+            let cleared = clear_present(&repo, ids, &bytes, "test").unwrap().expect("a file is there");
+            assert_eq!((bytes[bit] & 0x40, cleared[bit] & 0x40), (0x40, 0), "{stated}");
+        }
+    }
+
+    /// 100,000 entries outside take as many looks as there are folders on the way to the first missing ones.
+    #[test]
+    fn a_missing_folder_is_looked_at_once_for_all_that_is_below_it() {
+        let sandbox = common::Sandbox::new("present_looks");
+        let root = sandbox.path(&["looks"]);
+        put(&root, "there/file");
+        put(&root, "there/more/file");
+        let paths: &[(&str, bool, usize)] = &[
+            ("gone/a", false, 1),
+            ("gone/b/c", false, 1),
+            ("gone/b/d", false, 1),
+            ("gone.txt", false, 2),
+            ("there/file", true, 4),
+            ("there/file", true, 4),
+            ("there/file/below", false, 5),
+            ("there/file/more", false, 5),
+            ("there/more/file", true, 7),
+            ("there/more/gone", false, 8),
+            ("there/no/a", false, 9),
+            ("there/no/b", false, 9),
+            // a whole folder of a sparse index
+            ("there/more/", false, 10),
+            ("there/no/", false, 10),
+            // out of order
+            ("gone/a", false, 11),
+            ("there/file", true, 13),
+        ];
+        let mut walk = super::Walk::new(&root, &|_, error| Err(error.into()));
+        for (path, there, looks) in paths {
+            assert_eq!(walk.is_there(path.as_bytes()).unwrap(), *there, "{path}");
+            assert_eq!(walk.looks, *looks, "{path}");
+        }
+    }
+
+    /// The same for the links in the place of folders: each is looked at once, and the way to it is not looked at again.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_looked_at_once_for_all_that_is_below_it() {
+        use std::os::unix::fs::symlink;
+        let sandbox = common::Sandbox::new("present_links");
+        let root = sandbox.path(&["links"]);
+        put(&root, "there/file");
+        symlink("there", root.join("link")).unwrap();
+        symlink("../there", root.join("there/deep")).unwrap();
+        symlink("nowhere", root.join("dead")).unwrap();
+        symlink("file", root.join("there/last")).unwrap();
+        let paths: &[(&str, Option<&str>, usize)] = &[
+            ("dead/a", Some("dead"), 1),
+            ("gone/a", None, 2),
+            ("gone/b/c", None, 2),
+            ("link/a", Some("link"), 3),
+            ("link/b/c", Some("link"), 3),
+            ("linked/a", None, 4),
+            ("there/deep/a", Some("there/deep"), 6),
+            ("there/deep/b/c", Some("there/deep"), 6),
+            ("there/file/below", None, 7),
+            // (what has the name of the entry itself is not asked)
+            ("there/last", None, 7),
+            ("top", None, 7),
+            // out of order
+            ("link/c", Some("link"), 8),
+        ];
+        let mut walk = super::Walk::new(&root, &|_, error| Err(error.into()));
+        for (path, link, looks) in paths {
+            assert_eq!(walk.link_above(path.as_bytes()).unwrap(), link.map(str::as_bytes), "{path}");
+            assert_eq!(walk.looks, *looks, "{path}");
+        }
     }
 
     /// `git status` goes on when a folder cannot be searched: its entries keep the bit, and the others are answered.

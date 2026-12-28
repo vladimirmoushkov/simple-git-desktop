@@ -5,7 +5,7 @@
 mod common;
 
 use common::{Sandbox, run};
-use sgd_core::{Cancel, Git};
+use sgd_core::{Cancel, Git, SubmoduleEntry};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -166,6 +166,36 @@ fn a_fetch_and_a_pull_stop_as_gits_do_and_write_nothing() {
     assert_eq!(stopped, 2 * 6 * 7 * 2);
 }
 
+/// The commits that no remote branch has: as many as Git counts. Where Git ends at a bad object, so does the engine, with
+/// its name.
+fn only_here(git: &Git, theirs: &Path, ours: &Path, place: &str) -> Option<String> {
+    let (counted, number, error) = gits(theirs, &["rev-list", "--count", "HEAD", "--not", "--remotes"]);
+    match git.list_unpublished_commits(&git.open(ours).unwrap(), 9) {
+        Ok(list) if counted && list.count.to_string() == number => None,
+        Err(why) if !counted && why.to_string().starts_with(&format!("fatal: bad object {place}: ")) => None,
+        answer => Some(format!("only here: Git {number:?} {error:?}, ours {:?}", answer.map(|list| list.count))),
+    }
+}
+
+/// The number that a removal of a submodule shows, for a checkout that is on no branch: Git's, and none where Git ends.
+fn lost_with_the_checkout(git: &Git, theirs: &Path, ours: &Path) -> Option<String> {
+    let entry = SubmoduleEntry {
+        path: "work".into(),
+        recorded: String::new(),
+        directory: ours.to_path_buf(),
+        git_directory: Some(ours.join(".git")),
+        head: None,
+        branch: None,
+        stamp: None,
+        linked: false,
+    };
+    let arguments = ["rev-list", "--count", "HEAD", "--not", "--branches", "--tags", "--remotes"];
+    let (counted, number, error) = gits(theirs, &arguments);
+    let count = git.count_unreferenced_commits(&entry, &Cancel::new()).unwrap();
+    (count.map(|count| count.to_string()) != counted.then(|| number.clone()))
+        .then(|| format!("lost with the checkout: Git {number:?} {error:?}, ours {count:?}"))
+}
+
 #[test]
 fn a_push_the_status_and_the_lists_go_on_as_gits_do() {
     let sandbox = Sandbox::new("broken_loose_rest");
@@ -230,6 +260,13 @@ fn a_push_the_status_and_the_lists_go_on_as_gits_do() {
             }
             if let Err(error) = git.read_branch_details(&location, &Cancel::new()) {
                 failures.push(format!("{case}, details: {error:#}"));
+            }
+            if let Some(failure) = only_here(&git, &theirs, &ours, place) {
+                failures.push(format!("{case}, {failure}"));
+            }
+            // (a reference that leads to itself: "not known", where Git warns and counts)
+            if let Some(failure) = lost_with_the_checkout(&git, &theirs, &ours).filter(|_| name != "goes-round") {
+                failures.push(format!("{case}, {failure}"));
             }
             let (pushed, _, error) = gits(&theirs, &["push", "-q", "origin", "main"]);
             let answer = git.push(&location, "main", None, None);
@@ -418,7 +455,8 @@ fn a_damaged_current_branch_is_not_fetched_into_or_pushed() {
     assert!(failures.is_empty(), "{}\n{}", failures.len(), failures.join("\n"));
 }
 
-/// A file that may not be read is no missing one: Git's fetch stops at it too.
+/// A file that may not be read is no missing one: Git's fetch stops at it too, and so does the count of what only this
+/// repository has.
 #[cfg(unix)]
 #[test]
 fn a_reference_that_may_not_be_read_stops_a_fetch_as_gits() {
@@ -442,6 +480,7 @@ fn a_reference_that_may_not_be_read_stops_a_fetch_as_gits() {
         let (done, _, theirs) = gits(&work, &["fetch", "-q"]);
         let first = theirs.lines().next().unwrap_or_default();
         assert!(!done && error.starts_with(first), "{place}: Git {done} {theirs:?}, ours {error:?}");
+        assert_eq!(only_here(&git, &work, &work, place), None, "{place}");
         may(0o644);
         if place != "refs/remotes/origin/main" {
             std::fs::remove_file(&file).unwrap();

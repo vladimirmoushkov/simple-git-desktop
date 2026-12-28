@@ -9,6 +9,7 @@ mod common;
 mod support;
 
 use sgd_core::Cancel;
+use sgd_core::native_write::rename_branch;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -129,6 +130,48 @@ fn reads_and_writes_wait_for_a_file_held_for_a_moment() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The file of `origin/topic` is held from the moment the push begins to send. The remote has the commits then: the push waits for
+/// the file, and when it stays held, it goes well all the same and says what is not noted here.
+#[test]
+fn a_push_waits_for_the_reference_it_notes_and_says_so_when_it_stays_held() {
+    let mut wrong = Vec::new();
+    for (time, is_noted) in [(MOMENT, true), (LONGER, true), (Duration::from_secs(5), false)] {
+        let sandbox = Sandbox::new("held_push");
+        let clone = behind(&sandbox);
+        git_ok(&clone, &["switch", "-q", "-c", "topic"]);
+        git_ok(&clone, &["push", "-q", "--set-upstream", "origin", "topic"]);
+        write(&clone, "f", "three\n");
+        git_dated_ok(&clone, T0 + 120, &["commit", "-q", "-a", "-m", "three"]);
+        let file = clone.join(".git/refs/remotes/origin/topic");
+        let before = std::fs::read_to_string(&file).unwrap();
+        let holder = std::cell::RefCell::new(None);
+        let progress = |progress: sgd_core::Progress| {
+            if progress.phase == "Writing objects" {
+                holder.borrow_mut().get_or_insert_with(|| hold(&file, time));
+            }
+        };
+        let at = location(&clone);
+        let said = native().push_noticing(&at, "topic", None, Some(&progress), &Cancel::new(), None);
+        holder.take().expect("the file was held").join().unwrap();
+        let said = said.map_err(|error| format!("{error:#}"));
+        evidence("held references", format!("push, {time:?}: {said:?}"));
+        let id = head_id(&clone);
+        let there = git_ok(&sandbox.path("server"), &["rev-parse", "topic"]);
+        let noted = std::fs::read_to_string(&file).unwrap();
+        let is_right = match (&said, is_noted) {
+            (Ok(said), true) => said.is_empty() && noted.trim() == id,
+            (Ok(said), false) => {
+                said.len() == 1 && said[0].contains("could not note it for origin/topic (") && noted == before
+            }
+            (Err(_), _) => false,
+        };
+        if !is_right || there.trim() != id || !lock_files(&clone).is_empty() {
+            wrong.push(format!("{time:?}: {said:?}, noted {noted:?}, {:?}", lock_files(&clone)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The file of a branch that is not checked out: no list goes on without the branch, as if it were deleted, and afterwards it
 /// is there again.
 #[test]
@@ -166,6 +209,138 @@ fn a_list_never_leaves_out_a_branch_that_is_held() {
         let again = git.read_branches(&at, parts, &cancel).unwrap();
         assert_eq!((again.tips, again.details), (good.tips, good.details), "{name}");
         assert_eq!(again.inventory.branches, good.inventory.branches, "{name}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A branch whose file is damaged for good is left out, as Git does. One that is only held beside it is waited for, and as
+/// long as it is held there is no list without it, and no count of what would be lost. (libgit2 makes the list with a name
+/// like `\u{fc}ber` in it.)
+#[test]
+fn a_damaged_branch_is_left_out_of_a_list_and_a_held_one_is_waited_for() {
+    use sgd_core::kept_commits::count_kept_commits;
+    let mut wrong = Vec::new();
+    for name in ["side", "\u{fc}ber"] {
+        let sandbox = Sandbox::new("held_beside_damaged");
+        let clone = behind(&sandbox);
+        for branch in [name, "broken", "feature/x"] {
+            git_ok(&clone, &["branch", branch]);
+        }
+        let place = clone.join(".git").join("refs").join("heads");
+        std::fs::write(place.join("broken"), "junk\n").unwrap();
+        let (at, cancel) = (location(&clone), Cancel::new());
+        let list = || {
+            let found =
+                native().read_inventory(&at, None).map_err(|error| (sgd_core::busy(&error).is_some(), error))?;
+            Ok::<_, (bool, anyhow::Error)>(found.branches.iter().map(|one| one.name.clone()).collect::<Vec<_>>())
+        };
+        let mut all = vec!["feature/x".to_string(), "main".to_string(), name.to_string()];
+        all.sort();
+        let mut check = |what: &str, answer: Result<Vec<String>, (bool, anyhow::Error)>, right: bool| {
+            evidence("held references", format!("beside a damaged one, {name}, {what}: {answer:?}"));
+            if !right {
+                wrong.push(format!("{name}, {what}: {answer:?}"));
+            }
+        };
+        let answer = list();
+        let right = answer.as_ref().is_ok_and(|found| *found == all);
+        check("nothing is held", answer, right);
+
+        for time in [MOMENT, LONGER] {
+            let holder = hold(&place.join(name), time);
+            let answer = list();
+            holder.join().unwrap();
+            let right = answer.as_ref().is_ok_and(|found| *found == all);
+            check(&format!("held for {time:?}"), answer, right);
+        }
+
+        let share_nothing = |path: &Path, flags: u32| {
+            std::fs::OpenOptions::new().read(true).share_mode(0).custom_flags(flags).open(path).unwrap()
+        };
+        let held = share_nothing(&place.join(name), 0);
+        let answer = list();
+        let right = answer.as_ref().is_err_and(|(is_busy, error)| *is_busy && format!("{error:#}").contains(name));
+        check("held for good", answer, right);
+        let entry = sgd_core::SubmoduleEntry {
+            path: "clone".into(),
+            recorded: String::new(),
+            directory: clone.clone(),
+            git_directory: Some(clone.join(".git")),
+            head: None,
+            branch: None,
+            stamp: None,
+            linked: false,
+        };
+        // (a damaged one ends the counts, too)
+        std::fs::remove_file(place.join("broken")).unwrap();
+        let counts = || {
+            [
+                count_kept_commits(&clone.join(".git"), 9, &cancel).map(|count| format!("{count:?}")).ok(),
+                native().count_unreferenced_commits(&entry, &cancel).ok().flatten().map(|count| count.to_string()),
+            ]
+        };
+        let shown = |counts: &[Option<String>; 2]| Ok(counts.iter().flatten().cloned().collect());
+        let while_held = counts();
+        drop(held);
+        check("the counts of what would be lost", shown(&while_held), while_held == [None, None]);
+        let free = counts();
+        check("the counts, free again", shown(&free), free.iter().all(Option::is_some));
+
+        // a whole folder of branches (FILE_FLAG_BACKUP_SEMANTICS opens one): all of them or no list
+        let held = share_nothing(&place.join("feature"), 0x0200_0000);
+        let is_shut = std::fs::read_dir(place.join("feature")).is_err();
+        let answer = list();
+        drop(held);
+        let right = answer.as_ref().map_or(is_shut, |found| *found == all);
+        check(&format!("the folder is held, and cannot be listed: {is_shut}"), answer, right);
+        let answer = list();
+        let right = answer.as_ref().is_ok_and(|found| *found == all);
+        check("free again", answer, right);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `Topic` and `topic` have one file here. A branch whose file is held when the names are compared is a branch as well: what
+/// the server calls `topic` is not written over it, no local branch gets its place, and its folder no other capitals.
+#[test]
+fn a_held_branch_is_not_written_over_by_one_that_differs_only_in_capitals() {
+    let mut wrong = Vec::new();
+    for time in [MOMENT, LONGER, Duration::from_secs(8)] {
+        for (held, what) in [
+            ("refs/remotes/origin/Topic", "fetch"),
+            ("refs/heads/Topic", "new branch"),
+            ("refs/heads/Topic", "rename"),
+            ("refs/heads/Feature/y", "respell"),
+        ] {
+            let sandbox = Sandbox::new("held_other_capitals");
+            let clone = behind(&sandbox);
+            git_ok(&sandbox.path("server"), &["branch", "topic"]);
+            for name in
+                ["refs/remotes/origin/Topic", "refs/heads/Topic", "refs/heads/Feature/x", "refs/heads/Feature/y"]
+            {
+                git_ok(&clone, &["update-ref", name, "HEAD"]);
+            }
+            let file = clone.join(".git").join(held);
+            assert!(file.with_file_name(file.file_name().unwrap().to_ascii_lowercase()).exists(), "one file for both");
+            let before = references(&clone);
+            let own = before.lines().find(|line| line.starts_with(&format!("{held} "))).unwrap().to_string();
+            let (git, at, cancel) = (native(), location(&clone), Cancel::new());
+            let holder = hold(&file, time);
+            let answer = match what {
+                "fetch" => git.fetch(&at, &cancel, None),
+                "new branch" => git.create_branch(&at, "topic"),
+                "rename" => rename_branch(&git, &at, "Feature/x", "topic", &cancel),
+                _ => rename_branch(&git, &at, "Feature/x", "feature/x", &cancel),
+            };
+            holder.join().unwrap();
+            let (answer, after) = (answer.map_err(|error| format!("{error:#}")), references(&clone));
+            evidence("held references", format!("other capitals, {what}, {held}, {time:?}: {answer:?}, then {after}"));
+            let is_kept = after.lines().any(|line| line == own);
+            // (a fetch may give `topic` a place where both names have one)
+            if !is_kept || what != "fetch" && (answer.is_ok() || after != before) || !lock_files(&clone).is_empty() {
+                wrong.push(format!("{what}, {held}, {time:?}: {answer:?}, {after}"));
+            }
+        }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

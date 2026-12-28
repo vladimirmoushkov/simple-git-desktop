@@ -1,0 +1,284 @@
+//! What Git itself answers, for the twin tests: each function asks the Git program for plain output and reads it here.
+//! The readers know nothing of the engine's parser, so a fault in that cannot hide on both sides.
+#![allow(dead_code)]
+
+use super::command;
+use sgd_core::{Commit, CommitFile, DiffKind, DiffRequest, GitCommitRange, PatchLine, PatchLineKind};
+use std::path::Path;
+
+/// The bytes `git <args>` prints in `directory`; what it says on failing.
+fn answer(directory: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let output = command().current_dir(directory).args(args).output().expect("start git");
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(format!("git {args:?}: {}: {}", output.status, String::from_utf8_lossy(&output.stderr)))
+    }
+}
+
+/// The NUL-ended fields of `-z` output, decoded as the app shows text that is not UTF-8.
+fn fields(bytes: &[u8]) -> Vec<String> {
+    let mut fields: Vec<String> =
+        bytes.split(|byte| *byte == 0).map(|field| String::from_utf8_lossy(field).into_owned()).collect();
+    if fields.last().is_some_and(String::is_empty) {
+        fields.pop();
+    }
+    fields
+}
+
+/// `git log <args> --`: id, parents, author, author date and subject of each commit, in Git's order.
+pub fn log(directory: &Path, args: &[&str]) -> Result<Vec<Commit>, String> {
+    let mut all = vec![
+        "log",
+        "-z",
+        "--no-notes",
+        "--no-show-signature",
+        "--encoding=UTF-8",
+        "--format=%H%x00%P%x00%an%x00%aI%x00%s",
+    ];
+    all.extend_from_slice(args);
+    all.push("--");
+    let fields = fields(&answer(directory, &all)?);
+    // (a last subject can be empty, and then the last field was dropped with the end of the output)
+    Ok(fields
+        .chunks(5)
+        .map(|record| Commit {
+            id: record[0].clone(),
+            parents: record[1].split_whitespace().map(str::to_string).collect(),
+            author: record[2].clone(),
+            date: record[3].clone(),
+            subject: record.get(4).cloned().unwrap_or_default(),
+        })
+        .collect())
+}
+
+/// The files `commit` changes against `parent`; without one, against its first parent, and a first commit against nothing.
+/// Renames are found, up to 500 files to pair.
+pub fn commit_files(directory: &Path, commit: &str, parent: Option<&str>) -> Result<Vec<CommitFile>, String> {
+    let first = match parent {
+        Some(parent) => Some(parent.to_string()),
+        None => answer(directory, &["rev-parse", "--verify", "--quiet", &format!("{commit}^1")])
+            .ok()
+            .map(|id| String::from_utf8_lossy(&id).trim().to_string()),
+    };
+    let mut args = vec!["diff-tree", "--no-commit-id", "-r", "--name-status", "-z", "-M", "-l500"];
+    match &first {
+        Some(first) => args.extend([first.as_str(), commit]),
+        None => args.extend(["--root", commit]),
+    }
+    args.push("--");
+    let mut fields = fields(&answer(directory, &args)?).into_iter();
+    let mut files = Vec::new();
+    while let Some(status) = fields.next() {
+        let code = status.chars().next().expect("a status letter");
+        let path = fields.next().expect("a path");
+        files.push(match code {
+            'R' | 'C' => CommitFile { old_path: Some(path), path: fields.next().expect("the new path"), code },
+            _ => CommitFile { path, old_path: None, code },
+        });
+    }
+    Ok(files)
+}
+
+/// The object `name` leads to, None where Git finds none.
+pub fn id(directory: &Path, name: &str) -> Option<String> {
+    let found = answer(directory, &["rev-parse", "--verify", "--quiet", name]).ok()?;
+    Some(String::from_utf8_lossy(&found).trim().to_string())
+}
+
+/// The commits of HEAD that no remote-tracking branch has, at most `limit` of them listed, with HEAD and its upstream.
+pub fn unpublished(directory: &Path, limit: usize) -> GitCommitRange {
+    let max = format!("--max-count={limit}");
+    let count = answer(directory, &["rev-list", "--count", "HEAD", "--not", "--remotes"]).expect("rev-list");
+    GitCommitRange {
+        head: id(directory, "HEAD^{commit}"),
+        upstream: id(directory, "@{upstream}^{commit}"),
+        commits: log(directory, &[&max, "HEAD", "--not", "--remotes"]).expect("log"),
+        count: String::from_utf8_lossy(&count).trim().parse().expect("a number"),
+    }
+}
+
+/// The removed and the added lines of `git diff <args>`, without their marks and line ends, in the order of the patch.
+/// Everything before a file's first hunk is its header; "\ No newline" lines are left out.
+pub fn changed_lines(directory: &Path, args: &[&str]) -> (Vec<String>, Vec<String>) {
+    let mut all = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
+    all.extend_from_slice(args);
+    let patch = answer(directory, &all).expect("git diff");
+    let (mut removed, mut added, mut in_hunk) = (Vec::new(), Vec::new(), false);
+    for line in patch.split(|byte| *byte == b'\n') {
+        if line.starts_with(b"diff --git ") {
+            in_hunk = false;
+        } else if line.starts_with(b"@@ ") {
+            in_hunk = true;
+        } else if in_hunk && let Some((mark, text)) = line.split_first() {
+            let text = text.strip_suffix(b"\r").unwrap_or(text);
+            match mark {
+                b'-' => removed.push(String::from_utf8_lossy(text).into_owned()),
+                b'+' => added.push(String::from_utf8_lossy(text).into_owned()),
+                _ => {}
+            }
+        }
+    }
+    (removed, added)
+}
+
+/// The content of the blob `spec` names ("<commit>:<path>", ":<path>" for the index), None where Git finds none or it
+/// is larger than `limit` bytes.
+pub fn blob(directory: &Path, spec: &str, limit: u64) -> Option<Vec<u8>> {
+    let size = answer(directory, &["cat-file", "-s", spec]).ok()?;
+    if String::from_utf8_lossy(&size).trim().parse::<u64>().expect("a size") > limit {
+        return None;
+    }
+    answer(directory, &["cat-file", "blob", spec]).ok()
+}
+
+/// The text of a file as the syntax colouring reads it: a UTF-8 mark is dropped, a UTF-16 mark selects UTF-16, and
+/// what then holds a NUL character is no text.
+pub fn text(bytes: &[u8]) -> Option<String> {
+    let utf16 = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = rest.as_chunks::<2>().0.iter().map(|pair| unit(*pair)).collect();
+        String::from_utf16_lossy(&units)
+    };
+    let text = match bytes {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    };
+    (!text.contains('\0')).then_some(text)
+}
+
+/// The stashes, newest first: the commit, the subject Git wrote into the reflog and the commit's time.
+pub fn stashes(directory: &Path) -> Vec<(String, String, i64)> {
+    if id(directory, "refs/stash").is_none() {
+        return Vec::new();
+    }
+    // (`rev-list` leaves the reflog's subject empty, so this is `log`, with a format of its own)
+    let args = [
+        "log",
+        "--walk-reflogs",
+        "--no-show-signature",
+        "--no-notes",
+        "--encoding=UTF-8",
+        "--format=%H%x00%gs%x00%ct",
+        "refs/stash",
+        "--",
+    ];
+    let output = answer(directory, &args).expect("the stash reflog");
+    String::from_utf8_lossy(&output)
+        .lines()
+        .map(|line| {
+            let mut fields = line.split('\0').map(str::to_string);
+            let (id, subject, time) = (fields.next(), fields.next(), fields.next());
+            let time = time.expect("a time").parse().expect("a number");
+            (id.expect("an id"), subject.expect("a subject"), time)
+        })
+        .collect()
+}
+
+/// The bytes of the comparison `request` asks about, as Git writes them in the request's folder, with every option
+/// given that a setting could turn another way. `shown`: for display, where `diff.suppressBlankEmpty` is off too (a
+/// saved patch keeps the person's setting).
+pub fn diff(request: &DiffRequest, shown: bool) -> Result<Vec<u8>, String> {
+    let mut args = vec!["--no-pager", "--literal-pathspecs", "-c", "color.ui=false", "-c", "core.quotepath=false"];
+    if shown {
+        args.extend(["-c", "diff.suppressBlankEmpty=false"]);
+    }
+    let (commit, parent) = (request.commit.as_deref().unwrap_or(""), request.parent.as_deref());
+    match request.kind {
+        DiffKind::Commit if parent.is_none() => args.extend(["diff-tree", "--root", "--no-commit-id", "-r", "-p"]),
+        DiffKind::Index => args.extend(["diff", "--cached"]),
+        DiffKind::Untracked => args.extend(["diff", "--no-index"]),
+        _ => args.push("diff"),
+    }
+    args.extend(["--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--diff-algorithm=myers"]);
+    args.extend(["--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "-M", "-l500"]);
+    args.extend(["--output-indicator-new=+", "--output-indicator-old=-", "--output-indicator-context= "]);
+    args.push(if request.full_context { "--unified=1000000" } else { "--unified=3" });
+    if request.ignore_whitespace {
+        args.push("--ignore-all-space");
+    }
+    match request.kind {
+        DiffKind::Commit => args.extend(parent.into_iter().chain([commit])),
+        // (an unmerged file against HEAD, where the conflict markers are added lines; plain `diff` combines the sides)
+        DiffKind::Conflict => args.push("HEAD"),
+        _ => {}
+    }
+    args.push("--");
+    if request.kind == DiffKind::Untracked {
+        args.push("/dev/null");
+    } else if let Some(old) = request.old_path.as_deref().filter(|old| *old != request.path) {
+        args.push(old);
+    }
+    args.push(&request.path);
+    let output = command()
+        .current_dir(&request.directory)
+        .args(&args)
+        .env("LC_ALL", "C")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .expect("start git");
+    // (a comparison with nothing ends with 1 when the two differ)
+    let differs = request.kind == DiffKind::Untracked && output.status.code() == Some(1);
+    if output.status.success() || differs {
+        Ok(output.stdout)
+    } else {
+        Err(format!("git {args:?}: {}: {}", output.status, String::from_utf8_lossy(&output.stderr)))
+    }
+}
+
+/// The lines of a patch with their kinds and their numbers in the two files. A hunk goes on to the next hunk or file.
+pub fn patch_lines(patch: &[u8]) -> Vec<PatchLine> {
+    let text = String::from_utf8_lossy(patch);
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    if text.is_empty() {
+        return Vec::new();
+    }
+    // the numbers the next line has on each side; None before a file's first hunk
+    let mut at: Option<(u32, u32)> = None;
+    let start = |range: &str| range.split(',').next().expect("a number").parse::<u32>().expect("a number");
+    let mut lines = Vec::new();
+    for line in text.split('\n') {
+        let (mut old_line, mut new_line) = (None, None);
+        let kind = if let Some(ranges) = line.strip_prefix("@@ -") {
+            let (old, rest) = ranges.split_once(" +").expect("a hunk header");
+            let new = rest.split_once(" @@").expect("a hunk header").0;
+            at = Some((start(old), start(new)));
+            PatchLineKind::Hunk
+        } else if line.starts_with("diff --git ") {
+            at = None;
+            PatchLineKind::Header
+        } else if let Some((old, new)) = at.as_mut() {
+            match line.as_bytes().first() {
+                Some(b'+') => {
+                    new_line = Some(*new);
+                    *new += 1;
+                    PatchLineKind::Added
+                }
+                Some(b'-') => {
+                    old_line = Some(*old);
+                    *old += 1;
+                    PatchLineKind::Removed
+                }
+                Some(b' ') => {
+                    (old_line, new_line) = (Some(*old), Some(*new));
+                    *old += 1;
+                    *new += 1;
+                    PatchLineKind::Context
+                }
+                _ => PatchLineKind::Plain,
+            }
+        } else if line.starts_with('\\') {
+            PatchLineKind::Plain
+        } else {
+            PatchLineKind::Header
+        };
+        lines.push(PatchLine { text: line.to_string(), kind, old_line, new_line });
+    }
+    lines
+}
+
+/// The lines Git shows for `request`.
+pub fn patch(request: &DiffRequest) -> Result<Vec<PatchLine>, String> {
+    diff(request, true).map(|bytes| patch_lines(&bytes))
+}

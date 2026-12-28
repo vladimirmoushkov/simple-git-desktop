@@ -17,6 +17,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{AppContext as _, Entity, Task, TestAppContext};
@@ -26,9 +27,9 @@ use sgd_workspace::commands::{CommandRegistry, repository_commands as ids};
 use sgd_workspace::dialogs::form::edit;
 use sgd_workspace::dialogs::{AnyDialog, ConfirmationDialog, DialogModel, DialogService, FieldId, FormModel};
 use sgd_workspace::header::{
-    CloneDialog, FolderPathDialog, LockWorktreeDialog, MoveWorktreeDialog, NewBranchDialog, NewWorktreeDialog,
-    NoHeaderHooks, PublishDialog, RemoveLeftDialog, RepositoryRegistry, RewriteRemoteDialog, RowTarget,
-    SwitchWithChangesDialog, SyncRules, SyncVerb,
+    CloneDialog, CloseGuard, FolderPathDialog, LockWorktreeDialog, MoveWorktreeDialog, NewBranchDialog,
+    NewWorktreeDialog, NoHeaderHooks, PublishDialog, RemoveLeftDialog, RepositoryRegistry, RewriteRemoteDialog,
+    RowTarget, SwitchWithChangesDialog, SyncRules, SyncVerb,
 };
 use sgd_workspace::operations::{
     Download, GitOperationProgress, OperationHandle, OperationOptions, OperationTracker, WAIT_FOR_WRITE,
@@ -461,7 +462,7 @@ fn linked_locked_detached_and_missing_worktrees_match_git(cx: &mut TestAppContex
     assert!(row("detached").item.detail.as_deref().unwrap().ends_with("(detached)"));
     assert_eq!(row("gone").item.tags, ["Missing"]);
     assert!(!row("gone").item.is_enabled);
-    assert!(row("gone").item.actions.is_empty());
+    assert_eq!(commands("gone"), [ids::MOVE_WORKTREE]);
     assert_eq!(commands("linked"), [ids::LOCK_WORKTREE, ids::MOVE_WORKTREE, ids::DELETE_WORKTREE]);
 }
 
@@ -1089,6 +1090,178 @@ fn cancelling_a_clone_preserves_a_destination_created_after_dialog_validation(cx
     assert_eq!(std::fs::read(destination.join("keep.txt")).unwrap(), b"mine\n");
 }
 
+// ---------------------------------------------------------------------------- a Clone dialog that goes while it clones
+
+/// A server of ours that answers every request with `status` (this computer only). The flag says it has been asked.
+fn answering_server(status: &'static str) -> (Arc<AtomicBool>, String) {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}/a.git", listener.local_addr().unwrap().port());
+    let asked = Arc::new(AtomicBool::new(false));
+    let flag = asked.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.read(&mut [0; 4096]);
+            flag.store(true, Ordering::SeqCst);
+            let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    (asked, url)
+}
+
+/// Accepts the Clone dialog and runs the executor task by task until `until` holds, so that the dialog can be
+/// cancelled between the clone's own work and what follows it.
+fn clone_until(
+    cx: &mut TestAppContext,
+    header: &Header,
+    url: &str,
+    destination: &Path,
+    mut until: impl FnMut(&mut TestAppContext) -> bool,
+) {
+    assert!(header.execute(cx, ids::CLONE));
+    let dialog = header.dialog::<CloneDialog>(cx);
+    let (url_field, folder) = dialog.read_with(cx, |d, _| (d.url, d.destination));
+    header.set_text(cx, &dialog, url_field, url);
+    header.set_text(cx, &dialog, folder, &text_of(destination));
+    drop(dialog);
+    let any = header.current_dialog(cx).unwrap();
+    cx.update(|cx| any.accept(cx));
+    let started = Instant::now();
+    while !until(cx) {
+        assert!(started.elapsed() < Duration::from_secs(30), "the clone did not get there");
+        if !cx.executor().tick() {
+            std::thread::sleep(Duration::from_millis(2));
+            cx.executor().advance_clock(Duration::from_millis(50));
+        }
+    }
+}
+
+fn cloning(cx: &mut TestAppContext, header: &Header) -> Option<Cancel> {
+    header.operations.read_with(cx, |operations, _| {
+        operations.running().iter().find(|op| op.text().starts_with("Cloning")).map(|op| op.cancel_token().clone())
+    })
+}
+
+// The executor picks the order of what is ready by its seed, and only in some orders is the dialog released before the
+// work goes on: so the rows run over sixteen seeds.
+
+/// Cancel and Escape of the dialog are this one call.
+fn cancel_the_dialog(cx: &mut TestAppContext, header: &Header) {
+    let any = header.current_dialog(cx).expect("the Clone dialog is open");
+    cx.update(|cx| any.cancel(cx));
+    // (the last handle of the test goes: the dialog can be released, as it is in the window)
+    drop(any);
+    cx.update(|_| {});
+    // One task at a time, each followed by an update as in the window: an entity that nothing holds any more is
+    // released before the next task runs.
+    while cx.executor().tick() {
+        cx.update(|_| {});
+    }
+}
+
+/// Writing is possible again: nothing runs, and a next clone's dialog opens.
+fn nothing_is_held(cx: &mut TestAppContext, header: &Header) {
+    assert!(!header.operations.read_with(cx, |operations, _| operations.is_writing()), "a write is still held");
+    assert!(header.execute(cx, ids::CLONE));
+    let _ = header.dialog::<CloneDialog>(cx);
+    cancel_the_dialog(cx, header);
+}
+
+/// A clone against a server that never answers, its dialog cancelled. The thread is the test's own way out of a
+/// clone that has begun to wait on the test's thread.
+fn cancel_a_waiting_clone(cx: &mut TestAppContext, header: &Header, destination: &Path, url: &str) {
+    clone_until(cx, header, url, destination, |cx| cloning(cx, header).is_some());
+    let token = cloning(cx, header).unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        token.cancel();
+    });
+    cancel_the_dialog(cx, header);
+}
+
+#[gpui::test(iterations = 16)]
+fn cancel_in_the_dialog_ends_a_clone_that_waits_for_the_server(cx: &mut TestAppContext) {
+    let (_server, silent) = silent_server();
+    let sandbox = Sandbox::new("clone_dialog_cancel");
+    let header = Header::new(cx);
+    cancel_a_waiting_clone(cx, &header, &sandbox.path(&["copy"]), &silent);
+    header.settle(cx);
+    assert_eq!(header.notice(cx).as_deref(), Some("Cancelled"));
+    assert!(!sandbox.path(&["copy"]).exists());
+    nothing_is_held(cx, &header);
+}
+
+#[gpui::test(iterations = 16)]
+fn the_window_closes_after_a_clone_whose_dialog_was_cancelled(cx: &mut TestAppContext) {
+    let (_server, silent) = silent_server();
+    let sandbox = Sandbox::new("clone_dialog_close");
+    let header = Header::new(cx);
+    cancel_a_waiting_clone(cx, &header, &sandbox.path(&["copy"]), &silent);
+    let closed = Rc::new(std::cell::Cell::new(false));
+    let guard = cx.new(|cx| CloseGuard::new(header.operations.clone(), cx));
+    let now = closed.clone();
+    let may = cx.update(|cx| CloseGuard::request_close(&guard, Box::new(move |_| now.set(true)), cx));
+    header.settle(cx);
+    assert!(may || closed.get(), "the window never closes");
+}
+
+#[gpui::test]
+fn closing_the_window_cancels_a_clone_and_then_closes(cx: &mut TestAppContext) {
+    let (_server, silent) = silent_server();
+    let sandbox = Sandbox::new("clone_window_close");
+    let header = Header::new(cx);
+    clone_until(cx, &header, &silent, &sandbox.path(&["copy"]), |cx| cloning(cx, &header).is_some());
+    let closed = Rc::new(std::cell::Cell::new(false));
+    let guard = cx.new(|cx| CloseGuard::new(header.operations.clone(), cx));
+    let now = closed.clone();
+    assert!(!cx.update(|cx| CloseGuard::request_close(&guard, Box::new(move |_| now.set(true)), cx)));
+    header.settle(cx);
+    assert!(closed.get(), "the window never closes");
+    assert!(!header.operations.read_with(cx, |operations, _| operations.is_writing()));
+}
+
+#[gpui::test(iterations = 16)]
+fn a_clone_that_finishes_after_its_dialog_was_cancelled_is_said_and_not_opened(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("clone_dialog_finished");
+    let (origin, _) = published(&sandbox, "cloneme");
+    let copy = sandbox.path(&["copy"]);
+    let header = Header::new(cx);
+    // (the clone runs whole in one task: the folder is there once it has)
+    clone_until(cx, &header, &text_of(&origin), &copy, |_| copy.join(".git").exists());
+    cancel_the_dialog(cx, &header);
+    header.settle(cx);
+    let notice = header.notice(cx).unwrap_or_default();
+    assert!(notice.starts_with("Repository cloned to "), "{notice}");
+    assert!(notice.ends_with("copy. It was not opened."), "{notice}");
+    assert!(!header.controller.read_with(cx, |controller, _| controller.has_session()));
+    nothing_is_held(cx, &header);
+}
+
+#[gpui::test(iterations = 16)]
+fn a_clone_that_fails_after_its_dialog_was_cancelled_says_so_in_the_status_row(cx: &mut TestAppContext) {
+    let (asked, url) = answering_server("500 Internal Server Error");
+    let sandbox = Sandbox::new("clone_dialog_failed");
+    let header = Header::new(cx);
+    clone_until(cx, &header, &url, &sandbox.path(&["copy"]), |_| asked.load(Ordering::SeqCst));
+    cancel_the_dialog(cx, &header);
+    header.settle(cx);
+    assert!(header.has_error(cx), "notice: {:?}", header.notice(cx));
+    nothing_is_held(cx, &header);
+}
+
+#[gpui::test(iterations = 16)]
+fn a_sign_in_is_not_asked_for_a_clone_whose_dialog_was_cancelled(cx: &mut TestAppContext) {
+    let (asked, url) = answering_server("401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"");
+    let sandbox = Sandbox::new("clone_dialog_question");
+    let header = Header::new(cx);
+    clone_until(cx, &header, &url, &sandbox.path(&["copy"]), |_| asked.load(Ordering::SeqCst));
+    cancel_the_dialog(cx, &header);
+    header.settle(cx);
+    assert!(header.current_dialog(cx).is_none(), "a question opened over nothing");
+    assert_eq!(header.notice(cx).as_deref(), Some("Cancelled"));
+    nothing_is_held(cx, &header);
+}
+
 fn initialize_creates_a_repository_or_opens_an_existing_one_on(cx: &mut TestAppContext, native: bool) {
     let sandbox = Sandbox::new(if native { "init_native" } else { "init" });
     let folder = sandbox.path(&["fresh"]);
@@ -1582,6 +1755,49 @@ fn a_missing_row_left_by_a_stopped_removal_has_delete_and_another_missing_row_do
     let remaining = git.worktrees(&git.open(&main).unwrap()).unwrap();
     assert!(remaining.iter().all(|tree| name_of(&tree.path) != "missing_rows-stopped"), "{remaining:?}");
     assert!(remaining.iter().any(|tree| name_of(&tree.path) == "missing_rows-lost"));
+    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
+}
+
+/// The folder of a worktree was moved behind the app's back, or by a move that was stopped halfway: its row is Missing, and
+/// "Move…" there asks where it is now, takes no other folder, and puts the row right with what was staged in it.
+#[gpui::test]
+fn a_missing_worktree_is_found_again_with_move(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("missing_moved");
+    let main = init(&sandbox, "missing_moved");
+    let (old, other) = (sibling(&main, "missing_moved-one"), sibling(&main, "missing_moved-other"));
+    cli(&main, &["worktree", "add", "--quiet", "-b", "one", &text_of(&old)]);
+    cli(&main, &["worktree", "add", "--quiet", "-b", "two", &text_of(&other)]);
+    std::fs::write(old.join("staged.txt"), "x\n").unwrap();
+    cli(&old, &["add", "staged.txt"]);
+    let now = sibling(&main, "missing_moved-now");
+    std::fs::rename(&old, &now).unwrap();
+
+    let git = sgd_core::Git::native(Vec::new());
+    let header = Header::with_git(cx, git.clone());
+    header.open(cx, &main);
+    let row = header.worktree_row(cx, &old);
+    assert!(row.tree.is_prunable && row.item.has_actions(), "{row:?}");
+    assert!(header.row_action(cx, ids::MOVE_WORKTREE, RowTarget::Worktree(row)));
+    let dialog = header.dialog::<MoveWorktreeDialog>(cx);
+    let (target, shown) = dialog.read_with(cx, |d, _| (d.target, d.dialog().subtitle.clone().unwrap_or_default()));
+    assert!(shown.starts_with("Not found: ") && shown.contains("missing_moved-one"), "{shown}");
+    for wrong in [&other, &sibling(&main, "missing_moved-new"), &main] {
+        header.set_text(cx, &dialog, target, &text_of(wrong));
+        header.accept(cx, &dialog);
+        let error = dialog.read_with(cx, |d, _| d.dialog().error.clone()).expect("another folder was taken");
+        assert!(error.contains("Choose the folder where it is now"), "{error}");
+    }
+    header.set_text(cx, &dialog, target, &text_of(&now));
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    assert!(!header.has_error(cx), "{}", header.error_details(cx));
+    let notice = header.notice(cx).unwrap_or_default();
+    assert!(notice.starts_with("Worktree missing_moved-one is now at "), "{notice}");
+    let row = header.worktree_row(cx, &now);
+    assert!(!row.tree.is_prunable, "{row:?}");
+    assert!(cli(&main, &["worktree", "list", "--porcelain"]).contains("missing_moved-now"));
+    assert!(!cli(&main, &["worktree", "list", "--porcelain"]).contains("prunable"));
+    assert!(cli(&now, &["status", "--porcelain"]).contains("A  staged.txt"));
     assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 }
 
@@ -2137,7 +2353,7 @@ fn a_half_made_worktree_offers_only_the_removal_of_what_is_left(cx: &mut TestApp
 
     let dialog = open_remove_left(&header, cx, &folder);
     dialog.read_with(cx, |d, cx| {
-        assert_eq!(d.files(), Some(&["notes.txt".to_string()][..]));
+        assert!(d.files().unwrap().names().eq(["notes.txt"]));
         assert_eq!(d.lost_text().as_deref(), Some("Lost with it, not complete or changed:\nnotes.txt"));
         assert!(d.nobody.is_none(), "the process that made it is gone: nothing to ask");
         assert!(d.can_accept(cx));
@@ -2152,6 +2368,12 @@ fn a_half_made_worktree_offers_only_the_removal_of_what_is_left(cx: &mut TestApp
         Some("Lost with it, not complete or changed:\nlater.txt\nnotes.txt")
     );
     assert!(folder.join("later.txt").exists(), "nothing was removed");
+    // one that they were asked about is written again: asked once more
+    std::fs::write(folder.join("notes.txt"), "mine, and more\n").unwrap();
+    header.accept(cx, &again);
+    let again = header.dialog::<RemoveLeftDialog>(cx);
+    assert!(pump(cx, |cx| again.read_with(cx, |d, _| d.files().is_some())));
+    assert_eq!(std::fs::read_to_string(folder.join("notes.txt")).unwrap(), "mine, and more\n");
     header.accept(cx, &again);
     header.settle(cx);
     assert!(!folder.exists(), "{}", header.error_details(cx));
@@ -2574,7 +2796,7 @@ fn bring_changes_that_would_be_overwritten_shows_gits_files_and_offers_to_stash(
     accept_secondary(&header, cx, &dialog);
     let offer = header.dialog::<ConfirmationDialog>(cx);
     offer.read_with(cx, |d, _| {
-        assert_eq!(d.dialog().title.as_ref(), "Git did not switch to other");
+        assert_eq!(d.dialog().title.as_ref(), "Could not switch to other");
         assert_eq!(d.target.as_deref(), Some("README.md"));
         assert_eq!(d.dialog().primary_text.as_ref(), "Stash and switch");
         assert!(!d.dialog().destructive);
@@ -2799,7 +3021,7 @@ fn the_built_in_engine_refuses_an_overwrite_like_git_and_offers_to_stash(cx: &mu
     accept_secondary(&header, cx, &dialog);
     let offer = header.dialog::<ConfirmationDialog>(cx);
     offer.read_with(cx, |d, _| {
-        assert_eq!(d.dialog().title.as_ref(), "Git did not switch to other");
+        assert_eq!(d.dialog().title.as_ref(), "Could not switch to other");
         assert_eq!(d.target.as_deref(), Some("README.md"));
         assert_eq!(d.dialog().primary_text.as_ref(), "Stash and switch");
     });

@@ -28,6 +28,7 @@ import re
 import shutil
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -150,22 +151,11 @@ REVIEWED = [
     "stay GPL-2.0 with the same exception.",
     "libgit2 2.0 bundles Git's reftable library (libgit2/deps/reftable): BSD-3-Clause, Copyright (c) 2020, Google LLC. "
     "Its LICENSE is in the bundle (the scan of vendored code finds it), and THIRD-PARTY-NOTICES.md names it.",
-    "The app changes libgit2 in fifty-eight files: third_party/libgit2-sys is the published libgit2-sys 0.19.0+2.0.0 "
-    "(checksum of the .crate in its README) with a small patch to libgit2's src/libgit2/sysdir.c, so that "
-    "git_win32__find_system_dirs finds no folders instead of looking for git.exe or git.cmd on PATH and in Git for "
-    "Windows' registry key; patches to src/libgit2/transports/winhttp.c, src/libgit2/transports/http.c and src/util/net.c, so that WinHTTP and "
-    "the redirect rule behave as the app's network policy needs (redirects stay on the server, the Windows account is "
-    "never used unasked, one certificate per request, the timeouts libgit2 sets); and patches to src/libgit2/config.c "
-    "and config_file.c, so that a setting without a value does not crash; and patches to src/libgit2/transports/credential.c, "
-    "ssh_libssh2.c and include/git2/credential.h (with a declaration in the crate's lib.rs), so that the SSH agent can be asked for "
-    "the one key a public key file names; and a patch to src/libgit2/attr.c, so that an attribute lookup does not resolve the folder "
-    "of every file again (the checkout of a large tree took three times as long); and a patch to src/libgit2/diff_generate.c, so that a "
-    "status or a diff never writes the index unless its caller asks; and a patch to src/libgit2/repository.c, so that "
-    "a repository folder as long as libgit2 1.9 allowed still opens on Windows; and patches to src/util/posix.c, posix.h, filebuf.c and src/libgit2/odb_loose.c, indexer.c, refdb_fs.c and index.c, so that the app says which files are flushed to the disk; and patches to src/util/filebuf.c, posix.c, posix.h and deps/reftable/system.c, so that a lock name that macOS kept and nobody holds stops no write; and a patch to src/libgit2/tree.c, so that an index with a file and a folder of one name is not written as a tree that lost one of them; and a patch to src/libgit2/pack-objects.c, so that a push can be cancelled while its pack is made; and patches to src/libgit2/transports/http.c, httpclient.c, httpclient.h, httpparser.h, src/libgit2/streams and include/git2/sys/stream.h, so that a push goes out on the connection the list of references came on; and patches to src/libgit2/transports/http.c, httpclient.c, httpclient.h, src/libgit2/streams and include/git2/sys/stream.h, so that a push arrives when the server asks for a sign-in only at the push, and to src/libgit2/transports/winhttp.c for the same on Windows; and a patch to src/libgit2/transports/httpclient.c, so that closing a connection does not replace what went wrong before; and patches to src/libgit2/transports/http.c, httpclient.c, httpclient.h and winhttp.c, so that the app knows when a server that limits requests may be asked again; and patches to src/libgit2/refdb_reftable.c, include/git2/sys/refdb_backend.h and "
-    "deps/reftable/reftable-system.h, reftable-stack.h, stack.c, system.c and writer.c (BSD-3-Clause: the notices are kept and the changes marked), so that a "
-    "reftable store that cannot be read is never taken for an empty one, time zones and name patterns are read as Git does, a written reflog keeps the store's order, several references can be written at once, a refused write leaves no lock, Git can delete a table that is open on Windows and a table is flushed with its end; and patches to src/libgit2/refdb.c, refdb.h, refdb_fs.c and transaction.c, so that a reflog that exists always gets its line; and a patch to src/util/win32/posix_w32.c, so that Git can replace a file on Windows that is just being read; and a patch to src/libgit2/streams/socket.c, so that a small request is sent at once; and a patch to src/libgit2/revwalk.c, so that a fetch sorts the commits it tells the server about once; and a patch to src/libgit2/index.c, so that an index extension libgit2 does not know is not written back; and a patch to src/libgit2/transports/httpclient.c and httpclient.h, so that a server's "
-    "authentication challenge in an answer that refuses nothing does not end the program, an http address uses its proxy, and a connection the server closed is opened again; and patches to src/libgit2/streams/openssl.c and src/libgit2/stream.h, so that a timeout over TLS is known as one; and patches to src/libgit2/merge_file.c and include/git2/merge.h, so that a merge can use the histogram diff as Git does and an empty file keeps its label in a conflict. The patched source is in the repository (the GPL-2.0 source obligation is met by it), "
-    "the crate's LICENSE files and libgit2/COPYING are unchanged, and the README next to it has the diff.",
+    "The app changes libgit2: third_party/libgit2-sys is the published libgit2-sys 0.19.0+2.0.0 (checksum of the .crate in "
+    "its README) with patches; the README next to it has every diff and says what each is for, and the bundle lists the "
+    "changed files (read from those diffs, `changed_libgit2_files`). The patched source is in the repository, so the "
+    "GPL-2.0 source obligation is met by it; the changed files of deps/reftable (BSD-3-Clause) keep their notices and mark "
+    "the changes. The crate's LICENSE files and libgit2/COPYING are unchanged.",
     "self_cell: 'Apache-2.0 OR GPL-2.0-only': used under Apache-2.0 (GPL-2.0-only cannot be combined with GPL-3.0).",
     "ring: Apache-2.0 AND ISC; its LICENSE files (ISC, Apache-2.0 from BoringSSL, MIT for fiat) are in the bundle; "
     "ring 0.17.14 carries no OpenSSL-licensed files.",
@@ -383,6 +373,41 @@ def workspace_root_licences(pkg) -> list[Path]:
         if (parent / ".git").exists():
             return licence_files(parent, False)
     return []
+
+
+def changed_libgit2_files() -> tuple[list[str], list[str]]:
+    """The files of libgit2 that third_party/libgit2-sys changes, and those it adds, from the diffs in its README."""
+    text = (REPO / "third_party" / "libgit2-sys" / "README.md").read_text(encoding="utf-8", errors="replace")
+    pairs = re.findall(r"^--- (\S+).*\n\+\+\+ b/libgit2/(\S+)", text, re.MULTILINE)
+    added = {name for old, name in pairs if old == "/dev/null"}
+    changed = {name for _, name in pairs} - added
+    if not changed:
+        sys.exit("third_party/libgit2-sys/README.md has no diffs")
+    for name in changed | added:
+        if not (REPO / "third_party" / "libgit2-sys" / "libgit2" / name).is_file():
+            sys.exit(f"third_party/libgit2-sys/README.md changes {name}, which is not there")
+    return sorted(changed), sorted(added)
+
+
+def changed_git2_files() -> tuple[list[str], list[str]]:
+    """The files of git2 that third_party/git2 changes, and those it adds, as its PATCHED.md names them."""
+    text = (REPO / "third_party" / "git2" / "PATCHED.md").read_text(encoding="utf-8")
+    names = set(re.findall(r"`(src/\w+\.rs)`", text))
+    added = set(re.findall(r"^- `(src/\w+\.rs)` \(new\)", text, re.MULTILINE))
+    return sorted(names - added), sorted(added)
+
+
+def by_folder(files: list[str]) -> list[str]:
+    """`files` as indented lines, one paragraph for each folder."""
+    folders: dict[str, list[str]] = {}
+    for file in files:
+        folder, _, name = file.rpartition("/")
+        folders.setdefault(folder, []).append(name)
+    lines = []
+    for folder, names in sorted(folders.items()):
+        lines += textwrap.wrap(f"{folder}: {', '.join(names)}", 108, initial_indent="    ", subsequent_indent="      ",
+                               break_on_hyphens=False, break_long_words=False)
+    return lines
 
 
 def is_vendored(pkg) -> bool:
@@ -605,30 +630,31 @@ def bundle_text(entries) -> str:
         out.append(f"* {title}: {licence}; {why}.")
     out.append("* libgit2, compiled into the app by the git2 crate (feature vendored-libgit2): GPL-2.0 with the")
     out.append("  libgit2 linking exception, plus the licences of the libraries it bundles. Its text is in part 3,")
+    changed, added = changed_libgit2_files()
+    rust, new_rust = changed_git2_files()
     out.append("  under libgit2-sys. The app builds libgit2 from third_party/libgit2-sys in the source repository: the")
-    out.append("  published libgit2-sys release with small changes to fifty-eight files of libgit2 (sysdir.c: no look-up of a")
-    out.append("  Git installation; transports/winhttp.c, transports/http.c and util/net.c: redirects, sign-ins, certificates and")
-    out.append("  timeouts;")
-    out.append("  config.c and config_file.c: no crash on a setting without a value; transports/credential.c, ssh_libssh2.c and")
-    out.append("  include/git2/credential.h: the SSH agent's key that a public key file names; attr.c: no path resolution for every")
-    out.append("  attribute lookup; diff_generate.c: a status or diff does not write the index; repository.c: the longest")
-    out.append("  repository folder on Windows as in 1.9; posix.c, posix.h, filebuf.c, odb_loose.c, indexer.c, refdb_fs.c and index.c: the app says which files are flushed to the disk; posix.c, posix.h, filebuf.c and deps/reftable/system.c: a lock name that macOS kept and nobody holds stops no write; tree.c: an index with a file and a folder of one name is not written as a tree; pack-objects.c, pack-objects.h, pack.c, pack.h, odb.c, odb.h and odb_pack.c: a push can be cancelled while its pack is made, what a pack has already goes out as it is, checked first, and the rest is made by several threads, and the bases of deltas that were used last are kept, each tree is read once for the list of its objects, loose objects are read by several threads at the same time, the ids of the tags are read once for the order of a pack, a push to a folder works out its deltas on several threads, as a fetch does, what lies whole in a pack is not compared with its other objects again, what the other side has from the parents of the pushed commits is not sent again, a cancel ends the work on a large object halfway, a push reads the folders that it changes, not all that the other side has, and of commits that the other side has it reads the newest and those the push goes on from; deps/reftable/reftable-system.h, reftable-stack.h, stack.c, system.c and writer.c, include/git2/sys/refdb_backend.h and")
-    out.append("  refdb_reftable.c: a store of references that cannot be read is an error, not an empty one,")
-    out.append("  time zones and name patterns are read as Git does, a written reflog keeps the store's order, several references are written at once, a refused write leaves no lock and a table is flushed with its end; sortedcache.c, refdb_fs.c and index.c: a file that could not be read is read again; refdb.c, refdb.h, refdb_fs.c and transaction.c: a reflog that exists always gets its line; util/win32/posix_w32.c: Git can replace a file that is just being read; streams/socket.c: a small request is sent at once; revwalk.c: a fetch sorts the commits it tells the server about once, and hidden commits are read once and not searched again for each of them; push.c: a tag whose commit is listed next is not followed; index.c: an extension libgit2 does not know is not written back; config_file.c, config_snapshot.c and config_list.c: a pass over the settings and a snapshot do not copy them;")
-    out.append("  transports/httpclient.c and httpclient.h: no crash on a challenge that refuses nothing, http through a proxy,")
-    out.append("  a closed connection is opened again; streams/openssl.c and stream.h: a timeout over TLS is one; merge_file.c and include/git2/merge.h: the histogram diff for merges, and an empty file's label);")
-    out.append("  the changed source is")
-    out.append("  that folder, and its README has the diffs.")
-    out.append("* git2 (MIT OR Apache-2.0), the Rust binding of libgit2: the published 0.22.0 with changes to six source")
-    out.append("  files (remote.rs, remote_callbacks.rs, repo.rs: text from a server that is not UTF-8 no longer ends the")
-    out.append("  program; util.rs: nor does a file name that is not UTF-8 in a checkout callback; cred.rs: the SSH agent's key that a public key file names; merge.rs: the histogram diff for merges). The changed source is third_party/git2, and its PATCHED.md lists the changes; its licence files")
-    out.append("  are unchanged.")
+    out.append("  published libgit2-sys release with changes. They are for: no look-up of a Git installation; redirects,")
+    out.append("  sign-ins, certificates, proxies, timeouts and Cancel in the transports; what a fetch, a clone and a push read,")
+    out.append("  send and check; the reading and writing of settings, the index, trees, objects, packs, references and their")
+    out.append("  logs (the reftable library too); pattern matching with a bound; what is flushed to the disk; and errors")
+    out.append("  instead of crashes. The changed source is that folder, and its README has the diffs.")
+    out.append(f"  Changed files of libgit2 ({len(changed)}):")
+    out.extend(by_folder(changed))
+    out.append(f"  Files added to it ({len(added)}):")
+    out.extend(by_folder(added))
+    out.append("  The crate's own build.rs and lib.rs are changed too. The licence files are unchanged.")
+    out.append("* git2 (MIT OR Apache-2.0), the Rust binding of libgit2: the published 0.22.0 with changes, so that text that")
+    out.append("  is not UTF-8 does not end the program and the functions that the changed libgit2 adds can be called. The")
+    out.append("  changed source is third_party/git2, and its PATCHED.md lists the changes; its licence files are unchanged.")
+    out.append(f"  Changed files ({len(rust)}) and added ones ({len(new_rust)}):")
+    out.extend(by_folder(rust))
+    out.extend(by_folder(new_rust))
     out.append("* Other C and assembly code compiled by -sys crates (zlib, FreeType, the tree-sitter runtime,")
     out.append("  BoringSSL code in ring): covered by the licence files of those crates, in part 3.")
     out.append("")
     out.append(f"The source code of this program is at {PROJECT_PAGE} (every release has a tag) and")
     out.append("in the source archive of each release. The crates below are on https://crates.io, and the crates from git")
-    out.append("repositories are named with their commit in part 2. The components under a copyleft licence (GPL,")
+    out.append("repositories are named with their commit in part 2. The crates among them under a copyleft licence (GPL,")
     out.append("MPL) are used unmodified; their source code is available at:")
     out.append("")
     for (name, version), e in sorted(third.items()):

@@ -22,7 +22,7 @@
 //! the command. Git can run some side by side (`hook.jobs`, `hook.<name>.parallel`); this does not read those settings.
 //!
 //! Working folder, standard input, arguments and environment follow githooks(5) and what a real hook sees (the oracle
-//! tests dump both). Standard output goes where standard error does (Git's `stdout_to_stderr`); both are captured
+//! tests dump both). Standard output goes where standard error does, as with Git; both are captured
 //! together and shown when the hook fails. Cancelling kills the hook's whole process tree: a Job object on Windows, the
 //! process group elsewhere. A hook that runs `git` itself is the user's own code; its descendants are the user's
 //! processes, not ours.
@@ -145,7 +145,7 @@ const EVENTS: [&str; 28] = [
 ];
 
 /// The settings `hook.<name>.*` of one name, from all levels of the configuration. The name of an event stands here too:
-/// its `enabled` is for all hooks of the configuration that the event would start.
+/// its `enabled` is for all hooks that the event would start ([`Configured::is_off`]).
 #[derive(Default)]
 struct Named {
     name: Vec<u8>,
@@ -216,10 +216,17 @@ impl Configured {
         self.steps(event).first().map(|named| named.shown())
     }
 
+    /// Whether `hook.<event>.enabled` plainly says no. No hook runs for the event then, the file of the hooks folder neither,
+    /// as Git 2.98.0 has it. Git 2.56.1 runs that file all the same (`an_event_that_is_off_runs_no_hook_file_either` asks
+    /// both); the setting has no other meaning for it there, so whoever set it wants the hook off.
+    pub(crate) fn is_off(&self, event: &str) -> bool {
+        self.names.iter().any(|named| named.name == event.as_bytes() && named.enabled == Some(false))
+    }
+
     /// The hooks that run for `event`, in Git's order: by the last line that names the event.
     fn steps(&self, event: &str) -> Vec<&Named> {
         let off = |named: &Named| named.enabled == Some(false);
-        if self.names.is_empty() || self.names.iter().any(|named| named.name == event.as_bytes() && off(named)) {
+        if self.names.is_empty() || self.is_off(event) {
             return Vec::new();
         }
         let last =
@@ -338,7 +345,7 @@ pub struct HookSet {
     stopped: bool,
 }
 
-/// `core.hooksPath` as Git reads it (`git_config_pathname`): `None` when it is not set. The error says why its folder
+/// `core.hooksPath` as Git reads it: `None` when it is not set. The error says why its folder
 /// cannot be told; hooks may be there that Git runs, so no write goes on without them.
 pub(crate) fn configured_folder(git: &Git, repo: &Repository) -> std::result::Result<Option<PathBuf>, String> {
     let config = repo.config().map_err(|error| error.message().to_string())?;
@@ -592,6 +599,9 @@ impl HookSet {
 
     /// The file of the hook `name`, when it is active (on Windows also `name.exe`).
     pub fn find(&self, name: &str) -> Option<PathBuf> {
+        if self.configured.is_off(name) {
+            return None;
+        }
         let directory = self.directory.as_ref()?;
         let mut candidates = vec![directory.join(name)];
         if cfg!(windows) {

@@ -30,7 +30,7 @@ NETWORK = {
     "native_redirect_crash", "native_savesignin", "native_submodule_net", "native_refnames", "native_http_proxy",
     "native_http_settings", "native_http_retries", "native_first_https", "native_shallow",
     "native_slow_server", "native_silent_server", "native_cancel_waits", "native_server_at_work",
-    "native_push_connection", "native_deep_folders_net",
+    "native_push_connection", "native_deep_folders_net", "native_installer_settings",
     "native_ssh_questions_windows",  # (builds empty elsewhere)
     "native_ssh_behaviour", "native_ssh_program",  # (both build empty on Windows: their stand-ins are sh scripts)
 }
@@ -50,12 +50,12 @@ GATED = re.compile(r"gated!\(|(?:harness|https_server)::enabled\(")
 # Seconds on the Windows runner, for the programs that take long, to make shares of about the same length. A program
 # that is not here counts as DEFAULT_SECONDS. Wrong figures cost time only: no program is left out by them.
 SECONDS = {
-    CORE: 760, "native_local_writes": 1510, "native_merge_bases": 1461, "native_staging": 1516, "native_shallow": 504,
+    CORE: 760, "native_local_writes": 1510, "native_merge_bases": 2000, "native_staging": 1516, "native_shallow": 255,
     "native_merge_attributes": 664, "native_fetch_unchanged": 235, "sha256_write_guard": 460,
     "native_sparse_switch": 824, "native_pack_threads": 233, "native_sha256_reads": 311, "native_damaged_source": 300,
     "native_pack_reuse": 368, "native_clone_writer": 211, "native_stash_submodule": 271, "native_merge_algorithm": 223,
     "native_tracking_behaviour": 239, "native_messages_without_passwords": 192, "native_stash_conflict_parity": 186,
-    "native_merge_cases": 242, "native_configured_hooks": 174, "native_stash_push": 164, "native_transport": 158,
+    "native_merge_cases": 242, "native_configured_hooks": 174, "native_stash_push": 164, "native_transport": 178,
     "native_merge_generated": 149, "native_file_to_submodule": 146, "native_many_files": 145, "native_abort": 184,
     "native_lfs_conflicts": 137, "native_broken_loose": 135, "native_hook_files": 219, "native_commit_walks": 128,
     "native_status_wave2": 124, "native_pick_message": 122, "native_write_safety": 120, "native_rename_scores": 115,
@@ -72,8 +72,8 @@ SECONDS = {
     "native_whole_history": 43, "native_config_generated": 42, "native_other_formats": 40, "native_sparse_rules": 40,
     "native_integrate_racy": 39, "native_stopped_switch": 39, "native_worktree_remove": 39, "native_worktree_add": 37,
     "native_first_https": 37, "native_reflog_setting": 36, "native_push_worktrees": 36, "native_cancel_waits": 34,
-    "native_same_names": 34, "native_http_settings": 33, "native_config_unset": 32, "native_move_objects": 32,
-    "native_silent_server": 60, "native_kill": 300,
+    "native_same_names": 34, "native_http_settings": 42, "native_config_unset": 32, "native_move_objects": 32,
+    "native_silent_server": 60, "native_kill": 300, "native_installer_settings": 97, "native_submodule_folder": 86,
     "native_reftable_reads": 31, "native_remote_save": 31, "native_g2": 30, "native_conflict_side": 30,
 }
 DEFAULT_SECONDS = 10

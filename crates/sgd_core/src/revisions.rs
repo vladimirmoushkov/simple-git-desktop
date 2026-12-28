@@ -52,7 +52,7 @@ impl Git {
     }
 
     /// Undoes the last commit: moves the branch to its parent (or removes an unborn branch's only commit) and keeps
-    /// the commit's changes staged, unless the index already holds changes. C#: `UndoCommitWithPlacementAsync`.
+    /// the commit's changes in the files, not staged; an index that holds changes already stays as it is. C#: `UndoCommitWithPlacementAsync`.
     pub fn undo_commit_with_placement(
         &self,
         location: &RepositoryLocation,

@@ -1,7 +1,6 @@
-//! `git submodule init`, `update --init --recursive`, `update --recursive` and `sync --recursive` without a Git program,
-//! for a submodule that is not in the working folder yet (and for the ones that are, as long as nothing in their
-//! folder has to change). What these commands write is decided by Git's own code (`submodule--helper.c`), and is
-//! reproduced here, in Git's order:
+//! `git submodule init`, `update --init --recursive`, `update --recursive` and `sync --recursive` without a Git
+//! program, for a submodule that is not in the working folder yet (and for the ones that are, as long as nothing in
+//! their folder has to change). What these commands write is decided by Git, and is reproduced here, in Git's order:
 //!
 //! 1. `init` writes `submodule.<name>.active`, then `.url` (a relative address resolved against the remote of the
 //!    superproject), then `.update`, each only when it is not set yet. A failure leaves what was written, as Git does.
@@ -11,7 +10,7 @@
 //!
 //! What this engine does not do is refused, by name, before the first write: a submodule that must move to another
 //! commit while its folder has files (that is the second half of the work: it writes through the worktree guard),
-//! `submodule.active` pathspecs, an `update` that rebases, merges or runs a command, and pathspecs with wildcards.
+//! an `update` that rebases, merges or runs a command, and paths with wildcards.
 
 use crate::Git;
 use crate::cancel::Cancel;
@@ -27,6 +26,7 @@ use crate::submodule_config::{
     Entry, Modules, Recorded, Strategy, is_relative_url, recorded_gitmodules, unsupported, up_path,
 };
 use crate::submodule_folder::SubmoduleFolder;
+use crate::submodule_in_use::InUse;
 use crate::submodules::submodule_path;
 use anyhow::Result;
 use git2::{Config, Oid, Repository};
@@ -54,6 +54,16 @@ impl<'a> Call<'a> {
 
     fn note(&self, notices: Vec<String>) {
         self.notices.borrow_mut().extend(notices);
+    }
+
+    /// The person asked for the submodule at `link`, and it stays as it is, as with Git: that is said.
+    fn note_unused(&self, link: &Link, is_active: bool) {
+        if !is_active {
+            self.left_out.borrow_mut().push(format!(
+                "{} was left as it was, because it is not in use: submodule.active, or a setting of its own, leaves it out",
+                link.path
+            ));
+        }
     }
 
     /// The end of an update that ran through: the names left out, or the error that names the files not written.
@@ -299,14 +309,16 @@ impl Git {
         let path = submodule_path(path)?;
         let repo = self.open_for_submodules(location)?;
         let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
-        Self::refuse_active_pathspecs(&config)?;
+        let in_use = InUse::of(&repo, &config);
         let modules = Self::modules_of(&repo, location)?;
         let (links, all) = Self::index_links(&repo)?;
         let worktree = location.worktree_path.clone().unwrap_or_default();
         let selected = Self::select(links, &all, std::slice::from_ref(&path))?;
         Self::refuse_unusable("check out the latest commit", &repo, &selected, &modules, &config, (false, false))?;
         let is_updated = |link: &Link| {
-            let entry = modules.by_path(&link.raw_path).filter(|entry| Self::is_active(&config, &entry.name));
+            let entry = modules.by_path(&link.raw_path);
+            // (one that can't be told was refused above)
+            let entry = entry.filter(|_| Self::is_active(&in_use, &modules, link).unwrap_or(false));
             entry.is_some_and(|entry| Self::strategy_of(&config, entry).ok() != Some(Some(Strategy::None)))
         };
         // (all of them before the first one is fetched)
@@ -315,7 +327,9 @@ impl Git {
         }
         for link in selected {
             let Some(entry) = modules.by_path(&link.raw_path) else { continue };
-            if !Self::is_active(&config, &entry.name) {
+            let is_active = Self::is_active(&in_use, &modules, &link)?;
+            call.note_unused(&link, is_active);
+            if !is_active {
                 continue;
             }
             let strategy = Self::strategy_of(&config, entry)?;
@@ -381,7 +395,17 @@ impl Git {
     pub(crate) fn native_sync_submodule(&self, location: &RepositoryLocation, path: &str) -> Result<()> {
         let path = submodule_path(path)?;
         self.refuse_unread_before_sync(location, None, std::slice::from_ref(&path))?;
-        self.sync_in(location, None, &[path])
+        let mut done = Vec::new();
+        self.sync_in(location, None, &[path], "", &mut done).map_err(|error| {
+            // (the first file could not be written: nothing was changed, and the error is Git's)
+            if done.is_empty() {
+                return error;
+            }
+            let why = crate::native_write::why(&error);
+            let detail =
+                format!("{why}. The new address is saved already in {}. A second try does the rest.", done.join(", "));
+            crate::native_write::partial_error("update the address of a submodule", detail)
+        })
     }
 
     // ---- reading ----------------------------------------------------------------------------------------------------
@@ -449,6 +473,7 @@ impl Git {
         let refused =
             |link: &Link, what: &str| Err(format!("the {what} of the submodule '{}' is not UTF-8 text", link.path));
         let said = |unusable: Unusable| unusable.to_string();
+        let in_use = InUse::of(repo, config);
         for link in links {
             let odd_path = std::str::from_utf8(&link.raw_path).is_err();
             let Some(entry) = modules.by_path(&link.raw_path) else {
@@ -462,9 +487,9 @@ impl Git {
                 return refused(link, "name");
             }
             let key = |suffix: &str| format!("submodule.{}.{suffix}", entry.name);
-            let active = config_value::flag(config, &key("active")).map_err(said)?;
+            let is_active = in_use.holds(&entry.name, &link.raw_path).map_err(said)?;
             let address = config_value::setting(config, &key("url")).map_err(said)?;
-            if !init && !active.unwrap_or(address.is_some()) {
+            if !init && !is_active {
                 continue;
             }
             if !sync {
@@ -537,26 +562,33 @@ impl Git {
         }
     }
 
-    pub(crate) fn refuse_active_pathspecs(config: &Config) -> Result<()> {
-        if config.multivar("submodule.active", None).is_ok_and(|mut entries| entries.next().is_some()) {
-            return Err(unsupported(
-                "update submodules",
-                "submodule.active is set (a list of path patterns that decides which submodules are in use)",
-            ));
-        }
-        Ok(())
+    /// Whether the submodule at `link` is in use. One that `.gitmodules` does not know is not.
+    fn is_active(in_use: &InUse<'_>, modules: &Modules, link: &Link) -> Result<bool> {
+        let Some(entry) = modules.by_path(&link.raw_path) else { return Ok(false) };
+        in_use.holds(&entry.name, &link.raw_path).unsupported("update submodules")
     }
 
-    /// Git's `is_submodule_active`: `submodule.<name>.active` when set, else whether the address is configured.
-    pub(crate) fn is_active(config: &Config, name: &str) -> bool {
-        match config.get_bool(&format!("submodule.{name}.active")) {
-            Ok(value) => value,
-            // (an address that is not text is an address)
-            Err(_) => config.get_entry(&format!("submodule.{name}.url")).is_ok(),
+    /// [`Git::select`] for an update: without a path, `--init` takes all submodules, but where `submodule.active` is set
+    /// only the ones in use.
+    fn select_for(
+        call: &Call<'_>,
+        (links, all): (Vec<Link>, &[String]),
+        paths: &[String],
+        in_use: &InUse<'_>,
+        modules: &Modules,
+    ) -> Result<Vec<Link>> {
+        let selected = Self::select(links, all, paths)?;
+        if !(call.init && paths.is_empty() && in_use.has_patterns) {
+            return Ok(selected);
         }
+        let used = |link: Link| match Self::is_active(in_use, modules, &link) {
+            Ok(is_used) => is_used.then_some(Ok(link)),
+            Err(error) => Some(Err(error)),
+        };
+        selected.into_iter().filter_map(used).collect()
     }
 
-    /// `branch.<HEAD>.remote` of the repository, else `origin` (Git's `get_default_remote`).
+    /// `branch.<HEAD>.remote` of the repository, else `origin`.
     fn default_remote_of(repo: &Repository, config: &Config) -> config_value::Read<String> {
         let Ok(head) = repo.find_reference("HEAD") else { return Ok("origin".to_string()) };
         let Some(branch) = head.symbolic_target_bytes().and_then(|target| target.strip_prefix(b"refs/heads/")) else {
@@ -569,7 +601,7 @@ impl Git {
         Ok(remote.filter(|remote| !remote.is_empty()).unwrap_or_else(|| "origin".to_string()))
     }
 
-    /// Git's `resolve_relative_url(rel, up_path)`: against the address of the default remote, or, without one, against
+    /// A relative address resolved as Git does it: against the address of the default remote, or, without one, against
     /// this folder (and Git says so).
     pub(crate) fn resolve_relative(
         location: &RepositoryLocation,
@@ -651,9 +683,8 @@ impl Git {
     ) -> Result<()> {
         let repo = self.open_for_submodules(location)?;
         let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
-        Self::refuse_active_pathspecs(&config)?;
+        let in_use = InUse::of(&repo, &config);
         let (links, all) = Self::index_links(&repo)?;
-        let selected = Self::select(links, &all, paths)?;
         let target_tree = match moving {
             Moving::To(commit) => repo.find_commit(commit).and_then(|commit| commit.tree()).ok(),
             _ => None,
@@ -676,6 +707,7 @@ impl Git {
             },
             None => Self::modules_of(&repo, location)?,
         };
+        let selected = Self::select_for(call, (links, &all), paths, &in_use, &modules)?;
         // (in the commit it is going to, the submodules are the ones that commit has)
         let of_target: Option<Vec<Link>> = target_tree.as_ref().map(|tree| {
             let paths = modules.entries.iter().filter_map(|entry| entry.path.as_ref());
@@ -696,7 +728,7 @@ impl Git {
         )?;
         for link in selected {
             let Some(entry) = modules.by_path(&link.raw_path) else { continue };
-            if !call.init && !Self::is_active(&config, &entry.name) {
+            if !call.init && !Self::is_active(&in_use, &modules, &link)? {
                 continue;
             }
             let strategy = Self::strategy_of(&config, entry)?;
@@ -771,22 +803,22 @@ impl Git {
         let repo = self.open_for_submodules(location)?;
         let modules = Self::modules_of(&repo, location)?;
         let (links, all) = Self::index_links(&repo)?;
-        let selected = Self::select(links, &all, paths)?;
+        // (again: a repository that was cloned or moved by this call shows its submodules only now)
+        let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
+        let in_use = InUse::of(&repo, &config);
+        let selected = Self::select_for(call, (links, &all), paths, &in_use, &modules)?;
         if selected.is_empty() {
             return Ok(());
         }
         {
-            // (again: a repository that was cloned or moved by this call shows its submodules only now)
-            let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
             let uses = (call.init, false);
             Self::unusable_for(&repo, &selected, &modules, &config, uses)
                 .map_err(|why| unsupported("update submodules", why))?;
             // (before the first setting is written)
             for link in &selected {
                 let entry = modules.by_path(&link.raw_path);
-                let Some(entry) = entry.filter(|entry| call.init || Self::is_active(&config, &entry.name)) else {
-                    continue;
-                };
+                let is_touched = call.init || Self::is_active(&in_use, &modules, link)?;
+                let Some(entry) = entry.filter(|_| is_touched) else { continue };
                 if Self::strategy_of(&config, entry).ok() != Some(Some(Strategy::None)) {
                     Self::folder_of(location, around, link)?;
                 }
@@ -796,6 +828,11 @@ impl Git {
         if call.init {
             for link in &selected {
                 self.init_one(location, &repo, &modules, link)?;
+            }
+        }
+        if !call.init && !paths.is_empty() {
+            for link in &selected {
+                call.note_unused(link, Self::is_active(&in_use, &modules, link)?);
             }
         }
         // 2. update each one
@@ -823,7 +860,7 @@ impl Git {
         call: &Call<'_>,
     ) -> Result<()> {
         let Some(entry) = modules.by_path(&link.raw_path) else { return Ok(()) };
-        if !Self::is_active(config, &entry.name) {
+        if !Self::is_active(&InUse::of(repo, config), modules, link)? {
             return Ok(());
         }
         let Some(url) = config.get_string(&format!("submodule.{}.url", entry.name)).ok().or_else(|| entry.url.clone())
@@ -924,8 +961,8 @@ keep out of the folder '{0}', remove the folder, and initialize the submodule ag
         Ok(())
     }
 
-    /// `git checkout -q <commit>` in the populated submodule, after a fetch when it does not have the commit (Git's
-    /// `update_submodule`). Nothing is done when HEAD is there already.
+    /// `git checkout -q <commit>` in the populated submodule, after a fetch when it does not have the commit. Nothing
+    /// is done when HEAD is there already.
     fn bring_to(
         &self,
         nested: &RepositoryLocation,
@@ -961,7 +998,7 @@ keep out of the folder '{0}', remove the folder, and initialize the submodule ag
         .map_err(|error| unable_to_check_out(error, commit, path))
     }
 
-    /// Git's `init_submodule` for one path.
+    /// `git submodule init` for one path.
     fn init_one(&self, location: &RepositoryLocation, repo: &Repository, modules: &Modules, link: &Link) -> Result<()> {
         let missing = |modules: &Modules| {
             git_error(
@@ -972,7 +1009,7 @@ keep out of the folder '{0}', remove the folder, and initialize the submodule ag
         };
         let Some(entry) = modules.by_path(&link.raw_path) else { return Err(missing(modules)) };
         let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
-        Self::refuse_active_pathspecs(&config)?;
+        let is_active = Self::is_active(&InUse::of(repo, &config), modules, link)?;
         let key = |suffix: &str| format!("submodule.{}.{suffix}", entry.name);
         let write =
             |name: &str, value: &str| set_config(self, Some(location), ConfigScope::Local, &key(name), Some(value));
@@ -984,7 +1021,7 @@ keep out of the folder '{0}', remove the folder, and initialize the submodule ag
         };
         // (both are asked before the first write)
         let (has_url, has_update) = (is_set("url")?, is_set("update")?);
-        if !Self::is_active(&config, &entry.name) {
+        if !is_active {
             write("active", "true")?;
         }
         if !has_url {
@@ -1018,11 +1055,10 @@ keep out of the folder '{0}', remove the folder, and initialize the submodule ag
         let (links, all) = Self::index_links(&repo)?;
         let selected = Self::select(links, &all, paths)?;
         Self::refuse_unusable("sync submodules", &repo, &selected, &modules, &config, (false, true))?;
+        let in_use = InUse::of(&repo, &config);
         for link in selected {
-            let synced = modules
-                .by_path(&link.raw_path)
-                .is_some_and(|entry| entry.url.is_some() && Self::is_active(&config, &entry.name));
-            if !synced {
+            let has_address = modules.by_path(&link.raw_path).is_some_and(|entry| entry.url.is_some());
+            if !has_address || !Self::is_active(&in_use, &modules, &link)? {
                 continue;
             }
             let folder = Self::folder_of(location, around, &link)?;
@@ -1050,16 +1086,25 @@ keep out of the folder '{0}', remove the folder, and initialize the submodule ag
         Ok(())
     }
 
-    fn sync_in(&self, location: &RepositoryLocation, around: Option<&SubmoduleFolder>, paths: &[String]) -> Result<()> {
+    /// `above` is the path from the topmost repository to this one (`libs/lib/`), and `done` gets a name for each file that
+    /// was written.
+    fn sync_in(
+        &self,
+        location: &RepositoryLocation,
+        around: Option<&SubmoduleFolder>,
+        paths: &[String],
+        above: &str,
+        done: &mut Vec<String>,
+    ) -> Result<()> {
         let repo = self.open_for_submodules(location)?;
         let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
-        Self::refuse_active_pathspecs(&config)?;
+        let in_use = InUse::of(&repo, &config);
         let modules = Self::modules_of(&repo, location)?;
         let (links, all) = Self::index_links(&repo)?;
         for link in Self::select(links, &all, paths)? {
             let Some(entry) = modules.by_path(&link.raw_path) else { continue };
             let Some(declared) = &entry.url else { continue };
-            if !Self::is_active(&config, &entry.name) {
+            if !Self::is_active(&in_use, &modules, &link)? {
                 continue;
             }
             let (origin, super_url) = if is_relative_url(declared) {
@@ -1079,6 +1124,11 @@ keep out of the folder '{0}', remove the folder, and initialize the submodule ag
                 &format!("submodule.{}.url", entry.name),
                 Some(&super_url),
             )?;
+            let shown = format!("{above}{}", link.path);
+            done.push(match above.strip_suffix('/') {
+                None => format!("the settings of this repository (for '{shown}')"),
+                Some(above) => format!("the settings of '{above}' (for '{shown}')"),
+            });
             if !Self::is_populated(&folder) {
                 continue;
             }
@@ -1090,7 +1140,10 @@ keep out of the folder '{0}', remove the folder, and initialize the submodule ag
             folder.check()?;
             set_config(self, Some(&nested), ConfigScope::Local, &format!("remote.{remote}.url"), Some(&origin))?;
             drop(nested_repo);
-            self.sync_in(&nested, Some(&folder), &[]).map_err(|error| seen_from_above(error, &link.path))?;
+            done.push(format!("'{shown}' itself"));
+            let above = format!("{shown}/");
+            self.sync_in(&nested, Some(&folder), &[], &above, done)
+                .map_err(|error| seen_from_above(error, &link.path))?;
         }
         Ok(())
     }

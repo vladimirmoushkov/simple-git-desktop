@@ -15,7 +15,8 @@ pub(crate) mod stash_log;
 
 pub(crate) use batch::{Batch, ref_error, update, update_ref};
 pub(crate) use listing::{
-    BRANCHES, Found, branches_below, is_a_name, loose_below, meets_another, one_spelling, stored_alike,
+    BRANCHES, Found, TOO_LONG, all_below, as_far_as_readable, branches_below, branches_to_show, is_a_name, loose_below,
+    meets_another, names_and_shut, one_spelling, stored_alike, why_not_all,
 };
 pub(crate) use logs::{
     StagedLog, log_file, log_identity, logs_head, record_orig_head, record_reset_line, record_reset_to_head,

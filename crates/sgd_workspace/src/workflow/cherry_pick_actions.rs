@@ -146,7 +146,7 @@ impl CherryPickActions {
         match error.downcast_ref::<GitError>() {
             Some(git_error) => anyhow::Error::new(GitError {
                 message: format!(
-                    "Git did not cherry-pick. Your changes are safe in the stash “{stash_message}”.\n\n{}",
+                    "Could not cherry-pick. Your changes are safe in the stash “{stash_message}”.\n\n{}",
                     git_error.message
                 ),
                 exit_code: git_error.exit_code,
@@ -566,7 +566,7 @@ impl CherryPickActions {
         let target = if files.is_empty() { OperationError::headline(&refused) } else { files.join("\n") };
         let offer = cx.new(|_| {
             ConfirmationDialog::new(
-                format!("Git did not cherry-pick to {}", plan.target),
+                format!("Could not cherry-pick to {}", plan.target),
                 message,
                 Some(target.into()),
                 "Stash and cherry-pick",

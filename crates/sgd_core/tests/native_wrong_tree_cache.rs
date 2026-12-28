@@ -340,7 +340,15 @@ twins! {
 #[test]
 fn with_sha256_names() {
     common::these_with_sha256_names(
-        &["a_commit_holds", "the_next_write", "a_missing", "a_switch_leaves", "a_merge_a_pick"],
+        &[
+            "a_commit_holds",
+            "the_next_write",
+            "a_missing",
+            "a_switch_leaves",
+            "a_merge_a_pick",
+            "in_the_place_of_our_own",
+            "made_anew",
+        ],
         &[],
     );
 }
@@ -924,4 +932,120 @@ fn a_wrong_cache_written_between_two_picks_is_not_believed() {
         assert_eq!(trees(&d), trees(&pair.git), "{kind}: the index has a wrong tree");
         assert_eq!(git_ok(&d, &["status", "--porcelain"]), "", "{kind}");
     }
+}
+
+/// The commit of `a.txt` with this text, as both make it.
+fn commit_a(pair: &Pair, time: i64, text: &str) -> [bool; 2] {
+    pair.both(|d| {
+        write(d, "a.txt", text);
+        git_ok(d, &["add", "a.txt"]);
+    });
+    let git = git_dated_try(&pair.git, time, &["commit", "-q", "-m", text]).ok();
+    let ours = native_dated(time).commit(&location(&pair.native), text, None, None, &Cancel::new()).is_ok();
+    [git, ours]
+}
+
+/// Another program puts a wrong cache into the index that our own write just left, with the same entries: the trees that were
+/// right then do not count for it. Also with `index.skipHash`, where both files end with the same zeros, and when our write is
+/// a stage and a commit follows it.
+#[test]
+fn a_wrong_cache_in_the_place_of_our_own_is_not_believed() {
+    for skip_hash in [false, true] {
+        for kind in WRONG {
+            let what = format!("{kind}, index.skipHash {skip_hash}");
+            let sandbox = Sandbox::new("wrong_cache_after_ours");
+            let pair = Pair::empty(&sandbox);
+            pair.both(|d| {
+                build(d, false);
+                git_ok(d, &["config", "index.skipHash", &skip_hash.to_string()]);
+            });
+            // (twice, so that the second finds the index of the first)
+            for (time, text) in [(LATER, "one\n"), (LATER + 1, "two\n")] {
+                assert_eq!(commit_a(&pair, time, text), [true; 2], "{what}");
+            }
+            for act in ["commit", "stage"] {
+                let d = &pair.native;
+                pair.both(|d| write(d, "other/d.txt", act));
+                git_ok(&pair.git, &["add", "other/d.txt"]);
+                stage(&native_dated(LATER), d, "other/d.txt");
+                put_cache(d, &wrong_cache(d, kind));
+                if skip_hash {
+                    let index = git_dir(d).join("index");
+                    let mut bytes = std::fs::read(&index).unwrap();
+                    let end = bytes.len() - common::id_digits() / 2;
+                    bytes[end..].fill(0);
+                    std::fs::write(&index, bytes).unwrap();
+                }
+                if act == "stage" {
+                    pair.both(|d| write(d, "dir/sub/c.txt", "more\n"));
+                    git_ok(&pair.git, &["add", "dir/sub/c.txt"]);
+                    stage(&native_dated(LATER), d, "dir/sub/c.txt");
+                    assert_eq!(trees(d), trees(&pair.git), "{what}: the index has a wrong tree after a stage");
+                }
+                git_dated_ok(&pair.git, LATER + 2, &["commit", "-q", "-m", "next"]);
+                commit_next_at(d, LATER + 2).unwrap_or_else(|error| panic!("{what}, {act}: {error}"));
+                assert_eq!(head_id(d), head_id(&pair.git), "{what}, {act}: the commits differ");
+                assert_eq!(trees(d), trees(&pair.git), "{what}, {act}: the index has a wrong tree");
+            }
+        }
+    }
+}
+
+fn commit_next_at(d: &Path, time: i64) -> Result<(), String> {
+    let done = native_dated(time).commit(&location(d), "next", None, None, &Cancel::new());
+    done.map(|_| ()).map_err(|error| format!("{error:#}"))
+}
+
+/// The repository is deleted and made anew at the same place, and the same index file is put into it: its trees are right, and
+/// not in the store. A commit stores them, as Git's does, and it is refused where the files' objects are missing too.
+#[test]
+fn the_index_of_a_repository_that_was_made_anew_has_its_trees_stored() {
+    for has_files in [true, false] {
+        let sandbox = Sandbox::new("made_anew");
+        let pair = Pair::empty(&sandbox);
+        pair.both(|d| build(d, false));
+        assert_eq!(commit_a(&pair, LATER, "one\n"), [true; 2]);
+        pair.both(|d| {
+            let index = index_bytes(d);
+            remove_repository(d);
+            git_ok(d, &["init", "-q", "--initial-branch=main"]);
+            for (key, value) in [("user.name", COMMITTER.0), ("user.email", COMMITTER.1), ("core.autocrlf", "false")] {
+                git_ok(d, &["config", key, value]);
+            }
+            if has_files {
+                git_ok(d, &["hash-object", "-w", "a.txt", "dir/b.txt", "dir/sub/c.txt", "other/d.txt"]);
+            }
+            std::fs::write(git_dir(d).join("index"), index).unwrap();
+        });
+        let git = git_dated_try(&pair.git, LATER + 1, &["commit", "-q", "-m", "next"]);
+        let ours = commit_next_at(&pair.native, LATER + 1);
+        assert_eq!(ours.is_ok(), git.ok(), "files {has_files}: ours {ours:?}, Git {}", git.text());
+        assert_eq!(git.ok(), has_files, "{}", git.text());
+        if has_files {
+            assert_eq!(head_id(&pair.native), head_id(&pair.git));
+            let found = git_try(&pair.native, &["fsck", "--full", "--strict"]);
+            assert!(found.ok() && !found.text().contains("missing"), "{}", found.text());
+        }
+    }
+}
+
+/// Deletes the repository of `d`, and leaves its files.
+fn remove_repository(d: &Path) {
+    fn writable(folder: &Path) {
+        for entry in std::fs::read_dir(folder).unwrap().map(Result::unwrap) {
+            if entry.file_type().unwrap().is_dir() {
+                writable(&entry.path());
+            } else {
+                // (objects are read-only, which Windows does not delete)
+                let mut permissions = entry.metadata().unwrap().permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                permissions.set_readonly(false);
+                std::fs::set_permissions(entry.path(), permissions).unwrap();
+            }
+        }
+    }
+    let folder = git_dir(d);
+    assert!(folder.starts_with(d) && folder.ends_with(".git"), "{}", folder.display());
+    writable(&folder);
+    std::fs::remove_dir_all(folder).unwrap();
 }

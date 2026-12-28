@@ -14,7 +14,16 @@ use std::time::{Duration, Instant};
 
 /// `std::fs::read`.
 pub(crate) fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
-    patiently(path.as_ref(), || std::fs::read(path.as_ref()))
+    let answer = patiently(path.as_ref(), || std::fs::read(path.as_ref()));
+    // (a file that counts as held in a test cannot be read there: this is the error that Windows has for one)
+    #[cfg(test)]
+    let answer = answer.map_err(|error| {
+        match FREE_AFTER.get() > 0 && HELD.with_borrow(|held| held.as_deref() == Some(path.as_ref())) {
+            true => std::io::ErrorKind::ResourceBusy.into(),
+            false => error,
+        }
+    });
+    answer
 }
 
 /// `std::fs::read_to_string`.

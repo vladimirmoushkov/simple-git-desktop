@@ -13,12 +13,13 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui::{AppContext as _, Context, Task};
-use sgd_core::{BranchTip, Cancel, MissingCommits, WriteKind};
+use sgd_core::{BranchTip, Cancel, MissingCommits, RepositoryLocation, RepositoryStatus, WriteKind};
 
 use super::{HistoryEvent, HistoryWorkflow};
 use crate::dialogs::cancel_off_ui;
+use crate::settings::PathKeys;
 use crate::workflow::history_rules::offered;
-use crate::workflow::{CherryPickPlan, CherryPickRules, CommitItem, Eligibility, WorkspaceSession};
+use crate::workflow::{CherryPickPlan, CherryPickRules, CommitItem, Eligibility, WorkspaceSession, display};
 
 /// One entry of History's branch selector ("History of main"): a local or remote-tracking branch and its tip, or the
 /// checked-out branch (`is_current`, also a detached HEAD). C#: `HistoryBranch`.
@@ -173,7 +174,13 @@ impl HistoryWorkflow {
     }
 
     pub(super) fn shown_branch_name(&self, session: &WorkspaceSession) -> Option<String> {
-        self.branches.shown.as_ref().map(|shown| shown.name.clone()).or_else(|| session.status.branch.clone())
+        let current = || self.branches.branches.iter().find(|branch| branch.is_current && branch.reference.is_some());
+        self.branches
+            .shown
+            .as_ref()
+            .map(|shown| shown.name.clone())
+            .or_else(|| session.status.branch.clone())
+            .or_else(|| current().map(|branch| branch.name.clone()))
     }
 
     /// Shows the history of `branch` (the checked-out entry returns to this checkout's history).
@@ -279,33 +286,15 @@ impl HistoryWorkflow {
     }
 
     fn apply_branches(&mut self, session: &Rc<WorkspaceSession>, tips: Vec<BranchTip>, cx: &mut Context<Self>) {
-        let current = session.status.branch.as_deref();
-        let mut items: Vec<HistoryBranch> = Vec::with_capacity(tips.len() + 1);
-        if current.is_none()
-            && let Some(detached) = &session.status.head
-        {
-            items.push(HistoryBranch {
-                name: "Detached HEAD".into(),
-                reference: None,
-                tip: detached.clone(),
-                is_remote: false,
-                is_current: true,
-            });
-        }
-        for tip in tips {
-            let is_current = !tip.is_remote && Some(tip.name.as_str()) == current;
-            items.push(HistoryBranch {
-                name: tip.name,
-                reference: Some(tip.reference),
-                tip: tip.tip,
-                is_remote: tip.is_remote,
-                is_current,
-            });
-        }
-        let (mut ordered, rest): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| item.is_current);
-        ordered.extend(rest);
+        let ordered = branch_list(&session.status, &session.location, tips);
         if ordered != self.branches.branches {
             self.branches.branches = ordered.clone();
+            // (a bare repository's status names no branch: the summary learns it here)
+            if session.location.is_bare
+                && let Some(page) = self.page.clone()
+            {
+                self.update_summary(session, &page);
+            }
             cx.notify();
         }
         if let Some(shown) = self.branches.shown.clone() {
@@ -463,4 +452,51 @@ impl HistoryWorkflow {
         }
         found
     }
+}
+
+/// The branches a list offers: the checked-out one first (or what is checked out without one), then the others.
+pub(crate) fn branch_list(
+    status: &RepositoryStatus,
+    location: &RepositoryLocation,
+    tips: Vec<BranchTip>,
+) -> Vec<HistoryBranch> {
+    // The status of a bare repository names no branch. There the one HEAD points to is the tip that the list of
+    // worktrees puts in the repository's own folder.
+    let bare_head = (location.is_bare && status.branch.is_none()).then(|| {
+        let mut folder = location.command_directory().as_path();
+        if folder.file_name().is_some_and(|name| name == ".git") {
+            folder = folder.parent().unwrap_or(folder);
+        }
+        let folder = display(folder);
+        let own = |tip: &&BranchTip| {
+            tip.worktree_path.as_deref().is_some_and(|path| PathKeys::same(Some(&display(path)), Some(&folder)))
+        };
+        tips.iter().find(own).map(|tip| tip.name.clone())
+    });
+    let current = status.branch.clone().or(bare_head.flatten());
+    let mut items: Vec<HistoryBranch> = Vec::with_capacity(tips.len() + 1);
+    if current.is_none()
+        && let Some(detached) = &status.head
+    {
+        items.push(HistoryBranch {
+            name: "Detached HEAD".into(),
+            reference: None,
+            tip: detached.clone(),
+            is_remote: false,
+            is_current: true,
+        });
+    }
+    for tip in tips {
+        let is_current = !tip.is_remote && current.as_ref() == Some(&tip.name);
+        items.push(HistoryBranch {
+            name: tip.name,
+            reference: Some(tip.reference),
+            tip: tip.tip,
+            is_remote: tip.is_remote,
+            is_current,
+        });
+    }
+    let (mut ordered, rest): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| item.is_current);
+    ordered.extend(rest);
+    ordered
 }

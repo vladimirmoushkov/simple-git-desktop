@@ -371,7 +371,8 @@ impl CommitItem {
             None => commit.date.clone(),
         };
         let meta = format!("{} · {} · {relative_date}", commit.short_id(), commit.author);
-        let tooltip = format!("{}\n{}\n{absolute_date}", commit.id, commit.author);
+        // (the subject first: the row and the detail cut a long one, and nothing else shows it whole)
+        let tooltip = format!("{subject}\n{}\n{}\n{absolute_date}", commit.id, commit.author);
         CommitItem {
             short_id: commit.short_id().to_string().into(),
             author: commit.author.clone().into(),

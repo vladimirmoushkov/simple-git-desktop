@@ -1,6 +1,7 @@
 //! A folder that is to be deleted is moved out of the way first, with one rename, so that it can be looked at once more where
 //! no program finds it by its path, and put back whole. For the removals: a submodule, a half-made worktree.
 
+use crate::links::is_link;
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
@@ -8,13 +9,6 @@ use std::sync::Mutex;
 
 /// Why a path could not be looked at.
 pub(crate) type NotSeen = (PathBuf, Error);
-
-/// Whether what `meta` describes leads somewhere else: a symbolic link or a junction. Windows gives the attribute of these to
-/// folders of OneDrive and to deduplicated files too; the standard library doesn't call them links, and they are looked into
-/// like any other: a folder passed by as a link would be deleted with what nobody counted.
-pub(crate) fn is_link(_path: &Path, meta: &std::fs::Metadata) -> bool {
-    meta.file_type().is_symlink()
-}
 
 /// Every entry of `folder`, links not followed. An entry that cannot be read is an error: it could hide what is asked for.
 pub(crate) fn entries(folder: &Path) -> std::result::Result<Vec<(PathBuf, std::fs::Metadata)>, NotSeen> {
@@ -36,7 +30,7 @@ pub(crate) fn files_in(folder: &Path) -> std::result::Result<Vec<PathBuf>, NotSe
     let mut folders = vec![folder.to_path_buf()];
     while let Some(at) = folders.pop() {
         for (path, meta) in entries(&at)? {
-            match meta.is_dir() && !is_link(&path, &meta) {
+            match meta.is_dir() && !is_link(&meta) {
                 true => folders.push(path),
                 false => files.push(path.strip_prefix(folder).unwrap_or(&path).to_path_buf()),
             }
@@ -52,23 +46,84 @@ pub(crate) fn shown(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// The names of `now` that `before` does not have, or has less often (two names that are no text can be shown alike).
-pub(crate) fn more_than<'a>(
-    now: impl Iterator<Item = &'a String>,
-    before: impl Iterator<Item = &'a String>,
-) -> Vec<String> {
-    let mut known: HashMap<&str, usize> = HashMap::new();
-    for name in before {
-        *known.entry(name.as_str()).or_default() += 1;
+/// A file that is lost, as it stood when it was looked at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LostFile {
+    /// The path from the folder that goes. One that is gone is another than one that is there.
+    pub name: String,
+    /// None: it is gone, or could not be looked at.
+    pub stands: Option<Stood>,
+}
+
+/// What another write to a file changes, by one look at it. A folder (a submodule at another commit) has none of it: its files
+/// are counted by themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stood {
+    kind: (bool, bool),
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    /// Unix only: elsewhere the file would have to be opened for it.
+    changed: Option<i128>,
+}
+
+impl LostFile {
+    pub(crate) fn at(path: &Path, name: String) -> LostFile {
+        let stands = path.symlink_metadata().ok().map(|meta| match meta.is_dir() {
+            true => Stood { kind: (true, false), size: 0, modified: None, changed: None },
+            false => Stood {
+                kind: (false, is_link(&meta)),
+                size: meta.len(),
+                modified: meta.modified().ok(),
+                changed: if cfg!(unix) { crate::native_lfs::change_stamp(path, &meta) } else { None },
+            },
+        });
+        LostFile { name, stands }
     }
-    let is_new = |name: &&String| match known.get_mut(name.as_str()) {
-        Some(left) if *left > 0 => {
-            *left -= 1;
-            false
+}
+
+/// The files of `now` that are not in `agreed` as they are, as a person is told: those that are not there at all, and those that
+/// were written again since. (Two names that are no text can be shown alike.)
+pub(crate) fn beyond<'a>(
+    now: impl Iterator<Item = &'a LostFile>,
+    agreed: impl Iterator<Item = &'a LostFile>,
+) -> Vec<String> {
+    let mut known: HashMap<&str, Vec<Option<Stood>>> = HashMap::new();
+    for file in agreed {
+        known.entry(&file.name).or_default().push(file.stands);
+    }
+    let mut more = Vec::new();
+    for file in now {
+        let Some(there) = known.get_mut(file.name.as_str()).filter(|there| !there.is_empty()) else {
+            more.push(file.name.clone());
+            continue;
+        };
+        match there.iter().position(|stood| *stood == file.stands) {
+            Some(at) => drop(there.swap_remove(at)),
+            None => {
+                there.pop();
+                more.push(format!("{} (written again)", file.name));
+            }
         }
-        _ => true,
-    };
-    now.filter(is_new).cloned().collect()
+    }
+    more
+}
+
+/// The files that a removal would lose, as they stood when they were looked at: what a person agrees to is this, and a file
+/// that was written again since is not in it. One made of names alone agrees to no file that is there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LostFiles(pub(crate) Vec<LostFile>);
+
+impl LostFiles {
+    /// By their paths from the folder.
+    pub fn names(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.0.iter().map(|file| file.name.as_str())
+    }
+}
+
+impl FromIterator<String> for LostFiles {
+    fn from_iter<T: IntoIterator<Item = String>>(names: T) -> LostFiles {
+        LostFiles(names.into_iter().map(|name| LostFile { name, stands: None }).collect())
+    }
 }
 
 /// Some of `names` for a message, and how many others there are.
@@ -143,7 +198,7 @@ pub(crate) fn put_back(aside: &Path, folder: &Path) -> Result<()> {
 /// Whether anything but an empty folder is at `path`.
 pub(crate) fn has_something(path: &Path) -> bool {
     match path.symlink_metadata() {
-        Ok(meta) if meta.is_dir() && !is_link(path, &meta) => {
+        Ok(meta) if meta.is_dir() && !is_link(&meta) => {
             std::fs::read_dir(path).map_or(true, |mut entries| entries.next().is_some())
         }
         Ok(_) => true,

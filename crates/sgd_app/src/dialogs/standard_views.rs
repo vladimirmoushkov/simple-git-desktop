@@ -21,7 +21,7 @@ use sgd_workspace::workflow::UndoCommitDialog;
 
 use crate::controls::a11y::{self, A11y, AccessibleExt as _, text_id};
 use crate::controls::{Button, ButtonKind, icon_button};
-use crate::kit::{ic, icon, middle_text};
+use crate::kit::{ic, icon, middle_text, tip};
 use crate::palette::Palette;
 
 type DrawBody = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
@@ -81,6 +81,7 @@ pub fn confirmation(
     message: SharedString,
     target: Option<SharedString>,
     also: Option<(SharedString, SharedString)>,
+    also_whole: Option<SharedString>,
     palette: &Palette,
 ) -> AnyElement {
     let list = |target: SharedString| match target.contains('\n') {
@@ -88,14 +89,21 @@ pub fn confirmation(
         false => target_box(target, palette),
     };
     let (more, more_list) = also.unzip();
+    // (a long path is cut in the middle: the tooltip has it whole)
+    let target = target
+        .filter(|target| !target.is_empty())
+        .map(|target| div().id("target-list").tooltip(tip(target.clone())).child(list(target)));
     div()
         .flex()
         .flex_col()
         .gap(px(10.))
         .child(div().child(a11y::text("message", message)))
-        .children(target.filter(|target| !target.is_empty()).map(list))
+        .children(target)
         .children(more.map(|more| div().child(a11y::text("also", more))))
-        .children(more_list.map(list))
+        .children(more_list.map(|said| match also_whole {
+            Some(whole) => div().id("also-list").tooltip(tip(whole)).child(list(said)).into_any_element(),
+            None => list(said).into_any_element(),
+        }))
         .into_any_element()
 }
 
@@ -111,7 +119,13 @@ pub fn undo_commit(dialog: &UndoCommitDialog, palette: &Palette) -> AnyElement {
 }
 
 /// The body of a `MessageDialog`: the message with the error icon, and an expandable details section.
-pub fn message_body(dialog: &Entity<MessageDialog>, copy_focus: &FocusHandle, window: &Window, cx: &App) -> AnyElement {
+pub fn message_body(
+    dialog: &Entity<MessageDialog>,
+    copy_focus: &FocusHandle,
+    details_focus: &FocusHandle,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
     let palette = *Palette::get(cx);
     let (message, details, is_error, show_details) = {
         let dialog = dialog.read(cx);
@@ -124,6 +138,7 @@ pub fn message_body(dialog: &Entity<MessageDialog>, copy_focus: &FocusHandle, wi
     };
     let toggle = details.clone().map(|_| {
         Button::new("message-details", "Details")
+            .focus(details_focus)
             .kind(ButtonKind::Quiet)
             .tooltip("Show the details")
             .accessible_name("Show details")

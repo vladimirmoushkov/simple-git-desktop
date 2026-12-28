@@ -22,6 +22,8 @@ pub struct AnnotatedCommit<'repo> {
 /// Options to specify when merging.
 pub struct MergeOptions {
     raw: raw::git_merge_options,
+    // (`raw` points into it)
+    default_driver: Option<CString>,
 }
 
 /// Options for merging a file.
@@ -65,6 +67,7 @@ impl MergeOptions {
     pub fn new() -> MergeOptions {
         let mut opts = MergeOptions {
             raw: unsafe { mem::zeroed() },
+            default_driver: None,
         };
         assert_eq!(unsafe { raw::git_merge_options_init(&mut opts.raw, 1) }, 0);
         opts
@@ -114,6 +117,14 @@ impl MergeOptions {
     /// overrides the `merge.renameLimit` configuration value.
     pub fn target_limit(&mut self, limit: u32) -> &mut MergeOptions {
         self.raw.target_limit = limit as c_uint;
+        self
+    }
+
+    /// The merge driver of a file without a `merge` attribute, such as `text`, `binary` or `union`. It overrides the
+    /// `merge.default` configuration value, which is then not read.
+    pub fn default_driver(&mut self, name: CString) -> &mut MergeOptions {
+        self.raw.default_driver = name.as_ptr();
+        self.default_driver = Some(name);
         self
     }
 

@@ -589,6 +589,52 @@ fn a_push_into_a_folder_whose_configuration_names_a_hook_is_refused() {
     }
 }
 
+/// A hook file does not count where `hook.<event>.enabled` says no, as with Git 2.98.0: for a push into a folder the
+/// configuration there decides, for `pre-push` the one here. With `SGD_GIT_NEWER=<a Git 2.98.0>` that Git pushes too.
+#[test]
+fn a_push_passes_over_hook_files_that_are_off() {
+    // the hook file, whether its event is off there and here, and whether the push goes
+    let cases = [
+        ("post-receive", false, false, false),
+        ("post-receive", true, false, true),
+        ("post-receive", false, true, false),
+        ("pre-push", false, false, false),
+        ("pre-push", true, false, false),
+        ("pre-push", false, true, true),
+    ];
+    let sb = Sandbox::new("hook_files_off");
+    for (number, (event, there, here, goes)) in cases.into_iter().enumerate() {
+        let what = format!("{event}, off there: {there}, here: {here}");
+        let base = sb.path(&number.to_string());
+        fixture(&base);
+        let (work, remote) = (base.join("work"), base.join("remote.git"));
+        let note = base.join("note");
+        let folder = if event == "pre-push" { git_dir(&work).join("hooks") } else { remote.join("hooks") };
+        std::fs::create_dir_all(&folder).unwrap();
+        let text = format!("#!/bin/sh\necho ran >> '{}'\nexit 1\n", note.display().to_string().replace('\\', "/"));
+        common::write_hook(folder.join(event), text).unwrap();
+        for (dir, _) in [(&remote, there), (&work, here)].into_iter().filter(|(_, is_off)| *is_off) {
+            git_ok(dir, &["config", &format!("hook.{event}.enabled"), "false"]);
+        }
+        let has = |branch: &str| git_try(&remote, &["rev-parse", "-q", "--verify", branch]).ok();
+        git_ok(&work, &["switch", "-q", "side"]);
+        let ours = native().push(&location(&work), "side", Some("origin"), None);
+        assert_eq!((ours.is_ok(), has("side")), (goes, goes), "{what}: {ours:?}");
+        if goes {
+            assert!(!note.exists(), "{what}: the hook ran");
+        } else if event == "post-receive" {
+            let error = ours.unwrap_err();
+            let refusal = sgd_core::network_refused(&error).unwrap_or_else(|| panic!("{what}: {error:#}"));
+            assert_eq!(refusal.setting, "hooks/post-receive", "{what}");
+        }
+        if let Some(mut newer) = common::newer_command() {
+            let _ = std::fs::remove_file(&note);
+            let output = newer.current_dir(&work).args(["push", "-q", "origin", "ahead"]).output().unwrap();
+            assert_eq!(note.exists(), !goes, "{what}: Git 2.98.0: {output:?}");
+        }
+    }
+}
+
 /// The checkout of a submodule runs the hooks of the submodule's configuration.
 #[test]
 fn a_submodule_runs_the_hook_in_its_configuration() {

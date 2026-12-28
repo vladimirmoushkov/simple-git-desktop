@@ -175,3 +175,116 @@ fn a_cancel_during_the_look_at_the_objects_ends_the_commit_with_nothing_written(
     assert_eq!(tree, run(&folder, &["write-tree"]));
     run(&folder, &["fsck", "--strict"]);
 }
+
+/// Another index takes the place of ours in the middle of a commit, by a program that asks for no lock, or by a hook that
+/// stages. `a.txt` is staged in ours, `b.txt` too in the other. What Git commits is what it had staged itself; only when a
+/// `pre-commit` hook ran does it look at the index again, whoever has put it there.
+#[test]
+fn an_index_that_is_replaced_is_committed_only_after_a_pre_commit_hook() {
+    const REPLACE: &str = "cp .git/other .git/another\nmv -f .git/another .git/index";
+    // (the hook's own `git add` writes the index, and that starts the hook again)
+    fn stage() -> String {
+        format!("{} add b.txt", common::git_in_sh())
+    }
+    fn stage_once() -> String {
+        format!("test -e .git/once && exit 0\n: > .git/once\n{}", stage())
+    }
+    fn hook(folder: &Path, name: &str, text: &str) {
+        let hooks = folder.join(".git").join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        common::write_hook(hooks.join(name), format!("#!/bin/sh\n{text}\n")).unwrap();
+    }
+    type Prepare = fn(&Path);
+    fn announce(folder: &Path) {
+        std::fs::write(folder.join("c.txt"), "later\n").unwrap();
+        run(folder, &["add", "-N", "c.txt"]);
+        // (an extension that is not written back: the engine too writes the index, so that `post-index-change` runs)
+        run(folder, &["update-index", "--force-untracked-cache"]);
+    }
+    let cases: [(&str, Prepare, &str); 11] = [
+        ("no hook before it", |d| hook(d, "post-index-change", REPLACE), "a.txt"),
+        ("staged without a hook before it", |d| hook(d, "post-index-change", &stage_once()), "a.txt"),
+        (
+            "a hook before it that does nothing",
+            |d| {
+                hook(d, "post-index-change", REPLACE);
+                hook(d, "pre-commit", "exit 0");
+            },
+            "a.txt b.txt",
+        ),
+        (
+            "a hook elsewhere",
+            |d| {
+                hook(d, "pre-commit", REPLACE);
+                run(d, &["config", "core.hooksPath", ".git/no-hooks"]);
+            },
+            "a.txt",
+        ),
+        (
+            "a file is announced, no hook before it",
+            |d| {
+                announce(d);
+                hook(d, "post-index-change", REPLACE);
+            },
+            "a.txt",
+        ),
+        (
+            "a file is announced, a hook before it that does nothing",
+            |d| {
+                announce(d);
+                hook(d, "post-index-change", REPLACE);
+                hook(d, "pre-commit", "exit 0");
+            },
+            "a.txt b.txt",
+        ),
+        (
+            "a file is announced, nothing is replaced",
+            |d| {
+                announce(d);
+                hook(d, "pre-commit", "exit 0");
+            },
+            "a.txt",
+        ),
+        ("the hook replaces it", |d| hook(d, "pre-commit", REPLACE), "a.txt b.txt"),
+        ("the hook stages", |d| hook(d, "pre-commit", &stage()), "a.txt b.txt"),
+        ("a hook that does nothing", |d| hook(d, "pre-commit", "exit 0"), "a.txt"),
+        (
+            "a hook of the settings",
+            |d| {
+                run(d, &["config", "hook.other.event", "pre-commit"]);
+                run(d, &["config", "hook.other.command", &stage()]);
+            },
+            "a.txt b.txt",
+        ),
+    ];
+    for (what, prepare, expected) in cases {
+        let committed = [false, true].map(|by_git| {
+            let sandbox = Sandbox::new("commit_replaced_index");
+            let folder = repository(&sandbox, 0);
+            for name in ["a.txt", "b.txt"] {
+                sandbox.write(&folder, name, "old\n");
+            }
+            run(&folder, &["add", "-A"]);
+            run(&folder, &["commit", "-q", "-m", "second"]);
+            for name in ["a.txt", "b.txt"] {
+                sandbox.write(&folder, name, "changed\n");
+            }
+            run(&folder, &["add", "a.txt", "b.txt"]);
+            let index = folder.join(".git").join("index");
+            std::fs::copy(&index, folder.join(".git").join("other")).unwrap();
+            run(&folder, &["reset", "-q", "--", "b.txt"]);
+            prepare(&folder);
+            if by_git {
+                run(&folder, &["commit", "-q", "-m", "made"]);
+            } else {
+                commit(&folder, &Cancel::new()).unwrap_or_else(|error| panic!("{what}: {error:#}"));
+            }
+            no_lock(&folder);
+            let names = |arguments: &[&str]| run(&folder, arguments).split_whitespace().collect::<Vec<_>>().join(" ");
+            let is_in = names(&["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]);
+            (is_in, names(&["diff", "--cached", "--name-only", "HEAD"]))
+        });
+        assert_eq!(committed[0], committed[1], "{what}: the engine and Git");
+        assert_eq!(committed[0].0, expected, "{what}");
+    }
+}

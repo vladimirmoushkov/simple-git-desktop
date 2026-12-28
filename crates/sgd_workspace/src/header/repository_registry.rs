@@ -6,7 +6,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use sgd_core::Worktree;
+use sgd_core::{Git, RepositoryLocation, Worktree};
 
 use crate::settings::{AppSettings, PathKeys};
 
@@ -120,14 +120,15 @@ fn is_invalid_file_name_char(character: char) -> bool {
 pub struct WorktreeRules;
 
 impl WorktreeRules {
-    /// Lock, move and delete apply to linked worktrees: not the main checkout, not bare, not missing.
+    /// Lock and delete apply to linked worktrees: not the main checkout, not bare, not missing.
     pub fn is_linked(tree: &Worktree) -> bool {
         !tree.is_main && !tree.is_bare && !tree.is_prunable
     }
 
-    /// Move and Lock: a linked, unlocked worktree.
+    /// Move: a linked, unlocked worktree, also a Missing one: its folder can have been moved, by hand or by a move that was
+    /// stopped halfway, and "Move…" is where the person says where it is now. (Not one that Delete finishes.)
     pub fn can_move(tree: &Worktree) -> bool {
-        Self::is_linked(tree) && !tree.is_locked
+        !tree.is_main && !tree.is_bare && !tree.is_locked && !tree.removal_pending
     }
 
     pub fn can_lock(tree: &Worktree) -> bool {
@@ -172,6 +173,22 @@ impl WorktreeRules {
             return Err(io::Error::other("An item already exists at the destination path."));
         }
         Ok(destination)
+    }
+
+    /// Where the folder of a Missing worktree is now: `input`, or the folder of its name in it. Touches the disk.
+    pub fn found_folder(
+        git: &Git,
+        location: &RepositoryLocation,
+        tree: &Worktree,
+        input: &str,
+    ) -> anyhow::Result<PathBuf> {
+        if input.trim().is_empty() {
+            anyhow::bail!("Choose a folder.");
+        }
+        let chosen = std::path::absolute(input.trim())?;
+        git.moved_worktree_folder(location, tree, &chosen)?.ok_or_else(|| {
+            anyhow::anyhow!("The worktree “{}” is not in this folder. Choose the folder where it is now.", tree.name())
+        })
     }
 
     /// A new checkout folder must not exist yet, or be an empty folder. Touches the disk.

@@ -342,7 +342,7 @@ impl HeaderActions {
                     return None;
                 }
                 let dialog = dialog.read(cx);
-                let (confirmed, nobody) = (dialog.files()?.to_vec(), dialog.says_nobody_makes_it());
+                let (confirmed, nobody) = (dialog.files()?.clone(), dialog.says_nobody_makes_it());
                 let (git, location) = parts(&session);
                 let (id, folder) = (half.id.clone(), half.folder.clone());
                 let answer: Arc<Mutex<Option<Removed>>> = Arc::default();
@@ -420,14 +420,18 @@ impl HeaderActions {
     }
 
     /// "Move…": into a parent folder (under the worktree's name) or to a new path; the moved worktree reopens if it
-    /// was open.
+    /// was open. For a Missing worktree the dialog asks where its folder is now, and the engine registers that place.
     pub fn move_worktree(&mut self, item: Option<Arc<WorktreeItem>>, cx: &mut Context<Self>) {
         self.close_flyouts(cx);
         self.with_target(
             item,
             WorktreeRules::can_move,
             Box::new(|this, session, tree, cx| {
-                let dialog = cx.new(|_| MoveWorktreeDialog::new(tree.clone()));
+                let is_missing = tree.is_prunable;
+                let dialog = cx.new(|_| match is_missing {
+                    true => MoveWorktreeDialog::of_missing(tree.clone(), session.git.clone(), session.location.clone()),
+                    false => MoveWorktreeDialog::new(tree.clone()),
+                });
                 let shown = this.dialogs.update(cx, |dialogs, cx| dialogs.show(dialog.clone(), cx));
                 cx.spawn(async move |this, cx| {
                     if !shown.await {
@@ -440,7 +444,10 @@ impl HeaderActions {
                         }
                         let is_active = PathKeys::same(Some(&display(&tree.path)), Some(&session.checkout_path()));
                         let target = display(&destination);
-                        let notice = format!("Moved {} to {target}", tree.name());
+                        let notice = match is_missing {
+                            true => format!("Worktree {} is now at {target}", tree.name()),
+                            false => format!("Moved {} to {target}", tree.name()),
+                        };
                         let (git, location) = parts(&session);
                         let after_notice = notice.clone();
                         let after_target = target.clone();

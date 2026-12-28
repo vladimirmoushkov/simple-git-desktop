@@ -45,7 +45,17 @@ pub struct ComposerView {
     _subscriptions: Vec<Subscription>,
 }
 
+/// The message box grows with its text up to this; in a short pane it stops sooner and scrolls, so that the lists keep
+/// their rows.
+fn message_height(short_pane: bool) -> AreaHeight {
+    AreaHeight::Between(64., if short_pane { 80. } else { 132. })
+}
+
 impl ComposerView {
+    pub(super) fn set_short_pane(&mut self, short: bool, cx: &mut Context<Self>) {
+        self.area.update(cx, |area, cx| area.set_height(message_height(short), cx));
+    }
+
     pub fn new(shell: &Entity<ShellViewModel>, cx: &mut Context<Self>) -> Self {
         let composer = shell.read(cx).composer().clone();
         let cherry_pick = shell.read(cx).cherry_pick().clone();
@@ -54,7 +64,7 @@ impl ComposerView {
             TextArea::new("Commit message", "Commit message", cx)
                 .padding(8., 8.)
                 .padding_right(32.)
-                .height(AreaHeight::Between(64., 132.))
+                .height(message_height(false))
         });
         let menu = cx.new(|cx| CommandMenu::new("Commit identity", cx));
         let commands = shell.read(cx).commands().clone();

@@ -125,7 +125,7 @@ pub fn rename_branch_sections(text: &str, old: &str, new: &str) -> Option<String
         match matches_branch(line, old) {
             Some(rest) => {
                 changed = true;
-                // as Git writes it (`store_write_section`): the header ends with LF whatever the file's lines end with,
+                // as Git writes it: the header ends with LF whatever the file's lines end with,
                 // and what followed the old header goes to a line of its own as it was
                 out.push_str(&format!("[branch \"{}\"]\n", quoted(new)));
                 if !rest.trim().is_empty() {

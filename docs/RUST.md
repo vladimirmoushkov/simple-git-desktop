@@ -51,6 +51,10 @@ them); the C# app stays at 0.34.3 and gets no further release.
   (dropping cancels) plus a generation number; a result is applied in `this.update(cx, ...)` right after
   `sgd_workspace::latency::draw_main_soon()`, so it is drawn at once instead of at the next vsync tick. Pure rules
   and formatting are plain functions.
+- The task that ends a tracked operation is never owned by a dialog, a menu or a view: such an owner can go while the
+  operation runs, its task is dropped with it, and the operation then never ends (writing and closing the window stay
+  blocked). Let the work run detached and let the owner only wait for its result (`run_clone`, Repository settings'
+  `run_work`). Ending the operation before a stored task is replaced or dropped is the other way (the list reads).
 - Architecture rules from AGENTS.md carry over unchanged: nothing blocks the UI thread; caches are bounded; writes go
   through the operation tracker and re-check `same_checkout` / `can_still_write` after a dialog; dialogs open in the
   same frame (load behind them); commands carry a label, tooltip and gesture; OS code sits behind traits; the update
@@ -259,13 +263,18 @@ for a working file, `text`, `eol`, `crlf`, `filter`, `ident`, `working-tree-enco
 applies to regular files only (a link and a submodule get none). The `.gitattributes` files are the request's own
 worktree's: a commit diff in a linked worktree reads that worktree's, with the index's copy used only where the Git
 command loads the index (an attributes file that exists only in the index is declined for a comparison of two trees).
+A repository without a working folder answers for its commits (`top_folder`), and takes rules from `info/attributes` and the
+files outside only: Git reads no `.gitattributes` there from an index, from a commit or from the repository's own folder
+(`native_bare_patches`).
 What is declined, each with its reason: a text file over
 4 MiB, a name Git writes in quotes, a lone carriage return, a type change, an intent-to-add file, a split or sparse index,
 alternates, an incremental multi-pack index, a filter (Git LFS) on a working file, a diff driver or `core.bigFileThreshold`
 that changes what Git prints (an export of a file with a function-name driver; the preview shows the default function
-text), `attr.tree`, `diff.ignoreSubmodules` and a submodule `ignore` setting (`diff.submodule` is overridden by the
-`--submodule=short` of every request), and an export from a repository whose multi-pack index would make Git count packed
+text), `attr.tree`, and an export from a repository whose multi-pack index would make Git count packed
 objects twice and print one more digit of an abbreviation (a preview may answer; `core.abbrev` settles it).
+`diff.submodule` is overridden by the `--submodule=short` of every request. A submodule's `ignore` setting and
+`diff.ignoreSubmodules` say how much of the submodule counts, as in Git; where they hide it altogether (`all`) Git prints
+nothing, and the text is shown all the same, because its row is.
 
 Set `SIMPLE_GIT_DESKTOP_COMPARISON_TIMINGS` to a file name to record one JSON line per comparison event (`read`,
 `rows`, `colour`; see `sgd_workspace::comparison::timings`): kind, a size bucket, cache status, the worker's onset, the

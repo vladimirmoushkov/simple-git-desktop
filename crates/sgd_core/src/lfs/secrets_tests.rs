@@ -68,8 +68,12 @@ impl CredentialStore for Empty {
         Ok(None)
     }
 
-    fn list(&self, _: &str) -> Result<Vec<(String, StoredCredential)>, String> {
+    fn names(&self, _: &str) -> Result<Vec<(String, String)>, String> {
         Ok(Vec::new())
+    }
+
+    fn read(&self, _: &str, _: &str) -> Result<Option<StoredCredential>, String> {
+        Ok(None)
     }
 }
 
@@ -447,9 +451,13 @@ impl CredentialStore for Saved {
         Ok(self.0.contains(&service).then(one))
     }
 
-    fn list(&self, prefix: &str) -> Result<Vec<(String, StoredCredential)>, String> {
+    fn names(&self, prefix: &str) -> Result<Vec<(String, String)>, String> {
         let fitting = self.0.iter().filter(|name| name.starts_with(prefix));
-        Ok(fitting.filter_map(|name| Some((name.to_string(), self.find(name).ok()??))).collect())
+        Ok(fitting.map(|name| (name.to_string(), "ann".to_string())).collect())
+    }
+
+    fn read(&self, service: &str, username: &str) -> Result<Option<StoredCredential>, String> {
+        Ok(self.find(service)?.filter(|found| found.username == username))
     }
 }
 

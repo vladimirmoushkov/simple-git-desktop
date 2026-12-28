@@ -1,4 +1,4 @@
-//! The files of a commit, read by the built-in engine, against `git diff --name-status -M` as the oracle, and the cost
+//! The files of a commit, read by the built-in engine, against `git diff-tree --name-status -M` as the oracle, and the cost
 //! of reading them: only the folders whose tree differs are opened (a commit that touches one file of a large tree must
 //! not read the rest of it: History of a million commits took 880 ms for its first commit's files because of that).
 
@@ -7,19 +7,10 @@ mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
-use sgd_core::{CommitFile, Git, ReadOptions, ReadRoute};
+use common::oracle;
+use sgd_core::CommitFile;
 use std::path::{Path, PathBuf};
 use support::*;
-
-fn oracle() -> Git {
-    let git = Git::with_environment(common::git_executable(), base_variables());
-    git.set_read_options(ReadOptions {
-        history: ReadRoute::Command,
-        commit_files: ReadRoute::Command,
-        ..ReadOptions::default()
-    });
-    git
-}
 
 fn shown(files: &[CommitFile]) -> Vec<String> {
     files.iter().map(|f| format!("{} {} {:?}", f.code, f.path, f.old_path)).collect()
@@ -87,16 +78,16 @@ fn the_files_of_a_commit_are_the_files_git_lists() {
     git_dated_ok(&dir, T0 + 60, &["commit", "-q", "-m", "second"]);
     let second = git_ok(&dir, &["rev-parse", "HEAD"]).trim().to_string();
 
-    let (ours, theirs) = (native(), oracle());
+    let ours = native();
     for commit in [&root, &second] {
         let ours_files = ours.commit_files(&location(&dir), commit, None).unwrap();
-        let git_files = theirs.commit_files(&location(&dir), commit, None).unwrap();
+        let git_files = oracle::commit_files(&dir, commit, None).unwrap();
         assert_eq!(shown(&ours_files), shown(&git_files), "commit {commit}");
         assert!(!ours_files.is_empty());
     }
     // against a chosen parent, too
     let against_root = ours.commit_files(&location(&dir), &second, Some(&root)).unwrap();
-    let git_against_root = theirs.commit_files(&location(&dir), &second, Some(&root)).unwrap();
+    let git_against_root = oracle::commit_files(&dir, &second, Some(&root)).unwrap();
     assert_eq!(shown(&against_root), shown(&git_against_root));
     assert!(ours.cli_attempts().is_empty(), "started a Git program: {:?}", ours.cli_attempts());
 }
@@ -120,7 +111,7 @@ fn a_folder_that_the_commit_did_not_touch_is_not_read() {
     git_ok(&dir, &["add", "-A"]);
     git_dated_ok(&dir, T0 + 60, &["commit", "-q", "-m", "second"]);
     let head = git_ok(&dir, &["rev-parse", "HEAD"]).trim().to_string();
-    let expected = oracle().commit_files(&location(&dir), &head, None).unwrap();
+    let expected = oracle::commit_files(&dir, &head, None).unwrap();
     assert_eq!(expected.len(), 3, "{:?}", shown(&expected));
 
     // the trees of the folders and subfolders that stayed the same, and of the files inside them, are gone
@@ -160,7 +151,7 @@ fn commit_index(dir: &Path, time: i64, message: &str) -> String {
 fn assert_like_git(dir: &Path, commit: &str, parent: Option<&str>, what: &str) {
     let ours = native();
     let ours_files = ours.commit_files(&location(dir), commit, parent).unwrap();
-    let git_files = oracle().commit_files(&location(dir), commit, parent).unwrap();
+    let git_files = oracle::commit_files(dir, commit, parent).unwrap();
     assert_eq!(shown(&ours_files), shown(&git_files), "{what}");
     assert!(!ours_files.is_empty(), "{what}: nothing changed");
 }
@@ -307,7 +298,7 @@ fn a_name_that_is_not_text_is_listed_as_git_lists_it() {
     let head = git_ok(&dir, &["rev-parse", "main"]).trim().to_string();
     let native = native();
     let ours = native.commit_files(&location(&dir), &head, None).unwrap();
-    let git_files = oracle().commit_files(&location(&dir), &head, None).unwrap();
+    let git_files = oracle::commit_files(&dir, &head, None).unwrap();
     assert_eq!(git_files.len(), 2, "{:?}", shown(&git_files));
     assert_eq!(shown(&ours), shown(&git_files));
 }
@@ -371,8 +362,8 @@ fn deep_repository(sb: &Sandbox, depth: usize) -> (PathBuf, String) {
 fn a_tree_as_deep_as_git_reads_is_compared_on_a_small_stack() {
     let sb = Sandbox::new("cft_deep");
     let (dir, head) = deep_repository(&sb, 2_048);
-    let expected = git_ok(&dir, &["diff-tree", "-r", "--name-status", "HEAD~1", "HEAD"]);
-    assert_eq!(expected.lines().count(), 1, "{expected}");
+    let expected = shown(&oracle::commit_files(&dir, &head, None).unwrap());
+    assert!(expected.len() == 1 && expected[0].len() > 2 * 2_048, "{} files", expected.len());
     let git = native();
     let place = location(&dir);
     let listed = std::thread::Builder::new()
@@ -382,8 +373,7 @@ fn a_tree_as_deep_as_git_reads_is_compared_on_a_small_stack() {
         .join()
         .expect("the read ended without a crash")
         .expect("the files are listed");
-    assert_eq!(listed.len(), 1, "{listed:?}");
-    assert!(listed[0].starts_with("M d/d/"), "{}", &listed[0][..20]);
+    assert_eq!(listed, expected);
 
     let sb = Sandbox::new("cft_too_deep");
     let (dir, head) = deep_repository(&sb, 2_049);
@@ -423,7 +413,7 @@ fn commit_tree(dir: &Path, tree: &str, parent: Option<&str>, time: i64) -> Strin
     git_dated_ok(dir, time, &args).trim().to_string()
 }
 
-/// H2 and H3: a file stored with the legacy mode 100664 is a plain file (Git's `canon_mode`): it pairs as a rename with
+/// H2 and H3: a file stored with the legacy mode 100664 is a plain file to Git: it pairs as a rename with
 /// a 100644 file, and a change of the mode bits that canonicalize alike is no change at all.
 #[test]
 fn a_legacy_file_mode_is_read_as_git_reads_it() {
@@ -462,14 +452,14 @@ fn a_legacy_file_mode_is_read_as_git_reads_it() {
     let first = commit_tree(&dir, &first_tree, None, T0);
     let second = commit_tree(&dir, &second_tree, Some(&first), T0 + 60);
     let ours = native().commit_files(&location(&dir), &second, None).unwrap();
-    let git_files = oracle().commit_files(&location(&dir), &second, None).unwrap();
+    let git_files = oracle::commit_files(&dir, &second, None).unwrap();
     assert_eq!(shown(&ours), shown(&git_files));
     assert!(ours.iter().filter(|f| f.code == 'R').count() == 2, "{:?}", shown(&ours));
     // only the mode bits differ (100664 to 100644, the same blob): nothing is listed, as Git lists nothing
     let third_tree = mktree(&dir, &[old_src, entry("100644", &three, "legacy")]);
     let third = commit_tree(&dir, &third_tree, Some(&first), T0 + 120);
     let ours = native().commit_files(&location(&dir), &third, None).unwrap();
-    let git_files = oracle().commit_files(&location(&dir), &third, None).unwrap();
+    let git_files = oracle::commit_files(&dir, &third, None).unwrap();
     assert_eq!(shown(&ours), shown(&git_files));
     assert!(ours.is_empty(), "{:?}", shown(&ours));
 }

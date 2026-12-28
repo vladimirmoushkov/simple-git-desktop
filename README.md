@@ -8,7 +8,7 @@
 Windows x64 · macOS on Apple silicon · Linux x64</p>
 
 <p align="center">
-  <a href="https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1.build.4"><b>Download RC1+BUILD004</b></a> ·
+  <a href="https://github.com/vladimirmoushkov/simple-git-desktop/releases"><b>Download</b></a> ·
   <a href="#performance">Performance</a> ·
   <a href="#features">Features</a> ·
   <a href="#how-to-install">Install</a> ·
@@ -21,6 +21,9 @@ Simple Git Desktop is a **native Git client that puts actions next to the work t
 Click a changed line number to stage it. Click it in **Staged** to unstage it.
 The commit button names the branch that will receive your changes.
 The sync button offers **Fetch**, **Pull**, **Push** or **Publish**, depending on the state of that branch.
+
+**Git does not have to be installed.** The app reads and writes repositories with its own built-in engine and follows
+your Git configuration.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/changes-dark.png">
@@ -45,54 +48,9 @@ the reference for an individual cherry-pick.
 
 ## Performance
 
-**150 ms to the first diff. 14 ms to open another changed file. 54 MiB of private memory.**
-Those are medians for the original 1.0 RC1 on Windows. The same tasks in GitHub Desktop 3.7.1
-measured 1,539 ms, 147 ms and 383 MiB.
+Speed: to be filled in after the measurements.
 
-![Launch to first diff on a 20,000-commit repository. RC1 took 150.1 ms, 0.34.3 took 651.7 ms and GitHub Desktop took 1,539.3 ms.](docs/images/first-diff.svg)
-
-**How we measured.** We ran the released Windows apps on generated repositories. Each repository
-had its own Windows VM. All three apps used the same checkout on that VM for 12 rounds, rotating
-which went first. We discarded a warm-up round and started a fresh process for every measured run.
-
-The launch timer starts before the process opens and stops at the first diff rows. For file selection,
-we timed the same 11 files per round. Simple Git Desktop reports when it presents a frame. For GitHub
-Desktop, a local observer estimates that point from the rendered rows and the next animation frame.
-We summed private memory across each app’s processes about half a second after the first diff.
-
-| Median on Windows | 1.0 RC1 | 0.34.3 | GitHub Desktop 3.7.1 |
-| --- | ---: | ---: | ---: |
-| Launch to first diff, 20,000 commits | **150.1 ms** | 651.7 ms | 1,539.3 ms |
-| Open History and see the first commit | **14.7 ms** | 41.4 ms | 57.2 ms |
-| Select a file and see its first diff rows | **14.0 ms** | 43.4 ms | 146.7 ms |
-| Launch to first diff, 1 million commits | **293.2 ms** | 680.4 ms | 2,363.4 ms |
-| Open a 30,000-line rewrite | **114.5 ms** | 155.7 ms | 601.1 ms |
-| Refresh an unchanged checkout | **33.6 ms** | 35.3 ms | — |
-| Private memory, 20,000 commits | **53.7 MiB** | 134.1 MiB | 382.9 MiB |
-| Private memory, 1 million commits | **67.8 MiB** | 164.9 MiB | 382.2 MiB |
-
-The launch tests open a small README edit. The 30,000-line rewrite is a separate History action.
-The dash marks an F5 refresh for which we had no equivalent GitHub Desktop measurement.
-
-**Where results varied.** RC1 refreshed 5% faster than 0.34.3 in this run, below our 25% goal.
-On [another machine](docs/perf/GPUI.md#six-series-release-comparison), RC1 still started faster but
-took longer than 0.34.3 to refresh and open the large rewrite. The table covers the original RC1,
-before the maintenance builds.
-
-[Full results and method](docs/perf/GPUI.md) · [840 measurements](docs/perf/desktop-rc1.csv) ·
-[Benchmark run](https://github.com/vladimirmoushkov/simple-git-desktop/actions/runs/49129710140) ·
-[Reproduce the comparison](tools/desktop-comparison/README.md)
-
-<details>
-<summary><strong>How the app stays responsive</strong></summary>
-
-- Rust and GPUI draw only visible diff rows. Long lines use a character index and render in chunks.
-- Workers read Git data, prepare patches and apply changes. Selecting another file retires previous reads.
-- History and comparisons reuse bounded caches. Syntax colors can appear after the first lines are visible.
-- Returning to an unchanged checkout can skip Git processes. F5 asks for a fresh read. Submodule details load separately.
-- Status, History, branches and the other lists are read in-process (libgit2 and the app's own code); the app starts no Git program for them. There is no **Speed up Git** switch any more: the app does not use Git's file monitor or untracked-file cache, and what you set up for other Git tools is left alone ([details](docs/INSTALL.md#faster-on-large-repositories)).
-
-</details>
+[Earlier measurements and method](docs/perf/GPUI.md)
 
 ## Features
 
@@ -140,7 +98,7 @@ files when needed.
 
 If a line has changed since you viewed it, refresh and select it again. Turn off **Ignore whitespace changes** to
 stage by line. Binary files, symlinks, conflicts, filtered files such as Git LFS objects, and submodule pointers use
-whole-file actions. Git writes the index, preserving the file's line endings and encoding.
+whole-file actions. Staging preserves the file's line endings and encoding.
 
 ### Read and search a diff
 
@@ -159,7 +117,7 @@ Fish, Vim, CSV and LaTeX use lightweight lexical highlighting.
 ### History, conflicts and submodules
 
 **History** marks unpushed commits. Search by ID or message, filter changed files, compare a merge with any parent,
-copy the commit ID or message, or show the commit in a terminal. Select consecutive commits to squash them when
+copy the commit ID, message or details. Select consecutive commits to squash them when
 eligible.
 
 <picture>
@@ -168,8 +126,10 @@ eligible.
 </picture>
 
 **Cherry-pick** from another branch's history. See which commits your branch lacks, select one or several, and apply
-them oldest first. By default Git records the source commit with `-x`. If Git stops, inspect the conflict, choose a
+them oldest first. By default the source commit is recorded, as `git cherry-pick -x` does. If it stops on a conflict, look at it, choose a
 side or edit the file, mark it resolved, then continue, skip the commit or abort.
+
+**A merge** that stops can be finished with **Commit** or aborted. Before it aborts, the app lists what would be lost.
 
 **Submodules** show whether the checked-out commit moved or files changed inside. Inspect commits between the
 recorded and checked-out versions. Initialize one or all, update to the recorded revision, pull the latest revision,
@@ -193,8 +153,10 @@ Progress, cancellation and error details appear above the comparison. You can ca
 to do so. Local writes finish once started. A cancelled clone preserves unrelated destination files. If a
 cancelled submodule add leaves files to inspect, open **Details** before retrying.
 
-Choose Git defaults, Git Credential Manager, an OpenSSH key or agent, or Plink with Pageant for a remote.
-The GitHub accounts dialog manages accounts through Git Credential Manager. Git's helpers handle credentials.
+Choose how each remote signs in: automatically, HTTPS with an account name, SSH with a private key file, or SSH with
+an agent. When a server needs something, the app asks: a user name and password or token, a key's passphrase, whether
+to trust an unknown SSH server or a certificate, or your Windows account. Saved sign-ins of Git Credential Manager are
+read; the **GitHub accounts** dialog lists them. Git LFS files are downloaded and uploaded by the app.
 Commit identities are configured separately. [Authentication design](docs/AUTH-DESIGN.md)
 
 ### Appearance and shortcuts
@@ -240,7 +202,7 @@ Both apps support [worktrees](https://docs.github.com/en/desktop/making-changes-
 and [partial commits](https://docs.github.com/en/desktop/making-changes-in-a-branch/committing-and-reviewing-changes-to-your-project-in-github-desktop).
 The difference is easiest to see when you switch between a terminal and a graphical client.
 
-| Workflow | Simple Git Desktop 1.0 RC1 | GitHub Desktop |
+| Workflow | Simple Git Desktop | GitHub Desktop |
 | --- | --- | --- |
 | Prepare a commit | Click a line number to update Git’s index immediately. Check the same change with `git diff --cached`. | Choose the lines to include in a commit in Changes. |
 | Review a diff | Unified, split or stacked, with staged lines marked in the gutter. | [Unified or split](https://docs.github.com/en/desktop/making-changes-in-a-branch/committing-and-reviewing-changes-to-your-project-in-github-desktop#choosing-how-to-display-diffs), with included lines highlighted. |
@@ -251,24 +213,23 @@ The difference is easiest to see when you switch between a terminal and a graphi
 
 ## How to install
 
-**RC1+BUILD004** extends the Windows drag and double-click area to both rows of the dark header,
-including the checkout path. Buttons keep their own actions. [See all fixes](CHANGELOG.md).
-
-1. Nothing else to install: the app reads and writes repositories itself, so it needs no Git installation, and the Rust packages require no .NET runtime. One exception: repository hooks on Windows need Git for Windows, because they are shell scripts that run with its `sh`.
-2. Choose a package below for **[1.0 RC1+BUILD004](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1.build.4)**. Prefer a stable release? Get [0.34.3](https://github.com/vladimirmoushkov/simple-git-desktop/releases/latest) or the [Microsoft Store edition](https://apps.microsoft.com/detail/9P031ZHR6D4R).
-3. [Verify the checksum](docs/INSTALL.md#verify-a-download), close the old app and install or extract the package. Settings, repositories, identities and drafts carry over from 0.34.3.
+1. Nothing else to install: the app reads and writes repositories itself. Hooks, signed commits and some SSH settings
+   use [other programs](docs/INSTALL.md#other-programs-the-app-can-use).
+2. Choose a package from [the releases](https://github.com/vladimirmoushkov/simple-git-desktop/releases). The
+   [Microsoft Store edition](https://apps.microsoft.com/detail/9P031ZHR6D4R) updates itself.
+3. [Verify the checksum](docs/INSTALL.md#verify-a-download), close the old app and install or extract the package.
+   Settings, repositories, identities and drafts carry over from 0.34.3.
 
 | Platform | Installer | Portable |
 | --- | --- | --- |
-| Windows 10 or 11, x64 | [Per-user MSI](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.4/SimpleGitDesktop-1.0.0-rc.1.build.4-win-x64.msi) | [ZIP](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.4/SimpleGitDesktop-1.0.0-rc.1.build.4-win-x64.zip) |
-| macOS 14 or newer, Apple silicon | [DMG](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.4/SimpleGitDesktop-1.0.0-rc.1.build.4-osx-arm64.dmg) | [ZIP](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.4/SimpleGitDesktop-1.0.0-rc.1.build.4-osx-arm64.zip) |
-| Debian 12+ or Ubuntu 24.04+, x64 | [DEB](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.4/simple-git-desktop_1.0.0.rc.1.build.4_amd64.deb) | [tar.gz](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.4/SimpleGitDesktop-1.0.0-rc.1.build.4-linux-x64.tar.gz) |
-| Fedora, x64 | [RPM](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.4/simple-git-desktop-1.0.0.rc.1.build.4-1.x86_64.rpm) | [tar.gz](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.4/SimpleGitDesktop-1.0.0-rc.1.build.4-linux-x64.tar.gz) |
-| Arch Linux, x64 | [pkg.tar.zst](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.4/simple-git-desktop-1.0.0rc.1.build.4-1-x86_64.pkg.tar.zst) | [tar.gz](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.4/SimpleGitDesktop-1.0.0-rc.1.build.4-linux-x64.tar.gz) |
+| Windows 10 or 11, x64 | `.msi`, per user | `.zip` |
+| macOS 14 or newer, Apple silicon | `.dmg` | `.zip` |
+| Debian 12+ or Ubuntu 24.04+, x64 | `.deb` | `.tar.gz` |
+| Fedora, x64 | `.rpm` | `.tar.gz` |
+| Arch Linux, x64 | `.pkg.tar.zst` | `.tar.gz` |
 
-These pre-release downloads lack trusted publisher signatures. See the [installation guide](docs/INSTALL.md)
-for Windows SmartScreen and macOS Gatekeeper instructions. [SHA256SUMS](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.4/SHA256SUMS) ·
-[What changed in BUILD004](CHANGELOG.md) · [Original RC1](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1)
+Pre-release downloads lack trusted publisher signatures. See the [installation guide](docs/INSTALL.md) for Windows
+SmartScreen and macOS Gatekeeper instructions.
 
 **On first launch**, choose **Add existing** for a checkout on disk, **Clone** for a remote repository
 or **Initialize** for a new project.
@@ -290,8 +251,8 @@ or **Initialize** for a new project.
 
 ### Build and test
 
-Use the [pinned Rust toolchain](rust-toolchain.toml), Git and the [native build prerequisites](docs/RUST.md#commands).
-The default branch contains the Rust edition. The release tag is `v1.0.0-rc.1.build.4`.
+Use the [pinned Rust toolchain](rust-toolchain.toml), Git (for the sources and the tests) and the
+[native build prerequisites](docs/RUST.md#commands). The default branch contains the Rust edition.
 
 ```sh
 git clone https://github.com/vladimirmoushkov/simple-git-desktop.git

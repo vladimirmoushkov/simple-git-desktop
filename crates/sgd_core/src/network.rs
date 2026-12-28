@@ -36,6 +36,15 @@ fn refuse_a_place_that_is_not_text(path: &Path) -> Result<()> {
     ))
 }
 
+/// What to say about an http address that carries a password, or (`password` false) a query: neither is kept in a remote.
+pub fn address_with_a_secret(password: bool) -> &'static str {
+    if password {
+        "Leave the password out of the address. The app asks for it when the server does."
+    } else {
+        "Leave everything from \"?\" on out of the address."
+    }
+}
+
 /// Plain or with progress: the two C# overload families share their steps.
 #[derive(Clone, Copy)]
 enum Flavour<'a> {
@@ -253,7 +262,7 @@ impl Git {
     }
 
     /// The same, and says what the person has to know after it: large files that were pushed without their content, as
-    /// `lfs.allowincompletepush` allows.
+    /// `lfs.allowincompletepush` allows, and what this repository could not note of the push.
     pub fn push_noticing(
         &self,
         location: &RepositoryLocation,
@@ -283,14 +292,14 @@ impl Git {
         let first_remote = first_remote.map(|name| self.remote_name(location, name, false));
         let first_remote = first_remote.as_deref();
         // (outside of what is repeated, so that nothing is asked or sent twice)
-        let uploads = crate::lfs::upload::Uploads::default();
+        let notes = crate::network_push_notes::PushNotes::default();
         crate::network_retry::repeating(cancel, progress, |progress| {
             let flavour = flavour.reporting(progress);
-            crate::lfs::upload::rounds(self, location, progress, cancel, &uploads, || {
-                self.push_once(location, branch, first_remote, flavour, cancel, authentication, &uploads)
+            crate::lfs::upload::rounds(self, location, progress, cancel, &notes.uploads, || {
+                self.push_once(location, branch, first_remote, flavour, cancel, authentication, &notes)
             })
         })?;
-        Ok(uploads.notices())
+        Ok(notes.lines())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -302,7 +311,7 @@ impl Git {
         flavour: Flavour,
         cancel: &Cancel,
         authentication: Option<&AuthenticationProfiles>,
-        uploads: &crate::lfs::upload::Uploads,
+        notes: &crate::network_push_notes::PushNotes,
     ) -> Result<()> {
         let (progress, lock_cancel) = match flavour {
             Flavour::Tracked(progress) => (progress, Some(cancel)),
@@ -316,7 +325,7 @@ impl Git {
             None,
             || {
                 if self.is_native() {
-                    return self.native_push(location, branch, first_remote, cancel, progress, authentication, uploads);
+                    return self.native_push(location, branch, first_remote, cancel, progress, authentication, notes);
                 }
                 let directory = require_worktree(location)?;
                 let tracked = matches!(flavour, Flavour::Tracked(_));
@@ -370,7 +379,7 @@ impl Git {
     }
 
     /// The same, and says what the person has to know after it: large files that were pushed without their content, as
-    /// `lfs.allowincompletepush` allows.
+    /// `lfs.allowincompletepush` allows, and what this repository could not note of the push.
     pub fn rewrite_remote_noticing(
         &self,
         location: &RepositoryLocation,
@@ -379,20 +388,13 @@ impl Git {
         cancel: &Cancel,
         authentication: Option<&GitAuthentication>,
     ) -> Result<Vec<String>> {
-        let uploads = crate::lfs::upload::Uploads::default();
+        let notes = crate::network_push_notes::PushNotes::default();
         crate::network_retry::repeating(cancel, progress, |progress| {
-            crate::lfs::upload::rounds(self, location, progress, cancel, &uploads, || {
+            crate::lfs::upload::rounds(self, location, progress, cancel, &notes.uploads, || {
                 self.in_write_lock_with_progress(location, WriteKind::RewriteRemote, cancel, progress, None, || {
                     cancel.check()?;
                     if self.is_native() {
-                        return self.native_rewrite_remote(
-                            location,
-                            rewrite,
-                            progress,
-                            cancel,
-                            authentication,
-                            &uploads,
-                        );
+                        return self.native_rewrite_remote(location, rewrite, progress, cancel, authentication, &notes);
                     }
                     let directory = self.verify_remote_rewrite(location, rewrite)?;
                     cancel.check()?;
@@ -418,7 +420,7 @@ impl Git {
                 })
             })
         })?;
-        Ok(uploads.notices())
+        Ok(notes.lines())
     }
 
     /// One command of a network operation: tracked (progress, phase-aware cancellation) or plain (`RunMutationAsync`).
@@ -614,7 +616,7 @@ impl Git {
             && matches!(url.scheme.as_str(), "http" | "https")
             && (url.user_info.contains(':') || !url.query.is_empty())
         {
-            return Err(invalid_argument("Enter the repository URL and sign in through Git Credential Manager."));
+            return Err(invalid_argument(address_with_a_secret(url.user_info.contains(':'))));
         }
         let path = full_path(directory);
         let parent = path.parent().ok_or_else(|| invalid_argument("Choose a parent folder."))?.to_path_buf();

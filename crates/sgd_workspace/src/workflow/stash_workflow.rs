@@ -181,6 +181,8 @@ impl StashWorkflow {
     pub const FILE_LIST_CACHE_BYTES: i64 = 8 * 1024 * 1024;
     pub const LIST_PLACEHOLDER: &'static str = "Open a stash to see its changes";
     pub const FILE_PLACEHOLDER: &'static str = "Select a file from this stash";
+    /// What the tooltip of a submodule's row adds when `git stash show` has no such row.
+    pub const HIDDEN_TOOLTIP: &'static str = "Git leaves this submodule out of its own lists, because a setting says to ignore it (ignore = all, or diff.ignoreSubmodules). The change is in the stash all the same.";
 
     pub fn new(
         operations: Entity<OperationTracker>,
@@ -448,11 +450,16 @@ impl StashWorkflow {
         self.is_loading_files
     }
 
-    /// "3 changed files".
+    /// "3 changed files", and "1 submodule hidden by Git" for the submodules that Git's own list of the stash leaves out.
     pub fn files_summary(&self) -> String {
-        match self.files.len() {
+        let summary = match self.files.len() {
             1 => "1 changed file".to_string(),
             count => format!("{} changed files", crate::workflow::group(count)),
+        };
+        match self.stash_files.iter().filter(|file| file.hidden_by_git).count() {
+            0 => summary,
+            1 => format!("{summary} · 1 submodule hidden by Git"),
+            hidden => format!("{summary} · {} submodules hidden by Git", crate::workflow::group(hidden)),
         }
     }
 
@@ -528,7 +535,10 @@ impl StashWorkflow {
                     None => this.files_cancelled(cx),
                     Some(Err(error)) => this.files_failed(&error, cx),
                     Some(Ok(files)) => {
-                        this.file_cache.set(key, files.clone());
+                        // (whether Git hides a submodule can change under the same stash)
+                        if !files.iter().any(|file| file.is_submodule) {
+                            this.file_cache.set(key, files.clone());
+                        }
                         if this.shown.as_ref().is_some_and(|shown| shown.entry.id == item.entry.id) {
                             this.apply_files(files, cx);
                         }
@@ -581,11 +591,15 @@ impl StashWorkflow {
         let items: Vec<Arc<FileItem>> = files
             .iter()
             .map(|file| {
-                Arc::new(FileItem::from_commit_file(&CommitFile {
+                let mut item = FileItem::from_commit_file(&CommitFile {
                     path: file.path.clone(),
                     old_path: file.old_path.clone(),
                     code: file.code,
-                }))
+                });
+                if file.hidden_by_git {
+                    item.tooltip = format!("{}\n{}", item.tooltip, Self::HIDDEN_TOOLTIP).into();
+                }
+                Arc::new(item)
             })
             .collect();
         let empty = items.is_empty();

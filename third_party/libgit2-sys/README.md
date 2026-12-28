@@ -30260,6 +30260,83 @@ index d2f95a75c..ce2cb321a 100644
  
 ```
 
+### 127. indexer.c and util/filebuf.c (a file is closed once, whatever failed)
+
+A file's number belongs to the process, not to the file: as soon as it is closed, the next file that any thread opens can get it. So a
+number that was given to `close` must never be given to it again, also when the first call says that it failed: on Linux, macOS and
+Windows the file is closed then, too. (An error of `close` is one of writing: "no space", "quota exceeded" on a network disk.)
+
+| place | what fails | before | now |
+|---|---|---|---|
+| `git_indexer_commit` | closing the pack that was received or written | the number stayed in `idx->pack->mwf.fd`, and `git_indexer_free` closed it once more: of another thread, if that had opened a file in between | the number is taken out before the call |
+| `git_filebuf_commit` | flushing the file (`core.fsync`) | `fd_is_open` was false already, and the file stayed open until the program ended. On Windows the lock file could not be deleted then | it is false from the closing on, and `git_filebuf_cleanup` closes the file |
+
+The other places that look at the answer of `p_close` forget the number at once: `git_futils_writebuffer_fsync`, `cp_by_fd`, `write_promisor`,
+`checkout_stream_close`, `create_empty_file`, `create_new_reflog_file`, `git_fs_path_supports_symlinks`.
+
+Tests (Linux): `cargo test -p sgd_core --test close_errors`. Every operation there in which the closing of one file fails, each in turn, counts
+the numbers that are closed without being open; `a_file_whose_flush_fails_is_closed` looks for files that stay open.
+
+```diff
+diff --git a/libgit2/src/libgit2/indexer.c b/libgit2/src/libgit2/indexer.c
+--- a/libgit2/src/libgit2/indexer.c
++++ b/libgit2/src/libgit2/indexer.c
+@@ -1647,7 +1647,7 @@
+ 	git_filebuf index_file = {0};
+ 	void *packfile_trailer;
+ 	size_t checksum_size;
+-	int filebuf_hash;
++	int filebuf_hash, pack_fd;
+ 	bool mismatch;
+ 
+ 	if (!idx->parsed_header) {
+@@ -1829,14 +1829,20 @@
+ 		goto on_error;
+ 	}
+ 
+-	/* We need to close the descriptor here so Windows doesn't choke on commit_at */
+-	if (p_close(idx->pack->mwf.fd) < 0) {
++	/*
++	 * We need to close the descriptor here so Windows doesn't choke on commit_at
++	 *
++	 * Simple Git Desktop: README.md, patch 127 (it is gone when the close
++	 * fails, too, and git_indexer_free must not close the number again)
++	 */
++	pack_fd = idx->pack->mwf.fd;
++	idx->pack->mwf.fd = -1;
++
++	if (p_close(pack_fd) < 0) {
+ 		git_error_set(GIT_ERROR_OS, "failed to close packfile");
+ 		goto on_error;
+ 	}
+ 
+-	idx->pack->mwf.fd = -1;
+-
+ 	if (index_path(&filename, idx, ".pack") < 0)
+ 		goto on_error;
+ 
+diff --git a/libgit2/src/util/filebuf.c b/libgit2/src/util/filebuf.c
+--- a/libgit2/src/util/filebuf.c
++++ b/libgit2/src/util/filebuf.c
+@@ -466,13 +466,14 @@
+ 	if (verify_last_error(file) < 0)
+ 		goto on_error;
+ 
+-	file->fd_is_open = false;
+-
+ 	if ((file->fsync_how & P_FSYNC_HOW_FILE) && p_fsync_how(file->fd, file->fsync_how) < 0) {
+ 		git_error_set(GIT_ERROR_OS, "failed to fsync '%s'", file->path_lock);
+ 		goto on_error;
+ 	}
+ 
++	/* Simple Git Desktop: README.md, patch 127 (after the flush: when that fails, git_filebuf_cleanup closes the file) */
++	file->fd_is_open = false;
++
+ 	if (p_close(file->fd) < 0) {
+ 		git_error_set(GIT_ERROR_OS, "failed to close file at '%s'", file->path_lock);
+ 		goto on_error;
+```
+
 ## Upgrading libgit2-sys
 
 1. Find the new version (`cargo update -p libgit2-sys --precise <version>` with the `[patch]` line commented out

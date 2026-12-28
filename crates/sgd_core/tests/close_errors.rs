@@ -8,6 +8,8 @@
 //! `every_written_file_is_closed_with_its_error` runs each write of the engine again and again, with the first such file
 //! failing, then the second, until all had their turn. The outcome must name the reason every time, except for `UNTOLD`, and
 //! what a person had is there, before and after the next try.
+//!
+//! No file is closed twice, whatever failed: by then the number can be that of a file which another thread has opened.
 
 #![cfg(target_os = "linux")]
 
@@ -71,6 +73,11 @@ static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
 /// Off: a flushed file fails at its close like any other, as if it had not been flushed.
 static FLUSHES_COUNT: AtomicBool = AtomicBool::new(true);
 static TURN: Mutex<()> = Mutex::new(());
+/// How often a descriptor was closed that was not open.
+static CLOSED_AGAIN: AtomicUsize = AtomicUsize::new(0);
+/// The flushes of written files, and which of them fails, counted from 0.
+static FLUSHES: AtomicUsize = AtomicUsize::new(0);
+static FLUSH_THAT_FAILS: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 fn turn() -> MutexGuard<'static, ()> {
     TURN.lock().unwrap_or_else(PoisonError::into_inner)
@@ -95,6 +102,11 @@ unsafe extern "C" fn fsync(fd: c_int) -> c_int {
         && FLUSHES_COUNT.load(Ordering::Relaxed)
         && let Some((_, metadata)) = written(fd, &watch.below)
     {
+        if FLUSHES.fetch_add(1, Ordering::Relaxed) == FLUSH_THAT_FAILS.load(Ordering::Relaxed) {
+            // SAFETY: errno is this thread's. (5: EIO)
+            unsafe { *__errno_location() = 5 };
+            return -1;
+        }
         watch.flushed.insert((metadata.dev(), metadata.ino()));
     }
     // SAFETY: the system's own function, with the caller's descriptor.
@@ -122,6 +134,10 @@ unsafe extern "C" fn close(fd: c_int) -> c_int {
     // SAFETY: the system's own function, with the caller's descriptor; errno is this thread's.
     unsafe {
         let closed = real(c"close")(fd);
+        // (9: EBADF; -1 is no file)
+        if closed < 0 && fd >= 0 && *__errno_location() == 9 {
+            CLOSED_AGAIN.fetch_add(1, Ordering::Relaxed);
+        }
         if fails {
             *__errno_location() = 28;
             return -1;
@@ -137,6 +153,8 @@ fn with_failing<T>(below: &Path, fails: usize, operation: impl FnOnce() -> T) ->
     *WATCH.lock().unwrap() = Some(watch);
     let result = operation();
     let watch = WATCH.lock().unwrap().take().unwrap();
+    let again = CLOSED_AGAIN.swap(0, Ordering::Relaxed);
+    assert_eq!(again, 0, "closed twice after {:?} failed", watch.failed);
     (result, watch.failed)
 }
 
@@ -532,6 +550,57 @@ fn a_clone_that_cannot_write_where_its_history_begins_fails() {
     }
     FLUSHES_COUNT.store(true, Ordering::Relaxed);
     assert!(found, "the clone wrote .git/shallow");
+}
+
+/// A file that cannot be flushed is closed all the same. (On Windows one that stays open cannot be deleted either.)
+#[test]
+fn a_file_whose_flush_fails_is_closed() {
+    let _turn = turn();
+    let sandbox = Sandbox::new("close-errors-flush");
+    let checkout = repository(&sandbox);
+    run(&checkout, &["config", "core.fsync", "all"]);
+    // (a clone of a path copies the files, and this one receives a pack)
+    let source = format!("file://{}", sandbox.path(&["remote.git"]).display());
+    let below = sandbox.root.canonicalize().unwrap();
+    let git = engine();
+    for name in ["clone", "commit"] {
+        let (mut failed, mut refused) = (0, 0);
+        for fails in 0.. {
+            FLUSHES.store(0, Ordering::Relaxed);
+            FLUSH_THAT_FAILS.store(fails, Ordering::Relaxed);
+            let (answer, _) = with_failing(&sandbox.root, usize::MAX, || match name {
+                "clone" => {
+                    let target = sandbox.path(&[&format!("cloned{fails}")]);
+                    said(git.clone_repository(&source, &target, &Cancel::new(), None))
+                }
+                _ => {
+                    sandbox.write(&checkout, "a.txt", &format!("{fails}\n"));
+                    let here = open(&git, &checkout);
+                    let changes = git.status(&here).unwrap().changes;
+                    said(
+                        git.stage(&here, &changes)
+                            .and_then(|()| git.commit(&here, "more", None, None, &Cancel::new()).map(drop)),
+                    )
+                }
+            });
+            FLUSH_THAT_FAILS.store(usize::MAX, Ordering::Relaxed);
+            let left: Vec<PathBuf> = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter_map(|entry| entry.file_name().to_string_lossy().parse().ok())
+                .filter_map(|fd| written(fd, &below).map(|(path, _)| path))
+                .collect();
+            assert!(left.is_empty(), "{name}, flush {fails}: still open: {left:?}: {answer}");
+            if FLUSHES.load(Ordering::Relaxed) <= fails {
+                assert!(answer.starts_with("ok"), "{name}: {answer}");
+                break;
+            }
+            failed += 1;
+            refused += usize::from(answer.starts_with("error"));
+        }
+        println!("{name}: {failed} flushes, refused {refused}");
+        assert!(refused > 0, "{name}: {failed}");
+    }
 }
 
 /// libgit2 copies the objects of a local clone. When it may link (`Local`) and cannot, as between two file systems, it

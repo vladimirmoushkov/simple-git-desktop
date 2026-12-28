@@ -1647,7 +1647,7 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
 	git_filebuf index_file = {0};
 	void *packfile_trailer;
 	size_t checksum_size;
-	int filebuf_hash;
+	int filebuf_hash, pack_fd;
 	bool mismatch;
 
 	if (!idx->parsed_header) {
@@ -1829,13 +1829,19 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
 		goto on_error;
 	}
 
-	/* We need to close the descriptor here so Windows doesn't choke on commit_at */
-	if (p_close(idx->pack->mwf.fd) < 0) {
+	/*
+	 * We need to close the descriptor here so Windows doesn't choke on commit_at
+	 *
+	 * Simple Git Desktop: README.md, patch 127 (it is gone when the close
+	 * fails, too, and git_indexer_free must not close the number again)
+	 */
+	pack_fd = idx->pack->mwf.fd;
+	idx->pack->mwf.fd = -1;
+
+	if (p_close(pack_fd) < 0) {
 		git_error_set(GIT_ERROR_OS, "failed to close packfile");
 		goto on_error;
 	}
-
-	idx->pack->mwf.fd = -1;
 
 	if (index_path(&filename, idx, ".pack") < 0)
 		goto on_error;

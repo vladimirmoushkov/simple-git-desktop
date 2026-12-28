@@ -466,12 +466,13 @@ int git_filebuf_commit(git_filebuf *file)
 	if (verify_last_error(file) < 0)
 		goto on_error;
 
-	file->fd_is_open = false;
-
 	if ((file->fsync_how & P_FSYNC_HOW_FILE) && p_fsync_how(file->fd, file->fsync_how) < 0) {
 		git_error_set(GIT_ERROR_OS, "failed to fsync '%s'", file->path_lock);
 		goto on_error;
 	}
+
+	/* Simple Git Desktop: README.md, patch 127 (after the flush: when that fails, git_filebuf_cleanup closes the file) */
+	file->fd_is_open = false;
 
 	if (p_close(file->fd) < 0) {
 		git_error_set(GIT_ERROR_OS, "failed to close file at '%s'", file->path_lock);

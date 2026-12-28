@@ -147,6 +147,8 @@ typedef struct {
 	volatile LONG reports;
 	volatile LONG sending_request_reached;
 	volatile LONG another_certificate;
+	/* (the trial: an answer is awaited; what WinHTTP reports then is printed) */
+	volatile LONG awaits;
 	/*
 	 * The certificate accepted for this request so far (DER), kept until the request has been answered: WinHTTP
 	 * sends the later legs of an NTLM or Digest exchange, and resends after a 401, after WinHttpReceiveResponse, and
@@ -643,7 +645,17 @@ static int winhttp_receive_response(winhttp_stream *s)
 	if ((error = winhttp_begin(s)) < 0)
 		return error;
 
-	return winhttp_wait(s, WinHttpReceiveResponse(s->request, 0), true);
+	InterlockedExchange(&s->exchange->awaits, 1);
+	error = winhttp_wait(s, WinHttpReceiveResponse(s->request, 0), true);
+	{
+		DWORD last = GetLastError();
+
+		InterlockedExchange(&s->exchange->awaits, 0);
+		fprintf(stderr, "EVIDENCE|winhttp|request %p|ended %d, error %lu|at %lu ms\n",
+			(void *)s->exchange, error, (unsigned long)last, (unsigned long)GetTickCount());
+		SetLastError(last);
+	}
+	return error;
 }
 
 /*
@@ -1326,6 +1338,10 @@ static void CALLBACK winhttp_status(
 		return;
 
 	InterlockedIncrement(&x->reports);
+
+	if (x->awaits)
+		fprintf(stderr, "EVIDENCE|winhttp|request %p|status %08lx|at %lu ms\n",
+			(void *)x, (unsigned long)code, (unsigned long)GetTickCount());
 
 	switch (code) {
 		case WINHTTP_CALLBACK_STATUS_SECURE_FAILURE:

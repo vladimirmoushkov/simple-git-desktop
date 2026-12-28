@@ -244,7 +244,6 @@
 - When a branch or tag was renamed on the server so that only its capitals changed (`Topic` to `topic`), a fetch that prunes no longer loses it on Windows and macOS. The remote branch was missing until the next fetch, or, in a folder (`Feature/x`), every fetch failed. A repository in that state is put right by the next fetch.
 - A fetch that prunes no longer deletes a remote branch that another program has updated in the meantime.
 - With a `reference-transaction` hook, two branches on the server whose names differ only in capitals no longer stop the whole fetch where capitals do not count: only the name that cannot be kept is left out, and the notice names it. The same with a branch whose name cannot be a file, such as `aux` on Windows.
-- With a `reference-transaction` hook, a fetch that had written every branch when you pressed Cancel said that it was cancelled. It is shown as done now. A pull is still cancelled then, before it changes your branch or a file.
 - In a repository that is set to ignore capitals (`core.ignorecase`), a conflicted file beside another one whose name differs only in capitals is listed once, and changes to the other one are no longer left out without a word: it is named as a file that could not be compared.
 - Adding a submodule in a folder that the repository has in other capitals is refused before anything is downloaded, with the path to use.
 - An interrupted download of a large file could start again from the beginning instead of going on, when another program was being started at the same moment.

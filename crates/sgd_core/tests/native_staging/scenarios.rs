@@ -1,4 +1,4 @@
-//! One scenario per kind of path or setting the lead's list names, each against plain Git commands.
+//! One scenario per kind of path or setting the lead's list names, each against Git's command route.
 
 use crate::compare::*;
 use crate::support::*;

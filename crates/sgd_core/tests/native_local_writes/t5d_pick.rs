@@ -432,7 +432,8 @@ fn several_commits_without_committing_are_staged_one_after_the_other() {
                     });
                     let options = CherryPickOptions { record_origin: origin, no_commit: true, mainline: None };
                     let case = format!("{what}, -x {origin}, {before}, {then}");
-                    // (a plain `git cherry-pick`, whose stop stays as Git leaves it: nothing quits its sequence)
+                    // Git itself is asked, not the command route: that takes "no commit was made" for "nothing was done", and
+                    // quits the sequence of a stop
                     let mut args = vec!["cherry-pick", "--no-commit"];
                     args.extend(origin.then_some("-x"));
                     args.extend(ids);

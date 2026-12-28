@@ -144,7 +144,7 @@ fn a_file_both_sides_add_with_two_modes_is_gits_conflict() {
     }
 }
 
-/// The same for a stash that holds the file: the conflict is written as Git writes it.
+/// The same for a stash that holds the file: the conflict is written as the command route does it.
 #[cfg(unix)]
 #[test]
 fn a_stash_with_a_file_added_with_another_mode_is_gits_conflict() {

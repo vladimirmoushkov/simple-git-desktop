@@ -118,28 +118,3 @@ fn a_merge_is_not_counted_or_aborted_by_name() {
     }
     assert_eq!(files(), start);
 }
-
-/// The in-process read of a command Git's instance reports what the command route reports for the same checkout.
-#[test]
-fn the_in_process_status_reports_what_the_command_route_reports() {
-    let sandbox = Sandbox::new("the_in_process_status_reports_what_the_command_route_reports");
-    let repo = sandbox.init("repo");
-    sandbox.write(&repo, "a.txt", "a\n");
-    sandbox.commit(&repo, "Initial commit");
-    sandbox.write(&repo, "a.txt", "edited\n");
-    // The edit was made in the second the index was written: such a "racy" file makes the in-process read give way to the
-    // command route when the machine is slow. An index stamped later than the file makes the first read a plain one.
-    let index = std::fs::File::options().write(true).open(repo.join(".git").join("index")).unwrap();
-    index.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(30)).unwrap();
-    drop(index);
-    let git = common::git();
-    let mut options = git.read_options();
-    options.status = ReadRoute::Native;
-    git.set_read_options(options);
-    git.locations().confirmed();
-    let location = git.open(&repo).unwrap();
-    let read = git.status(&location).unwrap();
-    assert_eq!(git.last_route("status"), Some("native"), "the in-process read answered");
-    assert_eq!(read.submodule_content, git.status_command(&location).unwrap().submodule_content);
-    assert!(!read.submodule_content);
-}

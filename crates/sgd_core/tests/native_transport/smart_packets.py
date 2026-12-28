@@ -7,7 +7,7 @@ run to run, so a place in an answer has to be looked for in the packets.
 KINDS = {b"\1": "pack or report", b"\2": "message", b"\3": "error"}
 # inside: in the first packet of the pack, after its first byte; after: when that packet is whole; before: when the packets
 # before it are whole; further: one byte after that
-PLACES = ["inside", "after", "before", "further"]
+PLACES = ["inside", "after", "before", "further", "half"]
 
 
 def size_of(head):
@@ -45,6 +45,8 @@ def packets(answer):
 
 def byte_to_stop_at(answer, place):
     """The byte of a whole answer that is `place`."""
+    if place == "half":
+        return len(answer) // 2
     return next(at + part_of(packet, place) for at, packet in packets(answer) if begins_the_pack(packet))
 
 
@@ -58,4 +60,6 @@ def describe(answer, byte):
     """In words, what is out when the bytes before `byte` of a whole answer are."""
     # (where one packet ends and the next begins, the one after it says more)
     where = next((say(packet, byte - at) for at, packet in packets(answer) if at <= byte < at + len(packet)), "its end")
-    return f"at byte {byte} of {len(answer)}, {where}"
+    pack = next((at for at, packet in packets(answer) if begins_the_pack(packet)), len(answer))
+    split = " ".join(str(len(packet)) for _, packet in packets(answer))
+    return f"at byte {byte} of {len(answer)}, {where}, {'BEFORE THE PACK' if byte <= pack else 'the pack has begun'}; packets {split}"

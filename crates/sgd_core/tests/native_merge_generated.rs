@@ -16,7 +16,7 @@
 //! test pass when it finds violations.
 //!
 //! `SGD_GEN_MERGE=1` adds the whole merge to each round: `Git::merge_branch` in native mode on one copy of the history
-//! and `git merge --ff --no-edit` on another, then the commit, refs, index with its stages,
+//! and `git merge --ff --no-edit` (the command-line engine) on another, then the commit, refs, index with its stages,
 //! working files (conflict markers included) and the state files (ORIG_HEAD, MERGE_HEAD, MERGE_MODE, MERGE_MSG,
 //! AUTO_MERGE) are compared. Where the engine refuses it must have changed nothing; refusals are counted by their rule.
 
@@ -1142,7 +1142,7 @@ fn end_to_end(
             keys.push(format!("{kind}: Git says more, about nothing it did"));
         }
         // Git reads the `.gitattributes` it has just left in conflict and complains about its marker lines on the error
-        // output, which is then all it says; the rest of the result is compared below
+        // output, which is then all the command route reports; the rest of the result is compared below
         (Err(a), Err(b))
             if a.to_string().lines().all(|line| line.contains(" is not a valid attribute name: "))
                 && b.to_string().contains("Merge conflict in .gitattributes") =>

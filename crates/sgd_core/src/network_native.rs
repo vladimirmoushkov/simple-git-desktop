@@ -1151,14 +1151,14 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             let local = format!("refs/remotes/{name}/{branch}");
             let (mode, unrecognized) = network_refs::FollowHead::of(&self.config, &name);
             let mut said: Vec<String> = unrecognized.into_iter().collect();
-            let followed =
-                network_refs::follow_remote_head(&self.repo, hooks.as_mut(), &name, &local, &mode, self.cancel);
-            match followed {
-                // Cancel ended the hook, or came before it. All that was asked for is written by now, so the fetch is done, and
-                // to say "canceled" would be wrong. The link stays as it was; the next fetch sees to it.
-                Err(error) if crate::is_cancelled(&error) => {}
-                followed => said.extend(followed?),
-            }
+            said.extend(network_refs::follow_remote_head(
+                &self.repo,
+                hooks.as_mut(),
+                &name,
+                &local,
+                &mode,
+                self.cancel,
+            )?);
             for text in said {
                 self.report(Progress { detail: Some(text.clone()), ..Progress::phase("Fetching", true) });
                 self.notices.borrow_mut().push(text);

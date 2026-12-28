@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Sandbox, oracle, run};
+use common::{Sandbox, run};
 use sgd_core::{BranchReference, Git, RepositoryChanges, RepositoryLocation, Worktree};
 use std::sync::Arc;
 
@@ -13,13 +13,26 @@ fn describe(branches: &[BranchReference], worktrees: &[Worktree], remotes: &[Str
     format!("{}\n--\n{}\n--\n{}", branches.join("\n"), worktrees.join("\n"), remotes.join("\n"))
 }
 
-fn assert_inventory(git: &Git, location: &RepositoryLocation) {
-    let folder = location.command_directory();
-    let expected = describe(&oracle::branches(folder), &oracle::worktrees(folder), &oracle::remote_names(folder));
-    // The read that may decline gives the same as the one that has to answer.
-    let tried = git.try_read_inventory(location, &git.read_repository_stamp(location));
-    let tried = tried.expect("the inventory was declined");
-    assert_eq!(expected, describe(&tried.branches, &tried.worktrees, &tried.remotes));
+/// The remote names as `git remote` prints them.
+fn remote_names(location: &RepositoryLocation) -> Vec<String> {
+    run(location.command_directory(), &["remote"]).lines().map(str::to_string).collect()
+}
+
+fn assert_inventory(git: &Git, location: &RepositoryLocation, expect_native: bool) {
+    let branches = git.branches(location).unwrap();
+    let worktrees = git.worktrees(location).unwrap();
+    let remotes = remote_names(location);
+    let expected = describe(&branches, &worktrees, &remotes);
+    let native = git.try_read_inventory(location, &git.read_repository_stamp(location));
+    // The in-process route runs where the library knows Git's file locations (Git for Windows' layout); elsewhere
+    // it declines and the commands answer (C#: `expectNative` is true on every platform, which reads the locations
+    // from `git var -l`: that part is not ported yet, see locations.rs).
+    if expect_native && cfg!(windows) {
+        assert!(native.is_some(), "the in-process inventory was declined");
+    }
+    if let Some(native) = native {
+        assert_eq!(expected, describe(&native.branches, &native.worktrees, &native.remotes));
+    }
     let inventory = git.read_inventory(location, None).unwrap();
     assert_eq!(expected, describe(&inventory.branches, &inventory.worktrees, &inventory.remotes));
 }
@@ -53,10 +66,10 @@ fn branches_worktrees_and_remotes_match_git() {
     common::try_delete(&sandbox.path(&["wt-gone"]));
     run(&repo, &["worktree", "add", "--quiet", "-b", "unborn-later", &path("wt-new-branch")]);
 
-    let git = common::native([]);
+    let git = common::git();
     let location = git.open(&repo).unwrap();
-    assert_inventory(&git, &location);
-    assert_inventory(&git, &git.open(&sandbox.path(&["wt b"])).unwrap());
+    assert_inventory(&git, &location, true);
+    assert_inventory(&git, &git.open(&sandbox.path(&["wt b"])).unwrap(), true);
 }
 
 #[test]
@@ -69,9 +82,9 @@ fn a_bare_repository_with_worktrees_matches_git() {
     let bare = sandbox.path(&["bare.git"]);
     run(&sandbox.root, &["clone", "--quiet", "--bare", &source.to_string_lossy(), &bare.to_string_lossy()]);
     run(&bare, &["worktree", "add", "--quiet", &sandbox.path(&["checkout"]).to_string_lossy(), "other"]);
-    let git = common::native([]);
-    assert_inventory(&git, &git.open(&bare).unwrap());
-    assert_inventory(&git, &git.open(&sandbox.path(&["checkout"])).unwrap());
+    let git = common::git();
+    assert_inventory(&git, &git.open(&bare).unwrap(), true);
+    assert_inventory(&git, &git.open(&sandbox.path(&["checkout"])).unwrap(), true);
 }
 
 #[test]
@@ -80,7 +93,7 @@ fn stamp_notices_each_kind_of_change_and_inventory_is_reused_otherwise() {
     let repo = sandbox.init("repo");
     sandbox.write(&repo, "a.txt", "a\n");
     sandbox.commit(&repo, "initial");
-    let git = common::native([]);
+    let git = common::git();
     let location = git.open(&repo).unwrap();
     let first = git.read_inventory(&location, None).unwrap();
 
@@ -166,7 +179,7 @@ fn a_linked_worktree_of_a_sparse_submodule_has_its_inventory_read_in_process() {
     assert!(shared.contains("worktreeconfig = true"), "{shared}");
     assert!(!shared.contains("worktree = "), "Git moved core.worktree out of the shared file: {shared}");
 
-    let git = common::native([]);
-    assert_inventory(&git, &git.open(&module).unwrap());
-    assert_inventory(&git, &git.open(&linked).unwrap());
+    let git = common::git();
+    assert_inventory(&git, &git.open(&module).unwrap(), true);
+    assert_inventory(&git, &git.open(&linked).unwrap(), true);
 }

@@ -232,72 +232,58 @@ fn cancelling_a_fetch_ends_the_whole_process_tree() {
     assert_consistent(&local.join(".git"));
 }
 
-/// A cancel while the `reference-transaction` hook is asked (`prepared`): nothing is written yet, so the fetch ends as
-/// cancelled with every reference as it was, and the next fetch brings it all. (The hook that Cancel has ended is not started
-/// again to be told `aborted`: one that hangs would do so again.) Once the references are written (`committed`) it comes too
-/// late: the fetch is done, and says so.
 #[test]
-fn a_cancel_during_the_reference_updates_stops_all_of_them_or_none() {
-    for state in ["prepared", "committed"] {
-        let sandbox = Sandbox::new(&format!("cancel_in_the_references_{state}"));
-        let remote = sandbox.init("remote");
-        sandbox.write(&remote, "a.txt", "a\n");
-        let before = sandbox.commit(&remote, "one");
-        let local = sandbox.path(&["local"]);
-        common::run(&sandbox.root, &["clone", "--quiet", remote.to_str().unwrap(), local.to_str().unwrap()]);
-        let body: Vec<String> = (0..5000).map(|n| n.to_string()).collect();
-        sandbox.write(&remote, "b.txt", &body.join("\n"));
-        let tip = sandbox.commit(&remote, "two");
-        common::run(&remote, &["branch", "another"]);
-        let (marker, states) = (sandbox.path(&["in-transaction"]), sandbox.path(&["states"]));
-        let [marker_text, states_text] = [&marker, &states].map(|path| path.to_string_lossy().replace('\\', "/"));
-        let hook = format!(
-            "#!/bin/sh\necho $1 >> '{states_text}'\n\
-             if [ \"$1\" = {state} ] && ! [ -e '{marker_text}' ]; then touch '{marker_text}'; sleep 3; fi\nexit 0\n"
-        );
-        common::write_hook(local.join(".git/hooks/reference-transaction"), hook).unwrap();
+fn a_cancellation_during_local_reference_updates_is_ignored_and_the_fetch_completes() {
+    let sandbox = Sandbox::new("a_cancellation_during_local_reference_updates_is_ignored_and_the_fetch_completes");
+    let remote = sandbox.init("remote");
+    sandbox.write(&remote, "a.txt", "a\n");
+    sandbox.commit(&remote, "one");
+    let local = sandbox.path(&["local"]);
+    common::run(&sandbox.root, &["clone", "--quiet", remote.to_str().unwrap(), local.to_str().unwrap()]);
+    let body: Vec<String> = (0..5000).map(|n| n.to_string()).collect();
+    sandbox.write(&remote, "b.txt", &body.join("\n"));
+    let tip = sandbox.commit(&remote, "two");
+    // The reference-transaction hook runs while Git holds the reference locks.
+    let marker = sandbox.path(&["in-transaction"]);
+    let marker_text = marker.to_string_lossy().replace('\\', "/");
+    let hook = sandbox.write(
+        &local,
+        ".git/hooks/reference-transaction",
+        &format!("#!/bin/sh\nif [ \"$1\" = prepared ]; then touch '{marker_text}'; sleep 3; fi\nexit 0\n"),
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _ = hook;
 
-        let git = common::native([]);
-        let location = git.open(&local).unwrap();
-        let cancel = Cancel::new();
-        let recorder = Recorder::new();
-        let outcome = std::thread::scope(|scope| {
-            // The hook marks the transaction; cancel only then.
-            scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_secs(60);
-                while !marker.exists() && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                cancel.cancel();
-            });
-            let sink = |report: Progress| recorder.reports.lock().unwrap().push(report);
-            let outcome = git.fetch_with_progress(&location, Some(&sink), &cancel, None);
+    let git = common::git();
+    let location = git.open(&local).unwrap();
+    let cancel = Cancel::new();
+    let recorder = Recorder::new();
+    let outcome = std::thread::scope(|scope| {
+        // The hook marks the transaction; cancel only then.
+        scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !marker.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            cancel.cancel();
+        });
+        let sink = |report: Progress| recorder.reports.lock().unwrap().push(report);
+        let outcome = git.fetch_with_progress(&location, Some(&sink), &cancel, None);
+        if outcome.is_err() {
             // Do not leave the watcher waiting for its marker.
             cancel.cancel();
-            outcome
-        });
-        assert!(marker.exists(), "{state}: the hook ran");
-        assert!(recorder.all().iter().any(|report| !report.can_cancel), "{state}");
-        let heads =
-            || common::run(&local, &["for-each-ref", "--format=%(refname:lstrip=3) %(objectname)", "refs/remotes"]);
-        let old = format!("HEAD {before}\nmain {before}\n");
-        let new = format!("HEAD {tip}\nanother {tip}\nmain {tip}\n");
-        let said = std::fs::read_to_string(&states).unwrap();
-        let said: Vec<&str> = said.lines().collect();
-        if state == "prepared" {
-            let error = outcome.expect_err("the cancel came before anything was written");
-            assert!(is_cancelled(&error), "{error:#}");
-            assert_eq!(heads(), old, "a reference changed");
-            assert_eq!(said.last(), Some(&"prepared"), "{said:?}");
-            assert_consistent(&local.join(".git"));
-            git.fetch(&location, &Cancel::new(), None).expect("the next fetch");
-        } else {
-            outcome.expect("the references are written: the fetch is done");
-            assert!(said.contains(&"committed"), "{said:?}");
         }
-        assert_eq!(heads(), new, "{state}");
-        assert_consistent(&local.join(".git"));
-    }
+        outcome
+    });
+    assert!(marker.exists(), "the hook ran");
+    outcome.expect("the fetch completes normally");
+    assert!(recorder.all().iter().any(|report| !report.can_cancel));
+    assert_eq!(tip, common::run(&local, &["rev-parse", "refs/remotes/origin/main"]).trim());
+    assert_consistent(&local.join(".git"));
 }
 
 #[test]

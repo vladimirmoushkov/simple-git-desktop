@@ -1,4 +1,4 @@
-//! The findings of the second review of staging (`review-g2-staging.md`), each against plain Git commands.
+//! The findings of the second review of staging (`review-g2-staging.md`), each against Git's command route.
 
 use crate::compare::*;
 use crate::lines::request;

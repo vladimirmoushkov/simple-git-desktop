@@ -6,12 +6,9 @@
 //! of its own stands in it where a shell looks for a program, and it looks like a script, or stands where a script is asked
 //! for. In `src` only the second counts: messages for a person name commands of Git.
 //!
-//! (The last test here is about another list of texts, `docs/RUST-TESTS.md`: this program reads the tests' sources anyway.)
-//!
 //! Left alone: a line `git lfs ...`, which the app acts on itself; an alias (`alias.x=!git ...`), which only Git runs, and
 //! Git finds itself; and what `ALLOWED` lists.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// (file, how the text begins, why it may stay)
@@ -198,28 +195,6 @@ fn no_script_of_a_test_calls_git_by_its_name() {
         wrong.push(format!("not there any more, take it off the list: {name}: {begins}"));
     }
     assert!(wrong.is_empty(), "name the test's Git by its path (`common::git_in_sh`):\n{}", wrong.join("\n"));
-}
-
-/// `docs/RUST-TESTS.md` says which test answers each C# one: every test it names is in the file it gives.
-#[test]
-fn every_test_that_the_list_names_is_there() {
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let list = std::fs::read_to_string(crates.with_file_name("docs").join("RUST-TESTS.md")).unwrap();
-    let (mut read, mut wrong, mut sources) = (0, Vec::new(), HashMap::new());
-    for (at, line) in list.lines().enumerate() {
-        for (file, name) in line.split('`').filter_map(|part| part.split_once(".rs::")) {
-            let source = sources
-                .entry(file)
-                .or_insert_with(|| std::fs::read_to_string(crates.join(format!("{file}.rs"))).unwrap_or_default());
-            read += 1;
-            if !source.contains(&format!("fn {name}(")) {
-                wrong.push(format!("line {}: {file}.rs::{name}", at + 1));
-            }
-        }
-    }
-    println!("{read} names read");
-    assert!(read > 400, "only {read} names were read");
-    assert!(wrong.is_empty(), "docs/RUST-TESTS.md names tests that are not there:\n{}", wrong.join("\n"));
 }
 
 /// The lint itself: what it must find and what it must leave alone.

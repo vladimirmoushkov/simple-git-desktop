@@ -533,7 +533,7 @@ fn applying_a_stash_matches_the_command_route() {
                     assert_eq!(dump::dump(&s.native, &s.native_root), before, "{label}: the engine changed something");
                     return;
                 }
-                (e, a, _) => panic!("{label}: Git gave {e:?}, the built-in engine {a:?}"),
+                (e, a, _) => panic!("{label}: the command route gave {e:?}, the built-in engine {a:?}"),
             }
             same_state(&s, &format!("after applying a stash ({label})"));
         }));
@@ -861,7 +861,7 @@ fn taking_a_side_of_a_conflict_matches_the_command_route() {
                     (Ok(()), Ok(())) => {}
                     (Err(e), Err(a)) => assert_eq!(format!("{a:#}"), format!("{e:#}"), "{label} {side:?} {path}"),
                     (e, a) => {
-                        panic!("{label} {side:?} {path}: Git gave {e:?}, the built-in engine {a:?}")
+                        panic!("{label} {side:?} {path}: the command route gave {e:?}, the built-in engine {a:?}")
                     }
                 }
                 same_state(&s, &format!("after taking {side:?} of {path} ({label})"));

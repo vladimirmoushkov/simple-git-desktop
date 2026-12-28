@@ -153,7 +153,7 @@ fn dirt_inside_a_submodule_is_read_separately_and_together_matches_git() {
 fn a_clean_submodule_has_no_changes_inside_and_its_stamp_follows_commits_not_edits() {
     let sandbox = Sandbox::new("a_clean_submodule_has_no_changes_inside_and_its_stamp_follows_commits_not_edits");
     let sup = superproject(&sandbox);
-    let git = common::native([]);
+    let git = command_core();
     let location = open(&git, &sup);
     let cancel = Cancel::new();
     let find = || {
@@ -303,17 +303,47 @@ fn a_checkout_without_submodules_lists_none() {
     let repo = sandbox.init("repo");
     sandbox.write(&repo, "a.txt", "a\n");
     sandbox.commit(&repo, "Initial commit");
-    let git = common::native([]);
+    let git = command_core();
     let location = open(&git, &repo);
     assert!(git.list_submodule_checkouts(&location).unwrap().is_empty());
     assert!(git.list_submodules(&location).unwrap().is_empty());
-    assert!(!git.status(&location).unwrap().submodule_content);
+    assert!(!git.status_command(&location).unwrap().submodule_content);
+    assert!(git.status_recursive(&location).unwrap().submodule_content);
     // A bare repository has no content to leave out: the default answer.
     let bare = sandbox.path(&["bare.git"]);
     run(&sandbox.root, &["init", "--quiet", "--bare", bare.to_str().unwrap()]);
-    let bare = open(&git, &bare);
-    assert!(git.can_leave_submodule_content(&bare));
-    assert!(git.status(&bare).unwrap().submodule_content);
+    assert!(git.status_command(&open(&git, &bare)).unwrap().submodule_content);
+}
+
+/// The in-process read of a command Git's instance reports what the command route reports for the same checkout.
+#[test]
+fn the_in_process_status_reports_what_the_command_route_reports() {
+    let sandbox = Sandbox::new("the_in_process_status_reports_what_the_command_route_reports");
+    let repo = sandbox.init("repo");
+    sandbox.write(
+        &repo, "a.txt", "a
+",
+    );
+    sandbox.commit(&repo, "Initial commit");
+    sandbox.write(
+        &repo, "a.txt", "edited
+",
+    );
+    // The edit was made in the second the index was written: such a "racy" file makes the in-process read give way to the
+    // command route when the machine is slow. An index stamped later than the file makes the first read a plain one.
+    let index = std::fs::File::options().write(true).open(repo.join(".git").join("index")).unwrap();
+    index.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(30)).unwrap();
+    drop(index);
+    let git = common::git();
+    let mut options = git.read_options();
+    options.status = sgd_core::ReadRoute::Native;
+    git.set_read_options(options);
+    git.locations().confirmed();
+    let location = open(&git, &repo);
+    let read = git.status(&location).unwrap();
+    assert_eq!(git.last_route("status"), Some("native"), "the in-process read answered");
+    assert_eq!(read.submodule_content, git.status_command(&location).unwrap().submodule_content);
+    assert!(!read.submodule_content);
 }
 
 /// The status record's `<sub>` field and object IDs become `changed_inside`, `commit_moved`, `head_object` and
@@ -329,12 +359,9 @@ fn the_status_record_says_what_is_inside_and_what_moved() {
     sandbox.commit(&sup.join("libs").join("lib-c"), "Move lib-c");
     sandbox.write(&sup, "README.md", "super edited\n");
 
-    let git = common::native([]);
+    let git = command_core();
     let location = open(&git, &sup);
-    // With a rule that shows everything the status looks inside, as Git's does.
-    run(&sup, &["config", "diff.ignoreSubmodules", "none"]);
-    let recursive = git.status(&location).unwrap();
-    assert!(recursive.submodule_content);
+    let recursive = git.status_recursive(&location).unwrap();
     let row = |name: &str| recursive.changes.iter().find(|change| change.path == name).unwrap();
     let (a, b, c, readme) = (row("libs/lib-a"), row("libs/lib-b"), row("libs/lib-c"), row("README.md"));
     assert!(a.changed_inside && !a.commit_moved && !a.can_stage());
@@ -347,16 +374,14 @@ fn the_status_record_says_what_is_inside_and_what_moved() {
     assert_eq!(c.head_object.as_deref(), Some(recorded.as_str()));
 
     // Without the content, only what moved is listed, and it is not "changed inside".
-    run(&sup, &["config", "--unset", "diff.ignoreSubmodules"]);
-    let workspace = git.status(&location).unwrap();
-    assert!(!workspace.submodule_content);
+    let workspace = git.status_command(&location).unwrap();
     let moved = workspace.changes.iter().find(|change| change.path == "libs/lib-c").unwrap();
     assert!(!moved.changed_inside && moved.commit_moved);
     assert!(workspace.changes.iter().all(|change| change.path != "libs/lib-a"));
 
     // A staged new commit: the index and HEAD differ.
     run(&sup, &["add", "libs/lib-c"]);
-    let staged = git.status(&location).unwrap();
+    let staged = git.status_command(&location).unwrap();
     let staged_row = staged.changes.iter().find(|change| change.path == "libs/lib-c").unwrap();
     assert_eq!(staged_row.index_code, 'M');
     assert_ne!(staged_row.head_object, staged_row.index_object);

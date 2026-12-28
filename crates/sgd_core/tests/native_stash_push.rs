@@ -125,7 +125,7 @@ fn push_both(s: &Sides, label: &str, message: Option<&str>, untracked: bool, dat
     match (expected, actual) {
         (Ok(e), Ok(a)) => assert_eq!(a, e, "{label}: the result"),
         (Err(e), Err(a)) => assert_eq!(format!("{a:#}"), format!("{e:#}"), "{label}: the refusal"),
-        (e, a) => panic!("{label}: Git gave {e:?}, the built-in engine {a:?}"),
+        (e, a) => panic!("{label}: the command route gave {e:?}, the built-in engine {a:?}"),
     }
     same_state(s, &format!("after the push ({label})"));
 }

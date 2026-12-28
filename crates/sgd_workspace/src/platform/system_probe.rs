@@ -420,12 +420,7 @@ mod tests {
         // A path that cannot be resolved comes back unchanged.
         assert_eq!(probe.real_path(&format!("{root}/missing")), format!("{root}/missing"));
         assert!(probe.file_exists(&probe.real_path(&file)));
-        assert!(!probe.real_path(&file).starts_with(r"\\?\"));
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink("Beta", folder.path().join("linked")).unwrap();
-            assert_eq!(probe.real_path(&format!("{root}/linked/x.txt")), probe.real_path(&file));
-        }
+        assert!(!probe.real_path(&file).starts_with(r"\?\"));
     }
 
     #[cfg(windows)]

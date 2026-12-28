@@ -37,6 +37,12 @@ enum At {
     AfterAPacket,
     /// In the middle of what a push is answered.
     Report,
+    /// (the trial) at half of the answer, whatever is there
+    Half(usize),
+    /// The server has closed the kept connection when the request came on it, without an answer, and the request goes once more.
+    /// The new connection is silent from its beginning (through a proxy: from the question for a tunnel on). Over http it is
+    /// made all the same, and the server has the request: it may be counting.
+    Again,
 }
 
 /// How the server is reached.
@@ -48,6 +54,8 @@ enum Via {
     Https,
     HttpsChunks,
     Ssh,
+    /// https in a proxy's tunnel.
+    Proxy,
 }
 
 const VIA_ALL: &[Via] = &[Via::Http, Via::Chunks, Via::Https, Via::HttpsChunks, Via::Ssh];
@@ -76,6 +84,8 @@ impl Row {
             (At::AfterAPacket, VIA_ALL, &["fetch"]),
             (At::BeforeThePack, VIA_ALL, &["fetch"]),
             (At::BeforeThePack, &[Via::Http], &["push"]),
+            (At::Again, &[Via::Https, Via::Http], &["fetch", "clone"]),
+            (At::Again, &[Via::Proxy], &["fetch"]),
         ];
         let rows = table.iter().flat_map(|&(at, ways, operations)| {
             ways.iter().flat_map(move |&via| operations.iter().map(move |&operation| Row { at, via, operation }))
@@ -89,6 +99,11 @@ impl Row {
     /// and 20 s), so that twice the limit is allowed for this row: a second wait doesn't fit into that either.
     fn sends(self) -> bool {
         self.at == At::Middle && self.via == Via::Http && self.operation == "push"
+    }
+
+    /// The server may be at work for as long as that takes: only a cancel ends the wait, as with Git.
+    fn has_no_limit(self) -> bool {
+        self.at == At::BeforeThePack || (self.at == At::Again && self.via == Via::Http)
     }
 
     fn limit(self) -> Duration {
@@ -152,21 +167,23 @@ struct Ended {
 /// end by itself is cancelled after `NO_END`, so that the next row has its turn; that is a failure with that time.
 fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
     let Row { at, via, operation } = row;
-    let name = row.to_string().replace(' ', "_");
+    let name = row.to_string().replace([' ', '(', ')'], "_");
     let scratch = Scratch::new(&format!("silent_{name}"));
-    let secure = matches!(via, Via::Https | Via::HttpsChunks);
+    let secure = matches!(via, Via::Https | Via::HttpsChunks | Via::Proxy);
     let tls = init().root.join("tls");
     let (cert, key) = (tls.join("cert.pem"), tls.join("key.pem"));
     let word = match at {
         At::Connect | At::Handshake => "connect",
         At::AfterTls => "tls",
         At::Request => "request",
+        At::Again => "again",
         _ => "middle",
     };
     let place = match at {
         At::BeforeThePack => "before",
         At::OneByteLater => "further",
         At::AfterAPacket => "after",
+        At::Half(_) => "half",
         _ => "inside",
     };
     // (a fetch and a clone over SSH stop in a large pack, so that much has gone before)
@@ -204,7 +221,7 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
     copy_all(&made.join(served), &server.root.join("a.git"));
     let scheme = match via {
         Via::Ssh => "ssh",
-        Via::Https | Via::HttpsChunks => "https",
+        Via::Https | Via::HttpsChunks | Via::Proxy => "https",
         Via::Http | Via::Chunks => "http",
     };
     let user = if via == Via::Ssh { "git@" } else { "" };
@@ -225,6 +242,11 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
     let profiles = profile.clone().map(|profile| HashMap::from([("origin".to_string(), profile)]));
     run_git(&work, &["remote", "add", "origin", &url]);
     run_git(&reader, &["remote", "add", "origin", &url]);
+    let proxy = (via == Via::Proxy).then(|| harness::proxy(&format!("stall-{name}"), &["--silent-after-an-end"]));
+    if let Some(proxy) = &proxy {
+        run_git(&reader, &["config", "http.proxy", &format!("http://127.0.0.1:{}", proxy.port)]);
+    }
+    let silent = proxy.as_ref().unwrap_or(&server);
 
     let git = harness::git(harness::engine_variables());
     if secure {
@@ -243,7 +265,7 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
     let (result, ended, stopped) = std::thread::scope(|scope| {
         let watcher = scope.spawn(|| {
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                if server.log_lines().iter().any(|line| line.starts_with("STALL")) {
+                if silent.log_lines().iter().any(|line| line.starts_with("STALL")) {
                     let stopped = Instant::now();
                     let wait = cancel_after.unwrap_or(NO_END);
                     while !done.load(std::sync::atomic::Ordering::Relaxed) {
@@ -273,14 +295,20 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
         (result, ended, watcher.join().unwrap())
     });
     let error = result.expect_err("the server never finishes");
-    let log = server.log_lines();
-    let stopped = stopped.unwrap_or_else(|| panic!("{row}: the server did not get there: {error:#}: {log:?}"));
+    let log = silent.log_lines();
+    // (the trial: a line, not the end of the program)
+    let not_reached = stopped.is_none();
+    if not_reached {
+        let line = format!("EVIDENCE|not reached|{row}|{error:#}|{:?}|{log:?}\n", server.log_lines());
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }
+    let stopped = stopped.unwrap_or(ended);
     let begins = went.get().filter(|_| cancel_after.is_none()).map_or(stopped, |went| went.max(stopped));
     Ended {
         error,
         took: ended.saturating_duration_since(begins),
         later: begins - stopped,
-        stopped: log.into_iter().find(|line| line.starts_with("STALL")).unwrap_or_default(),
+        stopped: log.into_iter().find(|line| line.starts_with("STALL")).unwrap_or_else(|| "NOT REACHED".to_string()),
     }
 }
 
@@ -322,8 +350,7 @@ fn table(cancel_it: bool) {
     repositories();
     let check = |row: &Row, limit: Duration| {
         // (where the limit doesn't count, twice its time goes by before the cancel)
-        let has_no_limit = row.at == At::BeforeThePack;
-        let cancel_after = match (cancel_it, has_no_limit) {
+        let cancel_after = match (cancel_it, row.has_no_limit()) {
             (true, _) => Some(Duration::from_millis(200)),
             (false, true) => Some(limit * 2),
             (false, false) => None,
@@ -346,6 +373,8 @@ fn table(cancel_it: bool) {
             whole.elapsed()
         );
         println!("{said}");
+        let _ =
+            std::io::stderr().write_all(format!("EVIDENCE|row|cancel {cancel_it}|right {right}|{said}\n").as_bytes());
         ended.lock().unwrap().push(said);
         if !right {
             wrong.lock().unwrap().push(format!("{row}: {took:?}: {stopped}: {error:#}"));
@@ -373,6 +402,57 @@ fn a_silent_server_ends_every_operation_at_the_time_limit() {
 fn cancel_ends_a_wait_on_a_silent_server_at_once() {
     // (100 ms is the promise, the second in `table` is for a busy machine; it was the read limit, 120 s in the app)
     table(true);
+}
+
+/// (the trial) Where half of an answer falls, in many answers of this computer's Git.
+#[test]
+fn trial_where_the_half_falls() {
+    if !harness::enabled() {
+        println!("SKIPPED: set {} = 1 to run the transport tests", harness::GATE);
+        return;
+    }
+    let _serial = serial();
+    let scratch = Scratch::new("halves");
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native_transport/halves.py");
+    let mut command = std::process::Command::new(&init().python);
+    command.arg("-B").arg(script).arg(&init().server_git).arg(&scratch.dir).args(["600", "30"]);
+    let output = command.output().unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    let lines: String = said.lines().map(|line| format!("EVIDENCE|halves|{}\n", line.trim_end())).collect();
+    let _ = std::io::stderr().write_all(lines.as_bytes());
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// (the trial) The rows as they were, at half of the answer: a wait has no end exactly where all packets before the pack are whole.
+#[test]
+fn trial_the_half_beside_how_it_ended() {
+    if !harness::enabled() {
+        println!("SKIPPED: set {} = 1 to run the transport tests", harness::GATE);
+        return;
+    }
+    let _serial = serial();
+    repositories();
+    let rows: Vec<Row> = (0..160)
+        .map(|n| Row {
+            at: At::Half(n),
+            via: if n % 4 < 2 { Via::Chunks } else { Via::Http },
+            operation: if n % 2 == 0 { "fetch" } else { "clone" },
+        })
+        .collect();
+    let wrong = Mutex::new(Vec::new());
+    side_by_side(&rows, |row| {
+        let limit = Duration::from_secs(3);
+        let Ended { error, stopped, .. } = run(*row, limit, Some(limit * 2));
+        let had_no_limit = is_cancelled(&error);
+        let is_between = stopped.contains("exactly before a packet") && stopped.contains("BEFORE THE PACK");
+        let line = format!("EVIDENCE|half|{row}|no limit: {had_no_limit}|{stopped}\n");
+        let _ = std::io::stderr().write_all(line.as_bytes());
+        if had_no_limit != is_between || (!had_no_limit && timed_out(&error).is_none()) {
+            wrong.lock().unwrap().push(format!("{line}{error:#}"));
+        }
+    });
+    let wrong = wrong.into_inner().unwrap();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// How long a fetch of a pack of 50 MB takes, over http and https, beside Git's: to compare two states of the engine.

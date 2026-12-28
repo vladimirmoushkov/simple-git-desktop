@@ -123,14 +123,20 @@ impl Git {
             None => git2::Config::open_default(),
         }
         .map_err(|error| {
-            unsupported_error("read the author", format!("the configuration cannot be read ({})", error.message()))
+            unsupported_error(
+                "read the author",
+                format!("the configuration cannot be read ({})", crate::config_value::said(&error)),
+            )
         })?;
         if let Some(decline) = crate::native::unreadable_include(&config) {
             return Err(unsupported_error("read the author", decline.reason().to_string()));
         }
         let mut found: [Option<(i32, String, &'static str)>; 2] = [None, None];
         let mut entries = config.entries(Some("^user\\.(name|email)$")).map_err(|error| {
-            unsupported_error("read the author", format!("the configuration cannot be read ({})", error.message()))
+            unsupported_error(
+                "read the author",
+                format!("the configuration cannot be read ({})", crate::config_value::said(&error)),
+            )
         })?;
         while let Some(entry) = entries.next() {
             let Ok(entry) = entry else { continue };
@@ -358,7 +364,7 @@ impl HttpUrl {
 /// `text` (an absolute URL) with its user information (`user:password@`) replaced by `user`, or taken out when there is
 /// none. Everything else stays as it was typed: the case of the scheme and host, the port, the path with its spaces and
 /// quotes, a query and a `#fragment`.
-fn replace_user_info(text: &str, user: Option<&str>) -> String {
+pub(crate) fn replace_user_info(text: &str, user: Option<&str>) -> String {
     let Some(start) = text.find("://").map(|index| index + 3) else { return text.to_string() };
     let rest = &text[start..];
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -369,7 +375,7 @@ fn replace_user_info(text: &str, user: Option<&str>) -> String {
 }
 
 /// A user name as it is written into a URL: everything but unreserved characters is escaped.
-pub(crate) fn escape_user(user: &str) -> String {
+pub fn escape_user(user: &str) -> String {
     let mut escaped = String::new();
     for byte in user.bytes() {
         if byte.is_ascii_alphanumeric()

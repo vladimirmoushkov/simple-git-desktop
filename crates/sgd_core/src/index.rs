@@ -65,6 +65,8 @@ pub(crate) struct IndexFile {
     id_tails: Vec<IdTail>,
     /// Four-letter signatures of the extensions after the entries (TREE, link, sdir, UNTR ...).
     pub extensions: Vec<String>,
+    /// What the `TREE` extension holds; empty without one, and with two.
+    trees: Vec<u8>,
     /// The seconds of the index file's own modification time when it was read (0 when unknown): an entry whose file
     /// changed in that second or later is "racy", and Git compares its content.
     pub timestamp: i64,
@@ -137,6 +139,7 @@ pub(crate) fn expand_sparse_dirs(
         entries,
         id_tails,
         extensions: index.extensions.clone(),
+        trees: Vec::new(),
         timestamp: index.timestamp,
         is_whole: index.is_whole,
         left_out_rules: Default::default(),
@@ -155,7 +158,18 @@ impl IndexFile {
     pub fn empty(ids: Format) -> IndexFile {
         let (entries, id_tails, extensions) = (Vec::new(), Vec::new(), Vec::new());
         let left_out_rules = Default::default();
-        IndexFile { version: 2, ids, entries, id_tails, extensions, timestamp: 0, is_whole: true, left_out_rules }
+        let trees = Vec::new();
+        IndexFile {
+            version: 2,
+            ids,
+            entries,
+            id_tails,
+            extensions,
+            trees,
+            timestamp: 0,
+            is_whole: true,
+            left_out_rules,
+        }
     }
 
     /// The places of the `.gitignore` files that a sparse checkout left out. Looked for once: who asks about the ignore rules
@@ -198,6 +212,15 @@ impl IndexFile {
             }
         }
         None
+    }
+
+    /// The trees that the program which wrote the file remembered for whole folders. They can be wrong, and nothing in the file
+    /// tells: what is written to the repository is never made from them (`native_write::index_tree` proves them first).
+    /// None without the extension, and when it is cut off, has more behind it or names a folder twice.
+    pub fn remembered_trees(&self) -> Option<crate::cache_tree::Nodes<'_>> {
+        let mut at = 0;
+        let nodes = crate::cache_tree::parse(&self.trees, &mut at, self.ids.raw_len())?;
+        (at == self.trees.len() && !nodes.has_a_folder_twice()).then_some(nodes)
     }
 
     pub fn has_extension(&self, signature: &str) -> bool {
@@ -409,19 +432,23 @@ fn parse<const ID: usize>(data: &[u8], ids: Format, stops: &dyn Fn() -> bool) ->
             stat,
         });
     }
-    let mut extensions = Vec::new();
+    let (mut extensions, mut trees) = (Vec::new(), Vec::new());
     while offset + 8 <= end {
         let signature = String::from_utf8_lossy(&data[offset..offset + 4]).into_owned();
         let size = u32::from_be_bytes(data[offset + 4..offset + 8].try_into().ok()?) as usize;
-        extensions.push(signature);
         if size > end - offset - 8 {
             return None;
         }
+        if signature == "TREE" {
+            let is_second = extensions.contains(&signature);
+            trees = if is_second { Vec::new() } else { data[offset + 8..offset + 8 + size].to_vec() };
+        }
+        extensions.push(signature);
         offset += 8 + size;
     }
     let left_out_rules = Default::default();
     let index =
-        IndexFile { version, ids, entries, id_tails, extensions, timestamp: 0, is_whole: false, left_out_rules };
+        IndexFile { version, ids, entries, id_tails, extensions, trees, timestamp: 0, is_whole: false, left_out_rules };
     (offset == end).then_some(index)
 }
 

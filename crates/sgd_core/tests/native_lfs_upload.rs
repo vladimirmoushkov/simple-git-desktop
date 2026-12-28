@@ -38,6 +38,10 @@ struct Shared {
     /// The last object of the question with this number (from 1, since `asked` was emptied) is refused.
     refuses_in_question: usize,
     asks_for_a_sign_in: bool,
+    /// The addresses of the contents ask for one as well, which the answers do not say, and each content is to be confirmed.
+    contents_ask_for_a_sign_in: bool,
+    /// What such an address took: the method and the content.
+    signed_in: Vec<(String, String)>,
     /// The path of each request, and for a question its ids and the branch.
     asked: Vec<(String, String)>,
     /// The length of each content that came.
@@ -112,6 +116,20 @@ fn serve(stream: TcpStream, port: u16, shared: &Mutex<Shared>) -> Option<()> {
                 format!("HTTP/1.1 {status}\r\nContent-Type: {TYPE}\r\n{extra}Content-Length: {}\r\n\r\n", body.len());
             to.write_all(head.as_bytes()).and_then(|()| to.write_all(body.as_bytes())).ok()
         };
+        if method == "PUT" || path.starts_with("/verify/") {
+            let mut shared = shared.lock().unwrap();
+            if shared.contents_ask_for_a_sign_in {
+                if headers.get("authorization").map(String::as_str) != Some(PAIR) {
+                    answer("401 No", "WWW-Authenticate: Basic realm=\"x\"\r\n", "{\"message\":\"sign in\"}")?;
+                    continue;
+                }
+                shared.signed_in.push((method.clone(), path.rsplit('/').next()?.to_string()));
+            }
+        }
+        if path.starts_with("/verify/") {
+            answer("200 OK", "", "")?;
+            continue;
+        }
         if method == "PUT" {
             let meanwhile = {
                 let mut shared = shared.lock().unwrap();
@@ -169,10 +187,14 @@ fn serve(stream: TcpStream, port: u16, shared: &Mutex<Shared>) -> Option<()> {
                 format!("{{\"oid\":\"{oid}\",\"error\":{{\"code\":422,\"message\":\"not in this shop\"}}}}")
             }
             true => format!("{{\"oid\":\"{oid}\",\"size\":{}}}", size(oid)),
-            false => format!(
-                "{{\"oid\":\"{oid}\",\"size\":{},\"actions\":{{\"upload\":{{\"href\":\"http://127.0.0.1:{port}/up/{oid}\"}}}}}}",
-                size(oid)
-            ),
+            false => {
+                let to = |action: &str, place: &str| {
+                    format!("\"{action}\":{{\"href\":\"http://127.0.0.1:{port}/{place}/{oid}\"}}")
+                };
+                let mut actions = vec![to("upload", "up")];
+                actions.extend(shared.contents_ask_for_a_sign_in.then(|| to("verify", "verify")));
+                format!("{{\"oid\":\"{oid}\",\"size\":{},\"actions\":{{{}}}}}", size(oid), actions.join(","))
+            }
         };
         let objects: Vec<String> = ids.iter().map(one).collect();
         answer("200 OK", "", &format!("{{\"transfer\":\"basic\",\"objects\":[{}]}}", objects.join(",")))?;
@@ -562,6 +584,47 @@ fn a_push_asks_the_server_that_git_lfs_asks() {
     }
 }
 
+/// `hook.pre-push.enabled=false` with git-lfs's hook in its place: nobody runs it, so the app uploads what it would have, and
+/// before the branch moves.
+#[test]
+fn a_hook_of_git_lfs_that_is_switched_off_leaves_the_upload_to_the_app() {
+    let case = alone("lfs_upload_hook_off");
+    let git = engine();
+    let at = case.place("ours");
+    let hooks = case.sandbox.path(&["hooks"]);
+    let ran = case.sandbox.path(&["ran.txt"]);
+    std::fs::create_dir_all(&hooks).unwrap();
+    // (it calls git-lfs as far as its text says, and never gets there)
+    let text = format!("#!/bin/sh\necho ran >> '{}'\nexit 0\ngit lfs pre-push \"$@\"\n", text(&ran));
+    common::write_hook(hooks.join("pre-push"), text).unwrap();
+    run(&at.folder, &["config", "core.hooksPath", &self::text(&hooks)]);
+    if sgd_core::native_write::hooks::shell_available(&git) {
+        // the premise: a hook that runs has the upload to itself
+        case.commit(&at, 1002);
+        push(&git, &at.folder).unwrap();
+        assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n");
+        assert_eq!((case.server.asked().len(), case.server.lengths().len()), (0, 0));
+        std::fs::remove_file(&ran).unwrap();
+    }
+    run(&at.folder, &["config", "hook.pre-push.enabled", "false"]);
+    case.commit(&at, 1003);
+    let before = at.references();
+    let during: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (seen, remote) = (during.clone(), at.remote.clone());
+    let looks: Once = Box::new(move || seen.lock().unwrap().push(run(&remote, &["for-each-ref"])));
+    case.server.with(|shared| shared.meanwhile.push(looks));
+    push(&git, &at.folder).unwrap();
+    assert!(!ran.exists(), "the hook ran");
+    assert!(case.server.lengths().contains(&1003), "{:?}", case.server.lengths());
+    assert_eq!(*during.lock().unwrap(), [before], "the branch moved before the content was there");
+    assert_eq!(run(&at.remote, &["rev-parse", "main"]), run(&at.folder, &["rev-parse", "main"]));
+    // a content that does not arrive stops the push here too
+    case.commit(&at, 1004);
+    case.server.with(|shared| shared.refuses.insert(1004, 403));
+    stops(&git, &at, &["1004.bin", "Nothing was pushed"]);
+    assert!(!ran.exists(), "the hook ran");
+}
+
 /// One of two does not arrive: nothing is pushed, the other one stays there, and the next push sends only the rest.
 #[test]
 fn an_upload_that_ends_halfway_pushes_nothing_and_the_next_one_goes_on() {
@@ -895,6 +958,48 @@ fn whether_locks_are_looked_at_is_the_setting_that_counts() {
     stops(&git, &at, &["1003.bin (by Bob)"]);
 }
 
+/// What `lfs.locksverify` in the repository's `.lfsconfig` says yes with. Where git-lfs asks for the locks the engine asks too.
+/// (Known difference: it also asks for `yes`, `on` and `tRUE`, which git-lfs takes for no there.)
+#[test]
+fn the_words_of_a_repository_that_wants_locks_looked_at() {
+    let case = case("lfs_upload_locks_words");
+    let git = engine();
+    case.locks(theirs(&[]));
+    for (index, (word, theirs, ours)) in [
+        ("true", true, true),
+        ("TRUE", true, true),
+        ("1", true, true),
+        ("t", true, true),
+        ("T", true, true),
+        ("perhaps", false, false),
+        ("false", false, false),
+        ("2", false, false),
+        ("", false, false),
+        ("yes", false, true),
+        ("on", false, true),
+        ("tRUE", false, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (side, asks) in [("theirs", theirs), ("ours", ours)] {
+            let at = case.place(&format!("{side}-{index}"));
+            // (the repository's own word would count before it)
+            run(&at.folder, &["config", "--unset", "lfs.locksverify"]);
+            run(&at.folder, &["config", "--file", ".lfsconfig", "lfs.locksverify", word]);
+            case.commit(&at, 1002);
+            case.server.with(|shared| shared.asked_for_locks.clear());
+            if side == "theirs" {
+                uploads_with_git_lfs(&at.folder);
+                run(&at.folder, &["push", "--quiet", "origin", "main"]);
+            } else {
+                push(&git, &at.folder).unwrap_or_else(|error| panic!("{word:?}: {error:#}"));
+            }
+            assert_eq!(case.server.with(|shared| !shared.asked_for_locks.is_empty()), asks, "{word:?}, {side}");
+        }
+    }
+}
+
 /// A server without locks lets the push pass. Any other answer that is no whole list stops it, before anything is uploaded.
 #[test]
 fn a_push_waits_for_a_whole_list_of_locks() {
@@ -1132,6 +1237,76 @@ fn a_server_that_asks_for_a_sign_in_gets_one_before_anything_is_pushed() {
     git.set_session_credential(&asks.url, "ann", "not-a-real-password");
     push(&git, &at.folder).unwrap();
     assert_eq!(case.server.lengths(), [1002]);
+}
+
+/// Gives `ann` and her password to who asks Git for a sign-in, and keeps nothing.
+const HELPER: &str = "credential.helper=!f() { echo username=ann; echo password=not-a-real-password; }; f";
+
+/// The server asks for a sign-in at the addresses of the contents too, and its answers do not give one for there.
+#[test]
+fn a_content_goes_with_the_sign_in_where_git_lfs_sends_it_along() {
+    let case = case("lfs_upload_signed_in");
+    let mut seen = Vec::new();
+    for who in ["theirs", "ours"] {
+        let at = case.place(who);
+        case.commit(&at, 1002);
+        case.commit(&at, 1003);
+        case.server.with(|shared| {
+            (shared.asks_for_a_sign_in, shared.contents_ask_for_a_sign_in) = (true, true);
+            shared.objects.clear();
+            shared.signed_in.clear();
+        });
+        if who == "theirs" {
+            uploads_with_git_lfs(&at.folder);
+            run(&at.folder, &["-c", HELPER, "push", "--quiet", "origin", "main"]);
+        } else {
+            let git = engine();
+            git.set_session_credential(&case.server.url("lfs"), "ann", "not-a-real-password");
+            push(&git, &at.folder).unwrap_or_else(|error| panic!("{error:#}"));
+        }
+        let mut signed_in = case.server.with(|shared| std::mem::take(&mut shared.signed_in));
+        signed_in.sort();
+        assert_eq!(run(&at.folder, &["rev-parse", "HEAD"]), run(&at.remote, &["rev-parse", "main"]), "{who}");
+        seen.push((signed_in, case.server.lengths()));
+    }
+    assert_eq!(seen[0], seen[1]);
+    let of = |method: &str| seen[0].0.iter().filter(|(known, _)| known == method).count();
+    assert_eq!((of("PUT"), of("POST"), &seen[0].1[..]), (2, 2, &[1002, 1003][..]), "the premise");
+}
+
+/// The server takes the sign-in for the question and not for the content: said once, and nobody is asked for another. (git-lfs
+/// 3.8.1 sends the content again without an end.)
+#[test]
+fn a_sign_in_that_a_content_is_refused_with_is_named() {
+    let case = alone("lfs_upload_not_signed_in");
+    let git = engine();
+    let at = case.place("ours");
+    case.commit(&at, 1002);
+    case.server.with(|shared| {
+        (shared.asks_for_a_sign_in, shared.contents_ask_for_a_sign_in) = (true, true);
+        shared.refuses.insert(1002, 401);
+    });
+    git.set_session_credential(&case.server.url("lfs"), "ann", "not-a-real-password");
+    let error = push(&git, &at.folder).unwrap_err();
+    assert!(sgd_core::needs_sign_in(&error).is_none(), "{error:#}");
+    let said = stops(&git, &at, &["1002.bin", "HTTP 401", "did not accept the sign-in", "Nothing was pushed"]);
+    assert!(!said.contains("not-a-real") && !said.contains("ann"), "{said}");
+    // (once in each of the two pushes)
+    assert_eq!(case.server.with(|shared| std::mem::take(&mut shared.sent)), [1002, 1002]);
+}
+
+/// The question needs no sign-in, and the address of the content asks for one. (git-lfs 3.8.1 signs in there.)
+#[test]
+fn a_server_that_asks_for_a_sign_in_only_at_the_content_gets_nothing_and_is_named() {
+    let case = alone("lfs_upload_asks_there");
+    let git = engine();
+    let at = case.place("ours");
+    case.commit(&at, 1002);
+    case.server.with(|shared| shared.contents_ask_for_a_sign_in = true);
+    git.set_session_credential(&case.server.url("lfs"), "ann", "not-a-real-password");
+    let there = "asks for a sign-in at the address of the content itself";
+    stops(&git, &at, &["1002.bin", "HTTP 401", there, "at the question for the large files", "Nothing was pushed"]);
+    assert_eq!(case.server.lengths(), [0; 0]);
 }
 
 fn oid_of(at: &Place, path: &str) -> String {

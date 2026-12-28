@@ -53,6 +53,24 @@ pub(crate) fn read_with_retries<T>(
     }
 }
 
+/// What a status is read for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum For {
+    /// It is shown. The trees that the index remembers are believed, as `git status` believes them.
+    Showing,
+    /// A write or a removal depends on it: every folder of the index is compared with HEAD.
+    Deciding,
+}
+
+impl For {
+    /// Those who ask at the same time share one scan (`scan_gate`), never one of the other kind.
+    fn scan_key(self, location: &RepositoryLocation) -> String {
+        let folder = location.git_directory.to_string_lossy();
+        // (no path has this character)
+        if self == For::Showing { format!("{folder}\0shown") } else { folder.into_owned() }
+    }
+}
+
 impl Git {
     /// C#: `GitRepository.OpenAsync` (rev-parse) gives the checkout's location.
     /// The checkout's own folder with a `.git` directory is answered in-process (no `rev-parse` process), under the
@@ -111,9 +129,18 @@ impl Git {
 
     /// C#: `ReadWorkspaceStatusAsync` (porcelain v2 with branch headers; the libgit2 route when the index has at
     /// most 12,000 entries, with RouteSelector's rules). `Change` order is Git's.
+    ///
+    /// This is the one to ask before a write or a removal. It compares every folder of the index with HEAD and believes no tree
+    /// that the index remembers: with a wrong one a worktree with a staged change would look clean, and be deleted
+    /// (`what_decides_about_a_worktree_a_stash_and_a_switch_sees_what_is_staged`). What is only shown takes
+    /// [`status_or_refusal`](Self::status_or_refusal) or [`status_since_or_refusal`](Self::status_since_or_refusal).
     pub fn status(&self, location: &RepositoryLocation) -> Result<RepositoryStatus> {
+        self.read_status(location, For::Deciding)
+    }
+
+    fn read_status(&self, location: &RepositoryLocation, reads: For) -> Result<RepositoryStatus> {
         if self.is_native() {
-            let read = crate::held_file::one_read(|| Some(location.clone()), || self.status_native(location));
+            let read = crate::held_file::one_read(|| Some(location.clone()), || self.status_native(location, reads));
             return read.map_err(|error| crate::held_file::told_status(location, error));
         }
         let started = std::time::Instant::now();
@@ -164,7 +191,7 @@ impl Git {
         journal: &crate::WatchJournal,
     ) -> Result<RepositoryStatus> {
         let Some(worktree) = &location.worktree_path else {
-            return self.status(location);
+            return self.read_status(location, For::Showing);
         };
         let untrusted;
         let journal = if journal.paths.is_some() && crate::speed_up::is_network_path(worktree) {
@@ -176,10 +203,10 @@ impl Git {
         let route = |incremental: bool| if incremental { "incremental" } else { "native" };
         if self.is_native() {
             if self.read_options().status == ReadRoute::Command {
-                return self.status(location);
+                return self.read_status(location, For::Showing);
             }
             let ask = || {
-                let key = location.git_directory.to_string_lossy().to_string();
+                let key = For::Showing.scan_key(location);
                 let incremental = std::cell::Cell::new(false);
                 let scanned = self.engine().scans.run(&key, |stop| {
                     read_with_retries(
@@ -210,14 +237,15 @@ impl Git {
             self.used_route("status", route(incremental));
             return Ok(status);
         }
-        self.status(location)
+        self.read_status(location, For::Showing)
     }
 
     /// `status`, but a status the built-in engine refuses (`Unsupported`) still opens the checkout: HEAD, the branch,
     /// the upstream and the operation are read without the working folder, and `refused` carries the reason for
-    /// Changes to show. Any other failure is returned as it is.
+    /// Changes to show. Any other failure is returned as it is. It is for what is shown: a folder whose tree the index remembers
+    /// is not compared with HEAD again, as in `git status`.
     pub fn status_or_refusal(&self, location: &RepositoryLocation) -> Result<RepositoryStatus> {
-        self.or_refusal(location, self.status(location))
+        self.or_refusal(location, self.read_status(location, For::Showing))
     }
 
     /// `status_or_refusal` read with `status_since`: only the journal's paths again when it can vouch for the rest.
@@ -261,7 +289,7 @@ impl Git {
 
     /// The status of the built-in engine: in-process, or `Unsupported` with the reason it declined. There is no
     /// command route to fall back to, and no answer is guessed.
-    fn status_native(&self, location: &RepositoryLocation) -> Result<RepositoryStatus> {
+    fn status_native(&self, location: &RepositoryLocation, reads: For) -> Result<RepositoryStatus> {
         let options = self.read_options();
         if options.status == ReadRoute::Command {
             return Err(unsupported_error(
@@ -281,10 +309,12 @@ impl Git {
         // A race with another writer is retried a few times, then reported as `Busy` (try again): a transient
         // state is never "not supported", and the next refresh reads the repository again.
         // One scan per checkout at a time with one waiting: a newer request stops an older scan at its next checkpoint.
-        let key = location.git_directory.to_string_lossy().to_string();
-        let scanned = self.engine().scans.run(&key, |stop| {
+        let scanned = self.engine().scans.run(&reads.scan_key(location), |stop| {
             read_with_retries(
-                || native::read_status_stoppable(self, location, stop),
+                || match reads {
+                    For::Showing => native::read_shown_status(self, location, stop),
+                    For::Deciding => native::read_status_stoppable(self, location, stop),
+                },
                 std::time::Duration::from_millis(40),
             )
         });
@@ -415,5 +445,24 @@ impl Git {
             index += 2;
         }
         Ok(if name.is_empty() && email.is_empty() { None } else { Some(Identity { name, email }) })
+    }
+}
+
+#[cfg(test)]
+mod for_tests {
+    use super::*;
+
+    /// Those who ask while a scan of the same key runs get its answer. A removal must not go by the answer of a refresh.
+    #[test]
+    fn what_decides_has_a_scan_of_its_own() {
+        let at = |folder: &str| RepositoryLocation {
+            common_directory: folder.into(),
+            git_directory: folder.into(),
+            worktree_path: None,
+            is_bare: true,
+        };
+        let keys = ["one", "two"].map(|folder| [For::Showing, For::Deciding].map(|reads| reads.scan_key(&at(folder))));
+        let keys = keys.concat();
+        assert_eq!(keys.iter().collect::<std::collections::HashSet<_>>().len(), 4, "{keys:?}");
     }
 }

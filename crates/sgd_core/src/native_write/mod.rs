@@ -74,7 +74,7 @@ pub mod staging;
 pub(crate) mod stand;
 pub(crate) mod state_files;
 pub mod stopped_switch;
-mod submodules_left;
+pub(crate) mod submodules_left;
 pub(crate) mod template;
 pub mod worktree_guard;
 pub(crate) mod worktree_lfs;
@@ -144,6 +144,7 @@ use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::Repository;
+use std::rc::Rc;
 
 /// `folder` with every junction and link in it resolved, in the plain form (no `\\?\`), or as given when it cannot be.
 pub(crate) fn resolved_folder(folder: &std::path::Path) -> std::path::PathBuf {
@@ -155,6 +156,41 @@ pub(crate) fn resolved_folder(folder: &std::path::Path) -> std::path::PathBuf {
     match text.strip_prefix(r"\\?\") {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => std::path::PathBuf::from(rest),
         _ => canonical,
+    }
+}
+
+/// Where a repository keeps its objects. It is all that the threads of a write open: they read and write contents, and ask for
+/// no setting, which is decided before they start, from the repository of the operation. To open a repository reads and
+/// parses its settings (`tests/native_openings.rs`).
+#[derive(Clone, Debug)]
+pub(crate) struct Objects {
+    folder: std::path::PathBuf,
+    /// Or why it is not known, which every opening then says.
+    format: std::result::Result<Format, String>,
+}
+
+impl Objects {
+    pub(crate) fn of(repo: &Repository) -> Objects {
+        let format = Format::of(repo).map_err(|error| error.message().to_string());
+        Objects { folder: repo.commondir().join("objects"), format }
+    }
+
+    /// A store of the thread's own, with a lock and a cache of its own. It has the alternates of the folder, and finds what
+    /// was written before (`tests/native_shared_objects.rs`).
+    pub(crate) fn open(&self) -> std::result::Result<git2::Odb<'static>, git2::Error> {
+        self.format.as_ref().map_err(|why| git2::Error::from_str(why))?.open_objects(&self.folder)
+    }
+}
+
+/// `Repository::find_blob` where there is only the store.
+pub(crate) fn find_blob<'o>(
+    objects: &'o git2::Odb<'_>,
+    id: git2::Oid,
+) -> std::result::Result<git2::OdbObject<'o>, git2::Error> {
+    let object = objects.read(id)?;
+    match object.kind() {
+        git2::ObjectType::Blob => Ok(object),
+        _ => Err(git2::Error::from_str("the requested type does not match the type in the ODB")),
     }
 }
 
@@ -195,7 +231,11 @@ fn reopened_through_resolved_folders(repo: Repository, workdir: &std::path::Path
 /// A fresh libgit2 handle for one write: the search paths come from the engine's configuration context (never from
 /// anything of our own), the checkout is opened at its working folder so that HEAD and the index are the
 /// worktree's own, and nothing is cached between writes.
-pub(crate) fn open_for_write(git: &Git, location: &RepositoryLocation, operation: &str) -> Result<Repository> {
+///
+/// The settings are those of this moment until the write ends: Git reads them once, too, when it starts, and a hook of the
+/// write that changes one changes what comes next (`tests/native_settings_meanwhile.rs`). So the one handle is enough, also for
+/// the step under the index lock ([`index_txn::IndexTxn::begin_in`]).
+pub(crate) fn open_for_write(git: &Git, location: &RepositoryLocation, operation: &str) -> Result<Rc<Repository>> {
     if let Err(reason) = git.config_context().activate() {
         return Err(unsupported_error(operation.to_string(), reason.reason().to_string()));
     }
@@ -218,7 +258,14 @@ pub(crate) fn open_for_write(git: &Git, location: &RepositoryLocation, operation
     let settings = config.snapshot().map_err(unreadable)?;
     flush::read(&settings, operation)?;
     sharing::read(&repo, &settings, operation)?;
-    Ok(repo)
+    repo.set_config(&settings).map_err(unreadable)?;
+    Ok(Rc::new(repo))
+}
+
+/// The index as its file is now, which belongs to no repository: beside an [`index_txn::IndexTxn`], whose repository has the
+/// locked one. (`Repository::read_index` would take that away from it.)
+pub(crate) fn index_on_disk(repo: &Repository) -> Result<git2::Index> {
+    format_of(repo)?.open_index(&repo.path().join("index")).map_err(|e| fatal(&e))
 }
 
 /// The format of a repository's object ids; one that is not known here ends the write before it starts.
@@ -480,5 +527,34 @@ pub(crate) fn failpoint(name: &str) -> std::io::Result<()> {
         None => Ok(()),
         Some(false) => Err(std::io::Error::other(format!("injected failure at {name}"))),
         Some(true) => panic!("the process died at {name}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the threads say of an object is what the repository says: there, missing, or of another kind.
+    #[test]
+    fn a_store_says_of_an_object_what_the_repository_says() {
+        for ids in [Format::Sha1, Format::Sha256] {
+            let folder = std::env::temp_dir().join(format!("sgd-store-says-{ids:?}-{}", std::process::id()));
+            let mut options = git2::RepositoryInitOptions::new();
+            options.bare(true).object_format(ids.to_git2());
+            let repo = Repository::init_opts(&folder, &options).unwrap();
+            let (blob, tree) = (repo.blob(b"text").unwrap(), repo.treebuilder(None).unwrap().write().unwrap());
+            let missing = ids.hash(git2::ObjectType::Blob, b"another").unwrap();
+            let store = Objects::of(&repo).open().unwrap();
+            assert_eq!(find_blob(&store, blob).unwrap().data(), b"text");
+            for id in [tree, missing] {
+                let (theirs, ours) = (repo.find_blob(id).err().unwrap(), find_blob(&store, id).err().unwrap());
+                assert_eq!(ours.message(), theirs.message());
+            }
+            // (what is written after the store was opened is found, too)
+            let later = repo.blob(b"later").unwrap();
+            assert_eq!(find_blob(&store, later).unwrap().data(), b"later");
+            drop((store, repo));
+            let _ = std::fs::remove_dir_all(&folder);
+        }
     }
 }

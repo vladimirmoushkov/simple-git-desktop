@@ -39,6 +39,7 @@ use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Index, IndexEntry, IndexTime, Oid, Repository};
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 pub(super) const MERGE_WORDING: Wording = Wording {
     verb: "merge",
@@ -398,7 +399,7 @@ pub(super) fn said_with(text: &str, notices: &[String]) -> String {
 pub(super) fn land(
     git: &Git,
     location: &RepositoryLocation,
-    repo: &Repository,
+    repo: &Rc<Repository>,
     head_tree: Oid,
     worked: Oid,
     stages: &[&MergedEntry],
@@ -537,7 +538,7 @@ pub(super) fn staged_changes_in_the_way() -> anyhow::Error {
 pub(super) fn land_changes(
     git: &Git,
     location: &RepositoryLocation,
-    repo: &Repository,
+    repo: &Rc<Repository>,
     changes: &[Change],
     stages: &[&MergedEntry],
     auto_merge: Option<Oid>,
@@ -592,7 +593,7 @@ pub(super) fn land_changes(
     if let Some(question) = question.as_mut() {
         question.ask()?;
     }
-    let mut txn = IndexTxn::begin_seen(&super::resolved_folder(repo.path()), operation, seen)?;
+    let mut txn = IndexTxn::begin_in(repo, operation, seen)?;
     if let Some(head_tree) = compared_with
         && !txn.is_as_seen()
     {
@@ -739,7 +740,8 @@ pub(super) fn land_changes(
 fn git_brings_back_its_stash(git: &Git, repo: &Repository, operation: &str) -> bool {
     use crate::native_patch::convert::Converter;
     let stuck = || -> Result<bool> {
-        let mut index = repo.read_index()?;
+        // (the move may be under way: the repository keeps the index it has)
+        let mut index = super::index_on_disk(repo)?;
         // (Git writes the index as a tree for its stash too; the folders the index remembers are taken as they are)
         let head = repo.head()?.peel_to_tree()?;
         if let Ok(staged) = super::index_tree::write(repo, &mut index, false)
@@ -1131,21 +1133,26 @@ fn merge_branch_run(
     Ok(landed.notices.into_iter().chain(left).collect())
 }
 
-/// `merge.autostash`, where there is something to put aside: a change of a tracked file, staged or not. Without one Git
-/// makes no stash and merges as ever.
-fn refuse_autostash(repo: &Repository, head: Oid, operation: &str) -> Result<()> {
+/// Whether `merge.autostash` is on and there is something to put aside: a change of a tracked file, staged or not. Without
+/// one Git makes no stash and merges as ever.
+pub(crate) fn has_to_put_aside(repo: &Repository, head: Oid, operation: &str) -> Result<bool> {
     if config_value::flag(&repo.config()?, "merge.autostash").unsupported(operation)? != Some(true) {
-        return Ok(());
+        return Ok(false);
     }
     let head_tree = repo.find_commit(head).map_err(|e| super::fatal(&e))?.tree_id();
     let mut options = git2::DiffOptions::new();
     options.ignore_submodules(true);
     let index = repo.read_index().map_err(|e| super::fatal(&e))?;
-    if staged_in(repo, &index, head_tree)?.is_empty() {
-        let diff = repo.diff_index_to_workdir(Some(&index), Some(&mut options)).map_err(|e| super::fatal(&e))?;
-        if diff.deltas().len() == 0 {
-            return Ok(());
-        }
+    if !staged_in(repo, &index, head_tree)?.is_empty() {
+        return Ok(true);
+    }
+    let diff = repo.diff_index_to_workdir(Some(&index), Some(&mut options)).map_err(|e| super::fatal(&e))?;
+    Ok(diff.deltas().len() > 0)
+}
+
+fn refuse_autostash(repo: &Repository, head: Oid, operation: &str) -> Result<()> {
+    if !has_to_put_aside(repo, head, operation)? {
+        return Ok(());
     }
     Err(unsupported_error(
         operation.to_string(),
@@ -1185,7 +1192,7 @@ pub(super) fn staged_in(repo: &Repository, index: &git2::Index, head_tree: Oid) 
 fn fast_forward(
     git: &Git,
     location: &RepositoryLocation,
-    repo: &Repository,
+    repo: &Rc<Repository>,
     hooks: &mut HookSet,
     branch: &str,
     head_id: Oid,
@@ -1299,8 +1306,9 @@ fn not_committed(git_dir: &std::path::Path, error: &anyhow::Error) -> anyhow::Er
     staged_only(git_dir, error, "Commit it, or abort it")
 }
 
-/// The merge is over. What is to be said of files that stay, and when the hook keeps `AUTO_MERGE`.
-fn clear_merge_files(repo: &Repository, hooks: &mut HookSet, cancel: &Cancel) -> Result<Vec<String>> {
+/// The merge, or the fast-forward of a pull, is over. What is to be said of files that stay, and when the hook keeps
+/// `AUTO_MERGE`. (`SQUASH_MSG` stays, as with Git.)
+pub(crate) fn clear_merge_files(repo: &Repository, hooks: &mut HookSet, cancel: &Cancel) -> Result<Vec<String>> {
     let left = super::state_files::end_merge(repo.path());
     let kept = super::hooks::end_auto_merge(repo.path(), super::format_of(repo)?, hooks, cancel);
     Ok(left.into_iter().chain(kept).collect())

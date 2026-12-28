@@ -27,12 +27,15 @@ use crate::native_write::guards::{UseKind, UsesOf, folder_of, used_branches};
 use crate::native_write::hooks::{HookSet, RefTransaction, Strength};
 use crate::native_write::init::{Made, check_formats};
 use crate::native_write::remote_rules::{self, Found, Table};
+use crate::network_auth::service_of;
 use crate::network_conn::Link;
 use crate::network_current::Current;
 use crate::network_error::{PushEnd, PushUnsure, http_status};
-use crate::network_policy::{check_local_push_target, local_path};
+use crate::network_policy::protections::{check_passwords, has_password};
+use crate::network_policy::{Denial, check_local_push_target, local_path, repository_address};
 use crate::network_push_notes::PushNotes;
 use crate::network_refs::{self, Plan, RemoteRef, Spec, TagMode, Update, apply, followed_tags, plan, stale};
+use crate::network_sign_in_scope::{repository_key, scope_for};
 use crate::object_id::Format;
 use crate::parse::{ensure_object_id, operation};
 use crate::process::{GitError, full_path, git_error, unsupported_error};
@@ -56,6 +59,9 @@ pub(crate) struct CloneOptions<'a> {
     pub from_user: Option<bool>,
     /// The new repository takes the object format of its source; else a source with SHA-256 names is refused.
     pub follow_format: bool,
+    /// The settings of the repository that a submodule is cloned for: `transfer.credentialsInUrl` counts there too. (Git goes
+    /// by the settings of the person and the system only.)
+    pub above: Option<&'a Config>,
 }
 
 /// The working state of one network operation.
@@ -79,6 +85,8 @@ struct Engine<'a> {
     from_user: Option<bool>,
     /// The repository is a clone's, still empty, and takes the object format of the server.
     follow_format: bool,
+    /// The fetch is that of the person's own clone.
+    persons_clone: bool,
     /// Git's `GIT_REFLOG_ACTION` while a pull runs ("pull --ff-only --no-rebase"): the fetch of a pull writes it, instead of
     /// "fetch <remote>", into the reflogs of the references it updates.
     action: Option<String>,
@@ -105,7 +113,7 @@ pub(crate) fn open_repository(git: &Git, location: &RepositoryLocation) -> Resul
         .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))
 }
 
-fn is_missing_remote(name: &str) -> anyhow::Error {
+pub(crate) fn is_missing_remote(name: &str) -> anyhow::Error {
     let name = config_value::shown_address(name);
     git_error(
         format!(
@@ -402,6 +410,7 @@ impl<'a> Engine<'a> {
             all_tags: Default::default(),
             from_user: None,
             follow_format: false,
+            persons_clone: false,
             action: None,
             _flushes: flushes,
             _sharing: sharing,
@@ -642,7 +651,7 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         };
         // FETCH_HEAD shows the address as it is written in the configuration
         let written = url.clone();
-        let url = self.relative_to_worktree(url);
+        let url = self.connected_address(url);
         let tags = match config_value::bytes(&self.config, &format!("remote.{name}.tagopt")).refused()?.as_deref() {
             _ if self.all_tags.get() => TagMode::All,
             Some(b"--tags") => TagMode::All,
@@ -661,9 +670,15 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         crate::network_policy::check_protocol_allowed_as(self.git, &self.config, &url, self.from_user)?;
         crate::network_policy::check_transfer_settings(&self.config, false, true)?;
         crate::network_policy::check_remote_side_program(&self.config, &name, &url, false)?;
+        self.notices.borrow_mut().extend(self.passwords_in_addresses(&name, &url)?);
         network_refs::check_committer(self.git, &self.config)?;
         let mut link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
         link.start_in(&self.repo);
+        link.signs_in_for(scope_for(&self.repo, &self.config, &link.connect_url)?);
+        if self.persons_clone {
+            let typed = config_value::bytes(&self.config, &format!("remote.{name}.url")).refused()?;
+            link.is_the_persons_clone(typed.as_deref() != Some(url.as_bytes()));
+        }
         link.choose_proxy(&self.config, &name)?;
         let anonymous_merges = self.repo.find_remote(&name).is_err() && !merges_of.is_empty();
         let mut rules: Vec<&[u8]> = specs.iter().map(|text| text.as_bytes()).collect();
@@ -693,8 +708,11 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                 128,
             ));
         }
-        let _promised =
-            if self.is_promisor(&name).refused()? { Some(Promised::from_now_on(&self.repo)?) } else { None };
+        let _promised = if crate::partial_clone::is_promisor(&self.config, &name).refused()? {
+            Some(Promised::from_now_on(&self.repo)?)
+        } else {
+            None
+        };
         let arrived = self
             .repo
             .odb()
@@ -1173,12 +1191,14 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         } else {
             return Err(is_missing_remote(name));
         };
-        let url = self.relative_to_worktree(url);
+        let url = self.connected_address(url);
         crate::network_policy::check_protocol_allowed(self.git, &self.config, &url)?;
         crate::network_policy::check_transfer_settings(&self.config, false, true)?;
         crate::network_policy::check_remote_side_program(&self.config, name, &url, false)?;
+        self.passwords_in_addresses(name, &url)?;
         let mut link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
         link.start_in(&self.repo);
+        link.signs_in_for(scope_for(&self.repo, &self.config, &link.connect_url)?);
         link.choose_proxy(&self.config, name)?;
         self.cancel.check()?;
         let mut anonymous = self
@@ -1208,14 +1228,38 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         Ok(heads)
     }
 
-    /// A relative local path names a place from the worktree's top folder, as Git reads it, whatever folder the app runs in.
-    fn relative_to_worktree(&self, url: String) -> String {
-        match local_path(&url) {
+    /// What `transfer.credentialsInUrl` says about the addresses of the remote `name`: a sentence for the person, or an error.
+    /// Git looks at every `url` after `insteadOf`, also when a push goes to another address. `used`, where this transfer goes,
+    /// is looked at too: Git lets a `pushurl`, and what `pushInsteadOf` makes, pass with a password.
+    fn passwords_in_addresses(&self, name: &str, used: &str) -> Result<Option<String>> {
+        let setting = |key: &str| config_value::shown(format!("remote.{name}.{key}").as_bytes());
+        let urls = address_list(&self.config, &format!("remote.{name}.url")).refused()?;
+        let is_written =
+            |address: &Setting| std::str::from_utf8(address.bytes().unwrap_or_default()).is_ok_and(has_password);
+        // (one that is not text is refused where it is used)
+        let found = urls.iter().find(|url| rewritten(&self.config, url).is_ok_and(|address| has_password(&address)));
+        let place = match found {
+            Some(url) if is_written(url) => Some(format!("The address in {}", setting("url"))),
+            Some(_) => Some(format!("The address that a rule of insteadOf makes of {}", setting("url"))),
+            None if !has_password(used) => None,
+            None if urls.is_empty() => Some("The address of the remote".to_string()),
+            None => Some(match address_list(&self.config, &format!("remote.{name}.pushurl")).refused()?.is_empty() {
+                true => format!("The address that a rule of pushInsteadOf makes of {}", setting("url")),
+                false => format!("The address in {}", setting("pushurl")),
+            }),
+        };
+        check_passwords(&self.config, place)
+    }
+
+    /// The address to connect to. A relative local path names a place from the worktree's top folder, as Git reads it, whatever
+    /// folder the app runs in, and a local address leads to the repository that Git finds there.
+    fn connected_address(&self, url: String) -> String {
+        repository_address(match local_path(&url) {
             Some(path) if path.is_relative() && !url.contains("://") => {
                 full_path(self.repo.workdir().unwrap_or(self.repo.path()).join(path)).to_string_lossy().into_owned()
             }
             _ => url,
-        }
+        })
     }
 
     /// Git refuses to fetch into a branch any worktree of the repository uses: checked out, in a rebase or a bisect.
@@ -1281,16 +1325,6 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         };
         let packs = self.repo.commondir().join("objects/pack");
         crate::connectivity::lost(&self.repo, &wanted, Some((arrived, &packs)), &near, &tips, self.cancel)
-    }
-
-    /// Whether `remote` is the one a partial clone gets its missing objects from: the clone wrote
-    /// `remote.<name>.promisor` and `partialCloneFilter`, an old one `extensions.partialClone`. As with Git, each of them
-    /// is enough.
-    fn is_promisor(&self, remote: &str) -> Read<bool> {
-        let named = config_value::bytes(&self.config, "extensions.partialclone")?;
-        Ok(config_value::flag(&self.config, &format!("remote.{remote}.promisor"))?.unwrap_or(false)
-            || config_value::bytes(&self.config, &format!("remote.{remote}.partialclonefilter"))?.is_some()
-            || named.is_some_and(|name| name == remote.as_bytes()))
     }
 
     /// The names of the references that are no links, also of those that cannot be read.
@@ -1452,13 +1486,15 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         let spec = Spec::parse(refspec).ok_or_else(|| invalid_argument("The refspec is not valid."))?;
         // (what the pre-push hook is given: the address after `insteadOf` and `pushInsteadOf`, a relative folder still relative)
         let told_url = url.clone();
-        let url = self.relative_to_worktree(url);
+        let url = self.connected_address(url);
         crate::network_policy::check_protocol_allowed(self.git, &self.config, &url)?;
         crate::network_policy::check_transfer_settings(&self.config, true, false)?;
         crate::network_policy::check_remote_side_program(&self.config, remote_name, &url, true)?;
+        notes.password.replace(self.passwords_in_addresses(remote_name, &url)?);
         let with_submodules = crate::network_policy::submodule_recurse_counts(&self.config)?;
         let mut link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
         link.start_in(&self.repo);
+        link.signs_in_for(scope_for(&self.repo, &self.config, &link.connect_url)?);
         link.choose_proxy(&self.config, remote_name)?;
         link.keep_of_a_push(&self.config)?;
         let mut local_target = None;
@@ -1468,12 +1504,8 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             } else {
                 full_path(self.repo.workdir().unwrap_or(self.repo.path()).join(path))
             };
-            // (of `file://user:password@host/folder` a password would be in the name of the folder)
-            let shown = match config_value::shown_address(&url) {
-                shown if shown != url => shown,
-                _ => absolute.display().to_string(),
-            };
-            let target = check_local_push_target(self.git, &absolute, &shown, Format::of(&self.repo)?)?;
+            let shown = crate::network_policy::shown_folder(&url, &absolute);
+            let target = check_local_push_target(self.git, &self.repo, &absolute, &shown)?;
             if let Some(instead) = &target.instead {
                 link.connect_url = instead.clone();
             }
@@ -1503,6 +1535,9 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         let force = spec.force;
         let src = spec.src.clone();
         let dst = spec.dst.clone().unwrap_or_else(|| spec.src.clone());
+        if let Some(target) = &local_target {
+            target.check_hidden(&dst)?;
+        }
         let follow_tags = config_value::flag(&self.config, "push.followTags").refused()? == Some(true);
         let mut refspecs = vec![refspec.to_string()];
         // the tags that go with the branch, and the branch's rejection where they go all the same (said after they have)
@@ -1528,7 +1563,9 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                             .unwrap_or_else(|| link.map_error(error)));
                     }
                 };
-                let heads = remote_heads(connected.remote())?;
+                let mut heads = remote_heads(connected.remote())?;
+                // (what a folder hides is not in the list that Git gets of it)
+                heads.retain(|head| local_target.as_ref().is_none_or(|target| target.check_hidden(&head.name).is_ok()));
                 let new = self
                     .repo
                     .refname_to_id(&src)
@@ -1550,13 +1587,14 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                         && moves
                         && old.map_or(Ok(false), |old| self.is_fast_forward(old, new).map(|yes| !yes))?
                     {
-                        Some(push_rejected(&display, &src, &dst, "non-fast-forward"))
+                        Some(push_rejected(&display, &src, &dst, NOT_FORWARD))
                     } else {
-                        local_target
-                            .as_ref()
-                            .filter(|_| moves)
-                            .and_then(|target| target.denies(&dst, old.is_some()))
-                            .map(|why| remote_rejected(&display, &src, &dst, &why))
+                        match local_target.as_ref().filter(|_| moves).and_then(|to| to.denies(&dst, old.is_some())) {
+                            None => None,
+                            Some(Denial::Rejected(why)) => Some(remote_rejected(&display, &src, &dst, &why)),
+                            // (the tags stay here too)
+                            Some(Denial::Refused(why)) => return Err(why),
+                        }
                     };
                     if branch_rejected.is_some() {
                         refspecs.clear();
@@ -1598,7 +1636,7 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                     if !force && !old.is_zero() && old != new {
                         let why = match self.is_fast_forward(old, new) {
                             Ok(true) => None,
-                            Ok(false) => Some(push_rejected(&display, &src, &name, "non-fast-forward")),
+                            Ok(false) => Some(push_rejected(&display, &src, &name, NOT_FORWARD)),
                             Err(error) => Some(error),
                         };
                         if let Some(why) = why {
@@ -1610,8 +1648,11 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                 for update in updates.iter().filter(|update| update.src() != update.dst()) {
                     let name = update.dst_refname().unwrap_or("");
                     let is_listed = !update.src().is_zero();
-                    if let Some(why) = local_target.as_ref().and_then(|target| target.denies(name, is_listed)) {
-                        *rejection.borrow_mut() = Some(remote_rejected(&display, &src, name, &why));
+                    if let Some(denial) = local_target.as_ref().and_then(|target| target.denies(name, is_listed)) {
+                        *rejection.borrow_mut() = Some(match denial {
+                            Denial::Rejected(why) => remote_rejected(&display, &src, name, &why),
+                            Denial::Refused(why) => why,
+                        });
                         return Err(git2::Error::from_str("denied by the remote's worktrees"));
                     }
                 }
@@ -1680,6 +1721,9 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                         "the pre-push hook failed"
                     }));
                 }
+                crate::network_push_check::listed(
+                    updates.iter().filter_map(|to| Some((to.dst_refname().ok()?.to_string(), to.src()))).collect(),
+                );
                 // the server accepted the request that asked for the push
                 link.confirm_sent();
                 // A pack does nothing before its last bytes are there, so from its first bytes on (below) the push may have
@@ -1708,7 +1752,10 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             });
             callbacks.push_update_reference(|name, status| {
                 match status {
-                    Some(status) => refused_by_remote.borrow_mut().push((name.to_string(), status.to_string())),
+                    Some(status) => {
+                        let why = if crate::network_push_check::is_rewind(name) { NOT_FORWARD } else { status };
+                        refused_by_remote.borrow_mut().push((name.to_string(), why.to_string()));
+                    }
                     None => accepted_by_remote.borrow_mut().push(name.to_string()),
                 }
                 Ok(())
@@ -1720,7 +1767,9 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             options.proxy_options(link.proxy()?);
             options.follow_redirects(link.redirects());
             options.custom_headers(&link.headers()).map_err(|error| link.map_error(error))?;
-            let checks = local_target.is_some().then(|| crate::network_push_check::begin(&self.repo, self.cancel));
+            let checks = local_target
+                .as_ref()
+                .map(|to| crate::network_push_check::begin(&self.repo, to.denies_rewinds(), &to.who, self.cancel));
             let mut sent = remote.push(&refspecs, Some(&mut options));
             if link.was_push_closed()
                 && let Err(error) = sent
@@ -1844,15 +1893,24 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                 }
             }
         }
+        if let Some(target) = &local_target {
+            let moved = updated.iter().filter(|(name, old, new)| old != new && accepted.contains(name));
+            notes.warnings.replace(moved.filter_map(|(name, ..)| target.warning(name)).collect());
+        }
         // what went although the push as a whole did not: Git lists each reference, so the person must be told
         let branch_went = updated.iter().any(|(name, old, new)| *name == dst && old != new && accepted.contains(name));
         let tags_went: Vec<&str> = tags.iter().filter(|tag| accepted.contains(tag)).map(String::as_str).collect();
         let what_went = what_went(branch_went.then_some(dst.as_str()), &tags_went);
         if !refused.is_empty() {
-            let mut text = format!("To {}\n", link.display_url);
+            let mut text = String::new();
+            // (a server says such things itself)
+            for (name, _) in refused.iter().filter(|(_, why)| local_target.is_some() && why == NOT_FORWARD) {
+                text.push_str(&format!("remote: error: denying non-fast-forward {name} (you should pull first)\n"));
+            }
+            text.push_str(&format!("To {}\n", link.display_url));
             for (name, why) in &refused {
                 let source = if *name == dst { &src } else { name };
-                text.push_str(&format!(" ! [remote rejected] {source} -> {name} ({why})\n"));
+                text.push_str(&format!(" ! [remote rejected] {} ({why})\n", source_and_target(source, name)));
             }
             text.push_str(&format!("error: failed to push some refs to '{}'", link.display_url));
             return Err(git_error(with_line(text, &what_went), 1));
@@ -2204,9 +2262,20 @@ fn remote_heads(remote: &git2::Remote<'_>) -> Result<Vec<RemoteRef>> {
 
 /// Git's words for a branch the repository on the other side does not take.
 fn remote_rejected(url: &str, src: &str, dst: &str, why: &str) -> anyhow::Error {
-    let short = |name: &str| name.strip_prefix("refs/heads/").unwrap_or(name).to_string();
-    let what = if src.is_empty() { short(dst) } else { format!("{} -> {}", short(src), short(dst)) };
+    let what = source_and_target(src, dst);
     git_error(format!("To {url}\n ! [remote rejected] {what} ({why})\nerror: failed to push some refs to '{url}'"), 1)
+}
+
+/// Why a branch gets no value that was not built on the one it has.
+const NOT_FORWARD: &str = "non-fast-forward";
+
+/// `main -> main`, the names as Git shows them. Without a source the target is deleted.
+fn source_and_target(src: &str, dst: &str) -> String {
+    let short = |name: &str| {
+        let short = name.strip_prefix("refs/heads/").or(name.strip_prefix("refs/tags/"));
+        short.unwrap_or(name).to_string()
+    };
+    if src.is_empty() { short(dst) } else { format!("{} -> {}", short(src), short(dst)) }
 }
 
 /// The refusal of a push for which Git would push the submodule at `path` first.
@@ -2222,7 +2291,7 @@ fn with_a_submodule(path: String) -> anyhow::Error {
 }
 
 fn push_rejected(url: &str, source: &str, destination: &str, why: &str) -> anyhow::Error {
-    let hint = if why == "non-fast-forward" {
+    let hint = if why == NOT_FORWARD {
         "\nhint: Updates were rejected because the tip of your current branch is behind\nhint: its remote counterpart. \
          Integrate the remote changes before pushing again."
     } else {
@@ -2477,7 +2546,8 @@ impl Git {
         check_formats(self, "clone", Made::ByClone)?;
         // an address rule that cannot be read is refused before anything is made
         if let Ok(global) = Config::open_default() {
-            instead_of(&global, &clone_address(remote, parent)).refused()?;
+            let address = instead_of(&global, &clone_address(remote, parent)).refused()?;
+            check_passwords(&global, has_password(&address).then(|| "The address to clone".to_string()))?;
         }
         let existed = path.try_exists()?;
         let root = if existed { path } else { parent };
@@ -2496,7 +2566,7 @@ impl Git {
             // whatever the server's reference names are (libgit2's clone cannot write a name that is not text, not a file
             // name here, or that differs only in capitals from another, and fetching again after its failure would download
             // the pack twice).
-            let options = CloneOptions { progress, cancel, profile, from_user: None, follow_format: true };
+            let options = CloneOptions { progress, cancel, profile, from_user: None, follow_format: true, above: None };
             clone_notes.extend(self.clone_by_fetch(remote, parent, &stage, &options)?);
             let report = |progress_value: Progress| {
                 if let Some(report) = progress {
@@ -2512,11 +2582,16 @@ impl Git {
                     git_error(format!("Could not create the destination {}. {error}", path.display()), -1)
                 })?;
             }
-            std::fs::rename(stage.join(".git"), path.join(".git")).map_err(|error| {
+            let _ = crate::native_write::failpoint("clone:move");
+            crate::held_file::move_folder(&stage.join(".git"), &path.join(".git")).map_err(|error| {
+                if !existed {
+                    let _ = std::fs::remove_dir(path);
+                }
                 git_error(format!("Could not move the cloned repository into {}. {error}", path.display()), -1)
             })?;
             Ok(())
-        })();
+        })()
+        .map_err(|error| crate::held_file::told_new(&stage.join(".git"), error));
         if outcome.is_err() && stage.symlink_metadata().is_ok_and(|metadata| metadata.is_dir()) {
             crate::network::remove_clone(&stage.join(".git"));
         }
@@ -2697,13 +2772,17 @@ impl Git {
         stage: &Path,
         options: &CloneOptions<'_>,
     ) -> Result<Vec<String>> {
-        let CloneOptions { progress, cancel, profile, from_user, follow_format } = *options;
+        let CloneOptions { progress, cancel, profile, from_user, follow_format, .. } = *options;
         let address = clone_address(remote, base);
         let _sharing = crate::native_write::sharing::enter();
+        let _patience = crate::held_file::patience();
+        // (where a test holds a file)
+        let before = |step: &str| drop(crate::native_write::failpoint(step));
         {
             let failed = |error: git2::Error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128);
             let mut made = git2::RepositoryInitOptions::new();
             crate::native_write::template::Template::chosen(self, base)?.prepare(&stage.join(".git"), &mut made)?;
+            before("clone:repository");
             let repo = Repository::init_opts(stage, &made).map_err(failed)?;
             crate::native_write::sharing::new_repository(repo.path(), "clone a repository")?;
             // (hooks that cannot be run are refused before the connection)
@@ -2711,6 +2790,7 @@ impl Git {
                 HookSet::locate(self, &repo, "clone")?
                     .ensure_runnable("clone", &crate::native_write::first_hooks::HOOKS)?;
             }
+            before("clone:remote");
             repo.remote("origin", &address).map_err(failed)?;
             // A folder says its format before the connection, and the repository is opened with it below: libgit2 makes its
             // reader of the list a shallow history begins at when it opens one, for the names it has then. (A server that
@@ -2719,8 +2799,9 @@ impl Git {
                 let config = repo
                     .config()
                     .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
-                let source = local_path(&instead_of(&config, &address).refused()?);
+                let source = local_path(&repository_address(instead_of(&config, &address).refused()?));
                 if source.and_then(|path| crate::other_repository::format_of_source(&path)) == Some(Format::Sha256) {
+                    before("clone:format");
                     repo.set_empty_object_format(Format::Sha256.to_git2())
                         .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
                 }
@@ -2730,6 +2811,7 @@ impl Git {
         let mut engine = Engine::new(self, &location, cancel, progress)?;
         engine.from_user = from_user;
         engine.follow_format = follow_format;
+        engine.persons_clone = from_user.is_none();
         engine.all_tags.set(true);
         engine.fetch_named("origin".to_string(), profile)?;
         let mut notes = engine.notices.take();
@@ -2763,16 +2845,19 @@ impl Git {
             match chosen {
                 Some((branch, oid)) => {
                     let name = format!("refs/heads/{branch}");
+                    before("clone:branch");
                     repo.reference(&name, oid, false, &reason)
                         .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
                     let mut config = repo
                         .config()
                         .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
+                    before("clone:settings");
                     for (key, value) in [("remote", "origin".to_string()), ("merge", name.clone())] {
                         config
                             .set_str(&format!("branch.{branch}.{key}"), &value)
                             .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
                     }
+                    before("clone:head");
                     repo.set_head(&name)
                         .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
                     // `refs/remotes/origin/HEAD` points at the remote's default branch, as `git clone` sets it
@@ -2782,6 +2867,7 @@ impl Git {
                         || crate::network_packed::read_packed(repo.commondir(), Format::of_id(oid), &tracking)?
                             .is_some()
                     {
+                        before("clone:origin-head");
                         repo.reference_symbolic("refs/remotes/origin/HEAD", &tracking, true, &reason)
                             .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
                         logs.push("refs/remotes/origin/HEAD".to_string());
@@ -2812,6 +2898,7 @@ impl Git {
                     let mut config = repo
                         .config()
                         .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
+                    before("clone:settings");
                     for (key, value) in [("remote", "origin".to_string()), ("merge", format!("refs/heads/{branch}"))] {
                         config
                             .set_str(&format!("branch.{branch}.{key}"), &value)
@@ -2840,6 +2927,7 @@ impl Git {
                     let mut config = repo
                         .config()
                         .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
+                    before("clone:settings");
                     for (key, value) in [("remote", "origin".to_string()), ("merge", format!("refs/heads/{branch}"))] {
                         config
                             .set_str(&format!("branch.{branch}.{key}"), &value)
@@ -2849,8 +2937,10 @@ impl Git {
                 match guess {
                     Some((branch, oid)) => {
                         let name = format!("refs/heads/{branch}");
+                        before("clone:branch");
                         repo.reference(&name, oid, false, &reason)
                             .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
+                        before("clone:head");
                         repo.set_head(&name)
                             .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
                         logged = Some((oid, vec!["HEAD".to_string(), name]));
@@ -2859,6 +2949,7 @@ impl Git {
                 }
             }
         }
+        before("clone:logs");
         match logged {
             Some((oid, names)) => crate::network_refs::write_clone_logs(repo, &reason, oid, &names, packed_head)
                 .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?,
@@ -2869,7 +2960,34 @@ impl Git {
         }
         // a clone leaves no FETCH_HEAD
         let _ = std::fs::remove_file(repo.path().join("FETCH_HEAD"));
+        if from_user.is_none() {
+            self.name_the_typed_account(repo, &engine.config, &address)?;
+        }
         Ok(notes)
+    }
+
+    /// Writes what was chosen for this clone into its settings. For a repository kept apart, the marker. The account into
+    /// `origin`'s address, where that one is kept apart or another account is known for the server: the next fetch then
+    /// sends this one. An address that an `insteadOf` rewrites, or that names a user, is left as it is.
+    fn name_the_typed_account(&self, repo: &Repository, config: &Config, address: &str) -> Result<()> {
+        let used = instead_of(config, address).refused()?;
+        let chosen = repository_key(&used).and_then(|key| self.network().chosen_for(&key));
+        let (Some(chosen), Some((server, user))) = (chosen, service_of(&used)) else { return Ok(()) };
+        let marker = format!("credential.{server}.useHttpPath");
+        let with_account = crate::settings::replace_user_info(address, Some(chosen.username()));
+        let mut settings: Vec<(&str, &str)> = Vec::new();
+        if chosen.only_here {
+            settings.push((&marker, "true"));
+        }
+        if chosen.named && used == address && user.is_none() {
+            settings.push(("remote.origin.url", &with_account));
+        }
+        if settings.is_empty() {
+            return Ok(());
+        }
+        let held = ConfigEdit::begin(repo.commondir(), "clone a repository")?;
+        let text = held.with(&settings)?;
+        held.commit(&text)
     }
 
     /// The transfer half of a submodule's clone: `stage` holds `.git` afterwards, with no file checked out and the address as
@@ -2888,14 +3006,19 @@ impl Git {
         let connect = instead_of(&global, &clone_address(remote, base)).refused()?;
         crate::network_policy::check_protocol_allowed_as(self, &global, &connect, options.from_user)?;
         crate::network_policy::check_transfer_settings(&global, false, true)?;
+        for config in [Some(&global), options.above].into_iter().flatten() {
+            check_passwords(config, has_password(&connect).then(|| "The address of the submodule".to_string()))?;
+        }
         network_refs::check_committer(self, &global)?;
         check_formats(self, "clone a submodule", Made::ByClone)?;
         // a source of the other object format is refused by name, as by a clone
-        if let Some(refusal) = local_path(&connect).and_then(|source| crate::other_repository::refused_source(&source))
+        if let Some(refusal) =
+            local_path(&repository_address(connect)).and_then(|source| crate::other_repository::refused_source(&source))
         {
             return Err(refusal);
         }
         self.clone_by_fetch(remote, base, stage, options)
+            .map_err(|error| crate::held_file::told_new(&stage.join(".git"), error))
     }
 }
 

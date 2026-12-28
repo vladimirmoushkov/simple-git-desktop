@@ -17,10 +17,10 @@ use sgd_workspace::header::{
 use sgd_workspace::platform::OsInfo;
 use sgd_workspace::shell::ShellViewModel;
 use sgd_workspace::signin::{
-    CertificateDialog, CertificatePrompt, CredentialsDialog, CredentialsPrompt, CredentialsReason, EngineToken,
-    HostKeyChangedDialog, HostKeyChangedPrompt, LargeFilesServer, PassphraseDialog, PassphrasePrompt, RedirectPrompt,
-    RedirectRefusedDialog, SshQuestionDialog, SshQuestionPrompt, UnknownHostDialog, UnknownHostPrompt,
-    WindowsAccountDialog, WindowsAccountPrompt,
+    CertificateDialog, CertificatePrompt, CredentialsDialog, CredentialsExtras, CredentialsPlace, CredentialsPrompt,
+    CredentialsReason, EngineToken, HostKeyChangedDialog, HostKeyChangedPrompt, LargeFilesServer, PassphraseDialog,
+    PassphrasePrompt, RedirectPrompt, RedirectRefusedDialog, SshQuestionDialog, SshQuestionPrompt, UnknownHostDialog,
+    UnknownHostPrompt, WindowsAccountDialog, WindowsAccountPrompt,
 };
 use sgd_workspace::workflow::{
     CherryPickDialog, CherryPickPlan, CommitEditorDialog, SquashDialog, SquashPlan, StashDialog, UndoCommitDialog,
@@ -52,6 +52,9 @@ pub const NAMES: &[&str] = &[
     "cherry-pick-long",
     "signin-credentials",
     "signin-credentials-rejected",
+    "signin-credentials-only-here",
+    "signin-credentials-404",
+    "signin-credentials-other-account",
     "signin-credentials-long",
     "signin-passphrase",
     "signin-passphrase-signing",
@@ -235,6 +238,78 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
             commits[1].parents.push("9999999999999999999999999999999999999999".into());
             over!(CherryPickDialog::new(plan(commits, "release/1.4"), 2, true))
         }
+        "signin-credentials-only-here" => over!(CredentialsDialog::new(
+            CredentialsPrompt {
+                url: "https://git.example.com/team/orchard-planner.git".into(),
+                host: "git.example.com".into(),
+                username: None,
+                reason: CredentialsReason::NothingStored,
+                saved_refused: false,
+                username_locked: false,
+                large_files: None,
+                header_kept_back: None,
+                extras: CredentialsExtras {
+                    place: CredentialsPlace::Choice {
+                        repository: "https://git.example.com/team/orchard-planner.git".into(),
+                        fixed: false,
+                        offered: true,
+                    },
+                    other_accounts: vec!["ann".into()],
+                    in_a_clone: true,
+                    ..Default::default()
+                },
+            },
+            true,
+            OsInfo::current(),
+        )),
+        "signin-credentials-404" => over!(CredentialsDialog::new(
+            CredentialsPrompt {
+                url: "https://git.example.com/team/orchard-planner.git".into(),
+                host: "git.example.com".into(),
+                username: Some("ann".into()),
+                reason: CredentialsReason::NotShown,
+                saved_refused: false,
+                username_locked: false,
+                large_files: None,
+                header_kept_back: None,
+                extras: CredentialsExtras {
+                    place: CredentialsPlace::Choice {
+                        repository: "https://git.example.com/team/orchard-planner.git".into(),
+                        fixed: false,
+                        offered: true,
+                    },
+                    other_accounts: vec!["bob".into()],
+                    in_a_clone: true,
+                    ..Default::default()
+                },
+            },
+            true,
+            OsInfo::current(),
+        )),
+        "signin-credentials-other-account" => over!(CredentialsDialog::new(
+            CredentialsPrompt {
+                url: "https://git.example.com/team/orchard-planner.git".into(),
+                host: "git.example.com".into(),
+                username: Some("bob".into()),
+                reason: CredentialsReason::NothingStored,
+                saved_refused: false,
+                username_locked: false,
+                large_files: None,
+                header_kept_back: None,
+                extras: CredentialsExtras {
+                    place: CredentialsPlace::Choice {
+                        repository: "https://git.example.com/team/orchard-planner.git".into(),
+                        fixed: false,
+                        offered: true,
+                    },
+                    other_accounts: vec!["ann".into()],
+                    in_a_clone: true,
+                    ..Default::default()
+                },
+            },
+            true,
+            OsInfo::current(),
+        )),
         "signin-credentials" => over!(CredentialsDialog::new(
             CredentialsPrompt {
                 url: "https://git.example.com/team/orchard-planner.git".into(),
@@ -245,6 +320,7 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
                 username_locked: false,
                 large_files: None,
                 header_kept_back: None,
+                extras: Default::default(),
             },
             true,
             OsInfo::current(),
@@ -259,6 +335,7 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
                 username_locked: false,
                 large_files: None,
                 header_kept_back: None,
+                extras: Default::default(),
             },
             true,
             OsInfo::current(),
@@ -273,6 +350,7 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
                 username_locked: true,
                 large_files: None,
                 header_kept_back: None,
+                extras: Default::default(),
             },
             true,
             OsInfo::current(),
@@ -287,6 +365,7 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
                 username_locked: false,
                 large_files: None,
                 header_kept_back: None,
+                extras: Default::default(),
             },
             false,
             OsInfo::current(),
@@ -305,6 +384,7 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
                      http.https://media.assets.example.net.extraHeader."
                         .into(),
                 ),
+                extras: Default::default(),
             },
             true,
             OsInfo::current(),
@@ -396,6 +476,7 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
                     username_locked: false,
                     large_files: None,
                     header_kept_back: None,
+                    extras: Default::default(),
                 }),
             }))
         }

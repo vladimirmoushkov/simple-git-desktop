@@ -21,6 +21,10 @@ pub(crate) struct PushNotes {
     stayed: RefCell<Vec<(String, String)>>,
     /// The branch whose upstream was not saved, and why.
     without_upstream: RefCell<Option<(String, String)>>,
+    /// What a folder that took the push warns of.
+    pub warnings: RefCell<Vec<String>>,
+    /// What `transfer.credentialsInUrl` has to say.
+    pub password: RefCell<Option<String>>,
     /// How many of [`BUSY_PAUSES_MS`] were waited: all references of a push share them.
     waited: Cell<usize>,
 }
@@ -82,6 +86,8 @@ impl PushNotes {
                  then the commits are shown as not pushed"
             ));
         }
+        lines.extend(self.warnings.borrow().iter().cloned());
+        lines.extend(self.password.borrow().clone());
         if let Some((branch, why)) = &*self.without_upstream.borrow() {
             lines.push(format!(
                 "{branch} was pushed, but its upstream was not saved: {why}. Publish it again to save it"

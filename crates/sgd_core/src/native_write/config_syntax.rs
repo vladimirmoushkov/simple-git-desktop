@@ -187,6 +187,14 @@ impl<'a> Document<'a> {
         Some(value.as_deref().unwrap_or_default().split('\0').next().unwrap_or_default())
     }
 
+    /// Every setting in order: its whole name, and its value (None without `=`).
+    pub(super) fn settings(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
+        self.pieces.iter().filter_map(|piece| match &piece.what {
+            What::Setting { name, value } => Some((name.as_str(), value.as_deref())),
+            _ => None,
+        })
+    }
+
     /// The files that `include.path` and `includeIf.<condition>.path` name, as they are written.
     pub(super) fn includes(&self) -> impl Iterator<Item = &str> {
         self.pieces.iter().filter_map(|piece| match &piece.what {

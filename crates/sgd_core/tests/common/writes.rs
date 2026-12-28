@@ -492,6 +492,16 @@ pub fn writes() -> Vec<Row> {
             };
             git.save_remote(&on.repo, &remote, true)
         }),
+        row("set_repository_sign_in", |git, on| {
+            keeps_nothing(git);
+            git.save_remote(&on.repo, &https_remote(), true)?;
+            git.set_repository_sign_in(&on.repo, "second", true)
+        }),
+        row("forget_repository_sign_in", |git, on| {
+            keeps_nothing(git);
+            git.save_remote(&on.repo, &https_remote(), true)?;
+            git.forget_repository_sign_in(&on.repo, "second")
+        }),
         after(left_submodule, "initialize_submodules", |git, on| {
             done(git.initialize_submodules(&on.repo, &on.library(), None, &Cancel::new()))
         }),
@@ -526,4 +536,31 @@ pub fn gits() -> Git {
     let git = Git::with_environment(common::git_executable(), variables);
     git.locations().confirmed();
     git
+}
+
+fn https_remote() -> Remote {
+    let url = "https://example.com/second.git".to_string();
+    Remote { name: "second".to_string(), url, account: String::new() }
+}
+
+/// A store in the place of the system's: no row may reach that one.
+#[derive(Debug)]
+struct NoStore;
+
+impl sgd_core::CredentialStore for NoStore {
+    fn find(&self, _service: &str) -> Result<Option<sgd_core::StoredCredential>, String> {
+        Ok(None)
+    }
+
+    fn names(&self, _prefix: &str) -> Result<Vec<(String, String)>, String> {
+        Ok(Vec::new())
+    }
+
+    fn read(&self, _service: &str, _username: &str) -> Result<Option<sgd_core::StoredCredential>, String> {
+        Ok(None)
+    }
+}
+
+fn keeps_nothing(git: &Git) {
+    git.set_credential_store(std::sync::Arc::new(NoStore));
 }

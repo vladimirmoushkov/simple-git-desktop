@@ -3,12 +3,19 @@
 #![allow(dead_code)]
 
 use super::command;
-use sgd_core::{Commit, CommitFile, DiffKind, DiffRequest, GitCommitRange, PatchLine, PatchLineKind};
-use std::path::Path;
+use sgd_core::{
+    Change, Commit, CommitFile, DiffKind, DiffRequest, GitCommitRange, PatchLine, PatchLineKind, RepositoryStatus,
+};
+use std::path::{Path, PathBuf};
 
 /// The bytes `git <args>` prints in `directory`; what it says on failing.
 fn answer(directory: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let output = command().current_dir(directory).args(args).output().expect("start git");
+    answer_with(directory, &[], args)
+}
+
+fn answer_with(directory: &Path, variables: &[(&str, &str)], args: &[&str]) -> Result<Vec<u8>, String> {
+    let mut git = command();
+    let output = git.envs(variables.iter().copied()).current_dir(directory).args(args).output().expect("start git");
     if output.status.success() {
         Ok(output.stdout)
     } else {
@@ -281,4 +288,154 @@ pub fn patch_lines(patch: &[u8]) -> Vec<PatchLine> {
 /// The lines Git shows for `request`.
 pub fn patch(request: &DiffRequest) -> Result<Vec<PatchLine>, String> {
     diff(request, true).map(|bytes| patch_lines(&bytes))
+}
+
+/// The status as `git status` reads it, looking inside every submodule.
+pub fn recursive_status(directory: &Path) -> Result<RepositoryStatus, String> {
+    status_in(directory, &[], false)
+}
+
+/// The status the workspace shows: what changed inside a submodule is left out (`submodule_content` false), unless a
+/// setting of the checkout has an `ignore` rule, where Git's own answer is read in full.
+pub fn workspace_status(directory: &Path) -> Result<RepositoryStatus, String> {
+    status_in(directory, &[], true)
+}
+
+/// The rows of [`workspace_status`] alone.
+pub fn status_changes(directory: &Path) -> Result<Vec<Change>, String> {
+    workspace_status(directory).map(|status| status.changes)
+}
+
+/// Either of the two, with `variables` set for every Git process (a configuration file of the test's own).
+/// `status.renames` is left to the checkout: the engine follows it too.
+pub fn status_in(directory: &Path, variables: &[(&str, &str)], workspace: bool) -> Result<RepositoryStatus, String> {
+    let answer = |args: &[&str]| answer_with(directory, variables, args);
+    let rule = ["--get-regexp", r"^(diff\.ignoresubmodules|submodule\..*\.ignore)$"];
+    let has_rule = |file: &[&str]| answer(&[&["config"], file, &rule[..]].concat()).is_ok();
+    let full = !workspace
+        || has_rule(&[])
+        || (directory.join(".gitmodules").is_file() && has_rule(&["--file", ".gitmodules"]));
+    let mut args = vec![
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--ahead-behind",
+        "--untracked-files=all",
+        "-z",
+    ];
+    if !full {
+        args.push("--ignore-submodules=dirty");
+    }
+    let fields = fields(&answer(&args)?);
+    let mut fields = fields.iter();
+    let mut changes = Vec::new();
+    let (mut head, mut branch, mut upstream, mut ahead, mut behind) = (None, None, None, 0, 0);
+    while let Some(record) = fields.next() {
+        if let Some(line) = record.strip_prefix("# ") {
+            let (name, value) = line.split_once(' ').unwrap_or((line, ""));
+            match name {
+                "branch.oid" => head = (value != "(initial)").then(|| value.to_string()),
+                "branch.head" => branch = (value != "(detached)").then(|| value.to_string()),
+                "branch.upstream" => upstream = Some(value.to_string()),
+                "branch.ab" => {
+                    let count = |text: &str| text[1..].parse::<u32>().map_err(|_| format!("counts: {value}"));
+                    let (left, right) = value.split_once(' ').ok_or_else(|| format!("counts: {value}"))?;
+                    (ahead, behind) = (count(left)?, count(right)?);
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let kind = record.chars().next().unwrap_or(' ');
+        if kind == '?' {
+            changes.push(Change {
+                path: record[2..].to_string(),
+                old_path: None,
+                index_code: '?',
+                worktree_code: '?',
+                is_untracked: true,
+                is_unmerged: false,
+                is_submodule: false,
+                changed_inside: false,
+                commit_moved: false,
+                head_object: None,
+                index_object: None,
+            });
+            continue;
+        }
+        // "1 XY sub mH mI mW hH hI path"; "2 ... score path" and the old path next; "u XY sub m1 m2 m3 mW h1 h2 h3 path"
+        let count = match kind {
+            '1' => 9,
+            '2' => 10,
+            'u' => 11,
+            _ => return Err(format!("an unexpected status record: {record}")),
+        };
+        let parts: Vec<&str> = record.splitn(count, ' ').collect();
+        let codes: Vec<char> = parts[1].chars().collect();
+        let inside: Vec<char> = parts[2].chars().collect();
+        let is_submodule = inside[0] == 'S';
+        let object = |at: usize| {
+            (is_submodule && kind == '1' && parts[at].bytes().any(|byte| byte != b'0')).then(|| parts[at].to_string())
+        };
+        changes.push(Change {
+            path: parts[count - 1].to_string(),
+            old_path: if kind == '2' { fields.next().cloned() } else { None },
+            index_code: codes[0],
+            worktree_code: codes[1],
+            is_untracked: false,
+            is_unmerged: kind == 'u',
+            is_submodule,
+            changed_inside: is_submodule && (inside[2] == 'M' || inside[3] == 'U'),
+            commit_moved: is_submodule && inside[1] == 'C',
+            head_object: object(6),
+            index_object: object(7),
+        });
+    }
+    let (operation, merge_heads) = in_progress(directory, variables)?;
+    Ok(RepositoryStatus {
+        head,
+        branch,
+        upstream,
+        ahead,
+        behind,
+        changes,
+        operation,
+        merge_heads,
+        submodule_content: full,
+        unread: Vec::new(),
+        refused: None,
+        notes: Vec::new(),
+    })
+}
+
+/// The operation the files in the checkout's Git folder say is in progress, in the app's words, and the commits of a
+/// merge in progress.
+fn in_progress(directory: &Path, variables: &[(&str, &str)]) -> Result<(Option<String>, Vec<String>), String> {
+    let folder = answer_with(directory, variables, &["rev-parse", "--absolute-git-dir"])?;
+    let folder = PathBuf::from(String::from_utf8_lossy(&folder).trim_end());
+    let exists = |name: &str| folder.join(name).exists();
+    let is_set = |name: &str| answer_with(directory, variables, &["rev-parse", "--verify", "--quiet", name]).is_ok();
+    let todo = std::fs::read_to_string(folder.join("sequencer/todo")).unwrap_or_default();
+    let command = todo.lines().map(str::trim).find(|line| !line.is_empty() && !line.starts_with('#'));
+    let merge_heads: Vec<String> = std::fs::read_to_string(folder.join("MERGE_HEAD"))
+        .map(|text| text.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    let words = if exists("rebase-merge") || exists("rebase-apply") {
+        "Rebase or patch application in progress"
+    } else if exists("MERGE_HEAD") {
+        "Merge in progress"
+    } else if is_set("CHERRY_PICK_HEAD") {
+        "Cherry-pick in progress"
+    } else if is_set("REVERT_HEAD") {
+        "Revert in progress"
+    } else {
+        match command.and_then(|line| line.split(' ').next()) {
+            Some("revert" | "r") => "Revert in progress",
+            Some(_) => "Cherry-pick in progress",
+            None => return Ok((None, merge_heads)),
+        }
+    };
+    let merging = words == "Merge in progress";
+    Ok((Some(words.to_string()), if merging { merge_heads } else { Vec::new() }))
 }

@@ -632,7 +632,7 @@ pub(crate) fn apply_commit(
     let staged = with_index && b_tree != i_tree;
 
     let workdir = native_write::resolved_folder(location.worktree_path.as_deref().expect("checked by open_for_write"));
-    let mut txn = IndexTxn::begin(&workdir, OP)?;
+    let mut txn = IndexTxn::begin_in(&repo, OP, None)?;
     if txn.index.has_conflicts() {
         return Err(git_error("Resolve the conflicts in this checkout before applying a stash.", 1));
     }

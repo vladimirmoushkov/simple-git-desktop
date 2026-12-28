@@ -251,6 +251,8 @@ impl Git {
         const OPERATION: &str = "turn off Git's speed-ups";
         self.in_write_lock(checkout, WriteKind::TurnOffGitSpeedUps, cancel, Some(SPEED_UP_WRITE), || {
             cancel.check()?;
+            // (settings that Git stops at stop this write too, which would open no repository)
+            git2::Repository::open(&checkout.git_directory).map_err(|error| crate::native_write::fatal(&error))?;
             let state = self.read_native_refresh(checkout)?;
             let is_on =
                 [("core.fsmonitor", state.git_file_monitor), ("core.untrackedcache", state.git_untracked_cache)];

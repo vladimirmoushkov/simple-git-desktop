@@ -284,7 +284,7 @@ pub(crate) fn staged_paths(
     tip: Option<Oid>,
     ask: &mut BTreeSet<String>,
 ) -> Result<bool, Decline> {
-    if let Some(found) = crate::native_rows::compared(repo, index, tip)? {
+    if let Some(found) = crate::native_rows::compared(repo, index, tip, crate::native_rows::Trees::Read)? {
         ask.extend(found.into_iter().map(|(path, _)| path));
         return Ok(ask.len() <= ASK_AT_MOST);
     }

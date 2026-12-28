@@ -50,6 +50,7 @@ use git2::Status;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// What goes for good with a submodule's folder, and those of the submodules inside it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -417,11 +418,10 @@ impl Git {
         let worktree = crate::native_write::resolved_folder(&worktree);
         let git_directory = crate::native_write::resolved_folder(&checkout.git_directory);
         // 1. what refuses, with every lock held
-        let repo = self.open_for_submodules(checkout)?;
+        let repo = Rc::new(self.open_for_submodules(checkout)?);
         crate::native_write::interrupted_merge::before_write(&repo, OP)?;
         crate::native_write::stopped_switch::before_write(self, &repo, &crate::Cancel::new())?;
-        drop(repo);
-        let mut txn = IndexTxn::begin(&worktree, OP)?;
+        let mut txn = IndexTxn::begin_in(&repo, OP, None)?;
         refuse_modules_outside(&txn.repo, &worktree)?;
         let entry = txn.index.get_path(Path::new(path), 0).filter(|entry| {
             // (with `core.ignorecase` the look finds other capitals too)

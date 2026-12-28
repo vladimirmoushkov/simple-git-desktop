@@ -29,8 +29,8 @@ use sgd_core::{Cancel, DiffRequest, Identity};
 
 use super::undo_commit_dialog::published_note;
 use super::{
-    ChangesActions, ComparisonWorkflow, HistoryRules, HistoryWorkflow, SquashDialog, SquashPlan, StashWorkflow,
-    UndoCommitDialog, WorkspaceController, WorkspaceEvent, WorkspaceSession, display, group,
+    ChangesActions, CommitItem, ComparisonWorkflow, HistoryRules, HistoryWorkflow, SquashDialog, SquashPlan,
+    StashWorkflow, UndoCommitDialog, WorkspaceController, WorkspaceEvent, WorkspaceSession, display, group,
 };
 use crate::commands::{CommandHandler, CommandRegistry, history_commands as ids};
 use crate::dialogs::{DialogModel, DialogService};
@@ -173,10 +173,8 @@ impl HistoryActions {
         cx: &mut Context<Self>,
     ) -> Self {
         let history = workspace.read(cx).history().clone();
-        let changes_comparison = workspace.read(cx).changes().read(cx).comparison().clone();
         let stashes = workspace.read(cx).stashes().clone();
-        let stash_comparison = stashes.read(cx).comparison().clone();
-        let history_comparison = history.read(cx).comparison().clone();
+        let compare = workspace.read(cx).compare().clone();
         let mut subscriptions = vec![
             // Selection, eligibility, paging, search and the revision read all notify the workflow.
             cx.observe(&history, |this, _, cx| this.refresh_selection_commands(cx)),
@@ -192,8 +190,13 @@ impl HistoryActions {
             cx.observe(&workspace, |this, _, cx| this.update_file_state(false, cx)),
             // The stash pane opening or closing changes which comparison the file commands act on.
             cx.observe(&stashes, |this, _: Entity<StashWorkflow>, cx| this.update_file_state(false, cx)),
+            // So does "Compare branches", and its commit is the one whose ID is copied.
+            cx.observe(&compare, |this, _, cx| {
+                this.refresh_selection_commands(cx);
+                this.update_file_state(false, cx);
+            }),
         ];
-        for comparison in [changes_comparison, history_comparison, stash_comparison] {
+        for comparison in workspace.read(cx).all_comparisons().clone() {
             subscriptions.push(cx.observe(&comparison, |this, _, cx| this.update_file_state(false, cx)));
         }
         let this = Self {
@@ -338,8 +341,18 @@ impl HistoryActions {
         );
     }
 
+    /// The commit whose details are shown: that of "Compare branches" while the page covers History.
+    fn shown_commit(
+        workspace: &Entity<WorkspaceController>,
+        history: &Entity<HistoryWorkflow>,
+        cx: &App,
+    ) -> Option<Arc<CommitItem>> {
+        let compare = workspace.read(cx).compare().read(cx);
+        if compare.is_open() { compare.selected_commit().cloned() } else { history.read(cx).selected_commit().cloned() }
+    }
+
     fn copy_shown_commit_id(&mut self, cx: &mut Context<Self>) {
-        let Some(commit) = self.history.read(cx).selected_commit().cloned() else { return };
+        let Some(commit) = Self::shown_commit(&self.workspace, &self.history, cx) else { return };
         if self.set_clipboard(&commit.commit.id, "Copy commit ID", cx) {
             self.show_notice(format!("Copied {}", commit.commit.short_id()), cx);
         }
@@ -821,13 +834,7 @@ impl HistoryActions {
     /// is the request's own directory.
     fn attach_external_actions(&self, cx: &mut Context<Self>) {
         let actions: WeakEntity<Self> = cx.weak_entity();
-        let workspace = self.workspace.read(cx);
-        let comparisons = [
-            workspace.changes().read(cx).comparison().clone(),
-            self.history.read(cx).comparison().clone(),
-            workspace.stashes().read(cx).comparison().clone(),
-        ];
-        for comparison in comparisons {
+        for comparison in self.workspace.read(cx).all_comparisons().clone() {
             let actions = actions.clone();
             comparison.update(cx, |comparison, _| {
                 comparison.set_external_action(Some(Rc::new(move |request: &DiffRequest, _: &App| {
@@ -872,11 +879,11 @@ impl HistoryActions {
             ));
         }
         {
-            let when = history.clone();
+            let (workspace, when) = (self.workspace.clone(), history.clone());
             handlers.push((
                 ids::COPY_SHOWN_COMMIT_ID,
                 run(&actions, Self::copy_shown_commit_id)
-                    .when(move |cx| when.read(cx).selected_commit().is_some())
+                    .when(move |cx| Self::shown_commit(&workspace, &when, cx).is_some())
                     .disabled_reason(|_| Some("Select a commit".into())),
             ));
         }

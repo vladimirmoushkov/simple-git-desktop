@@ -89,7 +89,7 @@ fn a_removal_is_refused_and_noticed_in_its_own_words() {
     index.read(true).unwrap();
     let token = prove_move(&request, &repo, &index).expect("a clean worktree can be removed");
     write(&d, "a.txt", "saved after the proof, and longer\n");
-    let applied = worktree_writer::apply(token, &mut index).expect("the removal runs");
+    let applied = worktree_writer::apply(token, &repo, &mut index).expect("the removal runs");
     assert_eq!(
         applied.notices,
         vec!["a.txt changed while the worktree was being removed and was left as it is".to_string()]

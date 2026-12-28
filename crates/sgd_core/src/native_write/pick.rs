@@ -50,6 +50,7 @@ use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Oid, Repository};
 use std::path::Path;
+use std::rc::Rc;
 
 const OP: &str = "cherry-pick";
 
@@ -78,7 +79,7 @@ const HOOKS: [&str; 4] = ["prepare-commit-msg", "post-commit", "post-index-chang
 struct Run<'a> {
     git: &'a Git,
     location: &'a RepositoryLocation,
-    repo: Repository,
+    repo: Rc<Repository>,
     hooks: HookSet,
     branch: String,
     head: Oid,
@@ -799,6 +800,8 @@ impl<'a> Run<'a> {
                 // (nothing has begun: it comes back after the download)
                 Err(error) if bring::ends_with_a_list(&error) => return Err(error),
                 Err(error) => {
+                    let error =
+                        crate::partial_clone::told(self.location, crate::write_guard::WriteKind::CherryPick, error);
                     let after_commit = at > 0 || committed_before;
                     let own = error.downcast_ref::<crate::Unsupported>().is_some()
                         || super::partial_write(&error).is_some()
@@ -1653,7 +1656,7 @@ pub(crate) fn abort_cherry_pick(
     })?;
     run.end_pick("abort")?;
     run.notices.extend(super::state_files::end_sequence(&git_dir, super::state_files::ABORT));
-    run.notices.extend(super::submodules_left::note_between(&run.repo, was, target));
+    run.notices.extend(super::submodules_left::notes_between(&run.repo, was, target));
     Ok(run.notices)
 }
 

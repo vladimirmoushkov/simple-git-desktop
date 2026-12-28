@@ -13,6 +13,8 @@ pub enum FixtureKind {
     Submodule,
     Sync,
     Orchard,
+    /// Two branches that have gone apart, for "Compare branches".
+    Compare,
     /// The Changes fixture with enough branches for the drop-down lists' filter field.
     Branches,
     /// The Changes fixture with Git's own file monitor and untracked-files cache on, as an earlier version left them.
@@ -23,6 +25,7 @@ pub fn make_fixture(kind: FixtureKind) -> Fixture {
     match kind {
         FixtureKind::Changes => fixture::changes("shots-changes", false, false),
         FixtureKind::Orchard => fixture::orchard(),
+        FixtureKind::Compare => fixture::compare(),
         FixtureKind::Sync => {
             let fixture = fixture::changes("shots-sync", false, false);
             let dir = &fixture.checkout;
@@ -123,6 +126,19 @@ fn sync_menu() -> Scene {
     }
 }
 
+/// A scene of "Compare branches": the page is opened (against `main`), then `steps` are taken and one shot.
+fn compare(name: &'static str, steps: Vec<Step>) -> Scene {
+    let mut all = vec![Step::Command(sgd_workspace::commands::repository_commands::COMPARE_BRANCHES), Step::Wait(300)];
+    all.extend(steps);
+    all.extend([Step::Wait(300), Step::Shot("")]);
+    Scene { name, fixture: Some(FixtureKind::Compare), steps: all }
+}
+
+/// Chooses the other branch by typing a part of its name into the second picker.
+fn against(name: &'static str, keys: &'static str) -> Scene {
+    compare(name, vec![Step::Click("compare:two"), Step::Expect("dropdown:filter"), Step::Keys(keys)])
+}
+
 /// The area's name as the files carry it.
 pub fn area_name(area: &str) -> &'static str {
     super::SHOT_AREAS.iter().copied().find(|known| *known == area).unwrap_or("shell")
@@ -187,6 +203,9 @@ pub fn of_area(area: &str) -> Vec<Scene> {
                 "stash",
                 "signin-credentials",
                 "signin-credentials-rejected",
+                "signin-credentials-only-here",
+                "signin-credentials-404",
+                "signin-credentials-other-account",
                 "signin-credentials-long",
                 "signin-credentials-large-files",
                 "signin-credentials-http",
@@ -288,6 +307,13 @@ pub fn of_area(area: &str) -> Vec<Scene> {
                     Step::Keys("escape"),
                 ],
             },
+            compare("compare-ahead", Vec::new()),
+            compare("compare-commit", vec![Step::Click("compare-commit:1")]),
+            compare("compare-behind", vec![Step::Click("compare:behind")]),
+            compare("compare-differences", vec![Step::Click("compare:differences")]),
+            against("compare-same", "s a m e enter"),
+            against("compare-unrelated", "v e n d o r enter"),
+            compare("compare-picker", vec![Step::Click("compare:two"), Step::Expect("dropdown:popup")]),
             dialog("squash"),
             dialog("undo"),
         ],

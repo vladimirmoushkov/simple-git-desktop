@@ -30260,6 +30260,93 @@ index d2f95a75c..ce2cb321a 100644
  
 ```
 
+### 126. win32/posix_w32.c (a thread can wait longer for held files)
+
+Windows: a file that another program holds open and does not share is asked for ten times, some 0.1 to 0.2 seconds in all. A virus scanner
+that looks at a new file can take longer, and the call that makes a repository or writes several of its files then ends half-way.
+This app's own reads and writes wait a second for such a file. `git_win32_set_patience` gives the calling thread the same: a number of
+milliseconds that the pauses of `p_open`, `p_creat`, `p_unlink` and `p_rename` use up. As long as something is left of it a failed
+try does not count; when it is used up, the ten tries count as before. So it is one second for everything that the thread
+does meanwhile, not for each file. The function gives back what was left, and a thread that never calls it has 0: nothing changes for it.
+
+The engine sets it in `held_file::patience`, whose guard puts it back to 0 on every way out, and which changes nothing inside another
+one. It is there for:
+
+| what is made | what libgit2 writes |
+|---|---|
+| a clone (`clone_by_fetch`) | the folder with its first settings and `HEAD`, the remote, the format of the objects, the first branch, its settings, `HEAD`, `refs/remotes/origin/HEAD`, the logs |
+| the clone of a submodule (`place_submodule`) | the same, then the recorded commit in `HEAD`, or the chosen branch, its settings and `HEAD` |
+| a new repository (`init_with`) | the folder with its first settings and `HEAD` |
+
+All of these are plain calls that write on the thread that asks. Threads that libgit2 or the engine starts, for a checkout or for
+making a pack's deltas, have their own number, which is 0: they wait as before.
+
+An access that is denied for good (a folder where a file should be, a missing right) looks the same to Windows as one that
+ends soon, so it costs the second too, once.
+
+Tests (Windows): `cargo test -p sgd_core --test native_held_clone` holds the file of each of these writes for 0.3 seconds, and for longer
+than anything waits. `cargo test -p sgd_core --lib held_file` has the guard.
+
+```diff
+diff --git a/libgit2/src/util/win32/posix_w32.c b/libgit2/src/util/win32/posix_w32.c
+index ce2cb321..53f4364b 100644
+--- a/libgit2/src/util/win32/posix_w32.c
++++ b/libgit2/src/util/win32/posix_w32.c
+@@ -44,6 +44,42 @@ unsigned long git_win32__createfile_sharemode =
+  FILE_SHARE_READ | FILE_SHARE_WRITE;
+ int git_win32__retries = 10;
+ 
++/*
++ * Simple Git Desktop: README.md, patch 126. How long this thread still waits
++ * for files that another program holds, in milliseconds, before the tries
++ * above count. All its calls use up the same time.
++ */
++#ifdef _MSC_VER
++static __declspec(thread) unsigned int patience;
++#else
++static __thread unsigned int patience;
++#endif
++
++unsigned int git_win32_set_patience(unsigned int milliseconds);
++
++unsigned int git_win32_set_patience(unsigned int milliseconds)
++{
++	unsigned int before = patience;
++
++	patience = milliseconds;
++	return before;
++}
++
++/* Waits a moment. True when the patience paid for it: the try does not count. */
++static bool wait_a_moment(void)
++{
++	uint64_t begun = git_time_monotonic(), took;
++
++	Sleep(5);
++	took = git_time_monotonic() - begun;
++
++	if (!patience)
++		return false;
++
++	patience -= (unsigned int)min(max(took, 5), patience);
++	return true;
++}
++
+ GIT_INLINE(void) set_errno(void)
+ {
+ 	switch (GetLastError()) {
+@@ -176,7 +212,8 @@ GIT_INLINE(bool) last_error_retryable(void)
+ 					continue;                                        \
+ 				return __ret;                                        \
+ 			}                                                        \
+-			Sleep(5);                                                \
++			if (wait_a_moment())                                     \
++				__retry++;                                           \
+ 		}                                                            \
+ 		/* Simple Git Desktop: README.md, patch 125 */               \
+ 		errno = EACCES;                                              \
+```
+
 ### 127. indexer.c and util/filebuf.c (a file is closed once, whatever failed)
 
 A file's number belongs to the process, not to the file: as soon as it is closed, the next file that any thread opens can get it. So a
@@ -30335,6 +30422,60 @@ diff --git a/libgit2/src/util/filebuf.c b/libgit2/src/util/filebuf.c
  	if (p_close(file->fd) < 0) {
  		git_error_set(GIT_ERROR_OS, "failed to close file at '%s'", file->path_lock);
  		goto on_error;
+```
+
+### 129. transports/local.c and sys/transport.h (the logs of a folder say who pushed)
+
+Where a folder keeps logs of its references (`core.logAllRefUpdates`; a bare repository has it off unless somebody sets it), a push into it
+wrote a line without a message, and with the name "unknown" when the name comes only from variables or is nowhere. Git writes who
+pushed and "push". Now `git_folder_push` (patch 84) has two more fields for the name and the address, which the program fills in when it is
+asked about the new values, and the message is "push". `crates/sgd_core/src/network_push_check.rs` fills them in, with the name that
+`git receive-pack` takes: from the variables, the settings of the folder and those of the person.
+
+Test: `cargo test -p sgd_core --test native_push_settings the_logs_of_the_folder_say_who_pushed`, compared with Git's push.
+
+```diff
+diff --git a/libgit2/include/git2/sys/transport.h b/libgit2/include/git2/sys/transport.h
+index 0622c7f49..9d681e663 100644
+--- a/libgit2/include/git2/sys/transport.h
++++ b/libgit2/include/git2/sys/transport.h
+@@ -522,6 +522,10 @@ typedef struct {
+ 	const char *const *names;    /* the references */
+ 	const char *const *ids;      /* their new values */
+ 	int *verdicts;               /* GIT_FOLDER_PUSH_GOOD at first */
++	/* README.md, patch 129: whose name the folder's logs get; to fill in
++	 * with texts that stay until the push has ended. NULL: libgit2's choice */
++	const char *who_name;
++	const char *who_email;
+ } git_folder_push;
+ 
+ enum {
+diff --git a/libgit2/src/libgit2/transports/local.c b/libgit2/src/libgit2/transports/local.c
+index b6579e1d3..aa990040e 100644
+--- a/libgit2/src/libgit2/transports/local.c
++++ b/libgit2/src/libgit2/transports/local.c
+@@ -574,7 +574,8 @@ static int local_push_update_remote_ref(
+ 
+ 		if (!error || error == GIT_ENOTFOUND || error == GIT_EINVALIDSPEC)
+ 			error = git_reference_create_matching(NULL, remote_repo,
+-				end ? git_reference_name(end) : rref, loid, true, roid, NULL);
++				end ? git_reference_name(end) : rref, loid, true, roid,
++				"push"); /* (README.md, patch 129) */
+ 
+ 		git_reference_free(end);
+ 		return error;
+@@ -830,6 +831,11 @@ static int check_incoming(incoming_push *in, git_push *push, git_repository *rep
+ 
+ 		if ((error = folder_push_ask(GIT_FOLDER_PUSH_CHECK, &told)) < 0)
+ 			goto done;
++
++		/* Simple Git Desktop: README.md, patch 129 */
++		if (told.who_name && told.who_email &&
++		    (error = git_repository_set_ident(repo, told.who_name, told.who_email)) < 0)
++			goto done;
+ 	}
+ 
+ 	for (i = 0; i < told.count; i++) {
 ```
 
 ## Upgrading libgit2-sys

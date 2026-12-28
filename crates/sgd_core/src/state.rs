@@ -230,7 +230,7 @@ impl Git {
 
     fn formats_at(&self, git_directory: &Path) -> Option<Formats> {
         self.known_formats(git_directory).or_else(|| {
-            let own = crate::object_id::own_config(git_directory);
+            let own = crate::object_id::own_extensions(git_directory);
             let kept =
                 Formats { ids: Format::named_in(&own).ok()?, tables: crate::ref_store::tables_named_in(&own).ok()? };
             self.remember_formats(git_directory, kept);
@@ -322,7 +322,10 @@ impl Git {
             self.release_readers(location);
             let _flushes = crate::native_write::flush::enter();
             let _sharing = crate::native_write::sharing::enter();
-            action().map_err(|error| crate::errors::match_limit_in(write.name(), error))
+            action().map_err(|error| {
+                let error = crate::errors::match_limit_in(write.name(), error);
+                crate::partial_clone::told(location, write, error)
+            })
         };
         write().map_err(|error| crate::held_file::told(location, error))
     }
@@ -416,7 +419,6 @@ impl Git {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -431,8 +433,8 @@ mod tests {
     }
 
     fn git() -> Git {
-        // Never started: the write lock starts no process.
-        Git::with_executable(PathBuf::from("git"))
+        // The write lock starts no process.
+        Git::native(Vec::new())
     }
 
     #[test]

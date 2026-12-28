@@ -13,7 +13,7 @@ use std::path::Path;
 fn stashes_as_git(repo: &Path) -> Vec<StashEntry> {
     // (the file's other tests read with this constructor too: an instance of another configuration would take libgit2's
     // search paths from them)
-    let native = common::git();
+    let native = common::native([]);
     let location = native.open(repo).unwrap();
     let entries = native.stashes(&location).unwrap();
     assert_eq!(native.last_route("stash"), Some("native"), "the in-process route really answers");
@@ -69,7 +69,7 @@ fn packed_references_and_an_empty_list_match_git() {
     assert!(native.iter().any(|entry| entry.message.contains("Packed")));
 
     run(&repo, &["stash", "clear"]);
-    let git = common::git();
+    let git = common::native([]);
     assert!(git.stashes(&git.open(&repo).unwrap()).unwrap().is_empty());
 }
 
@@ -97,7 +97,7 @@ fn the_configured_author_is_read_once_while_the_configuration_is_unchanged() {
     sandbox.write(&repo, "a.txt", "a\n");
     sandbox.commit(&repo, "a");
     run(&repo, &["config", "user.name", "Robin Example"]);
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&repo).unwrap();
 
     assert_eq!(git.configured_author(Some(&location)).unwrap().identity.name, "Robin Example");
@@ -118,7 +118,7 @@ fn an_onbranch_include_is_read_again_after_a_branch_switch() {
     let included = sandbox.write(&sandbox.root, "work.gitconfig", "[user]\n\tname = Work Example\n");
     let included = included.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
     run(&repo, &["config", "includeIf.onbranch:work.path", &included]);
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&repo).unwrap();
     assert_eq!(git.configured_author(Some(&location)).unwrap().identity.name, "Core Tests");
     run(&repo, &["switch", "--quiet", "-c", "work"]);

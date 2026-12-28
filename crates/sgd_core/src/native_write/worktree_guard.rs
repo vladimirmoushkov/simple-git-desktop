@@ -45,8 +45,8 @@ use super::path_rules::{self, System};
 use super::sparse_move::Border;
 use super::worktree_lfs;
 use super::worktree_writer::{
-    self as writer, GITLINK, Job, Kind, Looked, Prepared, Reader, Replace, SYMLINK, Seen, Token, can_replace,
-    look_once, parallel, parallel_with, print_of, see,
+    self as writer, GITLINK, Job, Kind, Looked, Prepared, Replace, SYMLINK, Seen, Token, can_replace, look_once,
+    parallel, parallel_with, print_of, see,
 };
 use crate::Git;
 use crate::lfs::leaving::State;
@@ -102,9 +102,7 @@ fn not_found(repo: &Repository, id: Oid) -> String {
     let path = repo.commondir().join("objects").join(folder).join(file);
     match std::fs::File::open(&path) {
         Ok(_) => format!("the file of an object the move needs is damaged (objects/{folder}/{file})"),
-        Err(e) if e.kind() != std::io::ErrorKind::PermissionDenied => {
-            "an object the move needs is not in the repository".to_string()
-        }
+        Err(e) if e.kind() != std::io::ErrorKind::PermissionDenied => crate::partial_clone::NOT_HERE.to_string(),
         Err(_) if path.symlink_metadata().is_ok() => {
             format!(
                 "the file of an object the move needs cannot be opened (objects/{folder}/{file}: permission denied)"
@@ -894,7 +892,7 @@ fn change_time_vouches(_: &Path, _: &std::fs::Metadata) -> bool {
 
 /// Reads what a worker needs: the file's bytes as Git would put them in the repository, hashed.
 pub(super) fn content_id(
-    repo: &Repository,
+    odb: &git2::Odb<'_>,
     converter: &Converter,
     workdir: &Path,
     path: &str,
@@ -924,7 +922,7 @@ pub(super) fn content_id(
         }
         if error.kind() == std::io::ErrorKind::PermissionDenied {
             let length = std::fs::symlink_metadata(&full).ok().map(|meta| meta.len());
-            let stored = repo.odb().and_then(|odb| odb.read_header(entry.id)).ok().map(|(size, _)| size as u64);
+            let stored = odb.read_header(entry.id).ok().map(|(size, _)| size as u64);
             let another = plan.is_identity() && length.zip(stored).is_some_and(|(length, stored)| length != stored);
             return Err(if another { CHANGED_UNREAD } else { DENIED }.to_string());
         }
@@ -948,7 +946,7 @@ pub(super) fn content_id(
     quiet.safecrlf = crate::native_patch::convert::SafeCrlf::Off;
     let id = entry.id;
     let mut from_index = || -> Result<Option<Vec<u8>>, String> {
-        repo.find_blob(id).map(|blob| Some(blob.content().to_vec())).map_err(|e| e.message().to_string())
+        super::find_blob(odb, id).map(|blob| Some(blob.data().to_vec())).map_err(|e| e.message().to_string())
     };
     let converted = quiet.to_git(plan, path, bytes, &mut from_index).map_err(|stopped| format!("{stopped:?}"))?;
     ids.hash(git2::ObjectType::Blob, &converted).map_err(|e| e.message().to_string())
@@ -1031,22 +1029,22 @@ static LARGE_READS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// What the move writes for `id`: the blob through the converter, or a link's target.
 pub(super) fn expected_bytes(
-    repo: &Repository,
+    odb: &git2::Odb<'_>,
     converter: &Converter,
     plan: Plan,
     id: Oid,
     mode: u32,
 ) -> Option<Vec<u8>> {
-    let blob = repo.find_blob(id).ok()?;
+    let blob = super::find_blob(odb, id).ok()?;
     if mode == SYMLINK {
-        return Some(blob.content().to_vec());
+        return Some(blob.data().to_vec());
     }
-    Some(converter.to_worktree(plan, blob.content(), id).into_owned())
+    Some(converter.to_worktree(plan, blob.data(), id).into_owned())
 }
 
 /// Asks whether a file of the working folder is what a checkout writes for an entry.
 pub(super) struct AsWritten<'a> {
-    repo: &'a Repository,
+    odb: git2::Odb<'a>,
     workdir: &'a Path,
     converter: Converter,
     symlinks: bool,
@@ -1068,7 +1066,7 @@ impl<'a> AsWritten<'a> {
         let refused =
             |reason: String| unsupported_error(operation.to_string(), format!("{reason}; nothing was changed"));
         Ok(AsWritten {
-            repo,
+            odb: repo.odb().map_err(|e| super::fatal(&e))?,
             workdir: repo.workdir().ok_or_else(|| refused("the repository has no working folder".to_string()))?,
             converter: Converter::from_config(&config).map_err(|reason| refused(reason.to_string()))?,
             symlinks: Settings::of(&config).symlinks,
@@ -1097,15 +1095,15 @@ impl<'a> AsWritten<'a> {
             return Ok(false);
         }
         let is = self.plans(path, mode).into_iter().any(|plan| {
-            expected_bytes(self.repo, &self.converter, plan, id, mode)
+            expected_bytes(&self.odb, &self.converter, plan, id, mode)
                 .is_some_and(|bytes| disk_holds(self.workdir, path, &bytes, self.symlinks, mode))
         });
         let full = self.workdir.join(path);
         let is = is
             || (mode != SYMLINK
                 && self.lfs_is_ours
-                && worktree_lfs::is_pointer(self.repo, id)
-                && worktree_lfs::holds(self.repo, &self.converter, &full, id, Plan::UNTOUCHED, &self.reading));
+                && worktree_lfs::is_pointer(&self.odb, id)
+                && worktree_lfs::holds(&self.odb, &self.converter, &full, id, Plan::UNTOUCHED, &self.reading));
         self.reading.check()?;
         Ok(is)
     }
@@ -1125,7 +1123,7 @@ impl<'a> AsWritten<'a> {
         let begins = |bytes: Vec<u8>| {
             length < bytes.len() as u64 && crate::plain_file::read(&full).is_ok_and(|now| bytes.starts_with(&now))
         };
-        let expected = |plan| expected_bytes(self.repo, &self.converter, plan, id, mode);
+        let expected = |plan| expected_bytes(&self.odb, &self.converter, plan, id, mode);
         self.plans(path, mode).into_iter().any(|plan| expected(plan).is_some_and(begins))
     }
 
@@ -1813,13 +1811,14 @@ pub(crate) fn prove_move_with(
             || holds_its_blob(&workdir.join(&jobs[*at].path), entry, buffer);
         (stat, in_git)
     });
+    let odb = repo.odb().map_err(|e| super::fatal(&e))?;
     let mut hashed: Vec<(usize, Entry, Plan)> = Vec::new();
     // files that Git LFS compares with a pointer; a content that goes has to be in the store
     let mut hashed_lfs: Vec<(usize, Entry, Plan)> = Vec::new();
     for ((at, entry), stat) in candidates.iter().zip(stats) {
         match stat {
             Some((Stat::Same, in_git)) => {
-                if !in_git && worktree_lfs::is_pointer(repo, entry.id) {
+                if !in_git && worktree_lfs::is_pointer(&odb, entry.id) {
                     let resolved =
                         leaving.resolve(&jobs[*at].path, now).map_err(|d| guards::undecided(operation, &d))?;
                     let plan = converter.plan(&worktree_lfs::without_lfs(resolved, lfs_is_ours).0);
@@ -1848,17 +1847,19 @@ pub(crate) fn prove_move_with(
             }
         }
     }
+    let objects = super::Objects::of(repo);
+    let own = || objects.open().ok();
     let verdicts = writer::parallel_lent(
         hashed.iter().map(|(_, entry, _)| u64::from(entry.size)).sum(),
         &hashed,
         &stop,
-        Some(Some(Reader::Lent(repo))),
-        || Reader::open(workdir),
-        |worker_repo, (at, entry, plan)| {
-            let Some(worker_repo) = worker_repo.as_ref() else {
-                return Err("the repository could not be opened".to_string());
+        Some(repo.odb().ok()),
+        own,
+        |odb, (at, entry, plan)| {
+            let Some(odb) = odb.as_ref() else {
+                return Err("the objects could not be opened".to_string());
             };
-            content_id(worker_repo, &converter, workdir, &jobs[*at].path, entry, *plan, settings.symlinks)
+            content_id(odb, &converter, workdir, &jobs[*at].path, entry, *plan, settings.symlinks)
                 .map(|id| id == entry.id)
         },
         &|| {},
@@ -1880,13 +1881,13 @@ pub(crate) fn prove_move_with(
         hashed_lfs.iter().map(|(_, entry, _)| u64::from(entry.size)).sum(),
         &hashed_lfs,
         &stop,
-        Some(Some(Reader::Lent(repo))),
-        || Reader::open(workdir),
-        |worker_repo, (at, entry, plan)| match worker_repo.as_ref() {
-            Some(repo) => {
-                worktree_lfs::state(repo, &converter, &workdir.join(&jobs[*at].path), entry.id, *plan, &request.reading)
+        Some(repo.odb().ok()),
+        own,
+        |odb, (at, entry, plan)| match odb.as_ref() {
+            Some(odb) => {
+                worktree_lfs::state(odb, &converter, &workdir.join(&jobs[*at].path), entry.id, *plan, &request.reading)
             }
-            None => Err("the repository could not be opened".to_string()),
+            None => Err("the objects could not be opened".to_string()),
         },
         &|| {},
         1,
@@ -1920,10 +1921,10 @@ pub(crate) fn prove_move_with(
             job.new.is_some_and(|(id, mode)| {
                 record.get(&path) == Some(&(id, mode)) && {
                     let plan = job.plan.unwrap_or(Plan::UNTOUCHED);
-                    expected_bytes(repo, &converter, plan, id, mode)
+                    expected_bytes(&odb, &converter, plan, id, mode)
                         .is_some_and(|bytes| disk_holds(workdir, &path, &bytes, settings.symlinks, mode))
                         || (is_written_lfs(&path)
-                            && worktree_lfs::holds(repo, &converter, &workdir.join(&path), id, plan, &request.reading))
+                            && worktree_lfs::holds(&odb, &converter, &workdir.join(&path), id, plan, &request.reading))
                 }
             })
         });
@@ -1947,10 +1948,10 @@ pub(crate) fn prove_move_with(
         let job = &jobs[at];
         let (id, mode) = job.new.expect("a target");
         let plan = job.plan.unwrap_or(Plan::UNTOUCHED);
-        let same = expected_bytes(repo, &converter, plan, id, mode)
+        let same = expected_bytes(&odb, &converter, plan, id, mode)
             .is_some_and(|bytes| disk_holds(workdir, &job.path, &bytes, settings.symlinks, mode))
             || (is_written_lfs(&job.path)
-                && worktree_lfs::holds(repo, &converter, &workdir.join(&job.path), id, plan, &request.reading));
+                && worktree_lfs::holds(&odb, &converter, &workdir.join(&job.path), id, plan, &request.reading));
         if same || is_edited(&jobs[at].path, jobs[at].new) {
             jobs[at].already = true;
             if !same {
@@ -1969,10 +1970,10 @@ pub(crate) fn prove_move_with(
         let (id, mode) = job.new.expect("a target");
         let plan = job.plan.unwrap_or(Plan::UNTOUCHED);
         let holds_it = || {
-            expected_bytes(repo, &converter, plan, id, mode)
+            expected_bytes(&odb, &converter, plan, id, mode)
                 .is_some_and(|bytes| disk_holds(workdir, &job.path, &bytes, settings.symlinks, mode))
                 || (is_written_lfs(&job.path)
-                    && worktree_lfs::holds(repo, &converter, &workdir.join(&job.path), id, plan, &request.reading))
+                    && worktree_lfs::holds(&odb, &converter, &workdir.join(&job.path), id, plan, &request.reading))
         };
         if mode != GITLINK && holds_it() {
             same.push(job.path.clone());
@@ -2036,7 +2037,6 @@ pub(crate) fn prove_move_with(
     }
 
     // rule 7: everything the move needs is there, and every file it replaces or removes can be
-    let odb = repo.odb().map_err(|e| super::fatal(&e))?;
     let mut absent: Vec<(String, Oid)> = Vec::new();
     let wanted: Vec<(usize, Oid)> = jobs
         .iter()
@@ -2063,11 +2063,10 @@ pub(crate) fn prove_move_with(
         is_slow = begun.elapsed() >= SLOW_OBJECTS;
     }
     if headers.len() < wanted.len() {
-        let look = |repo: &mut Option<Repository>, (_, id): &(usize, Oid)| {
-            header(&repo.as_ref().and_then(|repo| repo.odb().ok()).ok_or(NotLooked)?, *id)
-        };
+        let look =
+            |odb: &mut Option<git2::Odb<'_>>, (_, id): &(usize, Oid)| header(odb.as_ref().ok_or(NotLooked)?, *id);
         let rest = &wanted[headers.len()..];
-        headers.extend(writer::parallel_chunked(rest, &stop, || Repository::open(workdir).ok(), look, &|| {}, 64));
+        headers.extend(writer::parallel_lent(0, rest, &stop, Some(repo.odb().ok()), own, look, &|| {}, 64));
     }
     request.reading.check()?;
     for ((at, id), header) in wanted.iter().zip(headers) {
@@ -2147,6 +2146,7 @@ pub(crate) fn prove_move_with(
     Ok(Token(Prepared {
         workdir: workdir.to_path_buf(),
         git_dir,
+        objects,
         settings,
         converter,
         jobs,
@@ -2399,6 +2399,7 @@ pub(crate) fn prove_first_checkout(
     let token = Token(Prepared {
         workdir: workdir.to_path_buf(),
         git_dir: repo.path().to_path_buf(),
+        objects: super::Objects::of(repo),
         settings: Settings::of(&config),
         converter,
         jobs,

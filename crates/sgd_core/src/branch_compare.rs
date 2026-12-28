@@ -138,6 +138,18 @@ impl Git {
         to: &str,
         cancel: &Cancel,
     ) -> Result<Vec<CommitFile>> {
+        Ok(self.changed_files_to_keep(location, from, to, cancel)?.0)
+    }
+
+    /// [`Git::list_changed_files`], and whether the list may be kept: with a submodule among the changes it may not, since
+    /// a setting or another `.gitmodules` in the checkout can hide its row or bring it back.
+    pub fn changed_files_to_keep(
+        &self,
+        location: &RepositoryLocation,
+        from: &str,
+        to: &str,
+        cancel: &Cancel,
+    ) -> Result<(Vec<CommitFile>, bool)> {
         let (from, to) = (full_id(from)?, full_id(to)?);
         cancel.check()?;
         let found = crate::held_file::one_answer(self, location, "the history", || {
@@ -153,7 +165,7 @@ impl Git {
         from: &str,
         to: &str,
         cancel: &Cancel,
-    ) -> Result<Vec<CommitFile>> {
+    ) -> Result<(Vec<CommitFile>, bool)> {
         const UNREAD: &str = "the comparison has renames that could pair either way, more candidates than can be \
                               compared, or a setting (diff.orderFile) that is not reproduced yet";
         let Some((lease, config)) = native::changes_reader(self, location) else {
@@ -169,13 +181,15 @@ impl Git {
         };
         let (before, after) = (tree_of(from)?, tree_of(to)?);
         let limit = rename_limit(&config)?;
+        let has_submodule = std::cell::Cell::new(false);
         let leave_out = |deltas: &mut Vec<TreeDelta>| {
-            crate::ignored_submodules::leave_out(self, location, &config, deltas).map(|_| ())
+            crate::ignored_submodules::leave_out(self, location, &config, deltas)
+                .map(|found| has_submodule.set(!found.changed.is_empty()))
         };
         let stop = || cancel.is_cancelled();
         let found = native::files_between(self, location, repo, &config, Some(before), after, limit, &leave_out, &stop);
         match found {
-            Ok(Some(files)) => Ok(files),
+            Ok(Some(files)) => Ok((files, !has_submodule.get())),
             Ok(None) => Err(self.declined(location, "compare the files", UNREAD)),
             Err(message) => Err(git_error(message, 128)),
         }

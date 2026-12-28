@@ -417,9 +417,30 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     /// libgit2 writes the tables of a reftable, and their list, in a way of its own. With Git 2.56.1 they have the modes of
-    /// other files: 660, 664 and 600 for these values.
+    /// other files: 660, 664 and 600 for these values. (In a process of its own, because the umask belongs to the whole process.)
     #[test]
     fn the_tables_of_a_reftable_are_shared() {
+        use std::os::unix::process::CommandExt;
+        const CHILD: &str = "SGD_SHARED_TABLES_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            unsafe extern "C" {
+                fn umask(mask: u32) -> u32;
+            }
+            let name = "native_write::sharing::tests::the_tables_of_a_reftable_are_shared";
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", name, "--nocapture"]).env(CHILD, "1");
+            // SAFETY: between fork and exec the child calls one function, which only sets a number of the process.
+            unsafe {
+                child.pre_exec(|| {
+                    umask(0o022);
+                    Ok(())
+                })
+            };
+            let output = child.output().unwrap();
+            let [said, wrong] = [output.stdout, output.stderr].map(|text| String::from_utf8(text).unwrap());
+            assert!(output.status.success() && said.contains("1 passed"), "{said}{wrong}");
+            return;
+        }
         start();
         for (value, mode) in [("0660", 0o660), ("group", 0o664), ("0600", 0o600)] {
             let folder = std::env::temp_dir().join(format!("sgd-shared-tables-{}-{value}", std::process::id()));

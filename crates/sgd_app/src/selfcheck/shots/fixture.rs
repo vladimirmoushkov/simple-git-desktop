@@ -103,6 +103,52 @@ pub fn changes(name: &str, stash: bool, submodule: bool) -> Fixture {
     Fixture { _sandbox: sandbox, checkout: repo }
 }
 
+/// For "Compare branches": `feature` (checked out, one change not committed) has 3 commits `main` does not have, `main`
+/// has 5 that `feature` does not have; among them a renamed and a binary file. `same` is at the commit of `feature`, and
+/// `vendor/main` has no common commit with them. Enough branches for the pickers' filter field.
+pub fn compare() -> Fixture {
+    let sandbox = Sandbox::new("shots-compare");
+    let repo = sandbox.repository(
+        "orchard",
+        &[
+            ("README.md", "# Orchard\n\nA small sample project.\n"),
+            ("src/app/Routes.cs", "namespace Orchard;\n\npublic static class Routes\n{\n}\n"),
+        ],
+    );
+    for name in ["docs/cleanup", "docs/install-guide", "fix/watering-limit", "release/2.4", "spike/old-idea"] {
+        run(&repo, &["branch", name]);
+    }
+    run(&repo, &["switch", "--quiet", "-c", "feature/redirect-table"]);
+    sandbox.write(&repo, "docs/redirects.md", "| From | To |\n| --- | --- |\n| /docs/* | /guide/ |\n");
+    sandbox.commit(&repo, "Add redirect table for the old documentation URLs");
+    std::fs::create_dir_all(repo.join("src/web")).expect("make src/web");
+    run(&repo, &["mv", "src/app/Routes.cs", "src/web/Routes.cs"]);
+    sandbox.commit(&repo, "Move the routes beside the pages");
+    sandbox.write_bytes(&repo, "assets/logo.bin", &(0..=255u8).collect::<Vec<_>>());
+    sandbox.commit(&repo, "Add the logo");
+    run(&repo, &["branch", "same"]);
+    run(&repo, &["switch", "--quiet", "main"]);
+    for (number, subject) in [
+        "Raise the moisture target on hot days",
+        "Log the sensor that timed out",
+        "Water the young trees first",
+        "Note the pump's service interval",
+        "Show the last watering in the header",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sandbox.write(&repo, &format!("notes/{number}.md"), &format!("{subject}.\n"));
+        sandbox.commit(&repo, subject);
+    }
+    run(&repo, &["switch", "--quiet", "feature/redirect-table"]);
+    sandbox.write(&repo, "README.md", "# Orchard\n\nA small sample project, not committed yet.\n");
+    let vendor = sandbox.repository("vendor", &[("lib.txt", "shared code\n")]);
+    run(&repo, &["remote", "add", "vendor", &vendor.to_string_lossy()]);
+    run(&repo, &["fetch", "--quiet", "vendor"]);
+    Fixture { _sandbox: sandbox, checkout: repo }
+}
+
 /// A mixed-index example for the README. A real repository, with no network remote.
 pub fn orchard() -> Fixture {
     let sandbox = Sandbox::new("shots-orchard");

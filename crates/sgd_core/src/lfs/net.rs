@@ -119,7 +119,7 @@ impl Ways {
         self.is_over.load(Ordering::SeqCst)
     }
 
-    /// Whoever waits for an answer or a body looks at `is_over` himself: that closing a connection ends a read of it is not
+    /// Whoever waits for an answer or a body has to look at `is_over`: that closing a connection ends a read of it is not
     /// so on every system.
     fn end(&self) {
         // (under the lock: no new one is made between the two)

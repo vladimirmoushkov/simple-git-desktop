@@ -22,7 +22,7 @@ fn setup(sandbox: &Sandbox) -> (PathBuf, PathBuf) {
 fn rewrite_remote_replaces_the_remote_branch_with_the_local_one() {
     let sandbox = Sandbox::new("rewrite_remote_replaces_the_remote_branch_with_the_local_one");
     let (remote, local) = setup(&sandbox);
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&local).unwrap();
 
     // The local branch is rewritten: its last commit is amended.
@@ -43,7 +43,7 @@ fn rewrite_remote_replaces_the_remote_branch_with_the_local_one() {
 fn rewrite_remote_is_refused_when_the_remote_moved_after_the_last_fetch() {
     let sandbox = Sandbox::new("rewrite_remote_is_refused_when_the_remote_moved_after_the_last_fetch");
     let (remote, local) = setup(&sandbox);
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&local).unwrap();
     sandbox.write(&local, "b.txt", "b\n");
     sandbox.commit(&local, "two");
@@ -70,7 +70,7 @@ fn rewrite_remote_is_refused_when_the_remote_moved_after_the_last_fetch() {
 fn branch_details_report_upstreams_counts_gone_upstreams_and_remote_branches() {
     let sandbox = Sandbox::new("branch_details_report_upstreams_counts_gone_upstreams_and_remote_branches");
     let (_remote, local) = setup(&sandbox);
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&local).unwrap();
     common::run(&local, &["branch", "--quiet", "topic"]);
     common::run(&local, &["push", "--quiet", "-u", "origin", "topic"]);

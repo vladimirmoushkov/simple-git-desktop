@@ -12,6 +12,7 @@ use crate::native_write::config_text;
 use crate::network_auth::origin_of;
 use crate::network_conn::anonymize_url;
 use crate::network_error::refused;
+use crate::network_policy::protections::{check_passwords, has_password};
 use crate::network_policy::{is_ssh, local_path};
 use crate::transport::Url;
 use anyhow::Result;
@@ -87,8 +88,9 @@ pub(crate) fn place(
     remote: &str,
     remote_url: Option<&str>,
 ) -> Result<Option<Place>> {
-    let folder = match setting_for(way, config, lfsconfig, remote)? {
-        Some((_, value, Named::ByThePerson)) => Some(rewritten(way, config, &value)?),
+    let named_by = setting_for(way, config, lfsconfig, remote)?;
+    let folder = match &named_by {
+        Some((_, value, Named::ByThePerson)) => Some(rewritten(way, config, value)?),
         Some((.., Named::ByTheRepository)) => None,
         None => remote_url.map(String::from),
     };
@@ -100,7 +102,24 @@ pub(crate) fn place(
         Some(url) => Some(of(config, lfsconfig, remote, url)?),
         None => named(config, lfsconfig, remote, None)?,
     };
+    if let Some(endpoint) = &endpoint {
+        check_password(config, named_by, endpoint)?;
+    }
     Ok(endpoint.map(Place::Server))
+}
+
+/// `transfer.credentialsInUrl`, for an address whose password would be sent. (git-lfs does not look at the setting.) A `warn`
+/// is said by the fetch and the push.
+fn check_password(config: &Config, named: Option<(String, String, Named)>, endpoint: &Endpoint) -> Result<()> {
+    let is_in_it = endpoint.user_info.as_deref().is_some_and(|info| info.contains(':'))
+        && !endpoint.asked_by_repository
+        || endpoint.ssh.as_deref().is_some_and(has_password);
+    let place = || match named {
+        Some((key, _, Named::ByTheRepository)) => format!("The address in {key} of {FILE}"),
+        Some((key, ..)) => format!("The address in {}", config_value::shown(key.as_bytes())),
+        None => "The address of the remote".to_string(),
+    };
+    check_passwords(config, is_in_it.then(place)).map(|_| ())
 }
 
 /// The server that `lfs.url` or `remote.<name>.lfsurl` names. None: neither is set. `remote_url` is None where no remote has
@@ -545,6 +564,43 @@ mod tests {
         {
             let said = url(of(&config("password2", &settings), None, "origin", remote));
             assert!(said.starts_with("refused") && !said.contains("secret"), "{said}");
+        }
+    }
+
+    /// `transfer.credentialsInUrl`: a password goes to no server of large files either where the person allows none in an
+    /// address. One that would not be sent (of a server that only the repository names) is no reason to refuse.
+    #[test]
+    fn a_password_in_the_address_of_the_large_files_is_refused_where_the_setting_says_so() {
+        let bad = "https://me:pw-secret@h.example/o/r";
+        type Row<'a> = (&'a [(&'a str, &'a str)], &'a str, &'a str, Option<&'a str>);
+        let rows: [Row<'_>; 8] = [
+            (&[("lfs.url", bad)], "", REMOTE, Some("The address in lfs.url has")),
+            (&[("remote.origin.lfsurl", bad)], "", REMOTE, Some("The address in remote.origin.lfsurl has")),
+            (&[], bad, REMOTE, Some("The address in lfs.url of .lfsconfig has")),
+            (&[], bad, "https://other.example/o/r", None),
+            (&[], "", bad, Some("The address of the remote has")),
+            (&[], "", "ssh://me:pw-secret@h.example/o/r", Some("The address of the remote has")),
+            (&[("lfs.url", "https://me@h.example/x")], "", REMOTE, None),
+            (&[], "", REMOTE, None),
+        ];
+        for (settings, of_file, remote, says) in rows {
+            let text = format!("[lfs]\n\turl = {of_file}\n");
+            let lfsconfig = (!of_file.is_empty()).then_some(text.as_bytes());
+            for word in ["die", "warn", "allow", ""] {
+                let word = Some(("transfer.credentialsInUrl", word)).filter(|(_, word)| !word.is_empty());
+                let all: Vec<(&str, &str)> = settings.iter().copied().chain(word).collect();
+                let found = place(Way::Down, &config("die", &all), lfsconfig, "origin", Some(remote));
+                let case = format!("{of_file}, {remote}, {all:?}");
+                match (says, word) {
+                    (Some(says), Some((name, "die"))) => {
+                        let error = found.expect_err(&case);
+                        let refused = crate::network_refused(&error).expect(&case);
+                        assert_eq!(refused.setting, name, "{case}");
+                        assert!(refused.message.starts_with(says) && !refused.message.contains("secret"), "{case}");
+                    }
+                    _ => assert!(matches!(found, Ok(Some(Place::Server(_)))), "{case}"),
+                }
+            }
         }
     }
 }

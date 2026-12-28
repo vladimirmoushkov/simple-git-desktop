@@ -79,7 +79,7 @@ fn hooks_see_the_same_environment_as_through_the_wrapper() {
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
 
     // Through the library (the real binary).
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&repo).unwrap();
     sandbox.write(&repo, "a.txt", "a\n");
     let status = git.status(&location).unwrap();

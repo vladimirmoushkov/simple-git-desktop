@@ -755,6 +755,76 @@ fn the_hooks_of_a_fast_forward_are_those_of_git() {
     drop(pair.sandbox);
 }
 
+/// What a stop left in the Git folder goes with the fast-forward of a pull as Git takes it away: all but `SQUASH_MSG`.
+/// Everything stays when the pull is refused or a hook keeps the branch. (With nothing to bring only `AUTO_MERGE` goes,
+/// where Git takes the others too: docs/ARCHITECTURE.md.) `MERGE_LABELS`, which Git 2.56.1 does not know, goes as with the
+/// Git 2.98.0 of `SGD_GIT_NEWER`.
+#[test]
+fn a_fast_forward_takes_away_what_the_last_stop_left_as_git_does() {
+    const LEFT: [&str; 6] = ["AUTO_MERGE", "MERGE_LABELS", "MERGE_MODE", "MERGE_MSG", "MERGE_RR", "SQUASH_MSG"];
+    let left = |clone: &Path| -> Vec<&str> {
+        LEFT.into_iter().filter(|name| clone.join(".git").join(name).exists()).collect()
+    };
+    let refuse = |clone: &Path, reference: &str| {
+        let text =
+            "#!/bin/sh\ninput=$(cat)\nif [ \"$1\" = prepared ] && echo \"$input\" | grep -q NAME; then exit 1; fi\n";
+        let hook = clone.join(".git/hooks/reference-transaction");
+        crate::common::write_hook(hook, text.replace("NAME", reference)).unwrap();
+    };
+    // what is done to the clones, whether the branch moves, and what is left of the files
+    type Case<'a> = (&'a str, &'a dyn Fn(&Path), bool, &'a [&'a str]);
+    let cases: [Case<'_>; 4] = [
+        ("a fast-forward", &|_| {}, true, &["SQUASH_MSG"]),
+        (
+            "a file in the way",
+            &|clone| {
+                std::fs::create_dir(clone.join("new")).unwrap();
+                std::fs::write(clone.join("new/inner.txt"), "mine\n").unwrap();
+            },
+            false,
+            &LEFT,
+        ),
+        ("a hook keeps the branch", &|clone| refuse(clone, "refs/heads/main"), false, &LEFT),
+        // (Git ends with an error then, though the branch has moved; the engine says that the file stays)
+        ("a hook keeps AUTO_MERGE", &|clone| refuse(clone, "AUTO_MERGE"), true, &["AUTO_MERGE", "SQUASH_MSG"]),
+    ];
+    let mut wrong = Vec::new();
+    for (what, prepare, moves, expected) in cases {
+        let pair = pair("pull_ff_left", move_ahead, |clone| {
+            let tree = run(clone, &["rev-parse", "HEAD^{tree}"]);
+            for name in LEFT {
+                let text = if name == "AUTO_MERGE" { tree.as_str() } else { "of the last stop\n" };
+                std::fs::write(clone.join(".git").join(name), text).unwrap();
+            }
+            prepare(clone);
+        });
+        let by_git = match common::newer_command() {
+            Some(mut git) => {
+                let output = git.current_dir(&pair.oracle).args(["pull", "--ff-only", "--no-rebase"]).output().unwrap();
+                String::from_utf8_lossy(&output.stderr).into_owned()
+            }
+            None => git_pull(&pair.oracle).1,
+        };
+        let mut theirs = left(&pair.oracle);
+        theirs.retain(|name| *name != "MERGE_LABELS" || !moves || common::newer_command().is_some());
+        let git = native_with_shell();
+        let outcome = git.pull_noticing(&git.open(&pair.ours).unwrap(), None, &Cancel::new(), None);
+        let has_moved = |clone: &Path| run(clone, &["rev-parse", "HEAD"]) == run(clone, &["rev-parse", "origin/main"]);
+        assert_eq!((has_moved(&pair.oracle), has_moved(&pair.ours)), (moves, moves), "{what}: {by_git}, {outcome:?}");
+        assert_eq!(outcome.is_ok(), moves, "{what}: {outcome:?}");
+        let said = outcome.unwrap_or_default();
+        let is_told = said.iter().any(|notice| notice.contains("AUTO_MERGE stays in the Git folder"));
+        if theirs != expected || left(&pair.ours) != expected || is_told != (moves && expected.contains(&"AUTO_MERGE"))
+        {
+            wrong.push(format!(
+                "{what}: Git leaves {theirs:?} ({by_git}), the engine {:?} ({said:?})",
+                left(&pair.ours)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A `reference-transaction` hook that refuses at `prepared` stops the pull before a file changes.
 #[test]
 fn a_hook_that_refuses_the_update_leaves_the_files_and_the_branch_as_they_were() {
@@ -849,8 +919,8 @@ fn a_changed_attribute_file_that_names_a_filter_is_refused_by_name_and_changes_n
 
 /// A pull in the middle of a revert, or with a setting that makes Git do more than a fast-forward (`merge.autostash`,
 /// `submodule.recurse`) or in a sparse checkout, is declined by name before anything but the fetch changes.
-fn declined(name: &str, prepare: impl Fn(&Path), expected: &str) {
-    let pair = pair(&format!("pull_ff_declined_{name}"), move_ahead, prepare);
+fn declined<T>(name: &str, prepare: impl Fn(&Path) -> T, expected: &str) {
+    let pair = pair(&format!("pull_ff_declined_{name}"), move_ahead, |clone| drop(prepare(clone)));
     let before =
         (run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours), run(&pair.ours, &["ls-files", "--stage"]));
     let (_, outcome) = engine_pull(&pair.ours);
@@ -875,14 +945,63 @@ fn a_pull_in_the_middle_of_a_revert_is_declined_by_name() {
     );
 }
 
+/// Git puts the changes aside, merges and brings them back. Without a changed file there is nothing to put aside.
 #[test]
-fn a_pull_with_merge_autostash_on_is_declined_by_name() {
-    declined("autostash", |clone| drop(run(clone, &["config", "merge.autoStash", "true"])), "merge.autostash");
+fn a_pull_with_merge_autostash_is_declined_only_when_there_is_something_to_put_aside() {
+    const WORDS: &str =
+        "Nothing was merged: the remote's commits were fetched, and your files and your branch are unchanged. Commit";
+    let on = |clone: &Path| drop(run(clone, &["config", "merge.autoStash", "true"]));
+    let edited = |clone: &Path| std::fs::write(clone.join("keep.txt"), "mine\n").unwrap();
+    declined("autostash_changed", |clone| (on(clone), edited(clone)).1, WORDS);
+    declined("autostash_staged", |clone| (on(clone), edited(clone), run(clone, &["add", "keep.txt"])).1, WORDS);
+    // (without a value it is on)
+    let bare = |clone: &Path| {
+        let config = clone.join(".git/config");
+        std::fs::write(&config, std::fs::read_to_string(&config).unwrap() + "[merge]\n\tautostash\n").unwrap();
+    };
+    declined("autostash_bare", |clone| (bare(clone), edited(clone)).1, WORDS);
+    type Before = fn(&Path);
+    let rows: [(&str, &str, Before); 4] = [
+        ("clean", "merge.autoStash", |_| ()),
+        ("untracked", "merge.autoStash", |clone| std::fs::write(clone.join("untracked.txt"), "mine\n").unwrap()),
+        // (of a pull that rebases)
+        ("rebase", "rebase.autoStash", |clone| std::fs::write(clone.join("keep.txt"), "mine\n").unwrap()),
+        ("recurse", "submodule.recurse", |_| ()),
+    ];
+    for (name, setting, before) in rows {
+        let pair = pair(&format!("pull_ff_goes_on_{name}"), move_ahead, |clone| {
+            run(clone, &["config", setting, "true"]);
+            before(clone);
+        });
+        assert!(git_pull_stderr(&pair.oracle).0, "{name}");
+        engine_pull(&pair.ours).1.unwrap();
+        let stands = |clone: &Path| {
+            (files_of(clone), run(clone, &["status", "--porcelain", "--branch"]), run(clone, &["stash", "list"]))
+        };
+        assert_eq!(stands(&pair.ours), stands(&pair.oracle), "{name}");
+        drop(pair.sandbox);
+    }
 }
 
+/// Git verifies the commit then, and refuses one without a signature; so does the engine, which can't verify it. The setting
+/// is on without a value, too.
 #[test]
-fn a_pull_with_submodule_recurse_on_is_declined_by_name() {
-    declined("recurse", |clone| drop(run(clone, &["config", "submodule.recurse", "true"])), "submodule.recurse");
+fn a_pull_that_has_to_verify_the_signature_is_refused_as_by_git() {
+    for (name, text) in [("bare", ""), ("true", " = true"), ("two", " = 2")] {
+        let prepare = |clone: &Path| {
+            let config = clone.join(".git/config");
+            let before = std::fs::read_to_string(&config).unwrap();
+            std::fs::write(&config, format!("{before}[merge]\n\tverifysignatures{text}\n")).unwrap();
+        };
+        let pair = pair(&format!("pull_ff_verify_{name}"), move_ahead, prepare);
+        let head = |clone: &Path| run(clone, &["rev-parse", "HEAD"]);
+        let before = head(&pair.ours);
+        let (worked, said) = git_pull_stderr(&pair.oracle);
+        assert!(!worked && said.contains("does not have a GPG signature"), "{name}: {said}");
+        assert_eq!(head(&pair.oracle), before);
+        drop(pair.sandbox);
+        declined(&format!("verify_{name}"), prepare, "merge.verifysignatures is on");
+    }
 }
 
 /// `branch.<name>.mergeoptions` is what Git's merge reads; `--ff-only` of the command line overrides only `--ff` and

@@ -171,7 +171,7 @@ fn write_files(
             });
         }
     };
-    let applied = worktree_writer::apply_with_progress(proof.token, &mut txn.index, Some(&report))
+    let applied = worktree_writer::apply_with_progress(proof.token, &txn.repo, &mut txn.index, Some(&report))
         .map_err(|stopped| git_error(format!("error: {}; no index was written", stopped.cause), 1))?;
     if !applied.failed.is_empty() {
         let mut text = format!("error: {} could not be written:\n", count_of_files(applied.failed.len()));

@@ -375,8 +375,8 @@ fn commit_cleaning(
     drop(config);
 
     // 2. the index lock: tree objects, the cache tree, post-index-change
-    let (rewritten, repo, made) = {
-        let mut txn = IndexTxn::begin_index_only(repo, "commit")?;
+    let (rewritten, made) = {
+        let mut txn = IndexTxn::begin_index_only(&repo, "commit")?;
         // In a sparse checkout every entry is compared with its file, as Git does before each commit. Whether that renews one
         // decides whether Git writes the index, and with it that files outside the checkout are there. (Elsewhere the entries
         // are left as they are: it makes no difference that a status sees.)
@@ -406,10 +406,9 @@ fn commit_cleaning(
         if !idle {
             super::staging::smudge_racy_entries(&mut txn, git, "commit").map_err(|e| super::fatal(&e))?;
         }
-        let (rewritten, repo, bytes) =
-            if idle { txn.into_handle().map(|repo| (false, repo, None)) } else { txn.commit_if_changed_in() }
-                .map_err(|e| super::fatal(&e))?;
-        (rewritten, repo, (tree, bytes))
+        let (rewritten, bytes) = if idle { txn.leave().map(|()| (false, None)) } else { txn.commit_if_changed_in() }
+            .map_err(|e| super::fatal(&e))?;
+        (rewritten, (tree, bytes))
     };
     cancel.check()?;
     if rewritten

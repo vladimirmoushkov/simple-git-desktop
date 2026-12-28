@@ -5,7 +5,9 @@
 //! `SGD_SEEDS=2000` runs that many checkouts (from `SGD_FIRST_SEED`, else 0), `SGD_SEED=17` only that one and prints both answers.
 
 use crate::index_tests::common::{self, Sandbox, run, run_input};
-use crate::native::{DESCRIBED, FULL_SCAN_ONLY, FULL_SCANS, read_status_stoppable};
+use crate::native::{DESCRIBED, FULL_SCAN_ONLY, FULL_SCANS, read_shown_status, read_status_stoppable};
+use crate::native_rows::TREES_READ;
+use crate::object_id::Format;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -435,6 +437,7 @@ fn the_walk_and_git_give_the_same_status() {
         let seeds = one.map_or_else(|| first..first + number("SGD_SEEDS").unwrap_or(120), |seed| seed..seed + 1);
         let count = seeds.end - seeds.start;
         let (mut wrong, mut full, mut seen, mut left_out) = (Vec::new(), 0, 0, 0);
+        let mut trees = (0, 0);
         let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
         for seed in seeds {
             let sandbox = Sandbox::new("walk_status_git");
@@ -443,14 +446,24 @@ fn the_walk_and_git_give_the_same_status() {
             let many = make_before(&sandbox, &repo, &mut random);
             let mut done = make(&sandbox, &repo, &mut random);
             done.extend(make_after(&repo, &mut random, many));
-            let ours = common::native([]);
-            let location = ours.open(&repo).unwrap();
-            let before = FULL_SCANS.get();
-            let ours = read_status_stoppable(&ours, &location, &|| false);
+            let engine = common::native([]);
+            let location = engine.open(&repo).unwrap();
+            let (before, read) = (FULL_SCANS.get(), TREES_READ.get());
+            let ours = read_status_stoppable(&engine, &location, &|| false);
             full += FULL_SCANS.get() - before;
+            trees.0 += TREES_READ.get() - read;
+            // (the one that is shown, which skips what the index remembers, says the same)
+            let read = TREES_READ.get();
+            let shown = read_shown_status(&engine, &location, &|| false);
+            trees.1 += TREES_READ.get() - read;
+            let text = |answer: &Result<crate::RepositoryStatus, crate::process::Decline>| match answer {
+                Ok(status) => format!("{status:?}"),
+                Err(decline) => decline.reason().to_string(),
+            };
+            assert_eq!(text(&shown), text(&ours), "seed {seed}: {done:?}");
             // (Git last: it may write the index anew)
-            let oracle = common::git();
-            let theirs = oracle.status_command(&oracle.open(&repo).unwrap());
+            let theirs = common::oracle::status_changes(&repo)
+                .map(|changes| crate::RepositoryStatus { changes, ..Default::default() });
             #[cfg(unix)]
             if repo.join("lib").symlink_metadata().is_ok_and(|found| found.is_dir()) {
                 use std::os::unix::fs::PermissionsExt;
@@ -463,7 +476,7 @@ fn the_walk_and_git_give_the_same_status() {
                     *reasons.entry(reason).or_insert(0) += 1;
                     continue;
                 }
-                (Ok(_), Err(error)) => panic!("seed {seed}: {done:?}: Git has no answer: {error:#}"),
+                (Ok(_), Err(error)) => panic!("seed {seed}: {done:?}: Git has no answer: {error}"),
             };
             let unread: BTreeSet<&str> = ours.unread.iter().map(|unread| unread.path.as_str()).collect();
             left_out += unread.len();
@@ -535,6 +548,8 @@ fn the_walk_and_git_give_the_same_status() {
         );
         assert!(wrong.is_empty(), "{} of {count}:\n{}", wrong.len(), wrong[..wrong.len().min(60)].join("\n"));
         assert!(one.is_some() || (seen as u64 > count && refused as u64 * 4 < count), "too little was compared");
+        println!("trees of HEAD read: {}, and {} for the status that is shown", trees.0, trees.1);
+        assert!(count < 20 || trees.1 < trees.0, "nothing was skipped: {trees:?}");
     });
 }
 
@@ -1635,5 +1650,49 @@ fn submodules_outside_that_did_not_move_are_not_asked_of_libgit2() {
         assert_eq!(asked(&[]), 0, "an edit in it is read apart");
         sandbox.commit(&top.join("out/sub3"), "moved");
         assert_eq!(asked(&["out/sub3"]), 1);
+    });
+}
+
+/// How many trees of HEAD a status reads: a shown one only the root and those the index does not remember, one that decides about
+/// a write all of them. Without the extension both read all.
+#[test]
+fn a_shown_status_reads_only_the_trees_the_index_does_not_remember() {
+    const TEST: &str = "native_walk_tests::a_shown_status_reads_only_the_trees_the_index_does_not_remember";
+    crate::network_stage::in_own_process(TEST, || {
+        let sandbox = Sandbox::new("walk_trees_read");
+        let repo = sandbox.init("repo");
+        for (folder, below) in (0..6).flat_map(|folder| (0..5).map(move |below| (folder, below))) {
+            sandbox.write(&repo, &format!("f{folder}/s{below}/a"), "a\n");
+        }
+        sandbox.commit(&repo, "base");
+        let count = |is_shown: bool, rows: &[&str]| {
+            let engine = common::native([]);
+            let location = engine.open(&repo).unwrap();
+            let before = TREES_READ.get();
+            let read = if is_shown { read_shown_status } else { read_status_stoppable };
+            let status = read(&engine, &location, &|| false).unwrap();
+            let found: Vec<_> = status.changes.iter().map(|change| change.path.as_str()).collect();
+            assert_eq!((found.as_slice(), status.unread.len()), (rows, 0));
+            TREES_READ.get() - before
+        };
+        let all = 1 + 6 + 30;
+        assert_eq!((count(true, &[]), count(false, &[])), (1, all), "all is remembered");
+        sandbox.write(&repo, "f2/s3/a", "changed\n");
+        run(&repo, &["add", "f2/s3/a"]);
+        let rows = ["f2/s3/a"];
+        assert_eq!((count(true, &rows), count(false, &rows)), (3, all), "one file is staged");
+
+        let index = repo.join(".git/index");
+        let bytes = std::fs::read(&index).unwrap();
+        let ids =
+            if std::env::var("GIT_DEFAULT_HASH").as_deref() == Ok("sha256") { Format::Sha256 } else { Format::Sha1 };
+        let end = bytes.len() - ids.raw_len();
+        let at = bytes[..end].windows(4).rposition(|name| name == b"TREE").expect("the extension");
+        let len = u32::from_be_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+        let mut without = [&bytes[..at], &bytes[at + 8 + len..end]].concat();
+        let sum = ids.file_digest(&without);
+        without.extend_from_slice(&sum);
+        std::fs::write(&index, without).unwrap();
+        assert_eq!((count(true, &rows), count(false, &rows)), (all, all), "nothing is remembered");
     });
 }

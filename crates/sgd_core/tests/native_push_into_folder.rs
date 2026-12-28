@@ -617,7 +617,7 @@ fn what_went_of_several_is_said() {
             assert_eq!(took, name != held, "{name}");
         }
         assert!(sgd_core::push_unsure(&error).is_none(), "{said}");
-        assert!(said.contains(&format!("-> {held} (")), "{said}");
+        assert!(said.contains(&format!("-> {} (", held.rsplit('/').next().unwrap())), "{said}");
         assert!(
             said.lines().any(|line| !line.contains("rejected") && line.contains(went) && line.contains("t2")),
             "{said}"

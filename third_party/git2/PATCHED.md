@@ -96,3 +96,13 @@ commit once; they call `git_merge_base_search_new`, `_many` and `_free` (patch 1
 young; it calls `git_odb_freshen_content` (patch 118 of `third_party/libgit2-sys`).
 
 `src/odb.rs`: a write into an `OdbWriter` that fails gives libgit2's reason (such as a full disk) and no longer "Write error".
+
+`src/lib.rs`: `openings` (new) says how many repositories and single configuration files the process has opened through this
+crate; `src/repo.rs`, `src/submodule.rs` and `src/config.rs` count them. For the test that no operation opens more of them
+(`crates/sgd_core/tests/native_openings.rs`).
+
+`src/odb.rs`: `Odb::open_ext` (new) opens the object database of a folder without a repository around it
+(`git_odb_open_ext`), so that a thread needs no configuration to read and write objects.
+
+`src/repo.rs`: `Repository::forget_index` (new) is the first half of `read_index`: the repository lets go of its index, and
+reads the file again when somebody asks for it.

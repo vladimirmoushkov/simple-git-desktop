@@ -48,6 +48,9 @@ const NO_REPOSITORY: &[&str] = &[
     "list_github_accounts",
     "sign_in_to_github",
     "forget_github_account",
+    "choose_sign_in",
+    "finish_chosen_sign_in",
+    "forget_former_sign_in",
     "set_network_timeouts",
     "set_server_work_limit",
     "set_credential_store",
@@ -212,6 +215,9 @@ fn reads() -> Vec<Row> {
         row("compare_commits", |git, on| {
             done(git.compare_commits(&on.repo, &on.id("main"), &on.id("side"), &Cancel::new()))
         }),
+        row("changed_files_to_keep", |git, on| {
+            done(git.changed_files_to_keep(&on.repo, &on.id("main"), &on.id("side"), &Cancel::new()))
+        }),
         row("list_changed_files", |git, on| {
             done(git.list_changed_files(&on.repo, &on.id("main"), &on.id("side"), &Cancel::new()))
         }),
@@ -275,6 +281,7 @@ fn reads() -> Vec<Row> {
         row("configured_identity", |git, on| done(git.configured_identity(Some(&on.repo)))),
         row("configured_author", |git, on| done(git.configured_author(Some(&on.repo)))),
         row("get_remote", |git, on| done(git.get_remote(&on.repo, "origin"))),
+        row("repository_sign_in", |git, on| done(git.repository_sign_in(&on.repo, "origin"))),
         row("history_arguments", |git, on| done(git.history_arguments(&on.repo, &on.id("main"), None))),
         row("read_speed_up", |git, on| done(git.read_speed_up(&on.repo, &Cancel::new()))),
         row("read_native_refresh", |git, on| done(git.read_native_refresh(&on.repo))),
@@ -609,6 +616,88 @@ fn a_repository_that_was_replaced_since_it_was_opened_is_refused() {
     }
 }
 
+/// So is a format that another program writes into the settings meanwhile, however it writes it. A settings file with such a
+/// word in another place is no obstacle.
+#[test]
+fn a_format_that_appears_after_the_opening_is_found() {
+    let scene = Scene::new(Kind::FilesSha1, "appears");
+    let (repo, side) = (&scene.repo, scene.worktree(&scene.fixture.side));
+    let config = repo.common_directory.join("config");
+    let plain = std::fs::read_to_string(&config).unwrap();
+    let more = scene.fixture.sandbox.path(&["more"]);
+    let tables = |name: &str| format!("[core]\n\trepositoryFormatVersion = 1\n[{name}]\n\trefStorage = reftable\n");
+    std::fs::write(&more, tables("extensions")).unwrap();
+    let included = |name: &str| format!("[{name}]\n\tpath = {}\n", slashed(&more));
+    let mut wrong = Vec::new();
+    for (text, refused) in [
+        (format!("{plain}{}", tables("extensions")), true),
+        (format!("{plain}{}", tables("Extensions")), true),
+        (format!("\u{feff}{plain}{}", tables("EXTENSIONS")), true),
+        (format!("{plain}{}", included("include")), true),
+        (format!("{plain}{}", included("INCLUDE")), true),
+        // (a condition about the repository, which the file by itself does not have: the repository that is opened then says it)
+        (format!("{plain}{}", included("includeIf \"gitdir:**\"")), false),
+        (format!("{plain}# extensions, include\n"), false),
+        (format!("{plain}[a]\n\tb = extensions\n\tc = include\n"), false),
+        (format!("{plain}{}", tables("extension")), false),
+    ] {
+        std::fs::write(&config, &plain).unwrap();
+        let git = common::native([]);
+        git.open(&scene.fixture.repo).unwrap();
+        std::fs::write(&config, &text).unwrap();
+        let answer = git.lock_worktree(repo, &side, None);
+        let by_name =
+            |error: &anyhow::Error| unsupported(error).is_some_and(|refusal| refusal.requirement.contains("reftable"));
+        match &answer {
+            Ok(()) if !refused => git.unlock_worktree(repo, &side).unwrap(),
+            Err(error) if refused && by_name(error) => {}
+            _ => wrong.push(format!("{text}\n{answer:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Settings that were spoilt since the repository was opened stop each write before it changes something, also where
+/// nothing in the text speaks of a format.
+#[test]
+fn with_spoilt_settings_no_write_changes_anything() {
+    type Spoil = fn(&Path);
+    let spoilt: [(&str, Spoil); 3] = [
+        ("a section that does not end", |config| {
+            let text = std::fs::read_to_string(config).unwrap();
+            std::fs::write(config, format!("{text}[branch \"mai")).unwrap();
+        }),
+        ("a version that is no number", |config| {
+            let text = std::fs::read_to_string(config).unwrap();
+            std::fs::write(config, format!("{text}[core]\n\trepositoryFormatVersion = one\n")).unwrap();
+        }),
+        ("a folder in its place", |config| {
+            std::fs::remove_file(config).unwrap();
+            std::fs::create_dir(config).unwrap();
+        }),
+    ];
+    let rows: Vec<_> = spoilt.iter().flat_map(|spoil| writes().into_iter().map(move |row| (*spoil, row))).collect();
+    let wrong = in_turns(rows, |((how, spoil), Row { name, before, call })| {
+        let scene = Scene::new(Kind::FilesSha1, "spoilt");
+        before(&scene);
+        spoil(&scene.repo.common_directory.join("config"));
+        let taken = formats::snapshot(&scene.fixture.sandbox.root);
+        let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(&common::native([]), &scene)));
+        let changed = differences(&scene, &taken);
+        println!(
+            "{name}, {how}: {}",
+            match &answer {
+                Ok(Ok(())) => "done".to_string(),
+                Ok(Err(error)) => format!("{error:#}").replace(&slashed(&scene.fixture.sandbox.root), "<root>"),
+                Err(_) => "(Git could not be asked)".to_string(),
+            }
+        );
+        let refused = !matches!(answer, Ok(Ok(())));
+        (!refused || !changed.is_empty()).then(|| format!("{name}, {how}: {refused}, {changed:?}"))
+    });
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A submodule takes the format of its source; one the engine does not write is not put into the superproject.
 #[test]
 fn a_sha256_repository_is_not_added_as_a_submodule() {
@@ -892,6 +981,8 @@ const PROVEN_WITH_REPLACED: &[&str] = &[
     "lock_worktree",
     "unlock_worktree",
     "save_remote",
+    "set_repository_sign_in",
+    "forget_repository_sign_in",
     "sync_submodule_url",
     "turn_off_git_speed_ups",
 ];

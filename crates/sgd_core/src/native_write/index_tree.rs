@@ -126,18 +126,18 @@ fn files_are_there(
     let mut looks = vec![None; files.len()];
     if files.len() >= ONE_LOOKER {
         let stop = AtomicBool::new(false);
-        let folder = repo.path().to_path_buf();
-        let open = || Repository::open(&folder).ok();
-        let look = |repo: &mut Option<Repository>, entry: &&Entry<'_>| {
+        let objects = super::Objects::of(repo);
+        let look = |odb: &mut Option<Odb<'_>>, entry: &&Entry<'_>| {
             let there = !cancel.is_cancelled()
                 && super::failpoint("tree:object").is_ok()
-                && repo.as_ref().and_then(|repo| repo.odb().ok()).is_some_and(|odb| is_blob(&odb, entry.id));
+                && odb.as_ref().is_some_and(|odb| is_blob(odb, entry.id));
             if !there {
                 stop.store(true, Ordering::Relaxed);
             }
             there
         };
-        looks = worktree_writer::parallel_chunked(&files, &stop, open, look, &|| {}, 64);
+        let own = || objects.open().ok();
+        looks = worktree_writer::parallel_lent(0, &files, &stop, Some(repo.odb().ok()), own, look, &|| {}, 64);
         if cancel.is_cancelled() {
             return Err(Stop::Failed(Error::from_str("cancelled")));
         }

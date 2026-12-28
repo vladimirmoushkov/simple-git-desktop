@@ -5,11 +5,14 @@
 //!
 //! Refused: `http.sslVerify=false` (and `GIT_SSL_NO_VERIFY`), client certificates (`http.sslCert`, `http.sslKey`), other
 //! authorities than the ones of this computer (`http.sslCAInfo`, `http.sslCAPath`, see `authorities`), custom remote helpers
-//! (`ext::`, `name::address`), and a push to a local repository that has a working tree, hooks or `receive.*` settings
-//! (libgit2's local push runs none of them), or to a branch one of its worktrees has checked out. The proxy is in `proxy`.
+//! (`ext::`, `name::address`), and a push to a local repository that has a working tree or hooks (libgit2's local push runs
+//! none of them), or to a branch one of its worktrees has checked out. What the settings of such a repository ask of a push is
+//! in `receive`, the proxy in `proxy`, and what a person allows no server to do in `protections`.
 
 mod authorities;
+pub(crate) mod protections;
 pub(crate) mod proxy;
+mod receive;
 mod url_settings;
 
 use crate::Git;
@@ -23,6 +26,7 @@ use crate::other_repository::NotOpened;
 use crate::process::git_error;
 use anyhow::Result;
 use git2::{Config, Repository};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// What the settings of a remote ask for that the engine can honour.
@@ -34,6 +38,8 @@ pub(crate) struct RemoteSettings {
     pub extra_headers: Vec<String>,
     /// How often the first question is asked again when the server limits requests.
     pub retries: crate::network_retry::Retries,
+    /// The setting that allows no redirect (`http.followRedirects`).
+    pub no_redirects: Option<String>,
 }
 
 fn unreadable_configuration(error: git2::Error) -> anyhow::Error {
@@ -44,6 +50,59 @@ fn unreadable_configuration(error: git2::Error) -> anyhow::Error {
 /// fit it, each one that fits at least as closely as those before it. The last one counts.
 fn http_settings(config: &Config, url: &str, key: &str) -> Result<Vec<Setting>> {
     Ok(url_settings::fitting(config_value::settings(config, "http", key).refused()?, url))
+}
+
+/// The sentence about a credential helper that the Git settings name for `url` and that is not run here; None when they
+/// name none but those whose saved sign-ins are read. The value is named only when it is one plain word: it can be a piece
+/// of shell with a password in it, which is never shown.
+pub(crate) fn helper_not_used(config: &Config, url: &str) -> Option<String> {
+    let mut named: Vec<Vec<u8>> = Vec::new();
+    for setting in config_value::settings(config, "credential", "helper").refused().ok()? {
+        let value = setting.value.clone().unwrap_or_default();
+        // (every setting that fits counts, one after the other: an empty one empties the list)
+        if !url_settings::fitting(vec![setting], url).is_empty() {
+            if value.is_empty() {
+                named.clear();
+            } else {
+                named.push(value);
+            }
+        }
+    }
+    let first = named.into_iter().find(|value| !is_read_here(value))?;
+    let plain = (1..=40).contains(&first.len())
+        && first.iter().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+    let name =
+        std::str::from_utf8(&first).ok().filter(|_| plain).map(|name| format!(" (\"{name}\")")).unwrap_or_default();
+    Some(format!(
+        "Your Git settings name a credential helper{name}. This app does not run credential helpers, so a sign-in saved \
+         there is not used."
+    ))
+}
+
+/// Whether the app reads what the helper `value` saves: Git Credential Manager, by its short name or as a program with its
+/// folder, which is how its own setup names it on macOS and Linux, and `wincred`, whose sign-ins are in Windows Credential
+/// Manager under the same names.
+fn is_read_here(value: &[u8]) -> bool {
+    let Ok(value) = std::str::from_utf8(value) else { return false };
+    let program = value.trim_start_matches('!').trim_matches(['"', '\'', ' ']);
+    let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
+    matches!(value, "manager" | "manager-core" | "wincred")
+        || matches!(name.strip_suffix(".exe").unwrap_or(name), "git-credential-manager" | "git-credential-manager-core")
+}
+
+/// Whether the last of the settings `credential.<address>.useHttpPath` (each as its address and value) that fit `url` is
+/// true. A setting without a value is true, as Git reads it.
+pub(crate) fn asks_for_the_path(settings: Vec<(String, Option<String>)>, url: &str) -> bool {
+    let settings = settings.into_iter().map(|(address, value)| Setting {
+        name: String::new(),
+        middle: Some(address.into_bytes()),
+        value: value.map(String::into_bytes),
+        file: None,
+    });
+    url_settings::fitting(settings.collect(), url).last().is_some_and(|last| match &last.value {
+        None => true,
+        Some(value) => std::str::from_utf8(value).ok().and_then(config_value::boolean) == Some(true),
+    })
 }
 
 /// The same for `lfs.<key>` and `lfs.<url>.<key>`.
@@ -241,6 +300,7 @@ pub(crate) fn check_transfer_settings(config: &Config, push: bool, fetching: boo
         // (a word Git does not know is an error before anything is contacted)
         config_value::flag(config, "push.followTags").refused()?;
         submodule_recurse_counts(config)?;
+        protections::check_signed_push(config)?;
     }
     Ok(())
 }
@@ -393,6 +453,8 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
             }
         }
         authorities::check(git, config, url)?;
+        protections::check_pinned_key(config, url)?;
+        settings.no_redirects = protections::no_redirects(config, url)?;
         settings.retries = crate::network_retry::Retries::read(git, |key| http_settings(config, url, key))?;
         for found in &extra_header_settings(config, url)? {
             settings.extra_headers.extend(extra_header(found.text().refused()?)?.map(String::from));
@@ -464,6 +526,70 @@ pub(crate) fn address_of_folder(url: &str, folder: &Path) -> Option<String> {
     Some(format!("file:///{}", path.trim_start_matches('/').bytes().map(encoded).collect::<String>()))
 }
 
+/// The folder of the repository that Git finds for the local path `folder`. Where that holds none, the one with `.git` behind its
+/// name is looked at. A `.git` that is a file (of a linked worktree, or a submodule) stands for the folder around it. (Git
+/// follows such a file under every name. Under another one it is refused here: `check_folder_is_there`.)
+pub(crate) fn repository_folder(folder: PathBuf) -> PathBuf {
+    let is_git_folder = |place: &Path| {
+        // (a HEAD can be a link to a branch that is not there)
+        std::fs::symlink_metadata(place.join("HEAD")).is_ok()
+            && (place.join("objects").is_dir() || place.join("commondir").is_file())
+    };
+    let holds_one = |place: &Path| {
+        let inside = place.join(".git");
+        inside.is_file() || is_git_folder(&inside) || is_git_folder(place)
+    };
+    let (Some(name), Some(around)) = (folder.file_name(), folder.parent()) else { return folder };
+    if folder.is_file() {
+        return if name == ".git" { around.to_path_buf() } else { folder };
+    }
+    let mut longer = name.to_os_string();
+    longer.push(".git");
+    let longer = around.join(longer);
+    if !holds_one(&folder) && holds_one(&longer) { longer } else { folder }
+}
+
+/// The address `url` with the folder that `repository_folder` finds. That of a server stays as it is.
+pub(crate) fn repository_address(url: String) -> String {
+    let Some(folder) = local_path(&url) else { return url };
+    let found = repository_folder(folder.clone());
+    if found == folder {
+        return url;
+    }
+    // (in the text of the address, which can have signs that are written as `%20`)
+    let text = url.trim_end_matches(std::path::is_separator);
+    let changed = if folder.starts_with(&found) {
+        text.strip_suffix(".git").unwrap_or(text).trim_end_matches(std::path::is_separator).to_string()
+    } else {
+        format!("{text}.git")
+    };
+    if local_path(&changed).as_ref() == Some(&found) { changed } else { url }
+}
+
+/// The folder of a local address for a message. (Of `file://user:password@host/folder` a password would be in its name.)
+pub(crate) fn shown_folder(url: &str, folder: &Path) -> String {
+    match config_value::shown_address(url) {
+        shown if shown != url => shown,
+        _ => folder.display().to_string(),
+    }
+}
+
+/// Refuses a local address where no repository can be, in Git's words. libgit2 would call it a protocol it does not know, and
+/// on Windows take the drive for the name of a server and ask that one by ssh.
+pub(crate) fn check_folder_is_there(url: &str, folder: &Path) -> Result<()> {
+    // (one that can't be looked at is left to the connection, which says why)
+    if matches!(folder.try_exists(), Ok(false)) {
+        return Err(crate::network_native::is_missing_remote(&shown_folder(url, folder)));
+    }
+    let mut start = [0; 3];
+    let is_a_bundle = |mut file: std::fs::File| file.read_exact(&mut start).is_ok_and(|()| &start == b"# v");
+    if folder.is_file() && !std::fs::File::open(folder).is_ok_and(is_a_bundle) {
+        let shown = shown_folder(url, folder);
+        return Err(git_error(format!("fatal: '{shown}' is a file. Name the folder of the repository instead."), 128));
+    }
+    Ok(())
+}
+
 /// The folder a local address (a path or `file://`) names; None for a network address.
 pub(crate) fn local_path(url: &str) -> Option<PathBuf> {
     if let Some(rest) = url.strip_prefix("file://") {
@@ -518,12 +644,17 @@ const SERVER_HOOKS: [&str; 8] = [
     "pre-auto-gc",
 ];
 
-/// A push into a local repository is made by libgit2 itself: no `receive-pack` runs, so no hook runs and no `receive.*`
-/// setting is read. Bare repositories are fine, and so are their linked worktrees; anything that would have changed the
-/// outcome is refused.
-pub(crate) fn check_local_push_target(git: &Git, path: &Path, name: &str, ids: Format) -> Result<LocalTarget> {
+/// A push into a local repository is made by libgit2 itself: no `receive-pack` runs, so no hook runs. Bare repositories are
+/// fine, and so are their linked worktrees. Their settings are followed ([`receive`]); anything else that would have changed the
+/// outcome is refused. What the push makes there has the rights that the repository's own `core.sharedRepository` gives.
+/// `source`: the repository that pushes.
+pub(crate) fn check_local_push_target(git: &Git, source: &Repository, path: &Path, name: &str) -> Result<LocalTarget> {
+    let ids = Format::of(source)?;
     let target = crate::other_repository::open_with(path, ids).map_err(|error| match error {
         NotOpened::Format(format) => refused("local push", format!("The repository {name} {}.", format.reason())),
+        NotOpened::Git(error) if error.code() == git2::ErrorCode::NotFound => {
+            crate::network_native::is_missing_remote(name)
+        }
         NotOpened::Git(error) => {
             // (libgit2 names the folder as it is on the disk)
             let why = config_value::said(&error).replace(&path.display().to_string(), name);
@@ -548,18 +679,8 @@ pub(crate) fn check_local_push_target(git: &Git, path: &Path, name: &str, ids: F
         ));
     }
     let config = target.config().map_err(unreadable_configuration)?;
-    let mut entries = config.entries(Some("^receive\\.")).map_err(unreadable_configuration)?;
-    if let Some(entry) = entries.next() {
-        let entry = entry.map_err(unreadable_configuration)?;
-        let key = String::from_utf8_lossy(entry.name_bytes()).into_owned();
-        return Err(refused(
-            key.clone(),
-            format!(
-                "{name} sets {key}, which only Git's own receive-pack reads. Simple Git Desktop pushes into local \
-                 repositories itself and does not apply it, so the push is refused."
-            ),
-        ));
-    }
+    let receive = receive::Receive::read(&config, name, source.is_shallow())?;
+    crate::native_write::sharing::read(&target, &config, "push")?;
     // The hooks are in the folder that all worktrees share. (`path` is that of one worktree when the address names it.)
     let hooks = configured_folder(git, &target)
         .map_err(|reason| {
@@ -625,13 +746,26 @@ pub(crate) fn check_local_push_target(git: &Git, path: &Path, name: &str, ids: F
             format!("It is not known which branches of {name} are checked out ({reason}). Nothing was sent."),
         )
     })?;
-    Ok(LocalTarget { instead, checked_out, common: target.commondir().to_path_buf(), ids })
+    Ok(LocalTarget {
+        name: name.to_string(),
+        instead,
+        receive,
+        who: crate::network_refs::committer_of_a_push(git, &config)?,
+        checked_out,
+        common: target.commondir().to_path_buf(),
+        ids,
+    })
 }
 
 /// A local repository a push may go to.
 pub(crate) struct LocalTarget {
+    /// For a message.
+    name: String,
     /// For a linked worktree: the address of the repository it belongs to, which is the one to connect to.
     pub instead: Option<String>,
+    receive: receive::Receive,
+    /// The name and the address of who pushes, for the logs there.
+    pub who: (String, String),
     /// The branches in use in a worktree.
     checked_out: UsedBranches,
     /// The folder with the references.
@@ -639,21 +773,61 @@ pub(crate) struct LocalTarget {
     ids: crate::object_id::Format,
 }
 
+/// Why a reference of a local repository does not get its new value.
+pub(crate) enum Denial {
+    /// This one alone is rejected, for the reason that `receive-pack` gives.
+    Rejected(String),
+    /// Git would do more there than is done here: nothing is sent.
+    Refused(anyhow::Error),
+}
+
 impl LocalTarget {
-    /// Why Git's `receive-pack` takes no update of `reference`, in its words (`receive.denyCurrentBranch` and
-    /// `receive.denyDeleteCurrent` have their defaults here: a repository that sets them is refused as a whole).
-    /// `is_listed`: the other side has the reference in its list.
-    pub(crate) fn denies(&self, reference: &str, is_listed: bool) -> Option<String> {
+    /// Whether a branch only moves forward there, also with force.
+    pub(crate) fn denies_rewinds(&self) -> bool {
+        self.receive.denies_rewinds
+    }
+
+    /// An error when `reference` is hidden there: Git has it not in its list, and takes no push to it.
+    pub(crate) fn check_hidden(&self, reference: &str) -> Result<()> {
+        self.receive.check_hidden(reference, &self.name)
+    }
+
+    /// What Git warns of after a push to `reference` that went.
+    pub(crate) fn warning(&self, reference: &str) -> Option<String> {
+        let branch = reference.strip_prefix("refs/heads/").filter(|_| self.receive.warns())?;
+        let is_used = self.checked_out.of(branch).is_ok_and(|uses| !uses.is_empty());
+        is_used.then(|| {
+            format!(
+                "The remote warns: updating the current branch. A worktree of {} has {branch} checked out. Its files stayed as \
+                 they were, so they show as changed there",
+                self.name
+            )
+        })
+    }
+
+    /// Why `reference` does not get a new value. `is_listed`: the other side has the reference in its list.
+    pub(crate) fn denies(&self, reference: &str, is_listed: bool) -> Option<Denial> {
+        if let Err(hidden) = self.check_hidden(reference) {
+            return Some(Denial::Refused(hidden));
+        }
         if let Some(branch) = reference.strip_prefix("refs/heads/") {
             let Ok(uses) = self.checked_out.of(branch) else {
-                return Some("it is not known whether the branch is checked out".to_string());
+                return Some(Denial::Rejected("it is not known whether the branch is checked out".to_string()));
             };
-            let is_used = !uses.is_empty();
+            if !uses.is_empty()
+                && let Some(denial) = self.receive.of_a_used_one(branch, &self.name)
+            {
+                return Some(denial);
+            }
+        }
+        self.has_no_place(reference, is_listed).map(Denial::Rejected)
+    }
+
+    /// Why `reference` can't be written there.
+    fn has_no_place(&self, reference: &str, is_listed: bool) -> Option<String> {
+        if let Some(branch) = reference.strip_prefix("refs/heads/") {
             // (a disk of a Mac has one file for both spellings of an accent)
             let is_another = crate::ref_store::meets_another(&self.common, reference, is_listed).unwrap_or(false);
-            if is_used {
-                return Some("branch is currently checked out".to_string());
-            }
             if is_another {
                 return Some("reference already exists, with its accents written in another way".to_string());
             }
@@ -727,6 +901,44 @@ mod tests {
         assert!(!is_ssh("https://example.com/x"));
     }
 
+    #[test]
+    fn an_address_is_changed_only_where_another_folder_has_the_repository() {
+        let root = std::env::temp_dir().join(format!("sgd-repository-address-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        Repository::init_bare(root.join("a b.git")).unwrap();
+        Repository::init_bare(root.join("both")).unwrap();
+        Repository::init_bare(root.join("both.git")).unwrap();
+        std::fs::create_dir_all(root.join("linked")).unwrap();
+        std::fs::write(root.join("linked/.git"), "gitdir: ../both\n").unwrap();
+        std::fs::write(root.join("file"), "gitdir: both\n").unwrap();
+        let at = root.to_str().unwrap().replace('\\', "/");
+        let at = at.trim_start_matches('/');
+        let slash = if cfg!(windows) { "" } else { "/" };
+        for (asked, found) in [
+            ("a b", "a b.git"),
+            ("a b/", "a b.git"),
+            ("a%20b", "a%20b"),
+            ("a b.git", "a b.git"),
+            ("a b/.git", "a b/.git"),
+            ("both", "both"),
+            ("both.git/", "both.git/"),
+            ("linked", "linked"),
+            ("linked/.git", "linked"),
+            ("file", "file"),
+            ("gone", "gone"),
+        ] {
+            let text = |name: &str| format!("{slash}{at}/{name}");
+            assert_eq!(repository_address(text(asked)), text(found));
+            let text = |name: &str| format!("file:///{at}/{}", name.replace(' ', "%20"));
+            let found = if asked == "a%20b" { "a b.git" } else { found };
+            assert_eq!(repository_address(text(asked)), text(found));
+        }
+        for server in ["https://h.test/a", "git@h.test:a", "ssh://h.test/a"] {
+            assert_eq!(repository_address(server.to_string()), server);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn values(config: &Config, url: &str, key: &str) -> Vec<String> {
         let text = |found: Setting| found.value.map_or("(none)".into(), |value| String::from_utf8(value).unwrap());
         http_settings(config, url, key).unwrap().into_iter().map(text).collect()
@@ -797,6 +1009,8 @@ mod tests {
             Some("push.recurseSubmodules")
         );
         assert_eq!(refused_by("[push]\n\trecurseSubmodules = no\n", true, false), None);
+        assert_eq!(refused_by("[push]\n\tgpgSign = true\n", true, false).as_deref(), Some("push.gpgSign"));
+        assert_eq!(refused_by("[push]\n\tgpgSign = true\n", false, true), None, "a fetch signs nothing");
         // `submodule.recurse` is the same setting for a push, and the later one counts
         let counts = |text: &str| submodule_recurse_counts(&config_of(text, "recurse")).ok();
         assert_eq!(counts(""), Some(false));

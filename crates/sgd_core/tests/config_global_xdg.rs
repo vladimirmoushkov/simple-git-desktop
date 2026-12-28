@@ -55,8 +55,9 @@ fn the_xdg_ignore_and_attributes_files_still_apply_under_git_config_global() {
     let ours = summary(&native.status(&location).expect("native status"));
 
     // The oracle: the installed Git with the same two variables (and the same XDG_CONFIG_HOME).
-    let oracle = Git::with_environment(common::git_executable(), variables);
-    let theirs = summary(&oracle.status_command(&location).expect("Git's status"));
+    let set: Vec<(&str, &str)> = variables.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+    let status = || common::oracle::status_in(&repo, &set, true).expect("Git's status");
+    let theirs = summary(&status());
 
     // With the XDG files Git ignores `debug.log` and sees the CRLF file as unchanged text.
     assert_eq!(theirs, ["?? note.md"], "Git's own answer");
@@ -66,6 +67,6 @@ fn the_xdg_ignore_and_attributes_files_still_apply_under_git_config_global() {
     // Without them the answers differ, so the check above does test the files (Git is the judge again).
     std::fs::remove_file(folder.join("ignore")).unwrap();
     std::fs::remove_file(folder.join("attributes")).unwrap();
-    let without = summary(&oracle.status_command(&location).expect("Git's status"));
+    let without = summary(&status());
     assert_eq!(without, [".M text.txt", "?? debug.log", "?? note.md"], "Git without the XDG files");
 }

@@ -18,7 +18,8 @@ use sgd_workspace::platform::{
     ClipboardService, EditorLauncher, FileFilter, FilePicker, ShellLaunchError, ShellLauncher,
 };
 use sgd_workspace::workflow::{
-    CommitItem, HistoryActions, HistoryPlatform, SquashDialog, UndoCommitDialog, WorkspaceView,
+    CommitItem, CompareSide, CompareView, HistoryActions, HistoryPlatform, SquashDialog, UndoCommitDialog,
+    WorkspaceView,
 };
 
 use common::{Harness, Sandbox, head, pump, run};
@@ -534,6 +535,236 @@ fn copying_ids_names_the_count_and_a_failure_shows_in_the_status_row(cx: &mut Te
     assert!(execute(&h, cx, history_commands::COPY_COMMIT_ID));
     assert!(pump(cx, |cx| error_summary(&h, cx).is_some()));
     assert!(error_summary(&h, cx).unwrap().contains("The clipboard is locked."));
+}
+
+#[gpui::test]
+fn the_shown_commit_is_the_compare_pages_while_it_covers_history(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("copy_compared");
+    let (repo, ids) = linear(&sandbox, "repo", 3);
+    run(&repo, &["branch", "base", &ids[1]]);
+    let h = Harness::open(cx, &repo);
+    let fakes = install(&h, cx, true, None);
+    h.enter_history(cx);
+    select(&h, cx, &["commit 1"]);
+
+    let base = CompareSide::Branch("refs/heads/base".into());
+    h.controller.update(cx, |controller, cx| controller.open_compare(Some(base), cx));
+    let compare = h.controller.read_with(cx, |controller, _| controller.compare().clone());
+    assert!(pump(cx, |cx| compare.read_with(cx, |compare, _| compare.is_idle() && !compare.commits().is_empty())));
+    assert!(!can_execute(&h, cx, history_commands::COPY_SHOWN_COMMIT_ID), "no commit is shown on the page");
+
+    let only = compare.read_with(cx, |compare, _| compare.commits()[0].clone());
+    compare.update(cx, |compare, cx| compare.select_commit(Some(only), cx));
+    assert!(pump(cx, |cx| compare.read_with(cx, |compare, _| compare.is_idle())));
+    assert!(execute(&h, cx, history_commands::COPY_SHOWN_COMMIT_ID));
+    assert_eq!(fakes.clipboard.texts.borrow().as_slice(), [ids[2].clone()]);
+}
+
+#[gpui::test]
+fn the_file_commands_of_the_compare_page_are_off_in_a_bare_repository(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("bare_compared");
+    let (source, ids) = linear(&sandbox, "source", 3);
+    run(&source, &["branch", "base", &ids[1]]);
+    let bare = sandbox.path(&["bare.git"]);
+    run(&source, &["clone", "--quiet", "--bare", source.to_str().unwrap(), bare.to_str().unwrap()]);
+    let (h, _git) = Harness::open_native(cx, &bare);
+    install(&h, cx, true, None);
+    let base = CompareSide::Branch("refs/heads/base".into());
+    h.controller.update(cx, |controller, cx| controller.open_compare(Some(base), cx));
+    let comparison = h.controller.read_with(cx, |controller, cx| controller.active_comparison(cx));
+    let shown = |cx: &mut TestAppContext| {
+        comparison.read_with(cx, |c, _| c.is_idle() && c.is_current() && c.request().is_some())
+    };
+    assert!(pump(cx, shown), "no file of the page is compared");
+    for id in [
+        history_commands::REVEAL_FILE,
+        history_commands::OPEN_FILE_EXTERNALLY,
+        history_commands::OPEN_IN_EDITOR,
+        history_commands::OPEN_TERMINAL_HERE,
+        history_commands::COPY_PATH,
+    ] {
+        assert!(!can_execute(&h, cx, id) && !execute(&h, cx, id), "{id}");
+        assert_eq!(blocked(&h, cx, id).as_deref(), Some("A bare repository has no working files"), "{id}");
+    }
+}
+
+/// `feature` changes `a.txt` in one commit, then `b.txt`, `logo.bin` and `sub/c.txt`; `base` is where it began.
+fn two_branches(sandbox: &Sandbox) -> PathBuf {
+    let files = [("a.txt", "a\n"), ("b.txt", "b\n"), ("logo.bin", "\0one"), ("sub/c.txt", "c\n")];
+    let repo = sandbox.repository("repo", &files);
+    run(&repo, &["branch", "base"]);
+    run(&repo, &["switch", "--quiet", "-c", "feature"]);
+    sandbox.write(&repo, "a.txt", "a changed\n");
+    sandbox.commit(&repo, "One");
+    for (path, text) in [("b.txt", "b changed\n"), ("logo.bin", "\0two"), ("sub/c.txt", "c changed\n")] {
+        sandbox.write(&repo, path, text);
+    }
+    sandbox.commit(&repo, "Two");
+    repo
+}
+
+/// Waits until the visible comparison shows `path`.
+fn shows(h: &Harness, cx: &mut TestAppContext, path: &str, place: &str) {
+    let mut last = None;
+    let shown = pump(cx, |cx| {
+        let comparison = h.controller.read_with(cx, |controller, cx| controller.active_comparison(cx));
+        comparison.read_with(cx, |c, _| {
+            last = c.request().map(|request| request.path.clone());
+            c.is_idle() && c.is_current() && last.as_deref() == Some(path)
+        })
+    });
+    assert!(shown, "{place}: {last:?} is shown, not {path}");
+}
+
+/// The commands on a file act on the one that is shown, wherever that is: History, the page "Compare branches" over it
+/// (another file, one commit, the other way round), and History again.
+#[gpui::test]
+fn the_file_commands_act_on_the_file_the_compare_page_shows(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("files_compared");
+    let repo = two_branches(&sandbox);
+    let h = Harness::open(cx, &repo);
+    let fakes = install(&h, cx, true, None);
+    let acts_on = |cx: &mut TestAppContext, path: &str, place: &str| {
+        shows(&h, cx, path, place);
+        let file = path.split('/').fold(repo.clone(), |folder, name| folder.join(name));
+        let folder = canonical(&file.parent().unwrap().display().to_string());
+        let file = canonical(&file.display().to_string());
+        assert!(
+            execute(&h, cx, history_commands::COPY_PATH),
+            "{place}: {:?}",
+            blocked(&h, cx, history_commands::COPY_PATH)
+        );
+        let copied = fakes.clipboard.texts.borrow().last().cloned().unwrap();
+        assert_eq!(canonical(&copied), file, "{place}: copied");
+        assert!(pump(cx, |cx| can_execute(&h, cx, history_commands::OPEN_IN_EDITOR)), "{place}");
+        fakes.editor.calls.lock().unwrap().clear();
+        assert!(execute(&h, cx, history_commands::OPEN_IN_EDITOR), "{place}");
+        assert!(pump(cx, |_| !fakes.editor.calls.lock().unwrap().is_empty()), "{place}");
+        assert_eq!(canonical(&fakes.editor.calls.lock().unwrap()[0].1), file, "{place}: opened in the editor");
+        for (id, call, target) in [
+            (history_commands::REVEAL_FILE, "reveal_file ", &file),
+            (history_commands::OPEN_TERMINAL_HERE, "open_terminal ", &folder),
+        ] {
+            fakes.shell.calls.lock().unwrap().clear();
+            assert!(execute(&h, cx, id), "{place}: {id}");
+            assert!(pump(cx, |_| !fakes.shell.calls.lock().unwrap().is_empty()), "{place}: {id}");
+            let made = fakes.shell.calls.lock().unwrap()[0].clone();
+            assert_eq!(made.strip_prefix(call).map(canonical).as_ref(), Some(target), "{place}: {made}");
+        }
+    };
+    h.enter_history(cx);
+    acts_on(cx, "b.txt", "History");
+
+    let base = CompareSide::Branch("refs/heads/base".into());
+    h.controller.update(cx, |controller, cx| controller.open_compare(Some(base), cx));
+    acts_on(cx, "a.txt", "the page");
+    let compare = h.controller.read_with(cx, |controller, _| controller.compare().clone());
+    let press = |cx: &mut TestAppContext, path: &str| {
+        compare.update(cx, |compare, cx| {
+            let file = compare.visible_files().iter().find(|file| file.path == path).cloned();
+            compare.select_file(Some(file.expect("listed")), cx);
+        });
+    };
+    press(cx, "sub/c.txt");
+    acts_on(cx, "sub/c.txt", "another file of the page");
+    compare.update(cx, |compare, cx| {
+        let two = compare.commits()[0].clone();
+        assert_eq!(two.commit.subject, "Two");
+        compare.select_commit(Some(two), cx);
+    });
+    acts_on(cx, "b.txt", "one commit of the page");
+    compare.update(cx, |compare, cx| compare.back(cx));
+    acts_on(cx, "a.txt", "all commits of the page again");
+
+    compare.update(cx, |compare, cx| compare.set_view(CompareView::Differences, cx));
+    acts_on(cx, "a.txt", "Differences");
+    press(cx, "sub/c.txt");
+    acts_on(cx, "sub/c.txt", "another file of Differences");
+    compare.update(cx, |compare, cx| compare.swap(cx));
+    acts_on(cx, "sub/c.txt", "Differences after Swap");
+    press(cx, "a.txt");
+    acts_on(cx, "a.txt", "another file after Swap");
+
+    compare.update(cx, |compare, cx| compare.close(cx));
+    acts_on(cx, "b.txt", "History after the page");
+}
+
+/// The same after F5, which derives the file again: the next file of the page is the one that is copied and opened, not
+/// the one that was shown at F5.
+#[gpui::test]
+fn the_file_commands_follow_the_compare_page_after_a_refresh(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("files_compared_again");
+    let repo = two_branches(&sandbox);
+    let h = Harness::open(cx, &repo);
+    let fakes = install(&h, cx, true, None);
+    h.enter_history(cx);
+    let base = CompareSide::Branch("refs/heads/base".into());
+    h.controller.update(cx, |controller, cx| controller.open_compare(Some(base), cx));
+    shows(&h, cx, "a.txt", "the page");
+    h.refresh(cx);
+    shows(&h, cx, "a.txt", "the page after F5");
+    assert!(pump(cx, |cx| can_execute(&h, cx, history_commands::OPEN_IN_EDITOR)));
+    let compare = h.controller.read_with(cx, |controller, _| controller.compare().clone());
+    compare.update(cx, |compare, cx| {
+        let file = compare.visible_files().iter().find(|file| file.path == "sub/c.txt").cloned();
+        compare.select_file(Some(file.expect("listed")), cx);
+    });
+    shows(&h, cx, "sub/c.txt", "another file of the page");
+    let file = canonical(&repo.join("sub").join("c.txt").display().to_string());
+    assert!(execute(&h, cx, history_commands::COPY_PATH));
+    let copied = fakes.clipboard.texts.borrow().last().cloned().unwrap();
+    assert_eq!(canonical(&copied), file, "copied");
+    assert!(pump(cx, |cx| can_execute(&h, cx, history_commands::OPEN_IN_EDITOR)));
+    assert!(execute(&h, cx, history_commands::OPEN_IN_EDITOR));
+    assert!(pump(cx, |_| !fakes.editor.calls.lock().unwrap().is_empty()));
+    assert_eq!(canonical(&fakes.editor.calls.lock().unwrap()[0].1), file, "opened in the editor");
+}
+
+/// Where a file is only named as binary, the comparison offers to open it: in Changes, in History and on the page "Compare
+/// branches".
+#[gpui::test]
+fn a_binary_file_can_be_opened_from_every_comparison(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("binary_compared");
+    let repo = two_branches(&sandbox);
+    sandbox.write(&repo, "logo.bin", "\0three");
+    let h = Harness::open(cx, &repo);
+    let fakes = install(&h, cx, true, None);
+    let file = canonical(&repo.join("logo.bin").display().to_string());
+    let opens = |cx: &mut TestAppContext, place: &str| {
+        shows(&h, cx, "logo.bin", place);
+        let comparison = h.controller.read_with(cx, |controller, cx| controller.active_comparison(cx));
+        let (label, message, action) = comparison.read_with(cx, |c, cx| {
+            let state = c.state().read(cx);
+            (state.action_label().cloned(), state.message().clone(), state.action().cloned())
+        });
+        assert_eq!(label.as_ref().map(|label| label.as_ref()), Some("Open externally"), "{place}: {message}");
+        fakes.shell.calls.lock().unwrap().clear();
+        cx.add_empty_window().update(|window, cx| action.expect("an action")(window, cx));
+        assert!(pump(cx, |_| !fakes.shell.calls.lock().unwrap().is_empty()), "{place}");
+        let made = fakes.shell.calls.lock().unwrap()[0].clone();
+        assert_eq!(made.strip_prefix("open_file ").map(canonical).as_ref(), Some(&file), "{place}: {made}");
+    };
+    let item = h.unstaged(cx, "logo.bin");
+    h.changes.update(cx, |changes, cx| changes.select(Some(&item), cx));
+    opens(cx, "Changes");
+
+    h.enter_history(cx);
+    shows(&h, cx, "b.txt", "History");
+    h.history.update(cx, |history, cx| {
+        let logo = history.visible_files().iter().find(|file| file.path == "logo.bin").cloned();
+        history.select_file(Some(logo.expect("listed")), cx);
+    });
+    opens(cx, "History");
+
+    let base = CompareSide::Branch("refs/heads/base".into());
+    h.controller.update(cx, |controller, cx| controller.open_compare(Some(base), cx));
+    shows(&h, cx, "a.txt", "the page");
+    let compare = h.controller.read_with(cx, |controller, _| controller.compare().clone());
+    compare.update(cx, |compare, cx| {
+        let logo = compare.visible_files().iter().find(|file| file.path == "logo.bin").cloned();
+        compare.select_file(Some(logo.expect("listed")), cx);
+    });
+    opens(cx, "the page");
 }
 
 #[gpui::test]

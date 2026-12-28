@@ -12,9 +12,11 @@ use super::ssh_sign_in::{Reached, SignIn};
 use crate::Git;
 use crate::network_auth::{StoredCredential, origin_of};
 use crate::network_error::{LargeFiles, NeedsSignIn, SignInReason, refused};
+use crate::network_policy::protections::{check_pins_of_server, no_redirects};
 use crate::network_policy::{
     check_protocol_allowed, check_remote, extra_headers_by_name, has_header_by_name, percent_decode, proxy,
 };
+use crate::network_sign_in_scope::Scope;
 use crate::process::git_error;
 use crate::transport::Url;
 use anyhow::Result;
@@ -31,6 +33,9 @@ const AUTHORIZATION: &str = "authorization";
 /// The questions, as they stand behind the address of the server.
 const BATCH: &str = "objects/batch";
 const LOCKS: &str = "locks/verify";
+/// The question went without a sign-in, so there is none to go with the content.
+const ASKS_ONLY_THERE: &str = "it asks for a sign-in at the address of the content itself, and Simple Git Desktop offers one \
+                               only when the server asks for it at the question for the large files";
 
 pub(crate) type Headers = Vec<(String, String)>;
 
@@ -62,7 +67,8 @@ pub(crate) struct Request<'a> {
 pub(crate) struct Response {
     /// Set by [`Client::follow`]: the answer is from another origin than the one that was asked.
     pub is_from_elsewhere: bool,
-    /// Set where a server turns us away (401, 403, perhaps 404) and a header of the person was not sent there: says so.
+    /// Set where a server turns us away (401, 403, perhaps 404) and a header of the person was not sent there, or where the
+    /// address that an answer gave asks for a sign-in: says so.
     pub kept_back: Option<String>,
     pub status: u16,
     pub headers: Headers,
@@ -133,6 +139,23 @@ pub(crate) struct Client<'a> {
     sign_in: Option<Arc<SignIn>>,
     /// Why there is none, where the person has to hear it.
     note: Option<String>,
+    /// What the repository says about the sign-ins of the server.
+    scope: Scope,
+}
+
+/// What a client signed in with at the server of the large files, for the next one of the same operation. In memory only.
+#[derive(Default)]
+pub(crate) struct SignedIn {
+    origin: String,
+    tried: Vec<StoredCredential>,
+    accepted: Option<StoredCredential>,
+}
+
+// (it is as good as a password, and whose it is concerns no log either)
+impl std::fmt::Debug for SignedIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SignedIn")
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -170,9 +193,16 @@ impl<'a> Client<'a> {
             way: Way::Down,
             sign_in: None,
             note: None,
+            scope: Scope::default(),
         };
         client.route(&endpoint.url)?;
         Ok(client)
+    }
+
+    /// For a repository with the scope `scope`, as `network_sign_in_scope` gives it for the large files.
+    pub(crate) fn for_repository(mut self, scope: Scope) -> Client<'a> {
+        self.scope = scope;
+        self
     }
 
     pub(crate) fn that_sends(self) -> Client<'a> {
@@ -199,6 +229,21 @@ impl<'a> Client<'a> {
         if is_theirs && !has_one && !action.authenticated {
             action.until = Some(action.until.map_or(until, |own| own.min(until)));
         }
+    }
+
+    /// What it signed in with, for [`Client::goes_on_from`].
+    pub(crate) fn signed_in_with(&self) -> SignedIn {
+        let (tried, accepted) = (lock(&self.tried).clone(), lock(&self.accepted).clone());
+        SignedIn { origin: self.endpoint.origin.clone(), tried, accepted }
+    }
+
+    /// Goes on where an earlier client of this operation was: the server gets the sign-in that it accepted, nobody is asked for
+    /// one again, and none is offered a second time. At another server it counts for nothing.
+    pub(crate) fn goes_on_from(self, before: SignedIn) -> Client<'a> {
+        if before.origin != self.endpoint.origin {
+            return self;
+        }
+        Client { tried: Mutex::new(before.tried), accepted: Mutex::new(before.accepted), ..self }
     }
 
     pub(crate) fn stop(&self) {
@@ -235,6 +280,7 @@ impl<'a> Client<'a> {
         let plain = url.split(['?', '#']).next().unwrap_or(url);
         check_protocol_allowed(self.git, &config, plain)?;
         check_remote(self.git, &config, plain)?;
+        check_pins_of_server(&config, &origin)?;
         let proxy = proxy::proxy_for(self.git, &config, plain, self.remote)?;
         let route = Arc::new(Route { origin: origin.clone(), proxy });
         lock(&self.routes).insert(origin, route.clone());
@@ -270,6 +316,14 @@ impl<'a> Client<'a> {
                     response.kept_back = self.headers_not_sent();
                 }
                 return Ok(response);
+            }
+            // (read again for each redirect: a setting can be for a part of the server's addresses)
+            let plain_url = url.split(['?', '#']).next().unwrap_or(&url);
+            let forbids =
+                (self.config)().and_then(|config| no_redirects(&config, plain_url)).map_err(Trouble::Final)?;
+            if let Some(setting) = forbids {
+                let what = format!("redirected the request, and {setting} is off, so that was not followed");
+                return Err(Trouble::Final(self.said(&url, &what)));
             }
             let next = response.header("location").and_then(|to| resolved(&url, to));
             let Some(next) = next.filter(|_| !matches!(route.proxy, proxy::ProxyChoice::DirectWithoutRedirect(_)))
@@ -446,10 +500,11 @@ impl<'a> Client<'a> {
         }
         if tried.len() < MOST_SIGN_INS {
             // (the reason is for the log only, as in our transport)
-            let found = network.candidates(&self.endpoint.url, user.as_deref()).unwrap_or_else(|reason| {
-                log::debug!("saved sign-ins could not be read: {reason}");
-                Vec::new()
-            });
+            let found =
+                network.candidates_in(&self.scope, &self.endpoint.url, user.as_deref()).unwrap_or_else(|reason| {
+                    log::debug!("saved sign-ins could not be read: {reason}");
+                    Vec::new()
+                });
             if let Some(next) = found.into_iter().find(|candidate| !tried.contains(candidate)) {
                 tried.push(next.clone());
                 return Ok(next);
@@ -468,10 +523,14 @@ impl<'a> Client<'a> {
             username_locked: user.is_some(),
             username: user.or_else(|| refused_one.as_ref().map(|sent| sent.username.clone())),
             reason,
-            saved_refused: refused_one.is_some_and(|sent| network.is_saved(&self.endpoint.url, &sent)),
+            saved_refused: refused_one.is_some_and(|sent| network.is_saved_in(&self.scope, &self.endpoint.url, &sent)),
             password_allowed: true,
             large_files: Some(large_files),
             header_kept_back: self.note.clone().or(self.headers_not_sent()).map(|note| capital(&note) + "."),
+            place: self.scope.place(&self.endpoint.url),
+            other_accounts: Vec::new(),
+            helper_not_used: None,
+            failure: None,
         })))
     }
 
@@ -494,7 +553,7 @@ impl<'a> Client<'a> {
         if from > 0 {
             plain.push(("Range".to_string(), format!("bytes={from}-{}", size.saturating_sub(1))));
         }
-        self.follow(Method::Get, &action.href, &plain, &self.secret_for(action), Body::Text(&[]))
+        self.goes_to(Method::Get, action, &plain, Body::Text(&[]))
     }
 
     /// Sends the content of one object. The answer is given as it is, also a refusal.
@@ -504,7 +563,7 @@ impl<'a> Client<'a> {
         if !action.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
             plain.push(("Content-Type".to_string(), "application/octet-stream".to_string()));
         }
-        self.follow(Method::Put, &action.href, &plain, &self.secret_for(action), Body::Content(open))
+        self.goes_to(Method::Put, action, &plain, Body::Content(open))
     }
 
     /// Tells the server that it has an object now.
@@ -513,7 +572,32 @@ impl<'a> Client<'a> {
         let is_given = |own: &str| action.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(own));
         let plain = own.filter(|own| !is_given(own)).map(|own| (own.to_string(), MEDIA_TYPE.to_string())).collect();
         let body = serde_json::json!({"oid": object.oid, "size": object.size}).to_string();
-        self.follow(Method::Post, &action.href, &plain, &self.secret_for(action), Body::Text(body.as_bytes()))
+        self.goes_to(Method::Post, action, &plain, Body::Text(body.as_bytes()))
+    }
+
+    /// Sends a request to where an answer of the server leads. No other sign-in is tried there.
+    fn goes_to(
+        &self,
+        method: Method,
+        action: &Action,
+        plain: &Headers,
+        body: Body<'_>,
+    ) -> std::result::Result<Response, Trouble> {
+        let secret = self.secret_for(action);
+        let mut response = self.follow(method, &action.href, plain, &secret, body)?;
+        if response.status == 401 && !response.is_from_elsewhere {
+            let had_one = secret.iter().any(|(name, _)| name.eq_ignore_ascii_case(AUTHORIZATION));
+            let is_theirs = origin_of(&action.href).as_deref() == Some(self.endpoint.origin.as_str());
+            let why = if had_one {
+                Some("it did not accept the sign-in that it was sent")
+            } else if is_theirs && secret.is_empty() && lock(&self.accepted).is_none() {
+                Some(ASKS_ONLY_THERE)
+            } else {
+                None
+            };
+            response.kept_back = response.kept_back.or(why.map(String::from));
+        }
+        Ok(response)
     }
 
     /// What goes to the server of `action` and to no other.

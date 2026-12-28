@@ -23,15 +23,17 @@ fn an_explicit_system_file_with_autocrlf_makes_a_crlf_checkout_clean_as_in_git()
     run(&repo, &["config", "--unset", "core.autocrlf"]);
     std::thread::sleep(std::time::Duration::from_millis(50));
     std::fs::write(repo.join("text.txt"), b"one\r\ntwo\r\n").unwrap();
+    // Something both sides must list: without it they would compare nothing.
+    sandbox.write(&repo, "note.md", "not tracked\n");
     let installation = sandbox.write(&sandbox.root, "installation-gitconfig", "[core]\n\tautocrlf = true\n");
     let variable = ("GIT_CONFIG_SYSTEM".to_string(), installation.display().to_string());
 
     let native = Git::native([variable.clone()]);
     let location: RepositoryLocation = native.open(&repo).expect("open");
     let ours = summary(&native.status(&location).expect("native status"));
-    let oracle = Git::with_environment(common::git_executable(), [variable]);
-    let theirs = summary(&oracle.status_command(&location).expect("oracle status"));
-    assert_eq!(theirs, Vec::<String>::new());
+    let set = [("GIT_CONFIG_SYSTEM", variable.1.as_str()), ("GIT_CONFIG_NOSYSTEM", "0")];
+    let theirs = summary(&common::oracle::status_in(&repo, &set, true).expect("oracle status"));
+    assert_eq!(theirs, ["?? note.md"], "Git sees the CRLF file as unchanged");
     assert_eq!(ours, theirs);
     assert!(native.cli_attempts().is_empty());
 }

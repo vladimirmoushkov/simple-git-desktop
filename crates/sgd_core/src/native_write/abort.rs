@@ -34,6 +34,7 @@ use crate::write_guard::WriteKind;
 use anyhow::Result;
 use git2::{Index, IndexEntry, IndexTime, ObjectType, Oid, Repository};
 use std::path::Path;
+use std::rc::Rc;
 
 const LINK: u32 = 0o120000;
 
@@ -223,12 +224,13 @@ pub(super) struct WentBack {
 /// One run of [`bring::rounds`]: large files that are not here are asked for before anything changes, and get their pointers
 /// when they can't be had.
 ///
-/// `allowed` is asked under the index lock before anything changes. The index file is still the one with the conflicts.
-pub(super) fn go_back(how: &GoBack<'_>, repo: &Repository, allowed: &dyn Fn() -> Result<()>) -> Result<WentBack> {
+/// `allowed` is asked under the index lock before anything changes. The index file is still the one with the conflicts
+/// ([`super::index_on_disk`]); that of `repo` is edited already.
+pub(super) fn go_back(how: &GoBack<'_>, repo: &Rc<Repository>, allowed: &dyn Fn() -> Result<()>) -> Result<WentBack> {
     let refused = |said: String| {
         git_error(format!("{said}\nfatal: Could not reset index file to revision '{}'.", how.label), 128)
     };
-    let mut txn = IndexTxn::begin(&super::resolved_folder(repo.path()), how.operation)?;
+    let mut txn = IndexTxn::begin_in(repo, how.operation, None)?;
     failpoint("abort:locked").map_err(|e| fatal_io("nothing was changed", &e))?;
     let workdir = txn.repo.workdir().map(Path::to_path_buf).unwrap_or_default();
     let unmerged = unmerged_paths(&txn.index, how.operation)?;
@@ -737,7 +739,7 @@ fn abort_merge(
                 1,
             ));
         }
-        let index = repo.read_index().map_err(|e| super::fatal(&e))?;
+        let index = super::index_on_disk(&repo)?;
         let mut more = lost_with_merge(git, &repo, &index)?;
         more.retain(|path| !confirmed.contains(path));
         if more.is_empty() {

@@ -10,11 +10,9 @@ const JUDGED: &[(&str, &str, &str)] = &[
     ("native_rows.rs", "repo.index", "read again, not changed"),
     ("native_worktree_remove.rs", "repo.index", "goes with its worktree: the writer leaves its entries alone"),
     ("native_write/commit.rs", "repo.read_index", TREE),
-    ("native_write/integrate.rs", "repo.read_index", TREE),
     ("native_write/pick.rs", "self.repo.read_index", TREE),
     ("network_clone_files.rs", "repo.index", "the sizes and times of files that a new clone has written again"),
     ("network_native.rs", "repository.checkout_head", "the first checkout of a clone, into an empty folder"),
-    ("submodule_config.rs", "repo.index", "read again, not changed"),
 ];
 
 const TREE: &str = "written as a tree, not changed";

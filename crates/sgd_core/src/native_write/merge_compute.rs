@@ -16,8 +16,8 @@
 //! **Refused** ([`Refusal::reason`] names the rule; every one of them is counted by the generated comparison):
 //! - `unrelated`: the commits have no common ancestor (Git refuses too, without `--allow-unrelated-histories`).
 //! - `settings`: a setting that changes how Git merges and is not reproduced: `merge.renormalize`,
-//!   `merge.directoryRenames`, `merge.renames` or `diff.renames` other than a boolean (a false value switches rename
-//!   detection off, as in Git 2.56), `merge.renameLimit`, `diff.renameLimit`.
+//!   `merge.renames` or `diff.renames` of `copies` (a false value switches rename detection off, as in Git 2.56),
+//!   `merge.renameLimit`, `diff.renameLimit`; and each of these that Git can't read either.
 //! - `attributes`: a file that has to be merged by content (changed on both sides, or moved and met by a change) has a
 //!   `merge` attribute that is not followed here. `merge`, `-merge` (the macro `binary` too), `text`, `binary` and `union`
 //!   are followed where Git reads them, for a file that kept its name. Not followed: with `merge.renormalize`, for
@@ -55,6 +55,7 @@ mod moved_names;
 use super::checkout_guards::Change;
 use super::merge_state::Labels;
 use crate::Cancel;
+use crate::config_value;
 use crate::native_patch::attributes::{Attributes, NoIndex, Setting};
 use anyhow::Result;
 use git2::{Delta, DiffFindOptions, DiffOptions, Index, MergeFileOptions, MergeOptions, Oid, Repository, Tree};
@@ -398,10 +399,6 @@ fn write_lines(
     Ok(repo.odb()?.write(git2::ObjectType::Tree, &bytes)?)
 }
 
-fn config_flag(config: &git2::Config, key: &str) -> Option<String> {
-    config.get_string(key).ok().map(|v| v.trim().to_ascii_lowercase())
-}
-
 /// The diff a content merge is made with. Near repeated lines the result depends on it: the layout of a conflict, whether
 /// there is one, and also the text of a clean merge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -568,13 +565,9 @@ impl<'a> Rules<'a> {
     }
 }
 
-/// A Git boolean: `Some` for the spellings Git knows, `None` for anything else.
-fn git_bool(value: &str) -> Option<bool> {
-    match value {
-        "true" | "yes" | "on" | "1" | "" => Some(true),
-        "false" | "no" | "off" | "0" => Some(false),
-        _ => None,
-    }
+/// A value that Git can't read either, in its words.
+fn unreadable<T>(reason: &'static str, why: config_value::Unusable) -> std::result::Result<T, Refusal> {
+    refuse_as_git(reason, why.to_string(), "Correct it, or remove it")
 }
 
 fn read_settings(config: &git2::Config, skip: &[&str]) -> std::result::Result<Settings, Refusal> {
@@ -586,50 +579,44 @@ fn read_settings(config: &git2::Config, skip: &[&str]) -> std::result::Result<Se
         limits: Limits::read(config),
         algorithm: Algorithm::of_merges(config)?,
     };
-    // an entry without a value is a true boolean for Git
-    let stands_alone = |key: &str| config.get_entry(key).is_ok_and(|entry| !entry.has_value());
-    let read = |key: &str| config_flag(config, key).or_else(|| stands_alone(key).then(String::new));
-    if let Some(v) = read("merge.renormalize") {
-        match git_bool(&v) {
-            Some(on) => settings.renormalize = on,
-            None => gate!(
-                skip,
-                "settings: merge.renormalize",
-                format!("the setting merge.renormalize is {v}, which is not followed here")
-            ),
-        }
+    let read =
+        |key: &str, reason: &'static str| config_value::setting(config, key).or_else(|why| unreadable(reason, why));
+    let not_followed = |key: &str, value: &str| format!("the setting {key} is {value}, which is not followed here");
+    let reason = "settings: merge.renormalize";
+    if let Some(found) = read("merge.renormalize", reason)? {
+        settings.renormalize = found.flag().or_else(|why| unreadable(reason, why))?;
     }
-    if let Some(v) = read("merge.directoryrenames") {
-        match v.as_str() {
-            "conflict" | "true" | "yes" | "on" | "1" | "" => {}
-            "false" | "no" | "off" | "0" => settings.directory_renames = false,
-            _ => gate!(
-                skip,
-                "settings: merge.directoryRenames",
-                format!("the setting merge.directoryRenames is {v}, which is not followed here")
-            ),
-        }
+    // (a word Git does not know is `conflict` for it, and no value at all stops it)
+    let reason = "settings: merge.directoryRenames";
+    if let Some(found) = read("merge.directoryrenames", reason)? {
+        found.bytes().or_else(|why| unreadable(reason, why))?;
+        settings.directory_renames = found.flag() != Ok(false);
     }
     // Git 2.56 follows `merge.renames`, else `diff.renames`: false switches rename detection off (a rename met by an
     // edit is then a modify/delete conflict), as `merge`, `merge-tree` and `cherry-pick` do alike (probed). Git 2.46's
-    // `merge` and `merge-tree` ignored a false value; the engine follows the newest Git, the one CI uses. A value that
-    // is not a boolean (`copies`) is not reproduced.
+    // `merge` and `merge-tree` ignored a false value; the engine follows the newest Git, the one CI uses. Git reads both
+    // in any case, and stops at one without a value. (`copies` looks for copies too: not reproduced where it counts.)
+    let mut copies = None;
     for (key, reason) in [("diff.renames", "settings: diff.renames"), ("merge.renames", "settings: merge.renames")] {
-        if let Some(v) = read(key) {
-            match git_bool(&v) {
-                Some(on) => settings.renames = on,
-                None => gate!(skip, reason, format!("the setting {key} is {v}, which is not followed here")),
-            }
+        let Some(found) = read(key, reason)? else { continue };
+        let word = found.text().or_else(|why| unreadable(reason, why))?;
+        if ["copies", "copy"].iter().any(|copies| copies.eq_ignore_ascii_case(word)) {
+            copies = Some((reason, not_followed(key, word)));
+        } else {
+            settings.renames = found.flag().or_else(|why| unreadable(reason, why))?;
+            copies = None;
         }
+    }
+    if let Some((reason, detail)) = copies {
+        gate!(skip, reason, detail);
     }
     for (key, reason) in
         [("diff.renamelimit", "settings: diff.renameLimit"), ("merge.renamelimit", "settings: merge.renameLimit")]
     {
-        if let Some(v) = config_flag(config, key) {
-            match v.parse::<i64>() {
-                Ok(limit) if limit > 0 => settings.rename_limit = Some((limit, reason)),
-                _ => gate!(skip, reason, format!("the setting {key} is {v}, which is not followed here")),
-            }
+        let Some(found) = read(key, reason)? else { continue };
+        match found.number().or_else(|why| unreadable(reason, why))? {
+            limit if limit > 0 => settings.rename_limit = Some((limit.into(), reason)),
+            limit => gate!(skip, reason, not_followed(key, &limit.to_string())),
         }
     }
     Ok(settings)
@@ -811,7 +798,7 @@ impl MergeAttributes<'_> {
         let reader = repo.workdir().map(|_| {
             let files = crate::config_context::active_attribute_files();
             let file = |own: bool| files.iter().find(|(_, of)| *of == own).map(|(file, _)| file.clone());
-            let config = repo.config().map_err(|error| error.message().to_string())?;
+            let config = repo.config().map_err(|error| crate::config_value::said(&error))?;
             Attributes::for_repository(repo, &config, file(false), file(true))
                 .map_err(|decline| decline.reason().to_string())
         });

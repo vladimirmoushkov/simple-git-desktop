@@ -381,6 +381,8 @@ class Run:
             command += ["-e", "inject=" + inject] if inject else []
             command += [self.ask]
         e = dict(ENV, GIT_AUTHOR_DATE="1800000000 +0000", GIT_COMMITTER_DATE="1800000000 +0000", SGD_GIT=shutil.which("git"))
+        # (settings that come this way are for Git alone: the engine refuses them)
+        e = {name: value for name, value in e.items() if not name.startswith(("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY", "GIT_CONFIG_VALUE"))}
         try:
             p = subprocess.run(command, input=line, env=e, capture_output=True, text=True, errors="replace", timeout=60)
         except subprocess.TimeoutExpired:

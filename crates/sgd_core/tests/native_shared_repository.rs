@@ -591,6 +591,83 @@ fn a_new_repository_and_a_clone_are_shared_from_the_start() {
     assert!(different.is_empty(), "{} modes differ:\n{}", different.len(), different.join("\n"));
 }
 
+/// What a push makes in a folder has the rights that the folder's own settings give, whatever the umask of the person is and the
+/// settings of the repository that pushes. Two people push one after the other, each with an umask of their own: objects, new
+/// folders for references, and logs.
+#[test]
+fn what_a_push_makes_in_a_folder_has_the_modes_of_the_folder() {
+    let _one = UMASK.lock().unwrap_or_else(|held| held.into_inner());
+    let sandbox = common::Sandbox::new("shared_push");
+    let template = template(&sandbox);
+    let mut different = Vec::new();
+    for value in ["group", "all", "0660", "0600", "umask"] {
+        for (first, second) in [(0o077, 0o022), (0o022, 0o077), (0o027, 0o027)] {
+            // (Git would store so little without a pack)
+            let global = global_file(&format!(
+                "[gc]\n\tauto = 0\n[receive]\n\tunpackLimit = 1\n\tautogc = false\n[init]\n\ttemplateDir = {}\n",
+                template.display()
+            ));
+            let [theirs, ours] = ["git", "ours"].map(|side| {
+                let place = sandbox.path(&[side]);
+                let _ = std::fs::remove_dir_all(&place);
+                std::fs::create_dir_all(&place).unwrap();
+                let (work, folder) = (place.join("w"), place.join("to.git"));
+                with_umask(0o022, || {
+                    ok(&place, &global, &["init", "-q", "-b", "main", "w"]);
+                    // (this one counts for `w` alone)
+                    ok(&work, &global, &["config", "core.sharedRepository", "0666"]);
+                    ok(&work, &global, &["remote", "add", "origin", "../to.git"]);
+                    ok(&work, &global, &["config", "push.followTags", "true"]);
+                    ok(
+                        &place,
+                        &global,
+                        &["init", "-q", "--bare", "-b", "main", &format!("--shared={value}"), "to.git"],
+                    );
+                    ok(&folder, &global, &["config", "core.logAllRefUpdates", "always"]);
+                });
+                let before = modes(&folder);
+                for (turn, mask, branch) in
+                    [(1, first, "main"), (2, second, "main"), (3, second, "deep/er/new"), (4, first, "deep/est")]
+                {
+                    write(&work, "a.txt", &format!("{turn}\n"));
+                    ok(&work, &global, &["add", "."]);
+                    ok(&work, &global, &["commit", "-q", "-m", "x"]);
+                    ok(&work, &global, &["tag", "-a", "-m", "x", &format!("v/{turn}")]);
+                    if branch != "main" {
+                        ok(&work, &global, &["branch", "--no-track", branch]);
+                    }
+                    with_umask(mask, || match side {
+                        "git" => drop(ok(&work, &global, &["push", "-q", "origin", branch])),
+                        _ => {
+                            let engine = engine(&global);
+                            engine.push(&engine.open(&work).unwrap(), branch, Some("origin"), None).unwrap();
+                        }
+                    });
+                }
+                (before, modes(&folder))
+            });
+            let case = format!("{value}, {first:03o} and {second:03o}");
+            let without_store = |found: &Modes| -> BTreeMap<String, String> {
+                let of = |(path, (mode, _)): (&String, &(u32, u64))| (path.clone(), format!("{mode:o}"));
+                found.iter().filter(|(path, _)| kind(path).is_none()).map(of).collect()
+            };
+            let (gits, own) = (without_store(&theirs.1), without_store(&ours.1));
+            assert!(gits.contains_key("refs/heads/deep/er/new") && gits.contains_key("logs/refs/tags/v/4"), "{gits:?}");
+            for path in gits.keys().chain(own.keys()).collect::<BTreeSet<_>>() {
+                if gits.get(path) != own.get(path) {
+                    different.push(format!("{case}: {path}: Git {:?}, ours {:?}", gits.get(path), own.get(path)));
+                }
+            }
+            let [theirs, ours] = [theirs, ours].map(|(before, after)| new_in_stores(&before, &after));
+            for what in ["objects: a pack", "objects: a file beside a pack"] {
+                assert!(theirs.contains_key(what) && ours.contains_key(what), "{case}: Git {theirs:?}, ours {ours:?}");
+            }
+            different.extend(different_in_stores(&theirs, &ours).into_iter().map(|what| format!("{case}: {what}")));
+        }
+    }
+    assert!(different.is_empty(), "{} modes differ:\n{}", different.len(), different.join("\n"));
+}
+
 /// git-lfs gives the rights of the setting and none of the umask's; Git adds them.
 #[test]
 fn the_objects_of_git_lfs_have_its_modes() {

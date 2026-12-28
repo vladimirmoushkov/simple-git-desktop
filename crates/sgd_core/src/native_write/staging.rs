@@ -71,6 +71,7 @@ use anyhow::Result;
 use git2::{Index, IndexEntry, IndexTime, ObjectType, Repository, Status, StatusOptions, TreeWalkMode, TreeWalkResult};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 const STAGE: &str = "stage";
 const UNSTAGE: &str = "unstage";
@@ -240,7 +241,7 @@ fn request_paths(files: &[Change], indexed: bool) -> Result<Vec<String>> {
 
 /// What every write here checks before it takes the lock: the settings libgit2 would misread, a hook that needs `sh`.
 /// Returns the handle for the write, the working folder and the hooks.
-fn prepare(git: &Git, location: &RepositoryLocation, operation: &str) -> Result<(Repository, PathBuf, HookSet)> {
+fn prepare(git: &Git, location: &RepositoryLocation, operation: &str) -> Result<(Rc<Repository>, PathBuf, HookSet)> {
     let repo = super::open_for_write(git, location, operation)?;
     super::interrupted_merge::before_write(&repo, operation)?;
     let mut hooks = HookSet::locate(git, &repo, operation)?;
@@ -279,7 +280,7 @@ pub(crate) fn smudge_racy_entries(txn: &mut IndexTxn, git: &Git, operation: &str
             Way::AsGit(plan) => (plan, bytes),
             Way::Large(plan) => (plan, pointer::clean(bytes)),
         };
-        let content = converter.to_git(plan, path, bytes, &mut index_copy(repo, Some(entry))).ok()?;
+        let content = converter.to_git(plan, path, bytes, &mut index_copy(&repo.odb().ok()?, Some(entry))).ok()?;
         ids.hash(ObjectType::Blob, &content).ok()
     })
 }
@@ -1260,14 +1261,13 @@ enum Added {
 /// What the converter asks about the index's copy of a file: the content of the entry that `git add` would replace
 /// (None when there is no regular file entry).
 fn index_copy<'a>(
-    repo: &'a Repository,
+    odb: &'a git2::Odb<'_>,
     existing: Option<&'a IndexEntry>,
 ) -> impl FnMut() -> std::result::Result<Option<Vec<u8>>, String> + 'a {
     move || match existing.filter(|entry| entry.mode & 0o170000 == 0o100000) {
         None => Ok(None),
-        Some(entry) => repo
-            .find_blob(entry.id)
-            .map(|blob| Some(blob.content().to_vec()))
+        Some(entry) => super::find_blob(odb, entry.id)
+            .map(|blob| Some(blob.data().to_vec()))
             .map_err(|e| format!("the index's copy could not be read ({})", e.message())),
     }
 }
@@ -1400,7 +1400,7 @@ fn cannot_add(path: &str) -> anyhow::Error {
 /// is streamed into the object store without being held.
 #[allow(clippy::too_many_arguments)]
 fn store_file(
-    repo: &Repository,
+    odb: &git2::Odb<'_>,
     workdir: &Path,
     path: &str,
     plan: Plan,
@@ -1420,7 +1420,6 @@ fn store_file(
     if !meta.is_file() {
         return Ok(Added::LeftToLibgit2);
     }
-    let odb = repo.odb().map_err(|e| super::fatal(&e))?;
     if meta.len() > READ_LIMIT {
         if !plan.is_identity() {
             return Err(unsupported_error(
@@ -1433,7 +1432,7 @@ fn store_file(
                 ),
             ));
         }
-        let id = stream_blob(&odb, &full, meta.len(), cancel)?;
+        let id = stream_blob(odb, &full, meta.len(), cancel)?;
         return Ok(Added::Stored(id, Box::new(meta)));
     }
     let bytes = match crate::plain_file::read(&full) {
@@ -1441,7 +1440,7 @@ fn store_file(
         Err(error) if crate::plain_file::is_other_kind(&error) => return Err(cannot_add(path)),
         Err(_) => return Ok(Added::LeftToLibgit2),
     };
-    let id = store_content(repo, path, plan, bytes, existing, converter)?;
+    let id = store_content(odb, path, plan, bytes, existing, converter)?;
     Ok(Added::Stored(id, Box::new(meta)))
 }
 
@@ -1449,15 +1448,14 @@ fn store_file(
 /// its pack), so that a `git prune` or `git gc` before the index names it leaves it
 /// (test `an_old_object_that_is_staged_is_young_again`).
 fn store_content(
-    repo: &Repository,
+    odb: &git2::Odb<'_>,
     path: &str,
     plan: Plan,
     bytes: Vec<u8>,
     existing: Option<&IndexEntry>,
     converter: &Converter,
 ) -> Result<git2::Oid> {
-    let odb = repo.odb().map_err(|e| super::fatal(&e))?;
-    let content = converter.to_git(plan, path, bytes, &mut index_copy(repo, existing)).map_err(stopped_error)?;
+    let content = converter.to_git(plan, path, bytes, &mut index_copy(odb, existing)).map_err(stopped_error)?;
     odb.write(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))
 }
 
@@ -1619,7 +1617,8 @@ fn add_files(
                     ),
                 ));
             }
-            let id = store_content(&txn.repo, &paths[at], plan, blob, jobs[at].0.as_ref(), &converter)?;
+            let odb = txn.repo.odb().map_err(|e| super::fatal(&e))?;
+            let id = store_content(&odb, &paths[at], plan, blob, jobs[at].0.as_ref(), &converter)?;
             *results[at].lock().unwrap_or_else(|e| e.into_inner()) = Some(Ok(Added::Stored(id, Box::new(meta))));
         }
     }
@@ -1629,7 +1628,7 @@ fn add_files(
         std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, WORKERS)
     };
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let work = |repo: &Repository| {
+    let work = |odb: &git2::Odb<'_>| {
         loop {
             let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if at >= paths.len() {
@@ -1640,7 +1639,7 @@ fn add_files(
             }
             let (Way::AsGit(plan) | Way::Large(plan)) = plans[at];
             let outcome = cancel.check().map_err(anyhow::Error::from).and_then(|()| {
-                store_file(repo, workdir, &paths[at], plan, jobs[at].0.as_ref(), jobs[at].1, &converter, cancel)
+                store_file(odb, workdir, &paths[at], plan, jobs[at].0.as_ref(), jobs[at].1, &converter, cancel)
             });
             let failed = outcome.is_err();
             *results[at].lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
@@ -1651,20 +1650,20 @@ fn add_files(
         }
     };
     if workers == 1 {
-        work(&txn.repo);
+        work(&txn.repo.odb().map_err(|e| super::fatal(&e))?);
     } else {
-        let opened: Vec<Repository> = (0..workers)
-            .map(|_| Repository::open(resolved_folder(workdir)).map_err(|e| super::fatal(&e)))
-            .collect::<Result<_>>()?;
+        let objects = super::Objects::of(&txn.repo);
+        let opened: Vec<git2::Odb<'_>> =
+            (0..workers).map(|_| objects.open().map_err(|e| super::fatal(&e))).collect::<Result<_>>()?;
         let flushes = super::flush::here();
         let sharing = super::sharing::here();
         std::thread::scope(|scope| {
             let (work, sharing) = (&work, &sharing);
-            for repo in opened {
+            for odb in opened {
                 scope.spawn(move || {
                     flushes.follow();
                     sharing.follow();
-                    work(&repo);
+                    work(&odb);
                 });
             }
         });
@@ -1702,6 +1701,7 @@ fn refuse_irreversible(
     if converter.safecrlf != SafeCrlf::Die {
         return Ok(());
     }
+    let odb = txn.repo.odb().map_err(|e| super::fatal(&e))?;
     for (position, path) in paths.iter().enumerate() {
         if position % CANCEL_EVERY == 0 {
             cancel.check()?;
@@ -1733,7 +1733,7 @@ fn refuse_irreversible(
         let file = workdir.join(path);
         let bytes = if is_large { pointer_ahead(&file, meta.len()) } else { crate::plain_file::read(&file).ok() };
         let Some(bytes) = bytes else { continue };
-        converter.to_git(plan, path, bytes, &mut index_copy(&txn.repo, existing.as_ref())).map_err(stopped_error)?;
+        converter.to_git(plan, path, bytes, &mut index_copy(&odb, existing.as_ref())).map_err(stopped_error)?;
     }
     Ok(())
 }
@@ -1868,7 +1868,7 @@ pub fn stage(
     if let Err(beyond) = refuse_beyond_link(&workdir, &paths) {
         return Err(behind_a_link(&workdir, &paths)?.unwrap_or(beyond));
     }
-    let mut txn = IndexTxn::begin_index_only(repo, STAGE)?;
+    let mut txn = IndexTxn::begin_index_only(&repo, STAGE)?;
     phase("lock taken");
     let paths = as_they_count(&txn, &workdir, None, paths);
     refuse_inside_submodule(&txn.index, &paths)?;
@@ -2060,7 +2060,7 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
     // (`git restore --staged` runs it, with the same commit twice)
     hooks.ensure_runnable(UNSTAGE, &["post-checkout"])?;
     phase("prepared");
-    let mut txn = IndexTxn::begin_index_only(repo, UNSTAGE)?;
+    let mut txn = IndexTxn::begin_index_only(&repo, UNSTAGE)?;
     phase("lock taken");
     // First what each path means, then the changes: a path that matches nothing stops the call with nothing done.
     let mut restore: Vec<(String, u32, git2::Oid)> = Vec::new();
@@ -2344,7 +2344,7 @@ pub fn apply_lines(
             format!("{path} is beyond the symbolic link {link}, which Git does not read through; nothing was changed"),
         ));
     }
-    let mut txn = IndexTxn::begin_index_only(repo, LINES)?;
+    let mut txn = IndexTxn::begin_index_only(&repo, LINES)?;
     if let Some(reason) = blocker_in(git, &txn.repo, &txn.index, &path)? {
         return Err(git_error(reason, -1));
     }

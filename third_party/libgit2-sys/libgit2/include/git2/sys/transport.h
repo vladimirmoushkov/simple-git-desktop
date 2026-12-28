@@ -522,6 +522,10 @@ typedef struct {
 	const char *const *names;    /* the references */
 	const char *const *ids;      /* their new values */
 	int *verdicts;               /* GIT_FOLDER_PUSH_GOOD at first */
+	/* README.md, patch 129: whose name the folder's logs get; to fill in
+	 * with texts that stay until the push has ended. NULL: libgit2's choice */
+	const char *who_name;
+	const char *who_email;
 } git_folder_push;
 
 enum {

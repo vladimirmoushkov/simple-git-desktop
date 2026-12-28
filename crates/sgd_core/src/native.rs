@@ -10,7 +10,7 @@ use crate::ignored_submodules::{self, Hidden, Ignore, Submodules};
 use crate::model::*;
 use crate::native_diff_drivers::{ContentRule, DiffDrivers};
 use crate::native_renames::{Candidate, Files, pair_renames};
-use crate::native_rows::{Found, Row};
+use crate::native_rows::{Found, Row, Trees};
 use crate::native_write::remote_rules::Upstreams;
 use crate::object_id::{Format, IdSet};
 use crate::parse::{InProgress, in_progress};
@@ -297,25 +297,11 @@ impl Git {
             "GIT_SHALLOW_FILE",
             "GIT_GRAFT_FILE",
         ];
-        // C#: `Variable`: this instance's environment first, then the process's.
-        let variable = |key: &str| self.variable(key).filter(|v| !v.is_empty());
         if let Some(key) = CHANGING.iter().find(|key| self.variable_os(key).is_some_and(|value| !value.is_empty())) {
             return Err(Decline::new(format!("{key} is set, and Git and libgit2 may not read it alike")));
         }
-        if let Some(count) = variable("GIT_CONFIG_COUNT").and_then(|c| c.parse::<i32>().ok()) {
-            if !(0..=64).contains(&count) {
-                return Err(Decline::new("GIT_CONFIG_COUNT is out of range"));
-            }
-            for index in 0..count {
-                let key = variable(&format!("GIT_CONFIG_KEY_{index}"))
-                    .or_decline("GIT_CONFIG_COUNT is set without all of its keys")?
-                    .to_ascii_lowercase();
-                let allowed = matches!(key.as_str(), "core.fsmonitor" | "core.hookspath" | "core.untrackedcache")
-                    || ["protocol.", "maintenance.", "gc.", "credential."].iter().any(|prefix| key.starts_with(prefix));
-                if !allowed {
-                    return Err(Decline::new(format!("GIT_CONFIG_COUNT sets {key}")));
-                }
-            }
+        if let Some(decline) = crate::config_context::settings_of_the_environment(&|key| self.variable(key)) {
+            return Err(decline);
         }
         if let Some(program_data) = env("ProgramData")
             && Path::new(&program_data).join("Git").join("config").exists()
@@ -721,7 +707,7 @@ pub(crate) fn unfollowed_condition(config: &git2::Config) -> Option<String> {
                 None => continue,
             },
         };
-        let file = entry.origin_path_bytes().map_or_else(Default::default, String::from_utf8_lossy);
+        let file = crate::config_value::file_of(entry).unwrap_or_default();
         return Some(format!(
             "the configuration file \"{file}\" has includeIf \"{condition}\", a condition that Simple Git Desktop {what}"
         ));
@@ -969,7 +955,7 @@ pub(crate) fn read_status_since(
         (Some(kept), Some(paths)) => Some((kept, paths.as_slice())),
         _ => None,
     };
-    match read_status_from(git, location, Rows::Workspace, stop, previous, true) {
+    match read_status_from(git, location, Rows::Workspace, Trees::Remembered, stop, previous, true) {
         Ok(read) => {
             if let Some(mut kept) = read.kept {
                 kept.position = journal.now;
@@ -1017,6 +1003,15 @@ pub(crate) fn read_status_stoppable(
     stop: &dyn Fn() -> bool,
 ) -> Result<RepositoryStatus, Decline> {
     read_status_with(git, location, Rows::Workspace, stop)
+}
+
+/// The same for what is shown and decides about nothing: it believes the trees that the index remembers, as `git status` does.
+pub(crate) fn read_shown_status(
+    git: &Git,
+    location: &RepositoryLocation,
+    stop: &dyn Fn() -> bool,
+) -> Result<RepositoryStatus, Decline> {
+    read_status_from(git, location, Rows::Workspace, Trees::Remembered, stop, None, false).map(|read| read.status)
 }
 
 /// The whole status, every untracked file on its own, what changed inside submodules included, and no renames. Files that
@@ -1073,7 +1068,7 @@ fn read_status_with(
     rows: Rows,
     stop: &dyn Fn() -> bool,
 ) -> Result<RepositoryStatus, Decline> {
-    read_status_from(git, location, rows, stop, None, false).map(|read| read.status)
+    read_status_from(git, location, rows, Trees::Read, stop, None, false).map(|read| read.status)
 }
 
 /// What `read_status_from` read.
@@ -1102,6 +1097,7 @@ fn read_status_from(
     git: &Git,
     location: &RepositoryLocation,
     rows: Rows,
+    trees: Trees,
     stop: &dyn Fn() -> bool,
     previous: Option<(&crate::native_incremental::Kept, &[String])>,
     keep: bool,
@@ -1331,7 +1327,7 @@ fn read_status_from(
     let mut walked = None;
     let scoped = match (scoped, index.as_deref()) {
         (None, Some(index)) if rows != Rows::Tracked && !full_scan_only() => {
-            let (scope, found) = walk_for_all(repo, directory, index, &config, tip, &ignore, stop)?;
+            let (scope, found) = walk_for_all(repo, directory, index, &config, tip, trees, &ignore, stop)?;
             walked = Some(found);
             match scope {
                 Some(scope) => {
@@ -1639,12 +1635,14 @@ fn ask_at_most(entries: usize) -> usize {
 /// What is staged, gone, a link instead of a file or has another executable bit is known then (`native_rows`). With it the paths
 /// libgit2 is to be asked about: those of another kind than their entry, unmerged ones, submodules. None when only libgit2's own scan of the whole
 /// folder can answer: too many such paths, a name that is not text, a link that the walk read through.
+#[allow(clippy::too_many_arguments)]
 fn walk_for_all(
     repo: &Repository,
     directory: &Path,
     index: &IndexFile,
     config: &git2::Config,
     tip: Option<Oid>,
+    trees: Trees,
     ignore: &crate::native_ignore::Ignore,
     stop: &dyn Fn() -> bool,
 ) -> Result<(Option<crate::native_incremental::Scope>, crate::native_ignore::Walked), Decline> {
@@ -1657,7 +1655,7 @@ fn walk_for_all(
             config_bool(config, "core.filemode") != Some(false),
             config_bool(config, "core.symlinks") != Some(false),
         );
-    let staged = || crate::native_rows::staged(repo, index, tip);
+    let staged = || crate::native_rows::staged(repo, index, tip, trees);
     let failed = || Err(Decline::new("the walk of the working folder failed"));
     let walk = || ignore.walk(&tracked, threads);
     let (walked, staged) = if index.entries.len() < FILES_FOR_A_THREAD {
@@ -1964,7 +1962,7 @@ fn collect_changes(
                 }
             }
         }
-        if exceptions.unchecked.contains(path) {
+        if exceptions.unchecked.contains(index, path) {
             // Git does not look at the working file of an assume-unchanged or skip-worktree entry.
             state &= !(git2::Status::WT_MODIFIED | git2::Status::WT_DELETED | git2::Status::WT_TYPECHANGE);
             if state.is_empty() {
@@ -2217,7 +2215,7 @@ fn collect_changes(
             && change.worktree_code == 'M'
             && beside.get(&path) == Some(&git2::Status::WT_MODIFIED)
             && leaves_out_what_changed(repo, &path, rule_of(&path));
-        if is_ignored || exceptions.unchecked.contains(&path) {
+        if is_ignored || exceptions.unchecked.contains(index, &path) {
             // (what is staged is shown; Git was told not to look at its folder, or not to tell of this)
             change.worktree_code = '.';
             change.commit_moved = false;
@@ -2288,8 +2286,8 @@ fn add_unseen_edits(
     let mut unread: Vec<UnreadPath> = Vec::new();
     let mut compared: Vec<crate::native_stale::Stale> = Vec::new();
     let every = index.entries.iter().filter(|entry| every_file && entry.stage == 0).map(|entry| &entry.path);
-    let every = every.filter(|path| !exceptions.unchecked.contains(*path));
-    for path in exceptions.unchecked.iter().chain(every).filter(|path| !listed.contains(path.as_str())) {
+    let every = every.filter(|path| !exceptions.unchecked.contains(Some(index), path));
+    for path in exceptions.unchecked.paths(index).chain(every).filter(|path| !listed.contains(path.as_str())) {
         let Some(entry) = index.find(path).filter(|entry| entry.mode != 0o160000) else { continue };
         let full = directory.join(path);
         let metadata = match std::fs::symlink_metadata(&full) {
@@ -2337,7 +2335,8 @@ fn add_unseen_edits(
         {
             match verdict {
                 // (the file of a pointer whose rule is gone is no edit: `lfs::only_here` compares it with its object)
-                Verdict::Modified if !exceptions.unchecked.contains(&path) && is_pointer(repo, index, &path) => {}
+                Verdict::Modified
+                    if !exceptions.unchecked.contains(Some(index), &path) && is_pointer(repo, index, &path) => {}
                 Verdict::Modified => edited.push(path),
                 Verdict::Unread(reason) => unread.push(UnreadPath { path, reason }),
                 Verdict::Clean => {}
@@ -2422,7 +2421,7 @@ fn stale_verdicts(
         if position % 64 == 63 {
             checkpoint(rules.stop)?;
         }
-        if exceptions.unchecked.contains(&item.path) {
+        if exceptions.unchecked.contains(Some(index), &item.path) {
             continue;
         }
         let Some(entry) = index.find(&item.path) else { continue };
@@ -2973,13 +2972,39 @@ struct IndexExceptions {
     /// Left out of the changes and named in `RepositoryStatus::unread`.
     unread: Vec<UnreadPath>,
     /// Assume-unchanged and skip-worktree entries: Git trusts the index and does not compare their working files.
-    /// Shared: a sparse checkout can have a hundred thousand, and the exceptions are copied before each comparison.
-    unchecked: std::sync::Arc<HashSet<String>>,
+    unchecked: Unchecked,
     /// The submodules outside a sparse checkout that are there all the same, with what the look at the place alone tells.
     /// libgit2 has no word on them; Git compares them like those inside.
     submodules_there: HashMap<String, git2::Status>,
     /// Where the answer differs from Git's on purpose (see `RepositoryStatus::notes`).
     notes: Vec<String>,
+}
+
+/// Entries of an index by their places, in the order of their paths, and each path once. A sparse checkout can have a hundred thousand, and copies of
+/// their names took a third of a status. Shared: the exceptions are copied before each comparison.
+#[derive(Default, Clone)]
+struct Unchecked(Arc<Vec<u32>>);
+
+impl Unchecked {
+    fn new(index: &IndexFile, mut places: Vec<u32>) -> Unchecked {
+        let path = |place: &u32| index.entries[*place as usize].path.as_bytes();
+        // (Git writes them in order; a file of another program need not be. A file in conflict has up to three entries)
+        if !places.is_sorted_by(|a, b| path(a) < path(b)) {
+            places.sort_by(|a, b| path(a).cmp(path(b)));
+            places.dedup_by(|a, b| path(a) == path(b));
+        }
+        Unchecked(places.into())
+    }
+
+    /// `index`: the one that they are places of.
+    fn contains(&self, index: Option<&IndexFile>, path: &str) -> bool {
+        let of = |index: &IndexFile, place: u32| index.entries[place as usize].path.as_bytes().cmp(path.as_bytes());
+        index.is_some_and(|index| self.0.binary_search_by(|place| of(index, *place)).is_ok())
+    }
+
+    fn paths<'i>(&self, index: &'i IndexFile) -> impl Iterator<Item = &'i String> {
+        self.0.iter().map(|place| &index.entries[*place as usize].path)
+    }
 }
 
 /// The reason of a file that has the skip-worktree bit in a sparse checkout and is there all the same. (A write takes the bit
@@ -3024,9 +3049,9 @@ fn index_exceptions(
     let mut folders = sparse_present.map(crate::native_stale::Folders::new);
     let is_named =
         |path: &str| sparse_present.is_some_and(|folder| std::fs::symlink_metadata(folder.join(path)).is_ok());
-    let mut unchecked =
-        HashSet::with_capacity(index.entries.iter().filter(|entry| entry.assume_valid || entry.skip_worktree).count());
-    for entry in &index.entries {
+    let mut unchecked: Vec<u32> = Vec::new();
+    // (an index has room for fewer entries than a u32 counts)
+    for (place, entry) in (0..).zip(&index.entries) {
         let reason = if entry.invalid_text {
             Some(NOT_TEXT.to_string())
         } else if entry.intent_to_add {
@@ -3054,7 +3079,7 @@ fn index_exceptions(
                 // (Git asks for the name through the link, and then takes what it found there for no part of the checkout)
                 Ok(Stands::BehindALink) if is_named(&entry.path) => git2::Status::WT_DELETED,
                 Ok(Stands::Nothing | Stands::BehindALink) => {
-                    unchecked.insert(entry.path.clone());
+                    unchecked.push(place);
                     continue;
                 }
                 Err(error) => {
@@ -3073,10 +3098,10 @@ fn index_exceptions(
             // Git compares a file that is there like any other; libgit2 does not look at skip-worktree entries.
             found.unread.push(UnreadPath { path: entry.path.clone(), reason: OUTSIDE_AND_THERE.to_string() });
         } else if entry.assume_valid || entry.skip_worktree {
-            unchecked.insert(entry.path.clone());
+            unchecked.push(place);
         }
     }
-    found.unchecked = unchecked.into();
+    found.unchecked = Unchecked::new(index, unchecked);
     found
 }
 
@@ -4295,5 +4320,42 @@ mod pool_tests {
         assert!(!mapped());
         until(&|| kept.strong_count() == 0);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod unchecked_tests {
+    use super::*;
+
+    /// The places answer like a set of the names: also when the entries are not in order, when one name has two entries, and for a
+    /// name that is only the start of one.
+    #[test]
+    fn entries_are_found_by_their_path_whatever_their_order() {
+        let sandbox = crate::index_tests::common::Sandbox::new("unchecked_places");
+        let repo = sandbox.init("repo");
+        const NAMES: [&str; 4] = ["a", "a.b", "a0", "b"];
+        for name in NAMES {
+            sandbox.write(&repo, name, "text\n");
+        }
+        crate::index_tests::common::run(&repo, &["add", "-A"]);
+        for is_turned in [false, true] {
+            let mut index = crate::index::read_index(&repo.join(".git/index"), Format::Sha1).unwrap();
+            if is_turned {
+                index.entries.reverse();
+            }
+            // (as if `b` were in conflict)
+            let twice = index.entries.iter().find(|entry| entry.path == "b").unwrap().clone();
+            let place = index.entries.iter().position(|entry| entry.path == "b").unwrap();
+            index.entries.insert(place, twice);
+            let places = (0..).zip(&index.entries).filter(|(_, entry)| entry.path != "a0").map(|(place, _)| place);
+            let unchecked = Unchecked::new(&index, places.collect());
+            let is_found = |path: &&str| unchecked.contains(Some(&index), path);
+            let found: Vec<_> = ["a", "a.", "a.b", "a0", "b", "c", ""].into_iter().filter(is_found).collect();
+            assert_eq!(found, ["a", "a.b", "b"], "turned: {is_turned}");
+            assert_eq!(unchecked.paths(&index).collect::<Vec<_>>(), ["a", "a.b", "b"], "turned: {is_turned}");
+            assert!(!unchecked.contains(None, "a"));
+        }
+        let none = index_exceptions(&IndexFile::empty(Format::Sha1), false, None, true);
+        assert!(!none.unchecked.contains(None, "a"));
     }
 }

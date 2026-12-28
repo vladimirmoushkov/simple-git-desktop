@@ -252,13 +252,11 @@ pub(crate) fn is_found(admin: &Path) -> bool {
 }
 
 /// The path that a file of the registration names, from its first line.
-fn path_in(file: &Path, prefix: &[u8], suffix: &str, relative_to: &Path) -> Option<PathBuf> {
+fn path_in(file: &Path, prefix: &[u8], relative_to: &Path) -> Option<PathBuf> {
     let text = crate::plain_file::read(file).ok()?;
     let line = text.split(|byte| *byte == b'\n').next()?.trim_ascii_end();
     let path = crate::paths::from_bytes(line.strip_prefix(prefix)?)?;
-    let path = if path.is_absolute() { path } else { relative_to.join(path) };
-    let path = if suffix.is_empty() { path } else { path.parent().filter(|_| path.ends_with(suffix))?.to_path_buf() };
-    (!line.is_empty()).then(|| crate::process::full_path(path))
+    Some(crate::process::full_path(relative_to.join(path)))
 }
 
 /// Whether the `.git` file of `folder` leads to the registration `admin`. None: it has none, or an empty one, which a
@@ -270,7 +268,7 @@ fn leads_here(folder: &Path, admin: &Path) -> Option<bool> {
         Ok(meta) if meta.is_file() && meta.len() == 0 => return None,
         _ => {}
     }
-    let there = path_in(&file, b"gitdir: ", "", folder).and_then(|to| std::fs::canonicalize(to).ok());
+    let there = path_in(&file, b"gitdir: ", folder).and_then(|to| std::fs::canonicalize(to).ok());
     Some(there.is_some() && there == std::fs::canonicalize(admin).ok())
 }
 
@@ -283,7 +281,7 @@ fn folder_of(common: &Path, admin: &Path) -> Option<PathBuf> {
     };
     let beside = || {
         let others = std::fs::read_dir(admin.parent()?).ok()?.flatten();
-        let others = others.filter_map(|other| path_in(&other.path().join("gitdir"), b"", ".git", &other.path()));
+        let others = others.filter_map(|other| registered_folder(&other.path()));
         let mut places: Vec<PathBuf> = others
             .chain(common.parent().map(Path::to_path_buf))
             .filter_map(|at| Some(at.parent()?.to_path_buf()))
@@ -293,7 +291,13 @@ fn folder_of(common: &Path, admin: &Path) -> Option<PathBuf> {
         let id = admin.file_name()?;
         places.into_iter().map(|place| place.join(id)).find(|folder| leads_here(folder, admin) == Some(true))
     };
-    path_in(&admin.join("gitdir"), b"", ".git", admin).or_else(recorded).or_else(beside)
+    registered_folder(admin).or_else(recorded).or_else(beside)
+}
+
+/// (only where a `.git` in it is named, as Git writes it)
+fn registered_folder(admin: &Path) -> Option<PathBuf> {
+    let place = crate::worktree_place::of(admin)?;
+    (place.dot_git != place.folder).then(|| crate::process::full_path(place.folder))
 }
 
 fn branch_of(admin: &Path) -> Option<String> {

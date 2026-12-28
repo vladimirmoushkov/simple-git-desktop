@@ -50,6 +50,7 @@ use crate::settings::{PathKeys, SettingsStore};
 use crate::shell::{SyncCell, TitleBarViewModel, TitleSelectors};
 use crate::signin::{SignInEngines, SignInFlow, adapter, run_asking, signing_question};
 use crate::threading::Clock;
+use crate::workflow::CompareSide;
 use crate::workflow::{WorkspaceController, WorkspaceEvent, WorkspaceSession};
 
 pub const BLOCKED_BY_WRITE: &str = "Wait for the running Git operation to finish.";
@@ -285,6 +286,12 @@ impl HeaderGates {
                     && self.can_use_branches(cx)
                     && branch.is_none_or(|item| !item.item.is_current && item.branch.worktree_path.is_none())
             }
+            // Only reads, so a running write does not stand in its way. The current branch has nothing to show.
+            ids::COMPARE_BRANCHES => {
+                !self.is_opening(cx)
+                    && self.session(cx).is_some_and(|session| session.status.head.is_some())
+                    && branch.is_none_or(|item| !item.item.is_current)
+            }
             ids::NEW_WORKTREE => self.ready(cx),
             ids::LOCK_WORKTREE => self.ready(cx) && worktree.is_none_or(|item| WorktreeRules::can_lock(&item.tree)),
             ids::UNLOCK_WORKTREE => self.ready(cx) && worktree.is_none_or(|item| WorktreeRules::can_unlock(&item.tree)),
@@ -325,6 +332,11 @@ impl HeaderGates {
                     .is_some_and(|session| session.status.branch.is_none())
                     .then(|| "Switch to a branch to merge into it".to_string())
             }),
+            ids::COMPARE_BRANCHES => match self.session(cx) {
+                None => Some("Open a repository first".into()),
+                Some(_) if self.is_opening(cx) => Some("Wait for the checkout to open".into()),
+                Some(session) => session.status.head.is_none().then(|| "This branch has no commits yet".into()),
+            },
             ids::NEW_WORKTREE
             | ids::LOCK_WORKTREE
             | ids::UNLOCK_WORKTREE
@@ -424,7 +436,7 @@ impl HeaderActions {
         let this = cx.weak_entity();
         let gates = self.gates.clone();
         type Run = fn(&mut HeaderActions, &mut Context<HeaderActions>);
-        let table: [(&'static str, Run); 17] = [
+        let table: [(&'static str, Run); 18] = [
             (ids::ADD_EXISTING, |this, cx| this.add_existing(cx)),
             (ids::CLONE, |this, cx| this.clone_repository(cx)),
             (ids::INITIALIZE, |this, cx| this.initialize(cx)),
@@ -442,6 +454,7 @@ impl HeaderActions {
             (ids::DELETE_BRANCH, |this, cx| this.delete_branch(None, cx)),
             (ids::FETCH, |this, cx| this.fetch(cx)),
             (ids::PULL, |this, cx| this.pull(cx)),
+            (ids::COMPARE_BRANCHES, |this, cx| this.compare_branch(None, cx)),
         ];
         let more: [(&'static str, Run); 3] = [
             (ids::PUSH, |this, cx| this.push(cx)),
@@ -487,6 +500,7 @@ impl HeaderActions {
             (ids::SWITCH_BRANCH, RowTarget::Branch(item)) => self.switch_branch(Some(item), cx),
             (ids::MERGE_BRANCH, RowTarget::Branch(item)) => self.merge_branch(Some(item), cx),
             (ids::DELETE_BRANCH, RowTarget::Branch(item)) => self.delete_branch(Some(item), cx),
+            (ids::COMPARE_BRANCHES, RowTarget::Branch(item)) => self.compare_branch(Some(item), cx),
             (ids::LOCK_WORKTREE, RowTarget::Worktree(item)) => self.lock_worktree(Some(item), cx),
             (ids::UNLOCK_WORKTREE, RowTarget::Worktree(item)) => self.unlock_worktree(Some(item), cx),
             (ids::MOVE_WORKTREE, RowTarget::Worktree(item)) => self.move_worktree(Some(item), cx),
@@ -500,6 +514,12 @@ impl HeaderActions {
             _ => return false,
         }
         true
+    }
+
+    /// "Compare branches" with the row's branch as the second side, or with the usual one.
+    fn compare_branch(&mut self, row: Option<Arc<BranchItem>>, cx: &mut Context<Self>) {
+        let two = row.map(|item| CompareSide::Branch(format!("refs/heads/{}", item.branch.name)));
+        self.workspace.update(cx, |workspace, cx| workspace.open_compare(two, cx));
     }
 
     pub(super) fn session(&self, cx: &App) -> Option<Rc<WorkspaceSession>> {

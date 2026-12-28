@@ -168,6 +168,7 @@ impl<'repo> Submodule<'repo> {
         let mut raw = ptr::null_mut();
         unsafe {
             try_call!(raw::git_submodule_open(&mut raw, self.raw));
+            crate::opened(&crate::REPOSITORIES_OPENED);
             Ok(Binding::from_raw(raw))
         }
     }

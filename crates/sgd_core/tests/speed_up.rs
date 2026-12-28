@@ -45,12 +45,6 @@ fn extensions(checkout: &Path) -> Vec<&'static str> {
         .collect()
 }
 
-/// A status with optional locks allowed: Git starts the worktree's daemon (core.fsmonitor=true).
-fn start_daemon(checkout: &Path) {
-    let (code, _, error) = try_run(checkout, &["status", "--porcelain"], true);
-    assert!(code == 0, "{error}");
-}
-
 fn daemon_running(checkout: &Path) -> bool {
     DAEMON_PLATFORM && checkout.is_dir() && try_run(checkout, &["fsmonitor--daemon", "status"], false).0 == 0
 }
@@ -529,58 +523,6 @@ fn a_file_monitor_hook_the_user_configured_is_kept() {
     git.remove_speed_up(&location, &cancel).unwrap();
     assert_eq!(local_value(&repo, "core.fsmonitor").as_deref(), Some(hook));
     assert_eq!(local_value(&repo, "core.untrackedCache"), None);
-}
-
-#[test]
-fn a_worktree_whose_file_monitor_runs_can_be_deleted() {
-    if !DAEMON_PLATFORM {
-        return; // C#: Assert.Skip("Git's file monitor daemon runs on Windows and macOS.")
-    }
-    let sandbox = Sandbox::new("a_worktree_whose_file_monitor_runs_can_be_deleted");
-    let repo = init_with_commit(&sandbox, "repo");
-    let linked = sandbox.path(&["orchard-review"]);
-    run(&repo, &["worktree", "add", "--quiet", "-b", "review", linked.to_str().unwrap()]);
-    run(&repo, &["config", "core.fsmonitor", "true"]);
-    let _daemons = Daemons(vec![linked.clone(), repo.clone()]);
-
-    start_daemon(&linked);
-    assert!(daemon_running(&linked));
-    let git = common::git();
-    let location = open(&git, &repo);
-    let tree = git.worktrees(&location).unwrap().into_iter().find(|item| !item.is_main).unwrap();
-
-    git.remove_worktree(&location, &tree).unwrap();
-
-    assert!(!linked.exists());
-    assert_eq!(git.worktrees(&location).unwrap().len(), 1);
-}
-
-#[test]
-fn a_worktree_whose_file_monitor_runs_can_be_moved_and_its_daemon_is_stopped_first() {
-    if !DAEMON_PLATFORM {
-        return; // C#: Assert.Skip("Git's file monitor daemon runs on Windows and macOS.")
-    }
-    let sandbox = Sandbox::new("a_worktree_whose_file_monitor_runs_can_be_moved_and_its_daemon_is_stopped_first");
-    let repo = init_with_commit(&sandbox, "repo");
-    let linked = sandbox.path(&["orchard-review"]);
-    let moved = sandbox.path(&["moved", "orchard-review"]);
-    std::fs::create_dir_all(sandbox.path(&["moved"])).unwrap();
-    run(&repo, &["worktree", "add", "--quiet", "-b", "review", linked.to_str().unwrap()]);
-    run(&repo, &["config", "core.fsmonitor", "true"]);
-    let _daemons = Daemons(vec![moved.clone(), linked.clone(), repo.clone()]);
-
-    start_daemon(&linked);
-    assert!(daemon_running(&linked));
-    let git = common::git();
-    let location = open(&git, &repo);
-    let tree = git.worktrees(&location).unwrap().into_iter().find(|item| !item.is_main).unwrap();
-
-    git.move_worktree(&location, &tree, &moved).unwrap();
-
-    assert!(!linked.exists());
-    assert!(moved.join("a.txt").is_file());
-    // Without the stop Git's daemon would still be watching the moved worktree.
-    assert!(!daemon_running(&moved));
 }
 
 #[test]

@@ -17,14 +17,6 @@ fn open(repo: &Path) -> (sgd_core::Git, RepositoryLocation) {
     (git, location)
 }
 
-/// As [`open`], over a command Git: the built-in engine refuses to pick a merge commit, by name.
-/// (command route: goes with it)
-fn open_on_the_route(repo: &Path) -> (sgd_core::Git, RepositoryLocation) {
-    let git = common::git();
-    let location = git.open(repo).expect("open");
-    (git, location)
-}
-
 fn g(repo: &Path, args: &[&str]) -> String {
     common::run(repo, args).trim().to_string()
 }
@@ -321,20 +313,27 @@ fn a_commit_whose_change_is_already_there_stops_as_empty_and_skip_goes_on() {
 }
 
 #[test]
-fn a_merge_commit_is_applied_against_the_chosen_parent_also_beside_an_ordinary_commit() {
-    let sandbox = Sandbox::new("a_merge_commit_is_applied_against_the_chosen_parent_also_beside_an_ordinary_commit");
+fn a_merge_commit_is_applied_against_the_chosen_parent_and_refused_beside_another() {
+    let sandbox = Sandbox::new("a_merge_commit_is_applied_against_the_chosen_parent_and_refused_beside_another");
     let repo = sandbox.init("repo");
     let (merge, add_y) = with_merge(&sandbox, &repo);
-    let (git, location) = open_on_the_route(&repo);
+    let (git, location) = open(&repo);
+    let head = g(&repo, &["rev-parse", "HEAD"]);
 
     let options = CherryPickOptions { mainline: Some(1), ..Default::default() };
-    let result = picks(&git, &location, &[&merge, &add_y], options);
+    // Beside another commit the built-in engine picks no merge commit, and says so before anything is picked.
+    let commits = [merge.clone(), add_y.clone()];
+    let refused = git.cherry_pick(&location, &commits, &options, None, &Cancel::new()).unwrap_err();
+    assert!(refused.to_string().contains("one of them is a merge commit"), "{refused}");
+    assert_eq!((g(&repo, &["rev-parse", "HEAD"]), in_progress(&repo)), (head, false));
+
+    let result = picks(&git, &location, &[&merge], options);
 
     assert!(result.completed(), "{}", result.message);
-    assert_eq!(log_subjects(&repo, 3), ["Add y.txt", "Merge side", "Base"]);
+    assert_eq!(log_subjects(&repo, 2), ["Merge side", "Base"]);
     // Against parent 1 the merge brings side's change; the copy is an ordinary commit.
     assert!(repo.join("side.txt").exists());
-    assert_eq!(g(&repo, &["log", "-1", "--format=%P", "HEAD~1"]).split(' ').count(), 1);
+    assert_eq!(g(&repo, &["log", "-1", "--format=%P", "HEAD"]).split(' ').count(), 1);
 }
 
 #[test]
@@ -343,7 +342,8 @@ fn a_merge_commit_without_a_parent_is_refused_and_leaves_nothing_in_progress() {
     let repo = sandbox.init("repo");
     let (merge, add_y) = with_merge(&sandbox, &repo);
     let head = g(&repo, &["rev-parse", "HEAD"]);
-    let (git, location) = open_on_the_route(&repo);
+    let other_work = g(&repo, &["rev-parse", "other~2"]);
+    let (git, location) = open(&repo);
     let start = |commits: &[&str]| {
         let commits: Vec<String> = commits.iter().map(|c| c.to_string()).collect();
         git.cherry_pick(&location, &commits, &CherryPickOptions::default(), None, &Cancel::new()).unwrap_err()
@@ -351,38 +351,13 @@ fn a_merge_commit_without_a_parent_is_refused_and_leaves_nothing_in_progress() {
 
     let single = start(&[&merge]);
     assert!(single.to_string().contains("is a merge but no -m option was given"), "{single}");
-    // First in a sequence: Git refuses before the first commit and leaves an empty sequence, which Core removes.
-    let first = start(&[&merge, &add_y]);
-    assert!(first.to_string().contains("is a merge but no -m option was given"), "{first}");
+    // In a sequence, first or between others: refused before the first commit.
+    for commits in [[merge.as_str(), &add_y, &other_work], [&other_work, &merge, &add_y]] {
+        let refused = start(&commits);
+        assert!(refused.to_string().contains("one of them is a merge commit"), "{refused}");
+    }
     assert_eq!((g(&repo, &["rev-parse", "HEAD"]), in_progress(&repo)), (head, false));
     assert_eq!(git.status(&location).unwrap().operation, None);
-}
-
-#[test]
-fn a_sequence_that_stops_before_a_merge_without_a_parent_is_read_as_in_progress_and_skip_goes_on() {
-    let sandbox =
-        Sandbox::new("a_sequence_that_stops_before_a_merge_without_a_parent_is_read_as_in_progress_and_skip_goes_on");
-    let repo = sandbox.init("repo");
-    let (merge, add_y) = with_merge(&sandbox, &repo);
-    let head = g(&repo, &["rev-parse", "HEAD"]);
-    let (git, location) = open_on_the_route(&repo);
-    let other_work = g(&repo, &["rev-parse", "other~2"]);
-
-    let result = picks(&git, &location, &[&other_work, &merge, &add_y], CherryPickOptions::default());
-
-    assert_eq!(result.stop, Some(CherryPickStop::Other));
-    assert!(result.message.contains("is a merge but no -m option was given"), "{}", result.message);
-    let state = result.state.as_ref().unwrap();
-    assert_eq!(state.pick_head, None);
-    assert_eq!(state.current.as_ref().unwrap().id, merge);
-    assert_eq!(state.original_head.as_deref(), Some(head.as_str()));
-    assert_eq!(state.applied.len(), 1);
-    assert_eq!(state.applied[0].subject, "Other work");
-    assert_eq!((state.position(), state.total()), (2, 3));
-    assert_eq!(git.status(&location).unwrap().operation.as_deref(), Some(sgd_core::CHERRY_PICK_IN_PROGRESS));
-
-    assert!(git.skip_cherry_pick(&location, None, &Cancel::new()).unwrap().completed());
-    assert_eq!(log_subjects(&repo, 3), ["Add y.txt", "Other work", "Base"]);
 }
 
 #[test]

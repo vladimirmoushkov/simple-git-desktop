@@ -46,6 +46,9 @@ pub enum SignInPlace {
     Choice { repository: String, fixed: bool, offered: bool },
     /// The repository is kept apart.
     Repository { repository: String },
+    /// Nowhere: the Git settings switch saved sign-ins off for this address (an empty `credential.helper`). It stays in memory
+    /// for this repository alone, until the app closes, whatever the person answers about saving. `clone`: in a clone.
+    NotSaved { repository: String, clone: bool },
 }
 
 impl SignInPlace {
@@ -53,7 +56,9 @@ impl SignInPlace {
     pub(crate) fn repository(&self) -> Option<&str> {
         match self {
             SignInPlace::Server => None,
-            SignInPlace::Choice { repository, .. } | SignInPlace::Repository { repository } => Some(repository),
+            SignInPlace::Choice { repository, .. }
+            | SignInPlace::Repository { repository }
+            | SignInPlace::NotSaved { repository, .. } => Some(repository),
         }
     }
 }

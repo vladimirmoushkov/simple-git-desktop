@@ -1,17 +1,16 @@
-//! T5d: `Git::merge_branch` in native mode against the command line (`git merge --ff --no-edit`), both through the
-//! public call on two copies of one history: the answer (its text and exit code), the refs, the index with its stages,
-//! the files, the reflogs, the state files and the commit's bytes must be the same.
+//! T5d: `Git::merge_branch` in native mode against the command line (`git merge --ff --no-edit`), on two copies of one
+//! history: the answer (its text and exit code), the refs, the index with its stages, the files, the reflogs, the state
+//! files and the commit's bytes must be the same.
 
+use super::git_does::{Plain, Writes as _};
 use super::support::*;
-use sgd_core::{Cancel, Git};
+use sgd_core::Cancel;
 use std::path::Path;
 
-fn oracle(time: i64) -> Git {
+fn oracle(time: i64) -> Plain {
     let mut variables = base_variables();
     variables.extend(dated(time));
-    let git = Git::with_environment(super::common::git_executable(), variables);
-    git.locations().confirmed();
-    git
+    Plain::with(variables)
 }
 
 const STATE: [&str; 8] = [
@@ -296,9 +295,10 @@ fn a_missing_branch_unrelated_histories_and_a_moved_head_are_refused_like_git() 
     // a head that is not the one the caller saw
     let cancel = Cancel::new();
     let stale = &"0123456789".repeat(7)[..crate::common::id_digits()];
-    let o = oracle(T0 + 300).merge_branch(&location(&pair.git), "main", stale, "side", None, &cancel).unwrap_err();
     let n = native_dated(T0 + 300).merge_branch(&pair.location(), "main", stale, "side", None, &cancel).unwrap_err();
-    assert_eq!(o.to_string(), n.to_string());
+    // (no command of Git is told what was seen)
+    let words = "The selected branch or HEAD changed, or Git has an operation in progress. Refresh and try again.";
+    assert_eq!(n.to_string(), words);
     assert_same("moved head", &pair);
 }
 
@@ -759,10 +759,7 @@ fn a_merge_without_an_identity_changes_nothing_like_git() {
     let before = snapshot(&pair.native);
     let cancel = Cancel::new();
     let (git_tip, native_tip) = (tip(&pair.git), tip(&pair.native));
-    let mut plain = base_variables();
-    let git = Git::with_environment(super::common::git_executable(), std::mem::take(&mut plain));
-    git.locations().confirmed();
-    let o = git.merge_branch(&location(&pair.git), "main", &git_tip, "side", None, &cancel);
+    let o = Plain::with(base_variables()).merge_branch(&location(&pair.git), "main", &git_tip, "side", None, &cancel);
     let n = native().merge_branch(&pair.location(), "main", &native_tip, "side", None, &cancel);
     let (o, n) = (o.expect_err("git refuses"), n.expect_err("the engine refuses"));
     assert!(o.to_string().contains("identity unknown"), "{o}");

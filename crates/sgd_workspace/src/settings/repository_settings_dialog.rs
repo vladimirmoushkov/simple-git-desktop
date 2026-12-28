@@ -416,21 +416,62 @@ impl RepositorySettingsDialog {
         if self.can_edit_remote() {
             self.own_sign_in = on;
             self.state.error = None;
+            self.tell_where_it_asks(cx);
             cx.notify();
         }
     }
 
-    pub fn own_sign_in_hint(&self) -> String {
+    pub fn own_sign_in_hint(&self, cx: &App) -> String {
         let key = self.own_sign_in_key().unwrap_or_default();
         let server = key.split('/').next().unwrap_or_default();
         if self.own_sign_in {
             let store = password_store_name(self.host.os());
+            let counts = if self.helpers_off() {
+                " It is used here even when your Git settings switch saved sign-ins off (an empty credential.helper)."
+            } else {
+                ""
+            };
             format!(
-                "Kept in {store} for {key}. Its submodules and large files on {server} use it. Other repositories don't."
+                "Kept in {store} for {key}. Its submodules and large files on {server} use it. Other repositories don't.{counts}"
             )
-        } else {
+        } else if !self.helpers_off() {
             format!("It uses the sign-in saved for {server}, like your other repositories.")
+        } else if self.counts_by_its_account(cx) {
+            "It uses the sign-in saved for the account above.".to_string()
+        } else {
+            "Your Git settings switch saved sign-ins off for this address (an empty credential.helper), so the app asks for the sign-in and keeps it until it closes.".to_string()
         }
+    }
+
+    /// What is said under the HTTPS account: which saved sign-in the app uses for it, if any.
+    pub fn account_hint(&self, cx: &App) -> &'static str {
+        if !self.helpers_off() {
+            "Stored as the user name in the remote URL. The app uses the sign-in saved for this account. No password is stored."
+        } else if self.counts_by_its_account(cx) && !self.own_sign_in {
+            "Stored as the user name in the remote URL. No password is stored. The sign-in saved for this account is used here even when your Git settings switch saved sign-ins off (an empty credential.helper)."
+        } else {
+            "Stored as the user name in the remote URL. No password is stored."
+        }
+    }
+
+    /// The Git settings switch saved sign-ins off for the address that is saved and shown.
+    fn helpers_off(&self) -> bool {
+        self.sign_in.helpers_off && self.saved_remote.as_ref().is_some_and(|saved| saved.url == self.real_url())
+    }
+
+    /// For the sentence about "Automatic", which else speaks of the sign-in saved for the server.
+    fn tell_where_it_asks(&self, cx: &mut Context<Self>) {
+        let saved = self.saved_remote.as_ref().filter(|_| self.sign_in.helpers_off && !self.own_sign_in);
+        let url = saved.map(|saved| saved.url.clone());
+        self.authentication.update(cx, |fields, cx| fields.set_asks_for(url, cx));
+    }
+
+    /// The remote is set to sign in as the account it names, which counts more than those settings. (A name in the address
+    /// alone doesn't.)
+    fn counts_by_its_account(&self, cx: &App) -> bool {
+        self.authentication.read(cx).mode().kind == GitAuthenticationKind::HttpsGcm
+            && self.show_account(cx)
+            && !self.account.trim().is_empty()
     }
 
     /// "Forget sign-in" is offered while the box is on and the repository is saved that way.
@@ -1430,6 +1471,7 @@ async fn read_remote_core(
         dialog.saved_remote = Some(remote);
         dialog.own_sign_in = sign_in.apart;
         dialog.sign_in = sign_in;
+        dialog.tell_where_it_asks(cx);
         dialog.reset_accounts();
         dialog.is_ready = true;
         cx.notify();

@@ -60,6 +60,7 @@
 ### Changed
 
 - The status of a repository with very many files is read faster with the built-in engine.
+- With the built-in engine, the status sees a submodule's `ignore` setting in `.gitmodules` also when that file is outside a sparse checkout or was deleted: a submodule outside is listed only where Git lists it, and one inside has the note that Git may leave parts of it out.
 - The built-in engine no longer compares folders with the last commit that the index already knows to be unchanged, so a refresh of a large checkout does less work, most of all in a sparse checkout.
 - The settings of a merge (`merge.renames`, `diff.renames`, `merge.renormalize`, `merge.directoryRenames`, `merge.conflictStyle` and the rename limits) are read as Git reads them: a number such as `2` or `1k` counts, an empty value is "no", and a value that Git can't read stops the merge and names the setting. `GIT_CONFIG_NOSYSTEM` takes every spelling of yes and no.
 - The cherry-pick dialog starts on its button, so Enter runs it as in the other dialogs.
@@ -67,6 +68,7 @@
 - When a server answers "not found" or "forbidden" to a clone, fetch, pull or connection check, the message says so in words, and whether a sign-in was sent. An address with a password or a query in it is refused with what to leave out.
 - In a small window a long commit message no longer leaves only two of the changed files in view: the message box scrolls sooner, and four unstaged rows stay.
 - Settings says that no server is trusted while "Sign-in and trust" lists none.
+- An empty `credential.helper` in your Git settings switches saved sign-ins off in the app too: it asks you, saves nothing, and keeps what you enter for that repository until it closes. "HTTPS · account name" and a sign-in of its own, chosen for a repository in Repository settings, still count there, and the page says so.
 - Fetching from a repository in another folder is faster when it has many branches and tags: each one is read once instead of twice.
 - An address whose server can be read in two ways is refused by the built-in engine before anything is sent, and the message says how to write it: in a user name or a password `?` is %3F, `#` is %23 and `\` is %5C; the name of the server has no `%` in it, and its port is at most 65535. For SSH, only an address that looks like one for another server is refused.
 - A push with the built-in engine is several times faster when its commits are already packed, as after a clone or `git gc`: what the repository's pack has ready goes out as it is, as with Git, instead of being compressed again. Every part is checked before it goes: a damaged object is taken from another good copy, and when there is none, the push stops, names the object and leaves the remote unchanged.
@@ -154,6 +156,7 @@
 
 ### Fixed
 
+- In a repository whose `.gitattributes` names a filter that isn't set up on this computer, as after a clone of a project that uses git-crypt or nbstripout, the files with the filter can be compared, staged, stashed, switched and merged. Git has no filter there and goes on; the app refused all of it. With a command in the settings the filter is still named and refused.
 - With `commit.cleanup = scissors`, which people set who commit with `git commit -v`, commits and merges can be made. Before, both were refused. A merge follows `strip` and `verbatim` too.
 - With a sparse or a split index (`index.sparse`, `core.splitIndex`), which the app does not read, it names the two commands that write the index in full. They leave what is staged, your files and the sparse checkout as they are.
 - After Abort or Skip of a cherry-pick that Git had stopped at a conflict with `rerere` on, Git could later take the old content of the file for the resolution: the same cherry-pick then left the picked change out without a word. Abort and Skip take Git's note of the conflict away now, as Git's own do.
@@ -241,6 +244,7 @@
 - When a branch or tag was renamed on the server so that only its capitals changed (`Topic` to `topic`), a fetch that prunes no longer loses it on Windows and macOS. The remote branch was missing until the next fetch, or, in a folder (`Feature/x`), every fetch failed. A repository in that state is put right by the next fetch.
 - A fetch that prunes no longer deletes a remote branch that another program has updated in the meantime.
 - With a `reference-transaction` hook, two branches on the server whose names differ only in capitals no longer stop the whole fetch where capitals do not count: only the name that cannot be kept is left out, and the notice names it. The same with a branch whose name cannot be a file, such as `aux` on Windows.
+- With a `reference-transaction` hook, a fetch that had written every branch when you pressed Cancel said that it was cancelled. It is shown as done now. A pull is still cancelled then, before it changes your branch or a file.
 - In a repository that is set to ignore capitals (`core.ignorecase`), a conflicted file beside another one whose name differs only in capitals is listed once, and changes to the other one are no longer left out without a word: it is named as a file that could not be compared.
 - Adding a submodule in a folder that the repository has in other capitals is refused before anything is downloaded, with the path to use.
 - An interrupted download of a large file could start again from the beginning instead of going on, when another program was being started at the same moment.

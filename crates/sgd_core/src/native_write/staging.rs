@@ -333,6 +333,7 @@ impl<'a> Storing<'a> {
 /// What the attributes of a path say about conversions this engine does not apply, and the settings that decide the
 /// conversions of a file (`native_convert`).
 pub(crate) struct ConversionNames {
+    config: git2::Config,
     attributes: Attributes,
     converter: Result<Converter, String>,
 }
@@ -348,7 +349,8 @@ impl ConversionNames {
         let sources =
             Sources::new(&config, locations.system, locations.xdg, info, workdir.to_path_buf(), IndexFallback::Use)
                 .map_err(|decline| undecided(operation, decline.reason()))?;
-        Ok(ConversionNames { attributes: Attributes::new(sources), converter: Converter::from_config(&config) })
+        let converter = Converter::from_config(&config);
+        Ok(ConversionNames { config, attributes: Attributes::new(sources), converter })
     }
 
     /// The rules of a folder's own `.gitattributes` are read again for the next file below it.
@@ -356,9 +358,11 @@ impl ConversionNames {
         self.attributes.forget(folder);
     }
 
-    /// All attributes of `path`, read the way `git add` reads them.
+    /// All attributes of `path`, read the way `git add` reads them, without a filter that does nothing.
     pub(crate) fn resolved(&self, operation: &str, path: &str, index: &dyn IndexBlobs) -> Result<Resolved> {
-        self.attributes.resolve(path, index).map_err(|decline| undecided(operation, decline.reason()))
+        let resolved = self.attributes.resolve(path, index);
+        let resolved = resolved.map_err(|decline| undecided(operation, decline.reason()))?;
+        Ok(crate::filter_commands::without_idle(&self.config, resolved))
     }
 
     /// The settings that decide the conversions (a value Git would reject, or one not read here, is a refusal).

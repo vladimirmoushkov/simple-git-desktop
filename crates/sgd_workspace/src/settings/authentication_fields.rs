@@ -40,6 +40,8 @@ pub struct AuthenticationFields {
     previous: GitAuthenticationKind,
     key_path: String,
     url: String,
+    /// The address for which the Git settings switch saved sign-ins off (set by the host).
+    asks_for: Option<String>,
     detection_text: Option<String>,
     detection_ok: bool,
     is_detecting: bool,
@@ -68,6 +70,7 @@ impl AuthenticationFields {
             previous: GitAuthenticationKind::GitDefaults,
             key_path: String::new(),
             url: String::new(),
+            asks_for: None,
             detection_text: None,
             detection_ok: false,
             is_detecting: false,
@@ -125,6 +128,14 @@ impl AuthenticationFields {
         }
     }
 
+    /// The address for which the Git settings switch saved sign-ins off, if there is one: "Automatic" uses none there.
+    pub fn set_asks_for(&mut self, url: Option<String>, cx: &mut Context<Self>) {
+        if self.asks_for != url {
+            self.asks_for = url;
+            cx.notify();
+        }
+    }
+
     pub fn is_enabled(&self) -> bool {
         self.is_enabled
     }
@@ -141,6 +152,9 @@ impl AuthenticationFields {
     }
 
     pub fn mode_description(&self) -> &'static str {
+        if self.mode == AuthenticationMode::GIT_DEFAULTS && self.asks_for.as_ref() == Some(&self.url) {
+            return "Uses your SSH configuration, your SSH agent and default keys. Asks when it needs something.";
+        }
         self.mode.description
     }
 

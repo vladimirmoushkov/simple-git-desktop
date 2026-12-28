@@ -1,4 +1,4 @@
-//! One scenario per kind of path or setting the lead's list names, each against Git's command route.
+//! One scenario per kind of path or setting the lead's list names, each against plain Git commands.
 
 use crate::compare::*;
 use crate::support::*;
@@ -636,6 +636,7 @@ fn assume_unchanged_and_skip_worktree() {
 fn files_with_a_filter_or_an_encoding_are_refused_by_name() {
     let rig = Rig::based("sc_filter");
     rig.both(|d| {
+        git_ok(d, &["config", "filter.other.clean", "cat"]);
         write(d, ".gitattributes", "*.big filter=other\n*.enc working-tree-encoding=utf-16\n");
         write(d, "x.big", "pointer\n");
         write(d, "y.enc", "text\n");

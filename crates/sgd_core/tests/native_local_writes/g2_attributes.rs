@@ -51,6 +51,11 @@ fn switch_matches_git(pair: &Pair, what: &str) {
     assert_same(what, pair);
 }
 
+/// A filter that is only named does nothing: the settings have a command for `own`.
+fn own_filter(pair: &Pair) {
+    pair.both(|d| git_ok(d, &["config", "filter.own.clean", "cat"]));
+}
+
 /// A working file Git's checkout sees as filtered: `smudge` upper-cases it, so the oracle shows which rules applied.
 fn upper_case_filter(pair: &Pair) {
     pair.both(|d| {
@@ -65,6 +70,7 @@ fn upper_case_filter(pair: &Pair) {
 fn a_quoted_pattern_with_a_filter_refuses_the_switch() {
     let sb = Sandbox::new("g2_attr_quoted");
     let pair = Pair::new(&sb);
+    own_filter(&pair);
     branch_with(&pair, "\"my file.txt\" filter=own\n", &[("my file.txt", "payload\n")]);
     let reason = switch_refused(&pair);
     assert!(reason.contains("filter") && reason.contains("my file.txt"), "{reason}");
@@ -76,6 +82,7 @@ fn a_filter_in_a_folder_above_the_file_refuses_the_switch_whether_or_not_the_rul
     for rules_change in [false, true] {
         let sb = Sandbox::new("g2_attr_parent");
         let pair = Pair::new(&sb);
+        own_filter(&pair);
         pair.both(|d| {
             if !rules_change {
                 write(d, "sub/.gitattributes", "*.big filter=own\n");
@@ -168,6 +175,7 @@ fn ls_files(dir: &Path) -> String {
 fn a_quoted_pattern_with_a_filter_refuses_staging() {
     let sb = Sandbox::new("g2_attr_stage_quoted");
     let pair = Pair::new(&sb);
+    own_filter(&pair);
     pair.both(|d| {
         write(d, ".gitattributes", "\"my file.txt\" filter=own\n");
         commit_all(d, "rules");

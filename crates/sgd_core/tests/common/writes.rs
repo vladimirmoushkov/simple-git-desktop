@@ -199,7 +199,7 @@ pub fn pointer_here(scene: &Scene) {
     let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{OID}\nsize 4\n");
     sandbox.write(repo, "large.bin", &pointer);
     run(repo, &["add", ".gitattributes", "large.bin"]);
-    run(repo, &["commit", "--quiet", "-m", "a large file"]);
+    formats::git_at(13, repo, &["commit", "--quiet", "-m", "a large file"]);
     let folder = scene.repo.common_directory.join("lfs/objects/2c/8b");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join(OID), "one\n").unwrap();
@@ -250,8 +250,9 @@ pub fn half_made(scene: &Scene) {
     let mut maker = common::command().arg("--version").stdout(std::process::Stdio::null()).spawn().unwrap();
     maker.wait().unwrap();
     let host = native_write::lock_owner::host_name().unwrap();
+    // (with a start time, as the app writes it: the system may have given the number to another process by now)
     let owner =
-        format!("sgd-owner 1\nhost {host}\npid {}\nstart -\nnonce {}\n", maker.id(), "0123456789abcdef".repeat(2));
+        format!("sgd-owner 1\nhost {host}\npid {}\nstart 1\nnonce {}\n", maker.id(), "0123456789abcdef".repeat(2));
     let admin = scene.repo.common_directory.join("worktrees").join("half");
     std::fs::write(admin.join("sgd-making"), format!("{owner}folder {folder}\nbranch refs/heads/half\n")).unwrap();
     std::fs::write(admin.join("locked"), "initializing\n").unwrap();
@@ -348,7 +349,7 @@ pub fn writes() -> Vec<Row> {
         }),
         row("commit", |git, on| git.commit(&on.repo, "a commit", None, None, &Cancel::new())),
         row("commit_as_seen", |git, on| {
-            git.commit_as_seen(&on.repo, "a commit", None, &gits().status(&on.repo)?, None, &Cancel::new()).map(|_| ())
+            git.commit_as_seen(&on.repo, "a commit", None, &seen_status(on), None, &Cancel::new()).map(|_| ())
         }),
         row("switch", |git, on| git.switch(&on.side, "feature/größe", None, &Cancel::new())),
         row("switch_noticing", |git, on| done(git.switch_noticing(&on.side, "feature/größe", None, &Cancel::new()))),
@@ -398,16 +399,16 @@ pub fn writes() -> Vec<Row> {
             done(git.continue_cherry_pick(&on.stopped, None, &Cancel::new()))
         }),
         after(resolved, "continue_cherry_pick_as_seen", |git, on| {
-            let seen = gits().read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
+            let seen = seen_pick(on);
             done(git.continue_cherry_pick_as_seen(&on.stopped, &seen, None, &Cancel::new()))
         }),
         row("skip_cherry_pick", |git, on| done(git.skip_cherry_pick(&on.stopped, None, &Cancel::new()))),
         row("skip_cherry_pick_as_seen", |git, on| {
-            let seen = gits().read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
+            let seen = seen_pick(on);
             done(git.skip_cherry_pick_as_seen(&on.stopped, &seen, None, &Cancel::new()))
         }),
         row("abort_cherry_pick_as_seen", |git, on| {
-            let seen = gits().read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
+            let seen = seen_pick(on);
             done(git.abort_cherry_pick_as_seen(&on.stopped, &seen, None, &Cancel::new()))
         }),
         row("abort_cherry_pick", |git, on| git.abort_cherry_pick(&on.stopped, None, &Cancel::new())),
@@ -529,13 +530,15 @@ pub fn dated() -> Vec<(String, String)> {
     ["GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"].map(|name| (name.to_string(), "1600200000 +0000".to_string())).to_vec()
 }
 
-/// Git without the system file, as the engine it is compared with (`common::native`): Git for Windows has `core.autocrlf` there.
-pub fn gits() -> Git {
-    let mut variables = dated();
-    variables.push(("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()));
-    let git = Git::with_environment(common::git_executable(), variables);
-    git.locations().confirmed();
-    git
+/// The status a person looked at: Git's, which reads the repositories that the engine refuses, too.
+fn seen_status(on: &Scene) -> RepositoryStatus {
+    common::oracle::workspace_status(&on.fixture.repo).expect("the status")
+}
+
+/// The cherry-pick in progress as the app shows it: in a repository that the engine does not read, too.
+pub fn seen_pick(on: &Scene) -> CherryPickState {
+    let shown = common::native([]).read_cherry_pick_for_show(&on.stopped);
+    shown.expect("the state files").expect("a stopped pick")
 }
 
 fn https_remote() -> Remote {

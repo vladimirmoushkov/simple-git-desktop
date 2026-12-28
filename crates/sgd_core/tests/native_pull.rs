@@ -900,7 +900,7 @@ fn a_changed_attribute_file_that_names_a_filter_is_refused_by_name_and_changes_n
         sandbox.write(server, "a.txt", "a changed\n");
         sandbox.commit(server, "two");
     };
-    let pair = pair("pull_ff_filter", on_server, |_| {});
+    let pair = pair("pull_ff_filter", on_server, |clone| drop(run(clone, &["config", "filter.scrub.clean", "cat"])));
     let before =
         (run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours), run(&pair.ours, &["ls-files", "--stage"]));
     let (_, outcome) = engine_pull(&pair.ours);

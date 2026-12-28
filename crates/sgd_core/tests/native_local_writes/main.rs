@@ -10,6 +10,8 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+#[path = "../common/git_does.rs"]
+mod git_does;
 mod support;
 
 mod branches;

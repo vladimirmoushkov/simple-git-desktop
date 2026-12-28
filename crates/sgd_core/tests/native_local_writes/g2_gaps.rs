@@ -10,12 +10,13 @@ fn a_cancel_while_the_announcing_hook_runs_leaves_the_repository_as_it_was() {
     let sb = Sandbox::new("g2_cancel");
     let pair = Pair::new(&sb);
     let beat = sb.path("beat.txt");
-    // the hook announces the ref update before any file changes, and runs until it is killed
+    // the hook announces the ref update before any file changes, and runs until it is killed (or for a minute)
     install_hook(
         &pair.native,
         "reference-transaction",
         &format!(
-            "[ \"$1\" = prepared ] && while true; do echo beat > \"{}\"; sleep 0.2; done\nexit 0",
+            "[ \"$1\" = prepared ] || exit 0\nn=0\n\
+             while [ $n -lt 300 ]; do n=$((n+1)); echo beat > \"{}\"; sleep 0.2; done\nexit 1",
             beat.display().to_string().replace('\\', "/")
         ),
     );

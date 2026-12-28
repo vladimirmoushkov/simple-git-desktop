@@ -3,17 +3,16 @@
 //! of the refusal), the refs, the index with its stages, the files, the reflogs, the state files (`CHERRY_PICK_HEAD`,
 //! `MERGE_MSG`, `AUTO_MERGE`, the `sequencer/` folder) and the commits' bytes must be the same.
 
+use super::git_does::{Plain, Writes};
 use super::support::*;
 use sgd_core::native_write::{CommitRequest, commit as native_commit, set_failpoint};
-use sgd_core::{Cancel, CherryPickOptions, CherryPickResult, Git, Identity};
+use sgd_core::{Cancel, CherryPickOptions, CherryPickResult, CherryPickState, Identity, RepositoryLocation};
 use std::path::Path;
 
-fn oracle(time: i64) -> Git {
+fn oracle(time: i64) -> Plain {
     let mut variables = base_variables();
     variables.extend(dated(time));
-    let git = Git::with_environment(super::common::git_executable(), variables);
-    git.locations().confirmed();
-    git
+    Plain::with(variables)
 }
 
 const STATE: [&str; 8] = [
@@ -60,7 +59,8 @@ fn describe_in(answer: &Answer, with_message: bool, older: Option<&str>) -> Stri
     match answer {
         Ok(result) => format!(
             "ok state={:?} stop={:?} paths={:?} created={:?} message={}",
-            result.state,
+            // (`work` stands for the index and the files in conflict: `assert_same` compares these)
+            result.state.clone().map(|state| CherryPickState { work: None, ..state }),
             result.stop,
             result.conflicted_paths,
             result.created,
@@ -107,10 +107,27 @@ fn same(what: &str, pair: &Pair, oracle: &Answer, native: &Answer, message_when_
         describe_in(native, with_message(native), older),
         "{what}: the answers differ"
     );
+    let state = native.as_ref().ok().and_then(|result| result.state.as_ref());
+    assert!(state.is_none_or(|state| state.work.is_some()), "{what}: no stamp of the work: {state:?}");
+    same_after(what, pair);
+}
+
+/// The commits, the files with the index, and the state files of both, and no lock file of ours.
+fn same_after(what: &str, pair: &Pair) {
     assert_eq!(history_text(&pair.git), history_text(&pair.native), "{what}: the commits differ");
     assert_same(what, pair);
     assert_eq!(state_files(&pair.git), state_files(&pair.native), "{what}: the state files differ");
     assert!(lock_files(&pair.native).is_empty(), "{what}: lock files left: {:?}", lock_files(&pair.native));
+}
+
+/// No cherry-pick is in progress for `step`: Git says so in its words, and the app in its own, before Git would be asked.
+fn both_find_no_pick(what: &str, step: &str, oracle: &Answer, native: &Answer) {
+    let gits = match step {
+        "skip" => "error error: no cherry-pick in progress\nfatal: cherry-pick failed",
+        _ => "error error: no cherry-pick or revert in progress\nfatal: cherry-pick failed",
+    };
+    let answers = [describe(oracle, false), describe(native, false)];
+    assert_eq!(answers, [gits, "error No cherry-pick is in progress."], "{what}: the answers");
 }
 
 fn pick_both(pair: &Pair, ids: &[&str], options: &CherryPickOptions, time: i64) -> (Answer, Answer) {
@@ -123,17 +140,17 @@ fn pick_both(pair: &Pair, ids: &[&str], options: &CherryPickOptions, time: i64) 
 
 fn step_both(pair: &Pair, what: &str, time: i64) -> (Answer, Answer) {
     let cancel = Cancel::new();
-    let call = |git: Git, location| match what {
+    let call = |git: &dyn Writes, location: RepositoryLocation| match what {
         "continue" => git.continue_cherry_pick(&location, None, &cancel),
         _ => git.skip_cherry_pick(&location, None, &cancel),
     };
-    (call(oracle(time), location(&pair.git)), call(native_dated(time), pair.location()))
+    (call(&oracle(time), location(&pair.git)), call(&native_dated(time), pair.location()))
 }
 
 fn abort_both(pair: &Pair, time: i64) -> (anyhow::Result<()>, anyhow::Result<()>) {
     let cancel = Cancel::new();
     (
-        oracle(time).abort_cherry_pick(&location(&pair.git), None, &cancel),
+        oracle(time).abort_cherry_pick_noticing(&location(&pair.git), None, &cancel).map(drop),
         native_dated(time).abort_cherry_pick(&pair.location(), None, &cancel),
     )
 }
@@ -415,8 +432,7 @@ fn several_commits_without_committing_are_staged_one_after_the_other() {
                     });
                     let options = CherryPickOptions { record_origin: origin, no_commit: true, mainline: None };
                     let case = format!("{what}, -x {origin}, {before}, {then}");
-                    // Git itself is asked, not the command route: that takes "no commit was made" for "nothing was done", and
-                    // quits the sequence of a stop
+                    // (a plain `git cherry-pick`, whose stop stays as Git leaves it: nothing quits its sequence)
                     let mut args = vec!["cherry-pick", "--no-commit"];
                     args.extend(origin.then_some("-x"));
                     args.extend(ids);
@@ -736,10 +752,11 @@ fn a_declined_pick_changes_nothing_and_says_what_to_do() {
 fn the_banner_calls_find_no_pick_in_progress_like_git() {
     let sb = Sandbox::new("t5dp_none");
     let pair = history(&sb, false);
-    let (o, n) = step_both(&pair, "continue", T0 + 300);
-    same("continue", &pair, &o, &n, true);
-    let (o, n) = step_both(&pair, "skip", T0 + 300);
-    same("skip", &pair, &o, &n, true);
+    for step in ["continue", "skip"] {
+        let (o, n) = step_both(&pair, step, T0 + 300);
+        both_find_no_pick(step, step, &o, &n);
+        same_after(step, &pair);
+    }
     let (o, n) = abort_both(&pair, T0 + 300);
     let (o, n) = (o.map(|()| ok_result()), n.map(|()| ok_result()));
     same("abort", &pair, &o, &n, true);
@@ -966,8 +983,12 @@ fn a_commit_from_changes_during_a_stopped_pick_is_gits_for_a_single_middle_and_l
         // and what the banner then asks Git: the rest of the sequence goes on, or nothing is in progress
         let (o, n) = step_both(&pair, "continue", T0 + 500);
         let what = format!("{name} then continue");
-        // the success text differs by Git's Date and stat lines (known, the app shows neither)
-        assert_eq!(describe(&o, false), describe(&n, false), "{what}: the answers differ");
+        if name == "middle" {
+            // the success text differs by Git's Date and stat lines (known, the app shows neither)
+            assert_eq!(describe(&o, false), describe(&n, false), "{what}: the answers differ");
+        } else {
+            both_find_no_pick(&what, "continue", &o, &n);
+        }
         assert_eq!(history_text(&pair.git), history_text(&pair.native), "{what}: the commits differ");
         assert_same(&what, &pair);
         assert_eq!(without_editmsg(state_files(&pair.git)), without_editmsg(state_files(&pair.native)), "{what}");
@@ -1072,6 +1093,10 @@ fn an_abort_after_the_person_committed_by_hand_warns_and_ends_the_sequence_like_
 /// Everything that tells two copies apart after a step: the answers, the commits, the files, the state files.
 fn compared(what: &str, pair: &Pair, o: &Answer, n: &Answer) {
     assert_eq!(describe(o, false), describe(n, false), "{what}: the answers differ");
+    compared_after(what, pair);
+}
+
+fn compared_after(what: &str, pair: &Pair) {
     assert_eq!(history_text(&pair.git), history_text(&pair.native), "{what}: the commits differ");
     assert_same(what, pair);
     // (`git commit` leaves its editor template in COMMIT_EDITMSG, the engine's commit the message)
@@ -1300,7 +1325,14 @@ fn a_skip_with_nothing_to_skip_is_gits_answer() {
         commit_in_pick(&pair, T0 + 400);
         let (o, n) = step_both(&pair, "skip", T0 + 500);
         assert!(o.is_err(), "{name}: git has nothing to skip: {o:?}");
-        compared(&format!("{name}: skip after a commit by hand"), &pair, &o, &n);
+        let what = format!("{name}: skip after a commit by hand");
+        match name {
+            "single" => {
+                both_find_no_pick(&what, "skip", &o, &n);
+                compared_after(&what, &pair);
+            }
+            _ => compared(&what, &pair, &o, &n),
+        }
     }
     let sb = Sandbox::new("t5dn_n5_skip_refused");
     let pair = history(&sb, false);
@@ -1503,8 +1535,7 @@ fn a_pick_without_an_identity_stops_where_git_does() {
     });
     let id = git_ok(&pair.git, &["rev-parse", "other"]).trim().to_string();
     let cancel = Cancel::new();
-    let git = Git::with_environment(super::common::git_executable(), base_variables());
-    git.locations().confirmed();
+    let git = Plain::with(base_variables());
     let o =
         git.cherry_pick(&location(&pair.git), std::slice::from_ref(&id), &CherryPickOptions::default(), None, &cancel);
     let n = native().cherry_pick(&pair.location(), &[id], &CherryPickOptions::default(), None, &cancel);
@@ -2061,11 +2092,13 @@ fn a_lock_met_after_the_files_are_written_is_not_called_nothing_changed() {
             let tip = head_id(&pair.native);
             let before = (snapshot(&pair.native), state_files(&pair.native));
             pair.both(|d| write(&git_dir(d), lock, ""));
-            let run = |git: Git, place| match what {
+            let run = |git: &dyn Writes, place: RepositoryLocation| match what {
                 "fast-forward" | "merge" => {
                     git.merge_branch(&place, "main", &tip, "side", None, &Cancel::new()).map(|()| String::new())
                 }
-                "abort" | "aborts" => git.abort_cherry_pick(&place, None, &Cancel::new()).map(|()| String::new()),
+                "abort" | "aborts" => {
+                    git.abort_cherry_pick_noticing(&place, None, &Cancel::new()).map(|_| String::new())
+                }
                 _ => {
                     let ids: Vec<String> =
                         picks.iter().map(|name| git_ok(&pair.git, &["rev-parse", name]).trim().to_string()).collect();
@@ -2075,8 +2108,8 @@ fn a_lock_met_after_the_files_are_written_is_not_called_nothing_changed() {
                     })
                 }
             };
-            let git = run(oracle(T0 + 400), location(&pair.git));
-            let ours = run(native_dated(T0 + 400), pair.location());
+            let git = run(&oracle(T0 + 400), location(&pair.git));
+            let ours = run(&native_dated(T0 + 400), pair.location());
             pair.both(|d| std::fs::remove_file(git_dir(d).join(lock)).unwrap());
             let after = (snapshot(&pair.native), state_files(&pair.native));
             let said = match &ours {

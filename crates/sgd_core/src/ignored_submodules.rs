@@ -113,7 +113,12 @@ pub(crate) fn rule_of(
     config: &Config,
     path: &str,
 ) -> Result<Option<Ignore>, String> {
-    Rules::read(git, location, config, general(config)?)?.of(path.as_bytes())
+    rules(git, location, config)?.of(path.as_bytes())
+}
+
+/// The rules of the checkout, for more than one submodule: `.gitmodules` is read once.
+pub(crate) fn rules(git: &Git, location: &RepositoryLocation, config: &Config) -> Result<Rules, String> {
+    Rules::read(git, location, config, general(config)?)
 }
 
 /// The configuration of the checkout. A handle on the common folder of a linked worktree reads the main worktree's
@@ -129,7 +134,7 @@ pub(crate) fn settings_of(git: &Git, location: &RepositoryLocation, repo: &Repos
 }
 
 /// What decides about more than one submodule.
-struct Rules {
+pub(crate) struct Rules {
     general: Option<Ignore>,
     /// None: no submodule has a name.
     declared: Option<Modules>,
@@ -158,7 +163,7 @@ impl Rules {
         Ok(Rules { general, declared, own })
     }
 
-    fn of(&self, path: &[u8]) -> Result<Option<Ignore>, String> {
+    pub(crate) fn of(&self, path: &[u8]) -> Result<Option<Ignore>, String> {
         let entries = self.declared.iter().flat_map(|modules| &modules.entries);
         let Some(entry) = entries.rev().find(|entry| entry.path.as_deref() == Some(path)) else {
             return Ok(self.general);

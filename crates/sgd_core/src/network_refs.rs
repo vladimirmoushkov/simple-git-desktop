@@ -1202,6 +1202,7 @@ fn write_order(writes: &[(&Update, Change, Option<Oid>)], fetched_order: &[Optio
 }
 
 /// One call that can refuse (`preparing`, `prepared`): a refusal is followed by the `aborted` calls of `then`, in order.
+/// (After a Cancel that came before `preparing` there is nothing to take back: the hook has not heard of the transaction.)
 fn gate(
     hooks: &mut HookSet,
     state: &str,
@@ -1209,6 +1210,9 @@ fn gate(
     then: &[&str],
     cancel: &Cancel,
 ) -> std::result::Result<(), anyhow::Error> {
+    if state == "preparing" {
+        cancel.check()?;
+    }
     announce(hooks, state, lines, Strength::Aborts, cancel).inspect_err(|_| {
         for aborted in then {
             let _ = announce(hooks, "aborted", aborted, Strength::Reports, &Cancel::new());

@@ -146,6 +146,7 @@ fn rows() -> Vec<Row> {
         row!(SshQuestionDialog, Sample("signin-ssh-question"), "answer", "enter", &["Send answer"]),
         row!(CredentialsDialog, Sample("signin-credentials"), "ada\tsecret", "enter", &["Sign in"]),
         row!(CredentialsDialog, Sample("signin-credentials-only-here"), "ada\tsecret", "enter", &["Sign in"]),
+        row!(CredentialsDialog, Sample("signin-credentials-not-saved"), "ada\tsecret", "enter", &["Sign in"]),
         row!(WindowsAccountDialog, Sample("signin-windows-account")),
         row!(CertificateDialog, Sample("signin-certificate")),
         row!(

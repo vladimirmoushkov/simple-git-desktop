@@ -1,7 +1,6 @@
 //! The comparison tests for what lane C builds after its guard module (`create a stash`, `apply a stash`,
-//! `take_conflict_side`): the same calls through the command route (the oracle, `Git::with_environment`) and through
-//! the built-in engine, in two copies of one disposable repository, and the whole Git folder and the working folder
-//! compared after each call (times masked).
+//! `take_conflict_side`): the plain Git commands (`common/git_does.rs`) and the built-in engine, in two copies of one
+//! disposable repository, and the whole Git folder and the working folder compared after each call (times masked).
 //!
 //! A native call that ends in `Unsupported` is never counted as a pass.
 
@@ -9,10 +8,13 @@
 mod common;
 #[path = "t5c_support/dump.rs"]
 mod dump;
+#[path = "common/git_does.rs"]
+mod git_does;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
-use sgd_core::{Cancel, ConflictSide, Git, StashEntry};
+use git_does::{Plain, Writes as _};
+use sgd_core::{Cancel, ConflictSide, StashEntry};
 use std::path::{Path, PathBuf};
 use support::*;
 
@@ -24,10 +26,10 @@ struct Sides {
     native_root: PathBuf,
 }
 
-fn oracle(time: i64) -> Git {
+fn oracle(time: i64) -> Plain {
     let mut variables = base_variables();
     variables.extend(dated(time));
-    Git::with_environment(common::git_executable(), variables)
+    Plain::with(variables)
 }
 
 fn fixture(dir: &Path) {
@@ -158,7 +160,9 @@ fn creating_a_stash_matches_the_command_route() {
     for (label, setup, untracked, message) in changes() {
         let s = sides("stash_create", &*setup);
         let (command, native_git) = (oracle(T0 + 600), native_dated(T0 + 600));
-        let expected = command.stash(&location(&s.command), message, untracked, &Cancel::new()).unwrap();
+        // On purpose: the app takes the spaces off the ends of what a person typed, Git keeps them. So Git gets it without.
+        let without_spaces = message.map(str::trim);
+        let expected = command.stash(&location(&s.command), without_spaces, untracked, &Cancel::new()).unwrap();
         let actual = native_git.stash(&location(&s.native), message, untracked, &Cancel::new());
         let actual = actual.unwrap_or_else(|e| panic!("{label}: {e:#}"));
         if actual != expected {
@@ -180,8 +184,9 @@ fn creating_a_stash_matches_the_command_route() {
     }
 }
 
+/// Git refuses it too, because it cannot write the conflicts as a tree; the app says before that what is in the way.
 #[test]
-fn creating_a_stash_in_the_middle_of_a_merge_is_refused_as_the_command_route_refuses() {
+fn creating_a_stash_in_the_middle_of_a_merge_is_refused_in_the_words_of_the_app_with_nothing_changed() {
     let s = sides("stash_midmerge", &|d| {
         git_ok(d, &["switch", "-q", "-c", "side"]);
         write(d, "a.txt", "side\n");
@@ -191,9 +196,18 @@ fn creating_a_stash_in_the_middle_of_a_merge_is_refused_as_the_command_route_ref
         git_dated_ok(d, T0 + 120, &["commit", "-q", "-am", "main"]);
         let _ = git_try(d, &["merge", "side"]);
     });
-    let expected = oracle(T0 + 600).stash(&location(&s.command), None, false, &Cancel::new()).unwrap_err();
-    let actual = native_dated(T0 + 600).stash(&location(&s.native), None, false, &Cancel::new()).unwrap_err();
-    assert_eq!(format!("{actual:#}"), format!("{expected:#}"));
+    let every_file = |repo: &Path, root: &Path| dump::tree_dump(repo, root, &[]);
+    let state = || (every_file(&s.command, &s.command_root), every_file(&s.native, &s.native_root));
+    let before = state();
+    let git = oracle(T0 + 600).stash(&location(&s.command), None, false, &Cancel::new()).unwrap_err();
+    let git = format!("{git:#}");
+    let of_the_merge = ["could not write index", "a.txt: needs merge"].iter().any(|words| git.contains(words));
+    assert!(of_the_merge, "Git refuses for another reason: {git}");
+    let ours = native_dated(T0 + 600).stash(&location(&s.native), None, false, &Cancel::new()).unwrap_err();
+    assert_eq!(format!("{ours:#}"), "Merge in progress. Finish it before stashing.");
+    let after = state();
+    assert!(after.0 == before.0, "Git's refusal changed something");
+    assert!(after.1 == before.1, "our refusal changed something");
     same_state(&s, "after the refusal");
 }
 
@@ -519,7 +533,7 @@ fn applying_a_stash_matches_the_command_route() {
                     assert_eq!(dump::dump(&s.native, &s.native_root), before, "{label}: the engine changed something");
                     return;
                 }
-                (e, a, _) => panic!("{label}: the command route gave {e:?}, the built-in engine {a:?}"),
+                (e, a, _) => panic!("{label}: Git gave {e:?}, the built-in engine {a:?}"),
             }
             same_state(&s, &format!("after applying a stash ({label})"));
         }));
@@ -785,9 +799,9 @@ fn applying_a_stash_whose_list_changed_is_refused_with_nothing_touched() {
     for dir in [&s.command, &s.native] {
         git_ok(dir, &["stash", "drop", "--quiet", "stash@{0}"]);
     }
-    let expected = oracle(T0 + 700).apply_stash(&location(&s.command), &entry, false, &Cancel::new()).unwrap_err();
+    // (no command of Git is told which list was shown)
     let actual = native_dated(T0 + 700).apply_stash(&location(&s.native), &entry, false, &Cancel::new()).unwrap_err();
-    assert_eq!(format!("{actual:#}"), format!("{expected:#}"));
+    assert_eq!(format!("{actual:#}"), "The stash list changed. Try again.");
     same_state(&s, "after the refusal");
 }
 
@@ -847,7 +861,7 @@ fn taking_a_side_of_a_conflict_matches_the_command_route() {
                     (Ok(()), Ok(())) => {}
                     (Err(e), Err(a)) => assert_eq!(format!("{a:#}"), format!("{e:#}"), "{label} {side:?} {path}"),
                     (e, a) => {
-                        panic!("{label} {side:?} {path}: the command route gave {e:?}, the built-in engine {a:?}")
+                        panic!("{label} {side:?} {path}: Git gave {e:?}, the built-in engine {a:?}")
                     }
                 }
                 same_state(&s, &format!("after taking {side:?} of {path} ({label})"));
@@ -857,13 +871,11 @@ fn taking_a_side_of_a_conflict_matches_the_command_route() {
 }
 
 #[test]
-fn a_path_without_a_conflict_is_refused_as_the_command_route_refuses() {
+fn a_path_without_a_conflict_is_refused_and_nothing_changes() {
     let s = sides("conflict_none", &|d| conflict(d, &|d| write(d, "a.txt", "o\n"), &|d| write(d, "a.txt", "t\n")));
-    let expected =
-        oracle(T0 + 800).take_conflict_side(&location(&s.command), "b.txt", ConflictSide::Ours, &Cancel::new());
     let actual =
         native_dated(T0 + 800).take_conflict_side(&location(&s.native), "b.txt", ConflictSide::Ours, &Cancel::new());
-    assert_eq!(format!("{:#}", actual.unwrap_err()), format!("{:#}", expected.unwrap_err()));
+    assert_eq!(format!("{:#}", actual.unwrap_err()), "b.txt has no conflict to resolve.");
     same_state(&s, "after the refusal");
 }
 

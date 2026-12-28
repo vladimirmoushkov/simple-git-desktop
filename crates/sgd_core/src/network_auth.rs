@@ -360,6 +360,8 @@ pub(crate) struct NetworkSettings {
     session: Mutex<Vec<Typed>>,
     /// Sign-ins typed for one repository, by its key.
     chosen: Mutex<HashMap<String, Chosen>>,
+    /// The repositories (by key) whose remote the person set to "HTTPS account" in the app, with the account.
+    accounts_set: Mutex<BTreeSet<(String, String)>>,
     /// Sign-ins a server rejected in this session (service, sign-in): they are not sent again, and stay where they are
     /// saved until the person decides to remove or replace them.
     rejected: Mutex<Vec<(String, StoredCredential)>>,
@@ -573,10 +575,62 @@ impl NetworkSettings {
             }
     }
 
+    /// Notes whether the person set the remote of the repository `scope` to the account `user` in the app.
+    pub(crate) fn note_account(&self, scope: &Scope, user: Option<String>, is_set: bool) {
+        let Some((key, user)) = scope.keys.first().cloned().zip(user) else { return };
+        let mut all = self.accounts_set.lock().unwrap();
+        if is_set {
+            all.insert((key, user))
+        } else {
+            all.remove(&(key, user))
+        };
+    }
+
+    /// Whether no saved sign-in may be used for `url`, and none saved or removed, because the Git settings switch the
+    /// credential helpers off. What the person told this app about the one repository counts more: that it is kept apart, or
+    /// that its remote signs in with the account the address names. Then only that sign-in is used. Fails for settings that
+    /// Git can't read.
+    pub(crate) fn is_store_off(&self, scope: &Scope, url: &str, username: Option<&str>) -> Result<bool> {
+        if !scope.are_helpers_off(url, username)? {
+            return Ok(false);
+        }
+        let here = scope.at(url);
+        let user = username.map(str::to_string).or_else(|| service_of(url)?.1);
+        let set = here.keys.iter().zip(user).any(|(key, user)| {
+            let all = self.accounts_set.lock().unwrap();
+            // (sent on from http to https, it is still the same remote)
+            all.iter().any(|(known, account)| *account == user && names_of(known).contains(key))
+        });
+        Ok(!here.exclusive && !set)
+    }
+
+    /// Where the answer to a question about `url` is kept, outside a clone.
+    pub(crate) fn place_in(&self, scope: &Scope, url: &str, username: Option<&str>, clone: bool) -> SignInPlace {
+        if self.is_store_off(scope, url, username).unwrap_or(true)
+            && let Some(repository) = scope.key_in_memory(url)
+        {
+            return SignInPlace::NotSaved { repository, clone };
+        }
+        let here = scope.at(url);
+        match here.keys.into_iter().next() {
+            Some(repository) if here.exclusive => SignInPlace::Repository { repository },
+            _ => SignInPlace::Server,
+        }
+    }
+
     /// Whether `credential` is what the store holds for the server of `url` (under either name it is saved by), or, for a
     /// repository kept apart, under one of its keys.
-    pub(crate) fn is_saved_in(&self, scope: &Scope, url: &str, credential: &StoredCredential) -> bool {
+    pub(crate) fn is_saved_in(
+        &self,
+        scope: &Scope,
+        url: &str,
+        username: Option<&str>,
+        credential: &StoredCredential,
+    ) -> bool {
         let Some((service, _)) = service_of(url) else { return false };
+        if self.is_store_off(scope, url, username).unwrap_or(true) {
+            return false;
+        }
         let store = self.store();
         let scope = scope.at(url);
         let bases = if scope.exclusive { scope.keys } else { vec![service] };
@@ -636,8 +690,13 @@ impl NetworkSettings {
         username: Option<&str>,
     ) -> Result<Vec<StoredCredential>, String> {
         let Some((service, url_user)) = service_of(url) else { return Ok(Vec::new()) };
-        let scope = scope.at(url);
         let wanted = username.map(str::to_string).or(url_user);
+        let is_off = self.is_store_off(scope, url, wanted.as_deref()).map_err(|error| format!("{error:#}"))?;
+        let in_memory = is_off.then(|| scope.key_in_memory(url)).flatten();
+        let mut scope = scope.at(url);
+        if let Some(key) = in_memory {
+            scope.keys = vec![key];
+        }
         let mut found: Vec<StoredCredential> = Vec::new();
         let rejected: Vec<StoredCredential> = self
             .rejected
@@ -660,6 +719,9 @@ impl NetworkSettings {
             Some(typed) => Some(typed.username),
             None => wanted,
         };
+        if is_off {
+            return Ok(Vec::new());
+        }
         let mut add = |credential: StoredCredential| {
             if wanted.as_ref().is_none_or(|wanted| *wanted == credential.username)
                 && !found.contains(&credential)
@@ -922,8 +984,10 @@ impl Git {
             network.chosen.lock().unwrap().retain(|_, chosen| !is_refused(&chosen.sign_in));
             return self.set_session_credential(&need.url, username, secret);
         };
-        let others = !need.username_locked && network.knows_another(&service, username);
-        if !(only_here || others || after_a_status || matches!(need.place, SignInPlace::Repository { .. })) {
+        let is_off = matches!(need.place, SignInPlace::NotSaved { .. });
+        let only_here = only_here && !is_off;
+        let others = !is_off && !need.username_locked && network.knows_another(&service, username);
+        if !(only_here || others || after_a_status || is_off || matches!(need.place, SignInPlace::Repository { .. })) {
             network.chosen.lock().unwrap().remove(key);
             return self.type_in(&need.url, username, secret, Some(key.to_string()));
         }
@@ -945,7 +1009,8 @@ impl Git {
     ) -> Result<SaveOutcome> {
         let network = self.network();
         let key = need.place.repository();
-        let in_a_clone = matches!(need.place, SignInPlace::Choice { .. }) || is_about_another_account(need);
+        let in_a_clone = matches!(need.place, SignInPlace::Choice { .. } | SignInPlace::NotSaved { clone: true, .. })
+            || is_about_another_account(need);
         let chosen = key.and_then(|key| {
             let chosen = network.chosen.lock().unwrap();
             chosen.get(key).filter(|chosen| chosen.username() == username).cloned()
@@ -970,7 +1035,8 @@ impl Git {
             network.chosen.lock().unwrap().remove(key);
             return Ok(if save { SaveOutcome::NotFinished } else { SaveOutcome::NotAsked });
         }
-        if !save {
+        // (switched off in the Git settings, nothing is saved whatever was answered)
+        if !save || matches!(need.place, SignInPlace::NotSaved { .. }) {
             return Ok(SaveOutcome::NotAsked);
         }
         let Chosen { sign_in, only_here, .. } = chosen;
@@ -1390,7 +1456,7 @@ mod tests {
             ] {
                 assert_eq!(names(&git, url, wanted), ["bob@corp.example"], "{saved} {url}");
                 let credential = git.network().candidates(url, wanted).unwrap().remove(0);
-                assert!(git.network().is_saved_in(&Scope::default(), url, &credential), "{saved} {url}");
+                assert!(git.network().is_saved_in(&Scope::default(), url, None, &credential), "{saved} {url}");
             }
             git.forget_saved_sign_in("https://host.example/", "bob@corp.example").unwrap();
             assert_eq!(names(&git, "https://host.example/r.git", None), Vec::<String>::new(), "{saved}");
@@ -1661,7 +1727,7 @@ mod tests {
     #[test]
     fn a_connection_that_was_sent_elsewhere_gets_nothing_of_the_repository() {
         let git = engine(holding(&[("https://bob@host.example/a.git", "bob")]));
-        let scope = Scope { keys: vec!["https://host.example/a.git".into()], exclusive: true, preferred: None };
+        let scope = Scope { keys: vec!["https://host.example/a.git".into()], exclusive: true, ..Scope::default() };
         let found = |url: &str| git.network().candidates_in(&scope, url, None).unwrap().len();
         assert_eq!(found("https://host.example/moved.git"), 1);
         assert_eq!(found("https://other.example/a.git"), 0);

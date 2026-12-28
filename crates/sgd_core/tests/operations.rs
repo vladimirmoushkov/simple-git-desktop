@@ -63,7 +63,7 @@ fn repository_with_a_branch(sandbox: &Sandbox) -> PathBuf {
 fn local_writes_run_to_completion_and_report_that_they_cannot_be_cancelled() {
     let sandbox = Sandbox::new("local_writes_run_to_completion_and_report_that_they_cannot_be_cancelled");
     let repo = repository_with_a_branch(&sandbox);
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&repo).unwrap();
     let recorder = Recorder::new();
     let cancel = Cancel::new();
@@ -77,7 +77,7 @@ fn local_writes_run_to_completion_and_report_that_they_cannot_be_cancelled() {
     let reports = recorder.reports();
     assert!(!reports.is_empty(), "a local write reports at least that it started");
     assert!(reports.iter().all(|report| !report.can_cancel), "{reports:?}");
-    assert_eq!(reports[0].phase, Progress::FINISHING);
+    assert_eq!(reports[0].phase, "Updating files");
 }
 
 /// Without a report callback the switch is the plain write: it runs to completion too.
@@ -135,11 +135,11 @@ fn a_merge_with_progress_fast_forwards_and_reports_that_it_cannot_be_cancelled()
 }
 
 #[test]
-fn a_commit_with_progress_commits_and_reports_that_it_cannot_be_cancelled() {
-    let sandbox = Sandbox::new("a_commit_with_progress_commits_and_reports_that_it_cannot_be_cancelled");
+fn a_commit_with_progress_commits_and_offers_no_cancel() {
+    let sandbox = Sandbox::new("a_commit_with_progress_commits_and_offers_no_cancel");
     let repo = sandbox.init("repo");
     sandbox.write(&repo, "a.txt", "a\n");
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&repo).unwrap();
     let status = git.status(&location).unwrap();
     git.stage(&location, &status.changes).unwrap();
@@ -147,7 +147,8 @@ fn a_commit_with_progress_commits_and_reports_that_it_cannot_be_cancelled() {
     git.commit(&location, "First", None, Some(&|progress| recorder.record(progress)), &Cancel::new()).unwrap();
     assert_eq!(run(&repo, &["log", "-1", "--format=%s"]).trim(), "First");
     let reports = recorder.reports();
-    assert!(!reports.is_empty() && reports.iter().all(|report| !report.can_cancel), "{reports:?}");
+    // The built-in engine has nothing to report here: no row, so no Cancel either.
+    assert!(reports.is_empty(), "{reports:?}");
     // A blank message is refused before anything is reported.
     let blank = git.commit(&location, " ", None, Some(&|progress| recorder.record(progress)), &Cancel::new());
     assert!(blank.is_err());
@@ -155,10 +156,10 @@ fn a_commit_with_progress_commits_and_reports_that_it_cannot_be_cancelled() {
 }
 
 #[test]
-fn a_worktree_added_with_progress_exists_and_reports_that_it_cannot_be_cancelled() {
-    let sandbox = Sandbox::new("a_worktree_added_with_progress_exists_and_reports_that_it_cannot_be_cancelled");
+fn a_worktree_added_with_progress_exists_and_offers_no_cancel() {
+    let sandbox = Sandbox::new("a_worktree_added_with_progress_exists_and_offers_no_cancel");
     let repo = repository_with_a_branch(&sandbox);
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&repo).unwrap();
     let linked = sandbox.path(&["linked"]);
     let recorder = Recorder::new();
@@ -174,11 +175,13 @@ fn a_worktree_added_with_progress_exists_and_reports_that_it_cannot_be_cancelled
     assert!(linked.join("f").join("1.txt").is_file());
     assert_eq!(run(&linked, &["branch", "--show-current"]).trim(), "feature");
     let reports = recorder.reports();
-    assert!(!reports.is_empty() && reports.iter().all(|report| !report.can_cancel), "{reports:?}");
+    // The built-in engine has nothing to report here: no row, so no Cancel either.
+    assert!(reports.is_empty(), "{reports:?}");
 }
 
-fn a_failing_hook(name: &str, with_progress: bool) {
-    let sandbox = Sandbox::new(name);
+#[test]
+fn a_hook_that_fails_the_commit_surfaces_gits_message_and_leaves_no_lock() {
+    let sandbox = Sandbox::new("a_hook_that_fails_the_commit_surfaces_gits_message_and_leaves_no_lock");
     let repo = sandbox.init("repo");
     sandbox.write(
         &repo,
@@ -197,38 +200,24 @@ exit 1
         &repo, "a.txt", "a
 ",
     );
-    // (command route: it reports progress for a commit in its own words; goes with it)
-    let git = if with_progress { common::git() } else { common::native([]) };
+    let git = common::native([]);
     let location = git.open(&repo).unwrap();
     let status = git.status(&location).unwrap();
     git.stage(&location, &status.changes).unwrap();
-    let recorder = Recorder::new();
-    let report = |progress: Progress| recorder.record(progress);
-    let error = git
-        .commit(&location, "blocked", None, with_progress.then_some(&report as &dyn Fn(Progress)), &Cancel::new())
-        .unwrap_err();
+    let error = git.commit(&location, "blocked", None, None, &Cancel::new()).unwrap_err();
     assert!(error.to_string().contains("refused by the hook"), "{error}");
     assert!(!repo.join(".git").join("index.lock").exists());
     assert_eq!(git.resolve_tip(&location).unwrap(), None);
-    assert_eq!(!recorder.reports().is_empty(), with_progress);
 }
 
-#[test]
-fn a_hook_that_fails_the_commit_surfaces_gits_message_and_leaves_no_lock() {
-    a_failing_hook("a_hook_that_fails_the_commit_surfaces_gits_message_and_leaves_no_lock", false);
-}
-
-#[test]
-fn a_hook_that_fails_a_commit_with_progress_surfaces_gits_message_too() {
-    a_failing_hook("a_hook_that_fails_a_commit_with_progress_surfaces_gits_message_too", true);
-}
-
-/// A hook script that says it started (a file next to the repository) and holds the write lock until `release` exists.
+/// A hook script that says it started (a file next to the repository) and holds the write lock until `release` exists. (It
+/// refuses after a minute without one.)
 fn blocking_hook(sandbox: &Sandbox, repo: &Path) {
     sandbox.write(
         repo,
         ".git/hooks/pre-commit",
-        "#!/bin/sh\ntouch ../hook-started\nwhile [ ! -f ../hook-release ]; do sleep 0.05; done\nexit 0\n",
+        "#!/bin/sh\ntouch ../hook-started\nn=0\nwhile [ ! -f ../hook-release ]; do\n  \
+         n=$((n+1)); [ $n -le 1200 ] || exit 1\n  sleep 0.05\ndone\nexit 0\n",
     );
     #[cfg(unix)]
     {
@@ -261,6 +250,7 @@ fn a_write_behind_another_reports_waiting_then_runs_to_completion() {
     let recorder = Recorder::new();
     let release = sandbox.path(&["hook-release"]);
     std::thread::scope(|scope| {
+        let _release = common::AtTheEnd(|| drop(std::fs::write(&release, "")));
         let holder = scope.spawn(|| git.commit(&location, "held up", None, None, &Cancel::new()));
         wait_for("the hook to start", || sandbox.path(&["hook-started"]).exists());
         let waiter =
@@ -294,6 +284,7 @@ fn cancelling_a_local_write_that_waits_leaves_the_repository_alone() {
     let waiting = Cancel::new();
     let release = sandbox.path(&["hook-release"]);
     std::thread::scope(|scope| {
+        let _release = common::AtTheEnd(|| drop(std::fs::write(&release, "")));
         let holder = scope.spawn(|| git.commit(&location, "held up", None, None, &Cancel::new()));
         wait_for("the hook to start", || sandbox.path(&["hook-started"]).exists());
         let waiter =

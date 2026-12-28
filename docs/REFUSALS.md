@@ -20,10 +20,10 @@ The LFS rows were run with git-lfs 3.0.2 (`git lfs install --local`); an LFS lan
 
 | Action | Condition | Reason shown | Where | BUILD004 | Why that common | Test | Allowed |
 |---|---|---|---|---|---|---|---|
-| Stage a changed file with another `filter` than Git LFS's or a `working-tree-encoding` (LFS files are staged since 2026-12-25); its unstaged diff | The file itself | "Git runs the “own” filter on x (a clean filter), which this engine does not do yet" | native_write/staging.rs:293, native_convert.rs:87 | works | LFS repositories | run: a probe with real git-lfs; native_staging `files_with_a_filter_or_an_encoding_are_refused_by_name` | no |
-| Stash | A changed or new file with another filter than Git LFS's, or with a `working-tree-encoding`. (Git LFS files go into the stash since 2026-12-25) | "1 path has a filter or working-tree-encoding attribute (...), which is not applied here: x" | native_write/guards.rs | works | own filters | native_lfs_stash `what_is_not_followed_is_refused_by_name` | no |
-| Switch, merge, fast-forward, cherry-pick, add worktree | They would **write** such a file | the same | guards.rs:612, 681, native_worktrees.rs:765 | works | LFS repositories | run: probe with real git-lfs (switch, fast-forward, cherry-pick) | no |
-| Stash | A filter **not** named lfs whose file's stat data are settled or touched, although unchanged | "x could not be read (the filter "own" converts it, which only Git applies)" | stash path | works | own clean/smudge filters | run: probe with a `cat` filter | no |
+| Stage a changed file with another `filter` than Git LFS's that the settings have a command for (`filter.<name>.clean`, `smudge`, `process`, or `required`), or a `working-tree-encoding` (LFS files are staged since 2026-12-25); its unstaged diff | The file itself | "Git runs the “own” filter on x (a clean filter), which this engine does not do yet" | native_write/staging.rs:293, native_convert.rs:87 | works | LFS repositories | run: a probe with real git-lfs; native_staging `files_with_a_filter_or_an_encoding_are_refused_by_name` | no |
+| Stash | A changed or new file with such a filter, or with a `working-tree-encoding`. (Git LFS files go into the stash since 2026-12-25) | "1 path has a filter or working-tree-encoding attribute (...), which is not applied here: x" | native_write/guards.rs | works | own filters | native_lfs_stash `what_is_not_followed_is_refused_by_name` | no |
+| Switch, merge, fast-forward, cherry-pick, add worktree | They would **write** such a file, or the move changes a `.gitattributes` that names such a filter | the same | guards.rs:612, 681, native_worktrees.rs:765 | works | LFS repositories | run: probe with real git-lfs (switch, fast-forward, cherry-pick) | no |
+| Stash | Such a filter, whose file's stat data are settled or touched, although unchanged | "x could not be read (the filter "own" converts it, which only Git applies)" | stash path | works | own clean/smudge filters | run: probe with a `cat` filter | no |
 | Stash | A `.gitattributes` is deleted in the same step, and its `ident` rule would take what stood in `$Id: … $` out of a changed file | "Your local changes to the following files would be overwritten by stash: x" (each file is named) | stash path, the check that nothing is lost | not looked at | rare | native_stash_push.rs, `a_deleted_attributes_file_is_read_as_git_reads_it` | no |
 
 Run with real git-lfs 3.0.2 and **not** refused: status, stage, unstage and commit of other files, commit of an LFS file
@@ -64,6 +64,7 @@ and touched time stamps).
 | Removing a submodule | Its `.git` is a folder of its own | "... has its repository in its own folder ... Move the folder ... to a place outside this repository" | submodule_remove.rs `own_repository` | moves it into .git/modules first | old or hand-made submodules | native_submodule_remove `a_repository_in_the_submodules_own_folder_is_never_deleted` | no |
 | Switch, merge, pick, their abort, pull, undo, submodule update | Sparse checkout (for an update that of the submodule): a link stands in the place of a folder outside, and something behind it has the name of a left-out file | "the link '...' stands in the place of a folder outside the sparse checkout" | native_write/sparse_move.rs `refuse_names_behind_a_link` | works, and shows the file as deleted | rare | native_sparse_writes `an_undo_refuses_a_link_that_hides_a_left_out_file` | no |
 | Merge, pick, applying a stash | Sparse checkout: a file outside is on the disk all the same, clean, and would come into conflict | "... it would be in conflict: Git would take the file away and leave the conflict without one" | native_write/sparse_move.rs `refuse_conflicts_without_a_file` | leaves the conflict without a file | rare | native_sparse_writes `generated_merges_end_as_gits_or_lose_nothing` | no |
+| Take a side of a conflict | The file is one of Git LFS by the rules of now, and one of its versions is no pointer: the rule came with one of the two branches | "1 path has a filter or working-tree-encoding attribute (Git LFS, ...), which is not applied here: x" | native_conflict_side.rs | works | teams that begin with Git LFS | native_filters `the_filter_of_git_lfs_is_done_as_by_git` | no |
 | Stage | Sparse checkout: a file outside that is not in conflict, or a conflict there with a link in the place of its folder | Git's list of the paths left alone; "the link '...' stands in the place of a folder outside the sparse checkout" | native_write/staging.rs `Outside`, `behind_a_link` | refuses too | monorepos | native_staging `sparse`, native_sparse_writes `a_conflict_outside_marked_as_resolved_ends_as_gits_with_sparse` | no |
 | Stash | Sparse checkout with `sparse.expectFilesOutsideOfPatterns`: a file inside is marked as left out and is there all the same | "'...' is marked as left out (skip-worktree), and it is there, so its changes would not be in the stash" | native_stash_push.rs `push` | writes HEAD's version over it | rare | native_sparse_writes `a_stash_that_would_write_over_an_unseen_file_is_refused` | no |
 | Undo | Sparse checkout with `sparse.expectFilesOutsideOfPatterns`: a left-out file that the commit changed is on the disk | "... and Git does not undo that either" | native_write/rewrite.rs `SparseUndo::plan` | refuses too | rare | native_sparse_writes `an_undo_ends_as_gits` | no |
@@ -80,7 +81,7 @@ refusal was made to happen by this survey (on 89112344) and the repository was u
 
 | Refusal | Decided | What it would take | Run |
 |---|---|---|---|
-| Own filters (Git LFS files are followed since 2026-12-25) | decision 5 | a program of the person's: needs the owner | yes |
+| Own filters with a command in the settings (one that is only named in `.gitattributes` is none, as with Git: `native_filters`) | decision 5 | a program of the person's: needs the owner | yes |
 | SSH program's questions | the owner allows the person's `ssh` (2026-12-23) | done: they come in a dialog (native_ssh_program `questions_reach_the_app_and_only_the_persons_answer_goes_back`); an old `ssh` on Windows has a row above | yes (test) |
 | `rerere` | since 2026-12-28 it stops nothing: a conflict is written without it, and that is said (ARCHITECTURE.md) | using and recording resolutions: not sized | yes (test) |
 | Other merge settings | no decision found | not sized | yes |
@@ -175,7 +176,7 @@ test found.
   its own folder; nothing that is done with the checkout looks into it (`native_bare_inside`).
 - Credential helpers are not run; only what Git Credential Manager keeps in the system's store is read (network_auth.rs:4),
   and with it that of `wincred` on Windows. The person is asked to sign in instead, and the first question of a clone says so
-  when the Git settings name another helper.
+  when the Git settings name another helper. An empty `credential.helper` is followed: no saved sign-in is used or saved.
 
 ## What this table does not cover
 

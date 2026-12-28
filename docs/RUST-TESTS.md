@@ -4,7 +4,7 @@ Every C# test of `tests/SimpleGit.Core.Tests` and `tests/SimpleGit.Workspace.Tes
 
 Both test projects use the same Git discipline as the Rust ones: real Git in disposable repositories, a private Git configuration, no network. The C# `Theory` cases are Rust loops over the same cases inside one test (the literal arguments of every C# theory case were checked against the Rust source).
 
-Totals: 524 C# tests. Not ported: 4 (listed below, each with its reason). Everything else has at least one Rust counterpart.
+Totals: 524 C# tests. Not ported: 4 (listed below, each with its reason). Gone with what they tested: 5, marked **gone** in their row, and `AuthenticationSimulationTests`. Everything else has at least one Rust counterpart. That each Rust test named here is in the file given is checked by `sgd_core/tests/shell_git_lint.rs::every_test_that_the_list_names_is_there`.
 
 Not ported:
 - `HelperTests.Cancelled_requests_never_leave_bytes_for_the_next_request`
@@ -25,9 +25,9 @@ Not ported:
 | `Skip_drops_the_stopped_commit_and_picks_the_rest` | `sgd_core/tests/cherry_pick.rs::skip_drops_the_stopped_commit_and_picks_the_rest` |
 | `Abort_returns_the_branch_to_where_it_was` | `sgd_core/tests/cherry_pick.rs::abort_returns_the_branch_to_where_it_was` |
 | `A_commit_whose_change_is_already_there_stops_as_empty_and_skip_goes_on` | `sgd_core/tests/cherry_pick.rs::a_commit_whose_change_is_already_there_stops_as_empty_and_skip_goes_on` |
-| `A_merge_commit_is_applied_against_the_chosen_parent_also_beside_an_ordinary_commit` | `sgd_core/tests/cherry_pick.rs::a_merge_commit_is_applied_against_the_chosen_parent_also_beside_an_ordinary_commit` |
+| `A_merge_commit_is_applied_against_the_chosen_parent_also_beside_an_ordinary_commit` | `sgd_core/tests/cherry_pick.rs::a_merge_commit_is_applied_against_the_chosen_parent_and_refused_beside_another` (the built-in engine picks a merge commit on its own only) |
 | `A_merge_commit_without_a_parent_is_refused_and_leaves_nothing_in_progress` | `sgd_core/tests/cherry_pick.rs::a_merge_commit_without_a_parent_is_refused_and_leaves_nothing_in_progress` |
-| `A_sequence_that_stops_before_a_merge_without_a_parent_is_read_as_in_progress_and_skip_goes_on` | `sgd_core/tests/cherry_pick.rs::a_sequence_that_stops_before_a_merge_without_a_parent_is_read_as_in_progress_and_skip_goes_on` |
+| `A_sequence_that_stops_before_a_merge_without_a_parent_is_read_as_in_progress_and_skip_goes_on` | `sgd_core/tests/cherry_pick.rs::a_merge_commit_without_a_parent_is_refused_and_leaves_nothing_in_progress` (no such sequence is begun) |
 | `Staged_changes_refuse_the_start_and_stay_as_they_were` | `sgd_core/tests/cherry_pick.rs::staged_changes_refuse_the_start_and_stay_as_they_were` |
 | `An_untracked_file_in_the_way_refuses_the_start_and_names_it` | `sgd_core/tests/cherry_pick.rs::an_untracked_file_in_the_way_refuses_the_start_and_names_it` |
 | `A_cherry_pick_started_in_a_terminal_is_read_from_its_state_files` | `sgd_core/tests/cherry_pick.rs::a_cherry_pick_started_in_a_terminal_is_read_from_its_state_files` |
@@ -41,7 +41,7 @@ Not ported:
 | C# test | Rust test |
 | --- | --- |
 | `File_lists_match_git_for_every_commit_and_parent` | `sgd_core/tests/commit_read_equivalence.rs::file_lists_match_git_for_every_commit_and_parent` |
-| `Porcelain_only_settings_send_parent_comparisons_to_the_command_line` | `sgd_core/tests/commit_read_equivalence.rs::porcelain_only_settings_send_parent_comparisons_to_the_command_line` |
+| `Porcelain_only_settings_send_parent_comparisons_to_the_command_line` | `sgd_core/tests/commit_read_equivalence.rs::diff_relative_changes_no_file_list_and_needs_no_command_line` |
 | `Syntax_sources_match_cat_file_for_every_kind_and_side` | `sgd_core/tests/commit_read_equivalence.rs::syntax_sources_match_cat_file_for_every_kind_and_side` |
 
 ## GitLocationsCacheTests (Core tests, `GitLocationsCacheTests.cs`)
@@ -56,10 +56,10 @@ Not ported:
 
 | C# test | Rust test |
 | --- | --- |
-| `Cancelled_requests_never_leave_bytes_for_the_next_request` | **not ported**: C# only: the long-lived `git cat-file --batch` helper whose byte stream a cancelled request could corrupt is replaced by in-process blob reads in Rust (see the header of `sgd_core/tests/helpers.rs`); the one Rust helper, `diff-tree --stdin`, is covered by `helpers_stop_on_close_and_drop_and_never_lock_the_index`. |
-| `Helpers_stop_on_close_and_dispose_and_never_lock_the_index` | `sgd_core/tests/helpers.rs::helpers_stop_on_close_and_drop_and_never_lock_the_index` |
-| `A_write_through_the_library_releases_helpers_first` | `sgd_core/tests/helpers.rs::a_write_through_the_library_releases_helpers_first` |
-| `Removing_a_worktree_finishes_while_a_reader_still_holds_its_entry` | `sgd_core/tests/helpers.rs::removing_a_worktree_finishes_while_a_reader_still_holds_its_entry` |
+| `Cancelled_requests_never_leave_bytes_for_the_next_request` | **not ported**: C# only: the long-lived `git cat-file --batch` helper whose byte stream a cancelled request could corrupt is replaced by in-process blob reads in Rust. |
+| `Helpers_stop_on_close_and_dispose_and_never_lock_the_index` | **gone**: the app has no helper process. |
+| `A_write_through_the_library_releases_helpers_first` | `sgd_core/tests/writes.rs::worktrees_add_lock_move_and_remove` (no helper process; what the engine has read of a worktree does not stop its removal) |
+| `Removing_a_worktree_finishes_while_a_reader_still_holds_its_entry` | `sgd_core/tests/native_worktree_remove.rs::a_removal_that_fails_at_any_step_loses_nothing_and_can_be_finished`<br>`sgd_core/tests/native_worktree_remove.rs::a_file_held_open_by_another_program_stops_the_removal_before_anything_is_deleted`<br>`sgd_core/tests/native_worktree_remove.rs::a_main_a_missing_and_a_locked_worktree_are_refused_as_git_refuses_them` |
 
 ## HistoryTests (Core tests, `HistoryTests.cs`)
 
@@ -97,10 +97,10 @@ Not ported:
 | C# test | Rust test |
 | --- | --- |
 | `Progress_lines_are_parsed` | `sgd_core/src/progress.rs::progress_lines_are_parsed` |
-| `Cancelling_a_fetch_while_receiving_leaves_the_repository_unchanged_and_usable` | `sgd_core/tests/transfers.rs::cancelling_a_fetch_while_receiving_leaves_the_repository_unchanged_and_usable` |
-| `Cancelling_a_push_while_writing_leaves_both_repositories_unchanged_and_usable` | `sgd_core/tests/transfers.rs::cancelling_a_push_while_writing_leaves_both_repositories_unchanged_and_usable` |
+| `Cancelling_a_fetch_while_receiving_leaves_the_repository_unchanged_and_usable` | `sgd_core/tests/network_native.rs::a_cancelled_fetch_changes_no_reference_and_no_pack`<br>`sgd_core/tests/native_transport.rs::a_fetch_cancelled_during_the_pack_leaves_no_reference_and_no_pack` |
+| `Cancelling_a_push_while_writing_leaves_both_repositories_unchanged_and_usable` | `sgd_core/tests/native_push_into_folder.rs::a_cancelled_push_did_nothing_or_all` |
 | `Remote_rewrite_keeps_its_lease_and_can_be_cancelled_while_writing` | `sgd_core/tests/transfers.rs::remote_rewrite_keeps_its_lease_and_can_be_cancelled_while_writing` |
-| `A_cancellation_during_local_reference_updates_is_ignored_and_the_fetch_completes` | `sgd_core/tests/transfers.rs::a_cancellation_during_local_reference_updates_is_ignored_and_the_fetch_completes` |
+| `A_cancellation_during_local_reference_updates_is_ignored_and_the_fetch_completes` | `sgd_core/tests/transfers.rs::a_cancel_during_the_reference_updates_stops_all_of_them_or_none` |
 | `Cancelling_a_clone_removes_the_new_directory` | `sgd_core/tests/transfers.rs::cancelling_a_clone_removes_the_new_directory` |
 | `Local_writes_run_to_completion_and_report_that_they_cannot_be_cancelled` | `sgd_core/tests/operations.rs::local_writes_run_to_completion_and_report_that_they_cannot_be_cancelled`<br>`sgd_core/tests/transfers.rs::local_writes_run_to_completion_and_report_that_they_cannot_be_cancelled` |
 
@@ -109,7 +109,7 @@ Not ported:
 | C# test | Rust test |
 | --- | --- |
 | `Commit_and_worktree_patches_match_git_for_special_cases` | `sgd_core/tests/patch_equivalence.rs::commit_and_worktree_patches_match_git_for_special_cases` |
-| `Patch_read_options_deliver_complete_lines_and_carriage_returns_on_both_routes` | `sgd_core/tests/patch_equivalence.rs::complete_patches_keep_long_lines_and_carriage_returns_on_both_routes` |
+| `Patch_read_options_deliver_complete_lines_and_carriage_returns_on_both_routes` | `sgd_core/tests/patch_equivalence.rs::complete_patches_keep_long_lines_and_carriage_returns` |
 | `Index_abbreviations_follow_the_object_count_and_stay_unique` | `sgd_core/tests/patch_equivalence.rs::index_abbreviations_follow_the_object_count_and_stay_unique` |
 | `Fixture_history_patches_match_git` | `sgd_core/tests/patch_equivalence.rs::fixture_history_patches_match_git_medium`<br>`sgd_core/tests/patch_equivalence.rs::fixture_history_patches_match_git_large` |
 
@@ -119,7 +119,7 @@ Not ported:
 | --- | --- |
 | `The_stash_list_read_in_process_equals_gits` | `sgd_core/tests/refresh_read.rs::the_stash_list_read_in_process_equals_gits` |
 | `Packed_references_and_an_empty_list_match_git` | `sgd_core/tests/refresh_read.rs::packed_references_and_an_empty_list_match_git` |
-| `Replace_references_leave_the_stash_list_to_git` | `sgd_core/tests/refresh_read.rs::replace_references_leave_the_stash_list_to_git` |
+| `Replace_references_leave_the_stash_list_to_git` | `sgd_core/tests/native_replaced_absent.rs::a_replacement_of_an_object_that_is_here_is_refused` (the stash list is one of the reads) |
 | `The_configured_author_is_read_once_while_the_configuration_is_unchanged` | `sgd_core/tests/refresh_read.rs::the_configured_author_is_read_once_while_the_configuration_is_unchanged` |
 | `An_onbranch_include_is_read_again_after_a_branch_switch` | `sgd_core/tests/refresh_read.rs::an_onbranch_include_is_read_again_after_a_branch_switch` |
 
@@ -145,8 +145,8 @@ Not ported:
 | `Without_a_file_monitor_only_the_untracked_cache_is_turned_on` | `sgd_core/tests/speed_up.rs::without_a_file_monitor_on_linux_only_the_untracked_cache_is_turned_on`<br>`sgd_core/tests/speed_up.rs::without_a_file_monitor_on_old_git_only_the_untracked_cache_is_turned_on`<br>`sgd_core/tests/speed_up.rs::without_a_file_monitor_in_a_build_without_the_daemon_only_the_untracked_cache_is_turned_on` |
 | `On_a_network_drive_the_file_monitor_is_skipped_and_the_untracked_cache_follows_Gits_test` | `sgd_core/tests/speed_up.rs::on_a_network_drive_the_file_monitor_is_skipped_and_the_untracked_cache_follows_gits_test` |
 | `A_file_monitor_hook_the_user_configured_is_kept` | `sgd_core/tests/speed_up.rs::a_file_monitor_hook_the_user_configured_is_kept` |
-| `A_worktree_whose_file_monitor_runs_can_be_deleted` | `sgd_core/tests/speed_up.rs::a_worktree_whose_file_monitor_runs_can_be_deleted` |
-| `A_worktree_whose_file_monitor_runs_can_be_moved_and_its_daemon_is_stopped_first` | `sgd_core/tests/speed_up.rs::a_worktree_whose_file_monitor_runs_can_be_moved_and_its_daemon_is_stopped_first` |
+| `A_worktree_whose_file_monitor_runs_can_be_deleted` | `sgd_core/tests/native_file_monitor.rs::a_worktree_that_gits_file_monitor_watches_is_deleted_whole` |
+| `A_worktree_whose_file_monitor_runs_can_be_moved_and_its_daemon_is_stopped_first` | `sgd_core/tests/native_file_monitor.rs::a_worktree_that_gits_file_monitor_watches_is_moved_whole_and_git_sees_the_next_edit` |
 | `A_commit_that_waits_behind_a_speed_up_is_counted_until_the_speed_up_ends` | `sgd_core/tests/speed_up.rs::a_commit_that_waits_behind_a_speed_up_is_counted_until_the_speed_up_ends` |
 | `Stopping_a_file_monitor_that_does_not_run_is_quiet` | `sgd_core/tests/speed_up.rs::stopping_a_file_monitor_that_does_not_run_is_quiet` |
 
@@ -160,7 +160,7 @@ Not ported:
 | `An_untracked_only_stash_lists_its_files_as_added_and_compares_them` | `sgd_core/tests/stash.rs::an_untracked_only_stash_lists_its_files_as_added_and_compares_them` |
 | `Stash_files_combine_tracked_changes_and_untracked_files_and_compare_against_the_base` | `sgd_core/tests/stash.rs::stash_files_combine_tracked_changes_and_untracked_files_and_compare_against_the_base` |
 | `Apply_restores_staged_and_unstaged_changes_and_keeps_the_stash` | `sgd_core/tests/stash.rs::apply_restores_staged_and_unstaged_changes_and_keeps_the_stash` |
-| `Apply_without_the_staged_state_when_Git_cannot_restore_the_index` | `sgd_core/tests/stash.rs::apply_without_the_staged_state_when_git_cannot_restore_the_index` |
+| `Apply_without_the_staged_state_when_Git_cannot_restore_the_index` | `sgd_core/tests/stash.rs::a_staged_change_over_a_change_in_head_is_refused_by_name_with_nothing_changed` |
 | `A_conflict_is_reported_with_its_paths_and_keeps_the_stash` | `sgd_core/tests/stash.rs::a_conflict_is_reported_with_its_paths_and_keeps_the_stash` |
 | `Local_changes_in_the_way_are_an_error_and_change_nothing` | `sgd_core/tests/stash.rs::local_changes_in_the_way_are_an_error_and_change_nothing` |
 | `A_changed_stash_list_is_refused_by_commit_id` | `sgd_core/tests/stash.rs::a_changed_stash_list_is_refused_by_commit_id` |
@@ -175,9 +175,9 @@ Not ported:
 | --- | --- |
 | `Ordinary_changes_match_git` | `sgd_core/tests/status_equivalence.rs::ordinary_changes_match_git_without_autocrlf`<br>`sgd_core/tests/status_equivalence.rs::ordinary_changes_match_git_with_autocrlf` |
 | `Upstream_tracking_and_detached_head_match_git` | `sgd_core/tests/status_equivalence.rs::upstream_tracking_and_detached_head_match_git` |
-| `Declines_rather_than_differs_for_renames_attributes_and_new_index_formats` | `sgd_core/tests/status_equivalence.rs::declines_rather_than_differs_for_renames_attributes_and_new_index_formats` |
+| `Declines_rather_than_differs_for_renames_attributes_and_new_index_formats` | `sgd_core/tests/native_status_wave2.rs::staged_renames_pair_the_way_git_pairs_them`<br>`sgd_core/tests/native_status_g2.rs::d2_an_attribute_rule_concerns_the_files_it_matches`<br>`sgd_core/tests/native_status_g2.rs::d5_an_intent_to_add_entry_is_refused_for_that_file_only`<br>`sgd_core/tests/native_status_wave2.rs::big_and_version_4_indexes_match_git` |
 | `Linked_worktrees_use_git_because_libgit2_misses_their_repository_configuration` | `sgd_core/tests/status_equivalence.rs::linked_worktrees_match_git` |
-| `Route_choice_follows_the_index_header` | `sgd_core/tests/status_equivalence.rs::route_choice_follows_the_index_header` |
+| `Route_choice_follows_the_index_header` | `sgd_core/tests/native_status_wave2.rs::big_and_version_4_indexes_match_git` (there is no choice: the built-in engine reads an index of any size) |
 
 ## SubmoduleRepositoryTests (Core tests, `SubmoduleRepositoryTests.cs`)
 
@@ -244,14 +244,14 @@ Not ported any more: they drove a command Git with a fake `ssh` or `plink` and a
 
 | C# test | Rust test |
 | --- | --- |
-| `Modes_are_offered_per_os_with_pageant_on_windows_only` | `sgd_workspace/src/settings/authentication_tests.rs::modes_are_offered_per_os_with_pageant_on_windows_only` |
-| `Each_mode_maps_to_git_arguments_and_environment` | `sgd_workspace/src/settings/authentication_tests.rs::each_mode_maps_to_git_arguments_and_environment` |
-| `Host_key_verification_is_never_turned_off` | `sgd_workspace/src/settings/authentication_tests.rs::host_key_verification_is_never_turned_off` |
-| `Paths_with_quotes_are_shell_safe` | `sgd_workspace/src/settings/authentication_tests.rs::paths_with_quotes_are_shell_safe` |
-| `Validation_matches_core_and_the_url` | `sgd_workspace/src/settings/authentication_tests.rs::validation_matches_core_and_the_url` |
+| `Modes_are_offered_per_os_with_pageant_on_windows_only` | `sgd_workspace/src/settings/authentication_tests.rs::the_same_four_modes_are_offered_on_every_os` (Pageant is one of the agents) |
+| `Each_mode_maps_to_git_arguments_and_environment` | `sgd_core/src/network_ssh_choice.rs::a_profile_names_its_client_with_its_options` (the options of a client program; Git gets none) |
+| `Host_key_verification_is_never_turned_off` | `sgd_core/src/network_ssh_choice.rs::a_profile_names_its_client_with_its_options`<br>`sgd_core/tests/native_transport.rs::ssh_asks_before_trusting_a_new_host_key_and_never_writes_known_hosts_by_itself`<br>`sgd_core/tests/native_transport.rs::ssh_refuses_a_changed_or_revoked_host_key` |
+| `Paths_with_quotes_are_shell_safe` | `sgd_core/src/network_ssh_choice.rs::a_profile_names_its_client_with_its_options` (the client of a mode starts without a shell) |
+| `Validation_matches_core_and_the_url` | `sgd_workspace/src/settings/authentication_tests.rs::validation_matches_the_mode_and_the_url` |
 | `Ssh_urls` | `sgd_workspace/src/settings/authentication_tests.rs::ssh_urls` |
-| `Core_runs_every_mode_itself_except_Pageant_outside_Windows` | `sgd_workspace/src/settings/authentication_tests.rs::core_runs_every_mode_itself_except_pageant_outside_windows` |
-| `Saved_modes_follow_r32_rules` | `sgd_workspace/src/settings/authentication_tests.rs::saved_modes_follow_r32_rules` |
+| `Core_runs_every_mode_itself_except_Pageant_outside_Windows` | `sgd_workspace/src/settings/authentication_tests.rs::the_same_four_modes_are_offered_on_every_os` (a saved Pageant mode is the agent mode on every system) |
+| `Saved_modes_follow_r32_rules` | `sgd_workspace/src/settings/authentication_tests.rs::saved_modes_keep_only_what_the_mode_uses` |
 | `No_secret_reaches_settings` | `sgd_workspace/src/settings/authentication_tests.rs::no_secret_reaches_settings` |
 | `Repository_data_is_forgotten_with_the_registration` | `sgd_workspace/src/settings/authentication_tests.rs::repository_data_is_forgotten_with_the_registration` |
 
@@ -457,7 +457,7 @@ Not ported any more: they drove a command Git with a fake `ssh` or `plink` and a
 | C# test | Rust test |
 | --- | --- |
 | `A_transfer_shows_Git_phases_then_Finishing_without_Cancel` | `sgd_workspace/src/operations/tests.rs::a_transfer_shows_git_phases_then_finishing_without_cancel` |
-| `A_transfer_that_does_not_start_says_it_waits_for_sign_in` | `sgd_workspace/src/settings/sign_in_watch.rs::a_transfer_that_does_not_start_says_it_waits_for_sign_in` |
+| `A_transfer_that_does_not_start_says_it_waits_for_sign_in` | `sgd_workspace/src/settings/sign_in_watch.rs::a_transfer_that_does_not_start_says_it_waits_for_the_server` |
 | `A_local_write_keeps_its_text_and_adds_the_phase` | `sgd_workspace/src/operations/tests.rs::a_local_write_keeps_its_text_and_adds_the_phase` |
 | `Waiting_for_another_write_is_said` | `sgd_workspace/src/operations/tests.rs::waiting_for_another_write_is_said` |
 
@@ -514,7 +514,7 @@ Not ported any more: they drove a command Git with a fake `ssh` or `plink` and a
 | C# test | Rust test |
 | --- | --- |
 | `Removing_a_repository_forgets_its_entries_identity_and_authentication` | `sgd_workspace/tests/header_rules.rs::removing_a_repository_forgets_its_entries`<br>`sgd_workspace/tests/settings_shell.rs::removing_a_repository_forgets_its_identity_and_remote_authentication` |
-| `Saved_authentication_keeps_the_latest_per_remote_and_git_defaults_removes_it` | `sgd_workspace/src/settings/authentication_tests.rs::saved_modes_follow_r32_rules` |
+| `Saved_authentication_keeps_the_latest_per_remote_and_git_defaults_removes_it` | `sgd_workspace/src/settings/authentication_tests.rs::saved_modes_keep_only_what_the_mode_uses` |
 | `The_clone_folder_is_named_after_the_repository` | `sgd_workspace/tests/header_rules.rs::the_clone_folder_is_named_after_the_repository` |
 | `Worktree_folders_are_suggested_next_to_the_main_checkout` | `sgd_workspace/tests/header_rules.rs::worktree_folders_are_suggested_next_to_the_main_checkout` |
 | `Branch_names_are_checked_before_a_write` | `sgd_workspace/tests/header_rules.rs::branch_names_are_checked_before_a_write` |
@@ -623,7 +623,7 @@ Not ported any more: they drove a command Git with a fake `ssh` or `plink` and a
 | C# test | Rust test |
 | --- | --- |
 | `Launchers_run_xdg_open_dbus_and_terminals_from_path` | `sgd_workspace/src/platform/linux_launch_tests.rs::launchers_run_xdg_open_dbus_and_terminals_from_path` |
-| `Discovery_finds_fake_git_ssh_and_gcm_on_path` | `sgd_workspace/src/platform/linux_launch_tests.rs::discovery_finds_fake_git_ssh_and_gcm_on_path` |
+| `Discovery_finds_fake_git_ssh_and_gcm_on_path` | `sgd_workspace/src/platform/linux_launch_tests.rs::discovery_finds_fake_ssh_and_gcm_on_path` |
 
 ## OperationErrorTests (Workspace tests, `OperationErrorTests.cs`)
 
@@ -649,16 +649,16 @@ Not ported any more: they drove a command Git with a fake `ssh` or `plink` and a
 
 | C# test | Rust test |
 | --- | --- |
-| `Windows_git_comes_from_path_then_git_for_windows_locations` | `sgd_workspace/src/platform/tool_discovery.rs::windows_git_comes_from_path_then_git_for_windows_locations` |
-| `Mac_skips_the_usr_bin_shim_without_developer_tools_and_prefers_homebrew` | `sgd_workspace/src/platform/tool_discovery.rs::mac_skips_the_usr_bin_shim_without_developer_tools_and_prefers_homebrew` |
-| `A_git_reached_through_a_linked_folder_is_listed_once_under_the_first_path_found` | `sgd_workspace/src/platform/tool_discovery.rs::a_git_reached_through_a_linked_folder_is_listed_once_under_the_first_path_found` |
-| `The_real_path_resolves_a_linked_folder` | `sgd_workspace/src/platform/tool_discovery.rs::the_real_path_resolves_a_linked_folder` |
-| `Linux_git_comes_from_path_then_distribution_paths` | `sgd_workspace/src/platform/tool_discovery.rs::linux_git_comes_from_path_then_distribution_paths` |
-| `Git_for_windows_root_is_found_from_cmd_bin_or_mingw` | `sgd_workspace/src/platform/tool_discovery.rs::git_for_windows_root_is_found_from_cmd_bin_or_mingw` |
+| `Windows_git_comes_from_path_then_git_for_windows_locations` | **gone**: the app looks for no Git program (`sgd_core/tests/no_git_lookup.rs::production_sources_never_look_for_or_start_a_git_program`). |
+| `Mac_skips_the_usr_bin_shim_without_developer_tools_and_prefers_homebrew` | **gone**: the app looks for no Git program (`sgd_core/tests/no_git_lookup.rs::production_sources_never_look_for_or_start_a_git_program`). |
+| `A_git_reached_through_a_linked_folder_is_listed_once_under_the_first_path_found` | `sgd_workspace/src/platform/tool_discovery.rs::a_client_reached_through_a_linked_folder_is_listed_once_under_the_first_path_found` (an SSH client) |
+| `The_real_path_resolves_a_linked_folder` | `sgd_workspace/src/platform/system_probe.rs::the_machine_probe_reads_this_machines_files_and_folders` |
+| `Linux_git_comes_from_path_then_distribution_paths` | **gone**: the app looks for no Git program (`sgd_core/tests/no_git_lookup.rs::production_sources_never_look_for_or_start_a_git_program`). |
+| `Git_for_windows_root_is_found_from_cmd_bin_or_mingw` | **gone**: the app looks for no Git program (`sgd_core/tests/no_git_lookup.rs::production_sources_never_look_for_or_start_a_git_program`). |
 | `Windows_editors_include_path_user_installs_program_files_and_rider` | `sgd_workspace/src/platform/tool_discovery.rs::windows_editors_include_path_user_installs_program_files_and_rider` |
 | `Mac_editors_are_app_bundles_and_linux_editors_are_commands` | `sgd_workspace/src/platform/tool_discovery.rs::mac_editors_are_app_bundles_and_linux_editors_are_commands` |
-| `Windows_openssh_prefers_system32_then_the_selected_git_bundle_then_path` | `sgd_workspace/src/platform/tool_discovery.rs::windows_openssh_prefers_system32_then_the_selected_git_bundle_then_path` |
-| `Windows_openssh_without_a_git_path_never_guesses_program_files_usr_bin` | `sgd_workspace/src/platform/tool_discovery.rs::windows_openssh_without_a_git_path_never_guesses_program_files_usr_bin` |
+| `Windows_openssh_prefers_system32_then_the_selected_git_bundle_then_path` | `sgd_workspace/src/platform/tool_discovery.rs::windows_openssh_prefers_system32_then_path_and_never_derives_a_git_bundle` |
+| `Windows_openssh_without_a_git_path_never_guesses_program_files_usr_bin` | `sgd_workspace/src/platform/tool_discovery.rs::windows_openssh_prefers_system32_then_path_and_never_derives_a_git_bundle` |
 | `Plink_prefers_putty_cac_and_is_windows_only` | `sgd_workspace/src/platform/tool_discovery.rs::plink_prefers_putty_cac_and_is_windows_only` |
 | `Unix_openssh_clients` | `sgd_workspace/src/platform/tool_discovery.rs::unix_openssh_clients` |
 | `Credential_manager_is_detected_per_os_and_reported_when_missing` | `sgd_workspace/src/platform/tool_discovery.rs::credential_manager_is_detected_per_os_and_reported_when_missing` |
@@ -815,7 +815,7 @@ Not ported any more: they drove a command Git with a fake `ssh` or `plink` and a
 | `Switching_with_changes_asks_and_Stash_and_switch_starts_the_branch_clean` | `sgd_workspace/tests/header.rs::switching_with_changes_asks_and_stash_and_switch_starts_the_branch_clean` |
 | `Bring_changes_switches_with_them_and_Cancel_changes_nothing` | `sgd_workspace/tests/header.rs::bring_changes_switches_with_them_and_cancel_changes_nothing` |
 | `Bring_changes_that_would_be_overwritten_shows_Git_s_files_and_offers_to_stash` | `sgd_workspace/tests/header.rs::bring_changes_that_would_be_overwritten_shows_gits_files_and_offers_to_stash` |
-| `A_failed_switch_after_stashing_says_the_changes_are_safe_in_the_stash` | `sgd_workspace/tests/header.rs::a_failed_switch_after_stashing_says_the_changes_are_safe_in_the_stash` |
+| `A_failed_switch_after_stashing_says_the_changes_are_safe_in_the_stash` | `sgd_workspace/tests/header.rs::a_failed_switch_after_stashing_brings_the_changes_back` |
 | `A_new_branch_keeps_the_changes_without_asking` | `sgd_workspace/tests/header.rs::a_new_branch_keeps_the_changes_without_asking` |
 | `Apply_notices_say_what_happened` | `sgd_workspace/src/workflow/stash_actions.rs::apply_notices_say_what_happened` |
 

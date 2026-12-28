@@ -26,10 +26,11 @@ Modes
               after it accepted the first certificate meets the second one there.
   stall       speaks to one point and then says nothing more, keeping the connection. --at connect: reads and sends
               nothing; --at tls (with --cert/--key): after the TLS handshake; --at request: after the whole request;
-              --at middle (with --git): answers as `git http-backend` would until the middle of an answer (half of the
-              pack of a fetch or clone, half of the advertisement with --middle-of advertisement, half of
+              --at middle (with --git): answers as `git http-backend` would until the middle of an answer (of the
+              pack of a fetch or clone, of the advertisement with --middle-of advertisement, of
               what a push is answered with --middle-of report; in chunks with --chunked), and reads only the
-              start of a push's pack. Logs `STALL` when it stops.
+              start of a push's pack. --place says where that is: `smart_packets.PLACES`. Logs `STALL` when it stops, and at
+              which byte of what.
   hang        answers the first request's headers and then stops sending the body (a stalled transfer).
 
 A request that carries the header `X-Sgd-Secret` is logged with ` secret=yes`.
@@ -50,6 +51,11 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
+
+# (nothing is written beside the sources)
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import smart_packets
 
 ARGS = None
 # NTLMSSP type 2: signature, type, target name, flags, challenge, reserved, target info, version, then the payload
@@ -316,15 +322,17 @@ def serve_git(connection, stream):
             log(f"Git has ended: {len(body)} bytes")
             kind = f"application/x-git-{service}-result"
         to_the_middle = ARGS.middle_of == "advertisement" or method == "POST"
-        half = body[: len(body) // 2]
+        # (in the advertisement it is the same everywhere: the limit counts)
+        stop = 0 if not to_the_middle else len(body) // 2 if method == "GET" else smart_packets.byte_to_stop_at(body, ARGS.place)
+        half = body[:stop]
         length = f"Content-Length: {len(body)}"
         if to_the_middle and ARGS.chunked:
             # (silent after a whole chunk, before the size of the next)
-            length, half = "Transfer-Encoding: chunked", b"%x\r\n%s\r\n" % (len(half), half)
+            length, half = "Transfer-Encoding: chunked", b"%x\r\n%s\r\n" % (len(half), half) if half else b""
         connection.sendall(f"HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\n{length}\r\n\r\n".encode())
         if to_the_middle:
             connection.sendall(half)
-            stall_here("in the middle of the answer")
+            stall_here(f"in the answer to {method} {service}, {smart_packets.describe(body, stop)}")
         connection.sendall(body)
 
 
@@ -372,6 +380,7 @@ def main():
     p.add_argument("--at", choices=["connect", "tls", "request", "middle"])
     p.add_argument("--git")
     p.add_argument("--middle-of", dest="middle_of", choices=["pack", "advertisement", "report"], default="pack")
+    p.add_argument("--place", choices=smart_packets.PLACES, default="inside", help="with middle: where in the pack, or in the report")
     p.add_argument("--chunked", action="store_true", help="with middle: the answer comes in chunks")
     ARGS = p.parse_args()
     watch_parent()

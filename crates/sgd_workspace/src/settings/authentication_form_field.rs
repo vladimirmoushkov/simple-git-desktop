@@ -71,6 +71,20 @@ impl SettingsAuthenticationChoice {
         mode.kind.to_number().to_string()
     }
 
+    /// The sentence under the mode. The Clone dialog has no field for the account, so the address takes it, and it does not read
+    /// what the Git settings say about saved sign-ins for the address that is typed.
+    fn hint_of(mode: AuthenticationMode) -> &'static str {
+        match mode.kind {
+            GitAuthenticationKind::GitDefaults => {
+                "Uses your SSH configuration, your SSH agent and default keys, and the sign-in saved for the server, unless your Git settings switch saved sign-ins off. Asks when it needs something."
+            }
+            GitAuthenticationKind::HttpsGcm => {
+                "Put the account name in the address, such as https://name@example.com/team/project.git."
+            }
+            _ => mode.description,
+        }
+    }
+
     fn mode_in(&self, form: &Form) -> AuthenticationMode {
         let kind = self.mode.and_then(|id| form.selected(id)).and_then(|item| item.key.parse::<i32>().ok());
         kind.and_then(|number| self.modes.iter().copied().find(|mode| mode.kind.to_number() == number))
@@ -92,13 +106,7 @@ impl SettingsAuthenticationChoice {
     fn show(&self, form: &mut Form) {
         let mode = self.mode_in(form);
         if let Some(id) = self.mode {
-            // the Clone dialog has no field for the account: the address takes it
-            let hint = if mode.kind == GitAuthenticationKind::HttpsGcm {
-                "Put the account name in the address, such as https://name@example.com/team/project.git."
-            } else {
-                mode.description
-            };
-            form.field_mut(id).hint = Some(hint.into());
+            form.field_mut(id).hint = Some(Self::hint_of(mode).into());
         }
         if let Some(id) = self.key {
             form.field_mut(id).visible = mode.kind == GitAuthenticationKind::OpenSshKey;
@@ -113,7 +121,7 @@ impl AuthenticationChoice for SettingsAuthenticationChoice {
         let mut mode = FormField::from(
             ChoiceField::new("Authentication", items).selected_key(Self::key_of(&AuthenticationMode::GIT_DEFAULTS)),
         );
-        mode.hint = Some(AuthenticationMode::GIT_DEFAULTS.description.into());
+        mode.hint = Some(Self::hint_of(AuthenticationMode::GIT_DEFAULTS).into());
         let mut key = FormField::from(PathField::new("Private key file", PathPickMode::OpenFile).required());
         key.visible = false;
         vec![mode, key]

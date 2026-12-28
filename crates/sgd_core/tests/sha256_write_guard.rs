@@ -9,17 +9,20 @@
 mod common;
 #[path = "common/formats.rs"]
 mod formats;
+#[path = "common/git_does.rs"]
+mod git_does;
 #[path = "common/writes.rs"]
 mod writes;
 
 use common::run;
 use formats::Kind;
+use git_does::{Plain, Writes as _};
 use sgd_core::*;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use writes::{
-    Call, Row, Scene, absolute_remote, change, clean, dated, done, gits, half_made, merging, moved_submodule, recorded,
-    request, row, slashed, writes,
+    Call, Row, Scene, absolute_remote, change, clean, dated, done, half_made, merging, moved_submodule, recorded,
+    request, row, seen_pick, slashed, writes,
 };
 
 /// Makes a new repository, which is always SHA-1; a clone of a SHA-256 one is refused (`native_other_formats`).
@@ -174,11 +177,11 @@ fn reads() -> Vec<Row> {
         row("read_branch_details", |git, on| done(git.read_branch_details(&on.repo, &Cancel::new()))),
         row("read_cherry_pick_state", |git, on| done(git.read_cherry_pick_state(&on.stopped))),
         row("staged_lost_with_pick", |git, on| {
-            let seen = gits().read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
+            let seen = seen_pick(on);
             done(git.staged_lost_with_pick(&on.stopped, &seen))
         }),
         row("lost_with_pick", |git, on| {
-            let seen = gits().read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
+            let seen = seen_pick(on);
             done(git.lost_with_pick(&on.stopped, &seen))
         }),
         row("read_cherry_pick_for_show", |git, on| done(git.read_cherry_pick_for_show(&on.stopped))),
@@ -918,6 +921,11 @@ fn left_behind(scene: &Scene, outcome: &anyhow::Result<()>) -> Vec<String> {
         left.extend(plain(&["ls-files", "--stage"]).lines().map(|line| format!("index {line}")));
         left.push(plain(&["log", "-1", "--format=HEAD %H tree %T parents %P %B"]));
         left.push(plain(&["symbolic-ref", "HEAD"]));
+        let folder =
+            PathBuf::from(plain(&["rev-parse", "--absolute-git-dir"]).trim().replace("<root>", &slashed(root)));
+        for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "sgd-merging"] {
+            left.extend(std::fs::read_to_string(folder.join(name)).map(|text| format!("{name} {text}")));
+        }
         left.extend(plain(&["reflog", "show", "--format=%H %gs"]).lines().map(|line| format!("log {line}")));
     }
     let repo = &scene.fixture.repo;
@@ -987,17 +995,171 @@ const PROVEN_WITH_REPLACED: &[&str] = &[
     "turn_off_git_speed_ups",
 ];
 
-/// The command route of the tests has no Abort for a merge and no removal of a half-made worktree, and makes no note of an interrupted one or of a
-/// switch that stopped.
-const NOT_BY_COMMANDS: &[&str] = &[
-    "abort_merge",
-    "download_large_files",
-    "abort_merge_as_seen",
-    "finish_interrupted_merge",
-    "forget_interrupted_merge",
-    "leave_stopped_switch",
-    "remove_half_made_worktree",
+/// What a person sees nothing of in the scene when Git has done it: the remote has nothing new, and no file is a large one.
+const NOTHING_TO_SEE: &[&str] = &["fetch", "fetch_with_progress", "fetch_noticing", "bring_large_files_for_switch"];
+
+/// What Git does not do in the scene with grafts, which cut off the parents: the two sides have nothing in common then.
+const GIT_REFUSES: &[&str] = &[
+    "merge_branch",
+    "merge_branch_noticing",
+    "pull",
+    "pull_with_progress",
+    "pull_noticing",
+    "push",
+    "push_with_progress",
+    "push_noticing",
+    "squash_commits",
+    "squash_commits_with",
 ];
+
+/// The app's note of a merge that did not end.
+fn note_of_a_merge(checkout: &Path) -> PathBuf {
+    Path::new(run(checkout, &["rev-parse", "--absolute-git-dir"]).trim()).join("sgd-merging")
+}
+
+/// What a person types for the write `name` of [`writes`], in the same scene; several commands, or a file changed by hand,
+/// where Git has no single one. None: nobody has written it down here, and the test that asks fails.
+fn typed(name: &str) -> Option<fn(&Plain, &Scene) -> anyhow::Result<()>> {
+    fn git(git: &Plain, folder: &Path, args: &[&str]) -> anyhow::Result<()> {
+        git.run(folder, args).ok().map(drop)
+    }
+    /// The index and the files as HEAD has them. (`git reset --hard` does the same and writes "reset: moving to HEAD" into
+    /// the reflog, though HEAD stays where it is; the app writes no line there.)
+    fn back_to_head(plain: &Plain, folder: &Path) -> anyhow::Result<()> {
+        git(plain, folder, &["restore", "--source=HEAD", "--staged", "--worktree", "--", "."])
+    }
+    Some(match name {
+        "stage" | "stage_cancellable" | "stage_agreed" | "stage_with_progress" => {
+            |plain, on| plain.stage(&on.repo, &[change("src/code.txt", '.', 'M')])
+        }
+        "unstage" | "unstage_cancellable" => |plain, on| plain.unstage(&on.repo, &[change("notes.txt", 'M', '.')]),
+        "apply_lines" => |plain, on| {
+            let added = vec![PickedLine { number: 21, text: "not staged".into() }];
+            let pick = LinePick { removed: Vec::new(), added };
+            plain.apply_lines(&on.repo, &request(&on.repo, DiffKind::Worktree, "src/code.txt"), &pick)
+        },
+        "take_conflict_side" | "take_conflict_side_noticing" | "take_conflict_side_with_progress" => {
+            |plain, on| plain.take_conflict_side(&on.stopped, "shared.txt", ConflictSide::Ours, &Cancel::new())
+        }
+        "commit" | "commit_as_seen" => |plain, on| plain.commit(&on.repo, "a commit", None, None, &Cancel::new()),
+        "switch" | "switch_noticing" => |plain, on| plain.switch(&on.side, "feature/größe", None, &Cancel::new()),
+        // (no file of that branch is a large one, so there is nothing to bring)
+        "bring_large_files_for_switch" => |_, _| Ok(()),
+        "merge_branch" | "merge_branch_noticing" => {
+            |plain, on| plain.merge_branch(&on.side, "side", &on.id("side"), "feature/größe", None, &Cancel::new())
+        }
+        // (first the question whether one follows the other)
+        "squash_commits" | "squash_commits_with" => |plain, on| {
+            let commits = [on.id("side"), on.id("side~1")];
+            git(plain, &on.fixture.side, &["merge-base", "--is-ancestor", &commits[1], &commits[0]])?;
+            plain.squash_commits(&on.side, "side", &on.id("side"), &commits, "one commit", None)
+        },
+        "continue_cherry_pick" | "continue_cherry_pick_as_seen" => {
+            |plain, on| done(plain.continue_cherry_pick(&on.stopped, None, &Cancel::new()))
+        }
+        "skip_cherry_pick" | "skip_cherry_pick_as_seen" => {
+            |plain, on| done(plain.skip_cherry_pick(&on.stopped, None, &Cancel::new()))
+        }
+        "abort_cherry_pick" | "abort_cherry_pick_as_seen" | "abort_cherry_pick_noticing" => {
+            |plain, on| done(plain.abort_cherry_pick_noticing(&on.stopped, None, &Cancel::new()))
+        }
+        "add_worktree" => |plain, on| {
+            let path = slashed(&on.fixture.sandbox.path(&["added"]));
+            git(plain, &on.fixture.repo, &["worktree", "add", "-b", "added", "--", &path, "main"])
+        },
+        "remove_worktree" => {
+            |plain, on| git(plain, &on.fixture.repo, &["worktree", "remove", "--", &slashed(&on.fixture.side)])
+        }
+        "remove_worktree_with" | "remove_worktree_with_cancel" => |plain, on| {
+            git(plain, &on.fixture.repo, &["worktree", "remove", "--force", "--", &slashed(&on.fixture.side)])
+        },
+        "fetch" | "fetch_with_progress" | "fetch_noticing" => |plain, on| git(plain, &on.fixture.repo, &["fetch"]),
+        "pull" | "pull_with_progress" | "pull_noticing" => {
+            |plain, on| git(plain, &on.fixture.repo, &["pull", "--ff-only"])
+        }
+        "push" | "push_with_progress" | "push_noticing" => {
+            |plain, on| git(plain, &on.fixture.repo, &["push", "origin", "main"])
+        }
+        "rewrite_remote" | "rewrite_remote_noticing" => |plain, on| {
+            let lease = format!("--force-with-lease=refs/heads/main:{}", on.id("refs/remotes/origin/main"));
+            let what = format!("{}:refs/heads/main", on.id("main"));
+            git(plain, &on.fixture.repo, &["push", &lease, "--", "origin", &what])
+        },
+        "initialize_submodules" => {
+            |plain, on| git(plain, &on.fixture.repo, &["submodule", "update", "--init", "--recursive", "--", "library"])
+        }
+        "check_out_recorded_submodules" => {
+            |plain, on| git(plain, &on.fixture.repo, &["submodule", "update", "--recursive", "--", "library"])
+        }
+        "check_out_latest_submodule" => {
+            |plain, on| git(plain, &on.fixture.repo, &["submodule", "update", "--remote", "--", "library"])
+        }
+        "add_submodule" => |plain, on| {
+            let address = slashed(&on.fixture.sandbox.path(&["library"]));
+            done(plain.add_submodule(&on.repo, &address, "second", None, None, &Cancel::new()))
+        },
+        "remove_submodule" => |plain, on| {
+            git(plain, &on.fixture.repo, &["submodule", "deinit", "--force", "--", "library"])?;
+            git(plain, &on.fixture.repo, &["rm", "--quiet", "--", "library"])
+        },
+        "delete_branch" => |plain, on| plain.delete_branch(&on.repo, "gone"),
+        "abort_merge" | "abort_merge_as_seen" => |plain, on| git(plain, &on.fixture.side, &["merge", "--abort"]),
+        // (Git knows no merge there: its files go, and the merge is made again up to its conflict; it was begun before the
+        // grafts were there)
+        "finish_interrupted_merge" => |plain, on| {
+            back_to_head(plain, &on.fixture.side)?;
+            let mut variables = dated();
+            variables.push(("GIT_GRAFT_FILE".to_string(), "no-grafts".to_string()));
+            let again = Plain::with(variables).run(&on.fixture.side, &["merge", "main"]);
+            anyhow::ensure!(again.code == 1, "no conflict: {}{}", again.output, again.error);
+            std::fs::remove_file(note_of_a_merge(&on.fixture.side)).map_err(Into::into)
+        },
+        // (the note is the app's own: no command of Git takes it away)
+        "forget_interrupted_merge" => {
+            |_, on| std::fs::remove_file(note_of_a_merge(&on.fixture.side)).map_err(Into::into)
+        }
+        // (for Git the branch was never left: the files that the switch changed or made go back)
+        "leave_stopped_switch" => |plain, on| {
+            back_to_head(plain, &on.fixture.side)?;
+            git(plain, &on.fixture.side, &["clean", "--quiet", "--force", "-d"])
+        },
+        // (forced twice, because it is locked while it is made; the branch stays)
+        "remove_half_made_worktree" => |plain, on| {
+            let half = slashed(&on.fixture.sandbox.path(&["half"]));
+            git(plain, &on.fixture.repo, &["worktree", "remove", "--force", "--force", "--", &half])
+        },
+        // (Git without the program of Git LFS has no command: the content is put in the place of its pointer by hand)
+        "download_large_files" => |_, on| {
+            on.fixture.sandbox.write(&on.fixture.repo, "large.bin", "one\n");
+            Ok(())
+        },
+        "create_branch" => |plain, on| plain.create_branch(&on.repo, "new"),
+        "move_worktree" => |plain, on| {
+            let (from, to) = (slashed(&on.fixture.side), slashed(&on.fixture.sandbox.path(&["moved"])));
+            git(plain, &on.fixture.repo, &["worktree", "move", &from, &to])
+        },
+        "lock_worktree" => |plain, on| {
+            git(plain, &on.fixture.repo, &["worktree", "lock", "--reason", "away", &slashed(&on.fixture.side)])
+        },
+        "unlock_worktree" => {
+            |plain, on| git(plain, &on.fixture.repo, &["worktree", "unlock", &slashed(&on.fixture.side)])
+        }
+        "save_remote" | "forget_repository_sign_in" => {
+            |plain, on| git(plain, &on.fixture.repo, &["remote", "add", "second", "https://example.com/second.git"])
+        }
+        "set_repository_sign_in" => |plain, on| {
+            git(plain, &on.fixture.repo, &["remote", "add", "second", "https://example.com/second.git"])?;
+            git(plain, &on.fixture.repo, &["config", "credential.https://example.com.useHttpPath", "true"])
+        },
+        "sync_submodule_url" => {
+            |plain, on| git(plain, &on.fixture.repo, &["submodule", "sync", "--recursive", "--", "library"])
+        }
+        "turn_off_git_speed_ups" => {
+            |plain, on| git(plain, &on.fixture.repo, &["config", "--unset-all", "core.untrackedCache"])
+        }
+        _ => return None,
+    })
+}
 
 /// What differs between the write by the engine and by Git with `what` replaced. A refusal by name that changed nothing is
 /// no difference when `may_refuse`.
@@ -1018,13 +1180,25 @@ fn twins_differ(row: &Row, what: Replaced, may_refuse: bool) -> Option<String> {
         let changed = differences(&ours, &before);
         return (!changed.is_empty()).then(|| format!("{} {what:?}: refused, but changed {changed:?}", row.name));
     }
-    if NOT_BY_COMMANDS.contains(&row.name) {
-        return Some(format!("{} {what:?}: has no twin", row.name));
-    }
+    let Some(typed) = typed(row.name) else { return Some(format!("{} {what:?}: what does a person type?", row.name)) };
     let theirs = made();
-    let answer = (row.call)(&gits(), &theirs);
+    let untouched = left_behind(&theirs, &Ok(()));
+    let answer = typed(&Plain::with(dated()), &theirs);
     let (left, right) = (left_behind(&ours, &outcome), left_behind(&theirs, &answer));
-    let only = |a: &[String], b: &[String]| a.iter().filter(|line| !b.contains(line)).cloned().collect::<Vec<_>>();
+    // (two that were refused are alike, whatever the reasons: so it is written down what Git refuses)
+    if answer.is_err() != GIT_REFUSES.contains(&row.name) {
+        return Some(format!("{} {what:?}: does Git refuse this? {answer:?}; ours {outcome:?}", row.name));
+    }
+    // (two that did nothing are alike as well)
+    if (right == untouched) != NOTHING_TO_SEE.contains(&row.name) {
+        return Some(format!("{} {what:?}: is what Git does seen here? {answer:?}", row.name));
+    }
+    // (a line that is there twice on one side only is a difference, too)
+    let only = |a: &[String], b: &[String]| {
+        let mut others = b.to_vec();
+        let mut is_there = |line: &String| others.iter().position(|other| other == line).map(|at| others.remove(at));
+        a.iter().filter(|line| is_there(line).is_none()).cloned().collect::<Vec<_>>()
+    };
     (left != right).then(|| {
         format!(
             "{} {what:?}: ours {outcome:?} {:#?}\nGit {answer:?} {:#?}",
@@ -1071,8 +1245,6 @@ fn with_replaced_objects_a_write_does_as_git_or_is_refused_by_name() {
 #[test]
 fn with_grafted_commits_a_write_does_as_git_or_is_refused_by_name() {
     let wrong = in_turns(writes(), |row| twins_differ(&row, Replaced::Grafts, true));
-    // (the engine aborts the merge; there is nothing to compare it with)
-    let wrong: Vec<_> = wrong.into_iter().filter(|said| !said.ends_with("has no twin")).collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 

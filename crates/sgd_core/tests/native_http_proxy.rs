@@ -467,7 +467,11 @@ fn https_proxy_child() {
             let address = format!("{scheme}://{USER}:{PASSWORD}@git.example.test:{}/{name}.git", server.port);
             let (theirs, ours) = pair(&scratch, &address, &at);
             if is_older {
-                limited(&[&theirs, &ours]);
+                limited(&[&ours]);
+                // (Git on a Mac has the system's libcurl, which cannot be asked for TLS 1.3; what goes to the proxy is the same)
+                if !cfg!(target_os = "macos") {
+                    limited(&[&theirs]);
+                }
             }
             let reached = server.header_log().len();
             let authority = format!("http.proxySSLCAInfo={authority}");

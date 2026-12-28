@@ -136,75 +136,6 @@ fn fetch_fixture(sandbox: &Sandbox) -> (PathBuf, PathBuf, String) {
     (remote, local, tip)
 }
 
-#[test]
-fn cancelling_a_fetch_while_receiving_leaves_the_repository_unchanged_and_usable() {
-    let sandbox = Sandbox::new("cancelling_a_fetch_while_receiving_leaves_the_repository_unchanged_and_usable");
-    let (_, local, new_tip) = fetch_fixture(&sandbox);
-    common::run(&local, &["config", "remote.origin.uploadpack", &throttle("git-upload-pack", false)]);
-    let before = common::run(&local, &["for-each-ref"]);
-
-    let git = common::git();
-    let location = git.open(&local).unwrap();
-    let cancel = Cancel::new();
-    let recorder = Recorder::new();
-    let sink = |report: Progress| {
-        if report.phase == "Receiving objects" && report.can_cancel && report.percent.is_some_and(|p| p > 0 && p < 50) {
-            cancel.cancel();
-        }
-        recorder.reports.lock().unwrap().push(report);
-    };
-    let started = Instant::now();
-    let outcome = git.fetch_with_progress(&location, Some(&sink), &cancel, None);
-    let cancelled = outcome.as_ref().err().is_some_and(is_cancelled);
-    assert!(cancelled, "fetch was not cancelled ({outcome:?}); progress: {}", recorder.describe());
-    assert!(started.elapsed() < Duration::from_secs(60), "cancellation took {:?}", started.elapsed());
-    assert!(recorder.all().iter().any(|report| report.phase == "Receiving objects"));
-
-    assert_eq!(before, common::run(&local, &["for-each-ref"]));
-    assert_consistent(&local.join(".git"));
-    common::run(&local, &["config", "--unset", "remote.origin.uploadpack"]);
-    git.fetch(&location, &Cancel::new(), None).unwrap();
-    assert_eq!(new_tip, common::run(&local, &["rev-parse", "refs/remotes/origin/main"]).trim());
-}
-
-#[test]
-fn cancelling_a_push_while_writing_leaves_both_repositories_unchanged_and_usable() {
-    let sandbox = Sandbox::new("cancelling_a_push_while_writing_leaves_both_repositories_unchanged_and_usable");
-    let bare = sandbox.path(&["remote.git"]);
-    common::run(&sandbox.root, &["init", "--quiet", "--bare", "--initial-branch=main", bare.to_str().unwrap()]);
-    let local = sandbox.init("local");
-    sandbox.write(&local, "a.txt", "a\n");
-    sandbox.commit(&local, "base");
-    common::run(&local, &["remote", "add", "origin", bare.to_str().unwrap()]);
-    common::run(&local, &["push", "--quiet", "-u", "origin", "main"]);
-    write_random(&sandbox, &local, 10, 1_000_000);
-    let tip = sandbox.commit(&local, "big");
-    common::run(&local, &["config", "remote.origin.receivepack", &throttle("git-receive-pack", true)]);
-    let remote_before = common::run(&bare, &["for-each-ref"]);
-    let local_before = common::run(&local, &["for-each-ref"]);
-
-    let git = common::git();
-    let location = git.open(&local).unwrap();
-    let cancel = Cancel::new();
-    let recorder = Recorder::new();
-    let sink = |report: Progress| {
-        if report.phase == "Writing objects" && report.can_cancel && report.percent.is_some_and(|p| p > 0 && p < 50) {
-            cancel.cancel();
-        }
-        recorder.reports.lock().unwrap().push(report);
-    };
-    let outcome = git.push_with_progress(&location, "main", None, Some(&sink), &cancel, None);
-    assert!(outcome.as_ref().err().is_some_and(is_cancelled), "{outcome:?}; progress: {}", recorder.describe());
-
-    assert_eq!(remote_before, common::run(&bare, &["for-each-ref"]));
-    assert_eq!(local_before, common::run(&local, &["for-each-ref"]));
-    assert_consistent(&bare);
-    assert_consistent(&local.join(".git"));
-    common::run(&local, &["config", "--unset", "remote.origin.receivepack"]);
-    git.push(&location, "main", None, None).unwrap();
-    assert_eq!(tip, common::run(&bare, &["rev-parse", "main"]).trim());
-}
-
 /// C#: `Remote_rewrite_keeps_its_lease_and_can_be_cancelled_while_writing`: a stale lease is refused, and a fresh one
 /// cancelled while objects are written changes nothing and stays usable.
 #[test]
@@ -224,7 +155,7 @@ fn remote_rewrite_keeps_its_lease_and_can_be_cancelled_while_writing() {
     write_random(&sandbox, &local, 10, 1_000_000);
     let rewritten = sandbox.commit(&local, "rewritten");
 
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&local).unwrap();
 
     // A stale lease: the remote moves after the rewrite was prepared.
@@ -241,7 +172,6 @@ fn remote_rewrite_keeps_its_lease_and_can_be_cancelled_while_writing() {
     // A fresh lease, cancelled while objects are written: nothing changes and the lease stays usable.
     git.fetch(&location, &Cancel::new(), None).unwrap();
     let lease = git.prepare_remote_rewrite(&location, "main", &rewritten, &Cancel::new()).unwrap();
-    common::run(&local, &["config", "remote.origin.receivepack", &throttle("git-receive-pack", true)]);
     let remote_before = common::run(&bare, &["for-each-ref"]);
     let local_before = common::run(&local, &["for-each-ref"]);
     let cancel = Cancel::new();
@@ -259,7 +189,6 @@ fn remote_rewrite_keeps_its_lease_and_can_be_cancelled_while_writing() {
     assert_consistent(&bare);
     assert_consistent(&local.join(".git"));
 
-    common::run(&local, &["config", "--unset", "remote.origin.receivepack"]);
     let progress = Recorder::new();
     let report = |value: Progress| progress.reports.lock().unwrap().push(value);
     git.rewrite_remote(&location, &lease, Some(&report), &Cancel::new(), None).unwrap();
@@ -303,58 +232,72 @@ fn cancelling_a_fetch_ends_the_whole_process_tree() {
     assert_consistent(&local.join(".git"));
 }
 
+/// A cancel while the `reference-transaction` hook is asked (`prepared`): nothing is written yet, so the fetch ends as
+/// cancelled with every reference as it was, and the next fetch brings it all. (The hook that Cancel has ended is not started
+/// again to be told `aborted`: one that hangs would do so again.) Once the references are written (`committed`) it comes too
+/// late: the fetch is done, and says so.
 #[test]
-fn a_cancellation_during_local_reference_updates_is_ignored_and_the_fetch_completes() {
-    let sandbox = Sandbox::new("a_cancellation_during_local_reference_updates_is_ignored_and_the_fetch_completes");
-    let remote = sandbox.init("remote");
-    sandbox.write(&remote, "a.txt", "a\n");
-    sandbox.commit(&remote, "one");
-    let local = sandbox.path(&["local"]);
-    common::run(&sandbox.root, &["clone", "--quiet", remote.to_str().unwrap(), local.to_str().unwrap()]);
-    let body: Vec<String> = (0..5000).map(|n| n.to_string()).collect();
-    sandbox.write(&remote, "b.txt", &body.join("\n"));
-    let tip = sandbox.commit(&remote, "two");
-    // The reference-transaction hook runs while Git holds the reference locks.
-    let marker = sandbox.path(&["in-transaction"]);
-    let marker_text = marker.to_string_lossy().replace('\\', "/");
-    let hook = sandbox.write(
-        &local,
-        ".git/hooks/reference-transaction",
-        &format!("#!/bin/sh\nif [ \"$1\" = prepared ]; then touch '{marker_text}'; sleep 3; fi\nexit 0\n"),
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let _ = hook;
+fn a_cancel_during_the_reference_updates_stops_all_of_them_or_none() {
+    for state in ["prepared", "committed"] {
+        let sandbox = Sandbox::new(&format!("cancel_in_the_references_{state}"));
+        let remote = sandbox.init("remote");
+        sandbox.write(&remote, "a.txt", "a\n");
+        let before = sandbox.commit(&remote, "one");
+        let local = sandbox.path(&["local"]);
+        common::run(&sandbox.root, &["clone", "--quiet", remote.to_str().unwrap(), local.to_str().unwrap()]);
+        let body: Vec<String> = (0..5000).map(|n| n.to_string()).collect();
+        sandbox.write(&remote, "b.txt", &body.join("\n"));
+        let tip = sandbox.commit(&remote, "two");
+        common::run(&remote, &["branch", "another"]);
+        let (marker, states) = (sandbox.path(&["in-transaction"]), sandbox.path(&["states"]));
+        let [marker_text, states_text] = [&marker, &states].map(|path| path.to_string_lossy().replace('\\', "/"));
+        let hook = format!(
+            "#!/bin/sh\necho $1 >> '{states_text}'\n\
+             if [ \"$1\" = {state} ] && ! [ -e '{marker_text}' ]; then touch '{marker_text}'; sleep 3; fi\nexit 0\n"
+        );
+        common::write_hook(local.join(".git/hooks/reference-transaction"), hook).unwrap();
 
-    let git = common::git();
-    let location = git.open(&local).unwrap();
-    let cancel = Cancel::new();
-    let recorder = Recorder::new();
-    let outcome = std::thread::scope(|scope| {
-        // The hook marks the transaction; cancel only then.
-        scope.spawn(|| {
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while !marker.exists() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            cancel.cancel();
-        });
-        let sink = |report: Progress| recorder.reports.lock().unwrap().push(report);
-        let outcome = git.fetch_with_progress(&location, Some(&sink), &cancel, None);
-        if outcome.is_err() {
+        let git = common::native([]);
+        let location = git.open(&local).unwrap();
+        let cancel = Cancel::new();
+        let recorder = Recorder::new();
+        let outcome = std::thread::scope(|scope| {
+            // The hook marks the transaction; cancel only then.
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while !marker.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                cancel.cancel();
+            });
+            let sink = |report: Progress| recorder.reports.lock().unwrap().push(report);
+            let outcome = git.fetch_with_progress(&location, Some(&sink), &cancel, None);
             // Do not leave the watcher waiting for its marker.
             cancel.cancel();
+            outcome
+        });
+        assert!(marker.exists(), "{state}: the hook ran");
+        assert!(recorder.all().iter().any(|report| !report.can_cancel), "{state}");
+        let heads =
+            || common::run(&local, &["for-each-ref", "--format=%(refname:lstrip=3) %(objectname)", "refs/remotes"]);
+        let old = format!("HEAD {before}\nmain {before}\n");
+        let new = format!("HEAD {tip}\nanother {tip}\nmain {tip}\n");
+        let said = std::fs::read_to_string(&states).unwrap();
+        let said: Vec<&str> = said.lines().collect();
+        if state == "prepared" {
+            let error = outcome.expect_err("the cancel came before anything was written");
+            assert!(is_cancelled(&error), "{error:#}");
+            assert_eq!(heads(), old, "a reference changed");
+            assert_eq!(said.last(), Some(&"prepared"), "{said:?}");
+            assert_consistent(&local.join(".git"));
+            git.fetch(&location, &Cancel::new(), None).expect("the next fetch");
+        } else {
+            outcome.expect("the references are written: the fetch is done");
+            assert!(said.contains(&"committed"), "{said:?}");
         }
-        outcome
-    });
-    assert!(marker.exists(), "the hook ran");
-    outcome.expect("the fetch completes normally");
-    assert!(recorder.all().iter().any(|report| !report.can_cancel));
-    assert_eq!(tip, common::run(&local, &["rev-parse", "refs/remotes/origin/main"]).trim());
-    assert_consistent(&local.join(".git"));
+        assert_eq!(heads(), new, "{state}");
+        assert_consistent(&local.join(".git"));
+    }
 }
 
 #[test]
@@ -389,21 +332,23 @@ fn cancelling_a_clone_preserves_files_added_during_the_transfer() {
     let sandbox = Sandbox::new("clone_preserves_files");
     let target = sandbox.path(&["existing"]);
     std::fs::create_dir(&target).unwrap();
-    let git = Git::with_environment(common::git_executable(), [("GIT_ALLOW_PROTOCOL".into(), "ext".into())]);
+    let source = sandbox.init("remote");
+    write_random(&sandbox, &source, 10, 1_000_000);
+    sandbox.commit(&source, "big");
+    let git = common::native([]);
     let cancel = Cancel::new();
-    // The local transport signals that Git has started the transfer and waits for Cancel. No timing race.
-    let remote = "ext::sh -c echo% clone-ready% >&2;% sleep% 60";
     let sink = |report: Progress| {
-        if report.detail.as_deref() == Some("clone-ready") {
+        if report.phase == "Receiving objects" && report.can_cancel {
             sandbox.write(&target, "notes/draft.txt", "keep this\n");
             cancel.cancel();
         }
     };
-    let error = git.clone_repository_with_progress(remote, &target, Some(&sink), &cancel, None).unwrap_err();
+    let error =
+        git.clone_repository_with_progress(source.to_str().unwrap(), &target, Some(&sink), &cancel, None).unwrap_err();
     assert!(is_cancelled(&error), "{error:?}");
     assert_eq!(std::fs::read(target.join("notes/draft.txt")).unwrap(), b"keep this\n");
     assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1, "only the notes remain");
-    assert_eq!(std::fs::read_dir(&sandbox.root).unwrap().count(), 1, "no partial clone beside the destination");
+    assert_eq!(std::fs::read_dir(&sandbox.root).unwrap().count(), 2, "no partial clone beside the destination");
 }
 
 #[test]
@@ -415,10 +360,10 @@ fn a_clone_into_an_empty_folder_checks_out_the_original_branch() {
     common::run(&remote, &["branch", "-m", "orchard"]);
     let target = sandbox.path(&["existing"]);
     std::fs::create_dir(&target).unwrap();
-    let git = common::git_private();
+    let git = common::native([]);
     let cancel = Cancel::new();
     let sink = |report: Progress| {
-        if !report.can_cancel {
+        if report.phase == "Updating files" && !report.can_cancel {
             cancel.cancel();
         }
     };

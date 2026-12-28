@@ -47,10 +47,15 @@ impl AttributeLines {
         self.paths.iter().rev().filter(|(rule, _)| rule.matches(asked)).map(|(_, states)| states.as_slice())
     }
 
-    /// Whether a line of the file, for paths or for a macro, gives `name` this setting. Which paths it is for is not asked.
+    /// Every setting that a line of the file, for paths or for a macro, gives `name`. Which paths it is for is not asked.
+    pub(crate) fn given<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Setting> {
+        let states = self.paths.iter().map(|(_, states)| states).chain(self.macros.values()).flatten();
+        states.filter(move |(said, _)| said == name).map(|(_, value)| value)
+    }
+
+    /// Whether [`AttributeLines::given`] has this setting.
     pub(crate) fn can_give(&self, name: &str, setting: &Setting) -> bool {
-        let gives = |states: &States| states.iter().any(|(said, value)| said == name && value == setting);
-        self.paths.iter().any(|(_, states)| gives(states)) || self.macros.values().any(gives)
+        self.given(name).any(|value| value == setting)
     }
 
     /// What the macro `name` stands for, where this file defines it.

@@ -25,7 +25,9 @@ the app.
 
 The app writes no password or token into its own files. It saves one only when you ask for it, in your system's
 credential store; otherwise it is kept in memory until the app closes. Key passphrases are never saved. The app reads
-saved sign-ins of Git Credential Manager from that store when a server asks for one.
+saved sign-ins of Git Credential Manager from that store when a server asks for one. Where your Git settings switch saved
+sign-ins off (an empty `credential.helper`), it neither reads nor saves any, except where you chose "HTTPS · account name"
+or a sign-in of its own for a repository in Repository settings.
 
 To remove what the app stored, delete the `SimpleGitDesktop` settings folder named above (and, for the Store edition,
 uninstall the app). Saved sign-ins are removed with **Forget** in **GitHub accounts**, or in your system's credential

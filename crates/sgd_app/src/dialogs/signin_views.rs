@@ -391,13 +391,13 @@ impl Render for CredentialsView {
             (dialog.notes(), dialog.account_note(), only_here)
         };
         let keep_here = self.dialog.clone();
-        let (message, refusal, github_note, can_save, save, save_label, warning, header_note) = {
+        let (message, refusal, github_note, not_saved, save, save_label, warning, header_note) = {
             let dialog = self.dialog.read(cx);
             (
                 dialog.message(),
                 dialog.is_refusal(),
                 dialog.github_note(),
-                dialog.can_save(),
+                dialog.not_saved_note(),
                 dialog.save(),
                 dialog.save_label(),
                 dialog.unencrypted_warning(),
@@ -447,8 +447,8 @@ impl Render for CredentialsView {
                 cx,
             )))
             .children(account_note.map(|note| muted("account", note, &palette)))
-            .children((!can_save).then(|| muted("nosave", "Your sign-in is kept until the app closes.", &palette)))
-            .children(can_save.then(|| {
+            .children(not_saved.map(|note| muted("nosave", note, &palette)))
+            .children(not_saved.is_none().then(|| {
                 CheckBox::new("signin-save", save_label, save)
                     .focus(&self.save)
                     .on_toggle(move |checked, _, cx| {

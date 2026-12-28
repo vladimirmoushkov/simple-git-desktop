@@ -23,6 +23,11 @@ import time
 
 import paramiko
 
+# (nothing is written beside the sources)
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import smart_packets
+
 ARGS = None
 LOCK = threading.Lock()
 
@@ -114,6 +119,28 @@ def jump(channel, destination):
         pass
 
 
+def stall_in_the_answer(channel, answer):
+    """Sends what Git answers, packet by packet, to the place in the pack that is asked for (or into the list of references)."""
+    sent, listed = 0, False
+    for packet in iter(lambda: smart_packets.read_packet(answer), b""):
+        kind, part = smart_packets.kind_of(packet), len(packet)
+        if not listed and ARGS.stall_early:
+            part = len(packet) // 2
+        elif listed and sent >= ARGS.stall_after and smart_packets.begins_the_pack(packet):
+            part = smart_packets.part_of(packet, ARGS.stall_place)
+        else:
+            # (the first flush ends the list of references)
+            listed = listed or kind == "flush"
+            sent += part
+            channel.sendall(packet)
+            continue
+        if part:
+            channel.sendall(packet[:part])
+        log(f"STALL at byte {sent + part} of what upload-pack says, {smart_packets.say(packet, part)}")
+        return threading.Event().wait()
+    log("END: there was no such place in the answer")
+
+
 def run_command(channel, command):
     log(f"exec {command}")
     words = shlex.split(command)
@@ -162,13 +189,9 @@ def run_command(channel, command):
 
     threading.Thread(target=feed, daemon=True).start()
     threading.Thread(target=errors, daemon=True).start()
-    sent = 0
+    if stalled and services[words[0]] == "upload-pack":
+        return stall_in_the_answer(channel, proc.stdout)
     for chunk in iter(lambda: proc.stdout.read1(65536), b""):
-        if stalled and services[words[0]] == "upload-pack" and (sent > 1 << 20 or ARGS.stall_early):
-            channel.sendall(chunk[: len(chunk) // 2])
-            log("STALL middle")
-            return threading.Event().wait()
-        sent += len(chunk)
         channel.sendall(chunk)
     code = proc.wait()
     # (a test keeps the session open until it has done what it needs it for)
@@ -227,6 +250,8 @@ def main():
     p.add_argument("--stall-at", choices=["request", "middle"],
                    help="say nothing more after the command, or in the middle of the pack (logged as STALL)")
     p.add_argument("--stall-early", action="store_true", help="with middle: already in the list of references")
+    p.add_argument("--stall-place", choices=smart_packets.PLACES, default="inside", help="with middle: where in the pack")
+    p.add_argument("--stall-after", type=int, default=0, help="with middle: not before so many bytes went")
     p.add_argument("--window", type=int, help="bytes the client may send before the server has to ask for more")
     p.add_argument("--kex", help="comma-separated kex list to pin (default: paramiko's own)")
     ARGS = p.parse_args()

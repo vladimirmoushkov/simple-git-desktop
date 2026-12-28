@@ -1,5 +1,6 @@
 //! A server that stops saying anything, at each point of a connection, for fetch, clone, push and "Test connection":
-//! the operation ends at its time limit, and Cancel ends it at once. The server is
+//! the operation ends at its time limit, and Cancel ends it at once. Where the server may be at work before the pack there is
+//! no limit, only Cancel. The server is
 //! `native_transport/fixture_server.py` (mode `stall`, this computer only). Gated by
 //! `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`, like `native_transport.rs`.
 #![cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -17,34 +18,87 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// The point at which the server says nothing more.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum At {
     Connect,
     Handshake,
     AfterTls,
     Request,
+    /// The packets before the pack are whole (of a push: those before its report). The server may be counting (or checking what
+    /// was pushed), and that has no limit, as with Git.
+    BeforeThePack,
+    /// One byte after that: nobody stops there to count.
+    OneByteLater,
+    /// In a packet of the pack, after its first byte. (Of a push: in the pack that is sent; of the connection test: in the list of
+    /// references.)
     Middle,
-    /// as `Middle`, between two chunks
-    Chunk,
-    /// in the middle of what a push is answered
+    /// The first packet of the pack is whole: it has begun.
+    AfterAPacket,
+    /// In the middle of what a push is answered.
     Report,
-    SshConnect,
-    SshRequest,
-    SshMiddle,
 }
 
-impl At {
-    /// (a push has its chunk in `Report`)
-    fn operations(self) -> &'static [&'static str] {
-        match self {
-            At::Chunk => &["fetch", "clone", "test connection"],
-            At::Report => &["push"],
-            _ => &["fetch", "clone", "push", "test connection"],
-        }
+/// How the server is reached.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Via {
+    Http,
+    /// The answer comes in chunks, and the server stops between two.
+    Chunks,
+    Https,
+    HttpsChunks,
+    Ssh,
+}
+
+const VIA_ALL: &[Via] = &[Via::Http, Via::Chunks, Via::Https, Via::HttpsChunks, Via::Ssh];
+
+#[derive(Clone, Copy, Debug)]
+struct Row {
+    at: At,
+    via: Via,
+    operation: &'static str,
+}
+
+impl Row {
+    fn all() -> Vec<Row> {
+        const ALL: &[&str] = &["fetch", "clone", "push", "test connection"];
+        const READS: &[&str] = &["fetch", "clone", "test connection"];
+        let table: &[(At, &[Via], &[&'static str])] = &[
+            (At::Middle, &[Via::Http, Via::Ssh], ALL),
+            (At::Middle, &[Via::Chunks], READS),
+            (At::Middle, &[Via::Https, Via::HttpsChunks], &["fetch", "clone"]),
+            (At::Report, &[Via::Chunks], &["push"]),
+            (At::Connect, &[Via::Http, Via::Ssh], ALL),
+            (At::Handshake, &[Via::Https], ALL),
+            (At::AfterTls, &[Via::Https], ALL),
+            (At::Request, &[Via::Http, Via::Ssh], ALL),
+            (At::OneByteLater, VIA_ALL, &["fetch"]),
+            (At::AfterAPacket, VIA_ALL, &["fetch"]),
+            (At::BeforeThePack, VIA_ALL, &["fetch"]),
+            (At::BeforeThePack, &[Via::Http], &["push"]),
+        ];
+        let rows = table.iter().flat_map(|&(at, ways, operations)| {
+            ways.iter().flat_map(move |&via| operations.iter().map(move |&operation| Row { at, via, operation }))
+        });
+        rows.collect()
     }
 
-    fn is_ssh(self) -> bool {
-        matches!(self, At::SshConnect | At::SshRequest | At::SshMiddle)
+    /// A push over http whose server stops reading: on Windows its buffers took more bytes for up to 1.7 s, whatever the limit,
+    /// and the limit begins after the last of them. That is within the first MB, of which the progress tells nothing. So the
+    /// limit is longer here. On a Mac they are 5 s, once, whatever the limit (tried with 8, 12
+    /// and 20 s), so that twice the limit is allowed for this row: a second wait doesn't fit into that either.
+    fn sends(self) -> bool {
+        self.at == At::Middle && self.via == Via::Http && self.operation == "push"
+    }
+
+    fn limit(self) -> Duration {
+        Duration::from_secs(if self.sends() { 8 } else { 3 })
+    }
+}
+
+impl std::fmt::Display for Row {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?} {:?} {}", self.at, self.via, self.operation)
     }
 }
 
@@ -82,60 +136,80 @@ fn repositories() -> PathBuf {
     })
 }
 
-/// Runs `operation` against a server that stops at `at`; with `cancel_it`, cancels once the server has stopped.
-/// Returns the failure and the time from the server stopping, or from the cancel, to the operation's end. Of a push the time begins
-/// with the last bytes that went, when that is later, and the third value says how much later: what a server doesn't read any
-/// more still fills the buffers on the way to it, and the limit is for the time in which nothing goes. An operation that does not
+struct Ended {
+    error: anyhow::Error,
+    /// From the server stopping, or from the cancel, to the operation's end. Of a push the time begins with the last bytes that
+    /// went, when that is later: what a server doesn't read any more still fills the buffers on the way to it, and the limit is
+    /// for the time in which nothing goes.
+    took: Duration,
+    /// How much later that was.
+    later: Duration,
+    /// Where the server stopped, in its words.
+    stopped: String,
+}
+
+/// Runs a row; with `cancel_after`, cancels that long after the server has stopped. An operation that does not
 /// end by itself is cancelled after `NO_END`, so that the next row has its turn; that is a failure with that time.
-fn run(at: At, operation: &str, limit: Duration, cancel_it: bool) -> (anyhow::Error, Duration, Duration) {
-    let scratch = Scratch::new(&format!("silent_{at:?}_{}", operation.replace(' ', "_")));
-    let secure = matches!(at, At::Handshake | At::AfterTls);
+fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
+    let Row { at, via, operation } = row;
+    let name = row.to_string().replace(' ', "_");
+    let scratch = Scratch::new(&format!("silent_{name}"));
+    let secure = matches!(via, Via::Https | Via::HttpsChunks);
     let tls = init().root.join("tls");
     let (cert, key) = (tls.join("cert.pem"), tls.join("key.pem"));
     let word = match at {
-        At::Connect | At::Handshake | At::SshConnect => "connect",
+        At::Connect | At::Handshake => "connect",
         At::AfterTls => "tls",
-        At::Request | At::SshRequest => "request",
-        At::Middle | At::Chunk | At::Report | At::SshMiddle => "middle",
+        At::Request => "request",
+        _ => "middle",
     };
-    let mut args = vec!["--mode", "stall", "--at", word];
-    let git_text = init().server_git.to_str().unwrap().to_string();
-    args.extend(["--git", &git_text]);
-    if operation == "test connection" {
-        args.extend(["--middle-of", "advertisement"]);
-    }
-    if matches!(at, At::Chunk | At::Report) {
-        args.push("--chunked");
-    }
-    if at == At::Report {
-        args.extend(["--middle-of", "report"]);
-    }
-    if at == At::AfterTls {
-        args.extend(["--cert", cert.to_str().unwrap(), "--key", key.to_str().unwrap()]);
-    }
-    let name = format!("stall-{at:?}-{}", operation.replace(' ', "_"));
-    let server = if matches!(at, At::SshRequest | At::SshMiddle) {
-        let early: &[&str] = if operation == "test connection" { &["--stall-early"] } else { &[] };
-        harness::ssh_backend(&name, &[&["--stall-at", word], early].concat())
+    let place = match at {
+        At::BeforeThePack => "before",
+        At::OneByteLater => "further",
+        At::AfterAPacket => "after",
+        _ => "inside",
+    };
+    // (a fetch and a clone over SSH stop in a large pack, so that much has gone before)
+    let is_large = at == At::Middle && via == Via::Ssh && operation != "push";
+    let server = if via == Via::Ssh && at != At::Connect {
+        let mut args = vec!["--stall-at", word, "--stall-place", place];
+        if operation == "test connection" {
+            args.push("--stall-early");
+        } else if is_large {
+            args.extend(["--stall-after", "1048576"]);
+        }
+        harness::ssh_backend(&format!("stall-{name}"), &args)
     } else {
-        harness::fixture(&name, &args)
+        let git_text = init().server_git.to_str().unwrap().to_string();
+        let mut args = vec!["--mode", "stall", "--at", word, "--place", place, "--git", &git_text];
+        if operation == "test connection" {
+            args.extend(["--middle-of", "advertisement"]);
+        } else if operation == "push" && at != At::Middle {
+            args.extend(["--middle-of", "report"]);
+        }
+        if matches!(via, Via::Chunks | Via::HttpsChunks) {
+            args.push("--chunked");
+        }
+        if secure && at != At::Handshake {
+            args.extend(["--cert", cert.to_str().unwrap(), "--key", key.to_str().unwrap()]);
+        }
+        harness::fixture(&format!("stall-{name}"), &args)
     };
 
     let made = repositories();
     let (work, reader) = (scratch.path("work"), scratch.path("reader"));
     copy_all(&made.join("work"), &work);
     copy_all(&made.join("reader"), &reader);
-    // (a fetch and a clone need a pack that has a middle)
-    let served = if at == At::SshMiddle && operation != "push" { "large.git" } else { "a.git" };
+    let served = if is_large { "large.git" } else { "a.git" };
     copy_all(&made.join(served), &server.root.join("a.git"));
-    let scheme = match (at.is_ssh(), secure) {
-        (true, _) => "ssh",
-        (_, true) => "https",
-        _ => "http",
+    let scheme = match via {
+        Via::Ssh => "ssh",
+        Via::Https | Via::HttpsChunks => "https",
+        Via::Http | Via::Chunks => "http",
     };
-    let user = if at.is_ssh() { "git@" } else { "" };
+    let user = if via == Via::Ssh { "git@" } else { "" };
     let url = format!("{scheme}://{user}127.0.0.1:{}/a.git", server.port);
-    let profile = at.is_ssh().then(|| {
+    let profile = (via == Via::Ssh).then(|| {
         let folder = init().root.join("home/.ssh");
         std::fs::create_dir_all(&folder).unwrap();
         let key = init().servers.host_public_key(false);
@@ -171,20 +245,16 @@ fn run(at: At, operation: &str, limit: Duration, cancel_it: bool) -> (anyhow::Er
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
                 if server.log_lines().iter().any(|line| line.starts_with("STALL")) {
                     let stopped = Instant::now();
-                    if !cancel_it {
-                        while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                            if stopped.elapsed() > NO_END {
-                                cancel.cancel();
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(10));
+                    let wait = cancel_after.unwrap_or(NO_END);
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        if stopped.elapsed() > wait {
+                            let cancelled = Instant::now();
+                            cancel.cancel();
+                            return Some(if cancel_after.is_some() { cancelled } else { stopped });
                         }
-                        return Some(stopped);
+                        std::thread::sleep(Duration::from_millis(10));
                     }
-                    std::thread::sleep(Duration::from_millis(200));
-                    let cancelled = Instant::now();
-                    cancel.cancel();
-                    return Some(cancelled);
+                    return Some(stopped);
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -203,11 +273,15 @@ fn run(at: At, operation: &str, limit: Duration, cancel_it: bool) -> (anyhow::Er
         (result, ended, watcher.join().unwrap())
     });
     let error = result.expect_err("the server never finishes");
-    let stopped = stopped.unwrap_or_else(|| {
-        panic!("{at:?} {operation}: the server did not get there: {error:#}: {:?}", server.log_lines())
-    });
-    let begins = went.get().filter(|_| !cancel_it).map_or(stopped, |went| went.max(stopped));
-    (error, ended.saturating_duration_since(begins), begins - stopped)
+    let log = server.log_lines();
+    let stopped = stopped.unwrap_or_else(|| panic!("{row}: the server did not get there: {error:#}: {log:?}"));
+    let begins = went.get().filter(|_| cancel_after.is_none()).map_or(stopped, |went| went.max(stopped));
+    Ended {
+        error,
+        took: ended.saturating_duration_since(begins),
+        later: begins - stopped,
+        stopped: log.into_iter().find(|line| line.starts_with("STALL")).unwrap_or_default(),
+    }
 }
 
 /// Ends the program as a failure when one operation takes longer than any time limit in it can explain and doesn't hear a cancel
@@ -236,74 +310,69 @@ impl Drop for EndsIn2Minutes {
     }
 }
 
-fn table(at: &[At], cancel_it: bool) {
+fn table(cancel_it: bool) {
     if !harness::enabled() {
         println!("SKIPPED: set {} = 1 to run the transport tests", harness::GATE);
         return;
     }
     let _serial = serial();
     let (wrong, ended) = (Mutex::new(Vec::new()), Arc::new(Mutex::new(Vec::new())));
-    let rows: Vec<_> = at.iter().flat_map(|at| at.operations().iter().map(|operation| (*at, *operation))).collect();
+    let rows = Row::all();
     // (before the first row's two minutes begin)
     repositories();
-    side_by_side(&rows, |&(at, operation)| {
-        // (a push over http whose server stops reading: on Windows its buffers took more bytes for up to 1.7 s, whatever the limit,
-        // and the limit begins after the last of them. That is within the first MB, of which the progress tells nothing. So the
-        // limit is longer here. On a Mac they are 5 s, once, whatever the limit (tried with 8, 12
-        // and 20 s), so that twice the limit is allowed for this row: a second wait doesn't fit into that either)
-        let sends = at == At::Middle && operation == "push";
-        let long = cancel_it || sends;
-        let limit = Duration::from_secs(if long { 8 } else { 3 });
+    let check = |row: &Row, limit: Duration| {
+        // (where the limit doesn't count, twice its time goes by before the cancel)
+        let has_no_limit = row.at == At::BeforeThePack;
+        let cancel_after = match (cancel_it, has_no_limit) {
+            (true, _) => Some(Duration::from_millis(200)),
+            (false, true) => Some(limit * 2),
+            (false, false) => None,
+        };
         let whole = Instant::now();
-        let guard = EndsIn2Minutes::begin(format!("{at:?} {operation}, with Cancel: {cancel_it}"), ended.clone());
-        let (error, took, later) = run(at, operation, limit, cancel_it);
+        let guard = EndsIn2Minutes::begin(format!("{row}, with Cancel: {cancel_it}"), ended.clone());
+        let Ended { error, took, later, stopped } = run(*row, limit, cancel_after);
         drop(guard);
         // (a push that is cut off while it sends may have reached the server: a type of its own)
         let end = push_unsure(&error).map(|unsure| &unsure.end);
-        let right = if cancel_it {
+        let right = if cancel_after.is_some() {
             (is_cancelled(&error) || end == Some(&PushEnd::Cancelled)) && took < Duration::from_secs(1)
         } else {
             // (one limit, not one for each step that waits)
             (timed_out(&error).is_some() || matches!(end, Some(PushEnd::TimedOut(..))))
-                && took < limit + if sends { limit } else { limit / 2 }
+                && took < limit + if row.sends() { limit } else { limit / 2 }
         };
         let said = format!(
-            "{at:?} {operation}: {took:?} (bytes went for {later:?} before that; with its preparation {:?}) {error:#}",
+            "{row}: {took:?} (bytes went for {later:?} before that; with its preparation {:?}) {stopped}: {error:#}",
             whole.elapsed()
         );
         println!("{said}");
         ended.lock().unwrap().push(said);
         if !right {
-            wrong.lock().unwrap().push(format!("{at:?} {operation}: {took:?}: {error:#}"));
+            wrong.lock().unwrap().push(format!("{row}: {took:?}: {stopped}: {error:#}"));
         }
-    });
+    };
+    if cancel_it {
+        side_by_side(&rows, |row| check(row, Duration::from_secs(8)));
+    } else {
+        // (the limit is one for the whole process, as libgit2 has it: a row with another one doesn't run beside these)
+        let (alone, together): (Vec<_>, Vec<_>) = rows.iter().copied().partition(|row| row.sends());
+        side_by_side(&together, |row| check(row, row.limit()));
+        side_by_side(&alone, |row| check(row, row.limit()));
+    }
     let wrong = wrong.into_inner().unwrap();
     assert_eq!(ended.lock().unwrap().len(), rows.len());
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-const ALL: [At; 10] = [
-    At::Middle,
-    At::Chunk,
-    At::Report,
-    At::Connect,
-    At::Handshake,
-    At::AfterTls,
-    At::Request,
-    At::SshConnect,
-    At::SshRequest,
-    At::SshMiddle,
-];
-
 #[test]
 fn a_silent_server_ends_every_operation_at_the_time_limit() {
-    table(&ALL, false);
+    table(false);
 }
 
 #[test]
 fn cancel_ends_a_wait_on_a_silent_server_at_once() {
     // (100 ms is the promise, the second in `table` is for a busy machine; it was the read limit, 120 s in the app)
-    table(&ALL, true);
+    table(true);
 }
 
 /// How long a fetch of a pack of 50 MB takes, over http and https, beside Git's: to compare two states of the engine.

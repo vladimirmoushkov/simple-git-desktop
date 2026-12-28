@@ -377,6 +377,7 @@ fn the_attribute_check_of_line_staging_equals_gits() {
     let path = sandbox.init("repo");
     run(&path, &["config", "diff.zip.textconv", "cat"]);
     run(&path, &["config", "diff.plain.xfuncname", "^x"]);
+    run(&path, &["config", "filter.special.clean", "cat"]);
     sandbox.write(
         &path,
         ".gitattributes",

@@ -4,9 +4,12 @@
 
 #[path = "common/mod.rs"]
 mod common;
+#[path = "common/git_does.rs"]
+mod git_does;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
+use git_does::{Plain, Writes};
 use sgd_core::*;
 use std::path::{Path, PathBuf};
 use support::*;
@@ -90,13 +93,13 @@ fn state(dir: &Path) -> String {
     format!("{index}{head}{}", files(dir).join("\n"))
 }
 
-fn git_as_program() -> Git {
+fn git_as_program() -> Plain {
     let mut variables = base_variables();
     variables.extend(dated(T0 + 100));
-    Git::with_environment(common::git_executable(), variables)
+    Plain::with(variables)
 }
 
-type Move = fn(&Git, &RepositoryLocation) -> anyhow::Result<()>;
+type Move = fn(&dyn Writes, &RepositoryLocation) -> anyhow::Result<()>;
 
 fn id_of(at: &RepositoryLocation, name: &str) -> String {
     git_ok(at.worktree_path.as_ref().unwrap(), &["rev-parse", name]).trim().to_string()
@@ -151,7 +154,7 @@ fn moves_like_git(is_one: bool, setting: Option<&str>) -> usize {
         ] {
             for (name, run) in MOVES {
                 let what = format!("{name} {kind} {path} beside {}", other.0);
-                let [ours, git] = [native_dated(T0 + 100), git_as_program()].map(|git| {
+                let [ours, git] = [&native_dated(T0 + 100) as &dyn Writes, &git_as_program()].map(|git| {
                     let sb = Sandbox::new("folder_spellings");
                     // (main has a commit of its own, so that a merge is one)
                     let own = [before, &[("own.txt", "own\n")]].concat();
@@ -161,7 +164,7 @@ fn moves_like_git(is_one: bool, setting: Option<&str>) -> usize {
                         None => git_ok(&dir, &["config", "--unset", "core.ignorecase"]),
                     };
                     let start = state(&dir);
-                    let done = run(&git, &location(&dir)).map_err(|error| format!("{error:#}"));
+                    let done = run(git, &location(&dir)).map_err(|error| format!("{error:#}"));
                     let kept = std::fs::read_to_string(dir.join(other.0)).ok();
                     assert_eq!(kept.as_deref(), Some(other.1), "{what}: {done:?}");
                     let status = git_ok(&dir, &["-c", "core.ignorecase=false", "status", "--porcelain", "-uno"]);
@@ -268,7 +271,7 @@ fn a_spelling_that_is_not_certain_is_refused() {
 #[test]
 fn three_spellings_of_the_one_folder_are_one_folder() {
     let beside = [("DD/a", "a\n"), ("Dd/b", "b\n"), ("dD/c", "c\n")];
-    let [ours, git] = [native_dated(T0 + 100), git_as_program()].map(|git| {
+    let [ours, git] = [&native_dated(T0 + 100) as &dyn Writes, &git_as_program()].map(|git| {
         let sb = Sandbox::new("folder_spellings_three");
         let base = [&beside[..], &[("dd/X", "one\n")]].concat();
         let theirs = [&beside[..], &[("dd/X", "two\n"), ("dd/new", "new\n")]].concat();

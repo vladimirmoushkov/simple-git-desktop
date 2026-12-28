@@ -105,9 +105,9 @@ pub fn location(folder: &Path, variables: &[(&str, &str)]) -> Option<RepositoryL
     let found: Vec<&str> = found.lines().collect();
     let [common, git, bare, top] = found[..] else { return None };
     Some(RepositoryLocation {
-        common_directory: PathBuf::from(common),
-        git_directory: PathBuf::from(git),
-        worktree_path: Some(PathBuf::from(top)),
+        common_directory: as_the_system_writes(common),
+        git_directory: as_the_system_writes(git),
+        worktree_path: Some(as_the_system_writes(top)),
         is_bare: bare == "true",
     })
 }
@@ -120,8 +120,14 @@ fn references(directory: &Path, format: &str, under: &[&str]) -> Vec<Vec<String>
     String::from_utf8_lossy(&found).lines().map(|line| line.split('\0').map(str::to_string).collect()).collect()
 }
 
+/// A path that Git printed, spelled as the engine gives it: Git writes `C:/a/b` on Windows. (Two such paths are equal, but
+/// not their texts, which many tests compare.)
+fn as_the_system_writes(path: &str) -> PathBuf {
+    if cfg!(windows) { PathBuf::from(path.replace('/', "\\")) } else { PathBuf::from(path) }
+}
+
 fn folder(path: &str) -> Option<PathBuf> {
-    (!path.is_empty()).then(|| PathBuf::from(path))
+    (!path.is_empty()).then(|| as_the_system_writes(path))
 }
 
 /// The local branches and the folder each is checked out in.
@@ -168,7 +174,7 @@ pub fn worktrees(directory: &Path) -> Vec<Worktree> {
         let get = |name: &str| lines.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string());
         let branch = get("branch").map(|name| name.strip_prefix("refs/heads/").unwrap_or(&name).to_string());
         worktrees.push(Worktree {
-            path: PathBuf::from(get("worktree").expect("a path")),
+            path: as_the_system_writes(&get("worktree").expect("a path")),
             head: get("HEAD"),
             branch,
             is_main: worktrees.is_empty(),
@@ -285,7 +291,8 @@ pub fn line_blocker(directory: &Path, path: &str) -> Option<String> {
 }
 
 /// What Git's files and history say of a cherry-pick in progress: the commit it stopped on, the one being picked, the
-/// steps after it, the commits made since the start (oldest first), where it started, and whether `-x` is recorded.
+/// steps after it, the commits made since the start (oldest first), where it started, and its options: whether `-x` is
+/// recorded, the parent that a merge is compared with, and whether nothing is committed.
 pub struct Pick {
     pub pick_head: Option<String>,
     pub current: Option<Commit>,
@@ -293,6 +300,8 @@ pub struct Pick {
     pub applied: Vec<Commit>,
     pub original_head: Option<String>,
     pub record_origin: bool,
+    pub mainline: Option<u32>,
+    pub no_commit: bool,
 }
 
 /// None where no cherry-pick is in progress.
@@ -326,7 +335,12 @@ pub fn cherry_pick(directory: &Path) -> Option<Pick> {
     let said = |name: &str, words: &str| read(name).is_some_and(|text| text.contains(words));
     let record_origin =
         said("sequencer/opts", "record-origin = true") || said("MERGE_MSG", "(cherry picked from commit ");
-    Some(Pick { pick_head, current, remaining, applied, original_head, record_origin })
+    // (the options are kept as a file of settings)
+    let options = git.join("sequencer/opts").to_string_lossy().into_owned();
+    let option = |kind: &str, name: &str| line(directory, &["config", "--file", &options, kind, "--get", name]);
+    let mainline = option("--type=int", "options.mainline").map(|parent| parent.parse().expect("a parent's number"));
+    let no_commit = option("--type=bool", "options.no-commit").as_deref() == Some("true");
+    Some(Pick { pick_head, current, remaining, applied, original_head, record_origin, mainline, no_commit })
 }
 
 /// The object `name` leads to, None where Git finds none.

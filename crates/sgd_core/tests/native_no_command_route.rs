@@ -161,6 +161,7 @@ fn a_patch_that_is_not_made_in_process_is_unsupported_with_its_reason() {
     let found = assert_declined(f.git.patch(&f.location, &renamed), &f.git, "renamed");
     assert!(found.requirement.contains("renamed"), "{found:?}");
     // A file with an attribute that changes how Git reads it (a filter of the person's own).
+    run(&f.path, &["config", "filter.own.clean", "cat"]);
     std::fs::write(f.path.join(".gitattributes"), "*.own filter=own -text\n").unwrap();
     std::fs::write(f.path.join("notes.own"), "text\n").unwrap();
     let mut filtered = worktree_request(&f, DiffKind::Untracked);

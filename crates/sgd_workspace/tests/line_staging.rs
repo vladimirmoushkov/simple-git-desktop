@@ -305,21 +305,20 @@ fn the_commands_say_why_lines_cannot_be_picked(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_filtered_file_clears_its_picked_lines_and_says_why(cx: &mut TestAppContext) {
-    let sandbox = Sandbox::new("lines_filtered");
-    let repo = sandbox.repository("repo", &[(".gitattributes", "*.dat filter=demo\n"), ("a.dat", "one\n")]);
-    run(&repo, &["config", "filter.demo.clean", "cat"]);
+fn a_converted_file_clears_its_picked_lines_and_says_why(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("lines_converted");
+    let repo = sandbox.repository("repo", &[(".gitattributes", "*.dat diff=demo\n"), ("a.dat", "one\n")]);
+    run(&repo, &["config", "diff.demo.textconv", "cat"]);
     sandbox.write(&repo, "a.dat", "one\ntwo\n");
-    // The command route: the built-in engine runs no filter, so it shows no comparison of this file.
-    let app = Harness::open_with_command_git(cx, &repo);
+    let app = Harness::open(cx, &repo);
     let doc = wait_shown(&app, cx, "a.dat", DiffKind::Worktree);
     let lines = lines(&app, cx);
     toggle(&app, cx, Layout::Split, 1, row_with(&doc, Layout::Split, 1, "two"));
     // The check runs on a worker after the first pick; its answer clears the pick and disables the commands.
-    assert!(pump(cx, |cx| lines.read_with(cx, |lines, _| !lines.enabled())), "the filter was not found");
+    assert!(pump(cx, |cx| lines.read_with(cx, |lines, _| !lines.enabled())), "the diff driver was not found");
     assert_eq!(lines.read_with(cx, |lines, _| lines.count()), 0);
     let reason = command(&app, cx, changes_commands::STAGE_LINES).2;
-    assert!(reason.contains("“demo” filter"), "{reason}");
+    assert!(reason.contains("“demo” diff driver"), "{reason}");
     assert_eq!(app.notice(cx).as_deref(), Some(reason.as_str()));
 }
 

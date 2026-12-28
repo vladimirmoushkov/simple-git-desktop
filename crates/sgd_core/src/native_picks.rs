@@ -485,7 +485,7 @@ pub(crate) fn line_staging_blocker(git: &Git, worktree: &Path, path: &str) -> Re
     let info = Some(repo.commondir().join("info").join("attributes"));
     let attributes =
         Attributes::new(Sources::new(&config, locations.system, locations.xdg, info, workdir, IndexFallback::Use)?);
-    let resolved = attributes.resolve(path, &Git2Index(&repo))?;
+    let resolved = crate::filter_commands::without_idle(&config, attributes.resolve(path, &Git2Index(&repo))?);
     let name = path.rfind('/').map_or(path, |slash| &path[slash + 1..]);
     let named = |value: &str| !matches!(value, "unspecified" | "unset" | "set" | "");
     if let Setting::Value(value) = resolved.get("filter")

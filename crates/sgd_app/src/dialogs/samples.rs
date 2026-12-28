@@ -53,6 +53,7 @@ pub const NAMES: &[&str] = &[
     "signin-credentials",
     "signin-credentials-rejected",
     "signin-credentials-only-here",
+    "signin-credentials-not-saved",
     "signin-credentials-404",
     "signin-credentials-other-account",
     "signin-credentials-long",
@@ -256,6 +257,26 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
                     },
                     other_accounts: vec!["ann".into()],
                     in_a_clone: true,
+                    ..Default::default()
+                },
+            },
+            true,
+            OsInfo::current(),
+        )),
+        "signin-credentials-not-saved" => over!(CredentialsDialog::new(
+            CredentialsPrompt {
+                url: "https://git.example.com/team/orchard-planner.git".into(),
+                host: "git.example.com".into(),
+                username: None,
+                reason: CredentialsReason::NothingStored,
+                saved_refused: false,
+                username_locked: false,
+                large_files: None,
+                header_kept_back: None,
+                extras: CredentialsExtras {
+                    place: CredentialsPlace::NotSaved {
+                        repository: "https://git.example.com/team/orchard-planner.git".into(),
+                    },
                     ..Default::default()
                 },
             },

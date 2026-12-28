@@ -343,8 +343,9 @@ pub(crate) fn read_index_unless(path: &Path, ids: Format, stops: &dyn Fn() -> bo
     Some(index)
 }
 
-/// From this size of an index on its checksum is computed beside the reading of its entries. Below, the
-/// second thread gains nothing on a busy computer, and now and then it waits longer for a core than it saves.
+/// From this size of an index on its checksum is computed beside the reading of its entries: about 44,000 to 48,000 files, fewer
+/// with longer paths. At 50,000 files it was a gain in every round on a busy computer, with both kinds of ids. At 20,000 there was
+/// none to rely on: now and then the second thread waits longer for a core than it saves.
 const BYTES_FOR_A_THREAD: usize = 4 << 20;
 
 /// The entries, and whether the checksum at the end of the file is right. None when the entries cannot be read, whatever the

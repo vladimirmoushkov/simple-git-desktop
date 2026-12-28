@@ -213,7 +213,7 @@ fn n2_a_lock_that_is_not_provably_the_dead_switchs_is_never_removed() {
     std::fs::write(
         git.join("sgd-switch-owner"),
         format!(
-            "sgd-owner 1\nhost {}\npid {dead}\nstart -\nnonce 00112233445566778899aabbccddeeff\nhead-lock 1:2\nindex-lock 1:3\n",
+            "sgd-owner 1\nhost {}\npid {dead}\nstart 1\nnonce 00112233445566778899aabbccddeeff\nhead-lock 1:2\nindex-lock 1:3\n",
             sgd_core::native_write::lock_owner::host_name().unwrap_or_default()
         ),
     )

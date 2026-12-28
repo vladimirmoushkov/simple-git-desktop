@@ -310,7 +310,7 @@ fn a_merge_in_progress_is_unclean() {
 
 #[test]
 fn a_main_a_missing_and_a_locked_worktree_are_refused_as_git_refuses_them() {
-    let s = sides("rm_refusals", &["wts/locked", "wts/reason", "wts/gone", "wts/lockedgone"]);
+    let s = sides("rm_refusals", &["wts/locked", "wts/reason", "wts/gone", "wts/lockedgone", "wts/away"]);
     // not a worktree, and the main one (named as a linked one: the app never does, the engine still answers as Git)
     let outcome = remove_both(&s, "nowhere", 0, "not a worktree");
     assert!(matches!(&outcome, Outcome::Failed(128, text) if text.contains("is not a working tree")), "{outcome:?}");
@@ -348,10 +348,12 @@ fn a_main_a_missing_and_a_locked_worktree_are_refused_as_git_refuses_them() {
     for folder in ["wts/locked", "wts/reason"] {
         assert_eq!(remove_both(&s, folder, 2, "locked, forced twice"), Outcome::Done);
     }
-    // a folder that is gone: the registration goes (and a locked one is refused like any locked one)
+    // a folder that is gone: the registration goes (and a locked one is refused like any locked one), and that of another
+    // worktree whose folder is not there now, say on a drive that is not connected, stays
     both(&s, |root| {
-        std::fs::remove_dir_all(root.join("wts/gone")).unwrap();
-        std::fs::remove_dir_all(root.join("wts/lockedgone")).unwrap();
+        for folder in ["wts/gone", "wts/lockedgone", "wts/away"] {
+            std::fs::remove_dir_all(root.join(folder)).unwrap();
+        }
     });
     for (repo, root) in [(&s.git, &s.git_root), (&s.native, &s.native_root)] {
         git_ok(repo, &["worktree", "lock", "--", &root.join("wts/lockedgone").display().to_string()]);
@@ -360,6 +362,7 @@ fn a_main_a_missing_and_a_locked_worktree_are_refused_as_git_refuses_them() {
     let outcome = remove_both(&s, "wts/lockedgone", 0, "locked and missing");
     assert!(matches!(outcome, Outcome::Failed(128, _)), "{outcome:?}");
     assert_eq!(remove_both(&s, "wts/lockedgone", 2, "locked and missing, forced twice"), Outcome::Done);
+    assert!(s.native.join(".git/worktrees/away/HEAD").exists(), "the worktree that is away was dropped");
 }
 
 #[test]

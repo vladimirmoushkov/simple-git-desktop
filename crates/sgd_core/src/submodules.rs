@@ -276,7 +276,7 @@ pub(crate) fn sets_submodule_ignore(file: &Path) -> bool {
     }
 }
 
-fn ignore_setting(text: &str) -> bool {
+pub(crate) fn ignore_setting(text: &str) -> bool {
     // After the keyword: blanks (not a line break), then "=" or the end of the line.
     fn settled(rest: &str) -> bool {
         let rest = rest.trim_start_matches(|c: char| c.is_whitespace() && c != '\n');

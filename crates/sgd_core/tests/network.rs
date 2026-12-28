@@ -118,10 +118,10 @@ fn remotes_are_listed_and_the_remote_page_is_derived_from_the_url() {
 
 /// Simulated: validation only, no key, agent or credential store is involved.
 #[test]
-fn an_authentication_profile_that_cannot_work_is_refused_before_git_runs() {
-    let sandbox = Sandbox::new("an_authentication_profile_that_cannot_work_is_refused_before_git_runs");
+fn an_authentication_profile_that_cannot_work_is_refused_before_a_transfer() {
+    let sandbox = Sandbox::new("an_authentication_profile_that_cannot_work_is_refused_before_a_transfer");
     let (_, local) = setup(&sandbox);
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&local).unwrap();
     let missing_key = GitAuthentication {
         kind: GitAuthenticationKind::OpenSshKey,
@@ -130,8 +130,8 @@ fn an_authentication_profile_that_cannot_work_is_refused_before_git_runs() {
     };
     let profiles = std::collections::HashMap::from([("origin".to_string(), missing_key)]);
     let error = git.fetch(&location, &Cancel::new(), Some(&profiles)).unwrap_err();
-    // Refused by validation (no SSH client was chosen), before any transfer starts.
-    assert_eq!(error.to_string(), "Choose an installed SSH client program.");
+    // Refused by validation (an SSH profile for a folder as the address), before any transfer starts.
+    assert_eq!(error.to_string(), "Choose an SSH URL for this authentication method.");
     assert!(!is_cancelled(&error));
 }
 

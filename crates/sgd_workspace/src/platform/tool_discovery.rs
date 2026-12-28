@@ -526,6 +526,16 @@ mod tests {
         assert_eq!(discovery(linux).ssh_clients(SshClientKind::OpenSsh), ["/usr/local/bin/ssh", "/opt/ssh/bin/ssh"]);
     }
 
+    // C#: A_git_reached_through_a_linked_folder_is_listed_once_under_the_first_path_found (Git is no longer looked for)
+    #[test]
+    fn a_client_reached_through_a_linked_folder_is_listed_once_under_the_first_path_found() {
+        let probe = FakeProbe::new(OsFamily::Linux)
+            .with_files(["/usr/bin/ssh", "/bin/ssh", "/opt/ssh/bin/ssh"])
+            .with_link("/bin", "/usr/bin")
+            .with_env("PATH", "/bin:/usr/bin:/opt/ssh/bin");
+        assert_eq!(discovery(probe).ssh_clients(SshClientKind::OpenSsh), ["/usr/bin/ssh", "/opt/ssh/bin/ssh"]);
+    }
+
     // ------------------------------------------------------------------ GCM and agents
 
     // C#: Credential_manager_is_detected_per_os_and_reported_when_missing

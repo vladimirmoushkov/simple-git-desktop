@@ -5,9 +5,12 @@
 
 #[path = "common/mod.rs"]
 mod common;
+#[path = "common/git_does.rs"]
+mod git_does;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
+use git_does::{Plain, Writes};
 use git2::{ObjectType, Oid, Repository};
 use std::path::{Path, PathBuf};
 use support::merges::{act, state};
@@ -141,7 +144,7 @@ fn a_file_both_sides_add_with_two_modes_is_gits_conflict() {
     }
 }
 
-/// The same for a stash that holds the file: the conflict is written as the command route does it.
+/// The same for a stash that holds the file: the conflict is written as Git writes it.
 #[cfg(unix)]
 #[test]
 fn a_stash_with_a_file_added_with_another_mode_is_gits_conflict() {
@@ -160,16 +163,15 @@ fn a_stash_with_a_file_added_with_another_mode_is_gits_conflict() {
             git_dated_ok(d, T0 + 5, &["stash", "push", "-q"]);
             git_ok(d, &["switch", "-q", "main"]);
         });
-        let apply = |engine: sgd_core::Git, at: sgd_core::RepositoryLocation| {
+        let apply = |engine: &dyn Writes, at: sgd_core::RepositoryLocation| {
             let stash = engine.stashes(&at).unwrap().remove(0);
             engine.apply_stash(&at, &stash, false, &sgd_core::Cancel::new()).unwrap()
         };
         let mut variables = base_variables();
         variables.extend(dated(T0 + 9));
-        let command = sgd_core::Git::with_environment(common::git_executable(), variables);
-        let by_git = apply(command, location(&pair.git));
+        let by_git = apply(&Plain::with(variables), location(&pair.git));
         assert!(by_git.has_conflicts(), "fixture: Git has a conflict");
-        assert_eq!(apply(native_dated(T0 + 9), pair.location()), by_git, "{stashed}, {a:?}, {b:?}");
+        assert_eq!(apply(&native_dated(T0 + 9), pair.location()), by_git, "{stashed}, {a:?}, {b:?}");
         assert_eq!(state(&pair.git), state(&pair.native), "{stashed}, {a:?}, {b:?}");
     }
 }
@@ -360,7 +362,8 @@ fn renormalize_with_ident_or_a_filter_outside_the_commits_is_as_git_or_refused()
     for (rule, on_disk, in_info) in [
         ("f ident\n", true, true),
         ("[attr]mine ident\nf mine\n", true, true),
-        ("f filter=none\n", true, true),
+        // (the settings have no command for it, so it is none)
+        ("f filter=none\n", false, true),
         ("f -ident\n", false, true),
         ("g ident\n", false, true),
         ("f ident=x\n", false, false),
@@ -1406,13 +1409,13 @@ fn a_stash_with_a_moved_file_that_meets_another_is_laid_out_as_git_does() {
                 git_dated_ok(d, T0 + 5, &["stash", "push", "-q"]);
                 git_ok(d, &["switch", "-q", "main"]);
             });
-            let apply = |engine: sgd_core::Git, at: sgd_core::RepositoryLocation| {
+            let apply = |engine: &dyn Writes, at: sgd_core::RepositoryLocation| {
                 let stash = engine.stashes(&at).unwrap().remove(0);
                 engine.apply_stash(&at, &stash, drop, &sgd_core::Cancel::new()).unwrap()
             };
-            let by_git = apply(oracle(T0 + 9), location(&pair.git));
+            let by_git = apply(&oracle(T0 + 9), location(&pair.git));
             assert!(by_git.has_conflicts(), "fixture: {case}");
-            assert_eq!(apply(native_dated(T0 + 9), pair.location()), by_git, "{case}");
+            assert_eq!(apply(&native_dated(T0 + 9), pair.location()), by_git, "{case}");
             assert_eq!(state(&pair.git), state(&pair.native), "{case}");
             pair.both(|d| assert_eq!(git_ok(d, &["stash", "list"]).lines().count(), 1, "{case}"));
         }
@@ -1486,13 +1489,11 @@ fn two() -> String {
     (0..10).map(|n| format!("another text, its number {n}\n")).collect()
 }
 
-/// The Git program behind the same interface, at one time.
-fn oracle(time: i64) -> sgd_core::Git {
+/// The plain commands behind the same interface, at one time.
+fn oracle(time: i64) -> Plain {
     let mut variables = base_variables();
     variables.extend(dated(time));
-    let git = sgd_core::Git::with_environment(common::git_executable(), variables);
-    git.locations().confirmed();
-    git
+    Plain::with(variables)
 }
 
 /// What a person does next, after each of these conflicts: one side for every name, or the files as they are, and Commit;

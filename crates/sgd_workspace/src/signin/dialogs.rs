@@ -437,6 +437,7 @@ impl CredentialsDialog {
             .filter(|_| (!stranger && !prompt.reason.is_for_another_account()) || prompt.username_locked)
             .unwrap_or_default();
         let store_name = password_store_name(os);
+        let can_save = can_save && !matches!(prompt.extras.place, CredentialsPlace::NotSaved { .. });
         let save = can_save && !stranger;
         let secret = Secret::new();
         Self { state, prompt, username, secret, can_save, save, only_here: false, store_name, scheme, server }
@@ -664,6 +665,16 @@ impl CredentialsDialog {
 
     pub fn can_save(&self) -> bool {
         self.can_save
+    }
+
+    /// What stands in the place of the save box where there is none.
+    pub fn not_saved_note(&self) -> Option<&'static str> {
+        if matches!(self.prompt.extras.place, CredentialsPlace::NotSaved { .. }) {
+            return Some(
+                "Your Git settings switch saved sign-ins off for this address (an empty credential.helper). Your sign-in is kept for this repository until the app closes.",
+            );
+        }
+        (!self.can_save).then_some("Your sign-in is kept until the app closes.")
     }
 
     pub fn save(&self) -> bool {

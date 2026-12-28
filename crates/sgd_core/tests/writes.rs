@@ -123,7 +123,7 @@ fn stage_and_unstage_need_at_least_one_file() {
 #[test]
 fn a_bare_repository_has_no_working_checkout_to_write_in() {
     let sandbox = Sandbox::new("a_bare_repository_has_no_working_checkout_to_write_in");
-    let git = common::git();
+    let git = common::native([]);
     let bare = sandbox.path(&["bare.git"]);
     run(&sandbox.root, &["init", "--quiet", "--bare", &bare.to_string_lossy()]);
     let location = open(&git, &bare);
@@ -141,7 +141,10 @@ fn a_bare_repository_has_no_working_checkout_to_write_in() {
         index_object: None,
     };
     let error = git.stage(&location, &[file]).unwrap_err();
-    assert_eq!(error.downcast_ref::<GitError>().unwrap().message, "Select a working checkout.");
+    assert_eq!(
+        error.to_string(),
+        "Simple Git Desktop can't stage yet: the repository has no working folder (it is bare)."
+    );
     assert!(git.switch(&location, "main", None, &Cancel::new()).is_err());
 }
 

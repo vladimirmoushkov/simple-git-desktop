@@ -657,6 +657,22 @@ fn the_attributes_of_the_tree_decide_the_bytes() {
     assert_eq!(std::fs::read(ours.join("note.enc")).unwrap(), b"hello\n");
     assert_eq!(std::fs::read(ours.join("a.txt")).unwrap(), b"a\r\n");
 
+    // a filter is one where the settings have a command for it, whichever way the files are written
+    let own =
+        [file(".gitattributes", "*.own filter=own\n*.idle filter=idle\n"), file("a.own", "a\n"), file("a.idle", "a\n")];
+    let filters = remote(&sandbox, "filters", &own);
+    turn.global("[filter \"own\"]\n\tsmudge = cat\n");
+    for own_writer in [true, false] {
+        set_clone_own_writer_for_tests(Some(own_writer));
+        let ours = sandbox.path(&[&format!("filters-{own_writer}")]);
+        let notes = clone(&filters, &ours).unwrap();
+        assert_eq!(notes, ["1 file is set to be changed by a filter (a.own): written as stored, without the filter."]);
+        for name in ["a.own", "a.idle"] {
+            assert_eq!(std::fs::read(ours.join(name)).unwrap(), b"a\n", "{name}");
+        }
+    }
+    set_clone_own_writer_for_tests(Some(true));
+
     // settings Git refuses (it clones nothing then): written as stored, and named
     turn.global("[core]\n\tsafecrlf = bogus\n");
     let ours = sandbox.path(&["refused"]);

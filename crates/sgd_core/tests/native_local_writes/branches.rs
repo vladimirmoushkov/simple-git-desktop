@@ -292,6 +292,7 @@ fn filtered_paths_and_sparse_checkouts_are_refused_before_anything_changes() {
     let pair = Pair::new(&sb);
     pair.both(|d| {
         git_ok(d, &["switch", "-q", "other"]);
+        git_ok(d, &["config", "filter.own.clean", "cat"]);
         write(d, ".gitattributes", "*.big filter=own -text\n");
         write(d, "payload.big", "version https://git-lfs.github.com/spec/v1\n");
         git_ok(d, &["add", "-A"]);

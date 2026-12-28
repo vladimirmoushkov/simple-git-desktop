@@ -175,6 +175,8 @@ impl<'a> Client<'a> {
     ) -> Result<Client<'a>> {
         let read = config()?;
         let settings = check_remote(git, &read, &endpoint.url)?;
+        // (until a repository says more: `for_repository`)
+        let scope = Scope::of_nothing(&read)?;
         let (lines, holds_back) = match endpoint.asked_by_repository {
             true => extra_headers_by_name(&read, &endpoint.url)?,
             false => (settings.extra_headers, false),
@@ -195,7 +197,7 @@ impl<'a> Client<'a> {
             way: Way::Down,
             sign_in: None,
             note: None,
-            scope: Scope::default(),
+            scope,
         };
         client.route(&endpoint.url)?;
         Ok(client)
@@ -501,6 +503,9 @@ impl<'a> Client<'a> {
                 ),
             )));
         }
+        if let Err(unreadable) = network.is_store_off(&self.scope, &self.endpoint.url, user.as_deref()) {
+            return Err(Failed::for_good(unreadable));
+        }
         if tried.len() < MOST_SIGN_INS {
             // (the reason is for the log only, as in our transport)
             let found =
@@ -513,6 +518,7 @@ impl<'a> Client<'a> {
                 return Ok(next);
             }
         }
+        let place = network.place_in(&self.scope, &self.endpoint.url, user.as_deref(), false);
         let refused_one = last.or_else(|| tried.last().cloned());
         let reason = if refused_one.is_some() { SignInReason::Rejected } else { SignInReason::NothingStored };
         let (large_files, url) = match (self.endpoint.asked_by_repository, self.endpoint.ssh.is_some()) {
@@ -524,13 +530,14 @@ impl<'a> Client<'a> {
             url: url.clone(),
             host,
             username_locked: user.is_some(),
-            username: user.or_else(|| refused_one.as_ref().map(|sent| sent.username.clone())),
+            username: user.clone().or_else(|| refused_one.as_ref().map(|sent| sent.username.clone())),
             reason,
-            saved_refused: refused_one.is_some_and(|sent| network.is_saved_in(&self.scope, &self.endpoint.url, &sent)),
+            saved_refused: refused_one
+                .is_some_and(|sent| network.is_saved_in(&self.scope, &self.endpoint.url, user.as_deref(), &sent)),
             password_allowed: true,
             large_files: Some(large_files),
             header_kept_back: self.note.clone().or(self.headers_not_sent()).map(|note| capital(&note) + "."),
-            place: self.scope.place(&self.endpoint.url),
+            place,
             other_accounts: Vec::new(),
             helper_not_used: None,
             failure: None,

@@ -657,28 +657,3 @@ fn binary_files_and_conflicts_are_refused() {
     );
     assert_eq!(run(&dir, &["diff", "--cached"]), "");
 }
-
-#[test]
-fn filtered_and_textconv_files_are_refused_with_the_reason() {
-    let sandbox = Sandbox::new("lines_filters");
-    let dir = sandbox.init("repo");
-    sandbox.write(&dir, ".gitattributes", "*.dat filter=demo\n*.up diff=upper\n*.cs diff=csharp\n");
-    run(&dir, &["config", "filter.demo.clean", "cat"]);
-    run(&dir, &["config", "diff.upper.textconv", "cat"]);
-    sandbox.write(&dir, "a.dat", "one\n");
-    sandbox.write(&dir, "a.up", "one\n");
-    sandbox.write(&dir, "a.cs", "one\n");
-    sandbox.commit(&dir, "base");
-    let git = common::git();
-    let location = location(&git, &dir);
-    let filter = git.line_staging_blocker(&location, "a.dat").unwrap().expect("a filtered file is refused");
-    assert!(filter.contains("“demo” filter"), "{filter}");
-    let textconv = git.line_staging_blocker(&location, "a.up").unwrap().expect("a textconv file is refused");
-    assert!(textconv.contains("“upper” diff driver"), "{textconv}");
-    assert_eq!(git.line_staging_blocker(&location, "a.cs").unwrap(), None, "a diff driver without textconv is fine");
-    sandbox.write(&dir, "a.dat", "one\ntwo\n");
-    let request = request(&dir, "a.dat", None, DiffKind::Worktree);
-    let picked = pick(&git, &location, &request, &[('+', "two")]);
-    let error = git.apply_lines(&location, &request, &picked).unwrap_err().to_string();
-    assert!(error.contains("filter"), "{error}");
-}

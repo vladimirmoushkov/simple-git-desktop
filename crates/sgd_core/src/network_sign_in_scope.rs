@@ -9,9 +9,9 @@ use crate::model::RepositoryLocation;
 use crate::native_write::config_text;
 use crate::native_write::config_text::{ConfigEdit, edit_config};
 use crate::network_auth::service_of;
-use crate::network_error::SignInPlace;
 use crate::network_native::instead_of;
 use crate::network_policy::asks_for_the_path;
+use crate::network_policy::helpers::Helpers;
 use crate::process::git_error;
 use crate::write_guard::WriteKind;
 use anyhow::Result;
@@ -27,25 +27,45 @@ pub(crate) struct Scope {
     pub exclusive: bool,
     /// Tried first, where the address names nobody and `exclusive` is off.
     pub preferred: Option<String>,
+    /// The credential helpers of the Git settings.
+    pub helpers: Helpers,
+    /// The address that decides which of them count, where it is not the one that is asked about: git-lfs takes the remote's
+    /// for the large files on its server.
+    pub address: Option<String>,
 }
 
 impl Scope {
+    /// No repository says anything: only the settings do.
+    pub(crate) fn of_nothing(config: &Config) -> Result<Scope> {
+        Ok(Scope { helpers: Helpers::of(config)?, ..Scope::default() })
+    }
+
     /// What of it counts for a connection to `url`: on the server of its keys all, also where that has sent an `http`
     /// connection on to `https`, and on any other server nothing.
     pub(crate) fn at(&self, url: &str) -> Scope {
-        let Some((server, _)) = service_of(url) else { return Scope::default() };
+        let nothing = || Scope { helpers: self.helpers.clone(), address: self.address.clone(), ..Scope::default() };
+        let Some((server, _)) = service_of(url) else { return nothing() };
         let is_there = |key: &String| key.strip_prefix(server.as_str()).is_some_and(|rest| rest.starts_with('/'));
         let keys: Vec<String> = self.keys.iter().flat_map(|key| names_of(key)).filter(is_there).collect();
-        if keys.is_empty() { Scope::default() } else { Scope { keys, ..self.clone() } }
+        if keys.is_empty() { nothing() } else { Scope { keys, ..self.clone() } }
     }
 
-    /// Where the answer to a question about `url` is kept, outside a clone.
-    pub(crate) fn place(&self, url: &str) -> SignInPlace {
-        let here = self.at(url);
-        match here.keys.into_iter().next() {
-            Some(repository) if here.exclusive => SignInPlace::Repository { repository },
-            _ => SignInPlace::Server,
-        }
+    /// Whether the Git settings switch the credential helpers off for `url` with the user name `user`. Fails where Git can't
+    /// read them.
+    pub(crate) fn are_helpers_off(&self, url: &str, user: Option<&str>) -> Result<bool> {
+        let named = |user: &str| crate::settings::replace_user_info(url, Some(user));
+        let asked = match user.filter(|user| !user.is_empty() && self.address.is_none()) {
+            Some(user) => named(user),
+            None => self.address.clone().unwrap_or_else(|| url.to_string()),
+        };
+        self.helpers.are_off(&asked)
+    }
+
+    /// What a sign-in that is only kept in memory is under for `url`: the key of the repository. Where it has none on that
+    /// server (its own file named it, or the address has no path) it is the address itself.
+    pub(crate) fn key_in_memory(&self, url: &str) -> Option<String> {
+        let (server, _) = service_of(url)?;
+        self.at(url).keys.into_iter().next().or_else(|| repository_key(url)).or_else(|| Some(format!("{server}/")))
     }
 }
 
@@ -67,6 +87,8 @@ pub struct RepositorySignIn {
     pub apart: bool,
     /// The account the address names, else empty.
     pub account: String,
+    /// The Git settings switch saved sign-ins off for the address (an empty `credential.helper`).
+    pub helpers_off: bool,
 }
 
 impl Git {
@@ -163,6 +185,8 @@ fn sign_in_of(repo: &Repository, config: &Config, remote: &str) -> Result<Reposi
         apart: is_marked(repo.commondir(), &address)?,
         key: repository_key(&address),
         account: user.unwrap_or_default(),
+        // (settings that Git can't read are told where a sign-in is needed)
+        helpers_off: Helpers::of(config).and_then(|helpers| helpers.are_off(&address)).unwrap_or(false),
         server,
     })
 }
@@ -185,8 +209,10 @@ pub(crate) fn is_marked(common: &Path, url: &str) -> Result<bool> {
 
 /// The scope of `url` (after `insteadOf`) in `repo`.
 pub(crate) fn scope_for(repo: &Repository, config: &Config, url: &str) -> Result<Scope> {
-    let Some(key) = repository_key(url) else { return Ok(Scope::default()) };
-    let Some((server, _)) = service_of(url) else { return Ok(Scope::default()) };
+    let helpers = Helpers::of(config)?;
+    let (Some(key), Some((server, _))) = (repository_key(url), service_of(url)) else {
+        return Ok(Scope { helpers, ..Scope::default() });
+    };
     let mut keys = vec![key];
     let add = |keys: &mut Vec<String>, addresses: &[String]| {
         for key in addresses.iter().filter_map(|address| repository_key(address)) {
@@ -197,7 +223,7 @@ pub(crate) fn scope_for(repo: &Repository, config: &Config, url: &str) -> Result
     };
     if is_marked(repo.commondir(), url)? {
         add(&mut keys, &remotes_on(repo, config, &server));
-        return Ok(Scope { keys, exclusive: true, preferred: None });
+        return Ok(Scope { keys, exclusive: true, helpers, ..Scope::default() });
     }
     // A submodule takes what its superproject says about a server they share.
     let mut preferred = None;
@@ -209,11 +235,11 @@ pub(crate) fn scope_for(repo: &Repository, config: &Config, url: &str) -> Result
         }
         if is_marked(superproject.commondir(), url)? {
             add(&mut keys, &theirs);
-            return Ok(Scope { keys, exclusive: true, preferred: None });
+            return Ok(Scope { keys, exclusive: true, helpers, ..Scope::default() });
         }
         preferred = preferred.or_else(|| theirs.iter().find_map(|address| service_of(address)?.1));
     }
-    Ok(Scope { keys, exclusive: false, preferred })
+    Ok(Scope { keys, preferred, helpers, ..Scope::default() })
 }
 
 /// The scope for the large files at `endpoint` that belong to the remote `remote`: that of the remote's address where it is
@@ -225,16 +251,18 @@ pub(crate) fn scope_for_large_files(
     remote: &str,
     endpoint: &Endpoint,
 ) -> Result<Scope> {
-    let Some((server, _)) = service_of(&endpoint.url).filter(|_| !endpoint.asked_by_repository) else {
-        return Ok(Scope::default());
-    };
+    let service = service_of(&endpoint.url).map(|(server, _)| server);
     let own = address_of(repo, config, remote)
-        .filter(|address| service_of(address).is_some_and(|(theirs, _)| theirs == server));
+        .filter(|address| service.is_some() && service_of(address).map(|(theirs, _)| theirs) == service);
+    let address = own.clone();
+    let Some(server) = service.filter(|_| !endpoint.asked_by_repository) else {
+        return Ok(Scope { helpers: Helpers::of(config)?, address, ..Scope::default() });
+    };
     let base = own.or_else(|| remotes_on(repo, config, &server).into_iter().next()).unwrap_or_else(|| {
         let url = endpoint.url.trim_end_matches('/');
         url.strip_suffix("/info/lfs").unwrap_or(url).to_string()
     });
-    scope_for(repo, config, &base)
+    Ok(Scope { address, ..scope_for(repo, config, &base)? })
 }
 
 /// The addresses (after `insteadOf`) of the remotes of `repo` on `server`, `origin` first.
@@ -276,6 +304,7 @@ fn superprojects(common: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index_tests::common;
 
     #[test]
     fn the_key_of_a_repository_is_its_server_and_path() {
@@ -290,6 +319,41 @@ mod tests {
             ("/folder/r.git", None),
         ] {
             assert_eq!(repository_key(url).as_deref(), key, "{url}");
+        }
+    }
+
+    /// The settings about the helpers go with every scope, also with one that has no key: for an address without a path, for
+    /// another server, for one that can't be read.
+    #[test]
+    fn no_scope_forgets_that_the_helpers_are_off() {
+        let sandbox = common::Sandbox::new("scope_helpers");
+        let repo = Repository::open(sandbox.init("repo")).unwrap();
+        let file = repo.path().join("config");
+        let plain = std::fs::read_to_string(&file).unwrap();
+        let other = "https://other.example/x.git";
+        for (text, off) in [("", false), ("[credential]\n\thelper =\n", true)] {
+            std::fs::write(&file, format!("{plain}{text}")).unwrap();
+            let config = repo.config().unwrap().snapshot().unwrap();
+            let endpoint = Endpoint {
+                url: other.to_string(),
+                origin: "https://other.example".to_string(),
+                user_info: None,
+                asked_by_repository: true,
+                ssh: None,
+            };
+            let scopes = [
+                scope_for(&repo, &config, "https://host.example/a.git").unwrap(),
+                scope_for(&repo, &config, "https://host.example").unwrap(),
+                scope_for(&repo, &config, "no address").unwrap(),
+                scope_for_large_files(&repo, &config, "origin", &endpoint).unwrap(),
+                Scope::of_nothing(&config).unwrap(),
+            ];
+            for scope in scopes {
+                for url in ["https://host.example/a.git", "https://host.example", other, "http://%zz", "no address"] {
+                    assert_eq!(scope.are_helpers_off(url, None).unwrap(), off, "{url}: {scope:?}");
+                    assert_eq!(scope.at(url).are_helpers_off(url, None).unwrap(), off, "at {url}: {scope:?}");
+                }
+            }
         }
     }
 

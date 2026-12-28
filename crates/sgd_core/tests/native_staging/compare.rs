@@ -1,14 +1,15 @@
 //! The oracle, the pair of checkouts and what is compared.
 #![allow(dead_code)]
 
+use crate::git_does::{Plain, Writes as _};
 use crate::rawindex::RawIndex;
 use crate::support::*;
 use sgd_core::{Cancel, Change, Git, RepositoryLocation};
 use std::path::Path;
 
-/// Git's command route, with the same private environment as the engine under test.
-pub fn oracle() -> Git {
-    Git::with_environment(crate::common::git_executable(), base_variables())
+/// What a person types, with the same private environment as the engine under test.
+pub fn oracle() -> Plain {
+    Plain::with(base_variables())
 }
 
 /// The engine follows the newest Git's words (2.56: `git config set advice.…` in the hint, and an `unable to index file`
@@ -89,7 +90,7 @@ pub fn plain(path: &str) -> Change {
 pub struct Rig {
     pub sb: Sandbox,
     pub pair: Pair,
-    pub oracle: Git,
+    pub oracle: Plain,
     pub native: Git,
 }
 
@@ -133,7 +134,7 @@ impl Rig {
     /// The change records of the oracle's copy, narrowed to `paths` (a path the status does not list gets a plain
     /// record).
     pub fn changes(&self, paths: &[&str]) -> Vec<Change> {
-        let status = self.oracle.status(&location(&self.pair.git)).expect("read the status").changes;
+        let status = self.oracle.rows(&location(&self.pair.git)).expect("read the status");
         paths
             .iter()
             .map(|path| status.iter().find(|c| c.path == *path).cloned().unwrap_or_else(|| plain(path)))

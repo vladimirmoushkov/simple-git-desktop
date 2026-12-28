@@ -273,7 +273,7 @@ fn examine(git: &Git, repo: &Repository) -> Result<Vec<String>, String> {
     let mut steps: Vec<Step> = Vec::new();
     for (path, id, stat) in entries {
         let resolved = match attributes.resolve(&path, &index_blobs) {
-            Ok(resolved) => resolved,
+            Ok(resolved) => crate::filter_commands::without_idle(&snapshot, resolved),
             Err(decline) => {
                 steps.push(Step::Unread(format!("{path}: {decline}")));
                 continue;

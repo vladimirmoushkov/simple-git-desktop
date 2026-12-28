@@ -86,7 +86,7 @@ SECONDS = {
     "native_folder_list": 31, "native_sparse_rules": 31, "native_submodule_folder": 31, "native_cancel_waits": 30,
     "native_kept_modules": 30, "native_worktree_remove": 30, "config_context": 29, "native_large_contents": 29,
     "native_pick_continue": 29, "native_status_ignore": 29, "native_pushed_commits": 28, "native_stash_drop": 26,
-    "native_config_unset": 25,
+    "native_config_unset": 25, "native_file_monitor": 25,
 }
 DEFAULT_SECONDS = 10
 

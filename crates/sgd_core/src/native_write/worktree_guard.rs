@@ -1048,7 +1048,7 @@ pub(super) struct AsWritten<'a> {
     workdir: &'a Path,
     converter: Converter,
     symlinks: bool,
-    rules: FilterCheck,
+    rules: FilterCheck<'a>,
     view: IndexView<'a>,
     lfs_is_ours: bool,
     reading: Reading,

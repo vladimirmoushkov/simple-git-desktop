@@ -27,6 +27,7 @@
 use crate::Git;
 use crate::ignore_lines::IgnoreRules;
 use crate::index::{IndexEntry, IndexFile};
+use crate::inside::Stands;
 use crate::model::RepositoryLocation;
 use crate::native_patch::attributes::named_file;
 use crate::native_stale::{Stale, StatRules};
@@ -534,8 +535,11 @@ impl Ignore {
             // patterns to it. Where it stands in the place of a tracked folder it is read as a folder here too.
             let link_folder = cfg!(windows)
                 && kind.is_symlink()
-                && std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir())
-                && !tracked.has_file(&path);
+                && is_folder_link(
+                    || tracked.has_file(&path),
+                    || is_made_for_a_folder(&kind),
+                    || end_of_a_folder_link(&self.worktree, &entry.path()),
+                );
             let replaces_tracked = link_folder && tracked.holds_files_below(&path);
             if link_folder && !replaces_tracked {
                 if tracked.no_untracked {
@@ -587,6 +591,38 @@ impl Ignore {
         }
         Ok(())
     }
+}
+
+/// Whether a link is read as a folder. The questions come in the order of what they touch: the index (a tracked link is a file),
+/// the link itself, and at last what it leads to, which is looked at inside the checkout and never behind a full path.
+fn is_folder_link(
+    is_tracked: impl FnOnce() -> bool,
+    is_made_for_a_folder: impl FnOnce() -> bool,
+    end: impl FnOnce() -> Stands,
+) -> bool {
+    // (`Elsewhere`: the link says itself that it is one to a folder)
+    !is_tracked() && is_made_for_a_folder() && matches!(end(), Stands::Folder | Stands::Elsewhere)
+}
+
+/// On Windows a link is made either for a file or for a folder, and the listing says which; a junction is one for a folder.
+fn is_made_for_a_folder(kind: &std::fs::FileType) -> bool {
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::FileTypeExt::is_symlink_dir(kind)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = kind;
+        false
+    }
+}
+
+/// A junction leads to a folder, if that is there.
+fn end_of_a_folder_link(worktree: &Path, link: &Path) -> Stands {
+    if crate::native_write::leading_link::is_symbolic_link(link) {
+        return crate::inside::stands_at(worktree, link);
+    }
+    if std::fs::metadata(link).is_ok_and(|metadata| metadata.is_dir()) { Stands::Folder } else { Stands::Nothing }
 }
 
 /// What the disk has under the spelling of the index, when the walk found `file` under another one.
@@ -1202,6 +1238,36 @@ pub(crate) mod tests {
 
     /// A folder (of the walk) whose listing panics, for the test below only (the product has no such switch).
     pub(super) static PANIC_IN_FOLDER: Mutex<Option<String>> = Mutex::new(None);
+
+    /// What a link leads to is the last question, and only about one that is made for a folder and is no file of the index.
+    #[test]
+    fn a_link_is_asked_itself_before_what_it_leads_to() {
+        use Stands::*;
+        // a file of the index, made for a folder, what it leads to | what was asked, read as a folder
+        for (tracked, for_a_folder, leads_to, asked, folder) in [
+            (true, true, Folder, "index", false),
+            (true, false, Folder, "index", false),
+            (false, false, Folder, "index link", false),
+            (false, true, Folder, "index link end", true),
+            (false, true, Elsewhere, "index link end", true),
+            (false, true, File, "index link end", false),
+            (false, true, Nothing, "index link end", false),
+            (false, true, Other, "index link end", false),
+        ] {
+            let said = std::cell::RefCell::new(Vec::new());
+            let say = |question, answer| {
+                said.borrow_mut().push(question);
+                answer
+            };
+            let end = || {
+                said.borrow_mut().push("end");
+                leads_to
+            };
+            let read = is_folder_link(|| say("index", tracked), || say("link", for_a_folder), end);
+            let what = format!("in the index {tracked}, for a folder {for_a_folder}, {leads_to:?}");
+            assert_eq!((read, said.take().join(" ").as_str()), (folder, asked), "{what}");
+        }
+    }
 
     /// H1 of the review of the guards: a panic in one folder left `busy` raised, so the other workers waited for it for
     /// ever and every later status read of the checkout with them. It ends the walk with a refusal now.

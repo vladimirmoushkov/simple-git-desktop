@@ -17,14 +17,14 @@ usage: compare_random.py <one_write> <scratch folder> <area> <count> <seed> [--o
 `one_write` is the example of sgd_core of that name; git is taken from PATH. A seed that found something once is in FIXED
 and always runs first. DIFFERENT and "REFUSED AND CHANGED" are findings; the exit code is 1 then. The other lines are
 counts to be read: a refusal by name is allowed, and where both stop, Git may leave more behind than the engine.
+known.txt has the scenes that differ for a reason. Such a scene is a finding only when it differs in another way than the
+list says, or no longer.
 """
 import argparse, collections, concurrent.futures, os, random, re, shutil, stat, subprocess, sys
+import by_git
 
-FIXED = {"near": [1473, 2659], "dirty": [30151, 30329, 30799, 30914, 30963], "untracked": [20178, 20220, 30015],
-         "case": [20069, 20290, 50057], "drivers": [20422]}
-# The engine stops with nothing changed where Git goes on, by decision: an untracked file is where the checkout tracks a
-# folder of that name. Counted apart while nothing is changed.
-KNOWN = {"dirty": [30151, 30963, 30110], "untracked": [20178, 20238, 20763], "drivers": [20422, 20534, 20866]}
+FIXED = {"near": [1473, 2659], "dirty": [30110, 30151, 30329, 30799, 30914, 30963],
+         "untracked": [20178, 20220, 20238, 20763, 30015], "case": [20069, 20290, 50057], "drivers": [20422, 20534, 20866]}
 FILE, RUN, LINK, MODULE = "100644", "100755", "120000", "160000"
 WRITE_DATE = 1800000000
 ENV = {}
@@ -535,10 +535,9 @@ def begin(d, main, side):
     git(d, "reset", "-q", "--hard", ok=False)
 
 
-def ask(program, who, work):
-    env = dict(ENV, GIT_AUTHOR_DATE=f"{WRITE_DATE} +0000", GIT_COMMITTER_DATE=f"{WRITE_DATE} +0000",
-               SGD_GIT=shutil.which("git"))
-    lines = "".join(f"{who} {op} {folder}\n" for op, folder in work)
+def by_engine(program, work):
+    env = dict(ENV, GIT_AUTHOR_DATE=f"{WRITE_DATE} +0000", GIT_COMMITTER_DATE=f"{WRITE_DATE} +0000")
+    lines = "".join(f"{op} {folder}\n" for op, folder in work)
     done = subprocess.run([program], input=lines, env=env, capture_output=True, text=True)
     said = done.stdout.split("\n")[:-1]
     if done.returncode or len(said) != len(work):
@@ -546,18 +545,9 @@ def ask(program, who, work):
     return said
 
 
-def by_git(program, op, folder):
-    """Git's own command where the Git edition has none or says other things, else that edition."""
-    direct = {"merge": ["merge", "--no-edit", "side"], "merge-abort": ["merge", "--abort"],
-              "stash-apply": ["stash", "apply", "--index"], "stash-pop": ["stash", "pop", "--index"]}.get(op)
-    if direct is None:
-        return ask(program, "git", [(op, folder)])[0]
-    done = git(folder, *direct, ok=False)
-    if op.startswith("stash") and done.returncode and b"without --index" in done.stderr:
-        # what was staged does not apply: nothing has changed, and the engine goes on without it by itself
-        done = git(folder, *direct[:-1], ok=False)
-    text = (done.stdout + done.stderr).decode(errors="replace").replace("\n", "\\n")
-    return "DONE" if done.returncode == 0 else f"STOP {text}"
+def gits(work):
+    _, op, folder, _ = work
+    return by_git.does(lambda *args, stdin=None: git(folder, *args, stdin=stdin, ok=False), op, folder)
 
 
 def judge(before, theirs, ours, answer, said):
@@ -565,7 +555,7 @@ def judge(before, theirs, ours, answer, said):
     untouched = core(ours) == core(before)
     if said.startswith("REFUSED"):
         return ("refused by name", False) if untouched else ("REFUSED AND CHANGED", True)
-    # (a cherry-pick that stops is no error of the edition's)
+    # (a cherry-pick that stops is no error of the engine's)
     stops = lambda text: not text.startswith("DONE") or text.startswith("DONE stopped")
     if theirs == ours and stops(answer) == stops(said):
         return "both stop" if stops(said) else "same", False
@@ -576,6 +566,19 @@ def judge(before, theirs, ours, answer, said):
     if stops(answer) != stops(said):
         return f"DIFFERENT, only {'Git' if stops(answer) else 'ours'} stops{' (unchanged)' * untouched}", True
     return ("same, not beside", False) if core(theirs) == core(ours) else ("DIFFERENT, both done", True)
+
+
+def known(area):
+    """known.txt for the area: (seed, operation) to what differs."""
+    told = {}
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "known.txt")) as lines:
+        for line in lines:
+            if line.strip() and not line.startswith("#"):
+                scene, result, parts, why = (field.strip() for field in line.split("|"))
+                name, seed, op = scene.split()
+                assert why and (name, int(seed), op) not in told, line
+                told[name, int(seed), op] = f"{result} | {parts}"
+    return {(seed, op): result for (name, seed, op), result in told.items() if name == area}
 
 
 def main():
@@ -616,23 +619,32 @@ def main():
     CLOCK[0] = WRITE_DATE
     before = [state(ours) for *_, ours in work]
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        answers = list(pool.map(lambda w: by_git(program, w[1], w[2]), work))
-    said = ask(program, "ours", [(op, ours) for _, op, _, ours in work])
-    counts, findings = collections.Counter(), 0
+        answers = list(pool.map(gits, work))
+    said = by_engine(program, [(op, ours) for _, op, _, ours in work])
+    counts, findings, listed = collections.Counter(), 0, known(given.area)
     for (name, op, theirs, ours), was, answer, text in zip(work, before, answers, said):
         left, right = state(theirs), state(ours)
         kind, finding = judge(was, left, right, answer, text)
-        seed = int(name.split()[1])
-        if finding and seed in KNOWN.get(given.area, []) and core(right) == core(was):
-            kind, finding = "known, ours unchanged", False
+        scene = int(name.split()[1]), op
+        result = f"{kind} | {', '.join(part for part in left if left[part] != right[part]) or '-'}"
+        expected = listed.pop(scene, None)
+        if finding and result == expected:
+            kind, finding = "in known.txt", False
+        elif expected:
+            print(f"** {given.area} {scene[0]} {op}: known.txt says {expected!r}, now {result!r}")
+            kind, finding = "not as known.txt says", True
         counts[op, kind] += 1
         findings += finding
         if finding and findings <= given.show:
-            print(f"** {name}: {kind}\n   {theirs}\n   git : {answer[:300]}\n   ours: {text[:300]}")
+            print(f"** {given.area} {scene[0]} {op} | {result}\n   {theirs}\n   git : {answer[:300]}\n   ours: {text[:300]}")
             for part in left:
                 if left[part] != right[part]:
                     print(f"     {part}\n       before {was[part][:400]!r}\n       git    {left[part][:400]!r}\n"
                           f"       ours   {right[part][:400]!r}")
+    for scene in sorted(listed):
+        if scene[0] in seeds and not given.only:
+            print(f"** {given.area} {scene[0]} {scene[1]}: in known.txt, and there is no such scene now")
+            findings += 1
     for (op, kind), count in sorted(counts.items()):
         print(f"{count:6} {op}: {kind}")
     print(f"{given.area}, seeds {given.seed} to {given.seed + given.count - 1} and {len(seeds) - given.count} fixed: "

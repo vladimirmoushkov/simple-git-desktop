@@ -2310,75 +2310,6 @@ pub(super) fn link_kind(target: &str, base: &Path, is_folder: impl Fn(&Path) -> 
     if is_folder(&base.join(&text)) { LinkAs::Folder } else { LinkAs::File }
 }
 
-/// Whether `path` is a folder, found out one part at a time with `symlink_metadata`: a link on the way is followed only
-/// when its own target is relative (then its target is walked the same way, at most 40 links in all); a link whose
-/// target is absolute, rooted, has a drive or is a network path ends the question with "no", without a look at it. So a
-/// chain of links in the checkout can never lead Windows to a network share, which `Path::is_dir` would contact.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(super) fn folder_without_following_outside(path: &Path, root: &Path) -> bool {
-    use std::path::Component;
-    // The checkout's own path (its parent folders, a junction among them) is given, as Git takes it: the walk starts at
-    // the checkout's root. A path that is not below it is judged from its own start.
-    let mut resolved = std::path::PathBuf::new();
-    let mut rest: Vec<std::ffi::OsString> = Vec::new();
-    match path.strip_prefix(root) {
-        Ok(relative) => {
-            resolved.push(root);
-            for part in relative.components().rev() {
-                rest.push(part.as_os_str().to_os_string());
-            }
-        }
-        Err(_) => {
-            let all: Vec<Component<'_>> = path.components().collect();
-            let mut at = 0;
-            while at < all.len() && matches!(all[at], Component::Prefix(_) | Component::RootDir) {
-                resolved.push(all[at].as_os_str());
-                at += 1;
-            }
-            for part in all[at..].iter().rev() {
-                rest.push(part.as_os_str().to_os_string());
-            }
-        }
-    }
-    let mut links = 0;
-    let mut was_folder = true;
-    while let Some(name) = rest.pop() {
-        if name == "." {
-            continue;
-        }
-        if name == ".." {
-            if !resolved.pop() {
-                return false;
-            }
-            was_folder = true;
-            continue;
-        }
-        if !was_folder {
-            return false;
-        }
-        let next = resolved.join(&name);
-        let Ok(meta) = std::fs::symlink_metadata(&next) else { return false };
-        if is_link(&meta) {
-            links += 1;
-            if links > 40 {
-                return false;
-            }
-            let Ok(target) = std::fs::read_link(&next) else { return false };
-            let text = target.to_string_lossy().replace('/', "\\");
-            if target.has_root() || target.is_absolute() || text.starts_with('\\') || text.contains(':') {
-                return false;
-            }
-            for piece in target.components().rev() {
-                rest.push(piece.as_os_str().to_os_string());
-            }
-            continue;
-        }
-        was_folder = meta.is_dir();
-        resolved = next;
-    }
-    was_folder
-}
-
 /// A link target of the form `C:../x` (a drive and then no separator) is read by Windows against the current folder of
 /// whichever process follows the link. Git for Windows resolves it when it makes the link, against the checkout, and
 /// stores the absolute path; so does this: the checkout's root joined with what follows the drive, without `.` and `..`.
@@ -2427,7 +2358,8 @@ fn make_link(target_text: &[u8], temporary: &Path, symlinks: bool, root: &Path) 
             let text = absolute.as_deref().unwrap_or(text);
             let text_here = text.replace('/', "\\");
             let base = temporary.parent().unwrap_or(Path::new(""));
-            match link_kind(text, base, |target| folder_without_following_outside(target, root)) {
+            let is_folder = |goal: &Path| crate::inside::stands_at(root, goal) == crate::inside::Stands::Folder;
+            match link_kind(text, base, is_folder) {
                 LinkAs::Folder => std::os::windows::fs::symlink_dir(&text_here, temporary)?,
                 LinkAs::File => std::os::windows::fs::symlink_file(&text_here, temporary)?,
             }
@@ -3285,39 +3217,6 @@ fn apply_counting(
 mod tests {
     use super::*;
 
-    /// N4: the checkout's own parent folders are given, not judged: a junction (whose target is absolute) among them
-    /// does not make a folder look like a file.
-    #[test]
-    fn the_walk_starts_at_the_checkouts_root() {
-        let top = std::env::temp_dir().join(format!("sgd-root-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&top);
-        std::fs::create_dir_all(top.join("real/co/sub")).unwrap();
-        #[cfg(windows)]
-        let made = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(top.join("jn"))
-            .arg(top.join("real"))
-            .stdout(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        #[cfg(unix)]
-        let made = std::os::unix::fs::symlink(top.join("real"), top.join("jn")).is_ok();
-        if made {
-            let checkout = top.join("jn/co");
-            assert!(
-                folder_without_following_outside(&checkout.join("sub"), &checkout),
-                "the checkout's parents are given"
-            );
-            // judged from the drive's root, as before, the same junction (an absolute target) is not followed
-            assert!(!folder_without_following_outside(&checkout.join("sub"), Path::new("/definitely/elsewhere")));
-        }
-        #[cfg(windows)]
-        let _ = std::fs::remove_dir(top.join("jn"));
-        #[cfg(unix)]
-        let _ = std::fs::remove_file(top.join("jn"));
-        let _ = std::fs::remove_dir_all(&top);
-    }
-
     /// N6: a drive-relative target is resolved against the checkout, once, when the link is made.
     #[test]
     fn a_drive_relative_link_target_is_resolved_against_the_checkout() {
@@ -3328,51 +3227,6 @@ mod tests {
         for not_drive_relative in ["C:/abs", "C:\\abs", "D:x", "C:", "../x", "plain", "\\\\server\\share"] {
             assert_eq!(drive_relative_to_checkout(not_drive_relative, root), None, "{not_drive_relative}");
         }
-    }
-
-    /// The walk with the checkout at `root` itself (the cases below).
-    fn folder_without_following_outside_in(path: &Path) -> bool {
-        folder_without_following_outside(path, path.ancestors().last().unwrap_or(path))
-    }
-
-    #[test]
-    fn a_chain_of_links_is_followed_inside_the_checkout_and_never_to_an_absolute_target() {
-        let root = std::env::temp_dir().join(format!("sgd-chain-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("real/inner")).unwrap();
-        std::fs::write(root.join("file.txt"), "x").unwrap();
-        // links need rights some accounts lack; the plain cases below do not
-        assert!(folder_without_following_outside_in(&root.join("real/inner")));
-        assert!(folder_without_following_outside_in(&root.join("real/../real/inner")));
-        assert!(!folder_without_following_outside_in(&root.join("file.txt")));
-        assert!(!folder_without_following_outside_in(&root.join("file.txt/below")));
-        assert!(!folder_without_following_outside_in(&root.join("nothing")));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            symlink("real", root.join("a")).unwrap();
-            symlink("a", root.join("b")).unwrap();
-            symlink("real/inner", root.join("c")).unwrap();
-            symlink(root.join("real"), root.join("abs")).unwrap();
-            symlink("loop2", root.join("loop1")).unwrap();
-            symlink("loop1", root.join("loop2")).unwrap();
-            assert!(folder_without_following_outside_in(&root.join("b")));
-            assert!(folder_without_following_outside_in(&root.join("b/inner")));
-            assert!(folder_without_following_outside_in(&root.join("c")));
-            assert!(!folder_without_following_outside_in(&root.join("abs")), "an absolute target is not followed");
-            assert!(!folder_without_following_outside_in(&root.join("loop1")), "a loop ends");
-        }
-        #[cfg(windows)]
-        if std::os::windows::fs::symlink_dir("real", root.join("a")).is_ok() {
-            std::os::windows::fs::symlink_dir("a", root.join("b")).unwrap();
-            std::os::windows::fs::symlink_dir(root.join("real"), root.join("abs")).unwrap();
-            std::os::windows::fs::symlink_dir("\\\\server\\share\\x", root.join("net")).unwrap();
-            assert!(folder_without_following_outside_in(&root.join("b")));
-            assert!(folder_without_following_outside_in(&root.join("b/inner")));
-            assert!(!folder_without_following_outside_in(&root.join("abs")), "an absolute target is not followed");
-            assert!(!folder_without_following_outside_in(&root.join("net")), "a network target is not followed");
-        }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

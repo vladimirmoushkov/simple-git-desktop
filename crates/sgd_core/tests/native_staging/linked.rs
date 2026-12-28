@@ -253,3 +253,40 @@ fn a_checkout_below_a_linked_folder_is_staged_committed_and_switched_like_git_do
     each_parent_link("below_link_commit", commit_and_branch);
     each_parent_link("below_link_switch", switch_with_new_folders);
 }
+
+/// Links in conflict that lead nowhere, staged with the folder they are in: the link that is there is recorded, and nothing is
+/// taken for deleted.
+#[test]
+fn a_conflict_of_links_is_staged_with_its_folder() {
+    let rig = Rig::based("li_conflict");
+    if !make_link(Link::Symbolic, &rig.pair.git.parent().unwrap().join("probe"), Path::new("none")) {
+        evidence("links", "this account may not make links; the case was not run".to_string());
+        return;
+    }
+    let link = |goal: &str| {
+        rig.both(|d| {
+            let _ = std::fs::remove_file(d.join("d/l"));
+            assert!(make_link(Link::Symbolic, &d.join("d/l"), Path::new(goal)));
+        });
+    };
+    rig.both(|d| write(d, "d/f.txt", "f\n"));
+    link("base");
+    rig.commit_all("base", 1_600_000_000);
+    rig.both(|d| {
+        git_ok(d, &["switch", "-q", "-c", "theirs"]);
+    });
+    link("theirs");
+    rig.commit_all("theirs", 1_600_000_100);
+    rig.both(|d| {
+        git_ok(d, &["switch", "-q", "main"]);
+    });
+    link("ours");
+    rig.commit_all("ours", 1_600_000_200);
+    rig.both(|d| {
+        git_try(d, &["merge", "-q", "theirs"]);
+        assert!(git_ok(d, &["status", "--porcelain"]).contains("UU d/l"));
+    });
+    assert_eq!(rig.stage("the folder", &["d"]), Outcome::Done);
+    let staged = git_ok(&rig.pair.native, &["ls-files", "--stage"]);
+    assert!(staged.lines().any(|line| line.starts_with("120000 ") && line.ends_with(" 0\td/l")), "{staged}");
+}

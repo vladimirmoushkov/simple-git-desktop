@@ -148,15 +148,20 @@ use std::rc::Rc;
 
 /// `folder` with every junction and link in it resolved, in the plain form (no `\\?\`), or as given when it cannot be.
 pub(crate) fn resolved_folder(folder: &std::path::Path) -> std::path::PathBuf {
-    let Ok(canonical) = std::fs::canonicalize(folder) else { return folder.to_path_buf() };
+    real_folder(folder).unwrap_or_else(|| folder.to_path_buf())
+}
+
+/// [`resolved_folder`], or None when it cannot be resolved.
+pub(crate) fn real_folder(folder: &std::path::Path) -> Option<std::path::PathBuf> {
+    let canonical = std::fs::canonicalize(folder).ok()?;
     let text = canonical.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return std::path::PathBuf::from(format!(r"\\{rest}"));
+        return Some(std::path::PathBuf::from(format!(r"\\{rest}")));
     }
-    match text.strip_prefix(r"\\?\") {
+    Some(match text.strip_prefix(r"\\?\") {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => std::path::PathBuf::from(rest),
         _ => canonical,
-    }
+    })
 }
 
 /// Where a repository keeps its objects. It is all that the threads of a write open: they read and write contents, and ask for

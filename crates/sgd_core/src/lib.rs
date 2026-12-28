@@ -35,6 +35,7 @@ mod hunk_name;
 mod ignore_lines;
 mod ignored_submodules;
 mod index;
+mod inside;
 mod inventory;
 pub mod kept_commits;
 pub mod layout;
@@ -192,6 +193,7 @@ pub fn connectivity_steps_for_tests() -> usize {
 pub fn pack_commits_read_for_tests() -> usize {
     pack_commits::READ.load(std::sync::atomic::Ordering::Relaxed)
 }
+pub use inside::{AtPath, Stands, look_inside, stands_at};
 pub use native_ignore::IgnoreAnswer;
 pub use native_incremental::WatchJournal;
 pub use native_write::abort::MergeToAbort;

@@ -75,14 +75,7 @@ fn environment() -> &'static Environment {
             std::env::set_var("GCM_INTERACTIVE", "never");
             no_ssh::guard(&root);
         }
-        let git = match std::env::var_os("SIMPLE_GIT_DESKTOP_TEST_GIT").filter(|v| !v.is_empty()) {
-            Some(chosen) => PathBuf::from(chosen),
-            None => Git::find()
-                .expect("Git is required for these tests.")
-                .executable()
-                .expect("a command Git")
-                .to_path_buf(),
-        };
+        let git = test_git::test_git().expect(test_git::MISSING);
         Environment { root, git }
     })
 }
@@ -121,7 +114,7 @@ fn remove_stale_roots(temp: &Path) {
     }
 }
 
-/// The Git executable the tests use (`SIMPLE_GIT_DESKTOP_TEST_GIT`, or the one `Git::find` finds).
+/// The Git executable the tests use (`SIMPLE_GIT_DESKTOP_TEST_GIT`, or the first in `PATH`).
 pub fn git_executable() -> PathBuf {
     environment().git.clone()
 }
@@ -300,6 +293,8 @@ pub fn run_process(directory: &Path, input: Option<&str>, variables: &[(&str, &s
 
 #[path = "../../../sgd_core/tests/common/no_ssh.rs"]
 pub mod no_ssh;
+#[path = "../../../sgd_core/tests/common/test_git.rs"]
+pub mod test_git;
 
 /// Whether this program runs where names that differ only in capitals are one, as on the disks of Windows and macOS.
 /// On Linux `row` is run once more in such a folder (`sgd_core`'s `one_name.c`), and false is answered here.

@@ -14,13 +14,14 @@ Measured with Git 2.56.1. It takes the stash out of `MERGE_AUTOSTASH`, runs `git
 | Merged or staged, then edited again; `git add -N` | `Entry 'x' not uptodate. Cannot merge.`, exit 128, nothing changed |
 | Untracked file where one of HEAD's comes back | `Untracked working tree file 'x' would be overwritten by merge.`, nothing changed; an ignored one is overwritten |
 | Folder with files where a file in conflict was | `Updating 'x' would lose untracked files in it`, nothing changed |
+| Untracked file `x` where the folder of a file in conflict `x/y` was | `x` is deleted without a word, and `x/y` comes back |
 | Added by the merge; the extra names of a rename or `x~HEAD` | removed; a folder with other files in it stays |
 | Submodule | its folder is never touched; one that the merge added stays as an untracked folder, with a warning |
 | Changes that `--autostash` put aside | applied without the index; if that fails, they become the stash `autostash` |
 | Detached HEAD | works, without a reflog line |
 | No `MERGE_HEAD`, also after `merge --squash` | `There is no merge to abort (MERGE_HEAD missing).`, exit 128 |
 
-Git loses work without a word in four places: files that `git add -A` staged along with a resolution, the resolution itself, an ignored file in the way, and the autostash when the reset after it is refused.
+Git loses work without a word in five places: files that `git add -A` staged along with a resolution, the resolution itself, an ignored file in the way, an untracked file in the place of the folder of a file in conflict, and the autostash when the reset after it is refused.
 
 ## What the engine does
 
@@ -34,6 +35,7 @@ Git loses work without a word in four places: files that `git add -A` staged alo
 ## Differences from Git
 
 - **An ignored file in the way is refused by name.** Git overwrites it.
+- **An untracked file in the place of the folder of a file in conflict is refused by name.** Git deletes it. (Where the merge took the folder away without a conflict, Git refuses, too.)
 - **`MERGE_AUTOSTASH` stays until its changes are back or in the stash list.**
 - **An abort that stopped halfway can be repeated.** Git refuses a file that already is as HEAD has it. The engine accepts it when its own record says that it wrote the file, and the content and the kind (file, executable, link) are HEAD's. Without the record it refuses like Git: such a file can also be the person's own doing, over a staged version that would be lost.
 - **After Git's words a refusal says what to do.**

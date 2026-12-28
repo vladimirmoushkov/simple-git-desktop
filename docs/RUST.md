@@ -163,11 +163,11 @@ direct commands use an explicit source id, cleared on document change, and the s
 ## Tests
 
 - `sgd_core`: integration tests in `crates/sgd_core/tests/<topic>.rs` (one binary per file, `mod common;`), against
-  real Git in temporary repositories. `tests/common/mod.rs` is the port of Core.Tests' `Sandbox.cs`: `common::git()`
-  gives a `Git` for the test executable (`SIMPLE_GIT_DESKTOP_TEST_GIT` or `Git::find`), `Sandbox::new("test_name")`
-  a folder deleted on drop with `init`, `write`, `commit`, and `common::run` / `run_with` / `run_input` run the
-  test's Git. The harness sets a private `HOME` once per binary, before any test starts Git, as the C# module
-  initializer does. Tests run in parallel threads of one process: nowhere else may a test call
+  real Git in temporary repositories. `tests/common/mod.rs` is the port of Core.Tests' `Sandbox.cs`: `common::native(..)`
+  gives the built-in engine, `common::command()` the Git to compare it with (`SIMPLE_GIT_DESKTOP_TEST_GIT`, or the first
+  in `PATH`: `tests/common/test_git.rs`), `Sandbox::new("test_name")` a folder deleted on drop with `init`, `write`,
+  `commit`, and `common::run` / `run_with` / `run_input` run that Git. The harness sets a private `HOME` once per
+  binary, before any test starts Git, as the C# module initializer does. Tests run in parallel threads of one process: nowhere else may a test call
   `std::env::set_var`; give per-command variables to `run_with`.
 - `sgd_workspace`: unit tests for pure code; entity tests with `gpui::TestAppContext` (`gpui` with
   `features = ["test-support"]` in `[dev-dependencies]`).

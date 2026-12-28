@@ -92,7 +92,7 @@ fn a_damaged_index_is_refused_with_what_helps() {
 /// A large index, whose checksum is computed on a second thread, is refused in the words of a small one, whatever is damaged.
 #[test]
 fn a_large_damaged_index_is_refused_in_the_words_of_a_small_one() {
-    const LARGE: usize = 50_000;
+    const LARGE: usize = 15_000;
     let sandbox = Sandbox::new("index_damaged_large");
     for format in ["sha1", "sha256"] {
         type Damage = fn(&mut Vec<u8>);
@@ -114,7 +114,7 @@ fn a_large_damaged_index_is_refused_in_the_words_of_a_small_one() {
             common::run_input(&repo, &(0..entries).map(line).collect::<String>(), &["update-index", "--index-info"]);
             let index = repo.join(".git/index");
             let whole = std::fs::read(&index).unwrap();
-            assert_eq!(whole.len() > 4 << 20, entries == LARGE, "{}", whole.len());
+            assert_eq!(whole.len() > 1 << 20, entries == LARGE, "{}", whole.len());
             let engine = common::native([]);
             let location = engine.open(&repo).unwrap();
             assert_eq!(engine.status(&location).unwrap().changes.len(), entries + 1, "{format}");

@@ -827,7 +827,7 @@ fn unstaged_conversion_matches_git() {
     }
 }
 
-/// A committed file that already has CRLF in the index is not converted by an `auto` setting (`has_crlf_in_index`):
+/// A committed file that already has CRLF in the index is not converted by an `auto` setting:
 /// the working side keeps its carriage returns, both for a tracked file and when the index entry is a conflict stage.
 #[test]
 fn files_with_carriage_returns_in_the_index_are_not_converted() {

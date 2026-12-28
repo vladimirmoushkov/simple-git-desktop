@@ -2364,23 +2364,73 @@ fn a_file_a_custom_driver_merges_is_refused_and_no_other() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// `merge.default` without a value: Git stops with an error as soon as a file is to be merged by content.
+/// Three files, moved and edited on one side and edited on the other, are searched for with a limit of three and no more with
+/// one of two: Git then has conflicts, and the merge is refused here. `merge.renameLimit` counts before `diff.renameLimit`.
+#[test]
+fn a_rename_limit_counts_from_one_file_more_than_it() {
+    let texts: Vec<[String; 3]> = (0..3)
+        .map(|n| {
+            let text = lines_of(&format!("file{n}"));
+            let last = format!("file{n} line 8");
+            [text.clone(), format!("first {n}\n{text}"), text.replace(&last, &last.to_uppercase())]
+        })
+        .collect();
+    let names: Vec<[String; 2]> = (0..3).map(|n| [format!("f{n}.txt"), format!("m/{n}.txt")]).collect();
+    let base: Vec<_> = (0..3).map(|n| (names[n][0].as_str(), texts[n][0].as_str())).collect();
+    let ours: Vec<_> = (0..3)
+        .flat_map(|n| [(names[n][0].as_str(), None), (names[n][1].as_str(), Some(texts[n][1].as_str()))])
+        .collect();
+    let theirs: Vec<_> = (0..3).map(|n| (names[n][0].as_str(), Some(texts[n][2].as_str()))).collect();
+    let mut cases = vec![(None, None), (Some("2"), Some("3")), (Some("3"), Some("2"))];
+    cases.extend(["2", "3", "4", "5", "6"].iter().flat_map(|limit| [(Some(*limit), None), (None, Some(*limit))]));
+    for (n, (diff, merge)) in cases.into_iter().enumerate() {
+        let refused = match (diff, merge) {
+            (_, Some("2")) => Some("settings: merge.renameLimit"),
+            (Some("2"), None) => Some("settings: diff.renameLimit"),
+            _ => None,
+        };
+        let (_s, dir, o, t) = history(&format!("limit_edge_{n}"), &base, &ours, &theirs);
+        for (key, value) in [("diff.renameLimit", diff), ("merge.renameLimit", merge)] {
+            if let Some(value) = value {
+                set_config(&dir, key, value);
+            }
+        }
+        let clean = matches!(run_oracle(&dir, &o, &t), Oracle::Clean(_));
+        assert_eq!(clean, refused.is_none(), "{diff:?}, {merge:?}: whether Git finds the moved files");
+        let expected = refused.map_or(Ok("both merge cleanly to the same tree"), |reason| Err(reason.to_string()));
+        assert_eq!(answer(&dir, &o, &t), expected, "{diff:?}, {merge:?}");
+    }
+}
+
+/// `merge.default` without a value: Git stops with an error as soon as a file is to be merged by content, and merges without
+/// one, also where a file was moved.
 #[test]
 fn a_default_driver_without_a_value_is_refused_where_git_fails() {
     let (top, bottom) = (LINES.replace("alpha one", "alpha ONE"), LINES.replace("theta eight", "theta EIGHT"));
-    for (name, theirs, refused) in
-        [("default_bare_same", ("f.txt", Some(bottom.as_str())), true), ("default_bare_apart", ("k.txt", None), false)]
-    {
-        let (_sandbox, dir, o, t) =
-            history(name, &[("f.txt", LINES), ("k.txt", "k\n")], &[("f.txt", Some(&top))], &[theirs]);
+    let edited: &[(&str, Option<&str>)] = &[("f.txt", Some(&top))];
+    let moved: &[(&str, Option<&str>)] = &[("f.txt", None), ("m.txt", Some(LINES))];
+    for (name, ours, theirs, refused) in [
+        ("default_bare_same", edited, ("f.txt", Some(bottom.as_str())), true),
+        ("default_bare_apart", edited, ("k.txt", None), false),
+        ("default_bare_moved", moved, ("k.txt", Some("k 2\n")), false),
+        ("default_bare_moved_edited", moved, ("f.txt", Some(bottom.as_str())), false),
+    ] {
+        let (_sandbox, dir, o, t) = history(name, &[("f.txt", LINES), ("k.txt", "k\n")], ours, &[theirs]);
         let config = dir.join(".git/config");
         let text = std::fs::read_to_string(&config).unwrap() + "[merge]\n\tdefault\n";
         std::fs::write(&config, text).unwrap();
         assert_eq!(matches!(run_oracle(&dir, &o, &t), Oracle::Failed(..)), refused, "{name}: Git");
         let repo = git2::Repository::open(&dir).unwrap();
         let id = |text: &str| common::oid(text);
-        let reason = compute(&repo, id(&o), id(&t)).unwrap().err().map(|refusal| refusal.reason);
-        assert_eq!(reason, refused.then_some("merge driver"), "{name}");
+        for route in [Route::Changed, Route::Whole] {
+            match compute_by(&repo, None, id(&o), id(&t), route).unwrap() {
+                Err(refusal) => assert!(refused && refusal.reason == "merge driver", "{name}, {route:?}: {refusal}"),
+                Ok(computed) => {
+                    assert!(!refused, "{name}, {route:?}: answered");
+                    judge(&run_oracle(&dir, &o, &t), &dir, &repo, computed).unwrap();
+                }
+            }
+        }
     }
 }
 

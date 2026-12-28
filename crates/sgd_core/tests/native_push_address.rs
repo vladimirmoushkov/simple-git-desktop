@@ -433,3 +433,45 @@ fn the_prepared_rewrite_names_the_address_git_names() {
 fn with_sha256_names() {
     common::again_with_sha256_names(&[]);
 }
+
+/// A branch is published while another program holds the configuration: the commits are with the remote, the upstream is not
+/// saved, and both are said, as by Git. The next try saves it.
+#[test]
+fn a_branch_that_is_published_but_whose_upstream_is_not_saved_says_both() {
+    let (ours, theirs) = (Side::new(), Side::new());
+    let tried = |side: &Side| {
+        let output =
+            common::command().current_dir(&side.work).args(["push", "-u", "origin", "topic"]).output().unwrap();
+        (output.status.success(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+    for side in [&ours, &theirs] {
+        side.configure(&side.work, &[("remote.origin.url", "{right}")]);
+        run(&side.work, &["branch", "--no-track", "topic"]);
+        std::fs::write(side.work.join(".git/config.lock"), "somebody else's").unwrap();
+    }
+    let commit = head(&ours.work);
+    let before = std::fs::read(ours.work.join(".git/config")).unwrap();
+    let git = native();
+    let location = git.open(&ours.work).unwrap();
+    let publish = || git.push_noticing(&location, "topic", Some("origin"), None, &Cancel::new(), None);
+    let said = publish().expect("the commits arrived").join("\n");
+    assert!(said.contains("topic was pushed, but its upstream was not saved: "), "{said}");
+    assert!(said.contains("config.lock exists") && !said.contains("nothing was changed"), "{said}");
+    let (is_done, by_git) = tried(&theirs);
+    assert!(is_done && by_git.contains("[new branch]"), "{by_git}");
+    assert!(by_git.contains("could not lock config file"), "{by_git}");
+    for side in [&ours, &theirs] {
+        assert_eq!(side.holding("topic", &commit), ["right"]);
+        assert_eq!(std::fs::read(side.work.join(".git/config.lock")).unwrap(), b"somebody else's");
+        std::fs::remove_file(side.work.join(".git/config.lock")).unwrap();
+    }
+    assert_eq!(std::fs::read(ours.work.join(".git/config")).unwrap(), before);
+    assert_eq!(publish().expect("the next try"), Vec::<String>::new());
+    let (is_done, by_git) = tried(&theirs);
+    assert!(is_done, "{by_git}");
+    for side in [&ours, &theirs] {
+        let upstream = run(&side.work, &["config", "--get-regexp", r"^branch\.topic\."]);
+        assert_eq!(upstream, "branch.topic.remote origin\nbranch.topic.merge refs/heads/topic\n");
+        assert_eq!(run(&side.work, &["rev-parse", "origin/topic"]).trim(), commit);
+    }
+}

@@ -479,3 +479,152 @@ fn with_a_hook_only_that_name_is_left_out() {
         no_locks(&dir);
     }
 }
+
+/// A folder of references that cannot be opened stops a fetch only when it matters: a branch that comes would be in it, at
+/// it or above it where one file answers for two names, or the fetch prunes. Then nothing is changed, and the words name the
+/// folder. Every other fetch goes on, as Git's does.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_opened_stops_a_fetch_only_when_it_matters() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut wrong = Vec::new();
+    // what is new at the server, the folder that is shut, whether the fetch prunes
+    let rows = [
+        ("nothing", "refs/heads/shut", false),
+        ("a commit", "refs/heads/shut", false),
+        ("a commit", "refs/remotes/origin/shut", false),
+        ("a commit", "refs/tags/shut", false),
+        ("the branch other", "refs/heads/shut", false),
+        ("a history", "refs/heads/shut", false),
+        ("the branch SHUT/new", "refs/remotes/origin/shut", false),
+        ("the branch SHUT", "refs/remotes/origin/shut", false),
+        ("the branch SHUT", "refs/remotes/origin/shut/deep", false),
+        ("the branch SHUT-not", "refs/remotes/origin/shut", false),
+        ("nothing", "refs/heads/shut", true),
+        ("a commit", "refs/heads/shut", true),
+    ];
+    let probe = Sandbox::new("fetch_shut_folder_probe");
+    std::fs::write(probe.path("a"), "").unwrap();
+    let is_one = probe.path("A").exists();
+    for (news, shut, prunes) in rows {
+        let [ours, git] = [true, false].map(|is_ours| {
+            let sb = Sandbox::new("fetch_shut_folder");
+            let (server, dir) = (sb.path("server"), sb.path("repo"));
+            for repo in [&server, &dir] {
+                std::fs::create_dir_all(repo).unwrap();
+                git_ok(repo, &["init", "-q", "--initial-branch=main"]);
+                git_ok(repo, &["config", "user.name", COMMITTER.0]);
+                git_ok(repo, &["config", "user.email", COMMITTER.1]);
+            }
+            git_dated_ok(&server, T0, &["commit", "-q", "--allow-empty", "-m", "one"]);
+            git_ok(&dir, &["remote", "add", "origin", server.to_str().unwrap()]);
+            git_ok(&dir, &["fetch", "-q", "origin"]);
+            git_ok(&dir, &["update-ref", &format!("{shut}/in"), "origin/main"]);
+            if prunes {
+                git_ok(&dir, &["update-ref", "refs/remotes/origin/gone", "origin/main"]);
+                git_ok(&dir, &["config", "fetch.prune", "true"]);
+            }
+            match news {
+                "nothing" => {}
+                "a history" => _ = git_ok(&server, &["switch", "-q", "--orphan", "new"]),
+                _ => {
+                    if let Some(name) = news.strip_prefix("the branch ") {
+                        git_ok(&server, &["switch", "-q", "-c", name]);
+                    }
+                }
+            }
+            if news != "nothing" {
+                git_dated_ok(&server, T0 + 1, &["commit", "-q", "--allow-empty", "-m", "two"]);
+            }
+            let before = git_ok(&dir, &["for-each-ref"]);
+            let folder = dir.join(".git").join(shut);
+            let mode = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+            mode(0);
+            let is_shut = std::fs::read_dir(&folder).is_err();
+            let done = if is_ours {
+                native_dated(T0 + 10).fetch(&location(&dir), &Cancel::new(), None).map_err(|error| format!("{error:#}"))
+            } else {
+                let out = git_dated_try(&dir, T0 + 10, &["fetch", "origin"]);
+                if out.ok() { Ok(()) } else { Err(out.text()) }
+            };
+            mode(0o700);
+            let after = git_ok(&dir, &["for-each-ref"]);
+            (is_shut, done, before != after, after)
+        });
+        if !ours.0 {
+            return common::not_run("this account opens every folder");
+        }
+        println!(
+            "EVIDENCE|{news}, {shut}, prunes {prunes}|one file for two names: {is_one}|ours {:?}, changed {}|Git {:?}, changed {}",
+            ours.1, ours.2, git.1, git.2
+        );
+        // (above the folder, at it or in it)
+        let is_near = is_one && ["the branch SHUT", "the branch SHUT/new"].contains(&news);
+        let is_right = if prunes || is_near {
+            let branch = news.strip_prefix("the branch ").filter(|_| is_near).unwrap_or_default();
+            let is_named =
+                |text: &String| text.contains(shut) && text.contains(branch) && !text.contains("unable to access");
+            ours.1.as_ref().is_err_and(is_named) && !ours.2
+        } else {
+            ours.1.is_ok() && git.1.is_ok() && ours.3 == git.3 && ours.2 == (news != "nothing")
+        };
+        if !is_right {
+            wrong.push(format!("{news}, {shut}, prunes {prunes}: ours {ours:?}, Git {git:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What lies where the file of a branch would be, and is none: `topic` from the server comes, as with Git. And a file of
+/// `Topic` that cannot be read, or is damaged: it stays as it is.
+#[cfg(unix)]
+#[test]
+fn what_is_in_the_place_of_a_new_branch_counts_only_as_a_branch() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut wrong = Vec::new();
+    for there in ["Topic.lock", "topic.lock~", "Topic/", "Topic/deep/", "Topic/x.lock", "damaged", "no rights"] {
+        let [ours, git] = [true, false].map(|is_ours| {
+            let sb = Sandbox::new("fetch_in_the_place");
+            let (server, dir) = (sb.path("server"), sb.path("repo"));
+            for repo in [&server, &dir] {
+                std::fs::create_dir_all(repo).unwrap();
+                git_ok(repo, &["init", "-q", "--initial-branch=main"]);
+                git_ok(repo, &["config", "user.name", COMMITTER.0]);
+                git_ok(repo, &["config", "user.email", COMMITTER.1]);
+            }
+            git_dated_ok(&server, T0, &["commit", "-q", "--allow-empty", "-m", "one"]);
+            git_ok(&dir, &["remote", "add", "origin", server.to_str().unwrap()]);
+            git_ok(&dir, &["fetch", "-q", "origin"]);
+            git_ok(&server, &["switch", "-q", "-c", "topic"]);
+            git_dated_ok(&server, T0 + 1, &["commit", "-q", "--allow-empty", "-m", "two"]);
+            let place = dir.join(".git/refs/remotes/origin");
+            let file = place.join(if there.contains(' ') || there == "damaged" { "Topic" } else { there });
+            std::fs::create_dir_all(if there.ends_with('/') { &file } else { file.parent().unwrap() }).unwrap();
+            let content =
+                if there == "damaged" { "junk\n".to_string() } else { git_ok(&dir, &["rev-parse", "origin/main"]) };
+            if !there.ends_with('/') {
+                std::fs::write(&file, &content).unwrap();
+            }
+            let mode = |mode| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            if there == "no rights" {
+                mode(0);
+            }
+            let done = if is_ours {
+                native_dated(T0 + 10).fetch(&location(&dir), &Cancel::new(), None).map_err(|error| format!("{error:#}"))
+            } else {
+                let out = git_dated_try(&dir, T0 + 10, &["fetch", "origin"]);
+                if out.ok() { Ok(()) } else { Err(out.text()) }
+            };
+            if there == "no rights" {
+                mode(0o600);
+            }
+            let is_kept = there.ends_with('/') || std::fs::read_to_string(&file).is_ok_and(|now| now == content);
+            (done, is_kept, git_ok(&dir, &["for-each-ref"]))
+        });
+        println!("EVIDENCE|{there}|ours {:?}, kept {}|Git {:?}, kept {}", ours.0, ours.1, git.0, git.1);
+        if (ours.0.is_ok(), ours.1, &ours.2) != (git.0.is_ok(), git.1, &git.2) || !ours.1 {
+            wrong.push(format!("{there}: ours {ours:?}, Git {git:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

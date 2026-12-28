@@ -304,7 +304,7 @@ fn compare(label: &str, case: &Case, oracle: &Path, ours: &Path, notes: &str, vi
         }
         let (size, seconds, nanos) = stat_of(&ours.join(&path));
         // Git writes size 0 for an entry as new as the index whose file does not clean to its blob, so that the file is
-        // read again (`ce_smudge_racily_clean_entry`); so does the engine
+        // read again; so does the engine
         let smudged = entry.file_size == 0 && size != 0 && git_shows_a_change(oracle, &path);
         let size = if smudged { 0 } else { size };
         if u64::from(entry.file_size) != size

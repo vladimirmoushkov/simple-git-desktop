@@ -49,7 +49,7 @@ fn accounts(name: &str, limit: Limit) -> Result<Vec<(String, String)>, String> {
         .collect())
 }
 
-fn read(name: &str, account: &str) -> Result<Option<StoredCredential>, String> {
+fn read_named(name: &str, account: &str) -> Result<Option<StoredCredential>, String> {
     match generic_password(PasswordOptions::new_generic_password(name, account)) {
         Ok(data) => {
             let secret = super::secret_text(&data)?;
@@ -63,15 +63,19 @@ fn read(name: &str, account: &str) -> Result<Option<StoredCredential>, String> {
 pub(super) fn find(service: &str) -> Result<Option<StoredCredential>, String> {
     let name = format!("git:{service}");
     match accounts(&name, Limit::Max(1))?.into_iter().next() {
-        Some((_, account)) => read(&name, &account),
+        Some((_, account)) => read_named(&name, &account),
         None => Ok(None),
     }
 }
 
-pub(super) fn list(prefix: &str) -> Result<Vec<(String, StoredCredential)>, String> {
-    // every generic password's attributes, then only the matching ones are read in full
+pub(super) fn read(service: &str, username: &str) -> Result<Option<StoredCredential>, String> {
+    read_named(&format!("git:{service}"), username)
+}
+
+/// From the attributes alone: no item's secret is read, so the person is not asked about any. An item without an account
+/// is left out.
+pub(super) fn names(prefix: &str) -> Result<Vec<(String, String)>, String> {
     let wanted = format!("git:{prefix}");
-    let mut entries = Vec::new();
     let all = match ItemSearchOptions::new()
         .class(ItemClass::generic_password())
         .load_attributes(true)
@@ -79,21 +83,17 @@ pub(super) fn list(prefix: &str) -> Result<Vec<(String, StoredCredential)>, Stri
         .search()
     {
         Ok(found) => found,
-        Err(error) if is_not_found(&error) => return Ok(entries),
+        Err(error) if is_not_found(&error) => return Ok(Vec::new()),
         Err(error) => return Err(failed("be read", error)),
     };
-    for attributes in all.iter().filter_map(SearchResult::simplify_dict) {
-        let (Some(name), Some(account)) = (attributes.get("svce"), attributes.get("acct")) else { continue };
-        if let Some(service) = name.strip_prefix("git:")
-            && name.starts_with(&wanted)
-        {
-            match read(name, account) {
-                Err(reason) if reason == super::SECRET_NOT_TEXT => {}
-                found => entries.extend(found?.map(|credential| (service.to_string(), credential))),
-            }
-        }
-    }
-    Ok(entries)
+    Ok(all
+        .iter()
+        .filter_map(SearchResult::simplify_dict)
+        .filter_map(|attributes| {
+            let name = attributes.get("svce").filter(|name| name.starts_with(&wanted))?;
+            Some((name.strip_prefix("git:")?.to_string(), attributes.get("acct")?.clone()))
+        })
+        .collect())
 }
 
 /// Creates or updates the item of this server and account.

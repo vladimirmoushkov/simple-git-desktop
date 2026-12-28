@@ -298,8 +298,9 @@ static int store_refs(transport_local *t)
 
 	GIT_ASSERT_ARG(t);
 
+	/* Simple Git Desktop: README.md, patch 123. What cannot be read is told. */
 	if ((error = git_vector_init(&listed, 8, reference_name_cmp)) < 0 ||
-	    (error = git_reference_iterator_new(&iter, t->repo)) < 0)
+	    (error = git_reference__iterator_readable(&iter, t->repo, NULL)) < 0)
 		goto done;
 
 	iter->tell_unreadable = 1;
@@ -1227,6 +1228,30 @@ done:
 	return error;
 }
 
+/*
+ * Simple Git Desktop: README.md, patch 123. What the receiver has, as far as it
+ * can be read: what is not known to be there comes once more. `callback` frees
+ * the reference.
+ */
+static int foreach_readable(
+	git_repository *repo, git_reference_foreach_cb callback, void *payload)
+{
+	git_reference_iterator *iter;
+	git_reference *ref;
+	int error;
+
+	if ((error = git_reference__iterator_readable(&iter, repo, NULL)) < 0)
+		return error;
+
+	while ((error = git_reference_next(&ref, iter)) == 0) {
+		if ((error = callback(ref, payload)) != 0)
+			break;
+	}
+
+	git_reference_iterator_free(iter);
+	return error == GIT_ITEROVER ? 0 : error;
+}
+
 static int shallow_have(git_reference *reference, void *payload)
 {
 	shallow_fetch *f = payload;
@@ -1264,7 +1289,7 @@ static int shallow_insert(
 		return error;
 
 	/* what the receiver has, as far as its own list goes */
-	if ((error = git_reference_foreach(repo, shallow_have, &f)) < 0)
+	if ((error = foreach_readable(repo, shallow_have, &f)) < 0)
 		goto done;
 
 	while ((next = git_array_pop(f.todo)) != NULL) {
@@ -1439,7 +1464,7 @@ static int list_wanted(
 			goto done;
 	}
 
-	if ((error = git_reference_foreach(repo, foreach_reference_cb, walk)) == 0)
+	if ((error = foreach_readable(repo, foreach_reference_cb, walk)) == 0)
 		error = git_packbuilder_insert_walk(*out, walk);
 
 done:

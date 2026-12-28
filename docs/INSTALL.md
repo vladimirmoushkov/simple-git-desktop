@@ -1,8 +1,8 @@
 # Install Simple Git Desktop
 
-Choose the [1.0 RC1+BUILD004 pre-release](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1.build.4)
-or the [latest stable release](https://github.com/vladimirmoushkov/simple-git-desktop/releases/latest).
-The Rust edition needs no Git installation and no .NET runtime, and uses the same settings as 0.34.3.
+Choose a package from [the releases](https://github.com/vladimirmoushkov/simple-git-desktop/releases).
+Simple Git Desktop needs no Git installation: it reads and writes repositories itself. It uses the same settings as
+0.34.3.
 [Verify the download](#verify-a-download) before running an installer. The Microsoft Store updates its own edition separately.
 
 - [Windows](#windows)
@@ -13,7 +13,7 @@ The Rust edition needs no Git installation and no .NET runtime, and uses the sam
 
 ## Windows
 
-**Requires** Windows 10 or 11 (x64). No Git installation is needed, except for repository hooks: on Windows they are shell scripts that run with the `sh` of Git for Windows, so a repository that has hooks needs it.
+**Requires** Windows 10 or 11 (x64).
 
 ### Installer (`.msi`)
 
@@ -24,8 +24,8 @@ The MSI is unsigned. Verify the checksum and source first. If you trust this dow
 [SmartScreen](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/publish-first-app)
 shows a warning, the available steps are **More info → Run anyway**. Managed devices may block the installation.
 
-Close all copies of the app before upgrading. In BUILD002, use **Alt+F4** if the X does not respond. The MSI replaces the existing installation. Windows lists RC1 and its
-maintenance builds as `1.0.0`. Use `SimpleGitDesktop.exe --version` to check for `1.0.0-rc.1.build.4`.
+Close all copies of the app before upgrading. The MSI replaces the existing installation. Use
+`SimpleGitDesktop.exe --version` to see which version is installed.
 
 To uninstall, use **Settings › Apps › Installed apps › Simple Git Desktop › Uninstall**. Your settings are kept.
 
@@ -46,7 +46,7 @@ To remove it, delete the folder.
 
 ## macOS
 
-**Requires** a Mac with Apple silicon (M1 or later) and macOS 14 or later. Intel Macs are not supported.No Git installation and no Xcode Command Line Tools are needed.
+**Requires** a Mac with Apple silicon (M1 or later) and macOS 14 or later. Intel Macs are not supported.
 
 The Rust packages are built and smoke-tested on Apple silicon in CI. The
 [physical desktop checklist](RUST-REAL-MACHINES.md) covers the remaining hands-on checks.
@@ -82,8 +82,8 @@ When both displays are available, the app prefers X11. To use native Wayland for
 run `SIMPLE_GIT_DESKTOP_LINUX_SYSTEM_FRAME=1 simple-git-desktop`. The desktop decides which frame it grants.
 Native packages install dependencies through your package manager. The portable archive includes a list of the required libraries.
 
-Use the filename exactly as downloaded. RC1+BUILD004 uses `1.0.0.rc.1.build.4` in the DEB and RPM filenames,
-`1.0.0rc.1.build.4` in the Arch filename and `1.0.0-rc.1.build.4` in the portable archive.
+Use the file name exactly as downloaded: a pre-release is written differently in the names of the DEB, RPM and Arch
+packages.
 
 | Distribution | Install | Uninstall |
 | --- | --- | --- |
@@ -124,18 +124,35 @@ shasum -a 256 --check --ignore-missing SHA256SUMS      # macOS
 (Get-FileHash .\SimpleGitDesktop-<version>-win-x64.msi -Algorithm SHA256).Hash.ToLower()
 ```
 
-## Faster on large repositories
+## Other programs the app can use
 
-Simple Git Desktop reads the status in-process and does not start a Git program for it, so Git's file monitor and untracked-file cache do not speed it up, and the app no longer turns them on (the **Speed up Git** option of earlier editions is gone from Clone and Repository settings). Settings you made yourself, or that an earlier edition wrote (`core.fsmonitor`, `core.untrackedCache`), stay in the repository for your other Git tools; the app neither uses nor changes them.
+Nothing here has to be installed to use the app. Some things in a repository or in your Git settings ask for a program:
 
-On a working tree with 100,000 files a status read took about 2 to 5 seconds in-process in our measurements on a busy Windows machine, and a refresh that a newer one supersedes stops early. To remove the settings an earlier edition wrote, in a repository:
+- **Hooks** are shell scripts. On Windows they need the `sh` of [Git for Windows](https://git-scm.com/downloads/win).
+- **Signed commits** (`commit.gpgSign`) need your signing program: `gpg`, `gpgsm` or `ssh-keygen`.
+- **Your own SSH program** is used where your settings ask for it (`core.sshCommand`, `GIT_SSH_COMMAND`, or SSH
+  settings such as `ProxyJump`).
 
-```sh
-git config --local --unset core.fsmonitor
-git config --local --unset core.untrackedCache
-git update-index --no-untracked-cache --no-fsmonitor
-git fsmonitor--daemon stop
-```
+Git's other credential helpers and filter programs (`filter` in `.gitattributes`, other than Git LFS) are not run. The
+app asks you to sign in instead, or says what it cannot do. The git-lfs program is not needed, except where a hook of
+your repository calls it.
+
+## What the app does not do yet
+
+In these cases the app says so and leaves things as they were:
+
+- HTTPS with a client certificate, or with certificate checks turned off (`http.sslVerify=false`) or with a
+  certificate file of your own (`http.sslCAInfo`, `http.sslCAPath`).
+- Writing to a repository that keeps its references in a reftable. Such a repository can be read.
+- In a repository with SHA-256 object names: adding, moving, locking, unlocking and removing worktrees, everything
+  about submodules, and saving a remote.
+- Staging or writing files that need a filter program of your own, or a `working-tree-encoding`.
+
+## Upgrading from 0.34.3
+
+Settings, repositories, identities and drafts carry over. The Git path you chose is kept in the settings file and not
+used. **Speed up Git** is gone: the app uses neither Git's file monitor nor its untracked-files cache, and leaves the
+repository's own settings as they are. Repository settings says when they are on and can turn them off.
 
 ## Where settings live
 

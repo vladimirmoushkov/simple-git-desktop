@@ -378,7 +378,7 @@ fn the_submodules_of_a_linked_worktree_are_its_own_as_with_git() {
         same("recorded");
         oracle(&["submodule", "--quiet", "deinit", "--force", "--", "libs/lib"]);
         oracle(&["rm", "--quiet", "--", "libs/lib"]);
-        git.remove_submodule(&at, "libs/lib", 0).unwrap();
+        git.remove_submodule(&at, "libs/lib", &Default::default()).unwrap();
         same("remove");
 
         // with force it goes, and takes only its own repositories along
@@ -424,7 +424,7 @@ fn a_submodule_repository_that_another_folder_uses_is_refused_by_name() {
     refused("sync", git.sync_submodule_url(&at, "libs/lib").map(|()| Vec::new()));
     run(&main, &["checkout", "--quiet", ".gitmodules"]);
     refused("count", git.lost_with_submodule(&at, "libs/lib").map(|_| Vec::new()));
-    refused("remove", git.remove_submodule(&at, "libs/lib", 0));
+    refused("remove", git.remove_submodule(&at, "libs/lib", &Default::default()));
     let after = all();
     assert_eq!((&before.0, &before.1, &before.3), (&after.0, &after.1, &after.3));
     assert_eq!(std::fs::read_to_string(folder.join("lib.txt")).unwrap(), "mine\n");
@@ -487,6 +487,54 @@ fn sync_matches_git_after_the_address_in_gitmodules_changed() {
     assert_eq!(configured.trim(), moved);
     let nested = run(&ours.join("libs/lib"), &["config", "--local", "remote.origin.url"]);
     assert_eq!(nested.trim(), moved);
+}
+
+/// The address goes into three files and more, one after the other. When another program holds one of them, the refusal says
+/// which have the new address already, and a second try does the rest as Git does. With the first one held, nothing changes.
+#[test]
+fn a_sync_that_stops_between_two_files_says_what_is_changed_and_the_next_try_does_the_rest() {
+    let holds = [
+        (".git/config.lock", &[][..]),
+        (".git/modules/libs/lib/config.lock", &["the settings of this repository (for 'libs/lib')"]),
+        (
+            ".git/modules/libs/lib/modules/deep/inner/config.lock",
+            &[
+                "the settings of this repository (for 'libs/lib')",
+                "'libs/lib' itself",
+                "the settings of 'libs/lib' (for 'libs/lib/deep/inner')",
+            ],
+        ),
+    ];
+    for (held, done) in holds {
+        let fixture = fixture("sm_sync_held");
+        let twins = ["oracle", "ours"].map(|side| fixture.copy(side));
+        let moved = text(&fixture.sandbox.path(&["lib-moved"]));
+        for copy in &twins {
+            let init = ["-c", "protocol.file.allow=always", "submodule", "--quiet", "update", "--init", "--recursive"];
+            run_with(&NO_SYSTEM, copy, &init);
+            point_gitmodules_at(copy, &moved);
+        }
+        let [oracle, ours] = &twins;
+        let before = read(&ours.join(".git/config")).unwrap();
+        let lock = ours.join(held);
+        assert!(lock.parent().unwrap().is_dir(), "{held}: no such Git folder");
+        std::fs::write(&lock, "somebody else's").unwrap();
+        let git = native();
+        let error = git.sync_submodule_url(&location(&git, ours), "libs/lib").expect_err(held);
+        let said = format!("{error:#}");
+        assert_eq!(sgd_core::native_write::partial_write(&error).is_some(), !done.is_empty(), "{held}: {said}");
+        assert_eq!(read(&ours.join(".git/config")).unwrap() == before, done.is_empty(), "{held}: {said}");
+        assert!(said.contains("config.lock"), "{held}: {said}");
+        assert!(done.iter().all(|place| said.contains(place)), "{held}: {said}");
+        assert_eq!(said.contains("nothing was changed"), done.is_empty(), "{held}: {said}");
+        assert_eq!(said.contains("saved already in"), !done.is_empty(), "{held}: {said}");
+        assert_eq!(said.matches("(for '").count() + said.matches("' itself").count(), done.len(), "{held}: {said}");
+        assert_eq!(read(&lock).unwrap(), b"somebody else's");
+        std::fs::remove_file(&lock).unwrap();
+        git.sync_submodule_url(&location(&git, ours), "libs/lib").expect(held);
+        run_with(&NO_SYSTEM, oracle, &["submodule", "sync", "--recursive", "--quiet", "--", "libs/lib"]);
+        assert_twins(oracle, ours);
+    }
 }
 
 // ---- what a stranger's .gitmodules cannot make the engine do ---------------------------------------------------------

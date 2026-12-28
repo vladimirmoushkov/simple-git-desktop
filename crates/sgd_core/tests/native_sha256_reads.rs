@@ -454,6 +454,7 @@ fn with_submodule(fixture: &Fixture, inner: Kind) -> SubmoduleEntry {
         head: Some(head),
         branch: Some("main".to_string()),
         stamp: None,
+        linked: false,
     }
 }
 

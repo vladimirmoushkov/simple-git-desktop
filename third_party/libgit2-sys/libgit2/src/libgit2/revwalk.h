@@ -57,6 +57,9 @@ typedef struct {
 	int uninteresting;
 	int from_glob;
 	int insert_by_date;
+	/* Simple Git Desktop: README.md, patch 123. The glob may go without the
+	 * references in a folder that cannot be opened. */
+	int readable_only;
 } git_revwalk__push_options;
 
 #define GIT_REVWALK__PUSH_OPTIONS_INIT { 0 }

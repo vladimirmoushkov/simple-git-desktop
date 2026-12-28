@@ -16,7 +16,7 @@ use crate::{Cancel, Git, GitAuthentication};
 use anyhow::Result;
 use git2::Repository;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -29,6 +29,10 @@ const MOST_SAID: usize = 64 * 1024;
 /// A sign-in that ends so soon is renewed before the next question. (Longer than what counts as run out for an object, which
 /// is what leads to that question.)
 const EARLY: Duration = Duration::from_secs(10);
+
+/// How many sign-ins before the current one are remembered, so that no message repeats one. (One question is asked at a time, so
+/// none still runs with an older one.)
+const MOST_BEFORE: usize = 16;
 
 /// What the server gave.
 pub(crate) struct Given {
@@ -76,8 +80,14 @@ pub(crate) struct SignIn {
 
 struct Now {
     given: Arc<Given>,
-    /// What was in the headers of every answer so far.
-    secrets: Vec<String>,
+    /// The last ones before it, [`MOST_BEFORE`] at most.
+    before: VecDeque<Arc<Given>>,
+}
+
+impl Now {
+    fn secrets(&self) -> Vec<String> {
+        self.before.iter().chain([&self.given]).flat_map(|given| secrets_of(&given.headers)).collect()
+    }
 }
 
 // (the secrets are as good as a password)
@@ -101,7 +111,7 @@ impl SignIn {
     }
 
     pub(crate) fn secrets(&self) -> Vec<String> {
-        lock(&self.now).secrets.clone()
+        lock(&self.now).secrets()
     }
 
     /// The sign-in for the next question: a new one when this one ends in a moment.
@@ -124,15 +134,18 @@ impl SignIn {
 
     /// (Under the lock: the others wait for this one.)
     fn renew(&self, now: &mut Now) -> Result<()> {
-        let Went::Given(given) = (self.ask)(&now.secrets)? else {
+        let Went::Given(given) = (self.ask)(&now.secrets())? else {
             return Err(no_sign_in("The server gives no sign-in for the large files over SSH any more"));
         };
         // (what is known of that server, its proxy and the person's settings for it, was looked up for the first one)
         if given.origin != now.given.origin {
             return Err(no_sign_in("The server named another server for the large files than before"));
         }
-        now.secrets.extend(secrets_of(&given.headers));
-        now.given = Arc::new(given);
+        let before = std::mem::replace(&mut now.given, Arc::new(given));
+        now.before.push_back(before);
+        if now.before.len() > MOST_BEFORE {
+            now.before.pop_front();
+        }
         Ok(())
     }
 }
@@ -183,9 +196,8 @@ impl SignIns {
                             asked_by_repository: false,
                             ssh: Some(address),
                         };
-                        let secrets = secrets_of(&given.headers).collect();
                         let has_one = !given.headers.is_empty();
-                        let now = Mutex::new(Now { given: Arc::new(given), secrets });
+                        let now = Mutex::new(Now { given: Arc::new(given), before: VecDeque::new() });
                         let sign_in = has_one.then(|| Arc::new(SignIn { ask, now }));
                         Found { endpoint: Some(there), sign_in, note: None }
                     }

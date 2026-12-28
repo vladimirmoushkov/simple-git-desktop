@@ -62,43 +62,72 @@ pub(crate) enum Made {
     ByClone,
 }
 
+/// The name that Git 2.98.0 has for `GIT_DEFAULT_REF_FORMAT`, which it still follows.
+const NEWER_VARIABLE: &str = "GIT_DEFAULT_REF_STORAGE_FORMAT";
+
 /// Refuses where Git would give a new repository another format than the ones made here: `GIT_DEFAULT_HASH` before
 /// `init.defaultObjectFormat`, `GIT_DEFAULT_REF_FORMAT` before `init.defaultRefFormat` before `feature.experimental`. Git
 /// stops at a variable that names no format and passes over such a setting. `op` is the operation in a refusal.
+///
+/// The names of Git 2.98.0 for the references count beside the older ones, which are all that Git 2.56.1 knows. Where the two
+/// disagree, those two versions make different repositories, and none is made here.
 pub(crate) fn check_formats(git: &Git, op: &str, made: Made) -> Result<()> {
     let refuse = |what: &str| unsupported_error(op, format!("{what}; no repository was created"));
-    let formats = [
-        // id-lint: the names of a setting and its values
-        ("GIT_DEFAULT_HASH", "init.defaultObjectFormat", "hash algorithm", ["sha1", "sha256"], "SHA-256 object names"),
+    // (one that exists is asked for its own format when it is opened)
+    if made != Made::Already
+        && let Some(reason) = git.config_context().other_references(false)
+    {
+        return Err(refuse(&reason));
+    }
+    type Names = &'static [&'static str];
+    let formats: [(Names, Names, &str, [&str; 2], &str); 2] = [
         (
-            "GIT_DEFAULT_REF_FORMAT",
-            "init.defaultRefFormat",
+            &["GIT_DEFAULT_HASH"],
+            // id-lint: the name of a setting
+            &["init.defaultObjectFormat"],
+            "hash algorithm",
+            ["sha1", "sha256"],
+            "SHA-256 object names",
+        ),
+        (
+            &[NEWER_VARIABLE, "GIT_DEFAULT_REF_FORMAT"],
+            &["init.defaultRefStorageFormat", "init.defaultRefFormat"],
             "ref storage format",
             ["files", "reftable"],
             "the reftable format",
         ),
     ];
     let config = Config::open_default().map_err(|e| super::fatal(&e))?;
-    for (variable, setting, kind, [usual, other], asked) in formats {
+    for (variables, settings, kind, [usual, other], asked) in formats {
         let is_references = usual == "files";
         let counts = made == Made::New || (made == Made::ByClone && is_references);
-        if let Some(value) = git.variable_os(variable) {
+        let mut is_told = false;
+        for variable in variables {
+            // (Git 2.98.0 does not look at its newer name where a repository is already)
+            let value = git.variable_os(variable).filter(|_| *variable != NEWER_VARIABLE || made != Made::Already);
+            let Some(value) = value else { continue };
             if value != usual && value != other {
-                return Err(git_error(format!("fatal: unknown {kind} '{}'", value.to_string_lossy()), 128));
+                let by =
+                    if *variable == NEWER_VARIABLE { format!(" specified via {variable}:") } else { String::new() };
+                return Err(git_error(format!("fatal: unknown {kind}{by} '{}'", value.to_string_lossy()), 128));
             }
             if value == other && counts {
                 return Err(refuse(&format!("{variable} asks for {asked}, which cannot be created yet")));
             }
+            is_told = true;
+        }
+        if is_told || made == Made::Already {
             continue;
         }
-        if made == Made::Already {
-            continue;
+        let mut is_usual = false;
+        for setting in settings {
+            let value = config_value::text(&config, setting).unsupported(op)?.unwrap_or_default();
+            if value == other && counts {
+                return Err(refuse(&format!("{setting} asks for {asked}, which cannot be created yet")));
+            }
+            is_usual |= value == usual;
         }
-        let value = config_value::text(&config, setting).unsupported(op)?.unwrap_or_default();
-        if value == other && counts {
-            return Err(refuse(&format!("{setting} asks for {asked}, which cannot be created yet")));
-        }
-        if is_references && value != usual {
+        if is_references && !is_usual {
             // (Git does not turn the reftable off again at a later line that says no)
             for entry in config_value::all(&config, "feature.experimental").unsupported(op)? {
                 if entry.flag().unsupported(op)? {
@@ -148,6 +177,8 @@ fn init_with(
             drop(made);
             super::first_hooks::after_init(git, &path, &crate::Cancel::new())?;
         } else if let Ok(there) = super::open_resolved(&path) {
+            // (one that is refused gets nothing from the template either)
+            git.open(&path)?;
             let (template, common) = (Template::chosen(git, &path)?, there.commondir());
             if matches!(template, Template::Own(Some(_))) {
                 super::sharing::take(&there.config().map_err(|e| super::fatal(&e))?, "create a repository", &[common])?;

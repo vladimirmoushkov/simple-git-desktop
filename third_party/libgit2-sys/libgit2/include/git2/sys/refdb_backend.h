@@ -63,6 +63,12 @@ struct git_reference_iterator {
 	 * has a `/` at the end of its name.
 	 */
 	unsigned int tell_unreadable : 1;
+
+	/**
+	 * Simple Git Desktop: README.md, patch 123. Why references can be
+	 * missing in the list, or NULL. It belongs to the iterator.
+	 */
+	const char *incomplete;
 };
 
 typedef enum {

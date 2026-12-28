@@ -35,6 +35,8 @@ struct Shared {
     objects: BTreeMap<String, Vec<u8>>,
     /// Contents of this length are answered with this status.
     refuses: HashMap<usize, u16>,
+    /// The last object of the question with this number (from 1, since `asked` was emptied) is refused.
+    refuses_in_question: usize,
     asks_for_a_sign_in: bool,
     /// The path of each request, and for a question its ids and the branch.
     asked: Vec<(String, String)>,
@@ -161,7 +163,11 @@ fn serve(stream: TcpStream, port: u16, shared: &Mutex<Shared>) -> Option<()> {
             let after = &after[after.find("\"size\":").unwrap() + 7..];
             after.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
         };
+        let refused = ids.last().copied().filter(|_| shared.asked.len() == shared.refuses_in_question);
         let one = |oid: &&str| match shared.objects.contains_key(*oid) {
+            _ if refused == Some(*oid) => {
+                format!("{{\"oid\":\"{oid}\",\"error\":{{\"code\":422,\"message\":\"not in this shop\"}}}}")
+            }
             true => format!("{{\"oid\":\"{oid}\",\"size\":{}}}", size(oid)),
             false => format!(
                 "{{\"oid\":\"{oid}\",\"size\":{},\"actions\":{{\"upload\":{{\"href\":\"http://127.0.0.1:{port}/up/{oid}\"}}}}}}",
@@ -755,6 +761,57 @@ fn locked_files_stop_the_pushes_that_git_lfs_stops() {
             assert_eq!(asked.len(), if side == "ours" && !stops_it { 2 } else { 1 }, "{name}, {side}");
         }
     }
+}
+
+/// The server is asked about all of them before the first one goes: a refusal of the very last one leaves nothing half done.
+#[test]
+fn a_refusal_in_the_last_question_uploads_and_pushes_nothing() {
+    let case = alone("lfs_upload_last_refused");
+    let git = engine();
+    let at = case.place("ours");
+    let count = 230;
+    for n in 0..count {
+        case.sandbox.write_bytes(&at.folder, &format!("many/{n}.bin"), &big(2_000 + n));
+    }
+    case.record(&at, "many");
+    let references = || (at.references(), run(&at.folder, &["for-each-ref"]));
+    let before = references();
+    case.server.with(|shared| (shared.objects.clear(), shared.asked.clear(), shared.refuses_in_question = 3));
+    let location = git.open(&at.folder).unwrap();
+    let push = || git.push_noticing(&location, "main", None, None, &Cancel::new(), None);
+    let said = format!("{:#}", push().unwrap_err());
+    assert!(said.contains("not in this shop") && said.contains("Nothing was pushed"), "{said}");
+    assert_eq!(said.matches(".bin").count(), 1, "{said}");
+    let asked = case.server.asked();
+    let lengths = |asked: &[(String, String)]| -> Vec<usize> {
+        asked.iter().map(|(_, ids)| ids.split_whitespace().count() - 1).collect()
+    };
+    assert_eq!(lengths(&asked), [100, 100, 30]);
+    assert_eq!((case.server.with(|shared| shared.sent.len()), case.server.lengths().len()), (0, 0));
+    assert_eq!(references(), before);
+    // the same push, when the server takes it
+    case.server.with(|shared| shared.refuses_in_question = 0);
+    push().unwrap();
+    assert_eq!(lengths(&case.server.asked()), [100, 100, 30, 100, 30]);
+    assert_eq!(case.server.lengths(), (0..count).map(|n| 2_000 + n).collect::<Vec<_>>());
+    assert_eq!(case.server.with(|shared| shared.sent.len()), count);
+    let head = run(&at.folder, &["rev-parse", "HEAD"]);
+    assert_eq!(run(&at.remote, &["rev-parse", "refs/heads/main"]), head);
+}
+
+#[test]
+fn a_push_with_several_locked_files_names_them_all() {
+    let case = alone("lfs_upload_locks");
+    let git = engine();
+    let at = case.place("ours");
+    run(&at.folder, &["config", "lfs.locksverify", "true"]);
+    case.commit(&at, 1002);
+    case.locks(theirs(&["1002.bin"]));
+    stops(&git, &at, &["1002.bin (by Bob). Nothing was pushed. Push again when it is unlocked."]);
+    case.commit(&at, 1003);
+    case.locks(theirs(&["1002.bin", "1003.bin"]));
+    let said = stops(&git, &at, &["1002.bin (by Bob)", "1003.bin (by Bob)"]);
+    assert!(said.ends_with("Nothing was pushed. Push again when they are unlocked."), "{said}");
 }
 
 /// A push without a new large file: the server is asked where a file that it changes has the attribute `lockable`, by the

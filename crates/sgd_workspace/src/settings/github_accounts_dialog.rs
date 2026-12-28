@@ -96,10 +96,10 @@ impl GitHubAccountsDialog {
                 "Sign-ins are kept in Windows Credential Manager, in the format Git Credential Manager uses, so both see the same accounts."
             }
             OsFamily::MacOs => {
-                "Sign-ins are kept in the macOS login keychain, in the format Git Credential Manager uses, so both see the same accounts."
+                "Sign-ins are kept in the macOS login keychain, in the format Git Credential Manager uses."
             }
             OsFamily::Linux => {
-                "Sign-ins are kept in the desktop's password store (the Secret Service), in the format Git Credential Manager uses, so both see the same accounts."
+                "Sign-ins are kept in the desktop's password store (the Secret Service), in the format Git Credential Manager uses."
             }
         }
     }
@@ -228,10 +228,7 @@ impl GitHubAccountsDialog {
         self.run(cx, async move |this, cx, lifetime| {
             let store: Arc<dyn GitHubAccounts> = match backend {
                 Some(backend) => backend,
-                None => match cx.update(|cx| host.git(cx)).await {
-                    Some(git) => crate::signin::adapter::github_accounts(&git),
-                    None => anyhow::bail!("The Git engine is not available."),
-                },
+                None => crate::signin::adapter::github_accounts(&cx.update(|cx| host.git(cx)).await),
             };
             this.update(cx, |dialog, cx| {
                 dialog.can_save = store.can_save();

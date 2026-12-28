@@ -1,7 +1,7 @@
 //! The built-in engine (`Git::native`) reads every comparison without a Git program, and what it reads is what `git
 //! diff` prints (spec section 6, "Task 2. Comparison and line identity"). One fixture with a change of every kind a
-//! Changes list or a History selection can ask about: each request is read by the built-in engine and by a command Git
-//! forced to its command route, and the parsed lines must be equal. The built-in engine's instance must record no
+//! Changes list or a History selection can ask about: each request is read by the built-in engine and by the Git program,
+//! and the lines must be equal. The built-in engine's instance must record no
 //! Git attempt, and the export of the same requests must equal what `git diff` writes, byte for byte.
 //!
 //! A request the built-in engine does not make is `Unsupported` with a reason and never an empty diff: those cases are
@@ -9,10 +9,8 @@
 
 mod common;
 
-use common::{Sandbox, run, run_input};
-use sgd_core::{
-    Cancel, DiffKind, DiffRequest, Git, PatchLine, ReadOptions, ReadRoute, RepositoryLocation, unsupported,
-};
+use common::{Sandbox, oracle, run, run_input};
+use sgd_core::{Cancel, DiffKind, DiffRequest, Git, PatchLine, ReadOptions, RepositoryLocation, unsupported};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -20,7 +18,6 @@ struct World {
     _sandbox: Sandbox,
     path: PathBuf,
     native: Git,
-    command: Git,
     location: RepositoryLocation,
 }
 
@@ -30,10 +27,8 @@ fn world(name: &str, build: impl FnOnce(&Sandbox, &Path)) -> World {
     build(&sandbox, &path);
     common::git_executable(); // the shared test environment first
     let native = common::native(Vec::new());
-    let command = common::git();
-    command.set_read_options(ReadOptions { patch: ReadRoute::Command, ..ReadOptions::default() });
     let location = native.open(&path).expect("open the checkout");
-    World { _sandbox: sandbox, path, native, command, location }
+    World { _sandbox: sandbox, path, native, location }
 }
 
 fn request(world: &World, path: &str, kind: DiffKind) -> DiffRequest {
@@ -56,9 +51,19 @@ fn commit_request(world: &World, path: &str, commit: &str, parent: Option<&str>)
     request
 }
 
+/// Cases of the sparse checkout where the side asked about holds no change.
+const NOTHING_SHOWN: [&str; 3] = [
+    "a staged file in the cone, working folder",
+    "a collapsed folder's file, staged side",
+    "a deeper file, staged side",
+];
+
 /// Both engines read `request`; the lines must be equal and the built-in engine must have started nothing.
 fn same(world: &World, label: &str, request: &DiffRequest) -> Vec<PatchLine> {
-    let expected = world.command.patch(&world.location, request).unwrap_or_else(|e| panic!("{label}: git diff: {e:#}"));
+    let expected = oracle::patch(request).unwrap_or_else(|e| panic!("{label}: {e}"));
+    // Where there is nothing to show, the case says so; anywhere else two empty sides would compare nothing.
+    let nothing = label.contains("(nothing)") || NOTHING_SHOWN.contains(&label);
+    assert_eq!(expected.is_empty(), nothing, "{label}: what Git shows");
     let lines = world.native.patch(&world.location, request).unwrap_or_else(|e| panic!("{label}: native: {e:#}"));
     assert_eq!(lines, expected, "{label}: the lines differ from `git diff` ({request:?})");
     assert!(world.native.cli_attempts().is_empty(), "{label}: a Git program was asked for");
@@ -66,8 +71,7 @@ fn same(world: &World, label: &str, request: &DiffRequest) -> Vec<PatchLine> {
     // The export: the bytes Git writes.
     let mut exported = Vec::new();
     world.native.export_patch(&world.location, request, &mut exported, Some(&Cancel::new())).expect(label);
-    let mut by_git = Vec::new();
-    world.command.export_diff(request, &mut by_git, None).unwrap_or_else(|e| panic!("{label}: export by git: {e:#}"));
+    let by_git = oracle::diff(request, false).unwrap_or_else(|e| panic!("{label}: export by git: {e}"));
     assert_eq!(String::from_utf8_lossy(&exported), String::from_utf8_lossy(&by_git), "{label}: the export differs");
     assert!(world.native.cli_attempts().is_empty(), "{label}: the export asked for a Git program");
     lines
@@ -392,7 +396,7 @@ fn a_diff_goes_on_where_git_does_and_names_an_encoding_without_a_value() {
         assert!(!same(&world, name, &request(&world, &format!("{name}.txt"), DiffKind::Worktree)).is_empty());
     }
     let request = request(&world, "d.txt", DiffKind::Untracked);
-    world.command.patch(&world.location, &request).expect_err("Git stops");
+    oracle::patch(&request).expect_err("Git stops");
     let error = world.native.patch(&world.location, &request).expect_err("refused");
     assert!(format!("{error:#}").contains("names no encoding"), "{error:#}");
 }
@@ -412,14 +416,14 @@ fn an_export_keeps_diff_suppress_blank_empty() {
     let request = request(&world, "m.txt", DiffKind::Worktree);
     let mut exported = Vec::new();
     world.native.export_patch(&world.location, &request, &mut exported, None).expect("export");
-    let mut by_git = Vec::new();
-    world.command.export_diff(&request, &mut by_git, None).expect("export by git");
+    let by_git = oracle::diff(&request, false).expect("export by git");
     assert_eq!(String::from_utf8_lossy(&exported), String::from_utf8_lossy(&by_git));
     assert!(!String::from_utf8_lossy(&exported).contains("\n \n"), "the user's setting is kept in the export");
     assert!(world.native.cli_attempts().is_empty());
     // The display never depends on it: the lines equal Git's with the option forced off, and are answered in-process.
     let lines = world.native.patch(&world.location, &request).expect("the display is answered");
-    assert_eq!(lines, world.command.patch(&world.location, &request).unwrap());
+    assert!(!lines.is_empty());
+    assert_eq!(lines, oracle::patch(&request).unwrap());
     assert!(world.native.cli_attempts().is_empty());
 }
 

@@ -1644,6 +1644,72 @@ static int hash_header(git_hash_ctx *ctx, git_object_size_t size, git_object_t t
 	return git_hash_update(ctx, header, hdrlen);
 }
 
+/* Simple Git Desktop: README.md, patch 118 */
+int git_odb_freshen_content(
+	git_oid *out,
+	int *found,
+	git_odb *db,
+	git_object_size_t size,
+	git_object_t type,
+	git_odb_content_cb read_cb,
+	void *payload)
+{
+	const int piece = 1024 * 1024;
+	git_object_size_t total = 0;
+	git_hash_ctx ctx;
+	char *buffer;
+	int got, error;
+
+	GIT_ASSERT_ARG(out);
+	GIT_ASSERT_ARG(found);
+	GIT_ASSERT_ARG(db);
+	GIT_ASSERT_ARG(read_cb);
+
+	*found = 0;
+
+	buffer = git__malloc(piece);
+	GIT_ERROR_CHECK_ALLOC(buffer);
+
+	if ((error = git_hash_ctx_init(&ctx, git_oid_algorithm(db->options.oid_type))) < 0) {
+		git__free(buffer);
+		return error;
+	}
+
+	if ((error = hash_header(&ctx, size, type)) < 0)
+		goto done;
+
+	while ((got = read_cb(buffer, piece, payload)) > 0) {
+		if (got > piece) {
+			git_error_set(GIT_ERROR_INVALID, "more content than was asked for");
+			error = -1;
+			goto done;
+		}
+		if ((error = git_hash_update(&ctx, buffer, got)) < 0)
+			goto done;
+		total += got;
+		if (total > size)
+			break;
+	}
+
+	if (got < 0) {
+		error = git_error_set_after_callback_function(got, "git_odb_freshen_content");
+		goto done;
+	}
+
+	memset(out, 0, sizeof(git_oid));
+	if ((error = git_hash_final(out->id, &ctx)) < 0)
+		goto done;
+	out->type = db->options.oid_type;
+
+	if (total == size)
+		*found = git_odb__freshen(db, out) > 0;
+
+done:
+	git_hash_ctx_cleanup(&ctx);
+	git__free(buffer);
+	return error;
+}
+
 int git_odb_open_wstream(
 	git_odb_stream **stream, git_odb *db, git_object_size_t size, git_object_t type)
 {

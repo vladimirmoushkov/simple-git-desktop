@@ -54,6 +54,53 @@ pub(crate) fn take_back_ref(repo: &Repository, full_name: &str, id: Oid, operati
     remove_log(repo, full_name);
 }
 
+/// The log that libgit2 begins with a new reference, for the case that the reference is not made (a full disk).
+pub(crate) struct BegunLog {
+    file: PathBuf,
+    /// The folders that are not there yet, the innermost first.
+    folders: Vec<PathBuf>,
+    line: Vec<u8>,
+}
+
+impl BegunLog {
+    /// `None` when the reference `full_name` has a log already. `line` is what the new one will hold.
+    pub fn before(common: &Path, full_name: &str, line: Vec<u8>) -> Option<BegunLog> {
+        let is_missing =
+            |path: &Path| path.symlink_metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        let file = log_file(common, full_name);
+        // (an empty folder there makes room for the log)
+        if !is_missing(&file) && !file.symlink_metadata().is_ok_and(|found| found.is_dir()) {
+            return None;
+        }
+        let folders = file.ancestors().skip(1).take_while(|folder| is_missing(folder)).map(Path::to_path_buf).collect();
+        Some(BegunLog { file, folders, line })
+    }
+
+    /// Removes the log when it holds nothing but the line, or the beginning of it, and the folders that were made for it.
+    pub fn take_back(self) {
+        match std::fs::read(&self.file) {
+            Ok(content) if self.line.starts_with(&content) => {
+                if std::fs::remove_file(&self.file).is_err() {
+                    return;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return,
+        }
+        // (one that has something in it stays, and so do those around it)
+        let _ = self.folders.iter().try_for_each(std::fs::remove_dir);
+    }
+}
+
+/// The line that libgit2 writes into the log of a new reference.
+pub(crate) fn first_line(new: Oid, who: &Signature<'_>, message: &str) -> Vec<u8> {
+    let zero = crate::object_id::zero_beside(new);
+    let line = format!("{zero} {new} {}\t{message}", log_identity(who)).replace('\n', " ");
+    let mut line = line.trim_ascii_end().as_bytes().to_vec();
+    line.push(b'\n');
+    line
+}
+
 /// A reflog written to a file of its own before any ref changes, and moved into place when its ref exists. Dropped
 /// normally it removes itself; after a failure that left it as the only copy of a reflog, `keep` leaves it, and a
 /// process that dies leaves it too.
@@ -170,6 +217,58 @@ pub(crate) fn log_identity(who: &Signature<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a log that was not there before is taken back, and only while it holds nothing but its first line or a part of
+    /// it.
+    #[test]
+    fn a_log_that_was_begun_is_taken_back_and_no_other() {
+        let common = std::env::temp_dir().join(format!("sgd-begun-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&common);
+        let heads = common.join("logs/refs/heads");
+        std::fs::create_dir_all(&heads).unwrap();
+        let name = "refs/heads/a/b/new";
+        let file = log_file(&common, name);
+        let write = |text: &str| {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, text).unwrap();
+        };
+        let begun = || BegunLog::before(&common, name, b"the line\n".to_vec()).unwrap();
+
+        for ours in ["", "the l", "the line\n"] {
+            let log = begun();
+            write(ours);
+            log.take_back();
+            assert!(!heads.join("a").exists() && heads.is_dir(), "{ours:?}");
+        }
+        // (the folders were made, and the file was not)
+        let log = begun();
+        std::fs::create_dir_all(heads.join("a/b")).unwrap();
+        log.take_back();
+        assert!(!heads.join("a").exists());
+
+        for anothers in ["the line\nand one", "their line\n"] {
+            let log = begun();
+            write(anothers);
+            log.take_back();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), anothers);
+            std::fs::remove_dir_all(heads.join("a")).unwrap();
+        }
+        // a folder that was there stays, and one that got something else meanwhile
+        std::fs::create_dir_all(heads.join("a")).unwrap();
+        let log = begun();
+        write("the");
+        log.take_back();
+        assert!(heads.join("a").is_dir() && !heads.join("a/b").exists());
+        let log = begun();
+        write("the");
+        std::fs::write(heads.join("a/b/other"), "x").unwrap();
+        log.take_back();
+        assert!(heads.join("a/b/other").is_file() && !file.exists());
+
+        write("");
+        assert!(BegunLog::before(&common, name, Vec::new()).is_none(), "an empty log is one, too");
+        std::fs::remove_dir_all(&common).unwrap();
+    }
 
     #[test]
     fn a_log_goes_only_with_its_reference() {

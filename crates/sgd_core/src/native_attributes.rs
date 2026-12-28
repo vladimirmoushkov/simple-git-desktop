@@ -77,6 +77,9 @@ pub(crate) enum ReadOrder {
     /// `GIT_ATTR_CHECKOUT`: the index's copy, and the working file when the index has none. What `git checkout` and
     /// `git switch` do while they write files; the index is then the one the command is building (the target's).
     IndexThenFile,
+    /// None at all: a repository without a working folder. Git takes no rule from an index it has, from the commits or from
+    /// a file of that name in its own folder; `info/attributes` and the files outside count (`native_bare_patches`).
+    Nowhere,
 }
 
 /// What the index holds for one path, as far as an attribute file is concerned.
@@ -381,6 +384,9 @@ impl Attributes {
     }
 
     fn directory_file(&self, directory: &str, index: &dyn IndexBlobs) -> Result<Arc<AttributeLines>, Decline> {
+        if self.sources.order == ReadOrder::Nowhere {
+            return Ok(Arc::default());
+        }
         let relative =
             if directory.is_empty() { ".gitattributes".to_string() } else { format!("{directory}/.gitattributes") };
         let file = self.sources.worktree.join(&relative);
@@ -514,7 +520,7 @@ fn read_checked(file: &Path) -> Result<Option<Vec<u8>>, Decline> {
         Err(error) if crate::not_there::is_absent(&error) => return Ok(None),
         Err(error) => return Err(Decline::transient(format!("{} could not be read ({error})", file.display()))),
     };
-    if metadata.file_type().is_symlink() || crate::native::is_reparse_point(file) {
+    if crate::links::is_link(&metadata) {
         return Err(Decline::new(format!("{} is a link, which Git does not read", file.display())));
     }
     if !metadata.is_file() {
@@ -545,7 +551,7 @@ pub(crate) fn check_attribute_files_are_files(repo: &git2::Repository, path: &st
     loop {
         let file = root.join(directory.unwrap_or(Path::new(""))).join(".gitattributes");
         if let Ok(metadata) = std::fs::symlink_metadata(&file)
-            && (metadata.file_type().is_symlink() || crate::native::is_reparse_point(&file))
+            && crate::links::is_link(&metadata)
         {
             return Err(Decline::new(format!("{} is a link, which Git does not read", file.display())));
         }

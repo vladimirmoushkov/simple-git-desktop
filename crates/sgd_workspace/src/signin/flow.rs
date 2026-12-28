@@ -80,6 +80,11 @@ impl SignInFlow {
         std::mem::take(&mut self.warnings.borrow_mut())
     }
 
+    /// Whether this failure would open a question: what a caller that has nobody left to ask looks at.
+    pub fn would_ask(&self, error: &anyhow::Error) -> bool {
+        self.engine.classify(error).is_some()
+    }
+
     /// Runs `attempt` until it succeeds or fails with something that is not a question for the person. `cancel` is the
     /// operation's token: Cancel in a dialog cancels it, so the operation ends as cancelled.
     pub async fn run<T>(

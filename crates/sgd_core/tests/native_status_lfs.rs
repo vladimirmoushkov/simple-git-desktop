@@ -239,7 +239,7 @@ fn concurrent_status_reads_of_one_checkout_all_answer_as_git_does() {
     assert!(built_in.cli_attempts().is_empty());
 }
 
-/// Attribute lines as Git's attr.c reads them: a quoted pattern is one, a line with a `# note` after the attributes and a
+/// Attribute lines as Git reads them: a quoted pattern is one, a line with a `# note` after the attributes and a
 /// line starting with `!` are ignored (with a warning). libgit2 reads the first differently from Git and the other two
 /// as lines, so the built-in status asks the attribute matcher that follows Git (`native_attributes`).
 #[test]

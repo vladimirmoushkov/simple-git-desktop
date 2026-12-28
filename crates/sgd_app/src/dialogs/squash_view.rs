@@ -1,13 +1,16 @@
 //! The body of the squash dialog: the exact range, the commits it replaces and the combined message to edit. Port of
 //! `Views/Dialogs/SquashDialogView.axaml`.
+//! Primary+Enter squashes from anywhere in the body, as it commits in the commit editor; Enter is a new line.
 //! Accessibility: the range is text, each commit a line of text, the box is "Commit message" and the hint is text.
 
 use gpui::{
     AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
+use sgd_workspace::dialogs::{DialogActions as _, DialogModel as _};
 use sgd_workspace::workflow::SquashDialog;
 
+use super::commit_editor_view::Commit;
 use super::standard_views::target_box;
 use crate::controls::a11y::{A11y, AccessibleExt as _};
 use crate::controls::text_area::AreaHeight;
@@ -42,6 +45,12 @@ impl SquashView {
     pub fn first_focus(&self, cx: &gpui::App) -> Option<FocusHandle> {
         Some(self.area.read(cx).focus_handle(cx))
     }
+
+    fn squash(&mut self, _: &Commit, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.read(cx).can_accept(cx) {
+            self.dialog.accept(cx);
+        }
+    }
 }
 
 impl Render for SquashView {
@@ -55,7 +64,7 @@ impl Render for SquashView {
                 dialog.message().to_string(),
                 dialog.message_hint(),
                 dialog.message_missing(),
-                sgd_workspace::dialogs::DialogModel::dialog(dialog).is_busy(),
+                dialog.dialog().is_busy(),
             )
         };
         self.area.update(cx, |area, cx| {
@@ -63,6 +72,8 @@ impl Render for SquashView {
             area.set_disabled(busy, cx);
         });
         div()
+            .key_context("SgCommitEditor")
+            .on_action(cx.listener(Self::squash))
             .flex()
             .flex_col()
             .gap(px(10.))

@@ -209,6 +209,7 @@ impl RenderOnce for ListBox {
             .border_1()
             .border_color(if focused { palette.focus_ring } else { palette.line })
             .p(px(2.))
+            .children(focused.then(crate::kit::reveal))
             .child(
                 div()
                     .id("list-rows")

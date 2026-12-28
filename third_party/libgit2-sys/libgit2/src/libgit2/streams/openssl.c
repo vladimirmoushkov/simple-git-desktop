@@ -293,7 +293,12 @@ static int bio_read(BIO *b, char *buf, int len)
 static int bio_write(BIO *b, const char *buf, int len)
 {
 	openssl_stream *st = (openssl_stream *) BIO_get_data(b);
-	int ret = (int) git_stream_write(st->io, buf, len, 0);
+	int ret;
+
+	/* Simple Git Desktop: those of a look that did not wait (patch 122) */
+	BIO_clear_retry_flags(b);
+
+	ret = (int) git_stream_write(st->io, buf, len, 0);
 
 	if (ret < 0)
 		st->io_error = ret;

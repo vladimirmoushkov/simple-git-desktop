@@ -46,7 +46,12 @@ enum {
 	GIT_SERVER_WAIT_PUSH_SENT = 6,
 	/* Asked: how many bytes of a push may be kept in memory, so that they can go
 	 * again after a sign-in? `value` is the usual limit. */
-	GIT_SERVER_WAIT_PUSH_KEEP = 7
+	GIT_SERVER_WAIT_PUSH_KEEP = 7,
+	/* News of a push (patch 122): it went as one request on a connection that
+	 * had been used before, which ended without a byte of an answer. */
+	GIT_SERVER_WAIT_PUSH_CLOSED = 8,
+	/* Asked: must a push go on a connection of its own? `value` is 0, for no. */
+	GIT_SERVER_WAIT_PUSH_ALONE = 9
 };
 
 typedef int (*git_server_wait_cb)(int what, int value);

@@ -123,7 +123,7 @@ impl HeaderActions {
         .detach();
     }
 
-    /// "Merge into current…": the row is the source; confirms naming both branches; Git fast-forwards when it can.
+    /// "Merge into current…": the row is the source; confirms naming both branches; fast-forwarded when it can be.
     pub fn merge_branch(&mut self, item: Option<Arc<BranchItem>>, cx: &mut Context<Self>) {
         self.close_flyouts(cx);
         let Some(item) = item else { return };
@@ -137,7 +137,7 @@ impl HeaderActions {
         let confirmed = self.dialogs.update(cx, |dialogs, cx| {
             dialogs.confirm(
                 format!("Merge {source} into {current}?"),
-                "Git fast-forwards when it can and otherwise creates a merge commit. If there are conflicts, the merge stops for you to resolve them.",
+                "The branch is fast-forwarded when it can be, and otherwise a merge commit is created. If there are conflicts, the merge stops for you to resolve them.",
                 Some(format!("{source} → {current}").into()),
                 "Merge",
                 false,
@@ -275,7 +275,8 @@ pub(crate) fn noted(done: &str, notes: &[String]) -> String {
 }
 
 /// What a row without room says in place of a notice, what the person has to act on first: the conflicts, else the
-/// files that were left, else how many commits were picked. None when the notice has none of them.
+/// files that were left, else the submodules that were, else how many commits were picked. None when the notice has none of
+/// them.
 pub(crate) fn short_notice(conflicts: usize, picked: usize, notes: &[String]) -> Option<SharedString> {
     let files = |count: usize| if count == 1 { "1 file".to_string() } else { format!("{} files", group(count)) };
     if conflicts > 0 {
@@ -285,6 +286,8 @@ pub(crate) fn short_notice(conflicts: usize, picked: usize, notes: &[String]) ->
     let left = notes.iter().filter(|note| note.contains(" was left as it is")).count();
     if left > 0 {
         Some(format!("{} left as is", files(left)).into())
+    } else if notes.iter().any(|note| note.starts_with("submodule.recurse is on")) {
+        Some("Submodules not moved".into())
     } else {
         (picked > 0).then(|| format!("{} picked", group(picked)).into())
     }
@@ -300,6 +303,7 @@ mod notice_tests {
             (0..count).map(|n| format!("f{n} was left as it is (it is a link)")).collect()
         };
         let kept = vec!["'out/b.txt' stays.".to_string()];
+        let submodule = vec!["submodule.recurse is on, but the submodule 'sub' was not moved".to_string()];
         for (conflicts, picked, notes, short) in [
             (1, 0, Vec::new(), Some("Conflicts in 1 file")),
             (2, 0, Vec::new(), Some("Conflicts in 2 files")),
@@ -311,6 +315,8 @@ mod notice_tests {
             (0, 0, left(1), Some("1 file left as is")),
             (0, 2, left(2), Some("2 files left as is")),
             (0, 0, left(120), Some("120 files left as is")),
+            (0, 0, [left(1), submodule.clone()].concat(), Some("1 file left as is")),
+            (0, 0, submodule, Some("Submodules not moved")),
             (0, 0, kept, None),
             (0, 0, Vec::new(), None),
         ] {

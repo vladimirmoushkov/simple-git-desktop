@@ -178,6 +178,8 @@ GIT_INLINE(bool) last_error_retryable(void)
 			}                                                        \
 			Sleep(5);                                                \
 		}                                                            \
+		/* Simple Git Desktop: README.md, patch 125 */               \
+		errno = EACCES;                                              \
 		return -1;                                                   \
 	} while (0)                                                      \
 

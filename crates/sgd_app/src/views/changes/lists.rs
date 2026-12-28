@@ -14,13 +14,13 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    Context, Div, InteractiveElement as _, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Stateful,
+    App, Context, Div, InteractiveElement as _, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Stateful,
     StatefulInteractiveElement as _, Styled, Window, div, point, prelude::*, px, uniform_list,
 };
 use sgd_workspace::commands::{changes_commands, history_commands, stash_commands};
 use sgd_workspace::workflow::{ChangeSection, ChangeSelection, ChangesWorkflow, FileItem};
 
-use super::ChangesTab;
+use super::{ChangesTab, SelectedPaths};
 use crate::controls::a11y::{self, A11y, AccessibleExt as _};
 use crate::controls::focus_stop;
 use crate::controls::menu::{MenuChoice, MenuEntry, MenuItemSpec};
@@ -293,9 +293,27 @@ impl ChangesTab {
         // the wait, a row of the other list would get that list's verb, greyed out.
         cx.defer_in(window, move |this, window, cx| {
             this.menu.update(cx, |menu, cx| menu.open_at(position, &entries, window, cx));
+            this.menu_for = Some(this.selected_paths(cx));
         });
         // The menu has the focus now: the window's own click-to-focus must not take it back.
         window.prevent_default();
+    }
+
+    fn selected_paths(&self, cx: &App) -> SelectedPaths {
+        let selection = self.changes.read(cx).selection();
+        (selection.section(), selection.items().iter().map(|item| item.path.clone()).collect())
+    }
+
+    /// The file menu acts on the selection: when that is no longer what it was opened for (a refresh took the file
+    /// away, say), the menu closes rather than act on other files.
+    pub(super) fn close_the_menu_of_another_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(opened_for) = &self.menu_for else { return };
+        if !self.menu.read(cx).is_open() {
+            self.menu_for = None;
+        } else if *opened_for != self.selected_paths(cx) {
+            self.menu_for = None;
+            cx.defer_in(window, |this, window, cx| this.menu.update(cx, |menu, cx| menu.close(window, cx)));
+        }
     }
 
     /// The menu key and Shift+F10 while the lists have focus (C#: Avalonia opens the focused control's
@@ -323,6 +341,7 @@ impl ChangesTab {
 
     /// The More (or Selection) menu of a section header.
     pub(super) fn open_section_menu(&mut self, section: ChangeSection, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu_for = None;
         let Some(target) = crate::views::probe::UiBounds::of(cx).get(&format!("more:{}", probe_prefix(section))) else {
             return;
         };

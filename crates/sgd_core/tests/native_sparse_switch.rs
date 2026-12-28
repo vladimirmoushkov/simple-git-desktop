@@ -322,6 +322,19 @@ fn link_cases() -> Vec<Case> {
         })
         .refused_by_us("out/c.txt")
         .warned(&["out"]),
+        case("a link for the folder outside, and no pattern file", SAME, |d| {
+            full(d);
+            std::fs::remove_file(git_dir(d).join("info/sparse-checkout")).unwrap();
+        })
+        .refused_by_us("out/c.txt"),
+        case("a link for an inner folder outside, below a real one", SAME, |d| {
+            write(d, "out/own.txt", MINE);
+            write(&d.with_extension("away"), "e.txt", MINE);
+            let away = d.with_extension("away");
+            symlink(format!("../../{}", away.file_name().unwrap().to_str().unwrap()), d.join("out/deep")).unwrap();
+        })
+        .refused_by_us("out/deep/e.txt")
+        .warned(&["out/deep/e.txt"]),
         case("a link where a new file comes, inside", TO_MANY, |d| symlink("a.txt", d.join("in/new.txt")).unwrap())
             .lost("in/new.txt")
             .warned(&["in/new.txt"]),

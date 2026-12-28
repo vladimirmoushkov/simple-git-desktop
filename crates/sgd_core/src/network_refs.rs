@@ -1,5 +1,5 @@
-//! Reference updates of the built-in fetch: which local references a fetch changes and why a change is refused
-//! (`fetch.c` of Git: `get_ref_map`, `update_local_ref`, `prune_refs`), and the one atomic transaction that applies
+//! Reference updates of the built-in fetch: which local references a fetch changes and why a change is refused,
+//! as `git fetch` does it, and the one atomic transaction that applies
 //! them. libgit2 only downloads the objects; this is the part that decides what the references become.
 
 use crate::ancestry::Forward;
@@ -395,8 +395,7 @@ pub(crate) fn bad_name(name: &str) -> anyhow::Error {
     crate::process::git_error(format!("error: refusing to update ref with bad name '{}'", name.escape_debug()), 1)
 }
 
-/// What Git says for those that are not; its transaction ends without a change then (`refs.c`,
-/// `transaction_refname_valid`).
+/// What Git says for those that are not; its transaction ends without a change then.
 pub(crate) fn bad_names(updates: &[Update]) -> Option<anyhow::Error> {
     let bad: Vec<String> = updates
         .iter()
@@ -590,7 +589,7 @@ pub(crate) struct Applied {
     /// A plain fetch writes what it can and then fails for the references it refused (a branch that is not a
     /// fast-forward) or could not write (one somebody holds a lock of): the error to return after FETCH_HEAD is written.
     pub rejected: Option<anyhow::Error>,
-    /// One of them was refused by the rules. Git then leaves the remote's HEAD alone (`fetch.c`, `do_fetch`), and follows it
+    /// One of them was refused by the rules. Git then leaves the remote's HEAD alone, and follows it
     /// when references only could not be written.
     pub refused: bool,
 }
@@ -622,7 +621,8 @@ fn respelled<'a>(common: &Path, updates: &'a [Update], deletes: &[String]) -> Re
     Ok(found)
 }
 
-/// The names there are and those of `updates`, by their folded form: what a name could be confused with.
+/// The names there are and those of `updates`, by their folded form: what a name could be confused with. An error when that
+/// cannot be known of one of `updates`, because its place is in, at or above a folder that cannot be opened.
 fn known_names(repo: &Repository, updates: &[Update], folds: bool) -> Result<HashMap<String, HashSet<String>>> {
     use crate::network_packed as packed;
     let mut known: HashMap<String, HashSet<String>> = HashMap::new();
@@ -632,11 +632,23 @@ fn known_names(repo: &Repository, updates: &[Update], folds: bool) -> Result<Has
     for update in updates {
         note(&update.local);
     }
-    if let Ok(references) = repo.references() {
-        for reference in references.flatten() {
-            if let Ok(name) = reference.name() {
-                note(name);
-            }
+    let (names, shut) = crate::ref_store::names_and_shut(repo).map_err(|error| crate::native_write::fatal(&error))?;
+    names.iter().for_each(|name| note(name));
+    for folder in &shut {
+        let within = packed::file_key(folder, folds);
+        let is_near = |name: &str| {
+            let name = packed::file_key(name, folds) + "/";
+            name.starts_with(&within) || within.starts_with(&name)
+        };
+        if let Some(update) = updates.iter().find(|update| is_near(&update.local)) {
+            return Err(crate::process::git_error(
+                format!(
+                    "fatal: {} cannot be written: the folder {folder} cannot be opened, and this disk can have one file \
+                     for two names. No reference was changed.",
+                    update.local
+                ),
+                128,
+            ));
         }
     }
     let text = packed::read_file(repo.commondir())?.unwrap_or_default();
@@ -836,8 +848,7 @@ pub(crate) fn apply(
             return Err(half_done(repo, error, &all, deletes));
         }
     }
-    // A reference that is what the remote has takes no part, as in Git (`fetch.c`, `update_local_ref`: it returns before it
-    // adds the update to the transaction): no lock, no write, no line in the reflog.
+    // A reference that is what the remote has takes no part, as in Git: no lock, no write, no line in the reflog.
     let current = Current::read(repo)?;
     let mut unread = Ok(());
     let mut changes = |update: &&Update| match current.id(&update.local) {
@@ -1018,9 +1029,9 @@ fn finish_pruned(repo: &Repository, deletion: Deletion, moves: &[Move<'_>]) -> R
     Ok(())
 }
 
-/// Locks a reference that is to be written. With `leave_out` (a plain fetch) one that is locked by somebody else, or that
-/// another one is in the way of, is left out: the answer is why. Git writes the others then, and fails at the end
-/// (`fetch.c`, `commit_ref_transaction`; `refs.c`, `ref_transaction_maybe_set_rejected`). An atomic fetch stops.
+/// Locks a reference that is to be written. With `leave_out` (a plain fetch) one that is locked by somebody else, or
+/// that another one is in the way of, is left out: the answer is why. Git writes the others then, and fails at the end
+/// of the fetch. An atomic fetch stops.
 fn lock(
     transaction: &mut git2::Transaction<'_>,
     current: &Current<'_>,
@@ -1031,7 +1042,7 @@ fn lock(
     if !is_a_name(name) {
         return Err(bad_name(name));
     }
-    let why = match current.in_the_way(name) {
+    let why = match current.in_the_way(name).map_err(|error| crate::native_write::fatal(&error))? {
         Some(other) => {
             format!("'{other}' exists; cannot create '{name}'\nhint: a stale branch may be in the way; try pruning.")
         }

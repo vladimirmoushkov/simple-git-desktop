@@ -339,7 +339,7 @@ fn a_folder_with_untracked_files_where_the_branch_has_a_file_is_named_as_the_fol
     }
 }
 
-/// N3: a switch whose HEAD cannot be replaced says what Git says for a symbolic reference (`create_symref`), not the
+/// N3: a switch whose HEAD cannot be replaced says what Git says for a symbolic reference, not the
 /// words of a detach.
 #[cfg(windows)]
 #[test]

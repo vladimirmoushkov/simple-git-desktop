@@ -5,7 +5,7 @@
 //! `SGD_SEEDS=2000` runs that many checkouts (from `SGD_FIRST_SEED`, else 0), `SGD_SEED=17` only that one and prints both answers.
 
 use crate::index_tests::common::{self, Sandbox, run, run_input};
-use crate::native::{FULL_SCAN_ONLY, FULL_SCANS, read_status_stoppable};
+use crate::native::{DESCRIBED, FULL_SCAN_ONLY, FULL_SCANS, read_status_stoppable};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -1587,5 +1587,53 @@ fn two_spellings_of_a_branch_are_not_written_over_each_other() {
         AS_A_MAC.set(false);
         assert!(refused.contains("accents written in another way"), "{refused}");
         assert_eq!(run(&bare, &["show-ref"]), before);
+    });
+}
+
+/// libgit2 reads `.gitmodules` for each submodule it is asked about: 3 ms with 500 of them declared. So a status asks it only about
+/// those that moved, of the ones outside a sparse checkout that are checked out all the same.
+#[test]
+fn submodules_outside_that_did_not_move_are_not_asked_of_libgit2() {
+    const TEST: &str = "native_walk_tests::submodules_outside_that_did_not_move_are_not_asked_of_libgit2";
+    crate::network_stage::in_own_process(TEST, || {
+        let sandbox = Sandbox::new("walk_submodules_outside");
+        let top = sandbox.init("top");
+        let mut declared = String::new();
+        for n in 0..5 {
+            let sub = top.join(format!("out/sub{n}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            run(&sub, &["init", "--quiet", "--initial-branch=main"]);
+            sandbox.write(&sub, "a", "a\n");
+            sandbox.commit(&sub, "a");
+            declared.push_str(&format!("[submodule \"s{n}\"]\n\tpath = out/sub{n}\n\turl = ../s{n}\n"));
+        }
+        sandbox.write(&top, ".gitmodules", &declared);
+        sandbox.write(&top, "in/a", "a\n");
+        sandbox.commit(&top, "base");
+        run(&top, &["config", "core.sparseCheckout", "true"]);
+        sandbox.write(&top, ".git/info/sparse-checkout", "/*\n!/out/\n");
+        let leave_out = || {
+            for n in 0..5 {
+                run(
+                    &top,
+                    &["-c", "core.sparseCheckout=false", "update-index", "--skip-worktree", &format!("out/sub{n}")],
+                );
+            }
+        };
+        leave_out();
+        let git = common::native([]);
+        let location = git.open(&top).unwrap();
+        let asked = |moved: &[&str]| {
+            let before = DESCRIBED.get();
+            let status = read_status_stoppable(&git, &location, &|| false).unwrap();
+            let rows: Vec<_> = status.changes.iter().map(|change| change.path.as_str()).collect();
+            assert_eq!((rows.as_slice(), status.unread.as_slice()), (moved, [].as_slice()));
+            DESCRIBED.get() - before
+        };
+        assert_eq!(asked(&[]), 0);
+        sandbox.write(&top, "out/sub3/a", "edited\n");
+        assert_eq!(asked(&[]), 0, "an edit in it is read apart");
+        sandbox.commit(&top.join("out/sub3"), "moved");
+        assert_eq!(asked(&["out/sub3"]), 1);
     });
 }

@@ -6,6 +6,7 @@
 
 use crate::Git;
 use crate::cancel::Cancel;
+use crate::links::is_link_at;
 use crate::model::RepositoryLocation;
 use crate::native_write::config_text::Written;
 use crate::native_write::path_rules::{System, cannot_be_held, is_dot_git_anywhere};
@@ -107,7 +108,7 @@ impl Created {
         let through_a_link = |path: &Path| {
             let mut at = path.parent();
             while let Some(parent) = at {
-                if is_link(parent) {
+                if is_link_at(parent) {
                     return true;
                 }
                 if !made.contains(parent) {
@@ -160,7 +161,7 @@ impl Created {
         // what was written into a repository folder after it was moved in: the whole tree goes, the link-free way (a link
         // inside is removed itself, never followed)
         for tree in self.trees.iter().rev() {
-            if !through_a_link(tree) && !is_link(tree) {
+            if !through_a_link(tree) && !is_link_at(tree) {
                 let _ = std::fs::remove_dir_all(tree);
             }
         }
@@ -212,7 +213,7 @@ pub(crate) struct Left {
     pub(crate) others: Vec<String>,
 }
 
-/// `target` as seen from the folder `base`, with `/`: Git's `relative_path`. Another drive keeps the absolute path.
+/// `target` as seen from the folder `base`, with `/`. Another drive keeps the absolute path.
 pub(crate) fn relative_path(target: &Path, base: &Path) -> String {
     let normal = |path: &Path| -> Vec<String> {
         full_path(path)
@@ -240,14 +241,11 @@ pub(crate) fn pointer_to(gitdir: &Path, folder: &Path) -> String {
     format!("gitdir: {}\n", relative_path(gitdir, folder))
 }
 
-fn is_link(path: &Path) -> bool {
-    path.symlink_metadata().is_ok_and(|metadata| crate::set_aside::is_link(path, &metadata))
-}
-
-/// Git's `validate_submodule_git_dir`: the repository of a submodule must not be inside the repository of another one
-/// (CVE-2024-32002, the name `a/modules/b` while `a` exists), and nothing on the way may be a link. `git_directory`: that of
-/// the worktree. A linked one has repositories of its own for its submodules (in `worktrees/<id>/modules`), as with Git: one
-/// that two folders share knows only the files of the one that came last.
+/// What Git checks before it makes or uses the repository of a submodule: the repository of a submodule must not be
+/// inside the repository of another one (CVE-2024-32002, the name `a/modules/b` while `a` exists), and nothing on the
+/// way may be a link. `git_directory`: that of the worktree. A linked one has repositories of its own for its
+/// submodules (in `worktrees/<id>/modules`), as with Git: one that two folders share knows only the files of the one
+/// that came last.
 pub(crate) fn checked_git_dir(git_directory: &Path, name: &str) -> Result<PathBuf> {
     if !crate::submodule_config::name_is_a_safe_folder(name)
         || name.split(['/', '\\']).any(is_dot_git_anywhere)
@@ -257,7 +255,7 @@ pub(crate) fn checked_git_dir(git_directory: &Path, name: &str) -> Result<PathBu
     }
     let modules = git_directory.join("modules");
     // `modules` itself replaced by a link would take the staging folder, the rename and the removal elsewhere
-    if is_link(&modules) {
+    if is_link_at(&modules) {
         return Err(git_error(
             format!("fatal: refusing to create/use '{}' because it is a link", modules.display()),
             128,
@@ -267,7 +265,7 @@ pub(crate) fn checked_git_dir(git_directory: &Path, name: &str) -> Result<PathBu
     let parts: Vec<&str> = name.split(['/', '\\']).collect();
     for (at, part) in parts.iter().enumerate() {
         current.push(part);
-        if current.symlink_metadata().is_ok() && is_link(&current) {
+        if current.symlink_metadata().is_ok() && is_link_at(&current) {
             return Err(git_error(
                 format!("fatal: refusing to create/use '{}' in another submodule's git dir", current.display()),
                 128,

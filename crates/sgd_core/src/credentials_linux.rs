@@ -70,14 +70,27 @@ fn credential_of(item: &oo7::Item) -> Result<StoredCredential, String> {
 
 pub(super) fn find(service: &str) -> Result<Option<StoredCredential>, String> {
     let Some(keyring) = open()? else { return Ok(None) };
-    let items = blocking(keyring.search_items(&attributes_of(service, None)))?;
-    match items.first() {
-        Some(item) => credential_of(item).map(Some),
-        None => Ok(None),
+    // (an item without an account is another program's: it is left out)
+    for item in blocking(keyring.search_items(&attributes_of(service, None)))? {
+        if blocking(item.attributes())?.contains_key("account") {
+            return credential_of(&item).map(Some);
+        }
     }
+    Ok(None)
 }
 
-pub(super) fn list(prefix: &str) -> Result<Vec<(String, StoredCredential)>, String> {
+pub(super) fn read(service: &str, username: &str) -> Result<Option<StoredCredential>, String> {
+    let Some(keyring) = open()? else { return Ok(None) };
+    for item in blocking(keyring.search_items(&attributes_of(service, Some(username))))? {
+        if blocking(item.attributes())?.get("xdg:schema").map(String::as_str) == Some(SCHEMA) {
+            return credential_of(&item).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// From the attributes alone: no item's secret is read. An item without an account is left out.
+pub(super) fn names(prefix: &str) -> Result<Vec<(String, String)>, String> {
     let Some(keyring) = open()? else { return Ok(Vec::new()) };
     let wanted = format!("git:{prefix}");
     let mut entries = Vec::new();
@@ -86,13 +99,9 @@ pub(super) fn list(prefix: &str) -> Result<Vec<(String, StoredCredential)>, Stri
         if attributes.get("xdg:schema").map(String::as_str) != Some(SCHEMA) {
             continue;
         }
-        let Some(name) = attributes.get("service") else { continue };
-        if name.starts_with(&wanted) {
-            let service = name.strip_prefix("git:").unwrap_or(name).to_string();
-            match credential_of(&item) {
-                Err(reason) if reason == super::SECRET_NOT_TEXT => {}
-                credential => entries.push((service, credential?)),
-            }
+        let Some(name) = attributes.get("service").filter(|name| name.starts_with(&wanted)) else { continue };
+        if let (Some(service), Some(username)) = (name.strip_prefix("git:"), attributes.get("account")) {
+            entries.push((service.to_string(), username.clone()));
         }
     }
     Ok(entries)

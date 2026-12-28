@@ -122,6 +122,7 @@ impl Render for AbortMergeView {
                     .bg(palette.panel_alt_bg)
                     .border_1()
                     .border_color(if framed { palette.accent } else { palette.panel_alt_bg })
+                    .children(framed.then(kit::reveal))
                     .child(kit::probe("abort-merge:list"))
                     .child(list)
                     .children(kit::scrollbar(&self.scroll, &palette))

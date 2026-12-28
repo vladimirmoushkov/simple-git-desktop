@@ -43,8 +43,15 @@ impl CredentialStore for Store {
         Ok(self.entries.lock().unwrap().iter().find(|(known, _)| known == service).map(|(_, c)| c.clone()))
     }
 
-    fn list(&self, prefix: &str) -> Result<Vec<(String, StoredCredential)>, String> {
-        Ok(self.entries.lock().unwrap().iter().filter(|(known, _)| known.starts_with(prefix)).cloned().collect())
+    fn names(&self, prefix: &str) -> Result<Vec<(String, String)>, String> {
+        let entries = self.entries.lock().unwrap();
+        let fitting = entries.iter().filter(|(known, _)| known.starts_with(prefix));
+        Ok(fitting.map(|(known, c)| (known.clone(), c.username.clone())).collect())
+    }
+
+    fn read(&self, service: &str, username: &str) -> Result<Option<StoredCredential>, String> {
+        let entries = self.entries.lock().unwrap();
+        Ok(entries.iter().find(|(known, c)| known == service && c.username == username).map(|(_, c)| c.clone()))
     }
 }
 

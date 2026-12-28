@@ -492,6 +492,22 @@ impl Git {
         self.relocate_worktree(location, WriteKind::MoveWorktree, worktree, &args, false)
     }
 
+    /// Where the folder of a worktree is now that is gone from its place: `chosen`, or the folder of its name in it, when
+    /// the `.git` file there names this worktree. [`Git::move_worktree`] to it writes only the registration, and so
+    /// finishes a move that was stopped halfway. None: `chosen` is another folder, or the worktree is at its place.
+    pub fn moved_worktree_folder(
+        &self,
+        location: &RepositoryLocation,
+        worktree: &Worktree,
+        chosen: &Path,
+    ) -> Result<Option<PathBuf>> {
+        if !self.is_native() {
+            return Ok(None);
+        }
+        linked_path(worktree)?;
+        crate::native_worktrees::moved_worktree_folder(self, location, worktree, &full_path(chosen))
+    }
+
     /// `git worktree lock`, with `--reason` when one is given. C#: `LockWorktreeAsync`.
     pub fn lock_worktree(
         &self,

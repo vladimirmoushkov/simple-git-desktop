@@ -316,6 +316,41 @@ pub fn certificate(folder: &str) -> (PathBuf, PathBuf, PathBuf) {
     (cert, key, der)
 }
 
+/// A server's own self-signed certificate as `openssl req -x509` makes one, which is marked as an authority: (certificate,
+/// key).
+#[allow(dead_code)]
+pub fn self_signed_certificate(folder: &str) -> (PathBuf, PathBuf) {
+    let openssl = find_program(&["openssl.exe", "openssl"]).expect("openssl is needed to make a test certificate");
+    let dir = init().root.join(folder);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("own.cnf"),
+        "[req]\ndistinguished_name=name\nx509_extensions=own\n[name]\n[own]\nbasicConstraints=critical,CA:TRUE\n\
+         subjectAltName=DNS:localhost,IP:127.0.0.1\n",
+    )
+    .unwrap();
+    let made = Command::new(&openssl)
+        .args([
+            "req",
+            "-config",
+            "own.cnf",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "2",
+            "-subj",
+            "/CN=localhost",
+        ])
+        .args(["-keyout", "own.key", "-out", "own.pem"])
+        .current_dir(&dir)
+        .output()
+        .expect("run openssl");
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    (dir.join("own.pem"), dir.join("own.key"))
+}
+
 /// A server's hook that Git runs: on Linux only a file that may be executed is one.
 #[allow(dead_code)]
 pub fn write_hook(bare: &Path, name: &str, script: &str) {
@@ -385,8 +420,12 @@ impl sgd_core::CredentialStore for NoStoredSignIns {
         Ok(None)
     }
 
-    fn list(&self, _prefix: &str) -> Result<Vec<(String, sgd_core::StoredCredential)>, String> {
+    fn names(&self, _: &str) -> Result<Vec<(String, String)>, String> {
         Ok(Vec::new())
+    }
+
+    fn read(&self, _: &str, _: &str) -> Result<Option<sgd_core::StoredCredential>, String> {
+        Ok(None)
     }
 }
 
@@ -748,6 +787,18 @@ fn start(python: &str, script: &Path, root: &Path, extra: &[&str]) -> Server {
         panic!("{} did not start: {line:?} (needs Python 3 and, for SSH, paramiko)", script.display())
     });
     Server { port, root: root.to_path_buf(), log, process: Mutex::new(process) }
+}
+
+/// An HTTP server of one test's own (`http_backend_server.py` with `extra` options), serving below `root`.
+pub fn start_http_with(root: &Path, extra: &[&str]) -> Server {
+    let init = init();
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("native_transport").join("http_backend_server.py");
+    let mut options = vec!["--git", init.server_git.to_str().unwrap()];
+    options.extend_from_slice(extra);
+    let python = std::env::var("SGD_TEST_PYTHON")
+        .unwrap_or_else(|_| if cfg!(windows) { "python".into() } else { "python3".into() });
+    start(&python, &script, root, &options)
 }
 
 /// The proxy script takes no `--root`: only `--log` and the names it maps to loopback.

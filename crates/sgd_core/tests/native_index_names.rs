@@ -48,6 +48,15 @@ unsafe extern "C" {
     fn git_index_remove(index: Raw, path: *const c_char, stage: c_int) -> c_int;
     fn git_index_iterator_new(iterator: *mut Raw, index: Raw) -> c_int;
     fn git_index_iterator_free(iterator: Raw);
+    /// How many threads can be started for the number at the end of an index file.
+    static mut git_index__checksum_threads_to_be_had: c_int;
+    fn git_index__set_path(index: Raw, path: *const c_char, moved: c_int) -> c_int;
+    fn git_index__write_into(
+        index: Raw,
+        room: Option<extern "C" fn(usize, *mut std::ffi::c_void) -> *mut std::ffi::c_void>,
+        payload: *mut std::ffi::c_void,
+        written: *mut usize,
+    ) -> c_int;
 }
 
 /// (what counts for the process is set by one test at a time)
@@ -324,4 +333,249 @@ fn without_memory_an_add_leaves_the_index_as_it_was() {
     }
     println!("EVIDENCE|{added} adds, {refused} pieces of memory refused, one at a time");
     assert!(refused > added);
+}
+
+/// An index file of either format with these entries (name, stage, a byte for the id, the extended flags), in this order, and what
+/// comes after them.
+fn file_with(format: git2::ObjectFormat, entries: &[(String, u16, u8, u16)], after: &[u8]) -> Vec<u8> {
+    use sha1::Digest;
+    let is_sha1 = format == git2::ObjectFormat::Sha1;
+    let version = if entries.iter().any(|entry| entry.3 != 0) { 3u32 } else { 2 };
+    let mut out = [b"DIRC".as_slice(), &version.to_be_bytes(), &(entries.len() as u32).to_be_bytes()].concat();
+    for (name, stage, id, extended) in entries {
+        let begun = out.len();
+        for word in [1, 2, 3, 4, 5, 6, 0o100644, 7, 8, u32::from(*id)] {
+            out.extend(word.to_be_bytes());
+        }
+        out.extend(vec![*id; if is_sha1 { 20 } else { 32 }]);
+        let is_extended = if *extended != 0 { 0x4000 } else { 0 };
+        out.extend((stage << 12 | is_extended | name.len().min(0xfff) as u16).to_be_bytes());
+        if *extended != 0 {
+            out.extend(extended.to_be_bytes());
+        }
+        out.extend(name.as_bytes());
+        out.resize(begun + (out.len() - begun) / 8 * 8 + 8, 0);
+    }
+    out.extend(after);
+    let number = if is_sha1 { sha1::Sha1::digest(&out).to_vec() } else { sha2::Sha256::digest(&out).to_vec() };
+    out.extend(number);
+    out
+}
+
+fn extension(name: &[u8; 4], content: &[u8]) -> Vec<u8> {
+    [name.as_slice(), &(content.len() as u32).to_be_bytes(), content].concat()
+}
+
+/// The file that is made in memory first (patch 119) is, byte for byte, the one that is written piece by piece, and its bytes are
+/// those that the caller gets: random indexes of both formats and of versions 2, 3 and 4, with long paths, conflicts, extended flags
+/// and each extension that is written back, small ones and some that have a thread for the number at the end, or would if there was one.
+#[test]
+fn an_index_made_in_memory_first_is_the_file_that_was_always_written() {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = common_folder("index_in_memory");
+    let mut random = Random(0x2545_f491_4f6c_dd1d);
+    let (mut versions, mut started) = ([0; 5], 0);
+    for round in 0..240 {
+        let format = [git2::ObjectFormat::Sha1, git2::ObjectFormat::Sha256][round % 2];
+        let count = [0, 1, 2, 40, 700, 6000][round / 2 % 6];
+        let mut entries: Vec<(String, u16, u8, u16)> = Vec::new();
+        for at in 0..count {
+            let long = if random.below(300) == 0 { "l".repeat(random.below(5000)) } else { String::new() };
+            let name = format!("{}/{at:05}é{long}", name(&mut random));
+            let (id, extended) = (random.below(255) as u8 + 1, [0, 0, 0x4000, 0x2000][random.below(4)]);
+            match random.below(20) {
+                0 => entries.extend((1..=3).map(|stage| (name.clone(), stage, id, 0))),
+                _ => entries.push((name, 0, id, if round % 3 == 0 { extended } else { 0 })),
+            }
+        }
+        entries.sort();
+        let id = vec![7u8; if round % 2 == 0 { 20 } else { 32 }];
+        let mut after = Vec::new();
+        if round % 5 < 2 {
+            after.extend(extension(b"TREE", &[format!("\0{} 0\n", entries.len()).as_bytes(), &id].concat()));
+        }
+        if round % 7 < 2 {
+            after.extend(extension(b"NAME", b"old name\0one\0\0"));
+        }
+        if round % 4 == 1 {
+            let undone = [b"undone\x00100644\x00100755\x00120000\x00".as_slice(), &id, &id, &id].concat();
+            after.extend(extension(b"REUC", &undone.repeat(1 + random.below(300))));
+        }
+        if round % 11 == 3 {
+            after.extend(extension(b"UNTR", b"of another program"));
+        }
+        let bytes = file_with(format, &entries, &after);
+        let version_4 = round % 8 >= 5;
+        let threads = [0, 9][random.below(2)];
+        let written = |to: &str, in_memory: bool, threads: c_int| {
+            let path = folder.join(to);
+            std::fs::write(&path, b"the old one").unwrap();
+            let mut index = git2::Index::new_ext(format).unwrap();
+            index.read_from(&mut bytes.clone()).unwrap();
+            index.set_path(&path, true).unwrap();
+            if version_4 {
+                index.set_version(4).unwrap();
+            }
+            let mut made = b"not empty".to_vec();
+            // (counted from here on: the reading has a thread too)
+            // SAFETY: the tests of this program that write an index have the lock
+            unsafe { git_index__checksum_threads_to_be_had = threads };
+            if in_memory {
+                assert!(index.write_into(&mut made).unwrap(), "round {round}");
+            } else {
+                index.write().unwrap();
+            }
+            assert!(!folder.join(format!("{to}.lock")).exists());
+            let had = threads - unsafe { git_index__checksum_threads_to_be_had };
+            unsafe { git_index__checksum_threads_to_be_had = c_int::MAX };
+            (std::fs::read(&path).unwrap(), made, had)
+        };
+        let (as_always, ..) = written("one", false, 9);
+        let (file, made, had) = written("two", true, threads);
+        assert!(file == as_always, "round {round}: another file");
+        assert!(made == file, "round {round}: other bytes than the file");
+        versions[as_always[7] as usize] += 1;
+        started += had;
+        assert!(had <= 1 && (had == 0 || file.len() > 200 * 1024), "round {round}: {had} for {}", file.len());
+    }
+    println!("EVIDENCE|versions 2, 3, 4: {:?}, with a thread: {started}", &versions[2..]);
+    assert!(versions[2..].iter().all(|count| *count > 20) && started > 10, "{versions:?}, {started}");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Each piece of memory that the writing asks for is refused in turn, and the block for the file too: the old file stays and no
+/// lock, or the new one is there, whole. Also where the entries are kept in the order of `core.ignoreCase`.
+#[test]
+fn without_memory_the_index_is_the_old_file_or_the_new_one() {
+    extern "C" fn room(size: usize, payload: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
+        // SAFETY: the payload is the block below, which outlives the call
+        let block = unsafe { &mut *payload.cast::<Option<Vec<u8>>>() };
+        block.as_mut().map_or(std::ptr::null_mut(), |block| {
+            block.reserve_exact(size);
+            block.as_mut_ptr().cast()
+        })
+    }
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = common_folder("index_without_memory");
+    let path = folder.join("index");
+    let c_path = CString::new(path.to_str().unwrap()).unwrap();
+    let (mut refused, mut written) = (0, 0);
+    for (count, ignore_case, has_room) in
+        [30, 6000].into_iter().flat_map(|count| [(count, false, true), (count, true, true), (count, false, false)])
+    {
+        let mut names: Vec<String> = (0..count).map(|at| format!("{}/n{at:05}", ["a", "B", "c"][at % 3])).collect();
+        names.sort();
+        let new = file(&names.iter().map(|name| (name.clone(), 0, 1)).collect::<Vec<_>>());
+        for piece in 1.. {
+            std::fs::write(&path, b"the old one").unwrap();
+            let (index, error) = Index::read(&new, c_int::MAX, ignore_case);
+            assert_eq!(error, 0);
+            // SAFETY: the pointers are to live values
+            assert_eq!(unsafe { git_index__set_path(index.0, c_path.as_ptr(), 1) }, 0);
+            let mut block = has_room.then(Vec::<u8>::new);
+            let mut used = 0;
+            let payload = (&raw mut block).cast();
+            let write = || unsafe { git_index__write_into(index.0, Some(room), payload, &mut used) };
+            let (error, refusal) = allocator::without_piece(piece, None, || true, write);
+            let what = format!("{count} entries, capitals {ignore_case}, a block {has_room}, piece {piece}");
+            let left = std::fs::read(&path).unwrap();
+            assert!(!folder.join("index.lock").exists(), "{what}");
+            if error < 0 {
+                assert!(refusal.is_some(), "{what}");
+                assert!(left == b"the old one", "{what}");
+            } else {
+                assert!(left == new, "{what}");
+                assert!(used == 0 || used == new.len(), "{what}: {used}");
+                assert!(has_room || used == 0, "{what}");
+                assert!(refusal.is_some() || !has_room || used == new.len(), "{what}");
+            }
+            if refusal.is_none() {
+                written += 1;
+                break;
+            }
+            refused += 1;
+        }
+    }
+    println!("EVIDENCE|{written} written, {refused} pieces of memory refused, one at a time");
+    assert!(refused > written);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A list is sorted all the same when memory runs out: with each piece refused in turn and with all of them, the order is that of a
+/// list that had memory, equal ones stay in the order they had, and no error is left behind.
+#[test]
+fn a_list_is_sorted_all_the_same_when_memory_runs_out() {
+    #[repr(C)]
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    struct Item {
+        key: u32,
+        place: u32,
+    }
+    extern "C" fn compare(a: *const Item, b: *const Item, _: Raw) -> c_int {
+        // SAFETY: the list holds pointers to the items below, which outlive the sort
+        unsafe { (*a).key.cmp(&(*b).key) as c_int }
+    }
+    unsafe extern "C" {
+        fn git__tsort_r(
+            list: *mut *const Item,
+            length: usize,
+            compare: extern "C" fn(*const Item, *const Item, Raw) -> c_int,
+            payload: Raw,
+        );
+        fn git_error_exists() -> bool;
+        fn git_error_clear();
+    }
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    git2::Oid::hash_object(git2::ObjectType::Blob, b"").unwrap(); // (libgit2 is set up)
+    let mut random = Random(0x9e37_79b9_7f4a_7c15);
+    let (mut sorted, mut refused) = (0, 0);
+    for length in [0, 1, 2, 63, 64, 65, 600, 3000, 40_000_u32] {
+        let mut any = |below: u32| (0..length).map(|_| random.below(below as usize) as u32).collect::<Vec<_>>();
+        let kinds = [
+            ("sorted", (0..length).collect()),
+            ("reversed", (0..length).rev().collect()),
+            ("random", any(length * 4 + 1)),
+            ("many equal ones", any(5)),
+            ("three sorted parts", (0..length).map(|at| at % (length / 3 + 1)).collect()),
+        ];
+        for (kind, keys) in kinds {
+            let items: Vec<Item> = keys.into_iter().zip(0..).map(|(key, place)| Item { key, place }).collect();
+            let mut expected = items.clone();
+            expected.sort();
+            // (piece 0: every one is refused)
+            for piece in 0.. {
+                let mut list: Vec<*const Item> = items.iter().map(std::ptr::from_ref).collect();
+                // SAFETY: no conditions (it also makes this thread's place for errors, while there is memory)
+                unsafe { git_error_clear() };
+                // SAFETY: the list has this length, and its items are alive
+                let sort = || unsafe {
+                    git__tsort_r(list.as_mut_ptr(), list.len(), compare, std::ptr::null_mut());
+                    git_error_exists()
+                };
+                let (has_error, refusal) = match piece {
+                    0 => allocator::without_any(sort),
+                    _ => allocator::without_piece(piece, None, || true, sort),
+                };
+                // SAFETY: as above
+                let order: Vec<Item> = list.iter().map(|item| unsafe { **item }).collect();
+                assert!(order == expected, "{length}, {kind}, piece {piece}");
+                assert!(!has_error, "{length}, {kind}, piece {piece}");
+                // (a list of 64 is the shortest that is sorted in parts)
+                assert!(piece > 0 || length < 64 || refusal.is_some(), "{length}, {kind}: no memory was asked for");
+                sorted += 1;
+                refused += usize::from(refusal.is_some());
+                if piece > 0 && refusal.is_none() {
+                    break;
+                }
+            }
+        }
+    }
+    println!("EVIDENCE|{sorted} lists sorted, {refused} without some of the memory");
+}
+
+/// A new folder for a test of this program.
+fn common_folder(name: &str) -> std::path::PathBuf {
+    let folder = std::env::temp_dir().join(format!("sgd-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    folder
 }

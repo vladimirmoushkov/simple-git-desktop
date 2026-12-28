@@ -4,6 +4,7 @@
 
 use crate::Git;
 use crate::cancel::Cancel;
+use crate::ignored_submodules::Hidden;
 use crate::model::*;
 use crate::native::{ReadRoute, file_stamp};
 use crate::native_write::declined;
@@ -14,6 +15,7 @@ use crate::progress::Progress;
 use crate::repository::require_worktree;
 use crate::write_guard::WriteKind;
 use anyhow::Result;
+use std::collections::HashSet;
 use std::path::Path;
 
 /// What every stash write says when `stash@{n}` is no longer the stash the caller saw.
@@ -345,13 +347,27 @@ impl Git {
     }
 
     /// The files of `stash`: its tracked changes (`stash^1` to `stash`, with renames) followed by its untracked files
-    /// (the tree of `stash^3`, as Added). Read the same way History reads a commit's files (C#: `StashChangesAsync`).
+    /// (the tree of `stash^3`, as Added). Read the same way History reads a commit's files (C#: `StashChangesAsync`), but
+    /// with the submodules that a setting hides: `git stash show` leaves them out, and a stash that holds nothing else
+    /// would look empty.
     pub fn stash_changes(&self, location: &RepositoryLocation, stash: &StashEntry) -> Result<Vec<StashFile>> {
         ensure_object_id(&stash.id)?;
-        let tracked = self.commit_files(location, &stash.id, Some(stash.base_id()))?;
+        let (tracked, submodules) =
+            self.commit_files_listed(location, &stash.id, Some(stash.base_id()), Hidden::Listed)?;
+        let names = |file: &CommitFile, paths: &HashSet<Vec<u8>>| {
+            let is_named = |name: &str| paths.iter().any(|path| String::from_utf8_lossy(path) == name);
+            is_named(&file.path) || file.old_path.as_deref().is_some_and(is_named)
+        };
         let mut files: Vec<StashFile> = tracked
             .into_iter()
-            .map(|file| StashFile { path: file.path, old_path: file.old_path, code: file.code, is_untracked: false })
+            .map(|file| StashFile {
+                is_submodule: names(&file, &submodules.changed),
+                hidden_by_git: names(&file, &submodules.hidden),
+                path: file.path,
+                old_path: file.old_path,
+                code: file.code,
+                is_untracked: false,
+            })
             .collect();
         if let Some(untracked) = stash.untracked_id() {
             let added = self.commit_files(location, untracked, None)?;
@@ -360,6 +376,8 @@ impl Git {
                 old_path: None,
                 code: 'A',
                 is_untracked: true,
+                is_submodule: false,
+                hidden_by_git: false,
             }));
         }
         Ok(files)

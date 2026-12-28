@@ -139,7 +139,8 @@ static int read_header(struct index_header *dest, const void *buffer);
 
 static int parse_index(git_index *index, const char *buffer, size_t buffer_size);
 static bool is_index_extended(git_index *index);
-static int write_index(unsigned char checksum[GIT_HASH_MAX_SIZE], size_t *checksum_size, git_index *index, git_filebuf *file);
+struct index_block;
+static int write_index(unsigned char checksum[GIT_HASH_MAX_SIZE], size_t *checksum_size, git_index *index, git_filebuf *file, struct index_block *block);
 
 static void index_entry_free(git_index_entry *entry);
 static void index_entry_reuc_free(git_index_reuc_entry *reuc);
@@ -981,6 +982,12 @@ int git_index_set_version(git_index *index, unsigned int version)
 	return 0;
 }
 
+static int indexwriter_commit(
+	git_indexwriter *writer,
+	void *(*room)(size_t size, void *payload),
+	void *payload,
+	size_t *written);
+
 int git_index_write(git_index *index)
 {
 	git_indexwriter writer = GIT_INDEXWRITER_INIT;
@@ -992,6 +999,33 @@ int git_index_write(git_index *index)
 
 	if ((error = git_indexwriter_init(&writer, index)) == 0 &&
 		(error = git_indexwriter_commit(&writer)) == 0)
+		index->dirty = 0;
+
+	git_indexwriter_cleanup(&writer);
+
+	return error;
+}
+
+/*
+ * Simple Git Desktop: git_index_write, which leaves the bytes of the file in a
+ * block of the caller. See third_party/libgit2-sys/README.md, patch 119.
+ */
+int git_index__write_into(
+	git_index *index,
+	void *(*room)(size_t size, void *payload),
+	void *payload,
+	size_t *written)
+{
+	git_indexwriter writer = GIT_INDEXWRITER_INIT;
+	int error;
+
+	*written = 0;
+
+	if ((error = truncate_racily_clean(index)) == GIT_EMATCHLIMIT)
+		return error;
+
+	if ((error = git_indexwriter_init(&writer, index)) == 0 &&
+	    (error = indexwriter_commit(&writer, room, payload, written)) == 0)
 		index->dirty = 0;
 
 	git_indexwriter_cleanup(&writer);
@@ -3291,7 +3325,7 @@ static void *checksum_work(void *payload)
 	return NULL;
 }
 
-static bool checksum_thread(struct index_checksum *sum)
+static bool start_checksum_thread(git_thread *thread, void *(*work)(void *), void *payload)
 {
 	if (git_index__checksum_threads_to_be_had <= 0)
 		return false;
@@ -3299,7 +3333,7 @@ static bool checksum_thread(struct index_checksum *sum)
 	if (git_index__checksum_threads_to_be_had != INT_MAX)
 		git_index__checksum_threads_to_be_had--;
 
-	return git_thread_create(&sum->thread, checksum_work, sum) == 0;
+	return git_thread_create(thread, work, payload) == 0;
 }
 #endif
 
@@ -3309,7 +3343,7 @@ static void checksum_begin(struct index_checksum *sum)
 
 #ifdef GIT_THREADS
 	if (sum->size >= git_index__checksum_thread_from &&
-	    checksum_thread(sum)) {
+	    start_checksum_thread(&sum->thread, checksum_work, sum)) {
 		sum->in_thread = true;
 		return;
 	}
@@ -3511,6 +3545,137 @@ static bool is_index_extended(git_index *index)
 	return (extended > 0);
 }
 
+/*
+ * Simple Git Desktop: an index file that is made in a block of the caller, and
+ * the checksum of it, which a thread makes of the part that is there already.
+ * See third_party/libgit2-sys/README.md, patch 119. The thread only reads what
+ * it was told of, and nothing before that point is changed any more.
+ */
+struct index_block {
+	const unsigned char *bytes;
+	size_t told;
+	git_hash_algorithm_t algorithm;
+	git_hash_ctx digest;
+	unsigned char value[GIT_HASH_MAX_SIZE];
+	int error;
+#ifdef GIT_THREADS
+	git_thread thread;
+	git_mutex lock;
+	git_cond more;
+#endif
+	size_t ready;
+	bool ended;
+	bool in_thread;
+	bool is_over;
+};
+
+/* The thread is told of parts of this size. */
+#define BLOCK_PART (256 * 1024)
+
+#ifdef GIT_THREADS
+static void *block_work(void *payload)
+{
+	struct index_block *block = payload;
+	size_t done = 0, ready;
+	bool ended;
+
+	do {
+		git_mutex_lock(&block->lock);
+		while (block->ready == done && !block->ended)
+			git_cond_wait(&block->more, &block->lock);
+		ready = block->ready;
+		ended = block->ended;
+		git_mutex_unlock(&block->lock);
+
+		if (!block->error)
+			block->error = git_hash_update(&block->digest, block->bytes + done, ready - done);
+		done = ready;
+	} while (!ended);
+
+	if (!block->error)
+		block->error = git_hash_final(block->value, &block->digest);
+
+	return NULL;
+}
+
+static bool block_thread(struct index_block *block)
+{
+	if (git_mutex_init(&block->lock) != 0)
+		return false;
+
+	if (git_cond_init(&block->more) != 0) {
+		git_mutex_free(&block->lock);
+		return false;
+	}
+
+	if (start_checksum_thread(&block->thread, block_work, block))
+		return true;
+
+	git_cond_free(&block->more);
+	git_mutex_free(&block->lock);
+	return false;
+}
+#endif
+
+static int block_begin(struct index_block *block, const void *bytes, size_t size, git_hash_algorithm_t algorithm)
+{
+	memset(block, 0, sizeof(*block));
+	block->bytes = bytes;
+	block->algorithm = algorithm;
+
+	if (git_hash_ctx_init(&block->digest, algorithm) < 0)
+		return -1;
+
+#ifdef GIT_THREADS
+	block->in_thread = size >= git_index__checksum_thread_from && block_thread(block);
+#else
+	GIT_UNUSED(size);
+#endif
+	return 0;
+}
+
+/* The first `ready` bytes are as they stay. */
+static void block_tell(struct index_block *block, size_t ready, bool ended)
+{
+	if (!block->in_thread) {
+		if (!block->error)
+			block->error = git_hash_update(&block->digest, block->bytes + block->told, ready - block->told);
+		if (ended && !block->error)
+			block->error = git_hash_final(block->value, &block->digest);
+	} else {
+#ifdef GIT_THREADS
+		git_mutex_lock(&block->lock);
+		block->ready = ready;
+		block->ended = ended;
+		git_cond_signal(&block->more);
+		git_mutex_unlock(&block->lock);
+#endif
+	}
+
+	block->told = ready;
+}
+
+/* Waits for the thread, if there is one. To be called on every way out. */
+static int block_end(struct index_block *block)
+{
+	block->is_over = true;
+
+#ifdef GIT_THREADS
+	if (block->in_thread) {
+		if (!block->ended)
+			block_tell(block, block->told, true);
+		git_thread_join(&block->thread, NULL);
+		git_cond_free(&block->more);
+		git_mutex_free(&block->lock);
+		block->in_thread = false;
+	}
+#endif
+	git_hash_ctx_cleanup(&block->digest);
+
+	/* (what went wrong is told in the thread it went wrong in) */
+	return block->error ? git_hash_buf(block->value, block->bytes, block->told, block->algorithm) : 0;
+}
+
 static int write_disk_entry(
 	git_index *index,
 	git_filebuf *file,
@@ -3666,7 +3831,7 @@ static int write_disk_entry(
 	return 0;
 }
 
-static int write_entries(git_index *index, git_filebuf *file)
+static int write_entries(git_index *index, git_filebuf *file, struct index_block *block)
 {
 	int error = 0;
 	size_t i;
@@ -3694,6 +3859,8 @@ static int write_entries(git_index *index, git_filebuf *file)
 			break;
 		if (index->version >= INDEX_VERSION_NUMBER_COMP)
 			last = entry->path;
+		if (block && file->buf_pos - block->told >= BLOCK_PART)
+			block_tell(block, file->buf_pos, false);
 	}
 
 done:
@@ -3856,7 +4023,8 @@ static int write_index(
 	unsigned char checksum[GIT_HASH_MAX_SIZE],
 	size_t *checksum_size,
 	git_index *index,
-	git_filebuf *file)
+	git_filebuf *file,
+	struct index_block *block)
 {
 	struct index_header header;
 	struct index_extension *ext;
@@ -3885,7 +4053,7 @@ static int write_index(
 	if (git_filebuf_write(file, &header, sizeof(struct index_header)) < 0)
 		return -1;
 
-	if (write_entries(index, file) < 0)
+	if (write_entries(index, file, block) < 0)
 		return -1;
 
 	/* write the tree cache extension */
@@ -3908,17 +4076,77 @@ static int write_index(
 			return -1;
 	}
 
-	/* get out the hash for all the contents we've appended to the file */
-	git_filebuf_hash(checksum, file);
+	if (block) {
+		/* Simple Git Desktop: README.md, patch 119. The thread has the last part while the file is written */
+		size_t size = file->buf_pos;
 
-	/* write it at the end of the file */
-	if (git_filebuf_write(file, checksum, *checksum_size) < 0)
-		return -1;
+		block_tell(block, size, true);
+
+		if (git_filebuf_write_lent(file, file->buffer, size) < 0 || block_end(block) < 0)
+			return -1;
+
+		memcpy(checksum, block->value, *checksum_size);
+
+		if (git_filebuf_write(file, checksum, *checksum_size) < 0 ||
+		    git_filebuf_write_lent(file, checksum, *checksum_size) < 0)
+			return -1;
+	} else {
+		/* get out the hash for all the contents we've appended to the file */
+		git_filebuf_hash(checksum, file);
+
+		/* write it at the end of the file */
+		if (git_filebuf_write(file, checksum, *checksum_size) < 0)
+			return -1;
+	}
 
 	/* file entries are no longer up to date */
 	clear_uptodate(index);
 
 	return 0;
+}
+
+/*
+ * Simple Git Desktop: README.md, patch 119. At least the size that the file of
+ * `index` will have, or 0 when that cannot be told.
+ */
+static size_t size_of_file(git_index *index)
+{
+	size_t fixed = index->oid_type == GIT_OID_SHA1 ?
+		offsetof(index_entry_long_sha1, path) : offsetof(index_entry_long_sha256, path);
+	size_t size = INDEX_HEADER_SIZE + GIT_HASH_MAX_SIZE + 1, i;
+	const git_index_entry *entry;
+	const git_index_name_entry *name;
+	const git_index_reuc_entry *reuc;
+	const struct index_extension *ext;
+	git_str tree = GIT_STR_INIT;
+
+	/* (up to 8 zeros after a path, or up to 10 bytes of a number before it and one zero) */
+	git_vector_foreach(&index->entries, i, entry)
+		size += fixed + ((const struct entry_internal *)entry)->pathlen + 11;
+
+	if (index->tree != NULL) {
+		if (git_tree_cache_write(&tree, index->tree) < 0) {
+			git_error_clear();
+			git_str_dispose(&tree);
+			return 0;
+		}
+		size += sizeof(struct index_extension_header) + tree.size;
+		git_str_dispose(&tree);
+	}
+
+	size += 2 * sizeof(struct index_extension_header);
+	git_vector_foreach(&index->names, i, name)
+		size += (name->ancestor ? strlen(name->ancestor) : 0) + (name->ours ? strlen(name->ours) : 0) +
+			(name->theirs ? strlen(name->theirs) : 0) + 3;
+
+	/* (three modes in octal digits and three names of objects) */
+	git_vector_foreach(&index->reuc, i, reuc)
+		size += strlen(reuc->path) + 1 + 3 * (12 + GIT_OID_MAX_SIZE);
+
+	git_vector_foreach(&index->extensions, i, ext)
+		size += sizeof(struct index_extension_header) + ext->header.extension_size;
+
+	return size;
 }
 
 int git_index_entry_stage(const git_index_entry *entry)
@@ -4552,10 +4780,22 @@ int git_indexwriter_init_for_operation(
 	return 0;
 }
 
-int git_indexwriter_commit(git_indexwriter *writer)
+/*
+ * Simple Git Desktop: README.md, patch 119. With `room`, which gives a block of
+ * at least the size it is asked for or NULL, the file is made in that block, and
+ * `written` is how much of it was used. 0: there was no room, and the file was
+ * written piece by piece, as without `room`.
+ */
+static int indexwriter_commit(
+	git_indexwriter *writer,
+	void *(*room)(size_t size, void *payload),
+	void *payload,
+	size_t *written)
 {
 	unsigned char checksum[GIT_HASH_MAX_SIZE];
-	size_t checksum_size;
+	size_t checksum_size, size = 0, used = 0;
+	struct index_block block, *in_block = NULL;
+	void *bytes = NULL;
 	int error;
 
 	if (!writer->should_write)
@@ -4564,13 +4804,40 @@ int git_indexwriter_commit(git_indexwriter *writer)
 	git_vector_sort(&writer->index->entries);
 	git_vector_sort(&writer->index->reuc);
 
-	if ((error = write_index(checksum, &checksum_size, writer->index, &writer->file)) < 0) {
+	if (room && (size = size_of_file(writer->index)) > 0)
+		bytes = room(size, payload);
+
+	if (bytes) {
+		if ((error = block_begin(&block, bytes, size, checksum_algorithm(writer->index))) < 0) {
+			git_indexwriter_cleanup(writer);
+			return error;
+		}
+
+		in_block = &block;
+		git_hash_ctx_cleanup(&writer->file.digest);
+		writer->file.compute_digest = 0;
+		git_filebuf_lend(&writer->file, bytes, size);
+	}
+
+	if ((error = write_index(checksum, &checksum_size, writer->index, &writer->file, in_block)) < 0) {
+		/* (the thread reads the caller's block) */
+		if (in_block && !block.is_over)
+			(void)block_end(&block);
 		git_indexwriter_cleanup(writer);
 		return error;
 	}
 
+	if (in_block) {
+		/* (all of it is in the file already) */
+		used = writer->file.buf_pos;
+		writer->file.buf_pos = 0;
+	}
+
 	if ((error = git_filebuf_commit(&writer->file)) < 0)
 		return error;
+
+	if (written)
+		*written = used;
 
 	if ((error = git_futils_filestamp_check(
 		&writer->index->stamp, writer->index->index_file_path)) < 0) {
@@ -4586,6 +4853,11 @@ int git_indexwriter_commit(git_indexwriter *writer)
 	writer->index = NULL;
 
 	return 0;
+}
+
+int git_indexwriter_commit(git_indexwriter *writer)
+{
+	return indexwriter_commit(writer, NULL, NULL, NULL);
 }
 
 void git_indexwriter_cleanup(git_indexwriter *writer)

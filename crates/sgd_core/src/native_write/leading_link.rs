@@ -1,4 +1,4 @@
-//! Git's `has_symlink_leading_path`: whether one of the folders above a path is a symbolic link.
+//! Whether one of the folders above a path is a symbolic link.
 //!
 //! `git add -- d/x` stops with "pathspec 'd/x' is beyond a symbolic link" when `d` is a link (even when `d` itself is
 //! named too), and `git diff` does not read `d/x` through it. A **junction** is a folder to Git for Windows, so it does

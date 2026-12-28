@@ -3,6 +3,9 @@
 //! ([`send`]), each read once: it is hashed on its way, and its last bytes go out only when the digest is the one that the
 //! server was told. So a server that gets less than it was told never stores a content under a wrong name.
 //!
+//! Of all those answers only the addresses of one portion are kept, since a server may give long ones for every object. The
+//! others are asked for again while the portion before is sent.
+//!
 //! An object is sent when the server said so (and confirmed it, where it wants to be asked). When a content went out whole and
 //! no answer came, it is not sent again: the server is asked whether it has it.
 
@@ -24,18 +27,32 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
-/// An object that the server wants, and where.
+/// An object that the server wants.
 #[derive(Debug, Clone)]
 pub(crate) struct Wanted {
     pub file: Outgoing,
+    /// Those of the first portion have it from the first question.
+    to: Option<Address>,
+}
+
+#[derive(Debug, Clone)]
+struct Address {
     put: Action,
     verify: Option<Action>,
 }
 
+impl Address {
+    fn has_run_out(&self) -> bool {
+        self.put.until.is_some_and(|until| until < SystemTime::now() + TOO_SHORT)
+    }
+}
+
 /// What the server said about the objects of a push.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Asked {
     pub wanted: Vec<Wanted>,
+    /// How many objects the server takes in one question.
+    pub at_a_time: usize,
     /// The server wants them and they are not in the store here.
     pub lacking: Vec<Outgoing>,
     /// Those that it does not take, with the reason.
@@ -79,29 +96,30 @@ pub(crate) fn ask(
     reference: Option<&str>,
     cancel: &Cancel,
 ) -> Result<Asked> {
-    let mut asked = Asked::default();
+    let mut asked = Asked { wanted: vec![], at_a_time: batch::MOST_OBJECTS, lacking: vec![], refused: vec![] };
     let stops = || cancel.is_cancelled();
-    let mut at_a_time = batch::MOST_OBJECTS;
     let mut left = files;
     while !left.is_empty() {
-        let (now, rest) = left.split_at(left.len().min(at_a_time));
+        let (now, rest) = left.split_at(left.len().min(asked.at_a_time));
         let objects: Vec<Pointer> = now.iter().map(|file| file.pointer.clone()).collect();
         let wait = |seconds, tries| pause(&stops, seconds, tries);
         let answers = match asking::addresses(client, Way::Up, &objects, reference, &stops, &wait) {
             Ok(answers) => answers,
             Err(NoAddresses::Over) => return Err(crate::Cancelled.into()),
-            Err(NoAddresses::TooMany(_)) if at_a_time == batch::MOST_OBJECTS => {
-                at_a_time = now.len().div_ceil(2);
+            Err(NoAddresses::TooMany(_)) if asked.at_a_time == batch::MOST_OBJECTS => {
+                asked.at_a_time = now.len().div_ceil(2);
                 continue;
             }
             Err(NoAddresses::TooMany(error) | NoAddresses::End(error)) => return Err(error),
         };
+        let is_first = asked.wanted.is_empty();
         for (file, answer) in now.iter().zip(answers) {
             match answer {
                 Answer::There => {}
                 Answer::Go { .. } if store.file_of(&file.pointer).is_none() => asked.lacking.push(file.clone()),
                 Answer::Go { action, verify } => {
-                    asked.wanted.push(Wanted { file: file.clone(), put: action, verify });
+                    let to = is_first.then_some(Address { put: action, verify });
+                    asked.wanted.push(Wanted { file: file.clone(), to });
                 }
                 Answer::Refused { code, message } => {
                     asked.refused.push((file.path.clone(), client.reason(code, message)));
@@ -115,15 +133,18 @@ pub(crate) fn ask(
 }
 
 struct Item {
-    wanted: Wanted,
+    file: Outgoing,
+    to: Address,
     tries: u32,
     /// How often its address had run out.
     rounds: u32,
 }
 
-#[derive(Default)]
 struct Queue {
     waiting: VecDeque<Item>,
+    /// Those that wait for a portion of addresses.
+    without: VecDeque<Outgoing>,
+    at_a_time: usize,
     /// Objects that one worker took to ask for new addresses. They come back, so nobody ends before.
     asked_for: usize,
 }
@@ -139,6 +160,13 @@ impl Drop for AskedFor<'_> {
         lock(&self.upload.queue).asked_for -= self.objects;
         self.upload.changed.notify_all();
     }
+}
+
+/// What a worker does next.
+enum Next {
+    Send(Box<Item>),
+    /// Ask where these go.
+    Ask(Vec<Outgoing>),
 }
 
 struct Upload<'a> {
@@ -159,26 +187,31 @@ struct Upload<'a> {
 pub(crate) fn send(
     client: &Client<'_>,
     store: &Store,
-    wanted: Vec<Wanted>,
+    asked: Asked,
     reference: Option<&str>,
     at_once: usize,
     cancel: &Cancel,
     count: &Count,
 ) -> Result<Sent> {
+    let Asked { wanted, at_a_time, .. } = asked;
     let total = wanted.iter().fold(0, |sum: u64, one| sum.saturating_add(one.file.pointer.size));
     count.all.store(total, Ordering::Relaxed);
     count.have.store(0, Ordering::Relaxed);
     let workers = at_once.clamp(1, MOST_AT_ONCE).min(wanted.len());
+    let (mut waiting, mut without) = (VecDeque::new(), VecDeque::new());
+    for Wanted { file, to } in wanted {
+        match to {
+            Some(to) => waiting.push_back(Item { file, to, tries: 0, rounds: 0 }),
+            None => without.push_back(file),
+        }
+    }
     let upload = Upload {
         client,
         store,
         reference,
         cancel,
         count: count.clone(),
-        queue: Mutex::new(Queue {
-            waiting: wanted.into_iter().map(|wanted| Item { wanted, tries: 0, rounds: 0 }).collect(),
-            asked_for: 0,
-        }),
+        queue: Mutex::new(Queue { waiting, without, at_a_time, asked_for: 0 }),
         changed: Condvar::new(),
         sent: Mutex::default(),
         end: Mutex::default(),
@@ -220,15 +253,21 @@ impl Upload<'_> {
         self.changed.notify_all();
     }
 
-    /// None: everything is done, or the upload ends.
-    fn next(&self) -> Option<Item> {
+    /// None: everything is done, or the upload ends. One worker asks for the next addresses while the others still have
+    /// some, so nobody waits for them.
+    fn next(&self) -> Option<Next> {
         let mut queue = lock(&self.queue);
         loop {
             if self.stops() {
                 return None;
             }
+            if !queue.without.is_empty() && queue.asked_for == 0 && queue.waiting.len() < MOST_AT_ONCE {
+                let count = queue.without.len().min(queue.at_a_time);
+                queue.asked_for = count;
+                return Some(Next::Ask(queue.without.drain(..count).collect()));
+            }
             if let Some(item) = queue.waiting.pop_front() {
-                return Some(item);
+                return Some(Next::Send(Box::new(item)));
             }
             if queue.asked_for == 0 {
                 return None;
@@ -240,25 +279,60 @@ impl Upload<'_> {
     }
 
     fn work(&self) {
-        while let Some(mut item) = self.next() {
+        while let Some(next) = self.next() {
+            let mut item = match next {
+                Next::Send(item) => item,
+                Next::Ask(files) => match self.asks_for_more(files) {
+                    Ok(()) => continue,
+                    Err(error) => return self.end(error),
+                },
+            };
             match self.one(&mut item) {
-                Ok(()) => lock(&self.sent).arrived.push(item.wanted.file.pointer.oid),
+                Ok(()) => lock(&self.sent).arrived.push(item.file.pointer.oid),
                 Err(Lost::Everything(error)) => return self.end(error),
                 Err(Lost::Object(why) | Lost::Again(why, _)) => {
-                    lock(&self.sent).failed.push((item.wanted.file.path, why));
+                    lock(&self.sent).failed.push((item.file.path, why));
                 }
                 Err(Lost::RunOut) => {
                     let why = "the server gives addresses that have run out already".to_string();
-                    lock(&self.sent).failed.push((item.wanted.file.path, why));
+                    lock(&self.sent).failed.push((item.file.path, why));
                 }
             }
         }
     }
 
+    /// Asks where `files` go, which the server said before that it wants. One that it has by now came from somebody else.
+    fn asks_for_more(&self, files: Vec<Outgoing>) -> Result<()> {
+        let _asked_for = AskedFor { upload: self, objects: files.len() };
+        let objects: Vec<Pointer> = files.iter().map(|file| file.pointer.clone()).collect();
+        let stops = || self.stops();
+        let wait = |seconds, tries| pause(&stops, seconds, tries);
+        let answers = match asking::addresses(self.client, Way::Up, &objects, self.reference, &stops, &wait) {
+            Ok(answers) => answers,
+            // (it is said of more than one only, so this ends)
+            Err(NoAddresses::TooMany(_)) => {
+                let mut queue = lock(&self.queue);
+                queue.at_a_time = files.len().div_ceil(2);
+                files.into_iter().rev().for_each(|file| queue.without.push_front(file));
+                return Ok(());
+            }
+            Err(NoAddresses::Over) => return Err(crate::Cancelled.into()),
+            Err(NoAddresses::End(error)) => return Err(error),
+        };
+        for (file, answer) in files.into_iter().zip(answers) {
+            match self.take(&file, answer) {
+                Ok(None) => lock(&self.sent).arrived.push(file.pointer.oid),
+                Ok(Some(to)) => lock(&self.queue).waiting.push_back(Item { file, to, tries: 0, rounds: 0 }),
+                Err(why) => lock(&self.sent).failed.push((file.path, why)),
+            }
+        }
+        Ok(())
+    }
+
     /// Ends when the server has the object.
     fn one(&self, item: &mut Item) -> std::result::Result<(), Lost> {
         loop {
-            if has_run_out(&item.wanted) {
+            if item.to.has_run_out() {
                 item.rounds += 1;
                 if item.rounds >= MOST_TRIES {
                     return Err(Lost::RunOut);
@@ -268,8 +342,8 @@ impl Upload<'_> {
                 }
                 continue;
             }
-            match self.put(&item.wanted) {
-                Ok(Put::Taken) => return self.confirm(&item.wanted),
+            match self.put(item) {
+                Ok(Put::Taken) => return self.confirm(item),
                 Ok(Put::Unanswered) if self.asks_anew(item)? => return Ok(()),
                 Ok(Put::Unanswered) => {
                     return Err(Lost::Object(
@@ -298,20 +372,19 @@ impl Upload<'_> {
     /// has it.
     fn asks_anew(&self, item: &mut Item) -> std::result::Result<bool, Lost> {
         let mut others = Vec::new();
-        if has_run_out(&item.wanted) {
+        if item.to.has_run_out() {
             let mut queue = lock(&self.queue);
             let mut kept = VecDeque::with_capacity(queue.waiting.len());
             for one in queue.waiting.drain(..) {
-                let goes = others.len() + 1 < batch::MOST_OBJECTS && has_run_out(&one.wanted);
+                let goes = others.len() + 1 < batch::MOST_OBJECTS && one.to.has_run_out();
                 if goes { others.push(one) } else { kept.push_back(one) }
             }
             queue.waiting = kept;
             queue.asked_for += others.len();
         }
         let asked_for = AskedFor { upload: self, objects: others.len() };
-        let of = |wanted: &Wanted| wanted.file.pointer.clone();
         let objects: Vec<Pointer> =
-            std::iter::once(of(&item.wanted)).chain(others.iter().map(|one| of(&one.wanted))).collect();
+            std::iter::once(&*item).chain(&others).map(|one| one.file.pointer.clone()).collect();
         let stops = || self.stops();
         let wait = |seconds, tries| pause(&stops, seconds, tries);
         let mut answers = match asking::addresses(self.client, Way::Up, &objects, self.reference, &stops, &wait) {
@@ -327,41 +400,41 @@ impl Upload<'_> {
         };
         let own = answers.next();
         for (mut one, answer) in others.into_iter().zip(answers) {
-            match self.take(&mut one.wanted, answer) {
-                Ok(true) => lock(&self.sent).arrived.push(one.wanted.file.pointer.oid),
-                Ok(false) => {
-                    one.rounds += 1;
+            match self.take(&one.file, answer) {
+                Ok(None) => lock(&self.sent).arrived.push(one.file.pointer.oid),
+                Ok(Some(to)) => {
+                    (one.to, one.rounds) = (to, one.rounds + 1);
                     lock(&self.queue).waiting.push_back(one);
                 }
-                Err(why) => lock(&self.sent).failed.push((one.wanted.file.path, why)),
+                Err(why) => lock(&self.sent).failed.push((one.file.path, why)),
             }
         }
         drop(asked_for);
         let own = own.ok_or_else(|| Lost::Object("the server did not say anything about it".to_string()))?;
-        self.take(&mut item.wanted, own).map_err(Lost::Object)
+        let Some(to) = self.take(&item.file, own).map_err(Lost::Object)? else { return Ok(true) };
+        item.to = to;
+        Ok(false)
     }
 
-    fn take(&self, wanted: &mut Wanted, answer: Answer) -> std::result::Result<bool, String> {
+    /// Where `file` goes. None: the server has it.
+    fn take(&self, file: &Outgoing, answer: Answer) -> std::result::Result<Option<Address>, String> {
         match answer {
             Answer::There => {
-                self.count.have.fetch_add(wanted.file.pointer.size, Ordering::Relaxed);
-                Ok(true)
+                self.count.have.fetch_add(file.pointer.size, Ordering::Relaxed);
+                Ok(None)
             }
-            Answer::Go { action, verify } => {
-                (wanted.put, wanted.verify) = (action, verify);
-                Ok(false)
-            }
+            Answer::Go { action, verify } => Ok(Some(Address { put: action, verify })),
             Answer::Refused { code, message } => Err(self.client.reason(code, message)),
             Answer::Unusable(why) => Err(why.to_string()),
         }
     }
 
-    fn put(&self, wanted: &Wanted) -> std::result::Result<Put, Lost> {
-        let pointer = &wanted.file.pointer;
+    fn put(&self, item: &Item) -> std::result::Result<Put, Lost> {
+        let pointer = &item.file.pointer;
         let path = self.store.file_of(pointer).ok_or_else(|| Lost::Object("it is not here any more".to_string()))?;
         let going = Arc::new(Going { all: self.count.have.clone(), ..Going::default() });
         let open = || Content::open(&path, pointer, &going).map(|content| Box::new(content) as Box<dyn Read + Send>);
-        let answer = self.client.put(&wanted.put, pointer.size, &open);
+        let answer = self.client.put(&item.to.put, pointer.size, &open);
         let took = self.judge(answer, &going);
         if !matches!(took, Ok(Put::Taken)) {
             going.begins_again();
@@ -404,12 +477,12 @@ impl Upload<'_> {
     }
 
     /// Tells the server that it has the object, where it wants to hear that.
-    fn confirm(&self, wanted: &Wanted) -> std::result::Result<(), Lost> {
-        let Some(verify) = &wanted.verify else { return Ok(()) };
+    fn confirm(&self, item: &Item) -> std::result::Result<(), Lost> {
+        let Some(verify) = &item.to.verify else { return Ok(()) };
         let mut tries = 0;
         loop {
             tries += 1;
-            let (what, wait) = match self.client.verify(verify, &wanted.file.pointer) {
+            let (what, wait) = match self.client.verify(verify, &item.file.pointer) {
                 Ok(response) if (200..=299).contains(&response.status) => return Ok(()),
                 Ok(response) => {
                     let what = with_note(&format!("HTTP {}", response.status), &response);
@@ -447,10 +520,6 @@ fn ended(why: NoAddresses) -> Lost {
 
 fn retry_after(response: &super::http::Response) -> Option<u64> {
     response.header("retry-after").and_then(|value| value.trim().parse().ok())
-}
-
-fn has_run_out(wanted: &Wanted) -> bool {
-    wanted.put.until.is_some_and(|until| until < SystemTime::now() + TOO_SHORT)
 }
 
 /// What is known of a content on its way. The connection reads it on a thread of its own, which a cancelled request leaves

@@ -217,7 +217,7 @@ impl HeaderActions {
         let destination =
             std::path::absolute(dialog.destination_text()).unwrap_or_else(|_| PathBuf::from(dialog.destination_text()));
         let authentication = dialog.authentication();
-        cx.spawn(async move |dialog, cx| {
+        let work = cx.spawn(async move |dialog, cx| {
             let Ok(prepared) = actions.update(cx, |actions, cx| {
                 if actions.is_writing(cx) {
                     return Err(anyhow!(BLOCKED_BY_WRITE));
@@ -236,10 +236,13 @@ impl HeaderActions {
                 tracker.start_linked(text.clone(), OperationOptions::WRITE, Some(&cancel), cx)
             })?;
             let id = started.id();
-            dialog.update(cx, |dialog, cx| {
-                dialog.show_progress(text.clone());
-                cx.notify();
-            })?;
+            // (from here on the operation is ended on every way out, whether the dialog is still there or not)
+            dialog
+                .update(cx, |dialog, cx| {
+                    dialog.show_progress(text.clone());
+                    cx.notify();
+                })
+                .ok();
             // The dialog shows Git's phase ("Cloning orchard · Receiving objects 45%") or the elapsed time before Git
             // reports.
             let phase: Arc<Mutex<Option<String>>> = Arc::default();
@@ -297,7 +300,9 @@ impl HeaderActions {
                     clock.clone(),
                     operation_cancel.clone(),
                 );
-                cx.background_executor()
+                let asked = operation_cancel.clone();
+                let cloned = cx
+                    .background_executor()
                     .spawn(crate::threading::guarded(async move {
                         let mirror: crate::settings::Mirror = Arc::new(move |shown: &str| {
                             *phase.lock().expect("the phase is not poisoned") = Some(shown.to_string())
@@ -338,7 +343,15 @@ impl HeaderActions {
                         };
                         anyhow::Ok((remote, notes))
                     }))
-                    .await
+                    .await;
+                match cloned {
+                    // A question for a person who has closed the dialog is not asked: the clone ends as cancelled.
+                    Err(error) if !still_valid(cx) && flow.would_ask(&error) => {
+                        asked.cancel();
+                        Err(anyhow::Error::new(sgd_core::Cancelled))
+                    }
+                    cloned => cloned,
+                }
             });
             let result = work.await;
             running.store(false, Ordering::SeqCst);
@@ -356,9 +369,23 @@ impl HeaderActions {
                             )
                         });
                     }
-                    operations.update(cx, |tracker, cx| {
-                        tracker.complete(id, Some("Repository cloned".into()), Vec::new(), cx)
-                    });
+                    // Handed to the dialog to open; one that is gone has no one who wants it opened.
+                    let kept = dialog
+                        .update(cx, |dialog, _| {
+                            let open = !dialog.dialog().is_closed();
+                            if open {
+                                dialog.cloned_path = Some(destination.to_string_lossy().into_owned());
+                            }
+                            open
+                        })
+                        .unwrap_or(false);
+                    let done = if kept {
+                        "Repository cloned".to_string()
+                    } else {
+                        format!("Repository cloned to {}. It was not opened.", destination.display())
+                    };
+                    operations
+                        .update(cx, |tracker, cx| tracker.complete(id, Some(done.clone().into()), Vec::new(), cx));
                     // A sign-in that could not be saved, and files the checkout left as they are stored (Git LFS, filters,
                     // encodings), are said beside the result, never as a failure.
                     let mut said: Vec<String> = flow.take_warnings().into_iter().take(1).collect();
@@ -366,16 +393,13 @@ impl HeaderActions {
                     if !said.is_empty() {
                         operations.update(cx, |tracker, cx| {
                             tracker.show_notice(
-                                Some(format!("Repository cloned. {}", said.join(" ")).into()),
+                                Some(format!("{}. {}", done.trim_end_matches('.'), said.join(" ")).into()),
                                 Vec::new(),
                                 cx,
                             )
                         });
                     }
-                    dialog.update(cx, |dialog, _| {
-                        dialog.cloned_path = Some(destination.to_string_lossy().into_owned())
-                    })?;
-                    Ok(true)
+                    Ok(kept)
                 }
                 Err(error) if sgd_core::is_cancelled(&error) && started.is_cancelled() => {
                     // Core owns the private transfer folder. The chosen destination may hold another client's files.
@@ -400,7 +424,15 @@ impl HeaderActions {
                     }
                 }
             }
+        });
+        // The dialog only waits for the result. The work itself is not its own: closing the dialog cancels the clone,
+        // and the work still says how it ended.
+        let (said, heard) = futures::channel::oneshot::channel();
+        cx.spawn(async move |_, _| {
+            let _ = said.send(work.await);
         })
+        .detach();
+        cx.spawn(async move |_, _| heard.await.unwrap_or(Ok(false)))
     }
 
     /// "Remove from list": confirms naming the repository, closes it if it is open (back to Welcome), and forgets its

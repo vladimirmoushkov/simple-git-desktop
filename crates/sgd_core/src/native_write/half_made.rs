@@ -21,10 +21,11 @@ use super::leftovers::{self, Note};
 use super::worktree_guard::AsWritten;
 use super::{failpoint, lock_file, lock_owner};
 use crate::Git;
+use crate::links::is_link;
 use crate::model::RepositoryLocation;
 use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
-use crate::set_aside;
+use crate::set_aside::{self, LostFile, LostFiles};
 use anyhow::Result;
 use git2::Repository;
 use std::io::ErrorKind;
@@ -220,7 +221,7 @@ fn is_quiet(folder: &Path, itself: bool) -> bool {
     while let Some(at) = folders.pop() {
         let Ok(entries) = set_aside::entries(&at) else { return false };
         for (path, meta) in entries {
-            if meta.is_dir() && !set_aside::is_link(&path, &meta) {
+            if meta.is_dir() && !is_link(&meta) {
                 folders.push(path);
             }
             if !is_long_ago(Ok(meta)) {
@@ -327,7 +328,7 @@ fn fate(folder: &Path, admin: &Path, common: &Path) -> Result<Fate> {
         Err(error) => return Err(not_seen((folder.to_path_buf(), error))),
         Ok(meta) => meta,
     };
-    if set_aside::is_link(folder, &meta) {
+    if is_link(&meta) {
         return Ok(Fate::Stays("it is a link"));
     }
     if !meta.is_dir() {
@@ -371,9 +372,9 @@ fn files_of(folder: &Path) -> Result<Vec<PathBuf>> {
 /// The files that the checkout did not write as they are: every one before there was a `HEAD`, since no checkout had begun;
 /// then those that are not what the commit has there, by the rules of the status for line ends, encodings and Git LFS.
 /// `now`: where the folder is.
-fn lost_in(git: &Git, common: &Path, admin: &Path, now: &Path) -> Result<Vec<String>> {
+fn lost_in(git: &Git, common: &Path, admin: &Path, now: &Path) -> Result<LostFiles> {
     let files = files_of(now)?;
-    let all = || files.iter().map(|file| set_aside::shown(file)).collect();
+    let all = || as_they_stand(now, &files);
     if files.is_empty() || admin.join("HEAD").symlink_metadata().is_err() {
         return Ok(all());
     }
@@ -399,10 +400,14 @@ fn lost_in(git: &Git, common: &Path, admin: &Path, now: &Path) -> Result<Vec<Str
             None => false,
         };
         if !is_written {
-            lost.push(shown);
+            lost.push(LostFile::at(&now.join(file), shown));
         }
     }
-    Ok(lost)
+    Ok(LostFiles(lost))
+}
+
+fn as_they_stand(folder: &Path, files: &[PathBuf]) -> LostFiles {
+    LostFiles(files.iter().map(|file| LostFile::at(&folder.join(file), set_aside::shown(file))).collect())
 }
 
 /// The files of the commit that the registration's `HEAD` names.
@@ -430,8 +435,7 @@ fn registration(common: &Path, id: &str) -> Result<PathBuf> {
     let is_a_name =
         matches!(Path::new(id).components().collect::<Vec<_>>()[..], [Component::Normal(name)] if name == id);
     let admin = common.join("worktrees").join(id);
-    let is_folder =
-        |path: &Path| path.symlink_metadata().is_ok_and(|meta| meta.is_dir() && !set_aside::is_link(path, &meta));
+    let is_folder = |path: &Path| path.symlink_metadata().is_ok_and(|meta| meta.is_dir() && !is_link(&meta));
     if !is_a_name || !is_folder(&admin) || !is_folder(&common.join("worktrees")) {
         return Err(HalfMadeRefusal::Gone.into());
     }
@@ -529,31 +533,31 @@ impl Git {
 
     /// The files that would go for good with the half-made worktree `id`: those that are not complete, were changed, or are
     /// no files of its commit. Ignored files count too. Nothing of a folder that stays is named.
-    pub fn lost_with_half_made_worktree(&self, location: &RepositoryLocation, id: &str) -> Result<Vec<String>> {
+    pub fn lost_with_half_made_worktree(&self, location: &RepositoryLocation, id: &str) -> Result<LostFiles> {
         let common = &location.common_directory;
         if let Some(left) = leftover(common, id)? {
             let files =
                 if left.is_proven { Vec::new() } else { set_aside::files_in(&left.folder).map_err(not_seen)? };
-            return Ok(files.iter().map(|file| set_aside::shown(file)).collect());
+            return Ok(as_they_stand(&left.folder, &files));
         }
         let admin = registration(common, id)?;
         let folder = folder_of(common, &admin);
         let now = set_aside_before(common, &admin)?.or(folder);
         match now {
             Some(now) if fate(&now, &admin, common)? == Fate::Goes => lost_in(self, common, &admin, &now),
-            _ => Ok(Vec::new()),
+            _ => Ok(LostFiles::default()),
         }
     }
 
-    /// Removes the half-made worktree `id`. `confirmed`: what [`Git::lost_with_half_made_worktree`] named and the person
-    /// agreed to. `nobody_makes_it`: the person said that no program is making it; needed where
+    /// Removes the half-made worktree `id`. `confirmed`: what [`Git::lost_with_half_made_worktree`] found and the person
+    /// agreed to: a file that is not in it, or was written again since, is not deleted. `nobody_makes_it`: the person said that no program is making it; needed where
     /// [`HalfMadeWorktree::is_abandoned`] is false. The answer is what they should know afterwards. An error with a
     /// [`HalfMadeRefusal`] changed nothing.
     pub fn remove_half_made_worktree(
         &self,
         location: &RepositoryLocation,
         id: &str,
-        confirmed: &[String],
+        confirmed: &LostFiles,
         nobody_makes_it: bool,
     ) -> Result<Vec<String>> {
         self.in_write_lock(location, crate::WriteKind::RemoveWorktree, &crate::Cancel::new(), None, || {
@@ -565,7 +569,7 @@ impl Git {
         &self,
         location: &RepositoryLocation,
         id: &str,
-        confirmed: &[String],
+        confirmed: &LostFiles,
         nobody_makes_it: bool,
     ) -> Result<Vec<String>> {
         let common = &super::resolved_folder(&location.common_directory);
@@ -615,7 +619,7 @@ impl Git {
         let goes = folder.filter(|_| fate == Some(Fate::Goes));
         let more = |now: &Path| -> Result<()> {
             let lost = lost_in(self, common, admin, now)?;
-            let more = set_aside::more_than(lost.iter(), confirmed.iter());
+            let more = set_aside::beyond(lost.0.iter(), confirmed.0.iter());
             if more.is_empty() { Ok(()) } else { Err(HalfMadeRefusal::MoreLost(more).into()) }
         };
         goes.map_or(Ok(()), more)?;

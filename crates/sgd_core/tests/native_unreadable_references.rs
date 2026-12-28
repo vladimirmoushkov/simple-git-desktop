@@ -8,7 +8,7 @@ mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
-use sgd_core::native_write::set_failpoint;
+use sgd_core::native_write::{rename_branch, set_failpoint};
 use sgd_core::{Cancel, RepositoryLocation};
 use std::path::{Path, PathBuf};
 use support::*;
@@ -321,6 +321,68 @@ fn open(file: &Path) {
         std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
     let _ = file;
+}
+
+/// A branch that is only in a `packed-refs` that cannot be read is not called missing when it is deleted, renamed or switched to,
+/// and no new one gets its name. Git names the file, and nothing is changed.
+#[test]
+fn a_packed_branch_is_not_called_missing_when_packed_refs_cannot_be_read() {
+    let sandbox = Sandbox::new("unreadable_packed_branch");
+    let work = sandbox.path("work");
+    std::fs::create_dir_all(&work).unwrap();
+    git_ok(&work, &["init", "-q", "--initial-branch=main"]);
+    write(&work, "f", "one\n");
+    git_ok(&work, &["add", "f"]);
+    git_dated_ok(&work, T0, &["commit", "-q", "-m", "one"]);
+    git_ok(&work, &["branch", "late"]);
+    git_ok(&work, &["pack-refs", "--all"]);
+    // (`main` has a file of its own then)
+    write(&work, "f", "two\n");
+    git_dated_ok(&work, T0 + 60, &["commit", "-q", "-a", "-m", "two"]);
+    let (git, at, cancel) = (native(), location(&work), Cancel::new());
+    let (before, file) = (references(&work), work.join(".git/packed-refs"));
+    let mut failures = Vec::new();
+    let mut cases = 0;
+    for damage in ["a folder", "closed"] {
+        for (operation, theirs) in [
+            ("delete", &["branch", "-d", "late"][..]),
+            ("rename", &["branch", "-m", "late", "later"]),
+            ("switch", &["switch", "late"]),
+            ("new branch", &["branch", "late"]),
+        ] {
+            let back: Box<dyn Fn()> = match damage {
+                "a folder" => Box::new(hide(&work)),
+                _ if close(&file) => Box::new(|| open(&file)),
+                // (nobody can be kept from reading it here)
+                _ => continue,
+            };
+            cases += 1;
+            if cfg!(unix) {
+                let theirs = git_try(&work, theirs);
+                assert!(!theirs.ok() && theirs.text().contains("packed-refs"), "{operation}: {}", theirs.text());
+            }
+            let answer = match operation {
+                "delete" => git.delete_branch(&at, "late"),
+                "rename" => rename_branch(&git, &at, "late", "later", &cancel),
+                "switch" => git.switch(&at, "late", None, &cancel),
+                _ => git.create_branch(&at, "late"),
+            };
+            back();
+            let answer = answer.map_err(|error| format!("{error:#}"));
+            let is_named =
+                answer.as_ref().is_err_and(|said| said.contains("packed-refs") && !said.contains("not found"));
+            let head = git_ok(&work, &["symbolic-ref", "HEAD"]);
+            if !is_named
+                || references(&work) != before
+                || head.trim() != "refs/heads/main"
+                || !lock_files(&work).is_empty()
+            {
+                failures.push(format!("{operation}, {damage}: {answer:?}, {head}, {:?}", lock_files(&work)));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}\n{}", failures.len(), failures.join("\n"));
+    assert!(cases >= 4, "{cases}");
 }
 
 /// Beside negative rules, with one branch to delete that they do not cover (`gone`), one they keep, and a local branch under the

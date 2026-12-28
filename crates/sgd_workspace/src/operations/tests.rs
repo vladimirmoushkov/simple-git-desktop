@@ -647,6 +647,10 @@ mod git_operation_progress {
                 "github.com:443 stopped answering; the push may have arrived. Fetch to check.",
             ),
             (
+                PushEnd::Status(502, "fatal: unexpected http status code: 502".into()),
+                "The server answered the push with HTTP 502; it may have arrived. Fetch to check.",
+            ),
+            (
                 PushEnd::Interrupted("\nfatal: the connection was lost.\nerror: more".into()),
                 "Push interrupted; it may have arrived. Fetch to check. (fatal: the connection was lost)",
             ),

@@ -86,8 +86,10 @@ fn branch_ref(name: &str) -> String {
 
 fn exists(repo: &Repository, name: &str) -> bool {
     let full = branch_ref(name);
+    // (a file that another program holds, or that is damaged, is a branch's file as well: nothing is written over it)
     // (a disk of a Mac has one file for both spellings of an accent, so the new branch would hide a packed one)
     repo.find_reference(&full).is_ok()
+        || (!crate::ref_store::has_tables(repo.commondir()) && repo.commondir().join(&full).is_file())
         || crate::ref_store::stored_alike(repo.commondir(), &full).is_ok_and(|names| !names.is_empty())
 }
 
@@ -102,7 +104,7 @@ fn refuse_the_place_of_another(repo: &Repository, name: &str, renamed: Option<&s
 }
 
 fn committer(git: &Git, repo: &Repository) -> Result<Ident> {
-    let config = repo.config()?;
+    let config = crate::config_value::as_they_are(repo)?;
     identity::reflog_committer(git, &config, None)
 }
 
@@ -111,7 +113,7 @@ fn symbolic_line(ids: Format, new_branch: &str) -> Vec<u8> {
     format!("{} ref:refs/heads/{new_branch} HEAD\n", ids.zero_hex()).into_bytes()
 }
 
-/// What Git clears after it moves HEAD (`remove_branch_state`): the message and mode of a merge that was never
+/// What Git clears after it moves HEAD: the message and mode of a merge that was never
 /// committed, a squash message, the recorded resolutions' pointer and the `AUTO_MERGE` tree. `ORIG_HEAD`, `FETCH_HEAD`
 /// and `COMMIT_EDITMSG` stay. A merge, cherry-pick or revert in progress has already stopped the move.
 pub(super) fn clear_branch_state(git_dir: &Path) {
@@ -130,7 +132,7 @@ you switch again: choose \"Bring changes\" there to finish.";
 const AUTOSTASH_NOTICE: &str = "Autostash exists; creating a new stash entry. Your changes are safe in the stash. \
 You can run \"git stash pop\" or \"git stash drop\" at any time.";
 
-/// `clear_branch_state`, and what else Git's `remove_branch_state` does: a `MERGE_AUTOSTASH` (the stash a merge with
+/// `clear_branch_state`, and what else Git does then: a `MERGE_AUTOSTASH` (the stash a merge with
 /// `--autostash` made and could not apply again) goes into the stash list as `autostash`, as `git stash store` does,
 /// instead of staying for the next commit to apply to the wrong branch. The sentences Git prints are returned.
 pub(super) fn leave_branch_state(git: &Git, repo: &Repository, hooks: &mut HookSet, cancel: &Cancel) -> Vec<String> {
@@ -284,9 +286,8 @@ fn refuse_name_conflict(repo: &Repository, name: &str) -> Result<()> {
             return Err(refuse(&parent));
         }
     }
-    if let Ok(mut inside) = repo.references_glob(&format!("{target}/*"))
-        && let Some(Ok(first)) = inside.next()
-    {
+    let mut inside = repo.references_glob(&format!("{target}/*")).map_err(|error| super::fatal(&error))?;
+    if let Some(Ok(first)) = inside.next() {
         return Err(refuse(&String::from_utf8_lossy(first.name_bytes())));
     }
     Ok(())
@@ -317,7 +318,13 @@ pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
         HeadState::Branch { name, .. } => Some(branch_ref(name)),
         _ => None,
     };
-    let follows = new_branch::follows(&repo.config()?, super::format_of(&repo)?, name, current.as_deref(), OP)?;
+    let follows = new_branch::follows(
+        &crate::config_value::as_they_are(&repo)?,
+        super::format_of(&repo)?,
+        name,
+        current.as_deref(),
+        OP,
+    )?;
     let target = branch_ref(name);
     let lock = HeadLock::take(&repo, OP)?;
     lock.verify(&head)?;
@@ -399,7 +406,8 @@ fn point_unborn_head(
 
 /// The commit of the branch's upstream; None where it has none, or that is gone.
 fn upstream_of(repo: &Repository, name: &str, operation: &str) -> Result<Option<Oid>> {
-    let config = repo.config()?;
+    // (its remote, its name there and the rules of that remote belong together)
+    let config = crate::config_value::as_they_are(repo)?;
     let followed = Upstreams::of_one(repo, &config, super::format_of(repo)?).of(name);
     // (not "it has none": the branch would be compared with HEAD instead, and can be lost)
     let followed = followed.map_err(|why| unsupported_error(operation, format!("{why}; nothing was changed")))?;
@@ -778,10 +786,10 @@ impl Renamed<'_> {
 fn refuse_shared_folder(repo: &Repository, old: &str, new: &str, operation: &str) -> Result<()> {
     use crate::same_names::{composed, same_file};
     let (common, old, new) = (repo.commondir(), branch_ref(old), branch_ref(new));
-    let mut references = repo.references()?;
-    for name in references.names() {
-        let Ok(name) = name else { continue };
-        if name == old {
+    // (a folder that cannot be opened is among them with a `/` at its end: what is in it has its spelling)
+    let (names, shut) = crate::ref_store::names_and_shut(repo)?;
+    for name in names.iter().chain(&shut) {
+        if *name == old {
             continue;
         }
         for ((one, _), (other, _)) in name.match_indices('/').zip(new.match_indices('/')) {
@@ -792,6 +800,15 @@ fn refuse_shared_folder(repo: &Repository, old: &str, new: &str, operation: &str
                     || same_file(&common.join(one), &common.join(other))
             };
             if composed(one) != composed(other) && is_alike() {
+                if name.ends_with('/') {
+                    return Err(unsupported_error(
+                        operation,
+                        format!(
+                            "the folder '{name}' cannot be opened, and this file system has one folder for '{one}' and \
+                             '{other}'. Nothing was changed"
+                        ),
+                    ));
+                }
                 return Err(unsupported_error(
                     operation,
                     format!(
@@ -1060,7 +1077,7 @@ impl Target {
 fn commit_at(repo: &Repository, name: &[u8]) -> Result<Option<Oid>> {
     let id = |reference: git2::Reference<'_>| reference.resolve().ok().and_then(|direct| direct.target());
     if let Ok(name) = std::str::from_utf8(name) {
-        return Ok(repo.find_reference(name).ok().and_then(id));
+        return Ok(crate::network_current::usable(repo, name)?.and_then(id));
     }
     for reference in repo.references().map_err(|e| super::fatal(&e))? {
         let reference = reference.map_err(|e| super::fatal(&e))?;
@@ -1073,11 +1090,11 @@ fn commit_at(repo: &Repository, name: &[u8]) -> Result<Option<Oid>> {
 
 fn resolve_target(repo: &Repository, name: &str) -> Result<Target> {
     const OP: &str = "switch branches";
-    if let Some(id) = repo.find_reference(&branch_ref(name)).ok().and_then(|r| r.target()) {
+    if let Some(id) = crate::network_current::usable(repo, &branch_ref(name))?.and_then(|r| r.target()) {
         return Ok(Target::Local { id });
     }
     let invalid = || git_error(format!("fatal: invalid reference: {name}"), 128);
-    let config = repo.config()?;
+    let config = crate::config_value::as_they_are(repo)?;
     if config.get_bool("checkout.guess") == Ok(false) {
         return Err(invalid());
     }
@@ -1642,6 +1659,7 @@ pub(crate) fn switch_branch_in_round(
     let mut kept_notices = applied.notices;
     kept_notices.extend(request.reading.notices());
     kept_notices.extend(leave_branch_state(git, &repo, &mut hooks, cancel));
+    kept_notices.extend(super::submodules_left::note(&repo, &changes));
     let _ = hooks.run(
         "post-checkout",
         &[head.commit().unwrap_or(zero_beside(target_id)).to_string(), target_id.to_string(), "1".into()],
@@ -1717,8 +1735,7 @@ pub fn interrupted_rename(location: &RepositoryLocation) -> Result<Option<Interr
     let common = repo.commondir().to_path_buf();
     let names: Vec<String> = repo
         .references_glob("refs/heads/sgd-renaming-*")
-        .into_iter()
-        .flatten()
+        .map_err(|error| super::fatal(&error))?
         .flatten()
         .filter_map(|reference| reference.name().ok().map(str::to_string))
         .collect();

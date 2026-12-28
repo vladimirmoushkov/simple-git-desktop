@@ -13,6 +13,7 @@ use crate::ancestry::Ancestry;
 use crate::cancel::Cancel;
 use crate::not_there::is_missing;
 use crate::object_id::Format;
+use crate::ref_store::{TOO_LONG, is_a_name};
 use anyhow::{Context, Result, anyhow, bail};
 use git2::{ErrorCode, ObjectType, Odb, Oid, Reference, Repository};
 use std::collections::HashSet;
@@ -341,6 +342,12 @@ impl Reader<'_> {
 /// The name of the reference that `reference` leads to in the end, and its object. None for one that leads to a branch
 /// without a commit.
 fn target(reference: &Reference<'_>) -> Result<Option<(Vec<u8>, Oid)>> {
+    // (libgit2 lists such a name and does not open it; the lookup below also refuses a name that no reference can have)
+    if let Some(id) = reference.target()
+        && reference.name().is_ok_and(|name| name.len() >= TOO_LONG && is_a_name(name))
+    {
+        return Ok(Some((reference.name_bytes().to_vec(), id)));
+    }
     match reference.resolve() {
         Ok(last) => {
             let id = last.target().ok_or_else(|| anyhow!("leads to no object"))?;

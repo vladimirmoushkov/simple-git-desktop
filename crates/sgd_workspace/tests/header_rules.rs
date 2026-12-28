@@ -294,9 +294,13 @@ fn worktree_actions_follow_r32_per_row() {
     let linked = tree(&rooted(r"C:\r\wt"), false, false, false, false);
     let locked = tree(&rooted(r"C:\r\locked"), false, false, true, false);
     let missing = tree(&rooted(r"C:\r\gone"), false, false, false, true);
+    // (the folder of a missing one can have been moved: "Move…" asks where it is, unless "Delete…" finishes its removal)
+    let removed = Worktree { removal_pending: true, ..missing.clone() };
+    assert!(WorktreeRules::can_move(&missing) && !WorktreeRules::can_move(&removed));
+    assert!(WorktreeRules::can_delete(&removed));
     for tree in [&main, &bare, &missing] {
         assert!(!WorktreeRules::can_lock(tree));
-        assert!(!WorktreeRules::can_move(tree));
+        assert!(tree.is_prunable || !WorktreeRules::can_move(tree));
         assert!(!WorktreeRules::can_unlock(tree));
         assert!(!WorktreeRules::can_delete(tree));
     }

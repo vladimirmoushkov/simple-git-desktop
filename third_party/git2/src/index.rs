@@ -774,6 +774,31 @@ impl Index {
         Ok(())
     }
 
+    /// [`Index::write`], which leaves the bytes of the file in `bytes`. `false`: there was no memory for them, and the file was
+    /// written without; `bytes` is empty then, as after an error. Added by Simple Git Desktop.
+    pub fn write_into(&mut self, bytes: &mut Vec<u8>) -> Result<bool, Error> {
+        extern "C" fn room(size: size_t, payload: *mut c_void) -> *mut c_void {
+            // (the payload is `bytes`, which nobody else has until the call is over; nothing in here panics)
+            let bytes = unsafe { &mut *(payload as *mut Vec<u8>) };
+            match bytes.try_reserve_exact(size as usize) {
+                Ok(()) => bytes.as_mut_ptr() as *mut c_void,
+                Err(_) => std::ptr::null_mut(),
+            }
+        }
+        bytes.clear();
+        let mut written: size_t = 0;
+        unsafe {
+            let payload = bytes as *mut Vec<u8> as *mut c_void;
+            let done = raw::git_index__write_into(self.raw, Some(room), payload, &mut written);
+            if done < 0 {
+                return Err(Error::last_error(done));
+            }
+            // (so many bytes of the block were written)
+            bytes.set_len(written as usize);
+        }
+        Ok(written > 0)
+    }
+
     /// What the index remembers of its trees: the content of its `TREE` extension, empty when there is none (added by
     /// Simple Git Desktop).
     pub fn tree_cache(&self) -> Result<Vec<u8>, Error> {

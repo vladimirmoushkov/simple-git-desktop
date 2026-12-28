@@ -1,14 +1,10 @@
-//! Commit file lists and syntax sources: every route must return what Git's command line returns. Port of
-//! `CommitReadEquivalenceTests.cs`.
-//!
-//! C# compares the syntax sources of its `cat-file --batch` helper with one process per read. The Rust app reads
-//! blob sides in-process (libgit2) unless the patch route is forced to `Command`, which runs `cat-file`; those two
-//! are compared here.
+//! Commit file lists and syntax sources: the built-in engine must return what Git returns (`diff-tree`, `cat-file`).
+//! Port of `CommitReadEquivalenceTests.cs`.
 
 mod common;
 
-use common::{Sandbox, run, run_input};
-use sgd_core::{DiffKind, DiffRequest, Git, ReadOptions, ReadRoute, RepositoryLocation};
+use common::{Sandbox, oracle, run, run_input};
+use sgd_core::{DiffKind, DiffRequest, Git, RepositoryLocation};
 use std::path::{Path, PathBuf};
 
 struct Commit {
@@ -81,24 +77,27 @@ fn build_history(sandbox: &Sandbox) -> (PathBuf, Vec<Commit>) {
     (repo, commits)
 }
 
-fn with_route(commit_files: ReadRoute) -> Git {
-    let git = common::git();
-    git.set_read_options(ReadOptions { commit_files, ..ReadOptions::default() });
-    git
+fn native() -> Git {
+    common::git_executable(); // the shared test environment is in place first
+    common::native(Vec::new())
 }
 
 fn describe(git: &Git, location: &RepositoryLocation, commit: &str, parent: Option<&str>) -> String {
     format!("{:?}", git.commit_files(location, commit, parent).expect("commit files"))
 }
 
+fn gits(repo: &Path, commit: &str, parent: Option<&str>) -> String {
+    let files = oracle::commit_files(repo, commit, parent).expect("git diff-tree");
+    assert!(!files.is_empty(), "nothing to compare: {commit} {parent:?}");
+    format!("{files:?}")
+}
+
 #[test]
 fn file_lists_match_git_for_every_commit_and_parent() {
     let sandbox = Sandbox::new("file_lists_match_git_for_every_commit_and_parent");
     let (repo, commits) = build_history(&sandbox);
-    let command = with_route(ReadRoute::Command);
-    let native = with_route(ReadRoute::Native);
-    let auto = common::git();
-    let location = command.open(&repo).unwrap();
+    let native = native();
+    let location = native.open(&repo).unwrap();
     for commit in &commits {
         let parents: Vec<Option<&str>> = if commit.parents.is_empty() {
             vec![None]
@@ -106,11 +105,8 @@ fn file_lists_match_git_for_every_commit_and_parent() {
             commit.parents.iter().map(|p| Some(p.as_str())).collect()
         };
         for parent in parents {
-            let expected = describe(&command, &location, &commit.id, parent);
-            assert_eq!(command.last_route("commit_files"), Some("command"));
-            assert_eq!(expected, describe(&native, &location, &commit.id, parent), "native, {} {parent:?}", commit.id);
-            assert_eq!(native.last_route("commit_files"), Some("native"), "native, {} {parent:?}", commit.id);
-            assert_eq!(expected, describe(&auto, &location, &commit.id, parent), "auto, {} {parent:?}", commit.id);
+            let expected = gits(&repo, &commit.id, parent);
+            assert_eq!(expected, describe(&native, &location, &commit.id, parent), "{} {parent:?}", commit.id);
         }
     }
     assert!(commits.iter().any(|commit| commit.parents.len() == 3));
@@ -121,15 +117,37 @@ fn diff_relative_changes_no_file_list_and_needs_no_command_line() {
     let sandbox = Sandbox::new("porcelain_only_settings_send_parent_comparisons");
     let (repo, commits) = build_history(&sandbox);
     run(&repo, &["config", "diff.relative", "true"]);
-    let native = with_route(ReadRoute::Native);
+    let native = native();
     let location = native.open(&repo).unwrap();
     let with_parent = commits.iter().find(|commit| commit.parents.len() == 1).unwrap();
     let parent = Some(with_parent.parents[0].as_str());
-    let command = with_route(ReadRoute::Command);
-    let expected = describe(&command, &location, &with_parent.id, parent);
-    assert_eq!(command.last_route("commit_files"), Some("command"));
+    let expected = gits(&repo, &with_parent.id, parent);
     assert_eq!(expected, describe(&native, &location, &with_parent.id, parent));
-    assert_eq!(native.last_route("commit_files"), Some("native"));
+    assert!(native.cli_attempts().is_empty(), "{:?}", native.cli_attempts());
+}
+
+/// The side of `request` as Git has it: the revision and path the comparison shows there, or for the new side of the
+/// working folder the file itself.
+fn gits_side(repo: &Path, request: &DiffRequest, new_side: bool) -> Option<String> {
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    let path = if new_side { &request.path } else { request.old_path.as_ref().unwrap_or(&request.path) };
+    let revision = match request.kind {
+        DiffKind::Worktree | DiffKind::Conflict if new_side => {
+            let file = repo.join(path);
+            let found = std::fs::symlink_metadata(&file).ok()?;
+            if !found.is_file() || found.len() > LIMIT {
+                return None;
+            }
+            return oracle::text(&std::fs::read(file).ok()?);
+        }
+        DiffKind::Worktree => "",
+        DiffKind::Index if new_side => "",
+        DiffKind::Index | DiffKind::Conflict => "HEAD",
+        DiffKind::Commit if new_side => request.commit.as_deref()?,
+        DiffKind::Commit => request.parent.as_deref()?,
+        DiffKind::Untracked => return None,
+    };
+    oracle::text(&oracle::blob(repo, &format!("{revision}:{path}"), LIMIT)?)
 }
 
 fn request(
@@ -171,10 +189,8 @@ fn syntax_sources_match_cat_file_for_every_kind_and_side() {
     run(&repo, &["add", "plain.cs"]);
     sandbox.write(&repo, "plain.cs", "class A { int z; }\n");
 
-    let command = common::git();
-    command.set_read_options(ReadOptions { patch: ReadRoute::Command, ..ReadOptions::default() });
-    let native = common::git();
-    let location = command.open(&repo).unwrap();
+    let native = native();
+    let location = native.open(&repo).unwrap();
     // Requests name the checkout as the app does, by the opened location's path (the sandbox's may be a short
     // 8.3 form on Windows, which the in-process route does not take for the same folder).
     let repo = location.worktree_path.clone().unwrap();
@@ -203,34 +219,27 @@ fn syntax_sources_match_cat_file_for_every_kind_and_side() {
         .collect();
 
     let compare_all = || {
+        let mut texts = 0;
         for request in &requests {
             for new_side in [false, true] {
-                let expected = command.side_text(&location, request, new_side).map_err(|e| e.to_string());
-                let actual = native.side_text(&location, request, new_side).map_err(|e| e.to_string());
+                let expected = gits_side(&repo, request, new_side);
+                let actual = native.side_text(&location, request, new_side).unwrap();
+                texts += usize::from(expected.is_some());
                 assert_eq!(expected, actual, "{request:?}, new side {new_side}");
             }
         }
+        assert!(texts > requests.len() / 2, "Git has a text for {texts} sides only");
     };
 
-    let started = native.processes_started();
-    for request in &requests {
-        for new_side in [false, true] {
-            native.side_text(&location, request, new_side).unwrap();
-        }
-    }
-    // Only a commit's old side without a parent has nothing to read; everything else is answered in-process.
-    assert_eq!(native.processes_started(), started, "the in-process route answered every side");
     compare_all();
-    eprintln!(
-        "in-process route: {} Git processes for {} sides",
-        native.processes_started() - started,
-        requests.len() * 2
-    );
+    // Every side is read in-process.
+    assert!(native.cli_attempts().is_empty(), "{:?}", native.cli_attempts());
+    assert_eq!(native.processes_started(), 0);
 
     // Decoded as the C# app's StreamReader decodes: a UTF-8 mark is dropped, a UTF-16 mark selects UTF-16.
     let index_side = |path: &str| request(&repo, path, None, DiffKind::Index, None, None);
     assert_eq!(
-        command.side_text(&location, &index_side("bom.txt"), false).unwrap().as_deref(),
+        native.side_text(&location, &index_side("bom.txt"), false).unwrap().as_deref(),
         Some(
             "hi
 "

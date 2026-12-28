@@ -140,7 +140,7 @@ impl RenderOnce for Segment {
             .cursor_pointer()
             .when(selected, |d| d.bg(palette.surface_bg))
             .when(!selected, |d| d.hover(move |s| s.bg(palette.row_hover).text_color(palette.text)))
-            .when(ring, |d| d.border_1().border_color(palette.focus_ring))
+            .when(ring, |d| d.border_1().border_color(palette.focus_ring).child(crate::kit::reveal()))
             .a11y(A11y::radio(accessible_name.unwrap_or_else(|| label.clone()), selected))
             .child(icon(path, 14., color))
             .child(label);

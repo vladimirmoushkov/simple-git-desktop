@@ -107,6 +107,17 @@ int git_reference__is_note(const char *ref_name);
 int git_reference__is_pseudoref(const char *ref_name);
 const char *git_reference__shorthand(const char *name);
 
+/*
+ * Simple Git Desktop: README.md, patch 123. The references without those in a
+ * folder that cannot be opened. Only for a caller to whom a reference that is
+ * missing makes something slower or larger, and never wrong; the others take
+ * git_reference_iterator_new, which fails then.
+ */
+int git_reference__iterator_readable(
+	git_reference_iterator **out,
+	git_repository *repo,
+	const char *glob);
+
 /**
  * Returns whether a reference is stored per worktree or not.
  * Per-worktree references are:

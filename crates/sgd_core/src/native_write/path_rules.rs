@@ -1,4 +1,5 @@
-//! Which names in a tree may be written into a working folder at all: Git's `verify_path`, as a function of the system.
+//! Which names in a tree may be written into a working folder at all: those Git takes into an index, as a function of
+//! the system.
 //!
 //! libgit2's checkout validated every path it wrote; the writer of this engine does not use that checkout, and a tree
 //! is data from a server. Without this rule a name such as `a/../../x` (or `.git/hooks/pre-commit`) writes outside the

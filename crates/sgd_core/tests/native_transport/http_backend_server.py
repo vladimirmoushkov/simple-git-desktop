@@ -4,7 +4,8 @@
 Serves bare repositories under --root through `git http-backend` (CGI), on 127.0.0.1 only. It runs in its own process,
 so the Git processes it starts are not counted against the code under test.
 
-  python -I http_backend_server.py --git <git> --root <dir> [--user U --password P] [--tls-cert C --tls-key K]
+  python -I http_backend_server.py --git <git> --root <dir> [--user U --password P] [--plain-status CODE]
+                                   [--tls-cert C --tls-key K]
                                    [--log FILE] [--rewrite-hex FROMHEX:TOHEX ...]
 
 Prints `READY <port>` on standard output once it listens. Basic authentication is required for every request when
@@ -24,7 +25,10 @@ connection without an answer; --open-list asks for the sign-in only when objects
 
 How a push may be refused (native_push_connection/sign_in.rs): --push-status STATUS after it was read; --refuse-unread STATUS
 before its body is read, and the connection is closed (401: only without a sign-in); --refuse-in-pack STATUS the same after
-100 KB of a push in chunks. --slow-push SECONDS waits before the answer. --answer-first sends "go on" and the head of a
+100 KB of a push in chunks. --refuse-at BYTES is how much of the body is read before either of them (below zero: all),
+--refuse-late SECONDS how long they wait then, --refuse-cut BYTES how much of the answer comes; --small-window keeps the client
+from sending more than is read. --refuse-fetch STATUS is the same for the question for objects. --stray-status STATUS sends a second
+answer a moment after the list. --slow-push SECONDS waits before the answer. --answer-first sends "go on" and the head of a
 success before it reads a push in chunks, --answer-late SECONDS waits before that. --pack-status STATUS is the answer to a push, but not to the small request before it; --push-type TYPE says
 what Git's answer to one is. `.pushes` has a line `PORT SIZE AUTH STATUS SHA1` for each request with a push, SIZE
 being its length or `chunked`, SHA1 that of its body.
@@ -76,6 +80,16 @@ class Handler(BaseHTTPRequestHandler):
             self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         log(f"from port {self.client_address[1]}", ".connections")
 
+    def _take(self, size):
+        """So many bytes of the body, less at its end. (Without a buffer a read can give less than that.)"""
+        data = b""
+        while len(data) < size:
+            part = self.rfile.read(size - len(data))
+            if not part:
+                break
+            data += part
+        return data
+
     def _body(self):
         if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
             # (joined once at the end: a pack comes in very many small chunks, and adding each one to the bytes before it
@@ -88,10 +102,10 @@ class Handler(BaseHTTPRequestHandler):
                         pass
                     self.chunks = len(pieces)
                     return b"".join(pieces)
-                pieces.append(self.rfile.read(size))
-                self.rfile.read(2)
+                pieces.append(self._take(size))
+                self._take(2)
         length = int(self.headers.get("Content-Length") or 0)
-        data = self.rfile.read(length) if length else b""
+        data = self._take(length)
         if len(data) != length:
             raise EOFError("short body")
         return data
@@ -108,9 +122,20 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return user == ARGS.user and password == ARGS.password
 
+    # (how many pushes came: for what happens to the first ones only)
+    pushes = 0
+
+    def _hang_up(self):
+        self.close_connection = True
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
     def handle(self):
         if ARGS.reset != "connection":
             super().handle()
+            time.sleep(ARGS.close_late / 1000)
 
     def _push(self, status, body=None):
         """Writes a request with a push down."""
@@ -148,8 +173,21 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
 
-    def _refuse(self, status):
-        self._push(status)
+    def _refuse(self, status, at=0):
+        """Answers, and closes the connection, when `at` bytes of the body are read."""
+        at = at if ARGS.refuse_at is None else ARGS.refuse_at
+        if at < 0:
+            self._body()
+        else:
+            self._take(min(at, int(self.headers.get("Content-Length") or at)))
+        time.sleep(ARGS.refuse_late)
+        if self.path.endswith("/git-receive-pack"):
+            self._push(status)
+        if ARGS.refuse_cut:
+            head = f"HTTP/1.1 {status} {self.responses[status][0]}\r\nContent-Length: 0\r\n"
+            self.wfile.write(head.encode()[:ARGS.refuse_cut])
+            self.close_connection = True
+            return
         self.send_response(status)
         if status == 401:
             self.send_header("WWW-Authenticate", 'Basic realm="sgd test"')
@@ -177,8 +215,9 @@ class Handler(BaseHTTPRequestHandler):
         if push and ARGS.refuse_unread and not (ARGS.refuse_unread == 401 and self._authorized()):
             return self._refuse(ARGS.refuse_unread)
         if push and ARGS.refuse_in_pack and chunked:
-            self.rfile.read(100_000)
-            return self._refuse(ARGS.refuse_in_pack)
+            return self._refuse(ARGS.refuse_in_pack, 100_000)
+        if ARGS.refuse_fetch and self.command == "POST" and parts.path.endswith("/git-upload-pack"):
+            return self._refuse(ARGS.refuse_fetch)
         if push and ARGS.answer_first and chunked:
             time.sleep(ARGS.answer_late)
             self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nConnection: close\r\n"
@@ -215,11 +254,31 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "POST" and parts.path.endswith("/git-upload-pack"):
             # what the client says it has, one request a line
             log(" ".join(have.decode() for have in re.findall(rb"have ([0-9a-f]{40,64})\n", body)), ".haves")
+        if push and len(body) > 4:
+            with LOG_LOCK:
+                Handler.pushes += 1
+                number = Handler.pushes
+            if number <= ARGS.lose_push:
+                self._push(599, body)  # (nobody gets it)
+                return self._hang_up()
+            if number == 1 and ARGS.late_push:
+                self._hang_up()
+                time.sleep(ARGS.late_push)
+            if number > 1:
+                time.sleep(ARGS.next_push_waits)
+        if self.command == "GET" and Handler.pushes:
+            time.sleep(ARGS.next_list_waits)
         if push and ARGS.slow_push:
             time.sleep(ARGS.slow_push)
         if ARGS.hang_post and self.command == "POST":
             time.sleep(3600)
         authed = "auth" if self.headers.get("Authorization") else "anon"
+        if ARGS.plain_status and self._authorized():
+            log(f"{self.command} {self.path} {ARGS.plain_status} {authed}")
+            self.send_response(ARGS.plain_status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if not self._authorized() and not (ARGS.open_list and self.command == "GET"):
             log(f"{self.command} {self.path} 401 {authed}")
             if push:
@@ -292,6 +351,10 @@ class Handler(BaseHTTPRequestHandler):
         for before, after in REWRITES:
             # same length, so no length field of the Git protocol changes (R3: text from a server that is not UTF-8)
             payload = payload.replace(before, after)
+        if push and ARGS.one_byte:
+            self._push(0, body)
+            self.wfile.write(b"H")
+            return self._hang_up()
         # (before the answer: a client that has it may read the log at once)
         log(f"{self.command} {parts.path} {status} {authed}")
         if push:
@@ -320,6 +383,9 @@ class Handler(BaseHTTPRequestHandler):
         if ARGS.stray and self.command == "GET":
             time.sleep(0.05)
             self.wfile.write(b"stray")
+        if ARGS.stray_status and self.command == "GET":
+            time.sleep(0.05)
+            self.wfile.write(f"HTTP/1.1 {ARGS.stray_status} Stray\r\nContent-Length: 0\r\n\r\n".encode())
         if ARGS.idle_ms is not None and self.command == "GET":
             if ARGS.idle_ms == 0:
                 self.close_connection = True
@@ -342,6 +408,11 @@ def watch_parent():
 
 class Server(ThreadingHTTPServer):
     def server_bind(self):
+        if ARGS.small_window:
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            if hasattr(socket, "TCP_MAXSEG") and sys.platform == "linux":
+                # (the client's own buffer has room for so many segments, and those of 127.0.0.1 are large)
+                self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, 1000)
         # (HTTPServer asks for this computer's name, which can take half a minute on macOS)
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address[:2]
@@ -358,7 +429,14 @@ def main():
     p.add_argument("--tls-key")
     p.add_argument("--log")
     p.add_argument("--close-silently", action="store_true")
+    p.add_argument("--close-late", type=float, default=0, help="milliseconds between the last answer and the close")
+    p.add_argument("--lose-push", type=int, default=0, help="so many pushes are read, get no answer, and Git gets none of them")
+    p.add_argument("--late-push", type=float, default=0, help="the first push gets no answer, and Git gets it so many seconds later")
+    p.add_argument("--next-push-waits", type=float, default=0, help="seconds before Git gets a push after the first")
+    p.add_argument("--next-list-waits", type=float, default=0, help="seconds before a list after a push")
+    p.add_argument("--one-byte", action="store_true", help="the answer to a push that was taken is one byte")
     p.add_argument("--hang-post", action="store_true")
+    p.add_argument("--plain-status", type=int, help="the answer to every request that is let in, without asking first")
     p.add_argument("--idle-ms", type=int)
     p.add_argument("--push-status", type=int, help="the answer to every request that carries a push")
     for name in ("--say-close", "--http-1-0", "--stray", "--drop-push", "--open-list"):
@@ -366,6 +444,12 @@ def main():
     p.add_argument("--reset", choices=["connection", "request", "answer"])
     p.add_argument("--refuse-unread", type=int)
     p.add_argument("--refuse-in-pack", type=int)
+    p.add_argument("--refuse-at", type=int)
+    p.add_argument("--refuse-late", type=float, default=0)
+    p.add_argument("--refuse-cut", type=int)
+    p.add_argument("--refuse-fetch", type=int)
+    p.add_argument("--small-window", action="store_true")
+    p.add_argument("--stray-status", type=int)
     p.add_argument("--slow-push", type=float)
     p.add_argument("--answer-first", action="store_true")
     p.add_argument("--answer-late", type=float, default=0)
@@ -390,6 +474,8 @@ def main():
         REWRITES.append((before, after))
     if ARGS.http_1_0:
         Handler.protocol_version = "HTTP/1.0"
+    if ARGS.refuse_at is not None:
+        Handler.rbufsize = 0  # (no more than was asked for)
     watch_parent()
     server = Server(("127.0.0.1", 0), Handler)
     server.daemon_threads = True

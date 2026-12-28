@@ -260,7 +260,7 @@ impl HeaderActions {
                     Err(error) if stashed.load(Ordering::SeqCst) => {
                         keep();
                         Err(anyhow!(
-                            "Git did not switch to {target}. Your changes are safe in the stash “{message}”.\n\n{error}"
+                            "Could not switch to {target}. Your changes are safe in the stash “{message}”.\n\n{error}"
                         ))
                     }
                     Ok(()) => {
@@ -437,7 +437,7 @@ impl HeaderActions {
                         "{subject} changes that {target} would overwrite. Stash the changes so {target} starts clean, or cancel and keep working on {current}."
                     );
                     let shown = if files.is_empty() { refusal.trim().to_string() } else { files.join("\n") };
-                    let title = format!("Git did not switch to {target}");
+                    let title = format!("Could not switch to {target}");
                     this.dialogs.update(cx, |dialogs, cx| {
                         dialogs.confirm(title, message, Some(shown.into()), "Stash and switch", false, cx)
                     })

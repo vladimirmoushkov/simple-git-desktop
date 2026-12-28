@@ -26,7 +26,7 @@ const SET_ALLOCATOR: c_int = 23;
 
 /// The piece that a thread does not get.
 struct Refusal {
-    /// How many are asked for until then, of this size or of any.
+    /// How many are asked for until then, of this size or of any; `usize::MAX`: none is given at all.
     left: usize,
     size: Option<usize>,
     look: Box<dyn Fn() -> bool>,
@@ -47,11 +47,13 @@ fn is_refused(size: usize) -> bool {
         let Some(refusal) = refusal.as_mut().filter(|refusal| refusal.size.is_none_or(|only| only == size)) else {
             return false;
         };
-        if refusal.left != 1 {
+        if refusal.left != 1 && refusal.left != usize::MAX {
             refusal.left = refusal.left.saturating_sub(1);
             return false;
         }
-        refusal.left = 0;
+        if refusal.left == 1 {
+            refusal.left = 0;
+        }
         IS_LOOKING.set(true);
         refusal.seen = Some((refusal.look)());
         IS_LOOKING.set(false);
@@ -90,4 +92,10 @@ pub fn without_piece<T>(
     let result = job();
     let refusal = REFUSAL.take();
     (result, refusal.and_then(|refusal| refusal.seen))
+}
+
+/// [`without_piece`], when libgit2 gets no memory at all on this thread.
+#[allow(dead_code)]
+pub fn without_any<T>(job: impl FnOnce() -> T) -> (T, Option<bool>) {
+    without_piece(usize::MAX, None, || true, job)
 }

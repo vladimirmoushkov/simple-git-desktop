@@ -436,7 +436,9 @@ fn the_worktree_flyout_lists_five_rows_with_their_tags_actions_and_names(cx: &mu
     let commands = |item: &sgd_workspace::selectors::WorktreeItem| -> Vec<String> {
         item.item.actions.iter().map(|a| a.command.to_string()).collect()
     };
-    assert!(!row(&header.old).item.is_enabled && commands(&row(&header.old)).is_empty());
+    // A Missing one can't be opened; "Move…" is where the person says where its folder is now.
+    assert!(!row(&header.old).item.is_enabled);
+    assert_eq!(commands(&row(&header.old)), [ids::MOVE_WORKTREE]);
     assert!(commands(&row(&header.main)).is_empty(), "the main checkout has no actions");
     assert_eq!(commands(&row(&header.hotfix)), [ids::UNLOCK_WORKTREE]);
     assert_eq!(commands(&row(&header.redirects)), [ids::LOCK_WORKTREE, ids::MOVE_WORKTREE, ids::DELETE_WORKTREE]);
@@ -479,6 +481,11 @@ fn the_worktree_flyout_lists_five_rows_with_their_tags_actions_and_names(cx: &mu
     rest(&mut view);
     view.draw();
     assert_eq!(announced(&self::tree(&mut view)).len(), 1, "and they stay when the pointer leaves the flyout");
+    // The Missing row is reached too, and has its one button.
+    let old = rows.iter().position(|r| name_of(&r.tree.path) == name_of(&header.old)).unwrap();
+    mouse_to(&mut view, &format!("selector:worktree:row:{old}"));
+    view.draw();
+    assert_eq!(announced(&self::tree(&mut view)), [format!("Move {}", name_of(&header.old))]);
     view.press("escape");
 }
 
@@ -565,6 +572,8 @@ fn a_rows_actions_stay_while_the_pointer_goes_to_them_and_until_it_enters_anothe
         shell.workspace().read(cx).session().map(|session| name_of(Path::new(&session.checkout_path())))
     });
     assert_eq!(open, Some(name_of(&header.main)), "the click did not open the row's worktree");
+    // The dialog gives the focus back to the chip of the flyout that opened it: the flyout's row is gone.
+    assert_eq!(view.focused_name().as_deref(), Some("Worktree"));
 }
 
 #[sgd_selfcheck_macros::view_test]

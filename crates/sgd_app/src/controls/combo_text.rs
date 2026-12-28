@@ -289,6 +289,8 @@ impl Render for ComboText {
                     .bg(bg)
                     .border_1()
                     .border_color(border)
+                    .relative()
+                    .children(focused.then(crate::kit::reveal))
                     .when(self.mono, |d| d.font_family(crate::assets::MONO_FONT).text_size(px(12.5)))
                     .when(!self.mono, |d| d.text_size(px(13.)))
                     .child(self.input.clone())

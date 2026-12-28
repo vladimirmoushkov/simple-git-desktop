@@ -174,6 +174,21 @@ fn the_server_is_asked_once_for_all_threads() {
     assert_eq!(ASKED.load(Ordering::SeqCst), 3);
 }
 
+/// Each lasts a moment only. The last ones are known, so that no message repeats them, and not all that there ever were.
+#[test]
+fn sign_ins_of_long_ago_are_forgotten() {
+    let asked = AtomicUsize::new(0);
+    let ask = move |_: String| -> Ask {
+        Box::new(move |_| Ok(given(asked.fetch_add(1, Ordering::SeqCst), "https://l.test", 1)))
+    };
+    let sign_in = SignIns::default().reached(endpoint(), Way::Up, ask).unwrap().sign_in.unwrap();
+    for _ in 0..100 {
+        sign_in.fresh().unwrap();
+    }
+    let known: Vec<String> = sign_in.secrets().into_iter().filter(|secret| secret != "RemoteAuth").collect();
+    assert_eq!(known, (100 - MOST_BEFORE..=100).map(|number| format!("{TOKEN}-{number}")).collect::<Vec<_>>());
+}
+
 /// A sign-in that ends in a moment is replaced before it is used, but only by one for the same server.
 #[test]
 fn a_sign_in_that_runs_out_is_renewed_at_the_same_server_only() {

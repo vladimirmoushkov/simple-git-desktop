@@ -17,6 +17,7 @@ use super::index_txn::IndexTxn;
 use super::stand::Digest;
 use super::{lock_error, lock_owner};
 use crate::ancestry::leads_to;
+use crate::links::is_link;
 use crate::object_id::Format;
 use crate::process::git_error;
 use crate::{Cancel, Git, RepositoryLocation, WriteKind};
@@ -99,8 +100,8 @@ impl std::fmt::Display for InterruptedMerge {
             }
             InterruptedMergeState::Unreadable => write!(
                 f,
-                "A merge was interrupted, and its note ({NOTE} in the Git folder) is not complete, so it cannot be told \
-                 which merge it was. Look at the changes before you commit."
+                "A merge was interrupted, and its note ({NOTE} in the Git folder) is not complete or cannot be read, so it \
+                 cannot be told which merge it was. Look at the changes before you commit."
             ),
         }?;
         match &self.elsewhere {
@@ -355,6 +356,8 @@ fn owner(note: &Note) -> Owner {
 enum Seen {
     /// Not a file of ours.
     Foreign,
+    /// A file that could not be looked at or read, with what a person is told: it can be a note.
+    Unread(String),
     Running,
     /// `MERGE_HEAD` names the merge already, or the branches are joined: the note has nothing more to say.
     Over {
@@ -366,22 +369,46 @@ enum Seen {
     Interrupted(InterruptedMerge, Option<Box<Note>>),
 }
 
-/// The note's bytes; None when there is no file of that name, an error's text when it is not ours.
-fn read_note(file: &Path) -> std::result::Result<Option<Vec<u8>>, String> {
+enum NotANote {
+    /// A link, a folder, or another program's file.
+    Foreign,
+    Unread(std::io::Error),
+}
+
+/// The note's bytes; None when there is no file of that name.
+fn read_note(file: &Path) -> std::result::Result<Option<Vec<u8>>, NotANote> {
     let meta = match std::fs::symlink_metadata(file) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return Err(NotANote::Unread(e)),
     };
-    if !meta.is_file() || super::worktree_writer::is_link(&meta, file) {
-        return Err("it is not a file".to_string());
+    // (Windows marks links and the files of OneDrive with the same attribute: only what leads somewhere else is a link)
+    if !meta.is_file() || is_link(&meta) {
+        return Err(NotANote::Foreign);
     }
-    let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
+    // (a virus scanner can hold it for a moment)
+    let bytes = crate::held_file::read(file).map_err(NotANote::Unread)?;
     // (a file whose content did not reach the disk before the power went can be empty or all zero)
     let ours = bytes.starts_with(FIRST.as_bytes())
         || FIRST.as_bytes().starts_with(&bytes)
         || bytes.iter().all(|byte| *byte == 0);
-    if ours { Ok(Some(bytes)) } else { Err("it is not a note of this application".to_string()) }
+    if ours { Ok(Some(bytes)) } else { Err(NotANote::Foreign) }
+}
+
+/// The note is there and nobody can tell what it says: which file, and the way out.
+fn unread(file: &Path, why: &str) -> String {
+    format!(
+        "A merge may have been interrupted here, and its note cannot be read: {} ({why}). Make that file readable: close the \
+         program that holds it, give yourself the right to read it, or let your sync program download it. Then the merge can \
+         be continued or forgotten here. If the file cannot be read any more, move it out of that folder and look at the \
+         changes before you commit.",
+        file.display()
+    )
+}
+
+/// What is shown of a note of which nothing can be told.
+fn unreadable(note: Vec<u8>) -> InterruptedMerge {
+    InterruptedMerge { source: String::new(), state: InterruptedMergeState::Unreadable, elsewhere: None, note }
 }
 
 /// The bytes of a state file; none when it is not there or its content did not reach the disk before the power went.
@@ -394,7 +421,8 @@ fn look(repo: &Repository) -> Result<Option<Seen>> {
     let file = super::resolved_folder(repo.path()).join(NOTE);
     let bytes = match read_note(&file) {
         Ok(None) => return Ok(None),
-        Err(_) => return Ok(Some(Seen::Foreign)),
+        Err(NotANote::Foreign) => return Ok(Some(Seen::Foreign)),
+        Err(NotANote::Unread(why)) => return Ok(Some(Seen::Unread(unread(&file, &why.to_string())))),
         Ok(Some(bytes)) => bytes,
     };
     if running().contains(&file) {
@@ -402,9 +430,7 @@ fn look(repo: &Repository) -> Result<Option<Seen>> {
     }
     let ids = super::format_of(repo)?;
     let Some(note) = Note::parse(ids, &bytes) else {
-        let state = InterruptedMergeState::Unreadable;
-        let seen = InterruptedMerge { source: String::new(), state, elsewhere: None, note: bytes };
-        return Ok(Some(Seen::Interrupted(seen, None)));
+        return Ok(Some(Seen::Interrupted(unreadable(bytes), None)));
     };
     let elsewhere = match owner(&note) {
         Owner::Running => return Ok(Some(Seen::Running)),
@@ -576,6 +602,7 @@ fn may_replace(repo: &Repository, theirs: Oid) -> Result<()> {
             "There is something named {NOTE} in the Git folder that this application did not make. It keeps the note of a \
              merge under that name, so move it away before you merge."
         )),
+        Some(Seen::Unread(why)) => refused(why),
         Some(Seen::Interrupted(seen, note)) => {
             let same = note.is_some_and(|note| note.plan.theirs == theirs);
             match &seen.state {
@@ -597,6 +624,10 @@ fn may_replace(repo: &Repository, theirs: Oid) -> Result<()> {
 /// `MERGE_MSG` and `MERGE_MODE` before `MERGE_HEAD`: stopped in between, the note is still there and this is done again.
 /// With `whole` false only what is missing is written.
 fn put_back(git_dir: &Path, note: &Note, whole: bool) -> Result<()> {
+    if whole {
+        // (of a stop that Git made since)
+        super::state_files::forget_labels(git_dir);
+    }
     let no_mode = !git_dir.join("MERGE_MODE").exists();
     // (the merge writes MERGE_HEAD, MERGE_MODE, MERGE_MSG: without the second, the third is an older one)
     if whole || no_mode || held(&git_dir.join("MERGE_MSG")).is_empty() {
@@ -630,6 +661,7 @@ fn remove(git_dir: &Path, bytes: &[u8]) -> Result<bool> {
 pub(crate) fn before_write(repo: &Repository, operation: &str) -> Result<()> {
     match look(repo)? {
         None | Some(Seen::Foreign) => Ok(()),
+        Some(Seen::Unread(why)) => Err(git_error(format!("{why} Nothing was changed."), 1)),
         Some(Seen::Running) => Err(lock_error(operation, NOTE)),
         Some(Seen::Over { elsewhere: true, .. }) => Ok(()),
         Some(Seen::Over { merging, note, bytes, .. }) => {
@@ -701,11 +733,12 @@ fn changed_since() -> anyhow::Error {
     anyhow::Error::new(InterruptedMergeChanged)
 }
 
-/// What removing the worktree with the Git folder `git_dir` would lose of an interrupted merge.
+/// What removing the worktree with the folder `folder` would lose of an interrupted merge. What cannot be told counts.
 pub(crate) fn at_stake_in(folder: &Path) -> Option<InterruptedMerge> {
     let repo = super::open_resolved(folder).ok()?;
     match look(&repo) {
         Ok(Some(Seen::Interrupted(seen, _))) if seen.at_stake() => Some(seen),
+        Ok(Some(Seen::Unread(_))) | Err(_) => Some(unreadable(Vec::new())),
         _ => None,
     }
 }
@@ -717,11 +750,17 @@ impl Git {
         if std::fs::symlink_metadata(location.git_directory.join(NOTE)).is_err() {
             return Ok(None);
         }
-        let repo = Repository::open(&location.git_directory).map_err(|e| super::fatal(&e))?;
-        Ok(match look(&repo)? {
-            Some(Seen::Interrupted(seen, _)) => Some(seen),
-            _ => None,
-        })
+        crate::held_file::one_read(
+            || Some(location.clone()),
+            || {
+                let repo = Repository::open(&location.git_directory).map_err(|e| super::fatal(&e))?;
+                Ok(match look(&repo)? {
+                    Some(Seen::Interrupted(seen, _)) => Some(seen),
+                    Some(Seen::Unread(_)) => Some(unreadable(Vec::new())),
+                    _ => None,
+                })
+            },
+        )
     }
 
     /// Continue: the interrupted merge that was `seen` is in progress again, with the files as they are staged now. Nothing
@@ -738,6 +777,7 @@ impl Git {
             let repo = super::open_for_write(self, location, "forget the interrupted merge")?;
             match look(&repo)? {
                 Some(Seen::Interrupted(now, _)) if now == *seen && remove(repo.path(), &now.note)? => Ok(()),
+                Some(Seen::Unread(why)) => Err(git_error(format!("{why} Nothing was changed."), 1)),
                 _ => Err(changed_since()),
             }
         })

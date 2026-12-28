@@ -24,10 +24,24 @@ const GITLINK_MODE: u32 = 0xE000;
 pub const SUBMODULE_STATUS_ARGUMENTS: [&str; 4] = ["status", "--porcelain=v2", "-z", "--no-renames"];
 
 /// A gitlink: its path in the superproject and the commit the index records.
-pub(crate) type Gitlink = (String, String);
+pub(crate) struct Gitlink {
+    pub path: String,
+    pub recorded: String,
+    /// It has the skip-worktree bit. Whether its folder is there all the same only the disk tells, so nobody may leave it out
+    /// for the bit alone (`native_submodule_content`, `a_submodule_outside_that_is_checked_out_is_listed_with_its_edits`).
+    pub is_left_out: bool,
+}
+
+/// What an index says of submodules.
+#[derive(Default)]
+pub(crate) struct Gitlinks {
+    pub links: Vec<Gitlink>,
+    /// The file `.gitmodules` has the skip-worktree bit: that it is not there does not mean that there are no submodules.
+    declared_outside: bool,
+}
 
 /// The last indexes' gitlinks, by index path, length and write time (no parsed index is kept). C#: `_gitlinks`.
-pub(crate) type GitlinkCache = Mutex<HashMap<PathBuf, (IndexStamp, Arc<Vec<Gitlink>>)>>;
+pub(crate) type GitlinkCache = Mutex<HashMap<PathBuf, (IndexStamp, Arc<Gitlinks>)>>;
 
 /// The bytes of a small file without the blanks around them; `None` on any I/O error. They can be a path or the name of
 /// a reference, which need not be UTF-8. C#: `File.ReadAllText(..).Trim()`.
@@ -63,13 +77,8 @@ impl Git {
     /// read here (missing, a split index, an unknown format). C#: `ListSubmoduleCheckouts`.
     pub fn list_submodule_checkouts(&self, checkout: &RepositoryLocation) -> Option<Vec<SubmoduleCheckout>> {
         let Some(worktree) = &checkout.worktree_path else { return Some(Vec::new()) };
-        // Submodules are declared in .gitmodules: without it the index is not read at all.
-        if !worktree.join(".gitmodules").is_file() {
-            return Some(Vec::new());
-        }
-        let links = self.gitlinks(&checkout.git_directory.join("index"))?;
         let mut submodules = Vec::new();
-        for (path, _) in links.iter() {
+        for Gitlink { path, .. } in &self.declared_gitlinks(checkout, worktree)?.links {
             // (one behind a link is not this checkout's)
             let Some(folder) = SubmoduleFolder::to_read(worktree, path) else { continue };
             if let Some(git_directory) = submodule_git_directory(&folder) {
@@ -81,8 +90,19 @@ impl Git {
         Some(submodules)
     }
 
-    /// The index's gitlinks (path and recorded commit), in the index's order. C#: `Gitlinks`.
-    pub(crate) fn gitlinks(&self, index_path: &Path) -> Option<Arc<Vec<Gitlink>>> {
+    /// The gitlinks of a checkout that has submodules, else none. They are declared in `.gitmodules`: without that file the
+    /// index is not read at all, unless there are patterns that can have left the file out.
+    pub(crate) fn declared_gitlinks(&self, checkout: &RepositoryLocation, worktree: &Path) -> Option<Arc<Gitlinks>> {
+        let is_declared = worktree.join(".gitmodules").is_file();
+        if !is_declared && !checkout.git_directory.join("info").join("sparse-checkout").is_file() {
+            return Some(Arc::default());
+        }
+        let found = self.gitlinks(&checkout.git_directory.join("index"))?;
+        Some(if is_declared || found.declared_outside { found } else { Arc::default() })
+    }
+
+    /// The index's gitlinks, in the index's order. C#: `Gitlinks`.
+    pub(crate) fn gitlinks(&self, index_path: &Path) -> Option<Arc<Gitlinks>> {
         let begun = SystemTime::now();
         let stamp = index_stamp(index_path)?;
         if let Some((cached, links)) = self.inner.state.gitlinks.lock().unwrap().get(index_path)
@@ -97,10 +117,14 @@ impl Git {
         let links: Option<Vec<Gitlink>> = index
             .entries
             .iter()
-            .filter(|entry| entry.mode == GITLINK_MODE && entry.stage == 0 && !entry.skip_worktree)
-            .map(|entry| Some((entry.path.clone(), index.oid(entry).ok()?.to_string())))
+            .filter(|entry| entry.mode == GITLINK_MODE && entry.stage == 0)
+            .map(|entry| {
+                let recorded = index.oid(entry).ok()?.to_string();
+                Some(Gitlink { path: entry.path.clone(), recorded, is_left_out: entry.skip_worktree })
+            })
             .collect();
-        let links = Arc::new(links?);
+        let declared_outside = index.find(".gitmodules").is_some_and(|entry| entry.skip_worktree);
+        let links = Arc::new(Gitlinks { links: links?, declared_outside });
         // Cached only when the file did not move while it was read.
         if stamp.is_certain(begun) && index_stamp(index_path) == Some(stamp) {
             let mut cache = self.inner.state.gitlinks.lock().unwrap();

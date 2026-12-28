@@ -1079,9 +1079,23 @@ static int read_repository_format(git_repository *repo)
 out:
 	git_str_dispose(&config_path);
 	git_config_free(config);
-	git_config_free(file);
+
+	/* Simple Git Desktop: README.md, patch 120 */
+	if (error < 0)
+		git_config_free(file);
+	else
+		repo->format_config = file;
 
 	return error;
+}
+
+static void forget_format_config(git_repository *repo)
+{
+	if (!repo)
+		return;
+
+	git_config_free(repo->format_config);
+	repo->format_config = NULL;
 }
 
 int git_repository_open_bare(
@@ -1120,6 +1134,7 @@ int git_repository_open_bare(
 	if ((error = read_repository_format(repo)) < 0)
 		goto cleanup;
 
+	forget_format_config(repo);
 	*repo_ptr = repo;
 
 cleanup:
@@ -1249,6 +1264,7 @@ int git_repository_open_ext(
 cleanup:
 	repo_paths_dispose(&paths);
 	git_config_free(config);
+	forget_format_config(repo);
 
 	if (error < 0)
 		git_repository_free(repo);

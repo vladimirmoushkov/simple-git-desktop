@@ -138,6 +138,9 @@ struct git_repository {
 	git_odb *_odb;
 	git_refdb *_refdb;
 	git_config *_config;
+	/* Simple Git Desktop: README.md, patch 120. The repository's own file as it
+	 * was read for the format; only while the repository is being opened */
+	git_config *format_config;
 	git_index *_index;
 
 	git_cache objects;

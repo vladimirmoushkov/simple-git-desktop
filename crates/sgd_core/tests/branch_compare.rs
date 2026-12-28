@@ -550,7 +550,8 @@ fn listing(folder: &Path) -> BTreeMap<PathBuf, (u64, std::time::SystemTime)> {
     let mut open = vec![folder.join(".git")];
     while let Some(directory) = open.pop() {
         for entry in std::fs::read_dir(directory).unwrap().flatten() {
-            let file = entry.metadata().unwrap();
+            // (not `entry.metadata()`: on Windows a listing can have an older time of a folder than the folder itself)
+            let file = std::fs::symlink_metadata(entry.path()).unwrap();
             if file.is_dir() {
                 open.push(entry.path());
             }

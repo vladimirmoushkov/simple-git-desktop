@@ -405,9 +405,10 @@ fn an_edit_in_the_second_of_a_write_of_the_index_is_seen_afterwards() {
             }
             let git = native();
             let is_in_time = (0..50).any(|attempt| {
-                // (at the start of a second there is time for all three)
+                // (at the start of a second there is time for all three; the clock of file times is some milliseconds behind, so
+                // right at the start the first of them would have the second before)
                 let now = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
-                std::thread::sleep(Duration::from_nanos(1_000_000_000 - u64::from(now.subsec_nanos())));
+                std::thread::sleep(Duration::from_nanos(1_020_000_000 - u64::from(now.subsec_nanos())));
                 std::fs::write(&file, format!("st{:02}\n", attempt)).unwrap();
                 let staged = std::fs::metadata(&file).unwrap();
                 git.stage(&location(&d), &change(&d, &git, "f.txt")).unwrap();

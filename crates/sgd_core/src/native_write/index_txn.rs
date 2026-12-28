@@ -1802,9 +1802,9 @@ mod smudge_tests {
     use super::*;
     use std::time::SystemTime;
 
-    /// A repository whose index (written by libgit2) holds `names`, every file's time ten seconds ahead of the index's
-    /// own: all entries are racy. Returns the folder and that time. The change time does not count here: on a busy computer a
-    /// test's edit may fall into the next second, and the entry would not be racy any more.
+    /// A repository whose index (written by libgit2) holds `names`, every file's time an hour ahead (on a slow computer the
+    /// index can take many seconds): all entries are racy. Returns the folder and that time. The change time does not count here:
+    /// on a busy computer a test's edit may fall into the next second, and the entry would not be racy any more.
     fn racy_repository(name: &str, files: &[(&str, &str)]) -> (PathBuf, SystemTime) {
         let top = std::env::temp_dir().join(format!("simplegit-core-tests-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&top);
@@ -1813,7 +1813,7 @@ mod smudge_tests {
         repo.config().unwrap().set_bool("core.trustctime", false).unwrap();
         // (Git for Windows sets it for the whole computer, and the entries here are for the bytes as they are)
         repo.config().unwrap().set_bool("core.autocrlf", false).unwrap();
-        let ahead = SystemTime::now() + Duration::from_secs(10);
+        let ahead = SystemTime::now() + Duration::from_secs(3600);
         let mut index = repo.index().unwrap();
         for (file, text) in files {
             std::fs::create_dir_all(top.join(file).parent().unwrap()).unwrap();

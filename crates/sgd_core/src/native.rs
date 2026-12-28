@@ -856,8 +856,8 @@ impl<'a> ConversionRules<'a> {
         }
     }
 
-    /// What a `filter` attribute means: None when Git runs no driver for it (it has no command for the way in, or a
-    /// process, and is not required), else what the driver makes of the file.
+    /// What a `filter` attribute means: None when Git runs nothing for it on the way in, else what the driver makes of the
+    /// file.
     fn driver(&self, driver: &str) -> Option<Conversion> {
         if driver == crate::lfs::settings::FILTER {
             return Some(match crate::lfs::settings::foreign(self.config) {
@@ -865,10 +865,7 @@ impl<'a> ConversionRules<'a> {
                 Some(reason) => Conversion::Other(reason),
             });
         }
-        let configured = ["clean", "process", "required"]
-            .iter()
-            .any(|part| config_has(self.config, &format!("filter.{driver}.{part}")));
-        if !configured {
+        if !crate::filter_commands::counts_on_the_way_in(self.config, driver) {
             return None;
         }
         Some(Conversion::Other(format!("the filter \"{driver}\" converts it, which only Git applies")))
@@ -978,10 +975,17 @@ pub(crate) fn read_status_since(
 /// Whether the workspace status may leave the submodules' content out, as the command route does for the same
 /// checkout and configuration (`Git::can_leave_submodule_content`): no configuration sets a submodule ignore rule
 /// (`submodule.<name>.ignore`, `diff.ignoreSubmodules`, an `ignore` line of `.gitmodules` or of the worktree's own
-/// configuration) and no environment variable adds configuration. With a rule, Git's own answer is the whole status
+/// configuration) and no environment variable adds configuration. A `.gitmodules` that is not on the disk, as when it is outside
+/// a sparse checkout, counts as the index has it, else as HEAD has it. With a rule, Git's own answer is the whole status
 /// (its rule is applied there), so this one reports the whole status too (with its note). A command Git asks its own
 /// locations (the same answer for both routes); the built-in engine reads the configuration through libgit2.
-fn can_leave_submodule_content(git: &Git, location: &RepositoryLocation, config: &git2::Config) -> bool {
+fn can_leave_submodule_content(
+    git: &Git,
+    location: &RepositoryLocation,
+    repo: &Repository,
+    config: &git2::Config,
+    index: Option<&IndexFile>,
+) -> bool {
     if !git.is_native() {
         return git.can_leave_submodule_content(location);
     }
@@ -992,7 +996,32 @@ fn can_leave_submodule_content(git: &Git, location: &RepositoryLocation, config:
     }
     !config_sets_submodule_ignore(config)
         && !crate::submodules::sets_submodule_ignore(&worktree.join(".gitmodules"))
+        && !index.is_some_and(|index| recorded_ignore(repo, index, &worktree.join(".gitmodules")))
         && !crate::submodules::sets_submodule_ignore(&location.git_directory.join("config.worktree"))
+}
+
+/// Whether a `.gitmodules` that is not on the disk sets a rule where the repository has it. Asked with each status, so only as much
+/// is read as is needed: mostly there is no submodule.
+fn recorded_ignore(repo: &Repository, index: &IndexFile, file: &Path) -> bool {
+    const NAME: &str = ".gitmodules";
+    if !matches!(file.symlink_metadata(), Err(error) if crate::not_there::is_absent(&error)) {
+        return false;
+    }
+    let sets = |id: git2::Oid| {
+        // (one that cannot be read: the whole status is the careful answer)
+        repo.find_blob(id)
+            .map_or(true, |blob| crate::submodules::ignore_setting(&String::from_utf8_lossy(blob.content())))
+    };
+    let first = index.entries.partition_point(|entry| entry.path.as_bytes() < NAME.as_bytes());
+    if let Some(entry) = index.entries.get(first).filter(|entry| entry.path == NAME) {
+        // (in conflict: Git reads none)
+        return entry.stage == 0 && index.oid(entry).map_or(true, sets);
+    }
+    if !index.entries.iter().any(|entry| entry.mode == 0o160000) {
+        return false;
+    }
+    let head = repo.head().and_then(|head| head.peel_to_tree());
+    head.is_ok_and(|tree| tree.get_name(NAME).is_some_and(|entry| sets(entry.id())))
 }
 
 fn config_sets_submodule_ignore(config: &git2::Config) -> bool {
@@ -1216,7 +1245,8 @@ fn read_status_from(
         branch_state(repo, &config, unborn_ok, false, stop)?;
     // The workspace status leaves the submodules' content out where the command route does (what changed inside is read
     // apart, `Git::count_changes_inside`); inside a submodule (`Rows::Whole`) it is read.
-    let leave_content = rows == Rows::Workspace && can_leave_submodule_content(git, location, &config);
+    let leave_content =
+        rows == Rows::Workspace && can_leave_submodule_content(git, location, repo, &config, index.as_deref());
     let fold = config_bool(&config, "core.ignorecase").unwrap_or(false);
     let inputs = keep.then(|| {
         let (system, xdg) = git.standard_attribute_locations().map_or((None, None), |found| (found.system, found.xdg));
@@ -2176,9 +2206,10 @@ fn collect_changes(
         }
     }
     // (a word that Git does not know, with which it stops, leaves nothing out)
+    let ignores = OnceCell::new();
     let rule_of = |path: &str| {
-        let rule = ignored_submodules::rule_of(git, location, config, path);
-        rule.ok().flatten().unwrap_or(Ignore::None)
+        let ignores = ignores.get_or_init(|| ignored_submodules::rules(git, location, config));
+        ignores.as_ref().ok().and_then(|rules| rules.of(path.as_bytes()).ok().flatten()).unwrap_or(Ignore::None)
     };
     for (row, mut state) in submodules {
         if gone[row] {
@@ -2206,6 +2237,7 @@ fn collect_changes(
             &path,
             state,
             leave_content,
+            if leave_content { Ignore::None } else { rule_of(&path) },
             &mut change,
             head_tree.as_ref(),
             index,
@@ -2843,6 +2875,7 @@ fn describe_submodule(
     path: &str,
     state: git2::Status,
     leave_content: bool,
+    rule: Ignore,
     change: &mut Change,
     head_tree: Option<&git2::Tree<'_>>,
     index: Option<&IndexFile>,
@@ -2854,8 +2887,10 @@ fn describe_submodule(
         .find_submodule(path)
         .or_decline("a submodule is not declared in .gitmodules, so its state is Git's to read")?;
     // An ignore rule (`diff.ignoreSubmodules`, `submodule.<name>.ignore`, `ignore=` in .gitmodules) is not applied here:
-    // the row is shown with everything that changed in or about the submodule, and the status says so.
+    // the row is shown with everything that changed in or about the submodule, and the status says so. (`rule`: libgit2 reads
+    // `.gitmodules` on the disk only, the rule can stand in the index or in the last commit.)
     let ruled = config_sets_submodule_ignore(config)
+        || rule != Ignore::None
         || !matches!(submodule.ignore_rule(), git2::SubmoduleIgnore::Unspecified | git2::SubmoduleIgnore::None);
     if ruled {
         notes.push(format!(

@@ -120,6 +120,8 @@ pub enum CredentialsPlace {
     Choice { repository: String, fixed: bool, offered: bool },
     /// The repository is kept apart.
     Repository { repository: String },
+    /// Nowhere: the Git settings switch saved sign-ins off for the address. It is in memory for this repository alone.
+    NotSaved { repository: String },
 }
 
 impl CredentialsPlace {
@@ -127,9 +129,9 @@ impl CredentialsPlace {
     pub fn repository(&self) -> Option<&str> {
         match self {
             CredentialsPlace::Server => None,
-            CredentialsPlace::Choice { repository, .. } | CredentialsPlace::Repository { repository } => {
-                Some(repository)
-            }
+            CredentialsPlace::Choice { repository, .. }
+            | CredentialsPlace::Repository { repository }
+            | CredentialsPlace::NotSaved { repository } => Some(repository),
         }
     }
 }

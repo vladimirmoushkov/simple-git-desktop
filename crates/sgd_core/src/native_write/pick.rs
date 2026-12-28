@@ -622,7 +622,7 @@ impl<'a> Run<'a> {
             .map_err(|error| late(self, error))?;
             let text = format!(
                 "The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it \
-                 anyway, use:\n    git commit --allow-empty\nOtherwise, please use 'git cherry-pick --skip'\n\
+                 anyway, use:\n\n    git commit --allow-empty\n\nOtherwise, please use 'git cherry-pick --skip'\n\
                  On branch {}\nYou are currently cherry-picking commit {short}.\n  (all conflicts fixed: run \"git \
                  cherry-pick --continue\")\n  (use \"git cherry-pick --skip\" to skip this patch)\n  (use \"git \
                  cherry-pick --abort\" to cancel the cherry-pick operation)\n\nnothing to commit, working tree clean",

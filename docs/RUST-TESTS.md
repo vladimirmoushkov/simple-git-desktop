@@ -145,8 +145,8 @@ Not ported:
 | `Without_a_file_monitor_only_the_untracked_cache_is_turned_on` | `sgd_core/tests/speed_up.rs::without_a_file_monitor_on_linux_only_the_untracked_cache_is_turned_on`<br>`sgd_core/tests/speed_up.rs::without_a_file_monitor_on_old_git_only_the_untracked_cache_is_turned_on`<br>`sgd_core/tests/speed_up.rs::without_a_file_monitor_in_a_build_without_the_daemon_only_the_untracked_cache_is_turned_on` |
 | `On_a_network_drive_the_file_monitor_is_skipped_and_the_untracked_cache_follows_Gits_test` | `sgd_core/tests/speed_up.rs::on_a_network_drive_the_file_monitor_is_skipped_and_the_untracked_cache_follows_gits_test` |
 | `A_file_monitor_hook_the_user_configured_is_kept` | `sgd_core/tests/speed_up.rs::a_file_monitor_hook_the_user_configured_is_kept` |
-| `A_worktree_whose_file_monitor_runs_can_be_deleted` | `sgd_core/tests/speed_up.rs::a_worktree_whose_file_monitor_runs_can_be_deleted` |
-| `A_worktree_whose_file_monitor_runs_can_be_moved_and_its_daemon_is_stopped_first` | `sgd_core/tests/speed_up.rs::a_worktree_whose_file_monitor_runs_can_be_moved_and_its_daemon_is_stopped_first` |
+| `A_worktree_whose_file_monitor_runs_can_be_deleted` | `sgd_core/tests/native_file_monitor.rs::a_worktree_that_gits_file_monitor_watches_is_deleted_whole` |
+| `A_worktree_whose_file_monitor_runs_can_be_moved_and_its_daemon_is_stopped_first` | `sgd_core/tests/native_file_monitor.rs::a_worktree_that_gits_file_monitor_watches_is_moved_whole_and_git_sees_the_next_edit` |
 | `A_commit_that_waits_behind_a_speed_up_is_counted_until_the_speed_up_ends` | `sgd_core/tests/speed_up.rs::a_commit_that_waits_behind_a_speed_up_is_counted_until_the_speed_up_ends` |
 | `Stopping_a_file_monitor_that_does_not_run_is_quiet` | `sgd_core/tests/speed_up.rs::stopping_a_file_monitor_that_does_not_run_is_quiet` |
 

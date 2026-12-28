@@ -4,7 +4,7 @@
 mod common;
 mod submodule_fixture;
 
-use common::{Sandbox, run};
+use common::{Sandbox, run, run_input};
 use sgd_core::{Cancel, WatchJournal};
 use std::path::Path;
 use submodule_fixture::{changes_of, dirty, engines, open, superproject};
@@ -292,6 +292,13 @@ fn a_submodule_outside_follows_its_ignore_setting() {
             sandbox.write(sup, PATH, "own\n");
         }),
     ];
+    const OUTSIDE: &str = ".gitmodules, which is outside too";
+    const GONE: &str = ".gitmodules, which only the last commit has";
+    // (Git takes the marks off what is there whenever it writes the index with the sparse checkout in force)
+    let mark = |sup: &Path, paths: &[&str]| {
+        let arguments = ["-c", "core.sparseCheckout=false", "update-index", "--skip-worktree"];
+        run(sup, &[&arguments, paths].concat());
+    };
     let mut failures = Vec::new();
     let (mut listed, mut left_out) = (0, 0);
     for (number, (label, is_changed_inside, act)) in states.into_iter().enumerate() {
@@ -303,12 +310,22 @@ fn a_submodule_outside_follows_its_ignore_setting() {
         let location = open(&native, &sup);
         let declared = std::fs::read_to_string(sup.join(".gitmodules")).unwrap();
         for value in ["none", "untracked", "dirty", "all"] {
-            for place in ["submodule.libs/lib-a.ignore", "diff.ignoreSubmodules", ".gitmodules"] {
-                if place == ".gitmodules" {
+            for place in ["submodule.libs/lib-a.ignore", "diff.ignoreSubmodules", ".gitmodules", OUTSIDE, GONE] {
+                if place.starts_with(".gitmodules") {
                     let own = format!("path = libs/lib-a\n\tignore = {value}\n");
                     let text = declared.replacen("path = libs/lib-a\n", &own, 1);
                     assert_ne!(text, declared, "the fixture");
                     sandbox.write(&sup, ".gitmodules", &text);
+                    if place == OUTSIDE {
+                        run(&sup, &["add", ".gitmodules"]);
+                        mark(&sup, &[".gitmodules", PATH]);
+                        std::fs::remove_file(sup.join(".gitmodules")).unwrap();
+                    } else if place == GONE {
+                        run(&sup, &["add", ".gitmodules"]);
+                        run(&sup, &["commit", "-q", "-m", "a rule", ".gitmodules"]);
+                        run(&sup, &["rm", "-q", ".gitmodules"]);
+                        mark(&sup, &[PATH]);
+                    }
                 } else {
                     run(&sup, &["config", place, value]);
                 }
@@ -326,8 +343,17 @@ fn a_submodule_outside_follows_its_ignore_setting() {
                 if row.is_some_and(|row| row.worktree_code == 'M' && row.changed_inside != is_changed_inside) {
                     failures.push(format!("{label}, {place} = {value}: the content was not read: {row:?}"));
                 }
-                if place == ".gitmodules" {
+                if place.starts_with(".gitmodules") {
                     sandbox.write(&sup, ".gitmodules", &declared);
+                    if place == OUTSIDE {
+                        run(&sup, &["update-index", "--no-skip-worktree", ".gitmodules"]);
+                    } else if place == GONE {
+                        run(&sup, &["reset", "-q", "--soft", "HEAD~1"]);
+                    }
+                    if place != ".gitmodules" {
+                        run(&sup, &["add", ".gitmodules"]);
+                        mark(&sup, &[PATH]);
+                    }
                 } else {
                     run(&sup, &["config", "--unset", place]);
                 }
@@ -335,7 +361,42 @@ fn a_submodule_outside_follows_its_ignore_setting() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    assert!(listed > 30 && left_out > 20, "{listed} listed, {left_out} left out");
+    assert!(listed > 50 && left_out > 35, "{listed} listed, {left_out} left out");
+}
+
+/// A `.gitmodules` that is not on the disk counts as the index has it, but in conflict it sets no rule, whatever its sides say.
+#[test]
+fn a_gitmodules_in_conflict_sets_no_rule() {
+    let sandbox = Sandbox::new("native_submodule_modules_in_conflict");
+    let sup = superproject(&sandbox);
+    let declared = std::fs::read_to_string(sup.join(".gitmodules")).unwrap();
+    let text = declared.replace("\tpath = ", "\tignore = all\n\tpath = ");
+    assert_ne!(text, declared, "the fixture");
+    sandbox.write(&sup, ".gitmodules", &text);
+    run(&sup, &["add", ".gitmodules"]);
+    dirty(&sandbox, &sup);
+    std::fs::remove_file(sup.join(".gitmodules")).unwrap();
+    let (_, native) = engines(&sandbox, "");
+    let location = open(&native, &sup);
+    // (the submodule that moved: whether its content was read, whether the status names its rule, and its row)
+    let read = || {
+        let status = native.status(&location).unwrap();
+        let row = status.changes.iter().find(|change| change.path == "libs/lib-c").unwrap();
+        let ours = format!("{}{}", row.index_code, row.worktree_code);
+        let answer = run(&sup, &["--no-optional-locks", "status", "--porcelain=v2"]);
+        let line = answer.lines().find(|line| line.ends_with(" libs/lib-c"));
+        let git = line.and_then(|line| line.split(' ').nth(1)).map(str::to_string);
+        let is_named = status.notes.iter().any(|note| note.starts_with("libs/lib-c: a submodule ignore setting"));
+        (status.submodule_content, is_named, ours, git)
+    };
+    let moved = || ".M".to_string();
+    // (a rule: the row in full, with a note that Git may leave it out)
+    assert_eq!(read(), (true, true, moved(), None));
+    let id = run(&sup, &["rev-parse", ":.gitmodules"]).trim().to_string();
+    let sides = [1, 2, 3].map(|stage| format!("100644 {id} {stage}\t.gitmodules\n")).concat();
+    let none = "0".repeat(id.len());
+    run_input(&sup, &format!("0 {none}\t.gitmodules\n{sides}"), &["update-index", "--index-info"]);
+    assert_eq!(read(), (false, false, moved(), Some(moved())));
 }
 
 /// The same one level down: what changed in a submodule outside the sparse checkout of a submodule is a change inside that one,

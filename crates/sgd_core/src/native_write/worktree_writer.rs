@@ -2536,6 +2536,23 @@ fn most_workers(items: usize) -> usize {
     items.min(cpus).clamp(1, 8)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For a test: the threads that this thread asks for are not to be had.
+    static NO_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many workers this thread has started.
+    static STARTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn new_worker() -> std::thread::Builder {
+    let builder = std::thread::Builder::new();
+    #[cfg(test)]
+    if NO_THREADS.get() {
+        return builder.stack_size(1 << 60);
+    }
+    builder
+}
+
 /// How many workers the items that are left pay for, when `done` of them took `took` and a worker costs `price`.
 fn worth(left: usize, done: usize, took: Duration, price: Duration) -> usize {
     if took < ALONE || done == 0 {
@@ -2611,6 +2628,9 @@ pub(crate) fn parallel_sized<T: Sync, R: Send, S>(
 
 /// [`parallel_sized`] where the calling thread begins with what the caller has already (`lent`) and makes its own (`init`)
 /// only when the work looks as if it would pay for threads: they each need one, and its price is known only then.
+///
+/// A thread that is not to be had is done without: those that are there do its part, or the calling thread does. A panic
+/// of a worker goes on in the calling thread, as if there were one thread.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn parallel_lent<T: Sync, R: Send, S>(
     bytes: u64,
@@ -2670,7 +2690,7 @@ pub(crate) fn parallel_lent<T: Sync, R: Send, S>(
     // (a worker that has a large file keeps few others waiting behind it)
     let chunk = chunk.min((items.len() - first_left) / (workers * 4)).max(1);
     let next = AtomicUsize::new(first_left);
-    let run = |next: &AtomicUsize| -> Vec<(usize, R)> {
+    let run = |next: &AtomicUsize, tick: &dyn Fn()| -> Vec<(usize, R)> {
         let mut state = init();
         let mut done = Vec::new();
         loop {
@@ -2687,6 +2707,7 @@ pub(crate) fn parallel_lent<T: Sync, R: Send, S>(
                     break;
                 }
                 done.push((first + offset, work(&mut state, item)));
+                tick();
             }
         }
         done
@@ -2694,25 +2715,30 @@ pub(crate) fn parallel_lent<T: Sync, R: Send, S>(
     let caller = std::thread::current();
     let busy = AtomicUsize::new(workers);
     std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                scope.spawn(|| {
-                    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&next)));
-                    busy.fetch_sub(1, Ordering::SeqCst);
-                    caller.unpark();
-                    done.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                })
-            })
-            .collect();
+        let work_beside = || {
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&next, &|| {})));
+            busy.fetch_sub(1, Ordering::SeqCst);
+            caller.unpark();
+            done.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        };
+        let handles: Vec<_> = (0..workers).map_while(|_| new_worker().spawn_scoped(scope, work_beside).ok()).collect();
+        busy.fetch_sub(workers - handles.len(), Ordering::SeqCst);
+        #[cfg(test)]
+        STARTED.set(STARTED.get() + handles.len());
+        let mut answers = Vec::new();
+        if handles.is_empty() {
+            answers = run(&next, tick);
+        }
         while busy.load(Ordering::SeqCst) > 0 {
             std::thread::park_timeout(std::time::Duration::from_millis(50));
             tick();
         }
         tick();
         for handle in handles {
-            for (at, answer) in handle.join().expect("a worker does not panic") {
-                out[at] = Some(answer);
-            }
+            answers.extend(handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+        }
+        for (at, answer) in answers {
+            out[at] = Some(answer);
         }
     });
     out
@@ -3565,6 +3591,80 @@ mod in_place_tests {
             let (lent, made) = run(0, 90, Duration::from_millis(5));
             assert!((1..90).contains(&lent) && made > 2, "{lent} with what was lent, {made} made");
             assert_eq!(run(90 * 10 * 1024 * 1024, 90, Duration::from_millis(1)).0, 0);
+        }
+    }
+
+    /// The files of a move, large ones or slow ones, have as many workers as the sizes and the time say.
+    #[test]
+    fn slow_work_has_its_workers_by_size_and_time() {
+        let started = |run: &dyn Fn()| {
+            STARTED.set(0);
+            run();
+            STARTED.get()
+        };
+        let slow = |items: usize, one| {
+            let numbers: Vec<usize> = (0..items).collect();
+            let work = |_: &mut (), _: &usize| std::thread::sleep(one);
+            let sized = |bytes| {
+                started(&|| drop(parallel_sized(bytes, &numbers, &AtomicBool::new(false), || (), work, &|| {}, 32)))
+            };
+            [0, 3 * A_WORKERS_BYTES, 1 << 40].map(sized)
+        };
+        // (one that would work alone starts none)
+        let some = |workers: usize| if workers > 1 { workers } else { 0 };
+        let (most, three) = (some(most_workers(90)), some(most_workers(3)));
+        assert_eq!(slow(90, Duration::from_millis(5)), [most, three, most]);
+        // (the first is done alone)
+        let two = some(most_workers(2));
+        assert_eq!(slow(3, Duration::from_millis(5)), [two, three, three]);
+    }
+
+    /// Without a thread to be had every item is done all the same, by the calling thread, and a stop ends them.
+    #[test]
+    fn items_are_done_when_no_thread_is_to_be_had() {
+        NO_THREADS.set(true);
+        for (items, one) in [(200, Duration::ZERO), (1_000, Duration::ZERO), (150, Duration::from_millis(1))] {
+            let ticks = std::cell::Cell::new(0);
+            let numbers: Vec<usize> = (0..items).collect();
+            let own = std::thread::current().id();
+            let work = |_: &mut (), number: &usize| {
+                std::thread::sleep(one);
+                (*number, std::thread::current().id())
+            };
+            let expected: Vec<_> = (0..items).map(|number| Some((number, own))).collect();
+            let tick = || ticks.set(ticks.get() + 1);
+            // (known to be large, and found to be slow)
+            for bytes in [1 << 30, 0] {
+                ticks.set(0);
+                let answers = parallel_sized(bytes, &numbers, &AtomicBool::new(false), || (), work, &tick, 8);
+                assert_eq!(answers, expected);
+            }
+            assert!(ticks.get() >= items, "the progress is told after each");
+        }
+        let stop = AtomicBool::new(false);
+        let numbers: Vec<usize> = (0..1_000).collect();
+        let work = |_: &mut (), number: &usize| stop.store(*number == 40, Ordering::Relaxed);
+        let answers = parallel_sized(1 << 30, &numbers, &stop, || (), work, &|| {}, 8);
+        assert_eq!(answers.iter().flatten().count(), 41);
+        NO_THREADS.set(false);
+    }
+
+    /// What a worker's panic says is what the caller's says.
+    #[test]
+    fn a_panic_of_a_worker_keeps_its_words() {
+        let numbers: Vec<usize> = (0..400).collect();
+        for workers in [1, 4] {
+            set_workers(Some(workers));
+            let work = |_: &mut (), number: &usize| assert_ne!(*number, 300, "the words of the item");
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                parallel_chunked(&numbers, &AtomicBool::new(false), || (), work, &|| {}, 8)
+            }));
+            set_workers(None);
+            let panic = panic.unwrap_err();
+            assert!(
+                panic.downcast_ref::<String>().is_some_and(|text| text.contains("the words of the item")),
+                "{workers}"
+            );
         }
     }
 

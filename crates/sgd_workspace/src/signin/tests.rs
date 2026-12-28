@@ -1360,6 +1360,26 @@ fn the_box_for_this_repository_only() {
     );
 }
 
+/// Where the Git settings switch saved sign-ins off there is no box to save it: the dialog says why, and how long the sign-in
+/// is kept.
+#[test]
+fn a_sign_in_that_the_settings_keep_out_of_the_store_has_no_box() {
+    let mut prompt = credentials_prompt("https://git.example.com/r.git", Some("ann"), CredentialsReason::Rejected);
+    prompt.extras.place = CredentialsPlace::NotSaved { repository: prompt.url.clone() };
+    let mut dialog = cx_new_credentials(prompt.clone());
+    let said = "Your Git settings switch saved sign-ins off for this address (an empty credential.helper). Your sign-in is kept for this repository until the app closes.";
+    assert_eq!(dialog.not_saved_note(), Some(said));
+    assert!(!dialog.can_save() && !dialog.save() && !dialog.offers_only_here());
+    dialog.set_save(true);
+    dialog.set_only_here(true);
+    assert!(!dialog.save() && !dialog.only_here(), "nothing turns it on");
+    // (the other places, with a store and without one)
+    prompt.extras.place = CredentialsPlace::Server;
+    assert_eq!(cx_new_credentials(prompt.clone()).not_saved_note(), None);
+    let without = CredentialsDialog::new(prompt, false, OsFamily::Linux);
+    assert_eq!(without.not_saved_note(), Some("Your sign-in is kept until the app closes."));
+}
+
 /// "Replace" is said only where the saved sign-in is written over: not for another account, and not for this repository only.
 #[test]
 fn the_save_box_says_replace_only_where_it_does() {

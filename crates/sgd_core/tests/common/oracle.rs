@@ -285,7 +285,8 @@ pub fn line_blocker(directory: &Path, path: &str) -> Option<String> {
 }
 
 /// What Git's files and history say of a cherry-pick in progress: the commit it stopped on, the one being picked, the
-/// steps after it, the commits made since the start (oldest first), where it started, and whether `-x` is recorded.
+/// steps after it, the commits made since the start (oldest first), where it started, and its options: whether `-x` is
+/// recorded, the parent that a merge is compared with, and whether nothing is committed.
 pub struct Pick {
     pub pick_head: Option<String>,
     pub current: Option<Commit>,
@@ -293,6 +294,8 @@ pub struct Pick {
     pub applied: Vec<Commit>,
     pub original_head: Option<String>,
     pub record_origin: bool,
+    pub mainline: Option<u32>,
+    pub no_commit: bool,
 }
 
 /// None where no cherry-pick is in progress.
@@ -326,7 +329,12 @@ pub fn cherry_pick(directory: &Path) -> Option<Pick> {
     let said = |name: &str, words: &str| read(name).is_some_and(|text| text.contains(words));
     let record_origin =
         said("sequencer/opts", "record-origin = true") || said("MERGE_MSG", "(cherry picked from commit ");
-    Some(Pick { pick_head, current, remaining, applied, original_head, record_origin })
+    // (the options are kept as a file of settings)
+    let options = git.join("sequencer/opts").to_string_lossy().into_owned();
+    let option = |kind: &str, name: &str| line(directory, &["config", "--file", &options, kind, "--get", name]);
+    let mainline = option("--type=int", "options.mainline").map(|parent| parent.parse().expect("a parent's number"));
+    let no_commit = option("--type=bool", "options.no-commit").as_deref() == Some("true");
+    Some(Pick { pick_head, current, remaining, applied, original_head, record_origin, mainline, no_commit })
 }
 
 /// The object `name` leads to, None where Git finds none.

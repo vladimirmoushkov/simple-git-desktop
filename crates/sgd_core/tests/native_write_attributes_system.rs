@@ -19,6 +19,7 @@ fn a_filter_in_the_system_attributes_file_refuses_staging_and_switching() {
     let repo = sandbox.init("repo");
     run(&repo, &["config", "user.name", "Example"]);
     run(&repo, &["config", "user.email", "example@example.com"]);
+    run(&repo, &["config", "filter.own.clean", "cat"]);
     sandbox.write(&repo, "a.txt", "a\n");
     sandbox.commit(&repo, "first");
     run(&repo, &["switch", "--quiet", "-c", "big"]);

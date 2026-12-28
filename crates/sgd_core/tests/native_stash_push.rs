@@ -7,9 +7,12 @@
 mod common;
 #[path = "t5c_support/dump.rs"]
 mod dump;
+#[path = "common/git_does.rs"]
+mod git_does;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
+use git_does::{Plain, Writes as _};
 use sgd_core::{Cancel, Git, StashPushResult};
 use std::path::{Path, PathBuf};
 use support::*;
@@ -22,18 +25,18 @@ struct Sides {
     native_root: PathBuf,
 }
 
-fn oracle(time: i64) -> Git {
+fn oracle(time: i64) -> Plain {
     let mut variables = base_variables();
     variables.extend(dated(time));
-    Git::with_environment(common::git_executable(), variables)
+    Plain::with(variables)
 }
 
 /// The oracle and the engine with fixed dates and no names (Git then says `git stash`).
-fn oracle_dates_only(time: i64) -> Git {
+fn oracle_dates_only(time: i64) -> Plain {
     let mut variables = base_variables();
     variables.push(("GIT_AUTHOR_DATE".into(), format!("{time} +0000")));
     variables.push(("GIT_COMMITTER_DATE".into(), format!("{time} +0000")));
-    Git::with_environment(common::git_executable(), variables)
+    Plain::with(variables)
 }
 
 fn native_dates_only(time: i64) -> Git {

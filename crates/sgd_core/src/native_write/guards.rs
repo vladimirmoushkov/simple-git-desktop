@@ -4,13 +4,16 @@
 
 use super::checkout_guards::Change;
 use crate::Git;
-use crate::config_value;
+use crate::attribute_lines::AttributeLines;
 use crate::native::SMALL_WORKING_FILE_LIMIT;
-use crate::native_patch::attributes::{Attributes, IndexBlob, IndexBlobs, IndexFallback, ReadOrder, Sources};
+use crate::native_patch::attributes::{Attributes, IndexBlob, IndexBlobs, IndexFallback, ReadOrder, Setting, Sources};
+use crate::native_patch::convert;
 use crate::process::{Decline, git_error, unsupported_error};
 use crate::ref_store::own_names::OneBranch;
+use crate::{config_value, filter_commands};
 use anyhow::Result;
 use git2::{Config, ErrorCode, Index, ObjectType, Oid, Repository, RepositoryState};
+use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -519,22 +522,40 @@ pub(crate) fn undecided(operation: &str, decline: &Decline) -> anyhow::Error {
     )
 }
 
+enum Settings<'c> {
+    Own(Config),
+    /// Those of the step.
+    Of(&'c Config),
+}
+
+impl std::ops::Deref for Settings<'_> {
+    type Target = Config;
+
+    fn deref(&self) -> &Config {
+        match self {
+            Settings::Own(config) => config,
+            Settings::Of(config) => config,
+        }
+    }
+}
+
 /// One attribute reader for one operation, with the selected Git's system file and the XDG file, in the direction of
 /// the operation (see [`ReadOrder`]).
-pub(crate) struct FilterCheck {
+pub(crate) struct FilterCheck<'c> {
     attributes: Attributes,
+    settings: Settings<'c>,
     /// `filter=lfs` is no conversion that [`FilterCheck::named`] names: the caller does it.
     lfs_is_done: bool,
 }
 
-impl FilterCheck {
+impl<'c> FilterCheck<'c> {
     /// The same where the working copy of each of the `.gitattributes` files named is treated as absent (see
     /// `Attributes::with_unlinked`).
-    pub(crate) fn unlinked(self, paths: Vec<String>) -> FilterCheck {
+    pub(crate) fn unlinked(self, paths: Vec<String>) -> Self {
         FilterCheck { attributes: self.attributes.with_unlinked(paths), ..self }
     }
 
-    pub(crate) fn new(git: &Git, repo: &Repository, operation: &str, order: ReadOrder) -> Result<FilterCheck> {
+    pub(crate) fn new(git: &Git, repo: &Repository, operation: &str, order: ReadOrder) -> Result<Self> {
         let locations = git.standard_attribute_locations().map_err(|decline| undecided(operation, &decline))?;
         FilterCheck::with_files(repo, operation, locations.system, locations.xdg, order)
     }
@@ -546,48 +567,48 @@ impl FilterCheck {
         system: Option<PathBuf>,
         xdg: Option<PathBuf>,
         order: ReadOrder,
-    ) -> Result<FilterCheck> {
+    ) -> Result<Self> {
         let config = repo.config().and_then(|mut config| config.snapshot()).map_err(|e| super::fatal(&e))?;
-        FilterCheck::made(repo, &config, operation, system, xdg, order)
+        FilterCheck::made(repo, Settings::Own(config), operation, system, xdg, order)
     }
 
     /// [`FilterCheck::new`] with the settings the caller has read for this step (never from before a hook ran).
     pub(crate) fn with_settings(
         git: &Git,
         repo: &Repository,
-        settings: &Config,
+        settings: &'c Config,
         operation: &str,
         order: ReadOrder,
-    ) -> Result<FilterCheck> {
+    ) -> Result<Self> {
         let locations = git.standard_attribute_locations().map_err(|decline| undecided(operation, &decline))?;
-        FilterCheck::made(repo, settings, operation, locations.system, locations.xdg, order)
+        FilterCheck::made(repo, Settings::Of(settings), operation, locations.system, locations.xdg, order)
     }
 
     fn made(
         repo: &Repository,
-        settings: &Config,
+        settings: Settings<'c>,
         operation: &str,
         system: Option<PathBuf>,
         xdg: Option<PathBuf>,
         order: ReadOrder,
-    ) -> Result<FilterCheck> {
+    ) -> Result<Self> {
         let workdir = repo.workdir().ok_or_else(|| {
             unsupported_error(operation.to_string(), "the repository has no working folder".to_string())
         })?;
         let info = Some(repo.commondir().join("info").join("attributes"));
-        let sources = Sources::new(settings, system, xdg, info, workdir.to_path_buf(), IndexFallback::Use)
+        let sources = Sources::new(&settings, system, xdg, info, workdir.to_path_buf(), IndexFallback::Use)
             .map_err(|decline| undecided(operation, &decline))?
             .with_order(order);
-        Ok(FilterCheck { attributes: Attributes::new(sources), lfs_is_done: false })
+        Ok(FilterCheck { attributes: Attributes::new(sources), settings, lfs_is_done: false })
     }
 
-    /// The settings of `path`, read in this reader's direction.
+    /// The attributes of `path`, read in this reader's direction, without a filter that does nothing.
     pub(crate) fn resolve(
         &self,
         path: &str,
         index: &dyn IndexBlobs,
     ) -> Result<crate::native_patch::attributes::Resolved, Decline> {
-        self.attributes.resolve(path, index)
+        Ok(filter_commands::without_idle(&self.settings, self.attributes.resolve(path, index)?))
     }
 
     /// The rules for the files directly in `folder`.
@@ -602,7 +623,7 @@ impl FilterCheck {
     /// Whether Git would convert `path` in a way this engine does not apply: with a `filter` driver (Git LFS is the common case)
     /// or a `working-tree-encoding`. libgit2 writes such a file as it is in the repository.
     fn names_conversion(&self, path: &str, index: &dyn IndexBlobs) -> Result<bool, Decline> {
-        let resolved = self.attributes.resolve(path, index)?;
+        let resolved = self.resolve(path, index)?;
         let resolved = super::worktree_lfs::without_lfs(resolved, self.lfs_is_done).0;
         Ok(crate::native_patch::convert::unconverted(&resolved).is_some())
     }
@@ -773,22 +794,14 @@ pub(crate) fn refuse_filtered_switch(
     refuse_named(operation, &found)
 }
 
-/// For a switch: a `.gitattributes` the move changes whose old or new text names a `filter` or a
+/// For a switch: a `.gitattributes` the move changes whose old or new text gives a file a `filter` or a
 /// `working-tree-encoding` is refused, because it can change the meaning of paths the move does not write.
 pub fn refuse_attribute_files_naming_filters(repo: &Repository, operation: &str, changes: &[Change]) -> Result<()> {
-    // (Git LFS is built in: a file that names only its filter is no reason, unless the setting names another program)
-    let ours =
-        std::cell::LazyCell::new(|| repo.config().is_ok_and(|config| crate::lfs::settings::foreign(&config).is_none()));
+    let config = LazyCell::new(|| repo.config().ok());
     for change in changes.iter().filter(|change| change.path.ends_with(".gitattributes")) {
         for (id, _) in [change.old, change.new].into_iter().flatten() {
-            let named = repo.find_object(id, Some(ObjectType::Blob)).ok().and_then(|o| o.into_blob().ok()).is_some_and(
-                |blob| {
-                    let text = String::from_utf8_lossy(blob.content());
-                    (text.contains("filter") || text.contains("working-tree-encoding"))
-                        && !(*ours && crate::lfs::settings::names_only_lfs(blob.content()))
-                },
-            );
-            if named {
+            let blob = repo.find_object(id, Some(ObjectType::Blob)).ok().and_then(|object| object.into_blob().ok());
+            if blob.is_some_and(|blob| gives_a_conversion(blob.content(), &|| config.as_ref())) {
                 return Err(unsupported_error(
                     operation,
                     format!(
@@ -803,6 +816,22 @@ pub fn refuse_attribute_files_naming_filters(repo: &Repository, operation: &str,
     Ok(())
 }
 
+/// Whether a line of the attributes file `text` gives any file a filter that does something or an encoding. (Git LFS is built
+/// in: its filter is no reason, unless the settings name another program.)
+fn gives_a_conversion<'c>(text: &[u8], settings: &dyn Fn() -> Option<&'c Config>) -> bool {
+    let lines = AttributeLines::read(text, true, false);
+    let counts = |name: &str| match settings() {
+        Some(config) if name == crate::lfs::settings::FILTER => crate::lfs::settings::foreign(config).is_some(),
+        Some(config) => filter_commands::counts(config, name),
+        None => true,
+    };
+    let mentions = |word: &[u8]| text.windows(word.len()).any(|part| part == word);
+    // (how Git reads a file with a NUL is not followed)
+    text.contains(&0) && (mentions(b"filter") || mentions(b"working-tree-encoding"))
+        || lines.given("filter").any(|setting| matches!(setting, Setting::Value(name) if counts(name)))
+        || lines.given("working-tree-encoding").any(|setting| convert::encoding_of(setting.clone()).is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -814,6 +843,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("simplegit-guards-attrs-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let repo = Repository::init(folder.join("repo")).unwrap();
+        repo.config().unwrap().set_str("filter.other.clean", "cat").unwrap();
         let system = folder.join("system-attributes");
         let xdg = folder.join("xdg-attributes");
         std::fs::write(&system, "*.big filter=lfs\n\"my file.txt\" working-tree-encoding=utf-16\n").unwrap();

@@ -14,14 +14,6 @@ fn open(repo: &Path) -> (Git, RepositoryLocation) {
     (git, location)
 }
 
-/// As [`open`], over a command Git: the built-in engine refuses to apply this stash, by name.
-/// (command route: goes with it)
-fn open_on_the_route(repo: &Path) -> (sgd_core::Git, RepositoryLocation) {
-    let git = common::git();
-    let location = git.open(repo).expect("open");
-    (git, location)
-}
-
 fn status(repo: &Path) -> String {
     common::run(repo, &["status", "--porcelain=v1", "--untracked-files=all"])
 }
@@ -204,8 +196,8 @@ fn apply_restores_staged_and_unstaged_changes_and_keeps_the_stash() {
 }
 
 #[test]
-fn apply_without_the_staged_state_when_git_cannot_restore_the_index() {
-    let sandbox = Sandbox::new("apply_without_the_staged_state_when_git_cannot_restore_the_index");
+fn a_staged_change_over_a_change_in_head_is_refused_by_name_with_nothing_changed() {
+    let sandbox = Sandbox::new("a_staged_change_over_a_change_in_head_is_refused_by_name_with_nothing_changed");
     let repo = sandbox.init("repo");
     sandbox.write(&repo, "f.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
     sandbox.commit(&repo, "change");
@@ -213,18 +205,22 @@ fn apply_without_the_staged_state_when_git_cannot_restore_the_index() {
     sandbox.write(&repo, "f.txt", "ONE\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
     common::run(&repo, &["add", "f.txt"]);
     sandbox.write(&repo, "f.txt", "ONE\n2\n3\n4\n5\n6\n7\n8\nNINE\n10\n");
-    let (git, location) = open_on_the_route(&repo);
+    let (git, location) = open(&repo);
     assert!(git.stash(&location, Some("Staged line one"), true, &Cancel::new()).unwrap().created);
     // Line 4 changes in HEAD: the staged patch's context no longer matches, a three-way merge still applies cleanly.
     sandbox.write(&repo, "f.txt", "1\n2\n3\nFOUR\n5\n6\n7\n8\n9\n10\n");
     sandbox.commit(&repo, "Change line four");
     let stash = git.stashes(&location).unwrap().remove(0);
 
-    let result = git.apply_stash(&location, &stash, true, &Cancel::new()).unwrap();
-    assert_eq!((result.index_restored, result.has_conflicts(), result.dropped), (false, false, true));
-    assert_eq!(read(&repo.join("f.txt")), "ONE\n2\n3\nFOUR\n5\n6\n7\n8\nNINE\n10\n");
-    assert_eq!(status(&repo), " M f.txt\n");
-    assert!(git.stashes(&location).unwrap().is_empty());
+    // Whether Git brings the staged line back over that change is not certain to the built-in engine: it refuses by
+    // name, whether the stash is to be kept or deleted afterwards (`drop`), and nothing changes.
+    let before = (read(&repo.join("f.txt")), status(&repo));
+    for drop in [true, false] {
+        let refused = git.apply_stash(&location, &stash, drop, &Cancel::new()).unwrap_err();
+        assert!(refused.to_string().contains("is staged differently from the stash's base"), "{refused}");
+        assert_eq!((read(&repo.join("f.txt")), status(&repo)), before);
+        assert_eq!(git.stashes(&location).unwrap().len(), 1);
+    }
 }
 
 #[test]

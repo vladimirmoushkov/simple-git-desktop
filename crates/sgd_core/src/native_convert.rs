@@ -126,7 +126,7 @@ pub(super) fn action_for(
     config: &git2::Config,
     path: &str,
 ) -> Result<Inward, Decline> {
-    let mut resolved = attributes.resolve(path, index)?;
+    let mut resolved = crate::filter_commands::without_idle(config, attributes.resolve(path, index)?);
     let lfs = matches!(resolved.get("filter"), Setting::Value(filter) if filter == crate::lfs::settings::FILTER);
     if lfs {
         if let Some(reason) = crate::lfs::settings::foreign(config) {
@@ -174,7 +174,12 @@ pub(crate) fn unconverted(resolved: &super::attributes::Resolved) -> Option<Unco
 /// says, too, and UTF-8, the encoding in the repository: Git stores such a file as it is, valid or not. An empty text: the
 /// attribute stands without a value, and Git stops for such a file.
 pub(crate) fn encoding_outside(resolved: &super::attributes::Resolved) -> Option<String> {
-    match resolved.get("working-tree-encoding") {
+    encoding_of(resolved.get("working-tree-encoding"))
+}
+
+/// The same for one setting of the attribute.
+pub(crate) fn encoding_of(setting: Setting) -> Option<String> {
+    match setting {
         Setting::Set => Some(String::new()),
         Setting::Value(name) => Some(name).filter(|name| !["", "utf-8", "utf8"].contains(&&*name.to_ascii_lowercase())),
         Setting::Unset | Setting::Unspecified => None,

@@ -1,5 +1,5 @@
 //! Staging, unstaging and staging lines without a Git program (`sgd_core::native_write::staging`) against real Git as
-//! the oracle: the same action in two copies of a disposable repository, one by Git's command route and one by the
+//! the oracle: the same action in two copies of a disposable repository, one by the commands a person types and one by the
 //! built-in engine, then the index (entries, flags, stat data, resolve-undo, tree), the objects, the status and the
 //! working files are compared. Isolation as in `native_local_writes`: a private `HOME`, a private global
 //! configuration and `GIT_CONFIG_NOSYSTEM=1` for the engine and for every oracle process.
@@ -9,6 +9,8 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+#[path = "../common/git_does.rs"]
+mod git_does;
 #[path = "../native_write/rawindex.rs"]
 #[allow(dead_code)]
 mod rawindex;

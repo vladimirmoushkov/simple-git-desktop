@@ -476,6 +476,10 @@ fn an_extra_header_that_cannot_be_sent_is_refused_without_showing_it() {
     }
 }
 
+/// The name of the tests' own server, where a row does not depend on it. A server that listens on IPv4 only is asked under
+/// `localhost` too, but Windows tries IPv6 first and waits for that on every connection.
+const OWN_HOST: &str = if cfg!(windows) { "127.0.0.1" } else { "localhost" };
+
 /// Git asks a server whose certificate is not trusted only when `http.sslVerify` is off for its address: the engine
 /// refuses exactly those, by the setting's name.
 #[test]
@@ -502,22 +506,25 @@ fn the_certificate_check_is_off_where_git_has_it_off() {
         ("off for any host", "[http \"https://*:{port}\"]\nsslVerify = false\n", false),
         (
             "off for a user the address does not name",
-            "[http \"https://alice@localhost:{port}\"]\nsslVerify = false\n",
+            "[http \"https://alice@{host}:{port}\"]\nsslVerify = false\n",
             true,
         ),
     ];
     let mut failures = Vec::new();
     for (index, (name, settings, checked)) in cases.iter().enumerate() {
         let mut asked = Vec::new();
+        // (`*` stands for one part of a name, so not for a number address)
+        let host = if settings.contains('*') { "localhost" } else { OWN_HOST };
         for side in ["git", "ours"] {
             let arguments = ["--mode", "certswap", "--cert", &text(&cert), "--key", &text(&key)].map(String::from);
             let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
             let server: Server = harness::fixture(&format!("verify-{side}-{index}"), &arguments);
             let fill = |text: &str| {
                 let port = server.port.to_string();
-                text.replace("{server}", &format!("https://localhost:{port}")).replace("{port}", &port)
+                let text = text.replace("{server}", &format!("https://{host}:{port}"));
+                text.replace("{host}", host).replace("{port}", &port)
             };
-            let address = format!("https://localhost:{}/a.git", server.port);
+            let address = format!("https://{host}:{}/a.git", server.port);
             let work = repository(&scratch, &format!("{side}-{index}"), &address, &fill(settings));
             if side == "git" {
                 harness::try_git(&work, &["-c", "credential.helper=", "fetch"]);
@@ -555,7 +562,7 @@ fn the_variable_that_turns_the_check_off_counts_whatever_it_says() {
             )
         };
         let place = |side: &str, server: &Server| {
-            repository(&scratch, &format!("{side}-{index}"), &format!("https://localhost:{}/a.git", server.port), "")
+            repository(&scratch, &format!("{side}-{index}"), &format!("https://{OWN_HOST}:{}/a.git", server.port), "")
         };
         let server = fixture("git");
         let mut command = harness::oracle_command(&place("git", &server));
@@ -585,6 +592,7 @@ fn a_self_signed_certificate_is_shown_once_the_setting_for_it_is_gone() {
     let (cert, key) = harness::self_signed_certificate("http-self-signed");
     let (cert_text, key) = (cert.to_str().unwrap().replace('\\', "/"), key.to_str().unwrap());
     let server = harness::fixture("self-signed", &["--mode", "certswap", "--cert", &cert_text, "--key", key]);
+    // (by its name on every system, as people's servers are asked: Windows sends a name along and compares it)
     let address = format!("https://localhost:{}/a.git", server.port);
     let work = repository(&scratch, "work", &address, &format!("[http]\nsslCAInfo = \"{cert_text}\"\n"));
     let git = engine(&[]);

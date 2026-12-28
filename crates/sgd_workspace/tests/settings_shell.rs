@@ -34,9 +34,9 @@ use sgd_workspace::platform::{
 };
 use sgd_workspace::selectors::RepositoryItem;
 use sgd_workspace::settings::{
-    AppSettings, GitAuthentication, GitAuthenticationKind, GitIdentity, IdentitiesDialog, PathKeys, RecentRepository,
-    RepositoryPreferences, RepositorySettingsDialog, SettingsDialog, SettingsFeature, SettingsLocation, SettingsStore,
-    SpeedUpFeature, SpeedUpGit, WaitingWatch,
+    AppSettings, AuthenticationMode, GitAuthentication, GitAuthenticationKind, GitIdentity, IdentitiesDialog, PathKeys,
+    RecentRepository, RepositoryPreferences, RepositorySettingsDialog, SettingsDialog, SettingsFeature,
+    SettingsLocation, SettingsStore, SpeedUpFeature, SpeedUpGit, WaitingWatch,
 };
 use sgd_workspace::shell::{SettingsOptions, ShellOptions, ShellViewModel, TitleBarViewModel};
 use sgd_workspace::threading::ManualClock;
@@ -409,6 +409,12 @@ fn repository(sandbox: &Sandbox, name: &str) -> PathBuf {
     sandbox.repository(name, &[("README.md", &format!("# {name}\n"))])
 }
 
+/// The settings of the sandbox have an empty `credential.helper`, so that no test starts a real helper: saved sign-ins are off.
+/// They count in `repo` again, with a name that no program has.
+fn use_saved_sign_ins(repo: &Path) {
+    run(repo, &["config", "credential.helper", "no-such-helper"]);
+}
+
 /// A bare origin with main, and the repository that published it.
 fn published(sandbox: &Sandbox, name: &str) -> (PathBuf, PathBuf) {
     let source = repository(sandbox, name);
@@ -772,6 +778,7 @@ fn repository_settings_keep_a_sign_in_for_one_repository(cx: &mut TestAppContext
     let sandbox = Sandbox::new("repository-own-sign-in");
     let repo = repository(&sandbox, "apart");
     run(&repo, &["remote", "add", "origin", "https://ann@git.example.com/team/apart.git"]);
+    use_saved_sign_ins(&repo);
     let store = Arc::new(Entries::default());
     let entry = |path: &str| (format!("https://ann@git.example.com/team/{path}"), "ann".to_string());
     let saved = |path: &str| *store.saved.lock().unwrap() = vec![entry(path)];
@@ -792,12 +799,12 @@ fn repository_settings_keep_a_sign_in_for_one_repository(cx: &mut TestAppContext
     dialog.read_with(cx, |dialog, cx| {
         assert!(dialog.offers_own_sign_in(cx) && !dialog.own_sign_in() && !dialog.shows_forget_sign_in());
         assert_eq!(
-            dialog.own_sign_in_hint(),
+            dialog.own_sign_in_hint(cx),
             "It uses the sign-in saved for git.example.com, like your other repositories."
         );
     });
     dialog.update(cx, |dialog, cx| dialog.set_own_sign_in(true, cx));
-    let hint = dialog.read_with(cx, |dialog, _| dialog.own_sign_in_hint());
+    let hint = dialog.read_with(cx, |dialog, cx| dialog.own_sign_in_hint(cx));
     assert!(hint.starts_with("Kept in "), "{hint}");
     assert!(hint.contains(" for git.example.com/team/apart.git. "), "{hint}");
     assert!(hint.ends_with("large files on git.example.com use it. Other repositories don't."), "{hint}");
@@ -852,6 +859,100 @@ fn repository_settings_keep_a_sign_in_for_one_repository(cx: &mut TestAppContext
     assert!(!config().contains("useHttpPath = true"), "{}", config());
     assert!(store.saved.lock().unwrap().is_empty(), "{:?}", store.saved);
     assert_eq!(git.cli_attempts(), Vec::<String>::new());
+}
+
+/// Where the Git settings switch saved sign-ins off (an empty `credential.helper`), the page doesn't promise the server's saved
+/// sign-in, and says beside the two choices that count more that the sign-in saved for them is used all the same.
+#[gpui::test]
+fn repository_settings_say_which_saved_sign_in_counts_when_the_helpers_are_off(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("repository-helpers-off");
+    let repo = repository(&sandbox, "off");
+    run(&repo, &["remote", "add", "origin", "https://ann@git.example.com/team/off.git"]);
+    use_saved_sign_ins(&repo);
+    let store = Arc::new(Entries::default());
+    let git = Git::native(Vec::new());
+    git.set_credential_store(store.clone());
+    let rig = Rig::with_git(cx, git.clone(), |_| {});
+    rig.start(cx, None);
+    rig.open(cx, &repo);
+    let open = |cx: &mut TestAppContext| {
+        assert!(rig.execute(cx, repository_commands::REPOSITORY_SETTINGS));
+        let dialog = rig.dialog::<RepositorySettingsDialog>(cx);
+        assert!(pump(cx, |cx| dialog.read_with(cx, |dialog, _| dialog.is_ready() && !dialog.is_working())));
+        dialog
+    };
+    let choose = |cx: &mut TestAppContext, dialog: &Entity<RepositorySettingsDialog>, mode| {
+        let fields = dialog.read_with(cx, |dialog, _| dialog.authentication().clone());
+        fields.update(cx, |fields, cx| fields.set_mode(mode, cx));
+    };
+    let shown = |cx: &mut TestAppContext, dialog: &Entity<RepositorySettingsDialog>| {
+        dialog.read_with(cx, |dialog, cx| (dialog.account_hint(cx), dialog.own_sign_in_hint(cx)))
+    };
+    let automatic = |cx: &mut TestAppContext, dialog: &Entity<RepositorySettingsDialog>| {
+        dialog.read_with(cx, |dialog, cx| dialog.authentication().read(cx).mode_description())
+    };
+    const NO_PROMISE: &str =
+        "Uses your SSH configuration, your SSH agent and default keys. Asks when it needs something.";
+    let usual = (
+        "Stored as the user name in the remote URL. The app uses the sign-in saved for this account. No password is stored.",
+        "It uses the sign-in saved for git.example.com, like your other repositories.".to_string(),
+    );
+    let asks = (
+        "Stored as the user name in the remote URL. No password is stored.",
+        "Your Git settings switch saved sign-ins off for this address (an empty credential.helper), so the app asks for the sign-in and keeps it until it closes.".to_string(),
+    );
+
+    // The helpers are on: the same as ever, whatever is chosen.
+    let dialog = open(cx);
+    assert_eq!(shown(cx, &dialog), usual);
+    assert_eq!(automatic(cx, &dialog), AuthenticationMode::GIT_DEFAULTS.description);
+    choose(cx, &dialog, AuthenticationMode::HTTPS_GCM);
+    assert_eq!(shown(cx, &dialog), usual);
+    rig.cancel(cx, &dialog);
+
+    run(&repo, &["config", "credential.https://git.example.com.helper", ""]);
+    let dialog = open(cx);
+    assert_eq!(shown(cx, &dialog), asks, "a name in the address alone chooses nothing");
+    assert_eq!(automatic(cx, &dialog), NO_PROMISE);
+    choose(cx, &dialog, AuthenticationMode::HTTPS_GCM);
+    let (account, own) = shown(cx, &dialog);
+    assert!(
+        account.ends_with(
+            "The sign-in saved for this account is used here even when your Git settings switch saved sign-ins off (an empty credential.helper)."
+        ),
+        "{account}"
+    );
+    assert_eq!(own, "It uses the sign-in saved for the account above.");
+    assert_eq!(automatic(cx, &dialog), AuthenticationMode::HTTPS_GCM.description);
+    dialog.update(cx, |dialog, cx| dialog.set_own_sign_in(true, cx));
+    assert_eq!(shown(cx, &dialog).0, asks.0, "its own one counts then");
+    dialog.update(cx, |dialog, cx| dialog.set_own_sign_in(false, cx));
+    dialog.update(cx, |dialog, cx| dialog.set_account(" ", cx));
+    assert_eq!(shown(cx, &dialog), asks, "no account is named");
+    dialog.update(cx, |dialog, cx| dialog.set_own_sign_in(true, cx));
+    let (account, own) = shown(cx, &dialog);
+    assert_eq!(account, asks.0);
+    assert!(own.starts_with("Kept in "), "{own}");
+    assert!(
+        own.ends_with(
+            "It is used here even when your Git settings switch saved sign-ins off (an empty credential.helper)."
+        ),
+        "{own}"
+    );
+    // (another address, for which the settings were not read)
+    dialog.update(cx, |dialog, cx| {
+        dialog.set_own_sign_in(false, cx);
+        dialog.set_url("https://other.example.com/team/off.git", cx);
+    });
+    assert_eq!(shown(cx, &dialog).1, "It uses the sign-in saved for other.example.com, like your other repositories.");
+    choose(cx, &dialog, AuthenticationMode::GIT_DEFAULTS);
+    assert_eq!(automatic(cx, &dialog), AuthenticationMode::GIT_DEFAULTS.description);
+    dialog.update(cx, |dialog, cx| dialog.set_url("https://git.example.com/team/off.git", cx));
+    assert_eq!(automatic(cx, &dialog), NO_PROMISE);
+    dialog.update(cx, |dialog, cx| dialog.set_own_sign_in(true, cx));
+    assert_eq!(automatic(cx, &dialog), AuthenticationMode::GIT_DEFAULTS.description);
+    rig.cancel(cx, &dialog);
+    assert_eq!(store.reads.load(Ordering::SeqCst), 0, "the page asks the store nothing");
 }
 
 /// An address without encryption has no field for the account. The one it names, which a clone can have written, stays when

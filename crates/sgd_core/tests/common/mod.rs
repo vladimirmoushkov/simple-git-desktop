@@ -21,6 +21,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// `sgd-test-mirror://<sandbox folder>/remote.git` is the `remote.git` of that sandbox.
 pub const MIRROR: &str = "sgd-test-mirror://";
 
+/// Does this when it goes, so also when the test fails. A program that waits for a sign of the test gets it then: a scope
+/// waits for its threads, and they for that program. (The program itself has a limit too: a test can be killed.)
+pub struct AtTheEnd<F: FnMut()>(pub F);
+
+impl<F: FnMut()> Drop for AtTheEnd<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 struct Environment {
     root: PathBuf,
     git: PathBuf,

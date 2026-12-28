@@ -204,6 +204,7 @@ pub fn of_area(area: &str) -> Vec<Scene> {
                 "signin-credentials",
                 "signin-credentials-rejected",
                 "signin-credentials-only-here",
+                "signin-credentials-not-saved",
                 "signin-credentials-404",
                 "signin-credentials-other-account",
                 "signin-credentials-long",

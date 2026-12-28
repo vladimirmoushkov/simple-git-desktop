@@ -352,6 +352,23 @@ mod choice {
         assert_eq!(Rig::new(linux()).modes(), 4);
     }
 
+    /// The Clone dialog does not know the Git settings for the address: its sentence is true with an empty
+    /// `credential.helper` too.
+    #[test]
+    fn automatic_promises_no_saved_sign_in_where_the_settings_switch_them_off() {
+        let mut rig = Rig::new(linux());
+        let hint = |rig: &Rig| rig.form.field(rig.mode).hint.as_ref().map(ToString::to_string).unwrap_or_default();
+        let said = hint(&rig);
+        assert!(
+            said.contains("the sign-in saved for the server, unless your Git settings switch saved sign-ins off."),
+            "{said}"
+        );
+        rig.pick(GitAuthenticationKind::OpenSshAgent);
+        assert_eq!(hint(&rig), AuthenticationMode::OPEN_SSH_AGENT.description);
+        rig.pick(GitAuthenticationKind::GitDefaults);
+        assert_eq!(hint(&rig), said, "chosen again");
+    }
+
     #[test]
     fn a_mode_shows_the_fields_it_uses() {
         let mut rig = Rig::new(windows());

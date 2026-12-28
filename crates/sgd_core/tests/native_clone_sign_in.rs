@@ -26,6 +26,10 @@ macro_rules! gated {
     };
 }
 
+// (after the macro, which it uses)
+#[path = "native_clone_sign_in/helpers_off.rs"]
+mod helpers_off;
+
 /// A store in memory: (name, sign-in).
 #[derive(Debug, Default)]
 struct Store {

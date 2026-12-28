@@ -402,7 +402,7 @@ fn cancelling_kills_the_hook_and_everything_it_started() {
     install(
         &pair.native,
         "pre-commit",
-        &format!("i=0\nwhile true; do i=$((i+1)); echo $i > \"{}\"; sleep 0.2; done", forward(&beat)),
+        &format!("i=0\nwhile [ $i -lt 300 ]; do i=$((i+1)); echo $i > \"{}\"; sleep 0.2; done\nexit 1", forward(&beat)),
     );
     write(&pair.native, "k.txt", "k\n");
     git_ok(&pair.native, &["add", "k.txt"]);

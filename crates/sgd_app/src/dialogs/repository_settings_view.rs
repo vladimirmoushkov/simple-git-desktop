@@ -319,11 +319,7 @@ impl Render for RepositorySettingsView {
                 .child(target_label("HTTPS a_ccount", self.account.read(cx).focus_handle(cx), can_edit))
                 .child(self.account.clone())
                 .child(hint_line(
-                    if loading_accounts {
-                        "Reading GitHub accounts…"
-                    } else {
-                        "Stored as the user name in the remote URL. The app uses the sign-in saved for this account. No password is stored."
-                    },
+                    if loading_accounts { "Reading GitHub accounts…" } else { self.dialog.read(cx).account_hint(cx) },
                     false,
                     false,
                     &palette,
@@ -335,7 +331,7 @@ impl Render for RepositorySettingsView {
             (
                 dialog.offers_own_sign_in(cx),
                 dialog.own_sign_in(),
-                dialog.own_sign_in_hint(),
+                dialog.own_sign_in_hint(cx),
                 dialog.shows_forget_sign_in(),
             )
         };

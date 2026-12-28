@@ -7,9 +7,12 @@
 #![cfg(unix)]
 
 mod common;
+#[path = "common/git_does.rs"]
+mod git_does;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
+use git_does::{Plain, Writes as _};
 use sgd_core::native_write::{CommitRequest, commit, merge_cancelled_before_commit, partial_write};
 use sgd_core::{
     Cancel, CherryPickOptions, CherryPickResult, CherryPickStop, Git, GitError, NeedsPassphrase, SigningQuestion,
@@ -43,7 +46,10 @@ case "$SIGN_MODE" in
   silent) exit 1 ;;
   killed) kill -9 $$ ;;
   wait) sleep 300 & echo "$$ $!" > "$SIGN_LOG.pids"; mv "$SIGN_LOG.pids" "$SIGN_LOG.waiting"; wait ;;
-  gate) : > "$SIGN_LOG.waiting"; while [ ! -e "$SIGN_LOG.go" ]; do sleep 0.05; done ;;
+  gate)
+    : > "$SIGN_LOG.waiting"
+    n=0
+    while [ ! -e "$SIGN_LOG.go" ]; do n=$((n+1)); [ $n -le 1200 ] || exit 4; sleep 0.05; done ;;
 esac
 exec ssh-keygen "$@"
 "#;
@@ -224,6 +230,16 @@ impl Signing {
             text.replace(&folder.display().to_string(), "CHECKOUT")
         };
         (read("native", &self.pair.native), read("git", &self.pair.git))
+    }
+
+    /// The stand-in waits for this sign. The guard gives it at the latest at the end of the scope that it is made in.
+    fn go(&self) {
+        std::fs::write(self.sandbox.path("native.log.go"), "").unwrap();
+    }
+
+    fn goes_at_the_end(&self) -> common::AtTheEnd<impl FnMut()> {
+        let file = self.sandbox.path("native.log.go");
+        common::AtTheEnd(move || drop(std::fs::write(&file, "")))
     }
 
     fn waiting(&self) -> String {
@@ -660,11 +676,12 @@ fn a_change_made_while_the_program_waits_stops_the_commit() {
         write(d, "c.txt", "mine\n");
         git_ok(d, &["add", "c.txt"]);
         let after = std::thread::scope(|scope| {
+            let _go = signing.goes_at_the_end();
             let commit = scope.spawn(|| signing.ours(T0 + 8000, "mine", &Cancel::new()));
             signing.waiting();
             change(d);
             let after = snapshot(d);
-            std::fs::write(signing.sandbox.path("native.log.go"), "").unwrap();
+            signing.go();
             let error = commit.join().unwrap().expect_err(name).to_string();
             assert!(error.contains(says) && error.contains("Nothing was committed"), "{name}: {error}");
             after
@@ -771,8 +788,8 @@ fn a_signature_without_its_last_line_end_costs_no_line_of_the_message() {
     }
 }
 
-/// A stand-in for the pinentry: it waits for ever, or gives the passphrase once there is a file `answer`. It notes each
-/// time it is asked.
+/// A stand-in for the pinentry: it gives the passphrase once there is a file `answer`, and ends without one after a
+/// minute. It notes each time it is asked.
 const PINENTRY: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 echo "OK ready"
@@ -780,7 +797,8 @@ while read -r command rest; do
   case "$command" in
     GETPIN)
       echo "$$" >> "$here/asked"
-      while [ ! -e "$here/answer" ]; do sleep 0.05; done
+      n=0
+      while [ ! -e "$here/answer" ]; do n=$((n+1)); [ $n -le 1200 ] || exit 4; sleep 0.05; done
       echo "D open sesame"; echo OK ;;
     BYE) echo OK; exit 0 ;;
     *) echo OK ;;
@@ -820,6 +838,7 @@ fn a_cancel_ends_gpg_and_not_the_agent_it_started() {
     let asked = signing.sandbox.path("asked");
     let cancel = Cancel::new();
     let (gpg, started) = std::thread::scope(|scope| {
+        let _ends = common::AtTheEnd(|| cancel.cancel());
         let made = scope.spawn(|| signing.ours(T0 + 4300, "agent", &cancel));
         wait_for("the question", || asked.exists());
         let gpg = std::fs::read_to_string(signing.log("native").with_extension("log.gpg")).unwrap().trim().to_string();
@@ -941,7 +960,10 @@ case "$SIGN_MODE" in
   other) say; echo "signed, honestly" > "$out" ;;
   killed) say; whole > "$out"; kill -9 $$ ;;
   fails) say; whole > "$out"; exit 1 ;;
-  late) say; whole > "$out"; : > "$SIGN_LOG.waiting"; while [ ! -e "$SIGN_LOG.go" ]; do sleep 0.02; done ;;
+  late)
+    say; whole > "$out"; : > "$SIGN_LOG.waiting"
+    n=0
+    while [ ! -e "$SIGN_LOG.go" ]; do n=$((n+1)); [ $n -le 3000 ] || exit 4; sleep 0.02; done ;;
   whole) say; whole > "$out" ;;
 esac
 "#;
@@ -982,9 +1004,10 @@ fn without_a_whole_signature_there_is_no_commit_at_all() {
         let request = CommitRequest { message: "late".into(), default_identity: None };
         let cancel = Cancel::new();
         std::thread::scope(|scope| {
+            let _go = signing.goes_at_the_end();
             let made = scope.spawn(|| commit(&git, &signing.pair.location(), &request, &cancel));
             signing.waiting();
-            std::fs::write(signing.sandbox.path("native.log.go"), "").unwrap();
+            signing.go();
             cancel.cancel();
             assert!(is_cancelled(&made.join().unwrap().expect_err("cancelled")));
         });
@@ -1041,24 +1064,32 @@ fn for_a_squash(signing: &Signing) {
 }
 
 fn squash(git: &Git, d: &Path, progress: Option<&dyn Fn(sgd_core::Progress)>, cancel: &Cancel) -> anyhow::Result<()> {
-    let ids = git_ok(d, &["rev-list", "HEAD~2", "--max-count=2"]);
-    let ids: Vec<String> = ids.lines().map(str::to_string).collect();
+    let ids = to_squash(d);
     git.squash_commits_with(&location(d), "main", &head_id(d), &ids, "squashed\n\nboth", None, progress, cancel)
 }
 
-/// The squashed commit and the two that come after it are signed as the command route signs them (`commit-tree -S`): the same
+fn to_squash(d: &Path) -> Vec<String> {
+    git_ok(d, &["rev-list", "HEAD~2", "--max-count=2"]).lines().map(str::to_string).collect()
+}
+
+/// The squashed commit and the two that come after it are signed as Git signs them (`commit-tree -S`): the same
 /// ids. No lock is held while the program runs.
 #[test]
 fn a_squash_signs_every_commit_it_makes() {
     let signing = Signing::new("sign_squash").stand_in("");
     for_a_squash(&signing);
-    let oracle = Git::with_environment(common::git_executable(), {
-        let mut variables = base_variables();
-        variables.extend(signing.environment("git", T0 + 9500));
-        variables
-    });
-    oracle.locations().confirmed();
-    squash(&oracle, &signing.pair.git, None, &Cancel::new()).expect("Git's squash");
+    let mut variables = base_variables();
+    variables.extend(signing.environment("git", T0 + 9500));
+    let d = &signing.pair.git;
+    let squashed = Plain::with(variables).squash_commits(
+        &location(d),
+        "main",
+        &head_id(d),
+        &to_squash(d),
+        "squashed\n\nboth",
+        None,
+    );
+    squashed.expect("Git's squash");
     let phases = std::sync::Mutex::new(Vec::new());
     let report = |progress: sgd_core::Progress| phases.lock().unwrap().push((progress.phase, progress.can_cancel));
     squash(&signing.engine(T0 + 9500), &signing.pair.native, Some(&report), &Cancel::new()).expect("our squash");
@@ -1248,13 +1279,14 @@ fn a_squash_that_waits_can_be_cancelled_and_sees_a_moved_branch() {
     for_a_squash(&signing);
     let d = &signing.pair.native;
     let after = std::thread::scope(|scope| {
+        let _go = signing.goes_at_the_end();
         let made = scope.spawn(|| squash(&signing.engine(T0 + 9700), d, None, &Cancel::new()));
         signing.waiting();
         write(d, "later.txt", "later\n");
         git_ok(d, &["add", "later.txt"]);
         git_dated_ok(d, T0 + 9701, &["-c", "commit.gpgSign=false", "commit", "-q", "-m", "theirs"]);
         let after = snapshot(d);
-        std::fs::write(signing.sandbox.path("native.log.go"), "").unwrap();
+        signing.go();
         let error = made.join().unwrap().expect_err("moved").to_string();
         assert!(error.contains("changed"), "{error}");
         after
@@ -1519,11 +1551,12 @@ fn a_change_made_while_a_pick_waits_stops_it() {
         for_picks(&signing, false);
         let d = &signing.pair.native;
         let after = std::thread::scope(|scope| {
+            let _go = signing.goes_at_the_end();
             let made = scope.spawn(|| signing.pick(T0 + 5500, &["side"], &Cancel::new()));
             signing.waiting();
             change(d);
             let after = snapshot(d);
-            std::fs::write(signing.sandbox.path("native.log.go"), "").unwrap();
+            signing.go();
             let ours = made.join().unwrap().unwrap();
             assert!(ours.message.contains(says) && ours.message.contains("not made"), "{name}: {ours:?}");
             assert_eq!(ours.stop, Some(CherryPickStop::Other), "{name}");
@@ -1704,11 +1737,12 @@ fn a_change_made_while_a_merge_waits_stops_it() {
         for_picks(&signing, false);
         let d = signing.pair.native.clone();
         let after = std::thread::scope(|scope| {
+            let _go = signing.goes_at_the_end();
             let made = scope.spawn(|| signing.merge(T0 + 6400, &Cancel::new()));
             signing.waiting();
             change(&d);
             let after = snapshot(&d);
-            std::fs::write(signing.sandbox.path("native.log.go"), "").unwrap();
+            signing.go();
             let error = made.join().unwrap().unwrap_err().to_string();
             assert!(error.contains(says), "{name}: {error}");
             assert_eq!(error.contains("the merge is in progress"), name == "index", "{name}: {error}");

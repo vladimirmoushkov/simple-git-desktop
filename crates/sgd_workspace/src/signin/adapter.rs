@@ -64,11 +64,15 @@ fn credentials_prompt(need: &sgd_core::NeedsSignIn, reason: CredentialsReason) -
                 SignInPlace::Repository { repository } => {
                     CredentialsPlace::Repository { repository: repository.clone() }
                 }
+                SignInPlace::NotSaved { repository, .. } => {
+                    CredentialsPlace::NotSaved { repository: repository.clone() }
+                }
             },
             other_accounts: need.other_accounts.clone(),
             helper_note: need.helper_not_used.clone(),
             failure: need.failure.clone(),
-            in_a_clone: matches!(need.place, SignInPlace::Choice { .. }) || need.failure.is_some(),
+            in_a_clone: matches!(need.place, SignInPlace::Choice { .. } | SignInPlace::NotSaved { clone: true, .. })
+                || need.failure.is_some(),
             need: Some(EngineToken::new(need.clone())),
         },
     }

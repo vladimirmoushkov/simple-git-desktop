@@ -2,6 +2,7 @@
 //! The big ones are `#[ignore]` (run them with `--ignored`; the evidence run does).
 
 use crate::compare::*;
+use crate::git_does::Writes as _;
 use crate::support::*;
 use sgd_core::{Cancel, Change};
 use std::path::Path;

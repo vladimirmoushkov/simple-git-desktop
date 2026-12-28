@@ -11,6 +11,7 @@ mod support;
 use sgd_core::Cancel;
 use sgd_core::native_write::index_txn::IndexTxn;
 use sgd_core::native_write::refresh::{Refreshed, refresh_index};
+use sgd_core::native_write::worktree_writer::set_workers;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 use support::*;
@@ -269,6 +270,49 @@ fn a_switch_refreshes_the_index_as_git_does() {
         }
     }
 }
+
+/// Many files that three threads look at, some touched, edited or gone, with the troubles of the other tests among them.
+#[test]
+fn a_switch_with_many_files_refreshes_the_index_as_git_does() {
+    for racy in [false, true] {
+        let what = format!("many files, racy {racy}");
+        let name = |at: usize| format!("many/d{}/{at}.txt", at % 30);
+        let sb = Sandbox::new("refresh_many");
+        let pair = Pair::empty(&sb);
+        pair.both(|d| {
+            for at in 0..MANY {
+                write(d, &name(at), &format!("file {at}\n"));
+            }
+            two_branches(d);
+        });
+        std::thread::sleep(Duration::from_millis(1100));
+        pair.both(|d| {
+            disturb(d, true);
+            let old = SystemTime::now() - Duration::from_secs(1000);
+            for at in 0..MANY {
+                let file = d.join(name(at));
+                match at % 100 {
+                    7 => set_time(&file, old),
+                    31 => std::fs::write(&file, format!("FILE {at}\r\n")).unwrap(),
+                    57 => std::fs::remove_file(&file).unwrap(),
+                    _ => {}
+                }
+            }
+            index_time(d, racy);
+        });
+        std::thread::sleep(Duration::from_millis(1100));
+        set_workers(Some(3));
+        let done = switch(&what, &pair, "other");
+        set_workers(None);
+        assert!(done, "{what}: Git switches");
+        compare(&what, &pair.git, &pair.native);
+        let status = git_ok(&pair.native, &["status", "--porcelain", "--", "many"]);
+        let of = |mark: &str| status.lines().filter(|line| line.starts_with(mark)).count();
+        assert_eq!((of(" M"), of(" D")), (MANY / 100, MANY / 100), "{what}");
+    }
+}
+
+const MANY: usize = 2_500;
 
 /// A tracked file that lies beyond a link now and is newer than the index: the switch marks it, so that the next status reads it.
 /// Beside it one that nobody changed, which keeps its size.
@@ -574,6 +618,40 @@ fn a_clean_file_is_looked_at_once_and_not_read() {
     let done = refresh_index(&mut txn, &git, "test", moved).unwrap();
     assert_eq!(done, Refreshed { looked_at: 298, read: 3, renewed: 2 }, "two touched, one edited, one resized");
     assert!(txn.commit_if_changed().unwrap());
+}
+
+/// The index is the same, byte for byte, however many threads look at the files.
+#[test]
+fn the_number_of_threads_makes_no_difference_to_the_index() {
+    let sb = Sandbox::new("refresh_threads");
+    let workdir = many_files(&sb, MANY);
+    let now = SystemTime::now() - Duration::from_secs(50);
+    for at in (0..MANY).filter(|at| at % 9 == 0) {
+        let file = workdir.join(format!("d{}/{at}.txt", at % 7));
+        match at % 4 {
+            0 | 1 => set_time(&file, now),
+            2 => std::fs::write(&file, format!("FILE {at}\n")).unwrap(),
+            _ => std::fs::remove_file(&file).unwrap(),
+        }
+    }
+    let file = workdir.join(".git").join("index");
+    let (before, time) = (std::fs::read(&file).unwrap(), time_of(&file));
+    let git = native();
+    let mut first = None;
+    for workers in [Some(1), None, Some(2), Some(8), Some(3)] {
+        std::fs::write(&file, &before).unwrap();
+        set_time(&file, time);
+        set_workers(workers);
+        let mut txn = IndexTxn::begin(&workdir, "test").unwrap();
+        let done = refresh_index(&mut txn, &git, "test", ["d0/0.txt"]).unwrap();
+        assert!(txn.commit_if_changed().unwrap());
+        set_workers(None);
+        let found = (done, std::fs::read(&file).unwrap());
+        assert_eq!(found.0.looked_at, MANY - 1);
+        assert!(found.0.renewed > 100 && found.0.read > found.0.renewed, "{done:?}");
+        let first = first.get_or_insert_with(|| found.clone());
+        assert!(*first == found, "{workers:?} workers: {done:?}, with one {:?}", first.0);
+    }
 }
 
 /// A file that is edited after the refresh looked at it, with the size and the second its entry names: the entry must

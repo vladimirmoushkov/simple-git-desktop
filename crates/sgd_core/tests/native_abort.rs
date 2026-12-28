@@ -1474,26 +1474,6 @@ fn a_branch_without_a_commit_is_refused_by_name() {
     assert_eq!((worktree_files(native), index_bytes(native), git_files(native)), files);
 }
 
-/// The edition that starts Git has neither: its abort would not look at what was confirmed.
-#[test]
-fn the_git_edition_refuses_both_by_name() {
-    let sb = Sandbox::new("abort_merge_git_edition");
-    let pair = stopped_merge(&sb, &[], |_| {});
-    let native = &pair.native;
-    let start = whole(native);
-    let mut variables = base_variables();
-    variables.extend(dated(T0 + 40));
-    let git = sgd_core::Git::with_environment(common::git_executable(), variables);
-    git.locations().confirmed();
-    let counted = git.count_lost_with_merge(&location(native)).map(|_| ());
-    for outcome in [counted, git.abort_merge(&location(native), &["a.txt".into()], None, &Cancel::new()).map(|_| ())] {
-        let error = outcome.unwrap_err();
-        assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
-        assert!(error.to_string().contains("only the built-in engine"), "{error:#}");
-    }
-    assert_eq!(whole(native), start);
-}
-
 #[test]
 fn with_sha256_names() {
     common::again_with_sha256_names(&[]);

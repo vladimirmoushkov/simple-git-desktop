@@ -187,6 +187,7 @@ fn what_is_refused_is_refused_before_a_content_is_copied() {
     case.write(".gitattributes", rules.as_bytes());
     case.write("x.u16", b"x\0\n\0");
     case.assert_nothing_staged(&["a.bin", "x.u16"], &["x.u16", "working-tree-encoding"]);
+    run(&case.ours, &["config", "filter.other.clean", "cat"]);
     case.write("x.x", b"x\n");
     case.assert_nothing_staged(&["a.bin", "x.x"], &["x.x", "“other” filter"]);
     // the line ends of the pointer itself, as Git says it

@@ -98,6 +98,7 @@ const LOSSY: &[Place] = &[
     ("native.rs", "decode_text", 1, SHOWN),
     ("native.rs", "open", 1, OPENED),
     ("native.rs", "read_status_from", 1, OPENED),
+    ("native.rs", "recorded_ignore", 1, ASCII),
     ("native.rs", "same_path", 1, OPENED),
     ("native.rs", "text", 1, SHOWN),
     ("native.rs", "unfollowed_condition", 1, SHOWN),
@@ -176,12 +177,6 @@ const LOSSY: &[Place] = &[
     ("native_write/config_text.rs", "remove", 1, SHOWN),
     ("native_write/config_text.rs", "take_back_whole", 1, SHOWN),
     ("native_write/guards.rs", "folder_of", 1, SHOWN),
-    (
-        "native_write/guards.rs",
-        "refuse_attribute_files_naming_filters",
-        1,
-        "looked through for ASCII words; what is found is refused",
-    ),
     (
         "native_write/guards.rs",
         "unsupported_text_setting_of",

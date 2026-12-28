@@ -3,19 +3,22 @@
 
 #[path = "common/mod.rs"]
 mod common;
+#[path = "common/git_does.rs"]
+mod git_does;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
-use sgd_core::{Cancel, Git};
+use git_does::{Plain, Writes as _};
+use sgd_core::Cancel;
 use std::path::Path;
 use support::*;
 
 const BINARY: &str = "\u{0}\u{1}\u{2}binary\n\u{0}\u{3}\n";
 
-fn oracle(time: i64) -> Git {
+fn oracle(time: i64) -> Plain {
     let mut variables = base_variables();
     variables.extend(dated(time));
-    Git::with_environment(common::git_executable(), variables)
+    Plain::with(variables)
 }
 
 fn commit_all(d: &Path, time: i64, message: &str) {
@@ -348,10 +351,9 @@ fn a_staged_change_does_not_come_back_under_a_changed_file() {
                     _ => {}
                 });
                 let told = if changed == "text" {
-                    let git = oracle(T0 + 600);
-                    let at = git.open(&pair.git).unwrap();
-                    let entry = git.stashes(&at).unwrap().remove(0);
-                    let gits = git.apply_stash(&at, &entry, pop, &Cancel::new());
+                    let at = native().open(&pair.git).unwrap();
+                    let entry = native().stashes(&at).unwrap().remove(0);
+                    let gits = oracle(T0 + 600).apply_stash(&at, &entry, pop, &Cancel::new());
                     assert!(gits.is_err(), "{kind}: Git stops: {gits:?}");
                     refused(&pair, pop, "text")
                 } else {

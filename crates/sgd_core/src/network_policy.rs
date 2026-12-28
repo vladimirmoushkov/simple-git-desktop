@@ -10,6 +10,7 @@
 //! in `receive`, the proxy in `proxy`, and what a person allows no server to do in `protections`.
 
 mod authorities;
+pub(crate) mod helpers;
 pub(crate) mod protections;
 pub(crate) mod proxy;
 mod receive;
@@ -54,44 +55,6 @@ fn unreadable_configuration(error: git2::Error) -> anyhow::Error {
 /// fit it, each one that fits at least as closely as those before it. The last one counts.
 fn http_settings(config: &Config, url: &str, key: &str) -> Result<Vec<Setting>> {
     Ok(url_settings::fitting(config_value::settings(config, "http", key).refused()?, url))
-}
-
-/// The sentence about a credential helper that the Git settings name for `url` and that is not run here; None when they
-/// name none but those whose saved sign-ins are read. The value is named only when it is one plain word: it can be a piece
-/// of shell with a password in it, which is never shown.
-pub(crate) fn helper_not_used(config: &Config, url: &str) -> Option<String> {
-    let mut named: Vec<Vec<u8>> = Vec::new();
-    for setting in config_value::settings(config, "credential", "helper").refused().ok()? {
-        let value = setting.value.clone().unwrap_or_default();
-        // (every setting that fits counts, one after the other: an empty one empties the list)
-        if !url_settings::fitting(vec![setting], url).is_empty() {
-            if value.is_empty() {
-                named.clear();
-            } else {
-                named.push(value);
-            }
-        }
-    }
-    let first = named.into_iter().find(|value| !is_read_here(value))?;
-    let plain = (1..=40).contains(&first.len())
-        && first.iter().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
-    let name =
-        std::str::from_utf8(&first).ok().filter(|_| plain).map(|name| format!(" (\"{name}\")")).unwrap_or_default();
-    Some(format!(
-        "Your Git settings name a credential helper{name}. This app does not run credential helpers, so a sign-in saved \
-         there is not used."
-    ))
-}
-
-/// Whether the app reads what the helper `value` saves: Git Credential Manager, by its short name or as a program with its
-/// folder, which is how its own setup names it on macOS and Linux, and `wincred`, whose sign-ins are in Windows Credential
-/// Manager under the same names.
-fn is_read_here(value: &[u8]) -> bool {
-    let Ok(value) = std::str::from_utf8(value) else { return false };
-    let program = value.trim_start_matches('!').trim_matches(['"', '\'', ' ']);
-    let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
-    matches!(value, "manager" | "manager-core" | "wincred")
-        || matches!(name.strip_suffix(".exe").unwrap_or(name), "git-credential-manager" | "git-credential-manager-core")
 }
 
 /// Whether the last of the settings `credential.<address>.useHttpPath` (each as its address and value) that fit `url` is

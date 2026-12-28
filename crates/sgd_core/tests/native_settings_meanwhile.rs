@@ -104,11 +104,9 @@ const SETTINGS: [(&str, &str); 7] = [
     ("the branch's remote", "git config branch.side.remote elsewhere; git config checkout.defaultRemote elsewhere"),
     ("the mode of files", "git config core.fileMode false"),
     (
-        // (`.gitattributes` and `f.flt` stay: a switch that takes a file off the disk is refused when the file names a filter,
-        // or has one and its content has to be read to know whether it was changed)
         "a sparse checkout",
         "git config core.sparseCheckout true; mkdir -p \"$(git rev-parse --git-dir)/info\"; \
-         printf '/.gitattributes\\n/a.txt\\n/f.flt\\n' > \"$(git rev-parse --git-dir)/info/sparse-checkout\"",
+         printf '/a.txt\\n' > \"$(git rev-parse --git-dir)/info/sparse-checkout\"",
     ),
 ];
 

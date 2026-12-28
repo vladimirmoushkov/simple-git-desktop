@@ -1911,7 +1911,8 @@ case "$1" in
 -G) touch "$SEEN.asked"; sleep 1; echo "controlmaster no"; exit 0 ;;
 esac
 touch "$SEEN.started"
-while [ ! -e "$SEEN.asked" ]; do sleep 0.01; done
+n=0
+while [ ! -e "$SEEN.asked" ]; do n=$((n+1)); [ $n -le 6000 ] || exit 4; sleep 0.01; done
 answer=$("$SSH_ASKPASS" "(git@example.invalid) Password: ")
 echo "sent [$answer]" >> "$SEEN"
 sleep 60

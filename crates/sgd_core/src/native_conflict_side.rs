@@ -389,10 +389,10 @@ struct Cleaner<'a> {
     repo: &'a git2::Repository,
     conflicted: &'a Index,
     converter: Converter,
-    check: FilterCheck,
+    check: FilterCheck<'a>,
     /// The same with the working copy of the path taken read as absent, where that path is a `.gitattributes`: the copy
     /// that is about to be replaced then does not set the rules it is read by itself, the index's copy does.
-    before_checkout: Option<FilterCheck>,
+    before_checkout: Option<FilterCheck<'a>>,
 }
 
 impl<'a> Cleaner<'a> {
@@ -424,7 +424,7 @@ impl<'a> Cleaner<'a> {
         self.blob_by(self.before_checkout.as_ref().unwrap_or(&self.check), path, bytes)
     }
 
-    fn blob_by(&self, check: &FilterCheck, path: &str, bytes: Vec<u8>) -> Result<Oid> {
+    fn blob_by(&self, check: &FilterCheck<'_>, path: &str, bytes: Vec<u8>) -> Result<Oid> {
         let resolved = check.resolve(path, &self.view()).map_err(|decline| guards::undecided(OP, &decline))?;
         let plan = match self.converter.plan(&resolved) {
             Ok(plan) => plan,

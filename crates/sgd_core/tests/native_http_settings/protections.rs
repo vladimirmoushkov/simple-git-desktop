@@ -108,7 +108,7 @@ fn a_server_whose_key_is_pinned_is_not_asked() {
         (format!("[http \"{{server}}/a.git/info/\"]\npinnedPubkey = {wrong}\n"), ""),
         (format!("[http \"{{server}}/a.git/info/refs\"]\npinnedPubkey = {wrong}\n"), ""),
         (format!("[http \"{{server}}/b.git\"]\npinnedPubkey = {wrong}\n"), ""),
-        (format!("[http \"https://localhost:1/\"]\npinnedPubkey = {wrong}\n"), ""),
+        (format!("[http \"https://{OWN_HOST}:1/\"]\npinnedPubkey = {wrong}\n"), ""),
     ]
     .into_iter()
     .enumerate()
@@ -117,7 +117,7 @@ fn a_server_whose_key_is_pinned_is_not_asked() {
             &format!("pinned-{index}"),
             &["--mode", "certswap", "--cert", &text(&cert), "--key", &text(&key)],
         );
-        let address = format!("https://localhost:{}", server.port);
+        let address = format!("https://{OWN_HOST}:{}", server.port);
         let fill = |text: &str| text.replace("{server}", &address);
         let work = repository(&scratch, &format!("work-{index}"), &format!("{address}/a.git"), &fill(&settings));
         let trusted = format!("http.sslCAInfo={}", text(&cert));
@@ -159,7 +159,7 @@ fn an_older_tls_that_is_not_allowed_is_not_used() {
         &["--tls-cert", &text(&cert), "--tls-key", &text(&key), "--tls-version", "1.2"],
     );
     run_git(&scratch.work("first"), &["push", "-q", server.bare("a").to_str().unwrap(), "main"]);
-    let address = format!("https://localhost:{}", server.port);
+    let address = format!("https://{OWN_HOST}:{}", server.port);
     let fill = |text: &str| text.replace("{server}", &address);
     const OWN: &str = "http.{server}.sslVersion";
     const PLAIN: &str = "http.sslVersion";

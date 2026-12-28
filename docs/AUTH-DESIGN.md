@@ -18,7 +18,7 @@ The built-in engine runs no SSH client program, no Plink and no Git Credential M
 
 | Choice | How it runs |
 |---|---|
-| Automatic | The engine reads the user's SSH configuration, tries the SSH agent and the default keys, and uses the sign-in saved for the server. It asks when it needs something. |
+| Automatic | The engine reads the user's SSH configuration, tries the SSH agent and the default keys, and uses the sign-in saved for the server, unless the Git settings switch saved sign-ins off (an empty `credential.helper`). It asks when it needs something. |
 | HTTPS, account name | The remote's account name is the user name of the URL. The password or token is asked for once and can be saved in the system's credential store. |
 | SSH, private key file | Uses this key only. A passphrase is asked for if the key has one and kept in memory for the session. |
 | SSH, agent | Uses the keys of the running agent: the OpenSSH agent, Pageant on Windows, or the agent `SSH_AUTH_SOCK` names. A saved Pageant choice reads as this mode. |

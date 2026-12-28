@@ -107,18 +107,6 @@ pub(crate) fn leaves_pointers(git: &Git, config: &Config) -> bool {
         || config_value::flag(config, "lfs.skipdownloaderrors").is_ok_and(|value| value == Some(true))
 }
 
-/// Whether every filter a `.gitattributes` text names is Git LFS's.
-pub(crate) fn names_only_lfs(text: &[u8]) -> bool {
-    let has = |part: &[u8], word: &[u8]| part.windows(word.len()).any(|w| w == word);
-    text.split(|b| *b == b'\n').map(<[u8]>::trim_ascii).filter(|line| !line.starts_with(b"#")).all(|line| {
-        !has(line, b"working-tree-encoding")
-            && line
-                .split(|b| b.is_ascii_whitespace())
-                .filter(|word| has(word, b"filter"))
-                .all(|word| [&b"filter=lfs"[..], b"-filter", b"!filter"].contains(&word))
-    })
-}
-
 /// Whether `value` is git-lfs's own setting: `git-lfs clean -- %f`, `git lfs smudge --skip %f`, `git-lfs filter-process`,
 /// also with a path before the program. Anything a shell would act on makes it another program.
 fn runs_git_lfs(value: &str, command: &str) -> bool {

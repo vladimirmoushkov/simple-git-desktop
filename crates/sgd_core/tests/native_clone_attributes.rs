@@ -1,5 +1,5 @@
-//! The first checkout of a native clone and `.gitattributes` (recheck 2, finding 4): a file with a `filter` (Git LFS or
-//! a person's own) or a `working-tree-encoding` is written as it is stored and named in the notice that goes with the
+//! The first checkout of a native clone and `.gitattributes` (recheck 2, finding 4): a file of Git LFS or with a
+//! `working-tree-encoding` is written as it is stored and named in the notice that goes with the
 //! success; every other file holds the bytes Git writes, also where libgit2 reads the attributes wrongly (a quoted
 //! pattern). The installed Git makes the same clone as the oracle.
 
@@ -46,7 +46,7 @@ fn remote_with_attributes(sandbox: &Sandbox) -> PathBuf {
         &seed,
         ".gitattributes",
         "*.crlf text eol=crlf\n\"quoted name.txt\" text eol=crlf\nid.txt ident\n*.lfs filter=lfs diff=lfs merge=lfs -text\n\
-         *.enc working-tree-encoding=UTF-16\n*.dat filter=mine\n",
+         *.enc working-tree-encoding=UTF-16\n*.dat filter=mine text eol=crlf\n",
     );
     // Only the attributes file is added: `git add -A` would read every file whose stat data no longer matches the index
     // again (a file written in the same clock tick as the index, or touched by a scanner) and, with the encoding now set,
@@ -93,7 +93,7 @@ fn a_clone_writes_git_bytes_and_names_what_it_left_as_stored() {
     assert!(location.worktree_path.is_some());
 
     // every file that is not named holds Git's bytes
-    let named = ["note.enc", "big.lfs", "mine.dat"];
+    let named = ["note.enc", "big.lfs"];
     assert_eq!(files(&ours), files(&oracle));
     for file in files(&ours) {
         if named.contains(&file.as_str()) {
@@ -106,18 +106,19 @@ fn a_clone_writes_git_bytes_and_names_what_it_left_as_stored() {
     assert_eq!(std::fs::read(ours.join("a.crlf")).unwrap(), b"one\r\ntwo\r\n");
     assert_eq!(std::fs::read(ours.join("quoted name.txt")).unwrap(), b"q1\r\nq2\r\n");
     assert!(std::fs::read_to_string(ours.join("id.txt")).unwrap().starts_with("$Id: "), "ident is expanded");
-    // what is named is stored as it is: the pointer for Git LFS, the bytes of the other two
+    // the settings have no command for the filter of this one, so it is a file like any other
+    // (with a command: `native_clone_writer`, `the_attributes_of_the_tree_decide_the_bytes`)
+    assert_eq!(std::fs::read(ours.join("mine.dat")).unwrap(), b"m\r\n");
+    // what is named is stored as it is: the pointer for Git LFS, the bytes of the other
     assert!(std::fs::read_to_string(ours.join("big.lfs")).unwrap().starts_with("version https://git-lfs.github.com/"));
     assert_eq!(std::fs::read(ours.join("note.enc")).unwrap(), b"hello\n");
-    assert_eq!(std::fs::read(ours.join("mine.dat")).unwrap(), b"m\n");
     // Git, with the same stored bytes, shows the clone as clean
     assert_eq!(run_with(&skip, &ours, &["status", "--porcelain"]), "");
 
     let all = notes.join("\n");
     assert!(all.contains("big.lfs") && all.contains("Git LFS") && all.contains("not downloaded"), "{all}");
     assert!(all.contains("note.enc") && all.contains("working-tree-encoding"), "{all}");
-    assert!(all.contains("mine.dat") && all.contains("filter"), "{all}");
-    for plain in ["a.crlf", "quoted name.txt", "id.txt", "plain.txt"] {
+    for plain in ["a.crlf", "quoted name.txt", "id.txt", "plain.txt", "mine.dat"] {
         assert!(!all.contains(plain), "{plain} is not named: {all}");
     }
 }

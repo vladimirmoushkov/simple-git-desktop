@@ -346,8 +346,6 @@ pub(crate) struct Link<'a> {
     state: LinkState,
     /// The waits for the server on this thread ask for this operation.
     waits: crate::network_wait::Waits,
-    /// See `network_policy::helper_not_used`.
-    helper_note: Option<String>,
 }
 
 /// The pieces of an SSH address.
@@ -574,7 +572,6 @@ impl<'a> Link<'a> {
             profile,
             state: LinkState::default(),
             waits,
-            helper_note: crate::network_policy::helper_not_used(config, url),
         };
         let folder = crate::network_policy::local_path(url);
         if let Some(folder) = &folder {
@@ -608,6 +605,8 @@ impl<'a> Link<'a> {
             link.host = parsed.host.clone();
             link.port = parsed.port.or(parsed.default_port()).unwrap_or(0);
         }
+        // (until a repository says more: [`Link::signs_in_for`])
+        link.state.scope.replace(Scope::of_nothing(config)?);
         if let Some(profile) = link.profile {
             link.check_profile(profile, url)?;
         }
@@ -653,6 +652,8 @@ impl<'a> Link<'a> {
 
     /// What the repository says about the sign-ins of this connection's server.
     pub(crate) fn signs_in_for(&self, scope: Scope) {
+        let is_set = self.profile.is_some_and(|profile| profile.kind == GitAuthenticationKind::HttpsGcm);
+        self.network().note_account(&scope, service_of(&self.connect_url).and_then(|(_, user)| user), is_set);
         *self.state.scope.borrow_mut() = scope;
     }
 
@@ -664,7 +665,8 @@ impl<'a> Link<'a> {
 
     /// Where the answer to a question about `url` goes, outside a clone.
     fn usual_place(&self, url: &str) -> SignInPlace {
-        self.state.scope.borrow().place(url)
+        let user = self.state.address_user.borrow();
+        self.network().place_in(&self.state.scope.borrow(), url, user.as_deref(), self.state.persons_clone.get())
     }
 
     /// What a question of a clone about `url` says beside the reason. `sent`: the account that was just refused with 404 or
@@ -672,6 +674,9 @@ impl<'a> Link<'a> {
     fn clone_question(&self, mut need: NeedsSignIn, url: &str, sent: Option<&str>) -> NeedsSignIn {
         let key = self.state.scope.borrow().at(url).keys.into_iter().next();
         let Some(repository) = key.filter(|_| self.state.persons_clone.get()) else { return need };
+        if matches!(need.place, SignInPlace::NotSaved { .. }) {
+            return need;
+        }
         let mut fixed = false;
         if !need.username_locked
             && let Some((service, _)) = service_of(url)
@@ -686,7 +691,7 @@ impl<'a> Link<'a> {
         }
         need.place = SignInPlace::Choice { repository, fixed, offered: self.network().has_a_store() };
         if need.reason == SignInReason::NothingStored {
-            need.helper_not_used = self.helper_note.clone();
+            need.helper_not_used = self.state.scope.borrow().helpers.not_used(url);
         }
         need
     }
@@ -825,10 +830,16 @@ impl<'a> Link<'a> {
         ssh_methods(self.profile, self.ssh.as_ref(), self.home.as_deref())
     }
 
+    /// Whether the store holds `sent` for this connection.
+    fn is_saved(&self, url: &str, sent: &StoredCredential) -> bool {
+        let user = self.state.address_user.borrow();
+        self.network().is_saved_in(&self.state.scope.borrow(), url, user.as_deref(), sent)
+    }
+
     /// Whether the sign-in sent last (and refused) is one the system's store holds.
     fn refused_one_is_saved(&self, url: &str) -> bool {
         let last = self.state.tried_http.borrow().last().cloned();
-        last.is_some_and(|credential| self.network().is_saved_in(&self.state.scope.borrow(), url, &credential))
+        last.is_some_and(|credential| self.is_saved(url, &credential))
     }
 
     fn http_credentials(&self, url: &str, username: Option<&str>, allowed: CredentialType) -> Result<Cred, GitError> {
@@ -852,6 +863,9 @@ impl<'a> Link<'a> {
         *self.state.current_url.borrow_mut() = Some(anonymize_url(url));
         if let Some(name) = username.filter(|name| !name.is_empty()) {
             *self.state.address_user.borrow_mut() = Some(name.to_string());
+        }
+        if let Err(unreadable) = self.network().is_store_off(&self.state.scope.borrow(), url, username) {
+            return Err(self.fail(unreadable, "a credential helper setting can't be read"));
         }
         let needs = |reason: SignInReason, username: Option<String>| NeedsSignIn {
             url: anonymize_url(url),
@@ -1482,7 +1496,7 @@ impl<'a> Link<'a> {
     fn other_account_question(&self, status: u16, sent: &StoredCredential, failure: String) -> anyhow::Error {
         let url = self.state.current_url.borrow().clone().unwrap_or_else(|| self.display_url.clone());
         let need = NeedsSignIn {
-            saved_refused: self.network().is_saved_in(&self.state.scope.borrow(), &url, sent),
+            saved_refused: self.is_saved(&url, sent),
             host: self.host.clone(),
             username: Some(sent.username.clone()),
             username_locked: self.state.address_user.borrow().is_some(),
@@ -1490,7 +1504,7 @@ impl<'a> Link<'a> {
             password_allowed: true,
             large_files: None,
             header_kept_back: None,
-            place: SignInPlace::Server,
+            place: self.usual_place(&url),
             other_accounts: Vec::new(),
             helper_not_used: None,
             failure: Some(failure),
@@ -2171,7 +2185,7 @@ mod tests {
             let connect = || {
                 let link = Link::new(&git, &config, typed, None, &cancel).unwrap();
                 let key = crate::network_sign_in_scope::repository_key(typed).unwrap();
-                link.signs_in_for(Scope { keys: vec![key], exclusive, preferred: None });
+                link.signs_in_for(Scope { keys: vec![key], exclusive, ..Scope::default() });
                 if clones {
                     link.is_the_persons_clone(false);
                 }
@@ -2191,6 +2205,30 @@ mod tests {
             let link = connect();
             assert!(link.http_credentials(now, None, basic).is_ok(), "asked again and again");
             assert_eq!(link.state.tried_http.borrow()[0].username, "bob");
+        }
+    }
+
+    /// Where the helpers are off the store is not asked, also on a connection that no repository has said anything about.
+    #[test]
+    fn a_connection_without_a_repository_follows_the_helpers_too() {
+        let url = "https://example.test/r.git";
+        let git = engine();
+        git.set_session_credential(url, "ann", "typed-for-the-server");
+        let cancel = Cancel::new();
+        let sandbox = crate::index_tests::common::Sandbox::new("conn_helpers");
+        let repo = sandbox.init("repo");
+        for off in [false, true] {
+            if off {
+                crate::index_tests::common::run(&repo, &["config", "credential.helper", ""]);
+            }
+            let config = git2::Repository::open(&repo).unwrap().config().unwrap().snapshot().unwrap();
+            let link = Link::new(&git, &config, url, None, &cancel).unwrap();
+            let answer = link.http_credentials(url, None, CredentialType::USER_PASS_PLAINTEXT);
+            assert_eq!(answer.is_err(), off);
+            if off {
+                let need = typed_sign_in(&link);
+                assert!(matches!(&need.place, SignInPlace::NotSaved { clone: false, .. }), "{:?}", need.place);
+            }
         }
     }
 

@@ -823,6 +823,8 @@ impl MergeAttributes<'_> {
         match (&self.reader, std::str::from_utf8(path)) {
             (Some(Ok(reader)), Ok(path)) => {
                 let found = reader.resolve(path, &NoIndex).map_err(|decline| decline.reason().to_string())?;
+                let config = self.repo.config().map_err(|error| crate::config_value::said(&error))?;
+                let found = crate::filter_commands::without_idle(&config, found);
                 Ok(FileAttributes {
                     merge: found.get("merge"),
                     marker_size: found.get("conflict-marker-size") != Setting::Unspecified,

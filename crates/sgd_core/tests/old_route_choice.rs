@@ -1,10 +1,10 @@
-//! Goes with the command route: these tests need the old mixed mode, a command Git whose reads go in-process. That mode
-//! declines in a process where the built-in engine has run, so they stand in a program of their own.
+//! Goes with the command route: these tests are about that route, or need the old mixed mode, a command Git whose reads go
+//! in-process. That mode declines in a process where the built-in engine has run, so they stand in a program of their own.
 
 mod common;
 
 use common::{Sandbox, run};
-use sgd_core::{Git, ReadOptions, ReadRoute, RepositoryStatus};
+use sgd_core::{Cancel, Git, ReadOptions, ReadRoute, RepositoryStatus};
 use std::path::Path;
 
 fn describe(status: &RepositoryStatus) -> String {
@@ -88,4 +88,33 @@ fn replace_references_leave_the_stash_list_to_git() {
     let location = git.open(&repo).unwrap();
     assert_eq!(git.stashes(&location).unwrap().len(), 1);
     assert_eq!(git.last_route("stash"), Some("command"));
+}
+
+/// The abort of a merge that says what is lost with it: the edition that starts Git has neither the count nor the abort, for
+/// that would not look at what was confirmed.
+#[test]
+fn a_merge_is_not_counted_or_aborted_by_name() {
+    let sandbox = Sandbox::new("old_route_abort_merge");
+    let repo = sandbox.init("repo");
+    sandbox.write(&repo, "a.txt", "base\n");
+    sandbox.commit(&repo, "base");
+    run(&repo, &["switch", "-q", "-c", "side"]);
+    sandbox.write(&repo, "a.txt", "side\n");
+    sandbox.commit(&repo, "side");
+    run(&repo, &["switch", "-q", "main"]);
+    sandbox.write(&repo, "a.txt", "main\n");
+    sandbox.commit(&repo, "main");
+    let merge = common::command().current_dir(&repo).args(["merge", "-q", "side"]).output().expect("start git");
+    assert_eq!(merge.status.code(), Some(1), "fixture: a conflict");
+    let files =
+        || ["a.txt", ".git/index", ".git/MERGE_HEAD", ".git/HEAD"].map(|name| std::fs::read(repo.join(name)).unwrap());
+    let (git, start) = (common::git(), files());
+    let location = git.open(&repo).expect("open");
+    let counted = git.count_lost_with_merge(&location).map(drop);
+    for outcome in [counted, git.abort_merge(&location, &["a.txt".into()], None, &Cancel::new()).map(drop)] {
+        let error = outcome.unwrap_err();
+        assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
+        assert!(error.to_string().contains("only the built-in engine"), "{error:#}");
+    }
+    assert_eq!(files(), start);
 }

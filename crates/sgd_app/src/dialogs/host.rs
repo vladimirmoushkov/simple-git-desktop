@@ -981,6 +981,56 @@ mod tests {
         assert!(secret.is_empty());
     }
 
+    /// Where the Git settings switch saved sign-ins off, the boxes are not there, for the keyboard neither, and the dialog
+    /// says why.
+    #[sgd_selfcheck_macros::view_test]
+    fn a_sign_in_that_is_not_saved_has_no_box_on_the_way_of_the_tab_key(cx: &mut TestAppContext) {
+        use sgd_workspace::signin::CredentialsPlace;
+        let repository = || "https://github.com/example/orchard.git".to_string();
+        let mut walks = Vec::new();
+        for (place, boxes) in [
+            (
+                CredentialsPlace::Choice { repository: repository(), fixed: false, offered: true },
+                vec!["Save in", "For this repository only"],
+            ),
+            (CredentialsPlace::NotSaved { repository: repository() }, Vec::new()),
+        ] {
+            let mut f = fixture(cx);
+            let not_saved = matches!(place, CredentialsPlace::NotSaved { .. });
+            let (_, _completion) = show_signin(&mut f, move || {
+                let mut prompt = github_credentials().prompt().clone();
+                prompt.extras.place = place;
+                sgd_workspace::signin::CredentialsDialog::new(prompt, true, sgd_workspace::platform::OsInfo::current())
+            });
+            let tree = A11yTree::of(f.cx);
+            let window = tree.expect(Role::Dialog, "Sign in to github.com");
+            let inside = tree.descendants(window);
+            let ticks: Vec<&str> =
+                inside.iter().filter(|node| node.is(Role::CheckBox)).map(|node| node.name()).collect();
+            assert_eq!(ticks.len(), boxes.len(), "{ticks:?}");
+            assert!(ticks.iter().zip(&boxes).all(|(tick, wanted)| tick.starts_with(wanted)), "{ticks:?}");
+            let said = "Your Git settings switch saved sign-ins off for this address (an empty credential.helper).";
+            assert_eq!(inside.iter().any(|node| node.name().starts_with(said)), not_saved);
+            // Once around with the Tab key.
+            let mut walk = Vec::new();
+            for _ in 0..12 {
+                let name = A11yTree::of(f.cx).focused().map(|node| node.name().to_string()).unwrap_or_default();
+                if walk.first() == Some(&name) {
+                    break;
+                }
+                walk.push(name);
+                f.cx.simulate_keystrokes("tab");
+                f.cx.run_until_parked();
+            }
+            assert!(walk.len() < 12, "{walk:?}");
+            for wanted in ["Save in", "For this repository only"] {
+                assert_eq!(walk.iter().any(|name| name.starts_with(wanted)), !not_saved, "{wanted}: {walk:?}");
+            }
+            walks.push(walk.len());
+        }
+        assert_eq!(walks[0], walks[1] + 2, "only the two boxes are missing");
+    }
+
     /// Whatever operation asks, a sign-in for large files says so above the fields, and that the repository chose the
     /// server where it did: the person must read it before a password is typed.
     #[sgd_selfcheck_macros::view_test]

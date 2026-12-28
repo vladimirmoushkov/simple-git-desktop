@@ -3,6 +3,7 @@
 //! index; so must every write of the engine (`IndexTxn::smudge_racy`).
 
 use crate::compare::*;
+use crate::git_does::Writes as _;
 use crate::lines::{changed_lines, patch_of, pick_of, request};
 use crate::support::*;
 use sgd_core::{Cancel, DiffKind};

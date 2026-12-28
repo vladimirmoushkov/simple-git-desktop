@@ -238,7 +238,7 @@ pub(crate) fn tracked_otherwise(
 ) -> std::result::Result<Vec<(String, String)>, String> {
     use crate::native_write::lock_owner::file_identity;
     use crate::not_there::is_absent;
-    let config = repo.config().map_err(|error| error.message().to_string())?;
+    let config = repo.config().map_err(|error| crate::config_value::said(&error))?;
     // (a disk on which `git init` found capitals to count, and no other spelling is known of, lists every name it finds)
     let may_be = both_spellings() || crate::native::config_bool(&config, "core.ignorecase") == Some(true);
     if new.is_empty() || !may_be {

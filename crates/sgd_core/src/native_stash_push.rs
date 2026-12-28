@@ -20,6 +20,7 @@
 //! 3. The files. A stop before a file changed takes the stash entry back. A stop after it keeps the stash (its
 //!    commits hold what was reverted) and says so.
 //! 4. The index is saved (HEAD's entries). A stop here keeps the stash and says that the index was not saved.
+//! 5. What the last stop left in the Git folder goes (`AUTO_MERGE`, `SQUASH_MSG` and others), as with `reset --hard`.
 //!
 //! **A submodule's folder is never looked into or changed**, and what is new in it (commits, edited or untracked files)
 //! is not in the stash, as with Git. A submodule whose commit is *staged* is: the index goes back to HEAD's commit. Git
@@ -313,7 +314,7 @@ pub(crate) fn push(
     // the index lock, and in it the working files as the stash will hold them
     let workdir = native_write::resolved_folder(location.worktree_path.as_deref().expect("checked by open_for_write"));
     drop(head_commit);
-    let mut txn = IndexTxn::begin_in(repo, OP)?;
+    let mut txn = IndexTxn::begin_in(&repo, OP, None)?;
     if txn.index.has_conflicts() {
         return Err(git_error("error: could not write index; resolve the conflicts first (needs merge)", 1));
     }
@@ -500,7 +501,7 @@ pub(crate) fn push(
         let paths = txn.index.iter().filter(|entry| entry.mode == GITLINK).map(|entry| entry.path);
         let submodules = SubmoduleFolders::new(paths, any_case);
         let composes = txn.repo.config().is_ok_and(|config| crate::same_names::composes(&config));
-        folders = IgnoreSetup::new(git, location)
+        folders = IgnoreSetup::of(git, location, &txn.repo)
             .and_then(|rules| folders_not_ignored(&rules, &workdir, &submodules, composes))
             .map_err(|decline| unsupported_error(OP, format!("{decline}; nothing was changed")))?;
     }
@@ -620,6 +621,10 @@ pub(crate) fn push(
             ),
         ));
     }
+    // (the last thing, as with Git: whatever stops the push before this leaves them, and the next commit, switch or stash
+    // takes them away; test `what_a_stop_left_goes_with_the_stash_and_stays_without_one`)
+    let _ = failpoint("stash:left-files");
+    native_write::branches::clear_branch_state(&location.git_directory);
     Ok(StashPushResult { created: true, id: Some(work_commit.to_string()), left })
 }
 

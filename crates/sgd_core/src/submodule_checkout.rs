@@ -133,7 +133,7 @@ pub(crate) fn write_new_files(
         changes: &changes,
         reading: crate::lfs::store::Reading::new(cancel),
     };
-    let wanted_by = bring::From { commit, reference: None, remote: None, stays: STAYS };
+    let wanted_by = bring::From { commit, reference: None, remote: bring::Remote::AsSet, stays: STAYS };
     let first = match sparse_move::is_on(&repo, OP)? {
         true => None,
         false => {
@@ -142,7 +142,7 @@ pub(crate) fn write_new_files(
         }
     };
     cancel.check()?;
-    let mut txn = IndexTxn::begin(&native_write::resolved_folder(&workdir), OP)?;
+    let mut txn = IndexTxn::begin_in(&repo, OP, None)?;
     let (token, border) = proved(&request, &txn, first, &wanted_by, round)?;
     // Recorded only now, after the proof: a path the proof refused (a file another program made in the folder while the clone
     // ran) was never this call's, and the take-back must not remove it. Before the proof the plan was recorded, and a refusal
@@ -216,7 +216,7 @@ pub(crate) fn check_out_detached(
         changes: &changes,
         reading: crate::lfs::store::Reading::new(cancel),
     };
-    let wanted_by = bring::From { commit: target, reference: None, remote: None, stays: STAYS };
+    let wanted_by = bring::From { commit: target, reference: None, remote: bring::Remote::AsSet, stays: STAYS };
     let first = match sparse_move::is_on(&repo, OP)? {
         true => None,
         false => {
@@ -253,10 +253,7 @@ pub(crate) fn check_out_detached(
     }
     // A hook that was told `prepared` is always told how it ended: a panic until HEAD is moved is `aborted` too.
     let moved_on = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Vec<String>> {
-        let mut txn = match IndexTxn::begin(
-            &native_write::resolved_folder(location.worktree_path.as_deref().expect("checked by open_for_write")),
-            OP,
-        ) {
+        let mut txn = match IndexTxn::begin_in(&repo, OP, None) {
             Ok(txn) => txn,
             Err(error) => return Err(stop(&mut hooks, error)),
         };

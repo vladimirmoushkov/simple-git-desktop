@@ -14,7 +14,8 @@ turn it off, once a day to check for a new version (see "Updates" below).
 | --- | --- | --- |
 | Settings | Windows: `%LOCALAPPDATA%\SimpleGitDesktop\settings.json`; macOS: `~/Library/Application Support/SimpleGitDesktop/`; Linux: `~/.config/SimpleGitDesktop/` | The repositories you opened (their folders and the names you gave them), the commit identities you entered (name and email address), which sign-in method each remote uses (for example the path of an SSH key file), the servers you approved for your Windows account and the server certificates you chose to trust, your editor, the theme, the window's size, position and layout, and for the update check whether it is on, when it last asked and a version you chose to skip |
 | Commit message drafts | `settings.drafts.json` beside the settings | Messages you typed and have not committed yet |
-| Saved sign-ins, only when you ask for it | Windows Credential Manager, the macOS Keychain, or the Linux desktop's password store | The user name and password or token for a server, in the form Git Credential Manager uses, so both see the same accounts |
+| Saved sign-ins, only when you ask for it | Windows Credential Manager, the macOS Keychain, or the Linux desktop's password store | The user name and password or token for a server, in the form Git Credential Manager uses; on Windows both see the same accounts |
+| A sign-in kept for one repository, only when you ask for it | The same store, under the repository's address (server and path) | The user name and password or token. The repository's `.git/config` says that it has a sign-in of its own, without any secret |
 | Your repositories | The repository's own folder | What Git would write there, the large files the app downloads, and the app's notes about work it has started, such as an unfinished merge |
 
 The **Microsoft Store edition** runs in a package. Windows may keep the files the app writes under
@@ -28,7 +29,9 @@ saved sign-ins of Git Credential Manager from that store when a server asks for 
 
 To remove what the app stored, delete the `SimpleGitDesktop` settings folder named above (and, for the Store edition,
 uninstall the app). Saved sign-ins are removed with **Forget** in **GitHub accounts**, or in your system's credential
-store.
+store. A sign-in kept for one repository is removed with **Forget sign-in** in Repository settings, by unticking "Use a
+sign-in of its own for this repository" there, or by giving the remote another address or account there. Removing a
+repository from the app's list or deleting its folder does not remove its entry from the store.
 
 ## What goes over the network
 

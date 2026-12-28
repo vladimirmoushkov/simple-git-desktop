@@ -16,13 +16,14 @@ use std::path::Path;
 /// Whether a version of the unmerged `path` is a pointer.
 pub(crate) fn names_a_pointer(repo: &Repository, index: &Index, path: &str) -> bool {
     let versions = (1..=3).filter_map(|stage| index.get_path(Path::new(path), stage));
-    versions.into_iter().any(|entry| is_file(entry.mode) && is_pointer(repo, entry.id))
+    repo.odb().is_ok_and(|odb| versions.into_iter().any(|entry| is_file(entry.mode) && is_pointer(&odb, entry.id)))
 }
 
 /// Whether every version of the unmerged `path` is one.
 pub(crate) fn has_only_pointers(repo: &Repository, index: &Index, path: &str) -> bool {
     let versions: Vec<_> = (1..=3).filter_map(|stage| index.get_path(Path::new(path), stage)).collect();
-    !versions.is_empty() && versions.iter().all(|entry| is_file(entry.mode) && is_pointer(repo, entry.id))
+    let is_one = |odb: &git2::Odb<'_>, entry: &git2::IndexEntry| is_file(entry.mode) && is_pointer(odb, entry.id);
+    !versions.is_empty() && repo.odb().is_ok_and(|odb| versions.iter().all(|entry| is_one(&odb, entry)))
 }
 
 fn is_file(mode: u32) -> bool {
@@ -125,7 +126,7 @@ pub(crate) fn taken_over(
 
 /// Whether `git add` would enter the working `file` as the pointer `id`.
 pub(crate) fn is_content_of(repo: &Repository, file: &Path, id: Oid, reading: &Reading) -> bool {
-    is_pointer(repo, id)
+    repo.odb().is_ok_and(|odb| is_pointer(&odb, id))
         && cleaned(file, reading).is_ok_and(|text| repo.find_blob(id).is_ok_and(|blob| blob.content() == text))
 }
 

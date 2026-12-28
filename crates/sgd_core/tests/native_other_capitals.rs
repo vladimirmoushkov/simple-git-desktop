@@ -4,9 +4,12 @@
 
 #[path = "common/mod.rs"]
 mod common;
+#[path = "common/git_does.rs"]
+mod git_does;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
+use git_does::{Plain, Writes};
 use sgd_core::*;
 use std::path::Path;
 use support::*;
@@ -27,14 +30,14 @@ const STATES: [State; 4] = [
 ];
 
 type Prepare = fn(&Path, &str);
-type Call = fn(&Git, &RepositoryLocation, &str) -> anyhow::Result<()>;
+type Call = fn(&dyn Writes, &RepositoryLocation, &str) -> anyhow::Result<()>;
 
 fn edit(dir: &Path, path: &str) {
     write(dir, path, &LONG.replace('2', "two").replace('8', "eight"));
 }
 
-fn stage_all(git: &Git, at: &RepositoryLocation, path: &str) -> anyhow::Result<()> {
-    let mut rows: Vec<Change> = git.status(at)?.changes.into_iter().filter(|row| row.path == path).collect();
+fn stage_all(git: &dyn Writes, at: &RepositoryLocation, path: &str) -> anyhow::Result<()> {
+    let mut rows: Vec<Change> = git.rows(at)?.into_iter().filter(|row| row.path == path).collect();
     if rows.iter().any(|row| row.is_unmerged) {
         rows.retain(|row| row.is_unmerged);
     }
@@ -104,7 +107,7 @@ fn rows() -> Vec<(&'static str, Prepare, Call)> {
                 git_ok(dir, &["-c", "core.ignorecase=false", "add", "-u"]);
             },
             |git, at, path| {
-                let rows: Vec<Change> = git.status(at)?.changes.into_iter().filter(|row| row.path == path).collect();
+                let rows: Vec<Change> = git.rows(at)?.into_iter().filter(|row| row.path == path).collect();
                 anyhow::ensure!(rows.len() == 1, "{} rows for {path}", rows.len());
                 git.unstage(at, &rows)
             },
@@ -147,7 +150,7 @@ fn rows() -> Vec<(&'static str, Prepare, Call)> {
             },
             |git, at, _| {
                 let id = git_ok(at.worktree_path.as_ref().unwrap(), &["rev-parse", "more"]).trim().to_string();
-                git.undo_commit(at, "more", &id).map(|_| ())
+                git.undo_commit_with_placement(at, "more", &id).map(|_| ())
             },
         ),
         (
@@ -260,14 +263,14 @@ fn a_write_beside_other_capitals_is_right_or_changes_nothing() {
                 make(&dir, state, prepare);
                 git_ok(&dir, &["config", "core.ignorecase", ignore]);
                 let before = look(&dir);
-                let git = if who == "ours" {
-                    native_dated(T0 + 100)
+                let git: Box<dyn Writes> = if who == "ours" {
+                    Box::new(native_dated(T0 + 100))
                 } else {
                     let mut variables = base_variables();
                     variables.extend(dated(T0 + 100));
-                    Git::with_environment(common::git_executable(), variables)
+                    Box::new(Plain::with(variables))
                 };
-                let done = call(&git, &location(&dir), state.path).map_err(|error| format!("{error:#}"));
+                let done = call(&*git, &location(&dir), state.path).map_err(|error| format!("{error:#}"));
                 let after = look(&dir);
                 (done, after == before, after)
             });

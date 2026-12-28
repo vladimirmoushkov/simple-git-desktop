@@ -13,7 +13,7 @@ use crate::native_write::path_rules::{System, cannot_be_held, is_dot_git_anywher
 use crate::native_write::sharing;
 use crate::native_write::worktree_writer::MadeFile;
 use crate::network_native::CloneOptions;
-use crate::process::{full_path, git_error, unsupported_error};
+use crate::process::{GitError, full_path, git_error, unsupported_error};
 use crate::progress::Progress;
 use crate::submodule_folder::SubmoduleFolder;
 use crate::transport::GitAuthentication;
@@ -162,9 +162,11 @@ impl Created {
         // inside is removed itself, never followed)
         for tree in self.trees.iter().rev() {
             if !through_a_link(tree) && !is_link_at(tree) {
-                let _ = std::fs::remove_dir_all(tree);
+                // (another program can hold a file of it for a moment)
+                crate::network::remove_clone(tree);
             }
         }
+        left.retain(|path| Path::new(path).symlink_metadata().is_ok());
         let mut dirs = self.dirs;
         dirs.sort();
         dirs.dedup();
@@ -363,6 +365,8 @@ impl Git {
         let io = |what: &str, error: std::io::Error| git_error(format!("fatal: {what}: {error}"), 128);
         let mut stage_dir: Option<PathBuf> = None;
         let mut initializing = false;
+        let _patience = crate::held_file::patience();
+        let before = |step: &str| drop(crate::native_write::failpoint(step));
         let outcome = (|| -> Result<()> {
             if reuse {
                 refuse_used_by_another(&gitdir, folder)?;
@@ -403,7 +407,14 @@ impl Git {
                     place.url,
                     worktree,
                     &stage,
-                    &CloneOptions { progress, cancel, profile, from_user: Some(false), follow_format: false },
+                    &CloneOptions {
+                        progress,
+                        cancel,
+                        profile,
+                        from_user: Some(false),
+                        follow_format: false,
+                        above: Some(place.config),
+                    },
                 )?;
                 created.left_out.extend(left_out.into_iter().map(|line| format!("{}: {line}", place.path)));
                 // a clone takes the format of its source: one the engine does not write is not put into this repository
@@ -430,8 +441,11 @@ impl Git {
                     crate::submodule_unfinished::mark_initializing(&stage.join(".git"))
                         .map_err(|error| io("could not prepare a clone", error))?;
                 }
-                std::fs::rename(stage.join(".git"), &gitdir)
-                    .map_err(|error| io("could not move the repository into place", error))?;
+                before("submodule:move");
+                let made = stage.join(".git");
+                crate::held_file::move_folder(&made, &gitdir)
+                    .map_err(|error| io("could not move the repository into place", error))
+                    .map_err(|error| crate::held_file::told_new(&made, error))?;
                 initializing = place.recorded.is_some();
                 created.adopt_tree(&gitdir);
                 crate::submodule_unfinished::unmark(&stage);
@@ -487,6 +501,7 @@ impl Git {
                         })
                         .map_err(|error| crate::submodule_native::unable_to_check_out(error, recorded, place.path));
                 }
+                before("submodule:detached");
                 repo.set_head_detached(recorded)
                     .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
             } else if let Some(branch) = place.branch {
@@ -502,14 +517,18 @@ impl Git {
                     ));
                 };
                 let commit = repo.find_commit(tip).map_err(fatal)?;
+                before("submodule:branch");
                 repo.branch(branch, &commit, true).map_err(fatal)?;
                 let mut config = repo.config().map_err(fatal)?;
+                before("submodule:settings");
                 config.set_str(&format!("branch.{branch}.remote"), "origin").map_err(fatal)?;
                 config.set_str(&format!("branch.{branch}.merge"), &format!("refs/heads/{branch}")).map_err(fatal)?;
+                before("submodule:head");
                 repo.set_head(&format!("refs/heads/{branch}")).map_err(fatal)?;
             }
             self.check_out_new_files(folder, &repo, progress, cancel, created)
-        })();
+        })()
+        .map_err(|error| crate::held_file::told_new(&gitdir, error));
         if let Some(stage) = stage_dir {
             crate::network::remove_clone(&stage.join(".git"));
             crate::submodule_unfinished::unmark(&stage);
@@ -656,10 +675,22 @@ impl Git {
                 )
                 .context(error);
             }
-            error
+            unable_to_fetch(error, folder.path())
         })?;
         // (what is read next is read through the folder)
         folder.check()
+    }
+}
+
+/// The failed fetch in the submodule at `path`, with a line that says in which one: what the server or the connection said
+/// names only the address. An error of another kind, or with one inside, goes on as it is: a cancel, a question to the person,
+/// a refusal, a file in use, a lock that is held. Those are looked for further up.
+fn unable_to_fetch(error: anyhow::Error, path: &str) -> anyhow::Error {
+    match error.downcast_ref::<GitError>() {
+        Some(git) if error.chain().len() == 1 => {
+            git_error(format!("{git}\nUnable to fetch in submodule path '{path}'"), git.exit_code)
+        }
+        _ => error,
     }
 }
 
@@ -686,6 +717,33 @@ mod tests {
         );
         assert_eq!(relative_path(base, Path::new("C:/work/super/.git/modules/libs/web")), "../../../../libs/web");
         assert_eq!(relative_path(base, base), "");
+    }
+
+    /// What the callers look for in an error is still in it, alone and with a sentence of Git's around it.
+    #[test]
+    fn a_failed_fetch_in_a_submodule_hides_no_other_kind_of_error() {
+        type Kind = (&'static str, fn() -> anyhow::Error, fn(&anyhow::Error) -> bool);
+        let kinds: [Kind; 7] = [
+            ("cancelled", || crate::Cancelled.into(), crate::is_cancelled),
+            ("busy", || crate::errors::busy_error("status", "in use"), |error| crate::busy(error).is_some()),
+            (
+                "locked",
+                || crate::native_write::lock_error("fetch", "HEAD.lock"),
+                |error| crate::native_write::lock_held(error).is_some(),
+            ),
+            ("refused", || crate::network_error::refused("x", "no"), |error| crate::network_refused(error).is_some()),
+            ("not done here", || unsupported_error("fetch", "x"), |error| crate::unsupported(error).is_some()),
+            ("a file", || std::io::Error::other("in use").into(), |error| error.root_cause().is::<std::io::Error>()),
+            ("libgit2", || git2::Error::from_str("no").into(), |error| error.root_cause().is::<git2::Error>()),
+        ];
+        for (name, make, is_found) in kinds {
+            assert!(is_found(&unable_to_fetch(make(), "sub")), "{name}");
+            let around = make().context(GitError { message: "fatal: no".to_string(), exit_code: 128 });
+            assert!(is_found(&unable_to_fetch(around, "sub")), "{name}, with words around it");
+        }
+        let plain = unable_to_fetch(git_error("fatal: no", 128), "a/b");
+        assert_eq!(plain.to_string(), "fatal: no\nUnable to fetch in submodule path 'a/b'");
+        assert_eq!(plain.downcast_ref::<GitError>().unwrap().exit_code, 128);
     }
 
     /// R1 reviewed on the submodule code: the undo of a failed call must not delete through a link that replaced a folder

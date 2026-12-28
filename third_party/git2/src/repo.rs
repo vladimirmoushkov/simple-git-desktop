@@ -171,6 +171,7 @@ impl Repository {
         let mut ret = ptr::null_mut();
         unsafe {
             try_call!(raw::git_repository_open(&mut ret, path));
+            crate::opened(&crate::REPOSITORIES_OPENED);
             Ok(Binding::from_raw(ret))
         }
     }
@@ -185,6 +186,7 @@ impl Repository {
         let mut ret = ptr::null_mut();
         unsafe {
             try_call!(raw::git_repository_open_bare(&mut ret, path));
+            crate::opened(&crate::REPOSITORIES_OPENED);
             Ok(Binding::from_raw(ret))
         }
     }
@@ -205,6 +207,7 @@ impl Repository {
                 flags as c_uint,
                 ptr::null()
             ));
+            crate::opened(&crate::REPOSITORIES_OPENED);
             Ok(Binding::from_raw(ret))
         }
     }
@@ -260,6 +263,7 @@ impl Repository {
                 flags.bits() as c_uint,
                 ceiling_dirs
             ));
+            crate::opened(&crate::REPOSITORIES_OPENED);
             Ok(Binding::from_raw(ret))
         }
     }
@@ -272,6 +276,7 @@ impl Repository {
                 &mut ret,
                 worktree.raw()
             ));
+            crate::opened(&crate::REPOSITORIES_OPENED);
             Ok(Binding::from_raw(ret))
         }
     }
@@ -1172,10 +1177,17 @@ impl Repository {
     /// that, and [`Index::read`] behind it reads the file a second time. An `Index` that was handed out before keeps what it has
     /// and belongs to no repository any more.
     pub fn read_index(&self) -> Result<Index, Error> {
-        unsafe {
-            try_call!(raw::git_repository_set_index(self.raw(), ptr::null_mut()));
-        }
+        self.forget_index();
         self.index()
+    }
+
+    /// Lets go of the index of this repository, whoever set it: the next one who asks for it gets what the file holds then.
+    /// An `Index` that was handed out before keeps what it has and belongs to no repository any more.
+    pub fn forget_index(&self) {
+        // (it fails only without a repository)
+        unsafe {
+            raw::git_repository_set_index(self.raw(), ptr::null_mut());
+        }
     }
 
     /// Set the Index file for this repository.

@@ -5,9 +5,12 @@
 
 #[path = "common/mod.rs"]
 mod common;
+#[path = "common/git_does.rs"]
+mod git_does;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
+use git_does::{Plain, Writes};
 use git2::{ObjectType, Oid, Repository};
 use std::path::{Path, PathBuf};
 use support::merges::{act, state};
@@ -160,16 +163,15 @@ fn a_stash_with_a_file_added_with_another_mode_is_gits_conflict() {
             git_dated_ok(d, T0 + 5, &["stash", "push", "-q"]);
             git_ok(d, &["switch", "-q", "main"]);
         });
-        let apply = |engine: sgd_core::Git, at: sgd_core::RepositoryLocation| {
+        let apply = |engine: &dyn Writes, at: sgd_core::RepositoryLocation| {
             let stash = engine.stashes(&at).unwrap().remove(0);
             engine.apply_stash(&at, &stash, false, &sgd_core::Cancel::new()).unwrap()
         };
         let mut variables = base_variables();
         variables.extend(dated(T0 + 9));
-        let command = sgd_core::Git::with_environment(common::git_executable(), variables);
-        let by_git = apply(command, location(&pair.git));
+        let by_git = apply(&Plain::with(variables), location(&pair.git));
         assert!(by_git.has_conflicts(), "fixture: Git has a conflict");
-        assert_eq!(apply(native_dated(T0 + 9), pair.location()), by_git, "{stashed}, {a:?}, {b:?}");
+        assert_eq!(apply(&native_dated(T0 + 9), pair.location()), by_git, "{stashed}, {a:?}, {b:?}");
         assert_eq!(state(&pair.git), state(&pair.native), "{stashed}, {a:?}, {b:?}");
     }
 }
@@ -981,8 +983,9 @@ fn a_conflict_beside_a_moved_file_is_gits() {
     }
 }
 
-/// A setting counts only where Git comes to what it changes: `rerere` at a conflict, `merge.log` at a message, `merge.autostash`
-/// where there are changes. A fast-forward, and "Already up to date.", are none of these. For a cherry-pick only `rerere` counts.
+/// A setting counts only where Git comes to what it changes: `merge.log` at a message, `merge.autostash` where there are changes.
+/// A fast-forward, and "Already up to date.", are none of these. For a cherry-pick none counts. (`rerere` at a conflict:
+/// native_merge_settings)
 #[test]
 fn a_setting_refuses_only_the_merge_it_changes() {
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -999,7 +1002,8 @@ fn a_setting_refuses_only_the_merge_it_changes() {
         let merges = [Shape::UpToDate, Shape::FastForward, Shape::Clean, Shape::Conflict].map(|shape| (shape, false));
         for (shape, pick) in merges.into_iter().chain(picks) {
             for change in ["none", "unstaged", "staged", "untracked"] {
-                if change != "none" && setting != "merge.autostash" {
+                let is_rerere = matches!(setting, "rerere.enabled" | "rr-cache");
+                if change != "none" && setting != "merge.autostash" || is_rerere && shape == Shape::Conflict {
                     continue;
                 }
                 let sb = Sandbox::new("merge_settings");
@@ -1033,7 +1037,6 @@ fn a_setting_refuses_only_the_merge_it_changes() {
                     }
                 });
                 let refused = match setting {
-                    "rerere.enabled" | "rr-cache" => shape == Shape::Conflict,
                     "merge.suppressDest" | "merge.branchDesc" if !pick => {
                         matches!(shape, Shape::Clean | Shape::Conflict)
                     }
@@ -1405,13 +1408,13 @@ fn a_stash_with_a_moved_file_that_meets_another_is_laid_out_as_git_does() {
                 git_dated_ok(d, T0 + 5, &["stash", "push", "-q"]);
                 git_ok(d, &["switch", "-q", "main"]);
             });
-            let apply = |engine: sgd_core::Git, at: sgd_core::RepositoryLocation| {
+            let apply = |engine: &dyn Writes, at: sgd_core::RepositoryLocation| {
                 let stash = engine.stashes(&at).unwrap().remove(0);
                 engine.apply_stash(&at, &stash, drop, &sgd_core::Cancel::new()).unwrap()
             };
-            let by_git = apply(oracle(T0 + 9), location(&pair.git));
+            let by_git = apply(&oracle(T0 + 9), location(&pair.git));
             assert!(by_git.has_conflicts(), "fixture: {case}");
-            assert_eq!(apply(native_dated(T0 + 9), pair.location()), by_git, "{case}");
+            assert_eq!(apply(&native_dated(T0 + 9), pair.location()), by_git, "{case}");
             assert_eq!(state(&pair.git), state(&pair.native), "{case}");
             pair.both(|d| assert_eq!(git_ok(d, &["stash", "list"]).lines().count(), 1, "{case}"));
         }
@@ -1485,13 +1488,11 @@ fn two() -> String {
     (0..10).map(|n| format!("another text, its number {n}\n")).collect()
 }
 
-/// The Git program behind the same interface, at one time.
-fn oracle(time: i64) -> sgd_core::Git {
+/// The plain commands behind the same interface, at one time.
+fn oracle(time: i64) -> Plain {
     let mut variables = base_variables();
     variables.extend(dated(time));
-    let git = sgd_core::Git::with_environment(common::git_executable(), variables);
-    git.locations().confirmed();
-    git
+    Plain::with(variables)
 }
 
 /// What a person does next, after each of these conflicts: one side for every name, or the files as they are, and Commit;

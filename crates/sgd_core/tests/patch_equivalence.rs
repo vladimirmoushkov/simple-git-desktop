@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 const FOUR_MIB: u64 = 4 * 1024 * 1024;
 
 fn engine(native_patch_byte_limit: u64) -> Git {
-    let native = common::git();
+    let native = common::native([]);
     native.set_read_options(ReadOptions { native_patch_byte_limit, ..ReadOptions::default() });
     native
 }

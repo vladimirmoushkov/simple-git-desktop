@@ -1,5 +1,5 @@
 //! The fixture of the built-in status tests of submodules: a superproject with three initialized submodules, a private
-//! global configuration shared by a command Git (the oracle) and the built-in engine.
+//! global configuration shared by plain Git (the oracle) and the built-in engine.
 #![allow(dead_code)]
 
 use crate::common::{self, Sandbox, run};
@@ -45,9 +45,22 @@ pub fn changes_of(status: &sgd_core::RepositoryStatus) -> Vec<(String, char, cha
     changes
 }
 
-/// A private global file (the same for both engines), and the two engines over it: the command Git as the oracle, and
-/// the built-in one. libgit2's search paths are process-wide, so one test binary uses one global file.
-pub fn engines(sandbox: &Sandbox, global_extra: &str) -> (Git, Git) {
+/// Git's side: plain Git with the private global file.
+pub struct Gits {
+    global: String,
+}
+
+impl Gits {
+    /// The workspace status Git gives of the checkout.
+    pub fn status(&self, checkout: &std::path::Path) -> sgd_core::RepositoryStatus {
+        let set = [("GIT_CONFIG_GLOBAL", self.global.as_str()), ("GIT_CONFIG_NOSYSTEM", "1")];
+        common::oracle::status_in(checkout, &set, true).expect("Git's status")
+    }
+}
+
+/// A private global file (the same for both sides), Git's side over it, and the built-in engine. libgit2's search paths
+/// are process-wide, so one test binary uses one global file.
+pub fn engines(sandbox: &Sandbox, global_extra: &str) -> (Gits, Git) {
     // one file for the whole process: libgit2's search paths are set once
     static GLOBAL: std::sync::OnceLock<(Sandbox, PathBuf)> = std::sync::OnceLock::new();
     let (_, global) = GLOBAL.get_or_init(|| {
@@ -64,12 +77,7 @@ pub fn engines(sandbox: &Sandbox, global_extra: &str) -> (Git, Git) {
         ("GIT_CONFIG_GLOBAL".to_string(), global.to_string_lossy().into_owned()),
         ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
     ];
-    let command = Git::with_environment(common::git_executable(), variables.clone());
-    let mut options = command.read_options();
-    options.status = sgd_core::ReadRoute::Command;
-    command.set_read_options(options);
-    command.locations().confirmed();
-    (command, Git::native(variables))
+    (Gits { global: global.to_string_lossy().into_owned() }, Git::native(variables))
 }
 
 /// Edits a file inside lib-a, adds an untracked one to lib-b, moves lib-c's commit and edits a file of the superproject.

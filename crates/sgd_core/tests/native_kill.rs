@@ -83,6 +83,18 @@ fn sparse_with_settings(scene: &Scene) {
     std::fs::write(info.join("sparse-checkout"), "/*\n!/docs/\n").unwrap();
 }
 
+/// The first relative path of the repository is written, and before it the settings that say so.
+fn relative_paths(scene: &Scene) {
+    run(&scene.fixture.repo, &["config", "worktree.useRelativePaths", "true"]);
+}
+
+/// The worktree has relative paths already, which lead elsewhere from the new place.
+fn relative_side(scene: &Scene) {
+    relative_paths(scene);
+    run(&scene.fixture.repo, &["worktree", "repair", &scene.fixture.side.to_string_lossy()]);
+    assert!(std::fs::read_to_string(scene.fixture.side.join(".git")).unwrap().starts_with("gitdir: ../"));
+}
+
 fn rows() -> Vec<Row> {
     let mut rows = writes();
     rows.retain(|row| !THE_SAME.contains(&row.name));
@@ -96,6 +108,16 @@ fn rows() -> Vec<Row> {
     rows.push(after(sparse_with_settings, "add_worktree beside a sparse checkout", |git, on| {
         let path = on.fixture.sandbox.path(&["added"]);
         git.add_worktree(&on.repo, &path, "added", Some("main"), None, &Cancel::new())
+    }));
+    rows.push(after(relative_paths, "add_worktree with relative paths", |git, on| {
+        let path = on.fixture.sandbox.path(&["added"]);
+        git.add_worktree(&on.repo, &path, "added", Some("main"), None, &Cancel::new())
+    }));
+    rows.push(after(relative_paths, "move_worktree to relative paths", |git, on| {
+        git.move_worktree(&on.repo, &on.worktree(&on.fixture.side), &on.fixture.sandbox.path(&["moved"]))
+    }));
+    rows.push(after(relative_side, "move_worktree with relative paths", |git, on| {
+        git.move_worktree(&on.repo, &on.worktree(&on.fixture.side), &on.fixture.sandbox.path(&["moved"]))
     }));
     for row in &mut rows {
         if row.name.ends_with("_interrupted_merge") {
@@ -230,8 +252,12 @@ fn half_made_worktree_that_stays(scene: &Scene, folder: &Path, before: &str) -> 
         if others() != now {
             wrong.push(format!("{who}: another checkout changed"));
         }
-        if !added.exists() && standing(scene) != before {
-            wrong.push(format!("{who}: {}", difference(before, &standing(scene))));
+        // (the extension stays when a making fails, as with Git: `native_relative_worktrees`)
+        const STAYS: &str =
+            "-core.repositoryformatversion=0 ; +core.repositoryformatversion=1 ; +extensions.relativeworktrees=true";
+        let other = difference(before, &standing(scene));
+        if !added.exists() && standing(scene) != before && other != STAYS {
+            wrong.push(format!("{who}: {other}"));
         }
     }
     copy(&killed, folder);
@@ -355,12 +381,17 @@ fn killed_at_each_step(row: &Row) -> Vec<String> {
         let is_whole = now == "as after" || last == "done" && then == "as after";
         // (killed after the stash was made and before its record: the second try makes the same stash again)
         let is_twice = name.starts_with("stash") && last == "done" && newest_stash_is_there_twice(&scene.fixture.repo);
+        // (the merge is made: the prepared message alone stays, as with Git, and the second try has nothing to do)
+        let is_only_its_message = name == "merge_branch"
+            && step == "state-file:MERGE_MSG"
+            && last == "done"
+            && then == "other: +MERGE_MSG of side";
         let is_told = TOLD.iter().any(|(write, words)| *write == name && last.contains(words));
         let wrong = !stays_in_the_way.is_empty()
             || !lost.is_empty()
             || !checked.trim().is_empty()
             || !still.is_empty()
-            || !(is_whole || is_twice || is_told);
+            || !(is_whole || is_twice || is_only_its_message || is_told);
         report.push(format!(
             "{} {name} | {step} | {now} | locks {locked:?} | lost {lost:?} | fsck {:?} | again: {again} | {then} | locks {still:?} | {stays_in_the_way:?}",
             if wrong { "!" } else { " " },
@@ -395,6 +426,7 @@ const TOLD: &[(&str, &str)] = &[
     ("apply_stash", "Your local changes to the following files would be overwritten by merge"),
     ("add_worktree", "a branch named 'added' already exists"),
     ("add_worktree beside a sparse checkout", "a branch named 'added' already exists"),
+    ("add_worktree with relative paths", "a branch named 'added' already exists"),
     ("check_out_recorded_submodules", "Your local changes to the following files would be overwritten by checkout"),
     ("check_out_latest_submodule", "Your local changes to the following files would be overwritten by checkout"),
     ("remove_submodule", "please stage your changes to .gitmodules"),
@@ -403,7 +435,6 @@ const TOLD: &[(&str, &str)] = &[
 /// The writes that are killed nowhere, and why there is no step in them.
 const NO_STEPS: &[(&str, &str)] = &[
     ("forget_interrupted_merge", "one file is removed"),
-    ("unlock_worktree", "one file is removed"),
     ("rewrite_remote", "one reference of the other repository is replaced, by the server's side"),
     ("rewrite_remote_noticing", "as rewrite_remote"),
 ];

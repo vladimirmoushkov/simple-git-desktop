@@ -448,11 +448,7 @@ async fn settle(handle: WindowHandle<Workspace>, cx: &mut AsyncApp) -> Result<()
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let idle = handle.read_with(cx, |workspace, cx| {
-            workspace.is_idle(cx)
-                && [workspace.changes_comparison(), workspace.history_comparison(), workspace.stash_comparison()]
-                    .into_iter()
-                    .flatten()
-                    .all(|pane| pane.read(cx).is_idle(cx))
+            workspace.is_idle(cx) && workspace.comparison_panes().into_iter().all(|pane| pane.read(cx).is_idle(cx))
         })?;
         if idle {
             break;

@@ -154,6 +154,8 @@ def handle(conn):
         if ARGS.cert:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(ARGS.cert, ARGS.key)
+            if ARGS.tls_1_2:
+                context.maximum_version = ssl.TLSVersion.TLSv1_2
             conn = context.wrap_socket(conn, server_side=True)
         rest = b""
         while rest is not None:
@@ -270,6 +272,7 @@ def main():
     p.add_argument("--bind", default="127.0.0.1", choices=["127.0.0.1", "127.0.0.2"])
     p.add_argument("--cert")
     p.add_argument("--key")
+    p.add_argument("--tls-1-2", action="store_true", help="it speaks TLS 1.2 and nothing newer")
     p.add_argument("--log-heads", action="store_true")
     p.add_argument("--open-list", action="store_true")
     p.add_argument("--keep-alive", action="store_true")

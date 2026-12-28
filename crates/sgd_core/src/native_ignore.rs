@@ -1103,21 +1103,33 @@ impl IgnoreSetup {
         git.standard_attribute_files_reason()?;
         let worktree = location.worktree_path.as_ref().or_decline("the repository has no working folder")?;
         let lease = git.engine().open(git, worktree, location).or_decline("the repository cannot be opened")?;
-        let config = lease.repository().config().or_decline("the configuration cannot be read")?;
+        IgnoreSetup::of(git, location, lease.repository())
+    }
+
+    /// The rules for an operation, by the settings its repository has.
+    pub(crate) fn of(
+        git: &Git,
+        location: &RepositoryLocation,
+        repo: &git2::Repository,
+    ) -> Result<IgnoreSetup, Decline> {
+        use crate::process::OrDecline;
+        git.standard_attribute_files_reason()?;
+        let worktree = location.worktree_path.as_ref().or_decline("the repository has no working folder")?;
+        let config = repo.config().or_decline("the configuration cannot be read")?;
         let index_path = location.git_directory.join("index");
         let index = if index_path.exists() {
             let ids =
                 git.format_at(&location.git_directory).or_decline("the format of the object ids cannot be read")?;
             let index = git.engine().indexes.read(&index_path, ids).or_decline("the index cannot be read")?;
-            if index.has_extension("link") || index.has_extension("sdir") {
-                return Err(Decline::new("the index is a split or sparse index"));
+            if let Some(why) = crate::native_write::kind_not_read(&index) {
+                return Err(Decline::new(why));
             }
             Some(index)
         } else {
             None
         };
         let ignore = Ignore::new(&config, git.standard_ignore_file()?, &location.common_directory, worktree)?
-            .with_left_out(lease.repository(), index.as_deref());
+            .with_left_out(repo, index.as_deref());
         let fold = config.get_bool("core.ignorecase").unwrap_or(false);
         Ok(IgnoreSetup { worktree: worktree.clone(), ignore, index, fold })
     }

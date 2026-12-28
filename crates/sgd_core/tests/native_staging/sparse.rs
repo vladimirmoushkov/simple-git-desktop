@@ -2,6 +2,7 @@
 //! checkout staged or committed as deleted because it is not there, and a file somebody put there passed over or changed.
 
 use crate::compare::*;
+use crate::git_does::Writes as _;
 use crate::lines::request;
 use crate::random::Rng;
 use crate::rawindex::RawIndex;
@@ -114,7 +115,7 @@ fn finish(rig: &Rig, what: &str, git: Outcome, native: Outcome, before: &str) ->
 
 /// What "Stage all" of the app names: every path the status shows.
 fn everything(rig: &Rig) -> Vec<Change> {
-    rig.oracle.status_recursive(&location(&rig.pair.git)).expect("status").changes
+    rig.oracle.rows(&location(&rig.pair.git)).expect("status")
 }
 
 fn commit(rig: &Rig, what: &str, time: i64) -> bool {

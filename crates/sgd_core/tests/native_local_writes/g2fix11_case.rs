@@ -34,7 +34,7 @@ fn a_removal_takes_a_file_whose_capitals_changed_on_the_disk_like_git_rm() {
     };
     let mut index = repo.index().unwrap();
     let token = prove_move(&request, &repo, &index).expect("the removal is accepted");
-    let applied = worktree_writer::apply(token, &mut index).expect("the removal runs");
+    let applied = worktree_writer::apply(token, &repo, &mut index).expect("the removal runs");
     assert!(applied.notices.is_empty(), "{:?}", applied.notices);
     assert_eq!(worktree_files(&pair.git), worktree_files(&pair.native));
     let left: Vec<String> = std::fs::read_dir(&pair.native)
@@ -79,7 +79,7 @@ fn a_removal_below_a_folder_with_other_capitals_is_taken_and_a_write_is_not() {
     };
     let mut index = repo.index().unwrap();
     let token = prove_move(&request, &repo, &index).expect("the removal is accepted");
-    worktree_writer::apply(token, &mut index).expect("the removal runs");
+    worktree_writer::apply(token, &repo, &mut index).expect("the removal runs");
     assert!(!pair.native.join("Docs/page.txt").exists());
     // a write at a name that differs only in capitals is still refused
     let rewrite = vec![sgd_core::native_write::checkout_guards::Change {

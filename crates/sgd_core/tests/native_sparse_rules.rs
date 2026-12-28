@@ -22,9 +22,7 @@ fn status_of(git: &Git, checkout: &Path) -> anyhow::Result<RepositoryStatus> {
 
 /// The built-in status equals Git's, and `paths_ignored` equals `git check-ignore`; the untracked paths are returned.
 fn assert_same(checkout: &Path, asked: &[&str], what: &str) -> Vec<String> {
-    let oracle = common::git();
-    let location = oracle.open(checkout).expect("open (oracle)");
-    let want = oracle.status_recursive(&location).expect("git status");
+    let want = common::oracle::recursive_status(checkout).expect("git status");
     let built_in = native();
     let got = status_of(&built_in, checkout).unwrap_or_else(|error| panic!("{what}: {error:#}"));
     assert_eq!(format!("{:#?}", want.changes), format!("{:#?}", got.changes), "{what}");

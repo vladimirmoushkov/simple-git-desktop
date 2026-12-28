@@ -9,17 +9,20 @@
 mod common;
 #[path = "common/formats.rs"]
 mod formats;
+#[path = "common/git_does.rs"]
+mod git_does;
 #[path = "common/writes.rs"]
 mod writes;
 
 use common::run;
 use formats::Kind;
+use git_does::{Plain, Writes as _};
 use sgd_core::*;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use writes::{
-    Call, Row, Scene, absolute_remote, change, clean, dated, done, gits, half_made, merging, moved_submodule, recorded,
-    request, row, slashed, writes,
+    Call, Row, Scene, absolute_remote, change, clean, dated, done, half_made, merging, moved_submodule, recorded,
+    request, row, seen_pick, slashed, writes,
 };
 
 /// Makes a new repository, which is always SHA-1; a clone of a SHA-256 one is refused (`native_other_formats`).
@@ -48,6 +51,9 @@ const NO_REPOSITORY: &[&str] = &[
     "list_github_accounts",
     "sign_in_to_github",
     "forget_github_account",
+    "choose_sign_in",
+    "finish_chosen_sign_in",
+    "forget_former_sign_in",
     "set_network_timeouts",
     "set_server_work_limit",
     "set_credential_store",
@@ -171,11 +177,11 @@ fn reads() -> Vec<Row> {
         row("read_branch_details", |git, on| done(git.read_branch_details(&on.repo, &Cancel::new()))),
         row("read_cherry_pick_state", |git, on| done(git.read_cherry_pick_state(&on.stopped))),
         row("staged_lost_with_pick", |git, on| {
-            let seen = gits().read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
+            let seen = seen_pick(on);
             done(git.staged_lost_with_pick(&on.stopped, &seen))
         }),
         row("lost_with_pick", |git, on| {
-            let seen = gits().read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
+            let seen = seen_pick(on);
             done(git.lost_with_pick(&on.stopped, &seen))
         }),
         row("read_cherry_pick_for_show", |git, on| done(git.read_cherry_pick_for_show(&on.stopped))),
@@ -211,6 +217,9 @@ fn reads() -> Vec<Row> {
         row("commit_files_to_keep", |git, on| done(git.commit_files_to_keep(&on.repo, &on.id("main"), None))),
         row("compare_commits", |git, on| {
             done(git.compare_commits(&on.repo, &on.id("main"), &on.id("side"), &Cancel::new()))
+        }),
+        row("changed_files_to_keep", |git, on| {
+            done(git.changed_files_to_keep(&on.repo, &on.id("main"), &on.id("side"), &Cancel::new()))
         }),
         row("list_changed_files", |git, on| {
             done(git.list_changed_files(&on.repo, &on.id("main"), &on.id("side"), &Cancel::new()))
@@ -275,6 +284,7 @@ fn reads() -> Vec<Row> {
         row("configured_identity", |git, on| done(git.configured_identity(Some(&on.repo)))),
         row("configured_author", |git, on| done(git.configured_author(Some(&on.repo)))),
         row("get_remote", |git, on| done(git.get_remote(&on.repo, "origin"))),
+        row("repository_sign_in", |git, on| done(git.repository_sign_in(&on.repo, "origin"))),
         row("history_arguments", |git, on| done(git.history_arguments(&on.repo, &on.id("main"), None))),
         row("read_speed_up", |git, on| done(git.read_speed_up(&on.repo, &Cancel::new()))),
         row("read_native_refresh", |git, on| done(git.read_native_refresh(&on.repo))),
@@ -609,6 +619,88 @@ fn a_repository_that_was_replaced_since_it_was_opened_is_refused() {
     }
 }
 
+/// So is a format that another program writes into the settings meanwhile, however it writes it. A settings file with such a
+/// word in another place is no obstacle.
+#[test]
+fn a_format_that_appears_after_the_opening_is_found() {
+    let scene = Scene::new(Kind::FilesSha1, "appears");
+    let (repo, side) = (&scene.repo, scene.worktree(&scene.fixture.side));
+    let config = repo.common_directory.join("config");
+    let plain = std::fs::read_to_string(&config).unwrap();
+    let more = scene.fixture.sandbox.path(&["more"]);
+    let tables = |name: &str| format!("[core]\n\trepositoryFormatVersion = 1\n[{name}]\n\trefStorage = reftable\n");
+    std::fs::write(&more, tables("extensions")).unwrap();
+    let included = |name: &str| format!("[{name}]\n\tpath = {}\n", slashed(&more));
+    let mut wrong = Vec::new();
+    for (text, refused) in [
+        (format!("{plain}{}", tables("extensions")), true),
+        (format!("{plain}{}", tables("Extensions")), true),
+        (format!("\u{feff}{plain}{}", tables("EXTENSIONS")), true),
+        (format!("{plain}{}", included("include")), true),
+        (format!("{plain}{}", included("INCLUDE")), true),
+        // (a condition about the repository, which the file by itself does not have: the repository that is opened then says it)
+        (format!("{plain}{}", included("includeIf \"gitdir:**\"")), false),
+        (format!("{plain}# extensions, include\n"), false),
+        (format!("{plain}[a]\n\tb = extensions\n\tc = include\n"), false),
+        (format!("{plain}{}", tables("extension")), false),
+    ] {
+        std::fs::write(&config, &plain).unwrap();
+        let git = common::native([]);
+        git.open(&scene.fixture.repo).unwrap();
+        std::fs::write(&config, &text).unwrap();
+        let answer = git.lock_worktree(repo, &side, None);
+        let by_name =
+            |error: &anyhow::Error| unsupported(error).is_some_and(|refusal| refusal.requirement.contains("reftable"));
+        match &answer {
+            Ok(()) if !refused => git.unlock_worktree(repo, &side).unwrap(),
+            Err(error) if refused && by_name(error) => {}
+            _ => wrong.push(format!("{text}\n{answer:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Settings that were spoilt since the repository was opened stop each write before it changes something, also where
+/// nothing in the text speaks of a format.
+#[test]
+fn with_spoilt_settings_no_write_changes_anything() {
+    type Spoil = fn(&Path);
+    let spoilt: [(&str, Spoil); 3] = [
+        ("a section that does not end", |config| {
+            let text = std::fs::read_to_string(config).unwrap();
+            std::fs::write(config, format!("{text}[branch \"mai")).unwrap();
+        }),
+        ("a version that is no number", |config| {
+            let text = std::fs::read_to_string(config).unwrap();
+            std::fs::write(config, format!("{text}[core]\n\trepositoryFormatVersion = one\n")).unwrap();
+        }),
+        ("a folder in its place", |config| {
+            std::fs::remove_file(config).unwrap();
+            std::fs::create_dir(config).unwrap();
+        }),
+    ];
+    let rows: Vec<_> = spoilt.iter().flat_map(|spoil| writes().into_iter().map(move |row| (*spoil, row))).collect();
+    let wrong = in_turns(rows, |((how, spoil), Row { name, before, call })| {
+        let scene = Scene::new(Kind::FilesSha1, "spoilt");
+        before(&scene);
+        spoil(&scene.repo.common_directory.join("config"));
+        let taken = formats::snapshot(&scene.fixture.sandbox.root);
+        let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(&common::native([]), &scene)));
+        let changed = differences(&scene, &taken);
+        println!(
+            "{name}, {how}: {}",
+            match &answer {
+                Ok(Ok(())) => "done".to_string(),
+                Ok(Err(error)) => format!("{error:#}").replace(&slashed(&scene.fixture.sandbox.root), "<root>"),
+                Err(_) => "(Git could not be asked)".to_string(),
+            }
+        );
+        let refused = !matches!(answer, Ok(Ok(())));
+        (!refused || !changed.is_empty()).then(|| format!("{name}, {how}: {refused}, {changed:?}"))
+    });
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A submodule takes the format of its source; one the engine does not write is not put into the superproject.
 #[test]
 fn a_sha256_repository_is_not_added_as_a_submodule() {
@@ -892,12 +984,14 @@ const PROVEN_WITH_REPLACED: &[&str] = &[
     "lock_worktree",
     "unlock_worktree",
     "save_remote",
+    "set_repository_sign_in",
+    "forget_repository_sign_in",
     "sync_submodule_url",
     "turn_off_git_speed_ups",
 ];
 
-/// The command route of the tests has no Abort for a merge and no removal of a half-made worktree, and makes no note of an interrupted one or of a
-/// switch that stopped.
+/// There is no command for these, or none that says what will be lost first: an interrupted merge, a half-made worktree and
+/// a switch that stopped are noted by the app alone.
 const NOT_BY_COMMANDS: &[&str] = &[
     "abort_merge",
     "download_large_files",
@@ -907,6 +1001,40 @@ const NOT_BY_COMMANDS: &[&str] = &[
     "leave_stopped_switch",
     "remove_half_made_worktree",
 ];
+
+/// What a person types for the write `name` of [`writes`], in the same scene. None: nobody has written it down here.
+fn typed(name: &str) -> Option<fn(&Plain, &Scene) -> anyhow::Result<()>> {
+    fn git(git: &Plain, folder: &Path, args: &[&str]) -> anyhow::Result<()> {
+        git.run(folder, args).ok().map(drop)
+    }
+    Some(match name {
+        "create_branch" => |plain, on| plain.create_branch(&on.repo, "new"),
+        "move_worktree" => |plain, on| {
+            let (from, to) = (slashed(&on.fixture.side), slashed(&on.fixture.sandbox.path(&["moved"])));
+            git(plain, &on.fixture.repo, &["worktree", "move", &from, &to])
+        },
+        "lock_worktree" => |plain, on| {
+            git(plain, &on.fixture.repo, &["worktree", "lock", "--reason", "away", &slashed(&on.fixture.side)])
+        },
+        "unlock_worktree" => {
+            |plain, on| git(plain, &on.fixture.repo, &["worktree", "unlock", &slashed(&on.fixture.side)])
+        }
+        "save_remote" | "forget_repository_sign_in" => {
+            |plain, on| git(plain, &on.fixture.repo, &["remote", "add", "second", "https://example.com/second.git"])
+        }
+        "set_repository_sign_in" => |plain, on| {
+            git(plain, &on.fixture.repo, &["remote", "add", "second", "https://example.com/second.git"])?;
+            git(plain, &on.fixture.repo, &["config", "credential.https://example.com.useHttpPath", "true"])
+        },
+        "sync_submodule_url" => {
+            |plain, on| git(plain, &on.fixture.repo, &["submodule", "sync", "--recursive", "--", "library"])
+        }
+        "turn_off_git_speed_ups" => {
+            |plain, on| git(plain, &on.fixture.repo, &["config", "--unset-all", "core.untrackedCache"])
+        }
+        _ => return None,
+    })
+}
 
 /// What differs between the write by the engine and by Git with `what` replaced. A refusal by name that changed nothing is
 /// no difference when `may_refuse`.
@@ -930,8 +1058,9 @@ fn twins_differ(row: &Row, what: Replaced, may_refuse: bool) -> Option<String> {
     if NOT_BY_COMMANDS.contains(&row.name) {
         return Some(format!("{} {what:?}: has no twin", row.name));
     }
+    let Some(typed) = typed(row.name) else { return Some(format!("{} {what:?}: what does a person type?", row.name)) };
     let theirs = made();
-    let answer = (row.call)(&gits(), &theirs);
+    let answer = typed(&Plain::with(dated()), &theirs);
     let (left, right) = (left_behind(&ours, &outcome), left_behind(&theirs, &answer));
     let only = |a: &[String], b: &[String]| a.iter().filter(|line| !b.contains(line)).cloned().collect::<Vec<_>>();
     (left != right).then(|| {

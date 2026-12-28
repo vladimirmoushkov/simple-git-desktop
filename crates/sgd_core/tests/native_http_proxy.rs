@@ -398,6 +398,13 @@ fn a_server_that_closes_its_connections_without_a_word_is_asked_again() {
 
 // ---- a proxy that speaks TLS ---------------------------------------------------------------------------------------
 
+/// These repositories take no older TLS than 1.3.
+fn limited(works: &[&Path]) {
+    for work in works {
+        run_git(work, &["config", "http.sslVersion", "tlsv1.3"]);
+    }
+}
+
 const CHILD: &str = "SGD_HTTPS_PROXY_CHILD";
 
 /// The certificates the system trusts come from `SSL_CERT_FILE`, which OpenSSL reads once: a child process has the test's.
@@ -414,7 +421,7 @@ fn a_proxy_that_speaks_tls_is_trusted_by_the_system_only() {
         .output()
         .unwrap();
     let said = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-    assert!(output.status.success() && said.contains("child: 8 cases"), "{:?}: {said}", output.status);
+    assert!(output.status.success() && said.contains("child: 10 cases"), "{:?}: {said}", output.status);
 }
 
 #[test]
@@ -428,12 +435,14 @@ fn https_proxy_child() {
     let authority = text(&files[0].with_file_name("ca.pem"));
     let scratch = Scratch::new("hp_tls");
     let (mut cases, mut skipped) = (0, 0);
-    // the host the proxy is called by, where it listens, which certificate it shows (for `localhost` and 127.0.0.1)
-    for (host, bind, own, works) in [
-        ("localhost", "127.0.0.1", true, true),
-        ("127.0.0.1", "127.0.0.1", true, true),
-        ("127.0.0.2", "127.0.0.2", true, false),
-        ("localhost", "127.0.0.1", false, false),
+    // the host the proxy is called by, where it listens, which certificate it shows (for `localhost` and 127.0.0.1), and
+    // whether it speaks TLS 1.2 where http.sslVersion asks for 1.3: that is for the server alone
+    for (host, bind, own, works, is_older) in [
+        ("localhost", "127.0.0.1", true, true, false),
+        ("127.0.0.1", "127.0.0.1", true, true, false),
+        ("127.0.0.2", "127.0.0.2", true, false, false),
+        ("localhost", "127.0.0.1", false, false, false),
+        ("localhost", "127.0.0.1", true, true, true),
     ] {
         // (a Mac has no other address than 127.0.0.1 there, until somebody adds one)
         if std::net::TcpListener::bind((bind, 0)).is_err() {
@@ -444,9 +453,12 @@ fn https_proxy_child() {
         let (cert, key) = if own { (&files[0], &files[1]) } else { (&files[2], &files[3]) };
         let (cert, key) = (text(cert), text(key));
         for secure in [false, true] {
-            let what = format!("proxy {host} at {bind}, trusted certificate: {own}, https address: {secure}");
+            let what = format!(
+                "proxy {host} at {bind}, trusted certificate: {own}, https address: {secure}, TLS 1.2: {is_older}"
+            );
             let name = format!("hp-tls-{cases}");
-            let options = ["--log-heads", "--auth", PROXY_AUTH, "--bind", bind, "--cert", &cert, "--key", &key];
+            let mut options = vec!["--log-heads", "--auth", PROXY_AUTH, "--bind", bind, "--cert", &cert, "--key", &key];
+            options.extend(is_older.then_some("--tls-1-2"));
             let proxy = harness::proxy(&name, &options);
             let at = format!("https://{PROXY_USER}:{PROXY_PASSWORD}@{host}:{}", proxy.port);
             let (server, scheme) =
@@ -454,6 +466,9 @@ fn https_proxy_child() {
             let (_, tip) = seeded(server, &scratch, &name);
             let address = format!("{scheme}://{USER}:{PASSWORD}@git.example.test:{}/{name}.git", server.port);
             let (theirs, ours) = pair(&scratch, &address, &at);
+            if is_older {
+                limited(&[&theirs, &ours]);
+            }
             let reached = server.header_log().len();
             let authority = format!("http.proxySSLCAInfo={authority}");
             let (worked, said) = try_git(&theirs, &["-c", &authority, "fetch", "origin"]);
@@ -483,6 +498,18 @@ fn https_proxy_child() {
                 assert_eq!(server.header_log().len(), after_git, "{what}");
                 assert!(untrusted_certificate(&error).is_none(), "{what}: the server's certificate was asked about");
                 assert!(format!("{error:#}").contains("the certificate of the proxy"), "{what}: {error:#}");
+            }
+            if is_older && secure {
+                // the server behind it is not let off
+                let old = ["--tls-cert", &cert, "--tls-key", &key, "--tls-version", "1.2"];
+                let old = harness::backend("hp-tls-1.2", &old);
+                let address = format!("https://git.example.test:{}/r.git", old.port);
+                let (theirs, ours) = pair(&scratch, &address, &at);
+                limited(&[&theirs, &ours]);
+                assert!(!try_git(&theirs, &["-c", &authority, "-c", "http.sslVerify=false", "fetch", "origin"]).0);
+                let error = git.fetch(&git.open(&ours).unwrap(), &Cancel::new(), None).unwrap_err();
+                let said = format!("{error:#}");
+                assert!(said.contains("http.sslVersion allows no version of TLS before 1.3"), "{said}");
             }
             cases += 1;
         }

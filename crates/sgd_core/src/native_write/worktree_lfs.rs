@@ -4,7 +4,7 @@
 
 use super::checkout_guards::Change;
 use super::guards::FilterCheck;
-use super::worktree_writer::{Job, Kind, SYMLINK, parallel_with};
+use super::worktree_writer::{Job, Kind, SYMLINK, parallel_lent, parallel_with};
 use super::{flush, worktree_guard};
 use crate::Git;
 use crate::lfs::fetch::Missing;
@@ -35,41 +35,41 @@ pub(super) fn without_lfs(resolved: Resolved, ours: bool) -> (Resolved, bool) {
 }
 
 /// A blob of the size of a pointer that is one.
-pub(super) fn is_pointer(repo: &Repository, id: Oid) -> bool {
-    pointer_of(repo, id).is_some()
+pub(super) fn is_pointer(odb: &git2::Odb<'_>, id: Oid) -> bool {
+    pointer_of(odb, id).is_some()
 }
 
-fn pointer_of(repo: &Repository, id: Oid) -> Option<Pointer> {
-    let small = repo.odb().and_then(|odb| odb.read_header(id)).is_ok_and(|(size, _)| size < pointer::LIMIT);
-    if small { pointer::decode(repo.find_blob(id).ok()?.content()) } else { None }
+fn pointer_of(odb: &git2::Odb<'_>, id: Oid) -> Option<Pointer> {
+    let small = odb.read_header(id).is_ok_and(|(size, _)| size < pointer::LIMIT);
+    if small { pointer::decode(super::find_blob(odb, id).ok()?.data()) } else { None }
 }
 
 /// Reads the working file of a Git LFS file and compares it with its entry in the index.
 pub(super) fn state(
-    repo: &Repository,
+    odb: &git2::Odb<'_>,
     converter: &Converter,
     file: &Path,
     id: Oid,
     plan: Plan,
     reading: &Reading,
 ) -> std::result::Result<State, String> {
-    let blob = repo.find_blob(id).map_err(|error| error.message().to_string())?;
-    let worktree = converter.to_worktree(plan, blob.content(), id);
-    leaving::state(file, blob.content(), &worktree, reading).map_err(|error| super::path_removal::reason(&error))
+    let blob = super::find_blob(odb, id).map_err(|error| error.message().to_string())?;
+    let worktree = converter.to_worktree(plan, blob.data(), id);
+    leaving::state(file, blob.data(), &worktree, reading).map_err(|error| super::path_removal::reason(&error))
 }
 
 /// Whether the working `file` holds what the move writes there: the content of the pointer, or the pointer itself.
 pub(super) fn holds(
-    repo: &Repository,
+    odb: &git2::Odb<'_>,
     converter: &Converter,
     file: &Path,
     id: Oid,
     plan: Plan,
     reading: &Reading,
 ) -> bool {
-    let Ok(blob) = repo.find_blob(id) else { return false };
-    let worktree = converter.to_worktree(plan, blob.content(), id);
-    leaving::state(file, blob.content(), &worktree, reading).is_ok_and(|state| state != State::Changed)
+    let Ok(blob) = super::find_blob(odb, id) else { return false };
+    let worktree = converter.to_worktree(plan, blob.data(), id);
+    leaving::state(file, blob.data(), &worktree, reading).is_ok_and(|state| state != State::Changed)
 }
 
 /// Settles what the files of `written` (places in `jobs`) get and puts the content of the files of `going`, which the
@@ -95,36 +95,41 @@ pub(super) fn settle(
     }
 
     // what is written
+    let odb = repo.odb().map_err(|error| super::fatal(&error))?;
     let written: Vec<(usize, Oid, u32, Plan)> = written
         .iter()
         .filter(|&&at| !jobs[at].already)
         .filter_map(|&at| jobs[at].new.map(|(id, mode)| (at, id, mode, jobs[at].plan.unwrap_or(VERBATIM))))
-        .filter(|(_, id, mode, _)| *mode != SYMLINK && is_pointer(repo, *id))
+        .filter(|(_, id, mode, _)| *mode != SYMLINK && is_pointer(&odb, *id))
         .collect();
     let mut arriving = 0u64;
     let (mut missing, mut coming_to): (Vec<Missing>, Vec<usize>) = (Vec::new(), Vec::new());
     let mut damaged = std::collections::BTreeSet::new();
     if !written.is_empty() {
         // (what a file keeps in the store counts as if nothing of it were there)
-        let size = |(_, id, ..): &(usize, Oid, u32, Plan)| pointer_of(repo, *id).map_or(0, |pointer| pointer.size);
+        let size = |(_, id, ..): &(usize, Oid, u32, Plan)| pointer_of(&odb, *id).map_or(0, |pointer| pointer.size);
         let coming = written.iter().map(size).chain(going.iter().map(|(_, pointer)| pointer.size));
         reading.copies.allow(&store, workdir, coming.fold(0u64, u64::saturating_add));
         let smudge = Smudge::of(git, repo, &config).map_err(|reason| refuse(format!("Git LFS: {reason}")))?;
         let smudge = if reading.wants_contents() { smudge.with_contents() } else { smudge };
-        let decided = parallel_with(
+        let objects = super::Objects::of(repo);
+        let decided = parallel_lent(
+            0,
             &written,
             &stop,
-            || Repository::open(workdir).ok(),
-            |worker_repo, (_, id, mode, plan)| {
-                let blob = worker_repo
-                    .as_ref()
-                    .and_then(|repo| worktree_guard::expected_bytes(repo, converter, *plan, *id, *mode));
+            Some(repo.odb().ok()),
+            || objects.open().ok(),
+            |odb, (_, id, mode, plan)| {
+                let blob =
+                    odb.as_ref().and_then(|odb| worktree_guard::expected_bytes(odb, converter, *plan, *id, *mode));
                 match blob {
                     // (which rights an executable file gets, only its making tells)
                     Some(blob) => smudge.decide(&blob, reading, *mode & 0o100 == 0),
                     None => Err(Unwritable::Other("its pointer could not be read".to_string())),
                 }
             },
+            &|| {},
+            1,
         );
         reading.check()?;
         let brought = jobs.iter().find(|job| job.path == left_out::FILE).map(|job| job.new);
@@ -448,16 +453,20 @@ fn look_ahead_by(
             named_large.push((path, id));
         }
     }
-    let git_dir = repo.path();
-    let pointers = parallel_with(
+    let objects = super::Objects::of(repo);
+    let pointers = parallel_lent(
+        0,
         &named_large,
         &stop,
-        || Repository::open(git_dir).ok(),
-        |repo, (_, id)| {
-            let odb = repo.as_ref()?.odb().ok()?;
+        Some(repo.odb().ok()),
+        || objects.open().ok(),
+        |odb, (_, id)| {
+            let odb = odb.as_ref()?;
             let is_small = odb.read_header(*id).is_ok_and(|(size, _)| size < pointer::LIMIT);
             is_small.then(|| odb.read(*id).ok()).flatten().and_then(|blob| pointer::decode(blob.data()))
         },
+        &|| {},
+        1,
     );
     reading.check()?;
     let large: Vec<(&str, Pointer)> =

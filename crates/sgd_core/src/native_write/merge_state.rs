@@ -8,7 +8,7 @@
 //! compare each text with the real command's.
 //!
 //! The `refuse_*_settings` name every setting that would change one of these texts or make Git do more than is reproduced
-//! (rerere, `merge.suppressDest`, branch descriptions, ...), each where Git comes to it.
+//! (`merge.suppressDest`, branch descriptions, ...), each where Git comes to it.
 
 use super::flush::{self, Own};
 use super::guards;
@@ -19,22 +19,25 @@ use crate::ref_store::{Pseudo, set_pseudo};
 use crate::trailer_block::ends_in_trailers;
 use anyhow::Result;
 use git2::{Oid, Repository};
+use std::io::ErrorKind;
 use std::path::Path;
 
-fn setting(config: &git2::Config, key: &str) -> Option<String> {
-    config.get_string(key).ok().map(|v| v.trim().to_ascii_lowercase())
-}
-
-fn is_true(value: &str) -> bool {
-    matches!(value, "true" | "yes" | "on" | "1")
+/// Whether `key` is on. For the settings that Git reads line by line: it stops at one it can't read, also where a later line
+/// counts.
+fn is_on(config: &git2::Config, key: &str, operation: &str) -> Result<bool> {
+    let mut on = false;
+    for line in config_value::all(config, key).unsupported(operation)? {
+        on = line.flag().unsupported(operation)?;
+    }
+    Ok(on)
 }
 
 /// Refuses, by name and before anything is written, a setting that changes what `git cherry-pick` writes and is not
 /// reproduced here. (The `merge.*` settings of messages and `merge.autostash` are for `git merge` alone. What matters at a
-/// conflict is asked for there: [`refuse_conflict_settings`].)
+/// conflict is asked for there: [`conflict_settings`].)
 pub fn refuse_pick_settings(repo: &Repository, operation: &str) -> Result<()> {
     let config = config_value::as_they_are(repo)?;
-    guards::refuse_valueless(&config, operation, &["merge.conflictstyle", "core.commentchar"])?;
+    guards::refuse_valueless(&config, operation, &["core.commentchar"])?;
     refuse_conflict_style(&config, operation)?;
     if guards::comment_char(&config).is_none() {
         return Err(refused(operation, "core.commentChar is not a single character".into()));
@@ -51,9 +54,9 @@ fn refused(operation: &str, what: String) -> anyhow::Error {
 /// the other two are asked for where Git comes to them.
 pub fn refuse_settings_of_every_merge(repo: &Repository, operation: &str, current_branch: Option<&str>) -> Result<()> {
     let config = config_value::as_they_are(repo)?;
-    guards::refuse_valueless(&config, operation, &["merge.conflictstyle", "core.commentchar"])?;
+    guards::refuse_valueless(&config, operation, &["core.commentchar"])?;
     refuse_conflict_style(&config, operation)?;
-    if setting(&config, "merge.verifysignatures").is_some_and(|v| is_true(&v)) {
+    if is_on(&config, "merge.verifysignatures", operation)? {
         return Err(refused(operation, "merge.verifysignatures is on".to_string()));
     }
     if let Some(branch) = current_branch
@@ -65,22 +68,23 @@ pub fn refuse_settings_of_every_merge(repo: &Repository, operation: &str, curren
 }
 
 fn refuse_conflict_style(config: &git2::Config, operation: &str) -> Result<()> {
-    match setting(config, "merge.conflictstyle") {
-        Some(style) if !matches!(style.as_str(), "merge" | "diff3" | "zdiff3") => {
-            Err(refused(operation, format!("merge.conflictStyle is {style}")))
+    for line in config_value::all(config, "merge.conflictstyle").unsupported(operation)? {
+        let style = line.text().unsupported(operation)?;
+        if !matches!(style, "merge" | "diff3" | "zdiff3") {
+            return Err(refused(operation, format!("merge.conflictStyle is '{style}'")));
         }
-        _ => Ok(()),
     }
+    Ok(())
 }
 
 /// The part for a merge that makes a commit: what is in its message, and its signature.
 pub fn refuse_message_settings(repo: &Repository, operation: &str) -> Result<()> {
     let config = config_value::as_they_are(repo)?;
-    guards::refuse_valueless(&config, operation, &["merge.suppressdest", "merge.branchdesc"])?;
+    guards::refuse_valueless(&config, operation, &["merge.suppressdest"])?;
     if config_value::setting(&config, "merge.suppressDest").unsupported(operation)?.is_some() {
         return Err(refused(operation, "merge.suppressDest is set".into()));
     }
-    if setting(&config, "merge.branchdesc").is_some_and(|v| is_true(&v)) {
+    if is_on(&config, "merge.branchdesc", operation)? {
         let why = "merge.branchDesc is on, which adds branch descriptions to the merge message";
         return Err(refused(operation, why.into()));
     }
@@ -95,26 +99,72 @@ pub fn refuse_message_settings(repo: &Repository, operation: &str) -> Result<()>
     Ok(())
 }
 
-/// The part for a merge that conflicts, a stash apply's too: how a conflict is laid out, and `rerere`, which records it
-/// and may resolve it. Git does nothing of that for a merge without a conflict.
-pub fn refuse_conflict_settings(repo: &Repository, operation: &str) -> Result<()> {
+/// The part for a merge that conflicts, a stash apply's too: how a conflict is laid out, and `rerere`, for which Git looks
+/// only then.
+pub fn conflict_settings(repo: &Repository, operation: &str) -> Result<Rerere> {
     let config = config_value::as_they_are(repo)?;
-    guards::refuse_valueless(&config, operation, &["merge.conflictstyle", "rerere.enabled"])?;
     refuse_conflict_style(&config, operation)?;
+    // (nothing is recorded, so it changes nothing here; Git stops when it can't read it)
+    config_value::flag(&config, "rerere.autoupdate").unsupported(operation)?;
     // on when asked for, or when its folder is there and nothing says otherwise
-    match setting(&config, "rerere.enabled") {
-        Some(value) if is_true(&value) => {
-            let why = "rerere.enabled is on, and Git would reuse recorded resolutions";
-            return Err(refused(operation, why.into()));
-        }
-        None if repo.commondir().join("rr-cache").is_dir() => {
-            let why = "the repository has an rr-cache folder, so Git would use rerere";
-            return Err(refused(operation, why.into()));
-        }
-        _ => {}
+    let enabled = config_value::flag(&config, "rerere.enabled").unsupported(operation)?;
+    let is_on = enabled.unwrap_or_else(|| repo.commondir().join("rr-cache").is_dir());
+    if is_on {
+        super::state_files_free(repo.path(), operation, &[OPEN_CONFLICTS])?;
     }
-    Ok(())
+    Ok(Rerere { is_on })
 }
+
+/// The file in which Git notes the open conflicts whose resolutions its next commit records: `<id>\t<path>\0` for each.
+const OPEN_CONFLICTS: &str = "MERGE_RR";
+
+/// Git's recorded resolutions, where a conflict is written. The engine neither uses nor records any (known difference in
+/// ARCHITECTURE.md), and `rr-cache` stays as it is.
+#[derive(Clone, Copy)]
+pub struct Rerere {
+    is_on: bool,
+}
+
+impl Rerere {
+    /// The conflicts in `paths` are written: what there is to say about it.
+    ///
+    /// The note of an earlier conflict in one of these files goes: one stays when what a stash changed is put back. Git writes
+    /// its new conflict in that place. With the old one there, Git's next commit would record the resolution of the new
+    /// conflict for the old one, and use it for that later (test `the_note_of_an_earlier_conflict_in_the_file_goes`).
+    pub fn is_left_out(self, repo: &Repository, paths: &[String]) -> Vec<String> {
+        if !self.is_on {
+            return Vec::new();
+        }
+        let mut said = vec![NOT_USED.to_string()];
+        if let Err(error) = forget_open_conflicts(repo, paths) {
+            said.push(format!(
+                "Git still has a note of an earlier conflict in one of these files ({}). Run `git rerere clear` in a \
+                 terminal before you commit there: Git would record this resolution for the earlier conflict.",
+                super::why(&error)
+            ));
+        }
+        said
+    }
+}
+
+fn forget_open_conflicts(repo: &Repository, paths: &[String]) -> Result<()> {
+    let noted = match std::fs::read(repo.path().join(OPEN_CONFLICTS)) {
+        Ok(noted) => noted,
+        // (with a folder there Git cannot record anything either)
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::IsADirectory) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let is_other = |note: &&[u8]| {
+        let path = note.splitn(2, |byte| *byte == b'\t').nth(1).unwrap_or_default();
+        !paths.iter().any(|conflict| path.strip_suffix(b"\0") == Some(conflict.as_bytes()))
+    };
+    let others = noted.split_inclusive(|byte| *byte == 0).filter(is_other).collect::<Vec<_>>().concat();
+    if others == noted { Ok(()) } else { super::integrate::write_state_file(repo.path(), OPEN_CONFLICTS, &others) }
+}
+
+/// What a conflict says where Git would look at its recorded resolutions.
+const NOT_USED: &str = "Git would have looked for recorded resolutions of these conflicts (rerere). Simple Git Desktop does \
+                        not use them, and does not record how you resolve these conflicts.";
 
 /// The comment character of the repository's messages.
 pub fn comment_character(repo: &Repository) -> u8 {
@@ -256,9 +306,11 @@ pub enum Style {
     Zdiff3,
 }
 
-/// `merge.conflictStyle`, which `refuse_conflict_settings` has checked.
+/// `merge.conflictStyle`, which `conflict_settings` has checked.
 pub fn conflict_style(repo: &Repository) -> Style {
-    match config_value::as_they_are(repo).ok().and_then(|c| setting(&c, "merge.conflictstyle")).as_deref() {
+    let style =
+        config_value::as_they_are(repo).ok().and_then(|c| config_value::text(&c, "merge.conflictstyle").ok()?);
+    match style.as_deref() {
         Some("diff3") => Style::Diff3,
         Some("zdiff3") => Style::Zdiff3,
         _ => Style::Merge,

@@ -26,9 +26,7 @@ fn describe(status: &RepositoryStatus) -> String {
 
 /// The built-in status of `checkout` must equal Git's, with no program started.
 fn assert_same(checkout: &Path, what: &str) -> RepositoryStatus {
-    let oracle = common::git();
-    let location = oracle.open(checkout).expect("open (oracle)");
-    let want = oracle.status_command(&location).expect("git status");
+    let want = common::oracle::workspace_status(checkout).expect("git status");
     let built_in = native();
     let location = built_in.open(checkout).expect("open");
     let got =
@@ -71,9 +69,7 @@ fn describe_without(status: &RepositoryStatus, except: &[&str]) -> String {
 /// The built-in status equals Git's for every path but `unread`, which it names (with a reason) instead of giving
 /// a row: a refusal covers the file it concerns and nothing else.
 fn assert_same_but(checkout: &Path, unread: &[&str], what: &str) -> RepositoryStatus {
-    let oracle = common::git();
-    let location = oracle.open(checkout).expect("open (oracle)");
-    let want = oracle.status_command(&location).expect("git status");
+    let want = common::oracle::workspace_status(checkout).expect("git status");
     let built_in = native();
     let location = built_in.open(checkout).expect("open");
     let got =
@@ -370,8 +366,7 @@ fn a_deleted_file_with_the_content_of_an_unmerged_one_keeps_its_row() {
     assert_same(&repo, "no content is the same");
     sandbox.write(&repo, "open.txt", "the same words\n");
     let paths = |status: &RepositoryStatus| status.changes.iter().map(|change| change.path.clone()).collect::<Vec<_>>();
-    let git = common::git();
-    let theirs = git.status_command(&git.open(&repo).unwrap()).unwrap();
+    let theirs = common::oracle::workspace_status(&repo).unwrap();
     assert_eq!(paths(&theirs), ["other.txt", "open.txt"]);
     let git = native();
     let ours = git.status(&git.open(&repo).unwrap()).unwrap();
@@ -384,8 +379,7 @@ fn a_deleted_file_with_the_content_of_an_unmerged_one_keeps_its_row() {
         let row = status.changes.iter().find(|change| change.path == "kept.txt").expect("a row");
         (row.index_code, row.worktree_code)
     };
-    let git = common::git();
-    assert_eq!(kept(&git.status_command(&git.open(&repo).unwrap()).unwrap()), ('M', '.'));
+    assert_eq!(kept(&common::oracle::workspace_status(&repo).unwrap()), ('M', '.'));
     assert!(run(&repo, &["status", "--no-renames", "--porcelain"]).contains("MD kept.txt"));
     let git = native();
     assert_eq!(kept(&git.status(&git.open(&repo).unwrap()).unwrap()), ('M', 'D'));
@@ -576,6 +570,8 @@ fn compare_random_cases(part: u64, cases: usize) {
     let seed = seed(part);
     let mut random = Random(seed);
     let sandbox = Sandbox::new(&format!("g2_d6_random_{part}"));
+    // the commits' files, over all cases: two empty lists every time would compare nothing
+    let mut compared = 0;
     for case in 0..cases {
         let root = sandbox.path(&[&format!("case{case}")]);
         std::fs::create_dir_all(&root).unwrap();
@@ -592,9 +588,8 @@ fn compare_random_cases(part: u64, cases: usize) {
         assert_same(&root, &format!("{what}: the staged status"));
         run(&root, &["commit", "--quiet", "--allow-empty", "-m", "moves"]);
         let tip = run(&root, &["rev-parse", "HEAD"]).trim().to_string();
-        let oracle = common::git();
-        let location = oracle.open(&root).expect("open");
-        let want = oracle.commit_files_command(&location, &tip, None).expect("git diff-tree");
+        let want = common::oracle::commit_files(&root, &tip, None).expect("git diff-tree");
+        compared += want.len();
         let built_in = native();
         let location = built_in.open(&root).expect("open");
         let got = built_in.commit_files(&location, &tip, None).unwrap_or_else(|e| panic!("{what}: {e:#}"));
@@ -602,6 +597,7 @@ fn compare_random_cases(part: u64, cases: usize) {
         assert!(built_in.cli_attempts().is_empty(), "{what}: {:?}", built_in.cli_attempts());
         sgd_core_cleanup(&root);
     }
+    assert!(compared > 0, "no case committed a file");
 }
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -722,8 +718,8 @@ fn d6_a_commit_with_501_added_files_and_one_deleted_has_its_files() {
         sandbox.write(&path, &format!("many/f{i}.txt"), &format!("file {i}\n"));
     }
     let tip = sandbox.commit(&path, "many");
-    let oracle = common::git();
-    let want = oracle.commit_files_command(&oracle.open(&path).unwrap(), &tip, None).unwrap();
+    let want = common::oracle::commit_files(&path, &tip, None).unwrap();
+    assert_eq!(want.len(), 502, "every file of the commit");
     let built_in = native();
     let got = built_in.commit_files(&built_in.open(&path).unwrap(), &tip, None).expect("the files of the commit");
     assert_eq!(format!("{want:?}"), format!("{got:?}"));

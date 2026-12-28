@@ -141,7 +141,7 @@ fn pick(git: &Git, location: &RepositoryLocation, request: &DiffRequest, wanted:
 }
 
 fn stage(twins: &Twins, path: &str, kind: DiffKind, wanted: &[(char, &str)]) {
-    let git = common::git();
+    let git = common::native([]);
     let location = location(&git, &twins.app);
     let request = request(&twins.app, path, None, kind);
     let pick = pick(&git, &location, &request, wanted);
@@ -206,7 +206,7 @@ fn a_selection_crossing_two_adjacent_hunks_stages_both_parts() {
         // Lines 5 and 13 replaced: seven unchanged lines between them, so Git prints two hunks that touch.
         sandbox.write(dir, "f.txt", &numbered(20, &[(5, "FIVE"), (13, "THIRTEEN")]));
     });
-    let git = common::git();
+    let git = common::native([]);
     let location = location(&git, &twins.app);
     let request = request(&twins.app, "f.txt", None, DiffKind::Worktree);
     let hunks = git.patch(&location, &request).unwrap().iter().filter(|l| l.kind == PatchLineKind::Hunk).count();
@@ -356,7 +356,7 @@ fn an_untracked_pick_respects_the_files_line_ending_attributes() {
     let dir = sandbox.init("repo");
     sandbox.write(&dir, ".gitattributes", "*.txt text eol=lf\n");
     let file = sandbox.write_bytes(&dir, "n.txt", b"x\r\ny\r\n");
-    let git = common::git();
+    let git = common::native([]);
     let location = location(&git, &dir);
     let request = request(&dir, "n.txt", None, DiffKind::Untracked);
     let picked = pick(&git, &location, &request, &[('+', "y")]);
@@ -371,7 +371,7 @@ fn a_failed_write_leaves_a_new_file_untracked() {
     let dir = sandbox.init("repo");
     sandbox.commit(&dir, "base");
     sandbox.write(&dir, "n.txt", "x\ny\n");
-    let git = common::git();
+    let git = common::native([]);
     let location = location(&git, &dir);
     let request = request(&dir, "n.txt", None, DiffKind::Untracked);
     let mut wrong = pick(&git, &location, &request, &[('+', "y")]);
@@ -386,7 +386,7 @@ fn stale_untracked_pick_preserves_the_version_staged_elsewhere() {
     let sandbox = Sandbox::new("lines_stale_staged");
     let dir = sandbox.init("repo");
     let file = sandbox.write(&dir, "n.txt", "x\ny\n");
-    let git = common::git();
+    let git = common::native([]);
     let location = location(&git, &dir);
     let request = request(&dir, "n.txt", None, DiffKind::Untracked);
     let picked = pick(&git, &location, &request, &[('+', "y")]);
@@ -405,7 +405,7 @@ fn stale_untracked_pick_preserves_the_version_staged_elsewhere() {
 #[test]
 fn stale_untracked_pick_refuses_a_directory_an_ignored_file_or_an_intent_to_add() {
     let sandbox = Sandbox::new("lines_stale_untracked");
-    let git = common::git();
+    let git = common::native([]);
     for case in ["directory", "ignored", "intent"] {
         let dir = sandbox.init(case);
         let file = sandbox.write(&dir, "n.txt", "x\ny\n");
@@ -440,7 +440,7 @@ fn an_untracked_pick_treats_the_name_as_a_literal_path() {
     let dir = sandbox.init("repo");
     sandbox.write(&dir, "a[b] c.txt", "x\ny\n");
     sandbox.write(&dir, "ab c.txt", "other\n");
-    let git = common::git();
+    let git = common::native([]);
     let location = location(&git, &dir);
     let request = request(&dir, "a[b] c.txt", None, DiffKind::Untracked);
     let picked = pick(&git, &location, &request, &[('+', "y")]);
@@ -465,7 +465,7 @@ fn lines_of_a_deleted_file_and_all_of_it() {
 }
 
 fn unstage(twins: &Twins, path: &str, old_path: Option<&str>, wanted: &[(char, &str)]) {
-    let git = common::git();
+    let git = common::native([]);
     let location = location(&git, &twins.app);
     let request = request(&twins.app, path, old_path, DiffKind::Index);
     let pick = pick(&git, &location, &request, wanted);
@@ -495,6 +495,29 @@ fn unstaging_lines_of_a_staged_change() {
     assert_same_state(&twins.app, &twins.git);
 }
 
+/// Unstages lines of a change whose old last line has no line feed. `left` stays staged, as when Git applies `hunk`.
+fn unstage_at_the_end(committed: &str, staged: &str, wanted: &[(char, &str)], hunk: &str, left: &str) {
+    let twins = twins("lines_eol_back", false, |sandbox, dir| {
+        commit_file(sandbox, dir, "e.txt", committed.as_bytes());
+        sandbox.write_bytes(dir, "e.txt", staged.as_bytes());
+        run(dir, &["add", "e.txt"]);
+    });
+    unstage(&twins, "e.txt", None, wanted);
+    let patch = format!("diff --git a/e.txt b/e.txt\n--- a/e.txt\n+++ b/e.txt\n{hunk}\\ No newline at end of file\n");
+    apply_expected(&twins.git, patch.as_bytes());
+    assert_same_state(&twins.app, &twins.git);
+    assert_eq!(String::from_utf8_lossy(&run_bytes(&twins.app, None, &["show", ":e.txt"]).1), left);
+}
+
+/// It comes back on a line of its own, whether a line that stays staged is next to it or further on.
+#[test]
+fn unstaging_a_last_line_without_newline_leaves_the_lines_after_it_alone() {
+    let hunk = "@@ -1,2 +1,3 @@\n first\n+second\n third\n";
+    unstage_at_the_end("first\nsecond", "first\nthird", &[('-', "second")], hunk, "first\nsecond\nthird");
+    let hunk = "@@ -1,3 +1,3 @@\n a\n+b\n-c\n d\n";
+    unstage_at_the_end("a\nb", "a\nc\nd", &[('-', "b"), ('+', "c")], hunk, "a\nb\nd");
+}
+
 #[test]
 fn staging_lines_and_unstaging_the_same_lines_restores_the_index() {
     let sandbox = Sandbox::new("lines_round_trip");
@@ -503,7 +526,7 @@ fn staging_lines_and_unstaging_the_same_lines_restores_the_index() {
     sandbox.write(&dir, "f.txt", &numbered(30, &[(2, "TWO"), (15, "FIFTEEN\nextra"), (29, "")]));
     let original = state(&dir);
     let wanted = [('-', "line 2"), ('+', "TWO"), ('+', "extra"), ('-', "line 29"), ('+', "")];
-    let git = common::git();
+    let git = common::native([]);
     let location = location(&git, &dir);
     let staging = request(&dir, "f.txt", None, DiffKind::Worktree);
     git.apply_lines(&location, &staging, &pick(&git, &location, &staging, &wanted)).unwrap();
@@ -605,7 +628,7 @@ fn a_file_that_changed_since_it_was_shown_is_refused_and_nothing_is_staged() {
     let dir = sandbox.init("repo");
     commit_file(&sandbox, &dir, "f.txt", FIVE.as_bytes());
     sandbox.write(&dir, "f.txt", FIVE_CHANGED);
-    let git = common::git();
+    let git = common::native([]);
     let location = location(&git, &dir);
     let request = request(&dir, "f.txt", None, DiffKind::Worktree);
     let picked = pick(&git, &location, &request, &[('+', "four-b")]);
@@ -622,7 +645,7 @@ fn binary_files_and_conflicts_are_refused() {
     let dir = sandbox.init("repo");
     commit_file(&sandbox, &dir, "b.bin", b"a\0b\n");
     sandbox.write_bytes(&dir, "b.bin", b"a\0c\n");
-    let git = common::git();
+    let git = common::native([]);
     let location = location(&git, &dir);
     let pick = LinePick { removed: Vec::new(), added: vec![PickedLine { number: 1, text: "a".into() }] };
     let error = git.apply_lines(&location, &request(&dir, "b.bin", None, DiffKind::Worktree), &pick).unwrap_err();

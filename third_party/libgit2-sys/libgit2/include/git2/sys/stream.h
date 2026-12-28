@@ -162,6 +162,13 @@ struct git_stream {
 	 * when the stream cannot tell.
 	 */
 	int GIT_CALLBACK(has_answer)(git_stream *stream);
+
+	/**
+	 * Simple Git Desktop: called before `connect`; the connection gets no
+	 * older version of TLS than the person allows. NULL when the stream has
+	 * no such limit.
+	 */
+	int GIT_CALLBACK(limit_tls)(git_stream *stream);
 };
 
 typedef struct {

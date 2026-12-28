@@ -1,7 +1,6 @@
 //! The comparison tests for what lane C builds after its guard module (`create a stash`, `apply a stash`,
-//! `take_conflict_side`): the same calls through the command route (the oracle, `Git::with_environment`) and through
-//! the built-in engine, in two copies of one disposable repository, and the whole Git folder and the working folder
-//! compared after each call (times masked).
+//! `take_conflict_side`): the plain Git commands (`common/git_does.rs`) and the built-in engine, in two copies of one
+//! disposable repository, and the whole Git folder and the working folder compared after each call (times masked).
 //!
 //! A native call that ends in `Unsupported` is never counted as a pass.
 
@@ -9,10 +8,13 @@
 mod common;
 #[path = "t5c_support/dump.rs"]
 mod dump;
+#[path = "common/git_does.rs"]
+mod git_does;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
-use sgd_core::{Cancel, ConflictSide, Git, StashEntry};
+use git_does::{Plain, Writes as _};
+use sgd_core::{Cancel, ConflictSide, StashEntry};
 use std::path::{Path, PathBuf};
 use support::*;
 
@@ -24,10 +26,10 @@ struct Sides {
     native_root: PathBuf,
 }
 
-fn oracle(time: i64) -> Git {
+fn oracle(time: i64) -> Plain {
     let mut variables = base_variables();
     variables.extend(dated(time));
-    Git::with_environment(common::git_executable(), variables)
+    Plain::with(variables)
 }
 
 fn fixture(dir: &Path) {
@@ -736,13 +738,6 @@ fn a_stash_that_conflicts_and_cannot_be_applied_changes_nothing() {
             b(|d| write(d, "sub/c.txt", "mine\n")),
         ),
         ("an untracked file in the way", "already exists", b(|d| write(d, "u.txt", "mine\n"))),
-        (
-            "rerere",
-            "rerere.enabled",
-            b(|d| {
-                git_ok(d, &["config", "rerere.enabled", "true"]);
-            }),
-        ),
         ("marker size", "conflict-marker-size", b(|d| write(d, ".git/info/attributes", "* conflict-marker-size=9\n"))),
     ];
     for (label, said, more) in cases {
@@ -792,9 +787,9 @@ fn applying_a_stash_whose_list_changed_is_refused_with_nothing_touched() {
     for dir in [&s.command, &s.native] {
         git_ok(dir, &["stash", "drop", "--quiet", "stash@{0}"]);
     }
-    let expected = oracle(T0 + 700).apply_stash(&location(&s.command), &entry, false, &Cancel::new()).unwrap_err();
+    // (no command of Git is told which list was shown)
     let actual = native_dated(T0 + 700).apply_stash(&location(&s.native), &entry, false, &Cancel::new()).unwrap_err();
-    assert_eq!(format!("{actual:#}"), format!("{expected:#}"));
+    assert_eq!(format!("{actual:#}"), "The stash list changed. Try again.");
     same_state(&s, "after the refusal");
 }
 
@@ -864,13 +859,11 @@ fn taking_a_side_of_a_conflict_matches_the_command_route() {
 }
 
 #[test]
-fn a_path_without_a_conflict_is_refused_as_the_command_route_refuses() {
+fn a_path_without_a_conflict_is_refused_and_nothing_changes() {
     let s = sides("conflict_none", &|d| conflict(d, &|d| write(d, "a.txt", "o\n"), &|d| write(d, "a.txt", "t\n")));
-    let expected =
-        oracle(T0 + 800).take_conflict_side(&location(&s.command), "b.txt", ConflictSide::Ours, &Cancel::new());
     let actual =
         native_dated(T0 + 800).take_conflict_side(&location(&s.native), "b.txt", ConflictSide::Ours, &Cancel::new());
-    assert_eq!(format!("{:#}", actual.unwrap_err()), format!("{:#}", expected.unwrap_err()));
+    assert_eq!(format!("{:#}", actual.unwrap_err()), "b.txt has no conflict to resolve.");
     same_state(&s, "after the refusal");
 }
 

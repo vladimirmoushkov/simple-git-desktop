@@ -26,6 +26,10 @@ macro_rules! gated {
     };
 }
 
+// (behind the macro that it uses)
+#[path = "native_http_settings/protections.rs"]
+mod protections;
+
 /// A server that has nothing (404) and keeps the `X-` headers of every request.
 fn listener() -> (u16, Arc<Mutex<Vec<Vec<String>>>>) {
     listener_with("404 Not Found", "x-")
@@ -290,6 +294,11 @@ type Asked = Arc<Mutex<Vec<(String, bool)>>>;
 
 /// A server that has one branch, or that sends a request which starts with a `moved` word on to that address.
 fn repository_server(moved: Option<(&'static str, String)>) -> (u16, Asked) {
+    repository_server_that(moved, false)
+}
+
+/// The same; one that `asks_first` wants a sign-in with every request before it does anything else.
+fn repository_server_that(moved: Option<(&'static str, String)>, asks_first: bool) -> (u16, Asked) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let asked = Asked::default();
@@ -309,6 +318,9 @@ fn repository_server(moved: Option<(&'static str, String)>) -> (u16, Asked) {
             kept.lock().unwrap().push((what.split('?').next().unwrap().to_string(), with_it));
             let place = what.split(' ').nth(1).unwrap_or_default().to_string();
             let (status, more, body) = match &moved {
+                _ if asks_first && !with_it => {
+                    ("401 Unauthorized", "WWW-Authenticate: Basic realm=\"r\"\r\n".to_string(), String::new())
+                }
                 Some((method, to)) if what.starts_with(method) => {
                     let target = if to == "/" { format!("/moved{place}") } else { format!("{to}{place}") };
                     let target = target.replace("{port}", &port.to_string());

@@ -8,9 +8,12 @@
 mod common;
 #[path = "common/formats.rs"]
 mod formats;
+#[path = "common/git_does.rs"]
+mod git_does;
 
 use common::{run, run_input};
 use formats::{Fixture, Kind, git_at};
+use git_does::{Plain, Writes};
 use sgd_core::native_write::index_txn::set_before_lock_hook;
 use sgd_core::native_write::{lock_held, set_failpoint};
 use sgd_core::*;
@@ -169,7 +172,7 @@ struct Pair {
     ours: Fixture,
     theirs: Fixture,
     engine: Git,
-    git: Git,
+    git: Plain,
     /// The checkout the writes are in, below the sandbox.
     checkout: &'static str,
     compared: usize,
@@ -183,12 +186,11 @@ fn root(fixture: &Fixture) -> &Path {
 
 impl Pair {
     fn new(kind: Kind, name: &str) -> Pair {
-        let git = common::git();
         Pair {
             ours: formats::make(kind, &format!("{name}_ours")),
             theirs: formats::make(kind, &format!("{name}_theirs")),
             engine: common::native([]),
-            git,
+            git: Plain::with(Vec::new()),
             checkout: "repo",
             compared: 0,
             wrong: Vec::new(),
@@ -296,7 +298,7 @@ impl Pair {
         let files = to_stage(paths);
         let ours = self.engine.open(&self.at(&self.ours)).unwrap();
         let ours = told(self.engine.stage_cancellable(&ours, &files, &Cancel::new()));
-        let theirs = told(self.git.stage(&self.git.open(&self.at(&self.theirs)).unwrap(), &files));
+        let theirs = told(self.git.stage(&self.engine.open(&self.at(&self.theirs)).unwrap(), &files));
         self.compare(&format!("stage {what}"), ours.clone(), theirs);
         ours
     }
@@ -305,17 +307,15 @@ impl Pair {
         let files = to_unstage(paths);
         let ours = self.engine.open(&self.at(&self.ours)).unwrap();
         let ours = told(self.engine.unstage_cancellable(&ours, &files, &Cancel::new()));
-        let theirs = told(self.git.unstage(&self.git.open(&self.at(&self.theirs)).unwrap(), &files));
+        let theirs = told(self.git.unstage(&self.engine.open(&self.at(&self.theirs)).unwrap(), &files));
         self.compare(&format!("unstage {what}"), ours.clone(), theirs);
         ours
     }
 
     fn commit(&mut self, step: u64, what: &str, message: &str) -> Outcome {
         let ours = told(engine_commit(&common::native(dated(step)), &self.at(&self.ours), message));
-        let git = Git::with_environment(common::git_executable(), dated(step));
-        git.locations().confirmed();
-        let place = git.open(&self.at(&self.theirs)).unwrap();
-        let theirs = told(git.commit(&place, message, None, None, &Cancel::new()));
+        let place = self.engine.open(&self.at(&self.theirs)).unwrap();
+        let theirs = told(Plain::with(dated(step)).commit(&place, message, None, None, &Cancel::new()));
         if !self.theirs.repo.join(".git").join("logs").exists() && ours.is_err() {
             // Git leaves an empty index where there was none, also when it makes no first commit; the engine none
             let _ = std::fs::remove_file(self.theirs.repo.join(".git").join("index"));
@@ -327,10 +327,8 @@ impl Pair {
     /// Both must refuse; the words around the hook's are not compared (Git ends with the hook's own output).
     fn commit_that_a_hook_refuses(&mut self, step: u64, hook: &str) -> String {
         let ours = told(engine_commit(&common::native(dated(step)), &self.at(&self.ours), "refused"));
-        let git = Git::with_environment(common::git_executable(), dated(step));
-        git.locations().confirmed();
-        let place = git.open(&self.at(&self.theirs)).unwrap();
-        let theirs = told(git.commit(&place, "refused", None, None, &Cancel::new()));
+        let place = self.engine.open(&self.at(&self.theirs)).unwrap();
+        let theirs = told(Plain::with(dated(step)).commit(&place, "refused", None, None, &Cancel::new()));
         let said = ours.expect_err(hook);
         theirs.expect_err(hook);
         self.compare(&format!("commit refused by {hook}"), Err(String::new()), Err(String::new()));
@@ -514,7 +512,7 @@ fn a_submodule_is_staged_as_git_does() {
         let place = pair.engine.open(&pair.ours.repo).unwrap();
         let ours = told(pair.engine.stage_cancellable(&place, &files, &Cancel::new())).unwrap_err();
         let theirs =
-            told(pair.git.stage(&pair.git.open(&pair.theirs.repo).unwrap(), &files)).expect_err("Git staged it");
+            told(pair.git.stage(&pair.engine.open(&pair.theirs.repo).unwrap(), &files)).expect_err("Git staged it");
         assert_eq!(ours, theirs, "{kind:?}: a submodule of the other format");
         let mut after = formats::snapshot(&pair.ours.repo.join(".git"));
         after.retain(|path, _| before.contains_key(path) || !path.to_string_lossy().contains("objects"));
@@ -550,8 +548,7 @@ fn the_hook_after_a_change_of_the_index_runs_as_with_git() {
 }
 
 /// The lines of the comparison with these texts, by the marker each has there.
-fn picked(git: &Git, place: &RepositoryLocation, request: &DiffRequest, wanted: &[&str]) -> LinePick {
-    let shown = git.patch(place, request).unwrap();
+fn picked(shown: &[PatchLine], wanted: &[&str]) -> LinePick {
     let mut pick = LinePick::default();
     for text in wanted {
         let line = shown
@@ -598,13 +595,18 @@ impl Pair {
         old_path: Option<&str>,
         wanted: &[&str],
     ) -> Outcome {
-        let apply = |git: &Git, checkout: &Path| {
-            let place = git.open(checkout).unwrap();
+        let ours = {
+            let place = self.engine.open(&self.at(&self.ours)).unwrap();
             let request = lines_of(&place, kind, path, old_path);
-            told(git.apply_lines(&place, &request, &picked(git, &place, &request, wanted)))
+            let shown = self.engine.patch(&place, &request).unwrap();
+            told(self.engine.apply_lines(&place, &request, &picked(&shown, wanted)))
         };
-        let ours = apply(&self.engine, &self.at(&self.ours));
-        let theirs = apply(&self.git, &self.at(&self.theirs));
+        let theirs = {
+            let place = self.engine.open(&self.at(&self.theirs)).unwrap();
+            let request = lines_of(&place, kind, path, old_path);
+            let shown = common::oracle::patch(&request).unwrap();
+            told(self.git.apply_lines(&place, &request, &picked(&shown, wanted)))
+        };
         self.compare(&format!("lines, {what}"), ours.clone(), theirs);
         ours
     }
@@ -689,9 +691,10 @@ fn single_lines_keep_the_line_ends_git_keeps() {
     });
 }
 
-/// The lines that were shown are no longer there, or the file has none: both refuse, and nothing changes.
+/// The lines that were shown are no longer there, or the file has none: refused in words of the app, and nothing changes.
+/// (No command of Git is told what was shown.)
 #[test]
-fn single_lines_that_are_not_there_are_refused_as_by_git() {
+fn single_lines_that_are_not_there_are_refused() {
     in_both_formats(|kind| {
         let mut pair = Pair::new(kind, "lines_refused");
         pair.write("bytes.bin", "a\0b\n");
@@ -703,21 +706,24 @@ fn single_lines_that_are_not_there_are_refused_as_by_git() {
             added: vec![PickedLine { number: 1, text: text.to_string() }],
             ..LinePick::default()
         };
-        for (what, kind, path) in [
-            ("a file that changed since", DiffKind::Worktree, "src/code.txt"),
-            ("a file that is not changed", DiffKind::Worktree, "both.txt"),
-            ("a binary file", DiffKind::Worktree, "bytes.bin"),
-            ("nothing staged", DiffKind::Index, "both.txt"),
-            ("a new file that is staged by now", DiffKind::Untracked, "both.txt"),
+        let changed = "changed since it was shown. Select the lines again.";
+        let none = "The file has no changes to stage.";
+        for (what, kind, path, words) in [
+            ("a file that changed since", DiffKind::Worktree, "src/code.txt", format!("code.txt {changed}")),
+            ("a file that is not changed", DiffKind::Worktree, "both.txt", none.to_string()),
+            (
+                "a binary file",
+                DiffKind::Worktree,
+                "bytes.bin",
+                "bytes.bin is a binary file: it is staged whole.".to_string(),
+            ),
+            ("nothing staged", DiffKind::Index, "both.txt", none.to_string()),
+            ("a new file that is staged by now", DiffKind::Untracked, "both.txt", format!("both.txt {changed}")),
         ] {
-            let apply = |git: &Git, checkout: &Path| {
-                let place = git.open(checkout).unwrap();
-                told(git.apply_lines(&place, &lines_of(&place, kind, path, None), &line("not there")))
-            };
-            let ours = apply(&pair.engine, &pair.at(&pair.ours));
-            let theirs = apply(&pair.git, &pair.at(&pair.theirs));
-            assert!(ours.is_err(), "{what}");
-            pair.compare(what, ours, theirs);
+            let place = pair.engine.open(&pair.at(&pair.ours)).unwrap();
+            let request = lines_of(&place, kind, path, None);
+            let ours = told(pair.engine.apply_lines(&place, &request, &line("not there")));
+            pair.compare(what, ours, Err(words));
         }
         pair.finish(5)
     });
@@ -1102,20 +1108,30 @@ fn a_commit_sees_what_git_did_in_between() {
 impl Pair {
     /// Undoes the last commit of `branch`, which `expected` names in each side's own ids.
     fn undo_from(&mut self, step: u64, what: &str, branch: &str, expected: &str) -> Result<UndoCommitResult, String> {
-        let undo = |git: &Git, checkout: &Path| {
-            let place = git.open(checkout).unwrap();
+        self.undone(step, what, branch, expected, None)
+    }
+
+    /// The same; `refused`: with these words of the app, before anything is changed. (No command of Git says them.)
+    fn undone(
+        &mut self,
+        step: u64,
+        what: &str,
+        branch: &str,
+        expected: &str,
+        refused: Option<&str>,
+    ) -> Result<UndoCommitResult, String> {
+        let undo = |git: &dyn Writes, checkout: &Path| {
+            let place = common::native([]).open(checkout).unwrap();
             let expected = run(checkout, &["rev-parse", "--verify", expected]);
             let done = git.undo_commit_with_placement(&place, branch, expected.trim());
             done.map_err(|error| format!("{error:#}"))
         };
-        let git = Git::with_environment(common::git_executable(), dated(step));
-        git.locations().confirmed();
         let ours = undo(&common::native(dated(step)), &self.at(&self.ours));
         if ours.is_ok() {
             // The engine writes the tree of the index to compare it with the commit's (with both formats); Git compares
             // without. Nothing names that tree, so Git's repository is given it too.
             let checkout = self.at(&self.theirs);
-            let folder = git.open(&checkout).unwrap().git_directory;
+            let folder = self.engine.open(&checkout).unwrap().git_directory;
             let copy = folder.join("index.copy");
             std::fs::copy(folder.join("index"), &copy).unwrap();
             // (not with unmerged entries: there is no tree then, in the engine neither)
@@ -1127,7 +1143,10 @@ impl Pair {
                 .expect("start git");
             std::fs::remove_file(&copy).unwrap();
         }
-        let theirs = undo(&git, &self.at(&self.theirs));
+        let theirs = match refused {
+            Some(words) => Err(words.to_string()),
+            None => undo(&Plain::with(dated(step)), &self.at(&self.theirs)),
+        };
         assert_eq!(
             self.ours.neutral(&format!("{ours:?}")),
             self.theirs.neutral(&format!("{theirs:?}")),
@@ -1203,13 +1222,14 @@ fn the_first_commit_and_a_merge_are_undone_as_by_git() {
 }
 
 #[test]
-fn an_undo_that_does_not_fit_is_refused_as_by_git() {
+fn an_undo_that_does_not_fit_is_refused() {
     in_both_formats(|kind| {
         let mut pair = Pair::new(kind, "undo_refused");
-        pair.undo_from(100, "another branch", "side", "HEAD").unwrap_err();
-        pair.undo_from(100, "a commit that is not the last", "main", "HEAD~1").unwrap_err();
+        let words = "The selected branch or HEAD changed, or Git has an operation in progress. Refresh and try again.";
+        pair.undone(100, "another branch", "side", "HEAD", Some(words)).unwrap_err();
+        pair.undone(100, "a commit that is not the last", "main", "HEAD~1", Some(words)).unwrap_err();
         pair.git(101, &["checkout", "--quiet", "--detach"]);
-        pair.undo_from(102, "without a branch", "main", "HEAD").unwrap_err();
+        pair.undone(102, "without a branch", "main", "HEAD", Some(words)).unwrap_err();
         pair.finish(3)
     });
 }
@@ -1305,13 +1325,11 @@ impl Pair {
         &mut self,
         step: u64,
         what: &str,
-        write: impl Fn(&Git, &RepositoryLocation) -> anyhow::Result<()>,
+        write: impl Fn(&dyn Writes, &RepositoryLocation) -> anyhow::Result<()>,
     ) -> Outcome {
-        let run = |git: &Git, checkout: &Path| told(write(git, &git.open(checkout).unwrap()));
-        let git = Git::with_environment(common::git_executable(), dated(step));
-        git.locations().confirmed();
+        let run = |git: &dyn Writes, checkout: &Path| told(write(git, &common::native([]).open(checkout).unwrap()));
         let ours = run(&common::native(dated(step)), &self.at(&self.ours));
-        let theirs = run(&git, &self.at(&self.theirs));
+        let theirs = run(&Plain::with(dated(step)), &self.at(&self.theirs));
         self.compare(what, ours.clone(), theirs);
         let settings = |checkout: PathBuf| run_in(&checkout, &["config", "--local", "--list"]);
         assert_eq!(settings(self.at(&self.ours)), settings(self.at(&self.theirs)), "{what}: the settings");

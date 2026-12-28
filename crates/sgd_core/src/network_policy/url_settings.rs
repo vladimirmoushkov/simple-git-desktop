@@ -30,6 +30,39 @@ pub(super) fn fitting(settings: Vec<Setting>, url: &str) -> Vec<Setting> {
     counting
 }
 
+/// The first of `settings` that is for every address, or for any address of the server of `origin` (`https://host[:port]`),
+/// whatever its path and its user.
+pub(super) fn of_server(settings: Vec<Setting>, origin: &str) -> Option<Setting> {
+    let server = Address::read(origin.as_bytes());
+    settings.into_iter().find(|setting| {
+        let own = setting.middle.as_deref().map(Address::read);
+        own.is_none_or(|own| own.zip(server.as_ref()).is_some_and(|(own, server)| own.is_at(server)))
+    })
+}
+
+/// Whether a setting `credential.<pattern>.<key>` counts for `url`. A whole address fits as in `fitting`, but none is closer than
+/// another: the caller goes by the order of the configuration. In a pattern that is only a part of an address (`example.com`,
+/// `https://`) each piece that is there has to be the same text, with its capitals and its port, and a path the whole path.
+pub(super) fn fits_a_sign_in(pattern: &[u8], url: &str) -> bool {
+    if let Some(own) = Address::read(pattern) {
+        return Address::read(url.as_bytes()).is_some_and(|asked| own.fits(&asked));
+    }
+    let Some((own, asked)) = sign_in_pieces(pattern).zip(sign_in_pieces(url.as_bytes())) else { return false };
+    own.iter().zip(&asked).all(|(own, asked)| own.is_empty() || own == asked)
+}
+
+/// Scheme, user, host with its port, and path; empty where there is none.
+fn sign_in_pieces(text: &[u8]) -> Option<[Vec<u8>; 4]> {
+    let (scheme, rest) = cut(text, b"://").unwrap_or((b"", text));
+    let (server, path) = rest.split_at(rest.iter().position(|c| *c == b'/').unwrap_or(rest.len()));
+    let (login, host) = cut(server, b"@").unwrap_or((b"", server));
+    let user = cut(login, b":").map_or(login, |(user, _)| user);
+    let path: Vec<&[u8]> = path.split(|c| *c == b'/').collect();
+    let first = path.iter().position(|piece| !piece.is_empty()).unwrap_or(path.len());
+    let last = path.iter().rposition(|piece| !piece.is_empty()).map_or(first, |last| last + 1);
+    Some([scheme.to_vec(), decoded(user)?, decoded(host)?, decoded(&path[first..last].join(&b'/'))?])
+}
+
 /// An address in its parts, so that every spelling of one address has the same. (No `Debug`: the user's name is in it. The
 /// password is not kept, since it is never compared.)
 struct Address {
@@ -94,14 +127,17 @@ impl Address {
         }
     }
 
-    /// Whether a setting with this address counts for `asked`.
-    fn fits(&self, asked: &Address) -> bool {
+    /// Whether the server of a setting with this address is that of `asked`.
+    fn is_at(&self, asked: &Address) -> bool {
         self.scheme == asked.scheme
             && self.port == asked.port
-            && (self.user.is_none() || self.user == asked.user)
             && self.host_parts().count() == asked.host_parts().count()
             && self.host_parts().zip(asked.host_parts()).all(|(own, part)| own == b"*" || own == part)
-            && asked.path.starts_with(self.folders())
+    }
+
+    /// Whether a setting with this address counts for `asked`.
+    fn fits(&self, asked: &Address) -> bool {
+        self.is_at(asked) && (self.user.is_none() || self.user == asked.user) && asked.path.starts_with(self.folders())
     }
 
     /// Of two settings that fit the same address the greater is the closer. (Both paths stand at the front of one path then,
@@ -316,6 +352,32 @@ mod tests {
         println!("{chosen} times a setting, {none} times no address");
         assert!(chosen > 700 && none > 300, "{chosen} {none}");
         assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// The server alone decides: scheme, host with its stars, and port. Neither the path nor the user does.
+    #[test]
+    fn a_setting_for_any_address_of_a_server_is_found() {
+        for (pattern, origin, found) in [
+            ("https://h.test/a/b", "https://h.test", true),
+            ("https://ann@H.TEST:443/a", "https://h.test", true),
+            ("https://h.test./a", "https://h.test", true),
+            ("https://*.test/a", "https://h.test", true),
+            ("https://[::1]:8443/a", "https://[::1]:8443", true),
+            ("https://[::1]/a", "https://[::1]:8443", false),
+            ("https://h.test:8443/a", "https://h.test", false),
+            ("http://h.test/a", "https://h.test", false),
+            ("https://a.h.test/", "https://h.test", false),
+            ("h.test", "https://h.test", false),
+        ] {
+            let setting = |middle: Option<&str>| Setting {
+                name: String::new(),
+                middle: middle.map(|middle| middle.as_bytes().to_vec()),
+                value: None,
+                file: None,
+            };
+            assert_eq!(of_server(vec![setting(Some(pattern))], origin).is_some(), found, "{pattern}, {origin}");
+            assert!(of_server(vec![setting(None)], origin).is_some(), "{origin}");
+        }
     }
 
     /// Whatever stands between the quotes, also cut in the middle or without being text.

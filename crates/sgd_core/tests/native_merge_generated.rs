@@ -22,9 +22,12 @@
 
 #[path = "common/mod.rs"]
 mod common;
+#[path = "common/git_does.rs"]
+mod git_does;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
+use git_does::{Plain, Writes as _};
 use sgd_core::native_write::merge_compute::{Computed, compute, compute_with_base, compute_without};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -981,12 +984,10 @@ fn state_text(dir: &Path) -> String {
     out
 }
 
-fn gen_oracle(time: i64) -> sgd_core::Git {
+fn gen_oracle(time: i64) -> Plain {
     let mut variables = base_variables();
     variables.extend(dated(time));
-    let git = sgd_core::Git::with_environment(common::git_executable(), variables);
-    git.locations().confirmed();
-    git
+    Plain::with(variables)
 }
 
 /// The merge of `theirs` into `ours` as the app does it, with Git's command line in one copy of the history and the

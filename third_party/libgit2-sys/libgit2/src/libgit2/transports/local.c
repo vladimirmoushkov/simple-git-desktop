@@ -574,7 +574,8 @@ static int local_push_update_remote_ref(
 
 		if (!error || error == GIT_ENOTFOUND || error == GIT_EINVALIDSPEC)
 			error = git_reference_create_matching(NULL, remote_repo,
-				end ? git_reference_name(end) : rref, loid, true, roid, NULL);
+				end ? git_reference_name(end) : rref, loid, true, roid,
+				"push"); /* (README.md, patch 129) */
 
 		git_reference_free(end);
 		return error;
@@ -829,6 +830,11 @@ static int check_incoming(incoming_push *in, git_push *push, git_repository *rep
 		told.verdicts = verdicts;
 
 		if ((error = folder_push_ask(GIT_FOLDER_PUSH_CHECK, &told)) < 0)
+			goto done;
+
+		/* Simple Git Desktop: README.md, patch 129 */
+		if (told.who_name && told.who_email &&
+		    (error = git_repository_set_ident(repo, told.who_name, told.who_email)) < 0)
 			goto done;
 	}
 

@@ -93,6 +93,12 @@ impl Rig {
         self.git.unstage(&self.at, &[self.change(path)]).unwrap();
     }
 
+    /// Changes the file and stages it with Git.
+    fn staged(&self, path: &str) {
+        write(&self.dir, path, "staged\n");
+        git_ok(&self.dir, &["add", path]);
+    }
+
     fn commit(&self) {
         self.git.commit(&self.at, "made", None, None, &Cancel::new()).unwrap();
     }
@@ -441,7 +447,7 @@ fn also_in_version_4_and_from_an_index_without_it() {
 
 #[test]
 fn with_sha256_names() {
-    common::these_with_sha256_names(&["every_write_leaves", "a_wrong_node"], &[]);
+    common::these_with_sha256_names(&["every_write_leaves", "a_wrong_node", "a_shown_status"], &[]);
 }
 
 /// The check itself: it sees a node of an older state, and one with another count, and takes Git's own for right.
@@ -513,4 +519,104 @@ fn a_tree_with_a_mode_of_an_early_git_is_right() {
     bytes[end..].copy_from_slice(&sum);
     std::fs::write(&index, bytes).unwrap();
     assert!(std::panic::catch_unwind(|| cache_tree::assert_right(&rig.dir)).is_err(), "other content passes");
+}
+
+type State = (&'static str, fn(&Rig));
+
+/// States of an index that remembers trees, made with Git.
+const STATES: &[State] = &[
+    ("nothing is staged", |_| {}),
+    ("a file is staged", |rig| rig.staged("dir/sub/c.txt")),
+    ("a file is announced in a folder", |rig| {
+        write(&rig.dir, "dir/new", "new\n");
+        git_ok(&rig.dir, &["add", "--intent-to-add", "dir/new"]);
+    }),
+    ("a file is announced, and the trees are remembered again", |rig| {
+        write(&rig.dir, "dir/new", "new\n");
+        git_ok(&rig.dir, &["add", "--intent-to-add", "dir/new"]);
+        git_ok(&rig.dir, &["write-tree"]);
+    }),
+    ("a conflict in a folder", |rig| drop(git_try(&rig.dir, &["merge", "clash"]))),
+    ("files that are left out", |rig| {
+        rig.staged("dir/sub/c.txt");
+        for path in ["dir/b.txt", "other/d.txt"] {
+            git_ok(&rig.dir, &["update-index", "--skip-worktree", path]);
+            std::fs::remove_file(rig.dir.join(path)).unwrap();
+        }
+    }),
+    ("a cone", |rig| {
+        git_ok(&rig.dir, &["sparse-checkout", "set", "--cone", "dir"]);
+        rig.staged("dir/b.txt");
+    }),
+    ("a submodule is staged at another commit", |rig| {
+        write(&rig.dir, ".gitmodules", "[submodule \"mod\"]\n\tpath = dir/mod\n\turl = ../mod\n");
+        std::fs::create_dir(rig.dir.join("dir/mod")).unwrap();
+        let entry = |commit: &str| format!("160000,{},dir/mod", rig.id(commit));
+        git_ok(&rig.dir, &["add", ".gitmodules"]);
+        git_ok(&rig.dir, &["update-index", "--add", "--cacheinfo", &entry("side")]);
+        git_dated_ok(&rig.dir, T0 + 40, &["commit", "-q", "-m", "a submodule"]);
+        git_ok(&rig.dir, &["update-index", "--cacheinfo", &entry("clash")]);
+    }),
+    ("a staged change is taken back by hand", |rig| {
+        rig.staged("dir/b.txt");
+        git_ok(&rig.dir, &["update-index", "--cacheinfo", &format!("100644,{},dir/b.txt", rig.id("HEAD:dir/b.txt"))]);
+    }),
+    ("a mode alone", |rig| drop(git_ok(&rig.dir, &["update-index", "--chmod=+x", "dir/sub/c.txt"]))),
+    ("a folder is taken out of the index", |rig| drop(git_ok(&rig.dir, &["rm", "-r", "-q", "--cached", "dir/sub"]))),
+    ("a folder is removed", |rig| drop(git_ok(&rig.dir, &["rm", "-r", "-q", "other"]))),
+    ("a branch without a commit", |rig| drop(git_ok(&rig.dir, &["checkout", "-q", "--orphan", "fresh"]))),
+    ("HEAD went back alone", |rig| drop(git_ok(&rig.dir, &["reset", "-q", "--soft", "HEAD~1"]))),
+    ("HEAD is another branch's alone", |rig| drop(git_ok(&rig.dir, &["reset", "-q", "--soft", "side"]))),
+    ("the commit is made anew without a change", |rig| {
+        git_dated_ok(&rig.dir, T0 + 50, &["commit", "-q", "--amend", "--no-edit"]);
+    }),
+    ("version 4", |rig| {
+        git_ok(&rig.dir, &["update-index", "--index-version", "4"]);
+        rig.staged("dir/sub/deep/d.txt");
+    }),
+    ("the trees of another branch", |rig| drop(git_ok(&rig.dir, &["read-tree", "side"]))),
+    ("a branch read into a folder", |rig| drop(git_ok(&rig.dir, &["read-tree", "--prefix=copy/", "side"]))),
+    (REPLACED, |rig| drop(git_ok(&rig.dir, &["replace", "main:dir", "side:dir"]))),
+    (GRAFTS, |rig| {
+        let grafts = git_dir(&rig.dir).join("info").join("grafts");
+        std::fs::create_dir_all(grafts.parent().unwrap()).unwrap();
+        std::fs::write(grafts, format!("{}\n", rig.id("main"))).unwrap();
+    }),
+];
+const REPLACED: &str = "a tree is replaced";
+const GRAFTS: &str = "grafts";
+
+/// The status that is shown skips the folders whose trees the index remembers. In every state it says what Git's says, and what
+/// the status says that decides about a write, which compares each folder.
+#[test]
+fn a_shown_status_is_gits_whatever_the_index_remembers() {
+    let (mut wrong, mut with_trees) = (Vec::new(), 0);
+    for (name, act) in STATES {
+        let rig = Rig::new("cache_tree_shown");
+        act(&rig);
+        with_trees += usize::from(cache_tree::look_at(&rig.dir).expect("an index").valid > 0);
+        let shown = rig.reader().status_or_refusal(&rig.at).unwrap();
+        let read = rig.reader().status(&rig.at);
+        if [REPLACED, GRAFTS].contains(name) {
+            assert!(shown.refused.is_some() && read.is_err(), "{name}: {shown:?}");
+            continue;
+        }
+        let read = read.unwrap();
+        let git = common::oracle::status_changes(&rig.dir).unwrap();
+        let rows = |changes: &[sgd_core::Change]| {
+            // (a file that is only announced is named as unread, and has no row)
+            let changes = changes.iter().filter(|change| shown.unread.iter().all(|file| file.path != change.path));
+            changes.map(|change| format!("{change:?}")).collect::<Vec<_>>()
+        };
+        if rows(&shown.changes) != rows(&git) {
+            wrong.push(format!("{name}:\n  shown {:#?}\n  Git   {:#?}", rows(&shown.changes), rows(&git)));
+        }
+        if format!("{shown:?}") != format!("{read:?}") {
+            wrong.push(format!("{name}:\n  shown   {shown:?}\n  decides {read:?}"));
+        }
+        let is_announced = name.contains("announced");
+        assert_eq!(shown.unread.len(), usize::from(is_announced), "{name}: {:?}", shown.unread);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(with_trees > 15, "only {with_trees} of the states have a remembered tree");
 }

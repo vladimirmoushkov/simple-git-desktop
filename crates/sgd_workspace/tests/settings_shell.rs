@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gpui::{App, AppContext as _, Entity, Task, TestAppContext};
-use sgd_core::{Git, GitSpeedUpResult, RepositoryLocation};
+use sgd_core::{CredentialStore, Git, GitSpeedUpResult, RepositoryLocation, StoredCredential};
 use sgd_workspace::commands::{
     CommandHandler, CommandRegistry, repository_commands, settings_commands, workspace_commands,
 };
@@ -725,6 +725,171 @@ fn repository_settings_turn_off_refresh_from_file_changes_and_git_s_own_file_mon
     rig.accept(cx, &dialog);
     assert!(rig.current_settings(cx).refresh_from_file_changes_off.is_empty());
     assert_eq!(git.cli_attempts(), Vec::<String>::new());
+}
+
+/// A password store in memory, by name: (name, account).
+#[derive(Debug, Default)]
+struct Entries {
+    saved: Mutex<Vec<(String, String)>>,
+    locked: std::sync::atomic::AtomicBool,
+    reads: AtomicUsize,
+}
+
+impl CredentialStore for Entries {
+    fn find(&self, _: &str) -> Result<Option<StoredCredential>, String> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Ok(None)
+    }
+
+    fn names(&self, _: &str) -> Result<Vec<(String, String)>, String> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Ok(self.saved.lock().unwrap().clone())
+    }
+
+    fn read(&self, _: &str, _: &str) -> Result<Option<StoredCredential>, String> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Ok(None)
+    }
+
+    fn writable(&self) -> bool {
+        true
+    }
+
+    fn erase(&self, service: &str, user: &str) -> Result<(), String> {
+        if self.locked.load(Ordering::SeqCst) {
+            return Err("the store is locked".to_string());
+        }
+        self.saved.lock().unwrap().retain(|(name, account)| name != service || account != user);
+        Ok(())
+    }
+}
+
+/// Repository settings keeps the sign-in of a repository apart: the box writes the repository's configuration when saved,
+/// opening the page asks the password store nothing, and the sign-in goes by "Forget sign-in", by unticking, and with
+/// the address it was for.
+#[gpui::test]
+fn repository_settings_keep_a_sign_in_for_one_repository(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("repository-own-sign-in");
+    let repo = repository(&sandbox, "apart");
+    run(&repo, &["remote", "add", "origin", "https://ann@git.example.com/team/apart.git"]);
+    let store = Arc::new(Entries::default());
+    let entry = |path: &str| (format!("https://ann@git.example.com/team/{path}"), "ann".to_string());
+    let saved = |path: &str| *store.saved.lock().unwrap() = vec![entry(path)];
+    let git = Git::native(Vec::new());
+    git.set_credential_store(store.clone());
+    let rig = Rig::with_git(cx, git.clone(), |_| {});
+    rig.start(cx, None);
+    rig.open(cx, &repo);
+    let config = || std::fs::read_to_string(repo.join(".git").join("config")).unwrap();
+    let open = |cx: &mut TestAppContext| {
+        assert!(rig.execute(cx, repository_commands::REPOSITORY_SETTINGS));
+        let dialog = rig.dialog::<RepositorySettingsDialog>(cx);
+        assert!(pump(cx, |cx| dialog.read_with(cx, |dialog, _| dialog.is_ready() && !dialog.is_working())));
+        dialog
+    };
+
+    let dialog = open(cx);
+    dialog.read_with(cx, |dialog, cx| {
+        assert!(dialog.offers_own_sign_in(cx) && !dialog.own_sign_in() && !dialog.shows_forget_sign_in());
+        assert_eq!(
+            dialog.own_sign_in_hint(),
+            "It uses the sign-in saved for git.example.com, like your other repositories."
+        );
+    });
+    dialog.update(cx, |dialog, cx| dialog.set_own_sign_in(true, cx));
+    let hint = dialog.read_with(cx, |dialog, _| dialog.own_sign_in_hint());
+    assert!(hint.starts_with("Kept in "), "{hint}");
+    assert!(hint.contains(" for git.example.com/team/apart.git. "), "{hint}");
+    assert!(hint.ends_with("large files on git.example.com use it. Other repositories don't."), "{hint}");
+    assert!(!config().contains("useHttpPath"), "nothing before Save");
+    rig.accept(cx, &dialog);
+    assert!(config().contains("useHttpPath = true"), "{}", config());
+
+    // "Forget sign-in" at once.
+    saved("apart.git");
+    let dialog = open(cx);
+    assert!(dialog.read_with(cx, |dialog, _| dialog.own_sign_in() && dialog.shows_forget_sign_in()));
+    assert_eq!(store.reads.load(Ordering::SeqCst), 0, "opening the page asks the store nothing");
+    dialog.update(cx, |dialog, cx| dialog.forget_sign_in(cx));
+    assert!(pump(cx, |cx| dialog.read_with(cx, |dialog, _| !dialog.is_working())));
+    assert_eq!(
+        dialog.read_with(cx, |dialog, _| dialog.status().map(str::to_string)).as_deref(),
+        Some("Forgotten. The app asks again when the server wants a sign-in.")
+    );
+    assert!(store.saved.lock().unwrap().is_empty());
+    rig.cancel(cx, &dialog);
+
+    // Unticked while the store keeps the sign-in: nothing changes, the address neither.
+    saved("apart.git");
+    store.locked.store(true, Ordering::SeqCst);
+    let dialog = open(cx);
+    dialog.update(cx, |dialog, cx| {
+        dialog.set_own_sign_in(false, cx);
+        dialog.set_url("https://ann@git.example.com/team/moved.git", cx);
+    });
+    rig.accept(cx, &dialog);
+    let error = dialog.read_with(cx, |dialog, _| dialog.dialog().error.clone()).expect("an error");
+    assert_eq!(
+        error.to_string(),
+        "The sign-in could not be removed: the store is locked. The repository's settings were not changed."
+    );
+    assert!(config().contains("useHttpPath = true") && config().contains("/team/apart.git"), "{}", config());
+    rig.cancel(cx, &dialog);
+    store.locked.store(false, Ordering::SeqCst);
+
+    // Another address while kept apart: the former one's sign-in goes with the save.
+    let dialog = open(cx);
+    dialog.update(cx, |dialog, cx| dialog.set_url("https://ann@git.example.com/team/moved.git", cx));
+    rig.accept(cx, &dialog);
+    assert!(config().contains("/team/moved.git") && config().contains("useHttpPath = true"), "{}", config());
+    assert!(store.saved.lock().unwrap().is_empty(), "{:?}", store.saved);
+
+    // Unticked and saved.
+    saved("moved.git");
+    let dialog = open(cx);
+    dialog.update(cx, |dialog, cx| dialog.set_own_sign_in(false, cx));
+    rig.accept(cx, &dialog);
+    assert!(!config().contains("useHttpPath = true"), "{}", config());
+    assert!(store.saved.lock().unwrap().is_empty(), "{:?}", store.saved);
+    assert_eq!(git.cli_attempts(), Vec::<String>::new());
+}
+
+/// An address without encryption has no field for the account. The one it names, which a clone can have written, stays when
+/// something else is saved.
+#[gpui::test]
+fn repository_settings_keep_the_account_of_an_http_address(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("repository-http-account");
+    let repo = repository(&sandbox, "named");
+    let address = "http://bob@git.example.com/team/named.git";
+    run(&repo, &["remote", "add", "origin", address]);
+    run(&repo, &["config", "credential.http://git.example.com.useHttpPath", "true"]);
+    let store = Arc::new(Entries::default());
+    let entry = ("http://bob@git.example.com/team/named.git".to_string(), "bob".to_string());
+    *store.saved.lock().unwrap() = vec![entry.clone()];
+    let git = Git::native(Vec::new());
+    git.set_credential_store(store.clone());
+    let rig = Rig::with_git(cx, git.clone(), |_| {});
+    rig.start(cx, None);
+    rig.open(cx, &repo);
+    let config = || std::fs::read_to_string(repo.join(".git").join("config")).unwrap();
+    let open = |cx: &mut TestAppContext| {
+        assert!(rig.execute(cx, repository_commands::REPOSITORY_SETTINGS));
+        let dialog = rig.dialog::<RepositorySettingsDialog>(cx);
+        assert!(pump(cx, |cx| dialog.read_with(cx, |dialog, _| dialog.is_ready() && !dialog.is_working())));
+        dialog
+    };
+    let before = config();
+    let dialog = open(cx);
+    assert!(dialog.read_with(cx, |dialog, cx| dialog.offers_own_sign_in(cx) && dialog.own_sign_in()));
+    rig.accept(cx, &dialog);
+    assert_eq!(config(), before);
+    assert_eq!(store.saved.lock().unwrap().clone(), [entry]);
+
+    let dialog = open(cx);
+    dialog.update(cx, |dialog, cx| dialog.set_own_sign_in(false, cx));
+    rig.accept(cx, &dialog);
+    assert!(config().contains(&format!("url = {address}")) && !config().contains("useHttpPath"), "{}", config());
+    assert!(store.saved.lock().unwrap().is_empty());
 }
 
 #[gpui::test]

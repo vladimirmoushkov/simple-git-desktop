@@ -36,6 +36,8 @@ pub struct RepositorySettingsView {
     check: FocusHandle,
     accounts: FocusHandle,
     website: FocusHandle,
+    own_sign_in: FocusHandle,
+    forget_sign_in: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -117,6 +119,8 @@ impl RepositorySettingsView {
             check: cx.focus_handle().tab_stop(true),
             accounts: cx.focus_handle().tab_stop(true),
             website: cx.focus_handle().tab_stop(true),
+            own_sign_in: cx.focus_handle().tab_stop(true),
+            forget_sign_in: cx.focus_handle().tab_stop(true),
             _subscriptions: subscriptions,
         }
     }
@@ -326,6 +330,36 @@ impl Render for RepositorySettingsView {
                 ))
         });
 
+        let (own_offered, own_on, own_hint, shows_forget) = {
+            let dialog = self.dialog.read(cx);
+            (
+                dialog.offers_own_sign_in(cx),
+                dialog.own_sign_in(),
+                dialog.own_sign_in_hint(),
+                dialog.shows_forget_sign_in(),
+            )
+        };
+        let (own_dialog, forget_dialog) = (self.dialog.clone(), self.dialog.clone());
+        let own_box = own_offered.then(|| {
+            div()
+                .child(
+                    CheckBox::new("repo-own-sign-in", "Use a sign-in of its own for this repository", own_on)
+                        .help(own_hint.clone())
+                        .enabled(can_edit)
+                        .focus(&self.own_sign_in)
+                        .on_toggle(move |on, _, cx| own_dialog.update(cx, |dialog, cx| dialog.set_own_sign_in(on, cx))),
+                )
+                .child(hint_line(own_hint, false, true, &palette))
+                .children(shows_forget.then(|| {
+                    div().flex().flex_row().mt(px(6.)).child(
+                        Button::marked("repo-forget-sign-in", "Forget sign-in")
+                            .focus(&self.forget_sign_in)
+                            .enabled(can_edit)
+                            .on_press(move |_, cx| forget_dialog.update(cx, |dialog, cx| dialog.forget_sign_in(cx))),
+                    )
+                }))
+        });
+
         let (check_dialog, accounts_dialog, website_dialog) =
             (self.dialog.clone(), self.dialog.clone(), self.dialog.clone());
         let buttons = div()
@@ -395,6 +429,7 @@ impl Render for RepositorySettingsView {
                             .map(|error| hint_line(error, true, false, &palette).mt(px(-8.))),
                     )
                     .children(account_box)
+                    .children(own_box)
                     .child(buttons),
             )
     }

@@ -367,6 +367,10 @@ fn the_headline_is_the_first_fatal_line_else_the_first_error_line_else_the_first
     assert!(conflict.summary.starts_with("The merge stopped at conflicts."), "{}", conflict.summary);
     assert!(conflict.summary.contains("abort the merge"), "{}", conflict.summary);
     assert!(conflict.details.starts_with("Auto-merging shared.txt"), "Git's words stay in the details");
+    // what the engine adds under Git's words does not become the headline
+    let noted = OperationError::from_text(&format!("{}\nGit would have looked for more.", conflict.details), None);
+    assert_eq!(noted.summary, conflict.summary);
+    assert!(noted.details.ends_with("Git would have looked for more."), "{}", noted.details);
     assert_eq!(
         OperationError::from_text(
             "error: Entry 'a.txt' not uptodate. Cannot merge.\nfatal: Could not reset index file to revision 'HEAD'.",

@@ -452,7 +452,8 @@ impl TitleBarViewModel {
                                         if !is_current {
                                             // Merge needs a current branch; delete only a branch no worktree has
                                             // checked out (R32).
-                                            let mut actions: Vec<&str> = Vec::with_capacity(2);
+                                            let mut actions: Vec<&str> = Vec::with_capacity(3);
+                                            actions.push(repository_commands::COMPARE_BRANCHES);
                                             if head_names.is_some() {
                                                 actions.push(repository_commands::MERGE_BRANCH);
                                             }

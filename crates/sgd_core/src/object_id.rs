@@ -6,7 +6,7 @@
 //! short text and pads it with zeros. A zero id comes from the format too, because in libgit2 2.0 the zero of one kind is
 //! not equal to the zero of the other.
 
-use git2::{Index, ObjectFormat, ObjectType, Oid, Repository};
+use git2::{Index, ObjectFormat, ObjectType, Odb, Oid, Repository};
 use std::collections::HashSet;
 use std::ops::Deref;
 use std::path::Path;
@@ -18,8 +18,14 @@ pub(crate) enum Format {
     Sha256,
 }
 
-/// The `config` of the common folder of the repository with this Git folder: the only file Git takes an extension from.
-pub(crate) fn own_config(git_directory: &Path) -> Result<git2::Config, git2::Error> {
+/// The `config` of the common folder of the repository with this Git folder, the only file Git takes an extension from, for
+/// [`extension_in`]. It is empty when no extension can be there: when the file has neither the word `extensions` nor
+/// `include`, in any capitals. Then the file is only read; to parse the sections of 2,000 branches takes some milliseconds,
+/// and each write asks. What else is wrong in the file, the opening of the repository says.
+///
+/// One that is there and cannot be read is an error: libgit2 passes over it, and Git stops.
+/// (`tests::the_words_find_every_extension`; `config.worktree` counts for no extension, as with Git.)
+pub(crate) fn own_extensions(git_directory: &Path) -> Result<git2::Config, git2::Error> {
     let common = match crate::held_file::read(git_directory.join("commondir")) {
         Ok(bytes) => {
             let end = bytes.iter().rposition(|byte| !matches!(byte, b'\n' | b'\r')).map_or(0, |last| last + 1);
@@ -29,10 +35,33 @@ pub(crate) fn own_config(git_directory: &Path) -> Result<git2::Config, git2::Err
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_directory.to_path_buf(),
         Err(error) => return Err(git2::Error::from_str(&format!("commondir cannot be read ({error})"))),
     };
-    git2::Config::open(&common.join("config"))
+    let file = common.join("config");
+    let text = match crate::held_file::read(&file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return git2::Config::new(),
+        Err(error) => return Err(git2::Error::from_str(&format!("config cannot be read ({error})"))),
+    };
+    if !has_word(&text, b"extensions") && !has_word(&text, b"include") {
+        return git2::Config::new();
+    }
+    #[cfg(test)]
+    CONFIGURATIONS_PARSED.set(CONFIGURATIONS_PARSED.get() + 1);
+    git2::Config::open(&file)
 }
 
-/// The value of `extensions.<name>` in a repository's [`own_config`], as Git takes it: such an extension counts from
+#[cfg(test)]
+thread_local! {
+    /// How often this thread parsed a `config` for its extensions.
+    static CONFIGURATIONS_PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the text of a configuration file has this word (in small letters) somewhere, in any capitals. Then the file has to
+/// be parsed: the word can also be in a comment or in a value.
+pub(crate) fn has_word(text: &[u8], word: &[u8]) -> bool {
+    text.windows(word.len()).any(|part| part[0] | 0x20 == word[0] && part.eq_ignore_ascii_case(word))
+}
+
+/// The value of `extensions.<name>` in a repository's [`own_extensions`], as Git takes it: such an extension counts from
 /// `core.repositoryformatversion` 1 on, stops Git with 0, and is not looked at without a version.
 pub(crate) fn extension_in(own: &Result<git2::Config, git2::Error>, name: &str) -> Result<Option<String>, git2::Error> {
     let own = match own {
@@ -81,7 +110,7 @@ pub(crate) fn format_from_an_include(own: &git2::Config) -> Result<Option<String
             meant[at] = value.clone();
         }
         read[at] = value;
-        files[at] = entry.origin_path_bytes().map(|path| String::from_utf8_lossy(path).into_owned());
+        files[at] = crate::config_value::file_of(entry);
     })?;
     let Some(at) = (0..NAMES.len()).find(|&at| read[at] != meant[at]) else { return Ok(None) };
     Ok(Some(format!(
@@ -189,7 +218,7 @@ impl Format {
         }
     }
 
-    /// The format of a repository without opening it: `extensions.objectFormat` in its [`own_config`].
+    /// The format of a repository without opening it: `extensions.objectFormat` in its [`own_extensions`].
     pub(crate) fn named_in(own: &Result<git2::Config, git2::Error>) -> Result<Format, git2::Error> {
         match extension_in(own, "objectformat")?.as_deref() {
             Some("sha1") | None => Ok(Format::Sha1),
@@ -252,6 +281,11 @@ impl Format {
     /// An index file without its repository. The file does not say its format.
     pub fn open_index(self, path: &Path) -> Result<Index, git2::Error> {
         Index::open_ext(path, self.to_git2())
+    }
+
+    /// The store of objects in `folder`, with its alternates and without a repository. The folder does not say its format.
+    pub fn open_objects(self, folder: &Path) -> Result<Odb<'static>, git2::Error> {
+        Odb::open_ext(folder, self.to_git2())
     }
 
     /// The checksum Git puts at the end of its own files (the index).
@@ -378,10 +412,10 @@ mod tests {
         text.extend(common.file_name().unwrap().as_encoded_bytes());
         text.push(b'\n');
         std::fs::write(own.join("commondir"), text).unwrap();
-        let read = Format::named_in(&own_config(&own)).map_err(|error| error.message().to_string());
+        let read = Format::named_in(&own_extensions(&own)).map_err(|error| error.message().to_string());
         std::fs::remove_file(own.join("commondir")).unwrap();
         std::fs::create_dir(own.join("commondir")).unwrap();
-        let unread = Format::named_in(&own_config(&own)).map_err(|error| error.message().to_string());
+        let unread = Format::named_in(&own_extensions(&own)).map_err(|error| error.message().to_string());
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(read, Ok(Format::Sha256));
         assert!(unread.as_ref().is_err_and(|error| error.contains("commondir cannot be read")), "{unread:?}");
@@ -471,6 +505,77 @@ mod tests {
         assert_eq!(Format::Sha1.file_digest(b"abc").len(), 20);
     }
 
+    /// A file that is not parsed gives the answer it would give parsed.
+    #[test]
+    fn the_words_find_every_extension() {
+        let top = std::env::temp_dir().join(format!("sgd-extension-words-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        std::fs::create_dir_all(&top).unwrap();
+        let config = top.join("config");
+        let slashes = |name: &str| top.join(name).to_string_lossy().replace('\\', "/");
+        std::fs::write(top.join("more"), "[extensions]\n\tobjectFormat = sha256\n\trefStorage = reftable\n").unwrap();
+        // (no file that counts: a worktree's own settings are asked for no extension)
+        std::fs::write(top.join("config.worktree"), "[extensions]\n\tobjectFormat = sha256\n").unwrap();
+        const ONE: &str = "[core]\n\trepositoryFormatVersion = 1\n";
+        let both = "objectFormat = sha256\n\trefStorage = reftable\n";
+        // the text, whether it is parsed, and whether it names SHA-256 and the tables
+        let mut rows: Vec<(String, bool, bool)> = Vec::new();
+        for name in ["extensions", "Extensions", "EXTENSIONS", "eXTENSIONs"] {
+            rows.push((format!("{ONE}[{name}]\n\t{both}"), true, true));
+            rows.push((format!("{ONE}[ {name}]\n\t{both}"), true, false));
+            rows.push((format!("{ONE}[{name} \"a\"]\n\t{both}"), true, false));
+            rows.push((format!("\u{feff}[{name}]\n\t{both}{ONE}"), true, true));
+            rows.push((format!("{ONE}[{name}] {both}").replace('\n', "\r\n"), true, true));
+        }
+        for name in ["include", "Include", "includeIf \"gitdir:**\"", "INCLUDEIF \"gitdir:**\""] {
+            rows.push((format!("{ONE}[{name}]\n\tpath = {}\n", slashes("more")), true, !name.contains(' ')));
+            rows.push((format!("{ONE}[{name}]\n\tpath = {}\n", slashes("none")), true, false));
+        }
+        for text in [
+            "# extensions\n",
+            "; [extensions] objectFormat = sha256\n",
+            "[a]\n\tb = the extensions\n",
+            "[extensions]\n",
+        ] {
+            rows.push((format!("{ONE}{text}"), true, false));
+        }
+        for text in
+            ["", "\u{feff}", ONE, "[core]\n\tbare = false\n[branch \"extension\"]\n\tmerge = refs/heads/includ\n"]
+        {
+            rows.push((text.to_string(), false, false));
+        }
+        rows.push((format!("{ONE}[extension]\n\tobjectFormat = sha256\n[extens]\n[ions]\n"), false, false));
+        // (what stops Git and libgit2: the version 0, and a name that is not known)
+        rows.push((format!("[core]\n\trepositoryFormatVersion = 0\n[extensions]\n\t{both}"), true, false));
+        rows.push((format!("{ONE}[extensions]\n\tobjectFormat = sha999\n\trefStorage\n"), true, false));
+        let mut wrong = Vec::new();
+        let answer = |own: &Result<git2::Config, git2::Error>| {
+            (
+                Format::named_in(own).map_err(|error| error.message().to_string()),
+                crate::ref_store::tables_named_in(own).map_err(|error| error.message().to_string()),
+            )
+        };
+        for (text, parsed, named) in &rows {
+            std::fs::write(&config, text).unwrap();
+            let before = CONFIGURATIONS_PARSED.get();
+            let found = answer(&own_extensions(&top));
+            let was_parsed = CONFIGURATIONS_PARSED.get() > before;
+            let whole = answer(&git2::Config::open(&config));
+            let says = found == (Ok(Format::Sha256), Ok(true));
+            if found != whole || was_parsed != *parsed || says != *named {
+                wrong.push(format!("{text:?}: {found:?}, parsed {whole:?} ({was_parsed})"));
+            }
+        }
+        // no file; and one that cannot be read, which is never "no extension"
+        std::fs::remove_file(&config).unwrap();
+        assert_eq!(answer(&own_extensions(&top)), (Ok(Format::Sha1), Ok(false)));
+        std::fs::create_dir(&config).unwrap();
+        let found = answer(&own_extensions(&top));
+        assert!(found.0.is_err_and(|error| error.starts_with("config cannot be read (")) && found.1.is_err());
+        std::fs::remove_dir_all(&top).unwrap();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     #[test]
     fn a_repository_tells_its_format() {
         let top = std::env::temp_dir().join(format!("simplegit-core-tests-object-format-{}", std::process::id()));
@@ -480,12 +585,12 @@ mod tests {
             options.bare(true).object_format(format.to_git2());
             let repo = Repository::init_opts(top.join(format!("{format:?}")), &options).unwrap();
             assert_eq!(Format::of(&repo).unwrap(), format);
-            assert_eq!(Format::named_in(&own_config(repo.path())).unwrap(), format);
+            assert_eq!(Format::named_in(&own_extensions(repo.path())).unwrap(), format);
             let linked = repo.path().join("worktrees").join("one");
             std::fs::create_dir_all(&linked).unwrap();
             std::fs::write(linked.join("commondir"), "../..\n").unwrap();
             assert_eq!(
-                Format::named_in(&own_config(&linked)).unwrap(),
+                Format::named_in(&own_extensions(&linked)).unwrap(),
                 format,
                 "a linked worktree has its repository's"
             );

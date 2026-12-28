@@ -167,14 +167,14 @@ impl Configured {
     pub(crate) fn read(repo: &Repository) -> std::result::Result<Configured, String> {
         let unreadable = |error: git2::Error| error.message().to_string();
         let config = repo.config().map_err(unreadable)?;
-        let mut entries = config.entries(Some("^hook\\.")).map_err(unreadable)?;
+        let mut entries = config.entries(None).map_err(unreadable)?;
         let mut found = Configured::default();
         let mut place = 0;
         while let Some(entry) = entries.next() {
             let entry = entry.map_err(unreadable)?;
             let setting = entry.name_bytes();
+            let Some(below) = setting.strip_prefix(b"hook.") else { continue };
             // (`hook.jobs` is of no hook. A name may have dots in it, and may be empty.)
-            let below = &setting["hook.".len()..];
             let Some(dot) = below.iter().rposition(|byte| *byte == b'.') else { continue };
             let (name, key) = (&below[..dot], &below[dot + 1..]);
             if !entry.has_value() {
@@ -348,7 +348,7 @@ pub struct HookSet {
 /// `core.hooksPath` as Git reads it: `None` when it is not set. The error says why its folder
 /// cannot be told; hooks may be there that Git runs, so no write goes on without them.
 pub(crate) fn configured_folder(git: &Git, repo: &Repository) -> std::result::Result<Option<PathBuf>, String> {
-    let config = repo.config().map_err(|error| error.message().to_string())?;
+    let config = repo.config().map_err(|error| crate::config_value::said(&error))?;
     let entry = match config.get_entry("core.hookspath") {
         Ok(entry) => entry,
         Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(None),
@@ -628,6 +628,11 @@ impl HookSet {
     pub fn set_environment(&mut self, key: &str, value: &str) {
         self.added.retain(|(existing, _)| existing != key);
         self.added.push((key.to_string(), value.to_string()));
+    }
+
+    /// Whether the configuration switches off everything that `event` would start ([`Configured::is_off`]).
+    pub(crate) fn is_off(&self, event: &str) -> bool {
+        self.configured.is_off(event)
     }
 
     /// Whether Git would run something for `name`: the file, or a hook of the configuration.

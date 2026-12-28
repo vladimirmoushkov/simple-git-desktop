@@ -1,6 +1,7 @@
 //! Staging and unstaging picked lines: the request, the stale checks, the file's own bytes.
 
 use crate::compare::*;
+use crate::git_does::Writes as _;
 use crate::support::*;
 use sgd_core::{DiffKind, DiffRequest, LinePick, PickedLine};
 use std::path::Path;
@@ -129,6 +130,16 @@ impl Rig {
         git
     }
 
+    /// A request that the app refuses with these words, and nothing changes. (No command of Git is told what was shown.)
+    fn refused_lines(&self, what: &str, path: &str, kind: DiffKind, pick: &LinePick, words: &str) {
+        let before = worktree_files(&self.pair.native);
+        let request = request(&self.pair.native, path, kind);
+        let native = outcome(self.native.apply_lines(&location(&self.pair.native), &request, pick));
+        assert_eq!(native, Outcome::Git { code: -1, message: words.to_string() }, "{what}");
+        assert_eq!(before, worktree_files(&self.pair.native), "{what}: a working file changed");
+        assert_same_state(&self.pair, what);
+    }
+
     pub fn run_lines(&self, path: &str, kind: DiffKind, pick: &LinePick) -> (Outcome, Outcome) {
         let git =
             outcome(self.oracle.apply_lines(&location(&self.pair.git), &request(&self.pair.git, path, kind), pick));
@@ -213,6 +224,7 @@ fn the_files_own_bytes_pass_through() {
         std::fs::write(d.join("crlf.txt"), crlf).unwrap();
         std::fs::write(d.join("tabs.txt"), "a\tb\n\tindented\nlast\n").unwrap();
         std::fs::write(d.join("nonl.txt"), "first\nsecond").unwrap();
+        std::fs::write(d.join("more.txt"), "first\nsecond").unwrap();
         std::fs::write(d.join("latin.txt"), b"caf\xe9\nna\xefve\nplain\n").unwrap();
         std::fs::write(d.join("utf8.txt"), "caf\u{e9}\n\u{65e5}\u{672c}\nplain\n").unwrap();
     });
@@ -221,12 +233,21 @@ fn the_files_own_bytes_pass_through() {
         std::fs::write(d.join("crlf.txt"), "one\r\nTWO\r\nthree\r\nFOUR\r\nfive\r\n").unwrap();
         std::fs::write(d.join("tabs.txt"), "a\tb\n\tindented too\nlast\n\tnew\n").unwrap();
         std::fs::write(d.join("nonl.txt"), "first\nsecond\nthird").unwrap();
+        std::fs::write(d.join("more.txt"), "first\nsecond\nthird\nfourth").unwrap();
         std::fs::write(d.join("latin.txt"), b"caf\xe9\nna\xefve!\nplain\nmore \xff\n").unwrap();
         std::fs::write(d.join("utf8.txt"), "caf\u{e9}\n\u{65e5}\u{672c}!\nplain\n\u{1f600}\n").unwrap();
     });
-    for name in ["crlf.txt", "tabs.txt", "nonl.txt", "latin.txt", "utf8.txt"] {
+    for name in ["crlf.txt", "tabs.txt", "nonl.txt", "more.txt", "latin.txt", "utf8.txt"] {
         done(rig.lines(&format!("{name}: some lines"), name, DiffKind::Worktree, |n| n % 2 == 0));
         done(rig.lines(&format!("{name}: unstage one"), name, DiffKind::Index, |n| n == 0));
+        if name == "nonl.txt" {
+            // The old last line is back, on a line of its own in front of the new one: that is the working file.
+            rig.both(|d| {
+                assert_eq!(git_ok(d, &["show", ":nonl.txt"]), "first\nsecond\nthird");
+                assert_eq!(git_ok(d, &["diff", "--name-only", "--", "nonl.txt"]), "", "nothing is left to stage");
+            });
+            continue;
+        }
         done(rig.lines(&format!("{name}: the rest"), name, DiffKind::Worktree, |_| true));
     }
     // the bytes in the index are the file's own
@@ -261,11 +282,23 @@ fn lines_of_a_staged_rename_are_edited_under_the_new_name() {
     let patch = patch_of(&rig.pair.git, "moved.txt", DiffKind::Index);
     let all = changed_lines(&patch);
     let pick = pick_of(&all, |n| n == 1);
-    let git = outcome(rig.oracle.apply_lines(&location(&rig.pair.git), &request, &pick));
     let mut native_request = request.clone();
     native_request.directory = rig.pair.native.clone();
+    // a line of the whole file is none of the changes that the comparison with the old name shows
+    let before = worktree_files(&rig.pair.native);
     let native = outcome(rig.native.apply_lines(&location(&rig.pair.native), &native_request, &pick));
-    assert_eq!(git, native);
+    let words = "moved.txt changed since it was shown. Select the lines again.";
+    assert_eq!(native, Outcome::Git { code: -1, message: words.to_string() });
+    assert_eq!(before, worktree_files(&rig.pair.native), "a working file changed");
+    assert_same_state(&rig.pair, "a line that is not a change of the rename");
+    // the lines of that comparison
+    let args = ["diff", "--cached", "--unified=3", "-M", "--", "r.txt", "moved.txt"];
+    let all = changed_lines(&git_ok(&rig.pair.git, &args));
+    assert_eq!(all.len(), 2, "one line was changed");
+    let pick = pick_of(&all, |_| true);
+    let git = outcome(rig.oracle.apply_lines(&location(&rig.pair.git), &request, &pick));
+    let native = outcome(rig.native.apply_lines(&location(&rig.pair.native), &native_request, &pick));
+    assert_eq!((&git, &native), (&Outcome::Done, &Outcome::Done));
     assert_same_state(&rig.pair, "unstage a line of a rename");
 }
 
@@ -280,26 +313,21 @@ fn a_stale_request_is_refused_and_changes_nothing() {
     let pick = pick_of(&all, |_| true);
     // the file changes after the comparison was shown
     rig.both(|d| write(d, "f.txt", &numbered(10).replace("line 5\n", "FIVE\n")));
-    let outcome = rig.lines_with("the text of a line changed", "f.txt", DiffKind::Worktree, &pick);
-    match outcome {
-        Outcome::Git { message, .. } => assert!(message.contains("changed since it was shown"), "{message}"),
-        other => panic!("{other:?}"),
-    }
+    let words = "f.txt changed since it was shown. Select the lines again.";
+    rig.refused_lines("the text of a line changed", "f.txt", DiffKind::Worktree, &pick, words);
     // a line moved: the numbers no longer match
     rig.both(|d| write(d, "f.txt", &format!("new first line\n{}", numbered(10).replace("line 5\n", "five\n"))));
-    let outcome = rig.lines_with("the lines moved", "f.txt", DiffKind::Worktree, &pick);
-    assert!(matches!(outcome, Outcome::Git { .. }), "{outcome:?}");
+    rig.refused_lines("the lines moved", "f.txt", DiffKind::Worktree, &pick, words);
     // the picked line is not a change any more
     rig.both(|d| write(d, "f.txt", &numbered(10)));
-    let outcome = rig.lines_with("nothing to stage", "f.txt", DiffKind::Worktree, &pick);
-    assert!(matches!(outcome, Outcome::Git { .. }), "{outcome:?}");
+    let none = "The file has no changes to stage.";
+    rig.refused_lines("nothing to stage", "f.txt", DiffKind::Worktree, &pick, none);
     // the index changed behind the comparison's back
     rig.both(|d| write(d, "f.txt", &numbered(10).replace("line 5\n", "five\n")));
     rig.both(|d| {
         git_ok(d, &["add", "f.txt"]);
     });
-    let outcome = rig.lines_with("it was staged in a terminal meanwhile", "f.txt", DiffKind::Worktree, &pick);
-    assert!(matches!(outcome, Outcome::Git { .. }), "{outcome:?}");
+    rig.refused_lines("it was staged in a terminal meanwhile", "f.txt", DiffKind::Worktree, &pick, none);
 }
 
 #[test]
@@ -308,18 +336,17 @@ fn an_untracked_file_that_is_staged_or_ignored_meanwhile_is_stale() {
     rig.both(|d| write(d, "n.txt", &numbered(4)));
     let patch = patch_of(&rig.pair.git, "n.txt", DiffKind::Untracked);
     let pick = pick_of(&changed_lines(&patch), |n| n < 2);
+    let words = "n.txt changed since it was shown. Select the lines again.";
     rig.both(|d| {
         git_ok(d, &["add", "n.txt"]);
     });
-    let outcome = rig.lines_with("staged in a terminal", "n.txt", DiffKind::Untracked, &pick);
-    assert!(matches!(outcome, Outcome::Git { .. }), "{outcome:?}");
+    rig.refused_lines("staged in a terminal", "n.txt", DiffKind::Untracked, &pick, words);
     let rig = Rig::based("ln_untracked_ignored");
     rig.both(|d| {
         write(d, "n.txt", &numbered(4));
         write(d, ".gitignore", "n.txt\n");
     });
-    let outcome = rig.lines_with("ignored meanwhile", "n.txt", DiffKind::Untracked, &pick);
-    assert!(matches!(outcome, Outcome::Git { .. }), "{outcome:?}");
+    rig.refused_lines("ignored meanwhile", "n.txt", DiffKind::Untracked, &pick, words);
 }
 
 #[test]
@@ -330,11 +357,8 @@ fn files_with_a_filter_are_refused_for_lines_with_the_filters_name() {
         write(d, "x.big", "one\ntwo\n");
     });
     let pick = LinePick { removed: vec![], added: vec![PickedLine { number: 1, text: "one".into() }] };
-    let outcome = rig.lines_with("lfs", "x.big", DiffKind::Untracked, &pick);
-    match outcome {
-        Outcome::Git { message, .. } => assert!(message.contains("“lfs” filter"), "{message}"),
-        other => panic!("{other:?}"),
-    }
+    let words = "Lines of x.big can't be staged one by one: Git runs the “lfs” filter on it. Stage the whole file.";
+    rig.refused_lines("lfs", "x.big", DiffKind::Untracked, &pick, words);
 }
 
 #[test]
@@ -344,9 +368,6 @@ fn binary_links_and_conflicts_are_staged_whole() {
         std::fs::write(d.join("bin.dat"), b"\x00\x01\x02").unwrap();
     });
     let pick = LinePick { removed: vec![], added: vec![PickedLine { number: 1, text: "x".into() }] };
-    let outcome = rig.lines_with("binary", "bin.dat", DiffKind::Untracked, &pick);
-    match outcome {
-        Outcome::Git { message, .. } => assert!(message.contains("binary"), "{message}"),
-        other => panic!("{other:?}"),
-    }
+    let words = "bin.dat is a binary file: it is staged whole.";
+    rig.refused_lines("binary", "bin.dat", DiffKind::Untracked, &pick, words);
 }

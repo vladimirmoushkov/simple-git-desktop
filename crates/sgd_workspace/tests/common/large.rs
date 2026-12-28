@@ -230,7 +230,13 @@ impl sgd_workspace::signin::SignInEngine for AsksAboutTheHostKey {
         Ok(None)
     }
 
-    fn save_accepted(&self, _: &str, _: &str, _: bool) -> anyhow::Result<Option<String>> {
+    fn save_accepted(
+        &self,
+        _: &sgd_workspace::signin::CredentialsPrompt,
+        _: &str,
+        _: bool,
+        _: bool,
+    ) -> anyhow::Result<Option<String>> {
         Ok(None)
     }
 

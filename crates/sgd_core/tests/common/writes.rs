@@ -348,7 +348,7 @@ pub fn writes() -> Vec<Row> {
         }),
         row("commit", |git, on| git.commit(&on.repo, "a commit", None, None, &Cancel::new())),
         row("commit_as_seen", |git, on| {
-            git.commit_as_seen(&on.repo, "a commit", None, &gits().status(&on.repo)?, None, &Cancel::new()).map(|_| ())
+            git.commit_as_seen(&on.repo, "a commit", None, &seen_status(on), None, &Cancel::new()).map(|_| ())
         }),
         row("switch", |git, on| git.switch(&on.side, "feature/größe", None, &Cancel::new())),
         row("switch_noticing", |git, on| done(git.switch_noticing(&on.side, "feature/größe", None, &Cancel::new()))),
@@ -398,16 +398,16 @@ pub fn writes() -> Vec<Row> {
             done(git.continue_cherry_pick(&on.stopped, None, &Cancel::new()))
         }),
         after(resolved, "continue_cherry_pick_as_seen", |git, on| {
-            let seen = gits().read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
+            let seen = seen_pick(on);
             done(git.continue_cherry_pick_as_seen(&on.stopped, &seen, None, &Cancel::new()))
         }),
         row("skip_cherry_pick", |git, on| done(git.skip_cherry_pick(&on.stopped, None, &Cancel::new()))),
         row("skip_cherry_pick_as_seen", |git, on| {
-            let seen = gits().read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
+            let seen = seen_pick(on);
             done(git.skip_cherry_pick_as_seen(&on.stopped, &seen, None, &Cancel::new()))
         }),
         row("abort_cherry_pick_as_seen", |git, on| {
-            let seen = gits().read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
+            let seen = seen_pick(on);
             done(git.abort_cherry_pick_as_seen(&on.stopped, &seen, None, &Cancel::new()))
         }),
         row("abort_cherry_pick", |git, on| git.abort_cherry_pick(&on.stopped, None, &Cancel::new())),
@@ -492,6 +492,16 @@ pub fn writes() -> Vec<Row> {
             };
             git.save_remote(&on.repo, &remote, true)
         }),
+        row("set_repository_sign_in", |git, on| {
+            keeps_nothing(git);
+            git.save_remote(&on.repo, &https_remote(), true)?;
+            git.set_repository_sign_in(&on.repo, "second", true)
+        }),
+        row("forget_repository_sign_in", |git, on| {
+            keeps_nothing(git);
+            git.save_remote(&on.repo, &https_remote(), true)?;
+            git.forget_repository_sign_in(&on.repo, "second")
+        }),
         after(left_submodule, "initialize_submodules", |git, on| {
             done(git.initialize_submodules(&on.repo, &on.library(), None, &Cancel::new()))
         }),
@@ -519,11 +529,40 @@ pub fn dated() -> Vec<(String, String)> {
     ["GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"].map(|name| (name.to_string(), "1600200000 +0000".to_string())).to_vec()
 }
 
-/// Git without the system file, as the engine it is compared with (`common::native`): Git for Windows has `core.autocrlf` there.
-pub fn gits() -> Git {
-    let mut variables = dated();
-    variables.push(("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()));
-    let git = Git::with_environment(common::git_executable(), variables);
-    git.locations().confirmed();
-    git
+/// The status a person looked at: Git's, which reads the repositories that the engine refuses, too.
+fn seen_status(on: &Scene) -> RepositoryStatus {
+    common::oracle::workspace_status(&on.fixture.repo).expect("the status")
+}
+
+/// The cherry-pick in progress as the app shows it: in a repository that the engine does not read, too.
+pub fn seen_pick(on: &Scene) -> CherryPickState {
+    let shown = common::native([]).read_cherry_pick_for_show(&on.stopped);
+    shown.expect("the state files").expect("a stopped pick")
+}
+
+fn https_remote() -> Remote {
+    let url = "https://example.com/second.git".to_string();
+    Remote { name: "second".to_string(), url, account: String::new() }
+}
+
+/// A store in the place of the system's: no row may reach that one.
+#[derive(Debug)]
+struct NoStore;
+
+impl sgd_core::CredentialStore for NoStore {
+    fn find(&self, _service: &str) -> Result<Option<sgd_core::StoredCredential>, String> {
+        Ok(None)
+    }
+
+    fn names(&self, _prefix: &str) -> Result<Vec<(String, String)>, String> {
+        Ok(Vec::new())
+    }
+
+    fn read(&self, _service: &str, _username: &str) -> Result<Option<sgd_core::StoredCredential>, String> {
+        Ok(None)
+    }
+}
+
+fn keeps_nothing(git: &Git) {
+    git.set_credential_store(std::sync::Arc::new(NoStore));
 }

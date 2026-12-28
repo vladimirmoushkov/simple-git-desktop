@@ -259,7 +259,7 @@ pub(crate) fn open(git: &Git, path: &Path) -> Result<RepositoryLocation> {
     let config = repository.config().map_err(|error| {
         unsupported_error(
             "open this repository",
-            format!("the repository's configuration cannot be read ({})", error.message()),
+            format!("the repository's configuration cannot be read ({})", crate::config_value::said(&error)),
         )
     })?;
     if let Some(decline) = crate::native::unreadable_include(&config) {

@@ -1,17 +1,16 @@
-//! T5d: `Git::merge_branch` in native mode against the command line (`git merge --ff --no-edit`), both through the
-//! public call on two copies of one history: the answer (its text and exit code), the refs, the index with its stages,
-//! the files, the reflogs, the state files and the commit's bytes must be the same.
+//! T5d: `Git::merge_branch` in native mode against the command line (`git merge --ff --no-edit`), on two copies of one
+//! history: the answer (its text and exit code), the refs, the index with its stages, the files, the reflogs, the state
+//! files and the commit's bytes must be the same.
 
+use super::git_does::{Plain, Writes as _};
 use super::support::*;
-use sgd_core::{Cancel, Git};
+use sgd_core::Cancel;
 use std::path::Path;
 
-fn oracle(time: i64) -> Git {
+fn oracle(time: i64) -> Plain {
     let mut variables = base_variables();
     variables.extend(dated(time));
-    let git = Git::with_environment(super::common::git_executable(), variables);
-    git.locations().confirmed();
-    git
+    Plain::with(variables)
 }
 
 const STATE: [&str; 8] = [
@@ -296,9 +295,10 @@ fn a_missing_branch_unrelated_histories_and_a_moved_head_are_refused_like_git() 
     // a head that is not the one the caller saw
     let cancel = Cancel::new();
     let stale = &"0123456789".repeat(7)[..crate::common::id_digits()];
-    let o = oracle(T0 + 300).merge_branch(&location(&pair.git), "main", stale, "side", None, &cancel).unwrap_err();
     let n = native_dated(T0 + 300).merge_branch(&pair.location(), "main", stale, "side", None, &cancel).unwrap_err();
-    assert_eq!(o.to_string(), n.to_string());
+    // (no command of Git is told what was seen)
+    let words = "The selected branch or HEAD changed, or Git has an operation in progress. Refresh and try again.";
+    assert_eq!(n.to_string(), words);
     assert_same("moved head", &pair);
 }
 
@@ -416,7 +416,7 @@ fn a_hook_or_an_empty_message_that_stops_a_merge_leaves_it_in_progress_like_git(
 }
 
 #[test]
-fn the_message_a_hook_is_handed_is_gits_bytes_and_a_non_default_cleanup_is_refused() {
+fn the_message_a_hook_is_handed_is_gits_bytes_and_what_it_leaves_is_cleaned_as_the_setting_says() {
     // the file has no last line feed when the hooks read it; what they add is cleaned like Git cleans it
     let sb = Sandbox::new("t5dm_l1_bytes");
     let pair = clean_merge_history(&sb);
@@ -430,17 +430,59 @@ fn the_message_a_hook_is_handed_is_gits_bytes_and_a_non_default_cleanup_is_refus
     same_text("hook bytes", &pair, &o, &n);
     assert_eq!(read(&git_dir(&pair.git), "hooklog"), read(&git_dir(&pair.native), "hooklog"), "the file a hook reads");
 
-    for value in ["strip", "scissors", "verbatim"] {
-        let sb = Sandbox::new(&format!("t5dm_l1_cleanup_{value}"));
-        let pair = clean_merge_history(&sb);
-        pair.both(|d| git_ok(d, &["config", "commit.cleanup", value]));
-        let before = snapshot(&pair.native);
-        let tip = head_id(&pair.native);
-        let error = native_dated(T0 + 300)
-            .merge_branch(&pair.location(), "main", &tip, "side", None, &Cancel::new())
-            .expect_err("a cleanup that is not done here must be refused");
-        assert!(sgd_core::unsupported(&error).is_some(), "{value}: {error}");
-        assert_eq!(snapshot(&pair.native), before, "{value}: nothing may change");
+    for value in ["strip", "scissors", "verbatim", "whitespace"] {
+        for (what, body) in [
+            ("left", "od -c \"$1\" >> .git/hooklog"),
+            (
+                "added",
+                "printf '\\n\\n# comment  \\n# ------------------------ >8 ------------------------\\nextra line   \\n\\n\\n' >> \"$1\"",
+            ),
+        ] {
+            let sb = Sandbox::new(&format!("t5dm_l1_cleanup_{value}_{what}"));
+            let pair = clean_merge_history(&sb);
+            pair.both(|d| git_ok(d, &["config", "commit.cleanup", value]));
+            install_hook(&pair, "commit-msg", body);
+            let (o, n) = merge_both(&pair, "side", T0 + 300);
+            assert!(o.is_ok(), "{value}: {o:?}");
+            same_text(&format!("{value}, {what}"), &pair, &o, &n);
+            if what == "left" {
+                let logs = [&pair.git, &pair.native].map(|d| read(&git_dir(d), "hooklog"));
+                assert_eq!(logs[0], logs[1], "{value}: the file a hook reads");
+            }
+        }
+    }
+}
+
+/// With `scissors` the list of conflicts stands below the line that a commit cuts at. What the message box offers of it, given
+/// back as it is, is what Git's editor would have left.
+#[test]
+fn a_stopped_merge_with_scissors_is_committed_as_by_gits_editor() {
+    for comment in ["#", ";"] {
+        let sb = Sandbox::new(&format!("t5dm_scissors_{}", comment == ";"));
+        let edit = |d: &Path, time: i64, text: &str| {
+            replace_line(d, "a.txt", "line 2", text);
+            commit_all(d, time, text);
+        };
+        let pair = history(&sb, |d| edit(d, T0 + 100, "side two"), |d| edit(d, T0 + 200, "main two"));
+        pair.both(|d| {
+            git_ok(d, &["config", "commit.cleanup", "scissors"]);
+            git_ok(d, &["config", "core.commentChar", comment]);
+        });
+        let (o, n) = merge_both(&pair, "side", T0 + 300);
+        assert!(o.is_err(), "git must stop on the conflicts");
+        same_text(comment, &pair, &o, &n);
+        assert!(read(&git_dir(&pair.native), "MERGE_MSG").contains(">8 ---"));
+        pair.both(|d| {
+            write(d, "a.txt", "both\n");
+            git_ok(d, &["add", "a.txt"]);
+        });
+        let out = git_dated_try(&pair.git, T0 + 400, &["-c", "core.editor=true", "commit", "-q"]);
+        assert!(out.ok(), "{}", out.text());
+        let git = native_dated(T0 + 400);
+        let offered = git.read_merge_message(&pair.location()).unwrap().unwrap();
+        assert_eq!(offered, "Merge branch 'side'");
+        git.commit(&pair.location(), &offered, None, None, &Cancel::new()).unwrap();
+        same_text("committed", &pair, &Ok(()), &Ok(()));
     }
 }
 
@@ -602,8 +644,8 @@ fn a_refused_merge_keeps_an_unstaged_change_that_git_loses_over_the_modes_of_an_
 }
 
 #[test]
-fn the_cleanup_refusal_applies_only_where_a_message_is_cleaned() {
-    // a fast-forward and an up-to-date branch make no message: any commit.cleanup is Git's answer
+fn a_cleanup_changes_nothing_where_no_message_is_made() {
+    // (a fast-forward and an up-to-date branch)
     for value in ["strip", "scissors", "verbatim", "default", "whitespace"] {
         for (name, side_only, main_edits) in [("fast_forward", true, false), ("up_to_date", false, true)] {
             let sb = Sandbox::new(&format!("t5dm_n5_{name}_{value}"));
@@ -717,10 +759,7 @@ fn a_merge_without_an_identity_changes_nothing_like_git() {
     let before = snapshot(&pair.native);
     let cancel = Cancel::new();
     let (git_tip, native_tip) = (tip(&pair.git), tip(&pair.native));
-    let mut plain = base_variables();
-    let git = Git::with_environment(super::common::git_executable(), std::mem::take(&mut plain));
-    git.locations().confirmed();
-    let o = git.merge_branch(&location(&pair.git), "main", &git_tip, "side", None, &cancel);
+    let o = Plain::with(base_variables()).merge_branch(&location(&pair.git), "main", &git_tip, "side", None, &cancel);
     let n = native().merge_branch(&pair.location(), "main", &native_tip, "side", None, &cancel);
     let (o, n) = (o.expect_err("git refuses"), n.expect_err("the engine refuses"));
     assert!(o.to_string().contains("identity unknown"), "{o}");

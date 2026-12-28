@@ -29,6 +29,7 @@ use crate::native_write::worktree_writer::Token;
 use crate::native_write::{fatal, flush, sharing};
 use crate::network_error::refused;
 use crate::network_native::{fetch_address, names_for_large_files, remote_for_large_files};
+use crate::network_sign_in_scope::scope_for_large_files;
 use crate::process::{git_error, unsupported_error};
 use crate::progress::Progress;
 use crate::{Cancel, Git, Unsupported};
@@ -98,10 +99,33 @@ pub(crate) struct From<'a> {
     pub commit: Oid,
     /// The full name of the branch, which the server is told: it may let one see some branches only.
     pub reference: Option<&'a str>,
-    /// The remote that the branch comes from. None: as the settings say.
-    pub remote: Option<&'a str>,
+    pub remote: Remote<'a>,
     /// What is true when it ends here, for the person.
     pub stays: &'static str,
+}
+
+/// The remote that the branch comes from.
+#[derive(Clone, Copy)]
+pub(crate) enum Remote<'a> {
+    /// As the settings say.
+    AsSet,
+    Named(&'a str),
+    /// That of the branch here, by these settings. They are asked only when something is missing.
+    OfBranch(&'a Config, &'a str),
+}
+
+impl<'a> Remote<'a> {
+    pub(crate) fn named(name: Option<&'a str>) -> Self {
+        name.map_or(Remote::AsSet, Remote::Named)
+    }
+
+    fn name(self) -> Result<Option<String>> {
+        match self {
+            Remote::AsSet => Ok(None),
+            Remote::Named(name) => Ok(Some(name.to_string())),
+            Remote::OfBranch(config, branch) => crate::network_native::remote_of_branch(config, branch),
+        }
+    }
 }
 
 /// What becomes of an operation whose large files can't be had.
@@ -208,7 +232,7 @@ pub(crate) fn listed<T>(
             files,
             commit: from.commit,
             reference: from.reference.map(String::from),
-            remote: from.remote.map(String::from),
+            remote: from.remote.name()?,
             stays: from.stays,
             without: Without::Stops,
         }
@@ -482,7 +506,9 @@ fn download(
             let asker = Asker { git, repo, profile: None, key: None, cancel };
             let reached = kept.sign_ins.reached(endpoint, Way::Down, asker.over_ssh(Way::Down))?;
             kept.arrived.said = kept.sign_ins.notes();
+            let scope = scope_for_large_files(repo, config, &remote, &reached.endpoint)?;
             let client = Client::new(git, &settings, &remote, &reached.endpoint, &net)?.signed_in(&reached);
+            let client = client.for_repository(scope);
             let fetched = relayed(progress, |told| {
                 fetch::fetch(&client, &store, &wanted, lacks.reference.as_deref(), at_once, cancel, told)
             });

@@ -12,9 +12,12 @@
 //!   worktree, and a lock that is, or is not, there.
 //! - **move** renames the folder and rewrites `gitdir`; a destination that is an existing folder receives the worktree
 //!   inside it.
+//! - with `worktree.useRelativePaths` **add** and **move** write both paths relative, and before the first of them the
+//!   extension that goes with it (`worktree_place::extension`). Where no way leads from one to the other, as to another
+//!   drive, both are whole, and the extension is written all the same.
 //!
 //! Before anything is created this refuses, by name, what it does not reproduce: a filter other than Git LFS or a
-//! `working-tree-encoding` in the tree to check out, `worktree.useRelativePaths`, a tag of the branch's name. What it takes
+//! `working-tree-encoding` in the tree to check out, a tag of the branch's name. What it takes
 //! over from a sparse checkout is in `native_worktree_setup`. The `reference-transaction` hook is asked about the new
 //! branch and HEAD before there is a file. A failure at any step, a no of the hook too, removes
 //! exactly what this call created (Git leaves the new branch behind when the folder is refused; this does not).
@@ -23,6 +26,7 @@
 
 use crate::Git;
 use crate::cancel::Cancel;
+use crate::config_value::{self, Choose as _};
 use crate::lfs::bring;
 use crate::lfs::store::Reading;
 use crate::model::{RepositoryLocation, Worktree};
@@ -41,6 +45,7 @@ use crate::native_write::worktree_lfs::look_ahead_of_a_new_folder;
 use crate::native_write::{worktree_guard, worktree_writer};
 use crate::object_id::{Format, zero_beside};
 use crate::process::{git_error, unsupported_error};
+use crate::worktree_place;
 use anyhow::Result;
 use git2::{ErrorCode, Oid, Repository};
 use std::path::{Path, PathBuf};
@@ -141,9 +146,8 @@ pub(crate) fn registered(ctx: &Context) -> Vec<Registered> {
         let mut folders: Vec<_> = entries.flatten().filter(|e| e.path().is_dir()).collect();
         folders.sort_by_key(|e| e.file_name());
         for entry in folders {
-            let Ok(gitdir) = std::fs::read_to_string(entry.path().join("gitdir")) else { continue };
-            let line = gitdir.lines().next().unwrap_or("").trim_end();
-            let path = line.strip_suffix("/.git").unwrap_or(line).to_string();
+            let Some(place) = crate::worktree_place::of(&entry.path()) else { continue };
+            let Some(path) = place.folder.to_str().map(str::to_string) else { continue };
             found.push(Registered { admin: entry.path(), path, main: false });
         }
     }
@@ -298,7 +302,12 @@ pub(crate) fn relocate(
             let why = format!("'{now}' is registered as the folder of another worktree, '{id}'; nothing was changed");
             return Err(unsupported_error(MOVE, why));
         }
-        return register_at(&found.admin, &now).map_err(|error| io_fatal(&error));
+        let links = Links::of(&ctx, &found.admin, &now, MOVE)?;
+        // (first the file that proves whose folder it is, which is right in both states)
+        point_whole(Path::new(&now), &found.admin)?;
+        let mut left = Vec::new();
+        links.register(&ctx, &found.admin, &mut left).map_err(|error| with_left(error, &left))?;
+        return links.point(Path::new(&now));
     }
     let mut target = destination.to_string_lossy().into_owned();
     if destination.is_dir() {
@@ -343,21 +352,35 @@ pub(crate) fn relocate(
         }
     }
     let moved_to = written_path(Path::new(&target), MOVE)?;
-    std::fs::rename(&source, &target)
-        .map_err(|e| git_error(format!("fatal: failed to move '{arg}' to '{target}': {}", clean_os(&e)), 128))?;
-    if let Err(error) = register_at(&found.admin, &moved_to) {
+    let links = Links::of(&ctx, &found.admin, &moved_to, MOVE)?;
+    let relative = point_whole(&source, &found.admin)?;
+    let as_before = |folder: &Path| {
+        if let Some(text) = &relative {
+            // (when that fails the whole path stays, which leads there as well)
+            let _ = write_in_place(&folder.join(".git"), text);
+        }
+    };
+    std::fs::rename(&source, &target).map_err(|e| {
+        as_before(&source);
+        git_error(format!("fatal: failed to move '{arg}' to '{target}': {}", clean_os(&e)), 128)
+    })?;
+    let mut left = Vec::new();
+    if let Err(error) = links.register(&ctx, &found.admin, &mut left) {
         // (the file is as it was)
         let back = crate::native_write::failpoint("worktree-move:back");
-        let Err(stays) = back.and_then(|()| std::fs::rename(&target, &source)) else { return Err(io_fatal(&error)) };
+        let Err(stays) = back.and_then(|()| std::fs::rename(&target, &source)) else {
+            as_before(&source);
+            return Err(with_left(error, &left));
+        };
         let why = format!(
             "The folder is now at '{target}': its new place could not be registered ({}), and it could not be moved back ({}). \
              Its files are whole. Moving the worktree to '{target}' again finishes it.",
-            clean_os(&error),
+            clean(error.to_string().trim_start_matches("fatal: ")),
             clean_os(&stays)
         );
-        return Err(crate::native_write::partial_error(MOVE, why));
+        return Err(with_left(crate::native_write::partial_error(MOVE, why), &left));
     }
-    Ok(())
+    links.point(Path::new(&target))
 }
 
 fn refuse_locked(admin: &Path) -> Result<()> {
@@ -367,19 +390,100 @@ fn refuse_locked(admin: &Path) -> Result<()> {
     Err(git_error(said, 128))
 }
 
-/// Writes that the worktree of the registration `admin` is in `folder` ([`written_path`]).
-fn register_at(admin: &Path, folder: &str) -> std::io::Result<()> {
-    let gitdir = admin.join("gitdir");
-    let text = format!("{folder}/.git\n");
-    let before = std::fs::metadata(&gitdir).map(|file| file.permissions());
-    sharing::as_umask(|| crate::native_write::lock_file::write_whole(&gitdir, text.as_bytes(), None))?;
-    // (Git writes into the file that is there, so it keeps its mode)
+/// What the registration of a worktree and the `.git` file of its folder hold to name each other.
+struct Links {
+    /// `worktree.useRelativePaths` is on: the extension goes with it, whatever the paths are.
+    is_on: bool,
+    /// It is on, and a way leads from one to the other. (There is none to another drive: whole paths then.)
+    are_relative: bool,
+    gitdir: String,
+    dot_git: String,
+}
+
+impl Links {
+    /// For the registration `admin` (when it is not there yet, one like it) and the folder ([`written_path`]). What
+    /// stops the extension is refused here, before anything is changed.
+    fn of(ctx: &Context, admin: &Path, folder: &str, operation: &str) -> Result<Links> {
+        let config = ctx.repo.config()?;
+        let is_on = config_value::flag(&config, "worktree.useRelativePaths").unsupported(operation)? == Some(true);
+        let links = Links::between(&written_path(admin, operation)?, folder, is_on);
+        if links.is_on {
+            drop(worktree_place::extension(&ctx.common, operation)?);
+        }
+        Ok(links)
+    }
+
+    fn between(admin: &str, folder: &str, is_on: bool) -> Links {
+        let dot_git = format!("{folder}/.git");
+        let ways = worktree_place::way(admin, &dot_git).zip(worktree_place::way(folder, admin)).filter(|_| is_on);
+        let are_relative = ways.is_some();
+        let (gitdir, dot_git) = ways.unwrap_or((dot_git, admin.to_string()));
+        Links { is_on, are_relative, gitdir: format!("{gitdir}\n"), dot_git: format!("gitdir: {dot_git}\n") }
+    }
+
+    /// Turns the extension on where the setting is, before the first of the paths is written. `left` gets a word on it:
+    /// it stays on when a later step fails, as with Git.
+    fn turn_extension_on(&self, ctx: &Context, operation: &str, left: &mut Vec<String>) -> Result<()> {
+        if self.is_on
+            && let Some((held, text)) = worktree_place::extension(&ctx.common, operation)?
+        {
+            held.commit(&text)?;
+            left.push(
+                "the setting extensions.relativeWorktrees, with which a Git before 2.48 does not open the repository"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Writes where the worktree of the registration `admin` is.
+    fn register(&self, ctx: &Context, admin: &Path, left: &mut Vec<String>) -> Result<()> {
+        self.turn_extension_on(ctx, MOVE, left)?;
+        write_in_place(&admin.join("gitdir"), self.gitdir.as_bytes()).map_err(|error| io_fatal(&error))
+    }
+
+    /// The last step of a move: the `.git` file, which [`point_whole`] has left with a whole path. A relative one is
+    /// right only when the folder is at its new place.
+    fn point(&self, folder: &Path) -> Result<()> {
+        if !self.are_relative {
+            return Ok(());
+        }
+        write_in_place(&folder.join(".git"), self.dot_git.as_bytes()).map_err(|error| {
+            let why = format!(
+                "The worktree is now at '{}' and works there. Only its .git file still names the repository by a whole path: \
+                 it could not be written ({}).",
+                folder.display(),
+                clean_os(&error)
+            );
+            crate::native_write::partial_error(MOVE, why)
+        })
+    }
+}
+
+/// Writes a file of a worktree that is there. (Git writes into it, so it keeps its mode.)
+fn write_in_place(file: &Path, text: &[u8]) -> std::io::Result<()> {
+    let before = std::fs::metadata(file).map(|file| file.permissions());
+    sharing::as_umask(|| crate::native_write::lock_file::write_whole(file, text, None))?;
     if let Ok(before) = before
-        && std::fs::metadata(&gitdir).is_ok_and(|now| now.permissions() != before)
+        && std::fs::metadata(file).is_ok_and(|now| now.permissions() != before)
     {
-        let _ = std::fs::set_permissions(&gitdir, before);
+        let _ = std::fs::set_permissions(file, before);
     }
     Ok(())
+}
+
+/// Git writes the `.git` file of a moved worktree with a whole path. Where it is relative, that is done before the folder is
+/// moved: such a path leads elsewhere from the new place, and the whole one is right in both. What the file held is returned.
+fn point_whole(folder: &Path, admin: &Path) -> Result<Option<Vec<u8>>> {
+    let file = folder.join(".git");
+    let held = crate::plain_file::read(&file).map_err(|error| io_fatal(&error))?;
+    let named = held.strip_prefix(b"gitdir: ").and_then(|path| crate::paths::from_bytes(path.trim_ascii_end()));
+    if named.is_none_or(|path| path.is_absolute()) {
+        return Ok(None);
+    }
+    let text = format!("gitdir: {}\n", written_path(admin, MOVE)?);
+    write_in_place(&file, text.as_bytes()).map_err(|error| io_fatal(&error))?;
+    Ok(Some(held))
 }
 
 fn is_gone_from_its_place(found: &Registered) -> bool {
@@ -392,20 +496,22 @@ fn is_gone_from_its_place(found: &Registered) -> bool {
 fn moved_folder(found: &Registered, chosen: &Path) -> Option<PathBuf> {
     let inside = Path::new(&found.path).file_name().map(|name| chosen.join(name));
     let mut places = std::iter::once(chosen.to_path_buf()).chain(inside);
-    if !is_gone_from_its_place(found) { None } else { places.find(|folder| names(folder, &found.admin)) }
+    if !is_gone_from_its_place(found) { None } else { places.find(|folder| names(folder, found)) }
 }
 
-/// Whether the `.git` file of `folder` names the registration `admin`, by a whole path as every worktree made here has it.
-/// (Where it is relative, `git worktree repair` writes that file too.)
-fn names(folder: &Path, admin: &Path) -> bool {
+/// Whether the `.git` file of `folder` names the registration `found`. A relative path that leads nowhere from there is read
+/// from the folder's old place: it was right there. (One that leads to another registration belongs to another repository.)
+fn names(folder: &Path, found: &Registered) -> bool {
     let file = folder.join(".git");
     if !std::fs::symlink_metadata(&file).is_ok_and(|file| file.is_file()) {
         return false;
     }
     let text = crate::plain_file::read(&file).unwrap_or_default();
     let named = text.strip_prefix(b"gitdir: ").and_then(|path| crate::paths::from_bytes(path.trim_ascii_end()));
-    let whole = named.filter(|path| path.is_absolute()).and_then(|path| std::fs::canonicalize(path).ok());
-    whole.is_some() && whole == std::fs::canonicalize(admin).ok()
+    let Some(named) = named else { return false };
+    let there = std::fs::canonicalize(folder.join(&named)).ok();
+    let there = there.unwrap_or_else(|| crate::worktree_place::followed(Path::new(&found.path), &named));
+    std::fs::canonicalize(&found.admin).is_ok_and(|admin| admin == there)
 }
 
 /// [`Git::moved_worktree_folder`]
@@ -422,9 +528,12 @@ pub(crate) fn moved_worktree_folder(
 }
 
 pub(crate) fn clean_os(error: &std::io::Error) -> String {
-    let text = error.to_string();
-    // "No such file or directory (os error 2)" -> Git's strerror text
-    text.split(" (os error").next().unwrap_or(&text).to_string()
+    clean(&error.to_string()).to_string()
+}
+
+/// "No such file or directory (os error 2)" -> Git's strerror text
+fn clean(text: &str) -> &str {
+    text.split(" (os error").next().unwrap_or(text)
 }
 
 /// A worktree with a checked-out submodule is neither moved nor removed.
@@ -528,13 +637,15 @@ struct Journal {
     branch: Option<(String, Oid)>,
     /// The branch whose settings were set, and that edit.
     settings: Option<(String, Written)>,
+    /// What stays when the making fails, in words ([`Links::turn_extension_on`]).
+    left: Vec<String>,
 }
 
 impl Journal {
     /// Takes back what this call made. Returns what it could not take back because somebody else changed it since
     /// (named for the error that is shown).
     fn undo(&mut self, ctx: &Context) -> Vec<String> {
-        let mut notes = Vec::new();
+        let mut notes = std::mem::take(&mut self.left);
         if let Some(root) = self.emptied.take()
             && let Ok(entries) = std::fs::read_dir(&root)
         {
@@ -578,14 +689,8 @@ fn refuse_unreproduced(ctx: &Context, mut hooks: HookSet) -> Result<HookSet> {
     guards::refuse_valueless(
         &config,
         ADD,
-        &["core.sparsecheckout", "extensions.worktreeconfig", "worktree.userelativepaths", "branch.autosetuprebase"],
+        &["core.sparsecheckout", "extensions.worktreeconfig", "branch.autosetuprebase"],
     )?;
-    if config.get_bool("worktree.userelativepaths").unwrap_or(false) {
-        return Err(unsupported_error(
-            ADD,
-            "worktree.useRelativePaths is on, which is not reproduced yet; nothing was changed",
-        ));
-    }
     hooks.ensure_runnable(ADD, &["post-checkout", "reference-transaction", "post-index-change"])?;
     Ok(hooks)
 }
@@ -678,8 +783,7 @@ pub(crate) fn add(
 ) -> Result<()> {
     cancel.check()?;
     let ctx = context(git, location, ADD)?;
-    written_path(path, ADD)?;
-    written_path(&ctx.common, ADD)?;
+    let has_relative_on = Links::of(&ctx, &ctx.common, &written_path(path, ADD)?, ADD)?.is_on;
     let mut hooks = refuse_unreproduced(&ctx, HookSet::locate(git, &ctx.repo, ADD)?)?;
     let taken_over = TakenOver::read(&ctx.repo, ADD)?;
     let path_text = path.to_string_lossy().into_owned();
@@ -773,24 +877,20 @@ pub(crate) fn add(
     let follows = match &new_start {
         Some(start) => {
             let ids = Format::of(&ctx.repo).map_err(|e| crate::native_write::fatal(&e))?;
-            new_branch::follows(
-                &crate::config_value::as_they_are(&ctx.repo)?,
-                ids,
-                branch,
-                start.reference.as_deref(),
-                ADD,
-            )?
+            new_branch::follows(&config_value::as_they_are(&ctx.repo)?, ids, branch, start.reference.as_deref(), ADD)?
         }
         None => None,
     };
-    let who = identity::reflog_committer(git, &crate::config_value::as_they_are(&ctx.repo)?, None)?;
+    let who = identity::reflog_committer(git, &config_value::as_they_are(&ctx.repo)?, None)?;
     // Large files are downloaded before the branch and the folder are made. (The settings of a new branch are not written yet;
     // git-lfs asks the remote that they will name.)
     let reading = Reading::new(cancel);
     let from = bring::From {
         commit: target,
         reference: new_start.is_none().then_some(full_branch.as_str()),
-        remote: follows.as_ref().map(|follows| follows.remote.as_str()).filter(|remote| *remote != "."),
+        remote: bring::Remote::named(
+            follows.as_ref().map(|follows| follows.remote.as_str()).filter(|remote| *remote != "."),
+        ),
         stays: bring::NOTHING,
     };
     let place = path.ancestors().find(|folder| folder.is_dir()).unwrap_or(&ctx.common);
@@ -812,6 +912,7 @@ pub(crate) fn add(
             &BuildRequest {
                 path,
                 path_text: &path_text,
+                has_relative_on,
                 existing,
                 branch,
                 full_branch: &full_branch,
@@ -881,6 +982,8 @@ fn refuse_conversions(repo: &Repository, git: &Git, changes: &[Change], left_out
 struct BuildRequest<'a> {
     path: &'a Path,
     path_text: &'a str,
+    /// [`Links::is_on`]
+    has_relative_on: bool,
     existing: bool,
     branch: &'a str,
     full_branch: &'a str,
@@ -999,13 +1102,14 @@ fn build(
         journal.made = Some(path.to_path_buf());
         sharing::folder_as_in(path, &ctx.common).map_err(|e| io_fatal(&e))?;
     }
-    let work_text = written_path(path, ADD)?;
-    let admin_text = written_path(&admin, ADD)?;
-    write(&path.join(".git"), &format!("gitdir: {admin_text}\n"))?;
+    let links = Links::between(&written_path(&admin, ADD)?, &written_path(path, ADD)?, request.has_relative_on);
+    links.turn_extension_on(ctx, ADD, &mut journal.left)?;
+    step("add:links")?;
+    write(&path.join(".git"), &links.dot_git)?;
     // (These two keep the mode of the umask in a shared repository, as with Git. They are never there empty: with an empty
     // `commondir`, which a kill between its making and its writing would leave, `git fsck`, `git gc` and `git worktree list` end
     // with an error in the whole repository.)
-    for (name, text) in [("gitdir", format!("{work_text}/.git\n")), ("commondir", "../..\n".to_string())] {
+    for (name, text) in [("gitdir", links.gitdir), ("commondir", "../..\n".to_string())] {
         sharing::as_umask(|| crate::native_write::lock_file::write_whole(&admin.join(name), text.as_bytes(), None))
             .map_err(|e| io_fatal(&e))?;
     }
@@ -1044,7 +1148,7 @@ fn build(
     if let Some(path) = proof.stored.first().map(|(path, ..)| path).or(proof.undecided.first()) {
         return Err(unsupported_error(ADD, format!("how {path} is converted could not be told; nothing was changed")));
     }
-    let applied = worktree_writer::apply(proof.token, &mut txn.index)
+    let applied = worktree_writer::apply(proof.token, &txn.repo, &mut txn.index)
         // (also when files were written by then: the journal takes them back with everything else)
         .map_err(|stopped| stopped.unchanged(git_error(format!("fatal: {}", stopped.cause), 128)))?;
     if let Some(first) = applied.failed.first() {
@@ -1079,4 +1183,37 @@ fn build(
     std::fs::remove_file(admin.join("locked")).map_err(|e| io_fatal(&e))?;
     making.end();
     Ok((admin, path.to_path_buf()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ADD, Context, Links};
+    use git2::Repository;
+
+    /// The extension goes with the setting, not with the paths. (Beside Git, on a machine with two drives:
+    /// `a_worktree_on_another_drive_or_a_share_has_the_files_of_git`.)
+    #[test]
+    fn with_the_setting_on_the_extension_is_written_for_whole_paths_too() {
+        let root = std::env::temp_dir().join(format!("sgd-links-{}", std::process::id()));
+        for (folder, is_on, gitdir) in [
+            ("C:/t", true, "../../../../t/.git\n"),
+            ("D:/t", true, "D:/t/.git\n"),
+            ("//one/a/t", true, "//one/a/t/.git\n"),
+            ("C:/t", false, "C:/t/.git\n"),
+            ("D:/t", false, "D:/t/.git\n"),
+        ] {
+            let repo = Repository::init_bare(&root).unwrap();
+            let ctx = Context { common: root.clone(), repo, ignorecase: false };
+            let config = || std::fs::read_to_string(root.join("config")).unwrap();
+            let (before, mut left) = (config(), Vec::new());
+            let links = Links::between("C:/m/.git/worktrees/t", folder, is_on);
+            links.turn_extension_on(&ctx, ADD, &mut left).unwrap();
+            let after = config();
+            drop(ctx);
+            std::fs::remove_dir_all(&root).unwrap();
+            assert_eq!(links.gitdir, gitdir, "{folder}");
+            let is_said = after.contains("repositoryformatversion = 1") && after.contains("relativeWorktrees = true");
+            assert_eq!((is_said, after != before, left.len()), (is_on, is_on, usize::from(is_on)), "{folder}: {after}");
+        }
+    }
 }

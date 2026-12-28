@@ -4,6 +4,10 @@
 
 ### Added
 
+- Repository settings has "Use a sign-in of its own for this repository" for a remote over HTTPS: the sign-in of that repository is then saved for it alone, and "Forget sign-in" removes it. Unticking the box removes it too.
+- While cloning, the sign-in can be kept "For this repository only": it is saved under the repository's own address, the account is named in that address, and fetch, pull, push, large files and submodules on the same server use it. Other repositories on the server keep theirs.
+- A clone that the server answers with "not found" or "forbidden" after a sign-in asks for another account instead of failing. Where one is saved for the server already, it stays, and the new repository uses the account you entered. A sign-in entered at that question is saved only when the clone succeeds. The first question of a clone says so when your Git settings name a credential helper that the app neither runs nor reads.
+- "Compare branches" (Ctrl+Shift+D, ⌘⇧D on a Mac, a button in History, or a branch's row in the branch list) shows what one branch has that another lacks, in both directions, or every file that differs between the two. It only reads, so it is offered while something else runs. In the branch list, Merge and Delete keep their places and their keys; the new button stands before them, and Tab reaches it after them.
 - A worktree whose folder is not at its place ("Missing") can be found again: "Move…" on its row asks where the folder is now. A move of a worktree that was interrupted halfway is finished the same way, or by moving it again to the same place. No Git program is needed for it.
 - Where `HEAD` spells the current branch in other capitals than the branch is stored in, the branch list offers to switch to it, which puts that right.
 - While another program uses the repository, History, the sync card and the last commit under the message keep what they showed and are read again by themselves.
@@ -55,6 +59,9 @@
 
 ### Changed
 
+- The status of a repository with very many files is read faster with the built-in engine.
+- The built-in engine no longer compares folders with the last commit that the index already knows to be unchanged, so a refresh of a large checkout does less work, most of all in a sparse checkout.
+- The settings of a merge (`merge.renames`, `diff.renames`, `merge.renormalize`, `merge.directoryRenames`, `merge.conflictStyle` and the rename limits) are read as Git reads them: a number such as `2` or `1k` counts, an empty value is "no", and a value that Git can't read stops the merge and names the setting. `GIT_CONFIG_NOSYSTEM` takes every spelling of yes and no.
 - The cherry-pick dialog starts on its button, so Enter runs it as in the other dialogs.
 - Ctrl+Enter (Cmd+Enter on the Mac) squashes from the message of the squash dialog, as it commits in the commit editor.
 - When a server answers "not found" or "forbidden" to a clone, fetch, pull or connection check, the message says so in words, and whether a sign-in was sent. An address with a password or a query in it is refused with what to leave out.
@@ -143,13 +150,33 @@
 - Merge, cherry-pick and stash apply with the built-in engine lay out the conflict of a file that one side moved and the other changed, deleted, or moved to another place, as Git does: at its new name, with both names in the markers and the messages. It was refused. A file moved onto a name that the other side uses too is still refused.
 - Cherry-pick with the built-in engine no longer stops for settings that only a merge follows (`merge.log`, `merge.autostash`, `merge.suppressDest`, `merge.branchDesc`), and asks about `rerere.enabled` (or an `rr-cache` folder) only when the pick conflicts. It was refused in every repository with one of them.
 - A clone, fetch or pull with the built-in engine unpacks what it received on several threads: as many as `pack.threads` says, never more than there are processors, each with at most `core.deltaBaseCacheLimit` of earlier versions in memory.
+- Switching, staging, stashing and committing with the built-in engine are faster in a repository with many branches.
 
 ### Fixed
 
+- With `commit.cleanup = scissors`, which people set who commit with `git commit -v`, commits and merges can be made. Before, both were refused. A merge follows `strip` and `verbatim` too.
+- With a sparse or a split index (`index.sparse`, `core.splitIndex`), which the app does not read, it names the two commands that write the index in full. They leave what is staged, your files and the sparse checkout as they are.
+- After Abort or Skip of a cherry-pick that Git had stopped at a conflict with `rerere` on, Git could later take the old content of the file for the resolution: the same cherry-pick then left the picked change out without a word. Abort and Skip take Git's note of the conflict away now, as Git's own do.
+- With `rerere.enabled`, or an `rr-cache` folder in the repository, a merge, a cherry-pick, a pull or an applied stash that conflicts is no longer refused. The conflict is written as Git does without `rerere`, and a notice says that no recorded resolution was used and that this one is not recorded.
+- Unstaging or staging single lines of a file without a line feed at its end no longer joins two lines in the index. Before, unstaging the old last line while a line after it stayed staged made one line of the two.
+- With the built-in engine, a fetch, a pull, a connection check and a clone say that a folder on this computer "does not appear to be a git repository" when it is gone or holds none, as Git does. They named a protocol that is not supported before.
+- With the built-in engine, a remote on this computer is found as Git finds it: `/srv/app` leads to `/srv/app.git` when only that is there, and the `.git` file of a linked worktree or a submodule leads to its repository.
+- Settings that come with the environment (`GIT_CONFIG_COUNT`, as some tools set it) for a folder of hooks (`core.hooksPath`), for what transports are allowed (`protocol.allow`) or for sign-ins (`credential.helper`) are no longer passed over: before, a commit did not run those hooks, a fetch went over a transport that was not allowed, and a saved sign-in was sent where Git would have sent none. The repository is not opened, and the message names the setting and says to start the app without that variable, or to put the setting into a configuration file.
+- In a clone that borrows objects from another repository (`git clone --shared` or `--reference`), the changes of a file are shown and can be stashed. Before, no file showed its changes there, and "Stash changes" was refused.
+- In a partial clone (`git clone --filter=blob:none` or `tree:0`), a switch, merge, cherry-pick, stash, undo, pull, new worktree or diff that needs a file which was not downloaded yet says so, and names the command that downloads everything. Before, the message was about an object that was not found. Downloading them when they are needed, as Git does, comes later.
+- History: where a setting hides the only thing a commit changed (a submodule), the lists say "No changes to show in this commit" instead of that the commit has none. After a search that finds nothing, the details no longer ask to select a commit.
+- Worktrees that Git made with relative paths (`worktree.useRelativePaths`, or `git worktree add --relative-paths`) are in the list of worktrees, and can be locked, moved and removed. Before, the list left them out without a word, and a message about a branch in use there named the path as it stands in Git's file.
+- With `worktree.useRelativePaths` on, a new worktree and a moved one get relative paths (whole ones on another drive), as with Git; a Git older than 2.48 no longer opens such a repository, as with Git itself.
+- A stash made after a merge to one commit (`git merge --squash`) or after a stash that did not fit takes the leftover message and the other leftover files away, as Git does; before, the next `git commit` in a terminal offered the old message. A pull that moves the branch does the same for what a merge left. When a cherry-pick ends, `MERGE_LABELS`, a file that newer Git versions write (seen with 2.98.0), goes too.
 - Submodules in a clone made with `git clone --recurse-submodules` can be initialized, updated, synchronized and added. The setting `submodule.active`, which Git writes into such a clone, is now followed; before, each of these commands was refused. On Windows, a path pattern in it with a `\` is refused by name; write `/` there.
-- With `submodule.recurse` on, a switch, and the abort of a cherry-pick of several commits, say which submodules were not moved to the commits recorded there and that "Check out recorded" does it. Git moves them too; before, the app left them without a word.
+- With `submodule.recurse` on, a switch, a pull, and the abort of a cherry-pick of several commits, say which submodules were not moved to the commits recorded there and that "Check out recorded" does it, and which are new there and not checked out. Git moves them and checks them out; before, the app left them without a word.
+- A pull is no longer refused because `submodule.recurse` is on, and `merge.autostash` stops it only when you have changes to tracked files. The message then says that the new commits were fetched and that nothing was merged.
+- Four settings that protect you count with the built-in engine too: `transfer.credentialsInUrl` and `http.followRedirects = false` are followed, also for large files; `push.gpgSign = true` and `http.pinnedPubkey` are refused by name before anything is sent, as the app can't sign a push or check a server's key yet.
+- With the built-in engine, a lower limit for TLS (`http.sslVersion`, `GIT_SSL_VERSION`) counts as with Git, also for large files. It was passed over. On Windows the app connects to no server that has only TLS 1.0 or 1.1 any more, as on the other systems, and says so when a server has nothing newer.
+- Messages that name a file of Git settings write its path as Windows does (`C:\Program Files\Git\etc\gitconfig`), no longer with both kinds of slashes.
 - When a push arrived and this repository could not note it afterwards (`origin/main` is locked, or the disk is full), the message says so, and that a fetch puts it right. Before, the push ended without a word and its commits went on being shown as not pushed. A branch that was published without its upstream being saved is told the same way and is no longer a failed push.
 - Rewriting the remote branch ends well when the remote has the new commits already, as with Git. After a push that arrived without this repository noting or hearing it, the next try was refused ("stale info"), as if somebody else had pushed.
+- History: where a list is empty, the sentence that says why (such as that no commit matches a search) is shown in the list again, and the right side no longer asks for a file or a commit where there is none to select.
 - "Turn off Git's speed-ups" changes both settings or neither. When the second could not be written, the first was off already and the message did not say so.
 - The history of a bare repository shows what each commit changed in a file, and saves it as a patch. The built-in engine refused it ("the repository has no working folder"). "Open in editor", "Reveal", "Copy path" and the like are off there and say why: they named a file in the repository's own folder.
 - Updating the address of a submodule that stops halfway, because another program holds one of the files, says which settings have the new address already and that a second try does the rest. Before, it said that nothing was changed.
@@ -184,6 +211,7 @@
 - Cancel is heard while a file of more than 256 MB is staged; it waited for the end of the file.
 - When such a file cannot be stored, the message says why, such as a full disk, or that the file changed while it was read. It was only "Write error".
 - Staging a file whose content was stored before keeps that content when Git clears old data away at the same moment (`git gc`, `git prune`), as Git's own staging does. Before, the staging could be refused, or say that it was done while the content was gone from the repository; the file itself was never touched.
+- When a cloned repository opens, the app still says what the clone could not do: Git LFS and other files that were left as they are stored, or a sign-in that could not be saved. "Repository cloned" took its place at once.
 - Closing the Clone dialog (Cancel or Escape) while a clone runs no longer leaves it "Cloning…" for good, with every other change refused and the window not closing.
 - After a stash is applied with conflicts, the short status says that the stash is kept too.
 - A submodule whose folder is reached through a link says so in its row's tooltip and in its details, and Initialize and Remove are greyed with that reason.
@@ -199,6 +227,8 @@
 - A merge of two branches that were merged into each other many times reads each commit once, and no longer again for each of their common ancestors.
 - A push no longer reads the whole old history of the server's branches before it sees which commits are new. A commit in that old part that is missing or damaged here no longer stops the push, as with Git.
 - A push into a folder no longer lists all branches of the folder a second time at its end.
+- A push of Git LFS files sends the sign-in along to the address of a file too, where the Git LFS server asks for it there. Before, such a server answered "HTTP 401" and nothing was pushed.
+- A Git LFS server that asks for a sign-in only at the address of a file, and not before, is named as that. The app offers no sign-in there yet; the message said only "HTTP 401".
 - When a push looks for Git LFS files, it no longer reads every file of a repository's first commit, or of the last commit that a shallow repository has, where the remote already has that commit.
 - Of two worktrees whose folders differ only in capitals (`wt` and `WT`, with `core.ignorecase` on), removing, moving, locking or unlocking one no longer takes the other.
 - On Windows and macOS, a branch that was checked out under other capitals (`topic` for `Topic`) counts as in use: it can no longer be deleted or checked out a second time.
@@ -226,6 +256,7 @@
 - Windows: with the built-in engine, a branch or tag that is only in `packed-refs` could count as not there while another program held that file, and the status went on without it. The file is waited for now, and one that stays held is named.
 - Windows and macOS: with the built-in engine, a branch whose file is damaged could be shown at an older commit, which `packed-refs` still had for its name. It is left out now, as Git does, and the count of commits that would be lost stops at it and names it.
 - Windows: with the built-in engine, a clone, or adding a submodule with a branch, could end without the address of its remote in its settings when a virus scanner or another program held the new settings file at the wrong moment. Now the settings stay whole, and if the file cannot be read, the clone ends with an error and leaves nothing behind.
+- Windows: with the built-in engine, a clone, a new submodule and a new repository wait up to a second when a virus scanner or another program holds one of their new files. They failed after a tenth of a second or two. A file that stays held is named, and what was made is removed, with the empty folder that the clone was to go to.
 - Windows: while another program keeps the index or `packed-refs` open, a repository opens with its branch and without changes, and says why. A refresh at such a moment leaves the lists as they were.
 - While another program is using the repository, the lists stay as they are and the app reads again by itself after a few seconds, until it succeeds.
 - macOS: with the built-in engine, "Another program is using this repository" no longer stays when no program does. macOS can keep the name of a lock file after two programs wanted it at the same moment, and then Git and the app were refused until the file was replaced. The app proves that nobody holds the lock, clears the name and tries once more.
@@ -261,6 +292,10 @@
 - Fetch, pull and push into a local folder with the built-in engine take a branch that began behind another branch's tip, and its merge, also when the receiving repository lacks an old file there, as Git does. Before, they were refused, and in a large repository with a short history they took longer.
 - A push to a folder with a shallow or partial repository is refused, as with Git, when the folder lacks a part of the history that the branch needs.
 - A push to a folder at the same moment as somebody else's is refused, as with Git.
+- With the built-in engine, a push into a folder that a team shares (`git init --bare --shared`) works, on a network drive for example. Before, every push there was refused because of the setting `receive.denyNonFastForwards`. It is followed as Git does: a branch that was rewritten is rejected there, all other pushes go.
+- With the built-in engine, what a push stores in such a folder can be used by the group too (`core.sharedRepository` of that folder).
+- With the built-in engine, the logs of such a folder say who pushed, where it keeps logs (`core.logAllRefUpdates`). The lines had no message, and could have the name "unknown".
+- With the built-in engine, the other `receive` settings of a folder no longer stop a push that they don't concern. One that Git would follow and the app does not is named, with the file that it is in. `transfer.fsckObjects` and `transfer.hideRefs` count too: they were passed over.
 - Pushing to a shallow repository over HTTP or SSH works.
 - On macOS and Linux, a push with the built-in engine arrives when a server or a proxy closes its connections after each answer without saying so. It could end with "it may have arrived" before. When the connection ends without an answer, the engine looks at the server's branches: a push that is there is reported as done, and one that is not there is sent once more.
 - With the built-in engine, clone, fetch, pull and push go on when a server or a proxy says "not yet" (HTTP 100 or 103) before its answer, and read an answer that ends with its connection. A large push that had arrived could end with "it may have arrived" before. When the answer to a large push is an error (HTTP 403, 413, 502), the message now says which.
@@ -647,6 +682,7 @@
 - With the built-in engine and `core.checkstat=minimal` or `core.trustctime=false`, staging or committing one file could hide an edit of another that kept its size and time from later statuses.
 - Concluding a merge whose `MERGE_HEAD` has a line that is not a commit's id is refused with Git's words (`Corrupt MERGE_HEAD file`), and one that has a shortened id by name, before anything changes. Before, such a line was left out, and the merge could be committed without that parent.
 - Staging a folder that holds another repository with SHA-256 object names is refused with Git's words (`cannot add a submodule of a different hash algorithm`). One that keeps its references in a reftable is staged as Git stages it. Before, staging such a folder reported success, and a file inside it was staged as if the folder were an ordinary one. Submodule commands and a push into a local folder also name the format, and say so before anything is written.
+- Switching to a branch, or merging it, with the built-in engine is no longer refused because `branch.<name>.remote` has no usable value when none of its Git LFS files has to be downloaded. When one is missing it is still refused before anything changes, with the setting named.
 
 ## 1.0.0-rc.1.build.4 — 2026-12-14
 

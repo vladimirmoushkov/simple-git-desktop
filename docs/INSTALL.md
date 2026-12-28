@@ -142,7 +142,9 @@ your repository calls it.
 In these cases the app says so and leaves things as they were:
 
 - HTTPS with a client certificate, or with certificate checks turned off (`http.sslVerify=false`) or with a
-  certificate file of your own (`http.sslCAInfo`, `http.sslCAPath`).
+  certificate file of your own (`http.sslCAInfo`, `http.sslCAPath`), or only with a certain key of the server
+  (`http.pinnedPubkey`).
+- A push that has to be signed (`push.gpgSign`).
 - Writing to a repository that keeps its references in a reftable. Such a repository can be read.
 - In a repository with SHA-256 object names: adding, moving, locking, unlocking and removing worktrees, everything
   about submodules, and saving a remote.

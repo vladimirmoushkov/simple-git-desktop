@@ -1,19 +1,18 @@
 //! T5d item 1: undo the last commit and squash commits without a Git program, against the Git command line
-//! version of the same two actions (`Git::undo_commit_with_placement`, `Git::squash_commits`).
+//! version of the same two actions (`common/git_does.rs`).
 
+use super::git_does::{Plain, Writes as _};
 use super::support::*;
 use sgd_core::native_write::{set_failpoint, squash_commits, undo_commit};
-use sgd_core::{Cancel, Git, Identity};
+use sgd_core::{Cancel, Identity};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
-/// The Git command line engine of the oracle copy, with the same dates the native engine gets.
-fn oracle(time: i64) -> Git {
+/// The plain commands for the copy of Git, with the same dates the native engine gets.
+fn oracle(time: i64) -> Plain {
     let mut variables = base_variables();
     variables.extend(dated(time));
-    let git = Git::with_environment(super::common::git_executable(), variables);
-    git.locations().confirmed();
-    git
+    Plain::with(variables)
 }
 
 fn more_commits(d: &Path, count: usize) {
@@ -469,6 +468,20 @@ fn squash_the_newest_commits_matches_git() {
     assert_squash("squash newest", &pair, &|d| ids(d, "HEAD~2..HEAD"), "squashed\n\nbody", None);
 }
 
+/// The message of a squash is taken as it is given, whatever `commit.cleanup` says, and an undo makes none.
+#[test]
+fn squash_and_undo_are_the_same_with_a_cleanup_setting() {
+    let sb = Sandbox::new("t5d_squash_cleanup");
+    let pair = Pair::new(&sb);
+    pair.both(|d| {
+        git_ok(d, &["config", "commit.cleanup", "scissors"]);
+        more_commits(d, 4);
+    });
+    let message = "squashed\n\n# kept\n# ------------------------ >8 ------------------------\nbelow";
+    assert_squash("squash with scissors", &pair, &|d| ids(d, "HEAD~2..HEAD"), message, None);
+    assert_undo("undo with scissors", &pair, "main", T0 + 960);
+}
+
 #[test]
 fn squash_in_the_middle_replays_what_comes_after() {
     let sb = Sandbox::new("t5d_squash_middle");
@@ -521,7 +534,7 @@ fn squash_replays_authors_and_zones_of_the_later_commits() {
 }
 
 #[test]
-fn squash_refusals_match_git() {
+fn squash_refusals_say_why_and_change_nothing() {
     let sb = Sandbox::new("t5d_squash_refuse");
     let pair = Pair::new(&sb);
     pair.both(|d| {
@@ -533,22 +546,44 @@ fn squash_refusals_match_git() {
         git_ok(d, &["switch", "-q", "main"]);
         git_dated_ok(d, T0 + 410, &["merge", "-q", "--no-ff", "-m", "merge side", "side"]);
         more_commits_named(d, 1);
+        git_ok(d, &["switch", "-q", "-c", "apart"]);
+        for (at, name) in ["apart.txt", "alone.txt"].into_iter().enumerate() {
+            write(d, name, "apart\n");
+            git_ok(d, &["add", name]);
+            git_dated_ok(d, T0 + 600 + at as i64, &["commit", "-q", "-m", name]);
+        }
+        git_ok(d, &["switch", "-q", "main"]);
     });
-    type Case = (&'static str, Box<dyn Fn(&Path) -> Vec<String>>, &'static str);
+    // (refused in words of the app: Git has no command that is told what was selected)
+    type Case = (&'static str, Box<dyn Fn(&Path) -> Vec<String>>, &'static str, &'static str);
+    let line = "Select consecutive commits without merge commits.";
+    let tail = "Squash across a merge is available only on a linear part of the current branch.";
     let cases: Vec<Case> = vec![
-        ("one commit", Box::new(|d| ids(d, "HEAD~1..HEAD")), "x"),
-        ("not consecutive", Box::new(|d| vec![rev(d, "HEAD"), rev(d, "HEAD~2")]), "x"),
-        ("duplicate", Box::new(|d| vec![rev(d, "HEAD"), rev(d, "HEAD")]), "x"),
-        ("a merge in the selection", Box::new(|d| vec![rev(d, "HEAD~1"), rev(d, "HEAD~2")]), "x"),
-        ("a merge in the tail", Box::new(|d| vec![rev(d, "HEAD~3"), rev(d, "HEAD~4")]), "x"),
-        ("not an id", Box::new(|d| vec![rev(d, "HEAD"), "abc".to_string()]), "x"),
-        ("another branch", Box::new(|d| vec![rev(d, "side"), rev(d, "side~1")]), "x"),
-        ("blank message", Box::new(|d| ids(d, "HEAD~2..HEAD")), "  "),
+        ("one commit", Box::new(|d| ids(d, "HEAD~1..HEAD")), "x", "Select at least two commits."),
+        ("not consecutive", Box::new(|d| vec![rev(d, "HEAD"), rev(d, "HEAD~2")]), "x", line),
+        (
+            "duplicate",
+            Box::new(|d| vec![rev(d, "HEAD"), rev(d, "HEAD")]),
+            "x",
+            "An item with the same key has already been added.",
+        ),
+        ("a merge in the selection", Box::new(|d| vec![rev(d, "HEAD~1"), rev(d, "HEAD~2")]), "x", line),
+        ("a merge in the tail", Box::new(|d| vec![rev(d, "HEAD~3"), rev(d, "HEAD~4")]), "x", tail),
+        ("not an id", Box::new(|d| vec![rev(d, "HEAD"), "abc".to_string()]), "x", "A full Git object ID is required."),
+        ("a branch that was merged", Box::new(|d| vec![rev(d, "side"), rev(d, "side~1")]), "x", tail),
+        (
+            "another branch",
+            Box::new(|d| vec![rev(d, "apart"), rev(d, "apart~1")]),
+            "x",
+            "Select commits from the current branch.",
+        ),
+        ("blank message", Box::new(|d| ids(d, "HEAD~2..HEAD")), "  ", "A commit message is required."),
     ];
-    for (what, selection, message) in cases {
-        let (oracle, native) = squash_pair(&pair, "main", &*selection, message, None, T0 + 960);
-        assert!(oracle.is_err(), "{what}: Git's version must refuse");
-        assert!(native.is_err(), "{what}: the native one must refuse");
+    for (what, selection, message, words) in cases {
+        let (tip, selection) = (head_id(&pair.native), selection(&pair.native));
+        let (engine, at, cancel) = (native_dated(T0 + 960), pair.location(), Cancel::new());
+        let native = squash_commits(&engine, &at, "main", &tip, &selection, message, None, &cancel);
+        assert_eq!(native.expect_err(what).to_string(), words, "{what}");
         assert_same(&format!("refused: {what}"), &pair);
     }
     // stale tip and wrong branch
@@ -731,7 +766,7 @@ fn the_public_squash_and_undo_calls_reach_the_engine_and_equal_the_command_lines
     let native = native_dated(T0 + 960);
     let identity = Identity { name: "App Person".into(), email: "app@example.com".into() };
     for (what, range, message) in
-        [("squash", "HEAD~3..HEAD~1", "public squash\n\nbody"), ("squash again", "HEAD~1..HEAD", "again")]
+        [("squash", "HEAD~3..HEAD~1", "public squash\n\nbody"), ("squash again", "HEAD~2..HEAD", "again")]
     {
         let _ = (&git_head, &native_head);
         let g = head_id(&pair.git);
@@ -746,23 +781,28 @@ fn the_public_squash_and_undo_calls_reach_the_engine_and_equal_the_command_lines
         );
         let r =
             native.squash_commits(&pair.location(), "main", &n, &ids(&pair.native, range), message, Some(&identity));
-        assert_eq!(o.is_ok(), r.is_ok(), "{what}: {o:?} / {r:?}");
+        assert!(o.is_ok() && r.is_ok(), "{what}: {o:?} / {r:?}");
         assert_eq!(head_id(&pair.git), head_id(&pair.native), "{what}: the commits must be identical");
         assert_equal_after(what, &pair);
     }
-    // a refusal is the same words: the expected head is not the branch's
-    let stale = "0123456789012345678901234567890123456789";
-    let o = oracle(T0 + 970).squash_commits(
-        &location(&pair.git),
-        "main",
-        stale,
-        &ids(&pair.git, "HEAD~1..HEAD"),
-        "x",
-        None,
-    );
-    let r = native.squash_commits(&pair.location(), "main", stale, &ids(&pair.native, "HEAD~1..HEAD"), "x", None);
-    assert_eq!(o.unwrap_err().to_string(), r.unwrap_err().to_string());
-    assert_equal_after("stale squash", &pair);
+    // one commit, and an expected head that is not the branch's: refused in words of the app
+    let (tip, one) = (head_id(&pair.native), ids(&pair.native, "HEAD~1..HEAD"));
+    let r = native.squash_commits(&pair.location(), "main", &tip, &one, "again", Some(&identity));
+    assert_eq!(r.unwrap_err().to_string(), "Select at least two commits.");
+    assert_equal_after("one commit", &pair);
+    let changed = "The selected branch or HEAD changed, or Git has an operation in progress. Refresh and try again.";
+    let stale = "0123456789".repeat(4);
+    let mut cases = vec![(stale.clone(), changed.to_string())];
+    if tip.len() == 64 {
+        let words = format!("fatal: '{stale}' is not an object id: it has 40 characters instead of 64");
+        cases = vec![(stale, words), ("01234567".repeat(8), changed.to_string())];
+    }
+    for (stale, words) in cases {
+        let selection = ids(&pair.native, "HEAD~2..HEAD");
+        let r = native.squash_commits(&pair.location(), "main", &stale, &selection, "x", None);
+        assert_eq!(r.unwrap_err().to_string(), words);
+        assert_equal_after("stale squash", &pair);
+    }
     // and undo through the public call
     let o = oracle(T0 + 980).undo_commit_with_placement(&location(&pair.git), "main", &head_id(&pair.git)).unwrap();
     let r = native.undo_commit_with_placement(&pair.location(), "main", &head_id(&pair.native)).unwrap();
@@ -771,7 +811,7 @@ fn the_public_squash_and_undo_calls_reach_the_engine_and_equal_the_command_lines
     assert!(native.cli_attempts().is_empty(), "{:?}", native.cli_attempts());
 }
 
-/// The public call in both modes: the answer (text of a refusal), the commits, files, index, refs and state.
+/// The public call and the plain commands: the answer (text of a refusal), the commits, files, index, refs and state.
 fn public_squash(
     pair: &Pair,
     selection: &dyn Fn(&Path) -> Vec<String>,
@@ -829,7 +869,7 @@ fn the_public_squash_of_the_root_the_middle_and_around_local_changes_equals_the_
             .unwrap_or_else(|e| panic!("{name}: git refused: {e}"));
         assert_equal_after(name, &pair);
     }
-    // a merge among the commits that come after the selection is refused in the same words
+    // a merge among the commits that come after the selection is refused in words of the app
     let sb = Sandbox::new("t5d_public_squash_tail_merge");
     let pair = Pair::new(&sb);
     pair.both(|d| {
@@ -842,7 +882,10 @@ fn the_public_squash_of_the_root_the_middle_and_around_local_changes_equals_the_
         git_dated_ok(d, T0 + 410, &["merge", "-q", "--no-ff", "-m", "merge side", "side"]);
         more_commits_named(d, 1);
     });
-    let refusal = public_squash(&pair, &|d| vec![rev(d, "HEAD~3"), rev(d, "HEAD~4")], "x", T0 + 995);
-    assert!(refusal.is_err(), "both must refuse a merge in the tail");
+    let (tip, selected) = (head_id(&pair.native), ["HEAD~3", "HEAD~4"].map(|name| rev(&pair.native, name)));
+    let engine = native_dated(T0 + 995);
+    let refusal = engine.squash_commits(&pair.location(), "main", &tip, &selected, "x", None);
+    let words = "Squash across a merge is available only on a linear part of the current branch.";
+    assert_eq!(refusal.unwrap_err().to_string(), words);
     assert_equal_after("refused tail merge", &pair);
 }

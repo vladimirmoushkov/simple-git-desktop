@@ -12,6 +12,7 @@
 //! not.
 
 use crate::Git;
+use crate::paths::as_the_system_writes;
 use git2::{Config, ConfigEntry, ErrorCode};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,9 +64,9 @@ impl Unusable {
         crate::network_error::refused(self.setting, message)
     }
 
-    /// The refusal of a write, which has changed nothing yet.
+    /// The refusal of a write, which has changed nothing yet. (Git stops at such a value as well: it is no way out.)
     pub(crate) fn unsupported(&self, operation: &str) -> anyhow::Error {
-        crate::process::unsupported_error(operation, format!("{self}; nothing was changed"))
+        crate::process::unsupported_error(operation, format!("{self}; nothing was changed. Correct it, or remove it"))
     }
 }
 
@@ -96,18 +97,18 @@ pub(crate) struct Setting {
     pub middle: Option<Vec<u8>>,
     /// None: the setting has no value.
     pub value: Option<Vec<u8>>,
-    /// For a message: the file it is in. None: that is not known, or its name is not text.
+    /// For a message: the file it is in ([`file_of`]).
     pub file: Option<String>,
 }
 
 impl Setting {
-    fn of(entry: &ConfigEntry<'_>) -> Setting {
+    pub(crate) fn of(entry: &ConfigEntry<'_>) -> Setting {
         let (_, middle, _) = parts(entry.name_bytes());
         Setting {
             name: shown(entry.name_bytes()),
             middle: middle.map(<[u8]>::to_vec),
             value: entry.has_value().then(|| entry.value_bytes().to_vec()),
-            file: entry.origin_path_bytes().and_then(|file| std::str::from_utf8(file).ok()).map(String::from),
+            file: file_of(entry),
         }
     }
 
@@ -190,9 +191,25 @@ pub(crate) fn without_sign_in(text: &str) -> String {
     }
 }
 
+/// For a message: the file that this entry is in, as the system writes its name. None: that is not known.
+pub(crate) fn file_of(entry: &ConfigEntry<'_>) -> Option<String> {
+    entry.origin_path_bytes().map(|file| as_the_system_writes(&String::from_utf8_lossy(file)))
+}
+
+/// `text`, and where libgit2 says in which file of settings the mistake is, the name as `written` makes it:
+/// `failed to parse config file: missing ']' in section header (in C:\Users\Ann/.gitconfig:3)`.
+fn with_its_file(text: String, written: impl Fn(&str) -> String) -> String {
+    match text.split_once(" (in ") {
+        Some((what, place)) if what.starts_with("failed to parse config file: ") => {
+            format!("{what} (in {}", written(place))
+        }
+        _ => text,
+    }
+}
+
 /// libgit2's own words, which can have an address in them (a rule, a remote's name, a file), without its sign-in.
 pub(crate) fn said(error: &git2::Error) -> String {
-    let text = without_sign_in(error.message());
+    let text = with_its_file(without_sign_in(error.message()), as_the_system_writes);
     // (of a lock file that is there it says the name, and leaves the place of the reason empty)
     match text.trim_end().strip_suffix(':') {
         Some(text) if error.code() == ErrorCode::Locked => format!(
@@ -281,13 +298,26 @@ pub(crate) fn any_of(config: &Config, names: &[&str]) -> Read<Vec<Setting>> {
 /// Every `<section>.<anything>.<key>`, and `<section>.<key>` itself, in the order Git reads them. Capitals in `section`
 /// and `key` do not count; the names are reported as the caller wrote them.
 pub(crate) fn settings(config: &Config, section: &str, key: &str) -> Read<Vec<Setting>> {
+    select(config, section, None, key)
+}
+
+/// Every `<section>.<middle>.<key>`, in the order Git reads them. (Those of the other branches, of which there can be
+/// thousands, are only passed over.)
+pub(crate) fn settings_of(config: &Config, section: &str, middle: &[u8], key: &str) -> Read<Vec<Setting>> {
+    select(config, section, Some(middle), key)
+}
+
+fn select(config: &Config, section: &str, middle: Option<&[u8]>, key: &str) -> Read<Vec<Setting>> {
     let wanted = format!("{section}.{key}");
     let mut found = Vec::new();
     let mut entries = config.entries(None).map_err(|error| unreadable(&wanted, error))?;
     while let Some(entry) = entries.next() {
         let entry = entry.map_err(|error| unreadable(&wanted, error))?;
-        let (its_section, _, its_key) = parts(entry.name_bytes());
-        if its_section.eq_ignore_ascii_case(section.as_bytes()) && its_key.eq_ignore_ascii_case(key.as_bytes()) {
+        let (its_section, its_middle, its_key) = parts(entry.name_bytes());
+        if its_section.eq_ignore_ascii_case(section.as_bytes())
+            && its_key.eq_ignore_ascii_case(key.as_bytes())
+            && (middle.is_none() || its_middle == middle)
+        {
             let mut setting = Setting::of(entry);
             setting.name = match &setting.middle {
                 Some(middle) => shown(&[section.as_bytes(), middle, key.as_bytes()].join(&b"."[..])),
@@ -297,6 +327,26 @@ pub(crate) fn settings(config: &Config, section: &str, key: &str) -> Read<Vec<Se
         }
     }
     Ok(found)
+}
+
+/// The first answer that `seen` has for a setting, in the order Git reads them. (One look at each name. A pattern for
+/// libgit2 takes six times as long, and the settings of two thousand branches are thousands of names.)
+pub(crate) fn first<T>(
+    config: &Config,
+    mut seen: impl FnMut(&ConfigEntry<'_>) -> Option<T>,
+) -> std::result::Result<Option<T>, git2::Error> {
+    let mut entries = config.entries(None)?;
+    while let Some(entry) = entries.next() {
+        if let Some(answer) = seen(entry?) {
+            return Ok(Some(answer));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `name` is `submodule.<name>.ignore`.
+pub(crate) fn is_submodule_ignore(name: &[u8]) -> bool {
+    name.strip_prefix(b"submodule.").is_some_and(|rest| rest.ends_with(b".ignore"))
 }
 
 /// A setting as (the part in the middle of its name, the key, the setting).
@@ -385,6 +435,52 @@ mod tests {
         std::fs::write(folder.join("config"), content).unwrap();
         check(&Config::open(&folder.join("config")).unwrap());
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A look at each name takes those that the pattern took (`^submodule\..*\.ignore$`), and in the same order.
+    #[test]
+    fn the_names_that_say_which_submodules_are_ignored_are_those_of_the_pattern() {
+        const TEXT: &[u8] = b"[submodule]\n\tignore = a\n[submodule \"\"]\n\tignore = b\n[Submodule \"One.x\"]\n\tIgnore = c\n\
+            \turl = d\n[submodule \"two.ignore\"]\n\tpath = e\n[other \"x\"]\n\tignore = f\n[submodule \"three\"]\n\tignore\n";
+        with_config("submodule-ignore", TEXT, |config| {
+            let (mut by_pattern, mut by_name) = (Vec::new(), Vec::new());
+            let mut entries = config.entries(Some("^submodule\\..*\\.ignore$")).unwrap();
+            while let Some(entry) = entries.next() {
+                by_pattern.push(entry.unwrap().name_bytes().to_vec());
+            }
+            let nothing = first(config, |entry| {
+                by_name.extend(is_submodule_ignore(entry.name_bytes()).then(|| entry.name_bytes().to_vec()));
+                None::<()>
+            });
+            assert!(matches!(nothing, Ok(None)));
+            assert_eq!(by_name, by_pattern);
+            assert_eq!(by_name.len(), 3);
+            let of = |middle: &[u8]| settings_of(config, "submodule", middle, "ignore").unwrap().len();
+            assert_eq!((of(b"One.x"), of(b"one.x")), (1, 0), "capitals count in the middle");
+            assert_eq!(settings(config, "submodule", "ignore").unwrap().len(), 4);
+        });
+    }
+
+    #[test]
+    fn a_message_names_the_file_of_a_setting_as_the_system_writes_it() {
+        with_config("file", b"[a]\n\tb = c\n", |config| {
+            let file = config.get_entry("a.b").map(|entry| file_of(&entry)).unwrap().unwrap();
+            assert!(std::path::Path::new(&file).is_file(), "{file}");
+            assert!(file.ends_with(if cfg!(windows) { r"\config" } else { "/config" }), "{file}");
+            assert!(!cfg!(windows) || !file.contains('/'), "{file}");
+        });
+        // libgit2's own words about a mistake in one
+        let windows = |text: &str| with_its_file(text.to_string(), |file| file.replace('/', r"\"));
+        let mistake = "failed to parse config file: missing ']' in section header (in ";
+        for (file, named) in [
+            (r"C:\Users\Ann/.gitconfig:3)", r"C:\Users\Ann\.gitconfig:3)"),
+            ("D:/a (in b)/.git/config:3, column 7)", r"D:\a (in b)\.git\config:3, column 7)"),
+        ] {
+            assert_eq!(windows(&format!("{mistake}{file}")), format!("{mistake}{named}"));
+        }
+        for other in ["could not find 'a/b' (in the index)", "failed to parse config file: a/b"] {
+            assert_eq!(windows(other), other);
+        }
     }
 
     #[test]

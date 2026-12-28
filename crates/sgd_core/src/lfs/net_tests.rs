@@ -34,6 +34,15 @@ impl Folder {
     /// its own: by the `openssl` on the search path, with a file of settings and options that LibreSSL takes too. None: there
     /// is no such program, and this is not the run that has to have one.
     fn certificate(&self, name: &str) -> Option<(Vec<u8>, Arc<ServerConfig>)> {
+        self.certificate_with(name, rustls::DEFAULT_VERSIONS)
+    }
+
+    /// The server speaks these versions of TLS.
+    fn certificate_with(
+        &self,
+        name: &str,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> Option<(Vec<u8>, Arc<ServerConfig>)> {
         let program = openssl()?;
         let at = |end: &str| self.0.join(format!("{name}.{end}")).to_str().unwrap().to_string();
         let openssl = |arguments: &[&str]| {
@@ -67,7 +76,7 @@ impl Folder {
         let der = std::fs::read(cert_der).unwrap();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(std::fs::read(key_der).unwrap()));
         let config = ServerConfig::builder_with_provider(super::net::ring())
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(versions)
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![CertificateDer::from(der.clone())], key)
@@ -215,7 +224,7 @@ fn git(home: &Path) -> Git {
 }
 
 fn get(net: &Net, url: &str, proxy: ProxyChoice) -> Result<(u16, String), Trouble> {
-    let route = Route { origin: origin_of(url).unwrap(), proxy };
+    let route = Route { origin: origin_of(url).unwrap(), proxy, least_tls: None };
     let mut response =
         net.send(&route, &Request { method: Method::Get, url, headers: vec![], body: Body::Text(&[]) })?;
     let mut text = String::new();
@@ -227,6 +236,62 @@ fn error_of(answer: Result<(u16, String), Trouble>) -> anyhow::Error {
     match answer {
         Err(Trouble::Final(error)) => error,
         other => panic!("{other:?}"),
+    }
+}
+
+/// Where the person allows only TLS 1.3, a server that has 1.2 is asked nothing, and the message names the setting.
+#[test]
+fn an_older_tls_that_is_not_allowed_is_not_used() {
+    use crate::network_policy::protections::LeastTls;
+    let folder = Folder::new("least-tls");
+    let git = git(&folder.0);
+    for (version, limits) in [
+        (&rustls::version::TLS12, [(0, true), (2, true), (3, false)]),
+        (&rustls::version::TLS13, [(0, true), (2, true), (3, true)]),
+    ] {
+        let Some((der, tls)) = folder.certificate_with("one", &[version]) else { return };
+        for (minor, goes) in limits {
+            let here = server(vec![tls.clone()], "200 OK", "");
+            git.trust_certificate("localhost", here.port, &der);
+            let url = format!("https://localhost:{}/a", here.port);
+            let least_tls = Some(LeastTls { setting: "http.sslVersion".to_string(), minor });
+            let route = Route { origin: origin_of(&url).unwrap(), proxy: ProxyChoice::Direct, least_tls };
+            let request = Request { method: Method::Get, url: &url, headers: vec![], body: Body::Text(&[]) };
+            let answer =
+                Net::new(&git, &Cancel::new()).send(&route, &request).map(|answer| (answer.status, String::new()));
+            assert_eq!(answer.is_ok(), goes, "{version:?}, 1.{minor}");
+            assert_eq!(here.heads().len(), usize::from(goes));
+            if !goes {
+                let said = format!("{:#}", error_of(answer));
+                assert!(said.contains("http.sslVersion allows no version of TLS before 1.3"), "{said}");
+            }
+        }
+    }
+}
+
+/// A server that has only versions before 1.2 says so with an alert, or answers in its own version. No setting is
+/// named then.
+#[test]
+fn a_server_with_an_older_tls_only_is_named_as_such() {
+    let folder = Folder::new("older-tls");
+    let git = git(&folder.0);
+    // (a fatal alert of the kind `protocol_version`; a `ServerHello` of TLS 1.1 with a random number of zeros)
+    let hello = [&[22, 3, 2, 0, 42, 2, 0, 0, 38, 3, 2][..], &[0; 32], &[0, 0xc0, 0x13, 0]].concat();
+    for answer in [vec![21, 3, 1, 0, 2, 2, 70], hello] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("https://localhost:{}/a", listener.local_addr().unwrap().port());
+        let asked = std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let mut head = [0; 5];
+            client.read_exact(&mut head).unwrap();
+            let mut hello = vec![0; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+            client.read_exact(&mut hello).unwrap();
+            client.write_all(&answer).unwrap();
+            let _ = client.read_to_end(&mut Vec::new());
+        });
+        let said = format!("{:#}", error_of(get(&Net::new(&git, &Cancel::new()), &url, ProxyChoice::Direct)));
+        assert!(said.contains("no version of TLS in common: Simple Git Desktop takes 1.2 and later"), "{said}");
+        asked.join().unwrap();
     }
 }
 
@@ -446,7 +511,7 @@ enum Said {
 }
 
 fn ask(net: &Net, url: &str, proxy: ProxyChoice) -> Result<Response, Trouble> {
-    let route = Route { origin: origin_of(url).unwrap(), proxy };
+    let route = Route { origin: origin_of(url).unwrap(), proxy, least_tls: None };
     net.send(&route, &Request { method: Method::Get, url, headers: vec![], body: Body::Text(&[]) })
 }
 
@@ -719,7 +784,7 @@ fn a_content_goes_out_whole_or_its_request_never_ends() {
         }
     }
     let url = format!("http://127.0.0.1:{port}/up");
-    let route = Route { origin: origin_of(&url).unwrap(), proxy: ProxyChoice::Direct };
+    let route = Route { origin: origin_of(&url).unwrap(), proxy: ProxyChoice::Direct, least_tls: None };
     for length in [content.len(), 0] {
         for is_whole in [true, false] {
             if length == 0 && !is_whole {

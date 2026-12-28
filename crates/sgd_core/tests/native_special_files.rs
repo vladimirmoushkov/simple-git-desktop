@@ -212,8 +212,7 @@ fn rows(status: &RepositoryStatus) -> Vec<String> {
 }
 
 fn of_git(repo: &Path) -> RepositoryStatus {
-    let git = common::git();
-    git.status_command(&git.open(repo).unwrap()).unwrap()
+    common::oracle::workspace_status(repo).unwrap()
 }
 
 #[test]

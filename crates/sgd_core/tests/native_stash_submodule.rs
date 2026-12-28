@@ -6,17 +6,20 @@
 mod common;
 #[path = "t5c_support/dump.rs"]
 mod dump;
+#[path = "common/git_does.rs"]
+mod git_does;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
-use sgd_core::{Cancel, CherryPickOptions, Git, StashEntry};
+use git_does::{Plain, Writes};
+use sgd_core::{Cancel, CherryPickOptions, StashEntry};
 use std::path::{Path, PathBuf};
 use support::*;
 
-fn oracle(time: i64) -> Git {
+fn oracle(time: i64) -> Plain {
     let mut variables = base_variables();
     variables.extend(dated(time));
-    Git::with_environment(common::git_executable(), variables)
+    Plain::with(variables)
 }
 
 /// The two sides, and the submodule's three commits.
@@ -374,7 +377,7 @@ fn library_of(dir: &Path) -> String {
 #[test]
 fn stash_and_cherry_pick_gives_the_changes_back_beside_a_submodule() {
     let s = sides("stash_submodule_pick");
-    let run = |git: Git, dir: &Path| {
+    let run = |git: &dyn Writes, dir: &Path| {
         let there = location(dir);
         write(dir, "a.txt", "one\nTWO\n");
         write(dir, "u.txt", "new\n");
@@ -384,9 +387,9 @@ fn stash_and_cherry_pick_gives_the_changes_back_beside_a_submodule() {
         git.cherry_pick(&there, &[picked], &CherryPickOptions::default(), None, &cancel).unwrap();
         git.apply_stash(&location(dir), &first(dir), true, &cancel).unwrap()
     };
-    let theirs = run(oracle(T0 + 600), &s.command);
+    let theirs = run(&oracle(T0 + 600), &s.command);
     let engine = native_dated(T0 + 600);
-    let ours = run(engine.clone(), &s.native);
+    let ours = run(&engine, &s.native);
     assert!(engine.cli_attempts().is_empty(), "a Git program was asked for");
     assert_eq!(ours, theirs);
     assert_same_state(&s, "stash and cherry-pick");
@@ -435,7 +438,7 @@ fn a_stash_is_made_beside_a_submodule_as_git_makes_it_and_its_folder_stays() {
                 }
             }
             let engine = native_dated(T0 + 500);
-            let push = |git: &Git, dir: &Path| git.stash(&location(dir), None, untracked, &Cancel::new());
+            let push = |git: &dyn Writes, dir: &Path| git.stash(&location(dir), None, untracked, &Cancel::new());
             let theirs = push(&oracle(T0 + 500), &s.command).unwrap_or_else(|error| panic!("{label}: Git: {error:#}"));
             let ours = push(&engine, &s.native).unwrap_or_else(|error| panic!("{label}: {error:#}"));
             assert!(engine.cli_attempts().is_empty(), "{label}: a Git program was asked for");
@@ -459,7 +462,7 @@ fn the_folder_of_a_submodule_that_is_not_checked_out_stays_when_untracked_files_
         write(dir, "deep/more/u.txt", "new\n");
     }
     let engine = native_dated(T0 + 500);
-    let push = |git: &Git, dir: &Path| git.stash(&location(dir), None, true, &Cancel::new()).unwrap();
+    let push = |git: &dyn Writes, dir: &Path| git.stash(&location(dir), None, true, &Cancel::new()).unwrap();
     let theirs = push(&oracle(T0 + 500), &s.command);
     assert_eq!(push(&engine, &s.native), theirs, "the result (right: Git's)");
     for dir in [&s.command, &s.native] {

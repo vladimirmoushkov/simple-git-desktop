@@ -35,8 +35,8 @@ pub fn unsupported_commit_setting(config: &Config) -> Option<(String, String)> {
 }
 
 /// The first setting that makes a commit's text differ from Git's, with the reason, or None. Owner decision 6: a commit
-/// encoding other than UTF-8, `commit.cleanup=scissors`, and (with `commit.cleanup=strip`, the only mode in which the
-/// comment character matters for a message given on the command line) a comment character that is `auto`.
+/// encoding other than UTF-8 and (with `commit.cleanup=strip`, the only mode in which the comment character matters for a
+/// message given on the command line) a comment character that is `auto`.
 pub(super) fn unsupported_text_setting(config: &Config) -> Option<(String, String)> {
     unsupported_text_setting_of(config, false)
 }
@@ -53,9 +53,6 @@ fn unsupported_text_setting_of(config: &Config, strips: bool) -> Option<(String,
         ));
     }
     let cleanup = if strips { Some("strip".to_string()) } else { config.get_string("commit.cleanup").ok() };
-    if cleanup.as_deref() == Some("scissors") {
-        return Some(("commit.cleanup".into(), "commit.cleanup is scissors, which is not available yet".into()));
-    }
     if cleanup.as_deref() == Some("strip")
         && let Ok(Some(setting)) = comment_setting(config)
         && comment_text(config).is_none()
@@ -66,7 +63,7 @@ fn unsupported_text_setting_of(config: &Config, strips: bool) -> Option<(String,
             format!(
                 "{} is {value}, which cannot tell the comments of a commit message ({})",
                 setting.name,
-                if strips { "a pick that is continued loses them" } else { "commit.cleanup is strip" }
+                if strips { "a kept message loses them" } else { "commit.cleanup is strip" }
             ),
         ));
     }
@@ -266,10 +263,6 @@ pub enum UsesOf {
     Head,
 }
 
-fn text(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path).ok().map(|s| s.trim().to_string())
-}
-
 fn same_folder(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(x), Ok(y)) => x == y,
@@ -389,8 +382,7 @@ pub fn used_branches(repo: &Repository, include_own: bool, asked: UsesOf) -> Res
         ids.retain(|entry| entry.path().is_dir());
         ids.sort_by_key(|e| e.file_name());
         for entry in ids {
-            let path = text(&entry.path().join("gitdir"))
-                .map(|g| PathBuf::from(g.trim_end_matches(".git").trim_end_matches(['/', '\\'])));
+            let path = crate::worktree_place::of(&entry.path()).map(|place| place.folder);
             places.push((entry.file_name().to_string_lossy().into_owned(), entry.path(), path));
         }
     }
@@ -785,15 +777,15 @@ pub(crate) fn refuse_filtered_switch(
 /// `working-tree-encoding` is refused, because it can change the meaning of paths the move does not write.
 pub fn refuse_attribute_files_naming_filters(repo: &Repository, operation: &str, changes: &[Change]) -> Result<()> {
     // (Git LFS is built in: a file that names only its filter is no reason, unless the setting names another program)
-    let config = repo.config().ok();
-    let ours = config.is_some_and(|config| crate::lfs::settings::foreign(&config).is_none());
+    let ours =
+        std::cell::LazyCell::new(|| repo.config().is_ok_and(|config| crate::lfs::settings::foreign(&config).is_none()));
     for change in changes.iter().filter(|change| change.path.ends_with(".gitattributes")) {
         for (id, _) in [change.old, change.new].into_iter().flatten() {
             let named = repo.find_object(id, Some(ObjectType::Blob)).ok().and_then(|o| o.into_blob().ok()).is_some_and(
                 |blob| {
                     let text = String::from_utf8_lossy(blob.content());
                     (text.contains("filter") || text.contains("working-tree-encoding"))
-                        && !(ours && crate::lfs::settings::names_only_lfs(blob.content()))
+                        && !(*ours && crate::lfs::settings::names_only_lfs(blob.content()))
                 },
             );
             if named {

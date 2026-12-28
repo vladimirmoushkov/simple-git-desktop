@@ -7,9 +7,12 @@
 mod common;
 #[path = "t5c_support/dump.rs"]
 mod dump;
+#[path = "common/git_does.rs"]
+mod git_does;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
+use git_does::{Plain, Writes as _};
 use sgd_core::{Cancel, Git, StashPushResult};
 use std::path::{Path, PathBuf};
 use support::*;
@@ -22,18 +25,18 @@ struct Sides {
     native_root: PathBuf,
 }
 
-fn oracle(time: i64) -> Git {
+fn oracle(time: i64) -> Plain {
     let mut variables = base_variables();
     variables.extend(dated(time));
-    Git::with_environment(common::git_executable(), variables)
+    Plain::with(variables)
 }
 
 /// The oracle and the engine with fixed dates and no names (Git then says `git stash`).
-fn oracle_dates_only(time: i64) -> Git {
+fn oracle_dates_only(time: i64) -> Plain {
     let mut variables = base_variables();
     variables.push(("GIT_AUTHOR_DATE".into(), format!("{time} +0000")));
     variables.push(("GIT_COMMITTER_DATE".into(), format!("{time} +0000")));
-    Git::with_environment(common::git_executable(), variables)
+    Plain::with(variables)
 }
 
 fn native_dates_only(time: i64) -> Git {
@@ -643,6 +646,137 @@ fn a_push_that_dies_at_any_step_loses_nothing_and_can_be_finished() {
     for step in STEPS {
         stop_at(step, true);
     }
+}
+
+/// The files that the last stop left in the Git folder (of a stash that did not fit, or a merge made to one commit) go when
+/// a stash is recorded and the files are HEAD's again. As with Git they stay where no stash is made: they may belong to a
+/// conflict that is still open. They stay too when the push stops on the way, and the next action takes them away.
+#[test]
+fn what_a_stop_left_goes_with_the_stash_and_stays_without_one() {
+    const LEFT: [&str; 6] = ["AUTO_MERGE", "MERGE_LABELS", "MERGE_MODE", "MERGE_MSG", "MERGE_RR", "SQUASH_MSG"];
+    let left = |dir: &Path| {
+        let folder = git_dir(dir);
+        LEFT.into_iter().filter(|name| folder.join(name).exists()).collect::<Vec<_>>()
+    };
+    let leave = |dir: &Path| {
+        let tree = git_ok(dir, &["rev-parse", "HEAD^{tree}"]);
+        for name in LEFT {
+            write(&git_dir(dir), name, if name == "AUTO_MERGE" { &tree } else { "of the last stop\n" });
+        }
+    };
+    let push = |dir: &Path, untracked: bool, cancel: &Cancel| {
+        native_dated(T0 + 600).stash(&location(dir), None, untracked, cancel)
+    };
+    let refusing =
+        "#!/bin/sh\nif [ \"$1\" = prepared ] && grep -q ' refs/stash$'; then exit 1; fi\ncat > /dev/null\nexit 0\n";
+    // whether a stash is made: Git's half says so first
+    type Case<'a> = (&'a str, &'a dyn Fn(&Path), bool, bool);
+    let cases: [Case<'_>; 6] = [
+        ("changes", &mine, false, true),
+        ("changes and new files", &mine, true, true),
+        ("a new file only", &|d| write(d, "new.txt", "new\n"), false, false),
+        ("nothing", &|_| {}, false, false),
+        (
+            "a conflict of the last stash is open",
+            &|d| {
+                write(d, "a.txt", "one\nstashed\nthree\n");
+                git_dated_ok(d, T0 + 10, &["stash", "-q"]);
+                write(d, "a.txt", "one\nmine\nthree\n");
+                git_dated_ok(d, T0 + 20, &["commit", "-q", "-am", "mine"]);
+                assert_eq!(git_try(d, &["stash", "pop", "-q"]).code, 1);
+            },
+            false,
+            false,
+        ),
+        (
+            "a hook says no",
+            &|d| {
+                mine(d);
+                common::write_hook(git_dir(d).join("hooks/reference-transaction"), refusing).unwrap();
+            },
+            false,
+            false,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, prepare, untracked, made) in cases {
+        let sides = sides("sp_left", true, &|d| {
+            prepare(d);
+            leave(d);
+        });
+        let mut git = common::newer_command().unwrap_or_else(common::command);
+        git.current_dir(&sides.command).args(["stash", "push", "-q"]).args(untracked.then_some("-u"));
+        let by_git = git.output().unwrap();
+        let mut theirs = left(&sides.command);
+        // (Git 2.56.1 does not know the file)
+        theirs.retain(|name| *name != "MERGE_LABELS" || !made || common::newer_command().is_some());
+        let result = push(&sides.native, untracked, &Cancel::new());
+        let newest = |d: &Path| git_try(d, &["log", "-1", "--format=%s", "refs/stash"]).stdout;
+        let is_new = |d: &Path| {
+            newest(d).trim() == format!("WIP on main: {}", git_ok(d, &["log", "-1", "--format=%h %s"]).trim())
+        };
+        assert_eq!((is_new(&sides.command), is_new(&sides.native)), (made, made), "{what}: {by_git:?}, {result:?}");
+        let expected: Vec<&str> = if made { Vec::new() } else { LEFT.to_vec() };
+        if theirs != expected || left(&sides.native) != expected {
+            wrong.push(format!("{what}: Git leaves {theirs:?}, the app {:?} ({result:?})", left(&sides.native)));
+        }
+    }
+    // stopped at each step, by a failure and by a death
+    let stop = |dir: &Path, step: &'static str, died: bool| {
+        sgd_core::native_write::set_failpoint(Some(Box::new(move |at| (at == step).then_some(died))));
+        let stopped = std::panic::catch_unwind(|| push(dir, true, &Cancel::new()));
+        sgd_core::native_write::set_failpoint(None);
+        assert!(!matches!(stopped, Ok(Ok(_))), "{step}: it did not stop");
+    };
+    let steps = STEPS.into_iter().filter(|step| *step != "never").flat_map(|step| [(step, false), (step, true)]);
+    for (step, died) in steps.chain([("stash:left-files", true)]) {
+        let (_sb, dir) = native_only("sp_left_stop", &|d| {
+            mine(d);
+            leave(d);
+        });
+        stop(&dir, step, died);
+        if left(&dir) != LEFT {
+            wrong.push(format!("stopped at {step}, died {died}: only {:?} stayed", left(&dir)));
+        }
+    }
+    // the stash is there and the files are HEAD's, but the process died before it took them away: the next action does
+    type Next = fn(&Path) -> anyhow::Result<()>;
+    let next: [(&str, Next); 3] = [
+        ("commit", |d| {
+            write(d, "a.txt", "next\n");
+            git_ok(d, &["add", "a.txt"]);
+            native_dated(T0 + 700).commit(&location(d), "next", None, None, &Cancel::new())
+        }),
+        ("switch", |d| native_dated(T0 + 700).switch(&location(d), "aside", None, &Cancel::new())),
+        ("stash", |d| {
+            write(d, "a.txt", "next\n");
+            native_dated(T0 + 700).stash(&location(d), None, false, &Cancel::new()).map(drop)
+        }),
+    ];
+    for (what, act) in next {
+        let (_sb, dir) = native_only("sp_left_next", &|d| {
+            git_ok(d, &["branch", "-q", "aside"]);
+            mine(d);
+            leave(d);
+        });
+        stop(&dir, "stash:left-files", true);
+        assert_eq!((git_ok(&dir, &["status", "--porcelain"]), left(&dir)), (String::new(), LEFT.to_vec()), "{what}");
+        act(&dir).unwrap_or_else(|error| panic!("{what}: {error:#}"));
+        if !left(&dir).is_empty() {
+            wrong.push(format!("a {what} after a death leaves {:?}", left(&dir)));
+        }
+    }
+    let (_sb, dir) = native_only("sp_left_cancel", &|d| {
+        mine(d);
+        leave(d);
+    });
+    let cancel = Cancel::new();
+    cancel.cancel();
+    assert!(push(&dir, true, &cancel).is_err());
+    if left(&dir) != LEFT {
+        wrong.push(format!("cancelled: only {:?} stayed", left(&dir)));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A file the person writes after the proof and before the files change is not overwritten, and the stash entry that

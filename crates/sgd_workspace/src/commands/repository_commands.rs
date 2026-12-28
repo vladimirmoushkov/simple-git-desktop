@@ -29,6 +29,7 @@ pub const SWITCH_BRANCH: &str = "branch.switch";
 pub const NEW_BRANCH: &str = "branch.new";
 pub const MERGE_BRANCH: &str = "branch.merge";
 pub const DELETE_BRANCH: &str = "branch.delete";
+pub const COMPARE_BRANCHES: &str = "branch.compare";
 
 pub const SYNC_PRIMARY: &str = "sync.primary";
 pub const SHOW_SYNC_MENU: &str = "sync.showMenu";
@@ -154,6 +155,11 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
         "IconDelete",
         write,
     ))?;
+
+    registry.register(
+        spec(COMPARE_BRANCHES, "Compare branches…", "Compare this branch with another branch", "IconBranch", needs)
+            .gesture("Primary+Shift+D"),
+    )?;
 
     registry.register(spec(SYNC_PRIMARY, "Fetch", "Fetch", "IconFetch", write))?;
     registry.register(

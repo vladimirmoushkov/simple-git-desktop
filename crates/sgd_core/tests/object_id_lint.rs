@@ -19,6 +19,7 @@ const CALLS: &[(&str, &str)] = &[
     ("ZERO_SHA", "Format::zero, or object_id::zero_beside an id"),
     ("Index::new", "Format::new_index"),
     ("Index::open", "Format::open_index"),
+    ("Odb::open_ext", "Format::open_objects"),
     ("ObjectFormat", "object_id::Format"),
     ("[u8; 20]", "Format::raw_len, or object_id's types for a stored id"),
     ("[0u8; 20]", "Format::raw_len, or object_id's types for a stored id"),

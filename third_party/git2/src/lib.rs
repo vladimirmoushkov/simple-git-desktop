@@ -78,6 +78,7 @@ use libgit2_sys as raw;
 use std::ffi::{CStr, CString};
 use std::fmt;
 use std::str;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Once;
 
 pub use crate::apply::{ApplyLocation, ApplyOptions};
@@ -791,6 +792,22 @@ pub fn is_gitmodules_on_ntfs(name: &[u8]) -> bool {
             raw::GIT_PATH_FS_NTFS,
         ) != 0
     }
+}
+
+static REPOSITORIES_OPENED: AtomicUsize = AtomicUsize::new(0);
+static CONFIGURATIONS_OPENED: AtomicUsize = AtomicUsize::new(0);
+
+fn opened(what: &AtomicUsize) {
+    what.fetch_add(1, Ordering::Relaxed);
+}
+
+/// How many repositories, and how many single configuration files, this process has opened through this crate, in all its
+/// threads. For a test that counts them: each opening reads and parses all settings.
+pub fn openings() -> (usize, usize) {
+    (
+        REPOSITORIES_OPENED.load(Ordering::Relaxed),
+        CONFIGURATIONS_OPENED.load(Ordering::Relaxed),
+    )
 }
 
 fn init() {

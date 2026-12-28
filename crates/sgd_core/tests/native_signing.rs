@@ -7,9 +7,12 @@
 #![cfg(unix)]
 
 mod common;
+#[path = "common/git_does.rs"]
+mod git_does;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
+use git_does::{Plain, Writes as _};
 use sgd_core::native_write::{CommitRequest, commit, merge_cancelled_before_commit, partial_write};
 use sgd_core::{
     Cancel, CherryPickOptions, CherryPickResult, CherryPickStop, Git, GitError, NeedsPassphrase, SigningQuestion,
@@ -1041,24 +1044,32 @@ fn for_a_squash(signing: &Signing) {
 }
 
 fn squash(git: &Git, d: &Path, progress: Option<&dyn Fn(sgd_core::Progress)>, cancel: &Cancel) -> anyhow::Result<()> {
-    let ids = git_ok(d, &["rev-list", "HEAD~2", "--max-count=2"]);
-    let ids: Vec<String> = ids.lines().map(str::to_string).collect();
+    let ids = to_squash(d);
     git.squash_commits_with(&location(d), "main", &head_id(d), &ids, "squashed\n\nboth", None, progress, cancel)
 }
 
-/// The squashed commit and the two that come after it are signed as the command route signs them (`commit-tree -S`): the same
+fn to_squash(d: &Path) -> Vec<String> {
+    git_ok(d, &["rev-list", "HEAD~2", "--max-count=2"]).lines().map(str::to_string).collect()
+}
+
+/// The squashed commit and the two that come after it are signed as Git signs them (`commit-tree -S`): the same
 /// ids. No lock is held while the program runs.
 #[test]
 fn a_squash_signs_every_commit_it_makes() {
     let signing = Signing::new("sign_squash").stand_in("");
     for_a_squash(&signing);
-    let oracle = Git::with_environment(common::git_executable(), {
-        let mut variables = base_variables();
-        variables.extend(signing.environment("git", T0 + 9500));
-        variables
-    });
-    oracle.locations().confirmed();
-    squash(&oracle, &signing.pair.git, None, &Cancel::new()).expect("Git's squash");
+    let mut variables = base_variables();
+    variables.extend(signing.environment("git", T0 + 9500));
+    let d = &signing.pair.git;
+    let squashed = Plain::with(variables).squash_commits(
+        &location(d),
+        "main",
+        &head_id(d),
+        &to_squash(d),
+        "squashed\n\nboth",
+        None,
+    );
+    squashed.expect("Git's squash");
     let phases = std::sync::Mutex::new(Vec::new());
     let report = |progress: sgd_core::Progress| phases.lock().unwrap().push((progress.phase, progress.can_cancel));
     squash(&signing.engine(T0 + 9500), &signing.pair.native, Some(&report), &Cancel::new()).expect("our squash");

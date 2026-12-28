@@ -4,9 +4,12 @@
 
 #[path = "common/mod.rs"]
 mod common;
+#[path = "common/git_does.rs"]
+mod git_does;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
+use git_does::{Plain, Writes};
 use sgd_core::native_write::{interrupted_rename, rename_branch, set_failpoint};
 use sgd_core::*;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -599,7 +602,7 @@ fn picture(dir: &Path) -> String {
     format!("{refs}packed {}\n{head}log of HEAD {}\n{status}", packed.join(", "), logs("HEAD"))
 }
 
-type Act = fn(&Git, &RepositoryLocation) -> anyhow::Result<()>;
+type Act = fn(&dyn Writes, &RepositoryLocation) -> anyhow::Result<()>;
 
 /// What a person does with the branch `Topic` after `git checkout topic`: HEAD says `topic`, and there is one branch only. Every
 /// action goes on with the file that the disk finds, as Git does. Where the branch is only packed, HEAD leads nowhere, and Git
@@ -612,22 +615,14 @@ fn with_one_branch_only_every_action_goes_on_under_the_typed_name() {
     fn id_of(at: &RepositoryLocation, name: &str) -> String {
         git_try(at.worktree_path.as_ref().unwrap(), &["rev-parse", name]).stdout.trim().to_string()
     }
-    fn program(at: &RepositoryLocation, args: &[&str]) -> anyhow::Result<()> {
-        let out = git_dated_try(at.worktree_path.as_ref().unwrap(), T0 + 100, args);
-        anyhow::ensure!(out.ok(), "{}", out.text());
-        Ok(())
-    }
     let acts: [(&str, Act); 6] = [
         ("commit", |git, at| git.commit(at, "more", None, None, &Cancel::new())),
-        ("undo the last commit", |git, at| git.undo_commit(at, "topic", &id_of(at, "HEAD")).map(|_| ())),
+        ("undo the last commit", |git, at| git.undo_commit_with_placement(at, "topic", &id_of(at, "HEAD")).map(|_| ())),
         ("switch away and back", |git, at| {
             git.switch(at, "main", None, &Cancel::new())?;
             git.switch(at, "topic", None, &Cancel::new())
         }),
-        ("rename to a third name", |git, at| match git.is_native() {
-            true => rename_branch(git, at, "topic", "third", &Cancel::new()),
-            false => program(at, &["branch", "-m", "topic", "third"]),
-        }),
+        ("rename to a third name", |git, at| git.rename_branch(at, "topic", "third")),
         ("delete from another branch as Topic", |git, at| {
             git.switch(at, "main", None, &Cancel::new())?;
             git.delete_branch(at, "Topic")
@@ -654,15 +649,15 @@ fn with_one_branch_only_every_action_goes_on_under_the_typed_name() {
                     git_ok(&dir, &["update-ref", "refs/heads/main", "refs/heads/Topic"]);
                 }
                 std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/topic\n").unwrap();
-                let git = if is_ours {
-                    native_dated(T0 + 100)
+                let git: Box<dyn Writes> = if is_ours {
+                    Box::new(native_dated(T0 + 100))
                 } else {
                     let mut variables = base_variables();
                     variables.extend(dated(T0 + 100));
-                    Git::with_environment(common::git_executable(), variables)
+                    Box::new(Plain::with(variables))
                 };
                 let before = picture(&dir);
-                let done = act(&git, &location(&dir)).map_err(|error| format!("{error:#}"));
+                let done = act(&*git, &location(&dir)).map_err(|error| format!("{error:#}"));
                 let is_refused = done.as_ref().is_err_and(|error| error.contains("switch to 'Topic' first"));
                 let is_unchanged = is_refused && picture(&dir) == before;
                 let log = dir.join(".git/logs/refs/heads/Topic").is_file();

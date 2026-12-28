@@ -147,9 +147,12 @@ impl Rules {
         let declared = declared(git, location)?;
         let mut own = Vec::new();
         if declared.is_some() {
-            let mut entries = config.entries(Some("^submodule\\..*\\.ignore$")).map_err(unreadable)?;
+            let mut entries = config.entries(None).map_err(unreadable)?;
             while let Some(entry) = entries.next() {
-                own.push(Value::of(entry.map_err(unreadable)?));
+                let entry = entry.map_err(unreadable)?;
+                if crate::config_value::is_submodule_ignore(entry.name_bytes()) {
+                    own.push(Value::of(entry));
+                }
             }
         }
         Ok(Rules { general, declared, own })
@@ -201,7 +204,7 @@ impl Value {
         Value {
             name: entry.name_bytes().to_vec(),
             text: entry.has_value().then(|| entry.value_bytes().to_vec()),
-            file: entry.origin_path_bytes().map(|file| String::from_utf8_lossy(file).into_owned()),
+            file: crate::config_value::file_of(entry),
         }
     }
 

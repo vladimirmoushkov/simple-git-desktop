@@ -256,3 +256,37 @@ fn a_pick_that_brings_nothing_shows_the_message_as_git_does() {
         },
     );
 }
+
+/// `git commit` in place of `git cherry-pick --continue`: the message is edited there, so `scissors` cuts it at the first such
+/// line, one of the picked commit's own too, and its comments stay. (The app's message box asks for a message; this is the
+/// library's commit without one.)
+#[test]
+fn a_commit_during_a_stopped_pick_takes_the_kept_message_as_git_does() {
+    let sandbox = common::Sandbox::new("pick_message_commit");
+    common::git_executable();
+    let engine = common::native(Vec::new());
+    for (number, (what, message)) in MESSAGES.iter().enumerate() {
+        if message.trim().is_empty() || message.starts_with('#') {
+            continue;
+        }
+        let (folder, picked, onto) = repository(&sandbox, &format!("r{number}"), message, Onto::Conflict);
+        for (cleanup, comment) in [(None, "#"), (Some("strip"), ";"), (Some("scissors"), "#"), (Some("scissors"), ";")]
+        {
+            ok(&folder, &["config", "core.commentChar", comment]);
+            let committed = |commit: &dyn Fn()| {
+                start(&folder, &onto, cleanup);
+                assert!(!theirs(&folder, &picked, false, false));
+                std::fs::write(folder.join("f"), "4\n").unwrap();
+                ok(&folder, &["add", "f"]);
+                commit();
+                recorded(&folder)
+            };
+            let wanted = committed(&|| drop(ok(&folder, &["commit", "--quiet"])));
+            let got = committed(&|| {
+                let place = engine.open(&folder).unwrap();
+                sgd_core::native_write::commit(&engine, &place, &Default::default(), &Cancel::new()).unwrap();
+            });
+            assert_eq!(got, wanted, "{what}, {cleanup:?}, {comment}");
+        }
+    }
+}

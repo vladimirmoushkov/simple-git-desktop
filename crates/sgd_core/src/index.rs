@@ -6,8 +6,10 @@ use crate::object_id::{Format, IdHead, IdTail};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// One index entry as stored in `.git/index` (only the fields the read paths need).
 #[derive(Clone)]
@@ -65,6 +67,8 @@ pub(crate) struct IndexFile {
     id_tails: Vec<IdTail>,
     /// Four-letter signatures of the extensions after the entries (TREE, link, sdir, UNTR ...).
     pub extensions: Vec<String>,
+    /// What the `TREE` extension holds; empty without one, and with two.
+    trees: Vec<u8>,
     /// The seconds of the index file's own modification time when it was read (0 when unknown): an entry whose file
     /// changed in that second or later is "racy", and Git compares its content.
     pub timestamp: i64,
@@ -137,6 +141,7 @@ pub(crate) fn expand_sparse_dirs(
         entries,
         id_tails,
         extensions: index.extensions.clone(),
+        trees: Vec::new(),
         timestamp: index.timestamp,
         is_whole: index.is_whole,
         left_out_rules: Default::default(),
@@ -155,7 +160,18 @@ impl IndexFile {
     pub fn empty(ids: Format) -> IndexFile {
         let (entries, id_tails, extensions) = (Vec::new(), Vec::new(), Vec::new());
         let left_out_rules = Default::default();
-        IndexFile { version: 2, ids, entries, id_tails, extensions, timestamp: 0, is_whole: true, left_out_rules }
+        let trees = Vec::new();
+        IndexFile {
+            version: 2,
+            ids,
+            entries,
+            id_tails,
+            extensions,
+            trees,
+            timestamp: 0,
+            is_whole: true,
+            left_out_rules,
+        }
     }
 
     /// The places of the `.gitignore` files that a sparse checkout left out. Looked for once: who asks about the ignore rules
@@ -198,6 +214,15 @@ impl IndexFile {
             }
         }
         None
+    }
+
+    /// The trees that the program which wrote the file remembered for whole folders. They can be wrong, and nothing in the file
+    /// tells: what is written to the repository is never made from them (`native_write::index_tree` proves them first).
+    /// None without the extension, and when it is cut off, has more behind it or names a folder twice.
+    pub fn remembered_trees(&self) -> Option<crate::cache_tree::Nodes<'_>> {
+        let mut at = 0;
+        let nodes = crate::cache_tree::parse(&self.trees, &mut at, self.ids.raw_len())?;
+        (at == self.trees.len() && !nodes.has_a_folder_twice()).then_some(nodes)
     }
 
     pub fn has_extension(&self, signature: &str) -> bool {
@@ -303,17 +328,90 @@ pub(crate) fn read_index_unless(path: &Path, ids: Format, stops: &dyn Fn() -> bo
     {
         return None;
     }
-    let mut index = match ids {
-        Format::Sha1 => parse::<{ Format::Sha1.raw_len() }>(&data, ids, stops),
-        Format::Sha256 => parse::<{ Format::Sha256.raw_len() }>(&data, ids, stops),
+    let mut index = match data.len() < BYTES_FOR_A_THREAD {
+        true => entries_then_checksum(&data, ids, stops),
+        false => {
+            let checksum = |stops: &dyn Fn() -> bool| checksum_is_right(&data, ids, stops);
+            entries_beside_checksum(&data, ids, stops, std::thread::Builder::new(), checksum)
+        }
     }?;
-    index.is_whole = checksum_is_right(&data, ids, stops)?;
     index.timestamp = before
         .modified()
         .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |since| since.as_secs() as i64);
     Some(index)
+}
+
+/// From this size of an index on its checksum is computed beside the reading of its entries. Below, the
+/// second thread gains nothing on a busy computer, and now and then it waits longer for a core than it saves.
+const BYTES_FOR_A_THREAD: usize = 4 << 20;
+
+/// The entries, and whether the checksum at the end of the file is right. None when the entries cannot be read, whatever the
+/// checksum is, and when `stops` says so.
+fn entries_then_checksum(data: &[u8], ids: Format, stops: &dyn Fn() -> bool) -> Option<IndexFile> {
+    let mut index = entries_of(data, ids, stops)?;
+    index.is_whole = checksum_is_right(data, ids, stops)?;
+    Some(index)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many threads were started for the checksums of the indexes that this one has read.
+    static CHECKSUM_THREADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The same answer, after both have ended: no entry is handed out before the checksum has its answer. This thread reads the
+/// entries and asks `stops`, which only it may; the one that `builder` starts computes the checksum. When none can be started, this
+/// one does both. A panic of the other goes on here, as if there were one thread.
+fn entries_beside_checksum(
+    data: &[u8],
+    ids: Format,
+    stops: &dyn Fn() -> bool,
+    builder: std::thread::Builder,
+    checksum: impl FnOnce(&dyn Fn() -> bool) -> Option<bool> + Send,
+) -> Option<IndexFile> {
+    let is_over = AtomicBool::new(false);
+    let (index, is_right) = std::thread::scope(|scope| {
+        let (is_running, ended) = std::sync::mpsc::channel::<()>();
+        let sum = || {
+            // (dropped when the thread ends, however it ends: whoever waits goes on at once)
+            let _is_running = is_running;
+            checksum(&|| is_over.load(Ordering::Relaxed))
+        };
+        let Ok(sum) = builder.spawn_scoped(scope, sum) else {
+            return (entries_then_checksum(data, ids, stops), None);
+        };
+        #[cfg(test)]
+        CHECKSUM_THREADS.set(CHECKSUM_THREADS.get() + 1);
+        let mut index = entries_of(data, ids, stops);
+        while index.is_some() {
+            if stops() {
+                index = None;
+            } else if ended.recv_timeout(ASK_AGAIN) != Err(RecvTimeoutError::Timeout) {
+                break;
+            }
+        }
+        // (nobody waits for a checksum that is not needed any more)
+        is_over.store(index.is_none(), Ordering::Relaxed);
+        let is_right = sum.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (index, Some(is_right))
+    });
+    let mut index = index?;
+    if let Some(is_right) = is_right {
+        index.is_whole = is_right?;
+    }
+    Some(index)
+}
+
+/// How often someone who may be told to stop asks while only the checksum is waited for.
+const ASK_AGAIN: Duration = Duration::from_millis(2);
+
+fn entries_of(data: &[u8], ids: Format, stops: &dyn Fn() -> bool) -> Option<IndexFile> {
+    match ids {
+        Format::Sha1 => parse::<{ Format::Sha1.raw_len() }>(data, ids, stops),
+        Format::Sha256 => parse::<{ Format::Sha256.raw_len() }>(data, ids, stops),
+    }
 }
 
 fn checksum_is_right(data: &[u8], ids: Format, stops: &dyn Fn() -> bool) -> Option<bool> {
@@ -409,19 +507,23 @@ fn parse<const ID: usize>(data: &[u8], ids: Format, stops: &dyn Fn() -> bool) ->
             stat,
         });
     }
-    let mut extensions = Vec::new();
+    let (mut extensions, mut trees) = (Vec::new(), Vec::new());
     while offset + 8 <= end {
         let signature = String::from_utf8_lossy(&data[offset..offset + 4]).into_owned();
         let size = u32::from_be_bytes(data[offset + 4..offset + 8].try_into().ok()?) as usize;
-        extensions.push(signature);
         if size > end - offset - 8 {
             return None;
         }
+        if signature == "TREE" {
+            let is_second = extensions.contains(&signature);
+            trees = if is_second { Vec::new() } else { data[offset + 8..offset + 8 + size].to_vec() };
+        }
+        extensions.push(signature);
         offset += 8 + size;
     }
     let left_out_rules = Default::default();
     let index =
-        IndexFile { version, ids, entries, id_tails, extensions, timestamp: 0, is_whole: false, left_out_rules };
+        IndexFile { version, ids, entries, id_tails, extensions, trees, timestamp: 0, is_whole: false, left_out_rules };
     (offset == end).then_some(index)
 }
 
@@ -474,5 +576,167 @@ impl IndexCache {
         }
         entries.insert(path.to_path_buf(), (stamp, index.clone()));
         Some(index)
+    }
+}
+
+#[cfg(test)]
+mod side_by_side_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// An index with so many entries, and with the marks that make it version 3.
+    fn made(ids: Format, entries: usize) -> Vec<u8> {
+        // (tests that run beside each other ask for the same number)
+        static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let number = MADE.fetch_add(1, Ordering::Relaxed);
+        let folder = std::env::temp_dir().join(format!("sgd-index-beside-{}-{number}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("index");
+        let mut index = ids.open_index(&file).unwrap();
+        for at in 0..entries {
+            let entry = git2::IndexEntry {
+                ctime: git2::IndexTime::new(1, 2),
+                mtime: git2::IndexTime::new(3, 4),
+                dev: 5,
+                ino: at as u32,
+                mode: 0o100644,
+                uid: 6,
+                gid: 7,
+                file_size: 8,
+                id: ids.parse(&format!("{:0width$x}", at + 1, width = ids.raw_len() * 2)).unwrap(),
+                flags: 0,
+                flags_extended: if at % 3 == 0 { 1 << 14 } else { 0 },
+                path: format!("folder{}/file-{at:06}", at % 7).into_bytes(),
+            };
+            index.add(&entry).unwrap();
+        }
+        index.write().unwrap();
+        let bytes = crate::held_file::read(&file).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        bytes
+    }
+
+    fn beside(data: &[u8], ids: Format, stops: &dyn Fn() -> bool) -> Option<IndexFile> {
+        entries_beside_checksum(data, ids, stops, std::thread::Builder::new(), |stops| {
+            checksum_is_right(data, ids, stops)
+        })
+    }
+
+    /// All of an answer that somebody can see.
+    fn said(index: Option<IndexFile>) -> Option<(bool, usize, Vec<String>)> {
+        index.map(|index| {
+            let entry = |entry: &IndexEntry| {
+                format!("{} {:?} {} {:o}", entry.path, index.oid(entry), entry.skip_worktree, entry.mode)
+            };
+            (index.is_whole, index.extensions.len(), index.entries.iter().map(entry).collect())
+        })
+    }
+
+    /// Every damage has one answer in both ways and each time: what stops the entries counts before a wrong checksum.
+    #[test]
+    fn a_damaged_index_has_the_same_answer_with_the_checksum_beside_it() {
+        for ids in [Format::Sha1, Format::Sha256] {
+            let whole = made(ids, 3000);
+            let end = whole.len() - ids.raw_len();
+            let sum_anew = |bytes: &mut Vec<u8>| {
+                let sum = ids.file_digest(&bytes[..end]);
+                bytes[end..].copy_from_slice(&sum);
+            };
+            type Damage<'a> = (&'a str, &'a dyn Fn(&mut Vec<u8>), Option<bool>);
+            let damages: [Damage<'_>; 9] = [
+                ("none", &|_| {}, Some(true)),
+                ("no checksum", &|bytes| bytes[end..].fill(0), Some(true)),
+                ("the checksum", &|bytes| bytes[end] ^= 1, Some(false)),
+                ("a time", &|bytes| bytes[12 + 3] ^= 1, Some(false)),
+                ("the number of entries alone", &|bytes| (bytes[9] = 9, sum_anew(bytes)).1, None),
+                ("the number of entries, and the checksum", &|bytes| bytes[9] = 9, None),
+                ("the version, and the checksum", &|bytes| bytes[7] = 9, None),
+                ("cut in the middle", &|bytes| bytes.truncate(end / 2), None),
+                ("cut near the end", &|bytes| bytes.truncate(end - 5), None),
+            ];
+            for (what, damage, expected) in damages {
+                let mut bytes = whole.clone();
+                damage(&mut bytes);
+                let one = said(entries_then_checksum(&bytes, ids, &|| false));
+                assert_eq!(one.as_ref().map(|(is_whole, ..)| *is_whole), expected, "{ids:?}, {what}");
+                for round in 0..200 {
+                    assert!(said(beside(&bytes, ids, &|| false)) == one, "{ids:?}, {what}, round {round}");
+                }
+            }
+        }
+    }
+
+    /// Told to stop at any of its questions it gives nothing back, also when the entries are read and only the checksum is waited
+    /// for. (Its thread has ended by then: a scope does not end before.)
+    #[test]
+    fn a_reading_with_the_checksum_beside_it_stops_when_it_is_told_to() {
+        const ENTRIES: usize = 20_000;
+        let data = made(Format::Sha1, ENTRIES);
+        let asked = Cell::new(0);
+        let stops_at = |last: usize| {
+            asked.set(0);
+            let stops = || {
+                asked.set(asked.get() + 1);
+                asked.get() >= last
+            };
+            beside(&data, Format::Sha1, &stops).map(|index| index.entries.len())
+        };
+        assert_eq!(stops_at(usize::MAX), Some(ENTRIES));
+        // (once for each 4,096 entries, and once before it waits)
+        let at_least = ENTRIES.div_ceil(4096) + 1;
+        assert!(asked.get() >= at_least, "{}", asked.get());
+        for last in 1..=at_least {
+            assert_eq!(stops_at(last), None, "{last}");
+            assert_eq!(asked.get(), last, "nothing more is read");
+        }
+    }
+
+    /// Where the system gives no thread, the index is read all the same. (No system has room for such a stack.)
+    #[test]
+    fn an_index_is_read_without_a_second_thread_too() {
+        let huge = || std::thread::Builder::new().stack_size(1 << 60);
+        assert!(huge().spawn(|| ()).is_err(), "this system starts such a thread");
+        for ids in [Format::Sha1, Format::Sha256] {
+            let mut bytes = made(ids, 100);
+            for is_whole in [true, false] {
+                let checksum = |_: &dyn Fn() -> bool| panic!("it has no thread");
+                let read = entries_beside_checksum(&bytes, ids, &|| false, huge(), checksum).unwrap();
+                assert_eq!((read.is_whole, read.entries.len()), (is_whole, 100), "{ids:?}");
+                *bytes.last_mut().unwrap() ^= 1;
+            }
+        }
+    }
+
+    /// What the thread of the checksum panics with is what the caller sees, as when there was one thread.
+    #[test]
+    fn a_panic_of_the_checksum_goes_on_with_its_own_words() {
+        let data = made(Format::Sha1, 3000);
+        let read = || {
+            let checksum = |_: &dyn Fn() -> bool| panic!("no checksum today");
+            entries_beside_checksum(&data, Format::Sha1, &|| false, std::thread::Builder::new(), checksum).is_some()
+        };
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"no checksum today"));
+    }
+
+    #[test]
+    fn only_a_large_index_has_a_second_thread() {
+        let folder = std::env::temp_dir().join(format!("sgd-index-threads-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        for ids in [Format::Sha1, Format::Sha256] {
+            // (an entry of these has 88 and 96 bytes)
+            for (entries, threads) in [(100, 0), (BYTES_FOR_A_THREAD / 100, 0), (BYTES_FOR_A_THREAD / 80, 1)] {
+                let data = made(ids, entries);
+                assert_eq!(data.len() >= BYTES_FOR_A_THREAD, threads == 1, "{ids:?}, {entries}: {}", data.len());
+                let file = folder.join("index");
+                std::fs::write(&file, data).unwrap();
+                let before = CHECKSUM_THREADS.get();
+                let index = read_index(&file, ids).unwrap();
+                assert!(index.is_whole && index.entries.len() == entries, "{ids:?}, {entries}");
+                assert_eq!(CHECKSUM_THREADS.get() - before, threads, "{ids:?}, {entries}");
+            }
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

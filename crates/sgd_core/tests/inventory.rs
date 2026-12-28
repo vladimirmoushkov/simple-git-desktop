@@ -105,6 +105,14 @@ fn stamp_notices_each_kind_of_change_and_inventory_is_reused_otherwise() {
 
     assert_eq!(step(&|| {}), RepositoryChanges::NONE);
     assert_eq!(step(&|| drop(sandbox.write(&repo, "a.txt", "edited\n"))), RepositoryChanges::NONE);
+    // How much of the history is here is told apart, too, though it is none of these changes.
+    let before = git.read_repository_stamp(&location);
+    let tip = run(&repo, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join(".git").join("shallow"), tip).unwrap();
+    let cut = git.read_repository_stamp(&location);
+    assert!(cut != before && cut.shallow != before.shallow && cut.compare_to(Some(&before)) == RepositoryChanges::NONE);
+    std::fs::remove_file(repo.join(".git").join("shallow")).unwrap();
+    assert_eq!(git.read_repository_stamp(&location), before);
     assert!(step(&|| drop(run(&repo, &["add", "a.txt"]))).has(RepositoryChanges::INDEX));
     let commit = step(&|| drop(run(&repo, &["commit", "--quiet", "-m", "c"])));
     assert!(commit.has(RepositoryChanges::REFERENCES) && commit.has(RepositoryChanges::INDEX));

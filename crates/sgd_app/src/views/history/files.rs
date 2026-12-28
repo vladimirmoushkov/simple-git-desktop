@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    Context, Div, IntoElement, MouseButton, MouseDownEvent, ParentElement, Stateful, Styled, Window, div, prelude::*,
-    px,
+    Context, Div, Entity, FocusHandle, IntoElement, MouseButton, MouseDownEvent, ParentElement, Stateful, Styled,
+    Window, div, prelude::*, px,
 };
 use sgd_workspace::commands::history_commands;
 use sgd_workspace::workflow::FileItem;
@@ -15,7 +15,7 @@ use sgd_workspace::workflow::FileItem;
 use super::{HistoryTab, command_stop};
 use crate::assets::MONO_FONT;
 use crate::controls::a11y::{A11y, AccessibleExt as _};
-use crate::controls::{DropItem, MenuEntry};
+use crate::controls::{CommandMenu, DropItem, MenuEntry};
 use crate::kit::{self, ic, icon_button, middle_text, path_text, tip};
 use crate::palette::Palette;
 use crate::text_input::field_frame;
@@ -23,7 +23,7 @@ use crate::views::command::{self, BindCommand as _};
 use crate::views::rows::{current_row_marks, selection_bar, status_letter};
 
 /// The file list's context menu (C#: the `ContextFlyout` of `CommitFiles`).
-const FILE_MENU: &[MenuEntry] = &[
+pub(super) const FILE_MENU: &[MenuEntry] = &[
     MenuEntry::Command(history_commands::REVEAL_FILE),
     MenuEntry::Command(history_commands::OPEN_TERMINAL_HERE),
     MenuEntry::Command(history_commands::COPY_PATH),
@@ -59,7 +59,9 @@ impl HistoryTab {
         self.parent_picker.update(cx, |picker, cx| picker.sync(&parents, parent.as_ref(), is_merge, cx));
         let history = self.history.read(cx);
         let selected = history.selected_commit().cloned();
-        let subject = selected.as_ref().map(|row| row.subject.clone()).unwrap_or_else(|| "Select a commit".into());
+        // (nothing asks for a commit where none is listed)
+        let hint = if history.commits().is_empty() { "" } else { "Select a commit" };
+        let subject = selected.as_ref().map(|row| row.subject.clone()).unwrap_or_else(|| hint.into());
         let short_id = selected.as_ref().map(|row| row.short_id.clone()).unwrap_or_default();
         let tooltip = selected.as_ref().map(|row| row.tooltip.clone()).unwrap_or_default();
         let files_summary = history.files_summary().clone();
@@ -157,12 +159,19 @@ impl HistoryTab {
     }
 
     /// The files list has the keyboard (Tab, or a press in it): Up and Down move in it, not in the commits.
-    pub fn files_focused(&self, window: &Window) -> bool {
+    pub fn files_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        if self.comparing(cx) {
+            return self.compare_pane.read(cx).files_focused(window, cx);
+        }
         self.files_focus.is_focused(window)
     }
 
     /// Up and down in the files list: the next or previous file of the shown commit.
     pub fn move_file_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.comparing(cx) {
+            self.compare_pane.update(cx, |pane, cx| pane.move_file_selection(delta, cx));
+            return;
+        }
         let history = self.history.read(cx);
         let files = history.visible_files().clone();
         if files.is_empty() {
@@ -181,6 +190,9 @@ impl HistoryTab {
 
     /// The menu key and Shift+F10 while the files list has the keyboard: the menu of the shown file.
     pub fn open_file_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.comparing(cx) {
+            return self.compare_pane.update(cx, |pane, cx| pane.open_menu(window, cx));
+        }
         let history = self.history.read(cx);
         let Some(index) = history
             .selected_file()
@@ -208,40 +220,65 @@ impl HistoryTab {
     }
 }
 
-/// One row of the commit's files (26 px).
-pub(super) fn commit_file_row(
+/// A view that lists changed files: History, and "Compare branches" over it.
+pub(super) trait FileRows: Sized + 'static {
+    /// A press on row `index` shows that file.
+    fn press_file(&mut self, index: usize, cx: &mut Context<Self>);
+    /// The list's own focus.
+    fn files_focus(&self) -> &FocusHandle;
+    fn file_menu(&self) -> &Entity<CommandMenu>;
+}
+
+impl FileRows for HistoryTab {
+    fn press_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.select_file(index, cx);
+    }
+
+    fn files_focus(&self) -> &FocusHandle {
+        &self.files_focus
+    }
+
+    fn file_menu(&self) -> &Entity<CommandMenu> {
+        &self.file_menu
+    }
+}
+
+/// One row of a list of changed files (26 px); `list` names its probes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn commit_file_row<V: FileRows>(
+    list: &'static str,
     view_index: usize,
     count: usize,
     row: &Arc<FileItem>,
     (selected, framed): (bool, bool),
     tooltips: bool,
     palette: &Palette,
-    cx: &mut Context<HistoryTab>,
+    cx: &mut Context<V>,
 ) -> Stateful<Div> {
     let palette = *palette;
     let hover = palette.row_hover;
     let rename = row.old_path.as_ref().map(|old| format!("{old} → {}", row.path));
     div()
-        .id(("commit-file", view_index))
+        .id((list, view_index))
         .a11y(A11y::option(row.accessible_name(), view_index, count, selected))
         .w_full()
         .h(px(26.))
         .py(px(1.))
         .px(px(4.))
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.select_file(view_index, cx)))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.press_file(view_index, cx)))
         // The menu opens on the press, as the commit list's does.
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                window.focus(&this.files_focus, cx);
-                this.select_file(view_index, cx);
-                this.file_menu.update(cx, |menu, cx| menu.open_at(event.position, FILE_MENU, window, cx));
+                window.focus(this.files_focus(), cx);
+                this.press_file(view_index, cx);
+                this.file_menu().update(cx, |menu, cx| menu.open_at(event.position, FILE_MENU, window, cx));
                 window.prevent_default();
             }),
         )
         .when(tooltips, |d| d.tooltip(tip(row.tooltip.clone())))
-        .child(kit::probe(format!("file:{view_index}")))
+        .child(kit::probe(format!("{list}:{view_index}")))
         .child(
             div()
                 .relative()

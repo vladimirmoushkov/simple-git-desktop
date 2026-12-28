@@ -587,6 +587,19 @@ pub fn unset_all(text: &str, key: &str) -> std::result::Result<Option<String>, S
     Document::read(text).map(|document| document.without(key)).map_err(|bad| bad.to_string())
 }
 
+/// The settings `<section>.<subsection>.<key>` of `text`, in order: the subsection and the value (None without `=`).
+/// Includes are not followed. Empty when Git would not read the text.
+pub(crate) fn with_subsection(text: &str, section: &str, key: &str) -> Vec<(String, Option<String>)> {
+    let Ok(document) = Document::read(text) else { return Vec::new() };
+    document
+        .settings()
+        .filter_map(|(name, value)| {
+            let middle = name.strip_prefix(section)?.strip_prefix('.')?.strip_suffix(key)?.strip_suffix('.')?;
+            Some((middle.to_string(), value.map(str::to_string)))
+        })
+        .collect()
+}
+
 /// The files that the configuration text `bytes` includes by a path that counts from its own folder. Err when Git would not
 /// read the text.
 pub(crate) fn relative_includes(bytes: &[u8]) -> std::result::Result<Vec<String>, String> {

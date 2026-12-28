@@ -43,33 +43,31 @@ fn superproject(sandbox: &Sandbox) -> (PathBuf, PathBuf) {
 }
 
 /// The library's Git with a private global file that allows local clones (C#: `CoreAsync`).
-fn core(sandbox: &Sandbox) -> Git {
-    let global = sandbox.write(
-        &sandbox.root,
-        "private.gitconfig",
-        "[user]
+fn core(_sandbox: &Sandbox) -> Git {
+    // One file for the whole program: libgit2's search paths are set once in a process.
+    static GLOBAL: std::sync::OnceLock<(Sandbox, PathBuf)> = std::sync::OnceLock::new();
+    let (_, global) = GLOBAL.get_or_init(|| {
+        let home = Sandbox::new("submodules_global_file");
+        let file = home.write(
+            &home.root,
+            "private.gitconfig",
+            "[user]
 	name = Core Tests
 	email = core-tests@example.invalid
 [init]
 	defaultBranch = main
-         [advice]
+[advice]
 	detachedHead = false
 [protocol \"file\"]
 	allow = always
 ",
-    );
-    let git = Git::with_environment(
-        common::git_executable(),
-        vec![
-            ("GIT_CONFIG_GLOBAL".to_string(), global.to_string_lossy().into_owned()),
-            ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
-        ],
-    );
-    let mut options = git.read_options();
-    options.status = sgd_core::ReadRoute::Command;
-    git.set_read_options(options);
-    git.locations().confirmed();
-    git
+        );
+        (home, file)
+    });
+    common::native(vec![
+        ("GIT_CONFIG_GLOBAL".to_string(), global.to_string_lossy().into_owned()),
+        ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+    ])
 }
 
 fn head(directory: &Path) -> String {

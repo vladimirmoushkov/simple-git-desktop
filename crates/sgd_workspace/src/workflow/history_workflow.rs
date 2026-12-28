@@ -87,6 +87,7 @@ pub enum HistoryEvent {
 }
 
 pub use branches::HistoryBranch;
+pub(crate) use branches::branch_list;
 
 /// The running read of commit messages (C#: `_revisionRead` and its operation).
 struct RevisionRead {
@@ -159,6 +160,9 @@ pub struct HistoryWorkflow {
 impl EventEmitter<HistoryEvent> for HistoryWorkflow {}
 
 const FILES_PLACEHOLDER: &str = "Select a file from this commit";
+// A setting can hide a submodule that the commit moves: the words do not say that nothing changed.
+pub(super) const NOTHING_IN_COMMIT: &str = "No changes to show in this commit";
+pub(super) const NO_FILES_IN_COMMIT: &str = "No files to show";
 const NOT_OPEN: &str = "Open a repository first";
 
 impl HistoryWorkflow {
@@ -174,7 +178,7 @@ impl HistoryWorkflow {
         busy_readings: BusyReadings,
         cx: &mut Context<Self>,
     ) -> Self {
-        let comparison = cx.new(|cx| ComparisonWorkflow::new(service, FILES_PLACEHOLDER, cx));
+        let comparison = cx.new(|cx| ComparisonWorkflow::new(service, "", cx));
         let commits_state = cx.new(|_| ViewState::new());
         let files_state = cx.new(|_| ViewState::new());
         let subscriptions =
@@ -545,7 +549,8 @@ impl HistoryWorkflow {
             self.files_summary = SharedString::default();
             self.end_files_operation(false, cx);
             self.files_state.update(cx, |state, cx| state.show_content(cx));
-            self.comparison.update(cx, |comparison, cx| comparison.clear("Select a commit", cx));
+            let hint = if self.commits.is_empty() { "" } else { "Select a commit" };
+            self.comparison.update(cx, |comparison, cx| comparison.clear(hint, cx));
             return;
         };
         self.load_files(commit, true, cx);
@@ -765,6 +770,11 @@ impl HistoryWorkflow {
             .or_else(|| self.selected_commit.as_ref().and_then(|commit| commit.first_parent().map(str::to_string)))
     }
 
+    /// What the comparison says while no file is shown: nothing when the list has none to select, the list says why.
+    fn hint(&self) -> &'static str {
+        if self.visible_files.is_empty() { "" } else { FILES_PLACEHOLDER }
+    }
+
     fn apply_file_filter(&mut self, cx: &mut Context<Self>) {
         let filter = self.file_filter.trim().to_lowercase();
         let visible: Arc<Vec<Arc<FileItem>>> = if filter.is_empty() {
@@ -801,7 +811,8 @@ impl HistoryWorkflow {
             // The shown file no longer matches: the comparison goes back to its placeholder (R32).
             self.selected_file = None;
             cx.notify();
-            self.comparison.update(cx, |comparison, cx| comparison.clear(FILES_PLACEHOLDER, cx));
+            let hint = self.hint();
+            self.comparison.update(cx, |comparison, cx| comparison.clear(hint, cx));
         }
     }
 
@@ -834,7 +845,10 @@ impl HistoryWorkflow {
             cx.notify();
         }
         match file {
-            None => self.comparison.update(cx, |comparison, cx| comparison.clear(FILES_PLACEHOLDER, cx)),
+            None => {
+                let hint = self.hint();
+                self.comparison.update(cx, |comparison, cx| comparison.clear(hint, cx))
+            }
             Some(file) => self.show_file(&file, cx),
         }
     }
@@ -909,7 +923,7 @@ impl HistoryWorkflow {
         self.end_files_operation(false, cx);
         self.commits_state.update(cx, |state, cx| state.show_content(cx));
         self.files_state.update(cx, |state, cx| state.show_content(cx));
-        self.comparison.update(cx, |comparison, cx| comparison.clear(FILES_PLACEHOLDER, cx));
+        self.comparison.update(cx, |comparison, cx| comparison.clear("", cx));
         self.raise_paging(cx);
         self.refresh_eligibility(cx);
         cx.notify();
@@ -1004,7 +1018,8 @@ impl HistoryWorkflow {
             self.end_files_operation(true, cx);
             cx.notify();
         }
-        self.comparison.update(cx, |comparison, cx| comparison.suspend(FILES_PLACEHOLDER, cx));
+        let hint = self.hint();
+        self.comparison.update(cx, |comparison, cx| comparison.suspend(hint, cx));
     }
 
     // ------------------------------------------------------------------ paging
@@ -1477,7 +1492,7 @@ impl HistoryWorkflow {
         self.set_files_summary("Reading changed files…", cx);
         cx.notify();
         self.files_state.update(cx, |state, cx| state.show_loading("Reading changed files…", cx));
-        self.comparison.update(cx, |comparison, cx| comparison.clear(FILES_PLACEHOLDER, cx));
+        self.comparison.update(cx, |comparison, cx| comparison.clear("", cx));
         self.end_files_operation(false, cx);
         let operation = self
             .operations
@@ -1579,10 +1594,9 @@ impl HistoryWorkflow {
         cx.notify();
         if empty {
             self.visible_files = Arc::default();
-            self.files_state
-                .update(cx, |state, cx| state.show_empty("This commit has no file changes", None, None, cx));
+            self.files_state.update(cx, |state, cx| state.show_empty(NOTHING_IN_COMMIT, None, None, cx));
             let root = self.selected_commit.as_ref().is_some_and(|commit| commit.is_root());
-            self.set_files_summary(if root { "No files · root commit" } else { "No changed files" }, cx);
+            self.set_files_summary(if root { "No files to show · root commit" } else { NO_FILES_IN_COMMIT }, cx);
         } else {
             self.apply_file_filter(cx);
         }
@@ -1590,7 +1604,7 @@ impl HistoryWorkflow {
         if select_first && let Some(first) = self.visible_files.first().cloned() {
             self.select_file(Some(first), cx);
         } else if empty {
-            self.comparison.update(cx, |comparison, cx| comparison.clear("This commit has no file changes", cx));
+            self.comparison.update(cx, |comparison, cx| comparison.clear(NOTHING_IN_COMMIT, cx));
         }
     }
 }

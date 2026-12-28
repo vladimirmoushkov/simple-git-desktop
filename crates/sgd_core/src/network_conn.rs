@@ -6,13 +6,14 @@
 use crate::Git;
 use crate::cancel::{Cancel, Cancelled};
 use crate::config_value::{self, Choose, Read};
-use crate::network_auth::{NetworkSettings, StoredCredential};
+use crate::network_auth::{NetworkSettings, StoredCredential, service_of};
 use crate::network_certificates::{Judged, judge};
 use crate::network_error::{
-    CertificateChanged, HostKeyChanged, NeedsPassphrase, NeedsSignIn, RedirectRefused, SignInReason, SshPurpose,
-    TimedOut, UnknownHostKey, UntrustedCertificate, http_status, refused, status_words,
+    CertificateChanged, HostKeyChanged, NeedsPassphrase, NeedsSignIn, RedirectRefused, SignInPlace, SignInReason,
+    SshPurpose, TimedOut, UnknownHostKey, UntrustedCertificate, http_status, refused, status_words,
 };
 use crate::network_policy::{RemoteSettings, check_remote, is_http, is_ssh};
+use crate::network_sign_in_scope::Scope;
 use crate::network_ssh::{
     Context, DiskFiles, HostKeyCheck, SshSettings, Strict, certificate_next_to, check_host_key, fingerprint,
     is_security_key, key_needs_passphrase, key_type_of, read_known_hosts, resolve, system_ssh_directory,
@@ -312,6 +313,12 @@ struct LinkState {
     current_url: RefCell<Option<String>>,
     /// The user name the address carries, if it names one (libgit2 gives it to every credentials callback).
     address_user: RefCell<Option<String>>,
+    /// What the repository says about its sign-ins.
+    scope: RefCell<Scope>,
+    /// The connection is the person's own clone: its questions can ask more.
+    persons_clone: Cell<bool>,
+    /// An `insteadOf` rewrites its address.
+    rewritten: Cell<bool>,
     /// A push was given to the transport: from here every failure may have reached the remote, unless the transport knows
     /// better (`Link::is_pack_sent`).
     pack_sent: Cell<bool>,
@@ -326,6 +333,8 @@ pub(crate) struct Link<'a> {
     pub display_url: String,
     /// The address libgit2 connects to: the same, with `ssh_config`'s host name, user and port applied.
     pub connect_url: String,
+    /// The folder on this computer that it is, for messages.
+    folder: Option<String>,
     host: String,
     port: u16,
     ssh: Option<SshSettings>,
@@ -337,6 +346,8 @@ pub(crate) struct Link<'a> {
     state: LinkState,
     /// The waits for the server on this thread ask for this operation.
     waits: crate::network_wait::Waits,
+    /// See `network_policy::helper_not_used`.
+    helper_note: Option<String>,
 }
 
 /// The pieces of an SSH address.
@@ -543,6 +554,9 @@ impl<'a> Link<'a> {
         }
         git.apply_network_timeouts();
         let waits = crate::network_wait::begin(cancel, git.server_work_limit());
+        if let Some(least) = &settings.least_tls {
+            waits.least_tls(least.minor);
+        }
         let home = home_directory(git);
         let mut link = Link {
             git,
@@ -550,6 +564,7 @@ impl<'a> Link<'a> {
             settings,
             display_url: anonymize_url(&crate::config_value::shown_address(url)),
             connect_url: url.to_string(),
+            folder: None,
             host: String::new(),
             port: 0,
             ssh: None,
@@ -559,12 +574,13 @@ impl<'a> Link<'a> {
             profile,
             state: LinkState::default(),
             waits,
+            helper_note: crate::network_policy::helper_not_used(config, url),
         };
         let folder = crate::network_policy::local_path(url);
-        if let Some(address) =
-            folder.as_deref().and_then(|folder| crate::network_policy::address_of_folder(url, folder))
-        {
-            link.connect_url = address;
+        if let Some(folder) = &folder {
+            crate::network_policy::check_folder_is_there(url, folder)?;
+            link.folder = Some(crate::network_policy::shown_folder(url, folder));
+            link.connect_url = crate::network_policy::address_of_folder(url, folder).unwrap_or(link.connect_url);
         }
         if is_ssh(url) && folder.is_none() {
             let (address, resolved, choice) = way_of_ssh(git, config, url, profile, link.home.as_deref())?;
@@ -633,6 +649,46 @@ impl<'a> Link<'a> {
     /// The person's ssh program ended with an error although everything was transferred: its words, for the message.
     pub(crate) fn ended_badly(&self) -> Option<String> {
         self.program.as_ref().and_then(|program| program.ended_badly())
+    }
+
+    /// What the repository says about the sign-ins of this connection's server.
+    pub(crate) fn signs_in_for(&self, scope: Scope) {
+        *self.state.scope.borrow_mut() = scope;
+    }
+
+    /// The connection is the person's own clone.
+    pub(crate) fn is_the_persons_clone(&self, rewritten: bool) {
+        self.state.persons_clone.set(true);
+        self.state.rewritten.set(rewritten);
+    }
+
+    /// Where the answer to a question about `url` goes, outside a clone.
+    fn usual_place(&self, url: &str) -> SignInPlace {
+        self.state.scope.borrow().place(url)
+    }
+
+    /// What a question of a clone about `url` says beside the reason. `sent`: the account that was just refused with 404 or
+    /// 403.
+    fn clone_question(&self, mut need: NeedsSignIn, url: &str, sent: Option<&str>) -> NeedsSignIn {
+        let key = self.state.scope.borrow().at(url).keys.into_iter().next();
+        let Some(repository) = key.filter(|_| self.state.persons_clone.get()) else { return need };
+        let mut fixed = false;
+        if !need.username_locked
+            && let Some((service, _)) = service_of(url)
+        {
+            // (a store that can't be read names nobody)
+            let mut names = self.network().accounts(&service).unwrap_or_default();
+            // A name can't be written into an address that an `insteadOf` rewrites: only the repository's own settings can
+            // tell it from the others then.
+            fixed = self.state.rewritten.get() && !names.is_empty();
+            names.retain(|name| sent != Some(name.as_str()));
+            need.other_accounts = names;
+        }
+        need.place = SignInPlace::Choice { repository, fixed, offered: self.network().has_a_store() };
+        if need.reason == SignInReason::NothingStored {
+            need.helper_not_used = self.helper_note.clone();
+        }
+        need
     }
 
     /// Starts the counting of tries again: a new connection asks for its own sign-in.
@@ -772,7 +828,7 @@ impl<'a> Link<'a> {
     /// Whether the sign-in sent last (and refused) is one the system's store holds.
     fn refused_one_is_saved(&self, url: &str) -> bool {
         let last = self.state.tried_http.borrow().last().cloned();
-        last.is_some_and(|credential| self.network().is_saved(url, &credential))
+        last.is_some_and(|credential| self.network().is_saved_in(&self.state.scope.borrow(), url, &credential))
     }
 
     fn http_credentials(&self, url: &str, username: Option<&str>, allowed: CredentialType) -> Result<Cred, GitError> {
@@ -807,6 +863,10 @@ impl<'a> Link<'a> {
             password_allowed: allowed.contains(CredentialType::USER_PASS_PLAINTEXT),
             large_files: None,
             header_kept_back: None,
+            place: self.usual_place(url),
+            other_accounts: Vec::new(),
+            helper_not_used: None,
+            failure: None,
         };
         // libgit2 asks again only after the server refused what was sent last: that sign-in is not offered again in this
         // session (it stays saved until the person decides what to do with it)
@@ -816,13 +876,14 @@ impl<'a> Link<'a> {
         let last_user = self.state.tried_http.borrow().last().map(|tried| tried.username.clone());
         let refused_before = !self.state.tried_http.borrow().is_empty();
         let refusal = |reason: SignInReason| {
-            self.fail(needs(reason, username.map(str::to_string).or(last_user.clone())), "sign-in refused")
+            let need = needs(reason, username.map(str::to_string).or(last_user.clone()));
+            self.fail(self.clone_question(need, url, None), "sign-in refused")
         };
         if tries >= MAXIMUM_HTTP_TRIES {
             return Err(refusal(if refused_before { SignInReason::Rejected } else { SignInReason::NothingStored }));
         }
         if allowed.contains(CredentialType::USER_PASS_PLAINTEXT) {
-            let candidates = match self.network().candidates(url, username) {
+            let candidates = match self.network().candidates_in(&self.state.scope.borrow(), url, username) {
                 Ok(found) => found,
                 Err(reason) => {
                     log::debug!("saved sign-ins could not be read: {reason}");
@@ -1110,10 +1171,16 @@ impl<'a> Link<'a> {
         Ok(options)
     }
 
+    /// What the settings say to the person, beside the result.
+    pub(crate) fn notice(&self) -> Option<String> {
+        self.settings.notice.clone()
+    }
+
     /// Whether the first answer may send the connection to another address (of the same server).
     pub(crate) fn redirects(&self) -> git2::RemoteRedirect {
         match self.settings.proxy {
             Some(crate::network_policy::proxy::ProxyChoice::DirectWithoutRedirect(_)) => git2::RemoteRedirect::None,
+            _ if self.settings.no_redirects.is_some() => git2::RemoteRedirect::None,
             _ => git2::RemoteRedirect::Initial,
         }
     }
@@ -1146,6 +1213,12 @@ impl<'a> Link<'a> {
         {
             return limited;
         }
+        if let Some(folder) = &self.folder
+            && error.class() == git2::ErrorClass::Repository
+            && message.starts_with("could not find repository at '")
+        {
+            return crate::network_native::is_missing_remote(folder);
+        }
         let ssh = libssh2_words(&error);
         let net = error.class() == git2::ErrorClass::Net;
         // libgit2 gives a code for a timeout of its own sockets and of WinHTTP (patched, see third_party), but not when it
@@ -1169,6 +1242,16 @@ impl<'a> Link<'a> {
                          redirect would pass it by, so nothing was sent there. If you trust {}, change the remote's \
                          address to it.",
                         redirect.from, redirect.to, redirect.to
+                    ),
+                );
+            }
+            if let Some(setting) = &self.settings.no_redirects {
+                return refused(
+                    setting.clone(),
+                    format!(
+                        "{} redirected the request to {}. {setting} is off, so no redirect is followed, and nothing was \
+                         sent there. If you trust that address, change the remote's address to it.",
+                        redirect.from, redirect.to
                     ),
                 );
             }
@@ -1259,6 +1342,18 @@ impl<'a> Link<'a> {
         if certificate_refused && let Some((host, der)) = self.state.pending_certificate.borrow().clone() {
             return Git::untrusted_certificate_error(&host, self.port, &der);
         }
+        // (libgit2 tells it, patch 128: the words are the system's, in the person's language)
+        if self.waits.no_tls() {
+            let why = crate::network_policy::protections::no_common_tls(self.settings.least_tls.as_ref());
+            return git_error(
+                format!(
+                    "fatal: unable to access '{}': {}. {why}.",
+                    self.display_url,
+                    crate::config_value::said(&error)
+                ),
+                128,
+            );
+        }
         // The proxy's own question (407). Its sign-in stands in the proxy's address; the server's is not asked for, and is
         // never sent to the proxy.
         let http = error.class() == git2::ErrorClass::Http;
@@ -1324,7 +1419,11 @@ impl<'a> Link<'a> {
                 if let Some(last) = &sent_last {
                     self.network().forget_sent(&url, last);
                 }
-                return NeedsSignIn {
+                let need = NeedsSignIn {
+                    place: self.usual_place(&url),
+                    other_accounts: Vec::new(),
+                    helper_not_used: None,
+                    failure: None,
                     saved_refused: self.state.http_tries.get() != 0 && self.refused_one_is_saved(&url),
                     username_locked: self.state.address_user.borrow().is_some(),
                     password_allowed: false,
@@ -1344,8 +1443,9 @@ impl<'a> Link<'a> {
                     } else {
                         SignInReason::Rejected
                     },
-                }
-                .into();
+                };
+                let asked = need.url.clone();
+                return self.clone_question(need, &asked, None).into();
             }
             return git_error(format!("Permission denied: {} did not accept the sign-in ({message}).", self.host), 128);
         }
@@ -1358,14 +1458,45 @@ impl<'a> Link<'a> {
             return git_error(format!("fatal: {message}"), 128);
         }
         if let Some(status) = http_status(&error) {
-            let sent = self.state.tried_http.borrow().last().map(|tried| tried.username.clone());
-            if let Some(words) = status_words(status, &self.host, sent.as_deref(), self.has_own_authorization()) {
-                return git_error(format!("fatal: unable to access '{}': {words}", self.display_url), 128);
+            let sent = self.state.tried_http.borrow().last().cloned();
+            let user = sent.as_ref().map(|sent| sent.username.as_str());
+            if let Some(words) = status_words(status, &self.host, user, self.has_own_authorization()) {
+                let failure = format!("fatal: unable to access '{}': {words}", self.display_url);
+                // A clone of the person's own, after a sign-in: maybe another account may read it.
+                if let Some(sent) = &sent
+                    && self.state.persons_clone.get()
+                    && !self.has_own_authorization()
+                {
+                    return self.other_account_question(status, sent, failure);
+                }
+                return git_error(failure, 128);
             }
         }
         // (over SSH they are the server's own words)
         let words = if error.class() == git2::ErrorClass::Ssh { message } else { crate::config_value::said(&error) };
         git_error(format!("fatal: unable to access '{}': {words}", self.display_url), 128)
+    }
+
+    /// The question after a 404 or a 403 to a request that carried `sent`. The sign-in is not marked as refused: it is good
+    /// for other repositories.
+    fn other_account_question(&self, status: u16, sent: &StoredCredential, failure: String) -> anyhow::Error {
+        let url = self.state.current_url.borrow().clone().unwrap_or_else(|| self.display_url.clone());
+        let need = NeedsSignIn {
+            saved_refused: self.network().is_saved_in(&self.state.scope.borrow(), &url, sent),
+            host: self.host.clone(),
+            username: Some(sent.username.clone()),
+            username_locked: self.state.address_user.borrow().is_some(),
+            reason: if status == 404 { SignInReason::NotShown } else { SignInReason::NotAllowed },
+            password_allowed: true,
+            large_files: None,
+            header_kept_back: None,
+            place: SignInPlace::Server,
+            other_accounts: Vec::new(),
+            helper_not_used: None,
+            failure: Some(failure),
+            url: url.clone(),
+        };
+        self.clone_question(need, &url, Some(&sent.username)).into()
     }
 
     fn known_key_types(&self) -> Vec<String> {
@@ -2025,6 +2156,42 @@ mod tests {
         assert!(link.http_credentials("http://example.test/r.git", None, CredentialType::USER_PASS_PLAINTEXT).is_ok());
         let sent = link.state.tried_http.borrow().clone();
         assert_eq!(sent[0].secret, "typed-for-http", "never the one typed for https");
+    }
+
+    /// An `http` address that the server sends to `https`: what was typed for the repository is found on the next connection,
+    /// which is sent on in the same way, and is never sent before that.
+    #[test]
+    fn a_sign_in_of_one_repository_goes_along_when_the_server_sends_http_to_https() {
+        let (typed, now) = ("http://host.example/a.git", "https://host.example/a.git");
+        let basic = CredentialType::USER_PASS_PLAINTEXT;
+        let config = git2::Config::new().unwrap();
+        let cancel = Cancel::new();
+        for (exclusive, clones) in [(false, true), (true, false)] {
+            let git = engine();
+            let connect = || {
+                let link = Link::new(&git, &config, typed, None, &cancel).unwrap();
+                let key = crate::network_sign_in_scope::repository_key(typed).unwrap();
+                link.signs_in_for(Scope { keys: vec![key], exclusive, preferred: None });
+                if clones {
+                    link.is_the_persons_clone(false);
+                }
+                link
+            };
+            let link = connect();
+            assert!(link.http_credentials(now, None, basic).is_err());
+            let need = typed_sign_in(&link);
+            match &need.place {
+                SignInPlace::Choice { repository, .. } if clones => assert_eq!(repository, now),
+                SignInPlace::Repository { repository } if exclusive => assert_eq!(repository, now),
+                place => panic!("{place:?}"),
+            }
+            git.choose_sign_in(&need, "bob", "typed-for-https", clones);
+            let link = connect();
+            assert!(link.http_credentials(typed, None, basic).is_err(), "sent without encryption");
+            let link = connect();
+            assert!(link.http_credentials(now, None, basic).is_ok(), "asked again and again");
+            assert_eq!(link.state.tried_http.borrow()[0].username, "bob");
+        }
     }
 
     /// An address that names the user allows that account only: the dialog must not offer another name (a saved

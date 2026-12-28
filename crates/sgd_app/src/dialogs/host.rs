@@ -928,6 +928,7 @@ mod tests {
                 username_locked: false,
                 large_files: None,
                 header_kept_back: None,
+                extras: Default::default(),
             },
             true,
             sgd_workspace::platform::OsInfo::current(),

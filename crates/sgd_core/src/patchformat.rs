@@ -6,6 +6,7 @@
 //! Paths that Git writes in quotes are quoted here the same way (`quote_c_style`).
 
 use crate::names_above::NamesAbove;
+use crate::native::object_folders;
 use crate::object_id::{Format, MAX_RAW_LEN};
 use crate::process::{Decline, full_path};
 use crate::stamp::file_stamp_of;
@@ -202,7 +203,7 @@ fn minimum_length(approximate_count: i64) -> usize {
 }
 
 impl AbbreviationCache {
-    /// `inspect`, reused while the pack directory and the alternates file are unchanged.
+    /// `inspect`, reused while the pack folders and the alternates files are unchanged.
     #[allow(dead_code)] // for a caller that does not need the doubling flag
     pub fn cached(&self, common_directory: &Path, ids: Format) -> AbbreviationInfo {
         self.cached_with_doubling(common_directory, ids).0
@@ -212,12 +213,12 @@ impl AbbreviationCache {
     /// has opened to the index's own count, so the count (and with it the length, by a digit) lies between ours and
     /// ours plus the packs the index covers. A caller that must print Git's text byte for byte cannot tell.
     pub fn cached_with_doubling(&self, common_directory: &Path, ids: Format) -> (AbbreviationInfo, bool) {
-        let objects = common_directory.join("objects");
-        let current = format!(
-            "{}|{}",
-            file_stamp_of(&objects.join("pack")),
-            file_stamp_of(&objects.join("info").join("alternates"))
-        );
+        let folders = object_folders(common_directory);
+        let current: String = folders
+            .iter()
+            .flat_map(|objects| [objects.join("pack"), objects.join("info").join("alternates")])
+            .map(|path| format!("{}|", file_stamp_of(&path)))
+            .collect();
         let key = common_directory.to_string_lossy().to_string();
         let mut entries = self.entries.lock().unwrap();
         if let Some((cached_stamp, value, doubling)) = entries.get(&key)
@@ -225,7 +226,7 @@ impl AbbreviationCache {
         {
             return (value.clone(), *doubling);
         }
-        let (value, doubling) = inspect(common_directory, ids);
+        let (value, doubling) = inspect(&folders, ids);
         // A read that failed in passing is tried again next time.
         if value.as_ref().is_err_and(Decline::is_transient) {
             return (value, doubling);
@@ -235,33 +236,33 @@ impl AbbreviationCache {
     }
 }
 
-/// Supported for an object directory without alternates or an incremental multi-pack index: pack indexes of
-/// version 1 or 2, and at most one multi-pack index (whose object count is read).
-fn inspect(common_directory: &Path, ids: Format) -> (AbbreviationInfo, bool) {
-    match inspect_counts(common_directory, ids) {
-        Ok((count, packs, covered)) => {
-            let doubling = covered > 0 && minimum_length(count + covered) != minimum_length(count);
-            (Ok((minimum_length(count), packs)), doubling)
+/// Supported for object folders without an incremental multi-pack index: pack indexes of version 1 or 2, and at most one
+/// multi-pack index each (whose object count is read). `folders`: the repository's own, and those it borrows from; Git
+/// counts what is in them, too.
+fn inspect(folders: &[PathBuf], ids: Format) -> (AbbreviationInfo, bool) {
+    let mut packs = Vec::new();
+    let (mut count, mut covered) = (0, 0);
+    for objects in folders {
+        match inspect_counts(objects, ids, &mut packs) {
+            Ok((in_it, twice)) => {
+                count += in_it;
+                covered += twice;
+            }
+            Err(decline) => return (Err(decline), false),
         }
-        Err(decline) => (Err(decline), false),
     }
+    let doubling = covered > 0 && minimum_length(count + covered) != minimum_length(count);
+    (Ok((minimum_length(count), Arc::new(packs))), doubling)
 }
 
-/// The count, the pack indexes, and the most objects Git could count a second time (those of the packs a multi-pack
-/// index covers).
-fn inspect_counts(common_directory: &Path, ids: Format) -> Result<(i64, Arc<Vec<PathBuf>>, i64), Decline> {
-    let objects = common_directory.join("objects");
+/// The count of one object folder, and the most objects Git could count a second time (those of the packs a multi-pack
+/// index covers). The pack indexes are added to `packs`.
+fn inspect_counts(objects: &Path, ids: Format, packs: &mut Vec<PathBuf>) -> Result<(i64, i64), Decline> {
     let pack = objects.join("pack");
-    if objects.join("info").join("alternates").exists() {
-        return Err(Decline::new(
-            "the repository borrows objects from another repository (alternates), whose objects the abbreviations would have to count",
-        ));
-    }
     if pack.join("multi-pack-index.d").exists() {
         return Err(Decline::new("the repository has an incremental multi-pack index, which is not read"));
     }
     let mut count: i64 = 0;
-    let mut packs = Vec::new();
     let mut in_multi_pack_index: Vec<String> = Vec::new();
     let mut midx_objects: i64 = 0;
     let mut covered: i64 = 0;
@@ -301,7 +302,7 @@ fn inspect_counts(common_directory: &Path, ids: Format) -> Result<(i64, Arc<Vec<
         }
     }
     let covered = if in_multi_pack_index.is_empty() { 0 } else { covered.max(midx_objects) };
-    Ok((count, Arc::new(packs), covered))
+    Ok((count, covered))
 }
 
 /// A multi-pack index: the number of objects it lists and the names of the pack indexes it covers (None: not the
@@ -429,8 +430,10 @@ pub(crate) fn abbreviate(common_directory: &Path, packs: &[PathBuf], id: Oid, mi
     }
     let mut id = id.to_string();
     let (folder, rest) = id.split_at(2);
-    let loose = full_path(common_directory.join("objects").join(folder));
-    if loose.is_dir() {
+    for loose in object_folders(common_directory).iter().map(|objects| full_path(objects.join(folder))) {
+        if !loose.is_dir() {
+            continue;
+        }
         for file in std::fs::read_dir(&loose).ok()?.filter_map(|e| e.ok()) {
             let name = file.file_name().to_string_lossy().to_string();
             if name.len() != ids.loose_name_len()

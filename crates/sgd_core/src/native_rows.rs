@@ -9,6 +9,7 @@ use std::path::Path;
 
 use git2::{Delta, DiffOptions, Oid, Repository, Status};
 
+use crate::cache_tree::{Node, Nodes};
 use crate::index::{IndexEntry, IndexFile};
 use crate::native_incremental::Scope;
 use crate::process::{Decline, OrDecline};
@@ -180,13 +181,35 @@ pub(crate) fn additions_left_out(
     Ok(rows)
 }
 
+/// Whether the comparison of HEAD's tree with the index may skip the folders whose tree the index remembers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Trees {
+    /// For what is shown, as `git status` does it (gitformat-index, "Cache tree"). When another program has written a wrong one,
+    /// what is staged in that folder is not seen, by Git neither.
+    Remembered,
+    /// For what decides about a write: each folder is compared.
+    Read,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many trees of HEAD the comparisons of this thread have read.
+    pub(crate) static TREES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn note_a_tree() {
+    #[cfg(test)]
+    TREES_READ.set(TREES_READ.get() + 1);
+}
+
 /// Everything that differs between HEAD's tree and the index. None when a name is not text.
 pub(crate) fn staged(
     repo: &Repository,
     index: &IndexFile,
     tip: Option<Oid>,
+    trees: Trees,
 ) -> Result<Option<BTreeMap<String, Staged>>, Decline> {
-    if let Some(found) = compared(repo, index, tip)? {
+    if let Some(found) = compared(repo, index, tip, trees)? {
         return Ok(Some(found.into_iter().collect()));
     }
     let diff = index_against_head(repo, tip)?;
@@ -208,6 +231,7 @@ pub(crate) fn compared(
     repo: &Repository,
     index: &IndexFile,
     tip: Option<Oid>,
+    trees: Trees,
 ) -> Result<Option<Vec<(String, Staged)>>, Decline> {
     // (what libgit2 finds when it reads the file)
     if !index.is_whole {
@@ -228,7 +252,16 @@ pub(crate) fn compared(
         /// The next entry of the tree, and the end of the folder's entries in the index.
         next: usize,
         end: usize,
+        /// What the index remembers of it, and how many of its folders were met.
+        node: Option<Node<'a>>,
+        folders: usize,
     }
+    let nodes = if trees == Trees::Remembered { index.remembered_trees() } else { None };
+    // Only for a folder whose number of entries is the one the index has there. The root itself is always read: Git compares when
+    // a root is remembered without its folders (`native_wrong_tree_cache`), and its own tree is only one.
+    let is_remembered = |node: Node<'_>, tree: Oid, from: usize, to: usize| {
+        usize::try_from(node.entries()).is_ok_and(|count| count == to - from) && node.id() == tree.as_bytes()
+    };
     let mut found: Vec<(String, Staged)> = Vec::new();
     let mut at = 0;
     let added = |entry: &IndexEntry, found: &mut Vec<(String, Staged)>| -> Result<(), Decline> {
@@ -244,7 +277,9 @@ pub(crate) fn compared(
     let mut open: Vec<Folder<'_>> = Vec::new();
     if let Some(tip) = tip {
         let tree = repo.find_commit(tip).and_then(|c| c.tree()).or_decline("HEAD's tree cannot be read")?;
-        open.push(Folder { tree, path: String::new(), next: 0, end: entries.len() });
+        note_a_tree();
+        let node = nodes.as_ref().map(Nodes::root);
+        open.push(Folder { tree, path: String::new(), next: 0, end: entries.len(), node, folders: 0 });
     }
     while let Some(folder) = open.last_mut() {
         let Some(item) = folder.tree.get(folder.next) else {
@@ -288,9 +323,16 @@ pub(crate) fn compared(
                 true => at + entries[at..folder.end].partition_point(|entry| entry.path.starts_with(&path)),
                 false => at,
             };
+            let node = folder.node.and_then(|node| node.child(name.as_bytes(), folder.folders));
+            folder.folders += 1;
+            if there && node.is_some_and(|node| is_remembered(node, item.id(), at, end)) {
+                at = end;
+                continue;
+            }
             let tree = repo.find_tree(item.id()).or_decline(failed)?;
+            note_a_tree();
             drop(item);
-            open.push(Folder { tree, path, next: 0, end });
+            open.push(Folder { tree, path, next: 0, end, node, folders: 0 });
             continue;
         }
         let old = item.id();
@@ -553,6 +595,7 @@ mod against_head_tests {
             seed % below
         };
         let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+        let mut read_with = [0, 0];
         for ids in [Format::Sha1, Format::Sha256] {
             let repo = Repository::init(top.join(format!("{ids:?}"))).unwrap();
             repo.set_empty_object_format(ids.to_git2()).unwrap();
@@ -606,7 +649,9 @@ mod against_head_tests {
                 let show = |found: Vec<(String, Staged)>| -> Vec<String> {
                     found.iter().map(|(path, s)| format!("{path} {:?} {} {}", s.how, s.old, s.new)).collect()
                 };
-                let ours = compared(&repo, &read, tip).unwrap().unwrap();
+                let before = TREES_READ.get();
+                let ours = compared(&repo, &read, tip, Trees::Read).unwrap().unwrap();
+                read_with[0] += TREES_READ.get() - before;
                 let head = tip.map(|tip| repo.find_commit(tip).unwrap().tree().unwrap());
                 for (path, staged) in &ours {
                     let there = head.as_ref().and_then(|tree| tree.get_path(Path::new(path)).ok());
@@ -623,9 +668,28 @@ mod against_head_tests {
                     theirs.push((path, Staged { how: delta.status(), old: old.id(), new: new.id(), old_mode: None }));
                 }
                 assert_eq!(ours, show(theirs), "{ids:?}, round {round}");
+
+                // the same entries, and the index remembers all their trees, or not those of the entries that were put anew
+                let mut kept = ids.open_index(&file).unwrap();
+                kept.write_tree_to(&repo).unwrap();
+                if round % 3 != 0 {
+                    let entries: Vec<_> = kept.iter().skip(round % 4).step_by(5).collect();
+                    for entry in entries {
+                        kept.remove(Path::new(std::str::from_utf8(&entry.path).unwrap()), 0).unwrap();
+                        kept.add(&entry).unwrap();
+                    }
+                }
+                kept.write().unwrap();
+                let read = crate::index::read_index(&file, ids).unwrap();
+                assert!(read.remembered_trees().is_some(), "{ids:?}, round {round}");
+                let before = TREES_READ.get();
+                let remembered = compared(&repo, &read, tip, Trees::Remembered).unwrap().unwrap();
+                read_with[1] += TREES_READ.get() - before;
+                assert_eq!(show(remembered), ours, "{ids:?}, round {round}, with the trees");
             }
         }
         assert!(kinds.len() == 4 && kinds.values().all(|n| *n > 100), "{kinds:?}");
+        assert!(read_with[1] < read_with[0], "trees of HEAD that were read: {read_with:?}");
         let _ = std::fs::remove_dir_all(&top);
     }
 
@@ -661,13 +725,16 @@ mod against_head_tests {
             }
             std::fs::write(&file, &bytes).unwrap();
             let read = crate::index::read_index(&file, Format::Sha1).unwrap();
-            assert_eq!(compared(&repo, &read, None).is_ok(), readable, "{what}");
+            for trees in [Trees::Read, Trees::Remembered] {
+                assert_eq!(compared(&repo, &read, None, trees).is_ok(), readable, "{what}");
+            }
         }
         let mut bytes = whole.clone();
         let sum = bytes.len() - 20;
         bytes[sum..].fill(0);
         std::fs::write(&file, &bytes).unwrap();
-        assert!(compared(&repo, &crate::index::read_index(&file, Format::Sha1).unwrap(), None).unwrap().is_some());
+        let read = crate::index::read_index(&file, Format::Sha1).unwrap();
+        assert!(compared(&repo, &read, None, Trees::Read).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&top);
     }
 }

@@ -43,16 +43,13 @@ pub(crate) struct Compared {
 }
 
 /// The folder that `address` names, and what it is called in a message. A relative one begins at the top of the working
-/// folder, as for a fetch and a push.
+/// folder, as for a fetch and a push, and the repository there is the one these find.
 pub(crate) fn of_address(git: &Git, repo: &Repository, config: &Config, address: &str) -> Result<(PathBuf, String)> {
     crate::network_policy::check_protocol_allowed(git, config, address)?;
     let path = crate::network_policy::local_path(address).expect("the address of a folder");
     let path = crate::paths::full_path(repo.workdir().unwrap_or(repo.path()).join(path));
-    // (an address can hold a password, which would be in the name of the folder)
-    let shown = match crate::config_value::shown_address(address) {
-        shown if shown != address => shown,
-        _ => path.display().to_string(),
-    };
+    let path = crate::network_policy::repository_folder(path);
+    let shown = crate::network_policy::shown_folder(address, &path);
     Ok((path, shown))
 }
 

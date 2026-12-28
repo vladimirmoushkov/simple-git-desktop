@@ -460,9 +460,12 @@ pub(crate) fn branch_list(
     location: &RepositoryLocation,
     tips: Vec<BranchTip>,
 ) -> Vec<HistoryBranch> {
-    // The status of a bare repository names no branch. There the one HEAD points to is the tip that the list of
-    // worktrees puts in the repository's own folder.
-    let bare_head = (location.is_bare && status.branch.is_none()).then(|| {
+    // The status of a bare repository names no branch, and where the disk takes `topic` and `Topic` for one name, the
+    // status names the branch as HEAD spells it. There the checked-out one is the tip that the list of worktrees puts in
+    // this checkout's folder.
+    let named = |name: &String| tips.iter().any(|tip| !tip.is_remote && tip.name == *name);
+    let ask_worktrees = status.branch.as_ref().map_or(location.is_bare, |name| !named(name));
+    let checked_out = ask_worktrees.then(|| {
         let mut folder = location.command_directory().as_path();
         if folder.file_name().is_some_and(|name| name == ".git") {
             folder = folder.parent().unwrap_or(folder);
@@ -473,7 +476,7 @@ pub(crate) fn branch_list(
         };
         tips.iter().find(own).map(|tip| tip.name.clone())
     });
-    let current = status.branch.clone().or(bare_head.flatten());
+    let current = checked_out.flatten().or_else(|| status.branch.clone());
     let mut items: Vec<HistoryBranch> = Vec::with_capacity(tips.len() + 1);
     if current.is_none()
         && let Some(detached) = &status.head

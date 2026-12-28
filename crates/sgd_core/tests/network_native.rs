@@ -251,6 +251,225 @@ fn a_folder_that_looks_like_an_address_for_ssh_is_a_folder() {
     assert!(failures.is_empty(), "{}\n{}", failures.len(), failures.join("\n"));
 }
 
+/// A remote that is a folder on this computer and is gone, or holds no repository: the engine says it as Git does, with the
+/// name of the folder, and looks for no server (libgit2 takes `C:/gone` for a server named `C` on Windows).
+#[test]
+fn a_folder_that_is_gone_is_said_in_gits_words() {
+    let sandbox = Sandbox::new("native_folder_that_is_gone");
+    let work = sandbox.init("work");
+    sandbox.write(&work, "a.txt", "a\n");
+    sandbox.commit(&work, "one");
+    std::fs::create_dir_all(sandbox.path(&["plain"])).unwrap();
+    sandbox.write(&sandbox.root, "plain/a.txt", "a\n");
+    std::fs::create_dir_all(sandbox.path(&["empty"])).unwrap();
+    std::fs::write(sandbox.path(&["file"]), "text\n").unwrap();
+    let place = |name: &str| path_text(&sandbox.path(&[name]));
+    let as_url = |name: &str| format!("file:///{}", place(name).replace('\\', "/").trim_start_matches('/'));
+    run(&work, &["remote", "add", "origin", "x"]);
+    run(&work, &["config", "branch.main.remote", "origin"]);
+    run(&work, &["config", "branch.main.merge", "refs/heads/main"]);
+    let git = native();
+    let mut rows = vec![
+        (place("gone"), "gone"),
+        ("../gone".to_string(), "gone"),
+        (as_url("gone"), "gone"),
+        (place("plain"), "plain"),
+        (as_url("plain"), "plain"),
+        (place("empty"), "empty"),
+        (place("file"), "file"),
+    ];
+    if !cfg!(windows) {
+        rows.push((place("ann@host.invalid:gone"), "ann@host.invalid:gone"));
+    }
+    for (address, name) in rows {
+        run(&work, &["config", "remote.origin.url", &address]);
+        let location = git.open(&work).unwrap();
+        let target = sandbox.path(&["cloned"]);
+        for (command, answer) in [
+            (&["fetch", "origin"][..], git.fetch(&location, &Cancel::new(), None).map(drop)),
+            (&["ls-remote", "origin"], git.check_remote(&location, "origin", &Cancel::new(), None)),
+            (&["push", "origin", "main"], git.push(&location, "main", None, None).map(drop)),
+            (&["pull", "origin", "main"], git.pull(&location, None).map(drop)),
+            (
+                &["clone", &address, "../theirs"],
+                git.clone_repository(&address, &target, &Cancel::new(), None).map(drop),
+            ),
+        ] {
+            let case = format!("{address}, {}", command[0]);
+            let theirs = common::command().current_dir(&work).args(command).output().unwrap();
+            let theirs = String::from_utf8_lossy(&theirs.stderr).into_owned();
+            let said = format!("{:#}", answer.expect_err(&case));
+            // (Git's clone of a path has words of its own, and it takes a file for one that names the folder of a repository)
+            let gits = "does not appear to be a git repository";
+            assert!(theirs.contains(gits) || command[0] == "clone" || name == "file", "{case}: {theirs}");
+            let words = if name == "file" { "is a file. Name the folder of the repository instead." } else { gits };
+            assert!(said.contains(words) && said.contains(name), "{case}: {said}");
+            assert!(!target.exists(), "{case}");
+        }
+    }
+}
+
+/// Which folder a local address leads to, beside Git: `x` where only `x.git` is there, both, a `.git` that is a file. Every
+/// repository has a branch with its own name, so the references say which one answered, and a push which one was written.
+#[test]
+fn a_local_address_leads_to_the_repository_git_finds() {
+    let sandbox = Sandbox::new("native_folder_git_finds");
+    let bare = |at: &Path, name: &str| {
+        run(&sandbox.root, &["init", "--quiet", "--bare", "--initial-branch", name, at.to_str().unwrap()]);
+        let seed = sandbox.path(&["seed"]);
+        run(&seed, &["push", "--quiet", at.to_str().unwrap(), &format!("main:refs/heads/{name}")]);
+    };
+    let with_files = |at: &Path, name: &str| {
+        run(&sandbox.root, &["init", "--quiet", "--initial-branch", name, at.to_str().unwrap()]);
+        run(at, &["fetch", "--quiet", sandbox.path(&["seed"]).to_str().unwrap(), "main"]);
+        run(at, &["reset", "--quiet", "--hard", "FETCH_HEAD"]);
+    };
+    let seed = sandbox.init("seed");
+    sandbox.write(&seed, "a.txt", "a\n");
+    sandbox.commit(&seed, "one");
+    type Build<'a> = &'a dyn Fn(&Path);
+    // (the shape, how it is made in a folder of its own, and the addresses that are asked)
+    let shapes: [(&str, Build<'_>, &[&str]); 9] = [
+        ("bare .git", &|at| bare(&at.join("x y.git"), "longer"), &["x y", "x y/", "x y/.git", "x y.git"]),
+        ("files .git", &|at| with_files(&at.join("x y.git"), "longer"), &["x y", "x y.git"]),
+        (
+            "plain and bare .git",
+            &|at| {
+                std::fs::create_dir_all(at.join("x y")).unwrap();
+                std::fs::write(at.join("x y/f"), "f").unwrap();
+                bare(&at.join("x y.git"), "longer");
+            },
+            &["x y", "x y/"],
+        ),
+        (
+            "two bare",
+            &|at| {
+                bare(&at.join("x y"), "shorter");
+                bare(&at.join("x y.git"), "longer");
+            },
+            &["x y", "x y.git"],
+        ),
+        (
+            "files and bare .git",
+            &|at| {
+                with_files(&at.join("x y"), "shorter");
+                bare(&at.join("x y.git"), "longer");
+            },
+            &["x y", "x y/.git"],
+        ),
+        (
+            "a file and bare .git",
+            &|at| {
+                std::fs::write(at.join("x y"), "text\n").unwrap();
+                bare(&at.join("x y.git"), "longer");
+            },
+            &["x y"],
+        ),
+        ("twice .git", &|at| bare(&at.join("x y.git.git"), "longest"), &["x y", "x y.git"]),
+        (
+            "a .git that is linked to one with files",
+            &|at| {
+                with_files(&at.join("real"), "real");
+                std::fs::create_dir_all(at.join("x y")).unwrap();
+                std::fs::write(at.join("x y/.git"), "gitdir: ../real/.git\n").unwrap();
+            },
+            &["x y", "x y/.git"],
+        ),
+        (
+            "a linked worktree",
+            &|at| {
+                with_files(&at.join("real"), "real");
+                run(&at.join("real"), &["worktree", "add", "--quiet", "-b", "linked", "../x y"]);
+            },
+            &["x y", "x y/.git"],
+        ),
+    ];
+    let git = native();
+    let cancel = Cancel::new();
+    let refs = |at: &Path| run(at, &["for-each-ref", "--format=%(refname) %(objectname)"]);
+    let (mut found, mut refused) = (0, 0);
+    for (number, (shape, build, asks)) in shapes.into_iter().enumerate() {
+        let has_files = shape.contains("files") || shape.contains("linked");
+        // (a side for Git and one for the engine)
+        let sides = ["theirs", "ours"].map(|side| {
+            let at = sandbox.path(&[&format!("{number}"), side, "there"]);
+            std::fs::create_dir_all(&at).unwrap();
+            build(&at);
+            let work = at.with_file_name("work");
+            with_files(&work, "main");
+            (at, work)
+        });
+        let [their_work, our_work] = [&sides[0].1, &sides[1].1];
+        for (at, ask) in asks.iter().enumerate() {
+            for form in ["path", "url", "relative"] {
+                if form == "relative" && at > 0 {
+                    continue;
+                }
+                let case = format!("{shape}, {ask}, {form}");
+                // (a remote of its own each time)
+                let remote = format!("{form}-{at}");
+                let [their_address, our_address] = sides.each_ref().map(|(there, work)| {
+                    let whole = path_text(&there.join(ask));
+                    let address = match form {
+                        "relative" => format!("../there/{ask}"),
+                        "url" => format!("file:///{}", whole.trim_start_matches('/').replace(' ', "%20")),
+                        _ => whole,
+                    };
+                    run(work, &["remote", "add", &remote, &address]);
+                    run(work, &["config", "branch.main.remote", &remote]);
+                    run(work, &["config", "branch.main.merge", "refs/heads/main"]);
+                    address
+                });
+                let runs = |command: &[&str]| {
+                    common::command().current_dir(their_work).args(command).output().unwrap().status.success()
+                };
+                let location = git.open(our_work).unwrap();
+                let theirs = runs(&["fetch", "--quiet", &remote]);
+                let ours = git.fetch(&location, &cancel, None);
+                assert_eq!(ours.is_ok(), theirs, "{case}: {ours:?}");
+                let checked = git.check_remote(&location, &remote, &cancel, None);
+                assert_eq!(checked.is_ok(), theirs, "{case}: {checked:?}");
+                let pushed = git.push(&location, "main", None, None).map(drop).map_err(|error| format!("{error:#}"));
+                if has_files {
+                    // (a push into a repository with files is refused, by the name of the folder that was found)
+                    let said = pushed.expect_err(&case);
+                    assert!(
+                        said.contains("is a repository with a working tree") && said.contains("x y"),
+                        "{case}: {said}"
+                    );
+                } else {
+                    assert_eq!(pushed.is_ok(), runs(&["push", "--quiet", &remote, "main"]), "{case}: {pushed:?}");
+                }
+                assert_eq!(refs(our_work), refs(their_work), "{case}");
+                found += usize::from(theirs);
+                refused += usize::from(!theirs);
+                // (Git's clone of a path is stricter where a slash ends it, and passes over a file of that name)
+                if form == "relative" || form == "path" && (ask.ends_with('/') || shape == "a file and bare .git") {
+                    continue;
+                }
+                let into = [their_work, our_work].map(|work| work.with_file_name(format!("cloned-{remote}")));
+                let theirs = runs(&["clone", "--quiet", &their_address, into[0].to_str().unwrap()]);
+                let ours = git.clone_repository(&our_address, &into[1], &cancel, None);
+                assert_eq!(ours.is_ok(), theirs, "{case}: {:?}", ours.err());
+                if theirs {
+                    assert_eq!(refs(&into[1]), refs(&into[0]), "{case}");
+                    let kept = run(&into[1], &["config", "remote.origin.url"]);
+                    assert_eq!(kept.trim(), our_address, "{case}: the address as it was typed");
+                }
+            }
+        }
+        // (which one the pushes went to)
+        for name in ["x y", "x y.git", "x y.git.git", "real"] {
+            let [theirs, ours] = sides.each_ref().map(|(there, _)| there.join(name));
+            if theirs.join("HEAD").exists() || theirs.join(".git").exists() {
+                assert_eq!(refs(&ours), refs(&theirs), "{shape}, {name}");
+            }
+        }
+    }
+    println!("{found} found, {refused} refused");
+    assert!(found > 35 && refused >= 6, "{found}, {refused}");
+}
+
 #[test]
 fn a_native_fetch_gives_the_references_git_gives() {
     let sandbox = Sandbox::new("a_native_fetch_gives_the_references_git_gives");
@@ -587,7 +806,7 @@ fn a_push_into_a_repository_that_would_run_something_is_refused() {
     let error = push(&non_bare).unwrap_err();
     assert!(network_refused(&error).is_some_and(|refusal| refusal.setting == "local push"), "{error}");
 
-    // hooks (a .sample file is not a hook), and receive.* settings
+    // hooks (a .sample file is not a hook), and settings that ask for more than is done here
     let hooked = sandbox.path(&["hooked.git"]);
     run(&sandbox.root, &["clone", "--quiet", "--bare", remote.to_str().unwrap(), hooked.to_str().unwrap()]);
     let hook = hooked.join("hooks").join("pre-receive");
@@ -596,9 +815,9 @@ fn a_push_into_a_repository_that_would_run_something_is_refused() {
     assert!(network_refused(&error).is_some_and(|refusal| refusal.setting == "hooks/pre-receive"), "{error}");
     std::fs::remove_file(&hook).unwrap();
     std::fs::write(hooked.join("hooks").join("pre-receive.sample"), "#!/bin/sh\n").unwrap();
-    run(&hooked, &["config", "receive.denyNonFastForwards", "true"]);
+    run(&hooked, &["config", "receive.fsckObjects", "true"]);
     let error = push(&hooked).unwrap_err();
-    assert!(network_refused(&error).is_some_and(|refusal| refusal.setting == "receive.denynonfastforwards"), "{error}");
+    assert!(network_refused(&error).is_some_and(|refusal| refusal.setting == "receive.fsckObjects"), "{error}");
 
     // a plain bare repository is fine
     let plain = sandbox.path(&["plain.git"]);

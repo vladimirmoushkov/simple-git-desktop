@@ -49,10 +49,13 @@ fn in_progress(dir: &std::path::Path) -> Option<String> {
 
 #[test]
 fn what_stays_of_a_finished_merge_is_named_and_abort_keeps_the_merge() {
-    for (held, shows) in [(&["MERGE_HEAD"] as &[&str], true), (&["MERGE_MSG"], false), (&["MERGE_MODE"], false)] {
+    let cases: [(&[&str], bool); 4] =
+        [(&["MERGE_HEAD"], true), (&["MERGE_MSG"], false), (&["MERGE_MODE"], false), (&["MERGE_RR"], false)];
+    for (held, shows) in cases {
         let case = format!("{held:?}");
         let (_sandbox, dir) = repository("state_files_merge", true);
         let (git, place, cancel) = (native_dated(T0 + 900), location(&dir), Cancel::new());
+        git_ok(&dir, &["config", "rerere.enabled", "true"]);
         git_try(&dir, &["merge", "side"]);
         write(&dir, "a.txt", "both\n");
         git_ok(&dir, &["add", "a.txt"]);
@@ -66,6 +69,7 @@ fn what_stays_of_a_finished_merge_is_named_and_abort_keeps_the_merge() {
         assert_eq!(git_ok(&dir, &["rev-list", "--count", "--merges", "main"]).trim(), "1", "{case}");
         assert_eq!(in_progress(&dir).is_some(), shows, "{case}");
         assert_eq!(notes.contains("still shows as in progress"), shows, "{case}: {notes}");
+        assert_eq!(notes.contains("run `git rerere clear` in a terminal"), held == ["MERGE_RR"], "{case}: {notes}");
         if shows {
             write(&dir, "b.txt", "mine since\n");
             let lost = git.count_lost_with_merge(&place).unwrap();

@@ -27,7 +27,7 @@ use super::dialogs::{
     SshQuestionDialog, UnknownHostDialog, WindowsAccountDialog,
 };
 use super::engine::SignInEngine;
-use super::request::{CredentialsPrompt, SignInAnswer, SignInRequest};
+use super::request::{CredentialsPlace, CredentialsPrompt, SignInAnswer, SignInRequest};
 use crate::dialogs::{Completion, DialogModel, DialogService};
 use crate::platform::OsFamily;
 use crate::settings::SettingsStore;
@@ -47,6 +47,23 @@ impl std::fmt::Display for CheckoutChanged {
 }
 
 impl std::error::Error for CheckoutChanged {}
+
+/// A typed sign-in that waits for the end of the operation.
+struct Pending {
+    prompt: CredentialsPrompt,
+    username: String,
+    save: bool,
+    only_here: bool,
+}
+
+impl Pending {
+    /// Whether `prompt` asks about the same server, for the same repository where the sign-in can be kept for one.
+    fn is_about(&self, prompt: &CredentialsPrompt) -> bool {
+        let server = |url: &str| sgd_core::origin_of(url).unwrap_or_else(|| url.to_string());
+        server(&self.prompt.url) == server(&prompt.url)
+            && self.prompt.extras.place.repository() == prompt.extras.place.repository()
+    }
+}
 
 /// What the person did with a dialog.
 enum Asked {
@@ -94,15 +111,34 @@ impl SignInFlow {
         cx: &mut AsyncApp,
         mut attempt: impl AsyncFnMut(&mut AsyncApp) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        // the answers that wait for the end of the operation: whatever ends it, the engine hears of each. One operation can
+        // ask about several servers, such as that of its large files beside the remote's.
+        let mut answered: Vec<Pending> = Vec::new();
+        let result = self.ask_until(&mut answered, cancel, still_valid, cx, &mut attempt).await;
+        for pending in answered {
+            let stopped = result.as_ref().is_err_and(|error| is_cancelled(error) || error.is::<CheckoutChanged>());
+            let strict = pending.only_here || pending.prompt.reason.is_for_another_account();
+            let warning = self.keep_accepted(pending, result.is_ok(), cx).await;
+            // (whoever cancels is not told that a sign-in of the usual kind was not saved)
+            if let Some(warning) = warning.filter(|_| !stopped || strict) {
+                self.warnings.borrow_mut().push(warning);
+            }
+        }
+        result
+    }
+
+    async fn ask_until<T>(
+        &self,
+        answered: &mut Vec<Pending>,
+        cancel: &Cancel,
+        still_valid: &dyn Fn(&mut AsyncApp) -> bool,
+        cx: &mut AsyncApp,
+        attempt: &mut impl AsyncFnMut(&mut AsyncApp) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         let mut prompts = 0;
-        // (address, user name) of the sign-in to save once the server accepted it
-        let mut to_save: Option<(String, String)> = None;
         loop {
             let error = match attempt(cx).await {
-                Ok(value) => {
-                    self.keep_accepted(to_save.take(), true, cx).await;
-                    return Ok(value);
-                }
+                Ok(value) => return Ok(value),
                 Err(error) => error,
             };
             if is_cancelled(&error) {
@@ -117,7 +153,6 @@ impl SignInFlow {
                 // The operation failed for another reason (a refused push, a 500, a lost connection). The person's tick
                 // is honoured only if the server answered a request that carried the sign-in with a success before
                 // that (a refused push is such a case); the engine says if it had not.
-                self.keep_accepted(to_save.take(), false, cx).await;
                 return Err(error);
             };
             if prompts >= MAX_PROMPTS {
@@ -127,6 +162,17 @@ impl SignInFlow {
             match self.ask(&request, cx).await {
                 Asked::Informed => return Err(error),
                 Asked::Dismissed => {
+                    // After a 404 or a 403 the person must be able to correct the address: the failure is told, and
+                    // nothing counts as cancelled.
+                    if let SignInRequest::Credentials(prompt) = &request
+                        && let Some(failure) = &prompt.extras.failure
+                        && !cancel.is_cancelled()
+                    {
+                        return Err(anyhow::Error::new(sgd_core::GitError {
+                            message: failure.clone(),
+                            exit_code: 128,
+                        }));
+                    }
                     cancel.cancel();
                     return Err(anyhow::Error::new(sgd_core::Cancelled));
                 }
@@ -150,10 +196,23 @@ impl SignInFlow {
                         }
                         _ => request.clone(),
                     };
-                    if let (SignInRequest::Credentials(prompt), SignInAnswer::Credentials { username, save, .. }) =
-                        (&request, &answer)
+                    if let (
+                        SignInRequest::Credentials(prompt),
+                        SignInAnswer::Credentials { username, save, only_here, .. },
+                    ) = (&request, &answer)
                     {
-                        to_save = save.then(|| (prompt.url.clone(), username.clone()));
+                        // a new answer about the same thing takes the place of the one before, which opened nothing
+                        if let Some(at) = answered.iter().position(|before| before.is_about(prompt)) {
+                            let before = answered.remove(at);
+                            self.keep_accepted(before, false, cx).await;
+                        }
+                        let kept = *save || prompt.extras.place != CredentialsPlace::Server;
+                        answered.extend(kept.then(|| Pending {
+                            prompt: prompt.clone(),
+                            username: username.clone(),
+                            save: *save,
+                            only_here: *only_here,
+                        }));
                     }
                     let (engine, applied_request) = (self.engine.clone(), request.clone());
                     let applied = cx
@@ -171,22 +230,19 @@ impl SignInFlow {
         }
     }
 
-    /// Saves a sign-in the server accepted, if the person asked for that. A save that did not work is a notice.
-    async fn keep_accepted(&self, pending: Option<(String, String)>, operation_succeeded: bool, cx: &mut AsyncApp) {
-        let Some((url, username)) = pending else { return };
+    /// Ends a typed sign-in: saves one the server accepted, if the person asked for that. Gives what is to be said about
+    /// it (a save that did not work is a notice, never a failed operation).
+    async fn keep_accepted(&self, pending: Pending, operation_succeeded: bool, cx: &mut AsyncApp) -> Option<String> {
         let engine = self.engine.clone();
         let saved = cx
             .background_executor()
-            .spawn(crate::threading::guarded(async move { engine.save_accepted(&url, &username, operation_succeeded) }))
+            .spawn(crate::threading::guarded(async move {
+                engine.save_accepted(&pending.prompt, &pending.username, pending.save, operation_succeeded)
+            }))
             .await;
-        match saved {
-            Ok(None) => {}
-            Ok(Some(notice)) => self.warnings.borrow_mut().push(notice),
-            Err(error) => self
-                .warnings
-                .borrow_mut()
-                .push(format!("The sign-in could not be saved ({error}). It is kept until the app closes.")),
-        }
+        saved.unwrap_or_else(|error| {
+            Some(format!("The sign-in could not be saved ({error}). It is kept until the app closes."))
+        })
     }
 
     /// Keeps the decisions that outlive the session: the servers approved for the Windows account (by origin) and the
@@ -234,8 +290,9 @@ impl SignInFlow {
         if !show(&dialogs, &dialog, cx).await {
             return Asked::Dismissed;
         }
-        let (username, secret, save) = dialog.update(cx, |dialog, _| dialog.take_answer());
-        Asked::Answer(SignInAnswer::Credentials { username, secret, save })
+        let (only_here, (username, secret, save)) =
+            dialog.update(cx, |dialog, _| (dialog.only_here(), dialog.take_answer()));
+        Asked::Answer(SignInAnswer::Credentials { username, secret, save, only_here })
     }
 
     async fn ask(&self, request: &SignInRequest, cx: &mut AsyncApp) -> Asked {

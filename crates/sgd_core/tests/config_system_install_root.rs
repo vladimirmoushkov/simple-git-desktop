@@ -30,6 +30,9 @@ fn the_system_file_of_a_git_for_windows_install_is_read_without_any_search() {
     std::thread::sleep(std::time::Duration::from_millis(50));
     std::fs::write(repo.join("text.txt"), b"one\r\ntwo\r\n").unwrap();
 
+    // Something both sides must list: without it they would compare nothing.
+    sandbox.write(&repo, "note.md", "not tracked\n");
+
     // A per-user install (the second standard place); the machine-wide place holds nothing.
     let program_files = sandbox.path(&["ProgramFiles"]);
     let local = sandbox.path(&["Local"]);
@@ -47,12 +50,10 @@ fn the_system_file_of_a_git_for_windows_install_is_read_without_any_search() {
     assert_eq!(roots, vec![local.join("Programs").join("Git")]);
     let location = native.open(&repo).expect("open");
     let ours = summary(&native.status(&location).expect("native status"));
-    let oracle = Git::with_environment(
-        common::git_executable(),
-        [("GIT_CONFIG_SYSTEM".to_string(), system_file.display().to_string())],
-    );
-    let theirs = summary(&oracle.status_command(&location).expect("oracle status"));
-    assert_eq!(theirs, Vec::<String>::new(), "Git with the install's file sees no change");
+    let file = system_file.display().to_string();
+    let set = [("GIT_CONFIG_SYSTEM", file.as_str()), ("GIT_CONFIG_NOSYSTEM", "0")];
+    let theirs = summary(&common::oracle::status_in(&repo, &set, true).expect("oracle status"));
+    assert_eq!(theirs, ["?? note.md"], "Git with the install's file sees the CRLF file as unchanged");
     assert_eq!(ours, theirs);
     assert!(native.cli_attempts().is_empty());
 }

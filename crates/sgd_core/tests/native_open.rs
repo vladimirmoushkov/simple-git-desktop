@@ -332,7 +332,7 @@ fn a_repository_with_sha256_object_names_opens() {
         "this Git cannot make a sha256 repository (git init --object-format=sha256); the app needs Git 2.36+"
     );
     let location = native().open(&repo).unwrap();
-    assert_eq!(location, crate::common::git().open(&repo).unwrap());
+    assert_eq!(Some(location), crate::common::oracle::location(&repo, &[]));
     // a format nobody knows is refused, not taken for one of the two
     run(&repo, &["config", "extensions.objectFormat", "sha999"]);
     assert!(native().open(&repo).is_err());
@@ -349,7 +349,7 @@ fn a_reftable_repository_is_opened_and_another_store_is_not_guessed() {
     sandbox.write(&repo, "a.txt", "one\n");
     sandbox.commit(&repo, "first");
     let location = native().open(&repo).unwrap();
-    assert_eq!(location, crate::common::git().open(&repo).unwrap());
+    assert_eq!(Some(location), crate::common::oracle::location(&repo, &[]));
     let config = repo.join(".git").join("config");
     let good = std::fs::read_to_string(&config).unwrap();
     let elsewhere =
@@ -523,7 +523,7 @@ fn a_held_index_lock_does_not_keep_a_checkout_from_opening_or_reading() {
     let git = native();
     let location = git.open(&repo).expect("open while the lock is held");
     let held = git.status(&location).expect("a held lock is not 'not supported'");
-    let expected = summary(&common::git().status_command(&location).expect("Git's own status"));
+    let expected = summary(&common::oracle::workspace_status(&repo).expect("Git's own status"));
     assert_eq!(summary(&held), expected);
     assert_eq!(expected, [".M a.txt", "?? new.txt"].map(String::from));
     // It goes away: the next read is the same, nothing to recover from.

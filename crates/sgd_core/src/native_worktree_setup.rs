@@ -35,7 +35,12 @@ impl TakenOver {
         let is_on = |key: &str| crate::config_value::flag(&config, key).map_err(|why| refused(why.to_string()));
         let has_own = is_on("extensions.worktreeconfig")? == Some(true);
         if !rules.is_off() && is_on("index.sparse")? == Some(true) {
-            return Err(refused("index.sparse is on, and a sparse index is not written here".to_string()));
+            return Err(refused(
+                "index.sparse is on, so that the new worktree would get a sparse index, one with whole folders as single \
+                 entries. In a terminal, `git config --worktree index.sparse false` and then `git update-index \
+                 --force-write-index` turn that off here. What is staged, your files and the sparse checkout stay as they are"
+                    .to_string(),
+            ));
         }
         let settings = match has_own.then(|| std::fs::read(from.path().join(SETTINGS))) {
             None => None,

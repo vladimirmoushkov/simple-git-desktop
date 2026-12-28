@@ -673,7 +673,7 @@ fn tab_reaches_the_search_box_the_commits_and_the_changed_files(cx: &mut TestApp
     };
     let in_files = |view: &mut ViewHarness| {
         let tab = view.read(|workspace, _| workspace.history_tab().clone());
-        view.cx.update(|window, cx| tab.read(cx).files_focused(window))
+        view.cx.update(|window, cx| tab.read(cx).files_focused(window, cx))
     };
     // Back from the commits is the search box, and forward from it the commits again.
     view.press("shift-tab");
@@ -791,4 +791,32 @@ fn a_long_branch_name_in_history_of_has_a_tooltip(cx: &mut TestAppContext) {
     view.cx.run_until_parked();
     view.settle();
     assert!(view.bounds("tooltip:text").is_some(), "no tooltip on the long name");
+}
+
+/// The message of a list without rows stands inside that list, where it is seen.
+pub(super) fn assert_seen(view: &mut ViewHarness, message: &str, panel: &str) {
+    let text = view.bounds(message).unwrap_or_else(|| panic!("{message} is not drawn"));
+    let list = view.bounds(panel).unwrap_or_else(|| panic!("{panel} is not drawn"));
+    assert!(text.top() >= list.top() && text.bottom() <= list.bottom(), "{message} at {text:?}, its list {list:?}");
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn a_search_of_history_without_a_match_says_so_where_it_is_seen(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_nomatch");
+    let dir = sandbox.repository("repo", &[("a.txt", "a\n")]);
+    let mut view = ViewHarness::open(cx, &dir);
+    view.click("tab:history");
+    view.settle();
+    assert!(view.command(sgd_workspace::commands::history_commands::SEARCH));
+    view.settle();
+    view.cx.simulate_input("zzzzqqq");
+    view.press("enter");
+    let history = view.shell.read_with(&view.cx, |shell, cx| shell.workspace().read(cx).history().clone());
+    assert!(view.wait_until(|_, cx| !history.read(cx).is_loading_commits() && history.read(cx).commits().is_empty()));
+    view.settle();
+    assert_seen(&mut view, "message:commits-state", "history:commits-panel");
+    // Nothing asks for a commit where there is none to select.
+    let shown = A11yTree::of(&mut view.cx).outline();
+    assert!(shown.contains("No commit matches"), "{shown}");
+    assert!(!shown.contains("Select a commit"), "{shown}");
 }

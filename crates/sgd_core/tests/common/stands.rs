@@ -104,7 +104,8 @@ pub fn standing(repo: &Path, checkouts: &[PathBuf]) -> String {
         for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "MERGE_MSG", "sequencer", "sgd-merging", "sgd-switching"] {
             let place = ask(checkout, &["rev-parse", "--path-format=absolute", "--git-path", name]);
             if Path::new(place.trim()).exists() {
-                text += &format!("{name}\n");
+                // (two checkouts can have one each)
+                text += &format!("{name} of {}\n", checkout.file_name().unwrap().display());
             }
         }
     }

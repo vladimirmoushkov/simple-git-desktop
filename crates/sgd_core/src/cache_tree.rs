@@ -31,6 +31,11 @@ impl<'a> Nodes<'a> {
         Node { all: &self.0, at: 0 }
     }
 
+    /// Only when they are in the order of trees.
+    pub fn has_a_folder_twice(&self) -> bool {
+        self.0.iter().any(|item| item.children.windows(2).any(|two| self.0[two[0]].name == self.0[two[1]].name))
+    }
+
     /// Puts the subfolders in the order of the index's entries and of tree objects, in which a folder's name ends with `/`.
     fn sort_as_trees(&mut self) {
         self.sort_by(|a, b| as_folder(a).cmp(as_folder(b)));

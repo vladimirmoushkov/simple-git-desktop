@@ -367,7 +367,6 @@ fn a_fetch_goes_to_the_repository_git_asks() {
 #[test]
 fn the_web_page_of_a_rewritten_remote_is_gits() {
     let built_in = native();
-    let oracle = common::git();
     let side = Side::new();
     side.configure(
         &side.work,
@@ -379,8 +378,8 @@ fn the_web_page_of_a_rewritten_remote_is_gits() {
         ],
     );
     let page = |git: &Git| git.get_remote_page_for(&git.open(&side.work).unwrap(), "origin").unwrap();
-    assert_eq!(page(&oracle), Some("https://fetch.example.com/one".to_string()));
-    assert_eq!(page(&built_in), page(&oracle));
+    // The app's rule (Git has no such command): the web page is of the first fetch address, `insteadOf` applied.
+    assert_eq!(page(&built_in), Some("https://fetch.example.com/one".to_string()));
 }
 
 #[test]
@@ -410,8 +409,8 @@ fn a_clone_goes_to_the_repository_git_asks() {
 #[test]
 fn the_prepared_rewrite_names_the_address_git_names() {
     let built_in = native();
-    let oracle = common::git();
     let mut failures = Vec::new();
+    let mut prepared = 0;
     for case in PUSH_CASES {
         let side = Side::new();
         side.configure(&side.work, case.settings);
@@ -420,12 +419,15 @@ fn the_prepared_rewrite_names_the_address_git_names() {
             git.prepare_remote_rewrite(&git.open(&side.work).unwrap(), "main", &local, &Cancel::new())
                 .map_err(|error| format!("{error:#}"))
         };
-        let (want, got) = (rewrite(&oracle), rewrite(&built_in));
-        if want != got {
+        let (want, got) = (common::oracle::rewrite(&side.work, "main", &local), rewrite(&built_in));
+        prepared += usize::from(want.is_some());
+        let refused = |said: &String| said.contains("Remote rewrite requires a single push URL.");
+        if want.as_ref() != got.as_ref().ok() || got.as_ref().is_err_and(|said| !refused(said)) {
             failures.push(format!("{}: Git {want:?}, built in {got:?}", case.name));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(prepared > 0, "no case prepares a rewrite");
 }
 
 /// The same with SHA-256 names.

@@ -28,8 +28,8 @@ fn a_global_core_worktree_is_declined_with_its_own_words_and_never_opened_elsewh
         ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
     ];
     // Git itself ignores the setting there: the checkout's own folder is the top level
-    let oracle = Git::with_environment(common::git_executable(), variables.clone());
-    let expected = oracle.open(&repo).expect("Git opens it");
+    let set: Vec<(&str, &str)> = variables.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+    let expected = common::oracle::location(&repo, &set).expect("Git opens it");
     assert!(expected.worktree_path.as_deref().is_some_and(|path| path.ends_with("repo")), "{expected:?}");
     let native = Git::native(variables);
     match native.open(&repo) {

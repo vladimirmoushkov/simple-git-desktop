@@ -130,18 +130,19 @@ fn what_is_read_under_the_working_folder_is_what_git_reads() {
     let built_in = native();
     let location = compare(&built_in, &module, "the submodule with changes");
     let ours = built_in.status(&location).expect("status under core.worktree");
-    let oracle_git = common::git();
-    let expected = oracle_git.status_command(&oracle_git.open(&module).expect("Git opens it")).expect("Git's status");
+    let expected = common::oracle::workspace_status(&module).expect("Git's status");
     assert_eq!(summary(&ours), summary(&expected));
     assert!(summary(&ours).iter().any(|line| line.ends_with("untracked.txt")), "{:?}", summary(&ours));
     assert!(!summary(&ours).iter().any(|line| line.contains("ignored-by")), "{:?}", summary(&ours));
     // The branches and the tips of the repository (they live in the Git directory, whatever the working folder is).
     let tips = built_in.list_branch_tips(&location).expect("branch tips under core.worktree");
-    let expected_tips = oracle_git.list_branch_tips(&oracle_git.open(&module).unwrap()).expect("Git's tips");
+    let expected_tips = common::oracle::branch_tips(&module);
+    assert!(!expected_tips.is_empty(), "Git lists the submodule's branches");
     assert_eq!(format!("{tips:?}"), format!("{expected_tips:?}"));
     // The superproject sees the submodule as a changed entry, as it did before.
     let super_status = built_in.status(&built_in.open(&root).unwrap()).expect("the superproject's status");
-    let super_expected = oracle_git.status_command(&oracle_git.open(&root).unwrap()).unwrap();
+    let super_expected = common::oracle::workspace_status(&root).unwrap();
+    assert!(!super_expected.changes.is_empty(), "Git lists the submodule in the superproject");
     assert_eq!(summary(&super_status), summary(&super_expected));
     assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }

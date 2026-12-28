@@ -7,6 +7,7 @@
 //! its own generator from the seed and its number, so a failure is reproduced with the two numbers printed with it).
 
 use crate::compare::*;
+use crate::git_does::Writes as _;
 use crate::lines::{changed_lines, patch_of, pick_of, request};
 use crate::support::*;
 use sgd_core::{Cancel, Change, DiffKind};
@@ -447,7 +448,7 @@ fn round(rig: &Rig, seed: u64, number: u64) -> String {
     }
     // a few operations
     for step in 0..1 + rng.below(4) {
-        let status = rig.oracle.status(&location(&rig.pair.git)).unwrap().changes;
+        let status = rig.oracle.rows(&location(&rig.pair.git)).unwrap();
         if status.is_empty() {
             break;
         }

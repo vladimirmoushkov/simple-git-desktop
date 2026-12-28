@@ -51,7 +51,13 @@ enum {
 	 * had been used before, which ended without a byte of an answer. */
 	GIT_SERVER_WAIT_PUSH_CLOSED = 8,
 	/* Asked: must a push go on a connection of its own? `value` is 0, for no. */
-	GIT_SERVER_WAIT_PUSH_ALONE = 9
+	GIT_SERVER_WAIT_PUSH_ALONE = 9,
+	/* Asked (patch 128): the oldest version of TLS that a connection may have,
+	 * 10 for 1.0 to 13 for 1.3. `value` is the oldest that is taken anyway. */
+	GIT_SERVER_WAIT_LEAST_TLS = 10,
+	/* News (patch 128): the server and this computer found no version of TLS
+	 * for both, or as far as WinHTTP says, no secure connection. */
+	GIT_SERVER_WAIT_NO_TLS = 11
 };
 
 typedef int (*git_server_wait_cb)(int what, int value);

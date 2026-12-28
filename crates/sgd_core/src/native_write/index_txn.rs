@@ -2395,9 +2395,9 @@ mod smudge_tests {
     /// file that is not there, leaves the entries as they are, also those as new as the index.
     #[test]
     fn a_write_of_the_index_alone_has_no_copy_before_its_end() {
-        let (top, _) = racy_repository("index-alone", &[("a.txt", "aaaa"), ("b.txt", "bbbb")]);
+        let (top, ahead) = racy_repository("index-alone", &[("a.txt", "aaaa"), ("b.txt", "bbbb")]);
         std::fs::write(top.join("a.txt"), "cccc").unwrap();
-        set_time(&top.join("a.txt"), SystemTime::now() + Duration::from_secs(10));
+        set_time(&top.join("a.txt"), ahead);
         let git_dir = top.join(".git");
         let names = || {
             let all = std::fs::read_dir(&git_dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());

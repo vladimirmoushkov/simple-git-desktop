@@ -153,6 +153,7 @@ fn an_answer_that_came_before_the_push_is_not_its_answer() {
 }
 
 /// Without a whole head there is no status. A part of one says that the server had the request, so the push does not go again.
+/// (WinHTTP says how much of a push it was given. When that was not all, the server can't have it, and the push did not arrive.)
 #[test]
 fn a_part_of_a_status_is_no_answer() {
     gated!();
@@ -167,9 +168,13 @@ fn a_part_of_a_status_is_no_answer() {
         let place = refusing("cut", "403", close, secure, size, &["--refuse-cut", cut]);
         let error = place.push().unwrap_err();
         let said = format!("{error:#}");
+        assert!(!place.arrived(), "{what}");
+        if cfg!(windows) && close.stuck {
+            assert!(push_unsure(&error).is_none() && !said.contains("may have"), "{what}: {said}");
+            return;
+        }
         let unsure = push_unsure(&error).unwrap_or_else(|| panic!("{what}: {said}"));
         assert!(matches!(unsure.end, PushEnd::Interrupted(_)), "{what}: {said}");
-        assert!(!place.arrived(), "{what}");
         if !can_be_lost(close) {
             went(&place, &once(size, "403"), &what);
         }

@@ -430,6 +430,13 @@ pub(super) fn through(place: &Place, proxy: &Server, user: Option<&str>) {
     run_git(&place.work, &["config", "http.proxy", &format!("http://{user}127.0.0.1:{}", proxy.port)]);
 }
 
+/// Whether the proxy's answer is lost. One that closes the connection and has not read the push resets it, and Windows drops an
+/// answer that has come then. If WinHTTP was given all of the push before, nobody knows whether it arrived, and that is said.
+fn is_answer_lost(error: &anyhow::Error, reads_the_push: bool, size: Size) -> bool {
+    let unsure = push_unsure(error).is_some_and(|unsure| matches!(unsure.end, PushEnd::Interrupted(_)));
+    cfg!(windows) && !reads_the_push && size != Size::Large && unsure
+}
+
 /// 407 from a proxy that asks only for a push: with the sign-in in the proxy's address it arrives, and after it the server may
 /// ask for its own. Without one, or with a wrong one, the push is refused, and the proxy is what the message names.
 #[test]
@@ -450,7 +457,17 @@ fn a_proxy_that_asks_at_the_push() {
                     let place = Place::with_size(&format!("proxy-{kind}-{server_asks}"), false, ask, size);
                     through(&place, &proxy, Some(&right));
                     place.sign_in(PASSWORD);
-                    place.push().unwrap_or_else(|error| panic!("{kind}, {size:?}, {server_asks}: {error:#}"));
+                    let what = format!("{kind}, {size:?}, {server_asks}");
+                    let mut pushed = place.push();
+                    for _ in 0..4 {
+                        let Err(error) = &pushed else { break };
+                        if !is_answer_lost(error, kind == "keep", size) {
+                            break;
+                        }
+                        println!("EVIDENCE|the proxy's answer is lost|{what}|{:?}|{error:#}", at_the_proxy(&proxy));
+                        pushed = place.push();
+                    }
+                    pushed.unwrap_or_else(|error| panic!("{what}: {error:#}"));
                     assert!(place.arrived());
                     let wanted = match (size, server_asks) {
                         (Size::Large, false) => "ask 200, chunked 200",
@@ -466,9 +483,15 @@ fn a_proxy_that_asks_at_the_push() {
                     through(&place, &proxy, user);
                     let before = at_the_proxy(&proxy).len();
                     let error = place.push().unwrap_err();
-                    is_no_push(&place, &error);
                     let said = format!("{error:#}");
                     assert!(needs_sign_in(&error).is_none(), "the server's sign-in is not asked for: {said}");
+                    if is_answer_lost(&error, kind == "keep", size) {
+                        assert!(!place.arrived() && place.sent().is_empty(), "{kind}, {size:?}: {said}");
+                        let seen = at_the_proxy(&proxy).split_off(before);
+                        println!("EVIDENCE|the proxy's answer is lost|{kind}, {size:?}, {user:?}|{seen:?}|{said}");
+                        continue;
+                    }
+                    is_no_push(&place, &error);
                     assert!(said.contains("proxy") && said.contains("HTTP 407"), "{kind}, {size:?}: {said}");
                     assert_eq!(place.sent(), Vec::new());
                     let posts = at_the_proxy(&proxy)[before..].iter().filter(|(_, method)| method == "POST").count();

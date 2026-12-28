@@ -336,6 +336,45 @@ fn a_stash_s_files_are_cached_and_the_latest_open_wins(cx: &mut TestAppContext) 
     });
 }
 
+/// A stash whose only change is a submodule that a setting hides from `git stash show` isn't empty here: the submodule is
+/// listed, with a note, and the note goes with the setting.
+#[gpui::test]
+fn a_submodule_that_git_hides_is_listed_with_a_note(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("stash_hidden_submodule");
+    let main = sandbox.repository("hidden", &[("README.md", "# test\n")]);
+    let point_to = |commit: &str| {
+        run(&main, &["update-index", "--add", "--cacheinfo", &format!("160000,{},lib", commit.repeat(40))]);
+    };
+    point_to("1");
+    sandbox.commit_staged(&main, "A submodule");
+    point_to("2");
+    let tree = run(&main, &["write-tree"]);
+    let index = run(&main, &["commit-tree", "-p", "HEAD", "-m", "index on main", tree.trim()]);
+    let both = ["commit-tree", "-p", "HEAD", "-p", index.trim(), "-m", "On main: Moved", tree.trim()];
+    let made = run(&main, &both);
+    run(&main, &["stash", "store", "-m", "On main: Moved", made.trim()]);
+    run(&main, &["read-tree", "HEAD"]);
+    let rule = |word: &str| {
+        let text = format!("[submodule \"lib\"]\n\tpath = lib\n\tignore = {word}\n");
+        write(&sandbox, &main, ".gitmodules", &text);
+        run(&main, &["stash", "show", "--name-only"]).trim().to_string()
+    };
+    assert_eq!(rule("all"), "");
+    let app = Harness::open(cx, &main);
+    wait_stashes(&app, cx, 1);
+    let shown = |cx: &mut TestAppContext| {
+        open_stash(&app, cx, 0);
+        assert!(pump(cx, |cx| app.stashes.read_with(cx, |stashes, _| !stashes.is_loading_files())));
+        app.stashes.read_with(cx, |stashes, _| {
+            assert_eq!(stashes.files().iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["lib"]);
+            (stashes.files_summary(), stashes.files()[0].tooltip.contains(StashWorkflow::HIDDEN_TOOLTIP))
+        })
+    };
+    assert_eq!(shown(cx), ("1 changed file · 1 submodule hidden by Git".to_string(), true));
+    assert_eq!(rule("dirty"), "lib");
+    assert_eq!(shown(cx), ("1 changed file".to_string(), false));
+}
+
 // Cancel in the status row stops the read of a stash's files and offers Try again; a retry reads them.
 #[gpui::test]
 fn cancelling_the_read_of_a_stash_s_files_offers_try_again(cx: &mut TestAppContext) {
@@ -474,7 +513,7 @@ fn a_conflict_keeps_the_stash_and_selects_the_conflicted_file(cx: &mut TestAppCo
     assert!(apply(&app, cx, true));
     assert_eq!(app.notice(cx).as_deref(), Some("Applied with conflicts in 1 file · the stash is kept"));
     let short = app.operations.read_with(cx, |operations, _| operations.notice_short().map(ToString::to_string));
-    assert_eq!(short.as_deref(), Some("Conflicts in 1 file"));
+    assert_eq!(short.as_deref(), Some("Conflicts in 1 file · stash kept"));
     assert_eq!(app.stashes.read_with(cx, |stashes, _| stashes.count()), 2);
     app.changes.read_with(cx, |changes, _| {
         let selected = changes.selected().expect("a selected file");

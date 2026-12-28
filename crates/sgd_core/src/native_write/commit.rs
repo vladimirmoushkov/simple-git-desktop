@@ -81,8 +81,8 @@ pub(super) enum Cleanup {
 /// anything else is `fatal: Invalid cleanup mode <value>`, exit 128, before anything is changed (`git commit` and
 /// `git merge` alike; a cherry-pick only warns). `scissors` is a valid mode that is not done here, which the commit
 /// settings check answers by name.
-pub(super) fn check_cleanup_value(repo: &Repository) -> Result<()> {
-    if let Ok(value) = repo.config()?.get_string("commit.cleanup")
+pub(super) fn check_cleanup_value(config: &git2::Config) -> Result<()> {
+    if let Ok(value) = config.get_string("commit.cleanup")
         && !matches!(value.as_str(), "default" | "whitespace" | "strip" | "scissors" | "verbatim")
     {
         return Err(git_error(format!("fatal: Invalid cleanup mode {value}"), 128));
@@ -90,9 +90,8 @@ pub(super) fn check_cleanup_value(repo: &Repository) -> Result<()> {
     Ok(())
 }
 
-fn cleanup_mode(repo: &Repository) -> Result<Cleanup> {
-    check_cleanup_value(repo)?;
-    let config = repo.config()?;
+fn cleanup_mode(config: &git2::Config) -> Result<Cleanup> {
+    check_cleanup_value(config)?;
     match config.get_string("commit.cleanup") {
         Err(_) => Ok(Cleanup::Whitespace),
         Ok(value) => match value.as_str() {
@@ -103,7 +102,7 @@ fn cleanup_mode(repo: &Repository) -> Result<Cleanup> {
     }
 }
 
-/// The text of a commit as Git records it (`ensure_utf8`): each byte that is not part of a UTF-8 character is taken for
+/// The text of a commit as Git records it: each byte that is not part of a UTF-8 character is taken for
 /// Latin-1. Git's rules are stricter than Rust's: the code points U+FFFE, U+FFFF (of every plane) and U+FDD0 to U+FDEF
 /// are no characters either, and their bytes are converted one by one.
 pub(super) fn text_as_recorded(bytes: &[u8]) -> String {
@@ -340,7 +339,8 @@ fn commit_cleaning(
         // (read again after `pre-commit`, as Git does)
         kept_message(&repo)?;
     }
-    let config = repo.config()?;
+    // (all of them from before the first hook, as Git: tests/native_settings_one_state.rs)
+    let config = crate::config_value::as_they_are(&repo)?;
     let author_id = identity::resolve(git, &config, request.default_identity.as_ref(), Role::Author)?;
     let committer_id = identity::resolve(git, &config, request.default_identity.as_ref(), Role::Committer)?;
     let author = match &pick {
@@ -354,11 +354,11 @@ fn commit_cleaning(
     } else if from_merge_msg && config.get_string("commit.cleanup").is_err() {
         Cleanup::Strip
     } else {
-        cleanup_mode(&repo)?
+        cleanup_mode(&config)?
     };
     let mut hooks = HookSet::locate(git, &repo, "commit")?;
     hooks.ensure_runnable("commit", &ALL_HOOKS)?;
-    let signer = Signer::from_config(git, &repo, "commit")?;
+    let signer = Signer::of_settings(git, &repo, &config, "commit")?;
     let hook_environment = commit_environment(&repo);
     // Git exports the author (and, with an identity of the application, the committer) to every hook from
     // `pre-commit` on, whatever the environment held: the first `post-index-change` does not see them.
@@ -377,17 +377,26 @@ fn commit_cleaning(
     // 2. the index lock: tree objects, the cache tree, post-index-change
     let (rewritten, repo, made) = {
         let mut txn = IndexTxn::begin_index_only(repo, "commit")?;
-        if txn.index.has_conflicts() {
+        // In a sparse checkout every entry is compared with its file, as Git does before each commit. Whether that renews one
+        // decides whether Git writes the index, and with it that files outside the checkout are there. (Elsewhere the entries
+        // are left as they are: it makes no difference that a status sees.)
+        let is_sparse = super::sparse::is_on(&txn.repo, "commit");
+        let found = super::refresh::look_through(&txn, matches!(is_sparse, Ok(true)), &Default::default())
+            .map_err(|e| super::fatal(&e))?;
+        if found.has_conflicts {
             return Err(unmerged());
         }
-        refresh_sparse(&mut txn, git)?;
+        if is_sparse? {
+            super::refresh::refresh_chosen(&mut txn, git, "commit", found.chosen).map_err(|e| super::fatal(&e))?;
+        }
         super::marks::mark("files of a sparse checkout compared");
         // (flushed before the index names them, and before the first hook runs)
         let batch = super::flush::batch(&txn.repo);
-        // An intent-to-add path has no content yet: the cache tree Git stores must not hold it, so none is written.
-        let tree = match has_intent_to_add(&txn.index) {
-            true => None,
-            false => Some(txn.write_tree_unless(cancel)?),
+        // An intent-to-add path has no content yet: the cache tree Git stores must not hold it, so the tree without it is made
+        // from another index, and this one does not remember it.
+        let tree = match found.has_intent_to_add {
+            true => tree_without_intent_to_add(&txn.repo, &mut txn.index)?,
+            false => txn.write_tree_unless(cancel)?,
         };
         batch.finish()?;
         super::marks::mark("trees made");
@@ -400,7 +409,7 @@ fn commit_cleaning(
         let (rewritten, repo, bytes) =
             if idle { txn.into_handle().map(|repo| (false, repo, None)) } else { txn.commit_if_changed_in() }
                 .map_err(|e| super::fatal(&e))?;
-        (rewritten, repo, tree.zip(bytes))
+        (rewritten, repo, (tree, bytes))
     };
     cancel.check()?;
     if rewritten
@@ -423,11 +432,14 @@ fn commit_cleaning(
     for (key, value) in &persistent {
         hooks.set_environment(key, value);
     }
-    hooks.run("pre-commit", &[], None, &hook_environment, Strength::Aborts, cancel)?;
-    // (the file whose tree was made above need not be read again; a hook that stages leaves another one)
+    let hook = hooks.run("pre-commit", &[], None, &hook_environment, Strength::Aborts, cancel)?;
+    // What is committed is what was staged under the lock. Only after a `pre-commit` hook that ran is the index looked at again,
+    // as in Git (test `an_index_that_is_replaced_is_committed_only_after_a_pre_commit_hook`), and read again when the hook left
+    // another one.
     let index_file = repo.path().join("index");
-    let tree_id = if let Some((tree, _)) = made.filter(|(_, bytes)| super::index_txn::holds_exactly(&index_file, bytes))
-    {
+    let (tree, bytes) = made;
+    let is_as_made = hook.is_none() || bytes.is_some_and(|bytes| super::index_txn::holds_exactly(&index_file, &bytes));
+    let tree_id = if is_as_made {
         tree
     } else {
         let mut index = repo.read_index().map_err(|e| super::fatal(&e))?;
@@ -564,8 +576,8 @@ fn commit_cleaning(
     }
 
     // 6. merge state, post-commit
-    // a commit made while a cherry-pick of several commits is stopped on its last commit ends the pick, as Git's
-    // `sequencer_post_commit_cleanup` does: the folder goes with the pick head. Git's test is on the bytes of the todo
+    // a commit made while a cherry-pick of several commits is stopped on its last commit ends the pick, as
+    // with Git: the folder goes with the pick head. Git's test is on the bytes of the todo
     // list: no line feed, or only one that ends the file (a blank line after it, or a todo that cannot be read, keeps
     // the folder)
     let mut notices = Vec::new();
@@ -622,16 +634,6 @@ fn has_intent_to_add(index: &git2::Index) -> bool {
         Ok(mut views) => views.iter().any(|entry| entry.flags_extended() & INTENT_TO_ADD != 0),
         Err(_) => index.iter().any(|entry| is_intent_to_add(&entry)),
     }
-}
-
-/// In a sparse checkout: compares every entry with its file, as Git does before each commit. Whether that renews one decides
-/// whether Git writes the index, and with it that files outside the checkout are there. (Elsewhere the entries are left as
-/// they are: it makes no difference that a status sees.)
-fn refresh_sparse(txn: &mut IndexTxn, git: &Git) -> Result<()> {
-    if super::sparse::is_on(&txn.repo, "commit")? {
-        super::refresh::refresh_index(txn, git, "commit", []).map_err(|e| super::fatal(&e))?;
-    }
-    Ok(())
 }
 
 /// The tree of the index as `git commit` commits it: a path added with `git add -N` is not part of it (the index
@@ -772,7 +774,8 @@ fn is_no_ff(repo: &Repository) -> Result<bool> {
     }
 }
 
-/// `parents` without those that another one already contains, and each once, in their order (Git's `reduce_heads`).
+/// `parents` without those that another one already contains, and each once, in their order (as `git merge` records
+/// them).
 fn reduced(repo: &Repository, parents: &[Oid], cancel: &Cancel) -> Result<Vec<Oid>> {
     let mut kept = Vec::new();
     for (at, id) in parents.iter().enumerate() {
@@ -917,10 +920,9 @@ fn with_whole_folders(repo: &Repository, files: Vec<String>) -> Result<BTreeSet<
     Ok(files.into_iter().map(shown).collect())
 }
 
-/// Git's "HEAD detached at <name>" (the head is where the last `checkout` put it) or "HEAD detached from <name>" (it has
-/// moved since), as `wt_status_get_detached_from` finds it in the reflog of HEAD. The name is the branch or tag that was
-/// checked out when it still names that commit, else the abbreviated id. Without a `checkout` entry Git says "Not
-/// currently on any branch.".
+/// Git's "HEAD detached at <name>" (the head is where the last `checkout` put it) or "HEAD detached from <name>" (it
+/// has moved since), found in the reflog of HEAD. The name is the branch or tag that was checked out when it still
+/// names that commit, else the abbreviated id. Without a `checkout` entry Git says "Not currently on any branch.".
 fn detached_place(repo: &Repository, head: Oid) -> String {
     let Some((target, checked_out)) = last_checkout(repo) else { return "Not currently on any branch.".to_string() };
     let abbreviated = |id: Oid| {
@@ -944,8 +946,8 @@ fn last_checkout(repo: &Repository) -> Option<(String, Oid)> {
     })
 }
 
-/// `target` as Git's `dwim_ref` reads it when exactly one reference answers to it and that reference is `commit`
-/// (a tag peeled).
+/// `target` read as a short name (gitrevisions(7)) when exactly one reference answers to it and that reference is
+/// `commit` (a tag peeled).
 fn named_commit(repo: &Repository, target: &str, commit: Oid) -> Option<String> {
     let rules = [
         target.to_string(),
@@ -965,10 +967,10 @@ fn named_commit(repo: &Repository, target: &str, commit: Oid) -> Option<String> 
     if reference.peel_to_commit().ok()?.id() != commit {
         return None;
     }
-    // (`dwim_ref` gives the name of the reference a symbolic one leads to: `origin` is `refs/remotes/origin/main`)
+    // (Git names the reference a symbolic one leads to: `origin` is `refs/remotes/origin/main`)
     let resolved = reference.resolve().ok()?;
     let full = resolved.name().ok()?;
-    // as `wt_status_get_detached_from` writes it: a tag or a remote-tracking branch without its prefix, a local branch
+    // as `git status` writes it: a tag or a remote-tracking branch without its prefix, a local branch
     // (`refs/heads/side`) as it is; `HEAD` itself names nothing
     if !full.starts_with("refs/") {
         return None;

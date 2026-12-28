@@ -41,6 +41,7 @@ use crate::Git;
 use crate::cancel::Cancel;
 use crate::config_value::{self, Choose};
 use crate::lfs::bring;
+use crate::links::is_link;
 use crate::model::{RepositoryLocation, StashApplyResult, StashEntry};
 use crate::native_write::checkout_guards::{self, Change};
 use crate::native_write::commit::transaction_line;
@@ -113,9 +114,10 @@ fn log_index_reset(
     cancel: &Cancel,
 ) -> Result<()> {
     let head_state = HeadState::read(repo)?;
-    let logging = repo.config().ok().and_then(|c| c.get_string("core.logallrefupdates").ok());
+    let config = crate::config_value::as_they_are(repo);
+    let logging = config.as_ref().ok().and_then(|c| c.get_string("core.logallrefupdates").ok());
     if let Some(head_id) = head {
-        let config = repo.config().map_err(|e| native_write::fatal(&e))?;
+        let config = config.map_err(|e| native_write::fatal(&e))?;
         let committer = identity::signature(
             git,
             Role::Committer,
@@ -541,7 +543,7 @@ fn settle_submodules(workdir: &Path, moves: &mut Vec<Change>) -> Result<BTreeSet
         let folder = workdir.join(path);
         let holds_something = match std::fs::symlink_metadata(&folder) {
             Err(error) if crate::not_there::is_absent(&error) => false,
-            Ok(meta) if meta.is_dir() && !worktree_writer::is_link(&meta, &folder) => {
+            Ok(meta) if meta.is_dir() && !is_link(&meta) => {
                 std::fs::read_dir(&folder).map_or(true, |mut entries| entries.next().is_some())
             }
             _ => return refuse(path, "is a submodule, and something else than its folder is there"),
@@ -1009,6 +1011,10 @@ pub(crate) fn apply_commit(
                 format!("The files of the stash are in the working folder; {e}. Apply it again to finish."),
             )
         })?;
+        // (without a conflict they stay, as with Git)
+        if conflicting {
+            native_write::state_files::forget_labels(&location.git_directory);
+        }
         let auto_merge = location.git_directory.join("AUTO_MERGE");
         let own = Some(native_write::flush::Own::PseudoReference);
         native_write::lock_file::write_whole(&auto_merge, format!("{merged}\n").as_bytes(), own).map_err(|e| {

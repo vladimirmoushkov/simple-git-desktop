@@ -27,6 +27,8 @@ const PUSH_NOTHING: c_int = 4;
 const PUSH_SENDING: c_int = 5;
 const PUSH_SENT: c_int = 6;
 const PUSH_KEEP: c_int = 7;
+const PUSH_CLOSED: c_int = 8;
+const PUSH_ALONE: c_int = 9;
 
 /// What the server may have got of the request that carries a push.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +37,8 @@ pub(crate) enum PushRequest {
     Nothing,
     Sending,
     Sent,
+    /// It went as one request on a connection that had been used before, and that ended without a byte of an answer.
+    Closed,
 }
 
 unsafe extern "C" {
@@ -52,6 +56,8 @@ struct Waiting {
     push: PushRequest,
     /// How many bytes of a push are kept in memory to be sent again after a sign-in; None: libgit2's own limit.
     push_keep: Option<c_int>,
+    /// The push goes on a connection that had no request before it.
+    push_alone: bool,
 }
 
 thread_local! {
@@ -71,14 +77,16 @@ extern "C" fn answer(what: c_int, value: c_int) -> c_int {
                     now.works = what == WORKS;
                     Some(0)
                 }
-                PUSH_NOTHING | PUSH_SENDING | PUSH_SENT => {
+                PUSH_NOTHING | PUSH_SENDING | PUSH_SENT | PUSH_CLOSED => {
                     now.push = match what {
                         PUSH_NOTHING => PushRequest::Nothing,
                         PUSH_SENDING => PushRequest::Sending,
+                        PUSH_CLOSED => PushRequest::Closed,
                         _ => PushRequest::Sent,
                     };
                     Some(0)
                 }
+                PUSH_ALONE => Some(c_int::from(now.push_alone)),
                 PUSH_KEEP => Some(now.push_keep.unwrap_or(value)),
                 _ => Some(0),
             }
@@ -122,6 +130,7 @@ pub(crate) fn begin(cancel: &Cancel, work_limit: Option<std::time::Duration>) ->
             work_limit,
             push: PushRequest::Nothing,
             push_keep: None,
+            push_alone: false,
         });
     });
     Waits { id, _here: std::marker::PhantomData }
@@ -143,6 +152,10 @@ impl Waits {
 
     pub(crate) fn keep_of_a_push(&self, bytes: Option<c_int>) {
         self.with(|one| one.push_keep = bytes);
+    }
+
+    pub(crate) fn push_goes_alone(&self) {
+        self.with(|one| one.push_alone = true);
     }
 }
 
@@ -196,8 +209,12 @@ mod tests {
         assert_eq!((inner.push_request(), answer(PUSH_KEEP, 9)), (PushRequest::Nothing, 9), "one of its own");
         answer(PUSH_SENT, 0);
         assert_eq!((outer.push_request(), inner.push_request()), (PushRequest::Sending, PushRequest::Sent));
+        inner.push_goes_alone();
+        assert_eq!(answer(PUSH_ALONE, 0), 1);
         drop(inner);
-        assert_eq!(answer(PUSH_KEEP, 9), 0);
+        assert_eq!((answer(PUSH_KEEP, 9), answer(PUSH_ALONE, 0)), (0, 0));
+        answer(PUSH_CLOSED, 0);
+        assert_eq!(outer.push_request(), PushRequest::Closed);
         answer(PUSH_NOTHING, 0);
         assert_eq!(outer.push_request(), PushRequest::Nothing);
     }

@@ -96,6 +96,40 @@ impl std::fmt::Display for NeedsSignIn {
 
 impl std::error::Error for NeedsSignIn {}
 
+/// The HTTP status of an answer that libgit2 refused, from its words (its own client's, and those over WinHTTP).
+pub(crate) fn http_status(error: &git2::Error) -> Option<u16> {
+    if error.class() != git2::ErrorClass::Http {
+        return None;
+    }
+    ["unexpected http status code: ", "request failed with status code: "]
+        .iter()
+        .find_map(|words| error.message().strip_prefix(words))?
+        .parse()
+        .ok()
+}
+
+/// What to say after "fatal: unable to access '…': " for a 403 or a 404. `sent` is the account whose sign-in went with
+/// the request; `own_header` says that the person's own `Authorization` header did.
+pub(crate) fn status_words(status: u16, host: &str, sent: Option<&str>, own_header: bool) -> Option<String> {
+    let user = sent.map(|user| if user.is_empty() { "this account" } else { user });
+    let mut words = match (status, user) {
+        (404, None) => format!(
+            "{host} says there is no repository at this address (HTTP 404). Some servers answer this too when a repository \
+             is private. Check the address."
+        ),
+        (404, Some(user)) => {
+            format!("{host} says there is no repository at this address, or that {user} may not see it (HTTP 404).")
+        }
+        (403, None) => format!("{host} refuses access without asking for a sign-in (HTTP 403)."),
+        (403, Some(user)) => format!("{host} does not let {user} use this repository (HTTP 403)."),
+        _ => return None,
+    };
+    if own_header {
+        words.push_str(" The Authorization header of http.extraHeader was sent.");
+    }
+    Some(words)
+}
+
 /// What a passphrase is asked for. One given for the one is never used for the other.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SshPurpose {
@@ -336,6 +370,9 @@ pub enum PushEnd {
     Cancelled,
     /// The server (host, port) stopped answering.
     TimedOut(String, u16),
+    /// The answer was this HTTP status, which leaves it open: the server behind a gateway may have taken the push. And the
+    /// error in full.
+    Status(u16, String),
     /// Anything else: what went wrong.
     Interrupted(String),
 }
@@ -360,17 +397,23 @@ impl std::fmt::Display for PushUnsure {
             PushEnd::TimedOut(host, port) => {
                 write!(f, "{host}:{port} stopped answering; the push may have arrived. Fetch to check.")?;
             }
+            PushEnd::Status(status, _) => {
+                write!(f, "The server answered the push with HTTP {status}; it may have arrived. Fetch to check.")?;
+            }
             PushEnd::Interrupted(reason) => {
                 let first = reason.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("no reason given");
                 write!(f, "Push interrupted; it may have arrived. Fetch to check. ({})", first.trim_end_matches('.'))?;
             }
         }
-        write!(
-            f,
-            "\n\nThe push may or may not have reached the remote: a part of it was sent, and the remote's answer did not \
-             arrive. Fetch to see where {destination} is now."
-        )?;
-        if let PushEnd::Interrupted(reason) = &self.end {
+        write!(f, "\n\nThe push may or may not have reached the remote: ")?;
+        match &self.end {
+            PushEnd::Status(status, _) => {
+                write!(f, "HTTP {status} does not say whether the server, or one behind it, took the push.")?;
+            }
+            _ => write!(f, "a part of it was sent, and the remote's answer did not arrive.")?,
+        }
+        write!(f, " Fetch to see where {destination} is now.")?;
+        if let PushEnd::Interrupted(reason) | PushEnd::Status(_, reason) = &self.end {
             write!(f, "\n{}", reason.trim())?;
         }
         write!(f, "\nerror: failed to push some refs to '{url}'")

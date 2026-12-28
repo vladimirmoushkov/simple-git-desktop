@@ -211,7 +211,7 @@ impl IndexTxn {
         }
     }
 
-    /// Git's `ce_mode_from_stat`: what mode a regular file gets when the platform cannot tell (or the user told Git
+    /// What mode a regular file gets when the platform cannot tell (or the user told Git
     /// not to trust it). `existing` is the mode of the entry being replaced, `from_stat` what libgit2 computed.
     fn mode_like_git(&self, existing: Option<u32>, from_stat: u32) -> u32 {
         if !self.settings.symlinks && is_regular(from_stat) && existing == Some(MODE_LINK) {
@@ -240,7 +240,7 @@ impl IndexTxn {
             .find(|e| (e.flags >> 12) & 3 == 0 && String::from_utf8_lossy(&e.path).to_lowercase() == wanted)
     }
 
-    /// Git's `adjust_dirname_case`: directory components take the spelling the index already has.
+    /// As with `git add` and `core.ignorecase`, directory components take the spelling the index already has.
     fn adjust_dirname_case(&self, relative: &str) -> String {
         let components: Vec<&str> = relative.split('/').collect();
         let mut out = String::new();

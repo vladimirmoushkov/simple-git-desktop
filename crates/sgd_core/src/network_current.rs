@@ -1,5 +1,5 @@
-//! What the references of a repository are now, read once for a whole fetch, as Git's fetch does (`fetch.c`,
-//! `get_ref_map`: one walk over all references into a table). libgit2 looks a reference up by opening its file and then
+//! What the references of a repository are now, read once for a whole fetch, as Git's fetch does
+//! (one walk over all references into a table). libgit2 looks a reference up by opening its file and then
 //! searching `packed-refs`, which for thousands of references that are where they should be is most of a fetch.
 //!
 //! The answer is exactly libgit2's: only a name that surely has no loose file is answered from `packed-refs` here, any
@@ -73,13 +73,13 @@ impl<'a> Current<'a> {
     /// What keeps a reference `name` from being written: a reference with the name of one of its folders, or, for a new one,
     /// references in a folder of its name. Git is stopped by those in `packed-refs` as well,
     /// where no file is in the way (`tests/native_fetch_unchanged.rs`). (Reftables: their own writer looks.)
-    pub fn in_the_way(&self, name: &str) -> Option<String> {
+    pub fn in_the_way(&self, name: &str) -> Result<Option<String>, git2::Error> {
         if self.has_tables() {
-            return None;
+            return Ok(None);
         }
         let above = name.match_indices('/').skip(1).map(|(at, _)| &name[..at]).find(|folder| self.has(folder));
         if above.is_some() {
-            return above.map(str::to_string);
+            return Ok(above.map(str::to_string));
         }
         let below = matches!(self.id(name), Ok(None))
             && match &self.listed {
@@ -87,12 +87,9 @@ impl<'a> Current<'a> {
                     let name = if listed.folds { name.to_lowercase() } else { name.to_string() };
                     listed.folders.get_or_init(|| listed.folders()).contains(&name)
                 }
-                None => self
-                    .repo
-                    .references_glob(&format!("{name}/*"))
-                    .is_ok_and(|mut references| references.next().is_some()),
+                None => self.repo.references_glob(&format!("{name}/*"))?.next().is_some(),
             };
-        below.then(|| format!("{name}/"))
+        Ok(below.then(|| format!("{name}/")))
     }
 
     /// Whether the reference `name` is a symbolic one, wherever it leads.
@@ -173,9 +170,9 @@ pub(crate) fn hide_tracking(repo: &Repository, walk: &mut git2::Revwalk<'_>, rem
     if walk.hide_glob(&glob).is_ok() {
         return Ok(());
     }
-    let mut references = repo.references_glob(&glob)?;
-    for name in references.names() {
-        if let Some(id) = name.ok().and_then(|name| repo.refname_to_id(name).ok())
+    // (what is not left out is looked at once more)
+    for (name, _) in crate::ref_store::as_far_as_readable(repo, &format!("refs/remotes/{remote}/"))? {
+        if let Some(id) = std::str::from_utf8(&name).ok().and_then(|name| repo.refname_to_id(name).ok())
             && repo.find_object(id, None).is_ok()
         {
             // (a reference to a tree or a file leaves out nothing)
@@ -228,6 +225,27 @@ pub(crate) fn id_of(repo: &Repository, name: &str) -> Result<Option<Oid>> {
     asked(repo, name, || repo.refname_to_id(name))
 }
 
+/// The reference `name`, where one with a damaged file is none, as for Git when it switches to a branch, renames or deletes it.
+/// One that is only in a `packed-refs` that cannot be read is not missing, and neither is one whose file another program holds:
+/// it waits for both, and says which of them it is. (`tests/native_unreadable_references.rs`)
+pub(crate) fn usable<'r>(repo: &'r Repository, name: &str) -> Result<Option<git2::Reference<'r>>> {
+    let common = repo.commondir();
+    let mut answer = repo.find_reference(name);
+    if let Err(error) = &answer
+        && !has_tables(common)
+    {
+        packed::can_be_read(common)?;
+        if crate::native_write::is_locked(error) {
+            let file = crate::held_file::read(common.join(name));
+            if file.is_err_and(|error| crate::native_patch::held_by_another(&error)) {
+                return Err(held(name, ""));
+            }
+            answer = repo.find_reference(name);
+        }
+    }
+    Ok(answer.ok())
+}
+
 fn asked<T>(repo: &Repository, name: &str, ask: impl Fn() -> std::result::Result<T, git2::Error>) -> Result<Option<T>> {
     let common = repo.commondir();
     let file = common.join(name);
@@ -239,6 +257,8 @@ fn asked<T>(repo: &Repository, name: &str, ask: impl Fn() -> std::result::Result
             match crate::held_file::read(&file) {
                 Ok(_) => answer = ask(),
                 Err(error) if crate::native_patch::held_by_another(&error) => return Err(held(name, "")),
+                // (`packed-refs` was held, and is free)
+                Err(_) if answer.as_ref().is_err_and(crate::native_write::is_locked) => answer = ask(),
                 Err(_) => {}
             }
         }
@@ -273,23 +293,27 @@ fn list(repo: &Repository) -> Result<Option<Listed>> {
 
 /// Adds the names of the files below `folder`. `None` when something is there that is neither a folder nor a file.
 fn walk(folder: &Path, prefix: &str, folds: bool, loose: &mut HashSet<String>) -> Option<()> {
-    let entries = match std::fs::read_dir(folder) {
-        Ok(entries) => entries,
-        // (somebody else removed the empty folder meanwhile)
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(()),
-        Err(_) => return None,
-    };
-    for entry in entries {
-        let entry = entry.ok()?;
-        let kind = entry.file_type().ok()?;
-        // a name that is not text is no name anybody asks for here
-        let Some(name) = entry.file_name().to_str().map(|name| format!("{prefix}/{name}")) else { continue };
-        if kind.is_dir() {
-            walk(&entry.path(), &name, folds, loose)?;
-        } else if kind.is_file() {
-            loose.insert(if folds { name.to_lowercase() } else { name });
-        } else {
-            return None;
+    // (a list and no call for each folder: names come from other people, and a stack is small)
+    let mut left = vec![(folder.to_path_buf(), prefix.to_string())];
+    while let Some((folder, prefix)) = left.pop() {
+        let entries = match std::fs::read_dir(folder) {
+            Ok(entries) => entries,
+            // (somebody else removed the empty folder meanwhile)
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        for entry in entries {
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
+            // a name that is not text is no name anybody asks for here
+            let Some(name) = entry.file_name().to_str().map(|name| format!("{prefix}/{name}")) else { continue };
+            if kind.is_dir() {
+                left.push((entry.path(), name));
+            } else if kind.is_file() {
+                loose.insert(if folds { name.to_lowercase() } else { name });
+            } else {
+                return None;
+            }
         }
     }
     Some(())

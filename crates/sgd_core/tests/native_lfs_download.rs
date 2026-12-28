@@ -2202,7 +2202,7 @@ fn a_conflict_ends_also_when_the_download_fails() {
             "could not be downloaded from",
         ),
         ("sign-in", |case| case.server.with(|shared| shared.asks_for_a_sign_in = true), "asks for a sign-in"),
-        ("nobody", |_| {}, "the connection to it was lost"),
+        ("nobody", |_| {}, "could not connect to it, or the connection was lost"),
     ];
     for (fault, set, words) in faults {
         set(&case);
@@ -2607,7 +2607,7 @@ fn a_sign_in_for_the_contents_is_asked_for_with_nothing_changed() {
     case.server.with(|shared| shared.asks_for_a_sign_in = false);
     run(&ours, &["remote", "set-url", "origin", "http://127.0.0.1:1/r.git"]);
     let error = format!("{:#}", contents(&git, &ours).expect_err("nobody answers"));
-    assert!(error.contains("the connection to it was lost"), "{error}");
+    assert!(error.contains("could not connect to it, or the connection was lost"), "{error}");
     run(&ours, &["remote", "remove", "origin"]);
     let error = format!("{:#}", contents(&git, &ours).expect_err("no remote"));
     assert!(error.starts_with("Git LFS: the content of 3 files is not in this repository yet (a.bin"), "{error}");

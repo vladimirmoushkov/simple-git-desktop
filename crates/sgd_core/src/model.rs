@@ -280,6 +280,10 @@ pub struct StashFile {
     pub old_path: Option<String>,
     pub code: char,
     pub is_untracked: bool,
+    /// The recorded commit of a submodule changed.
+    pub is_submodule: bool,
+    /// A submodule that a setting (`ignore = all`, `diff.ignoreSubmodules`) hides in Git's own lists.
+    pub hidden_by_git: bool,
 }
 
 /// The result of `Git::stash`: `created` is false when there was nothing to stash.
@@ -699,6 +703,8 @@ pub struct SubmoduleEntry {
     pub head: Option<String>,
     pub branch: Option<String>,
     pub stamp: Option<String>,
+    /// Its folder is reached through a link: it is left alone, and shown as not initialized.
+    pub linked: bool,
 }
 
 impl SubmoduleEntry {

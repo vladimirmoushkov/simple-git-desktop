@@ -369,7 +369,7 @@ fn a_stash_and_submodules_name_the_lines_too() {
         ("submodule init", &|| git.initialize_submodules(&location, &lib_path, None, &never).map(drop)),
         ("submodule recorded", &|| git.check_out_recorded_submodules(&location, &lib_path, None, &never).map(drop)),
         ("submodule latest", &|| git.check_out_latest_submodule(&location, "lib", None, &never).map(drop)),
-        ("submodule remove", &|| git.remove_submodule(&location, "lib", 0).map(drop)),
+        ("submodule remove", &|| git.remove_submodule(&location, "lib", &Default::default()).map(drop)),
     ];
     // (with SHA-256 names the engine does nothing with submodules, and says that first)
     let does = run(&ours, &["rev-parse", "--show-object-format"]).trim() == "sha1";

@@ -21,6 +21,7 @@
 #include <git2/branch.h>
 #include <git2/refs.h>
 #include <git2/refdb.h>
+#include <git2/sys/refdb_backend.h>
 #include <git2/sys/refs.h>
 #include <git2/signature.h>
 #include <git2/commit.h>
@@ -761,6 +762,39 @@ int git_reference_foreach_glob(
 	return error;
 }
 
+/* Simple Git Desktop: README.md, patch 123. All the references, or an error. */
+static int all_references(
+	git_reference_iterator **out, git_refdb *refdb, const char *glob)
+{
+	git_reference_iterator *iter;
+	int error;
+
+	if ((error = git_refdb_iterator(&iter, refdb, glob)) < 0)
+		return error;
+
+	if (iter->incomplete) {
+		git_error_set(GIT_ERROR_REFERENCE,
+			"the references cannot all be listed: %s", iter->incomplete);
+		git_reference_iterator_free(iter);
+		return -1;
+	}
+
+	*out = iter;
+	return 0;
+}
+
+/* Simple Git Desktop: README.md, patch 123 */
+int git_reference__iterator_readable(
+	git_reference_iterator **out, git_repository *repo, const char *glob)
+{
+	git_refdb *refdb;
+
+	if (git_repository_refdb__weakptr(&refdb, repo) < 0)
+		return -1;
+
+	return git_refdb_iterator(out, refdb, glob);
+}
+
 int git_reference_iterator_new(git_reference_iterator **out, git_repository *repo)
 {
 	git_refdb *refdb;
@@ -768,7 +802,7 @@ int git_reference_iterator_new(git_reference_iterator **out, git_repository *rep
 	if (git_repository_refdb__weakptr(&refdb, repo) < 0)
 		return -1;
 
-	return git_refdb_iterator(out, refdb, NULL);
+	return all_references(out, refdb, NULL);
 }
 
 int git_reference_iterator_glob_new(
@@ -779,7 +813,7 @@ int git_reference_iterator_glob_new(
 	if (git_repository_refdb__weakptr(&refdb, repo) < 0)
 		return -1;
 
-	return git_refdb_iterator(out, refdb, glob);
+	return all_references(out, refdb, glob);
 }
 
 int git_reference_next(git_reference **out, git_reference_iterator *iter)

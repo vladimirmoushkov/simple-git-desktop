@@ -5,7 +5,7 @@
 mod common;
 
 use common::{Sandbox, run};
-use sgd_core::{Cancel, Git};
+use sgd_core::{Cancel, Git, SubmoduleEntry};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -166,6 +166,37 @@ fn a_fetch_and_a_pull_stop_as_gits_do_and_write_nothing() {
     assert_eq!(stopped, 2 * 6 * 7 * 2);
 }
 
+/// The commits that no remote branch has: as many as Git counts. Where Git ends at a bad object, so does the engine, with
+/// the name that Git says.
+fn only_here(git: &Git, theirs: &Path, ours: &Path) -> Option<String> {
+    let (counted, number, error) = gits(theirs, &["rev-list", "--count", "HEAD", "--not", "--remotes"]);
+    let named = error.strip_prefix("fatal: bad object ").map(|name| format!("fatal: bad object refs/remotes/{name}: "));
+    match git.list_unpublished_commits(&git.open(ours).unwrap(), 9) {
+        Ok(list) if counted && list.count.to_string() == number => None,
+        Err(why) if !counted && named.is_some_and(|named| why.to_string().starts_with(&named)) => None,
+        answer => Some(format!("only here: Git {number:?} {error:?}, ours {:?}", answer.map(|list| list.count))),
+    }
+}
+
+/// The number that a removal of a submodule shows, for a checkout that is on no branch: Git's, and none where Git ends.
+fn lost_with_the_checkout(git: &Git, theirs: &Path, ours: &Path) -> Option<String> {
+    let entry = SubmoduleEntry {
+        path: "work".into(),
+        recorded: String::new(),
+        directory: ours.to_path_buf(),
+        git_directory: Some(ours.join(".git")),
+        head: None,
+        branch: None,
+        stamp: None,
+        linked: false,
+    };
+    let arguments = ["rev-list", "--count", "HEAD", "--not", "--branches", "--tags", "--remotes"];
+    let (counted, number, error) = gits(theirs, &arguments);
+    let count = git.count_unreferenced_commits(&entry, &Cancel::new()).unwrap();
+    (count.map(|count| count.to_string()) != counted.then(|| number.clone()))
+        .then(|| format!("lost with the checkout: Git {number:?} {error:?}, ours {count:?}"))
+}
+
 #[test]
 fn a_push_the_status_and_the_lists_go_on_as_gits_do() {
     let sandbox = Sandbox::new("broken_loose_rest");
@@ -231,6 +262,13 @@ fn a_push_the_status_and_the_lists_go_on_as_gits_do() {
             if let Err(error) = git.read_branch_details(&location, &Cancel::new()) {
                 failures.push(format!("{case}, details: {error:#}"));
             }
+            if let Some(failure) = only_here(&git, &theirs, &ours) {
+                failures.push(format!("{case}, {failure}"));
+            }
+            // (a reference that leads to itself: "not known", where Git warns and counts)
+            if let Some(failure) = lost_with_the_checkout(&git, &theirs, &ours).filter(|_| name != "goes-round") {
+                failures.push(format!("{case}, {failure}"));
+            }
             let (pushed, _, error) = gits(&theirs, &["push", "-q", "origin", "main"]);
             let answer = git.push(&location, "main", None, None);
             let [at_theirs, at_ours] =
@@ -250,6 +288,62 @@ fn a_push_the_status_and_the_lists_go_on_as_gits_do() {
         }
     }
     assert!(failures.is_empty(), "{}\n{}", failures.len(), failures.join("\n"));
+}
+
+/// `packed-refs` has an older line for the name of a damaged file. The file hides it: Git leaves the reference out of its lists and
+/// ends a count at it. So it is on a disk that takes `Side` and `side` for one name, and where libgit2 makes the list, which
+/// has the packed line then (a name with an accent on such a disk).
+#[test]
+fn a_damaged_file_hides_the_packed_line_of_its_name() {
+    let sandbox = Sandbox::new("broken_loose_packed");
+    let folder = pair(&sandbox, false);
+    let mut failures = Vec::new();
+    let mut ended = 0;
+    for (one_name, other) in [(false, "other"), (true, "other"), (true, "\u{fc}ber")] {
+        for place in ["refs/heads/side", "refs/remotes/origin/main", "refs/tags/v1"] {
+            for (name, content) in [("empty", ""), ("junk", "junk\n"), ("good", "")] {
+                let case = format!("{place}, {name}, one file for two names: {one_name}, beside {other}");
+                let copy = sandbox.path(&["copy"]);
+                copied(&folder, &copy);
+                let work = copy.join("work");
+                sandbox.write(&work, "new.txt", "new\n");
+                sandbox.commit(&work, "mine");
+                run(&work, &["branch", other, "HEAD~1"]);
+                run(&work, &["tag", "v1"]);
+                run(&work, &["config", "core.ignorecase", if one_name { "true" } else { "false" }]);
+                run(&work, &["pack-refs", "--all"]);
+                assert!(!work.join(".git").join(place).exists(), "{case}: it is packed");
+                if name != "good" {
+                    let file = work.join(".git").join(place);
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(file, content).unwrap();
+                }
+                let git = native();
+                let location = git.open(&work).unwrap();
+                let listed = |folders: &[&str]| -> Vec<String> {
+                    let mut arguments = vec!["for-each-ref", "--format=%(refname) %(objectname)"];
+                    arguments.extend(folders);
+                    let mut lines: Vec<String> = gits(&work, &arguments).1.lines().map(str::to_string).collect();
+                    lines.retain(|line| !line.starts_with("refs/remotes/origin/HEAD "));
+                    lines
+                };
+                let tips = git.list_branch_tips(&location).unwrap();
+                let mut shown: Vec<String> = tips.iter().map(|tip| format!("{} {}", tip.reference, tip.tip)).collect();
+                shown.sort();
+                let theirs = listed(&["refs/heads/", "refs/remotes/"]);
+                if shown != theirs {
+                    failures.push(format!("{case}, tips: Git {theirs:?}, ours {shown:?}"));
+                }
+                failures.extend(only_here(&git, &work, &work).map(|failure| format!("{case}, {failure}")));
+                failures.extend(lost_with_the_checkout(&git, &work, &work).map(|failure| format!("{case}, {failure}")));
+                ended +=
+                    usize::from(!gits(&work, &["rev-list", "HEAD", "--not", "--branches", "--tags", "--remotes"]).0);
+                std::fs::remove_dir_all(&copy).unwrap();
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}\n{}", failures.len(), failures.join("\n"));
+    assert_eq!(ended, 3 * 3 * 2, "Git ends at each damaged one");
 }
 
 /// The file of the tracking branch cannot be read: the push is done and reported so, and the file stays as it was, byte for byte.
@@ -418,7 +512,8 @@ fn a_damaged_current_branch_is_not_fetched_into_or_pushed() {
     assert!(failures.is_empty(), "{}\n{}", failures.len(), failures.join("\n"));
 }
 
-/// A file that may not be read is no missing one: Git's fetch stops at it too.
+/// A file that may not be read is no missing one: Git's fetch stops at it too, and so does the count of what only this
+/// repository has.
 #[cfg(unix)]
 #[test]
 fn a_reference_that_may_not_be_read_stops_a_fetch_as_gits() {
@@ -442,6 +537,7 @@ fn a_reference_that_may_not_be_read_stops_a_fetch_as_gits() {
         let (done, _, theirs) = gits(&work, &["fetch", "-q"]);
         let first = theirs.lines().next().unwrap_or_default();
         assert!(!done && error.starts_with(first), "{place}: Git {done} {theirs:?}, ours {error:?}");
+        assert_eq!(only_here(&git, &work, &work), None, "{place}");
         may(0o644);
         if place != "refs/remotes/origin/main" {
             std::fs::remove_file(&file).unwrap();

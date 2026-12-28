@@ -6,7 +6,10 @@
 #![allow(dead_code)]
 
 pub mod cache_tree;
+#[cfg(windows)]
+pub mod marked;
 pub mod no_ssh;
+pub mod oracle;
 
 use sgd_core::Git;
 use std::path::{Path, PathBuf};
@@ -145,7 +148,17 @@ pub fn git_in_sh() -> String {
 /// folder, as [`run`] requires. `command` leaves the environment alone beyond the configuration: a test that compares
 /// what a hook sees needs it equal.
 pub fn command() -> Command {
-    let mut command = Command::new(&environment().git);
+    command_of(&environment().git)
+}
+
+/// As [`command`], with the Git 2.98.0 that the variable `SGD_GIT_NEWER` names, for what that version does otherwise. None
+/// without the variable.
+pub fn newer_command() -> Option<Command> {
+    std::env::var_os("SGD_GIT_NEWER").map(|program| command_of(Path::new(&program)))
+}
+
+fn command_of(program: &Path) -> Command {
+    let mut command = Command::new(program);
     command
         .current_dir(&environment().root)
         .env("LC_ALL", "C")
@@ -187,17 +200,26 @@ pub fn not_run(what: &str) {
 /// calls it is called `where_capitals_do_not_count`.
 #[allow(dead_code)]
 pub fn again_where_capitals_do_not_count(skip: &[&str]) {
-    again_on_one_name_disks(&[false], skip);
+    again_on_one_name_disks(&[false], &[], skip);
 }
 
 /// The same on both kinds of such a disk: a file that is renamed over one in other capitals leaves that one's name (macOS), or gets
 /// the new one (Windows).
 #[allow(dead_code)]
 pub fn again_on_both_disks_that_ignore_capitals(skip: &[&str]) {
-    again_on_one_name_disks(&[false, true], skip);
+    again_on_one_name_disks(&[false, true], &[], skip);
 }
 
-fn again_on_one_name_disks(kinds: &[bool], skip: &[&str]) {
+/// Runs only the test `name` of this program on both kinds, and `body` when that is where it runs already.
+#[allow(dead_code)]
+pub fn on_both_disks_that_ignore_capitals(name: &str, body: impl FnOnce()) {
+    if std::env::var_os("SGD_ONE_NAME").is_some() || !cfg!(target_os = "linux") {
+        return body();
+    }
+    again_on_one_name_disks(&[false, true], &["--exact", name], &[]);
+}
+
+fn again_on_one_name_disks(kinds: &[bool], arguments: &[&str], skip: &[&str]) {
     if !cfg!(target_os = "linux") || std::env::var_os("SGD_ONE_NAME").is_some() {
         return;
     }
@@ -223,6 +245,7 @@ fn again_on_one_name_disks(kinds: &[bool], skip: &[&str]) {
         if *new_name_wins {
             program.env("SGD_NEW_NAME_WINS", "1");
         }
+        program.args(arguments);
         for name in ["with_sha256_names", "where_capitals_do_not_count"].iter().chain(skip) {
             program.args(["--skip", name]);
         }

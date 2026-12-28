@@ -509,6 +509,91 @@ fn a_branch_that_begins_behind_the_remote_s_is_looked_at_from_there() {
     assert_eq!(run(&case.remote, &["rev-parse", "feature"]), run(&case.seed, &["rev-parse", "feature"]));
 }
 
+/// Pushes whose way back comes to a commit without parents: the first one of a history, or where a shallow repository is cut
+/// off. All its files are looked at, unless the remote has it. What a push names is what git-lfs would upload, no more and no less.
+#[test]
+fn a_push_that_comes_to_a_beginning_names_what_git_lfs_names() {
+    let git = engine();
+    // the remote has the pointer of the first commit, which the next one took away
+    let begun = |name: &str| {
+        let case = case(name);
+        case.sandbox.write(&case.seed, "first.bin", &pointer("a"));
+        run(&case.seed, &["add", "-A"]);
+        run(&case.seed, &["commit", "--quiet", "--amend", "-m", "one"]);
+        run(&case.seed, &["rm", "--quiet", "first.bin"]);
+        case.sandbox.commit(&case.seed, "removed");
+        case.commit("d.txt", "d\n");
+        run(&case.seed, &["push", "--quiet", "--force", "origin", "main"]);
+        case
+    };
+    let first = |folder: &Path| run(folder, &["rev-list", "--max-parents=0", "main"]).trim().to_string();
+    let check = |what: &str, folder: &Path, remote: &str, names: &[&str]| {
+        run(folder, &["config", "lfs.locksverify", "false"]);
+        let branch = run(folder, &["branch", "--show-current"]).trim().to_string();
+        let new = run(folder, &["rev-parse", "HEAD"]).trim().to_string();
+        let update = format!("refs/heads/{branch} {new} refs/heads/{branch} {}\n", "0".repeat(new.len()));
+        let theirs = common::run_input(folder, &update, &["lfs", "pre-push", "--dry-run", remote, "x"]);
+        let mut theirs: Vec<&str> = theirs.lines().filter_map(|line| line.split(" => ").nth(1)).collect();
+        theirs.sort_unstable();
+        assert_eq!(theirs, names, "{what}: git-lfs");
+        let pushed = git.push(&git.open(folder).unwrap(), &branch, Some(remote), None);
+        if names.is_empty() {
+            pushed.unwrap_or_else(|error| panic!("{what}: {error:#}"));
+            return;
+        }
+        let error = format!("{:#}", pushed.unwrap_err());
+        let files = if names.len() == 1 { "file" } else { "files" };
+        assert!(names_files(&error, &format!("{} {files} ({})", names.len(), names.join(", "))), "{what}: {error}");
+        assert!(error.contains("Nothing was pushed"), "{what}: {error}");
+    };
+
+    let known = begun("lfs_push_first_known");
+    run(&known.seed, &["switch", "--quiet", "-c", "feature", &first(&known.seed)]);
+    known.commit("t.txt", "t\n");
+    check("a branch from the first commit", &known.seed, "origin", &[]);
+    run(&known.seed, &["switch", "--quiet", "-c", "more", &first(&known.seed)]);
+    known.commit("new.bin", &pointer("b"));
+    check("and one with a pointer of its own", &known.seed, "origin", &["new.bin"]);
+
+    let own = begun("lfs_push_first_own");
+    run(&own.seed, &["switch", "--quiet", "--orphan", "own"]);
+    own.commit("own.bin", &pointer("c"));
+    run(&own.seed, &["rm", "--quiet", "own.bin"]);
+    own.commit("e.txt", "e\n");
+    check("a beginning of its own", &own.seed, "origin", &["own.bin"]);
+    run(&own.seed, &["switch", "--quiet", "-c", "both", "main"]);
+    run(&own.seed, &["merge", "--quiet", "--no-edit", "--allow-unrelated-histories", "own"]);
+    check("a merge of it", &own.seed, "origin", &["own.bin"]);
+
+    // the last commit of the shallow repository has the pointer, the next one took it away
+    let shallow = begun("lfs_push_first_shallow");
+    shallow.commit("edge.bin", &pointer("d"));
+    run(&shallow.seed, &["rm", "--quiet", "edge.bin"]);
+    shallow.sandbox.commit(&shallow.seed, "removed");
+    run(&shallow.seed, &["push", "--quiet", "origin", "main"]);
+    let folder = shallow.sandbox.path(&["shallow"]);
+    let address = format!("file://{}", shallow.remote.to_string_lossy());
+    run(&shallow.sandbox.root, &["clone", "--quiet", "--depth", "2", &address, folder.to_str().unwrap()]);
+    run(&folder, &["remote", "set-url", "origin", shallow.remote.to_str().unwrap()]);
+    run(&folder, &["switch", "--quiet", "-c", "feature", "main~1"]);
+    shallow.sandbox.write(&folder, "t.txt", "t\n");
+    shallow.sandbox.commit(&folder, "t");
+    let empty = shallow.sandbox.path(&["empty.git"]);
+    run(&shallow.sandbox.root, &["init", "--quiet", "--bare", empty.to_str().unwrap()]);
+    run(&folder, &["remote", "add", "empty", empty.to_str().unwrap()]);
+    check("a remote that lacks where it is cut off", &folder, "empty", &["edge.bin"]);
+    check("a remote that has it", &folder, "origin", &[]);
+
+    // a branch of the remote is known here by the name of a commit that is not here
+    let gone = begun("lfs_push_first_gone");
+    let id = "12".repeat(run(&gone.seed, &["rev-parse", "HEAD"]).trim().len() / 2);
+    let name = gone.seed.join(".git/refs/remotes/origin/main");
+    std::fs::write(&name, format!("{id}\n")).unwrap();
+    run(&gone.seed, &["switch", "--quiet", "-c", "feature", &first(&gone.seed)]);
+    gone.commit("t.txt", "t\n");
+    check("the only branch that is known is not here", &gone.seed, "origin", &["first.bin"]);
+}
+
 /// `commits` commits after `main` of the remote on the branch `long`, which is then checked out as `main`. `file` says what
 /// each writes: a name and a content.
 fn long_history(case: &Case, commits: usize, file: &dyn Fn(usize) -> (&'static str, String)) {

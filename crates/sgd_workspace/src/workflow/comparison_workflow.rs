@@ -553,7 +553,9 @@ impl ComparisonWorkflow {
             return;
         };
         let document = &shown.document;
-        let external = self.external_action.clone().and_then(|action| action(&request, cx));
+        // (a bare repository has no file to open)
+        let is_bare = self.checkout().is_some_and(|checkout| checkout.is_bare);
+        let external = self.external_action.clone().filter(|_| !is_bare).and_then(|action| action(&request, cx));
         let (external_label, external_run) = match external {
             Some((label, run)) => (Some(label), Some(run)),
             None => (None, None),

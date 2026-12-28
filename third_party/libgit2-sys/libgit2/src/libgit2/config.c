@@ -179,6 +179,17 @@ int git_config_open_ondisk(git_config **out, const char *path)
 	return error;
 }
 
+git_config_backend *git_config__only_backend(const git_config *config)
+{
+	backend_entry *entry;
+
+	if (git_vector_length(&config->readers) != 1)
+		return NULL;
+
+	entry = git_vector_get(&config->readers, 0);
+	return entry->instance->backend;
+}
+
 int git_config_snapshot(git_config **out, git_config *in)
 {
 	int error = 0;

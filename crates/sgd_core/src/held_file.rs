@@ -14,7 +14,16 @@ use std::time::{Duration, Instant};
 
 /// `std::fs::read`.
 pub(crate) fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
-    patiently(path.as_ref(), || std::fs::read(path.as_ref()))
+    let answer = patiently(path.as_ref(), || std::fs::read(path.as_ref()));
+    // (a file that counts as held in a test cannot be read there: this is the error that Windows has for one)
+    #[cfg(test)]
+    let answer = answer.map_err(|error| {
+        match FREE_AFTER.get() > 0 && HELD.with_borrow(|held| held.as_deref() == Some(path.as_ref())) {
+            true => std::io::ErrorKind::ResourceBusy.into(),
+            false => error,
+        }
+    });
+    answer
 }
 
 /// `std::fs::read_to_string`.
@@ -103,14 +112,12 @@ pub(crate) fn no_wait() -> OneWait {
 }
 
 /// The waits of a write that begins now. What it needs and libgit2 reads, which waits for less than a tenth of a second, is
-/// waited for here, while nothing is changed. (`packed-refs` and the index are read through this module.)
+/// waited for here, while nothing is changed. (The index is read through this module.)
 /// `Git::in_write_lock` is the only place that calls it: the functions of `native_write`, called by themselves, do not wait.
 pub(crate) fn before_a_write(location: &RepositoryLocation) -> OneWait {
     let wait = one_wait(false);
     if cfg!(any(windows, test)) {
-        let files =
-            held_files(location).into_iter().filter(|(_, name)| !["packed-refs", "index"].contains(&name.as_str()));
-        for (file, _) in files {
+        for (file, _) in held_files(location).into_iter().filter(|(_, name)| name != "index") {
             is_free(&file);
         }
     }

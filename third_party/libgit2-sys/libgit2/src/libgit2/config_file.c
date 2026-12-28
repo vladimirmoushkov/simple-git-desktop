@@ -32,6 +32,9 @@ typedef struct config_file {
 	/* Simple Git Desktop: a file read for the URLs of `hasconfig:` is
 	 * watched like an included one, also while it is not there */
 	bool watched, absent;
+	/* Simple Git Desktop: README.md, patch 120. The file names others to be
+	 * included, and which ones are depends on the repository */
+	bool names_others;
 	git_futils_filestamp stamp;
 	unsigned char checksum[GIT_HASH_SHA256_SIZE];
 	char *path;
@@ -206,6 +209,42 @@ static bool config_file_readable(const char *path)
 	return git_fs_path_exists(path) && p_access(path, R_OK) == 0;
 }
 
+static int config_file_is_modified(int *modified, config_file *file);
+
+/*
+ * Simple Git Desktop: README.md, patch 120. The settings of the repository's own
+ * file as they were read for the format of the repository, if the file is
+ * still the same. `false`: it is to be read.
+ */
+static bool config_file_take_read(config_file_backend *b, const git_repository *repo)
+{
+	git_config_backend *backend;
+	config_file_backend *from;
+	git_config_list *list;
+	int modified;
+
+	if (b->level != GIT_CONFIG_LEVEL_LOCAL || !repo || !repo->format_config ||
+	    (backend = git_config__only_backend(repo->format_config)) == NULL)
+		return false;
+
+	from = GIT_CONTAINER_OF(backend, config_file_backend, parent);
+
+	if (from->file.names_others || strcmp(from->file.path, b->file.path) != 0)
+		return false;
+
+	if (config_file_is_modified(&modified, &from->file) < 0 || modified ||
+	    config_file_take_list(&list, from) < 0) {
+		git_error_clear();
+		return false;
+	}
+
+	git_config_list_free(b->config_list);
+	b->config_list = list;
+	git_futils_filestamp_set(&b->file.stamp, &from->file.stamp);
+	memcpy(b->file.checksum, from->file.checksum, sizeof(b->file.checksum));
+	return true;
+}
+
 static int config_file_open(git_config_backend *cfg, git_config_level_t level, const git_repository *repo)
 {
 	config_file_backend *b = GIT_CONTAINER_OF(cfg, config_file_backend, parent);
@@ -229,6 +268,9 @@ static int config_file_open(git_config_backend *cfg, git_config_level_t level, c
 	 */
 	if (p_access(b->file.path, R_OK) < 0)
 		return GIT_ENOTFOUND;
+
+	if (config_file_take_read(b, repo))
+		return 0;
 
 	res = config_file_read(b->config_list, repo, &b->file, level, 0, &hasconfig);
 	config_hasconfig_dispose(&hasconfig);
@@ -1244,6 +1286,11 @@ static int read_on_variable(
 		return result;
 
 	result = 0;
+
+	/* Simple Git Desktop: README.md, patch 120 */
+	if (!git__strcmp(entry->base.entry.name, "include.path") ||
+	    !git__prefixcmp(entry->base.entry.name, "includeif."))
+		parse_data->file->names_others = true;
 
 	/* Add or append the new config option */
 	if (!git__strcmp(entry->base.entry.name, "include.path"))

@@ -2,6 +2,7 @@
 //! antivirus scan or an editor on Windows) stays, and the operation goes on showing although it is done: that is said, with
 //! the file and what follows, and never fails what is done already.
 
+use crate::links::is_link_at;
 use std::io::{Error, ErrorKind, Result};
 use std::path::Path;
 
@@ -23,8 +24,12 @@ pub(super) const PICK: &str = "cherry-pick";
 pub(super) const ABORT: &str = "abort of the cherry-pick";
 pub(super) const SKIP: &str = "skip of the commit";
 
+/// The names that the two sides and the base of a stop have, which Git 2.98.0 writes at the markers when it makes the
+/// conflict again (`git checkout -m`). Git 2.56.1 and the engine write none.
+const LABELS: &str = "MERGE_LABELS";
+
 /// `MERGE_HEAD` first: the others show nothing without it.
-const OF_A_MERGE: [&str; 5] = ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_RR", "MERGE_LABELS"];
+const OF_A_MERGE: [&str; 5] = ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_RR", LABELS];
 
 /// `todo` first: without it nothing shows as in progress. Then `abort-safety`: without it an Abort takes HEAD for moved and
 /// takes back none of the commits that were made; it needs `head`, which therefore goes only after `todo` (test `what_stays_of_a_finished_pick_is_named_and_abort_keeps_the_commits`).
@@ -56,10 +61,6 @@ fn is_folder(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
 }
 
-fn is_link(path: &Path) -> bool {
-    path.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink())
-}
-
 /// Takes away the file or the link `path`, and never what a link leads to.
 fn remove_entry(path: &Path) -> Result<()> {
     #[cfg(windows)]
@@ -81,6 +82,17 @@ fn clear(folder: &Path, names: &[&str], folder_too: fn(&Path) -> Result<()>) -> 
         Some(Stays { name: name.to_string(), error, is_folder: is_folder(&path) })
     };
     names.iter().filter_map(stays).collect()
+}
+
+/// Takes away the names of an earlier stop. Called before a merge, a cherry-pick or a stash that stops writes its first own
+/// file, so that nothing that ends the application leaves them beside the new stop (test
+/// `an_older_labels_file_is_gone_before_a_stop_is_written_down`). Whoever fails after this and puts everything back leaves
+/// them out: they named the sides of something that is over. For the same reason a file that another program holds open
+/// stops nothing.
+pub(crate) fn forget_labels(git_dir: &Path) {
+    if let Err(error) = retried(&git_dir.join(LABELS), remove_entry) {
+        log::warn!("{LABELS} of an earlier stop stays: {error}");
+    }
 }
 
 /// The merge is over, by a commit or because there was nothing to join.
@@ -112,7 +124,7 @@ pub(super) fn sequencer_folder(git_dir: &Path) -> String {
 
 /// Whether a link has the name of the folder of a cherry-pick of several commits: its files would be written behind it.
 pub(super) fn sequence_is_a_link(git_dir: &Path) -> bool {
-    is_link(&git_dir.join("sequencer"))
+    is_link_at(&git_dir.join("sequencer"))
 }
 
 /// Takes away the folder of a cherry-pick that could not be written whole. What is left of it: nothing, something that shows
@@ -138,7 +150,7 @@ fn clear_sequence(git_dir: &Path) -> Left {
     // there of everything, says "could not remove '.git/sequencer'", fails, and leaves the link (test
     // `nothing_goes_behind_a_link_in_the_place_of_the_sequencer_folder`).
     if !is_folder(&folder) {
-        let gone = if is_link(&folder) { retried(&folder, remove_entry) } else { Ok(()) };
+        let gone = if is_link_at(&folder) { retried(&folder, remove_entry) } else { Ok(()) };
         return gone
             .err()
             .map(|error| Stays { name: "sequencer".to_string(), error, is_folder: false })

@@ -1,25 +1,22 @@
 //! In-process patches must equal `git diff` with the same options. Port of `PatchEquivalenceTests.cs`.
 //!
 //! C# compares the in-process patch text with Git's output byte for byte. Here the public read (`Git::patch`, the
-//! complete patch every view reads) is compared between the default route and the command route (`git diff` with
-//! `PatchArguments`), line by line with carriage returns kept, and `last_route("patch")` says which route answered.
-//! C#'s other line options (a line limit, carriage returns stripped) have no Rust counterpart: the app reads
-//! complete patches only.
+//! complete patch every view reads) is compared with the lines of `git diff` with the same options, with carriage
+//! returns kept, and `last_route("patch")` says which route answered. C#'s other line options (a line limit, carriage
+//! returns stripped) have no Rust counterpart: the app reads complete patches only.
 
 mod common;
 
-use common::{Sandbox, run, run_input};
-use sgd_core::{DiffKind, DiffRequest, Git, PatchLine, PatchLineKind, ReadOptions, ReadRoute, RepositoryLocation};
+use common::{Sandbox, oracle, run, run_input};
+use sgd_core::{DiffKind, DiffRequest, Git, PatchLine, PatchLineKind, ReadOptions, RepositoryLocation};
 use std::path::{Path, PathBuf};
 
 const FOUR_MIB: u64 = 4 * 1024 * 1024;
 
-fn routes(native_patch_byte_limit: u64) -> (Git, Git) {
+fn engine(native_patch_byte_limit: u64) -> Git {
     let native = common::git();
     native.set_read_options(ReadOptions { native_patch_byte_limit, ..ReadOptions::default() });
-    let command = common::git();
-    command.set_read_options(ReadOptions { patch: ReadRoute::Command, ..ReadOptions::default() });
-    (native, command)
+    native
 }
 
 fn request(
@@ -42,31 +39,20 @@ fn request(
 }
 
 /// The in-process patch when that route answered, compared with Git's; None when it declined.
-fn compare(
-    native: &Git,
-    command: &Git,
-    location: &RepositoryLocation,
-    request: &DiffRequest,
-) -> Option<Vec<PatchLine>> {
+fn compare(native: &Git, location: &RepositoryLocation, request: &DiffRequest) -> Option<Vec<PatchLine>> {
     let lines = native.patch(location, request).expect("patch");
     if native.last_route("patch") != Some("native") {
         return None;
     }
-    let expected = command.patch(location, request).expect("git diff");
-    assert_eq!(command.last_route("patch"), Some("command"));
+    let expected = oracle::patch(request).expect("git diff");
+    assert!(!expected.is_empty(), "nothing to compare: {request:?}");
     assert_eq!(expected, lines, "{request:?}");
     Some(lines)
 }
 
 /// Compares the patches of up to `files_per_commit` files of each of the last `max_commits` first-parent commits;
 /// returns how many the in-process route answered.
-fn compare_commit_patches(
-    native: &Git,
-    command: &Git,
-    repo: &Path,
-    max_commits: usize,
-    files_per_commit: usize,
-) -> usize {
+fn compare_commit_patches(native: &Git, repo: &Path, max_commits: usize, files_per_commit: usize) -> usize {
     let location = native.open(repo).expect("open");
     let mut answered = 0;
     let log = run(repo, &["log", &format!("-{max_commits}"), "--first-parent", "--format=%H %P"]);
@@ -79,7 +65,7 @@ fn compare_commit_patches(
         };
         for file in files.split('\0').filter(|f| !f.is_empty()).take(files_per_commit) {
             let request = request(&location, file, DiffKind::Commit, Some(commit), parent);
-            if compare(native, command, &location, &request).is_some() {
+            if compare(native, &location, &request).is_some() {
                 answered += 1;
             }
         }
@@ -175,8 +161,8 @@ fn commit_and_worktree_patches_match_git_for_special_cases() {
     sandbox.write(&repo, "src/functions.c", &blanked.join("\n"));
     sandbox.commit(&repo, "more edits");
 
-    let (native, command) = routes(FOUR_MIB);
-    let answered = compare_commit_patches(&native, &command, &repo, 200, 12);
+    let native = engine(FOUR_MIB);
+    let answered = compare_commit_patches(&native, &repo, 200, 12);
     assert!(answered >= 15, "native patches compared: {answered}");
 
     // Worktree patches (index -> working file), including CRLF content and a no-newline end.
@@ -197,7 +183,7 @@ fn commit_and_worktree_patches_match_git_for_special_cases() {
     let mut worktree_answered = 0;
     for file in ["src/functions.c", "eol/crlf.txt", "eol/no-newline.txt", "with space/file name.txt"] {
         let request = request(&location, file, DiffKind::Worktree, None, None);
-        if compare(&native, &command, &location, &request).is_some() {
+        if compare(&native, &location, &request).is_some() {
             worktree_answered += 1;
         }
     }
@@ -205,7 +191,7 @@ fn commit_and_worktree_patches_match_git_for_special_cases() {
 }
 
 #[test]
-fn complete_patches_keep_long_lines_and_carriage_returns_on_both_routes() {
+fn complete_patches_keep_long_lines_and_carriage_returns() {
     let sandbox = Sandbox::new("complete_patches_keep_long_lines_and_carriage_returns");
     let repo = sandbox.init("repo");
     let long = |extra: bool| {
@@ -220,27 +206,19 @@ fn complete_patches_keep_long_lines_and_carriage_returns_on_both_routes() {
     sandbox.write(&repo, "long.txt", &long(true));
     sandbox.write(&repo, "eol.txt", "one\r\ntwo\nthree\n");
     let second = sandbox.commit(&repo, "edit");
-    let (native, command) = routes(ReadOptions::default().native_patch_byte_limit);
+    let native = engine(ReadOptions::default().native_patch_byte_limit);
     let location = native.open(&repo).unwrap();
 
-    let long_patch = compare(
-        &native,
-        &command,
-        &location,
-        &request(&location, "long.txt", DiffKind::Commit, Some(&second), Some(&first)),
-    )
-    .expect("the in-process route answers");
+    let long_patch =
+        compare(&native, &location, &request(&location, "long.txt", DiffKind::Commit, Some(&second), Some(&first)))
+            .expect("the in-process route answers");
     let complete_line = format!("{}!", "c".repeat(16_000));
     assert!(long_patch.iter().any(|line| line.text.ends_with(&complete_line)));
     assert!(!long_patch.iter().any(|line| line.text.ends_with("[line shortened]")));
 
-    let eol_patch = compare(
-        &native,
-        &command,
-        &location,
-        &request(&location, "eol.txt", DiffKind::Commit, Some(&second), Some(&first)),
-    )
-    .expect("the in-process route answers");
+    let eol_patch =
+        compare(&native, &location, &request(&location, "eol.txt", DiffKind::Commit, Some(&second), Some(&first)))
+            .expect("the in-process route answers");
     let has = |kind: PatchLineKind, old: Option<u32>, new: Option<u32>, text: &str| {
         eol_patch
             .iter()
@@ -272,15 +250,14 @@ fn index_abbreviations_follow_the_object_count_and_stay_unique() {
     sandbox.write(&repo, "loose.txt", "a loose object\n");
     sandbox.commit(&repo, "loose objects next to packed ones");
 
-    let (native, command) = routes(FOUR_MIB);
-    assert!(compare_commit_patches(&native, &command, &repo, 2, 12) >= 2);
+    let native = engine(FOUR_MIB);
+    assert!(compare_commit_patches(&native, &repo, 2, 12) >= 2);
     // C# reads the cached length (`GitAbbreviation.Cached`); here the patch's own index line shows it.
     let location = native.open(&repo).unwrap();
     let head = run(&repo, &["rev-parse", "HEAD"]).trim().to_string();
     let parent = run(&repo, &["rev-parse", "HEAD~1"]).trim().to_string();
     let patch = compare(
         &native,
-        &command,
         &location,
         &request(&location, "objects/0/5.txt", DiffKind::Commit, Some(&head), Some(&parent)),
     )
@@ -306,8 +283,8 @@ fn fixture_history_patches_match_git(tier: &str, commits: usize) {
         eprintln!("skipped: fixture {} is not present", repo.display());
         return;
     }
-    let (native, command) = routes(FOUR_MIB);
-    assert!(compare_commit_patches(&native, &command, &repo, commits, 12) > 0);
+    let native = engine(FOUR_MIB);
+    assert!(compare_commit_patches(&native, &repo, commits, 12) > 0);
 }
 
 #[test]
@@ -321,8 +298,8 @@ fn fixture_history_patches_match_git_large() {
 }
 
 /// `diff.suppressBlankEmpty=true` makes Git print a blank context line as an empty line. The displayed patch must not
-/// depend on it: the command route forces the option off (the parser reads an empty line as the end of a hunk), the
-/// in-process routes answer it with the setting off, and an exported patch keeps the user's setting.
+/// depend on it: Git is asked with the option forced off, the in-process route answers the same under either setting,
+/// and an exported patch keeps the user's setting.
 #[test]
 fn suppress_blank_empty_does_not_change_the_displayed_patch() {
     let sandbox = Sandbox::new("suppress_blank_empty_display");
@@ -337,29 +314,32 @@ fn suppress_blank_empty_does_not_change_the_displayed_patch() {
     let read = |setting: &str| {
         run(&repo, &["config", "diff.suppressBlankEmpty", setting]);
         // Fresh instances: nothing cached from the other setting.
-        let (native, command) = routes(FOUR_MIB);
+        let native = engine(FOUR_MIB);
         let location = native.open(&repo).expect("open");
         let worktree = request(&location, "m.txt", DiffKind::Worktree, None, None);
         let commit = request(&location, "m.txt", DiffKind::Commit, Some(&second), Some(&root));
         let mut results = Vec::new();
         for request in [&worktree, &commit] {
-            let by_command = command.patch(&location, request).expect("git diff");
+            let by_git = oracle::patch(request).expect("git diff");
             let by_default = native.patch(&location, request).expect("patch");
-            results.push((by_command, by_default, native.last_route("patch").map(String::from)));
+            results.push((by_git, by_default, native.last_route("patch").map(String::from)));
         }
         let mut exported = Vec::new();
-        command.export_diff(&worktree, &mut exported, None).expect("export");
+        native.export_patch(&location, &worktree, &mut exported, None).expect("export");
+        let by_git = oracle::diff(&worktree, false).expect("export by git");
+        assert_eq!(String::from_utf8_lossy(&exported), String::from_utf8_lossy(&by_git), "{setting}");
         (results, String::from_utf8_lossy(&exported).into_owned())
     };
     let (plain, plain_export) = read("false");
     let (suppressed, suppressed_export) = read("true");
-    for ((plain_command, plain_default, _), (command, default, route)) in plain.iter().zip(&suppressed) {
-        assert_eq!(plain_command, plain_default, "the default route equals Git's without the setting");
-        assert_eq!(command, plain_command, "the command route does not depend on the setting");
-        assert_eq!(default, plain_command, "the default route does not depend on the setting");
+    for ((plain_git, plain_default, _), (by_git, default, route)) in plain.iter().zip(&suppressed) {
+        assert!(!plain_git.is_empty(), "nothing to compare");
+        assert_eq!(plain_git, plain_default, "the default route equals Git's without the setting");
+        assert_eq!(by_git, plain_git, "Git's lines with the option forced off do not depend on the setting");
+        assert_eq!(default, plain_git, "the default route does not depend on the setting");
         assert_eq!(route.as_deref(), Some("native"), "the in-process route answers under the setting");
         assert!(
-            command.iter().any(|line| line.kind == PatchLineKind::Context && line.text == " "),
+            by_git.iter().any(|line| line.kind == PatchLineKind::Context && line.text == " "),
             "the blank context line is a context line"
         );
     }

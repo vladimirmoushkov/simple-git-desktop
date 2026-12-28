@@ -478,8 +478,40 @@ struct Settings {
     renormalize: bool,
     /// the most files Git pairs by content (`merge.renameLimit`, else `diff.renameLimit`)
     rename_limit: Option<(i64, &'static str)>,
+    /// What libgit2 is told of the two limits.
+    limits: Limits,
     /// `diff.algorithm`
     algorithm: Algorithm,
+}
+
+/// The rename limits libgit2 is told, so that all of a merge follows what was set when it began. (Test
+/// `the_limits_libgit2_is_told_are_those_it_would_read`.)
+#[derive(Clone, Copy)]
+struct Limits {
+    /// of a search in one side: `diff.renameLimit`
+    side: usize,
+    /// of the merge: `merge.renameLimit`, else `diff.renameLimit`
+    merge: u32,
+}
+
+impl Limits {
+    /// What a merge tells libgit2. A small limit would only make it miss moved files that Git finds, as it counts otherwise: where
+    /// one matters to Git, the merge is refused ([`within_rename_limit`]). So it is told no less than without a setting.
+    fn read(config: &git2::Config) -> Limits {
+        let Limits { side, merge } = Limits::as_libgit2_reads(config);
+        Limits { side: side.max(1_000), merge: merge.max(1_000) }
+    }
+
+    fn as_libgit2_reads(config: &git2::Config) -> Limits {
+        // (0 counts as not set, and so does what is no number)
+        let number = |key: &str| config.get_i32(key).ok().filter(|limit| *limit != 0);
+        let diff = number("diff.renamelimit");
+        Limits {
+            // (a negative one is as good as none)
+            side: diff.map_or(1_000, |limit| usize::try_from(limit).unwrap_or(usize::MAX)),
+            merge: number("merge.renamelimit").or(diff).and_then(|limit| u32::try_from(limit).ok()).unwrap_or(1_000),
+        }
+    }
 }
 
 /// What decides how a merge goes, read once before its first step: also the merges of merge bases, however many they are,
@@ -503,7 +535,14 @@ impl<'a> Rules<'a> {
         skip: &'a [&'a str],
         route: Route,
     ) -> Result<std::result::Result<Rules<'a>, Refusal>> {
-        let settings = match read_settings(repo, skip) {
+        let Ok(config) = crate::config_value::as_they_are(repo) else {
+            return Ok(refuse_as_git(
+                "settings: unreadable",
+                "the Git configuration cannot be read",
+                "Correct it and try again",
+            ));
+        };
+        let settings = match read_settings(&config, skip) {
             Ok(settings) => settings,
             Err(refusal) => return Ok(Err(refusal)),
         };
@@ -511,26 +550,21 @@ impl<'a> Rules<'a> {
             skip,
             route,
             settings,
-            drivers: Drivers::read(repo)?,
+            drivers: Drivers::read(&config)?,
             attributes: MergeAttributes::new(repo),
             style: super::merge_state::conflict_style(repo),
             most_marked_levels: MOST_MARKED_LEVELS,
         }))
     }
 
-    /// Whether libgit2, which has just merged and reads these for itself, still finds what the merge began with: for the
-    /// files of `paths`, and with `renames` for a search of moved files.
-    fn are_libgit2s(&self, repo: &Repository, paths: &BTreeSet<Vec<u8>>, renames: bool) -> Result<bool> {
-        let now = Drivers::read(repo)?;
-        Ok((&now.default, now.broken) == (&self.drivers.default, self.drivers.broken)
-            && (!renames
-                || read_settings(repo, self.skip)
-                    .is_ok_and(|settings| settings.rename_limit == self.settings.rename_limit))
-            && (self.skip.contains(&"attributes")
-                || paths.iter().all(|path| match self.attributes.of(path) {
-                    Ok(_) => self.attributes.of_both(path).is_ok(),
-                    Err(_) => true,
-                })))
+    /// Whether libgit2, which has just merged and reads the attributes for itself, still finds what the merge began with, for
+    /// the files of `paths`. (The settings it is told: [`Limits`] and `merge.default`.)
+    fn are_libgit2s(&self, paths: &BTreeSet<Vec<u8>>) -> bool {
+        self.skip.contains(&"attributes")
+            || paths.iter().all(|path| match self.attributes.of(path) {
+                Ok(_) => self.attributes.of_both(path).is_ok(),
+                Err(_) => true,
+            })
     }
 }
 
@@ -543,24 +577,18 @@ fn git_bool(value: &str) -> Option<bool> {
     }
 }
 
-fn read_settings(repo: &Repository, skip: &[&str]) -> std::result::Result<Settings, Refusal> {
-    let Ok(config) = repo.config() else {
-        return refuse_as_git(
-            "settings: unreadable",
-            "the Git configuration cannot be read",
-            "Correct it and try again",
-        );
-    };
+fn read_settings(config: &git2::Config, skip: &[&str]) -> std::result::Result<Settings, Refusal> {
     let mut settings = Settings {
         renames: true,
         directory_renames: true,
         renormalize: false,
         rename_limit: None,
-        algorithm: Algorithm::of_merges(&config)?,
+        limits: Limits::read(config),
+        algorithm: Algorithm::of_merges(config)?,
     };
     // an entry without a value is a true boolean for Git
-    let valueless = |key: &str| config.get_entry(key).is_ok_and(|entry| !entry.has_value());
-    let read = |key: &str| config_flag(&config, key).or_else(|| valueless(key).then(String::new));
+    let stands_alone = |key: &str| config.get_entry(key).is_ok_and(|entry| !entry.has_value());
+    let read = |key: &str| config_flag(config, key).or_else(|| stands_alone(key).then(String::new));
     if let Some(v) = read("merge.renormalize") {
         match git_bool(&v) {
             Some(on) => settings.renormalize = on,
@@ -597,7 +625,7 @@ fn read_settings(repo: &Repository, skip: &[&str]) -> std::result::Result<Settin
     for (key, reason) in
         [("diff.renamelimit", "settings: diff.renameLimit"), ("merge.renamelimit", "settings: merge.renameLimit")]
     {
-        if let Some(v) = config_flag(&config, key) {
+        if let Some(v) = config_flag(config, key) {
             match v.parse::<i64>() {
                 Ok(limit) if limit > 0 => settings.rename_limit = Some((limit, reason)),
                 _ => gate!(skip, reason, format!("the setting {key} is {v}, which is not followed here")),
@@ -664,7 +692,7 @@ fn scan_attributes(
         }
     }
     let mut files = crate::config_context::active_attribute_files();
-    if let Ok(config) = repo.config() {
+    if let Ok(config) = crate::config_value::as_they_are(repo) {
         match config.get_path("core.attributesfile") {
             // it takes the place of the person's standard file
             Ok(file) => files = files.into_iter().filter(|(_, own)| !own).chain([(file, true)]).collect(),
@@ -894,7 +922,8 @@ pub(super) struct ContentRules<'r> {
 
 impl ContentRules<'_> {
     pub(super) fn read(repo: &Repository) -> Result<ContentRules<'_>> {
-        Ok(ContentRules { attributes: MergeAttributes::new(repo), default: Drivers::read(repo)?.default })
+        let config = crate::config_value::as_they_are(repo)?;
+        Ok(ContentRules { attributes: MergeAttributes::new(repo), default: Drivers::read(&config)?.default })
     }
 
     /// The way Git merges the conflicted file at `path` by its merge attribute (or `merge.default`). The error is why that
@@ -960,8 +989,7 @@ struct Drivers {
 }
 
 impl Drivers {
-    fn read(repo: &Repository) -> Result<Drivers> {
-        let config = repo.config()?;
+    fn read(config: &git2::Config) -> Result<Drivers> {
         let mut drivers = Drivers { own: BTreeSet::new(), default: None, broken: false };
         let mut entries = config.entries(Some("^merge\\."))?;
         while let Some(entry) = entries.next() {
@@ -979,6 +1007,13 @@ impl Drivers {
             }
         }
         Ok(drivers)
+    }
+
+    /// The driver of a file without a `merge` attribute, for libgit2: without the setting it is the text merge.
+    /// (One without a value is refused before a file is merged.)
+    fn for_libgit2(&self) -> std::ffi::CString {
+        let name = self.default.as_deref().filter(|_| !self.broken).unwrap_or(b"text");
+        std::ffi::CString::new(name).expect("a setting has no NUL")
     }
 
     /// Whether no file can meet one of them: nothing has to be asked for any path.
@@ -1572,10 +1607,11 @@ fn git_score(src: &[u8], dst: &[u8]) -> u32 {
     percent(Stock::of(content(src)).score(content(dst))) as u32
 }
 
-fn side(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, detect: bool) -> Result<Side> {
+/// `renames`: the limit of the search for them, or none is made.
+fn side(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, renames: Option<usize>) -> Result<Side> {
     let mut out = Side::empty();
     changed_walk(repo, Some(base), Some(tip), None, &mut out)?;
-    if detect { with_renames(repo, base, tip, out) } else { Ok(out) }
+    if let Some(limit) = renames { with_renames(repo, base, tip, out, limit) } else { Ok(out) }
 }
 
 /// The two sides of a merge of one base. With `whole`, a folder that only one side changed is not read: nothing in it
@@ -1585,11 +1621,11 @@ fn side(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, detect: bool) -> Res
 fn both_sides(
     repo: &Repository,
     [base, ours, theirs]: [&Tree<'_>; 3],
-    detect: bool,
+    renames: Option<usize>,
     whole: bool,
 ) -> Result<(Side, Side)> {
     if !whole {
-        return Ok((side(repo, base, ours, detect)?, side(repo, base, theirs, detect)?));
+        return Ok((side(repo, base, ours, renames)?, side(repo, base, theirs, renames)?));
     }
     let walk = |tip: &Tree<'_>, other: &Tree<'_>| -> Result<Side> {
         let mut out = Side::empty();
@@ -1601,16 +1637,16 @@ fn both_sides(
         !a.whole.is_empty() && (!a.deleted.is_empty() || !a.typechanged.is_empty() || met_unpaired(a, b).is_some())
     };
     let (all_mine, all_their) = (content_matters(&mine, &their), content_matters(&their, &mine));
-    let settle = |walked: Side, tip: &Tree<'_>, all: bool| match (all, detect) {
-        (true, _) => side(repo, base, tip, detect),
-        (false, true) => with_renames(repo, base, tip, walked),
-        (false, false) => Ok(walked),
+    let settle = |walked: Side, tip: &Tree<'_>, all: bool| match (all, renames) {
+        (true, _) => side(repo, base, tip, renames),
+        (false, Some(limit)) => with_renames(repo, base, tip, walked, limit),
+        (false, None) => Ok(walked),
     };
     Ok((settle(mine, ours, all_mine)?, settle(their, theirs, all_their)?))
 }
 
 /// `out`, the changed walk of `base` and `tip`, with the pairs that may be renames.
-fn with_renames(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, mut out: Side) -> Result<Side> {
+fn with_renames(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, mut out: Side, limit: usize) -> Result<Side> {
     let mut options = DiffOptions::new();
     options.include_typechange(true);
     if out.added.len() * out.deleted.len() > 3000 {
@@ -1650,7 +1686,7 @@ fn with_renames(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, mut out: Sid
     // what libgit2 pairs at a low threshold is a candidate too
     let mut diff = repo.diff_tree_to_tree(Some(base), Some(tip), Some(&mut options))?;
     let mut find = DiffFindOptions::new();
-    find.renames(true).rename_threshold(30).copies(false);
+    find.renames(true).rename_threshold(30).copies(false).rename_limit(limit);
     diff.find_similar(Some(&mut find))?;
     for delta in diff.deltas() {
         if delta.status() == Delta::Renamed {
@@ -1681,7 +1717,7 @@ fn with_renames(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, mut out: Sid
     if !by_score.is_empty() {
         let mut strict = repo.diff_tree_to_tree(Some(base), Some(tip), Some(&mut options))?;
         let mut find = DiffFindOptions::new();
-        find.renames(true).rename_threshold(FIRM).copies(false);
+        find.renames(true).rename_threshold(FIRM).copies(false).rename_limit(limit);
         strict.find_similar(Some(&mut find))?;
         for delta in strict.deltas() {
             if delta.status() == Delta::Renamed {
@@ -2874,7 +2910,7 @@ fn compute_reading(
     let trees = [base_tree, our_tree, their_tree];
     // The two sides first: the checks of case and submodules read only what changed from them. A side that cannot
     // be read is refused as before, after the checks that came first then (they read every folder).
-    let sides = both_sides(repo, trees, settings.renames, whole);
+    let sides = both_sides(repo, trees, settings.renames.then_some(settings.limits.side), whole);
     let (mine, theirs_side) = match sides {
         Ok(sides) => sides,
         Err(error) => {
@@ -3054,9 +3090,13 @@ fn compute_reading(
         )));
     }
     let mut options = settings.algorithm.merge_options();
-    options.find_renames(detect_renames).rename_threshold(50);
+    options
+        .find_renames(detect_renames)
+        .rename_threshold(50)
+        .target_limit(settings.limits.merge)
+        .default_driver(drivers.for_libgit2());
     let mut index = repo.merge_trees(base_tree, our_tree, their_tree, Some(&options))?;
-    if !rules.are_libgit2s(repo, &by_content, detect_renames)? && !skip.contains(&"settings: changed") {
+    if !rules.are_libgit2s(&by_content) && !skip.contains(&"settings: changed") {
         return Ok(Some(changed_meanwhile()));
     }
     added_with_two_modes(&mut index, &mine, &theirs_side)?;
@@ -3232,6 +3272,81 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A merge and a search for moved files give the same with the limits and the driver they are told as with those they read
+    /// from the settings themselves.
+    #[test]
+    fn the_limits_libgit2_is_told_are_those_it_would_read() {
+        let root = std::env::temp_dir().join(format!("simplegit-limits-{}", crate::revisions::unique_name()));
+        let repo = Repository::init(&root).unwrap();
+        let tree = |folder: &str, first: &str, last: &str| {
+            let mut files = Files::new();
+            for n in 0..5 {
+                let middle: String = (0..20).map(|line| format!("{n} line {line}\n")).collect();
+                let id = repo.blob(format!("{first}{middle}{last}").as_bytes()).unwrap();
+                files.insert(format!("{folder}/{n}"), (0o100644, id));
+            }
+            // (merged by content, and a conflict without a driver that says otherwise)
+            files.insert("both".into(), (0o100644, repo.blob(format!("{first}{last}").as_bytes()).unwrap()));
+            repo.find_tree(write_tree(&repo, &files)).unwrap()
+        };
+        let (base, ours, theirs) = (tree("a", "1\n", "2\n"), tree("b", "one\n", "2\n"), tree("a", "1\n", "two\n"));
+        let config = root.join(".git/config");
+        let plain = std::fs::read_to_string(&config).unwrap();
+        let limits =
+            ["", "=", "= 0", "= -1", "= -3", "= 1", "= 2", "= 4", "= 5", "= 6", "= 1k", "= 3g", "= many", "= 4x"];
+        let drivers = ["text", "binary", "union", "not-there", "\"\""].map(|name| format!("= {name}"));
+        let mut cases: Vec<String> = vec![String::new()];
+        for diff in limits {
+            cases.push(format!("[diff]\n\trenameLimit {diff}\n"));
+            for merge in limits {
+                cases.push(format!("[diff]\n\trenameLimit {diff}\n[merge]\n\trenameLimit {merge}\n"));
+            }
+        }
+        cases.extend(limits.map(|merge| format!("[merge]\n\trenameLimit {merge}\n")));
+        cases.extend(drivers.map(|driver| format!("[merge]\n\tdefault {driver}\n")));
+        let (mut merges, mut searches) = (BTreeSet::new(), BTreeSet::new());
+        for case in &cases {
+            std::fs::write(&config, format!("{plain}{case}")).unwrap();
+            let repo = Repository::open(&root).unwrap();
+            let settings = crate::config_value::as_they_are(&repo).unwrap();
+            let (told, driver) = (Limits::as_libgit2_reads(&settings), Drivers::read(&settings).unwrap().for_libgit2());
+            let [with, without] = [true, false].map(|tell| {
+                let mut options = git2::MergeOptions::new();
+                options.find_renames(true).rename_threshold(50);
+                if tell {
+                    options.target_limit(told.merge).default_driver(driver.clone());
+                }
+                let index = repo.merge_trees(&base, &ours, &theirs, Some(&options)).unwrap();
+                let merged: Vec<_> = index.iter().map(|entry| (entry.path, entry.flags >> 12 & 3, entry.id)).collect();
+                let mut diff = repo.diff_tree_to_tree(Some(&base), Some(&ours), None).unwrap();
+                let mut find = DiffFindOptions::new();
+                find.renames(true).rename_threshold(30);
+                if tell {
+                    find.rename_limit(told.side);
+                }
+                diff.find_similar(Some(&mut find)).unwrap();
+                let found: Vec<_> = diff
+                    .deltas()
+                    .map(|delta| (delta.status() as u32, delta.old_file().path_bytes().map(<[u8]>::to_vec)))
+                    .collect();
+                (merged, found)
+            });
+            assert_eq!(with, without, "{case:?}");
+            merges.insert(with.0);
+            searches.insert(with.1);
+        }
+        // (moved files found or not; one conflict and the drivers' ways)
+        assert!(
+            merges.len() >= 3 && searches.len() >= 2,
+            "fixture: {} merges, {} searches",
+            merges.len(),
+            searches.len()
+        );
+        drop((base, ours, theirs));
+        drop(repo);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// Twin A of S6 phase 1: `side()`, built from the changed walk, against the side libgit2's tree diff gives (the code
     /// before the walk, kept here as the oracle), on random tree pairs. Also: every folder the walk opened differs
     /// between the two trees. `SGD_WALK_CASES` sets the number of pairs (400).
@@ -3251,7 +3366,7 @@ mod tests {
             let (base_tree, tip_tree) = (write_tree(&repo, &base), write_tree(&repo, &tip));
             let (base_tree, tip_tree) = (repo.find_tree(base_tree).unwrap(), repo.find_tree(tip_tree).unwrap());
             for detect in [false, true] {
-                let ours = side(&repo, &base_tree, &tip_tree, detect).unwrap();
+                let ours = side(&repo, &base_tree, &tip_tree, detect.then_some(1_000)).unwrap();
                 let oracle = side_libgit2(&repo, &base_tree, &tip_tree, detect).unwrap();
                 let shown = |side: &Side| {
                     format!(

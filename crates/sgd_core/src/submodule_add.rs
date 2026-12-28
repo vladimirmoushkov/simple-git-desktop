@@ -133,7 +133,6 @@ impl Git {
             .ok_or_else(|| git_error("fatal: this operation must be run in a work tree", 128))?;
         let repo = self.open_for_submodules(checkout)?;
         let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
-        Self::refuse_active_pathspecs(&config)?;
         crate::native_write::interrupted_merge::before_write(&repo, OP)?;
         crate::native_write::stopped_switch::before_write(self, &repo, cancel)?;
         // (typed by a person, or pasted with its accents in pieces)
@@ -264,6 +263,8 @@ submodule; the kept repository is in .git/modules.",
             return Err(git_error(format!("fatal: could not read .gitmodules: {error}"), 128));
         }
         refuse_without_gitmodules(&repo, &modules_file)?;
+        // (asked before the clone, too: a pattern that can't be used stops it here)
+        crate::submodule_in_use::takes_in(&config, relative).unsupported(OP)?;
         cancel.check()?;
         let own_config = checkout.common_directory.join("config");
         let mut hooks = HookSet::locate(self, &repo, OP)?;
@@ -318,7 +319,7 @@ submodule; the kept repository is in .git/modules.",
             settings_written = Some(Written::write(&own_config, OP, |_| {
                 let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
                 let mut settings = vec![(url_key.as_str(), realrepo.as_str())];
-                if !Self::is_active(&config, name) {
+                if !crate::submodule_in_use::takes_in(&config, relative).unsupported(OP)? {
                     settings.push((active_key.as_str(), "true"));
                 }
                 Ok(settings)

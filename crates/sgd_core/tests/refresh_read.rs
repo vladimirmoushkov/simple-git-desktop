@@ -1,24 +1,29 @@
-//! Reads a refresh makes without a Git process: the stash list from the stash reflog (equal to `git stash list` on both
-//! routes) and the configured author, kept while the configuration files and HEAD are unchanged. Port of
-//! `RefreshReadTests.cs`.
+//! Reads a refresh makes without a Git process: the stash list from the stash reflog (equal to what
+//! `git log --walk-reflogs` lists) and the configured author, kept while the configuration files and HEAD are
+//! unchanged. Port of `RefreshReadTests.cs`.
 
 mod common;
 
-use common::{Sandbox, run};
-use sgd_core::{ReadOptions, ReadRoute, StashEntry};
+use common::{Sandbox, oracle, run};
+use sgd_core::StashEntry;
 use std::path::Path;
 
-/// The list on the default route (which must be the in-process one) and on the command route.
-fn both_routes(repo: &Path) -> (Vec<StashEntry>, Vec<StashEntry>) {
+/// The list the built-in engine reads, which must be the one of the stash reflog as Git lists it: every entry's commit,
+/// the subject and the time, in Git's order.
+fn stashes_as_git(repo: &Path) -> Vec<StashEntry> {
+    // (the file's other tests read with this constructor too: an instance of another configuration would take libgit2's
+    // search paths from them)
     let native = common::git();
-    let command = common::git();
-    command.set_read_options(ReadOptions { stash: ReadRoute::Command, ..ReadOptions::default() });
     let location = native.open(repo).unwrap();
-    let from_native = native.stashes(&location).unwrap();
+    let entries = native.stashes(&location).unwrap();
     assert_eq!(native.last_route("stash"), Some("native"), "the in-process route really answers");
-    let from_command = command.stashes(&location).unwrap();
-    assert_eq!(command.last_route("stash"), Some("command"));
-    (from_native, from_command)
+    let gits = oracle::stashes(repo);
+    assert!(!gits.is_empty(), "nothing to compare");
+    let read: Vec<(String, String, i64)> =
+        entries.iter().map(|e| (e.id.clone(), e.subject.clone(), e.created)).collect();
+    assert_eq!(read, gits);
+    assert!(entries.iter().enumerate().all(|(n, entry)| entry.index == n), "{entries:?}");
+    entries
 }
 
 #[test]
@@ -42,9 +47,13 @@ fn the_stash_list_read_in_process_equals_gits() {
     // Drop one in the middle: Git rewrites the reflog, refs/stash stays.
     run(&repo, &["stash", "drop", "--quiet", "stash@{2}"]);
 
-    let (native, command) = both_routes(&repo);
-    assert_eq!(command, native);
-    assert_eq!(native.len(), 3);
+    let native = stashes_as_git(&repo);
+    let shown: Vec<(&str, Option<&str>, bool)> =
+        native.iter().map(|e| (e.message.as_str(), e.branch.as_deref(), e.is_work_in_progress)).collect();
+    assert_eq!(shown.len(), 3, "{shown:?}");
+    assert_eq!(shown[0], ("Only staged", Some("feature/x"), false));
+    assert_eq!(shown[1], ("Ünïcødé: ファイル and a colon", None, false));
+    assert_eq!(shown[2], ("Fix the login form", Some("main"), false));
 }
 
 #[test]
@@ -56,8 +65,7 @@ fn packed_references_and_an_empty_list_match_git() {
     sandbox.write(&repo, "a.txt", "b\n");
     run(&repo, &["stash", "push", "--quiet", "-m", "Packed"]);
     run(&repo, &["pack-refs", "--all"]);
-    let (native, command) = both_routes(&repo);
-    assert_eq!(command, native);
+    let native = stashes_as_git(&repo);
     assert!(native.iter().any(|entry| entry.message.contains("Packed")));
 
     run(&repo, &["stash", "clear"]);

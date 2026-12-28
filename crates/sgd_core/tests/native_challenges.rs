@@ -612,10 +612,12 @@ fn basic_beside_a_windows_sign_in_is_used() {
 const SIDES: [(&str, bool); 3] = [("", false), ("ann:typed@", false), ("ann:typed@", true)];
 
 /// The server or proxy closes the connection and does not say so: after each answer, or when the next request has arrived.
-/// Nothing of an answer came, so Git (libcurl) asks again on a new connection. So does the engine; but what it pushes is never
-/// sent twice. A push may go out on the connection its list has just come on (native_push_connection), and when that one is
-/// closed as the push arrives, nobody can know whether the server took it. Git sends the push again there. The engine has sent
-/// it once, the server got it at most once, and the person is told that it may have arrived: a known difference from Git.
+/// Nothing of an answer came, so Git (libcurl) asks again on a new connection. So does the engine, but with a push it looks
+/// first. A push may go out on the connection its list has just come on (native_push_connection), and when that one is closed as
+/// the push arrives, nobody can know whether the server took it. Git sends the push again there. The engine reads the server's
+/// list on a new connection, and nothing has changed there, so the same push goes once more, on a connection of its own. On
+/// Windows, where WinHTTP does not say which connection a request went on, the push is sent once and the person is told that it
+/// may have arrived: a known difference from Git.
 #[test]
 fn a_connection_closed_without_a_word_is_opened_again_as_in_git() {
     let sandbox = Sandbox::new("closed");
@@ -658,9 +660,21 @@ fn a_connection_closed_without_a_word_is_opened_again_as_in_git() {
             let pushes: Vec<&Asked> = asked.iter().filter(is_push).collect();
             // (closed at once, the end can come too late to be seen, and the push does not arrive at all)
             let kept = |push: &Asked| asked.iter().any(|o| o.connection == push.connection && o.nth < push.nth);
+            // (between the two the list came once more, on a connection that is not the first push's)
+            let looked = |first: &Asked| {
+                let after =
+                    asked.iter().skip_while(|one| !std::ptr::eq(*one, first)).skip(1).take_while(|one| !is_push(one));
+                after.filter(|one| one.served && one.connection != first.connection).count() == 1
+            };
+            let is_windows = cfg!(windows);
             let right = match (&pushed, &pushes[..]) {
                 (Ok(()), [push]) => push.served,
-                (Err(error), [push]) => !push.served && kept(push) && sgd_core::push_unsure(error).is_some(),
+                (Ok(()), [first, again]) => {
+                    !is_windows && !first.served && kept(first) && looked(first) && again.served && !kept(again)
+                }
+                (Err(error), [push]) => {
+                    is_windows && !push.served && kept(push) && sgd_core::push_unsure(error).is_some()
+                }
                 (Err(_), []) => at_once,
                 _ => false,
             };

@@ -358,8 +358,8 @@ impl TitleBarViewModel {
                                         let mut item = WorktreeItem::new(tree.clone(), current);
                                         // R32 rules (MainWindow.Worktrees.cs:12-27), per row: lock and move an
                                         // unlocked linked worktree, unlock a locked one, delete a linked, unlocked,
-                                        // present one. The main checkout, a bare repository and a missing worktree
-                                        // have no actions.
+                                        // present one. The main checkout and a bare repository have no actions, a
+                                        // missing worktree only "Move…" (or "Delete…", which finishes its removal).
                                         let mut actions: Vec<&str> = Vec::with_capacity(3);
                                         if WorktreeRules::can_unlock(tree) {
                                             actions.push(repository_commands::UNLOCK_WORKTREE);

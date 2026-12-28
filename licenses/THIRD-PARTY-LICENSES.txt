@@ -17,29 +17,47 @@ Part 1: components that are not crates, and source code
 * libgit2, compiled into the app by the git2 crate (feature vendored-libgit2): GPL-2.0 with the
   libgit2 linking exception, plus the licences of the libraries it bundles. Its text is in part 3,
   under libgit2-sys. The app builds libgit2 from third_party/libgit2-sys in the source repository: the
-  published libgit2-sys release with small changes to fifty-eight files of libgit2 (sysdir.c: no look-up of a
-  Git installation; transports/winhttp.c, transports/http.c and util/net.c: redirects, sign-ins, certificates and
-  timeouts;
-  config.c and config_file.c: no crash on a setting without a value; transports/credential.c, ssh_libssh2.c and
-  include/git2/credential.h: the SSH agent's key that a public key file names; attr.c: no path resolution for every
-  attribute lookup; diff_generate.c: a status or diff does not write the index; repository.c: the longest
-  repository folder on Windows as in 1.9; posix.c, posix.h, filebuf.c, odb_loose.c, indexer.c, refdb_fs.c and index.c: the app says which files are flushed to the disk; posix.c, posix.h, filebuf.c and deps/reftable/system.c: a lock name that macOS kept and nobody holds stops no write; tree.c: an index with a file and a folder of one name is not written as a tree; pack-objects.c, pack-objects.h, pack.c, pack.h, odb.c, odb.h and odb_pack.c: a push can be cancelled while its pack is made, what a pack has already goes out as it is, checked first, and the rest is made by several threads, and the bases of deltas that were used last are kept, each tree is read once for the list of its objects, loose objects are read by several threads at the same time, the ids of the tags are read once for the order of a pack, a push to a folder works out its deltas on several threads, as a fetch does, what lies whole in a pack is not compared with its other objects again, what the other side has from the parents of the pushed commits is not sent again, a cancel ends the work on a large object halfway, a push reads the folders that it changes, not all that the other side has, and of commits that the other side has it reads the newest and those the push goes on from; deps/reftable/reftable-system.h, reftable-stack.h, stack.c, system.c and writer.c, include/git2/sys/refdb_backend.h and
-  refdb_reftable.c: a store of references that cannot be read is an error, not an empty one,
-  time zones and name patterns are read as Git does, a written reflog keeps the store's order, several references are written at once, a refused write leaves no lock and a table is flushed with its end; sortedcache.c, refdb_fs.c and index.c: a file that could not be read is read again; refdb.c, refdb.h, refdb_fs.c and transaction.c: a reflog that exists always gets its line; util/win32/posix_w32.c: Git can replace a file that is just being read; streams/socket.c: a small request is sent at once; revwalk.c: a fetch sorts the commits it tells the server about once, and hidden commits are read once and not searched again for each of them; push.c: a tag whose commit is listed next is not followed; index.c: an extension libgit2 does not know is not written back; config_file.c, config_snapshot.c and config_list.c: a pass over the settings and a snapshot do not copy them;
-  transports/httpclient.c and httpclient.h: no crash on a challenge that refuses nothing, http through a proxy,
-  a closed connection is opened again; streams/openssl.c and stream.h: a timeout over TLS is one; merge_file.c and include/git2/merge.h: the histogram diff for merges, and an empty file's label);
-  the changed source is
-  that folder, and its README has the diffs.
-* git2 (MIT OR Apache-2.0), the Rust binding of libgit2: the published 0.22.0 with changes to six source
-  files (remote.rs, remote_callbacks.rs, repo.rs: text from a server that is not UTF-8 no longer ends the
-  program; util.rs: nor does a file name that is not UTF-8 in a checkout callback; cred.rs: the SSH agent's key that a public key file names; merge.rs: the histogram diff for merges). The changed source is third_party/git2, and its PATCHED.md lists the changes; its licence files
-  are unchanged.
+  published libgit2-sys release with changes. They are for: no look-up of a Git installation; redirects,
+  sign-ins, certificates, proxies, timeouts and Cancel in the transports; what a fetch, a clone and a push read,
+  send and check; the reading and writing of settings, the index, trees, objects, packs, references and their
+  logs (the reftable library too); pattern matching with a bound; what is flushed to the disk; and errors
+  instead of crashes. The changed source is that folder, and its README has the diffs.
+  Changed files of libgit2 (98):
+    deps/reftable: reftable-stack.h, reftable-system.h, stack.c, system.c, writer.c
+    include/git2: credential.h, errors.h, merge.h, odb.h, remote.h
+    include/git2/sys: refdb_backend.h, stream.h, transport.h
+    src/libgit2: attr.c, attr_file.c, attr_file.h, cache.c, checkout.c, config.c, config.h, config_file.c,
+      config_list.c, config_list.h, config_snapshot.c, delta.c, diff_generate.c, fetch.c, grafts.c,
+      ignore.c, ignore.h, index.c, index.h, indexer.c, indexer.h, iterator.c, iterator.h, merge.c,
+      merge_file.c, odb.c, odb.h, odb_loose.c, odb_pack.c, pack-objects.c, pack-objects.h, pack.c, pack.h,
+      pathspec.c, push.c, refdb.c, refdb.h, refdb_fs.c, refdb_reftable.c, refs.c, refs.h, remote.c,
+      remote.h, repository.c, repository.h, revwalk.c, revwalk.h, status.c, stream.h, submodule.c, sysdir.c,
+      transaction.c, tree-cache.c, tree.c, tree.h
+    src/libgit2/streams: openssl.c, socket.c, socket.h
+    src/libgit2/transports: credential.c, http.c, httpclient.c, httpclient.h, httpparser.h, local.c,
+      smart.c, smart.h, smart_pkt.c, smart_protocol.c, ssh_libssh2.c, winhttp.c
+    src/util: filebuf.c, filebuf.h, futils.c, hash.c, hash.h, net.c, posix.c, posix.h, sortedcache.c,
+      tsort.c, wildmatch.c, wildmatch.h, zstream.c
+    src/util/hash: win32.c
+    src/util/win32: posix_w32.c
+  Files added to it (8):
+    src/libgit2: pack_outside.c, pack_outside.h, pack_resolve.c, pack_resolve.h
+    src/util: interrupt.c, interrupt.h
+    src/util/hash: checksum.c, checksum.h
+  The crate's own build.rs and lib.rs are changed too. The licence files are unchanged.
+* git2 (MIT OR Apache-2.0), the Rust binding of libgit2: the published 0.22.0 with changes, so that text that
+  is not UTF-8 does not end the program and the functions that the changed libgit2 adds can be called. The
+  changed source is third_party/git2, and its PATCHED.md lists the changes; its licence files are unchanged.
+  Changed files (11) and added ones (1):
+    src: config.rs, cred.rs, error.rs, index.rs, lib.rs, merge.rs, odb.rs, remote.rs, remote_callbacks.rs,
+      repo.rs, util.rs
+    src: reftable.rs
 * Other C and assembly code compiled by -sys crates (zlib, FreeType, the tree-sitter runtime,
   BoringSSL code in ring): covered by the licence files of those crates, in part 3.
 
 The source code of this program is at https://github.com/vladimirmoushkov/simple-git-desktop (every release has a tag) and
 in the source archive of each release. The crates below are on https://crates.io, and the crates from git
-repositories are named with their commit in part 2. The components under a copyleft licence (GPL,
+repositories are named with their commit in part 2. The crates among them under a copyleft licence (GPL,
 MPL) are used unmodified; their source code is available at:
 
   option-ext 0.2.0 (MPL-2.0): https://github.com/soc/option-ext.git

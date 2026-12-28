@@ -226,6 +226,103 @@ fn a_real_other_branch_and_a_shared_folder_are_refused() {
     }
 }
 
+/// A folder of branches that cannot be opened: refused, by name, only when it lies in the one that would get other capitals.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_opened_stops_a_rename_only_where_the_folder_is_shared() {
+    use std::os::unix::fs::PermissionsExt;
+    let is_one = one_file("a rename beside a folder that cannot be opened");
+    for (shut, new, is_shared) in [
+        ("apart", "feature/x", false),
+        ("Feature/deep", "feature/x", true),
+        ("Feature/deep", "Feature/X", false),
+        ("Feature/deep", "Feature/z", false),
+    ] {
+        let sb = Sandbox::new("respelled_shut");
+        let dir = make(&sb, "Feature/x", Kept::Loose, true, false);
+        git_ok(&dir, &["branch", &format!("{shut}/in")]);
+        let folder = dir.join(".git/refs/heads").join(shut);
+        let mode = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        let before = whole(&dir);
+        mode(0);
+        let is_shut = std::fs::read_dir(&folder).is_err();
+        let done = rename(&dir, "Feature/x", new).map_err(|error| format!("{error:#}"));
+        mode(0o700);
+        if !is_shut {
+            return common::not_run("this account opens every folder");
+        }
+        println!("EVIDENCE|{shut} is shut, Feature/x to {new}|one file for two names: {is_one}|{done:?}");
+        if is_shared && is_one {
+            assert!(
+                done.is_err_and(|text| text.contains("refs/heads/Feature/deep/' cannot be opened")),
+                "{shut}, {new}"
+            );
+            assert_eq!(whole(&dir), before, "{shut}, {new}");
+        } else {
+            done.unwrap();
+            let listed: Vec<String> = branches(&dir).iter().map(|l| l.split(' ').next().unwrap().into()).collect();
+            assert!(listed.iter().any(|name| name == new), "{shut}, {new}: {listed:?}");
+        }
+    }
+}
+
+/// A file that is damaged or cannot be read is a branch all the same: no other branch gets its place, and the folder that it
+/// is in no other capitals. A lock that was left there and an empty folder are none.
+#[cfg(unix)]
+#[test]
+fn a_branch_that_cannot_be_read_keeps_its_place() {
+    use std::os::unix::fs::PermissionsExt;
+    let is_one = one_file("a rename beside a branch that cannot be read");
+    let taken = if is_one { "Topic" } else { "topic" };
+    let mut wrong = Vec::new();
+    for how in ["damaged", "no rights"] {
+        for (file, action) in [(taken, "rename"), (taken, "create"), ("Feature/y", "respell")] {
+            let sb = Sandbox::new("respelled_unread");
+            let dir = make(&sb, "Feature/x", Kept::Loose, true, false);
+            git_ok(&dir, &["branch", file, "main"]);
+            let path = dir.join(".git/refs/heads").join(file);
+            if how == "damaged" {
+                std::fs::write(&path, "junk\n").unwrap();
+            }
+            let before = whole(&dir);
+            let mode = |mode| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            if how == "no rights" {
+                mode(0);
+            }
+            let done = match action {
+                "rename" => rename(&dir, "Feature/x", "topic"),
+                "create" => {
+                    native_write::create_branch(&native_dated(T0 + 100), &location(&dir), "topic", &Cancel::new())
+                }
+                _ => rename(&dir, "Feature/x", "feature/x"),
+            };
+            mode(0o600);
+            let same = whole(&dir) == before;
+            println!("EVIDENCE|{file}, {how}, {action}|one file for two names: {is_one}|{done:?}, unchanged {same}");
+            // (with a file for each name nothing stands in the way of the last one)
+            if (action != "respell" || is_one) && (done.is_ok() || !same) {
+                wrong.push(format!("{file}, {how}, {action}: {done:?}, unchanged {same}"));
+            }
+        }
+    }
+    for left in ["Feature/y.lock", "Feature/y/"] {
+        let sb = Sandbox::new("respelled_left");
+        let dir = make(&sb, "Feature/x", Kept::Loose, true, false);
+        let path = dir.join(".git/refs/heads").join(left);
+        if left.ends_with('/') {
+            std::fs::create_dir_all(&path).unwrap();
+        } else {
+            std::fs::write(&path, "").unwrap();
+        }
+        let done = rename(&dir, "Feature/x", "feature/x");
+        println!("EVIDENCE|{left} was left|one file for two names: {is_one}|{done:?}");
+        if done.is_err() || !branches(&dir).iter().any(|line| line.starts_with("feature/x ")) {
+            wrong.push(format!("{left}: {done:?}, {:?}", branches(&dir)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Dies or fails at every step. The commit always has a name, each HEAD has a branch, and deleting one of two names leaves the
 /// other.
 #[test]

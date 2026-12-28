@@ -3,24 +3,14 @@
 
 mod common;
 
-use common::{Sandbox, run};
-use sgd_core::{Git, ReadOptions, ReadRoute};
+use common::{Sandbox, oracle, run};
+use sgd_core::{Commit, Git};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 fn native() -> Git {
     common::git_executable(); // the shared test environment (HOME, XDG_CONFIG_HOME) is in place first
     common::native(Vec::new())
-}
-
-fn oracle() -> Git {
-    let git = common::git();
-    git.set_read_options(ReadOptions {
-        history: ReadRoute::Command,
-        commit_files: ReadRoute::Command,
-        ..ReadOptions::default()
-    });
-    git
 }
 
 /// Feeds raw bytes to `git fast-import` (messages in another encoding are not text).
@@ -66,6 +56,10 @@ fn commit(mark: usize, seconds: i64, author: &[u8], message: &[u8], encoding: Op
     out
 }
 
+fn rows(commits: &[Commit]) -> String {
+    commits.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join("\n")
+}
+
 fn pages(git: &Git, checkout: &Path, search: Option<&str>) -> String {
     let location = git.open(checkout).expect("open");
     let tip = run(checkout, &["rev-parse", "main"]).trim().to_string();
@@ -74,7 +68,23 @@ fn pages(git: &Git, checkout: &Path, search: Option<&str>) -> String {
         None => git.history_page(&location, &tip, 0, 50),
     }
     .unwrap_or_else(|error| panic!("{search:?}: {error:#}"));
-    result.items.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join("\n")
+    rows(&result.items)
+}
+
+/// The same page as Git lists it. The words and patterns of a search are those the app asks Git for.
+fn gits_pages(checkout: &Path, search: Option<&str>) -> String {
+    let tip = run(checkout, &["rev-parse", "main"]).trim().to_string();
+    let criteria = match search {
+        // History-search patterns from the engine (history_arguments): to be written out at the removal.
+        Some(search) => {
+            let git = native();
+            git.history_arguments(&git.open(checkout).expect("open"), &tip, Some(search)).expect("the search")
+        }
+        None => vec![tip],
+    };
+    let mut args = vec!["--max-count=50"];
+    args.extend(criteria.iter().map(String::as_str));
+    rows(&oracle::log(checkout, &args).unwrap())
 }
 
 /// D10: a commit with an `encoding` header (Latin-1, windows-1252) or with bytes that are not UTF-8 is read as
@@ -88,7 +98,7 @@ fn d10_commits_in_other_encodings_are_listed_as_git_lists_them() {
         1,
         1_700_000_000,
         b"Jos\xe9 Example",
-        b"Caf\xe9 au lait\n\nThe body",
+        b"Caf\xe9 au lait\n\nThe body, as Jos\xe9 said",
         Some("ISO-8859-1"),
         false,
     ));
@@ -100,13 +110,15 @@ fn d10_commits_in_other_encodings_are_listed_as_git_lists_them() {
     fast_import(&path, &stream);
     run(&path, &["checkout", "--quiet", "-f", "main"]);
     let built_in = native();
-    let want = pages(&oracle(), &path, None);
+    let want = gits_pages(&path, None);
     let got = pages(&built_in, &path, None);
     assert_eq!(want, got);
     assert!(got.contains("Café au lait") && got.contains("José"), "{got}");
     assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
     for query in ["café", "quoted", "au lait", "stray", "José"] {
-        assert_eq!(pages(&oracle(), &path, Some(query)), pages(&built_in, &path, Some(query)), "the search {query:?}");
+        let want = gits_pages(&path, Some(query));
+        assert!(!want.is_empty(), "Git finds nothing for {query:?}");
+        assert_eq!(want, pages(&built_in, &path, Some(query)), "the search {query:?}");
     }
     assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
@@ -155,22 +167,16 @@ fn remote_tracking(sandbox: &Sandbox) -> PathBuf {
     path
 }
 
-fn unpublished(git: &Git, path: &Path) -> String {
-    let location = git.open(path).expect("open");
-    let range = git.list_unpublished_commits(&location, 50).unwrap_or_else(|e| panic!("{e:#}"));
-    format!("{range:?}")
-}
-
 /// D12: Git skips a remote-tracking symbolic reference whose target is gone; so does the built-in read.
 #[test]
 fn d12_a_dangling_remote_head_does_not_refuse_the_unpublished_commits() {
     let sandbox = Sandbox::new("g2_d12");
     let path = remote_tracking(&sandbox);
     let built_in = native();
-    let command = common::git();
-    command.set_read_options(ReadOptions { sync_tips: ReadRoute::Command, ..ReadOptions::default() });
-    let want = unpublished(&command, &path);
-    let got = unpublished(&built_in, &path);
+    let location = built_in.open(&path).expect("open");
+    let range = built_in.list_unpublished_commits(&location, 50).unwrap_or_else(|e| panic!("{e:#}"));
+    let want = format!("{:?}", oracle::unpublished(&path, 50));
+    let got = format!("{range:?}");
     assert_eq!(want, got);
     assert!(got.contains("second, not published") && !got.contains("first"), "{got}");
     assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
@@ -190,14 +196,19 @@ fn a_missing_parent_is_an_error_like_gits() {
     let (head, missing) = (id("HEAD"), id("HEAD~1"));
     std::fs::remove_file(repo.join(".git/objects").join(&missing[..2]).join(&missing[2..])).unwrap();
     let mut wrong = Vec::new();
-    for (who, git) in [("Git", oracle()), ("the engine", native())] {
-        let at = git.open(&repo).unwrap();
-        if let Ok(history) = git.history_page(&at, &head, 0, 50) {
-            wrong.push(format!("{who} shows a history: {history:?}"));
-        }
-        if let Ok(files) = git.commit_files(&at, &head, None) {
-            wrong.push(format!("{who} lists the files: {files:?}"));
-        }
+    if let Ok(history) = oracle::log(&repo, &[&head]) {
+        wrong.push(format!("Git shows a history: {history:?}"));
+    }
+    if let Ok(files) = oracle::commit_files(&repo, &head, None) {
+        wrong.push(format!("Git lists the files: {files:?}"));
+    }
+    let git = native();
+    let at = git.open(&repo).unwrap();
+    if let Ok(history) = git.history_page(&at, &head, 0, 50) {
+        wrong.push(format!("the engine shows a history: {history:?}"));
+    }
+    if let Ok(files) = git.commit_files(&at, &head, None) {
+        wrong.push(format!("the engine lists the files: {files:?}"));
     }
     let git = native();
     let undone = git.undo_commit(&git.open(&repo).unwrap(), "main", &head);
@@ -230,11 +241,14 @@ fn a_shallow_boundary_and_a_graft_are_no_damage() {
         for checkout in [&shallow, &linked] {
             let id = |name: &str| run(checkout, &["rev-parse", name]).trim().to_string();
             let (head, boundary) = (id("HEAD"), id(if depth == 1 { "HEAD" } else { "HEAD~1" }));
-            let [theirs, ours] = [oracle(), native()].map(|git| {
-                let at = git.open(checkout).unwrap();
-                let history = git.history_page(&at, &head, 0, 50).unwrap();
-                (history.items, git.commit_files(&at, &boundary, None).unwrap())
-            });
+            let theirs = (
+                oracle::log(checkout, &["--max-count=50", &head]).unwrap(),
+                oracle::commit_files(checkout, &boundary, None).unwrap(),
+            );
+            let git = native();
+            let at = git.open(checkout).unwrap();
+            let history = git.history_page(&at, &head, 0, 50).unwrap();
+            let ours = (history.items, git.commit_files(&at, &boundary, None).unwrap());
             assert_eq!(theirs, ours, "depth {depth}, {}", checkout.display());
             assert_eq!(ours.0.len(), depth);
             assert_eq!(ours.1[0].code, 'A');

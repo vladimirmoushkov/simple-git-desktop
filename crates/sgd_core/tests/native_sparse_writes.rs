@@ -300,6 +300,146 @@ fn submodule_base(d: &Path) {
     });
 }
 
+/// The submodules of [`SUBS`] with folders of their own: `in/` and `out/`, and the library as a submodule in `out/nest`. The
+/// second commit changes, adds and removes a file in both.
+fn laid_out_base(d: &Path) {
+    allow_file_protocol();
+    let lib = library(d).0;
+    let laid = lib.with_file_name("laid");
+    if !laid.exists() {
+        std::fs::create_dir_all(&laid).unwrap();
+        git_ok(&laid, &["init", "-q", "--initial-branch=main"]);
+        for name in ["top.txt", "in/a.txt", "in/gone.txt", "out/b.txt", "out/same.txt", "out/gone.txt"] {
+            write(&laid, name, "1\n");
+        }
+        git_ok(&laid, &["submodule", "--quiet", "add", lib.to_str().unwrap(), "out/nest"]);
+        commit_all(&laid, "laid 1", T0 + 1);
+        for name in ["top.txt", "in/a.txt", "in/new.txt", "out/b.txt", "out/new.txt"] {
+            write(&laid, name, "2\n");
+        }
+        remove(&laid, "in/gone.txt");
+        remove(&laid, "out/gone.txt");
+        commit_all(&laid, "laid 2", T0 + 2);
+    }
+    base_files(d);
+    for path in SUBS {
+        git_ok(d, &["submodule", "--quiet", "add", laid.to_str().unwrap(), path]);
+        git_ok(&d.join(path), &["checkout", "-q", "main~1"]);
+        git_ok(&d.join(path), &["submodule", "--quiet", "update", "--init"]);
+    }
+    commit_all(d, "base", T0);
+}
+
+/// Both submodules get these patterns, and their files are laid out by them.
+fn own_patterns(d: &Path, cone: bool, text: &str) {
+    for path in SUBS {
+        let inner = d.join(path);
+        git_ok(&inner, &["config", "core.sparseCheckout", "true"]);
+        git_ok(&inner, &["config", "core.sparseCheckoutCone", if cone { "true" } else { "false" }]);
+        write(&git_dir(d).join("modules").join(path), "info/sparse-checkout", text);
+        git_ok(&inner, &["sparse-checkout", "reapply"]);
+    }
+}
+
+/// The second commit of the submodules is recorded.
+fn record_second(d: &Path) {
+    let laid = library(d).0.with_file_name("laid");
+    record(d, git_ok(&laid, &["rev-parse", "main"]).trim(), &SUBS);
+}
+
+fn own_cone(d: &Path) {
+    own_patterns(d, true, CONE);
+    record_second(d);
+}
+
+/// The folders of both submodules are gone; their repositories are there, with their patterns.
+fn folders_gone(d: &Path) {
+    for path in SUBS {
+        std::fs::remove_dir_all(d.join(path)).unwrap();
+        std::fs::create_dir_all(d.join(path)).unwrap();
+    }
+}
+
+fn own_patterns_cases() -> Vec<Case> {
+    let named = || vec![Submodules(&["in/sub"])];
+    vec![
+        case("a cone", own_cone, vec![vec![Submodules(&[])], named(), vec![Submodules(&["in/sub", "out/sub"])]]),
+        case(
+            "a cone, in a sparse checkout",
+            |d| (own_cone(d), sparse(d)).1,
+            vec![vec![Submodules(&[])], vec![Submodules(&["out/sub"])]],
+        ),
+        case("lines", |d| (own_patterns(d, false, "/in/\n"), record_second(d)).1, vec![named()]),
+        case(
+            "switched on, without a pattern file",
+            |d| {
+                own_cone(d);
+                std::fs::remove_file(git_dir(d).join("modules/in/sub/info/sparse-checkout")).unwrap();
+            },
+            vec![named()],
+        ),
+        case(
+            "the latest commit",
+            |d| own_patterns(d, true, CONE),
+            vec![vec![LatestSubmodule("in/sub"), LatestSubmodule("out/sub")]],
+        ),
+        case(
+            "the patterns hold more since",
+            |d| {
+                own_cone(d);
+                write(&git_dir(d).join("modules/in/sub"), "info/sparse-checkout", WIDE);
+            },
+            vec![named()],
+        ),
+        case(
+            "the patterns hold less since",
+            |d| {
+                own_patterns(d, true, WIDE);
+                record_second(d);
+                write(&git_dir(d).join("modules/in/sub"), "info/sparse-checkout", CONE);
+            },
+            vec![named()],
+        ),
+        case(
+            "a file outside is there again",
+            |d| (own_cone(d), write(d, "in/sub/out/b.txt", "1\n"), write(d, "in/sub/out/same.txt", "1\n")).2,
+            vec![named()],
+        ),
+        case("an edited file outside changes", |d| (own_cone(d), mine(d, &["in/sub/out/b.txt"])).1, vec![named()]),
+        case("an edited file outside stays", |d| (own_cone(d), mine(d, &["in/sub/out/same.txt"])).1, vec![named()]),
+        case("an edited file inside changes", |d| (own_cone(d), mine(d, &["in/sub/in/a.txt"])).1, vec![named()]),
+        case("an untracked file outside", |d| (own_cone(d), mine(d, &["in/sub/out/new.txt"])).1, vec![named()]),
+        case(
+            "files outside are expected",
+            |d| {
+                own_cone(d);
+                expect_files(&d.join("in/sub"));
+                mine(d, &["in/sub/out/b.txt"]);
+            },
+            vec![named()],
+        ),
+        case("the folders are gone", |d| (own_patterns(d, true, CONE), folders_gone(d)).1, vec![named()]),
+        case("the folders are gone, another commit", |d| (own_cone(d), folders_gone(d)).1, vec![named()]),
+        case(
+            "deinitialized",
+            |d| {
+                own_patterns(d, true, CONE);
+                git_ok(d, &["submodule", "--quiet", "deinit", "--force", "--all"]);
+            },
+            vec![vec![Submodules(&["in/sub", "out/sub"])]],
+        ),
+        case(
+            "the folders are gone, switched on without a pattern file",
+            |d| {
+                own_patterns(d, true, CONE);
+                folders_gone(d);
+                std::fs::remove_file(git_dir(d).join("modules/in/sub/info/sparse-checkout")).unwrap();
+            },
+            vec![named()],
+        ),
+    ]
+}
+
 /// Git reads this for the clone of a submodule from the global configuration, which only this program's repositories use.
 fn allow_file_protocol() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1399,6 +1539,15 @@ fn switch_with_submodules() -> Vec<Case> {
             ),
         ),
         case("moved by hand", |d| (sparse(d), move_sub(d, "out/sub")).1, to(&["same", "moved"])),
+        // (no entry has the bit yet)
+        case(
+            "both checked out, the patterns are new",
+            |d| {
+                git_ok(d, &["config", "core.sparseCheckout", "true"]);
+                patterns(d, true, CONE);
+            },
+            to(&["same", "moved", "added"]),
+        ),
         case("not checked out", not_checked_out, to(&["same", "moved", "added", "removed", "replaced"])),
         // Git goes on over the file, which no status shows any more. Refused in full checkouts too (a known difference)
         refused_by_us(
@@ -1622,7 +1771,10 @@ fn state(d: &Path, empty: bool) -> String {
         }
     }
     for path in SUBS.into_iter().chain(["in/sub2", "out/sub2"]).filter(|path| d.join(path).join(".git").exists()) {
-        out.push_str(&format!("-- {path} stands at {}", git_ok(&d.join(path), &["rev-parse", "HEAD"])));
+        let inner = d.join(path);
+        let own = PathBuf::from(git_ok(&inner, &["rev-parse", "--absolute-git-dir"]).trim());
+        out.push_str(&format!("-- {path} stands at {}{}\n", git_ok(&inner, &["rev-parse", "HEAD"]), index_of(&own)));
+        out.push_str(&git_ok(&inner, &["status", "--porcelain", "--untracked-files=all"]));
     }
     let tree = beside(d, "wt");
     if tree.join(".git").exists() {
@@ -1972,8 +2124,15 @@ fn left_without_a_file(before: &BTreeMap<String, String>, d: &Path) -> Vec<Strin
     unmerged.split('\0').filter(|name| before.contains_key(*name) && gone(d, name)).map(str::to_string).collect()
 }
 
+/// The submodules that are checked out in both copies.
+fn inner_pairs(pair: &Pair) -> Vec<Pair> {
+    let inner = SUBS.map(|path| Pair { git: pair.git.join(path), native: pair.native.join(path) });
+    inner.into_iter().filter(|inner| inner.git.join(".git").exists() && inner.native.join(".git").exists()).collect()
+}
+
 fn with_the_bit(d: &Path) -> Vec<String> {
-    let entries = RawIndex::read(&git_dir(d).join("index")).expect("a readable index").entries;
+    let own = PathBuf::from(git_ok(d, &["rev-parse", "--absolute-git-dir"]).trim());
+    let entries = RawIndex::read(&own.join("index")).expect("a readable index").entries;
     entries.into_iter().filter(|entry| entry.skip_worktree).map(|entry| entry.path).collect()
 }
 
@@ -2019,6 +2178,11 @@ fn compare(pair: &Pair, mover: Mover, act: &Act, time: i64) -> Result<End, Strin
     }
     let there = disk(&pair.git);
     let hidden = with_the_bit(&pair.git);
+    let inner: Vec<(Pair, Vec<String>)> = inner_pairs(pair)
+        .into_iter()
+        .map(|inner| (with_the_bit(&inner.git), inner))
+        .map(|(bits, inner)| (inner, bits))
+        .collect();
     let git = git_act(&pair.git, act, time);
     let losses = if matches!(act, By(..)) { Vec::new() } else { losses(&own, &pair.git) };
     let without = if act.stopped(&pair.git, &git) { left_without_a_file(&there, &pair.git) } else { Vec::new() };
@@ -2060,6 +2224,7 @@ fn compare(pair: &Pair, mover: Mover, act: &Act, time: i64) -> Result<End, Strin
     }
     if ours.is_ok() || act.stopped(&pair.git, &git) {
         write_what_git_forgot(pair, &hidden);
+        inner.iter().for_each(|(inner, hidden)| write_what_git_forgot(inner, hidden));
     }
     if matches!(act, Apply) && ours.is_ok() {
         write_what_git_dropped(pair);
@@ -2327,6 +2492,13 @@ twins![
         switches_with_submodules_can_be_met,
         a_switch_with_submodules_ends_as_gits_or_loses_nothing,
     ),
+    (
+        own_patterns_cases,
+        laid_out_base,
+        20,
+        submodules_with_their_own_patterns_can_be_met,
+        a_submodule_with_its_own_patterns_ends_as_gits,
+    ),
     (interrupted_moves, plain_base, 12, interrupted_moves_can_be_met, a_move_after_an_interrupted_one_ends_as_gits,),
 ];
 
@@ -2334,6 +2506,65 @@ twins![
 #[test]
 fn a_submodule_update_ends_as_gits() {
     run(submodule_cases(), submodule_base, engine, 16);
+}
+
+/// What a submodule leaves out by its own patterns is no change of the repository around it, and what is edited there is one.
+#[test]
+fn files_that_a_submodule_leaves_out_are_no_change_around_it() {
+    let sb = Sandbox::new("sparse-submodule-status");
+    let pair = empty_pair(&sb);
+    let d = &pair.native;
+    laid_out_base(d);
+    own_cone(d);
+    engine(d, &Submodules(&["in/sub"]), START, None).unwrap();
+    assert!(gone(d, "in/sub/out/b.txt") && read(d, "in/sub/in/a.txt") == "2\n");
+    git_ok(d, &["submodule", "--quiet", "update", "--", "out/sub"]);
+    git_ok(d, &["commit", "-q", "-m", "second"]);
+    let changed = || {
+        let status = native().status(&location(d)).unwrap();
+        status.changes.iter().map(|change| change.path.clone()).collect::<Vec<String>>()
+    };
+    assert_eq!((git_ok(d, &["status", "--porcelain"]).as_str(), changed()), ("", Vec::new()));
+    // (what is changed inside a submodule is asked for by itself)
+    let changed_inside = || {
+        let git = native();
+        let all = git.list_submodule_checkouts(&location(d)).unwrap();
+        let one = all.iter().find(|one| one.path == "in/sub").unwrap();
+        git.has_changes_inside(one, &Cancel::new()).unwrap()
+    };
+    assert!(!changed_inside());
+    mine(d, &["in/sub/out/b.txt"]);
+    assert_eq!(git_ok(d, &["status", "--porcelain"]), " M in/sub\n");
+    assert!(changed_inside());
+}
+
+/// An initialize that was killed after its last file is finished by the next one: what the submodule leaves out by its own
+/// patterns is not missing. A file inside is.
+#[test]
+fn a_killed_initialize_of_a_submodule_with_its_own_patterns_is_finished() {
+    use sgd_core::native_write::lock_owner::{host_name, process_start};
+    let me = std::process::id();
+    let mark = format!(
+        "sgd-owner 1\nhost {}\npid {me}\nstart {}\nnonce 00112233445566778899aabbccddeeff\n",
+        host_name().unwrap_or("-".into()),
+        process_start(me).map_or("-".into(), |start| start.to_string())
+    );
+    let sb = Sandbox::new("sparse-submodule-killed");
+    let pair = empty_pair(&sb);
+    let d = &pair.native;
+    laid_out_base(d);
+    own_patterns(d, true, CONE);
+    folders_gone(d);
+    let act = Submodules(&["in/sub"]);
+    engine(d, &act, START, None).unwrap();
+    let note = git_dir(d).join("modules/in/sub/sgd-initializing");
+    std::fs::write(&note, &mark).unwrap();
+    engine(d, &act, START, None).unwrap();
+    assert!(!note.exists() && gone(d, "in/sub/out/b.txt"));
+    std::fs::write(&note, &mark).unwrap();
+    std::fs::remove_file(d.join("in/sub/in/a.txt")).unwrap();
+    let said = engine(d, &act, START, None).unwrap_err();
+    assert!(said.contains("was interrupted while its files were written"), "{said}");
 }
 
 /// A squash makes a commit and moves the branch; the index and every file stay as they are, whatever is there.

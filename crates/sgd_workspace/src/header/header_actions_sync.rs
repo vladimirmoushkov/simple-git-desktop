@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::anyhow;
-use gpui::{AppContext as _, Context};
+use gpui::{AppContext as _, Context, SharedString};
 use sgd_core::{AuthenticationProfiles, Cancel, Git, GitAuthentication, Progress, RemoteRewrite, RepositoryLocation};
 
 use super::header_actions::{CHECKOUT_CHANGED, HeaderActions, parts};
@@ -106,7 +106,7 @@ impl HeaderActions {
     }
 
     /// Runs a transport of the open repository as a write: the saved authentication of `remote` (`None`: the remote
-    /// Git picks), Git's phase and percent in the status row, "Waiting for sign-in…" while a prompt may be open, and
+    /// Git picks), Git's phase and percent in the status row, "Waiting for the server…" while a prompt may be open, and
     /// Cancel until Core says the operation must finish. C#: `RunTransportAsync`.
     #[allow(clippy::too_many_arguments)] // C#'s `RunTransportAsync` takes the same
     fn run_transport(
@@ -222,7 +222,8 @@ impl HeaderActions {
         .detach();
     }
 
-    /// What a push has to say beside its result: large files that went without their content.
+    /// What a push has to say beside its result: large files that went without their content, or that this repository could
+    /// not note what the remote has now.
     fn say_push_notes(task: gpui::Task<bool>, notes: PushNotes, done: String, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             if !task.await {
@@ -233,7 +234,7 @@ impl HeaderActions {
                 return;
             }
             let text = noted(&done, &notes);
-            this.update(cx, |this, cx| this.show_shortened(&text, Some("Some LFS files not sent".into()), cx)).ok();
+            this.update(cx, |this, cx| this.show_shortened(&text, short_push_notice(&notes), cx)).ok();
         })
         .detach();
     }
@@ -413,7 +414,7 @@ impl HeaderActions {
                         let profile = transport.single.as_ref();
                         match git.rewrite_remote_noticing(location, &rewrite, Some(progress), cancel, profile) {
                             Err(error) if SyncTransport::is_stale_lease(&error) => Err(anyhow!(
-                                "{remote}/{shown_branch} moved after your last fetch, so Git refused to replace it. Fetch, review the new commits and try again.\n\n{error}"
+                                "{remote}/{shown_branch} moved after your last fetch, so it was not replaced. Fetch, review the new commits and try again.\n\n{error}"
                             )),
                             other => {
                                 *sink.lock().expect("the notes are not poisoned") = other?;
@@ -430,5 +431,40 @@ impl HeaderActions {
             .ok();
         })
         .detach();
+    }
+}
+
+/// What a row without room says in place of the notes of a push, what the person has to act on first. (The engine's words;
+/// `native_lfs_upload.rs` and `native_push_notes.rs` read real ones.)
+fn short_push_notice(notes: &[String]) -> Option<SharedString> {
+    let says = |words: &str| notes.iter().any(|note| note.contains(words));
+    if says("Pushed without the content of ") {
+        Some("Some LFS files not sent".into())
+    } else if says("its upstream was not saved") {
+        Some("Pushed, upstream not saved".into())
+    } else {
+        says("could not note it for ").then(|| "Pushed, fetch to show it".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_push_notice;
+
+    #[test]
+    fn a_row_without_room_says_what_a_push_left_open() {
+        let short = |notes: &[&str]| {
+            short_push_notice(&notes.iter().map(|note| note.to_string()).collect::<Vec<_>>())
+                .map(|text| text.to_string())
+        };
+        let files = "Pushed without the content of 1 file (Git LFS): a.bin. It is neither here nor on the server";
+        let noted = "The push arrived, but this repository could not note it for origin/main (refs/remotes/origin/main.lock \
+                     exists). Fetch when that is over; until then the commits are shown as not pushed";
+        let upstream = "main was pushed, but its upstream was not saved: another program is using this repository \
+                        (config.lock exists). Publish it again to save it";
+        assert_eq!(short(&[]), None);
+        assert_eq!(short(&[noted]).as_deref(), Some("Pushed, fetch to show it"));
+        assert_eq!(short(&[noted, upstream]).as_deref(), Some("Pushed, upstream not saved"));
+        assert_eq!(short(&[files, noted]).as_deref(), Some("Some LFS files not sent"));
     }
 }

@@ -92,7 +92,13 @@ impl SettingsAuthenticationChoice {
     fn show(&self, form: &mut Form) {
         let mode = self.mode_in(form);
         if let Some(id) = self.mode {
-            form.field_mut(id).hint = Some(mode.description.into());
+            // the Clone dialog has no field for the account: the address takes it
+            let hint = if mode.kind == GitAuthenticationKind::HttpsGcm {
+                "Put the account name in the address, such as https://name@example.com/team/project.git."
+            } else {
+                mode.description
+            };
+            form.field_mut(id).hint = Some(hint.into());
         }
         if let Some(id) = self.key {
             form.field_mut(id).visible = mode.kind == GitAuthenticationKind::OpenSshKey;

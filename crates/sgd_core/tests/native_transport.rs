@@ -115,8 +115,15 @@ impl CredentialStore for FakeStore {
         Ok(self.entries.lock().unwrap().iter().find(|(known, _)| known == service).map(|(_, c)| c.clone()))
     }
 
-    fn list(&self, prefix: &str) -> Result<Vec<(String, StoredCredential)>, String> {
-        Ok(self.entries.lock().unwrap().iter().filter(|(known, _)| known.starts_with(prefix)).cloned().collect())
+    fn names(&self, prefix: &str) -> Result<Vec<(String, String)>, String> {
+        let entries = self.entries.lock().unwrap();
+        let fitting = entries.iter().filter(|(known, _)| known.starts_with(prefix));
+        Ok(fitting.map(|(known, c)| (known.clone(), c.username.clone())).collect())
+    }
+
+    fn read(&self, service: &str, username: &str) -> Result<Option<StoredCredential>, String> {
+        let entries = self.entries.lock().unwrap();
+        Ok(entries.iter().find(|(known, c)| known == service && c.username == username).map(|(_, c)| c.clone()))
     }
 }
 
@@ -385,6 +392,134 @@ fn http_basic_authentication_uses_the_saved_sign_in_and_asks_at_most_twice() {
     no_launch(|| session.fetch(&location, &Cancel::new(), None)).unwrap();
 }
 
+/// An entry whose name only ends in this server's name belongs to the server it starts with.
+#[test]
+fn a_saved_entry_with_a_path_is_no_sign_in_of_the_server() {
+    gated!();
+    let scratch = Scratch::new("http_entry_with_path");
+    let servers = &init().servers;
+    let (_bare, _) = seeded(&servers.http_auth, &scratch, "a");
+    let address = url(&servers.http_auth, "http", "127.0.0.1", "a");
+    let other = format!("http://corp.example/x@127.0.0.1:{}", servers.http_auth.port);
+    let git = engine();
+    git.set_credential_store(FakeStore::with(&other, USER, PASSWORD));
+    let before = authorised_requests(&servers.http_auth);
+    let error = no_launch(|| git.clone_repository(&address, &scratch.path("clone"), &Cancel::new(), None)).unwrap_err();
+    assert_eq!(needs_sign_in(&error).map(|n| n.reason), Some(SignInReason::NothingStored), "{error:#}");
+    assert_eq!(authorised_requests(&servers.http_auth), before, "a sign-in was sent");
+}
+
+/// An account name with an at sign: escaped in the address, as it is in the store (or escaped there too).
+#[test]
+fn an_account_with_an_at_sign_is_found() {
+    gated!();
+    let scratch = Scratch::new("http_at_sign");
+    let user = "bob@corp.example";
+    let server = harness::start_http_with(&scratch.path("server"), &["--user", user, "--password", PASSWORD]);
+    let (bare, seed) = seeded(&server, &scratch, "a");
+    for (number, saved_as) in ["bob@corp.example", "bob%40corp.example"].into_iter().enumerate() {
+        let service = format!("http://{saved_as}@127.0.0.1:{}", server.port);
+        for address in [
+            format!("http://127.0.0.1:{}/a.git", server.port),
+            format!("http://bob%40corp.example@127.0.0.1:{}/a.git", server.port),
+        ] {
+            let git = engine();
+            git.set_credential_store(FakeStore::with(&service, user, PASSWORD));
+            let target = scratch.path(&format!("clone-{number}-{}", usize::from(address.contains('@'))));
+            let location = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None))
+                .unwrap_or_else(|error| panic!("saved as {saved_as}, {address}: {error:#}"));
+            commit(&seed, &format!("{number}-{}.txt", usize::from(address.contains('@'))), "x\n", "more");
+            run_git(&seed, &["push", "--quiet", bare.to_str().unwrap(), "main"]);
+            no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap();
+            assert_eq!(rev(&target, "origin/main"), rev(&seed, "main"));
+        }
+    }
+}
+
+/// The GitHub accounts are the entries of github.com itself: not of a server whose name starts like it, and not of an
+/// entry with a path.
+#[test]
+fn the_github_list_has_only_github() {
+    gated!();
+    let store = FakeStore::default();
+    for (service, user) in [
+        ("https://github.com", "ann"),
+        ("https://bob@github.com", "bob"),
+        ("https://github.com.other.example", "eve"),
+        ("https://github.com/org/repo", "pat"),
+        ("https://corp.example/x@github.com", "pat"),
+    ] {
+        let credential = StoredCredential { username: user.to_string(), secret: PASSWORD.to_string() };
+        store.entries.lock().unwrap().push((service.to_string(), credential));
+    }
+    let git = engine();
+    git.set_credential_store(Arc::new(store));
+    assert_eq!(no_launch(|| git.list_github_accounts(&Cancel::new())).unwrap(), ["ann", "bob"]);
+}
+
+/// A 403 or a 404 is told in words that say whether a sign-in went with the request: clone, fetch and "Check
+/// connection" alike.
+#[test]
+fn http_a_403_or_404_says_whether_a_sign_in_was_sent() {
+    gated!();
+    let scratch = Scratch::new("http_plain_status");
+    let not_there = |host: &str| {
+        format!(
+            "{host} says there is no repository at this address (HTTP 404). Some servers answer this too when a \
+             repository is private. Check the address."
+        )
+    };
+    let header = base64::engine::general_purpose::STANDARD.encode(format!("{USER}:{PASSWORD}"));
+    let added = " The Authorization header of http.extraHeader was sent.";
+    for status in ["404", "403"] {
+        for sign_in in ["none", "saved", "header"] {
+            let mut options = vec!["--plain-status", status];
+            // a server that asks first is one that gets a sign-in
+            if sign_in == "saved" {
+                options.extend(["--user", USER, "--password", PASSWORD]);
+            }
+            let server = harness::start_http_with(&scratch.path(&format!("server-{status}-{sign_in}")), &options);
+            let address = format!("http://127.0.0.1:{}/a.git", server.port);
+            // (the messages name the host, as the others of a connection do)
+            let host = "127.0.0.1";
+            let said = match (status, sign_in) {
+                ("404", "saved") => format!(
+                    "{host} says there is no repository at this address, or that {USER} may not see it (HTTP 404)."
+                ),
+                ("403", "saved") => format!("{host} does not let {USER} use this repository (HTTP 403)."),
+                ("404", _) => not_there(host),
+                _ => format!("{host} refuses access without asking for a sign-in (HTTP 403)."),
+            };
+            let said =
+                format!("fatal: unable to access '{address}': {said}{}", if sign_in == "header" { added } else { "" });
+            let work = scratch.work(&format!("work-{status}-{sign_in}"));
+            run_git(&work, &["remote", "add", "origin", &address]);
+            if sign_in == "header" {
+                run_git(&work, &["config", "http.extraHeader", &format!("Authorization: Basic {header}")]);
+            }
+            let git = engine();
+            git.set_credential_store(if sign_in == "saved" {
+                FakeStore::with(&format!("http://127.0.0.1:{}", server.port), USER, PASSWORD)
+            } else {
+                Arc::new(FakeStore::default())
+            });
+            let location = git.open(&work).unwrap();
+            let check = no_launch(|| git.check_remote(&location, "origin", &Cancel::new(), None)).unwrap_err();
+            assert_eq!(check.to_string(), said, "check {status} {sign_in}");
+            assert!(needs_sign_in(&check).is_none(), "{status} {sign_in}");
+            let fetch = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
+            assert_eq!(fetch.to_string(), said, "fetch {status} {sign_in}");
+            // (a clone reads no repository's settings: the header is the server's in the person's own)
+            if sign_in != "header" {
+                let target = scratch.path(&format!("clone-{status}-{sign_in}"));
+                let clone = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None)).unwrap_err();
+                assert_eq!(clone.to_string(), said, "clone {status} {sign_in}");
+                assert!(!target.exists());
+            }
+        }
+    }
+}
+
 /// "Test connection" in Repository settings: the engine connects, reads the references and sends nothing else. The
 /// address may be one that is not saved as a remote; sign-ins, rejections and Cancel are the ones of any operation.
 #[test]
@@ -631,6 +766,34 @@ fn a_connection_sends_small_requests_at_once() {
     }
 }
 
+/// What is in a folder of references that cannot be opened is not told to the server: more can come, and the fetch goes on,
+/// as Git's does.
+#[cfg(unix)]
+#[test]
+fn a_fetch_goes_on_beside_a_folder_of_references_that_cannot_be_opened() {
+    use std::os::unix::fs::PermissionsExt;
+    gated!();
+    let scratch = Scratch::new("http_shut_folder");
+    let servers = &init().servers;
+    let (bare, seed) = seeded(&servers.http, &scratch, "shut");
+    let address = url(&servers.http, "http", "127.0.0.1", "shut");
+    let git = engine();
+    let clone = scratch.path("clone");
+    let location = no_launch(|| git.clone_repository(&address, &clone, &Cancel::new(), None)).unwrap();
+    run_git(&clone, &["branch", "shut/in"]);
+    commit(&seed, "new.txt", "new\n", "new");
+    run_git(&seed, &["push", "--quiet", bare.to_str().unwrap(), "main"]);
+    let folder = clone.join(".git/refs/heads/shut");
+    let mode = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+    mode(0);
+    let is_shut = std::fs::read_dir(&folder).is_err();
+    let done = no_launch(|| git.fetch(&location, &Cancel::new(), None));
+    mode(0o700);
+    println!("the folder is shut: {is_shut}, the fetch: {done:?}");
+    done.unwrap();
+    assert_eq!(rev(&clone, "origin/main"), rev(&seed, "main"));
+}
+
 /// The server is told the newest commits first, whatever the order of the names, and a commit several references are at
 /// once (libgit2 patch 21 sorts them at once; it put them in their places one by one).
 #[test]
@@ -681,7 +844,13 @@ fn settings_that_cannot_be_honoured_are_refused_by_name_before_any_connection() 
     let clone = scratch.path("clone");
     let location = no_launch(|| git.clone_repository(&address, &clone, &Cancel::new(), None)).unwrap();
     let requests = servers.http.header_log().len();
-    for (key, value) in [("http.sslVerify", "false"), ("http.sslCert", "client.pem"), ("http.sslCAInfo", "ca.pem")] {
+    for (key, value) in [
+        ("http.sslVerify", "false"),
+        ("http.sslCert", "client.pem"),
+        ("http.sslKey", "client.key"),
+        ("http.sslCAInfo", "ca.pem"),
+        ("http.sslCAPath", "authorities"),
+    ] {
         run_git(&clone, &["config", key, value]);
         let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
         let refusal = network_refused(&error).unwrap_or_else(|| panic!("{key}: not refused: {error:#}"));

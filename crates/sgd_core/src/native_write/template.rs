@@ -91,6 +91,15 @@ fn failed(what: &str, path: &Path, error: &io::Error) -> anyhow::Error {
 }
 
 fn copy_folder(from: &Path, to: &Path) -> Result<()> {
+    let mut left = vec![(from.to_path_buf(), to.to_path_buf())];
+    while let Some((from, to)) = left.pop() {
+        copy_one_folder(&from, &to, &mut left)?;
+    }
+    Ok(())
+}
+
+/// Copies the files, and tells the folders.
+fn copy_one_folder(from: &Path, to: &Path, folders: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
     let unread = |error: io::Error| failed("read", from, &error);
     for entry in std::fs::read_dir(from).map_err(unread)? {
         let entry = entry.map_err(unread)?;
@@ -110,7 +119,7 @@ fn copy_folder(from: &Path, to: &Path) -> Result<()> {
                     .and_then(|()| sharing::folder(&target))
                     .map_err(|error| failed("make", &target, &error))?;
             }
-            copy_folder(&source, &target)?;
+            folders.push((source, target));
         } else if there.is_some() {
         } else if what.is_symlink() {
             copy_link(&source, &target).map_err(|error| failed("copy the link", &source, &error))?;

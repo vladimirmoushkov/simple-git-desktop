@@ -418,6 +418,43 @@ fn a_submodule_link_is_listed_and_compared(cx: &mut TestAppContext) {
         && c.state().read(cx).message().as_ref() == "Submodule added · aaaaaaa")));
 }
 
+/// The files of a commit follow the `ignore` setting of a submodule that the commit moved: they are read again when the
+/// commit is selected again, while the files of other commits are kept.
+#[gpui::test]
+fn a_hidden_submodule_leaves_the_files_and_comes_back(cx: &mut TestAppContext) {
+    let git = Sandbox::new("submodule_hidden");
+    let repo = git.init("repo");
+    git.write(&repo, "a.txt", "a\n");
+    let base = git.commit(&repo, "base");
+    git.write(&repo, "a.txt", "b\n");
+    git.write(&repo, ".gitmodules", "[submodule \"lib\"]\n\tpath = vendor/lib\n");
+    run(&repo, &["add", "-A"]);
+    run(&repo, &["update-index", "--add", "--cacheinfo", &format!("160000,{},vendor/lib", "a".repeat(40))]);
+    let link = git.commit_staged(&repo, "link");
+    let harness = Harness::open(cx, &repo);
+    harness.enter_history(cx);
+    let history = harness.history.clone();
+    let select = |cx: &mut TestAppContext, id: &str| {
+        history.update(cx, |h, cx| {
+            let commit = find_commit(h, id);
+            h.select_commit(Some(commit), cx);
+        });
+        assert!(pump(cx, |cx| history.read_with(cx, |h, _| !h.is_loading_files())));
+        history.read_with(cx, |h, _| h.files().iter().map(|file| file.path.clone()).collect::<Vec<_>>())
+    };
+    for (rule, expected) in [
+        ("none", &[".gitmodules", "a.txt", "vendor/lib"][..]),
+        ("all", &[".gitmodules", "a.txt"][..]),
+        ("dirty", &[".gitmodules", "a.txt", "vendor/lib"][..]),
+    ] {
+        run(&repo, &["config", "submodule.lib.ignore", rule]);
+        assert_eq!(select(cx, &base), ["a.txt"]);
+        let of_git = run(&repo, &["show", "--format=", "--name-only", &link]);
+        assert_eq!(of_git.lines().collect::<Vec<_>>(), expected, "{rule}");
+        assert_eq!(select(cx, &link), expected, "{rule}");
+    }
+}
+
 // C#: HistoryUnpushedTests.Marks_follow_rev_list_including_the_side_commits_of_a_merge_and_arrive_after_the_rows.
 #[gpui::test]
 fn marks_follow_rev_list_including_the_side_commits_of_a_merge_and_arrive_after_the_rows(cx: &mut TestAppContext) {
@@ -651,4 +688,69 @@ fn a_busy_total_and_strip_are_read_again(cx: &mut TestAppContext) {
     };
     once_read_again(&harness, cx, shows);
     assert_eq!(harness.operations.read_with(cx, |o, _| o.error().map(|e| e.details.clone())), None);
+}
+
+#[test]
+fn a_commit_tooltip_starts_with_the_whole_subject() {
+    let subject = "Describe drip irrigation across every block of the orchard, the north slope included";
+    let commit = sgd_core::Commit {
+        id: "2cb551ccab9c82ac5de0b0ee03885dc4185eafa7".into(),
+        parents: Vec::new(),
+        author: "Ada Example".into(),
+        date: "2026-12-27T07:53:00+00:00".into(),
+        subject: subject.into(),
+    };
+    let item = sgd_workspace::workflow::CommitItem::new(commit, chrono::Utc::now());
+    let lines: Vec<&str> = item.tooltip.lines().collect();
+    assert_eq!(lines[..3], [subject, "2cb551ccab9c82ac5de0b0ee03885dc4185eafa7", "Ada Example"]);
+}
+
+/// The names of History's branch list, the current one marked with `*`.
+fn listed(harness: &Harness, cx: &mut TestAppContext) -> Vec<String> {
+    let history = harness.history.clone();
+    assert!(pump(cx, |cx| history.read_with(cx, |h, _| !h.branches().is_empty())), "no branches were listed");
+    history.read_with(cx, |h, _| {
+        let entry = |branch: &sgd_workspace::workflow::HistoryBranch| {
+            format!("{}{}", branch.name, if branch.is_current { "*" } else { "" })
+        };
+        h.branches().iter().map(entry).collect()
+    })
+}
+
+/// A bare clone of a repository with `main` and `other`, `main` checked out.
+fn bare_clone(sandbox: &Sandbox) -> std::path::PathBuf {
+    let source = sandbox.repository("source", &[("a.txt", "a\n")]);
+    run(&source, &["branch", "other"]);
+    let bare = sandbox.path(&["bare.git"]);
+    run(&source, &["clone", "--quiet", "--bare", source.to_str().unwrap(), bare.to_str().unwrap()]);
+    bare
+}
+
+#[gpui::test]
+fn a_bare_repository_names_the_branch_head_points_to(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("bare_head");
+    let bare = bare_clone(&sandbox);
+    // Another branch in a linked worktree: it is not the repository's own HEAD.
+    let linked = sandbox.path(&["linked"]);
+    run(&bare, &["worktree", "add", "--quiet", linked.to_str().unwrap(), "other"]);
+    let harness = Harness::open(cx, &bare);
+    harness.enter_history(cx);
+    assert_eq!(listed(&harness, cx), ["main*", "other"]);
+    let history = harness.history.clone();
+    assert!(
+        pump(cx, |cx| history.read_with(cx, |h, _| h.summary_tooltip().ends_with(" on main"))),
+        "{}",
+        history.read_with(cx, |h, _| h.summary_tooltip().to_string())
+    );
+}
+
+#[gpui::test]
+fn a_bare_repository_with_a_detached_head_says_so(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("bare_detached");
+    let bare = bare_clone(&sandbox);
+    let tip = run(&bare, &["rev-parse", "HEAD"]);
+    run(&bare, &["update-ref", "--no-deref", "HEAD", tip.trim()]);
+    let harness = Harness::open(cx, &bare);
+    harness.enter_history(cx);
+    assert_eq!(listed(&harness, cx), ["Detached HEAD*", "main", "other"]);
 }

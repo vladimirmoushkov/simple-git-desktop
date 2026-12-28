@@ -6,11 +6,24 @@ mod common;
 mod support;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 use support::*;
 
 const SMALL: &str = "the content of the small file\n";
 const DAY: u64 = 24 * 3600;
+
+/// How many words of eight bytes the large file has: 48 MiB, and four times that where the other program was too slow for it.
+const LARGE: [usize; 2] = [6 * 1024 * 1024, 24 * 1024 * 1024];
+
+/// What `row` gives with the first large file whose staging took longer than the other program did.
+fn in_time<T>(what: &str, row: impl Fn(usize) -> Option<T>) -> Option<T> {
+    let done = LARGE.iter().find_map(|words| row(*words));
+    if done.is_none() {
+        common::not_run(&format!("{what}: the staging was over before the other program was done"));
+    }
+    done
+}
 
 /// A repository with one commit.
 fn small_work(sb: &Sandbox, name: &str) -> PathBuf {
@@ -29,8 +42,8 @@ fn small_work(sb: &Sandbox, name: &str) -> PathBuf {
 }
 
 /// The same, and beside the commit a small file and a large one that is written before or after it.
-fn work_with(sb: &Sandbox, name: &str, large: &str) -> PathBuf {
-    let work = small_work(sb, name);
+fn work_with(sb: &Sandbox, name: &str, large: &str, words: usize) -> PathBuf {
+    let work = small_work(sb, &format!("{name}_{words}"));
     write(&work, "m-small", SMALL);
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     let content: Vec<u8> = std::iter::repeat_with(|| {
@@ -39,14 +52,15 @@ fn work_with(sb: &Sandbox, name: &str, large: &str) -> PathBuf {
         state ^= state << 17;
         state.to_le_bytes()
     })
-    .take(6 * 1024 * 1024)
+    .take(words)
     .flatten()
     .collect();
     std::fs::write(work.join(large), content).unwrap();
     work
 }
 
-/// Whether a large object is being written.
+/// Whether a large object is being written. (The file itself is asked: on Windows a folder tells the size of a file only when it
+/// is closed.)
 fn is_writing(work: &Path) -> bool {
     let objects = work.join(".git/objects");
     let folders = std::fs::read_dir(&objects).unwrap().flatten().map(|entry| entry.path()).filter(|path| path.is_dir());
@@ -54,21 +68,34 @@ fn is_writing(work: &Path) -> bool {
         folders.chain([objects.clone()]).flat_map(|folder| std::fs::read_dir(folder).into_iter().flatten().flatten());
     files
         .filter(|file| file.file_name().to_string_lossy().starts_with("tmp_obj"))
-        .any(|file| file.metadata().is_ok_and(|data| data.len() > 100_000))
+        .any(|file| std::fs::metadata(file.path()).is_ok_and(|data| data.len() > 100_000))
 }
 
-/// Stages both files, with the engine or with `git add`, and does `meanwhile` while the large one is written.
-fn stage(work: &Path, with_git: bool, meanwhile: impl FnOnce() + Send) -> Result<(), String> {
+/// Says that the staging is over, also when it panics: the other thread waits for that.
+struct SaysOver<'a>(&'a AtomicBool);
+
+impl Drop for SaysOver<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Stages both files, with the engine or with `git add`, and does `meanwhile` while the large one is written. `None`: the
+/// staging was over too early.
+fn stage(work: &Path, with_git: bool, meanwhile: impl FnOnce() + Send) -> Option<Result<(), String>> {
+    let is_over = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let other = scope.spawn(|| {
-            let until = std::time::Instant::now() + Duration::from_secs(60);
             while !is_writing(work) {
-                assert!(std::time::Instant::now() < until, "the large file was not seen");
+                if is_over.load(Ordering::SeqCst) {
+                    return false;
+                }
                 std::thread::yield_now();
             }
             meanwhile();
-            assert!(is_writing(work), "fixture: it was over before the other program was done");
+            is_writing(work)
         });
+        let over = SaysOver(&is_over);
         let done = if with_git {
             let out = git_try(work, &["add", "-A"]);
             if out.ok() { Ok(()) } else { Err(out.text()) }
@@ -78,8 +105,8 @@ fn stage(work: &Path, with_git: bool, meanwhile: impl FnOnce() + Send) -> Result
             assert_eq!(changes.len(), 2);
             engine.stage(&at, &changes).map_err(|error| format!("{error:#}"))
         };
-        other.join().unwrap();
-        done
+        drop(over);
+        other.join().unwrap().then_some(done)
     })
 }
 
@@ -122,18 +149,23 @@ fn assert_staged(work: &Path, what: &str) {
 fn a_repack_during_the_staging_does_no_harm() {
     let sb = Sandbox::new("staging_repack");
     for with_git in [true, false] {
-        let work = work_with(&sb, who(with_git), "a-large");
-        git_ok(&work, &["switch", "-q", "-c", "other"]);
-        git_ok(&work, &["add", "m-small"]);
-        git_ok(&work, &["commit", "-q", "-m", "other"]);
-        let id = git_ok(&work, &["rev-parse", "HEAD:m-small"]);
-        git_ok(&work, &["switch", "-q", "main"]);
-        write(&work, "m-small", SMALL);
-        assert!(loose(&work, id.trim()).exists(), "fixture");
-        let done = stage(&work, with_git, || {
-            git_ok(&work, &["repack", "-adq"]);
-            assert!(!loose(&work, id.trim()).exists(), "fixture");
-        });
+        let Some((work, id, done)) = in_time(who(with_git), |words| {
+            let work = work_with(&sb, who(with_git), "a-large", words);
+            git_ok(&work, &["switch", "-q", "-c", "other"]);
+            git_ok(&work, &["add", "m-small"]);
+            git_ok(&work, &["commit", "-q", "-m", "other"]);
+            let id = git_ok(&work, &["rev-parse", "HEAD:m-small"]);
+            git_ok(&work, &["switch", "-q", "main"]);
+            write(&work, "m-small", SMALL);
+            assert!(loose(&work, id.trim()).exists(), "fixture");
+            let done = stage(&work, with_git, || {
+                git_ok(&work, &["repack", "-adq"]);
+                assert!(!loose(&work, id.trim()).exists(), "fixture");
+            })?;
+            Some((work, id, done))
+        }) else {
+            continue;
+        };
         assert_eq!(done, Ok(()), "{}", who(with_git));
         assert_staged(&work, who(with_git));
         evidence(
@@ -153,18 +185,23 @@ fn an_old_object_that_is_staged_is_young_again() {
         for packed in [false, true] {
             for clears in [&["prune", "--expire=30.days.ago"][..], &["gc", "--quiet", "--prune=30.days.ago"]] {
                 let what = format!("{}, packed {packed}, {}", who(with_git), clears[0]);
-                let work = work_with(&sb, &what.replace([' ', ','], "_"), "z-large");
-                let id = git_ok(&work, &["hash-object", "-w", "m-small"]).trim().to_string();
-                let mut file = loose(&work, &id);
-                if packed {
-                    file = into_pack(&work, std::slice::from_ref(&id));
-                }
-                make_old(&file);
-                let mut young = false;
-                let done = stage(&work, with_git, || {
-                    young = is_young(&file);
-                    git_ok(&work, clears);
-                });
+                let Some((work, id, young, done)) = in_time(&what, |words| {
+                    let work = work_with(&sb, &what.replace([' ', ','], "_"), "z-large", words);
+                    let id = git_ok(&work, &["hash-object", "-w", "m-small"]).trim().to_string();
+                    let mut file = loose(&work, &id);
+                    if packed {
+                        file = into_pack(&work, std::slice::from_ref(&id));
+                    }
+                    make_old(&file);
+                    let mut young = false;
+                    let done = stage(&work, with_git, || {
+                        young = is_young(&file);
+                        git_ok(&work, clears);
+                    })?;
+                    Some((work, id, young, done))
+                }) else {
+                    continue;
+                };
                 let there = git_try(&work, &["cat-file", "-e", &id]).ok();
                 evidence("staged an old object", format!("{what}: young {young}, still there {there}, {done:?}"));
                 if !young || !there || done.is_err() {
@@ -183,14 +220,19 @@ fn an_old_object_that_is_staged_is_young_again() {
 fn an_object_that_vanishes_before_the_index_names_it_stops_the_staging() {
     let sb = Sandbox::new("staging_vanished");
     for with_git in [true, false] {
-        let work = work_with(&sb, who(with_git), "z-large");
-        let id = git_ok(&work, &["hash-object", "m-small"]).trim().to_string();
-        let before = index_bytes(&work);
-        let done = stage(&work, with_git, || {
-            let file = loose(&work, &id);
-            make_writable(&file);
-            std::fs::remove_file(&file).unwrap();
-        });
+        let Some((work, before, done)) = in_time(who(with_git), |words| {
+            let work = work_with(&sb, who(with_git), "z-large", words);
+            let id = git_ok(&work, &["hash-object", "m-small"]).trim().to_string();
+            let before = index_bytes(&work);
+            let done = stage(&work, with_git, || {
+                let file = loose(&work, &id);
+                make_writable(&file);
+                std::fs::remove_file(&file).unwrap();
+            })?;
+            Some((work, before, done))
+        }) else {
+            continue;
+        };
         evidence("the object vanished", format!("{}: {done:?}", who(with_git)));
         if !with_git {
             assert!(done.is_err());

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use gpui::{Entity, Modifiers, TestAppContext};
 use sgd_workspace::commands::changes_commands;
 use sgd_workspace::shell::ComposerViewModel;
-use sgd_workspace::workflow::{ChangeSection, ChangesWorkflow, ComparisonEvent, FileItem};
+use sgd_workspace::workflow::{ChangeSection, ChangeSelection, ChangesWorkflow, ComparisonEvent, FileItem};
 
 use crate::controls::a11y::testing::A11yTree;
 use crate::views::test_support::{Sandbox, ViewHarness, common, primary};
@@ -169,6 +169,39 @@ fn a_right_click_on_a_row_of_the_other_list_offers_that_lists_verb(cx: &mut Test
         assert_eq!(first, Some((verb.to_string(), true)), "{row} with {other} selected");
         view.press("escape");
     }
+}
+
+/// Whether the file is there is looked up after the selection: the open menu takes the answer over.
+#[sgd_selfcheck_macros::view_test]
+fn the_menu_of_a_row_just_selected_offers_to_open_its_file(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_context_open");
+    let checkout = fixture(&sandbox, "repo");
+    let mut view = ViewHarness::open(cx, &checkout);
+    view.click("unstaged:0");
+    view.settle();
+    right_click(&mut view, "staged:0");
+    view.settle();
+    let off: Vec<(String, bool)> = menu_items(&mut view).into_iter().filter(|(_, enabled)| !enabled).collect();
+    assert_eq!(off, []);
+}
+
+/// The menu acts on the selection: with another one it closes, so that a line never does its work on another file.
+#[sgd_selfcheck_macros::view_test]
+fn the_file_menu_closes_when_the_selection_changes_under_it(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_context_moved");
+    let checkout = fixture(&sandbox, "repo");
+    let mut view = ViewHarness::open(cx, &checkout);
+    right_click(&mut view, "unstaged:0");
+    view.settle();
+    assert!(!menu_items(&mut view).is_empty(), "the menu is open");
+    let workflow = changes(&mut view);
+    workflow.update(&mut view.cx, |changes, cx| {
+        let other = changes.unstaged()[1].clone();
+        let selection = ChangeSelection::new(ChangeSection::Unstaged, vec![other.clone()], Some(other));
+        changes.set_selection(selection, cx);
+    });
+    view.settle();
+    assert!(menu_items(&mut view).is_empty(), "the menu of another file is still open");
 }
 
 #[sgd_selfcheck_macros::view_test]
@@ -944,6 +977,26 @@ fn tab_reaches_the_header_buttons_refresh_expand_and_undo(cx: &mut TestAppContex
     view.press("space");
     wait_idle(&mut view);
     assert!(unstaged(&mut view).is_empty(), "+ did not stage all");
+}
+
+/// At the smallest window a long message does not push the lists away: four unstaged rows stay, beside many staged files.
+#[sgd_selfcheck_macros::view_test]
+fn a_long_message_leaves_four_unstaged_rows_in_the_smallest_window(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_long_message");
+    let checkout = fixture(&sandbox, "long");
+    for n in 0..12 {
+        sandbox.write(&checkout, &format!("staged-{n}.txt"), "x\n");
+        common::run(&checkout, &["add", &format!("staged-{n}.txt")]);
+    }
+    let mut view = ViewHarness::open(cx, &checkout);
+    let message = "Subject\n\none\ntwo\nthree\nfour\nfive\nsix\nseven\neight";
+    composer(&mut view).update(&mut view.cx, |composer, cx| composer.set_message(message, cx));
+    view.cx.simulate_resize(gpui::size(gpui::px(1040.), gpui::px(608.)));
+    view.settle();
+    view.settle();
+    let staged = view.bounds("more:staged").expect("the staged header");
+    let fourth = view.bounds("unstaged:3").expect("a fourth unstaged row");
+    assert!(fourth.bottom() <= staged.top(), "{fourth:?} is under {staged:?}");
 }
 
 /// At the smallest window, under the merge's band: the conflict tools and the lists keep to their own room.

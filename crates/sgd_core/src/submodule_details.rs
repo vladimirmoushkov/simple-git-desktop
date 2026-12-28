@@ -11,8 +11,8 @@ use crate::native;
 use crate::object_id::Format;
 use crate::parse::{ensure_object_id, is_object_id, lines};
 use crate::process::{RunOptions, full_path};
-use crate::submodule_folder::SubmoduleFolder;
-use crate::submodules::{read_trimmed, submodule_git_directory, submodule_stamp, trim_separator};
+use crate::submodule_folder::{Stands, SubmoduleFolder};
+use crate::submodules::{Gitlink, read_trimmed, submodule_git_directory, submodule_stamp, trim_separator};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::path::Path;
@@ -20,21 +20,23 @@ use std::path::Path;
 impl Git {
     /// Every submodule of the checkout, initialized or not, in path order: the index's gitlinks with their recorded
     /// commits, and each initialized one's HEAD read from its files. No Git process. Empty without `.gitmodules` or
-    /// for a bare repository; `None` when the index cannot be read here (missing, split, an unknown format).
+    /// for a bare repository; `None` when the index cannot be read here (missing, split, an unknown format). One outside
+    /// a sparse checkout is in the list only while it is checked out all the same: there is nothing to do for the others.
     /// C#: `ListSubmodules`.
     pub fn list_submodules(&self, checkout: &RepositoryLocation) -> Option<Vec<SubmoduleEntry>> {
         let Some(worktree) = &checkout.worktree_path else { return Some(Vec::new()) };
-        if !worktree.join(".gitmodules").is_file() {
-            return Some(Vec::new());
-        }
-        let links = self.gitlinks(&checkout.git_directory.join("index"))?;
-        let mut ordered: Vec<&(String, String)> = links.iter().collect();
-        ordered.sort_by(|left, right| left.0.cmp(&right.0));
+        let found = self.declared_gitlinks(checkout, worktree)?;
+        let mut ordered: Vec<&Gitlink> = found.links.iter().collect();
+        ordered.sort_by(|left, right| left.path.cmp(&right.path));
         let mut entries = Vec::with_capacity(ordered.len());
-        for (path, recorded) in ordered {
+        for Gitlink { path, recorded, is_left_out } in ordered {
             let directory = full_path(worktree.join(path));
             // (one behind a link is not this checkout's: it is shown as not checked out)
             let folder = SubmoduleFolder::to_read(worktree, path);
+            // (asked only where that gave nothing: the usual submodule is not looked at twice)
+            let linked = folder.is_none()
+                && !is_left_out
+                && matches!(SubmoduleFolder::look(worktree, path), Ok(Stands::Link | Stands::BehindALink));
             entries.push(match folder.and_then(|folder| submodule_git_directory(&folder)) {
                 Some(git_directory) => {
                     let (head, branch) = read_submodule_head(&git_directory);
@@ -47,8 +49,10 @@ impl Git {
                         head,
                         branch,
                         stamp,
+                        linked,
                     }
                 }
+                None if *is_left_out => continue,
                 None => SubmoduleEntry {
                     path: path.clone(),
                     recorded: recorded.clone(),
@@ -57,6 +61,7 @@ impl Git {
                     head: None,
                     branch: None,
                     stamp: None,
+                    linked,
                 },
             });
         }
@@ -306,9 +311,13 @@ impl Git {
             if ahead > 0 { commits(walk.range(to_id, &[from_id], limit).ok()?.ids)? } else { Vec::new() };
         let behind_commits =
             if behind > 0 { commits(walk.range(from_id, &[to_id], limit).ok()?.ids)? } else { Vec::new() };
-        // Asked only when `to` has commits of its own: no remote-tracking branch containing it is an empty range.
-        let to_on_remote =
-            if ahead > 0 { Some(walk.range(to_id, &native::remote_tips(repo)?, 1).ok()?.total == 0) } else { None };
+        // Asked only when `to` has commits of its own: no remote-tracking branch containing it is an empty range. (Not known
+        // when one of them cannot be read.)
+        let tips = if ahead > 0 { native::remote_tips(repo)?.ok() } else { None };
+        let to_on_remote = match tips {
+            Some(tips) => Some(walk.range(to_id, &tips, 1).ok()?.total == 0),
+            None => None,
+        };
         if cancel.check().is_err() {
             return Some(Err(anyhow::Error::new(cancel.check().unwrap_err())));
         }
@@ -455,8 +464,8 @@ impl Git {
             let gitmodules = folder.join(".gitmodules");
             let metadata = std::fs::metadata(&gitmodules).ok().filter(|metadata| metadata.is_file())?;
             let git_directory = submodule_git_directory(folder)?;
-            let links = self.gitlinks(&git_directory.join("index"))?;
-            if !links.iter().any(|(path, _)| *path == relative) {
+            let found = self.gitlinks(&git_directory.join("index"))?;
+            if !found.links.iter().any(|link| link.path == relative) {
                 // The folder may be spelled another way than the index has it (the setting `core.worktree` in other
                 // capitals, on a disk that ignores them): the entry that is this very folder names the submodule.
                 let same = std::fs::canonicalize(&full).ok()?;
@@ -466,7 +475,7 @@ impl Git {
                     path.rsplit('/').next().is_some_and(|last| last.to_lowercase() == name)
                         && std::fs::canonicalize(folder.join(path)).is_ok_and(|found| found == same)
                 };
-                relative = links.iter().find(|(path, _)| is_full(path))?.0.clone();
+                relative = found.links.iter().find(|link| is_full(&link.path))?.path.clone();
             }
             if metadata.len() > 1 << 20
                 || !String::from_utf8_lossy(&crate::held_file::read(&gitmodules).ok()?).contains(&relative)
@@ -488,6 +497,50 @@ fn find_commit(commits: &[Commit], id: &str) -> Option<Commit> {
 /// say (one that cannot be read, a damaged table, an unexpected HEAD). C#: `ReadSubmoduleHead`.
 pub(crate) fn read_submodule_head(git_directory: &Path) -> (Option<String>, Option<String>) {
     read_head(git_directory).unwrap_or((None, None))
+}
+
+/// [`plain_head`] of the submodule in this folder, whose `.git` has to be a folder or a file with `gitdir: `, not a link.
+pub(crate) fn plain_commit(folder: &Path) -> Option<String> {
+    let dot_git = folder.join(".git");
+    let found = dot_git.symlink_metadata().ok()?;
+    let is_plain = found.is_dir() || found.is_file() && read_trimmed(&dot_git)?.starts_with(b"gitdir: ");
+    is_plain.then(|| submodule_git_directory(folder)).flatten().and_then(|git_directory| plain_head(&git_directory))
+}
+
+/// The commit that is checked out in the submodule with this Git directory, when its files say it plainly: an id in `HEAD`, or
+/// the branch that `HEAD` names in a file of its own or, without that, in `packed-refs`. `None` for all else, so also for a table
+/// of references, a linked worktree and anything that cannot be looked at: `packed-refs` can have an older commit of a branch
+/// whose own file is out of reach. For a caller that asks libgit2 then.
+pub(crate) fn plain_head(git_directory: &Path) -> Option<String> {
+    let id = |bytes: &[u8]| std::str::from_utf8(bytes).ok().filter(|id| is_object_id(id)).map(str::to_lowercase);
+    let is_file = |path: &Path| match path.symlink_metadata() {
+        Ok(found) if found.is_file() => Some(true),
+        Err(error) if crate::not_there::is_absent(&error) => Some(false),
+        _ => None,
+    };
+    if is_file(&git_directory.join("commondir"))? || !is_file(&git_directory.join("HEAD"))? {
+        return None;
+    }
+    if crate::ref_store::uses_tables(git_directory).ok()? {
+        return None;
+    }
+    let head = read_trimmed(&git_directory.join("HEAD"))?;
+    if let Some(id) = id(&head) {
+        return Some(id);
+    }
+    let branch = head.strip_prefix(b"ref: ").filter(|name| name.starts_with(b"refs/heads/"))?;
+    let name = std::str::from_utf8(branch).ok().filter(|name| !name.contains("..") && !name.contains(['\\', ':']))?;
+    let own = git_directory.join(name);
+    if is_file(&own)? {
+        return id(&read_trimmed(&own)?);
+    }
+    let packed = git_directory.join("packed-refs");
+    if !is_file(&packed)? {
+        return None;
+    }
+    let packed = crate::held_file::read(&packed).ok()?;
+    let mut lines = packed.split(|byte| *byte == b'\n');
+    lines.find_map(|line| id(line.strip_suffix(branch)?.strip_suffix(b" ")?))
 }
 
 /// `None` on an I/O error (C#: the `catch` of `ReadSubmoduleHead`).
@@ -587,4 +640,145 @@ fn read_gitmodules_natively(file: &Path) -> Option<String> {
         })
         .ok()?;
     Some(text)
+}
+
+#[cfg(test)]
+mod plain_head_tests {
+    use super::{plain_commit, plain_head};
+    use crate::index_tests::common::{Sandbox, run};
+    use std::path::Path;
+
+    const NOW: &str = "1111111111111111111111111111111111111111";
+    const OLD: &str = "2222222222222222222222222222222222222222";
+
+    /// A name with its text; `None` stands for a folder.
+    type File<'a> = (&'a str, Option<String>);
+
+    /// A folder with the files of a repository that this look needs.
+    fn folder(at: &Path, files: &[File<'_>]) {
+        std::fs::create_dir_all(at).unwrap();
+        for (name, text) in files {
+            let file = at.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            match text {
+                Some(text) => std::fs::write(&file, text).unwrap(),
+                None => std::fs::create_dir(&file).unwrap(),
+            }
+        }
+    }
+
+    /// What is said plainly is told, and for all else nothing: never an older commit, which would make a submodule that moved look
+    /// unchanged.
+    #[test]
+    fn only_what_the_files_say_plainly_is_told() {
+        let sandbox = Sandbox::new("plain_head");
+        let text = |text: &str| Some(text.to_string());
+        let (head, own, packed) = ("HEAD", "refs/heads/main", "packed-refs");
+        let on_main = || (head, text("ref: refs/heads/main\n"));
+        let old = || (packed, Some(format!("# pack-refs with: peeled\n{OLD} refs/heads/main\n")));
+        let line = |line: String| (packed, Some(format!("# pack-refs with: peeled\n{line}\n^{OLD}\n")));
+        let long = "3".repeat(64);
+        let states: Vec<(&str, Vec<File>, Option<&str>)> = vec![
+            ("an id", vec![(head, Some(format!("{NOW}\n"))), old()], Some(NOW)),
+            ("an id of the other format", vec![(head, Some(format!("{long}\n")))], Some(&long)),
+            ("a branch", vec![on_main(), (own, Some(format!("{NOW}\n")))], Some(NOW)),
+            ("a branch, and an older one packed", vec![on_main(), (own, Some(format!("{NOW}\n"))), old()], Some(NOW)),
+            ("a packed branch", vec![on_main(), line(format!("{NOW} refs/heads/main"))], Some(NOW)),
+            ("another branch packed", vec![on_main(), line(format!("{NOW} refs/heads/x/refs/heads/main"))], None),
+            ("a branch without a commit", vec![on_main()], None),
+            ("a branch that is empty", vec![on_main(), (own, text("")), old()], None),
+            ("a branch that is cut", vec![on_main(), (own, Some(NOW[..20].to_string())), old()], None),
+            ("a branch that names another", vec![on_main(), (own, text("ref: refs/heads/x\n")), old()], None),
+            ("a folder in the place of the branch", vec![on_main(), (own, None), old()], None),
+            ("no HEAD", vec![(own, Some(NOW.to_string()))], None),
+            ("a HEAD that is empty", vec![(head, text("")), old()], None),
+            ("a HEAD that names no branch", vec![(head, text("ref: refs/tags/main")), old()], None),
+            ("a folder in the place of packed-refs", vec![on_main(), (packed, None)], None),
+            ("a packed line that is cut", vec![on_main(), line(format!("{} refs/heads/main", &NOW[1..]))], None),
+            ("a linked worktree", vec![(head, Some(NOW.to_string())), ("commondir", text(".."))], None),
+        ];
+        for (number, (what, files, told)) in states.iter().enumerate() {
+            let at = sandbox.path(&[&format!("{number}"), "git"]);
+            folder(&at, files);
+            assert_eq!(plain_head(&at).as_deref(), *told, "{what}");
+        }
+        assert_eq!(plain_head(&sandbox.path(&["none"])), None);
+    }
+
+    #[test]
+    fn only_a_plain_git_folder_or_file_is_followed() {
+        let sandbox = Sandbox::new("plain_commit");
+        let real = sandbox.path(&["real"]);
+        folder(&real, &[("HEAD", Some(NOW.to_string()))]);
+        let with = |name: &str, text: &str| {
+            let at = sandbox.path(&[name]);
+            folder(&at, &[(".git", Some(text.to_string()))]);
+            plain_commit(&at)
+        };
+        assert_eq!(with("file", "gitdir: ../real\n").as_deref(), Some(NOW));
+        assert_eq!(with("without a blank", "gitdir:../real\n"), None);
+        assert_eq!(with("other words", "../real\n"), None);
+        assert_eq!(with("empty", ""), None);
+        assert_eq!(with("to nothing", "gitdir: ../none\n"), None);
+        let own = sandbox.path(&["folder"]);
+        folder(&own, &[(".git/HEAD", Some(NOW.to_string()))]);
+        assert_eq!(plain_commit(&own).as_deref(), Some(NOW));
+        assert_eq!(plain_commit(&sandbox.path(&["none"])), None);
+        #[cfg(unix)]
+        {
+            let at = sandbox.path(&["link"]);
+            std::fs::create_dir(&at).unwrap();
+            std::os::unix::fs::symlink(&real, at.join(".git")).unwrap();
+            assert_eq!(plain_commit(&at), None, "`.git` is a link");
+        }
+    }
+
+    #[test]
+    fn a_table_of_references_is_left_to_libgit2() {
+        let sandbox = Sandbox::new("plain_head_table");
+        let at = sandbox.path(&["table"]);
+        std::fs::create_dir_all(&at).unwrap();
+        run(&at, &["init", "--quiet", "--ref-format=reftable", "--initial-branch=main"]);
+        run(&at, &["commit", "--quiet", "--allow-empty", "-m", "one"]);
+        assert_eq!(plain_head(&at.join(".git")), None);
+        // (also with a branch in files beside it, which nobody reads then)
+        std::fs::write(at.join(".git/HEAD"), format!("{OLD}\n")).unwrap();
+        assert_eq!(plain_head(&at.join(".git")), None);
+    }
+
+    /// What is out of reach is not taken for what is not there.
+    #[cfg(unix)]
+    #[test]
+    fn a_branch_out_of_reach_is_not_looked_for_in_packed_refs() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let sandbox = Sandbox::new("plain_head_shut");
+        let packed = format!("{OLD} refs/heads/main\n");
+        let make = |name: &str| {
+            let at = sandbox.path(&[name]);
+            let files =
+                [("HEAD", "ref: refs/heads/main\n"), ("refs/heads/main", NOW), ("packed-refs", packed.as_str())];
+            folder(&at, &files.map(|(name, text)| (name, Some(text.to_string()))));
+            assert_eq!(plain_head(&at).as_deref(), Some(NOW), "the fixture");
+            at
+        };
+        for (shut, mode) in [("refs/heads", 0o000), ("refs/heads/main", 0o000), ("HEAD", 0o000)] {
+            let at = make(&shut.replace('/', "-"));
+            std::fs::set_permissions(at.join(shut), std::fs::Permissions::from_mode(mode)).unwrap();
+            let is_shut = ["HEAD", "refs/heads/main"].iter().any(|name| crate::held_file::read(at.join(name)).is_err());
+            let told = plain_head(&at);
+            std::fs::set_permissions(at.join(shut), std::fs::Permissions::from_mode(0o755)).unwrap();
+            if is_shut {
+                assert_eq!(told, None, "{shut} is shut");
+            } else {
+                eprintln!("{shut}: this account can read everything, so nothing is out of reach");
+            }
+        }
+        // a link in the place of a file: libgit2 and Git have rules of their own for it
+        for name in ["HEAD", "refs/heads/main"] {
+            let at = make(&format!("link-{}", name.replace('/', "-")));
+            std::fs::rename(at.join(name), at.join("moved")).unwrap();
+            symlink(at.join("moved"), at.join(name)).unwrap();
+            assert_eq!(plain_head(&at), None, "{name} is a link");
+        }
+    }
 }

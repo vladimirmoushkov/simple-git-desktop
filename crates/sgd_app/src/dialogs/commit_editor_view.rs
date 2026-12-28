@@ -22,7 +22,7 @@ use crate::palette::Palette;
 
 actions!(sg_commit_editor, [Commit]);
 
-/// Primary+Enter commits (Ctrl on Windows and Linux, Cmd on macOS).
+/// Primary+Enter commits, and squashes in the squash dialog (Ctrl on Windows and Linux, Cmd on macOS).
 pub fn bind_keys(cx: &mut gpui::App) {
     let primary = if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" };
     cx.bind_keys([gpui::KeyBinding::new(primary, Commit, Some("SgCommitEditor"))]);
@@ -151,7 +151,7 @@ impl Render for CommitEditorView {
                 .key_context("SgButton")
                 .when(ring, |d| {
                     let line = div().size_full().rounded(px(4.)).border(px(1.5)).border_color(palette.focus_ring);
-                    d.child(div().absolute().top_0().left_0().size_full().child(line))
+                    d.child(div().absolute().top_0().left_0().size_full().child(line)).child(crate::kit::reveal())
                 })
         };
         let preview_frame = {
@@ -166,6 +166,7 @@ impl Render for CommitEditorView {
                 .bg(palette.surface_bg)
                 .border_1()
                 .border_color(if focused { palette.focus_ring } else { palette.line })
+                .children(focused.then(crate::kit::reveal))
                 .child(
                     div()
                         .id("commit-preview-scroll")

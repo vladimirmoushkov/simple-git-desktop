@@ -38,8 +38,8 @@ pub(crate) fn behind_an_end(
 
     let mut has: HashSet<Oid> = HashSet::new();
     let mut todo: Vec<Oid> = Vec::new();
-    for reference in here.references()?.flatten() {
-        todo.extend(reference.target().and_then(|id| commit_of(here, id)));
+    for (_, id) in crate::ref_store::as_far_as_readable(here, "refs/").unwrap_or_default() {
+        todo.extend(id.and_then(|id| commit_of(here, id)));
     }
     while let Some(id) = todo.pop() {
         if has.insert(id) {
@@ -77,5 +77,13 @@ pub(crate) fn behind_an_end(
             todo.extend(children.get(&id).into_iter().flatten());
         }
     }
-    Ok(tips.into_iter().filter(|(_, id)| behind.contains(id)).map(|(name, _)| name.to_string()).collect())
+    let behind: HashSet<String> =
+        tips.into_iter().filter(|(_, id)| behind.contains(id)).map(|(name, _)| name.to_string()).collect();
+    // (a branch that is not known here could reach what one of them needs)
+    if !behind.is_empty()
+        && let Some(why) = crate::ref_store::why_not_all(here.commondir())
+    {
+        return Err(crate::process::git_error(format!("fatal: {why}. Nothing was fetched."), 128));
+    }
+    Ok(behind)
 }

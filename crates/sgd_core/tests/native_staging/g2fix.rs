@@ -252,7 +252,7 @@ fn unstaging_keeps_the_assume_unchanged_and_skip_worktree_flags() {
     }
 }
 
-/// M3, the other half: an entry that already equals HEAD keeps its flags and its stat data (Git's `update_some` leaves it
+/// M3, the other half: an entry that already equals HEAD keeps its flags and its stat data (Git leaves it
 /// alone), and a skip-worktree entry like that, named alone, "did not match".
 #[test]
 fn unstaging_an_entry_equal_to_head_leaves_it_alone() {

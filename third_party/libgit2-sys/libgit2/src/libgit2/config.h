@@ -106,6 +106,12 @@ int git_config_lookup_map_enum(git_configmap_t *type_out,
 	size_t map_n, int enum_val);
 
 /**
+ * Simple Git Desktop: README.md, patch 120. The only backend of a configuration
+ * that `git_config_open_ondisk` has opened, or NULL.
+ */
+extern git_config_backend *git_config__only_backend(const git_config *config);
+
+/**
  * Unlock the given backend that was previously locked.
  *
  * Unlocking will allow other writers to update the configuration

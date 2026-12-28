@@ -222,11 +222,11 @@ impl SettingsHost {
     }
 
     /// The Git for settings work (remote reads, accounts): the open checkout's, else the app's engine. C#: `GitAsync`.
-    pub fn git(&self, cx: &App) -> SharedFuture<Option<Git>> {
-        ready_shared(Some(match self.shell.session(cx) {
+    pub fn git(&self, cx: &App) -> SharedFuture<Git> {
+        ready_shared(match self.shell.session(cx) {
             Some(session) => session.git,
             None => self.engine.clone(),
-        }))
+        })
     }
 
     /// Whether the app's engine is the built-in one, which has no Git program to turn Git's file monitor and
@@ -247,7 +247,7 @@ impl SettingsHost {
         let git = self.git(cx);
         let read = cx
             .spawn(async move |cx| {
-                let git = git.await?;
+                let git = git.await;
                 let job =
                     cx.background_spawn(crate::threading::guarded_read(async move { git.configured_identity(None) }));
                 let limit = cx.background_executor().timer(Self::GLOBAL_IDENTITY_LIMIT);

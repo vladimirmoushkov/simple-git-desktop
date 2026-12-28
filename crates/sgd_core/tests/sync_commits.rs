@@ -1,54 +1,34 @@
 //! The commits card's reads must equal Git: `read_sync_tips` equals `git rev-parse --verify HEAD^{commit}` and
-//! `@{upstream}^{commit}` on both routes, and the ranges equal `git log HEAD..@{upstream}`, `git log @{upstream}..HEAD`
+//! `@{upstream}^{commit}`, and the ranges equal `git log HEAD..@{upstream}`, `git log @{upstream}..HEAD`
 //! and `git log HEAD --not --remotes`. Port of `SyncCommitsTests.cs` (the Git 2.39 `is_missing_upstream` cases are a
 //! unit test in `src/sync_commits.rs`).
 
 mod common;
 
-use common::Sandbox;
-use sgd_core::{Git, GitCommitRange, GitSyncTips, ReadOptions, ReadRoute};
+use common::{Sandbox, oracle};
+use sgd_core::{Git, GitCommitRange, GitSyncTips};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::{Duration, SystemTime};
 
-fn core(native: bool) -> Git {
-    let git = common::git();
-    git.set_read_options(ReadOptions {
-        sync_tips: if native { ReadRoute::Auto } else { ReadRoute::Command },
-        ..Default::default()
-    });
-    git
+fn core() -> Git {
+    common::git_executable(); // the shared test environment is in place first
+    common::native(Vec::new())
 }
 
 /// (ID, author, subject) of `git log` over `range`, newest first.
 fn expected(repo: &Path, range: &[&str]) -> Vec<(String, String, String)> {
-    let mut args = vec!["log", "-z", "--format=%H%x00%an%x00%s"];
-    args.extend_from_slice(range);
-    args.push("--");
-    let output = common::run(repo, &args);
-    let fields: Vec<&str> = output.split('\0').collect();
-    fields
-        .chunks(3)
-        .filter(|chunk| chunk.len() == 3)
-        .map(|f| (f[0].trim_matches('\n').to_string(), f[1].to_string(), f[2].to_string()))
-        .collect()
+    let commits = oracle::log(repo, range).expect("git log");
+    assert!(!commits.is_empty(), "nothing to compare: {range:?}");
+    commits.into_iter().map(|c| (c.id, c.author, c.subject)).collect()
 }
 
 fn rows(range: &GitCommitRange) -> Vec<(String, String, String)> {
     range.commits.iter().map(|c| (c.id.clone(), c.author.clone(), c.subject.clone())).collect()
 }
 
-/// `git rev-parse --verify --quiet name`, None when Git does not resolve it.
+/// The commit `name` leads to, None where Git finds none.
 fn rev_parse(repo: &Path, name: &str) -> Option<String> {
-    let output = common::command()
-        .current_dir(repo)
-        .args(["rev-parse", "--verify", "--quiet", name])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .expect("start git");
-    output.status.success().then(|| String::from_utf8(output.stdout).unwrap().trim().to_string())
+    oracle::id(repo, name)
 }
 
 /// A bare remote and a clone tracking origin/main with two published commits.
@@ -97,161 +77,141 @@ fn local_commits(sandbox: &Sandbox, local: &Path, count: usize) {
     }
 }
 
-fn both_routes(test: impl Fn(bool)) {
-    test(true);
-    test(false);
-}
-
 #[test]
 fn ahead_lists_what_a_push_sends() {
-    both_routes(|native| {
-        let sandbox = Sandbox::new("ahead_lists_what_a_push_sends");
-        let (_, local) = setup(&sandbox);
-        local_commits(&sandbox, &local, 2);
-        let git = core(native);
-        let location = git.open(&local).unwrap();
+    let sandbox = Sandbox::new("ahead_lists_what_a_push_sends");
+    let (_, local) = setup(&sandbox);
+    local_commits(&sandbox, &local, 2);
+    let git = core();
+    let location = git.open(&local).unwrap();
 
-        let tips = git.read_sync_tips(&location).unwrap();
-        assert_eq!(
-            tips,
-            GitSyncTips {
-                head: rev_parse(&local, "HEAD^{commit}"),
-                upstream: rev_parse(&local, "@{upstream}^{commit}")
-            }
-        );
-        let outgoing = git.list_outgoing_commits(&location, 6).unwrap();
-        assert_eq!(expected(&local, &["@{upstream}..HEAD"]), rows(&outgoing));
-        assert_eq!(outgoing.count, 2);
-        assert!(!outgoing.truncated());
-        assert_eq!((outgoing.head.clone(), outgoing.upstream.clone()), (tips.head, tips.upstream));
-        assert!(outgoing.commits.iter().all(|c| c.date.len() >= 20 && c.date.contains('T')), "ISO dates");
-        let incoming = git.list_incoming_commits(&location, 6).unwrap();
-        assert!(incoming.commits.is_empty());
-        assert_eq!(incoming.count, 0);
-    });
+    let tips = git.read_sync_tips(&location).unwrap();
+    assert_eq!(
+        tips,
+        GitSyncTips { head: rev_parse(&local, "HEAD^{commit}"), upstream: rev_parse(&local, "@{upstream}^{commit}") }
+    );
+    let outgoing = git.list_outgoing_commits(&location, 6).unwrap();
+    assert_eq!(expected(&local, &["@{upstream}..HEAD"]), rows(&outgoing));
+    assert_eq!(outgoing.count, 2);
+    assert!(!outgoing.truncated());
+    assert_eq!((outgoing.head.clone(), outgoing.upstream.clone()), (tips.head, tips.upstream));
+    assert!(outgoing.commits.iter().all(|c| c.date.len() >= 20 && c.date.contains('T')), "ISO dates");
+    let incoming = git.list_incoming_commits(&location, 6).unwrap();
+    assert!(incoming.commits.is_empty());
+    assert_eq!(incoming.count, 0);
 }
 
 #[test]
 fn behind_lists_what_a_pull_brings_with_the_authors() {
-    both_routes(|native| {
-        let sandbox = Sandbox::new("behind_lists_what_a_pull_brings_with_the_authors");
-        let (remote, local) = setup(&sandbox);
-        remote_gains(&sandbox, &remote, &local, 3);
-        let git = core(native);
-        let location = git.open(&local).unwrap();
+    let sandbox = Sandbox::new("behind_lists_what_a_pull_brings_with_the_authors");
+    let (remote, local) = setup(&sandbox);
+    remote_gains(&sandbox, &remote, &local, 3);
+    let git = core();
+    let location = git.open(&local).unwrap();
 
-        let incoming = git.list_incoming_commits(&location, 6).unwrap();
-        assert_eq!(expected(&local, &["HEAD..@{upstream}"]), rows(&incoming));
-        assert_eq!(incoming.count, 3);
-        assert!(incoming.commits.iter().all(|c| c.author == "Mira Okafor"));
-        assert_eq!(incoming.commits[0].subject, "Remote change 2");
-        assert!(git.list_outgoing_commits(&location, 6).unwrap().commits.is_empty());
-    });
+    let incoming = git.list_incoming_commits(&location, 6).unwrap();
+    assert_eq!(expected(&local, &["HEAD..@{upstream}"]), rows(&incoming));
+    assert_eq!(incoming.count, 3);
+    assert!(incoming.commits.iter().all(|c| c.author == "Mira Okafor"));
+    assert_eq!(incoming.commits[0].subject, "Remote change 2");
+    assert!(git.list_outgoing_commits(&location, 6).unwrap().commits.is_empty());
 }
 
 #[test]
 fn a_diverged_branch_lists_both_sides() {
-    both_routes(|native| {
-        let sandbox = Sandbox::new("a_diverged_branch_lists_both_sides");
-        let (remote, local) = setup(&sandbox);
-        remote_gains(&sandbox, &remote, &local, 3);
-        local_commits(&sandbox, &local, 2);
-        let git = core(native);
-        let location = git.open(&local).unwrap();
-        let status = git.status(&location).unwrap();
-        assert_eq!((status.ahead, status.behind), (2, 3));
+    let sandbox = Sandbox::new("a_diverged_branch_lists_both_sides");
+    let (remote, local) = setup(&sandbox);
+    remote_gains(&sandbox, &remote, &local, 3);
+    local_commits(&sandbox, &local, 2);
+    let git = core();
+    let location = git.open(&local).unwrap();
+    let status = git.status(&location).unwrap();
+    assert_eq!((status.ahead, status.behind), (2, 3));
 
-        let outgoing = git.list_outgoing_commits(&location, 6).unwrap();
-        let incoming = git.list_incoming_commits(&location, 6).unwrap();
-        assert_eq!(expected(&local, &["@{upstream}..HEAD"]), rows(&outgoing));
-        assert_eq!(expected(&local, &["HEAD..@{upstream}"]), rows(&incoming));
-        assert_eq!((status.ahead as usize, status.behind as usize), (outgoing.count, incoming.count));
-    });
+    let outgoing = git.list_outgoing_commits(&location, 6).unwrap();
+    let incoming = git.list_incoming_commits(&location, 6).unwrap();
+    assert_eq!(expected(&local, &["@{upstream}..HEAD"]), rows(&outgoing));
+    assert_eq!(expected(&local, &["HEAD..@{upstream}"]), rows(&incoming));
+    assert_eq!((status.ahead as usize, status.behind as usize), (outgoing.count, incoming.count));
 }
 
 #[test]
 fn more_commits_than_the_limit_keep_the_newest_and_count_them_all() {
-    both_routes(|native| {
-        let sandbox = Sandbox::new("more_commits_than_the_limit_keep_the_newest_and_count_them_all");
-        let (remote, local) = setup(&sandbox);
-        remote_gains(&sandbox, &remote, &local, 9);
-        let git = core(native);
-        let location = git.open(&local).unwrap();
+    let sandbox = Sandbox::new("more_commits_than_the_limit_keep_the_newest_and_count_them_all");
+    let (remote, local) = setup(&sandbox);
+    remote_gains(&sandbox, &remote, &local, 9);
+    let git = core();
+    let location = git.open(&local).unwrap();
 
-        let incoming = git.list_incoming_commits(&location, 6).unwrap();
-        assert_eq!(expected(&local, &["--max-count=6", "HEAD..@{upstream}"]), rows(&incoming));
-        assert_eq!(incoming.count, 9);
-        assert!(incoming.truncated());
-        // Exactly the limit: not truncated, one process.
-        let exact = git.list_incoming_commits(&location, 9).unwrap();
-        assert_eq!(exact.commits.len(), 9);
-        assert!(!exact.truncated());
-    });
+    let incoming = git.list_incoming_commits(&location, 6).unwrap();
+    assert_eq!(expected(&local, &["--max-count=6", "HEAD..@{upstream}"]), rows(&incoming));
+    assert_eq!(incoming.count, 9);
+    assert!(incoming.truncated());
+    // Exactly the limit: not truncated.
+    let exact = git.list_incoming_commits(&location, 9).unwrap();
+    assert_eq!(exact.commits.len(), 9);
+    assert!(!exact.truncated());
 }
 
 #[test]
 fn no_upstream_detached_unborn_and_a_gone_upstream_have_no_range() {
-    both_routes(|native| {
-        let sandbox = Sandbox::new("no_upstream_detached_unborn_and_a_gone_upstream_have_no_range");
-        let git = core(native);
+    let sandbox = Sandbox::new("no_upstream_detached_unborn_and_a_gone_upstream_have_no_range");
+    let git = core();
 
-        let unborn = sandbox.init("unborn");
-        let location = git.open(&unborn).unwrap();
-        assert_eq!(git.read_sync_tips(&location).unwrap(), GitSyncTips::default());
-        assert!(git.list_incoming_commits(&location, 6).unwrap().commits.is_empty());
-        assert_eq!(git.list_unpublished_commits(&location, 6).unwrap(), GitCommitRange::default());
+    let unborn = sandbox.init("unborn");
+    let location = git.open(&unborn).unwrap();
+    assert_eq!(git.read_sync_tips(&location).unwrap(), GitSyncTips::default());
+    assert!(git.list_incoming_commits(&location, 6).unwrap().commits.is_empty());
+    assert_eq!(git.list_unpublished_commits(&location, 6).unwrap(), GitCommitRange::default());
 
-        let (_, local) = setup(&sandbox);
-        let location = git.open(&local).unwrap();
-        common::run(&local, &["checkout", "--quiet", "-b", "topic"]);
-        local_commits(&sandbox, &local, 1);
-        let head_only = || GitSyncTips { head: rev_parse(&local, "HEAD^{commit}"), upstream: None };
-        assert_eq!(git.read_sync_tips(&location).unwrap(), head_only());
-        assert_eq!(git.list_outgoing_commits(&location, 6).unwrap().count, 0);
+    let (_, local) = setup(&sandbox);
+    let location = git.open(&local).unwrap();
+    common::run(&local, &["checkout", "--quiet", "-b", "topic"]);
+    local_commits(&sandbox, &local, 1);
+    let head_only = || GitSyncTips { head: rev_parse(&local, "HEAD^{commit}"), upstream: None };
+    assert_eq!(git.read_sync_tips(&location).unwrap(), head_only());
+    assert_eq!(git.list_outgoing_commits(&location, 6).unwrap().count, 0);
 
-        common::run(&local, &["checkout", "--quiet", "--detach", "main"]);
-        assert_eq!(git.read_sync_tips(&location).unwrap(), head_only());
-        assert_eq!(git.list_incoming_commits(&location, 6).unwrap().count, 0);
+    common::run(&local, &["checkout", "--quiet", "--detach", "main"]);
+    assert_eq!(git.read_sync_tips(&location).unwrap(), head_only());
+    assert_eq!(git.list_incoming_commits(&location, 6).unwrap().count, 0);
 
-        // The upstream's ref is gone (deleted on the remote and pruned): Git's @{upstream} does not resolve.
-        common::run(&local, &["checkout", "--quiet", "main"]);
-        common::run(&local, &["update-ref", "-d", "refs/remotes/origin/main"]);
-        assert_eq!(git.read_sync_tips(&location).unwrap(), head_only());
-        assert_eq!(git.list_incoming_commits(&location, 6).unwrap().count, 0);
-    });
+    // The upstream's ref is gone (deleted on the remote and pruned): Git's @{upstream} does not resolve.
+    common::run(&local, &["checkout", "--quiet", "main"]);
+    common::run(&local, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    assert_eq!(git.read_sync_tips(&location).unwrap(), head_only());
+    assert_eq!(git.list_incoming_commits(&location, 6).unwrap().count, 0);
 }
 
 #[test]
 fn unpublished_commits_are_those_on_no_remote() {
-    both_routes(|native| {
-        let sandbox = Sandbox::new("unpublished_commits_are_those_on_no_remote");
-        let (_, local) = setup(&sandbox);
-        common::run(&local, &["checkout", "--quiet", "-b", "feature/x"]);
-        let git = core(native);
-        let location = git.open(&local).unwrap();
-        // A new branch at a published commit: nothing to publish but the branch itself.
-        assert_eq!(git.list_unpublished_commits(&location, 6).unwrap().count, 0);
+    let sandbox = Sandbox::new("unpublished_commits_are_those_on_no_remote");
+    let (_, local) = setup(&sandbox);
+    common::run(&local, &["checkout", "--quiet", "-b", "feature/x"]);
+    let git = core();
+    let location = git.open(&local).unwrap();
+    // A new branch at a published commit: nothing to publish but the branch itself.
+    assert_eq!(git.list_unpublished_commits(&location, 6).unwrap().count, 0);
 
-        local_commits(&sandbox, &local, 8);
-        let unpublished = git.list_unpublished_commits(&location, 6).unwrap();
-        assert_eq!(expected(&local, &["--max-count=6", "HEAD", "--not", "--remotes"]), rows(&unpublished));
-        assert_eq!(unpublished.count, 8);
-        assert_eq!(unpublished.upstream, None);
-        assert_eq!(unpublished.head, rev_parse(&local, "HEAD^{commit}"));
+    local_commits(&sandbox, &local, 8);
+    let unpublished = git.list_unpublished_commits(&location, 6).unwrap();
+    assert_eq!(expected(&local, &["--max-count=6", "HEAD", "--not", "--remotes"]), rows(&unpublished));
+    assert_eq!(unpublished.count, 8);
+    assert_eq!(unpublished.upstream, None);
+    assert_eq!(unpublished.head, rev_parse(&local, "HEAD^{commit}"));
 
-        // Pushing some of them elsewhere (another remote-tracking branch) leaves the rest.
-        common::run(&local, &["push", "--quiet", "origin", "HEAD~3:refs/heads/shared"]);
-        let unpublished = git.list_unpublished_commits(&location, 6).unwrap();
-        assert_eq!(expected(&local, &["HEAD", "--not", "--remotes"]), rows(&unpublished));
-        assert_eq!(unpublished.count, 3);
-    });
+    // Pushing some of them elsewhere (another remote-tracking branch) leaves the rest.
+    common::run(&local, &["push", "--quiet", "origin", "HEAD~3:refs/heads/shared"]);
+    let unpublished = git.list_unpublished_commits(&location, 6).unwrap();
+    assert_eq!(expected(&local, &["HEAD", "--not", "--remotes"]), rows(&unpublished));
+    assert_eq!(unpublished.count, 3);
 }
 
 #[test]
 fn an_unusable_limit_is_refused() {
     let sandbox = Sandbox::new("an_unusable_limit_is_refused");
     let (_, local) = setup(&sandbox);
-    let git = common::git();
+    let git = core();
     let location = git.open(&local).unwrap();
     let error = git.list_incoming_commits(&location, 0).unwrap_err();
     assert!(error.downcast_ref::<sgd_core::InvalidArgument>().is_some(), "{error:?}");
@@ -261,7 +221,7 @@ fn an_unusable_limit_is_refused() {
 fn the_last_fetch_is_the_newest_fetch_head_of_the_repository_and_its_worktrees() {
     let sandbox = Sandbox::new("the_last_fetch_is_the_newest_fetch_head_of_the_repository_and_its_worktrees");
     let (_, local) = setup(&sandbox);
-    let git = common::git();
+    let git = core();
     let main = git.open(&local).unwrap();
     assert_eq!(Git::read_last_fetch_time(&main), None);
 

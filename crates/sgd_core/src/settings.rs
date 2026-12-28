@@ -369,7 +369,7 @@ fn replace_user_info(text: &str, user: Option<&str>) -> String {
 }
 
 /// A user name as it is written into a URL: everything but unreserved characters is escaped.
-fn escape_user(user: &str) -> String {
+pub(crate) fn escape_user(user: &str) -> String {
     let mut escaped = String::new();
     for byte in user.bytes() {
         if byte.is_ascii_alphanumeric()
@@ -427,7 +427,7 @@ fn unescape(text: &str) -> String {
 fn remote_url_with_account(text: &str, account: &str) -> Result<String> {
     if let Some(url) = HttpUrl::parse(text) {
         if url.user_info.contains(':') || !url.query.is_empty() {
-            anyhow::bail!("Enter a repository URL and sign in through Git Credential Manager.");
+            anyhow::bail!(crate::network::address_with_a_secret(url.user_info.contains(':')));
         }
         if url.scheme == "https" {
             return Ok(if account.is_empty() { text.to_string() } else { replace_user_info(text, Some(account)) });
@@ -442,6 +442,16 @@ fn remote_url_with_account(text: &str, account: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_remote_address_with_a_password_or_a_query_says_what_to_leave_out() {
+        let said = |url: &str| remote_url_with_account(url, "").unwrap_err().to_string();
+        assert_eq!(
+            said("https://ann:x@example.com/r.git"),
+            "Leave the password out of the address. The app asks for it when the server does."
+        );
+        assert_eq!(said("https://example.com/r.git?y=1"), "Leave everything from \"?\" on out of the address.");
+    }
 
     #[test]
     fn fuzzy_terms_match_one_typing_mistake() {

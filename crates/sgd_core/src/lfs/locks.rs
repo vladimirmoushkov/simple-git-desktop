@@ -1,6 +1,7 @@
 //! `lfs.locksverify`: before a push the server is asked which files other people have locked. One that the new commits change
 //! stops the push, before anything is uploaded or sent. (Measured with the pushes of git-lfs 3.8.1.)
 
+use super::batch;
 use super::http::{Client, NoBatch, Trouble};
 use super::store::named;
 use crate::native_patch::attributes::{ReadOrder, Setting};
@@ -10,7 +11,8 @@ use crate::process::git_error;
 use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Oid, Repository};
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
@@ -49,11 +51,11 @@ pub(crate) fn verify(
             None => shown(path),
         })
         .collect();
-    let (they, them) = if files.len() == 1 { ("is", "it") } else { ("are", "them") };
+    let they = if files.len() == 1 { "it is" } else { "they are" };
     Err(git_error(
         format!(
             "fatal: Git LFS: the commits to push change files that somebody else has locked on {}: {}. Nothing was pushed. \
-             Push again when {them} {they} unlocked.",
+             Push again when {they} unlocked.",
             client.host(),
             named(&files)
         ),
@@ -88,7 +90,9 @@ fn of_others(
             Err(NoBatch::Failed(failed)) if page == 0 && matches!(failed.status, 404 | 501) => return Ok(locked),
             Err(NoBatch::Failed(failed)) => return Err(failed.error),
             Err(NoBatch::Trouble(Trouble::Cancelled)) => return Err(crate::Cancelled.into()),
-            Err(NoBatch::Trouble(Trouble::Lost)) => return Err(unknown(client, "the connection to it was lost")),
+            Err(NoBatch::Trouble(Trouble::Lost)) => {
+                return Err(unknown(client, "could not connect to it, or the connection was lost"));
+            }
             Err(NoBatch::Trouble(Trouble::Silent)) => return Err(unknown(client, "it does not answer")),
             Err(NoBatch::Trouble(Trouble::Final(error))) => return Err(error),
         };
@@ -129,24 +133,32 @@ fn unknown(client: &Client<'_>, why: &str) -> anyhow::Error {
     )
 }
 
+/// What is used of a page. The rest is skipped, not kept: a page of nothing but tiny values takes a hundred times its length
+/// otherwise.
+#[derive(Deserialize)]
+struct Page {
+    theirs: Option<Vec<Lock>>,
+    next_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Lock {
+    path: String,
+    owner: Option<Owner>,
+}
+
+#[derive(Deserialize)]
+struct Owner {
+    name: Option<String>,
+}
+
 /// The locks of others on this page, and where the next one begins. None: this is no list of locks.
 fn read(text: &[u8]) -> Option<(Locked, Option<String>)> {
-    let mut locked = Locked::new();
-    let body: Value = serde_json::from_slice(text).ok()?;
-    let theirs = match body.as_object()?.get("theirs") {
-        None | Some(Value::Null) => &[][..],
-        Some(theirs) => theirs.as_array()?,
-    };
-    for lock in theirs {
-        let path = lock.get("path")?.as_str()?.to_string();
-        let who = lock.get("owner").and_then(|owner| owner.get("name")).and_then(Value::as_str).unwrap_or_default();
-        locked.insert(path, who_is(who));
-    }
-    let next = match body.get("next_cursor") {
-        None | Some(Value::Null) => None,
-        Some(next) => Some(next.as_str()?.to_string()).filter(|next| !next.is_empty()),
-    };
-    Some((locked, next))
+    // (a list of values would do for a struct as well)
+    let page: Page = text.trim_ascii_start().starts_with(b"{").then(|| serde_json::from_slice(text).ok())??;
+    let who = |owner: Option<Owner>| who_is(&owner.and_then(|owner| owner.name).unwrap_or_default());
+    let locked = page.theirs.into_iter().flatten().map(|lock| (lock.path, who(lock.owner))).collect();
+    Some((locked, page.next_cursor.filter(|next| !next.is_empty())))
 }
 
 /// The path as it can stand in a sentence. (It is compared as the server sent it.)
@@ -156,7 +168,7 @@ fn shown(path: &str) -> String {
 
 /// The name as it can stand in a sentence.
 fn who_is(name: &str) -> String {
-    let shown = crate::network_ssh_program::showable(name).split_whitespace().collect::<Vec<_>>().join(" ");
+    let shown = batch::cleaned(name);
     match shown.char_indices().nth(LONGEST_NAME) {
         Some((at, _)) => format!("{}…", &shown[..at]),
         None => shown,
@@ -241,6 +253,17 @@ mod tests {
             |name: &str| of(&json!({"theirs": [{"path": "a", "owner": {"name": name}}]}).to_string()).unwrap().0;
         assert_eq!(named("Ann\n\u{1b}[31m\u{202e} B"), one("a", "Ann B"));
         assert_eq!(named(&"é".repeat(200)), one("a", &format!("{}…", "é".repeat(LONGEST_NAME))));
+        // (what else is there has no say, whatever it is)
+        let more = r#"{"x":[{},[1,{"path":2}]],"theirs":[{"id":7,"path":"a","owner":null,"locked_at":[]}],"ours":3}"#;
+        assert_eq!(of(more), Some((one("a", ""), None)));
+        assert_eq!(of(r#"{"theirs":[{"path":"a","owner":{"id":1}}],"next_cursor":null}"#), Some((one("a", ""), None)));
+        let without = r#"{"theirs":[{"path":"a","owner":{"name":null}}]}"#;
+        assert_eq!(of(without), Some((one("a", ""), None)));
+        for bad in
+            ["[null,null]", r#"{"theirs":[{"path":"a","owner":7}]}"#, r#"{"theirs":[{"path":1}]}"#, r#"{"theirs":[]"#]
+        {
+            assert_eq!(of(bad), None, "{bad}");
+        }
         for bad in ["", "hello", "[]", r#"{"theirs":{}}"#, r#"{"theirs":[{}]}"#, r#"{"theirs":[],"next_cursor":7}"#] {
             assert_eq!(of(bad), None, "{bad}");
         }

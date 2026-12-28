@@ -154,6 +154,26 @@ impl PathRule {
     }
 }
 
+/// A pattern that is held against a whole path as one text, in which a `/` is a byte like the others: `*`, `?` and a bracket
+/// reach over it. The paths that Git's commands are given are read so (gitglossary(7), "pathspec").
+#[derive(Debug, Clone)]
+pub(crate) struct TextRule {
+    /// None: the pattern cannot be read and matches nothing.
+    pieces: Option<Vec<Piece>>,
+    fold: bool,
+}
+
+impl TextRule {
+    /// `fold`: capital letters do not count.
+    pub(crate) fn new(pattern: &[u8], fold: bool) -> TextRule {
+        TextRule { pieces: Reader { rest: pattern, fold }.pieces(), fold }
+    }
+
+    pub(crate) fn matches(&self, path: &[u8]) -> bool {
+        self.pieces.as_deref().is_some_and(|pieces| pieces_match(pieces, path, self.fold))
+    }
+}
+
 /// The first part of a path, and what is below it.
 fn below(path: &[u8]) -> (&[u8], Option<&[u8]>) {
     match path.iter().position(|byte| *byte == b'/') {
@@ -308,6 +328,21 @@ impl Reader<'_> {
         }
         parts.push(Part::new(pieces));
         Some(parts)
+    }
+
+    /// The pattern as one text.
+    fn pieces(mut self) -> Option<Vec<Piece>> {
+        let mut pieces = Vec::new();
+        while let Some(byte) = self.next() {
+            pieces.push(match byte {
+                b'*' => Piece::Many,
+                b'?' => Piece::One,
+                b'[' => Piece::Of(self.bracket()?),
+                b'\\' => Piece::Byte(self.next()?),
+                _ => Piece::Byte(if self.fold { byte.to_ascii_lowercase() } else { byte }),
+            });
+        }
+        Some(pieces)
     }
 
     /// What stands between `[` and its `]`.

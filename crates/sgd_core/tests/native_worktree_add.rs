@@ -11,6 +11,7 @@ mod dump;
 mod support;
 
 use dump::dump;
+use sgd_core::native_write::set_failpoint;
 use sgd_core::{Cancel, GitError, Worktree, unsupported};
 use std::path::{Path, PathBuf};
 use support::*;
@@ -693,6 +694,192 @@ fn f3_a_worktree_is_not_moved_onto_the_folder_of_a_missing_registered_one() {
         "move onto missing ones",
         false,
     );
+}
+
+/// Moves `wts/one` to `to` and dies between the folder and the registration.
+fn die_while_moving(s: &Sides, to: &str) {
+    set_failpoint(Some(Box::new(|name| (name == "close:gitdir").then_some(true))));
+    let call = relocate("wts/one", to);
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| native_side(s, &call)));
+    set_failpoint(None);
+    assert!(ended.is_err(), "it did not stop: {ended:?}");
+    // (what the write was at: nobody reads a file of this name)
+    for admin in admin_folders(&s.native) {
+        for file in std::fs::read_dir(admin).unwrap().flatten() {
+            if file.file_name().to_string_lossy().starts_with("gitdir.sgd-") {
+                std::fs::remove_file(file.path()).unwrap();
+            }
+        }
+    }
+}
+
+/// A move that died after it moved the folder: the same move again, or one to the folder where it is now, writes the
+/// registration as `git worktree repair` does, and nothing else.
+#[test]
+fn a_move_that_was_stopped_halfway_is_finished_by_the_next_one() {
+    for (label, to, again) in
+        [("a new name", "wts/two", "wts/two"), ("into a folder", "wts", "wts/one"), ("its parent", "deep/one", "deep")]
+    {
+        // (into `wts` under its own name it does not move at all: the folder starts elsewhere)
+        let start = if label == "into a folder" { "first/one" } else { "wts/one" };
+        let s = sides("wt_stopped_move");
+        run(&s, &[new(start, "one", "main"), new("wts/other", "other-one", "main")], "setup", false);
+        let now = if label == "into a folder" { "wts/one" } else { to };
+        for root in [&s.git_root, &s.native_root] {
+            std::fs::create_dir_all(root.join("deep")).unwrap();
+            write(&root.join(start), "a.txt", "staged\n");
+            git_ok(&root.join(start), &["add", "a.txt"]);
+        }
+        if start == "wts/one" {
+            die_while_moving(&s, to);
+        } else {
+            std::fs::rename(s.native_root.join(start), s.native_root.join(now)).unwrap();
+        }
+        std::fs::rename(s.git_root.join(start), s.git_root.join(now)).unwrap();
+        assert_eq!(dump(&s.native, &s.native_root), dump(&s.git, &s.git_root), "{label}: the state in between");
+        git_ok(&s.git, &["worktree", "repair", s.git_root.join(now).to_str().unwrap()]);
+        assert_eq!(native_side(&s, &relocate(start, again)), Outcome::Done, "{label}");
+        assert_eq!(dump(&s.native, &s.native_root), dump(&s.git, &s.git_root), "{label}: not as repaired");
+        let status = git_ok(&s.native_root.join(now), &["status", "--porcelain"]);
+        assert_eq!(status, "M  a.txt\n", "{label}: what was staged");
+        // and it is a worktree like any other
+        run(&s, &[relocate(now, "wts/three"), lock("wts/three", None)], label, false);
+    }
+}
+
+/// A registration that cannot be written: the folder goes back to its place. When that fails too, the error says where it
+/// is, and the same move again finishes it.
+#[test]
+fn a_move_that_cannot_be_registered_goes_back_or_says_where_the_folder_is() {
+    for goes_back in [true, false] {
+        let s = sides("wt_unregistered_move");
+        run(&s, &[new("wts/one", "one", "main")], "setup", false);
+        write(&s.native_root.join("wts/one"), "a.txt", "mine\n");
+        let before = dump(&s.native, &s.native_root);
+        let fails = move |step: &str| step == "close:gitdir" || step == "worktree-move:back" && !goes_back;
+        set_failpoint(Some(Box::new(move |step| fails(step).then_some(false))));
+        let git = native();
+        let worktree = worktree_named(&git, &location(&s.native), &s.native_root.join("wts/one")).unwrap();
+        let moved = git.move_worktree(&location(&s.native), &worktree, &s.native_root.join("wts/two"));
+        set_failpoint(None);
+        let error = moved.expect_err("it was not registered");
+        let is_partial = sgd_core::native_write::partial_write(&error).is_some();
+        assert_eq!(is_partial, !goes_back, "{error:#}");
+        if goes_back {
+            assert_eq!(dump(&s.native, &s.native_root), before, "{error:#}");
+            continue;
+        }
+        let said = format!("{error:#}").replace('\\', "/");
+        for part in ["The folder is now at '", "/wts/two'", "could not be moved back", "again finishes it"] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert_eq!(std::fs::read_to_string(s.native_root.join("wts/two/a.txt")).unwrap(), "mine\n");
+        assert_eq!(native_side(&s, &relocate("wts/one", "wts/two")), Outcome::Done);
+        let status = git_ok(&s.native_root.join("wts/two"), &["status", "--porcelain"]);
+        assert_eq!(status, " M a.txt\n");
+        assert!(!git_ok(&s.native, &["worktree", "list", "--porcelain"]).contains("prunable"));
+    }
+}
+
+/// Only the folder of this very worktree is taken, only when it is gone from its place, and with the checks of a move.
+#[test]
+fn a_moved_folder_that_is_not_proved_or_not_free_is_refused_with_nothing_changed() {
+    let moved = |root: &Path| std::fs::rename(root.join("wts/one"), root.join("wts/two")).unwrap();
+    type Change<'a> = &'a dyn Fn(&Path);
+    let not_there = "choose the folder where it is now";
+    let cases: [(&str, Change, &str, &str); 9] = [
+        ("nothing at the target", &moved, "wts/none", not_there),
+        (
+            "a folder of somebody else",
+            &|root| {
+                moved(root);
+                write(root, "wts/mine/file", "x");
+            },
+            "wts/mine",
+            not_there,
+        ),
+        (
+            "a file",
+            &|root| {
+                moved(root);
+                write(root, "wts/file", "x");
+            },
+            "wts/file",
+            "already exists",
+        ),
+        (
+            "a locked worktree",
+            &|root| {
+                git_ok(
+                    &root.join("repo"),
+                    &["worktree", "lock", "--reason", "keep", root.join("wts/one").to_str().unwrap()],
+                );
+                moved(root);
+            },
+            "wts/two",
+            "cannot move a locked working tree, lock reason: keep",
+        ),
+        (
+            "it names another worktree",
+            &|root| {
+                moved(root);
+                std::fs::copy(root.join("wts/other/.git"), root.join("wts/two/.git")).unwrap();
+            },
+            "wts/two",
+            not_there,
+        ),
+        ("another worktree", &moved, "wts/other", not_there),
+        (
+            "it names it by a relative path",
+            &|root| {
+                moved(root);
+                std::fs::write(root.join("wts/two/.git"), "gitdir: ../../repo/.git/worktrees/one\n").unwrap();
+            },
+            "wts/two",
+            not_there,
+        ),
+        (
+            "another worktree is registered there",
+            &|root| {
+                moved(root);
+                let gitdir = |id: &str| root.join("repo/.git/worktrees").join(id).join("gitdir");
+                let place = std::fs::read_to_string(gitdir("one")).unwrap().replace("wts/one", "wts/two");
+                std::fs::write(gitdir("other"), place).unwrap();
+            },
+            "wts/two",
+            "registered as the folder of another worktree, 'other'",
+        ),
+        (
+            "a submodule was there",
+            &|root| {
+                moved(root);
+                std::fs::create_dir_all(root.join("repo/.git/worktrees/one/modules/gone")).unwrap();
+            },
+            "wts/two",
+            "containing submodules cannot be moved",
+        ),
+    ];
+    for (label, change, to, says) in cases {
+        let s = sides("wt_not_the_moved_one");
+        run(&s, &[new("wts/one", "one", "main"), new("wts/other", "other-one", "main")], "setup", false);
+        change(&s.native_root);
+        let before = dump(&s.native, &s.native_root);
+        let outcome = native_side(&s, &relocate("wts/one", to));
+        assert!(
+            matches!(&outcome, Outcome::Failed(128, said) | Outcome::Refused(said) if said.contains(says)),
+            "{label}: {outcome:?}"
+        );
+        assert_eq!(dump(&s.native, &s.native_root), before, "{label}: something changed");
+    }
+    // a copy, with the worktree still at its place: an ordinary move into that folder, as with Git
+    let s = sides("wt_not_the_moved_one");
+    run(&s, &[new("wts/one", "one", "main")], "setup", false);
+    for root in [&s.git_root, &s.native_root] {
+        std::fs::create_dir_all(root.join("wts/copy")).unwrap();
+        std::fs::copy(root.join("wts/one/.git"), root.join("wts/copy/.git")).unwrap();
+    }
+    run(&s, &[relocate("wts/one", "wts/copy")], "a copy", false);
+    assert!(s.native_root.join("wts/copy/one/a.txt").exists());
 }
 
 /// F4: `<admin>/modules` is a refusal as for Git, and an index that cannot be read is not "no submodules".
